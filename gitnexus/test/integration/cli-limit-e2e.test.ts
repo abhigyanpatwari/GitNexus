@@ -24,7 +24,7 @@ import os from 'os';
 import { fileURLToPath } from 'url';
 
 import { cleanupTempDirSync } from '../helpers/test-db.js';
-import { CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
+import { cliAnalysisEnv, CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_SRC = path.resolve(testDir, '..', 'fixtures', 'mini-repo');
@@ -32,14 +32,20 @@ const FIXTURE_SRC = path.resolve(testDir, '..', 'fixtures', 'mini-repo');
 let MINI_REPO: string;
 let tmpParent: string;
 let suiteGitnexusHome: string;
+/** False when setup analyze fell back to `--skip-fts` after CREATE_FTS_INDEX native-aborted. */
+let ftsIndexed = false;
 
 function cliEnv(extraEnv: Record<string, string> = {}) {
-  return {
-    ...process.env,
+  return cliAnalysisEnv({
     GITNEXUS_HOME: suiteGitnexusHome,
-    NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --max-old-space-size=8192`.trim(),
+    // Cold parse-worker loads every tree-sitter grammar before the ready
+    // handshake. The default 5s budget classifies that as a deterministic
+    // crash-loop on a loaded WSL/CI host (status 1) or the 60s spawnSync
+    // timeout kills the child first (status null). Sibling integration
+    // suites pin 60s.
+    GITNEXUS_WORKER_READY_TIMEOUT_MS: process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS || '60000',
     ...extraEnv,
-  };
+  });
 }
 
 function runCliRaw(extraArgs: string[], cwd: string, timeoutMs = 30000) {
@@ -50,6 +56,22 @@ function runCliRaw(extraArgs: string[], cwd: string, timeoutMs = 30000) {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: cliEnv(),
   });
+}
+
+function isNativeAbort(result: ReturnType<typeof runCliRaw>): boolean {
+  return (
+    result.signal === 'SIGSEGV' ||
+    result.signal === 'SIGABRT' ||
+    result.signal === 'SIGBUS' ||
+    result.status === 139
+  );
+}
+
+function isFatalAnalyzeHarness(result: ReturnType<typeof runCliRaw>): boolean {
+  return (
+    result.stderr?.includes('Worker script not found') === true ||
+    result.stderr?.includes('deterministic crash-loop') === true
+  );
 }
 
 /**
@@ -66,7 +88,11 @@ function parseStdout(result: ReturnType<typeof runCliRaw>): unknown {
 // ─── Typed result shapes (avoid `any`; just the fields these tests read) ──────
 type CallBuckets = { calls?: unknown[]; accesses?: unknown[] };
 type ContextResult = { incoming?: CallBuckets; outgoing?: CallBuckets; processes?: unknown[] };
-type ImpactResult = { affected_processes?: unknown[]; affected_modules?: unknown[] };
+type ImpactResult = {
+  affected_processes?: unknown[];
+  affected_modules?: unknown[];
+  affected_routes?: Array<{ url: string; method?: string }>;
+};
 type CypherTabular = { markdown?: string; row_count?: number };
 type QueryResult = { processes?: unknown[] };
 
@@ -100,6 +126,24 @@ beforeAll(() => {
   suiteGitnexusHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-cli-limit-home-'));
   MINI_REPO = path.join(tmpParent, 'mini-repo');
   fs.cpSync(FIXTURE_SRC, MINI_REPO, { recursive: true });
+  // A separate handler serves two routes so the route cap cannot pass vacuously.
+  // Keep it independent of logMessage's existing caller/process baselines.
+  fs.writeFileSync(
+    path.join(MINI_REPO, 'routes.go'),
+    `package routes
+
+import "github.com/gin-gonic/gin"
+
+func RegisterRoutes(r *gin.Engine) {
+  r.GET("/health", Health)
+  r.GET("/ready", Health)
+}
+
+func Health(c *gin.Context) {
+  c.String(200, "ok")
+}
+`,
+  );
 
   // Initialize as git repo
   spawnSync('git', ['init'], { cwd: MINI_REPO, stdio: 'pipe' });
@@ -116,14 +160,39 @@ beforeAll(() => {
     },
   });
 
-  // Run analyze to populate .gitnexus/ index (required for all tool commands)
-  const analyzeResult = runCliRaw(['analyze', '--force'], MINI_REPO, 60000);
-  if (analyzeResult.status !== 0) {
+  // Index once so every --limit command has a registered repo. Match cli-e2e:
+  // a tiny fixture analyzes in seconds on a quiet machine, but spawnSync
+  // status null is SIGTERM from the timeout under load (not an analyze
+  // exit). Retry timeouts; alreadyUpToDate makes a repeat cheap.
+  //
+  // CREATE_FTS_INDEX can SIGSEGV the analyze process on some WSL/native
+  // hosts (status null, signal SIGSEGV) even when `doctor` reports FTS
+  // LOAD-able. Do not retry that path — rebuild with --skip-fts so graph
+  // tools still run. query --limit needs BM25 and is skipped in that case.
+  let analyzeResult: ReturnType<typeof runCliRaw> | undefined;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    analyzeResult = runCliRaw(['analyze', '--force'], MINI_REPO, 90_000);
+    if (analyzeResult.status === 0) {
+      ftsIndexed = true;
+      break;
+    }
+    if (isFatalAnalyzeHarness(analyzeResult) || isNativeAbort(analyzeResult)) break;
+  }
+  if (
+    analyzeResult &&
+    !ftsIndexed &&
+    isNativeAbort(analyzeResult) &&
+    !isFatalAnalyzeHarness(analyzeResult)
+  ) {
+    analyzeResult = runCliRaw(['analyze', '--force', '--skip-fts'], MINI_REPO, 90_000);
+  }
+  if (!analyzeResult || analyzeResult.status !== 0) {
+    const err = analyzeResult?.error;
     throw new Error(
-      `Analyze failed (status ${analyzeResult.status}):\nstdout: ${analyzeResult.stdout}\nstderr: ${analyzeResult.stderr}`,
+      `Analyze failed (status ${analyzeResult?.status}, signal ${analyzeResult?.signal}, error ${err?.message ?? 'none'}):\nstdout: ${analyzeResult?.stdout}\nstderr: ${analyzeResult?.stderr}`,
     );
   }
-});
+}, 300_000);
 
 afterAll(() => {
   if (tmpParent) cleanupTempDirSync(tmpParent);
@@ -201,6 +270,25 @@ describe('CLI --limit flag E2E', () => {
   // ─── impact ─────────────────────────────────────────────────────────────
 
   describe('impact --limit', () => {
+    it('caps affected_routes at --limit 1 while omitted and zero limits retain both routes', () => {
+      const args = ['impact', 'Health', '--direction', 'upstream', '--repo', 'mini-repo'];
+      const base = runJson<ImpactResult>(args);
+      expect(base.affected_routes).toHaveLength(2);
+      expect(base.affected_routes).toEqual(
+        expect.arrayContaining([
+          { url: '/health', method: 'GET' },
+          { url: '/ready', method: 'GET' },
+        ]),
+      );
+
+      const limited = runJson<ImpactResult>([...args, '--limit', '1']);
+      expect(limited.affected_routes).toHaveLength(1);
+      expect(base.affected_routes).toContainEqual(limited.affected_routes?.[0]);
+
+      const zero = runJson<ImpactResult>([...args, '--limit', '0']);
+      expect(zero.affected_routes).toEqual(base.affected_routes);
+    });
+
     it('truncates affected_processes/modules to --limit 1', () => {
       const limited = runJson<ImpactResult>([
         'impact',
@@ -256,6 +344,20 @@ describe('CLI --limit flag E2E', () => {
   // ─── cypher ───────────────────────────────────────────────────────────────
 
   describe('cypher --limit', () => {
+    it.each([{ options: [] }, { options: ['--limit', '2'] }])(
+      'keeps the zero-row result object with options $options (#3952)',
+      ({ options }) => {
+        const result = runJson<CypherTabular>([
+          'cypher',
+          "MATCH (n:Function) WHERE n.name = '__missing__' RETURN n.name AS name",
+          ...options,
+          '--repo',
+          'mini-repo',
+        ]);
+        expect(result).toMatchObject({ markdown: '', row_count: 0 });
+      },
+    );
+
     it('truncates tabular result rows to --limit and keeps row_count honest', () => {
       const limited = runJson<CypherTabular>([
         'cypher',
@@ -296,6 +398,70 @@ describe('CLI --limit flag E2E', () => {
       ]);
       expect(base.row_count).toBeGreaterThan(2);
     });
+  });
+
+  // ─── piped stdout (#3947) ─────────────────────────────────────────────────
+
+  describe('piped stdout (#3947)', () => {
+    // A real pipe(2), whose buffer is a fixed 64 KiB. On POSIX the CLI's fd 1 is
+    // non-blocking when it is a pipe, so one write of a larger payload stops
+    // short. spawnSync's own 'pipe' stdio is a socketpair with a larger,
+    // host-dependent buffer, which is why the suites above never hit this.
+    const ROWS = 5000;
+    const query = `UNWIND range(1, ${ROWS}) AS i RETURN i AS n, '${'x'.repeat(60)}' AS pad ORDER BY n`;
+    const args = [...CLI_SPAWN_PREFIX, 'cypher', query, '--repo', 'mini-repo'];
+    // "$0" "$@" hands the argv to the CLI untouched by shell quoting. A pipeline
+    // reports the reader's status, so the CLI's own status goes to stderr.
+    const pipeTo = (reader: string) =>
+      spawnSync(
+        'sh',
+        ['-c', `{ "$0" "$@"; echo "cli-exit=$?" >&2; } | ${reader}`, process.execPath, ...args],
+        { cwd: MINI_REPO, encoding: 'utf8', env: cliEnv(), timeout: 60_000 },
+      );
+
+    it.skipIf(process.platform === 'win32')(
+      'delivers the same >256 KiB result through a pipe as to a file',
+      () => {
+        const outFile = path.join(tmpParent, 'cypher-3947.json');
+        const fd = fs.openSync(outFile, 'w');
+        const toFile = spawnSync(process.execPath, args, {
+          cwd: MINI_REPO,
+          stdio: ['ignore', fd, 'pipe'],
+          env: cliEnv(),
+          timeout: 60_000,
+        });
+        fs.closeSync(fd);
+        const piped = pipeTo('cat');
+
+        expect(toFile.status, `stderr: ${toFile.stderr}`).toBe(0);
+        expect(piped.stderr).toContain('cli-exit=0');
+        const fileText = fs.readFileSync(outFile, 'utf8');
+        expect(Buffer.byteLength(fileText)).toBeGreaterThan(256 * 1024);
+        expect(Buffer.byteLength(piped.stdout), `stderr: ${piped.stderr}`).toBeGreaterThan(
+          256 * 1024,
+        );
+        // Compare the result, not raw bytes: each run probes its own staleness
+        // envelope, so those fields may legitimately differ between the runs.
+        const fromFile = JSON.parse(fileText) as CypherTabular;
+        const fromPipe = JSON.parse(piped.stdout) as CypherTabular;
+        expect(fromFile.row_count).toBe(ROWS);
+        expect(fromPipe.row_count).toBe(ROWS);
+        expect(fromPipe.markdown).toBe(fromFile.markdown);
+      },
+    );
+
+    it.skipIf(process.platform === 'win32')(
+      'exits 0 without a stderr copy when the reader closes early (EPIPE)',
+      () => {
+        // The result is far larger than the pipe buffer, so the CLI is still
+        // writing when `head` exits: the next write fails with EPIPE.
+        const early = pipeTo('head -c 1');
+
+        expect(early.stdout).toHaveLength(1);
+        expect(early.stderr).toContain('cli-exit=0');
+        expect(early.stderr).not.toContain('row_count');
+      },
+    );
   });
 
   // ─── detect-changes ───────────────────────────────────────────────────────
@@ -357,6 +523,18 @@ describe('CLI --limit flag E2E', () => {
   // ─── query ──────────────────────────────────────────────────────────────
 
   describe('query --limit', () => {
+    beforeEach((ctx) => {
+      if (ftsIndexed) return;
+      if (process.env.GITNEXUS_REQUIRE_FTS === '1') {
+        throw new Error(
+          'GITNEXUS_REQUIRE_FTS=1 but setup analyze native-aborted during CREATE_FTS_INDEX; ' +
+            'query --limit cannot be verified without BM25.',
+        );
+      }
+      ctx.skip(
+        'query --limit needs BM25; CREATE_FTS_INDEX native-aborted and analyze fell back to --skip-fts',
+      );
+    });
     it('truncates processes to --limit 1', () => {
       // "message" matches logMessage / createLogEntry / formatLogEntry → 4 processes
       const limited = runJson<QueryResult>([

@@ -7,7 +7,7 @@
  *   - `tryEmitEdge` — given a reference site + target def, resolve
  *     caller + target to graph ids and emit the edge with
  *     language-provided reason text, dedup-keyed by
- *     `(edgeType, callerId, targetId, line, col)`.
+ *     `(edgeType, callerId, targetId, accessKind, line, col, endLine?, endCol?)`.
  *
  * Next-consumer contract: any language provider can call `tryEmitEdge`
  * from its own post-pass to emit edges it resolves Python-specific
@@ -71,6 +71,32 @@ export function mapReferenceKindToEdgeType(
   }
 }
 
+/** Shared identity for precise and fallback reference edges. Augmented
+ * assignments read and write at the same location; retain both access kinds. */
+export function referenceEdgeKey(
+  edgeType: string,
+  callerGraphId: string,
+  targetGraphId: string,
+  site: {
+    readonly kind: string;
+    readonly atRange: { startLine: number; startCol: number } & (
+      | { endLine: number; endCol: number }
+      | { endLine?: never; endCol?: never }
+    );
+  },
+  collapseByCallerTarget = false,
+): string {
+  const pair = `${edgeType}:${callerGraphId}->${targetGraphId}`;
+  if (collapseByCallerTarget && edgeType === 'CALLS') return pair;
+  const accessKind = edgeType === 'ACCESSES' ? `:${site.kind}` : '';
+  const { startLine, startCol, endLine, endCol } = site.atRange;
+  // A chained expression can contain distinct AST sites with the same start.
+  // Keep the complete span when available; legacy point-only sites remain
+  // distinguishable as unverified by the ingestion integrity guard.
+  const end = endLine === undefined && endCol === undefined ? '' : `:${endLine}:${endCol}`;
+  return `${pair}${accessKind}:${startLine}:${startCol}${end}`;
+}
+
 /**
  * Is this read site a PHANTOM — a duplicate of the call happening beside it?
  *
@@ -107,11 +133,31 @@ function isPhantomCalleeRead(
 }
 
 /**
+ * Interface-dispatch fan-out is an over-approximation: every known implementor
+ * of the receiver interface is a possible runtime target. When that set includes
+ * the enclosing caller itself (decorator holding its own interface, recursive
+ * structure walking an interface-typed child, …), the secondary CALLS edge is a
+ * self-loop. Keeping it preserves the over-approximation (#2836 option 3);
+ * rewriting the reason to `interface-dispatch-self` makes the loop filterable by
+ * cycle/impact consumers without dropping a real nested-decorator target.
+ */
+export function interfaceDispatchReason(
+  reason: string,
+  callerGraphId: string,
+  targetGraphId: string,
+): string {
+  if (reason === 'interface-dispatch' && callerGraphId === targetGraphId) {
+    return 'interface-dispatch-self';
+  }
+  return reason;
+}
+
+/**
  * Resolve caller + target to graph ids and emit the edge. Returns true
  * if the edge was emitted (not deduped, not skipped).
  *
  * `seen` is a language-shared dedup set keyed by
- * `${edgeType}:${callerGraphId}->${targetGraphId}:${line}:${col}` so
+ * `referenceEdgeKey` so
  * multiple language-specific post-passes can share it and never
  * double-emit a resolution one of them already produced.
  */
@@ -121,6 +167,7 @@ export function tryEmitEdge(
   nodeLookup: GraphNodeLookup,
   site: {
     readonly inScope: ScopeId;
+    readonly callerScope?: ScopeId;
     readonly atRange: { startLine: number; startCol: number };
     readonly kind: string;
     /** See {@link isPhantomCalleeRead}. Set by the extractor from the
@@ -140,50 +187,20 @@ export function tryEmitEdge(
   // whose tail resolved to a callable, is that call restated as an access —
   // checked first because it needs no id resolution.
   if (isPhantomCalleeRead(site, targetDef)) return false;
-  // Inheritance edges are emitted directly by `preEmitInheritanceEdges` (which
-  // owns the enclosing-class caller and the EXTENDS-vs-IMPLEMENTS type), so this
-  // generic bridge derives caller + edge type purely from the site.
-  const callerGraphId = resolveCallerGraphId(site.inScope, scopes, nodeLookup, site.atRange);
   const targetGraphId = resolveDefGraphId(targetDef.filePath, targetDef, nodeLookup);
-  const edgeType = mapReferenceKindToEdgeType(site.kind as Reference['kind']);
-  if (callerGraphId === undefined) return false;
   if (targetGraphId === undefined) return false;
-  if (edgeType === undefined) return false;
-
-  // Resolved-callee-id capture (#2227 U2/KTD6/R8): record this CALLS site's
-  // resolved target BEFORE the dedup `seen` check, so collapsed same-target
-  // multi-line calls are still captured per site. Keyed on `site.atRange`
-  // (1-based line / 0-based col — byte-equal to U1's SiteRecord.at).
-  if (calleeCapture !== undefined && edgeType === 'CALLS') {
-    calleeCapture.sink.add(
-      calleeCapture.filePath,
-      site.atRange.startLine,
-      site.atRange.startCol,
-      targetGraphId,
-    );
-  }
-
-  // CALLS edges may collapse to `(caller, target)` granularity when
-  // the provider opts in (C# matches legacy DAG behavior this way).
-  // Write/read ACCESSES keep per-site dedup so multiple writes to the
-  // same field on different lines produce distinct edges.
-  const useCollapsed = collapseByCallerTarget && edgeType === 'CALLS';
-  const dedupKey = useCollapsed
-    ? `${edgeType}:${callerGraphId}->${targetGraphId}`
-    : `${edgeType}:${callerGraphId}->${targetGraphId}:${site.atRange.startLine}:${site.atRange.startCol}`;
-  if (seen.has(dedupKey)) return false;
-  seen.add(dedupKey);
-
-  graph.addRelationship({
-    id: `rel:${dedupKey}`,
-    sourceId: callerGraphId,
-    targetId: targetGraphId,
-    type: edgeType,
-    confidence,
+  return tryEmitEdgeWithExplicitTargetId(
+    graph,
+    scopes,
+    nodeLookup,
+    site,
+    targetGraphId,
     reason,
-    ...(site.staticGated === true ? { staticGated: true } : {}),
-  });
-  return true;
+    seen,
+    confidence,
+    collapseByCallerTarget,
+    calleeCapture,
+  );
 }
 
 /**
@@ -214,6 +231,7 @@ export function tryEmitEdgeWithExplicitTargetId(
   nodeLookup: GraphNodeLookup,
   site: {
     readonly inScope: ScopeId;
+    readonly callerScope?: ScopeId;
     readonly atRange: { startLine: number; startCol: number };
     readonly kind: string;
     /** See `ReferenceSite.staticGated`; copied onto the emitted edge. */
@@ -226,13 +244,23 @@ export function tryEmitEdgeWithExplicitTargetId(
   collapseByCallerTarget = false,
   calleeCapture?: CalleeIdCaptureCtx,
 ): boolean {
-  const callerGraphId = resolveCallerGraphId(site.inScope, scopes, nodeLookup, site.atRange);
+  // Inheritance edges are emitted directly by `preEmitInheritanceEdges` (which
+  // owns the enclosing-class caller and the EXTENDS-vs-IMPLEMENTS type), so this
+  // generic bridge derives caller + edge type purely from the site.
+  const callerGraphId = resolveCallerGraphId(
+    site.callerScope ?? site.inScope,
+    scopes,
+    nodeLookup,
+    site.atRange,
+  );
   const edgeType = mapReferenceKindToEdgeType(site.kind as Reference['kind']);
   if (callerGraphId === undefined) return false;
   if (edgeType === undefined) return false;
 
-  // Resolved-callee-id capture (#2227 U2/KTD6/R8) — before dedup, see
-  // `tryEmitEdge`. The explicit target id IS the resolved callee id.
+  // Resolved-callee-id capture (#2227 U2/KTD6/R8): record this CALLS site's
+  // resolved target BEFORE the dedup `seen` check, so collapsed same-target
+  // multi-line calls are still captured per site. Keyed on `site.atRange`
+  // (1-based line / 0-based col — byte-equal to U1's SiteRecord.at).
   if (calleeCapture !== undefined && edgeType === 'CALLS') {
     calleeCapture.sink.add(
       calleeCapture.filePath,
@@ -242,10 +270,17 @@ export function tryEmitEdgeWithExplicitTargetId(
     );
   }
 
-  const useCollapsed = collapseByCallerTarget && edgeType === 'CALLS';
-  const dedupKey = useCollapsed
-    ? `${edgeType}:${callerGraphId}->${targetGraphId}`
-    : `${edgeType}:${callerGraphId}->${targetGraphId}:${site.atRange.startLine}:${site.atRange.startCol}`;
+  // CALLS edges may collapse to `(caller, target)` granularity when
+  // the provider opts in (C# matches legacy DAG behavior this way).
+  // Write/read ACCESSES keep per-site dedup so multiple writes to the
+  // same field on different lines produce distinct edges.
+  const dedupKey = referenceEdgeKey(
+    edgeType,
+    callerGraphId,
+    targetGraphId,
+    site,
+    collapseByCallerTarget,
+  );
   if (seen.has(dedupKey)) return false;
   seen.add(dedupKey);
 
@@ -255,7 +290,7 @@ export function tryEmitEdgeWithExplicitTargetId(
     targetId: targetGraphId,
     type: edgeType,
     confidence,
-    reason,
+    reason: interfaceDispatchReason(reason, callerGraphId, targetGraphId),
     ...(site.staticGated === true ? { staticGated: true } : {}),
   });
   return true;

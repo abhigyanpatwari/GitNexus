@@ -27,6 +27,7 @@
 import type { ParsedFile } from 'gitnexus-shared';
 import { extract as extractScope } from './scope-extractor.js';
 import type { LanguageProvider } from './language-provider.js';
+import type { NotebookLineSegment } from './ipynb-extractor.js';
 
 import { logger } from '../logger.js';
 /** Callback used to report scope-extraction warnings to the host (worker or direct). */
@@ -44,7 +45,13 @@ export function extractParsedFile(
   filePath: string,
   onWarn?: ScopeBridgeWarn,
   cachedTree?: unknown,
-  sourceKind: ScopeCaptureSourceKind = 'full-file',
+  source:
+    | ScopeCaptureSourceKind
+    | { sourceKind?: ScopeCaptureSourceKind; parseContext?: string } = 'full-file',
+  notebookSegments?: readonly NotebookLineSegment[],
+  lineOffset?: number,
+  scriptLanguage?: string,
+  sourceLineMap?: readonly number[],
 ): ParsedFile | undefined {
   if (provider.emitScopeCaptures === undefined) return undefined;
   if (sourceText.trim().length === 0) return undefined;
@@ -58,7 +65,15 @@ export function extractParsedFile(
       cachedTree === undefined
         ? (provider.preprocessSource?.(sourceText, filePath) ?? sourceText)
         : sourceText;
-    const captures = provider.emitScopeCaptures(parseText, filePath, cachedTree, { sourceKind });
+    const captures = provider.emitScopeCaptures(parseText, filePath, cachedTree, {
+      ...(typeof source === 'string'
+        ? { sourceKind: source }
+        : { ...source, sourceKind: source.sourceKind ?? 'full-file' }),
+      ...(scriptLanguage !== undefined ? { scriptLanguage } : {}),
+      ...(notebookSegments ? { notebookSegments } : {}),
+      ...(lineOffset !== undefined ? { lineOffset } : {}),
+      ...(sourceLineMap !== undefined ? { sourceLineMap } : {}),
+    });
     return extractScope(captures, filePath, provider);
   } catch (err) {
     const message = `scope extraction failed for ${filePath}: ${

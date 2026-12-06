@@ -18,8 +18,53 @@ import v8 from 'node:v8';
 import { logger } from '../core/logger.js';
 import { linkOrCopyFile, writeFileAtomicBytes, writeFileAtomicBytesSync } from './fs-atomic.js';
 
+/** The same envelope as disk shards, for independently compressed pack sections. */
+export const encodeV8CacheBuffer = (graph: unknown, paths: readonly string[]): Buffer | undefined =>
+  encodeEnvelope(graph, paths);
+
+/** Authenticate metadata and payload before trusting a packed section's identity. */
+export const inspectV8CacheBuffer = (data: Buffer): V8CacheInspection | undefined => {
+  const meta = decodePrefix(data);
+  if (
+    !meta ||
+    !runtimeCompatible(meta) ||
+    meta.payloadOff + meta.payloadLen + PAYLOAD_HASH_LEN !== data.length
+  )
+    return undefined;
+  const rawPaths = data.subarray(meta.pathsOff, meta.payloadOff);
+  const payload = data.subarray(meta.payloadOff, meta.payloadOff + meta.payloadLen);
+  const digest = createHash('sha256').update(rawPaths).update(payload).digest();
+  if (!digest.equals(data.subarray(meta.payloadOff + meta.payloadLen))) return undefined;
+  const paths = parseCachePathListing(rawPaths);
+  return paths && paths.length === meta.pathCount ? { paths } : undefined;
+};
+
+export const decodeV8CacheBuffer = (
+  data: Buffer,
+  pool?: Map<string, string>,
+  expectedPaths?: readonly string[],
+): V8CacheHit | undefined => {
+  try {
+    const inspected = inspectV8CacheBuffer(data);
+    if (!inspected) return undefined;
+    if (
+      expectedPaths &&
+      (inspected.paths.length !== expectedPaths.length ||
+        expectedPaths.some((path, index) => inspected.paths[index] !== path))
+    )
+      return undefined;
+    const meta = decodePrefix(data)!;
+    const value: unknown = v8.deserialize(
+      data.subarray(meta.payloadOff, meta.payloadOff + meta.payloadLen),
+    );
+    if (pool) internGraphStrings(value, pool);
+    return { kind: 'hit', value, bytes: data.length, paths: inspected.paths };
+  } catch {
+    return undefined;
+  }
+};
 const MAGIC = Buffer.from('GNXV8CF1', 'ascii');
-/** Envelope version — independent of PARSE_CACHE_VERSION / SCHEMA_BUMP. */
+/** Envelope version — independent of artifact-derived parser compatibility. */
 export const V8_CACHE_FORMAT = 5;
 const U32 = 4;
 const U16 = 2;
@@ -42,7 +87,7 @@ const internString = (value: string, pool: Map<string, string>): string => {
  * retained heap (~+59% measured vs interned JSON).
  */
 export const internGraphStrings = (root: unknown, pool: Map<string, string>): unknown => {
-  const seen = new WeakSet<object>();
+  const seen = new Set<object>();
   const walk = (value: unknown): unknown => {
     if (typeof value === 'string') return internString(value, pool);
     if (value === null || typeof value !== 'object') return value;
@@ -66,8 +111,14 @@ export const internGraphStrings = (root: unknown, pool: Map<string, string>): un
       return value;
     }
     const rec = value as Record<string, unknown>;
-    for (const key of Object.keys(rec)) {
-      rec[key] = walk(rec[key]);
+    const keys = Object.keys(rec);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const child = rec[key];
+      if (typeof child === 'string') rec[key] = internString(child, pool);
+      else if (child !== null && typeof child === 'object') {
+        walk(child);
+      }
     }
     return value;
   };
@@ -185,8 +236,22 @@ const decodePrefix = (buf: Buffer): EnvelopeMeta | undefined => {
 const runtimeCompatible = (meta: EnvelopeMeta): boolean =>
   meta.recordedNodeMajor === nodeMajor() && meta.recordedV8 === process.versions.v8;
 
-export type V8CacheHit = { kind: 'hit'; value: unknown; bytes: number };
-export type V8CacheSkip = { kind: 'skip'; bytes: number };
+/**
+ * `paths` is the envelope's digest-authenticated path listing, present only
+ * when it parsed and its entry count matched the recorded `pathCount` — i.e.
+ * exactly when the skip decision below is willing to trust it. A caller that
+ * loads the same immutable shard more than once per run can memoize it and
+ * make its own skip decision without reopening the file (see
+ * `parsedfile-store.ts`). Absent means "this envelope has no listing worth
+ * trusting", which is fail-closed: load, never skip.
+ */
+export type V8CacheHit = {
+  kind: 'hit';
+  value: unknown;
+  bytes: number;
+  paths?: readonly string[];
+};
+export type V8CacheSkip = { kind: 'skip'; bytes: number; paths: readonly string[] };
 export type V8CacheLoad = V8CacheHit | V8CacheSkip;
 export type V8CacheInspection = { paths: readonly string[] };
 
@@ -294,20 +359,29 @@ export const tryLoadV8Cache = async (
     const payload = await readVerifiedPayload(fh, meta, pathRaw);
     if (!payload) return undefined;
 
-    if (wantPaths && wantPaths.size > 0 && meta.pathBytes > 0) {
+    // Parsed once and reused for both the skip decision and the returned
+    // listing, so a caller that memoizes it is trusting exactly the bytes this
+    // function was already willing to skip on. Anything that fails these checks
+    // stays `undefined` and falls through to the load.
+    let listedPaths: readonly string[] | undefined;
+    if (meta.pathBytes > 0) {
       const listed = parseCachePathListing(pathRaw);
-      if (
-        listed !== null &&
-        listed.length === meta.pathCount &&
-        listed.length > 0 &&
-        !listed.some((p) => wantPaths.has(p))
-      ) {
-        return { kind: 'skip', bytes: st.size };
+      if (listed !== null && listed.length === meta.pathCount && listed.length > 0) {
+        listedPaths = listed;
       }
+    }
+
+    if (
+      wantPaths &&
+      wantPaths.size > 0 &&
+      listedPaths &&
+      !listedPaths.some((p) => wantPaths.has(p))
+    ) {
+      return { kind: 'skip', bytes: st.size, paths: listedPaths };
     }
     const value = v8.deserialize(payload);
     if (internPool) internGraphStrings(value, internPool);
-    return { kind: 'hit', value, bytes: st.size };
+    return { kind: 'hit', value, bytes: st.size, paths: listedPaths };
   } catch (err) {
     if (!isEnoent(err)) {
       logger.debug({ err, filePath }, 'v8 cache: load failed; treating as miss');

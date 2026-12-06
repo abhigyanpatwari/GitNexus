@@ -26,6 +26,7 @@ vi.mock('../../src/core/tree-sitter/parser-loader.js', async (importOriginal) =>
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { SupportedLanguages } from 'gitnexus-shared';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import { runChunkedParseAndResolve } from '../../src/core/ingestion/pipeline-phases/parse-impl.js';
 import * as parserLoader from '../../src/core/tree-sitter/parser-loader.js';
@@ -63,6 +64,21 @@ describe('native parser availability — unavailable language is skipped, not cr
     );
   };
 
+  const runWithObjectiveCHeader = () => {
+    const rel = 'App.h';
+    fs.writeFileSync(path.join(repoDir, rel), '@interface App : NSObject\n@end\n');
+    const scanned = [{ path: rel, size: fs.statSync(path.join(repoDir, rel)).size }];
+    return runChunkedParseAndResolve(
+      createKnowledgeGraph(),
+      scanned,
+      [rel],
+      1,
+      repoDir,
+      Date.now(),
+      () => {},
+    );
+  };
+
   it('skips the Swift file without crashing (and without spawning a pool) when its parser is unavailable', async () => {
     vi.mocked(parserLoader.isLanguageAvailable).mockReturnValue(false);
     // The only file is filtered out before dispatch, so the parse phase
@@ -85,5 +101,66 @@ describe('native parser availability — unavailable language is skipped, not cr
           r.msg.includes('swift parser not available'),
       );
     expect(warned).toBe(true);
+  });
+
+  it('names the published package in the rebuild hint: @eagleoutice/tree-sitter-r for R, tree-sitter-<language> otherwise', async () => {
+    cap = _captureLogger();
+    vi.mocked(parserLoader.isLanguageAvailable).mockReturnValue(false);
+    fs.writeFileSync(path.join(repoDir, 'a.R'), 'f <- function(x) x\n');
+    fs.writeFileSync(path.join(repoDir, 'App.swift'), 'class A {}\n');
+    const scanned = ['a.R', 'App.swift'].map((rel) => ({
+      path: rel,
+      size: fs.statSync(path.join(repoDir, rel)).size,
+    }));
+    await runChunkedParseAndResolve(
+      createKnowledgeGraph(),
+      scanned,
+      ['a.R', 'App.swift'],
+      1,
+      repoDir,
+      Date.now(),
+      () => {},
+    );
+    const skipped = cap
+      .records()
+      .map((record) => record.msg)
+      .filter((msg): msg is string => typeof msg === 'string' && msg.startsWith('Skipping 1 '));
+    expect(skipped).toEqual(
+      expect.arrayContaining([
+        'Skipping 1 r file(s) — r parser not available (native binding may not have built). Try: npm rebuild @eagleoutice/tree-sitter-r, then analyze --force',
+        'Skipping 1 swift file(s) — swift parser not available (native binding may not have built). Try: npm rebuild tree-sitter-swift, then analyze --force',
+      ]),
+    );
+  });
+
+  it('admits a content-classified Objective-C header when only C++ is unavailable', async () => {
+    vi.mocked(parserLoader.isLanguageAvailable).mockImplementation(
+      (language) => language === SupportedLanguages.ObjectiveC,
+    );
+
+    const result = await runWithObjectiveCHeader();
+
+    expect(result.usedWorkerPool).toBe(true);
+  });
+
+  it('skips a content-classified Objective-C header when only its parser is unavailable', async () => {
+    cap = _captureLogger();
+    vi.mocked(parserLoader.isLanguageAvailable).mockImplementation(
+      (language) => language !== SupportedLanguages.ObjectiveC,
+    );
+
+    const result = await runWithObjectiveCHeader();
+
+    expect(result.usedWorkerPool).toBe(false);
+    expect(
+      cap
+        .records()
+        .some(
+          (record) =>
+            typeof record.msg === 'string' &&
+            record.msg.includes('Skipping 1 objective-c file(s)') &&
+            record.msg.includes('objective-c parser not available'),
+        ),
+    ).toBe(true);
   });
 });

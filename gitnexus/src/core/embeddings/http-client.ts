@@ -12,8 +12,10 @@
  */
 
 import { chunk } from '../../lib/utils.js';
+import { parseTruthyEnv } from '../ingestion/utils/env.js';
 import {
   CircuitOpenError,
+  getBreaker,
   ResilientFetchExhaustedError,
   isTerminalNetworkError,
   resilientFetch,
@@ -39,11 +41,52 @@ interface HttpConfig {
   retryCapMs: number;
   minIntervalMs: number;
   timeoutMs: number;
+  retryTimeouts: boolean;
   requestDimensions?: number;
 }
 
 export interface EmbeddingRequestOptions {
   signal?: AbortSignal;
+  /** Encoded successful response bound, reserved by the calling job. */
+  maxResponseBytes?: number;
+}
+
+// A local resource limit aborts the request without retrying or penalising
+// endpoint health. resilientFetch treats AbortError DOMExceptions as neutral.
+class EmbeddingResponseBudgetError extends DOMException {
+  constructor(message: string) {
+    super(message, 'AbortError');
+  }
+}
+
+/** Bound encoded bytes before JSON decoding; Content-Length alone is untrusted. */
+async function readEmbeddingResponse(response: Response, maximum?: number): Promise<unknown> {
+  if (maximum === undefined) return response.json();
+  if (!Number.isSafeInteger(maximum) || maximum < 1)
+    throw new Error('Invalid embedding response byte limit');
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Embedding response has no body');
+  let complete = false;
+  try {
+    const declared = response.headers.get('content-length');
+    if (declared !== null && Number(declared) > maximum)
+      throw new EmbeddingResponseBudgetError('Embedding response exceeds its resource budget');
+    const bytes = Buffer.allocUnsafe(maximum);
+    let size = 0;
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      if (next.value.byteLength > maximum - size)
+        throw new EmbeddingResponseBudgetError('Embedding response exceeds its resource budget');
+      bytes.set(next.value, size);
+      size += next.value.byteLength;
+    }
+    complete = true;
+    return JSON.parse(new TextDecoder().decode(bytes.subarray(0, size)));
+  } finally {
+    if (!complete) await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 let lastHttpRequestStartedAt: number | undefined;
@@ -61,6 +104,11 @@ const parsePositiveIntegerEnv = (name: string, fallback: number, max: number): n
   }
   return parsed;
 };
+
+/** Embedding requests kept in flight at once. Pacing, retries and the circuit
+ * breaker still apply to each request; set 1 for a strictly serial endpoint. */
+export const httpEmbeddingConcurrency = (): number =>
+  parsePositiveIntegerEnv('GITNEXUS_EMBEDDING_CONCURRENCY', 4, 64);
 
 const parseNonNegativeIntegerEnv = (name: string, fallback: number, max: number): number => {
   const raw = process.env[name];
@@ -202,6 +250,12 @@ const readConfig = (): HttpConfig | null => {
       DEFAULT_HTTP_TIMEOUT_MS,
       MAX_HTTP_TIMEOUT_MS,
     ),
+    // A boolean toggle, so it takes the repo's truthy convention (`1`/`true`/
+    // `yes`) and falls back to the documented default on anything else. The
+    // integer parser this used throws on a non-digit, which turned the
+    // conventional `=true` into a hard failure of every embedding call rather
+    // than either enabling the flag or leaving it off.
+    retryTimeouts: parseTruthyEnv(process.env.GITNEXUS_EMBEDDING_RETRY_TIMEOUTS),
     requestDimensions,
   };
 };
@@ -281,9 +335,12 @@ const sanitizeReason = (reason: string, url: string, apiKey?: string): string =>
  * underlying reason) is what the CLI surfaces to the user. See #2385.
  */
 export class HttpEmbeddingError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
+  readonly status?: number;
+
+  constructor(message: string, options?: { cause?: unknown; status?: number }) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = 'HttpEmbeddingError';
+    this.status = options?.status;
   }
 }
 
@@ -338,6 +395,36 @@ class RetryableEmbeddingBodyError extends Error {
   }
 }
 
+class RetryableEmbeddingTimeoutError extends Error {
+  constructor(
+    readonly timeoutMs: number,
+    options?: { cause?: unknown },
+  ) {
+    super(
+      `Embedding request timed out after ${timeoutMs}ms`,
+      options?.cause !== undefined ? { cause: options.cause } : undefined,
+    );
+    this.name = 'RetryableEmbeddingTimeoutError';
+  }
+}
+
+/** Re-wrap an opt-in TimeoutError so `resilientFetch` retries it. Abort stays terminal. */
+const throwIfRetryableTimeout = (
+  err: unknown,
+  retryTimeouts: boolean,
+  callerAborted: boolean | undefined,
+  timeoutMs: number,
+): void => {
+  if (
+    retryTimeouts &&
+    !callerAborted &&
+    isTerminalNetworkError(err) &&
+    err.name === 'TimeoutError'
+  ) {
+    throw new RetryableEmbeddingTimeoutError(timeoutMs, { cause: err });
+  }
+};
+
 /**
  * Build the message for a 2xx body carrying the wrong number of vectors.
  *
@@ -383,7 +470,13 @@ const httpEmbedBatch = async (
   retryCapMs = HTTP_RETRY_CAP_MS,
   minIntervalMs = 0,
   timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
+  retryTimeouts = false,
 ): Promise<EmbeddingItem[]> => {
+  if (
+    requestOptions.maxResponseBytes !== undefined &&
+    (!Number.isSafeInteger(requestOptions.maxResponseBytes) || requestOptions.maxResponseBytes < 1)
+  )
+    throw new Error('Invalid embedding response byte limit');
   const requestBody: {
     input: string[];
     model: string;
@@ -424,6 +517,15 @@ const httpEmbedBatch = async (
   let parsed: EmbeddingItem[] | undefined;
   try {
     throwIfAborted(requestOptions.signal);
+    const breaker = getBreaker(HTTP_BREAKER_KEY);
+    const probeDeadline = performance.now() + timeoutMs;
+    // A recovering endpoint admits one probe. Its window peers wait locally
+    // instead of turning a healthy resume into failed provider work.
+    while (breaker.getState() === 'half-open' && breaker.isProbeInFlight()) {
+      const remaining = probeDeadline - performance.now();
+      if (remaining <= 0) throw new CircuitOpenError(1_000, HTTP_BREAKER_KEY);
+      await abortableSleep(Math.min(1_000, remaining), requestOptions.signal);
+    }
     resp = await resilientFetch(
       url,
       {
@@ -442,7 +544,13 @@ const httpEmbedBatch = async (
           const signal = requestOptions.signal
             ? AbortSignal.any([requestOptions.signal, timeoutSignal])
             : timeoutSignal;
-          const attemptResp = await globalThis.fetch(input, { ...init, signal });
+          let attemptResp: Response;
+          try {
+            attemptResp = await globalThis.fetch(input, { ...init, signal });
+          } catch (err) {
+            throwIfRetryableTimeout(err, retryTimeouts, requestOptions.signal?.aborted, timeoutMs);
+            throw err;
+          }
           // Non-OK bodies are none of our business: hand the response straight
           // back so `resilientFetch` keeps classifying 4xx/5xx/429 unchanged.
           if (!attemptResp.ok) return attemptResp;
@@ -456,20 +564,33 @@ const httpEmbedBatch = async (
           // and the same breaker accounting as any other endpoint fault (#2790).
           let payload: { data: EmbeddingItem[] };
           try {
-            payload = (await attemptResp.json()) as { data: EmbeddingItem[] };
+            payload = (await readEmbeddingResponse(
+              attemptResp,
+              requestOptions.maxResponseBytes,
+            )) as {
+              data: EmbeddingItem[];
+            };
           } catch (err) {
+            if (err instanceof EmbeddingResponseBudgetError)
+              throw new EmbeddingResponseBudgetError(
+                `Embedding endpoint exceeded its ${requestOptions.maxResponseBytes}-byte response budget (${safeUrl(url)}, batch ${batchIndex})`,
+              );
             // Not every `.json()` rejection is a parse error: the per-attempt
             // signal (`AbortSignal.any([caller, AbortSignal.timeout(...)])`) is
             // wired to the body stream, so a stalled body rejects with the abort
-            // reason. Re-raise those untouched — `isTerminalNetworkError` is
-            // `resilientFetch`'s own predicate, so this test agrees with
-            // `classifyOutcome` by construction. Wrapping one would flip its
-            // verdict from `terminal-network` (returned without retry AND
-            // without touching the breaker, via `recordNeutral()`) to
-            // `retryable-network` (retried, then `breaker.recordFailure()`): the
-            // same timeout would take 3 attempts instead of 1, count toward the
-            // process-global `embeddings-http` breaker, and reach the operator as
-            // "unparseable response" so they never reach for the timeout knob.
+            // reason. Re-raise AbortError (and TimeoutError when retry is off)
+            // untouched — `isTerminalNetworkError` is `resilientFetch`'s own
+            // predicate, so this test agrees with `classifyOutcome` by
+            // construction. Wrapping one would flip its verdict from
+            // `terminal-network` (returned without retry AND without touching
+            // the breaker, via `recordNeutral()`) to `retryable-network`
+            // (retried, then `breaker.recordFailure()`): the same timeout would
+            // take 3 attempts instead of 1, count toward the process-global
+            // `embeddings-http` breaker, and reach the operator as "unparseable
+            // response" so they never reach for the timeout knob.
+            // Opt-in `GITNEXUS_EMBEDDING_RETRY_TIMEOUTS=1` is the exception:
+            // TimeoutError is re-wrapped so the existing retry loop can retry it.
+            throwIfRetryableTimeout(err, retryTimeouts, requestOptions.signal?.aborted, timeoutMs);
             if (isTerminalNetworkError(err)) throw err;
             throw new RetryableEmbeddingBodyError(unparseableMessage(), { cause: err });
           }
@@ -502,6 +623,9 @@ const httpEmbedBatch = async (
       },
     );
   } catch (err) {
+    if (err instanceof EmbeddingResponseBudgetError) {
+      throw new HttpEmbeddingError(err.message, { cause: err });
+    }
     if (
       requestOptions.signal?.aborted ||
       (err instanceof DOMException && err.name === 'AbortError')
@@ -516,6 +640,12 @@ const httpEmbedBatch = async (
     // text must never reach the `sanitizeReason` fallback and leak to stderr.
     if (err instanceof RetryableEmbeddingBodyError) {
       throw new HttpEmbeddingError(err.terminalMessage, { cause: err.cause });
+    }
+    if (err instanceof RetryableEmbeddingTimeoutError) {
+      throw new HttpEmbeddingError(
+        `${err.message} after ${maxAttempts} attempt(s) (${safeUrl(url)}, batch ${batchIndex})`,
+        { cause: err.cause },
+      );
     }
     if (err instanceof CircuitOpenError) {
       throw new HttpEmbeddingError(
@@ -532,7 +662,7 @@ const httpEmbedBatch = async (
     if (err instanceof ResilientFetchExhaustedError) {
       throw new HttpEmbeddingError(
         `Embedding endpoint returned ${err.response.status} (${safeUrl(url)}, batch ${batchIndex})`,
-        { cause: err },
+        { cause: err, status: err.response.status },
       );
     }
     const reason = sanitizeReason(err instanceof Error ? err.message : String(err), url, apiKey);
@@ -549,6 +679,7 @@ const httpEmbedBatch = async (
     // a terminal client error (4xx other than 429).
     throw new HttpEmbeddingError(
       `Embedding endpoint returned ${resp.status} (${safeUrl(url)}, batch ${batchIndex})`,
+      { status: resp.status },
     );
   }
 
@@ -594,6 +725,7 @@ export const httpEmbed = async (
       config.retryCapMs,
       config.minIntervalMs,
       config.timeoutMs,
+      config.retryTimeouts,
     );
 
     // Defensive backstop, deliberately kept: `httpEmbedBatch` now rejects a
@@ -669,6 +801,7 @@ export const httpEmbedQuery = async (
     config.retryCapMs,
     config.minIntervalMs,
     config.timeoutMs,
+    config.retryTimeouts,
   );
   // Defensive backstop like the `httpEmbed` one above: an empty `data` array is
   // now a cardinality mismatch (0 vectors for 1 text) rejected and retried

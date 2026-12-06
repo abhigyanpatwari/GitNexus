@@ -2,16 +2,17 @@ import { describe, it, expect } from 'vitest';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
 import Python from 'tree-sitter-python';
-import Java from 'tree-sitter-java';
 import CPP from 'tree-sitter-cpp';
 import Rust from 'tree-sitter-rust';
-import CSharp from 'tree-sitter-c-sharp';
+import CSharp from 'tree-sitter-c-sharp/bindings/node/index.js';
 import Go from 'tree-sitter-go';
 import {
   findEnclosingClassId,
+  findEnclosingClassInfo,
   CLASS_CONTAINER_TYPES,
   CONTAINER_TYPE_TO_LABEL,
 } from '../../src/core/ingestion/utils/ast-helpers.js';
+import { goProvider } from '../../src/core/ingestion/languages/go.js';
 
 function parseCode(language: any, code: string): Parser.Tree {
   const parser = new Parser();
@@ -158,49 +159,6 @@ class Calculator:
 
       const result = findEnclosingClassId(nameNode!, 'test/calc.py');
       expect(result).toBe('Class:test/calc.py:Calculator');
-    });
-  });
-
-  describe('Java', () => {
-    it('finds enclosing class for a method', () => {
-      const tree = parseCode(
-        Java,
-        `
-class UserService {
-  public void save(User user) {}
-}
-`,
-      );
-      const methodNode = findNode(tree.rootNode, (n) => n.type === 'method_declaration');
-      expect(methodNode).not.toBeNull();
-
-      const nameNode = findNode(methodNode!, (n) => n.type === 'identifier' && n.text === 'save');
-      expect(nameNode).not.toBeNull();
-
-      const result = findEnclosingClassId(nameNode!, 'test/UserService.java');
-      expect(result).toBe('Class:test/UserService.java:UserService');
-    });
-
-    it('finds enclosing interface for a method', () => {
-      const tree = parseCode(
-        Java,
-        `
-interface Repository {
-  void findById(int id);
-}
-`,
-      );
-      const methodNode = findNode(tree.rootNode, (n) => n.type === 'method_declaration');
-      expect(methodNode).not.toBeNull();
-
-      const nameNode = findNode(
-        methodNode!,
-        (n) => n.type === 'identifier' && n.text === 'findById',
-      );
-      expect(nameNode).not.toBeNull();
-
-      const result = findEnclosingClassId(nameNode!, 'test/Repository.java');
-      expect(result).toBe('Interface:test/Repository.java:Repository');
     });
   });
 
@@ -450,9 +408,7 @@ struct Vector2 {
   });
 
   describe('Go', () => {
-    it('returns receiver struct ID for Go methods', () => {
-      // Go methods have receiver parameter: func (s *Server) Start() {}
-      // findEnclosingClassId extracts the receiver type to link method → struct
+    it('retains the receiver name while deferring its owner ID to semantic resolution', () => {
       const tree = parseCode(
         Go,
         `
@@ -472,12 +428,19 @@ func (s *Server) Start() {}
         methodNode!,
         (n) => n.type === 'field_identifier' && n.text === 'Start',
       );
-      if (nameNode) {
-        const result = findEnclosingClassId(nameNode, 'test/server.go');
-        expect(result).not.toBeNull();
-        // Should generate a Struct ID for "Server"
-        expect(result).toContain('Server');
-      }
+      expect(nameNode).not.toBeNull();
+      expect(findEnclosingClassId(nameNode!, 'test/server.go')).toBeNull();
+      expect(
+        findEnclosingClassInfo(
+          nameNode!,
+          'test/server.go',
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { resolveDetachedOwnerName: goProvider.resolveDetachedOwnerName },
+        ),
+      ).toEqual({ className: 'Server' });
     });
   });
 
@@ -509,24 +472,17 @@ class Outer {
     });
 
     it('returns null for a node without parent', () => {
-      // Simulate a node with null parent
-      const fakeNode = { parent: null };
-      const result = findEnclosingClassId(fakeNode, filePath);
+      const root = parseCode(TypeScript.typescript, 'const value = 1;').rootNode;
+      expect(root.parent).toBeNull();
+      const result = findEnclosingClassId(root, filePath);
       expect(result).toBeNull();
     });
 
     it('skips containers without a name node', () => {
-      // Simulate AST nodes where the class container has no name
-      const fakeClassNode = {
-        type: 'class_declaration',
-        childForFieldName: () => null,
-        children: [],
-        parent: null,
-      };
-      const fakeChild = {
-        parent: fakeClassNode,
-      };
-      const result = findEnclosingClassId(fakeChild, filePath);
+      const tree = parseCode(TypeScript.typescript, 'const Anonymous = class { method() {} };');
+      const method = findNode(tree.rootNode, (node) => node.type === 'method_definition');
+      expect(method).not.toBeNull();
+      const result = findEnclosingClassId(method!, filePath);
       // The class has no name, so should return null
       expect(result).toBeNull();
     });

@@ -1,4 +1,5 @@
 import type { KnowledgeGraph } from '../core/graph/types.js';
+import type { RelationshipIntegrityReceipt } from '../core/graph/relationship-integrity.js';
 import { CommunityDetectionResult } from '../core/ingestion/community-processor.js';
 import { ProcessDetectionResult } from '../core/ingestion/process-processor.js';
 import type { ResolutionOutcome } from '../core/ingestion/scope-resolution/resolution-outcome.js';
@@ -8,11 +9,16 @@ import type { GraphEmitManifest } from '../core/lbug/graph-emit-sink.js';
 
 // CLI-specific: in-memory result with graph + detection results
 export interface PipelineResult {
+  relationshipIntegrity?: RelationshipIntegrityReceipt;
+  /** Sparse provider tags for source rows that depend on project configuration. */
+  fileParseContexts?: ReadonlyMap<string, string>;
   graph: KnowledgeGraph;
   /** Absolute path to the repo root — used for lazy file reads during LadybugDB loading */
   repoPath: string;
   /** Total files scanned (for stats) */
   totalFileCount: number;
+  /** Source bytes from the filesystem scan, before COPY expands file and symbol text. */
+  scannedFileBytes?: number;
   communityResult?: CommunityDetectionResult;
   processResult?: ProcessDetectionResult;
   /**
@@ -34,6 +40,14 @@ export interface PipelineResult {
    */
   resolutionOutcomes: readonly ResolutionOutcome[];
   /**
+   * Caller node id → simple names of every callee it has a CALLS edge to, read
+   * through the streaming sink when one was active (the raw graph holds no
+   * streamed edge). Denominator for the name-fallback census
+   * (`countCallsByLanguage`), so a guess count can be read as a share of the
+   * call graph. Absent only when scope resolution did not run.
+   */
+  resolvedCalleeNamesByCaller?: ReadonlyMap<string, ReadonlySet<string>>;
+  /**
    * Interfaces whose structural-satisfaction check could not be completed
    * (#2873). Empty for languages with no structural detection.
    *
@@ -46,7 +60,7 @@ export interface PipelineResult {
   /**
    * True if a worker pool was actually constructed for this run. The worker
    * pool is the sole parse path (sequential parsing was removed). False means
-   * no pool was needed: either there were no parseable files, or every chunk
+   * no pool was needed: either there were no parseable files, or every file
    * was a parse-cache hit and the cached worker output was replayed without
    * spawning workers (a warm all-cache-hit run, #2038). Primarily a test
    * affordance so regression suites can prove the pool engaged.
@@ -54,7 +68,7 @@ export interface PipelineResult {
   usedWorkerPool: boolean;
   /** Files actually dispatched to parser workers after parse-cache lookup. */
   reparsedFileCount: number;
-  /** Files restored from parse-cache chunks without parser-worker dispatch. */
+  /** Files restored from per-file parse-cache entries without parser-worker dispatch. */
   parseCacheHitFileCount?: number;
   /** Files omitted from scope-resolution while the rest of analysis continued. */
   scopeExtractionFailures: readonly string[];

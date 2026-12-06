@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { RENAMED_SKILL_DIRS } from '../../src/cli/setup.js';
 import { STANDARD_SKILL_CATALOG, type StandardSkillName } from '../../src/cli/standard-skills.js';
+import { getResourceDefinitions, getResourceTemplates } from '../../src/mcp/resources.js';
 
 // The engineering skill family is authored once under .claude/skills/ and
 // shipped as byte-identical copies through the npm package's skills/ directory
@@ -114,6 +115,38 @@ describe.each(STANDARD_SKILL_NAMES)('standard skill distribution for %s', (name)
 });
 
 describe('intended standard-skill improvements stay in every applicable copy', () => {
+  it.each([
+    'gitnexus-exploring',
+    'gitnexus-debugging',
+    'gitnexus-impact-analysis',
+    'gitnexus-refactoring',
+  ] as const)('binds MCP call examples to the repository in %s', (name) => {
+    for (const file of standardSkillCopies(name)) {
+      const content = fs.readFileSync(file, 'utf-8');
+      const calls = content.match(
+        /\b(?:query|context|trace|cypher|impact|rename|detect_changes)\(\{[^}]*\}\)/g,
+      );
+      expect(calls?.length, file).toBeGreaterThan(0);
+      for (const call of calls ?? []) {
+        expect(call, file).toContain('repo: "my-app"');
+      }
+    }
+  });
+
+  it.each(['gitnexus-refactoring', 'gitnexus-impact-analysis'] as const)(
+    'ships byte-identical %s guidance in every distribution',
+    (name) => {
+      const canonical = fs.readFileSync(
+        path.join(REPO_ROOT, '.claude', 'skills', name, 'SKILL.md'),
+      );
+      const copies = standardSkillCopies(name);
+      expect(copies).toHaveLength(4);
+      for (const file of copies) {
+        expect(fs.readFileSync(file).equals(canonical), file).toBe(true);
+      }
+    },
+  );
+
   it('documents the PDG analyze flag in every CLI copy', () => {
     for (const file of standardSkillCopies('gitnexus-cli')) {
       expect(fs.readFileSync(file, 'utf-8')).toContain('`--pdg`');
@@ -126,8 +159,8 @@ describe('intended standard-skill improvements stay in every applicable copy', (
     }
   });
 
-  // These copies are NOT byte-compared (only the engineering FAMILY above is),
-  // so a runner added to resolve-analyze-cmd.cjs can silently miss them. The
+  // These CLI copies are not byte-compared, so a runner added to
+  // resolve-analyze-cmd.cjs can silently miss them. The
   // audience that most needs bunx documented — a bun-only machine with no npm,
   // npx or pnpm — is exactly the one an npx/pnpm-only bootstrap line strands.
   it('documents the bunx runner and bootstrap in every CLI copy', () => {
@@ -143,7 +176,7 @@ describe('intended standard-skill improvements stay in every applicable copy', (
       'node .gitnexus/run.cjs impact <symbol> --direction upstream --repo .',
       'node .gitnexus/run.cjs detect-changes --scope all --repo .',
       'replace `node .gitnexus/run.cjs` with `npx gitnexus`',
-      'detect_changes({scope: "all"})',
+      'detect_changes({scope: "all", repo: "my-app"})',
     ];
     for (const file of standardSkillCopies('gitnexus-impact-analysis')) {
       const content = fs.readFileSync(file, 'utf-8');
@@ -158,12 +191,14 @@ describe('intended standard-skill improvements stay in every applicable copy', (
   // This assertion exists because its absence let real drift ship: the canonical
   // `.claude/` copy lost the UNKNOWN block while the plugin mirror kept it, and
   // this suite passed 54/54 with the two copies contradicting each other. The
-  // byte-identical check above covers only the plan/work/review/lfg family, and
-  // the fragment lists are the only guard the standard skills get — so a fragment
-  // that is not listed is a fragment nothing protects.
+  // byte-identical check above preserves the guidance across distributions.
+  // Keep these assertions to pin the policy all copies must carry.
   it('keeps the UNKNOWN-risk guidance in every impact-analysis copy', () => {
     const required = [
-      '| **Zero callers found**         | **UNKNOWN** |',
+      '| UNKNOWN | Empty upstream walk',
+      '| MEDIUM | 5–14 |',
+      '| HIGH | 15–199 |',
+      '| CRITICAL | 200 or more |',
       '`UNKNOWN` is not a low rung on this scale',
       'Confirm with a text search before',
     ];
@@ -199,10 +234,11 @@ describe('intended standard-skill improvements stay in every applicable copy', (
   // line), so the fragments here are the parts every copy shares.
   it('keeps the partial/truncated degradation guidance in every impact-analysis copy', () => {
     const required = [
-      '`partial: true` (a graph query failed) or `truncated: true` (the changed-symbol',
-      'listing was capped)',
-      'a zero there means unseen, not unaffected.',
-      'tick the pre-commit check.',
+      '`partial: true`',
+      '`truncated: true`',
+      '`unmapped_files`',
+      '`incompatible_call_skips`',
+      'investigate incomplete coverage before committing.',
     ];
     const copies = standardSkillCopies('gitnexus-impact-analysis');
     // Guard the guard: an empty copy list would make the loop below vacuous.
@@ -239,6 +275,9 @@ describe('intended standard-skill improvements stay in every applicable copy', (
       '`tool_map`',
       '`group_list`',
       '`group_sync`',
+      '`read_file`',
+      '`grep`',
+      '`refresh_index`',
       '`TAINT_PATH`',
       'Cross-repo (experimental)',
       'Read `gitnexus://repo/{name}/schema` before writing Cypher',
@@ -249,27 +288,113 @@ describe('intended standard-skill improvements stay in every applicable copy', (
     }
   });
 
-  // #2899: the "Inline staleness signal" section was deleted from the
-  // canonical `.claude/` copy by an unrelated commit while the plugin mirror
-  // kept it — the same silent-deletion shape as the UNKNOWN-risk guard above,
-  // just for a hand-authored section instead of the machine-managed block.
-  // Scoped to canonical + plugin only: at the time of writing the npm mirror
-  // (gitnexus/skills/gitnexus-guide.md) already lacks this section as
-  // pre-existing, unrelated drift, so folding it into the loop above would
-  // fail on that unrelated copy instead of guarding this regression.
-  it('keeps the inline-staleness-signal section in the canonical and plugin guide copies', () => {
-    for (const file of [
-      path.join(REPO_ROOT, '.claude', 'skills', 'gitnexus-guide', 'SKILL.md'),
-      path.join(REPO_ROOT, 'gitnexus-claude-plugin', 'skills', 'gitnexus-guide', 'SKILL.md'),
-    ]) {
+  // #2976: guide resource table must list every MCP definition/template URI, or
+  // agents miss supported families when the runtime surface grows.
+  it('lists every MCP resource family in every gitnexus-guide copy (#2976)', () => {
+    const uris = [
+      ...getResourceDefinitions().map((entry) => entry.uri),
+      ...getResourceTemplates().map((entry) => entry.uriTemplate),
+    ];
+    expect(uris.length).toBeGreaterThan(0);
+    for (const file of standardSkillCopies('gitnexus-guide')) {
       const content = fs.readFileSync(file, 'utf-8');
-      expect(content).toContain('### Inline staleness signal');
-      expect(content).toContain('commitsBehind');
+      for (const uri of uris) {
+        expect(content, `${file} missing ${uri}`).toContain(`\`${uri}\``);
+      }
+      expect(content).toContain('### Side effects (mutating / publishing tools)');
     }
   });
 
-  // Same reasoning as the UNKNOWN guard above: these copies are not
-  // byte-compared, so an edit to one copy alone silently ships four
+  // #2976: guide side-effect table must name every mutating MCP surface we document.
+  it('lists mutating MCP tools in every gitnexus-guide side-effects table (#2976)', () => {
+    const required = [
+      '| `group_sync` |',
+      '| `rename` with `dry_run: false` |',
+      '| `refresh_index` |',
+      'GITNEXUS_MCP_ENABLE_REFRESH=1',
+      'Default `dry_run` is **false**',
+      'dry_run: true',
+      'Not available via `gitnexus serve`',
+      'Index, status, clean/remove, wiki, group CLI',
+      'CLI `analyze` / `clean` / `remove` / `wiki`',
+    ];
+    for (const file of standardSkillCopies('gitnexus-guide')) {
+      const content = fs.readFileSync(file, 'utf-8');
+      expect(content).toContain('### Side effects (mutating / publishing tools)');
+      for (const fragment of required) {
+        expect(content, `${file} missing ${fragment}`).toContain(fragment);
+      }
+    }
+  });
+
+  // #2976: CLI skill must warn on write/delete/publish and use runtime embedding keys.
+  it('documents side effects, provenance, and embedding keys in every gitnexus-cli copy (#2976)', () => {
+    const required = [
+      'Execution provenance (floating vs pinned)',
+      'gitnexus@latest',
+      'gitnexus@<package.json version>',
+      'preserveHttpEntry',
+      'Cursor / Claude Code only',
+      'Inspect the configured MCP launcher',
+      'may still fall back',
+      '**Side effect:** writes the knowledge-graph index (LadybugDB)',
+      'GITNEXUS_STORAGE_PATH',
+      'GITNEXUS_STORAGE_ROOT',
+      '### clean — Delete the index',
+      "**Side effect (destructive):** deletes the repo's index storage",
+      "### remove — Delete a registered repo's index by name/path",
+      'Unlike `clean`, the target is any registered alias/name/absolute path',
+      "**Side effect:** writes wiki output under the repo's **index storage** path",
+      'GITNEXUS_STORAGE_PATH',
+      '**Side effect (publication):**',
+      'interactive TTY',
+      'default Yes',
+      'Actually delete (required); without it, preview only',
+      'ambiguous',
+      '### group sync — Rebuild multi-repo contracts',
+      'contracts.json',
+      'bridge.lbug',
+      'GITNEXUS_EMBEDDING_URL',
+      'GITNEXUS_EMBEDDING_MODEL',
+      'GITNEXUS_EMBEDDING_API_KEY',
+      'GITNEXUS_EMBEDDING_DIMS',
+      'GITNEXUS_EMBEDDING_MODEL_ID',
+      'LadybugDB',
+    ];
+    for (const file of standardSkillCopies('gitnexus-cli')) {
+      const content = fs.readFileSync(file, 'utf-8');
+      for (const fragment of required) {
+        expect(content, `${file} missing ${fragment}`).toContain(fragment);
+      }
+      expect(content).not.toContain('OPENAI_API_KEY');
+      expect(content).not.toMatch(/KuzuDB/i);
+    }
+  });
+
+  // #2899 / #3291: every gitnexus-guide distribution documents the with-ref
+  // hot-tool field. A copy that drops the section (or stays on the pre-#3291
+  // "absent when current" contract) ships a silent disagreement about identity.
+  it('keeps the inline-staleness-signal section in every gitnexus-guide copy', () => {
+    for (const file of standardSkillCopies('gitnexus-guide')) {
+      const content = fs.readFileSync(file, 'utf-8');
+      expect(content).toContain('### Inline staleness signal');
+      expect(content).toContain('commitsBehind');
+      // #3256: the field gained `status`, and the `diverged` arm carries no
+      // count — the reason an agent has to read `status` before the number.
+      // #3291: it also gained the indexed ref, and is now emitted for every
+      // status rather than suppressed when the index is current — without the
+      // ref, `current` cannot distinguish an index of the default branch from
+      // one of a feature branch.
+      expect(content).toContain(
+        '{ status, branch?, lastCommit, indexedAt, measuredAgainst, commitsBehind?, hint? }',
+      );
+      expect(content).toContain('"status": "diverged"');
+      expect(content).toContain('"measuredAgainst": "HEAD"');
+    }
+  });
+
+  // Same reasoning as the UNKNOWN guard above: most of these skills are not
+  // byte-compared, so an edit to one copy alone can silently ship four
   // distributions that disagree about whether identity is required. The
   // fragments are matched against whitespace-normalized text because the
   // copies wrap the same sentences at different columns.
@@ -296,6 +421,8 @@ describe('intended standard-skill improvements stay in every applicable copy', (
         'repo: "my-app"',
 
         'bind repo; explicit repo when >1 indexed, ask if ambiguous',
+
+        'Re-analyze only for `behind` or `diverged`',
       ];
       const copies = standardSkillCopies(name);
       expect(copies.length).toBeGreaterThan(1);
@@ -306,10 +433,64 @@ describe('intended standard-skill improvements stay in every applicable copy', (
     },
   );
 
-  it("uses the rename API's text_search vocabulary in every refactoring copy", () => {
+  // Every `code` a failed rename can carry, as thrown in src/mcp/local/rename/*
+  // and gitnexus-shared/src/rename/*, plus the statuses an agent must recover from.
+  const RENAME_RECOVERY_KEYS = [
+    'stale_graph',
+    'source_changed',
+    'unsupported_*',
+    'ambiguous_reference',
+    'incomplete_semantics',
+    'name_collision',
+    'invalid_name',
+    'invalid_argument',
+    'no_locations',
+    'overlapping_edits',
+    'invalid_edit',
+    'duplicate_file',
+    'missing_snapshot',
+    'outside_repository',
+    'source-unavailable',
+    'rename_failed',
+    'write_failed',
+    'application_status: "partial"',
+  ];
+
+  it('documents a recovery step for every rename failure code in every refactoring copy', () => {
     for (const file of standardSkillCopies('gitnexus-refactoring')) {
       const content = fs.readFileSync(file, 'utf-8');
-      expect(content).toContain('text_search');
+      const table = content.slice(content.indexOf('| Result | Next step |'));
+      for (const key of RENAME_RECOVERY_KEYS) expect(table, `${file}: ${key}`).toContain(key);
+    }
+  });
+
+  it('teaches one rename tool with dry_run, not a separate rename_preview, in every copy', () => {
+    for (const name of ['gitnexus-refactoring', 'gitnexus-guide'] as const) {
+      for (const file of standardSkillCopies(name)) {
+        const content = fs.readFileSync(file, 'utf-8');
+        expect(content, file).not.toContain('rename_preview');
+        expect(content, file).toContain('dry_run');
+        expect(content, file).toContain('plan_token');
+      }
+    }
+    for (const file of standardSkillCopies('gitnexus-refactoring')) {
+      const content = fs.readFileSync(file, 'utf-8');
+      expect(content).toContain(
+        'rename({symbol_name: "oldName", new_name: "newName", repo: "my-app", dry_run: true})',
+      );
+      expect(content).toContain(
+        'rename({..., repo: "my-app", dry_run: false, plan_token: "<token from preview>"})',
+      );
+    }
+  });
+
+  it('teaches graph-backed semantic preview in every refactoring copy', () => {
+    for (const file of standardSkillCopies('gitnexus-refactoring')) {
+      const content = fs.readFileSync(file, 'utf-8');
+      expect(content).toContain('gitnexus-semantic');
+      expect(content).not.toContain('tsconfig_path');
+      expect(content).toContain('confidence: "semantic"');
+      expect(content).not.toContain('graph (safe)');
       expect(content).not.toContain('ast_search');
     }
   });
@@ -421,6 +602,18 @@ describe('root AGENTS.md / CLAUDE.md managed block keeps the degraded-detect_cha
   it.each(['AGENTS.md', 'CLAUDE.md'])('%s managed block documents the policy', (file) => {
     const block = extractManagedBlock(file);
     for (const fragment of REQUIRED_FRAGMENTS) expect(block).toContain(fragment);
+  });
+});
+
+// The checked-in blocks must agree with what src/cli/ai-context.ts generates for the
+// one public rename tool: preview with dry_run:true first, then apply with dry_run:false.
+describe('root AGENTS.md / CLAUDE.md managed block teaches the single rename tool', () => {
+  it.each(['AGENTS.md', 'CLAUDE.md'])('%s managed block previews before applying', (file) => {
+    const block = extractManagedBlock(file);
+    expect(block).toContain(
+      'use `rename` with `dry_run: true` first, review the graph-backed semantic spans and coverage, then apply with `dry_run: false`',
+    );
+    expect(block).not.toContain('rename_preview');
   });
 });
 

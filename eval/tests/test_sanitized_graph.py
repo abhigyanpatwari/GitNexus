@@ -64,6 +64,7 @@ def test_graph_environment_is_offline_deterministic_and_ignores_target_gitignore
         sanitized_graph.GRAPH_WORKER_READY_TIMEOUT_MS
     )
     assert int(env["GITNEXUS_WORKER_READY_TIMEOUT_MS"]) >= 60_000
+    assert int(env["GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS"]) == 120_000
     assert "ANTHROPIC_API_KEY" not in env
 
 
@@ -210,6 +211,22 @@ def test_prepare_sanitized_graph_builds_once_from_parentless_tree_and_caches_onl
     assert snapshot.sanitized_head == sanitized_head
     assert snapshot.digest == "graph-digest"
     assert removed == [seed]
+
+
+def test_prepare_sanitized_graph_requires_head_when_given_a_template(tmp_path: Path):
+    with pytest.raises(SandboxError, match="sanitized HEAD"):
+        sanitized_graph.prepare_sanitized_graph(
+            {},
+            repo=tmp_path,
+            resolved_sha="b" * 40,
+            parent=tmp_path,
+            cache=SimpleNamespace(),  # type: ignore[arg-type]
+            claude_bin="claude",
+            bwrap_bin="bwrap",
+            runtime_mounts=(),
+            clone_template=tmp_path,
+            sanitized_head=None,
+        )
 
 
 def test_graph_snapshot_rejects_arm_sanitization_identity_drift(tmp_path: Path):

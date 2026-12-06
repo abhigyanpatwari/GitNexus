@@ -16,13 +16,20 @@
  */
 
 import { createKnowledgeGraph } from '../graph/graph.js';
+import { createRelationshipIntegrityCollector } from '../graph/relationship-integrity.js';
+import { getProviderForFile } from './languages/index.js';
+import type { KnowledgeGraph } from '../graph/types.js';
+import type { RouteHookConfig } from './language-provider.js';
+import { GLOBAL_NAME_FALLBACK_REASON } from '../graph/edge-reasons.js';
 import { GraphEmitSink, type GraphEmitManifest } from '../lbug/graph-emit-sink.js';
 import { type PipelineProgress } from 'gitnexus-shared';
 import { PipelineResult } from '../../types/pipeline.js';
+import type { runScopeResolution } from './scope-resolution/pipeline/run.js';
 import {
   runPipeline,
   getPhaseOutput,
   scanPhase,
+  type ScanOutput,
   structurePhase,
   markdownPhase,
   cobolPhase,
@@ -53,6 +60,12 @@ import {
 } from './pipeline-phases/index.js';
 
 export interface PipelineOptions {
+  /** Protect these previously indexed paths from deletion after an incomplete stat scan. */
+  previouslyIndexedPaths?: ReadonlySet<string>;
+  /** Receive each source site's binding after the scope-resolution phase emits graph edges. */
+  onScopeResolved?: Parameters<typeof runScopeResolution>[0]['onResolved'];
+  /** Cooperative cancellation checked between parser dispatch and graph phases. */
+  signal?: AbortSignal;
   /**
    * Skip MRO, community detection, and process extraction for faster test runs.
    * The `pruneLocalSymbols` phase still runs — it is graph construction (it cleans
@@ -222,13 +235,16 @@ export interface PipelineOptions {
    * call sites.
    */
   workerUrlForTest?: URL;
+  /** Worker entry selected while capturing parser identity, reused by the pool. */
+  parseWorkerUrl?: URL;
+  /** Run-owned transient ParsedFiles, also used when persistent caches are disabled. */
+  parsedFileStorePath?: string;
   /**
    * Incremental-indexing parse cache. When provided:
-   *   - The parse phase looks up each chunk's content hash in
-   *     `parseCache.entries`. On hit, it replays the cached
-   *     `ParseWorkerResult[]` instead of dispatching to workers.
-   *   - On miss, it runs the workers as today and stores the new
-   *     results in `parseCache.entries` keyed by chunk hash.
+   *   - Each file's path, content and parser identity select a complete pair
+   *     of cached facts and scopes, independently of chunk membership.
+   *   - Only misses go to the existing batched worker pool. Workers encode
+   *     file-local output into bounded packs staged for publication.
    * The caller (`run-analyze.ts`) is responsible for loading the cache
    * before the pipeline runs and persisting it after. Cache survives
    * `--force` because keys are content-addressed.
@@ -248,6 +264,17 @@ export interface PipelineOptions {
    * analyze invocations.
    */
   workerPoolSize?: number;
+  /** Admitted ceiling, separate from an explicit worker count so tiny repos retain auto-sizing. */
+  workerResources?: Readonly<{ workers: number; workerHeapMb: number }>;
+  /**
+   * Process-detection budget (#3313). Explicit `maxProcesses` replaces the
+   * dynamic `symbols / 10` formula; the other three replace compiled defaults.
+   * Unset fields keep shipped behavior. `0` is rejected upstream — not unlimited.
+   */
+  maxProcesses?: number;
+  maxProcessBranching?: number;
+  maxProcessTraceDepth?: number;
+  maxEntryPointCandidates?: number;
   /**
    * Number of chunks whose file contents may be read into memory in
    * parallel while the worker pool is busy dispatching the current
@@ -292,6 +319,13 @@ export interface PipelineOptions {
    * traced. Empty/undefined leaves behavior unchanged.
    */
   fetchWrappers?: readonly string[];
+  /**
+   * Declared router-framework aliases and handler-wrapper callees, threaded
+   * from `.gitnexusrc` / `GITNEXUS_RC`. Applied on the main thread by the
+   * provider route hooks — never sent to parse workers, so they never enter a
+   * parse-cache key. Empty/undefined leaves route extraction unchanged.
+   */
+  routeHookConfig?: RouteHookConfig;
 }
 
 // ── Phase registry ─────────────────────────────────────────────────────────
@@ -360,12 +394,25 @@ export function buildPhaseList(options?: PipelineOptions): PipelinePhase[] {
 
 // ── Pipeline orchestrator ─────────────────────────────────────────────────
 
+// The graph keeps this lookup callback alive. Give it its own closure scope so
+// retaining a graph cannot also retain the pipeline's phase results and context.
+const createPipelineGraph = (repoPath: string) => {
+  const integrity = createRelationshipIntegrityCollector(
+    repoPath,
+    (id) => graph.getNode(id),
+    (filePath, text) => getProviderForFile(filePath)?.referenceSourceText?.(text, filePath),
+  );
+  const graph: ReturnType<typeof createKnowledgeGraph> = createKnowledgeGraph(integrity.inspect);
+  return { graph, integrity };
+};
+
 export const runPipelineFromRepo = async (
   repoPath: string,
   onProgress: (progress: PipelineProgress) => void,
   options?: PipelineOptions,
 ): Promise<PipelineResult> => {
-  const graph = createKnowledgeGraph();
+  options?.signal?.throwIfAborted();
+  const { graph, integrity } = createPipelineGraph(repoPath);
   const pipelineStart = Date.now();
 
   // Streamed structural emit (#2680). The sink is a write-routing façade over
@@ -398,29 +445,38 @@ export const runPipelineFromRepo = async (
     options,
     pipelineStart,
     graphEmit: graphEmitSink,
+    recordSourceHash: integrity.recordSourceHash,
   };
 
   let graphEmitManifest: GraphEmitManifest | undefined;
   let results;
   try {
     results = await runPipeline(phases, ctx);
+    options?.signal?.throwIfAborted();
     graphEmitManifest = graphEmitSink?.finalize();
   } finally {
     // Release per-pair fds when the pipeline threw before finalize ran.
     graphEmitSink?.close();
   }
 
+  // Resolved-call index for the name-fallback census: read through the SINK,
+  // whose field-wise scan includes every streamed edge, not through `graph`,
+  // which under streaming holds none of them.
+  const resolvedCalleeNamesByCaller = collectResolvedCalleeNames(graphEmitSink ?? graph, graph);
+
   // Extract final results for the PipelineResult contract
   const {
     totalFiles,
     usedWorkerPool,
     reparsedFileCount,
+    fileParseContexts,
     parseCacheHitFileCount,
     unavailableScopeLanguageFiles,
   } = getPhaseOutput<{
     totalFiles: number;
     usedWorkerPool: boolean;
     reparsedFileCount: number;
+    fileParseContexts: ReadonlyMap<string, string>;
     parseCacheHitFileCount: number;
     unavailableScopeLanguageFiles: number;
   }>(results, 'parse');
@@ -436,8 +492,8 @@ export const runPipelineFromRepo = async (
   const propertyInference = scopeResolutionOutput.propertyInference;
 
   // Presence check, not `!skipGraphPhases`: phases can now be filtered out by
-  // any `enabledWhen` predicate (streamGraphEmit disables communities/processes
-  // too), and `getPhaseOutput` THROWS on a phase that was never resolved. Keying
+  // any `enabledWhen` predicate (`skipGraphPhases` drops communities/processes),
+  // and `getPhaseOutput` THROWS on a phase that was never resolved. Keying
   // off the options flag alone made every filtered-out combination crash here
   // rather than return undefined results.
   if (results.has('communities') && results.has('processes')) {
@@ -459,6 +515,7 @@ export const runPipelineFromRepo = async (
     },
   });
 
+  integrity.logSummary();
   const result: PipelineResult = {
     // The RAW graph, deliberately — NOT `graphEmitSink`. Phases above received
     // the sink so their reads are complete, but `loadGraphToLbug` feeds this to
@@ -469,18 +526,25 @@ export const runPipelineFromRepo = async (
     graph,
     repoPath,
     totalFileCount: totalFiles,
+    scannedFileBytes: getPhaseOutput<ScanOutput>(results, 'scan').scannedFiles.reduce(
+      (bytes, file) => bytes + file.size,
+      0,
+    ),
     graphEmitManifest,
     communityResult,
     processResult,
     resolutionOutcomes,
+    resolvedCalleeNamesByCaller,
     undecidedSatisfaction,
     usedWorkerPool,
     reparsedFileCount,
+    fileParseContexts,
     parseCacheHitFileCount,
     scopeExtractionFailures,
     unavailableScopeLanguageFiles,
     pdgEmitManifest,
     propertyInference,
+    relationshipIntegrity: integrity.snapshot(),
   };
 
   // #3016: hand back a way to run the derived phases `skipDerivedGraphPhases`
@@ -518,3 +582,29 @@ export const runPipelineFromRepo = async (
 
   return result;
 };
+
+/**
+ * Caller node id → the simple names of every callee it has a CALLS edge to.
+ *
+ * `edges` may be the streaming sink or the raw graph; `nodes` is always the raw
+ * graph, which holds every node in both modes (only relationships stream). One
+ * O(E) field-wise pass, allocation-free per edge except for the per-caller set.
+ */
+export function collectResolvedCalleeNames(
+  edges: Pick<KnowledgeGraph, 'forEachRelationshipFields'>,
+  nodes: Pick<KnowledgeGraph, 'getNode'>,
+): ReadonlyMap<string, ReadonlySet<string>> {
+  const out = new Map<string, Set<string>>();
+  edges.forEachRelationshipFields((sourceId, targetId, type, _confidence, reason) => {
+    if (type !== 'CALLS' || reason === GLOBAL_NAME_FALLBACK_REASON) return;
+    const name = nodes.getNode(targetId)?.properties.name;
+    if (typeof name !== 'string' || name === '') return;
+    let names = out.get(sourceId);
+    if (names === undefined) {
+      names = new Set<string>();
+      out.set(sourceId, names);
+    }
+    names.add(name);
+  });
+  return out;
+}

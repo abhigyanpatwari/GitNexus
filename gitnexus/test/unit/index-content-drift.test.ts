@@ -141,6 +141,63 @@ describe('detectIndexContentDrift', () => {
     });
   });
 
+  it('reports a newly ignored file as removed from coverage without deleting it', async () => {
+    const coverage = { maxFileSizeBytes: 512 * 1024 };
+    const repo = makeRepo({
+      'src/keep.js': 'export const keep = 1;\n',
+      'src/omit.js': 'export const omit = 1;\n',
+    });
+    const recorded = await recordCoverage(repo, coverage);
+    expect(recorded).toHaveProperty(['src/omit.js']);
+
+    fs.writeFileSync(path.join(repo, '.gitnexusignore'), 'src/omit.js\n');
+
+    const rescanned = await recordCoverage(repo, coverage);
+    expect(rescanned).not.toHaveProperty(['src/omit.js']);
+    expect(fs.existsSync(path.join(repo, 'src/omit.js'))).toBe(true);
+    expect(await detectIndexContentDrift(repo, recorded, coverage)).toEqual({
+      kind: 'drifted',
+      changed: [],
+      added: [],
+      deleted: ['src/omit.js'],
+    });
+    expect(await detectIndexContentDrift(repo, rescanned, coverage)).toEqual({
+      kind: 'current',
+      coveredFileCount: 1,
+    });
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'reports an incomplete directory scan as unmeasurable instead of deleting coverage',
+    async () => {
+      const coverage = { maxFileSizeBytes: 512 * 1024 };
+      const repo = makeRepo({
+        'visible.js': 'export const visible = 1;\n',
+        'hidden/covered.js': 'export const covered = 1;\n',
+      });
+      const recorded = await recordCoverage(repo, coverage);
+      expect(recorded).toHaveProperty(['hidden/covered.js']);
+
+      const directory = path.join(repo, 'hidden');
+      fs.chmodSync(directory, 0o100);
+      try {
+        // The path is known and the file is readable, but glob cannot list its directory.
+        expect(() => fs.readdirSync(directory)).toThrow();
+        expect(fs.readFileSync(path.join(directory, 'covered.js'), 'utf8')).toContain('covered');
+        expect(await detectIndexContentDrift(repo, recorded, coverage)).toEqual({
+          kind: 'unmeasurable',
+          reason: 'scan-failed',
+        });
+      } finally {
+        fs.chmodSync(directory, 0o700);
+      }
+      expect(await detectIndexContentDrift(repo, recorded, coverage)).toEqual({
+        kind: 'current',
+        coveredFileCount: 2,
+      });
+    },
+  );
+
   it('reports a removed covered file as deleted', async () => {
     const repo = makeRepo({ 'a.js': 'export const a = 1;\n', 'b.js': 'export const b = 2;\n' });
     const recorded = await recordCoverage(repo);
@@ -222,6 +279,52 @@ describe('detectIndexContentDrift', () => {
     // No persisted policy (indexes from before `indexCoverage`): the file is
     // still on disk and hashed, so a later default cap must not call it deleted.
     expect(await detectIndexContentDrift(repo, recorded)).toMatchObject({ kind: 'current' });
+  });
+
+  it('replays the analyze-time dot-directory list, whatever the environment says now', async () => {
+    const repo = makeRepo({
+      'a.js': 'export const a = 1;\n',
+      'pkg/.scallywag/unit.js': 'export const unit = 1;\n',
+    });
+    const policy = { maxFileSizeBytes: 512 * 1024, includeDotDirs: ['.scallywag'] };
+    const recorded = await recordCoverage(repo, { includeDotDirs: policy.includeDotDirs });
+    expect(Object.keys(recorded)).toContain('pkg/.scallywag/unit.js');
+
+    const original = process.env.GITNEXUS_INCLUDE_DOT_DIRS;
+    delete process.env.GITNEXUS_INCLUDE_DOT_DIRS;
+    try {
+      expect(await detectIndexContentDrift(repo, recorded, policy)).toMatchObject({
+        kind: 'current',
+      });
+      fs.writeFileSync(path.join(repo, 'pkg/.scallywag/unit.js'), 'export const unit = 2;\n');
+      expect(await detectIndexContentDrift(repo, recorded, policy)).toMatchObject({
+        kind: 'drifted',
+        changed: ['pkg/.scallywag/unit.js'],
+      });
+    } finally {
+      if (original !== undefined) process.env.GITNEXUS_INCLUDE_DOT_DIRS = original;
+    }
+  });
+
+  it('does not report dot-directory files as added for an index built without the option', async () => {
+    const repo = makeRepo({ 'a.js': 'export const a = 1;\n' });
+    const recorded = await recordCoverage(repo, { includeDotDirs: [] });
+    fs.mkdirSync(path.join(repo, '.scallywag'));
+    fs.writeFileSync(path.join(repo, '.scallywag/unit.js'), 'export const unit = 1;\n');
+
+    const original = process.env.GITNEXUS_INCLUDE_DOT_DIRS;
+    process.env.GITNEXUS_INCLUDE_DOT_DIRS = '.scallywag';
+    try {
+      expect(
+        await detectIndexContentDrift(repo, recorded, { maxFileSizeBytes: 512 * 1024 }),
+      ).toMatchObject({ kind: 'current' });
+    } finally {
+      if (original === undefined) {
+        delete process.env.GITNEXUS_INCLUDE_DOT_DIRS;
+      } else {
+        process.env.GITNEXUS_INCLUDE_DOT_DIRS = original;
+      }
+    }
   });
 
   it('treats a covered file that can no longer be read as changed, not current', async () => {

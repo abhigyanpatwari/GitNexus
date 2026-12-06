@@ -13,9 +13,11 @@
  * on `SemanticModel`, and for the builder itself.
  */
 
-import type { Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { Scope, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 
 export interface WorkspaceResolutionIndex {
+  /** Authoritative provider exports, including transitive exports where supported. */
+  readonly namespaceExportsByFile?: ReadonlyMap<string, ReadonlyMap<string, SymbolDefinition>>;
   /** Class def `nodeId` → that class's `Scope`. */
   readonly classScopeByDefId: ReadonlyMap<string, Scope>;
 
@@ -36,4 +38,10 @@ export interface WorkspaceResolutionIndex {
    *  killer). "First module-local callable in `moduleScopeByFile` order" is the
    *  exact semantics the old scan returned, so it is byte-identical. */
   readonly exportedCallableByName: ReadonlyMap<string, SymbolDefinition>;
+
+  /** Exact callable def `nodeId` → its declared return type binding.
+   * Built from definitions owned by each callable's Function scope, so methods
+   * declared in extension/partial scopes remain addressable even when those
+   * scopes deliberately own no separate class-like definition. */
+  readonly declaredReturnTypeByCallableId: ReadonlyMap<string, TypeRef>;
 }

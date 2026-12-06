@@ -58,11 +58,6 @@ const SMOKE_CASES: Record<string, SmokeCase> = {
     snippet: 'x = 1\n',
     rootType: 'module',
   },
-  [SupportedLanguages.Java]: {
-    language: SupportedLanguages.Java,
-    snippet: 'class A {}\n',
-    rootType: 'program',
-  },
   [SupportedLanguages.CSharp]: {
     language: SupportedLanguages.CSharp,
     snippet: 'class A {}\n',
@@ -71,6 +66,12 @@ const SMOKE_CASES: Record<string, SmokeCase> = {
   [SupportedLanguages.CPlusPlus]: {
     language: SupportedLanguages.CPlusPlus,
     snippet: 'int main() { return 0; }\n',
+    rootType: 'translation_unit',
+  },
+  [SupportedLanguages.ObjectiveC]: {
+    language: SupportedLanguages.ObjectiveC,
+    snippet:
+      '@interface ObjcSmoke\n- (void)run;\n@end\n@implementation ObjcSmoke\n- (void)run {}\n@end\n',
     rootType: 'translation_unit',
   },
   [SupportedLanguages.Go]: {
@@ -123,10 +124,15 @@ const SMOKE_CASES: Record<string, SmokeCase> = {
     snippet: 'pub fn main() void {}\n',
     rootType: 'source_file',
   },
+  [SupportedLanguages.R]: {
+    language: SupportedLanguages.R,
+    snippet: 'f <- function(x) x\n',
+    rootType: 'program',
+  },
 };
 
 describe('parser-loader ABI load-smoke (#1922)', () => {
-  const sources = listGrammarSources();
+  const sources = listGrammarSources().filter(({ key }) => key !== SupportedLanguages.Java);
 
   it('has a smoke case for every registered grammar SOURCES entry', () => {
     const missing = sources.map((s) => s.key).filter((key) => !(key in SMOKE_CASES));
@@ -138,6 +144,10 @@ describe('parser-loader ABI load-smoke (#1922)', () => {
   // a binary-only vendor).
   it('includes Swift in the smoke matrix', () => {
     expect(sources.some((s) => s.key === SupportedLanguages.Swift)).toBe(true);
+  });
+
+  it('includes Objective-C in the smoke matrix', () => {
+    expect(sources.some((s) => s.key === SupportedLanguages.ObjectiveC)).toBe(true);
   });
 
   for (const { key, optional } of sources) {

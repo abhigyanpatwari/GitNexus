@@ -28,7 +28,7 @@
  *
  * That is well short of the ~2.9x a naive `0.17 + 0.83 * 0.21` retained-share
  * calculation suggests, and the gap is deliberate: this sink is *lossless*, so
- * it pays for the {@link streamedIds} dedup Set (one unique id string per
+ * it pays for the {@link streamedIds} dedup Map (one unique id string per
  * streamed edge) and the columns above. An earlier revision hit a bigger number
  * by disabling community detection, process extraction and the taint fixpoint —
  * which is why it could not be the default. 1.3x with nothing traded away is the
@@ -70,7 +70,7 @@
  *    replaced, so the obvious rewrite is not the one that shipped.
  * 3. The remaining ~90 ms was object allocation itself, irreducible while the
  *    read API returns objects — so the five whole-graph scans moved to
- *    `forEachRelationshipFields`, which passes the four fields they actually
+ *    `forEachRelationshipFields`, which passes the five fields they actually
  *    read as primitives and allocates nothing. See
  *    {@link GraphEmitSink.forEachRelationshipFields}.
  *
@@ -99,7 +99,8 @@ import type { KnowledgeGraph } from '../graph/types.js';
 import { DECLARED_RELATION_PAIRS, REL_CSV_HEADER, buildRelRow } from './csv-generator.js';
 import {
   VALID_NODE_TABLES,
-  assertDeclaredPair,
+  checkDeclaredPair,
+  UndeclaredPairCollector,
   relPairKeyFor,
   splitRelPairKey,
 } from './rel-pair-routing.js';
@@ -266,7 +267,7 @@ export class GraphEmitSink implements KnowledgeGraph, GraphEmitControl {
    * a per-pair sorted-run dedup on disk, or hashing ids into a Bloom filter
    * with an exact fallback.
    */
-  private readonly streamedIds = new Set<string>();
+  private readonly streamedIds = new Map<string, number>();
   /**
    * Streamed edges, kept as parallel columns so the sink can still answer a
    * COMPLETE relationship read (see {@link iterRelationships}). Only the four
@@ -282,14 +283,19 @@ export class GraphEmitSink implements KnowledgeGraph, GraphEmitControl {
    * safe because `buildRelRow` never persists `rel.id` and no consumer keys on
    * it (audited).
    *
-   * The dropped `reason`/`step` are safe too, but for a different reason worth
-   * stating: the PERSISTED row keeps their true values, because `buildRelRow` is
-   * handed the original relationship on the way through. Only in-memory reads
-   * see the `'streamed'` placeholder, and the in-pipeline consumers of streamed
-   * edges read neither field. So e.g. the `ACCESSES reason: 'read'|'write'`
-   * distinction that MCP queries rely on survives in the database. A future
-   * in-pipeline consumer needing `reason` or `step` on a streamed edge must add
-   * the column, not trust the placeholder.
+   * `reason` IS now retained, as an interned index — the in-pipeline consumer
+   * this JSDoc anticipated arrived. Process tracing and large-graph community
+   * detection must exclude global-name-fallback edges, which are emitted at
+   * exactly their confidence threshold (0.5) and so cannot be separated by
+   * confidence alone. Interning keeps the cost at one small integer per edge
+   * (the reason vocabulary is a fixed set of literals), not one string.
+   *
+   * `id` and `step` remain dropped. The PERSISTED row keeps `step`'s true value,
+   * because `buildRelRow` is handed the original relationship on the way
+   * through; only in-memory OBJECT reads see the `'streamed'`-era placeholder,
+   * and no in-pipeline consumer of streamed edges reads `step`. A future
+   * in-pipeline consumer needing `step` must add the column, not trust the
+   * placeholder.
    *
    * Node ids are interned; the strings are shared by reference with the node
    * map's, so interning adds bookkeeping, not new text.
@@ -300,6 +306,12 @@ export class GraphEmitSink implements KnowledgeGraph, GraphEmitControl {
   private readonly tgtIx: number[] = [];
   private readonly relTypes: RelationshipType[] = [];
   private readonly confidences: number[] = [];
+  /** Interned reason strings, and the per-edge index into them. The vocabulary
+   *  is a fixed set of emitter literals, so this is O(vocabulary) text plus one
+   *  small integer per edge. */
+  private readonly reasonIds = new Map<string, number>();
+  private readonly reasonByIx: string[] = [];
+  private readonly reasonIx: number[] = [];
   private finalized = false;
   /**
    * Streaming is OFF until {@link beginStreaming} is called by `parse`.
@@ -320,9 +332,11 @@ export class GraphEmitSink implements KnowledgeGraph, GraphEmitControl {
    * swallowed by a caller's try/catch and silently drop the rest of the rows.
    */
   private openFailure: unknown | undefined = undefined;
+  /** Undeclared pairs met while streaming; {@link finalize} fails with all of them. */
+  private readonly undeclared = new UndeclaredPairCollector();
 
   constructor(
-    private readonly real: KnowledgeGraph,
+    private readonly real: KnowledgeGraph & Required<Pick<KnowledgeGraph, 'getRelationship'>>,
     private readonly csvDir: string,
     private readonly chunkRows: number = DEFAULT_EMIT_CHUNK_ROWS,
   ) {
@@ -363,43 +377,73 @@ export class GraphEmitSink implements KnowledgeGraph, GraphEmitControl {
    * so the 200-character id would never be freed and the memory saving would
    * silently fail to materialize. Parsing to numbers severs that link.
    *
-   * Falls back to the full id when the tail is not a numeric `:a:b` form (other
+   * Numeric tails retain up to four coordinates (a complete source span).
+   * Falls back to the full id when the tail is not numeric (other
    * id shapes exist, e.g. `rel:contains:` has no tail). Correctness first: an
    * unrecognized shape is stored exactly, just without the saving.
    */
   private dedupKey(rel: GraphRelationship, srcIx: number, tgtIx: number): string {
-    const afterTarget = rel.id.lastIndexOf(rel.targetId);
-    if (afterTarget >= 0) {
-      const tail = rel.id.slice(afterTarget + rel.targetId.length);
-      if (tail.length === 0) return `${srcIx}|${tgtIx}|${rel.type}`;
-      // `:1483:6` -> two integers. Any non-numeric segment falls through.
-      if (tail.charCodeAt(0) === 58 /* ':' */) {
-        let a = 0;
-        let b = 0;
-        let seen = 0;
-        let ok = true;
-        for (const part of tail.slice(1).split(':')) {
-          const n = Number(part);
-          if (part.length === 0 || !Number.isInteger(n)) {
-            ok = false;
-            break;
-          }
-          if (seen === 0) a = n;
-          else if (seen === 1) b = n;
-          else {
-            ok = false;
-            break;
-          }
-          seen++;
+    // Multiple arrows make the endpoint boundary ambiguous. Preserve the ID
+    // exactly instead of searching every possible split on each insertion.
+    const arrow = rel.id.indexOf('->');
+    if (arrow >= 0 && rel.id.indexOf('->', arrow + 2) >= 0) return `r|${rel.id}`;
+    const pair = `rel:${rel.type}:${rel.sourceId}->${rel.targetId}`;
+    if (!rel.id.startsWith(pair)) return `r|${rel.id}`;
+    const tail = rel.id.slice(pair.length);
+    if (tail.length === 0) return `c|${srcIx}|${tgtIx}|${rel.type}`;
+    if (tail.charCodeAt(0) !== 58 /* ':' */) return `r|${rel.id}`;
+
+    const coordinates: number[] = [];
+    for (const part of tail.slice(1).split(':')) {
+      const n = Number(part);
+      if (
+        part.length === 0 ||
+        !Number.isSafeInteger(n) ||
+        n < 0 ||
+        String(n) !== part ||
+        coordinates.length >= 4
+      )
+        return `r|${rel.id}`;
+      coordinates.push(n);
+    }
+    // Preserve segment count as well as values: point and span identities
+    // must never collapse even when trailing coordinates are zero.
+    return `c|${srcIx}|${tgtIx}|${rel.type}|${coordinates.length}|${coordinates.join('|')}`;
+  }
+
+  /** Probe alternate compact keys after a direct lookup misses. IDs can be
+   * ambiguous when an endpoint itself ends in numeric segments. */
+  private streamedIdentity(rel: GraphRelationship, key: string | undefined): number | undefined {
+    const direct = key === undefined ? undefined : this.streamedIds.get(key);
+    if (direct !== undefined) return direct;
+    const opaque = this.streamedIds.get(`r|${rel.id}`);
+    if (opaque !== undefined || !rel.id.startsWith('rel:')) return opaque;
+    const typeEnd = rel.id.indexOf(':', 4);
+    if (typeEnd < 0) return undefined;
+    const type = rel.id.slice(4, typeEnd) as RelationshipType;
+    const arrow = rel.id.indexOf('->', typeEnd + 1);
+    if (arrow >= 0 && rel.id.indexOf('->', arrow + 2) < 0) {
+      const sourceId = rel.id.slice(typeEnd + 1, arrow);
+      const sourceIx = this.nodeIds.get(sourceId);
+      if (sourceIx === undefined) return undefined;
+      let end = rel.id.length;
+      for (let parts = 0; parts <= 4; parts++) {
+        const targetId = rel.id.slice(arrow + 2, end);
+        const targetIx = this.nodeIds.get(targetId);
+        if (
+          targetIx !== undefined &&
+          (sourceId !== rel.sourceId || targetId !== rel.targetId || type !== rel.type)
+        ) {
+          const key = this.dedupKey({ ...rel, sourceId, targetId, type }, sourceIx, targetIx);
+          const found = this.streamedIds.get(key);
+          if (found !== undefined) return found;
         }
-        // `seen` is part of the key: without it a one-segment tail `:7` (b
-        // defaults to 0) and a two-segment `:7:0` produce the same key, and the
-        // second edge is silently discarded as a duplicate. Distinct ids must
-        // never collapse — that is a lost relationship with no error.
-        if (ok) return `${srcIx}|${tgtIx}|${rel.type}|${seen}|${a}|${b}`;
+        const colon = rel.id.lastIndexOf(':', end - 1);
+        if (colon <= arrow + 2 || !/^\d+$/.test(rel.id.slice(colon + 1, end))) break;
+        end = colon;
       }
     }
-    return rel.id;
+    return undefined;
   }
 
   private internNode(id: string): number {
@@ -423,11 +467,39 @@ export class GraphEmitSink implements KnowledgeGraph, GraphEmitControl {
   }
 
   addRelationship(relationship: GraphRelationship): void {
-    if (!this.armed || RETAINED_REL_TYPES.has(relationship.type)) {
+    if (!this.armed) {
       this.real.addRelationship(relationship);
       return;
     }
-    // Mirror KnowledgeGraph.addRelationship's first-writer-wins dedup.
+    const retained = this.real.getRelationship(relationship.id);
+    if (retained !== undefined) {
+      // The real graph owns validation and duplicate accounting in this case.
+      this.real.addRelationship(relationship);
+      return;
+    }
+    const knownSrc = this.nodeIds.get(relationship.sourceId);
+    const knownTgt = this.nodeIds.get(relationship.targetId);
+    const key =
+      knownSrc === undefined || knownTgt === undefined
+        ? undefined
+        : this.dedupKey(relationship, knownSrc, knownTgt);
+    const previous = this.streamedIdentity(relationship, key);
+    if (previous !== undefined) {
+      const conflictingIdentity =
+        this.nodeIdByIx[this.srcIx[previous]] !== relationship.sourceId ||
+        this.nodeIdByIx[this.tgtIx[previous]] !== relationship.targetId ||
+        this.relTypes[previous] !== relationship.type;
+      this.real.inspectRelationship?.(relationship, true, conflictingIdentity);
+      if (conflictingIdentity) {
+        throw new Error(`Conflicting graph relationship identity: ${relationship.id}`);
+      }
+      return;
+    }
+    if (RETAINED_REL_TYPES.has(relationship.type)) {
+      this.real.addRelationship(relationship);
+      return;
+    }
+    this.real.inspectRelationship?.(relationship, false, false);
 
     // Classify + skip via the SHARED `relPairKeyFor`, not a local copy of its
     // three lines, so the streamed set cannot drift from the whole-graph set
@@ -436,13 +508,18 @@ export class GraphEmitSink implements KnowledgeGraph, GraphEmitControl {
     const pairKey = relPairKeyFor(relationship.sourceId, relationship.targetId, VALID_NODE_TABLES);
     if (pairKey === undefined) return;
 
-    assertDeclaredPair(
-      pairKey,
-      DECLARED_RELATION_PAIRS,
-      relationship.type,
-      relationship.sourceId,
-      relationship.targetId,
-    );
+    if (
+      !checkDeclaredPair(
+        pairKey,
+        DECLARED_RELATION_PAIRS,
+        this.undeclared,
+        relationship.type,
+        relationship.sourceId,
+        relationship.targetId,
+      )
+    ) {
+      return;
+    }
     let writer = this.relWriters.get(pairKey);
     if (writer === undefined) {
       // Cold: once per pair, so decoding the key back into its labels is free.
@@ -459,19 +536,28 @@ export class GraphEmitSink implements KnowledgeGraph, GraphEmitControl {
       }
       this.relWriters.set(pairKey, writer);
     }
-    // Intern first so the dedup key can reuse the indices.
-    const srcIx = this.internNode(relationship.sourceId);
-    const tgtIx = this.internNode(relationship.targetId);
-    const key = this.dedupKey(relationship, srcIx, tgtIx);
-    if (this.streamedIds.has(key)) return;
-    this.streamedIds.add(key);
-
+    // Keep endpoint IDs only for edges that passed the routing gates.
+    const srcIx = knownSrc ?? this.internNode(relationship.sourceId);
+    const tgtIx = knownTgt ?? this.internNode(relationship.targetId);
+    const streamKey = key ?? this.dedupKey(relationship, srcIx, tgtIx);
     writer.addRow(buildRelRow(relationship));
+    // Publish identity only after the row was accepted by the writer.
+    this.streamedIds.set(streamKey, this.srcIx.length);
     if (!PDG_EDGE_TYPES.has(relationship.type)) this.structuralRows++;
     this.srcIx.push(srcIx);
     this.tgtIx.push(tgtIx);
     this.relTypes.push(relationship.type);
     this.confidences.push(relationship.confidence);
+    this.reasonIx.push(this.internReason(relationship.reason));
+  }
+
+  private internReason(reason: string): number {
+    const existing = this.reasonIds.get(reason);
+    if (existing !== undefined) return existing;
+    const ix = this.reasonByIx.length;
+    this.reasonByIx.push(reason);
+    this.reasonIds.set(reason, ix);
+    return ix;
   }
 
   /** Flush + close every writer and return the COPY manifest. Every fd is
@@ -508,6 +594,8 @@ export class GraphEmitSink implements KnowledgeGraph, GraphEmitControl {
           }`,
       );
     }
+
+    this.undeclared.throwIfAny();
 
     return { relsByPair, totalRows, structuralRows: this.structuralRows };
   }
@@ -599,7 +687,13 @@ export class GraphEmitSink implements KnowledgeGraph, GraphEmitControl {
    * with the object-based graph despite holding relationships columnar.
    */
   forEachRelationshipFields(
-    fn: (sourceId: string, targetId: string, type: RelationshipType, confidence: number) => void,
+    fn: (
+      sourceId: string,
+      targetId: string,
+      type: RelationshipType,
+      confidence: number,
+      reason: string,
+    ) => void,
   ): void {
     this.real.forEachRelationshipFields(fn);
     for (let ix = 0; ix < this.srcIx.length; ix++) {
@@ -608,6 +702,7 @@ export class GraphEmitSink implements KnowledgeGraph, GraphEmitControl {
         this.nodeIdByIx[this.tgtIx[ix]],
         this.relTypes[ix],
         this.confidences[ix],
+        this.reasonByIx[this.reasonIx[ix]],
       );
     }
   }
@@ -640,7 +735,7 @@ export class GraphEmitSink implements KnowledgeGraph, GraphEmitControl {
     return this.real.removeNodesByFile(filePath);
   }
   /**
-   * Deliberately conservative. The dedup Set holds compact keys derived from a
+   * Deliberately conservative. The dedup Map holds compact keys derived from a
    * relationship's endpoints ({@link dedupKey}), and a bare id alone cannot be
    * turned back into one — so a streamed edge is not directly identifiable here.
    *

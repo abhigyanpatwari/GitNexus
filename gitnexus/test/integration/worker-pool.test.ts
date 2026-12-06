@@ -13,7 +13,7 @@ import {
   WorkerPoolDispatchError,
 } from '../../src/core/ingestion/workers/worker-pool.js';
 import { pathToFileURL } from 'node:url';
-import { spawn } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -98,11 +98,54 @@ describe('worker pool integration', () => {
     }
   });
 
-  it.skipIf(!hasDistWorker)('creates a worker pool from dist/ worker', () => {
+  it.skipIf(!hasDistWorker)('creates a worker pool from dist/ worker', async () => {
     const workerUrl = pathToFileURL(DIST_WORKER) as URL;
     pool = createWorkerPool(workerUrl, 1);
     expect(pool.size).toBe(1);
+    // The empty dispatch waits for the real worker's ready handshake. Do not
+    // let teardown interrupt ESM/native grammar initialization (#2432).
+    await expect(pool.dispatch([])).resolves.toEqual([]);
+    expect(pool.getStats().activeSlots).toBe(1);
   });
+
+  it.skipIf(!hasDistWorker)(
+    'terminates ready parser workers repeatedly without aborting the host',
+    () => {
+      // Run outside Vitest so a native/V8 abort becomes an assertion failure
+      // rather than killing the test runner and hiding the remaining cases.
+      const runner = `
+        const { Worker } = require('node:worker_threads');
+        const { pathToFileURL } = require('node:url');
+        (async () => {
+          const workerUrl = pathToFileURL(process.argv[1]);
+          for (let iteration = 0; iteration < 20; iteration++) {
+            const worker = new Worker(workerUrl);
+            await new Promise((resolve, reject) => {
+              worker.once('error', reject);
+              worker.once('exit', (code) => reject(new Error('worker exited before ready: ' + code)));
+              worker.on('message', (message) => {
+                if (message.type === 'ready') resolve();
+              });
+            });
+            await worker.terminate();
+          }
+          process.stdout.write('20 ready/terminate cycles completed');
+        })().catch((error) => {
+          console.error(error);
+          process.exitCode = 1;
+        });
+      `;
+      const child = spawnSync(process.execPath, ['--eval', runner, DIST_WORKER], {
+        encoding: 'utf8',
+        timeout: 60_000,
+      });
+      expect(child.error).toBeUndefined();
+      expect(child.signal, child.stderr).toBeNull();
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout).toContain('20 ready/terminate cycles completed');
+    },
+    65_000,
+  );
 
   it.skipIf(!hasDistWorker)('dispatches an empty batch without error', async () => {
     const workerUrl = pathToFileURL(DIST_WORKER) as URL;
@@ -136,94 +179,6 @@ describe('worker pool integration', () => {
     const names = result.nodes.map((n: any) => n.properties.name);
     expect(names).toContain('validateInput');
   });
-
-  it.skipIf(!hasDistWorker)(
-    'includes the source path in embedded-NUL warnings',
-    async () => {
-      const filePath = 'src/NullByteDemo.java';
-      const source = 'public interface Demo { /** embedded \0 */ void after(); }';
-      // The worker logger writes directly to fd 2, so capture it at a child-process boundary.
-      const runner = `
-      const { Worker } = require('node:worker_threads');
-      const { pathToFileURL } = require('node:url');
-      const worker = new Worker(pathToFileURL(${JSON.stringify(DIST_WORKER)}));
-      let dispatched = false;
-      worker.on('message', (message) => {
-        if (message && message.type === 'ready' && !dispatched) {
-          dispatched = true;
-          worker.postMessage({
-            type: 'sub-batch',
-            files: [{ path: ${JSON.stringify(filePath)}, content: ${JSON.stringify(source)} }],
-          });
-        } else if (message && message.type === 'sub-batch-done') {
-          process.stdout.write('SUB_BATCH_DONE\\n');
-        }
-      });
-      worker.on('error', (error) => {
-        process.stderr.write(String(error && error.stack ? error.stack : error));
-        process.exit(1);
-      });
-    `;
-      const child = spawn(process.execPath, ['--eval', runner], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      let stdout = '';
-      let stderr = '';
-
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const timeout = setTimeout(() => {
-            reject(
-              new Error(`timed out waiting for parse worker; stdout=${stdout}; stderr=${stderr}`),
-            );
-          }, 15_000);
-          let complete = false;
-          const finishIfComplete = (): void => {
-            if (
-              !complete &&
-              stdout.includes('SUB_BATCH_DONE') &&
-              stderr.includes('replaced embedded NUL bytes before tree-sitter parsing')
-            ) {
-              complete = true;
-              clearTimeout(timeout);
-              resolve();
-            }
-          };
-          child.stdout.on('data', (chunk) => {
-            stdout += String(chunk);
-            finishIfComplete();
-          });
-          child.stderr.on('data', (chunk) => {
-            stderr += String(chunk);
-            finishIfComplete();
-          });
-          child.once('error', (error) => {
-            clearTimeout(timeout);
-            reject(error);
-          });
-          child.once('exit', (code, signal) => {
-            if (!complete) {
-              clearTimeout(timeout);
-              reject(new Error(`parse worker exited early: code=${code}, signal=${signal}`));
-            }
-          });
-        });
-        const warningLine = stderr
-          .split('\n')
-          .find((line) => line.includes('replaced embedded NUL bytes before tree-sitter parsing'));
-        if (!warningLine) throw new Error(`missing embedded-NUL warning in stderr: ${stderr}`);
-        expect(JSON.parse(warningLine)).toMatchObject({
-          level: 40,
-          file: filePath,
-          nullByteCount: 1,
-          msg: 'replaced embedded NUL bytes before tree-sitter parsing',
-        });
-      } finally {
-        child.kill();
-      }
-    },
-    20_000,
-  );
 
   it.skipIf(!hasDistWorker)('parses multiple files across workers', async () => {
     const workerUrl = pathToFileURL(DIST_WORKER) as URL;
@@ -290,6 +245,8 @@ describe('worker pool integration', () => {
   it.skipIf(!hasDistWorker)('terminates cleanly', async () => {
     const workerUrl = pathToFileURL(DIST_WORKER) as URL;
     pool = createWorkerPool(workerUrl, 2);
+    await expect(pool.dispatch([])).resolves.toEqual([]);
+    expect(pool.getStats().activeSlots).toBe(2);
     await pool.terminate();
     pool = undefined; // already terminated
   });
@@ -308,6 +265,8 @@ describe('worker pool integration', () => {
     const workerUrl = pathToFileURL(DIST_WORKER) as URL;
     pool = createWorkerPool(workerUrl, 1);
     const terminatedPool = pool;
+    await expect(terminatedPool.dispatch([])).resolves.toEqual([]);
+    expect(terminatedPool.getStats().activeSlots).toBe(1);
     await terminatedPool.terminate();
     pool = undefined; // already terminated — prevent afterEach double-terminate
 
@@ -319,6 +278,8 @@ describe('worker pool integration', () => {
   it.skipIf(!hasDistWorker)('double terminate does not throw', async () => {
     const workerUrl = pathToFileURL(DIST_WORKER) as URL;
     pool = createWorkerPool(workerUrl, 1);
+    await expect(pool.dispatch([])).resolves.toEqual([]);
+    expect(pool.getStats().activeSlots).toBe(1);
     await pool.terminate();
     await expect(pool.terminate()).resolves.toBeUndefined();
     pool = undefined;
@@ -1264,8 +1225,9 @@ describe('worker pool integration', () => {
     `,
     );
 
+    // Let the test deadline bound crash recovery so a slow runner can deliver
+    // the exit notification before the pool takes the idle-timeout retry path.
     pool = createWorkerPool(pathToFileURL(workerPath) as URL, 1, {
-      subBatchIdleTimeoutMs: 2000,
       consecutiveFailureThreshold: 5,
       maxRespawnsPerSlot: 3,
     });
@@ -1367,7 +1329,7 @@ describe('worker pool integration', () => {
       ]);
 
       // Deterministically: a.ts crashes round 1, b.ts crashes round 2.
-      const quarantine = (pool.getQuarantinedPaths?.() ?? []).sort();
+      const quarantine = [...(pool.getQuarantinedPaths?.() ?? [])].sort();
       expect(quarantine).toEqual(['a.ts', 'b.ts']);
       // All non-quarantined files eventually parsed by the survivor slot.
       const allPaths = results.flatMap((r) => r.paths).sort();

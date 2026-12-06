@@ -1,0 +1,65 @@
+{
+  "version": 3,
+  "shapes": {
+    "small": {
+      "workload": {
+        "files": 153,
+        "loops": 96,
+        "guards": 80,
+        "moduleCases": 512,
+        "cases": 688,
+        "sourceBytes": 79219,
+        "expectedEdges": 512,
+        "fingerprint": "b16aeacfc796b7e3d09e32c15fc322fcf156ede80a5f20d0e9ae67f6b65ded4f"
+      },
+      "tupleBindings": 112,
+      "narrowingBindings": 80,
+      "captureFingerprint": "95938e41a8df889417711c93425ff19e758adf0f302e80f1bba9b74c03c6fa02",
+      "graphFingerprint": "fbcec1dee34004a73bbe7f7b27081fc13cedb78ad82a219efda70b557d4e3242",
+      "targetFingerprint": "c9795ae91439a1a38494a43557e9a594dfa37e2b0649d71f9f695f94c48c7100",
+      "resolvedEdges": 512
+    },
+    "wide": {
+      "workload": {
+        "files": 609,
+        "loops": 384,
+        "guards": 320,
+        "moduleCases": 2048,
+        "cases": 2752,
+        "sourceBytes": 317837,
+        "expectedEdges": 2048,
+        "fingerprint": "476819fc5357bd3ca5eefc64a4736f6bdb21b57353b45243f83903b81b473d08"
+      },
+      "tupleBindings": 448,
+      "narrowingBindings": 320,
+      "captureFingerprint": "24611007c2b2c7b7bca9006065ef379ed5a5ce29993aea084562196992b18356",
+      "graphFingerprint": "41266491fd29cd7bf2d80e8ef2232671687594f1a3b9ae43e89bdde590c07899",
+      "targetFingerprint": "17300ea23d2c5c66e3a9f002538603e4387b3a8565382294f4bcadac16ccd549",
+      "resolvedEdges": 2048
+    },
+    "dense": {
+      "workload": {
+        "files": 609,
+        "loops": 1536,
+        "guards": 1280,
+        "moduleCases": 8192,
+        "cases": 11008,
+        "sourceBytes": 1172969,
+        "expectedEdges": 8192,
+        "fingerprint": "c0cea0ebb1da8ac0ba368ad9440cc21a2ee67d8ccaa5c4dc88d45c3207da0b0a"
+      },
+      "tupleBindings": 1792,
+      "narrowingBindings": 1280,
+      "captureFingerprint": "1fd43b9540040db8e49bfebea4951bf26b1dac5db4f7033a707c61cb723e7a40",
+      "graphFingerprint": "e72a2f9697fc97d2f33fa70ca5a87246b80e59fcfa81c67e6b4db244b571a63e",
+      "targetFingerprint": "63d991fa7f411c86ece76ccd501bd86ebbec558a38909025d52e8cfa3fbd2b48",
+      "resolvedEdges": 8192
+    }
+  },
+  "budgets": {
+    "breadthCapturePerCase": 1.5,
+    "breadthColdPipelinePerCase": 1.5,
+    "densityCapturePerCase": 1.5,
+    "densityColdPipelinePerCase": 1.5
+  }
+}

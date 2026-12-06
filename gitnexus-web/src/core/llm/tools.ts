@@ -13,12 +13,22 @@
 
 import { tool } from '@langchain/core/tools';
 import { z } from 'zod';
-import { NODE_TABLES, REL_TYPES, scoreImpactRisk, unusedAxesForImpactWalk } from 'gitnexus-shared';
+import {
+  NODE_TABLES,
+  REL_TYPES,
+  escapeCypherString,
+  impactEdgePredicate,
+  GLOBAL_NAME_FALLBACK_REASON,
+  scoreImpactRisk,
+  unusedAxesForImpactWalk,
+} from 'gitnexus-shared';
 import type {
   EnrichedSearchResult,
   GrepOptions,
   GrepResponse,
+  SearchResponse,
 } from '../../services/backend-client';
+import { debugLog } from '../../lib/debug';
 
 /**
  * Tool names registered by createGraphRAGTools — kept in sync with each tool's `name`
@@ -38,6 +48,9 @@ const validLabel = (label: string): boolean => (NODE_TABLES as readonly string[]
 
 const validRelType = (t: string): boolean => (REL_TYPES as readonly string[]).includes(t);
 
+const withSearchWarning = (output: string, warning?: string): string =>
+  warning ? `Search warning: ${warning}\nResults may be incomplete.\n\n${output}` : output;
+
 /**
  * Backend query interface for Graph RAG tools.
  * All queries go through the backend HTTP API.
@@ -47,7 +60,7 @@ export interface GraphRAGBackend {
   search: (
     query: string,
     opts?: { limit?: number; mode?: 'hybrid' | 'semantic' | 'bm25'; enrich?: boolean },
-  ) => Promise<EnrichedSearchResult[]>;
+  ) => Promise<SearchResponse>;
   grep: (pattern: string, limit?: number, opts?: GrepOptions) => Promise<GrepResponse>;
   readFile: (filePath: string) => Promise<string>;
 }
@@ -80,14 +93,21 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
 
       // Step 1: Enriched search via backend (connections, cluster, processes pre-joined)
       let searchResults: EnrichedSearchResult[];
+      let warning: string | undefined;
       try {
-        searchResults = await backendSearch(query, { limit: k, enrich: true });
+        ({ results: searchResults, warning } = await backendSearch(query, {
+          limit: k,
+          enrich: true,
+        }));
       } catch {
         return 'Search is not available. Please load a repository first.';
       }
 
       if (searchResults.length === 0) {
-        return `No code found matching "${query}". Try different terms or use grep for exact patterns.`;
+        return withSearchWarning(
+          `No code found matching "${query}". Try different terms or use grep for exact patterns.`,
+          warning,
+        );
       }
 
       type ProcessInfo = { id: string; label: string; step?: number; stepCount?: number };
@@ -161,7 +181,10 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
       };
 
       if (!shouldGroup) {
-        return `Found ${searchResults.length} matches:\n\n${results.map((r) => formatResult(r)).join('\n\n')}`;
+        return withSearchWarning(
+          `Found ${searchResults.length} matches:\n\n${results.map((r) => formatResult(r)).join('\n\n')}`,
+          warning,
+        );
       }
 
       // Group by process (or "No process")
@@ -218,7 +241,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         lines.push('');
       }
 
-      return lines.join('\n').trim();
+      return withSearchWarning(lines.join('\n').trim(), warning);
     },
     {
       name: 'search',
@@ -257,9 +280,15 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
           }
           // Route to backend semantic search instead of embedding locally
           try {
-            const semanticResults = await backendSearch(query, { limit: 10, mode: 'semantic' });
+            const { results: semanticResults, warning } = await backendSearch(query, {
+              limit: 10,
+              mode: 'semantic',
+            });
             if (semanticResults.length === 0) {
-              return 'Semantic search returned no results. Embeddings may not be generated yet.';
+              return withSearchWarning(
+                'Semantic search returned no results. Embeddings may not be generated yet.',
+                warning,
+              );
             }
             const formatted = semanticResults
               .map(
@@ -267,7 +296,10 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
                   `[${i + 1}] ${r.label || 'File'}: ${r.name || r.filePath?.split('/').pop() || '?'} (score: ${(r.score ?? 0).toFixed(3)})\n    File: ${r.filePath || 'n/a'}`,
               )
               .join('\n');
-            return `Semantic search for "${query}" (${semanticResults.length} results):\n\n${formatted}`;
+            return withSearchWarning(
+              `Semantic search for "${query}" (${semanticResults.length} results):\n\n${formatted}`,
+              warning,
+            );
           } catch {
             return 'Semantic search not available. Embeddings may not be generated. Use a non-vector Cypher query instead.';
           }
@@ -577,7 +609,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       target: string;
       type?: 'symbol' | 'cluster' | 'process' | null;
     }) => {
-      const safeTarget = target.replace(/'/g, "''");
+      const safeTarget = escapeCypherString(target);
       let resolvedType = type ?? null;
       let processRow: any | null = null;
       let communityRow: any | null = null;
@@ -632,6 +664,14 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         return `Could not find "${target}" as a symbol, cluster, or process. Try search first.`;
       }
 
+      if (
+        (resolvedType === 'process' && !processRow) ||
+        (resolvedType === 'cluster' && !communityRow) ||
+        (resolvedType === 'symbol' && !symbolRow)
+      ) {
+        return `Could not find "${target}" as a ${resolvedType}. Try search first.`;
+      }
+
       if (resolvedType === 'process') {
         const pid = getRowValue(processRow, 0, 'id');
         const label = getRowValue(processRow, 1, 'label');
@@ -639,13 +679,13 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const stepCount = getRowValue(processRow, 3, 'stepCount');
 
         const stepsQuery = `
-          MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${pid.replace(/'/g, "''")}'})
+          MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${escapeCypherString(pid)}'})
           RETURN s.name AS name, s.filePath AS filePath, r.step AS step
           ORDER BY r.step
         `;
         const clustersQuery = `
           MATCH (c:Community)<-[:CodeRelation {type: 'MEMBER_OF'}]-(s)
-          MATCH (s)-[:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${pid.replace(/'/g, "''")}'})
+          MATCH (s)-[:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${escapeCypherString(pid)}'})
           RETURN DISTINCT c.id AS id, c.label AS label, c.description AS description
           ORDER BY c.label
           LIMIT 20
@@ -690,12 +730,12 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const description = getRowValue(communityRow, 4, 'description');
 
         const membersQuery = `
-          MATCH (c:Community {id: '${cid.replace(/'/g, "''")}'})<-[:CodeRelation {type: 'MEMBER_OF'}]-(m)
+          MATCH (c:Community {id: '${escapeCypherString(cid)}'})<-[:CodeRelation {type: 'MEMBER_OF'}]-(m)
           RETURN m.name AS name, m.filePath AS filePath, label(m) AS nodeType
           LIMIT 50
         `;
         const processesQuery = `
-          MATCH (c:Community {id: '${cid.replace(/'/g, "''")}'})<-[:CodeRelation {type: 'MEMBER_OF'}]-(s)
+          MATCH (c:Community {id: '${escapeCypherString(cid)}'})<-[:CodeRelation {type: 'MEMBER_OF'}]-(s)
           MATCH (s)-[:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
           RETURN DISTINCT p.id AS id, p.label AS label, p.stepCount AS stepCount
           ORDER BY p.stepCount DESC
@@ -745,19 +785,19 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         }
 
         const clusterQuery = `
-          MATCH (n:${nodeType} {id: '${String(nodeId).replace(/'/g, "''")}'})
+          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
           MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
           RETURN c.label AS label, c.description AS description
           LIMIT 1
         `;
         const processQuery = `
-          MATCH (n:${nodeType} {id: '${String(nodeId).replace(/'/g, "''")}'})
+          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
           MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
           RETURN p.label AS label, r.step AS step, p.stepCount AS stepCount
           ORDER BY r.step
         `;
         const connectionsQuery = `
-          MATCH (n:${nodeType} {id: '${String(nodeId).replace(/'/g, "''")}'})
+          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
           OPTIONAL MATCH (n)-[r1:CodeRelation]->(dst)
           OPTIONAL MATCH (src)-[r2:CodeRelation]->(n)
           RETURN 
@@ -868,11 +908,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           p.includes('.test.') ||
           p.includes('.spec.') ||
           p.includes('__tests__') ||
-          p.includes('__mocks__') ||
-          p.endsWith('.test.ts') ||
-          p.endsWith('.test.tsx') ||
-          p.endsWith('.spec.ts') ||
-          p.endsWith('.spec.tsx')
+          p.includes('__mocks__')
         );
       };
 
@@ -885,7 +921,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       if (activeRelTypes.length === 0) {
         return `No valid relation types provided. Valid types: ${(REL_TYPES as readonly string[]).join(', ')}`;
       }
-      const relTypeFilter = activeRelTypes.map((t) => `'${t.replace(/'/g, "''")}'`).join(', ');
+      const relTypeFilter = activeRelTypes.map((t) => `'${escapeCypherString(t)}'`).join(', ');
 
       const directionLabel =
         direction === 'upstream'
@@ -895,7 +931,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       // Try to find the target node first
       // If target contains '/', search by filePath; otherwise by name
       const isPathQuery = target.includes('/');
-      const escapedTarget = target.replace(/'/g, "''");
+      const escapedTarget = escapeCypherString(target);
 
       const findTargetQuery = isPathQuery
         ? `
@@ -932,18 +968,48 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         return `⚠️ AMBIGUOUS TARGET: Multiple files named "${target}" found:\n\n${allPaths.map((p: string, i: number) => `${i + 1}. ${p}`).join('\n')}\n\nPlease specify which file you mean by using a more specific path, e.g.:\n- impact("${allPaths[0].split('/').slice(-3).join('/')}")\n- impact("${allPaths[1]?.split('/').slice(-3).join('/') || allPaths[0]}")`;
       }
 
-      // If target contains a path, try to find matching file
+      // If target contains a path, pick the File node for that path. The
+      // lookup above matched on `filePath CONTAINS target`, so every symbol
+      // DEFINED in the file (functions, classes, ...) is also in the result
+      // set and shares the same filePath — a plain "first row" pick could
+      // silently analyze one arbitrary symbol while reporting a file impact.
       let targetNode = targetResults[0];
       if (target.includes('/') && targetResults.length > 1) {
-        const exactMatch = targetResults.find((r: any) => {
-          const path = Array.isArray(r) ? r[2] : r.filePath;
-          return path && path.toLowerCase().includes(target.toLowerCase());
-        });
-        if (exactMatch) {
-          targetNode = exactMatch;
+        const rowType = (r: any) => (Array.isArray(r) ? r[1] : r.nodeType);
+        const rowPath = (r: any): string | undefined => (Array.isArray(r) ? r[2] : r.filePath);
+        const targetLower = target.toLowerCase();
+        const fileRows = targetResults.filter((r: any) => rowType(r) === 'File');
+        // Exact path first; suffix match only when unique among File rows.
+        const exactFile = fileRows.find((r: any) => rowPath(r)?.toLowerCase() === targetLower);
+        const suffixFiles = exactFile
+          ? []
+          : fileRows.filter((r: any) => rowPath(r)?.toLowerCase()?.endsWith(`/${targetLower}`));
+        const fileMatch = exactFile ?? (suffixFiles.length === 1 ? suffixFiles[0] : undefined);
+        if (suffixFiles.length > 1) {
+          const paths = suffixFiles.map((r: any) => rowPath(r)).filter(Boolean) as string[];
+          return `⚠️ AMBIGUOUS TARGET: Multiple files match "${target}":\n\n${paths.map((p, i) => `${i + 1}. ${p}`).join('\n')}\n\nPlease use a more specific path.`;
+        }
+        // LIMIT 10 is a cap. A single suffix-matching File in that page can
+        // still hide another File past the limit — only exact path is safe.
+        if (!exactFile && fileMatch && targetResults.length >= 10) {
+          const distinctPaths = [...new Set<string>(allPaths)];
+          return `⚠️ AMBIGUOUS TARGET: Could not uniquely match "${target}". Found:\n\n${distinctPaths.map((p: string, i: number) => `${i + 1}. ${p}`).join('\n')}\n\nPlease use a more specific path.`;
+        }
+        if (fileMatch) {
+          targetNode = fileMatch;
         } else {
-          // Still ambiguous even with path
-          return `⚠️ AMBIGUOUS TARGET: Could not uniquely match "${target}". Found:\n\n${allPaths.map((p: string, i: number) => `${i + 1}. ${p}`).join('\n')}\n\nPlease use a more specific path.`;
+          const distinctPaths = [...new Set<string>(allPaths)];
+          const uniquePath = distinctPaths.length === 1 ? distinctPaths[0] : undefined;
+          const uniqueLower = uniquePath?.toLowerCase();
+          const uniqueIsBounded =
+            uniqueLower === targetLower || uniqueLower?.endsWith(`/${targetLower}`) === true;
+          // LIMIT 10 is a cap, not a complete result set. One CONTAINS hit
+          // that is only a filename substring (src/mylib/foo.ts vs lib/foo.ts)
+          // must not be rebound as a unique File.
+          if (!uniqueIsBounded || targetResults.length >= 10 || !uniquePath) {
+            return `⚠️ AMBIGUOUS TARGET: Could not uniquely match "${target}". Found:\n\n${distinctPaths.map((p: string, i: number) => `${i + 1}. ${p}`).join('\n')}\n\nPlease use a more specific path.`;
+          }
+          targetNode = { id: `file:${uniquePath}`, nodeType: 'File', filePath: uniquePath };
         }
       }
 
@@ -951,11 +1017,10 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       const targetType = Array.isArray(targetNode) ? targetNode[1] : targetNode.nodeType;
       const targetFilePath = Array.isArray(targetNode) ? targetNode[2] : targetNode.filePath;
 
-      if (import.meta.env.DEV) {
-        console.log(
-          `🎯 Impact: Found target "${target}" → id=${targetId}, type=${targetType}, filePath=${targetFilePath}`,
-        );
-      }
+      debugLog(
+        'impact',
+        `found target "${target}" -> id=${targetId}, type=${targetType}, filePath=${targetFilePath}`,
+      );
 
       // No more multipleMatchWarning needed - we either disambiguated or returned early
       const multipleMatchWarning = '';
@@ -967,7 +1032,13 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       // Query each depth level separately (LadybugDB doesn't support list comprehensions on paths)
       // For depth 1: direct connections only
       // For depth 2+: chain multiple single-hop queries
+      // Fetch one extra raw row so an exactly full page remains a complete result.
+      const depthRowLimits = [300, 200, 100];
       const depthQueries: Promise<any[]>[] = [];
+      const edgeConfidence = (edge: string) =>
+        `(${edge}.confidence IS NULL OR ${edge}.confidence >= ${minConf})`;
+      const edgeEvidence = (edge: 'r1' | 'r2') =>
+        `${impactEdgePredicate(edge)} AND ${edgeConfidence(edge)}`;
 
       // Depth 1 query - direct connections with edge metadata
       // For File targets: find callers of any code element with matching filePath
@@ -976,10 +1047,10 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           ? isFileTarget
             ? `
             MATCH (affected)-[r:CodeRelation]->(callee)
-            WHERE callee.filePath = '${(targetFilePath || target).replace(/'/g, "''")}'
+            WHERE callee.filePath = '${escapeCypherString(targetFilePath || target)}'
               AND r.type IN [${relTypeFilter}]
               AND affected.filePath <> callee.filePath
-              AND (r.confidence IS NULL OR r.confidence >= ${minConf})
+              AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
               affected.name AS name, 
@@ -990,13 +1061,13 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               r.type AS edgeType,
               r.confidence AS confidence,
               r.reason AS reason
-            LIMIT 300
+            LIMIT ${depthRowLimits[0] + 1}
           `
             : `
-            MATCH (target {id: '${targetId.replace(/'/g, "''")}'})
+            MATCH (target {id: '${escapeCypherString(targetId)}'})
             MATCH (affected)-[r:CodeRelation]->(target)
             WHERE r.type IN [${relTypeFilter}]
-              AND (r.confidence IS NULL OR r.confidence >= ${minConf})
+              AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
               affected.name AS name, 
@@ -1007,15 +1078,15 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               r.type AS edgeType,
               r.confidence AS confidence,
               r.reason AS reason
-            LIMIT 300
+            LIMIT ${depthRowLimits[0] + 1}
           `
           : isFileTarget
             ? `
             MATCH (caller)-[r:CodeRelation]->(affected)
-            WHERE caller.filePath = '${(targetFilePath || target).replace(/'/g, "''")}'
+            WHERE caller.filePath = '${escapeCypherString(targetFilePath || target)}'
               AND r.type IN [${relTypeFilter}]
               AND caller.filePath <> affected.filePath
-              AND (r.confidence IS NULL OR r.confidence >= ${minConf})
+              AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
               affected.name AS name, 
@@ -1026,13 +1097,13 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               r.type AS edgeType,
               r.confidence AS confidence,
               r.reason AS reason
-            LIMIT 300
+            LIMIT ${depthRowLimits[0] + 1}
           `
             : `
-            MATCH (target {id: '${targetId.replace(/'/g, "''")}'})
+            MATCH (target {id: '${escapeCypherString(targetId)}'})
             MATCH (target)-[r:CodeRelation]->(affected)
             WHERE r.type IN [${relTypeFilter}]
-              AND (r.confidence IS NULL OR r.confidence >= ${minConf})
+              AND ${edgeConfidence('r')}
             RETURN DISTINCT 
               affected.id AS id, 
               affected.name AS name, 
@@ -1043,40 +1114,23 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               r.type AS edgeType,
               r.confidence AS confidence,
               r.reason AS reason
-            LIMIT 300
+            LIMIT ${depthRowLimits[0] + 1}
           `;
-      if (import.meta.env.DEV) {
-        console.log(`🔍 Impact d=1 query:\n${d1Query}`);
-      }
-      depthQueries.push(
-        executeQuery(d1Query)
-          .then((results) => {
-            if (import.meta.env.DEV) {
-              console.log(`📊 Impact d=1 results: ${results.length} rows`);
-              if (results.length > 0) {
-                console.log('   Sample:', results.slice(0, 3));
-              }
-            }
-            return results;
-          })
-          .catch((err) => {
-            if (import.meta.env.DEV) console.warn('Impact d=1 query failed:', err);
-            return [];
-          }),
-      );
+      debugLog('impact', `d=1 query:\n${d1Query}`);
+      depthQueries.push(executeQuery(d1Query));
 
       // Depth 2 query - 2 hops
       if (depth >= 2) {
         const d2Query =
           direction === 'upstream'
             ? `
-            MATCH (target {id: '${targetId.replace(/'/g, "''")}'})
+            MATCH (target {id: '${escapeCypherString(targetId)}'})
             MATCH (a)-[r1:CodeRelation]->(target)
             MATCH (affected)-[r2:CodeRelation]->(a)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}]
               AND affected.id <> target.id
-              AND (r1.confidence IS NULL OR r1.confidence >= ${minConf})
-              AND (r2.confidence IS NULL OR r2.confidence >= ${minConf})
+              AND ${edgeEvidence('r1')}
+              AND ${edgeConfidence('r2')}
             RETURN DISTINCT 
               affected.id AS id, 
               affected.name AS name, 
@@ -1087,16 +1141,16 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               r2.type AS edgeType,
               r2.confidence AS confidence,
               r2.reason AS reason
-            LIMIT 200
+            LIMIT ${depthRowLimits[1] + 1}
           `
             : `
-            MATCH (target {id: '${targetId.replace(/'/g, "''")}'})
+            MATCH (target {id: '${escapeCypherString(targetId)}'})
             MATCH (target)-[r1:CodeRelation]->(a)
             MATCH (a)-[r2:CodeRelation]->(affected)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}]
               AND affected.id <> target.id
-              AND (r1.confidence IS NULL OR r1.confidence >= ${minConf})
-              AND (r2.confidence IS NULL OR r2.confidence >= ${minConf})
+              AND ${edgeEvidence('r1')}
+              AND ${edgeConfidence('r2')}
             RETURN DISTINCT 
               affected.id AS id, 
               affected.name AS name, 
@@ -1107,14 +1161,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               r2.type AS edgeType,
               r2.confidence AS confidence,
               r2.reason AS reason
-            LIMIT 200
+            LIMIT ${depthRowLimits[1] + 1}
           `;
-        depthQueries.push(
-          executeQuery(d2Query).catch((err) => {
-            if (import.meta.env.DEV) console.warn('Impact d=2 query failed:', err);
-            return [];
-          }),
-        );
+        depthQueries.push(executeQuery(d2Query));
       }
 
       // Depth 3 query - 3 hops
@@ -1122,15 +1171,15 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const d3Query =
           direction === 'upstream'
             ? `
-            MATCH (target {id: '${targetId.replace(/'/g, "''")}'})
+            MATCH (target {id: '${escapeCypherString(targetId)}'})
             MATCH (a)-[r1:CodeRelation]->(target)
             MATCH (b)-[r2:CodeRelation]->(a)
             MATCH (affected)-[r3:CodeRelation]->(b)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}] AND r3.type IN [${relTypeFilter}]
               AND affected.id <> target.id AND affected.id <> a.id
-              AND (r1.confidence IS NULL OR r1.confidence >= ${minConf})
-              AND (r2.confidence IS NULL OR r2.confidence >= ${minConf})
-              AND (r3.confidence IS NULL OR r3.confidence >= ${minConf})
+              AND ${edgeEvidence('r1')}
+              AND ${edgeEvidence('r2')}
+              AND ${edgeConfidence('r3')}
             RETURN DISTINCT 
               affected.id AS id, 
               affected.name AS name, 
@@ -1141,18 +1190,18 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               r3.type AS edgeType,
               r3.confidence AS confidence,
               r3.reason AS reason
-            LIMIT 100
+            LIMIT ${depthRowLimits[2] + 1}
           `
             : `
-            MATCH (target {id: '${targetId.replace(/'/g, "''")}'})
+            MATCH (target {id: '${escapeCypherString(targetId)}'})
             MATCH (target)-[r1:CodeRelation]->(a)
             MATCH (a)-[r2:CodeRelation]->(b)
             MATCH (b)-[r3:CodeRelation]->(affected)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}] AND r3.type IN [${relTypeFilter}]
               AND affected.id <> target.id AND affected.id <> a.id
-              AND (r1.confidence IS NULL OR r1.confidence >= ${minConf})
-              AND (r2.confidence IS NULL OR r2.confidence >= ${minConf})
-              AND (r3.confidence IS NULL OR r3.confidence >= ${minConf})
+              AND ${edgeEvidence('r1')}
+              AND ${edgeEvidence('r2')}
+              AND ${edgeConfidence('r3')}
             RETURN DISTINCT 
               affected.id AS id, 
               affected.name AS name, 
@@ -1163,18 +1212,16 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               r3.type AS edgeType,
               r3.confidence AS confidence,
               r3.reason AS reason
-            LIMIT 100
+            LIMIT ${depthRowLimits[2] + 1}
           `;
-        depthQueries.push(
-          executeQuery(d3Query).catch((err) => {
-            if (import.meta.env.DEV) console.warn('Impact d=3 query failed:', err);
-            return [];
-          }),
-        );
+        depthQueries.push(executeQuery(d3Query));
       }
 
       // Wait for all depth queries
-      const depthResults = await Promise.all(depthQueries);
+      const depthResults = await Promise.allSettled(depthQueries);
+      const failedDepths: number[] = [];
+      const cappedDepths: number[] = [];
+      let omittedNameOnlyCalls = 0;
 
       // Combine results by depth
       interface NodeInfo {
@@ -1191,14 +1238,31 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       const allNodeIds: string[] = [];
       const seenIds = new Set<string>();
 
-      depthResults.forEach((results, idx) => {
+      depthResults.forEach((result, idx) => {
         const d = idx + 1;
-        results.forEach((row: any) => {
+        if (result.status === 'rejected') {
+          failedDepths.push(d);
+          if (import.meta.env.DEV) console.warn(`Impact d=${d} query failed:`, result.reason);
+          return;
+        }
+        let rows = result.value;
+        const limit = depthRowLimits[idx];
+        if (rows.length > limit) {
+          cappedDepths.push(d);
+          rows = rows.slice(0, limit);
+        }
+        rows.forEach((row: any) => {
           const nodeId = Array.isArray(row) ? row[0] : row.id;
           const filePath = Array.isArray(row) ? row[3] : row.filePath;
 
           // Skip test files if includeTests is false
           if (!showTests && isTestFile(filePath)) return;
+          const edgeType = Array.isArray(row) ? row[6] : row.edgeType;
+          const reason = Array.isArray(row) ? row[8] : row.reason;
+          if (edgeType === 'CALLS' && reason === GLOBAL_NAME_FALLBACK_REASON) {
+            omittedNameOnlyCalls++;
+            return;
+          }
 
           // Avoid duplicates (a node might appear at multiple depths)
           if (nodeId && !seenIds.has(nodeId)) {
@@ -1211,9 +1275,9 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               nodeType: Array.isArray(row) ? row[2] : row.nodeType,
               filePath: filePath,
               startLine: Array.isArray(row) ? row[4] : row.startLine,
-              edgeType: Array.isArray(row) ? row[5] : row.edgeType || 'CALLS',
-              confidence: Array.isArray(row) ? row[6] : (row.confidence ?? 1.0),
-              reason: Array.isArray(row) ? row[7] : row.reason || '',
+              edgeType: edgeType || 'CALLS',
+              confidence: (Array.isArray(row) ? row[7] : row.confidence) ?? 1.0,
+              reason: reason || '',
             };
             byDepth.get(d)!.push(info);
             allNodeIds.push(nodeId);
@@ -1223,7 +1287,23 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
 
       const totalAffected = allNodeIds.length;
 
+      const traversalNotes: string[] = [];
+      if (omittedNameOnlyCalls)
+        traversalNotes.push(
+          `Calls omitted because only the name matched: ${omittedNameOnlyCalls}. Counts are lower bounds.`,
+        );
+      if (failedDepths.length)
+        traversalNotes.push(
+          `Failed depth queries: ${failedDepths.join(', ')}. Retry before editing.`,
+        );
+      if (cappedDepths.length)
+        traversalNotes.push(
+          `Row limit exceeded at ${cappedDepths.map((d) => 'd=' + d).join(', ')}. Counts are lower bounds.`,
+        );
+      const incompleteWalk = traversalNotes.length > 0;
+      const traversalNote = `Incomplete traversal. ${traversalNotes.join(' ')}`;
       if (totalAffected === 0) {
+        if (incompleteWalk) return `RISK: UNKNOWN\n${traversalNote}`;
         if (isFileTarget) {
           const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           const targetFileName = (targetFilePath || target).split('/').pop() || target;
@@ -1277,7 +1357,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       // Affected processes and clusters
       const maxIdsForContext = 500;
       const trimmedIds = allNodeIds.slice(0, maxIdsForContext);
-      const idList = trimmedIds.map((id) => `'${id.replace(/'/g, "''")}'`).join(', ');
+      const idList = trimmedIds.map((id) => `'${escapeCypherString(id)}'`).join(', ');
       let affectedProcesses: Array<{
         label: string;
         hits: number;
@@ -1304,7 +1384,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           ORDER BY hits DESC
           LIMIT 20
         `;
-        const directIdList = depth1.map((n) => `'${n.id.replace(/'/g, "''")}'`).join(', ');
+        const directIdList = depth1.map((n) => `'${escapeCypherString(n.id)}'`).join(', ');
         const directClusterQuery =
           depth1.length > 0
             ? `
@@ -1360,6 +1440,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       }
 
       const directCount = depth1.length;
+      const observedDirect = cappedDepths.includes(1) ? 'at least ' + directCount : directCount;
       const processCount = affectedProcesses.length;
       const clusterCount = affectedClusters.length;
       const enrichmentCapped = allNodeIds.length > maxIdsForContext;
@@ -1372,19 +1453,19 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         impactedCount: totalAffected,
         enrichmentTruncated: enrichmentCapped,
       });
-      const scored = scoreImpactRisk({
+      const { risk, riskSharedAxes, riskScale } = scoreImpactRisk({
         direction,
         directCount,
         processCount,
         moduleCount: clusterCount,
         impactedCount: totalAffected,
+        incompleteWalk,
         unusedAxes,
       });
-      const { risk, riskSharedAxes, riskScale } = scored;
 
       // ===== COMPACT TABULAR OUTPUT =====
       const lines: string[] = [
-        `🔴 IMPACT: ${target} | ${direction} | ${totalAffected} affected`,
+        `🔴 IMPACT: ${target} | ${direction} | ${incompleteWalk ? 'at least ' : ''}${totalAffected} affected`,
         `Confidence: High ${confidenceBuckets.high} | Medium ${confidenceBuckets.medium} | Low ${confidenceBuckets.low}`,
         ``,
         `AFFECTED PROCESSES:`,
@@ -1421,7 +1502,8 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         ...(clusterClassificationFailed
           ? ['Note: direct/indirect cluster classification is unavailable.']
           : []),
-        `- Direct callers: ${directCount}`,
+        ...(incompleteWalk ? [traversalNote] : []),
+        `- Direct callers: ${failedDepths.includes(1) ? 'unavailable' : observedDirect}`,
         `- Processes affected: ${processQueryFailed ? 'unavailable' : processCount}`,
         `- Clusters affected: ${clusterQueryFailed ? 'unavailable' : clusterCount}`,
         ``,
@@ -1494,7 +1576,15 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       }
 
       // Compact footer
-      lines.push(`✅ GRAPH ANALYSIS COMPLETE (trusted)`);
+      if (
+        !incompleteWalk &&
+        !enrichmentCapped &&
+        !processQueryFailed &&
+        !clusterQueryFailed &&
+        !clusterClassificationFailed
+      ) {
+        lines.push(`✅ GRAPH ANALYSIS COMPLETE (trusted)`);
+      }
       lines.push(`⚠️ Optional: grep("${target}") for dynamic patterns`);
       if (multipleMatchWarning) {
         lines.push(multipleMatchWarning);

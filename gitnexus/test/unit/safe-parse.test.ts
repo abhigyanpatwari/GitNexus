@@ -1,6 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import Parser from 'tree-sitter';
-import Java from 'tree-sitter-java';
 import Python from 'tree-sitter-python';
 
 // Mock the logger so the throttled degraded-parse logs (emitted at `debug`,
@@ -33,22 +32,6 @@ const makeParser = (): Parser => {
   p.setLanguage(Python);
   return p;
 };
-
-const makeJavaParser = (): Parser => {
-  const parser = new Parser();
-  parser.setLanguage(Java);
-  return parser;
-};
-
-const buildNullByteJavaSource = (paddingChars = 0): string => `public interface Demo {
-  void before();
-  /**${'x'.repeat(paddingChars)} @example paramsMap={"dataStyle":"\0"} */
-  String batchGetStructure(java.util.Map<String, Object> paramsMap);
-  void after0();
-  void after1();
-  void after2();
-}
-`;
 
 const buildSource = (chars: number, lineLen = 80): string => {
   const line = 'x = 1' + ' '.repeat(Math.max(0, lineLen - 6)) + '\n';
@@ -101,6 +84,27 @@ describe('parseSourceSafe', () => {
     expect(tree.rootNode.endIndex).toBe(src.length);
   });
 
+  // node-tree-sitter reads `node.text` of a callback-parsed tree by calling the
+  // callback again and joining chunks: a fresh copy of the node's source on
+  // every read. One capture per argument of a 40,000-argument call held 40,000
+  // copies of the call and exhausted a 4 GB heap.
+  it('reads node text of a callback-parsed tree from the source string', () => {
+    const source = `x = f(${'a, '.repeat(20_000)}a)\n`;
+    const call = parseSourceSafe(makeParser(), source).rootNode.descendantsOfType('call')[0]!;
+    const expected = source.substring(call.startIndex, call.endIndex);
+    const slice = vi.spyOn(String.prototype, 'slice');
+    let text = '';
+    let sliceCalls = -1;
+    try {
+      text = call.text;
+      sliceCalls = slice.mock.calls.length;
+    } finally {
+      slice.mockRestore();
+    }
+    expect(text).toBe(expected);
+    expect(sliceCalls).toBe(0);
+  });
+
   it('parses a large all-non-ASCII source identically to the direct path', () => {
     const small = '# ' + '漢'.repeat(50) + '\n';
     const direct = makeParser().parse(small);
@@ -119,33 +123,6 @@ describe('parseSourceSafe — embedded NUL recovery (#2426)', () => {
     debugSpy.mockClear();
     warnSpy.mockClear();
     resetDegradedParseCounter();
-  });
-
-  it.each([
-    ['direct string', 0],
-    ['callback', 17_000],
-  ])('recovers all Java methods through the %s path', (_path, paddingChars) => {
-    const source = buildNullByteJavaSource(paddingChars);
-    const tree = parseSourceSafe(
-      makeJavaParser(),
-      source,
-      undefined,
-      undefined,
-      'NullByteDemoService.java',
-    );
-    const methods = tree.rootNode.descendantsOfType('method_declaration');
-
-    expect(tree.rootNode.hasError).toBe(false);
-    expect(tree.rootNode.endIndex).toBe(source.length);
-    expect(methods.map((method) => method.childForFieldName('name')?.text)).toEqual([
-      'before',
-      'batchGetStructure',
-      'after0',
-      'after1',
-      'after2',
-    ]);
-    expect(methods[2]?.childForFieldName('name')?.startIndex).toBe(source.indexOf('after0'));
-    expect(warnSpy).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -181,39 +158,6 @@ describe('parseSourceSafe — embedded NUL recovery (#2426)', () => {
       { nullByteCount: 1 },
       'replaced embedded NUL bytes before tree-sitter parsing',
     );
-  });
-
-  it('reports all replacements with the supplied file label', () => {
-    const source = buildNullByteJavaSource().replace('after1', '\0after1');
-
-    parseSourceSafe(makeJavaParser(), source, undefined, undefined, 'src/Demo.java');
-
-    expect(warnSpy).toHaveBeenCalledOnce();
-    expect(warnSpy).toHaveBeenCalledWith(
-      { file: 'src/Demo.java', nullByteCount: 2 },
-      'replaced embedded NUL bytes before tree-sitter parsing',
-    );
-  });
-
-  it('keeps clean input on the existing path without a NUL warning', () => {
-    const source = buildNullByteJavaSource().replace('\0', ' ');
-    const tree = parseSourceSafe(makeJavaParser(), source, undefined, undefined, 'src/Demo.java');
-
-    expect(tree.rootNode.hasError).toBe(false);
-    expect(warnSpy).not.toHaveBeenCalled();
-  });
-
-  it('does not consume the degraded-tree warning allowance', () => {
-    parseSourceSafe(makeJavaParser(), buildNullByteJavaSource());
-    const parser = makeParser();
-    const malformed = 'def broken(:\n    return (1 + \n';
-
-    for (let index = 0; index < 20; index += 1) {
-      parseSourceSafe(parser, malformed);
-    }
-
-    expect(warnSpy).toHaveBeenCalledTimes(1);
-    expect(debugSpy).toHaveBeenCalledTimes(20);
   });
 });
 

@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { resolveGraphPath } from '../../storage/shared-store.js';
 import path from 'node:path';
 import { Buffer } from 'node:buffer';
 import {
@@ -16,6 +17,11 @@ import {
   RegistryAmbiguousTargetError,
   type RegistryEntry,
 } from '../../storage/repo-manager.js';
+import {
+  requireRegisteredStoragePath,
+  STATUS_STORAGE_REQUIREMENTS,
+} from '../../storage/storage-resolver.js';
+import { loadMeta } from '../../storage/repo-meta.js';
 import type {
   GroupConfig,
   RepoHandle,
@@ -33,7 +39,12 @@ import { TopicExtractor } from './extractors/topic-extractor.js';
 import { IncludeExtractor } from './extractors/include-extractor.js';
 import { ManifestExtractor } from './extractors/manifest-extractor.js';
 import { discoverWorkspaceLinks } from './extractors/workspace-extractor.js';
-import { buildProviderIndex, runExactMatch, runWildcardMatch } from './matching.js';
+import {
+  buildProviderIndex,
+  runExactMatch,
+  runWildcardMatch,
+  withoutDeclaredProvider,
+} from './matching.js';
 import type { WildcardMatchResult } from './matching.js';
 import { detectServiceBoundaries, assignService } from './service-boundary-detector.js';
 import type { CypherExecutor } from './contract-extractor.js';
@@ -48,6 +59,8 @@ import { withGroupSyncLock } from './group-lock.js';
 import type { ContractRegistry } from './types.js';
 
 import { logger } from '../logger.js';
+import { holdNudgeBuffer } from '../tree-sitter/native-tree-release.js';
+
 export interface SyncOptions {
   extractorOverride?:
     | ((repo: RepoHandle) => Promise<StoredContract[]>)
@@ -320,6 +333,9 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
   // (bounding residency); this set is the defensive outer-finally sweep —
   // release disposers are idempotent, so double-release is a safe no-op.
   const activeReleases = new Set<() => void>();
+  // The extractors' tree releasers share one nudge buffer; drop it once no
+  // sync is extracting (see native-tree-release.ts).
+  const endNudgeBufferHold = holdNudgeBuffer();
 
   try {
     const eo = opts?.extractorOverride;
@@ -346,15 +362,8 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
       const includeEx = new IncludeExtractor();
 
       for (const [groupPath, regName] of Object.entries(config.repos)) {
-        const handle = await resolve(regName, groupPath);
-        if (!handle) {
-          missingRepos.push(groupPath);
-          continue;
-        }
-        resolvedRepoPaths.set(groupPath, handle.repoPath);
-
-        const poolId = handle.id;
-        const lbugPath = path.join(handle.storagePath, 'lbug');
+        let lbugPath = '';
+        let releaseExtractionLease: (() => void) | undefined;
         // Staged per repo, not appended straight to `autoContracts`. Extractors
         // run in sequence and any one of them can throw; appending as we go left
         // a repo whose HTTP extractor succeeded and whose gRPC extractor failed
@@ -363,13 +372,38 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
         // output is now all-or-nothing, which is what that message describes.
         const repoContracts: StoredContract[] = [];
         try {
+          let handle = await resolve(regName, groupPath);
+          if (!handle) {
+            missingRepos.push(groupPath);
+            continue;
+          }
+          resolvedRepoPaths.set(groupPath, handle.repoPath);
+
+          // Validate the registry-selected slot immediately before it is
+          // opened. A foreign or incomplete external slot is a registered but
+          // unreadable member, so the existing per-member degradation path
+          // remains the user-visible behavior.
+          if (!opts?.resolveRepoHandle) {
+            const storagePath = await requireRegisteredStoragePath(
+              { path: handle.repoPath, storagePath: handle.storagePath },
+              STATUS_STORAGE_REQUIREMENTS,
+            );
+            handle = { ...handle, storagePath };
+          }
+
+          const poolId = handle.id;
+          lbugPath = resolveGraphPath(handle.storagePath);
           await initLbug(poolId, lbugPath);
-          // No pin here: contract extraction below uses `executor` while this
-          // repo is freshly initialized and live, and completes before the next
-          // iteration's initLbug can trigger eviction (an in-flight query is
-          // also checkedOut > 0 and thus eviction-immune). Deferred manifest
-          // resolution no longer reuses these executors — it re-inits + leases
-          // each repo per window (see windowed resolution below, issue #2189).
+          // Lease the repo for all of its contract extraction. Extractors yield
+          // to the event loop while they parse source files, so a long parse
+          // phase with no graph query lets the pool's idle sweep, or another
+          // caller opening more repos than the pool holds, close this repo
+          // between two of its queries. The extractors swallow the resulting
+          // query errors, so the sync would lose its graph enrichment without
+          // reporting anything. Released in the finally below; deferred manifest
+          // resolution re-inits and leases each repo per window (issue #2189).
+          releaseExtractionLease = pinRepo(poolId);
+          activeReleases.add(releaseExtractionLease);
           // Record the pool identity so windowed resolution can re-init.
           repoHandles.set(groupPath, { poolId, lbugPath, repoPath: handle.repoPath });
 
@@ -444,10 +478,9 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
             }
           }
 
-          const metaPath = path.join(handle.storagePath, 'meta.json');
           try {
-            const raw = await fs.readFile(metaPath, 'utf-8');
-            const m = JSON.parse(raw) as { indexedAt?: string; lastCommit?: string };
+            const m = await loadMeta(handle.storagePath);
+            if (!m) throw new Error('Index metadata is unavailable.');
             repoSnapshots[groupPath] = {
               indexedAt: m.indexedAt || '',
               lastCommit: m.lastCommit || '',
@@ -504,6 +537,11 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
           // an index the same run says it could not read. Deleting an absent key
           // is a no-op, which is exactly the initLbug-threw case.
           repoHandles.delete(groupPath);
+        } finally {
+          if (releaseExtractionLease) {
+            releaseExtractionLease();
+            activeReleases.delete(releaseExtractionLease);
+          }
         }
       }
     }
@@ -640,6 +678,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
     // double-release is a no-op. Repos are NOT closed — released repos are
     // evictable and LRU reclaims them (avoids stomping a concurrent reader).
     for (const release of activeReleases) release();
+    endNudgeBufferHold();
   }
 
   const providerIndex = buildProviderIndex(autoContracts, config.matching);
@@ -667,7 +706,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
   const crossLinks = dedupeCrossLinks([...manifestCrossLinks, ...matched, ...wildcard.matched]).map(
     applyDegradedFlag,
   );
-  const allContracts: StoredContract[] = autoContracts;
+  const allContracts: StoredContract[] = autoContracts.map(withoutDeclaredProvider);
 
   const registry: ContractRegistry = {
     version: 1,
@@ -913,7 +952,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
     contracts: allContracts,
     crossLinks,
     suppressedMatchStages,
-    unmatched: wildcard.remaining,
+    unmatched: wildcard.remaining.map(withoutDeclaredProvider),
     missingRepos,
     unreadableRepos,
     failedRepos,

@@ -42,7 +42,7 @@ import type { HttpDetection, HttpLanguagePlugin } from './types.js';
  * `python-const-resolver.ts` / `js-const-resolver.ts`). PHP has no such
  * binding yet — adding one is a real, separate project (this repo's PHP
  * import resolution for `use`-statements is its own multi-file subsystem
- * under `ingestion/import-resolvers/php.ts`, built for symbol/scope
+ * under `ingestion/languages/php/import-helpers.ts`, built for symbol/scope
  * resolution, not constant extraction) and is intentionally out of scope
  * here. Tracked as a follow-up, not silently punted.
  */
@@ -293,15 +293,13 @@ function resolveLocalStringLiteral(varNode: import('tree-sitter').SyntaxNode): s
   let cursor: import('tree-sitter').SyntaxNode = varNode;
 
   for (;;) {
-    let scope: import('tree-sitter').SyntaxNode | null = cursor.parent;
+    let stmt = cursor;
+    let scope = stmt.parent;
     while (scope && scope.type !== 'compound_statement' && scope.type !== 'program') {
-      scope = scope.parent;
+      stmt = scope;
+      scope = stmt.parent;
     }
     if (!scope) return null;
-
-    let stmt: import('tree-sitter').SyntaxNode | null = cursor;
-    while (stmt && stmt.parent !== scope) stmt = stmt.parent;
-    if (!stmt) return null;
 
     let sibling = stmt.previousNamedSibling;
     while (sibling) {

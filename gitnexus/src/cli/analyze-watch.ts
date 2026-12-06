@@ -1,7 +1,9 @@
 /** Local incremental watch (`gitnexus analyze --watch`). Remote auto-sync lives in `auto-sync.ts`. */
 import path from 'node:path';
 import fs from 'node:fs/promises';
-import { watch, type FSWatcher } from 'chokidar';
+import { getHeapStatistics } from 'node:v8';
+import { watchFile, unwatchFile } from 'node:fs';
+import { loadWatch, type FSWatcher } from './watch-backend.js';
 import { createWatchIgnorePredicate } from '../config/ignore-service.js';
 import {
   analyzeFailureMayHaveMutatedLiveIndex,
@@ -9,17 +11,31 @@ import {
   type AnalyzeOptions as CoreAnalyzeOptions,
   type AnalyzeResult,
 } from '../core/run-analyze.js';
+import { isIndexLockGuardTimeout } from '../storage/index-lock.js';
 import { getGitRoot, hasGitDir } from '../storage/git.js';
 import type { AnalyzerRunnerIdentity } from '../storage/repo-manager.js';
+import { ANALYZE_STORAGE_REQUIREMENTS, requireStoragePath } from '../storage/storage-resolver.js';
 import { GITNEXUS_DIR } from '../storage/repo-meta.js';
 import {
+  GITNEXUS_RC_ENV,
   loadAnalyzeConfigStrict,
   mergeAnalyzeOptions,
   validateBranchName,
 } from './analyze-config.js';
+import { logger } from '../core/logger.js';
 import type { AnalyzeOptions } from './analyze-options.js';
-import { ensureHeap } from './analyze.js';
+import { ensureHeap, manualHeapAdmission, usesManualAnalysisHeap } from './analyze.js';
 import { cliError, cliInfo, cliWarn } from './cli-message.js';
+import { parseIntegerOption } from './int-option.js';
+import {
+  analysisMayEmbed,
+  analysisSupervisorReservation,
+  resolveHostAnalysisResources,
+} from '../core/analysis-host-resources.js';
+import {
+  formatInvalidProcessDetectionOverride,
+  parseProcessDetectionBudgetStrings,
+} from '../core/ingestion/process-detection-budget.js';
 import {
   WATCH_FULL_REFRESH_PATH,
   WatchRefreshQueue,
@@ -48,13 +64,25 @@ export function isRelevantWatchPath(filePath: string): boolean {
   );
 }
 
-function isIgnoreControlPath(filePath: string): boolean {
-  const normalized = posixWatchPath(filePath);
-  return normalized === '.gitignore' || normalized === '.gitnexusignore';
+function isGitIgnorePath(filePath: string): boolean {
+  return path.posix.basename(posixWatchPath(filePath)) === '.gitignore';
 }
 
+function isIgnoreControlPath(filePath: string, noGitignore: boolean): boolean {
+  return (
+    posixWatchPath(filePath) === '.gitnexusignore' || (!noGitignore && isGitIgnorePath(filePath))
+  );
+}
+
+/**
+ * Queue entry for a change to the `GITNEXUS_RC` file. It lives outside the
+ * repository, so it has no repo-relative path; the leading NUL keeps it apart
+ * from every real path.
+ */
+export const EXTERNAL_CONFIG_WATCH_PATH = '\u0000GITNEXUS_RC';
+
 function isConfigControlPath(filePath: string): boolean {
-  return posixWatchPath(filePath) === '.gitnexusrc';
+  return filePath === EXTERNAL_CONFIG_WATCH_PATH || posixWatchPath(filePath) === '.gitnexusrc';
 }
 
 function isAnalyzerOwnedWatchPath(filePath: string): boolean {
@@ -85,9 +113,7 @@ function positiveInteger(
   maximum?: number,
 ): number | undefined {
   if (value === undefined) return undefined;
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < 1)
-    throw new Error(`${flag} must be a positive integer`);
+  const parsed = parseIntegerOption(value, flag, { minimum: 1 });
   if (maximum !== undefined && parsed > maximum) {
     throw new Error(`${flag} must not exceed ${maximum}`);
   }
@@ -111,6 +137,7 @@ export async function resolveWatchOptions(
     ['--skills', cli.skills],
     ['--default-branch', cli.defaultBranch],
     ['--skip-agents-md', cli.skipAgentsMd],
+    ['--instruction-file', cli.instructionFile],
     ['--skip-skills', cli.skipSkills],
     ['--no-stats', cli.stats === false],
     ['--self-commit', cli.selfCommit],
@@ -143,6 +170,7 @@ export async function resolveWatchOptions(
       ['dropEmbeddings', config.dropEmbeddings],
       ['defaultBranch', config.defaultBranch],
       ['skipAgentsMd', config.skipAgentsMd !== undefined],
+      ['instructionFile', config.instructionFile !== undefined],
       ['skipSkills', config.skipSkills !== undefined],
       ['stats', config.stats !== undefined],
       ['springActuator', config.springActuator],
@@ -162,6 +190,30 @@ export async function resolveWatchOptions(
   const workerPoolSize = positiveInteger(merged.workers, '--workers');
   const workerTimeoutSeconds = positiveInteger(merged.workerTimeout, 'workerTimeout');
   const maxFileSize = positiveInteger(merged.maxFileSize, 'maxFileSize', MAX_FILE_SIZE_KB);
+  const processDetection = parseProcessDetectionBudgetStrings(
+    {
+      maxProcesses: merged.maxProcesses,
+      maxProcessBranching: merged.maxProcessBranching,
+      maxProcessTraceDepth: merged.maxProcessTraceDepth,
+      maxEntryPointCandidates: merged.maxEntryPointCandidates,
+    },
+    (flag, raw) => {
+      cliWarn(formatInvalidProcessDetectionOverride(flag, raw));
+    },
+  );
+  const resources = resolveHostAnalysisResources({
+    totalMb: positiveInteger(merged.resourceBudget, '--resource-budget'),
+    mainHeapMb:
+      positiveInteger(cli.memoryBudget, '--memory-budget') ??
+      positiveInteger(process.env.GITNEXUS_ANALYSIS_MAIN_HEAP_MB, 'admitted main heap') ??
+      Math.ceil(getHeapStatistics().heap_size_limit / 1024 ** 2),
+    workers: workerPoolSize,
+    includeEmbeddings: await analysisMayEmbed(repoPath, { branch }),
+    supervisorBytes:
+      process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES === undefined
+        ? analysisSupervisorReservation()
+        : Number(process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES),
+  });
 
   setEnvironment(
     'GITNEXUS_MAX_FILE_SIZE',
@@ -175,12 +227,23 @@ export async function resolveWatchOptions(
   setEnvironment('GITNEXUS_VERBOSE', merged.verbose ? '1' : baseline.verbose);
 
   return {
+    resources,
+    graphPublication: 'auto',
     pdg: merged.pdg,
+    skipFts: merged.skipFts,
     branch,
     registryName: merged.name,
     allowDuplicateName: merged.allowDuplicateName,
     workerPoolSize,
+    maxProcesses: processDetection.maxProcesses,
+    maxProcessBranching: processDetection.maxProcessBranching,
+    maxProcessTraceDepth: processDetection.maxProcessTraceDepth,
+    maxEntryPointCandidates: processDetection.maxEntryPointCandidates,
     fetchWrappers: merged.fetchWrappers,
+    routeHookConfig: {
+      routeFrameworkAliases: merged.routeFrameworkAliases,
+      routeHandlerWrappers: merged.routeHandlerWrappers,
+    },
     skipAgentsMd: true,
     skipSkills: true,
     noStats: true,
@@ -241,6 +304,9 @@ export function shouldStopAfterWatchRefreshFailure(
   error: unknown,
   paths: readonly string[],
 ): boolean {
+  if (isIndexLockGuardTimeout(error)) {
+    return true;
+  }
   return (
     paths.length > 0 &&
     !(error instanceof WatchControlReloadError) &&
@@ -255,17 +321,27 @@ export async function startWatchFileLoop(
   refresh: (paths: readonly string[]) => Promise<void>,
   onError: WatchRefreshError,
   onWatcherError: (error: unknown) => void = (error) => onError(error, []),
+  /** Absolute `GITNEXUS_RC` path; its edits, replacements and removal reload config. */
+  externalConfigPath?: string,
+  /** Use the same Git ignore policy for filtering paths and reloading controls. */
+  noGitignore = Boolean(process.env.GITNEXUS_NO_GITIGNORE),
 ): Promise<WatchFileLoop> {
-  let ignorePath = await createWatchIgnorePredicate(repoPath);
+  const watch = await loadWatch();
+  const isIgnoreControl = (filePath: string) => isIgnoreControlPath(filePath, noGitignore);
+  let ignorePath = await createWatchIgnorePredicate(repoPath, { noGitignore });
   let ignoreControlValid = true;
   let rearmPending = false;
   let closed = false;
   const queue = new WatchRefreshQueue(
     async (paths) => {
-      if (paths.some(isIgnoreControlPath) || !ignoreControlValid) {
+      if (
+        paths.some(isIgnoreControl) ||
+        paths.some(ignorePath.declarationCoverageChanged) ||
+        !ignoreControlValid
+      ) {
         const retryingInvalidControls = !ignoreControlValid;
         try {
-          ignorePath = await createWatchIgnorePredicate(repoPath);
+          ignorePath = await createWatchIgnorePredicate(repoPath, { noGitignore });
           ignoreControlValid = true;
           rearmPending = true;
         } catch (error) {
@@ -295,7 +371,7 @@ export async function startWatchFileLoop(
       maxWaitMs: Math.max(2_000, debounceMs * 10),
       maxPendingPaths: 1_000,
       holdEventsUntilInitialRefresh: true,
-      isPriorityPath: (filePath) => isIgnoreControlPath(filePath) || isConfigControlPath(filePath),
+      isPriorityPath: (filePath) => isIgnoreControl(filePath) || isConfigControlPath(filePath),
     },
   );
 
@@ -308,10 +384,15 @@ export async function startWatchFileLoop(
       ignored: (candidate, stats) => {
         const relative = repoRelativeWatchPath(repoPath, candidate);
         if (relative !== null && isAnalyzerOwnedWatchPath(relative)) return true;
-        if (relative !== null && (isIgnoreControlPath(relative) || isConfigControlPath(relative))) {
+        if (relative !== null && isGitIgnorePath(relative)) return noGitignore;
+        if (relative !== null && (isIgnoreControl(relative) || isConfigControlPath(relative))) {
           return false;
         }
-        return ignorePath(candidate, stats?.isDirectory() ?? false);
+        // Chokidar may ask before lstat. A directory-only rule or negation
+        // must not prematurely prune the other interpretation of the path.
+        return stats
+          ? ignorePath(candidate, stats.isDirectory())
+          : ignorePath(candidate, false) && ignorePath(candidate, true);
       },
     });
     // Events from an instance being retired are kept: they overlap with the
@@ -341,6 +422,16 @@ export async function startWatchFileLoop(
   };
 
   let watcher: FSWatcher = createWatcher();
+
+  // Poll this one explicit path: stat follows symlinks, and continues observing
+  // the path after atomic saves, target deletion/restoration or link retargeting.
+  // Watching only the link's directory misses writes in the target directory.
+  const configPath =
+    externalConfigPath === undefined ? undefined : path.resolve(externalConfigPath);
+  const configChanged = () => {
+    logger.debug({ file: configPath }, 'watch: GITNEXUS_RC changed; reloading config');
+    queue.enqueue(EXTERNAL_CONFIG_WATCH_PATH);
+  };
 
   // Chokidar emits `ready` once per instance and `add()` returns before the
   // rescan it starts has finished, with no signal for that completion. A file
@@ -376,11 +467,13 @@ export async function startWatchFileLoop(
   };
 
   try {
+    if (configPath) watchFile(configPath, { interval: 100 }, configChanged);
     await waitUntilReady(watcher);
     await queue.runInitial();
   } catch (error) {
     closed = true;
     await watcher.close();
+    if (configPath) unwatchFile(configPath, configChanged);
     await queue.close();
     throw error;
   }
@@ -390,6 +483,7 @@ export async function startWatchFileLoop(
     close: async () => {
       closed = true;
       await watcher.close();
+      if (configPath) unwatchFile(configPath, configChanged);
       await queue.close();
     },
   };
@@ -400,162 +494,229 @@ export async function watchCommandWithRunnerIdentity(
   inputPath?: string,
   cliOptions: WatchCliOptions = {},
 ): Promise<void> {
-  if (await ensureHeap({ cleanForwardedTermination: true })) return;
-
-  const requestedRepoPath = inputPath ? path.resolve(inputPath) : getGitRoot(process.cwd());
-  if (requestedRepoPath === null || !hasGitDir(requestedRepoPath)) {
-    cliError('  gitnexus analyze --watch requires a Git repository.');
-    process.exitCode = 1;
-    return;
-  }
-  const repoPath = await fs.realpath(requestedRepoPath);
-  const baselineEnvironment: WatchEnvironmentBaseline = {
-    maxFileSize: process.env.GITNEXUS_MAX_FILE_SIZE,
-    workerTimeout: process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS,
-    verbose: process.env.GITNEXUS_VERBOSE,
+  const priorMainHeap = process.env.GITNEXUS_ANALYSIS_MAIN_HEAP_MB;
+  const priorSupervisor = process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES;
+  let cancelled = false;
+  let stopWatching: (() => void) | undefined;
+  const cancel = () => {
+    cancelled = true;
+    stopWatching?.();
   };
+  const onControlMessage = (message: unknown) => {
+    if ((message as { type?: unknown } | null)?.type === 'cancel') cancel();
+  };
+  process.on('message', onControlMessage);
+  process.once('disconnect', cancel);
   try {
-    let ignoredConfigSignature: string | undefined;
-    const reportIgnoredConfig = (names: readonly string[]) => {
-      const signature = [...names].sort().join(',');
-      if (signature === ignoredConfigSignature) return;
-      ignoredConfigSignature = signature;
-      if (names.length > 0) {
-        cliWarn(`Watch mode ignores unsupported .gitnexusrc settings: ${names.join(', ')}.`);
-      }
-    };
-    let debounceMs: number;
-    let analyzeOptions: CoreAnalyzeOptions;
+    if (process.send) {
+      if (!process.connected) cancel();
+      else
+        process.send({ type: 'analysis-watch-ready' }, (error) => {
+          if (error) cancel();
+        });
+    }
+    const requestedRepoPath = inputPath ? path.resolve(inputPath) : getGitRoot(process.cwd());
+    if (requestedRepoPath === null || !hasGitDir(requestedRepoPath)) {
+      cliError('  gitnexus analyze --watch requires a Git repository.');
+      process.exitCode = 1;
+      return;
+    }
+    const repoPath = await fs.realpath(requestedRepoPath);
     try {
-      debounceMs =
-        positiveInteger(
-          cliOptions.debounce ?? String(DEFAULT_DEBOUNCE_MS),
-          '--debounce',
-          MAX_TIMER_DELAY_MS,
-        ) ?? DEFAULT_DEBOUNCE_MS;
-      analyzeOptions = await resolveWatchOptions(
-        repoPath,
-        cliOptions,
-        baselineEnvironment,
-        reportIgnoredConfig,
-      );
+      const manualHeap = usesManualAnalysisHeap(cliOptions.memoryBudget);
+      const manual = manualHeap ? manualHeapAdmission() : {};
+      const admission = resolveHostAnalysisResources({
+        totalMb: positiveInteger(cliOptions.resourceBudget, '--resource-budget'),
+        mainHeapMb: manualHeap
+          ? manual.mainHeapMb
+          : (positiveInteger(cliOptions.memoryBudget, '--memory-budget') ??
+            positiveInteger(process.env.GITNEXUS_ANALYSIS_MAIN_HEAP_MB, 'admitted main heap')),
+        mainHeapLimitMb: manual.mainHeapLimitMb,
+        workers: positiveInteger(cliOptions.workers, '--workers'),
+        includeEmbeddings: await analysisMayEmbed(repoPath, { branch: cliOptions.branch }),
+        supervisorBytes:
+          process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES === undefined
+            ? analysisSupervisorReservation()
+            : Number(process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES),
+      });
+      if (cancelled) return;
+      process.env.GITNEXUS_ANALYSIS_MAIN_HEAP_MB = String(admission.mainHeapMb);
+      process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES = String(admission.supervisorBytes);
+      if (
+        !manualHeap &&
+        (await ensureHeap({
+          cleanForwardedTermination: true,
+          memoryBudget: cliOptions.memoryBudget,
+          admittedHeapMb: admission.mainHeapMb,
+        }))
+      )
+        return;
+      await requireStoragePath(repoPath, ANALYZE_STORAGE_REQUIREMENTS);
     } catch (error) {
       cliError(`  ${error instanceof Error ? error.message : String(error)}`);
       process.exitCode = 1;
       return;
     }
-
-    let stopWatching!: () => void;
-    const stopped = new Promise<void>((resolve) => {
-      stopWatching = resolve;
-    });
-    const stop = () => stopWatching();
-    process.once('SIGINT', stop);
-    process.once('SIGTERM', stop);
+    const baselineEnvironment: WatchEnvironmentBaseline = {
+      maxFileSize: process.env.GITNEXUS_MAX_FILE_SIZE,
+      workerTimeout: process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS,
+      verbose: process.env.GITNEXUS_VERBOSE,
+    };
     try {
-      let loop: WatchFileLoop;
-      let fatalRefreshError: unknown;
-      let configControlValid = true;
-      let lastSuccessfulRefreshAt: string | undefined;
+      let ignoredConfigSignature: string | undefined;
+      const reportIgnoredConfig = (names: readonly string[]) => {
+        const signature = [...names].sort().join(',');
+        if (signature === ignoredConfigSignature) return;
+        ignoredConfigSignature = signature;
+        if (names.length > 0) {
+          cliWarn(`Watch mode ignores unsupported .gitnexusrc settings: ${names.join(', ')}.`);
+        }
+      };
+      let debounceMs: number;
+      let analyzeOptions: CoreAnalyzeOptions;
       try {
-        loop = await startWatchFileLoop(
+        debounceMs =
+          positiveInteger(
+            cliOptions.debounce ?? String(DEFAULT_DEBOUNCE_MS),
+            '--debounce',
+            MAX_TIMER_DELAY_MS,
+          ) ?? DEFAULT_DEBOUNCE_MS;
+        analyzeOptions = await resolveWatchOptions(
           repoPath,
-          debounceMs,
-          async (paths) => {
-            if (paths.some(isConfigControlPath) || !configControlValid) {
-              const retryingInvalidConfig = !configControlValid;
-              try {
-                analyzeOptions = await resolveWatchOptions(
-                  repoPath,
-                  cliOptions,
-                  baselineEnvironment,
-                  reportIgnoredConfig,
-                );
-                configControlValid = true;
-              } catch (error) {
-                configControlValid = false;
-                throw new WatchControlReloadError(
-                  retryingInvalidConfig
-                    ? new Error(
-                        'Configuration remains invalid; fix it before indexing more changes.',
-                        {
-                          cause: error,
-                        },
-                      )
-                    : error,
-                );
-              }
-            }
-            const startedAt = Date.now();
-            const result = await runFullAnalysis(
-              repoPath,
-              analyzeOptions,
-              {
-                onProgress: () => {},
-                onLog:
-                  process.env.GITNEXUS_VERBOSE === '1'
-                    ? (message) => cliInfo(`  ${message}`)
-                    : undefined,
-              },
-              runnerIdentityAtBootstrap,
-            );
-            lastSuccessfulRefreshAt = new Date().toISOString();
-            if (paths.length === 0) {
-              cliInfo(
-                result.alreadyUpToDate
-                  ? `Watching ${repoPath}; index is up to date.`
-                  : `Watching ${repoPath}; initial index ready in ${Date.now() - startedAt}ms.`,
-              );
-            } else {
-              cliInfo(
-                refreshSummary(result, paths, Date.now() - startedAt, lastSuccessfulRefreshAt),
-              );
-            }
-          },
-          (error, paths) => {
-            const detail = paths.length > 0 ? ` (${paths.length} queued path(s))` : '';
-            if (shouldStopAfterWatchRefreshFailure(error, paths)) {
-              fatalRefreshError = error;
-              cliError(
-                `Refresh failed${detail}: ${error instanceof Error ? error.message : String(error)}. ` +
-                  'Watch mode is stopping because the live index may have been updated in place.',
-              );
-              stopWatching();
-              return;
-            }
-            const lastSuccess = lastSuccessfulRefreshAt ?? 'none yet';
-            cliWarn(
-              `Refresh failed${detail}: ${error instanceof Error ? error.message : String(error)}. ` +
-                `Retry scheduled; last success ${lastSuccess}.`,
-            );
-          },
-          (error) => {
-            fatalRefreshError = error;
-            cliError(
-              `Watcher failed: ${error instanceof Error ? error.message : String(error)}. ` +
-                'Watch mode is stopping.',
-            );
-            stopWatching();
-          },
+          cliOptions,
+          baselineEnvironment,
+          reportIgnoredConfig,
         );
       } catch (error) {
-        cliError(
-          `  Unable to start watcher: ${error instanceof Error ? error.message : String(error)}`,
-        );
+        cliError(`  ${error instanceof Error ? error.message : String(error)}`);
         process.exitCode = 1;
         return;
       }
 
-      await stopped;
-      await loop.close();
-      if (fatalRefreshError !== undefined) process.exitCode = 1;
+      if (cancelled) return;
+      const stopped = new Promise<void>((resolve) => {
+        stopWatching = resolve;
+      });
+      const stop = cancel;
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+      try {
+        let loop: WatchFileLoop;
+        let fatalRefreshError: unknown;
+        let configControlValid = true;
+        let lastSuccessfulRefreshAt: string | undefined;
+        try {
+          loop = await startWatchFileLoop(
+            repoPath,
+            debounceMs,
+            async (paths) => {
+              if (paths.length === 0 || paths.some(isConfigControlPath) || !configControlValid) {
+                const retryingInvalidConfig = !configControlValid;
+                try {
+                  analyzeOptions = await resolveWatchOptions(
+                    repoPath,
+                    cliOptions,
+                    baselineEnvironment,
+                    reportIgnoredConfig,
+                  );
+                  configControlValid = true;
+                } catch (error) {
+                  configControlValid = false;
+                  throw new WatchControlReloadError(
+                    retryingInvalidConfig
+                      ? new Error(
+                          'Configuration remains invalid; fix it before indexing more changes.',
+                          {
+                            cause: error,
+                          },
+                        )
+                      : error,
+                  );
+                }
+              }
+              const startedAt = Date.now();
+              const result = await runFullAnalysis(
+                repoPath,
+                analyzeOptions,
+                {
+                  onProgress: () => {},
+                  onLog:
+                    process.env.GITNEXUS_VERBOSE === '1'
+                      ? (message) => cliInfo(`  ${message}`)
+                      : undefined,
+                },
+                runnerIdentityAtBootstrap,
+              );
+              lastSuccessfulRefreshAt = new Date().toISOString();
+              if (paths.length === 0) {
+                cliInfo(
+                  result.alreadyUpToDate
+                    ? `Watching ${repoPath}; index is up to date.`
+                    : `Watching ${repoPath}; initial index ready in ${Date.now() - startedAt}ms.`,
+                );
+              } else {
+                cliInfo(
+                  refreshSummary(result, paths, Date.now() - startedAt, lastSuccessfulRefreshAt),
+                );
+              }
+            },
+            (error, paths) => {
+              const detail = paths.length > 0 ? ` (${paths.length} queued path(s))` : '';
+              if (shouldStopAfterWatchRefreshFailure(error, paths)) {
+                fatalRefreshError = error;
+                const guardTimeout = isIndexLockGuardTimeout(error);
+                cliError(
+                  `Refresh failed${detail}: ${error instanceof Error ? error.message : String(error)}. ` +
+                    (guardTimeout
+                      ? 'Watch mode is stopping because the acquisition guard needs quiesced recovery; see RUNBOOK.md.'
+                      : 'Watch mode is stopping because the live index may have been updated in place.'),
+                  guardTimeout
+                    ? { recoveryHint: 'index-lock-guard-recovery', guardPath: error.guardPath }
+                    : undefined,
+                );
+                stopWatching();
+                return;
+              }
+              const lastSuccess = lastSuccessfulRefreshAt ?? 'none yet';
+              cliWarn(
+                `Refresh failed${detail}: ${error instanceof Error ? error.message : String(error)}. ` +
+                  `Retry scheduled; last success ${lastSuccess}.`,
+              );
+            },
+            (error) => {
+              fatalRefreshError = error;
+              cliError(
+                `Watcher failed: ${error instanceof Error ? error.message : String(error)}. ` +
+                  'Watch mode is stopping.',
+              );
+              stopWatching();
+            },
+            process.env[GITNEXUS_RC_ENV]?.trim() || undefined,
+          );
+        } catch (error) {
+          cliError(
+            `  Unable to start watcher: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          process.exitCode = 1;
+          return;
+        }
+
+        await stopped;
+        await loop.close();
+        if (fatalRefreshError !== undefined) process.exitCode = 1;
+      } finally {
+        process.removeListener('SIGINT', stop);
+        process.removeListener('SIGTERM', stop);
+      }
     } finally {
-      process.removeListener('SIGINT', stop);
-      process.removeListener('SIGTERM', stop);
+      setEnvironment('GITNEXUS_MAX_FILE_SIZE', baselineEnvironment.maxFileSize);
+      setEnvironment('GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS', baselineEnvironment.workerTimeout);
+      setEnvironment('GITNEXUS_VERBOSE', baselineEnvironment.verbose);
     }
   } finally {
-    setEnvironment('GITNEXUS_MAX_FILE_SIZE', baselineEnvironment.maxFileSize);
-    setEnvironment('GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS', baselineEnvironment.workerTimeout);
-    setEnvironment('GITNEXUS_VERBOSE', baselineEnvironment.verbose);
+    setEnvironment('GITNEXUS_ANALYSIS_MAIN_HEAP_MB', priorMainHeap);
+    setEnvironment('GITNEXUS_ANALYSIS_SUPERVISOR_BYTES', priorSupervisor);
+    process.removeListener('message', onControlMessage);
+    process.removeListener('disconnect', cancel);
   }
 }
