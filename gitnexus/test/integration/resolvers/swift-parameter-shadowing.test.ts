@@ -170,6 +170,14 @@ func captureThenIfLet(_ xs: [User], _ admins: [Admin], _ r: Repo?) { let g = { [
 func nestedFunction(_ xs: [User]) { func nestedInner() { for u in xs { u.save() } }; nestedInner() }
 func optionalArray(_ users: [User]?) { if let list = users { list.save() } }
 func loopOverOwnName(_ l: Address) { for l: User in l.items() { l.inside() } }
+func nestedArrayRow(_ grid: [[User]]) { for row in grid { row.save() } }
+func nestedArrayShadow(_ row: Address, _ grid: [[User]]) { for row in grid { row.inside() }; row.after() }
+func nestedArrayInner(_ grid: [[User]]) { for row in grid { for u in row { u.save() } } }
+func capParamShadow(_ admins: [Admin]) { let g = { [xs = admins] (admins: Repo) in for u in xs { u.inside() }; _ = admins }; g(Repo()) }
+func capInnerShadow(_ admins: [Admin]) {
+  let g = { [xs = admins] in let h = { (admins: Repo) in for u in xs { u.inside() }; _ = admins }; h(Repo()) }
+  g()
+}
 func nestedShadow(_ l: Address) {
   if let l = findUserFor(0) {
     l.before()
@@ -512,11 +520,21 @@ const ROWS: readonly Row[] = [
     targets: ['Admin.inside'],
   },
   {
-    // The closure's own `admins` hides the captured parameter where the loop
-    // reads it, so the loop declines; Admin.inside would also be correct.
-    name: 'a capture followed past a closure local of the same name is not typed from it',
+    // `[xs = admins]` is evaluated where the closure is created, so the
+    // closure's own later `admins` (a `Repo`) does not change what `xs` holds.
+    name: 'a capture value is not hidden by a closure local of the same name',
     caller: 'capShadow',
-    targets: [],
+    targets: ['Admin.inside'],
+  },
+  {
+    name: 'a capture value is not hidden by a closure parameter of the same name',
+    caller: 'capParamShadow',
+    targets: ['Admin.inside'],
+  },
+  {
+    name: 'a capture value is not hidden by an inner closure parameter of the same name',
+    caller: 'capInnerShadow',
+    targets: ['Admin.inside'],
   },
   {
     name: 'a closure that does not rebind the name still reads the outer parameter',
@@ -575,6 +593,25 @@ const ROWS: readonly Row[] = [
     name: 'an annotated loop variable is bound after its collection, not in it',
     caller: 'loopOverOwnName',
     targets: ['Address.items', 'User.inside'],
+  },
+  {
+    // `row` is a `[User]`: `row.save()` is the `Array` extension's, never `User.save`.
+    name: 'a loop over a nested array parameter is not typed as the innermost element',
+    caller: 'nestedArrayRow',
+    targets: [],
+  },
+  {
+    // `row` iterates `[[User]]`, so it is a `[User]`, not the `Address` parameter.
+    name: 'a loop variable over a nested array parameter hides the parameter it shadows',
+    caller: 'nestedArrayShadow',
+    targets: ['Address.after'],
+  },
+  {
+    // Wants User.save.
+    name: 'a loop over the loop variable of a nested array parameter',
+    caller: 'nestedArrayInner',
+    targets: [],
+    gap: 'a loop variable is not an iterable parameter',
   },
   {
     name: 'a redeclaration inside an if-let body owns the name after it',

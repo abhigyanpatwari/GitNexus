@@ -888,6 +888,7 @@ function synthesizeForInBinding(forNode: SyntaxNode): CaptureMatch | null {
     ?.namedChildren.find((child) => child.type === 'user_type');
   let anchorTag = '@type-binding.annotation';
   let type: SyntaxNode | undefined = annotated;
+  let typeText = type?.text;
   if (type === undefined) {
     const collection = forNode.childForFieldName('collection');
     if (collection?.type !== 'simple_identifier' || collection.text === name.text) return null;
@@ -895,9 +896,17 @@ function synthesizeForInBinding(forNode: SyntaxNode): CaptureMatch | null {
     const source = capturedSource(forNode, collection);
     if (source === null || source.node.text === name.text) return null;
     if (!isArrayParameter(source.from, source.node.text)) return null;
-    anchorTag = '@type-binding.alias';
     type = source.node;
+    if (source.hidden) {
+      // The closure declares its own `admins`, which an alias read at the loop
+      // would find: take the element from the parameter's spelling (`[Admin]`).
+      typeText = writtenParameterType(source.from, source.node.text)?.slice(1, -1).trim();
+    } else {
+      anchorTag = '@type-binding.alias';
+      typeText = type.text;
+    }
   }
+  if (typeText === undefined) return null;
   // The loop variable is bound after the collection, through any `where`
   // clause and the body: in `for l: User in l` the collection still reads the
   // outer `l`. The anchor ends at the collection, the extent at the loop's end.
@@ -908,7 +917,7 @@ function synthesizeForInBinding(forNode: SyntaxNode): CaptureMatch | null {
         ? nodeToCapture(anchorTag, forNode)
         : spanCapture(anchorTag, forNode, collection),
     '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
-    '@type-binding.type': syntheticCapture('@type-binding.type', type, type.text),
+    '@type-binding.type': syntheticCapture('@type-binding.type', type, typeText),
     '@type-binding.extent': nodeToCapture('@type-binding.extent', forNode),
   };
 }
@@ -920,8 +929,12 @@ const SWIFT_PARAMETER_OWNERS = new Set([
   'subscript_declaration',
 ]);
 
-/** Array sugar, whose element is what iteration yields. */
-const SWIFT_ARRAY_SPELLING = /^\[[^:[\]]+\]$/;
+/**
+ * Array sugar, whose element is what iteration yields, nested arrays included
+ * (`[[User]]` yields `[User]`); `isArrayParameter` checks the brackets balance.
+ * No `:` anywhere, so a dictionary or an array of them (`[[K: V]]`) declines.
+ */
+const SWIFT_ARRAY_SPELLING = /^\[(\[*)[^:[\]]+(\]*)\]$/;
 
 /**
  * Is `name` a parameter of the function enclosing `node`, written with array
@@ -933,7 +946,8 @@ const SWIFT_ARRAY_SPELLING = /^\[[^:[\]]+\]$/;
  */
 function isArrayParameter(node: SyntaxNode, name: string): boolean {
   const written = writtenParameterType(node, name);
-  return written !== undefined && SWIFT_ARRAY_SPELLING.test(written);
+  const match = written === undefined ? null : SWIFT_ARRAY_SPELLING.exec(written);
+  return match !== null && match[1].length === match[2].length;
 }
 
 /** A plain named type, optionally `?` / `!`, nested (`Address?`, `Models.User!`, `User??`). */
@@ -1059,13 +1073,16 @@ function patternBinds(pattern: SyntaxNode | null, name: string, implicit: boolea
  * (`[xs = admins]`) of a plain name is followed to that name, which is then
  * looked up from the closure outward. `null` when a capture rebinds it to
  * any other expression, or when a nearer declaration of the name being
- * followed hides it first. The followed name is still read at `node`, so a
- * declaration of it inside the closure (`let admins = Repo()`) hides it too.
+ * followed hides it first. A capture's value is evaluated where the closure
+ * is created, outside it, so the followed name is looked up from the closure
+ * outward: nothing the closure declares (a parameter, a body local such as
+ * `let admins = Repo()`, an inner closure's parameter) hides it. `hidden`
+ * says such a declaration covers `node`, where an alias would read it instead.
  */
 function capturedSource(
   node: SyntaxNode,
   ident: SyntaxNode,
-): { readonly node: SyntaxNode; readonly from: SyntaxNode } | null {
+): { readonly node: SyntaxNode; readonly from: SyntaxNode; readonly hidden: boolean } | null {
   let source = ident;
   let from = node;
   let child = node;
@@ -1082,19 +1099,17 @@ function capturedSource(
     }
     const value = item.namedChildren[item.namedChildCount - 1];
     if (value?.type !== 'simple_identifier' || value === item.namedChildren[0]) return null;
-    if (hiddenBetween(node, owner, value.text)) return null;
+    // The rest of the walk, from the closure outward, checks what hides `value`.
     source = value;
     from = owner;
   }
-  return { node: source, from };
+  return { node: source, from, hidden: from !== node && hiddenBetween(node, from, source.text) };
 }
 
 /**
- * Does a declaration of `name` hide it at `node`, on the way up to and
- * including `ancestor`? A capture list never does: its values are evaluated
- * outside its closure (`[xs = xs]` reads the outer `xs`), and the followed
- * name is looked up where `node` reads it, which a capture list does not
- * declare. Closure parameters and earlier body locals still hide it.
+ * Does a declaration of `name` inside `ancestor` (a closure) cover `node`? A
+ * closure parameter or an earlier body local does. It does not change what a
+ * capture of `name` holds, but an alias of `name` anchored at `node` would read it.
  */
 function hiddenBetween(node: SyntaxNode, ancestor: SyntaxNode, name: string): boolean {
   for (let child = node, owner = node.parent; owner !== null; child = owner, owner = owner.parent) {
