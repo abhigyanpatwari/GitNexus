@@ -35,11 +35,13 @@ function firstLiteralArgument(node: Parser.SyntaxNode): string | null {
 
 export type JavaArgResolver = (node: Parser.SyntaxNode) => string | null;
 
+function literalArgument(node: Parser.SyntaxNode): string | null {
+  return node.type === 'string_literal' ? unquoteLiteral(node.text) : null;
+}
+
 function resolveFirstArg(node: Parser.SyntaxNode, resolveArg?: JavaArgResolver): string | null {
   const first = methodInvocationArguments(node)[0];
-  if (!first) return null;
-  if (resolveArg) return resolveArg(first);
-  return first.type === 'string_literal' ? unquoteLiteral(first.text) : null;
+  return first ? (resolveArg ?? literalArgument)(first) : null;
 }
 
 /** Resolve a `URI.create(...)` call to its path; null otherwise. */
@@ -58,72 +60,81 @@ export function extractUriCreatePath(
 // whereas `appendPath` must preserve an absolute/host base (`fromHttpUrl`
 // "https://host/api") so the host survives until `normalizeConsumerPath` strips
 // it downstream. Do not unify the two.
+function joinPathSegments(base: string, subPath: string): string {
+  // Trim by index: a trailing-slash regex retries from every slash in a long run.
+  let end = base.length;
+  while (end > 0 && base[end - 1] === '/') end--;
+  return `${base.slice(0, end)}/${subPath.replace(/^\/+/, '')}`;
+}
+
 function appendPath(base: string, subPath: string): string {
   if (!base) return subPath.startsWith('/') ? subPath : `/${subPath}`;
   if (!subPath) return base;
-  return `${base.replace(/\/+$/, '')}/${subPath.replace(/^\/+/, '')}`;
+  return joinPathSegments(base, subPath);
 }
 
-/**
- * Resolve a `UriComponentsBuilder` fluent chain to its path.
- */
 const MAX_BUILDER_DEPTH = 100;
 
+const QUERY_METHODS = new Set([
+  'query',
+  'queryParam',
+  'queryParams',
+  'replaceQuery',
+  'replaceQueryParam',
+  'replaceQueryParams',
+]);
+
+function extendBuilderPath(
+  base: string,
+  node: Parser.SyntaxNode,
+  resolveArg: JavaArgResolver = literalArgument,
+): string | null {
+  if (methodInvocationName(node) === 'path') {
+    const subPath = resolveFirstArg(node, resolveArg);
+    if (subPath === null) return null;
+    return (base + subPath).replace(/(?<!:)\/{2,}/g, '/');
+  }
+  let path = base;
+  for (const arg of methodInvocationArguments(node)) {
+    const segment = resolveArg(arg);
+    if (segment === null) return null;
+    path = appendPath(path, segment);
+  }
+  return path;
+}
+
+function uriBuilderSeed(node: Parser.SyntaxNode, resolveArg?: JavaArgResolver): string | null {
+  const name = methodInvocationName(node);
+  if (name === 'fromUri') return resolveFirstArg(node, resolveArg ?? extractUriCreatePath);
+  if (name === 'fromPath' || name === 'fromUriString' || name === 'fromHttpUrl') {
+    return resolveFirstArg(node, resolveArg);
+  }
+  return null;
+}
+
+/** Resolve a `UriComponentsBuilder` fluent chain to its path. */
 function extractUriComponentsBuilderPath(
   node: Parser.SyntaxNode,
   depth = 0,
   resolveArg?: JavaArgResolver,
 ): string | null {
   if (depth > MAX_BUILDER_DEPTH) return null;
-  if (node.type !== 'method_invocation') return null;
-  const name = methodInvocationName(node);
   const objectNode = methodInvocationObject(node);
-  if (
-    (name === 'fromPath' || name === 'fromUriString' || name === 'fromHttpUrl') &&
-    objectNode?.text === 'UriComponentsBuilder'
-  ) {
-    const seed = resolveFirstArg(node, resolveArg);
-    return seed === null ? null : seed.split('?')[0];
-  }
-  if (name === 'fromUri' && objectNode?.text === 'UriComponentsBuilder') {
-    const first = methodInvocationArguments(node)[0];
-    if (!first) return null;
-    const seed = resolveArg ? resolveArg(first) : extractUriCreatePath(first, resolveArg);
-    return seed === null ? null : seed.split('?')[0];
-  }
   if (!objectNode) return null;
-  if (name === 'path') {
-    const base = extractUriComponentsBuilderPath(objectNode, depth + 1, resolveArg);
-    const subPath = resolveFirstArg(node, resolveArg);
-    if (base === null || subPath === null) return null;
-    return (base + subPath).replace(/(?<!:)\/{2,}/g, '/');
+  if (objectNode.text === 'UriComponentsBuilder') {
+    return uriBuilderSeed(node, resolveArg)?.split('?')[0] ?? null;
   }
-  if (name === 'pathSegment') {
+  const name = methodInvocationName(node);
+  if (name === 'path' || name === 'pathSegment') {
     const base = extractUriComponentsBuilderPath(objectNode, depth + 1, resolveArg);
-    if (base === null) return null;
-    const args = methodInvocationArguments(node);
-    const segments = args
-      .map((arg) =>
-        resolveArg ? resolveArg(arg) : arg.type === 'string_literal' ? unquoteLiteral(arg.text) : null,
-      )
-      .filter((segment): segment is string => segment !== null);
-    if (segments.length !== args.length) return null;
-    return segments.reduce((acc, segment) => appendPath(acc, segment), base);
+    return base === null ? null : extendBuilderPath(base, node, resolveArg);
   }
   if (
-    name === 'build' ||
-    name === 'buildAndExpand' ||
-    name === 'toUriString' ||
-    name === 'toUri' ||
-    name === 'encode' ||
-    name === 'query' ||
-    name === 'queryParam' ||
-    name === 'queryParams' ||
-    name === 'replaceQuery' ||
-    name === 'replaceQueryParam' ||
-    name === 'replaceQueryParams'
-  )
+    QUERY_METHODS.has(name) ||
+    ['build', 'buildAndExpand', 'toUriString', 'toUri', 'encode'].includes(name)
+  ) {
     return extractUriComponentsBuilderPath(objectNode, depth + 1, resolveArg);
+  }
   return null;
 }
 
@@ -140,7 +151,10 @@ export function extractWebClientUriBuilderLambdaPath(
   let paramName: string | null = null;
   if (paramsNode?.type === 'identifier') {
     paramName = paramsNode.text;
-  } else if (paramsNode?.type === 'formal_parameters' || paramsNode?.type === 'inferred_parameters') {
+  } else if (
+    paramsNode?.type === 'formal_parameters' ||
+    paramsNode?.type === 'inferred_parameters'
+  ) {
     const first = paramsNode.namedChildren[0];
     if (first?.type === 'identifier') paramName = first.text;
     else if (first?.type === 'formal_parameter') {
@@ -166,36 +180,8 @@ export function extractWebClientUriBuilderLambdaPath(
     if (!obj) return null;
     const base = walkBuilder(obj, depth + 1);
     if (base === null) return null;
-    if (name === 'path') {
-      const subPath = resolveFirstArg(expr, resolveArg);
-      if (subPath === null) return null;
-      return (base + subPath).replace(/(?<!:)\/{2,}/g, '/');
-    }
-    if (name === 'pathSegment') {
-      const args = methodInvocationArguments(expr);
-      const segments = args
-        .map((arg) =>
-          resolveArg ? resolveArg(arg) : arg.type === 'string_literal' ? unquoteLiteral(arg.text) : null,
-        )
-        .filter((s): s is string => s !== null);
-      if (segments.length !== args.length) return null;
-      return segments.reduce((acc, seg) => appendPath(acc, seg), base);
-    }
-    if (name === 'scheme' || name === 'host' || name === 'port') {
-      // Scheme/host/port without path don't change the route path; wait for .path()
-      return base;
-    }
-    if (
-      name === 'build' ||
-      name === 'query' ||
-      name === 'queryParam' ||
-      name === 'queryParams' ||
-      name === 'replaceQuery' ||
-      name === 'replaceQueryParam' ||
-      name === 'replaceQueryParams'
-    ) {
-      return base;
-    }
+    if (name === 'path' || name === 'pathSegment') return extendBuilderPath(base, expr, resolveArg);
+    if (QUERY_METHODS.has(name) || ['scheme', 'host', 'port', 'build'].includes(name)) return base;
     return null;
   };
 
@@ -232,7 +218,11 @@ export function extractOkHttpUrlExpression(
       const seg = resolveFirstArg(cur, resolveArg);
       return seg === null ? null : appendPath(base, seg);
     }
-    if (mName === 'addPathSegments' || mName === 'addEncodedPathSegments' || mName === 'encodedPath') {
+    if (
+      mName === 'addPathSegments' ||
+      mName === 'addEncodedPathSegments' ||
+      mName === 'encodedPath'
+    ) {
       const sub = resolveFirstArg(cur, resolveArg);
       if (sub === null) return null;
       return appendPath(base, sub);
@@ -269,8 +259,7 @@ export function extractStaticPathExpression(
 ): string | null {
   if (node.type === 'string_literal') return unquoteLiteral(node.text);
   return (
-    extractUriCreatePath(node, resolveArg) ??
-    extractUriComponentsBuilderPath(node, 0, resolveArg)
+    extractUriCreatePath(node, resolveArg) ?? extractUriComponentsBuilderPath(node, 0, resolveArg)
   );
 }
 
@@ -378,24 +367,13 @@ export function inferHttpClientMethod(uriCall: Parser.SyntaxNode): string | null
  *  object-creation or a tracked `Request.Builder` variable/field. */
 export function okHttpUrlRootsAtBuilder(
   urlCall: Parser.SyntaxNode,
-  okHttpBuilderNames?: ReadonlySet<string>,
+  receivers?: HttpClientReceivers,
 ): boolean {
   let obj = methodInvocationObject(urlCall);
   while (obj?.type === 'method_invocation') obj = methodInvocationObject(obj);
-  if (
-    obj?.type === 'object_creation_expression' &&
-    obj.childForFieldName('type')?.text === 'Request.Builder'
-  ) {
+  if (obj?.type === 'object_creation_expression' && isOkHttpRequestBuilderCreation(obj))
     return true;
-  }
-  if (!okHttpBuilderNames) return false;
-  if (obj?.type === 'identifier') return okHttpBuilderNames.has(obj.text);
-  if (obj?.type === 'field_access') {
-    const owner = obj.childForFieldName('object');
-    const field = obj.childForFieldName('field');
-    if (owner?.type === 'this' && field) return okHttpBuilderNames.has(field.text);
-  }
-  return false;
+  return !!obj && !!receivers && lookupReceiver(obj, receivers)?.kind === 'Request.Builder';
 }
 
 /** True when `uriCall`'s receiver chain includes a `HttpRequest.newBuilder()`. */
@@ -423,12 +401,16 @@ export function httpClientChainHasUriCall(newBuilderCall: Parser.SyntaxNode): bo
 
 // ─── Type-aware HTTP client receiver resolution (#1870) ──────────────────
 
-export interface HttpClientReceivers {
-  restTemplateNames: Set<string>;
-  webClientNames: Set<string>;
-  okHttpBuilderNames: Set<string>;
-  webClientBaseUrls: Map<string, string>;
+type ReceiverKind = 'RestTemplate' | 'WebClient' | 'Request.Builder' | 'other';
+
+interface ReceiverBinding {
+  kind: ReceiverKind;
+  visibleFrom: number;
+  visibleTo: number;
+  baseUrl: string | null;
 }
+
+type HttpClientReceivers = Map<number, Map<string, ReceiverBinding>>;
 
 function simpleTypeName(typeNode: Parser.SyntaxNode | null | undefined): string | null {
   if (!typeNode) return null;
@@ -437,11 +419,6 @@ function simpleTypeName(typeNode: Parser.SyntaxNode | null | undefined): string 
     return typeNode.text.split('.').pop() ?? null;
   }
   return null;
-}
-
-function fullTypeText(typeNode: Parser.SyntaxNode | null | undefined): string | null {
-  if (!typeNode) return null;
-  return typeNode.text;
 }
 
 function unwrapParens(node: Parser.SyntaxNode | null = null): Parser.SyntaxNode | null {
@@ -479,7 +456,10 @@ function isWebClientCreation(node: Parser.SyntaxNode | null | undefined): boolea
   if (name === 'build') {
     let cur = obj;
     while (cur?.type === 'method_invocation') {
-      if (methodInvocationName(cur) === 'builder' && methodInvocationObject(cur)?.text === 'WebClient') {
+      if (
+        methodInvocationName(cur) === 'builder' &&
+        methodInvocationObject(cur)?.text === 'WebClient'
+      ) {
         return true;
       }
       cur = methodInvocationObject(cur);
@@ -510,160 +490,202 @@ export function extractWebClientBaseUrlFromExpr(
   if (expr?.type !== 'method_invocation') return null;
   const name = methodInvocationName(expr);
   const obj = methodInvocationObject(expr);
-  if (name === 'create' && obj?.text === 'WebClient') {
-    const arg = methodInvocationArguments(expr)[0];
-    if (!arg) return null;
-    return resolveArg ? resolveArg(arg) : arg.type === 'string_literal' ? unquoteLiteral(arg.text) : null;
-  }
-  if (name === 'build') {
-    let cur: Parser.SyntaxNode | null = obj;
-    let foundBaseUrl: string | null = null;
-    let sawBaseUrl = false;
-    let reachedBuilder = false;
-    while (cur?.type === 'method_invocation') {
-      const mName = methodInvocationName(cur);
-      const mObj = methodInvocationObject(cur);
-      if (mName === 'baseUrl' && !sawBaseUrl) {
-        sawBaseUrl = true;
-        const arg = methodInvocationArguments(cur)[0];
-        if (arg) {
-          foundBaseUrl = resolveArg
-            ? resolveArg(arg)
-            : arg.type === 'string_literal'
-              ? unquoteLiteral(arg.text)
-              : null;
-        }
-      }
-      if (mName === 'builder' && mObj?.text === 'WebClient') {
-        reachedBuilder = true;
-        break;
-      }
-      cur = mObj;
+  if (name === 'create' && obj?.text === 'WebClient') return resolveFirstArg(expr, resolveArg);
+  if (name !== 'build') return null;
+  let lastBaseCall: Parser.SyntaxNode | null = null;
+  for (let call = obj; call?.type === 'method_invocation'; call = methodInvocationObject(call)) {
+    const method = methodInvocationName(call);
+    if (method === 'baseUrl') lastBaseCall ??= call;
+    if (method === 'builder' && methodInvocationObject(call)?.text === 'WebClient') {
+      return lastBaseCall ? resolveFirstArg(lastBaseCall, resolveArg) : null;
     }
-    return reachedBuilder ? foundBaseUrl : null;
   }
   return null;
 }
 
-function collectDeclarators(
-  declNode: Parser.SyntaxNode,
-  out: Array<{ name: string; value: Parser.SyntaxNode | null }>,
+function receiverKind(
+  type: Parser.SyntaxNode | null,
+  value: Parser.SyntaxNode | null,
+): ReceiverKind {
+  const name = simpleTypeName(type);
+  if (name === 'RestTemplate' || name === 'WebClient') return name;
+  if (type?.text === 'Request.Builder' || type?.text.endsWith('.Request.Builder'))
+    return 'Request.Builder';
+  if (name === 'var') {
+    if (isRestTemplateCreation(value)) return 'RestTemplate';
+    if (isWebClientCreation(value)) return 'WebClient';
+    if (isOkHttpRequestBuilderCreation(value)) return 'Request.Builder';
+  }
+  return 'other';
+}
+
+const TYPE_BODIES = new Set(['class_body', 'interface_body', 'enum_body', 'annotation_type_body']);
+const RECEIVER_SCOPES = new Set([
+  ...TYPE_BODIES,
+  'block',
+  'constructor_body',
+  'method_declaration',
+  'constructor_declaration',
+  'lambda_expression',
+  'for_statement',
+  'switch_block',
+  'switch_rule',
+  'catch_clause',
+  'try_with_resources_statement',
+]);
+
+function thisField(node: Parser.SyntaxNode | null): Parser.SyntaxNode | null {
+  if (node?.type !== 'field_access' || node.childForFieldName('object')?.type !== 'this')
+    return null;
+  return node.childForFieldName('field');
+}
+
+function receiverName(node: Parser.SyntaxNode): string | undefined {
+  return node.type === 'identifier' ? node.text : thisField(node)?.text;
+}
+
+function lookupReceiver(
+  node: Parser.SyntaxNode,
+  receivers: HttpClientReceivers,
+): ReceiverBinding | undefined {
+  const name = receiverName(node);
+  if (!name) return undefined;
+  const fieldOnly = node.type === 'field_access';
+  for (let scope = node.parent; scope; scope = scope.parent) {
+    if (fieldOnly && !TYPE_BODIES.has(scope.type)) continue;
+    const binding = receivers.get(scope.id)?.get(name);
+    if (binding && binding.visibleFrom <= node.startIndex && node.startIndex < binding.visibleTo)
+      return binding;
+    if (fieldOnly) break;
+  }
+  return undefined;
+}
+
+function declareReceiver(
+  receivers: HttpClientReceivers,
+  scope: Parser.SyntaxNode,
+  name: Parser.SyntaxNode | null,
+  type: Parser.SyntaxNode | null,
+  value: Parser.SyntaxNode | null,
+  resolveArg?: JavaArgResolver,
+  visibleTo = scope.endIndex,
 ): void {
-  for (const child of declNode.namedChildren) {
-    if (child.type === 'variable_declarator') {
-      const name = child.childForFieldName('name')?.text;
-      if (name) out.push({ name, value: child.childForFieldName('value') });
+  if (!name) return;
+  const bindings = receivers.get(scope.id) ?? new Map<string, ReceiverBinding>();
+  const kind = receiverKind(type, value);
+  bindings.set(name.text, {
+    kind,
+    visibleFrom: TYPE_BODIES.has(scope.type) ? scope.startIndex : name.startIndex,
+    visibleTo,
+    baseUrl: kind === 'WebClient' ? extractWebClientBaseUrlFromExpr(value, resolveArg) : null,
+  });
+  receivers.set(scope.id, bindings);
+}
+
+function collectReceiverDeclaration(
+  node: Parser.SyntaxNode,
+  scope: Parser.SyntaxNode,
+  receivers: HttpClientReceivers,
+  resolveArg?: JavaArgResolver,
+): void {
+  const name = node.childForFieldName('name');
+  const type = node.childForFieldName('type');
+  switch (node.type) {
+    case 'variable_declarator': {
+      // A trailing array dimension belongs to the declarator, not its shared type.
+      const declaredType =
+        node.childForFieldName('dimensions') ?? node.parent?.childForFieldName('type');
+      declareReceiver(
+        receivers,
+        scope,
+        name,
+        declaredType,
+        node.childForFieldName('value'),
+        resolveArg,
+      );
+      break;
+    }
+    case 'formal_parameter':
+    case 'catch_formal_parameter': {
+      const owner = node.parent?.parent;
+      const body = owner?.type === 'record_declaration' ? owner.childForFieldName('body') : null;
+      declareReceiver(
+        receivers,
+        body ?? scope,
+        name,
+        node.childForFieldName('dimensions') ?? type,
+        null,
+      );
+      break;
+    }
+    case 'enhanced_for_statement': {
+      const body = node.childForFieldName('body');
+      if (body) declareReceiver(receivers, body, name, type, null);
+      break;
+    }
+    case 'resource': {
+      const body = scope.childForFieldName('body');
+      if (body)
+        declareReceiver(
+          receivers,
+          scope,
+          name,
+          type,
+          node.childForFieldName('value'),
+          resolveArg,
+          body.endIndex,
+        );
+      break;
+    }
+    case 'lambda_expression': {
+      const params = node.childForFieldName('parameters');
+      if (params?.type === 'identifier') declareReceiver(receivers, scope, params, null, null);
+      if (params?.type === 'inferred_parameters') {
+        for (const param of params.namedChildren)
+          declareReceiver(receivers, scope, param, null, null);
+      }
+      break;
     }
   }
 }
 
-/**
- * Collect variable, field, and parameter names declared as `RestTemplate`,
- * `WebClient`, or `Request.Builder`, plus statically resolvable `WebClient`
- * base URLs.
- */
+/** Index declarations first so a field is visible even from methods above it. */
 export function collectHttpClientReceivers(
   tree: Parser.Tree,
-  resolveBaseUrlArg?: JavaArgResolver,
+  resolveArg?: JavaArgResolver,
 ): HttpClientReceivers {
-  const restTemplateNames = new Set<string>();
-  const webClientNames = new Set<string>();
-  const okHttpBuilderNames = new Set<string>();
-  const nonClientNames = new Set<string>();
-  const webClientBaseUrls = new Map<string, string>();
-  const ambiguousWebClientNames = new Set<string>();
+  const receivers: HttpClientReceivers = new Map();
+  const assignments: Parser.SyntaxNode[] = [];
+  function visit(node: Parser.SyntaxNode, enclosing: Parser.SyntaxNode): void {
+    const scope = RECEIVER_SCOPES.has(node.type) ? node : enclosing;
+    collectReceiverDeclaration(node, scope, receivers, resolveArg);
+    if (node.type === 'assignment_expression') assignments.push(node);
+    for (const child of node.namedChildren) visit(child, scope);
+  }
+  visit(tree.rootNode, tree.rootNode);
+  for (const assignment of assignments) {
+    const left = assignment.childForFieldName('left');
+    const binding = left && lookupReceiver(left, receivers);
+    if (binding?.kind !== 'WebClient' || binding.baseUrl === null) continue;
+    const assigned = extractWebClientBaseUrlFromExpr(
+      assignment.childForFieldName('right'),
+      resolveArg,
+    );
+    if (assigned !== binding.baseUrl) binding.baseUrl = null;
+  }
+  return receivers;
+}
 
-  const markWebClientAmbiguous = (name: string) => {
-    ambiguousWebClientNames.add(name);
-    webClientBaseUrls.delete(name);
-  };
-
-  const recordBaseUrl = (name: string, value: Parser.SyntaxNode | null) => {
-    const baseUrl = extractWebClientBaseUrlFromExpr(value, resolveBaseUrlArg);
-    if (baseUrl === null) {
-      // A WebClient declaration/reassignment without a statically resolvable
-      // baseUrl (e.g., `wc = builder.build()`) makes the file-wide name
-      // ambiguous so an unrelated `create("...")` baseUrl cannot leak to it.
-      markWebClientAmbiguous(name);
-      return;
-    }
-    const prev = webClientBaseUrls.get(name);
-    if (prev !== undefined && prev !== baseUrl) {
-      markWebClientAmbiguous(name);
-    } else if (!ambiguousWebClientNames.has(name)) {
-      webClientBaseUrls.set(name, baseUrl);
-    }
-  };
-
-  const visit = (node: Parser.SyntaxNode): void => {
-    if (node.type === 'field_declaration' || node.type === 'local_variable_declaration') {
-      const typeNode = node.childForFieldName('type');
-      const typeName = simpleTypeName(typeNode);
-      const typeText = fullTypeText(typeNode);
-      const declarators: Array<{ name: string; value: Parser.SyntaxNode | null }> = [];
-      collectDeclarators(node, declarators);
-      for (const { name, value } of declarators) {
-        if (typeName === 'RestTemplate') {
-          restTemplateNames.add(name);
-        } else if (typeName === 'WebClient') {
-          webClientNames.add(name);
-          recordBaseUrl(name, value);
-        } else if (typeText === 'Request.Builder' || typeText?.endsWith('.Request.Builder')) {
-          okHttpBuilderNames.add(name);
-        } else if (typeName === 'var') {
-          if (isRestTemplateCreation(value)) restTemplateNames.add(name);
-          else if (isWebClientCreation(value)) {
-            webClientNames.add(name);
-            recordBaseUrl(name, value);
-          } else if (isOkHttpRequestBuilderCreation(value)) {
-            okHttpBuilderNames.add(name);
-          } else {
-            nonClientNames.add(name);
-          }
-        } else if (typeName !== null || typeText !== null) {
-          nonClientNames.add(name);
-        }
-      }
-    } else if (node.type === 'formal_parameter') {
-      const typeNode = node.childForFieldName('type');
-      const typeName = simpleTypeName(typeNode);
-      const typeText = fullTypeText(typeNode);
-      const name = node.childForFieldName('name')?.text;
-      if (name) {
-        if (typeName === 'RestTemplate') restTemplateNames.add(name);
-        else if (typeName === 'WebClient') {
-          webClientNames.add(name);
-          markWebClientAmbiguous(name);
-        } else if (typeText === 'Request.Builder' || typeText?.endsWith('.Request.Builder')) {
-          okHttpBuilderNames.add(name);
-        } else if (typeName !== null || typeText !== null) {
-          nonClientNames.add(name);
-        }
-      }
-    } else if (node.type === 'assignment_expression') {
-      const left = node.childForFieldName('left');
-      const right = node.childForFieldName('right');
-      let targetName: string | null = null;
-      if (left?.type === 'identifier') targetName = left.text;
-      else if (
-        left?.type === 'field_access' &&
-        left.childForFieldName('object')?.type === 'this'
-      ) {
-        targetName = left.childForFieldName('field')?.text ?? null;
-      }
-      if (targetName && right) {
-        recordBaseUrl(targetName, right);
-      }
-    }
-    for (const child of node.namedChildren) visit(child);
-  };
-
-  visit(tree.rootNode);
-
-  if (!nonClientNames.has('restTemplate')) restTemplateNames.add('restTemplate');
-  if (!nonClientNames.has('webClient')) webClientNames.add('webClient');
-
-  return { restTemplateNames, webClientNames, okHttpBuilderNames, webClientBaseUrls };
+function matchesReceiver(
+  expr: Parser.SyntaxNode | null,
+  receivers: HttpClientReceivers,
+  kind: ReceiverKind,
+  conventionalName: string,
+): boolean {
+  if (!expr) return false;
+  const binding = lookupReceiver(expr, receivers);
+  // Retain the conventional receiver for fragments and inherited fields without a declaration here.
+  return binding ? binding.kind === kind : receiverName(expr) === conventionalName;
 }
 
 export function isRestTemplateReceiver(
@@ -671,14 +693,9 @@ export function isRestTemplateReceiver(
   receivers: HttpClientReceivers,
 ): boolean {
   const expr = unwrapParens(objNode);
-  if (!expr) return false;
-  if (expr.type === 'identifier') return receivers.restTemplateNames.has(expr.text);
-  if (expr.type === 'field_access') {
-    const obj = expr.childForFieldName('object');
-    const field = expr.childForFieldName('field');
-    if (obj?.type === 'this' && field) return receivers.restTemplateNames.has(field.text);
-  }
-  return isRestTemplateCreation(expr);
+  return (
+    matchesReceiver(expr, receivers, 'RestTemplate', 'restTemplate') || isRestTemplateCreation(expr)
+  );
 }
 
 export function isWebClientReceiver(
@@ -686,40 +703,50 @@ export function isWebClientReceiver(
   receivers: HttpClientReceivers,
 ): boolean {
   const expr = unwrapParens(objNode);
-  if (!expr) return false;
-  if (expr.type === 'identifier') return receivers.webClientNames.has(expr.text);
-  if (expr.type === 'field_access') {
-    const obj = expr.childForFieldName('object');
-    const field = expr.childForFieldName('field');
-    if (obj?.type === 'this' && field) return receivers.webClientNames.has(field.text);
-  }
-  return isWebClientCreation(expr);
+  return matchesReceiver(expr, receivers, 'WebClient', 'webClient') || isWebClientCreation(expr);
 }
 
 export function resolveWebClientReceiverBaseUrl(
   objNode: Parser.SyntaxNode | undefined,
   receivers: HttpClientReceivers,
-  resolveBaseUrlArg?: JavaArgResolver,
+  resolveArg?: JavaArgResolver,
 ): string | null {
   const expr = unwrapParens(objNode);
   if (!expr) return null;
-  if (expr.type === 'identifier') return receivers.webClientBaseUrls.get(expr.text) ?? null;
-  if (expr.type === 'field_access') {
-    const obj = expr.childForFieldName('object');
-    const field = expr.childForFieldName('field');
-    if (obj?.type === 'this' && field) return receivers.webClientBaseUrls.get(field.text) ?? null;
-  }
-  return extractWebClientBaseUrlFromExpr(expr, resolveBaseUrlArg);
+  return (
+    lookupReceiver(expr, receivers)?.baseUrl ?? extractWebClientBaseUrlFromExpr(expr, resolveArg)
+  );
 }
 
 export function joinWebClientBaseAndPath(baseUrl: string | null, subPath: string): string {
   if (!baseUrl) return subPath;
   if (/^https?:\/\//i.test(subPath)) return subPath;
   if (!subPath) return baseUrl;
-  // Trim by index: `/\/+$/` retries from every slash of a long run (quadratic).
-  let end = baseUrl.length;
-  while (end > 0 && baseUrl[end - 1] === '/') end--;
-  return `${baseUrl.slice(0, end)}/${subPath.replace(/^\/+/, '')}`;
+  // Spring appends a relative URI to the existing path. Only an authority
+  // without a path supplies an implicit leading slash (host + "x" -> host/x).
+  const basePath = baseUrl.split(/[?#]/, 1)[0];
+  if (
+    !subPath.startsWith('/') &&
+    !basePath.endsWith('/') &&
+    !/^(?:https?:)?\/\/[^/]+$/i.test(basePath)
+  ) {
+    return basePath + subPath;
+  }
+  return joinPathSegments(basePath, subPath);
+}
+
+const URI_SCOPE_BOUNDARIES = new Set([
+  'class_declaration',
+  'method_declaration',
+  'constructor_declaration',
+  'lambda_expression',
+]);
+
+function eligibleUriInitializer(type: string | null, value: Parser.SyntaxNode | null): boolean {
+  if (!value) return false;
+  if (type === 'URI' || type === 'HttpUrl') return true;
+  // An ordinary string local can be a runtime URL; require evidence of construction.
+  return (type === 'String' || type === 'var') && value.type !== 'string_literal';
 }
 
 /**
@@ -747,71 +774,37 @@ export function collectScopeUriVars(
     n.type === 'try_statement' ||
     n.type === 'catch_clause';
 
-  const visit = (node: Parser.SyntaxNode, inBranch: boolean): void => {
-    if (
-      node !== scopeNode &&
-      (node.type === 'class_declaration' ||
-        node.type === 'method_declaration' ||
-        node.type === 'constructor_declaration' ||
-        node.type === 'lambda_expression')
-    ) {
-      return;
+  function poison(name: string | undefined): void {
+    if (!name) return;
+    poisoned.add(name);
+    vars.delete(name);
+  }
+
+  function recordDeclaration(declaration: Parser.SyntaxNode, inBranch: boolean): void {
+    const type = simpleTypeName(declaration.childForFieldName('type'));
+    for (const child of declaration.namedChildren) {
+      if (child.type !== 'variable_declarator') continue;
+      const name = child.childForFieldName('name')?.text;
+      if (!name) continue;
+      const value = child.childForFieldName('value');
+      const eligible =
+        !inBranch && !poisoned.has(name) && !vars.has(name) && eligibleUriInitializer(type, value);
+      const resolved = eligible ? resolveInitializer(value) : null;
+      if (resolved === null) poison(name);
+      else vars.set(name, resolved);
     }
+  }
+
+  const visit = (node: Parser.SyntaxNode, inBranch: boolean): void => {
+    if (node.id !== scopeNode.id && URI_SCOPE_BOUNDARIES.has(node.type)) return;
     const nextInBranch = inBranch || isControlFlowBranch(node);
-    if (node.type === 'formal_parameter') {
-      const paramName = node.childForFieldName('name')?.text;
-      if (paramName) {
-        poisoned.add(paramName);
-        vars.delete(paramName);
-      }
-    } else if (node.type === 'local_variable_declaration' || node.type === 'field_declaration') {
-      const typeName = simpleTypeName(node.childForFieldName('type'));
-      const declarators: Array<{ name: string; value: Parser.SyntaxNode | null }> = [];
-      collectDeclarators(node, declarators);
-      if (typeName === 'String' || typeName === 'URI' || typeName === 'HttpUrl' || typeName === 'var') {
-        for (const { name, value } of declarators) {
-          if (nextInBranch || poisoned.has(name) || vars.has(name)) {
-            poisoned.add(name);
-            vars.delete(name);
-            continue;
-          }
-          if (!value) {
-            poisoned.add(name);
-            continue;
-          }
-          // Skip `String` / `var` locals initialized solely to a bare string literal
-          // so anti-overreach fixtures (like `String dynamicPath = "/api/..."`) stay
-          // conservatively unresolved unless constructed from constants, concats, or
-          // URI/HttpUrl builders.
-          if ((typeName === 'String' || typeName === 'var') && value.type === 'string_literal') {
-            poisoned.add(name);
-            continue;
-          }
-          const resolved = resolveInitializer(value);
-          if (resolved !== null) vars.set(name, resolved);
-          else poisoned.add(name);
-        }
-      } else {
-        for (const { name } of declarators) {
-          poisoned.add(name);
-          vars.delete(name);
-        }
-      }
-    } else if (node.type === 'assignment_expression') {
+    if (node.type === 'formal_parameter') poison(node.childForFieldName('name')?.text);
+    if (node.type === 'field_declaration' || node.type === 'local_variable_declaration') {
+      recordDeclaration(node, nextInBranch);
+    }
+    if (node.type === 'assignment_expression') {
       const left = node.childForFieldName('left');
-      if (left?.type === 'identifier') {
-        poisoned.add(left.text);
-        vars.delete(left.text);
-      } else if (
-        left?.type === 'field_access' &&
-        left.childForFieldName('object')?.type === 'this'
-      ) {
-        const field = left.childForFieldName('field')?.text;
-        if (field) {
-          poisoned.add(field);
-          vars.delete(field);
-        }
-      }
+      if (left) poison(receiverName(left));
     }
     for (const child of node.namedChildren) visit(child, nextInBranch);
   };
@@ -824,17 +817,7 @@ export function collectScopeUriVars(
     const scanThisAssignments = (node: Parser.SyntaxNode): void => {
       if (node !== scopeNode && node.type === 'class_declaration') return;
       if (node.type === 'assignment_expression') {
-        const left = node.childForFieldName('left');
-        if (
-          left?.type === 'field_access' &&
-          left.childForFieldName('object')?.type === 'this'
-        ) {
-          const field = left.childForFieldName('field')?.text;
-          if (field) {
-            poisoned.add(field);
-            vars.delete(field);
-          }
-        }
+        poison(thisField(node.childForFieldName('left'))?.text);
       }
       for (const child of node.namedChildren) scanThisAssignments(child);
     };
@@ -848,5 +831,3 @@ export function collectScopeUriVars(
   }
   return vars;
 }
-
-

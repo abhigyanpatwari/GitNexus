@@ -3,8 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, beforeEach, afterEach } from 'node:test';
-import { HttpRouteExtractor } from '../../../../../src/core/group/extractors/http-route-extractor.js';
-import type { RepoHandle } from '../../../../../src/core/group/types.js';
+import { extractHttpContracts } from '../http-consumer-fixture.js';
 
 const askedSymbolFiles = (params?: Record<string, unknown>): string[] =>
   Array.isArray(params?.filePaths)
@@ -13,22 +12,13 @@ const askedSymbolFiles = (params?: Record<string, unknown>): string[] =>
 
 describe('Java HttpClient and Apache HttpClient symbol attribution (#1870)', () => {
   let tmpDir: string;
-  let extractor: HttpRouteExtractor;
 
   beforeEach(() => {
-    extractor = new HttpRouteExtractor();
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-java-http-attr-'));
   });
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  const makeRepo = (repoPath: string): RepoHandle => ({
-    id: 'test-repo',
-    path: 'test/backend',
-    repoPath,
-    storagePath: path.join(repoPath, '.gitnexus'),
   });
 
   it('resolves enclosing method symbols for Apache HttpClient and Java HttpClient calls', async () => {
@@ -91,7 +81,7 @@ public class GatewayClient {
       return [];
     };
 
-    const contracts = await extractor.extract(mockDbExecutor, dir, makeRepo(dir));
+    const contracts = await extractHttpContracts(dir, mockDbExecutor);
     const consumers = contracts.filter((c) => c.role === 'consumer');
 
     const getUsers = consumers.find((c) => c.contractId === 'http::GET::/api/users/{param}');
@@ -140,7 +130,7 @@ public class OrphanClient {
     );
 
     const mockDbExecutor = async (): Promise<Record<string, unknown>[]> => [];
-    const contracts = await extractor.extract(mockDbExecutor, dir, makeRepo(dir));
+    const contracts = await extractHttpContracts(dir, mockDbExecutor);
     const consumers = contracts.filter((c) => c.role === 'consumer');
 
     const orphanJava = consumers.find((c) => c.contractId === 'http::GET::/api/orphan-java');

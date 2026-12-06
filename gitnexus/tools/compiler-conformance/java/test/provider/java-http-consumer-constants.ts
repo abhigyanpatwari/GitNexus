@@ -3,27 +3,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, beforeEach, afterEach } from 'node:test';
-import { HttpRouteExtractor } from '../../../../../src/core/group/extractors/http-route-extractor.js';
-import type { RepoHandle } from '../../../../../src/core/group/types.js';
+import { extractHttpContracts } from '../http-consumer-fixture.js';
 
 describe('Java imperative HTTP consumer constant and concat resolution (#1870)', () => {
   let tmpDir: string;
-  let extractor: HttpRouteExtractor;
 
   beforeEach(() => {
-    extractor = new HttpRouteExtractor();
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-java-constants-'));
   });
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  const makeRepo = (repoPath: string): RepoHandle => ({
-    id: 'test-repo',
-    path: 'test/backend',
-    repoPath,
-    storagePath: path.join(repoPath, '.gitnexus'),
   });
 
   it('resolves same-class constants, cross-file constants, and constant+variable concats across all 5 clients', async () => {
@@ -90,7 +80,7 @@ public class ConsumerService {
 `,
     );
 
-    const contracts = await extractor.extract(null, dir, makeRepo(dir));
+    const contracts = await extractHttpContracts(dir);
     const consumers = contracts.filter((c) => c.role === 'consumer');
     const keys = new Set(consumers.map((c) => `${c.meta.framework}:${c.contractId}`));
 
@@ -140,7 +130,7 @@ public class DynamicService {
 `,
     );
 
-    const contracts = await extractor.extract(null, dir, makeRepo(dir));
+    const contracts = await extractHttpContracts(dir);
     const consumers = contracts.filter((c) => c.role === 'consumer');
     assert.equal(consumers.length, 0);
   });

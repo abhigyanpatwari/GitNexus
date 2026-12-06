@@ -3,27 +3,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, beforeEach, afterEach } from 'node:test';
-import { HttpRouteExtractor } from '../../../../../src/core/group/extractors/http-route-extractor.js';
-import type { RepoHandle } from '../../../../../src/core/group/types.js';
+import { extractHttpContracts } from '../http-consumer-fixture.js';
 
 describe('Java HTTP consumer URL and URI expression extraction (#1870)', () => {
   let tmpDir: string;
-  let extractor: HttpRouteExtractor;
 
   beforeEach(() => {
-    extractor = new HttpRouteExtractor();
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-java-urls-'));
   });
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  const makeRepo = (repoPath: string): RepoHandle => ({
-    id: 'test-repo',
-    path: 'test/backend',
-    repoPath,
-    storagePath: path.join(repoPath, '.gitnexus'),
   });
 
   it('resolves UriComponentsBuilder, URI vars, WebClient lambdas/baseUrl, and OkHttp HttpUrl/builder vars', async () => {
@@ -89,7 +79,7 @@ public class UrlClients {
 `,
     );
 
-    const contracts = await extractor.extract(null, dir, makeRepo(dir));
+    const contracts = await extractHttpContracts(dir);
     const consumers = contracts.filter((c) => c.role === 'consumer');
     const keys = new Set(consumers.map((c) => `${c.meta.framework}:${c.contractId}`));
 
@@ -166,13 +156,44 @@ public class Poisoned {
 `,
     );
 
-    const contracts = await extractor.extract(null, dir, makeRepo(dir));
+    const contracts = await extractHttpContracts(dir);
     const consumers = contracts.filter((c) => c.role === 'consumer');
     const keys = new Set(consumers.map((c) => `${c.meta.framework}:${c.contractId}`));
 
     assert.equal(keys.has('spring-web-client:http::GET::/override-base'), true);
     assert.equal(keys.has('spring-web-client:http::GET::/param-rel'), true);
-    assert.equal(keys.has('spring-web-client:http::GET::/v9-item'), true);
+    assert.equal(keys.has('spring-web-client:http::GET::/v9/v9-item'), true);
     assert.equal(consumers.length, 3);
+  });
+
+  it('bounds a folded WebClient base and a folded request path before repeated normalization', async () => {
+    const source = `class WebClient {
+      String base; static WebClient create(String s) { var c = new WebClient(); c.base = s; return c; }
+      WebClient get() { return this; } void uri(String s) { System.out.println(base + s); }
+    }
+    class HttpGet { HttpGet(String s) { System.out.println(s); } }
+    class LongPaths {
+      static final String RUN = "https://host${'/'.repeat(10_000)}x";
+      public static void main(String[] args) {
+        var wc = WebClient.create("https://host${'/'.repeat(5_000)}x");
+        ${'wc.get().uri("/base"); new HttpGet(RUN + "/path");\n'.repeat(100)}
+        new HttpGet("/healthy");
+      }
+    }`;
+    fs.writeFileSync(path.join(tmpDir, 'LongPaths.java'), source);
+    const timings: number[] = [];
+    // Repeat only a slow sample so a descheduled worker can still measure a full extraction.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const start = performance.now();
+      const detections = await extractHttpContracts(tmpDir);
+      const elapsed = performance.now() - start;
+      assert.deepEqual(
+        detections.map((d) => d.meta.path),
+        ['/healthy'],
+      );
+      if (elapsed < 800) return;
+      timings.push(Math.round(elapsed));
+    }
+    assert.fail(`200 Java client calls exceeded 800 ms in every run (${timings.join(', ')} ms)`);
   });
 });

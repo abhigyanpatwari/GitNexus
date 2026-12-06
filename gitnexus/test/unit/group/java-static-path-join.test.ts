@@ -5,6 +5,9 @@ describe('joinWebClientBaseAndPath', () => {
   it.each([
     [null, '/x', '/x'],
     ['https://h/v1', '/x', 'https://h/v1/x'],
+    ['https://h/v1', '3/api', 'https://h/v13/api'],
+    ['https://h/v1/', '3/api', 'https://h/v1/3/api'],
+    ['https://h', '3/api', 'https://h/3/api'],
     ['https://h/v1///', '///x', 'https://h/v1/x'],
     ['https://h/v1/', '', 'https://h/v1/'],
     ['https://h/v1', 'https://other/abs', 'https://other/abs'],

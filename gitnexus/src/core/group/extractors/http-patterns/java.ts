@@ -850,6 +850,119 @@ const JAVA_PROJECT_SCAN: HttpProjectScan<SharedSpringType[]> = {
   resolve: (facts) => scanSpringInheritanceProject(facts.flat()),
 };
 
+const MAX_JAVA_HTTP_PATH_LENGTH = 2_048;
+
+function boundedConsumerPath(path: string | null): string | null {
+  return path !== null && path.length <= MAX_JAVA_HTTP_PATH_LENGTH ? path : null;
+}
+
+interface JavaInteger {
+  value: bigint;
+  bits: number;
+}
+
+// null is a dynamic identifier. undefined means the expression cannot be folded.
+type ConcatOperand = string | JavaInteger | null;
+
+function integerLiteral(node: Parser.SyntaxNode): JavaInteger | undefined {
+  if (node.endIndex - node.startIndex > MAX_JAVA_HTTP_PATH_LENGTH) return undefined;
+  const literal = node.text.replaceAll('_', '');
+  const bits = /l$/i.test(literal) ? 64 : 32;
+  const digits = literal.replace(/l$/i, '');
+  const value = BigInt(node.type === 'octal_integer_literal' ? '0o' + digits.slice(1) : digits);
+  // Non-decimal literals denote a bit pattern, including the sign bit. Decimal
+  // literals here have no unary minus, so their magnitude must fit a signed value.
+  const signed = BigInt.asIntN(bits, value);
+  if (BigInt.asUintN(bits, value) !== value) return undefined;
+  if (node.type === 'decimal_integer_literal' && signed !== value) return undefined;
+  return { value: signed, bits };
+}
+
+function concatOperand(
+  node: Parser.SyntaxNode,
+  resolveReference: (node: Parser.SyntaxNode) => string | null,
+): ConcatOperand | undefined {
+  switch (node.type) {
+    case 'string_literal':
+      return unquoteLiteral(node.text) ?? undefined;
+    case 'decimal_integer_literal':
+    case 'hex_integer_literal':
+    case 'octal_integer_literal':
+    case 'binary_integer_literal':
+      return integerLiteral(node);
+    case 'identifier':
+      return resolveReference(node);
+    case 'field_access':
+      return resolveReference(node) ?? undefined;
+    default:
+      return undefined;
+  }
+}
+
+function flattenPlus(
+  node: Parser.SyntaxNode,
+  resolveReference: (node: Parser.SyntaxNode) => string | null,
+): ConcatOperand[] | null {
+  const pending = [node];
+  const operands: ConcatOperand[] = [];
+  for (let current = pending.pop(); current; current = pending.pop()) {
+    if (current.type === 'binary_expression') {
+      if (current.childForFieldName('operator')?.type !== '+') return null;
+      const left = current.childForFieldName('left');
+      const right = current.childForFieldName('right');
+      if (!left || !right) return null;
+      pending.push(right, left);
+    } else {
+      const operand = concatOperand(current, resolveReference);
+      if (operand === undefined) return null;
+      operands.push(operand);
+    }
+  }
+  return operands;
+}
+
+function isInteger(operand: ConcatOperand): operand is JavaInteger {
+  return operand !== null && typeof operand === 'object';
+}
+
+function addJavaIntegers(left: JavaInteger, right: JavaInteger): JavaInteger {
+  const bits = Math.max(left.bits, right.bits);
+  return { bits, value: BigInt.asIntN(bits, left.value + right.value) };
+}
+
+function concatTextParts(operands: ConcatOperand[]): (string | null)[] | null {
+  // Java evaluates + left to right. Only the first String switches from
+  // numeric addition to concatenation. An unknown numeric prefix is unsafe.
+  const stringAt = operands.findIndex((op) => typeof op === 'string');
+  if (stringAt < 0) return null;
+  const prefix = operands.slice(0, stringAt);
+  if (prefix.some(isInteger)) {
+    if (!prefix.every(isInteger)) return null;
+    operands.splice(0, stringAt, prefix.reduce(addJavaIntegers).value.toString());
+  }
+  return operands.map((op) => (isInteger(op) ? op.value.toString() : op));
+}
+
+function renderConcatPath(operands: ConcatOperand[]): string | null {
+  const parts = concatTextParts(operands);
+  if (!parts?.some((part) => part?.includes('/'))) return null;
+  let path = '';
+  for (const [index, part] of parts.entries()) {
+    if (part !== null) {
+      path += part;
+    } else if (
+      path.endsWith('/') ||
+      path.includes('?') ||
+      (index === 0 && parts[1]?.startsWith('/'))
+    ) {
+      path += '${param}';
+    } else {
+      return null;
+    }
+  }
+  return path;
+}
+
 export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
   name: 'java-http',
   language: Java,
@@ -1064,7 +1177,6 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     };
 
     interface ResolveConsumerOptions {
-      allowStaticBuilder?: boolean;
       allowLambda?: boolean;
       allowHttpUrl?: boolean;
     }
@@ -1102,16 +1214,31 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       }
       const computed = collectScopeUriVars(
         scope,
-        (initNode) =>
-          resolveConstOrConcat(
-            initNode,
-            { allowStaticBuilder: true, allowHttpUrl: true },
-            depth + 1,
-          ),
+        (initNode) => resolveConstOrConcat(initNode, { allowHttpUrl: true }, depth + 1),
         clsVars,
       );
       scopeVarsCache.set(scope.id, computed);
       return computed;
+    };
+
+    const resolveConstant = (node: Parser.SyntaxNode): string | null => {
+      const constants = getConsumerFoldConstants();
+      if (!constants) return null;
+      const operands = parseJavaConstOperands(node);
+      if (!operands) return null;
+      if (operands.length === 1 && operands[0].kind === 'ref') {
+        // Keep a known oversized literal distinct from a dynamic identifier when
+        // the general constant folder would discard it at its own length limit.
+        const literal = constants.get(effectiveFileRel)?.literals.get(operands[0].name);
+        if (literal && literal.length > MAX_JAVA_HTTP_PATH_LENGTH) return literal;
+      }
+      return foldJavaOperands(effectiveFileRel, operands, constants);
+    };
+
+    const resolveReference = (node: Parser.SyntaxNode, depth: number): string | null => {
+      const folded = resolveConstant(node);
+      if (folded !== null || node.type !== 'identifier') return folded;
+      return getScopeVars(node, depth).get(node.text) ?? null;
     };
 
     const resolveConstOrConcat = (
@@ -1121,96 +1248,21 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     ): string | null => {
       if (depth > 16) return null;
       if (pathNode.type === 'string_literal') return unquoteLiteral(pathNode.text);
-      const argResolver = (arg: Parser.SyntaxNode): string | null =>
-        resolveConstOrConcat(arg, opts, depth + 1);
-      if (opts.allowLambda) {
-        const lambdaPath = extractWebClientUriBuilderLambdaPath(pathNode, argResolver);
-        if (lambdaPath !== null) return lambdaPath;
-      }
-      if (opts.allowHttpUrl) {
-        const httpUrlPath = extractOkHttpUrlExpression(pathNode, argResolver);
-        if (httpUrlPath !== null) return httpUrlPath;
-      }
-      if (opts.allowStaticBuilder) {
-        const staticPath = extractStaticPathExpression(pathNode, argResolver);
-        if (staticPath !== null) return staticPath;
-      }
-      const constants = getConsumerFoldConstants();
-      if (constants) {
-        const operands = parseJavaConstOperands(pathNode);
-        if (operands !== null) {
-          const folded = foldJavaOperands(effectiveFileRel, operands, constants);
-          if (folded !== null) return folded;
-        }
-      }
-      if (pathNode.type === 'identifier') {
-        const scoped = getScopeVars(pathNode, depth).get(pathNode.text);
-        if (scoped !== undefined) return scoped;
-        return null;
-      }
-      if (pathNode.type !== 'binary_expression') return null;
-      const parts: Array<{ literal: string } | { dynamic: true }> = [];
-      const flattenPlus = (node: Parser.SyntaxNode): boolean => {
-        if (node.type === 'binary_expression') {
-          if (!node.children.some((c) => c.type === '+')) return false;
-          const left = node.childForFieldName('left');
-          const right = node.childForFieldName('right');
-          return left != null && right != null && flattenPlus(left) && flattenPlus(right);
-        }
-        if (node.type === 'string_literal') {
-          const v = unquoteLiteral(node.text);
-          if (v === null) return false;
-          parts.push({ literal: v });
-          return true;
-        }
-        if (node.type === 'decimal_integer_literal' || node.type === 'hex_integer_literal') {
-          parts.push({ literal: node.text });
-          return true;
-        }
-        if (node.type === 'identifier' || node.type === 'field_access') {
-          if (constants) {
-            const ops = parseJavaConstOperands(node);
-            if (ops !== null) {
-              const folded = foldJavaOperands(effectiveFileRel, ops, constants);
-              if (folded !== null) {
-                parts.push({ literal: folded });
-                return true;
-              }
-            }
-          }
-          if (node.type === 'identifier') {
-            const scoped = getScopeVars(node, depth).get(node.text);
-            if (scoped !== undefined) {
-              parts.push({ literal: scoped });
-              return true;
-            }
-            parts.push({ dynamic: true });
-            return true;
-          }
-        }
-        return false;
-      };
-      if (!flattenPlus(pathNode)) return null;
-      const hasStaticSlash = parts.some((p) => 'literal' in p && p.literal.includes('/'));
-      if (!hasStaticSlash) return null;
-      let built = '';
-      for (let i = 0; i < parts.length; i++) {
-        const part = parts[i];
-        if ('literal' in part) {
-          built += part.literal;
-        } else {
-          const next = parts[i + 1];
-          const prevEndsWithSlash = built.endsWith('/');
-          const inQuery = built.includes('?');
-          const nextStartsWithSlash = next && 'literal' in next && next.literal.startsWith('/');
-          if (!prevEndsWithSlash && !inQuery && !(i === 0 && nextStartsWithSlash)) {
-            return null;
-          }
-          built += '${param}';
-        }
-      }
-      return built || null;
+      const argResolver = (arg: Parser.SyntaxNode) => resolveConstOrConcat(arg, opts, depth + 1);
+      const path =
+        (opts.allowLambda ? extractWebClientUriBuilderLambdaPath(pathNode, argResolver) : null) ??
+        (opts.allowHttpUrl ? extractOkHttpUrlExpression(pathNode, argResolver) : null) ??
+        extractStaticPathExpression(pathNode, argResolver) ??
+        resolveReference(pathNode, depth);
+      if (path !== null || pathNode.type !== 'binary_expression') return path;
+      const operands = flattenPlus(pathNode, (node) => resolveReference(node, depth));
+      return operands && renderConcatPath(operands);
     };
+
+    const resolveConsumerPath = (
+      node: Parser.SyntaxNode,
+      opts?: ResolveConsumerOptions,
+    ): string | null => boundedConsumerPath(resolveConstOrConcat(node, opts));
 
     for (const route of methodRoutes) {
       // A constant-valued CLASS prefix cannot be folded here, so every method
@@ -1320,9 +1372,20 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     }
 
     // ─── Consumers: RestTemplate & WebClient (type-aware receivers) ─
-    const resolveBaseUrlArg = (arg: Parser.SyntaxNode): string | null =>
-      resolveConstOrConcat(arg, { allowStaticBuilder: true });
+    const resolveBaseUrlArg = (arg: Parser.SyntaxNode): string | null => resolveConstOrConcat(arg);
     const receivers = collectHttpClientReceivers(tree, resolveBaseUrlArg);
+
+    const resolveWebClientPath = (
+      objNode: Parser.SyntaxNode,
+      pathNode: Parser.SyntaxNode,
+    ): string | null => {
+      const path = resolveConsumerPath(pathNode, { allowLambda: true });
+      if (path === null || /^https?:\/\//i.test(path)) return path;
+      const base = resolveWebClientReceiverBaseUrl(objNode, receivers, resolveBaseUrlArg);
+      // A known oversized base must suppress the relative call, even when its own path is short.
+      if (base && base.length > MAX_JAVA_HTTP_PATH_LENGTH) return null;
+      return boundedConsumerPath(joinWebClientBaseAndPath(base, path));
+    };
 
     for (const match of runCompiledPatterns(REST_TEMPLATE_PATTERNS, tree)) {
       const objNode = match.captures.obj;
@@ -1332,7 +1395,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       if (!isRestTemplateReceiver(objNode, receivers)) continue;
       const httpMethod = REST_TEMPLATE_TO_HTTP[methodNode.text];
       if (!httpMethod) continue;
-      const path = resolveConstOrConcat(pathNode, { allowStaticBuilder: true });
+      const path = resolveConsumerPath(pathNode);
       if (path === null) continue;
       out.push({
         role: 'consumer',
@@ -1351,7 +1414,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       const pathNode = match.captures.path;
       if (!httpMethodNode || !pathNode) continue;
       if (!isRestTemplateReceiver(objNode, receivers)) continue;
-      const path = resolveConstOrConcat(pathNode, { allowStaticBuilder: true });
+      const path = resolveConsumerPath(pathNode);
       if (path === null) continue;
       out.push({
         role: 'consumer',
@@ -1375,13 +1438,8 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       if (!isWebClientReceiver(objNode, receivers)) continue;
       const httpMethod = WEB_CLIENT_SHORT_TO_HTTP[verbNode.text];
       if (!httpMethod) continue;
-      const rawPath = resolveConstOrConcat(pathNode, {
-        allowStaticBuilder: true,
-        allowLambda: true,
-      });
-      if (rawPath === null) continue;
-      const baseUrl = resolveWebClientReceiverBaseUrl(objNode, receivers, resolveBaseUrlArg);
-      const path = joinWebClientBaseAndPath(baseUrl, rawPath);
+      const path = resolveWebClientPath(objNode, pathNode);
+      if (path === null) continue;
       out.push({
         role: 'consumer',
         framework: 'spring-web-client',
@@ -1406,13 +1464,8 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       if (!isWebClientReceiver(objNode, receivers)) continue;
       const verbText = verbNode.text;
       if (!WEB_CLIENT_LONG_VERB_RE.test(verbText)) continue;
-      const rawPath = resolveConstOrConcat(pathNode, {
-        allowStaticBuilder: true,
-        allowLambda: true,
-      });
-      if (rawPath === null) continue;
-      const baseUrl = resolveWebClientReceiverBaseUrl(objNode, receivers, resolveBaseUrlArg);
-      const path = joinWebClientBaseAndPath(baseUrl, rawPath);
+      const path = resolveWebClientPath(objNode, pathNode);
+      if (path === null) continue;
       out.push({
         role: 'consumer',
         framework: 'spring-web-client',
@@ -1432,11 +1485,8 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       const callNode = match.captures.call;
       const pathNode = match.captures.path;
       if (!callNode || !pathNode) continue;
-      if (!okHttpUrlRootsAtBuilder(callNode, receivers.okHttpBuilderNames)) continue;
-      const path = resolveConstOrConcat(pathNode, {
-        allowStaticBuilder: true,
-        allowHttpUrl: true,
-      });
+      if (!okHttpUrlRootsAtBuilder(callNode, receivers)) continue;
+      const path = resolveConsumerPath(pathNode, { allowHttpUrl: true });
       if (path === null) continue;
       const method = inferOkHttpMethod(callNode);
       // An explicit `.method(verb, …)` with a non-literal or empty verb is
@@ -1468,7 +1518,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       if (!callNode || !pathNode) continue;
       if (!httpClientUriRootsAtNewBuilder(callNode)) continue;
       if (pathNode.type === 'string_literal') continue;
-      const path = resolveConstOrConcat(pathNode, { allowStaticBuilder: true });
+      const path = resolveConsumerPath(pathNode);
       if (path === null) continue;
       const method = inferHttpClientMethod(callNode);
       if (!method) continue;
@@ -1492,7 +1542,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       if (!callNode || !pathNode) continue;
       if (httpClientChainHasUriCall(callNode)) continue;
       if (pathNode.type === 'string_literal') continue;
-      const path = resolveConstOrConcat(pathNode, { allowStaticBuilder: true });
+      const path = resolveConsumerPath(pathNode);
       if (path === null) continue;
       const method = inferHttpClientMethod(callNode);
       if (!method) continue;
@@ -1514,7 +1564,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       if (!typeNode || !pathNode) continue;
       const httpMethod = APACHE_HTTP_CLIENT_TO_HTTP[typeNode.text];
       if (!httpMethod) continue;
-      const path = resolveConstOrConcat(pathNode, { allowStaticBuilder: true });
+      const path = resolveConsumerPath(pathNode);
       if (path === null) continue;
       out.push({
         role: 'consumer',
