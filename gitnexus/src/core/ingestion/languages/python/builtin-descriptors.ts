@@ -156,6 +156,15 @@ function bindingOf(identifier: SyntaxNode): Omit<NameBinding, 'redirect'> | null
   }
 }
 
+/**
+ * The scope `identifier` binds its name in, by the same binding constructs:
+ * a function or lambda, a class, a comprehension, or the module (`null`);
+ * `undefined` for a plain read.
+ */
+export function pythonBindingScope(identifier: SyntaxNode): SyntaxNode | null | undefined {
+  return bindingOf(identifier) === null ? undefined : scopeOf(identifier);
+}
+
 /** Value bindings (including deletion) owned by this scope, in source order.
  * Reuse the descriptor classifier so constructor ownership observes the same
  * imports, pattern captures, and nested-scope boundaries as decorator lookup. */

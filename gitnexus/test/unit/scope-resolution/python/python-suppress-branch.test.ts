@@ -43,8 +43,54 @@ describe('Python `contextlib.suppress` branches (#4483)', () => {
     ['from contextlib import suppress\ndef suppress(*args): pass', 'suppress(ValueError)'],
     ['from contextlib import suppress\nfrom other import suppress', 'suppress(ValueError)'],
     ['import contextlib\ncontextlib = make_module()', 'contextlib.suppress(ValueError)'],
+    // So does every other binding form.
+    ['from contextlib import suppress\nfor suppress in managers: pass', 'suppress(ValueError)'],
+    ['import contextlib\nfor contextlib in modules: pass', 'contextlib.suppress(ValueError)'],
+    [
+      'from contextlib import suppress\nwith make_manager() as suppress: pass',
+      'suppress(ValueError)',
+    ],
+    [
+      'from contextlib import suppress\ntry:\n    pass\nexcept ValueError as suppress:\n    pass',
+      'suppress(ValueError)',
+    ],
+    ['from contextlib import suppress\n(suppress := make_manager())', 'suppress(ValueError)'],
+    ['from contextlib import suppress\nsuppress += extra', 'suppress(ValueError)'],
+    ['from contextlib import suppress\n[suppress] = managers', 'suppress(ValueError)'],
+    ['from contextlib import suppress\ndel suppress', 'suppress(ValueError)'],
+    [
+      'from contextlib import suppress\nmatch managers:\n    case suppress:\n        pass',
+      'suppress(ValueError)',
+    ],
   ])('`%s` + `with %s` is an ordinary context manager', (prelude, header) => {
     expect(untypedAfterWith(prelude, header)).toBe(false);
+  });
+
+  it.each([
+    ['a comprehension target', '[suppress for suppress in managers]'],
+    ['a lambda parameter', 'f = lambda suppress: suppress'],
+  ])('keeps the import past %s, which binds only inside itself', (_label, statement) => {
+    expect(untypedAfterWith(`from contextlib import suppress\n${statement}`, 'suppress(E)')).toBe(
+      true,
+    );
+  });
+
+  it('reads a parameter that rebinds the name', () => {
+    const source = `from contextlib import suppress
+
+class A:
+    def m(self): pass
+
+def f(l: A, suppress):
+    with suppress(ValueError):
+        l = A()
+    l.m()
+`;
+    expect(
+      emitPythonScopeCaptures(source, 'parameter.py').some(
+        (match) => match['@type-binding.untyped'] !== undefined,
+      ),
+    ).toBe(false);
   });
 
   it('reads an import inside the function', () => {

@@ -637,6 +637,13 @@ def with_aliased_suppress(l: Address):
     with quiet(ValueError):
         l = PUser()
     l.save()
+
+
+def with_loop_target_suppress(l: Address, managers):
+    for suppress in managers:
+        with suppress(ValueError):
+            l = PUser()
+        l.save()
 `;
 const pyM = (name: string) => `Method:${PY_FILE}:${name}#0`;
 
@@ -1406,6 +1413,13 @@ const CASES: readonly LanguageCase[] = [
         name: 'aliased-suppress-body-rebinding-untyped-after-with',
         callerId: `Function:${PY_FILE}:with_aliased_suppress`,
         targets: [`Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // A loop target rebinds the imported `suppress`: an ordinary context manager.
+        name: 'loop-target-named-suppress-keeps-rebinding-after-with',
+        callerId: `Function:${PY_FILE}:with_loop_target_suppress`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.save')],
         status: 'resolves',
       },
     ],

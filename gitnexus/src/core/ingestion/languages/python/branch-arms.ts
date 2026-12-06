@@ -23,7 +23,7 @@
 import type Parser from 'tree-sitter';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { computePythonArityMetadata } from './arity-metadata.js';
-import { pythonValueBindingsInScope } from './builtin-descriptors.js';
+import { pythonBindingScope, pythonValueBindingsInScope } from './builtin-descriptors.js';
 import { splitImportStatement } from './import-decomposer.js';
 
 /** One branch around a rebinding: the arm holding it, and the node whose end joins the branch. */
@@ -667,8 +667,8 @@ const contextlibMemo = new WeakMap<Parser.Tree, ContextlibBindings>();
 
 /**
  * Every binding of a name that an import of `contextlib` binds: the imports,
- * and the assignments, `def`s, `class`es and other imports that rebind the
- * name. Read once per tree.
+ * and the other imports and other bindings (`pythonBindingScope`) that rebind
+ * the name. Read once per tree.
  */
 function contextlibBindings(tree: Parser.Tree): ContextlibBindings {
   const memo = contextlibMemo.get(tree);
@@ -712,24 +712,7 @@ function contextlibBindings(tree: Parser.Tree): ContextlibBindings {
     found.filter((entry) => entry.binds !== 'other').map((entry) => entry.name),
   );
   const definitions = tree.rootNode.descendantsOfType(['function_definition', 'class_definition']);
-  for (const definition of definitions) {
-    const name = definition.childForFieldName('name')?.text;
-    if (name !== undefined && names.has(name))
-      found.push({ node: definition, name, binds: 'other' });
-  }
-  for (const assignment of tree.rootNode.descendantsOfType('assignment')) {
-    const left = assignment.childForFieldName('left');
-    const targets =
-      left?.type === 'identifier'
-        ? [left]
-        : left?.type === 'pattern_list' || left?.type === 'tuple_pattern'
-          ? left.namedChildren.filter((target) => target.type === 'identifier')
-          : [];
-    for (const target of targets)
-      if (names.has(target.text))
-        found.push({ node: assignment, name: target.text, binds: 'other' });
-  }
-  const bindings = found
+  const bindings: ContextlibBinding[] = found
     .filter((entry) => names.has(entry.name))
     .map(({ node, name, binds }) => ({
       name,
@@ -737,9 +720,39 @@ function contextlibBindings(tree: Parser.Tree): ContextlibBindings {
       start: node.startIndex,
       owner: innermostDefinition(definitions, node),
     }));
+  // Any other binding of the name rebinds it: an assignment, a `def` or
+  // `class`, a parameter, a `for`, `with ... as` or `except ... as` target,
+  // a walrus, a `match` capture, a `del`. One owned by a lambda or a
+  // comprehension binds the name only inside it, where no `with` runs.
+  for (const identifier of tree.rootNode.descendantsOfType('identifier')) {
+    if (!names.has(identifier.text) || inImport(identifier)) continue;
+    const scope = pythonBindingScope(identifier);
+    if (
+      scope === undefined ||
+      (scope !== null && scope.type !== 'function_definition' && scope.type !== 'class_definition')
+    )
+      continue;
+    bindings.push({
+      name: identifier.text,
+      binds: 'other',
+      start: identifier.startIndex,
+      owner: scope,
+    });
+  }
   const result: ContextlibBindings = { bindings, definitions };
   contextlibMemo.set(tree, result);
   return result;
+}
+
+/** Is `identifier` a name in an import statement? The import pass reads those. */
+function inImport(identifier: SyntaxNode): boolean {
+  let node = identifier.parent;
+  while (node?.type === 'dotted_name' || node?.type === 'aliased_import') node = node.parent;
+  return (
+    node?.type === 'import_statement' ||
+    node?.type === 'import_from_statement' ||
+    node?.type === 'future_import_statement'
+  );
 }
 
 /** The innermost `def` or `class` in `definitions` whose span holds `node`. */
@@ -765,7 +778,7 @@ function innermostDefinition(
  * (`kind`): the scope that binds the name nearest to `node` (an enclosing
  * `def`, the `class` body directly around it, or the module; a class body's
  * names do not reach its methods) last bound it, before `node`, through
- * that import, not through an assignment, a `def` or another import.
+ * that import, not through another import or any other binding.
  */
 function contextlibNamesAt(node: SyntaxNode, kind: 'modules' | 'suppress', name: string): boolean {
   const { bindings, definitions } = contextlibBindings(node.tree);
