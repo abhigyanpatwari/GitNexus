@@ -42,9 +42,11 @@ export interface ParameterTypeClass {
    */
   cvLevels?: readonly ('none' | 'const' | 'volatile' | 'const volatile')[];
   /**
-   * Whether an ARGUMENT expression denotes a persistent object or a temporary.
-   * Set on argument classes only, and only when the producer is certain;
-   * absent means unknown and readers must not guess.
+   * Value category of an ARGUMENT expression, for languages that distinguish
+   * them. `rvalue` covers temporaries and expiring values alike, so it does
+   * not say that the object is a temporary. Set on argument classes only, and
+   * only when the producer is certain; absent means unknown and readers must
+   * not guess.
    */
   valueCategory?: 'lvalue' | 'rvalue';
   /**
