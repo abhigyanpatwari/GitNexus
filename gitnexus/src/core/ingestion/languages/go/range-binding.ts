@@ -92,7 +92,10 @@ export function populateGoRangeBindings(
           loopScope === undefined
             ? (functionScope?.typeBindings.get(rangeExpr.text) ??
               moduleScope.typeBindings.get(rangeExpr.text))
-            : enclosingTypeBinding(loopScope.parent, rangeExpr.text, scopeMap);
+            : enclosingTypeBinding(loopScope.parent, rangeExpr.text, scopeMap, {
+                startLine: rangeExpr.startPosition.row + 1,
+                startCol: rangeExpr.startPosition.column,
+              });
         if (binding !== null && binding !== undefined) {
           elementType = extractElementType(binding);
         }
@@ -130,19 +133,32 @@ export function populateGoRangeBindings(
 }
 
 /**
- * The type fact of the declaration of `name` nearest to scope `id`, walking
- * outward. A scope that declares `name` without a type fact (`row := <-ch`)
- * still shadows every outer declaration, so the walk stops there.
+ * The type fact of the declaration of `name` visible at `at`, walking outward
+ * from scope `id`. A scope that declares `name` before `at` without a type
+ * fact (`row := <-ch`) still shadows every outer declaration, so the walk
+ * stops there; one that declares it only after `at` is skipped, since that
+ * declaration is not in effect yet.
  */
 function enclosingTypeBinding(
   id: Scope['parent'],
   name: string,
   scopeMap: ReadonlyMap<Scope['id'], Scope>,
+  at: { readonly startLine: number; readonly startCol: number },
 ): TypeRef | undefined {
   for (let scope = id === null ? undefined : scopeMap.get(id); scope !== undefined; ) {
-    const binding = scope.typeBindings.get(name);
-    if (binding !== undefined) return binding;
-    if (scope.bindings.get(name)?.some((ref) => ref.origin === 'local')) return undefined;
+    const locals = scope.bindings.get(name)?.filter((ref) => ref.origin === 'local') ?? [];
+    const declaredBefore = locals.some(
+      (ref) =>
+        ref.declarationRange === undefined ||
+        ref.declarationRange.startLine < at.startLine ||
+        (ref.declarationRange.startLine === at.startLine &&
+          ref.declarationRange.startCol < at.startCol),
+    );
+    if (locals.length === 0 || declaredBefore) {
+      const binding = scope.typeBindings.get(name);
+      if (binding !== undefined) return binding;
+      if (declaredBefore) return undefined;
+    }
     scope = scope.parent === null ? undefined : scopeMap.get(scope.parent);
   }
   return undefined;

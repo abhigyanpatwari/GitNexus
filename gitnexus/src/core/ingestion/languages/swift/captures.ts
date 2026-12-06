@@ -820,9 +820,12 @@ function synthesizeForInBinding(forNode: SyntaxNode): CaptureMatch | null {
   if (type === undefined) {
     const collection = forNode.childForFieldName('collection');
     if (collection?.type !== 'simple_identifier' || collection.text === name.text) return null;
-    if (!isArrayParameter(forNode, collection.text)) return null;
+    // `{ [xs = admins] in for u in xs }` iterates `admins`.
+    const source = capturedSource(forNode, collection);
+    if (source === null || source.node.text === name.text) return null;
+    if (!isArrayParameter(source.from, source.node.text)) return null;
     anchorTag = '@type-binding.alias';
-    type = collection;
+    type = source.node;
   }
   // The loop variable is bound after the collection, through any `where`
   // clause and the body: in `for l: User in l` the collection still reads the
@@ -893,19 +896,51 @@ function writtenParameterType(node: SyntaxNode, name: string): string | undefine
 }
 
 /**
- * Does closure `lambda` bind `name` itself: as a parameter (`{ (xs: Repo) in }`,
- * `{ xs in }`) or in its capture list (`{ [xs = other] in }`)?
+ * The name `ident` stands for at `node`: a closure capture-list rebinding
+ * (`[xs = admins]`) of a plain name is followed to that name, which is then
+ * looked up from the closure outward. `null` when a capture rebinds it to
+ * any other expression.
  */
-function closureDeclares(lambda: SyntaxNode, name: string): boolean {
-  const captured = lambda.namedChildren
+function capturedSource(
+  node: SyntaxNode,
+  ident: SyntaxNode,
+): { readonly node: SyntaxNode; readonly from: SyntaxNode } | null {
+  let source = ident;
+  let from = node;
+  for (
+    let owner = node.parent;
+    owner !== null && !SWIFT_PARAMETER_OWNERS.has(owner.type);
+    owner = owner.parent
+  ) {
+    if (owner.type !== 'lambda_literal') continue;
+    const item = captureRebinding(owner, source.text);
+    if (item === undefined) continue;
+    const value = item.namedChildren[item.namedChildCount - 1];
+    if (value?.type !== 'simple_identifier' || value === item.namedChildren[0]) return null;
+    source = value;
+    from = owner;
+  }
+  return { node: source, from };
+}
+
+/** The capture-list item of closure `lambda` that rebinds `name` (`[name = value]`). */
+function captureRebinding(lambda: SyntaxNode, name: string): SyntaxNode | undefined {
+  return lambda.namedChildren
     .find((child) => child.type === 'capture_list')
-    ?.namedChildren.some(
+    ?.namedChildren.find(
       (item) =>
         item.type === 'capture_list_item' &&
         item.children.some((child) => child.type === '=') &&
         item.namedChildren.find((child) => child.type === 'simple_identifier')?.text === name,
     );
-  if (captured === true) return true;
+}
+
+/**
+ * Does closure `lambda` bind `name` itself: as a parameter (`{ (xs: Repo) in }`,
+ * `{ xs in }`) or in its capture list (`{ [xs = other] in }`)?
+ */
+function closureDeclares(lambda: SyntaxNode, name: string): boolean {
+  if (captureRebinding(lambda, name) !== undefined) return true;
   const signature = lambda.namedChildren.find((child) => child.type === 'lambda_function_type');
   if (signature === undefined) return false;
   return signature

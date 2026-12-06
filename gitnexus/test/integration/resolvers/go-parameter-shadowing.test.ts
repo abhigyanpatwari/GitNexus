@@ -102,6 +102,26 @@ func shadowedPackageVar(ch chan []Other) {
 	}
 }
 
+func laterLocal(row []Cell, ch chan []Other) {
+	if true {
+		for _, cell := range row {
+			cell.Paint()
+		}
+		row, fresh := <-ch, 0
+		_, _ = row, fresh
+	}
+}
+
+func laterTyped(row []Cell) {
+	if true {
+		for _, cell := range row {
+			cell.Paint()
+		}
+		row := []Other{}
+		_ = row
+	}
+}
+
 func plainRange(a GAddress, xs []GUser) {
 	for _, u := range xs {
 		u.Save()
@@ -167,6 +187,11 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
   it('a block declaration also hides a parameter or package variable from a range', () => {
     expect(methodTargets('shadowedParam')).not.toContain(method('Cell.Paint'));
     expect(methodTargets('shadowedPackageVar')).not.toContain(method('Cell.Paint'));
+  });
+
+  it('a declaration after the range does not hide the name from it', () => {
+    expect(methodTargets('laterLocal')).toEqual([method('Cell.Paint')]);
+    expect(methodTargets('laterTyped')).toEqual([method('Cell.Paint')]);
   });
 
   it('a range variable with a fresh name still types its element calls', () => {

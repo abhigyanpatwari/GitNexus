@@ -198,9 +198,10 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
     targets: [],
   },
   {
-    name: 'a closure capture that rebinds the name hides the outer parameter',
+    // `[xs = admins]` makes `xs` the `[Admin]` parameter inside the closure.
+    name: 'a closure capture that rebinds the name iterates the captured value',
     caller: 'captureRebind',
-    targets: [],
+    targets: ['Admin.inside'],
   },
   {
     name: 'a closure that does not rebind the name still reads the outer parameter',
