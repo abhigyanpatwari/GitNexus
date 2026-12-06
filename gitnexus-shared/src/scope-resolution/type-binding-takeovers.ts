@@ -25,7 +25,8 @@ export function typeBindingTakeoverAt(
   let owner: TypeBindingTakeover | undefined;
   for (const takeover of takeovers) {
     if (!atOrBefore(takeover.from, position)) break; // ordered by `from`
-    if (takeover.until === undefined || atOrBefore(position, takeover.until)) owner = takeover;
+    // `until` is the block's exclusive end: the position just past it.
+    if (takeover.until === undefined || !atOrBefore(takeover.until, position)) owner = takeover;
   }
   return owner;
 }

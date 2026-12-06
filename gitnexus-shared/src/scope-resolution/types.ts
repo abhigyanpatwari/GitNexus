@@ -747,8 +747,9 @@ export interface TypeBindingTakeover {
    *  Kotlin loop variable on its loop body) owns the whole block, from its
    *  start. */
   readonly from: SourcePosition;
-  /** Last position (inclusive) at which it owns the name: the end of the block
-   *  that declares it. Absent when it owns the name to the end of the scope. */
+  /** First position at which it no longer owns the name: the end of the block
+   *  that declares it, which is exclusive (just past the block). Absent when it
+   *  owns the name to the end of the scope. */
   readonly until?: SourcePosition;
   /** The declaration's anchor (the `bindingRange` of its fact), kept even when
    *  `type` is cleared so a later inference can find the declaration again. */

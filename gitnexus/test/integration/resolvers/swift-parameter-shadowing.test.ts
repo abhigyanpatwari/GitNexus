@@ -90,6 +90,8 @@ func guardElse(_ l: Address) { guard let l = findUserFor(0) else { l.other(); re
 func closureParam(_ xs: [User]) { let g = { (xs: Repo) in for u in xs { u.inside() } }; g(Repo()) }
 func captureRebind(_ xs: [User], _ admins: [Admin]) { let g = { [xs = admins] in for u in xs { u.inside() } }; g() }
 func closureOuter(_ xs: [User]) { let g = { for u in xs { u.save() } }; g() }
+func ifChainLocal() { if let user = findUserFor(0), let alias = user { alias.inside() } }
+func guardChainLocal() { guard let user = findUserFor(0), let alias = user else { return }; alias.after() }
 func optionalArray(_ users: [User]?) { if let list = users { list.save() } }
 func loopOverOwnName(_ l: Address) { for l: User in l.items() { l.inside() } }
 func nestedShadow(_ l: Address) {
@@ -183,6 +185,16 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
     // clause takes that clause's own type source, never the parameter's.
     name: 'a guard-let alias reads the name as an earlier clause bound it',
     caller: 'guardChain',
+    targets: ['User.after'],
+  },
+  {
+    name: 'an if-let alias of an earlier local clause takes its type',
+    caller: 'ifChainLocal',
+    targets: ['User.inside'],
+  },
+  {
+    name: 'a guard-let alias of an earlier local clause takes its type',
+    caller: 'guardChainLocal',
     targets: ['User.after'],
   },
   {

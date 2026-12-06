@@ -679,8 +679,10 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
     } else if (
       child.type === 'simple_identifier' &&
       child.text !== pendingName.text &&
-      isPlainOptionalParameter(stmtNode, child.text) &&
-      (isIf || !boundEarlier.has(child.text))
+      // An if-let clause may also alias any name an earlier clause typed
+      // (`if let user = f(), let alias = user`).
+      ((isIf && typedEarlier.has(child.text)) ||
+        (isPlainOptionalParameter(stmtNode, child.text) && (isIf || !boundEarlier.has(child.text))))
     ) {
       // An if-let alias is anchored on its own value, so the aliased name is
       // looked up there: after any earlier clause that rebinds it

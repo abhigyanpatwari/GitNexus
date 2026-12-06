@@ -96,11 +96,7 @@ export function createNamespaceTargetCache(
       relevant = true;
       for (const takeover of takeovers) {
         boundaries.push(takeover.from);
-        if (takeover.until !== undefined)
-          boundaries.push({
-            startLine: takeover.until.startLine,
-            startCol: takeover.until.startCol + 1,
-          });
+        if (takeover.until !== undefined) boundaries.push(takeover.until);
       }
     }
     relevant = collectBindings(scope.bindings) || relevant;

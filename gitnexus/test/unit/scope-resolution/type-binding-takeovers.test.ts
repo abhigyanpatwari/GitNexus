@@ -43,13 +43,15 @@ describe('typeBindingAt', () => {
     expect(typeBindingAt(bounded, 'l', at(5, 9))).toBe(parameter);
   });
 
-  it('reads the takeover inside its span, both ends inclusive', () => {
+  it('reads the takeover inside its span, from inclusive, until exclusive', () => {
     expect(typeBindingAt(bounded, 'l', at(5, 10))).toBe(user);
     expect(typeBindingAt(bounded, 'l', at(6))).toBe(user);
-    expect(typeBindingAt(bounded, 'l', at(8, 1))).toBe(user);
+    expect(typeBindingAt(bounded, 'l', at(8, 0))).toBe(user);
   });
 
-  it('reads the parameter again after the takeover ends', () => {
+  it('reads the parameter again from the takeover end on', () => {
+    // `until` is a tree-sitter end position: the first column past the block.
+    expect(typeBindingAt(bounded, 'l', at(8, 1))).toBe(parameter);
     expect(typeBindingAt(bounded, 'l', at(8, 2))).toBe(parameter);
     expect(typeBindingAt(bounded, 'l', at(9))).toBe(parameter);
   });
