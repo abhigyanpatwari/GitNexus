@@ -591,8 +591,9 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
   // Where each binding is visible (#4483). An if-let name is bound after its
   // own clause, through the later clauses and the body, never in the `else`
   // branch or after the statement: the anchor runs to the end of the clause
-  // and the extent to the end of the body. A guard-let name is likewise bound
-  // after its own clause, to the end of the block that holds the guard.
+  // and the extent to the end of the body. A guard-let name is bound after
+  // the whole guard (never in its `else`, which may read the outer name), to
+  // the end of the block that holds the guard.
   const isIf = stmtNode.type === 'if_statement';
   const confinement: Record<string, Capture> = {};
   if (isIf) {
@@ -609,6 +610,8 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
   // is taken as the name (not as a value).
   let pendingName: SyntaxNode | null = null;
   let awaitingName = false;
+  // Names bound by earlier clauses of this statement.
+  const boundEarlier = new Set<string>();
 
   for (let i = 0; i < stmtNode.childCount; i++) {
     const child = stmtNode.child(i);
@@ -644,7 +647,9 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
     const callee = optionalBindingCallee(child);
     if (callee !== null) {
       out.push({
-        '@type-binding.constructor': spanCapture('@type-binding.constructor', stmtNode, child),
+        '@type-binding.constructor': isIf
+          ? spanCapture('@type-binding.constructor', stmtNode, child)
+          : nodeToCapture('@type-binding.constructor', stmtNode),
         '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
         '@type-binding.type': syntheticCapture('@type-binding.type', callee, callee.text),
         ...confinement,
@@ -652,17 +657,23 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
     } else if (
       child.type === 'simple_identifier' &&
       child.text !== pendingName.text &&
-      isPlainOptionalParameter(stmtNode, child.text)
+      isPlainOptionalParameter(stmtNode, child.text) &&
+      (isIf || !boundEarlier.has(child.text))
     ) {
-      // Anchored on its own value, so the aliased name is looked up there:
-      // after any earlier clause that rebinds it (`if let a = f(), let u = a`).
+      // An if-let alias is anchored on its own value, so the aliased name is
+      // looked up there: after any earlier clause that rebinds it
+      // (`if let a = f(), let u = a`). A guard-let binding starts after the
+      // whole guard, so a guard alias of an earlier clause's name declines.
       out.push({
-        '@type-binding.alias': nodeToCapture('@type-binding.alias', child),
+        '@type-binding.alias': isIf
+          ? nodeToCapture('@type-binding.alias', child)
+          : nodeToCapture('@type-binding.alias', stmtNode),
         '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
         '@type-binding.type': syntheticCapture('@type-binding.type', child, child.text),
         ...confinement,
       });
     }
+    boundEarlier.add(pendingName.text);
     pendingName = null;
   }
 

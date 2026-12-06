@@ -86,6 +86,7 @@ func loopThenIfLet(_ users: [User], _ maybe: Address?) {
 }
 func clauseChain(_ a: Address) { if let a = findNested(1), let u = a { u.inside() } }
 func guardChain(_ a: Address) { guard let a = findNested(1), let u = a else { return }; u.after() }
+func guardElse(_ l: Address) { guard let l = findUserFor(0) else { l.other(); return }; l.after() }
 func optionalArray(_ users: [User]?) { if let list = users { list.save() } }
 func loopOverOwnName(_ l: Address) { for l: User in l.items() { l.inside() } }
 func nestedShadow(_ l: Address) {
@@ -175,9 +176,16 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
     targets: ['User.inside'],
   },
   {
-    name: 'a guard-let alias reads the name as an earlier clause rebound it',
+    // A guard binding starts after the guard, so an alias of an earlier
+    // clause's name declines rather than read the parameter.
+    name: 'a guard-let alias of an earlier clause name is not typed as the parameter',
     caller: 'guardChain',
-    targets: ['User.after'],
+    targets: [],
+  },
+  {
+    name: 'a guard-let does not own the name in its else branch',
+    caller: 'guardElse',
+    targets: ['Address.other', 'User.after'],
   },
   {
     // `list` is the array, not an element: no element method may be reached.
