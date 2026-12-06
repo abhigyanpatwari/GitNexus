@@ -562,6 +562,27 @@ def loop_back_edge_returns(l: Address, xs: list[int], c: bool):
         if c:
             l = PUser()
             return l.after()
+
+
+class PGlobal:
+    def before(self): pass
+    def after(self): pass
+    def save(self): pass
+
+
+gx = PGlobal()
+
+
+def untyped_owner(gx: Address, c: bool):
+    if c:
+        gx = PUser()
+    gx.after()
+
+
+def untyped_loop_owner(gx: Address, xs):
+    for gx in xs:
+        gx.save()
+    gx.after()
 `;
 const pyM = (name: string) => `Method:${PY_FILE}:${name}#0`;
 
@@ -665,6 +686,10 @@ class PromotedTeam {
   /** @param HUser[] $members */
   public function __construct(Address $l, private array $members) { foreach ($this->members as $l) { $l->save(); } }
 }
+class HGlobal { public function before() {} public function after() {} public function save() {} }
+$gx = new HGlobal();
+function untypedOwner(Address $gx, bool $c) { if ($c) { $gx = new HUser(); } $gx->after(); }
+function untypedForeachOwner(Address $gx, array $xs) { foreach ($xs as $gx) { $gx->save(); } $gx->after(); }
 `;
 const phpM = (name: string) => `Method:${PHP_FILE}:${name}#0`;
 
@@ -1277,6 +1302,20 @@ const CASES: readonly LanguageCase[] = [
         targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`, pyM('PUser.after')],
         status: 'resolves',
       },
+      {
+        // After the join the parameter's name stays local: untyped, never the
+        // module-level `gx`.
+        name: 'untyped-join-owns-name-over-module-global',
+        callerId: `Function:${PY_FILE}:untyped_owner`,
+        targets: [`Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'untyped-loop-owns-name-over-module-global',
+        callerId: `Function:${PY_FILE}:untyped_loop_owner`,
+        targets: [],
+        status: 'resolves',
+      },
     ],
   },
   {
@@ -1739,6 +1778,19 @@ const CASES: readonly LanguageCase[] = [
         name: 'foreach-this-promoted-param-element-type',
         callerId: `Method:${PHP_FILE}:PromotedTeam.__construct#2`,
         targets: [phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        // An untyped span still owns the name: never the file-level `$gx`.
+        name: 'untyped-join-owns-name-over-file-global',
+        callerId: `Function:${PHP_FILE}:untypedOwner`,
+        targets: [`Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'untyped-foreach-owns-name-over-file-global',
+        callerId: `Function:${PHP_FILE}:untypedForeachOwner`,
+        targets: [],
         status: 'resolves',
       },
     ],

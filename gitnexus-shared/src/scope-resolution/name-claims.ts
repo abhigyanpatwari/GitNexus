@@ -12,7 +12,7 @@ import type {
   TypeRef,
 } from './types.js';
 import { importEdgeNamesFiles } from './import-visibility.js';
-import { typeBindingAt } from './type-binding-takeovers.js';
+import { typeBindingTakeoverAt } from './type-binding-takeovers.js';
 
 export interface ScopeClaimSelection {
   readonly status: 'absent' | 'blocked' | 'selected' | 'module';
@@ -432,10 +432,16 @@ export function lookupLexicalName(
     // A later declaration can take over a parameter's name in the
     // parameter's own scope from its position on (#4483). Read it at the
     // lookup's current position, which a redirect or a deferred parent clears.
-    const ownType = typeBindingAt(scope, name, position);
+    const takeover = typeBindingTakeoverAt(scope, name, position);
+    const ownType = takeover !== undefined ? takeover.type : scope.typeBindings.get(name);
+    // A takeover whose value has no known type still owns the name over its
+    // span: the local holds that value, never an enclosing binding. Under
+    // complete claims a fact without a claim is a write, and an untyped write
+    // declares nothing.
     const typeFactOwnsName =
-      ownType !== undefined &&
-      !(scope.lookupPolicy?.nameClaimsComplete && isInferredWrite(ownType.source));
+      ownType !== undefined
+        ? !(scope.lookupPolicy?.nameClaimsComplete && isInferredWrite(ownType.source))
+        : takeover !== undefined && scope.lookupPolicy?.nameClaimsComplete !== true;
     const visibleImports = usableImports(imports, options.purpose);
     const owns =
       ownsImportOrBinding(selected, bindings, imports, visibleImports, options.purpose) ||

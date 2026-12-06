@@ -1005,4 +1005,36 @@ describe('parameter takeovers in lexical lookup (#4483)', () => {
         .typeBinding,
     ).toBe(user);
   });
+  it('lets an untyped takeover own the name over its span, hiding an enclosing fact', () => {
+    // `$l = new GlobalCls();` at file level, then `function f(Address $l)` whose
+    // later `$l` has no known type from line 5 to line 8.
+    const global: TypeRef = {
+      rawName: 'GlobalCls',
+      declaredAtScope: 'module',
+      source: 'constructor-inferred',
+      bindingRange: at(1),
+    };
+    const untyped = { from: { startLine: 5, startCol: 20 }, until: at(8), declaration: at(5) };
+    const withOuter = (extra: Partial<Scope> = {}) => {
+      const outer = scope('module', null, { typeBindings: new Map([['l', global]]) });
+      const inner = fn({ typeBindingTakeovers: new Map([['l', [untyped]]]), ...extra });
+      const all = [inner, outer];
+      return (position?: ReturnType<typeof at>) =>
+        lookupLexicalName(
+          inner.id,
+          'l',
+          { scopes: { getScope: (id) => all.find((s) => s.id === id) } },
+          position === undefined ? {} : { position },
+        );
+    };
+    const read = withOuter();
+    expect(read(at(6))).toMatchObject({ status: 'blocked', scope: { id: 'fn' } });
+    expect(read(at(6)).typeBinding).toBeUndefined();
+    expect(read(at(4)).typeBinding).toBe(parameter);
+    expect(read(at(9)).typeBinding).toBe(parameter);
+    // Under complete claims an unclaimed fact is a write; an untyped write
+    // declares nothing, so the lookup continues outward as before.
+    const complete = withOuter({ lookupPolicy: { nameClaimsComplete: true } });
+    expect(complete(at(6)).typeBinding).toBe(global);
+  });
 });
