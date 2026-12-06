@@ -771,9 +771,10 @@ function spanCapture(name: string, outer: SyntaxNode, last: SyntaxNode): Capture
  * `for u: User in users`. Only a plain `u` / `var u` pattern binds; tuples and
  * `case` patterns decline, as does any other iterable.
  *
- * The anchor and the `@type-binding.extent` are both the whole loop, so a
- * variable reusing a parameter's name owns it from the loop's start (its
- * `where` clause and body) to its end, and the parameter's type is back after.
+ * The anchor runs from `for` to the end of the collection and the
+ * `@type-binding.extent` is the whole loop, so a variable reusing a
+ * parameter's name owns it after the collection (its `where` clause and body)
+ * to the loop's end, and the parameter's type is back after.
  */
 function synthesizeForInBinding(forNode: SyntaxNode): CaptureMatch | null {
   const item = forNode.childForFieldName('item');
