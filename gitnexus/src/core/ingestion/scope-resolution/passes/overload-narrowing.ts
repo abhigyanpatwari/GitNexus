@@ -88,6 +88,9 @@ export type ConversionRankFn = ((
    * `Right.Item`, are not ranked as the same parameter type.
    */
   readonly ranksDeclaredParameterTypes?: boolean;
+  /** Two viable non-identity conversions can have unordered targets. Neither
+   * wins this slot, so a different argument may still decide the call. */
+  readonly unorderedConversionTargets?: (left: string, right: string) => boolean;
 };
 
 /**
@@ -418,55 +421,20 @@ function rankByConversion(
   argTypeClasses?: readonly ParameterTypeClass[],
 ): readonly SymbolDefinition[] {
   // Step 1: compute per-slot ranks and exclude non-viable candidates.
-  const viable: Array<{ def: SymbolDefinition; ranks: Array<number | undefined> }> = [];
-  let anyUnranked = false;
-  for (const d of candidates) {
-    const params = rankedParameterTypes(d, rankFn);
-    if (params === undefined) continue;
-    const ranks: Array<number | undefined> = [];
-    let ok = true;
-    for (let i = 0; i < argTypes.length; i++) {
-      const paramType = parameterTypeAt(params, i);
-      if (paramType === undefined) {
-        ok = false;
-        break;
-      }
-      if (argTypes[i] === '') {
-        ranks.push(0); // unknown arg → any-match (rank 0)
-        continue;
-      }
-      const r = rankFn(
-        argTypes[i],
-        paramType,
-        argTypeClasses?.[i],
-        parameterTypeClassAt(d.parameterTypeClasses, i),
-      );
-      if (r === undefined) {
-        anyUnranked = true;
-        ranks.push(undefined);
-        continue;
-      }
-      if (!isFinite(r)) {
-        ok = false;
-        break;
-      }
-      ranks.push(r);
-    }
-    if (!ok) continue;
-    viable.push({ def: d, ranks });
+  const viable: RankedOverload[] = [];
+  for (const def of candidates) {
+    const params = rankedParameterTypes(def, rankFn);
+    if (!params) continue;
+    const ranks = conversionRanks(def, params, argTypes, rankFn, argTypeClasses);
+    if (ranks) viable.push({ def, params, ranks });
   }
   if (viable.length <= 1) return viable.map((v) => v.def);
-
-  // Step 2: pairwise dominance — remove candidates dominated by any other.
-  const dominated = new Set<number>();
-  if (anyUnranked) {
-    for (let i = 0; i < viable.length; i++) {
-      for (let j = 0; j < viable.length; j++) {
-        if (i !== j && dominatesWithUnranked(viable[i].ranks, viable[j].ranks)) dominated.add(j);
-      }
-    }
-    return viable.filter((_, idx) => !dominated.has(idx)).map((v) => v.def);
+  if (rankFn.unorderedConversionTargets || viable.some((v) => v.ranks.includes(undefined))) {
+    return viable
+      .filter((b) => !viable.some((a) => a !== b && dominatesWithUnranked(a, b, rankFn)))
+      .map((v) => v.def);
   }
+  const dominated = new Set<number>();
   const ranked = viable as Array<{ def: SymbolDefinition; ranks: number[] }>;
   for (let i = 0; i < ranked.length; i++) {
     if (dominated.has(i)) continue;
@@ -481,24 +449,55 @@ function rankByConversion(
   return ranked.filter((_, idx) => !dominated.has(idx)).map((v) => v.def);
 }
 
-/** `a` dominates `b` when every slot of `a` is ranked, no slot is worse, and
- * one is better. An unranked slot of `b` is a non-identity conversion, so only
- * an exact match in `a` is known to be at least as good there. */
+interface RankedOverload {
+  readonly def: SymbolDefinition;
+  readonly params: readonly string[];
+  readonly ranks: readonly (number | undefined)[];
+}
+
+function conversionRanks(
+  def: SymbolDefinition,
+  params: readonly string[],
+  argTypes: readonly string[],
+  rankFn: ConversionRankFn,
+  argClasses?: readonly ParameterTypeClass[],
+): (number | undefined)[] | undefined {
+  const ranks: (number | undefined)[] = [];
+  for (const [i, arg] of argTypes.entries()) {
+    const param = parameterTypeAt(params, i);
+    if (param === undefined) return undefined;
+    const rank =
+      arg === ''
+        ? 0
+        : rankFn(arg, param, argClasses?.[i], parameterTypeClassAt(def.parameterTypeClasses, i));
+    if (rank !== undefined && !Number.isFinite(rank)) return undefined;
+    ranks.push(rank);
+  }
+  return ranks;
+}
+
+/** Only an identity is definitely better than an unranked conversion. */
 function dominatesWithUnranked(
-  a: readonly (number | undefined)[],
-  b: readonly (number | undefined)[],
+  a: RankedOverload,
+  b: RankedOverload,
+  rankFn: ConversionRankFn,
 ): boolean {
   let better = false;
-  const len = Math.min(a.length, b.length);
-  for (let i = 0; i < len; i++) {
-    const ai = a[i];
-    const bi = b[i];
-    if (ai === undefined) return false;
-    if (bi === undefined) {
-      if (ai !== 0) return false;
+  for (const [i, left] of a.ranks.entries()) {
+    const right = b.ranks[i];
+    if (left === undefined) return false;
+    if (right === undefined) {
+      if (left !== 0) return false;
       better = true;
-    } else if (ai > bi) return false;
-    else if (ai < bi) better = true;
+    } else if (
+      !rankFn.unorderedConversionTargets?.(
+        parameterTypeAt(a.params, i)!,
+        parameterTypeAt(b.params, i)!,
+      )
+    ) {
+      if (left > right) return false;
+      if (left < right) better = true;
+    }
   }
   return better;
 }
