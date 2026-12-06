@@ -705,7 +705,14 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       // An untyped clause hides any earlier typed clause of the same name.
       typedEarlier.delete(pendingName.text);
     }
-    boundEarlier.add(pendingName.text);
+    // `let a = a` unwrapping a not-yet-rebound optional parameter keeps the
+    // parameter's own (unwrapped) fact, so a later `let u = a` may alias it.
+    const selfUnwrap =
+      child.type === 'simple_identifier' &&
+      child.text === pendingName.text &&
+      !boundEarlier.has(child.text) &&
+      isPlainOptionalParameter(stmtNode, child.text);
+    if (!selfUnwrap) boundEarlier.add(pendingName.text);
     pendingName = null;
   }
 
