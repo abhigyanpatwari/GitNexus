@@ -43,6 +43,7 @@ class Address {
   func after() {}
   func inside() {}
   func other() {}
+  func append(_ u: User) {}
 }
 class User {
   func toUser() -> User { return self }
@@ -51,6 +52,7 @@ class User {
   func after() {}
   func inside() {}
   func other() {}
+  func append(_ u: User) {}
 }
 class Admin {
   func save() {}
@@ -58,6 +60,7 @@ class Admin {
   func after() {}
   func inside() {}
   func other() {}
+  func append(_ u: User) {}
 }
 func findUser() -> User { return User() }
 func findUserFor(_ key: Any) -> User? { return User() }
@@ -186,6 +189,14 @@ func nestedShadow(_ l: Address) {
   }
   l.after()
 }
+func partialInout(_ l: inout [User], _ flag: Bool) {
+  l.append(User())
+  if flag { let l = User(); l.save() }
+  l.append(User())
+}
+func inoutLoop(_ l: Address, _ xs: inout [User]) { for l in xs { l.inside() }; l.after() }
+func genericArrayLoop(_ l: Address, _ xs: Array<User>) { for l in xs { l.inside() }; l.after() }
+func optionalElementLoop(_ xs: [User?]) { for u in xs { u?.inside() } }
 `;
 
 interface Row {
@@ -607,16 +618,38 @@ const ROWS: readonly Row[] = [
     targets: ['Address.after'],
   },
   {
-    // Wants User.save.
+    // `row` is a `[User]`, the element of `[[User]]`, so `u` is a `User`.
     name: 'a loop over the loop variable of a nested array parameter',
     caller: 'nestedArrayInner',
-    targets: [],
-    gap: 'a loop variable is not an iterable parameter',
+    targets: ['User.save'],
   },
   {
     name: 'a redeclaration inside an if-let body owns the name after it',
     caller: 'nestedShadow',
     targets: ['Address.after', 'Admin.inside', 'User.before'],
+  },
+  {
+    // The issue's acceptance case: both `l.append` calls are `Array.append`,
+    // never the element's homonymous `User.append`. Wants User.save alone.
+    name: 'an inout array parameter keeps its array type around a block-local shadow',
+    caller: 'partialInout',
+    targets: ['User.append', 'User.save'],
+    gap: 'a parameter binding strips array sugar to its element (#4457)',
+  },
+  {
+    name: 'a loop variable over an inout array parameter takes the element type',
+    caller: 'inoutLoop',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'a loop variable over an Array<T> parameter takes the element type',
+    caller: 'genericArrayLoop',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'a loop variable over an array of optionals takes the unwrapped element type',
+    caller: 'optionalElementLoop',
+    targets: ['User.inside'],
   },
 ];
 
@@ -652,7 +685,9 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Swift).skip)(
           getRelationships(result, 'CALLS')
             .filter((edge) => edge.rel.sourceId === callerId)
             .map((edge) =>
-              /^Function:main\.swift:((?:Address|User|Admin|Repo)\.\w+)#0$/.exec(edge.rel.targetId),
+              /^Function:main\.swift:((?:Address|User|Admin|Repo)\.\w+)#\d+$/.exec(
+                edge.rel.targetId,
+              ),
             )
             .filter((match): match is RegExpExecArray => match !== null)
             .map((match) => match[1]!),

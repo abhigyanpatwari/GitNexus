@@ -863,63 +863,70 @@ function spanCapture(name: string, first: SyntaxNode, last: SyntaxNode): Capture
 }
 
 /**
- * Synthesize the loop variable binding of `for u in users` (#4483): `u` is
- * `users` when that is an array-like parameter (chain-follow reads its element
- * type, as parameter capture strips `[User]` to `User`), or the written type of
- * `for u: User in users`. Only a plain `u` / `var u` pattern binds; tuples and
- * `case` patterns decline, as does any other iterable.
+ * Synthesize the loop variable binding of `for u in users` (#4483): `u` holds
+ * what iterating `users` yields, the element of its written type (`[User]`,
+ * `inout [User]` and `Array<User>` yield `User`, `[[User]]` yields `[User]`),
+ * or the written type of `for u: User in users`. The binding is that type,
+ * never an alias of the collection: the collection's own binding is the
+ * collection, and an alias would read it at the loop, where a nearer
+ * declaration may hide it. Only a plain `u` / `var u` pattern binds; tuples and
+ * `case` patterns decline, as does any other iterable (`loopVariableType`).
  *
  * The anchor runs from `for` to the end of the collection and the
  * `@type-binding.extent` is the whole loop, so a variable reusing a
  * parameter's name owns it after the collection (its `where` clause and body)
- * to the loop's end, and the parameter's type is back after.
+ * to the loop's end, and the parameter's type is back after. The collection
+ * still reads the outer name: `for users in users` iterates the parameter.
  */
 function synthesizeForInBinding(forNode: SyntaxNode): CaptureMatch | null {
+  const name = plainLoopVariable(forNode);
+  const type = name === null ? undefined : loopVariableType(forNode);
+  if (name === null || type === undefined) return null;
+  const tag = '@type-binding.annotation';
+  const collection = forNode.childForFieldName('collection');
+  return {
+    [tag]:
+      collection === null ? nodeToCapture(tag, forNode) : spanCapture(tag, forNode, collection),
+    '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+    '@type-binding.type': syntheticCapture(
+      '@type-binding.type',
+      loopAnnotation(forNode) ?? collection ?? forNode,
+      type,
+    ),
+    '@type-binding.extent': nodeToCapture('@type-binding.extent', forNode),
+  };
+}
+
+/** The variable of a plain `for u` / `for var u` loop; `null` for a tuple or `case` pattern. */
+function plainLoopVariable(forNode: SyntaxNode): SyntaxNode | null {
   const item = forNode.childForFieldName('item');
   const name = item?.childForFieldName('bound_identifier') ?? null;
   if (item == null || name === null) return null;
   const plain =
     item.namedChildCount === 1 ||
     (item.namedChildCount === 2 && item.namedChild(0)?.text === 'var');
-  if (!plain) return null;
+  return plain ? name : null;
+}
 
-  const annotated = forNode.namedChildren
+/** The written type of `for u: User in …`. */
+function loopAnnotation(forNode: SyntaxNode): SyntaxNode | undefined {
+  return forNode.namedChildren
     .find((child) => child.type === 'type_annotation')
     ?.namedChildren.find((child) => child.type === 'user_type');
-  let anchorTag = '@type-binding.annotation';
-  let type: SyntaxNode | undefined = annotated;
-  let typeText = type?.text;
-  if (type === undefined) {
-    const collection = forNode.childForFieldName('collection');
-    if (collection?.type !== 'simple_identifier' || collection.text === name.text) return null;
-    // `{ [xs = admins] in for u in xs }` iterates `admins`.
-    const source = capturedSource(forNode, collection);
-    if (source === null || source.node.text === name.text) return null;
-    if (!isArrayParameter(source.from, source.node.text)) return null;
-    type = source.node;
-    if (source.hidden) {
-      // The closure declares its own `admins`, which an alias read at the loop
-      // would find: take the element from the parameter's spelling (`[Admin]`).
-      typeText = writtenParameterType(source.from, source.node.text)?.slice(1, -1).trim();
-    } else {
-      anchorTag = '@type-binding.alias';
-      typeText = type.text;
-    }
-  }
-  if (typeText === undefined) return null;
-  // The loop variable is bound after the collection, through any `where`
-  // clause and the body: in `for l: User in l` the collection still reads the
-  // outer `l`. The anchor ends at the collection, the extent at the loop's end.
+}
+
+/**
+ * The written type a plain `for` loop variable holds: its annotation, else
+ * what iterating its collection yields, when the collection is a name whose
+ * written type is known where the loop reads it (`writtenTypeAt`).
+ */
+function loopVariableType(forNode: SyntaxNode): string | undefined {
+  if (plainLoopVariable(forNode) === null) return undefined;
+  const annotated = loopAnnotation(forNode);
+  if (annotated !== undefined) return annotated.text;
   const collection = forNode.childForFieldName('collection');
-  return {
-    [anchorTag]:
-      collection === null
-        ? nodeToCapture(anchorTag, forNode)
-        : spanCapture(anchorTag, forNode, collection),
-    '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
-    '@type-binding.type': syntheticCapture('@type-binding.type', type, typeText),
-    '@type-binding.extent': nodeToCapture('@type-binding.extent', forNode),
-  };
+  if (collection?.type !== 'simple_identifier') return undefined;
+  return iterationElement(writtenTypeAt(forNode, collection.text));
 }
 
 /** Function-like nodes whose parameters a loop in their body can iterate. */
@@ -930,24 +937,100 @@ const SWIFT_PARAMETER_OWNERS = new Set([
 ]);
 
 /**
- * Array sugar, whose element is what iteration yields, nested arrays included
- * (`[[User]]` yields `[User]`); `isArrayParameter` checks the brackets balance.
- * No `:` anywhere, so a dictionary or an array of them (`[[K: V]]`) declines.
+ * The written type of `name` where `node` reads it: a parameter's spelling
+ * (`[User]`), or a plain loop variable's (`loopVariableType`), read through
+ * nested functions. A closure capture-list rebinding of a plain name
+ * (`[xs = admins]`) is followed to that name. A capture's value is evaluated
+ * where the closure is created, so the walk goes on from the closure outward:
+ * nothing the closure declares (a parameter, a body local, an inner closure's
+ * parameter) hides it. `undefined` when a capture rebinds the name to any
+ * other expression, or a nearer declaration hides it (`shadowsAt`).
  */
-const SWIFT_ARRAY_SPELLING = /^\[(\[*)[^:[\]]+(\]*)\]$/;
+function writtenTypeAt(node: SyntaxNode, name: string): string | undefined {
+  let child = node;
+  for (let owner = node.parent; owner !== null; child = owner, owner = owner.parent) {
+    if (SWIFT_PARAMETER_OWNERS.has(owner.type)) {
+      const spelling = parameterSpelling(owner, name);
+      if (spelling !== null) return spelling;
+      // A nested function reads the names around it.
+      if (owner.type !== 'function_declaration') return undefined;
+      continue;
+    }
+    if (SWIFT_TYPE_DECLARATIONS.has(owner.type)) return undefined;
+    if (owner.type === 'lambda_literal') {
+      const item = captureRebinding(owner, name);
+      if (item === undefined) {
+        if (closureParameterDeclares(owner, name)) return undefined;
+        continue;
+      }
+      // `[xs = admins]`; a self-capture (`[xs = xs]`) keeps following `xs`.
+      const value = item.namedChildren[item.namedChildCount - 1];
+      if (item.namedChildCount < 2 || value?.type !== 'simple_identifier') return undefined;
+      name = value.text;
+      continue;
+    }
+    if (
+      owner.type === 'for_statement' &&
+      child.type === 'statements' &&
+      patternBinds(owner.childForFieldName('item'), name, true)
+    )
+      return loopVariableType(owner);
+    if (shadowsAt(owner, child, name)) return undefined;
+  }
+  return undefined;
+}
 
 /**
- * Is `name` a parameter of the function enclosing `node`, written with array
- * sugar (`[User]`)? Only then does the parameter's binding, whose sugar the
- * signature capture strips, hold the type iteration yields (`Array<User>` is
- * captured as `Array`, so it would type the variable as the container). Any
- * other iterable (a custom `Sequence`, a dictionary, a local) declines rather
- * than type the loop variable as the container.
+ * Generic containers whose binding normalization strips to their element
+ * (`Set<User>` → `User`), so an element written as one would be typed as its
+ * own element.
  */
-function isArrayParameter(node: SyntaxNode, name: string): boolean {
-  const written = writtenParameterType(node, name);
-  const match = written === undefined ? null : SWIFT_ARRAY_SPELLING.exec(written);
-  return match !== null && match[1].length === match[2].length;
+const SWIFT_STRIPPED_CONTAINERS = new Set(['Set', 'ContiguousArray', 'ArraySlice']);
+
+/** `Array<T>`, optionally `Swift.`-qualified: its `T`. */
+const SWIFT_GENERIC_ARRAY = /^(?:Swift\.)?Array<(.+)>$/;
+
+/**
+ * What iterating a value of written type `written` yields, as a written type:
+ * the element of array sugar or of `Array<T>` (`[[User]]` and `[Array<User>]`
+ * yield `[User]`). An element written as a plain named type (`User`,
+ * `Models.User`, `User?`), an array, or a generic other than an unordered or
+ * sliced container (`Box<User>`) is kept; any other spelling, an optional or a
+ * dictionary collection, and a custom `Sequence` decline.
+ */
+function iterationElement(written: string | undefined): string | undefined {
+  if (written === undefined) return undefined;
+  const element = arrayElement(written.trim());
+  if (element === undefined || element.includes(':')) return undefined;
+  const generic = SWIFT_GENERIC_ARRAY.exec(element);
+  if (generic !== null && balanced(generic[1])) return `[${generic[1].trim()}]`;
+  if (SWIFT_PLAIN_OPTIONAL.test(element) || arrayElement(element) !== undefined) return element;
+  const base = /^([A-Za-z_][\w.]*)<.*>[?!]*$/.exec(element)?.[1];
+  if (base === undefined || !balanced(element)) return undefined;
+  return SWIFT_STRIPPED_CONTAINERS.has(base.slice(base.lastIndexOf('.') + 1)) ? undefined : element;
+}
+
+/** The element of an array written as sugar (`[User]`) or as `Array<User>`. */
+function arrayElement(text: string): string | undefined {
+  if (text.startsWith('[') && text.endsWith(']')) {
+    const inner = text.slice(1, -1);
+    return balanced(inner) ? inner.trim() : undefined;
+  }
+  const generic = SWIFT_GENERIC_ARRAY.exec(text);
+  return generic !== null && balanced(generic[1]) ? generic[1].trim() : undefined;
+}
+
+/**
+ * Do the brackets of `text` pair up, never closing more than are open? A
+ * function type's `->` closes one too many, so an array of closures declines.
+ */
+function balanced(text: string): boolean {
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === '[' || ch === '<' || ch === '(') depth++;
+    else if ((ch === ']' || ch === '>' || ch === ')') && --depth < 0) return false;
+  }
+  return depth === 0;
 }
 
 /** A plain named type, optionally `?` / `!`, nested (`Address?`, `Models.User!`, `User??`). */
@@ -973,12 +1056,8 @@ function writtenParameterType(node: SyntaxNode, name: string): string | undefine
   let child = node;
   for (let owner = node.parent; owner !== null; child = owner, owner = owner.parent) {
     if (SWIFT_PARAMETER_OWNERS.has(owner.type)) {
-      const parameter = swiftMethodConfig
-        .extractParameters?.(owner)
-        ?.find((candidate) => candidate.name === name);
-      // The source spelling, not the simplified type name (`[User]`, not `User`).
-      if (parameter !== undefined)
-        return (parameter.rawType ?? parameter.type)?.replace(/^inout\s+/, '').trim();
+      const spelling = parameterSpelling(owner, name);
+      if (spelling !== null) return spelling;
       // A nested function reads the parameters of the function around it.
       if (owner.type !== 'function_declaration') return undefined;
       continue;
@@ -987,6 +1066,19 @@ function writtenParameterType(node: SyntaxNode, name: string): string | undefine
     if (shadowsAt(owner, child, name)) return undefined;
   }
   return undefined;
+}
+
+/**
+ * The source spelling of parameter `name` of function-like `owner`, without
+ * `inout` (`[User]`, not the simplified `User`); `undefined` when it has no
+ * written type, `null` when `owner` has no such parameter.
+ */
+function parameterSpelling(owner: SyntaxNode, name: string): string | undefined | null {
+  const parameter = swiftMethodConfig
+    .extractParameters?.(owner)
+    ?.find((candidate) => candidate.name === name);
+  if (parameter === undefined) return null;
+  return (parameter.rawType ?? parameter.type)?.replace(/^inout\s+/, '').trim();
 }
 
 /** Declarations whose members do not see an enclosing function's parameters. */
@@ -1066,61 +1158,6 @@ function patternBinds(pattern: SyntaxNode | null, name: string, implicit: boolea
       return true;
     return implicit && parent.type === 'pattern' && id.previousSibling?.type !== '.';
   });
-}
-
-/**
- * The name `ident` stands for at `node`: a closure capture-list rebinding
- * (`[xs = admins]`) of a plain name is followed to that name, which is then
- * looked up from the closure outward. `null` when a capture rebinds it to
- * any other expression, or when a nearer declaration of the name being
- * followed hides it first. A capture's value is evaluated where the closure
- * is created, outside it, so the followed name is looked up from the closure
- * outward: nothing the closure declares (a parameter, a body local such as
- * `let admins = Repo()`, an inner closure's parameter) hides it. `hidden`
- * says such a declaration covers `node`, where an alias would read it instead.
- */
-function capturedSource(
-  node: SyntaxNode,
-  ident: SyntaxNode,
-): { readonly node: SyntaxNode; readonly from: SyntaxNode; readonly hidden: boolean } | null {
-  let source = ident;
-  let from = node;
-  let child = node;
-  for (
-    let owner = node.parent;
-    owner !== null && !SWIFT_PARAMETER_OWNERS.has(owner.type);
-    child = owner, owner = owner.parent
-  ) {
-    const item = owner.type === 'lambda_literal' ? captureRebinding(owner, source.text) : undefined;
-    if (item === undefined) {
-      // A nearer declaration of the name being followed hides the capture.
-      if (shadowsAt(owner, child, source.text)) return null;
-      continue;
-    }
-    const value = item.namedChildren[item.namedChildCount - 1];
-    if (value?.type !== 'simple_identifier' || value === item.namedChildren[0]) return null;
-    // The rest of the walk, from the closure outward, checks what hides `value`.
-    source = value;
-    from = owner;
-  }
-  return { node: source, from, hidden: from !== node && hiddenBetween(node, from, source.text) };
-}
-
-/**
- * Does a declaration of `name` inside `ancestor` (a closure) cover `node`? A
- * closure parameter or an earlier body local does. It does not change what a
- * capture of `name` holds, but an alias of `name` anchored at `node` would read it.
- */
-function hiddenBetween(node: SyntaxNode, ancestor: SyntaxNode, name: string): boolean {
-  for (let child = node, owner = node.parent; owner !== null; child = owner, owner = owner.parent) {
-    const hides =
-      owner.type === 'lambda_literal'
-        ? closureParameterDeclares(owner, name)
-        : shadowsAt(owner, child, name);
-    if (hides) return true;
-    if (owner.id === ancestor.id) return false;
-  }
-  return false;
 }
 
 /** The capture-list item of closure `lambda` that rebinds `name` (`[name = value]`). */
