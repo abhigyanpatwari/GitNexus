@@ -39,29 +39,41 @@ import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bindings.js';
-import { javascriptProvider } from '../typescript.js';
+import { javascriptProvider, typescriptProvider } from '../typescript.js';
+import { javascriptParseContext } from './parse-context.js';
 import { jsMergeBindings } from './merge-bindings.js';
 import { jsArityCompatibility } from './arity.js';
 import { makeJsResolveImportTarget } from './import-target.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
 import {
+  bindModuleFormatExports,
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
   typescriptModuleExports,
 } from '../typescript/module-exports.js';
 import { isCommonJsExportAssignment } from '../typescript/cjs-export-receiver.js';
-import { loadNodeWorkspacePackages } from '../typescript/workspace-packages.js';
+import {
+  loadNodeWorkspacePackages,
+  type WorkspacePackageOptions,
+} from '../typescript/workspace-packages.js';
 import { isJsSelfBoundCallableFallbackPlausible } from './callable-visibility.js';
+import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
 
-async function loadResolutionConfig(repoPath: string, fresh = false) {
+async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
   return {
     tsconfigs: await loadTsconfigIndex(repoPath),
-    nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, { fresh }),
+    nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, options),
   };
 }
 
 const javascriptScopeResolver: ScopeResolver = {
   postExtractSourceTextPolicy: 'uncached-files',
-  populateWorkspaceReferences: canonicalizeEcmaWorkspaceBindings,
+  populateWorkspaceReferences(files, context) {
+    canonicalizeEcmaWorkspaceBindings(files);
+    const config = context.resolutionConfig as
+      | Awaited<ReturnType<typeof loadResolutionConfig>>
+      | undefined;
+    bindModuleFormatExports(files, null, config?.nodeWorkspacePackages ?? null);
+  },
   // Construction is keyword-prefixed: `new Service(db).doWork()` (#2708).
   constructionSyntax: { keyword: 'new' },
   language: SupportedLanguages.JavaScript,
@@ -73,12 +85,31 @@ const javascriptScopeResolver: ScopeResolver = {
   resolveImportTarget: makeJsResolveImportTarget(),
   moduleExports: typescriptModuleExports,
 
+  /**
+   * Expand the scope-resolution file universe with TypeScript files
+   * imported from JavaScript files (and transitively from those), so
+   * JS → TS imports resolve to IMPORTS/CALLS edges instead of staying
+   * unresolved (#4252). Same closure as the TypeScript provider's
+   * hook, in the other direction. Mirrors Vue's `.vue` → TS/JS closure.
+   */
+  collectScopeContextPaths: (options) =>
+    collectJsFamilyScopeContextPaths({
+      resolveImportTarget: javascriptScopeResolver.resolveImportTarget,
+      provider: javascriptProvider,
+      siblingProvider: typescriptProvider,
+      siblingLanguage: SupportedLanguages.TypeScript,
+      ...options,
+    }),
+
   // JavaScript resolution reads the same declared inputs TypeScript does —
   // `jsconfig.json` is a tsconfig by another name, and `package.json` is shared
   // outright. Without them a bare specifier used to fall through to suffix
   // matching (#2953); now it simply does not resolve.
   loadResolutionConfig,
-  refreshResolutionConfig: (repoPath) => loadResolutionConfig(repoPath, true),
+  captureResolutionConfig: (repoPath, scanFiles) => loadResolutionConfig(repoPath, { scanFiles }),
+  fileParseContext: javascriptParseContext,
+  refreshResolutionConfig: (repoPath, filePaths) =>
+    loadResolutionConfig(repoPath, { fresh: true, filePaths }),
 
   // JavaScript LEGB — same tier ordering as TypeScript; no declaration-
   // merging across type/value/namespace spaces.

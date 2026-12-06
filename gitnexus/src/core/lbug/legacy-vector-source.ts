@@ -13,7 +13,9 @@ import {
   type StoredVectorChunk,
 } from './vector-store.js';
 import { assertValidGraphNodeId } from '../graph/node-identity.js';
+import { inSeries } from '../../lib/utils.js';
 import type { EmbeddingIdentity } from '../embeddings/embedding-identity.js';
+import { isEmbeddingRuntimeCompatible } from '../embeddings/embedding-job-identity.js';
 import { resolveEmbeddingConfig } from '../embeddings/config.js';
 import {
   iterateEmbeddingInputs,
@@ -62,6 +64,8 @@ export function legacyVectorCompatibility(
     recorded.dimensions !== expected.dimensions
   )
     return 'Legacy embedding provider/model/dimensions differ from this request; source retained.';
+  if (!isEmbeddingRuntimeCompatible(recorded, expected))
+    return 'Legacy local embedding validation provenance differs from this request; source retained. Rebuild embeddings before semantic search.';
   return undefined;
 }
 
@@ -151,9 +155,14 @@ export class LegacyVectorSource {
     }
   }
 
-  private acquire(): void {
+  /** Fails a read on a closed, busy or aborted source before it touches lbug. */
+  private ensureReady(): void {
     if (this.active || this.closed) throw new Error('Legacy vector source is closed or active');
     this.options.signal?.throwIfAborted();
+  }
+
+  private acquire(): void {
+    this.ensureReady();
     this.active = true;
   }
   private async result(sql: string, params?: Record<string, LbugValue>): Promise<lbug.QueryResult> {
@@ -262,13 +271,50 @@ export class LegacyVectorSource {
     contentHash: string,
     options: EmbeddingReuseOptions,
   ): Promise<VectorNodeReceipt | null> {
+    const found = await this.reusableNodes([{ nodeId, contentHash, options }]);
+    return found.get(nodeId) ?? null;
+  }
+
+  /** reusable for a whole manifest unit. The group lookup is one bounded
+   * query; line-span validation still reads each matching group's rows. */
+  async reusableNodes(
+    requests: ReadonlyArray<{
+      nodeId: string;
+      contentHash: string;
+      options: EmbeddingReuseOptions;
+    }>,
+  ): Promise<Map<string, VectorNodeReceipt>> {
+    const found = new Map<string, VectorNodeReceipt>();
+    if (!requests.length) return found;
+    // Checked before the lookup: a unit with no legacy groups never acquires.
+    this.ensureReady();
+    const groups = await this.index.legacyReuseGroups(
+      this.options.sourceIdentity,
+      requests.map((request) => request.nodeId),
+    );
+    // An abort during the lookup must not pass when no group needs validation.
+    this.options.signal?.throwIfAborted();
+    // One legacy read is active at a time; validation stays in order.
+    await inSeries(requests, async ({ nodeId, contentHash, options }) => {
+      const group = groups.get(nodeId);
+      const receipt = group && (await this.validateGroup(group, contentHash, options));
+      if (receipt) found.set(nodeId, receipt);
+    });
+    return found;
+  }
+
+  private async validateGroup(
+    group: LegacyVectorGroup,
+    contentHash: string,
+    options: EmbeddingReuseOptions,
+  ): Promise<VectorNodeReceipt | null> {
     const { node, prepareInputValidation, inputs, matchesHash } = options;
+    const nodeId = group.nodeId;
     this.acquire();
     const originalMethods = node.methodNames,
       originalFields = node.fieldNames;
     try {
-      const group = await this.index.legacyReuseGroup(this.options.sourceIdentity, nodeId);
-      if (!group || node.id !== nodeId) return null;
+      if (node.id !== nodeId) return null;
       const sourceAware = /^[a-f0-9]{40}:[a-f0-9]{40}$/.test(group.contentHash);
       if (group.contentHash !== contentHash && !(await matchesHash?.(group.contentHash)))
         return null;
