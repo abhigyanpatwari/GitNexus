@@ -687,16 +687,17 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
   >();
   /**
    * End a shorthand clause (`if let u`, `guard let u,`): it is `let u = u`
-   * and ends at its name. It keeps the name's own fact, which for a plain
-   * optional parameter or a local is the unwrapped type. A parameter written
-   * as another type (`[User]?`) binds its stripped element or base type, so
-   * the clause hides it, unless an earlier clause already rebound the name.
+   * and ends at its name. It keeps the name's own fact, which for a local or
+   * a parameter written as a named or generic type (`User?`, `Box<User>?`)
+   * is the unwrapped type. A parameter written as a bracketed collection
+   * (`[User]?`) binds its element, not the collection, so the clause hides
+   * it, unless an earlier clause already rebound the name.
    */
   const endShorthand = (name: SyntaxNode): void => {
     const written = boundEarlier.has(name.text)
       ? undefined
       : writtenParameterType(stmtNode, name.text);
-    if (written !== undefined && !SWIFT_PLAIN_OPTIONAL.test(written)) {
+    if (written !== undefined && isBracketedCollection(written)) {
       const tag = '@type-binding.annotation';
       push(tag, name, undefined, name, clauseAnchor(tag, name));
     }
@@ -1763,6 +1764,19 @@ const SWIFT_PLAIN_OPTIONAL = /^[A-Za-z_][\w.]*[?!]*$/;
 function isPlainOptionalParameter(node: SyntaxNode, name: string): boolean {
   const written = writtenParameterType(node, name);
   return written !== undefined && SWIFT_PLAIN_OPTIONAL.test(written);
+}
+
+/**
+ * Is `written`, without its optional layers, a bracketed collection? Such a
+ * parameter does not bind the value an `if let` unwraps: it keeps its
+ * spelling, which normalization strips to an array's element (`[User]?`
+ * binds `User`) and which names no type for a dictionary (`[String: User]?`).
+ * A named or generic type (`User?`, `Box<User>?`, `Set<User>?`) binds its
+ * base type, which is also the type of the unwrapped value.
+ */
+function isBracketedCollection(written: string): boolean {
+  const unwrapped = written.replace(/[?!]+$/, '').trim();
+  return unwrapped.startsWith('[') && unwrapped.endsWith(']');
 }
 
 /**

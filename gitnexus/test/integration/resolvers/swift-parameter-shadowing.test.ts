@@ -273,6 +273,12 @@ func guardShorthandLast(_ item: User?) { guard let item else { return }; item.in
 func ifShorthandArray(_ users: [User]?) { if let users { users.save() } }
 func guardShorthandArray(_ users: [User]?) { guard let users else { return }; users.save() }
 func commaShorthandArray(_ users: [User]?) { if let users, ok(User()) { users.save() } }
+func ifShorthandSet(_ users: Set<User>?) { if let users { users.save() } }
+func ifShorthandGenericArray(_ users: Array<User>?) { if let users { users.save() } }
+class Box<T> { func open() {} }
+func ifShorthandBox(_ b: Box<User>?) { if let b { b.open() } }
+func guardShorthandBox(_ b: Box<User>?) { guard let b else { return }; b.open() }
+func commaShorthandBox(_ b: Box<User>?) { if let b, ok(User()) { b.open() } }
 func shorthandLocal(_ u: Address) { let u: User? = User(); if let u { u.save() } }
 func tupleLet(_ l: Address, _ t: (User, Int)) { l.before(); let (l, _) = t; l.inside() }
 func tupleInBlock(_ l: Address, _ t: (Admin, User), _ flag: Bool) { if flag { let (_, l) = t; l.inside() }; l.after() }
@@ -869,6 +875,35 @@ const ROWS: readonly Row[] = [
     targets: [],
   },
   {
+    // A `Set<User>?` or `Array<User>?` parameter binds its base type (`Set`,
+    // `Array`), which the clause keeps: never the element's `User.save`.
+    name: 'a shorthand last if-let clause over an optional Set parameter never takes the element type',
+    caller: 'ifShorthandSet',
+    targets: [],
+  },
+  {
+    name: 'a shorthand last if-let clause over an optional Array<T> parameter never takes the element type',
+    caller: 'ifShorthandGenericArray',
+    targets: [],
+  },
+  {
+    // A generic parameter binds its base type (`Box`), which is already the
+    // type of the unwrapped value.
+    name: 'a shorthand last if-let clause keeps an optional generic parameter type',
+    caller: 'ifShorthandBox',
+    targets: ['Box.open'],
+  },
+  {
+    name: 'a shorthand last guard-let clause keeps an optional generic parameter type',
+    caller: 'guardShorthandBox',
+    targets: ['Box.open'],
+  },
+  {
+    name: 'a shorthand if-let clause before a condition keeps an optional generic parameter type',
+    caller: 'commaShorthandBox',
+    targets: ['Box.open'],
+  },
+  {
     name: 'a shorthand if-let clause keeps the type of the local it unwraps',
     caller: 'shorthandLocal',
     targets: ['User.save'],
@@ -958,7 +993,7 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Swift).skip)(
           getRelationships(result, 'CALLS')
             .filter((edge) => edge.rel.sourceId === callerId)
             .map((edge) =>
-              /^Function:main\.swift:((?:Address|User|Admin|Repo)\.\w+)#\d+$/.exec(
+              /^Function:main\.swift:((?:Address|User|Admin|Repo|Box)\.\w+)#\d+$/.exec(
                 edge.rel.targetId,
               ),
             )
