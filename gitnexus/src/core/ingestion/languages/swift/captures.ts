@@ -685,6 +685,24 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
     string,
     { readonly tag: string; readonly at: SyntaxNode; readonly text: string }
   >();
+  /**
+   * End a shorthand clause (`if let u`, `guard let u,`): it is `let u = u`
+   * and ends at its name. It keeps the name's own fact, which for a plain
+   * optional parameter or a local is the unwrapped type. A parameter written
+   * as another type (`[User]?`) binds its stripped element or base type, so
+   * the clause hides it, unless an earlier clause already rebound the name.
+   */
+  const endShorthand = (name: SyntaxNode): void => {
+    const written = boundEarlier.has(name.text)
+      ? undefined
+      : writtenParameterType(stmtNode, name.text);
+    if (written !== undefined && !SWIFT_PLAIN_OPTIONAL.test(written)) {
+      const tag = '@type-binding.annotation';
+      push(tag, name, undefined, name, clauseAnchor(tag, name));
+    }
+    if (boundEarlier.has(name.text) || !isPlainOptionalParameter(stmtNode, name.text))
+      boundEarlier.add(name.text);
+  };
 
   for (let i = 0; i < stmtNode.childCount; i++) {
     const child = stmtNode.child(i);
@@ -749,14 +767,9 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
 
     if (pendingName === null) continue;
     if (child.text === ',' && !pendingAssigned) {
-      // A shorthand clause (`guard let u, ok(u)`) unwraps the name itself and
-      // ends at its comma: the next condition is not its value. Like `let u =
-      // u`, it keeps a plain optional parameter's fact.
-      if (
-        boundEarlier.has(pendingName.text) ||
-        !isPlainOptionalParameter(stmtNode, pendingName.text)
-      )
-        boundEarlier.add(pendingName.text);
+      // A shorthand clause (`guard let u, ok(u)`) ends at its comma: the next
+      // condition is not its value.
+      endShorthand(pendingName);
       pendingName = null;
       pendingType = null;
       continue;
@@ -862,6 +875,8 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
     pendingType = null;
     pendingAssigned = false;
   }
+  // A shorthand last clause (`if let u {`, `guard let u else`) ends at the body.
+  if (pendingName !== null && !pendingAssigned) endShorthand(pendingName);
 
   return out;
 }

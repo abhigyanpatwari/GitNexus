@@ -268,6 +268,12 @@ func guardCaseCall(_ item: Address, _ flag: Bool) {
 }
 func guardShorthand(_ item: User?) { guard let item, ok(item) else { return }; item.inside() }
 func ifShorthand(_ item: User?) { if let item, ok(item) { item.inside() } }
+func ifShorthandLast(_ item: User?) { if let item { item.inside() } }
+func guardShorthandLast(_ item: User?) { guard let item else { return }; item.inside() }
+func ifShorthandArray(_ users: [User]?) { if let users { users.save() } }
+func guardShorthandArray(_ users: [User]?) { guard let users else { return }; users.save() }
+func commaShorthandArray(_ users: [User]?) { if let users, ok(User()) { users.save() } }
+func shorthandLocal(_ u: Address) { let u: User? = User(); if let u { u.save() } }
 func tupleLet(_ l: Address, _ t: (User, Int)) { l.before(); let (l, _) = t; l.inside() }
 func tupleInBlock(_ l: Address, _ t: (Admin, User), _ flag: Bool) { if flag { let (_, l) = t; l.inside() }; l.after() }
 func tupleLoop(_ l: Address, _ ts: [(User, Int)]) { for (l, _) in ts { l.inside() }; l.after() }
@@ -834,6 +840,38 @@ const ROWS: readonly Row[] = [
     name: 'a shorthand if-let keeps the parameter type after a call condition',
     caller: 'ifShorthand',
     targets: ['User.inside'],
+  },
+  {
+    name: 'a shorthand last if-let clause keeps an optional parameter type',
+    caller: 'ifShorthandLast',
+    targets: ['User.inside'],
+  },
+  {
+    name: 'a shorthand last guard-let clause keeps an optional parameter type',
+    caller: 'guardShorthandLast',
+    targets: ['User.inside'],
+  },
+  {
+    // `users` is the array, not an element: `users.save()` is the `Array`
+    // extension's, never `User.save`, as with `if let users = users`.
+    name: 'a shorthand last if-let clause hides an optional array parameter',
+    caller: 'ifShorthandArray',
+    targets: [],
+  },
+  {
+    name: 'a shorthand last guard-let clause hides an optional array parameter',
+    caller: 'guardShorthandArray',
+    targets: [],
+  },
+  {
+    name: 'a shorthand if-let clause before a condition hides an optional array parameter',
+    caller: 'commaShorthandArray',
+    targets: [],
+  },
+  {
+    name: 'a shorthand if-let clause keeps the type of the local it unwraps',
+    caller: 'shorthandLocal',
+    targets: ['User.save'],
   },
   {
     name: 'a tuple declaration takes the element type of the tuple it destructures',
