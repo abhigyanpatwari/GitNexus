@@ -30,6 +30,7 @@ import {
 } from '../../heritage-substitutions.js';
 import {
   makeScopeId,
+  typeBindingTakeoverAt,
   type CallResultAssignmentSite,
   type ParsedFile,
   type GroupedImportKind,
@@ -188,7 +189,14 @@ function setTakeoverCallResultBinding(
     if (!rangeHolds(declaration, callSite)) continue;
     if (index === -1 || rangeHolds(takeovers[index]!.declaration, declaration)) index = i;
   }
-  if (index === -1) return undefined;
+  if (index === -1) {
+    // No declaration holds the call. Inside a takeover's span the scope-wide
+    // fact is not what the name means there, so leave it alone rather than
+    // let the result leak to the rest of the scope; outside every span the
+    // scope-wide fact is the one to update.
+    const at = { startLine: callSite.startLine, startCol: callSite.startCol };
+    return typeBindingTakeoverAt(scope, name, at) === undefined ? undefined : false;
+  }
   const takeover = takeovers[index]!;
   if (
     binding === undefined
