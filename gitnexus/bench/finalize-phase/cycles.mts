@@ -61,8 +61,9 @@ function ring(count: number): Workload {
 
 /**
  * Each file imports missing names from its next `DENSE_FANOUT` files: the
- * largest intra-SCC edge count per file, and no edge can ever link, so every
- * draft is retried until the fixpoint stops.
+ * largest intra-SCC edge count per file, so the largest cap and the most
+ * drafts per pass. No edge can link, so the first pass makes no progress and
+ * the fixpoint stops after that one pass, whatever its cap.
  */
 function dense(count: number): Workload {
   const fanout = Math.min(DENSE_FANOUT, count - 1);

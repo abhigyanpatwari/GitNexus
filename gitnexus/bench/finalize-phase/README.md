@@ -50,7 +50,8 @@ file, 20 methods, a cross-file import chain), so sizes match that benchmark.
 The JSON reports the median of three samples per size. `--check` requires one
 PROF line per sample, an identical graph fingerprint across samples, and the
 #946 acceptance criterion: finalize under 20% of parse time on the medium
-(1,000-entity) workload.
+(1,000-entity) workload. It refuses to start if `--sizes` leaves out 1,000, so a
+skipped criterion can never read as a pass.
 
 Parse time includes starting the parse worker and loading its grammars. On a
 100-file workload that fixed cost dominates, which is why acceptance is checked
@@ -78,7 +79,7 @@ worst case is O(edges²).
 | Shape | Construction | Expected |
 | --- | --- | --- |
 | `ring` | each file imports an existing and a missing name from the next file | half linked, half unresolved |
-| `dense` | each file imports missing names from its next 8 files | every edge unresolved; the largest cap |
+| `dense` | each file imports missing names from its next 8 files | every edge unresolved; the largest cap and the most drafts per pass |
 | `reexport-ring` | a chain of re-exports around the cycle, settled through multi-hop closures | every edge linked |
 
 `--check` requires termination, one SCC holding every file, linked + unresolved
@@ -157,8 +158,12 @@ no edge can ever link; it still finishes in 440 ms. Time per edge stays flat as
 the cycle grows (growth exponents: `ring` 0.90, `dense` 0.73, `reexport-ring`
 1.02), so the work is linear in edges, not the O(edges²) the cap permits. This
 matches the code: a draft's outcome depends only on static inputs (target
-`localDefs` and the re-export closures, built once), so every draft settles in
-the first pass and the second pass only confirms that nothing changed.
+`localDefs` and the re-export closures, built once), so a later pass can never
+link what an earlier pass could not. A cycle where some edge links takes two
+passes (one that links, one that sees no progress); `dense`, where nothing
+links, stops after one. No input can make the fixpoint run long enough to reach
+its cap, so `dense` measures the largest cap and draft count, not repeated
+passes.
 
 ### Limits
 

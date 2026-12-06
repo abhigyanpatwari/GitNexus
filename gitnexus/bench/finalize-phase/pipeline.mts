@@ -133,6 +133,12 @@ if (args[0] === '--worker') {
     [...sizes, repetitions, methods].every((n) => Number.isSafeInteger(n) && n >= 1),
     'Sizes, repetitions and methods must be positive integers',
   );
+  // Fail before running anything: a --check that skipped the acceptance
+  // criterion would otherwise exit 0 and read as a pass.
+  assert.ok(
+    !check || sizes.includes(MEDIUM_SIZE),
+    `--check evaluates the #946 criterion on the ${MEDIUM_SIZE}-entity workload; include it in --sizes`,
+  );
 
   const summaries = [];
   for (const count of sizes) {
@@ -205,12 +211,6 @@ if (args[0] === '--worker') {
   );
   if (output) writeFileSync(output, `${json}\n`);
   console.log(json);
-  if (check && acceptance === null) {
-    console.error(
-      `--check: no ${MEDIUM_SIZE}-entity workload in --sizes, so the #946 ` +
-        'finalize-share criterion was not evaluated.',
-    );
-  }
   if (check && acceptance !== null && !acceptance.pass) {
     console.error(
       `Finalize is ${((acceptance.share ?? 0) * 100).toFixed(1)}% of parse time on the ` +

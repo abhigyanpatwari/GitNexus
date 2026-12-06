@@ -106,10 +106,11 @@ function* names(defs: number): Generator<{ kind: 'class' | 'function' | 'miss'; 
     const kind = call % 3 === 0 ? 'class' : call % 3 === 1 ? 'function' : 'miss';
     if (kind === 'miss') yield { kind, name: `Missing${index}` };
     else {
+      // Even indices are classes, odd indices functions. With an odd `defs`
+      // the last index is a class, so step back to the previous function.
       const even = index - (index % 2);
-      yield kind === 'class'
-        ? { kind, name: `C${even}` }
-        : { kind, name: `f${Math.min(even + 1, defs - 1)}` };
+      const odd = even + 1 < defs ? even + 1 : even - 1;
+      yield kind === 'class' ? { kind, name: `C${even}` } : { kind, name: `f${odd}` };
     }
   }
 }
