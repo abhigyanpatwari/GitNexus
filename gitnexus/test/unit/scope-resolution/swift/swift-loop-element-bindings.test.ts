@@ -41,6 +41,9 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       // The element of a nested array is an array, kept as one.
       ['[[User]]', '[User]', '[User]'],
       ['[Array<User>]', '[User]', '[User]'],
+      // A Set, ContiguousArray or ArraySlice yields its element.
+      ['Set<User>', 'User', 'User'],
+      ['Swift.ArraySlice<User>', 'User', 'User'],
     ])('binds the element of %s', (parameterType, written, interpreted) => {
       expect(loopBinding(parameterType)).toEqual([
         '@type-binding.annotation',
@@ -49,7 +52,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       ]);
     });
 
-    it.each([['[String: User]'], ['[User]?'], ['Set<User>'], ['[Set<User>]'], ['[() -> User]']])(
+    it.each([['[String: User]'], ['[User]?'], ['[Set<User>]'], ['[() -> User]']])(
       'declines %s',
       (parameterType) => {
         expect(loopBinding(parameterType)).toBeNull();

@@ -40,7 +40,7 @@ import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpe
 import type { PipelineResult } from './helpers.js';
 import { cleanupTempDirSync } from '../../helpers/test-db.js';
 import { optionalGrammarGate } from '../../helpers/optional-grammar.js';
-import type { SupportedLanguages } from 'gitnexus-shared';
+import { SupportedLanguages } from 'gitnexus-shared';
 
 interface Row {
   readonly name: string;

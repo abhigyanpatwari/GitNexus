@@ -71,9 +71,12 @@ fun partial(l: KAddress, flag: Boolean) {
 
 fun usersOf(xs: List<KUser>): List<KUser> = xs
 
-// A lambda parameter with a written type, read through an alias.
+fun withUser(f: (KUser) -> Unit) {}
+
+// A lambda parameter with a written type, read through an alias. withUser
+// gives no receiver type, so only the written type types l.
 fun lambdaTypedAlias(l: KAddress) {
-    val g = { l: KUser -> val copy = l; copy.save() }
+    withUser { l: KUser -> val copy = l; copy.save() }
     l.after()
 }
 
@@ -120,7 +123,10 @@ const ROWS: ReadonlyArray<{ name: string; targets: readonly string[] }> = [
     name: 'loopOverParam',
     targets: [`Function:${FILE}:usersOf`, address('items'), user('inside'), address('after')],
   },
-  { name: 'lambdaTypedAlias', targets: [user('save'), address('after')] },
+  {
+    name: 'lambdaTypedAlias',
+    targets: [`Function:${FILE}:withUser`, user('save'), address('after')],
+  },
   { name: 'tryLeak', targets: [address('before'), user('inside'), address('after')] },
   {
     name: 'finallyLeak',
