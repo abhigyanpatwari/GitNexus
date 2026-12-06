@@ -845,7 +845,8 @@ function writtenParameterType(node: SyntaxNode, name: string): string | undefine
   const parameter = swiftMethodConfig
     .extractParameters?.(owner)
     ?.find((candidate) => candidate.name === name);
-  return parameter?.type?.replace(/^inout\s+/, '').trim();
+  // The source spelling, not the simplified type name (`[User]`, not `User`).
+  return (parameter?.rawType ?? parameter?.type)?.replace(/^inout\s+/, '').trim();
 }
 
 /** Is this navigation_expression the callee of a call (`a.b` in `a.b()`)?

@@ -58,6 +58,9 @@ export function populateGoRangeBindings(
 
       const left = rangeClause.namedChildren.find((c) => c.type === 'expression_list');
       if (left === undefined) continue;
+      // `for _, h = range hs` assigns to a variable declared elsewhere, which
+      // keeps its own declared type; only `:=` declares a loop variable.
+      if (!rangeClause.children.some((c) => c.type === ':=')) continue;
 
       const rangeExpr = rangeClause.namedChildren.find(
         (c, idx) => c.type !== 'expression_list' && idx > rangeClause.namedChildren.indexOf(left),
