@@ -2773,6 +2773,22 @@ function failedDeclarations(root: SyntaxNode): ReturnType<typeof collectDeclarat
   }
 }
 
+/** Gather the evidence used by indexed receivers separately from the module's
+ * name facts. Missing arrayDeclarations tells the resolver that this file
+ * could contain a shadow it could not inspect. */
+function collectIndexFacts(root: SyntaxNode): Omit<SwiftCaptureSideChannel, 'kind' | 'nameFacts'> {
+  try {
+    const arrayDeclarations = swiftArrayDeclarations(root);
+    const testableModules = swiftTestableModules(root);
+    return {
+      arrayDeclarations,
+      ...(testableModules.length ? { testableModules } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 /** Record the name facts of `filePath` from its syntax tree. Gathering never
  *  throws: a failure leaves the declarations unknown or the uses absent, which
  *  keeps every edge the facts would decide. */
@@ -2793,14 +2809,11 @@ export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
   } catch {
     uses = undefined;
   }
-  const arrayDeclarations = swiftArrayDeclarations(root);
-  const testableModules = swiftTestableModules(root);
   latest = {
     filePath,
     facts: {
       kind: 'swift',
-      arrayDeclarations,
-      ...(testableModules.length ? { testableModules } : {}),
+      ...collectIndexFacts(root),
       nameFacts: {
         version: SWIFT_NAME_FACTS_VERSION,
         declares: declared.declares,
