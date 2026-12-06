@@ -1588,6 +1588,7 @@ export function resolveCompoundReceiverClass(
         scopes,
         options.resolveQualifiedCallee,
         workingText.slice(openIdx + 1, -1),
+        options.lookupPosition,
       );
       return returned === undefined ? undefined : classOfReturnType(returned, scopes, options);
     }

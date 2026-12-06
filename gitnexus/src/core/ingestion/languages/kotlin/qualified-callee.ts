@@ -23,7 +23,8 @@
  * the index is built once per resolution pass.
  */
 
-import type { Scope, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
+import type { Scope, ScopeId, SourcePosition, SymbolDefinition, TypeRef } from 'gitnexus-shared';
+import { typeBindingTakeoverAt } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { WorkspaceResolutionIndex } from '../../scope-resolution/workspace-index.js';
 import {
@@ -132,6 +133,9 @@ export function resolveKotlinQualifiedCallee(
   inScope: ScopeId,
   scopes: ScopeResolutionIndexes,
   workspaceIndex: WorkspaceResolutionIndex,
+  _allFilePaths?: ReadonlySet<string>,
+  _argumentsText?: string,
+  position?: SourcePosition,
 ): SymbolDefinition | undefined {
   if (calleeText.endsWith('()')) calleeText = calleeText.slice(0, -2);
   calleeText = calleeText.replace(/\s*\.\s*/g, '.');
@@ -158,9 +162,15 @@ export function resolveKotlinQualifiedCallee(
     if (scope.kind === 'Block') return undefined;
     // A typed loop variable declares no symbol, and its type fact owns the name
     // only inside the loop body (#4483), so the position-free claim lookup
-    // above cannot see it. The hook has no call position to place the call
-    // inside or outside that body: any such fact keeps the head a value.
-    if (scope.typeBindingTakeovers?.has(head) === true) return undefined;
+    // above cannot see it. A call inside that span reads the head as the
+    // value; one before or after it still names the package. A site that
+    // cannot place the call keeps the head a value whenever such a fact exists.
+    if (
+      position === undefined
+        ? scope.typeBindingTakeovers?.has(head) === true
+        : typeBindingTakeoverAt(scope, head, position) !== undefined
+    )
+      return undefined;
     const owner = findEnclosingClassDef(current, scopes);
     if (owner !== undefined) owners.add(owner.nodeId);
     const receiver = scope.typeBindings.get('this');

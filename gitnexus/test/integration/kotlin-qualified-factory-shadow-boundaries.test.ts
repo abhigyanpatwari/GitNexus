@@ -55,6 +55,10 @@ beforeAll(async () => {
     'star-property.kt': 'package shadowed\nimport parents.Shadow\nval kqfmod = Shadow()',
     'unrelated.kt':
       'package p.unrelated\nfun unrelated() { val kqfmod = 1 }\nfun unrelatedBound() { val x = kqfmod.make(); x.m() }\nfun unrelatedInline() { kqfmod.make().m() }',
+    // A loop variable owns its name only inside the body (#4483): a package
+    // call before or after the loop in the same scope still names the package.
+    'loop-span.kt':
+      'package p.loopspan\nimport parents.Shadow\nfun afterLoopBound(items: List<Shadow>) { for (kqfmod in items) { val y = kqfmod.make(); y.m() }; val x = kqfmod.make(); x.m() }\nfun afterLoopInline(items: List<Shadow>) { for (kqfmod in items) { kqfmod.make().m() }; kqfmod.make().m() }\nfun afterAnnotatedLoopBound(items: List<Shadow>) { for (kqfmod: Shadow in items) { val y = kqfmod.make(); y.m() }; val x = kqfmod.make(); x.m() }\nfun beforeLoopBound(items: List<Shadow>) { val x = kqfmod.make(); x.m(); for (kqfmod in items) { val y = kqfmod.make(); y.m() } }',
   };
   for (const [file, source] of Object.entries(cases)) {
     files[file] =
@@ -74,6 +78,16 @@ it.each(['unrelatedBound', 'unrelatedInline'])(
     );
     expect(calls).toHaveLength(1);
     expect(calls[0]?.rel.targetId).toBe('Method:factory.kt:Product.m#0');
+  },
+);
+it.each(['afterLoopBound', 'afterLoopInline', 'afterAnnotatedLoopBound', 'beforeLoopBound'])(
+  'uses the package factory outside the loop variable span in %s',
+  (caller) => {
+    const targets = getRelationships(result, 'CALLS')
+      .filter((edge) => edge.source === caller && edge.target === 'm')
+      .map((edge) => edge.rel.targetId)
+      .sort();
+    expect(targets).toEqual(['Method:factory.kt:Product.m#0', 'Method:parents.kt:Other.m#0']);
   },
 );
 it.each(Object.keys(cases))('never uses a package factory for a shadowed head in %s', (file) => {

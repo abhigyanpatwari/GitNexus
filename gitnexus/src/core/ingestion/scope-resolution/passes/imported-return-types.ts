@@ -390,9 +390,17 @@ export function bindQualifiedCalleeResolver(
 ): QualifiedCalleeResolver | undefined {
   if (hook === undefined) return undefined;
   let allFilePaths = filePaths;
-  return (calleeText, inScope, _lookupPosition, argumentsText) => {
+  return (calleeText, inScope, lookupPosition, argumentsText) => {
     allFilePaths ??= new Set(parsedFiles.map((parsed) => parsed.filePath));
-    return hook(calleeText, inScope, scopes, workspaceIndex, allFilePaths, argumentsText);
+    return hook(
+      calleeText,
+      inScope,
+      scopes,
+      workspaceIndex,
+      allFilePaths,
+      argumentsText,
+      lookupPosition,
+    );
   };
 }
 
@@ -408,8 +416,9 @@ export function qualifiedCalleeReturnType(
   scopes: ScopeResolutionIndexes,
   resolveCallee: QualifiedCalleeResolver | undefined,
   argumentsText?: string,
+  lookupPosition?: TypeRef['lookupPosition'],
 ): TypeRef | undefined {
-  const callee = resolveCallee?.(calleeText, inScope, undefined, argumentsText);
+  const callee = resolveCallee?.(calleeText, inScope, lookupPosition, argumentsText);
   if (callee === undefined) return undefined;
   const returned = producerTypeRef(callee.nodeId, scopes);
   return returned?.source === 'return-annotation' ? returned : undefined;
@@ -436,7 +445,14 @@ export function followChainPostFinalize(
       // only the provider can read (`com.acme.mod.make`, #3498).
       const returned =
         namespaceCallReturnType(current.rawName, lookupScope, scopes, current.lookupPosition) ??
-        qualifiedCalleeReturnType(current.rawName, lookupScope, scopes, resolveCallee);
+        qualifiedCalleeReturnType(
+          current.rawName,
+          lookupScope,
+          scopes,
+          resolveCallee,
+          undefined,
+          current.lookupPosition,
+        );
       // A qualified return type (`-> models.Order`) names a namespace of the
       // producer's module, which the consumer's receiver lookup would read
       // against its own imports. Stop at the call rather than hand it over.
@@ -514,7 +530,14 @@ export function followChainPostFinalize(
     // Last, a callee path no scope binds (`rp::make`): the provider names the
     // callable, and its return annotation continues the chain (#3498).
     if (next === undefined && claim.status === 'absent')
-      next = qualifiedCalleeReturnType(current.rawName, lookupScope, scopes, resolveCallee);
+      next = qualifiedCalleeReturnType(
+        current.rawName,
+        lookupScope,
+        scopes,
+        resolveCallee,
+        undefined,
+        current.lookupPosition,
+      );
     if (next === undefined) return current;
     if (visited.has(next.rawName)) return current;
     visited.add(next.rawName);
