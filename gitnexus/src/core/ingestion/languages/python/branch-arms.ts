@@ -646,59 +646,98 @@ function suppressesExceptions(node: SyntaxNode): boolean {
 }
 
 /**
- * The names one import binds to the `contextlib` module and to its
- * `suppress`, with the `def` or `class` whose body holds the import (none at
- * module level).
+ * One binding of a name that some import of `contextlib` binds: what it binds
+ * the name to (the module, its `suppress`, or anything else), where it
+ * starts, and the `def` or `class` whose body holds it (none at module level).
  */
-interface ContextlibImport {
+interface ContextlibBinding {
+  readonly name: string;
+  readonly binds: 'modules' | 'suppress' | 'other';
+  readonly start: number;
   readonly owner: SyntaxNode | null;
-  readonly modules: ReadonlySet<string>;
-  readonly suppress: ReadonlySet<string>;
 }
 
-interface ContextlibImports {
-  readonly imports: readonly ContextlibImport[];
+interface ContextlibBindings {
+  readonly bindings: readonly ContextlibBinding[];
   /** Every `def` and `class`, read only when the file imports from `contextlib`. */
   readonly definitions: readonly SyntaxNode[];
 }
 
-const contextlibMemo = new WeakMap<Parser.Tree, ContextlibImports>();
+const contextlibMemo = new WeakMap<Parser.Tree, ContextlibBindings>();
 
-/** Read from every import in the file, once per tree. */
-function contextlibImports(tree: Parser.Tree): ContextlibImports {
+/**
+ * Every binding of a name that an import of `contextlib` binds: the imports,
+ * and the assignments, `def`s, `class`es and other imports that rebind the
+ * name. Read once per tree.
+ */
+function contextlibBindings(tree: Parser.Tree): ContextlibBindings {
   const memo = contextlibMemo.get(tree);
   if (memo !== undefined) return memo;
-  const found: { statement: SyntaxNode; modules: Set<string>; suppress: Set<string> }[] = [];
+  const found: { node: SyntaxNode; name: string; binds: ContextlibBinding['binds'] }[] = [];
   for (const statement of tree.rootNode.descendantsOfType([
     'import_statement',
     'import_from_statement',
   ])) {
-    const modules = new Set<string>();
-    const suppress = new Set<string>();
     for (const imported of splitImportStatement(statement)) {
       const kind = imported['@import.kind']?.text;
       const source = imported['@import.source']?.text;
       const name = imported['@import.name']?.text;
       const alias = imported['@import.alias']?.text;
+      const bind = (bound: string | undefined, binds: ContextlibBinding['binds']) => {
+        if (bound !== undefined) found.push({ node: statement, name: bound, binds });
+      };
       // `import contextlib` (or `import contextlib.x`) binds `contextlib`.
-      if (kind === 'plain' && name === 'contextlib') modules.add(name);
-      if (source !== 'contextlib') continue;
-      if (kind === 'aliased' && alias !== undefined) modules.add(alias);
-      if (kind === 'wildcard' || (kind === 'from' && name === 'suppress')) suppress.add('suppress');
-      if (kind === 'from-alias' && name === 'suppress' && alias !== undefined) suppress.add(alias);
+      if (kind === 'plain') {
+        const head = name?.split('.')[0];
+        bind(head, head === 'contextlib' ? 'modules' : 'other');
+        continue;
+      }
+      if (source === 'contextlib') {
+        if (kind === 'aliased') bind(alias, 'modules');
+        else if (kind === 'wildcard') bind('suppress', 'suppress');
+        else if (kind === 'from') bind(name, name === 'suppress' ? 'suppress' : 'other');
+        else if (kind === 'from-alias') bind(alias, name === 'suppress' ? 'suppress' : 'other');
+        continue;
+      }
+      if (kind === 'aliased' || kind === 'from-alias') bind(alias, 'other');
+      else if (kind === 'from') bind(name, 'other');
     }
-    if (modules.size > 0 || suppress.size > 0) found.push({ statement, modules, suppress });
   }
-  const definitions =
-    found.length === 0
-      ? []
-      : tree.rootNode.descendantsOfType(['function_definition', 'class_definition']);
-  const imports = found.map(({ statement, modules, suppress }) => ({
-    owner: innermostDefinition(definitions, statement),
-    modules,
-    suppress,
-  }));
-  const result: ContextlibImports = { imports, definitions };
+  if (!found.some((entry) => entry.binds !== 'other')) {
+    const none: ContextlibBindings = { bindings: [], definitions: [] };
+    contextlibMemo.set(tree, none);
+    return none;
+  }
+  const names = new Set(
+    found.filter((entry) => entry.binds !== 'other').map((entry) => entry.name),
+  );
+  const definitions = tree.rootNode.descendantsOfType(['function_definition', 'class_definition']);
+  for (const definition of definitions) {
+    const name = definition.childForFieldName('name')?.text;
+    if (name !== undefined && names.has(name))
+      found.push({ node: definition, name, binds: 'other' });
+  }
+  for (const assignment of tree.rootNode.descendantsOfType('assignment')) {
+    const left = assignment.childForFieldName('left');
+    const targets =
+      left?.type === 'identifier'
+        ? [left]
+        : left?.type === 'pattern_list' || left?.type === 'tuple_pattern'
+          ? left.namedChildren.filter((target) => target.type === 'identifier')
+          : [];
+    for (const target of targets)
+      if (names.has(target.text))
+        found.push({ node: assignment, name: target.text, binds: 'other' });
+  }
+  const bindings = found
+    .filter((entry) => names.has(entry.name))
+    .map(({ node, name, binds }) => ({
+      name,
+      binds,
+      start: node.startIndex,
+      owner: innermostDefinition(definitions, node),
+    }));
+  const result: ContextlibBindings = { bindings, definitions };
   contextlibMemo.set(tree, result);
   return result;
 }
@@ -722,20 +761,34 @@ function innermostDefinition(
 }
 
 /**
- * `name` is bound, where `node` sits, by an import of `contextlib`: one at
- * module level, in an enclosing `def`, or directly in the `class` body that
- * holds `node` (a class body's names do not reach its methods).
+ * `name`, where `node` sits, holds what an import of `contextlib` bound it to
+ * (`kind`): the scope that binds the name nearest to `node` (an enclosing
+ * `def`, the `class` body directly around it, or the module; a class body's
+ * names do not reach its methods) last bound it, before `node`, through
+ * that import, not through an assignment, a `def` or another import.
  */
 function contextlibNamesAt(node: SyntaxNode, kind: 'modules' | 'suppress', name: string): boolean {
-  const { imports, definitions } = contextlibImports(node.tree);
-  const relevant = imports.filter((entry) => entry[kind].has(name));
-  if (relevant.length === 0) return false;
+  const { bindings, definitions } = contextlibBindings(node.tree);
   const innermost = innermostDefinition(definitions, node);
-  return relevant.some(({ owner }) => {
+  const visible = bindings.filter(({ name: bound, owner }) => {
+    if (bound !== name) return false;
     if (owner === null) return true;
     if (owner.startIndex > node.startIndex || owner.endIndex < node.endIndex) return false;
     return owner.type === 'function_definition' || owner.id === innermost?.id;
   });
+  if (visible.length === 0) return false;
+  // The nearest scope that binds the name owns it there.
+  const span = (owner: SyntaxNode | null) =>
+    owner === null ? Infinity : owner.endIndex - owner.startIndex;
+  const nearest = visible.reduce((best, entry) =>
+    span(entry.owner) < span(best.owner) ? entry : best,
+  );
+  const before = visible.filter(
+    (entry) => entry.owner?.id === nearest.owner?.id && entry.start < node.startIndex,
+  );
+  if (before.length === 0) return false;
+  const last = before.reduce((best, entry) => (entry.start > best.start ? entry : best));
+  return last.binds === kind;
 }
 
 /** `except* E:`; older grammars name the clause, newer ones keep the `*` token. */

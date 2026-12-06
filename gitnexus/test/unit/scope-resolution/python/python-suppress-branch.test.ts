@@ -38,6 +38,11 @@ describe('Python `contextlib.suppress` branches (#4483)', () => {
     ['def suppress(*args): pass', 'suppress(ValueError)'],
     ['import contextlib', 'other.suppress()'],
     ['from contextlib import suppress', 'other.suppress()'],
+    // A later binding of the name replaces the import.
+    ['from contextlib import suppress\nsuppress = make_manager()', 'suppress(ValueError)'],
+    ['from contextlib import suppress\ndef suppress(*args): pass', 'suppress(ValueError)'],
+    ['from contextlib import suppress\nfrom other import suppress', 'suppress(ValueError)'],
+    ['import contextlib\ncontextlib = make_module()', 'contextlib.suppress(ValueError)'],
   ])('`%s` + `with %s` is an ordinary context manager', (prelude, header) => {
     expect(untypedAfterWith(prelude, header)).toBe(false);
   });
