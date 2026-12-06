@@ -1512,9 +1512,16 @@ function synthesizeSingleForeach(
     const iterableName = iterableNode.text; // e.g. '$users'
     elementType = paramTypeMap.get(iterableName) ?? null;
   } else if (iterableNode.type === 'member_access_expression') {
-    // foreach ($this->users as $user) — property name is the field
+    // foreach ($this->users as $user) — property name is the field. Only
+    // `$this` names the enclosing class's property: another object's
+    // property of the same name is unrelated, so its element stays unknown.
     const propNameNode = iterableNode.childForFieldName('name');
-    if (propNameNode !== null) {
+    const objectNode = iterableNode.childForFieldName('object');
+    if (
+      propNameNode !== null &&
+      objectNode?.type === 'variable_name' &&
+      objectNode.text === '$this'
+    ) {
       // Property stored with $ prefix in paramTypeMap (rare for $this->prop patterns)
       // Try both with and without $ prefix
       const propKey = '$' + propNameNode.text;

@@ -607,6 +607,16 @@ function loopRefAfter(Address $l, array $users) { foreach ($users as &$l) { $l->
 function loopPairAfter(Address $l, array $users) { foreach ($users as $k => $l) { $l->before(); } $l->save(); }
 function untypedLoopAfter(Address $l, array $xs) { foreach ($xs as $l) { $l->before(); } $l->save(); }
 function loopAssignAfter(Address $l, array $xs) { foreach ($xs as $x) { $l = new HUser(); $l->save(); } $l->after(); }
+class UserTeam {
+  /** @var HUser[] */
+  public array $members = [];
+  public function own(Address $l) { foreach ($this->members as $l) { $l->save(); } }
+  public function other(Address $l, AdminTeam $elsewhere) { foreach ($elsewhere->members as $l) { $l->save(); } }
+}
+class AdminTeam {
+  /** @var HErr[] */
+  public array $members = [];
+}
 `;
 const phpM = (name: string) => `Method:${PHP_FILE}:${name}#0`;
 
@@ -1411,6 +1421,19 @@ const CASES: readonly LanguageCase[] = [
         name: 'foreach-body-assign-then-after-untyped',
         callerId: `Function:${PHP_FILE}:loopAssignAfter`,
         targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'foreach-this-property-element-type',
+        callerId: `Method:${PHP_FILE}:UserTeam.own#1`,
+        targets: [phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        // Another object's property: the enclosing class's `members` says nothing.
+        name: 'foreach-other-object-property-unknown',
+        callerId: `Method:${PHP_FILE}:UserTeam.other#2`,
+        targets: [],
         status: 'resolves',
       },
     ],
