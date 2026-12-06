@@ -474,6 +474,7 @@ export class WikiGenerator {
 
     return result;
   }
+
   // ─── HTML Viewer ─────────────────────────────────────────────────────
 
   private async ensureHTMLViewer(): Promise<void> {
