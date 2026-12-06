@@ -668,3 +668,196 @@ while True:
     assert "survivor-done" in first.stdout_tail
     assert "survivor-done" in second.stdout_tail
     assert survivor_sentinel.exists()
+
+
+def _run_with_linux_subreaper(
+    ready_file: Path,
+    child_script: str,
+    *,
+    timeout: float,
+    terminate_grace: float,
+) -> dict[str, object]:
+    """Run ``run_managed`` under a temporary subreaper holding any zombie descendant."""
+    eval_root = Path(__file__).resolve().parents[1]
+    # Execute in an isolated Python process so PR_SET_CHILD_SUBREAPER stays scoped.
+    helper = f"""
+import ctypes, json, os, sys
+from pathlib import Path
+from workflow_bench.process_control import run_managed
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+PR_SET_CHILD_SUBREAPER = 36
+if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+    raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
+
+try:
+    result = run_managed(
+        [sys.executable, "-c", {child_script!r}],
+        timeout={timeout!r},
+        terminate_grace={terminate_grace!r},
+    )
+    gc_pid = int(Path({str(ready_file)!r}).read_text())
+    stat_text = Path(f"/proc/{{gc_pid}}/stat").read_text()
+    gc_state = stat_text[stat_text.rfind(")") + 1 :].split()[0]
+    os.waitpid(gc_pid, 0)
+    print(json.dumps({{
+        "state": result.state,
+        "returncode": result.returncode,
+        "timed_out": result.timed_out,
+        "forced_kill": result.forced_kill,
+        "ok": result.ok,
+        "gc_state": gc_state,
+    }}))
+finally:
+    libc.prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
+"""
+    env = dict(os.environ, PYTHONPATH=str(eval_root))
+    proc = subprocess.run(
+        [PYTHON, "-c", helper],
+        cwd=eval_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs delayed-reaper check")
+def test_delayed_reaper_zombie_only_group_exits_without_false_forced_kill(tmp_path: Path) -> None:
+    """An already-exited descendant held waitable as a zombie must not trigger forced-kill."""
+    ready_file = tmp_path / "zombie-pid"
+    child_script = f"""
+import os, subprocess, sys
+from pathlib import Path
+gc = subprocess.Popen(
+    [sys.executable, "-c", "pass"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+Path({str(ready_file)!r}).write_text(str(gc.pid))
+os.waitid(os.P_PID, gc.pid, os.WEXITED | os.WNOWAIT)
+# Skip Popen.__del__ reaping on interpreter shutdown so the zombie stays waitable for the subreaper.
+os._exit(0)
+"""
+    payload = _run_with_linux_subreaper(ready_file, child_script, timeout=5, terminate_grace=0.1)
+    assert payload["gc_state"] == "Z"
+    assert payload["state"] == "exited"
+    assert payload["returncode"] == 0
+    assert payload["forced_kill"] is False
+    assert payload["ok"] is True
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs stopped-child check")
+def test_timeout_zombie_only_descendant_keeps_cooperative_timeout_state(tmp_path: Path) -> None:
+    """A zombie-only group remaining after SIGTERM grace must stay timeout, not forced-kill."""
+    ready_file = tmp_path / "timeout-zombie-pid"
+    child_script = f"""
+import os, signal, subprocess, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+gc = subprocess.Popen(
+    [sys.executable, "-c", "pass"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+Path({str(ready_file)!r}).write_text(str(gc.pid))
+os.waitid(os.P_PID, gc.pid, os.WEXITED | os.WNOWAIT)
+while True:
+    time.sleep(0.05)
+"""
+    payload = _run_with_linux_subreaper(ready_file, child_script, timeout=0.15, terminate_grace=0.1)
+    assert payload["gc_state"] == "Z"
+    assert payload["state"] == "timeout"
+    assert payload["timed_out"] is True
+    assert payload["forced_kill"] is False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs live-stopped-child check")
+def test_stopped_live_child_with_no_pipes_still_gets_sigkill(tmp_path: Path) -> None:
+    """A stopped live descendant with closed stdio pipes must still trigger SIGKILL."""
+    pid_file = tmp_path / "stopped-pid"
+    child_script = f"""
+import os, signal, subprocess, sys, time
+from pathlib import Path
+gc = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+os.kill(gc.pid, signal.SIGSTOP)
+stat_path = Path(f"/proc/{{gc.pid}}/stat")
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline:
+    raw = stat_path.read_text()
+    if raw[raw.rfind(")") + 1 :].split()[0] == "T":
+        break
+    time.sleep(0.01)
+Path({str(pid_file)!r}).write_text(str(gc.pid))
+"""
+    result = run_managed([PYTHON, "-c", child_script], timeout=5, terminate_grace=0.1)
+    assert result.state == "forced-kill"
+    assert result.forced_kill is True
+    assert not result.ok
+    gc_pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            os.kill(gc_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.01)
+    else:
+        os.kill(gc_pid, signal.SIGKILL)
+        pytest.fail(f"stopped grandchild {gc_pid} survived SIGKILL containment")
+
+
+def test_parse_proc_stat_handles_parens_and_spaces_in_comm() -> None:
+    assert process_control._parse_proc_stat("42 (my ) proc) Z 1 42 42 0") == ("Z", 42)
+    assert process_control._parse_proc_stat("42 (worker) T 1 99 42 0") == ("T", 99)
+    assert process_control._parse_proc_stat("42 no-paren Z 1 42") is None
+    assert process_control._parse_proc_stat("42 (short) Z 1") is None
+
+
+def test_group_liveness_falls_back_conservatively_when_uncertain(tmp_path: Path, monkeypatch) -> None:
+    # 1. All zombie members + zombie task -> False (safe, no SIGKILL)
+    z_dir = tmp_path / "101"
+    (z_dir / "task" / "101").mkdir(parents=True)
+    (z_dir / "stat").write_text("101 (z) Z 1 101 101 0\n")
+    (z_dir / "task" / "101" / "stat").write_text("101 (z) Z 1 101 101 0\n")
+    assert process_control._classify_proc_group_liveness(101, proc_root=tmp_path) is False
+
+    # 2. Zombie leader with a still-live thread -> True (requires SIGKILL)
+    (z_dir / "task" / "102").mkdir(parents=True)
+    (z_dir / "task" / "102" / "stat").write_text("102 (worker) S 1 101 101 0\n")
+    assert process_control._classify_proc_group_liveness(101, proc_root=tmp_path) is True
+
+    # 3. Missing /proc or empty matching group -> None (uncertain) -> conservative True
+    assert process_control._classify_proc_group_liveness(101, proc_root=tmp_path / "missing") is None
+    assert process_control._classify_proc_group_liveness(999, proc_root=tmp_path) is None
+
+    # 4. Unreadable or malformed /proc entry -> None -> _group_has_live_members returns True
+    monkeypatch.setattr(process_control, "_probe_group", lambda _pgid: "exists")
+    monkeypatch.setattr(process_control.sys, "platform", "linux")
+    monkeypatch.setattr(process_control, "_classify_proc_group_liveness", lambda _pgid: None)
+    assert process_control._group_has_live_members(101) is True
+
+    # 5. Non-Linux POSIX platform keeps conservative True
+    monkeypatch.setattr(process_control.sys, "platform", "darwin")
+    assert process_control._group_has_live_members(101) is True
+
+    # 6. killpg(..., 0) PermissionError stays conservative even on Linux
+    monkeypatch.setattr(process_control.sys, "platform", "linux")
+    monkeypatch.setattr(process_control, "_probe_group", lambda _pgid: "uncertain")
+    assert process_control._group_has_live_members(101) is True
+
+    # 7. Group vanished during inconclusive scan -> False
+    probes = iter(["exists", "gone"])
+    monkeypatch.setattr(process_control, "_probe_group", lambda _pgid: next(probes))
+    monkeypatch.setattr(process_control, "_classify_proc_group_liveness", lambda _pgid: None)
+    assert process_control._group_has_live_members(101) is False
