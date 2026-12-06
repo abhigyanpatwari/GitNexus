@@ -94,6 +94,9 @@ func ifChainLocal() { if let user = findNested(0), let alias = user { alias.insi
 func guardChainLocal() { guard let user = findNested(0), let alias = user else { return }; alias.after() }
 func sameNameOptional(_ user: User?) { if let user = user { user.inside() } }
 func sameNameLoop(_ users: [User]) { for users in users { users.save() } }
+func ifUntypedChain(_ a: Address?, _ repo: Repo) {
+  if let a = repo.makeIterator().next(), let alias = a { alias.save() }
+}
 func optionalArray(_ users: [User]?) { if let list = users { list.save() } }
 func loopOverOwnName(_ l: Address) { for l: User in l.items() { l.inside() } }
 func nestedShadow(_ l: Address) {
@@ -210,6 +213,13 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
     name: 'a same-name loop variable reads the array parameter it iterates',
     caller: 'sameNameLoop',
     targets: ['User.save'],
+  },
+  {
+    // The first clause rebinds `a` to an untyped value; the alias must not
+    // fall through to the `Address?` parameter.
+    name: 'an if-let alias of an untyped earlier clause is not typed as the parameter',
+    caller: 'ifUntypedChain',
+    targets: ['Repo.makeIterator'],
   },
   {
     name: 'a guard-let does not own the name in its else branch',
