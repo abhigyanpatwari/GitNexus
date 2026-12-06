@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -70,9 +71,6 @@ def test_unusable_measurement_preserves_model_usage_and_stops_the_sweep(monkeypa
 
 
 def test_probe_servers_classifies_sandbox_error_causes(monkeypatch, tmp_path):
-    import json
-    import urllib.request
-
     source = evaluator.Source(tmp_path, tmp_path, [])
     client = evaluator.ModelClient(Path("claude"), "claude-sonnet-4-6", "high", "fixture")
 
