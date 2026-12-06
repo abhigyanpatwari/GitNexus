@@ -75,6 +75,7 @@ func (o Other) Paint() {}
 
 func shadowedRow(rows [][]Cell, ch chan []Other) {
 	for _, row := range rows {
+		_ = row
 		row := <-ch
 		for _, cell := range row {
 			cell.Paint()
@@ -127,6 +128,42 @@ func plainRange(a GAddress, xs []GUser) {
 		u.Save()
 	}
 	a.Save()
+}
+
+func useBefore() {
+	for _, u := range laterUsers {
+		u.Save()
+	}
+}
+
+var laterUsers []GUser
+
+type Holder struct {
+	items []GUser
+	rows  [][]GUser
+}
+
+func (a GAddress) Holder() Holder { return Holder{} }
+
+func selectorRange(h Holder, l GAddress) {
+	for _, l := range h.items {
+		l.Save()
+	}
+	l.After()
+}
+
+func nestedSelector(h Holder, row []GAddress) {
+	for _, row := range h.rows {
+		for _, cell := range row {
+			cell.Save()
+		}
+	}
+}
+
+func rangeOverParam(l GAddress) {
+	for _, l := range l.Holder().items {
+		l.Save()
+	}
 }
 `;
 
@@ -198,5 +235,24 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     expect(methodTargets('plainRange')).toEqual(
       [method('GAddress.Save'), method('GUser.Save')].sort(),
     );
+  });
+
+  it('a package variable declared after the function still types its range', () => {
+    expect(methodTargets('useBefore')).toEqual([method('GUser.Save')]);
+  });
+
+  it('a range variable of unknown element type still hides the parameter in the loop', () => {
+    const selector = methodTargets('selectorRange');
+    expect(selector).toContain(method('GAddress.After'));
+    expect(selector).not.toContain(method('GAddress.Save'));
+    expect(selector).not.toContain(method('GUser.After'));
+    // The outer loop's `row` hides the parameter from the inner range.
+    expect(methodTargets('nestedSelector')).not.toContain(method('GAddress.Save'));
+  });
+
+  it('the range expression still reads the parameter its loop variable hides', () => {
+    const targets = methodTargets('rangeOverParam');
+    expect(targets).toContain(method('GAddress.Holder'));
+    expect(targets).not.toContain(method('GAddress.Save'));
   });
 });

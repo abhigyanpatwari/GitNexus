@@ -76,7 +76,12 @@ export function populateGoRangeBindings(
         valueVar = idents[0].text; // for v := range ...
       }
 
-      if (valueVar === null || valueVar === '_') continue;
+      const bodyNode = rangeNode.childForFieldName('body');
+      const bodyScope = bodyNode === null ? undefined : scopeByRange.get(nodeRangeKey(bodyNode));
+      if (valueVar === null || valueVar === '_') {
+        hideUntypedRangeVariables(bodyScope, idents, undefined);
+        continue;
+      }
 
       // Resolve range expression type
       let elementType: string | null = null;
@@ -128,16 +133,42 @@ export function populateGoRangeBindings(
           source: 'annotation',
         });
       }
+      hideUntypedRangeVariables(bodyScope, idents, elementType === null ? undefined : valueVar);
     }
   }
 }
 
 /**
+ * A range variable with no type fact (the key, or a value whose element type
+ * is unknown, as in `for _, l := range h.items`) still hides every outer
+ * declaration of its name inside the loop (#4483). List it on the loop body
+ * as a name bound there without a type, so a lookup in the body stops at it
+ * instead of reading a parameter or outer variable of that name. The range
+ * expression sits outside the body and still reads the outer one.
+ */
+function hideUntypedRangeVariables(
+  bodyScope: Scope | undefined,
+  idents: readonly { readonly text: string }[],
+  typedName: string | undefined,
+): void {
+  if (bodyScope === undefined) return;
+  for (const { text } of idents) {
+    if (text === '_' || text === typedName || bodyScope.lexicalNames?.has(text) === true) continue;
+    (bodyScope as { lexicalNames?: ReadonlySet<string> }).lexicalNames = new Set([
+      ...(bodyScope.lexicalNames ?? []),
+      text,
+    ]);
+  }
+}
+
+/**
  * The type fact of the declaration of `name` visible at `at`, walking outward
- * from scope `id`. A scope that declares `name` before `at` without a type
- * fact (`row := <-ch`) still shadows every outer declaration, so the walk
- * stops there; one that declares it only after `at` is skipped, since that
- * declaration is not in effect yet.
+ * from scope `id`. In a function or block, a declaration is in effect from
+ * where it is written: one made before `at` without a type fact
+ * (`row := <-ch`, or an untyped range variable listed on a loop body) still
+ * shadows every outer declaration, so the walk stops there, and one made only
+ * after `at` is skipped. A package-level declaration is in effect throughout
+ * the package, so at module scope its position does not matter.
  */
 function enclosingTypeBinding(
   id: Scope['parent'],
@@ -154,10 +185,14 @@ function enclosingTypeBinding(
         (ref.declarationRange.startLine === at.startLine &&
           ref.declarationRange.startCol < at.startCol),
     );
-    if (locals.length === 0 || declaredBefore) {
+    const declared =
+      declaredBefore ||
+      (scope.kind === 'Module' && locals.length > 0) ||
+      scope.lexicalNames?.has(name) === true;
+    if (locals.length === 0 || declared) {
       const binding = scope.typeBindings.get(name);
       if (binding !== undefined) return binding;
-      if (declaredBefore) return undefined;
+      if (declared) return undefined;
     }
     scope = scope.parent === null ? undefined : scopeMap.get(scope.parent);
   }
