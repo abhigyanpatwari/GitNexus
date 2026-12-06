@@ -216,7 +216,15 @@ const VARIABLE_DECLARATION_TYPES: ReadonlySet<string> = new Set([
   'declaration',
   'field_declaration',
 ]);
-const CLASS_TYPES = ['class_specifier', 'struct_specifier'] as const;
+const CLASS_TYPES: ReadonlySet<string> = new Set(['class_specifier', 'struct_specifier']);
+/** Scopes whose classes are local: they have no out-of-line members. */
+const LOCAL_SCOPE_TYPES: ReadonlySet<string> = new Set([
+  'compound_statement',
+  'function_definition',
+  'lambda_expression',
+]);
+/** Node types of a plain (untemplated) namespace or class name in a qualifier. */
+const SCOPE_NAME_TYPES: ReadonlySet<string> = new Set(['namespace_identifier', 'type_identifier']);
 /**
  * Statements whose header can declare a variable for the statement alone: an
  * if or switch init-statement or condition declaration, a while condition
@@ -376,44 +384,275 @@ function parameterType(fn: TsNode, name: string): string | undefined {
  * For a member function defined outside its class (`void Repo::run() {}`),
  * the type of data member `name` of that class when the class is defined in
  * the same file.
+ *
+ * The class is the one the definition's qualifier names from the namespace
+ * the definition is in, innermost first, as name lookup goes: `Repo::run`
+ * inside namespace `B` is `B::Repo` when that is defined, else a `Repo` of an
+ * enclosing namespace; a leading `::` starts at the global namespace. A class
+ * with the same bare name anywhere else is never used. Inline and unnamed
+ * namespaces may be left out of the qualifier. When more than one class
+ * matches at the nearest level (an ambiguous name, or one class defined in
+ * both arms of an `#if`), a member any of them declares gets no type rather
+ * than one of theirs.
  */
 function outOfLineMemberType(fn: TsNode, name: string): string | undefined {
-  const className = outOfLineClassName(fn);
-  if (className === undefined) return undefined;
+  const qualifier = outOfLineQualifier(fn);
+  if (qualifier === undefined) return undefined;
+  const enclosing = qualifier.global ? [] : scopePath(fn);
+  if (enclosing === undefined) return undefined;
   let root = fn;
   while (root.parent !== null) root = root.parent;
-  for (const classType of CLASS_TYPES) {
-    for (const classNode of root.descendantsOfType(classType)) {
-      const body = classNode.childForFieldName('body');
-      if (body === null || classNode.childForFieldName('name')?.text !== className) continue;
-      const found = variableTypeIn(body, name);
-      if (found !== undefined) return found;
-    }
+  const classes = classesNamed(root, qualifier.scopes[qualifier.scopes.length - 1]);
+  for (let depth = enclosing.length; depth >= 0; depth--) {
+    const target = [...enclosing.slice(0, depth).map((s) => s.name), ...qualifier.scopes];
+    const matches = classes.filter((candidate) => pathMatches(candidate.path, target, 0, 0));
+    if (matches.length === 0) continue;
+    const types = matches.map((candidate) => variableTypeIn(candidate.body, name));
+    if (types.length === 1) return types[0];
+    return types.some((type) => type !== undefined) ? '' : undefined;
   }
   return undefined;
 }
 
 /**
- * `Repo` for a definition declared as `Repo::run`, `ns::Repo::run` or
- * `Repo<T>::run` (the innermost qualifier, without template arguments).
+ * One namespace or class of a scope path. An inline or unnamed namespace is
+ * `transparent`: a qualifier may leave it out. An unnamed one has name `''`.
  */
-function outOfLineClassName(fn: TsNode): string | undefined {
+interface ScopeSegment {
+  readonly name: string;
+  readonly transparent: boolean;
+}
+
+interface ClassCandidate {
+  /** The class's full scope path, ending with its own name. */
+  readonly path: readonly ScopeSegment[];
+  readonly body: TsNode;
+}
+
+/**
+ * A possibly qualified name split into its scope names, outermost first, and
+ * its final name node. `global` is set by a leading `::`.
+ */
+interface QualifiedName {
+  readonly global: boolean;
+  readonly scopes: readonly string[];
+  readonly last: TsNode;
+}
+
+/**
+ * The qualifier of a definition declared as `Repo::run`, `ns::Repo::run`,
+ * `::ns::Repo::run`, `Outer::Inner::run` or `Box<T>::run`.
+ */
+function outOfLineQualifier(fn: TsNode): QualifiedName | undefined {
   if (fn.type !== 'function_definition') return undefined;
   let decl = fn.childForFieldName('declarator');
   while (decl !== null && decl.type !== 'function_declarator') decl = innerDeclarator(decl);
-  let qualified = decl?.childForFieldName('declarator') ?? null;
-  let className: string | undefined;
-  while (qualified !== null && qualified.type === 'qualified_identifier') {
-    const scope = qualified.childForFieldName('scope');
-    if (scope !== null) {
-      className =
-        scope.type === 'template_type'
-          ? (scope.childForFieldName('name')?.text ?? className)
-          : scope.text;
+  const declared = decl?.childForFieldName('declarator') ?? null;
+  if (declared === null) return undefined;
+  const qualified = splitQualifiedName(declared, templateParameterLists(fn));
+  return qualified !== undefined && qualified.scopes.length > 0 ? qualified : undefined;
+}
+
+/** The classes defined in the file whose own name is `name`, with their scope paths. */
+function classesNamed(root: TsNode, name: string): ClassCandidate[] {
+  const found: ClassCandidate[] = [];
+  for (const classType of CLASS_TYPES) {
+    for (const classNode of root.descendantsOfType(classType)) {
+      const body = classNode.childForFieldName('body');
+      if (body === null) continue;
+      const own = classNamePath(classNode);
+      if (own === undefined || own[own.length - 1].name !== name) continue;
+      const outer = scopePath(classNode);
+      if (outer !== undefined) found.push({ path: [...outer, ...own], body });
     }
-    qualified = qualified.childForFieldName('name');
   }
-  return className;
+  return found;
+}
+
+/**
+ * The namespaces and classes enclosing `node`, outermost first; undefined
+ * inside a function body, where a class is local.
+ */
+function scopePath(node: TsNode): ScopeSegment[] | undefined {
+  const path: ScopeSegment[] = [];
+  for (let scope = node.parent; scope !== null; scope = scope.parent) {
+    if (LOCAL_SCOPE_TYPES.has(scope.type)) return undefined;
+    let segments: readonly ScopeSegment[] | undefined = [];
+    if (scope.type === 'namespace_definition') segments = namespaceSegments(scope);
+    else if (CLASS_TYPES.has(scope.type)) segments = classNamePath(scope);
+    if (segments === undefined) return undefined;
+    path.unshift(...segments);
+  }
+  return path;
+}
+
+/**
+ * The segments a class's name adds to its scope path: `Repo`, or `Outer` and
+ * `Inner` for `class Outer::Inner {}`. Undefined for an unnamed class.
+ */
+function classNamePath(classNode: TsNode): ScopeSegment[] | undefined {
+  const nameNode = classNode.childForFieldName('name');
+  if (nameNode === null) return undefined;
+  const params = templateParameterLists(classNode);
+  const qualified = splitQualifiedName(nameNode, params);
+  if (qualified === undefined || qualified.global) return undefined;
+  const own = scopeSegmentName(qualified.last, params);
+  if (own === undefined) return undefined;
+  return [...qualified.scopes, own].map((segment) => ({ name: segment, transparent: false }));
+}
+
+/**
+ * The segments a namespace definition adds: one per name of `a::b` (C++17),
+ * one unnamed segment for `namespace {}`. Inline and unnamed ones are
+ * transparent.
+ */
+function namespaceSegments(namespace: TsNode): ScopeSegment[] {
+  const nameNode = namespace.childForFieldName('name');
+  if (nameNode === null) return [{ name: '', transparent: true }];
+  if (nameNode.type !== 'nested_namespace_specifier') {
+    return [{ name: nameNode.text, transparent: hasChildOfType(namespace, 'inline') }];
+  }
+  return nestedNamespaceSegments(nameNode);
+}
+
+/** `a::inline b::c` → `a`, inline `b`, `c` (the specifier nests to the right). */
+function nestedNamespaceSegments(specifier: TsNode): ScopeSegment[] {
+  const segments: ScopeSegment[] = [];
+  let inline = false;
+  for (let i = 0; i < specifier.childCount; i++) {
+    const child = specifier.child(i);
+    if (child === null) continue;
+    if (child.type === 'inline') inline = true;
+    else if (child.type === 'namespace_identifier') {
+      segments.push({ name: child.text, transparent: inline });
+      inline = false;
+    } else if (child.type === 'nested_namespace_specifier') {
+      segments.push(...nestedNamespaceSegments(child));
+    }
+  }
+  return segments;
+}
+
+function hasChildOfType(node: TsNode, type: string): boolean {
+  for (let i = 0; i < node.childCount; i++) {
+    if (node.child(i)?.type === type) return true;
+  }
+  return false;
+}
+
+/** Whether `target` spells `path`, which may leave out transparent segments. */
+function pathMatches(
+  path: readonly ScopeSegment[],
+  target: readonly string[],
+  p: number,
+  t: number,
+): boolean {
+  if (p === path.length) return t === target.length;
+  if (t < target.length && path[p].name === target[t] && pathMatches(path, target, p + 1, t + 1)) {
+    return true;
+  }
+  return path[p].transparent && pathMatches(path, target, p + 1, t);
+}
+
+/**
+ * Split `a::b::c` (or `::a::b::c`) into its scope names and its final name.
+ * Undefined when a scope is not a plain or templated name (`decltype(x)::`).
+ */
+function splitQualifiedName(
+  node: TsNode,
+  templateParams: readonly (readonly string[])[],
+): QualifiedName | undefined {
+  let global = false;
+  const scopes: string[] = [];
+  let current = node;
+  while (current.type === 'qualified_identifier') {
+    const scope = current.childForFieldName('scope');
+    if (scope === null) {
+      global = true;
+    } else {
+      const segment = scopeSegmentName(scope, templateParams);
+      if (segment === undefined) return undefined;
+      scopes.push(segment);
+    }
+    const rest = current.childForFieldName('name');
+    if (rest === null) return undefined;
+    current = rest;
+  }
+  return { global, scopes, last: current };
+}
+
+/**
+ * The scope-path name of a namespace or class name. `Box<T>` whose arguments
+ * are the parameters of an enclosing template, in order, names the primary
+ * template, `Box`. Other arguments (`Box<int>`, `Box<T*>`) name a
+ * specialization, which has its own members: it is spelled as written, so it
+ * only matches the specialization's own definition (`class Box<int> {}`).
+ */
+function scopeSegmentName(
+  node: TsNode,
+  templateParams: readonly (readonly string[])[],
+): string | undefined {
+  if (SCOPE_NAME_TYPES.has(node.type)) return node.text;
+  if (node.type !== 'template_type') return undefined;
+  const base = node.childForFieldName('name');
+  const args = node.childForFieldName('arguments');
+  if (base === null || args === null) return undefined;
+  const spelled = namedChildren(args).map((arg) => compactText(arg));
+  const primary = templateParams.some(
+    (params) =>
+      params.length > 0 &&
+      params.length === spelled.length &&
+      params.every((param, i) => param === spelled[i]),
+  );
+  return primary ? base.text : compactText(node);
+}
+
+/**
+ * The parameter spellings of each template header directly around `node`
+ * (`template <typename T, int... Ns>` → `T`, `Ns...`), innermost first.
+ */
+function templateParameterLists(node: TsNode): string[][] {
+  const lists: string[][] = [];
+  for (let header = node.parent; header?.type === 'template_declaration'; header = header.parent) {
+    const params = header.childForFieldName('parameters');
+    if (params === null) continue;
+    const spellings = namedChildren(params).map(templateParameterSpelling);
+    if (spellings.every((spelling) => spelling !== undefined)) lists.push(spellings as string[]);
+  }
+  return lists;
+}
+
+/** How a template parameter is written as an argument: `T`, `N`, `Ts...`. */
+function templateParameterSpelling(param: TsNode): string | undefined {
+  let leaf =
+    param.childForFieldName('name') ??
+    param.childForFieldName('declarator') ??
+    lastNamedChild(param);
+  if (leaf?.type === 'variadic_declarator') leaf = lastNamedChild(leaf);
+  // A template template parameter names itself in a nested type parameter.
+  if (leaf?.type === 'type_parameter_declaration') return templateParameterSpelling(leaf);
+  if (leaf?.type === 'variadic_type_parameter_declaration') return templateParameterSpelling(leaf);
+  if (leaf?.type !== 'identifier' && leaf?.type !== 'type_identifier') return undefined;
+  return param.type.startsWith('variadic_') ? `${leaf.text}...` : leaf.text;
+}
+
+/** Named children other than comments. */
+function namedChildren(node: TsNode): TsNode[] {
+  const children: TsNode[] = [];
+  for (let i = 0; i < node.childCount; i++) {
+    const child = node.child(i);
+    if (child !== null && child.isNamed && child.type !== 'comment') children.push(child);
+  }
+  return children;
+}
+
+function lastNamedChild(node: TsNode): TsNode | null {
+  const children = namedChildren(node);
+  return children.length > 0 ? children[children.length - 1] : null;
+}
+
+function compactText(node: TsNode): string {
+  return node.text.replace(/\s+/g, '');
 }
 
 /**

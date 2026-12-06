@@ -19,6 +19,9 @@
  *   `ns::Repo::run` or `Box<T>::run`), or a namespace-scope variable. A nearer declaration whose
  *   type is not written out (`auto`, an enclosing loop variable) gives no
  *   binding; an outer same-named declaration is never used in its place;
+ * - the class of an out-of-line definition is the one its qualifier names
+ *   from the definition's namespace, never a same-named class in another
+ *   namespace or class, and a specialization keeps its own members;
  * - a declaration in an if, switch, while, for or range-for header (an
  *   init-statement or a condition declaration) is the nearest one inside that
  *   statement and is not in effect after it;
@@ -363,6 +366,177 @@ template <typename T>
 void Box<T>::templated() {
     for (auto& o : orders) { o.save(); }
 }
+
+template <>
+class Box<int> {
+public:
+    std::vector<User> orders;
+    void specialized();
+};
+
+void Box<int>::specialized() {
+    for (auto& o : orders) { o.append(); }
+}
+
+template <typename T>
+class Box<T*> {
+public:
+    std::vector<Address> orders;
+    void partial();
+};
+
+template <typename T>
+void Box<T*>::partial() {
+    for (auto& o : orders) { o.save(); }
+}
+`;
+
+// (m) The class of an out-of-line definition is the one its qualifier names
+// from the definition's own namespace, not any class with that bare name: a
+// same-named class in another namespace, in the global namespace or nested in
+// no class is placed first each time and has a different member type. A
+// specialization of Box above has its own members, apart from the primary
+// template's.
+const SCOPED = `#include "models.h"
+#include <vector>
+
+namespace A {
+class Repo {
+public:
+    std::vector<Order> items;
+    void sibling();
+};
+}
+
+namespace B {
+class Repo {
+public:
+    std::vector<User> items;
+    void sibling();
+    void inside();
+};
+}
+
+void B::Repo::sibling() {
+    for (auto& x : items) { x.save(); }
+}
+
+namespace B {
+void Repo::inside() {
+    for (auto& x : items) { x.append(); }
+}
+}
+
+class Desk {
+public:
+    std::vector<Order> items;
+    void within();
+};
+
+namespace B {
+class Desk {
+public:
+    std::vector<User> items;
+    void within();
+};
+
+void Desk::within() {
+    for (auto& d : items) { d.save(); }
+}
+}
+
+namespace outer {
+namespace other {
+class Crate {
+public:
+    std::vector<User> items;
+    void nested();
+    void reopened();
+};
+}
+}
+
+namespace outer::inner {
+class Crate {
+public:
+    std::vector<Address> items;
+    void nested();
+    void reopened();
+};
+}
+
+void outer::inner::Crate::nested() {
+    for (auto& c : items) { c.before(); }
+}
+
+namespace outer {
+namespace inner {
+void Crate::reopened() {
+    for (auto& c : items) { c.after(); }
+}
+}
+}
+
+namespace other {
+class Bin {
+public:
+    std::vector<Address> items;
+    void viaInline();
+};
+}
+
+namespace lib {
+inline namespace v1 {
+class Bin {
+public:
+    std::vector<User> items;
+    void viaInline();
+};
+}
+}
+
+void lib::Bin::viaInline() {
+    for (auto& b : items) { b.before(); }
+}
+
+namespace elsewhere {
+class Tray {
+public:
+    std::vector<Address> items;
+    void anonymous();
+};
+}
+
+namespace {
+class Tray {
+public:
+    std::vector<User> items;
+    void anonymous();
+};
+}
+
+void Tray::anonymous() {
+    for (auto& t : items) { t.after(); }
+}
+
+class Drawer {
+public:
+    std::vector<User> items;
+    void drawerLoop();
+};
+
+class Cabinet {
+public:
+    class Drawer {
+    public:
+        std::vector<Address> items;
+        void drawerLoop();
+    };
+};
+
+void Cabinet::Drawer::drawerLoop() {
+    for (auto& d : items) { d.append(); }
+}
 `;
 
 interface Row {
@@ -429,6 +603,17 @@ const ROWS: readonly Row[] = [
   { source: 'nsQualified', member: 'save', targets: [m('User', 'save')] },
   { source: 'globalQualified', member: 'append', targets: [m('User', 'append')] },
   { source: 'templated', member: 'save', targets: [m('Order', 'save')] },
+  { source: 'specialized', member: 'append', targets: [m('User', 'append')] },
+  { source: 'partial', member: 'save', targets: [m('Address', 'save')] },
+  // (m)
+  { source: 'sibling', member: 'save', targets: [m('User', 'save')] },
+  { source: 'inside', member: 'append', targets: [m('User', 'append')] },
+  { source: 'within', member: 'save', targets: [m('User', 'save')] },
+  { source: 'nested', member: 'before', targets: [m('Address', 'before')] },
+  { source: 'reopened', member: 'after', targets: [m('Address', 'after')] },
+  { source: 'viaInline', member: 'before', targets: [m('User', 'before')] },
+  { source: 'anonymous', member: 'after', targets: [m('User', 'after')] },
+  { source: 'drawerLoop', member: 'append', targets: [m('Address', 'append')] },
 ];
 
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.CPlusPlus))(
@@ -447,6 +632,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CPlusPlus))(
       'nearest.cpp': NEAREST,
       'headers.cpp': HEADERS,
       'qualified.cpp': QUALIFIED,
+      'scoped.cpp': SCOPED,
     });
 
     it.each(ROWS)('$member called from $source reaches $targets', ({ source, member, targets }) => {
