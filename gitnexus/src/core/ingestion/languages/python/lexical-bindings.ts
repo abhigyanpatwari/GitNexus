@@ -64,6 +64,8 @@ export function applyPythonLexicalBindings(
   const environmentsByRange = new Map<string, Environment>();
   const byNode = new Map<number, Environment>();
   const byRange = new Map<string, SyntaxNode>();
+  // The outermost visited node starting at each position (the walk is pre-order).
+  const byStart = new Map<string, SyntaxNode>();
   const events: Event[] = [];
   const annotationOnly = (node: SyntaxNode): boolean =>
     node.type === 'assignment' &&
@@ -81,6 +83,8 @@ export function applyPythonLexicalBindings(
   const mark = (node: SyntaxNode, env: Environment): void => {
     byNode.set(node.id, env);
     byRange.set(key(range(node)), node);
+    const start = `${node.startPosition.row + 1}:${node.startPosition.column}`;
+    if (!byStart.has(start)) byStart.set(start, node);
   };
   // A walrus inside a comprehension binds in the enclosing environment.
   const outsideComprehension = (env: Environment): Environment => {
@@ -509,7 +513,11 @@ export function applyPythonLexicalBindings(
       const inferred = match['@type-binding.constructor'] ?? match['@type-binding.alias'];
       const typeName = match['@type-binding.name']?.text;
       if (inferred && typeName !== undefined && globalWrites.has(typeName)) {
-        const site = byRange.get(key(inferred.range));
+        // A for-loop target's anchor is the loop header (`for x in xs`), not
+        // a whole node: fall back to the loop that starts there (#4483).
+        const site =
+          byRange.get(key(inferred.range)) ??
+          byStart.get(`${inferred.range.startLine}:${inferred.range.startCol}`);
         if (site && ownerFor(outsideComprehension(environmentAt(site)), typeName) === module)
           return false;
       }
@@ -556,7 +564,12 @@ export function applyPythonLexicalBindings(
         undefined,
       );
       if (!anchor) return referenceMatch;
-      const node = byRange.get(key(anchor.range));
+      // A for-loop target's header anchor is not a whole node (#4483).
+      const node =
+        byRange.get(key(anchor.range)) ??
+        (anchor === match['@type-binding.alias']
+          ? byStart.get(`${anchor.range.startLine}:${anchor.range.startCol}`)
+          : undefined);
       if (!node) return referenceMatch;
       const env = environmentAt(node);
       const extra: Record<string, Capture> = {};

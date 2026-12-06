@@ -77,7 +77,9 @@ func loopOverLocal(_ users: [User]) { let u = Address(); for u in users { u.insi
 class Repo: Sequence {
   func inside() {}
   func makeIterator() -> IndexingIterator<[User]> { return [User]().makeIterator() }
+  func next() -> Repo? { return nil }
 }
+enum Pick { case user(Int) }
 func customSequence(_ repo: Repo) { for u in repo { u.inside() } }
 func ifLetCondition(_ l: Address) { if let l = findUserFor(l.before()) { l.inside() } }
 func loopThenIfLet(_ users: [User], _ maybe: Address?) {
@@ -99,6 +101,19 @@ func ifUntypedChain(_ a: Address?, _ repo: Repo) {
 }
 func selfUnwrapChain(_ a: User?) { if let a = a, let u = a { u.inside() } }
 func guardSelfUnwrapChain(_ a: User?) { guard let a = a, let u = a else { return }; u.after() }
+func localShadowsCollection(_ xs: [User], _ repo: Repo) { let xs: Repo = repo; for u in xs { u.inside() } }
+func ifLetShadowsCollection(_ xs: [User], _ repo: Repo?) { if let xs = repo { for u in xs { u.inside() } } }
+func guardShadowsOptional(_ maybe: Address?, _ other: User??) { guard let maybe = other else { return }; if let u = maybe { u.save() } }
+func ifElseBranch(_ xs: [User], _ r: Repo?) { if let xs = r { xs.inside() } else { for u in xs { u.save() } } }
+func guardElseBranch(_ xs: [User], _ r: Repo?) { guard let xs = r else { for u in xs { u.save() }; return }; xs.inside() }
+func ifElseAlias(_ maybe: Address?, _ r: User?) { if let maybe = r { maybe.inside() } else { if let a = maybe { a.save() } } }
+func guardElseAlias(_ maybe: Address?, _ r: User?) { guard let maybe = r else { if let a = maybe { a.save() }; return }; maybe.after() }
+func forCaseEnumName(_ user: [User], _ picks: [Pick]) { for case .user(let n) in picks { for u in user { u.save() }; _ = n } }
+func whileLetShadow(_ xs: [User], _ r: Repo) { while let xs = r.next() { for u in xs { u.inside() } } }
+func switchCaseShadow(_ xs: [User], _ v: Any) { switch v { case let xs as Repo: for u in xs { u.inside() }; default: break } }
+func switchCaseAlias(_ maybe: Address?, _ v: Any) { switch v { case let maybe as User?: if let a = maybe { a.inside() }; default: break } }
+func captureThenIfLet(_ xs: [User], _ admins: [Admin], _ r: Repo?) { let g = { [xs = admins] in if let xs = r { for u in xs { u.inside() } } }; g() }
+func nestedFunction(_ xs: [User]) { func nestedInner() { for u in xs { u.save() } }; nestedInner() }
 func optionalArray(_ users: [User]?) { if let list = users { list.save() } }
 func loopOverOwnName(_ l: Address) { for l: User in l.items() { l.inside() } }
 func nestedShadow(_ l: Address) {
@@ -234,6 +249,75 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
     targets: ['User.after'],
   },
   {
+    // `xs` is the local `Repo`, not the `[User]` parameter: `u` stays untyped.
+    name: 'a loop over a local that shadows an array parameter is not typed from it',
+    caller: 'localShadowsCollection',
+    targets: [],
+  },
+  {
+    name: 'a loop over an if-let binding that shadows an array parameter is not typed from it',
+    caller: 'ifLetShadowsCollection',
+    targets: [],
+  },
+  {
+    // `maybe` is the guard's binding now, so the alias must not read the
+    // `Address?` parameter; it declines rather than guess.
+    name: 'an if-let alias of a name a guard rebound does not read the parameter',
+    caller: 'guardShadowsOptional',
+    targets: [],
+  },
+  {
+    name: 'an if-let binding does not hide the parameter in its else branch',
+    caller: 'ifElseBranch',
+    targets: ['Repo.inside', 'User.save'],
+  },
+  {
+    name: 'a guard-let binding does not hide the parameter in its own else block',
+    caller: 'guardElseBranch',
+    targets: ['Repo.inside', 'User.save'],
+  },
+  {
+    name: 'an if-let alias in the else branch still reads the parameter',
+    caller: 'ifElseAlias',
+    targets: ['Address.save', 'User.inside'],
+  },
+  {
+    name: 'an if-let alias in a guard else block still reads the parameter',
+    caller: 'guardElseAlias',
+    targets: ['Address.save', 'User.after'],
+  },
+  {
+    // `.user` is an enum case, not a binding of the parameter `user`.
+    name: 'an enum case name in a for-case pattern does not hide a parameter',
+    caller: 'forCaseEnumName',
+    targets: ['User.save'],
+  },
+  {
+    name: 'a while-let binding hides an array parameter from a loop in its body',
+    caller: 'whileLetShadow',
+    targets: ['Repo.next'],
+  },
+  {
+    name: 'a switch case binding hides an array parameter from a loop in its body',
+    caller: 'switchCaseShadow',
+    targets: [],
+  },
+  {
+    name: 'a switch case binding hides an optional parameter from an alias in its body',
+    caller: 'switchCaseAlias',
+    targets: [],
+  },
+  {
+    name: 'an if-let inside a capturing closure hides the captured value',
+    caller: 'captureThenIfLet',
+    targets: [],
+  },
+  {
+    name: 'a loop in a nested function reads the outer function parameter',
+    caller: 'nestedFunction.nestedInner',
+    targets: ['User.save'],
+  },
+  {
     name: 'a guard-let does not own the name in its else branch',
     caller: 'guardElse',
     targets: ['Address.other', 'User.after'],
@@ -292,8 +376,15 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Swift).skip)(
     /** Distinct method targets on the fixture's classes called by one function, sorted. */
     function methodTargets(caller: string): string[] {
       if (result === undefined) throw new Error('pipeline did not run');
-      const callerId = `Function:main.swift:${caller}`;
-      expect(result.graph.getNode(callerId)).toBeDefined();
+      // A nested function's id carries its position: `outer.inner@line:col`.
+      const exactId = `Function:main.swift:${caller}`;
+      const callerId = result.graph.getNode(exactId)
+        ? exactId
+        : getRelationships(result, 'CALLS')
+            .map((edge) => edge.rel.targetId)
+            .find((id) => id.startsWith(`${exactId}@`));
+      expect(callerId).toBeDefined();
+      expect(result.graph.getNode(callerId!)).toBeDefined();
       return [
         ...new Set(
           getRelationships(result, 'CALLS')

@@ -891,27 +891,116 @@ function isPlainOptionalParameter(node: SyntaxNode, name: string): boolean {
   return written !== undefined && SWIFT_PLAIN_OPTIONAL.test(written);
 }
 
-/** The written type of parameter `name` of the function enclosing `node`. */
+/**
+ * The written type of parameter `name` as seen from `node`: the parameter of
+ * the nearest enclosing function that has one, read through nested functions,
+ * unless a nearer declaration of the same name hides it (`shadowsAt`).
+ */
 function writtenParameterType(node: SyntaxNode, name: string): string | undefined {
-  let owner = node.parent;
-  while (owner !== null && !SWIFT_PARAMETER_OWNERS.has(owner.type)) {
-    // A closure parameter of the same name hides the enclosing function's.
-    if (owner.type === 'lambda_literal' && closureDeclares(owner, name)) return undefined;
-    owner = owner.parent;
+  let child = node;
+  for (let owner = node.parent; owner !== null; child = owner, owner = owner.parent) {
+    if (SWIFT_PARAMETER_OWNERS.has(owner.type)) {
+      const parameter = swiftMethodConfig
+        .extractParameters?.(owner)
+        ?.find((candidate) => candidate.name === name);
+      // The source spelling, not the simplified type name (`[User]`, not `User`).
+      if (parameter !== undefined)
+        return (parameter.rawType ?? parameter.type)?.replace(/^inout\s+/, '').trim();
+      // A nested function reads the parameters of the function around it.
+      if (owner.type !== 'function_declaration') return undefined;
+      continue;
+    }
+    if (SWIFT_TYPE_DECLARATIONS.has(owner.type)) return undefined;
+    if (shadowsAt(owner, child, name)) return undefined;
   }
-  if (owner === null) return undefined;
-  const parameter = swiftMethodConfig
-    .extractParameters?.(owner)
-    ?.find((candidate) => candidate.name === name);
-  // The source spelling, not the simplified type name (`[User]`, not `User`).
-  return (parameter?.rawType ?? parameter?.type)?.replace(/^inout\s+/, '').trim();
+  return undefined;
+}
+
+/** Declarations whose members do not see an enclosing function's parameters. */
+const SWIFT_TYPE_DECLARATIONS = new Set(['class_declaration', 'protocol_declaration']);
+
+/**
+ * Does a declaration owned by `owner` hide `name` at its child `child`? A
+ * closure parameter or capture; an earlier `let` / `var` / `guard let` in the
+ * same block; or the binding of the `for`, `if let` (then-branch only),
+ * `while let`, `case let` or `catch` whose body `child` is.
+ */
+function shadowsAt(owner: SyntaxNode, child: SyntaxNode, name: string): boolean {
+  if (owner.type === 'lambda_literal') return closureDeclares(owner, name);
+  if (owner.type === 'statements') {
+    for (let sibling = child.previousNamedSibling; sibling; sibling = sibling.previousNamedSibling)
+      if (declaresAfterItself(sibling, name)) return true;
+    return false;
+  }
+  if (child.type !== 'statements') return false;
+  switch (owner.type) {
+    case 'for_statement':
+      return patternBinds(owner.childForFieldName('item'), name, true);
+    case 'if_statement':
+      // The else branch (a `statements` after `else`) still sees the outer name.
+      return !followsElse(child) && headerBinds(owner, name);
+    case 'while_statement':
+      return headerBinds(owner, name);
+    case 'switch_entry':
+      return owner.namedChildren.some(
+        (entry) => entry.type === 'switch_pattern' && patternBinds(entry, name, false),
+      );
+    case 'catch_block': {
+      // A bare `catch` binds `error`.
+      const error = owner.childForFieldName('error');
+      return error === null ? name === 'error' : patternBinds(error, name, false);
+    }
+    default:
+      return false;
+  }
+}
+
+/** Is `node` after an `else` among its siblings (an if statement's else branch)? */
+function followsElse(node: SyntaxNode): boolean {
+  for (let sibling = node.previousSibling; sibling; sibling = sibling.previousSibling)
+    if (sibling.type === 'else') return true;
+  return false;
+}
+
+/** Does statement `stmt` declare `name` for the statements after it (`let`, `var`, `guard let`)? */
+function declaresAfterItself(stmt: SyntaxNode, name: string): boolean {
+  if (stmt.type === 'property_declaration')
+    return stmt.childrenForFieldName('name').some((pattern) => patternBinds(pattern, name, true));
+  if (stmt.type === 'guard_statement') return headerBinds(stmt, name);
+  return false;
+}
+
+/** Does the condition list of an `if` / `guard` / `while` statement bind `name`? */
+function headerBinds(stmt: SyntaxNode, name: string): boolean {
+  return (
+    stmt.childrenForFieldName('bound_identifier').some((id) => id.text === name) ||
+    stmt.namedChildren.some((child) => child.type === 'pattern' && patternBinds(child, name, false))
+  );
+}
+
+/**
+ * Does `pattern` bind `name`? Always through a `bound_identifier`. Where the
+ * pattern binds without `let` (a `for` item, a `let` declaration's tuple),
+ * also through a bare name, but never an enum case (`.user(let n)`).
+ */
+function patternBinds(pattern: SyntaxNode | null, name: string, implicit: boolean): boolean {
+  if (pattern === null) return false;
+  return pattern.descendantsOfType('simple_identifier').some((id) => {
+    if (id.text !== name) return false;
+    const parent = id.parent;
+    if (parent === null) return false;
+    if (parent.childrenForFieldName('bound_identifier').some((bound) => bound.id === id.id))
+      return true;
+    return implicit && parent.type === 'pattern' && id.previousSibling?.type !== '.';
+  });
 }
 
 /**
  * The name `ident` stands for at `node`: a closure capture-list rebinding
  * (`[xs = admins]`) of a plain name is followed to that name, which is then
  * looked up from the closure outward. `null` when a capture rebinds it to
- * any other expression.
+ * any other expression, or when a nearer declaration of the name being
+ * followed hides it first.
  */
 function capturedSource(
   node: SyntaxNode,
@@ -919,14 +1008,18 @@ function capturedSource(
 ): { readonly node: SyntaxNode; readonly from: SyntaxNode } | null {
   let source = ident;
   let from = node;
+  let child = node;
   for (
     let owner = node.parent;
     owner !== null && !SWIFT_PARAMETER_OWNERS.has(owner.type);
-    owner = owner.parent
+    child = owner, owner = owner.parent
   ) {
-    if (owner.type !== 'lambda_literal') continue;
-    const item = captureRebinding(owner, source.text);
-    if (item === undefined) continue;
+    const item = owner.type === 'lambda_literal' ? captureRebinding(owner, source.text) : undefined;
+    if (item === undefined) {
+      // A nearer declaration of the name being followed hides the capture.
+      if (shadowsAt(owner, child, source.text)) return null;
+      continue;
+    }
     const value = item.namedChildren[item.namedChildCount - 1];
     if (value?.type !== 'simple_identifier' || value === item.namedChildren[0]) return null;
     source = value;

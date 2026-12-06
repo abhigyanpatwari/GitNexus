@@ -158,4 +158,45 @@ def local_use():
       'constructor stable@5',
     ]);
   });
+
+  it('withholds a global-written for-loop target, whose anchor is the loop header', () => {
+    const source = `class Foo: pass
+items: list[Foo] = []
+current = None
+def refresh():
+    global current
+    for current in items:
+        pass
+def local_loop():
+    for other in items:
+        pass
+`;
+    const loopTargets = emitPythonScopeCaptures(source, 'globals.py')
+      .filter((match) => match['@type-binding.alias'] !== undefined)
+      .map((match) => match['@type-binding.name']?.text);
+    // The header anchor (`for current in items`) is not a whole node, so the
+    // global-write check must still find the loop it starts (#4483).
+    expect(loopTargets).toEqual(['other']);
+  });
+
+  it('hosts a nonlocal for-loop target in the enclosing function', () => {
+    const source = `class Foo: pass
+def outer(items: list[Foo]):
+    cur = None
+    def inner():
+        nonlocal cur
+        for cur in items:
+            pass
+    inner()
+`;
+    const parsed = extractParsedFile(pythonProvider, source, 'globals.py')!;
+    const fn = (line: number) =>
+      parsed.scopes.find((scope) => scope.kind === 'Function' && scope.range.startLine === line)!;
+    const holds = (scope: (typeof parsed.scopes)[number]) =>
+      scope.typeBindings.has('cur') || (scope.typeBindingTakeovers?.has('cur') ?? false);
+    // The header anchor still finds the loop's environment, so the type fact
+    // goes where `nonlocal` puts the variable (#4483).
+    expect(holds(fn(4))).toBe(false);
+    expect(holds(fn(2))).toBe(true);
+  });
 });
