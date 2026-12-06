@@ -141,3 +141,17 @@ describe('Swift shadowed array parameter bindings', () => {
     expect(paramTypeOf(fnSource)).toBe(expected);
   });
 });
+
+it('binds a captured array element only inside the nested pattern body', () => {
+  const matches = emitSwiftScopeCaptures(
+    'func f(_ xs: [Item]) { func g() { for xs in xs { xs.marker() } }; func h() { xs.marker() } }',
+    'nested.swift',
+  );
+  const local = matches.find((m) => m['@type-binding.pattern']);
+  expect(local && interpretSwiftTypeBinding(local)).toMatchObject({
+    boundName: 'xs',
+    rawTypeName: 'Item',
+  });
+  const outer = matches.find((m) => m['@type-binding.parameter']);
+  expect(outer && interpretSwiftTypeBinding(outer)?.rawTypeName).toBe('[Item]');
+});
