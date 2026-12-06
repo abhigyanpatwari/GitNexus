@@ -356,9 +356,10 @@ export function applyPythonLexicalBindings(
     const owner = ownerFor(event.env, event.name);
     const eventRange = mapRange(range(event.node));
     const availableFrom = { startLine: eventRange.endLine, startCol: eventRange.endCol };
-    // A parameter's rebinding in one branch arm is not visible in the sibling
-    // arms; it is visible again after the branch joins (#4483). A lambda's
-    // own binding never rebinds a parameter of the function around it.
+    // A parameter's rebinding in one branch arm is not visible in the later
+    // arms, which never run after it; it is visible again after the branch
+    // joins (#4483). A lambda's own binding never rebinds a parameter of the
+    // function around it.
     const arms =
       event.hoisted ||
       event.annotationOnly ||
@@ -366,7 +367,7 @@ export function applyPythonLexicalBindings(
       owner !== event.env ||
       owner.node.type !== 'function_definition'
         ? []
-        : parameterBranchArms(event.node, event.name);
+        : parameterBranchArms(event.node, event.name).filter(({ followed }) => followed);
     const end = (node: SyntaxNode) => {
       const nodeRange = mapRange(range(node));
       return { startLine: nodeRange.endLine, startCol: nodeRange.endCol };

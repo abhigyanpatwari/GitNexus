@@ -58,6 +58,10 @@ interface LanguageCase {
 }
 
 // ── Python ───────────────────────────────────────────────────────────────────
+// A rebinding in a branch arm keeps its type to the end of the arm. After the
+// statement that joins the arms it continues untyped (the arm may not have
+// run), unless every arm of an `if`/`else` or a `match` ending in a catch-all
+// case ends by assigning the name the same way (see `branch-arms.ts`).
 const PY_FILE = 'app.py';
 const PY_SOURCE = `class Address:
     def before(self): pass
@@ -200,6 +204,75 @@ def branch_except(l: Address):
         l = PUser()
         l.save()
     except KeyError:
+        l.after()
+
+
+def branch_if_only(l: Address, c: bool):
+    if c:
+        l = PUser()
+        l.save()
+    l.after()
+
+
+def branch_both(l: Address, c: bool):
+    if c:
+        l = PUser()
+    else:
+        l = PUser()
+    l.save()
+
+
+def branch_both_differ(l: Address, c: bool):
+    if c:
+        l = PUser()
+    else:
+        l = Address()
+    l.save()
+
+
+def branch_both_rebound(l: Address, c: bool):
+    if c:
+        l = PUser()
+        l = Address()
+    else:
+        l = PUser()
+    l.save()
+
+
+def branch_call_join(l: Address, c: bool):
+    if c:
+        l = make_user()
+    else:
+        l.before()
+    l.save()
+
+
+def match_both(l: Address, k: int):
+    match k:
+        case 1:
+            l = PUser()
+        case _:
+            l = PUser()
+    l.save()
+
+
+def except_finally(l: Address):
+    try:
+        l.before()
+    except ValueError:
+        l = PUser()
+    finally:
+        l.save()
+
+
+def except_group(l: Address):
+    try:
+        l.before()
+    except* ValueError:
+        l = PUser()
+    except* KeyError:
+        l.save()
+    else:
         l.after()
 `;
 const pyM = (name: string) => `Method:${PY_FILE}:${name}#0`;
@@ -411,21 +484,74 @@ const CASES: readonly LanguageCase[] = [
         status: 'resolves',
       },
       {
-        // After the join either arm may have run; the rebinding is kept there.
-        name: 'branch-join-keeps-rebinding',
+        // After the join either arm may have run, so the name has neither
+        // type there: a rebinding that not every arm makes continues untyped.
+        name: 'branch-join-drops-one-arm-rebinding',
         callerId: `Function:${PY_FILE}:branch_join`,
-        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`],
         status: 'resolves',
       },
       {
+        // The inner else keeps the parameter, and the inner join is untyped.
         name: 'nested-branch-else-keeps-param',
         callerId: `Function:${PY_FILE}:branch_nested`,
-        targets: [
-          pyM('Address.after'),
-          pyM('Address.before'),
-          `Class:${PY_FILE}:PUser`,
-          pyM('PUser.save'),
-        ],
+        targets: [pyM('Address.after'), pyM('Address.before'), `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // An `if` without `else` may not run: no type after it.
+        name: 'if-without-else-join-untyped',
+        callerId: `Function:${PY_FILE}:branch_if_only`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        // Every arm of an exhaustive branch rebinds the same way: the type holds.
+        name: 'branch-join-every-arm-same-type',
+        callerId: `Function:${PY_FILE}:branch_both`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'branch-join-arms-differ-untyped',
+        callerId: `Function:${PY_FILE}:branch_both_differ`,
+        targets: [`Class:${PY_FILE}:Address`, `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // Only an arm's last binding of the name counts.
+        name: 'branch-join-arm-rebound-untyped',
+        callerId: `Function:${PY_FILE}:branch_both_rebound`,
+        targets: [`Class:${PY_FILE}:Address`, `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // A call result does not refill the untyped span after the join.
+        name: 'branch-join-call-result-untyped',
+        callerId: `Function:${PY_FILE}:branch_call_join`,
+        targets: [pyM('Address.before'), `Function:${PY_FILE}:make_user`],
+        status: 'resolves',
+      },
+      {
+        name: 'match-wildcard-every-case-same-type',
+        callerId: `Function:${PY_FILE}:match_both`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        // The try body can finish without any handler.
+        name: 'finally-after-except-rebinding-untyped',
+        callerId: `Function:${PY_FILE}:except_finally`,
+        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // Several `except*` handlers can run for one group: a later one may
+        // follow the rebinding, so it reads neither type. The `else` runs
+        // after no handler and keeps the parameter.
+        name: 'except-group-later-handler-untyped',
+        callerId: `Function:${PY_FILE}:except_group`,
+        targets: [pyM('Address.after'), pyM('Address.before'), `Class:${PY_FILE}:PUser`],
         status: 'resolves',
       },
       {

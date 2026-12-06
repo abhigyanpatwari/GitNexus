@@ -56,7 +56,7 @@ import {
   synthesizePythonCallResultAssignment,
 } from './module-accessors.js';
 import { synthesizePythonInstanceFieldCaptures } from './instance-fields.js';
-import { parameterBranchArms } from './branch-arms.js';
+import { parameterBranchArms, type BranchArm } from './branch-arms.js';
 
 const PYTHON_CALLABLE_CAPTURE_OPTIONS = {
   functionNodeTypes: new Set(['function_definition', 'lambda']),
@@ -410,17 +410,22 @@ const NON_LOCAL_BINDING_TAGS = [
 ] as const;
 
 /**
- * Keep the type fact of a parameter's rebinding out of the sibling arms of
- * the branch that holds it (#4483; see `branch-arms.ts`). The fact is
- * confined to its arm (`@type-binding.extent`) and resumes after the
- * statement that joins the arms (`@type-binding.resume`), where either arm
- * may have run; the rebinding is kept there, as before.
+ * Confine the type fact of a parameter's rebinding to the branch arm that
+ * holds it (#4483; see `branch-arms.ts`). The fact owns the name to the end
+ * of its arm (`@type-binding.extent`), so later sibling arms keep the
+ * parameter. After the statement that joins the arms
+ * (`@type-binding.resume`) the arm may not have run, so the name continues
+ * with no type (`@type-binding.untyped`): neither the parameter's nor the
+ * arm's. Only when every arm of a branch that always runs one ends by
+ * assigning the name the same way does the type continue past the join.
  */
 function confineBranchRebindings(
   matches: readonly CaptureMatch[],
   root: SyntaxNode,
 ): readonly CaptureMatch[] {
-  const out: CaptureMatch[] = [];
+  const rebindings = new Map<CaptureMatch, { declaration: SyntaxNode; splits: BranchArm[] }>();
+  // What each rebinding declaration's matches bind, to compare settling arms.
+  const boundTypes = new Map<number, Set<string>>();
   for (const match of matches) {
     const tag = LOCAL_BINDING_TAGS.find((candidate) => match[candidate] !== undefined);
     const name = match['@type-binding.name']?.text;
@@ -429,20 +434,38 @@ function confineBranchRebindings(
       anchor === undefined ||
       name === undefined ||
       NON_LOCAL_BINDING_TAGS.some((candidate) => match[candidate] !== undefined)
-    ) {
-      out.push(match);
+    )
       continue;
-    }
     const { range } = anchor;
     const declaration = root.descendantForPosition(
       { row: range.startLine - 1, column: range.startCol },
       { row: range.endLine - 1, column: range.endCol },
     );
     const splits = parameterBranchArms(declaration, name);
-    if (splits.length === 0) {
+    if (splits.length === 0) continue;
+    rebindings.set(match, { declaration, splits });
+    let bound = boundTypes.get(declaration.id);
+    if (bound === undefined) boundTypes.set(declaration.id, (bound = new Set()));
+    bound.add(`${tag}=${match['@type-binding.type']?.text ?? ''}`);
+  }
+  if (rebindings.size === 0) return matches;
+  const boundType = (declaration: SyntaxNode): string | undefined => {
+    const bound = boundTypes.get(declaration.id);
+    return bound === undefined ? undefined : [...bound].sort().join('\n');
+  };
+  const sameType = (assignments: readonly SyntaxNode[]): boolean => {
+    const first = boundType(assignments[0]!);
+    return first !== undefined && assignments.every((node) => boundType(node) === first);
+  };
+
+  const out: CaptureMatch[] = [];
+  for (const match of matches) {
+    const rebinding = rebindings.get(match);
+    if (rebinding === undefined) {
       out.push(match);
       continue;
     }
+    const { declaration, splits } = rebinding;
     out.push({
       ...match,
       '@type-binding.extent': nodeToCapture('@type-binding.extent', splits[0]!.arm),
@@ -456,11 +479,18 @@ function confineBranchRebindings(
         key.startsWith('@binding.')
       )
         binding[key] = capture;
-    splits.forEach(({ join }, index) => {
+    splits.forEach(({ join, settledBy }, index) => {
+      const settled = settledBy !== undefined && sameType(settledBy);
+      // The last arm's assignment carries the settled type past the join; it
+      // is the latest declaration there, so the name's claim agrees.
+      if (settled && settledBy[settledBy.length - 1]!.id !== declaration.id) return;
       const outer = splits[index + 1];
       out.push({
         ...binding,
         '@type-binding.resume': nodeToCapture('@type-binding.resume', join),
+        ...(settled
+          ? {}
+          : { '@type-binding.untyped': syntheticCapture('@type-binding.untyped', join, '') }),
         ...(outer === undefined
           ? {}
           : { '@type-binding.extent': nodeToCapture('@type-binding.extent', outer.arm) }),
