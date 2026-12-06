@@ -386,6 +386,41 @@ def try_body_breaks_in_arm(l: Address, xs: list[int], c: bool):
     l.after()
 
 
+def try_body_returns_handler_breaks(l: Address, xs: list[int]):
+    for x in xs:
+        try:
+            l = PUser()
+            l.after()
+            return
+        except ValueError:
+            break
+    l.save()
+
+
+def try_body_returns_handler_continues(l: Address, xs: list[int]):
+    for x in xs:
+        l.before()
+        try:
+            l = PUser()
+            l.after()
+            return
+        except ValueError:
+            continue
+    l.save()
+
+
+def try_body_breaks_handler_continues(l: Address, xs: list[int]):
+    for x in xs:
+        l.before()
+        try:
+            l = PUser()
+            l.after()
+            break
+        except ValueError:
+            continue
+    l.save()
+
+
 def loop_zero_trip(l: Address, users: list[PUser]):
     for l in users:
         l.before()
@@ -586,6 +621,25 @@ def with_suppress_body(l: Address):
         risky()
         l = PUser()
         l.before()
+    l.save()
+
+
+def try_finally_returns_in_suppress(l: Address):
+    with suppress(ValueError):
+        try:
+            l = PUser()
+            l.after()
+            return
+        finally:
+            pass
+    l.save()
+
+
+def suppress_body_returns(l: Address):
+    with suppress(ValueError):
+        l = PUser()
+        l.after()
+        return
     l.save()
 
 
@@ -1249,6 +1303,30 @@ const CASES: readonly LanguageCase[] = [
         status: 'resolves',
       },
       {
+        // If `l.after()` raises, the handler's `break` takes the rebinding
+        // past the loop: untyped after it.
+        name: 'returning-try-body-untyped-after-loop-through-breaking-handler',
+        callerId: `Function:${PY_FILE}:try_body_returns_handler_breaks`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.after')],
+        status: 'resolves',
+      },
+      {
+        // The handler's `continue` runs the loop again with the rebinding:
+        // untyped at the top of the body and after the loop.
+        name: 'returning-try-body-untyped-in-loop-through-continuing-handler',
+        callerId: `Function:${PY_FILE}:try_body_returns_handler_continues`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.after')],
+        status: 'resolves',
+      },
+      {
+        // The body's `break` and the handler's `continue` both carry the
+        // rebinding on: untyped at the top of the body and after the loop.
+        name: 'breaking-try-body-untyped-in-loop-through-continuing-handler',
+        callerId: `Function:${PY_FILE}:try_body_breaks_handler_continues`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.after')],
+        status: 'resolves',
+      },
+      {
         // An empty iterable leaves the parameter: untyped after the loop.
         name: 'loop-target-untyped-after-zero-trip-loop',
         callerId: `Function:${PY_FILE}:loop_zero_trip`,
@@ -1398,6 +1476,21 @@ const CASES: readonly LanguageCase[] = [
         name: 'suppress-body-rebinding-untyped-after-with',
         callerId: `Function:${PY_FILE}:with_suppress_body`,
         targets: [`Function:${PY_FILE}:risky`, `Class:${PY_FILE}:PUser`, pyM('PUser.before')],
+        status: 'resolves',
+      },
+      {
+        // If `l.after()` raises, the exception passes the `finally` and
+        // `suppress` swallows it: untyped after the `with`.
+        name: 'returning-try-finally-body-untyped-after-suppress',
+        callerId: `Function:${PY_FILE}:try_finally_returns_in_suppress`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.after')],
+        status: 'resolves',
+      },
+      {
+        // So does one raised before the `return` in the `with` body itself.
+        name: 'returning-suppress-body-untyped-after-with',
+        callerId: `Function:${PY_FILE}:suppress_body_returns`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.after')],
         status: 'resolves',
       },
       {

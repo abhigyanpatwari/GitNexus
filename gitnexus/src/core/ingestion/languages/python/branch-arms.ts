@@ -17,9 +17,10 @@
  * a `with contextlib.suppress(...)` body, so the name continues untyped after
  * it. An arm that ends with `return`, `raise` or `break` never reaches its
  * join; the rebinding continues only where the jump lands, and in the
- * handlers and `finally` of each `try` body it leaves. One that ends with
- * `continue` reaches the joins inside its loop untyped, through the loop's
- * later iterations.
+ * handlers and `finally` of each `try` body it leaves. Something before the
+ * jump can raise instead, so it lands in each `suppress` body it leaves too.
+ * One that ends with `continue` reaches the joins inside its loop untyped,
+ * through the loop's later iterations.
  */
 import type Parser from 'tree-sitter';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -47,8 +48,8 @@ export interface BranchArm {
    *  `try` body's handlers and `finally` still follow the jump. */
   readonly escapes?: true;
   /** Such a jump lands here (a loop for `break`/`continue`, a `try` with a
-   *  handler that finishes normally, a `finally`): the name continues
-   *  untyped after the arm. */
+   *  handler that finishes normally or ends with `break`/`continue`, a
+   *  `suppress`, a `finally`): the name continues untyped after the arm. */
   readonly landed?: true;
   /** The arm is a `try` body, which a handler or `finally` can follow after
    *  only part of it ran; `join` is the `try` statement. */
@@ -316,16 +317,20 @@ function bindsTarget(fn: Region, branch: Branch, name: string): boolean {
 /**
  * Does a jump out of an arm of `branch` land inside the branch's statement?
  * A loop catches `break` and `continue`; a `finally` runs after any jump out
- * of the handlers; `suppress` may swallow a `raise`. A `try` body's handlers
- * and `finally` follow any jump out of it (something before the jump can
- * raise), but the jump goes on past them: it lands in the `try` only through
- * a handler that finishes normally.
+ * of the handlers. Something before any jump can raise: `suppress` may
+ * swallow that, and a `try` body's handlers and `finally` follow it. The
+ * jump itself goes on past them, so it lands in the `try` only through a
+ * handler that finishes normally or ends with `break` or `continue`, which
+ * carries the rebinding on into the loop around the `try`.
  */
 function landsIn(branch: Branch, jump: Jump): boolean {
   if (branch.kind === 'loop') return jump === 'break' || jump === 'continue';
-  if (branch.kind === 'suppress') return jump === 'raise';
+  if (branch.kind === 'suppress') return true;
   if (branch.kind === 'try')
-    return (branch.handlers ?? []).some((handler) => jumpEnding(armBlock(handler)) === undefined);
+    return (branch.handlers ?? []).some((handler) => {
+      const ending = jumpEnding(armBlock(handler));
+      return ending === undefined || ending === 'break' || ending === 'continue';
+    });
   return branch.final !== undefined;
 }
 
