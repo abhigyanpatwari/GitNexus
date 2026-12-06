@@ -644,8 +644,13 @@ class AdminTeam {
   /** @var HErr[] */
   public array $members = [];
 }
+function armSwitchBreakReturns(Address $l, bool $c, int $x) { if ($c) { $l = new HUser(); switch ($x) { case 1: risky(); break; } return; } $l->save(); }
+function armLoopBreakReturns(Address $l, bool $c, array $xs) { if ($c) { $l = new HUser(); foreach ($xs as $x) { if ($x) { break; } } return; } $l->save(); }
+function doSwitchBreak(Address $l, bool $c, int $x) { do { switch ($x) { case 1: risky(); break; } $l = new HUser(); } while ($c); $l->save(); }
+function doInnerContinue(Address $l, bool $c, array $xs) { do { foreach ($xs as $x) { continue; } $l = new HUser(); } while ($c); $l->save(); }
+function doBreakOuter(Address $l, bool $c, array $xs) { do { foreach ($xs as $x) { break 2; } $l = new HUser(); } while ($c); $l->save(); }
 `;
-const phpM = (name: string) => `Method:${PHP_FILE}:${name}#0`;
+const phpM =(name: string) => `Method:${PHP_FILE}:${name}#0`;
 
 // ── Kotlin ───────────────────────────────────────────────────────────────────
 const KT_FILE = 'App.kt';
@@ -1602,6 +1607,39 @@ const CASES: readonly LanguageCase[] = [
         name: 'foreach-other-object-property-unknown',
         callerId: `Method:${PHP_FILE}:UserTeam.other#2`,
         targets: [],
+        status: 'resolves',
+      },
+      {
+        // The `break` leaves only the inner `switch`: the arm still returns.
+        name: 'returning-arm-with-switch-break-keeps-param',
+        callerId: `Function:${PHP_FILE}:armSwitchBreakReturns`,
+        targets: [phpM('Address.save'), `Class:${PHP_FILE}:HUser`, `Function:${PHP_FILE}:risky`],
+        status: 'resolves',
+      },
+      {
+        name: 'returning-arm-with-loop-break-keeps-param',
+        callerId: `Function:${PHP_FILE}:armLoopBreakReturns`,
+        targets: [phpM('Address.save'), `Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // A jump that leaves only an inner `switch` or loop cannot skip the write.
+        name: 'do-inner-switch-break-keeps-type',
+        callerId: `Function:${PHP_FILE}:doSwitchBreak`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save'), `Function:${PHP_FILE}:risky`],
+        status: 'resolves',
+      },
+      {
+        name: 'do-inner-loop-continue-keeps-type',
+        callerId: `Function:${PHP_FILE}:doInnerContinue`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        // `break 2` leaves the `do` too, so the write may not run.
+        name: 'do-break-two-before-rebind-untyped',
+        callerId: `Function:${PHP_FILE}:doBreakOuter`,
+        targets: [`Class:${PHP_FILE}:HUser`],
         status: 'resolves',
       },
     ],

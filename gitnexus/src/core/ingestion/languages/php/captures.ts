@@ -1772,8 +1772,8 @@ interface PhpBranchLevel {
  * arm, itself: its value variable and body run only when the iterable is not
  * empty (the iterable is always read). A `while` body, and a `for` body and
  * update, run only after a true condition, so zero times too; a `do` body
- * runs at least once, so only one after a `break` or `continue` that can
- * skip it is an arm. A `try` body is an arm a handler can interrupt; its
+ * runs at least once, so only the part after a `break` or `continue` that
+ * leaves the body (not an inner loop or `switch`) is an arm. A `try` body is an arm a handler can interrupt; its
  * `catch` clauses exclude each other and are joined by the last of them, so a
  * `finally` block counts as after the join. `switch` cases fall through, so
  * they are not arms.
@@ -1864,9 +1864,8 @@ const PHP_EXIT_CALLS: ReadonlySet<string> = new Set(['die', 'exit']);
 
 /**
  * Control never leaves `node` (an arm, a handler) normally: every path ends
- * in `return`, `throw`, `exit` or `die`, and it holds no `break` or
- * `continue` outside nested callables, any of which may leave it for an
- * enclosing loop.
+ * in `return`, `throw`, `exit` or `die`, and no `break` or `continue` leaves
+ * it for an enclosing loop or `switch`.
  */
 function phpEnds(node: SyntaxNode, memo: PhpBranchMemo): boolean {
   return memoized(
@@ -1921,13 +1920,33 @@ function phpTailEnds(node: SyntaxNode, memo: PhpBranchMemo): boolean {
   return false;
 }
 
-/** Start of the first `break` or `continue` in `node` outside nested callables, else `Infinity`. */
-function phpFirstLoopJump(node: SyntaxNode): number {
-  if (node.type === 'break_statement' || node.type === 'continue_statement') return node.startIndex;
+/** The statements a `break` or `continue` leaves (`switch` counts as a loop for both). */
+const PHP_JUMP_TARGETS: ReadonlySet<string> = new Set([
+  'while_statement',
+  'do_statement',
+  'for_statement',
+  'foreach_statement',
+  'switch_statement',
+]);
+
+/**
+ * Start of the first `break` or `continue` that leaves `node`, else
+ * `Infinity`. One aimed at a loop or `switch` inside `node` stays in it:
+ * `depth` counts those around the walk, and `break N` leaves `N` of them.
+ * Nested callables are skipped.
+ */
+function phpFirstLoopJump(node: SyntaxNode, depth = 0): number {
+  if (node.type === 'break_statement' || node.type === 'continue_statement') {
+    const operand = node.namedChildren.find((child) => child.type !== 'comment');
+    const count = operand?.type === 'integer' ? Number.parseInt(operand.text, 10) : 1;
+    const levels = Number.isInteger(count) && count > 1 ? count : 1;
+    return levels > depth ? node.startIndex : Infinity;
+  }
   if (PHP_CALLABLE_BOUNDARIES.has(node.type)) return Infinity;
+  const inner = PHP_JUMP_TARGETS.has(node.type) ? depth + 1 : depth;
   // Children are in source order: the first one holding a jump holds the first jump.
   for (const child of node.namedChildren) {
-    const jump = phpFirstLoopJump(child);
+    const jump = phpFirstLoopJump(child, inner);
     if (jump !== Infinity) return jump;
   }
   return Infinity;
