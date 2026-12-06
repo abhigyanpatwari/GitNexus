@@ -239,7 +239,7 @@ def _group_exists(pgid: int) -> bool:
     return True
 
 
-def _kill_remaining_group(pgid: int, reap_grace: float) -> bool:
+def _kill_remaining_group(pgid: int, reap_grace: float, cancel_event: threading.Event | None) -> bool:
     """Return whether the exited leader's process group needed SIGKILL."""
     if sys.platform == "linux":
         # killpg succeeds even when all that remains is a zombie awaiting
@@ -251,7 +251,7 @@ def _kill_remaining_group(pgid: int, reap_grace: float) -> bool:
             if not _group_exists(pgid):
                 return False
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
                 break
             time.sleep(min(0.02, remaining))
     os.killpg(pgid, signal.SIGKILL)
@@ -699,7 +699,7 @@ def _run_managed_inner(
         raise
     if quiet_descendant_exists:
         try:
-            if _kill_remaining_group(owned_pgid, terminate_grace):
+            if _kill_remaining_group(owned_pgid, terminate_grace, cancel_event):
                 forced_kill = True
                 state = "forced-kill"
         except ProcessLookupError:
@@ -710,6 +710,8 @@ def _run_managed_inner(
         except BaseException as exc:
             state = "reap-failure"
             detail = f"quiet-descendant kill failed: {type(exc).__name__}: {exc}"
+        # Cancellation can arrive after the leader exits, while its group is being reaped.
+        cancelled = cancel_event is not None and cancel_event.is_set()
 
     for reader in readers:
         try:
@@ -775,7 +777,7 @@ def _run_managed_inner(
             raise
 
     captured_stdout, capture_overflow = stdout_capture.result() if stdout_capture is not None else (None, False)
-    if cancelled and state in ("timeout", "forced-kill", "cancelled"):
+    if cancelled and state in ("exited", "timeout", "forced-kill", "cancelled"):
         state = "cancelled"
     return ManagedProcessResult(
         state=state,
