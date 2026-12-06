@@ -2,7 +2,7 @@
  * C++ range-for loop variable bindings (`populateCppRangeBindings`).
  *
  * The loop variable is typed from the element type of the range source's
- * parameter type and bound in the loop's own block scope:
+ * declared type and bound in the loop's own block scope:
  *
  * - the binding must not land in a function that starts on the line above the
  *   loop's function (0-based tree-sitter rows vs 1-based scope lines), nor in
@@ -15,7 +15,8 @@
  *   returning a reference;
  * - the range source is its nearest declaration, as in C++ name lookup: a
  *   local declared before the loop, a parameter, a data member of the
- *   enclosing class, or a namespace-scope variable. A nearer declaration whose
+ *   enclosing class (also for an out-of-line definition written as
+ *   `ns::Repo::run` or `Box<T>::run`), or a namespace-scope variable. A nearer declaration whose
  *   type is not written out (`auto`, an enclosing loop variable) gives no
  *   binding; an outer same-named declaration is never used in its place;
  * - a declaration in an if, switch, while, for or range-for header (an
@@ -328,6 +329,42 @@ void notAfter(std::vector<Order> xs) {
 }
 `;
 
+// (l) Out-of-line member functions whose class is written qualified: through
+// a namespace, from the global namespace, and as a class template.
+const QUALIFIED = `#include "models.h"
+#include <vector>
+
+namespace store {
+class Shelf {
+public:
+    std::vector<User> users;
+    void nsQualified();
+    void globalQualified();
+};
+}
+
+void store::Shelf::nsQualified() {
+    for (auto& u : users) { u.save(); }
+}
+
+void ::store::Shelf::globalQualified() {
+    for (auto& u : users) { u.append(); }
+}
+
+template <typename T>
+class Box {
+public:
+    std::vector<Order> orders;
+    T item;
+    void templated();
+};
+
+template <typename T>
+void Box<T>::templated() {
+    for (auto& o : orders) { o.save(); }
+}
+`;
+
 interface Row {
   readonly source: string;
   readonly member: string;
@@ -388,6 +425,10 @@ const ROWS: readonly Row[] = [
   { source: 'rangeForInit', member: 'save', targets: [m('User', 'save')] },
   { source: 'autoInit', member: 'save', targets: [] },
   { source: 'notAfter', member: 'save', targets: [m('User', 'save')] },
+  // (l)
+  { source: 'nsQualified', member: 'save', targets: [m('User', 'save')] },
+  { source: 'globalQualified', member: 'append', targets: [m('User', 'append')] },
+  { source: 'templated', member: 'save', targets: [m('Order', 'save')] },
 ];
 
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.CPlusPlus))(
@@ -405,6 +446,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CPlusPlus))(
       'declared.cpp': DECLARED,
       'nearest.cpp': NEAREST,
       'headers.cpp': HEADERS,
+      'qualified.cpp': QUALIFIED,
     });
 
     it.each(ROWS)('$member called from $source reaches $targets', ({ source, member, targets }) => {

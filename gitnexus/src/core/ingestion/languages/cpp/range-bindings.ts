@@ -393,7 +393,10 @@ function outOfLineMemberType(fn: TsNode, name: string): string | undefined {
   return undefined;
 }
 
-/** `Repo` for a definition declared as `Repo::run` (the innermost qualifier). */
+/**
+ * `Repo` for a definition declared as `Repo::run`, `ns::Repo::run` or
+ * `Repo<T>::run` (the innermost qualifier, without template arguments).
+ */
 function outOfLineClassName(fn: TsNode): string | undefined {
   if (fn.type !== 'function_definition') return undefined;
   let decl = fn.childForFieldName('declarator');
@@ -401,7 +404,13 @@ function outOfLineClassName(fn: TsNode): string | undefined {
   let qualified = decl?.childForFieldName('declarator') ?? null;
   let className: string | undefined;
   while (qualified !== null && qualified.type === 'qualified_identifier') {
-    className = qualified.childForFieldName('scope')?.text ?? className;
+    const scope = qualified.childForFieldName('scope');
+    if (scope !== null) {
+      className =
+        scope.type === 'template_type'
+          ? (scope.childForFieldName('name')?.text ?? className)
+          : scope.text;
+    }
     qualified = qualified.childForFieldName('name');
   }
   return className;
