@@ -608,8 +608,9 @@ function swiftBaseTypeIdentifier(inheritsFrom: SyntaxNode): SyntaxNode | null {
  *  each clause is `value_binding_pattern` · `simple_identifier` (the bound
  *  name) · optional `type_annotation` · `=` · value, where value is a
  *  `call_expression` directly, an `await_expression` / `try_expression`
- *  wrapping one, or a name. A `case` clause is `case` · the parts of its
- *  pattern · `=` · value. NOTE: every bound name carries the `bound_identifier` field, but
+ *  wrapping one, or a name. A shorthand clause (`if let u,`) has no `=` and
+ *  no value. A `case` clause is `case` · the parts of its pattern · `=` ·
+ *  value. NOTE: every bound name carries the `bound_identifier` field, but
  *  `childForFieldName` returns only the FIRST — so we walk the children in
  *  order instead.
  *
@@ -666,11 +667,13 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
   // name of the clause currently awaiting its value; `awaitingName` is set
   // right after a `value_binding_pattern` so the next `simple_identifier`
   // is taken as the name (not as a value). `pendingType` is the clause's
-  // written type (`let u: User = …`), which binds it whatever its value.
+  // written type (`let u: User = …`), which binds it whatever its value;
+  // `pendingAssigned` records its `=`, which a shorthand clause lacks.
   // `casePattern` collects the parts of a `case` clause's pattern up to its
   // `=`; `caseValue` is set at that `=`, so the next node is the value.
   let pendingName: SyntaxNode | null = null;
   let pendingType: SyntaxNode | null = null;
+  let pendingAssigned = false;
   let awaitingName = false;
   let casePattern: SyntaxNode[] | null = null;
   let caseValue = false;
@@ -731,6 +734,7 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       // a non-call clause — drop it without consuming this one.
       pendingName = null;
       pendingType = null;
+      pendingAssigned = false;
       awaitingName = true;
       continue;
     }
@@ -744,7 +748,24 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
     }
 
     if (pendingName === null) continue;
-    if (child.text === '=' || child.text === ',') continue;
+    if (child.text === ',' && !pendingAssigned) {
+      // A shorthand clause (`guard let u, ok(u)`) unwraps the name itself and
+      // ends at its comma: the next condition is not its value. Like `let u =
+      // u`, it keeps a plain optional parameter's fact.
+      if (
+        boundEarlier.has(pendingName.text) ||
+        !isPlainOptionalParameter(stmtNode, pendingName.text)
+      )
+        boundEarlier.add(pendingName.text);
+      pendingName = null;
+      pendingType = null;
+      continue;
+    }
+    if (child.text === '=') {
+      pendingAssigned = true;
+      continue;
+    }
+    if (child.text === ',') continue;
     if (child.type === 'type_annotation') {
       pendingType = child.childForFieldName('name') ?? child.lastNamedChild;
       continue;
@@ -839,6 +860,7 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
     if (!selfUnwrap) boundEarlier.add(pendingName.text);
     pendingName = null;
     pendingType = null;
+    pendingAssigned = false;
   }
 
   return out;

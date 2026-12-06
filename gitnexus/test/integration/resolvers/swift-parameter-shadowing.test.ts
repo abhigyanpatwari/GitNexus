@@ -122,6 +122,7 @@ extension Array { func save() {} }
 enum Pick { case user(Int) }
 enum Wrap: Error { case user(User), pair(User, Admin), none }
 func work() throws {}
+func ok(_ u: User) -> Bool { return true }
 func loopCustom(_ l: Address, _ repo: Repo) { for l in repo { l.inside() } }
 func loopTuple(_ l: Address, _ xs: [User]) { for (i, l) in xs.enumerated() { l.inside(); _ = i } }
 func loopLocal(_ l: Address) { let arr = [User()]; for l in arr { l.inside() }; l.after() }
@@ -263,6 +264,8 @@ func guardCaseCall(_ item: Address, _ flag: Bool) {
   if flag { guard case let item? = findUserFor(0), item.check() else { item.other(); return }; item.inside() }
   item.after()
 }
+func guardShorthand(_ item: User?) { guard let item, ok(item) else { return }; item.inside() }
+func ifShorthand(_ item: User?) { if let item, ok(item) { item.inside() } }
 func tupleLet(_ l: Address, _ t: (User, Int)) { l.before(); let (l, _) = t; l.inside() }
 func tupleInBlock(_ l: Address, _ t: (Admin, User), _ flag: Bool) { if flag { let (_, l) = t; l.inside() }; l.after() }
 func tupleLoop(_ l: Address, _ ts: [(User, Int)]) { for (l, _) in ts { l.inside() }; l.after() }
@@ -806,6 +809,17 @@ const ROWS: readonly Row[] = [
     name: 'a guard-case binding is visible to later conditions and after the guard',
     caller: 'guardCaseCall',
     targets: ['Address.after', 'Address.other', 'User.check', 'User.inside'],
+  },
+  {
+    // `guard let item,` ends at its comma: `ok(item)` is a condition, not its value.
+    name: 'a shorthand guard-let keeps the parameter type after a call condition',
+    caller: 'guardShorthand',
+    targets: ['User.inside'],
+  },
+  {
+    name: 'a shorthand if-let keeps the parameter type after a call condition',
+    caller: 'ifShorthand',
+    targets: ['User.inside'],
   },
   {
     name: 'a tuple declaration takes the element type of the tuple it destructures',
