@@ -6,6 +6,7 @@ import {
   classifySearchConfidence,
   formatHybridResults,
   mergeWithRRF,
+  prepareSearchQuery,
 } from '../../src/core/search/hybrid-search.js';
 import type { BM25SearchResult } from '../../src/core/search/bm25-index.js';
 import type { SemanticSearchResult } from '../../src/core/embeddings/types.js';
@@ -277,4 +278,80 @@ describe('Search confidence calibration (#551)', () => {
       }),
     ).toEqual({ matchType: 'exact_symbol', confidence: 'high' });
   });
+
+  it(
+    'pre-tokenises multi-megabyte queries once across 100 mergeWithRRF result rows (#4501)',
+    () => {
+      const bm25Rows: BM25SearchResult[] = Array.from({ length: 100 }, (_, i) => ({
+        filePath: `src/module_${i}.ts`,
+        score: 10 - i * 0.05,
+        rank: i + 1,
+      }));
+
+      const queries = [';'.repeat(1_000_000), 'a);; '.repeat(2_000_000)];
+      for (const query of queries) {
+        const start = performance.now();
+        const results = mergeWithRRF(bm25Rows, [], 100, query);
+        const elapsedMs = performance.now() - start;
+
+        expect(results).toHaveLength(100);
+        expect(results[0]?.matchType).toBe('bm25_keyword');
+        expect(elapsedMs).toBeLessThan(500);
+      }
+    },
+  );
+
+  it(
+    'keeps prepareSearchQuery parity with raw query strings and skips multi-MB tokens',
+    () => {
+      const sampleQueries = [
+        'validateUser',
+        'where is validateUser() called?',
+        'a validateUser',
+        'a helper',
+        'auth',
+        '   ;;;   ',
+        `validateUser ${'x'.repeat(20_000)}`,
+      ];
+
+      for (const query of sampleQueries) {
+        const preparedQuery = prepareSearchQuery(query);
+        const inputs = [
+          {
+            filePath: 'src/auth.ts',
+            sources: ['bm25'] as const,
+            name: 'validateUser',
+            label: 'Function',
+            bm25Score: 3,
+          },
+          {
+            filePath: 'src/helper.ts',
+            sources: ['bm25'] as const,
+            name: 'helper',
+            label: 'Function',
+            bm25Score: 3,
+          },
+          { filePath: 'src/auth.ts', sources: ['bm25'] as const, label: 'File', bm25Score: 3 },
+        ];
+
+        for (const row of inputs) {
+          expect(classifySearchConfidence({ preparedQuery, ...row })).toEqual(
+            classifySearchConfidence({ query, ...row }),
+          );
+        }
+      }
+
+      // Single-char prefix token keeps symbolTokenCount === 2 so lowercase 'helper' is NOT promoted
+      expect(
+        classifySearchConfidence({
+          preparedQuery: prepareSearchQuery('a helper'),
+          filePath: 'src/helper.ts',
+          sources: ['bm25'],
+          name: 'helper',
+          label: 'Function',
+          bm25Score: 3,
+        }),
+      ).toEqual({ matchType: 'bm25_keyword', confidence: 'low' });
+    },
+  );
 });

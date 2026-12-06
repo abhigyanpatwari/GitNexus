@@ -56,7 +56,11 @@ import { assertReadOnlyFtsCrashSafe } from '../core/lbug/sidecar-recovery.js';
 import { isValidQueryParams } from '../core/lbug/query-params.js';
 import { NODE_TABLES, type GraphNode, type GraphRelationship } from 'gitnexus-shared';
 import { searchFTSFromLbug } from '../core/search/bm25-index.js';
-import { classifySearchConfidence, hybridSearch } from '../core/search/hybrid-search.js';
+import {
+  classifySearchConfidence,
+  hybridSearch,
+  prepareSearchQuery,
+} from '../core/search/hybrid-search.js';
 import { ftsDegradedWarning, redactPaths } from '../core/search/fts-indexes.js';
 import {
   checkoutIsDirectory,
@@ -1558,8 +1562,9 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             );
           };
 
-          const annotateBm25 = (rows: any[]) =>
-            rows.map((r: any, i: number) => {
+          const annotateBm25 = (rows: any[]) => {
+            const preparedQuery = rows.length > 0 && query ? prepareSearchQuery(query) : undefined;
+            return rows.map((r: any, i: number) => {
               const bm25Score = typeof r.bm25Score === 'number' ? r.bm25Score : r.score;
               return {
                 ...r,
@@ -1567,7 +1572,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                 sources: ['bm25'] as const,
                 bm25Score,
                 ...classifySearchConfidence({
-                  query,
+                  preparedQuery,
                   filePath: r.filePath ?? '',
                   sources: ['bm25'],
                   name: r.name,
@@ -1576,6 +1581,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                 }),
               };
             });
+          };
 
           if (mode === 'semantic') {
             if (!semanticReady) {
@@ -1586,6 +1592,8 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             }
             searchResults = await semanticLane(executeQuery, query, limit);
             // Normalize semantic results to HybridSearchResult shape
+            const preparedQuery =
+              searchResults.length > 0 && query ? prepareSearchQuery(query) : undefined;
             searchResults = searchResults.map((r: any, i: number) => {
               let semanticScore = r.score;
               if (typeof r.semanticScore === 'number') {
@@ -1600,7 +1608,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                 sources: ['semantic'],
                 semanticScore,
                 ...classifySearchConfidence({
-                  query,
+                  preparedQuery,
                   filePath: r.filePath ?? '',
                   sources: ['semantic'],
                   name: r.name,

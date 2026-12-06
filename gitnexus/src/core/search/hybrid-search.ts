@@ -53,6 +53,8 @@ const BM25_MEDIUM_SCORE_THRESHOLD = 10;
 const SEMANTIC_HIGH_SCORE_THRESHOLD = 0.7;
 const SEMANTIC_MEDIUM_SCORE_THRESHOLD = 0.5;
 const IDENTIFIER_SHAPE_RE = /(?:[a-z][A-Z]|_|\.|::)/;
+const MAX_MATCHABLE_TOKEN_LENGTH = 4096;
+const MAX_SCANNED_QUERY_TOKENS = 4096;
 
 const LEADING_EDGE_CHARS = new Set(['"', "'", '`', '(', '[', '{']);
 const TRAILING_EDGE_CHARS = new Set([
@@ -72,73 +74,198 @@ const TRAILING_EDGE_CHARS = new Set([
   '?',
 ]);
 
-const isWhitespaceChar = (ch: string): boolean => ch.trim().length === 0;
+const isWhitespaceChar = (ch: string): boolean => {
+  const code = ch.charCodeAt(0);
+  if (code <= 127) {
+    return code === 32 || (code >= 9 && code <= 13);
+  }
+  return ch.trim().length === 0;
+};
+
+const trimEdgeBounds = (text: string, start: number, end: number): [number, number] => {
+  let s = start;
+  let e = end;
+  while (s < e && (LEADING_EDGE_CHARS.has(text[s]) || isWhitespaceChar(text[s]))) {
+    s++;
+  }
+  while (e > s && (TRAILING_EDGE_CHARS.has(text[e - 1]) || isWhitespaceChar(text[e - 1]))) {
+    e--;
+  }
+  return [s, e];
+};
+
+const findNextWhitespace = (text: string, start: number, limit: number): number => {
+  let pos = start;
+  while (pos < limit && !isWhitespaceChar(text[pos])) {
+    pos++;
+  }
+  return pos;
+};
+
+const skipWhitespace = (text: string, start: number, limit: number): number => {
+  let pos = start;
+  while (pos < limit && isWhitespaceChar(text[pos])) {
+    pos++;
+  }
+  return pos;
+};
+
+const recordMatchableToken = (
+  raw: string,
+  tokens: Set<string>,
+  identifierTokens: Set<string>,
+): void => {
+  const lower = raw.toLowerCase();
+  tokens.add(lower);
+  if (IDENTIFIER_SHAPE_RE.test(raw)) {
+    identifierTokens.add(lower);
+  }
+};
+
+/**
+ * Pre-tokenized query representation reused across all result rows in a request
+ * so multi-megabyte queries are scanned once rather than re-split per row.
+ */
+export interface PreparedSearchQuery {
+  /** Number of non-empty edge-trimmed whitespace tokens (exact-symbol rule). */
+  readonly symbolTokenCount: number;
+  /** Number of edge-trimmed tokens with length >= 2 (file-name rule). */
+  readonly fileTokenCount: number;
+  /** Distinct lowercased tokens with length in [2, MAX_MATCHABLE_TOKEN_LENGTH]. */
+  readonly tokens: ReadonlySet<string>;
+  /** Subset of `tokens` whose original-case token matched `IDENTIFIER_SHAPE_RE`. */
+  readonly identifierTokens: ReadonlySet<string>;
+  /** Lowercased edge-trimmed full query when length <= MAX_MATCHABLE_TOKEN_LENGTH. */
+  readonly trimmedLower?: string;
+}
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_PREPARED_SEARCH_QUERY: PreparedSearchQuery = {
+  symbolTokenCount: 0,
+  fileTokenCount: 0,
+  tokens: EMPTY_STRING_SET,
+  identifierTokens: EMPTY_STRING_SET,
+};
 
 /** Trim leading/trailing quote, bracket, punctuation, and whitespace chars in O(n). */
 export const stripQueryTokenEdges = (token: string): string => {
-  let start = 0;
-  let end = token.length;
-  while (start < end && (LEADING_EDGE_CHARS.has(token[start]) || isWhitespaceChar(token[start]))) {
-    start++;
-  }
-  while (
-    end > start &&
-    (TRAILING_EDGE_CHARS.has(token[end - 1]) || isWhitespaceChar(token[end - 1]))
-  ) {
-    end--;
-  }
+  const [start, end] = trimEdgeBounds(token, 0, token.length);
   return token.slice(start, end);
 };
 
-const matchesSymbolName = (symbolName: string, candidate: string): boolean => {
-  const sym = symbolName.toLowerCase();
-  const cand = candidate.toLowerCase();
-  if (cand.length < 2) return false;
-  return sym === cand || sym.endsWith(`.${cand}`) || sym.endsWith(`::${cand}`);
-};
+/**
+ * Scan and normalize a search query once per request for confidence classification.
+ */
+export const prepareSearchQuery = (query?: string): PreparedSearchQuery => {
+  if (!query) return EMPTY_PREPARED_SEARCH_QUERY;
+  const [trimmedStart, trimmedEnd] = trimEdgeBounds(query, 0, query.length);
+  if (trimmedStart >= trimmedEnd) return EMPTY_PREPARED_SEARCH_QUERY;
 
-const isExactSymbolQueryMatch = (query: string, name?: string, label?: string): boolean => {
-  if (!name || label === 'File') return false;
-  const trimmed = stripQueryTokenEdges(query);
-  if (!trimmed) return false;
-  const tokens = trimmed.split(/\s+/).map(stripQueryTokenEdges).filter(Boolean);
-  if (tokens.length === 1) {
-    return matchesSymbolName(name, tokens[0]);
+  const tokens = new Set<string>();
+  const identifierTokens = new Set<string>();
+  let symbolTokenCount = 0;
+  let fileTokenCount = 0;
+  let scannedChunks = 0;
+  let cursor = trimmedStart;
+
+  while (cursor < trimmedEnd && scannedChunks < MAX_SCANNED_QUERY_TOKENS) {
+    const rawEnd = findNextWhitespace(query, cursor, trimmedEnd);
+    const [tokStart, tokEnd] = trimEdgeBounds(query, cursor, rawEnd);
+    cursor = skipWhitespace(query, rawEnd, trimmedEnd);
+    scannedChunks++;
+    const tokLen = tokEnd - tokStart;
+    if (tokLen === 0) continue;
+
+    symbolTokenCount++;
+    if (tokLen < 2) continue;
+
+    fileTokenCount++;
+    if (tokLen <= MAX_MATCHABLE_TOKEN_LENGTH) {
+      recordMatchableToken(query.slice(tokStart, tokEnd), tokens, identifierTokens);
+    }
   }
-  return tokens.some((tok) => IDENTIFIER_SHAPE_RE.test(tok) && matchesSymbolName(name, tok));
+
+  const trimmedLength = trimmedEnd - trimmedStart;
+  const trimmedLower =
+    trimmedLength <= MAX_MATCHABLE_TOKEN_LENGTH
+      ? query.slice(trimmedStart, trimmedEnd).toLowerCase()
+      : undefined;
+
+  return { symbolTokenCount, fileTokenCount, tokens, identifierTokens, trimmedLower };
 };
 
-const isFileNameQueryMatch = (query: string, filePath?: string, label?: string): boolean => {
-  if (!filePath) return false;
+const matchesSymbolName = (symbolNameLower: string, candidateLower: string): boolean => {
+  if (candidateLower.length < 2) return false;
+  return (
+    symbolNameLower === candidateLower ||
+    symbolNameLower.endsWith(`.${candidateLower}`) ||
+    symbolNameLower.endsWith(`::${candidateLower}`)
+  );
+};
+
+const matchesPreparedSymbolTokens = (
+  tokens: ReadonlySet<string>,
+  symbolName: string,
+): boolean => {
+  const sym = symbolName.toLowerCase();
+  for (const tok of tokens) {
+    if (matchesSymbolName(sym, tok)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const isExactSymbolQueryMatch = (
+  prepared: PreparedSearchQuery,
+  name?: string,
+  label?: string,
+): boolean => {
+  if (!name || label === 'File' || prepared.symbolTokenCount === 0) return false;
+  if (prepared.symbolTokenCount === 1) {
+    return matchesPreparedSymbolTokens(prepared.tokens, name);
+  }
+  return matchesPreparedSymbolTokens(prepared.identifierTokens, name);
+};
+
+const matchesFilePathToken = (
+  lowerToken: string,
+  basename: string,
+  stem: string,
+  normalizedPath: string,
+  isFileResult: boolean,
+): boolean =>
+  lowerToken === basename ||
+  (lowerToken.includes('/') && normalizedPath.endsWith(`/${lowerToken}`)) ||
+  (isFileResult && lowerToken.includes('.') && lowerToken === stem);
+
+const isFileNameQueryMatch = (
+  prepared: PreparedSearchQuery,
+  filePath?: string,
+  label?: string,
+): boolean => {
+  if (!filePath || prepared.fileTokenCount === 0) return false;
   const normalizedPath = filePath.replaceAll('\\', '/').toLowerCase();
   const basename = normalizedPath.split('/').pop() ?? normalizedPath;
   const stem = basename.replace(/\.[^.]+$/, '');
   const isFileResult = !label || label === 'File';
-  const trimmed = stripQueryTokenEdges(query);
-  if (!trimmed) return false;
-  const tokens = trimmed
-    .split(/\s+/)
-    .map(stripQueryTokenEdges)
-    .filter((t) => t.length >= 2);
-  if (tokens.length === 0) return false;
 
-  const trimmedLower = trimmed.toLowerCase();
-  if (
-    trimmedLower.length >= 2 &&
-    (trimmedLower === basename ||
-      (isFileResult && tokens.length === 1 && stem.length >= 2 && trimmedLower === stem) ||
-      (trimmedLower.includes('/') && normalizedPath.endsWith(`/${trimmedLower}`)))
-  ) {
-    return true;
+  const { trimmedLower, fileTokenCount, tokens } = prepared;
+  if (trimmedLower && trimmedLower.length >= 2) {
+    if (isFileResult && fileTokenCount === 1 && stem.length >= 2 && trimmedLower === stem) {
+      return true;
+    }
+    if (matchesFilePathToken(trimmedLower, basename, stem, normalizedPath, isFileResult)) {
+      return true;
+    }
   }
-  return tokens.some((tok) => {
-    const lower = tok.toLowerCase();
-    return (
-      lower === basename ||
-      (lower.includes('/') && normalizedPath.endsWith(`/${lower}`)) ||
-      (isFileResult && lower.includes('.') && lower === stem)
-    );
-  });
+
+  for (const tok of tokens) {
+    if (matchesFilePathToken(tok, basename, stem, normalizedPath, isFileResult)) {
+      return true;
+    }
+  }
+  return false;
 };
 
 const classifyHybridConsensusConfidence = (
@@ -163,6 +290,8 @@ const classifyBm25Confidence = (bm25Score?: number): SearchConfidence =>
 
 export interface ClassifySearchConfidenceInput {
   query?: string;
+  /** Optional pre-tokenized query from `prepareSearchQuery` to avoid re-scanning per row. */
+  preparedQuery?: PreparedSearchQuery;
   filePath: string;
   sources: readonly ('bm25' | 'semantic')[];
   name?: string;
@@ -178,15 +307,16 @@ export interface ClassifySearchConfidenceInput {
 export const classifySearchConfidence = (
   input: ClassifySearchConfidenceInput,
 ): { matchType: MatchType; confidence: SearchConfidence } => {
-  const { query, filePath, sources, name, label, bm25Score, semanticScore } = input;
+  const { query, preparedQuery, filePath, sources, name, label, bm25Score, semanticScore } = input;
   const hasBm25 = sources.includes('bm25');
   const hasSemantic = sources.includes('semantic');
+  const resolvedQuery = preparedQuery ?? (query ? prepareSearchQuery(query) : undefined);
 
-  if (query && isExactSymbolQueryMatch(query, name, label)) {
+  if (resolvedQuery && isExactSymbolQueryMatch(resolvedQuery, name, label)) {
     return { matchType: 'exact_symbol', confidence: 'high' };
   }
 
-  if (query && isFileNameQueryMatch(query, filePath, label)) {
+  if (resolvedQuery && isFileNameQueryMatch(resolvedQuery, filePath, label)) {
     return {
       matchType: 'file_name',
       confidence: hasBm25 && hasSemantic ? 'high' : 'medium',
@@ -306,10 +436,11 @@ export const mergeWithRRF = (
     .slice(0, limit);
 
   // Assign final ranks and calibrated confidence metadata
+  const preparedQuery = sorted.length > 0 && query ? prepareSearchQuery(query) : undefined;
   sorted.forEach((r, i) => {
     r.rank = i + 1;
     const { matchType, confidence } = classifySearchConfidence({
-      query,
+      preparedQuery,
       filePath: r.filePath,
       sources: r.sources,
       name: r.name,

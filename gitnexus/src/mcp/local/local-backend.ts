@@ -66,7 +66,7 @@ import { toDisplayLine } from './line-display.js';
 import { shapeQueryProcessAttaches } from './query-process-attaches.js';
 import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug/query-batch.js';
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
-import { classifySearchConfidence } from '../../core/search/hybrid-search.js';
+import { classifySearchConfidence, prepareSearchQuery } from '../../core/search/hybrid-search.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
 import { pathSuffixOf } from './path-predicate.js';
 import type {
@@ -4071,10 +4071,11 @@ export class LocalBackend {
     // pre-fetched maps instead of issuing a query per symbol. Iterating `merged`
     // in the same (sorted) order preserves processMap insertion order, the
     // definitions order, and the item.score association exactly.
+    const preparedQuery = searchQuery ? prepareSearchQuery(searchQuery) : undefined;
     for (const [_, item] of merged) {
       const sym = item.data;
       const { matchType, confidence } = classifySearchConfidence({
-        query: searchQuery,
+        preparedQuery,
         filePath: sym.filePath ?? '',
         sources: item.sources,
         name: sym.name,
