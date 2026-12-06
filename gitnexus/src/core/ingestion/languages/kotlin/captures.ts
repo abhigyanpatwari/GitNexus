@@ -1063,8 +1063,13 @@ function synthesizeKotlinLambdaBindings(
         // gates leakage but won't drive call resolution for those names.
         for (let i = 0; i < params.length; i++) {
           const paramName = params[i]!.text;
-          const typeNode = i === 0 ? (inferredType?.typeNode ?? params[i]!) : params[i]!;
-          const typeText = i === 0 ? (inferredType?.typeText ?? '') : '';
+          // A written type (`{ u: User -> ... }`) is the parameter's type.
+          const declared = params[i]!.parent?.namedChildren.find((child) =>
+            isKotlinTypeNode(child),
+          );
+          const inferred = i === 0 ? inferredType : undefined;
+          const typeNode = declared ?? inferred?.typeNode ?? params[i]!;
+          const typeText = declared?.text ?? inferred?.typeText ?? '';
           types.set(paramName, typeText);
           out.push(buildLambdaTypeBindingCapture(anchor, paramName, typeNode, typeText));
         }
