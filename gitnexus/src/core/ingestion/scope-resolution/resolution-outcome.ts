@@ -2,6 +2,7 @@ import type { Range, ReferenceKind } from 'gitnexus-shared';
 import type { DecodedReceiverChain } from '../utils/receiver-chain-codec.js';
 
 export type ResolutionSuppressionReason =
+  | 'external-call-target'
   | 'adl-ordinary-lookup-blocked'
   | 'conversion-rank-tied'
   | 'inline-ns-ambiguous'
@@ -24,6 +25,11 @@ export type ResolutionSuppressionReason =
    *  than as exact, since a dropped site's callee is by definition unknown
    *  and cannot be attributed to any target. */
   | 'receiver-unresolved'
+  /** A free call whose name is blocked because its bindings compete and the
+   *  provider declined to pick one (`NameClaim.competing`). The missing edge is
+   *  intended; recording the drop lets `impact()`/`context()` report the lost
+   *  caller as a lower bound. See `summarizeCompetingBindingDrops`. */
+  | 'competing-binding-barrier'
   /** DART-11 — the receiver is a bare name whose NEAREST binder declares it
    *  without a type, so the type walk stopped there instead of borrowing an
    *  enclosing scope's type for the same spelling. `declineDetail` says why
@@ -63,6 +69,8 @@ export type ResolutionOutcome =
        * qualified namespace resolver returns only an `ambiguous` sentinel.
        */
       readonly candidateIds: readonly string[];
+      /** Provider-qualified binary declaration for an external-call-target. */
+      readonly externalTarget?: string;
       /** Public graph identities, kept separate from scope definition IDs. */
       readonly candidateGraphIds?: readonly string[];
       /** Public graph identities of the candidates' declaring types. */

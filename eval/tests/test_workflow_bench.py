@@ -214,7 +214,7 @@ def test_eval_ci_uses_locked_uv_and_blocking_native_containment_jobs():
         step for step in containment["steps"] if str(step.get("uses", "")).startswith("actions/setup-node@")
     )
     claude_lock = json.loads((repo_root / ".github" / "claude-canary-runtime" / "package-lock.json").read_text())
-    setup_uv = "astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2"
+    setup_uv = "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d"
     assert workflow.count(setup_uv) >= 3
     assert workflow.count("version: '0.11.23'") >= 3
     assert workflow.count("uv run --locked --extra dev python -m pytest") >= 3
@@ -293,6 +293,7 @@ def test_eval_ci_uses_locked_uv_and_blocking_native_containment_jobs():
         "tests/test_oracle_assets.py::test_hidden_vitest_config_executes_sibling_oracle_against_candidate_checkout",
         "tests/test_oracle_assets.py::test_shipped_oracles_reject_task_base_and_accept_reference_fixes",
         "tests/test_oracle_assets.py::test_in_flight_retry_oracle_rejects_startup_only_repairs",
+        "tests/test_oracle_assets.py::test_list_repos_oracle_rejects_a_filter_on_the_repository_path",
         "-q",
         '--junitxml="$JUNIT_REPORT"',
     ]
@@ -318,6 +319,22 @@ def ci_test_jobs():
     return workflow["jobs"]
 
 
+def test_eval_preflight_collects_evidence_after_pytest_failure(ci_test_jobs):
+    steps = ci_test_jobs["eval-tests"]["steps"]
+    uv = next(step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@"))
+    pytest_step = next(step for step in steps if "python -m pytest" in step.get("run", ""))
+    setup = next(step for step in steps if step.get("uses") == "./.github/actions/setup-gitnexus")
+    preflight = next(step for step in steps if step.get("name") == "Exercise real workflow evidence preflight")
+    upload = next(step for step in steps if step.get("with", {}).get("name") == "execution-preflight")
+
+    assert steps.index(pytest_step) < steps.index(setup) < steps.index(preflight) < steps.index(upload)
+    assert not pytest_step.get("continue-on-error", False)
+    assert setup["if"] == "${{ !cancelled() && steps." + uv["id"] + ".outcome == 'success' }}"
+    assert preflight["if"] == "${{ !cancelled() && steps." + setup["id"] + ".outcome == 'success' }}"
+    outcome = f"steps.{preflight['id']}.outcome"
+    assert upload["if"] == "${{ !cancelled() && (" + outcome + " == 'success' || " + outcome + " == 'failure') }}"
+
+
 def test_platform_ci_preserves_required_check_names_with_complete_execution_gates(ci_test_jobs):
     jobs = ci_test_jobs
     gate = jobs["protected-platform-checks"]
@@ -329,7 +346,7 @@ def test_platform_ci_preserves_required_check_names_with_complete_execution_gate
     }
     assert names == {
         f"tests / {platform} (platform-sensitive) {check}/3"
-        for platform in ("windows-latest", "macos-latest")
+        for platform in ("windows-latest", "macos-26")
         for check in (1, 2, 3)
     }
     plan = next(step["run"] for step in jobs["shard-plan"]["steps"] if step.get("id") == "gen")
@@ -345,7 +362,7 @@ def test_platform_ci_preserves_required_check_names_with_complete_execution_gate
     }
     assert names.isdisjoint(native_names)
     assert set(gate["needs"]) == {"cross-platform", "test-completeness", "scope-resolution-benchmark"}
-    assert gate["if"] == "always()"
+    assert gate["if"] == "always() && fromJSON(inputs.plan).release"
     assert not gate.get("continue-on-error", False)
     assert not jobs["cross-platform"].get("continue-on-error", False)
     assert not jobs["test-completeness"].get("continue-on-error", False)
@@ -406,8 +423,9 @@ def test_test_artifact_retries_cannot_hide_missing_evidence(ci_test_jobs):
     artifact_names = set()
     for job in ci_test_jobs.values():
         for step in job.get("steps", []):
-            assert not step.get("uses", "").startswith("actions/upload-artifact@")
-            if step.get("uses") != "./.github/actions/upload-test-artifact":
+            uses = step.get("uses", "")
+            assert not uses.startswith("actions/upload-artifact@"), "Use the evidence uploader"
+            if uses != "./.github/actions/upload-test-artifact":
                 continue
             name = step["with"]["name"]
             assert name not in artifact_names, f"Retry could overwrite another job: {name}"
@@ -445,13 +463,27 @@ def test_test_artifact_download_retries_require_a_verified_artifact():
     assert len({step["uses"] for step in (first, second, final)}) == 1
     for step in (first, second, final):
         assert re.fullmatch(r"actions/download-artifact@[a-f0-9]{40}", step["uses"])
-        # Every attempt must fetch and verify the same artifact in this run;
-        # no pattern, alternate run, or relaxed digest check may substitute it.
+        # Every attempt must verify the same named artifact in the same source run.
         assert step["with"] == {
             "name": "${{ inputs.name }}",
             "path": "${{ inputs.path }}",
+            "run-id": "${{ inputs.run-id || github.run_id }}",
+            "github-token": "${{ inputs.run-id && github.token || '' }}",
             "digest-mismatch": "error",
         }
+
+
+@pytest.mark.parametrize(("job", "name"), [
+    ("coverage-merge", "coverage-reports"),
+    ("test-completeness", "execution-pytest-locked"),
+    ("test-completeness", "execution-preflight"),
+])
+def test_reused_artifacts_retry_the_verified_pr_run(ci_test_jobs, job, name):
+    steps = [step for step in ci_test_jobs[job]["steps"]
+             if step.get("with", {}).get("name") == name and "Download verified PR" in step.get("name", "")]
+    assert len(steps) == 1
+    assert steps[0]["uses"] == "./.github/actions/download-test-artifact"
+    assert steps[0]["with"]["run-id"] == "${{ fromJSON(inputs.plan).source }}"
 
 
 @pytest.mark.parametrize("job_name", ["tests", "coverage-merge", "shard-plan", "cross-platform", "native-timings"])
