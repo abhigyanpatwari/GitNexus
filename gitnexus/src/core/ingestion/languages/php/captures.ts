@@ -190,6 +190,7 @@ export function emitPhpScopeCaptures(
   // Its matches are still appended in the original order after the loop.
   const walked = synthesizePhpTreeWalkCaptures(tree.rootNode);
   for (const id of walked.docPropertyAnchorIds) typedPropertyAnchorIds.add(id);
+  const hiddenOuterVariables = phpHiddenOuterVariables(tree.rootNode);
 
   for (const m of rawMatches) {
     // Group captures by their tag name. Tree-sitter strips the leading
@@ -325,6 +326,13 @@ export function emitPhpScopeCaptures(
       const declinedMask =
         fnNode === null ? undefined : phpDeclinedDocParamsCapture(fnNode, docParams);
       if (declinedMask !== undefined) grouped[PHP_DECLINED_DOC_PARAMS_TAG] = declinedMask;
+      const hidden = fnNode === null ? undefined : hiddenOuterVariables.get(fnNode.id);
+      if (hidden !== undefined)
+        grouped['@scope.lexical-names'] = syntheticCapture(
+          '@scope.lexical-names',
+          fnNode!,
+          JSON.stringify(hidden),
+        );
       out.push(grouped);
       if (fnNode !== null) {
         for (const synth of synthesizePhpReceiverBinding(fnNode)) {
@@ -885,6 +893,79 @@ const PHP_REBINDING_NODE_TYPES: readonly string[] = [
   'by_ref',
   'reference_modifier',
 ];
+
+/**
+ * The variables each callable cannot see from its enclosing scopes, for its
+ * `@scope.lexical-names` (#4483), keyed by the callable node's id.
+ *
+ * A PHP function, method or closure body sees none of the variables of the
+ * code around it: `$x = new A();` at file level (or in an enclosing function)
+ * is a different variable from a function's own `$x`, read or written. Only
+ * `global $x` reaches the file-level one, and a closure's `use ($x)` copies the
+ * enclosing one. The lexical walk would otherwise climb from the function to
+ * the binding around it and type an untyped (or never assigned) local with it.
+ *
+ * So each callable lists, as names it owns, every variable an enclosing scope
+ * binds, except its own `global` and `use` names and `$this`. An arrow
+ * function reads the enclosing variables by value, so it hides only the names
+ * it binds itself (its parameters). Names no enclosing scope binds stay off
+ * the list, so a receiver nothing could type keeps its fallbacks.
+ */
+function phpHiddenOuterVariables(root: SyntaxNode): ReadonlyMap<number, readonly string[]> {
+  const hidden = new Map<number, readonly string[]>();
+  const callables = root.descendantsOfType([...FUNCTION_NODE_TYPES]);
+  if (callables.length === 0) return hidden;
+  const callableIds = new Set(callables.map((node) => node.id));
+  const scopeOf = (node: SyntaxNode): number => {
+    for (let current = node.parent; current !== null; current = current.parent)
+      if (callableIds.has(current.id)) return current.id;
+    return root.id;
+  };
+  const bound = new Map<number, Set<string>>();
+  const ownedElsewhere = new Map<number, Set<string>>();
+  const addTo = (map: Map<number, Set<string>>, id: number): Set<string> => {
+    let names = map.get(id);
+    if (names === undefined) map.set(id, (names = new Set()));
+    return names;
+  };
+  for (const node of root.descendantsOfType([
+    ...PHP_REBINDING_NODE_TYPES,
+    'anonymous_function_use_clause',
+  ])) {
+    const scope = scopeOf(node);
+    if (node.type === 'anonymous_function_use_clause') {
+      // `use ($x, &$y)` names the enclosing variables the closure takes.
+      const used = new Set<string>();
+      collectChildBindings(node, used);
+      for (const name of used) addTo(ownedElsewhere, scope).add(name);
+      for (const name of used) addTo(bound, scope).add(name);
+    } else {
+      collectReboundNames(node, addTo(bound, scope));
+      // `global $x` is the file-level variable itself.
+      if (node.type === 'global_declaration')
+        collectChildBindings(node, addTo(ownedElsewhere, scope));
+    }
+  }
+  // Pre-order: an enclosing callable is visited before the ones it contains.
+  const visible = new Map<number, ReadonlySet<string>>([
+    [root.id, bound.get(root.id) ?? new Set()],
+  ]);
+  for (const callable of callables) {
+    const outer = visible.get(scopeOf(callable)) ?? new Set<string>();
+    const own = bound.get(callable.id) ?? new Set<string>();
+    const names: string[] = [];
+    if (callable.type === 'arrow_function') {
+      for (const name of own) if (outer.has(name)) names.push(name);
+    } else {
+      const excluded = ownedElsewhere.get(callable.id);
+      for (const name of outer)
+        if (name !== '$this' && excluded?.has(name) !== true) names.push(name);
+    }
+    if (names.length > 0) hidden.set(callable.id, names.sort());
+    visible.set(callable.id, own.size === 0 ? outer : new Set([...outer, ...own]));
+  }
+  return hidden;
+}
 
 /**
  * Callee spellings `phpBodyWriteFacts` must inspect. A call can only reach
