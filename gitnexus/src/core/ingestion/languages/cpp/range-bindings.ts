@@ -13,9 +13,10 @@ import { logger } from '../../../logger.js';
  *   2. `for (auto& [key, user] : userMap)` — structured binding
  *   3. `for (auto& user : *usersPtr)` — dereference range-for
  *
- * Strategy: look up the range source variable's type in scope
- * typeBindings, extract the last template argument as the element
- * type, and inject a typeBinding for the loop variable.
+ * Strategy: read the range source parameter's declared type from the
+ * enclosing function or lambda, extract the last template argument as the
+ * element type, and inject a typeBinding for the loop variable on the loop's
+ * own block scope.
  */
 export function populateCppRangeBindings(
   parsedFiles: readonly ParsedFile[],
@@ -54,14 +55,7 @@ export function populateCppRangeBindings(
       }
     }
 
-    const moduleScope = parsed.scopes.find((s) => s.kind === 'Module');
-    if (moduleScope === undefined) continue;
-
-    const scopeMap = new Map(parsed.scopes.map((s) => [s.id, s]));
-
-    // Build a map from parameter name → AST parameter_declaration node
-    // so we can extract the un-normalized template type from the AST.
-    const paramTypeMap = buildParamTemplateMap(tree.rootNode);
+    const scopesByRange = new Map(parsed.scopes.map((s) => [rangeKeyOfScope(s), s]));
 
     for (const rangeNode of tree.rootNode.descendantsOfType('for_range_loop')) {
       // Get the declarator (loop variable)
@@ -80,23 +74,27 @@ export function populateCppRangeBindings(
       const sourceVarName = extractSourceVarName(right);
       if (sourceVarName === null) continue;
 
-      // Look up the source variable's full template type from the AST
-      // (scope typeBindings have been normalized and lost template params)
-      const fullType = paramTypeMap.get(sourceVarName);
+      // Look up the source variable's full template type from the enclosing
+      // function's own parameters (scope typeBindings have been normalized
+      // and lost template params)
+      const fullType = findParamTemplateType(rangeNode, sourceVarName);
       if (fullType === undefined) continue;
 
       // Extract element type from the container type
       const elementType = extractCppElementType(fullType);
       if (elementType === null) continue;
 
-      // Find the enclosing function scope
-      const functionScope = findEnclosingFunctionScope(rangeNode, scopeMap);
-      const targetScope = functionScope ?? moduleScope;
+      // The loop variable is scoped to the loop: bind it on the loop's own
+      // block scope (`(for_range_loop) @scope.block`) so it neither replaces a
+      // same-named parameter nor leaks into the function or module.
+      const targetScope = scopesByRange.get(nodeRangeKey(rangeNode));
+      if (targetScope === undefined) continue;
       const mutable = targetScope.typeBindings as Map<string, TypeRef>;
 
       // For structured binding [key, user], bind the last identifier to the element type
       // For simple range-for, bind the single variable
       const bindVar = varNames[varNames.length - 1];
+      if (mutable.has(bindVar)) continue;
       mutable.set(bindVar, {
         rawName: elementType,
         declaredAtScope: targetScope.id,
@@ -111,39 +109,88 @@ interface TsNode {
   readonly type: string;
   readonly text: string;
   readonly childCount: number;
+  readonly isNamed: boolean;
+  readonly parent: TsNode | null;
+  readonly startPosition: { readonly row: number; readonly column: number };
+  readonly endPosition: { readonly row: number; readonly column: number };
   child(index: number): TsNode | null;
   descendantsOfType(type: string): readonly TsNode[];
   childForFieldName(name: string): TsNode | null;
 }
 
-/**
- * Build a map from parameter name → full (un-normalized) type text
- * by walking the AST for all `parameter_declaration` nodes.
- *
- * This bypasses `normalizeCppTypeName` which strips template params,
- * giving us the raw `std::vector<User>` text needed for element-type
- * extraction.
- */
-function buildParamTemplateMap(rootNode: TsNode): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const paramNode of rootNode.descendantsOfType('parameter_declaration')) {
-    const typeNode = paramNode.childForFieldName('type');
-    if (typeNode === null) continue;
+const FUNCTION_LIKE_TYPES: ReadonlySet<string> = new Set([
+  'function_definition',
+  'lambda_expression',
+]);
+const PARAM_TYPES: ReadonlySet<string> = new Set([
+  'parameter_declaration',
+  'optional_parameter_declaration',
+]);
 
-    // Extract the parameter name from the declarator subtree.
-    // The declarator may be: identifier, reference_declarator > identifier,
-    // or pointer_declarator > identifier.
-    const declNode = paramNode.childForFieldName('declarator');
-    if (declNode === null) continue;
+/** Scope ranges use 1-based lines and 0-based columns; tree-sitter rows are 0-based. */
+function nodeRangeKey(node: TsNode): string {
+  return `${node.startPosition.row + 1}:${node.startPosition.column}-${node.endPosition.row + 1}:${node.endPosition.column}`;
+}
 
-    const idents = declNode.descendantsOfType('identifier');
-    if (idents.length === 0) continue;
-    const paramName = idents[idents.length - 1].text;
+function rangeKeyOfScope(scope: Scope): string {
+  return `${scope.range.startLine}:${scope.range.startCol}-${scope.range.endLine}:${scope.range.endCol}`;
+}
 
-    // Use the full type node text (preserving template params)
-    map.set(paramName, typeNode.text);
+/** The `parameter_list` of a function definition or lambda, if any. */
+function parameterListOf(fn: TsNode): TsNode | null {
+  let decl = fn.childForFieldName('declarator');
+  // Unwrap pointer/reference declarators around the function declarator
+  // (`User* f(...)`, `const User& f(...)`).
+  while (
+    decl !== null &&
+    decl.type !== 'function_declarator' &&
+    decl.type !== 'abstract_function_declarator'
+  ) {
+    decl = innerDeclarator(decl);
   }
-  return map;
+  return decl?.childForFieldName('parameters') ?? null;
+}
+
+/**
+ * The declarator a pointer or reference declarator wraps. `pointer_declarator`
+ * exposes it as the `declarator` field; `reference_declarator` has no fields,
+ * so take its last named child (the one after `&` / `&&`).
+ */
+function innerDeclarator(decl: TsNode): TsNode | null {
+  const field = decl.childForFieldName('declarator');
+  if (field !== null || decl.type !== 'reference_declarator') return field;
+  for (let i = decl.childCount - 1; i >= 0; i--) {
+    const child = decl.child(i);
+    if (child !== null && child.isNamed) return child;
+  }
+  return null;
+}
+
+/**
+ * The full (un-normalized) type text of parameter `name`, e.g.
+ * `std::vector<User>`, from the nearest enclosing function or lambda that
+ * declares it. This bypasses `normalizeCppTypeName`, which strips template
+ * params. Walking outward lets a lambda read a captured outer parameter.
+ */
+function findParamTemplateType(node: TsNode, name: string): string | undefined {
+  for (let fn = node.parent; fn !== null; fn = fn.parent) {
+    if (!FUNCTION_LIKE_TYPES.has(fn.type)) continue;
+    const params = parameterListOf(fn);
+    if (params === null) continue;
+    for (let i = 0; i < params.childCount; i++) {
+      const param = params.child(i);
+      if (param === null || !PARAM_TYPES.has(param.type)) continue;
+      const typeNode = param.childForFieldName('type');
+      // The declarator may be: identifier, reference_declarator > identifier,
+      // or pointer_declarator > identifier.
+      const declNode = param.childForFieldName('declarator');
+      if (typeNode === null || declNode === null) continue;
+      const idents =
+        declNode.type === 'identifier' ? [declNode] : declNode.descendantsOfType('identifier');
+      if (idents.length > 0 && idents[idents.length - 1].text === name) return typeNode.text;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -237,36 +284,4 @@ function extractCppElementType(rawType: string): string | null {
   }
 
   return elementType || null;
-}
-
-/**
- * Find the enclosing Function scope for a tree-sitter node by
- * walking up the AST and matching source positions.
- */
-function findEnclosingFunctionScope(
-  node: unknown,
-  scopeMap: ReadonlyMap<string, Scope>,
-): Scope | null {
-  const tsNode = node as {
-    readonly parent: unknown;
-    readonly type: string;
-    readonly startPosition: { readonly row: number; readonly column: number };
-  };
-  let current: typeof tsNode | null = tsNode;
-  while (current !== null) {
-    if (current.type === 'function_definition') {
-      for (const scope of scopeMap.values()) {
-        if (
-          scope.kind === 'Function' &&
-          scope.range.startLine === current.startPosition.row &&
-          scope.range.startCol === current.startPosition.column
-        ) {
-          return scope;
-        }
-      }
-      break;
-    }
-    current = (current.parent as typeof tsNode) ?? null;
-  }
-  return null;
 }
