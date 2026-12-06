@@ -2,8 +2,10 @@
  * Go — a local or range variable that reuses a parameter's name types the
  * receiver only where Go scopes it (#4483).
  *
- * Go forbids redeclaring a parameter in the function's top block, but an inner
- * block may (`if ... { l := GUser{} }`), and so may a for statement
+ * Go cannot shadow a parameter in the function's top block, which shares the
+ * parameters' scope: `l, fresh := ...` there redeclares `l`, reusing the
+ * parameter and its type, and a lone `l := ...` does not compile. An inner
+ * block may shadow it (`if ... { l := GUser{} }`), and so may a for statement
  * (`for _, l := range xs`), whose range variables are scoped to the loop. The
  * range binding used to be written onto the enclosing FUNCTION scope, which
  * overwrote the parameter's type for the whole body: the calls before and after
