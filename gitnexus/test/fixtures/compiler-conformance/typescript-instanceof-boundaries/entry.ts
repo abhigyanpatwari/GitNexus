@@ -157,3 +157,27 @@ export function resetChain(repo: Key | Other | Value, replacement: Key | Other |
     else repo.save();
   }
 }
+// A write keeps a non-union declared type: every call below is Base.run.
+export function declaredWrite(value: Base) {
+  value = new Second();
+  value.run();
+}
+function makeSecond(): Second { return new Second(); }
+export function declaredCallWrite(value: Base) {
+  value = makeSecond();
+  value.run();
+}
+export function declaredAliasWrite(value: Base, other: Second) {
+  value = other;
+  value.run();
+}
+export function declaredBranchWrite(value: Base, flag: boolean) {
+  if (flag) {
+    value = new Second();
+  }
+  value.run();
+}
+export function declaredLoopWrite(value: Base, values: Second[]) {
+  for (value of values) {}
+  value.run();
+}

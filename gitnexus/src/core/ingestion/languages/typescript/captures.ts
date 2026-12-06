@@ -315,6 +315,22 @@ function isStaticMethodThis(thisNode: SyntaxNode): boolean {
   return hasKeyword(method, 'static');
 }
 
+/**
+ * A type-binding anchor that assigns an existing variable instead of declaring
+ * one: `repo = new Value()`, `repo = make()`, `repo = other`, or a for-of/in
+ * loop with no `const`/`let`/`var`. The variable keeps its declared type
+ * (#4483).
+ */
+function isTsVariableWrite(anchor: SyntaxNode): boolean {
+  if (anchor.type === 'assignment_expression')
+    return anchor.childForFieldName('left')?.type === 'identifier';
+  return (
+    anchor.type === 'for_in_statement' &&
+    anchor.childForFieldName('kind') === null &&
+    anchor.childForFieldName('left')?.type === 'identifier'
+  );
+}
+
 /** The class-field declaration node a field `@type-binding.*` match anchors on
  *  in TypeScript/TSX. JavaScript spells the same construct `field_definition`
  *  and passes its own set in — the predicate below is shared because both
@@ -897,6 +913,14 @@ export function emitTsScopeCaptures(
       )
     ) {
       continue;
+    }
+
+    // `repo = new Value()` and `for (repo of values)` write a variable that
+    // keeps its declared type, so they never take over a parameter (#4483).
+    const writeNode =
+      groupedNodes['@type-binding.constructor'] ?? groupedNodes['@type-binding.alias'];
+    if (writeNode !== undefined && isTsVariableWrite(writeNode)) {
+      grouped['@type-binding.write'] = syntheticCapture('@type-binding.write', writeNode, '');
     }
 
     // #1876: drop @declaration.function for array higher-order-method

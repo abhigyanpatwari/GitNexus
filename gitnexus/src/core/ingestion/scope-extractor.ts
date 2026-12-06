@@ -1348,11 +1348,13 @@ function pass4CollectTypeBindings(
     if (byName === undefined) written.set(host, (byName = new Map()));
     const extent = match['@type-binding.extent']?.range;
     const resume = match['@type-binding.resume']?.range;
+    const write = match['@type-binding.write'] !== undefined;
     const entry: WrittenTypeBinding = {
       typeRef,
       ...(extent === undefined ? {} : { extent }),
       ...(resume === undefined ? {} : { resume }),
       ...(untyped ? { untyped: true as const } : {}),
+      ...(write ? { write: true as const } : {}),
     };
     const list = byName.get(parsed.boundName);
     if (list === undefined) byName.set(parsed.boundName, [entry]);
@@ -1367,7 +1369,9 @@ function pass4CollectTypeBindings(
       // Only block-confined facts: the name has no scope-wide fact at all.
       if (split.primary === undefined) host.typeBindings.delete(name);
       else host.typeBindings.set(name, split.primary);
-      (host.typeBindingTakeovers ??= new Map()).set(name, split.takeovers);
+      // None when the parameter's only later facts are writes.
+      if (split.takeovers.length > 0)
+        (host.typeBindingTakeovers ??= new Map()).set(name, split.takeovers);
     }
   }
 
@@ -1415,6 +1419,9 @@ interface WrittenTypeBinding {
   readonly resume?: Range;
   /** `@type-binding.untyped`: the declaration's value has no known type. */
   readonly untyped?: true;
+  /** `@type-binding.write`: an assignment to a variable that keeps its
+   *  declared type, which declares nothing. */
+  readonly write?: true;
 }
 
 /** The fact owns the name only over a span: confined, or resumed after a join. */
@@ -1458,7 +1465,9 @@ function splitParameter(
   }
   const parameterRange = parameter?.bindingRange;
   if (parameter === undefined || parameterRange === undefined) return undefined;
-  const later = open.filter((entry) => entry.typeRef !== parameter);
+  // A write to the parameter that keeps its declared type declares nothing:
+  // it neither takes over the name nor blocks a later declaration.
+  const later = open.filter((entry) => entry.typeRef !== parameter && entry.write !== true);
   for (const { typeRef } of later) {
     const range = typeRef.bindingRange;
     if (
@@ -1495,7 +1504,10 @@ function splitParameter(
  *   - a match with `@type-binding.resume` continues a declaration after the
  *     statement whose arm confined it: it owns the name from the end of that
  *     statement, so sibling arms keep the earlier fact;
- *   - an `@type-binding.untyped` declaration owns its span with no type.
+ *   - an `@type-binding.untyped` declaration owns its span with no type;
+ *   - an `@type-binding.write` fact is an assignment in a language where a
+ *     variable keeps its declared type (`l = User()` for `l: Address`): it
+ *     declares nothing, so the parameter keeps the name.
  *
  * Returns `undefined`, leaving the strength rule's answer, when neither
  * applies, or when a confined fact is not a local declaration.
@@ -2279,6 +2291,8 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   // the marker for a declaration with no known type (#4483).
   '@type-binding.resume',
   '@type-binding.untyped',
+  // An assignment that keeps the variable's declared type (#4483).
+  '@type-binding.write',
   '@reference.name',
   '@reference.caller-scope',
   '@reference.lookup-scope',

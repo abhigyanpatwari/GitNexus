@@ -643,6 +643,7 @@ describe('Pass 4: parameter takeovers', () => {
     '@type-binding.extent',
     '@type-binding.resume',
     '@type-binding.untyped',
+    '@type-binding.write',
   ]);
   /** One type-binding match; the anchor text spells `name:Type:source`. */
   const binding = (
@@ -779,6 +780,24 @@ describe('Pass 4: parameter takeovers', () => {
     expect(takeovers).toHaveLength(1);
     expect(takeovers![0]!.from).toEqual({ startLine: 7, startCol: 20 });
     expect('type' in takeovers![0]!).toBe(false);
+  });
+
+  it('keeps the parameter across an @type-binding.write, which declares nothing', () => {
+    const write: CaptureMatch = {
+      ...binding('constructor', 'l:User:constructor-inferred', LOCAL),
+      '@type-binding.write': cap('@type-binding.write', ...LOCAL),
+    };
+    const param = binding('parameter', 'l:Address:parameter-annotation', PARAM);
+    const fn = fnScope(param, write);
+    expect(fn.typeBindings.get('l')?.rawName).toBe('Address');
+    expect(fn.typeBindingTakeovers).toBeUndefined();
+    // A later declaration still takes over; the write before it is not one.
+    const later = binding('constructor', 'l:Later:constructor-inferred', [9, 4, 9, 20]);
+    const withLater = fnScope(param, write, later);
+    expect(withLater.typeBindings.get('l')?.rawName).toBe('Address');
+    expect(withLater.typeBindingTakeovers?.get('l')?.map((t) => t.type?.rawName)).toEqual([
+      'Later',
+    ]);
   });
 
   it('never makes an @type-binding.untyped declaration the scope fact', () => {
