@@ -1,4 +1,4 @@
-import { typeBindingAt } from 'gitnexus-shared';
+import { nameClaimsFor, typeBindingAt } from 'gitnexus-shared';
 import type { ParsedFile, Scope, TypeBindingTakeover, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { getGoParser } from './query.js';
@@ -251,7 +251,11 @@ function hideUntypedRangeVariables(
  * the package, so at module scope its position does not matter. In a loop
  * body whose own declaration took the name over from the range variable
  * (`yieldToBodyDeclaration`), the range variable is in effect from the start
- * of the body and the declaration from its end.
+ * of the body and the declaration from its end. A function body's short
+ * declaration that lists a parameter (`xs, n := f(), 1`) reuses it rather
+ * than declaring a local: its claim redirects the name to the function's
+ * scope (`collectGoLocalNameClaims`), so the walk skips the body and reads
+ * the parameter's declared type there.
  */
 function enclosingTypeBinding(
   id: Scope['parent'],
@@ -260,6 +264,11 @@ function enclosingTypeBinding(
   at: { readonly startLine: number; readonly startCol: number },
 ): TypeRef | undefined {
   for (let scope = id === null ? undefined : scopeMap.get(id); scope !== undefined; ) {
+    if (nameClaimsFor(scope, name).some((claim) => claim.redirect === 'enclosing-function')) {
+      // The claimed block is the function's body; its parent is the function.
+      scope = scope.parent === null ? undefined : scopeMap.get(scope.parent);
+      continue;
+    }
     const locals = scope.bindings.get(name)?.filter((ref) => ref.origin === 'local') ?? [];
     const declaredBefore = locals.some(
       (ref) =>

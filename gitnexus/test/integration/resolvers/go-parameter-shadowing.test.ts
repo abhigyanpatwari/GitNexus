@@ -512,6 +512,28 @@ func (u GUser) topBlockReuseReceiver() {
 	u.Save()
 	_ = fresh
 }
+
+func topBlockReuseRange(xs []GUser) {
+	xs, n := ext.LoadAll(), 1
+	for _, x := range xs {
+		x.Save()
+	}
+	_ = n
+}
+
+func topBlockReuseRangeKeyValue(xs []GUser, l GAddress) {
+	xs, n := ext.LoadAll(), 1
+	for l := range xs {
+		l.Save()
+	}
+	if n > 0 {
+		for i, x := range xs {
+			x.Before()
+			_ = i
+		}
+	}
+	l.After()
+}
 `;
 
 const method = (name: string) => `Method:${FILE}:${name}#0`;
@@ -784,5 +806,19 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     expect(methodTargets('topBlockReuseReceiver', method('GUser.topBlockReuseReceiver'))).toEqual([
       method('GUser.Save'),
     ]);
+  });
+
+  it('a range over a reused parameter reads its declared type', () => {
+    // `xs, n := ext.LoadAll(), 1` assigns to the parameter `xs`, so ranging
+    // over `xs` still yields `GUser` elements.
+    expect(methodTargets('topBlockReuseRange')).toEqual([method('GUser.Save')]);
+  });
+
+  it('a range over a reused parameter gives the index and the element their own types', () => {
+    // The lone variable over a slice is its int index, with no methods; the
+    // second variable is the element, also from a nested block.
+    expect(methodTargets('topBlockReuseRangeKeyValue')).toEqual(
+      [method('GAddress.After'), method('GUser.Before')].sort(),
+    );
   });
 });
