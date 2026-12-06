@@ -320,17 +320,21 @@ function bindsTarget(fn: Region, branch: Branch, name: string): boolean {
  * of the handlers. Something before any jump can raise: `suppress` may
  * swallow that, and a `try` body's handlers and `finally` follow it. The
  * jump itself goes on past them, so it lands in the `try` only through a
- * handler that finishes normally or ends with `break` or `continue`, which
- * carries the rebinding on into the loop around the `try`.
+ * handler that finishes normally, or a handler or `finally` with a `break`
+ * or `continue` anywhere in it, which carries the rebinding on into the loop
+ * around the `try`.
  */
 function landsIn(branch: Branch, jump: Jump): boolean {
   if (branch.kind === 'loop') return jump === 'break' || jump === 'continue';
   if (branch.kind === 'suppress') return true;
   if (branch.kind === 'try')
-    return (branch.handlers ?? []).some((handler) => {
-      const ending = jumpEnding(armBlock(handler));
-      return ending === undefined || ending === 'break' || ending === 'continue';
-    });
+    return (
+      (branch.handlers ?? []).some((handler) => {
+        const block = armBlock(handler);
+        return jumpEnding(block) === undefined || (block !== null && jumpsToLoop(block));
+      }) ||
+      (branch.final !== undefined && jumpsToLoop(branch.final))
+    );
   return branch.final !== undefined;
 }
 
@@ -620,11 +624,24 @@ const BREAK_CONTAINERS = new Set([
  * nested function or class has no loop around it.
  */
 function breaksOutOf(body: SyntaxNode): boolean {
+  return reachesLoop(body, BREAK);
+}
+
+/** Can a `break` or `continue` in `body` reach the loop around it (`breaksOutOf`)? */
+function jumpsToLoop(body: SyntaxNode): boolean {
+  return reachesLoop(body, LOOP_JUMPS);
+}
+
+const BREAK: ReadonlySet<string> = new Set(['break_statement']);
+const LOOP_JUMPS: ReadonlySet<string> = new Set(['break_statement', 'continue_statement']);
+
+/** Does `body` hold a statement of `types` that leaves to the loop around `body`? */
+function reachesLoop(body: SyntaxNode, types: ReadonlySet<string>): boolean {
   // An explicit stack: statement nesting is input-controlled.
   const pending: SyntaxNode[] = [body];
   for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
     for (const child of node.namedChildren) {
-      if (child.type === 'break_statement') return true;
+      if (types.has(child.type)) return true;
       if (child.type === 'for_statement' || child.type === 'while_statement') {
         const orElse = child.childForFieldName('alternative');
         if (orElse !== null) pending.push(orElse);

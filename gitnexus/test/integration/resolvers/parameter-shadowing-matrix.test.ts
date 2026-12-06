@@ -397,6 +397,44 @@ def try_body_returns_handler_breaks(l: Address, xs: list[int]):
     l.save()
 
 
+def try_body_returns_handler_breaks_inside(l: Address, xs: list[int], c: bool):
+    for x in xs:
+        try:
+            l = PUser()
+            l.after()
+            return
+        except ValueError:
+            if c:
+                break
+            return
+    l.save()
+
+
+def try_body_returns_handler_continues_inside(l: Address, xs: list[int], c: bool):
+    for x in xs:
+        l.before()
+        try:
+            l = PUser()
+            l.after()
+            return
+        except ValueError:
+            if c:
+                continue
+            raise
+    l.save()
+
+
+def try_body_returns_finally_breaks(l: Address, xs: list[int]):
+    for x in xs:
+        try:
+            l = PUser()
+            l.after()
+            return
+        finally:
+            break
+    l.save()
+
+
 def try_body_returns_handler_continues(l: Address, xs: list[int]):
     for x in xs:
         l.before()
@@ -1323,6 +1361,29 @@ const CASES: readonly LanguageCase[] = [
         // rebinding on: untyped at the top of the body and after the loop.
         name: 'breaking-try-body-untyped-in-loop-through-continuing-handler',
         callerId: `Function:${PY_FILE}:try_body_breaks_handler_continues`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.after')],
+        status: 'resolves',
+      },
+      {
+        // A `break` inside the handler, not at its end, still carries the
+        // rebinding past the loop: untyped after it.
+        name: 'returning-try-body-untyped-after-loop-through-nested-handler-break',
+        callerId: `Function:${PY_FILE}:try_body_returns_handler_breaks_inside`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.after')],
+        status: 'resolves',
+      },
+      {
+        // A `continue` inside the handler runs the loop again with the
+        // rebinding: untyped at the top of the body and after the loop.
+        name: 'returning-try-body-untyped-in-loop-through-nested-handler-continue',
+        callerId: `Function:${PY_FILE}:try_body_returns_handler_continues_inside`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.after')],
+        status: 'resolves',
+      },
+      {
+        // A `break` in the `finally` cancels the `return`: untyped after the loop.
+        name: 'returning-try-body-untyped-after-loop-through-finally-break',
+        callerId: `Function:${PY_FILE}:try_body_returns_finally_breaks`,
         targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.after')],
         status: 'resolves',
       },
