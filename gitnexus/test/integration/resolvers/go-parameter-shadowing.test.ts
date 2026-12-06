@@ -30,6 +30,8 @@ const FILE = 'main.go';
 
 const SOURCE = `package main
 
+import "example.com/ext"
+
 type GUser struct{}
 
 func (u GUser) Save()   {}
@@ -284,10 +286,11 @@ func bodyUsesBeforeRedeclare(xs []GUser) {
 	}
 }
 
-func bodyUsesBeforeUntypedRedeclare(xs []GUser, ch chan GAddress) {
+// ext.Load returns a type from outside the repository: the index cannot type it.
+func bodyUsesBeforeUntypedRedeclare(xs []GUser) {
 	for _, l := range xs {
 		l.Save()
-		l := <-ch
+		l := ext.Load()
 		l.After()
 	}
 }
