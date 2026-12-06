@@ -12,6 +12,7 @@ import { describe, expect, it } from 'vitest';
 import {
   populateSwiftTargetSiblings,
   swiftCanAccessFile,
+  swiftModuleFilesOf,
 } from '../../../../src/core/ingestion/languages/swift/target-siblings.js';
 import { mirrorSwiftSiblingTypeBindings } from '../../../../src/core/ingestion/languages/swift/sibling-type-bindings.js';
 import type { ScopeResolutionIndexes } from '../../../../src/core/ingestion/model/scope-resolution-indexes.js';
@@ -62,6 +63,61 @@ function parsedFile(
 
 describe('Swift target sibling visibility', () => {
   it.each([
+    ['.', '.', true, true],
+    ['.', 'Packages/Core', true, false],
+    [undefined, undefined, true, false],
+    ['.', '.', false, false],
+  ])(
+    'checks package identity and imports (%s, %s, %s)',
+    (callerRoot, targetRoot, imported, expected) => {
+      const caller = parsedFile('Sources/App/Caller.swift', [], new Map(), []);
+      const target = parsedFile('Sources/Core/Helper.swift', [], new Map(), []);
+      const imports = new Map<ScopeId, readonly ImportEdge[]>();
+      if (imported)
+        imports.set(caller.moduleScope, [
+          {
+            kind: 'namespace',
+            localName: 'Core',
+            targetExportedName: '*',
+            targetFile: target.filePath,
+          },
+        ]);
+      const indexes = {
+        ...makeIndexes([], new Map()),
+        moduleScopes: buildModuleScopeIndex([
+          { filePath: caller.filePath, moduleScopeId: caller.moduleScope },
+          { filePath: target.filePath, moduleScopeId: target.moduleScope },
+        ]),
+        imports: createEagerImportVisibility(imports),
+      };
+      populateSwiftTargetSiblings([caller, target], indexes, {
+        fileContents: new Map(),
+        resolutionConfig: {
+          modules: [
+            {
+              key: 'App',
+              name: 'App',
+              dir: 'Sources/App',
+              packageRoot: callerRoot,
+              importable: true,
+            },
+            {
+              key: 'Core',
+              name: 'Core',
+              dir: 'Sources/Core',
+              packageRoot: targetRoot,
+              importable: true,
+            },
+          ],
+        },
+      });
+      expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes, 'package')).toBe(
+        expected,
+      );
+    },
+  );
+
+  it.each([
     ['Known.swift', 'Unknown.swift', false],
     ['Unknown.swift', 'Known.swift', false],
     ['Unknown.swift', 'Other.swift', false],
@@ -97,7 +153,7 @@ describe('Swift target sibling visibility', () => {
       imports: createEagerImportVisibility(new Map()),
     };
     populateSwiftTargetSiblings([caller, target], indexes, { fileContents: new Map() });
-    expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes, true)).toBe(true);
+    expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes, 'module')).toBe(true);
   });
 
   it('allows a resolved import from an unknown target without assuming same-module access', () => {
@@ -132,7 +188,7 @@ describe('Swift target sibling visibility', () => {
       },
     });
     expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes)).toBe(true);
-    expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes, true)).toBe(false);
+    expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes, 'module')).toBe(false);
   });
 
   it.each([false, true])('honors import visibility between singleton targets (%s)', (imported) => {
@@ -165,7 +221,7 @@ describe('Swift target sibling visibility', () => {
     });
 
     expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes)).toBe(imported);
-    expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes, true)).toBe(false);
+    expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes, 'module')).toBe(false);
   });
 
   it('binds a nested type into a same-target extension fragment', () => {
@@ -586,6 +642,20 @@ describe('Swift sibling passes — one shared table per module (#3355)', () => {
     const table = indexes.namespaceFqnBindings.get('swift-module:A')!;
     const bindings = [...table.values()].reduce((n, refs) => n + refs.length, 0);
     expect(bindings).toBe(200);
+  });
+
+  it("shares one file list per module, so a module's files are indexed once", () => {
+    const files = Array.from({ length: 200 }, (_, i) => stub(`Sources/A/F${i}.swift`));
+    const indexes = siblingIndexes(files);
+
+    populateSwiftTargetSiblings(files, indexes, {
+      fileContents: new Map(),
+      resolutionConfig: targets,
+    });
+
+    const lists = files.map((file) => swiftModuleFilesOf(indexes, file.filePath));
+    expect(lists[0]?.[0]).toHaveLength(200);
+    expect(lists.every((list) => list?.length === 1 && list[0] === lists[0]![0])).toBe(true);
   });
 
   it('mirrors sibling type bindings into the shared type table, first declaration wins', () => {

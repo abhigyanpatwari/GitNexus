@@ -16,8 +16,8 @@
  *     `populateClassOwnedMembers` stamps them with `Foo`'s ownerId — the
  *     same mechanism C# uses for `partial class`. Cross-file extensions
  *     that mint no type def are reconciled by `populateWorkspaceOwners`.
- *   - **Labeled arguments** use the shared arity/type rules. Bare calls in
- *     extension bodies also use positional external labels when available.
+ *   - **Labeled arguments** use the shared arity/type rules. Bare extension
+ *     calls and free-function calls outside type bodies also use external labels.
  *   - **Same-module visibility**: every file in a module sees its
  *     siblings' top-level defs without an `import`. A module is a SwiftPM
  *     target (root or nested package) or an Xcode native target, found by
@@ -81,17 +81,19 @@ import {
   mirrorSwiftSiblingTypeBindings,
   type SwiftResolveContext,
 } from './index.js';
-import { stripSwiftTypePreservingDecoration } from './interpret.js';
+import { stripSwiftTypePreservingDecoration, swiftElementType } from './interpret.js';
 import { groupSwiftFilesByModule } from './target-grouping.js';
 import { lineStartsOf, swiftCanAccessFile, swiftExtensionOwner } from './target-siblings.js';
 import { swiftIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { swiftIsCallableVisibleFromCaller } from './callable-visibility.js';
+import { resolveSwiftFreeFunctionCall } from './free-function-call.js';
 import {
   indexSwiftOverloadLabels,
   swiftArgumentLabels,
   swiftLabelsMatch,
   swiftMemberAccessOf,
 } from './overload-labels.js';
+import { SWIFT_ON_DEMAND_IMPORT_KINDS, swiftOnDemandImportTargets } from './on-demand-imports.js';
 
 const ZERO_RANGE = { startLine: 0, startCol: 0, endLine: 0, endCol: 0 } as const;
 
@@ -101,7 +103,22 @@ const swiftScopeResolver: ScopeResolver = {
     canonicalizeWorkspaceBindings(parsedFiles, canonicalName),
   language: SupportedLanguages.Swift,
   languageProvider: swiftProvider,
+  elementTypeOf: swiftElementType,
   importEdgeReason: 'swift-scope: import',
+
+  // `import X` binds no name per file: it makes every file of module X
+  // visible. Persist the edge only to the files of X that declare something
+  // the importer reaches, and to every file whose declarations the facts do
+  // not fully model (`on-demand-imports.ts`); resolution still sees the
+  // whole module.
+  onDemandImportTargets: swiftOnDemandImportTargets,
+  onDemandImportEdgeKinds: SWIFT_ON_DEMAND_IMPORT_KINDS,
+  // ...and store such an import as groups over the module's shared file list
+  // (`resolveSwiftImportTarget` answers every importer outside the module with
+  // the same array; an importer inside the module gets its own list without
+  // itself); only a file that declares a definition named after the module
+  // keeps a finalized edge of its own.
+  groupsImportTargetKinds: ['namespace'],
 
   // Load the workspace's Swift modules (root and nested SwiftPM targets,
   // Xcode targets) once per workspace pass. Threaded through the
@@ -161,7 +178,8 @@ const swiftScopeResolver: ScopeResolver = {
       stampSwiftExtensionOwnersInTarget(files, fileContents);
     }
   },
-  resolveUnqualifiedCall: resolveSwiftExtensionCall,
+  resolveUnqualifiedCall: (site, indexes, model) =>
+    resolveSwiftExtensionCall(site, indexes, model) ?? resolveSwiftFreeFunctionCall(site, indexes),
 
   // `super.method()` dispatches through the superclass chain.
   isSuperReceiver: (text) => text.trim() === 'super',
@@ -383,12 +401,17 @@ function resolveSwiftExtensionCall(
       for (const candidate of model.methods.lookupAllByOwner(member.ownerId, site.name)) {
         if (candidate.filePath !== scope.filePath) {
           const access = swiftMemberAccessOf(indexes, candidate);
-          const sameModuleOnly = access !== 'public' && access !== 'open';
+          const visibility =
+            access === 'package'
+              ? 'package'
+              : access === 'public' || access === 'open'
+                ? 'imported'
+                : 'module';
           if (
             access === undefined ||
             access === 'private' ||
             access === 'fileprivate' ||
-            !swiftCanAccessFile(scope.filePath, candidate.filePath, indexes, sameModuleOnly)
+            !swiftCanAccessFile(scope.filePath, candidate.filePath, indexes, visibility)
           ) {
             rejectedVisibility.push(candidate.nodeId);
             continue;

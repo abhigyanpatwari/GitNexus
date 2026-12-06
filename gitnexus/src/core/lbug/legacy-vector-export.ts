@@ -4,7 +4,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import lbug from '@ladybugdb/core';
 import { openLbugConnection, closeLbugConnection, toNativeSafePath } from './lbug-config.js';
-import { escapeCypherString } from './cypher-escape.js';
+import { escapeCypherString } from 'gitnexus-shared';
 import { assertLbugPublicationReady } from './publication.js';
 import { embeddingJobDirectory, syncEmbeddingJobDirectory } from '../../storage/embedding-job.js';
 import {

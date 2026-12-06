@@ -30,7 +30,7 @@
  * ownership stamp) — the same mechanism C# uses for `partial class`.
  *
  * Capture output is deterministic for the input source text. The provider's
- * capture-side-channel collector serializes the current file's overload-label
+ * side-channel collector serializes this file's name facts and overload/access
  * metadata onto ParsedFile before the next file is extracted. No I/O.
  */
 
@@ -63,6 +63,43 @@ import {
   captureSwiftArgumentLabels,
   captureSwiftParameterLabels,
 } from './overload-labels.js';
+import { recordSwiftNameFacts } from './name-facts.js';
+
+const SWIFT_INTEGER_LITERALS = new Set([
+  'integer_literal',
+  'hex_literal',
+  'oct_literal',
+  'bin_literal',
+]);
+
+/**
+ * A Swift subscript (`repos[0]`, a call node whose suffix is `[...]`) selects
+ * one element only with a single unlabeled integer-literal operand. A range, a
+ * range held in a variable, a labeled operand (`repos[keyPath: 0]`, a
+ * user-defined subscript) or any other operand may select a slice or call an
+ * overload, so it is left unresolved.
+ */
+function swiftSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+  const operands = subscript.lastNamedChild?.firstNamedChild?.namedChildren ?? [];
+  if (operands.length !== 1) return false;
+  const [operand] = operands;
+  if (operand.childForFieldName('name') !== null) return false;
+  return SWIFT_INTEGER_LITERALS.has((operand.childForFieldName('value') ?? operand).type);
+}
+
+/**
+ * Structural receiver chain for a call whose receiver is itself an
+ * expression, so resolution can type it by folding over structure instead of
+ * re-parsing the receiver's source text. Self-gating: a non-call match, an
+ * absent receiver, or a chain with no nameable base all leave `grouped`
+ * untouched.
+ */
+function synthesizeSwiftReceiverChain(
+  grouped: Record<string, Capture>,
+  receiverNode: SyntaxNode | undefined,
+): void {
+  synthesizeReceiverChainCapture(grouped, receiverNode, undefined, swiftSubscriptSelectsElement);
+}
 
 /**
  * Name of the type that lexically owns `node` — the nearest enclosing
@@ -218,12 +255,7 @@ export function emitSwiftScopeCaptures(
           continue;
         }
       }
-      // Structural receiver chain for a call whose receiver is itself an
-      // expression, so resolution can type it by folding over structure
-      // instead of re-parsing the receiver's source text. Self-gating: a
-      // non-call match, an absent receiver, or a chain with no nameable base
-      // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped); // defensive fallback
       continue;
     }
@@ -289,12 +321,7 @@ export function emitSwiftScopeCaptures(
       const span = `${navNode.startIndex}-${navNode.endIndex}`;
       if (seenReadSpans.has(span)) continue;
       seenReadSpans.add(span);
-      // Structural receiver chain for a call whose receiver is itself an
-      // expression, so resolution can type it by folding over structure
-      // instead of re-parsing the receiver's source text. Self-gating: a
-      // non-call match, an absent receiver, or a chain with no nameable base
-      // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
       continue;
     }
@@ -356,11 +383,10 @@ export function emitSwiftScopeCaptures(
       const declaredName = grouped['@declaration.name']?.text;
       const declNode = ownerTag === undefined ? null : nodeMap[ownerTag];
       if (ownerTag !== undefined && declaredName !== undefined && declNode != null) {
+        // Free functions and members use the same external-label syntax.
+        captureSwiftParameterLabels(overloadLabels, declNode, grouped[ownerTag].range);
         const owner = swiftEnclosingTypeName(declNode);
         if (owner !== null) {
-          // The vendored Swift grammar places parameters directly on this
-          // declaration. overload-labels.test.ts checks that AST and its labels.
-          captureSwiftParameterLabels(overloadLabels, declNode, grouped[ownerTag].range);
           grouped['@declaration.qualified_name'] = syntheticCapture(
             '@declaration.qualified_name',
             declNode,
@@ -389,12 +415,7 @@ export function emitSwiftScopeCaptures(
           );
         }
       }
-      // Structural receiver chain for a call whose receiver is itself an
-      // expression, so resolution can type it by folding over structure
-      // instead of re-parsing the receiver's source text. Self-gating: a
-      // non-call match, an absent receiver, or a chain with no nameable base
-      // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
 
       const recvNode = nodeIfType(nodeMap['@scope.function'], ...RECEIVER_NODE_TYPES);
@@ -457,10 +478,7 @@ export function emitSwiftScopeCaptures(
     if (callTag !== undefined && grouped['@reference.arity'] === undefined) {
       const callNode = nodeIfType(nodeMap[callTag], 'call_expression');
       if (callNode !== null) {
-        if (
-          callTag === '@reference.call.free' &&
-          findEnclosingTypeDeclaration(callNode)?.childForFieldName('name')?.type === 'user_type'
-        ) {
+        if (callTag === '@reference.call.free') {
           captureSwiftArgumentLabels(overloadLabels, callNode, grouped[callTag].range);
         }
         grouped['@reference.arity'] = syntheticCapture(
@@ -471,12 +489,7 @@ export function emitSwiftScopeCaptures(
       }
     }
 
-    // Structural receiver chain for a call whose receiver is itself an
-    // expression, so resolution can type it by folding over structure
-    // instead of re-parsing the receiver's source text. Self-gating: a
-    // non-call match, an absent receiver, or a chain with no nameable base
-    // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
   }
 
@@ -489,6 +502,10 @@ export function emitSwiftScopeCaptures(
   // drops for registry-primary languages (issue #1951).
   out.push(...synthesizeSwiftInheritanceReferences(tree.rootNode));
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, SWIFT_CALLABLE_CAPTURE_OPTIONS));
+  // What this file declares and uses, for narrowing persisted `import` edges.
+  // A side effect read back by `collectSwiftCaptureSideChannel`; captures
+  // unchanged.
+  recordSwiftNameFacts(filePath, tree.rootNode);
 
   return out;
 }

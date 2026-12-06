@@ -213,6 +213,9 @@ export interface SwiftModuleSpec {
   readonly name: string;
   /** SwiftPM: repo-relative target directory ('' is the repo root). */
   readonly dir?: string;
+  /** SwiftPM package declaring this target; '.' denotes the repository root.
+   * Absent for inferred targets and Xcode targets without package evidence. */
+  readonly packageRoot?: string;
   /** Xcode: repo-relative member files. */
   readonly files?: readonly string[];
   /** Xcode: repo-relative synchronized folders; files below are members. */

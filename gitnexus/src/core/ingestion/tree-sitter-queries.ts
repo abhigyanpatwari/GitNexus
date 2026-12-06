@@ -14,7 +14,10 @@
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
   DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE,
+  JS_INITIALIZER_WRAPPERS,
+  TS_INITIALIZER_WRAPPERS,
   lexicalHocDefinitionQuery,
+  wrappedCallableDeclarationQueries,
 } from './ts-js-hoc-utils.js';
 import { unboundCallableQuery } from './languages/typescript/unbound-callables.js';
 import { literalPropertyKeyQuery } from './languages/typescript/identifiers.js';
@@ -45,7 +48,9 @@ ${anonymousDefaultClassQuery}
 
 (enum_declaration name: (identifier) @name) @definition.enum
 (enum_body (property_identifier) @name @definition.property)
-(enum_assignment name: (_) @name) @definition.property
+(enum_body (string) @name @name.literal @definition.property)
+(enum_assignment name: [(property_identifier) (private_property_identifier)] @name) @definition.property
+(enum_assignment name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal) @definition.property
 
 ; Type aliases (A4). TypeScript was the only language whose aliases minted no
 ; node: Rust (type_item), Kotlin (type_alias), Swift (typealias_declaration)
@@ -490,6 +495,12 @@ ${lexicalHocDefinitionQuery}
       arguments: (arguments
         (function_expression))))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
+
+; Wrapped callable initializers (#323): \`const F = (fn)\`, \`fn as T\`,
+; \`fn satisfies T\`, \`((p) => ...) as FC\`, \`forwardRef((p, r) => ...) as FC\`.
+; The shapes of the plain and HOC-wrapped rules above under one wrapper
+; chain (\`TS_INITIALIZER_WRAPPERS\`), with the same anchors.
+${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@name', fn: '', definition: ' @definition.function', exportVariants: true })}
 
 ; HOC-wrapped default exports: \`export default defineEventHandler(async (e) => { ... })\`.
 ; The worker rewrites the wrapper-derived @name to a file-derived symbol name
@@ -1233,6 +1244,12 @@ ${lexicalHocDefinitionQuery}
         (function_expression))))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
 
+; Parenthesized callable initializers (#323): \`const F = (fn)\` and
+; \`const F = (forwardRef((p, r) => ...))\`. The shapes of the plain and
+; HOC-wrapped rules above under parentheses (\`JS_INITIALIZER_WRAPPERS\`),
+; with the same anchors.
+${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@name', fn: '', definition: ' @definition.function', exportVariants: true })}
+
 ; HOC-wrapped default exports (JS parity with TS patterns above).
  (export_statement
   value: (call_expression
@@ -1812,6 +1829,13 @@ export const CPP_QUERIES = `
 
 ; Destructors (destructor_name is distinct from identifier in tree-sitter-cpp)
 (function_definition declarator: (function_declarator declarator: (qualified_identifier name: (destructor_name) @name))) @definition.method
+
+; Nested qualifiers (void N::Box::save() {}, Outer::Inner::~Inner()): the
+; provider's detached-owner hook derives the owner; the capture names the leaf.
+(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name) (destructor_name)] @name)))) @definition.method
+(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name) (destructor_name)] @name))))) @definition.method
+(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name)] @name))))) @definition.method
+(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name)] @name))))) @definition.method
 
 ; Function declarations / prototypes (common in headers)
 (declaration declarator: (function_declarator declarator: (identifier) @name)) @definition.function

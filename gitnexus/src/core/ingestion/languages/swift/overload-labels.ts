@@ -58,6 +58,8 @@ export function captureSwiftParameterLabels(
 function swiftMemberAccess(declaration: SyntaxNode): SwiftMemberAccess | undefined {
   if (declaration.hasError) return undefined;
   const enclosing = declaration.parent?.parent;
+  if (declaration.parent?.type === 'source_file')
+    return explicitSwiftAccess(declaration) ?? 'internal';
   if (enclosing?.type !== 'class_declaration') return undefined;
   const memberAccess = explicitSwiftAccess(declaration);
   const enclosingAccess = explicitSwiftAccess(enclosing);
@@ -116,7 +118,8 @@ export function indexSwiftOverloadLabels(
   const labelsByFile = new Map<string, SwiftOverloadLabels>();
   for (const file of parsedFiles) {
     const labels = file.captureSideChannel as SwiftOverloadLabels | undefined;
-    if (labels !== undefined) labelsByFile.set(file.filePath, labels);
+    if (labels?.argumentsByPosition !== undefined && labels.parametersByPosition !== undefined)
+      labelsByFile.set(file.filePath, labels);
   }
   labelsByIndex.set(indexes, labelsByFile);
 }
