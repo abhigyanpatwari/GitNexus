@@ -56,6 +56,7 @@ import {
   synthesizePythonCallResultAssignment,
 } from './module-accessors.js';
 import { synthesizePythonInstanceFieldCaptures } from './instance-fields.js';
+import { parameterBranchArms } from './branch-arms.js';
 
 const PYTHON_CALLABLE_CAPTURE_OPTIONS = {
   functionNodeTypes: new Set(['function_definition', 'lambda']),
@@ -352,11 +353,14 @@ export function emitPythonScopeCaptures(
             !dependsCalleeSites.has(`${value.range.startLine}:${value.range.startCol}`)
           );
         });
-  const lexicalCaptures = applyPythonLexicalBindings(
-    references,
+  const lexicalCaptures = confineBranchRebindings(
+    applyPythonLexicalBindings(
+      references,
+      tree.rootNode,
+      filePath,
+      notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
+    ),
     tree.rootNode,
-    filePath,
-    notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
   );
   if (notebookSegments !== undefined) {
     return lexicalCaptures.map((match) => remapCaptureMatch(match, notebookSegments));
@@ -388,6 +392,82 @@ function narrowForTargetAnchor(grouped: Record<string, Capture>, alias: SyntaxNo
     },
     text: `for ${left.text} in ${right.text}`,
   };
+}
+
+/** Anchors of a local's type binding; parameters, returns and receivers are not rebindings. */
+const LOCAL_BINDING_TAGS = [
+  '@type-binding.constructor',
+  '@type-binding.alias',
+  '@type-binding.annotation',
+] as const;
+const NON_LOCAL_BINDING_TAGS = [
+  '@type-binding.parameter',
+  '@type-binding.return',
+  '@type-binding.self',
+  '@type-binding.cls',
+  '@type-binding.uncertain-receiver',
+  '@type-binding.instance-field',
+] as const;
+
+/**
+ * Keep the type fact of a parameter's rebinding out of the sibling arms of
+ * the branch that holds it (#4483; see `branch-arms.ts`). The fact is
+ * confined to its arm (`@type-binding.extent`) and resumes after the
+ * statement that joins the arms (`@type-binding.resume`), where either arm
+ * may have run; the rebinding is kept there, as before.
+ */
+function confineBranchRebindings(
+  matches: readonly CaptureMatch[],
+  root: SyntaxNode,
+): readonly CaptureMatch[] {
+  const out: CaptureMatch[] = [];
+  for (const match of matches) {
+    const tag = LOCAL_BINDING_TAGS.find((candidate) => match[candidate] !== undefined);
+    const name = match['@type-binding.name']?.text;
+    const anchor = tag === undefined ? undefined : match[tag];
+    if (
+      anchor === undefined ||
+      name === undefined ||
+      NON_LOCAL_BINDING_TAGS.some((candidate) => match[candidate] !== undefined)
+    ) {
+      out.push(match);
+      continue;
+    }
+    const { range } = anchor;
+    const declaration = root.descendantForPosition(
+      { row: range.startLine - 1, column: range.startCol },
+      { row: range.endLine - 1, column: range.endCol },
+    );
+    const splits = parameterBranchArms(declaration, name);
+    if (splits.length === 0) {
+      out.push(match);
+      continue;
+    }
+    out.push({
+      ...match,
+      '@type-binding.extent': nodeToCapture('@type-binding.extent', splits[0]!.arm),
+    });
+    // Each continuation carries only the binding, never the match's other facts.
+    const binding: Record<string, Capture> = {};
+    for (const [key, capture] of Object.entries(match))
+      if (
+        key.startsWith('@type-binding.') ||
+        key.startsWith('@type.') ||
+        key.startsWith('@binding.')
+      )
+        binding[key] = capture;
+    splits.forEach(({ join }, index) => {
+      const outer = splits[index + 1];
+      out.push({
+        ...binding,
+        '@type-binding.resume': nodeToCapture('@type-binding.resume', join),
+        ...(outer === undefined
+          ? {}
+          : { '@type-binding.extent': nodeToCapture('@type-binding.extent', outer.arm) }),
+      });
+    });
+  }
+  return out;
 }
 
 function resolveNotebookCaptureSource(

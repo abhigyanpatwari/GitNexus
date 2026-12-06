@@ -12,6 +12,7 @@ import { splitImportStatement } from './import-decomposer.js';
 import { interpretPythonImport, interpretPythonTypeBinding } from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
 import { pythonAnnotationNames, pythonSelfReturnClassName } from './receiver-binding.js';
+import { parameterBranchArms } from './branch-arms.js';
 
 const COMPREHENSIONS = new Set([
   'list_comprehension',
@@ -354,6 +355,22 @@ export function applyPythonLexicalBindings(
     if (event.annotationOnly && storedNames.get(event.env)?.has(event.name)) continue;
     const owner = ownerFor(event.env, event.name);
     const eventRange = mapRange(range(event.node));
+    const availableFrom = { startLine: eventRange.endLine, startCol: eventRange.endCol };
+    // A parameter's rebinding in one branch arm is not visible in the sibling
+    // arms; it is visible again after the branch joins (#4483). A lambda's
+    // own binding never rebinds a parameter of the function around it.
+    const arms =
+      event.hoisted ||
+      event.annotationOnly ||
+      event.kind !== 'binding' ||
+      owner !== event.env ||
+      owner.node.type !== 'function_definition'
+        ? []
+        : parameterBranchArms(event.node, event.name);
+    const end = (node: SyntaxNode) => {
+      const nodeRange = mapRange(range(node));
+      return { startLine: nodeRange.endLine, startCol: nodeRange.endCol };
+    };
     const claim: NameClaim = {
       name: event.name,
       // Imports under guards (including TYPE_CHECKING) still provide static
@@ -362,7 +379,14 @@ export function applyPythonLexicalBindings(
       range: eventRange,
       ...(event.hoisted || event.annotationOnly
         ? { hoisted: true }
-        : { availableFrom: { startLine: eventRange.endLine, startCol: eventRange.endCol } }),
+        : arms.length > 0
+          ? {
+              availableSpans: [
+                availableFrom,
+                ...arms.flatMap(({ arm, join }) => [end(arm), end(join)]),
+              ],
+            }
+          : { availableFrom }),
       inactive: owner.kind === 'Class' ? 'module' : 'blocked',
       ...((event.deletion || event.annotationOnly) && owner.kind === 'Class'
         ? { redirect: 'module' }
@@ -435,11 +459,14 @@ export function applyPythonLexicalBindings(
   /** Does the nearest environment that binds `name` (re)bind it after `at`?
    *  Then the value at module end can differ from the one bound at `at`. */
   /** Does `claim` bind its name only after `at`? */
-  const availableAfter = (claim: NameClaim, at: Range): boolean =>
-    claim.availableFrom !== undefined &&
-    (claim.availableFrom.startLine > at.startLine ||
-      (claim.availableFrom.startLine === at.startLine &&
-        claim.availableFrom.startCol > at.startCol));
+  const availableAfter = (claim: NameClaim, at: Range): boolean => {
+    const from = claim.availableFrom ?? claim.availableSpans?.[0];
+    return (
+      from !== undefined &&
+      (from.startLine > at.startLine ||
+        (from.startLine === at.startLine && from.startCol > at.startCol))
+    );
+  };
   const boundAfter = (from: Environment, name: string, at: Range): boolean => {
     for (let env: Environment | undefined = from; env; env = env.parent) {
       const claims = claimsNamed(env, name);

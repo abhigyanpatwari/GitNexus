@@ -15,7 +15,9 @@
  *   its end on (see `splitTypeBindingTakeovers` in `scope-extractor.ts`). A
  *   local inside an inner block keeps the name only to the block's end: Kotlin
  *   and Swift, whose blocks are not scopes, mark it with `@type-binding.extent`.
- *   Python and PHP variables are function-scoped, so no extent applies there.
+ *   Python and PHP variables are function-scoped, so a local keeps the name
+ *   after its block; only a rebinding in one arm of a branch is confined to
+ *   that arm, and resumes after the branch (`@type-binding.resume`).
  * - TypeScript, Rust and C++ give the local its own block scope, so they
  *   resolved correctly before #4483. They are pinned here so the takeover
  *   split cannot regress them — in particular the owner's `partial` shape,
@@ -124,6 +126,81 @@ def reassign_calls(l: Address, c: bool):
     l.before()
     l = make_address() if c else None
     l.save()
+
+
+def branch(l: Address, c: bool):
+    if c:
+        l = PUser()
+        l.save()
+    else:
+        l.after()
+
+
+def branch_loop(l: Address, users: list[PUser], c: bool):
+    if c:
+        for l in users:
+            l.save()
+    else:
+        l.after()
+
+
+def branch_call(l: Address, c: bool):
+    if c:
+        l = make_user()
+        l.save()
+    else:
+        l.after()
+
+
+class Factory:
+    def make(self) -> PUser:
+        return PUser()
+
+
+def branch_member_call(l: Address, factory: Factory, c: bool):
+    if c:
+        l = factory.make()
+        l.save()
+    else:
+        l.after()
+
+
+def branch_join(l: Address, c: bool):
+    if c:
+        l = PUser()
+    else:
+        l.before()
+    l.save()
+
+
+def branch_nested(l: Address, c: bool, d: bool):
+    if c:
+        if d:
+            l = PUser()
+        else:
+            l.before()
+        l.save()
+    else:
+        l.after()
+
+
+def branch_match(l: Address, k: int):
+    match k:
+        case 1:
+            l = PUser()
+            l.save()
+        case _:
+            l.after()
+
+
+def branch_except(l: Address):
+    try:
+        l.before()
+    except ValueError:
+        l = PUser()
+        l.save()
+    except KeyError:
+        l.after()
 `;
 const pyM = (name: string) => `Method:${PY_FILE}:${name}#0`;
 
@@ -145,6 +222,14 @@ function catchRebind(Address $l) { $l->before(); try { $l->after(); } catch (HEr
 function makeErr(): HErr { return new HErr(); }
 /** @param HUser[] $users */
 function loopThenCall(Address $l, array $users) { foreach ($users as $l) { $l->before(); } $l = makeErr(); $l->save(); }
+function branch(Address $l, bool $c) { if ($c) { $l = new HUser(); $l->save(); } else { $l->after(); } }
+function branchCall(Address $l, bool $c) { if ($c) { $l = makeErr(); $l->save(); } else { $l->after(); } }
+function branchJoin(Address $l, bool $c) { if ($c) { $l = new HUser(); } else { $l->before(); } $l->save(); }
+function branchElseIf(Address $l, bool $c, bool $d) { if ($c) { $l = new HUser(); $l->save(); } else if ($d) { $l->after(); } }
+/** @param HUser[] $users */
+function branchLoop(Address $l, array $users, bool $c) { if ($c) { foreach ($users as $l) { $l->save(); } } else { $l->after(); } }
+function branchCatch(Address $l) { try { $l->before(); } catch (HErr $e) { $l = new HUser(); $l->save(); } catch (Exception $e) { $l->after(); } }
+function untypedForeach(Address $l, array $xs) { foreach ($xs as $l) { $l->save(); } }
 `;
 const phpM = (name: string) => `Method:${PHP_FILE}:${name}#0`;
 
@@ -197,6 +282,8 @@ func control(_ l: Address) { l.save() }
 func shAddr(_ l: Address) { let l = User(); l.save() }
 func shBefore(_ l: Address) { l.before(); let l = User(); l.save() }
 func partial(_ l: Address, _ flag: Bool) { l.before(); if flag { let l = User(); l.save() }; l.after() }
+func findUser() -> User? { return User() }
+func guardSole(_ l: Address, _ flag: Bool) { if flag { guard let l = findUser() else { l.after(); return } } }
 `;
 const swiftM = (name: string) => `Function:${SWIFT_FILE}:${name}#0`;
 
@@ -271,6 +358,7 @@ const CASES: readonly LanguageCase[] = [
         status: 'resolves',
       },
       {
+        // Wants PUser.save.
         name: 'control-with',
         callerId: `Function:${PY_FILE}:control_with`,
         targets: [`Class:${PY_FILE}:PUser`],
@@ -294,6 +382,66 @@ const CASES: readonly LanguageCase[] = [
           `Function:${PY_FILE}:make_address`,
           `Function:${PY_FILE}:make_user`,
           pyM('PUser.before'),
+        ],
+        status: 'resolves',
+      },
+      {
+        // A rebinding in one arm does not reach the sibling arm.
+        name: 'branch-else-keeps-param',
+        callerId: `Function:${PY_FILE}:branch`,
+        targets: [pyM('Address.after'), `Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'branch-loop-else-keeps-param',
+        callerId: `Function:${PY_FILE}:branch_loop`,
+        targets: [pyM('Address.after'), pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'branch-call-result-else-keeps-param',
+        callerId: `Function:${PY_FILE}:branch_call`,
+        targets: [pyM('Address.after'), `Function:${PY_FILE}:make_user`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'branch-member-call-result',
+        callerId: `Function:${PY_FILE}:branch_member_call`,
+        targets: [pyM('Address.after'), pyM('Factory.make'), pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        // After the join either arm may have run; the rebinding is kept there.
+        name: 'branch-join-keeps-rebinding',
+        callerId: `Function:${PY_FILE}:branch_join`,
+        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'nested-branch-else-keeps-param',
+        callerId: `Function:${PY_FILE}:branch_nested`,
+        targets: [
+          pyM('Address.after'),
+          pyM('Address.before'),
+          `Class:${PY_FILE}:PUser`,
+          pyM('PUser.save'),
+        ],
+        status: 'resolves',
+      },
+      {
+        name: 'match-case-keeps-param',
+        callerId: `Function:${PY_FILE}:branch_match`,
+        targets: [pyM('Address.after'), `Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'except-arm-keeps-param',
+        callerId: `Function:${PY_FILE}:branch_except`,
+        targets: [
+          pyM('Address.after'),
+          pyM('Address.before'),
+          `Class:${PY_FILE}:PUser`,
+          pyM('PUser.save'),
         ],
         status: 'resolves',
       },
@@ -342,6 +490,7 @@ const CASES: readonly LanguageCase[] = [
         status: 'resolves',
       },
       {
+        // Wants HErr.save.
         name: 'control-catch',
         callerId: `Function:${PHP_FILE}:controlCatch`,
         targets: [],
@@ -355,6 +504,56 @@ const CASES: readonly LanguageCase[] = [
         targets: [phpM('Address.after'), phpM('Address.before'), phpM('Address.save')],
         status: 'known-gap',
         reason: 'catch bindings are untyped, so the parameter still owns the name',
+      },
+      {
+        // A rebinding in one arm does not reach the sibling arm.
+        name: 'branch-else-keeps-param',
+        callerId: `Function:${PHP_FILE}:branch`,
+        targets: [phpM('Address.after'), `Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'branch-call-result-else-keeps-param',
+        callerId: `Function:${PHP_FILE}:branchCall`,
+        targets: [phpM('Address.after'), phpM('HErr.save'), `Function:${PHP_FILE}:makeErr`],
+        status: 'resolves',
+      },
+      {
+        // After the join either arm may have run; the rebinding is kept there.
+        name: 'branch-join-keeps-rebinding',
+        callerId: `Function:${PHP_FILE}:branchJoin`,
+        targets: [phpM('Address.before'), `Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'else-if-keeps-param',
+        callerId: `Function:${PHP_FILE}:branchElseIf`,
+        targets: [phpM('Address.after'), `Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'branch-foreach-else-keeps-param',
+        callerId: `Function:${PHP_FILE}:branchLoop`,
+        targets: [phpM('Address.after'), phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'catch-arm-keeps-param',
+        callerId: `Function:${PHP_FILE}:branchCatch`,
+        targets: [
+          phpM('Address.after'),
+          phpM('Address.before'),
+          `Class:${PHP_FILE}:HUser`,
+          phpM('HUser.save'),
+        ],
+        status: 'resolves',
+      },
+      {
+        // The element type is unknown, but the parameter's type must not leak.
+        name: 'untyped-foreach-hides-param',
+        callerId: `Function:${PHP_FILE}:untypedForeach`,
+        targets: [],
+        status: 'resolves',
       },
     ],
   },
@@ -423,6 +622,14 @@ const CASES: readonly LanguageCase[] = [
           `Class:${SWIFT_FILE}:User`,
           swiftM('User.save'),
         ],
+        status: 'resolves',
+      },
+      {
+        // The guard is its block's only statement: its else branch still
+        // reads the parameter.
+        name: 'sole-statement-guard',
+        callerId: `Function:${SWIFT_FILE}:guardSole`,
+        targets: [swiftM('Address.after'), `Function:${SWIFT_FILE}:findUser`],
         status: 'resolves',
       },
     ],

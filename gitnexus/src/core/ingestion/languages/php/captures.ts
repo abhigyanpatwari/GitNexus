@@ -460,7 +460,9 @@ export function emitPhpScopeCaptures(
     // all leave `grouped` untouched.
     if (!receiverCreatesCallable(nodeMap['@reference.receiver'], receiverCallableCache))
       synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
-    out.push(grouped);
+    if (localBindingAnchor !== undefined && localBindingName !== undefined)
+      out.push(...confineBranchRebinding(grouped, localBindingAnchor, localBindingName));
+    else out.push(grouped);
   }
 
   out.push(...walked.inheritance);
@@ -1446,8 +1448,7 @@ function collectForeachBindings(
   out: CaptureMatch[],
 ): void {
   if (node.type === 'foreach_statement') {
-    const synth = synthesizeSingleForeach(node, fnNode, paramTypeMap, decisions);
-    if (synth !== null) out.push(synth);
+    out.push(...synthesizeSingleForeach(node, fnNode, paramTypeMap, decisions));
   }
   for (let i = 0; i < node.childCount; i++) {
     const child = node.child(i);
@@ -1458,7 +1459,8 @@ function collectForeachBindings(
 }
 
 /**
- * Synthesize a single `@type-binding.alias` match for a `foreach_statement`.
+ * Synthesize a single `@type-binding.alias` match for a `foreach_statement`,
+ * with its branch-arm spans (see `confineBranchRebinding`).
  *
  * AST structure for foreach_statement (tree-sitter-php):
  *   foreach ( <iterable> as <value_or_pair> ) <body>
@@ -1469,7 +1471,7 @@ function synthesizeSingleForeach(
   fnNode: SyntaxNode,
   paramTypeMap: ReadonlyMap<string, string>,
   decisions: PhpDocParamDecisions,
-): CaptureMatch | null {
+): CaptureMatch[] {
   // Collect non-body named children: [iterable, value_or_pair]
   const bodyNode = foreachNode.childForFieldName('body');
   const children: SyntaxNode[] = [];
@@ -1477,7 +1479,7 @@ function synthesizeSingleForeach(
     const child = foreachNode.namedChild(i);
     if (child !== null && child !== bodyNode) children.push(child);
   }
-  if (children.length < 2) return null;
+  if (children.length < 2) return [];
 
   const iterableNode = children[0];
   const valueOrPair = children[1];
@@ -1487,7 +1489,7 @@ function synthesizeSingleForeach(
   if (valueOrPair.type === 'pair') {
     // $key => $value — use the last named child of the pair
     const lastChild = valueOrPair.namedChild(valueOrPair.namedChildCount - 1);
-    if (lastChild === null) return null;
+    if (lastChild === null) return [];
     loopVarNode =
       lastChild.type === 'by_ref' ? (lastChild.firstNamedChild ?? lastChild) : lastChild;
   } else {
@@ -1496,11 +1498,11 @@ function synthesizeSingleForeach(
   }
 
   // Loop variable must be a variable_name
-  if (loopVarNode.type !== 'variable_name') return null;
+  if (loopVarNode.type !== 'variable_name') return [];
   const loopVarName = loopVarNode.text; // e.g. '$user'
   // A documented formal whose tag was declined is shadowed in its callable;
   // an element type for it would type every use of the name in that scope.
-  if (isDeclinedPhpDocParamLocal(foreachNode, loopVarName, decisions)) return null;
+  if (isDeclinedPhpDocParamLocal(foreachNode, loopVarName, decisions)) return [];
 
   // Resolve the element type from the iterable
   let elementType: string | null = null;
@@ -1539,7 +1541,11 @@ function synthesizeSingleForeach(
     }
   }
 
-  if (elementType === null) return null;
+  // An element of unknown type that reuses a parameter's name still hides the
+  // parameter from the loop on: an untyped binding, so the name has no fact
+  // there rather than the parameter's (#4483). The type text is a placeholder.
+  const untyped = elementType === null && isPhpParameterOf(foreachNode, loopVarName);
+  if (elementType === null && !untyped) return [];
 
   // Anchor the binding on the loop variable itself: PHP variables are
   // function-scoped, so the value variable owns its name from its binding
@@ -1547,11 +1553,107 @@ function synthesizeSingleForeach(
   // body made a reused parameter name take over only after the loop (#4483).
   const anchorNode = loopVarNode;
 
-  return {
-    '@type-binding.alias': nodeToCapture('@type-binding.alias', anchorNode),
-    '@type-binding.name': syntheticCapture('@type-binding.name', anchorNode, loopVarName),
-    '@type-binding.type': syntheticCapture('@type-binding.type', anchorNode, elementType),
-  };
+  return confineBranchRebinding(
+    {
+      '@type-binding.alias': nodeToCapture('@type-binding.alias', anchorNode),
+      '@type-binding.name': syntheticCapture('@type-binding.name', anchorNode, loopVarName),
+      '@type-binding.type': syntheticCapture(
+        '@type-binding.type',
+        anchorNode,
+        elementType ?? loopVarName,
+      ),
+      ...(untyped
+        ? { '@type-binding.untyped': syntheticCapture('@type-binding.untyped', anchorNode, '') }
+        : {}),
+    },
+    anchorNode,
+    loopVarName,
+  );
+}
+
+/** A parameter of the callable holding `node` is named `name`. */
+function isPhpParameterOf(node: SyntaxNode, name: string): boolean {
+  const callable = enclosingPhpCallable(node);
+  return callable !== null && phpParameterNames(callable).includes(name);
+}
+
+/**
+ * Keep a rebinding of a parameter out of the sibling arms of the branch that
+ * holds it (#4483). PHP variables are function-scoped, so a local that reuses
+ * a parameter's name owns it from its declaration on; inside one arm of an
+ * `if`/`elseif`/`else` or `catch` chain that also covered the later arms,
+ * which can never run after it. The rebinding is confined to its arm
+ * (`@type-binding.extent`) and resumes after the statement that joins the
+ * arms (`@type-binding.resume`), where either arm may have run; the
+ * rebinding is kept there, as before. Returns `match` alone when it is not
+ * such a rebinding.
+ */
+function confineBranchRebinding(
+  match: CaptureMatch,
+  declaration: SyntaxNode,
+  name: string,
+): CaptureMatch[] {
+  const splits: Array<{ arm: SyntaxNode; join: SyntaxNode }> = [];
+  for (let node = declaration.parent; node !== null; node = node.parent) {
+    if ((FUNCTION_NODE_TYPES as readonly string[]).includes(node.type)) break;
+    const branch = phpBranchArms(node);
+    if (branch === null) continue;
+    const index = branch.arms.findIndex(
+      (arm) => arm.startIndex <= declaration.startIndex && declaration.endIndex <= arm.endIndex,
+    );
+    if (index !== -1 && index < branch.arms.length - 1)
+      splits.push({ arm: branch.arms[index]!, join: branch.join });
+  }
+  if (splits.length === 0 || !isPhpParameterOf(declaration, name)) return [match];
+  // Each continuation carries only the binding, never the match's other facts.
+  const binding: Record<string, Capture> = {};
+  for (const [key, capture] of Object.entries(match))
+    if (key.startsWith('@type-binding.') || key.startsWith('@type.')) binding[key] = capture;
+  return [
+    { ...match, '@type-binding.extent': nodeToCapture('@type-binding.extent', splits[0]!.arm) },
+    ...splits.map(({ join }, index): CaptureMatch => {
+      const outer = splits[index + 1];
+      return {
+        ...binding,
+        '@type-binding.resume': nodeToCapture('@type-binding.resume', join),
+        ...(outer === undefined
+          ? {}
+          : { '@type-binding.extent': nodeToCapture('@type-binding.extent', outer.arm) }),
+      };
+    }),
+  ];
+}
+
+/**
+ * The mutually exclusive arms of a branching statement, in source order, and
+ * the node whose end joins them. A `try` body is not an arm (a handler can run
+ * after part of it), and the join of `catch` arms is the last of them, so a
+ * `finally` block still sees a rebinding. `switch` cases fall through, so they
+ * are not arms.
+ */
+function phpBranchArms(node: SyntaxNode): { arms: SyntaxNode[]; join: SyntaxNode } | null {
+  const bodyOf = (clause: SyntaxNode): SyntaxNode | undefined =>
+    clause.childForFieldName('body') ??
+    clause.namedChildren.find(
+      (child) => child.type !== 'comment' && child.type !== 'parenthesized_expression',
+    );
+  if (node.type === 'if_statement') {
+    const arms: SyntaxNode[] = [];
+    const body = bodyOf(node);
+    if (body !== undefined) arms.push(body);
+    for (const clause of node.namedChildren) {
+      if (clause.type !== 'else_if_clause' && clause.type !== 'else_clause') continue;
+      const armBody = bodyOf(clause);
+      if (armBody !== undefined) arms.push(armBody);
+    }
+    return { arms, join: node };
+  }
+  if (node.type === 'try_statement') {
+    const arms = node.namedChildren.filter((clause) => clause.type === 'catch_clause');
+    const last = arms[arms.length - 1];
+    return last === undefined ? null : { arms, join: last };
+  }
+  return null;
 }
 
 /**
