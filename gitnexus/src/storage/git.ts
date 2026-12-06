@@ -13,11 +13,12 @@ export function linkedAnalysisSource(repo: string, source: string): string {
   const root = realpathSync(source);
   const gitPath = (cwd: string, flag: string) =>
     realpathSync(
-      execFileSync('git', ['rev-parse', '--path-format=absolute', flag], {
-        cwd,
-        windowsHide: true,
-        encoding: 'utf8',
-      }).trim(),
+      chompGitOutput(
+        execFileSync('git', ['rev-parse', '--path-format=absolute', flag], {
+          cwd,
+          windowsHide: true,
+        }),
+      ),
     );
   if (
     root === realpathSync(repo) ||

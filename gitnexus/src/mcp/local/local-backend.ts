@@ -2641,7 +2641,25 @@ export class LocalBackend {
     // The flat slot's own metadata, not the graph's directory: a shared-store
     // checkout's graph sits in a commit directory whose metadata carries no
     // branch label (#3352).
-    const flatMeta = await loadMeta(handle.storagePath);
+    let flatMeta = await loadMeta(handle.storagePath);
+    const staleFlatLabel =
+      handle.branch === branch && flatMeta?.branch && flatMeta.branch !== branch;
+    if (
+      flatMeta?.branch !== branch &&
+      (staleFlatLabel ||
+        (handle.branch !== branch && !handle.branches?.some((b) => b.branch === branch)))
+    ) {
+      // A running server may have cached this repo before another process
+      // published its first pin. Use the fresh summary on this request.
+      await refreshOnce();
+      const current = this.repos.get(handle.id);
+      if (current?.repoPath === handle.repoPath && current.storagePath === handle.storagePath) {
+        handle = current;
+        // Publication can restamp the flat slot while the registry refresh is in flight.
+        flatMeta = await loadMeta(handle.storagePath);
+      }
+    }
+
     if (flatMeta?.branch && flatMeta.branch === branch) {
       // The disk meta decides routing, so it also supplies the metadata —
       // the cached handle's label/commit/stats can predate the restamp.
@@ -2652,20 +2670,6 @@ export class LocalBackend {
         lastCommit: flatMeta.lastCommit ?? handle.lastCommit,
         stats: flatMeta.stats ?? handle.stats,
       };
-    }
-
-    const staleFlatLabel =
-      handle.branch === branch && flatMeta?.branch && flatMeta.branch !== branch;
-    if (
-      staleFlatLabel ||
-      (handle.branch !== branch && !handle.branches?.some((b) => b.branch === branch))
-    ) {
-      // A running server may have cached this repo before another process
-      // published its first pin. Use the fresh summary on this request.
-      await refreshOnce();
-      const current = this.repos.get(handle.id);
-      if (current?.repoPath === handle.repoPath && current.storagePath === handle.storagePath)
-        handle = current;
     }
 
     // A registry entry claiming `branch` both as the flat label AND as a

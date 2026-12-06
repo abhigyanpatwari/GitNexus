@@ -5692,6 +5692,19 @@ describe('LocalBackend.resolveRepo branch scope (#2106)', () => {
     }
   });
 
+  it('resolves the flat branch published during the registry refresh on the same request', async () => {
+    const metadata = path.join(BRANCH_ENTRY.storagePath, 'meta.json');
+    writeFileSync(metadata, JSON.stringify({ ...BRANCH_ENTRY, branch: 'previous' }));
+    vi.mocked(listRegisteredRepos).mockImplementationOnce(async () => {
+      writeFileSync(metadata, JSON.stringify({ ...BRANCH_ENTRY, lastCommit: 'published' }));
+      return [BRANCH_ENTRY];
+    });
+    const before = vi.mocked(listRegisteredRepos).mock.calls.length;
+    const handle = await backend.resolveRepo('multi', 'main');
+    expect(handle).toMatchObject({ branch: 'main', lbugPath: flatLbug, lastCommit: 'published' });
+    expect(vi.mocked(listRegisteredRepos).mock.calls.length - before).toBe(1);
+  });
+
   it('a stale cached label errors instead of serving the flat handle (#2364 F1 arm i)', async () => {
     // Long-lived server cached branch 'main'; a plain analyze on feature/z
     // restamped the flat meta (and the pool reinit will hot-swap content).

@@ -824,7 +824,7 @@ it.each(['off', 'shared'])(
         const publish = () => analyze('--branch', 'rms', '--source-worktree', source);
         await publish();
         const status = JSON.parse((await cli('status', '--repo', repo, '--json')).stdout);
-        if (mode === 'shared') expect(status.storagePath).toContain('/stores/');
+        if (mode === 'shared') expect(status.storagePath.split(path.sep)).toContain('stores');
         const dirs = await fs.readdir(path.join(status.storagePath, 'branches'));
         expect(dirs).toHaveLength(1);
         const slot = path.join(status.storagePath, 'branches', dirs[0]);

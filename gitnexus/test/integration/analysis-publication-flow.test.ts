@@ -127,8 +127,11 @@ it('publishes a generation when an unchanged legacy graph first defers embedding
   expect((await meta()).graphGeneration).toBeUndefined();
   const result = await runFullAnalysis(repo, { ...options, deferEmbeddings: true }, callbacks);
   expect(result.rebuildReasons).toContain('defer-embeddings');
-  expect((await meta()).embeddingDeferred).toBe(true);
-  expect(await contents(await meta())).toContain('alpha');
+  const published = await meta();
+  expect(published.embeddingDeferred).toBe(true);
+  expect(published.graphGeneration?.id).toMatch(/^[a-f0-9]{32}$/);
+  expect(published.deferredVectorIdentity).toMatch(/^[a-f0-9]{64}$/);
+  expect(await contents(published)).toContain('alpha');
 }, 120_000);
 
 it.each([128, 1024])(

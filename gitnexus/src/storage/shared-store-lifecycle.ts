@@ -122,30 +122,46 @@ async function memberMetadataDirectories(slot: string): Promise<string[]> {
   return directories;
 }
 
+async function directoryHasRetainedAnalysis(directory: string): Promise<boolean> {
+  try {
+    await fs.lstat(path.join(directory, 'analysis-publication.json'));
+    return true;
+  } catch (error) {
+    if (!isMissingFilesystemError(error)) throw error;
+  }
+  const { hasActiveDeferredWorker } = await import('./deferred-embedding-snapshot.js');
+  if (await hasActiveDeferredWorker(directory)) return true;
+  const { activeDeferredReaders } = await import('./deferred-vector-readers.js');
+  if ((await activeDeferredReaders(directory)).length) return true;
+  const metadata = await loadMetaStrict(directory);
+  if (
+    metadata &&
+    (metadata.embeddingDeferred ||
+      Object.hasOwn(metadata, 'embeddingJob') ||
+      Object.hasOwn(metadata, 'embeddingCheckpoint') ||
+      Object.hasOwn(metadata, 'legacyVectorSource'))
+  )
+    return true;
+  return false;
+}
+
 /** The writer releases its lock before an exit-only supervisor reacquires it.
  * Its durable intent still owns the files throughout that gap and a restart.
  * A malformed receipt is retained evidence, never permission to delete it. */
 async function hasRetainedAnalysis(slot: string): Promise<boolean> {
   for (const directory of await memberMetadataDirectories(slot)) {
     try {
-      await fs.lstat(path.join(directory, 'analysis-publication.json'));
-      return true;
+      if (await directoryHasRetainedAnalysis(directory)) return true;
     } catch (error) {
-      if (!isMissingFilesystemError(error)) throw error;
+      // Branch cleanup may remove an enumerated slot before we inspect it.
+      // Missing evidence within a still-present slot must still abort collection.
+      if (directory === slot || !isMissingFilesystemError(error)) throw error;
+      const disappeared = await fs.lstat(directory).then(
+        () => false,
+        (err: NodeJS.ErrnoException) => err.code === 'ENOENT',
+      );
+      if (!disappeared) throw error;
     }
-    const { hasActiveDeferredWorker } = await import('./deferred-embedding-snapshot.js');
-    if (await hasActiveDeferredWorker(directory)) return true;
-    const { activeDeferredReaders } = await import('./deferred-vector-readers.js');
-    if ((await activeDeferredReaders(directory)).length) return true;
-    const metadata = await loadMetaStrict(directory);
-    if (
-      metadata &&
-      (metadata.embeddingDeferred ||
-        Object.hasOwn(metadata, 'embeddingJob') ||
-        Object.hasOwn(metadata, 'embeddingCheckpoint') ||
-        Object.hasOwn(metadata, 'legacyVectorSource'))
-    )
-      return true;
   }
   return false;
 }

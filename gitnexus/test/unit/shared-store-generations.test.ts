@@ -173,6 +173,47 @@ describe('shared-store logical generations', () => {
     expect(await fs.readFile(graph, 'utf8')).toBe('graph with preserved legacy vectors');
   });
 
+  it('finishes the orphan scan when a listed branch disappears during inspection', async () => {
+    await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
+    const branch = path.join(slot, 'branches', 'feature');
+    await fs.mkdir(branch, { recursive: true });
+    const workers = await import('../../src/storage/deferred-embedding-snapshot.js');
+    const inspect = workers.hasActiveDeferredWorker;
+    const spy = vi
+      .spyOn(workers, 'hasActiveDeferredWorker')
+      .mockImplementation(async (directory) => {
+        if (directory === branch) await fs.rm(branch, { recursive: true });
+        return inspect(directory);
+      });
+    try {
+      expect((await reclaimSharedStore(layout.root, { gc: true })).droppedMembers).toEqual([slot]);
+      expect(spy).toHaveBeenCalledWith(branch);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('aborts collection if a retained-work check fails inside a branch that still exists', async () => {
+    await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
+    const branch = path.join(slot, 'branches', 'feature');
+    await fs.mkdir(branch, { recursive: true });
+    const workers = await import('../../src/storage/deferred-embedding-snapshot.js');
+    const inspect = workers.hasActiveDeferredWorker;
+    const missing = Object.assign(new Error('missing snapshot entry'), { code: 'ENOENT' });
+    const spy = vi
+      .spyOn(workers, 'hasActiveDeferredWorker')
+      .mockImplementation(async (directory) => {
+        if (directory === branch) throw missing;
+        return inspect(directory);
+      });
+    try {
+      await expect(reclaimSharedStore(layout.root, { gc: true })).rejects.toBe(missing);
+      expect((await fs.stat(slot)).isDirectory()).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('does not collect an orphan member while a branch writer owns its lock', async () => {
     await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
     const branch = path.join(slot, 'branches', 'feature');

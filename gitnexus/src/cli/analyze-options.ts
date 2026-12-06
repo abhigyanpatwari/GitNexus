@@ -47,8 +47,9 @@ export interface AnalyzeOptions {
    * already present in the index even when `--embeddings` is omitted.
    */
   dropEmbeddings?: boolean;
-  /** Publish the graph now and let an independent embedding worker fill it. */
+  /** Read source files and repository configuration from this linked worktree. */
   sourceWorktree?: string;
+  /** Publish the graph now and let an independent embedding worker fill it. */
   deferEmbeddings?: boolean;
   skills?: boolean;
   verbose?: boolean;
