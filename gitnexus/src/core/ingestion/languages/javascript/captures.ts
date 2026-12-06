@@ -30,6 +30,7 @@
  */
 
 import { setTreeParseContext } from '../../file-parse-context.js';
+import { classifyTsJsUntypedMethodReturn } from '../typescript/captures.js';
 import {
   recordCommonJsModuleKind,
   recordConditionalEsmExports,
@@ -1051,6 +1052,19 @@ export function emitJsScopeCaptures(
             fnNode,
             JSON.stringify(arity.parameterTypes),
           );
+        }
+        if (grouped['@declaration.method'] !== undefined) {
+          const untypedKind = classifyTsJsUntypedMethodReturn(
+            fnNode,
+            grouped['@declaration.name']?.text,
+          );
+          if (untypedKind !== undefined) {
+            grouped['@declaration.untyped-return-kind'] = syntheticCapture(
+              '@declaration.untyped-return-kind',
+              fnNode,
+              untypedKind,
+            );
+          }
         }
       }
     }

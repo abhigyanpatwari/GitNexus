@@ -18,6 +18,69 @@ import { splitQualifiedName } from '../../utils/qualified-name.js';
 import { encodeMarker } from '../../utils/heritage-marker.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
+
+const RUBY_NESTED_SCOPE_TYPES = new Set([
+  'method',
+  'singleton_method',
+  'lambda',
+  'class',
+  'module',
+  'singleton_class',
+]);
+
+function rubyEnclosingClassName(fnNode: SyntaxNode): string | null {
+  let cur: SyntaxNode | null = fnNode.parent;
+  while (cur !== null) {
+    if (cur.type === 'class') {
+      const nameNode = cur.childForFieldName('name');
+      return nameNode?.type === 'constant' ? nameNode.text : null;
+    }
+    if (cur.type === 'module' || cur.type === 'singleton_class') return null;
+    cur = cur.parent;
+  }
+  return null;
+}
+
+function classifyRubyUntypedMethodReturn(fnNode: SyntaxNode): 'self' | 'super' | undefined {
+  if (fnNode.type !== 'method') return undefined;
+  const className = rubyEnclosingClassName(fnNode);
+  const body = fnNode.childForFieldName('body');
+  return classifyUntypedMethodReturn(body, {
+    nestedScopeTypes: RUBY_NESTED_SCOPE_TYPES,
+    returnNodeType: 'return',
+    allowImplicitLastExpr: true,
+    unwrapReturnExpr: (ret) => {
+      const argList = ret.namedChild(0);
+      if (argList === null) return null;
+      if (argList.type === 'argument_list') {
+        return argList.namedChildCount === 1 ? argList.namedChild(0) : null;
+      }
+      return argList;
+    },
+    isSelfExpr: (expr) => expr.type === 'self',
+    isSelfConstructionExpr: (expr) =>
+      className !== null &&
+      expr.type === 'call' &&
+      expr.childForFieldName('receiver')?.type === 'constant' &&
+      expr.childForFieldName('receiver')?.text === className &&
+      expr.childForFieldName('method')?.text === 'new',
+    isSuperCallExpr: (expr) => {
+      if (expr.type === 'super') return true;
+      if (expr.type === 'call') {
+        const method = expr.childForFieldName('method');
+        return method?.type === 'super';
+      }
+      return false;
+    },
+    parseSimpleAssignment: (stmt) => {
+      if (stmt.type !== 'assignment') return null;
+      const left = stmt.childForFieldName('left');
+      if (left?.type !== 'identifier') return null;
+      return { targetName: left.text, valueNode: stmt.childForFieldName('right') };
+    },
+  });
+}
 
 const FUNCTION_NODE_TYPES = ['method', 'singleton_method'] as const;
 const HERITAGE_CALL_NAMES: ReadonlySet<string> = new Set(['include', 'extend', 'prepend']);
@@ -1207,6 +1270,14 @@ export function emitRubyScopeCaptures(
           );
           if (nameCap !== undefined) {
             grouped['@declaration.name'] = nameCap;
+          }
+          const untypedKind = classifyRubyUntypedMethodReturn(fnNode);
+          if (untypedKind !== undefined) {
+            grouped['@declaration.untyped-return-kind'] = syntheticCapture(
+              '@declaration.untyped-return-kind',
+              fnNode,
+              untypedKind,
+            );
           }
         }
 

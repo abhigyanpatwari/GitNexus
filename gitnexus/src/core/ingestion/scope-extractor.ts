@@ -787,6 +787,11 @@ function buildDefFromDeclarationMatch(
   );
   const declaredType = match['@declaration.field-type']?.text;
   const returnType = match['@declaration.return-type']?.text;
+  const untypedReturnKindRaw = match['@declaration.untyped-return-kind']?.text;
+  const untypedReturnKind =
+    untypedReturnKindRaw === 'self' || untypedReturnKindRaw === 'super'
+      ? untypedReturnKindRaw
+      : undefined;
   const templateConstraints = parseJsonCapture(match['@declaration.template-constraints']);
   // The DECLARED parameters, a different axis from `templateArguments` above:
   // that reads the arguments written on the name, this reads the list the
@@ -831,6 +836,7 @@ function buildDefFromDeclarationMatch(
     ...(parameterTypeClasses !== undefined ? { parameterTypeClasses } : {}),
     ...(declaredType !== undefined ? { declaredType } : {}),
     ...(returnType !== undefined ? { returnType } : {}),
+    ...(untypedReturnKind !== undefined ? { untypedReturnKind } : {}),
     ...(templateArguments !== undefined ? { templateArguments } : {}),
     ...(typeParameters !== undefined ? { typeParameters } : {}),
     ...(templateConstraints !== undefined ? { templateConstraints } : {}),

@@ -81,6 +81,7 @@ import {
   type PropertyLoopContext,
 } from './property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
 import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import {
   deriveDefaultExportHocName,
@@ -90,6 +91,87 @@ import {
 } from '../../ts-js-hoc-utils.js';
 
 type NamespaceAliases = Map<string, { values: Set<string>; types: Set<string> }>;
+
+const TS_JS_NESTED_SCOPE_TYPES = new Set([
+  'function_declaration',
+  'function_expression',
+  'arrow_function',
+  'method_definition',
+  'class_declaration',
+  'class',
+  'generator_function',
+  'generator_function_declaration',
+]);
+
+function tsJsEnclosingClassName(fnNode: SyntaxNode): string | null {
+  let cur: SyntaxNode | null = fnNode.parent;
+  while (cur !== null) {
+    if (cur.type === 'class_declaration' || cur.type === 'class') {
+      return cur.childForFieldName('name')?.text ?? null;
+    }
+    cur = cur.parent;
+  }
+  return null;
+}
+
+function tsJsIsAsyncMethod(fnNode: SyntaxNode): boolean {
+  for (let i = 0; i < fnNode.childCount; i++) {
+    if (fnNode.child(i)?.type === 'async') return true;
+  }
+  return false;
+}
+
+export function classifyTsJsUntypedMethodReturn(
+  fnNode: SyntaxNode,
+  methodName: string | undefined,
+): 'self' | 'super' | undefined {
+  if (fnNode.type !== 'method_definition') return undefined;
+  if (fnNode.childForFieldName('return_type') !== null) return undefined;
+  if (tsJsIsAsyncMethod(fnNode)) return undefined;
+  const className = tsJsEnclosingClassName(fnNode);
+  const body = fnNode.childForFieldName('body');
+  return classifyUntypedMethodReturn(body, {
+    nestedScopeTypes: TS_JS_NESTED_SCOPE_TYPES,
+    returnNodeType: 'return_statement',
+    unwrapReturnExpr: (ret) => ret.namedChild(0),
+    isSelfExpr: (expr) => expr.type === 'this',
+    isSelfConstructionExpr: (expr) =>
+      className !== null &&
+      expr.type === 'new_expression' &&
+      expr.childForFieldName('constructor')?.type === 'identifier' &&
+      expr.childForFieldName('constructor')?.text === className,
+    isSuperCallExpr: (expr) => {
+      if (methodName === undefined || expr.type !== 'call_expression') return false;
+      const fn = expr.childForFieldName('function');
+      if (fn === null || fn.type !== 'member_expression') return false;
+      const obj = fn.childForFieldName('object');
+      const prop = fn.childForFieldName('property');
+      return obj?.type === 'super' && prop?.text === methodName;
+    },
+    parseSimpleAssignment: (stmt) => {
+      if (stmt.type === 'lexical_declaration' || stmt.type === 'variable_declaration') {
+        if (stmt.namedChildCount !== 1) return null;
+        const decl = stmt.namedChild(0);
+        const name = decl?.childForFieldName('name');
+        if (name?.type !== 'identifier') return null;
+        return { targetName: name.text, valueNode: decl?.childForFieldName('value') ?? null };
+      }
+      const expr = stmt.type === 'expression_statement' ? stmt.namedChild(0) : stmt;
+      if (expr?.type !== 'assignment_expression') return null;
+      const left = expr.childForFieldName('left');
+      if (left?.type !== 'identifier') return null;
+      return { targetName: left.text, valueNode: expr.childForFieldName('right') };
+    },
+    extractExhaustiveBranchArms: (stmt) => {
+      if (stmt.type !== 'if_statement') return null;
+      const consequence = stmt.childForFieldName('consequence');
+      const alternative = stmt.childForFieldName('alternative');
+      if (consequence === null || alternative === null) return null;
+      const altBody = alternative.type === 'else_clause' ? alternative.namedChild(0) : alternative;
+      return altBody === null ? null : [consequence, altBody];
+    },
+  });
+}
 
 function collectNamespaceAliases(
   statement: SyntaxNode,
@@ -1047,6 +1129,22 @@ export function emitTsScopeCaptures(
             fnNode,
             JSON.stringify(arity.declaredParameterTypes),
           );
+        }
+        if (
+          grouped['@declaration.method'] !== undefined &&
+          !grouped['@declaration.overload-signature']
+        ) {
+          const untypedKind = classifyTsJsUntypedMethodReturn(
+            fnNode,
+            grouped['@declaration.name']?.text,
+          );
+          if (untypedKind !== undefined) {
+            grouped['@declaration.untyped-return-kind'] = syntheticCapture(
+              '@declaration.untyped-return-kind',
+              fnNode,
+              untypedKind,
+            );
+          }
         }
       }
     }

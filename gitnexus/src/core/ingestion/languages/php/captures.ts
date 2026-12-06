@@ -43,6 +43,7 @@ import {
   syntheticCapture,
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
 import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 import { computePhpArityMetadata } from './arity-metadata.js';
 import { synthesizePhpReceiverBinding } from './receiver-binding.js';
@@ -87,6 +88,74 @@ const PHP_CALLABLE_CAPTURE_OPTIONS = {
 } as const;
 
 /** Declaration anchors that carry function-like arity metadata. */
+const PHP_NESTED_SCOPE_TYPES = new Set([
+  'function_definition',
+  'method_declaration',
+  'anonymous_function',
+  'anonymous_function_creation_expression',
+  'arrow_function',
+  'class_declaration',
+  'anonymous_class',
+]);
+
+function phpEnclosingClassName(fnNode: SyntaxNode): string | null {
+  let cur: SyntaxNode | null = fnNode.parent;
+  while (cur !== null) {
+    if (cur.type === 'class_declaration') {
+      return cur.childForFieldName('name')?.text ?? null;
+    }
+    if (cur.type === 'anonymous_class' || cur.type === 'trait_declaration') return null;
+    cur = cur.parent;
+  }
+  return null;
+}
+
+function classifyPhpUntypedMethodReturn(
+  fnNode: SyntaxNode,
+  methodName: string | undefined,
+): 'self' | 'super' | undefined {
+  if (fnNode.type !== 'method_declaration') return undefined;
+  if (fnNode.childForFieldName('return_type') !== null) return undefined;
+  const className = phpEnclosingClassName(fnNode);
+  const body = fnNode.childForFieldName('body');
+  const expectedLower = methodName?.toLowerCase();
+  return classifyUntypedMethodReturn(body, {
+    nestedScopeTypes: PHP_NESTED_SCOPE_TYPES,
+    returnNodeType: 'return_statement',
+    unwrapReturnExpr: (ret) => ret.namedChild(0),
+    isSelfExpr: (expr) => expr.type === 'variable_name' && expr.text === '$this',
+    isSelfConstructionExpr: (expr) => {
+      if (expr.type !== 'object_creation_expression') return false;
+      const ctor = expr.namedChild(0);
+      if (ctor === null) return false;
+      const ctorName = ctor.text;
+      return (
+        ctorName === 'self' ||
+        ctorName === 'static' ||
+        (className !== null && ctorName.toLowerCase() === className.toLowerCase())
+      );
+    },
+    isSuperCallExpr: (expr) => {
+      if (expectedLower === undefined || expr.type !== 'scoped_call_expression') return false;
+      const scope = expr.childForFieldName('scope');
+      const name = expr.childForFieldName('name');
+      return (
+        scope?.type === 'relative_scope' &&
+        scope.text.toLowerCase() === 'parent' &&
+        name?.text.toLowerCase() === expectedLower
+      );
+    },
+    extractExhaustiveBranchArms: (stmt) => {
+      if (stmt.type !== 'if_statement') return null;
+      const bodyArm = stmt.childForFieldName('body');
+      const alt = stmt.childForFieldName('alternative');
+      if (bodyArm === null || alt === null) return null;
+      const altBody = alt.type === 'else_clause' ? alt.childForFieldName('body') : alt;
+      return altBody === null ? null : [bodyArm, altBody];
+    },
+  });
+}
+
 const FUNCTION_DECL_TAGS = ['@declaration.method', '@declaration.function'] as const;
 
 /** tree-sitter-php node types that the method extractor accepts. */
@@ -367,6 +436,19 @@ export function emitPhpScopeCaptures(
             fnNode,
             JSON.stringify(arity.parameterTypes),
           );
+        }
+        if (declTag === '@declaration.method') {
+          const untypedKind = classifyPhpUntypedMethodReturn(
+            fnNode,
+            grouped['@declaration.name']?.text,
+          );
+          if (untypedKind !== undefined) {
+            grouped['@declaration.untyped-return-kind'] = syntheticCapture(
+              '@declaration.untyped-return-kind',
+              fnNode,
+              untypedKind,
+            );
+          }
         }
       }
     }

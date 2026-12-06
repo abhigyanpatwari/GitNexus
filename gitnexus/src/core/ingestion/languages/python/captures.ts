@@ -22,6 +22,7 @@ import {
   walkNamedTree,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
 import { splitImportStatement } from './import-decomposer.js';
 import { expandPythonScopeMatches, getPythonParser, pythonScopeQueryMatches } from './query.js';
 import {
@@ -88,6 +89,131 @@ const PYTHON_CALLABLE_CAPTURE_OPTIONS = {
       : undefined;
   },
 } as const;
+
+const PYTHON_NESTED_SCOPE_TYPES = new Set(['function_definition', 'lambda', 'class_definition']);
+
+function pythonFirstParamName(fnNode: SyntaxNode): string | null {
+  const params = fnNode.childForFieldName('parameters');
+  if (params === null) return null;
+  for (let i = 0; i < params.namedChildCount; i++) {
+    const p = params.namedChild(i);
+    if (p === null) continue;
+    if (p.type === 'identifier') return p.text;
+    if (
+      p.type === 'default_parameter' ||
+      p.type === 'typed_parameter' ||
+      p.type === 'typed_default_parameter'
+    ) {
+      const name = p.childForFieldName('name') ?? p.namedChild(0);
+      return name?.type === 'identifier' ? name.text : null;
+    }
+    return null;
+  }
+  return null;
+}
+
+function pythonEnclosingClassName(fnNode: SyntaxNode): string | null {
+  let cur: SyntaxNode | null = fnNode.parent;
+  while (cur !== null) {
+    if (cur.type === 'class_definition') {
+      return cur.childForFieldName('name')?.text ?? null;
+    }
+    if (cur.type === 'function_definition' || cur.type === 'lambda') return null;
+    cur = cur.parent;
+  }
+  return null;
+}
+
+function pythonHasStaticOrClassDecorator(fnNode: SyntaxNode): boolean {
+  const parent = fnNode.parent;
+  if (parent === null || parent.type !== 'decorated_definition') return false;
+  for (let i = 0; i < parent.namedChildCount; i++) {
+    const child = parent.namedChild(i);
+    if (child?.type !== 'decorator') continue;
+    const expr = child.namedChild(0);
+    if (
+      expr?.type === 'identifier' &&
+      (expr.text === 'staticmethod' || expr.text === 'classmethod')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function pythonIsAsyncFunction(fnNode: SyntaxNode): boolean {
+  for (let i = 0; i < fnNode.childCount; i++) {
+    if (fnNode.child(i)?.type === 'async') return true;
+  }
+  return false;
+}
+
+function pythonExhaustiveBranchArms(stmt: SyntaxNode): readonly SyntaxNode[] | null {
+  if (stmt.type !== 'if_statement') return null;
+  const consequence = stmt.childForFieldName('consequence');
+  if (consequence === null) return null;
+  const alternatives = stmt.childrenForFieldName('alternative');
+  if (alternatives.length === 0) return null;
+  const arms: SyntaxNode[] = [consequence];
+  let hasElse = false;
+  for (const alt of alternatives) {
+    if (alt.type === 'elif_clause') {
+      const body = alt.childForFieldName('consequence');
+      if (body === null) return null;
+      arms.push(body);
+    } else if (alt.type === 'else_clause') {
+      const body = alt.childForFieldName('body');
+      if (body === null) return null;
+      arms.push(body);
+      hasElse = true;
+    } else {
+      return null;
+    }
+  }
+  return hasElse ? arms : null;
+}
+
+function classifyPythonUntypedMethodReturn(
+  fnNode: SyntaxNode,
+  methodName: string | undefined,
+): 'self' | 'super' | undefined {
+  if (fnNode.childForFieldName('return_type') !== null) return undefined;
+  if (pythonIsAsyncFunction(fnNode) || pythonHasStaticOrClassDecorator(fnNode)) return undefined;
+  const selfParam = pythonFirstParamName(fnNode);
+  if (selfParam === null) return undefined;
+  const className = pythonEnclosingClassName(fnNode);
+  const body = fnNode.childForFieldName('body');
+  return classifyUntypedMethodReturn(body, {
+    nestedScopeTypes: PYTHON_NESTED_SCOPE_TYPES,
+    returnNodeType: 'return_statement',
+    receiverName: selfParam,
+    unwrapReturnExpr: (ret) => ret.namedChild(0),
+    isSelfExpr: (expr) => expr.type === 'identifier' && expr.text === selfParam,
+    isSelfConstructionExpr: (expr) =>
+      className !== null &&
+      expr.type === 'call' &&
+      expr.childForFieldName('function')?.type === 'identifier' &&
+      expr.childForFieldName('function')?.text === className,
+    isSuperCallExpr: (expr) => {
+      if (methodName === undefined || expr.type !== 'call') return false;
+      const fn = expr.childForFieldName('function');
+      if (fn === null || fn.type !== 'attribute') return false;
+      const attr = fn.childForFieldName('attribute');
+      const obj = fn.childForFieldName('object');
+      if (attr?.text !== methodName || obj === null || obj.type !== 'call') return false;
+      const superFn = obj.childForFieldName('function');
+      return superFn?.type === 'identifier' && superFn.text === 'super';
+    },
+    parseSimpleAssignment: (stmt) => {
+      const assign = stmt.type === 'expression_statement' ? stmt.namedChild(0) : stmt;
+      if (assign?.type !== 'assignment') return null;
+      const left = assign.childForFieldName('left');
+      if (left?.type !== 'identifier') return null;
+      return { targetName: left.text, valueNode: assign.childForFieldName('right') };
+    },
+    extractExhaustiveBranchArms: pythonExhaustiveBranchArms,
+  });
+}
 
 export function emitPythonScopeCaptures(
   sourceText: string,
@@ -291,6 +417,17 @@ export function emitPythonScopeCaptures(
           delete grouped['@declaration.function'];
           grouped['@declaration.method'] = { ...anchorCap, name: '@declaration.method' };
           recordPythonSubtypeMethodShape(filePath, fnNode, subtypeLineMapper);
+          const untypedKind = classifyPythonUntypedMethodReturn(
+            fnNode,
+            grouped['@declaration.name']?.text,
+          );
+          if (untypedKind !== undefined) {
+            grouped['@declaration.untyped-return-kind'] = syntheticCapture(
+              '@declaration.untyped-return-kind',
+              fnNode,
+              untypedKind,
+            );
+          }
         }
         const arity = computePythonArityMetadata(fnNode);
         if (arity.parameterCount !== undefined) {

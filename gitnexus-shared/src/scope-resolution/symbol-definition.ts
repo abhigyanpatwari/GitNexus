@@ -98,6 +98,14 @@ export interface SymbolDefinition {
   parameterTypeClasses?: ParameterTypeClass[];
   /** Raw return type text extracted from AST (e.g. 'User', 'Promise<User>') */
   returnType?: string;
+  /**
+   * Classification of an untyped method's return expression(s) when it has no
+   * declared return type: `'self'` when every return yields the receiver
+   * (`self`/`this`/`$this`), `'super'` when every return delegates to the
+   * overridden base method (`super().m()`/`super.m()`/`parent::m()`/`super`).
+   * Absent when untyped and not provably either (so ancestor walks stop here).
+   */
+  readonly untypedReturnKind?: 'self' | 'super';
   /** Declared type for non-callable symbols — fields/properties (e.g. 'Address', 'List<User>') */
   declaredType?: string;
   /** Generic/template specialization arguments for class-like symbols (e.g. ['User'], ['T*']). */

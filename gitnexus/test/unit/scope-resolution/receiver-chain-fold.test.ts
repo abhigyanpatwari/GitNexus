@@ -275,6 +275,53 @@ describe('foldReceiverChain', () => {
       expect(folded?.qualifiedName).toEqual(expected);
     },
   );
+  it('preserves receiver class across mixed-chain text fallback for hoisted self-returning methods', () => {
+    const src = `class Leaf { run() {} }
+class Box {
+  leaf: Leaf = new Leaf();
+  step() { return this; }
+}
+declare const box: Box;
+`;
+    const f = buildScopeModel(typescriptScopeResolver, src, 'mixed.ts');
+    const model = createSemanticModel();
+    reconcileOwnership([f.parsed], model);
+    const resolved = resolveCompoundReceiverClass(
+      'box.step().leaf',
+      f.moduleScope,
+      f.scopes,
+      f.index,
+      {
+        fieldFallback: false,
+        hoistTypeBindingsToModule: true,
+        lookupOwnedMethods: (owner, name) => model.methods.lookupAllByOwner(owner, name),
+      },
+    );
+    expect(resolved?.qualifiedName).toBe('Leaf');
+  });
+
+  it('stops at untyped override returning Other, preserves return this', () => {
+    const src = `class Other { run() {} }
+class Q {
+  step(): Q { return this; }
+  run() {}
+}
+class SubOther extends Q {
+  step() { return new Other(); }
+  run() {}
+}
+class SubSelf extends Q {
+  step() { return this; }
+  run() {}
+}
+declare const so: SubOther;
+declare const ss: SubSelf;
+`;
+    const f = buildScopeModel(typescriptScopeResolver, src, 'override.ts');
+    const c: FoldContext = { fixture: f, inScope: f.moduleScope };
+    expect(foldIn(c, '2|so|cstep')).toBeUndefined();
+    expect(foldIn(c, '2|ss|cstep')?.qualifiedName).toBe('SubSelf');
+  });
 });
 
 /**
