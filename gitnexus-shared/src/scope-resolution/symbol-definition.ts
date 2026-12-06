@@ -23,6 +23,27 @@ export interface ParameterTypeClass {
   pointerDepth: number;
   /** Normalized top-level template arguments, when a language preserves them. */
   templateArguments?: string[];
+  /**
+   * Per-level qualifiers of a multi-level pointer, innermost first: index 0 is
+   * the pointed-to base type, the last entry is the level just below the
+   * outermost pointer (the qualifier on the outermost pointer itself is not a
+   * level). Set only when `pointerDepth >= 2`, by a language that preserves
+   * them; readers fall back to `cv` alone when it is absent.
+   */
+  cvLevels?: readonly ('none' | 'const' | 'volatile' | 'const volatile')[];
+  /**
+   * Whether an ARGUMENT expression denotes a persistent object or a temporary.
+   * Set on argument classes only, and only when the producer is certain;
+   * absent means unknown and readers must not guess.
+   */
+  valueCategory?: 'lvalue' | 'rvalue';
+  /**
+   * Set on a PARAMETER class that is a reference to a deduced generic type
+   * (an rvalue reference to a bare generic type parameter, or to an inferred
+   * type): it binds either value category, so a language that restricts what an
+   * rvalue reference may bind must not apply that restriction to it.
+   */
+  forwardingReference?: true;
 }
 
 /**

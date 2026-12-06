@@ -93,6 +93,7 @@ export function cppConversionRank(
     return cvConversionCost(argTypeClass, paramTypeClass);
   }
   if (paramType === '...') return 5;
+  if (isPointerToArithmetic(argTypeClass, paramType, paramTypeClass)) return Infinity;
   if (INTEGRAL_PROMOTION.get(argType) === paramType) return 1;
   if (ARITHMETIC.has(argType) && ARITHMETIC.has(paramType)) return 2;
   if (argType === 'null' && isCppPointerTypeClass(paramTypeClass)) return 2;
@@ -108,6 +109,20 @@ export function cppConversionRank(
   }
   if (hasCppUserDefinedConversion(argType, paramType, paramTypeClass)) return 4;
   return Infinity;
+}
+
+/** A pointer converts to `bool` but to no other arithmetic type. */
+function isPointerToArithmetic(
+  argTypeClass: ParameterTypeClass | undefined,
+  paramType: string,
+  paramTypeClass: ParameterTypeClass | undefined,
+): boolean {
+  return (
+    isCppPointerTypeClass(argTypeClass) &&
+    !isCppPointerTypeClass(paramTypeClass) &&
+    ARITHMETIC.has(paramType) &&
+    paramType !== 'bool'
+  );
 }
 
 function parseBracedInitArgType(argType: string): BracedInitArgType | undefined {

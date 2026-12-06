@@ -882,6 +882,27 @@ function parseBooleanCapture(cap: { readonly text: string } | undefined): boolea
   return undefined;
 }
 
+function isCvLevel(x: unknown): x is NonNullable<ParameterTypeClass['cvLevels']>[number] {
+  return x === 'none' || x === 'const' || x === 'volatile' || x === 'const volatile';
+}
+
+/** Copy the optional sidecar fields of a parsed shape; false when one is malformed. */
+function attachOptionalShapeFields(shape: ParameterTypeClass, o: Record<string, unknown>): boolean {
+  if (Array.isArray(o.templateArguments)) {
+    if (!o.templateArguments.every((x): x is string => typeof x === 'string')) return false;
+    shape.templateArguments = [...o.templateArguments];
+  }
+  if (Array.isArray(o.cvLevels)) {
+    if (!o.cvLevels.every(isCvLevel)) return false;
+    shape.cvLevels = [...o.cvLevels];
+  }
+  if (o.valueCategory === 'lvalue' || o.valueCategory === 'rvalue') {
+    shape.valueCategory = o.valueCategory;
+  }
+  if (o.forwardingReference === true) shape.forwardingReference = true;
+  return true;
+}
+
 function parseJsonParameterTypeClassesCapture(
   cap: { readonly text: string } | undefined,
 ): ParameterTypeClass[] | undefined {
@@ -921,12 +942,7 @@ function parseJsonParameterTypeClassesCapture(
         indirection: o.indirection,
         pointerDepth: o.pointerDepth,
       };
-      if (Array.isArray(o.templateArguments)) {
-        if (!o.templateArguments.every((x): x is string => typeof x === 'string')) {
-          return undefined;
-        }
-        shape.templateArguments = [...o.templateArguments];
-      }
+      if (!attachOptionalShapeFields(shape, o)) return undefined;
       out.push(shape);
     }
     return out;

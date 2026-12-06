@@ -298,3 +298,39 @@ describe('parameterShapeIdTag', () => {
     );
   });
 });
+
+describe('parameterShapeIdTag multi-level pointers', () => {
+  const pp = (cvLevels?: ParameterTypeClass['cvLevels']): ParameterTypeClass => ({
+    base: 'int',
+    cv: 'const',
+    indirection: 'pointer',
+    pointerDepth: 2,
+    ...(cvLevels !== undefined ? { cvLevels } : {}),
+  });
+
+  it('keeps `int* const*` and `const int**` apart, which share `cv`', () => {
+    const innerConst = parameterShapeIdTag(['int'], [pp(['none', 'const'])], true);
+    const baseConst = parameterShapeIdTag(['int'], [pp(['const', 'none'])], true);
+    expect(innerConst).toBe('~shape:int:const:pointer:2:none.const');
+    expect(baseConst).toBe('~shape:int:const:pointer:2:const.none');
+  });
+
+  it('leaves depth 0 and 1 tags and levels-less depth 2 tags unchanged', () => {
+    expect(parameterShapeIdTag(['int'], [pp()], true)).toBe('~shape:int:const:pointer:2');
+    // no qualified level: nothing to tell apart, so the text is as before
+    expect(parameterShapeIdTag(['int'], [{ ...pp(['none', 'none']), cv: 'none' }], true)).toBe(
+      '~shape:int:none:pointer:2',
+    );
+    const one: ParameterTypeClass = {
+      base: 'int',
+      cv: 'const',
+      indirection: 'pointer',
+      pointerDepth: 1,
+    };
+    expect(parameterShapeIdTag(['int'], [one], true)).toBe('~shape:int:const:pointer:1');
+    // a stray levels array on a depth-1 class does not reach the id
+    expect(parameterShapeIdTag(['int'], [{ ...one, cvLevels: ['const'] }], true)).toBe(
+      '~shape:int:const:pointer:1',
+    );
+  });
+});

@@ -166,6 +166,16 @@ export function constTagForId(
   return '';
 }
 
+function parameterShapePart(type: string, typeClass: ParameterTypeClass): string {
+  const shape = `${type}:${typeClass.cv}:${typeClass.indirection}:${typeClass.pointerDepth.toString()}`;
+  // Multi-level pointers that differ only per level (`T* const*` vs `const T**`)
+  // share `cv`; a qualified level joins the shape text. Depth 0 and 1, and
+  // pointers with no qualifier at any level, keep their existing text.
+  const levels = typeClass.pointerDepth < 2 ? undefined : typeClass.cvLevels;
+  if (levels === undefined || levels.every((level) => level === 'none')) return shape;
+  return `${shape}:${levels.join('.')}`;
+}
+
 /**
  * Disambiguate function-template overloads whose normalized parameter types
  * intentionally collapse to the same placeholder token (`T`, `U`, ...), but
@@ -202,9 +212,7 @@ export function parameterShapeIdTag(
     ) {
       hasDisambiguatingShape = true;
     }
-    parts.push(
-      `${type}:${typeClass.cv}:${typeClass.indirection}:${typeClass.pointerDepth.toString()}`,
-    );
+    parts.push(parameterShapePart(type, typeClass));
   }
   if (!hasDisambiguatingShape || (!hasTemplatePlaceholder && !includeConcreteShapes)) return '';
   return `~shape:${parts.join('|')}`;

@@ -488,3 +488,84 @@ describe('conversion operator UDC registration (#1893 A3)', () => {
     expect(hasCppUserDefinedConversion('DeletedCelsius', 'int', value('int'))).toBe(false);
   });
 });
+
+describe('C++ qualification conversion through pointer levels ([conv.qual], g++ -std=c++20)', () => {
+  const cls = (written: string) => classifyCppParameterType('int', '', `${written} p`);
+
+  it('records the qualifiers of each pointer level, innermost first', () => {
+    expect(cls('int* const*').cvLevels).toEqual(['none', 'const']);
+    expect(cls('const int**').cvLevels).toEqual(['const', 'none']);
+    expect(cls('int const * volatile *').cvLevels).toEqual(['const', 'volatile']);
+    expect(cls('const int* const* const').cvLevels).toEqual(['const', 'const']);
+    expect(cls('int* const* volatile* const').cvLevels).toEqual(['none', 'const', 'volatile']);
+    // `cv` is unchanged, so `int* const*` and `const int**` still share it.
+    expect(cls('int* const*').cv).toBe('const');
+    expect(cls('const int**').cv).toBe('const');
+  });
+
+  it('leaves the levels out for shapes that are not a plain pointer chain', () => {
+    expect(cls('int*').cvLevels).toBeUndefined();
+    expect(cls('int**&').cvLevels).toBeUndefined();
+    expect(cls('int** a[]').cvLevels).toBeUndefined();
+    expect(cls('int (**cb)(int)').cvLevels).toBeUndefined();
+    expect(cls('std::map<int*, int*> *').cvLevels).toBeUndefined();
+    expect(classifyCppParameterType('int', '** p', 'int** p = nullptr').cvLevels).toEqual([
+      'none',
+      'none',
+    ]);
+  });
+
+  it('allows added qualifiers only when every level above is const', () => {
+    const cost = (arg: string, param: string) =>
+      cppConversionRank('int', 'int', cls(arg), cls(param));
+    // g++ accepts these
+    expect(cost('int**', 'int* const*')).toBe(0.25);
+    expect(cost('int**', 'const int* const*')).toBe(0.5);
+    expect(cost('int***', 'int* const* const*')).toBe(0.5);
+    expect(cost('int***', 'int** const*')).toBe(0.25);
+    expect(cost('int* const*', 'int* const*')).toBe(0);
+    expect(cost('int* const*', 'const int* const*')).toBe(0.25);
+    // g++ rejects these
+    expect(cost('int**', 'const int**')).toBe(Infinity);
+    expect(cost('int***', 'int* const**')).toBe(Infinity);
+    expect(cost('const int* const*', 'int* const*')).toBe(Infinity);
+    expect(cost('const int**', 'int**')).toBe(Infinity);
+    expect(cost('int* const*', 'int**')).toBe(Infinity);
+    expect(cost('int* const*', 'const int**')).toBe(Infinity);
+  });
+
+  it('falls back to the single qualifier when a class has no levels', () => {
+    const noLevels = (c: ParameterTypeClass): ParameterTypeClass => ({ ...c, cvLevels: undefined });
+    expect(
+      cppConversionRank('int', 'int', noLevels(cls('int**')), noLevels(cls('const int**'))),
+    ).toBe(Infinity);
+    expect(cppConversionRank('int', 'int', cls('int**'), noLevels(cls('int* const*')))).toBe(
+      Infinity,
+    );
+  });
+
+  it('does not convert a pointer to a non-bool arithmetic type', () => {
+    expect(cppConversionRank('int', 'double', pointer('int'), value('double'))).toBe(Infinity);
+    expect(cppConversionRank('char', 'int', pointer('char'), value('int'))).toBe(Infinity);
+    expect(cppConversionRank('int', 'bool', pointer('int'), value('bool'))).toBe(2);
+  });
+
+  it('picks the qualification-adjusted pointer over double, and nothing when g++ rejects it', () => {
+    const toConstInner = mkDef('f:cpp', ['int'], [cls('int* const*')]);
+    const toDouble = mkDef('f:double', ['double'], [value('double')]);
+    const arg = { ...cls('int**'), valueCategory: 'lvalue' as const };
+    expect(
+      narrowOverloadCandidates([toConstInner, toDouble], 1, ['int'], {
+        argumentTypeClasses: [arg],
+        conversionRankFn: cppConversionRank,
+      }).map((d) => d.nodeId),
+    ).toEqual(['f:cpp']);
+    const toBad = mkDef('f:bad', ['int'], [cls('const int**')]);
+    expect(
+      narrowOverloadCandidates([toBad, toDouble], 1, ['int'], {
+        argumentTypeClasses: [arg],
+        conversionRankFn: cppConversionRank,
+      }).map((d) => d.nodeId),
+    ).toEqual(['f:bad', 'f:double']);
+  });
+});

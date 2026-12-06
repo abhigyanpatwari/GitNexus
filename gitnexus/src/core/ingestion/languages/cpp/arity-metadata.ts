@@ -90,9 +90,7 @@ export function computeCppDeclarationArity(node: SyntaxNode): CppArityInfo {
       const typeNode = p.childForFieldName('type');
       const rawType = typeNode?.text ?? 'unknown';
       types.push(normalizeCppParamType(rawType));
-      typeClasses.push(
-        classifyCppParameterType(rawType, p.childForFieldName('declarator')?.text, p.text),
-      );
+      typeClasses.push(classifyCppParameterDeclaration(p, rawType));
     }
   }
   // Append '...' for C-style variadic if not already in types
@@ -192,6 +190,40 @@ function classifyParameterCv(source: string, pointerDepth: number): ParameterTyp
   return hasVolatile ? 'volatile' : 'none';
 }
 
+type CvLevel = NonNullable<ParameterTypeClass['cvLevels']>[number];
+
+function cvLevelOf(segment: string): CvLevel {
+  const hasConst = /\bconst\b/.test(segment);
+  const hasVolatile = /\bvolatile\b/.test(segment);
+  if (hasConst && hasVolatile) return 'const volatile';
+  if (hasConst) return 'const';
+  return hasVolatile ? 'volatile' : 'none';
+}
+
+/**
+ * Qualifiers of each level of a written multi-level pointer, innermost first
+ * (the base type, then the level after each `*` except the last; a qualifier
+ * after the last `*` is top-level and not a level). Only plain pointer chains
+ * are split: references, arrays, function pointers, several declarators, or a
+ * star count that disagrees with `pointerDepth` (stars inside template
+ * arguments) leave it undefined, and readers fall back to `cv`.
+ */
+function classifyParameterCvLevels(
+  source: string,
+  pointerDepth: number,
+): ParameterTypeClass['cvLevels'] {
+  if (pointerDepth < 2) return undefined;
+  let text = source.split('=', 1)[0] ?? '';
+  for (let stripped = text.replace(/<[^<>]*>/g, ''); stripped !== text; ) {
+    text = stripped;
+    stripped = text.replace(/<[^<>]*>/g, '');
+  }
+  if (/[&()[\],<>]/.test(text)) return undefined;
+  const segments = text.split('*');
+  if (segments.length - 1 !== pointerDepth) return undefined;
+  return segments.slice(0, pointerDepth).map(cvLevelOf);
+}
+
 function classifyParameterIndirection(
   source: string,
   pointerDepth: number,
@@ -215,8 +247,53 @@ export function classifyCppParameterType(
     cv: classifyParameterCv(source, pointerDepth),
     indirection: classifyParameterIndirection(source, pointerDepth),
     pointerDepth,
+    ...cvLevelsFor(source, pointerDepth),
     ...templateArgumentsFor(`${source} ${rawType} ${declaratorText ?? ''}`),
   };
+}
+
+function cvLevelsFor(source: string, pointerDepth: number): Pick<ParameterTypeClass, 'cvLevels'> {
+  const cvLevels = classifyParameterCvLevels(source, pointerDepth);
+  return cvLevels === undefined ? {} : { cvLevels };
+}
+
+/**
+ * Classify one `parameter_declaration`. An rvalue reference to a bare generic
+ * type parameter of an enclosing template, or to `auto`, is a forwarding
+ * reference (`template <class T> void f(T&&)`) and is marked as such.
+ */
+export function classifyCppParameterDeclaration(
+  param: SyntaxNode,
+  rawType: string,
+): ParameterTypeClass {
+  const typeClass = classifyCppParameterType(
+    rawType,
+    param.childForFieldName('declarator')?.text,
+    param.text,
+  );
+  const mayForward =
+    typeClass.indirection === 'rvalue-ref' &&
+    typeClass.cv === 'none' &&
+    typeClass.pointerDepth === 0;
+  return mayForward && isDeducedTypeName(param, typeClass.base)
+    ? { ...typeClass, forwardingReference: true }
+    : typeClass;
+}
+
+function isDeducedTypeName(param: SyntaxNode, name: string): boolean {
+  if (name === 'auto') return true;
+  for (let node = param.parent; node !== null; node = node.parent) {
+    if (node.type !== 'template_declaration') continue;
+    const list = node.childForFieldName('parameters');
+    const declares = list?.namedChildren.some(
+      (child) =>
+        child !== null &&
+        child.type.endsWith('type_parameter_declaration') &&
+        child.namedChildren.some((id) => id?.type === 'type_identifier' && id.text === name),
+    );
+    if (declares === true) return true;
+  }
+  return false;
 }
 
 function unknownTypeClass(base: string): ParameterTypeClass {
@@ -315,6 +392,36 @@ function cvQualifierMask(cv: ParameterTypeClass['cv']): number | undefined {
   }
 }
 
+function countCvBits(mask: number): number {
+  return ((mask & CV_CONST_BIT) !== 0 ? 1 : 0) + ((mask & CV_VOLATILE_BIT) !== 0 ? 1 : 0);
+}
+
+/**
+ * Qualification conversion between two multi-level pointers ([conv.qual]),
+ * levels innermost first: no level may lose a qualifier, and once a qualifier
+ * is added at some level every level above it (up to the outermost pointer)
+ * must be `const` in the target. 0.25 per added qualifier.
+ */
+function cvLevelsConversionCost(
+  argLevels: readonly CvLevel[],
+  paramLevels: readonly CvLevel[],
+): number {
+  let cost = 0;
+  let addedBelow = false;
+  for (let i = 0; i < paramLevels.length; i++) {
+    const argMask = cvQualifierMask(argLevels[i]) ?? 0;
+    const paramMask = cvQualifierMask(paramLevels[i]) ?? 0;
+    if ((argMask & ~paramMask) !== 0) return Infinity;
+    if (addedBelow && (paramMask & CV_CONST_BIT) === 0) return Infinity;
+    const added = paramMask & ~argMask;
+    if (added !== 0) {
+      addedBelow = true;
+      cost += countCvBits(added) * 0.25;
+    }
+  }
+  return cost;
+}
+
 /**
  * Qualification-adjustment cost when binding `argTypeClass` to an indirect
  * parameter (`pointer` / `lvalue-ref` / `rvalue-ref`):
@@ -330,6 +437,13 @@ export function cvConversionCost(
   if (paramTypeClass.indirection === 'value' || paramTypeClass.indirection === 'unknown') {
     return 0;
   }
+  if (
+    argTypeClass.cvLevels !== undefined &&
+    paramTypeClass.cvLevels !== undefined &&
+    argTypeClass.cvLevels.length === paramTypeClass.cvLevels.length
+  ) {
+    return cvLevelsConversionCost(argTypeClass.cvLevels, paramTypeClass.cvLevels);
+  }
   const argMask = cvQualifierMask(argTypeClass.cv);
   const paramMask = cvQualifierMask(paramTypeClass.cv);
   if (argMask === undefined || paramMask === undefined) return 0;
@@ -344,9 +458,7 @@ export function cvConversionCost(
   ) {
     return Infinity;
   }
-  const addedCount =
-    ((added & CV_CONST_BIT) !== 0 ? 1 : 0) + ((added & CV_VOLATILE_BIT) !== 0 ? 1 : 0);
-  return addedCount * 0.25;
+  return countCvBits(added) * 0.25;
 }
 
 /** Locate the inner `operator_cast` declarator on a C++ declaration or definition. */
