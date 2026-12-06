@@ -3,9 +3,11 @@
  *
  * Each tier is one module with N declarations (half classes, half functions)
  * and a class > function > block scope chain. Lookups start in the innermost
- * block, so every call walks the whole lexical chain, and cover three cases:
- * a class found at module scope, a function found at module scope, and a miss
- * that falls through every step including the global qualified-name fallback.
+ * block, so every call walks the whole lexical chain. Calls rotate through five
+ * cases: a class and a function found at module scope by simple name, a bare
+ * miss, and two dotted names that only the global qualified-name fallback
+ * (lookupCore step 6, which runs for dotted names only) can answer: a hit
+ * (`big.C0`) and a miss (`big.Missing0`).
  *
  * Each tier runs in a fresh process. Latency is sampled per batch of
  * `BATCH` calls, so p99 describes batch means, not single calls.
@@ -95,23 +97,30 @@ function buildTier(defs: number) {
   return { classes: buildClassRegistry(ctx), methods: buildMethodRegistry(ctx) };
 }
 
+type LookupKind = 'class' | 'function' | 'miss' | 'qualified' | 'qualified-miss';
+const KINDS: readonly LookupKind[] = ['class', 'function', 'miss', 'qualified', 'qualified-miss'];
+
 /** Deterministic xorshift so every run asks for the same names. */
-function* names(defs: number): Generator<{ kind: 'class' | 'function' | 'miss'; name: string }> {
+function* names(defs: number): Generator<{ kind: LookupKind; name: string }, never> {
   let state = 0x9e3779b9;
   for (let call = 0; ; call++) {
     state ^= state << 13;
     state ^= state >>> 17;
     state ^= state << 5;
     const index = (state >>> 0) % defs;
-    const kind = call % 3 === 0 ? 'class' : call % 3 === 1 ? 'function' : 'miss';
-    if (kind === 'miss') yield { kind, name: `Missing${index}` };
-    else {
-      // Even indices are classes, odd indices functions. With an odd `defs`
-      // the last index is a class, so step back to the previous function.
-      const even = index - (index % 2);
-      const odd = even + 1 < defs ? even + 1 : even - 1;
-      yield kind === 'class' ? { kind, name: `C${even}` } : { kind, name: `f${odd}` };
-    }
+    // Even indices are classes, odd indices functions. With an odd `defs`
+    // the last index is a class, so step back to the previous function.
+    const even = index - (index % 2);
+    const odd = even + 1 < defs ? even + 1 : even - 1;
+    const kind = KINDS[call % KINDS.length];
+    const name = {
+      class: `C${even}`,
+      function: `f${odd}`,
+      miss: `Missing${index}`,
+      qualified: `big.C${even}`,
+      'qualified-miss': `big.Missing${index}`,
+    }[kind];
+    yield { kind, name };
   }
 }
 
@@ -119,10 +128,13 @@ function sampleTier(defs: number, batches: number) {
   const { classes, methods } = buildTier(defs);
   const source = names(defs);
   const call = () => {
-    const { kind, name } = source.next().value!;
+    const { kind, name } = source.next().value;
     const found =
-      kind === 'class' ? classes.lookup(name, 'scope:block') : methods.lookup(name, 'scope:block');
-    if (kind === 'miss' ? found.length !== 0 : found.length === 0) {
+      kind === 'function'
+        ? methods.lookup(name, 'scope:block')
+        : classes.lookup(name, 'scope:block');
+    const expectMiss = kind === 'miss' || kind === 'qualified-miss';
+    if (expectMiss ? found.length !== 0 : found.length === 0) {
       throw new Error(`lookup ${kind} ${name} returned ${found.length} results`);
     }
   };
