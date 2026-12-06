@@ -220,13 +220,19 @@ describe('Kotlin locals of unknown type (#4483)', () => {
 
   it.each([
     [
-      'an if expression',
-      'fun f(x: A, a: B, b: B) { val x = if (c) a else b }',
+      'an if expression of unknown branches',
+      'fun f(x: A) { val x = if (c) a else b }',
       'val x = if (c) a else b',
     ],
-    ['an elvis', 'fun f(x: A, a: B?, b: B) { val x = a ?: b }', 'val x = a ?: b'],
+    [
+      'an if expression whose branches differ',
+      'fun f(x: A, a: B, b: C) { val x = if (c) a else b }',
+      'val x = if (c) a else b',
+    ],
+    ['an elvis of an unknown value', 'fun f(x: A) { val x = a ?: b }', 'val x = a ?: b'],
     ['a destructuring', 'fun f(x: A) { val (x, y) = load() }', 'val (x, y) = load()'],
     ['a block local', 'fun f(x: A) { if (c) { val x = a!! } }', 'val x = a!!'],
+    ['a copy of a vararg parameter', 'fun f(vararg x: A) { val x = x }', 'val x = x'],
   ])('binds %s with no type, so it hides the parameter', (_label, source, anchor) => {
     expect(untypedOfX(source)).toEqual([anchor]);
   });
@@ -238,6 +244,52 @@ describe('Kotlin locals of unknown type (#4483)', () => {
     ['a destructured written type', 'fun f(x: A) { val (x: B, y) = load() }'],
   ])('leaves %s typed', (_label, source) => {
     expect(untypedOfX(source)).toEqual([]);
+  });
+});
+
+describe('Kotlin locals typed from the value they read (#4483)', () => {
+  /** The types the locals named `x` bind, distinct and sorted. */
+  function localTypesOfX(source: string): string[] {
+    return [
+      ...new Set(
+        captureTexts(source)
+          .filter(
+            (match) =>
+              match['@type-binding.name'] === 'x' &&
+              match['@type-binding.annotation'] !== undefined &&
+              match['@type-binding.untyped'] === undefined,
+          )
+          .map((match) => match['@type-binding.type'] ?? ''),
+      ),
+    ].sort();
+  }
+
+  it.each([
+    ['a copy of the parameter', 'fun f(x: A) { val x = x }', 'A'],
+    ['a var copy of the parameter', 'fun f(x: A) { var x = x }', 'A'],
+    ['an elvis on the parameter', 'fun f(x: A?) { val x = x ?: return }', 'A'],
+    ['a not-null assertion', 'fun f(x: A?) { val x = x!! }', 'A'],
+    ['parentheses', 'fun f(x: A) { val x = (x) }', 'A'],
+    [
+      'a when that returns otherwise',
+      'fun f(x: A?) { val x = when { x != null -> x; else -> return } }',
+      'A',
+    ],
+    ['an if whose branches agree', 'fun f(x: A, a: B, b: B?) { val x = if (c) a else b }', 'B'],
+    [
+      'an if with a null branch',
+      'fun f(x: A, a: B) { val x = if (c) { log(); a } else null }',
+      'B',
+    ],
+    ['an elvis on another parameter', 'fun f(x: A, a: B?, b: C) { val x = a ?: b }', 'B'],
+    ['a block copy of the parameter', 'fun f(x: A) { if (c) { val x = x } }', 'A'],
+    ['a nested function parameter', 'fun f(x: A) { fun g(x: B) { val x = x } }', 'B'],
+  ])('types %s', (_label, source, type) => {
+    expect(localTypesOfX(source)).toEqual([type]);
+  });
+
+  it('reads the outer parameter again after a nested function', () => {
+    expect(localTypesOfX('fun f(x: A) { fun g(x: B) {}; val x = x }')).toEqual(['A']);
   });
 });
 

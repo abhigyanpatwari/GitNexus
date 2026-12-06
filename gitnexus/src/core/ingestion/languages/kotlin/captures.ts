@@ -1317,12 +1317,14 @@ function findEnclosingCallExpression(lambdaNode: SyntaxNode): SyntaxNode | null 
 
 /** The nodes that declare a name in a function body, for the local-assignment
  *  synthesis: a local, a loop body (its loop's variables), a lambda (its
- *  parameters) and a catch block (its parameter). */
+ *  parameters), a catch block (its parameter) and a nested function (its
+ *  parameters). */
 const KOTLIN_LOCAL_BINDERS = [
   'property_declaration',
   'control_structure_body',
   'lambda_literal',
   'catch_block',
+  'function_declaration',
 ];
 
 function synthesizeKotlinLocalAssignmentBindings(
@@ -1334,7 +1336,11 @@ function synthesizeKotlinLocalAssignmentBindings(
   const out: CaptureMatch[] = [];
   const classMembers = collectKotlinClassMembers(rootNode);
   for (const fnNode of descendantsOfType(rootNode, 'function_declaration')) {
+    // A value can read a parameter: `val user = user ?: return` takes the
+    // parameter's type (#4483).
     const localTypes = new Map<string, string>();
+    for (const { name, type } of kotlinFunctionParameters(fnNode))
+      if (type !== undefined) localTypes.set(name, type);
     // Names still in `localTypes` (or hidden from it) that go out of scope
     // before the function ends, innermost (earliest end) last, with the type
     // each one hid.
@@ -1380,6 +1386,13 @@ function synthesizeKotlinLocalAssignmentBindings(
         const parameter = kotlinCatchParameter(node);
         if (parameter !== undefined)
           declare(parameter.name.text, parameter.type?.text, node.endPosition);
+        continue;
+      }
+      if (node.type === 'function_declaration') {
+        // Inside a nested function its own parameters hide outer names; its
+        // own walk then agrees on the type of every local it declares.
+        for (const { name, type } of kotlinFunctionParameters(node))
+          declare(name, type, node.endPosition);
         continue;
       }
       const prop = node;
@@ -1472,6 +1485,29 @@ function kotlinCallsPlainName(prop: SyntaxNode): boolean {
         c.type === 'call_expression' && c.namedChildren.some((n) => n.type === 'simple_identifier'),
     )
   );
+}
+
+/**
+ * The parameters of a function declaration, each with its written type; none
+ * for a `vararg` one, whose type is an array of the written element type.
+ */
+function kotlinFunctionParameters(
+  fnNode: SyntaxNode,
+): { name: string; type: string | undefined }[] {
+  const list = fnNode.namedChildren.find((c) => c.type === 'function_value_parameters');
+  const out: { name: string; type: string | undefined }[] = [];
+  for (const parameter of list?.namedChildren ?? []) {
+    if (parameter.type !== 'parameter') continue;
+    const name = parameter.namedChildren.find((c) => c.type === 'simple_identifier');
+    if (name === undefined) continue;
+    const modifiers = parameter.previousNamedSibling;
+    const vararg =
+      modifiers?.type === 'parameter_modifiers' &&
+      modifiers.namedChildren.some((m) => m.text === 'vararg');
+    const type = parameter.namedChildren.find((c) => isKotlinTypeNode(c));
+    out.push({ name: name.text, type: vararg ? undefined : type?.text });
+  }
+  return out;
 }
 
 /** The parameter of `catch (e: T)`: its name and its written type. */
@@ -1721,36 +1757,122 @@ function inferKotlinPropertyType(
   const value = prop.namedChildren.find(
     (child) => child.id !== variable.id && child.type !== 'binding_pattern_kind',
   );
-  if (value?.type === 'simple_identifier') {
-    const rawType = localTypes.get(value.text);
-    return rawType === undefined ? null : { name, rawType, source: value, synthetic: true };
-  }
+  if (value === undefined) return null;
+  const inferred = inferKotlinValueType(value, localTypes, returnTypes, classMembers);
+  return inferred === null ? null : { name, ...inferred, synthetic: true };
+}
 
-  if (value?.type === 'navigation_expression') {
-    // `val addr = user.address` — receiver type → field on that class (#1760).
-    const chained = inferKotlinNavigationFieldType(value, localTypes, classMembers);
-    if (chained === null) return null;
-    return { name, rawType: chained, source: value, synthetic: true };
-  }
-
-  if (value?.type === 'call_expression') {
-    const callee = value.namedChildren.find(
-      (child) => child.type === 'simple_identifier' || child.type === 'navigation_expression',
-    );
-    if (callee === undefined) return null;
-    if (callee.type === 'simple_identifier') {
-      const rawType =
-        returnTypes.get(callee.text) ?? (isUppercaseName(callee.text) ? callee.text : null);
-      if (rawType === null) return null;
-      return { name, rawType, source: callee, synthetic: true };
+/**
+ * The type of a local's value, when this file tells it: a name in
+ * `localTypes`, a field or method chain, or a call. It reads through
+ * parentheses, `!!`, the left side of `?:` and the branches of an `if` or
+ * `when` (#4483), so `val user = user ?: return` takes the type of the
+ * parameter it shadows.
+ */
+function inferKotlinValueType(
+  value: SyntaxNode,
+  localTypes: ReadonlyMap<string, string>,
+  returnTypes: ReadonlyMap<string, string>,
+  classMembers: KotlinClassMembers | undefined,
+): { rawType: string; source: SyntaxNode } | null {
+  const inner = (node: SyntaxNode | undefined) =>
+    node === undefined ? null : inferKotlinValueType(node, localTypes, returnTypes, classMembers);
+  switch (value.type) {
+    case 'simple_identifier': {
+      const rawType = localTypes.get(value.text);
+      return rawType === undefined ? null : { rawType, source: value };
     }
-    // `val city = addr.getCity()` — receiver type → method return on that class (#1760).
-    const chained = inferKotlinNavigationCallReturnType(callee, localTypes, classMembers);
-    if (chained === null) return null;
-    return { name, rawType: chained, source: callee, synthetic: true };
+    case 'navigation_expression': {
+      // `val addr = user.address` — receiver type → field on that class (#1760).
+      const chained = inferKotlinNavigationFieldType(value, localTypes, classMembers);
+      return chained === null ? null : { rawType: chained, source: value };
+    }
+    case 'call_expression': {
+      const callee = value.namedChildren.find(
+        (child) => child.type === 'simple_identifier' || child.type === 'navigation_expression',
+      );
+      if (callee === undefined) return null;
+      if (callee.type === 'simple_identifier') {
+        const rawType =
+          returnTypes.get(callee.text) ?? (isUppercaseName(callee.text) ? callee.text : null);
+        return rawType === null ? null : { rawType, source: callee };
+      }
+      // `val city = addr.getCity()` — receiver type → method return on that class (#1760).
+      const chained = inferKotlinNavigationCallReturnType(callee, localTypes, classMembers);
+      return chained === null ? null : { rawType: chained, source: callee };
+    }
+    case 'parenthesized_expression':
+      return inner(namedNonComments(value)[0]);
+    case 'postfix_expression': {
+      // `a!!` is `a` without its nullable marker; `a++` is not read through.
+      if (value.lastChild?.type !== '!!') return null;
+      const operand = inner(namedNonComments(value)[0]);
+      return operand === null
+        ? null
+        : { ...operand, rawType: stripKotlinNullable(operand.rawType) };
+    }
+    case 'elvis_expression': {
+      // `a ?: b` is `a` without its nullable marker: `b` only stands in for a null.
+      const left = inner(namedNonComments(value)[0]);
+      return left === null ? null : { ...left, rawType: stripKotlinNullable(left.rawType) };
+    }
+    case 'if_expression':
+    case 'when_expression':
+      return inferKotlinBranchesType(value, inner);
+    default:
+      return null;
   }
+}
 
-  return null;
+/**
+ * The type the branches of an `if` or `when` agree on. A branch that jumps
+ * (`return`, `throw`, `break`, `continue`) has no value, and a `null` branch
+ * only makes the type nullable; any other branch whose type is unknown or
+ * differs leaves the whole value unknown, as does an `if` without `else`.
+ */
+function inferKotlinBranchesType(
+  expr: SyntaxNode,
+  infer: (node: SyntaxNode | undefined) => { rawType: string; source: SyntaxNode } | null,
+): { rawType: string; source: SyntaxNode } | null {
+  const bodies =
+    expr.type === 'if_expression'
+      ? [expr.childForFieldName('consequence'), expr.childForFieldName('alternative')]
+      : namedNonComments(expr)
+          .filter((entry) => entry.type === 'when_entry')
+          .map((entry) => entry.namedChildren.find((c) => c.type === 'control_structure_body'));
+  let joined: string | undefined;
+  let nullable = false;
+  for (const body of bodies) {
+    if (body === null || body === undefined) return null;
+    // A braced branch yields its last statement, a bare one its expression.
+    let values = namedNonComments(body);
+    const [block] = values;
+    if (values.length === 1 && block?.type === 'statements') values = namedNonComments(block);
+    const result = values[values.length - 1];
+    if (result === undefined) return null;
+    if (result.type === 'jump_expression') continue;
+    if (result.type === 'null_literal') {
+      nullable = true;
+      continue;
+    }
+    const inferred = infer(result);
+    if (inferred === null) return null;
+    const type = stripKotlinNullable(inferred.rawType);
+    if (type !== inferred.rawType) nullable = true;
+    if (joined !== undefined && joined !== type) return null;
+    joined = type;
+  }
+  if (joined === undefined) return null;
+  if (!nullable) return { rawType: joined, source: expr };
+  // A nullable function type keeps its arrow inside parentheses.
+  return { rawType: joined.includes('->') ? `(${joined})?` : `${joined}?`, source: expr };
+}
+
+/** A Kotlin type without its trailing nullable marker: `User?` is `User`. */
+function stripKotlinNullable(text: string): string {
+  let out = text.trim();
+  while (out.endsWith('?')) out = out.slice(0, -1).trim();
+  return out;
 }
 
 /** Resolve `receiver.field` → field's declared type, where `receiver`

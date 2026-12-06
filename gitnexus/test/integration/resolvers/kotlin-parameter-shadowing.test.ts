@@ -110,20 +110,58 @@ fun finallyLeak(l: KAddress) {
 
 fun pairOf(a: KUser, b: KUser): Pair<KUser, KUser> = Pair(a, b)
 
-// A local whose value has no type known here still owns the name: a call on
-// it reads neither the parameter's type nor any other.
-fun untypedLocal(l: KAddress, flag: Boolean, a: KUser, b: KUser) {
+// The branches of an \`if\` agree on a type, and the left side of \`?:\` types
+// its value: the local owns the name with that type.
+fun branchLocal(l: KAddress, flag: Boolean, a: KUser, b: KUser) {
     l.before()
     val l = if (flag) a else b
     l.save()
 }
 
-fun untypedBlockLocal(l: KAddress, flag: Boolean, a: KUser?, b: KUser) {
+fun elvisBlockLocal(l: KAddress, flag: Boolean, a: KUser?, b: KUser) {
     l.before()
     if (flag) {
         val l = a ?: b
         l.inside()
     }
+    l.after()
+}
+
+// A local whose value has no type known here still owns the name: a call on
+// it reads neither the parameter's type nor any other.
+fun untypedLocal(l: KAddress, flag: Boolean, a: KUser, b: KAddress) {
+    l.before()
+    val l = if (flag) a else b
+    l.save()
+}
+
+fun untypedBlockLocal(l: KAddress, flag: Boolean, b: KUser) {
+    l.before()
+    if (flag) {
+        val l = load() ?: b
+        l.inside()
+    }
+    l.after()
+}
+
+// A local read from the parameter it shadows takes the parameter's type.
+fun elvisOfParam(user: KUser?) { val user = user ?: return; user.save() }
+
+fun varCopyOfParam(user: KUser) { var user = user; user.save() }
+
+fun blockElvisOfParam(user: KUser?, flag: Boolean) { if (flag) { val user = user ?: return; user.inside() } }
+
+fun notNullOfParam(l: KAddress?) { val l = l!!; l.save() }
+
+fun parenthesizedParam(l: KAddress) { val l = (l); l.save() }
+
+fun whenOfParam(l: KAddress?) { val l = when { l != null -> l; else -> return }; l.save() }
+
+fun blockCopyOfParam(l: KAddress, flag: Boolean) { l.before(); if (flag) { val l = l; l.inside() }; l.after() }
+
+// A nested function's parameter hides the outer one inside it.
+fun outerParam(l: KUser) {
+    fun innerParam(l: KAddress) { val l = l; l.save() }
     l.after()
 }
 
@@ -161,8 +199,26 @@ const ROWS: ReadonlyArray<{ name: string; targets: readonly string[] }> = [
     name: 'finallyLeak',
     targets: [address('before'), address('inside'), user('save'), address('after')],
   },
+  { name: 'branchLocal', targets: [address('before'), user('save')] },
+  { name: 'elvisBlockLocal', targets: [address('before'), user('inside'), address('after')] },
   { name: 'untypedLocal', targets: [address('before')] },
   { name: 'untypedBlockLocal', targets: [address('before'), address('after')] },
+  { name: 'elvisOfParam', targets: [user('save')] },
+  { name: 'varCopyOfParam', targets: [user('save')] },
+  { name: 'blockElvisOfParam', targets: [user('inside')] },
+  { name: 'notNullOfParam', targets: [address('save')] },
+  { name: 'parenthesizedParam', targets: [address('save')] },
+  { name: 'whenOfParam', targets: [address('save')] },
+  {
+    name: 'blockCopyOfParam',
+    targets: [address('before'), address('inside'), address('after')],
+  },
+  { name: 'outerParam', targets: [user('after')] },
+  // A nested function's id carries its 0-based position.
+  {
+    name: `outerParam.innerParam@${SOURCE.split('\n').findIndex((line) => line.includes('fun innerParam'))}:4`,
+    targets: [address('save')],
+  },
   { name: 'destructuredLocal', targets: [`Function:${FILE}:pairOf`] },
   { name: 'typedDestructuredLocal', targets: [`Function:${FILE}:pairOf`, user('save')] },
 ];

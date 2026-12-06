@@ -1947,30 +1947,26 @@ const CASES: readonly LanguageCase[] = [
         status: 'resolves',
       },
       {
-        // Wants Address.after too. An alias reads the declaration in effect
-        // where it is written: the block's local inside the block, the
-        // parameter after it, so the block's KUser no longer types `copy`.
+        // An alias reads the declaration in effect where it is written: the
+        // block's local inside the block, the parameter after it.
         name: 'alias-after-block-reads-param',
         callerId: `Function:${KT_FILE}:aliasAfterBlock`,
-        targets: [ktM('KUser.save')],
-        status: 'known-gap',
-        reason: 'an alias of a parameter is untyped even without shadowing (alias-control)',
+        targets: [ktM('Address.after'), ktM('KUser.save')],
+        status: 'resolves',
       },
       {
-        // Wants Address.after.
+        // An alias of a parameter takes the parameter's type.
         name: 'alias-control',
         callerId: `Function:${KT_FILE}:aliasControl`,
-        targets: [],
-        status: 'known-gap',
-        reason: 'an alias of a parameter is untyped even without shadowing',
+        targets: [ktM('Address.after')],
+        status: 'resolves',
       },
       {
-        // Wants Address.after too. A lambda's local is not in effect after it.
+        // A lambda's local is not in effect after it.
         name: 'alias-after-lambda-reads-param',
         callerId: `Function:${KT_FILE}:aliasAfterLambda`,
-        targets: [ktM('KUser.save')],
-        status: 'known-gap',
-        reason: 'an alias of a parameter is untyped even without shadowing (alias-control)',
+        targets: [ktM('Address.after'), ktM('KUser.save')],
+        status: 'resolves',
       },
       {
         // An alias reads the loop variable, as a direct `l.after()` does.
