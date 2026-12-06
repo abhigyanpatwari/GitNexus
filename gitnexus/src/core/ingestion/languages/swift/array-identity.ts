@@ -1,4 +1,5 @@
-import type { ParsedFile, ParsedImport, Range, Scope, TypeRef } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { ParsedFile, ParsedImport, Range, Scope, ScopeId, TypeRef } from 'gitnexus-shared';
 import { swiftDeclaredAccess, swiftPackageDirectory } from './declared-access.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftConditionalLines, swiftInactiveLines } from './conditional-directive-preprocess.js';
@@ -9,6 +10,45 @@ import { swiftModuleKeysOf, swiftModuleSpecOf } from './target-grouping.js';
 /** Neither a nominal type name nor a container spelling. An index on a
  * displaced or ambiguous binding cannot fall back to a user declaration. */
 export const UNRESOLVED_SWIFT_INDEX = '?';
+
+// Capture the proven nominal at its annotation. The finalized scope tree can
+// rehydrate TypeRefs, so lookup uses source coordinates and the declaration
+// scope, not the identity of an in-memory TypeRef or position object.
+// A null origin identifies the standard module. A workspace nominal is
+// anchored in the scope that declares it.
+type ArrayOrigin = ScopeId | null;
+const fileOrigins = new WeakMap<ParsedFile, ReadonlyMap<string, ArrayOrigin>>();
+const workspaceOrigins = new WeakMap<ScopeResolutionIndexes, ReadonlyMap<string, ArrayOrigin>>();
+
+function originKey(ref: TypeRef): string | undefined {
+  const pos = ref.lookupPosition;
+  return pos && `${ref.declaredAtScope}\0${pos.startLine}:${pos.startCol}`;
+}
+
+export function prepareSwiftArrayOrigins(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+): void {
+  const origins = new Map<string, ArrayOrigin>();
+  for (const file of files) {
+    for (const [site, scope] of fileOrigins.get(file) ?? []) origins.set(site, scope);
+  }
+  if (origins.size) workspaceOrigins.set(indexes, origins);
+}
+
+export function swiftQualifiedArrayOrigin(
+  ref: TypeRef,
+  indexes?: ScopeResolutionIndexes,
+): string | { spelling: string; scope: ScopeId } | undefined {
+  if (!indexes || ref.rawName !== 'Array') return undefined;
+  const key = originKey(ref);
+  const origin = key === undefined ? undefined : workspaceOrigins.get(indexes)?.get(key);
+  if (origin === null)
+    return ref.declaredSpelling?.startsWith('Array<') ? 'Swift.Array' : undefined;
+  return origin !== undefined && ref.declaredSpelling === 'Array'
+    ? { spelling: 'Array', scope: origin }
+    : undefined;
+}
 
 interface ArrayDeclaration {
   readonly name: 'Array' | 'Swift';
@@ -89,6 +129,7 @@ interface Candidate {
   readonly moduleKeys: readonly string[];
   readonly conditional: boolean;
   readonly packageDirectory?: string;
+  readonly nominalScope?: ScopeId;
 }
 
 /** Resolve named array spellings in the declaration's module and lexical scope
@@ -100,6 +141,7 @@ export function qualifySwiftArrayBindings(
 ): void {
   const candidates: Candidate[] = [];
   let incomplete = false;
+  let workspaceDeclaresArray = false;
   const filesByModule = new Map<string, ParsedFile[]>();
   for (const file of parsedFiles) {
     const keys = swiftModuleKeysOf(file.filePath, resolutionConfig);
@@ -116,9 +158,17 @@ export function qualifySwiftArrayBindings(
       | undefined;
     if (!Array.isArray(payload?.arrayDeclarations)) incomplete = true;
     if (payload?.arrayDeclarations?.length) {
+      // Inactive and lexically nested declarations can still be present in
+      // the shared name index. Retain them when deciding whether it needs
+      // the unequivocal standard-container spelling at an index step.
+      workspaceDeclaresArray ||= payload.arrayDeclarations.some(
+        (decl) => decl.name === 'Array' && decl.kind === 'nominal',
+      );
       const source = fileContents.get(file.filePath) ?? '';
       const conditional = swiftConditionalLines(source);
       const inactive = swiftInactiveLines(source);
+      const arrays = file.localDefs.filter((def) => def.qualifiedName === 'Array');
+      const uniqueLine = arrays.length === 1 ? arrays[0]?.declarationRange?.startLine : undefined;
       for (const declaration of payload.arrayDeclarations) {
         if (!inactive.has(declaration.line))
           candidates.push({
@@ -126,6 +176,12 @@ export function qualifySwiftArrayBindings(
             declaration,
             moduleKeys: keys,
             conditional: conditional.has(declaration.line),
+            nominalScope:
+              declaration.kind === 'nominal' &&
+              declaration.scope === undefined &&
+              uniqueLine === declaration.line
+                ? file.moduleScope
+                : undefined,
             packageDirectory:
               declaration.access === 'package'
                 ? swiftPackageDirectory(file.filePath, fileContents)
@@ -135,6 +191,7 @@ export function qualifySwiftArrayBindings(
     }
   }
   for (const [i, file] of parsedFiles.entries()) {
+    const origins = new Map<string, ArrayOrigin>();
     const ownKeys = swiftModuleKeysOf(file.filePath, resolutionConfig);
     const ownPackage = swiftPackageDirectory(file.filePath, fileContents);
     const testable = (
@@ -196,9 +253,12 @@ export function qualifySwiftArrayBindings(
           (c) =>
             (c.declaration.name === head || c.declaration.kind === 'subscript') && visible(c, ref),
         );
-        // Direct member lookup also reads the written spelling. Preserve it
-        // when the parameter already names the standard collection.
+        let origin: ArrayOrigin | undefined;
+        // Direct members read the written generic spelling too. Record a
+        // confirmed standard head separately when a workspace nominal could
+        // otherwise take precedence during indexed lookup.
         let spelling = match[0];
+        if (workspaceDeclaresArray && !match[1] && !shadows.length) origin = null;
         if (shadows.length) {
           const nominal = shadows.filter((c) => c.declaration.kind === 'nominal');
           spelling =
@@ -214,12 +274,18 @@ export function qualifySwiftArrayBindings(
             )
               ? 'Array'
               : UNRESOLVED_SWIFT_INDEX;
+          const [chosen] = nominal;
+          if (spelling === 'Array' && chosen && chosen.file !== file) origin = chosen.nominalScope;
         }
         if (
           incomplete ||
           [...imports(head)].some((module) => module !== 'Swift' && !filesByModule.has(module))
         )
           spelling = UNRESOLVED_SWIFT_INDEX;
+        if (origin !== undefined && spelling !== UNRESOLVED_SWIFT_INDEX) {
+          const key = originKey(ref);
+          if (key !== undefined) origins.set(key, origin);
+        }
         if (spelling === ref.declaredSpelling) continue;
         bindings ??= new Map(scope.typeBindings);
         bindings.set(name, { ...ref, declaredSpelling: spelling });
@@ -229,5 +295,6 @@ export function qualifySwiftArrayBindings(
     const scopes = file.scopes.map(refine);
     if (scopes.some((scope, index) => scope !== file.scopes[index]))
       parsedFiles[i] = { ...file, scopes };
+    if (origins.size) fileOrigins.set(parsedFiles[i], origins);
   }
 }

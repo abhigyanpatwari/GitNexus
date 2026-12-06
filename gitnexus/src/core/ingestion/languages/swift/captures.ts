@@ -46,6 +46,8 @@ import {
 } from '../../utils/ast-helpers.js';
 import { splitSwiftImport } from './import-decomposer.js';
 import { swiftQualifiedBaseTail } from './base-type.js';
+import { canonicalName } from './identifiers.js';
+import { swiftDeclaredAccess } from './declared-access.js';
 import { computeSwiftArityMetadata } from './arity-metadata.js';
 import {
   findEnclosingTypeDeclaration,
@@ -60,8 +62,8 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { recordSwiftNameFacts, type SwiftIndexSignature } from './name-facts.js';
 import { swiftOptionalIndexAllowed } from './optional-index.js';
-import { recordSwiftNameFacts } from './name-facts.js';
 
 const SWIFT_INTEGER_LITERALS = new Set([
   'integer_literal',
@@ -142,37 +144,36 @@ function swiftEnclosingTypeName(node: SyntaxNode): string | null {
 /** The member name a Swift subscript is recorded under (`ScopeResolver.subscriptMemberName`). */
 export const SWIFT_SUBSCRIPT_MEMBER = 'subscript';
 
-/**
- * A `subscript` declaration as the `subscript` method def an index step on its
- * type reads (#4461), or null when a plain index (`x[0]`: one unlabeled
- * integer operand, the only subscript the receiver chain records) cannot select
- * it: a static subscript, a labeled or multi-parameter one, or one outside a
- * type body.
- *
- * The return type is the element. It is recorded only when it is a concrete
- * type: a generic parameter (of the subscript, or of any enclosing declaration)
- * is filled in by the use site, and inside an `extension` the extended type's
- * parameters are not even declared, so in those cases the def carries no return
- * type and the index step declines instead of resolving the parameter's name to
- * some unrelated class.
- */
-function synthesizeSwiftSubscript(node: SyntaxNode): CaptureMatch | null {
+/** Capture each declaration callable with one unlabeled operand. A declaration
+ *  whose signature or access cannot establish a concrete result still competes
+ *  with other subscripts on the same type. */
+function synthesizeSwiftSubscript(
+  node: SyntaxNode,
+  signatures: SwiftIndexSignature[],
+): CaptureMatch | null {
   const typeDecl = findEnclosingTypeDeclaration(node);
-  const body = node.parent;
   if (
     typeDecl === null ||
     !SUBSCRIPT_OWNER_KINDS.has(swiftDeclarationKind(typeDecl) ?? '') ||
-    body === null ||
-    body.parent?.startIndex !== typeDecl.startIndex
+    node.parent?.parent?.id !== typeDecl.id ||
+    isStaticSwiftSubscript(node)
   ) {
     return null;
   }
-  if (isStaticSwiftSubscript(node)) return null;
+
   const parameters = node.namedChildren.filter((child) => child.type === 'parameter');
-  const [parameter] = parameters;
-  if (parameters.length !== 1 || parameter === undefined) return null;
-  const label = parameter.childForFieldName('external_name');
-  if (label !== null && label.text !== '_') return null;
+  const required = parameters.filter(
+    (param) => param.nextSibling?.type !== '=' && !param.children.some((c) => c.type === '...'),
+  );
+  const possible = required.length > 0 ? required : parameters;
+  if (
+    required.length > 1 ||
+    !possible.some((param) => {
+      const label = param.childForFieldName('external_name');
+      return label === null || label.text === '_';
+    })
+  )
+    return null;
   const owner = swiftEnclosingTypeName(node);
   if (owner === null) return null;
 
@@ -182,15 +183,72 @@ function synthesizeSwiftSubscript(node: SyntaxNode): CaptureMatch | null {
     '@declaration.qualified_name': syntheticCapture(
       '@declaration.qualified_name',
       node,
-      `${owner}.${SWIFT_SUBSCRIPT_MEMBER}`,
+      `${canonicalName(owner)}.${SWIFT_SUBSCRIPT_MEMBER}`,
     ),
-    '@declaration.parameter-count': syntheticCapture('@declaration.parameter-count', node, '1'),
   };
+  attachArityMetadata(match, node);
+  const operandTypes = new Set(
+    possible
+      .filter((parameter) => {
+        const label = parameter.childForFieldName('external_name');
+        return label === null || label.text === '_';
+      })
+      .map(
+        (parameter) => parameter.namedChildren.find((child) => child.type === 'user_type')?.text,
+      ),
+  );
+  const operand = operandTypes.size === 1 ? [...operandTypes][0] : undefined;
+  const modifiers =
+    node.namedChildren.find((child) => child.type === 'modifiers')?.namedChildren ?? [];
+  signatures.push({
+    line: node.startPosition.row + 1,
+    column: node.startPosition.column,
+    operand,
+    form: parameters.some((p) => p.children.some((c) => c.type === '...'))
+      ? 'variadic'
+      : parameters.length > 1
+        ? 'defaulted'
+        : 'ordinary',
+    access: subscriptAccess(node, typeDecl),
+    contextual: subscriptNeedsContext(node, typeDecl, modifiers),
+    overrides: modifiers.some((m) => m.text === 'override'),
+  });
   const element = swiftSubscriptElementType(node, typeDecl);
   if (element !== undefined) {
     match['@declaration.return-type'] = syntheticCapture('@declaration.return-type', node, element);
   }
   return match;
+}
+
+function subscriptAccess(node: SyntaxNode, typeDecl: SyntaxNode): SwiftIndexSignature['access'] {
+  const declared = swiftDeclaredAccess(node);
+  let access = declared === 'open' ? 'public' : declared;
+  for (
+    let decl: SyntaxNode | null = typeDecl;
+    decl !== null;
+    decl = findEnclosingTypeDeclaration(decl)
+  ) {
+    const enclosing = swiftDeclaredAccess(decl);
+    if (swiftDeclarationKind(decl) === 'extension') {
+      // An extension supplies a default, not an upper bound on its members.
+      const explicit = node.namedChildren
+        .find((child) => child.type === 'modifiers')
+        ?.namedChildren.some((modifier) => modifier.type === 'visibility_modifier');
+      if (!explicit) access = enclosing;
+    } else if (enclosing === 'private' || enclosing === 'fileprivate') {
+      if (access !== 'private') access = 'fileprivate';
+    } else if (enclosing === 'internal' && (access === 'package' || access === 'public')) {
+      access = 'internal';
+    } else if (enclosing === 'package' && access === 'public') {
+      access = 'package';
+    }
+  }
+  return access === 'public' ||
+    access === 'package' ||
+    access === 'private' ||
+    access === 'fileprivate'
+    ? access
+    : 'internal';
 }
 
 function isStaticSwiftSubscript(node: SyntaxNode): boolean {
@@ -229,9 +287,55 @@ function swiftDeclarationKind(typeDecl: SyntaxNode): string | undefined {
   return typeDecl.childForFieldName('declaration_kind')?.text;
 }
 
-/** The concrete return type of a subscript, or undefined (see `synthesizeSwiftSubscript`). */
+/** Could an isolation, availability, generic or accessor requirement decide this access? */
+function subscriptNeedsContext(
+  node: SyntaxNode,
+  typeDecl: SyntaxNode,
+  modifiers: readonly SyntaxNode[],
+): boolean {
+  if (
+    swiftDeclarationKind(typeDecl) === 'actor' &&
+    !modifiers.some((m) => m.text === 'nonisolated')
+  )
+    return true;
+  const names = enclosingGenericNames(node);
+  if (
+    node.namedChildren.some(
+      (child) =>
+        child.type === 'type_parameters' ||
+        (child.type === 'parameter' && mentionsAny(child, names)),
+    )
+  )
+    return true;
+  for (let cur: SyntaxNode | null = node; cur !== null; cur = cur.parent) {
+    if (cur.type === 'function_declaration' || cur.type === 'lambda_literal') return true;
+    if (cur !== node && cur !== typeDecl && swiftDeclarationKind(cur) === 'extension') return true;
+    if (
+      cur.namedChildren.some(
+        (child) =>
+          child.type === 'type_constraints' ||
+          (child.type === 'modifiers' && child.namedChildren.some((m) => m.type === 'attribute')),
+      )
+    )
+      return true;
+  }
+  const getter = node.namedChildren
+    .find((child) => child.type === 'computed_property')
+    ?.namedChildren.find((child) => child.type === 'computed_getter');
+  return (
+    getter?.namedChildren.some(
+      (child) =>
+        child.type === 'attribute' ||
+        child.type === 'modifiers' ||
+        (child.type === 'getter_specifier' &&
+          child.children.some((c) => c.type === 'async' || c.type === 'throws')),
+    ) === true
+  );
+}
+
+/** Preserve a concrete return spelling separately from the evidence that a
+ * particular use may select this member. */
 function swiftSubscriptElementType(node: SyntaxNode, typeDecl: SyntaxNode): string | undefined {
-  // The extended type's generic parameters are not declared in an extension.
   if (swiftDeclarationKind(typeDecl) === 'extension') return undefined;
   if (node.namedChildren.some((child) => child.type === 'type_parameters')) return undefined;
   const returnType = subscriptReturnType(node);
@@ -345,6 +449,7 @@ export function emitSwiftScopeCaptures(
 
   const rawMatches = getSwiftScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
+  const indexSignatures: SwiftIndexSignature[] = [];
   // Dedup genuine field reads by span — tree-sitter-swift can match the
   // same navigation_expression twice (stacked nodes with identical spans).
   const seenReadSpans = new Set<string>();
@@ -430,6 +535,21 @@ export function emitSwiftScopeCaptures(
       continue;
     }
 
+    if (grouped['@type-binding.annotation'] !== undefined) {
+      const annotation = nodeMap['@type-binding.annotation']?.namedChildren.find(
+        (child) => child.type === 'type_annotation',
+      );
+      const spelling = annotation?.namedChildren.find(
+        (child) => child.type === 'user_type' || child.type === 'optional_type',
+      );
+      if (spelling !== undefined && spelling.text !== grouped['@type-binding.type']?.text) {
+        grouped['@type-binding.declared-spelling'] = nodeToCapture(
+          '@type-binding.declared-spelling',
+          spelling,
+        );
+      }
+    }
+
     // ── Field accesses: a `navigation_expression` (`obj.field`) is one of
     // three things. Drop it when it's a call's callee (`u.save` in
     // `u.save()` — the @reference.call.member query already covers that).
@@ -468,7 +588,8 @@ export function emitSwiftScopeCaptures(
     // ── Subscripts (#4461): a `subscript` method def, or nothing. ─────
     if (grouped['@declaration.subscript'] !== undefined) {
       const subscriptNode = nodeIfType(nodeMap['@declaration.subscript'], 'subscript_declaration');
-      const synth = subscriptNode === null ? null : synthesizeSwiftSubscript(subscriptNode);
+      const synth =
+        subscriptNode === null ? null : synthesizeSwiftSubscript(subscriptNode, indexSignatures);
       if (synth !== null) out.push(synth);
       continue;
     }
@@ -647,7 +768,7 @@ export function emitSwiftScopeCaptures(
   // What this file declares and uses, for narrowing persisted `import` edges.
   // A side effect read back by `collectSwiftCaptureSideChannel`; captures
   // unchanged.
-  recordSwiftNameFacts(filePath, tree.rootNode);
+  recordSwiftNameFacts(filePath, tree.rootNode, indexSignatures);
 
   return out;
 }

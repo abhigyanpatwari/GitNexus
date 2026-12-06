@@ -4,6 +4,9 @@
  * when `Bar` and `Foo.Bar` both exist.
  */
 import { describe, it, expect } from 'vitest';
+import { finalizeScopeModel } from '../../../src/core/ingestion/finalize-orchestrator.js';
+import { createSemanticModel } from '../../../src/core/ingestion/model/semantic-model.js';
+import { collectSwiftCaptureSideChannel } from '../../../src/core/ingestion/languages/swift/name-facts.js';
 import { extractParsedFile } from '../../../src/core/ingestion/scope-extractor-bridge.js';
 import { swiftScopeResolver } from '../../../src/core/ingestion/languages/swift/scope-resolver.js';
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
@@ -184,6 +187,50 @@ extension Mixed {
       expect(ownerOf([coll, declareArray('Coll2'), reexport, extendArray('')])).toBe(arrayIn(coll));
     });
 
+    it('preserves the declaration scope of a re-exported Array when a binding is rehydrated', () => {
+      const sources = new Map([
+        ['Sources/Coll/Array.swift', 'public class Array<T> {}'],
+        ['Sources/Coll2/Other.swift', 'public class Array<T> {}'],
+        ['Sources/Facade/Exports.swift', '@_exported import Coll'],
+        [
+          'Sources/App/Independent.swift',
+          'struct Scalar {}\nfunc independent(_ xs: Array<Scalar>) {}',
+        ],
+        ['Sources/App/Use.swift', 'import Facade\nstruct Item {}\nfunc use(_ xs: Array<Item>) {}'],
+      ]);
+      const files = Array.from(sources, ([path, source]) => ({
+        ...parseSwift(source, path),
+        captureSideChannel: collectSwiftCaptureSideChannel(path),
+      }));
+      const ctx = { fileContents: sources, resolutionConfig: targets };
+      swiftScopeResolver.populateWorkspaceReferences?.(files, ctx);
+      const indexes = finalizeScopeModel(files);
+      swiftScopeResolver.populateNamespaceSiblings?.(files, indexes, ctx);
+      const ref = files
+        .at(-1)
+        ?.scopes.flatMap((scope) => [...scope.typeBindings])
+        .find(([name]) => name === 'xs')?.[1];
+      if (!ref?.lookupPosition) throw new Error('parameter binding lost its source position');
+      const position = { ...ref.lookupPosition };
+      const lookup = (binding: typeof ref) =>
+        swiftScopeResolver.qualifiedTypeLookupSpelling?.(binding, indexes);
+      expect(lookup({ ...ref, lookupPosition: position })).toEqual({
+        spelling: 'Array',
+        scope: files[0].moduleScope,
+      });
+      expect(
+        lookup({ ...ref, lookupPosition: { ...position, startCol: position.startCol + 1 } }),
+      ).toBeUndefined();
+      expect(lookup({ ...ref, declaredSpelling: '[Item]' })).toBeUndefined();
+      const standard = files
+        .find((file) => file.filePath.endsWith('/Independent.swift'))
+        ?.scopes.flatMap((scope) => [...scope.typeBindings])
+        .find(([name]) => name === 'xs')?.[1];
+      if (!standard) throw new Error('missing independent parameter binding');
+      expect(standard.declaredSpelling).toBe('Array<Scalar>');
+      expect(lookup(standard)).toBe('Swift.Array');
+    });
+
     it('counts a type in a module no import can name as visible', () => {
       // A one-file module may be a target discovery missed; counting it keeps
       // the owner from being decided without it.
@@ -231,6 +278,10 @@ ${header} { subscript(_ i: Int) -> Int { 0 } }
 
     it('stamps `extension Foo.Bar` onto the nested Foo.Bar', () => {
       expect(subscriptOwner('extension Foo.Bar', true)).toBe('Foo.Bar');
+    });
+
+    it('uses the full owner of an extension with escaped segments', () => {
+      expect(subscriptOwner('extension `Foo`.`Bar`', true)).toBe('Foo.Bar');
     });
 
     it('stamps `extension Foo.Inner.Deep` onto a type nested in an extension-nested type', () => {
@@ -400,5 +451,67 @@ extension Foo { func added() {} }
     expect(added?.ownerId).toBeUndefined();
     stamp([typeFile, extFile]);
     expect(added?.ownerId).toBe(foo?.nodeId);
+  });
+});
+
+describe.skipIf(!swiftAvailable)('Swift indexed member selection', () => {
+  function selectedResults(source: string): (string | undefined)[] {
+    const path = 'Table.swift';
+    const file = parseSwift(source, path);
+    const parsed = { ...file, captureSideChannel: collectSwiftCaptureSideChannel(path) };
+    const indexes = finalizeScopeModel([parsed]);
+    swiftScopeResolver.populateNamespaceSiblings?.([parsed], indexes, {
+      fileContents: new Map([[path, source]]),
+    });
+    const model = createSemanticModel();
+    for (const member of parsed.localDefs) {
+      if (member.ownerId && member.qualifiedName?.endsWith('.subscript')) {
+        model.methods.register(member.ownerId, 'subscript', member);
+      }
+    }
+    const owner = parsed.localDefs.find((def) => def.qualifiedName === 'Table');
+    if (!owner) throw new Error('missing Table declaration');
+    return parsed.referenceSites
+      .filter((site) => site.name === 'save')
+      .map((site) => {
+        const result = swiftScopeResolver.resolveReceiverMember?.(
+          owner,
+          'subscript',
+          {
+            ...site,
+            name: 'subscript',
+            callForm: 'index',
+            arity: 1,
+          },
+          indexes,
+          model,
+        );
+        return result?.kind === 'resolved' ? result.definition.returnType : result?.kind;
+      });
+  }
+
+  it('checks decimal, binary, octal and hexadecimal literals against the unsigned range', () => {
+    const actual = selectedResults(`struct Payload { func save() {} }
+struct Table { subscript(_ value: UInt8) -> Payload { Payload() } }
+func use(_ t: Table) {
+    t[255].save()
+    t[0b1111_1111].save()
+    t[0o377].save()
+    t[0xff].save()
+    t[256].save()
+}`);
+    expect(actual).toEqual(['Payload', 'Payload', 'Payload', 'Payload', 'unknown']);
+  });
+
+  it('reads private access in the use scope when a fileprivate overload also fits', () => {
+    const actual = selectedResults(`struct Hidden { func save() {} }
+struct Visible { func save() {} }
+struct Table {
+    private subscript(_ value: Int) -> Hidden { Hidden() }
+    fileprivate subscript(_ value: Int8) -> Visible { Visible() }
+    func inside(_ t: Table) { t[0].save() }
+}
+func outside(_ t: Table) { t[0].save() }`);
+    expect(actual).toEqual(['Hidden', 'Visible']);
   });
 });

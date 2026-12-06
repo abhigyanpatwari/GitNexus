@@ -41,7 +41,9 @@
  *      index minus well-known SDK module names (#2964). With workspace
  *      modules, `import X` resolves to the modules named X. Same-module
  *      visibility (the common case) is module membership, not imports.
- *   3. **Operator / subscript overloads** dispatch by name only.
+ *   3. **Indexed receivers** narrow visible instance subscripts by operand,
+ *      arity and override family. Contextual requirements can leave the
+ *      result unresolved. Operator dispatch uses the written name.
  *   4. **`@_exported import`** is `ParsedImport` `kind: 'reexport'` and
  *      in-repo modules are closed transitively at resolve time. `public
  *      import` is not a re-export.
@@ -84,9 +86,17 @@ import {
   swiftIndexedTypeName,
 } from './interpret.js';
 import { SWIFT_SUBSCRIPT_MEMBER } from './captures.js';
+import {
+  prepareSwiftSubscriptChecks,
+  resolveSwiftSubscriptMember,
+} from './subscript-eligibility.js';
 import { groupSwiftFilesByModule } from './target-grouping.js';
 import { swiftIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
-import { qualifySwiftArrayBindings } from './array-identity.js';
+import {
+  qualifySwiftArrayBindings,
+  prepareSwiftArrayOrigins,
+  swiftQualifiedArrayOrigin,
+} from './array-identity.js';
 import { swiftIsCallableVisibleFromCaller } from './callable-visibility.js';
 import { SWIFT_ON_DEMAND_IMPORT_KINDS, swiftOnDemandImportTargets } from './on-demand-imports.js';
 
@@ -104,7 +114,9 @@ const swiftScopeResolver: ScopeResolver = {
   // An index on a type the program declares (its own `Array<T>`) reads that
   // type's `subscript`, never the spelling's type arguments (#4461).
   indexedTypeName: swiftIndexedTypeName,
+  qualifiedTypeLookupSpelling: swiftQualifiedArrayOrigin,
   subscriptMemberName: SWIFT_SUBSCRIPT_MEMBER,
+  resolveReceiverMember: resolveSwiftSubscriptMember,
   importEdgeReason: 'swift-scope: import',
 
   // `import X` binds no name per file: it makes every file of module X
@@ -172,7 +184,11 @@ const swiftScopeResolver: ScopeResolver = {
   isSuperReceiver: (text) => text.trim() === 'super',
 
   // Whole-module same-target visibility without `import`.
-  populateNamespaceSiblings: populateSwiftTargetSiblings,
+  populateNamespaceSiblings: (parsedFiles, indexes, ctx) => {
+    populateSwiftTargetSiblings(parsedFiles, indexes, ctx);
+    prepareSwiftArrayOrigins(parsedFiles, indexes);
+    prepareSwiftSubscriptChecks(parsedFiles, indexes, ctx);
+  },
 
   // Same-target File→File IMPORTS edges (no syntactic `import`). The
   // generic finalized-ImportEdge pipeline has nothing to emit here, so
@@ -430,8 +446,9 @@ function groupByQualifiedName(defs: readonly SymbolDefinition[]): Map<string, Sy
   const ownersByName = new Map<string, SymbolDefinition[]>();
   for (const def of defs) {
     if (def.qualifiedName === undefined) continue;
-    const bucket = ownersByName.get(def.qualifiedName);
-    if (bucket === undefined) ownersByName.set(def.qualifiedName, [def]);
+    const name = def.qualifiedName.split('.').map(canonicalName).join('.');
+    const bucket = ownersByName.get(name);
+    if (bucket === undefined) ownersByName.set(name, [def]);
     else bucket.push(def);
   }
   return ownersByName;
@@ -451,7 +468,7 @@ function stampExtensionOwner(
   if (dot <= 0) return;
   const owner = uniqueOwnerForExtensionPrefix(
     ownersByName,
-    def.qualifiedName.slice(0, dot),
+    def.qualifiedName.slice(0, dot).split('.').map(canonicalName).join('.'),
     accepts,
   );
   if (owner !== undefined) {

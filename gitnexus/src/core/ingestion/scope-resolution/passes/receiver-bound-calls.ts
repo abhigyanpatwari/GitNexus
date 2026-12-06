@@ -1142,8 +1142,8 @@ function emitReceiverBoundCallsInPass(
   };
   // An index step takes a workspace-wide unique-name match for a container's
   // type as the program's own type only when the language's visibility rule
-  // says the indexing file can see it (#4461): a Swift `import Module` binds no
-  // names, so another module's `Array` is reached only through that lookup.
+  // says the indexing file can see it (#4461). A module import can expose a
+  // container declaration without introducing an individual name binding.
   const isGlobalNameFallbackPlausible = provider.isGlobalNameFallbackPlausible;
   const parsedFileByPath =
     provider.indexedTypeName === undefined || isGlobalNameFallbackPlausible === undefined
@@ -1167,6 +1167,7 @@ function emitReceiverBoundCallsInPass(
             site: { name: name.slice(name.lastIndexOf('.') + 1), inScope: fromScope },
           });
         };
+  const resolveReceiverMember = provider.resolveReceiverMember;
   const compoundOpts = {
     fieldFallback,
     declaredReceiverOwners: stableTypeBindings
@@ -1180,6 +1181,11 @@ function emitReceiverBoundCallsInPass(
     hoistedTypeBindingsRequireOwner: provider.hoistedTypeBindingsRequireOwner === true,
     indexedTypeName: provider.indexedTypeName,
     subscriptMemberName: provider.subscriptMemberName,
+    resolveIndexedMember:
+      provider.subscriptMemberName === undefined || resolveReceiverMember === undefined
+        ? undefined
+        : (owner: SymbolDefinition, name: string, site: ReferenceSite) =>
+            resolveReceiverMember(owner, name, site, scopes, model),
     indexedTypeVisible,
     lookupOwnedMethods: (ownerId: string, memberName: string) =>
       model.methods.lookupAllByOwner(ownerId, memberName),
@@ -2345,7 +2351,7 @@ function emitReceiverBoundCallsInPass(
                 site.receiverChain,
                 scopes,
                 index,
-                compoundOpts,
+                { ...compoundOpts, subscriptSite: site },
               );
         const producedSpelling = produced?.spelling;
         // An element read off a declared subscript is written in that
@@ -2384,7 +2390,8 @@ function emitReceiverBoundCallsInPass(
                 namespaceMemberVisible,
               );
         const returnedClass =
-          returned === undefined || producedSpelling === undefined
+          produced?.definition ??
+          (returned === undefined || producedSpelling === undefined
             ? undefined
             : qualifiedElement === undefined
               ? resolveClassBindingForName(
@@ -2398,12 +2405,13 @@ function emitReceiverBoundCallsInPass(
                     qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
                   },
                 )
-              : (qualifiedElement ?? undefined);
+              : (qualifiedElement ?? undefined));
         const resolved =
           producer === undefined
             ? resolveCompoundReceiverTyped(receiverName, site.inScope, scopes, index, {
                 ...fileCompoundOpts,
                 receiverChain: site.receiverChain,
+                subscriptSite: site,
               })
             : returnedClass === undefined
               ? undefined

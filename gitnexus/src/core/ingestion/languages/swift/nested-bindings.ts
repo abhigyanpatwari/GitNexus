@@ -117,20 +117,14 @@ export function nestedParameterBindings(
   body: SyntaxNode,
   parameters: readonly ParameterInfo[],
 ): CaptureMatch[] {
-  const arrays = new Map(
-    parameters
-      .filter((p) => p.type?.startsWith('[') || /^(?:Swift\.)?Array</.test(p.rawType ?? ''))
-      .map((p) => [p.name, p]),
-  );
-  if (
-    arrays.size === 0 ||
-    !body.descendantsOfType(['function_declaration', 'lambda_literal']).length
-  )
-    return [];
+  // Named program types can also provide an indexed result. A nested binder
+  // must cut off that lookup while sibling closures still see the parameter.
+  const parametersByName = new Map(parameters.map((p) => [p.name, p]));
+  if (!body.descendantsOfType(['function_declaration', 'lambda_literal']).length) return [];
   const out: CaptureMatch[] = [];
   const regions = new Set<number>();
   for (const identifier of body.descendantsOfType('simple_identifier')) {
-    const parameter = arrays.get(identifier.text);
+    const parameter = parametersByName.get(identifier.text);
     if (!parameter?.type || !declaredName(identifier)) continue;
     const owner = boundRegion(identifier);
     if (!owner || !crossesCapturedFunction(owner, body, parameter.name)) continue;
@@ -161,11 +155,16 @@ export function nestedParameterBindings(
     out.push({
       '@type-binding.pattern': { name: '@type-binding.pattern', text: '', range: anchor },
       '@type-binding.name': syntheticCapture('@type-binding.name', identifier, parameter.name),
-      '@type-binding.type': syntheticCapture(
-        '@type-binding.type',
-        identifier,
-        parameter.type.startsWith('[') ? parameter.type : UNRESOLVED_SWIFT_INDEX,
-      ),
+      '@type-binding.type': syntheticCapture('@type-binding.type', identifier, parameter.type),
+      ...(!parameter.type.startsWith('[')
+        ? {
+            '@type-binding.declared-spelling': syntheticCapture(
+              '@type-binding.declared-spelling',
+              identifier,
+              UNRESOLVED_SWIFT_INDEX,
+            ),
+          }
+        : {}),
       '@type-binding.shadowed': {
         name: '@type-binding.shadowed',
         text: parameter.name,

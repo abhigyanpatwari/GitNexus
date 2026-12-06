@@ -24,6 +24,7 @@
 import type { ParsedFile, Scope, SymbolDefinition } from 'gitnexus-shared';
 import { swiftIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { swiftExtensionOwner } from './target-siblings.js';
+import { canonicalName } from './identifiers.js';
 import {
   DEFAULT_SWIFT_MODULE,
   groupSwiftFilesByModule,
@@ -38,6 +39,7 @@ export type SwiftTypeVisibility = (from: ParsedFile, candidate: SymbolDefinition
 export function swiftTypeVisibility(
   parsedFiles: readonly ParsedFile[],
   resolutionConfig: unknown,
+  options?: { readonly exactImports?: boolean },
 ): SwiftTypeVisibility {
   const specs = swiftModuleSpecs(resolutionConfig);
   if (specs === null) {
@@ -60,22 +62,31 @@ export function swiftTypeVisibility(
     { allMemberships: true },
   );
   const reexportsByKey = new Map<string, readonly string[]>();
-  const reexportsOf = (key: string): readonly string[] => {
-    let names = reexportsByKey.get(key);
+  const reexportsOf = (key: string, name: string | undefined): readonly string[] => {
+    const cacheKey = name === undefined ? key : `${key}\0${name}`;
+    let names = reexportsByKey.get(cacheKey);
     if (names === undefined) {
-      names = (filesByKey.get(key) ?? []).flatMap((parsed) => importedModules(parsed, true));
-      reexportsByKey.set(key, names);
+      names = (filesByKey.get(key) ?? []).flatMap((parsed) => importedModules(parsed, true, name));
+      reexportsByKey.set(cacheKey, names);
     }
     return names;
   };
 
   const visibleByFile = new Map<string, ReadonlySet<string>>();
-  const visibleKeysOf = (from: ParsedFile, fromKeys: readonly string[]): ReadonlySet<string> => {
-    let visible = visibleByFile.get(from.filePath);
+  const visibleKeysOf = (
+    from: ParsedFile,
+    fromKeys: readonly string[],
+    member: string | undefined,
+  ): ReadonlySet<string> => {
+    const cacheKey = member === undefined ? from.filePath : `${from.filePath}\0${member}`;
+    let visible = visibleByFile.get(cacheKey);
     if (visible !== undefined) return visible;
     const keys = new Set(fromKeys);
     const seenNames = new Set<string>();
-    const queue = [...importedModules(from, false), ...fromKeys.flatMap(reexportsOf)];
+    const queue = [
+      ...importedModules(from, false, member),
+      ...fromKeys.flatMap((key) => reexportsOf(key, member)),
+    ];
     for (const name of queue) {
       // `queue` grows while it is walked; for-of visits the added names too.
       if (seenNames.has(name)) continue;
@@ -83,11 +94,11 @@ export function swiftTypeVisibility(
       for (const key of keysByName.get(name) ?? []) {
         if (keys.has(key)) continue;
         keys.add(key);
-        queue.push(...reexportsOf(key));
+        queue.push(...reexportsOf(key, member));
       }
     }
     visible = keys;
-    visibleByFile.set(from.filePath, visible);
+    visibleByFile.set(cacheKey, visible);
     return visible;
   };
 
@@ -105,7 +116,11 @@ export function swiftTypeVisibility(
     const candidateKeys = keysOf(candidate.filePath);
     // Unknown identity on either side: cannot decide, so count it.
     if (fromKeys[0] === DEFAULT_SWIFT_MODULE || candidateKeys.some(undecided)) return true;
-    const visible = visibleKeysOf(from, fromKeys);
+    const visible = visibleKeysOf(
+      from,
+      fromKeys,
+      options?.exactImports ? candidate.qualifiedName?.split('.')[0] : undefined,
+    );
     return candidateKeys.some((key) => visible.has(key));
   };
 }
@@ -179,7 +194,7 @@ export function swiftWrittenOwner(
       return source === undefined ? undefined : swiftExtensionOwner(source, scope);
     },
     names: (candidate, written, visibleTypes) => {
-      const name = candidate.qualifiedName;
+      const name = candidate.qualifiedName?.split('.').map(canonicalName).join('.');
       if (name === undefined) return false;
       if (placementOf(candidate) === 'in-extension') return written.endsWith(`.${name}`);
       if (name === written) return true;
@@ -194,10 +209,17 @@ export function swiftWrittenOwner(
 }
 
 /** The module names a file imports, or only those it re-exports. */
-function importedModules(parsed: ParsedFile, reexportsOnly: boolean): string[] {
+function importedModules(parsed: ParsedFile, reexportsOnly: boolean, member?: string): string[] {
   const names: string[] = [];
   for (const imp of parsed.parsedImports) {
     if (reexportsOnly && imp.kind !== 'reexport') continue;
+    if (
+      member !== undefined &&
+      imp.kind !== 'namespace' &&
+      (!('importedName' in imp) ||
+        (imp.importedName !== imp.targetRaw && imp.importedName !== member))
+    )
+      continue;
     const moduleName = imp.targetRaw?.split('.')[0];
     if (moduleName !== undefined && moduleName !== '') names.push(moduleName);
   }

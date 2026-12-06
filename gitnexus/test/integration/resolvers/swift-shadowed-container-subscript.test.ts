@@ -46,6 +46,8 @@ interface Row {
   readonly targets: readonly string[];
   readonly drops: readonly string[];
   readonly why: string;
+  /** Either the compiler-selected target or one unresolved call is sound. */
+  readonly mayDecline?: boolean;
 }
 
 interface FixtureCase {
@@ -59,7 +61,478 @@ class Address { func save() {} }
 class Cell { func save() {} }
 `;
 
+function compilerTarget(source: string, owner: string, line: number): Row {
+  return {
+    source,
+    targets: [`Function:main.swift:${owner}.save#0`],
+    drops: [`main.swift:${line}`],
+    mayDecline: true,
+    why: `swiftc selects ${owner}.save`,
+  };
+}
+
+function requiredTarget(source: string, owner: string): Row {
+  return {
+    source,
+    targets: [`Function:main.swift:${owner}.save#0`],
+    drops: [],
+    why: `swiftc resolves ${owner}.save`,
+  };
+}
+
+function compilerRejects(source: string, line: number, why: string): Row {
+  return { source, targets: [], drops: [`main.swift:${line}`], why };
+}
+
 const CASES: readonly FixtureCase[] = [
+  {
+    name: 'subscript result local to another function',
+    files: {
+      'main.swift': `func helper() { struct Product { func save() {} } }
+struct Table { subscript(_ i: Int) -> Product { fatalError() } }
+func check(_ table: Table) { table[0].save() }`,
+    },
+    rows: [
+      compilerRejects(
+        'check',
+        3,
+        'swiftc cannot find the function-local Product at the subscript declaration',
+      ),
+    ],
+  },
+  {
+    name: 'fileprivate return types in their own declaring files',
+    files: Object.fromEntries(
+      ['A', 'B'].map((name) => [
+        `${name}.swift`,
+        `fileprivate struct Product { func save() -> String { "${name}" } }
+fileprivate struct Table${name} { subscript(_ i: Int) -> Product { Product() } }
+fileprivate func check${name}(_ table: Table${name}) -> String { table[0].save() }`,
+      ]),
+    ),
+    rows: ['A', 'B'].map((name) => ({
+      source: `check${name}`,
+      targets: [`Function:${name}.swift:Product.save#0`],
+      drops: [],
+      why: 'the subscript names its own file’s Product; swiftc runs A and B respectively',
+    })),
+  },
+  ...[['A.swift'], ['A.swift', 'B.swift']].map((declarations) => ({
+    name: `fileprivate subscript result declared in ${declarations.join(' and ')}`,
+    files: {
+      ...Object.fromEntries(
+        declarations.map((file) => [file, 'fileprivate struct Product { func save() {} }']),
+      ),
+      'Use.swift': `struct Table { subscript(_ i: Int) -> Product { fatalError() } }
+func check(_ table: Table) { table[0].save() }`,
+    },
+    rows: [
+      {
+        source: 'check',
+        targets: [],
+        drops: ['Use.swift:2'],
+        why: 'swiftc rejects the subscript return because its fileprivate type is inaccessible in Use.swift',
+      },
+    ],
+  })),
+  {
+    name: 'package subscript across targets',
+    files: {
+      'Package.swift': `// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "Fixture", targets: [.target(name: "Coll"), .target(name: "Use", dependencies: ["Coll"])])
+`,
+      'Sources/Coll/Model.swift': `public struct Good { public init() {}; public func save() -> String { "good" } }
+public struct Bad { public init() {}; public func save() -> String { "bad" } }
+public struct Table {
+    public init() {}
+    package subscript(_ i: Int) -> Good { Good() }
+    public subscript(_ i: Int8) -> Bad { Bad() }
+}
+`,
+      'Sources/Use/Caller.swift': `import Coll
+func check(_ t: Table) -> String { t[0].save() }
+`,
+    },
+    rows: [
+      {
+        source: 'check',
+        targets: ['Function:Sources/Coll/Model.swift:Good.save#0'],
+        drops: [],
+        why: 'the package-visible Int overload wins in another target of the same Swift package',
+      },
+    ],
+  },
+  {
+    name: 'package Array across targets',
+    files: {
+      'Package.swift': `// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "Sample", targets: [.target(name: "Models", dependencies: []), .target(name: "Coll", dependencies: ["Models"]), .executableTarget(name: "App", dependencies: ["Models", "Coll"])])
+`,
+      'Sources/App/main.swift': `import Models
+import Coll
+func observe(_ t: Array<Bad>) { t[0].save() }
+observe(Array<Bad>())
+`,
+      'Sources/Coll/Coll.swift': `import Models
+public struct Marker {}
+package struct Array<T> {
+    public init() {}
+    package subscript(_ i: Int) -> Good { Good() }
+}
+`,
+      'Sources/Models/Models.swift': `public struct Bad { public init() {}
+    public func save() { print("Bad") } }
+public struct Good { public init() {}
+    public func save() { print("Good") } }
+`,
+    },
+    rows: [
+      {
+        source: 'observe',
+        targets: ['Function:Sources/Models/Models.swift:Good.save#0'],
+        drops: [],
+        why: 'the app and package Array share a SwiftPM manifest and its package Int subscript is accessible',
+      },
+    ],
+  },
+  {
+    name: 'overload results in their declaring scopes',
+    files: {
+      'main.swift': `class Product { func save() -> String { "product" } }
+class Base {
+    subscript(_ i: Int) -> Product { Product() }
+}
+class Derived: Base {
+    override subscript(_ i: Int) -> Product { Product() }
+}
+func overridden(_ b: Derived) -> String { b[0].save() }
+struct Both {
+    subscript(_ i: Int8) -> Product { Product() }
+    subscript(_ i: Int) -> Product { Product() }
+}
+func sameResult(_ b: Both) -> String { b[0].save() }
+class Root {
+    struct Result { func save() -> String { "root" } }
+    subscript(_ i: Int) -> Result { Result() }
+}
+class Leaf: Root {
+    struct Result { func save() -> String { "leaf" } }
+    subscript(_ i: Int8) -> Result { Result() }
+}
+func distinctResults(_ b: Leaf) -> String { b[0].save() }
+`,
+    },
+    rows: [
+      requiredTarget('overridden', 'Product'),
+      requiredTarget('sameResult', 'Product'),
+      requiredTarget('distinctResults', 'Root.Result'),
+    ],
+  },
+  {
+    name: 'equally preferred integer overloads',
+    files: {
+      'main.swift': `struct Product { func save() {} }
+struct Ambiguous {
+    subscript(_ i: Int8) -> Product { Product() }
+    subscript(_ i: UInt8) -> Product { Product() }
+}
+func ambiguous(_ b: Ambiguous) { b[0].save() }
+`,
+    },
+    rows: [compilerRejects('ambiguous', 6, 'Int8 and UInt8 are equally preferred at this literal')],
+  },
+  {
+    name: 'proven subscript result and isolation',
+    files: {
+      'main.swift': `struct Good { func save() -> String { "good" } }
+struct Product { func save() -> String { "wrong" } }
+class Base {
+    struct Product { func save() -> String { "nested" } }
+    subscript(_ i: Int) -> Product { Product() }
+}
+func knownResult(_ b: Base) -> String { b[0].save() }
+actor Box {
+    nonisolated subscript(_ i: Int) -> Good { Good() }
+}
+func nonisolatedGetter(_ b: Box) -> String { b[0].save() }
+`,
+    },
+    rows: [
+      {
+        source: 'knownResult',
+        targets: ['Function:main.swift:Base.Product.save#0'],
+        drops: [],
+        why: 'the single return name is resolved inside Base',
+      },
+      {
+        source: 'nonisolatedGetter',
+        targets: ['Function:main.swift:Good.save#0'],
+        drops: [],
+        why: 'a nonisolated getter is callable outside its actor',
+      },
+    ],
+  },
+  {
+    name: 'integer literal subscript selection',
+    files: {
+      'main.swift': `struct Bad { func save() -> String { "bad" } }
+struct Good { func save() -> String { "good" } }
+protocol Lookup {}
+extension Lookup { subscript(_ i: Int) -> Good { Good() } }
+class Parent {}
+extension Parent: Lookup {}
+class Derived: Parent { subscript(_ i: Int8) -> Bad { Bad() } }
+func signedOperand(_ t: Derived) -> String { t[0].save() }
+
+struct Single { subscript(_ i: Int8) -> Good { Good() } }
+func fits(_ t: Single) -> String { t[127].save() }
+
+func overflow(_ t: Single) { t[128].save() }
+`,
+    },
+    rows: [
+      compilerTarget('signedOperand', 'Good', 8),
+      {
+        source: 'fits',
+        targets: ['Function:main.swift:Good.save#0'],
+        drops: [],
+        why: '127 fits the only Int8 subscript',
+      },
+      compilerRejects('overflow', 13, 'swiftc rejects 128 for the only Int8 subscript'),
+    ],
+  },
+  {
+    name: 'scoped imports, re-exports and access to a nominal Array',
+    files: {
+      'Package.swift': swiftPackage({
+        Models: [],
+        Coll: ['Models'],
+        Hidden: ['Models'],
+        Facade: ['Coll'],
+        ScopedUse: ['Coll', 'Models'],
+        HiddenUse: ['Hidden', 'Models'],
+        FacadeUse: ['Facade', 'Models'],
+      }),
+      'Sources/Models/Models.swift': PUBLIC_MODELS,
+      'Sources/Coll/Coll.swift': `import Models
+public struct Marker {}
+public struct Array<T> { public subscript(_ i: Int) -> Address { Address() } }
+`,
+      'Sources/Hidden/Hidden.swift': `import Models
+internal struct Array<T> { public subscript(_ i: Int) -> Address { Address() } }
+`,
+      'Sources/Facade/Facade.swift': '@_exported import Coll',
+      'Sources/ScopedUse/Use.swift': `import Models
+import struct Coll.Marker
+func scopedArray(_ t: Array<User>) { t[0].save() }
+`,
+      'Sources/HiddenUse/Use.swift': `import Models
+import Hidden
+func internalArray(_ t: Array<User>) { t[0].save() }
+`,
+      'Sources/FacadeUse/Use.swift': `import Models
+import Facade
+func reexportedArray(_ t: Array<User>) { t[0].save() }
+`,
+    },
+    rows: [
+      {
+        source: 'scopedArray',
+        targets: ['Function:Sources/Models/Models.swift:User.save#0'],
+        drops: [],
+        why: 'the scoped import names Marker alone',
+      },
+      {
+        source: 'internalArray',
+        targets: ['Function:Sources/Models/Models.swift:User.save#0'],
+        drops: [],
+        why: 'an internal declaration cannot shadow a type in another module',
+      },
+      {
+        source: 'reexportedArray',
+        targets: ['Function:Sources/Models/Models.swift:Address.save#0'],
+        drops: [],
+        why: 'the facade re-exports the collection with an Address subscript',
+      },
+    ],
+  },
+  ...[
+    {
+      name: 'fileprivate in a sibling',
+      other: 'fileprivate struct Array<T> { subscript(_ i: Int) -> Address { Address() } }',
+      before: '',
+    },
+    {
+      name: 'inside an unrelated function',
+      before:
+        'func elsewhere() { struct Array<T> { subscript(_ i: Int) -> Address { Address() } } }',
+    },
+    {
+      name: 'nested under an extension',
+      before:
+        'struct Holder {}\nextension Holder { struct Array<T> { subscript(_ i: Int) -> Address { Address() } } }',
+    },
+    {
+      name: 'in an inactive conditional',
+      before: '#if false\nstruct Array<T> { subscript(_ i: Int) -> Address { Address() } }\n#endif',
+    },
+  ].map(
+    ({ name, before, other }): FixtureCase => ({
+      name: `Array declared ${name}`,
+      files: {
+        'Models.swift': MODELS,
+        ...(other === undefined ? {} : { 'Other.swift': other }),
+        'Use.swift': `${before}\nfunc standardAfterHiddenType(_ t: Array<User>) { t[0].save() }`,
+      },
+      rows: [
+        {
+          source: 'standardAfterHiddenType',
+          targets: ['Function:Models.swift:User.save#0'],
+          drops: [],
+          why: 'the caller sees the standard Array and User.save',
+        },
+      ],
+    }),
+  ),
+  {
+    name: 'compiler-accepted subscript selection',
+    files: {
+      'main.swift': `struct Bad { func save() -> String { "bad" } }
+struct Good { func save() -> String { "good" } }
+struct DefaultTable {
+    subscript(_ s: String) -> Bad { Bad() }
+    subscript(_ i: Int, _ j: Int = 0) -> Good { Good() }
+}
+func defaultArgument(_ t: DefaultTable) -> String { t[0].save() }
+
+struct VariadicTable {
+    subscript(_ s: String) -> Bad { Bad() }
+    subscript(_ n: Int, _ others: Int...) -> Good { Good() }
+}
+func variadicArgument(_ t: VariadicTable) -> String { t[0].save() }
+
+struct PrivateTable {
+    private subscript(_ i: Int) -> Bad { Bad() }
+    subscript(_ i: Int, _ j: Int = 0) -> Good { Good() }
+}
+func privateOverload(_ t: PrivateTable) -> String { t[0].save() }
+
+class Base {
+    struct Product { func save() -> String { "base" } }
+    subscript(_ i: Int) -> Product { Product() }
+}
+class Derived: Base {
+    struct Product { func save() -> String { "derived" } }
+    subscript(_ s: String) -> Product { Product() }
+}
+func inheritedResult(_ t: Derived) -> String { t[0].save() }
+
+struct Element { func save() -> String { "element" } }
+struct Bag<T> {
+    typealias Element = T
+    let value: T
+    subscript(_ i: Int) -> Element { value }
+}
+func aliasedResult(_ b: Bag<Good>) -> String { b[0].save() }
+
+struct Bin { subscript(_ i: Int) -> Bad { Bad() } }
+enum Other { struct Bin { subscript(_ i: Int) -> Good { Good() } } }
+struct Store {
+    let bin: Other.Bin = Other.Bin()
+    func qualifiedProperty() -> String { bin[0].save() }
+}
+
+struct ViaAlias { subscript(_ i: Int8) -> Bad { Bad() } }
+typealias Alias = ViaAlias
+extension Alias { subscript(_ i: Int) -> Good { Good() } }
+func aliasedExtension(_ t: ViaAlias) -> String { t[0].save() }
+
+struct Escaped { subscript(_ i: Int8) -> Bad { Bad() } }
+extension \`Escaped\` { subscript(_ i: Int) -> Good { Good() } }
+func escapedExtension(_ t: Escaped) -> String { t[0].save() }
+
+protocol Lookup {}
+extension Lookup { subscript(_ i: Int) -> Good { Good() } }
+struct Conforming { subscript(_ s: String) -> Bad { Bad() } }
+extension Conforming: Lookup {}
+func addedConformance(_ t: Conforming) -> String { t[0].save() }
+
+class Parent {}
+extension Parent: Lookup {}
+class Child: Parent { subscript(_ s: String) -> Bad { Bad() } }
+func inheritedConformance(_ t: Child) -> String { t[0].save() }
+
+struct Conditional {
+#if false
+    subscript(_ i: Int) -> Bad { Bad() }
+#endif
+}
+extension Conditional: Lookup {}
+func conditionalOverload(_ t: Conditional) -> String { t[0].save() }
+
+struct Single { subscript(_ i: Int) -> Good { Good() } }
+func concrete(_ t: Single) -> String { t[0].save() }
+`,
+    },
+    rows: [
+      requiredTarget('defaultArgument', 'Good'),
+      requiredTarget('variadicArgument', 'Good'),
+      requiredTarget('privateOverload', 'Good'),
+      requiredTarget('inheritedResult', 'Base.Product'),
+      compilerTarget('aliasedResult', 'Good', 37),
+      compilerTarget('qualifiedProperty', 'Good', 43),
+      compilerTarget('aliasedExtension', 'Good', 49),
+      compilerTarget('escapedExtension', 'Good', 53),
+      compilerTarget('addedConformance', 'Good', 59),
+      compilerTarget('inheritedConformance', 'Good', 64),
+      compilerTarget('conditionalOverload', 'Good', 72),
+      {
+        source: 'concrete',
+        targets: ['Function:main.swift:Good.save#0'],
+        drops: [],
+        why: 'a single applicable declaration returns Good',
+      },
+    ],
+  },
+  {
+    name: 'compiler-rejected subscript selection',
+    files: {
+      'main.swift': `struct Bad { func save() -> String { "bad" } }
+struct Good { func save() -> String { "good" } }
+struct StringOnly { subscript(_ s: String) -> Bad { Bad() } }
+func stringOnly(_ t: StringOnly) -> String { t[0].save() }
+
+struct Constrained<T> { subscript(_ i: Int) -> Bad where T == Int { Bad() } }
+func wrongConstraint(_ t: Constrained<Double>) -> String { t[0].save() }
+
+actor Isolated { subscript(_ i: Int) -> Good { Good() } }
+func isolated(_ t: Isolated) -> String { t[0].save() }
+
+struct Asynchronous { subscript(_ i: Int) -> Good { get async { Good() } } }
+func missingAwait(_ t: Asynchronous) -> String { t[0].save() }
+
+struct Throwing { subscript(_ i: Int) -> Good { get throws { Good() } } }
+func missingTry(_ t: Throwing) -> String { t[0].save() }
+
+struct PrivateOnly { private subscript(_ i: Int) -> Bad { Bad() } }
+func inaccessible(_ t: PrivateOnly) -> String { t[0].save() }
+
+@MainActor struct MainIsolated { subscript(_ i: Int) -> Good { Good() } }
+func mainIsolated(_ t: MainIsolated) -> String { t[0].save() }
+`,
+    },
+    rows: [
+      compilerRejects('stringOnly', 4, 'integer literal does not satisfy the String operand'),
+      compilerRejects('wrongConstraint', 7, 'Double does not meet the Int constraint'),
+      compilerRejects('isolated', 10, 'actor-isolated access requires isolation'),
+      compilerRejects('missingAwait', 13, 'the getter is asynchronous'),
+      compilerRejects('missingTry', 16, 'the getter throws'),
+      compilerRejects('inaccessible', 19, 'the subscript is private'),
+      compilerRejects('mainIsolated', 22, 'the owner is isolated to the main actor'),
+    ],
+  },
   {
     name: 'one module',
     files: {
@@ -255,9 +728,9 @@ func dTableGuard(_ t: Table?) {
       },
       {
         source: 'dOverloaded',
-        targets: [],
-        drops: ['Indexers.swift:35'],
-        why: 'overloads with different elements are chosen by operand type, which is not known',
+        targets: ['Function:Models.swift:Cell.save#0'],
+        drops: [],
+        why: 'the Int operand selects the compatible subscript; the String subscript cannot compete',
       },
       {
         source: 'dExtensionSubscript',
@@ -267,9 +740,9 @@ func dTableGuard(_ t: Table?) {
       },
       {
         source: 'dInheritedOverload',
-        targets: [],
-        drops: ['Indexers.swift:47'],
-        why: 'an Int literal selects the inherited Cell subscript, not the subclass String one, so differing inherited overloads decline',
+        targets: ['Function:Models.swift:Cell.save#0'],
+        drops: [],
+        why: 'the Int operand selects the compatible subscript; the String subscript cannot compete',
       },
       {
         source: 'dExtensionOverload',
@@ -403,9 +876,9 @@ func dNestedElsewhere(l: Array<User>) {
       },
       {
         source: 'dNestedElsewhere',
-        targets: [],
-        drops: ['Nested.swift:12'],
-        why: 'a top-level `Array` is not `Outer.Array`, so its subscript is never read',
+        targets: ['Function:Models.swift:User.save#0'],
+        drops: [],
+        why: 'outside Outer, swiftc resolves Array<User> to the standard array and calls User.save',
       },
     ],
   },
@@ -539,9 +1012,9 @@ func dUnicodeOptional(l: Größe<User>?) {
       },
       {
         source: 'dStructOverloaded',
-        targets: [],
-        drops: ['ValueTypes.swift:48'],
-        why: 'struct overloads with different elements decline',
+        targets: ['Function:Models.swift:Cell.save#0'],
+        drops: [],
+        why: 'the Int operand selects the compatible subscript; the String subscript cannot compete',
       },
       {
         source: 'dProtocol',
@@ -1060,12 +1533,12 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
         fs.rmSync(root, { recursive: true, force: true });
       });
 
-      it.each(rows)('$source: $why', ({ source, targets, drops }) => {
+      it.each(rows)('$source: $why', ({ source, targets, drops, mayDecline }) => {
         const reached = getRelationships(result, 'CALLS')
           .filter((edge) => edge.source === source && edge.target === 'save')
           .map((edge) => edge.rel.targetId)
           .sort();
-        expect(reached).toEqual(targets);
+        expect(reached).toEqual(mayDecline && reached.length === 0 ? [] : targets);
 
         const definition = definitionOf(result, source);
         const dropped = getResolutionOutcomes(result)
@@ -1081,7 +1554,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
               : [],
           )
           .sort();
-        expect(dropped).toEqual(drops);
+        expect(dropped).toEqual(mayDecline && reached.length > 0 ? [] : drops);
       });
 
       it('adds no graph node or edge for the subscript defs it reads', () => {

@@ -193,7 +193,7 @@ function parameterIndexSpelling(
   displaced: boolean,
   genericNames: Set<string>,
 ): string | undefined {
-  if (displaced) return raw.startsWith('[') ? undefined : 'Any';
+  if (displaced) return raw.startsWith('[') ? undefined : UNRESOLVED_SWIFT_INDEX;
   if (
     genericNames.size &&
     raw.split(/[^\p{L}\p{N}_.]+/u).some((part) => genericNames.has(part.split('.')[0]!))

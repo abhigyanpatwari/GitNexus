@@ -131,6 +131,7 @@
  */
 
 import type { ParsedFile } from 'gitnexus-shared';
+import { swiftDeclaredAccess } from './declared-access.js';
 import { swiftArrayDeclarations, swiftTestableModules } from './array-identity.js';
 import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -224,8 +225,23 @@ export type SwiftUnknownDeclarations =
  *  not read. */
 export const SWIFT_NAME_FACTS_VERSION = 22;
 
+/** Selection evidence for one plain integer-literal subscript, keyed by its declaration start. */
+export interface SwiftIndexSignature {
+  readonly line: number;
+  readonly column: number;
+  readonly operand?: string;
+  readonly form: 'ordinary' | 'defaulted' | 'variadic';
+  readonly access: 'private' | 'fileprivate' | 'internal' | 'package' | 'public';
+  readonly contextual: boolean;
+  readonly overrides: boolean;
+}
+
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
+  /** Nominal source coordinates and the access written on each declaration. */
+  readonly indexTypeAccess?: readonly (readonly [number, number, string])[];
+  readonly indexSignatures?: readonly SwiftIndexSignature[];
+  readonly indexAliases?: readonly SwiftAlias[];
   readonly arrayDeclarations?: ReturnType<typeof swiftArrayDeclarations>;
   readonly testableModules?: readonly string[];
   readonly nameFacts: {
@@ -2776,7 +2792,11 @@ function failedDeclarations(root: SyntaxNode): ReturnType<typeof collectDeclarat
 /** Record the name facts of `filePath` from its syntax tree. Gathering never
  *  throws: a failure leaves the declarations unknown or the uses absent, which
  *  keeps every edge the facts would decide. */
-export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
+export function recordSwiftNameFacts(
+  filePath: string,
+  root: SyntaxNode,
+  indexSignatures: readonly SwiftIndexSignature[] = [],
+): void {
   let declared: ReturnType<typeof collectDeclarations>;
   let uses: SwiftUsedNames | undefined;
   try {
@@ -2793,12 +2813,30 @@ export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
   } catch {
     uses = undefined;
   }
+  const indexTypeAccess = root
+    .descendantsOfType(['class_declaration', 'protocol_declaration'])
+    .filter((node) => declarationKind(node) !== 'extension')
+    .map(
+      (node) =>
+        [node.startPosition.row + 1, node.startPosition.column, swiftDeclaredAccess(node)] as const,
+    );
+  // Even a private or local typealias can redirect an extension on a
+  // subscript's owner or the result type visible in its declaration.
+  const indexAliases = root.descendantsOfType('typealias_declaration').flatMap((node) => {
+    const [name, ...right] = node.childrenForFieldName('name');
+    return name === undefined
+      ? []
+      : [{ name: identifierText(name.text), of: sortedNames(aliasedNames(right)) }];
+  });
   const arrayDeclarations = swiftArrayDeclarations(root);
   const testableModules = swiftTestableModules(root);
   latest = {
     filePath,
     facts: {
       kind: 'swift',
+      ...(indexTypeAccess.length ? { indexTypeAccess } : {}),
+      ...(indexAliases.length ? { indexAliases } : {}),
+      ...(indexSignatures.length > 0 ? { indexSignatures } : {}),
       arrayDeclarations,
       ...(testableModules.length ? { testableModules } : {}),
       nameFacts: {

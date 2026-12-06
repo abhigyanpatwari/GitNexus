@@ -1242,8 +1242,8 @@ public struct Good { public init() {}
         language: 'swift',
         source: 'observe',
         member: 'save',
-        targets: [],
-        drops: ['Sources/App/main.swift:3'],
+        targets: ['Function:Sources/Models/Models.swift:Good.save#0'],
+        drops: [],
       },
     ],
   },
@@ -1299,8 +1299,8 @@ public struct Good { public init() {}
         language: 'swift',
         source: 'observe',
         member: 'save',
-        targets: [],
-        drops: ['Sources/App/main.swift:3'],
+        targets: ['Function:Sources/Models/Models.swift:Good.save#0'],
+        drops: [],
       },
     ],
   },
@@ -1321,6 +1321,70 @@ print(items.count)
     },
     rows: [
       { language: 'swift', source: 'add', member: 'append', targets: [], drops: ['main.swift:6'] },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Original { func marker() -> String { "Original" } }
+struct Guest { func marker() -> String { "Guest" } }
+struct Trap { func marker() -> String { "Trap" } }
+struct \`Any\` { subscript(_ i: Int) -> Trap { Trap() } }
+func use(_ xs: Array<Original>, _ gs: [Guest]) -> String {
+  let xs = gs
+  return xs[0].marker()
+}
+print(use([Original()],[Guest()]))
+`,
+    },
+    rows: [
+      { language: 'swift', source: 'use', member: 'marker', targets: [], drops: ['main.swift:7'] },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Guest { func marker() -> String { "Guest" } }
+struct Original { func marker() -> String { "Original" } }
+struct Table { subscript(_ i: Int) -> Original { Original() } }
+func use(_ xs: Table, _ other: [Guest]) -> [String] {
+    func aliased() -> String {
+        let xs = other
+        func nested() -> String { xs[0].marker() }
+        return nested()
+    }
+    func captured() -> String {
+        let visit = { [xs = other] in xs[0].marker() }
+        return visit()
+    }
+    func sibling() -> String { xs[0].marker() }
+    return [aliased(), captured(), sibling()]
+}
+print(use(Table(), [Guest()]).joined(separator: ","))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'nested',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:7'],
+      },
+      {
+        language: 'swift',
+        source: 'captured',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:11'],
+      },
+      {
+        language: 'swift',
+        source: 'sibling',
+        member: 'marker',
+        targets: ['Function:main.swift:Original.marker#0'],
+        drops: [],
+      },
     ],
   },
   {

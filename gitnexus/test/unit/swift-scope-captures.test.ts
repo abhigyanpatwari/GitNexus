@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { collectSwiftCaptureSideChannel } from '../../src/core/ingestion/languages/swift/name-facts.js';
 import { emitSwiftScopeCaptures } from '../../src/core/ingestion/languages/swift/captures.js';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
 import { swiftScopeResolver } from '../../src/core/ingestion/languages/swift/scope-resolver.js';
@@ -83,6 +84,72 @@ describe('Swift subscript declarations', () => {
         parameterCount: capture['@declaration.parameter-count']?.text,
         returnType: capture['@declaration.return-type']?.text,
       }));
+
+  it('preserves the access, arity form and operand of each possible overload', () => {
+    subscripts(`public struct Payload {}
+public class Base { public subscript(_ i: Int) -> Payload { Payload() } }
+public final class Table: Base {
+    public override subscript(_ i: Int) -> Payload { Payload() }
+    private subscript(_ i: Int8, _ extra: Int = 0) -> Payload { Payload() }
+    fileprivate subscript(_ i: UInt8, _ tail: Int...) -> Payload { Payload() }
+    package subscript(_ i: UInt16) -> Payload { Payload() }
+    subscript(_ i: Int = 0, label j: UInt32) -> Payload { Payload() }
+}
+private typealias Λ = Table
+fileprivate struct Hidden {}
+`);
+    const captured = structuredClone(collectSwiftCaptureSideChannel('subscripts.swift'));
+    // The final declaration requires an explicitly labeled argument.
+    expect(
+      captured?.indexSignatures?.map(({ line, operand, form, access, overrides }) => [
+        line,
+        operand,
+        form,
+        access,
+        overrides,
+      ]),
+    ).toEqual([
+      [2, 'Int', 'ordinary', 'public', false],
+      [4, 'Int', 'ordinary', 'public', true],
+      [5, 'Int8', 'defaulted', 'private', false],
+      [6, 'UInt8', 'variadic', 'fileprivate', false],
+      [7, 'UInt16', 'ordinary', 'package', false],
+    ]);
+    expect(captured?.indexAliases).toEqual([{ name: 'Λ', of: ['Table'] }]);
+    expect(captured?.indexTypeAccess).toEqual([
+      [1, 0, 'public'],
+      [2, 0, 'public'],
+      [3, 0, 'public'],
+      [11, 0, 'fileprivate'],
+    ]);
+  });
+
+  it('keeps the result spelling separate from the constraints on using a getter', () => {
+    const methods = subscripts(`struct Payload {}
+struct Conditional<T> {
+    subscript(_ i: T) -> Payload { Payload() }
+    subscript(_ i: Int) -> Payload where T: Equatable { Payload() }
+}
+actor Actor {
+    subscript(_ i: Int) -> Payload { Payload() }
+    nonisolated subscript(_ i: Int8) -> Payload { Payload() }
+}
+struct Effects {
+    subscript(_ i: Int) -> Payload { get async throws { Payload() } }
+}
+@MainActor struct Main { subscript(_ i: Int) -> Payload { Payload() } }
+`);
+    expect(methods.map((member) => member.returnType)).toEqual(Array(6).fill('Payload'));
+    const captured = collectSwiftCaptureSideChannel('subscripts.swift');
+    expect(captured?.indexSignatures?.map(({ contextual }) => contextual)).toEqual([
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+    ]);
+  });
 
   it('records an unlabeled one-parameter instance subscript with its element type', () => {
     expect(subscripts('class Array<T> { subscript(i: Int) -> Address { Address() } }')).toEqual([
@@ -302,7 +369,7 @@ describe('Swift parameter binding that is both shadowed and spelled', () => {
     expect(binding && interpretSwiftTypeBinding(binding)).toEqual({
       boundName: 'repos',
       rawTypeName: 'Array',
-      declaredSpelling: kept ? 'Array<User>?' : 'Any',
+      declaredSpelling: kept ? 'Array<User>?' : '?',
       source: 'parameter-annotation',
     });
   });
@@ -326,9 +393,9 @@ describe('Swift rebound parameter spelling beyond Array<T>', () => {
   // The reduced name (`Table`) is not what a rebound name holds, so the index
   // step must not read that type's own subscript off it.
   it.each([
-    ['t: Table', 'let t = [User]()', 'Any'],
-    ['t: Table?', 'for t in other { _ = t }', 'Any'],
-    ['t: Table', 'guard let t = other else { return }', 'Any'],
+    ['t: Table', 'let t = [User]()', '?'],
+    ['t: Table?', 'for t in other { _ = t }', '?'],
+    ['t: Table', 'guard let t = other else { return }', '?'],
     ['t: Table', '_ = t', undefined],
     ['t: Table?', 'guard let t = t else { return }', 'Table?'],
     // Array sugar is always the standard array, so it keeps its own reading.
