@@ -159,18 +159,20 @@ const SWIFT_SCOPE_QUERY = `
     (call_expression
       (simple_identifier) @type-binding.type))) @type-binding.constructor
 
-;; ── Optional binding anchors: if-let / guard-let. In tree-sitter-swift
-;; 0.7.1 these are if_statement / guard_statement with a flat shape — a
-;; \`bound_identifier:\` field for the name plus separate \`condition:\`
-;; children (one of which is the bound value expression). A static .scm
-;; pattern can't pair the name with the value across those sibling
-;; condition fields, so we only ANCHOR the statement here and synthesize
-;; the @type-binding.constructor in captures.ts (synthesizeOptionalBinding)
+;; ── Optional binding anchors: if-let / guard-let / while-let. In
+;; tree-sitter-swift 0.7.1 these are if_statement / guard_statement /
+;; while_statement with a flat shape — a \`bound_identifier:\` field for the
+;; name plus separate \`condition:\` children (one of which is the bound value
+;; expression). A static .scm pattern can't pair the name with the value
+;; across those sibling condition fields, so we only ANCHOR the statement
+;; here and synthesize the bindings in captures.ts (synthesizeOptionalBindings)
 ;; by walking the node. (A nonexistent if_let_binding node type would throw
 ;; TSQueryErrorNodeType and break the WHOLE query — do not reintroduce it.)
 (if_statement
   bound_identifier: (simple_identifier)) @optional.binding
 (guard_statement
+  bound_identifier: (simple_identifier)) @optional.binding
+(while_statement
   bound_identifier: (simple_identifier)) @optional.binding
 
 ;; ── Loop variable anchor: \`for u in users\`. Like the optional bindings

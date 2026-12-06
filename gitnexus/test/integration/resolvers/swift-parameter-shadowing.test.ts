@@ -10,7 +10,13 @@
  * end of the block that holds the guard.
  *
  * `Address` and `User` declare the same method names, so a row that picks the
- * wrong owner swaps a target instead of dropping it.
+ * wrong owner swaps a target instead of dropping it. `Repo` iterates `Admin`,
+ * so borrowing a shadowed `[User]` parameter (`User.inside`) differs from the
+ * element type (`Admin.inside`) and from declining (no edge).
+ *
+ * A `gap` row records what the resolver emits today, with a one-line reason
+ * and a comment naming the target it should reach. It is asserted exactly,
+ * so a fix turns it red and must update it.
  *
  * NOTE: Swift is an optional dependency; skipped when it is not installed.
  */
@@ -31,6 +37,7 @@ import { SupportedLanguages } from 'gitnexus-shared';
 const SOURCE = `
 class Address {
   func items() -> [User] { return [] }
+  func toUser() -> User { return User() }
   func save() {}
   func before() {}
   func after() {}
@@ -38,6 +45,7 @@ class Address {
   func other() {}
 }
 class User {
+  func toUser() -> User { return self }
   func save() {}
   func before() {}
   func after() {}
@@ -71,15 +79,45 @@ func guardInBlock(_ l: Address, _ flag: Bool) {
   l.after()
 }
 func ifLetShadow(_ l: Address) { if let l = findUserFor(0) { l.inside() } else { l.other() }; l.after() }
-func annotatedLoop(_ l: Address, _ xs: [Any]) { for l: User in xs { l.inside() }; l.after() }
+func emptyThenElse(_ l: Address) { if let l = findUserFor(0) { } else { l.other() }; l.after() }
+func emptyThenNoElse(_ l: Address) { if let l = findUserFor(0) { }; l.after() }
+func commentThen(_ l: Address) {
+  if let l = findUserFor(0) {
+    // nothing yet
+  }
+  l.after()
+}
+func guardSole(_ l: Address, _ flag: Bool) {
+  if flag { guard let l = findUserFor(0) else { l.other(); return } }
+}
+func annotatedSole(_ l: Address, _ flag: Bool) {
+  if flag { let l: User = l.toUser() }
+}
+func ifLetAnnotated(_ l: Address) { if let l: User = findUserFor(0) { l.inside() }; l.after() }
+func guardLetAnnotated(_ l: Address) { l.before(); guard let l: User = findUserFor(0) else { return }; l.after() }
+func ifAnnotatedChain(_ a: Address) { if let a: User? = findNested(1), let u = a { u.inside() } }
+func guardAnnotatedChain(_ a: Address) { guard let a: User? = findNested(1), let u = a else { return }; u.after() }
+func whileLet(_ l: Address) { while let l = findUserFor(0) { l.inside() }; l.after() }
+func annotatedLoop(_ l: Address, _ xs: [User]) { for l: User in xs { l.inside() }; l.after() }
 func plainLoop(_ users: [User]) { for u in users { u.save() } }
 func loopOverLocal(_ users: [User]) { let u = Address(); for u in users { u.inside() }; u.after() }
 class Repo: Sequence {
   func inside() {}
-  func makeIterator() -> IndexingIterator<[User]> { return [User]().makeIterator() }
+  func makeIterator() -> IndexingIterator<[Admin]> { return [Admin]().makeIterator() }
   func next() -> Repo? { return nil }
+  func first() -> Admin? { return nil }
+  func admin() -> Admin { return Admin() }
+  func nestedUser() -> User?? { return nil }
 }
+extension Array { func save() {} }
 enum Pick { case user(Int) }
+func loopCustom(_ l: Address, _ repo: Repo) { for l in repo { l.inside() } }
+func loopTuple(_ l: Address, _ xs: [User]) { for (i, l) in xs.enumerated() { l.inside(); _ = i } }
+func loopLocal(_ l: Address) { let arr = [User()]; for l in arr { l.inside() }; l.after() }
+func ifLetMember(_ l: Address, _ repo: Repo) { if let l = repo.first() { l.inside() } }
+func whileLetMember(_ xs: [User], _ r: Repo) { while let xs = r.next() { xs.inside() } }
+func memberLocal(_ l: Address, _ repo: Repo) { let l = repo.admin(); l.inside() }
+func capShadow(_ admins: [Admin]) { let g = { [xs = admins] in let admins = Repo(); for u in xs { u.inside() }; _ = admins }; g() }
 func customSequence(_ repo: Repo) { for u in repo { u.inside() } }
 func ifLetCondition(_ l: Address) { if let l = findUserFor(l.before()) { l.inside() } }
 func loopThenIfLet(_ users: [User], _ maybe: Address?) {
@@ -97,10 +135,10 @@ func guardChainLocal() { guard let user = findNested(0), let alias = user else {
 func sameNameOptional(_ user: User?) { if let user = user { user.inside() } }
 func sameNameLoop(_ users: [User]) { for users in users { users.save() } }
 func ifUntypedChain(_ a: Address?, _ repo: Repo) {
-  if let a = repo.makeIterator().next(), let alias = a { alias.save() }
+  if let a = repo.nestedUser(), let alias = a { alias.save() }
 }
-func selfUnwrapChain(_ a: User?) { if let a = a, let u = a { u.inside() } }
-func guardSelfUnwrapChain(_ a: User?) { guard let a = a, let u = a else { return }; u.after() }
+func selfUnwrapChain(_ a: User??) { if let a = a, let u = a { u.inside() } }
+func guardSelfUnwrapChain(_ a: User??) { guard let a = a, let u = a else { return }; u.after() }
 func localShadowsCollection(_ xs: [User], _ repo: Repo) { let xs: Repo = repo; for u in xs { u.inside() } }
 func ifLetShadowsCollection(_ xs: [User], _ repo: Repo?) { if let xs = repo { for u in xs { u.inside() } } }
 func guardShadowsOptional(_ maybe: Address?, _ other: User??) { guard let maybe = other else { return }; if let u = maybe { u.save() } }
@@ -126,7 +164,16 @@ func nestedShadow(_ l: Address) {
 }
 `;
 
-const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly string[] }> = [
+interface Row {
+  readonly name: string;
+  readonly caller: string;
+  /** Every distinct method target on the fixture's classes, sorted. */
+  readonly targets: readonly string[];
+  /** Why a known-gap row does not reach its target yet. */
+  readonly gap?: string;
+}
+
+const ROWS: readonly Row[] = [
   { name: 'a local after the parameter owns the name', caller: 'shAddr', targets: ['User.save'] },
   {
     name: 'a call before the local keeps the parameter type',
@@ -164,6 +211,58 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
     targets: ['Address.after', 'Address.other', 'User.inside'],
   },
   {
+    name: 'an if-let with an empty body does not own the name in its else branch or after',
+    caller: 'emptyThenElse',
+    targets: ['Address.after', 'Address.other'],
+  },
+  {
+    name: 'an if-let with an empty body and no else does not own the name after',
+    caller: 'emptyThenNoElse',
+    targets: ['Address.after'],
+  },
+  {
+    name: 'an if-let whose body holds only a comment does not own the name after',
+    caller: 'commentThen',
+    targets: ['Address.after'],
+  },
+  {
+    // The guard is the block's only statement; its else branch still reads
+    // the parameter.
+    name: 'a guard-let alone in a block does not own the name in its else branch',
+    caller: 'guardSole',
+    targets: ['Address.other'],
+  },
+  {
+    name: 'an annotated local alone in a block reads the parameter in its initializer',
+    caller: 'annotatedSole',
+    targets: ['Address.toUser'],
+  },
+  {
+    name: 'an annotated if-let owns the name in its body only',
+    caller: 'ifLetAnnotated',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'an annotated guard-let owns the name after the guard',
+    caller: 'guardLetAnnotated',
+    targets: ['Address.before', 'User.after'],
+  },
+  {
+    name: 'an if-let alias of an annotated clause takes its type',
+    caller: 'ifAnnotatedChain',
+    targets: ['User.inside'],
+  },
+  {
+    name: 'a guard-let alias of an annotated clause takes its type',
+    caller: 'guardAnnotatedChain',
+    targets: ['User.after'],
+  },
+  {
+    name: 'a while-let owns the name in its body only',
+    caller: 'whileLet',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
     name: 'an annotated loop variable owns the name for the loop only',
     caller: 'annotatedLoop',
     targets: ['Address.after', 'User.inside'],
@@ -181,9 +280,53 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
   {
     // Iterating a custom Sequence yields its element, never the container:
     // the loop variable is left untyped rather than typed as `Repo`.
+    // Wants Admin.inside.
     name: 'a loop over a non-array iterable is not typed as the container',
     caller: 'customSequence',
     targets: [],
+    gap: 'a Sequence element type is not inferred',
+  },
+  {
+    // Wants Admin.inside, or no edge.
+    name: 'a loop variable over a non-array iterable hides the parameter it shadows',
+    caller: 'loopCustom',
+    targets: ['Address.inside'],
+    gap: 'an untyped loop variable has no fact to take over the name with',
+  },
+  {
+    // Wants User.inside, or no edge.
+    name: 'a tuple loop variable hides the parameter it shadows',
+    caller: 'loopTuple',
+    targets: ['Address.inside'],
+    gap: 'an untyped loop variable has no fact to take over the name with',
+  },
+  {
+    // Wants Address.after and User.inside, or Address.after alone.
+    name: 'a loop variable over a local array hides the parameter it shadows',
+    caller: 'loopLocal',
+    targets: ['Address.after', 'Address.inside'],
+    gap: 'an untyped loop variable has no fact to take over the name with',
+  },
+  {
+    // Wants Admin.inside and Repo.first, or Repo.first alone.
+    name: 'an if-let of a member call hides the parameter it shadows',
+    caller: 'ifLetMember',
+    targets: ['Address.inside', 'Repo.first'],
+    gap: 'an if-let of a member call has no fact to take over the name with',
+  },
+  {
+    // Wants Repo.inside and Repo.next, or Repo.next alone.
+    name: 'a while-let of a member call hides the array parameter it shadows',
+    caller: 'whileLetMember',
+    targets: ['Repo.next', 'User.inside'],
+    gap: 'a while-let of a member call has no fact to take over the name with',
+  },
+  {
+    // Wants Admin.inside and Repo.admin.
+    name: 'a local initialized by a member call takes over the parameter',
+    caller: 'memberLocal',
+    targets: ['Address.inside', 'Admin.inside', 'Repo.admin'],
+    gap: 'a member-call local has no declaration fact, so the call result is scope-wide',
   },
   {
     name: 'an if-let condition still reads the parameter it shadows',
@@ -233,12 +376,15 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
   },
   {
     // The first clause rebinds `a` to an untyped value; the alias must not
-    // fall through to the `Address?` parameter.
+    // fall through to the `Address?` parameter. Wants Repo.nestedUser and
+    // User.save.
     name: 'an if-let alias of an untyped earlier clause is not typed as the parameter',
     caller: 'ifUntypedChain',
-    targets: ['Repo.makeIterator'],
+    targets: ['Repo.nestedUser'],
+    gap: 'an if-let of a member call is not typed',
   },
   {
+    // `let a = a` unwraps the `User??` parameter to `User?`; `u` aliases it.
     name: 'an if-let alias after a same-name unwrap reads the parameter',
     caller: 'selfUnwrapChain',
     targets: ['User.inside'],
@@ -250,21 +396,26 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
   },
   {
     // `xs` is the local `Repo`, not the `[User]` parameter: `u` stays untyped.
+    // Wants Admin.inside.
     name: 'a loop over a local that shadows an array parameter is not typed from it',
     caller: 'localShadowsCollection',
     targets: [],
+    gap: 'a Sequence element type is not inferred',
   },
   {
+    // Wants Admin.inside.
     name: 'a loop over an if-let binding that shadows an array parameter is not typed from it',
     caller: 'ifLetShadowsCollection',
     targets: [],
+    gap: 'a Sequence element type is not inferred',
   },
   {
     // `maybe` is the guard's binding now, so the alias must not read the
-    // `Address?` parameter; it declines rather than guess.
+    // `Address?` parameter; it declines rather than guess. Wants User.save.
     name: 'an if-let alias of a name a guard rebound does not read the parameter',
     caller: 'guardShadowsOptional',
     targets: [],
+    gap: 'an if-let alias of a guard binding is not typed',
   },
   {
     name: 'an if-let binding does not hide the parameter in its else branch',
@@ -293,24 +444,32 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
     targets: ['User.save'],
   },
   {
+    // Wants Admin.inside and Repo.next.
     name: 'a while-let binding hides an array parameter from a loop in its body',
     caller: 'whileLetShadow',
     targets: ['Repo.next'],
+    gap: 'a Sequence element type is not inferred',
   },
   {
+    // Wants Admin.inside.
     name: 'a switch case binding hides an array parameter from a loop in its body',
     caller: 'switchCaseShadow',
     targets: [],
+    gap: 'a Sequence element type is not inferred',
   },
   {
+    // Wants User.inside.
     name: 'a switch case binding hides an optional parameter from an alias in its body',
     caller: 'switchCaseAlias',
     targets: [],
+    gap: 'an if-let alias of a switch case binding is not typed',
   },
   {
+    // Wants Admin.inside.
     name: 'an if-let inside a capturing closure hides the captured value',
     caller: 'captureThenIfLet',
     targets: [],
+    gap: 'a Sequence element type is not inferred',
   },
   {
     name: 'a loop in a nested function reads the outer function parameter',
@@ -324,10 +483,11 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
   },
   {
     // The closure's `xs` hides the function's `[User]` parameter: iterating
-    // the custom `Repo` leaves `u` untyped.
+    // the custom `Repo` leaves `u` untyped. Wants Admin.inside.
     name: 'a loop in a closure does not borrow an outer parameter of the same name',
     caller: 'closureParam',
     targets: [],
+    gap: 'a Sequence element type is not inferred',
   },
   {
     // `[xs = admins]` makes `xs` the `[Admin]` parameter inside the closure.
@@ -336,12 +496,20 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
     targets: ['Admin.inside'],
   },
   {
+    // The closure's own `admins` hides the captured parameter where the loop
+    // reads it, so the loop declines; Admin.inside would also be correct.
+    name: 'a capture followed past a closure local of the same name is not typed from it',
+    caller: 'capShadow',
+    targets: [],
+  },
+  {
     name: 'a closure that does not rebind the name still reads the outer parameter',
     caller: 'closureOuter',
     targets: ['User.save'],
   },
   {
-    // `list` is the array, not an element: no element method may be reached.
+    // `list` is the array, not an element: `list.save()` is the `Array`
+    // extension's, never `User.save`.
     name: 'an if-let alias of an optional array parameter is not typed as its element',
     caller: 'optionalArray',
     targets: [],
@@ -399,7 +567,8 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Swift).skip)(
     }
 
     for (const row of ROWS) {
-      it(`${row.caller}: ${row.name}`, () => {
+      const label = row.gap === undefined ? row.name : `${row.name} (known gap: ${row.gap})`;
+      it(`${row.caller}: ${label}`, () => {
         expect(methodTargets(row.caller)).toEqual(row.targets);
       });
     }

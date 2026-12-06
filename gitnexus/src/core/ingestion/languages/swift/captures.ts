@@ -9,10 +9,13 @@
  *      with `@import.kind/source/name` markers (and `@import.testable`
  *      when present) so `interpretSwiftImport` recovers the ParsedImport
  *      shape without re-parsing raw text (`import-decomposer.ts`).
- *   2. **Optional bindings** — `if let u = getUser()` / `guard let …`
- *      synthesize a `@type-binding.constructor` (name → callee) by
- *      walking the anchored statement (`@optional.binding`); `for u in users`
- *      likewise synthesizes the loop variable's binding (`@loop.binding`).
+ *   2. **Optional bindings** — each clause of `if let` / `guard let` /
+ *      `while let` synthesizes a binding by walking the anchored statement
+ *      (`@optional.binding`): `@type-binding.constructor` for a call
+ *      (name → callee), `@type-binding.annotation` for a written type, and
+ *      `@type-binding.alias` for a plain optional parameter or a name an
+ *      earlier clause typed. `for u in users` likewise synthesizes the loop
+ *      variable's binding (`@loop.binding`).
  *   3. **Receiver bindings** — `self` (+ `super`) `@type-binding.self`
  *      anchors on every instance method/init (`receiver-binding.ts`).
  *   4. **Signature bindings** — parameter-type and return-type
@@ -257,11 +260,17 @@ export function emitSwiftScopeCaptures(
       continue;
     }
 
-    // ── Optional bindings: if-let / guard-let. Synthesize a
-    // @type-binding.constructor (name → callee); chain-follow resolves
-    // the callee to its return type. ─────────────────────────────────
+    // ── Optional bindings: if-let / guard-let / while-let. Synthesize one
+    // binding per clause: a constructor (name → callee; chain-follow
+    // resolves the callee to its return type), an annotation, or an alias
+    // of a plain optional parameter or of a name an earlier clause typed. ──
     if (grouped['@optional.binding'] !== undefined) {
-      const stmtNode = nodeIfType(nodeMap['@optional.binding'], 'if_statement', 'guard_statement');
+      const stmtNode = nodeIfType(
+        nodeMap['@optional.binding'],
+        'if_statement',
+        'guard_statement',
+        'while_statement',
+      );
       if (stmtNode !== null) {
         for (const synth of synthesizeOptionalBindings(stmtNode)) out.push(synth);
       }
@@ -569,52 +578,62 @@ function swiftBaseTypeIdentifier(inheritsFrom: SyntaxNode): SyntaxNode | null {
 }
 
 /** Pre-order walk over named children (mirrors C#'s `visit`). */
-/** Synthesize a `@type-binding.constructor` for EACH clause of an
- *  if-let / guard-let optional binding:
- *    `if let u = getUser()` → one binding `u: getUser`
- *    `if let a = makeA(), let b = makeB()` → two bindings `a: makeA`, `b: makeB`
- *  (chain-follow resolves each callee → its return type).
+/** Synthesize a type binding for EACH clause of an if-let / guard-let /
+ *  while-let optional binding:
+ *    `if let u = getUser()` → `@type-binding.constructor` `u: getUser`
+ *      (chain-follow resolves the callee → its return type)
+ *    `if let u: User = find()` → `@type-binding.annotation` `u: User`
+ *    `if let u = maybe` (`maybe: Address?`, a parameter of a plain named type
+ *      that no earlier clause rebound) → `@type-binding.alias` `u: maybe`
+ *    `if let a = makeA(), let b = a` → `b` also takes a name an earlier
+ *      clause typed (`@type-binding.alias`; a guard reuses that clause's own
+ *      type source, see below)
  *
  *  The statement has a FLAT child list (verified, tree-sitter-swift 0.7.1):
  *  each clause is `value_binding_pattern` · `simple_identifier` (the bound
- *  name) · `=` · value, where value is a `call_expression` directly, or an
- *  `await_expression` / `try_expression` wrapping one. NOTE: every bound
- *  name carries the `bound_identifier` field, but `childForFieldName`
- *  returns only the FIRST — so we walk the children in order instead.
+ *  name) · optional `type_annotation` · `=` · value, where value is a
+ *  `call_expression` directly, an `await_expression` / `try_expression`
+ *  wrapping one, or a name. NOTE: every bound name carries the
+ *  `bound_identifier` field, but `childForFieldName` returns only the FIRST —
+ *  so we walk the children in order instead.
  *
- *  Clauses whose value isn't a call (`if let a = optionalVar`) are skipped
- *  WITHOUT consuming the following clause's call. `if_statement` and
- *  `guard_statement` share this shape and differ only in where the bound
- *  names are visible (see below). */
+ *  A clause with any other value (a member call, an optional chain) binds
+ *  nothing, WITHOUT consuming the following clause's value. `if_statement`,
+ *  `while_statement` and `guard_statement` share this shape and differ only
+ *  in where the bound names are visible (see below). */
 function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
   const out: CaptureMatch[] = [];
-  // Where each binding is visible (#4483). An if-let name is bound after its
-  // own clause, through the later clauses and the body, never in the `else`
-  // branch or after the statement: the anchor runs to the end of the clause
-  // and the extent to the end of the body. A guard-let name is bound after
-  // the whole guard (never in its `else`, which may read the outer name), to
-  // the end of the block that holds the guard.
-  const isIf = stmtNode.type === 'if_statement';
+  // Where each binding is visible (#4483). An if-let or while-let name is
+  // bound after its own clause, through the later clauses and the body, never
+  // in the `else` branch or after the statement: the anchor runs to the end of
+  // the clause and the extent to the body's closing `}`. A guard-let name is
+  // bound after the whole guard (never in its `else`, which may read the outer
+  // name), to the end of the block that holds the guard.
+  const isGuard = stmtNode.type === 'guard_statement';
   const confinement: Record<string, Capture> = {};
-  if (isIf) {
-    const body = stmtNode.namedChildren.find((child) => child.type === 'statements');
-    if (body !== undefined)
-      confinement['@type-binding.extent'] = spanCapture('@type-binding.extent', stmtNode, body);
-  } else {
+  if (isGuard) {
     attachBlockExtent(confinement, stmtNode);
+  } else {
+    // An empty or comment-only body has no `statements` node, but still has
+    // its braces. A binding is never emitted without its body's extent.
+    const bodyEnd = bodyClosingBrace(stmtNode);
+    if (bodyEnd === null) return out;
+    confinement['@type-binding.extent'] = spanCapture('@type-binding.extent', stmtNode, bodyEnd);
   }
 
   // State machine over the flat clause list. `pendingName` is the bound
   // name of the clause currently awaiting its value; `awaitingName` is set
   // right after a `value_binding_pattern` so the next `simple_identifier`
-  // is taken as the name (not as a value).
+  // is taken as the name (not as a value). `pendingType` is the clause's
+  // written type (`let u: User = …`), which binds it whatever its value.
   let pendingName: SyntaxNode | null = null;
+  let pendingType: SyntaxNode | null = null;
   let awaitingName = false;
-  // Names bound by earlier clauses of this statement, and the type source of
+  // Names bound by earlier clauses of this statement, and the binding of
   // those that were typed: a guard alias of one reuses it, since a guard
   // binding starts after the whole guard and cannot read the earlier clause.
   const boundEarlier = new Set<string>();
-  const typedEarlier = new Map<string, { readonly call: boolean; readonly type: SyntaxNode }>();
+  const typedEarlier = new Map<string, { readonly tag: string; readonly type: SyntaxNode }>();
 
   for (let i = 0; i < stmtNode.childCount; i++) {
     const child = stmtNode.child(i);
@@ -627,6 +646,7 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       // A new clause begins; any prior clause whose value never arrived was
       // a non-call clause — drop it without consuming this one.
       pendingName = null;
+      pendingType = null;
       awaitingName = true;
       continue;
     }
@@ -641,22 +661,37 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
 
     if (pendingName === null) continue;
     if (child.text === '=' || child.text === ',') continue;
+    if (child.type === 'type_annotation') {
+      pendingType = child.childForFieldName('name') ?? child.lastNamedChild;
+      continue;
+    }
 
-    // First non-`=` node after the name is the clause value. Take a binding
-    // when it's a call (the callee's return type) or an optional parameter of
-    // a plain named type (`if let u = maybe` with `maybe: Address?`); clear
-    // pendingName either way so an untyped clause doesn't steal the next
-    // clause's value.
+    // First non-`=` node after the name (and its written type) is the clause
+    // value. Take a binding when the clause has a written type, when the value
+    // is a call (the callee's return type), or when it is an optional
+    // parameter of a plain named type (`if let u = maybe` with
+    // `maybe: Address?`) or a name an earlier clause typed; clear pendingName
+    // either way so an untyped clause doesn't steal the next clause's value.
     const callee = optionalBindingCallee(child);
     const earlier =
-      !isIf && child.type === 'simple_identifier' && child.text !== pendingName.text
+      isGuard && child.type === 'simple_identifier' && child.text !== pendingName.text
         ? typedEarlier.get(child.text)
         : undefined;
-    if (earlier !== undefined) {
-      // `guard let a = f(), let u = a`: `u` takes `a`'s own type source.
-      const tag = earlier.call ? '@type-binding.constructor' : '@type-binding.alias';
+    if (pendingType !== null) {
+      // `if let u: User = find()`: the written type, whatever the value. Like
+      // a call clause, the value still reads any outer name it shadows.
+      const tag = '@type-binding.annotation';
+      typedEarlier.set(pendingName.text, { tag, type: pendingType });
       out.push({
-        [tag]: nodeToCapture(tag, stmtNode),
+        [tag]: isGuard ? nodeToCapture(tag, stmtNode) : spanCapture(tag, stmtNode, child),
+        '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
+        '@type-binding.type': syntheticCapture('@type-binding.type', pendingType, pendingType.text),
+        ...confinement,
+      });
+    } else if (earlier !== undefined) {
+      // `guard let a = f(), let u = a`: `u` takes `a`'s own type source.
+      out.push({
+        [earlier.tag]: nodeToCapture(earlier.tag, stmtNode),
         '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
         '@type-binding.type': syntheticCapture(
           '@type-binding.type',
@@ -667,11 +702,10 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       });
       typedEarlier.set(pendingName.text, earlier);
     } else if (callee !== null) {
-      typedEarlier.set(pendingName.text, { call: true, type: callee });
+      const tag = '@type-binding.constructor';
+      typedEarlier.set(pendingName.text, { tag, type: callee });
       out.push({
-        '@type-binding.constructor': isIf
-          ? spanCapture('@type-binding.constructor', stmtNode, child)
-          : nodeToCapture('@type-binding.constructor', stmtNode),
+        [tag]: isGuard ? nodeToCapture(tag, stmtNode) : spanCapture(tag, stmtNode, child),
         '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
         '@type-binding.type': syntheticCapture('@type-binding.type', callee, callee.text),
         ...confinement,
@@ -681,7 +715,7 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       child.text !== pendingName.text &&
       // An if-let clause may also alias any name an earlier clause typed
       // (`if let user = f(), let alias = user`).
-      ((isIf && typedEarlier.has(child.text)) ||
+      ((!isGuard && typedEarlier.has(child.text)) ||
         // A parameter alias only while no earlier clause has rebound the
         // name: an untyped rebinding (`if let a = o.f(), let u = a`) must not
         // let the parameter's type through.
@@ -692,11 +726,10 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       // (`if let a = f(), let u = a`). A guard-let binding starts after the
       // whole guard; a guard alias of an earlier typed clause is handled
       // above, and one of an untyped clause declines.
-      typedEarlier.set(pendingName.text, { call: false, type: child });
+      const tag = '@type-binding.alias';
+      typedEarlier.set(pendingName.text, { tag, type: child });
       out.push({
-        '@type-binding.alias': isIf
-          ? nodeToCapture('@type-binding.alias', child)
-          : nodeToCapture('@type-binding.alias', stmtNode),
+        [tag]: isGuard ? nodeToCapture(tag, stmtNode) : nodeToCapture(tag, child),
         '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
         '@type-binding.type': syntheticCapture('@type-binding.type', child, child.text),
         ...confinement,
@@ -705,18 +738,31 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       // An untyped clause hides any earlier typed clause of the same name.
       typedEarlier.delete(pendingName.text);
     }
-    // `let a = a` unwrapping a not-yet-rebound optional parameter keeps the
-    // parameter's own (unwrapped) fact, so a later `let u = a` may alias it.
+    // `let a = a` unwraps one optional layer of a not-yet-rebound parameter
+    // (`a: User??`). The parameter's fact already names the unwrapped type,
+    // so a later `let u = a` may still alias it.
     const selfUnwrap =
+      pendingType === null &&
       child.type === 'simple_identifier' &&
       child.text === pendingName.text &&
       !boundEarlier.has(child.text) &&
       isPlainOptionalParameter(stmtNode, child.text);
     if (!selfUnwrap) boundEarlier.add(pendingName.text);
     pendingName = null;
+    pendingType = null;
   }
 
   return out;
+}
+
+/** The `}` closing the body of an `if` / `while` statement: the first block's, before any `else`. */
+function bodyClosingBrace(stmt: SyntaxNode): SyntaxNode | null {
+  let open = false;
+  for (const child of stmt.children) {
+    if (child.type === '{') open = true;
+    else if (open && child.type === '}') return child;
+  }
+  return null;
 }
 
 /** Resolve an optional-binding clause VALUE node to its call callee
@@ -786,20 +832,33 @@ function synthesizeInitCtorBinding(propNode: SyntaxNode): CaptureMatch | null {
  * reuses a parameter's name would otherwise own it to the end of the function.
  * Declarations directly in a function body need no extent: they own the name
  * to the end of the scope already.
+ *
+ * The extent is the block with its braces (or the `case` / closure holding a
+ * body that has none): a `statements` node spans exactly its statements, so
+ * for a block's only statement it would equal the declaration itself.
  */
 function attachBlockExtent(match: Record<string, Capture>, declNode: SyntaxNode): void {
   const block = declNode.parent;
   if (block?.type !== 'statements' || block.parent?.type === 'function_body') return;
-  match['@type-binding.extent'] = nodeToCapture('@type-binding.extent', block);
+  const open = block.previousSibling;
+  const close = block.nextSibling;
+  match['@type-binding.extent'] =
+    open?.type === '{' && close?.type === '}'
+      ? spanCapture('@type-binding.extent', open, close)
+      : nodeToCapture('@type-binding.extent', block.parent ?? block);
 }
 
-/** A capture spanning `outer` from its start to the end of its descendant `last`. */
-function spanCapture(name: string, outer: SyntaxNode, last: SyntaxNode): Capture {
-  const { range } = nodeToCapture(name, outer);
+/** A capture from the start of `first` to the end of `last`, a descendant or later sibling of it. */
+function spanCapture(name: string, first: SyntaxNode, last: SyntaxNode): Capture {
+  const { range } = nodeToCapture(name, first);
+  const holder = last.endIndex <= first.endIndex ? first : (first.parent ?? first);
   return {
     name,
     range: { ...range, endLine: last.endPosition.row + 1, endCol: last.endPosition.column },
-    text: outer.text.slice(0, last.endIndex - outer.startIndex),
+    text: holder.text.slice(
+      first.startIndex - holder.startIndex,
+      last.endIndex - holder.startIndex,
+    ),
   };
 }
 
@@ -877,14 +936,14 @@ function isArrayParameter(node: SyntaxNode, name: string): boolean {
   return written !== undefined && SWIFT_ARRAY_SPELLING.test(written);
 }
 
-/** A plain named type, optionally `?` / `!` (`Address?`, `Models.User!`). */
-const SWIFT_PLAIN_OPTIONAL = /^[A-Za-z_][\w.]*[?!]?$/;
+/** A plain named type, optionally `?` / `!`, nested (`Address?`, `Models.User!`, `User??`). */
+const SWIFT_PLAIN_OPTIONAL = /^[A-Za-z_][\w.]*[?!]*$/;
 
 /**
  * Is `name` a parameter of the function enclosing `node`, written as a plain
- * named type? Only then is its binding the type an `if let` unwraps to: an
- * array, dictionary or generic parameter's binding is its stripped element
- * or base type, never the value's.
+ * named type? Only then is its binding the type an `if let` unwraps to, for
+ * each optional layer: an array, dictionary or generic parameter's binding is
+ * its stripped element or base type, never the value's.
  */
 function isPlainOptionalParameter(node: SyntaxNode, name: string): boolean {
   const written = writtenParameterType(node, name);
@@ -1000,7 +1059,8 @@ function patternBinds(pattern: SyntaxNode | null, name: string, implicit: boolea
  * (`[xs = admins]`) of a plain name is followed to that name, which is then
  * looked up from the closure outward. `null` when a capture rebinds it to
  * any other expression, or when a nearer declaration of the name being
- * followed hides it first.
+ * followed hides it first. The followed name is still read at `node`, so a
+ * declaration of it inside the closure (`let admins = Repo()`) hides it too.
  */
 function capturedSource(
   node: SyntaxNode,
@@ -1022,10 +1082,20 @@ function capturedSource(
     }
     const value = item.namedChildren[item.namedChildCount - 1];
     if (value?.type !== 'simple_identifier' || value === item.namedChildren[0]) return null;
+    if (hiddenBetween(node, owner, value.text)) return null;
     source = value;
     from = owner;
   }
   return { node: source, from };
+}
+
+/** Does a declaration of `name` hide it at `node`, on the way up to and including `ancestor`? */
+function hiddenBetween(node: SyntaxNode, ancestor: SyntaxNode, name: string): boolean {
+  for (let child = node, owner = node.parent; owner !== null; child = owner, owner = owner.parent) {
+    if (shadowsAt(owner, child, name)) return true;
+    if (owner.id === ancestor.id) return false;
+  }
+  return false;
 }
 
 /** The capture-list item of closure `lambda` that rebinds `name` (`[name = value]`). */
