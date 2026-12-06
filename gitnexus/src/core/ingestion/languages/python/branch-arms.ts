@@ -277,8 +277,9 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
   let escaping: Jump | undefined;
   return arms.map(({ branch, index }): BranchArm => {
     const jump = escaping ?? jumpsOf(branch)[index];
-    const lands = jump !== undefined && landsIn(branch, jump);
-    escaping = lands ? undefined : jump;
+    const landing = jump === undefined ? false : landsIn(branch, jump);
+    const lands = landing === true;
+    escaping = lands ? undefined : landing === 'break' ? 'break' : jump;
     const settledBy =
       jump === undefined && branch.exhaustive
         ? settlingAssignments(owner, branch, name)
@@ -320,21 +321,24 @@ function bindsTarget(fn: Region, branch: Branch, name: string): boolean {
  * of the handlers. Something before any jump can raise: `suppress` may
  * swallow that, and a `try` body's handlers and `finally` follow it. The
  * jump itself goes on past them, so it lands in the `try` only through a
- * handler that finishes normally, or a handler or `finally` with a `break`
- * or `continue` anywhere in it, which carries the rebinding on into the loop
- * around the `try`.
+ * handler that finishes normally or a handler or `finally` with a
+ * `continue` anywhere in it, which carries the rebinding on into the loop
+ * around the `try`. When only a `break` in one reaches that loop, the
+ * rebinding leaves the loop as a `break` does (`'break'`).
  */
-function landsIn(branch: Branch, jump: Jump): boolean {
+function landsIn(branch: Branch, jump: Jump): boolean | 'break' {
   if (branch.kind === 'loop') return jump === 'break' || jump === 'continue';
   if (branch.kind === 'suppress') return true;
-  if (branch.kind === 'try')
-    return (
-      (branch.handlers ?? []).some((handler) => {
-        const block = armBlock(handler);
-        return jumpEnding(block) === undefined || (block !== null && jumpsToLoop(block));
-      }) ||
-      (branch.final !== undefined && jumpsToLoop(branch.final))
+  if (branch.kind === 'try') {
+    const handlers = (branch.handlers ?? []).map(armBlock);
+    if (handlers.some((block) => jumpEnding(block) === undefined)) return true;
+    const blocks = [...handlers, branch.final ?? null].filter(
+      (block): block is SyntaxNode => block !== null,
     );
+    if (jump === 'continue' || blocks.some((block) => reachesLoop(block, CONTINUE)))
+      return blocks.some((block) => reachesLoop(block, LOOP_JUMPS));
+    return blocks.some((block) => reachesLoop(block, BREAK)) ? 'break' : false;
+  }
   return branch.final !== undefined;
 }
 
@@ -627,12 +631,8 @@ function breaksOutOf(body: SyntaxNode): boolean {
   return reachesLoop(body, BREAK);
 }
 
-/** Can a `break` or `continue` in `body` reach the loop around it (`breaksOutOf`)? */
-function jumpsToLoop(body: SyntaxNode): boolean {
-  return reachesLoop(body, LOOP_JUMPS);
-}
-
 const BREAK: ReadonlySet<string> = new Set(['break_statement']);
+const CONTINUE: ReadonlySet<string> = new Set(['continue_statement']);
 const LOOP_JUMPS: ReadonlySet<string> = new Set(['break_statement', 'continue_statement']);
 
 /** Does `body` hold a statement of `types` that leaves to the loop around `body`? */

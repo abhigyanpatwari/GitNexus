@@ -424,6 +424,35 @@ def try_body_returns_handler_continues_inside(l: Address, xs: list[int], c: bool
     l.save()
 
 
+def try_arm_returns_handler_may_break(l: Address, xs: list[int], c: bool, d: bool):
+    for x in xs:
+        try:
+            if c:
+                l = PUser()
+                l.after()
+                return
+            l.before()
+        except ValueError:
+            if d:
+                break
+            return
+        l.save()
+
+
+def try_arm_returns_finally_may_break(l: Address, xs: list[int], d: bool):
+    for x in xs:
+        l.before()
+        try:
+            if d:
+                l = PUser()
+                l.after()
+                return
+        finally:
+            if d:
+                break
+        l.save()
+
+
 def try_body_returns_finally_breaks(l: Address, xs: list[int]):
     for x in xs:
         try:
@@ -1385,6 +1414,31 @@ const CASES: readonly LanguageCase[] = [
         name: 'returning-try-body-untyped-after-loop-through-finally-break',
         callerId: `Function:${PY_FILE}:try_body_returns_finally_breaks`,
         targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.after')],
+        status: 'resolves',
+      },
+      {
+        // A handler's `break` takes the rebinding out of the loop, never round
+        // it again: the parameter's type holds later in the loop body.
+        name: 'handler-break-keeps-param-in-loop-body',
+        callerId: `Function:${PY_FILE}:try_arm_returns_handler_may_break`,
+        targets: [
+          pyM('Address.before'),
+          `Class:${PY_FILE}:PUser`,
+          pyM('PUser.after'),
+          pyM('Address.save'),
+        ],
+        status: 'resolves',
+      },
+      {
+        // So does a `break` in the `finally`.
+        name: 'finally-break-keeps-param-in-loop-body',
+        callerId: `Function:${PY_FILE}:try_arm_returns_finally_may_break`,
+        targets: [
+          pyM('Address.before'),
+          `Class:${PY_FILE}:PUser`,
+          pyM('PUser.after'),
+          pyM('Address.save'),
+        ],
         status: 'resolves',
       },
       {
