@@ -1347,14 +1347,23 @@ function synthesizeKotlinLocalAssignmentBindings(
     // Names still in `localTypes` (or hidden from it) that go out of scope
     // before the function ends, innermost (earliest end) last, with the type
     // each one hid.
-    const expiring: { end: Point; name: string; hidden: string | undefined }[] = [];
+    const expiring: { end: Point; name: string; hidden: string | undefined; unknown: boolean }[] =
+      [];
+    // Names declared here whose type is not known.
+    const unknown = new Set<string>();
     // `name` has `type` (none: it is declared, but its type is not known
     // here) until `end`, the end of its block or scope, if before the
     // function's end; the declaration it hid is in effect again after that.
     const declare = (name: string, type: string | undefined, end: Point | undefined): void => {
-      if (end !== undefined) expiring.push({ end, name, hidden: localTypes.get(name) });
-      if (type === undefined) localTypes.delete(name);
-      else localTypes.set(name, type);
+      if (end !== undefined)
+        expiring.push({ end, name, hidden: localTypes.get(name), unknown: unknown.has(name) });
+      if (type === undefined) {
+        localTypes.delete(name);
+        unknown.add(name);
+      } else {
+        localTypes.set(name, type);
+        unknown.delete(name);
+      }
     };
     for (const node of fnNode.descendantsOfType(KOTLIN_LOCAL_BINDERS)) {
       if (node.id === fnNode.id) continue;
@@ -1368,6 +1377,8 @@ function synthesizeKotlinLocalAssignmentBindings(
         expiring.pop();
         if (top.hidden === undefined) localTypes.delete(top.name);
         else localTypes.set(top.name, top.hidden);
+        if (top.unknown) unknown.add(top.name);
+        else unknown.delete(top.name);
       }
       // A loop variable, lambda parameter or catch parameter hides an outer
       // declaration of its name inside its body, with the type its own
@@ -1400,6 +1411,11 @@ function synthesizeKotlinLocalAssignmentBindings(
       const prop = node;
       const inferred = inferKotlinPropertyType(prop, localTypes, returnTypes, classMembers);
       const end = kotlinLocalScopeEnd(prop, fnNode, scopeNodes);
+      // A member of a local class or object hides no local or parameter of
+      // the function around it: a name resolves to the function's first.
+      const member = prop.parent?.type === 'class_body';
+      const hides = (name: string): boolean =>
+        !member || (!localTypes.has(name) && !unknown.has(name));
       if (inferred === null) {
         // Confined like any other local in a nested block (#4483).
         const extent = kotlinLocalBlockExtent(prop, scopeNodes);
@@ -1412,7 +1428,7 @@ function synthesizeKotlinLocalAssignmentBindings(
           // Its type is not known here, unless a destructured variable writes
           // one; either way it hides an outer declaration of its name.
           const written = name.parent?.namedChildren.find((c) => isKotlinTypeNode(c));
-          declare(name.text, written?.text, end);
+          if (hides(name.text)) declare(name.text, written?.text, end);
           if (typedElsewhere) continue;
           // It owns its name over its span, typed or not, so a call on it
           // never reads the type of a parameter it hides (#4483).
@@ -1430,7 +1446,7 @@ function synthesizeKotlinLocalAssignmentBindings(
         }
         continue;
       }
-      declare(inferred.name.text, inferred.rawType, end);
+      if (hides(inferred.name.text)) declare(inferred.name.text, inferred.rawType, end);
       if (inferred.synthetic) {
         const extent = kotlinLocalBlockExtent(prop, scopeNodes);
         out.push({

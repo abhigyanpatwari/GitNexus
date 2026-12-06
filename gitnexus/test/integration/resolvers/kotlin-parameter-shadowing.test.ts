@@ -165,6 +165,16 @@ fun outerParam(l: KUser) {
     l.after()
 }
 
+// A member of a local object hides no local of the function around it.
+fun objectMember(l: KAddress, flag: Boolean) {
+    val user = KUser()
+    val o = object {
+        val user = KAddress()
+        fun memberRead() { if (flag) { val u = user; u.inside() } }
+    }
+    l.after()
+}
+
 // A local function's values read the enclosing function's locals.
 fun outerLocal(l: KAddress, flag: Boolean) {
     val user = KUser()
@@ -274,6 +284,15 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip)(
       expect(
         ROWS.filter((row) => graph.getNode(`Function:${FILE}:${row.name}`) === undefined),
       ).toEqual([]);
+    });
+
+    it('a member of a local object hides no local of the function around it', () => {
+      if (result === undefined) throw new Error('pipeline did not run');
+      const targets = getRelationships(result, 'CALLS')
+        .filter((edge) => edge.rel.sourceId.includes('memberRead'))
+        .map((edge) => edge.rel.targetId)
+        .filter((targetId) => !/^(Class|Constructor):/.test(targetId));
+      expect([...new Set(targets)]).toEqual([user('inside')]);
     });
 
     for (const row of ROWS) {
