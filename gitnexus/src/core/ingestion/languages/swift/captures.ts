@@ -11,7 +11,8 @@
  *      shape without re-parsing raw text (`import-decomposer.ts`).
  *   2. **Optional bindings** — `if let u = getUser()` / `guard let …`
  *      synthesize a `@type-binding.constructor` (name → callee) by
- *      walking the anchored statement (`@optional.binding`).
+ *      walking the anchored statement (`@optional.binding`); `for u in users`
+ *      likewise synthesizes the loop variable's binding (`@loop.binding`).
  *   3. **Receiver bindings** — `self` (+ `super`) `@type-binding.self`
  *      anchors on every instance method/init (`receiver-binding.ts`).
  *   4. **Signature bindings** — parameter-type and return-type
@@ -266,6 +267,21 @@ export function emitSwiftScopeCaptures(
       }
       continue;
     }
+
+    // ── Loop variable: `for u in users` binds u to users' element (#4483).
+    if (grouped['@loop.binding'] !== undefined) {
+      const forNode = nodeIfType(nodeMap['@loop.binding'], 'for_statement');
+      const synth = forNode === null ? null : synthesizeForInBinding(forNode);
+      if (synth !== null) out.push(synth);
+      continue;
+    }
+
+    // A local `let`/`var` inside a nested block is confined to that block (#4483).
+    const localDecl = nodeIfType(
+      nodeMap['@type-binding.annotation'] ?? nodeMap['@type-binding.constructor'],
+      'property_declaration',
+    );
+    if (localDecl !== null) attachBlockExtent(grouped, localDecl);
 
     // The query deliberately recognizes the compact `lhs = call()` shape;
     // enforce "untyped lhs" here because tree-sitter queries cannot express
@@ -567,11 +583,26 @@ function swiftBaseTypeIdentifier(inheritsFrom: SyntaxNode): SyntaxNode | null {
  *  returns only the FIRST — so we walk the children in order instead.
  *
  *  Clauses whose value isn't a call (`if let a = optionalVar`) are skipped
- *  WITHOUT consuming the following clause's call. Single-clause output is
- *  byte-identical to the prior single-binding implementation. `if_statement`
- *  and `guard_statement` share this shape and are handled identically. */
+ *  WITHOUT consuming the following clause's call. `if_statement` and
+ *  `guard_statement` share this shape and differ only in where the bound
+ *  names are visible (see below). */
 function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
   const out: CaptureMatch[] = [];
+  // Where each binding is visible (#4483). An if-let name is bound after its
+  // own clause, through the later clauses and the body, never in the `else`
+  // branch or after the statement: the anchor runs to the end of the clause
+  // and the extent to the end of the body. A guard-let name is bound after the
+  // guard, to the end of its block.
+  const isIf = stmtNode.type === 'if_statement';
+  const guardAnchor = nodeToCapture('@type-binding.constructor', stmtNode);
+  const confinement: Record<string, Capture> = {};
+  if (isIf) {
+    const body = stmtNode.namedChildren.find((child) => child.type === 'statements');
+    if (body !== undefined)
+      confinement['@type-binding.extent'] = spanCapture('@type-binding.extent', stmtNode, body);
+  } else {
+    attachBlockExtent(confinement, stmtNode);
+  }
 
   // State machine over the flat clause list. `pendingName` is the bound
   // name of the clause currently awaiting its value; `awaitingName` is set
@@ -612,9 +643,12 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
     const callee = optionalBindingCallee(child);
     if (callee !== null) {
       out.push({
-        '@type-binding.constructor': nodeToCapture('@type-binding.constructor', stmtNode),
+        '@type-binding.constructor': isIf
+          ? spanCapture('@type-binding.constructor', stmtNode, child)
+          : guardAnchor,
         '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
         '@type-binding.type': syntheticCapture('@type-binding.type', callee, callee.text),
+        ...confinement,
       });
     }
     pendingName = null;
@@ -679,7 +713,101 @@ function synthesizeInitCtorBinding(propNode: SyntaxNode): CaptureMatch | null {
     '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
     '@type-binding.type': syntheticCapture('@type-binding.type', target, target.text),
   };
+  attachBlockExtent(m, propNode);
   return m;
+}
+
+/**
+ * Confine a declaration to the nested block that holds it (#4483). A `let` in
+ * an `if` / loop / `do` / `switch` case body is visible only to the end of that
+ * `statements` block, but Swift has no block scope here, so a declaration that
+ * reuses a parameter's name would otherwise own it to the end of the function.
+ * Declarations directly in a function body need no extent: they own the name
+ * to the end of the scope already.
+ */
+function attachBlockExtent(match: Record<string, Capture>, declNode: SyntaxNode): void {
+  const block = declNode.parent;
+  if (block?.type !== 'statements' || block.parent?.type === 'function_body') return;
+  match['@type-binding.extent'] = nodeToCapture('@type-binding.extent', block);
+}
+
+/** A capture spanning `outer` from its start to the end of its descendant `last`. */
+function spanCapture(name: string, outer: SyntaxNode, last: SyntaxNode): Capture {
+  const { range } = nodeToCapture(name, outer);
+  return {
+    name,
+    range: { ...range, endLine: last.endPosition.row + 1, endCol: last.endPosition.column },
+    text: outer.text.slice(0, last.endIndex - outer.startIndex),
+  };
+}
+
+/**
+ * Synthesize the loop variable binding of `for u in users` (#4483): `u` is
+ * `users` when that is an array-like parameter (chain-follow reads its element
+ * type, as parameter capture strips `[User]` to `User`), or the written type of
+ * `for u: User in users`. Only a plain `u` / `var u` pattern binds; tuples and
+ * `case` patterns decline, as does any other iterable.
+ *
+ * The anchor and the `@type-binding.extent` are both the whole loop, so a
+ * variable reusing a parameter's name owns it from the loop's start (its
+ * `where` clause and body) to its end, and the parameter's type is back after.
+ */
+function synthesizeForInBinding(forNode: SyntaxNode): CaptureMatch | null {
+  const item = forNode.childForFieldName('item');
+  const name = item?.childForFieldName('bound_identifier') ?? null;
+  if (item == null || name === null) return null;
+  const plain =
+    item.namedChildCount === 1 ||
+    (item.namedChildCount === 2 && item.namedChild(0)?.text === 'var');
+  if (!plain) return null;
+
+  const annotated = forNode.namedChildren
+    .find((child) => child.type === 'type_annotation')
+    ?.namedChildren.find((child) => child.type === 'user_type');
+  let anchorTag = '@type-binding.annotation';
+  let type: SyntaxNode | undefined = annotated;
+  if (type === undefined) {
+    const collection = forNode.childForFieldName('collection');
+    if (collection?.type !== 'simple_identifier' || collection.text === name.text) return null;
+    if (!isArrayParameter(forNode, collection.text)) return null;
+    anchorTag = '@type-binding.alias';
+    type = collection;
+  }
+  return {
+    [anchorTag]: nodeToCapture(anchorTag, forNode),
+    '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+    '@type-binding.type': syntheticCapture('@type-binding.type', type, type.text),
+    '@type-binding.extent': nodeToCapture('@type-binding.extent', forNode),
+  };
+}
+
+/** Function-like nodes whose parameters a loop in their body can iterate. */
+const SWIFT_PARAMETER_OWNERS = new Set([
+  'function_declaration',
+  'init_declaration',
+  'subscript_declaration',
+]);
+
+/** Array sugar, whose element is what iteration yields. */
+const SWIFT_ARRAY_SPELLING = /^\[[^:[\]]+\]$/;
+
+/**
+ * Is `name` a parameter of the function enclosing `node`, written with array
+ * sugar (`[User]`)? Only then does the parameter's binding, whose sugar the
+ * signature capture strips, hold the type iteration yields (`Array<User>` is
+ * captured as `Array`, so it would type the variable as the container). Any other iterable (a custom `Sequence`, a
+ * dictionary, a local) declines rather than type the loop variable as the
+ * container.
+ */
+function isArrayParameter(node: SyntaxNode, name: string): boolean {
+  let owner = node.parent;
+  while (owner !== null && !SWIFT_PARAMETER_OWNERS.has(owner.type)) owner = owner.parent;
+  if (owner === null) return false;
+  const parameter = swiftMethodConfig
+    .extractParameters?.(owner)
+    ?.find((candidate) => candidate.name === name);
+  const written = parameter?.type?.replace(/^inout\s+/, '').trim();
+  return written !== undefined && SWIFT_ARRAY_SPELLING.test(written);
 }
 
 /** Is this navigation_expression the callee of a call (`a.b` in `a.b()`)?

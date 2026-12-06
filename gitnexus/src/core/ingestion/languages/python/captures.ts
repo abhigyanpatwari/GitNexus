@@ -163,6 +163,8 @@ export function emitPythonScopeCaptures(
     }
     if (Object.keys(grouped).length === 0) continue;
 
+    narrowForTargetAnchor(grouped, nodeMap['@type-binding.alias']);
+
     const bareRead = nodeMap['@reference.read.identifier'];
     if (bareRead !== undefined && isPythonTypeAnnotation(bareRead)) continue;
 
@@ -360,6 +362,32 @@ export function emitPythonScopeCaptures(
     return lexicalCaptures.map((match) => remapCaptureMatch(match, notebookSegments));
   }
   return lexicalCaptures;
+}
+
+/**
+ * Anchor a for-loop target's type binding on the loop header (`for l in xs`)
+ * instead of the whole `for_statement` (#4483). A binding that reuses a
+ * parameter's name owns it from the end of its anchor; anchored on the whole
+ * loop, the body still read the parameter. Python loop targets outlive the
+ * loop, so no `@type-binding.extent`: the target owns the name to the end of
+ * the function. The header still holds the target, so the target's name
+ * claim keeps matching the fact.
+ */
+function narrowForTargetAnchor(grouped: Record<string, Capture>, alias: SyntaxNode | undefined) {
+  if (alias?.type !== 'for_statement') return;
+  const left = alias.childForFieldName('left');
+  const right = alias.childForFieldName('right');
+  if (left === null || right === null) return;
+  grouped['@type-binding.alias'] = {
+    name: '@type-binding.alias',
+    range: {
+      startLine: alias.startPosition.row + 1,
+      startCol: alias.startPosition.column,
+      endLine: right.endPosition.row + 1,
+      endCol: right.endPosition.column,
+    },
+    text: `for ${left.text} in ${right.text}`,
+  };
 }
 
 function resolveNotebookCaptureSource(

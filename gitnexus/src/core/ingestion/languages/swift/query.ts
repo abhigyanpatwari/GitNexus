@@ -173,6 +173,13 @@ const SWIFT_SCOPE_QUERY = `
 (guard_statement
   bound_identifier: (simple_identifier)) @optional.binding
 
+;; ── Loop variable anchor: \`for u in users\`. Like the optional bindings
+;; above, the binding is synthesized in captures.ts (synthesizeForInBinding),
+;; which declines tuple and \`case\` patterns and confines it to the loop (#4483).
+(for_statement
+  item: (pattern
+    bound_identifier: (simple_identifier))) @loop.binding
+
 ;; NOTE: parameter-type bindings (\`func f(u: User)\`) and function
 ;; return-type bindings (\`func getUser() -> User\`) are NOT matched by
 ;; tree-sitter patterns here. Swift's grammar reuses the SAME \`name:\`

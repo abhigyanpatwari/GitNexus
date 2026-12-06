@@ -38,7 +38,9 @@ import {
   type Scope,
   type ScopeId,
   type SymbolDefinition,
+  type TypeBindingTakeover,
   type TypeRef,
+  type Range,
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { GraphReferenceIntegrityError } from '../../../graph/relationship-integrity.js';
@@ -145,28 +147,89 @@ import { isDebugHeapEnabled, logHeapProbe } from '../../utils/heap-probe.js';
 import { parseTruthyEnv } from '../../utils/env.js';
 import { callResultBindingKey, selectedCallKey } from '../passes/provider-call-outcome.js';
 
-function setCallResultBinding(scope: Scope, name: string, returned: TypeRef | undefined): boolean {
-  const bindings = scope.typeBindings as Map<string, TypeRef>;
-  if (returned === undefined) return bindings.delete(name);
-  const binding: TypeRef = {
-    rawName: returned.rawName,
-    ...(returned.declaredSpelling !== undefined
-      ? { declaredSpelling: returned.declaredSpelling }
-      : {}),
-    declaredAtScope: returned.declaredAtScope,
-    ...(returned.lookupPosition !== undefined ? { lookupPosition: returned.lookupPosition } : {}),
-    source: 'assignment-inferred',
-  };
-  const previous = bindings.get(name);
-  if (
+function rangeHolds(outer: Range, inner: Range): boolean {
+  return (
+    (outer.startLine < inner.startLine ||
+      (outer.startLine === inner.startLine && outer.startCol <= inner.startCol)) &&
+    (outer.endLine > inner.endLine ||
+      (outer.endLine === inner.endLine && outer.endCol >= inner.endCol))
+  );
+}
+
+function sameCallResultBinding(previous: TypeRef | undefined, binding: TypeRef): boolean {
+  return (
     previous?.rawName === binding.rawName &&
     previous.declaredSpelling === binding.declaredSpelling &&
     previous.declaredAtScope === binding.declaredAtScope &&
     previous.source === binding.source &&
     previous.lookupPosition?.startLine === binding.lookupPosition?.startLine &&
     previous.lookupPosition?.startCol === binding.lookupPosition?.startCol
+  );
+}
+
+/**
+ * The assignment declares a name that owns only a span of its scope (#4483):
+ * its result is the fact of that declaration's takeover, never the scope's
+ * fact (a parameter's, say). Returns `undefined` when it is no such declaration.
+ */
+function setTakeoverCallResultBinding(
+  scope: Scope,
+  name: string,
+  callSite: Range,
+  binding: TypeRef | undefined,
+): boolean | undefined {
+  const takeovers = scope.typeBindingTakeovers?.get(name) as TypeBindingTakeover[] | undefined;
+  if (takeovers === undefined) return undefined;
+  // The innermost declaration holding the call: an if-let or loop anchor can
+  // enclose a nested redeclaration of the same name.
+  let index = -1;
+  for (let i = 0; i < takeovers.length; i++) {
+    const declaration = takeovers[i]!.declaration;
+    if (!rangeHolds(declaration, callSite)) continue;
+    if (index === -1 || rangeHolds(takeovers[index]!.declaration, declaration)) index = i;
+  }
+  if (index === -1) return undefined;
+  const takeover = takeovers[index]!;
+  if (
+    binding === undefined
+      ? takeover.type === undefined
+      : sameCallResultBinding(takeover.type, binding)
   )
     return false;
+  takeovers[index] = {
+    from: takeover.from,
+    ...(takeover.until ? { until: takeover.until } : {}),
+    declaration: takeover.declaration,
+    ...(binding ? { type: { ...binding, bindingRange: takeover.declaration } } : {}),
+  };
+  return true;
+}
+
+function setCallResultBinding(
+  scope: Scope,
+  name: string,
+  returned: TypeRef | undefined,
+  callSite: Range,
+): boolean {
+  const bindings = scope.typeBindings as Map<string, TypeRef>;
+  const binding: TypeRef | undefined =
+    returned === undefined
+      ? undefined
+      : {
+          rawName: returned.rawName,
+          ...(returned.declaredSpelling !== undefined
+            ? { declaredSpelling: returned.declaredSpelling }
+            : {}),
+          declaredAtScope: returned.declaredAtScope,
+          ...(returned.lookupPosition !== undefined
+            ? { lookupPosition: returned.lookupPosition }
+            : {}),
+          source: 'assignment-inferred',
+        };
+  const takeover = setTakeoverCallResultBinding(scope, name, callSite, binding);
+  if (takeover !== undefined) return takeover;
+  if (binding === undefined) return bindings.delete(name);
+  if (sameCallResultBinding(bindings.get(name), binding)) return false;
   bindings.set(name, binding);
   return true;
 }
@@ -189,7 +252,7 @@ function applySelectedCallResultBinding(
     selected == null || returned === undefined || assignment.element === undefined
       ? returned
       : elementType?.(selected, returned, assignment.element, indexes);
-  return setCallResultBinding(scope, assignment.lhs, bound);
+  return setCallResultBinding(scope, assignment.lhs, bound, assignment.callSite);
 }
 
 /**
@@ -313,11 +376,16 @@ export function applyPreciseCallResultBindings(
           continue;
       }
       if (
-        setCallResultBinding(scope, assignment.lhs, {
-          ...returned.type,
-          declaredAtScope: assignment.inScope,
-          lookupPosition: undefined,
-        })
+        setCallResultBinding(
+          scope,
+          assignment.lhs,
+          {
+            ...returned.type,
+            declaredAtScope: assignment.inScope,
+            lookupPosition: undefined,
+          },
+          assignment.callSite,
+        )
       )
         updated++;
     }

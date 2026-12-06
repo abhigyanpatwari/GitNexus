@@ -12,6 +12,7 @@ import type {
   TypeRef,
 } from './types.js';
 import { importEdgeNamesFiles } from './import-visibility.js';
+import { typeBindingAt } from './type-binding-takeovers.js';
 
 export interface ScopeClaimSelection {
   readonly status: 'absent' | 'blocked' | 'selected' | 'module';
@@ -428,7 +429,9 @@ export function lookupLexicalName(
         );
       imports = NO_IMPORTS;
     }
-    const ownType = scope.typeBindings.get(name);
+    // A later declaration can take over a parameter's name in the
+    // parameter's own scope from its position on (#4483).
+    const ownType = typeBindingAt(scope, name, options.position);
     const typeFactOwnsName =
       ownType !== undefined &&
       !(scope.lookupPolicy?.nameClaimsComplete && isInferredWrite(ownType.source));

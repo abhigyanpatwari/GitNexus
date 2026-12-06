@@ -1541,8 +1541,11 @@ function synthesizeSingleForeach(
 
   if (elementType === null) return null;
 
-  // Anchor the binding inside the foreach body so it's scoped to the loop.
-  const anchorNode = bodyNode ?? foreachNode;
+  // Anchor the binding on the loop variable itself: PHP variables are
+  // function-scoped, so the value variable owns its name from its binding
+  // site to the end of the callable, after the loop too. Anchoring on the
+  // body made a reused parameter name take over only after the loop (#4483).
+  const anchorNode = loopVarNode;
 
   return {
     '@type-binding.alias': nodeToCapture('@type-binding.alias', anchorNode),

@@ -1,0 +1,120 @@
+/**
+ * Kotlin: a local or loop variable that reuses a parameter's name (#4483).
+ *
+ * The local owns the name from its declaration to the end of its block; the
+ * parameter owns it everywhere else in the function, including after a branch
+ * or loop body that declared the local. Both classes declare every method, so
+ * a wrong receiver type SWAPS a target instead of emptying the set.
+ */
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpers.js';
+import type { PipelineResult } from './helpers.js';
+import { cleanupTempDirSync } from '../../helpers/test-db.js';
+
+const FILE = 'Shadow.kt';
+
+const SOURCE = `package shadow
+
+class KUser {
+    fun save() {}
+    fun before() {}
+    fun after() {}
+    fun inside() {}
+}
+
+class KAddress {
+    fun save() {}
+    fun before() {}
+    fun after() {}
+    fun inside() {}
+}
+
+fun annotatedLocal(l: KAddress) {
+    val l: KUser = KUser()
+    l.save()
+}
+
+fun inferredLocal(l: KAddress) {
+    val l = KUser()
+    l.save()
+}
+
+fun callBeforeLocal(l: KAddress) {
+    l.before()
+    val l = KUser()
+    l.save()
+}
+
+fun loopLeak(l: KAddress, xs: List<KUser>) {
+    l.before()
+    for (l in xs) {
+        l.inside()
+    }
+    l.after()
+}
+
+fun partial(l: KAddress, flag: Boolean) {
+    l.before()
+    if (flag) {
+        val l = KUser()
+        l.inside()
+    }
+    l.after()
+}
+`;
+
+const user = (method: string) => `Method:${FILE}:KUser.${method}#0`;
+const address = (method: string) => `Method:${FILE}:KAddress.${method}#0`;
+
+const ROWS: ReadonlyArray<{ name: string; targets: readonly string[] }> = [
+  { name: 'annotatedLocal', targets: [user('save')] },
+  { name: 'inferredLocal', targets: [user('save')] },
+  { name: 'callBeforeLocal', targets: [address('before'), user('save')] },
+  { name: 'loopLeak', targets: [address('before'), user('inside'), address('after')] },
+  { name: 'partial', targets: [address('before'), user('inside'), address('after')] },
+];
+
+describe('Kotlin locals that shadow a parameter (#4483)', () => {
+  let dir = '';
+  let result: PipelineResult | undefined;
+
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-kotlin-param-shadow-'));
+    writeFixtureRepo(dir, { [FILE]: SOURCE });
+    result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
+  }, 120000);
+
+  afterAll(() => {
+    // Not a bare `rmSync`: a pipeline run can still hold a handle open, which
+    // surfaces as EBUSY/EPERM on Windows.
+    if (dir !== '') cleanupTempDirSync(dir);
+  });
+
+  function callTargets(callerId: string): string[] {
+    if (result === undefined) throw new Error('pipeline did not run');
+    return [
+      ...new Set(
+        getRelationships(result, 'CALLS')
+          .filter((edge) => edge.rel.sourceId === callerId)
+          .map((edge) => edge.rel.targetId),
+      ),
+    ].sort();
+  }
+
+  it('every row has a live caller node', () => {
+    if (result === undefined) throw new Error('pipeline did not run');
+    const graph = result.graph;
+    expect(
+      ROWS.filter((row) => graph.getNode(`Function:${FILE}:${row.name}`) === undefined),
+    ).toEqual([]);
+  });
+
+  for (const row of ROWS) {
+    it(`${row.name}: resolves each call against the binding that owns the name there`, () => {
+      expect(callTargets(`Function:${FILE}:${row.name}`)).toEqual([...row.targets].sort());
+    });
+  }
+});

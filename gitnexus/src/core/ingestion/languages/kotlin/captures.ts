@@ -161,15 +161,6 @@ export function emitKotlinScopeCaptures(
   const springDynamicLookupFacts: SpringDynamicLookupFact[] = [];
   const springMessageProducerFacts: SpringMessageProducerFact[] = [];
   const springMemberCallNodeIds = new Set<number>();
-  const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
-  out.push(...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes));
-  const typedLoopVariables = new Set<number>();
-  out.push(...synthesizeKotlinLoopBindings(tree.rootNode, returnTypes, typedLoopVariables));
-  out.push(...synthesizeKotlinSmartCastBindings(tree.rootNode));
-  out.push(...synthesizeKotlinLambdaBindings(tree.rootNode, returnTypes));
-  out.push(...synthesizeKotlinInheritanceReferences(tree.rootNode));
-  out.push(...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode));
-
   const matches = getKotlinScopeQuery().matches(tree.rootNode);
   const scopeNodes = new Set<number>();
   for (const match of matches) {
@@ -177,6 +168,16 @@ export function emitKotlinScopeCaptures(
       if (capture.name.startsWith('scope.')) scopeNodes.add(capture.node.id);
     }
   }
+
+  const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
+  out.push(...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes, scopeNodes));
+  const typedLoopVariables = new Set<number>();
+  out.push(...synthesizeKotlinLoopBindings(tree.rootNode, returnTypes, typedLoopVariables));
+  out.push(...synthesizeKotlinSmartCastBindings(tree.rootNode));
+  out.push(...synthesizeKotlinLambdaBindings(tree.rootNode, returnTypes));
+  out.push(...synthesizeKotlinInheritanceReferences(tree.rootNode));
+  out.push(...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode));
+
   const nameClaims = collectKotlinNameClaims(tree.rootNode, scopeNodes, typedLoopVariables);
   for (const match of matches) {
     const grouped: Record<string, Capture> = {};
@@ -204,6 +205,15 @@ export function emitKotlinScopeCaptures(
           type.name,
         );
       }
+    }
+
+    const localDecl = nodeIfType(
+      groupedNodes['@type-binding.annotation'] ?? groupedNodes['@type-binding.constructor'],
+      'property_declaration',
+    );
+    const localExtent = localDecl === null ? null : kotlinLocalBlockExtent(localDecl, scopeNodes);
+    if (localExtent !== null) {
+      grouped['@type-binding.extent'] = nodeToCapture('@type-binding.extent', localExtent);
     }
 
     const scopeTag = Object.keys(groupedNodes).find((tag) => tag.startsWith('@scope.'));
@@ -742,8 +752,8 @@ function synthesizeKotlinLoopBindings(
       if (rawType === null || rawType.trim() === '') continue;
       typedVariables.add(variable.id);
 
-      const anchor =
-        forNode.namedChildren.find((child) => child.type === 'control_structure_body') ?? forNode;
+      const body = forNode.namedChildren.find((child) => child.type === 'control_structure_body');
+      const anchor = body ?? forNode;
       out.push({
         '@type-binding.annotation': nodeToCapture('@type-binding.annotation', anchor),
         '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
@@ -752,10 +762,33 @@ function synthesizeKotlinLoopBindings(
           explicitType ?? iterable ?? name,
           normalizeKotlinType(rawType),
         ),
+        // The loop body is not a scope: confine the variable to it so a
+        // same-named parameter keeps its type outside the loop (#4483).
+        ...(body === undefined
+          ? {}
+          : { '@type-binding.extent': nodeToCapture('@type-binding.extent', body) }),
       });
     }
   }
   return out;
+}
+
+/**
+ * The branch or loop body a local `val`/`var` is declared in, when that body
+ * is not itself a scope (#4483). The query makes scopes only for smart-cast
+ * bodies, lambdas, catch blocks and accessors, so a local in a plain
+ * `if`/`else`/`when`/loop body lands in the function scope; the extent keeps
+ * it from typing a same-named parameter after the body ends.
+ */
+function kotlinLocalBlockExtent(
+  declaration: SyntaxNode,
+  scopeNodes: ReadonlySet<number>,
+): SyntaxNode | null {
+  for (let node = declaration.parent; node !== null; node = node.parent) {
+    if (scopeNodes.has(node.id)) return null;
+    if (node.type === 'control_structure_body') return node;
+  }
+  return null;
 }
 
 /**
@@ -1183,6 +1216,7 @@ function findEnclosingCallExpression(lambdaNode: SyntaxNode): SyntaxNode | null 
 function synthesizeKotlinLocalAssignmentBindings(
   rootNode: SyntaxNode,
   returnTypes: ReadonlyMap<string, string>,
+  scopeNodes: ReadonlySet<number>,
 ): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   const classMembers = collectKotlinClassMembers(rootNode);
@@ -1197,6 +1231,7 @@ function synthesizeKotlinLocalAssignmentBindings(
       }
       localTypes.set(inferred.name.text, inferred.rawType);
       if (inferred.synthetic) {
+        const extent = kotlinLocalBlockExtent(prop, scopeNodes);
         out.push({
           '@type-binding.annotation': nodeToCapture('@type-binding.annotation', prop),
           '@type-binding.name': syntheticCapture(
@@ -1209,6 +1244,10 @@ function synthesizeKotlinLocalAssignmentBindings(
             inferred.source,
             normalizeKotlinType(inferred.rawType),
           ),
+          // Same extent as the query's match for this declaration (#4483).
+          ...(extent === null
+            ? {}
+            : { '@type-binding.extent': nodeToCapture('@type-binding.extent', extent) }),
         });
       }
     }

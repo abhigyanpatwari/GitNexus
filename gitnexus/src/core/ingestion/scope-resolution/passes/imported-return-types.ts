@@ -46,6 +46,7 @@ import type {
   Scope,
   ScopeId,
   SymbolDefinition,
+  TypeBindingTakeover,
   TypeRef,
 } from 'gitnexus-shared';
 import { importEdgeFiles } from 'gitnexus-shared';
@@ -739,6 +740,20 @@ export function propagateImportedReturnTypes(
         if (resolved !== ref) {
           (scope.typeBindings as Map<string, TypeRef>).set(name, resolved);
           follower.clear();
+        }
+      }
+      // A later declaration that took over a parameter's name (#4483) is
+      // followed the same way: `let l = makeUser()` owns `l` after it.
+      for (const takeovers of scope.typeBindingTakeovers?.values() ?? []) {
+        const mutable = takeovers as TypeBindingTakeover[];
+        for (let i = 0; i < mutable.length; i++) {
+          const takeover = mutable[i]!;
+          if (takeover.type === undefined) continue;
+          const resolved = follower.follow(takeover.type, scope.id);
+          if (resolved !== takeover.type) {
+            mutable[i] = { ...takeover, type: resolved };
+            follower.clear();
+          }
         }
       }
     }

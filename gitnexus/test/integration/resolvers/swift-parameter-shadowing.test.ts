@@ -1,0 +1,210 @@
+/**
+ * Swift: a local or loop variable that reuses a parameter's name (#4483).
+ *
+ * Swift gives a function one scope, so `let l = User()` lands in the same
+ * scope as the parameter `_ l: Address`, and the parameter's type used to win
+ * every reference. A redeclaration owns the name from the end of its own
+ * declaration; one inside a nested block (`if`, loop, `do`, `switch` case),
+ * an if-let binding, or a `for` loop variable owns it only to the end of that
+ * block, after which the parameter's type is back. A guard-let owns it to the
+ * end of the block that holds the guard.
+ *
+ * `Address` and `User` declare the same method names, so a row that picks the
+ * wrong owner swaps a target instead of dropping it.
+ *
+ * NOTE: Swift is an optional dependency; skipped when it is not installed.
+ */
+import { describe, it, expect, beforeAll } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  getRelationships,
+  runPipelineFromRepo,
+  writeFixtureRepo,
+  type PipelineResult,
+} from './helpers.js';
+import { cleanupTempDirSync } from '../../helpers/test-db.js';
+import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
+import { SupportedLanguages } from '../../../src/config/supported-languages.js';
+
+const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
+
+const SOURCE = `
+class Address {
+  func save() {}
+  func before() {}
+  func after() {}
+  func inside() {}
+  func other() {}
+}
+class User {
+  func save() {}
+  func before() {}
+  func after() {}
+  func inside() {}
+  func other() {}
+}
+class Admin {
+  func save() {}
+  func before() {}
+  func after() {}
+  func inside() {}
+  func other() {}
+}
+func findUser() -> User { return User() }
+func findUserFor(_ key: Any) -> User? { return User() }
+func makeAdmin() -> Admin { return Admin() }
+
+func shAddr(_ l: Address) { let l = User(); l.save() }
+func shBefore(_ l: Address) { l.before(); let l = User(); l.after() }
+func shLoop(_ l: Address, _ xs: [User]) { l.before(); for l in xs { l.inside() }; l.after() }
+func partial(_ l: Address, _ flag: Bool) { l.before(); if flag { let l = User(); l.inside() }; l.after() }
+func annotatedInIf(_ l: Address, _ flag: Bool) {
+  l.before()
+  if flag { let l: User = findUser(); l.inside() }
+  l.after()
+}
+func guardAfterParam(_ l: Address) { l.before(); guard let l = findUser() else { return }; l.after() }
+func guardInBlock(_ l: Address, _ flag: Bool) {
+  if flag { guard let l = findUser() else { return }; l.inside() }
+  l.after()
+}
+func ifLetShadow(_ l: Address) { if let l = findUser() { l.inside() } else { l.other() }; l.after() }
+func annotatedLoop(_ l: Address, _ xs: [Any]) { for l: User in xs { l.inside() }; l.after() }
+func plainLoop(_ users: [User]) { for u in users { u.save() } }
+func loopOverLocal(_ users: [User]) { let u = Address(); for u in users { u.inside() }; u.after() }
+class Repo: Sequence {
+  func inside() {}
+  func makeIterator() -> IndexingIterator<[User]> { return [User]().makeIterator() }
+}
+func customSequence(_ repo: Repo) { for u in repo { u.inside() } }
+func ifLetCondition(_ l: Address) { if let l = findUserFor(l.before()) { l.inside() } }
+func loopThenIfLet(_ users: [User], _ maybe: Address?) {
+  for u in users { u.inside() }
+  if let u = maybe { u.save() }
+}
+func nestedShadow(_ l: Address) {
+  if let l = findUserFor(0) {
+    l.before()
+    let l = makeAdmin()
+    l.inside()
+  }
+  l.after()
+}
+`;
+
+const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly string[] }> = [
+  { name: 'a local after the parameter owns the name', caller: 'shAddr', targets: ['User.save'] },
+  {
+    name: 'a call before the local keeps the parameter type',
+    caller: 'shBefore',
+    targets: ['Address.before', 'User.after'],
+  },
+  {
+    name: 'a loop variable owns the name for the loop only',
+    caller: 'shLoop',
+    targets: ['Address.after', 'Address.before', 'User.inside'],
+  },
+  {
+    name: 'a local inside an if does not leak past the block',
+    caller: 'partial',
+    targets: ['Address.after', 'Address.before', 'User.inside'],
+  },
+  {
+    name: 'an annotated local inside an if does not leak past the block',
+    caller: 'annotatedInIf',
+    targets: ['Address.after', 'Address.before', 'User.inside'],
+  },
+  {
+    name: 'a guard-let owns the name after the guard',
+    caller: 'guardAfterParam',
+    targets: ['Address.before', 'User.after'],
+  },
+  {
+    name: 'a guard-let in a nested block owns the name to the end of that block',
+    caller: 'guardInBlock',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'an if-let owns the name in its body, not its else branch or after',
+    caller: 'ifLetShadow',
+    targets: ['Address.after', 'Address.other', 'User.inside'],
+  },
+  {
+    name: 'an annotated loop variable owns the name for the loop only',
+    caller: 'annotatedLoop',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'a loop variable without shadowing takes the element type',
+    caller: 'plainLoop',
+    targets: ['User.save'],
+  },
+  {
+    name: 'a loop variable reusing a local name owns it for the loop only',
+    caller: 'loopOverLocal',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    // Iterating a custom Sequence yields its element, never the container:
+    // the loop variable is left untyped rather than typed as `Repo`.
+    name: 'a loop over a non-array iterable is not typed as the container',
+    caller: 'customSequence',
+    targets: [],
+  },
+  {
+    name: 'an if-let condition still reads the parameter it shadows',
+    caller: 'ifLetCondition',
+    targets: ['Address.before', 'User.inside'],
+  },
+  {
+    // `u` has only the loop's fact; it must not type the untyped `if let u`.
+    name: 'a loop variable with no other fact does not type the name after the loop',
+    caller: 'loopThenIfLet',
+    targets: ['User.inside'],
+  },
+  {
+    name: 'a redeclaration inside an if-let body owns the name after it',
+    caller: 'nestedShadow',
+    targets: ['Address.after', 'Admin.inside', 'User.before'],
+  },
+];
+
+describe.skipIf(!swiftAvailable)('Swift parameter shadowing (#4483)', () => {
+  let result: PipelineResult | undefined;
+
+  beforeAll(async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-swift-param-shadow-'));
+    try {
+      writeFixtureRepo(dir, { 'main.swift': SOURCE });
+      result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
+    } finally {
+      cleanupTempDirSync(dir);
+    }
+  }, 120000);
+
+  /** Distinct method targets on the fixture's classes called by one function, sorted. */
+  function methodTargets(caller: string): string[] {
+    if (result === undefined) throw new Error('pipeline did not run');
+    const callerId = `Function:main.swift:${caller}`;
+    expect(result.graph.getNode(callerId)).toBeDefined();
+    return [
+      ...new Set(
+        getRelationships(result, 'CALLS')
+          .filter((edge) => edge.rel.sourceId === callerId)
+          .map((edge) =>
+            /^Function:main\.swift:((?:Address|User|Admin|Repo)\.\w+)#0$/.exec(edge.rel.targetId),
+          )
+          .filter((match): match is RegExpExecArray => match !== null)
+          .map((match) => match[1]!),
+      ),
+    ].sort();
+  }
+
+  for (const row of ROWS) {
+    it(`${row.caller}: ${row.name}`, () => {
+      expect(methodTargets(row.caller)).toEqual(row.targets);
+    });
+  }
+});

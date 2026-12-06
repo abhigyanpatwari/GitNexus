@@ -98,6 +98,7 @@ import type {
   ScopeId,
   ScopeKind,
   SymbolDefinition,
+  TypeBindingTakeover,
   TypeRef,
 } from 'gitnexus-shared';
 import {
@@ -406,6 +407,8 @@ interface ScopeDraft {
   readonly ownedDefs: SymbolDefinition[];
   readonly imports: ImportEdge[];
   readonly typeBindings: Map<string, TypeRef>;
+  /** See `Scope.typeBindingTakeovers` — set at the end of pass 4 when needed. */
+  typeBindingTakeovers?: Map<string, TypeBindingTakeover[]>;
   readonly nameClaims?: readonly import('gitnexus-shared').NameClaim[];
   readonly lookupPolicy?: import('gitnexus-shared').ScopeLookupPolicy;
   readonly lexicalNames?: ReadonlySet<string>;
@@ -467,6 +470,9 @@ function draftToScope(draft: ScopeDraft): Scope {
     ownedDefs: Object.freeze(draft.ownedDefs.slice()),
     imports: Object.freeze(draft.imports.slice()),
     typeBindings: new Map(draft.typeBindings),
+    ...(draft.typeBindingTakeovers !== undefined
+      ? { typeBindingTakeovers: new Map(draft.typeBindingTakeovers) }
+      : {}),
     lexicalNames: draft.lexicalNames,
     nameClaims: draft.nameClaims,
     lookupPolicy: draft.lookupPolicy,
@@ -1224,6 +1230,9 @@ function pass4CollectTypeBindings(
 ): void {
   const draftById = new Map<ScopeId, ScopeDraft>();
   for (const d of drafts) draftById.set(d.id, d);
+  // Every fact written for a name in a scope, in match order, kept only to
+  // split off the declarations that own the name over a span (#4483).
+  const written = new Map<ScopeDraft, Map<string, WrittenTypeBinding[]>>();
 
   for (const match of matches) {
     const anchor = anchorCaptureFor(match, '@type-binding.');
@@ -1331,6 +1340,25 @@ function pass4CollectTypeBindings(
     ) {
       host.typeBindings.set(parsed.boundName, typeRef);
     }
+    let byName = written.get(host);
+    if (byName === undefined) written.set(host, (byName = new Map()));
+    const extent = match['@type-binding.extent']?.range;
+    const entry: WrittenTypeBinding = extent === undefined ? { typeRef } : { typeRef, extent };
+    const list = byName.get(parsed.boundName);
+    if (list === undefined) byName.set(parsed.boundName, [entry]);
+    else list.push(entry);
+  }
+
+  for (const [host, byName] of written) {
+    for (const [name, entries] of byName) {
+      if (entries.length < 2 && entries[0]!.extent === undefined) continue;
+      const split = splitTypeBindingTakeovers(entries);
+      if (split === undefined) continue;
+      // Only block-confined facts: the name has no scope-wide fact at all.
+      if (split.primary === undefined) host.typeBindings.delete(name);
+      else host.typeBindings.set(name, split.primary);
+      (host.typeBindingTakeovers ??= new Map()).set(name, split.takeovers);
+    }
   }
 
   // ── Transitive closure over identifier-chain type bindings ─────────
@@ -1356,7 +1384,149 @@ function pass4CollectTypeBindings(
       const resolved = followChainedRef(ref, draftById, awaited);
       if (resolved !== ref) draft.typeBindings.set(name, resolved);
     }
+    for (const takeovers of draft.typeBindingTakeovers?.values() ?? []) {
+      for (let i = 0; i < takeovers.length; i++) {
+        const takeover = takeovers[i]!;
+        if (takeover.type === undefined) continue;
+        const resolved = followChainedRef(takeover.type, draftById, awaited);
+        if (resolved !== takeover.type) takeovers[i] = { ...takeover, type: resolved };
+      }
+    }
   }
+}
+
+/** One type fact pass 4 wrote for a name, with the block it is confined to. */
+interface WrittenTypeBinding {
+  readonly typeRef: TypeRef;
+  /** `@type-binding.extent`: the block that confines the declaration. */
+  readonly extent?: Range;
+}
+
+/** Sources of a declaration that can take over a name from a position on. */
+const TAKEOVER_SOURCES: ReadonlySet<TypeRef['source']> = new Set([
+  'annotation',
+  'constructor-inferred',
+  'assignment-inferred',
+]);
+
+function startsAfter(a: Range, b: Range): boolean {
+  return a.startLine > b.startLine || (a.startLine === b.startLine && a.startCol > b.startCol);
+}
+
+/** The fact the strength rule keeps among `entries` (ties: the later match). */
+function strongestTypeBinding(entries: readonly WrittenTypeBinding[]): TypeRef {
+  let best = entries[0]!.typeRef;
+  for (const { typeRef } of entries)
+    if (typeBindingStrength(typeRef.source) >= typeBindingStrength(best.source)) best = typeRef;
+  return best;
+}
+
+/**
+ * The one parameter fact among `open`, and the later local declarations that
+ * reuse its name; `undefined` unless there is exactly one parameter fact and
+ * every other fact is a local declaration that starts after it, so receivers,
+ * decorators and return facts are never reordered.
+ */
+function splitParameter(
+  open: readonly WrittenTypeBinding[],
+): { parameter: TypeRef; later: WrittenTypeBinding[] } | undefined {
+  let parameter: TypeRef | undefined;
+  for (const { typeRef } of open) {
+    if (typeRef.source !== 'parameter-annotation') continue;
+    if (parameter !== undefined) return undefined;
+    parameter = typeRef;
+  }
+  const parameterRange = parameter?.bindingRange;
+  if (parameter === undefined || parameterRange === undefined) return undefined;
+  const later = open.filter((entry) => entry.typeRef !== parameter);
+  for (const { typeRef } of later) {
+    const range = typeRef.bindingRange;
+    if (
+      range === undefined ||
+      !TAKEOVER_SOURCES.has(typeRef.source) ||
+      !startsAfter(range, parameterRange)
+    )
+      return undefined;
+  }
+  return { parameter, later };
+}
+
+/**
+ * Split the facts written for one name in one scope into the scope's fact and
+ * the declarations that own the name only over a span of source (#4483).
+ *
+ * A scope keeps one fact per name, picked by `typeBindingStrength`. That rule
+ * settles several matches for ONE declaration (`u: User = find()`), but a
+ * parameter and a later `let l = User()` are two declarations: the local owns
+ * the name after it, the parameter before it. Strength alone typed every
+ * reference with whichever was stronger: the parameter everywhere when the
+ * local is inferred, the local everywhere (even before it) when it is
+ * annotated. Likewise a declaration the provider confines to a block
+ * (`@type-binding.extent`, for a language whose blocks are not scopes) owns
+ * the name only inside that block, whatever its strength.
+ *
+ * So:
+ *   - a parameter stays the scope's fact, and each later local declaration of
+ *     its name owns the name from the end of its declaration to the end of
+ *     its block (or of the scope);
+ *   - a block-confined declaration never becomes the scope's fact; it owns the
+ *     name over its block, and a name with only such facts has no scope fact.
+ *
+ * Returns `undefined`, leaving the strength rule's answer, when neither
+ * applies, or when a confined fact is not a local declaration.
+ */
+function splitTypeBindingTakeovers(
+  entries: readonly WrittenTypeBinding[],
+): { primary: TypeRef | undefined; takeovers: TypeBindingTakeover[] } | undefined {
+  const open = entries.filter((entry) => entry.extent === undefined);
+  const confined = entries.filter((entry) => entry.extent !== undefined);
+  for (const { typeRef } of confined)
+    if (typeRef.bindingRange === undefined || !TAKEOVER_SOURCES.has(typeRef.source))
+      return undefined;
+
+  const parameterSplit = splitParameter(open);
+  if (parameterSplit === undefined && confined.length === 0) return undefined;
+  const primary =
+    parameterSplit?.parameter ?? (open.length > 0 ? strongestTypeBinding(open) : undefined);
+
+  // Several matches can fire for one declaration; they share its anchor, and
+  // the strength rule picks among them as before (ties: the later match).
+  const byDeclaration = new Map<string, WrittenTypeBinding>();
+  for (const entry of [...(parameterSplit?.later ?? []), ...confined]) {
+    const range = entry.typeRef.bindingRange!;
+    const key = `${range.startLine}:${range.startCol}-${range.endLine}:${range.endCol}`;
+    const previous = byDeclaration.get(key);
+    if (
+      previous === undefined ||
+      typeBindingStrength(entry.typeRef.source) >= typeBindingStrength(previous.typeRef.source)
+    )
+      byDeclaration.set(key, entry);
+  }
+
+  const takeovers: TypeBindingTakeover[] = [];
+  for (const { typeRef, extent } of byDeclaration.values()) {
+    const range = typeRef.bindingRange!;
+    // A binding anchored on the very block it governs (a loop variable on the
+    // loop body) owns the whole block; any other owns the name after itself.
+    const from =
+      extent !== undefined && rangesEqual(extent, range)
+        ? { startLine: range.startLine, startCol: range.startCol }
+        : { startLine: range.endLine, startCol: range.endCol };
+    takeovers.push(
+      extent === undefined
+        ? { from, declaration: range, type: typeRef }
+        : {
+            from,
+            until: { startLine: extent.endLine, startCol: extent.endCol },
+            declaration: range,
+            type: typeRef,
+          },
+    );
+  }
+  takeovers.sort(
+    (a, b) => a.from.startLine - b.from.startLine || a.from.startCol - b.from.startCol,
+  );
+  return { primary, takeovers };
 }
 
 /** Max chain depth: practical programs rarely exceed 4-5 re-bindings;
@@ -2081,6 +2251,8 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@type-binding.type',
   '@type-binding.nullable-field',
   '@type-binding.awaited',
+  // The block that confines a declaration (#4483); usually wider than the anchor.
+  '@type-binding.extent',
   '@reference.name',
   '@reference.caller-scope',
   '@reference.lookup-scope',

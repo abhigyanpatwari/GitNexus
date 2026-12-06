@@ -119,6 +119,7 @@ export function cachedNameLookupStart(
       scope.parent === null ||
       scope.bindings.has(name) ||
       scope.typeBindings.has(name) ||
+      scope.typeBindingTakeovers?.has(name) ||
       scope.lexicalNames?.has(name) ||
       scope.ownsReceivers?.has(name) ||
       nameClaimsFor(scope, name).length > 0 ||

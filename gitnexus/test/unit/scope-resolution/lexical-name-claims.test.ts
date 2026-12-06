@@ -920,3 +920,73 @@ describe('lexical name ownership', () => {
     expect(findReceiverTypeBinding(inner.id, 'this', indexes(inner, outer))).toBeUndefined();
   });
 });
+
+describe('parameter takeovers in lexical lookup (#4483)', () => {
+  const at = (line: number) => ({ startLine: line, startCol: 0, endLine: line, endCol: 20 });
+  const parameter: TypeRef = {
+    rawName: 'Address',
+    declaredAtScope: 'fn',
+    source: 'parameter-annotation',
+    bindingRange: at(2),
+  };
+  const user: TypeRef = {
+    rawName: 'User',
+    declaredAtScope: 'fn',
+    source: 'constructor-inferred',
+    bindingRange: at(5),
+  };
+  // `def f(l: Address): ...` then `l = User()` on line 5.
+  const takeover = { from: { startLine: 5, startCol: 20 }, declaration: at(5), type: user };
+  const lookup = (inner: Scope, position?: ReturnType<typeof at>) => {
+    const outer = scope('module', null);
+    return lookupLexicalName(
+      inner.id,
+      'l',
+      { scopes: { getScope: (id) => [inner, outer].find((s) => s.id === id) } },
+      position === undefined ? {} : { position },
+    );
+  };
+  const fn = (extra: Partial<Scope> = {}) =>
+    scope('fn', 'module', {
+      typeBindings: new Map([['l', parameter]]),
+      typeBindingTakeovers: new Map([['l', [takeover]]]),
+      ...extra,
+    });
+
+  it('reads the takeover only at positions inside it, in a scope without claims', () => {
+    const inner = fn();
+    expect(lookup(inner).typeBinding).toBe(parameter);
+    expect(lookup(inner, at(4)).typeBinding).toBe(parameter);
+    expect(lookup(inner, at(6)).typeBinding).toBe(user);
+  });
+
+  it('keeps the takeover when the assignment claim it came from is selected', () => {
+    const local = (line: number): BindingRef => ({
+      def: { nodeId: `fn:l@${line}`, filePath: 'caller.ts', type: 'Variable' },
+      origin: 'local',
+      declarationRange: at(line),
+    });
+    const claim = (line: number) => ({
+      name: 'l',
+      kind: 'binding' as const,
+      range: at(line),
+      availableFrom: { startLine: line, startCol: 20 },
+    });
+    const inner = fn({
+      lookupPolicy: { nameClaimsComplete: true },
+      bindings: new Map([['l', [local(2), local(5)]]]),
+      nameClaims: [claim(2), claim(5)],
+    });
+    expect(lookup(inner, at(4)).typeBinding).toBe(parameter);
+    expect(lookup(inner, at(6)).typeBinding).toBe(user);
+
+    // A later untyped rebinding still drops the takeover's type.
+    const rebound = fn({
+      lookupPolicy: { nameClaimsComplete: true },
+      bindings: new Map([['l', [local(2), local(5), local(8)]]]),
+      nameClaims: [claim(2), claim(5), claim(8)],
+    });
+    expect(lookup(rebound, at(6)).typeBinding).toBe(user);
+    expect(lookup(rebound, at(9)).typeBinding).toBeUndefined();
+  });
+});

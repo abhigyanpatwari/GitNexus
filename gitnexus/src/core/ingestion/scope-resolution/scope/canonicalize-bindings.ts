@@ -5,6 +5,7 @@ import type {
   ParsedFile,
   ParsedImport,
   SymbolDefinition,
+  TypeRef,
 } from 'gitnexus-shared';
 import { indexExportsByName } from 'gitnexus-shared';
 import { decodeReceiverChain, encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
@@ -28,6 +29,11 @@ export function canonicalizeBindings(
     }
     return bindings;
   };
+  const canonicalType = (type: TypeRef): TypeRef => ({
+    ...type,
+    rawName: canonicalName(type.rawName),
+    ...(type.declaredSpelling ? { declaredSpelling: canonicalName(type.declaredSpelling) } : {}),
+  });
   const operand = (value: CallableFlowOperand): CallableFlowOperand => ({
     ...value,
     // Qualified designators retain their written member identity, just like
@@ -96,17 +102,22 @@ export function canonicalizeBindings(
       lexicalNames: scope.lexicalNames && new Set([...scope.lexicalNames].map(canonicalName)),
       nameClaims: scope.nameClaims?.map((claim) => ({ ...claim, name: canonicalName(claim.name) })),
       typeBindings: new Map(
-        [...scope.typeBindings].map(([name, type]) => [
-          canonicalName(name),
-          {
-            ...type,
-            rawName: canonicalName(type.rawName),
-            ...(type.declaredSpelling
-              ? { declaredSpelling: canonicalName(type.declaredSpelling) }
-              : {}),
-          },
-        ]),
+        [...scope.typeBindings].map(([name, type]) => [canonicalName(name), canonicalType(type)]),
       ),
+      ...(scope.typeBindingTakeovers
+        ? {
+            typeBindingTakeovers: new Map(
+              [...scope.typeBindingTakeovers].map(([name, takeovers]) => [
+                canonicalName(name),
+                takeovers.map((takeover) =>
+                  takeover.type === undefined
+                    ? takeover
+                    : { ...takeover, type: canonicalType(takeover.type) },
+                ),
+              ]),
+            ),
+          }
+        : {}),
     })),
     parsedImports: parsed.parsedImports.map(canonicalImport),
     referenceSites: parsed.referenceSites.map((site) => {

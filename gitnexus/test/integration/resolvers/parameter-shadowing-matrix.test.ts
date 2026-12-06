@@ -1,0 +1,535 @@
+/**
+ * Cross-language matrix for #4483: a local or loop variable that reuses a
+ * parameter's name must not keep the parameter's type.
+ *
+ * Every fixture declares two classes with the SAME method names (`before`,
+ * `after`, `save`), so only the receiver's type can pick the target — a
+ * name-only fallback cannot make a row pass. Each row names one caller and the
+ * exact set of CALLS targets it emits.
+ *
+ * Languages split by where they put the shadowing local:
+ *
+ * - Python, PHP, Kotlin and Swift declare it in the parameter's own scope, so
+ *   the scope keeps one fact per name. The parameter now stays that fact and
+ *   the later declaration becomes a `TypeBindingTakeover` owning the name from
+ *   its end on (see `splitTypeBindingTakeovers` in `scope-extractor.ts`). A
+ *   local inside an inner block keeps the name only to the block's end: Kotlin
+ *   and Swift, whose blocks are not scopes, mark it with `@type-binding.extent`.
+ *   Python and PHP variables are function-scoped, so no extent applies there.
+ * - TypeScript, Rust and C++ give the local its own block scope, so they
+ *   resolved correctly before #4483. They are pinned here so the takeover
+ *   split cannot regress them — in particular the owner's `partial` shape,
+ *   where a shadow inside an inner block must not leak past the block.
+ *
+ * A `known-gap` row records what the resolver emits today, with a one-line
+ * reason and a comment naming the target it should reach. It is asserted
+ * exactly, so a fix turns it red and must flip it to `resolves`. Each loop,
+ * `with` or `catch` gap sits beside a control row without shadowing, which
+ * separates a #4483 gap from a binder the language never types.
+ */
+import { describe, it, expect, beforeAll } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpers.js';
+import type { PipelineResult } from './helpers.js';
+import { cleanupTempDirSync } from '../../helpers/test-db.js';
+
+interface Row {
+  readonly name: string;
+  /** Exact node id of the function holding the calls. */
+  readonly callerId: string;
+  /** Every distinct CALLS target id, sorted. */
+  readonly targets: readonly string[];
+  readonly status: 'resolves' | 'known-gap';
+  /** Why a `known-gap` row does not resolve yet. */
+  readonly reason?: string;
+}
+
+interface LanguageCase {
+  readonly language: string;
+  readonly file: string;
+  readonly source: string;
+  readonly rows: readonly Row[];
+}
+
+// ── Python ───────────────────────────────────────────────────────────────────
+const PY_FILE = 'app.py';
+const PY_SOURCE = `class Address:
+    def before(self): pass
+    def after(self): pass
+    def save(self): pass
+
+
+class PUser:
+    def before(self): pass
+    def after(self): pass
+    def save(self): pass
+
+    def __enter__(self) -> "PUser":
+        return self
+
+    def __exit__(self, *args): pass
+
+
+def control(l: Address):
+    l.save()
+
+
+def assign_after(l: Address):
+    l = PUser()
+    l.save()
+
+
+def call_before(l: Address):
+    l.before()
+    l = PUser()
+    l.save()
+
+
+def loop_rebind(l: Address, users: list[PUser]):
+    l.before()
+    for l in users:
+        l.save()
+
+
+def control_loop(users: list[PUser]):
+    for u in users:
+        u.save()
+
+
+def control_with():
+    with PUser() as u:
+        u.save()
+
+
+def with_as(l: Address):
+    l.before()
+    with PUser() as l:
+        l.save()
+`;
+const pyM = (name: string) => `Method:${PY_FILE}:${name}#0`;
+
+// ── PHP ──────────────────────────────────────────────────────────────────────
+const PHP_FILE = 'app.php';
+const PHP_SOURCE = `<?php
+class Address { public function before() {} public function after() {} public function save() {} }
+class HUser { public function before() {} public function after() {} public function save() {} }
+class HErr extends Exception { public function before() {} public function after() {} public function save() {} }
+function control(Address $l) { $l->save(); }
+function assignAfter(Address $l) { $l = new HUser(); $l->save(); }
+function callBefore(Address $l) { $l->before(); $l = new HUser(); $l->save(); }
+/** @param HUser[] $users */
+function loopRebind(Address $l, array $users) { $l->before(); foreach ($users as $l) { $l->save(); } }
+/** @param HUser[] $users */
+function controlLoop(array $users) { foreach ($users as $u) { $u->save(); } }
+function controlCatch() { try { } catch (HErr $u) { $u->save(); } }
+function catchRebind(Address $l) { $l->before(); try { $l->after(); } catch (HErr $l) { $l->save(); } }
+`;
+const phpM = (name: string) => `Method:${PHP_FILE}:${name}#0`;
+
+// ── Kotlin ───────────────────────────────────────────────────────────────────
+const KT_FILE = 'App.kt';
+const KT_SOURCE = `class Address {
+    fun before() {}
+    fun after() {}
+    fun save() {}
+}
+
+class KUser {
+    fun before() {}
+    fun after() {}
+    fun save() {}
+}
+
+fun control(l: Address) {
+    l.save()
+}
+
+fun annotatedLocal(l: Address) {
+    l.before()
+    val l: KUser = KUser()
+    l.save()
+}
+
+fun inferredLocal(l: Address) {
+    l.before()
+    val l = KUser()
+    l.save()
+}
+
+fun partial(l: Address, flag: Boolean) {
+    l.before()
+    if (flag) {
+        val l = KUser()
+        l.save()
+    }
+    l.after()
+}
+`;
+const ktM = (name: string) => `Method:${KT_FILE}:${name}#0`;
+
+// ── Swift ────────────────────────────────────────────────────────────────────
+const SWIFT_FILE = 'App.swift';
+const SWIFT_SOURCE = `class Address { func before() {} func after() {} func save() {} }
+class User { func before() {} func after() {} func save() {} }
+func control(_ l: Address) { l.save() }
+func shAddr(_ l: Address) { let l = User(); l.save() }
+func shBefore(_ l: Address) { l.before(); let l = User(); l.save() }
+func partial(_ l: Address, _ flag: Bool) { l.before(); if flag { let l = User(); l.save() }; l.after() }
+`;
+const swiftM = (name: string) => `Function:${SWIFT_FILE}:${name}#0`;
+
+// ── TypeScript ───────────────────────────────────────────────────────────────
+const TS_FILE = 'src/app.ts';
+const TS_SOURCE = `export class Address { before(): void {} after(): void {} save(): void {} }
+export class User { before(): void {} after(): void {} save(): void {} }
+export function control(l: Address): void { l.save(); }
+export function innerBlock(l: Address): void { { const l = new User(); l.save(); } }
+export function forOf(l: Address, users: User[]): void { l.before(); for (const l of users) { l.save(); } l.after(); }
+export function partial(l: Address, flag: boolean): void { l.before(); if (flag) { const l = new User(); l.save(); } l.after(); }
+`;
+const tsM = (name: string) => `Method:${TS_FILE}:${name}#0`;
+
+// ── Rust ─────────────────────────────────────────────────────────────────────
+const RS_FILE = 'src/lib.rs';
+const RS_SOURCE = `pub struct Address;
+impl Address { pub fn before(&self) {} pub fn after(&self) {} pub fn save(&self) {} }
+pub struct User;
+impl User { pub fn new() -> User { User } pub fn before(&self) {} pub fn after(&self) {} pub fn save(&self) {} }
+pub fn control(l: &Address) { l.save(); }
+pub fn let_after(l: &Address) { let l = User::new(); l.save(); }
+pub fn call_before(l: &Address) { l.before(); let l = User::new(); l.save(); }
+pub fn for_loop(l: &Address, users: Vec<User>) { l.before(); for l in users { l.save(); } l.after(); }
+pub fn partial(l: &Address, flag: bool) { l.before(); if flag { let l = User::new(); l.save(); } l.after(); }
+`;
+const rsM = (name: string) => `Function:${RS_FILE}:${name}#0`;
+
+// ── C++ ──────────────────────────────────────────────────────────────────────
+const CPP_FILE = 'app.cpp';
+const CPP_SOURCE = `class Address { public: void before() {} void after() {} void save() {} };
+class User { public: void before() {} void after() {} void save() {} };
+void control(Address l) { l.save(); }
+void partial(Address l, bool flag) { l.before(); if (flag) { User l; l.save(); } l.after(); }
+`;
+const cppM = (name: string) => `Method:${CPP_FILE}:${name}#0`;
+
+const CASES: readonly LanguageCase[] = [
+  {
+    language: 'python',
+    file: PY_FILE,
+    source: PY_SOURCE,
+    rows: [
+      {
+        name: 'control',
+        callerId: `Function:${PY_FILE}:control`,
+        targets: [pyM('Address.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'assign-after-typed-param',
+        callerId: `Function:${PY_FILE}:assign_after`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'call-before-assign-keeps-param',
+        callerId: `Function:${PY_FILE}:call_before`,
+        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'control-loop',
+        callerId: `Function:${PY_FILE}:control_loop`,
+        targets: [pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'for-loop-rebinding',
+        callerId: `Function:${PY_FILE}:loop_rebind`,
+        targets: [pyM('Address.before'), pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'control-with',
+        callerId: `Function:${PY_FILE}:control_with`,
+        targets: [`Class:${PY_FILE}:PUser`],
+        status: 'known-gap',
+        reason: 'with-as targets are untyped even without shadowing',
+      },
+      {
+        // Wants PUser.save. The parameter's type does not leak; the call is untyped.
+        name: 'with-as-rebinding',
+        callerId: `Function:${PY_FILE}:with_as`,
+        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`],
+        status: 'known-gap',
+        reason: 'with-as targets are untyped even without shadowing (control-with)',
+      },
+    ],
+  },
+  {
+    language: 'php',
+    file: PHP_FILE,
+    source: PHP_SOURCE,
+    rows: [
+      {
+        name: 'control',
+        callerId: `Function:${PHP_FILE}:control`,
+        targets: [phpM('Address.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'assign-after-hinted-param',
+        callerId: `Function:${PHP_FILE}:assignAfter`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'call-before-assign-keeps-param',
+        callerId: `Function:${PHP_FILE}:callBefore`,
+        targets: [phpM('Address.before'), `Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'control-loop',
+        callerId: `Function:${PHP_FILE}:controlLoop`,
+        targets: [phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'foreach-rebinding',
+        callerId: `Function:${PHP_FILE}:loopRebind`,
+        targets: [phpM('Address.before'), phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'control-catch',
+        callerId: `Function:${PHP_FILE}:controlCatch`,
+        targets: [],
+        status: 'known-gap',
+        reason: 'catch bindings are untyped even without shadowing',
+      },
+      {
+        // Wants HErr.save; the parameter's type leaks into the catch block.
+        name: 'catch-rebinding',
+        callerId: `Function:${PHP_FILE}:catchRebind`,
+        targets: [phpM('Address.after'), phpM('Address.before'), phpM('Address.save')],
+        status: 'known-gap',
+        reason: 'catch bindings are untyped, so the parameter still owns the name',
+      },
+    ],
+  },
+  {
+    language: 'kotlin',
+    file: KT_FILE,
+    source: KT_SOURCE,
+    rows: [
+      {
+        name: 'control',
+        callerId: `Function:${KT_FILE}:control`,
+        targets: [ktM('Address.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'annotated-local',
+        callerId: `Function:${KT_FILE}:annotatedLocal`,
+        targets: [ktM('Address.before'), ktM('KUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'inferred-local',
+        callerId: `Function:${KT_FILE}:inferredLocal`,
+        targets: [ktM('Address.before'), ktM('KUser.save')],
+        status: 'resolves',
+      },
+      {
+        // The inner block's local is confined to the block (@type-binding.extent).
+        name: 'partial-inner-block',
+        callerId: `Function:${KT_FILE}:partial`,
+        targets: [ktM('Address.after'), ktM('Address.before'), ktM('KUser.save')],
+        status: 'resolves',
+      },
+    ],
+  },
+  {
+    language: 'swift',
+    file: SWIFT_FILE,
+    source: SWIFT_SOURCE,
+    rows: [
+      {
+        name: 'control',
+        callerId: `Function:${SWIFT_FILE}:control`,
+        targets: [swiftM('Address.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'let-after-param',
+        callerId: `Function:${SWIFT_FILE}:shAddr`,
+        targets: [`Class:${SWIFT_FILE}:User`, swiftM('User.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'call-before-let-keeps-param',
+        callerId: `Function:${SWIFT_FILE}:shBefore`,
+        targets: [swiftM('Address.before'), `Class:${SWIFT_FILE}:User`, swiftM('User.save')],
+        status: 'resolves',
+      },
+      {
+        // The inner block's local is confined to the block (@type-binding.extent).
+        name: 'partial-inner-block',
+        callerId: `Function:${SWIFT_FILE}:partial`,
+        targets: [
+          swiftM('Address.after'),
+          swiftM('Address.before'),
+          `Class:${SWIFT_FILE}:User`,
+          swiftM('User.save'),
+        ],
+        status: 'resolves',
+      },
+    ],
+  },
+  {
+    language: 'typescript',
+    file: TS_FILE,
+    source: TS_SOURCE,
+    rows: [
+      {
+        name: 'control',
+        callerId: `Function:${TS_FILE}:control`,
+        targets: [tsM('Address.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'inner-block-const',
+        callerId: `Function:${TS_FILE}:innerBlock`,
+        targets: [`Class:${TS_FILE}:User`, tsM('User.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'for-of-rebinding',
+        callerId: `Function:${TS_FILE}:forOf`,
+        targets: [tsM('Address.after'), tsM('Address.before'), tsM('User.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'partial-inner-block',
+        callerId: `Function:${TS_FILE}:partial`,
+        targets: [
+          tsM('Address.after'),
+          tsM('Address.before'),
+          `Class:${TS_FILE}:User`,
+          tsM('User.save'),
+        ],
+        status: 'resolves',
+      },
+    ],
+  },
+  {
+    language: 'rust',
+    file: RS_FILE,
+    source: RS_SOURCE,
+    rows: [
+      {
+        name: 'control',
+        callerId: `Function:${RS_FILE}:control`,
+        targets: [rsM('Address.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'let-after-param',
+        callerId: `Function:${RS_FILE}:let_after`,
+        targets: [rsM('User.new'), rsM('User.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'call-before-let-keeps-param',
+        callerId: `Function:${RS_FILE}:call_before`,
+        targets: [rsM('Address.before'), rsM('User.new'), rsM('User.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'for-rebinding',
+        callerId: `Function:${RS_FILE}:for_loop`,
+        targets: [rsM('Address.after'), rsM('Address.before'), rsM('User.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'partial-inner-block',
+        callerId: `Function:${RS_FILE}:partial`,
+        targets: [rsM('Address.after'), rsM('Address.before'), rsM('User.new'), rsM('User.save')],
+        status: 'resolves',
+      },
+    ],
+  },
+  {
+    language: 'cpp',
+    file: CPP_FILE,
+    source: CPP_SOURCE,
+    rows: [
+      {
+        name: 'control',
+        callerId: `Function:${CPP_FILE}:control#1~Address`,
+        targets: [cppM('Address.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'partial-inner-block',
+        callerId: `Function:${CPP_FILE}:partial#2~Address,bool`,
+        targets: [cppM('Address.after'), cppM('Address.before'), cppM('User.save')],
+        status: 'resolves',
+      },
+    ],
+  },
+];
+
+describe('parameter-name shadowing across languages (#4483)', () => {
+  const results = new Map<string, PipelineResult>();
+
+  beforeAll(async () => {
+    for (const testCase of CASES) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), `gn-shadow-${testCase.language}-`));
+      try {
+        writeFixtureRepo(dir, { [testCase.file]: testCase.source });
+        results.set(
+          testCase.language,
+          await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true }),
+        );
+      } finally {
+        cleanupTempDirSync(dir);
+      }
+    }
+  }, 600000);
+
+  /** Distinct CALLS target ids emitted by one exact caller, sorted. */
+  function callTargets(language: string, callerId: string): string[] {
+    const result = results.get(language);
+    if (result === undefined) throw new Error(`no pipeline result for ${language}`);
+    return [
+      ...new Set(
+        getRelationships(result, 'CALLS')
+          .filter((edge) => edge.rel.sourceId === callerId)
+          .map((edge) => edge.rel.targetId),
+      ),
+    ].sort();
+  }
+
+  for (const testCase of CASES) {
+    describe(testCase.language, () => {
+      // A missing caller would turn every row into a vacuous empty comparison.
+      it('every row has a live caller node', () => {
+        const result = results.get(testCase.language)!;
+        const found = Object.fromEntries(
+          testCase.rows.map((row) => [row.name, result.graph.getNode(row.callerId) !== undefined]),
+        );
+        expect(found).toEqual(Object.fromEntries(testCase.rows.map((row) => [row.name, true])));
+      });
+
+      for (const row of testCase.rows) {
+        const label = row.status === 'resolves' ? 'resolves' : `KNOWN GAP (${row.reason})`;
+        it(`${row.name}: ${label}`, () => {
+          expect(callTargets(testCase.language, row.callerId)).toEqual([...row.targets].sort());
+        });
+      }
+    });
+  }
+});

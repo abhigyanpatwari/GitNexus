@@ -51,7 +51,10 @@ export function createNamespaceTargetCache(
       continue;
     }
     fileScopes.set(id, scope);
-    if (scope.nameClaims !== undefined) requiresLexicalLookup = true;
+    // A scope with position-scoped facts (name claims, or a later declaration
+    // that takes over a parameter's type, #4483) answers by position.
+    if (scope.nameClaims !== undefined || scope.typeBindingTakeovers !== undefined)
+      requiresLexicalLookup = true;
     for (const edge of scopes.imports?.statementsAt(id) ?? scope.imports) {
       scopesWithImports.add(id);
       importNames.add(edge.localName);

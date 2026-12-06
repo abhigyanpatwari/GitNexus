@@ -105,7 +105,7 @@
   },
   "swift-if-let-guard-let/App.swift": {
     "captureGroups": 11,
-    "digest": "813609b316982a0d58c99590468d80e6159317187d55cef0f5b1e85ccc442c64"
+    "digest": "52e966ab0ac30dcee5c8db24f131ff90ad49dfaf4c8b635e9e84e4932bd1917f"
   },
   "swift-if-let-guard-let/Models.swift": {
     "captureGroups": 19,
@@ -153,7 +153,7 @@
   },
   "swift-multi-if-let/App.swift": {
     "captureGroups": 17,
-    "digest": "30faed5011af965b20a9e7e3698a3cdbabbdaf148f4818f031891ec7130b3f7f"
+    "digest": "29814969ba1ca752e40951209aa792aabf082bcc828a9666ba1f17db858c5591"
   },
   "swift-multi-if-let/Models.swift": {
     "captureGroups": 24,

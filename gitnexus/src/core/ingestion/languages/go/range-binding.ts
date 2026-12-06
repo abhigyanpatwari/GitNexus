@@ -45,6 +45,12 @@ export function populateGoRangeBindings(
     if (moduleScope === undefined) continue;
 
     const scopeMap = new Map(parsed.scopes.map((s) => [s.id, s]));
+    const scopeByRange = new Map(
+      parsed.scopes.map((s) => [
+        `${s.range.startLine}:${s.range.startCol}-${s.range.endLine}:${s.range.endCol}`,
+        s,
+      ]),
+    );
 
     for (const rangeNode of tree.rootNode.descendantsOfType('for_statement')) {
       const rangeClause = rangeNode.namedChildren.find((c) => c.type === 'range_clause');
@@ -72,9 +78,16 @@ export function populateGoRangeBindings(
       // Resolve range expression type
       let elementType: string | null = null;
       const functionScope = findEnclosingFunctionScope(rangeNode, scopeMap);
+      const loopScope = scopeByRange.get(nodeRangeKey(rangeNode));
 
       if (rangeExpr.type === 'identifier') {
+        // The ranged expression is evaluated outside the loop, so read it from
+        // the scopes enclosing the loop: an outer loop's range variable
+        // (`for _, cell := range row`) lives on that loop's scope (#4483).
         const binding =
+          (loopScope === undefined
+            ? undefined
+            : enclosingTypeBinding(loopScope.parent, rangeExpr.text, scopeMap)) ??
           functionScope?.typeBindings.get(rangeExpr.text) ??
           moduleScope.typeBindings.get(rangeExpr.text);
         if (binding !== null && binding !== undefined) {
@@ -97,8 +110,11 @@ export function populateGoRangeBindings(
       }
 
       if (elementType !== null && valueVar !== null) {
-        // Inject type binding for the range variable onto the enclosing function scope
-        const targetScope = functionScope ?? moduleScope;
+        // Range variables are scoped to the for statement, so host the binding
+        // on its block scope: `for _, l := range xs` then shadows a parameter
+        // `l` only inside the loop instead of overwriting it function-wide
+        // (#4483). The function scope remains the fallback.
+        const targetScope = loopScope ?? functionScope ?? moduleScope;
         const mutable = targetScope.typeBindings as Map<string, TypeRef>;
         mutable.set(valueVar, {
           rawName: elementType,
@@ -108,6 +124,27 @@ export function populateGoRangeBindings(
       }
     }
   }
+}
+
+/** The nearest type fact for `name` from scope `id` outward. */
+function enclosingTypeBinding(
+  id: Scope['parent'],
+  name: string,
+  scopeMap: ReadonlyMap<Scope['id'], Scope>,
+): TypeRef | undefined {
+  for (let scope = id === null ? undefined : scopeMap.get(id); scope !== undefined; ) {
+    const binding = scope.typeBindings.get(name);
+    if (binding !== undefined) return binding;
+    scope = scope.parent === null ? undefined : scopeMap.get(scope.parent);
+  }
+  return undefined;
+}
+
+function nodeRangeKey(node: {
+  readonly startPosition: { readonly row: number; readonly column: number };
+  readonly endPosition: { readonly row: number; readonly column: number };
+}): string {
+  return `${node.startPosition.row + 1}:${node.startPosition.column}-${node.endPosition.row + 1}:${node.endPosition.column}`;
 }
 
 function extractElementType(binding: TypeRef): string | null {

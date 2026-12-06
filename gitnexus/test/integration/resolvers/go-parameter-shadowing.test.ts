@@ -1,0 +1,134 @@
+/**
+ * Go — a local or range variable that reuses a parameter's name types the
+ * receiver only where Go scopes it (#4483).
+ *
+ * Go forbids redeclaring a parameter in the function's top block, but an inner
+ * block may (`if ... { l := GUser{} }`), and so may a for statement
+ * (`for _, l := range xs`), whose range variables are scoped to the loop. The
+ * range binding used to be written onto the enclosing FUNCTION scope, which
+ * overwrote the parameter's type for the whole body: the calls before and after
+ * the loop were then typed by the loop's element and lost.
+ *
+ * Both types carry every method name, so a leak SWAPS a target (`GAddress.After`
+ * becomes `GUser.After`) instead of merely dropping an edge.
+ */
+import { describe, it, expect, beforeAll } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  getRelationships,
+  runPipelineFromRepo,
+  writeFixtureRepo,
+  type PipelineResult,
+} from './helpers.js';
+import { cleanupTempDirSync } from '../../helpers/test-db.js';
+
+const FILE = 'main.go';
+
+const SOURCE = `package main
+
+type GUser struct{}
+
+func (u GUser) Save()   {}
+func (u GUser) Before() {}
+func (u GUser) After()  {}
+
+type GAddress struct{}
+
+func (a GAddress) Save()   {}
+func (a GAddress) Before() {}
+func (a GAddress) After()  {}
+
+func loopLeak(l GAddress, xs []GUser) {
+	l.Before()
+	for _, l := range xs {
+		l.Save()
+	}
+	l.After()
+}
+
+func innerBlock(l GAddress) {
+	l.Before()
+	if true {
+		l := GUser{}
+		l.Save()
+	}
+	l.After()
+}
+
+type Cell struct{}
+
+func (c Cell) Paint() {}
+
+func nestedRange(rows [][]Cell) {
+	for _, row := range rows {
+		for _, cell := range row {
+			cell.Paint()
+		}
+	}
+}
+
+func plainRange(a GAddress, xs []GUser) {
+	for _, u := range xs {
+		u.Save()
+	}
+	a.Save()
+}
+`;
+
+const method = (name: string) => `Method:${FILE}:${name}#0`;
+
+describe('Go parameter shadowing by block and range variables (#4483)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-go-param-shadow-'));
+    try {
+      writeFixtureRepo(dir, {
+        'go.mod': 'module example.com/shadow\n\ngo 1.21\n',
+        [FILE]: SOURCE,
+      });
+      result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
+    } finally {
+      cleanupTempDirSync(dir);
+    }
+  }, 120000);
+
+  /** Distinct METHOD call targets of one exact caller, sorted. Constructor-style
+   *  edges to the struct itself (`GUser{}`) are not what this file measures. */
+  function methodTargets(caller: string): string[] {
+    const callerId = `Function:${FILE}:${caller}`;
+    expect(result.graph.getNode(callerId)).toBeDefined();
+    return [
+      ...new Set(
+        getRelationships(result, 'CALLS')
+          .filter((edge) => edge.rel.sourceId === callerId)
+          .map((edge) => edge.rel.targetId)
+          .filter((id) => id.startsWith('Method:')),
+      ),
+    ].sort();
+  }
+
+  it('a range variable shadows the parameter only inside the loop', () => {
+    expect(methodTargets('loopLeak')).toEqual(
+      [method('GAddress.After'), method('GAddress.Before'), method('GUser.Save')].sort(),
+    );
+  });
+
+  it('a short variable declaration shadows the parameter only inside its block', () => {
+    expect(methodTargets('innerBlock')).toEqual(
+      [method('GAddress.After'), method('GAddress.Before'), method('GUser.Save')].sort(),
+    );
+  });
+
+  it('a nested range reads the enclosing loop variable', () => {
+    expect(methodTargets('nestedRange')).toEqual([method('Cell.Paint')]);
+  });
+
+  it('a range variable with a fresh name still types its element calls', () => {
+    expect(methodTargets('plainRange')).toEqual(
+      [method('GAddress.Save'), method('GUser.Save')].sort(),
+    );
+  });
+});
