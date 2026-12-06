@@ -23,6 +23,7 @@
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { nestedParameterBindings } from './nested-bindings.js';
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 
 const NAMED_FUNCTION_NODE_TYPES = new Set([
@@ -138,7 +139,7 @@ function synthesizeParameterBindings(fnNode: SyntaxNode): CaptureMatch[] {
   if (bodyNode === null) return [];
   const params = swiftMethodConfig.extractParameters?.(fnNode) ?? [];
   if (params.length === 0) return [];
-  const out: CaptureMatch[] = [];
+  const out = nestedParameterBindings(bodyNode, params);
   // Names rebound in the body keep the unwrapped element binding (`@type-binding.shadowed`).
   const { shadowed, displaced } = collectBodyLocalNames(bodyNode);
   for (const p of params) {

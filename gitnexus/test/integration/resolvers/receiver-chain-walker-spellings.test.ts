@@ -967,6 +967,115 @@ func ifLetTypedGenericIndex(_ l: Array<User>?, _ o: [Address]?) {
     ],
   },
   {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() -> String { "Item" } }
+struct Guest { func marker() -> String { "Guest" } }
+extension Array { func marker() -> String { "Array" } }
+
+func outer(_ xs: [Item]) -> [String] {
+    func loop() -> String {
+        for xs in xs { return xs.marker() }
+        return ""
+    }
+    func pattern() -> String {
+        if case let xs? = xs.first { return xs.marker() }
+        return ""
+    }
+    func closure() -> String {
+        let read = { xs.map { xs in xs.marker() }.joined() }
+        return read()
+    }
+    func container() -> String { xs.marker() }
+    return [loop(), pattern(), closure(), container()]
+}
+func named(_ xs: Array<Item>, _ other: Array<Guest>) -> String {
+    func nested() -> String {
+        let read = { [xs = other] in xs[0].marker() }
+        return read()
+    }
+    return nested()
+}
+print(outer([Item()]).joined(separator: ","), named([Item()], [Guest()]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'loop',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'pattern',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'closure',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      { language: 'swift', source: 'container', member: 'marker', targets: [], drops: [] },
+      {
+        language: 'swift',
+        source: 'nested',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:23'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() -> String { "Item" } }
+struct Guest { func marker() -> String { "Guest" } }
+
+func outer(_ xs: [Item]) -> String {
+    func replace(_ xs: [Guest]) -> String {
+        func element() -> String {
+            for xs in xs { return xs.marker() }
+            return ""
+        }
+        return element()
+    }
+    return replace([Guest()])
+}
+func capture(_ xs: Array<Item>, _ gs: [Guest]) -> String {
+    func replacement() -> String {
+        let xs = gs
+        func picked() -> String { xs[0].marker() }
+        return picked()
+    }
+    return replacement()
+}
+print(outer([Item()]), capture([], [Guest()]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'element',
+        member: 'marker',
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'picked',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:17'],
+      },
+    ],
+  },
+  {
     language: SupportedLanguages.Ruby,
     files: {
       'models.rb': RUBY_MODELS,
