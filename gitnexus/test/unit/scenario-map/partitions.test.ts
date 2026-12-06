@@ -6,7 +6,15 @@
  * copied into a prepared package.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -184,7 +192,9 @@ describe('copyBuildOutput', () => {
   });
 
   it('gives inventory guards a private index without sharing Git configuration or writes', () => {
-    const base = mkdtempSync(path.join(os.tmpdir(), 'scenario-map-git-inventory-'));
+    // realpath: on macOS os.tmpdir() is a /var symlink to /private/var, and the
+    // prepared index path is compared after Git canonicalizes it.
+    const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'scenario-map-git-inventory-')));
     temps.push(base);
     const checkout = path.join(base, 'checkout');
     const prepared = path.join(base, 'prepared');
