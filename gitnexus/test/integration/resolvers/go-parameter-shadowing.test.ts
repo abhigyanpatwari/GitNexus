@@ -463,6 +463,26 @@ func topBlockReuseInterface(l Afterer) {
 	l, fresh := GAddress{}, 0
 	_, _ = l, fresh
 }
+
+func topBlockReuseUntyped(l GUser) {
+	l, fresh := ext.Load(), 0
+	l.After()
+	_ = fresh
+}
+
+func topBlockReuseTwice(l GUser) {
+	l.Before()
+	l, a := ext.Load(), 0
+	l, b := ext.Load(), 1
+	l.After()
+	_, _ = a, b
+}
+
+func (u GUser) topBlockReuseReceiver() {
+	u, fresh := ext.Load(), 0
+	u.Save()
+	_ = fresh
+}
 `;
 
 const method = (name: string) => `Method:${FILE}:${name}#0`;
@@ -485,8 +505,7 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
 
   /** Distinct METHOD call targets of one exact caller, sorted. Constructor-style
    *  edges to the struct itself (`GUser{}`) are not what this file measures. */
-  function methodTargets(caller: string): string[] {
-    const callerId = `Function:${FILE}:${caller}`;
+  function methodTargets(caller: string, callerId = `Function:${FILE}:${caller}`): string[] {
     expect(result.graph.getNode(callerId)).toBeDefined();
     return [
       ...new Set(
@@ -708,7 +727,7 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     expect(methodTargets('closureDecl')).toEqual([method('GUser.Save')]);
   });
 
-  it('a top-block redeclaration of a parameter takes over only from its end', () => {
+  it('a top-block redeclaration reuses the parameter and keeps its declared type', () => {
     expect(methodTargets('topBlockReuse')).toEqual(
       [method('GUser.After'), method('GUser.Before')].sort(),
     );
@@ -716,5 +735,14 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     expect(methodTargets('topBlockReuseInterface')).toEqual(
       [method('Afterer.After'), method('GAddress.After'), method('GUser.After')].sort(),
     );
+    // A value the index cannot type, or a second redeclaration, leaves `l`
+    // the parameter, and so does a redeclared receiver.
+    expect(methodTargets('topBlockReuseUntyped')).toEqual([method('GUser.After')]);
+    expect(methodTargets('topBlockReuseTwice')).toEqual(
+      [method('GUser.After'), method('GUser.Before')].sort(),
+    );
+    expect(methodTargets('topBlockReuseReceiver', method('GUser.topBlockReuseReceiver'))).toEqual([
+      method('GUser.Save'),
+    ]);
   });
 });

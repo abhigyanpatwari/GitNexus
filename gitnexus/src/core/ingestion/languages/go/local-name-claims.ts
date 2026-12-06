@@ -22,6 +22,8 @@ const GO_LOCAL_SCOPE_TYPES = new Set([
   'communication_case',
 ]);
 
+const GO_DECLARED_FUNCTION_TYPES = new Set(['function_declaration', 'method_declaration']);
+
 function rangeOf(node: SyntaxNode): Range {
   return {
     startLine: node.startPosition.row + 1,
@@ -54,6 +56,28 @@ function rangeVariablesOfBody(body: SyntaxNode): ReadonlySet<string> | undefined
 }
 
 /**
+ * Names the receiver and parameters of a function or method declaration
+ * declare, when `body` is its body. Their type facts sit on the function's
+ * scope. A func literal's parameters and named results have no type fact, so
+ * they are not listed.
+ */
+function parameterNamesOfBody(body: SyntaxNode): ReadonlySet<string> | undefined {
+  const fn = body.parent;
+  if (body.type !== 'block' || fn === null || !GO_DECLARED_FUNCTION_TYPES.has(fn.type)) {
+    return undefined;
+  }
+  if (fn.childForFieldName('body')?.id !== body.id) return undefined;
+  const names = new Set<string>();
+  for (const field of ['receiver', 'parameters']) {
+    for (const declaration of fn.childForFieldName(field)?.namedChildren ?? []) {
+      if (declaration.type !== 'parameter_declaration') continue;
+      for (const name of declaration.childrenForFieldName('name')) names.add(name.text);
+    }
+  }
+  return names;
+}
+
+/**
  * Name claims for the variables and constants a Go function declares in its
  * blocks (#4483).
  *
@@ -76,7 +100,13 @@ function rangeVariablesOfBody(body: SyntaxNode): ReadonlySet<string> | undefined
  * is visible through every branch or case, but not in its own initializer.
  *
  * Only the first declaration of a name in a block claims it: a later short
- * declaration that lists it again reuses the variable. Package-level
+ * declaration that lists it again reuses the variable. Likewise a short
+ * declaration in a function's body that lists the function's receiver or one
+ * of its parameters reuses that variable (Go spec, Short variable
+ * declarations), so `x, y := f(), 1` declares only `y`. Its claim sends every
+ * lookup of the name in the body to the function's scope
+ * (`redirect: 'enclosing-function'`), where the name keeps its declared type
+ * before and after the declaration. Package-level
  * declarations are visible throughout the package and get no claim. A range
  * variable that the loop body redeclares keeps the body's own handling
  * (`yieldToBodyDeclaration` in `range-binding.ts`): it owns the name in the
@@ -87,6 +117,7 @@ export function collectGoLocalNameClaims(
 ): ReadonlyMap<number, readonly NameClaim[]> {
   const byScope = new Map<number, NameClaim[]>();
   const rangeVariables = new Map<number, ReadonlySet<string> | undefined>();
+  const parameters = new Map<number, ReadonlySet<string> | undefined>();
 
   const add = (
     scope: SyntaxNode | null,
@@ -96,22 +127,39 @@ export function collectGoLocalNameClaims(
   ): void => {
     if (scope === null) return;
     let claims = byScope.get(scope.id);
-    if (!rangeVariables.has(scope.id)) rangeVariables.set(scope.id, rangeVariablesOfBody(scope));
+    if (!rangeVariables.has(scope.id)) {
+      rangeVariables.set(scope.id, rangeVariablesOfBody(scope));
+      parameters.set(scope.id, parameterNamesOfBody(scope));
+    }
     const loopVariables = rangeVariables.get(scope.id);
+    const parameterNames = parameters.get(scope.id);
     for (const nameNode of names) {
       const name = nameNode.text;
       if (nameNode.type !== 'identifier' || name === '_') continue;
       if (loopVariables?.has(name) === true) continue;
       if (claims?.some((claim) => claim.name === name) === true) continue;
       if (claims === undefined) byScope.set(scope.id, (claims = []));
-      claims.push({
-        name,
-        range: rangeOf(declaration),
-        kind: 'binding',
-        purpose: 'value',
-        availableFrom: { startLine: spec.endPosition.row + 1, startCol: spec.endPosition.column },
-        inactive: 'outer',
-      });
+      claims.push(
+        parameterNames?.has(name) === true
+          ? {
+              name,
+              range: rangeOf(scope),
+              kind: 'blocked',
+              purpose: 'value',
+              redirect: 'enclosing-function',
+            }
+          : {
+              name,
+              range: rangeOf(declaration),
+              kind: 'binding',
+              purpose: 'value',
+              availableFrom: {
+                startLine: spec.endPosition.row + 1,
+                startCol: spec.endPosition.column,
+              },
+              inactive: 'outer',
+            },
+      );
     }
   };
 
