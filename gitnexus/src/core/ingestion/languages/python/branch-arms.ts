@@ -744,6 +744,10 @@ function contextlibBindings(tree: Parser.Tree): ContextlibBindings {
       (scope !== null && scope.type !== 'function_definition' && scope.type !== 'class_definition')
     )
       continue;
+    // A bare annotation (`suppress: object`) binds nothing outside a function.
+    const bare =
+      identifier.parent?.type === 'assignment' && !identifier.parent.childForFieldName('right');
+    if (bare && scope?.type !== 'function_definition') continue;
     bindings.push({
       name: identifier.text,
       binds: 'other',

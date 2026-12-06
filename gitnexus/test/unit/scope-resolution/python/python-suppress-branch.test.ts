@@ -30,6 +30,9 @@ describe('Python `contextlib.suppress` branches (#4483)', () => {
     ['from contextlib import *', 'suppress(ValueError)'],
     ['import contextlib', 'contextlib.suppress(ValueError)'],
     ['import contextlib as cl', 'cl.suppress(ValueError) as s'],
+    // A bare annotation at module level binds nothing.
+    ['from contextlib import suppress\nsuppress: object', 'suppress(ValueError)'],
+    ['import contextlib\ncontextlib: object', 'contextlib.suppress(ValueError)'],
   ])('`%s` + `with %s` may stop the body partway', (prelude, header) => {
     expect(untypedAfterWith(prelude, header)).toBe(true);
   });
@@ -88,6 +91,25 @@ def f(l: A, suppress):
 `;
     expect(
       emitPythonScopeCaptures(source, 'parameter.py').some(
+        (match) => match['@type-binding.untyped'] !== undefined,
+      ),
+    ).toBe(false);
+  });
+
+  it('reads a bare annotation in the function, which makes the name local', () => {
+    const source = `from contextlib import suppress
+
+class A:
+    def m(self): pass
+
+def f(l: A):
+    suppress: object
+    with suppress(ValueError):
+        l = A()
+    l.m()
+`;
+    expect(
+      emitPythonScopeCaptures(source, 'annotated.py').some(
         (match) => match['@type-binding.untyped'] !== undefined,
       ),
     ).toBe(false);
