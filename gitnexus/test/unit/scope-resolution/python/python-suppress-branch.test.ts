@@ -58,4 +58,45 @@ def f(l: A):
       ),
     ).toBe(true);
   });
+
+  it.each([
+    ['an import inside another function', 'def g():\n    from contextlib import suppress\n'],
+    ['an import in a class body', 'class C:\n    from contextlib import suppress\n'],
+  ])('does not read %s', (_label, prelude) => {
+    const source = `${prelude}
+from other import suppress
+
+class A:
+    def m(self): pass
+
+def f(l: A):
+    with suppress(ValueError):
+        l = A()
+    l.m()
+`;
+    expect(
+      emitPythonScopeCaptures(source, 'scoped.py').some(
+        (match) => match['@type-binding.untyped'] !== undefined,
+      ),
+    ).toBe(false);
+  });
+
+  it('reads an import in an enclosing function', () => {
+    const source = `class A:
+    def m(self): pass
+
+def outer():
+    from contextlib import suppress
+
+    def f(l: A):
+        with suppress(ValueError):
+            l = A()
+        l.m()
+`;
+    expect(
+      emitPythonScopeCaptures(source, 'enclosing.py').some(
+        (match) => match['@type-binding.untyped'] !== undefined,
+      ),
+    ).toBe(true);
+  });
 });
