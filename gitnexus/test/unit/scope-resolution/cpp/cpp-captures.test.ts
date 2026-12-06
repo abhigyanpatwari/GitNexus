@@ -6,6 +6,11 @@
  */
 
 import { describe, it, expect, beforeEach } from 'vitest';
+import Parser from 'tree-sitter';
+import { SupportedLanguages } from 'gitnexus-shared';
+import { getLanguageGrammar } from '../../../../src/core/tree-sitter/parser-loader.js';
+import { createMethodExtractor } from '../../../../src/core/ingestion/method-extractors/generic.js';
+import { cppMethodConfig } from '../../../../src/core/ingestion/method-extractors/configs/c-cpp.js';
 import { emitCppScopeCaptures } from '../../../../src/core/ingestion/languages/cpp/captures.js';
 import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
@@ -944,5 +949,31 @@ describe('C++ argument value categories and multi-level qualifiers (#4418)', () 
     expect(forwarding('abbreviated')).toEqual([true]);
     expect(forwarding('put')).toEqual([true]);
     expect(forwarding('other')).toEqual([false, true]);
+  });
+});
+
+describe('C++ method parameter classes from the method extractor (#4418)', () => {
+  it('marks forwarding references and records pointer levels on class member parameters', () => {
+    const parser = new Parser();
+    parser.setLanguage(getLanguageGrammar(SupportedLanguages.CPlusPlus)!);
+    const tree = parser.parse(`
+      template <class T> struct Box {
+        void put(T&&);
+        void plain(int&&, int* const** pp, int** qq = nullptr, auto&&... rest);
+      };
+    `);
+    const owner = tree.rootNode.descendantsOfType('struct_specifier')[0]!;
+    const { methods } = createMethodExtractor(cppMethodConfig).extract(owner, {
+      language: SupportedLanguages.CPlusPlus,
+      filePath: 'box.cpp',
+    })!;
+    const classesOf = (name: string) =>
+      methods.find((m) => m.name === name)!.parameters.map((p) => p.typeClass);
+    expect(classesOf('put')[0]).toMatchObject({ base: 'T', forwardingReference: true });
+    const plain = classesOf('plain');
+    expect(plain[0]).toMatchObject({ base: 'int', indirection: 'rvalue-ref' });
+    expect(plain[0]).not.toHaveProperty('forwardingReference');
+    expect(plain[1]).toMatchObject({ pointerDepth: 3, cvLevels: ['none', 'const', 'none'] });
+    expect(plain[2]).toMatchObject({ pointerDepth: 2, cvLevels: ['none', 'none'] });
   });
 });
