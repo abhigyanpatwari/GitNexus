@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { escapeCypherString } from '../../src/core/lbug/cypher-escape.js';
+import { escapeCypherString } from 'gitnexus-shared';
 import {
   ExtensionManager,
   getExtensionInstallChildProcessArgs,
