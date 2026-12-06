@@ -1226,7 +1226,18 @@ function synthesizeKotlinLocalAssignmentBindings(
       const inferred = inferKotlinPropertyType(prop, localTypes, returnTypes, classMembers);
       if (inferred === null) {
         const qualified = kotlinPackageQualifiedCallBinding(prop);
-        if (qualified !== null) out.push(qualified);
+        if (qualified !== null) {
+          // Confined like any other local in a nested block (#4483).
+          const extent = kotlinLocalBlockExtent(prop, scopeNodes);
+          out.push(
+            extent === null
+              ? qualified
+              : {
+                  ...qualified,
+                  '@type-binding.extent': nodeToCapture('@type-binding.extent', extent),
+                },
+          );
+        }
         continue;
       }
       localTypes.set(inferred.name.text, inferred.rawType);

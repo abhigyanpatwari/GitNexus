@@ -644,6 +644,22 @@ export function propagateImportedReturnTypes(
         };
   const scopesByFile = new Map(parsedFiles.map((file) => [file.filePath, file.scopes]));
   const follower = createChainFollower(indexes, resolveCallee, awaited);
+  // A declaration that owns a name over a span (#4483) is followed like the
+  // scope's own facts: `let l = makeUser()` owns `l` after it.
+  const followTakeovers = (scope: Scope): void => {
+    for (const takeovers of scope.typeBindingTakeovers?.values() ?? []) {
+      const mutable = takeovers as TypeBindingTakeover[];
+      for (let i = 0; i < mutable.length; i++) {
+        const takeover = mutable[i]!;
+        if (takeover.type === undefined) continue;
+        const resolved = follower.follow(takeover.type, scope.id);
+        if (resolved !== takeover.type) {
+          mutable[i] = { ...takeover, type: resolved };
+          follower.clear();
+        }
+      }
+    }
+  };
 
   // Walk SCCs in reverse-topological order (`indexes.sccs` is leaves-
   // first per `tarjanSccs`). For each file we mirror import bindings
@@ -725,6 +741,7 @@ export function propagateImportedReturnTypes(
           follower.clear();
         }
       }
+      followTakeovers(importerModule);
     }
   }
 
@@ -742,20 +759,7 @@ export function propagateImportedReturnTypes(
           follower.clear();
         }
       }
-      // A later declaration that took over a parameter's name (#4483) is
-      // followed the same way: `let l = makeUser()` owns `l` after it.
-      for (const takeovers of scope.typeBindingTakeovers?.values() ?? []) {
-        const mutable = takeovers as TypeBindingTakeover[];
-        for (let i = 0; i < mutable.length; i++) {
-          const takeover = mutable[i]!;
-          if (takeover.type === undefined) continue;
-          const resolved = follower.follow(takeover.type, scope.id);
-          if (resolved !== takeover.type) {
-            mutable[i] = { ...takeover, type: resolved };
-            follower.clear();
-          }
-        }
-      }
+      followTakeovers(scope);
     }
   }
 }

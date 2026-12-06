@@ -89,6 +89,20 @@ export function createNamespaceTargetCache(
       if (claim.availableSpans !== undefined) boundaries.push(...claim.availableSpans);
     }
     for (const name of scope.lexicalNames ?? []) if (importNames.has(name)) relevant = true;
+    // A type fact that owns a name over a span (#4483) changes what a lookup
+    // sees on either side of the span's ends.
+    for (const [name, takeovers] of scope.typeBindingTakeovers ?? []) {
+      if (!importNames.has(name)) continue;
+      relevant = true;
+      for (const takeover of takeovers) {
+        boundaries.push(takeover.from);
+        if (takeover.until !== undefined)
+          boundaries.push({
+            startLine: takeover.until.startLine,
+            startCol: takeover.until.startCol + 1,
+          });
+      }
+    }
     relevant = collectBindings(scope.bindings) || relevant;
     relevant = collectBindings(scopes.bindings?.get(id)) || relevant;
     relevant = collectBindings(scopes.bindingAugmentations?.get(id)) || relevant;

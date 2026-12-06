@@ -4,7 +4,9 @@ import type {
   CallableFlowSite,
   ParsedFile,
   ParsedImport,
+  Scope,
   SymbolDefinition,
+  TypeBindingTakeover,
   TypeRef,
 } from 'gitnexus-shared';
 import { indexExportsByName } from 'gitnexus-shared';
@@ -75,6 +77,27 @@ export function canonicalizeBindings(
         };
     }
   };
+  // Two spellings of one name (`l`, `` `l` ``) can each carry takeovers: keep
+  // both lists, still ordered by `from` (#4483).
+  const canonicalTakeovers = (
+    takeoversByName: NonNullable<Scope['typeBindingTakeovers']>,
+  ): Map<string, TypeBindingTakeover[]> => {
+    const out = new Map<string, TypeBindingTakeover[]>();
+    for (const [name, takeovers] of takeoversByName) {
+      const key = canonicalName(name);
+      const list = out.get(key) ?? [];
+      for (const takeover of takeovers)
+        list.push(
+          takeover.type === undefined
+            ? takeover
+            : { ...takeover, type: canonicalType(takeover.type) },
+        );
+      out.set(key, list);
+    }
+    for (const list of out.values())
+      list.sort((a, b) => a.from.startLine - b.from.startLine || a.from.startCol - b.from.startCol);
+    return out;
+  };
   const receiverChain = (value: string): string | undefined => {
     const decoded = decodeReceiverChain(value);
     if (!decoded) return value;
@@ -105,18 +128,7 @@ export function canonicalizeBindings(
         [...scope.typeBindings].map(([name, type]) => [canonicalName(name), canonicalType(type)]),
       ),
       ...(scope.typeBindingTakeovers
-        ? {
-            typeBindingTakeovers: new Map(
-              [...scope.typeBindingTakeovers].map(([name, takeovers]) => [
-                canonicalName(name),
-                takeovers.map((takeover) =>
-                  takeover.type === undefined
-                    ? takeover
-                    : { ...takeover, type: canonicalType(takeover.type) },
-                ),
-              ]),
-            ),
-          }
+        ? { typeBindingTakeovers: canonicalTakeovers(scope.typeBindingTakeovers) }
         : {}),
     })),
     parsedImports: parsed.parsedImports.map(canonicalImport),

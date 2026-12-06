@@ -53,6 +53,7 @@ class Admin {
 }
 func findUser() -> User { return User() }
 func findUserFor(_ key: Any) -> User? { return User() }
+func findNested(_ key: Any) -> User?? { return User() }
 func makeAdmin() -> Admin { return Admin() }
 
 func shAddr(_ l: Address) { let l = User(); l.save() }
@@ -83,8 +84,8 @@ func loopThenIfLet(_ users: [User], _ maybe: Address?) {
   for u in users { u.inside() }
   if let u = maybe { u.save() }
 }
-func clauseChain(_ a: Address) { if let a = findUserFor(1), let u = a { u.inside() } }
-func guardChain(_ a: Address) { guard let a = findUserFor(1), let u = a else { return }; u.after() }
+func clauseChain(_ a: Address) { if let a = findNested(1), let u = a { u.inside() } }
+func guardChain(_ a: Address) { guard let a = findNested(1), let u = a else { return }; u.after() }
 func optionalArray(_ users: [User]?) { if let list = users { list.save() } }
 func loopOverOwnName(_ l: Address) { for l: User in l.items() { l.inside() } }
 func nestedShadow(_ l: Address) {
