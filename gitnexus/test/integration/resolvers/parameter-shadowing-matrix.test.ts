@@ -610,6 +610,33 @@ def untyped_loop_owner(gx: Address, xs):
     for gx in xs:
         gx.save()
     gx.after()
+
+
+import contextlib as cl
+from contextlib import suppress as quiet
+
+
+class Manager:
+    def suppress(self) -> PUser:
+        return PUser()
+
+
+def with_method_suppress(l: Address, manager: Manager):
+    with manager.suppress():
+        l = PUser()
+    l.save()
+
+
+def with_module_alias_suppress(l: Address):
+    with cl.suppress(ValueError):
+        l = PUser()
+    l.save()
+
+
+def with_aliased_suppress(l: Address):
+    with quiet(ValueError):
+        l = PUser()
+    l.save()
 `;
 const pyM = (name: string) => `Method:${PY_FILE}:${name}#0`;
 
@@ -1359,6 +1386,25 @@ const CASES: readonly LanguageCase[] = [
         name: 'untyped-loop-owns-name-over-module-global',
         callerId: `Function:${PY_FILE}:untyped_loop_owner`,
         targets: [],
+        status: 'resolves',
+      },
+      {
+        // A method named `suppress` is an ordinary context manager.
+        name: 'method-named-suppress-keeps-rebinding-after-with',
+        callerId: `Function:${PY_FILE}:with_method_suppress`,
+        targets: [pyM('Manager.suppress'), `Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'contextlib-alias-suppress-body-rebinding-untyped-after-with',
+        callerId: `Function:${PY_FILE}:with_module_alias_suppress`,
+        targets: [`Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'aliased-suppress-body-rebinding-untyped-after-with',
+        callerId: `Function:${PY_FILE}:with_aliased_suppress`,
+        targets: [`Class:${PY_FILE}:PUser`],
         status: 'resolves',
       },
     ],

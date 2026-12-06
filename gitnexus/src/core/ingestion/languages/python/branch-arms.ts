@@ -14,9 +14,9 @@
  * untyped after the body; a `break` skips the loop's `else`, so its
  * rebinding continues untyped after the loop. A `try` body may stop before
  * its rebinding, so its handlers and `finally` read the name untyped; so may
- * a `with suppress(...)` body, so the name continues untyped after it. An arm
- * that ends with `return`, `raise` or `break` never reaches its join; the
- * rebinding continues only where the jump lands. One that ends with
+ * a `with contextlib.suppress(...)` body, so the name continues untyped after
+ * it. An arm that ends with `return`, `raise` or `break` never reaches its
+ * join; the rebinding continues only where the jump lands. One that ends with
  * `continue` reaches the joins inside its loop untyped, through the loop's
  * later iterations.
  */
@@ -24,6 +24,7 @@ import type Parser from 'tree-sitter';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { computePythonArityMetadata } from './arity-metadata.js';
 import { pythonValueBindingsInScope } from './builtin-descriptors.js';
+import { splitImportStatement } from './import-decomposer.js';
 
 /** One branch around a rebinding: the arm holding it, and the node whose end joins the branch. */
 export interface BranchArm {
@@ -624,7 +625,10 @@ function breaksOutOf(body: SyntaxNode): boolean {
 /**
  * `with suppress(...)` (`contextlib.suppress`): an exception it swallows
  * leaves the body partway and runs the code after the statement. Any context
- * manager may swallow one; only this one exists to.
+ * manager may swallow one; only this one exists to. The callee must name it
+ * through an import of `contextlib` in the file (`suppress`, `quiet` from
+ * `suppress as quiet`, `contextlib.suppress`, `cl.suppress`): another
+ * object's `suppress` method is an ordinary context manager.
  */
 function suppressesExceptions(node: SyntaxNode): boolean {
   const clause = node.namedChildren.find((child) => child.type === 'with_clause');
@@ -633,9 +637,48 @@ function suppressesExceptions(node: SyntaxNode): boolean {
     if (value?.type === 'as_pattern') value = value.firstNamedChild;
     if (value?.type !== 'call') return false;
     const callee = value.childForFieldName('function');
-    const name = callee?.type === 'attribute' ? callee.childForFieldName('attribute') : callee;
-    return name?.type === 'identifier' && name.text === 'suppress';
+    if (callee?.type === 'identifier') return contextlibNames(node.tree).suppress.has(callee.text);
+    if (callee?.type !== 'attribute' || callee.childForFieldName('attribute')?.text !== 'suppress')
+      return false;
+    const owner = callee.childForFieldName('object');
+    return owner?.type === 'identifier' && contextlibNames(node.tree).modules.has(owner.text);
   });
+}
+
+/** The names a file binds to the `contextlib` module and to its `suppress`. */
+interface ContextlibNames {
+  readonly modules: ReadonlySet<string>;
+  readonly suppress: ReadonlySet<string>;
+}
+
+const contextlibMemo = new WeakMap<Parser.Tree, ContextlibNames>();
+
+/** Read from every import in the file, once per tree. */
+function contextlibNames(tree: Parser.Tree): ContextlibNames {
+  const memo = contextlibMemo.get(tree);
+  if (memo !== undefined) return memo;
+  const modules = new Set<string>();
+  const suppress = new Set<string>();
+  for (const statement of tree.rootNode.descendantsOfType([
+    'import_statement',
+    'import_from_statement',
+  ])) {
+    for (const imported of splitImportStatement(statement)) {
+      const kind = imported['@import.kind']?.text;
+      const source = imported['@import.source']?.text;
+      const name = imported['@import.name']?.text;
+      const alias = imported['@import.alias']?.text;
+      // `import contextlib` (or `import contextlib.x`) binds `contextlib`.
+      if (kind === 'plain' && name === 'contextlib') modules.add(name);
+      if (source !== 'contextlib') continue;
+      if (kind === 'aliased' && alias !== undefined) modules.add(alias);
+      if (kind === 'wildcard' || (kind === 'from' && name === 'suppress')) suppress.add('suppress');
+      if (kind === 'from-alias' && name === 'suppress' && alias !== undefined) suppress.add(alias);
+    }
+  }
+  const names: ContextlibNames = { modules, suppress };
+  contextlibMemo.set(tree, names);
+  return names;
 }
 
 /** `except* E:`; older grammars name the clause, newer ones keep the `*` token. */
