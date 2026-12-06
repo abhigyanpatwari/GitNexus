@@ -84,6 +84,8 @@ Skip with `git commit --no-verify` (use sparingly).
 
 When adding a new test that uses native LadybugDB (`@ladybugdb/core`), add it once to `LBUG_DB_TESTS` in `gitnexus/vitest.config.ts`: the `lbug-db` project includes that list and the `default` project excludes it.
 
+Every run gets a temporary `GITNEXUS_HOME` and `GITNEXUS_EMBEDDING_RUNTIME_DIR` from `test/helpers/isolated-gitnexus-home.ts`, so tests never write to the developer's `~/.gitnexus`. A test that checks the `~/.gitnexus` fallback deletes the variable itself.
+
 ## Test categories
 
 - **Unit** — Pure logic, parsers, graph/query helpers; fast; no network.
