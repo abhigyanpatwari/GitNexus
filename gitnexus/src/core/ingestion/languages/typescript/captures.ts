@@ -81,6 +81,7 @@ import {
   type PropertyLoopContext,
 } from './property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
 import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import {
   deriveDefaultExportHocName,
@@ -90,6 +91,40 @@ import {
 } from '../../ts-js-hoc-utils.js';
 
 type NamespaceAliases = Map<string, { values: Set<string>; types: Set<string> }>;
+
+const TS_JS_NESTED_SCOPE_TYPES = new Set([
+  'function_declaration',
+  'function_expression',
+  'arrow_function',
+  'method_definition',
+  'class_declaration',
+  'class',
+  'generator_function',
+  'generator_function_declaration',
+]);
+
+export function classifyTsJsUntypedMethodReturn(
+  fnNode: SyntaxNode,
+  methodName: string | undefined,
+): 'self' | 'super' | undefined {
+  if (fnNode.type !== 'method_definition') return undefined;
+  if (fnNode.childForFieldName('return_type') !== null) return undefined;
+  const body = fnNode.childForFieldName('body');
+  return classifyUntypedMethodReturn(body, {
+    nestedScopeTypes: TS_JS_NESTED_SCOPE_TYPES,
+    returnNodeType: 'return_statement',
+    unwrapReturnExpr: (ret) => ret.namedChild(0),
+    isSelfExpr: (expr) => expr.type === 'this',
+    isSuperCallExpr: (expr) => {
+      if (methodName === undefined || expr.type !== 'call_expression') return false;
+      const fn = expr.childForFieldName('function');
+      if (fn === null || fn.type !== 'member_expression') return false;
+      const obj = fn.childForFieldName('object');
+      const prop = fn.childForFieldName('property');
+      return obj?.type === 'super' && prop?.text === methodName;
+    },
+  });
+}
 
 function collectNamespaceAliases(
   statement: SyntaxNode,
@@ -1047,6 +1082,22 @@ export function emitTsScopeCaptures(
             fnNode,
             JSON.stringify(arity.declaredParameterTypes),
           );
+        }
+        if (
+          grouped['@declaration.method'] !== undefined &&
+          !grouped['@declaration.overload-signature']
+        ) {
+          const untypedKind = classifyTsJsUntypedMethodReturn(
+            fnNode,
+            grouped['@declaration.name']?.text,
+          );
+          if (untypedKind !== undefined) {
+            grouped['@declaration.untyped-return-kind'] = syntheticCapture(
+              '@declaration.untyped-return-kind',
+              fnNode,
+              untypedKind,
+            );
+          }
         }
       }
     }

@@ -22,6 +22,7 @@ import {
   walkNamedTree,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
 import { splitImportStatement } from './import-decomposer.js';
 import { expandPythonScopeMatches, getPythonParser, pythonScopeQueryMatches } from './query.js';
 import {
@@ -88,6 +89,53 @@ const PYTHON_CALLABLE_CAPTURE_OPTIONS = {
       : undefined;
   },
 } as const;
+
+const PYTHON_NESTED_SCOPE_TYPES = new Set(['function_definition', 'lambda', 'class_definition']);
+
+function pythonFirstParamName(fnNode: SyntaxNode): string | null {
+  const params = fnNode.childForFieldName('parameters');
+  if (params === null) return null;
+  for (let i = 0; i < params.namedChildCount; i++) {
+    const p = params.namedChild(i);
+    if (p === null) continue;
+    if (p.type === 'identifier') return p.text;
+    if (
+      p.type === 'default_parameter' ||
+      p.type === 'typed_parameter' ||
+      p.type === 'typed_default_parameter'
+    ) {
+      const name = p.childForFieldName('name') ?? p.namedChild(0);
+      return name?.type === 'identifier' ? name.text : null;
+    }
+    return null;
+  }
+  return null;
+}
+
+function classifyPythonUntypedMethodReturn(
+  fnNode: SyntaxNode,
+  methodName: string | undefined,
+): 'self' | 'super' | undefined {
+  if (fnNode.childForFieldName('return_type') !== null) return undefined;
+  if (pythonFirstParamName(fnNode) !== 'self') return undefined;
+  const body = fnNode.childForFieldName('body');
+  return classifyUntypedMethodReturn(body, {
+    nestedScopeTypes: PYTHON_NESTED_SCOPE_TYPES,
+    returnNodeType: 'return_statement',
+    unwrapReturnExpr: (ret) => ret.namedChild(0),
+    isSelfExpr: (expr) => expr.type === 'identifier' && expr.text === 'self',
+    isSuperCallExpr: (expr) => {
+      if (methodName === undefined || expr.type !== 'call') return false;
+      const fn = expr.childForFieldName('function');
+      if (fn === null || fn.type !== 'attribute') return false;
+      const attr = fn.childForFieldName('attribute');
+      const obj = fn.childForFieldName('object');
+      if (attr?.text !== methodName || obj === null || obj.type !== 'call') return false;
+      const superFn = obj.childForFieldName('function');
+      return superFn?.type === 'identifier' && superFn.text === 'super';
+    },
+  });
+}
 
 export function emitPythonScopeCaptures(
   sourceText: string,
@@ -291,6 +339,17 @@ export function emitPythonScopeCaptures(
           delete grouped['@declaration.function'];
           grouped['@declaration.method'] = { ...anchorCap, name: '@declaration.method' };
           recordPythonSubtypeMethodShape(filePath, fnNode, subtypeLineMapper);
+          const untypedKind = classifyPythonUntypedMethodReturn(
+            fnNode,
+            grouped['@declaration.name']?.text,
+          );
+          if (untypedKind !== undefined) {
+            grouped['@declaration.untyped-return-kind'] = syntheticCapture(
+              '@declaration.untyped-return-kind',
+              fnNode,
+              untypedKind,
+            );
+          }
         }
         const arity = computePythonArityMetadata(fnNode);
         if (arity.parameterCount !== undefined) {

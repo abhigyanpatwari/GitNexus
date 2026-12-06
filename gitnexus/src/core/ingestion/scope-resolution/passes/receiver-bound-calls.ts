@@ -2344,15 +2344,19 @@ function emitReceiverBoundCallsInPass(
                   },
                 )
               : (qualifiedElement ?? undefined);
-        const resolved =
-          producer === undefined
-            ? resolveCompoundReceiverTyped(receiverName, site.inScope, scopes, index, {
-                ...fileCompoundOpts,
-                receiverChain: site.receiverChain,
-              })
-            : returnedClass === undefined
-              ? undefined
-              : { def: returnedClass, declaredSpelling: producedSpelling };
+        const canUseCompoundFallback =
+          producer === undefined ||
+          (returnedClass === undefined &&
+            selected != null &&
+            (selected.untypedReturnKind === 'self' || selected.untypedReturnKind === 'super'));
+        const resolved = canUseCompoundFallback
+          ? resolveCompoundReceiverTyped(receiverName, site.inScope, scopes, index, {
+              ...fileCompoundOpts,
+              receiverChain: site.receiverChain,
+            })
+          : returnedClass === undefined
+            ? undefined
+            : { def: returnedClass, declaredSpelling: producedSpelling };
         if (producer !== undefined && resolved === undefined) {
           // Defer without claiming the shared start-position key: the inner
           // free call may still need that key during this pass. Finalization

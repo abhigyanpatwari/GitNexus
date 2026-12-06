@@ -275,6 +275,28 @@ describe('foldReceiverChain', () => {
       expect(folded?.qualifiedName).toEqual(expected);
     },
   );
+  it('stops at untyped override returning Other, preserves return this', () => {
+    const src = `class Other { run() {} }
+class Q {
+  step(): Q { return this; }
+  run() {}
+}
+class SubOther extends Q {
+  step() { return new Other(); }
+  run() {}
+}
+class SubSelf extends Q {
+  step() { return this; }
+  run() {}
+}
+declare const so: SubOther;
+declare const ss: SubSelf;
+`;
+    const f = buildScopeModel(typescriptScopeResolver, src, 'override.ts');
+    const c: FoldContext = { fixture: f, inScope: f.moduleScope };
+    expect(foldIn(c, '2|so|cstep')).toBeUndefined();
+    expect(foldIn(c, '2|ss|cstep')?.qualifiedName).toBe('SubSelf');
+  });
 });
 
 /**

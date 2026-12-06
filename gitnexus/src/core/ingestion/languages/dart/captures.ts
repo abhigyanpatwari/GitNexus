@@ -60,6 +60,7 @@ import { decodeReceiverChain, encodeReceiverChain } from '../../utils/receiver-c
 import { dartUsesWildcardVariables, setDartDefaultLanguageVersion } from './language-version.js';
 import { dartMethodConfig } from '../../method-extractors/configs/dart.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
 
 /**
  * `LanguageProvider.scopeOwnsReceivers` for Dart — the read side of
@@ -229,6 +230,46 @@ function dartLexicalFunctionOwner(input: SyntaxNode, links: DartTreeLinks): Synt
   return links.get(input.id)?.functionOwner;
 }
 
+const DART_NESTED_SCOPE_TYPES = new Set([
+  'function_expression',
+  'function_signature',
+  'class_definition',
+]);
+
+function isDartSuperMethodCall(node: SyntaxNode, methodName: string | undefined): boolean {
+  if (methodName === undefined || node.namedChildCount < 3) return false;
+  const first = node.namedChild(0);
+  if (first?.type !== 'super') return false;
+  const second = node.namedChild(1);
+  if (second === null) return false;
+  const prop = second.namedChild(0) ?? second;
+  if (prop.text !== methodName) return false;
+  const third = node.namedChild(2);
+  return third !== null && third.type === 'selector';
+}
+
+function classifyDartUntypedMethodReturn(
+  declNode: SyntaxNode,
+  bodyNode: SyntaxNode | null,
+  methodName: string | undefined,
+): 'self' | 'super' | undefined {
+  if (bodyNode === null) return undefined;
+  const declared = dartMethodConfig.extractReturnType?.(declNode);
+  if (declared !== undefined && declared !== '') return undefined;
+
+  const firstChild = bodyNode.namedChild(0);
+  if (firstChild === null) return undefined;
+  const isBlock = firstChild.type === 'block';
+  return classifyUntypedMethodReturn(isBlock ? firstChild : bodyNode, {
+    nestedScopeTypes: DART_NESTED_SCOPE_TYPES,
+    returnNodeType: 'return_statement',
+    isExpressionBody: !isBlock,
+    unwrapReturnExpr: (ret) => ret,
+    isSelfExpr: (node) => node.namedChildCount === 1 && node.namedChild(0)?.type === 'this',
+    isSuperCallExpr: (node) => isDartSuperMethodCall(node, methodName),
+  });
+}
+
 export function emitDartScopeCaptures(
   sourceText: string,
   filePath: string,
@@ -346,6 +387,20 @@ export function emitDartScopeCaptures(
         declTag === '@dart.accessor' || declTag === '@dart.callable-body';
 
       attachArityMetadata(grouped, declNode);
+      if (declTag === '@declaration.method' || declTag === '@declaration.constructor') {
+        const untypedKind = classifyDartUntypedMethodReturn(
+          declNode,
+          bodyNode,
+          grouped['@declaration.name']?.text,
+        );
+        if (untypedKind !== undefined) {
+          grouped['@declaration.untyped-return-kind'] = syntheticCapture(
+            '@declaration.untyped-return-kind',
+            declNode,
+            untypedKind,
+          );
+        }
+      }
       // A callable's result type is distinct from a same-spelled value. Keep
       // `_()`'s annotation on its definition without lending it to `_.m()`.
       if (grouped['@declaration.name']?.text === '_') {

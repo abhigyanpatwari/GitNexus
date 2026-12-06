@@ -43,6 +43,7 @@ import {
   syntheticCapture,
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
 import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 import { computePhpArityMetadata } from './arity-metadata.js';
 import { synthesizePhpReceiverBinding } from './receiver-binding.js';
@@ -87,6 +88,38 @@ const PHP_CALLABLE_CAPTURE_OPTIONS = {
 } as const;
 
 /** Declaration anchors that carry function-like arity metadata. */
+const PHP_NESTED_SCOPE_TYPES = new Set([
+  'function_definition',
+  'method_declaration',
+  'anonymous_function_creation_expression',
+  'arrow_function',
+  'class_declaration',
+  'anonymous_class',
+]);
+
+function classifyPhpUntypedMethodReturn(
+  fnNode: SyntaxNode,
+  methodName: string | undefined,
+): 'self' | 'super' | undefined {
+  if (fnNode.type !== 'method_declaration') return undefined;
+  if (fnNode.childForFieldName('return_type') !== null) return undefined;
+  const body = fnNode.childForFieldName('body');
+  return classifyUntypedMethodReturn(body, {
+    nestedScopeTypes: PHP_NESTED_SCOPE_TYPES,
+    returnNodeType: 'return_statement',
+    unwrapReturnExpr: (ret) => ret.namedChild(0),
+    isSelfExpr: (expr) => expr.type === 'variable_name' && expr.text === '$this',
+    isSuperCallExpr: (expr) => {
+      if (methodName === undefined || expr.type !== 'scoped_call_expression') return false;
+      const scope = expr.childForFieldName('scope');
+      const name = expr.childForFieldName('name');
+      return (
+        scope?.type === 'relative_scope' && scope.text === 'parent' && name?.text === methodName
+      );
+    },
+  });
+}
+
 const FUNCTION_DECL_TAGS = ['@declaration.method', '@declaration.function'] as const;
 
 /** tree-sitter-php node types that the method extractor accepts. */
@@ -367,6 +400,19 @@ export function emitPhpScopeCaptures(
             fnNode,
             JSON.stringify(arity.parameterTypes),
           );
+        }
+        if (declTag === '@declaration.method') {
+          const untypedKind = classifyPhpUntypedMethodReturn(
+            fnNode,
+            grouped['@declaration.name']?.text,
+          );
+          if (untypedKind !== undefined) {
+            grouped['@declaration.untyped-return-kind'] = syntheticCapture(
+              '@declaration.untyped-return-kind',
+              fnNode,
+              untypedKind,
+            );
+          }
         }
       }
     }

@@ -18,6 +18,45 @@ import { splitQualifiedName } from '../../utils/qualified-name.js';
 import { encodeMarker } from '../../utils/heritage-marker.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
+
+const RUBY_NESTED_SCOPE_TYPES = new Set([
+  'method',
+  'singleton_method',
+  'lambda',
+  'block',
+  'do_block',
+  'class',
+  'module',
+  'singleton_class',
+]);
+
+function classifyRubyUntypedMethodReturn(fnNode: SyntaxNode): 'self' | 'super' | undefined {
+  if (fnNode.type !== 'method') return undefined;
+  const body = fnNode.childForFieldName('body');
+  return classifyUntypedMethodReturn(body, {
+    nestedScopeTypes: RUBY_NESTED_SCOPE_TYPES,
+    returnNodeType: 'return',
+    allowImplicitLastExpr: true,
+    unwrapReturnExpr: (ret) => {
+      const argList = ret.namedChild(0);
+      if (argList === null) return null;
+      if (argList.type === 'argument_list') {
+        return argList.namedChildCount === 1 ? argList.namedChild(0) : null;
+      }
+      return argList;
+    },
+    isSelfExpr: (expr) => expr.type === 'self',
+    isSuperCallExpr: (expr) => {
+      if (expr.type === 'super') return true;
+      if (expr.type === 'call') {
+        const method = expr.childForFieldName('method');
+        return method?.type === 'super';
+      }
+      return false;
+    },
+  });
+}
 
 const FUNCTION_NODE_TYPES = ['method', 'singleton_method'] as const;
 const HERITAGE_CALL_NAMES: ReadonlySet<string> = new Set(['include', 'extend', 'prepend']);
@@ -1207,6 +1246,14 @@ export function emitRubyScopeCaptures(
           );
           if (nameCap !== undefined) {
             grouped['@declaration.name'] = nameCap;
+          }
+          const untypedKind = classifyRubyUntypedMethodReturn(fnNode);
+          if (untypedKind !== undefined) {
+            grouped['@declaration.untyped-return-kind'] = syntheticCapture(
+              '@declaration.untyped-return-kind',
+              fnNode,
+              untypedKind,
+            );
           }
         }
 
