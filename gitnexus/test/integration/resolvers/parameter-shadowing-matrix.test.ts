@@ -566,6 +566,10 @@ def loop_back_edge_returns(l: Address, xs: list[int], c: bool):
 const pyM = (name: string) => `Method:${PY_FILE}:${name}#0`;
 
 // ── PHP ──────────────────────────────────────────────────────────────────────
+// A rebinding in an arm that may not run (an `if` arm, a `catch`, a loop body,
+// a `try` body a handler can interrupt) keeps its type to the end of the arm
+// and continues untyped after the join; an arm that returns or throws never
+// reaches the join (see `confineBranchRebinding` in `php/captures.ts`).
 const PHP_FILE = 'app.php';
 const PHP_SOURCE = `<?php
 class Address { public function before() {} public function after() {} public function save() {} }
@@ -607,6 +611,29 @@ function loopRefAfter(Address $l, array $users) { foreach ($users as &$l) { $l->
 function loopPairAfter(Address $l, array $users) { foreach ($users as $k => $l) { $l->before(); } $l->save(); }
 function untypedLoopAfter(Address $l, array $xs) { foreach ($xs as $l) { $l->before(); } $l->save(); }
 function loopAssignAfter(Address $l, array $xs) { foreach ($xs as $x) { $l = new HUser(); $l->save(); } $l->after(); }
+function risky() {}
+function tryRebindCatch(Address $l) { try { risky(); $l = new HUser(); $l->before(); } catch (HErr $e) { return $l->save(); } }
+function tryRebindFinally(Address $l) { try { risky(); $l = new HUser(); } finally { $l->save(); } }
+function tryRebindCatchReturns(Address $l) { try { risky(); $l = new HUser(); } catch (HErr $e) { return; } $l->save(); }
+function tryRebindCatchFalls(Address $l) { try { risky(); $l = new HUser(); } catch (HErr $e) { risky(); } $l->save(); }
+function whileBreak(Address $l, bool $c) { while ($c) { $l = new HUser(); $l->before(); break; } if (!$c) { $l->save(); } }
+function forRebind(Address $l, int $n) { for ($i = 0; $i < $n; $i++) { $l = new HUser(); $l->before(); } $l->save(); }
+function doRebind(Address $l, bool $c) { do { $l = new HUser(); } while ($c); $l->save(); }
+function doSkip(Address $l, bool $c) { do { if ($c) { continue; } $l = new HUser(); } while (false); $l->save(); }
+function armReturns(Address $l, bool $c) { if ($c) { $l = new HUser(); return $l->before(); } return $l->save(); }
+function armThrows(Address $l, bool $c) { if ($c) { $l = new HUser(); throw new HErr(); } $l->save(); }
+function joinElseReturns(Address $l, bool $c) { if ($c) { $l = new HUser(); } else { return; } $l->save(); }
+/** @param HUser[] $users */
+function loopReturns(Address $l, array $users) { foreach ($users as $l) { return $l->before(); } $l->save(); }
+function armReturnsFinally(Address $l, bool $c) { try { if ($c) { $l = new HUser(); return; } } finally { $l->save(); } }
+function armThrowsCaught(Address $l, bool $c) { try { if ($c) { $l = new HUser(); throw new HErr(); } } catch (HErr $e) { $l->save(); } }
+function closureWrite(Address $l, bool $c) { if ($c) { $l = new HUser(); $f = function () { $l = new HErr(); }; } else { $l = new HUser(); } $l->save(); }
+function arrowWrite(Address $l, bool $c) { if ($c) { $l = new HUser(); $f = fn() => $l = new HErr(); } else { $l = new HUser(); } $l->save(); }
+function catchReturnsFinally(Address $l) { try { $l->before(); } catch (HErr $e) { $l = new HUser(); return; } finally { $l->save(); } $l->after(); }
+function altSyntaxReturns(Address $l, bool $c) { if ($c): $l = new HUser(); return; endif; $l->save(); }
+function armEndsEveryPath(Address $l, bool $c, bool $d) { if ($c) { $l = new HUser(); if ($d) { return; } else { throw new HErr(); } } $l->save(); }
+function armBreaksLoop(Address $l, array $xs) { foreach ($xs as $x) { if ($x) { $l = new HUser(); break; } } $l->save(); }
+function tryOverwritten(Address $l) { try { $l = new HErr(); risky(); $l = new HUser(); } catch (HErr $e) { return; } $l->save(); }
 class UserTeam {
   /** @var HUser[] */
   public array $members = [];
@@ -1421,6 +1448,147 @@ const CASES: readonly LanguageCase[] = [
         name: 'foreach-body-assign-then-after-untyped',
         callerId: `Function:${PHP_FILE}:loopAssignAfter`,
         targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        // The try body can throw before its rebinding: untyped in the catch.
+        name: 'try-body-rebind-then-catch-untyped',
+        callerId: `Function:${PHP_FILE}:tryRebindCatch`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.before'), `Function:${PHP_FILE}:risky`],
+        status: 'resolves',
+      },
+      {
+        name: 'try-body-rebind-then-finally-untyped',
+        callerId: `Function:${PHP_FILE}:tryRebindFinally`,
+        targets: [`Class:${PHP_FILE}:HUser`, `Function:${PHP_FILE}:risky`],
+        status: 'resolves',
+      },
+      {
+        // Every catch returns: only a completed try body reaches the code after it.
+        name: 'try-body-rebind-catch-returns-keeps-type',
+        callerId: `Function:${PHP_FILE}:tryRebindCatchReturns`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save'), `Function:${PHP_FILE}:risky`],
+        status: 'resolves',
+      },
+      {
+        name: 'try-body-rebind-catch-falls-through-untyped',
+        callerId: `Function:${PHP_FILE}:tryRebindCatchFalls`,
+        targets: [`Class:${PHP_FILE}:HUser`, `Function:${PHP_FILE}:risky`],
+        status: 'resolves',
+      },
+      {
+        // The loop can run zero times: untyped after it, even when the body breaks.
+        name: 'while-break-then-after-untyped',
+        callerId: `Function:${PHP_FILE}:whileBreak`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.before')],
+        status: 'resolves',
+      },
+      {
+        name: 'for-body-rebind-then-after-untyped',
+        callerId: `Function:${PHP_FILE}:forRebind`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.before')],
+        status: 'resolves',
+      },
+      {
+        // A `do` body runs at least once.
+        name: 'do-body-rebind-keeps-type',
+        callerId: `Function:${PHP_FILE}:doRebind`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'do-continue-before-rebind-untyped',
+        callerId: `Function:${PHP_FILE}:doSkip`,
+        targets: [`Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // An arm that returns never reaches the join: only the parameter does.
+        name: 'returning-arm-keeps-param-after-join',
+        callerId: `Function:${PHP_FILE}:armReturns`,
+        targets: [phpM('Address.save'), `Class:${PHP_FILE}:HUser`, phpM('HUser.before')],
+        status: 'resolves',
+      },
+      {
+        name: 'throwing-arm-keeps-param-after-join',
+        callerId: `Function:${PHP_FILE}:armThrows`,
+        targets: [phpM('Address.save'), `Class:${PHP_FILE}:HErr`, `Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'exhaustive-join-returning-else-keeps-type',
+        callerId: `Function:${PHP_FILE}:joinElseReturns`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'foreach-body-returns-keeps-param-after-loop',
+        callerId: `Function:${PHP_FILE}:loopReturns`,
+        targets: [phpM('Address.save'), phpM('HUser.before')],
+        status: 'resolves',
+      },
+      {
+        // A returning arm still runs the enclosing `finally`.
+        name: 'returning-arm-then-finally-untyped',
+        callerId: `Function:${PHP_FILE}:armReturnsFinally`,
+        targets: [`Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'throwing-arm-then-catch-untyped',
+        callerId: `Function:${PHP_FILE}:armThrowsCaught`,
+        targets: [`Class:${PHP_FILE}:HErr`, `Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // A write inside an uncalled closure is not the arm's last write.
+        name: 'closure-write-does-not-end-arm',
+        callerId: `Function:${PHP_FILE}:closureWrite`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'arrow-function-write-does-not-end-arm',
+        callerId: `Function:${PHP_FILE}:arrowWrite`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        // A returning handler still runs `finally`; only the code after the try is spared.
+        name: 'returning-catch-then-finally-untyped-after-keeps-param',
+        callerId: `Function:${PHP_FILE}:catchReturnsFinally`,
+        targets: [phpM('Address.after'), phpM('Address.before'), `Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'returning-colon-block-arm-keeps-param',
+        callerId: `Function:${PHP_FILE}:altSyntaxReturns`,
+        targets: [phpM('Address.save'), `Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'arm-ending-on-every-path-keeps-param',
+        callerId: `Function:${PHP_FILE}:armEndsEveryPath`,
+        targets: [phpM('Address.save'), `Class:${PHP_FILE}:HErr`, `Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // `break` leaves the loop with the rebinding: untyped after it.
+        name: 'breaking-arm-then-after-loop-untyped',
+        callerId: `Function:${PHP_FILE}:armBreaksLoop`,
+        targets: [`Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // The try body's last write is what a completed body leaves.
+        name: 'try-body-last-write-keeps-type-after-try',
+        callerId: `Function:${PHP_FILE}:tryOverwritten`,
+        targets: [
+          `Class:${PHP_FILE}:HErr`,
+          `Class:${PHP_FILE}:HUser`,
+          phpM('HUser.save'),
+          `Function:${PHP_FILE}:risky`,
+        ],
         status: 'resolves',
       },
       {
