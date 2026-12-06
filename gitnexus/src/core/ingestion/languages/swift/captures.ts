@@ -1538,7 +1538,7 @@ function loopElement(forNode: SyntaxNode): string | undefined {
 /** What iterating a value of written type `written` yields, a tuple included (`iterationElement`). */
 function collectionElement(written: string | undefined): string | undefined {
   if (written === undefined) return undefined;
-  const element = arrayElement(written.trim());
+  const element = sequenceElement(written.trim());
   if (element === undefined) return undefined;
   let depth = 0;
   for (let i = 0; i < element.length; i++) {
@@ -1676,7 +1676,7 @@ const SWIFT_GENERIC_ARRAY = /^(?:Swift\.)?Array<(.+)>$/;
  */
 function iterationElement(written: string | undefined): string | undefined {
   if (written === undefined) return undefined;
-  const element = arrayElement(written.trim());
+  const element = sequenceElement(written.trim());
   // A colon outside brackets makes the collection a dictionary (`[K: V]`); one
   // inside them belongs to a dictionary element (`[[K: V]]` yields `[K: V]`).
   if (element === undefined || hasTopLevelColon(element)) return undefined;
@@ -1699,6 +1699,18 @@ function hasTopLevelColon(text: string): boolean {
     previous = char;
   }
   return false;
+}
+
+/**
+ * The element of an array, or of a `Set`, `ContiguousArray` or `ArraySlice`
+ * (optionally `Swift.`-qualified): what iterating the collection yields.
+ */
+function sequenceElement(text: string): string | undefined {
+  const array = arrayElement(text);
+  if (array !== undefined) return array;
+  const container = /^(?:Swift\.)?(\w+)<(.+)>$/.exec(text);
+  if (container === null || !SWIFT_STRIPPED_CONTAINERS.has(container[1]!)) return undefined;
+  return balanced(container[2]!) ? container[2]!.trim() : undefined;
 }
 
 /** The element of an array written as sugar (`[User]`) or as `Array<User>`. */

@@ -186,6 +186,7 @@ func nestedArrayRow(_ grid: [[User]]) { for row in grid { row.save() } }
 func nestedArrayShadow(_ row: Address, _ grid: [[User]]) { for row in grid { row.inside() }; row.after() }
 func nestedArrayInner(_ grid: [[User]]) { for row in grid { for u in row { u.save() } } }
 func nestedDictShadow(_ row: Address, _ grid: [[String: User]]) { for row in grid { row.inside() }; row.after() }
+func setLoopShadow(_ u: Address, _ users: Set<User>) { for u in users { u.save() }; u.after() }
 func capParamShadow(_ admins: [Admin]) { let g = { [xs = admins] (admins: Repo) in for u in xs { u.inside() }; _ = admins }; g(Repo()) }
 func capInnerShadow(_ admins: [Admin]) {
   let g = { [xs = admins] in let h = { (admins: Repo) in for u in xs { u.inside() }; _ = admins }; h(Repo()) }
@@ -708,6 +709,12 @@ const ROWS: readonly Row[] = [
     name: 'a loop variable over a nested dictionary array hides the parameter it shadows',
     caller: 'nestedDictShadow',
     targets: ['Address.after'],
+  },
+  {
+    // A `Set<User>` yields `User`, like an array.
+    name: 'a loop variable over a Set parameter takes its element type',
+    caller: 'setLoopShadow',
+    targets: ['Address.after', 'User.save'],
   },
   {
     name: 'a redeclaration inside an if-let body owns the name after it',
