@@ -92,6 +92,8 @@ func captureRebind(_ xs: [User], _ admins: [Admin]) { let g = { [xs = admins] in
 func closureOuter(_ xs: [User]) { let g = { for u in xs { u.save() } }; g() }
 func ifChainLocal() { if let user = findUserFor(0), let alias = user { alias.inside() } }
 func guardChainLocal() { guard let user = findUserFor(0), let alias = user else { return }; alias.after() }
+func sameNameOptional(_ user: User?) { if let user = user { user.inside() } }
+func sameNameLoop(_ users: [User]) { for users in users { users.save() } }
 func optionalArray(_ users: [User]?) { if let list = users { list.save() } }
 func loopOverOwnName(_ l: Address) { for l: User in l.items() { l.inside() } }
 func nestedShadow(_ l: Address) {
@@ -196,6 +198,18 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
     name: 'a guard-let alias of an earlier local clause takes its type',
     caller: 'guardChainLocal',
     targets: ['User.after'],
+  },
+  {
+    // The parameter's own fact is already the unwrapped `User`.
+    name: 'a same-name if-let reads the optional parameter it unwraps',
+    caller: 'sameNameOptional',
+    targets: ['User.inside'],
+  },
+  {
+    // The parameter's own fact is already the element type `User`.
+    name: 'a same-name loop variable reads the array parameter it iterates',
+    caller: 'sameNameLoop',
+    targets: ['User.save'],
   },
   {
     name: 'a guard-let does not own the name in its else branch',

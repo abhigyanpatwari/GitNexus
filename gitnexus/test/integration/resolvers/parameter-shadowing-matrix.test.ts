@@ -109,6 +109,21 @@ def with_as(l: Address):
     l.before()
     with PUser() as l:
         l.save()
+
+
+def make_user() -> PUser:
+    return PUser()
+
+
+def make_address() -> Address:
+    return Address()
+
+
+def reassign_calls(l: Address, c: bool):
+    l = make_user() if c else None
+    l.before()
+    l = make_address() if c else None
+    l.save()
 `;
 const pyM = (name: string) => `Method:${PY_FILE}:${name}#0`;
 
@@ -269,6 +284,18 @@ const CASES: readonly LanguageCase[] = [
         targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`],
         status: 'known-gap',
         reason: 'with-as targets are untyped even without shadowing (control-with)',
+      },
+      {
+        // Each call-result assignment owns the name from its own end on.
+        name: 'successive-call-results',
+        callerId: `Function:${PY_FILE}:reassign_calls`,
+        targets: [
+          pyM('Address.save'),
+          `Function:${PY_FILE}:make_address`,
+          `Function:${PY_FILE}:make_user`,
+          pyM('PUser.before'),
+        ],
+        status: 'resolves',
       },
     ],
   },
