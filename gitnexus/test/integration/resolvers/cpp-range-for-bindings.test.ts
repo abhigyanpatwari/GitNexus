@@ -18,6 +18,9 @@
  *   enclosing class, or a namespace-scope variable. A nearer declaration whose
  *   type is not written out (`auto`, an enclosing loop variable) gives no
  *   binding; an outer same-named declaration is never used in its place;
+ * - a declaration in an if, switch, while, for or range-for header (an
+ *   init-statement or a condition declaration) is the nearest one inside that
+ *   statement and is not in effect after it;
  * - a type written on the loop variable is used when the source gives none.
  *
  * User, Address and Order share member names, so a wrong element type shows up
@@ -244,6 +247,87 @@ void declaredLater() {
 }
 `;
 
+// (k) A statement header declares the source for that statement only: an if
+// or switch init-statement, an if or while condition declaration (then and
+// else branches), a for init-statement and a range-for init-statement. Each
+// hides an outer same-named declaration of another element type; an \`auto\`
+// header declaration gives no binding; a header declaration in an earlier
+// sibling statement is not in effect for a later loop.
+const HEADERS = `#include "models.h"
+#include <vector>
+
+std::vector<User> makeUsers();
+std::vector<Order> makeOrders();
+std::vector<User>* findUsers();
+std::vector<User>* nextUsers();
+
+void ifInit(std::vector<Order> xs) {
+    if (std::vector<User> xs = makeUsers(); !xs.empty()) {
+        for (auto& x : xs) { x.save(); }
+    }
+}
+
+void ifInitElse(std::vector<Order> xs) {
+    if (std::vector<User> xs = makeUsers(); xs.empty()) {
+    } else {
+        for (auto& x : xs) { x.append(); }
+    }
+}
+
+void ifCondition(std::vector<Order>* xs) {
+    if (std::vector<User>* xs = findUsers()) {
+        for (auto& x : *xs) { x.save(); }
+    }
+}
+
+void ifConditionElse(std::vector<Order>* xs) {
+    if (std::vector<User>* xs = findUsers()) {
+    } else {
+        for (auto& x : *xs) { x.append(); }
+    }
+}
+
+void switchInit(std::vector<Order> xs) {
+    switch (std::vector<User> xs = makeUsers(); xs.size()) {
+    case 0:
+        break;
+    default:
+        for (auto& x : xs) { x.save(); }
+    }
+}
+
+void whileCondition(std::vector<Order>* xs) {
+    while (std::vector<User>* xs = nextUsers()) {
+        for (auto& x : *xs) { x.save(); }
+    }
+}
+
+void forInit(std::vector<Order> xs) {
+    for (std::vector<User> xs = makeUsers(); !xs.empty(); xs.pop_back()) {
+        for (auto& x : xs) { x.save(); }
+    }
+}
+
+void rangeForInit(std::vector<Order> xs) {
+    for (std::vector<User> xs = makeUsers(); auto& x : xs) { x.save(); }
+}
+
+void autoInit(std::vector<User> xs) {
+    if (auto xs = makeOrders(); !xs.empty()) {
+        for (auto& x : xs) { x.save(); }
+    }
+}
+
+void notAfter(std::vector<Order> xs) {
+    if (std::vector<User> xs = makeUsers(); !xs.empty()) {
+        if (std::vector<Order> xs = makeOrders(); xs.empty()) {}
+        for (std::vector<Order> xs = makeOrders(); !xs.empty(); xs.pop_back()) {}
+        for (std::vector<Order> xs = makeOrders(); auto& o : xs) {}
+        for (auto& x : xs) { x.save(); }
+    }
+}
+`;
+
 interface Row {
   readonly source: string;
   readonly member: string;
@@ -293,6 +377,17 @@ const ROWS: readonly Row[] = [
   { source: 'untypedLocal', member: 'save', targets: [] },
   { source: 'declaredLater', member: 'before', targets: [m('User', 'before')] },
   { source: 'declaredLater', member: 'append', targets: [m('Order', 'append')] },
+  // (k)
+  { source: 'ifInit', member: 'save', targets: [m('User', 'save')] },
+  { source: 'ifInitElse', member: 'append', targets: [m('User', 'append')] },
+  { source: 'ifCondition', member: 'save', targets: [m('User', 'save')] },
+  { source: 'ifConditionElse', member: 'append', targets: [m('User', 'append')] },
+  { source: 'switchInit', member: 'save', targets: [m('User', 'save')] },
+  { source: 'whileCondition', member: 'save', targets: [m('User', 'save')] },
+  { source: 'forInit', member: 'save', targets: [m('User', 'save')] },
+  { source: 'rangeForInit', member: 'save', targets: [m('User', 'save')] },
+  { source: 'autoInit', member: 'save', targets: [] },
+  { source: 'notAfter', member: 'save', targets: [m('User', 'save')] },
 ];
 
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.CPlusPlus))(
@@ -309,6 +404,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CPlusPlus))(
       'shapes.cpp': SHAPES,
       'declared.cpp': DECLARED,
       'nearest.cpp': NEAREST,
+      'headers.cpp': HEADERS,
     });
 
     it.each(ROWS)('$member called from $source reaches $targets', ({ source, member, targets }) => {

@@ -14,7 +14,8 @@ import { logger } from '../../../logger.js';
  *   3. `for (auto& user : *usersPtr)` — dereference range-for
  *
  * Strategy: find the range source's nearest declaration (a local declared
- * before the loop, a parameter of an enclosing function or lambda, a data
+ * before the loop, a declaration in an enclosing if / switch / while / for /
+ * range-for header, a parameter of an enclosing function or lambda, a data
  * member of the enclosing class, or a namespace-scope variable), extract the
  * last template argument of its type as the element type, and inject a
  * typeBinding for the loop variable on the loop's own block scope. When that
@@ -76,7 +77,7 @@ export function populateCppRangeBindings(
       // The element type of the range source's nearest declaration, read from
       // the syntax tree (scope typeBindings have been normalized and lost
       // template params), or else the type written on the loop variable.
-      const elementType = loopVariableType(rangeNode, extractSourceVarName(right));
+      const elementType = loopVariableType(rangeNode, right);
       if (elementType === null) continue;
 
       // The loop variable is scoped to the loop: bind it on the loop's own
@@ -113,6 +114,7 @@ interface TsNode {
   child(index: number): TsNode | null;
   descendantsOfType(type: string): readonly TsNode[];
   childForFieldName(name: string): TsNode | null;
+  childrenForFieldName(name: string): readonly TsNode[];
 }
 
 const FUNCTION_LIKE_TYPES: ReadonlySet<string> = new Set([
@@ -168,9 +170,9 @@ function innerDeclarator(decl: TsNode): TsNode | null {
  * nearest declaration when that is a container whose type is written out,
  * otherwise the type written on the loop variable itself.
  */
-function loopVariableType(rangeNode: TsNode, sourceVarName: string | null): string | null {
-  const sourceType =
-    sourceVarName === null ? undefined : findDeclaredType(rangeNode, sourceVarName);
+function loopVariableType(rangeNode: TsNode, source: TsNode): string | null {
+  const sourceVarName = extractSourceVarName(source);
+  const sourceType = sourceVarName === null ? undefined : findDeclaredType(source, sourceVarName);
   const elementType = sourceType === undefined ? null : extractCppElementType(sourceType);
   return elementType ?? explicitLoopVariableType(rangeNode);
 }
@@ -187,12 +189,15 @@ function explicitLoopVariableType(rangeNode: TsNode): string | null {
  * visible at `node`, e.g. `std::vector<User>`. This bypasses
  * `normalizeCppTypeName`, which strips template params.
  *
- * Walks outward and stops at the first declaration of the name, as C++ name
- * lookup does: a local declared before `node`, the variable of an enclosing
- * range-for, a parameter (a lambda can read a captured outer one), a data
- * member of the enclosing class, a namespace-scope variable. A declaration
- * whose type is not written out (`auto`, an enclosing loop variable) is
- * returned as-is, so an outer same-named declaration is never used instead.
+ * Walks outward from the range source and stops at the first declaration of
+ * the name, as C++ name lookup does: a local declared before `node`, a
+ * declaration in the header of an enclosing if, switch, while, for or
+ * range-for (including the loop's own init-statement), the variable of an
+ * enclosing range-for, a parameter (a lambda can read a captured outer one), a
+ * data member of the enclosing class, a namespace-scope variable. A
+ * declaration whose type is not written out (`auto`, an enclosing loop
+ * variable) is returned as-is, so an outer same-named declaration is never
+ * used instead.
  */
 function findDeclaredType(node: TsNode, name: string): string | undefined {
   let inner = node;
@@ -212,6 +217,20 @@ const VARIABLE_DECLARATION_TYPES: ReadonlySet<string> = new Set([
   'field_declaration',
 ]);
 const CLASS_TYPES = ['class_specifier', 'struct_specifier'] as const;
+/**
+ * Statements whose header can declare a variable for the statement alone: an
+ * if or switch init-statement or condition declaration, a while condition
+ * declaration, a for or range-for init-statement. `condition_clause` is the
+ * if / switch / while header itself, reached from code inside it.
+ */
+const HEADER_SCOPE_TYPES: ReadonlySet<string> = new Set([
+  'if_statement',
+  'switch_statement',
+  'while_statement',
+  'condition_clause',
+  'for_statement',
+  'for_range_loop',
+]);
 
 /** The type `scope` itself declares for `name`, seen from its child `inner`. */
 function declaredTypeIn(scope: TsNode, inner: TsNode, name: string): string | undefined {
@@ -219,9 +238,63 @@ function declaredTypeIn(scope: TsNode, inner: TsNode, name: string): string | un
   if (MEMBER_LIST_TYPES.has(scope.type) || NAMESPACE_TYPES.has(scope.type)) {
     return variableTypeIn(scope, name);
   }
-  if (scope.type === 'for_range_loop') return enclosingLoopVariableType(scope, inner, name);
+  if (HEADER_SCOPE_TYPES.has(scope.type)) {
+    // A range-for's own variable is declared after its init-statement, so it
+    // is the nearer of the two for the body.
+    const loopVariable =
+      scope.type === 'for_range_loop' ? enclosingLoopVariableType(scope, inner, name) : undefined;
+    return loopVariable ?? headerVariableType(scope, name, inner.startIndex);
+  }
   if (!FUNCTION_LIKE_TYPES.has(scope.type)) return undefined;
   return parameterType(scope, name) ?? outOfLineMemberType(scope, name);
+}
+
+/**
+ * The type of `name` when the header of `statement` declares it in a
+ * declaration that ends before the source offset `before`. The outward walk
+ * reaches a header only from inside its statement, so such a declaration is
+ * never in effect after the statement.
+ */
+function headerVariableType(statement: TsNode, name: string, before: number): string | undefined {
+  let found: string | undefined;
+  for (const declaration of headerDeclarations(statement)) {
+    if (declaration.endIndex > before) break;
+    if (declaresVariable(declaration, name)) {
+      found = declaration.childForFieldName('type')?.text ?? '';
+    }
+  }
+  return found;
+}
+
+/**
+ * The declarations in a statement header, in source order. if / switch /
+ * while hold a `condition_clause` with an optional `initializer`
+ * (init_statement) and a `value` that may itself be a declaration; for and
+ * range-for hold an `initializer` that is a declaration or an init_statement
+ * wrapping one.
+ */
+function headerDeclarations(statement: TsNode): TsNode[] {
+  const clause =
+    statement.type === 'condition_clause' ? statement : statement.childForFieldName('condition');
+  const parts =
+    clause?.type === 'condition_clause'
+      ? [clause.childForFieldName('initializer'), clause.childForFieldName('value')]
+      : [statement.childForFieldName('initializer')];
+  const declarations: TsNode[] = [];
+  for (const part of parts) {
+    const declaration = part?.type === 'init_statement' ? firstDeclarationChild(part) : part;
+    if (declaration?.type === 'declaration') declarations.push(declaration);
+  }
+  return declarations;
+}
+
+/** The `declaration` an init_statement wraps, if it wraps one. */
+function firstDeclarationChild(node: TsNode): TsNode | null {
+  for (let i = 0; i < node.childCount; i++) {
+    const child = node.child(i);
+    if (child?.type === 'declaration') return child;
+  }
+  return null;
 }
 
 /**
@@ -238,13 +311,15 @@ function variableTypeIn(scope: TsNode, name: string, before?: number): string | 
   return undefined;
 }
 
-/** Whether a declaration has a declarator that names the variable `name`. */
+/**
+ * Whether a declaration has a declarator that names the variable `name`. Only
+ * the `declarator` fields count: a condition declaration (`if (T* p = xs)`)
+ * keeps its initializer as a direct `value` child, which only reads `xs`.
+ */
 function declaresVariable(declaration: TsNode, name: string): boolean {
-  for (let i = 0; i < declaration.childCount; i++) {
-    const child = declaration.child(i);
-    if (child !== null && child.isNamed && declaredVariableName(child) === name) return true;
-  }
-  return false;
+  return declaration
+    .childrenForFieldName('declarator')
+    .some((declarator) => declaredVariableName(declarator) === name);
 }
 
 const WRAPPING_DECLARATOR_TYPES: ReadonlySet<string> = new Set([
