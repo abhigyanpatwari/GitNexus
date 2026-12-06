@@ -11,11 +11,7 @@ import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/as
 import { splitImportStatement } from './import-decomposer.js';
 import { interpretPythonImport, interpretPythonTypeBinding } from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
-import {
-  pythonAnnotationNames,
-  pythonImplicitSelfReturnClassName,
-  pythonSelfReturnClassName,
-} from './receiver-binding.js';
+import { pythonAnnotationNames, pythonSelfReturnClassName } from './receiver-binding.js';
 
 const COMPREHENSIONS = new Set([
   'list_comprehension',
@@ -616,21 +612,12 @@ export function applyPythonLexicalBindings(
         const selfWritten = match['@type-binding.type']?.text.trim() ?? '';
         const selfAt =
           futureAnnotations || isQuoted(selfWritten) ? undefined : mapRange(range(node));
-        // An unannotated method that always `return self`s (the synthesized
-        // return binding; the query only matches written annotations) returns
-        // exactly what `-> Self` describes, so it takes the same binding.
-        const implicitSelf =
-          match['@type-binding.return'] &&
-          node.type === 'function_definition' &&
-          node.childForFieldName('return_type') === null
-            ? pythonImplicitSelfReturnClassName(node)
-            : null;
         const selfClass =
           spelledSelf !== null &&
           env.parent !== undefined &&
           namesTypingSelf(env.parent, selfWritten, selfAt)
             ? spelledSelf
-            : implicitSelf;
+            : null;
         if (selfClass !== null) {
           extra['@type-binding.type'] = syntheticCapture('@type-binding.type', node, selfClass);
           extra['@type-binding.receiver-relative'] = syntheticCapture(
