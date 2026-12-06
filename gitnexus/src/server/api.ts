@@ -18,6 +18,8 @@ import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
 import { ensurePrivateSharedGraph } from '../core/shared-store-analyze.js';
 import { resolveGraphPath } from '../storage/shared-store.js';
 import { readEmbeddingJobProgress } from '../storage/embedding-job-progress.js';
+import { deferredFailure, selectVectorGeneration } from '../storage/vector-generation.js';
+import { getExactScanLimit } from '../core/platform/capabilities.js';
 import { readIndexCapabilities } from '../storage/index-capabilities.js';
 import {
   reclaimAfterSlotRemoval,
@@ -64,7 +66,7 @@ import {
   isFullSourceAvailable,
 } from '../core/content-retention.js';
 import { getFtsDisabledReason, type FtsDisabledReason } from '../core/search/fts-policy.js';
-import { LocalBackend } from '../mcp/local/local-backend.js';
+import { BranchNotIndexedError, LocalBackend } from '../mcp/local/local-backend.js';
 import { installServeMcpAuth, mountMCPEndpoints } from './mcp-http.js';
 import { fileURLToPath } from 'url';
 import { isTerminalJobStatus, JobManager } from './analyze-job.js';
@@ -1529,9 +1531,18 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         return;
       }
       if (respondIfAnalysisPending(entry, res)) return;
-      const lbugPath = resolveGraphPath(entry.storagePath);
+      const rawBranch = req.query.branch ?? req.body.branch;
+      const branch =
+        rawBranch === undefined
+          ? undefined
+          : validateBranchName(assertString(rawBranch, 'branch'), 'branch');
+      const scoped = branch ? await backend.resolveRepo(entry.path, branch) : undefined;
+      const flatGraph = resolveGraphPath(entry.storagePath);
+      const lbugPath = scoped?.lbugPath ?? flatGraph;
+      // Even when the flat graph file is shared, vector receipts belong to this checkout.
+      const metadataDirectory = lbugPath === flatGraph ? entry.storagePath : path.dirname(lbugPath);
       const parsedLimit = Number(req.body.limit ?? 10);
-      const { ftsDisabledReason, skipFts } = await loadFtsSession(entry.storagePath);
+      const { ftsDisabledReason, skipFts } = await loadFtsSession(metadataDirectory);
       const limit = Number.isFinite(parsedLimit)
         ? Math.max(1, Math.min(100, Math.trunc(parsedLimit)))
         : 10;
@@ -1545,12 +1556,42 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           let ftsAvailable: boolean | undefined;
           let ftsQueryErrors: readonly string[] = [];
           let ftsMissingIndexes: readonly string[] = [];
-          const metadata = mode === 'bm25' ? null : await loadMeta(entry.storagePath);
+          const metadata = mode === 'bm25' ? null : await loadMeta(metadataDirectory);
           // Legacy graphs also need the vector-space gate: omitting the
           // snapshot would let old unchecked GPU vectors bypass validation.
-          const snapshot = { metadataDirectory: entry.storagePath, metadata, graphPath: lbugPath };
+          const snapshot = { metadataDirectory, metadata, graphPath: lbugPath };
+          const selection = selectVectorGeneration(
+            metadataDirectory,
+            metadata,
+            lbugPath,
+            getExactScanLimit(),
+          );
+          const status: {
+            vectorStatus?: 'pending' | 'failed' | 'skipped';
+            vectorError?: string;
+            vectorSkip?: unknown;
+          } = {};
+          if (selection.kind === 'unavailable') {
+            if (selection.reason === 'embedding-node-limit') {
+              status.vectorStatus = 'skipped';
+              status.vectorSkip = metadata?.embeddingSkipped;
+            } else if (selection.reason === 'embedding-pending') {
+              status.vectorError = await deferredFailure(metadataDirectory, metadata);
+              status.vectorStatus = status.vectorError ? 'failed' : 'pending';
+            }
+          }
+          if (mode === 'semantic' && status.vectorStatus)
+            return {
+              searchResults: [],
+              ftsAvailable,
+              ftsQueryErrors,
+              ftsMissingIndexes,
+              ...status,
+            };
           const semanticReady =
-            mode !== 'bm25' && (await import('../core/embeddings/embedder.js')).isEmbedderReady();
+            mode !== 'bm25' &&
+            !status.vectorStatus &&
+            (await import('../core/embeddings/embedder.js')).isEmbedderReady();
           const semanticLane = async (execute: typeof executeQuery, text: string, count = 10) => {
             const { semanticSearch } = await import('../core/embeddings/embedding-pipeline.js');
             return semanticSearch(execute, text, count, undefined, snapshot, async (input) =>
@@ -1562,6 +1603,10 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             if (!semanticReady) {
               return {
                 searchResults: [],
+                ftsAvailable,
+                ftsQueryErrors,
+                ftsMissingIndexes,
+                ...status,
                 warning: 'Semantic search unavailable: the embedder is not ready.',
               };
             }
@@ -1611,7 +1656,8 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             }
           }
 
-          if (!enrich) return { searchResults, ftsAvailable, ftsQueryErrors, ftsMissingIndexes };
+          if (!enrich)
+            return { searchResults, ftsAvailable, ftsQueryErrors, ftsMissingIndexes, ...status };
 
           // Server-side enrichment: add connections, cluster, processes per result
           // Uses parameterized queries to prevent Cypher injection via nodeId
@@ -1697,12 +1743,21 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             }),
           );
 
-          return { searchResults: enriched, ftsAvailable, ftsQueryErrors, ftsMissingIndexes };
+          return {
+            searchResults: enriched,
+            ftsAvailable,
+            ftsQueryErrors,
+            ftsMissingIndexes,
+            ...status,
+          };
         },
         readOnlyFtsOptions(skipFts),
       );
       const response: any = { results: results.searchResults ?? results };
-      if (results.warning) {
+      if (results.vectorSkip) response.vectorSkip = results.vectorSkip;
+      if (results.vectorStatus) response.vectorStatus = results.vectorStatus;
+      if (results.vectorError) response.vectorError = results.vectorError;
+      if ('warning' in results && results.warning) {
         response.warning = results.warning;
       } else if (results.ftsQueryErrors?.length && !ftsDisabledReason) {
         logger.warn(
@@ -1730,7 +1785,13 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       res.json(response);
     } catch (err: any) {
       if (sendStorageRequirementHttp(err, res)) return;
-      res.status(500).json(httpErrorBody(err, 'Search failed'));
+      const status =
+        err instanceof BranchNotIndexedError
+          ? 404
+          : err instanceof InvalidBranchError
+            ? 400
+            : statusFromError(err);
+      res.status(status).json(httpErrorBody(err, 'Search failed'));
     }
   });
 

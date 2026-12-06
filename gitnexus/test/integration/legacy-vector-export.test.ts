@@ -209,10 +209,10 @@ it('does not invent missing historical provider or input provenance', async () =
   }
 });
 
-it('does not create an artifact for an empty vector table', async () => {
+it('needs no export pool or artifact for an empty vector table', async () => {
   const f = await fixture(0);
   try {
-    expect(await exportLegacyVectors(f.options)).toBeUndefined();
+    expect(await exportLegacyVectors({ ...f.options, bufferPoolBytes: 0 })).toBeUndefined();
     expect(
       (await fs.readdir(f.root)).filter((name) => name.startsWith('lbug.generation.')),
     ).toEqual([]);

@@ -122,6 +122,15 @@ it('does not return up to date past an embedding checkpoint it will not resume',
   expect((await meta()).embeddingCheckpoint).toBeUndefined();
 }, 120_000);
 
+it('publishes a generation when an unchanged legacy graph first defers embeddings', async () => {
+  await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
+  expect((await meta()).graphGeneration).toBeUndefined();
+  const result = await runFullAnalysis(repo, { ...options, deferEmbeddings: true }, callbacks);
+  expect(result.rebuildReasons).toContain('defer-embeddings');
+  expect((await meta()).embeddingDeferred).toBe(true);
+  expect(await contents(await meta())).toContain('alpha');
+}, 120_000);
+
 it.each([128, 1024])(
   'keeps a small graph cache within a %i MiB ceiling',
   async (poolMb) => {

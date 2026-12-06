@@ -285,6 +285,7 @@ const REBUILD_REASON_COVERAGE = [
   { key: 'skills', file: 'test/unit/stream-graph-emit-force-ordering.test.ts' },
   { key: 'parse-cache-bypass', file: 'test/unit/incremental-orchestration.test.ts' },
   { key: 'drop-embeddings', file: 'test/unit/stream-graph-emit-force-ordering.test.ts' },
+  { key: 'defer-embeddings', file: 'test/integration/analysis-publication-flow.test.ts' },
   { key: 'interrupted-rebuild', file: 'test/unit/incremental-orchestration.test.ts' },
   { key: 'private-graph-unavailable', file: 'test/integration/shared-store-analyze.test.ts' },
   { key: 'shared-store-missing-graph', file: 'test/integration/shared-store-analyze.test.ts' },

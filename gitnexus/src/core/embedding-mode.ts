@@ -62,6 +62,12 @@ export function deriveEmbeddingCap(
   return { skipForCap, capDisabled, nodeLimit };
 }
 
+/** Deferred publication is unlimited unless a positive cap was configured. */
+export function deferredEmbeddingSkip(nodeCount: number, nodeLimit = 0) {
+  if (!deriveEmbeddingCap(nodeCount, nodeLimit).skipForCap) return undefined;
+  return { reason: 'node-limit' as const, nodeCount, nodeLimit };
+}
+
 export function deriveEmbeddingMode(
   options: EmbeddingModeInput,
   existingEmbeddingCount: number,

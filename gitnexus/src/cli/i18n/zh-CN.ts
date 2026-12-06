@@ -263,6 +263,10 @@ export const zhCN = {
   'help.option.analyze.repairFts': '修复/重建搜索 FTS 索引，不执行完整重新分析',
   'help.option.analyze.embeddings':
     '启用语义搜索的嵌入生成（默认关闭）。可选 [limit] 覆盖 50,000 节点安全上限；传 0 可完全禁用上限。',
+  'help.option.analyze.sourceWorktree':
+    '从关联工作树读取源码并发布到目标分支索引（需同时指定 --branch 和 --index-only）',
+  'help.option.analyze.deferEmbeddings':
+    '先发布图，再异步生成向量。配合 --embeddings <上限> 跳过超限图，0 表示无限额',
   'help.option.analyze.dropEmbeddings':
     '重建时删除现有嵌入。默认情况下，未传 `--embeddings` 的 `analyze` 会保留索引中已有嵌入。',
   'help.option.analyze.skills':
@@ -384,6 +388,9 @@ export const zhCN = {
   'help.option.evalServer.host':
     '绑定地址或可解析的主机名（默认：127.0.0.1；非回环绑定需要 GITNEXUS_AUTH_TOKEN；主机名解析为 IPv4）',
   'help.option.evalServer.idleTimeout': '空闲 N 秒后自动关闭（0 = 禁用）',
+  'help.option.embeddings.sync.branch': '选择该分支已发布的索引',
+  'help.option.embeddings.sync.generation': '仅为指定的已发布图版本生成向量',
+  'help.option.embeddings.sync.nodeLimit': '对指定的待补齐图版本应用节点上限，0 表示无限额',
   'help.option.embeddings.install.cuda':
     '同时下载 CUDA GPU 二进制文件（运行 onnxruntime-node 的 NuGet postinstall；代理后请设置 GLOBAL_AGENT_HTTPS_PROXY）',
   'help.option.embeddings.install.force': '即使嵌入组件已可解析，也强制安装到运行时目录',

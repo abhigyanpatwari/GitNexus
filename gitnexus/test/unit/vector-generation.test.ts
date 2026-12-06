@@ -54,6 +54,19 @@ describe('artifact identity and pending-job routing', () => {
       }),
     ).toMatchObject({ kind: 'unavailable' });
   });
+  it('keeps vectors from the previous graph out of deferred search before a job starts', () => {
+    expect(
+      select({
+        ...meta,
+        embeddingDeferred: true,
+        vectorGeneration: {
+          ...meta.vectorGeneration,
+          graphGeneration: '0'.repeat(32),
+          preservedForGraph: generation,
+        },
+      }),
+    ).toEqual({ kind: 'unavailable', reason: 'embedding-pending' });
+  });
   it('gates a pending job even when its identity equals the last completed pointer', () => {
     expect(
       select({ ...meta, embeddingJob: { version: 1, identity, graphGeneration: generation } }),

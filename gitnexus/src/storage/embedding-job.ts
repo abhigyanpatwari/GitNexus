@@ -6,6 +6,7 @@ import path from 'node:path';
 
 const MAX_RECORD_BYTES = 32 * 1024;
 const RECORD_NAMES = new Set([
+  'snapshot.json',
   'manifest.json',
   'job.json',
   'space.json',

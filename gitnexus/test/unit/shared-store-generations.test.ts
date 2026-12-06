@@ -149,6 +149,14 @@ describe('shared-store logical generations', () => {
     expect(copy).not.toHaveBeenCalled();
   });
 
+  it('keeps a deferred generation in the slot that owns the outstanding work', async () => {
+    const graph = path.join(slot, generation);
+    await fs.writeFile(graph, 'pending graph');
+    await saveMeta(slot, modern({ graphPath: generation, embeddingDeferred: true }));
+    await publishSharedGraph(layout, repo, head, () => {});
+    expect(resolveGraphPath(slot)).toBe(graph);
+  });
+
   it('keeps the private graph while historical vectors still belong to its migration', async () => {
     const graph = path.join(slot, generation);
     await fs.writeFile(graph, 'graph with preserved legacy vectors');

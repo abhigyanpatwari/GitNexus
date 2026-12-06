@@ -96,6 +96,23 @@ describe('issue #2790: an unusable 2xx body retries like a 5xx', () => {
     expect(calls).toBe(MAX_ATTEMPTS);
   });
 
+  it('propagates a refused retry as cancellation to the batch runner', async () => {
+    configureEndpoint('superseded.example');
+    const fetch = vi.fn(async () => new Response('', { status: 503 }));
+    vi.stubGlobal('fetch', fetch);
+    const beforeProviderBatch = vi
+      .fn<() => Promise<void>>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValue(new Error('graph A superseded by B'));
+    const { httpEmbed } = await import('../../src/core/embeddings/http-client.js');
+    await expect(httpEmbed(['hello'], { beforeProviderBatch })).rejects.toMatchObject({
+      name: 'AbortError',
+      message: 'graph A superseded by B',
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(beforeProviderBatch).toHaveBeenCalledTimes(2);
+  });
+
   it('retries a 200 whose body fails to parse', async () => {
     configureEndpoint('truncated.example');
     let calls = 0;

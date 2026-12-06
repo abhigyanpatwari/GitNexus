@@ -79,15 +79,30 @@ export function analysisSupervisorReservation(): number {
 /** Cheap preflight only. Core still revalidates the exact slot under its lock. */
 export async function analysisMayEmbed(
   repoPath: string,
-  options: { embeddings?: boolean; force?: boolean; dropEmbeddings?: boolean; branch?: string },
+  options: {
+    deferEmbeddings?: boolean;
+    embeddings?: boolean;
+    force?: boolean;
+    dropEmbeddings?: boolean;
+    branch?: string;
+  },
 ): Promise<boolean> {
-  if (options.embeddings) return true;
+  if (options.embeddings && !options.deferEmbeddings) return true;
   if (options.dropEmbeddings) return false;
   const { getStoragePaths, loadMeta } = await import('../storage/repo-manager.js');
   const { resolveBranchPlacement } = await import('../storage/branch-index.js');
   const placement = await resolveBranchPlacement(repoPath, options.branch ?? null);
   const directory = path.dirname(getStoragePaths(repoPath, placement.branch).metaPath);
   const meta = await loadMeta(directory);
+  // Migrating in-graph vectors requires an admitted export pool even when the
+  // subsequent provider work runs separately. Fresh graphs need no such pool.
+  if (options.deferEmbeddings) {
+    return Boolean(
+      meta &&
+      !meta.graphGeneration &&
+      ((meta.stats?.embeddings ?? 0) > 0 || meta.embeddingCheckpoint || meta.embeddingJob),
+    );
+  }
   return Boolean(
     meta?.embeddingJob ||
     meta?.embeddingCheckpoint ||

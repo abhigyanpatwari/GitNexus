@@ -133,10 +133,15 @@ async function hasRetainedAnalysis(slot: string): Promise<boolean> {
     } catch (error) {
       if (!isMissingFilesystemError(error)) throw error;
     }
+    const { hasActiveDeferredWorker } = await import('./deferred-embedding-snapshot.js');
+    if (await hasActiveDeferredWorker(directory)) return true;
+    const { activeDeferredReaders } = await import('./deferred-vector-readers.js');
+    if ((await activeDeferredReaders(directory)).length) return true;
     const metadata = await loadMetaStrict(directory);
     if (
       metadata &&
-      (Object.hasOwn(metadata, 'embeddingJob') ||
+      (metadata.embeddingDeferred ||
+        Object.hasOwn(metadata, 'embeddingJob') ||
         Object.hasOwn(metadata, 'embeddingCheckpoint') ||
         Object.hasOwn(metadata, 'legacyVectorSource'))
     )

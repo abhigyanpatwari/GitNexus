@@ -1,0 +1,226 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { contentRetentionFromMeta } from '../core/content-retention.js';
+import {
+  embeddingJobDirectory,
+  openEmbeddingJobFile,
+  writeEmbeddingJobRecord,
+  readEmbeddingJobRecord,
+  syncEmbeddingJobDirectory,
+} from './embedding-job.js';
+import {
+  acquireIndexLock,
+  IndexLockTimeoutError,
+  requireExclusiveIndexLock,
+} from './index-lock.js';
+import { logger } from '../core/logger.js';
+import { activeDeferredReaders } from './deferred-vector-readers.js';
+import type { RepoMeta } from './repo-meta.js';
+
+const PREFIX = 'embedding-snapshot.';
+const GENERATION = /^[a-f0-9]{32}$/;
+
+export function deferredSnapshotPath(slot: string, generation: string): string {
+  if (!GENERATION.test(generation)) throw new Error('Invalid deferred graph generation');
+  return path.join(slot, PREFIX + generation);
+}
+
+async function copyVerifiedSource(
+  original: string,
+  target: string,
+  fingerprint: string,
+  relative: string,
+) {
+  const { handle } = await openEmbeddingJobFile(original);
+  try {
+    const output = await fs.open(target, 'wx', 0o600);
+    try {
+      const hash = createHash('sha256');
+      for await (const bytes of handle.createReadStream({ autoClose: false })) {
+        hash.update(bytes);
+        await output.writeFile(bytes);
+      }
+      if (hash.digest('hex') !== fingerprint)
+        throw new Error(`Indexed source changed before snapshot: ${relative}`);
+      await output.sync();
+    } finally {
+      await output.close();
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+/** The graph writer still owns the checkout. A later worker may start after a
+ * branch switch, and Git alone cannot reconstruct indexed uncommitted files. */
+export async function captureDeferredSources(
+  slot: string,
+  generation: string,
+  meta: RepoMeta,
+  sourceFiles?: ReadonlySet<string>,
+) {
+  const snapshot = deferredSnapshotPath(slot, generation);
+  // The source directory becomes visible as a unit. On an interrupted legacy
+  // upgrade, the retry can adopt the completed snapshot of this generation.
+  try {
+    await embeddingJobDirectory(snapshot);
+    const owner = (await readEmbeddingJobRecord(snapshot, 'snapshot.json')) as {
+      generation: string;
+    };
+    if (owner.generation !== generation) throw new Error('Deferred snapshot owner mismatch');
+    await embeddingJobDirectory(path.join(snapshot, 'source'));
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  const stagingId = randomUUID().replaceAll('-', '');
+  const staging = deferredSnapshotPath(slot, stagingId);
+  await fs.mkdir(staging, { mode: 0o700 });
+  try {
+    await writeEmbeddingJobRecord(staging, 'snapshot.json', { version: 1, generation, stagingId });
+    const source = path.join(staging, 'source');
+    await fs.mkdir(source);
+    const directories = new Set([source]);
+    if (contentRetentionFromMeta(meta) === 'full') {
+      const repo = await fs.realpath(meta.repoPath);
+      for (const relative of sourceFiles ?? Object.keys(meta.fileHashes ?? {})) {
+        const fingerprint = meta.fileHashes?.[relative];
+        if (!fingerprint) throw new Error(`Missing indexed fingerprint: ${relative}`);
+        if (
+          path.isAbsolute(relative) ||
+          relative.includes('\\') ||
+          relative.split('/').some((part) => !part || part === '.' || part === '..')
+        )
+          throw new Error('Invalid indexed source path');
+        const original = await fs.realpath(path.join(repo, relative));
+        const inside = path.relative(repo, original);
+        if (inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside))
+          throw new Error('Indexed source is outside the repository');
+        const target = path.join(source, relative);
+        let parent = path.dirname(target);
+        if (!directories.has(parent)) {
+          await fs.mkdir(parent, { recursive: true });
+          while (!directories.has(parent)) {
+            directories.add(parent);
+            parent = path.dirname(parent);
+          }
+        }
+        await copyVerifiedSource(original, target, fingerprint, relative);
+      }
+    }
+    for (const directory of directories) await syncEmbeddingJobDirectory(directory);
+    await syncEmbeddingJobDirectory(staging);
+    await fs.rename(staging, snapshot);
+    await syncEmbeddingJobDirectory(slot);
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true });
+  }
+}
+
+// In-place analysis can mutate even a generation-named DB. A reflink (or
+// independent copy) freezes its bytes. A hard link would share later writes.
+export async function copySnapshotFile(source: string, target: string) {
+  if (!(await fs.lstat(source)).isFile())
+    throw new Error('Expected a regular embedding snapshot input');
+  const temporary = path.join(path.dirname(target), '.copy-' + randomUUID());
+  try {
+    await fs.copyFile(source, temporary, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+    const file = await fs.open(temporary, 'r+');
+    try {
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await fs.rename(temporary, target);
+    await syncEmbeddingJobDirectory(path.dirname(target));
+  } finally {
+    await fs.rm(temporary, { force: true });
+  }
+}
+
+async function* deferredSnapshots(slot: string) {
+  for (const entry of await fs.readdir(slot, { withFileTypes: true })) {
+    const id = entry.name.slice(PREFIX.length);
+    if (entry.isDirectory() && entry.name.startsWith(PREFIX) && GENERATION.test(id))
+      yield { id, snapshot: deferredSnapshotPath(slot, id) };
+  }
+}
+
+// GC must never wait for a worker that is itself waiting to publish to the slot.
+async function trySnapshotLock(snapshot: string) {
+  await embeddingJobDirectory(snapshot);
+  try {
+    const lock = await acquireIndexLock(snapshot, { sweep: false, timeoutMs: 1 });
+    requireExclusiveIndexLock(lock, 'Cannot verify snapshot ownership for cleanup');
+    return lock;
+  } catch (error) {
+    if (error instanceof IndexLockTimeoutError) return undefined;
+    throw error;
+  }
+}
+
+export async function hasActiveDeferredWorker(slot: string): Promise<boolean> {
+  for await (const { snapshot } of deferredSnapshots(slot)) {
+    const lock = await trySnapshotLock(snapshot);
+    if (!lock) return true;
+    lock.release();
+  }
+  return false;
+}
+
+export async function reclaimDeferredSnapshots(slot: string, keep: string | undefined) {
+  for await (const { id, snapshot } of deferredSnapshots(slot)) {
+    if (id === keep) continue;
+    const lock = await trySnapshotLock(snapshot);
+    if (!lock) continue;
+    try {
+      try {
+        const owner = (await readEmbeddingJobRecord(snapshot, 'snapshot.json')) as {
+          version: number;
+          generation: string;
+          stagingId: string;
+        };
+        if (owner.version !== 1 || (owner.stagingId !== id && owner.generation !== id))
+          throw new Error('Unverified deferred snapshot owner');
+      } catch (error) {
+        logger.warn(
+          { err: error, snapshot },
+          'Retaining a deferred snapshot without a verified owner',
+        );
+        continue;
+      }
+      await fs.rm(snapshot, { recursive: true, force: true });
+    } finally {
+      lock.release();
+    }
+  }
+}
+
+/** Before removing an entire branch slot, exclude new worker admissions and
+ * check existing snapshot users, whose computation outlives the slot lock. */
+export async function removeIdleBranchDirectory(directory: string): Promise<void> {
+  try {
+    const stat = await fs.lstat(directory);
+    if (!stat.isDirectory()) {
+      await fs.rm(directory, { force: true });
+      return;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  const lock = await acquireIndexLock(directory, { sweep: false, timeoutMs: 1 });
+  try {
+    requireExclusiveIndexLock(lock, 'Cannot verify ownership before branch cleanup');
+    if (
+      (await hasActiveDeferredWorker(directory)) ||
+      (await activeDeferredReaders(directory)).length
+    )
+      throw new Error('Deferred embedding snapshot is in use; retry branch cleanup later');
+    await fs.rm(directory, { recursive: true, force: true });
+  } finally {
+    lock.release();
+  }
+}

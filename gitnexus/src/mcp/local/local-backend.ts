@@ -1935,6 +1935,8 @@ interface PoolObservedState {
   metadata?: Awaited<ReturnType<typeof loadMeta>>;
 }
 
+export class BranchNotIndexedError extends Error {}
+
 export class LocalBackend {
   // A selected handle belongs to one request. Reuse its metadata across
   // freshness, retention and completeness checks without retaining it forever.
@@ -2652,6 +2654,20 @@ export class LocalBackend {
       };
     }
 
+    const staleFlatLabel =
+      handle.branch === branch && flatMeta?.branch && flatMeta.branch !== branch;
+    if (
+      staleFlatLabel ||
+      (handle.branch !== branch && !handle.branches?.some((b) => b.branch === branch))
+    ) {
+      // A running server may have cached this repo before another process
+      // published its first pin. Use the fresh summary on this request.
+      await refreshOnce();
+      const current = this.repos.get(handle.id);
+      if (current?.repoPath === handle.repoPath && current.storagePath === handle.storagePath)
+        handle = current;
+    }
+
     // A registry entry claiming `branch` both as the flat label AND as a
     // pinned summary is an adopt-degraded state (rm kept the summary while
     // the label restamped) — never serve the possibly stale-vintage pin for
@@ -2711,7 +2727,7 @@ export class LocalBackend {
     const available = indexed.length > 0 ? indexed.join(', ') : '(workspace only)';
     // Post-#2354 a bare `analyze --branch <X>` refuses to run unless X is
     // checked out, so the guidance must lead with the checkout (#2364 F6).
-    throw new Error(
+    throw new BranchNotIndexedError(
       `Branch "${branch}" is not indexed for "${handle.name}". ` +
         `Indexed branches: ${available}. The workspace index follows the ` +
         `checked-out branch — check out "${branch}" and re-run: gitnexus analyze ` +
@@ -4833,8 +4849,9 @@ export class LocalBackend {
       );
       if (selection.kind === 'unavailable') {
         if (degraded && selection.reason === 'embedding-pending')
-          degraded.reason =
-            'Semantic search is unavailable while embeddings are pending. Run gitnexus analyze to resume; graph and keyword search remain available.';
+          degraded.reason = metadata?.embeddingDeferred
+            ? 'Embeddings are pending for this graph. Graph and keyword search remain available.'
+            : 'Semantic search is unavailable while embeddings are pending. Run gitnexus analyze to resume; graph and keyword search remain available.';
         else if (degraded && selection.reason !== 'embeddings-unavailable')
           degraded.reason = `Semantic search is unavailable (${selection.reason}). Run gitnexus analyze; graph and keyword search remain available.`;
         return [];

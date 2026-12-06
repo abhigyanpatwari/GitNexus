@@ -156,6 +156,7 @@ export interface AnalysisEmbeddingPhaseOptions {
   resources: AnalysisResourceBudget;
   callbacks: AnalyzeCallbacks;
   nodeLimit?: number;
+  beforeProviderBatch?: () => Promise<void>;
   signal?: AbortSignal;
   /** Reject a superseded handoff before any model or paid provider request. */
   expectedGeneration?: string;
@@ -226,6 +227,7 @@ export async function runAnalysisEmbeddingPhase(
       metadataDirectory,
       graphPath,
       resources: resources.embedding,
+      beforeProviderBatch: options.beforeProviderBatch,
       signal,
       config: { threads: resources.embedding.nativeThreads },
       log: callbacks.onLog,

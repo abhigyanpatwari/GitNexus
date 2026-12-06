@@ -391,7 +391,7 @@ const readReconcileMetadata = async (
  * primary is provably absent. Never deletes anything.
  * Returns true when a write occurred.
  */
-const reconcileMetaDir = async (dir: string): Promise<boolean> => {
+export const reconcileMetaDir = async (dir: string): Promise<boolean> => {
   const primary = await readReconcileMetadata(dir, INDEX_METADATA_FILE);
   if (primary.state === 'invalid') {
     logger.warn(
@@ -1356,7 +1356,8 @@ export const adoptFlatBranchLabel = async (
   let dirGone = false;
   if (branchDirIsContained) {
     let rmError: NodeJS.ErrnoException | undefined;
-    await fs.rm(branchDir, { recursive: true, force: true }).catch((err: unknown) => {
+    const { removeIdleBranchDirectory } = await import('./deferred-embedding-snapshot.js');
+    await removeIdleBranchDirectory(branchDir).catch((err: unknown) => {
       rmError = err as NodeJS.ErrnoException;
     });
     // The registry summary may be dropped only for a verifiably-gone
@@ -1749,6 +1750,39 @@ export const findRegistryEntryByName = (
   return undefined;
 };
 
+// On a cold mirror a detached branch may finish while the primary is still
+// building. Admit its registry entry only with its own generation evidence.
+async function hasPublishedBranch(entry: RegistryEntry): Promise<boolean> {
+  for (const summary of entry.branches ?? []) {
+    const dir = path.join(entry.storagePath, BRANCHES_DIR, branchSlug(summary.branch));
+    try {
+      if (
+        (await fs.realpath(dir)) !==
+        path.join(await fs.realpath(entry.storagePath), BRANCHES_DIR, branchSlug(summary.branch))
+      )
+        continue;
+      const meta = await loadMeta(dir);
+      if (
+        !meta?.graphGeneration ||
+        meta.branch !== summary.branch ||
+        canonicalizePath(meta.repoPath) !== canonicalizePath(entry.path) ||
+        !meta.storagePath ||
+        canonicalizePath(meta.storagePath) !== canonicalizePath(entry.storagePath) ||
+        meta.incrementalInProgress ||
+        meta.graphWriteCollapsed ||
+        !/^[a-f0-9]{32}$/.test(meta.graphGeneration.id) ||
+        meta.graphPath !== 'lbug.generation.' + meta.graphGeneration.id
+      )
+        continue;
+      const file = await fs.lstat(resolveGraphPath(dir, meta));
+      if (file.isFile() && file.size > 0) return true;
+    } catch {
+      /* A stale branch summary cannot certify this entry. */
+    }
+  }
+  return false;
+}
+
 /**
  * List all registered repos from the global registry.
  *
@@ -1800,7 +1834,9 @@ export async function listRegisteredRepos(opts?: {
   )) {
     const meetsRequirements =
       LIST_STORAGE_REQUIREMENTS.allowedStates.includes(inspection.state) &&
-      (!LIST_STORAGE_REQUIREMENTS.requireCodeIndexDB || inspection.hasCodeIndexDB);
+      (!LIST_STORAGE_REQUIREMENTS.requireCodeIndexDB ||
+        inspection.hasCodeIndexDB ||
+        (inspection.state === 'owned' && (await hasPublishedBranch(entry))));
     if (meetsRequirements || isTransientStorageInspection(inspection)) {
       // A transient filesystem failure keeps the row visible, without evidence
       // of usable storage. Only this inspection can supply that evidence.

@@ -135,6 +135,12 @@ costs; compare complete-source candidates separately from older capped inputs.
 npx gitnexus analyze
 ```
 
+For a graph-first workflow, use `gitnexus analyze --defer-embeddings`. When a new graph is published, this command exits with its vectors pending, including on a forced rebuild. CLI and MCP queries use the current graph's keywords. HTTP semantic search returns `{"results":[],"vectorStatus":"pending"}` while waiting. Use the `branch` parameter on `/api/search` to select a pinned branch.
+
+Set a deferred node limit with `gitnexus analyze --defer-embeddings --embeddings 50000`. Above that limit, the graph remains queryable and the service sends no embedding requests. HTTP semantic search returns `vectorStatus: "skipped"` and a `vectorSkip` object with `reason: "node-limit"`, `nodeCount` and `nodeLimit`. Run the same command with a higher limit or `--embeddings 0` (unlimited) to enable deferred work for the same commit. A worker whose graph is superseded finishes its in-flight request and checks the published generation before sending another batch or HTTP retry.
+
+When Repo Sync exhausts its embedding retries, HTTP semantic search returns an empty result with `vectorStatus: "failed"` and a `vectorError` explaining the failure. Hybrid search returns keyword matches alongside the same vector status. While vectors are still being prepared, both search modes report `vectorStatus: "pending"`. The failure receipt applies only to the matching graph generation and model. Operators can use `repo-sync analyze <repo> --branch <branch> --retry-embeddings` to retry the current failed graph, or `--backfill-embeddings` to enroll a historical branch.
+
 No `--embeddings` flag is needed for a retained job. `npx gitnexus embeddings sync` also resumes work against an already published graph. Compatible acknowledged units do not call the provider again; a unit interrupted before acknowledgement may replay. A source or embedding-configuration change revalidates reuse, and changing worker counts or memory budgets does not invalidate paid vectors. `--drop-embeddings` deliberately abandons retained vectors. `--force` rebuilds the graph while retaining compatible paid work for reuse.
 
 Older indexes may instead carry an `embeddingCheckpoint` and report `embedding-checkpoint-pending`. Plain analyze recovers that checkpoint, including any explicitly referenced staging data, before migrating it. Historical vectors without verified provider/model provenance are retained without being relabeled as output from the current model.

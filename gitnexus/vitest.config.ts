@@ -8,6 +8,9 @@ const incrementalFetchRoutesTest = 'test/integration/incremental-fetch-routes.te
 // Keep native tests in exactly one project (TESTING.md).
 const RESUMABLE_ANALYSIS_NATIVE_TESTS = [
   'test/integration/embedding-input-isolation.test.ts',
+  'test/integration/deferred-graph-search.test.ts',
+  'test/integration/deferred-vector-publication.test.ts',
+  'test/integration/analyze-http-embedding-phases.test.ts',
   'test/integration/embedding-vector-store.test.ts',
   'test/integration/legacy-vector-reuse-index.test.ts',
   'test/integration/legacy-vector-export.test.ts',

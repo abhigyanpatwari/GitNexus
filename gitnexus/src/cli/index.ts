@@ -90,6 +90,14 @@ program
       'Optional [limit] overrides the 50,000-node safety cap; pass 0 to disable the cap entirely.',
   )
   .option(
+    '--source-worktree <path>',
+    'Read a linked worktree and publish into the destination branch slot (requires --branch and --index-only)',
+  )
+  .option(
+    '--defer-embeddings',
+    'Publish the graph before embedding. Combine with --embeddings <limit> to skip oversized graphs (0 is unlimited)',
+  )
+  .option(
     '--drop-embeddings',
     'Drop existing embeddings on rebuild. By default, an `analyze` without `--embeddings` ' +
       'preserves any embeddings already present in the index.',
@@ -416,6 +424,12 @@ embeddings
 embeddings
   .command('sync [path]')
   .description(t('help.command.embeddings.sync.description'))
+  .option('--branch <name>', 'Select the published index for this branch')
+  .option('--generation <id>', 'Sync only this published graph generation')
+  .option(
+    '--node-limit <n>',
+    'Apply the node cap to the pinned deferred generation (0 is unlimited)',
+  )
   .addHelpText('after', () => t('help.analyze.environment'))
   .action(createLbugLazyAction(() => import('./embeddings-sync.js'), 'embeddingsSyncCommand'));
 

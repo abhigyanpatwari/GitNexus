@@ -47,8 +47,24 @@ interface HttpConfig {
 
 export interface EmbeddingRequestOptions {
   signal?: AbortSignal;
+  beforeProviderBatch?: () => Promise<void>;
   /** Encoded successful response bound, reserved by the calling job. */
   maxResponseBytes?: number;
+}
+
+class EmbeddingAdmissionError extends DOMException {
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error), 'AbortError');
+  }
+}
+
+/** An ownership failure terminates retries without counting against provider health. */
+export async function admitEmbeddingBatch(check: () => Promise<void>): Promise<void> {
+  try {
+    await check();
+  } catch (error) {
+    throw new EmbeddingAdmissionError(error);
+  }
 }
 
 // A local resource limit aborts the request without retrying or penalising
@@ -526,6 +542,8 @@ const httpEmbedBatch = async (
         fetchImpl: async (input, init) => {
           await paceHttpRequest(minIntervalMs, requestOptions.signal);
           throwIfAborted(requestOptions.signal);
+          if (requestOptions.beforeProviderBatch)
+            await admitEmbeddingBatch(requestOptions.beforeProviderBatch);
           const timeoutSignal = AbortSignal.timeout(timeoutMs);
           const signal = requestOptions.signal
             ? AbortSignal.any([requestOptions.signal, timeoutSignal])
@@ -609,6 +627,7 @@ const httpEmbedBatch = async (
       },
     );
   } catch (err) {
+    if (err instanceof EmbeddingAdmissionError) throw err;
     if (err instanceof EmbeddingResponseBudgetError) {
       throw new HttpEmbeddingError(err.message, { cause: err });
     }

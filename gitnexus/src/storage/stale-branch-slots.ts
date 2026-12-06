@@ -453,7 +453,8 @@ const removeValidatedSlotDir = async (
       const preRmSlot = await classifySlotRoot(dir, preRmGate.realBranches);
       if (preRmSlot.kind === 'missing') return null;
       if (preRmSlot.kind === 'dir') {
-        await fs.rm(dir, { recursive: true, force: true });
+        const { removeIdleBranchDirectory } = await import('./deferred-embedding-snapshot.js');
+        await removeIdleBranchDirectory(dir);
       } else {
         await fs.unlink(dir);
       }

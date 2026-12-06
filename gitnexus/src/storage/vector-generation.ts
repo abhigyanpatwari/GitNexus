@@ -61,7 +61,11 @@ export function selectVectorGeneration(
 ): VectorReadSelection {
   if (metadata?.incrementalInProgress || metadata?.graphWriteCollapsed)
     return { kind: 'unavailable', reason: 'graph-generation-unverified' };
-  if (metadata?.embeddingCheckpoint && metadata.embeddingCheckpoint.kind !== 'unverified-count')
+  if (
+    !metadata?.embeddingSkipped &&
+    metadata?.embeddingCheckpoint &&
+    metadata.embeddingCheckpoint.kind !== 'unverified-count'
+  )
     return { kind: 'unavailable', reason: 'embedding-pending' };
   if (!metadata?.graphGeneration && !metadata?.vectorGeneration && !metadata?.embeddingJob)
     return { kind: 'legacy' };
@@ -75,6 +79,8 @@ export function selectVectorGeneration(
     !metadataMatchesGraph(metadataDirectory, metadata, graphPath)
   )
     return { kind: 'unavailable', reason: 'graph-generation-unverified' };
+  if (metadata.embeddingSkipped) return { kind: 'unavailable', reason: 'embedding-node-limit' };
+  if (metadata.embeddingDeferred) return { kind: 'unavailable', reason: 'embedding-pending' };
   if (
     !vector &&
     !metadata.embeddingJob &&
@@ -145,4 +151,28 @@ export async function assertOwnedVectorGeneration(
   if (!stat.isFile() || stat.isSymbolicLink())
     throw new Error('Vector generation must be an owned regular file');
   return file;
+}
+
+/** Repo Sync commits this marker atomically after exhausting its worker retries. */
+export async function deferredFailure(
+  directory: string,
+  metadata: RepoMeta | null | undefined,
+): Promise<string | undefined> {
+  if (!metadata?.embeddingDeferred || !metadata.graphGeneration || !metadata.deferredVectorIdentity)
+    return;
+  let value;
+  try {
+    value = JSON.parse(
+      await fs.readFile(path.join(directory, 'repo-sync-vector-failure.json'), 'utf8'),
+    );
+  } catch {
+    // A missing or unreadable optional marker leaves the graph available.
+    return;
+  }
+  if (
+    value?.generation === metadata.graphGeneration.id &&
+    value.model === metadata.deferredVectorIdentity &&
+    typeof value.reason === 'string'
+  )
+    return value.reason;
 }

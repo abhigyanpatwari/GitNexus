@@ -33,6 +33,17 @@ export async function reclaimAnalysisArtifacts(
       if (dropEmbeddings) throw new Error('Recover the pending graph before dropping embeddings');
       return;
     }
+    if (entries.some((entry) => entry.name.startsWith('embedding-snapshot.'))) {
+      const { reclaimDeferredSnapshots } = await import('./deferred-embedding-snapshot.js');
+      await reclaimDeferredSnapshots(
+        root,
+        (metadata.embeddingDeferred ||
+          (metadata.embeddingSkipped && metadata.deferredVectorIdentity)) &&
+          !dropEmbeddings
+          ? metadata.graphGeneration?.id
+          : undefined,
+      );
+    }
     const graphs = new Set<string>();
     const jobs = new Set<string>();
     const legacy = new Set<string>();
@@ -44,6 +55,16 @@ export async function reclaimAnalysisArtifacts(
       if (!ID.test(id)) throw new Error('Invalid referenced embedding identity');
       jobs.add(id);
     };
+    if (entries.some((entry) => entry.name === 'embedding-readers')) {
+      const { activeDeferredReaders } = await import('./deferred-vector-readers.js');
+      const readers = await activeDeferredReaders(root);
+      if (readers.length && dropEmbeddings)
+        throw new Error('Deferred vector readers are still active');
+      for (const reader of readers) {
+        keepGraph(reader.graph);
+        keepJob(reader.artifact);
+      }
+    }
     keepGraph(metadata.graphPath);
     keepGraph(previousGraph);
     if (!dropEmbeddings && metadata.legacyVectorSource) legacy.add(metadata.legacyVectorSource);

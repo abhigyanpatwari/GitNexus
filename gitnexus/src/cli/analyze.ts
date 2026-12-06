@@ -39,6 +39,7 @@ import {
 import {
   getGitRoot,
   hasGitDir,
+  linkedAnalysisSource,
   getDefaultBranch,
   selfCommitContextFiles,
   snapshotSelfCommitSafety,
@@ -1192,7 +1193,12 @@ const analyzeCommandImpl = async (
   let options: AnalyzeOptions;
   let resolvedDefaultBranch: string;
   try {
-    const fileConfig = loadAnalyzeConfig(repoPath);
+    if (cliOptions?.sourceWorktree) {
+      if (!cliOptions.branch || !cliOptions.indexOnly)
+        throw new Error('--source-worktree requires --branch and --index-only');
+      cliOptions.sourceWorktree = linkedAnalysisSource(repoPath, cliOptions.sourceWorktree);
+    }
+    const fileConfig = loadAnalyzeConfig(cliOptions?.sourceWorktree ?? repoPath);
     options = mergeAnalyzeOptions(cliOptions ?? {}, fileConfig);
 
     // Resolve the default branch threaded into generated context:
@@ -1225,6 +1231,17 @@ const analyzeCommandImpl = async (
         ? err.message
         : `Invalid .gitnexusrc: ${err instanceof Error ? err.message : String(err)}`;
     cliError(`  ${msg}\n`, { recoveryHint: 'gitnexusrc-invalid' });
+    process.exitCode = 1;
+    return;
+  }
+
+  if (
+    options.deferEmbeddings &&
+    (cliOptions?.embeddings === true || options.dropEmbeddings || options.repairFts)
+  ) {
+    cliError(
+      '  --defer-embeddings conflicts with bare --embeddings, --drop-embeddings and --repair-fts. Use --embeddings <limit> to cap deferred work.\n',
+    );
     process.exitCode = 1;
     return;
   }
@@ -1301,6 +1318,7 @@ const analyzeCommandImpl = async (
           noShare: options.share === false,
           shareWith: options.shareWith,
           branch: cliOptions?.branch,
+          sourceWorktree: cliOptions?.sourceWorktree,
           repoHasGit,
         },
         {
@@ -1357,6 +1375,10 @@ const analyzeCommandImpl = async (
   // sibling-validation pattern (exit before bar.start() — otherwise
   // process.exit() leaves the progress bar's hidden cursor uncleared).
   let embeddingsNodeLimit: number | undefined;
+  if (options.deferEmbeddings && options.embeddings === true) {
+    const { DEFAULT_EMBEDDING_NODE_LIMIT } = await import('../core/embedding-mode.js');
+    embeddingsNodeLimit = DEFAULT_EMBEDDING_NODE_LIMIT;
+  }
   if (typeof options.embeddings === 'string') {
     try {
       embeddingsNodeLimit = parseIntegerOption(options.embeddings, '--embeddings', {
@@ -1372,7 +1394,7 @@ const analyzeCommandImpl = async (
       return;
     }
   }
-  const embeddingsEnabled = !!options.embeddings;
+  const embeddingsEnabled = !options.deferEmbeddings && !!options.embeddings;
 
   const setPositiveEnv = (
     optionName: string,
@@ -1526,6 +1548,7 @@ const analyzeCommandImpl = async (
       includeEmbeddings: await analysisMayEmbed(repoPath, {
         embeddings: embeddingsEnabled,
         force: options.force,
+        deferEmbeddings: options.deferEmbeddings,
         dropEmbeddings: options.dropEmbeddings,
         branch: cliOptions?.branch,
       }),
@@ -1847,6 +1870,9 @@ const analyzeCommandImpl = async (
       skipFts: options.skipFts,
       embeddings: embeddingsEnabled,
       embeddingsNodeLimit,
+      primaryWorktreeBranch: cliOptions?.indexOnly ? cliOptions.defaultBranch : undefined,
+      sourceWorktree: cliOptions?.sourceWorktree,
+      deferEmbeddings: options.deferEmbeddings,
       dropEmbeddings: options.dropEmbeddings,
       verbose: options.verbose,
       skipGit: options.skipGit,
