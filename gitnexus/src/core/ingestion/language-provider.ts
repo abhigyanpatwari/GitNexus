@@ -104,6 +104,10 @@ export interface SpringMessagingFacts {
 }
 
 // ── Shared type aliases ────────────────────────────────────────────────────
+/** The syntax endpoint and, when the final line contains following code, its exact source slice. */
+export type DefinitionEndPosition = SyntaxNode['endPosition'] &
+  Pick<GraphNode['properties'], 'sharedLineSource'>;
+
 /** Tree-sitter query captures: capture name → AST node (or undefined if not captured). */
 export type CaptureMap = Record<string, SyntaxNode | undefined>;
 
@@ -676,7 +680,7 @@ interface LanguageProviderConfig {
   readonly definitionEndPosition?: (
     definitionNode: SyntaxNode,
     nodeLabel: NodeLabel,
-  ) => SyntaxNode['endPosition'] | undefined;
+  ) => DefinitionEndPosition | undefined;
   /** Class/type extractor for deriving canonical qualified names for class-like symbols.
    *  Uses the same provider-driven strategy pattern as method/field extraction so
    *  namespace/package/module rules stay language-specific. */

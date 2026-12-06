@@ -1,7 +1,10 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import type Parser from 'tree-sitter';
 import { SupportedLanguages } from '../../src/config/supported-languages.js';
-import { loadLanguage, loadParser } from '../../src/core/tree-sitter/parser-loader.js';
+import {
+  createParserForLanguage,
+  isLanguageAvailable,
+} from '../../src/core/tree-sitter/parser-loader.js';
 import { dartProvider } from '../../src/core/ingestion/languages/dart.js';
 
 const SOURCE = `int top() /* before body */ {
@@ -16,22 +19,31 @@ abstract class Counter {
 }
 `;
 
-function findAll(node: Parser.SyntaxNode, type: string, out: Parser.SyntaxNode[] = []) {
-  if (node.type === type) out.push(node);
-  for (const child of node.namedChildren) findAll(child, type, out);
-  return out;
+const BOUNDARIES = `class Pair {
+  int left() =>
+    8; int right() => 3;
 }
+int outer() {
+  int local() {
+    return 1;
+  } /* between */ int other() => 2;
+  return local() + other();
+}
+int alone() {
+  return 9;
+} // trailing comment
+int tiny() => 4; int tail() => 5;
+void main() => print([Pair().left(), Pair().right(), outer(), alone(), tiny(), tail()]);
+`;
 
-describe('dartProvider.definitionEndPosition', () => {
-  let root: Parser.SyntaxNode | undefined;
+const describeDart = describe.skipIf(!isLanguageAvailable(SupportedLanguages.Dart));
+
+describeDart('dartProvider.definitionEndPosition', () => {
+  let parser: Parser;
+  let root: Parser.SyntaxNode;
 
   beforeAll(async () => {
-    const parser = await loadParser();
-    try {
-      await loadLanguage(SupportedLanguages.Dart);
-    } catch {
-      return; // grammar not installed on this platform
-    }
+    parser = await createParserForLanguage(SupportedLanguages.Dart);
     root = parser.parse(SOURCE).rootNode;
   });
 
@@ -39,35 +51,47 @@ describe('dartProvider.definitionEndPosition', () => {
     dartProvider.definitionEndPosition?.(node, label);
 
   const signature = (type: 'function_signature' | 'method_signature', prefix: string) => {
-    const found = findAll(root as Parser.SyntaxNode, type).find((n) => n.text.startsWith(prefix));
+    const found = root.descendantsOfType(type).find((n) => n.text.startsWith(prefix));
     if (found === undefined) throw new Error(`no ${type} starting with ${prefix}`);
     return found;
   };
 
   it('extends a function signature to the end of its body', () => {
-    if (root === undefined) return;
     expect(endOf(signature('function_signature', 'int top'), 'Function')?.row).toBe(2);
   });
 
   it('extends a method signature across comments to the end of its body', () => {
-    if (root === undefined) return;
     expect(endOf(signature('method_signature', 'int next'), 'Method')?.row).toBe(7);
   });
 
   it('keeps abstract and external declarations at their signature', () => {
-    if (root === undefined) return;
-    for (const declaration of findAll(root, 'declaration')) {
-      expect(endOf(declaration, 'Method')).toBeUndefined();
-    }
-    for (const signature of findAll(root, 'method_signature')) {
-      if (signature.text.startsWith('int next')) continue;
-      expect(endOf(signature, 'Method')).toBeUndefined();
-    }
+    const declarations = root.descendantsOfType('declaration');
+    expect(declarations.map((node) => node.text)).toEqual([
+      'int absent()',
+      'external int outside()',
+    ]);
+    expect(declarations.map((node) => endOf(node, 'Method'))).toEqual([undefined, undefined]);
   });
 
   it('answers only for the label that matches the node kind', () => {
-    if (root === undefined) return;
     expect(endOf(signature('function_signature', 'int top'), 'Method')).toBeUndefined();
     expect(endOf(signature('method_signature', 'int next'), 'Function')).toBeUndefined();
+  });
+
+  it('identifies the exact source of declarations that end on a shared line', async () => {
+    const tree = parser.parse(BOUNDARIES);
+    const slices = tree.rootNode
+      .descendantsOfType(['method_signature', 'function_signature'])
+      .filter((node) => node.parent?.type !== 'method_signature')
+      .flatMap((node) => {
+        const label = node.type === 'method_signature' ? 'Method' : 'Function';
+        const span = endOf(node, label)?.sharedLineSource;
+        return span ? [BOUNDARIES.slice(...span)] : [];
+      });
+    expect(slices).toEqual([
+      'int left() =>\n    8;',
+      'int local() {\n    return 1;\n  }',
+      'int tiny() => 4;',
+    ]);
   });
 });

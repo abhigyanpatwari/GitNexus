@@ -1,17 +1,34 @@
 import type { NodeLabel } from 'gitnexus-shared';
-import type { LanguageProvider } from '../language-provider.js';
+import type { DefinitionEndPosition, LanguageProvider } from '../language-provider.js';
 import type { SyntaxNode } from '../utils/ast-helpers.js';
 
 /**
- * Where a stored definition ends: the provider's own answer when its capture
- * anchors only the signature (Dart keeps a body in a sibling node), otherwise
- * the end of the captured node. Undefined when the definition has no node.
+ * A provider can extend a signature capture through its body. Other captures
+ * end at their syntax node.
  */
 export function definitionEndPosition(
   provider: Pick<LanguageProvider, 'definitionEndPosition'>,
   definitionNode: SyntaxNode | undefined,
   nodeLabel: NodeLabel,
-): SyntaxNode['endPosition'] | undefined {
+): DefinitionEndPosition | undefined {
   if (definitionNode === undefined) return undefined;
   return provider.definitionEndPosition?.(definitionNode, nodeLabel) ?? definitionNode.endPosition;
+}
+
+export function storedDefinitionRange(
+  provider: Pick<LanguageProvider, 'definitionEndPosition'>,
+  node: SyntaxNode | undefined,
+  label: NodeLabel,
+  startLine: number,
+  mapRow: (row: number) => number,
+) {
+  const end = definitionEndPosition(provider, node, label);
+  if (!end) return { endLine: startLine };
+  if (node && end.sharedLineSource) {
+    // The change detector attributes whole lines. Keep every line of the
+    // original capture and extend it only through unshared body lines.
+    const lastRow = Math.max(node.endPosition.row, end.row - 1);
+    return { endLine: mapRow(lastRow), sharedLineSource: end.sharedLineSource };
+  }
+  return { endLine: mapRow(end.row) };
 }

@@ -83,6 +83,23 @@ const dartEnclosingFunctionFinder = (
   return funcName ? { funcName, label } : null;
 };
 
+/** Local function bodies can be the last child of several grammar wrappers. */
+function hasFollowingCodeOnLine(body: SyntaxNode): boolean {
+  const row = body.endPosition.row;
+  let current: SyntaxNode | null = body;
+  while (current?.endPosition.row === row) {
+    const next: SyntaxNode | null = current.nextNamedSibling;
+    if (next === null) {
+      current = current.parent;
+      continue;
+    }
+    if (next.startPosition.row !== row) return false;
+    if (!next.isExtra) return true;
+    current = next;
+  }
+  return false;
+}
+
 export const dartProvider = defineLanguage({
   rename: dartRenameProvider,
   id: SupportedLanguages.Dart,
@@ -134,7 +151,9 @@ export const dartProvider = defineLanguage({
       (label === 'Function' && node.type === 'function_signature') ||
       (label === 'Method' && node.type === 'method_signature')
     ) {
-      return findFunctionBody(node)?.endPosition;
+      const body = findFunctionBody(node);
+      if (!body || !hasFollowingCodeOnLine(body)) return body?.endPosition;
+      return { ...body.endPosition, sharedLineSource: [node.startIndex, body.endIndex] as const };
     }
     return undefined;
   },
