@@ -155,10 +155,14 @@ describe('Kotlin scope captures', () => {
 });
 
 describe('Kotlin package-qualified call bindings (#3498 follow-up)', () => {
-  /** Every interpreted type binding for `x`, as `rawTypeName/source`. */
+  /** Every interpreted type binding for `x`, as `rawTypeName/source`. An
+   *  untyped binding (#4483) gives `x` no type, so it is left out. */
   function bindingsOfX(source: string): string[] {
     return emitKotlinScopeCaptures(source, 'fixture.kt')
-      .filter((match) => match['@type-binding.name']?.text === 'x')
+      .filter(
+        (match) =>
+          match['@type-binding.name']?.text === 'x' && match['@type-binding.untyped'] === undefined,
+      )
       .map((match) => interpretKotlinTypeBinding(match))
       .filter((binding) => binding !== null)
       .map((binding) => `${binding.rawTypeName}/${binding.source}`)
@@ -200,6 +204,40 @@ describe('Kotlin package-qualified call bindings (#3498 follow-up)', () => {
     ['this', 'fun f() { val x = this.make() }'],
   ])('binds nothing when the head is %s', (_label, source) => {
     expect(bindingsOfX(source)).toEqual([]);
+  });
+});
+
+describe('Kotlin locals of unknown type (#4483)', () => {
+  /** The untyped bindings of `x`, by the text of their anchor. */
+  function untypedOfX(source: string): string[] {
+    return captureTexts(source)
+      .filter(
+        (match) =>
+          match['@type-binding.name'] === 'x' && match['@type-binding.untyped'] !== undefined,
+      )
+      .map((match) => match['@type-binding.annotation'] ?? '');
+  }
+
+  it.each([
+    [
+      'an if expression',
+      'fun f(x: A, a: B, b: B) { val x = if (c) a else b }',
+      'val x = if (c) a else b',
+    ],
+    ['an elvis', 'fun f(x: A, a: B?, b: B) { val x = a ?: b }', 'val x = a ?: b'],
+    ['a destructuring', 'fun f(x: A) { val (x, y) = load() }', 'val (x, y) = load()'],
+    ['a block local', 'fun f(x: A) { if (c) { val x = a!! } }', 'val x = a!!'],
+  ])('binds %s with no type, so it hides the parameter', (_label, source, anchor) => {
+    expect(untypedOfX(source)).toEqual([anchor]);
+  });
+
+  it.each([
+    ['a written type', 'fun f(x: A) { val x: B = make() }'],
+    ['a call the query types by its callee', 'fun f(x: A) { val x = load() }'],
+    ['a package-qualified call', 'fun f(x: A) { val x = kqfmod.make() }'],
+    ['a destructured written type', 'fun f(x: A) { val (x: B, y) = load() }'],
+  ])('leaves %s typed', (_label, source) => {
+    expect(untypedOfX(source)).toEqual([]);
   });
 });
 

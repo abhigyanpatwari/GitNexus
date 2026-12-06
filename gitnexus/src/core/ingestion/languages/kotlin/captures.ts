@@ -1368,7 +1368,7 @@ function synthesizeKotlinLocalAssignmentBindings(
         if (loop?.type !== 'for_statement') continue;
         const names = kotlinDeclaredNames(loop);
         const type = names.length === 1 ? binderTypes.loops.get(loop.id) : undefined;
-        for (const name of names) declare(name, type ?? undefined, node.endPosition);
+        for (const name of names) declare(name.text, type ?? undefined, node.endPosition);
         continue;
       }
       if (node.type === 'lambda_literal') {
@@ -1386,13 +1386,32 @@ function synthesizeKotlinLocalAssignmentBindings(
       const inferred = inferKotlinPropertyType(prop, localTypes, returnTypes, classMembers);
       const end = kotlinLocalScopeEnd(prop, fnNode, scopeNodes);
       if (inferred === null) {
-        // Declared with a type not known here: it still hides an outer one.
-        for (const name of kotlinDeclaredNames(prop)) declare(name, undefined, end);
+        // Confined like any other local in a nested block (#4483).
+        const extent = kotlinLocalBlockExtent(prop, scopeNodes);
+        const confined = extent === null ? {} : { '@type-binding.extent': extent };
         const qualified = kotlinPackageQualifiedCallBinding(prop);
-        if (qualified !== null) {
-          // Confined like any other local in a nested block (#4483).
-          const extent = kotlinLocalBlockExtent(prop, scopeNodes);
-          out.push(extent === null ? qualified : { ...qualified, '@type-binding.extent': extent });
+        // The query's constructor match or the qualified call types the local.
+        const typedElsewhere = qualified !== null || kotlinCallsPlainName(prop);
+        if (qualified !== null) out.push({ ...qualified, ...confined });
+        for (const name of kotlinDeclaredNames(prop)) {
+          // Its type is not known here, unless a destructured variable writes
+          // one; either way it hides an outer declaration of its name.
+          const written = name.parent?.namedChildren.find((c) => isKotlinTypeNode(c));
+          declare(name.text, written?.text, end);
+          if (typedElsewhere) continue;
+          // It owns its name over its span, typed or not, so a call on it
+          // never reads the type of a parameter it hides (#4483).
+          out.push({
+            '@type-binding.annotation': nodeToCapture('@type-binding.annotation', prop),
+            '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+            ...(written === undefined
+              ? {
+                  '@type-binding.type': syntheticCapture('@type-binding.type', name, name.text),
+                  '@type-binding.untyped': syntheticCapture('@type-binding.untyped', name, ''),
+                }
+              : { '@type-binding.type': nodeToCapture('@type-binding.type', written) }),
+            ...confined,
+          });
         }
         continue;
       }
@@ -1426,9 +1445,9 @@ function comparePoints(a: Point, b: Point): number {
   return a.row - b.row || a.column - b.column;
 }
 
-/** The names a `val`/`var` or a `for` loop declares, destructured or not. */
-function kotlinDeclaredNames(node: SyntaxNode): string[] {
-  const names: string[] = [];
+/** The name nodes a `val`/`var` or a `for` loop declares, destructured or not. */
+function kotlinDeclaredNames(node: SyntaxNode): SyntaxNode[] {
+  const names: SyntaxNode[] = [];
   for (const child of node.namedChildren) {
     const variables =
       child.type === 'variable_declaration'
@@ -1438,10 +1457,21 @@ function kotlinDeclaredNames(node: SyntaxNode): string[] {
           : [];
     for (const variable of variables) {
       const name = variable.namedChildren.find((c) => c.type === 'simple_identifier');
-      if (name !== undefined && name.text !== '_') names.push(name.text);
+      if (name !== undefined && name.text !== '_') names.push(name);
     }
   }
   return names;
+}
+
+/** `val x = f(...)`, which the query's constructor match types by the callee `f`. */
+function kotlinCallsPlainName(prop: SyntaxNode): boolean {
+  return (
+    prop.namedChildren.some((c) => c.type === 'variable_declaration') &&
+    prop.namedChildren.some(
+      (c) =>
+        c.type === 'call_expression' && c.namedChildren.some((n) => n.type === 'simple_identifier'),
+    )
+  );
 }
 
 /** The parameter of `catch (e: T)`: its name and its written type. */

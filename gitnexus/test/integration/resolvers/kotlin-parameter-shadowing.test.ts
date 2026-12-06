@@ -107,6 +107,35 @@ fun finallyLeak(l: KAddress) {
     }
     l.after()
 }
+
+fun pairOf(a: KUser, b: KUser): Pair<KUser, KUser> = Pair(a, b)
+
+// A local whose value has no type known here still owns the name: a call on
+// it reads neither the parameter's type nor any other.
+fun untypedLocal(l: KAddress, flag: Boolean, a: KUser, b: KUser) {
+    l.before()
+    val l = if (flag) a else b
+    l.save()
+}
+
+fun untypedBlockLocal(l: KAddress, flag: Boolean, a: KUser?, b: KUser) {
+    l.before()
+    if (flag) {
+        val l = a ?: b
+        l.inside()
+    }
+    l.after()
+}
+
+fun destructuredLocal(l: KAddress, a: KUser, b: KUser) {
+    val (l, m) = pairOf(a, b)
+    l.save()
+}
+
+fun typedDestructuredLocal(l: KAddress, a: KUser, b: KUser) {
+    val (l: KUser, m) = pairOf(a, b)
+    l.save()
+}
 `;
 
 const user = (method: string) => `Method:${FILE}:KUser.${method}#0`;
@@ -132,6 +161,10 @@ const ROWS: ReadonlyArray<{ name: string; targets: readonly string[] }> = [
     name: 'finallyLeak',
     targets: [address('before'), address('inside'), user('save'), address('after')],
   },
+  { name: 'untypedLocal', targets: [address('before')] },
+  { name: 'untypedBlockLocal', targets: [address('before'), address('after')] },
+  { name: 'destructuredLocal', targets: [`Function:${FILE}:pairOf`] },
+  { name: 'typedDestructuredLocal', targets: [`Function:${FILE}:pairOf`, user('save')] },
 ];
 
 describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip)(
