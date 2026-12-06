@@ -2180,8 +2180,13 @@ const CASES: readonly LanguageCase[] = [
 describe('parameter-name shadowing across languages (#4483)', () => {
   const results = new Map<string, PipelineResult>();
 
-  /** Optional grammars (Kotlin, Swift) skip their rows when not installed. */
+  /**
+   * Only the optional grammars (Kotlin, Swift) skip their rows when not
+   * installed; a required grammar that fails to load fails its rows.
+   */
+  const OPTIONAL = new Set<string>([SupportedLanguages.Kotlin, SupportedLanguages.Swift]);
   const skipped = (testCase: LanguageCase): boolean =>
+    OPTIONAL.has(testCase.language) &&
     optionalGrammarGate(testCase.language as SupportedLanguages).skip;
 
   beforeAll(async () => {
