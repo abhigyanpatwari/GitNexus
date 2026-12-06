@@ -145,6 +145,33 @@ describe('watch path selection', () => {
     expect(ignored(path.resolve(repoPath, '..', 'outside.ts'))).toBe(true);
   });
 
+  it('respects nested gitignore scope and GitNexus overrides', async () => {
+    await fs.mkdir(path.join(repoPath, 'pkg'));
+    await fs.writeFile(path.join(repoPath, '.gitignore'), '*.tmp.ts\n');
+    await fs.writeFile(
+      path.join(repoPath, 'pkg', '.gitignore'),
+      '!*.tmp.ts\nblocked.ts\noverridden.ts\n!node_modules/\n',
+    );
+    await fs.writeFile(
+      path.join(repoPath, '.gitnexusignore'),
+      'pkg/excluded.tmp.ts\n!pkg/overridden.ts\n',
+    );
+
+    const ignore = await createWatchIgnorePredicate(repoPath, { noGitignore: false });
+    expect(ignore('pkg/keep.tmp.ts')).toBe(false);
+    expect(ignore('pkg/excluded.tmp.ts')).toBe(true);
+    expect(ignore('other/keep.tmp.ts')).toBe(true);
+    expect(ignore('pkg/blocked.ts')).toBe(true);
+    expect(ignore('other/blocked.ts')).toBe(false);
+    expect(ignore('pkg/overridden.ts')).toBe(false);
+    expect(ignore('pkg/node_modules', true)).toBe(true);
+
+    const ignoreWithoutGit = await createWatchIgnorePredicate(repoPath, { noGitignore: true });
+    expect(ignoreWithoutGit('pkg/blocked.ts')).toBe(false);
+    expect(ignoreWithoutGit('other/keep.tmp.ts')).toBe(false);
+    expect(ignoreWithoutGit('pkg/excluded.tmp.ts')).toBe(true);
+  });
+
   it('does not partially mutate environment state when a reloaded config is invalid', async () => {
     const names = [
       'GITNEXUS_MAX_FILE_SIZE',

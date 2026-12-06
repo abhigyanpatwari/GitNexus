@@ -26,11 +26,25 @@ process.on('unhandledRejection', (reason) => {
 });
 
 export const serveCommand = async (options?: { port?: string; host?: string }) => {
-  const port = Number(options?.port ?? 4747);
   // Default to 'localhost' so the OS decides whether to bind to 127.0.0.1 or
   // ::1 based on system configuration, avoiding spurious CORS errors when the
   // hosted frontend at gitnexus.vercel.app connects to localhost.
   const host = options?.host ?? 'localhost';
+
+  // Validate before createServer: a non-numeric port otherwise runs the full
+  // server setup and then fails inside listen() with "Received type number
+  // (NaN)", and port 0 binds a random port while printing ":0".
+  const rawPort = (options?.port ?? '4747').trim();
+  const port = /^\d+$/.test(rawPort) ? Number(rawPort) : Number.NaN;
+  if (!(port >= 1 && port <= 65535)) {
+    cliErrorKey(
+      'serve.startFailed',
+      { message: `--port must be an integer between 1 and 65535 (got "${options?.port ?? ''}")` },
+      { port: options?.port, host },
+    );
+    flushLoggerSync();
+    process.exit(1);
+  }
 
   try {
     await createServer(port, host);
