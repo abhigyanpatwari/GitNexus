@@ -378,10 +378,11 @@ describe('chat history on connect (#432)', () => {
     await connectBackend();
 
     // Two indexes of one repo path differ only by branch, so the branch must
-    // reach the key here as it does on a repo switch.
+    // reach the key here as it does on a repo switch. The server URL is pinned
+    // too: an empty one yields an empty key, which disables chat history.
     await waitFor(() =>
       expect(chatMocks.restoreChatHistory).toHaveBeenCalledWith(
-        expect.any(String),
+        'http://localhost:4747',
         '/workspace/demo',
         'release',
       ),
