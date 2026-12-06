@@ -676,13 +676,16 @@ def _run_with_linux_subreaper(
     *,
     timeout: float,
     terminate_grace: float,
+    wait_for_ready: bool = False,
 ) -> dict[str, object]:
     """Run ``run_managed`` under a temporary subreaper holding any zombie descendant."""
     eval_root = Path(__file__).resolve().parents[1]
     # Execute in an isolated Python process so PR_SET_CHILD_SUBREAPER stays scoped.
     helper = f"""
-import ctypes, json, os, sys
+import ctypes, json, os, sys, threading, time
 from pathlib import Path
+from types import SimpleNamespace
+from workflow_bench import process_control
 from workflow_bench.process_control import run_managed
 
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -690,24 +693,51 @@ PR_SET_CHILD_SUBREAPER = 36
 if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
     raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
 
+extra_kwargs = dict()
+if {wait_for_ready!r}:
+    # Gate the timeout deadline on an explicit stdout handshake so runner startup latency cannot race setup.
+    ready_event = threading.Event()
+    never_cancel = threading.Event()
+    clock_state = SimpleNamespace(ready_at=None)
+    buf = bytearray()
+    real_monotonic = time.monotonic
+    started_at = real_monotonic()
+
+    def gated_monotonic() -> float:
+        ready_at = clock_state.ready_at
+        if ready_at is not None and ready_event.is_set():
+            return real_monotonic() - ready_at
+        elapsed = real_monotonic() - started_at
+        return elapsed if elapsed > 10.0 else 0.0
+
+    def observe_stdout(chunk: bytes) -> None:
+        buf.extend(chunk)
+        if b"ready" in buf and clock_state.ready_at is None:
+            clock_state.ready_at = real_monotonic()
+            ready_event.set()
+
+    process_control.time = SimpleNamespace(monotonic=gated_monotonic, sleep=time.sleep)
+    extra_kwargs = dict(cancel_event=never_cancel, stdout_observer=observe_stdout)
+
 try:
     result = run_managed(
         [sys.executable, "-c", {child_script!r}],
         timeout={timeout!r},
         terminate_grace={terminate_grace!r},
+        **extra_kwargs,
     )
     gc_pid = int(Path({str(ready_file)!r}).read_text())
     stat_text = Path(f"/proc/{{gc_pid}}/stat").read_text()
     gc_state = stat_text[stat_text.rfind(")") + 1 :].split()[0]
     os.waitpid(gc_pid, 0)
-    print(json.dumps({{
-        "state": result.state,
-        "returncode": result.returncode,
-        "timed_out": result.timed_out,
-        "forced_kill": result.forced_kill,
-        "ok": result.ok,
-        "gc_state": gc_state,
-    }}))
+    print(json.dumps(dict(
+        state=result.state,
+        returncode=result.returncode,
+        timed_out=result.timed_out,
+        forced_kill=result.forced_kill,
+        ok=result.ok,
+        gc_state=gc_state,
+    )))
 finally:
     libc.prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
 """
@@ -730,17 +760,16 @@ def test_delayed_reaper_zombie_only_group_exits_without_false_forced_kill(tmp_pa
     """An already-exited descendant held waitable as a zombie must not trigger forced-kill."""
     ready_file = tmp_path / "zombie-pid"
     child_script = f"""
-import os, subprocess, sys
+import os
 from pathlib import Path
-gc = subprocess.Popen(
-    [sys.executable, "-c", "pass"],
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-)
-Path({str(ready_file)!r}).write_text(str(gc.pid))
-os.waitid(os.P_PID, gc.pid, os.WEXITED | os.WNOWAIT)
-# Skip Popen.__del__ reaping on interpreter shutdown so the zombie stays waitable for the subreaper.
+gc_pid = os.fork()
+if gc_pid == 0:
+    os._exit(0)
+os.waitid(os.P_PID, gc_pid, os.WEXITED | os.WNOWAIT)
+ready = Path({str(ready_file)!r})
+staged = ready.with_suffix(".tmp")
+staged.write_text(str(gc_pid))
+staged.replace(ready)
 os._exit(0)
 """
     payload = _run_with_linux_subreaper(ready_file, child_script, timeout=5, terminate_grace=0.1)
@@ -756,21 +785,28 @@ def test_timeout_zombie_only_descendant_keeps_cooperative_timeout_state(tmp_path
     """A zombie-only group remaining after SIGTERM grace must stay timeout, not forced-kill."""
     ready_file = tmp_path / "timeout-zombie-pid"
     child_script = f"""
-import os, signal, subprocess, sys, time
+import os, signal, time
 from pathlib import Path
 signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
-gc = subprocess.Popen(
-    [sys.executable, "-c", "pass"],
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-)
-Path({str(ready_file)!r}).write_text(str(gc.pid))
-os.waitid(os.P_PID, gc.pid, os.WEXITED | os.WNOWAIT)
+gc_pid = os.fork()
+if gc_pid == 0:
+    os._exit(0)
+os.waitid(os.P_PID, gc_pid, os.WEXITED | os.WNOWAIT)
+ready = Path({str(ready_file)!r})
+staged = ready.with_suffix(".tmp")
+staged.write_text(str(gc_pid))
+staged.replace(ready)
+os.write(1, b"ready\\n")
 while True:
     time.sleep(0.05)
 """
-    payload = _run_with_linux_subreaper(ready_file, child_script, timeout=0.15, terminate_grace=0.1)
+    payload = _run_with_linux_subreaper(
+        ready_file,
+        child_script,
+        timeout=0.15,
+        terminate_grace=0.1,
+        wait_for_ready=True,
+    )
     assert payload["gc_state"] == "Z"
     assert payload["state"] == "timeout"
     assert payload["timed_out"] is True
