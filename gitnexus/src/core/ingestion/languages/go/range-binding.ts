@@ -148,12 +148,14 @@ type RangeVariableType = { readonly rawName: string; readonly declaredSpelling?:
  * slice type, say) keeps the old reading: the last variable takes the element.
  *
  * The kind comes from `declaredSpelling`: capture normalization has already
- * reduced `rawName` to the element (`map[Key]Val` to `Val`).
+ * reduced `rawName` to the element (`map[Key]Val` to `Val`). A collection
+ * typed by a call that returns several values (`([]T, error)`) has the first
+ * result's kind, the result `rawName` was reduced from.
  */
 function rangeVariableTypes(collection: TypeRef, arity: number): readonly RangeVariableType[] {
   const element = extractElementType(collection);
   const value: RangeVariableType = element === null ? null : { rawName: element };
-  const spelling = (collection.declaredSpelling ?? collection.rawName).trim();
+  const spelling = firstResultSpelling((collection.declaredSpelling ?? collection.rawName).trim());
   const key = goMapTypeParts(spelling)?.key;
   if (key !== undefined) {
     const rawName = normalizeGoTypeName(key);
@@ -163,6 +165,15 @@ function rangeVariableTypes(collection: TypeRef, arity: number): readonly RangeV
   if (spelling === 'string') return [null, null];
   if (/^(?:<-\s*)?chan\b/.test(spelling)) return [value];
   return arity >= 2 ? [null, value] : [value];
+}
+
+/**
+ * The first result of a result list `(T, U)`, split as `normalizeGoReturnType`
+ * splits it; any other spelling unchanged.
+ */
+function firstResultSpelling(spelling: string): string {
+  if (!spelling.startsWith('(') || !spelling.includes(',')) return spelling;
+  return spelling.slice(1, spelling.indexOf(',')).trim();
 }
 
 /**

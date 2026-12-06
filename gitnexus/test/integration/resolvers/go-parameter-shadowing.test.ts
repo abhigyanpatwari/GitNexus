@@ -326,6 +326,35 @@ func paramGenericKeyMap(mm map[Box[int]]Val) {
 	}
 }
 
+func LoadUsers() ([]GUser, error)   { return nil, nil }
+func LoadMap() (map[Key]Val, error) { return nil, nil }
+
+func multiResultSliceIndex(l GAddress) {
+	xs, err := LoadUsers()
+	for l := range xs {
+		l.Save()
+	}
+	l.After()
+	_ = err
+}
+
+func multiResultMapKey() {
+	mm, err := LoadMap()
+	for k := range mm {
+		k.Save()
+	}
+	_ = err
+}
+
+func multiResultMapKeyValue() {
+	mm, err := LoadMap()
+	for k, v := range mm {
+		k.Save()
+		v.Save()
+	}
+	_ = err
+}
+
 func blockShortDecl(l GUser) {
 	if true {
 		l.Before()
@@ -635,6 +664,17 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     expect(methodTargets('makeGenericKeyMap')).toEqual([method('Val.Save')]);
     expect(methodTargets('makeArrayKeyMap')).toEqual([method('Val.Save')]);
     expect(methodTargets('paramGenericKeyMap')).toEqual([method('Val.Save')]);
+  });
+
+  it('a range over the first result of a multi-value call reads that result kind', () => {
+    // `xs, err := LoadUsers()` holds the `[]GUser` of `([]GUser, error)`: one
+    // variable is its int index, as over any slice.
+    expect(methodTargets('multiResultSliceIndex')).toEqual([method('GAddress.After')]);
+    expect(methodTargets('multiResultMapKey')).toEqual([method('Key.Save')]);
+    expect(methodTargets('multiResultMapKeyValue')).toEqual([
+      method('Key.Save'),
+      method('Val.Save'),
+    ]);
   });
 
   /** The caller id of the closure `outer` assigns to `name`: `outer.name@row:col`, 0-based. */
