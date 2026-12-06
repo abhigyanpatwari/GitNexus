@@ -331,6 +331,24 @@ function isTsVariableWrite(anchor: SyntaxNode): boolean {
   );
 }
 
+/**
+ * Mark every type fact of a `var` that redeclares a parameter of its own
+ * function (`function f(x: Base) { var x = new Sub(); }`, `for (var x of xs)`)
+ * a write: `var` is function-scoped, so it names the parameter's variable,
+ * which keeps its declared type (#4483). `sites` are the declared names'
+ * ranges, decided against the parameter claims (`synthesizeTsLocalImports`).
+ */
+function markParameterRedeclarations(out: CaptureMatch[], sites: ReadonlySet<string>): void {
+  if (sites.size === 0) return;
+  for (let i = 0; i < out.length; i++) {
+    const match = out[i]!;
+    const name = match['@type-binding.name'];
+    if (name === undefined || match['@type-binding.write'] !== undefined) continue;
+    if (!sites.has(sourceRangeKey(name.range))) continue;
+    out[i] = { ...match, '@type-binding.write': { ...name, name: '@type-binding.write', text: '' } };
+  }
+}
+
 /** The class-field declaration node a field `@type-binding.*` match anchors on
  *  in TypeScript/TSX. JavaScript spells the same construct `field_definition`
  *  and passes its own set in — the predicate below is shared because both
@@ -1337,6 +1355,7 @@ export function emitTsScopeCaptures(
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
   const declaredCastSites = synthesizeWrappedConstructorBindings(tree.rootNode, out);
+  markParameterRedeclarations(out, localImports.parameterRedeclarations);
   return preferDeclaredTypesInConstructorCasts(out, declaredCastSites);
 }
 

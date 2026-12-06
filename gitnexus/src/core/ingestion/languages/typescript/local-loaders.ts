@@ -886,6 +886,9 @@ export interface LocalImportFacts {
     savedAt?: number;
     globalUndefined?: boolean;
   }[];
+  /** Name ranges (`sourceRangeKey`) of the `var` declarations that redeclare
+   *  a parameter of their own function (#4483). */
+  readonly parameterRedeclarations: ReadonlySet<string>;
 }
 
 /**
@@ -937,7 +940,8 @@ export function synthesizeTsLocalImports(
     }
   }
   const module = scopes.get(scopeKey(rangeOf(root), 'Module'));
-  if (!module) return { validRequireCalls: new Map(), wrapperWrites: [] };
+  if (!module)
+    return { validRequireCalls: new Map(), wrapperWrites: [], parameterRedeclarations: new Set() };
 
   const add = (
     scope: LexicalScope,
@@ -956,6 +960,17 @@ export function synthesizeTsLocalImports(
       });
     }
   };
+  const parameterNames = new Map<LexicalScope, Set<string>>();
+  const parameterRedeclarations = new Set<string>();
+  // A `var` that names a parameter of its own function declares nothing: the
+  // parameter's claim already owns that one variable, which keeps the
+  // parameter's declared type (#4483). Remember the name for its type facts.
+  const undeclaredByVar = (owner: LexicalScope, names: readonly SyntaxNode[]) =>
+    names.filter((name) => {
+      if (!isParameter(owner, canonicalTypeScriptName(name.text), parameterNames)) return true;
+      parameterRedeclarations.add(rangeKey(rangeOf(name)));
+      return false;
+    });
   const pending: Array<{ node: SyntaxNode; parent: LexicalScope }> = [
     { node: root, parent: module },
   ];
@@ -1018,7 +1033,7 @@ export function synthesizeTsLocalImports(
       add(
         owner,
         anchor,
-        declared,
+        node.parent?.type === 'variable_declaration' ? undeclaredByVar(owner, declared) : declared,
         uninitializedVar ? { hoisted: true } : { availableFrom: atEnd(node) },
       );
       if (uninitializedVar) {
@@ -1040,12 +1055,10 @@ export function synthesizeTsLocalImports(
     } else if (node.type === 'for_in_statement') {
       const kind = node.childForFieldName('kind')?.text;
       const pattern = node.childForFieldName('left');
-      if (kind)
-        add(
-          kind === 'var' ? functionOwner(current) : current,
-          pattern ?? node,
-          boundNames(pattern),
-        );
+      if (kind === 'var') {
+        const owner = functionOwner(current);
+        add(owner, pattern ?? node, undeclaredByVar(owner, boundNames(pattern)));
+      } else if (kind) add(current, pattern ?? node, boundNames(pattern));
       if (kind === undefined || kind === 'var')
         recordWrite(node, kind === 'var' ? functionOwner(current) : current, pattern);
     } else if (node.type === 'class') {
@@ -1496,5 +1509,5 @@ export function synthesizeTsLocalImports(
     };
   }
   if (registrationHandles) omitRegistrationFunctions(root, registrationHandles, out, cachedTree);
-  return { validRequireCalls, wrapperWrites };
+  return { validRequireCalls, wrapperWrites, parameterRedeclarations };
 }

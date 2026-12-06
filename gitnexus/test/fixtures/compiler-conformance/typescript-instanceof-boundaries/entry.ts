@@ -181,3 +181,12 @@ export function declaredLoopWrite(value: Base, values: Second[]) {
   for (value of values) {}
   value.run();
 }
+// `var` redeclares the parameter: one variable, which keeps its declared Base.
+export function declaredVarRedeclare(value: Base) {
+  var value = new Second();
+  value.run();
+}
+export function declaredForVarRedeclare(value: Base, values: Second[]) {
+  for (var value of values) {}
+  value.run();
+}
