@@ -118,7 +118,11 @@ import {
 import type { KnowledgeGraph } from '../../graph/types.js';
 import type { PipelineOptions } from '../pipeline.js';
 import fs from 'node:fs';
-import { heapPressureRemedy, memoryAutopilotDisabled } from '../utils/effective-ram.js';
+import {
+  formatHeapSize,
+  heapPressureRemedy,
+  memoryAutopilotDisabled,
+} from '../utils/effective-ram.js';
 import path from 'node:path';
 import v8 from 'node:v8';
 
@@ -676,8 +680,8 @@ export async function runChunkedParseAndResolve(
   const heapLimitBytes = v8.getHeapStatistics().heap_size_limit;
   if (projectedHeapNeedBytes > heapLimitBytes * PREFLIGHT_WARN_FRACTION) {
     logger.warn(
-      `Large repository: analyzing ${parseableScanned.length} files needs roughly ${Math.round(projectedHeapNeedBytes / 1024 / 1024 / 1024)}GB of memory, ` +
-        `but Node is limited to ${Math.round(heapLimitBytes / 1024 / 1024 / 1024)}GB — analyze may stop early. ${heapPressureRemedy(heapLimitBytes)}`,
+      `Large repository: analyzing ${parseableScanned.length} files needs roughly ${formatHeapSize(projectedHeapNeedBytes)} of memory, ` +
+        `but Node is limited to ${formatHeapSize(heapLimitBytes)} — analyze may stop early. ${heapPressureRemedy(heapLimitBytes)}`,
     );
   }
 
@@ -1983,6 +1987,12 @@ export async function runChunkedParseAndResolve(
       nodeStartLine: (id) => {
         const n = graph.getNode(id);
         return typeof n?.properties.startLine === 'number' ? n.properties.startLine : undefined;
+      },
+      // Fresh and cached parse-worker results carry callable start columns in memory.
+      // Routes use them before persisting handlerSymbolId and the HANDLES_ROUTE edge.
+      nodeStartColumn: (id) => {
+        const n = graph.getNode(id);
+        return typeof n?.properties.startColumn === 'number' ? n.properties.startColumn : undefined;
       },
     },
     selectedRoutes,
