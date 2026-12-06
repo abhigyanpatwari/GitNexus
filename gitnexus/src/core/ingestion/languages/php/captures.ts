@@ -1648,8 +1648,10 @@ function memoized<K, V>(cache: Map<K, V>, key: K, compute: () => V): V {
  * An arm that ends the function (`phpEnds`) never reaches the join, so the
  * rebinding does not continue past it, except into the `catch` and `finally`
  * clauses of an enclosing `try`: those can run after any part of its body,
- * so they see a rebinding there untyped. After the `try` it keeps its type
- * when no handler falls through.
+ * so they see a rebinding there untyped (a handler does not see the body's
+ * last statement, which nothing can interrupt after it ran). After the `try`
+ * it keeps its type when no handler falls through and no `finally` writes
+ * the name.
  *
  * One exception: when every arm of an `if` with an `else` that reaches the
  * join ends by constructing the same class into the name, the rebinding that
@@ -1700,27 +1702,50 @@ function confineBranchRebinding(
   ];
   // The rebinding can still hold where the current arm ends normally.
   let reaches = true;
+  // It holds, typed, after the statement of the level below.
+  let typedAfter = false;
   for (const [index, level] of levels.entries()) {
     const outer = levels[index + 1]?.arm;
     if (level.kind === 'try') {
-      out.push(continuation(level.arm, false, level.statement));
-      // The body's last write, when it assigns the name outright, is what a
-      // completed body leaves: an earlier rebinding does not get past it.
-      const last = phpFinalWrite(level.arm, name, memo)?.firstNamedChild;
-      const ownsEnd = last?.id === declaration.id;
+      const handlers = phpCatchClauses(level.statement);
+      const cleanup = level.statement.namedChildren.find(
+        (clause) => clause.type === 'finally_clause',
+      );
+      // A handler runs only after something in the body threw. Nothing in the
+      // body runs after its last statement, so when that is the rebinding the
+      // handlers see what the name held before it. `finally` also runs after
+      // a completed body: it sees the rebinding untyped either way.
+      const statements = level.arm.namedChildren.filter((child) => child.type !== 'comment');
+      const tail =
+        index === 0 && statements[statements.length - 1]?.firstNamedChild?.id === declaration.id;
+      if (!tail) out.push(continuation(level.arm, false, level.statement));
+      else if (cleanup !== undefined)
+        out.push(continuation(handlers[handlers.length - 1] ?? level.arm, false, level.statement));
+      // A completed body leaves the rebinding, typed, when the body's last
+      // write of the name is the rebinding itself or the statement of the
+      // level below, which leaves it typed. A last write that assigns the
+      // name outright overwrites an earlier rebinding.
+      const last = phpFinalWrite(level.arm, name, memo);
+      const ownsEnd =
+        index === 0
+          ? last?.firstNamedChild?.id === declaration.id
+          : typedAfter && last?.id === levels[index - 1].statement.id;
+      const lastExpression = last?.firstNamedChild;
       const overwritten =
         !ownsEnd &&
-        last?.type === 'assignment_expression' &&
-        last.childForFieldName('left')?.text === name;
+        lastExpression?.type === 'assignment_expression' &&
+        lastExpression.childForFieldName('left')?.text === name;
       const bodyReaches = reaches && !overwritten && !phpEnds(level.arm, memo);
-      const handlersReach = phpCatchClauses(level.statement).some(
-        (clause) => !phpEnds(clause, memo),
-      );
-      reaches = bodyReaches || handlersReach;
-      if (reaches)
-        out.push(continuation(level.statement, ownsEnd && bodyReaches && !handlersReach, outer));
+      const handlersReach = handlers.some((clause) => !phpEnds(clause, memo));
+      // A `finally` that writes the name decides what it holds after the `try`.
+      reaches =
+        (bodyReaches || handlersReach) &&
+        !(cleanup !== undefined && phpWritesVariable(cleanup, name));
+      typedAfter = ownsEnd && bodyReaches && !handlersReach;
+      if (reaches) out.push(continuation(level.statement, typedAfter, outer));
       continue;
     }
+    typedAfter = false;
     if (level.kind === 'catch') {
       reaches &&= !phpEnds(level.arm, memo);
       // A handler that returns or throws still runs `finally`.
@@ -1746,6 +1771,7 @@ function confineBranchRebinding(
     // stops here.
     if (typed && (index > 0 || !phpEndsWithWrite(level.arm, declaration, name, memo))) break;
     out.push(continuation(level.join, typed, outer));
+    typedAfter = typed;
   }
   return out;
 }

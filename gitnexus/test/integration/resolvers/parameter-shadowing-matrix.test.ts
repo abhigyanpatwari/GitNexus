@@ -649,6 +649,12 @@ function armLoopBreakReturns(Address $l, bool $c, array $xs) { if ($c) { $l = ne
 function doSwitchBreak(Address $l, bool $c, int $x) { do { switch ($x) { case 1: risky(); break; } $l = new HUser(); } while ($c); $l->save(); }
 function doInnerContinue(Address $l, bool $c, array $xs) { do { foreach ($xs as $x) { continue; } $l = new HUser(); } while ($c); $l->save(); }
 function doBreakOuter(Address $l, bool $c, array $xs) { do { foreach ($xs as $x) { break 2; } $l = new HUser(); } while ($c); $l->save(); }
+function tryNestedFinally(Address $l) { try { try { risky(); $l = new HUser(); } finally { risky(); } } catch (HErr $e) { return; } $l->save(); }
+function tryIfElseBody(Address $l, bool $c) { try { risky(); if ($c) { $l = new HUser(); } else { $l = new HUser(); } } catch (HErr $e) { return; } $l->save(); }
+function tryTailCatch(Address $l) { try { risky(); $l = new HUser(); } catch (HErr $e) { return $l->save(); } }
+function tryTailThenFinally(Address $l) { try { risky(); $l = new HUser(); } catch (HErr $e) { $l->before(); } finally { $l->after(); } }
+function tryFinallyWrites(Address $l) { try { risky(); $l = new HUser(); } finally { $l = new HErr(); } $l->save(); }
+function tryFinallyMayWrite(Address $l, bool $d) { try { risky(); $l = new HUser(); } finally { if ($d) { $l = new HErr(); } } $l->save(); }
 `;
 const phpM =(name: string) => `Method:${PHP_FILE}:${name}#0`;
 
@@ -1640,6 +1646,51 @@ const CASES: readonly LanguageCase[] = [
         name: 'do-break-two-before-rebind-untyped',
         callerId: `Function:${PHP_FILE}:doBreakOuter`,
         targets: [`Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // Only a completed body reaches the code after the try, and it leaves
+        // the rebinding however deep in the body it sits.
+        name: 'try-body-nested-try-rebind-keeps-type-after-try',
+        callerId: `Function:${PHP_FILE}:tryNestedFinally`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save'), `Function:${PHP_FILE}:risky`],
+        status: 'resolves',
+      },
+      {
+        name: 'try-body-exhaustive-if-keeps-type-after-try',
+        callerId: `Function:${PHP_FILE}:tryIfElseBody`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save'), `Function:${PHP_FILE}:risky`],
+        status: 'resolves',
+      },
+      {
+        // Nothing in the body runs after its last statement: a handler sees the parameter.
+        name: 'try-body-last-statement-rebind-catch-keeps-param',
+        callerId: `Function:${PHP_FILE}:tryTailCatch`,
+        targets: [phpM('Address.save'), `Class:${PHP_FILE}:HUser`, `Function:${PHP_FILE}:risky`],
+        status: 'resolves',
+      },
+      {
+        name: 'try-body-last-statement-rebind-finally-untyped',
+        callerId: `Function:${PHP_FILE}:tryTailThenFinally`,
+        targets: [phpM('Address.before'), `Class:${PHP_FILE}:HUser`, `Function:${PHP_FILE}:risky`],
+        status: 'resolves',
+      },
+      {
+        // A `finally` write decides the name after the try.
+        name: 'finally-write-owns-name-after-try',
+        callerId: `Function:${PHP_FILE}:tryFinallyWrites`,
+        targets: [
+          `Class:${PHP_FILE}:HErr`,
+          `Class:${PHP_FILE}:HUser`,
+          phpM('HErr.save'),
+          `Function:${PHP_FILE}:risky`,
+        ],
+        status: 'resolves',
+      },
+      {
+        name: 'finally-conditional-write-untyped-after-try',
+        callerId: `Function:${PHP_FILE}:tryFinallyMayWrite`,
+        targets: [`Class:${PHP_FILE}:HErr`, `Class:${PHP_FILE}:HUser`, `Function:${PHP_FILE}:risky`],
         status: 'resolves',
       },
     ],
