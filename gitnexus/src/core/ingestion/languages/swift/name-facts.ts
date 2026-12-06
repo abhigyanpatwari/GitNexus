@@ -131,6 +131,7 @@
  */
 
 import type { ParsedFile } from 'gitnexus-shared';
+import { swiftArrayDeclarations, swiftTestableModules } from './array-identity.js';
 import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
@@ -225,6 +226,8 @@ export const SWIFT_NAME_FACTS_VERSION = 22;
 
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
+  readonly arrayDeclarations?: ReturnType<typeof swiftArrayDeclarations>;
+  readonly testableModules?: readonly string[];
   readonly nameFacts: {
     readonly version: typeof SWIFT_NAME_FACTS_VERSION;
     /** Null when the file holds a form the facts do not model (`unknown`). */
@@ -2790,10 +2793,14 @@ export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
   } catch {
     uses = undefined;
   }
+  const arrayDeclarations = swiftArrayDeclarations(root);
+  const testableModules = swiftTestableModules(root);
   latest = {
     filePath,
     facts: {
       kind: 'swift',
+      arrayDeclarations,
+      ...(testableModules.length ? { testableModules } : {}),
       nameFacts: {
         version: SWIFT_NAME_FACTS_VERSION,
         declares: declared.declares,

@@ -220,3 +220,11 @@ it('binds a captured array element only inside the nested pattern body', () => {
   const outer = matches.find((m) => m['@type-binding.parameter']);
   expect(outer && interpretSwiftTypeBinding(outer)?.rawTypeName).toBe('[Item]');
 });
+
+it('distinguishes a variadic parameter from its element annotation', () => {
+  const source = 'struct Item {}\nfunc f(_ repos: Array<Item>...) { _ = repos }';
+  const match = emitSwiftScopeCaptures(source, 'variadic.swift').find(
+    (capture) => capture['@type-binding.parameter'],
+  );
+  expect(match && interpretSwiftTypeBinding(match)?.rawTypeName).toBe('[Array<Item>]');
+});

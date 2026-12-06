@@ -60,6 +60,7 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { swiftOptionalIndexAllowed } from './optional-index.js';
 import { recordSwiftNameFacts } from './name-facts.js';
 
 const SWIFT_INTEGER_LITERALS = new Set([
@@ -81,7 +82,10 @@ function swiftSubscriptSelectsElement(subscript: SyntaxNode): boolean {
   if (operands.length !== 1) return false;
   const [operand] = operands;
   if (operand.childForFieldName('name') !== null) return false;
-  return SWIFT_INTEGER_LITERALS.has((operand.childForFieldName('value') ?? operand).type);
+  return (
+    SWIFT_INTEGER_LITERALS.has((operand.childForFieldName('value') ?? operand).type) &&
+    swiftOptionalIndexAllowed(subscript)
+  );
 }
 
 /**

@@ -24,6 +24,7 @@
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { nestedParameterBindings } from './nested-bindings.js';
+import { UNRESOLVED_SWIFT_INDEX } from './array-identity.js';
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
 
 const NAMED_FUNCTION_NODE_TYPES = new Set([
@@ -63,15 +64,18 @@ const CONDITION_BINDING_NODE_TYPES = new Set([
  * flat: `bound_identifier`, then `=` and the initializer, or the next `,` / `{` / `else`;
  * a `: Type` annotation counts as another binding.
  */
-function isSameNameOptionalBinding(bound: SyntaxNode): boolean {
+export function isSameNameOptionalBinding(bound: SyntaxNode): boolean {
   if (bound.parent === null || !CONDITION_BINDING_NODE_TYPES.has(bound.parent.type)) return false;
+  const previous = bound.previousSibling;
+  if (previous?.type !== 'value_binding_pattern' || previous.previousSibling?.type === 'case')
+    return false;
   const next = bound.nextSibling;
   if (next?.type === '=') {
     const initializer = next.nextSibling;
     return initializer?.type === 'simple_identifier' && initializer.text === bound.text;
   }
   // Shorthand: nothing but `,` / `{` / `else` follows. A typed binding may change the type.
-  return next?.type !== 'type_annotation';
+  return next?.type === ',' || next?.type === '{' || next?.type === 'else';
 }
 
 interface BodyBindings {
@@ -140,6 +144,7 @@ function synthesizeParameterBindings(fnNode: SyntaxNode): CaptureMatch[] {
   const params = swiftMethodConfig.extractParameters?.(fnNode) ?? [];
   if (params.length === 0) return [];
   const out = nestedParameterBindings(bodyNode, params);
+  const genericNames = enclosingTypeParameters(fnNode);
   // Names rebound in the body keep the unwrapped element binding (`@type-binding.shadowed`).
   const { shadowed, displaced } = collectBodyLocalNames(bodyNode);
   for (const p of params) {
@@ -147,16 +152,55 @@ function synthesizeParameterBindings(fnNode: SyntaxNode): CaptureMatch[] {
     // `p.type` keeps only `Array` of `Array<User>`; the written spelling is what the
     // index step reads for the element. A rebinding that is not a same-name optional
     // unwrap may hold another element type, so it leaves the index step nothing to read.
-    const declaredSpelling =
-      p.rawType && p.rawType !== p.type && !displaced.has(p.name) ? p.rawType : undefined;
+    const raw = p.rawType ?? p.type;
+    const type = p.isVariadic ? `[${raw}]` : p.type;
+    const declaredSpelling = parameterIndexSpelling(
+      raw,
+      type,
+      p.isVariadic,
+      displaced.has(p.name),
+      genericNames,
+    );
     out.push(
-      buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type, {
+      buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, type, {
         declaredSpelling,
         shadowed: shadowed.has(p.name),
       }),
     );
   }
   return out;
+}
+
+/** A generic parameter is resolved in the enclosing declaration, even if a
+ * concrete type elsewhere has the same spelling. */
+function enclosingTypeParameters(fn: SyntaxNode): Set<string> {
+  const names = new Set<string>();
+  for (let node: SyntaxNode | null = fn; node; node = node.parent) {
+    if (!node.type.endsWith('_declaration')) continue;
+    const list = node.namedChildren.find((child) => child.type === 'type_parameters');
+    for (const parameter of list?.namedChildren ?? []) {
+      const identifier = parameter.firstNamedChild;
+      if (identifier?.type === 'type_identifier') names.add(identifier.text);
+    }
+  }
+  return names;
+}
+
+function parameterIndexSpelling(
+  raw: string,
+  type: string,
+  variadic: boolean,
+  displaced: boolean,
+  genericNames: Set<string>,
+): string | undefined {
+  if (displaced) return undefined;
+  if (
+    genericNames.size &&
+    raw.split(/[^\p{L}\p{N}_.]+/u).some((part) => genericNames.has(part.split('.')[0]!))
+  )
+    return UNRESOLVED_SWIFT_INDEX;
+  if (variadic) return undefined;
+  return raw === type ? undefined : raw;
 }
 
 /** Function name → return type, hoisted to Module. Only named functions have a

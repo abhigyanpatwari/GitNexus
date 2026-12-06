@@ -3,6 +3,7 @@
  * only inside its body. In particular it cannot change the parameter seen
  * by a sibling nested function. */
 import type { CaptureMatch } from 'gitnexus-shared';
+import { UNRESOLVED_SWIFT_INDEX } from './array-identity.js';
 import type { ParameterInfo } from '../../method-types.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
@@ -116,7 +117,11 @@ export function nestedParameterBindings(
   body: SyntaxNode,
   parameters: readonly ParameterInfo[],
 ): CaptureMatch[] {
-  const arrays = new Map(parameters.filter((p) => p.type?.startsWith('[')).map((p) => [p.name, p]));
+  const arrays = new Map(
+    parameters
+      .filter((p) => p.type?.startsWith('[') || /^(?:Swift\.)?Array</.test(p.rawType ?? ''))
+      .map((p) => [p.name, p]),
+  );
   if (
     arrays.size === 0 ||
     !body.descendantsOfType(['function_declaration', 'lambda_literal']).length
@@ -156,7 +161,11 @@ export function nestedParameterBindings(
     out.push({
       '@type-binding.pattern': { name: '@type-binding.pattern', text: '', range: anchor },
       '@type-binding.name': syntheticCapture('@type-binding.name', identifier, parameter.name),
-      '@type-binding.type': syntheticCapture('@type-binding.type', identifier, parameter.type),
+      '@type-binding.type': syntheticCapture(
+        '@type-binding.type',
+        identifier,
+        parameter.type.startsWith('[') ? parameter.type : UNRESOLVED_SWIFT_INDEX,
+      ),
       '@type-binding.shadowed': {
         name: '@type-binding.shadowed',
         text: parameter.name,
