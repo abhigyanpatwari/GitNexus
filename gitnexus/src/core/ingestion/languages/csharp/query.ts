@@ -318,9 +318,12 @@ const CSHARP_SCOPE_QUERY = `
 
 ;; Type bindings — identifier-to-identifier assignment rebind:
 ;; \`alias = u;\` — aliases the rhs identifier's current type.
+;; Every assignment rebind is also \`@type-binding.write\`: C# never declares
+;; by assignment, and the variable keeps its declared type, so a write to a
+;; parameter never takes over its name (#4483).
 (assignment_expression
   left: (identifier) @type-binding.name
-  right: (identifier) @type-binding.type) @type-binding.alias
+  right: (identifier) @type-binding.type) @type-binding.alias @type-binding.write
 
 ;; Type bindings — method return type: \`public User GetUser() { ... }\`.
 ;; Anchor on the method_declaration so bindingScopeFor can hoist the
@@ -392,21 +395,22 @@ const CSHARP_SCOPE_QUERY = `
 
 ;; Type bindings — assignment rebind: \`alias = Factory();\` where
 ;; \`alias\` was previously declared. Same alias shape as \`var x = F();\`.
+;; A write, like every assignment rebind (see \`alias = u;\` above).
 (assignment_expression
   left: (identifier) @type-binding.name
   right: (invocation_expression
-    function: (identifier) @type-binding.type)) @type-binding.alias
+    function: (identifier) @type-binding.type)) @type-binding.alias @type-binding.write
 
 ;; Type bindings — assignment with constructor: \`alias = new User();\`.
 (assignment_expression
   left: (identifier) @type-binding.name
   right: (object_creation_expression
-    type: (identifier) @type-binding.type)) @type-binding.constructor
+    type: (identifier) @type-binding.type)) @type-binding.constructor @type-binding.write
 
 (assignment_expression
   left: (identifier) @type-binding.name
   right: (object_creation_expression
-    type: (generic_name) @type-binding.type)) @type-binding.constructor
+    type: (generic_name) @type-binding.type)) @type-binding.constructor @type-binding.write
 
 ;; Type bindings — \`is\` pattern: \`if (obj is User u) { u.Save(); }\`.
 ;; The declaration_pattern carries both the matched type and the
