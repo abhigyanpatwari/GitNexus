@@ -1,11 +1,12 @@
 /**
- * C#: an assignment to a parameter is a write, never a new declaration (#4483).
+ * C#: an assignment is a write, never a new declaration or a new type (#4483).
  *
  * C# cannot redeclare a parameter's name in the method body (CS0136), and a
  * variable keeps its declared type, so after `p = new Derived()` the compiler
- * still binds `p.Save()` against `Base`. `Derived` hides the nonvirtual
+ * still binds `p.Save()` against `Base`. The same holds for a `var` local
+ * (typed by its initializer) and a field. `Derived` hides the nonvirtual
  * `Save` and `Run` with `new`, so running the code calls `Base.Save`: a row
- * that lets the assignment take over the parameter's name emits `Derived.*`.
+ * that lets the assignment type the variable emits `Derived.*`.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import fs from 'node:fs';
@@ -31,6 +32,10 @@ public class App {
   public void CallResult(Base p) { p = Make(); p.Run(); }
   public void Alias(Base p, Derived d) { p = d; p.Save(); }
   public void Local() { Base q = new Base(); q = new Derived(); q.Save(); }
+  public Base field;
+  public void LocalVar() { var q = new Base(); q = new Derived(); q.Save(); }
+  public void FieldWrite() { field = new Derived(); field.Save(); }
+  public void BlockVar(bool c) { var q = new Base(); if (c) { q = new Derived(); q.Save(); } }
 }
 }
 `;
@@ -53,9 +58,13 @@ const ROWS: readonly Row[] = [
   { name: 'alias-write-keeps-param-type', caller: 'Alias#2', targets: ['Base.Save'] },
   // Control: a declared local already kept its type before #4483.
   { name: 'local-write-keeps-declared-type', caller: 'Local#0', targets: ['Base.Save'] },
+  // `var` declares the type of its initializer; a later write keeps it.
+  { name: 'var-local-write-keeps-inferred-type', caller: 'LocalVar#0', targets: ['Base.Save'] },
+  { name: 'field-write-keeps-field-type', caller: 'FieldWrite#0', targets: ['Base.Save'] },
+  { name: 'block-write-keeps-var-type', caller: 'BlockVar#1', targets: ['Base.Save'] },
 ];
 
-describe('C# assignment to a parameter keeps its declared type (#4483)', () => {
+describe('C# assignment keeps the declared type (#4483)', () => {
   let result: PipelineResult | undefined;
 
   beforeAll(async () => {
