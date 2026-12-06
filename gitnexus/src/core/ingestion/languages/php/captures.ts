@@ -1534,14 +1534,13 @@ function synthesizeSingleForeach(
       objectNode?.type === 'variable_name' &&
       objectNode.text === '$this'
     ) {
-      // Property stored with $ prefix in paramTypeMap (rare for $this->prop patterns)
-      // Try both with and without $ prefix
+      // A constructor's promoted parameter is the property itself, so its
+      // `@param` tag types it. Any other parameter spelled like the property
+      // is unrelated: the enclosing class's declaration decides.
       const propKey = '$' + propNameNode.text;
-      elementType = paramTypeMap.get(propKey) ?? null;
-      if (elementType === null) {
-        // Try to find the property type from the enclosing class
-        elementType = findClassPropertyElementType(iterableNode, fnNode);
-      }
+      elementType =
+        (isPhpPromotedParameter(fnNode, propKey) ? paramTypeMap.get(propKey) : undefined) ??
+        findClassPropertyElementType(iterableNode, fnNode);
     }
   } else if (iterableNode.type === 'function_call_expression') {
     // foreach (getUsers() as $user) — use the function name as a type alias.
@@ -1591,6 +1590,18 @@ function synthesizeSingleForeach(
     loopVarName,
     memo,
   );
+}
+
+/** `fnNode` promotes its parameter `name` to a property (`private User $name`). */
+function isPhpPromotedParameter(fnNode: SyntaxNode, name: string): boolean {
+  const params = fnNode.childForFieldName('parameters');
+  if (params === null) return false;
+  return params.namedChildren.some((param) => {
+    if (param.type !== 'property_promotion_parameter') return false;
+    let id = param.childForFieldName('name');
+    if (id?.type === 'by_ref') id = id.firstNamedChild;
+    return id?.text === name;
+  });
 }
 
 /** A parameter of the callable holding `node` is named `name`. */

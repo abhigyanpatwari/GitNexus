@@ -640,6 +640,8 @@ class UserTeam {
   public array $members = [];
   public function own(Address $l) { foreach ($this->members as $l) { $l->save(); } }
   public function other(Address $l, AdminTeam $elsewhere) { foreach ($elsewhere->members as $l) { $l->save(); } }
+  /** @param HErr[] $members */
+  public function ownParamCollision(Address $l, array $members) { foreach ($this->members as $l) { $l->save(); } }
 }
 class AdminTeam {
   /** @var HErr[] */
@@ -659,6 +661,10 @@ function tryFinallyMayWrite(Address $l, bool $d) { try { risky(); $l = new HUser
 function switchCaseNoMatch(Address $l, int $x) { switch ($x) { case 1: $l = new HUser(); $l->before(); break; } $l->save(); }
 function switchCaseFallsInto(Address $l, int $x) { switch ($x) { case 1: $l = new HUser(); case 2: $l->save(); } }
 function switchCaseReturns(Address $l, int $x) { switch ($x) { case 1: $l = new HUser(); return; } $l->save(); }
+class PromotedTeam {
+  /** @param HUser[] $members */
+  public function __construct(Address $l, private array $members) { foreach ($this->members as $l) { $l->save(); } }
+}
 `;
 const phpM = (name: string) => `Method:${PHP_FILE}:${name}#0`;
 
@@ -1719,6 +1725,20 @@ const CASES: readonly LanguageCase[] = [
         name: 'switch-returning-case-keeps-param-after',
         callerId: `Function:${PHP_FILE}:switchCaseReturns`,
         targets: [phpM('Address.save'), `Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // `$this->members` is the property, not a parameter spelled `$members`.
+        name: 'foreach-this-property-not-same-named-param',
+        callerId: `Method:${PHP_FILE}:UserTeam.ownParamCollision#2`,
+        targets: [phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        // A promoted constructor parameter is the property: its tag types it.
+        name: 'foreach-this-promoted-param-element-type',
+        callerId: `Method:${PHP_FILE}:PromotedTeam.__construct#2`,
+        targets: [phpM('HUser.save')],
         status: 'resolves',
       },
     ],
