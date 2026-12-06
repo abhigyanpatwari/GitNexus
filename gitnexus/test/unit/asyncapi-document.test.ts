@@ -1022,20 +1022,24 @@ operations:
     }
   });
 
-  it('counts a subdirectory it could not list', async () => {
-    // Under a mixed-permission cache half the documents can be invisible while
-    // the run otherwise reports a clean, complete read.
-    const dir = await fixture({ 'ok.yaml': VALID, 'secret/hidden.yaml': VALID });
-    const secret = path.join(dir, 'secret');
-    await chmod(secret, 0o000);
-    try {
-      const result = await readAsyncApiDocuments(dir, '.');
-      expect(result.refusals['directory-unreadable']).toBe(1);
-      expect(result.truncated).toBe(true);
-    } finally {
-      await chmod(secret, 0o755);
-    }
-  });
+  // chmod cannot deny a listing on Windows or to root, so neither can reproduce the refusal.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'counts a subdirectory it could not list',
+    async () => {
+      // Under a mixed-permission cache half the documents can be invisible while
+      // the run otherwise reports a clean, complete read.
+      const dir = await fixture({ 'ok.yaml': VALID, 'secret/hidden.yaml': VALID });
+      const secret = path.join(dir, 'secret');
+      await chmod(secret, 0o000);
+      try {
+        const result = await readAsyncApiDocuments(dir, '.');
+        expect(result.refusals['directory-unreadable']).toBe(1);
+        expect(result.truncated).toBe(true);
+      } finally {
+        await chmod(secret, 0o755);
+      }
+    },
+  );
 
   it('reads a document whose root key sits behind a long header', async () => {
     // The sniff window is a parse gate, not a read gate — the content is
