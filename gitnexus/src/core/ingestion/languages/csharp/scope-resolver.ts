@@ -48,6 +48,8 @@ import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resol
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
 import { csharpConversionRank } from './conversion-rank.js';
+import { populateCsharpArgumentTypes } from './member-arguments.js';
+import { markNativeIntegerParameters } from './native-integers.js';
 import { resolveCsharpExtensionMember } from './extension-methods.js';
 
 const declarationImports = new WeakMap<
@@ -57,8 +59,11 @@ const declarationImports = new WeakMap<
 
 const csharpScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
-  populateWorkspaceReferences: (parsedFiles) =>
-    canonicalizeWorkspaceBindings(parsedFiles, canonicalName),
+  populateWorkspaceReferences: (parsedFiles, context) => {
+    canonicalizeWorkspaceBindings(parsedFiles, canonicalName);
+    markNativeIntegerParameters(parsedFiles);
+    populateCsharpArgumentTypes(parsedFiles, context.resolutionConfig);
+  },
   // Construction is keyword-prefixed: `new Service(db).doWork()` (#2708).
   constructionSyntax: { keyword: 'new' },
   language: SupportedLanguages.CSharp,

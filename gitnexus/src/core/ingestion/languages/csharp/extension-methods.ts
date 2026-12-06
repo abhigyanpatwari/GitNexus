@@ -328,10 +328,18 @@ function literalsFit(member: SymbolDefinition, site: ReferenceSite, offset: numb
   const argumentTypes = site.argumentTypes;
   if (parameters === undefined || argumentTypes === undefined) return true;
   return !argumentTypes.some((argumentType, index) => {
-    const parameter = parameterTypeAt(parameters, index + offset);
+    const slot = index + offset;
+    const parameter = parameterTypeAt(parameters, slot);
+    const formalIndex =
+      parameters.at(-1) === 'params' ? Math.min(slot, parameters.length - 2) : slot;
     return (
       parameter !== undefined &&
-      csharpArgumentRulesOut(argumentType, parameter, site.argumentTypeClasses?.[index])
+      csharpArgumentRulesOut(
+        argumentType,
+        parameter,
+        site.argumentTypeClasses?.[index],
+        member.parameterTypeClasses?.[formalIndex],
+      )
     );
   });
 }

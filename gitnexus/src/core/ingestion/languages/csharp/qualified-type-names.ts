@@ -244,6 +244,12 @@ function csharpNameScopes(parsed: ParsedFile): ReadonlyMap<ScopeId, NameScope> {
   return scopes;
 }
 
+/** Rooted enclosing type for an implicit member lookup, including partial declarations. */
+export function enclosingCsharpTypePath(file: ParsedFile, id: ScopeId): string | undefined {
+  const scope = csharpNameScopes(file).get(id);
+  return scope?.kind === 'Class' ? 'global::' + scope.path : undefined;
+}
+
 function member(space: NameSpace, path: string): BoundName | null | undefined {
   const local = space.local?.types.get(path);
   if (local) return { path, types: local, space: { local: space.local, references: [] } };
