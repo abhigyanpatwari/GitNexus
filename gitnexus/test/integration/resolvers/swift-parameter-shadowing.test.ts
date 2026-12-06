@@ -43,6 +43,7 @@ class Address {
   func after() {}
   func inside() {}
   func other() {}
+  func check() -> Bool { return true }
   func append(_ u: User) {}
 }
 class User {
@@ -52,6 +53,7 @@ class User {
   func after() {}
   func inside() {}
   func other() {}
+  func check() -> Bool { return true }
   func append(_ u: User) {}
 }
 class Admin {
@@ -60,6 +62,7 @@ class Admin {
   func after() {}
   func inside() {}
   func other() {}
+  func check() -> Bool { return true }
   func append(_ u: User) {}
 }
 func findUser() -> User { return User() }
@@ -197,6 +200,18 @@ func partialInout(_ l: inout [User], _ flag: Bool) {
 func inoutLoop(_ l: Address, _ xs: inout [User]) { for l in xs { l.inside() }; l.after() }
 func genericArrayLoop(_ l: Address, _ xs: Array<User>) { for l in xs { l.inside() }; l.after() }
 func optionalElementLoop(_ xs: [User?]) { for u in xs { u?.inside() } }
+func guardCondition(_ flag: Bool) {
+  if flag { guard let item = findUserFor(0), item.check() else { return }; item.inside() }
+}
+func guardConditionShadow(_ item: Address, _ flag: Bool) {
+  if flag { guard let item = findUserFor(0), item.check() else { item.other(); return }; item.inside() }
+  item.after()
+}
+func guardConditionTop(_ item: Address) {
+  item.before()
+  guard let item = findUserFor(0), item.check() else { item.other(); return }
+  item.after()
+}
 `;
 
 interface Row {
@@ -650,6 +665,22 @@ const ROWS: readonly Row[] = [
     name: 'a loop variable over an array of optionals takes the unwrapped element type',
     caller: 'optionalElementLoop',
     targets: ['User.inside'],
+  },
+  {
+    // The binding holds in the guard's later conditions, then after the guard.
+    name: 'a guard-let binding is visible to the conditions after its clause',
+    caller: 'guardCondition',
+    targets: ['User.check', 'User.inside'],
+  },
+  {
+    name: 'a guard-let condition reads the binding, not the parameter it shadows',
+    caller: 'guardConditionShadow',
+    targets: ['Address.after', 'Address.other', 'User.check', 'User.inside'],
+  },
+  {
+    name: 'a top-level guard-let condition reads the binding, its else branch the parameter',
+    caller: 'guardConditionTop',
+    targets: ['Address.before', 'Address.other', 'User.after', 'User.check'],
   },
 ];
 

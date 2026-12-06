@@ -607,10 +607,34 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
   // bound after its own clause, through the later clauses and the body, never
   // in the `else` branch or after the statement: the anchor runs to the end of
   // the clause and the extent to the body's closing `}`. A guard-let name is
-  // bound after the whole guard (never in its `else`, which may read the outer
+  // bound after its own clause through the guard's later conditions, then
+  // again after the whole guard (never in its `else`, which may read the outer
   // name), to the end of the block that holds the guard.
   const isGuard = stmtNode.type === 'guard_statement';
   const confinement: Record<string, Capture> = {};
+  // The last condition of a guard: a binding followed by more conditions also
+  // owns its name from the end of its clause to here.
+  const conditionsEnd = isGuard ? guardConditionsEnd(stmtNode) : null;
+  const push = (
+    tag: string,
+    name: SyntaxNode,
+    type: Capture,
+    value: SyntaxNode,
+    anchor: Capture,
+  ): void => {
+    const binding = {
+      '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+      '@type-binding.type': type,
+    };
+    out.push({ [tag]: anchor, ...binding, ...confinement });
+    if (conditionsEnd !== null && value.endIndex < conditionsEnd.endIndex) {
+      out.push({
+        [tag]: spanCapture(tag, stmtNode, value),
+        ...binding,
+        '@type-binding.extent': spanCapture('@type-binding.extent', stmtNode, conditionsEnd),
+      });
+    }
+  };
   if (isGuard) {
     attachBlockExtent(confinement, stmtNode);
   } else {
@@ -682,34 +706,33 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       // a call clause, the value still reads any outer name it shadows.
       const tag = '@type-binding.annotation';
       typedEarlier.set(pendingName.text, { tag, type: pendingType });
-      out.push({
-        [tag]: isGuard ? nodeToCapture(tag, stmtNode) : spanCapture(tag, stmtNode, child),
-        '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
-        '@type-binding.type': syntheticCapture('@type-binding.type', pendingType, pendingType.text),
-        ...confinement,
-      });
+      push(
+        tag,
+        pendingName,
+        syntheticCapture('@type-binding.type', pendingType, pendingType.text),
+        child,
+        isGuard ? nodeToCapture(tag, stmtNode) : spanCapture(tag, stmtNode, child),
+      );
     } else if (earlier !== undefined) {
       // `guard let a = f(), let u = a`: `u` takes `a`'s own type source.
-      out.push({
-        [earlier.tag]: nodeToCapture(earlier.tag, stmtNode),
-        '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
-        '@type-binding.type': syntheticCapture(
-          '@type-binding.type',
-          earlier.type,
-          earlier.type.text,
-        ),
-        ...confinement,
-      });
+      push(
+        earlier.tag,
+        pendingName,
+        syntheticCapture('@type-binding.type', earlier.type, earlier.type.text),
+        child,
+        nodeToCapture(earlier.tag, stmtNode),
+      );
       typedEarlier.set(pendingName.text, earlier);
     } else if (callee !== null) {
       const tag = '@type-binding.constructor';
       typedEarlier.set(pendingName.text, { tag, type: callee });
-      out.push({
-        [tag]: isGuard ? nodeToCapture(tag, stmtNode) : spanCapture(tag, stmtNode, child),
-        '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
-        '@type-binding.type': syntheticCapture('@type-binding.type', callee, callee.text),
-        ...confinement,
-      });
+      push(
+        tag,
+        pendingName,
+        syntheticCapture('@type-binding.type', callee, callee.text),
+        child,
+        isGuard ? nodeToCapture(tag, stmtNode) : spanCapture(tag, stmtNode, child),
+      );
     } else if (
       child.type === 'simple_identifier' &&
       child.text !== pendingName.text &&
@@ -728,12 +751,13 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       // above, and one of an untyped clause declines.
       const tag = '@type-binding.alias';
       typedEarlier.set(pendingName.text, { tag, type: child });
-      out.push({
-        [tag]: isGuard ? nodeToCapture(tag, stmtNode) : nodeToCapture(tag, child),
-        '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
-        '@type-binding.type': syntheticCapture('@type-binding.type', child, child.text),
-        ...confinement,
-      });
+      push(
+        tag,
+        pendingName,
+        syntheticCapture('@type-binding.type', child, child.text),
+        child,
+        isGuard ? nodeToCapture(tag, stmtNode) : nodeToCapture(tag, child),
+      );
     } else {
       // An untyped clause hides any earlier typed clause of the same name.
       typedEarlier.delete(pendingName.text);
@@ -753,6 +777,12 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
   }
 
   return out;
+}
+
+/** The last condition of a `guard` statement: the node just before its `else`. */
+function guardConditionsEnd(guard: SyntaxNode): SyntaxNode | null {
+  for (const child of guard.children) if (child.type === 'else') return child.previousSibling;
+  return null;
 }
 
 /** The `}` closing the body of an `if` / `while` statement: the first block's, before any `else`. */
