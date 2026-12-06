@@ -69,6 +69,11 @@ const VARIABLE_PATTERNS = compilePatterns({
             (identifier) @var
             (inferred_parameters (identifier) @var)
           ])
+          (instanceof_expression right: (_) @type name: (identifier) @var)
+          (switch_rule
+            (switch_label
+              (pattern
+                (type_pattern (_) @type (identifier) @var))))
         ] @declaration
       `,
     },
@@ -199,6 +204,14 @@ function bindingScope(
       break;
     case 'local_variable_declaration':
       scope = nearestAncestor(declaration, LOCAL_VARIABLE_SCOPES);
+      break;
+    case 'instanceof_expression': {
+      const ifStmt = nearestAncestor(declaration, new Set(['if_statement']));
+      scope = ifStmt?.childForFieldName('consequence');
+      break;
+    }
+    case 'switch_rule':
+      scope = declaration;
       break;
     default:
       // This also selects the record class body for its component fields.
