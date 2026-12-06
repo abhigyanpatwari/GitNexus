@@ -567,9 +567,10 @@ const pyM = (name: string) => `Method:${PY_FILE}:${name}#0`;
 
 // ── PHP ──────────────────────────────────────────────────────────────────────
 // A rebinding in an arm that may not run (an `if` arm, a `catch`, a loop body,
-// a `try` body a handler can interrupt) keeps its type to the end of the arm
-// and continues untyped after the join; an arm that returns or throws never
-// reaches the join (see `confineBranchRebinding` in `php/captures.ts`).
+// a `switch` case, a `try` body a handler can interrupt) keeps its type to the
+// end of the arm and continues untyped after the join; an arm that returns or
+// throws never reaches the join (see `confineBranchRebinding` in
+// `php/captures.ts`).
 const PHP_FILE = 'app.php';
 const PHP_SOURCE = `<?php
 class Address { public function before() {} public function after() {} public function save() {} }
@@ -655,8 +656,11 @@ function tryTailCatch(Address $l) { try { risky(); $l = new HUser(); } catch (HE
 function tryTailThenFinally(Address $l) { try { risky(); $l = new HUser(); } catch (HErr $e) { $l->before(); } finally { $l->after(); } }
 function tryFinallyWrites(Address $l) { try { risky(); $l = new HUser(); } finally { $l = new HErr(); } $l->save(); }
 function tryFinallyMayWrite(Address $l, bool $d) { try { risky(); $l = new HUser(); } finally { if ($d) { $l = new HErr(); } } $l->save(); }
+function switchCaseNoMatch(Address $l, int $x) { switch ($x) { case 1: $l = new HUser(); $l->before(); break; } $l->save(); }
+function switchCaseFallsInto(Address $l, int $x) { switch ($x) { case 1: $l = new HUser(); case 2: $l->save(); } }
+function switchCaseReturns(Address $l, int $x) { switch ($x) { case 1: $l = new HUser(); return; } $l->save(); }
 `;
-const phpM =(name: string) => `Method:${PHP_FILE}:${name}#0`;
+const phpM = (name: string) => `Method:${PHP_FILE}:${name}#0`;
 
 // ── Kotlin ───────────────────────────────────────────────────────────────────
 const KT_FILE = 'App.kt';
@@ -1690,7 +1694,31 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'finally-conditional-write-untyped-after-try',
         callerId: `Function:${PHP_FILE}:tryFinallyMayWrite`,
-        targets: [`Class:${PHP_FILE}:HErr`, `Class:${PHP_FILE}:HUser`, `Function:${PHP_FILE}:risky`],
+        targets: [
+          `Class:${PHP_FILE}:HErr`,
+          `Class:${PHP_FILE}:HUser`,
+          `Function:${PHP_FILE}:risky`,
+        ],
+        status: 'resolves',
+      },
+      {
+        // No case may match: after the `switch` the parameter may still hold.
+        name: 'switch-case-rebind-then-after-untyped',
+        callerId: `Function:${PHP_FILE}:switchCaseNoMatch`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.before')],
+        status: 'resolves',
+      },
+      {
+        // A later case is entered directly or by falling through.
+        name: 'switch-case-rebind-then-later-case-untyped',
+        callerId: `Function:${PHP_FILE}:switchCaseFallsInto`,
+        targets: [`Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'switch-returning-case-keeps-param-after',
+        callerId: `Function:${PHP_FILE}:switchCaseReturns`,
+        targets: [phpM('Address.save'), `Class:${PHP_FILE}:HUser`],
         status: 'resolves',
       },
     ],

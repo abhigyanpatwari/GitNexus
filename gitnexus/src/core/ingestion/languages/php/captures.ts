@@ -1779,8 +1779,9 @@ function confineBranchRebinding(
 /** A branching statement around a rebinding, seen from the arm that holds it. */
 interface PhpBranchLevel {
   /**
-   * `if`: one of mutually exclusive arms; `loop`: a body that may run zero
-   * times; `try`: a body a handler can interrupt; `catch`: one handler.
+   * `if`: one of mutually exclusive arms; `loop`: a body (or `switch` case)
+   * that may run zero times; `try`: a body a handler can interrupt; `catch`:
+   * one handler.
    */
   readonly kind: 'if' | 'loop' | 'try' | 'catch';
   readonly statement: SyntaxNode;
@@ -1798,11 +1799,13 @@ interface PhpBranchLevel {
  * arm, itself: its value variable and body run only when the iterable is not
  * empty (the iterable is always read). A `while` body, and a `for` body and
  * update, run only after a true condition, so zero times too; a `do` body
- * runs at least once, so only the part after a `break` or `continue` that
- * leaves the body (not an inner loop or `switch`) is an arm. A `try` body is an arm a handler can interrupt; its
- * `catch` clauses exclude each other and are joined by the last of them, so a
- * `finally` block counts as after the join. `switch` cases fall through, so
- * they are not arms.
+ * runs at least once, so it is an arm only for a rebinding after a `break`
+ * or `continue` that leaves the body (not an inner loop or `switch`). A
+ * `try` body is an arm a handler can interrupt; its `catch` clauses exclude
+ * each other and are joined by the last of them, so a `finally` block counts
+ * as after the join. A `switch` case runs only when the subject matches it
+ * or an earlier case falls into it, and a later case can be entered without
+ * it, so it is an arm joined at its own end.
  */
 function phpBranchLevel(
   node: SyntaxNode,
@@ -1841,6 +1844,10 @@ function phpBranchLevel(
       const handlers = phpCatchClauses(node);
       const arm = handlers.find(holds);
       return arm === undefined ? null : level('catch', arm, handlers[handlers.length - 1]);
+    }
+    case 'switch_statement': {
+      const arm = node.childForFieldName('body')?.namedChildren.find(holds);
+      return arm === undefined ? null : level('loop', arm, arm);
     }
   }
   return null;
@@ -1917,8 +1924,13 @@ function phpTailEnds(node: SyntaxNode, memo: PhpBranchMemo): boolean {
       return callee?.type === 'name' && PHP_EXIT_CALLS.has(callee.text.toLowerCase());
     }
     case 'compound_statement':
-    case 'colon_block': {
-      const statements = node.namedChildren.filter((child) => child.type !== 'comment');
+    case 'colon_block':
+    case 'case_statement':
+    case 'default_statement': {
+      const value = node.childForFieldName('value');
+      const statements = node.namedChildren.filter(
+        (child) => child.type !== 'comment' && child.id !== value?.id,
+      );
       const last = statements[statements.length - 1];
       return last !== undefined && phpTailEnds(last, memo);
     }
