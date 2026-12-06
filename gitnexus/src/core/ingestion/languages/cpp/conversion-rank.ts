@@ -22,21 +22,9 @@
  */
 
 import type { ParameterTypeClass } from 'gitnexus-shared';
-import {
-  cvConversionCost,
-  isCppPointerTypeClass,
-  normalizeCppParamType,
-} from './arity-metadata.js';
+import { normalizeCppParamType } from './arity-metadata.js';
+import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
 import { hasCppUserDefinedConversion } from './user-defined-conversions.js';
-
-/** Set of normalized arithmetic types that support implicit conversion. */
-const ARITHMETIC = new Set(['int', 'double', 'char', 'bool']);
-
-/** Integral promotion targets: char -> int and bool -> int are rank 1. */
-const INTEGRAL_PROMOTION = new Map([
-  ['char', 'int'],
-  ['bool', 'int'],
-]);
 
 export const CPP_BRACED_INIT_TYPE_PREFIX = 'braced-init:';
 export const CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES = [CPP_BRACED_INIT_TYPE_PREFIX] as const;
@@ -88,42 +76,14 @@ export function cppConversionRank(
     }
     return bracedInitConversionRank(paramType, bracedInitType, paramTypeClass);
   }
-  if (argType === paramType) {
-    if (!exactShapeCompatible(argTypeClass, paramTypeClass)) return Infinity;
-    return sameTypeBindingRank(argTypeClass, paramTypeClass);
-  }
-  if (paramType === '...') return 5;
-  if (isPointerToArithmetic(argTypeClass, paramType, paramTypeClass)) return Infinity;
-  if (INTEGRAL_PROMOTION.get(argType) === paramType) return 1;
-  if (ARITHMETIC.has(argType) && ARITHMETIC.has(paramType)) return 2;
-  if (argType === 'null' && isCppPointerTypeClass(paramTypeClass)) return 2;
-  if (argType === 'null' && paramType === 'bool') return 3;
-  if (isCppPointerTypeClass(argTypeClass) && paramType === 'bool') return 2;
-  if (
-    isCppPointerTypeClass(argTypeClass) &&
-    isCppPointerTypeClass(paramTypeClass) &&
-    paramType === 'void'
-  ) {
-    const cvCost = cvConversionCost(argTypeClass, paramTypeClass);
-    return Number.isFinite(cvCost) ? 2 + cvCost : Infinity;
-  }
-  if (hasCppUserDefinedConversion(argType, paramType, paramTypeClass)) return 4;
-  return Infinity;
+  const standard = cppStandardConversionRank(argType, paramType, argTypeClass, paramTypeClass);
+  if (Number.isFinite(standard)) return standard;
+  return hasCppUserDefinedConversion(argType, paramType, paramTypeClass, argTypeClass)
+    ? 4
+    : Infinity;
 }
 
-/** A pointer converts to `bool` but to no other arithmetic type. */
-function isPointerToArithmetic(
-  argTypeClass: ParameterTypeClass | undefined,
-  paramType: string,
-  paramTypeClass: ParameterTypeClass | undefined,
-): boolean {
-  return (
-    isCppPointerTypeClass(argTypeClass) &&
-    !isCppPointerTypeClass(paramTypeClass) &&
-    ARITHMETIC.has(paramType) &&
-    paramType !== 'bool'
-  );
-}
+cppConversionRank.compare = compareCppConversions;
 
 function parseBracedInitArgType(argType: string): BracedInitArgType | undefined {
   if (!argType.startsWith(CPP_BRACED_INIT_TYPE_PREFIX)) return undefined;
@@ -196,73 +156,4 @@ function firstTemplateArgument(rawType: string): string | undefined {
 
 function bracedInitTargetBase(paramType: string): string {
   return normalizeCppParamType(paramType);
-}
-
-/** Tie-break: for a known temporary, an rvalue reference beats a const lvalue reference of equal cv. */
-const RVALUE_TO_CONST_LVALUE_REF_PENALTY = 0.0625;
-/** Cost of an added `const` (`int` -> `const int&`); the floor for an argument whose category is unknown. */
-const UNKNOWN_CATEGORY_REFERENCE_FLOOR = 0.25;
-
-/** An argument whose own type is an lvalue reference (a named reference, or a call returning one) is an lvalue. */
-function argumentValueCategory(
-  argTypeClass: ParameterTypeClass,
-): ParameterTypeClass['valueCategory'] {
-  return (
-    argTypeClass.valueCategory ?? (argTypeClass.indirection === 'lvalue-ref' ? 'lvalue' : undefined)
-  );
-}
-
-function isConstQualified(typeClass: ParameterTypeClass): boolean {
-  return typeClass.cv === 'const' || typeClass.cv === 'const volatile';
-}
-
-/**
- * Rank of binding an argument of the same normalized type to a parameter,
- * including what reference binding allows ([dcl.init.ref], [over.ics.rank]):
- *   - a non-const lvalue reference binds only an lvalue; an rvalue is Infinity;
- *   - an rvalue reference (not a forwarding reference) binds only an rvalue;
- *   - a const lvalue reference binds both, and loses to an rvalue reference
- *     for an rvalue;
- *   - when the argument's category is unknown nothing is guessed: a reference
- *     that restricts the category ranks no better than a const lvalue
- *     reference, so they tie.
- */
-function sameTypeBindingRank(
-  argTypeClass: ParameterTypeClass | undefined,
-  paramTypeClass: ParameterTypeClass | undefined,
-): number {
-  const cvCost = cvConversionCost(argTypeClass, paramTypeClass);
-  if (argTypeClass === undefined || paramTypeClass === undefined) return cvCost;
-  const category = argumentValueCategory(argTypeClass);
-  if (paramTypeClass.indirection === 'lvalue-ref') {
-    if (!isConstQualified(paramTypeClass)) {
-      return restrictedReferenceRank(cvCost, category, 'lvalue');
-    }
-    return category === 'rvalue' ? cvCost + RVALUE_TO_CONST_LVALUE_REF_PENALTY : cvCost;
-  }
-  if (paramTypeClass.indirection === 'rvalue-ref' && paramTypeClass.forwardingReference !== true) {
-    return restrictedReferenceRank(cvCost, category, 'rvalue');
-  }
-  return cvCost;
-}
-
-function restrictedReferenceRank(
-  cvCost: number,
-  category: ParameterTypeClass['valueCategory'],
-  binds: 'lvalue' | 'rvalue',
-): number {
-  if (category === binds) return cvCost;
-  if (category === undefined) return Math.max(cvCost, UNKNOWN_CATEGORY_REFERENCE_FLOOR);
-  return Infinity;
-}
-
-function exactShapeCompatible(
-  argTypeClass: ParameterTypeClass | undefined,
-  paramTypeClass: ParameterTypeClass | undefined,
-): boolean {
-  if (argTypeClass === undefined || paramTypeClass === undefined) return true;
-  if (argTypeClass.indirection === 'unknown' || paramTypeClass.indirection === 'unknown') {
-    return true;
-  }
-  return isCppPointerTypeClass(argTypeClass) === isCppPointerTypeClass(paramTypeClass);
 }

@@ -171,9 +171,19 @@ function parameterShapePart(type: string, typeClass: ParameterTypeClass): string
   // Multi-level pointers that differ only per level (`T* const*` vs `const T**`)
   // share `cv`; a qualified level joins the shape text. Depth 0 and 1, and
   // pointers with no qualifier at any level, keep their existing text.
-  const levels = typeClass.pointerDepth < 2 ? undefined : typeClass.cvLevels;
-  if (levels === undefined || levels.every((level) => level === 'none')) return shape;
-  return `${shape}:${levels.join('.')}`;
+  const parts = [shape];
+  const levels = typeClass.cvLevels;
+  if (
+    (typeClass.pointerDepth > 1 || typeClass.referenceKind) &&
+    levels?.some((level) => level !== 'none')
+  ) {
+    parts.push(levels.join('.'));
+  }
+  if (typeClass.referenceKind) parts.push(typeClass.referenceKind, typeClass.pointerCv ?? 'none');
+  if (typeClass.typeIdentity && typeClass.indirection !== 'value') {
+    parts.push(encodeURIComponent(typeClass.typeIdentity));
+  }
+  return parts.join(':');
 }
 
 /**

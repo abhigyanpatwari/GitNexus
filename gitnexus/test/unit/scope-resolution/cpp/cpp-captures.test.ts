@@ -927,7 +927,10 @@ describe('C++ argument value categories and multi-level qualifiers (#4418)', () 
         struct Widget {};
         void cls(Widget&&);
         void abbreviated(auto&&);
-        template <class T> struct Box { void put(T&&); };
+        template <class T> struct Box {
+          void put(T&&);
+          template<class U> void putGeneric(U&&);
+        };
         template <class U> void other(Widget&&, U&&);
       `,
       'fwd.cpp',
@@ -947,7 +950,8 @@ describe('C++ argument value categories and multi-level qualifiers (#4418)', () 
     expect(forwarding('plain')).toEqual([false]);
     expect(forwarding('cls')).toEqual([false]);
     expect(forwarding('abbreviated')).toEqual([true]);
-    expect(forwarding('put')).toEqual([true]);
+    expect(forwarding('put')).toEqual([false]);
+    expect(forwarding('putGeneric')).toEqual([true]);
     expect(forwarding('other')).toEqual([false, true]);
   });
 });
@@ -959,6 +963,7 @@ describe('C++ method parameter classes from the method extractor (#4418)', () =>
     const tree = parser.parse(`
       template <class T> struct Box {
         void put(T&&);
+        template<class U> void putGeneric(U&&);
         void plain(int&&, int* const** pp, int** qq = nullptr, auto&&... rest);
       };
     `);
@@ -969,7 +974,9 @@ describe('C++ method parameter classes from the method extractor (#4418)', () =>
     })!;
     const classesOf = (name: string) =>
       methods.find((m) => m.name === name)!.parameters.map((p) => p.typeClass);
-    expect(classesOf('put')[0]).toMatchObject({ base: 'T', forwardingReference: true });
+    expect(classesOf('put')[0]).toMatchObject({ base: 'T', indirection: 'rvalue-ref' });
+    expect(classesOf('put')[0]).not.toHaveProperty('forwardingReference');
+    expect(classesOf('putGeneric')[0]).toMatchObject({ base: 'U', forwardingReference: true });
     const plain = classesOf('plain');
     expect(plain[0]).toMatchObject({ base: 'int', indirection: 'rvalue-ref' });
     expect(plain[0]).not.toHaveProperty('forwardingReference');

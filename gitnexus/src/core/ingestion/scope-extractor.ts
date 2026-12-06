@@ -888,6 +888,28 @@ function isCvLevel(x: unknown): x is NonNullable<ParameterTypeClass['cvLevels']>
 
 /** Copy the optional sidecar fields of a parsed shape; false when one is malformed. */
 function attachOptionalShapeFields(shape: ParameterTypeClass, o: Record<string, unknown>): boolean {
+  if (o.typeIdentity !== undefined) {
+    if (typeof o.typeIdentity !== 'string' || o.typeIdentity === '') return false;
+    shape.typeIdentity = o.typeIdentity;
+  }
+  if (o.sourceArrayType !== undefined) {
+    if (typeof o.sourceArrayType !== 'string' || o.sourceArrayType === '') return false;
+    shape.sourceArrayType = o.sourceArrayType;
+  }
+  if (o.referenceKind !== undefined) {
+    if (o.referenceKind !== 'lvalue-ref' && o.referenceKind !== 'rvalue-ref') return false;
+    shape.referenceKind = o.referenceKind;
+  }
+  if (o.pointerCv !== undefined) {
+    if (!isCvLevel(o.pointerCv)) return false;
+    shape.pointerCv = o.pointerCv;
+  }
+  if (o.pointeeKind !== undefined) {
+    if (o.pointeeKind !== 'function' && o.pointeeKind !== 'array' && o.pointeeKind !== 'member') {
+      return false;
+    }
+    shape.pointeeKind = o.pointeeKind;
+  }
   if (Array.isArray(o.templateArguments)) {
     if (!o.templateArguments.every((x): x is string => typeof x === 'string')) return false;
     shape.templateArguments = [...o.templateArguments];

@@ -218,6 +218,10 @@ function classifyParameterCvLevels(
     text = stripped;
     stripped = text.replace(/<[^<>]*>/g, '');
   }
+  // A grouped pointer at the end of the declarator has identical levels.
+  // A following parameter list or array suffix gives the parentheses meaning.
+  const finalPointerGroup = /\((\s*\*[\w\s*]*)\)(?=[\s)]*$)/;
+  while (finalPointerGroup.test(text)) text = text.replace(finalPointerGroup, '$1');
   if (/[&()[\],<>]/.test(text)) return undefined;
   const segments = text.split('*');
   if (segments.length - 1 !== pointerDepth) return undefined;
@@ -239,22 +243,241 @@ export function classifyCppParameterType(
   fullParameterText?: string,
 ): ParameterTypeClass {
   if (rawType === 'unknown') return unknownTypeClass('unknown');
-  const source = fullParameterText ?? `${rawType} ${declaratorText ?? ''}`.trim();
-  const pointerDepth = (source.match(/\*/g) ?? []).length;
+  const source = fullParameterText?.split('=', 1)[0] ?? `${rawType} ${declaratorText ?? ''}`;
+  // This string entry point also accepts a conversion operator's written return type.
+  let outerType = source;
+  while (/<[^<>]*>/.test(outerType)) outerType = outerType.replace(/<[^<>]*>/g, '');
+  const pointerDepth = (outerType.match(/\*/g) ?? []).length;
+  const lastStar = outerType.lastIndexOf('*');
+  const outerPointer = lastStar < 0 ? '' : outerType.slice(lastStar + 1);
+  const reference = /&&?/.exec(outerPointer)?.[0];
+  const pointerCv = cvLevelOf(outerPointer);
+  const base = normalizeCppParamType(rawType);
+  const bareType = rawType.replace(/\b(const|volatile|restrict)\b|[&*]/g, ' ').trim();
+  const typeIdentity = scalarIdentity(bareType, base);
 
   return {
-    base: normalizeCppParamType(rawType),
-    cv: classifyParameterCv(source, pointerDepth),
-    indirection: classifyParameterIndirection(source, pointerDepth),
+    base,
+    cv: classifyParameterCv(outerType, pointerDepth),
+    indirection: classifyParameterIndirection(outerType, pointerDepth),
     pointerDepth,
-    ...cvLevelsFor(source, pointerDepth),
-    ...templateArgumentsFor(`${source} ${rawType} ${declaratorText ?? ''}`),
+    ...cvLevelsFor(outerType, pointerDepth),
+    ...(reference !== undefined
+      ? { referenceKind: reference === '&&' ? 'rvalue-ref' : 'lvalue-ref' }
+      : {}),
+    ...(reference !== undefined && pointerCv !== 'none' ? { pointerCv } : {}),
+    ...(reference !== undefined && pointerCv !== 'none' && pointerDepth === 1
+      ? { cvLevels: [cvLevelOf(outerType.slice(0, lastStar))] }
+      : {}),
+    ...(typeIdentity !== undefined ? { typeIdentity } : {}),
+    ...templateArgumentsFor(source),
   };
 }
 
 function cvLevelsFor(source: string, pointerDepth: number): Pick<ParameterTypeClass, 'cvLevels'> {
   const cvLevels = classifyParameterCvLevels(source, pointerDepth);
   return cvLevels === undefined ? {} : { cvLevels };
+}
+
+type DeclaratorLayer =
+  | { kind: 'pointer'; cv: CvLevel; adjustedArray?: string }
+  | { kind: 'lvalue-ref' | 'rvalue-ref' }
+  | { kind: 'array'; spelling: string; cv: CvLevel }
+  | { kind: 'function' | 'member'; spelling: string };
+
+function declaredCv(node: SyntaxNode): CvLevel {
+  let qualifiers = '';
+  for (const child of node.namedChildren) {
+    if (child?.type === 'type_qualifier') qualifiers += ` ${child.text}`;
+  }
+  return qualifiers === '' ? 'none' : cvLevelOf(qualifiers);
+}
+
+function typeSpelling(rawType: string): string {
+  const spelling = rawType.trim().replace(/\s+/g, ' ');
+  if (!/^(?:(?:long|short|unsigned|signed|int)(?: |$))+$/.test(spelling)) return spelling;
+  const words = spelling.split(' ');
+  const width = words.filter((word) => word === 'short' || word === 'long').join(' ') || 'int';
+  return words.includes('unsigned') ? `unsigned ${width}` : width;
+}
+
+function scalarIdentity(rawType: string, base: string): string | undefined {
+  const spelling = typeSpelling(rawType);
+  // Only add an identity where overload normalization combines different scalars.
+  return spelling !== base &&
+    /^(?:float|(?:(?:long|short|unsigned|signed|int)\s*)+)$/.test(spelling)
+    ? spelling
+    : undefined;
+}
+
+function spellType(base: string, cv: CvLevel, layers: readonly DeclaratorLayer[]): string {
+  let text = cv === 'none' ? base : `${cv} ${base}`;
+  let dimensions = '';
+  for (const layer of layers) {
+    if (layer.kind === 'array') {
+      // Array suffixes are written outermost first.
+      dimensions = layer.spelling + dimensions;
+      continue;
+    }
+    text += dimensions;
+    dimensions = '';
+    switch (layer.kind) {
+      case 'pointer':
+        text += layer.cv === 'none' ? '*' : `* ${layer.cv}`;
+        break;
+      case 'lvalue-ref':
+        text += '&';
+        break;
+      case 'rvalue-ref':
+        text += '&&';
+        break;
+      default:
+        text += layer.spelling;
+    }
+  }
+  return text + dimensions;
+}
+
+function functionTypeSpelling(node: SyntaxNode): string {
+  const parameters = node.childForFieldName('parameters');
+  if (parameters === null) return '()';
+  const types: string[] = [];
+  for (const param of parameters.children) {
+    if (param === null) continue;
+    if (param.type === '...' || param.type === 'variadic_parameter') {
+      types.push('...');
+    } else if (param.type.endsWith('parameter_declaration')) {
+      const layers = declaratorLayers(param.childForFieldName('declarator'));
+      const last = layers.at(-1);
+      // Top-level cv disappears on by-value function parameters.
+      if (last?.kind === 'pointer') last.cv = 'none';
+      const cv = layers.length === 0 ? 'none' : declaredCv(param);
+      types.push(spellType(typeSpelling(param.childForFieldName('type')?.text ?? '?'), cv, layers));
+    }
+  }
+  if (types.length === 1 && types[0] === 'void') types.length = 0;
+  const suffix = node.namedChildren
+    .flatMap((child) =>
+      child !== null && child.startIndex >= parameters.endIndex && child.type !== 'comment'
+        ? [child.text]
+        : [],
+    )
+    .join(' ');
+  return `(${types.join(',')})${suffix}`;
+}
+
+/** Follow only the declared name's type operators, from the base type outwards. */
+function declaratorLayers(first: SyntaxNode | null): DeclaratorLayer[] {
+  const layers: DeclaratorLayer[] = [];
+  for (let node = first; node !== null; ) {
+    const kind = node.type.replace(/^abstract_/, '');
+    if (kind === 'pointer_declarator') {
+      layers.push({ kind: 'pointer', cv: declaredCv(node) });
+    } else if (kind === 'reference_declarator') {
+      layers.push({ kind: node.firstChild?.type === '&&' ? 'rvalue-ref' : 'lvalue-ref' });
+    } else if (kind === 'array_declarator') {
+      layers.push({
+        kind: 'array',
+        cv: declaredCv(node),
+        spelling: `[${node.childForFieldName('size')?.text ?? ''}]`,
+      });
+    } else if (kind === 'function_declarator') {
+      layers.push({ kind: 'function', spelling: functionTypeSpelling(node) });
+    } else if (kind === 'qualified_identifier') {
+      const member = node.childForFieldName('name');
+      const owner = node.childForFieldName('scope');
+      if (member?.type === 'pointer_type_declarator' && owner !== null) {
+        layers.push({ kind: 'member', spelling: ` ${owner.text}::*` });
+        layers.push({ kind: 'pointer', cv: declaredCv(member) });
+      }
+      break;
+    } else if (
+      kind !== 'init_declarator' &&
+      kind !== 'parenthesized_declarator' &&
+      kind !== 'attributed_declarator'
+    ) {
+      break;
+    }
+    node =
+      node.childForFieldName('declarator') ??
+      node.namedChildren.find(
+        (child) => child?.type.endsWith('declarator') || child?.type.endsWith('identifier'),
+      ) ??
+      null;
+  }
+  // An outer array or function in a parameter is adjusted to a pointer. A
+  // named local array undergoes the same decay when used as a call argument.
+  const last = layers.at(-1);
+  if (last?.kind === 'array') {
+    layers[layers.length - 1] = { kind: 'pointer', cv: last.cv, adjustedArray: last.spelling };
+  }
+  if (last?.kind === 'function') layers.push({ kind: 'pointer', cv: 'none' });
+  return layers;
+}
+
+/** Classify a variable or parameter from its type and selected declarator. */
+export function classifyCppDeclaredType(
+  declaration: SyntaxNode,
+  declarator = declaration.childForFieldName('declarator'),
+): ParameterTypeClass {
+  const type = declaration.childForFieldName('type');
+  if (type === null) return unknownTypeClass('unknown');
+  const rawType = type.text;
+  const base = normalizeCppParamType(rawType);
+  const baseCv = declaredCv(declaration);
+  const layers = declaratorLayers(declarator);
+  const last = layers.at(-1);
+  // A named array can bind a reference to the original array or decay at the
+  // call. An array parameter has already been adjusted to a pointer.
+  const sourceArrayType =
+    declaration.type === 'declaration' &&
+    last?.kind === 'pointer' &&
+    last.adjustedArray !== undefined
+      ? spellType(typeSpelling(rawType), baseCv, [
+          ...layers.slice(0, -1),
+          { kind: 'array', cv: last.cv, spelling: last.adjustedArray },
+        ])
+      : undefined;
+  let pointeeKind: ParameterTypeClass['pointeeKind'];
+  let typeIdentity = scalarIdentity(rawType, base);
+  let levels = [baseCv];
+  let referenceKind: ParameterTypeClass['referenceKind'];
+  for (const [index, layer] of layers.entries()) {
+    if (layer.kind === 'pointer') {
+      levels.push(layer.cv);
+    } else if (layer.kind === 'rvalue-ref' || layer.kind === 'lvalue-ref') {
+      referenceKind = layer.kind;
+    } else {
+      pointeeKind = layer.kind;
+      typeIdentity = spellType(typeSpelling(rawType), baseCv, layers.slice(0, index + 1));
+      // Array elements supply the array's cv. A function's return type does
+      // not qualify that function or add pointer levels to its address.
+      levels = [layer.kind === 'array' ? levels[levels.length - 1] : 'none'];
+    }
+  }
+  const pointerDepth = levels.length - 1;
+  const pointerCv = levels[pointerDepth];
+  const pointeeLevels = levels.slice(0, pointerDepth);
+  const cv =
+    pointerDepth === 0
+      ? baseCv
+      : cvLevelOf((referenceKind === undefined ? pointeeLevels : levels).join(' '));
+  return {
+    base,
+    cv,
+    indirection: pointerDepth > 0 ? 'pointer' : (referenceKind ?? 'value'),
+    pointerDepth,
+    ...(pointerDepth > 1 ||
+    (referenceKind !== undefined && pointerDepth > 0 && pointerCv !== 'none')
+      ? { cvLevels: pointeeLevels }
+      : {}),
+    ...(pointerDepth > 0 && referenceKind !== undefined ? { referenceKind } : {}),
+    ...(pointerDepth > 0 && pointerCv !== 'none' ? { pointerCv } : {}),
+    ...(pointeeKind !== undefined ? { pointeeKind } : {}),
+    ...(sourceArrayType !== undefined ? { sourceArrayType } : {}),
+    ...(typeIdentity !== undefined ? { typeIdentity } : {}),
+    ...templateArgumentsFor(rawType),
+  };
 }
 
 /**
@@ -266,34 +489,42 @@ export function classifyCppParameterDeclaration(
   param: SyntaxNode,
   rawType: string,
 ): ParameterTypeClass {
-  const typeClass = classifyCppParameterType(
-    rawType,
-    param.childForFieldName('declarator')?.text,
-    param.text,
-  );
+  const typeClass = classifyCppDeclaredType(param);
+  // Drop the outermost cv from by-value function parameter types.
+  // Its uses inside the body still get the written qualifiers from the declaration.
+  if (typeClass.indirection === 'value') typeClass.cv = 'none';
+  if (typeClass.referenceKind === undefined) delete typeClass.pointerCv;
   const mayForward =
     typeClass.indirection === 'rvalue-ref' &&
     typeClass.cv === 'none' &&
     typeClass.pointerDepth === 0;
-  return mayForward && isDeducedTypeName(param, typeClass.base)
+  return mayForward && isDeducedTypeName(param, rawType)
     ? { ...typeClass, forwardingReference: true }
     : typeClass;
 }
 
 function isDeducedTypeName(param: SyntaxNode, name: string): boolean {
   if (name === 'auto') return true;
-  for (let node = param.parent; node !== null; node = node.parent) {
-    if (node.type !== 'template_declaration') continue;
-    const list = node.childForFieldName('parameters');
-    const declares = list?.namedChildren.some(
-      (child) =>
-        child !== null &&
-        child.type.endsWith('type_parameter_declaration') &&
-        child.namedChildren.some((id) => id?.type === 'type_identifier' && id.text === name),
-    );
-    if (declares === true) return true;
-  }
-  return false;
+  const fn = param.parent?.parent;
+  if (fn?.type !== 'function_declarator') return false;
+  let declaration = fn.parent;
+  while (declaration?.type.endsWith('_declarator')) declaration = declaration.parent;
+  const template = declaration?.parent;
+  if (template?.type !== 'template_declaration') return false;
+  // Out-of-class members also have the owner's template head. Its parameters
+  // are fixed by the qualifying type in Holder<T>::f, never deduced by f.
+  const owner = fn.childForFieldName('declarator')?.childForFieldName('scope');
+  if (owner?.descendantsOfType('type_identifier').some((id) => id.text === name)) return false;
+  return (
+    template.childForFieldName('parameters')?.namedChildren.some((child) => {
+      if (!child?.type.endsWith('type_parameter_declaration')) return false;
+      const declaredName =
+        child.type === 'optional_type_parameter_declaration'
+          ? child.childForFieldName('name')
+          : child.namedChildren.find((id) => id?.type === 'type_identifier');
+      return declaredName?.text === name;
+    }) === true
+  );
 }
 
 function unknownTypeClass(base: string): ParameterTypeClass {

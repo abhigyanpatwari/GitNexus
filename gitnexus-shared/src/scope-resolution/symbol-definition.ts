@@ -21,14 +21,24 @@ export interface ParameterTypeClass {
   indirection: 'value' | 'lvalue-ref' | 'rvalue-ref' | 'pointer' | 'unknown';
   /** Number of pointer markers when indirection is `pointer`; otherwise 0. */
   pointerDepth: number;
+  /** More precise type identity when the normalized base combines distinct types. */
+  typeIdentity?: string;
+  /** Outer reference on a pointer with its depth and pointee shape preserved. */
+  referenceKind?: 'lvalue-ref' | 'rvalue-ref';
+  /** Qualifier on the outer pointer object, when relevant to binding that object. */
+  pointerCv?: 'none' | 'const' | 'volatile' | 'const volatile';
+  /** Original array type of an argument before conversion to a pointer. */
+  sourceArrayType?: string;
+  /** Kind of a compound indirect type requiring its own identity. */
+  pointeeKind?: 'function' | 'array' | 'member';
   /** Normalized top-level template arguments, when a language preserves them. */
   templateArguments?: string[];
   /**
    * Per-level qualifiers of a multi-level pointer, innermost first: index 0 is
    * the pointed-to base type, the last entry is the level just below the
    * outermost pointer (the qualifier on the outermost pointer itself is not a
-   * level). Set only when `pointerDepth >= 2`, by a language that preserves
-   * them; readers fall back to `cv` alone when it is absent.
+   * level). A reference to a qualified pointer can preserve a single level
+   * to distinguish its pointee's qualifiers from the pointer's own qualifiers.
    */
   cvLevels?: readonly ('none' | 'const' | 'volatile' | 'const volatile')[];
   /**

@@ -13,6 +13,14 @@ import {
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
+import {
+  clearCppImplicitObjects,
+  cppCallObject,
+  cppMethodObject,
+  cppObjectCanBind,
+  cppObjectNoWorse,
+  type CppImplicitObject,
+} from './implicit-object.js';
 import { CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES, cppConversionRank } from './conversion-rank.js';
 
 interface CapturedBaseEdge {
@@ -45,6 +53,7 @@ let memberUsingsByDefId = new Map<
   readonly { readonly baseDefId: string; readonly memberName: string }[]
 >();
 let inheritedLookupCache = new Map<string, CachedInheritedLookup>();
+const unaddressableMemberDefs = new Set<string>();
 
 const MAX_INHERITANCE_VISITS = 4096;
 
@@ -54,12 +63,14 @@ type CachedInheritedLookup =
   | { readonly kind: 'ambiguous'; readonly candidateIds: readonly string[] };
 
 export function clearCppMemberLookupState(): void {
+  clearCppImplicitObjects();
   capturedByFile.clear();
   directParentsByDefId = new Map();
   virtualEdges = new Set();
   ancestorsByDefId = new Map();
   memberUsingsByDefId = new Map();
   inheritedLookupCache = new Map();
+  unaddressableMemberDefs.clear();
 }
 
 export function captureCppMemberLookupFacts(root: SyntaxNode, filePath: string): void {
@@ -133,25 +144,39 @@ export function resolveCppReceiverMember(
   ownerDef: SymbolDefinition,
   memberName: string,
   callsite: ReferenceSite,
-  _scopes: ScopeResolutionIndexes,
+  scopes: ScopeResolutionIndexes,
   model: SemanticModel,
 ): ReceiverMemberResolution | undefined {
   if (callsite.kind !== 'call') return undefined;
   const ownMethods = model.methods.lookupAllByOwner(ownerDef.nodeId, memberName);
   const introduced = introducedDefinitions(ownerDef.nodeId, memberName, model);
+  const receiver = cppCallObject(scopes.scopeTree.getScope(callsite.inScope)?.filePath, callsite);
 
   if (introduced.length > 0) {
-    return chooseOverload(uniqueDefinitions([...ownMethods, ...introduced]), callsite);
+    return chooseOverload(uniqueDefinitions([...ownMethods, ...introduced]), callsite, receiver);
   }
 
-  // Direct declarations hide every base declaration. Let the shared path
-  // retain its existing overload/static filtering for this common case.
-  if (ownMethods.length > 0) return undefined;
+  // Direct declarations hide the bases. Use the ordinary path when the
+  // implicit object has no effect on eligibility or overload preference.
+  if (ownMethods.length > 0) {
+    if (!receiver) {
+      return differentObjectRequirements(ownMethods)
+        ? chooseOverload(ownMethods, callsite, receiver)
+        : undefined;
+    }
+    const affectsLookup = ownMethods.some((method) => {
+      const object = cppMethodObject(method);
+      return (
+        object && (object.category || object.cv !== 'none' || !cppObjectCanBind(object, receiver))
+      );
+    });
+    return affectsLookup ? chooseOverload(ownMethods, callsite, receiver) : undefined;
+  }
 
   const lookup = inheritedLookupSet(ownerDef.nodeId, memberName, model);
   if (lookup.kind === 'none') return undefined;
   if (lookup.kind === 'ambiguous') return lookup;
-  return chooseOverload(lookup.definitions, callsite);
+  return chooseOverload(lookup.definitions, callsite, receiver);
 }
 
 interface MemberOccurrence {
@@ -301,18 +326,78 @@ function uniqueDefinitions(definitions: readonly SymbolDefinition[]): SymbolDefi
   return [...new Map(definitions.map((definition) => [definition.nodeId, definition])).values()];
 }
 
+function differentObjectRequirements(methods: readonly SymbolDefinition[]): boolean {
+  if (methods.length < 2) return false;
+  const first = cppMethodObject(methods[0]!);
+  return methods.some((method) => {
+    const other = cppMethodObject(method);
+    return (first?.cv ?? 'none') !== (other?.cv ?? 'none') || first?.category !== other?.category;
+  });
+}
+
 function chooseOverload(
   candidates: readonly SymbolDefinition[],
   callsite: ReferenceSite,
+  receiver: CppImplicitObject | undefined,
 ): ReceiverMemberResolution | undefined {
   if (candidates.length === 0) return undefined;
-  const narrowed = narrowOverloadCandidates(candidates, callsite.arity, callsite.argumentTypes, {
+  const eligible = receiver
+    ? candidates.filter((candidate) => cppObjectCanBind(cppMethodObject(candidate), receiver))
+    : candidates;
+  if (eligible.length === 0)
+    return { kind: 'inapplicable', candidateIds: candidates.map((candidate) => candidate.nodeId) };
+  const receiverFiltered = eligible.length !== candidates.length;
+  const hooks = {
+    incompatibleConversionsAreFinal: receiverFiltered,
     argumentTypeClasses: callsite.argumentTypeClasses,
     conversionRankFn: cppConversionRank,
     conversionOnlyArgTypePrefixes: CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES,
     constraintCompatibility: cppConstraintCompatibility,
-  });
-  if (narrowed.length === 1) return { kind: 'resolved', definition: narrowed[0]! };
+  };
+  const acceptsArguments = (candidate: SymbolDefinition) =>
+    narrowOverloadCandidates([candidate], callsite.arity, callsite.argumentTypes, {
+      ...hooks,
+      incompatibleConversionsAreFinal: true,
+    }).length > 0;
+  // Without an object type, two otherwise viable members may swap order or
+  // become inapplicable depending on the receiver's cv/ref qualification.
+  if (!receiver && differentObjectRequirements(eligible)) {
+    const possible = eligible.filter(acceptsArguments);
+    if (differentObjectRequirements(possible)) {
+      return { kind: 'unknown', candidateIds: possible.map((candidate) => candidate.nodeId) };
+    }
+  }
+  const narrowed = narrowOverloadCandidates(
+    eligible,
+    callsite.arity,
+    callsite.argumentTypes,
+    hooks,
+  );
+  if (narrowed.length === 1) {
+    const selected = narrowed[0]!;
+    if (unaddressableMemberDefs.has(selected.nodeId)) {
+      return { kind: 'unknown', candidateIds: [selected.nodeId] };
+    }
+    const method = cppMethodObject(selected);
+    // Better explicit arguments cannot compensate for a worse implicit object.
+    // A competing receiver matters only when that member's other arguments fit.
+    const competing =
+      receiver &&
+      eligible.filter(
+        (candidate) =>
+          !cppObjectNoWorse(method, cppMethodObject(candidate), receiver) &&
+          acceptsArguments(candidate),
+      );
+    if (competing?.length) {
+      return {
+        kind: 'ambiguous',
+        candidateIds: [selected, ...competing].map((candidate) => candidate.nodeId),
+      };
+    }
+    return { kind: 'resolved', definition: selected };
+  }
+  if (receiverFiltered && narrowed.length === 0)
+    return { kind: 'inapplicable', candidateIds: eligible.map((candidate) => candidate.nodeId) };
   if (narrowed.length > 1 || isOverloadAmbiguousAfterNormalization(narrowed, callsite.arity)) {
     return {
       kind: 'ambiguous',
@@ -330,8 +415,10 @@ function populateResolvedHierarchy(
   const defByGraphId = new Map<string, SymbolDefinition>();
   const defById = new Map<string, SymbolDefinition>();
   const defsByFileAndName = new Map<string, SymbolDefinition[]>();
+  unaddressableMemberDefs.clear();
 
   for (const parsed of parsedFiles) {
+    recordMemberTargetCollisions(parsed, graph, nodeLookup);
     for (const def of parsed.localDefs) {
       if (!isClassLike(def.type)) continue;
       const graphId = resolveDefGraphId(parsed.filePath, def, nodeLookup);
@@ -411,6 +498,47 @@ function populateResolvedHierarchy(
   }
   virtualEdges = nextVirtualEdges;
   memberUsingsByDefId = nextUsings;
+}
+
+/** Some method graph IDs omit trailing ref/volatile qualifiers. A lexical
+ * winner can only name that graph node if it represents the same declaration. */
+function recordMemberTargetCollisions(
+  parsed: ParsedFile,
+  graph: KnowledgeGraph,
+  nodeLookup: GraphNodeLookup,
+): void {
+  const names = new Set<string>();
+  for (const def of parsed.localDefs) {
+    if (def.type !== 'Method' || !def.qualifiedName) continue;
+    const object = cppMethodObject(def);
+    if (object?.category || object?.cv.includes('volatile')) names.add(def.qualifiedName);
+  }
+  if (!names.size) return;
+  const groups = new Map<string, SymbolDefinition[]>();
+  for (const def of parsed.localDefs) {
+    if (def.type !== 'Method' || !def.qualifiedName || !names.has(def.qualifiedName)) continue;
+    const id = resolveDefGraphId(parsed.filePath, def, nodeLookup);
+    if (!id) continue;
+    const group = groups.get(id);
+    if (group) group.push(def);
+    else groups.set(id, [def]);
+  }
+  for (const [id, group] of groups) {
+    if (!differentObjectRequirements(group)) continue;
+    const props = graph.getNode(id)?.properties;
+    const represented = group.filter((def) => {
+      const start = def.declarationRange;
+      return (
+        start &&
+        props?.startLine === start.startLine - 1 &&
+        (props.startColumn === undefined || props.startColumn === start.startCol)
+      );
+    });
+    for (const def of group) {
+      if (represented.length !== 1 || def !== represented[0])
+        unaddressableMemberDefs.add(def.nodeId);
+    }
+  }
 }
 
 function captureBaseEdges(

@@ -343,9 +343,12 @@ describe('cppConversionRank cv-qualifier ranking (#1893 A4)', () => {
     // Top-level const on a pointer parameter/local (int* const p) is discarded on copy,
     // while reference-to-const-pointer (int* const& p) preserves the const qualifier.
     expect(classifyCppParameterType('int', '* const p', 'int* const p')).toEqual(pointer('int'));
-    expect(classifyCppParameterType('int', '* const& p', 'int* const& p')).toEqual(
-      constPointer('int'),
-    );
+    expect(classifyCppParameterType('int', '* const& p', 'int* const& p')).toEqual({
+      ...constPointer('int'),
+      referenceKind: 'lvalue-ref',
+      pointerCv: 'const',
+      cvLevels: ['none'],
+    });
     expect(
       cppConversionRank(
         'int',

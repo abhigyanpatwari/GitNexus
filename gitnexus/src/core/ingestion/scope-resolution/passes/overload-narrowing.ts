@@ -64,12 +64,22 @@ import type {
  * Each language provides its own implementation. The function operates
  * on normalized type strings (output of the language's type normalizer).
  */
-export type ConversionRankFn = (
-  argType: string,
-  paramType: string,
-  argTypeClass?: ParameterTypeClass,
-  paramTypeClass?: ParameterTypeClass,
-) => number;
+export interface ConversionRankFn {
+  (
+    argType: string,
+    paramType: string,
+    argTypeClass?: ParameterTypeClass,
+    paramTypeClass?: ParameterTypeClass,
+  ): number;
+  /** Compare two viable conversions of the same argument. Zero leaves them tied. */
+  compare?: (
+    leftRank: number,
+    rightRank: number,
+    argument?: ParameterTypeClass,
+    leftParameter?: ParameterTypeClass,
+    rightParameter?: ParameterTypeClass,
+  ) => number;
+}
 
 /**
  * Optional hook bundle for narrowing extension points. Threaded in
@@ -300,44 +310,14 @@ function exactTypeSlotMatches(
   paramTypeClass?: ParameterTypeClass,
 ): boolean {
   if (argType !== paramType) return false;
-  // C++ normalizes away pointer/reference/cv markers (`const int&` -> `int`).
-  // When both sides provide shape sidecars, do not let that collapse make `int`
-  // match `int*`, or conflate cv-qualified indirect parameters (`int&` vs
-  // `const int&`, `int*` vs `const int*`) — let `conversionRankFn` rank
-  // qualification adjustments and reject cv loss.
-  if (argTypeClass === undefined || paramTypeClass === undefined) return true;
-  if (argTypeClass.indirection === 'unknown' || paramTypeClass.indirection === 'unknown') {
-    return true;
-  }
-  if (isPointerShape(argTypeClass) !== isPointerShape(paramTypeClass)) return false;
-  if (
-    paramTypeClass.indirection !== 'value' &&
-    argTypeClass.cv !== 'unknown' &&
-    paramTypeClass.cv !== 'unknown' &&
-    argTypeClass.cv !== paramTypeClass.cv
-  ) {
-    return false;
-  }
-  const bound = onlyBindableCategory(paramTypeClass);
-  const category =
-    argTypeClass.valueCategory ??
-    (argTypeClass.indirection === 'lvalue-ref' ? 'lvalue' : undefined);
-  return bound === undefined || category === bound;
-}
-
-/**
- * The one value category a reference parameter can bind, when it is
- * restricted: a non-const lvalue reference binds only an lvalue, an rvalue
- * reference (unless it deduces its own kind) only an rvalue. Such a slot is an
- * exact match only when the argument class states that category; otherwise
- * `conversionRankFn` decides.
- */
-function onlyBindableCategory(paramTypeClass: ParameterTypeClass): 'lvalue' | 'rvalue' | undefined {
-  if (paramTypeClass.indirection === 'rvalue-ref') {
-    return paramTypeClass.forwardingReference === true ? undefined : 'rvalue';
-  }
-  const constQualified = paramTypeClass.cv === 'const' || paramTypeClass.cv === 'const volatile';
-  return paramTypeClass.indirection === 'lvalue-ref' && !constQualified ? 'lvalue' : undefined;
+  // The normalized names alone establish an exact match only when a shape
+  // is unavailable. Two known shapes need the provider's conversion ordering.
+  return (
+    argTypeClass === undefined ||
+    paramTypeClass === undefined ||
+    argTypeClass.indirection === 'unknown' ||
+    paramTypeClass.indirection === 'unknown'
+  );
 }
 
 function isPointerShape(typeClass: ParameterTypeClass): boolean {
@@ -402,7 +382,7 @@ function rankByConversion(
     if (dominated.has(i)) continue;
     for (let j = i + 1; j < viable.length; j++) {
       if (dominated.has(j)) continue;
-      const cmp = pairwiseCompare(viable[i].ranks, viable[j].ranks);
+      const cmp = pairwiseCompare(viable[i], viable[j], rankFn, argTypeClasses);
       if (cmp < 0)
         dominated.add(j); // i dominates j
       else if (cmp > 0) dominated.add(i); // j dominates i
@@ -431,13 +411,25 @@ function parameterTypeClassAt(
  *          +1 if `b` dominates `a`,
  *           0 if neither dominates (incomparable or equal).
  */
-function pairwiseCompare(a: readonly number[], b: readonly number[]): -1 | 0 | 1 {
+function pairwiseCompare(
+  a: { def: SymbolDefinition; ranks: number[] },
+  b: { def: SymbolDefinition; ranks: number[] },
+  rank: ConversionRankFn,
+  argumentsBySlot?: readonly ParameterTypeClass[],
+): -1 | 0 | 1 {
   let aBetter = false;
   let bBetter = false;
-  const len = Math.min(a.length, b.length);
-  for (let i = 0; i < len; i++) {
-    if (a[i] < b[i]) aBetter = true;
-    else if (b[i] < a[i]) bBetter = true;
+  for (let i = 0; i < a.ranks.length; i++) {
+    const order =
+      rank.compare?.(
+        a.ranks[i],
+        b.ranks[i],
+        argumentsBySlot?.[i],
+        parameterTypeClassAt(a.def.parameterTypeClasses, i),
+        parameterTypeClassAt(b.def.parameterTypeClasses, i),
+      ) ?? a.ranks[i] - b.ranks[i];
+    if (order < 0) aBetter = true;
+    else if (order > 0) bBetter = true;
     if (aBetter && bBetter) return 0; // incomparable — early exit
   }
   if (aBetter && !bBetter) return -1;

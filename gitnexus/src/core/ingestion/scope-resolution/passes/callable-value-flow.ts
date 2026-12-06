@@ -11,6 +11,7 @@ import type {
   CallableFlowOperand,
   CallableFlowSite,
   NodeLabel,
+  ParameterTypeClass,
   ParsedFile,
   ScopeId,
   SymbolDefinition,
@@ -1085,7 +1086,11 @@ function declarationSignatureCompatible(
   }
   if (
     left.parameterTypeClasses !== undefined &&
-    !sameOptionalArray(left.parameterTypeClasses, right.parameterTypeClasses)
+    !sameOptionalArray(
+      left.parameterTypeClasses,
+      right.parameterTypeClasses,
+      sameParameterTypeClass,
+    )
   ) {
     return false;
   }
@@ -1810,15 +1815,44 @@ function sameCallableSignature(base: Target, candidate: Target, graph: Knowledge
     return false;
   }
   if (!sameOptionalArray(left.parameterTypes, right.parameterTypes)) return false;
-  if (!sameOptionalArray(left.parameterTypeClasses, right.parameterTypeClasses)) return false;
+  if (
+    !sameOptionalArray(
+      left.parameterTypeClasses,
+      right.parameterTypeClasses,
+      sameParameterTypeClass,
+    )
+  )
+    return false;
   const leftConst = graph.getNode(base.id)?.properties.isConst === true;
   const rightConst = graph.getNode(candidate.id)?.properties.isConst === true;
   return leftConst === rightConst;
 }
 
-function sameOptionalArray<T>(left: readonly T[] | undefined, right: readonly T[] | undefined) {
+function sameOptionalArray<T>(
+  left: readonly T[] | undefined,
+  right: readonly T[] | undefined,
+  same: (a: T, b: T) => boolean = (a, b) => a === b,
+): boolean {
   if (left === undefined || right === undefined) return left === right;
-  return JSON.stringify(left) === JSON.stringify(right);
+  return left.length === right.length && left.every((item, index) => same(item, right[index]));
+}
+
+/** Compare declared type evidence at the qualification precision both producers supply. */
+function sameParameterTypeClass(left: ParameterTypeClass, right: ParameterTypeClass): boolean {
+  return (
+    left.base === right.base &&
+    left.cv === right.cv &&
+    left.indirection === right.indirection &&
+    left.pointerDepth === right.pointerDepth &&
+    (left.typeIdentity ?? left.base) === (right.typeIdentity ?? right.base) &&
+    left.referenceKind === right.referenceKind &&
+    (left.pointerCv ?? 'none') === (right.pointerCv ?? 'none') &&
+    left.pointeeKind === right.pointeeKind &&
+    sameOptionalArray(left.templateArguments, right.templateArguments) &&
+    (left.cvLevels === undefined ||
+      right.cvLevels === undefined ||
+      sameOptionalArray(left.cvLevels, right.cvLevels))
+  );
 }
 
 function isUnresolvedOverloadSet(targets: readonly Target[]): boolean {
