@@ -1,4 +1,5 @@
-import type { ParsedFile, Scope, TypeRef } from 'gitnexus-shared';
+import { typeBindingAt } from 'gitnexus-shared';
+import type { ParsedFile, Scope, TypeBindingTakeover, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { getGoParser } from './query.js';
 import { normalizeGoTypeName } from './interpret.js';
@@ -108,19 +109,20 @@ export function populateGoRangeBindings(
       // Range variables are declared for the loop body only, so host their
       // types on the body's scope (#4483): `for _, l := range xs` then shadows
       // a parameter `l` only inside the loop, and the range expression, which
-      // the loop's own scope also covers, still reads the outer `l`. A
-      // declaration of the same name in the body's own block (`l := GUser{}`)
-      // stays the body's fact; the loop and function scopes remain the
-      // fallbacks.
+      // the loop's own scope also covers, still reads the outer `l`. The loop
+      // and function scopes remain the fallbacks for a loop without a body.
       const fallbackScope = loopScope ?? functionScope ?? moduleScope;
       const types = collection === undefined ? [] : rangeVariableTypes(collection, idents.length);
       const typed = new Set<string>();
       idents.forEach(({ text }, index) => {
+        if (text === '_') return;
+        // A declaration of the same name in the body's own block
+        // (`l := GAddress{}`) owns it only from its end: before that the
+        // range variable does, as a parameter does in a function body.
+        if (bodyScope !== undefined) yieldToBodyDeclaration(bodyScope, text);
         const type = types[index];
-        if (text === '_' || type === undefined || type === null) return;
-        const declaredInBody =
-          bodyScope?.bindings.get(text)?.some((ref) => ref.origin === 'local') === true;
-        const host = bodyScope === undefined || declaredInBody ? fallbackScope : bodyScope;
+        if (type === undefined || type === null) return;
+        const host = bodyScope ?? fallbackScope;
         (host.typeBindings as Map<string, TypeRef>).set(text, {
           ...type,
           declaredAtScope: host.id,
@@ -176,6 +178,47 @@ function goMapKeySpelling(spelling: string): string | undefined {
 }
 
 /**
+ * Make the loop body's own declaration of `name`, if it has one, a
+ * `TypeBindingTakeover` that owns the name from the end of the declaration
+ * (#4483). The body scope's fact for `name` is then the range variable's,
+ * which is in effect from the start of the body: in
+ * `for _, l := range xs { l.Save(); l := GAddress{}; l.After() }` the first
+ * call reads the range variable and the second the body's `l`. A declaration
+ * whose value has no type fact owns the name untyped.
+ */
+function yieldToBodyDeclaration(bodyScope: Scope, name: string): void {
+  let declaration: Scope['range'] | undefined;
+  for (const ref of bodyScope.bindings.get(name) ?? []) {
+    const range = ref.declarationRange;
+    if (ref.origin !== 'local' || range === undefined) continue;
+    if (
+      declaration === undefined ||
+      range.startLine < declaration.startLine ||
+      (range.startLine === declaration.startLine && range.startCol < declaration.startCol)
+    )
+      declaration = range;
+  }
+  if (declaration === undefined) return;
+  const types = bodyScope.typeBindings as Map<string, TypeRef>;
+  const own = types.get(name);
+  types.delete(name);
+  const takeover: TypeBindingTakeover = {
+    from: { startLine: declaration.endLine, startCol: declaration.endCol },
+    declaration: own?.bindingRange ?? declaration,
+    ...(own === undefined ? {} : { type: own }),
+  };
+  const takeovers = new Map(bodyScope.typeBindingTakeovers ?? []);
+  takeovers.set(
+    name,
+    [...(takeovers.get(name) ?? []), takeover].sort(
+      (a, b) => a.from.startLine - b.from.startLine || a.from.startCol - b.from.startCol,
+    ),
+  );
+  (bodyScope as { typeBindingTakeovers?: Scope['typeBindingTakeovers'] }).typeBindingTakeovers =
+    takeovers;
+}
+
+/**
  * A range variable with no type fact (an index, or a value whose element type
  * is unknown, as in `for _, l := range h.items`) still hides every outer
  * declaration of its name inside the loop (#4483). List it on the loop body
@@ -206,7 +249,10 @@ function hideUntypedRangeVariables(
  * (`row := <-ch`, or an untyped range variable listed on a loop body) still
  * shadows every outer declaration, so the walk stops there, and one made only
  * after `at` is skipped. A package-level declaration is in effect throughout
- * the package, so at module scope its position does not matter.
+ * the package, so at module scope its position does not matter. In a loop
+ * body whose own declaration took the name over from the range variable
+ * (`yieldToBodyDeclaration`), the range variable is in effect from the start
+ * of the body and the declaration from its end.
  */
 function enclosingTypeBinding(
   id: Scope['parent'],
@@ -226,9 +272,10 @@ function enclosingTypeBinding(
     const declared =
       declaredBefore ||
       (scope.kind === 'Module' && locals.length > 0) ||
-      scope.lexicalNames?.has(name) === true;
+      scope.lexicalNames?.has(name) === true ||
+      scope.typeBindingTakeovers?.has(name) === true;
     if (locals.length === 0 || declared) {
-      const binding = scope.typeBindings.get(name);
+      const binding = typeBindingAt(scope, name, at);
       if (binding !== undefined) return binding;
       if (declared) return undefined;
     }

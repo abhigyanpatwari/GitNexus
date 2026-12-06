@@ -49,7 +49,8 @@ export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
         const rhsExpr = rhsExprs[i]!;
         const typeNode = extractTypeNode(rhsExpr);
         if (typeNode === null) continue;
-        const typeName = extractSimpleTypeNameText(typeNode);
+        // A `make(...)` keeps its written collection, as the single form does.
+        const typeName = makeCollectionNode(rhsExpr)?.text ?? extractSimpleTypeNameText(typeNode);
         out.push({
           '@type-binding.multi-assign': syntheticCapture(
             '@type-binding.multi-assign',
@@ -122,10 +123,13 @@ export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
                     nameNodes[0],
                     nameNodes[0].text,
                   ),
+                  // The written `map[K]V` / `[]T`: normalization reduces it to
+                  // the element, and the spelling keeps the collection kind a
+                  // range clause reads to pick key, index or element (#4483).
                   '@type-binding.type': syntheticCapture(
                     '@type-binding.type',
                     sliceOrMap,
-                    typeName,
+                    sliceOrMap.text,
                   ),
                 });
               }
@@ -265,6 +269,16 @@ export function extractSimpleTypeNameText(node: SyntaxNode): string {
     return base === null ? node.text : extractSimpleTypeNameText(base);
   }
   return node.text;
+}
+
+/** The `[]T` or `map[K]V` node of a `make(...)` call, if `expr` is one. */
+function makeCollectionNode(expr: SyntaxNode): SyntaxNode | undefined {
+  if (expr.type !== 'call_expression') return undefined;
+  const fn = expr.childForFieldName('function');
+  if (fn?.type !== 'identifier' || fn.text !== 'make') return undefined;
+  return expr
+    .childForFieldName('arguments')
+    ?.namedChildren.find((c) => c.type === 'slice_type' || c.type === 'map_type');
 }
 
 /** Extract the type/signature node from a RHS expression. */

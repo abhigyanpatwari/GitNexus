@@ -237,6 +237,58 @@ func bodyRedeclares(xs []GUser) {
 		l.After()
 	}
 }
+
+func makeMapKey() {
+	mm := make(map[Key]Val)
+	for k := range mm {
+		k.Save()
+	}
+}
+
+func makeMapKeyValue() {
+	mm := make(map[Key]Val)
+	for k, v := range mm {
+		k.Save()
+		v.Save()
+	}
+}
+
+func makeSliceIndex(l GAddress) {
+	xs := make([]GUser, 0)
+	for l := range xs {
+		l.Save()
+	}
+}
+
+func makeSliceElement() {
+	xs := make([]GUser, 0)
+	for _, u := range xs {
+		u.Save()
+	}
+}
+
+func rangeHeaderBodyRedeclares(l GAddress) {
+	for _, l := range Users(l.Arg()) {
+		l := GAddress{}
+		l.After()
+	}
+}
+
+func bodyUsesBeforeRedeclare(xs []GUser) {
+	for _, l := range xs {
+		l.Save()
+		l := GAddress{}
+		l.After()
+	}
+}
+
+func bodyUsesBeforeUntypedRedeclare(xs []GUser, ch chan GAddress) {
+	for _, l := range xs {
+		l.Save()
+		l := <-ch
+		l.After()
+	}
+}
 `;
 
 const method = (name: string) => `Method:${FILE}:${name}#0`;
@@ -359,5 +411,29 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
 
   it("the body's own declaration of the name still hides the range variable", () => {
     expect(methodTargets('bodyRedeclares')).toEqual([method('GAddress.After')]);
+  });
+
+  it('a range over a make() map binds the key, or the key and the value', () => {
+    expect(methodTargets('makeMapKey')).toEqual([method('Key.Save')]);
+    expect(methodTargets('makeMapKeyValue')).toEqual([method('Key.Save'), method('Val.Save')]);
+  });
+
+  it('a one-variable range over a make() slice binds the int index, not the element', () => {
+    expect(methodTargets('makeSliceIndex')).toEqual([]);
+    expect(methodTargets('makeSliceElement')).toEqual([method('GUser.Save')]);
+  });
+
+  it('the range expression reads the parameter when the body redeclares the loop variable', () => {
+    expect(methodTargets('rangeHeaderBodyRedeclares')).toEqual(
+      [method('GAddress.After'), method('GAddress.Arg')].sort(),
+    );
+  });
+
+  it('the range variable owns the name in the body until the body redeclares it', () => {
+    expect(methodTargets('bodyUsesBeforeRedeclare')).toEqual(
+      [method('GAddress.After'), method('GUser.Save')].sort(),
+    );
+    // An untyped redeclaration ends the range variable's type too.
+    expect(methodTargets('bodyUsesBeforeUntypedRedeclare')).toEqual([method('GUser.Save')]);
   });
 });
