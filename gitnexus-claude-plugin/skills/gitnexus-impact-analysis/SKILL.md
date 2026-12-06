@@ -46,45 +46,58 @@ Repository: <name> (<path>)   Worktree: <path>   Index: <commit>, <n> behind HEA
 
 ```
 0. list_repos {}                                           → Bind repo (and worktree)
-1. impact({target: "X", direction: "upstream"}) or `node .gitnexus/run.cjs impact "X" --direction upstream --repo .`
+1. impact({target: "X", direction: "upstream", repo: "my-app"}) or `node .gitnexus/run.cjs impact "X" --direction upstream --repo .`
 2. READ gitnexus://repo/{name}/processes                   → Check affected execution flows
-3. detect_changes({scope: "all"}) or `node .gitnexus/run.cjs detect-changes --scope all --repo .`
+3. detect_changes({scope: "all", repo: "my-app"}) or `node .gitnexus/run.cjs detect-changes --scope all --repo .`
 4. Assess risk and report to user, echoing repo/worktree/index identity
 ```
 
 > If "Index is stale" → run `node .gitnexus/run.cjs analyze` in terminal.
+> Hot-tool `staleness` names which index answered (`branch`/`lastCommit`) and how fresh it is (`status`). Re-analyze only for `behind` or `diverged` — `current` is identity, `unknown` is unmeasurable.
 > If `.gitnexus/run.cjs` is missing, replace `node .gitnexus/run.cjs` with `npx gitnexus` in the fallback commands.
 
 ## Checklist
 
 ```
 - [ ] list_repos {} — bind repo; explicit repo when >1 indexed, ask if ambiguous
-- [ ] impact({target, direction: "upstream"}) or CLI fallback to find dependents
-- [ ] Review d=1 items first (these WILL BREAK)
+- [ ] impact({target, direction: "upstream", repo: "my-app"}) or CLI fallback to find dependents
+- [ ] Review d=1 items first (direct dependents — most likely to need changes)
 - [ ] Check high-confidence (>0.8) dependencies
 - [ ] READ processes to check affected execution flows
-- [ ] detect_changes({scope: "all"}) or CLI fallback for pre-commit check
+- [ ] detect_changes({scope: "all", repo: "my-app"}) or CLI fallback for pre-commit check
 - [ ] Confirm the checkout you edited is the checkout that was diffed
 - [ ] Assess risk level and report, stating repo/worktree/index identity
 ```
 
 ## Understanding Output
 
-| Depth | Risk Level       | Meaning                  |
-| ----- | ---------------- | ------------------------ |
-| d=1   | **WILL BREAK**   | Direct callers/importers |
-| d=2   | LIKELY AFFECTED  | Indirect dependencies    |
-| d=3   | MAY NEED TESTING | Transitive effects       |
+| Depth | Review priority           | Meaning                  |
+| ----- | ------------------------- | ------------------------ |
+| d=1   | **DIRECT — REVIEW FIRST** | Direct dependents        |
+| d=2   | LIKELY AFFECTED           | Indirect dependents      |
+| d=3   | MAY NEED TESTING          | Transitive effects       |
+
+Depth is graph distance, not proof of failure. A d=1 edge is a strong review
+lead: check whether the change alters what that dependent (a caller, importer,
+subclass or implementer) relies on. The listing is a lower bound when the
+result is `partial` or truncated, or when callers go through dynamic dispatch,
+dependency injection or cross-language calls, so an absent caller is not
+evidence that nothing breaks.
+
+The table describes an upstream walk. With `direction: "downstream"` the same
+depths list what the target depends on: d=1 holds its direct dependencies.
 
 ## Risk Assessment
 
-| Affected                       | Risk     |
-| ------------------------------ | -------- |
-| <5 symbols, few processes      | LOW      |
-| 5-15 symbols, 2-5 processes    | MEDIUM   |
-| >15 symbols or many processes  | HIGH     |
-| Critical path (auth, payments) | CRITICAL |
-| **Zero callers found**         | **UNKNOWN** |
+Upstream risk counts direct dependants. The tool reports indirect reach, processes and modules separately.
+
+| Risk | Upstream direct dependants | Downstream thresholds (any one) |
+| --- | --- | --- |
+| CRITICAL | 200 or more | 30 direct, 5 processes, 5 modules, or 200 total |
+| HIGH | 15–199 | 15 direct, 3 processes, 3 modules, or 100 total |
+| MEDIUM | 5–14 | 5 direct or 30 total |
+| LOW | Fewer than 5 on a nonempty walk | Below the MEDIUM thresholds |
+| UNKNOWN | Empty upstream walk, or incomplete evidence for a LOW/MEDIUM rating | Incomplete evidence for a LOW/MEDIUM rating |
 
 `UNKNOWN` is not a low rung on this scale — it means the walk could not answer.
 An empty caller set is equally consistent with "genuinely unused" and "the
@@ -115,7 +128,7 @@ impact({
   maxDepth: 3
 })
 
-→ d=1 (WILL BREAK):
+→ d=1 (DIRECT — REVIEW FIRST):
   - loginHandler (src/auth/login.ts:42) [CALLS, 100%]
   - apiMiddleware (src/api/middleware.ts:15) [CALLS, 100%]
 
@@ -126,7 +139,7 @@ impact({
 **detect_changes** — git-diff based impact analysis. If MCP is unavailable, use `node .gitnexus/run.cjs detect-changes --scope all --repo .` instead:
 
 ```
-detect_changes({scope: "all"})
+detect_changes({scope: "all", repo: "my-app"})
 
 → Changed: 5 symbols in 3 files
 → Affected: LoginFlow, TokenRefresh, APIMiddlewarePipeline
@@ -137,10 +150,10 @@ Add `repo` once more than one repository is indexed, and `worktree: "<abs
 path>"` when your changes are in a linked worktree the server was not launched
 from.
 
-`partial: true` (a graph query failed) or `truncated: true` (the changed-symbol
-listing was capped) means the result is short of the truth, and reads like
-`UNKNOWN` above: a zero there means unseen, not unaffected. Re-run it rather
-than tick the pre-commit check.
+`partial: true` means some changed source, callers, or graph evidence could
+not be checked. Inspect `unmapped_files` and `incompatible_call_skips` for
+coverage gaps. `truncated: true` means a listing reached its display limit.
+Use the summary counts and investigate incomplete coverage before committing.
 
 A wrong-worktree zero carries neither flag and is shape-identical to a genuine
 clean result, so confirm the checkout you edited is the one that was diffed
@@ -153,13 +166,13 @@ before treating an empty change set as a passed check.
    → total: 2 (my-app, billing-api) — both define validateUser, so bind explicitly
 
 1. impact({target: "validateUser", repo: "my-app", direction: "upstream"}) or `node .gitnexus/run.cjs impact "validateUser" --direction upstream --repo .`
-   → d=1: loginHandler, apiMiddleware (WILL BREAK)
+   → d=1: loginHandler, apiMiddleware (DIRECT — REVIEW FIRST)
    → d=2: authRouter, sessionManager (LIKELY AFFECTED)
 
 2. READ gitnexus://repo/my-app/processes
    → LoginFlow and TokenRefresh touch validateUser
 
-3. Risk: 2 direct callers, 2 processes = MEDIUM
+3. Risk: 2 direct callers, 2 processes = LOW
    Repository: my-app (/abs/path/my-app)  Worktree: same  Index: current
 ```
 

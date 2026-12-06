@@ -10,13 +10,13 @@
  * path is resolved relative to `import.meta.url`.
  */
 
+import { resolveGraphPath, storeRootOfCheckoutSlot } from '../storage/shared-store.js';
 import path from 'path';
 import { existsSync, statSync } from 'node:fs';
 import { fork } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { createRequire } from 'node:module';
 import { INDEX_METADATA_FILE } from '../storage/repo-manager.js';
-import { LBUG_DIRECTORY } from '../storage/storage-constants.js';
 import {
   ANALYZE_FORCE_STORAGE_REQUIREMENTS,
   ANALYZE_STORAGE_REQUIREMENTS,
@@ -24,9 +24,18 @@ import {
 } from '../storage/storage-resolver.js';
 import { BRANCHES_DIR, branchSlug } from '../storage/branch-index.js';
 import { logger } from '../core/logger.js';
-import { autoHeapCapMb } from '../core/ingestion/utils/effective-ram.js';
+import {
+  analysisMayEmbed,
+  analysisSupervisorReservation,
+  resolveHostAnalysisResources,
+} from '../core/analysis-host-resources.js';
+import { projectPreparedAnalysisHandoff } from '../core/analysis-phase-supervisor.js';
+import type { ContinueMessage, GraphPreparedMessage } from './analyze-worker-protocol.js';
+import { loadAnalyzeConfig } from '../cli/analyze-config.js';
+import type { RouteHookConfig } from '../core/ingestion/language-provider.js';
 import { isTerminalJobStatus, type JobManager } from './analyze-job.js';
 import type { WorkerMessage } from './analyze-worker.js';
+import { projectAnalysisPhaseProgress } from '../core/analysis-progress.js';
 
 const _require = createRequire(import.meta.url);
 
@@ -116,15 +125,18 @@ const settleDirFor = (
  *
  * Never rejects. Returns `true` once the index is settled. Timing out logs
  * a warning and returns `false` — the caller must fail the job without
- * publishing. The `alreadyUpToDate` fast path never rewrites `lbug` (see
- * `run-analyze.ts`) and is treated as settled without waiting so it does
- * not hold the analyze slot for 60s of polling.
+ * publishing. `shouldAbort` short-circuits the poll (no timeout warning)
+ * so a pending cancel or already-terminal job does not hold the write lock
+ * for the remaining 60s. The `alreadyUpToDate` fast path never rewrites
+ * `lbug` (see `run-analyze.ts`) and is treated as settled without waiting
+ * so it does not hold the analyze slot for 60s of polling.
  */
 const waitForSettledIndex = async (
   storagePath: string,
   jobStartMs: number,
   branch?: string,
   isPrimaryBranch?: boolean,
+  shouldAbort?: () => boolean,
 ): Promise<boolean> => {
   const settled = (probePath: string): boolean => {
     try {
@@ -138,26 +150,36 @@ const waitForSettledIndex = async (
         return false;
       }
 
-      const lbugPath = path.resolve(probeRoot, LBUG_DIRECTORY);
-      const lbugRel = path.relative(storageRoot, lbugPath);
-      if (lbugRel.startsWith('..') || path.isAbsolute(lbugRel)) {
-        return false;
-      }
-      const lbugStat = statSync(lbugPath);
-
       const metaPath = path.resolve(probeRoot, INDEX_METADATA_FILE);
       const metaRel = path.relative(storageRoot, metaPath);
       if (metaRel.startsWith('..') || path.isAbsolute(metaRel)) {
         return false;
       }
       const metaStat = statSync(metaPath);
+      if (metaStat.mtimeMs < jobStartMs) return false;
 
-      if (lbugStat.mtimeMs < jobStartMs || metaStat.mtimeMs < jobStartMs) {
-        return false;
+      // A shared-store checkout slot (#3352) may point at an immutable commit
+      // graph, published consolidated and never rewritten, instead of owning a
+      // graph file. Fresh metadata naming an existing commit graph is settled.
+      const storeRoot = probeRoot === storageRoot ? storeRootOfCheckoutSlot(storageRoot) : null;
+      if (storeRoot) {
+        const graph = path.resolve(resolveGraphPath(storageRoot));
+        const graphRel = path.relative(path.join(storeRoot, 'commits'), graph);
+        if (!graphRel.startsWith('..') && !path.isAbsolute(graphRel) && graphRel !== '') {
+          return existsSync(graph);
+        }
       }
 
-      return ['lbug.wal', 'lbug.shadow', 'lbug.wal.checkpoint'].every((name) => {
-        const sidePath = path.resolve(probeRoot, name);
+      const lbugPath = path.resolve(resolveGraphPath(probeRoot));
+      const lbugRel = path.relative(storageRoot, lbugPath);
+      if (lbugRel.startsWith('..') || path.isAbsolute(lbugRel)) {
+        return false;
+      }
+      const lbugStat = statSync(lbugPath);
+      if (lbugStat.mtimeMs < jobStartMs) return false;
+
+      return ['.wal', '.shadow', '.wal.checkpoint'].every((suffix) => {
+        const sidePath = path.resolve(`${lbugPath}${suffix}`);
         const sideRel = path.relative(storageRoot, sidePath);
         if (sideRel.startsWith('..') || path.isAbsolute(sideRel)) {
           return false;
@@ -170,6 +192,7 @@ const waitForSettledIndex = async (
   };
   const deadline = Date.now() + FINALIZE_SETTLE_TIMEOUT_MS;
   for (;;) {
+    if (shouldAbort?.()) return false;
     if (settled(settleDirFor(storagePath, branch, isPrimaryBranch))) return true;
     if (Date.now() > deadline) {
       logger.warn(
@@ -182,6 +205,19 @@ const waitForSettledIndex = async (
   }
 };
 
+/**
+ * The route configuration a CLI `analyze` of `repoPath` would use: the
+ * repository's `.gitnexusrc` overlaid by the `GITNEXUS_RC` file. Throws
+ * `GitNexusRcError` on invalid explicit configuration.
+ */
+export function resolveLaunchRouteHookConfig(repoPath: string): RouteHookConfig {
+  const config = loadAnalyzeConfig(repoPath);
+  return {
+    routeFrameworkAliases: config?.routeFrameworkAliases,
+    routeHandlerWrappers: config?.routeHandlerWrappers,
+  };
+}
+
 export function createLaunchAnalysisWorker(deps: LaunchDeps) {
   const { jobManager, backend, acquireRepoLock, releaseRepoLock, closeDbHandle } = deps;
 
@@ -190,13 +226,27 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
     targetPath: string,
     opts: LaunchOptions,
   ): Promise<void> {
+    const launchAborted = (jobId: string): boolean => {
+      const current = jobManager.getJob(jobId);
+      return !current || isTerminalJobStatus(current.status) || jobManager.hasPendingCancel(jobId);
+    };
+    if (launchAborted(job.id)) return;
     // For waitForSettledIndex: files (re)written by this job have mtimes at or
     // after this instant. Taken before the fork so no worker write predates it.
     const jobStartMs = Date.now();
+    const envHeapMb = Number(process.env.GITNEXUS_SERVER_ANALYZE_HEAP_MB);
+    const includeEmbeddings = await analysisMayEmbed(targetPath, opts);
+    if (launchAborted(job.id)) return;
+    const resources = resolveHostAnalysisResources({
+      mainHeapMb: Number.isInteger(envHeapMb) && envHeapMb > 0 ? envHeapMb + 48 : undefined,
+      includeEmbeddings,
+      supervisorBytes: analysisSupervisorReservation(),
+    });
     const analyzeLockKey = await requireStoragePath(
       targetPath,
       opts.force ? ANALYZE_FORCE_STORAGE_REQUIREMENTS : ANALYZE_STORAGE_REQUIREMENTS,
     );
+    if (launchAborted(job.id)) return;
     // Acquire shared repo lock only after ownership validation. The same
     // resolved path is retained for finalization instead of being looked up
     // again through the registry after the worker exits.
@@ -216,6 +266,37 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
       releaseRepoLock(analyzeLockKey);
     };
 
+    // Route aliases / handler wrappers come from `.gitnexusrc` and the
+    // `GITNEXUS_RC` file the CLI reads. The worker bypasses that loader, so
+    // resolve them here: an omitted value would read as "configuration
+    // removed" and rebuild the index without the Routes they produce. An
+    // invalid explicit configuration fails the job and keeps the old index.
+    let routeHookConfig: RouteHookConfig;
+    try {
+      routeHookConfig = resolveLaunchRouteHookConfig(targetPath);
+    } catch (error) {
+      releaseLockOnce();
+      const message = error instanceof Error ? error.message : String(error);
+      logger.warn({ repoPath: targetPath, error: message }, 'analyze config rejected');
+      jobManager.updateJob(job.id, { status: 'failed', error: message });
+      return;
+    }
+    logger.debug(
+      {
+        repoPath: targetPath,
+        aliases: routeHookConfig.routeFrameworkAliases?.length ?? 0,
+        wrappers: routeHookConfig.routeHandlerWrappers?.length ?? 0,
+      },
+      'analyze launch: forwarding route configuration to the worker',
+    );
+
+    const analysisOptions = {
+      ...opts,
+      graphPublication: 'auto' as const,
+      resources,
+      routeHookConfig,
+    };
+
     jobManager.updateJob(job.id, { repoPath: targetPath, status: 'analyzing' });
 
     // ── Worker fork with auto-retry ──────────────────────────────
@@ -227,20 +308,22 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
       ? ['--import', pathToFileURL(_require.resolve('tsx/esm')).href]
       : [];
 
-    // Worker heap: 8192MB historical default, but never above what this
-    // machine/container actually has (#2649 review — a fixed 8192 inside a
-    // smaller cgroup limit died to the kernel with a misleading remedy).
-    // GITNEXUS_SERVER_ANALYZE_HEAP_MB overrides as an absolute value.
-    const envHeapMb = Number(process.env.GITNEXUS_SERVER_ANALYZE_HEAP_MB);
-    const workerHeapMb =
-      Number.isInteger(envHeapMb) && envHeapMb > 0 ? envHeapMb : Math.min(8192, autoHeapCapMb());
-
-    const forkWorker = () => {
-      const currentJob = jobManager.getJob(job.id);
-      if (!currentJob || isTerminalJobStatus(currentJob.status)) return;
+    const forkWorker = (continuation?: ContinueMessage) => {
+      if (launchAborted(job.id)) {
+        // Cancelled (or timed out) between lock acquisition and the fork, or
+        // during a crash-retry delay. A pending-cancel job stays non-terminal
+        // until the worker exits — do not fork a replacement. Nothing else
+        // drops the lock here, so release or the repo stays "busy" until restart.
+        releaseLockOnce();
+        return;
+      }
 
       const child = fork(workerPath, [], {
-        execArgv: [...tsxHookArgs, `--max-old-space-size=${workerHeapMb}`],
+        execArgv: [
+          ...tsxHookArgs,
+          `--max-old-space-size=${resources.mainHeapMb - 48}`,
+          '--max-semi-space-size=16',
+        ],
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
 
@@ -253,12 +336,22 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
       // below reads that clean exit as a crash and retries a SUCCESSFUL
       // analysis, three times, before failing it (#3199 review).
       let terminalIpcSeen = false;
+      // Cancel `error` IPC arrives before the worker's `finally` checkpoint.
+      // Hold the write lock until `exit` so embed cannot acquire under a
+      // still-open native handle. Exit must release when this is set —
+      // `terminalIpcSeen` is already true for that IPC, so a naive
+      // "don't release on cancel error" would leak the lock.
+      let holdLockUntilExit = false;
+      let childExited = false;
+      let graphVisible = false;
+      let prepared: GraphPreparedMessage | undefined;
+      let terminalMessage: Extract<WorkerMessage, { type: 'complete' | 'error' }> | undefined;
       child.stderr?.on('data', (chunk: Buffer) => {
         stderrChunks += chunk.toString();
         if (stderrChunks.length > 4096) stderrChunks = stderrChunks.slice(-4096);
       });
 
-      child.on('message', (msg: WorkerMessage) => {
+      const handleMessage = (msg: WorkerMessage) => {
         // Ignore any message once the job is terminal — a late worker message (a
         // SIGTERM-driven `error` after `complete`, or vice versa) must not
         // re-release the repo lock or flip the reported status. Mirrors the `exit`
@@ -266,14 +359,72 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
         const current = jobManager.getJob(job.id);
         if (!current || isTerminalJobStatus(current.status)) return;
 
+        if ((msg.type === 'complete' || msg.type === 'error') && !childExited) {
+          terminalIpcSeen = true;
+          terminalMessage ??= msg;
+          if (jobManager.applyPendingCancel(job.id)) holdLockUntilExit = true;
+          return;
+        }
+        if (msg.type === 'graph-prepared') {
+          try {
+            if (prepared || continuation) throw new Error('Repeated graph preparation');
+            prepared = { ...msg, handoff: projectPreparedAnalysisHandoff(msg.handoff) };
+          } catch (error) {
+            terminalMessage = { type: 'error', message: (error as Error).message };
+            terminalIpcSeen = true;
+            child.send({ type: 'cancel' });
+          }
+          return;
+        }
+        if (msg.type === 'graph-ready') {
+          // Core has closed the writer and verified publication. Refresh readers
+          // while this job is still active, then admit the independent vector phase.
+          void closeDbHandle()
+            .then(() => backend.init())
+            .then(() => {
+              if (childExited) return;
+              if (launchAborted(job.id)) child.send({ type: 'cancel' });
+              else {
+                graphVisible = true;
+                child.send({ type: 'graph-visible' });
+              }
+            })
+            .catch((error) => {
+              if (childExited) return;
+              terminalMessage = {
+                type: 'error',
+                message: `Server failed to reload the published graph: ${(error as Error).message}`,
+              };
+              terminalIpcSeen = true;
+              try {
+                child.send({ type: 'cancel' });
+              } catch {
+                /* Wait for actual exit. */
+              }
+            });
+          return;
+        }
+
         if (msg.type === 'complete' || msg.type === 'error') terminalIpcSeen = true;
 
         if (msg.type === 'progress') {
           jobManager.updateJob(job.id, {
             status: 'analyzing',
-            progress: { phase: msg.phase, percent: msg.percent, message: msg.message },
+            progress: {
+              ...projectAnalysisPhaseProgress(current.progress),
+              ...projectAnalysisPhaseProgress(msg),
+              phase: msg.phase,
+              percent: msg.percent,
+              message: msg.message,
+            },
           });
         } else if (msg.type === 'complete') {
+          if (jobManager.applyPendingCancel(job.id)) {
+            // Same as cancel `error` IPC: the worker still runs
+            // `boundedCheckpointBeforeExit` after sending terminal IPC.
+            holdLockUntilExit = true;
+            return;
+          }
           // Hold the write lock through settle AND the collapse/publish
           // decision. Release in `finally` so timeout / collapse / init
           // failure / complete each drop it exactly once. alreadyUpToDate
@@ -296,16 +447,28 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
           // would spin the full 60s and hold the single global analyze slot.
           // ftsRepairedOnly DOES rewrite `lbug` (initLbug + createSearchFTSIndexes)
           // so it still waits.
-          const settle = msg.result.alreadyUpToDate
-            ? Promise.resolve(true)
-            : waitForSettledIndex(
-                analyzeLockKey,
-                jobStartMs,
-                opts.branch,
-                msg.result.isPrimaryBranch,
-              );
+          const settle =
+            continuation || graphVisible || msg.result.alreadyUpToDate
+              ? Promise.resolve(true)
+              : waitForSettledIndex(
+                  // A checkout's first analyze may write a shared-store slot the
+                  // launcher's pre-run lookup could not see yet (#3352); the
+                  // worker reports it.
+                  (msg.result.storagePath && storeRootOfCheckoutSlot(msg.result.storagePath)
+                    ? msg.result.storagePath
+                    : null) ?? analyzeLockKey,
+                  jobStartMs,
+                  opts.branch,
+                  msg.result.isPrimaryBranch,
+                  () => launchAborted(job.id),
+                );
           settle
             .then((settled) => {
+              if (launchAborted(job.id)) {
+                jobManager.applyPendingCancel(job.id);
+                if (!childExited) holdLockUntilExit = true;
+                return false;
+              }
               if (!settled) {
                 // Finalization never became visible. Do not evict the cached
                 // handle (a previously published index should keep being
@@ -324,6 +487,11 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
             })
             .then((readyToPublish) => {
               if (!readyToPublish) return;
+              if (launchAborted(job.id)) {
+                jobManager.applyPendingCancel(job.id);
+                if (!childExited) holdLockUntilExit = true;
+                return;
+              }
               // PARITY WITH THE CLI, which is what the IPC projection was added
               // for. `analyze-worker-ipc.ts` carries `graphWriteCollapsed`
               // "so a server-side caller sees the same degraded outcome the CLI
@@ -398,27 +566,72 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
               });
             })
             .finally(() => {
-              releaseLockOnce();
+              if (!holdLockUntilExit) releaseLockOnce();
             });
         } else if (msg.type === 'error') {
-          releaseLockOnce();
-          // A failed (force) analyze may still have rewritten DB files first.
-          void closeDbHandle().catch(() => {});
-          jobManager.updateJob(job.id, { status: 'failed', error: msg.message });
+          // Cancel path: the worker sends this IPC first, then
+          // `boundedCheckpointBeforeExit` in `finally`. Hold the lock until
+          // `exit` so embed (same `acquireRepoLock`) cannot open mid-checkpoint.
+          if (jobManager.hasPendingCancel(job.id)) {
+            jobManager.applyPendingCancel(job.id);
+            holdLockUntilExit = true;
+          } else {
+            releaseLockOnce();
+            // A failed (force) analyze may still have rewritten DB files first.
+            void closeDbHandle().catch(() => {});
+            jobManager.updateJob(job.id, { status: 'failed', error: msg.message });
+          }
         }
-      });
+      };
+      child.on('message', handleMessage);
 
       child.on('error', (err) => {
+        // Fake test children have no `pid`. Treat that as pre-spawn so the
+        // spawn-failure path still frees the slot without waiting for `exit`.
+        // A numeric pid is a live child — Node also emits `error` for
+        // post-spawn send/kill failures (e.g. write EPIPE); those still get
+        // `exit`, which drops the lock when `!terminalIpcSeen || holdLockUntilExit`.
+        const preSpawn = typeof child.pid !== 'number';
+        if (!jobManager.applyPendingCancel(job.id)) {
+          jobManager.updateJob(job.id, {
+            status: 'failed',
+            error: `Worker process error: ${err.message}`,
+          });
+        }
+        if (!preSpawn) return;
         releaseLockOnce();
-        jobManager.updateJob(job.id, {
-          status: 'failed',
-          error: `Worker process error: ${err.message}`,
-        });
+        // `fork`/`error` without `exit` (spawn failure) would otherwise keep
+        // the child in JobManager and block every later createJob.
+        jobManager.releaseChild(job.id);
       });
 
       child.on('exit', (code) => {
+        childExited = true;
+        if (terminalMessage) {
+          handleMessage(
+            code === 0
+              ? terminalMessage
+              : {
+                  type: 'error',
+                  message: `Analyze worker exited unsuccessfully (${code ?? 'signal'})`,
+                },
+          );
+          if (launchAborted(job.id)) releaseLockOnce();
+          return;
+        }
         const j = jobManager.getJob(job.id);
-        if (!j || isTerminalJobStatus(j.status)) return;
+        if (!j || isTerminalJobStatus(j.status) || jobManager.hasPendingCancel(job.id)) {
+          // (a) complete/error IPC is in flight (`terminalIpcSeen`) — that
+          //     chain owns the lock through settle/`backend.init()`/`finally`.
+          //     Releasing here lets a second analyze acquire under a publish.
+          // (b) cancel is pending or already failed BEFORE any terminal IPC —
+          //     this exit is the only remaining place that can drop the lock.
+          // (c) cancel `error` IPC set `holdLockUntilExit`: `terminalIpcSeen`
+          //     is true, so without this extra clause the lock would leak
+          //     until process restart.
+          if (!terminalIpcSeen || holdLockUntilExit) releaseLockOnce();
+          return;
+        }
 
         // The worker already reported a terminal outcome; this exit is it
         // winding down, not dying. The job is still non-terminal only because
@@ -426,6 +639,17 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
         // the outcome — retrying here would fork a second worker over a
         // finished, successful analysis.
         if (terminalIpcSeen) return;
+
+        if (prepared && code === 0 && child.pid) {
+          forkWorker({
+            type: 'continue',
+            repoPath: targetPath,
+            options: analysisOptions,
+            writerPid: child.pid,
+            prepared,
+          });
+          return;
+        }
 
         // Worker crashed — attempt retry if under the limit
         if (j.retryCount < MAX_WORKER_RETRIES) {
@@ -445,7 +669,7 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
             },
           });
           stderrChunks = '';
-          setTimeout(forkWorker, delay);
+          setTimeout(() => forkWorker(), delay);
         } else {
           // Exhausted retries — permanent failure
           releaseLockOnce();
@@ -460,19 +684,13 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
       jobManager.registerChild(job.id, child);
 
       // Send start command to child
-      child.send({
-        type: 'start',
-        repoPath: targetPath,
-        options: {
-          force: !!opts.force,
-          embeddings: !!opts.embeddings,
-          dropEmbeddings: !!opts.dropEmbeddings,
-          ...(opts.springActuatorPath ? { springActuatorPath: opts.springActuatorPath } : {}),
-          ...(opts.asyncApiSpecPath ? { asyncApiSpecPath: opts.asyncApiSpecPath } : {}),
-          ...(opts.registryName ? { registryName: opts.registryName } : {}),
-          ...(opts.branch ? { branch: opts.branch } : {}),
+      child.send(
+        continuation ?? {
+          type: 'start',
+          repoPath: targetPath,
+          options: analysisOptions,
         },
-      });
+      );
     };
 
     try {

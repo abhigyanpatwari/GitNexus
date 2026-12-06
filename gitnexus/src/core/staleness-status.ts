@@ -18,21 +18,35 @@
  * provably stale index indistinguishable from a fresh one. `status` is the
  * additive channel that separates them for a caller that wants to act on it:
  *
- * - `current`  — the index is at HEAD: `rev-list` answered 0, or it could not
- *   answer but HEAD alone resolved to the indexed commit.
- * - `behind`   — `rev-list` answered N > 0; `commitsBehind` is N.
- * - `diverged` — `rev-list` could not answer, but HEAD resolved and is not the
- *   indexed commit. The index is provably not at HEAD; only the count is
- *   unknown. A branch-pinned `serve` clone reaches this once git prunes the
- *   commit a failed re-index left behind — the pinned update is a
- *   `fetch --depth 1`, which orphans it — and a rewritten history reaches it
- *   directly. It is the rule the Claude hook already applies:
- *   HEAD !== lastCommit.
- * - `unknown`  — HEAD could not be resolved at all: not a git repository, git
- *   timed out, or no commit was recorded.
+ * The successful probe is `rev-list --left-right --count lastCommit...HEAD`:
+ * the left count is indexed-only commits, and the right is HEAD-only commits.
+ * Both counts come from one HEAD snapshot, without a follow-up process.
  *
- * `isStale` and `commitsBehind` keep their historical values in every case, so
- * no existing consumer changes behaviour unless it reads `status`.
+ * - `current`  — both counts are 0, or `rev-list` could not answer but a
+ *   fallback `rev-parse HEAD` resolved to the indexed commit.
+ * - `behind`   — the right count is N > 0; `commitsBehind` is N, including
+ *   when the left count is positive too (divergent or shallow history).
+ * - `diverged` — the index is provably not at HEAD, reached two different ways:
+ *     - The left count is positive and the right is 0: HEAD is an ancestor
+ *       of the indexed commit (#3127). The working tree checked out an older
+ *       commit than the one indexed, or a release branch behind the indexed
+ *       tip. The mismatch is established: `isStale` is `true` and
+ *       `commitsBehind` stays 0 (there is no forward count to report).
+ *     - `rev-list` could not answer at all, but HEAD resolved and is not the
+ *       indexed commit: only the count is unknown. A branch-pinned `serve`
+ *       clone reaches this once git prunes the commit a failed re-index left
+ *       behind — the pinned update is a `fetch --depth 1`, which orphans it —
+ *       and a rewritten history reaches it directly. This arm keeps the
+ *       historical fail-open `isStale: false` (see below).
+ * - `unknown`  — the probe could not establish the relationship: no readable
+ *   HEAD, a timeout, no recorded commit, or malformed count output.
+ *
+ * `isStale` and `commitsBehind` keep their historical fail-open values
+ * (`false` / `0`) whenever the check could not fully answer — every `unknown`,
+ * and the `rev-list`-failure arm of `diverged` — so no existing consumer
+ * changes behaviour there unless it reads `status`. The other arm of
+ * `diverged` (the confirmed rollback) is a successful, computed
+ * answer rather than a failure, so `isStale` reflects it (`true`) instead.
  */
 export type StalenessStatus = 'current' | 'behind' | 'diverged' | 'unknown';
 
@@ -53,16 +67,48 @@ export const stalenessStatus = (info: StalenessInfo): StalenessStatus =>
   info.status ?? (info.isStale ? 'behind' : 'current');
 
 /**
- * The wire shape for staleness on every surface: MCP `list_repos`, the hot read
- * tools, and the `serve` repo routes. One builder so one fact has one shape
- * (#3232 review: "same sentinel as MCP").
+ * The ref an index represents, as the resolved repo handle already knows it.
+ * `lastCommit` and `indexedAt` are always recorded on a handle; `branch` is
+ * best-effort — a plain analyze stamps the checked-out branch, but a detached
+ * HEAD, a non-git folder, or a legacy index that never recorded one leaves it
+ * absent (`run-analyze.ts`: `branchLabel ?? existingMeta?.branch`).
+ */
+export interface IndexedRef {
+  branch?: string;
+  lastCommit: string;
+  indexedAt: string;
+}
+
+/**
+ * The wire shape for staleness on MCP tools and the `serve` repo routes.
  *
- * Absent for `current`, as before. `commitsBehind` is present only when git
- * actually counted it, so `diverged` carries `status` and `hint` but no number —
- * inventing one would be the silent wrong answer this exists to remove.
+ * Two forms, chosen by whether the caller supplies a {@link IndexedRef}:
+ *
+ * - **Without a ref** — absent for measured `current`. The `serve` routes
+ *   already report the ref in their top-level `branch`, `lastCommit` and
+ *   `indexedAt` fields (#3226).
+ * - **With a ref** — emitted for EVERY status, naming the index it describes.
+ *   The hot read tools have nowhere else to put it: `attachToolStaleness` may
+ *   add exactly one key to an arbitrary tool result. Without it `current` is
+ *   indistinguishable between an index of the default branch and one of some
+ *   feature branch, because `current` is a statement about a *ref*, not about
+ *   the repository (#3291).
+ *
+ * `commitsBehind` is present only when git actually counted it, so `diverged`
+ * carries `status` and `hint` but no number — inventing one would be the silent
+ * wrong answer this exists to remove.
  */
 export interface StalenessPayload {
-  status: Exclude<StalenessStatus, 'current'>;
+  status: StalenessStatus;
+  /** Ref identity — present only on the ref-carrying (hot read tool) form. */
+  branch?: string;
+  lastCommit?: string;
+  indexedAt?: string;
+  /**
+   * What `commitsBehind` is counted against: the checked-out HEAD of the clone
+   * this index was built from, never the remote or the default branch.
+   */
+  measuredAgainst?: 'HEAD';
   commitsBehind?: number;
   hint?: string;
 }
@@ -72,18 +118,33 @@ export interface StalenessPayload {
  * nothing to report.
  *
  * `unknown` is emitted only when `includeUnknown` is set. A listing a monitor
- * reads wants it; the hot read tools do not, because a `--skip-git` folder has
- * no history to measure and would otherwise repeat that on every response.
+ * reads wants it; the no-ref hot-tool form does not, because a `--skip-git`
+ * folder has no history to measure and would otherwise repeat that on every
+ * response. The ref-carrying form reports it regardless — which index answered
+ * is knowable even when its freshness is not.
  */
 export const stalenessPayload = (
   info: StalenessInfo | undefined,
-  opts: { includeUnknown?: boolean } = {},
+  opts: { includeUnknown?: boolean; ref?: IndexedRef } = {},
 ): StalenessPayload | undefined => {
   if (!info) return undefined;
   const status = stalenessStatus(info);
   const hint = info.hint ? { hint: info.hint } : {};
-  if (status === 'current') return undefined;
-  if (status === 'unknown') return opts.includeUnknown ? { status } : undefined;
-  if (status === 'diverged') return { status, ...hint };
-  return { status, commitsBehind: info.commitsBehind, ...hint };
+
+  if (!opts.ref) {
+    if (status === 'current') return undefined;
+    if (status === 'unknown') return opts.includeUnknown ? { status } : undefined;
+    if (status === 'diverged') return { status, ...hint };
+    return { status, commitsBehind: info.commitsBehind, ...hint };
+  }
+
+  const ref = {
+    ...(opts.ref.branch ? { branch: opts.ref.branch } : {}),
+    lastCommit: opts.ref.lastCommit,
+    indexedAt: opts.ref.indexedAt,
+    measuredAgainst: 'HEAD' as const,
+  };
+  if (status === 'current' || status === 'unknown') return { status, ...ref };
+  if (status === 'diverged') return { status, ...ref, ...hint };
+  return { status, ...ref, commitsBehind: info.commitsBehind, ...hint };
 };

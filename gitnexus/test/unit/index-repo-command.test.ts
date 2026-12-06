@@ -71,7 +71,7 @@ describe('indexCommand', () => {
   const storageFailure = (
     state: 'empty' | 'owned' | 'unowned',
     hasCodeIndexDB: boolean,
-  ): StorageRequirementError =>
+  ): InstanceType<typeof StorageRequirementError> =>
     new StorageRequirementError(
       {
         repoPath: resolvedRepo,
@@ -181,6 +181,7 @@ describe('indexCommand', () => {
 
   it('rewrites foreign local gitnexus.json ownership on --force adopt', async () => {
     const foreignRepo = path.resolve('/other-repo');
+    const adoptedStoragePath = path.join(resolvedRepo, '.gitnexus');
     mockLoadMeta.mockResolvedValue({
       repoPath: foreignRepo,
       storagePath: `${foreignRepo}/.gitnexus`,
@@ -196,7 +197,7 @@ describe('indexCommand', () => {
       `${resolvedRepo}/.gitnexus`,
       expect.objectContaining({
         repoPath: resolvedRepo,
-        storagePath: `${resolvedRepo}/.gitnexus`,
+        storagePath: adoptedStoragePath,
         lastCommit: 'abc123',
       }),
     );
@@ -204,7 +205,7 @@ describe('indexCommand', () => {
       resolvedRepo,
       expect.objectContaining({
         repoPath: resolvedRepo,
-        storagePath: `${resolvedRepo}/.gitnexus`,
+        storagePath: adoptedStoragePath,
       }),
       { storagePath: `${resolvedRepo}/.gitnexus` },
     );
@@ -245,6 +246,20 @@ describe('indexCommand', () => {
     const { indexCommand } = await import('../../src/cli/index-repo.js');
     await indexCommand(['/repo']);
 
+    expect(mockRegisterRepo).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('fails without --force when metadata is missing after storage validation', async () => {
+    const storagePath = path.resolve('/external/index');
+    mockRequireStoragePath.mockResolvedValueOnce(storagePath);
+    mockLoadMeta.mockResolvedValueOnce(null);
+
+    const { indexCommand } = await import('../../src/cli/index-repo.js');
+    await indexCommand(['/repo']);
+
+    expect(mockLoadMeta).toHaveBeenCalledWith(storagePath);
+    expect(mockSaveMeta).not.toHaveBeenCalled();
     expect(mockRegisterRepo).not.toHaveBeenCalled();
     expect(process.exitCode).toBe(1);
   });

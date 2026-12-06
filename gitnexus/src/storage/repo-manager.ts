@@ -27,6 +27,7 @@ import { stripWindowsLongPathPrefix } from '../lib/utils.js';
 import { writeFileAtomic } from './fs-atomic.js';
 import { getGlobalDir } from './global-dir.js';
 import { logger } from '../core/logger.js';
+import { mapPool } from './map-pool.js';
 import {
   acquireIndexLock,
   IndexLockTimeoutError,
@@ -49,7 +50,7 @@ import {
   type AnalyzerRunnerIdentity,
   type RepoMeta,
 } from './repo-meta.js';
-import { LBUG_DIRECTORY } from './storage-constants.js';
+import { resolveGraphPath } from './shared-store.js';
 import {
   defaultStoragePath,
   ensureStoragePathWritable,
@@ -61,6 +62,9 @@ import {
   LIST_STORAGE_REQUIREMENTS,
   requireDeletableStoragePath,
   StorageDeletionError,
+  type DiscoveryMetadataCache,
+  type DiscoveryStorage,
+  type StorageInspection,
   validateConfiguredStoragePath,
 } from './storage-resolver.js';
 
@@ -189,7 +193,24 @@ export interface RegistryEntry {
    * legacy registry shape.
    */
   branches?: BranchSummary[];
+  /**
+   * The checkout left sharing with `analyze --no-share` (#3352), so it does
+   * not join a sibling clone's store automatically. Cleared by `--share-with`.
+   */
+  shareOptOut?: true;
 }
+
+/** A listing row carries evidence from this validation pass only. */
+export type DiscoveredRegistryEntry = RegistryEntry & { discovery?: DiscoveryStorage };
+
+/** Path-only registry lookup. Canonicalizes `repoPath` once. Does not throw. */
+export const findRegistryEntryByRepoPath = (
+  entries: readonly RegistryEntry[],
+  repoPath: string,
+): RegistryEntry | undefined => {
+  const repoKey = canonicalizePath(repoPath);
+  return entries.find((entry) => registryPathEquals(canonicalizePath(entry.path), repoKey));
+};
 
 const GITNEXUS_EXCLUDE_ENTRY = `${GITNEXUS_DIR}/`;
 
@@ -201,11 +222,13 @@ const GITNEXUS_EXCLUDE_ENTRY = `${GITNEXUS_DIR}/`;
  * `storagePath` is ALWAYS the flat `<repo>/.gitnexus` — content-addressed
  * caches (`parse-cache/`, `parsedfile-store/`) live there and are shared
  * across branches (#2106 KTD7). When `branch` is provided, both `lbugPath`
- * and `metaPath` are scoped under `branches/<slug>/`. For the flat call
- * (no `branch`), `storagePath` and `lbugPath` remain byte-identical to the
- * pre-multi-branch behavior (#2106); `metaPath`'s FILENAME changed from
- * `meta.json` to `gitnexus.json` (PR #2363) — `saveMeta` keeps a `meta.json`
- * mirror in sync for consumers that still read the legacy name.
+ * and `metaPath` are scoped under `branches/<slug>/`. `lbugPath` resolves an
+ * owned private generation when metadata names one, otherwise the slot's
+ * `lbug`. A flat shared-store checkout slot can also resolve the immutable
+ * commit graph recorded in its metadata (`resolveGraphPath`, #3352).
+ * `metaPath`'s FILENAME changed from `meta.json` to `gitnexus.json`
+ * (PR #2363) — `saveMeta` keeps a `meta.json` mirror in sync for consumers
+ * that still read the legacy name.
  *
  * Each branch slot has its own metadata file:
  * - Primary/flat: <repo>/.gitnexus/gitnexus.json
@@ -224,7 +247,9 @@ export const getStoragePaths = (
   const baseDir = branch ? path.join(storagePath, BRANCHES_DIR, branchSlug(branch)) : storagePath;
   return {
     storagePath,
-    lbugPath: path.join(baseDir, LBUG_DIRECTORY),
+    // Private generations also work in branch slots. Only a flat shared-store
+    // slot may resolve to an immutable commit graph (#3352).
+    lbugPath: resolveGraphPath(baseDir),
     metaPath: path.join(baseDir, INDEX_METADATA_FILE), // Branch-specific metadata file
   };
 };
@@ -839,6 +864,13 @@ export interface RegisterRepoOptions {
    */
   name?: string;
   /**
+   * Best-effort notification after an explicit alias change has been committed
+   * to the registry. Invoked after the registry lock is released. Callback
+   * failures are ignored: reporting must not turn a successful registry write
+   * into an apparent transaction failure.
+   */
+  onRename?: (previousName: string, nextName: string) => void | Promise<void>;
+  /**
    * Allow two DIFFERENT repo paths to register under the same alias
    * (#829). Mapped from the `--allow-duplicate-name` CLI flag.
    *
@@ -870,6 +902,12 @@ export interface RegisterRepoOptions {
    * analysis or index operation has begun.
    */
   storagePath?: string;
+  /**
+   * Drop recorded `branches[]` summaries on a primary run. Set when the entry
+   * moves to a different storage location (a shared-store slot, #3352): the
+   * summaries name `branches/<slug>` sub-indexes the new location does not hold.
+   */
+  dropBranches?: boolean;
 }
 
 /**
@@ -911,6 +949,7 @@ export class RegistryNameCollisionError extends Error {
 const hasCustomAlias = (entry: RegistryEntry, inferredName: string | null): boolean => {
   const resolved = path.resolve(entry.path);
   if (entry.name === path.basename(resolved)) return false;
+  if (inferredName && entry.name === inferredName) return false;
   // Canonical-root-derived names are not user aliases either (#1259):
   // a worktree registered under the canonical repo's basename
   // (e.g. `{name: 'repo', path: '/repo/wt-feature'}`) must re-register
@@ -922,8 +961,12 @@ const hasCustomAlias = (entry: RegistryEntry, inferredName: string | null): bool
   // — analyze canonical, then analyze worktree, then re-analyze worktree
   // — would break on the third call.
   if (entry.name === path.basename(resolveRepoIdentityRoot(resolved))) return false;
-  if (inferredName && entry.name === inferredName) return false;
   return true;
+};
+
+type RegisterRepoUnlockedResult = {
+  name: string;
+  rename?: { previousName: string; nextName: string };
 };
 
 /**
@@ -954,7 +997,7 @@ const registerRepoUnlocked = async (
   repoPath: string,
   meta: RepoMeta,
   opts?: RegisterRepoOptions,
-): Promise<string> => {
+): Promise<RegisterRepoUnlockedResult> => {
   // Preserve the caller's chosen path form in the registry — don't
   // canonicalise at write time. This matters for two reasons:
   //   1. `list` and error messages show the path the user actually
@@ -1141,8 +1184,9 @@ const registerRepoUnlocked = async (
     // Primary run: apply our refreshed top-level, but defer to the FRESH
     // branches[] (a concurrent branch upsert or `clean --branch` wins).
     merged = { ...entry };
-    if (freshExisting?.branches) merged.branches = freshExisting.branches;
+    if (freshExisting?.branches && !opts?.dropBranches) merged.branches = freshExisting.branches;
     else delete merged.branches;
+    if (freshExisting?.shareOptOut) merged.shareOptOut = true;
   }
   if (freshIdx >= 0) {
     fresh[freshIdx] = merged;
@@ -1151,14 +1195,28 @@ const registerRepoUnlocked = async (
   }
 
   await writeRegistry(fresh);
-  return name;
+  const rename =
+    opts?.name !== undefined && freshExisting && freshExisting.name !== name
+      ? { previousName: freshExisting.name, nextName: name }
+      : undefined;
+  return { name, ...(rename ? { rename } : {}) };
 };
 
 export const registerRepo = async (
   repoPath: string,
   meta: RepoMeta,
   opts?: RegisterRepoOptions,
-): Promise<string> => withRegistryLock(() => registerRepoUnlocked(repoPath, meta, opts));
+): Promise<string> => {
+  const { name, rename } = await withRegistryLock(() => registerRepoUnlocked(repoPath, meta, opts));
+  if (rename) {
+    try {
+      await opts?.onRename?.(rename.previousName, rename.nextName);
+    } catch {
+      // The rename is already durable; observer failures cannot roll it back.
+    }
+  }
+  return name;
+};
 
 /**
  * Remove a repo from the global registry.
@@ -1171,13 +1229,35 @@ const unregisterRepoUnlocked = async (repoPath: string): Promise<void> => {
   // and vice versa. Matches the semantics of `registerRepo` and
   // `resolveRegistryEntry` post-#1003 review.
   const resolved = canonicalizePath(repoPath);
-  const entries = await readRegistry();
+  // Same rule as `registerRepoUnlocked` (#3094): a mutating write must not
+  // treat an unreadable/truncated registry as empty. The lenient reader
+  // returned `[]` on any read error (EBUSY/EPERM racing another gitnexus
+  // process's atomic rename on Windows, EIO, a half-written file) and this
+  // function then wrote `[]` back — deregistering every repo on the machine
+  // to remove one. A missing file means nothing to remove.
+  const entries = await readRegistryStrictIfPresent();
+  if (entries === undefined) return;
   const filtered = entries.filter((e) => !registryPathEquals(canonicalizePath(e.path), resolved));
+  if (filtered.length === entries.length) return;
   await writeRegistry(filtered);
 };
 
 export const unregisterRepo = async (repoPath: string): Promise<void> =>
   withRegistryLock(() => unregisterRepoUnlocked(repoPath));
+
+/**
+ * Record (or clear) a checkout's opt-out from automatic clone sharing
+ * (#3352). A no-op when the checkout is not registered.
+ */
+export const setShareOptOut = async (repoPath: string, optOut: boolean): Promise<void> =>
+  withRegistryLock(async () => {
+    const entries = await readRegistryStrict();
+    const entry = findRegistryEntryByRepoPath(entries, repoPath);
+    if (!entry || !!entry.shareOptOut === optOut) return;
+    if (optOut) entry.shareOptOut = true;
+    else delete entry.shareOptOut;
+    await writeRegistry(entries);
+  });
 
 /**
  * Remove a single non-primary branch's summary from a repo's registry entry
@@ -1556,6 +1636,36 @@ export const assertSafeStoragePath = async (entry: RegistryEntry): Promise<void>
   }
 };
 
+/** A registry field the lenient reader returned as usable text. */
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value !== '';
+
+/**
+ * The miss of {@link resolveRegistryEntry}, with what the caller could have
+ * typed instead. resolveRepo-style disambiguated labels (`app (/path)`) are
+ * applied when the same name appears in multiple entries so the user sees
+ * the same hint shape as `-r <name>` errors.
+ *
+ * The lenient registry reader returns a row as it is. A row with no name, or
+ * with an empty one that no target matches, is offered by its path, which
+ * still resolves it. A row with neither is left out.
+ */
+const registryMiss = (entries: RegistryEntry[], target: string): RegistryNotFoundError => {
+  const nameCounts = new Map<string, number>();
+  for (const e of entries) {
+    if (!isNonEmptyString(e.name)) continue;
+    const key = e.name.toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
+  const labelOf = (e: RegistryEntry): string | undefined => {
+    if (!isNonEmptyString(e.name)) return isNonEmptyString(e.path) ? e.path : undefined;
+    const shared = (nameCounts.get(e.name.toLowerCase()) ?? 0) > 1;
+    return shared && isNonEmptyString(e.path) ? `${e.name} (${e.path})` : e.name;
+  };
+  const available = entries.map((e) => labelOf(e)).filter((label) => label !== undefined);
+  return new RegistryNotFoundError(target, available);
+};
+
 /**
  * Resolve a user-supplied target string (from `gitnexus remove <target>`
  * or equivalent MCP tool argument) to a single registry entry.
@@ -1572,7 +1682,8 @@ export const assertSafeStoragePath = async (entry: RegistryEntry): Promise<void>
  * No fuzzy / partial matching — unambiguous, scriptable behaviour is
  * more important than convenience for destructive commands.
  *
- * Throws {@link RegistryNotFoundError} if no entry matches.
+ * Throws {@link RegistryNotFoundError} if no entry matches. An empty
+ * target never matches.
  *
  * `entries` is passed in (rather than re-read) so callers that already
  * hold the registry snapshot (e.g. to print a "before" state) can avoid
@@ -1580,6 +1691,12 @@ export const assertSafeStoragePath = async (entry: RegistryEntry): Promise<void>
  * `GITNEXUS_HOME`.
  */
 export const resolveRegistryEntry = (entries: RegistryEntry[], target: string): RegistryEntry => {
+  // An empty target names nothing, in either tier. As a path it is the
+  // working directory (`path.resolve('')`), and as a name it equals the name
+  // of an entry `analyze --name ""` wrote. `remove ""` would resolve to the
+  // repository the caller stands in, or to that entry.
+  if (target === '') throw registryMiss(entries, target);
+
   // Tier 1: path match. Canonicalise BOTH sides so symlink and
   // Windows-8.3 quirks don't cause a false miss — e.g. the caller
   // passes `/var/folders/.../repo` while the registry has
@@ -1607,19 +1724,8 @@ export const resolveRegistryEntry = (entries: RegistryEntry[], target: string): 
     throw new RegistryAmbiguousTargetError(target, nameMatches);
   }
 
-  // Tier 3: miss. Build the available-names hint ONCE; resolveRepo-style
-  // disambiguated labels (`app (/path)`) are applied when the same name
-  // appears in multiple entries so the user sees the same hint shape as
-  // `-r <name>` errors.
-  const nameCounts = new Map<string, number>();
-  for (const e of entries) {
-    const key = e.name.toLowerCase();
-    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
-  }
-  const availableNames = entries.map((e) =>
-    (nameCounts.get(e.name.toLowerCase()) ?? 0) > 1 ? `${e.name} (${e.path})` : e.name,
-  );
-  throw new RegistryNotFoundError(target, availableNames);
+  // Tier 3: miss.
+  throw registryMiss(entries, target);
 };
 
 /**
@@ -1654,67 +1760,63 @@ export const findRegistryEntryByName = (
  * I/O storm cannot make the registry disappear; it remains unconfirmed until a
  * later validating read succeeds.
  */
-const mapPool = async <T, R>(
-  items: readonly T[],
-  mapper: (item: T) => Promise<R>,
-  concurrency: number,
-): Promise<R[]> => {
-  if (items.length === 0) return [];
-  const results = new Array<R>(items.length);
-  let next = 0;
-  const workerCount = Math.max(1, Math.min(concurrency, items.length));
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (true) {
-        const index = next;
-        next += 1;
-        if (index >= items.length) return;
-        results[index] = await mapper(items[index] as T);
-      }
-    }),
-  );
-  return results;
-};
-
-export const listRegisteredRepos = async (opts?: {
+export function listRegisteredRepos(opts: {
+  validate: true;
+  discovery: DiscoveryMetadataCache;
+}): Promise<DiscoveredRegistryEntry[]>;
+export function listRegisteredRepos(opts?: { validate?: boolean }): Promise<RegistryEntry[]>;
+export async function listRegisteredRepos(opts?: {
   validate?: boolean;
-}): Promise<RegistryEntry[]> => {
+  discovery?: DiscoveryMetadataCache;
+}): Promise<DiscoveredRegistryEntry[]> {
   const entries = await readRegistry();
   if (!opts?.validate) return entries;
+  const discovery = opts.discovery;
+  discovery?.retainSlots(entries);
 
   // Validate each entry through the shared storage resolver. The registry's
   // storagePath is intentional here: GITNEXUS_STORAGE_PATH must not redirect
   // validation of an explicitly registered repository to another slot.
-  const valid: RegistryEntry[] = [];
+  const valid: DiscoveredRegistryEntry[] = [];
   // Keep the exact inspected registry slot, not just the repository path.
   // A concurrent analyze may re-register the same checkout into another
   // external slot while this read-only validation walk is in flight.
   const prunedSlots = new Set<string>();
   const registrySlotKey = (entry: RegistryEntry): string =>
     `${canonicalizePath(entry.path)}\0${canonicalizePath(entry.storagePath)}`;
-  const inspections = await mapPool(entries, inspectRegisteredStorage, 8);
+  const isSafelyPrunable = (inspection: StorageInspection): boolean =>
+    !isTransientStorageInspection(inspection) &&
+    (inspection.state === 'missing' ||
+      inspection.state === 'empty' ||
+      (inspection.state === 'unowned' &&
+        inspection.reason === 'Storage directory contains data but no valid ownership metadata.'));
+  const inspections = await mapPool(
+    entries,
+    (entry) => inspectRegisteredStorage(entry, discovery),
+    8,
+  );
   for (const [entry, inspection] of entries.map(
     (entry, i) => [entry, inspections[i]] as [RegistryEntry, (typeof inspections)[number]],
   )) {
     const meetsRequirements =
       LIST_STORAGE_REQUIREMENTS.allowedStates.includes(inspection.state) &&
       (!LIST_STORAGE_REQUIREMENTS.requireCodeIndexDB || inspection.hasCodeIndexDB);
-    if (meetsRequirements) {
-      valid.push(entry);
-    } else if (
-      inspection.state === 'missing' ||
-      inspection.state === 'empty' ||
-      (inspection.state === 'unowned' &&
-        inspection.reason === 'Storage directory contains data but no valid ownership metadata.')
-    ) {
+    if (meetsRequirements || isTransientStorageInspection(inspection)) {
+      // A transient filesystem failure keeps the row visible, without evidence
+      // of usable storage. Only this inspection can supply that evidence.
+      if (discovery) {
+        const row: DiscoveredRegistryEntry = { ...entry };
+        if (meetsRequirements && inspection.discovery) row.discovery = inspection.discovery;
+        else delete row.discovery;
+        valid.push(row);
+      } else {
+        valid.push(entry);
+      }
+    } else if (isSafelyPrunable(inspection)) {
       // A missing/empty directory or a registry slot with no ownership
       // metadata is not a usable index. Removing only the registry row is
       // safe; the storage directory itself is never deleted here.
       prunedSlots.add(registrySlotKey(entry));
-    } else if (isTransientStorageInspection(inspection)) {
-      // Not provably absent or invalid. Keep the old safety behavior for
-      // EIO/EAGAIN/EBUSY/EACCES-style filesystem failures.
-      valid.push(entry);
     } else {
       logger.warn(
         {
@@ -1733,15 +1835,22 @@ export const listRegisteredRepos = async (opts?: {
   // only then. The validation walk above is read-only and can touch several
   // files per entry, so holding the global lock across it would serialize
   // every `gitnexus augment` behind unrelated registry work for no benefit.
-  // Re-read inside the lock and drop only the same provably-absent storage
-  // slots from that fresh snapshot, so a concurrent re-registration of the
-  // same repository path into another slot survives.
+  // Reinspect only deletion candidates under the lock: even the same slot
+  // with identical metadata may have been rebuilt and re-registered since
+  // the initial inspection (#3515). Other slots keep the lock-free read path.
   if (prunedSlots.size > 0) {
     try {
       await withRegistryLock(async () => {
-        const fresh = await readRegistry();
+        const fresh = await readRegistryStrictIfPresent();
+        if (!fresh) return;
+        const candidates = fresh.filter((entry) => prunedSlots.has(registrySlotKey(entry)));
+        const rechecked = await mapPool(candidates, inspectRegisteredStorage, 8);
+        const confirmedSlots = new Set(
+          candidates.filter((_, i) => isSafelyPrunable(rechecked[i])).map(registrySlotKey),
+        );
+        if (confirmedSlots.size === 0) return;
         await writeRegistry(
-          fresh.filter((entry) => !prunedSlots.has(registrySlotKey(entry))),
+          fresh.filter((entry) => !confirmedSlots.has(registrySlotKey(entry))),
           1,
         );
       });
@@ -1758,7 +1867,7 @@ export const listRegisteredRepos = async (opts?: {
   }
 
   return valid;
-};
+}
 
 // ─── Global CLI Config (~/.gitnexus/config.json) ─────────────────────────
 
@@ -1776,7 +1885,8 @@ export interface CLIConfig {
     | 'codex'
     | 'opencode'
     | 'grok'
-    | 'minimax';
+    | 'minimax'
+    | 'anthropic';
   cursorModel?: string;
   claudeModel?: string;
   codexModel?: string;
@@ -1786,6 +1896,10 @@ export interface CLIConfig {
   apiVersion?: string;
   /** Set true when the deployment is a reasoning model (o1, o3, o4-mini). Auto-detected for OpenAI; must be set for Azure deployments. */
   isReasoningModel?: boolean;
+  /** Completion-token limit for wiki LLM requests. Flag and GITNEXUS_MAX_COMPLETION_TOKENS win over this. */
+  maxCompletionTokens?: number;
+  /** Model context window in tokens for wiki prompt budgeting. Flag and GITNEXUS_CONTEXT_WINDOW win over this. */
+  contextWindow?: number;
 }
 
 /**

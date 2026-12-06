@@ -132,15 +132,22 @@ function ancestorPathsThrough(cwd, stopAt) {
   return paths;
 }
 
-function currentGitBranch(cwd) {
+// Git starts in `spawnCwd` and reads `cwd` through -C when the two differ. A
+// caller that only read `cwd` in a command must not start git there: Windows
+// looks for `git.exe` in the working directory of the child before PATH.
+function gitFor(cwd, spawnCwd, args) {
+  return spawnSync('git', cwd === spawnCwd ? args : ['-C', cwd, ...args], {
+    encoding: 'utf-8',
+    timeout: 2000,
+    cwd: spawnCwd,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+}
+
+function currentGitBranch(cwd, spawnCwd) {
   try {
-    const result = spawnSync('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
-      encoding: 'utf-8',
-      timeout: 2000,
-      cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+    const result = gitFor(cwd, spawnCwd, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
     if (result.error || result.status !== 0) return null;
     const branch = String(result.stdout || '').trim();
     return branch || null;
@@ -149,21 +156,16 @@ function currentGitBranch(cwd) {
   }
 }
 
-function registryPathsForCwd(cwd) {
+function registryPathsForCwd(cwd, spawnCwd) {
   const fallbackPaths = ancestorPaths(cwd);
   if (fallbackPaths.length === 0) return { repoPaths: [], branch: null };
   try {
-    const result = spawnSync(
-      'git',
-      ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir'],
-      {
-        encoding: 'utf-8',
-        timeout: 2000,
-        cwd,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      },
-    );
+    const result = gitFor(cwd, spawnCwd, [
+      'rev-parse',
+      '--path-format=absolute',
+      '--show-toplevel',
+      '--git-common-dir',
+    ]);
     if (result.error || result.status !== 0) return { repoPaths: fallbackPaths, branch: null };
 
     const [worktreeRoot, commonDir] = String(result.stdout || '')
@@ -200,7 +202,7 @@ function registryPathsForCwd(cwd) {
     }
     return {
       repoPaths,
-      branch: currentGitBranch(cwd),
+      branch: currentGitBranch(cwd, spawnCwd),
     };
   } catch {
     return { repoPaths: fallbackPaths, branch: null };
@@ -218,11 +220,11 @@ function branchSlug(rawRef) {
   return `${safe}-${hash}`;
 }
 
-// Mirror gitnexus/src/storage/storage-resolver.ts storageSlotName exactly
+// Mirror gitnexus/src/storage/storage-slot.ts slotNameForCanonicalPath exactly
 // (sanitize + sha256 of the canonical repo path, 12-hex suffix).
 function sanitizeSlotBasename(value) {
   // Cap first, then walk the tail once — same order as
-  // gitnexus/src/storage/storage-resolver.ts (avoids /[. ]+$/ ReDoS).
+  // gitnexus/src/storage/storage-slot.ts (avoids /[. ]+$/ ReDoS).
   const sanitized = value.replace(/[\u0000-\u001f<>:"/\\|?*]/g, '-').slice(0, 80);
   let end = sanitized.length;
   while (end > 0) {
@@ -231,9 +233,13 @@ function sanitizeSlotBasename(value) {
     end--;
   }
   const candidate = sanitized.slice(0, end) || 'repository';
-  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(candidate)
-    ? `repository-${candidate}`
-    : candidate;
+  // Windows also reserves device names with an extension (`CON.txt`); same
+  // platform branch as gitnexus/src/storage/storage-slot.ts.
+  const reserved =
+    process.platform === 'win32'
+      ? /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i
+      : /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+  return reserved.test(candidate) ? `repository-${candidate}` : candidate;
 }
 
 function storageSlotName(repoPath) {
@@ -248,40 +254,35 @@ function storageSlotName(repoPath) {
   return `${basename}-${digest}`;
 }
 
+// Definedness matches the CLI's storage-resolver.ts: any value other than
+// undefined (including '') counts as configured.
 function envOverridesStorage() {
-  const envPath = process.env[STORAGE_PATH_ENV];
-  const envRoot = process.env[STORAGE_ROOT_ENV];
-  return (
-    (typeof envPath === 'string' && envPath.length > 0) ||
-    (typeof envRoot === 'string' && envRoot.length > 0)
-  );
+  return process.env[STORAGE_PATH_ENV] !== undefined || process.env[STORAGE_ROOT_ENV] !== undefined;
 }
 
+// A set-but-invalid override (empty, relative, or containing NUL) makes
+// storage unresolvable (the CLI's storage-resolver.ts throws); never fall
+// back to the registry row. A filesystem root is invalid only for
+// GITNEXUS_STORAGE_PATH (validateConfiguredStoragePath rejects it);
+// GITNEXUS_STORAGE_ROOT accepts a filesystem root — storagePathFromRoot
+// resolves the slot directly under it.
 function resolveEntryStoragePath(entry) {
   const envPath = process.env[STORAGE_PATH_ENV];
-  if (
-    typeof envPath === 'string' &&
-    envPath.length > 0 &&
-    !envPath.includes('\0') &&
-    path.isAbsolute(envPath)
-  ) {
+  if (envPath !== undefined) {
+    if (!envPath || envPath.includes('\0') || !path.isAbsolute(envPath)) return null;
     const resolved = path.resolve(envPath);
-    if (path.isAbsolute(resolved)) return resolved;
+    // validateConfiguredStoragePath rejects a filesystem root.
+    return path.basename(resolved) ? resolved : null;
   }
 
   const envRoot = process.env[STORAGE_ROOT_ENV];
-  if (
-    typeof envRoot === 'string' &&
-    envRoot.length > 0 &&
-    !envRoot.includes('\0') &&
-    path.isAbsolute(envRoot)
-  ) {
+  if (envRoot !== undefined) {
+    if (!envRoot || envRoot.includes('\0') || !path.isAbsolute(envRoot)) return null;
     const root = path.resolve(envRoot);
     const slot = storageSlotName(entry.path);
-    if (slot) {
-      const storagePath = path.join(root, slot);
-      if (samePath(path.dirname(storagePath), root)) return storagePath;
-    }
+    if (!slot) return null;
+    const storagePath = path.join(root, slot);
+    return samePath(path.dirname(storagePath), root) ? storagePath : null;
   }
 
   if (entry.storagePath !== undefined) {
@@ -298,6 +299,47 @@ function resolveEntryStoragePath(entry) {
   return path.resolve(path.join(entry.path, GITNEXUS_DIR));
 }
 
+// A single path segment: `..repo-<hash>` is a legal slot name, `..` is not.
+function isDirectChild(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel !== '' && rel !== '..' && !path.isAbsolute(rel) && !rel.includes(path.sep);
+}
+
+// Mirror gitnexus/src/storage/shared-store.ts resolveGraphPath (#3352): a
+// slot may read an owned private generation; shared checkout slots may also
+// read a commit graph in the same store. Other recorded values are ignored.
+function resolveGraphPath(storagePath, metadata) {
+  const own = path.join(storagePath, LBUG_DIRECTORY);
+  const recorded = metadata && metadata.graphPath;
+  if (typeof recorded === 'string' && /^lbug\.generation\.[a-f0-9]{32}$/.test(recorded)) {
+    const graph = path.join(storagePath, recorded);
+    try {
+      const stat = fs.lstatSync(graph);
+      if (!stat.isFile() || stat.isSymbolicLink()) return null;
+    } catch (error) {
+      if (!error || error.code !== 'ENOENT') return null;
+    }
+    return graph;
+  }
+  const storesRoot = path.resolve(
+    process.env.GITNEXUS_HOME || path.join(os.homedir(), '.gitnexus'),
+    'stores',
+  );
+  const slot = path.resolve(storagePath);
+  const checkoutsDir = path.dirname(slot);
+  const root = path.dirname(checkoutsDir);
+  if (path.basename(checkoutsDir) !== 'checkouts') return own;
+  if (!isDirectChild(checkoutsDir, slot) || !isDirectChild(storesRoot, root)) return own;
+  if (typeof recorded !== 'string' || !path.isAbsolute(recorded)) return own;
+  const graph = path.resolve(recorded);
+  // Only a published `<commit>-<featureKey>` dir, never `.publish-*` staging.
+  const valid =
+    path.basename(graph) === LBUG_DIRECTORY &&
+    isDirectChild(path.join(root, 'commits'), path.dirname(graph)) &&
+    /^[0-9a-f]{7,64}-[0-9a-f]{8,64}$/.test(path.basename(path.dirname(graph)));
+  return valid ? graph : own;
+}
+
 function hasLocalIndexSignal(storagePath) {
   try {
     return (
@@ -309,11 +351,11 @@ function hasLocalIndexSignal(storagePath) {
   }
 }
 
-function findLocalOwnedRepo(cwd) {
+function findLocalOwnedRepo(cwd, spawnCwd = cwd) {
   // Environment storage overrides win; a leftover repo-local .gitnexus must
   // not skip the registry scan that applies STORAGE_PATH / STORAGE_ROOT.
   if (envOverridesStorage()) return null;
-  const { repoPaths, branch } = registryPathsForCwd(cwd);
+  const { repoPaths, branch } = registryPathsForCwd(cwd, spawnCwd);
   let current = canonicalize(cwd);
   for (let hops = 0; hops <= LOCAL_OWNED_PARENT_HOPS && current; hops++) {
     const storagePath = path.join(current, GITNEXUS_DIR);
@@ -323,11 +365,14 @@ function findLocalOwnedRepo(cwd) {
         const branchDir =
           branch != null ? path.join(storagePath, BRANCHES_DIRECTORY, branchSlug(branch)) : null;
         const indexDir = branchDir && hasLocalIndexSignal(branchDir) ? branchDir : storagePath;
+        const indexMetadata = indexDir === storagePath ? metadata : readIndexMetadata(indexDir);
+        const lbugPath = resolveGraphPath(indexDir, indexMetadata);
+        if (!lbugPath) return null;
         return {
           path: current,
           storagePath,
-          lbugPath: path.join(indexDir, LBUG_DIRECTORY),
-          metadata: indexDir === storagePath ? metadata : readIndexMetadata(indexDir),
+          lbugPath,
+          metadata: indexMetadata,
         };
       }
     }
@@ -344,8 +389,8 @@ function findLocalOwnedRepo(cwd) {
   return null;
 }
 
-function findRegisteredRepo(cwd) {
-  const { repoPaths, branch } = registryPathsForCwd(cwd);
+function findRegisteredRepo(cwd, spawnCwd = cwd) {
+  const { repoPaths, branch } = registryPathsForCwd(cwd, spawnCwd);
   if (repoPaths.length === 0) return null;
 
   const home = process.env.GITNEXUS_HOME || path.join(os.homedir(), '.gitnexus');
@@ -358,15 +403,15 @@ function findRegisteredRepo(cwd) {
   if (!Array.isArray(entries)) return null;
 
   let best = null;
-  let bestLen = -1;
+  let bestRank = Infinity;
   for (const entry of entries) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
     if (typeof entry.path !== 'string') continue;
     if (entry.path.includes('\0') || !path.isAbsolute(entry.path)) continue;
     const registeredPath = canonicalize(entry.path);
-    if (!registeredPath || !repoPaths.some((repoPath) => samePath(repoPath, registeredPath))) {
-      continue;
-    }
+    if (!registeredPath) continue;
+    const rank = repoPaths.findIndex((repoPath) => samePath(repoPath, registeredPath));
+    if (rank === -1) continue;
     const storagePath = resolveEntryStoragePath(entry);
     if (!storagePath) continue;
     const repositoryLocal = samePath(
@@ -382,22 +427,29 @@ function findRegisteredRepo(cwd) {
     const indexDir = branchIsIndexed
       ? path.join(storagePath, BRANCHES_DIRECTORY, branchSlug(branch))
       : storagePath;
-    if (registeredPath.length > bestLen) {
-      bestLen = registeredPath.length;
+    const indexMetadata = branchIsIndexed ? readIndexMetadata(indexDir) : ownershipMetadata;
+    const lbugPath = resolveGraphPath(indexDir, indexMetadata);
+    if (rank < bestRank) {
+      bestRank = rank;
       best = {
         path: entry.path,
         storagePath,
-        lbugPath: path.join(indexDir, LBUG_DIRECTORY),
-        metadata: branchIsIndexed ? readIndexMetadata(indexDir) : ownershipMetadata,
+        lbugPath,
+        metadata: indexMetadata,
       };
     }
   }
   return best;
 }
 
-/** Registry row wins (including persisted external storagePath); local owned is fallback. */
-function resolveHookRepo(cwd) {
-  return findRegisteredRepo(cwd) || findLocalOwnedRepo(cwd);
+/**
+ * Registry row wins (including persisted external storagePath); local owned is fallback.
+ * `spawnCwd` is where git is started from, when that must not be `cwd` itself.
+ */
+function resolveHookRepo(cwd, spawnCwd = cwd) {
+  const repo = findRegisteredRepo(cwd, spawnCwd) || findLocalOwnedRepo(cwd, spawnCwd);
+  // A matching owned registry row blocks fallback even when its graph is invalid.
+  return repo && repo.lbugPath ? repo : null;
 }
 
 module.exports = {

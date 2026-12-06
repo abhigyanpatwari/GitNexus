@@ -107,6 +107,14 @@ const SWIFT_SCOPE_QUERY = `
   (type_annotation
     (user_type (type_identifier) @type-binding.type))) @type-binding.annotation
 
+;; Array sugar: \`var users: [User]\` / \`var pending: [User]?\`. The whole
+;; written type is captured so the index step reads its element (SWIFT-05).
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @type-binding.name)
+  (type_annotation
+    [(array_type) (optional_type (array_type))] @type-binding.type)) @type-binding.annotation
+
 ;; Optional property annotations: \`var owner: Owner?\` (#2807). The pattern
 ;; above requires the \`user_type\` to be a DIRECT child of the annotation;
 ;; an optional inserts an \`optional_type\` level between them, so an optional
@@ -187,6 +195,40 @@ const SWIFT_SCOPE_QUERY = `
 ;; ── References — free calls: \`foo(...)\` ─────────────────────────────
 (call_expression
   (simple_identifier) @reference.name) @reference.call.free
+
+;; The grammar attaches the final call suffix of \`left() + right(args)\`
+;; to the additive expression. Swift applies that suffix to the RHS name.
+;; Parenthesized callable expressions have a separate node and do not match.
+(call_expression
+  (additive_expression
+    rhs: (simple_identifier) @reference.name)
+  (call_suffix)) @reference.additive-call
+
+;; Exact identity for \`let lhs = callee()\`. The call-expression anchor is
+;; byte-identical to @reference.call.free / member for downstream position join.
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @call-result-assignment.lhs)
+  value: (call_expression) @call-result-assignment.call)
+
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @call-result-assignment.lhs)
+  value: (await_expression
+    (call_expression) @call-result-assignment.call))
+
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @call-result-assignment.lhs)
+  value: (try_expression
+    (call_expression) @call-result-assignment.call))
+
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @call-result-assignment.lhs)
+  value: (try_expression
+    (await_expression
+      (call_expression) @call-result-assignment.call)))
 
 ;; ── References — member / method calls: \`obj.method(...)\` ───────────
 ;; navigation_expression carries the receiver (target:) and the member

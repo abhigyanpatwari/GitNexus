@@ -9,6 +9,7 @@ import { SettingsPanel } from './components/SettingsPanel';
 import { StatusBar } from './components/StatusBar';
 import { FileTreePanel } from './components/FileTreePanel';
 import { CodeReferencesPanel } from './components/CodeReferencesPanel';
+import { ExecutionDashboard } from './components/ExecutionDashboard';
 import { getActiveProviderConfig } from './core/llm/settings-service';
 import { buildGraphFromConnectResult } from './lib/apply-connect-result';
 import {
@@ -45,6 +46,11 @@ const BOTTOM_BANNER_CLASS =
 export const pickRestoreRepo = (params: URLSearchParams): string | undefined =>
   params.get('repo') ?? params.get('project') ?? undefined;
 
+const isOpsView = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  return new URLSearchParams(window.location.search).get('view') === 'ops';
+};
+
 const AppContent = () => {
   const { t } = useTranslation(['common', 'errors']);
   const {
@@ -71,10 +77,11 @@ const AppContent = () => {
     setAvailableRepos,
     switchRepo,
     setCurrentRepo,
+    serverDisconnected,
+    setQueryServerConnected,
   } = useAppState();
 
   const graphCanvasRef = useRef<GraphCanvasHandle>(null);
-  const [serverDisconnected, setServerDisconnected] = useState(false);
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => {
     try {
@@ -310,7 +317,7 @@ const AppContent = () => {
 
     const cleanup = connectHeartbeat(
       () => {
-        setServerDisconnected(false);
+        setQueryServerConnected(true);
         if (wasDisconnectedRef.current) {
           wasDisconnectedRef.current = false;
           void refreshServerInfo();
@@ -318,12 +325,12 @@ const AppContent = () => {
       },
       () => {
         wasDisconnectedRef.current = true;
-        setServerDisconnected(true);
+        setQueryServerConnected(false);
       },
     );
 
     return cleanup;
-  }, [viewMode, refreshServerInfo]);
+  }, [viewMode, refreshServerInfo, setQueryServerConnected]);
 
   // Render based on view mode
   if (viewMode === 'onboarding') {
@@ -465,6 +472,9 @@ const AppContent = () => {
 };
 
 function App() {
+  if (isOpsView()) {
+    return <ExecutionDashboard />;
+  }
   return (
     <AppStateProvider>
       <AppContent />

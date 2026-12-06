@@ -8,15 +8,30 @@
  * CORS is restricted to localhost, private/LAN networks, and the deployed site.
  */
 
+import {
+  IndexLockTimeoutError,
+  requireExclusiveIndexLock,
+  sweepStagingArtifacts,
+  type IndexLockHandle,
+} from '../storage/index-lock.js';
+import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
+import { ensurePrivateSharedGraph } from '../core/shared-store-analyze.js';
+import { resolveGraphPath } from '../storage/shared-store.js';
+import { readEmbeddingJobProgress } from '../storage/embedding-job-progress.js';
+import { readIndexCapabilities } from '../storage/index-capabilities.js';
+import {
+  reclaimAfterSlotRemoval,
+  removeCheckoutStorage,
+} from '../storage/shared-store-lifecycle.js';
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import fs from 'fs/promises';
+import { getHeapStatistics } from 'node:v8';
 import {
   canonicalizePath,
   cloneDirBelongsToEntry,
   loadMeta,
-  saveMeta,
   listRegisteredRepos,
   registryPathEquals,
   type RegistryEntry,
@@ -31,10 +46,9 @@ import {
 import {
   executeQuery,
   executePrepared,
-  executeWithReusedStatement,
   streamQuery,
-  flushWAL,
   closeLbug,
+  drainAnalysisNativeResources,
   withLbugDb,
   isReadOnlyDbError,
 } from '../core/lbug/lbug-adapter.js';
@@ -43,30 +57,19 @@ import { isValidQueryParams } from '../core/lbug/query-params.js';
 import { NODE_TABLES, type GraphNode, type GraphRelationship } from 'gitnexus-shared';
 import { searchFTSFromLbug } from '../core/search/bm25-index.js';
 import { hybridSearch } from '../core/search/hybrid-search.js';
-import { ftsDegradedWarning } from '../core/search/fts-indexes.js';
+import { ftsDegradedWarning, redactPaths } from '../core/search/fts-indexes.js';
 import {
   checkoutIsDirectory,
   contentRetentionFromMeta,
   isFullSourceAvailable,
 } from '../core/content-retention.js';
-import { LBUG_DIRECTORY } from '../storage/storage-constants.js';
 import { getFtsDisabledReason, type FtsDisabledReason } from '../core/search/fts-policy.js';
 import { LocalBackend } from '../mcp/local/local-backend.js';
 import { installServeMcpAuth, mountMCPEndpoints } from './mcp-http.js';
 import { fileURLToPath } from 'url';
-import { isTerminalJobStatus, JobManager, type AnalyzeJobPartialOutcome } from './analyze-job.js';
+import { isTerminalJobStatus, JobManager } from './analyze-job.js';
 import { mountSSEProgress } from './sse-progress.js';
-import {
-  resolveEmbedRunOutcome,
-  withMeasuredEmbeddingCount,
-  type EmbedRunFinalizeContext,
-} from './embed-run-outcome.js';
-import { decideEmbeddingResume, mintInterruptedCheckpoint } from '../core/embedding-checkpoint.js';
-import {
-  measurePersistedEmbeddingCount,
-  persistedEmbeddingCountOrUndefined,
-  type PersistedEmbeddingCount,
-} from '../core/embedding-count.js';
+import { projectAnalysisPhaseProgress } from '../core/analysis-progress.js';
 import { assertString, BadRequestError, createRouteLimiter } from './validation.js';
 import { parseGrepQuery, GREP_TIME_BUDGET_MS } from './grep-params.js';
 import { runGrepScanInWorker } from './grep-scan.js';
@@ -105,6 +108,7 @@ import {
   buildServerInfo,
   createServeUpdateController,
 } from './update-controller.js';
+import { buildOpsSnapshot, isGitNexusVercelOrigin, serializeOpsJob } from './ops-snapshot.js';
 
 export {
   bindServeUpdateControllerLifecycle,
@@ -125,7 +129,11 @@ export {
  *     10.0.0.0/8      → 10.x.x.x
  *     172.16.0.0/12   → 172.16.x.x – 172.31.x.x
  *     192.168.0.0/16  → 192.168.x.x
- * - https://gitnexus.vercel.app — the deployed GitNexus web UI
+ * - https://gitnexus.vercel.app and https://gitnexus-web.vercel.app —
+ *   first-party GitNexus web UI production hosts (ops dashboard included).
+ *   Preview hosts cannot set GITNEXUS_PUBLIC_ORIGIN until serve auth exists
+ *   (`assertServeAuthForPublicOrigin` refuses to start). Reach them through a
+ *   proxy that authenticates, or bind loopback.
  * - the origin named by GITNEXUS_PUBLIC_ORIGIN, when set — matched on hostname
  *   always, and on scheme and port when the configured value carries them
  *
@@ -146,7 +154,7 @@ export const isAllowedOrigin = (origin: string | undefined): boolean => {
     origin === 'http://127.0.0.1' ||
     origin.startsWith('http://[::1]:') ||
     origin === 'http://[::1]' ||
-    origin === 'https://gitnexus.vercel.app'
+    isGitNexusVercelOrigin(origin)
   ) {
     return true;
   }
@@ -533,7 +541,7 @@ const mapGraphRelationshipRow = (row: any): GraphRelationship => ({
   sourceId: row.sourceId,
   targetId: row.targetId,
   confidence: row.confidence,
-  reason: row.reason,
+  reason: row.reason ?? '',
   step: row.step,
 });
 
@@ -613,6 +621,17 @@ const requestedRepo = (req: express.Request): string | undefined => {
   return undefined;
 };
 
+/**
+ * Hold-queue opt-out for process/cluster GETs. Default is wait (same as
+ * `/api/repo`). `?awaitAnalysis=false` skips the 300s resolveRepo hold so a
+ * caller can fail fast instead of parking a connection on an in-flight analyze.
+ */
+export const parseAwaitAnalysisQuery = (value: unknown): boolean => {
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (typeof raw !== 'string') return true;
+  return raw !== 'false' && raw !== '0';
+};
+
 const repoParamBasename = (repoName: string): string =>
   repoName.replace(/\\/g, '/').split('/').filter(Boolean).pop() ?? repoName;
 
@@ -661,6 +680,19 @@ export const resolveRegisteredRepoEntry = (
     repos.find((r) => r.name.toLowerCase() === normalizedName.toLowerCase()) ||
     null
   );
+};
+
+/** HTTP omit-`?repo=` policy: MCP returns 400 when multiple repos are indexed. */
+export const resolveOmittedRepoSelection = (
+  repos: RegistryEntry[],
+): { ok: true; entry: RegistryEntry } | { ok: false; status: 400 | 404; error: string } => {
+  if (repos.length === 1) return { ok: true, entry: repos[0]! };
+  if (repos.length === 0) return { ok: false, status: 404, error: 'Repository not found' };
+  return {
+    ok: false,
+    status: 400,
+    error: `Multiple repositories indexed. Specify which one with the "repo" parameter. Available: ${repos.map((r) => r.name).join(', ')}`,
+  };
 };
 
 export interface SourceAvailability {
@@ -723,6 +755,24 @@ const sendSourceUnavailable = (
 };
 
 /**
+ * Parse an optional 0-based `/api/file` line bound. Absent means "not
+ * given"; anything else must be a plain non-negative safe integer. `Number()`
+ * alone let `-2` through, and `Array.prototype.slice` reads a negative end
+ * as an offset from the end of the file. Digit strings past
+ * `Number.MAX_SAFE_INTEGER` are rejected too: they would round, or become
+ * `Infinity` and serialize as `null` in the response metadata.
+ */
+const parseLineParam = (value: unknown, name: 'startLine' | 'endLine'): number | undefined => {
+  if (value === undefined) return undefined;
+  const raw = assertString(value, name).trim();
+  const parsed = /^(0|[1-9]\d*)$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(parsed)) {
+    throw new BadRequestError(`Parameter "${name}" must be a non-negative integer`);
+  }
+  return parsed;
+};
+
+/**
  * Handle a GET /api/file request body. Extracted from createServer's route
  * registration so it can be unit-tested without spinning up an HTTP server
  * — calling app.get(...) inside a test triggers CodeQL's
@@ -774,24 +824,41 @@ export const handleFileRequest = async (
       return;
     }
 
-    const raw = await fs.readFile(fullPath, 'utf-8');
+    // The lexical check above cannot see symlinks: a repo cloned from an
+    // untrusted remote can contain `evil -> /etc/passwd` (or `-> ../../..`)
+    // that passes `path.relative` and is then followed by readFile. Re-check
+    // containment on the resolved (realpath) form of both sides. A missing
+    // file throws ENOENT here and keeps its 404 below.
+    const [realRoot, realFull] = await Promise.all([fs.realpath(repoRoot), fs.realpath(fullPath)]);
+    const realRel = path.relative(realRoot, realFull);
+    if (realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+      res.status(403).json({ error: 'Path traversal denied' });
+      return;
+    }
 
-    // Optional line-range support: ?startLine=10&endLine=50
-    // Returns only the requested slice (0-indexed), plus metadata.
-    const startLine = req.query.startLine !== undefined ? Number(req.query.startLine) : undefined;
-    const endLine = req.query.endLine !== undefined ? Number(req.query.endLine) : undefined;
+    // Optional line-range support: ?startLine=10&endLine=50 (0-indexed,
+    // inclusive). Validated after the path checks but before readFile, so a
+    // bad range never reads the file's content.
+    const startLine = parseLineParam(req.query.startLine, 'startLine');
+    const endLine = parseLineParam(req.query.endLine, 'endLine');
+    if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
+      throw new BadRequestError('Parameter "endLine" must be greater than or equal to "startLine"');
+    }
 
-    if (startLine !== undefined && Number.isFinite(startLine)) {
+    const raw = await fs.readFile(realFull, 'utf-8');
+
+    if (startLine !== undefined || endLine !== undefined) {
       const lines = raw.split('\n');
-      const start = Math.max(0, startLine);
-      const end =
-        endLine !== undefined && Number.isFinite(endLine)
-          ? Math.min(lines.length, endLine + 1)
-          : lines.length;
+      const start = startLine ?? 0;
+      const end = Math.min(lines.length, endLine === undefined ? lines.length : endLine + 1);
+      // The returned [startLine, endLine] is the inclusive range actually
+      // served, so an empty slice (start past the end of the file) reports
+      // endLine = startLine - 1 instead of a contradictory range.
+      const served = Math.max(start, end);
       res.json({
-        content: lines.slice(start, end).join('\n'),
+        content: lines.slice(start, served).join('\n'),
         startLine: start,
-        endLine: end - 1,
+        endLine: served - 1,
         totalLines: lines.length,
       });
     } else {
@@ -831,6 +898,26 @@ function readOnlyFtsOptions(skipFts?: true): { readOnly: true; skipFts?: true } 
   return skipFts ? { readOnly: true, skipFts: true } : { readOnly: true };
 }
 
+/**
+ * The server's `resolveRepo` returns `{ __timedOut: true, repoName }` when it
+ * waited the full hold-queue window for an in-flight analysis. Every route
+ * that resolves a repo must handle that sentinel — treating it as a registry
+ * entry crashes on `entry.storagePath` ("path argument must be of type
+ * string", surfaced as a 500). Returns true when a 503 was sent and the
+ * caller should return.
+ */
+export const respondIfAnalysisPending = (
+  entry: unknown,
+  res: { status: (code: number) => { json: (body: unknown) => void } },
+): boolean => {
+  const sentinel = entry as { __timedOut?: boolean; repoName?: string } | null | undefined;
+  if (!sentinel?.__timedOut) return false;
+  res.status(503).json({
+    error: `Repository analysis for "${sentinel.repoName}" is taking longer than expected. Please try again in a moment.`,
+  });
+  return true;
+};
+
 export const handleQueryRequest = async (
   req: express.Request,
   res: express.Response,
@@ -855,7 +942,8 @@ export const handleQueryRequest = async (
       res.status(404).json({ error: 'Repository not found' });
       return;
     }
-    const lbugPath = path.join(entry.storagePath, 'lbug');
+    if (respondIfAnalysisPending(entry, res)) return;
+    const lbugPath = resolveGraphPath(entry.storagePath);
     const { skipFts } = await loadFtsSession(entry.storagePath);
     const result = await withLbugDb(
       lbugPath,
@@ -921,6 +1009,9 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
 
   const app = express();
   app.disable('x-powered-by');
+  const serverStartedAt = Date.now();
+  let shuttingDown = false;
+  const activeEmbeddingRuns = new Set<Promise<void>>();
 
   // Which upstream hops may set X-Forwarded-*. Process-wide: every route's
   // req.ip, and so the per-IP rate limiter, resolves through this.
@@ -954,6 +1045,14 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
   // global body parser so rejected requests do not consume the JSON budget.
   installServeMcpAuth(app);
   app.use(express.json({ limit: '10mb' }));
+  // Express 5 leaves `req.body` undefined when no parser matched (e.g. a POST
+  // without `Content-Type: application/json`). Route handlers read
+  // `req.body.<field>` directly, so normalize to an empty object and let their
+  // own "Missing X in request body" 400s fire instead of a TypeError 500.
+  app.use((req, _res, next) => {
+    if (req.body == null) req.body = {};
+    next();
+  });
 
   // Origin guard for write routes: loopback, the server's own bound host, and
   // any configured public origin — prevents CSRF from other devices.
@@ -981,6 +1080,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
   const activeRepoPaths = new Set<string>();
 
   const acquireRepoLock = (repoPath: string): string | null => {
+    if (shuttingDown) return 'Server is shutting down';
     if (activeRepoPaths.has(repoPath)) {
       return `Another job is already active for this repository`;
     }
@@ -1024,7 +1124,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     repoName?: string,
     isRetry = false,
     req?: any,
-    options: { validateStorage?: boolean } = {},
+    options: { validateStorage?: boolean; awaitAnalysis?: boolean } = {},
   ): Promise<any> => {
     const repos = await listRegisteredRepos({
       validate: options.validateStorage !== false,
@@ -1039,7 +1139,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     // analyzing this repo. Hold the connection open (up to 5 minutes) until it completes.
     // We only wait for in-progress jobs ('queued'|'cloning'|'analyzing') — a 'complete' job
     // whose repo is still missing means the registry sync failed; the fallback below handles it.
-    if (!found && normalizedName) {
+    if (!found && normalizedName && options.awaitAnalysis !== false) {
       const lower = normalizedName.toLowerCase();
 
       // Track client disconnect to cancel the wait early
@@ -1068,13 +1168,27 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           for (let wait = 0; wait < HOLD_QUEUE_TIMEOUT_SECS; wait++) {
             if (clientGone) return null; // client disconnected — stop polling
             const currentJob = jobManager.getJob(job.id);
-            if (!currentJob || currentJob.status === 'failed') break;
-            if (currentJob.status === 'complete') {
+            if (
+              currentJob?.progress.graphPhase === 'ready' ||
+              currentJob?.status === 'complete' ||
+              currentJob?.status === 'failed'
+            ) {
+              // A published graph is usable while embeddings are pending or
+              // failed. Re-resolve its owned registry entry before returning.
               await backend.init();
               const freshRepos = await listRegisteredRepos({
                 validate: options.validateStorage !== false,
               });
-              return validate(resolveRegisteredRepoEntry(freshRepos, repoName));
+              const published = resolveRegisteredRepoEntry(freshRepos, repoName);
+              if (published) return validate(published);
+              if (currentJob.status === 'complete' || currentJob.status === 'failed') return null;
+            }
+            if (!currentJob) {
+              // The job is over and produced no registry entry. This is a
+              // plain "not found", not "still analyzing" — falling through to
+              // the timed-out sentinel here told callers to keep waiting for
+              // a job that had already failed.
+              return null;
             }
             await new Promise((r) => setTimeout(r, 1000));
           }
@@ -1178,22 +1292,26 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         return;
       }
       // Timed out waiting for an active analysis job
-      if (entry.__timedOut) {
-        res.status(503).json({
-          error: `Repository analysis for "${entry.repoName}" is taking longer than expected. Please try again in a moment.`,
-        });
-        return;
-      }
+      if (respondIfAnalysisPending(entry, res)) return;
       const meta = await loadMeta(entry.storagePath);
-      const [staleness, availability] = await Promise.all([
+      const [staleness, availability, embeddingProgress, capabilities] = await Promise.all([
         checkStalenessAsync(entry.path, resolveLastCommit(entry, meta)),
         getSourceAvailability(entry, meta),
+        readEmbeddingJobProgress(entry.storagePath, meta),
+        readIndexCapabilities(entry.storagePath, meta),
       ]);
       res.json(
-        projectRepoDetail(entry, meta, staleness, {
-          contentRetention: availability.contentRetention ?? contentRetentionFromMeta(meta),
-          sourceAvailable: availability.available,
-        }),
+        projectRepoDetail(
+          entry,
+          meta,
+          staleness,
+          {
+            contentRetention: availability.contentRetention ?? contentRetentionFromMeta(meta),
+            sourceAvailable: availability.available,
+          },
+          embeddingProgress,
+          capabilities,
+        ),
       );
     } catch (err: any) {
       if (sendStorageRequirementHttp(err, res)) return;
@@ -1217,6 +1335,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         res.status(404).json({ error: 'Repository not found' });
         return;
       }
+      if (respondIfAnalysisPending(entry, res)) return;
       let storagePath: string;
       try {
         storagePath = await requireDeletableStoragePath(entry);
@@ -1243,8 +1362,22 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           await closeLbug();
         } catch {}
 
-        // 1. Delete the .gitnexus index/storage directory
-        await fs.rm(storagePath, { recursive: true, force: true }).catch(() => {});
+        // 1. Delete the index storage and unregister, as `gitnexus remove`
+        // does: for a shared-store slot the unregister and the checkout's
+        // pointer removal run under the slot's index lock. An analyze holding
+        // that lock is a conflict; any other failure propagates as a 500 with
+        // the entry left registered, so the delete can be retried.
+        const { unregisterRepo } = await import('../storage/repo-manager.js');
+        try {
+          await removeCheckoutStorage(storagePath, () => unregisterRepo(entry.path), entry.path);
+        } catch (err) {
+          if (!(err instanceof IndexLockTimeoutError)) throw err;
+          res.status(409).json({
+            error: `Repository "${entry.name}" is being analyzed; retry the delete when it finishes. ${err.message}`,
+          });
+          return;
+        }
+        await reclaimAfterSlotRemoval(storagePath);
 
         // 2. Delete the cloned repo dir if it lives under ~/.gitnexus/repos/.
         // getCloneDir now throws on names that are not filesystem-safe (e.g.
@@ -1282,11 +1415,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           await fs.rm(resolvedEntry, { recursive: true, force: true }).catch(() => {});
         }
 
-        // 3. Unregister from the global registry
-        const { unregisterRepo } = await import('../storage/repo-manager.js');
-        await unregisterRepo(entry.path);
-
-        // 4. Reinitialize backend to reflect the removal
+        // 3. Reinitialize backend to reflect the removal
         await backend.init().catch(() => {});
 
         res.json({ deleted: entry.name });
@@ -1306,7 +1435,8 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         res.status(404).json({ error: 'Repository not found' });
         return;
       }
-      const lbugPath = path.join(entry.storagePath, 'lbug');
+      if (respondIfAnalysisPending(entry, res)) return;
+      const lbugPath = resolveGraphPath(entry.storagePath);
       const includeContent = req.query.includeContent === 'true';
       const stream = req.query.stream === 'true';
       const { skipFts } = await loadFtsSession(entry.storagePath);
@@ -1398,7 +1528,8 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         res.status(404).json({ error: 'Repository not found' });
         return;
       }
-      const lbugPath = path.join(entry.storagePath, 'lbug');
+      if (respondIfAnalysisPending(entry, res)) return;
+      const lbugPath = resolveGraphPath(entry.storagePath);
       const parsedLimit = Number(req.body.limit ?? 10);
       const { ftsDisabledReason, skipFts } = await loadFtsSession(entry.storagePath);
       const limit = Number.isFinite(parsedLimit)
@@ -1412,15 +1543,29 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         async () => {
           let searchResults: any[];
           let ftsAvailable: boolean | undefined;
+          let ftsQueryErrors: readonly string[] = [];
+          let ftsMissingIndexes: readonly string[] = [];
+          const metadata = mode === 'bm25' ? null : await loadMeta(entry.storagePath);
+          // Legacy graphs also need the vector-space gate: omitting the
+          // snapshot would let old unchecked GPU vectors bypass validation.
+          const snapshot = { metadataDirectory: entry.storagePath, metadata, graphPath: lbugPath };
+          const semanticReady =
+            mode !== 'bm25' && (await import('../core/embeddings/embedder.js')).isEmbedderReady();
+          const semanticLane = async (execute: typeof executeQuery, text: string, count = 10) => {
+            const { semanticSearch } = await import('../core/embeddings/embedding-pipeline.js');
+            return semanticSearch(execute, text, count, undefined, snapshot, async (input) =>
+              (await import('../mcp/core/embedder.js')).embedQuery(input),
+            );
+          };
 
           if (mode === 'semantic') {
-            const { isEmbedderReady } = await import('../core/embeddings/embedder.js');
-            if (!isEmbedderReady()) {
-              return { searchResults: [] as any[], ftsAvailable: undefined };
+            if (!semanticReady) {
+              return {
+                searchResults: [],
+                warning: 'Semantic search unavailable: the embedder is not ready.',
+              };
             }
-            const { semanticSearch: semSearch } =
-              await import('../core/embeddings/embedding-pipeline.js');
-            searchResults = await semSearch(executeQuery, query, limit);
+            searchResults = await semanticLane(executeQuery, query, limit);
             // Normalize semantic results to HybridSearchResult shape
             searchResults = searchResults.map((r: any, i: number) => ({
               ...r,
@@ -1431,6 +1576,8 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           } else if (mode === 'bm25') {
             const ftsResponse = await searchFTSFromLbug(query, limit, undefined, ftsDisabledReason);
             ftsAvailable = ftsResponse.ftsAvailable;
+            ftsQueryErrors = ftsResponse.nonBenignErrors ?? [];
+            ftsMissingIndexes = ftsResponse.missingIndexes ?? [];
             searchResults = ftsResponse.results.map((r: any, i: number) => ({
               ...r,
               rank: i + 1,
@@ -1438,18 +1585,18 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             }));
           } else {
             // hybrid (default)
-            const { isEmbedderReady } = await import('../core/embeddings/embedder.js');
-            if (isEmbedderReady()) {
-              const { semanticSearch: semSearch } =
-                await import('../core/embeddings/embedding-pipeline.js');
-              searchResults = await hybridSearch(
+            if (semanticReady) {
+              const hybrid = await hybridSearch(
                 query,
                 limit,
                 executeQuery,
-                semSearch,
+                semanticLane,
                 ftsDisabledReason,
               );
-              if (ftsDisabledReason) ftsAvailable = false;
+              searchResults = hybrid.results;
+              ftsAvailable = hybrid.ftsAvailable;
+              ftsQueryErrors = hybrid.ftsQueryErrors;
+              ftsMissingIndexes = hybrid.ftsMissingIndexes;
             } else {
               const ftsResponse = await searchFTSFromLbug(
                 query,
@@ -1458,11 +1605,13 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                 ftsDisabledReason,
               );
               ftsAvailable = ftsResponse.ftsAvailable;
+              ftsQueryErrors = ftsResponse.nonBenignErrors ?? [];
+              ftsMissingIndexes = ftsResponse.missingIndexes ?? [];
               searchResults = ftsResponse.results;
             }
           }
 
-          if (!enrich) return { searchResults, ftsAvailable };
+          if (!enrich) return { searchResults, ftsAvailable, ftsQueryErrors, ftsMissingIndexes };
 
           // Server-side enrichment: add connections, cluster, processes per result
           // Uses parameterized queries to prevent Cypher injection via nodeId
@@ -1548,13 +1697,35 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             }),
           );
 
-          return { searchResults: enriched, ftsAvailable };
+          return { searchResults: enriched, ftsAvailable, ftsQueryErrors, ftsMissingIndexes };
         },
         readOnlyFtsOptions(skipFts),
       );
       const response: any = { results: results.searchResults ?? results };
-      if (results.ftsAvailable === false) {
+      if (results.warning) {
+        response.warning = results.warning;
+      } else if (results.ftsQueryErrors?.length && !ftsDisabledReason) {
+        logger.warn(
+          { errors: results.ftsQueryErrors.map(redactPaths) },
+          'HTTP search keyword lane reported FTS query errors',
+        );
+        response.warning = results.ftsAvailable
+          ? 'FTS keyword search partially failed; some keyword matches may be missing. See server logs for details.'
+          : 'FTS keyword search failed; results do not include keyword matches. See server logs for details.';
+      } else if (results.ftsAvailable === false) {
         response.warning = ftsDegradedWarning(undefined, ftsDisabledReason);
+      }
+      if (
+        !ftsDisabledReason &&
+        results.ftsMissingIndexes?.length &&
+        (results.ftsAvailable || results.ftsQueryErrors?.length)
+      ) {
+        const missingIndexes = results.ftsMissingIndexes.join(', ');
+        const repairWarning =
+          'FTS keyword search is incomplete: missing configured indexes (' +
+          missingIndexes +
+          '). Results may be missing matches from those node types. Run `gitnexus analyze --repair-fts`.';
+        response.warning = [response.warning, repairWarning].filter(Boolean).join(' ');
       }
       res.json(response);
     } catch (err: any) {
@@ -1572,6 +1743,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         res.status(404).json({ error: 'Repository not found' });
         return;
       }
+      if (respondIfAnalysisPending(entry, res)) return;
       await handleFileRequest(req, res, entry.path, await getSourceAvailability(entry));
     } catch (err: any) {
       if (sendStorageRequirementHttp(err, res)) return;
@@ -1591,6 +1763,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         res.status(404).json({ error: 'Repository not found' });
         return;
       }
+      if (respondIfAnalysisPending(entry, res)) return;
       const sourceAvailability = await getSourceAvailability(entry);
       if (!sourceAvailability.available) {
         sendSourceUnavailable(res, sourceAvailability);
@@ -1603,7 +1776,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       const repoRoot = path.resolve(entry.path);
       const { skipFts } = await loadFtsSession(entry.storagePath);
 
-      const lbugPath = path.join(entry.storagePath, 'lbug');
+      const lbugPath = resolveGraphPath(entry.storagePath);
       const fileRows = await withLbugDb(
         lbugPath,
         () =>
@@ -1634,18 +1807,58 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     }
   });
 
+  // Process / cluster routes resolve `?repo=` through the HTTP resolver
+  // (`resolveRepo` → `resolveRegisteredRepoEntry`) and hand the backend the
+  // registered ABSOLUTE path. Passing the raw param straight to the MCP
+  // resolver bypassed the policy documented on `resolveRegisteredRepoEntry`:
+  // a bare-name miss ran a CWD-relative realpathSync probe on attacker input
+  // and a full registry refresh, and a partial name (`?repo=core`) could
+  // silently pick `my-core-lib`. Same 60 rpm/IP limiter as `/api/repo`.
+  const resolveBackendRepoPath = async (
+    req: express.Request,
+    res: express.Response,
+  ): Promise<string | null> => {
+    // Pass `req` so resolveRepo can abort its hold-queue wait when the client
+    // disconnects (close listener is only registered when `req` is supplied).
+    const requested = requestedRepo(req);
+    let entry;
+    if (!requested) {
+      const omitted = resolveOmittedRepoSelection(await listRegisteredRepos({ validate: true }));
+      if (omitted.ok === false) {
+        res.status(omitted.status).json({ error: omitted.error });
+        return null;
+      }
+      // Keep this snapshot's sole entry. resolveRepo(undefined) would list
+      // again and map an omitted name to repos[0] of a newer registry.
+      entry = await validateResolvedRepoEntry(omitted.entry);
+    } else {
+      entry = await resolveRepo(requested, false, req, {
+        awaitAnalysis: parseAwaitAnalysisQuery(req.query.awaitAnalysis),
+      });
+    }
+    if (!entry) {
+      res.status(404).json({ error: 'Repository not found' });
+      return null;
+    }
+    if (respondIfAnalysisPending(entry, res)) return null;
+    return entry.path as string;
+  };
+
   // List all processes
-  app.get('/api/processes', async (req, res) => {
+  app.get('/api/processes', createRouteLimiter(), async (req, res) => {
     try {
-      const result = await backend.queryProcesses(requestedRepo(req));
+      const repoPath = await resolveBackendRepoPath(req, res);
+      if (repoPath === null) return;
+      const result = await backend.queryProcesses(repoPath);
       res.json(result);
     } catch (err: any) {
+      if (sendStorageRequirementHttp(err, res)) return;
       res.status(statusFromError(err)).json(httpErrorBody(err, 'Failed to query processes'));
     }
   });
 
   // Process detail
-  app.get('/api/process', async (req, res) => {
+  app.get('/api/process', createRouteLimiter(), async (req, res) => {
     try {
       const name = String(req.query.name ?? '').trim();
       if (!name) {
@@ -1653,29 +1866,35 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         return;
       }
 
-      const result = await backend.queryProcessDetail(name, requestedRepo(req));
+      const repoPath = await resolveBackendRepoPath(req, res);
+      if (repoPath === null) return;
+      const result = await backend.queryProcessDetail(name, repoPath);
       if (result?.error) {
         res.status(404).json({ error: result.error });
         return;
       }
       res.json(result);
     } catch (err: any) {
+      if (sendStorageRequirementHttp(err, res)) return;
       res.status(statusFromError(err)).json(httpErrorBody(err, 'Failed to query process detail'));
     }
   });
 
   // List all clusters
-  app.get('/api/clusters', async (req, res) => {
+  app.get('/api/clusters', createRouteLimiter(), async (req, res) => {
     try {
-      const result = await backend.queryClusters(requestedRepo(req));
+      const repoPath = await resolveBackendRepoPath(req, res);
+      if (repoPath === null) return;
+      const result = await backend.queryClusters(repoPath);
       res.json(result);
     } catch (err: any) {
+      if (sendStorageRequirementHttp(err, res)) return;
       res.status(statusFromError(err)).json(httpErrorBody(err, 'Failed to query clusters'));
     }
   });
 
   // Cluster detail
-  app.get('/api/cluster', async (req, res) => {
+  app.get('/api/cluster', createRouteLimiter(), async (req, res) => {
     try {
       const name = String(req.query.name ?? '').trim();
       if (!name) {
@@ -1683,13 +1902,16 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         return;
       }
 
-      const result = await backend.queryClusterDetail(name, requestedRepo(req));
+      const repoPath = await resolveBackendRepoPath(req, res);
+      if (repoPath === null) return;
+      const result = await backend.queryClusterDetail(name, repoPath);
       if (result?.error) {
         res.status(404).json({ error: result.error });
         return;
       }
       res.json(result);
     } catch (err: any) {
+      if (sendStorageRequirementHttp(err, res)) return;
       res.status(statusFromError(err)).json(httpErrorBody(err, 'Failed to query cluster detail'));
     }
   });
@@ -1831,7 +2053,13 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                 // url+branch: same value as registryName (dir basename), not
                 // the extractWebRepoName stem used only as getCloneDir's first arg.
                 repoName: analyzeBranch ? path.basename(targetPath) : repoName,
-                progress: { phase: 'cloning', percent: 0, message: `Cloning ${repoUrl}...` },
+                // Never put repoUrl in progress — ops feed is unauthenticated
+                // and may still serialize message (credentials via userinfo).
+                progress: {
+                  phase: 'cloning',
+                  percent: 0,
+                  message: `Cloning ${analyzeBranch ? path.basename(targetPath) : repoName}...`,
+                },
               });
 
               await cloneOrPull(
@@ -1878,7 +2106,6 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             });
           }
         })();
-
         res.status(202).json({ jobId: job.id, status: job.status });
       } catch (err: any) {
         if (err.message?.includes('already in progress')) {
@@ -1912,17 +2139,9 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       res.status(404).json({ error: 'Job not found' });
       return;
     }
-    res.json({
-      id: job.id,
-      status: job.status,
-      repoUrl: job.repoUrl,
-      repoPath: job.repoPath,
-      repoName: job.repoName,
-      progress: job.progress,
-      error: job.error,
-      startedAt: job.startedAt,
-      completedAt: job.completedAt,
-    });
+    // Same public serializer as `/api/ops` — job ids on the ops feed must not
+    // unlock raw repoUrl/repoPath/userinfo through this pre-existing poll.
+    res.json(serializeOpsJob(job, 'analyze'));
   });
 
   // GET /api/analyze/:jobId/progress — SSE stream (shared helper)
@@ -1941,7 +2160,9 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       return;
     }
     jobManager.cancelJob(jobId, 'Cancelled by user');
-    res.json({ id: job.id, status: 'failed', error: 'Cancelled by user' });
+    // Live JobManager view: a registered child stays non-terminal until exit.
+    // Hard-coding `failed` here made clients retry immediately and then 409.
+    res.json(serializeOpsJob(jobManager.getJob(jobId) ?? job, 'analyze'));
   });
 
   // ── Embedding endpoints ────────────────────────────────────────────
@@ -1961,10 +2182,21 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           return;
         }
 
+        if (respondIfAnalysisPending(entry, res)) return;
+
         // Re-check the exact registered slot immediately before taking the lock.
         // The query resolver already validates it, but this closes the gap between
         // lookup and a long-running metadata-writing job.
         const storagePath = await requireRegisteredStoragePath(entry, STATUS_STORAGE_REQUIREMENTS);
+
+        // This server cannot resize its running V8 heap. Admit its actual limit
+        // before locking or touching the index, just like embeddings sync.
+        const { resolveHostAnalysisResources } = await import('../core/analysis-host-resources.js');
+        const resources = resolveHostAnalysisResources({
+          mainHeapMb: Math.ceil(getHeapStatistics().heap_size_limit / 1024 ** 2),
+          includeParsing: false,
+          includeEmbeddings: true,
+        });
 
         // Check shared repo lock — prevent concurrent analyze + embed on same repo
         const repoLockPath = storagePath;
@@ -1974,7 +2206,13 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           return;
         }
 
-        const job = embedJobManager.createJob({ repoPath: storagePath });
+        let job;
+        try {
+          job = embedJobManager.createJob({ repoPath: storagePath });
+        } catch (err) {
+          releaseRepoLock(repoLockPath);
+          throw err;
+        }
         embedJobManager.updateJob(job.id, {
           repoName: entry.name,
           status: 'analyzing' as any,
@@ -1993,237 +2231,80 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         }, EMBED_TIMEOUT_MS);
 
         // Run embedding pipeline asynchronously
-        (async () => {
-          // Set inside withLbugDb, read after it closes (#2790).
-          let partialRunError: string | undefined;
-          let partialRunDetail: AnalyzeJobPartialOutcome | undefined;
+        const run = (async () => {
+          // Both server writers and other CLI processes serialize on this slot.
+          let slotLock: IndexLockHandle | undefined;
           try {
-            const lbugPath = path.join(storagePath, LBUG_DIRECTORY);
-            const ftsSession = await loadFtsSession(storagePath);
-            let embeddingMeta = ftsSession.meta;
-            // Writable embed still replays a leftover FTS-abort WAL. Refuse
-            // here — doInitLbug only gates the readOnly path, and analyze
-            // writers must still be able to park/rebuild.
-            await assertReadOnlyFtsCrashSafe(lbugPath);
-            await withLbugDb(
-              lbugPath,
-              async () => {
-                const { runEmbeddingPipeline } =
-                  await import('../core/embeddings/embedding-pipeline.js');
-                const { resolveEmbeddingIdentity } =
-                  await import('../core/embeddings/embedding-identity.js');
-                const embeddingIdentity = resolveEmbeddingIdentity();
-                if (!embeddingMeta) {
-                  throw new Error('Repository metadata is missing; run gitnexus analyze first');
-                }
-                const priorCheckpoint = embeddingMeta.embeddingCheckpoint;
-                // The SAME decision the CLI's resume gate makes
-                // (core/embedding-checkpoint.ts). This route used to hard-throw on
-                // any identity mismatch and ignore `attempts` entirely, so a
-                // `'partial'` marker written by `gitnexus analyze` and resumed
-                // here hit exactly the permanent wedge `kind` exists to remove:
-                // two readers of one record disagreeing about the rule it encodes.
-                // No `force`/`--drop-embeddings` equivalent exists on this route,
-                // so the flag options go unset and `'discard'` is unreachable —
-                // it is folded into the abandon arm rather than given an invented
-                // flag. `maxAttempts` is left to the shared default.
-                const resume = priorCheckpoint
-                  ? decideEmbeddingResume(priorCheckpoint, embeddingIdentity)
-                  : undefined;
-                if (resume?.action === 'abort') throw new Error(resume.error);
-                if (resume?.action === 'abandon' || resume?.action === 'discard') {
-                  logger.warn({ repo: entry.name }, resume.log);
-                }
-                const forceReembedNodeIds: ReadonlySet<string> =
-                  resume?.action === 'resume' ? resume.pendingNodeIds : new Set<string>();
-                const saveEmbeddingCheckpoint = async (
-                  checkpoint: {
-                    nodesProcessed: number;
-                    totalNodes: number;
-                    chunksProcessed: number;
-                  },
-                  pendingNodeIds: string[],
-                  embeddings?: PersistedEmbeddingCount,
-                ): Promise<void> => {
-                  // tri-review NEW-2: re-read immediately before writing (mirrors
-                  // the pattern in run-analyze.ts's --repair-fts stamp) instead of
-                  // spreading the stale `embeddingMeta` snapshot captured once at
-                  // job start. This job can run up to EMBED_TIMEOUT_MS (30 min);
-                  // without a fresh read, a concurrent writer's update (e.g. a
-                  // --repair-fts capability stamp) would be silently reverted on
-                  // every checkpoint save for the job's whole lifetime.
-                  const latestMeta = (await loadMeta(storagePath)) ?? embeddingMeta;
-                  // `stats.embeddings` only moves when the caller MEASURED the
-                  // live count (the post-flush `onCheckpoint`). The window-start
-                  // callback measures nothing and passes nothing: restating the
-                  // old count there would re-publish a stale number and clobber
-                  // what a preceding `onCheckpoint` just wrote (same split as
-                  // run-analyze.ts's checkpoint writer).
-                  embeddingMeta = withMeasuredEmbeddingCount(
-                    {
-                      ...latestMeta,
-                      // In flight ⇒ `kind: 'interrupted'` (embedding-checkpoint.ts).
-                      embeddingCheckpoint: mintInterruptedCheckpoint(
-                        embeddingIdentity,
-                        checkpoint,
-                        pendingNodeIds,
-                      ),
-                    },
-                    embeddings,
-                  );
-                  await requireRegisteredStoragePath(entry, STATUS_STORAGE_REQUIREMENTS);
-                  await saveMeta(storagePath, embeddingMeta);
-                };
-                /**
-                 * Count the persisted rows, or report the answer never arrived.
-                 * The TRI-STATE is carried to the fold rather than collapsed here:
-                 * `unknown` is not 0, and only the fold knows what to carry
-                 * forward instead (core/embedding-count.ts).
-                 */
-                const countPersistedEmbeddings = async (): Promise<PersistedEmbeddingCount> => {
-                  const counted = await measurePersistedEmbeddingCount(executeQuery);
-                  if (counted.kind === 'unknown') {
-                    logger.warn(
-                      { reason: counted.reason },
-                      '[embed] could not count persisted embeddings; leaving stats.embeddings untouched',
-                    );
-                  }
-                  return counted;
-                };
-                // Fetch existing content hashes for incremental embedding.
-                // Delegated to lbug-adapter which owns the DB query logic and legacy-fallback handling.
-                const { fetchExistingEmbeddingHashes } =
-                  await import('../core/lbug/lbug-adapter.js');
-                const existingEmbeddings = await fetchExistingEmbeddingHashes(executeQuery);
-                if (existingEmbeddings && existingEmbeddings.size > 0) {
-                  console.log(
-                    `[embed] ${existingEmbeddings.size} nodes already embedded — incremental run with content-hash comparison`,
-                  );
-                }
-                const pipelineResult = await runEmbeddingPipeline(
-                  executeQuery,
-                  executeWithReusedStatement,
-                  (p) => {
-                    embedJobManager.updateJob(job.id, {
-                      progress: {
-                        // `ready` maps to 'finalizing', NOT 'complete' (#2790).
-                        // The pipeline emits `ready`/100% unconditionally before
-                        // returning — including when it dropped nodes to endpoint
-                        // failures — and the route has not measured the index or
-                        // decided the outcome yet, so 'complete' here would make
-                        // the job record contradict itself (`status: 'analyzing'`,
-                        // `progress.phase: 'complete'`).
-                        phase:
-                          p.phase === 'ready'
-                            ? 'finalizing'
-                            : p.phase === 'error'
-                              ? 'failed'
-                              : p.phase,
-                        percent: p.percent,
-                        message:
-                          p.phase === 'loading-model'
-                            ? 'Loading embedding model...'
-                            : p.phase === 'embedding'
-                              ? `Embedding nodes (${p.percent}%)...`
-                              : p.phase === 'indexing'
-                                ? 'Creating vector index...'
-                                : p.phase === 'ready'
-                                  ? 'Finalizing embeddings...'
-                                  : `${p.phase} (${p.percent}%)`,
-                      },
-                    });
-                  },
-                  {}, // config: use defaults
-                  undefined, // skipNodeIds
-                  existingEmbeddings,
-                  {
-                    signal: embedController.signal,
-                    forceReembedNodeIds,
-                    onCheckpointWindowStart: async ({ nodeIds, ...checkpoint }) => {
-                      await saveEmbeddingCheckpoint(checkpoint, nodeIds);
-                    },
-                    onCheckpoint: async (checkpoint) => {
-                      // Count AFTER the flush, so the number describes rows that
-                      // are durable rather than rows still pending in the WAL.
-                      await flushWAL();
-                      await saveEmbeddingCheckpoint(
-                        checkpoint,
-                        [],
-                        await countPersistedEmbeddings(),
-                      );
-                    },
-                  },
-                );
-
-                // Flush WAL so subsequent /api/search requests see the new
-                // embeddings immediately (#1149). In the CLI path closeLbug()
-                // handles this during process exit, but the server keeps the
-                // connection open for other routes — a CHECKPOINT is enough.
-                await flushWAL();
-                // Measure inside withLbugDb, after the flush and while the
-                // connection is still open — this is the route's only chance to
-                // stamp `stats.embeddings` (embed-run-outcome.ts). A partial run
-                // gets the same stamp: an honest count of a partial index is what
-                // makes it survivable.
-                const measuredEmbeddings = await countPersistedEmbeddings();
-                // Same re-read-before-write reasoning as saveEmbeddingCheckpoint
-                // above — and the outcome decision reads it too: its
-                // `embeddingCheckpoint` is the marker this run's own mid-run
-                // writer saved, which is the only record of the work when the
-                // count query could not answer.
-                const finalMeta = (await loadMeta(storagePath)) ?? embeddingMeta;
-                const finalizeContext: EmbedRunFinalizeContext = {
-                  measuredEmbeddings: persistedEmbeddingCountOrUndefined(measuredEmbeddings),
-                  onDisk: finalMeta,
-                  // The marker the job STARTED from — `finalMeta`'s has since been
-                  // overwritten by the in-flight writer, so only this one carries
-                  // the `'partial'` attempt chain.
-                  resumedFrom: priorCheckpoint,
-                };
-                const outcome = resolveEmbedRunOutcome(
-                  embeddingIdentity,
-                  pipelineResult,
-                  finalizeContext,
-                );
-                partialRunError = outcome.error;
-                partialRunDetail = outcome.partial;
-                embeddingMeta = withMeasuredEmbeddingCount(
-                  { ...finalMeta, embeddingCheckpoint: outcome.checkpoint },
-                  measuredEmbeddings,
-                );
-                await requireRegisteredStoragePath(entry, STATUS_STORAGE_REQUIREMENTS);
-                await saveMeta(storagePath, embeddingMeta);
-              },
-              skipFtsOption(ftsSession.skipFts),
+            slotLock = await acquireAnalysisSlotLock(storagePath, { sweep: false });
+            requireExclusiveIndexLock(
+              slotLock,
+              `Cannot acquire the index lock at ${storagePath}; refusing an unlocked embedding run.`,
             );
-
-            // Don't overwrite 'failed' if the job was cancelled while the pipeline was running
-            const current = embedJobManager.getJob(job.id);
-            if (!current || current.status !== 'failed') {
-              // The ONLY terminal event for the job, on both branches — nothing
-              // earlier maps to a terminal status, and `updateJob` synthesizes
-              // exactly one event per terminal status (#2264 P3). The explicit
-              // `progress` keeps the record self-consistent for a poller reading
-              // `progress.phase` (#2790).
-              embedJobManager.updateJob(
-                job.id,
-                partialRunError === undefined
-                  ? {
-                      status: 'complete',
-                      progress: { phase: 'complete', percent: 100, message: 'Embeddings complete' },
-                    }
-                  : {
-                      status: 'failed',
-                      error: partialRunError,
-                      // Lets a client separate "retry these N nodes" from "the
-                      // run produced nothing" without a new status member.
-                      partial: partialRunDetail,
-                      progress: { phase: 'failed', percent: 100, message: partialRunError },
-                    },
+            embedController.signal.throwIfAborted();
+            const metadata = await loadMeta(storagePath);
+            if (
+              metadata?.embeddingCheckpoint &&
+              Object.hasOwn(metadata.embeddingCheckpoint, 'recovery')
+            )
+              throw new Error(
+                'Cannot generate embeddings: the index checkpoint references staged embeddings. Run `gitnexus analyze` to recover them first.',
               );
-            }
+            const { readPreparedAnalysis } = await import('../core/analysis-publication.js');
+            if (await readPreparedAnalysis(storagePath))
+              throw new Error('A prepared graph awaits publication. Run gitnexus analyze first.');
+            sweepStagingArtifacts(storagePath);
+            if (!(await ensurePrivateSharedGraph(storagePath, () => {})))
+              throw new Error('The shared graph this repository reads is gone. Re-run analyze.');
+            const lbugPath = resolveGraphPath(storagePath);
+            await assertReadOnlyFtsCrashSafe(lbugPath);
+            await requireRegisteredStoragePath(entry, STATUS_STORAGE_REQUIREMENTS);
+            const { runAnalysisEmbeddingPhase } =
+              await import('../core/analysis-embedding-phase.js');
+            await runAnalysisEmbeddingPhase({
+              metadataDirectory: storagePath,
+              graphPath: lbugPath,
+              resources,
+              nodeLimit: 0,
+              expectedGeneration: metadata?.graphGeneration?.id,
+              signal: embedController.signal,
+              callbacks: {
+                onGraphPublished: async () => {
+                  await drainAnalysisNativeResources();
+                  await backend.init();
+                },
+                onProgress: (phase, percent, message, details) => {
+                  embedJobManager.updateJob(job.id, {
+                    progress: {
+                      ...projectAnalysisPhaseProgress(details),
+                      phase:
+                        phase === 'embeddings'
+                          ? details?.embeddingProgress?.phase === 'indexing'
+                            ? 'indexing'
+                            : 'embedding'
+                          : phase,
+                      percent,
+                      message,
+                    },
+                  });
+                },
+                onLog: (message) => logger.info({ repo: entry.name }, message),
+              },
+            });
+            await backend.init();
+            const current = embedJobManager.getJob(job.id);
+            if (current && !isTerminalJobStatus(current.status))
+              embedJobManager.updateJob(job.id, {
+                status: 'complete',
+                progress: { phase: 'complete', percent: 100, message: 'Embeddings complete' },
+              });
           } catch (err: any) {
             const current = embedJobManager.getJob(job.id);
+            // Provider causes may contain response text. Log only the public
+            // message, as the CLI does, without pino's recursive Error serializer.
+            logger.error(
+              { reason: err.message || 'Embedding generation failed', repo: entry.name },
+              'Embedding generation failed',
+            );
             if (!current || current.status !== 'failed') {
               embedJobManager.updateJob(job.id, {
                 status: 'failed',
@@ -2231,10 +2312,17 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
               });
             }
           } finally {
+            slotLock?.release();
             clearTimeout(embedTimeout);
             releaseRepoLock(repoLockPath);
           }
         })();
+        activeEmbeddingRuns.add(run);
+        // Observe both outcomes without creating an unhandled finally promise.
+        void run.then(
+          () => activeEmbeddingRuns.delete(run),
+          () => activeEmbeddingRuns.delete(run),
+        );
 
         res.status(202).json({ jobId: job.id, status: 'analyzing' });
       } catch (err: any) {
@@ -2255,18 +2343,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       res.status(404).json({ error: 'Job not found' });
       return;
     }
-    res.json({
-      id: job.id,
-      status: job.status,
-      repoName: job.repoName,
-      progress: job.progress,
-      error: job.error,
-      // Absent unless the run was a partial one — omitted by JSON.stringify, so
-      // the response shape is unchanged for every other outcome (#2790).
-      partial: job.partial,
-      startedAt: job.startedAt,
-      completedAt: job.completedAt,
-    });
+    res.json(serializeOpsJob(job, 'embed'));
   });
 
   // GET /api/embed/:jobId/progress — SSE stream (shared helper)
@@ -2285,7 +2362,59 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       return;
     }
     embedJobManager.cancelJob(jobId, 'Cancelled by user');
-    res.json({ id: job.id, status: 'failed', error: 'Cancelled by user' });
+    // Same live serialize as analyze DELETE / GET poll — do not invent `failed`.
+    res.json(serializeOpsJob(embedJobManager.getJob(jobId) ?? job, 'embed'));
+  });
+
+  const currentOpsSnapshot = () =>
+    buildOpsSnapshot({
+      analyzeJobs: jobManager.listJobs(),
+      embedJobs: embedJobManager.listJobs(),
+      serverStartedAt,
+      server: buildServerInfo(updateController.snapshot()),
+    });
+
+  // GET /api/ops — realtime execution snapshot for the ops dashboard.
+  // In-memory only (analyze + embed JobManagers); no git/fs work, safe to poll.
+  // Rate-limited: snapshot serialization is cheap per call but unbounded
+  // polling from many clients is not.
+  app.get('/api/ops', createRouteLimiter({ limit: 60 }), (_req, res) => {
+    res.json(currentOpsSnapshot());
+  });
+
+  // Cap concurrent ops SSE streams — each holds two intervals and serializes
+  // the full job list every second for as long as the client stays connected.
+  let opsStreamConnections = 0;
+  const MAX_OPS_STREAM_CONNECTIONS = 8;
+
+  // GET /api/ops/stream — SSE push of the same snapshot every second.
+  app.get('/api/ops/stream', createRouteLimiter({ limit: 30 }), (req, res) => {
+    if (opsStreamConnections >= MAX_OPS_STREAM_CONNECTIONS) {
+      res.status(429).json({ error: 'Too many ops stream connections' });
+      return;
+    }
+    opsStreamConnections += 1;
+
+    res.set({
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    res.flushHeaders();
+
+    const push = () => {
+      res.write(`data: ${JSON.stringify(currentOpsSnapshot())}\n\n`);
+    };
+
+    push();
+    const interval = setInterval(push, 1_000);
+    const keepAlive = setInterval(() => res.write(':ping\n\n'), 15_000);
+    const release = () => {
+      clearInterval(interval);
+      clearInterval(keepAlive);
+      opsStreamConnections = Math.max(0, opsStreamConnections - 1);
+    };
+    req.on('close', release);
   });
 
   // ── Web UI (served at root) ───────────────────────────────────────
@@ -2299,8 +2428,19 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
   const staticDir = await resolveWebDistDir(webDistDir, devWebDistDir);
   registerWebUI(app, staticDir);
 
-  // Global error handler — catch anything the route handlers miss
+  // Global error handler — catch anything the route handlers miss.
+  // body-parser rejections (malformed JSON → 400, > limit → 413, wrong
+  // charset → 415) arrive here as http-errors with a 4xx `status`/`statusCode`
+  // and `expose: true`; report them as the client errors they are instead of
+  // logging them at error level as a 500.
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const status = Number(err?.status ?? err?.statusCode);
+    if (Number.isInteger(status) && status >= 400 && status < 500) {
+      const message =
+        err?.expose && typeof err.message === 'string' && err.message ? err.message : 'Bad request';
+      res.status(status).json({ error: message });
+      return;
+    }
     logger.error({ err }, 'Unhandled error:');
     res.status(500).json({ error: 'Internal server error' });
   });
@@ -2321,11 +2461,17 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     // destination is `sync: false` (buffered); `flushLoggerSync()` before
     // `process.exit` so records emitted during cleanup reach stderr.
     const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       console.log('\nShutting down...');
       updateController.stop();
       server.close();
       jobManager.dispose();
       embedJobManager.dispose();
+      // Abort requests are cooperative. Keep the ordinary writer locks and
+      // native handles alive until each in-process embedding run has settled.
+      await Promise.allSettled(activeEmbeddingRuns);
+      await jobManager.waitForChildren();
       await cleanupMcp();
       await closeLbug();
       await backend.disconnect();
@@ -2343,12 +2489,10 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     // Worker-thread transports (pino-pretty under TTY) handle their own
     // flush on process exit in v10. `pino.final` was removed in v10
     // because the new transport architecture made it unnecessary.
-    let shuttingDown = false;
     process.on('uncaughtException', (err) => {
       logger.error({ err }, 'GitNexus uncaughtException');
       flushLoggerSync();
       if (!shuttingDown) {
-        shuttingDown = true;
         shutdown().catch(() => {});
       }
     });

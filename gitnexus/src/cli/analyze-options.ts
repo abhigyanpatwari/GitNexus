@@ -14,6 +14,15 @@
  * back the other way put the two files, plus `core/run-analyze.ts`, in an
  * import cycle. `analyze.ts` re-exports the type for existing importers.
  */
+import type { RouteFrameworkAlias } from '../core/ingestion/language-provider.js';
+
+const instructionFiles = ['AGENTS.md', 'CLAUDE.md'] as const;
+export type InstructionFile = (typeof instructionFiles)[number];
+
+export function selectedInstructionFiles(selected?: InstructionFile): InstructionFile[] {
+  return instructionFiles.filter((name) => selected === undefined || name === selected);
+}
+
 export interface AnalyzeOptions {
   /** Keep this repository current with serialized incremental refreshes. */
   watch?: boolean;
@@ -42,6 +51,7 @@ export interface AnalyzeOptions {
   verbose?: boolean;
   /** Skip AGENTS.md and CLAUDE.md gitnexus block updates. */
   skipAgentsMd?: boolean;
+  instructionFile?: InstructionFile;
   /**
    * Build the control-flow-graph / PDG substrate (#2081 M1). Opt-in; off by
    * default. Threaded to both the worker (CFG build) and scope-resolution
@@ -103,6 +113,10 @@ export interface AnalyzeOptions {
    * `allowDuplicateName` option end-to-end.
    */
   allowDuplicateName?: boolean;
+  /** `--share-with <repo>`: join that checkout's shared store (#3352). */
+  shareWith?: string;
+  /** `--no-share` sets this to false: leave the shared store (#3352). */
+  share?: boolean;
   /**
    * Override the walker's large-file skip threshold (#991). Value in KB;
    * clamped downstream to the tree-sitter 32 MB ceiling. Sets
@@ -113,8 +127,26 @@ export interface AnalyzeOptions {
   workerTimeout?: string;
   /** Control LadybugDB WAL auto-checkpoint threshold during analyze. */
   walCheckpointThreshold?: string;
+  /**
+   * `--memory-budget <mb>` (#3137): the main-thread V8 heap limit in MB.
+   * `ensureHeap` applies it through the existing heap respawn, replacing the
+   * RAM-aware auto cap and any `--max-old-space-size` pin, so the #2649
+   * guards read it as the live limit. Parse workers keep their own heap caps.
+   * Integer, minimum 200; CLI-only (not a `.gitnexusrc` key).
+   */
+  memoryBudget?: string;
+  /** Total process-family reservation, separate from the main V8 heap flag. */
+  resourceBudget?: string;
   /** Parse worker pool size (>=1); 0 is rejected (no sequential mode). */
   workers?: string;
+  /** Process-detection process cap. Positive integer string; `0` is invalid. */
+  maxProcesses?: string;
+  /** Process-detection per-node branching cap. Positive integer string. */
+  maxProcessBranching?: string;
+  /** Process-detection DFS depth cap. Positive integer string. */
+  maxProcessTraceDepth?: string;
+  /** Ranked entry-point candidate pool. Positive integer string. */
+  maxEntryPointCandidates?: string;
   embeddingThreads?: string;
   embeddingBatchSize?: string;
   embeddingSubBatchSize?: string;
@@ -127,6 +159,16 @@ export interface AnalyzeOptions {
    * outside the built-in convention still produces `route_map` consumers.
    */
   fetchWrappers?: string[];
+  /**
+   * Router types reached through a wrapper package that are a framework's
+   * router root. Supplied via `.gitnexusrc` / `GITNEXUS_RC` `goRouterAliases`.
+   */
+  routeFrameworkAliases?: RouteFrameworkAlias[];
+  /**
+   * Handler-wrapper callees whose first argument is the route handler.
+   * Supplied via `.gitnexusrc` / `GITNEXUS_RC` `goHandlerWrappers`.
+   */
+  routeHandlerWrappers?: string[];
   /**
    * Explicit local Spring Boot Actuator snapshot input (#2418). Accepts a JSON
    * bundle or a directory containing endpoint JSON files. Disabled by default.

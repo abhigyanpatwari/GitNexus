@@ -1,4 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { withWritableRecoveryPoolContext } from '../../src/core/lbug/lbug-config.js';
+
+const poolRemedyMocks = {
+  readBufferPoolExhaustionRemedy: () => undefined,
+  withReadBufferPoolRemedy: (err: unknown) => err,
+  keepPoolErrorAsIs: (err: unknown) => err,
+  withWritableRecoveryPoolContext,
+};
 
 const makeErrnoError = <TCode extends string>(code: TCode, message: string) =>
   Object.assign(new Error(message), { code });
@@ -90,6 +98,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
       },
     }));
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn((err: unknown) => String(err).toLowerCase().includes('lock')),
@@ -165,6 +174,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
       },
     }));
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn((err: unknown) => String(err).toLowerCase().includes('lock')),
@@ -233,6 +243,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
       },
     }));
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn((err: unknown) => String(err).toLowerCase().includes('lock')),
@@ -302,6 +313,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
       },
     }));
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => {
         throw new Error('should not be called');
       }),
@@ -366,6 +378,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
       },
     }));
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn((err: unknown) => String(err).toLowerCase().includes('lock')),
@@ -441,6 +454,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
     }));
     const openLbugConnectionMock = vi.fn(async () => ({ db, conn }));
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: openLbugConnectionMock,
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn((err: unknown) => String(err).toLowerCase().includes('lock')),
@@ -519,6 +533,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
 
     mockFsForInit('/tmp/gitnexus-lbug-checkpoint-lifecycle/lbug');
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn((err: unknown) => String(err).toLowerCase().includes('lock')),
@@ -581,6 +596,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
 
     mockFsForInit('/tmp/gitnexus-lbug-query-lifecycle/lbug');
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn((err: unknown) => String(err).toLowerCase().includes('lock')),
@@ -636,6 +652,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
 
     mockFsForInit('/tmp/gitnexus-lbug-sync-close-lifecycle/lbug');
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn((err: unknown) => String(err).toLowerCase().includes('lock')),
@@ -702,6 +719,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
 
     mockFsForInit('/tmp/gitnexus-lbug-array-error-lifecycle/lbug');
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn((err: unknown) => String(err).toLowerCase().includes('lock')),
@@ -729,6 +747,86 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
 
     await adapter.closeLbug();
   });
+
+  it.each([false, true])(
+    'runs FTS CREATE on one thread and restores the prior setting after draining every result (failure=%s)',
+    async (fails) => {
+      vi.resetModules();
+      const nativeError = new Error('Runtime exception: Failed calling LOWER: Invalid UTF-8.');
+      const events: string[] = [];
+      const results = ['first', 'second', 'third'].map((name) => ({
+        getAll: vi.fn(async () => {
+          events.push(`${name}:getAll`);
+          if (fails && name === 'second') throw nativeError;
+          return [];
+        }),
+        close: vi.fn(() => {
+          events.push(`${name}:close`);
+        }),
+      }));
+      const genericResult = { getAll: vi.fn(async () => []), close: vi.fn() };
+      let threads = 8;
+      const conn = {
+        ...makeConn(async (sql: string) => {
+          if (sql.includes("CURRENT_SETTING('threads')")) {
+            return { getAll: async () => [{ threads: String(threads) }], close: vi.fn() };
+          }
+          if (sql.startsWith('CALL CREATE_FTS_INDEX')) {
+            events.push(`create:${threads}`);
+            return results;
+          }
+          return genericResult;
+        }),
+        setMaxNumThreadForExec(value: number) {
+          threads = value;
+          events.push(`threads:${value}`);
+        },
+      };
+      const db = { close: vi.fn(async () => {}) };
+      const dbPath = '/tmp/gitnexus-lbug-fts-create-drain/lbug';
+      mockFsForInit(dbPath);
+      vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+        ...poolRemedyMocks,
+        openLbugConnection: vi.fn(async () => ({ db, conn })),
+        closeLbugConnection: vi.fn(async () => {}),
+        isDbBusyError: vi.fn(() => false),
+        isOpenRetryExhausted: vi.fn(() => false),
+        waitForWindowsHandleRelease: vi.fn(async () => true),
+        isStorageVersionMismatchError: vi.fn(() => false),
+        throwIfStorageVersionMismatch: vi.fn(),
+        STORAGE_VERSION_MISMATCH_SUGGESTION: '',
+      }));
+      vi.doMock('../../src/core/lbug/extension-loader.js', () => ({
+        extensionManager: {
+          ensure: vi.fn(async () => true),
+          getCapabilities: vi.fn(() => []),
+          reset: vi.fn(),
+        },
+      }));
+
+      const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+      await adapter.initLbug(dbPath);
+      try {
+        const create = adapter.createFTSIndex('Property', 'property_fts', ['name']);
+        if (fails) await expect(create).rejects.toBe(nativeError);
+        else await expect(create).resolves.toBeUndefined();
+        expect(events).toEqual([
+          'threads:1',
+          'create:1',
+          'first:getAll',
+          'first:close',
+          'second:getAll',
+          'second:close',
+          'third:getAll',
+          'third:close',
+          'threads:8',
+        ]);
+        for (const result of results) expect(result.close).toHaveBeenCalledOnce();
+      } finally {
+        await adapter.closeLbug();
+      }
+    },
+  );
 
   it('closes non-first stream query results when LadybugDB returns an array', async () => {
     vi.resetModules();
@@ -783,6 +881,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
 
     mockFsForInit('/tmp/gitnexus-lbug-stream-lifecycle/lbug');
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn((err: unknown) => String(err).toLowerCase().includes('lock')),
@@ -864,6 +963,7 @@ describe('lbug adapter CHECKPOINT lifecycle', () => {
 
     mockFsForInit('/tmp/gitnexus-lbug-stream-error-lifecycle/lbug');
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn((err: unknown) => String(err).toLowerCase().includes('lock')),

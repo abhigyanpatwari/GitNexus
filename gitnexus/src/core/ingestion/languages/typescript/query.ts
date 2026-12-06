@@ -51,10 +51,16 @@
  */
 
 import Parser from 'tree-sitter';
+import { unboundCallableQuery } from './unbound-callables.js';
+import { literalPropertyKeyQuery } from './identifiers.js';
+import { propertyAssignmentQuery } from './property-assignment-loop.js';
+import { nullTernaryQuery } from './null-ternary-query.js';
 import TS from 'tree-sitter-typescript';
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
   DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE,
+  TS_INITIALIZER_WRAPPERS,
+  wrappedCallableDeclarationQueries,
 } from '../../ts-js-hoc-utils.js';
 
 // tree-sitter-typescript exports both `typescript` and `tsx` grammars on
@@ -78,7 +84,46 @@ function isTsxFile(filePath: string): boolean {
   return filePath.endsWith('.tsx');
 }
 
+// Keep the terminal name for symbol lookup and the full spelling and range for
+// namespace qualification, including when a local type has the same name.
+const namedTypeReference = `[
+  (type_identifier) @reference.name
+  (nested_type_identifier name: (type_identifier) @reference.name) @reference.qualified-name
+] @reference.type_reference`;
+const typeReferencePatterns = [
+  'type_annotation',
+  'type_arguments',
+  'constraint',
+  'default_type',
+  'array_type',
+  'union_type',
+  'intersection_type',
+  'index_type_query',
+  'tuple_type',
+  'parenthesized_type',
+  'satisfies_expression',
+  'as_expression',
+]
+  .map(
+    (context) => `(${context} ${namedTypeReference})
+(${context} (generic_type name: ${namedTypeReference}))`,
+  )
+  .join('\n');
+
+// Quoted and identifier object keys name the same callable. Sharing their
+// pattern avoids compiling the whole enclosing call once for each key form.
+const callablePairName = `[
+    (property_identifier) @declaration.name
+    (string (string_fragment) @declaration.name)
+  ]`;
+
+const methodNamePatterns = `(property_identifier) (string) (number)
+  (computed_property_name ${literalPropertyKeyQuery})`;
+const returnTypePatterns = `(type_identifier) (nested_type_identifier) (generic_type)
+  (array_type) (readonly_type) (union_type)`;
+
 export const TYPESCRIPT_SCOPE_QUERY = `
+${unboundCallableQuery('declaration.function')}
 ;; Scopes — module / namespace / class-likes / function-likes
 (program) @scope.module
 
@@ -106,14 +151,21 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 (function_declaration) @scope.function @receiver-owner.this
 (generator_function_declaration) @scope.function @receiver-owner.this
 (function_signature) @scope.function @receiver-owner.this
-(method_definition) @scope.function @receiver-owner.this
-(method_signature) @scope.function @receiver-owner.this
-(abstract_method_signature) @scope.function @receiver-owner.this
-(arrow_function) @scope.function
-(function_expression) @scope.function @receiver-owner.this
+(method_definition type_parameters: (type_parameters)? @scope.type-parameters) @scope.function @receiver-owner.this
+(method_signature type_parameters: (type_parameters)? @scope.type-parameters) @scope.function @receiver-owner.this
+(abstract_method_signature type_parameters: (type_parameters)? @scope.type-parameters) @scope.function @receiver-owner.this
+(function_type type_parameters: (type_parameters) @scope.type-parameters) @scope.function
+(constructor_type type_parameters: (type_parameters) @scope.type-parameters) @scope.function
+(call_signature type_parameters: (type_parameters) @scope.type-parameters) @scope.function
+(construct_signature type_parameters: (type_parameters) @scope.type-parameters) @scope.function
+(arrow_function type_parameters: (type_parameters)? @scope.type-parameters) @scope.function
+(function_expression type_parameters: (type_parameters)? @scope.type-parameters) @scope.function @receiver-owner.this
 ;; \`function*(){}\` as an EXPRESSION. Absent from this list before #2701, so it
 ;; was not a scope at all and \`this\` inside one read as the enclosing method's.
-(generator_function) @scope.function @receiver-owner.this
+(generator_function type_parameters: (type_parameters)? @scope.type-parameters) @scope.function @receiver-owner.this
+;; ES2022 class static initialization blocks (§15.7.3.3): isolate \`var\` and
+;; bind their own (class-static) \`this\` without creating a named callable node.
+(class_static_block) @scope.function @receiver-owner.this
 
 ;; Object literals (the { ... } value expression, NOT object_type or
 ;; object_pattern) get their own scope boundary. Without it, a
@@ -139,15 +191,11 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 ;; both. \`tsBindingScopeFor\` already implements the other half of the rule:
 ;; \`var\` hoists past blocks to the enclosing Function/Module, \`let\`/\`const\`
 ;; take the innermost scope, which is now the block.
-(statement_block) @scope.block
+[(statement_block) (switch_body)] @scope.block
 
 
-;; Type aliases that contain an object_type are structurally class-like —
-;; they define a shape with named members. Emit @scope.class so the
-;; field-extractor's type-alias-with-object-type handling (in
-;; field-extractors/typescript.ts) finds a scope for its members.
-(type_alias_declaration
-  value: (object_type)) @scope.class
+;; The alias owns its type parameters, members and references on its right-hand side.
+(type_alias_declaration) @scope.class
 
 ;; Declarations — types
 ;; The type-parameter list is captured with \`?\` rather than as a second
@@ -158,6 +206,16 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 (class_declaration
   name: (type_identifier) @declaration.name
   type_parameters: (type_parameters)? @declaration.type-parameters) @declaration.class
+
+(class
+  name: (type_identifier) @declaration.name
+  type_parameters: (type_parameters)? @declaration.type-parameters) @declaration.class @class.expression
+
+(export_statement "default" @declaration.name
+  value: (class !name
+    type_parameters: (type_parameters)? @declaration.type-parameters) @declaration.class)
+(parenthesized_expression (class !name
+  type_parameters: (type_parameters)? @declaration.type-parameters) @declaration.class)
 
 (abstract_class_declaration
   name: (type_identifier) @declaration.name
@@ -184,7 +242,8 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 ;; Declarations — methods / functions / constructors
 (function_declaration
   name: (identifier) @declaration.name
-  type_parameters: (type_parameters)? @declaration.type-parameters) @declaration.function
+  type_parameters: (type_parameters)? @declaration.type-parameters
+  return_type: (type_annotation (_) @declaration.return-type)?) @declaration.function
 
 (generator_function_declaration
   name: (identifier) @declaration.name
@@ -193,7 +252,9 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 ;; Function overload signatures (declaration-only; body in a separate
 ;; function_declaration). Extractors dedup by (name, parameterTypes).
 (function_signature
-  name: (identifier) @declaration.name) @declaration.function
+  name: (identifier) @declaration.name @declaration.overload-signature
+  type_parameters: (type_parameters)? @declaration.type-parameters
+  return_type: (type_annotation (_) @declaration.return-type)?) @declaration.function
 
 ;; Arrow/function-expression assigned to a const/let/var — named by the
 ;; variable_declarator. Covers \`const fn = () => {}\` and its export
@@ -220,6 +281,12 @@ export const TYPESCRIPT_SCOPE_QUERY = `
     name: (identifier) @declaration.name
     value: (function_expression) @declaration.function))
 
+;; Generator expressions have the same callable binding and scope anchor.
+(lexical_declaration
+  (variable_declarator
+    name: (identifier) @declaration.name
+    value: (generator_function) @declaration.function))
+
 (variable_declaration
   (variable_declarator
     name: (identifier) @declaration.name
@@ -229,6 +296,11 @@ export const TYPESCRIPT_SCOPE_QUERY = `
   (variable_declarator
     name: (identifier) @declaration.name
     value: (function_expression) @declaration.function))
+
+(variable_declaration
+  (variable_declarator
+    name: (identifier) @declaration.name
+    value: (generator_function) @declaration.function))
 
 ;; CJS property-assignment exports (#2723) — see the matching block in
 ;; \`languages/javascript/query.ts\` for the rationale. Mirrored here because
@@ -306,20 +378,86 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 ;; the name in the object's surrounding scope). Each pair-arrow becomes
 ;; an independent caller anchor in the walk.
 (pair
-  key: (property_identifier) @declaration.name
-  value: (arrow_function) @declaration.function)
+  key: ${callablePairName}
+  value: [(arrow_function) (function_expression)] @declaration.function)
 
-(pair
-  key: (property_identifier) @declaration.name
-  value: (function_expression) @declaration.function)
+;; HOC-wrapped pair values: create: procedure.mutation(async ({ input }) => { ... }).
+;; tRPC, Express route definitions, and similar frameworks use this pattern where
+;; an object property's value is a call_expression (like .mutation()/.query()) that
+;; wraps an arrow_function or function_expression as a callback argument.
+;; Without these patterns, tRPC procedures are invisible — the arrow registers as
+;; anonymous and all calls inside fall back to file-level attribution.
+;;
+;; AST shape:
+;;   pair
+;;     key: property_identifier "create"
+;;     value: call_expression
+;;       function: identifier | member_expression
+;;       arguments: arguments
+;;         arrow_function | function_expression
+;;
+;; Anchor discipline: same as direct pairs — on the inner arrow/function, not
+;; the outer call_expression. The arrow's range matches its @scope.function range,
+;; so pass2AttachDeclarations auto-hoists the binding to the parent scope.
+((pair
+  key: ${callablePairName}
+  value: (call_expression
+    function: (identifier) @hoc
+    arguments: (arguments
+      [(arrow_function) (function_expression)] @declaration.function)))
+  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE})
 
-(pair
-  key: (string (string_fragment) @declaration.name)
-  value: (arrow_function) @declaration.function)
+; Member-expression variants exclude callback-taking array methods —
+; '{ visible: items.filter(item => item.active) }' is a value holding an
+; array, not a Function — same exclusion as the HOC variable rules below.
+((pair
+  key: ${callablePairName}
+  value: (call_expression
+    function: (member_expression
+      property: (property_identifier) @callee)
+    arguments: (arguments
+      [(arrow_function) (function_expression)] @declaration.function)))
+  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
 
-(pair
-  key: (string (string_fragment) @declaration.name)
-  value: (function_expression) @declaration.function)
+;; Curried pair HOC: create: publicProcedure.mutation(withAuth(async () => {})).
+;; Existing pair-HOC rules require the arrow to be a DIRECT argument of the
+;; pair's call_expression. They miss mutation's argument being another
+;; call_expression (withAuth(...)). Object-pair only — do NOT add a
+;; variable-level nested-HOC rule (\`const X = memo(forwardRef(...))\` must
+;; stay a Variable; see typescript-hoc-wrapped.test.ts).
+;;
+;; AST shape:
+;;   pair
+;;     key: property_identifier | string
+;;     value: call_expression
+;;       function: identifier | member_expression
+;;       arguments: arguments
+;;         call_expression
+;;           function: identifier
+;;           arguments: arguments
+;;             arrow_function | function_expression
+((pair
+  key: ${callablePairName}
+  value: (call_expression
+    function: (identifier) @hoc
+    arguments: (arguments
+      (call_expression
+        function: (identifier)
+        arguments: (arguments
+          [(arrow_function) (function_expression)] @declaration.function)))))
+  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE})
+
+((pair
+  key: ${callablePairName}
+  value: (call_expression
+    function: (member_expression
+      property: (property_identifier) @callee)
+    arguments: (arguments
+      (call_expression
+        function: (identifier)
+        arguments: (arguments
+          [(arrow_function) (function_expression)] @declaration.function)))))
+  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
 
 ;; HOC-wrapped variable declarations: \`const X = HOC((args) => { ... })\`.
 ;;
@@ -395,15 +533,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
     value: (call_expression
       function: (identifier)
       arguments: (arguments
-        (arrow_function) @declaration.function))))
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @declaration.name
-    value: (call_expression
-      function: (identifier)
-      arguments: (arguments
-        (function_expression) @declaration.function))))
+        [(arrow_function) (function_expression)] @declaration.function))))
 
 (lexical_declaration
   (variable_declarator
@@ -412,17 +542,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
       function: (member_expression
         property: (property_identifier) @callee)
       arguments: (arguments
-        (arrow_function) @declaration.function)))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @declaration.name
-    value: (call_expression
-      function: (member_expression
-        property: (property_identifier) @callee)
-      arguments: (arguments
-        (function_expression) @declaration.function)))
+        [(arrow_function) (function_expression)] @declaration.function)))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
 
 (variable_declaration
@@ -431,15 +551,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
     value: (call_expression
       function: (identifier)
       arguments: (arguments
-        (arrow_function) @declaration.function))))
-
-(variable_declaration
-  (variable_declarator
-    name: (identifier) @declaration.name
-    value: (call_expression
-      function: (identifier)
-      arguments: (arguments
-        (function_expression) @declaration.function))))
+        [(arrow_function) (function_expression)] @declaration.function))))
 
 (variable_declaration
   (variable_declarator
@@ -448,18 +560,14 @@ export const TYPESCRIPT_SCOPE_QUERY = `
       function: (member_expression
         property: (property_identifier) @callee)
       arguments: (arguments
-        (arrow_function) @declaration.function)))
+        [(arrow_function) (function_expression)] @declaration.function)))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
 
-(variable_declaration
-  (variable_declarator
-    name: (identifier) @declaration.name
-    value: (call_expression
-      function: (member_expression
-        property: (property_identifier) @callee)
-      arguments: (arguments
-        (function_expression) @declaration.function)))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
+;; Wrapped callable initializers (#323): \`const F = (fn)\`, \`fn as T\`,
+;; \`fn satisfies T\`, \`((p) => ...) as FC\`, \`forwardRef((p, r) => ...) as FC\`.
+;; The shapes of the plain and HOC-wrapped rules above under one wrapper
+;; chain (\`TS_INITIALIZER_WRAPPERS\`), with the same anchors.
+${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@declaration.name', fn: ' @declaration.function', definition: '' })}
 
 ;; HOC-wrapped default exports: \`export default defineEventHandler(async (e) => { ... })\`.
 ;; The emit phase rewrites @declaration.name to a file-derived name so
@@ -469,14 +577,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
   value: (call_expression
     function: (identifier) @hoc
     arguments: (arguments
-      (arrow_function) @declaration.function)))
-  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE})
-
-((export_statement
-  value: (call_expression
-    function: (identifier) @hoc
-    arguments: (arguments
-      (function_expression) @declaration.function)))
+      [(arrow_function) (function_expression)] @declaration.function)))
   ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE})
 
 ((export_statement
@@ -484,15 +585,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
     function: (member_expression
       property: (property_identifier) @callee)
     arguments: (arguments
-      (arrow_function) @declaration.function)))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
-
-((export_statement
-  value: (call_expression
-    function: (member_expression
-      property: (property_identifier) @callee)
-    arguments: (arguments
-      (function_expression) @declaration.function)))
+      [(arrow_function) (function_expression)] @declaration.function)))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
 
 ;; Method definitions — regular + private (#field) methods.
@@ -500,18 +593,21 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 ;; bodies. The @scope.class for class expressions (see (class) above)
 ;; ensures methods inside class expressions get the correct Class scope parent.
 (method_definition
-  name: (property_identifier) @declaration.name) @declaration.method
-
-(method_definition
-  name: (private_property_identifier) @declaration.name) @declaration.method
+  name: [${methodNamePatterns} (private_property_identifier)] @declaration.name
+  type_parameters: (type_parameters)? @declaration.type-parameters
+  return_type: (type_annotation (_) @declaration.return-type)?) @declaration.method
 
 ;; Abstract method signatures in abstract classes.
 (abstract_method_signature
-  name: (property_identifier) @declaration.name) @declaration.method
+  name: [${methodNamePatterns}] @declaration.name
+  type_parameters: (type_parameters)? @declaration.type-parameters
+  return_type: (type_annotation (_) @declaration.return-type)?) @declaration.method
 
 ;; Interface method signatures.
 (method_signature
-  name: (property_identifier) @declaration.name) @declaration.method
+  name: [${methodNamePatterns}] @declaration.name @declaration.overload-signature
+  type_parameters: (type_parameters)? @declaration.type-parameters
+  return_type: (type_annotation (_) @declaration.return-type)?) @declaration.method
 
 ;; Members of a declared SHAPE — interface bodies and object-type aliases both
 ;; spell them as property_signature (A4). The sibling method_signature rule
@@ -527,6 +623,12 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 (interface_body
   (property_signature
     name: (property_identifier) @declaration.name) @declaration.property)
+
+;; Resolve the next member in a chain from the interface field's own type.
+(interface_body
+  (property_signature
+    name: (property_identifier) @type-binding.name
+    type: (type_annotation [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.annotation)
 
 ;; Object-literal keys of a NAMED object — the scope-resolution half of the
 ;; matching rule in TYPESCRIPT_QUERIES. The parse query mints the Property NODE;
@@ -566,10 +668,13 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 ;; Bare members (no value): Red, Blue — property_identifier inside enum_body.
 ;; Members with value: Green = 1 — enum_assignment with name field.
 (enum_body
-  (property_identifier) @declaration.name) @declaration.property
+  (property_identifier) @declaration.name @declaration.property)
+
+(enum_body
+  (string) @declaration.name @declaration.property @enum.member)
 
 (enum_assignment
-  name: (_) @declaration.name) @declaration.property
+  name: (_) @declaration.name) @declaration.property @enum.member
 
 ;; Declarations — parameter properties: \`constructor(public name: string)\`.
 ;; The accessibility_modifier presence distinguishes these from regular
@@ -606,18 +711,29 @@ export const TYPESCRIPT_SCOPE_QUERY = `
   function: (import)) @import.dynamic
 
 ;; Type bindings — parameter annotations: \`function f(u: User)\`
+${['function_signature', 'method_signature', 'abstract_method_signature']
+  .map(
+    (kind) => `(${kind} parameters: (formal_parameters
+    (required_parameter
+      pattern: (rest_pattern (identifier) @type-binding.name)
+      type: (type_annotation [(array_type) (tuple_type) (readonly_type)] @type-binding.type))
+      @type-binding.parameter))`,
+  )
+  .join('\n')}
+
 (required_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
-    (type_identifier) @type-binding.type)) @type-binding.parameter
+    [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.parameter
 
 (required_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
     (generic_type) @type-binding.type)) @type-binding.parameter
 
+;; In a parameter binding the TypeScript grammar names the legal spelling undefined separately.
 (required_parameter
-  pattern: (identifier) @type-binding.name
+  pattern: [(identifier) (undefined)] @type-binding.name
   type: (type_annotation
     (predefined_type) @type-binding.type)) @type-binding.parameter
 
@@ -632,7 +748,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 (required_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
-    (array_type) @type-binding.type)) @type-binding.parameter
+    [(array_type) (tuple_type)] @type-binding.type)) @type-binding.parameter
 
 (required_parameter
   pattern: (identifier) @type-binding.name
@@ -650,7 +766,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
   (accessibility_modifier)
   pattern: (identifier) @type-binding.name
   type: (type_annotation
-    (type_identifier) @type-binding.type)) @type-binding.parameter-property
+    [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.parameter-property
 
 (required_parameter
   (accessibility_modifier)
@@ -660,7 +776,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 
 (required_parameter
   (accessibility_modifier)
-  pattern: (identifier) @type-binding.name
+  pattern: [(identifier) (undefined)] @type-binding.name
   type: (type_annotation
     (predefined_type) @type-binding.type)) @type-binding.parameter-property
 
@@ -685,13 +801,15 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 (optional_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
-    (type_identifier) @type-binding.type)) @type-binding.parameter
+    [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.parameter
 
 (optional_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
     (generic_type) @type-binding.type)) @type-binding.parameter
 
+;; A parameter named undefined can itself be omitted. Its bare annotation does
+;; not establish the type at a use of that identifier.
 (optional_parameter
   pattern: (identifier) @type-binding.name
   type: (type_annotation
@@ -716,7 +834,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 (variable_declarator
   name: (identifier) @type-binding.name
   type: (type_annotation
-    (type_identifier) @type-binding.type)) @type-binding.annotation
+    [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.annotation
 
 (variable_declarator
   name: (identifier) @type-binding.name
@@ -739,7 +857,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 (variable_declarator
   name: (identifier) @type-binding.name
   type: (type_annotation
-    (array_type) @type-binding.type)) @type-binding.annotation
+    [(array_type) (tuple_type)] @type-binding.type)) @type-binding.annotation
 
 (variable_declarator
   name: (identifier) @type-binding.name
@@ -756,6 +874,34 @@ export const TYPESCRIPT_SCOPE_QUERY = `
   name: (identifier) @type-binding.name
   value: (new_expression
     constructor: (identifier) @type-binding.type)) @type-binding.constructor
+
+;; The returned type belongs to the selected overload. A constant cannot be
+;; reassigned between the initializer and its use as an argument.
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @call-result-assignment.lhs
+    !type
+    value: (call_expression) @call-result-assignment.call))
+
+;; The same for a call arm beside a null arm: \`const u = c ? parse(1) : null\`.
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @call-result-assignment.lhs
+    !type
+    value: (ternary_expression
+      consequence: (call_expression) @call-result-assignment.call
+      alternative: (null))))
+
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @call-result-assignment.lhs
+    !type
+    value: (ternary_expression
+      consequence: (null)
+      alternative: (call_expression) @call-result-assignment.call)))
 
 ;; Qualified constructor: \`const u = new models.User()\`. Captures the
 ;; member_expression's text as the type — resolver's QualifiedNameIndex
@@ -781,6 +927,11 @@ export const TYPESCRIPT_SCOPE_QUERY = `
   value: (non_null_expression
     (new_expression
       constructor: (identifier) @type-binding.type))) @type-binding.constructor
+
+;; Other wrapper stacks around \`new\` — \`(new User())\`, \`((new User()))\`,
+;; \`new User() satisfies Shape\`, \`(new User() satisfies Shape)\` — are peeled
+;; in captures.ts (synthesizeWrappedConstructorBindings): a query pattern
+;; can only match a fixed nesting depth.
 
 ;; Double-cast: \`const u = new User() as unknown as any\` — as_expression
 ;; nested inside as_expression, with new_expression at the core.
@@ -837,6 +988,12 @@ export const TYPESCRIPT_SCOPE_QUERY = `
     function: (await_expression
       (member_expression) @type-binding.type))) @type-binding.alias
 
+;; Type bindings — null ternary: \`const u = id ? new User() : null\` /
+;; \`const u = id ? findUser(id) : null\` / \`const u = c ? user : null\`.
+;; A null arm adds no receiver type, so the other arm's binding holds. Limited
+;; to a literal null arm (same rule as Python's \`x if c else None\`); see
+;; null-ternary-query.ts for why \`undefined\` is excluded.
+${nullTernaryQuery('typescript')}
 ;; Type bindings — member-access alias: \`const addr = user.address\`.
 ;; Full \`member_expression\` text feeds compound-receiver Case 3b.
 (variable_declarator
@@ -856,7 +1013,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
   name: (identifier) @type-binding.name
   value: (as_expression
     (_)
-    (type_identifier) @type-binding.type)) @type-binding.assertion
+    [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.assertion
 
 (variable_declarator
   name: (identifier) @type-binding.name
@@ -891,18 +1048,17 @@ export const TYPESCRIPT_SCOPE_QUERY = `
     function: (member_expression) @type-binding.type)) @type-binding.alias
 
 ;; Type bindings — for-of member-access iterable: \`for (const u of this.users)\`.
-;; Bind u to \`users\` (the attribute name); chain-follow resolves users
-;; via the enclosing class's field binding.
+;; Preserve the explicit receiver so class fields are resolved as members,
+;; without treating them as lexical names visible in method bodies.
 (for_in_statement
   left: (identifier) @type-binding.name
-  right: (member_expression
-    property: (property_identifier) @type-binding.type)) @type-binding.alias
+  right: (member_expression) @type-binding.type) @type-binding.alias
 
 ;; Type bindings — class field annotation: \`private city: City\`.
 (public_field_definition
   name: (property_identifier) @type-binding.name
   type: (type_annotation
-    (type_identifier) @type-binding.type)) @type-binding.annotation
+    [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.annotation
 
 (public_field_definition
   name: (property_identifier) @type-binding.name
@@ -937,7 +1093,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 (public_field_definition
   name: (private_property_identifier) @type-binding.name
   type: (type_annotation
-    (type_identifier) @type-binding.type)) @type-binding.annotation
+    [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.annotation
 
 ;; Type bindings — class field constructor-inferred: \`private p = new Outer()\`.
 ;; The annotation patterns above cover a field that DECLARES its type; a field
@@ -988,7 +1144,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 (function_declaration
   name: (identifier) @type-binding.name
   return_type: (type_annotation
-    (type_identifier) @type-binding.type)) @type-binding.return
+    [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.return
 
 (function_declaration
   name: (identifier) @type-binding.name
@@ -1013,7 +1169,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 (function_signature
   name: (identifier) @type-binding.name
   return_type: (type_annotation
-    (type_identifier) @type-binding.type)) @type-binding.return
+    [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.return
 
 (function_signature
   name: (identifier) @type-binding.name
@@ -1036,64 +1192,17 @@ export const TYPESCRIPT_SCOPE_QUERY = `
     (union_type) @type-binding.type)) @type-binding.return
 
 (method_definition
-  name: (property_identifier) @type-binding.name
-  return_type: (type_annotation
-    (type_identifier) @type-binding.type)) @type-binding.return
-
-(method_definition
-  name: (property_identifier) @type-binding.name
-  return_type: (type_annotation
-    (generic_type) @type-binding.type)) @type-binding.return
-
-(method_definition
-  name: (property_identifier) @type-binding.name
-  return_type: (type_annotation
-    (array_type) @type-binding.type)) @type-binding.return
-
-(method_definition
-  name: (property_identifier) @type-binding.name
-  return_type: (type_annotation
-    (readonly_type) @type-binding.type)) @type-binding.return
-
-(method_definition
-  name: (property_identifier) @type-binding.name
-  return_type: (type_annotation
-    (union_type) @type-binding.type)) @type-binding.return
+  name: [${methodNamePatterns} (private_property_identifier)] @type-binding.name
+  return_type: (type_annotation [${returnTypePatterns}] @type-binding.type)) @type-binding.return
 
 (method_signature
-  name: (property_identifier) @type-binding.name
-  return_type: (type_annotation
-    (type_identifier) @type-binding.type)) @type-binding.return
-
-(method_signature
-  name: (property_identifier) @type-binding.name
-  return_type: (type_annotation
-    (generic_type) @type-binding.type)) @type-binding.return
-
-(method_signature
-  name: (property_identifier) @type-binding.name
-  return_type: (type_annotation
-    (array_type) @type-binding.type)) @type-binding.return
-
-(method_signature
-  name: (property_identifier) @type-binding.name
-  return_type: (type_annotation
-    (readonly_type) @type-binding.type)) @type-binding.return
-
-(method_signature
-  name: (property_identifier) @type-binding.name
-  return_type: (type_annotation
-    (union_type) @type-binding.type)) @type-binding.return
+  name: [${methodNamePatterns}] @type-binding.name
+  return_type: (type_annotation [${returnTypePatterns}] @type-binding.type)) @type-binding.return
 
 (abstract_method_signature
-  name: (property_identifier) @type-binding.name
+  name: [${methodNamePatterns}] @type-binding.name
   return_type: (type_annotation
-    (type_identifier) @type-binding.type)) @type-binding.return
-
-(abstract_method_signature
-  name: (property_identifier) @type-binding.name
-  return_type: (type_annotation
-    (generic_type) @type-binding.type)) @type-binding.return
+    [(type_identifier) (nested_type_identifier) (generic_type)] @type-binding.type)) @type-binding.return
 
 ;; Type bindings — assignment rebind: \`u = new User()\` (no \`const\`).
 (assignment_expression
@@ -1159,19 +1268,7 @@ export const TYPESCRIPT_SCOPE_QUERY = `
             object: (this) @type-binding.this-field
             property: (property_identifier) @type-binding.name)
           right: (new_expression
-            constructor: (identifier) @type-binding.type)) @type-binding.constructor))))
-
-;; Qualified form: \`this.p = new models.Outer()\`.
-(class_body
-  (method_definition
-    body: (statement_block
-      (expression_statement
-        (assignment_expression
-          left: (member_expression
-            object: (this) @type-binding.this-field
-            property: (property_identifier) @type-binding.name)
-          right: (new_expression
-            constructor: (member_expression) @type-binding.type)) @type-binding.constructor))))
+            constructor: [(identifier) (member_expression)] @type-binding.type)) @type-binding.constructor))))
 
 (assignment_expression
   left: (identifier) @type-binding.name
@@ -1195,22 +1292,11 @@ export const TYPESCRIPT_SCOPE_QUERY = `
   function: (await_expression
     (identifier) @reference.name)) @reference.call.free
 
-;; References — member calls: \`obj.method()\` (includes optional chain).
-;; The (_) wildcard matches any named receiver including \`this\` /
-;; \`super\` (both are named nodes in tree-sitter-typescript, unlike C#'s
-;; anonymous tokens).
-(call_expression
-  function: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.call.member
-
-;; Awaited member call with generics: \`await svc.m<T>(...)\` — re-associated
-;; as \`call_expression(function: await_expression(member_expression))\`.
-(call_expression
-  function: (await_expression
-    (member_expression
-      object: (_) @reference.receiver
-      property: (property_identifier) @reference.name))) @reference.call.member
+;; NOTE: Curried applications f(x)(y) are deliberately NOT anchored here. The
+;; inner f(x) call is captured by the plain free-call pattern above; anchoring
+;; the outer application would record f as called with (y) — wrong arity and
+;; argument types for overload resolution (see free-call-fallback's
+;; site.arity / site.argumentTypes filtering).
 
 ;; References — constructor calls: \`new User()\` / \`new ns.User()\`.
 (new_expression
@@ -1218,29 +1304,23 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 
 (new_expression
   constructor: (member_expression
-    property: (property_identifier) @reference.name) @reference.call.constructor.qualified) @reference.call.constructor
+    property: (property_identifier) @reference.name) @reference.call.constructor.qualified @reference.qualified-name) @reference.call.constructor
 
-;; References — write access: \`obj.field = value\`.
-(assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.write.member
-
-(augmented_assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.write.member
-
-;; References — read access: \`obj.field\` used in a read context.
-;; Fires on EVERY member_expression; \`emitTsScopeCaptures\` filters out
-;; contexts that shouldn't emit a read ACCESSES edge (LHS of assignment,
-;; the \`function:\` of a call_expression, property_identifier inside a
-;; computed member name, etc.). Keeping the filter on the emit side lets
-;; tree-sitter's pattern stay simple and we don't replicate AST-context
-;; predicates in the query itself.
+;; A dot access or constant subscript supplies the receiver and name for a member
+;; reference. The emitter uses the enclosing operation, across grouping parentheses,
+;; to distinguish reads, method calls and writes. Constructors and JSX have their own rules.
 (member_expression
   object: (_) @reference.receiver
   property: (property_identifier) @reference.name) @reference.read.member
+
+(member_expression
+  object: (_) @reference.receiver
+  property: (private_property_identifier) @reference.name) @reference.read.member
+
+;; A literal subscript names the same property as its declaration.
+(subscript_expression
+  object: (_) @reference.receiver
+  index: ${literalPropertyKeyQuery} @reference.name @reference.literal-key) @reference.read.member
 
 ;; References — value position (#2437): a function identifier assigned as an
 ;; object-literal property value (\`{ emitScopeCaptures: emitCppScopeCaptures }\`)
@@ -1261,6 +1341,12 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 
 (object
   (shorthand_property_identifier) @reference.name @reference.property-key @reference.value-ref)
+
+;; Same registration through property assignment (#70): \`api.getUser = getUser\`.
+;; The write.member rule still records the write; this adds the key so
+;; \`api.getUser()\` in another file dispatches to \`getUser\`. The owner is
+;; captured so dispatch reaches only calls whose receiver binds that object.
+${propertyAssignmentQuery}
 
 ;; Bare-identifier reads (A2), VALUE POSITIONS ONLY — a blanket \`(identifier)\`
 ;; rule would mint a site for every token in the file.
@@ -1306,20 +1392,13 @@ export const TYPESCRIPT_SCOPE_QUERY = `
 ;; and heritage \`implements\` — never a bare \`(type_identifier)\`. A blanket rule
 ;; would also match the identifier in \`type X = …\` and \`interface X\`, making
 ;; every declaration a consumer of itself.
-(type_annotation
-  (type_identifier) @reference.name @reference.type_reference)
-
-(type_annotation
-  (generic_type
-    name: (type_identifier) @reference.name @reference.type_reference))
-
-(type_arguments
-  (type_identifier) @reference.name @reference.type_reference)
-
-;; \`x as SomeType\` / \`satisfies SomeType\` — an assertion is a claim ABOUT a
-;; declared type, so the code making it depends on that declaration.
-(as_expression
-  (type_identifier) @reference.name @reference.type_reference)
+${typeReferencePatterns}
+(function_type return_type: ${namedTypeReference})
+(constructor_type type: ${namedTypeReference})
+(function_type return_type: (generic_type name: ${namedTypeReference}))
+(constructor_type type: (generic_type name: ${namedTypeReference}))
+(type_alias_declaration value: ${namedTypeReference})
+(type_alias_declaration value: (generic_type name: ${namedTypeReference}))
 `;
 
 /**
@@ -1428,17 +1507,17 @@ export function getTsScopeQuery(filePath?: string): Parser.Query {
 
 /**
  * Validate that a cached `Tree` was produced by the grammar matching
- * `filePath` (TSX vs TypeScript). The runtime tree-sitter `Tree` exposes
- * `getLanguage()` (returning the grammar object the parser was bound
- * to); the .d.ts is incomplete, so we reach via a cast. Identity
+ * `filePath` (TSX vs TypeScript). Native tree-sitter exposes `language`;
+ * other Tree implementations expose `getLanguage()`. The .d.ts is
+ * incomplete, so we reach via a cast. Identity
  * comparison against `TSX_GRAMMAR` / `TS_GRAMMAR` is exact: the same
- * module instance produces both. If `getLanguage` is unavailable for
+ * module instance produces both. If neither grammar accessor is available for
  * any reason, return true to keep behavior backwards-compatible (the
  * original code never validated grammar at all).
  */
 export function tsCachedTreeMatchesGrammar(tree: unknown, filePath: string): boolean {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const lang = (tree as any)?.getLanguage?.();
+  const lang = (tree as any)?.getLanguage?.() ?? (tree as any)?.language;
   if (lang === undefined || lang === null) return true;
   return isTsxFile(filePath) ? lang === TSX_GRAMMAR : lang === TS_GRAMMAR;
 }

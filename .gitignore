@@ -31,8 +31,13 @@ npm-debug.log*
 
 # Testing
 coverage/
+.vitest/
 .tmp-test/
 gitnexus/.tmp-test/
+# Mutation testing (gitnexus/tools/mutation). Prepared copies and run directories live
+# outside the checkout; these catch a Stryker run started inside it.
+.stryker-tmp/
+gitnexus/reports/mutation/
 
 # Misc
 *.local
@@ -65,6 +70,7 @@ repomix-output*
 # Playwright artifacts
 gitnexus-web/playwright-report/
 gitnexus-web/test-results/
+gitnexus-web/e2e/screenshots/
 
 # Python test artifacts
 eval/.coverage
@@ -85,6 +91,7 @@ gitnexus/test/fixtures/lang-resolution/**/bin
 GitNexus.sln
 # Git worktrees
 .worktrees/
+.devcontainer/generated/
 
 # Vendored tree-sitter grammar build artifacts (created at install time,
 # never committed). See docs/plans/2026-04-15-002-fix-tree-sitter-proto-vendor-deps-plan.md
@@ -112,6 +119,7 @@ gitnexus/vendor/**/node_modules/
 !.claude/skills/gitnexus-plan/
 !.claude/skills/gitnexus-work/
 !.claude/skills/gitnexus-lfg/
+!.claude/skills/pr-tri-review/
 
 .history/
 
@@ -129,6 +137,16 @@ local_docs/
 !.agents/plugins/marketplace.json
 .context/
 gitnexus/web/
+
+# Local copies of CI execution receipts.
+gitnexus/benchmarks.json
+gitnexus/java-benchmarks.json
+gitnexus/preflight.json
+gitnexus/test-results.json
+gitnexus/windows-latest-*.json
+gitnexus/macos-latest-*.json
+gitnexus/macos-26-*.json
+gitnexus-web/web-test-results.json
 
 # Machine-local skill-evolution evidence (consumed by eval/workflow_bench/evolve.py)
 eval/workflow_bench/learnings.jsonl

@@ -52,11 +52,11 @@ updates:
       - ci
 
   # Gitnexus npm deps — tree-sitter grammars checked daily so we catch
-  # new releases that unblock the tree-sitter 0.25 upgrade ASAP. Grammars
+  # releases that let us drop a pack-time peer patch ASAP. Grammars
   # are grouped so lockstep bumps produce a single PR. The tree-sitter
-  # RUNTIME is pinned — upgrade deliberately via the drift check workflow.
-  # See .github/scripts/check-tree-sitter-upgrade-readiness.py for
-  # the upgrade readiness tracker.
+  # RUNTIME is pinned — upgrade deliberately. See
+  # .github/scripts/check-tree-sitter-upgrade-readiness.py for the
+  # compatibility-workarounds tracker.
   - package-ecosystem: npm
     directory: /gitnexus
     schedule:
@@ -76,10 +76,15 @@ updates:
       tree-sitter-grammars:
         patterns:
           - tree-sitter-*
+          - '@eagleoutice/tree-sitter-*'
         exclude-patterns:
           - tree-sitter
           - tree-sitter-cli
     ignore:
+      # The required watcher supports Node 22.18. Newer Node versions use chokidar-v6.
+      - dependency-name: chokidar
+        update-types:
+          - version-update:semver-major
       # Pin the tree-sitter runtime at 0.21.x until the drift check
       # reports all grammars are peer-dep compatible with 0.25.
       - dependency-name: tree-sitter
@@ -93,6 +98,9 @@ updates:
       # The extension version is a separate upstream constant, not derivable
       # from the core version (see vendor/lbug-fts/manifest.json).
       - dependency-name: '@ladybugdb/core'
+      - dependency-name: typescript
+        update-types:
+          - version-update:semver-major
 
   # gitnexus-web (thin frontend client).
   - package-ecosystem: npm
@@ -111,6 +119,10 @@ updates:
     labels:
       - dependencies
       - frontend
+    ignore:
+      - dependency-name: typescript
+        update-types:
+          - version-update:semver-major
 
   # Shared types package.
   - package-ecosystem: npm
@@ -128,3 +140,9 @@ updates:
       include: scope
     labels:
       - dependencies
+    ignore:
+      # Keep shared on the same TypeScript major as CLI/web. A shared-only
+      # major bump reintroduces a compiler split this repo unified.
+      - dependency-name: typescript
+        update-types:
+          - version-update:semver-major

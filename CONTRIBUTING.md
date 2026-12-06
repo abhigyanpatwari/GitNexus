@@ -25,14 +25,42 @@ message when no suitable bash is found; point `GITNEXUS_TEST_BASH` at a
 specific executable to override discovery.
 
 1. Clone the repository.
-2. **Shared package:** `cd gitnexus-shared && npm install && npm run build`
-3. **CLI / MCP package:** `cd ../gitnexus && npm install && npm run build`
-4. **Web UI (if needed):** `cd ../gitnexus-web && npm install`
-5. Run tests as described in [TESTING.md](TESTING.md).
+2. **CLI / MCP package:** `cd gitnexus && npm install && npm run build`
+   `prepare` / `scripts/build.js` compiles `gitnexus-shared` with
+   `node …/typescript/lib/tsc.js` from this package. Do not `npm install` or
+   `npm ci` inside `gitnexus-shared/` — that is a second TypeScript 7
+   optional-platform install and is not what `setup-gitnexus` does.
+3. **Web UI (if needed):** `cd gitnexus-web && npm install`
+   If you skipped step 2, compile shared with the web compiler first:
+   `cd gitnexus-shared && node ../gitnexus-web/node_modules/typescript/lib/tsc.js`
+4. Run tests as described in [TESTING.md](TESTING.md).
 
-The CLI build imports `gitnexus-shared`, so a fresh clone must install and build
-the shared package before running `npm install` in `gitnexus/`. This is the same
-order used by the repository's `setup-gitnexus` CI action.
+The CLI build imports `gitnexus-shared`, so `gitnexus-shared/dist` must exist
+before `gitnexus` typecheck. That emit uses a parent package's TypeScript 7
+`lib/tsc.js`, matching `setup-gitnexus`, `setup-gitnexus-web`, and Vercel.
+
+### Shared hook runtime
+
+Claude/Codex hooks and the Claude plugin call the package-owned
+`gitnexus-hook` entrypoint (`gitnexus/hooks/claude/gitnexus-hook.cjs`). Hook
+behavior lives in `claude-hook-runtime.cjs` and its sibling helpers. Edit that
+source once; there are no Claude plugin runtime copies or synchronization step.
+
+`gitnexus setup` installs a small launcher that loads the package's entrypoint.
+The Claude plugin loads the same entrypoint from an available installation.
+When none is available, the launcher obtains the pinned npm package and loads
+its hook script, including on versions published before the `gitnexus-hook`
+binary existed. Setup records the package version for cache-cleanup recovery;
+the plugin reads its version from its manifest.
+
+Recovery records the validated package location for later calls and applies a
+retry cooldown after installation failures. The install lock covers recovery;
+the package runtime controls concurrent hook execution. Event and repository
+filtering stay in that runtime.
+
+The bootstrap has one source in `gitnexus-claude-plugin/hooks/gitnexus-hook.js`.
+The normal CLI build packages it for setup automatically. It contains only
+package discovery and startup; keep hook behavior in the package runtime.
 
 ### Containerized development (optional)
 
@@ -79,7 +107,7 @@ Commits within a PR may use any style — only the **merged PR title** shows up 
 ## Before you open a PR
 
 - [ ] Tests pass for the packages you touched (`gitnexus` and/or `gitnexus-web`).
-- [ ] Typecheck passes: `npx tsc --noEmit` in `gitnexus/` and `npx tsc -b --noEmit` in `gitnexus-web/`.
+- [ ] Typecheck passes: `npx tsc --noEmit` in `gitnexus/` and `npx tsc -b --noEmit` in `gitnexus-web/`. Those commands use TypeScript 7. The web app tsconfig lists `lib` `DOM`/`DOM.Iterable` and `jsx: react-jsx` so React/JSX typecheck on 7; Vite/`vitest` keep `@vitejs/plugin-react` with the automatic JSX runtime. Build `gitnexus-shared/dist` first with a parent `lib/tsc.js` (a `gitnexus` install/`npm run build` does this). Repo ESLint stays syntax-only on a TypeScript 5.x peer until typescript-eslint supports 7.
 - [ ] No secrets, tokens, or machine-specific paths committed.
 - [ ] Documentation updated if behavior or public CLI/MCP contract changes.
 - [ ] Every new `GITNEXUS_*` environment variable has a row in the **Environment variables** table in [README.md](README.md) — variable, default, effect, and when to tune it.
@@ -88,6 +116,128 @@ Commits within a PR may use any style — only the **merged PR title** shows up 
 ## Code review
 
 Maintainers may request changes for correctness, tests, performance, or consistency with existing patterns. Keeping diffs focused makes review faster.
+
+### Parser changes and cache compatibility
+
+Parser compatibility is derived automatically from the parser artifacts and
+effective options. There is no semantic counter to allocate, reconcile with
+the base branch, or regenerate as a checked-in digest. Parallel parser changes
+under the same package version produce different identities from their bytes.
+
+The ownership boundary is declared in
+`gitnexus/src/core/parse-cache-identity.ts`: ingestion, Tree-sitter, `lib`, graph
+helpers, audited support/storage files, the selected worker, shared runtime,
+and parser/native/loader dependencies. CFG extraction and the classified COBOL
+flow helpers have a separate PDG identity. See
+[Architecture](ARCHITECTURE.md#automatic-parse-cache-identity) for the boundary
+and publication safeguards. Raw bytes are covered, so formatting or comments
+inside these roots can conservatively invalidate caches. Repository docs, UI,
+unrelated CLI files, and unrelated dependencies are outside this boundary.
+
+For a parser change:
+
+1. Check that every new import, loader, runtime asset, and effective option is
+   covered. A new boundary needs an explicit ownership/classification decision
+   and coverage-audit update; a new provider inside an owned root is included
+   automatically.
+2. Run `npm run build` from `gitnexus/` before validating changed parser facts.
+   A source edit invalidates source-mode cache identity immediately, but does
+   not compile the selected worker: an old `dist` worker can still emit old
+   facts until rebuilt.
+3. Verify a real cold parse followed by warm reuse of both worker results and
+   durable `ParsedFile` shards, asserting graph facts as well as cache metrics.
+   For extraction-only PDG changes, verify ordinary chunks remain reusable.
+   Run the focused identity and coverage guards from `gitnexus/`:
+   `npm test -- test/unit/parse-cache-identity.test.ts test/unit/parse-cache-input-coverage.test.ts`.
+4. Review benchmark golden/fingerprint changes explicitly. Explain changed
+   output or pack membership and why the new baseline is intended, then run
+   the exact benchmark check. Automatic invalidation does not establish that
+   a semantic or performance change is correct.
+
+Graph DDL still has its own automatic `SCHEMA_FINGERPRINT`, and analyzer
+freshness still has its runner-identity receipt. Intentional wire-format
+versions, including the V8 envelope and receiver-chain codec, retain their
+own compatibility rules. Preserve those checks when changing a format.
+
+## SonarQube Cloud and test coverage
+
+SonarQube Cloud Automatic Analysis starts on pushes to `main` and on pull requests, including forks and documentation changes. Sonar's GitHub App publishes **SonarCloud Code Analysis**. CI Gate verifies the project, PR number, and head commit. On PRs targeting the GitNexus default branch, it also verifies that GitHub requires the check from Sonar's app. These lookups use read-only GitHub access. PR jobs need no Sonar credential. SpotBugs checks the Java conformance tools separately because their source layout falls outside Sonar's automatic Java build.
+
+GitHub Actions enforces the selected packages' Vitest thresholds and an 80% changed-code coverage threshold across the instrumented CLI and web sources. PRs publish the available package-relative reports in the **lcov** artifact, including when a threshold fails. Releases publish their reports in **coverage-reports**.
+
+**Keep the migration PR in draft until all three checks below pass.**
+
+1. Verify that the Actions coverage job passes a change at 80%, fails one below 80%, and retains the LCOV artifact on failure. Use at least 20 changed production lines for each case. A Sonar administrator can then assign GitNexus a project-specific copy of its quality gate with the coverage condition removed. Preserve its static-analysis conditions and the organization's default gate. [Quality gate settings](https://docs.sonarsource.com/sonarqube-cloud/standards/managing-quality-gates/managing-custom-quality-gates)
+2. In SonarQube Cloud, apply the analysis scope below and enable **Automatic Analysis**. On a fork PR that changes only documentation, push a commit, then confirm **SonarCloud Code Analysis** succeeds on that exact SHA and links to that PR in the GitNexus Sonar project. Check the migration PR's current head as well. The old CI scanner can fail during this switch because Sonar accepts one analysis method per project. [GitNexus analysis settings](https://sonarcloud.io/project/analysis_method?id=abhigyanpatwari_GitNexus) · [Automatic Analysis documentation](https://docs.sonarsource.com/sonarqube-cloud/analyzing-source-code/automatic-analysis)
+3. After the app has posted its first successful check, a GitHub repository administrator must add **SonarCloud Code Analysis** to the existing `main` ruleset with **SonarQube Cloud** as its expected source (GitHub App ID `12526`). Keep the other required checks. This lets GitHub enforce Sonar's result even on a PR that edits CI Gate. Confirm the following read-only command prints `true` and succeeds. [Main branch ruleset](https://github.com/abhigyanpatwari/GitNexus/rules/16106945)
+
+```bash
+gh api repos/abhigyanpatwari/GitNexus/rules/branches/main --paginate --slurp |
+  jq -e 'any(.[][] | select(.type == "required_status_checks") | .parameters.required_status_checks[];
+             .context == "SonarCloud Code Analysis" and .integration_id == 12526)'
+```
+
+To finish retiring GitHub Actions access to Sonar, revoke the old GitNexus analysis tokens in SonarQube Cloud and remove their GitHub copies. Ask the Sonar organization administrator to disable **Secretless analysis for GitHub Actions**. If other projects use this organization-wide exchange, coordinate their migration first. Until the administrator closes the exchange, removing the scanner from this repository does not revoke its eligibility to request an analysis token. [SonarSource authentication prerequisites](https://github.com/SonarSource/sonarqube-auth-action#1-prerequisites)
+
+<details>
+<summary>Project settings for source files, tests and duplication</summary>
+
+Automatic Analysis reads `.sonarcloud.properties` from the default branch. Both roots are `.` because GitNexus has dedicated test directories and also keeps tests beside production code. The file sets UTF-8 encoding. Set the patterns below in **Administration → General Settings → Analysis Scope** before merging the file into the default branch. Enter each pattern separately. Sonar automatically subtracts files matching **Test File Inclusions** from the source scope. [SonarQube Cloud analysis scope](https://docs.sonarsource.com/sonarqube-cloud/managing-your-projects/project-analysis/setting-analysis-scope/excluding-files-based-on-patterns)
+
+**Test File Inclusions**
+
+```text
+**/test/**
+**/tests/**
+gitnexus-web/e2e/**
+**/*.test.*
+**/*.spec.*
+**/test_*.py
+```
+
+**Test File Exclusions**
+
+```text
+**/fixtures/**
+**/__snapshots__/**
+.history/**
+```
+
+**Source File Exclusions**
+
+```text
+**/fixtures/**
+**/__snapshots__/**
+gitnexus/vendor/tree-sitter-*/src/**
+gitnexus/vendor/tree-sitter-*/grammar.js
+gitnexus/vendor/tree-sitter-*/bindings/node/binding.cc
+gitnexus/vendor/**/prebuilds/**
+gitnexus/vendor/**/*.wasm
+gitnexus/prebuilds/**
+gitnexus/vendor/leiden/**
+gitnexus-web/src/vendor/leiden/*.js
+gitnexus/bench/**/results/**
+Documentation/docs-asset/*.png
+.history/**
+```
+
+**Duplication Exclusions**
+
+```text
+**/test/**
+**/tests/**
+gitnexus-web/e2e/**
+**/*.test.*
+**/*.spec.*
+**/test_*.py
+gitnexus-cursor-integration/hooks/hook-lock.cjs
+gitnexus-cursor-integration/hooks/registry-query.cjs
+gitnexus-factory-plugin/hooks/hook-lock.js
+gitnexus-factory-plugin/hooks/registry-query.cjs
+gitnexus-factory-plugin/hooks/hook-db-lock-probe.cjs
+```
+
+</details>
 
 ## GitHub Actions — Concurrency Convention
 
@@ -98,23 +248,23 @@ Every workflow under `.github/workflows/` MUST declare a top-level `concurrency:
   - Per-PR scope (for `issue_comment`, `pull_request_review*`, `pull_request` meta events): `${{ github.workflow }}-${{ github.event.pull_request.number || github.event.issue.number }}`
   - `workflow_run` scope (e.g. `ci-report.yml`): `${{ github.workflow }}-${{ github.event.workflow_run.pull_requests[0].number || format('{0}/{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}` — the fork fallback must be stable across reruns (never `workflow_run.id`, which is per-run-unique and defeats serialization).
   - Global single-slot (manual dispatch utilities): `${{ github.workflow }}`
-  - **Reusable workflows invoked via `workflow_call`:** do NOT use `${{ github.workflow }}` in the group key — in called-workflow context its evaluation is ambiguous and can resolve to the caller's name, which would deadlock against the caller's own group. Use a hardcoded literal prefix and a `github.event_name`-aware expression that falls through to `github.run_id` for reusable invocations (see `ci.yml` for the canonical form). Approved literal prefixes: `CI-` (`ci.yml`) and `docker-build-push-` (`docker.yml`). The `check-workflow-concurrency.py` validation script must be updated whenever a new approved literal prefix is added.
+  - **Reusable workflows invoked via `workflow_call`:** do NOT use `${{ github.workflow }}` in the group key — in called-workflow context its evaluation is ambiguous and can resolve to the caller's name, which would deadlock against the caller's own group. Use a hardcoded literal prefix and a `github.event_name`-aware expression that falls through to `github.run_id` for reusable invocations (see `ci.yml` for the canonical form). The approved prefixes are `CI-` (`ci.yml`), `docker-build-push-` (`docker.yml`), and `java-static-analysis-` (`java-static-analysis.yml`). The `check-workflow-concurrency.py` validation script must be updated whenever a new approved literal prefix is added.
+  - **Shared EC2 resource:** `gitnexus-skill-evolution.yml` and `release-evaluation.yml` use the exact group `gitnexus-evolution-runner` with `cancel-in-progress: false`. They must serialize startup, paid work and hosted shutdown across both workflows. This exception is limited to those two files.
   - **Merge queue (`merge_group`)**: when this event is added, use `${{ github.workflow }}-${{ github.event.merge_group.head_ref }}` with `cancel-in-progress: false` (every queue entry is a distinct ref; never cancel).
 - **`cancel-in-progress` policy:**
 
   | Event                                    | `cancel-in-progress` | Why                              |
   | ---------------------------------------- | -------------------- | -------------------------------- |
   | `pull_request` CI run                    | `true`               | New push supersedes old run      |
-  | `push` to `main`                         | `false`              | Every main commit gets validated |
+  | Main-branch checks triggered by `push`   | `false`              | Preserve in-progress checks      |
   | Tag push (`v*` publish)                  | `false`              | Never cancel mid-publish         |
-  | `push` to `main` for release-candidate   | `false`              | Never cancel mid-RC publish      |
-  | `workflow_dispatch` (release/publish)    | `false`              | Manual runs are intentional      |
+  | `workflow_dispatch` (RC on `main`)       | `false`              | Never cancel mid-RC publish      |
   | `workflow_run` (sticky-comment reports)  | `false`              | Serialize, don't race            |
   | Per-PR bot workflows (`@claude`, review) | `false`              | Serialize comments per PR        |
   | PR-meta re-checks (pr-description-check) | `true`               | Cheap, latest wins               |
   | Single-slot utilities (triage sweep)     | `true`               | Latest dispatch supersedes       |
 
-- For workflows that serve multiple events at once (e.g. `ci.yml` handles `pull_request`, `push`, and `workflow_call`), make `cancel-in-progress` event-aware:
+- For workflows that serve multiple events at once (e.g. `ci.yml` handles `pull_request` and `workflow_call`), make `cancel-in-progress` event-aware:
 
   ```yaml
   concurrency:
@@ -159,12 +309,40 @@ Re-invoking `/autofix` after a successful apply is a safe no-op — the workflow
 
 **Sensitive paths.** The apply workflow refuses any patch that touches `.github/` (workflow files, CODEOWNERS, dependabot config). A malicious PR could ship a custom prettier or ESLint config that reformats workflow YAML; if accepted, those edits would be pushed under `contents: write` without human review. Apply formatter changes to files under `.github/` manually in a normal commit so they get the same review every other workflow change gets.
 
+### Native tree-sitter npm packages
+
+The CLI pins and bundles the native `tree-sitter` runtime and its npm grammars.
+Several compatible grammars still declare older runtime peer ranges. Root npm
+`overrides` do not propagate to consumers, and older npm versions validate bundled
+peers against their original ranges even when an override is configured. The
+lockfile therefore pins the same nine audited peers to exactly `0.25.1`.
+`gitnexus/scripts/prepare-tree-sitter-bundle.cjs` runs during `postinstall`
+and `prepack` to keep installed dependency manifests consistent with that lockfile
+and the published bundle. It leaves grammar sources unchanged and replaces the
+incorrect `linux-arm64` prebuilds in five exact npm releases with audited AArch64
+binaries. It validates package versions, peer ranges, dependency layouts, and
+replacement checksums and architecture before writing manifests or binaries.
+The upstream ranges remain in the script only as validation inputs; installed and
+published audited manifests require exactly `0.25.1`. See
+[`gitnexus/prebuilds/bundled/README.md`](gitnexus/prebuilds/bundled/README.md) for
+the affected releases, provenance, and regeneration instructions.
+
+When upgrading these packages, update the exact pins, lockfile, and audited peer
+list together. If regenerating the lockfile restores upstream's older peer ranges,
+restore the same audited `0.25.1` peer pins before committing it. Verify ordinary
+`npm ci` and a subsequent `npm install` complete without peer-resolution warnings.
+Run the parser, extraction, CFG, and worker tests, then use a real
+`npm pack` (including `prepack`) to test a fresh consumer's `npm install`,
+`npm ci`, `npm ls`, and a subsequent dependency install. Check native parser
+loading on the supported Node.js versions and release platforms. A successful
+install in this checkout alone does not verify the published bundle.
+
 ### Vendored tree-sitter grammars
 
 `.github/vendored-grammars.json` is the **single source of truth** for the vendored tree-sitter grammar **set** and each grammar's policy `hold` (the ones shipped from `gitnexus/vendor/<name>` rather than installed from npm). It lists each grammar's name, upstream coords (`npm` or `github`), and any `hold`. The monitor resolves upstreams from it; the readiness report keeps its own upstream-drift coords and reads vendored ABIs from `gitnexus/vendor/`. Two workflows read it:
 
 - `grammar-update-monitor.yml` (`.github/scripts/update-vendored-grammars.mjs`) — weekly; opens auto-PRs re-vendoring ABI-compatible upstream updates.
-- `tree-sitter-upgrade-readiness.yml` (`.github/scripts/check-tree-sitter-upgrade-readiness.py`) — daily; renders the tree-sitter-0.25 readiness report (issue #858), reading each vendored grammar's ABI from `gitnexus/vendor/<name>/src/parser.c`.
+- `tree-sitter-upgrade-readiness.yml` (`.github/scripts/check-tree-sitter-upgrade-readiness.py`) — daily; renders the tree-sitter compatibility-workarounds report (pack-time peer patches, intentional pins, vendored holds; issue #858), reading each vendored grammar's ABI from `gitnexus/vendor/<name>/src/parser.c`.
 
 Sharing the manifest keeps the two aligned: a consistency-guard test asserts the manifest set equals the `gitnexus/vendor/tree-sitter-*` directories. **When you vendor a new grammar (or remove one), update `.github/vendored-grammars.json` in the same change** — otherwise that guard fails CI and the readiness report regresses to `?` placeholders.
 
@@ -181,26 +359,34 @@ routes between two modes based on the triggering event:
   suffix; RC tags are excluded at trigger via a negative glob). Publishes to
   the `latest` dist-tag with a changelog-backed GitHub release. Maintainers
   are expected to tag from `main` as a convention; the workflow itself does
-  not enforce branch reachability. No Docker build (RC-only). Before cutting a
-  stable release, keep `gitnexus/package.json`,
+  not enforce branch reachability. After npm and the GitHub release succeed,
+  Publish builds the stable Docker images from the same tagged commit. Before
+  cutting a stable release, keep `gitnexus/package.json`,
   `gitnexus-claude-plugin/.claude-plugin/plugin.json`,
   `.claude-plugin/marketplace.json`,
   `gitnexus-claude-plugin/.codex-plugin/plugin.json`,
   `.agents/plugins/marketplace.json`, and the matching `CHANGELOG.md` entry in
   lockstep — the always-on `gitnexus` unit suite now fails if those manifest
-  versions drift.
-- **Release-candidate mode** — runs on every push to `main` (typically a
-  merged PR) plus manual `workflow_dispatch`. Docs-only changes are skipped
-  via `paths-ignore`. Publishes to the `rc` dist-tag with version
-  `X.Y.Z-rc.N` and a GitHub prerelease, where:
-  - `X.Y.Z` is selected automatically. On push (and on dispatch with
-    `bump: auto`, the default) the workflow **continues the active rc cycle**:
-    if the registry already has `X.Y.Z-rc.*` versions with `X.Y.Z` > current
-    `latest`, it reuses the highest such base; otherwise it patch-bumps
-    from `latest`. Dispatching with `bump: patch|minor|major` **resets**
-    the cycle from `latest`.
+  versions drift. Stable publication also requires paired agent evidence for
+  the exact tagged commit: run **Release evaluation** from `main` with
+  `candidate_ref` set to the full commit SHA, confirm the run started and
+  passed, and push the tag within seven days. Without that evidence, npm and
+  Docker publication fail. See `eval/workflow_bench/README.md` § Release
+  evaluation.
+- **Release-candidate mode** — request an RC from the current `main` commit
+  with `gh workflow run publish.yml --ref main`, or choose **Actions → Publish →
+  Run workflow** and select `main`. Publish runs the release CI matrix before
+  publishing `X.Y.Z-rc.N` to npm's `rc` dist-tag and creating a GitHub prerelease.
+  - The default `bump: auto` continues the active RC cycle. It selects the
+    highest `X.Y.Z` above `latest` with `X.Y.Z-rc.*` versions in the registry.
+    If there is no active cycle, it patch-bumps from `latest`. An explicit
+    `bump: patch|minor|major` resets the cycle from `latest`.
   - `N` is auto-incremented against existing `X.Y.Z-rc.*` entries on the
-    registry. First rc for a given base is `rc.1`.
+    registry and `vX.Y.Z-rc.*` Git tags, so delayed npm visibility cannot
+    reuse an allocated version. First rc for a given base is `rc.1`.
+  - The RC is gated by CI, including the fixed-answer tool-accuracy check
+    (`gitnexus/bench/tool-accuracy/`); its report is attached to every
+    release. RCs do not wait for a paid agent evaluation.
   - After the npm publish succeeds, the workflow calls `docker.yml` as a
     reusable workflow to build and push the corresponding RC Docker images
     (e.g. `ghcr.io/abhigyanpatwari/gitnexus:1.7.0-rc.1`, mirrored to
@@ -222,7 +408,6 @@ routes between two modes based on the triggering event:
 
   ```bash
   gh workflow run publish.yml --ref main -f force=true
-  # or push a new commit to main, which will cut a fresh RC
   ```
 
   If auto-cleanup didn't run (e.g. the cleanup step itself failed, or the
@@ -234,15 +419,11 @@ routes between two modes based on the triggering event:
   # then redispatch with force: true
   ```
 
-  **Release-PR-skip subject pattern.** The rc-guard job recognizes a
-  squash-merged release commit by matching the commit subject against
-  `^chore: release vX.Y.Z` (optionally followed by ` (#NNNN)` for the
-  squash-merge PR-number suffix). Match is case-insensitive — `Chore: Release v1.2.3`
-  works too. PRs that should suppress the RC build must either use this
-  subject shape, or carry the `release` label so the label-based fallback
-  fires. Other release-style subjects (`chore(release): v1.2.3`,
-  `release: v1.2.3`) will NOT trigger the skip — please name the release
-  PR exactly `chore: release vX.Y.Z` to keep the dedup deterministic.
+  **Release PRs.** By default, the RC guard skips a manual request when the
+  selected `main` commit has a subject such as `chore: release v1.2.3`
+  (case-insensitive, with an optional squash-merge ` (#NNNN)` suffix), or
+  its squash-merged PR carries the `release` label. The guard allows an
+  explicit `force: true` or `bump: patch|minor|major` request to proceed.
 
   **Docker-only partial failure:** if `publish` succeeds (npm tarball + tags
   are live) but the `docker` job subsequently fails (e.g. GHCR flakiness),
@@ -254,9 +435,9 @@ routes between two modes based on the triggering event:
   gh run rerun <run-id> --failed
   ```
 
-  Find the run ID via `gh run list --workflow=publish.yml --branch main`.
-  `docker.yml` intentionally has no `workflow_dispatch` trigger (images are
-  tag-driven by design), so the gh-run-rerun path is the supported recovery.
+  Find the RC run ID via `gh run list --workflow=publish.yml --event workflow_dispatch --branch main`.
+  For a stable release, rerun the failed Docker job from the tag's Publish run.
+  A direct manual Docker dispatch performs a dry run.
 
   **GitHub Release transient failure** (npm publish succeeded, Release step
   failed): the npm artifact is live but no GitHub Release page exists.

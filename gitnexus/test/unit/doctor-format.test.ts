@@ -3,13 +3,20 @@ import {
   displayWidth,
   doctorCommand,
   localEmbeddingDoctorStatus,
+  leftoverBranchSlotDoctorLines,
   padDisplayEnd,
   nativeStatusLine,
   pageSizeDoctorLines,
   poolSizeDoctorLine,
 } from '../../src/cli/doctor.js';
-import { setCliLanguage, type SupportedCliLanguage } from '../../src/cli/i18n/index.js';
+import type { StaleBranchSlot } from '../../src/storage/stale-branch-slots.js';
+import { setCliLanguage, t, type SupportedCliLanguage } from '../../src/cli/i18n/index.js';
 import type { NativeCheckResult } from '../../src/core/lbug/native-check.js';
+import { createTempDir } from '../helpers/test-db.js';
+import os from 'node:os';
+import { _setOsPageSizeForTests } from '../../src/core/lbug/lbug-config.js';
+import { QUERY_MAX_RSS_ENV } from '../../src/core/lbug/query-memory-guard.js';
+import { _captureLogger } from '../../src/core/logger.js';
 
 const nativeProbeState = vi.hoisted(() => ({
   vectorLoaded: true,
@@ -163,7 +170,12 @@ describe('doctor embedding-runtime support status', () => {
       ['linux', 'x64'],
       ['win32', 'x64'],
     ] as Array<[NodeJS.Platform, NodeJS.Architecture]>) {
-      const { status, detail } = localEmbeddingDoctorStatus({ httpMode: false, platform, arch });
+      const { status, detail } = localEmbeddingDoctorStatus({
+        httpMode: false,
+        platform,
+        arch,
+        resolution: { source: 'package' },
+      });
       expect(status).toBe('✓ local embeddings supported');
       expect(detail).toBeNull();
     }
@@ -179,15 +191,16 @@ describe('doctor embedding-runtime support status', () => {
     expect(detail).toBeNull();
   });
 
-  it('flags a pruned optional embedding stack with reinstall guidance (#2370)', () => {
+  it('flags a missing local embedding stack with install guidance', () => {
     const { status, detail } = localEmbeddingDoctorStatus({
       httpMode: false,
       platform: 'linux',
       arch: 'x64',
       resolution: null,
     });
-    expect(status).toBe('✗ optional embedding stack not installed');
-    expect(detail).toContain('ONNXRUNTIME_NODE_INSTALL=skip');
+    expect(status).toBe('✗ local embedding stack not installed');
+    expect(detail).toContain('gitnexus embeddings install');
+    expect(detail).not.toContain('ONNXRUNTIME_NODE_INSTALL=skip');
   });
 
   it('reports a package-sourced stack as supported regardless of Node loadability', () => {
@@ -285,6 +298,67 @@ describe('doctor page-size lines (#1231, #2424 review)', () => {
 describe('doctor pool-size line (#2631)', () => {
   const MiB = 1024 * 1024;
 
+  describe('through doctorCommand in a 1 GiB container', () => {
+    let restoreConstrained: () => void;
+
+    const renderPoolLine = async (): Promise<string | undefined> => {
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      await doctorCommand();
+      return log.mock.calls
+        .map((args) => args.map(String).join(' '))
+        .find((line) => line.includes('pool size'));
+    };
+
+    afterEach(() => {
+      restoreConstrained();
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      _setOsPageSizeForTests(undefined);
+    });
+
+    const runIn1GiBContainer = () => {
+      _setOsPageSizeForTests(4096);
+      vi.stubEnv(QUERY_MAX_RSS_ENV, undefined);
+      vi.spyOn(os, 'totalmem').mockReturnValue(64 * 1024 * MiB);
+      const desc = Object.getOwnPropertyDescriptor(process, 'constrainedMemory');
+      Object.defineProperty(process, 'constrainedMemory', {
+        configurable: true,
+        value: () => 1024 * MiB,
+      });
+      restoreConstrained = () => {
+        if (desc) Object.defineProperty(process, 'constrainedMemory', desc);
+        else delete (process as { constrainedMemory?: unknown }).constrainedMemory;
+      };
+    };
+
+    it('prints the writer and reader pools', async () => {
+      runIn1GiBContainer();
+      vi.stubEnv('GITNEXUS_LBUG_BUFFER_POOL_SIZE', undefined);
+      expect(await renderPoolLine()).toBe(
+        `  ${padDisplayEnd('pool size', 10)}819 MiB writers, 384 MiB readers`,
+      );
+    });
+
+    it('warns once about an invalid GITNEXUS_LBUG_BUFFER_POOL_SIZE', async () => {
+      runIn1GiBContainer();
+      vi.stubEnv('GITNEXUS_LBUG_BUFFER_POOL_SIZE', 'abc');
+      const cap = _captureLogger();
+      try {
+        await renderPoolLine();
+        const warnings = cap
+          .records()
+          .filter(
+            (r) =>
+              typeof r.msg === 'string' &&
+              r.msg.includes('Ignoring invalid GITNEXUS_LBUG_BUFFER_POOL_SIZE'),
+          );
+        expect(warnings).toHaveLength(1);
+      } finally {
+        cap.restore();
+      }
+    });
+  });
+
   it('prints the hintless pool in MiB with no env note when the env var is unset', () => {
     expect(poolSizeDoctorLine(2048 * MiB, undefined)).toBe(
       `  ${padDisplayEnd('pool size', 10)}2048 MiB`,
@@ -300,6 +374,12 @@ describe('doctor pool-size line (#2631)', () => {
   it('labels the 0 sentinel as the native default instead of "0 MiB"', () => {
     expect(poolSizeDoctorLine(0, '0')).toBe(
       `  ${padDisplayEnd('pool size', 10)}native 80% of RAM (env override)`,
+    );
+  });
+
+  it('names the writer and reader pools when the read-only default is smaller', () => {
+    expect(poolSizeDoctorLine(819 * MiB, undefined, 384 * MiB)).toBe(
+      `  ${padDisplayEnd('pool size', 10)}819 MiB writers, 384 MiB readers`,
     );
   });
 });
@@ -368,5 +448,83 @@ describe('doctor survives a malformed GITNEXUS_EMBEDDING_DIMS (#2385)', () => {
     // (isHttpMode -> readConfig -> throw on the malformed DIMS); now the presence
     // probe never throws, so `gitnexus doctor` completes and reports the backend.
     await expect(doctorCommand()).resolves.toBeUndefined();
+  });
+});
+
+describe('leftoverBranchSlotDoctorLines (#3331)', () => {
+  const slot = (overrides: Partial<StaleBranchSlot>): StaleBranchSlot => ({
+    branch: 'feature/x',
+    dir: '/tmp/branches/feature_x',
+    sizeBytes: 1024,
+    reason: 'ref-missing',
+    ...overrides,
+  });
+
+  it('returns no lines when there are no leftover slots', () => {
+    expect(leftoverBranchSlotDoctorLines([])).toEqual([]);
+  });
+
+  it('prints branch, reason, size, total, and the clean --stale reclaim line', () => {
+    const lines = leftoverBranchSlotDoctorLines([slot({ sizeBytes: 4_800_000 })]);
+    expect(lines[0]).toBe(t('doctor.orphanedBranches'));
+    expect(lines.join('\n')).toContain('feature/x');
+    expect(lines.join('\n')).toContain(t('clean.stale.reason.refMissing'));
+    expect(lines.join('\n')).toContain('4.6 MB');
+    expect(lines.join('\n')).toContain(t('doctor.orphanedBranches.reclaim'));
+    expect(lines.join('\n')).toContain('gitnexus clean --stale');
+  });
+
+  it('prints retry-git copy instead of reclaim when heads cannot be listed (#3337)', () => {
+    const lines = leftoverBranchSlotDoctorLines([
+      slot({ reason: 'heads-unavailable', sizeBytes: 2048 }),
+      slot({ branch: 'other', reason: 'ref-missing', sizeBytes: 4096 }),
+    ]);
+    expect(lines).toEqual([t('clean.stale.headsUnavailable')]);
+    expect(lines.join('\n')).not.toContain(t('doctor.orphanedBranches'));
+    expect(lines.join('\n')).not.toContain(t('doctor.orphanedBranches.reclaim'));
+  });
+
+  it('prints only listingFailed when listing-failed is mixed with ref-missing', () => {
+    const lines = leftoverBranchSlotDoctorLines([
+      slot({ reason: 'listing-failed', branch: '', dir: null, sizeBytes: 0 }),
+      slot({ reason: 'ref-missing' }),
+    ]);
+    expect(lines).toEqual([t('clean.stale.listingFailed')]);
+    expect(lines.join('\n')).not.toContain(t('doctor.orphanedBranches'));
+    expect(lines.join('\n')).not.toContain(t('doctor.orphanedBranches.reclaim'));
+  });
+
+  it('prints heading and probe-failed row without reclaim', () => {
+    const lines = leftoverBranchSlotDoctorLines([slot({ reason: 'probe-failed' })]);
+    expect(lines[0]).toBe(t('doctor.orphanedBranches'));
+    expect(lines.join('\n')).toContain('feature/x');
+    expect(lines.join('\n')).toContain(t('clean.stale.reason.probeFailed'));
+    expect(lines.join('\n')).not.toContain(t('doctor.orphanedBranches.reclaim'));
+  });
+
+  it('includes reclaim when probe-failed is mixed with ref-missing', () => {
+    const lines = leftoverBranchSlotDoctorLines([
+      slot({ reason: 'probe-failed' }),
+      slot({ branch: 'other', reason: 'ref-missing' }),
+    ]);
+    expect(lines[0]).toBe(t('doctor.orphanedBranches'));
+    expect(lines.join('\n')).toContain(t('clean.stale.reason.probeFailed'));
+    expect(lines.join('\n')).toContain(t('clean.stale.reason.refMissing'));
+    expect(lines.join('\n')).toContain(t('doctor.orphanedBranches.reclaim'));
+  });
+
+  it('does not print leftover slots when cwd is not an indexed repo', async () => {
+    const tmp = await createTempDir();
+    try {
+      vi.spyOn(process, 'cwd').mockReturnValue(tmp.dbPath);
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      await doctorCommand();
+      const output = log.mock.calls.map((args) => args.map(String).join(' ')).join('\n');
+      expect(output).toContain(t('doctor.runtime'));
+      expect(output).not.toContain(t('doctor.orphanedBranches'));
+    } finally {
+      vi.restoreAllMocks();
+      await tmp.cleanup();
+    }
   });
 });

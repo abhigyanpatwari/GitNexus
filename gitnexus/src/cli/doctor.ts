@@ -1,4 +1,5 @@
 import { getRuntimeCapabilities, getRuntimeFingerprint } from '../core/platform/capabilities.js';
+import { findLegacyLocalIndex } from '../storage/shared-store-lifecycle.js';
 import { resolveEmbeddingConfig } from '../core/embeddings/config.js';
 import { isHttpMode } from '../core/embeddings/http-client.js';
 import {
@@ -20,7 +21,7 @@ import {
   probeVectorExtensionLoad,
 } from '../core/lbug/native-check.js';
 import {
-  getEffectiveBufferPoolSize,
+  getEffectiveBufferPoolSizes,
   getOsPageSize,
   isPageSizeAwareLadybug,
 } from '../core/lbug/lbug-config.js';
@@ -34,6 +35,18 @@ import { updateEligibleInstallSync } from '../core/install-context.js';
 import { readValidatedUpdateCacheSync, type ValidatedUpdateCache } from '../core/update-cache.js';
 import { t } from './i18n/index.js';
 import { cachedUpdateNoticeLine } from './update-notice.js';
+import { formatSlotSize, staleReasonLabel } from './stale-branch-format.js';
+import {
+  findRegistryEntryByRepoPath,
+  findRepo,
+  listRegisteredRepos,
+} from '../storage/repo-manager.js';
+import {
+  isDeleteCandidate,
+  listStaleBranchSlots,
+  staleListingBlock,
+  type StaleBranchSlot,
+} from '../storage/stale-branch-slots.js';
 
 function isCombiningMark(codePoint: number): boolean {
   return (
@@ -108,12 +121,10 @@ export function localEmbeddingDoctorStatus(opts: {
   if (blocker) {
     return { status: `✗ local embeddings unavailable on ${platform}/${arch}`, detail: blocker };
   }
-  // The stack is an optionalDependency — npm prunes it when onnxruntime-node's
-  // postinstall can't download its CUDA binaries (proxy/firewall, #2370).
   const resolution = opts.resolution !== undefined ? opts.resolution : resolveEmbeddingRuntime();
   if (resolution === null) {
     return {
-      status: '✗ optional embedding stack not installed',
+      status: '✗ local embedding stack not installed',
       detail: localEmbeddingStackMissingMessage(),
     };
   }
@@ -166,15 +177,24 @@ export function pageSizeDoctorLines(
 /**
  * The hintless buffer-pool doctor line (#2631) — the pool the next Database
  * open in THIS process would get. Same plain-params testable-helper shape as
- * pageSizeDoctorLines above. `pool` is getEffectiveBufferPoolSize(): `0` is
- * the pass-through sentinel for LadybugDB's native 80%-of-RAM default, never
- * printed as "0 MiB". `envRaw` (the raw GITNEXUS_LBUG_BUFFER_POOL_SIZE value)
- * marks operator-supplied absolute values as "(env override)" — no scaling
- * suffix: the hintless default is deliberately unscaled (#2557), and an env
- * value is absolute, so a "×N" note would misdescribe both.
+ * pageSizeDoctorLines above. `pool` and `readPool` are the writable and
+ * read-only values from getEffectiveBufferPoolSizes(); when they differ, both
+ * are printed and named. `0` is the pass-through sentinel for LadybugDB's
+ * native 80%-of-RAM default, never printed as "0 MiB".
+ * `envRaw` (the raw GITNEXUS_LBUG_BUFFER_POOL_SIZE value) marks
+ * operator-supplied absolute values as "(env override)" — no scaling suffix:
+ * the hintless default is deliberately unscaled (#2557), and an env value is
+ * absolute, so a "×N" note would misdescribe both.
  */
-export function poolSizeDoctorLine(pool: number, envRaw: string | undefined): string {
-  const value = pool === 0 ? 'native 80% of RAM' : `${Math.round(pool / (1024 * 1024))} MiB`;
+export function poolSizeDoctorLine(
+  pool: number,
+  envRaw: string | undefined,
+  readPool: number = pool,
+): string {
+  const format = (bytes: number) =>
+    bytes === 0 ? 'native 80% of RAM' : `${Math.round(bytes / (1024 * 1024))} MiB`;
+  const value =
+    readPool === pool ? format(pool) : `${format(pool)} writers, ${format(readPool)} readers`;
   const envNote = envRaw !== undefined && envRaw.trim().length > 0 ? ' (env override)' : '';
   return `  ${padDisplayEnd('pool size', 10)}${value}${envNote}`;
 }
@@ -191,6 +211,35 @@ export function poolSizeDoctorLine(pool: number, envRaw: string | undefined): st
  */
 export function nativeStatusLine(check: NativeCheckResult): string {
   return `  ${padDisplayEnd('native', 10)}${nativeStatusText(check)}`;
+}
+
+/**
+ * Cwd leftover-slot lines (#3331). Pure: no deletes and no registry scan.
+ * When heads cannot be listed, do not title rows as orphaned or name
+ * `clean --stale` (#3337): that command refuses to delete in the same state.
+ */
+export function leftoverBranchSlotDoctorLines(slots: StaleBranchSlot[]): string[] {
+  if (slots.length === 0) return [];
+  const listingBlock = staleListingBlock(slots);
+  if (listingBlock === 'heads-unavailable') {
+    return [t('clean.stale.headsUnavailable')];
+  }
+  if (listingBlock === 'listing-failed') {
+    return [t('clean.stale.listingFailed')];
+  }
+  const lines = [t('doctor.orphanedBranches')];
+  let total = 0;
+  for (const slot of slots) {
+    total += slot.sizeBytes;
+    lines.push(
+      `  ${slot.branch}  ${staleReasonLabel(slot.reason)}  ${formatSlotSize(slot.sizeBytes)}`,
+    );
+  }
+  lines.push(`  ${t('doctor.orphanedBranches.total', { size: formatSlotSize(total) })}`);
+  if (slots.some(isDeleteCandidate)) {
+    lines.push(`  ${t('doctor.orphanedBranches.reclaim')}`);
+  }
+  return lines;
 }
 
 function nativeStatusText(check: NativeCheckResult): string {
@@ -244,10 +293,11 @@ export const doctorCommand = async () => {
   for (const line of pageSizeDoctorLines(getOsPageSize(), fingerprint.ladybugdb)) {
     console.log(line);
   }
-  // Hintless buffer pool for the next DB open (#2631). Literal label like
-  // the page size line above (no i18n key).
+  // Hintless buffer pool for the next writable and read-only DB open (#2631).
+  // Literal label like the page size line above (no i18n key).
+  const pools = getEffectiveBufferPoolSizes();
   console.log(
-    poolSizeDoctorLine(getEffectiveBufferPoolSize(), process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE),
+    poolSizeDoctorLine(pools.write, process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE, pools.read),
   );
   const nativeCheck = checkLbugNative();
   console.log(nativeStatusLine(nativeCheck));
@@ -360,5 +410,29 @@ export const doctorCommand = async () => {
     if (cudaRedirect.detail) {
       console.log(`  ${padDisplayEnd('', 12)}${cudaRedirect.detail}`);
     }
+  }
+  // Cwd leftover-slot report only; never delete.
+  const cwdRepo = await findRepo(process.cwd());
+  if (!cwdRepo) return;
+  const entries = await listRegisteredRepos();
+  const entry = findRegistryEntryByRepoPath(entries, cwdRepo.repoPath);
+  const slots = await listStaleBranchSlots({
+    repoPath: cwdRepo.repoPath,
+    storagePath: cwdRepo.storagePath,
+    branches: entry?.branches,
+  });
+  const leftoverLines = leftoverBranchSlotDoctorLines(slots);
+  // A pre-adoption index left in <repo>/.gitnexus after this checkout moved
+  // into a shared store (#3352).
+  const legacy = await findLegacyLocalIndex(cwdRepo.repoPath, cwdRepo.storagePath);
+  if (legacy) {
+    leftoverLines.push(
+      t('status.legacyLocalIndex', { path: legacy.dir, size: formatSlotSize(legacy.bytes) }),
+    );
+  }
+  if (leftoverLines.length === 0) return;
+  console.log('');
+  for (const line of leftoverLines) {
+    console.log(line);
   }
 };

@@ -13,6 +13,7 @@ import {
   type ScopeId,
   type SymbolDefinition,
 } from 'gitnexus-shared';
+import { createEagerImportVisibility } from 'gitnexus-shared';
 import { createKnowledgeGraph } from '../../../src/core/graph/graph.js';
 import type { ScopeResolutionIndexes } from '../../../src/core/ingestion/model/scope-resolution-indexes.js';
 import { buildGraphNodeLookup } from '../../../src/core/ingestion/scope-resolution/graph-bridge/node-lookup.js';
@@ -81,7 +82,7 @@ function indexes(scopes: readonly Scope[]): ScopeResolutionIndexes {
       computeMro: () => [],
       implementsOf: () => [],
     }),
-    imports: new Map(),
+    imports: createEagerImportVisibility(new Map()),
     bindings: new Map(),
     bindingAugmentations: new Map(),
     workspaceFqnBindings: new Map(),
@@ -98,6 +99,7 @@ function indexes(scopes: readonly Scope[]): ScopeResolutionIndexes {
       unresolvedEdges: 0,
       sccCount: 1,
       largestSccSize: 1,
+      ambiguousWildcardExports: [],
     },
   };
 }
@@ -115,8 +117,8 @@ function operand(name: string, line: number): CallableFlowOperand {
 
 function runReverseChain(length: number) {
   const moduleBindings = new Map<string, readonly BindingRef[]>([
-    ['target', [{ def: targetDef }]],
-    ['entry', [{ def: entryDef }]],
+    ['target', [{ def: targetDef, origin: 'local' }]],
+    ['entry', [{ def: entryDef, origin: 'local' }]],
   ]);
   const scopes = [
     scope(MODULE, null, 'Module', [targetDef, entryDef], moduleBindings),
@@ -202,29 +204,241 @@ describe('callable-value-flow dependency worklist', () => {
       ),
     ).toEqual(['target']);
   });
+
+  it('uses a unique graph owner when the formal position misses', () => {
+    const ownerDefs = ['Unique.apply', 'Shared.apply', 'GraphOnly.run'].map(
+      (qualifiedName, index) => ({
+        nodeId: `def:${FILE}#${index + 3}:0:Method:${qualifiedName}`,
+        filePath: FILE,
+        type: 'Method' as const,
+        qualifiedName,
+        parameterCount: 1,
+      }),
+    );
+    const [unique, shared] = ownerDefs;
+    const localDefs = [
+      targetDef,
+      unique,
+      shared,
+      // Two scope definitions can collapse to the same graph node.
+      { ...shared, nodeId: `def:${FILE}#6:0:Method:Shared.apply` },
+    ];
+    const graph = createKnowledgeGraph();
+    const calleeIds = createCalleeIdAccumulator();
+    const ownerScopes = ownerDefs.map((def, index) => ({
+      ...scope(`scope:owner${index}` as ScopeId, MODULE, 'Function', [def]),
+      range: range(index + 3),
+    }));
+    const moduleBindings = new Map<string, readonly BindingRef[]>([
+      ['target', [{ def: targetDef, origin: 'local' }]],
+    ]);
+    const scopes = [
+      {
+        ...scope(MODULE, null, 'Module', localDefs, moduleBindings),
+        range: { ...range(1), endLine: 15 },
+      },
+      ...ownerScopes,
+    ];
+    const sites = ownerDefs.flatMap((def, index): NonNullable<ParsedFile['callableFlowSites']> => {
+      const ownerName = def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1);
+      const id = `Method:${FILE}:${def.qualifiedName}`;
+      graph.addNode({
+        id,
+        label: 'Method',
+        properties: { name: ownerName, filePath: FILE, qualifiedName: def.qualifiedName },
+      });
+      const callSite = range(index + 10);
+      calleeIds.add(FILE, callSite.startLine, callSite.startCol, id);
+      const inScope = ownerScopes[index].id;
+      const binding = { ...operand('callback', index + 3), inScope };
+      return [
+        {
+          kind: 'formal',
+          binding,
+          ownerName,
+          ownerRange: { ...ownerScopes[index].range, startCol: 1 },
+          parameterIndex: 0,
+          passingMode: 'value',
+        },
+        {
+          kind: 'argument',
+          callSite,
+          parameterIndex: 0,
+          source: { ...operand('target', callSite.startLine), inScope: MODULE },
+        },
+        {
+          kind: 'invoke',
+          callSite: binding.atRange,
+          inScope,
+          callee: binding,
+          invocationKind: 'indirect',
+        },
+      ];
+    });
+    graph.addNode({
+      id: `Function:${FILE}:target`,
+      label: 'Function',
+      properties: { name: 'target', qualifiedName: 'target', filePath: FILE },
+    });
+    emitCallableValueFlow({
+      graph,
+      scopes: {
+        ...indexes(scopes),
+        defs: buildDefIndex(localDefs),
+        qualifiedNames: buildQualifiedNameIndex(localDefs),
+      },
+      parsedFiles: [
+        {
+          filePath: FILE,
+          moduleScope: MODULE,
+          scopes,
+          parsedImports: [],
+          localDefs,
+          referenceSites: [],
+          callableFlowSites: sites,
+        },
+      ],
+      nodeLookup: buildGraphNodeLookup(graph),
+      calleeIds,
+      language: 'typescript',
+      deferredIndirectSites: new Set(
+        ownerScopes.map(({ range }) => `${FILE}:${range.startLine}:0`),
+      ),
+    });
+
+    expect([...graph.iterRelationshipsByType('CALLS')].map(({ sourceId }) => sourceId)).toEqual([
+      `Method:${FILE}:Unique.apply`,
+      `Method:${FILE}:GraphOnly.run`,
+    ]);
+  });
 });
 
 describe('collectDeferredIndirectCollection', () => {
-  it('fills call signatures from the first referenceSites walk', () => {
+  it('retains no per-call signature index when there are no indirect invocations', () => {
     const parsed: ParsedFile = {
       filePath: FILE,
       moduleScope: MODULE,
       scopes: [],
       parsedImports: [],
       localDefs: [],
-      referenceSites: [
-        {
-          name: 'target',
-          kind: 'call',
-          callForm: 'free',
-          atRange: range(1),
-          inScope: MODULE,
-          arity: 0,
-        },
-      ],
+      referenceSites: Array.from({ length: 10_000 }, (_, line) => ({
+        name: 'target',
+        kind: 'call' as const,
+        callForm: 'free' as const,
+        atRange: range(line + 1),
+        inScope: MODULE,
+        arity: 0,
+      })),
       callableFlowSites: [],
     };
     const collected = collectDeferredIndirectCollection([parsed]);
-    expect(collected.callSignaturesBySite.get(`${FILE}:1:0`)).toEqual({ parameterCount: 0 });
+    expect(collected.sites.size).toBe(0);
+    expect(collected.callSignaturesBySite.size).toBe(0);
+  });
+
+  it('keeps direct-call argument signatures across files when an indirect invoke needs them', () => {
+    const direct: ParsedFile = {
+      filePath: 'caller.ts',
+      moduleScope: MODULE,
+      scopes: [],
+      parsedImports: [],
+      localDefs: [],
+      referenceSites: [
+        { name: 'register', kind: 'call', atRange: range(1), inScope: MODULE, arity: 1 },
+        { name: 'unrelated', kind: 'call', atRange: range(2), inScope: MODULE, arity: 0 },
+        // Multiple captures at one call keep the richest overload evidence.
+        {
+          name: 'register',
+          kind: 'call',
+          atRange: range(1),
+          inScope: MODULE,
+          arity: 1,
+          argumentTypes: ['Handler'],
+        },
+      ],
+      callableFlowSites: [
+        {
+          kind: 'argument',
+          callSite: range(1),
+          parameterIndex: 0,
+          source: operand('handler', 1),
+          directCalleeName: 'register',
+        },
+      ],
+    };
+    const indirect: ParsedFile = {
+      filePath: FILE,
+      moduleScope: MODULE,
+      scopes: [],
+      parsedImports: [],
+      localDefs: [],
+      referenceSites: [{ name: 'callback', kind: 'call', atRange: range(3), inScope: ENTRY_SCOPE }],
+      callableFlowSites: [
+        {
+          kind: 'invoke',
+          callSite: range(3),
+          inScope: ENTRY_SCOPE,
+          callee: operand('callback', 3),
+          invocationKind: 'indirect',
+          arity: 0,
+        },
+      ],
+    };
+    const collected = collectDeferredIndirectCollection([direct, indirect]);
+    expect([...collected.sites]).toEqual([`${FILE}:3:0`]);
+    expect([...collected.callSignaturesBySite]).toEqual([
+      ['caller.ts:1:0', { parameterCount: 1, parameterTypes: ['Handler'] }],
+    ]);
+    const unmatched = collectDeferredIndirectCollection([
+      direct,
+      { ...indirect, referenceSites: [] },
+    ]);
+    expect(unmatched.sites.size).toBe(0);
+    expect(unmatched.callSignaturesBySite.size).toBe(0);
+  });
+
+  it('skips the callable solver for ordinary facts and reports unmatched invokes', () => {
+    const graph = createKnowledgeGraph();
+    const result = emitCallableValueFlow({
+      graph,
+      scopes: indexes([]),
+      nodeLookup: buildGraphNodeLookup(graph),
+      calleeIds: createCalleeIdAccumulator(),
+      language: 'typescript',
+      parsedFiles: [
+        {
+          filePath: FILE,
+          moduleScope: MODULE,
+          scopes: [],
+          parsedImports: [],
+          localDefs: [],
+          referenceSites: [],
+          callableFlowSites: [
+            {
+              kind: 'seed',
+              destination: operand('unused', 1),
+              targetName: 'target',
+              targetRange: range(1),
+            },
+            {
+              kind: 'invoke',
+              callSite: range(3),
+              inScope: ENTRY_SCOPE,
+              callee: operand('stale', 3),
+              invocationKind: 'indirect',
+              arity: 0,
+            },
+          ],
+        },
+      ],
+    });
+    expect(result).toEqual({
+      emitted: 0,
+      resolvedInvokes: 0,
+      ambiguousInvokes: 0,
+      unmatchedInvokes: 1,
+      iterations: 0,
+    });
+    expect(graph.relationshipCount).toBe(0);
   });
 });

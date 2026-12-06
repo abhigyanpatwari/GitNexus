@@ -9,7 +9,11 @@
  * wrapper or server worker) is responsible for process lifecycle.
  */
 
-import { detectGraphWriteCollapse, type GraphWriteCollapseVerdict } from './index-freshness.js';
+import {
+  detectGraphWriteCollapse,
+  getGraphIncompleteReasons,
+  type GraphWriteCollapseVerdict,
+} from './index-freshness.js';
 import {
   resolveFtsDisableReason,
   getFtsDisabledReason,
@@ -30,35 +34,63 @@ import {
   shouldRefuseRepairFtsWhileDirty,
   shouldStampFtsDirtyPhase,
 } from './search/fts-crash-marker.js';
+import {
+  evaluateAnalyzeWriteNeed,
+  pdgForExistingIndex,
+  pdgModeMismatch,
+  resolveAnalyzeStorageSlot,
+  resolvePdgConfig,
+} from './analyze-write-preflight.js';
+export { pdgModeMismatch, resolvePdgConfig };
 import { PDG_EDGE_TYPES } from './lbug/pdg-emit-sink.js';
 import path from 'path';
 import fs from 'fs/promises';
-import { constants as fsConstants } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { constants as fsConstants, existsSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { retryRename } from '../storage/fs-atomic.js';
-import { acquireIndexLock, requireExclusiveIndexLock } from '../storage/index-lock.js';
-import { invalidateNodeWorkspacePackages } from './ingestion/import-resolvers/node-workspace-packages.js';
+import { forceGc } from '../storage/parsedfile-store.js';
+import { assertLbugPublicationReady, consolidateLbugForPublication } from './lbug/publication.js';
+import { requireExclusiveIndexLock, sweepStagingArtifacts } from '../storage/index-lock.js';
+import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
+import { resolveEmbeddingRecovery } from '../storage/embedding-recovery.js';
+import { invalidateNodeWorkspacePackages } from './ingestion/languages/typescript/workspace-packages.js';
 import {
   logNameFallbackSummary,
   summarizeNameFallback,
   countCallsByLanguage,
 } from './ingestion/scope-resolution/name-fallback-summary.js';
-import { runPipelineFromRepo } from './ingestion/pipeline.js';
+import type { RouteHookConfig } from './ingestion/language-provider.js';
+import { routeHookConfigKey } from './ingestion/route-hook-config.js';
 import {
   logUnresolvedReceiverFiles,
   summarizeUnresolvedReceivers,
 } from './ingestion/scope-resolution/unresolved-receivers.js';
+import {
+  competingBindingCoverageComplete,
+  summarizeCompetingBindingDrops,
+} from './ingestion/scope-resolution/competing-binding-drops.js';
 import { summarizeUndecidedSatisfaction } from './ingestion/scope-resolution/undecided-satisfaction.js';
 import { summarizeScopeExtractionFailures } from './ingestion/scope-resolution/scope-extraction-failures.js';
+import { summarizeUnresolvedOverloads } from './ingestion/scope-resolution/unresolved-overloads.js';
 import type { KnowledgeGraph } from './graph/types.js';
+import {
+  publishAnalysisAfterProcessExit,
+  type AnalysisPhaseTarget,
+  type PreparedAnalysisHandoff,
+} from './analysis-phase-supervisor.js';
+import { reconcileGraphNodeIdentities } from './incremental/write-reconciliation.js';
 import { resetDegradedParseCounter } from './tree-sitter/safe-parse.js';
 import {
   initLbug,
+  acquireInitLock,
   loadGraphToLbug,
   getLbugStats,
   executeQuery,
+  forEachQueryRow,
   executeWithReusedStatement,
   closeLbug,
+  drainAnalysisNativeResources,
   closeLbugBeforeExit,
   loadCachedEmbeddings,
   deleteNodesForFiles,
@@ -72,8 +104,8 @@ import {
   deleteAllCommunitiesAndProcesses,
   deleteAllInterprocTaintPaths,
   deleteAllCallSummaries,
-  deleteAllInjects,
-  deleteAllAdvisedBy,
+  deleteGlobalResolutionEdges,
+  updateRouteConsumerCounts,
   deleteAllDestinations,
   deleteSpringAopEvidenceNodes,
   deleteSpringAutoConfigurationDeclarations,
@@ -86,10 +118,17 @@ import {
 } from './lbug/lbug-adapter.js';
 import {
   estimateBufferPool,
+  estimateWriteBufferPool,
   setBufferPoolSizeHint,
   resolveNativeSafeStorageDir,
+  getEffectiveBufferPoolSize,
+  LBUG_MAX_DB_SIZE,
+  maxDbSizeReachedRemedy,
+  pastEofReadRemedy,
+  isStorageVersionMismatchError,
+  type StagedBuildMode,
 } from './lbug/lbug-config.js';
-import { escapeCypherString } from './lbug/cypher-escape.js';
+import { escapeCypherString } from 'gitnexus-shared';
 import { chunk } from '../lib/utils.js';
 import {
   buildSearchIndexesOrDegrade,
@@ -128,13 +167,19 @@ import { resolveFtsVersionPair } from './lbug/vendored-extension-path.js';
 import {
   startWalCheckpointDriver,
   checkpointOnce,
+  runCheckpointWithRetry,
+  isManualCheckpointEnabled,
+  readCheckpointActivity,
+  type CheckpointActivity,
   type WalCheckpointDriver,
 } from './lbug/wal-checkpoint-driver.js';
 import {
+  describeFileEvidence,
   ftsCrashParkFailureMessage,
   quarantineSidecarsForDirtyRecovery,
   inspectLbugSidecars,
 } from './lbug/sidecar-recovery.js';
+import { collectFailureEvidence, type FailureEvidenceTargets } from './lbug/failure-evidence.js';
 import type { EmbeddingIdentity } from './embeddings/embedding-identity.js';
 // Type-only (erased at compile time), so the lazy-embeddings convention
 // (#2370: no embeddings module loads unless a run actually needs one) holds.
@@ -146,6 +191,9 @@ import {
   loadMeta,
   ensureGitNexusIgnored,
   registerRepo,
+  readRegistry,
+  findRegistryEntryByRepoPath,
+  setShareOptOut,
   adoptFlatBranchLabel,
   isReadOnlyFilesystemError,
   isRepoRegistered,
@@ -160,26 +208,38 @@ import {
   type RepoMeta,
 } from '../storage/repo-manager.js';
 import {
-  ANALYZE_FORCE_STORAGE_REQUIREMENTS,
-  ANALYZE_STORAGE_REQUIREMENTS,
+  probeStoragePathWritable,
+  requireRegisteredStoragePath,
   requireStoragePath,
 } from '../storage/storage-resolver.js';
+import {
+  resolveGraphPath,
+  resolveGraphWritePath,
+  storeRootOfCheckoutSlot,
+  type SharedStoreLayout,
+} from '../storage/shared-store.js';
+import { LBUG_DIRECTORY } from '../storage/storage-constants.js';
+import {
+  ensurePrivateSharedGraph,
+  leaveSharedStore,
+  optedInSlotToLeave,
+  registerLeftStore,
+  publishSharedGraph,
+  seedSharedSlot,
+} from './shared-store-analyze.js';
+import {
+  publishAnalysisParseCache,
+  loadAnalysisParseCache,
+  stageAnalysisParseCache,
+} from './analysis-parse-cache.js';
+import {
+  beginInPlaceAnalysis,
+  prepareAnalysisPublication,
+  publishPreparedAnalysis,
+  readPreparedAnalysis,
+} from './analysis-publication.js';
 import { DEFAULT_PDG_MAX_FUNCTION_LINES } from './ingestion/cfg/collect.js';
-import {
-  DEFAULT_MAX_CFG_EDGES_PER_FUNCTION,
-  DEFAULT_PDG_MAX_REACHING_DEF_EDGES_PER_FUNCTION,
-  DEFAULT_PDG_MAX_CDG_EDGES_PER_FUNCTION,
-} from './ingestion/cfg/emit.js';
-import {
-  DEFAULT_PDG_MAX_TAINT_FINDINGS_PER_FUNCTION,
-  DEFAULT_PDG_MAX_TAINT_HOPS,
-} from './ingestion/taint/propagate.js';
-import {
-  DEFAULT_MAX_INTERPROC_HOPS,
-  DEFAULT_PDG_MAX_INTERPROC_FINDINGS,
-} from './ingestion/taint/interproc-solver.js';
-import { DEFAULT_PDG_MAX_INTERPROC_EDGES } from './ingestion/taint/interproc-emit.js';
-import { taintModelVersion } from './ingestion/taint/typescript-model.js';
+
 import { parseTruthyEnv, parsePositiveIntEnv } from './ingestion/utils/env.js';
 import { computeFileHashes, diffFileHashes } from '../storage/file-hash.js';
 import {
@@ -192,26 +252,43 @@ import {
 } from './incremental/spring-config-drift.js';
 import { shadowCandidatesFor } from './incremental/shadow-candidates.js';
 import { shouldEscalateIncrementalWrite } from './incremental/escalation-gate.js';
+import { computeFileRowDigests, nextFileRowDigests } from './incremental/file-row-digests.js';
+import {
+  graphCompactionReason,
+  incrementalMutationLimit,
+  incrementalMutationRows,
+  isGraphCompactionState,
+} from './incremental/compaction-policy.js';
+import { persistedMutationRows } from './incremental/persisted-mutation-rows.js';
 import {
   ftsTablesAmong,
   incrementalFtsTablesFromGraph,
   nodeTablesForIncrementalDelete,
   shouldPreservePersistedDerivedGraph,
 } from './incremental/derived-writeback.js';
+import {
+  formatInvalidProcessDetectionOverride,
+  processDetectionBudgetMismatch,
+  resolveProcessDetectionBudget,
+  toProcessDetectionStamp,
+  uncertifyProcessDetectionStamp,
+} from './ingestion/process-detection-budget.js';
 import { NODE_TABLES } from './lbug/schema.js';
 import {
+  resolveParseCacheIdentity,
+  finalizeParseCacheIdentity,
+  type ParseCacheIdentity,
+  type ParseCacheIdentityResolution,
+} from './parse-cache-identity.js';
+import {
   loadParseCache,
-  saveParseCache,
-  pruneCache,
-  PARSE_CACHE_VERSION,
   createColdParseRebuildDir,
+  getColdParseRebuildDir,
   emptyParseCache,
   forgetCreatedParseCacheDir,
 } from '../storage/parse-cache.js';
-import { mergeStagedDurableParsedFileStore } from '../storage/parsedfile-store.js';
 import {
-  getCurrentCommit,
-  getCurrentBranch,
+  getCurrentCheckout,
   getRemoteUrl,
   hasGitDir,
   getInferredRepoName,
@@ -220,10 +297,24 @@ import {
   resolveRepoIdentityRoot,
 } from '../storage/git.js';
 import { isGitNexusManagedPath } from '../storage/gitnexus-managed-paths.js';
+import { walkRepositoryPaths } from './ingestion/filesystem-walker.js';
 import { getMaxFileSizeBytes } from './ingestion/utils/max-file-size.js';
-import type { CachedEmbedding } from './embeddings/types.js';
-import { generateAIContextFiles } from '../cli/ai-context.js';
-import { sanitizeDetectedBranch } from '../cli/analyze-config.js';
+import { includeDotDirsCoverage } from './ingestion/utils/include-dot-dirs.js';
+import {
+  cacheRowCount,
+  discardScopedEmbeddingSpills,
+  disposeEmbeddingSpill,
+  withEmbeddingSpillScope,
+  emptyCachedEmbeddingsSnapshot,
+  EmbeddingSpillReader,
+  materializeCachedEmbeddings,
+  normalizeCachedEmbeddings,
+  snapshotEmbeddingDims,
+  type CachedEmbeddingsSnapshot,
+} from './embeddings/embedding-restore-spill.js';
+import { assertUniqueEmbeddingKeys, EmbeddingIntegrityError } from './embeddings/embedding-keys.js';
+import { generateAIContextFiles, hasInstructionBlock } from '../cli/ai-context.js';
+import { formatRejectedBranchForLog, sanitizeDetectedBranch } from './git-ref.js';
 import {
   EMBEDDING_TABLE_NAME,
   EMBEDDING_DIMS,
@@ -267,6 +358,12 @@ import {
   mintUnverifiedCountCheckpoint,
 } from './embedding-checkpoint.js';
 import type { EmbeddingCheckpoint } from './embedding-checkpoint.js';
+import {
+  RebuildReasonCollector,
+  readStoredRebuildReasons,
+  type RebuildReason,
+  type RebuildReasonKey,
+} from './rebuild-reasons.js';
 
 /**
  * Strip C0/C1 control characters from a progress/diagnostic message.
@@ -373,19 +470,42 @@ function collectSpringBeanDeclarationDriftFiles(
 // ---------------------------------------------------------------------------
 
 export interface AnalyzeCallbacks {
-  onProgress: (phase: string, percent: number, message: string) => void;
+  /** Process-local cancellation; never serialized through options/IPC. */
+  signal?: AbortSignal;
+  /** Exit-only frontends admit their supervisor before opening a graph writer. */
+  onGraphWork?: () => void | Promise<void>;
+  /** Let a serving parent refresh graph readers before paid embedding work. */
+  onGraphPublished?: () => Promise<void>;
+  onProgress: (
+    phase: string,
+    percent: number,
+    message: string,
+    details?: import('./analysis-progress.js').AnalysisPhaseProgress,
+  ) => void;
   onLog?: (message: string) => void;
 }
 
 export interface AnalyzeOptions {
+  /** Internal phase coordination. Entry points activate this together with
+   * the published embedding continuation; never a user-facing mode switch. */
+  graphPublication?: 'auto' | 'inline' | 'after-exit';
+  /** Frozen per-invocation allocations; entrypoints resolve these before destructive work. */
+  resources?: import('./analysis-resource-budget.js').AnalysisResourceBudget;
   /**
    * Rebuild the graph and FTS. Parser output is still reused from the
    * content-addressed parse cache unless `useParseCache` is false.
-   * Callers may OR this with other flags that imply re-analysis
-   * (e.g. `--skills`), so the value here is the PIPELINE-force signal,
-   * NOT the registry-collision bypass. See `allowDuplicateName` below.
+   * The caller's value is the user's explicit `--force` (the `user-force`
+   * rebuild reason); other flags that imply re-analysis (`skills`,
+   * `useParseCache: false`) contribute their own reasons instead of being
+   * folded in here. NOT the registry-collision bypass — see
+   * `allowDuplicateName` below.
    */
   force?: boolean;
+  /**
+   * `--skills`: skill generation needs a freshly built `pipelineResult`, so
+   * the run rebuilds (the `skills` rebuild reason).
+   */
+  skills?: boolean;
   /**
    * Reuse content-addressed parser output. Defaults to true. When false,
    * analysis reparses every file and publishes a new parse-cache generation
@@ -417,6 +537,8 @@ export interface AnalyzeOptions {
   skipGit?: boolean;
   /** Skip AGENTS.md and CLAUDE.md gitnexus block updates. */
   skipAgentsMd?: boolean;
+  instructionFile?: 'AGENTS.md' | 'CLAUDE.md';
+  refreshCounts?: boolean;
   /** Omit volatile symbol/relationship counts from AGENTS.md and CLAUDE.md. */
   noStats?: boolean;
   /** Skip installing standard GitNexus skill files directly under .claude/skills/. */
@@ -427,6 +549,11 @@ export interface AnalyzeOptions {
    * scope-resolution (BasicBlock/CFG emit gate). Off by default.
    */
   pdg?: boolean;
+  /**
+   * Internal auto-sync mode: resolve `pdg` from the live index metadata only
+   * after acquiring its writer lock. An explicit `pdg` value always wins.
+   */
+  preserveExistingPdg?: boolean;
   /** Per-function source-line cap for worker-side CFG construction (#2081 M1).
    *  Forwarded to `PipelineOptions.pdgMaxFunctionLines`. No CLI flag in M1 —
    *  programmatic / server analyze-worker path only; the worker applies
@@ -469,8 +596,9 @@ export interface AnalyzeOptions {
   pdgEmitChunkSize?: number;
   /** Streamed structural graph emit (#2680). Honored only on a full rebuild
    *  (`force === true`). May also be enabled via `GITNEXUS_STREAM_GRAPH_EMIT`.
-   *  Trades community detection, process extraction and PDG taint summaries for
-   *  a ~2.9x reduction of in-memory graph heap. */
+   *  The sink answers a complete relationship read, so community detection,
+   *  process extraction, and PDG taint summaries still run; streaming reduces
+   *  in-memory graph heap (~2.9x) by keeping those edges on disk. */
   streamGraphEmit?: boolean;
   /**
    * Default branch threaded into generated AGENTS.md / CLAUDE.md so the
@@ -505,6 +633,13 @@ export interface AnalyzeOptions {
    */
   allowDuplicateName?: boolean;
   /**
+   * Join the shared store of this registered worktree (name or path), after
+   * checking the remote URL matches (#3352). Persisted through the registry.
+   */
+  shareWith?: string;
+  /** Leave the shared store and index into `<repo>/.gitnexus` (#3352). */
+  noShare?: boolean;
+  /**
    * Worker pool size override, threaded from the CLI `--workers` flag.
    * Forwarded to `PipelineOptions.workerPoolSize` so the parse phase
    * sizes the pool without `analyzeCommand` mutating `process.env`.
@@ -513,12 +648,27 @@ export interface AnalyzeOptions {
    */
   workerPoolSize?: number;
   /**
+   * Process-detection budget overrides (#3313). Threaded to
+   * `PipelineOptions` without mutating `process.env`. Unset fields fall
+   * back to `GITNEXUS_*` env, then shipped defaults / the dynamic
+   * `maxProcesses` formula.
+   */
+  maxProcesses?: number;
+  maxProcessBranching?: number;
+  maxProcessTraceDepth?: number;
+  maxEntryPointCandidates?: number;
+  /**
    * Extra fetch-wrapper function names to treat as HTTP consumers, forwarded to
    * `PipelineOptions.fetchWrappers` (#1589/#1852 residual). Sourced from the CLI
    * `.gitnexusrc` `fetchWrappers` list. `undefined`/empty leaves the route
    * consumer scan unchanged.
    */
   fetchWrappers?: string[];
+  /**
+   * Declared router-framework aliases and handler-wrapper callees, forwarded to
+   * `PipelineOptions` and stamped into meta so a changed value rebuilds Routes.
+   */
+  routeHookConfig?: RouteHookConfig;
   /**
    * Explicit local Spring Boot Actuator snapshot input (#2418), forwarded to
    * the Spring enrichment phase. Undefined keeps static-only analysis.
@@ -555,6 +705,106 @@ function recordLiveIndexMutationRisk(error: unknown): void {
   }
 }
 
+/**
+ * `String(value)` for a thrown value that never throws: the failure handler runs it
+ * before any cleanup, and an exotic throw (a null-prototype object, a throwing
+ * `toString`) must not abort that cleanup or mask the original failure.
+ */
+function describeThrown(value: unknown): string {
+  try {
+    return String(value);
+  } catch {
+    return '[unprintable thrown value]';
+  }
+}
+
+/**
+ * Where a failing write was going (#3530). A staged build is `staged-incremental`
+ * only while it is an atomic-incremental write: the #2409/#2841 escalation wipes
+ * the staging file and re-COPYs into it, which is a rebuild, and it stages with
+ * `GITNEXUS_ATOMIC_INCREMENTAL=0` as well — so naming the off-switch there would
+ * point at a knob with no effect.
+ */
+const stagedBuildModeOf = (staged: boolean, atomicIncrementalWrite: boolean): StagedBuildMode =>
+  !staged ? 'in-place' : atomicIncrementalWrite ? 'staged-incremental' : 'staged-rebuild';
+
+/**
+ * The diagnosis (#3529, #3530) for a classified analyze failure — its remedy and
+ * `Failure evidence — ` lines — or undefined when `failureMessage` is not one of
+ * those failures, so nothing else pays for the stats. Measures the index files,
+ * so call it BEFORE the database closes: closing can checkpoint the staging file,
+ * and a later stat would record the post-close size and make genuine growth look
+ * like a short file — the misreading the evidence exists to settle. Never throws.
+ */
+async function diagnoseClassifiedFailure(
+  failureMessage: string,
+  buildMode: StagedBuildMode,
+  targets: FailureEvidenceTargets,
+  checkpointsSince: CheckpointActivity,
+): Promise<string | undefined> {
+  const remedy =
+    maxDbSizeReachedRemedy(failureMessage, buildMode) ??
+    pastEofReadRemedy(failureMessage, buildMode);
+  if (!remedy) return undefined;
+  const evidenceLines = await collectFailureEvidence(targets, checkpointsSince);
+  // 0 is the pass-through sentinel for LadybugDB's native default, not a size.
+  const bufferPool = getEffectiveBufferPoolSize();
+  const configuredLine =
+    `configured max DB size ${LBUG_MAX_DB_SIZE} B, ` +
+    `buffer pool ${bufferPool === 0 ? "LadybugDB's native 80%-of-RAM default" : `${bufferPool} B`}`;
+  return [
+    remedy,
+    ...[...evidenceLines, configuredLine].map((line) => `Failure evidence — ${line}`),
+  ].join('\n');
+}
+
+/**
+ * What an analyze failure rethrows: `err` with `diagnosis` appended to its
+ * message, or a wrapper carrying it when `err` is not an Error.
+ *
+ * The message is the one channel every caller surfaces: `analyze --watch` wires
+ * no log sink unless GITNEXUS_VERBOSE=1 and the auto-sync worker launcher drops
+ * progress messages, yet both print the rethrown message. Appended in place, so
+ * the error keeps its identity and prototype (`instanceof` checks and live-mutation
+ * tracking key on the object), and after the native text, so classifiers anchored
+ * on it still match. Call it once per error so the diagnosis is appended once.
+ * Best effort: a throwing log sink or an unwritable `message` never replaces `err`.
+ */
+function attachFailureDiagnosis(
+  err: unknown,
+  failureMessage: string,
+  diagnosis: string | undefined,
+  log: (msg: string) => void,
+): unknown {
+  let failure: unknown = err;
+  const bestEffort = (deliver: () => void): void => {
+    try {
+      deliver();
+    } catch {
+      /* swallow — the caller rethrows `failure` */
+    }
+  };
+  if (diagnosis) {
+    bestEffort(() => {
+      const text = stripControlCharacters(diagnosis);
+      if (err instanceof Error) err.message = `${err.message}\n${text}`;
+      // A non-Error has no message to extend; wrap it so the diagnosis still travels.
+      else failure = new Error(`${failureMessage}\n${text}`, { cause: err });
+    });
+  } else if (
+    /max(?:imum)?(?: database| db)? size|database size limit|maxDBSize/i.test(failureMessage)
+  ) {
+    // A max-size message the engine worded differently keeps the generic hint.
+    bestEffort(() =>
+      log(
+        'The database size limit was reached. Set GITNEXUS_LBUG_MAX_DB_SIZE to a larger ' +
+          'byte limit before retrying analyze; retained complete embeddings can be reused.',
+      ),
+    );
+  }
+  return failure;
+}
+
 function formatMetaWriteFailureReason(err: unknown): string {
   return isReadOnlyFilesystemError(err)
     ? `${(err as Error).message} — storage may be read-only (#1549)`
@@ -570,6 +820,8 @@ export function analyzeFailureMayHaveMutatedLiveIndex(error: unknown): boolean {
 }
 
 export interface AnalyzeResult {
+  /** Exit-only graph phase awaiting its supervisor's verified publication. */
+  preparedGraph?: PreparedAnalysisHandoff;
   repoName: string;
   repoPath: string;
   /** The exact storage slot selected and validated for this analysis. */
@@ -583,6 +835,13 @@ export interface AnalyzeResult {
     embeddings?: number;
   };
   alreadyUpToDate?: boolean;
+  /**
+   * Keys of every rebuild reason this run collected (#3137), in collection
+   * order — including the non-forcing `escalated-full-write`. Empty when the
+   * run took the fast path, ran incrementally, or rebuilt only structurally
+   * (no git, no stored file hashes, an empty file list).
+   */
+  rebuildReasons: RebuildReasonKey[];
   /** The raw pipeline result — only populated when needed by callers (e.g. skill generation). */
   pipelineResult?: any;
   /** True when analyze only repaired FTS indexes and skipped pipeline re-analysis. */
@@ -659,6 +918,7 @@ import {
   DEFAULT_EMBEDDING_NODE_LIMIT,
 } from './embedding-mode.js';
 import type { GraphEmitManifest } from './lbug/graph-emit-sink.js';
+import { isConstrainedPdgBuild } from './analysis-resource-budget.js';
 
 /**
  * Relationships RESIDENT in the in-memory graph, excluding the PDG layers —
@@ -855,68 +1115,9 @@ export const collectBranchCacheKeys = async (
  * defaults so an explicit-default run compares equal to a default run
  * (`0` = unlimited is preserved as `0`). Pure + exported for testing.
  */
-type PdgOptions = Pick<
-  AnalyzeOptions,
-  | 'pdg'
-  | 'pdgMaxFunctionLines'
-  | 'pdgMaxEdgesPerFunction'
-  | 'pdgMaxReachingDefEdgesPerFunction'
-  | 'pdgMaxCdgEdgesPerFunction'
-  | 'pdgMaxTaintFindingsPerFunction'
-  | 'pdgMaxTaintHops'
-  | 'pdgMaxInterprocFindings'
-  | 'pdgMaxInterprocHops'
-  | 'pdgMaxInterprocEdges'
->;
-
-export const resolvePdgConfig = (options: PdgOptions): RepoMeta['pdg'] =>
-  options.pdg === true
-    ? {
-        maxFunctionLines: options.pdgMaxFunctionLines ?? DEFAULT_PDG_MAX_FUNCTION_LINES,
-        maxEdgesPerFunction: options.pdgMaxEdgesPerFunction ?? DEFAULT_MAX_CFG_EDGES_PER_FUNCTION,
-        maxReachingDefEdgesPerFunction:
-          options.pdgMaxReachingDefEdgesPerFunction ??
-          DEFAULT_PDG_MAX_REACHING_DEF_EDGES_PER_FUNCTION,
-        // #2085 M5: control-dependence cap. Absent on any pre-M5 (M2/M3/M4-era)
-        // stamp → the key-union pdgModeMismatch trips the first CDG-aware run
-        // over an existing `--pdg` index and forces the full writeback that
-        // materialises CDG edges for every file without `--force`.
-        maxCdgEdgesPerFunction:
-          options.pdgMaxCdgEdgesPerFunction ?? DEFAULT_PDG_MAX_CDG_EDGES_PER_FUNCTION,
-        // #2083 M3: taint caps + model identity. The key-union comparator in
-        // pdgModeMismatch picks these up structurally — an M2-era stamp lacks
-        // all three, so the first M3 run over an M2 `--pdg` index trips a full
-        // writeback that populates TAINTED/SANITIZES rows without `--force`.
-        maxTaintFindingsPerFunction:
-          options.pdgMaxTaintFindingsPerFunction ?? DEFAULT_PDG_MAX_TAINT_FINDINGS_PER_FUNCTION,
-        maxTaintHops: options.pdgMaxTaintHops ?? DEFAULT_PDG_MAX_TAINT_HOPS,
-        // #2084 review P1-3: cross-function caps. Absent on an M3-era stamp →
-        // pdgModeMismatch trips the first run that adds them (key-union),
-        // forcing the full writeback that re-materialises TAINT_PATH bounded.
-        maxInterprocFindings: options.pdgMaxInterprocFindings ?? DEFAULT_PDG_MAX_INTERPROC_FINDINGS,
-        maxInterprocHops: options.pdgMaxInterprocHops ?? DEFAULT_MAX_INTERPROC_HOPS,
-        maxInterprocEdges: options.pdgMaxInterprocEdges ?? DEFAULT_PDG_MAX_INTERPROC_EDGES,
-        // Built-in model digest (KTD7/R7): persisted findings must never
-        // outlive the model that produced them — ANY model-content change
-        // ships as a new digest and repopulates the taint edges.
-        taintModelVersion,
-        // #2201 review R3: reaching-defs solver identity. The SSA-sparse rewrite
-        // computes full facts for deep-loop functions the dense worklist used to
-        // truncate to empty, so an existing `--pdg` index carries stale-truncated
-        // REACHING_DEF rows. Absent on any pre-#2201 stamp → the key-union
-        // pdgModeMismatch trips on the first upgraded run and forces the full
-        // writeback that recomputes the fuller coverage (no `--force` needed).
-        // Bump this tag on any future change to which facts the solver emits.
-        reachingDefSolver: 'ssa-sparse-v1',
-        // PDG FU-C: this run records CALL_SUMMARY return-value-ascent edges.
-        // Absent on any pre-FU-C (v3) stamp → the key-union pdgModeMismatch trips
-        // the first FU-C-aware run over an existing `--pdg` index and forces the
-        // full writeback that materialises CALL_SUMMARY edges without `--force`;
-        // and `impact`'s PDG mode reads its absence to note "no return-value
-        // ascent (re-index for CALL_SUMMARY)" on a v3 index (intra slice intact).
-        hasCallSummary: true,
-      }
-    : undefined;
+// PdgOptions, resolvePdgConfig, and pdgModeMismatch live in
+// ./analyze-write-preflight.ts and are re-exported above so CLI and core share
+// the exact same configuration and mismatch logic.
 
 /**
  * Whether streaming/chunked PDG graph emit (#2202) engages this run.
@@ -1001,34 +1202,7 @@ export const resolvePdgEmitChunkSize = (options: {
  * freshly built CFG layer, on→off would strand zombie BasicBlocks — so the
  * caller forces a full writeback. Pure + exported for testing.
  */
-export const pdgModeMismatch = (recorded: RepoMeta['pdg'], options: PdgOptions): boolean => {
-  const requested = resolvePdgConfig(options);
-  if (!requested && !recorded) return false;
-  if (!requested || !recorded) return true;
-  // Structural comparison over the KEY UNION of both resolved records — not a
-  // hand-maintained field list. Both sides come fully resolved from
-  // resolvePdgConfig, so any new emit-affecting knob added there joins the
-  // comparison automatically (M1's hand-extended comparator was the trap this
-  // closes: a knob it missed would silently strand a stale projection). It is
-  // also what makes the M1→M2 upgrade work with zero extra code: an M1-era
-  // stamp lacks maxReachingDefEdgesPerFunction, so `4000 !== undefined` trips
-  // a full writeback that populates REACHING_DEF rows without `--force`.
-  const reqRecord = requested as Record<string, unknown>;
-  const recRecord = recorded as Record<string, unknown>;
-  // INVARIANT: every value stamped by resolvePdgConfig MUST be a SCALAR (string /
-  // number / boolean). This comparison is a shallow `!==`, so an OBJECT or ARRAY
-  // value would compare by REFERENCE — two structurally-equal values from
-  // different runs would always be `!==`, tripping pdgModeMismatch on every
-  // re-analyze and forcing a needless full writeback. e.g. do NOT change
-  // `hasCallSummary: true` to a per-language object like `{ ts: true, ... }`; keep
-  // any diagnostic refinement in the impact CONSUMER (see pdg-impact.ts
-  // assemblePdgImpactResult, which reports empty ascent from the persisted
-  // CALL_SUMMARY data), not in this version discriminator.
-  for (const key of new Set([...Object.keys(reqRecord), ...Object.keys(recRecord)])) {
-    if (reqRecord[key] !== recRecord[key]) return true;
-  }
-  return false;
-};
+// pdgModeMismatch is re-exported from ./analyze-write-preflight.ts above.
 
 /**
  * The storage paths + resolved branch placement a run will write to. Computed
@@ -1036,17 +1210,23 @@ export const pdgModeMismatch = (recorded: RepoMeta['pdg'], options: PdgOptions):
  * directory (#2658). `metaDir` — not `getStoragePaths(repoPath, options.branch)`
  * — is the lock scope: a `--branch X` that owns the flat slot resolves to the
  * flat `.gitnexus`, so scoping off the raw option would lock the wrong dir.
+ * `rejectedDetectedBranch` is log-only (the detect-reject warning after lock
+ * settle); it does not change placement.
  */
 interface WriteTarget {
   storagePath: string;
   repoHasGit: boolean;
   currentCommit: string;
   checkedOutBranch: string | null;
+  /** Raw checkout name when git returned one the branch-name rules reject. */
+  rejectedDetectedBranch: string | null;
   branchLabel: string | null;
   placement: { branch?: string };
   lbugPath: string;
   metaPath: string;
   metaDir: string;
+  /** Set when this checkout writes into a shared sibling store (#3352). */
+  sharedStore?: SharedStoreLayout;
 }
 
 /**
@@ -1057,25 +1237,29 @@ interface WriteTarget {
  * that failure still surfaces before any lock is taken.
  */
 async function resolveWriteTarget(repoPath: string, options: AnalyzeOptions): Promise<WriteTarget> {
-  // `storagePath` is ALWAYS the flat `.gitnexus` — content-addressed caches
-  // (parse-cache, parsedfile-store) and kuzu-migration cleanup live there and
-  // are shared across branches (#2106 KTD7). Always re-run requireStoragePath:
-  // a cached path string must not skip ownership (STORAGE_PATH can move to a
-  // foreign slot while the lock is waited out). `--force` may adopt a
-  // repository-local foreign slot; the non-force set stays ANALYZE_STORAGE.
-  const storagePath = await requireStoragePath(
+  const { explicitStorage, sharedStore, storageRequirements } = await resolveAnalyzeStorageSlot(
     repoPath,
-    options.force ? ANALYZE_FORCE_STORAGE_REQUIREMENTS : ANALYZE_STORAGE_REQUIREMENTS,
+    options,
   );
+  const storagePath = explicitStorage
+    ? await requireRegisteredStoragePath(
+        { path: repoPath, storagePath: explicitStorage },
+        storageRequirements,
+      )
+    : await requireStoragePath(repoPath, storageRequirements);
   const repoHasGit = hasGitDir(repoPath);
-  const currentCommit = repoHasGit ? getCurrentCommit(repoPath) : '';
+  const checkout = repoHasGit ? getCurrentCheckout(repoPath) : { commit: '', branch: null };
+  const currentCommit = checkout.commit;
   // Normalize the auto-detected branch the same way an explicit `--branch` is
   // validated (#2106 R1): a git ref the branch-name rules forbid becomes `null`
   // → the flat slot, matching that a later `--branch <that-ref>` query would
   // also be rejected. A normal ref round-trips index-time/query-time labels.
-  const checkedOutBranch = repoHasGit
-    ? (sanitizeDetectedBranch(getCurrentBranch(repoPath)) ?? null)
-    : null;
+  // Keep the raw rejected name so `runFullAnalysis` can warn once after the
+  // lock settles. Detached / non-git / empty detect stay `null` here and silent.
+  const rawDetectedBranch = checkout.branch;
+  const checkedOutBranch = sanitizeDetectedBranch(rawDetectedBranch) ?? null;
+  const rejectedDetectedBranch =
+    rawDetectedBranch != null && checkedOutBranch === null ? rawDetectedBranch : null;
   // Analyze indexes the working tree, not an arbitrary ref. An explicit
   // `--branch X` while a DIFFERENT branch Y is checked out would write Y's
   // content into X's slot, corrupting X (#2106). Refuse the mismatch. Detached
@@ -1090,17 +1274,25 @@ async function resolveWriteTarget(repoPath: string, options: AnalyzeOptions): Pr
   const placement = options.branch
     ? await resolveBranchPlacement(repoPath, branchLabel, storagePath)
     : {};
-  const { lbugPath, metaPath } = getStoragePaths(repoPath, placement.branch, storagePath);
+  const paths = getStoragePaths(repoPath, placement.branch, storagePath);
+  const { metaPath } = paths;
+  // Owned generation files stay writable in place. Only an immutable shared
+  // commit pointer resolves to a fresh slot-local write target.
+  const lbugPath = storeRootOfCheckoutSlot(storagePath)
+    ? resolveGraphWritePath(path.dirname(metaPath))
+    : paths.lbugPath;
   return {
     storagePath,
     repoHasGit,
     currentCommit,
     checkedOutBranch,
+    rejectedDetectedBranch,
     branchLabel,
     placement,
     lbugPath,
     metaPath,
     metaDir: path.dirname(metaPath),
+    sharedStore,
   };
 }
 
@@ -1114,6 +1306,263 @@ async function removeColdParseRebuildDir(
   } catch (err) {
     if (!ignoreErrors) throw err;
   }
+}
+
+interface ParseIdentityRun {
+  resolve(): ParseCacheIdentityResolution;
+  /** Slot-owned staging parent; includes any late writes to a retired run's child. */
+  storagePath?: string;
+}
+
+async function retainsPreparedGraph(metadataDirectory: string): Promise<boolean> {
+  return fs.lstat(path.join(metadataDirectory, 'analysis-publication.json')).then(
+    () => true,
+    (error: NodeJS.ErrnoException) => error.code !== 'ENOENT',
+  );
+}
+
+/** Preview the registry's existing name precedence without advancing freshness.
+ * The continuation checks it again under the slot lock before publication. */
+async function preparedAnalysisName(repoPath: string, options: AnalyzeOptions): Promise<string> {
+  if (options.registryName !== undefined) return options.registryName;
+  const existing = findRegistryEntryByRepoPath(await readRegistry(), repoPath);
+  const inferred = getInferredRepoName(repoPath);
+  if (
+    existing &&
+    existing.name !== path.basename(path.resolve(existing.path)) &&
+    existing.name !== inferred &&
+    existing.name !== path.basename(resolveRepoIdentityRoot(existing.path))
+  )
+    return existing.name;
+  return inferred ?? path.basename(resolveRepoIdentityRoot(repoPath));
+}
+
+async function recoverPreparedGraph(
+  target: WriteTarget,
+  repoPath: string,
+  options: AnalyzeOptions,
+  log: (message: string) => void,
+): Promise<RepoMeta | undefined> {
+  const prepared = await retainsPreparedGraph(target.metaDir);
+  if (prepared && !(await readPreparedAnalysis(target.metaDir))) return undefined;
+  // Publication removes the graph receipt before the optional cache is merged.
+  // Recover that crash window using only the currently published generation.
+  const alreadyPublished = prepared ? undefined : await loadMeta(target.metaDir);
+  let pendingCache: Awaited<ReturnType<typeof loadAnalysisParseCache>>;
+  if (!prepared) {
+    if (!alreadyPublished?.graphGeneration || alreadyPublished.incrementalInProgress)
+      return undefined;
+    try {
+      pendingCache = await loadAnalysisParseCache(target.metaDir, alreadyPublished);
+    } catch (error) {
+      log(`Warning: could not recover the prepared parse cache (${(error as Error).message}).`);
+      return undefined;
+    }
+    if (!pendingCache) return undefined;
+  }
+  if (!options.resources) throw new Error('Graph publication requires admitted resources');
+  const metadata =
+    alreadyPublished ??
+    (await publishPreparedAnalysis(target.metaDir, {
+      saveMetadata: (meta) => saveMeta(target.metaDir, meta),
+      verify: async (file, meta) => {
+        if (meta.repoPath !== repoPath)
+          throw new Error('Prepared graph belongs to another checkout');
+        const { drainEmbeddingSidecarForAnalysis } =
+          await import('./embeddings/embedding-sidecar-client.js');
+        await drainEmbeddingSidecarForAnalysis();
+        await drainAnalysisNativeResources();
+        const { verifyPublishedAnalysisGraph } = await import('./analysis-graph-verification.js');
+        await verifyPublishedAnalysisGraph(file, meta, {
+          bufferPoolBytes: options.resources!.parse.graphPoolBytes,
+          threads: options.resources!.parse.nativeThreads,
+        });
+      },
+    }));
+  if (!metadata) throw new Error('Prepared graph disappeared under its writer lock');
+  await registerRepo(repoPath, metadata, {
+    name: options.registryName,
+    allowDuplicateName: options.allowDuplicateName,
+    branch: target.placement.branch,
+    storagePath: target.storagePath,
+  });
+  try {
+    const cache = pendingCache ?? (await loadAnalysisParseCache(target.metaDir, metadata));
+    if (cache)
+      await publishAnalysisParseCache(cache, {
+        storagePath: target.storagePath,
+        metadataDirectory: target.metaDir,
+        cacheRoot: target.sharedStore?.cachesDir ?? target.storagePath,
+        publishedGeneration: metadata.graphGeneration?.id,
+        sharedStore: target.sharedStore,
+        collectBranchKeys: collectBranchCacheKeys,
+        log,
+      });
+  } catch (error) {
+    log(
+      `Warning: could not publish the prepared parse cache (${(error as Error).message}); continuing.`,
+    );
+  }
+  return metadata;
+}
+
+/** Complete an exit-only writer's exact attempt, without invoking the parser or
+ * regenerating context/skills. The launcher must wait for actual process exit
+ * before starting this continuation in its separately admitted process. */
+export async function continuePreparedAnalysis(
+  handoff: PreparedAnalysisHandoff,
+  writerPid: number,
+  options: AnalyzeOptions,
+  callbacks: AnalyzeCallbacks,
+  signal?: AbortSignal,
+): Promise<RepoMeta> {
+  const resources = options.resources;
+  if (!resources) throw new Error('Graph continuation requires admitted resources');
+  const log = (message: string) => callbacks.onLog?.(stripControlCharacters(message));
+  // Publication resolves the target before locking and again under the lock.
+  // Retain that verified target for its callbacks; an extra snapshot here is
+  // overwritten before use and adds synchronous Git probes to every handoff.
+  let target: Awaited<ReturnType<typeof resolveWriteTarget>>;
+  const resolveTarget = async (): Promise<AnalysisPhaseTarget> => {
+    target = await resolveWriteTarget(handoff.repoPath, options);
+    return {
+      repoPath: handoff.repoPath,
+      storagePath: target.storagePath,
+      metadataDirectory: target.metaDir,
+      repoName: await preparedAnalysisName(handoff.repoPath, options),
+      commit: target.currentCommit,
+    };
+  };
+  const finalize = async (metadata: RepoMeta): Promise<RepoMeta> => {
+    const prior = options.noShare ? await optedInSlotToLeave(handoff.repoPath) : undefined;
+    await registerRepo(handoff.repoPath, metadata, {
+      name: options.registryName,
+      allowDuplicateName: options.allowDuplicateName,
+      branch: target.placement.branch,
+      storagePath: target.storagePath,
+    });
+    if (!target.placement.branch && target.branchLabel) {
+      try {
+        await adoptFlatBranchLabel(handoff.repoPath, target.branchLabel, target.storagePath);
+      } catch (error) {
+        log(`Warning: could not sync the workspace branch label (${(error as Error).message}).`);
+      }
+    }
+    if (target.sharedStore && !target.placement.branch) {
+      await publishSharedGraph(target.sharedStore, handoff.repoPath, target.currentCommit, log, {
+        name: options.registryName,
+        allowDuplicateName: options.allowDuplicateName,
+      });
+    } else if (!target.sharedStore) {
+      if (prior) await leaveSharedStore(handoff.repoPath, prior, target.storagePath, log);
+      else await registerLeftStore(handoff.repoPath, target.storagePath);
+    }
+    if (options.noShare) await setShareOptOut(handoff.repoPath, true);
+    else if (options.shareWith) await setShareOptOut(handoff.repoPath, false);
+    return (await loadMeta(target.metaDir)) ?? metadata;
+  };
+  let metadata = await publishAnalysisAfterProcessExit(handoff, writerPid, {
+    resolveTarget,
+    saveMetadata: (meta) => saveMeta(target.metaDir, meta),
+    verify: async (file, meta) => {
+      const { drainEmbeddingSidecarForAnalysis } =
+        await import('./embeddings/embedding-sidecar-client.js');
+      await drainEmbeddingSidecarForAnalysis();
+      await drainAnalysisNativeResources();
+      const { verifyPublishedAnalysisGraph } = await import('./analysis-graph-verification.js');
+      await verifyPublishedAnalysisGraph(file, meta, {
+        bufferPoolBytes: resources.embedding.graphPoolBytes,
+        threads: resources.embedding.nativeThreads,
+      });
+    },
+    finalizeGraph: async (meta) => {
+      const published = await finalize(meta);
+      try {
+        const cache = await loadAnalysisParseCache(target.metaDir, published);
+        if (cache)
+          await publishAnalysisParseCache(cache, {
+            storagePath: target.storagePath,
+            metadataDirectory: target.metaDir,
+            cacheRoot: target.sharedStore?.cachesDir ?? target.storagePath,
+            publishedGeneration: published.graphGeneration?.id,
+            sharedStore: target.sharedStore,
+            collectBranchKeys: collectBranchCacheKeys,
+            log,
+          });
+        await removeColdParseRebuildDir(getColdParseRebuildDir(target.metaDir), false);
+      } catch (error) {
+        log(`Warning: could not publish the prepared parse cache (${(error as Error).message}).`);
+      }
+      callbacks.onProgress('graph-ready', 90, 'Graph published', { graphPhase: 'ready' });
+      if (
+        !_deriveEmbeddingMode(options, published.stats?.embeddings ?? 0).shouldGenerateEmbeddings &&
+        !published.embeddingJob &&
+        !published.embeddingCheckpoint
+      )
+        await callbacks.onGraphPublished?.();
+      return published;
+    },
+    signal,
+    log,
+    onWaitStart: () => callbacks.onProgress('lock', 0, 'Waiting to publish the prepared graph…'),
+  });
+  const generate = _deriveEmbeddingMode(
+    options,
+    metadata.stats?.embeddings ?? 0,
+  ).shouldGenerateEmbeddings;
+  if (generate || metadata.embeddingJob || metadata.embeddingCheckpoint) {
+    signal?.throwIfAborted();
+    const lock = await acquireAnalysisSlotLock(handoff.metadataDirectory, { sweep: false, log });
+    try {
+      requireExclusiveIndexLock(lock, 'Embedding continuation requires exclusive index ownership');
+      const current = await resolveTarget();
+      for (const key of [
+        'repoPath',
+        'storagePath',
+        'metadataDirectory',
+        'repoName',
+        'commit',
+      ] as const)
+        if (current[key] !== handoff[key])
+          throw new Error('Analysis target changed before embedding; retry analysis.');
+      const { runAnalysisEmbeddingPhase } = await import('./analysis-embedding-phase.js');
+      metadata = await runAnalysisEmbeddingPhase({
+        metadataDirectory: target.metaDir,
+        graphPath: resolveGraphPath(target.metaDir),
+        resources,
+        callbacks,
+        nodeLimit: options.embeddingsNodeLimit,
+        expectedGeneration: handoff.publicationId,
+        signal,
+      });
+      metadata = await finalize(metadata);
+      // The graph writer deliberately retained staging files across its exit.
+      // Reclaim them only after the replacement vectors are published, while
+      // still holding the ordinary slot lock.
+      sweepStagingArtifacts(target.metaDir, log);
+    } finally {
+      lock.release();
+    }
+  }
+  callbacks.onProgress('done', 100, 'Done', { graphPhase: 'ready' });
+  return metadata;
+}
+
+function effectiveParseCacheIdentity(
+  identity: ParseCacheIdentity,
+  options: Pick<AnalyzeOptions, 'pdg' | 'pdgMaxFunctionLines'>,
+): NonNullable<RepoMeta['parseCacheIdentity']> {
+  return {
+    base: identity.base,
+    ...(options.pdg === true
+      ? {
+          pdg: {
+            identity: identity.pdg,
+            maxFunctionLines: options.pdgMaxFunctionLines ?? DEFAULT_PDG_MAX_FUNCTION_LINES,
+          },
+        }
+      : {}),
+  };
 }
 
 /**
@@ -1136,11 +1585,22 @@ export async function runFullAnalysis(
   callbacks: AnalyzeCallbacks,
   runnerIdentityAtBootstrap?: AnalyzerRunnerIdentity,
 ): Promise<AnalyzeResult> {
+  callbacks.signal?.throwIfAborted();
+  if (options.graphPublication && !options.resources)
+    throw new Error('Graph publication requires admitted resources');
+  if (options.graphPublication === 'after-exit' && !options.skipNativeCloseOnExit)
+    throw new Error('Deferred publication requires an exit-only graph writer');
+  if (options.graphPublication === 'inline' && options.skipNativeCloseOnExit)
+    throw new Error('Inline publication requires physical native release');
   // Validate operator-provided FTS config before anything else — a typo fails
   // here in ms, without taking the lock. (createSearchFTSIndexes reuses the
   // cached value via getSearchFTSStemmer.)
   if (options.repairFts && resolveFtsDisableReason(options.skipFts)) {
     throw new Error('--repair-fts cannot be used with --skip-fts or GITNEXUS_SKIP_FTS=1.');
+  }
+  // --drop-embeddings forces a full rebuild, which the FTS-only path never runs.
+  if (options.repairFts && options.dropEmbeddings) {
+    throw new Error('--repair-fts cannot be used with --drop-embeddings.');
   }
   initialiseSearchFTSStemmer();
   initialiseSearchFTSCjkSegmentation();
@@ -1153,66 +1613,364 @@ export async function runFullAnalysis(
   invalidateNodeWorkspacePackages(repoPath);
 
   const log = (msg: string) => callbacks.onLog?.(stripControlCharacters(msg));
+  let parseIdentityResolution: ParseCacheIdentityResolution | undefined;
+  const parseRun: ParseIdentityRun = {
+    // Lazy so FTS-only repair neither inspects nor restamps parser provenance.
+    resolve: () => (parseIdentityResolution ??= resolveParseCacheIdentity(import.meta.url)),
+  };
   const acquireOpts = {
     log,
+    // Resolve and validate the canonical slot under the lock before cleanup.
+    sweep: false,
     onWaitStart: () =>
       callbacks.onProgress('lock', 0, 'Waiting for another analyze to finish on this index…'),
   };
 
   let writeTarget = await resolveWriteTarget(repoPath, options);
-  let lock = await acquireIndexLock(writeTarget.metaDir, acquireOpts);
-  try {
-    requireExclusiveIndexLock(
-      lock,
-      `Cannot acquire the index lock at ${writeTarget.metaDir}; refusing an unlocked analysis.`,
-    );
-    // #2658 review H2: acquireIndexLock can wait up to the timeout ceiling,
-    // during which git HEAD/branch — and thus the resolved write slot — may
-    // change (a commit lands, a branch is switched, or another writer adopts the
-    // flat slot). The pre-wait snapshot must NOT be reused: re-resolve UNDER the
-    // lock so the freshness check (`existingMeta.lastCommit === currentCommit`)
-    // and the meta stamps see current git state, honoring the module's "re-check
-    // freshness after acquiring" contract. If the slot itself moved we hold the
-    // WRONG lock — release and re-acquire the correct one. Bounded so a
-    // pathologically churning checkout can't loop forever; after the cap we
-    // proceed on the current lock. The loop is INSIDE the try so a re-resolve
-    // that throws (e.g. a `--branch` that stopped matching the now-switched
-    // checkout) still releases the held lock via `finally` (no leak).
-    const MAX_RELOCK = 3;
-    for (let attempt = 0; attempt < MAX_RELOCK; attempt++) {
-      // Never pass the pre-lock storagePath as already-validated: requireStoragePath
-      // must run again under the lock so a now-foreign slot aborts (and finally
-      // still releases the lock).
-      const fresh = await resolveWriteTarget(repoPath, options);
-      if (fresh.metaDir === writeTarget.metaDir) {
-        writeTarget = fresh; // same slot — adopt the freshly-read commit/branch/placement
-        break;
-      }
-      log(
-        `Index write target moved while waiting for the lock ` +
-          `(${writeTarget.metaDir} → ${fresh.metaDir}); re-acquiring the correct slot.`,
-      );
-      lock.release();
-      writeTarget = fresh;
-      lock = await acquireIndexLock(fresh.metaDir, acquireOpts);
+  const preflightMeta = await loadMeta(writeTarget.metaDir).catch(() => null);
+  const preflightVerdict = evaluateAnalyzeWriteNeed({
+    existingMeta: preflightMeta,
+    currentCommit: writeTarget.currentCommit,
+    storagePath: writeTarget.storagePath,
+    graphPath: writeTarget.placement.branch
+      ? writeTarget.lbugPath
+      : resolveGraphPath(writeTarget.storagePath),
+    options,
+    contentRetention,
+    cjkSegmentation: getSearchFTSCjkSegmentation(),
+    processDetectionBudget: resolveProcessDetectionBudget(
+      {
+        maxProcesses: options.maxProcesses,
+        maxProcessBranching: options.maxProcessBranching,
+        maxProcessTraceDepth: options.maxProcessTraceDepth,
+        maxEntryPointCandidates: options.maxEntryPointCandidates,
+      },
+      process.env,
+    ),
+  });
+  if (preflightVerdict.needsWrite === true) {
+    await probeStoragePathWritable(writeTarget.storagePath);
+    if (writeTarget.metaDir !== writeTarget.storagePath) {
+      await probeStoragePathWritable(writeTarget.metaDir);
+    }
+  }
+  let lock = await acquireAnalysisSlotLock(writeTarget.metaDir, acquireOpts);
+  let retainParseStage = false;
+  return withEmbeddingSpillScope(async () => {
+    try {
       requireExclusiveIndexLock(
         lock,
-        `Cannot acquire the index lock at ${fresh.metaDir}; refusing an unlocked analysis.`,
+        `Cannot acquire the index lock at ${writeTarget.metaDir}; refusing an unlocked analysis.`,
       );
-      if (attempt === MAX_RELOCK - 1) {
-        log('Index write target still moving after repeated re-acquire; proceeding on this lock.');
+      // #2658 review H2: acquireIndexLock can wait up to the timeout ceiling,
+      // during which git HEAD/branch — and thus the resolved write slot — may
+      // change (a commit lands, a branch is switched, or another writer adopts the
+      // flat slot). The pre-wait snapshot must NOT be reused: re-resolve UNDER the
+      // lock so the freshness check (`existingMeta.lastCommit === currentCommit`)
+      // and the meta stamps see current git state, honoring the module's "re-check
+      // freshness after acquiring" contract. If the slot itself moved we hold the
+      // WRONG lock — release and re-acquire the correct one. Bounded so a
+      // pathologically churning checkout can't loop forever; after the cap we
+      // proceed on the current lock. The loop is INSIDE the try so a re-resolve
+      // that throws (e.g. a `--branch` that stopped matching the now-switched
+      // checkout) still releases the held lock via `finally` (no leak).
+      const MAX_RELOCK = 3;
+      for (let attempt = 0; attempt < MAX_RELOCK; attempt++) {
+        // Never pass the pre-lock storagePath as already-validated: requireStoragePath
+        // must run again under the lock so a now-foreign slot aborts (and finally
+        // still releases the lock).
+        const fresh = await resolveWriteTarget(repoPath, options);
+        if (fresh.metaDir === writeTarget.metaDir) {
+          writeTarget = fresh; // same slot — adopt the freshly-read commit/branch/placement
+          break;
+        }
+        log(
+          `Index write target moved while waiting for the lock ` +
+            `(${writeTarget.metaDir} → ${fresh.metaDir}); re-acquiring the correct slot.`,
+        );
+        lock.release();
+        writeTarget = fresh;
+        lock = await acquireAnalysisSlotLock(fresh.metaDir, acquireOpts);
+        requireExclusiveIndexLock(
+          lock,
+          `Cannot acquire the index lock at ${fresh.metaDir}; refusing an unlocked analysis.`,
+        );
+        if (attempt === MAX_RELOCK - 1) {
+          log(
+            'Index write target still moving after repeated re-acquire; proceeding on this lock.',
+          );
+        }
       }
+      if (writeTarget.rejectedDetectedBranch) {
+        log(
+          `Warning: checkout "${formatRejectedBranchForLog(writeTarget.rejectedDetectedBranch)}" is not a usable index label; continuing.`,
+        );
+      }
+      if (options.graphPublication === 'auto') {
+        const prior = await loadMeta(writeTarget.metaDir);
+        const separate = Boolean(
+          (await retainsPreparedGraph(writeTarget.metaDir)) ||
+          prior?.graphGeneration ||
+          prior?.embeddingJob ||
+          (!options.dropEmbeddings && prior?.embeddingCheckpoint) ||
+          _deriveEmbeddingMode(options, prior?.stats?.embeddings ?? 0).shouldGenerateEmbeddings,
+        );
+        options = {
+          ...options,
+          graphPublication: separate
+            ? options.skipNativeCloseOnExit
+              ? 'after-exit'
+              : 'inline'
+            : undefined,
+        };
+      }
+      // Only this canonical slot is locked. Its deterministic parser stage
+      // can only belong to an interrupted predecessor; sibling stages live
+      // under their own meta directories and must remain untouched. Reclaim
+      // before freshness/FTS-only early returns as well as parsing runs.
+      const slotToLeave = options.noShare ? await optedInSlotToLeave(repoPath) : undefined;
+      if (options.graphPublication) {
+        const recovered = await recoverPreparedGraph(writeTarget, repoPath, options, log);
+        if (recovered?.graphPath)
+          writeTarget = {
+            ...writeTarget,
+            lbugPath: resolveGraphWritePath(writeTarget.metaDir),
+          };
+      }
+      await removeColdParseRebuildDir(getColdParseRebuildDir(writeTarget.metaDir), false);
+      const flatShared = writeTarget.placement.branch ? undefined : writeTarget.sharedStore;
+      if (flatShared) {
+        await seedSharedSlot(flatShared, repoPath, log, (meta) => {
+          if (options.repairFts) return true;
+          const resolved = parseRun.resolve();
+          const pdg = pdgForExistingIndex(options, meta);
+          return (
+            resolved.ok &&
+            isDeepStrictEqual(
+              meta.parseCacheIdentity,
+              effectiveParseCacheIdentity(resolved.identity, { ...options, pdg }),
+            )
+          );
+        });
+      }
+      sweepStagingArtifacts(writeTarget.metaDir, log);
+      if (options.dropEmbeddings) {
+        const prior = await loadMeta(writeTarget.metaDir);
+        if (prior) {
+          const { reclaimAnalysisArtifacts } =
+            await import('../storage/analysis-artifact-cleanup.js');
+          await reclaimAnalysisArtifacts(writeTarget.metaDir, prior, undefined, log, true);
+        }
+        // The rebuild this implies is a collected `drop-embeddings` reason in
+        // runFullAnalysisInner, not a `force` rebind that reads as `--force`.
+      }
+      const result = await runFullAnalysisInner(
+        repoPath,
+        options,
+        callbacks,
+        writeTarget,
+        contentRetention,
+        parseRun,
+        runnerIdentityAtBootstrap,
+      );
+      if (result.preparedGraph) {
+        retainParseStage = true;
+        return result;
+      }
+      if (flatShared) {
+        await publishSharedGraph(flatShared, repoPath, writeTarget.currentCommit, log, {
+          name: options.registryName,
+          allowDuplicateName: options.allowDuplicateName,
+        });
+      } else if (!writeTarget.sharedStore) {
+        // Also for a `--branch` run routed to a local branch sub-slot: the
+        // checkout still leaves the store.
+        // Leaving a store (`--no-share`, or sharing turned off): the up-to-date
+        // path does not re-register, so point the registry at the new storage
+        // before the old slot goes away.
+        if (slotToLeave) {
+          await leaveSharedStore(repoPath, slotToLeave, writeTarget.storagePath, log);
+        } else {
+          await registerLeftStore(repoPath, writeTarget.storagePath);
+        }
+      }
+      // A clone that left stays out of sibling stores until `--share-with`.
+      if (options.noShare) await setShareOptOut(repoPath, true);
+      else if (options.shareWith) await setShareOptOut(repoPath, false);
+      if (
+        options.graphPublication === 'inline' ||
+        (options.graphPublication === 'after-exit' && result.alreadyUpToDate)
+      ) {
+        let published = await loadMeta(writeTarget.metaDir);
+        const generate = _deriveEmbeddingMode(
+          options,
+          published?.stats?.embeddings ?? 0,
+        ).shouldGenerateEmbeddings;
+        if (published && (generate || published.embeddingJob || published.embeddingCheckpoint)) {
+          if (flatShared && !published.graphGeneration) {
+            if (!(await ensurePrivateSharedGraph(writeTarget.metaDir, log)))
+              throw new Error('The shared graph is unavailable; re-run analyze to rebuild it.');
+            published = (await loadMeta(writeTarget.metaDir)) ?? published;
+          }
+          const { runAnalysisEmbeddingPhase } = await import('./analysis-embedding-phase.js');
+          const metadata = await runAnalysisEmbeddingPhase({
+            metadataDirectory: writeTarget.metaDir,
+            graphPath: resolveGraphPath(writeTarget.metaDir, published),
+            resources: options.resources!,
+            callbacks,
+            nodeLimit: options.embeddingsNodeLimit,
+            expectedGeneration: published.graphGeneration?.id,
+            signal: callbacks.signal,
+          });
+          // A matching completed artifact performs no writes. Preserve the
+          // graph's no-op result and avoid republishing identical registry and
+          // shared-store metadata on every cached embedding invocation.
+          const unchangedVectors =
+            result.alreadyUpToDate &&
+            !published.embeddingJob &&
+            !published.embeddingCheckpoint &&
+            published.vectorGeneration &&
+            metadata.vectorGeneration?.identity === published.vectorGeneration.identity;
+          if (!unchangedVectors) {
+            await registerRepo(repoPath, metadata, {
+              name: options.registryName,
+              allowDuplicateName: options.allowDuplicateName,
+              branch: writeTarget.placement.branch,
+              storagePath: writeTarget.storagePath,
+            });
+            if (flatShared)
+              await publishSharedGraph(flatShared, repoPath, writeTarget.currentCommit, log, {
+                name: options.registryName,
+                allowDuplicateName: options.allowDuplicateName,
+              });
+            result.alreadyUpToDate = false;
+          }
+          result.stats = metadata.stats ?? {};
+          callbacks.onProgress('done', 100, 'Done', {
+            graphPhase: 'ready',
+            embeddingProgress: {
+              phase:
+                metadata.vectorGeneration?.graphGeneration === metadata.graphGeneration?.id &&
+                !metadata.embeddingJob &&
+                metadata.vectorGeneration
+                  ? 'ready'
+                  : metadata.stats?.embeddings
+                    ? 'preserved'
+                    : 'unverified',
+            },
+          });
+        } else {
+          await callbacks.onGraphPublished?.();
+        }
+      }
+      return result;
+    } finally {
+      // Readers opened after analyze must not inherit its smaller write budget.
+      setBufferPoolSizeHint(undefined);
+      if (options.graphPublication && !retainParseStage) {
+        // A close/publication failure can occur after the durable handoff was
+        // written but before an AnalyzeResult is returned. Preserve its cache
+        // even when the receipt itself is unreadable.
+        retainParseStage = await retainsPreparedGraph(writeTarget.metaDir);
+      }
+      if (!retainParseStage) await removeColdParseRebuildDir(parseRun.storagePath, true);
+      discardScopedEmbeddingSpills();
+      lock.release();
     }
-    return await runFullAnalysisInner(
-      repoPath,
-      options,
-      callbacks,
-      writeTarget,
-      contentRetention,
-      runnerIdentityAtBootstrap,
-    );
-  } finally {
-    lock.release();
+  });
+}
+
+function scannedPathDigest(paths: string[]): string {
+  // Preserve code-unit order so persisted digests do not depend on the host locale.
+  const inputs = paths
+    .filter((rel) => !isGitNexusManagedPath(rel))
+    .sort((left, right) => {
+      if (left < right) return -1;
+      if (left > right) return 1;
+      return 0;
+    });
+  return createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
+}
+
+/** Git can be clean while a local ignore rule changes the input set. */
+async function matchesCleanIndexCoverage(repoPath: string, meta: RepoMeta): Promise<boolean> {
+  if (!meta.fileHashes) return true;
+  // Older receipts have only indexed file paths. Use them for the first
+  // comparison; subsequent runs stamp the scan even if some inputs produce
+  // no hashed File node.
+  const recorded =
+    meta.indexCoverage?.scannedPathDigest ?? scannedPathDigest(Object.keys(meta.fileHashes));
+  try {
+    // Unlike status, analyze must honor the current scan settings so an
+    // explicit policy change that admits or excludes files triggers a refresh.
+    const inputs = await walkRepositoryPaths(repoPath, undefined, {
+      quiet: true,
+      failOnEnumerationError: true,
+      failStatForPaths: new Set(Object.keys(meta.fileHashes)),
+    });
+    return scannedPathDigest(inputs.map((file) => file.path)) === recorded;
+  } catch {
+    // An incomplete scan cannot prove freshness.
+    return false;
+  }
+}
+
+/** Prove that a previously indexed dirty snapshot still covers the same readable bytes. */
+async function matchesIndexedDirtyWorktree(repoPath: string, meta: RepoMeta): Promise<boolean> {
+  const { fileHashes, indexCoverage } = meta;
+  const indexedDirtyPaths = indexCoverage?.dirtyPaths;
+  if (
+    !fileHashes ||
+    !Array.isArray(indexedDirtyPaths) ||
+    indexedDirtyPaths.length === 0 ||
+    indexedDirtyPaths.some((rel) => typeof rel !== 'string') ||
+    getGraphIncompleteReasons(meta).length > 0 ||
+    indexCoverage?.maxFileSizeBytes !== getMaxFileSizeBytes()
+  ) {
+    return false;
+  }
+
+  const liveDirtyPaths = listWorkingTreeDirtyPaths(repoPath);
+  const indexedDirtySet = new Set(indexedDirtyPaths);
+  if (!liveDirtyPaths?.length || liveDirtyPaths.some((rel) => !indexedDirtySet.has(rel))) {
+    return false;
+  }
+
+  // Reject ordinary edits before scanning the repo. Include previously dirty
+  // paths so reverting one file while another stays dirty cannot look current.
+  const dirtyHashes = await computeFileHashes(repoPath, indexedDirtyPaths);
+  if (
+    indexedDirtyPaths.some(
+      (rel) => !dirtyHashes.has(rel) || dirtyHashes.get(rel) !== fileHashes[rel],
+    )
+  ) {
+    return false;
+  }
+
+  try {
+    const files = await walkRepositoryPaths(repoPath, undefined, {
+      quiet: true,
+      // Enable the walker's enumeration-error reporting: an unreadable subtree
+      // must not be mistaken for an unchanged input set.
+      failOnEnumerationError: true,
+      failStatForPaths: new Set(Object.keys(fileHashes)),
+    });
+    const currentPaths = files
+      .map((file) => file.path)
+      .filter((rel) => !isGitNexusManagedPath(rel));
+    const recordedPaths = Object.keys(fileHashes).filter((rel) => !isGitNexusManagedPath(rel));
+    if (
+      currentPaths.length !== recordedPaths.length ||
+      currentPaths.some((rel) => fileHashes[rel] === undefined)
+    ) {
+      return false;
+    }
+    // Check all covered files, including changes hidden from Git's status and
+    // changes to the scan's coverage through ignore rules outside the worktree.
+    const hashes = await computeFileHashes(repoPath, currentPaths);
+    return currentPaths.every((rel) => hashes.has(rel) && hashes.get(rel) === fileHashes[rel]);
+  } catch {
+    return false;
   }
 }
 
@@ -1222,14 +1980,89 @@ async function runFullAnalysisInner(
   callbacks: AnalyzeCallbacks,
   writeTarget: WriteTarget,
   contentRetention: ContentRetention,
+  parseRun: ParseIdentityRun,
   runnerIdentityAtBootstrap?: AnalyzerRunnerIdentity,
 ): Promise<AnalyzeResult> {
   const ftsDisabledReason = resolveFtsDisableReason(options.skipFts);
-  const initAnalysisLbug = (dbPath: string) =>
-    ftsDisabledReason ? initLbug(dbPath, { skipFts: true }) : initLbug(dbPath);
+  const initAnalysisLbug = (dbPath: string, readOnly = false) => {
+    const budget = options.resources;
+    if (budget) {
+      const sizedPool = getEffectiveBufferPoolSize();
+      const ceiling = budget.parse.graphPoolBytes;
+      // COPY and FTS allocate per-thread workspaces while the PDG is still
+      // resident. Serialize writes in the measured 6 GiB case (one requested
+      // parser worker; see isConstrainedPdgBuild).
+      const serialPdgWrite = !readOnly && isConstrainedPdgBuild(options.pdg, budget);
+      return initLbug(dbPath, {
+        skipFts: readOnly || !!ftsDisabledReason,
+        ...(readOnly ? { readOnly: true } : {}),
+        bufferPoolBytes: Math.min(sizedPool || ceiling, ceiling),
+        threads: serialPdgWrite ? 1 : budget.parse.nativeThreads,
+      });
+    }
+    if (readOnly) return initLbug(dbPath, { readOnly: true, skipFts: true });
+    return ftsDisabledReason ? initLbug(dbPath, { skipFts: true }) : initLbug(dbPath);
+  };
   const log = (msg: string) => callbacks.onLog?.(stripControlCharacters(msg));
   const progress = (phase: string, percent: number, message: string) =>
     callbacks.onProgress(phase, percent, message);
+
+  // ── rebuild reasons (#3137) ────────────────────────────────────────
+  // Every path below that forces a full rebuild adds one reason here instead
+  // of setting `options.force` and logging on its own. The rebuild decision is
+  // read back from the collector at two checkpoints — before the pipeline
+  // (one summary) and after it (at most one follow-up line) — so an upgrade
+  // that trips several gates names them all once. Structural full builds (no
+  // git, no stored file hashes, an empty file list) are not reasons.
+  //
+  // The caller's `force` is the user's own `--force`; `--skills` and a parse
+  // cache bypass arrive as their own flags and are named for what they are.
+  const collector = new RebuildReasonCollector();
+  if (options.force === true) {
+    collector.add({ key: 'user-force', text: 'a full rebuild was requested (--force).' });
+  }
+  if (options.skills === true) {
+    collector.add({
+      key: 'skills',
+      text: 'skill generation requested (--skills) — it needs a freshly analyzed graph.',
+    });
+  }
+  if (options.useParseCache === false) {
+    collector.add({
+      key: 'parse-cache-bypass',
+      text: 'parser cache bypass requested — unchanged files will be re-parsed.',
+    });
+  }
+  if (options.dropEmbeddings === true) {
+    // Even an empty or pending vector job must lose its metadata references,
+    // so the drop forces a rebuild with or without a stored checkpoint.
+    collector.add({
+      key: 'drop-embeddings',
+      text: 'embeddings are being dropped (--drop-embeddings).',
+    });
+  }
+  /**
+   * The collected reasons as the crash-recovery marker's optional `reasons`
+   * field (#3137 R9): spread into every `incrementalInProgress` writer, and
+   * omitted when nothing was collected. Read at write time, so each stamp
+   * carries the reasons known by then.
+   */
+  const storedRebuildReasons = (): Pick<
+    NonNullable<RepoMeta['incrementalInProgress']>,
+    'reasons'
+  > => {
+    const reasons = collector.toStored();
+    return reasons.length > 0 ? { reasons } : {};
+  };
+  /** Checkpoint: the collector's verdict becomes the pipeline's `force`. */
+  const applyCollectedForce = (): void => {
+    options = { ...options, force: collector.forced };
+  };
+  /** Log reasons added after the summary as the run's single follow-up line. */
+  const announceFollowUp = (): void => {
+    const line = collector.formatFollowUp();
+    if (line !== undefined) log(line);
+  };
 
   // FTS-config validation and the degraded-parse counter reset happen in the
   // `runFullAnalysis` wrapper (before the lock is taken).
@@ -1242,6 +2075,9 @@ async function runFullAnalysisInner(
   // does not own the flat slot. See resolveWriteTarget for the full contract.
   const { storagePath, repoHasGit, currentCommit, branchLabel, placement, lbugPath, metaDir } =
     writeTarget;
+  // Content-addressed caches live once per shared store (#3352), else in the
+  // flat slot shared by its branch slots (#2106 KTD7).
+  const cacheRoot = writeTarget.sharedStore?.cachesDir ?? storagePath;
   let storageWritable: Promise<void> | undefined;
   const ensureWritableStorage = (): Promise<void> => {
     storageWritable ??= ensureStoragePathWritable(storagePath);
@@ -1249,7 +2085,17 @@ async function runFullAnalysisInner(
   };
   const ftsProfile = ftsProfileForContentRetention(contentRetention);
   const ftsIndexes = getFtsIndexes(ftsProfile);
-  let coldParseRebuildDir: string | undefined;
+  let graphResourcesAdmitted = false;
+  const admitGraphResources = async (): Promise<void> => {
+    if (graphResourcesAdmitted) return;
+    if (options.graphPublication === 'after-exit') await callbacks.onGraphWork?.();
+    if (!options.resources) return;
+    const { drainEmbeddingSidecarForAnalysis } =
+      await import('./embeddings/embedding-sidecar-client.js');
+    await drainEmbeddingSidecarForAnalysis();
+    await drainAnalysisNativeResources();
+    graphResourcesAdmitted = true;
+  };
 
   // Start each analyze with a clean buffer-pool hint: any pre-pipeline DB open
   // (e.g. the embeddings-cache open) falls back to the default until the hint is
@@ -1274,7 +2120,46 @@ async function runFullAnalysisInner(
     log(`Metadata reconciliation failed (non-critical${code ? `, ${code}` : ''}); continuing.`);
   }
 
+  // Shared-store pointer slots (#3352) get a private graph just before the
+  // first graph open: here for the paths that open it before the up-to-date
+  // check, and below once that check falls through.
+  const ensurePrivateGraph = async (copy = true): Promise<void> => {
+    await admitGraphResources();
+    if (!writeTarget.sharedStore || placement.branch) return;
+    if (!(await ensurePrivateSharedGraph(metaDir, log, { copy }))) {
+      collector.add({
+        key: 'private-graph-unavailable',
+        text: 'this checkout could not get a private copy of the shared graph — building a fresh one.',
+      });
+    }
+    // Later dirty-flag writes spread the in-memory metadata; keep them from
+    // re-recording the pointer this slot just left.
+    if (loadedMeta?.graphPath !== path.basename(lbugPath)) delete loadedMeta?.graphPath;
+  };
   const loadedMeta = await loadMeta(metaDir);
+  if (loadedMeta?.incrementalInProgress || options.repairFts) await ensurePrivateGraph();
+  if (options.preserveExistingPdg && options.pdg === undefined) {
+    if (loadedMeta) {
+      options = { ...options, pdg: pdgForExistingIndex(options, loadedMeta) };
+    } else {
+      try {
+        await fs.stat(lbugPath);
+      } catch (error: unknown) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          options = { ...options, pdg: false };
+        } else {
+          throw error;
+        }
+      }
+      if (options.pdg === undefined) {
+        throw new Error(
+          `Cannot determine whether the existing index at ${lbugPath} contains PDG data; ` +
+            'refusing to analyze so the live graph is preserved.',
+        );
+      }
+    }
+  }
   const previousFtsDisabledReason = getFtsDisabledReason(loadedMeta?.capabilities?.fts);
   // Flag and env are equivalent disablements. Only a true enable↔disable flip
   // needs a write plan; a discriminator-only change restamps on the
@@ -1286,6 +2171,19 @@ async function runFullAnalysisInner(
   // in flight. Re-enable leaves the prior stamp untouched.
   const existingMeta = loadedMeta
     ? withExplicitFtsDisablement(loadedMeta, ftsDisabledReason)
+    : undefined;
+  // Measure the published graph, including shared-store pointers, before the
+  // no-op fast path. Compaction can become due without another source edit.
+  let publishedGraphBytes: number | undefined;
+  if (existingMeta) {
+    try {
+      publishedGraphBytes = (await fs.stat(resolveGraphPath(metaDir, existingMeta))).size;
+    } catch {
+      // Missing/unreadable evidence selects a fresh build, never unbounded DML.
+    }
+  }
+  const storageCompactionReason = existingMeta
+    ? graphCompactionReason(existingMeta.graphCompaction, publishedGraphBytes)
     : undefined;
   // KTD6: the dying process writes nothing. Infer skip from the FTS-phase
   // dirty flag (or a persisted native-abort skipReason) BEFORE later
@@ -1316,10 +2214,13 @@ async function runFullAnalysisInner(
     existingMeta &&
     contentRetentionMismatch(existingMeta, contentRetention)
   ) {
-    log(
-      'content retention or FTS profile changed; forcing a full rebuild before rebuilding search indexes.',
-    );
-    options = { ...options, force: true, repairFts: false };
+    // Same predicate and key as the retention gate below, so the two merge
+    // into one entry; that gate's more specific text replaces this one.
+    collector.add({
+      key: 'content-retention',
+      text: 'content retention or FTS profile changed — the database is rebuilt before its search indexes.',
+    });
+    options = { ...options, repairFts: false };
   }
   if (options.repairFts) {
     if (!existingMeta) {
@@ -1374,6 +2275,7 @@ async function runFullAnalysisInner(
           'Run `gitnexus analyze` (full) to rebuild from scratch.',
       );
     }
+    await admitGraphResources();
     await ensureWritableStorage();
     // P1 R8: park a poisoned live WAL before opening. Staging never parks —
     // the live index next to an unpublished staging file must replay its WAL.
@@ -1464,20 +2366,33 @@ async function runFullAnalysisInner(
           ? (table, indexName) => log(`FTS: ready ${table}.${indexName}`)
           : undefined,
       });
-      const missing = await verifySearchFTSIndexes(executeQuery, ftsIndexes);
-      if (missing.length > 0) {
-        // #2889: name WHY each index is missing when the build itself said so.
-        // Repair now rebuilds every table it can before reporting, so the tables
-        // absent from this list were genuinely repaired even on a failed run —
-        // previously the first failure aborted the sweep and the message could
-        // only ever list "missing", never a reason. Same sentence the analyze
-        // degrade path prints, so one failure does not read two ways.
-        const reasons =
+      const catalogDiagnostics: string[] = [];
+      let missing: string[] = [];
+      let catalogError: string | undefined;
+      try {
+        missing = await verifySearchFTSIndexes(executeQuery, ftsIndexes, (diagnostic) => {
+          catalogDiagnostics.push(diagnostic.message);
+        });
+      } catch (error) {
+        // An unreadable catalog is unknown, not proof of missing indexes.
+        // Keep earlier native build errors when this read also fails.
+        catalogError = error instanceof Error ? error.message : String(error);
+      }
+      if (repairFailures.length > 0 || missing.length > 0 || catalogError !== undefined) {
+        // A failed DROP may leave a valid old catalog entry. Its presence must
+        // not certify that this repair succeeded or clear the recovery marker.
+        const reasons = [
+          missing.length > 0 ? `missing indexes after rebuild: ${missing.join(', ')}` : '',
           repairFailures.length > 0
-            ? ` ${summarizeFtsIndexBuildFailures(repairFailures, ftsIndexes)}.`
-            : '';
+            ? summarizeFtsIndexBuildFailures(repairFailures, ftsIndexes)
+            : missing.length > 0
+              ? 'no build error was returned'
+              : '',
+          ...catalogDiagnostics,
+          catalogError !== undefined ? `catalog verification failed: ${catalogError}` : '',
+        ].filter(Boolean);
         throw new Error(
-          `FTS repair failed - missing indexes after rebuild: ${missing.join(', ')}.${reasons} ` +
+          `FTS repair failed - ${reasons.join('. ')}. ` +
             'Run `gitnexus analyze --force` to perform a full graph+FTS rebuild; ' +
             'if that also fails, verify FTS extension availability via `gitnexus doctor`.',
         );
@@ -1523,6 +2438,8 @@ async function runFullAnalysisInner(
       if (options.registryName) {
         await registerRepo(repoPath, existingMeta, {
           name: options.registryName,
+          onRename: (previousName, nextName) =>
+            log(`Registry name changed: "${previousName}" -> "${nextName}".`),
           allowDuplicateName: options.allowDuplicateName,
           branch: placement.branch,
           storagePath,
@@ -1537,6 +2454,7 @@ async function runFullAnalysisInner(
         storagePath,
         stats: existingMeta.stats ?? {},
         ftsRepairedOnly: true,
+        rebuildReasons: collector.keys(),
       };
     } finally {
       await closeLbug().catch(() => {});
@@ -1551,6 +2469,15 @@ async function runFullAnalysisInner(
     runnerIdentityAtBootstrap ?? resolveAnalyzerRunnerIdentity(import.meta.url);
   if (!analyzerRunnerIdentitiesEqual(runnerIdentity, runnerIdentity)) {
     throw new Error('Analyzer bootstrap supplied a malformed runner identity receipt');
+  }
+  const parseIdentityResolution = parseRun.resolve();
+  const effectiveParseIdentity = parseIdentityResolution.ok
+    ? effectiveParseCacheIdentity(parseIdentityResolution.identity, options)
+    : undefined;
+  if (parseIdentityResolution.ok === false) {
+    log(
+      `Parse cache disabled: parser identity could not be verified (${parseIdentityResolution.reason}).`,
+    );
   }
 
   let resumeEmbeddingCheckpoint = false;
@@ -1571,19 +2498,25 @@ async function runFullAnalysisInner(
     // embeddings module (#2370 — none loads unless a run actually needs one).
     // `decideEmbeddingResume` asks for it by aborting on `undefined`, which is
     // the only abort it can reach without one.
-    let decision = decideEmbeddingResume(checkpoint, undefined, options);
+    //
+    // A rebuild already forced by a collected reason (--force, --skills, a
+    // parse-cache bypass, a failed shared-graph copy, a retention change under
+    // --repair-fts) discards the marker, as it did when those set `force`.
+    const resumeOptions = { ...options, force: collector.forced };
+    let decision = decideEmbeddingResume(checkpoint, undefined, resumeOptions);
     if (decision.action === 'abort') {
       const { resolveEmbeddingIdentity } = await import('./embeddings/embedding-identity.js');
       embeddingIdentityForRun = resolveEmbeddingIdentity();
-      decision = decideEmbeddingResume(checkpoint, embeddingIdentityForRun, options);
+      decision = decideEmbeddingResume(checkpoint, embeddingIdentityForRun, resumeOptions);
     }
     if (decision.action === 'abort') throw new Error(decision.error);
-    log(decision.log);
-    if (options.dropEmbeddings) {
-      // --drop-embeddings has always implied a rebuild here; the decision only
-      // covers the marker.
-      options = { ...options, force: true };
-    }
+    log(
+      decision.action === 'resume' && checkpoint.recovery
+        ? `Previous analyze recorded an embedding checkpoint (${checkpoint.nodesProcessed}/` +
+            `${checkpoint.totalNodes} nodes); validating staged vectors before retrying ` +
+            `${decision.pendingNodeIds.size} pending node(s).`
+        : decision.log,
+    );
     if (decision.action === 'resume') {
       resumeEmbeddingCheckpoint = true;
       pendingEmbeddingNodeIds = new Set(decision.pendingNodeIds);
@@ -1661,17 +2594,16 @@ async function runFullAnalysisInner(
       );
       await persistFtsNativeAbortRecovery();
     } else {
-      log(
-        // "analyze run", not "incremental run" — since #2099 F1 the flag is a
-        // generic dirty marker written by BOTH writeback branches.
-        'Previous analyze run did not complete cleanly (incrementalInProgress flag set); ' +
-          `last dirty state: ${dirtyDetails}; ` +
-          'forcing full rebuild to restore a known-good index.',
+      // One `interrupted-rebuild` entry carrying the crashed run's stored
+      // reasons; a gate below that re-detects one of them merges into it.
+      // A legacy boolean marker has no `reasons` and reads as none recorded.
+      collector.recordInterruptedRebuild(
+        readStoredRebuildReasons(typeof dirty === 'object' ? dirty.reasons : undefined),
+        dirtyDetails,
       );
-      options = { ...options, force: true };
       // Reload meta after clearing the flag in-memory; we still want fileHashes
-      // for the post-rebuild meta carry-over, but force=true ensures the
-      // rebuild path executes.
+      // for the post-rebuild meta carry-over, but the collected reason ensures
+      // the rebuild path executes.
       //
       // #2409 defect 2: the crashed writeback's WAL can be poisoned — replaying
       // it kills the process natively, and the first DB open of this recovery
@@ -1711,6 +2643,41 @@ async function runFullAnalysisInner(
     }
   }
 
+  // ── rebuild-gate collection (#3137) ────────────────────────────────
+  // The nine meta-mismatch gates below used to log individually the moment
+  // each fired and set `force: true` nine times over. On an upgrade that
+  // trips several gates at once (schema + runner identity + FTS profile is
+  // the common triple), the operator got a scattered wall of near-identical
+  // warnings. Each gate now adds its reason to the collector, and the one
+  // summary before the pipeline prints them together. Every gate is still
+  // evaluated (none early-returns), and a rebuild happens iff a forcing
+  // reason was collected.
+  //
+  // #3137: the metadata a crashed FIRST build left behind is the slot claim
+  // (`lastCommit: ''`, no fingerprint, no runner identity), not an index. It
+  // rebuilds structurally anyway, and measuring it against these gates would
+  // announce a schema and runner-identity change that never happened.
+  const priorIsFirstBuildClaim =
+    existingMeta?.lastCommit === '' &&
+    existingMeta.schemaFingerprint === undefined &&
+    existingMeta.runnerIdentity === undefined;
+  const addGateReason = (reason: RebuildReason): void => {
+    if (!priorIsFirstBuildClaim) collector.add(reason);
+  };
+  if (
+    existingMeta &&
+    (effectiveParseIdentity === undefined ||
+      !isDeepStrictEqual(existingMeta.parseCacheIdentity, effectiveParseIdentity))
+  ) {
+    addGateReason({
+      key: 'parser-identity',
+      text:
+        effectiveParseIdentity === undefined
+          ? 'parser provenance is unverifiable — rebuilding without persistent parser caches.'
+          : 'parser artifacts or extraction options changed, or prior provenance is missing — rebuilding the graph.',
+    });
+  }
+
   // ── pdg-mode flip forces full writeback (#2099 F1) ─────────────────
   // The incremental writeback persists only changed-file nodes, so a pdg
   // config differing from the one the DB rows were built under cannot be
@@ -1718,21 +2685,22 @@ async function runFullAnalysisInner(
   // layer ("Incremental: changed=0", zero BasicBlock rows), on→off strands
   // zombie blocks for unchanged files. MUST sit before the alreadyUpToDate
   // fast path below — a clean-tree flip would otherwise early-return without
-  // running the pipeline at all. The notice is deliberately NOT gated on
-  // options.force: --skills implies force with no message of its own, and a
-  // mode change deserves a diagnostic regardless of why a rebuild happens.
+  // running the pipeline at all. The reason is collected even when another
+  // reason already forces the rebuild: a mode change deserves a diagnostic
+  // regardless of why a rebuild happens.
   if (existingMeta && pdgModeMismatch(existingMeta.pdg, options)) {
     const pdgOn = options.pdg === true;
     const capsOnly = !!existingMeta.pdg && pdgOn; // both-on can only mismatch via caps
     const was = existingMeta.pdg ? 'with --pdg' : 'without --pdg';
     const now = pdgOn ? 'with --pdg' : 'without --pdg';
-    log(
-      `pdg mode changed (index built ${was}, this run is ${now}` +
-        `${capsOnly ? ', but with different caps' : ''}); forcing a full ` +
-        `rebuild so the CFG layer is ${pdgOn ? 'fully persisted' : 'fully removed'}. ` +
+    addGateReason({
+      key: 'pdg-mode',
+      text:
+        `pdg mode changed (index built ${was}, this run is ${now}` +
+        `${capsOnly ? ', but with different caps' : ''}) — the CFG layer will be ` +
+        `${pdgOn ? 'fully persisted' : 'fully removed'}. ` +
         `Tip: set \`pdg: ${pdgOn}\` in .gitnexusrc to pin the mode across runs.`,
-    );
-    options = { ...options, force: true };
+    });
   }
 
   // Retention controls the DB's persisted text and FTS columns. Incremental
@@ -1740,11 +2708,12 @@ async function runFullAnalysisInner(
   // old source text and index pages behind. Rebuild the database instead.
   if (existingMeta && contentRetentionMismatch(existingMeta, contentRetention)) {
     const recorded = existingMeta.contentRetention ?? 'full (legacy)';
-    log(
-      `content retention changed (index built with ${recorded}, this run uses ${contentRetention}); ` +
-        'forcing a full rebuild so stored text and FTS indexes are recreated.',
-    );
-    options = { ...options, force: true };
+    addGateReason({
+      key: 'content-retention',
+      text:
+        `content retention changed (index built with ${recorded}, this run uses ${contentRetention}) — ` +
+        'stored text and FTS indexes will be recreated.',
+    });
   }
 
   // ── schema mismatch forces full rebuild (#2289 P1, #2798) ─────────
@@ -1781,11 +2750,12 @@ async function runFullAnalysisInner(
       stamped === undefined && !repoHasGit
         ? ' Non-git repositories never record a schema fingerprint, so this run rebuilds regardless.'
         : '';
-    log(
-      `index schema changed (built by ${origin}, this build is ${SCHEMA_FINGERPRINT}); forcing a ` +
-        `full re-analyze so the database is recreated from the current schema.${nonGitNote}`,
-    );
-    options = { ...options, force: true };
+    addGateReason({
+      key: 'schema-fingerprint',
+      text:
+        `index schema changed (built by ${origin}, this build is ${SCHEMA_FINGERPRINT}) — ` +
+        `the database will be recreated from the current schema.${nonGitNote}`,
+    });
   }
 
   // ── a recorded graph-write collapse forces a full rebuild ────────
@@ -1805,12 +2775,13 @@ async function runFullAnalysisInner(
   // same broken index as fresh.
   if (existingMeta?.graphWriteCollapsed) {
     const { expected, persisted } = existingMeta.graphWriteCollapsed;
-    log(
-      `previous run persisted ${persisted} of ${expected} expected relationships ` +
-        `(recorded as a graph-write collapse); forcing a full re-analyze rather than ` +
+    addGateReason({
+      key: 'graph-write-collapse',
+      text:
+        `previous run persisted ${persisted} of ${expected} expected relationships ` +
+        `(recorded as a graph-write collapse) — a full re-analyze is required rather than ` +
         `reporting an index this build already knows is incomplete.`,
-    );
-    options = { ...options, force: true };
+    });
   }
 
   // ── independently-versioned analysis capabilities ────────────────
@@ -1833,14 +2804,30 @@ async function runFullAnalysisInner(
         expectedPersistedAnalysisFeatures,
       )
     : [];
-  let analysisFeatureMismatchLogged = false;
   if (existingMeta && persistedAnalysisFeatureMismatches.length > 0) {
-    log(
-      `analysis capabilities changed (${persistedAnalysisFeatureMismatches.join(', ')}); ` +
-        `forcing a full rebuild so persisted feature evidence is complete.`,
-    );
-    options = { ...options, force: true };
-    analysisFeatureMismatchLogged = true;
+    addGateReason({
+      key: 'analysis-features',
+      text:
+        `analysis capabilities changed (${persistedAnalysisFeatureMismatches.join(', ')}) — ` +
+        `persisted feature evidence will be completed by the rebuild.`,
+    });
+  }
+
+  // Declared route aliases / handler wrappers change Route evidence without
+  // moving the commit or dirtying the tree, so a changed value must rebuild.
+  const currentRouteHookConfig = routeHookConfigKey(options.routeHookConfig);
+  const persistedRouteHookConfig = existingMeta?.routeHookConfig ?? routeHookConfigKey();
+  if (existingMeta && persistedRouteHookConfig !== currentRouteHookConfig) {
+    if (currentRouteHookConfig === routeHookConfigKey()) {
+      log(
+        'Warning: route aliases / handler wrappers used by the previous index are no longer ' +
+          'configured (was GITNEXUS_RC unset?) — Routes they produced will be removed.',
+      );
+    }
+    addGateReason({
+      key: 'route-hook-config',
+      text: 'route aliases or handler wrappers changed — persisted Route evidence will be rebuilt.',
+    });
   }
 
   const currentSpringVendorPrefixes = springVendorPrefixesKey();
@@ -1850,11 +2837,12 @@ async function runFullAnalysisInner(
     persistedRouteBindings === SPRING_ROUTE_BINDINGS_FEATURE.version &&
     existingMeta.springVendorPrefixes !== currentSpringVendorPrefixes
   ) {
-    log(
-      'Spring vendor mapping prefixes changed; forcing a full rebuild so persisted Route ' +
-        'evidence matches the configured aliases.',
-    );
-    options = { ...options, force: true };
+    addGateReason({
+      key: 'spring-vendor-prefixes',
+      text:
+        'Spring vendor mapping prefixes changed — persisted Route evidence will be rebuilt ' +
+        'to match the configured aliases.',
+    });
   }
 
   // Analyzer provenance is part of freshness, not merely diagnostics. A
@@ -1865,24 +2853,26 @@ async function runFullAnalysisInner(
     const stampedRunnerSchema = (
       existingMeta.runnerIdentity as { schemaVersion?: unknown } | undefined
     )?.schemaVersion;
-    log(
-      `analyzer runner identity changed (stamped schema ${String(stampedRunnerSchema ?? 'missing')}, ` +
-        `this build uses schema ${runnerIdentity.schemaVersion}); forcing a full rebuild so the ` +
-        'index provenance matches the analyzer and dependency/native runtime that produced it.',
-    );
-    options = { ...options, force: true };
+    addGateReason({
+      key: 'runner-identity',
+      text:
+        `analyzer runner identity changed (stamped schema ${String(stampedRunnerSchema ?? 'missing')}, ` +
+        `this build uses schema ${runnerIdentity.schemaVersion}) — index provenance will be ` +
+        'rewritten to match the analyzer and dependency/native runtime that produced it.',
+    });
   }
 
   if (
     existingMeta &&
     cjkSegmentationModeMismatch(existingMeta.cjkSegmentation, getSearchFTSCjkSegmentation())
   ) {
-    log(
-      `CJK segmentation mode changed (index built with '${existingMeta.cjkSegmentation ?? 'none'}', ` +
-        `this run resolves '${getSearchFTSCjkSegmentation()}'); forcing a full rebuild so indexed ` +
-        `text and query-time segmentation stay in sync.`,
-    );
-    options = { ...options, force: true };
+    addGateReason({
+      key: 'cjk-segmentation',
+      text:
+        `CJK segmentation mode changed (index built with '${existingMeta.cjkSegmentation ?? 'none'}', ` +
+        `this run resolves '${getSearchFTSCjkSegmentation()}') — indexed text and query-time ` +
+        `segmentation will be rebuilt in sync.`,
+    });
   }
 
   // ── embedding width mismatch forces full rebuild (#2798) ──────────
@@ -1907,7 +2897,13 @@ async function runFullAnalysisInner(
   // it means an index predating the field, whose width is unknown but was
   // consistent with the env that wrote it, and which the fingerprint guard
   // above already rebuilds — that rebuild is where the stamp lands.
-  if (existingMeta && embeddingDimsMismatch(existingMeta.embeddingDims, EMBEDDING_DIMS)) {
+  // Published generations keep vectors in their own typed artifact. Changing
+  // that artifact's width must not invalidate the independently versioned graph.
+  if (
+    existingMeta &&
+    !(options.graphPublication && existingMeta.graphGeneration) &&
+    embeddingDimsMismatch(existingMeta.embeddingDims, EMBEDDING_DIMS)
+  ) {
     // Only NAME a recorded width that could be one, for the reason the
     // fingerprint guard gates its stamp on `isSchemaFingerprintShaped`:
     // meta.json is a schema-less JSON.parse of on-disk state, so a value that
@@ -1917,14 +2913,14 @@ async function runFullAnalysisInner(
       typeof recordedDims === 'number' && Number.isInteger(recordedDims) && recordedDims > 0
         ? `FLOAT[${recordedDims}]`
         : 'an unrecognized width';
-    log(
-      `embedding dimensions changed (index built with ${built}, this run embeds at ` +
-        `${EMBEDDING_DIMS}); forcing a full rebuild so the vector column is recreated at the ` +
-        `new width. Tip: set GITNEXUS_EMBEDDING_DIMS (or --embedding-dims) to pin it across runs.`,
-    );
-    options = { ...options, force: true };
+    addGateReason({
+      key: 'embedding-dims',
+      text:
+        `embedding dimensions changed (index built with ${built}, this run embeds at ` +
+        `${EMBEDDING_DIMS}) — the vector column will be recreated at the new width. ` +
+        `Tip: set GITNEXUS_EMBEDDING_DIMS (or --embedding-dims) to pin it across runs.`,
+    });
   }
-
   // Actuator snapshots are external runtime inputs and are intentionally not
   // hashed or persisted. Rebuild on every enabled run so updated snapshots
   // cannot hit the git freshness fast path; rebuild once when the option is
@@ -1953,10 +2949,10 @@ async function runFullAnalysisInner(
     ) {
       retainedActuatorInputs.push(springActuatorRepoRelativeInput);
     }
-    if (!options.force) {
-      log('Spring Actuator runtime enrichment requested; forcing a full rebuild.');
-    }
-    options = { ...options, force: true };
+    collector.add({
+      key: 'spring-actuator',
+      text: 'Spring Actuator runtime enrichment requested — runtime snapshots are re-read on every run.',
+    });
   } else if (springActuatorPreviouslyEnabled) {
     if (
       !Array.isArray(previousActuatorInputs) ||
@@ -1968,8 +2964,10 @@ async function runFullAnalysisInner(
           'with the previous --spring-actuator path, then run again without it.',
       );
     }
-    log('Spring Actuator runtime enrichment disabled; rebuilding to remove runtime evidence.');
-    options = { ...options, force: true };
+    collector.add({
+      key: 'spring-actuator',
+      text: 'Spring Actuator runtime enrichment disabled — runtime evidence will be removed.',
+    });
   }
   const springActuatorScanExclusions =
     retainedActuatorInputs.length === 0 ? undefined : retainedActuatorInputs;
@@ -1994,36 +2992,88 @@ async function runFullAnalysisInner(
   const asyncApiSpecRequested = options.asyncApiSpecPath !== undefined;
   const asyncApiSpecPreviouslyEnabled = existingMeta?.asyncApiSpec?.enabled === true;
   if (asyncApiSpecRequested) {
-    if (!options.force) {
-      log('AsyncAPI document reading requested; forcing a full rebuild.');
-    }
-    options = { ...options, force: true };
+    collector.add({
+      key: 'asyncapi',
+      text: 'AsyncAPI document reading requested — documents are re-read on every run.',
+    });
   } else if (asyncApiSpecPreviouslyEnabled) {
-    log('AsyncAPI document reading disabled; rebuilding to remove document-derived evidence.');
-    options = { ...options, force: true };
+    collector.add({
+      key: 'asyncapi',
+      text: 'AsyncAPI document reading disabled — document-derived evidence will be removed.',
+    });
   }
 
-  // Programmatic `useParseCache: false` must set force or the up-to-date
-  // guard returns before the empty-cache construction below.
-  if (options.useParseCache === false && !options.force) {
-    log('Parser cache bypass requested; forcing a full rebuild so unchanged files are re-parsed.');
-    options = { ...options, force: true };
+  // Process-detection budget (#3313). Resolve CLI/options then env here so
+  // MCP/server jobs honor GITNEXUS_* without a CLI merge. Compare against
+  // the persisted stamp BEFORE the already-up-to-date fast path: a clean
+  // same-commit raise must re-detect flows rather than return the sampled
+  // index. Does NOT set force — incremental empty-diff + skip derived
+  // preserve is enough.
+  const processDetectionBudget = resolveProcessDetectionBudget(
+    {
+      maxProcesses: options.maxProcesses,
+      maxProcessBranching: options.maxProcessBranching,
+      maxProcessTraceDepth: options.maxProcessTraceDepth,
+      maxEntryPointCandidates: options.maxEntryPointCandidates,
+    },
+    process.env,
+    (knob, raw) => {
+      log(formatInvalidProcessDetectionOverride(knob, raw));
+    },
+  );
+  const processDetectionMismatch = processDetectionBudgetMismatch(
+    existingMeta?.processDetection,
+    processDetectionBudget,
+  );
+
+  // A shared-store slot (#3352) can record HEAD with no graph behind it: a
+  // publish interrupted between its renames, or a commit graph reclaimed from
+  // under the pointer. Neither the fast path nor an incremental diff (which
+  // writes only changed files into a fresh, empty database) would restore it,
+  // so rebuild. Scoped to store slots: private `.gitnexus` indexes only lose
+  // their graph by hand, and their metadata-only fixtures rely on this path.
+  // Checked even when another reason already forces the rebuild, so the
+  // summary names every cause.
+  if (existingMeta && storeRootOfCheckoutSlot(storagePath)) {
+    const graph = placement.branch ? lbugPath : resolveGraphPath(storagePath);
+    if (!existsSync(graph)) {
+      collector.add({
+        key: 'shared-store-missing-graph',
+        text: 'shared store: this checkout records a commit but has no graph — building a fresh one.',
+      });
+    }
   }
+
+  // Checkpoint 1 (pre-pipeline): every reason the fast path must honor is in.
+  // `ensurePrivateGraph` below can still add one; the checkpoint re-runs after
+  // it, before any reader that plans the rebuild.
+  applyCollectedForce();
 
   // ── Early-return: already up to date ──────────────────────────────
-  if (
-    existingMeta &&
-    !existingMeta.embeddingCheckpoint &&
-    !options.force &&
-    existingMeta.lastCommit === currentCommit &&
-    !ftsModeChanged
-  ) {
+  const prePipelineWriteNeed = evaluateAnalyzeWriteNeed({
+    existingMeta,
+    currentCommit,
+    storagePath,
+    graphPath: placement.branch ? lbugPath : resolveGraphPath(storagePath),
+    options,
+    contentRetention,
+    cjkSegmentation: getSearchFTSCjkSegmentation(),
+    processDetectionBudget,
+    resumesEmbeddingCheckpoint: resumeEmbeddingCheckpoint,
+    expensiveGates: {
+      parserIdentityMismatch: false,
+      runnerIdentityMismatch: false,
+      ftsModeChanged,
+      storageCompactionNeeded: Boolean(storageCompactionReason),
+      workingTreeNeedsWrite: false,
+    },
+  });
+  if (existingMeta && prePipelineWriteNeed.needsWrite !== true) {
     // Non-git folders have currentCommit = '' — always rebuild since we can't detect changes
     if (currentCommit !== '') {
       // For git repos, even if HEAD matches lastCommit, the working tree
-      // may have uncommitted changes. Only short-circuit when the working
-      // tree is also clean — otherwise fall through to the incremental
-      // path which will hash-diff and update only changed files.
+      // may have uncommitted changes. A dirty checkout can short-circuit only
+      // after proving it still matches a successfully indexed dirty snapshot.
       //
       // We exclude paths that GitNexus itself writes during analyze:
       //   .gitnexus/                  — db / parse cache / meta.json
@@ -2033,6 +3083,47 @@ async function runFullAnalysisInner(
       // fast path because the previous analyze just wrote them
       // (regression vs PR #1233 behavior).
       const dirty = isWorkingTreeDirty(repoPath);
+      const dirtySnapshotMatches =
+        dirty &&
+        existsSync(placement.branch ? lbugPath : resolveGraphPath(storagePath)) &&
+        (await matchesIndexedDirtyWorktree(repoPath, existingMeta));
+      // A clean porcelain status is not enough when the previous index captured
+      // uncommitted content at this same HEAD: assume-unchanged and skip-worktree
+      // paths are deliberately absent from porcelain. Re-hash only the paths
+      // recorded dirty by the previous run. Matching hashes mean the index still
+      // describes disk and may take the fast path; a mismatch (including an
+      // unreadable/deleted file) must fall through to incremental reconciliation.
+      const indexedDirtyPaths = existingMeta.indexCoverage?.dirtyPaths ?? [];
+      let indexedContentChanged = indexedDirtyPaths.length > 0;
+      let reconciledCleanCoverage = false;
+      if (!dirty && existingMeta.fileHashes) {
+        // Porcelain also hides newly edited assume-unchanged/skip-worktree
+        // paths that were absent from the previous receipt. Include the live
+        // hidden-path set in the bounded comparison so those edits cannot take
+        // the fast path and publish stale content for HEAD.
+        const liveDirtyPaths = listWorkingTreeDirtyPaths(repoPath);
+        if (liveDirtyPaths === null) {
+          indexedContentChanged = true;
+        } else {
+          const pathsToCheck = [...new Set([...indexedDirtyPaths, ...liveDirtyPaths])].filter(
+            (rel) => existingMeta.fileHashes?.[rel] !== undefined,
+          );
+          const currentDirtyHashes = await computeFileHashes(repoPath, pathsToCheck);
+          indexedContentChanged = pathsToCheck.some(
+            (rel) => currentDirtyHashes.get(rel) !== existingMeta.fileHashes?.[rel],
+          );
+          // A mode-only dirty snapshot can leave a coverage receipt even though
+          // restoring the mode makes porcelain clean and content hashes equal.
+          // Clear that receipt before taking the fast path; otherwise shared
+          // publication remains blocked forever despite a clean checkout.
+          reconciledCleanCoverage =
+            !indexedContentChanged && indexedDirtyPaths.length > 0 && liveDirtyPaths.length === 0;
+        }
+      }
+      if (!dirty && !indexedContentChanged) {
+        indexedContentChanged = !(await matchesCleanIndexCoverage(repoPath, existingMeta));
+        reconciledCleanCoverage &&= !indexedContentChanged;
+      }
       // Registration wrinkle around the fast path (#2264). A prior
       // `analyze --name X` that hit a name collision writes meta.json (meta-save
       // runs before registerRepo) then fails before registering, leaving the
@@ -2047,6 +3138,19 @@ async function runFullAnalysisInner(
       // opt-in branch so the common fast path keeps its single-stat cost.
       const healUnregistered =
         options.allowDuplicateName === true && !(await isRepoRegistered(repoPath));
+      if (reconciledCleanCoverage) {
+        try {
+          existingMeta.indexCoverage = {
+            ...existingMeta.indexCoverage,
+            dirtyPaths: [],
+          };
+          await saveMeta(metaDir, existingMeta);
+        } catch {
+          // If the receipt cannot be persisted, fall through to the normal
+          // reconciliation path instead of returning with stale metadata.
+          indexedContentChanged = true;
+        }
+      }
       // §5.C is deliberately NOT self-healed here. An #2841 FTS-forced rebuild
       // stamps `lastCommit`, so a plain rerun lands on this fast path and the
       // search indexes stay missing until the next content change. The fix for
@@ -2062,36 +3166,47 @@ async function runFullAnalysisInner(
       // re-analysis whenever an index authored where FTS was unavailable was
       // later read on a host where it loads — which is a legitimate, common
       // state, and the invariant `analyzer-identity-cli.test.ts` pins.
-      if (!dirty && !healUnregistered) {
+      if (((!dirty && !indexedContentChanged) || dirtySnapshotMatches) && !healUnregistered) {
+        const processDetectionStamp =
+          existingMeta.processDetection ?? toProcessDetectionStamp(processDetectionBudget);
         if (options.registryName) {
           await registerRepo(repoPath, existingMeta, {
             name: options.registryName,
+            onRename: (previousName, nextName) =>
+              log(`Registry name changed: "${previousName}" -> "${nextName}".`),
             allowDuplicateName: options.allowDuplicateName,
             branch: placement.branch,
             storagePath,
           });
-          if (!placement.branch) {
-            try {
-              await generateAIContextFiles(
-                repoPath,
-                storagePath,
-                options.registryName,
-                existingMeta.stats ?? {},
-                undefined,
-                {
-                  skipAgentsMd: options.skipAgentsMd,
-                  skipSkills: options.skipSkills,
-                  noStats: options.noStats,
-                  defaultBranch: options.defaultBranch,
-                  // Fast path does not re-run PDG. Using `options.pdg` would
-                  // strip PDG bullets from AGENTS.md on a rename-only analyze.
-                  hasPdg: existingMeta.pdg != null,
-                  hasSpringActuator: existingMeta.springActuator?.enabled === true,
-                },
-              );
-            } catch {
-              /* best-effort — never fail the fast path over a context refresh */
-            }
+        }
+        if (
+          !placement.branch &&
+          (options.registryName ||
+            (options.instructionFile &&
+              !options.skipAgentsMd &&
+              !(await hasInstructionBlock(path.join(repoPath, options.instructionFile)))))
+        ) {
+          try {
+            await generateAIContextFiles(
+              repoPath,
+              storagePath,
+              await preparedAnalysisName(repoPath, options),
+              existingMeta.stats ?? {},
+              undefined,
+              {
+                skipAgentsMd: options.skipAgentsMd,
+                instructionFile: options.instructionFile,
+                refreshCounts: options.refreshCounts,
+                skipSkills: options.skipSkills,
+                noStats: options.noStats || existingMeta.stats?.nodes === undefined,
+                defaultBranch: options.defaultBranch,
+                // The fast path reuses the persisted graph capabilities.
+                hasPdg: existingMeta.pdg != null,
+                hasSpringActuator: existingMeta.springActuator?.enabled === true,
+              },
+            );
+          } catch {
+            /* best-effort — never fail the fast path over a context refresh */
           }
         }
         // ── #2354: restamp the workspace label on a same-commit branch flip ──
@@ -2114,7 +3229,11 @@ async function runFullAnalysisInner(
           // documented Docker :ro workflow (#1549) — degrades to a warning.
           try {
             await adoptFlatBranchLabel(repoPath, branchLabel, storagePath);
-            await saveMeta(metaDir, { ...existingMeta, branch: branchLabel });
+            await saveMeta(metaDir, {
+              ...existingMeta,
+              branch: branchLabel,
+              processDetection: processDetectionStamp,
+            });
           } catch (err) {
             // EACCES/EPERM also arise from ownership problems and transient
             // Windows locks, so keep the real error visible alongside the
@@ -2127,10 +3246,24 @@ async function runFullAnalysisInner(
           // Discriminator-only restamp (flag↔env). `existingMeta` already
           // carries the folded skipReason; persist it without a write plan.
           try {
-            await saveMeta(metaDir, existingMeta);
+            await saveMeta(metaDir, {
+              ...existingMeta,
+              processDetection: processDetectionStamp,
+            });
           } catch (err) {
             log(
               `Warning: could not restamp the FTS skip reason (${formatMetaWriteFailureReason(err)}); will retry on the next run.`,
+            );
+          }
+        } else if (!existingMeta.processDetection) {
+          try {
+            await saveMeta(metaDir, {
+              ...existingMeta,
+              processDetection: processDetectionStamp,
+            });
+          } catch (err) {
+            log(
+              `Warning: could not backfill the process-detection stamp (${formatMetaWriteFailureReason(err)}); will retry on the next run.`,
             );
           }
         }
@@ -2147,6 +3280,7 @@ async function runFullAnalysisInner(
           storagePath,
           stats: existingMeta.stats ?? {},
           alreadyUpToDate: true,
+          rebuildReasons: collector.keys(),
           ...(ftsDisabledReason ? { ftsSkipped: true, ftsSkipReason: ftsDisabledReason } : {}),
           ...(!ftsDisabledReason && priorFtsNativeAbort
             ? { ftsSkipped: true, ftsSkipReason: 'native-abort' }
@@ -2157,7 +3291,35 @@ async function runFullAnalysisInner(
     }
   }
 
+  await admitGraphResources();
   await ensureWritableStorage();
+  // A forced rebuild reads the old graph only to carry embeddings over; with
+  // none to carry, copying the shared graph would be thrown away unread.
+  const forcedRebuildReadsOldGraph =
+    resumeEmbeddingCheckpoint ||
+    _deriveEmbeddingMode(options, existingMeta?.stats?.embeddings ?? 0).shouldLoadCache;
+  await ensurePrivateGraph(!options.force || forcedRebuildReadsOldGraph);
+  if (existingMeta?.graphPath !== path.basename(lbugPath)) delete existingMeta?.graphPath;
+  // Checkpoint 1, final read: a graph copy that just failed forces the rebuild
+  // before the embedding plan, the parse cache, and the emit mode are decided.
+  applyCollectedForce();
+
+  // Where the swap is allowed:
+  //  - POSIX renames an open file, so the usual skip-native-close (#2264) is
+  //    fine and the swap always applies.
+  //  - Windows can swap only when a real close is safe to release the build
+  //    handle before the rename — i.e. NOT a --pdg run (the #2264 destructor
+  //    crash). Unverified on Windows CI; falls back to in-place otherwise.
+  const posixSwap = process.platform !== 'win32';
+  // #2614 Windows: the forced real-close before the rename re-bets that #2264 is
+  // --pdg-only, which is unproven (the CLI/worker skip the native close
+  // UNCONDITIONALLY) and unverifiable without a Windows runner. Keep it opt-in
+  // (GITNEXUS_ATOMIC_WINDOWS_SWAP=1) so the default Windows analyze stays on the
+  // proven in-place path; enable it only to test the Windows swap.
+  const windowsSwapOk =
+    process.platform === 'win32' &&
+    (options.graphPublication !== undefined ||
+      (options.pdg !== true && process.env.GITNEXUS_ATOMIC_WINDOWS_SWAP === '1'));
 
   // ── Cache embeddings from existing index before rebuild ────────────
   // Four modes:
@@ -2174,8 +3336,19 @@ async function runFullAnalysisInner(
   // The default-preserve branch is what makes a routine `analyze` (e.g. a
   // post-commit hook) safe: a multi-minute embedding pass is no longer
   // silently dropped just because the caller omitted `--embeddings`.
-  let cachedEmbeddingNodeIds = new Set<string>();
-  let cachedEmbeddings: CachedEmbedding[] = [];
+  let cachedSnapshot: CachedEmbeddingsSnapshot = emptyCachedEmbeddingsSnapshot();
+  const adoptCachedEmbeddings = (raw: CachedEmbeddingsSnapshot): void => {
+    cachedSnapshot = normalizeCachedEmbeddings(raw);
+    assertUniqueEmbeddingKeys(cachedSnapshot.rows, 'Cached embedding');
+  };
+  const discardCachedEmbeddings = (): void => {
+    disposeEmbeddingSpill(cachedSnapshot.spill);
+    cachedSnapshot = emptyCachedEmbeddingsSnapshot();
+  };
+  const discardCachedEmbeddingSpill = (): void => {
+    disposeEmbeddingSpill(cachedSnapshot.spill);
+    cachedSnapshot = { ...cachedSnapshot, spill: undefined };
+  };
 
   const existingEmbeddingCount = existingMeta?.stats?.embeddings ?? 0;
   const {
@@ -2185,7 +3358,16 @@ async function runFullAnalysisInner(
     shouldLoadCache: derivedShouldLoadCache,
   } = _deriveEmbeddingMode(options, existingEmbeddingCount);
   const shouldGenerateEmbeddings = derivedShouldGenerateEmbeddings || resumeEmbeddingCheckpoint;
-  const shouldLoadCache = derivedShouldLoadCache || resumeEmbeddingCheckpoint;
+  const shouldLoadCache =
+    !(options.graphPublication && (existingMeta?.vectorGeneration || existingMeta?.embeddingJob)) &&
+    (derivedShouldLoadCache || resumeEmbeddingCheckpoint);
+
+  const stagedRecovery = resolveEmbeddingRecovery(metaDir, existingMeta?.embeddingCheckpoint);
+  const stagedCheckpoint = existingMeta?.embeddingCheckpoint;
+  const inheritedUnsafeNodeIds = new Set([
+    ...pendingEmbeddingNodeIds,
+    ...(stagedRecovery?.unsafeNodeIds ?? []),
+  ]);
 
   if (options.dropEmbeddings && existingEmbeddingCount > 0) {
     log(
@@ -2210,70 +3392,224 @@ async function runFullAnalysisInner(
   // of the predicted `willTryIncremental`). The post-pipeline branch may
   // disagree with the prediction (e.g. when the pipeline produces zero
   // File nodes, `isIncremental` flips false and the full-rebuild path
-  // wipes the DB) — loading unconditionally is cheap insurance against
-  // silently dropping embeddings on a mispredicted run. The re-insert
-  // step gates itself on the actual `isIncremental` value to avoid
-  // PK-conflicts when the incremental writeback path keeps the rows.
+  // wipes the DB) — loading unconditionally is insurance against
+  // silently dropping embeddings on a mispredicted run. Every fresh graph
+  // restores compatible cached rows after the bulk load.
   //
   // This is the FIRST DB open of the run — the one #2409 defect 2 is about.
   // On a dirty-recovery run it happens only after the sidecar quarantine
   // moved (or removed) the crashed run's WAL/shadow; when neither was
   // possible the dirty block above already threw a LbugWipeError, so this
   // open is replay-free by construction (FIX 1 of this shipping review).
-  if (shouldLoadCache && existingMeta) {
+  // A missing graph has no legacy rows to read. Recorded counts alone must
+  // not prevent recovery; separate vector generations are handled below.
+  const rescueLegacyBeforeRebuild =
+    !options.dropEmbeddings &&
+    !existingMeta?.graphGeneration &&
+    (options.force || Boolean(storageCompactionReason));
+  if ((shouldLoadCache || rescueLegacyBeforeRebuild) && existingMeta && existsSync(lbugPath)) {
+    // Preserve/recover sidecars before reading the prior graph. The cache
+    // open itself is read-only: failure during staging must leave the
+    // published file intact. Preservation failures must stop analysis.
+    if (posixSwap || windowsSwapOk) await consolidateLbugForPublication(lbugPath);
+    let cacheOpened = false;
     try {
       progress('embeddings', 0, 'Caching embeddings...');
-      await initAnalysisLbug(lbugPath);
-      const cached = await loadCachedEmbeddings();
-      cachedEmbeddingNodeIds = cached.embeddingNodeIds;
-      cachedEmbeddings = cached.embeddings;
+      await initAnalysisLbug(lbugPath, true);
+      cacheOpened = true;
+      if (
+        options.graphPublication &&
+        !options.dropEmbeddings &&
+        !existingMeta.graphGeneration &&
+        !existingMeta.legacyVectorSource
+      ) {
+        // Preserve legacy schema/width evidence before interpreting rows as
+        // the current cache format. Export owns its own bounded connection.
+        await closeLbug();
+        const { exportLegacyVectorsFromFile } = await import('./lbug/legacy-vector-export.js');
+        const historical = existingMeta.embeddingCheckpoint;
+        const legacy = await exportLegacyVectorsFromFile(lbugPath, {
+          metadataDirectory: metaDir,
+          provenance: {
+            schemaFingerprint: existingMeta.schemaFingerprint ?? SCHEMA_FINGERPRINT,
+            ...(historical
+              ? {
+                  recordedIdentity: {
+                    provider: historical.provider,
+                    model: historical.model,
+                    dimensions: historical.dimensions,
+                  },
+                }
+              : {}),
+          },
+          excluded: inheritedUnsafeNodeIds,
+          sourcePoolBytes: options.resources!.embedding.graphPoolBytes,
+          bufferPoolBytes: options.resources!.embedding.vectorPoolBytes,
+          threads: options.resources!.embedding.nativeThreads,
+          signal: callbacks.signal,
+        });
+        if (legacy) {
+          await saveMeta(metaDir, { ...existingMeta, legacyVectorSource: legacy });
+          existingMeta.legacyVectorSource = legacy;
+        }
+        await initAnalysisLbug(lbugPath, true);
+      }
+      adoptCachedEmbeddings(await loadCachedEmbeddings());
       await closeLbug();
     } catch (err: any) {
-      // Surface cache-load failures explicitly: silently swallowing here would
-      // re-introduce the original silent-data-loss symptom (embeddings end up
-      // at 0 in meta.json with no diagnostic) through a different door.
-      log(
-        `Warning: could not load cached embeddings ` +
-          `(${err?.message ?? String(err)}). ` +
-          `Embeddings will not be preserved on this run.`,
-      );
-      cachedEmbeddingNodeIds = new Set<string>();
-      cachedEmbeddings = [];
+      discardCachedEmbeddings();
       try {
         await closeLbug();
       } catch {
-        /* swallow */
+        /* preserve the original cache failure */
       }
+      const unreadableFormat =
+        isStorageVersionMismatchError(err) ||
+        /not a valid Lbug database file|Cannot create an empty database under READ ONLY mode/i.test(
+          err?.message ?? '',
+        ) ||
+        err?.code === 'ENOENT';
+      if (!cacheOpened && unreadableFormat && (options.force || existingEmbeddingCount === 0)) {
+        // An incompatible file may still contain recoverable vectors. Retain
+        // its bytes before rebuilding, including when metadata undercounts them.
+        if (existsSync(lbugPath)) {
+          const retained = `${lbugPath}.unreadable.${randomUUID()}`;
+          await fs.copyFile(lbugPath, retained, fsConstants.COPYFILE_EXCL);
+          log(`Warning: unreadable graph retained at ${retained}; rebuilding (${err.message}).`);
+        }
+        if (!options.force) {
+          collector.add({
+            key: 'private-graph-unavailable',
+            text: 'the previous graph cannot be opened; rebuilding from source.',
+          });
+          applyCollectedForce();
+        }
+      } else if (err instanceof EmbeddingIntegrityError) {
+        throw err;
+      } else if (rescueLegacyBeforeRebuild || cacheOpened) {
+        throw new Error(
+          `Cannot read existing embeddings before rebuilding (${err?.message ?? String(err)}). ` +
+            'Resolve the read failure, or re-run with --drop-embeddings to discard them.',
+          { cause: err },
+        );
+      } else {
+        // Surface cache-load failures explicitly: silently swallowing here would
+        // re-introduce the original silent-data-loss symptom (embeddings end up
+        // at 0 in meta.json with no diagnostic) through a different door.
+        log(
+          `Warning: could not load cached embeddings ` +
+            `(${err?.message ?? String(err)}). ` +
+            `Embeddings will not be preserved on this run.`,
+        );
+      }
+    }
+  } else if (existingMeta && !existsSync(lbugPath)) {
+    if (shouldLoadCache) {
+      log(
+        'Warning: the previous graph is missing; no legacy embeddings are available to preserve.',
+      );
+    }
+    if (!options.force) {
+      addGateReason({ key: 'private-graph-unavailable', text: 'the previous graph is missing.' });
+      applyCollectedForce();
+    }
+  }
+
+  // A checkpoint's pending decision and its paid, complete vectors are
+  // independent: --force discards the former but can still reuse the latter.
+  // Select only the explicitly referenced generation, never an orphan by age.
+  if (shouldLoadCache && !options.dropEmbeddings && stagedRecovery && stagedCheckpoint) {
+    if (!embeddingIdentityForRun) {
+      const { resolveEmbeddingIdentity } = await import('./embeddings/embedding-identity.js');
+      embeddingIdentityForRun = resolveEmbeddingIdentity();
+    }
+    const marker = stagedCheckpoint;
+    const matchesIdentity =
+      marker.model === embeddingIdentityForRun.model &&
+      marker.dimensions === embeddingIdentityForRun.dimensions &&
+      marker.provider === embeddingIdentityForRun.provider &&
+      (embeddingIdentityForRun.provider !== 'local' ||
+        marker.runtimeVersion === embeddingIdentityForRun.runtimeVersion);
+    if (matchesIdentity && stagedRecovery.schemaFingerprint === SCHEMA_FINGERPRINT) {
+      // A force-discarded pending decision must not turn a known incomplete
+      // inherited group into a reusable cache merely because its hash matches.
+      if (inheritedUnsafeNodeIds.size > 0) {
+        const rows = cachedSnapshot.rows.filter((row) => !inheritedUnsafeNodeIds.has(row.nodeId));
+        cachedSnapshot = {
+          ...cachedSnapshot,
+          rows,
+          embeddingNodeIds: new Set(rows.map((row) => row.nodeId)),
+        };
+      }
+      let recovered: CachedEmbeddingsSnapshot | undefined;
+      try {
+        const { recoverStagedEmbeddings, mergeRecoveredEmbeddings } =
+          await import('./embeddings/staged-embedding-recovery.js');
+        recovered = await recoverStagedEmbeddings(stagedRecovery.dbPath, {
+          dimensions: embeddingIdentityForRun.dimensions,
+          excludedNodeIds: stagedRecovery.unsafeNodeIds,
+        });
+        const liveCacheDims = snapshotEmbeddingDims(cachedSnapshot);
+        if (liveCacheDims !== undefined && liveCacheDims !== embeddingIdentityForRun.dimensions) {
+          log(
+            `Embedding dimensions changed (${liveCacheDims}d -> ` +
+              `${embeddingIdentityForRun.dimensions}d), discarding published cache`,
+          );
+          discardCachedEmbeddings();
+        }
+        if (recovered.rows.length > 0) {
+          const merged = mergeRecoveredEmbeddings(cachedSnapshot, recovered);
+          disposeEmbeddingSpill(cachedSnapshot.spill);
+          adoptCachedEmbeddings(merged);
+        }
+        log(
+          `Recovered ${recovered.rows.length} complete staged embedding chunk(s) ` +
+            `for ${recovered.embeddingNodeIds.size} node(s); unchanged content can reuse them.`,
+        );
+      } catch (err) {
+        if (err instanceof EmbeddingIntegrityError) throw err;
+        log(
+          `Warning: could not recover staged embeddings (${(err as Error).message}); ` +
+            'the retry will regenerate missing chunks.',
+        );
+      } finally {
+        disposeEmbeddingSpill(recovered?.spill);
+      }
+    } else {
+      log('Staged embedding identity or schema changed; its vectors will not be reused.');
     }
   }
 
   // ── Load incremental parse cache ──────────────────────────────────
-  // Content-addressed: `--force` reuses parser shards; `useParseCache: false`
-  // stages a new generation under a run-unique parse-rebuild.* dir and publishes
-  // after success. Unique because index locks are per branch slot while this
-  // cache root is shared across branches.
-  if (options.useParseCache === false) {
-    coldParseRebuildDir = await createColdParseRebuildDir(storagePath);
-    forgetCreatedParseCacheDir(coldParseRebuildDir);
-  }
+  // Every fresh or repaired shard stays run-owned until final verification.
+  // The same directory provides bounded transient ParsedFile streaming when
+  // identity is unverifiable, without creating a reusable cache generation.
+  parseRun.storagePath = getColdParseRebuildDir(metaDir);
+  const coldParseRebuildDir = await createColdParseRebuildDir(metaDir);
+  forgetCreatedParseCacheDir(coldParseRebuildDir);
   const parseCache =
-    options.useParseCache === false
-      ? emptyParseCache(coldParseRebuildDir)
-      : await loadParseCache(storagePath);
+    parseIdentityResolution.ok === false
+      ? undefined
+      : options.useParseCache === false
+        ? emptyParseCache(parseIdentityResolution.identity, {
+            writeStoragePath: coldParseRebuildDir,
+          })
+        : await loadParseCache(cacheRoot, parseIdentityResolution.identity, coldParseRebuildDir);
 
   // Streamed structural emit (#2680). Resolved ONCE, so the pipeline flag and
   // the CSV-dir resolution below cannot disagree — and resolved HERE, not at
   // function entry, because the POSITION is load-bearing: the gate is
-  // `options.force`, and every freshness guard above REBINDS `options` with
-  // `force: true` (embedding-checkpoint drop, dirty-flag recovery, pdg-mode
-  // flip, schema-fingerprint change, analysis-feature drift, runner-identity change,
-  // CJK-mode change). Resolving before them froze the answer at `false` for
+  // `options.force`, which only the collector checkpoints above set, from the
+  // reasons every freshness guard contributed (embedding-checkpoint drop,
+  // dirty-flag recovery, pdg-mode flip, schema-fingerprint change,
+  // analysis-feature drift, runner-identity change, CJK-mode change, a failed
+  // shared-graph copy). Resolving before them froze the answer at `false` for
   // every rebuild they trigger — including the whole-fleet rebuild an
   // schema-fingerprint change forces on every existing index at once,
   // which is exactly when the #2649 memory relief matters most. So this MUST
-  // stay below the last guard that can set `force` and above its first use.
-  // (The post-pipeline analysis-feature re-check can also set `force`, but the
-  // pipeline has already run by then; that run emits non-streamed, precisely as
+  // stay below the last checkpoint that can set `force` and above its first use.
+  // (The post-pipeline checkpoint can also set `force`, but the pipeline has
+  // already run by then; that run emits non-streamed, precisely as
   // `resolveStreamPdgEmit` — read fresh at the same point — behaves.)
   const streamGraphEmitActive = resolveStreamGraphEmit(options);
 
@@ -2296,9 +3632,35 @@ async function runFullAnalysisInner(
     repoHasGit &&
     !schemaFingerprintMismatch(existingMeta.schemaFingerprint);
 
+  // The one pre-pipeline announcement (#3137): the reason inline, several as a
+  // numbered block, nothing for an incremental or structural build.
+  const rebuildSummary = collector.formatSummary();
+  if (rebuildSummary !== undefined) log(rebuildSummary);
+
   // ── Phase 1: Full Pipeline (0–60%) ────────────────────────────────
   let pipelineResult;
+  let inputFileHashes: Map<string, string> | undefined;
+  let inputScannedPathDigest: string | undefined;
+  const previouslyIndexedPaths = existingMeta?.fileHashes
+    ? new Set(Object.keys(existingMeta.fileHashes))
+    : undefined;
   try {
+    if (repoHasGit) {
+      // Capture freshness before parsing. Hashing afterward can certify an edit
+      // the graph never saw and let the dirty fast path preserve stale results.
+      // A concurrent edit now differs from this receipt on the next analysis.
+      const inputs = await walkRepositoryPaths(repoPath, undefined, {
+        quiet: true,
+        failOnEnumerationError: true,
+        failStatForPaths: previouslyIndexedPaths,
+      });
+      // Use the returned paths after size filtering, just like the clean check.
+      const inputPaths = inputs.map((file) => file.path);
+      inputScannedPathDigest = scannedPathDigest(inputPaths);
+      inputFileHashes = await computeFileHashes(repoPath, inputPaths);
+    }
+    callbacks.signal?.throwIfAborted();
+    const { runPipelineFromRepo } = await import('./ingestion/pipeline.js');
     pipelineResult = await runPipelineFromRepo(
       repoPath,
       (p) => {
@@ -2310,8 +3672,22 @@ async function runFullAnalysisInner(
         progress(p.phase, scaled, message);
       },
       {
+        signal: callbacks.signal,
         parseCache,
+        parsedFileStorePath: coldParseRebuildDir,
+        parseWorkerUrl: parseIdentityResolution.ok ? parseIdentityResolution.workerUrl : undefined,
         workerPoolSize: options.workerPoolSize,
+        ...(options.resources ? { workerResources: options.resources.parse } : {}),
+        maxProcesses: processDetectionBudget.maxProcesses,
+        maxProcessBranching: processDetectionBudget.overridden.maxProcessBranching
+          ? processDetectionBudget.maxProcessBranching
+          : undefined,
+        maxProcessTraceDepth: processDetectionBudget.overridden.maxProcessTraceDepth
+          ? processDetectionBudget.maxProcessTraceDepth
+          : undefined,
+        maxEntryPointCandidates: processDetectionBudget.overridden.maxEntryPointCandidates
+          ? processDetectionBudget.maxEntryPointCandidates
+          : undefined,
         // CFG/PDG opt-in (#2081 M1). PipelineOptions.pdg fans out to the worker
         // build gate (workerData.pdg) and the scope-resolution emit gate.
         pdg: options.pdg === true,
@@ -2340,7 +3716,9 @@ async function runFullAnalysisInner(
           ? resolveNativeSafeStorageDir(storagePath, 'graph-csv')
           : undefined,
         fetchWrappers: options.fetchWrappers,
+        routeHookConfig: options.routeHookConfig,
         skipDerivedGraphPhases,
+        previouslyIndexedPaths,
         springActuatorPath: options.springActuatorPath,
         asyncApiSpecPath: options.asyncApiSpecPath,
         springActuatorScanExclusions,
@@ -2351,21 +3729,22 @@ async function runFullAnalysisInner(
       },
     );
   } catch (err) {
+    discardCachedEmbeddingSpill();
     await removeColdParseRebuildDir(coldParseRebuildDir, true);
     throw err;
   }
 
-  if (options.force && (pipelineResult.parseCacheHitFileCount ?? 0) > 0) {
+  if (parseCache && options.force && (pipelineResult.parseCacheHitFileCount ?? 0) > 0) {
     log(
       `Rebuilt the graph and FTS while reusing cached parser output for ` +
         `${pipelineResult.parseCacheHitFileCount} file(s) ` +
-        `(parse cache ${PARSE_CACHE_VERSION}). ` +
-        `For same-version capture/query development changes, increment SCHEMA_BUMP in ` +
-        `src/storage/parse-cache.ts to invalidate parser output.`,
+        `(parser ${parseCache.identity.base.slice(0, 19)}). ` +
+        `Parser compatibility is derived automatically from the installed artifacts.`,
     );
   }
 
   // ── Phase 2: LadybugDB (60–85%) ──────────────────────────────────
+  callbacks.signal?.throwIfAborted();
   progress('lbug', 60, 'Loading into LadybugDB...');
 
   // Parsing and graph construction always see the original source. Apply the
@@ -2373,35 +3752,57 @@ async function runFullAnalysisInner(
   // before any graph rows, FTS values, or embeddings are persisted.
   applyContentRetention(pipelineResult.graph, contentRetention);
 
-  // Compute current per-file content hashes from the pipeline's File nodes.
+  // Restrict the pre-parse hashes to the pipeline's actual File nodes.
   // Used both to drive the incremental DB writeback (when eligible) and to
   // populate meta.json.fileHashes for the next run.
   const allFilePaths: string[] = [];
+  const freshRoutes = new Map<string, { owner: string; unverifiedConsumers: number }>();
+  let descriptionBytes = 0;
   pipelineResult.graph.forEachNode((n) => {
+    const description = n.properties?.description;
+    if (typeof description === 'string') descriptionBytes += Buffer.byteLength(description);
     if (n.label === 'File') {
       const fp = n.properties?.filePath as string | undefined;
       if (fp) allFilePaths.push(fp);
+    } else if (n.label === 'Route' && typeof n.properties.filePath === 'string') {
+      freshRoutes.set(n.id, {
+        owner: n.properties.filePath,
+        unverifiedConsumers: n.properties.unverifiedConsumers ?? 0,
+      });
     }
   });
-  const newFileHashes = await computeFileHashes(repoPath, allFilePaths);
+  const newFileHashes = inputFileHashes
+    ? new Map(
+        allFilePaths.flatMap((rel) => {
+          const hash = inputFileHashes.get(rel);
+          return hash === undefined ? [] : [[rel, hash] as const];
+        }),
+      )
+    : await computeFileHashes(repoPath, allFilePaths);
   const currentAnalysisFeatures = resolveAnalysisFeatureVersions(ANALYSIS_FEATURES, allFilePaths);
   const currentAnalysisFeatureMismatches = existingMeta
     ? findAnalysisFeatureMismatches(existingMeta.analysisFeatures, currentAnalysisFeatures)
     : [];
-  if (
-    existingMeta &&
-    currentAnalysisFeatureMismatches.length > 0 &&
-    !analysisFeatureMismatchLogged
-  ) {
+  if (existingMeta && currentAnalysisFeatureMismatches.length > 0) {
     // Covers a repository gaining or losing its first applicable source file:
     // the persisted file list cannot predict that transition before the
     // pipeline, but an incremental top-up would leave unchanged rows incomplete.
-    log(
-      `analysis capabilities changed (${currentAnalysisFeatureMismatches.join(', ')}); ` +
-        `forcing a full rebuild so persisted feature evidence is complete.`,
-    );
-    options = { ...options, force: true };
+    // Same key as the pre-pipeline gate, so a mismatch that gate already
+    // announced merges into its entry and prints no second line.
+    addGateReason({
+      key: 'analysis-features',
+      text:
+        `analysis capabilities changed (${currentAnalysisFeatureMismatches.join(', ')}) — ` +
+        `persisted feature evidence will be completed by the rebuild.`,
+    });
   }
+  // Checkpoint 2 (post-pipeline): the capability re-check is the last reason
+  // that can force the rebuild. The #2409 escalation below adds a non-forcing
+  // reason, so `force` is final from here on.
+  applyCollectedForce();
+  // A forced reason added here rules the escalation out (the run is no longer
+  // incremental), so this and the escalation's line never both print.
+  announceFollowUp();
 
   // Decide incremental vs full at THIS point (post-pipeline, pre-DB).
   // All eligibility conditions are checked here against the actual
@@ -2409,7 +3810,7 @@ async function runFullAnalysisInner(
   // (Bugbot review on PR #1479: a prediction that flipped post-pipeline
   // could skip the embedding cache load and then take the full-rebuild
   // path, silently losing embeddings).
-  const isIncremental =
+  const incrementalEligible =
     !options.force &&
     !!existingMeta &&
     // Belt and braces, not a second gate: the guard above already set `force`
@@ -2422,8 +3823,18 @@ async function runFullAnalysisInner(
     repoHasGit &&
     allFilePaths.length > 0;
 
+  // Select a full build before any selective mutation when the operator has
+  // disabled the checkpoint needed to certify an incremental publication.
+  const isIncremental = incrementalEligible && isManualCheckpointEnabled();
+  if (incrementalEligible && !isIncremental) {
+    log('Manual WAL checkpoints are disabled; switching to a full DB write before mutation.');
+  }
+
   const hashDiff = isIncremental
-    ? diffFileHashes(newFileHashes, existingMeta!.fileHashes)
+    ? diffFileHashes(newFileHashes, existingMeta!.fileHashes, {
+        current: pipelineResult.fileParseContexts,
+        stored: existingMeta!.fileParseContexts,
+      })
     : undefined;
 
   // #3016: `skipDerivedGraphPhases` was decided BEFORE the pipeline, from the
@@ -2442,10 +3853,14 @@ async function runFullAnalysisInner(
     skipDerivedGraphPhases &&
     isIncremental &&
     !!hashDiff &&
-    shouldPreservePersistedDerivedGraph(hashDiff);
+    shouldPreservePersistedDerivedGraph(hashDiff) &&
+    !processDetectionMismatch;
   if (skipDerivedGraphPhases && !preserveDerivedLayer) {
     progress('communities', 58, 'Detecting code communities and flows...');
     await pipelineResult.runDeferredDerivedPhases?.();
+    // Release the phase context captured by this completed callback before the
+    // native database write allocates its own buffers.
+    pipelineResult.runDeferredDerivedPhases = undefined;
   }
 
   // #2 atomic index publish: on a full rebuild, build the fresh DB at a temp
@@ -2461,31 +3876,34 @@ async function runFullAnalysisInner(
   // rename on Windows. Windows keeps the current in-place behavior
   // (buildPath === lbugPath, no swap) until that is resolved (see §12/follow-up).
   const isFullRebuild = !(isIncremental && hashDiff);
-  // Where the swap is allowed:
-  //  - POSIX renames an open file, so the usual skip-native-close (#2264) is
-  //    fine and the swap always applies.
-  //  - Windows can swap only when a real close is safe to release the build
-  //    handle before the rename — i.e. NOT a --pdg run (the #2264 destructor
-  //    crash). Unverified on Windows CI; falls back to in-place otherwise.
-  const posixSwap = process.platform !== 'win32';
-  // #2614 Windows: the forced real-close before the rename re-bets that #2264 is
-  // --pdg-only, which is unproven (the CLI/worker skip the native close
-  // UNCONDITIONALLY) and unverifiable without a Windows runner. Keep it opt-in
-  // (GITNEXUS_ATOMIC_WINDOWS_SWAP=1) so the default Windows analyze stays on the
-  // proven in-place path; enable it only to test the Windows swap.
-  const windowsSwapOk =
-    process.platform === 'win32' &&
-    options.pdg !== true &&
-    process.env.GITNEXUS_ATOMIC_WINDOWS_SWAP === '1';
   // Incremental atomicity stages the whole index before mutation. It remains
   // opt-in for ordinary analyze runs; watch mode requests it for failure
   // preservation. The copy requests a filesystem clone and records its actual
   // duration, while Node falls back to a normal copy where reflinks are absent.
+  // `GITNEXUS_ATOMIC_INCREMENTAL=0` is the operator's off-switch and beats a
+  // caller's request (watch and auto-sync cannot be reconfigured, #3530). It
+  // only governs this opt-in staging: a full rebuild and the #2841 escalation
+  // below still stage because they set `useAtomicSwap` independently.
+  const atomicIncrementalEnv = process.env.GITNEXUS_ATOMIC_INCREMENTAL;
+  const atomicIncrementalEligible = isIncremental && !!hashDiff && process.platform !== 'win32';
   const wantAtomicIncremental =
-    isIncremental &&
-    !!hashDiff &&
-    process.platform !== 'win32' &&
-    (options.atomicIncremental === true || process.env.GITNEXUS_ATOMIC_INCREMENTAL === '1');
+    atomicIncrementalEligible &&
+    atomicIncrementalEnv !== '0' &&
+    (options.atomicIncremental === true || atomicIncrementalEnv === '1');
+  if (
+    atomicIncrementalEligible &&
+    atomicIncrementalEnv === '0' &&
+    options.atomicIncremental === true
+  ) {
+    // The off-switch trades failure safety for in-place speed; say so once, since
+    // watch and auto-sync (the callers that request staging) never show the operator
+    // why their runs stopped staging.
+    log(
+      'atomic-incremental: disabled by GITNEXUS_ATOMIC_INCREMENTAL=0 although the caller requested ' +
+        'staging; a failed write will leave the live index partly written and the next run will ' +
+        'rebuild it in full',
+    );
+  }
   // #2614 F3: the copy-then-swap stages ONLY the main lbug file, so a live index
   // carrying an orphan .wal/.shadow (a silently-failed prior checkpoint) would
   // be copied incompletely and lose that delta. Only take the atomic path when
@@ -2503,6 +3921,9 @@ async function runFullAnalysisInner(
   // valve. Nothing between here and there reads either binding except
   // `initLbug(buildPath)`, which the upgrade re-runs against the staging path.
   let useAtomicSwap = (isFullRebuild || atomicIncremental) && (posixSwap || windowsSwapOk);
+  // Recover a valid live delta before staging its replacement. In-place runs
+  // retain the adapter's existing recovery path.
+  if (useAtomicSwap) await consolidateLbugForPublication(lbugPath);
   // Set only at the first operation that can mutate the live graph store.
   // Pre-write failures (config, lock, parsing, metadata, importer expansion)
   // remain retryable even when this platform cannot use an atomic swap.
@@ -2513,6 +3934,33 @@ async function runFullAnalysisInner(
   // orphan sweep (sweepStagingArtifacts) reclaims stragglers on the next
   // acquire. The `.staging.` prefix is what that sweep matches.
   let buildPath = useAtomicSwap ? `${lbugPath}.staging.${randomUUID()}` : lbugPath;
+  let inPlaceAttempt: string | undefined;
+  let inPlaceVectorCoverage: RepoMeta['vectorGeneration'];
+  const saveGraphDirtyState = async (metadata: RepoMeta): Promise<void> => {
+    if (!options.graphPublication || buildPath !== lbugPath) {
+      await saveMeta(metaDir, metadata);
+      return;
+    }
+    if (!inPlaceAttempt) {
+      const dirty = await beginInPlaceAnalysis(metaDir, metadata, (meta) =>
+        saveMeta(metaDir, meta),
+      );
+      inPlaceAttempt = dirty.incrementalInProgress?.attemptId;
+      inPlaceVectorCoverage = dirty.vectorGeneration;
+      return;
+    }
+    if (!metadata.incrementalInProgress) throw new Error('Missing in-place write state');
+    await saveMeta(metaDir, {
+      ...metadata,
+      graphGeneration: undefined,
+      vectorGeneration: inPlaceVectorCoverage,
+      incrementalInProgress: {
+        ...metadata.incrementalInProgress,
+        attemptId: inPlaceAttempt,
+        writePlan: 'in-place',
+      },
+    });
+  };
 
   if (isIncremental && hashDiff) {
     log(
@@ -2525,17 +3973,22 @@ async function runFullAnalysisInner(
     );
     // Set the dirty flag BEFORE any destructive DB mutation. Cleared on
     // success at the meta-save step. Scoped to this branch's meta.json.
-    const now = Date.now();
-    await saveMeta(metaDir, {
-      ...existingMeta!,
-      incrementalInProgress: {
-        startedAt: now,
-        updatedAt: now,
-        phase: 'pre-write',
-        toWriteCount: hashDiff.toWrite.length,
-        directWriteCount: hashDiff.toWrite.length,
-      },
-    });
+    // POSIX atomic incremental mutates the copy, so a live dirty stamp would
+    // force-rebuild a healthy index after a crash before swap.
+    if (!atomicIncremental) {
+      const now = Date.now();
+      await saveGraphDirtyState({
+        ...existingMeta!,
+        incrementalInProgress: {
+          startedAt: now,
+          updatedAt: now,
+          phase: 'pre-write',
+          toWriteCount: hashDiff.toWrite.length,
+          directWriteCount: hashDiff.toWrite.length,
+          ...storedRebuildReasons(),
+        },
+      });
+    }
     if (atomicIncremental) {
       // Stage the live index into the temp so the in-place delete/writeback
       // below mutates the COPY, and the end-of-run swap publishes it atomically.
@@ -2546,7 +3999,8 @@ async function runFullAnalysisInner(
       await fs.copyFile(lbugPath, buildPath, fsConstants.COPYFILE_FICLONE);
       log(
         `atomic-incremental: staged ${lbugPath} in ${Date.now() - copyStartedAt}ms ` +
-          '(copy-on-write requested; filesystem fallback is allowed)',
+          '(copy-on-write requested; filesystem fallback is allowed); ' +
+          (await describeFileEvidence('staging copy', buildPath)),
       );
     }
   } else {
@@ -2558,15 +4012,16 @@ async function runFullAnalysisInner(
     // clean-tree run's fast path would certify a destroyed DB (or, after a
     // pdg flip, certify zombie/missing BasicBlock rows indefinitely).
     // toWriteCount: 0 is the full-path sentinel (no incremental write set).
-    if (existingMeta) {
+    if (existingMeta && (!options.graphPublication || !useAtomicSwap)) {
       const now = Date.now();
-      await saveMeta(metaDir, {
+      await saveGraphDirtyState({
         ...existingMeta,
         incrementalInProgress: {
           startedAt: now,
           updatedAt: now,
           phase: 'full-rebuild',
           toWriteCount: 0,
+          ...storedRebuildReasons(),
         },
       });
     }
@@ -2587,36 +4042,56 @@ async function runFullAnalysisInner(
     try {
       await wipeLbugDbFiles(buildPath);
     } catch (error) {
+      discardCachedEmbeddingSpill();
       if (liveIndexMutationStarted) recordLiveIndexMutationRisk(error);
       throw error;
     }
   }
 
-  // Size the buffer pool to the graph just built by the pipeline (a page cache
-  // over the on-disk index, which scales with node/edge count) instead of the
-  // fixed 2 GiB default, whose eager commit dominates large-repo analyze. The
-  // size is clamped to [COPY-safety floor, default], so it only ever shrinks
-  // the pool; env override / no-hint paths are unchanged. See
-  // resolveBufferManagerSize / estimateBufferPool.
+  // COPY needs room for both graph structure and the source text stored in its tables.
+  // Full retention writes file text and symbol snippets. Symbol retention writes
+  // only snippets. Descriptions are a separate column, already retention-filtered.
+  const sourceBytes = pipelineResult.scannedFileBytes ?? 0;
+  const fileBytes = contentRetention === 'full' ? sourceBytes : 0;
+  const snippetBytes = contentRetention === 'none' ? 0 : sourceBytes;
+  const graphElements =
+    pipelineResult.graph.nodeCount +
+    pipelineResult.graph.relationshipCount +
+    (pipelineResult.graphEmitManifest?.totalRows ?? 0);
+  const fullWritePool = estimateWriteBufferPool(
+    graphElements,
+    fileBytes + snippetBytes + descriptionBytes,
+    !ftsDisabledReason,
+  );
+  // FTS re-tokenizes entire affected tables even on a selective write. With
+  // FTS disabled, keep the smaller incremental pool unless the plan escalates.
   setBufferPoolSizeHint(
-    estimateBufferPool(
-      pipelineResult.graph.nodeCount +
-        pipelineResult.graph.relationshipCount +
-        // Streamed edges left the heap but still get COPYed, so they are part of
-        // the real load volume (#2680). The hint only ever SHRINKS the pool, so
-        // omitting them would starve the COPY at exactly the scale streaming
-        // exists to serve.
-        (pipelineResult.graphEmitManifest?.totalRows ?? 0),
-    ),
+    isFullRebuild || !ftsDisabledReason ? fullWritePool : estimateBufferPool(graphElements),
   );
 
+  // The checkpoint counters are process-global (`analyze --watch` reruns analyze in
+  // one process), so a failure report counts only this run's from here (#3530).
+  const checkpointsAtRunStart = readCheckpointActivity();
   // Full rebuild (POSIX) builds into the temp `buildPath`; incremental and
   // Windows use `buildPath === lbugPath` in place.
   try {
     await initAnalysisLbug(buildPath);
   } catch (error) {
-    if (liveIndexMutationStarted) recordLiveIndexMutationRisk(error);
-    throw error;
+    // Opening a truncated staging copy or an oversized index fails with the same
+    // classified messages a write does, so it carries the same diagnosis (#3530).
+    // No checkpoint driver has started yet, so nothing can touch the files mid-stat.
+    const stagedBuild = buildPath !== lbugPath;
+    const failureMessage = describeThrown(error);
+    const diagnosis = await diagnoseClassifiedFailure(
+      failureMessage,
+      stagedBuildModeOf(stagedBuild, atomicIncremental),
+      { liveIndex: lbugPath, ...(stagedBuild ? { stagingCopy: buildPath } : {}) },
+      checkpointsAtRunStart,
+    );
+    discardCachedEmbeddingSpill();
+    const failure = attachFailureDiagnosis(error, failureMessage, diagnosis, log);
+    if (liveIndexMutationStarted) recordLiveIndexMutationRisk(failure);
+    throw failure;
   }
 
   // Manual WAL checkpoint driver (#1741): periodically drain the WAL
@@ -2630,18 +4105,19 @@ async function runFullAnalysisInner(
   // `let`: the incremental branch's escalation valve (#2409) stops this driver
   // around its close→wipe→reopen strategy switch and starts a fresh one.
   let walCheckpointDriver: WalCheckpointDriver = startWalCheckpointDriver();
+  // #2409 escalation valve outcome, hoisted above the incremental branch so
+  // the vector-index recreation seam in Phase 4 below can tell "surgical
+  // incremental" (DB files survived — the HNSW index with them) apart from
+  // "escalated full write" (DB wiped, index destroyed) — tri-review
+  // 4669518496 P1. Hoisted again above the `try` so the failure handler can
+  // classify an escalated run as a rebuild (#3530).
+  let escalatedFullWrite = false;
   try {
     // All work after initLbug is wrapped in try/finally to ensure closeLbug()
     // is called even if an error occurs — the module-level singleton DB handle
     // must be released to avoid blocking subsequent invocations.
 
     let lbugMsgCount = 0;
-    // #2409 escalation valve outcome, hoisted above the incremental branch so
-    // the vector-index recreation seam in Phase 4 below can tell "surgical
-    // incremental" (DB files survived — the HNSW index with them) apart from
-    // "escalated full write" (DB wiped, index destroyed) — tri-review
-    // 4669518496 P1.
-    let escalatedFullWrite = false;
     let incrementalStats: AnalyzeResult['incrementalStats'];
     // Phase 3.5's restore scope (FIX 3 of this shipping review): on the
     // SURGICAL write plan this is the exact file set whose rows
@@ -2658,7 +4134,37 @@ async function runFullAnalysisInner(
     // collapse check compares the whole in-memory graph against the whole DB,
     // which is only a like-for-like comparison on a full rebuild.
     let wroteChangedSubgraphOnly = false;
+    const markIncrementalGraphVerification = async (): Promise<void> => {
+      if (buildPath !== lbugPath) return;
+      const latest = await loadMeta(metaDir);
+      if (!latest?.incrementalInProgress) {
+        throw new Error('Cannot certify incremental graph without its dirty metadata marker.');
+      }
+      // A failed or aborted identity scan is a graph failure. FTS-only repair
+      // and FTS crash recovery must not clear it while retaining these rows.
+      await saveMeta(metaDir, {
+        ...latest,
+        incrementalInProgress: {
+          ...latest.incrementalInProgress,
+          phase: 'graph-reconciliation',
+          updatedAt: Date.now(),
+          checkpointSucceeded: false,
+        },
+      });
+    };
     let incrementalFtsRebuildTables: Set<string> | undefined;
+    // Resolution groups (see LanguageProvider.incrementalResolutionGroup) make
+    // every group member a rewrite candidate when one member changes. The row
+    // digests are what let an unchanged member whose rows are identical in the
+    // new graph stay out of the write set. Repositories with no group skip this.
+    const { collectResolutionGroupFiles, hasResolutionGroups } =
+      await import('./incremental/resolution-groups.js');
+    const currentRowDigests = hasResolutionGroups(allFilePaths)
+      ? computeFileRowDigests(pipelineResult.graph)
+      : undefined;
+    // The files whose rows a surgical write replaces; undefined on any run that
+    // writes the whole graph.
+    let surgicalWriteSet: ReadonlySet<string> | undefined;
     if (isIncremental && hashDiff) {
       // ── Incremental DB writeback ───────────────────────────────────
       // 0. Expand the writable set with transitive importers of
@@ -2692,6 +4198,18 @@ async function runFullAnalysisInner(
       // in incremental/escalation-gate.ts (pure predicate, boundary-tested).
       const writableFiles = new Set<string>(hashDiff.toWrite);
       const directlyChangedCount = writableFiles.size;
+      // Resolution groups can change edges between unchanged files without an
+      // import or a new-graph edge touching the changed/deleted member. Group
+      // members, and the files that import them, are therefore CANDIDATES for
+      // a rewrite: the second walk below adds a candidate only when its rows
+      // in the new graph differ from the rows recorded for it.
+      const rewriteCandidates = new Set<string>();
+      for (const filePath of collectResolutionGroupFiles(
+        [...hashDiff.toWrite, ...hashDiff.deleted],
+        allFilePaths,
+      )) {
+        if (!writableFiles.has(filePath)) rewriteCandidates.add(filePath);
+      }
       const dirtyStartedAt = existingMeta!.incrementalInProgress?.startedAt ?? Date.now();
       // Dropped-chunk observability (tri-review 4669518496 P2-5): counts
       // importer-BFS chunks whose IMPORTS query failed across ALL depths
@@ -2709,7 +4227,9 @@ async function runFullAnalysisInner(
         phase: string,
         extra: Partial<NonNullable<RepoMeta['incrementalInProgress']>> = {},
       ): Promise<void> => {
-        await saveMeta(metaDir, {
+        // Do not stamp live metadata while writing a staging database.
+        if (buildPath !== lbugPath) return;
+        await saveGraphDirtyState({
           ...existingMeta!,
           incrementalInProgress: {
             startedAt: dirtyStartedAt,
@@ -2718,6 +4238,10 @@ async function runFullAnalysisInner(
             toWriteCount: writableFiles.size,
             directWriteCount: directlyChangedCount,
             ...(droppedImporterChunks > 0 ? { droppedImporterChunks } : {}),
+            // Rebuilt from the live collector on every call, so the escalation
+            // reason (added just before the 'escalated-full-write' save) rides
+            // on that stamp and every later one (#3137).
+            ...storedRebuildReasons(),
             ...extra,
           },
         });
@@ -2751,7 +4275,7 @@ async function runFullAnalysisInner(
         // used to cost ~700 sequential lock-taking round-trips (~5.6s). The
         // closure is identical: importers already in writableFiles are not
         // re-frontiered, exactly like the per-file loop's membership check.
-        let frontier: string[] = [...hashDiff.toWrite, ...hashDiff.deleted, ...shadowSeed];
+        let frontier: string[] = [...writableFiles, ...hashDiff.deleted, ...shadowSeed];
         for (let depth = 0; depth < MAX_IMPORTER_BFS_DEPTH && frontier.length > 0; depth++) {
           const importers = await queryImportersBatch(frontier, {
             onChunkFailure: () => {
@@ -2769,10 +4293,45 @@ async function runFullAnalysisInner(
         }
       }
       const importerExpansion = writableFiles.size - directlyChangedCount;
+      // Candidate walk: same importer BFS, seeded with the resolution-group
+      // members. Discovery ignores digests, so every file the unconditional
+      // expansion would have reached is still examined; only the rewrite is
+      // conditional. A file with no recorded digest counts as changed.
+      let resolutionGroupExpansion = 0;
+      if (rewriteCandidates.size > 0) {
+        let frontier: string[] = [...rewriteCandidates];
+        for (let depth = 0; depth < MAX_IMPORTER_BFS_DEPTH && frontier.length > 0; depth++) {
+          const importers = await queryImportersBatch(frontier, {
+            onChunkFailure: () => {
+              droppedImporterChunks += 1;
+            },
+          });
+          const nextFrontier: string[] = [];
+          for (const i of importers) {
+            if (!writableFiles.has(i) && !rewriteCandidates.has(i)) {
+              rewriteCandidates.add(i);
+              nextFrontier.push(i);
+            }
+          }
+          frontier = nextFrontier;
+        }
+        const recordedRowDigests = existingMeta!.fileRowDigests;
+        for (const filePath of rewriteCandidates) {
+          if (writableFiles.has(filePath)) continue;
+          const recorded = recordedRowDigests?.[filePath];
+          if (recorded !== undefined && recorded === currentRowDigests?.get(filePath)) continue;
+          writableFiles.add(filePath);
+          resolutionGroupExpansion += 1;
+        }
+        log(
+          `Incremental: ${resolutionGroupExpansion} of ${rewriteCandidates.size} ` +
+            `resolution-group candidate(s) have changed rows and were added to writable set`,
+        );
+      }
       incrementalStats = {
         changedFiles: hashDiff.changed.length + hashDiff.added.length + hashDiff.deleted.length,
         reparsedFiles: pipelineResult.reparsedFileCount,
-        affectedDependents: importerExpansion,
+        affectedDependents: resolutionGroupExpansion + importerExpansion,
         deletedFiles: hashDiff.deleted.length,
         writeMode: 'incremental',
       };
@@ -2792,8 +4351,9 @@ async function runFullAnalysisInner(
       // 1. Compute the EFFECTIVE write-set (Finding 1). Two layers,
       //    composed:
       //      (a) `writableFiles` — toWrite ∪ transitive importers of
-      //          changed/deleted files (the bounded BFS above, reading
-      //          IMPORTS from the pre-pipeline DB).
+      //          changed/deleted files (the bounded BFS above, reading IMPORTS
+      //          from the pre-pipeline DB) ∪ the resolution-group candidates
+      //          whose rows changed.
       //      (b) `computeEffectiveWriteSet` — walks the NEW graph's
       //          edges and pulls in any unchanged-side file that sits
       //          on a writable-boundary-crossing edge (catches refined
@@ -2804,6 +4364,35 @@ async function runFullAnalysisInner(
       //    and extractChangedSubgraph — asymmetry between the two would
       //    leave stale rows or PK-conflict at COPY time.
       const effectiveWriteSet = computeEffectiveWriteSet(pipelineResult.graph, writableFiles);
+
+      // A mount can disappear along with its import while the route's handler file
+      // stays unchanged. The new graph has no boundary edge to that old route.
+      const deletedFiles = new Set(hashDiff.deleted);
+      const routeCountChanges: { id: string; count: number }[] = [];
+      const persistedRoutes = await executeQuery(
+        'MATCH (r:Route) RETURN r.id AS id, r.filePath AS filePath, ' +
+          'r.unverifiedConsumers AS unverifiedConsumers',
+      ).catch(async (error: unknown) => {
+        // This read can trip a blocked checkpoint before write-set expansion is complete.
+        await saveIncrementalDirtyState('effective-write-set', { importerExpansion });
+        throw error;
+      });
+      for (const { id, filePath, unverifiedConsumers } of persistedRoutes) {
+        if (typeof id !== 'string' || typeof filePath !== 'string') continue;
+        const fresh = freshRoutes.get(id);
+        // Matching a client elsewhere can change the count on an unchanged route.
+        if (fresh?.owner === filePath) {
+          if (fresh.unverifiedConsumers !== Number(unverifiedConsumers ?? 0)) {
+            routeCountChanges.push({ id, count: fresh.unverifiedConsumers });
+          }
+          freshRoutes.delete(id);
+          continue;
+        }
+
+        if (!deletedFiles.has(filePath)) effectiveWriteSet.add(filePath);
+      }
+      // Includes newly distinct routes that previously shared an ID with a different owner.
+      for (const { owner } of freshRoutes.values()) effectiveWriteSet.add(owner);
 
       const springConfigChanged =
         hashDiff.toWrite.some((filePath) => classifySpringConfigFile(filePath) !== null) ||
@@ -2888,6 +4477,7 @@ async function runFullAnalysisInner(
       // would otherwise hand deleteNodesForFiles the same path twice in one
       // batch (Bugbot LOW finding on PR #1479).
       const filesToDelete = [...new Set([...effectiveWriteSet, ...hashDiff.deleted])];
+      surgicalWriteSet = effectiveWriteSet;
       await saveIncrementalDirtyState('effective-write-set', {
         importerExpansion,
         shadowSeedCount: shadowSeed.length,
@@ -2934,12 +4524,33 @@ async function runFullAnalysisInner(
         skipFts: Boolean(ftsDisabledReason),
       });
       const extensionForcedRebuild = !embeddingRowDmlSafe || !ftsRowDmlSafe;
+      const sizeForcedRebuild = shouldEscalateIncrementalWrite(
+        filesToDelete.length,
+        effectiveWriteSet.size,
+        allFilePaths.length,
+      );
+      // Compare the old/new source-file footprints, including removed files.
+      // Count/growth receipts separately bound graph-wide derived-layer churn.
+      const mutationLimit = incrementalMutationLimit(pipelineResult.graph);
+      const preselectedFullWrite =
+        extensionForcedRebuild || sizeForcedRebuild || Boolean(storageCompactionReason);
+      let mutationRows = preselectedFullWrite
+        ? 0
+        : incrementalMutationRows(pipelineResult.graph, effectiveWriteSet, mutationLimit);
+      if (!preselectedFullWrite && mutationRows < mutationLimit) {
+        mutationRows = Math.max(
+          mutationRows,
+          await persistedMutationRows(filesToDelete, mutationLimit),
+        );
+      }
+      const mutationForcedRebuild = mutationRows >= mutationLimit;
+      const compactWrite = preselectedFullWrite || mutationForcedRebuild;
       // `!options.dropEmbeddings` (H1): this rescue reads the rows back OUT of
       // the DB, so it must never fire on the one path whose entire purpose is to
-      // destroy them. `--drop-embeddings` deliberately leaves `cachedEmbeddings`
+      // destroy them. `--drop-embeddings` deliberately leaves `cachedSnapshot`
       // empty (`deriveEmbeddingMode` returns `shouldLoadCache: false` for it by
       // construction — see the four-mode comment at the cache-load site), and its
-      // `options.force = true` conversion sits INSIDE
+      // `drop-embeddings` rebuild reason is only collected INSIDE
       // `if (existingMeta?.embeddingCheckpoint)`, so a repo without a checkpoint
       // stays incremental and arrives here holding exactly the state the rescue
       // reads as "the index metadata did not account for them" — restoring the N
@@ -2951,12 +4562,12 @@ async function runFullAnalysisInner(
       // while rows survive ⇒ `hasExisting` false ⇒ `shouldLoadCache` false), i.e.
       // it would fix the wipe by deleting the safeguard. Covers
       // `--drop-embeddings --embeddings` too — the rescue repopulates
-      // `cachedEmbeddingNodeIds`, which Phase 4 hands `runEmbeddingPipeline` as
+      // `cachedSnapshot.embeddingNodeIds`, which Phase 4 hands `runEmbeddingPipeline` as
       // the already-embedded set, so the very nodes the user asked to REGENERATE
       // would be skipped.
-      if (extensionForcedRebuild && !options.dropEmbeddings && cachedEmbeddings.length === 0) {
+      if (compactWrite && !options.dropEmbeddings && cacheRowCount(cachedSnapshot) === 0) {
         // The escalation below WIPES the DB files, and Phase 3.5 restores
-        // embedding rows from `cachedEmbeddings` — which is only populated when
+        // embedding rows from `cachedSnapshot` — which is only populated when
         // `deriveEmbeddingMode` saw `meta.stats.embeddings > 0`. A DB whose meta
         // under-reports its embeddings (meta restored from an older run, or a
         // count that never got stamped) would therefore have every vector
@@ -2964,27 +4575,26 @@ async function runFullAnalysisInner(
         // while the DB is still intact — a plain MATCH, which needs no VECTOR
         // extension. Rows whose owning node is gone are dropped by Phase 3.5's
         // live-graph filter, exactly as on any other wiped path.
-        const rescued = await loadCachedEmbeddings();
-        if (rescued.embeddings.length > 0) {
-          cachedEmbeddings = rescued.embeddings;
-          cachedEmbeddingNodeIds = rescued.embeddingNodeIds;
-          log(
-            `Preserving ${rescued.embeddings.length} embedding row(s) across the forced rebuild ` +
-              `(the index metadata did not account for them).`,
+        try {
+          adoptCachedEmbeddings(await loadCachedEmbeddings());
+          if (cacheRowCount(cachedSnapshot) > 0) {
+            log(
+              `Preserving ${cacheRowCount(cachedSnapshot)} embedding row(s) across the forced rebuild ` +
+                `(the index metadata did not account for them).`,
+            );
+          }
+        } catch (err: any) {
+          discardCachedEmbeddings();
+          // A compact rebuild discards every old row. Unknown cache contents
+          // must stop it before mutation rather than silently losing vectors.
+          throw new Error(
+            `Cannot read existing embeddings before rebuilding (${err?.message ?? String(err)}). ` +
+              'Resolve the read failure, or re-run with --drop-embeddings to discard them.',
+            { cause: err },
           );
         }
       }
-      // Hoisted out of the `||` below (§5.D): the size verdict has to be KNOWN
-      // even when a blocked extension already forced the rebuild, or the message
-      // cannot report both. Pure predicate over three numbers
-      // (incremental/escalation-gate.ts), so evaluating it unconditionally costs
-      // nothing and has no side effects.
-      const sizeForcedRebuild = shouldEscalateIncrementalWrite(
-        filesToDelete.length,
-        effectiveWriteSet.size,
-        allFilePaths.length,
-      );
-      if (extensionForcedRebuild || sizeForcedRebuild) {
+      if (compactWrite) {
         escalatedFullWrite = true;
         // #3016: escalation converts this run into a wipe + full bulk COPY of
         // the in-memory graph, so the derived layer the skip was betting on
@@ -2993,6 +4603,7 @@ async function runFullAnalysisInner(
         if (preserveDerivedLayer) {
           progress('communities', 63, 'Detecting code communities and flows...');
           await pipelineResult.runDeferredDerivedPhases?.();
+          pipelineResult.runDeferredDerivedPhases = undefined;
         }
         // Every live cause is named, not just the first: a DB can carry BOTH a
         // vector index and FTS indexes, and reporting one cause while the other
@@ -3001,6 +4612,10 @@ async function runFullAnalysisInner(
         // cause is APPENDED here rather than selected between — the old either/or
         // ternary dropped the write-set line whenever an extension also blocked.
         const escalationCauses: string[] = [];
+        if (storageCompactionReason) escalationCauses.push(storageCompactionReason);
+        if (mutationForcedRebuild) {
+          escalationCauses.push(`the mutation covers at least ${mutationRows} graph rows`);
+        }
         const degradedEffects: string[] = [];
         // H5: `readIndexCatalogRows()` returning nothing means "could not prove
         // anything", and both gates correctly fail CLOSED on it — but a
@@ -3116,13 +4731,21 @@ async function runFullAnalysisInner(
               label === 'FTS' ? resolveFtsVersionPair(inspectPath) : undefined,
             ).remedy;
           });
-        log(
-          `Incremental: ${escalationCauses.join('; and ')} — switching to a full DB write ` +
-            `(wipe + bulk COPY) for this run; file-level incremental bookkeeping is unaffected.` +
+        // Announced through the collector as its post-pipeline follow-up, but
+        // non-forcing: `escalatedFullWrite` drives the write plan, and
+        // `options.force` stays as checkpoint 2 left it.
+        collector.add({
+          key: 'escalated-full-write',
+          text:
+            `incremental write escalated: ${escalationCauses.join('; and ')} — switching to a ` +
+            `full DB write (wipe + bulk COPY) for this run; file-level incremental bookkeeping ` +
+            `is unaffected.` +
             (degradedEffects.length > 0
               ? ` ${degradedEffects.join(' ')} ${extensionRemedies.join(' ')}`
               : ''),
-        );
+          forcing: false,
+        });
+        announceFollowUp();
         // toWriteCount: 0 is the established full-path dirty-flag sentinel;
         // the real counters ride along for crash diagnostics.
         await saveIncrementalDirtyState('escalated-full-write', {
@@ -3195,6 +4818,7 @@ async function runFullAnalysisInner(
         await closeLbug();
         if (buildPath === lbugPath) liveIndexMutationStarted = true;
         await wipeLbugDbFiles(buildPath);
+        setBufferPoolSizeHint(fullWritePool);
         await initAnalysisLbug(buildPath);
         walCheckpointDriver = startWalCheckpointDriver();
         await loadGraphToLbug(
@@ -3286,6 +4910,9 @@ async function runFullAnalysisInner(
         //     must surface instead of silently skipping (that silent skip was
         //     how #2409 hid its root cause).
         progress('lbug', 62, `Removing rows for changed files (0/${filesToDelete.length})...`);
+        // A count belongs to the Route row. Update it before owned nodes are
+        // removed; any owner already selected for replacement gets its fresh graph row.
+        if (routeCountChanges.length > 0) await updateRouteConsumerCounts(routeCountChanges);
         await deleteNodesForFiles(filesToDelete, {
           onChunk: (done, total) =>
             progress('lbug', 62, `Removing rows for changed files (${done}/${total})...`),
@@ -3305,23 +4932,9 @@ async function runFullAnalysisInner(
           //    "Leiden runs on the FULL graph" correctness invariant.
           await deleteAllCommunitiesAndProcesses();
         }
-        // 2a. Drop INJECTS edges (DI collection injection, #2200) — their
-        //     validity is a whole-program property (a third-file change to the
-        //     interface or an implementer creates/invalidates edges between two
-        //     untouched files), so endpoint-writability extraction can't refresh
-        //     them; extractChangedSubgraph re-includes all of them from the
-        //     fresh graph (isGraphWideRelType). UNCONDITIONAL, next to the
-        //     Communities delete — NOT inside the `options.pdg` block below: the
-        //     di phase runs on every persisting analyze (same !skipGraphPhases
-        //     regime as communities/processes) while the graph-wide re-include
-        //     is unconditional, so a pdg-gated delete would append without
-        //     deleting on every non-pdg incremental run (N runs = N copies of
-        //     every INJECTS row; CodeRelation has no PK and no read-side dedup).
-        await deleteAllInjects();
-        // 2b. Spring AOP pointcuts are matched against the full resolved graph;
-        // a third-file change can invalidate an edge between unchanged files.
-        // Rebuild the complete ADVISED_BY set on every incremental writeback.
-        await deleteAllAdvisedBy();
+        // A third file can change injection bindings, advice targets or unique-name
+        // guesses between unchanged endpoints. The subgraph re-emits all three.
+        await deleteGlobalResolutionEdges();
         await deleteSpringAopEvidenceNodes();
         // 2b-bis. Drop the whole async messaging overlay. A RESOLVED
         //     Destination deliberately stores no filePath (so the per-file
@@ -3429,6 +5042,14 @@ async function runFullAnalysisInner(
           'Continuing; recovery will treat the graph-boundary checkpoint as unsuccessful.',
       );
     }
+    if (isIncremental) {
+      await markIncrementalGraphVerification();
+      await reconcileGraphNodeIdentities(
+        pipelineResult.graph,
+        forEachQueryRow,
+        'post-COPY/checkpoint',
+      );
+    }
     if (shouldStampFtsDirtyPhase(ftsWritePlan)) {
       // Lift the prior-meta precondition: a first-ever in-place run (Windows
       // full rebuild, or any in-place incremental) must stamp too. Staging
@@ -3439,17 +5060,28 @@ async function runFullAnalysisInner(
         lastCommit: '',
         indexedAt: new Date().toISOString(),
       };
-      await saveMeta(metaDir, {
+      // #3322: persist uncertified *before* CREATE_FTS_INDEX. Park keeps this
+      // stamp; it must not invent one on every FTS-only crash. Missing stamp +
+      // shipped defaults is a match, so a budget-mismatch derived rewrite that
+      // dies in FTS would otherwise recertify the rewritten Community/Process
+      // rows on a flagless retry.
+      await saveGraphDirtyState({
         ...base,
         incrementalInProgress: buildFtsDirtyStamp({
           prior: base.incrementalInProgress,
           writePlan: 'in-place',
           checkpointSucceeded: boundaryCheckpointSucceeded,
         }),
+        ...(processDetectionMismatch
+          ? {
+              processDetection: uncertifyProcessDetectionStamp(base.processDetection),
+            }
+          : {}),
       });
     }
 
     // ── Phase 3: FTS (85–90%) ─────────────────────────────────────────
+    callbacks.signal?.throwIfAborted();
     // The analyze (write) path owns building the search indexes, so it uses
     // the `auto` install policy (LOAD-first, then one bounded INSTALL) —
     // symmetric with the VECTOR/embeddings path below and consistent with the
@@ -3501,6 +5133,12 @@ async function runFullAnalysisInner(
       );
       progress('fts', 90, 'Search indexes skipped (previous native abort)');
     } else if (ftsAvailable) {
+      if (!isIncremental && options.pdg && options.resources?.automatic === false) {
+        // COPY is complete. Reclaim spare V8 pages before native tokenization
+        // when they occupy a substantial fraction of the database reservation.
+        const { heapTotal, heapUsed } = process.memoryUsage();
+        if (heapTotal - heapUsed >= options.resources.parse.graphPoolBytes / 2) forceGc();
+      }
       // Degrade rather than throw: createSearchFTSIndexes re-tokenizes every
       // stored row on every run, so a native tokenizer error on a single
       // pre-existing row (#2544/#2546) must not discard this run's otherwise-
@@ -3515,6 +5153,7 @@ async function runFullAnalysisInner(
           ? (table, indexName) => log(`FTS: ready ${table}.${indexName}`)
           : undefined,
       });
+      if (wroteChangedSubgraphOnly) await markIncrementalGraphVerification();
       if (ftsResult.ok) {
         progress('fts', 90, 'Search indexes ready');
       } else if (ftsFailureIsFatal(ftsResult.failureClass, useAtomicSwap)) {
@@ -3567,6 +5206,12 @@ async function runFullAnalysisInner(
       progress('fts', 90, 'Search indexes skipped (FTS unavailable)');
     }
 
+    if (wroteChangedSubgraphOnly) {
+      // FTS has returned. Later embedding/finalization failures must require
+      // graph recovery, since post-FTS node identities are not yet certified.
+      await markIncrementalGraphVerification();
+    }
+
     // ── Phase 3.5: Re-insert cached embeddings ────────────────────────
     // Runs on BOTH the full-rebuild path and the incremental path:
     //   - Full rebuild / escalated write: DB was wiped, every cached row
@@ -3597,26 +5242,27 @@ async function runFullAnalysisInner(
     //      propagates errors (a completed writeback means a deterministic
     //      delete outcome) and this process holds the exclusive DB lock (no
     //      concurrent writer).
-    // The per-batch try/catch stays as a last-resort guard only — it no
-    // longer fires on the happy path.
+    // Materialize runs outside the insert catch so a spill I/O failure is not
+    // treated as a benign PK conflict. Any node with a failed restore batch is
+    // marked stale in the Phase 4 map so leftover chunks are deleted and rembedded.
     let restoredEmbeddingCount = 0;
-    if (cachedEmbeddings.length > 0) {
-      const cachedDims = cachedEmbeddings[0].embedding.length;
+    const restoreFailedNodeIds = new Set<string>();
+    if (cacheRowCount(cachedSnapshot) > 0) {
+      const cachedDims = snapshotEmbeddingDims(cachedSnapshot);
       const { EMBEDDING_DIMS } = await import('./lbug/schema.js');
-      if (cachedDims !== EMBEDDING_DIMS) {
+      if (cachedDims !== undefined && cachedDims !== EMBEDDING_DIMS) {
         // Dimensions changed (e.g. switched embedding model) — discard cache and re-embed all
         log(
           `Embedding dimensions changed (${cachedDims}d -> ${EMBEDDING_DIMS}d), discarding cache`,
         );
-        cachedEmbeddings = [];
-        cachedEmbeddingNodeIds = new Set();
+        discardCachedEmbeddings();
       } else {
         const { batchInsertEmbeddings: batchInsert } =
           await import('./embeddings/embedding-pipeline.js');
         // (1) Live-graph filter — the FULL pipeline graph (always produced),
         // NOT the incremental subgraph, or unchanged files' rows would be
         // dropped from the restore set.
-        const liveEmbeddings = cachedEmbeddings.filter(
+        const liveEmbeddings = cachedSnapshot.rows.filter(
           (e) => pipelineResult.graph.getNode(e.nodeId) !== undefined,
         );
         // (2) Restore-scope filter (see the discipline note above).
@@ -3629,13 +5275,38 @@ async function runFullAnalysisInner(
               });
         progress('embeddings', 88, `Restoring ${rowsToRestore.length} cached embeddings...`);
         const EMBED_BATCH = 200;
-        for (const batch of chunk(rowsToRestore, EMBED_BATCH)) {
-          try {
-            await batchInsert(executeWithReusedStatement, batch);
-            restoredEmbeddingCount += batch.length;
-          } catch {
-            /* last-resort guard — conflict-free by construction above */
+        let spillReader: EmbeddingSpillReader | undefined;
+        try {
+          for (const batch of chunk(rowsToRestore, EMBED_BATCH)) {
+            let materialized;
+            try {
+              if (!spillReader && cachedSnapshot.spill && cachedSnapshot.embeddings.length === 0) {
+                spillReader = new EmbeddingSpillReader(cachedSnapshot.spill);
+              }
+              materialized = materializeCachedEmbeddings(cachedSnapshot, batch, spillReader);
+            } catch (err) {
+              if (!shouldGenerateEmbeddings) throw err;
+              for (const row of batch) restoreFailedNodeIds.add(row.nodeId);
+              log(
+                `Warning: could not materialize ${batch.length} cached embedding(s) for restore ` +
+                  `(${(err as Error).message}); those nodes will be re-embedded if this run generates embeddings.`,
+              );
+              continue;
+            }
+            try {
+              await batchInsert(executeWithReusedStatement, materialized);
+              restoredEmbeddingCount += batch.length;
+            } catch (err) {
+              if (err instanceof EmbeddingIntegrityError || !shouldGenerateEmbeddings) throw err;
+              for (const row of batch) restoreFailedNodeIds.add(row.nodeId);
+              log(
+                `Warning: could not restore ${batch.length} cached embedding(s) ` +
+                  `(${(err as Error).message}); those nodes will be re-embedded if this run generates embeddings.`,
+              );
+            }
           }
+        } finally {
+          spillReader?.close();
         }
 
         // Legacy-orphan sweep (FIX 3, finder B): the live-graph filter's
@@ -3652,7 +5323,7 @@ async function runFullAnalysisInner(
         // sweep failure must never fail a completed writeback, so the whole
         // sweep warns-and-continues.
         if (deletedFilePathsForRestore !== null) {
-          const orphanRowIds = cachedEmbeddings
+          const orphanRowIds = cachedSnapshot.rows
             .filter((e) => pipelineResult.graph.getNode(e.nodeId) === undefined)
             .map((e) => `${e.nodeId}:${e.chunkIndex}`);
           if (orphanRowIds.length > 0) {
@@ -3681,6 +5352,9 @@ async function runFullAnalysisInner(
         }
       }
     }
+    // Vectors are on disk only to survive the wipe/delete. After restore,
+    // drop the spill so Phase 4 does not keep a multi-GB temp file open.
+    discardCachedEmbeddingSpill();
 
     // ── Phase 4: Embeddings (90–98%) ──────────────────────────────────
     const stats = await getLbugStats();
@@ -3836,6 +5510,18 @@ async function runFullAnalysisInner(
       existingMeta?.graphWriteCollapsed,
     );
     if (graphWriteCollapsed) {
+      if (useAtomicSwap) {
+        // A collapsed staging DB can be discarded before it replaces the live
+        // index. In-place writes below still need their incomplete stamp.
+        throw new Error(
+          `Graph write incomplete — the pipeline produced ${expectedRelationships} ` +
+            `relationships but only ${persistedRelationships} are readable from the staged index. ` +
+            `Analysis aborted before publication; the previous index, if any, is left intact. ` +
+            `Review COPY warnings and available memory and disk space. If the native buffer pool ` +
+            `was exhausted, set GITNEXUS_LBUG_BUFFER_POOL_SIZE to a larger byte value that fits ` +
+            `available memory, then re-run \`gitnexus analyze --force\`.`,
+        );
+      }
       log(
         `Warning: graph write incomplete — the pipeline produced ${expectedRelationships} ` +
           `relationships but only ${persistedRelationships} are readable from the index. Recording the ` +
@@ -3914,7 +5600,8 @@ async function runFullAnalysisInner(
       semanticMode = vectorIndexReady ? 'vector-index' : 'exact-scan';
     }
 
-    if (!embeddingSkipped) {
+    let stagedCheckpointEmbeddingCount: number | undefined;
+    if (!embeddingSkipped && !options.graphPublication) {
       const { isHttpMode } = await import('./embeddings/http-client.js');
       const httpMode = isHttpMode();
       progress(
@@ -3928,11 +5615,28 @@ async function runFullAnalysisInner(
         embeddingIdentityForRun = resolveEmbeddingIdentity();
       }
       const embeddingIdentity = embeddingIdentityForRun;
+      const stagedRecoveryEnabled = useAtomicSwap && isManualCheckpointEnabled();
+      if (useAtomicSwap && !stagedRecoveryEnabled) {
+        log(
+          'Manual WAL checkpoints are disabled; new staged work cannot be recovered after interruption. ' +
+            'Any previous durable recovery source is retained until publication.',
+        );
+      }
+      const unsafeRecoveryNodeIds = new Set([...inheritedUnsafeNodeIds, ...restoreFailedNodeIds]);
+      let activeWindowNodeIds: string[] = [];
+      let recoveryGenerationDurable = false;
       // Build a Map<nodeId, contentHash> from cached embeddings for incremental mode
       let existingEmbeddings: Map<string, string> | undefined;
-      if (cachedEmbeddingNodeIds.size > 0) {
+      if (cachedSnapshot.embeddingNodeIds.size > 0) {
         existingEmbeddings = new Map<string, string>();
-        for (const e of cachedEmbeddings) {
+        for (const e of cachedSnapshot.rows) {
+          if (restoreFailedNodeIds.has(e.nodeId)) {
+            // Any failed batch for this node: mark stale so Phase 4 DELETEs
+            // leftover chunks and re-embeds. Omitting the id would treat the
+            // node as new and PK-conflict on rows that already restored.
+            existingEmbeddings.set(e.nodeId, STALE_HASH_SENTINEL);
+            continue;
+          }
           existingEmbeddings.set(e.nodeId, e.contentHash ?? STALE_HASH_SENTINEL);
         }
       }
@@ -3957,11 +5661,10 @@ async function runFullAnalysisInner(
       // /api/embed checkpoint writer in server/api.ts already uses, which also
       // keeps a concurrent writer's update from being reverted by a stale
       // snapshot) and replace ONLY `embeddingCheckpoint` — plus
-      // `stats.embeddings` when the caller actually MEASURED the live count
-      // (the post-window `onCheckpoint`). The window-start callback passes
-      // nothing: restating the previous run's count there both re-published a
-      // stale number and clobbered the live count a preceding `onCheckpoint`
-      // had just written.
+      // `stats.embeddings` when the caller actually MEASURED the published
+      // index (the post-window `onCheckpoint` on an in-place build). A staging
+      // build's count is not published until the atomic swap succeeds. The
+      // window-start callback passes nothing, preserving the latest count.
       const saveEmbeddingCheckpoint = async (
         checkpoint: {
           nodesProcessed: number;
@@ -3971,7 +5674,18 @@ async function runFullAnalysisInner(
         pendingNodeIds: string[],
         embeddings?: number,
       ): Promise<void> => {
+        if (embeddings !== undefined && buildPath !== lbugPath) {
+          stagedCheckpointEmbeddingCount = embeddings;
+        }
         const latestMeta = (await loadMeta(metaDir)) ?? existingMeta;
+        // An in-place write or manual-checkpoint opt-out cannot create a new
+        // recoverable staged generation. Keep the complete previous receipt:
+        // updated progress or unsafe nodes would describe different source bytes.
+        const preservedRecoveryCheckpoint =
+          !stagedRecoveryEnabled &&
+          resolveEmbeddingRecovery(metaDir, latestMeta?.embeddingCheckpoint)
+            ? latestMeta?.embeddingCheckpoint
+            : undefined;
         // First-ever analyze of this repo: no meta exists on disk yet (the
         // pre-wipe dirty stamp only fires when one does). Mint the minimum
         // RepoMeta requires, with `lastCommit: ''` — never `currentCommit` —
@@ -3982,16 +5696,30 @@ async function runFullAnalysisInner(
           lastCommit: '',
           indexedAt: new Date().toISOString(),
         };
+        const interrupted = mintInterruptedCheckpoint(
+          embeddingIdentity,
+          checkpoint,
+          pendingNodeIds,
+        );
         await saveMeta(metaDir, {
           ...base,
-          ...(embeddings === undefined ? {} : { stats: { ...base.stats, embeddings } }),
+          ...(embeddings === undefined || buildPath !== lbugPath
+            ? {}
+            : { stats: { ...base.stats, embeddings } }),
           // Written by a run that is still IN FLIGHT — see the `kind` doc in
           // repo-manager.ts.
-          embeddingCheckpoint: mintInterruptedCheckpoint(
-            embeddingIdentity,
-            checkpoint,
-            pendingNodeIds,
-          ),
+          embeddingCheckpoint: preservedRecoveryCheckpoint ?? {
+            ...interrupted,
+            ...(stagedRecoveryEnabled
+              ? {
+                  recovery: {
+                    stagingFile: path.basename(buildPath),
+                    schemaFingerprint: SCHEMA_FINGERPRINT,
+                    unsafeNodeIds: [...unsafeRecoveryNodeIds],
+                  },
+                }
+              : {}),
+          },
         });
       };
 
@@ -4009,12 +5737,27 @@ async function runFullAnalysisInner(
           progress('embeddings', scaled, label);
         },
         {},
-        cachedEmbeddingNodeIds.size > 0 ? cachedEmbeddingNodeIds : undefined,
+        cachedSnapshot.embeddingNodeIds.size > 0 ? cachedSnapshot.embeddingNodeIds : undefined,
         existingEmbeddings,
         {
+          source: { repoPath, fileHashes: newFileHashes, contentRetention },
           forceReembedNodeIds: pendingEmbeddingNodeIds,
           onCheckpointWindowStart: async ({ nodeIds, ...checkpoint }) => {
+            const handoff = stagedRecoveryEnabled && !recoveryGenerationDurable;
+            if (handoff) {
+              if (!(await checkpointOnce())) {
+                throw new Error(
+                  'Could not checkpoint restored embeddings before recovery handoff.',
+                );
+              }
+              recoveryGenerationDurable = true;
+            }
+            activeWindowNodeIds = nodeIds;
+            for (const id of nodeIds) unsafeRecoveryNodeIds.add(id);
             await saveEmbeddingCheckpoint(checkpoint, nodeIds);
+            // Reclaim the old source only after the new durable generation's
+            // reference is saved. Later windows retain this same generation.
+            if (handoff) sweepStagingArtifacts(metaDir, log);
           },
           // ── The mid-run count is a DIAGNOSTIC, not a gate (#2790) ──────
           // This used to run the count query bare. THIS callback's rejection
@@ -4028,7 +5771,12 @@ async function runFullAnalysisInner(
           // touch stats.embeddings" signal — so the checkpoint still lands,
           // with whatever count is already on disk left alone.
           onCheckpoint: async (checkpoint) => {
-            await checkpointOnce();
+            const durable = await checkpointOnce();
+            if (stagedRecoveryEnabled && !durable) {
+              throw new Error('Could not checkpoint the completed embedding window for recovery.');
+            }
+            for (const id of activeWindowNodeIds) unsafeRecoveryNodeIds.delete(id);
+            activeWindowNodeIds = [];
             const measured = await measurePersistedEmbeddingCount(executeQuery);
             if (measured.kind === 'unknown') {
               log(
@@ -4076,6 +5824,7 @@ async function runFullAnalysisInner(
     }
 
     // ── Phase 5: Finalize (98–100%) ───────────────────────────────────
+    callbacks.signal?.throwIfAborted();
     progress('done', 98, 'Saving metadata...');
 
     // Count embeddings in the index (cached + newly generated). Tri-state, and
@@ -4187,15 +5936,17 @@ async function runFullAnalysisInner(
     // already written to disk: prior meta says 0, a clean run inserts
     // embeddings and checkpoints the real count, the final probe is
     // unavailable, and finalization carries the stale 0 forward while reporting
-    // success. `loadMeta` never throws (it returns null), and the checkpoint
-    // writer already re-reads the same way, so this is the same freshness
-    // discipline applied to the same field.
+    // success. For a staged build, use its last measured count only in the
+    // final meta, written after the swap; never publish it at a checkpoint.
     const latestMetaForCount =
       embeddingCount === undefined ? ((await loadMeta(metaDir)) ?? existingMeta) : undefined;
-    const persistedEmbeddingCount = resolvePersistedEmbeddingCount(
-      measuredEmbeddingCount,
-      latestMetaForCount?.stats?.embeddings,
-    );
+    const persistedEmbeddingCount =
+      options.graphPublication && existingMeta?.vectorGeneration && !options.dropEmbeddings
+        ? existingMeta.vectorGeneration.chunks
+        : resolvePersistedEmbeddingCount(
+            measuredEmbeddingCount,
+            stagedCheckpointEmbeddingCount ?? latestMetaForCount?.stats?.embeddings,
+          );
 
     const { getRuntimeCapabilities } = await import('./platform/capabilities.js');
     const runtimeCapabilities = getRuntimeCapabilities();
@@ -4240,9 +5991,18 @@ async function runFullAnalysisInner(
     // RepoMeta's status unions (tri-review 4669518496 P1/U3) — an unannotated
     // literal widens the vectorSearch.status ternary to `string` and the
     // honesty contract silently decays to "whatever interpolates".
-    const meta: RepoMeta = {
+    let meta: RepoMeta = {
       repoPath,
       storagePath,
+      ...(options.graphPublication && !options.dropEmbeddings
+        ? {
+            graphGeneration: existingMeta?.graphGeneration,
+            vectorGeneration: existingMeta?.vectorGeneration,
+            embeddingJob: existingMeta?.embeddingJob,
+            legacyVectorSource: existingMeta?.legacyVectorSource,
+          }
+        : {}),
+      ...(path.basename(lbugPath) !== LBUG_DIRECTORY ? { graphPath: path.basename(lbugPath) } : {}),
       lastCommit: currentCommit,
       indexedAt: new Date().toISOString(),
       contentRetention,
@@ -4361,9 +6121,21 @@ async function runFullAnalysisInner(
       // dirty flag (full and incremental success paths converge here).
       // Derived digest of the DDL this run created the tables from (#2798).
       // Git-only: non-git repos never take the incremental path.
-      schemaFingerprint: hasGitDir(repoPath) ? SCHEMA_FINGERPRINT : undefined,
+      schemaFingerprint:
+        options.graphPublication || hasGitDir(repoPath) ? SCHEMA_FINGERPRINT : undefined,
       unresolvedReceiverMembers: summarizeUnresolvedReceivers(resolutionOutcomes),
+      // Resolution runs again on warm parse-cache hits. Replace each receipt,
+      // including complete-empty, so corrected/deleted source clears old gaps.
+      competingBindingDrops: summarizeCompetingBindingDrops(
+        resolutionOutcomes,
+        competingBindingCoverageComplete(pipelineResult),
+      ),
+      unresolvedOverloads: summarizeUnresolvedOverloads(
+        resolutionOutcomes,
+        pipelineResult.resolutionOutcomes !== undefined,
+      ),
       nameFallbackEdges: nameFallbackSummary,
+      relationshipIntegrity: pipelineResult.relationshipIntegrity,
       scopeExtractionFailures: summarizeScopeExtractionFailures(
         pipelineResult.scopeExtractionFailures,
       ),
@@ -4383,6 +6155,7 @@ async function runFullAnalysisInner(
           : summarizeUndecidedSatisfaction(pipelineResult.undecidedSatisfaction),
       analysisFeatures: currentAnalysisFeatures,
       springVendorPrefixes: currentSpringVendorPrefixes,
+      routeHookConfig: currentRouteHookConfig,
       // Always stamped with the live resolved mode (#2331/#2339) — unlike
       // `pdg` below, 'none' is a meaningful value to compare, not an
       // absence, so this is never conditionally omitted.
@@ -4392,10 +6165,29 @@ async function runFullAnalysisInner(
       // the CodeEmbedding table is created for every index, git or not, so
       // absence has exactly one meaning — an index older than the field.
       embeddingDims: EMBEDDING_DIMS,
-      fileHashes: hasGitDir(repoPath) ? newFileHashesRecord : undefined,
+      // Embedding sync also needs snapshot identity for non-git checkouts.
+      // Incremental DB eligibility still independently requires repoHasGit.
+      fileHashes: newFileHashesRecord,
+      ...(pipelineResult.fileParseContexts?.size
+        ? { fileParseContexts: Object.fromEntries(pipelineResult.fileParseContexts) }
+        : {}),
+      // Recorded only where a resolution group exists. A file's entry moves
+      // to its new digest only when this run wrote that file's rows.
+      fileRowDigests:
+        currentRowDigests === undefined
+          ? undefined
+          : nextFileRowDigests(
+              existingMeta?.fileRowDigests,
+              currentRowDigests,
+              surgicalWriteSet !== undefined && !escalatedFullWrite ? surgicalWriteSet : 'all',
+            ),
       indexCoverage: hasGitDir(repoPath)
         ? {
             maxFileSizeBytes: getMaxFileSizeBytes(),
+            // Stamped only when set, so indexes built without the option keep
+            // their existing metadata shape.
+            ...includeDotDirsCoverage(),
+            scannedPathDigest: inputScannedPathDigest,
             dirtyPaths: (
               listWorkingTreeDirtyPaths(repoPath) ?? Object.keys(newFileHashesRecord)
             ).filter(
@@ -4407,17 +6199,23 @@ async function runFullAnalysisInner(
       // chunk hash touched in this scan — cache HITS included (see parse-impl
       // usedKeys.add) — so it's complete even on an incremental run. Persisted
       // so a sibling branch's prune can union it and not evict our shards.
-      cacheKeys: [...parseCache.usedKeys],
+      cacheKeys: parseCache ? [...parseCache.usedKeys] : [],
       incrementalInProgress: undefined as RepoMeta['incrementalInProgress'],
       // Cleared on a clean run; otherwise the marker Phase 4/5 minted above
       // (see the `kind` doc in repo-manager.ts).
-      embeddingCheckpoint: pendingEmbeddingCheckpoint,
+      embeddingCheckpoint:
+        options.graphPublication && !options.dropEmbeddings
+          ? resumeEmbeddingCheckpoint
+            ? existingMeta?.embeddingCheckpoint
+            : undefined
+          : pendingEmbeddingCheckpoint,
       // The effective pdg config this run's DB rows were built under
       // (#2099 F1). `undefined` on pdg-off runs — this meta is a fresh
       // literal (no spread of existingMeta), so omission is what CLEARS the
       // stamp after an on→off flip; the next pdgModeMismatch then compares
       // off==off and incremental eligibility is restored.
       pdg: resolvePdgConfig(options),
+      processDetection: toProcessDetectionStamp(processDetectionBudget),
     };
     // Re-resolve at the commit boundary. Long analyses can overlap an npm
     // upgrade, rebuilt dist tree, or native dependency replacement; stamping
@@ -4425,6 +6223,10 @@ async function runFullAnalysisInner(
     // graph produced by two analyzer identities. Stable-read validation lives
     // inside the resolver, and a mismatch leaves the dirty flag intact so the
     // next run takes the established full-recovery path.
+    if (parseIdentityResolution.ok) {
+      finalizeParseCacheIdentity(import.meta.url, parseIdentityResolution.identity);
+      meta.parseCacheIdentity = effectiveParseIdentity;
+    }
     meta.runnerIdentity = finalizeAnalyzerRunnerIdentity(import.meta.url, runnerIdentity);
     // #2614 F1: the freshness stamp (saveMeta) is written AFTER the atomic swap
     // below — never here — so a concurrent MCP reader can't observe
@@ -4434,6 +6236,200 @@ async function runFullAnalysisInner(
     // Parse-cache publish waits until after that swap + saveMeta so a failed
     // registerRepo / close / swap cannot replace live shards (#3153).
 
+    if (isIncremental) {
+      // Registry freshness must not advance either. Include FTS, embedding
+      // restoration and the final WAL drain in the certified boundary.
+      await markIncrementalGraphVerification();
+      await walCheckpointDriver.stop();
+      if (!(await checkpointOnce())) {
+        throw new Error(
+          'Graph identity reconciliation failed: final checkpoint could not be verified; run `gitnexus analyze --force`.',
+        );
+      }
+      await reconcileGraphNodeIdentities(
+        pipelineResult.graph,
+        forEachQueryRow,
+        'pre-publish/checkpoint',
+      );
+    }
+    // Keep generated .gitnexus contents ignored without editing the user's root .gitignore.
+    await ensureGitNexusIgnored(repoPath, storagePath);
+
+    // ── Close LadybugDB ──────────────────────────────────────────────
+    // Stop the manual checkpoint driver before closeLbug so its
+    // in-flight CHECKPOINT cannot race the `safeClose` CHECKPOINT.
+    await walCheckpointDriver.stop();
+    if (!wroteChangedSubgraphOnly && !(await runCheckpointWithRetry()).flushed) {
+      // Publication requires durability even when periodic/manual checkpoints
+      // are disabled. A best-effort close cannot certify the storage baseline.
+      throw new Error(
+        `Cannot ${useAtomicSwap ? 'publish staged' : 'complete in-place'} index: final checkpoint could not be verified.`,
+      );
+    }
+
+    // Record size only after the final durable checkpoint. Failed writes never
+    // advance either this counter or the compact baseline. If stat is unavailable,
+    // omit the receipt so the next analysis conservatively rebuilds it.
+    try {
+      const bytes = (await fs.stat(buildPath)).size;
+      if (Number.isSafeInteger(bytes) && bytes > 0) {
+        if (!wroteChangedSubgraphOnly) {
+          meta.graphCompaction = { version: 1, compactBytes: bytes, incrementalWrites: 0 };
+        } else if (isGraphCompactionState(existingMeta?.graphCompaction)) {
+          meta.graphCompaction = {
+            ...existingMeta.graphCompaction,
+            incrementalWrites: existingMeta.graphCompaction.incrementalWrites + 1,
+          };
+        }
+      }
+    } catch {
+      log('Could not record the graph storage baseline; the next analysis will compact it.');
+    }
+    let preparedGraph: PreparedAnalysisHandoff | undefined;
+    if (options.graphPublication) {
+      if (!meta.parseCacheIdentity)
+        throw new Error('Graph publication requires verified parser provenance');
+      if (!existingMeta?.graphGeneration && !options.dropEmbeddings && !meta.legacyVectorSource) {
+        const { exportLegacyVectors } = await import('./lbug/legacy-vector-export.js');
+        const historical = existingMeta?.embeddingCheckpoint;
+        meta.legacyVectorSource = await exportLegacyVectors({
+          metadataDirectory: metaDir,
+          query: executeQuery,
+          provenance: {
+            schemaFingerprint: existingMeta?.schemaFingerprint ?? SCHEMA_FINGERPRINT,
+            ...(historical
+              ? {
+                  recordedIdentity: {
+                    provider: historical.provider,
+                    model: historical.model,
+                    dimensions: historical.dimensions,
+                  },
+                }
+              : {}),
+          },
+          excluded: new Set([
+            ...pendingEmbeddingNodeIds,
+            ...inheritedUnsafeNodeIds,
+            ...restoreFailedNodeIds,
+          ]),
+          bufferPoolBytes: options.resources!.embedding.vectorPoolBytes,
+          threads: options.resources!.embedding.nativeThreads,
+        });
+      }
+      if (meta.embeddingCheckpoint?.recovery) {
+        // The complete staged groups now live in the independent legacy source.
+        // Publish the remaining retry decision without the retired staging
+        // pointer; the embedding continuation consumes the durable source.
+        meta.embeddingCheckpoint = { ...meta.embeddingCheckpoint };
+        delete meta.embeddingCheckpoint.recovery;
+      }
+      const content = createHash('sha256');
+      for (const entry of [...newFileHashes].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+        content.update(JSON.stringify(entry)).update('\0');
+      const receipt = await prepareAnalysisPublication(
+        metaDir,
+        buildPath,
+        meta,
+        content.digest('hex'),
+        useAtomicSwap
+          ? { waitForProcessExit: options.graphPublication === 'after-exit' }
+          : {
+              mode: 'in-place',
+              attemptId: inPlaceAttempt!,
+              waitForProcessExit: options.graphPublication === 'after-exit',
+            },
+      );
+      if (parseCache) {
+        try {
+          await stageAnalysisParseCache(metaDir, receipt.id, parseCache);
+        } catch (error) {
+          log(`Warning: could not stage parser cache (${(error as Error).message}); continuing.`);
+        }
+      }
+      if (options.graphPublication === 'after-exit') {
+        preparedGraph = {
+          version: 1,
+          publicationId: receipt.id,
+          repoPath,
+          storagePath,
+          metadataDirectory: metaDir,
+          repoName: await preparedAnalysisName(repoPath, options),
+          commit: currentCommit,
+        };
+      }
+    }
+    // CLI callers (about to process.exit) skip the native close to dodge a
+    // LadybugDB destructor double-free after --pdg writes — closeLbugBeforeExit
+    // CHECKPOINTs for durability then leaves the handles for process exit to
+    // reclaim (#2264). Long-lived callers close for real.
+    //
+    // On Windows a swap must release the build handle before the rename (a
+    // same-process open file can't be renamed), so it forces a real close —
+    // safe because windowsSwapOk excludes --pdg (the #2264 case). POSIX renames
+    // an open file, so it keeps the skip-native-close there.
+    const forceRealCloseForSwap =
+      useAtomicSwap && process.platform === 'win32' && !options.graphPublication;
+    await (options.skipNativeCloseOnExit && !forceRealCloseForSwap
+      ? closeLbugBeforeExit()
+      : closeLbug());
+
+    // #2 atomic publish: the fresh index was built at buildPath (a full rebuild,
+    // or an opt-in atomic incremental that copied the live index in first). Swap
+    // it over the live lbugPath in one rename so an MCP reader that opened
+    // mid-build only ever saw the previous complete index — never a wiped/
+    // half-built file. The close above checkpoint-consolidated buildPath to a
+    // single file (no .wal), so the rename publishes a complete index; a reader
+    // holding the old inode keeps a consistent stale snapshot until the pool
+    // re-opens onto the new one (the pool staleness invalidation). Runs only on
+    // success — a thrown error skips this, leaving the live index intact and the
+    // temp build to be cleared by the next run's wipe.
+    // Only publish if the build actually produced a DB at buildPath. A
+    // degenerate run (empty repo, or a mocked pipeline that never opened the
+    // store) leaves nothing to swap — skip rather than throw ENOENT.
+    const builtDbExists = useAtomicSwap
+      ? await fs.stat(buildPath).then(
+          () => true,
+          () => false,
+        )
+      : false;
+    if (!options.graphPublication && useAtomicSwap && builtDbExists) {
+      await assertLbugPublicationReady(buildPath);
+      const releaseInitLock = await acquireInitLock(lbugPath);
+      try {
+        await assertLbugPublicationReady(lbugPath);
+        await retryRename(buildPath, lbugPath);
+        liveIndexMutationStarted = true;
+      } finally {
+        await releaseInitLock();
+      }
+    }
+
+    // #2614 F1: stamp the freshness metadata now that the index is published.
+    // When meta.indexedAt becomes visible, lbugPath already resolves to the new
+    // inode, so a reader reiniting on the stamp opens the fresh graph rather
+    // than latching on the old one. Leaving the dirty flag set across the swap
+    // is a crash-safety improvement: a failed swap leaves the previous index
+    // live and the next run recovers via the full-rebuild path.
+    if (options.graphPublication === 'inline') {
+      const { verifyPublishedAnalysisGraph } = await import('./analysis-graph-verification.js');
+      const published = await publishPreparedAnalysis(metaDir, {
+        saveMetadata: (metadata) => saveMeta(metaDir, metadata),
+        verify: (file, metadata) =>
+          verifyPublishedAnalysisGraph(file, metadata, {
+            bufferPoolBytes: options.resources!.parse.graphPoolBytes,
+            threads: options.resources!.parse.nativeThreads,
+          }),
+      });
+      if (!published) throw new Error('Prepared graph disappeared before publication');
+      meta = published;
+    } else if (!preparedGraph) {
+      await saveMeta(metaDir, meta);
+    }
+    if (!preparedGraph) sweepStagingArtifacts(metaDir, log);
+
+    // Registry freshness is published only after the graph and its metadata.
+    // A failed close, swap, or metadata save must leave the previous registry
+    // receipt intact, just as it leaves the cache unpublished.
     // Forward the --name alias and the registry-collision bypass bit.
     // `allowDuplicateName` is its own concern — independent from the
     // pipeline `force` above. The CLI maps it from
@@ -4443,15 +6439,19 @@ async function runFullAnalysisInner(
     // (after applying the precedence chain in registerRepo) — reuse it
     // so AGENTS.md / skill files reference the same name MCP clients
     // will look up (#979).
-    const projectName = await registerRepo(repoPath, meta, {
-      name: options.registryName,
-      allowDuplicateName: options.allowDuplicateName,
-      // Non-primary branch runs upsert into the entry's branches[]; the
-      // primary/flat run (placement.branch === undefined) refreshes the
-      // top-level fields (#2106).
-      branch: placement.branch,
-      storagePath,
-    });
+    const projectName =
+      preparedGraph?.repoName ??
+      (await registerRepo(repoPath, meta, {
+        name: options.registryName,
+        onRename: (previousName, nextName) =>
+          log(`Registry name changed: "${previousName}" -> "${nextName}".`),
+        allowDuplicateName: options.allowDuplicateName,
+        // Non-primary branch runs upsert into the entry's branches[]; the
+        // primary/flat run (placement.branch === undefined) refreshes the
+        // top-level fields (#2106).
+        branch: placement.branch,
+        storagePath,
+      }));
 
     // ── #2354: the flat workspace slot has adopted this run's branch ──────
     // Drop a now-shadowed `branches/<slug>/` sub-index for the same label
@@ -4463,7 +6463,7 @@ async function runFullAnalysisInner(
     // what applyBranchScope trusts. Retried by the next content-changing run
     // (same-commit fast-path runs skip it: their guard compares the
     // already-stamped meta label).
-    if (!placement.branch && branchLabel) {
+    if (!preparedGraph && !placement.branch && branchLabel) {
       try {
         await adoptFlatBranchLabel(repoPath, branchLabel, storagePath);
       } catch (e) {
@@ -4472,9 +6472,6 @@ async function runFullAnalysisInner(
         );
       }
     }
-
-    // Keep generated .gitnexus contents ignored without editing the user's root .gitignore.
-    await ensureGitNexusIgnored(repoPath, storagePath);
 
     // ── Generate AI context files (best-effort) ───────────────────────
     let aggregatedClusterCount = 0;
@@ -4510,6 +6507,8 @@ async function runFullAnalysisInner(
           undefined,
           {
             skipAgentsMd: options.skipAgentsMd,
+            instructionFile: options.instructionFile,
+            refreshCounts: options.refreshCounts,
             skipSkills: options.skipSkills,
             noStats: options.noStats,
             defaultBranch: options.defaultBranch,
@@ -4522,69 +6521,6 @@ async function runFullAnalysisInner(
       }
     }
 
-    // ── Close LadybugDB ──────────────────────────────────────────────
-    // Stop the manual checkpoint driver before closeLbug so its
-    // in-flight CHECKPOINT cannot race the `safeClose` CHECKPOINT.
-    await walCheckpointDriver.stop();
-    // CLI callers (about to process.exit) skip the native close to dodge a
-    // LadybugDB destructor double-free after --pdg writes — closeLbugBeforeExit
-    // CHECKPOINTs for durability then leaves the handles for process exit to
-    // reclaim (#2264). Long-lived callers close for real.
-    //
-    // On Windows a swap must release the build handle before the rename (a
-    // same-process open file can't be renamed), so it forces a real close —
-    // safe because windowsSwapOk excludes --pdg (the #2264 case). POSIX renames
-    // an open file, so it keeps the skip-native-close there.
-    const forceRealCloseForSwap = useAtomicSwap && process.platform === 'win32';
-    await (options.skipNativeCloseOnExit && !forceRealCloseForSwap
-      ? closeLbugBeforeExit()
-      : closeLbug());
-
-    // #2 atomic publish: the fresh index was built at buildPath (a full rebuild,
-    // or an opt-in atomic incremental that copied the live index in first). Swap
-    // it over the live lbugPath in one rename so an MCP reader that opened
-    // mid-build only ever saw the previous complete index — never a wiped/
-    // half-built file. The close above checkpoint-consolidated buildPath to a
-    // single file (no .wal), so the rename publishes a complete index; a reader
-    // holding the old inode keeps a consistent stale snapshot until the pool
-    // re-opens onto the new one (the pool staleness invalidation). Runs only on
-    // success — a thrown error skips this, leaving the live index intact and the
-    // temp build to be cleared by the next run's wipe.
-    // Only publish if the build actually produced a DB at buildPath. A
-    // degenerate run (empty repo, or a mocked pipeline that never opened the
-    // store) leaves nothing to swap — skip rather than throw ENOENT.
-    const builtDbExists = useAtomicSwap
-      ? await fs.stat(buildPath).then(
-          () => true,
-          () => false,
-        )
-      : false;
-    if (useAtomicSwap && builtDbExists) {
-      await retryRename(buildPath, lbugPath);
-      liveIndexMutationStarted = true;
-      // Clear any sidecars orphaned beside the replaced file. A cleanly-closed
-      // prior index has none; a crashed one could, and it would be replay
-      // poison next to the freshly published index. Best-effort.
-      for (const suffix of ['.wal', '.shadow', '.wal.checkpoint'] as const) {
-        await fs.rm(`${lbugPath}${suffix}`, { force: true }).catch(() => {});
-      }
-      // #2614 F4: if the final checkpoint silently failed, the build may still
-      // carry a residual .wal/.shadow under the temp name. MOVE it beside the
-      // published index (not orphan/delete it) so the next open replays the
-      // delta, rather than leaving it under a name LadybugDB never reconciles.
-      for (const suffix of ['.wal', '.shadow'] as const) {
-        await fs.rename(`${buildPath}${suffix}`, `${lbugPath}${suffix}`).catch(() => {});
-      }
-    }
-
-    // #2614 F1: stamp the freshness metadata now that the index is published.
-    // When meta.indexedAt becomes visible, lbugPath already resolves to the new
-    // inode, so a reader reiniting on the stamp opens the fresh graph rather
-    // than latching on the old one. Leaving the dirty flag set across the swap
-    // is a crash-safety improvement: a failed swap leaves the previous index
-    // live and the next run recovers via the full-rebuild path.
-    await saveMeta(metaDir, meta);
-
     // Persist the incremental parse cache only after a successful graph
     // publish (#3153). try/catch so a cache-write failure never breaks an
     // otherwise successful indexing run. Prune stale chunk-hash entries first
@@ -4592,56 +6528,37 @@ async function runFullAnalysisInner(
     // composition no longer matches anything in the current scan are dead
     // weight; the parse phase populates `usedKeys` as it processes chunks).
     try {
-      // #2106 R6: the parse cache + durable store are shared across branches.
-      // Before pruning to this run's keys, fold in the OTHER branches' recorded
-      // chunk keys so a branch switch doesn't evict their still-live shards.
-      // Adding to usedKeys makes them survive pruneCache AND land in the saved
-      // index (saveParseCache builds the index from usedKeys). Excludes this
-      // run's own meta dir, so a single-branch repo folds in nothing → prune
-      // set byte-identical to today.
-      const { keys: siblingKeys, complete } = await collectBranchCacheKeys(storagePath, metaDir);
-      if (complete) {
-        for (const k of siblingKeys) parseCache.usedKeys.add(k);
-      } else {
-        // Fail-safe toward retention: a sibling meta was unreadable, so keep
-        // everything currently loaded rather than evict on incomplete info.
-        log('Parse cache: a branch meta was unreadable — retaining all cached chunks (#2106).');
-        for (const k of parseCache.entries.keys()) parseCache.usedKeys.add(k);
+      if (parseCache && !preparedGraph) {
+        await publishAnalysisParseCache(parseCache, {
+          storagePath,
+          metadataDirectory: metaDir,
+          cacheRoot,
+          publishedGeneration: meta.graphGeneration?.id,
+          sharedStore: writeTarget.sharedStore,
+          collectBranchKeys: collectBranchCacheKeys,
+          log,
+        });
       }
-      const pruned = pruneCache(parseCache, parseCache.usedKeys);
-      if (pruned > 0) {
-        log(`Parse cache: pruned ${pruned} stale chunk entries`);
-      }
-      const savedKeys = await saveParseCache(storagePath, parseCache);
-      // Prune the durable ParsedFile store to EXACTLY the parse cache's
-      // surviving keys (#2038 warm-cache coverage), so the two content-addressed
-      // stores stay coherent: a chunk is "cached" iff both its parse-cache shard
-      // and its durable shards exist. A retired chunk — worker-quarantined, or
-      // one whose failed durable reset left an uncleared generation behind
-      // (#3204) — is filtered out of `savedKeys`, so it drops out of the
-      // durable index here and re-dispatches next run. Same try/catch — a
-      // durable-store write must never
-      // break an otherwise successful run (next run treats it as a miss).
-      await mergeStagedDurableParsedFileStore(
-        storagePath,
-        parseCache.storagePath ?? storagePath,
-        PARSE_CACHE_VERSION,
-        new Set(savedKeys),
-      );
     } catch (e) {
       log(`Warning: could not save parse cache (${(e as Error).message}); continuing.`);
     }
 
-    progress('done', 100, 'Done');
+    if (preparedGraph)
+      progress('graph-prepared', 98, 'Graph checkpointed; awaiting process release');
+    else if (options.graphPublication)
+      callbacks.onProgress('graph-ready', 98, 'Graph published', { graphPhase: 'ready' });
+    else progress('done', 100, 'Done');
 
-    await removeColdParseRebuildDir(coldParseRebuildDir, true);
+    if (!preparedGraph) await removeColdParseRebuildDir(coldParseRebuildDir, true);
 
     return {
       repoName: projectName,
       repoPath,
       storagePath,
       stats: meta.stats,
+      rebuildReasons: collector.keys(),
       pipelineResult,
+      ...(preparedGraph ? { preparedGraph } : {}),
       ...(graphWriteCollapsed ? { graphWriteCollapsed } : {}),
       ftsSkipped: !ftsReady,
       ftsSkipReason: ftsReady ? undefined : ftsSkipReason,
@@ -4654,10 +6571,23 @@ async function runFullAnalysisInner(
         : undefined,
     };
   } catch (err) {
-    // Ensure LadybugDB is closed even on error. Stop the driver first
-    // so its retry loop cannot extend an already-failing analyze.
+    const stagedBuild = useAtomicSwap && buildPath !== lbugPath;
+    const failureMessage = describeThrown(err);
+    // Ensure LadybugDB is closed even on error. Stop the driver first so its retry
+    // loop cannot extend an already-failing analyze. `stop()` clears the tick timer
+    // before its first `await`, so starting it here keeps any new checkpoint from
+    // touching the staging files while the evidence below is measured; a checkpoint
+    // already in flight is recorded in that evidence's snapshot (#3530).
+    const driverStopped = walCheckpointDriver.stop();
+    // Before the database closes — see diagnoseClassifiedFailure.
+    const diagnosis = await diagnoseClassifiedFailure(
+      failureMessage,
+      stagedBuildModeOf(stagedBuild, atomicIncremental && !escalatedFullWrite),
+      { liveIndex: lbugPath, ...(stagedBuild ? { stagingCopy: buildPath } : {}) },
+      checkpointsAtRunStart,
+    );
     try {
-      await walCheckpointDriver.stop();
+      await driverStopped;
     } catch {
       /* swallow — surface path is the rethrow below */
     }
@@ -4683,19 +6613,27 @@ async function runFullAnalysisInner(
     // differs from `lbugPath` exactly when the atomic-swap plan is in effect,
     // and the live index is never that path. Best-effort by construction — the
     // rethrow below is the surface, and the lock's sweep remains the backstop.
-    if (useAtomicSwap && buildPath !== lbugPath) {
+    const retainPrepared = options.graphPublication && (await retainsPreparedGraph(metaDir));
+    if (stagedBuild && !retainPrepared) {
       try {
-        await wipeLbugDbFiles(buildPath);
+        const recovery = resolveEmbeddingRecovery(
+          metaDir,
+          (await loadMeta(metaDir))?.embeddingCheckpoint,
+        );
+        // Both paths belong to this locked slot. The validated generation
+        // basename identifies the same file even through a directory alias.
+        if (recovery?.stagingFile !== path.basename(buildPath)) await wipeLbugDbFiles(buildPath);
       } catch {
         /* swallow — orphan reclamation must never mask the real failure */
       }
     }
-    await removeColdParseRebuildDir(coldParseRebuildDir, true);
-    if (liveIndexMutationStarted) {
-      // Preserve the original error identity/prototype: callers distinguish
-      // IndexLockTimeoutError and other domain failures with `instanceof`.
-      recordLiveIndexMutationRisk(err);
-    }
-    throw err;
+    if (!retainPrepared) await removeColdParseRebuildDir(coldParseRebuildDir, true);
+    discardCachedEmbeddingSpill();
+    // What the caller sees: `err` itself (identity and prototype preserved, callers
+    // tell IndexLockTimeoutError and other domain failures apart with `instanceof`),
+    // or a wrapper when `err` is not an Error.
+    const failure = attachFailureDiagnosis(err, failureMessage, diagnosis, log);
+    if (liveIndexMutationStarted) recordLiveIndexMutationRisk(failure);
+    throw failure;
   }
 }

@@ -1,8 +1,11 @@
 /**
  * JavaScript: self/this resolution, parent resolution, super resolution
  */
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import path from 'path';
+import fs from 'node:fs';
+import os from 'node:os';
+import { summarizeUnresolvedReceivers } from '../../../src/core/ingestion/scope-resolution/unresolved-receivers.js';
 import {
   FIXTURES,
   CROSS_FILE_FIXTURES,
@@ -11,6 +14,10 @@ import {
   getNodesByLabelFull,
   edgeSet,
   runPipelineFromRepo,
+  suppressionReasonsAt,
+  useFixture,
+  writeFixtureRepo,
+  type OutcomeSite,
   type PipelineResult,
 } from './helpers.js';
 
@@ -320,6 +327,23 @@ describe('Field type resolution (JavaScript)', () => {
     expect(def).toBeDefined();
     expect(def!.properties.isStatic).toBe(true);
     expect(def!.properties.visibility).toBe('public');
+  });
+
+  // `static DEFAULT = new Config()` declares no type, and a static field's
+  // initializer binding is kept out of the class scope on purpose (it would
+  // retype an instance field of the same name). So `Config.DEFAULT` had no
+  // type anywhere and the call was dropped. The Property node now records the
+  // type its initializer constructs, and the class-level receiver route reads it.
+  it('records the type a static field initializer constructs on its Property node', () => {
+    const def = getNodesByLabelFull(result, 'Property').find((p) => p.name === 'DEFAULT');
+    expect(def?.properties.initializerType).toBe('Config');
+  });
+
+  it('resolves Config.DEFAULT.validate() through the static field initializer type', () => {
+    const targets = getRelationships(result, 'CALLS')
+      .filter((c) => c.source === 'validateConfig')
+      .map((c) => c.rel.targetId);
+    expect(targets).toEqual(['Method:models.js:Config.validate#0']);
   });
 });
 
@@ -690,4 +714,500 @@ describe('JavaScript inline constructor receiver resolution', () => {
     expect(call).toMatchObject({ target: 'doWork', targetFilePath: 'svc.js' });
     expect(call!.rel.targetId).toContain('Legacy');
   });
+});
+
+// ---------------------------------------------------------------------------
+// CommonJS export assignments are declarations, not dropped member writes
+// ---------------------------------------------------------------------------
+
+describe('CommonJS export assignment receivers (JavaScript)', () => {
+  let repoDir: string | undefined;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-js-cjs-export-receiver-'));
+    writeFixtureRepo(repoDir, {
+      'lib.js': `exports.memberRequest = function (url) {
+  return url;
+};
+module.exports.arrowRequest = (url) => url;
+function wrap(module) {
+  module.exports.wrapped = 1;
+}
+module.exports.api.nested = 1;
+`,
+      'esm-export.js': 'export {};\nmodule.exports.esmExport = 1;\n',
+      'esm-import.js': 'import "./side-effect.js";\nmodule.exports.esmImport = 1;\n',
+      'side-effect.js': 'const initialized = true;\n',
+      'explicit.mjs': 'module.exports.explicitEsm = 1;\n',
+    });
+    result = await runPipelineFromRepo(repoDir, () => {}, {});
+  }, 60000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  // `module.exports.arrowRequest = …` DECLARES this module's `arrowRequest`
+  // export, exactly as `exports.memberRequest = …` on line 1 does. Its receiver
+  // merely has a dot in it, so the receiver-bound pass tried to fold
+  // `module.exports` as a value, failed, and filed the declaration as a dropped
+  // member write. The bare `exports` spelling never reached that path at all.
+  //
+  // Inside `wrap`, `module` is a PARAMETER: that write goes through a local
+  // value the resolver cannot type, so it is a real drop and must stay one. So
+  // is the last line, which writes INTO a value hanging off the export object
+  // rather than declaring an export.
+  it.each<readonly [OutcomeSite, readonly string[]]>([
+    [['lib.js', 1, 0, 'memberRequest', 'write'], []],
+    [['lib.js', 4, 0, 'arrowRequest', 'write'], []],
+    [['lib.js', 6, 2, 'wrapped', 'write'], ['receiver-unresolved']],
+    [['lib.js', 8, 0, 'nested', 'write'], ['receiver-unresolved']],
+  ])('records %j as %j', (site, reasons) => {
+    expect(suppressionReasonsAt(result, site)).toEqual(reasons);
+  });
+
+  // Instrumentation only: the declaration keeps the write edge it already had,
+  // and gains nothing.
+  it('keeps the module-level write edge to each exported function', () => {
+    const writes = getRelationships(result, 'ACCESSES')
+      .filter((e) => e.sourceLabel === 'File' && e.rel.reason === 'scope-resolution: write')
+      .map((e) => e.target)
+      .sort();
+    expect(writes).toEqual(['arrowRequest', 'memberRequest']);
+  });
+
+  it.each(['esm-export.js', 'esm-import.js', 'explicit.mjs'])(
+    'keeps a receiver drop for an unbound module in %s',
+    (filePath) => {
+      expect(
+        result.resolutionOutcomes?.some(
+          (outcome) =>
+            outcome.kind === 'suppressed' &&
+            outcome.filePath === filePath &&
+            outcome.reason === 'receiver-unresolved' &&
+            outcome.siteKind === 'write',
+        ),
+      ).toBe(true);
+    },
+  );
+});
+
+describe('Literal writes and owned receiver bases preserve bindings', () => {
+  let result: PipelineResult;
+  let fixtureRoot: string | undefined;
+
+  beforeAll(async () => {
+    fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-literal-bindings-'));
+    writeFixtureRepo(fixtureRoot, {
+      'private.js': `const config = { privateFlag: true };
+class PrivateProducer {
+  #make(row) { return { privateFlag: row.value }; }
+}
+`,
+      'owned.dart': `class DartWorker { void go() {} }
+class DartBundle { DartWorker worker = DartWorker(); }
+class DartOwner {
+  DartBundle task = DartBundle();
+  void loop(xs) {
+    for (final task in xs) { task.worker.go(); }
+  }
+}
+`,
+      'input.js': `const config = { secretFlag: true };
+export class SignalService {
+  make(options) {
+    options.secretFlag = false;
+    return { secretFlag: options.secretFlag };
+  }
+}
+new SignalService().make(config);
+`,
+      'foreign-reader.js': `const local = { foreignFlag: 1 };
+export class Service { make(obj) { return obj.foreignFlag; } }
+`,
+      'foreign-producer.js': `export class Service { make() { return { foreignFlag: 0.5 }; } }
+`,
+      'repeated.js': `function build() { return { data: { data: 1 } }; }
+function use() { const res = build(); return res.data.data; }
+`,
+      'static.js': `class StaticService { go() {} }
+class StaticOther { go() {} }
+class StaticBase { static svc = new StaticService(); }
+class NullChild extends StaticBase { static svc = null; }
+class UnknownChild extends StaticBase { static svc = unknownFactory(); }
+class InheritedChild extends StaticBase {}
+class TypedChild extends StaticBase { static svc = new StaticOther(); }
+function nullProbe() { return NullChild.svc.go(); }
+function unknownProbe() { return UnknownChild.svc.go(); }
+function inheritedProbe() { return InheritedChild.svc.go(); }
+function typedProbe() { return TypedChild.svc.go(); }
+`,
+      'constructor.js': `class JsRepo { save() {} }
+class JsActual { save() {} }
+function jsShadow(JsRepo) {
+  class JsHolder { static item = new JsRepo(); }
+  JsHolder.item.save();
+}
+jsShadow(JsActual);
+`,
+      'constructor.ts': `class TsRepo { save() {} }
+class TsActual { save() {} }
+function tsShadow(TsRepo: any) {
+  class TsHolder { static item = new TsRepo(); }
+  TsHolder.item.save();
+}
+function tsAnnotated(TsRepo: any) {
+  class AnnotatedHolder { static item: TsRepo; }
+  AnnotatedHolder.item.save();
+}
+tsShadow(TsActual);
+tsAnnotated(TsActual);
+`,
+    });
+    result = await runPipelineFromRepo(fixtureRoot, () => {}, { skipGraphPhases: true });
+  }, 120000);
+
+  afterAll(() => {
+    if (fixtureRoot !== undefined) fs.rmSync(fixtureRoot, { recursive: true, force: true });
+  });
+
+  it.each(['read', 'write'])('keeps an input property %s on the declared input', (kind) => {
+    const edges = getRelationships(result, 'ACCESSES').filter(
+      (e) =>
+        e.rel.sourceId === 'Method:input.js:SignalService.make#1' &&
+        e.rel.reason?.endsWith(`: ${kind}`),
+    );
+    expect(edges.some((e) => e.rel.targetId === 'Property:input.js:config.secretFlag')).toBe(true);
+    if (kind === 'read') {
+      expect(edges.some((e) => e.rel.targetId.includes('SignalService.make.secretFlag@'))).toBe(
+        false,
+      );
+    }
+  });
+
+  it('keeps the returned literal declaration write on its own key', () => {
+    const writes = getRelationships(result, 'ACCESSES').filter(
+      (e) =>
+        e.rel.sourceId === 'Method:input.js:SignalService.make#1' &&
+        e.rel.targetId === 'Property:input.js:SignalService.make.secretFlag@4:13' &&
+        e.rel.reason?.endsWith(': write'),
+    );
+    expect(writes).toHaveLength(1);
+  });
+
+  it('binds a private method literal write to its own returned key', () => {
+    const writes = getRelationships(result, 'ACCESSES').filter(
+      (e) =>
+        e.sourceFilePath === 'private.js' &&
+        e.sourceLabel !== 'File' &&
+        e.rel.reason?.endsWith(': write'),
+    );
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.rel.targetId).toContain(
+      'Property:private.js:PrivateProducer.#make.privateFlag@',
+    );
+  });
+
+  it('records a Dart chain on a masked field base as owned but unbound', () => {
+    expect(getRelationships(result, 'CALLS').filter((e) => e.source === 'loop')).toEqual([]);
+    expect(
+      result.resolutionOutcomes?.some(
+        (o) =>
+          o.kind === 'suppressed' &&
+          o.reason === 'receiver-owned-but-unbound' &&
+          o.filePath === 'owned.dart' &&
+          o.name === 'go',
+      ),
+    ).toBe(true);
+    const owned =
+      result.resolutionOutcomes?.filter((outcome) => outcome.filePath === 'owned.dart') ?? [];
+    expect(summarizeUnresolvedReceivers(owned)?.counts.go).toBe(1);
+  });
+
+  it('keeps the unresolved outer read when a repeated-name inner read was answered', () => {
+    const drops = result.resolutionOutcomes?.filter(
+      (outcome) =>
+        outcome.kind === 'suppressed' &&
+        outcome.reason === 'receiver-unresolved' &&
+        outcome.filePath === 'repeated.js' &&
+        outcome.name === 'data',
+    );
+    expect(drops).toHaveLength(1);
+    expect(drops?.[0]).toMatchObject({
+      range: { startLine: 2, startCol: 45, endCol: 58 },
+    });
+    expect(
+      getRelationships(result, 'ACCESSES').some(
+        (edge) =>
+          edge.sourceFilePath === 'repeated.js' &&
+          edge.rel.reason === 'scope-resolution: return-shape member: read',
+      ),
+    ).toBe(true);
+  });
+
+  it('does not borrow a same-named method return shape from another file', () => {
+    const reads = getRelationships(result, 'ACCESSES').filter(
+      (e) => e.rel.sourceId === 'Method:foreign-reader.js:Service.make#1',
+    );
+    expect(reads.map((e) => e.rel.targetId)).toEqual([
+      'Property:foreign-reader.js:local.foreignFlag',
+    ]);
+  });
+
+  it.each(['nullProbe', 'unknownProbe'])('stops at an untyped static override in %s', (source) => {
+    expect(getRelationships(result, 'CALLS').filter((e) => e.source === source)).toEqual([]);
+  });
+
+  it.each([
+    ['inheritedProbe', 'Method:static.js:StaticService.go#0'],
+    ['typedProbe', 'Method:static.js:StaticOther.go#0'],
+    ['tsAnnotated', 'Method:constructor.ts:TsRepo.save#0'],
+  ])('resolves the available field type in %s', (source, target) => {
+    expect(
+      getRelationships(result, 'CALLS')
+        .filter((e) => e.source === source)
+        .map((e) => e.rel.targetId),
+    ).toContain(target);
+  });
+
+  it.each(['jsShadow', 'tsShadow'])('respects the constructor value parameter in %s', (source) => {
+    expect(getRelationships(result, 'CALLS').filter((e) => e.source === source)).toEqual([]);
+  });
+});
+
+describe('JavaScript default imports (#3956)', () => {
+  const result = useFixture('js-default-import', {
+    'legacy.js': 'export default function legacy() { return 1; }\n',
+    'lib.js': "export { default } from './legacy';\n",
+    'Comp.jsx': 'export default function Comp() { return <div />; }\n',
+    'main.js': "import run from './legacy';\nexport function main() { return run(); }\n",
+    'alias.js':
+      "import { default as go } from './legacy';\nexport function viaAlias() { return go(); }\n",
+    'barrel.js': "import run2 from './lib';\nexport function viaBarrel() { return run2(); }\n",
+    'App.jsx': "import Card from './Comp';\nexport function App() { return <Card />; }\n",
+  });
+  const targetsFrom = (source: string, targetFilePath: string) =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === source && c.targetFilePath === targetFilePath)
+      .map((c) => c.target);
+
+  it('links a default import and `{ default as X }` to the default-exported function', () => {
+    expect(targetsFrom('main', 'legacy.js')).toContain('legacy');
+    expect(targetsFrom('viaAlias', 'legacy.js')).toContain('legacy');
+  });
+
+  it('carries the default through an `export { default } from` barrel', () => {
+    expect(targetsFrom('viaBarrel', 'legacy.js')).toContain('legacy');
+  });
+
+  it('links a JSX render of a default-imported component', () => {
+    expect(targetsFrom('App', 'Comp.jsx')).toContain('Comp');
+  });
+});
+
+// #323 follow-up: a parenthesized callable initializer declares the same
+// Function as the bare one.
+describe('JavaScript parenthesized callable initializers', () => {
+  const result = useFixture('js-parenthesized-callable-initializers', {
+    'lib.js': `export function helper() { return 1; }
+export const paren = (() => helper());
+export const hoc = (wrap(() => helper()));
+export const mapped = (xs.map(() => helper()));
+export const escapedHoc = (wr\\u0061p(() => helper()));
+export const escapedTimer = (set\\u0054imeout(() => helper(), 0));
+export const commentedHoc = (wrap(/* note */ () => helper()));
+export const commentedValue = (wrap(/* note */ helper, () => helper()));
+`,
+    'use.js':
+      "import { paren, hoc } from './lib';\nexport function useAll() { return paren() + hoc(); }\n",
+  });
+  const calls = () => getRelationships(result(), 'CALLS');
+
+  it('links named imports and attributes inner calls to the Function', () => {
+    expect(
+      calls()
+        .filter((c) => c.source === 'useAll' && c.targetFilePath === 'lib.js')
+        .map((c) => c.target)
+        .sort(),
+    ).toEqual(['hoc', 'paren']);
+    const sources = calls()
+      .filter((c) => c.target === 'helper' && c.sourceFilePath === 'lib.js')
+      .map((c) => c.source);
+    expect(sources).toContain('paren');
+    expect(sources).toContain('hoc');
+    expect(sources).toContain('commentedHoc');
+    expect(sources).not.toContain('mapped');
+  });
+
+  it('declares each parenthesized initializer as one Function node, with no Const twin', () => {
+    const functions = getNodesByLabel(result(), 'Function');
+    const consts = getNodesByLabel(result(), 'Const');
+    for (const name of ['paren', 'hoc', 'escapedHoc', 'commentedHoc']) {
+      expect(functions, name).toContain(name);
+      expect(consts, name).not.toContain(name);
+    }
+    expect(functions).not.toContain('mapped');
+    expect(functions).not.toContain('escapedTimer');
+    expect(consts).toContain('escapedTimer');
+    expect(functions).not.toContain('commentedValue');
+    expect(consts).toContain('commentedValue');
+  });
+});
+
+// #323: `export default memo(Card)` publishes `Card` as the default export.
+describe('JavaScript default imports of wrapped components (#323)', () => {
+  const result = useFixture('js-wrapped-default-import', {
+    'Card.jsx':
+      "import { memo } from 'react';\nfunction Card() { return <div />; }\nexport default memo(Card);\n",
+    'App.jsx': "import Tile from './Card';\nexport function App() { return <Tile />; }\n",
+  });
+
+  it('links a JSX render of a default import to the wrapped component', () => {
+    const targets = getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === 'App' && c.targetFilePath === 'Card.jsx')
+      .map((c) => c.target);
+    expect(targets).toEqual(['Card']);
+  });
+});
+
+// #1646: member references matched only `property_identifier`, so a call, read
+// or write through `this.#name` (a `private_property_identifier`) linked
+// nothing, and JavaScript did not declare private methods and fields at all.
+const privateMembersSource = (ext: string) => `export class Logger {
+  write(msg) {
+    return msg;
+  }
+}
+
+export class Store {
+  #items = [];
+  #count = 0;
+  #logger = new Logger();
+
+  static #create() {
+    return new Store();
+  }
+
+  static make() {
+    return Store.#create();
+  }
+
+  #log(msg) {
+    return this.#logger.write(msg);
+  }
+
+  #bump() {
+    this.#count += 1;
+  }
+
+  add(item) {
+    this.#items.push(item);
+    this.#log('added');
+  }
+
+  reset() {
+    this.#count = 0;
+    this.#bump();
+  }
+
+  async #load() {
+    return this.#count;
+  }
+
+  async refresh() {
+    return await this.#load();
+  }
+${
+  ext === 'ts'
+    ? `
+  async reload() {
+    return await this.#load<number>();
+  }
+`
+    : ''
+}}
+
+export class Queue {
+  #bump() {
+    return 1;
+  }
+
+  push() {
+    return this.#bump();
+  }
+}
+
+export class Button {
+  #onClick = () => 1;
+  #onPress = function () {
+    return 2;
+  };
+
+  click() {
+    return this.#onClick();
+  }
+
+  press() {
+    return this.#onPress();
+  }
+}
+`;
+
+describe.each(['js', 'ts'])('private class members in a .%s file (#1646)', (ext) => {
+  const result = useFixture(`private-members-${ext}`, {
+    [`store.${ext}`]: privateMembersSource(ext),
+  });
+  const edgesFrom = (type: string, source: string) =>
+    getRelationships(result(), type).filter((e) => e.source === source);
+
+  it('links a call through this.#name to the method of the same class', () => {
+    expect(edgesFrom('CALLS', 'reset').map((e) => e.rel.targetId)).toEqual([
+      expect.stringContaining('Store.#bump'),
+    ]);
+    expect(edgesFrom('CALLS', 'push').map((e) => e.rel.targetId)).toEqual([
+      expect.stringContaining('Queue.#bump'),
+    ]);
+    expect(edgesFrom('CALLS', 'add').map((e) => e.target)).toEqual(['#log']);
+    expect(edgesFrom('CALLS', 'make').map((e) => e.target)).toEqual(['#create']);
+    expect(edgesFrom('CALLS', 'refresh').map((e) => e.target)).toEqual(['#load']);
+  });
+
+  it('attributes a call made in a private method to that method', () => {
+    expect(edgesFrom('CALLS', '#log').map((e) => e.target)).toEqual(['write']);
+    expect(edgesFrom('CALLS', 'Store').map((e) => e.target)).not.toContain('write');
+  });
+
+  it('records reads and writes of private fields', () => {
+    const accesses = (source: string) =>
+      edgesFrom('ACCESSES', source).map((e) => `${e.rel.reason} ${e.target}`);
+    expect(accesses('add')).toEqual(['read #items']);
+    expect(accesses('#log')).toEqual(['read #logger']);
+    expect(accesses('#load')).toEqual(['read #count']);
+    expect(accesses('reset')).toEqual(['write #count']);
+    expect(accesses('#bump')).toEqual(['write #count']);
+  });
+
+  it('gives private fields a Property node, and a private closure field a Method', () => {
+    expect(
+      edgesFrom('HAS_PROPERTY', 'Store')
+        .map((e) => e.target)
+        .sort(),
+    ).toEqual(['#count', '#items', '#logger']);
+    expect(
+      edgesFrom('HAS_METHOD', 'Button')
+        .map((e) => e.target)
+        .sort(),
+    ).toEqual(['#onClick', '#onPress', 'click', 'press']);
+    expect(edgesFrom('CALLS', 'click').map((e) => e.targetLabel)).toEqual(['Method']);
+    expect(edgesFrom('CALLS', 'press').map((e) => e.targetLabel)).toEqual(['Method']);
+  });
+
+  // Type arguments are TypeScript only. A skipped .js copy of this test would
+  // never pass anywhere, which fails `every test executed`.
+  if (ext === 'ts') {
+    it('links an awaited call with type arguments, await this.#m<T>()', () => {
+      expect(edgesFrom('CALLS', 'reload').map((e) => e.target)).toEqual(['#load']);
+    });
+  }
 });

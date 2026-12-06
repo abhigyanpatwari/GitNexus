@@ -507,6 +507,25 @@ describe('wikiCommand provider switch persistence', () => {
     });
   });
 
+  it('fills in the Anthropic endpoint and default model when switching to anthropic', async () => {
+    const saveCLIConfig = await saveProviderSwitch(
+      {
+        provider: 'minimax',
+        apiKey: 'old-minimax-key',
+        baseUrl: 'https://api.minimax.io/v1',
+        model: 'MiniMax-M3',
+      },
+      { provider: 'anthropic', apiKey: 'sk-ant-new' },
+    );
+
+    expect(saveCLIConfig).toHaveBeenCalledWith({
+      provider: 'anthropic',
+      apiKey: 'sk-ant-new',
+      baseUrl: 'https://api.anthropic.com/v1',
+      model: 'claude-opus-5-5',
+    });
+  });
+
   it('saves grok model to grokModel instead of the HTTP model field', async () => {
     const saveCLIConfig = await saveProviderSwitch(
       {
@@ -821,7 +840,7 @@ describe('wikiCommand --retries validation', () => {
   );
 });
 
-describe('wikiCommand --timeout mapping', () => {
+describe('wikiCommand option mapping and validation', () => {
   const originalExitCode = process.exitCode;
 
   beforeEach(() => {
@@ -842,6 +861,7 @@ describe('wikiCommand --timeout mapping', () => {
 
   async function loadWikiCommandHarness() {
     let capturedConfig: Record<string, unknown> | undefined;
+    let capturedOptions: Record<string, unknown> | undefined;
     const resolveLLMConfig = vi.fn().mockImplementation((overrides = {}) =>
       Promise.resolve({
         apiKey: 'sk-test',
@@ -855,8 +875,9 @@ describe('wikiCommand --timeout mapping', () => {
     );
     const generatorCtor = vi
       .fn()
-      .mockImplementation(function (_repoPath, _storagePath, _lbugPath, config) {
+      .mockImplementation(function (_repoPath, _storagePath, _lbugPath, config, options) {
         capturedConfig = config;
+        capturedOptions = options;
         return {
           run: vi.fn().mockResolvedValue({ mode: 'up-to-date', pagesGenerated: 0 }),
         };
@@ -910,6 +931,7 @@ describe('wikiCommand --timeout mapping', () => {
       generatorCtor,
       consoleSpy,
       getCapturedConfig: () => capturedConfig,
+      getCapturedOptions: () => capturedOptions,
       resolveLLMConfig,
     };
   }
@@ -939,6 +961,119 @@ describe('wikiCommand --timeout mapping', () => {
 
     expect(harness.generatorCtor).toHaveBeenCalledTimes(1);
     expect(harness.getCapturedConfig()?.maxAttempts).toBe(5);
+  });
+
+  it.each(['0', '-1', 'abc', '2x', '1.5'])(
+    'rejects invalid --concurrency value %s before starting generation',
+    async (concurrency) => {
+      const harness = await loadWikiCommandHarness();
+
+      await harness.wikiCommand('/tmp/repo', { concurrency });
+
+      expect(process.exitCode).toBe(1);
+      expect(harness.generatorCtor).not.toHaveBeenCalled();
+      expect(harness.resolveLLMConfig).not.toHaveBeenCalled();
+      expect(harness.consoleSpy).toHaveBeenCalledWith(
+        '  Error: --concurrency must be a positive integer\n',
+      );
+    },
+  );
+
+  it('maps --concurrency to WikiGenerator options', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { concurrency: '3' });
+
+    expect(harness.generatorCtor).toHaveBeenCalledTimes(1);
+    expect(harness.getCapturedOptions()?.concurrency).toBe(3);
+  });
+
+  it('passes --max-completion-tokens through to the LLM config', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { maxCompletionTokens: '131072' });
+
+    expect(harness.resolveLLMConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ maxTokens: 131072 }),
+    );
+    expect(harness.generatorCtor).toHaveBeenCalledTimes(1);
+    expect(harness.getCapturedConfig()?.maxTokens).toBe(131072);
+  });
+
+  it('passes --context-window through to the LLM config', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { contextWindow: '131072' });
+
+    expect(harness.resolveLLMConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ contextWindow: 131072 }),
+    );
+  });
+
+  it('rejects a non-integer --context-window value before starting generation', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { contextWindow: 'abc' });
+
+    expect(harness.generatorCtor).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each([false, true])(
+    'reports incomplete generation as failure (review: %s)',
+    async (review) => {
+      const harness = await loadWikiCommandHarness();
+      const run = vi.fn().mockResolvedValue({
+        mode: 'full',
+        pagesGenerated: 1,
+        failedModules: ['Billing'],
+      });
+      if (review) {
+        run.mockResolvedValueOnce({ mode: 'full', pagesGenerated: 0, moduleTree: [] });
+      }
+      harness.generatorCtor.mockImplementation(function () {
+        return { run };
+      });
+
+      await harness.wikiCommand('/tmp/repo', { review, gist: true });
+
+      expect(process.exitCode).toBe(1);
+      expect(run).toHaveBeenCalledTimes(review ? 2 : 1);
+      expect(harness.consoleSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Wiki generation incomplete'),
+      );
+      expect(harness.consoleSpy).not.toHaveBeenCalledWith(
+        expect.stringContaining('Wiki generated successfully'),
+      );
+      expect(harness.consoleSpy).toHaveBeenCalledWith('    - Billing');
+    },
+  );
+
+  it('reports invalid environment or saved limits before starting generation', async () => {
+    const harness = await loadWikiCommandHarness();
+    harness.resolveLLMConfig.mockRejectedValueOnce(
+      new Error('GITNEXUS_MAX_COMPLETION_TOKENS must be a positive integer'),
+    );
+
+    await harness.wikiCommand('/tmp/repo');
+
+    expect(process.exitCode).toBe(1);
+    expect(harness.generatorCtor).not.toHaveBeenCalled();
+    expect(harness.consoleSpy).toHaveBeenCalledWith(
+      '  Error: GITNEXUS_MAX_COMPLETION_TOKENS must be a positive integer\n',
+    );
+  });
+
+  it('rejects a non-integer --max-completion-tokens value before starting generation', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { maxCompletionTokens: 'abc' });
+
+    expect(process.exitCode).toBe(1);
+    expect(harness.generatorCtor).not.toHaveBeenCalled();
+    expect(harness.consoleSpy).toHaveBeenCalledWith(
+      '  Error: --max-completion-tokens must be a positive integer\n',
+    );
   });
 
   it('maps --allow-insecure-connection to allowedInsecureHttpHosts', async () => {
@@ -1456,6 +1591,7 @@ describe('local agent CLI calls', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     delete process.env.OPENCODE;
     delete process.env.OPENCODE_PID;
     delete process.env.OPENCODE_PROCESS_ROLE;
@@ -1504,7 +1640,9 @@ describe('local agent CLI calls', () => {
     await expect(callOpenCodeLLM('hello', {})).rejects.toThrow('OpenCode CLI not found');
   });
 
-  it('spawns OpenCode run, strips only credential env vars, and parses JSON text events', async () => {
+  it('runs OpenCode from the selected repository and parses JSON text events', async () => {
+    const workingDirectory = path.join(process.cwd(), 'selected repository');
+    vi.stubEnv('PWD', process.cwd());
     process.env.OPENCODE = '1';
     process.env.OPENCODE_PID = '4242';
     process.env.OPENCODE_PROCESS_ROLE = 'worker';
@@ -1532,9 +1670,9 @@ describe('local agent CLI calls', () => {
       return stdinText;
     });
 
-    const spawnSpy = vi.fn(() => child);
+    const spawnSpy = vi.fn<typeof import('node:child_process').spawn>(() => child);
     vi.doMock('child_process', () => ({
-      execFileSync: vi.fn().mockReturnValue('opencode 1.15.13'),
+      execFileSync: vi.fn().mockReturnValue('opencode v2.4.3'),
       spawn: spawnSpy,
     }));
 
@@ -1542,7 +1680,7 @@ describe('local agent CLI calls', () => {
 
     const response = await callOpenCodeLLM(
       'hello',
-      { model: 'openai/gpt-5.4-mini', workingDirectory: process.cwd() },
+      { model: 'openai/gpt-5.4-mini', workingDirectory },
       'system prompt',
     );
 
@@ -1553,12 +1691,14 @@ describe('local agent CLI calls', () => {
     expect(args).toContain('run');
     expect(args).toContain('--format');
     expect(args).toContain('json');
-    expect(args).toContain('--dir');
-    expect(args).toContain(process.cwd());
+    expect(args).not.toContain('--dir');
     expect(args).toContain('--model');
     expect(args).toContain('openai/gpt-5.4-mini');
 
-    const spawnOptions = spawnSpy.mock.calls[0][2] as { env: Record<string, string | undefined> };
+    const spawnOptions = spawnSpy.mock.calls[0][2] as { cwd: string; env: NodeJS.ProcessEnv };
+    expect(spawnOptions.cwd).toBe(workingDirectory);
+    expect(spawnOptions.env.PWD).toBe(workingDirectory);
+    expect(process.env.PWD).toBe(process.cwd());
     expect(spawnOptions.env.OPENCODE).toBe('1');
     expect(spawnOptions.env.OPENCODE_PID).toBe('4242');
     expect(spawnOptions.env.OPENCODE_PROCESS_ROLE).toBe('worker');
@@ -1583,7 +1723,7 @@ describe('local agent CLI calls', () => {
       });
     });
 
-    const spawnSpy = vi.fn(() => child);
+    const spawnSpy = vi.fn<typeof import('node:child_process').spawn>(() => child);
     vi.doMock('child_process', () => ({
       execFileSync: vi.fn().mockReturnValue('opencode 1.15.13'),
       spawn: spawnSpy,
@@ -1780,7 +1920,7 @@ describe('local agent CLI calls', () => {
       });
     });
 
-    const spawnSpy = vi.fn(() => child);
+    const spawnSpy = vi.fn<typeof import('node:child_process').spawn>(() => child);
     vi.doMock('child_process', () => ({
       execFileSync: vi.fn().mockReturnValue('codex-cli 0.132.0'),
       spawn: spawnSpy,
@@ -1995,8 +2135,7 @@ describe('WikiGenerator lang-mismatch cache guard', () => {
 
   it('throws an actionable error when commit matches but lang differs', async () => {
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockReturnValue('abc123\n'),
-      execFileSync: vi.fn(),
+      execFileSync: vi.fn().mockReturnValue('abc123\n'),
     }));
 
     const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
@@ -2029,8 +2168,7 @@ describe('WikiGenerator lang-mismatch cache guard', () => {
 
   it('returns up-to-date when commit and lang both match', async () => {
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockReturnValue('abc123\n'),
-      execFileSync: vi.fn(),
+      execFileSync: vi.fn().mockReturnValue('abc123\n'),
     }));
 
     const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
@@ -2063,8 +2201,7 @@ describe('WikiGenerator lang-mismatch cache guard', () => {
 
   it('returns up-to-date for legacy meta without lang field when no --lang given', async () => {
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockReturnValue('abc123\n'),
-      execFileSync: vi.fn(),
+      execFileSync: vi.fn().mockReturnValue('abc123\n'),
     }));
 
     const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
@@ -2123,10 +2260,9 @@ describe('WikiGenerator grouping prompt isolation', () => {
     }));
 
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockImplementation(() => {
+      execFileSync: vi.fn().mockImplementation(() => {
         throw new Error('not a git repo');
       }),
-      execFileSync: vi.fn(),
     }));
 
     const llmClient = await import('../../src/core/wiki/llm-client.js');

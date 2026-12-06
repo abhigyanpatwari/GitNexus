@@ -1,9 +1,10 @@
-import { execSync } from 'child_process';
+import { execFileSync, execSync } from 'child_process';
 import fs from 'fs/promises';
 import path from 'path';
 import { pathToFileURL } from 'url';
 import { describe, it, expect, vi } from 'vitest';
 import { resolveAnalyzerRunnerIdentity } from '../../src/core/analyzer-identity.js';
+import { resolveParseCacheIdentity } from '../../src/core/parse-cache-identity.js';
 import {
   deriveEmbeddingMode,
   deriveEmbeddingCap,
@@ -21,6 +22,7 @@ import {
 import { SCHEMA_FINGERPRINT } from '../../src/core/lbug/schema.js';
 import { taintModelVersion } from '../../src/core/ingestion/taint/typescript-model.js';
 import { createTempDir } from '../helpers/test-db.js';
+import { isDetectRejectWarning } from '../helpers/detect-reject-warning.js';
 import { readEmbeddingNodeIds } from '../helpers/embedding-seed.js';
 import { getIndexIncompleteReasons } from '../../src/core/index-freshness.js';
 import { CLASS_FRAMEWORK_ANNOTATIONS_FEATURE } from '../../src/core/analysis-features.js';
@@ -34,10 +36,102 @@ const currentRunnerIdentity = () =>
     pathToFileURL(path.resolve(__dirname, '../../src/core/run-analyze.ts')).href,
   );
 
+const currentParserProvenance = () => {
+  const parser = resolveParseCacheIdentity(
+    pathToFileURL(path.resolve(__dirname, '../../src/core/run-analyze.ts')).href,
+  );
+  if (parser.ok === false)
+    throw new Error(`Cannot verify fixture parser artifacts: ${parser.reason}`);
+  return { base: parser.identity.base };
+};
+
+/** Seed the storage prerequisite independently of the fast-path guard under test. */
+const saveCompactFixtureMeta = async (storagePath: string, meta: RepoMeta): Promise<void> => {
+  await fs.mkdir(storagePath, { recursive: true });
+  const lbugPath = path.join(storagePath, 'lbug');
+  const { initLbug, closeLbug } = await import('../../src/core/lbug/lbug-adapter.js');
+  await initLbug(lbugPath, { skipFts: true });
+  await closeLbug();
+  await saveMeta(storagePath, {
+    ...meta,
+    graphCompaction: {
+      version: 1,
+      compactBytes: (await fs.stat(lbugPath)).size,
+      incrementalWrites: 0,
+    },
+  });
+};
+
 describe('run-analyze module', () => {
+  it('adds and removes dot-directory coverage on a clean same-commit analyze', async () => {
+    const tmpRepo = await createTempDir('gitnexus-dotdirs-policy-');
+    const tmpHome = await createTempDir('gitnexus-dotdirs-home-');
+    const savedHome = process.env.GITNEXUS_HOME;
+    const savedDirs = process.env.GITNEXUS_INCLUDE_DOT_DIRS;
+    process.env.GITNEXUS_HOME = tmpHome.dbPath;
+    delete process.env.GITNEXUS_INCLUDE_DOT_DIRS;
+    try {
+      const git = (...args: string[]) =>
+        execFileSync('git', args, { cwd: tmpRepo.dbPath, stdio: 'pipe' });
+      git('init');
+      await fs.mkdir(path.join(tmpRepo.dbPath, '.source'));
+      await fs.writeFile(
+        path.join(tmpRepo.dbPath, 'main.ts'),
+        'export function main() { return 1; }',
+      );
+      await fs.writeFile(
+        path.join(tmpRepo.dbPath, '.source', 'hidden.ts'),
+        'export function hidden() { return 2; }',
+      );
+      git('add', '.');
+      git('-c', 'user.name=test', '-c', 'user.email=test@test', 'commit', '-m', 'fixture');
+      const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+      const analyze = () =>
+        runFullAnalysis(
+          tmpRepo.dbPath,
+          { skipAgentsMd: true, skipSkills: true, skipFts: true },
+          { onProgress: () => {} },
+        );
+      const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+      await analyze();
+      expect((await loadMeta(storagePath))?.fileHashes).not.toHaveProperty('.source/hidden.ts');
+      expect((await analyze()).alreadyUpToDate).toBe(true);
+
+      process.env.GITNEXUS_INCLUDE_DOT_DIRS = '.source';
+      expect((await analyze()).alreadyUpToDate).not.toBe(true);
+      const included = await loadMeta(storagePath);
+      expect(Object.keys(included?.fileHashes ?? {})).toContain('.source/hidden.ts');
+      expect(included?.indexCoverage?.includeDotDirs).toEqual(['.source']);
+
+      process.env.GITNEXUS_INCLUDE_DOT_DIRS = ' .source/, .source ';
+      expect((await analyze()).alreadyUpToDate).toBe(true);
+      delete process.env.GITNEXUS_INCLUDE_DOT_DIRS;
+      expect((await analyze()).alreadyUpToDate).not.toBe(true);
+      expect(Object.keys((await loadMeta(storagePath))?.fileHashes ?? {})).not.toContain(
+        '.source/hidden.ts',
+      );
+      expect((await loadMeta(storagePath))?.indexCoverage?.includeDotDirs).toBeUndefined();
+    } finally {
+      if (savedHome === undefined) delete process.env.GITNEXUS_HOME;
+      else process.env.GITNEXUS_HOME = savedHome;
+      if (savedDirs === undefined) delete process.env.GITNEXUS_INCLUDE_DOT_DIRS;
+      else process.env.GITNEXUS_INCLUDE_DOT_DIRS = savedDirs;
+      await tmpRepo.cleanup();
+      await tmpHome.cleanup();
+    }
+  }, 120_000);
+
   it('exports runFullAnalysis as a function', async () => {
     const mod = await import('../../src/core/run-analyze.js');
     expect(typeof mod.runFullAnalysis).toBe('function');
+  });
+
+  it('does not import cli/analyze-config', async () => {
+    const source = await fs.readFile(
+      path.resolve(__dirname, '../../src/core/run-analyze.ts'),
+      'utf8',
+    );
+    expect(source).not.toMatch(/cli\/analyze-config/);
   });
 
   it('exports PHASE_LABELS', async () => {
@@ -69,8 +163,9 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity: currentRunnerIdentity(),
+        parseCacheIdentity: currentParserProvenance(),
       };
-      await saveMeta(storagePath, meta);
+      await saveCompactFixtureMeta(storagePath, meta);
 
       const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
       const result = await runFullAnalysis(
@@ -113,6 +208,7 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity: currentRunnerIdentity(),
+        parseCacheIdentity: currentParserProvenance(),
         capabilities: {
           graph: { provider: 'ladybugdb', status: 'available' },
           fts: {
@@ -123,7 +219,7 @@ describe('run-analyze module', () => {
           vectorSearch: { provider: 'exact-scan', status: 'unavailable', exactScanLimit: 0 },
         },
       };
-      await saveMeta(storagePath, meta);
+      await saveCompactFixtureMeta(storagePath, meta);
 
       const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
       const result = await runFullAnalysis(
@@ -174,15 +270,17 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity: currentRunnerIdentity(),
+        parseCacheIdentity: currentParserProvenance(),
       };
-      await saveMeta(storagePath, meta);
+      await saveCompactFixtureMeta(storagePath, meta);
       await registerRepo(tmpRepo.dbPath, meta, { name: 'old' });
 
       const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+      const logs: string[] = [];
       const result = await runFullAnalysis(
         tmpRepo.dbPath,
         { registryName: 'new' },
-        { onProgress: () => {} },
+        { onProgress: () => {}, onLog: (message) => logs.push(message) },
       );
 
       expect(result.alreadyUpToDate).toBe(true);
@@ -190,6 +288,7 @@ describe('run-analyze module', () => {
       const entries = await readRegistry();
       expect(entries).toHaveLength(1);
       expect(entries[0].name).toBe('new');
+      expect(logs).toContain('Registry name changed: "old" -> "new".');
       const agents = await fs.readFile(path.join(tmpRepo.dbPath, 'AGENTS.md'), 'utf-8');
       expect(agents).toContain('**new**');
     } finally {
@@ -200,13 +299,18 @@ describe('run-analyze module', () => {
     }
   });
 
-  it('repeating the same --name on the fast path is a no-op, not an error', async () => {
+  it.each([
+    ['repeating the same --name', { registryName: 'kept' }],
+    ['creating a selected instruction file', { instructionFile: 'CLAUDE.md', skipSkills: true }],
+  ] as const)('preserves the registered name on the fast path when %s', async (_name, options) => {
     const tmpRepo = await createTempDir('gitnexus-run-analyze-fast-name-repeat-');
     const tmpHome = await createTempDir('gitnexus-run-analyze-fast-name-repeat-home-');
     const savedHome = process.env.GITNEXUS_HOME;
     process.env.GITNEXUS_HOME = tmpHome.dbPath;
     try {
       execSync('git init', { cwd: tmpRepo.dbPath, stdio: 'pipe' });
+      await fs.writeFile(path.join(tmpRepo.dbPath, 'CLAUDE.md'), '# Local instructions\n');
+      execSync('git add CLAUDE.md', { cwd: tmpRepo.dbPath });
       execSync('git -c user.name=t -c user.email=t@t commit --allow-empty -m init', {
         cwd: tmpRepo.dbPath,
         stdio: 'pipe',
@@ -223,19 +327,27 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity: currentRunnerIdentity(),
+        parseCacheIdentity: currentParserProvenance(),
       };
-      await saveMeta(storagePath, meta);
+      await saveCompactFixtureMeta(storagePath, meta);
       await registerRepo(tmpRepo.dbPath, meta, { name: 'kept' });
 
       const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
-      const result = await runFullAnalysis(
-        tmpRepo.dbPath,
-        { registryName: 'kept' },
-        { onProgress: () => {} },
-      );
+      const result = await runFullAnalysis(tmpRepo.dbPath, options, { onProgress: () => {} });
 
-      expect(result.alreadyUpToDate).toBe(true);
+      expect(result.alreadyUpToDate, result.rebuildReasons.join(', ')).toBe(true);
       expect((await readRegistry())[0].name).toBe('kept');
+      if ('instructionFile' in options) {
+        await expect(
+          fs.readFile(path.join(tmpRepo.dbPath, 'CLAUDE.md'), 'utf8'),
+        ).resolves.toContain('indexed by GitNexus as **kept**');
+        await expect(
+          fs.readFile(path.join(tmpRepo.dbPath, 'CLAUDE.md'), 'utf8'),
+        ).resolves.toContain('# Local instructions');
+        await expect(fs.access(path.join(tmpRepo.dbPath, 'AGENTS.md'))).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+      }
     } finally {
       if (savedHome === undefined) delete process.env.GITNEXUS_HOME;
       else process.env.GITNEXUS_HOME = savedHome;
@@ -269,6 +381,7 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity: currentRunnerIdentity(),
+        parseCacheIdentity: currentParserProvenance(),
       };
       await registerRepo(tmpA.dbPath, metaA, { name: 'new' });
 
@@ -280,8 +393,9 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity: currentRunnerIdentity(),
+        parseCacheIdentity: currentParserProvenance(),
       };
-      await saveMeta(storagePath, metaB);
+      await saveCompactFixtureMeta(storagePath, metaB);
       await registerRepo(tmpB.dbPath, metaB, { name: 'old' });
 
       const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
@@ -320,8 +434,9 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity: currentRunnerIdentity(),
+        parseCacheIdentity: currentParserProvenance(),
       };
-      await saveMeta(storagePath, meta);
+      await saveCompactFixtureMeta(storagePath, meta);
       await registerRepo(tmpRepo.dbPath, meta, { name: 'original' });
 
       const registerSpy = vi.spyOn(
@@ -884,10 +999,11 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity,
+        parseCacheIdentity: currentParserProvenance(),
       };
-      await saveMeta(flat.storagePath, flatMetaSeed);
+      await saveCompactFixtureMeta(flat.storagePath, flatMetaSeed);
       const branch = getStoragePaths(tmpRepo.dbPath, 'feature/x');
-      await saveMeta(path.dirname(branch.metaPath), {
+      await saveCompactFixtureMeta(path.dirname(branch.metaPath), {
         repoPath: tmpRepo.dbPath,
         lastCommit: commit,
         indexedAt: new Date().toISOString(),
@@ -895,6 +1011,7 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity,
+        parseCacheIdentity: currentParserProvenance(),
       });
       // Register the repo in an isolated registry: the shadow cleanup only
       // runs for registered repos (#2364 review F2 — unregistered repos must
@@ -944,7 +1061,7 @@ describe('run-analyze module', () => {
       const runnerIdentity = currentRunnerIdentity();
 
       const flat = getStoragePaths(tmpRepo.dbPath);
-      await saveMeta(flat.storagePath, {
+      await saveCompactFixtureMeta(flat.storagePath, {
         repoPath: tmpRepo.dbPath,
         lastCommit: commit,
         indexedAt: new Date().toISOString(),
@@ -952,9 +1069,10 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity,
+        parseCacheIdentity: currentParserProvenance(),
       });
       const branch = getStoragePaths(tmpRepo.dbPath, 'feature/x');
-      await saveMeta(path.dirname(branch.metaPath), {
+      await saveCompactFixtureMeta(path.dirname(branch.metaPath), {
         repoPath: tmpRepo.dbPath,
         lastCommit: commit,
         indexedAt: new Date().toISOString(),
@@ -962,6 +1080,7 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity,
+        parseCacheIdentity: currentParserProvenance(),
       });
       // Deliberately NO registerRepo: the empty isolated registry makes this
       // repo unregistered, so the adopt must be a full no-op on disk
@@ -1003,7 +1122,7 @@ describe('run-analyze module', () => {
       const runnerIdentity = currentRunnerIdentity();
 
       const flat = getStoragePaths(tmpRepo.dbPath);
-      await saveMeta(flat.storagePath, {
+      await saveCompactFixtureMeta(flat.storagePath, {
         repoPath: tmpRepo.dbPath,
         lastCommit: commit,
         indexedAt: new Date().toISOString(),
@@ -1011,22 +1130,31 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity,
+        parseCacheIdentity: currentParserProvenance(),
       });
 
       // Detached HEAD → branchLabel is null → the restamp block must not
       // fire: the existing stamp survives, mirroring the end-of-run write.
+      // Null detect (detached / getCurrentBranch null / non-git) must stay
+      // silent — it is not a rejected checkout name.
       const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
-      const result = await runFullAnalysis(tmpRepo.dbPath, {}, { onProgress: () => {} });
+      const logs: string[] = [];
+      const result = await runFullAnalysis(
+        tmpRepo.dbPath,
+        {},
+        { onProgress: () => {}, onLog: (message) => logs.push(message) },
+      );
       expect(result.alreadyUpToDate).toBe(true);
       const flatMeta = await loadMeta(flat.storagePath);
       expect(flatMeta?.branch).toBe('main');
+      expect(logs.filter(isDetectRejectWarning)).toEqual([]);
     } finally {
       if (savedHome === undefined) delete process.env.GITNEXUS_HOME;
       else process.env.GITNEXUS_HOME = savedHome;
       await tmpHome.cleanup();
       await tmpRepo.cleanup();
     }
-  });
+  }, 180_000);
 
   it('reports isPrimaryBranch false for an up-to-date explicit --branch run (#2106 R2)', async () => {
     const tmpRepo = await createTempDir('gitnexus-run-analyze-nonprimary-');
@@ -1047,7 +1175,7 @@ describe('run-analyze module', () => {
       // Flat slot recorded for main; feature/x has its own up-to-date pinned
       // sub-index, so an explicit `--branch feature/x` run routes there.
       const flat = getStoragePaths(tmpRepo.dbPath);
-      await saveMeta(flat.storagePath, {
+      await saveCompactFixtureMeta(flat.storagePath, {
         repoPath: tmpRepo.dbPath,
         lastCommit: commit,
         indexedAt: new Date().toISOString(),
@@ -1055,9 +1183,10 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity,
+        parseCacheIdentity: currentParserProvenance(),
       });
       const branch = getStoragePaths(tmpRepo.dbPath, 'feature/x');
-      await saveMeta(path.dirname(branch.metaPath), {
+      await saveCompactFixtureMeta(path.dirname(branch.metaPath), {
         repoPath: tmpRepo.dbPath,
         lastCommit: commit,
         indexedAt: new Date().toISOString(),
@@ -1065,6 +1194,7 @@ describe('run-analyze module', () => {
         schemaFingerprint: SCHEMA_FINGERPRINT,
         analysisFeatures: CURRENT_ANALYSIS_FEATURES,
         runnerIdentity,
+        parseCacheIdentity: currentParserProvenance(),
       });
 
       const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
@@ -1102,6 +1232,235 @@ describe('run-analyze module', () => {
       await tmpRepo.cleanup();
     }
   });
+
+  it('warns once when the checkout name is not a usable index label', async () => {
+    const tmpRepo = await createTempDir('gitnexus-run-analyze-detect-reject-');
+    try {
+      execSync('git init', { cwd: tmpRepo.dbPath, stdio: 'pipe' });
+      execSync('git -c user.name=test -c user.email=test@test commit --allow-empty -m init', {
+        cwd: tmpRepo.dbPath,
+        stdio: 'pipe',
+      });
+      execFileSync('git', ['branch', '-M', 'feat`x'], { cwd: tmpRepo.dbPath, stdio: 'pipe' });
+      const currentCommit = execSync('git rev-parse HEAD', {
+        cwd: tmpRepo.dbPath,
+        encoding: 'utf-8',
+      }).trim();
+      const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+      await saveCompactFixtureMeta(storagePath, {
+        repoPath: tmpRepo.dbPath,
+        lastCommit: currentCommit,
+        indexedAt: new Date().toISOString(),
+        schemaFingerprint: SCHEMA_FINGERPRINT,
+        analysisFeatures: CURRENT_ANALYSIS_FEATURES,
+        runnerIdentity: currentRunnerIdentity(),
+        parseCacheIdentity: currentParserProvenance(),
+      });
+
+      const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+      const logs: string[] = [];
+      const result = await runFullAnalysis(
+        tmpRepo.dbPath,
+        {},
+        { onProgress: () => {}, onLog: (message) => logs.push(message) },
+      );
+
+      expect(result.alreadyUpToDate).toBe(true);
+      expect((await loadMeta(storagePath))?.branch).toBeUndefined();
+      await expect(fs.access(path.join(storagePath, 'branches'))).rejects.toThrow();
+      const warnings = logs.filter(isDetectRejectWarning);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('feat`x');
+      expect(warnings[0]).toMatch(/^Warning:.*continuing\.$/);
+      expect(warnings[0]).not.toMatch(/stamp|cleared|unlabeled/i);
+    } finally {
+      await tmpRepo.cleanup();
+    }
+  }, 180_000);
+
+  it('applies an explicit --branch on a rejected checkout and still warns', async () => {
+    const tmpRepo = await createTempDir('gitnexus-run-analyze-detect-reject-pin-');
+    try {
+      execSync('git init', { cwd: tmpRepo.dbPath, stdio: 'pipe' });
+      execSync('git -c user.name=test -c user.email=test@test commit --allow-empty -m init', {
+        cwd: tmpRepo.dbPath,
+        stdio: 'pipe',
+      });
+      execFileSync('git', ['branch', '-M', 'feat`x'], { cwd: tmpRepo.dbPath, stdio: 'pipe' });
+      const currentCommit = execSync('git rev-parse HEAD', {
+        cwd: tmpRepo.dbPath,
+        encoding: 'utf-8',
+      }).trim();
+      const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+      await saveCompactFixtureMeta(storagePath, {
+        repoPath: tmpRepo.dbPath,
+        lastCommit: currentCommit,
+        indexedAt: new Date().toISOString(),
+        schemaFingerprint: SCHEMA_FINGERPRINT,
+        analysisFeatures: CURRENT_ANALYSIS_FEATURES,
+        runnerIdentity: currentRunnerIdentity(),
+        parseCacheIdentity: currentParserProvenance(),
+      });
+
+      const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+      const logs: string[] = [];
+      const result = await runFullAnalysis(
+        tmpRepo.dbPath,
+        { branch: 'main' },
+        { onProgress: () => {}, onLog: (message) => logs.push(message) },
+      );
+
+      expect(result.alreadyUpToDate).toBe(true);
+      expect((await loadMeta(storagePath))?.branch).toBe('main');
+      const warnings = logs.filter(isDetectRejectWarning);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('feat`x');
+    } finally {
+      await tmpRepo.cleanup();
+    }
+  }, 180_000);
+
+  it('keeps the detect-reject warning on one line for U+2028 checkout names', async () => {
+    const tmpRepo = await createTempDir('gitnexus-run-analyze-detect-reject-ls-');
+    try {
+      execSync('git init', { cwd: tmpRepo.dbPath, stdio: 'pipe' });
+      execSync('git -c user.name=test -c user.email=test@test commit --allow-empty -m init', {
+        cwd: tmpRepo.dbPath,
+        stdio: 'pipe',
+      });
+      execFileSync('git', ['branch', '-M', 'foo\u2028bar'], {
+        cwd: tmpRepo.dbPath,
+        stdio: 'pipe',
+      });
+      const currentCommit = execSync('git rev-parse HEAD', {
+        cwd: tmpRepo.dbPath,
+        encoding: 'utf-8',
+      }).trim();
+      const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+      await saveCompactFixtureMeta(storagePath, {
+        repoPath: tmpRepo.dbPath,
+        lastCommit: currentCommit,
+        indexedAt: new Date().toISOString(),
+        schemaFingerprint: SCHEMA_FINGERPRINT,
+        analysisFeatures: CURRENT_ANALYSIS_FEATURES,
+        runnerIdentity: currentRunnerIdentity(),
+        parseCacheIdentity: currentParserProvenance(),
+      });
+
+      const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+      const logs: string[] = [];
+      const result = await runFullAnalysis(
+        tmpRepo.dbPath,
+        {},
+        { onProgress: () => {}, onLog: (message) => logs.push(message) },
+      );
+
+      expect(result.alreadyUpToDate).toBe(true);
+      const warnings = logs.filter(isDetectRejectWarning);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('\\u2028');
+      expect(warnings[0]).not.toContain('\u2028');
+      expect(warnings[0].split(/\n|\r|\u2028|\u2029/)).toHaveLength(1);
+      expect(warnings[0]).toMatch(/^Warning:.*continuing\.$/);
+    } finally {
+      await tmpRepo.cleanup();
+    }
+  }, 180_000);
+
+  it('keeps the detect-reject warning on one line for NEL+backtick checkout names', async () => {
+    const tmpRepo = await createTempDir('gitnexus-run-analyze-detect-reject-nel-');
+    try {
+      execSync('git init', { cwd: tmpRepo.dbPath, stdio: 'pipe' });
+      execSync('git -c user.name=test -c user.email=test@test commit --allow-empty -m init', {
+        cwd: tmpRepo.dbPath,
+        stdio: 'pipe',
+      });
+      execFileSync('git', ['branch', '-M', 'feat\u0085`'], {
+        cwd: tmpRepo.dbPath,
+        stdio: 'pipe',
+      });
+      const currentCommit = execSync('git rev-parse HEAD', {
+        cwd: tmpRepo.dbPath,
+        encoding: 'utf-8',
+      }).trim();
+      const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+      await saveCompactFixtureMeta(storagePath, {
+        repoPath: tmpRepo.dbPath,
+        lastCommit: currentCommit,
+        indexedAt: new Date().toISOString(),
+        schemaFingerprint: SCHEMA_FINGERPRINT,
+        analysisFeatures: CURRENT_ANALYSIS_FEATURES,
+        runnerIdentity: currentRunnerIdentity(),
+        parseCacheIdentity: currentParserProvenance(),
+      });
+
+      const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+      const logs: string[] = [];
+      const result = await runFullAnalysis(
+        tmpRepo.dbPath,
+        {},
+        { onProgress: () => {}, onLog: (message) => logs.push(message) },
+      );
+
+      expect(result.alreadyUpToDate).toBe(true);
+      const warnings = logs.filter(isDetectRejectWarning);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('\\u0085');
+      expect(warnings[0]).not.toContain('\u0085');
+      expect(warnings[0]).toContain('`');
+      expect(warnings[0].split(/\n|\r|\u2028|\u2029/)).toHaveLength(1);
+      expect(warnings[0]).toMatch(/^Warning:.*continuing\.$/);
+    } finally {
+      await tmpRepo.cleanup();
+    }
+  }, 180_000);
+
+  it('keeps the detect-reject warning on one line for NBSP checkout names', async () => {
+    const tmpRepo = await createTempDir('gitnexus-run-analyze-detect-reject-nbsp-');
+    try {
+      execSync('git init', { cwd: tmpRepo.dbPath, stdio: 'pipe' });
+      execSync('git -c user.name=test -c user.email=test@test commit --allow-empty -m init', {
+        cwd: tmpRepo.dbPath,
+        stdio: 'pipe',
+      });
+      execFileSync('git', ['branch', '-M', 'foo\u00a0bar'], {
+        cwd: tmpRepo.dbPath,
+        stdio: 'pipe',
+      });
+      const currentCommit = execSync('git rev-parse HEAD', {
+        cwd: tmpRepo.dbPath,
+        encoding: 'utf-8',
+      }).trim();
+      const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+      await saveCompactFixtureMeta(storagePath, {
+        repoPath: tmpRepo.dbPath,
+        lastCommit: currentCommit,
+        indexedAt: new Date().toISOString(),
+        schemaFingerprint: SCHEMA_FINGERPRINT,
+        analysisFeatures: CURRENT_ANALYSIS_FEATURES,
+        runnerIdentity: currentRunnerIdentity(),
+        parseCacheIdentity: currentParserProvenance(),
+      });
+
+      const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+      const logs: string[] = [];
+      const result = await runFullAnalysis(
+        tmpRepo.dbPath,
+        {},
+        { onProgress: () => {}, onLog: (message) => logs.push(message) },
+      );
+
+      expect(result.alreadyUpToDate).toBe(true);
+      const warnings = logs.filter(isDetectRejectWarning);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('\\u00a0');
+      expect(warnings[0]).not.toContain('\u00a0');
+      expect(warnings[0].split(/\n|\r|\u2028|\u2029/)).toHaveLength(1);
+      expect(warnings[0]).toMatch(/^Warning:.*continuing\.$/);
+    } finally {
+      await tmpRepo.cleanup();
+    }
+  }, 180_000);
 });
 
 describe('collectBranchCacheKeys (#2106 R6)', () => {

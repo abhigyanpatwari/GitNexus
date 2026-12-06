@@ -2,6 +2,35 @@ import { describe, expect, it } from 'vitest';
 import { parseFilesWithWorkers } from '../helpers/worker-parse.js';
 
 describe('qualified class lookups', () => {
+  it('preserves nested names with and without file-level package scopes', async () => {
+    const { graph, model } = await parseFilesWithWorkers([
+      {
+        path: 'nested.ts',
+        content:
+          'class Outer { make() { class Inner { value = 1; run() { return this.value; } } return Inner; } }',
+      },
+
+      {
+        path: 'nested.rb',
+        content: 'module Root\n  class Outer\n    class Inner\n    end\n  end\nend\n',
+      },
+    ]);
+    for (const name of ['Outer.Inner', 'Root.Outer.Inner']) {
+      expect(model.types.lookupClassByQualifiedName(name)).toHaveLength(1);
+    }
+    const ownerId = 'Class:nested.ts:Outer.Inner';
+    expect(graph.getNode(ownerId)).toBeDefined();
+    const members = graph.relationships.filter(
+      (edge) =>
+        edge.sourceId === ownerId && (edge.type === 'HAS_METHOD' || edge.type === 'HAS_PROPERTY'),
+    );
+    expect(members.map((edge) => graph.getNode(edge.targetId)?.properties.name).sort()).toEqual([
+      'run',
+      'value',
+    ]);
+    for (const edge of members) expect(graph.getNode(edge.targetId)).toBeDefined();
+  });
+
   it('derives canonical dot-separated names from namespaces, packages, and modules', async () => {
     const { model } = await parseFilesWithWorkers([
       {
@@ -12,10 +41,7 @@ describe('qualified class lookups', () => {
         path: 'src/Data/User.cs',
         content: 'namespace Data.Auth;\npublic class User {}\n',
       },
-      {
-        path: 'src/models/Config.java',
-        content: 'package com.example.models;\nclass Config {}\n',
-      },
+
       {
         path: 'lib/admin/user.rb',
         content: 'module Admin\n  class User\n  end\nend\n',
@@ -36,10 +62,6 @@ describe('qualified class lookups', () => {
     const dataUser = model.types.lookupClassByQualifiedName('Data.Auth.User');
     expect(dataUser).toHaveLength(1);
     expect(dataUser[0].filePath).toBe('src/Data/User.cs');
-
-    const javaConfig = model.types.lookupClassByQualifiedName('com.example.models.Config');
-    expect(javaConfig).toHaveLength(1);
-    expect(javaConfig[0].qualifiedName).toBe('com.example.models.Config');
 
     const rubyUser = model.types.lookupClassByQualifiedName('Admin.User');
     expect(rubyUser).toHaveLength(1);

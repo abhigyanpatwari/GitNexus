@@ -6,10 +6,11 @@
  * scope-resolution types that reference it can live in the shared package
  * alongside their consumers (`gitnexus/` and `gitnexus-web/`).
  *
- * Shape is unchanged from the prior local definition.
+ * Providers add optional source and semantic metadata to this shared contract.
  */
 
 import type { NodeLabel } from '../graph/types.js';
+import type { Range, SourcePosition } from './types.js';
 
 export interface ParameterTypeClass {
   /** Normalized base type, matching the coarse `parameterTypes` vocabulary when known. */
@@ -54,16 +55,35 @@ export interface TypeParameter {
    * `where` clauses) — see `parseTypeParameterList`.
    */
   bound?: string;
+  /** Source spelling of the default argument. A non-type parameter can supply a value expression. */
+  defaultType?: string;
 }
 
 export interface SymbolDefinition {
+  /** Exact identifier capture, when the provider supplied a source name. */
+  readonly nameRange?: Range;
+  /** An object or array literal evaluated afresh at this declaration. */
+  readonly freshObject?: true;
+  /** Canonical declaration when several declaration sites share one receiver binding. */
+  readonly propertyOwnerOrigin?: Range;
+  /** Innermost loop whose iterations allocate this fresh object. */
+  readonly freshObjectLoop?: Range;
+  /** Full declaration capture, retained to validate persisted graph ranges. */
+  readonly declarationRange?: Range;
   nodeId: string;
   filePath: string;
   type: NodeLabel;
+  /** Optional graph-source position (1-based line, 0-based column) for an
+   *  embedded source buffer. Lexical scope identity remains in `nodeId`. */
+  graphPosition?: SourcePosition;
   /** Canonical dot-separated qualified type name for class-like symbols
    *  (e.g. `App.Models.User`). Falls back to the simple symbol name when no
    *  package/namespace/module scope exists or no explicit qualified metadata is provided. */
   qualifiedName?: string;
+  /** Evaluated literal member key when it contains a qualified-name separator. */
+  literalMemberName?: string;
+  /** A callable signature that participates in overload selection independently of its implementation. */
+  isOverloadSignature?: boolean;
   parameterCount?: number;
   /** Number of required (non-optional, non-default) parameters.
    *  Enables range-based arity filtering: argCount >= requiredParameterCount && argCount <= parameterCount. */
@@ -71,6 +91,8 @@ export interface SymbolDefinition {
   /** Per-parameter type names for overload disambiguation (e.g. ['int', 'String']).
    *  Populated when parameter types are resolvable from AST (any typed language). */
   parameterTypes?: string[];
+  /** Positional overload types, preserving annotations and any provider-inferred implicit types. */
+  declaredParameterTypes?: string[];
   /** Additive per-parameter type shape sidecar for languages that need cv/ref/pointer distinctions.
    *  Does not participate in graph node identity unless a resolver explicitly opts in. */
   parameterTypeClasses?: ParameterTypeClass[];
@@ -111,6 +133,14 @@ export interface SymbolDefinition {
    *  source (for example an anonymous class). Consumers may use this only as a
    *  conservative priority hint; it does not change graph-node identity. */
   isSynthetic?: boolean;
+  /** Provider-defined module boundary of the declaration, relative to its file unless absolute. */
+  restrictedVisibility?: string;
+  /** The declaration contributes a type binding without a value constructor. */
+  typeNamespaceOnly?: boolean;
+  /** Visibility limits on a constructor supplied by this declaration. */
+  valueNamespaceRestrictions?: readonly string[];
+  /** Parameter count for a positional constructor introduced by the declaration. */
+  tupleConstructorArity?: number;
   /**
    * Whether the producing language saw EXPORT EVIDENCE on this declaration —
    * an `export` modifier, a later `export { name }` specifier, an `export
@@ -123,6 +153,18 @@ export interface SymbolDefinition {
    * wildcard provider or bound through a barrel's `export *` closure.
    */
   isExported?: boolean;
+  /**
+   * The producing language saw this declaration published as the module's
+   * DEFAULT export (ECMAScript `export default function f`, `export default f`,
+   * `export { f as default }`). Set only when true; absence means "not known to
+   * be the default". The language's `moduleExports` surface reads it to publish
+   * the declaration under its default-export key.
+   */
+  isDefaultExport?: boolean;
+  /** Explicit names of an aliased or default binding. Empty for default-only bindings. */
+  namedExports?: readonly string[];
+  /** Canonical public names that bind this declaration only in type positions. */
+  typeOnlyExports?: readonly string[];
   /** Links Method/Constructor/Property to owning Class/Struct/Trait nodeId */
   ownerId?: string;
   /** #1982/#1993: bridge-held enclosing-namespace path (e.g. `NS1`, `Outer.Inner`)

@@ -963,6 +963,43 @@ describe('registerRepo name override + collision guard (#829)', () => {
     expect(entries[0].name).toBe('new-alias');
   });
 
+  it('keeps an alias rename committed when an async observer rejects', async () => {
+    await registerRepo(tmpRepoA.dbPath, meta, { name: 'old-alias' });
+
+    const onRename = vi.fn(async () => {
+      throw new Error('observer failed');
+    });
+
+    await expect(
+      registerRepo(tmpRepoA.dbPath, meta, {
+        name: 'new-alias',
+        onRename,
+      }),
+    ).resolves.toBe('new-alias');
+
+    expect(onRename).toHaveBeenCalledTimes(1);
+    expect(onRename).toHaveBeenCalledWith('old-alias', 'new-alias');
+    expect(await listRegisteredRepos()).toMatchObject([{ name: 'new-alias' }]);
+  });
+
+  it('releases the registry lock before invoking onRename', async () => {
+    await registerRepo(tmpRepoA.dbPath, meta, { name: 'old-alias' });
+
+    await registerRepo(tmpRepoA.dbPath, meta, {
+      name: 'new-alias',
+      onRename: async () => {
+        await registerRepo(tmpRepoB.dbPath, meta, { name: 'observer-reentry' });
+      },
+    });
+
+    expect(await listRegisteredRepos()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'new-alias' }),
+        expect.objectContaining({ name: 'observer-reentry' }),
+      ]),
+    );
+  });
+
   it('registerRepo throws RegistryNameCollisionError when another path uses the name', async () => {
     await registerRepo(tmpRepoA.dbPath, meta, { name: 'shared' });
 
@@ -1759,6 +1796,62 @@ describe('resolveRegistryEntry (#664)', () => {
     expect(hit.path).toBe(pathW);
     expect(hit.name).toBe('website');
   });
+
+  it('an empty target is a miss, even from inside a registered repository', () => {
+    // `path.resolve('')` is the working directory, so the path tier used to
+    // answer `gitnexus remove ""` with the repository the caller stood in.
+    const here: RegistryEntry = {
+      name: 'here',
+      path: process.cwd(),
+      storagePath: path.join(process.cwd(), '.gitnexus'),
+      indexedAt: '2026-04-18T00:00:00.000Z',
+      lastCommit: 'eeeeeee',
+    };
+    // The working directory still resolves when it is named.
+    expect(resolveRegistryEntry([here], '.')).toBe(here);
+    expect(resolveRegistryEntry([here], process.cwd())).toBe(here);
+
+    expect(() => resolveRegistryEntry([here], '')).toThrow(RegistryNotFoundError);
+    try {
+      resolveRegistryEntry([here], '');
+    } catch (e) {
+      const err = e as RegistryNotFoundError;
+      expect(err.target).toBe('');
+      expect(err.availableNames).toEqual(['here']);
+    }
+  });
+
+  it('an empty target does not match an entry whose name is empty', () => {
+    // `analyze --name ""` writes such an entry. The name tier compared the
+    // two empty strings, so `gitnexus remove ""` resolved to it.
+    const unnamed: RegistryEntry = { ...entries[2], name: '' };
+    expect(() => resolveRegistryEntry([unnamed], '')).toThrow(RegistryNotFoundError);
+    expect(() => resolveRegistryEntry([entries[0], unnamed], '')).toThrow(RegistryNotFoundError);
+    // Its path still names it, so it stays removable, and the miss offers
+    // that path: nothing can be typed to match the empty name.
+    expect(resolveRegistryEntry([unnamed], pathW)).toBe(unnamed);
+    try {
+      resolveRegistryEntry([entries[0], unnamed], 'nonexistent');
+    } catch (e) {
+      expect((e as RegistryNotFoundError).availableNames).toEqual(['app', pathW]);
+    }
+  });
+
+  it('an empty target is a miss when a registry row has no name at all', () => {
+    // The lenient reader returns such a row as it is. The miss reads every
+    // name to build its hint, and threw a TypeError on this one.
+    const nameless = { ...entries[0], name: undefined } as unknown as RegistryEntry;
+    const blank = { ...entries[1], name: undefined, path: undefined } as unknown as RegistryEntry;
+    expect(() => resolveRegistryEntry([nameless, blank, entries[2]], '')).toThrow(
+      RegistryNotFoundError,
+    );
+    try {
+      resolveRegistryEntry([nameless, blank, entries[2]], '');
+    } catch (e) {
+      // By its path when it has one, left out when it has neither.
+      expect((e as RegistryNotFoundError).availableNames).toEqual([pathA, 'website']);
+    }
+  });
 });
 
 // ─── canonicalizePath (#1003 review — @evander-wang / @magyargergo) ──
@@ -1922,7 +2015,7 @@ describe('assertSafeStoragePath (#1003)', () => {
     await expect(assertSafeStoragePath(entry)).rejects.toBeInstanceOf(UnsafeStoragePathError);
   });
 
-  it.each([null, 42])('rejects malformed storagePath %p with the safety error', async (value) => {
+  it.each([null, 42])('rejects malformed storagePath %s with the safety error', async (value) => {
     const entry = {
       ...base,
       storagePath: value,

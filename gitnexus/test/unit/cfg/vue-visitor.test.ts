@@ -32,7 +32,7 @@ function cfgsOfSfc(sfc: string): FunctionCfg[] {
   return harness.cfgsOf(extraction.scriptContent);
 }
 
-const FIXTURE = path.join(__dirname, '../../integration/cfg/fixtures/vue-hazards.vue');
+const FIXTURE = path.join(__dirname, '../../fixtures/cfg/vue-hazards.vue');
 
 describe('Vue CfgVisitor reuse — SFC <script> → TypeScript CFG', () => {
   it('extracts the <script setup> block and builds one CFG per script function', () => {
@@ -40,7 +40,7 @@ describe('Vue CfgVisitor reuse — SFC <script> → TypeScript CFG', () => {
     const extraction = extractVueScript(sfc);
     expect(extraction).not.toBeNull();
     // `lang="ts"` ⇒ TypeScript grammar wins (the worker's mapping).
-    expect(extraction?.lang).toBe('');
+    expect(extraction?.lang).toBe('ts');
     expect(extraction?.isSetup).toBe(true);
 
     const cfgs = cfgsOfSfc(sfc);
