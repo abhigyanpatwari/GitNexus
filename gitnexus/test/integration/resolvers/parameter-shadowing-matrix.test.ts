@@ -64,7 +64,11 @@ interface LanguageCase {
 // A rebinding in a branch arm keeps its type to the end of the arm. After the
 // statement that joins the arms it continues untyped (the arm may not have
 // run), unless every arm of an `if`/`else` or a `match` ending in a catch-all
-// case ends by assigning the name the same way (see `branch-arms.ts`).
+// case that reaches the join ends by assigning the name the same way (see
+// `branch-arms.ts`). An arm ending in `return`/`raise`/`break`/`continue`
+// reaches only where the jump lands. A loop body, which may run zero times,
+// and a `try` body, which a handler or `finally` may follow after only part
+// of it, confine a rebinding the same way.
 const PY_FILE = 'app.py';
 const PY_SOURCE = `class Address:
     def before(self): pass
@@ -277,6 +281,154 @@ def except_group(l: Address):
         l.save()
     else:
         l.after()
+
+
+def try_body_except(l: Address):
+    try:
+        l.before()
+        l = PUser()
+    except ValueError:
+        return l.save()
+
+
+def try_body_else(l: Address):
+    try:
+        l.before()
+        l = PUser()
+    except ValueError:
+        l.after()
+    else:
+        l.save()
+
+
+def try_body_join(l: Address):
+    try:
+        l = PUser()
+    except ValueError:
+        pass
+    l.save()
+
+
+def try_body_handler_returns(l: Address):
+    try:
+        l = PUser()
+    except ValueError:
+        return
+    l.save()
+
+
+def try_body_finally(l: Address):
+    try:
+        l.before()
+        l = PUser()
+    finally:
+        l.after()
+    l.save()
+
+
+def loop_zero_trip(l: Address, users: list[PUser]):
+    for l in users:
+        l.before()
+    if not users:
+        return l.save()
+
+
+def loop_body_rebind(l: Address, xs: list[int]):
+    for x in xs:
+        l = PUser()
+        l.before()
+    l.save()
+
+
+def while_body_rebind(l: Address, c: bool):
+    while c:
+        l = PUser()
+        l.before()
+    l.save()
+
+
+def loop_body_returns(l: Address, xs: list[int]):
+    for x in xs:
+        l = PUser()
+        return l.before()
+    l.save()
+
+
+def loop_arm_breaks(l: Address, xs: list[int], c: bool):
+    for x in xs:
+        if c:
+            l = PUser()
+            break
+        l.before()
+    l.save()
+
+
+def join_alias_differs(l: Address, u: Address, c: bool):
+    if c:
+        u = Address()
+        l = u
+    else:
+        u = PUser()
+        l = u
+    l.save()
+
+
+def join_alias_same(l: Address, u: PUser, c: bool):
+    if c:
+        l = u
+    else:
+        l = u
+    l.save()
+
+
+def arm_returns(l: Address, c: bool):
+    if c:
+        l = PUser()
+        return l.before()
+    return l.save()
+
+
+def arm_else_returns(l: Address, c: bool):
+    if c:
+        l = PUser()
+    else:
+        return
+    l.save()
+
+
+def except_arm_raises(l: Address):
+    try:
+        l.before()
+    except ValueError:
+        l = PUser()
+        raise
+    l.save()
+
+
+def loop_target_returns(l: Address, users: list[PUser]):
+    for l in users:
+        return l.before()
+    l.save()
+
+
+def try_body_finally_rebinds(l: Address):
+    try:
+        l = PUser()
+    finally:
+        l = Address()
+    l.save()
+
+
+def try_body_later_arm(l: Address, c: bool):
+    try:
+        l = PUser()
+        if c:
+            l = Address()
+    except ValueError:
+        return
+    else:
+        l.after()
+    l.save()
 `;
 const pyM = (name: string) => `Method:${PY_FILE}:${name}#0`;
 
@@ -712,6 +864,126 @@ const CASES: readonly LanguageCase[] = [
           `Class:${PY_FILE}:PUser`,
           pyM('PUser.save'),
         ],
+        status: 'resolves',
+      },
+      {
+        // The try body can raise before its rebinding: a handler reads neither type.
+        name: 'try-body-rebinding-untyped-in-handler',
+        callerId: `Function:${PY_FILE}:try_body_except`,
+        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // The `else` runs only after the whole try body.
+        name: 'try-body-rebinding-typed-in-else',
+        callerId: `Function:${PY_FILE}:try_body_else`,
+        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        // A handler that finishes normally joins after the try.
+        name: 'try-body-rebinding-untyped-after-handler-join',
+        callerId: `Function:${PY_FILE}:try_body_join`,
+        targets: [`Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'try-body-rebinding-typed-after-returning-handler',
+        callerId: `Function:${PY_FILE}:try_body_handler_returns`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        // `finally` also runs after a partial body; past it, only a completed body.
+        name: 'try-body-rebinding-untyped-in-finally',
+        callerId: `Function:${PY_FILE}:try_body_finally`,
+        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        // An empty iterable leaves the parameter: untyped after the loop.
+        name: 'loop-target-untyped-after-zero-trip-loop',
+        callerId: `Function:${PY_FILE}:loop_zero_trip`,
+        targets: [pyM('PUser.before')],
+        status: 'resolves',
+      },
+      {
+        name: 'for-body-rebinding-untyped-after-loop',
+        callerId: `Function:${PY_FILE}:loop_body_rebind`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.before')],
+        status: 'resolves',
+      },
+      {
+        name: 'while-body-rebinding-untyped-after-loop',
+        callerId: `Function:${PY_FILE}:while_body_rebind`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.before')],
+        status: 'resolves',
+      },
+      {
+        // Every iteration returns: past the loop, it ran zero times.
+        name: 'returning-loop-body-keeps-param-after-loop',
+        callerId: `Function:${PY_FILE}:loop_body_returns`,
+        targets: [pyM('Address.save'), `Class:${PY_FILE}:PUser`, pyM('PUser.before')],
+        status: 'resolves',
+      },
+      {
+        // The `break` skips the rest of the body and lands after the loop.
+        name: 'breaking-arm-keeps-param-in-loop-body',
+        callerId: `Function:${PY_FILE}:loop_arm_breaks`,
+        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // Same text `u`, different values: `u` is rebound in the arms.
+        name: 'branch-join-same-alias-text-rebound-untyped',
+        callerId: `Function:${PY_FILE}:join_alias_differs`,
+        targets: [`Class:${PY_FILE}:Address`, `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'branch-join-same-alias-not-rebound',
+        callerId: `Function:${PY_FILE}:join_alias_same`,
+        targets: [pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        // A returning arm never reaches the join: only the parameter does.
+        name: 'returning-arm-keeps-param-after-join',
+        callerId: `Function:${PY_FILE}:arm_returns`,
+        targets: [pyM('Address.save'), `Class:${PY_FILE}:PUser`, pyM('PUser.before')],
+        status: 'resolves',
+      },
+      {
+        // Only the arms that reach the join must rebind it.
+        name: 'returning-else-join-keeps-other-arm-type',
+        callerId: `Function:${PY_FILE}:arm_else_returns`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'raising-handler-keeps-param-after-try',
+        callerId: `Function:${PY_FILE}:except_arm_raises`,
+        targets: [pyM('Address.before'), pyM('Address.save'), `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'returning-loop-target-keeps-param-after-loop',
+        callerId: `Function:${PY_FILE}:loop_target_returns`,
+        targets: [pyM('Address.save'), pyM('PUser.before')],
+        status: 'resolves',
+      },
+      {
+        // The `finally` rebinding, not the try body's, reaches past the `try`.
+        name: 'finally-rebinding-decides-after-try',
+        callerId: `Function:${PY_FILE}:try_body_finally_rebinds`,
+        targets: [`Class:${PY_FILE}:Address`, pyM('Address.save'), `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // A completed body may end with either rebinding: neither types the `else` or later.
+        name: 'try-body-later-arm-rebinding-untyped-after-body',
+        callerId: `Function:${PY_FILE}:try_body_later_arm`,
+        targets: [`Class:${PY_FILE}:Address`, `Class:${PY_FILE}:PUser`],
         status: 'resolves',
       },
     ],

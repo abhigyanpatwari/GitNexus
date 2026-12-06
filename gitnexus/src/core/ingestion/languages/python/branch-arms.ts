@@ -7,9 +7,14 @@
  * never run after it, and the code after the statement that joins the arms,
  * which runs whether or not the arm did. So the rebinding's type fact
  * (`captures.ts`) is confined to its arm and continues untyped after the
- * join, unless every arm of a branch that always runs one ends by rebinding
- * the name the same way; its name claim (`lexical-bindings.ts`) is hidden
- * from the later arms.
+ * join, unless every arm of a branch that always runs one, and reaches the
+ * join, ends by rebinding the name the same way; its name claim
+ * (`lexical-bindings.ts`) is hidden from the later arms. A loop body may run
+ * zero times, so a rebinding in it, or of the loop's target, continues
+ * untyped after the body. A `try` body may stop before its rebinding, so its
+ * handlers and `finally` read the name untyped. An arm that ends by jumping
+ * (`return`, `raise`, `break`, `continue`) never reaches its join; the
+ * rebinding continues only where the jump lands.
  */
 import type Parser from 'tree-sitter';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -22,10 +27,48 @@ export interface BranchArm {
   readonly join: SyntaxNode;
   /** Later arms follow `arm` that never run after it: from the end of `arm` to the end of `join`. */
   readonly followed: boolean;
-  /** When the branch always runs one of its arms and each ends by assigning
-   *  the name (see `settlingAssignments`): those assignments, one per arm. */
+  /** When the branch always runs one of its arms and each one that reaches
+   *  the join ends by assigning the name (see `settlingAssignments`): those
+   *  assignments, one per such arm. */
   readonly settledBy?: readonly SyntaxNode[];
+  /** With `settledBy`: does the branch bind `name`? Then the same text in
+   *  two arms need not name the same type. */
+  readonly rebinds?: (name: string) => boolean;
+  /** The rebinding never reaches the end of `join`: this arm, or one inside
+   *  it, ends with a jump that lands past it. */
+  readonly escapes?: true;
+  /** Such a jump lands here (a loop for `break`/`continue`, a `try` or its
+   *  `finally`): the name continues untyped after the arm. */
+  readonly landed?: true;
+  /** The arm is a `try` body, which a handler or `finally` can follow after
+   *  only part of it ran; `join` is the `try` statement. */
+  readonly tryBody?: TryBody;
 }
+
+/** The clauses after a `try` body that holds a rebinding. */
+export interface TryBody {
+  /** The last `except` handler. */
+  readonly handlers?: SyntaxNode;
+  readonly orElse?: SyntaxNode;
+  readonly final?: SyntaxNode;
+  /** Past the `try`: `typed` when only a completed body reaches it,
+   *  `untyped` when a handler that finishes normally can, `undefined` when
+   *  the `else` or `finally` binds the name and decides. */
+  readonly after?: 'typed' | 'untyped';
+  /** The rebinding is the body's last binding of the name, so a completed
+   *  body leaves its value; otherwise the later binding decides. */
+  readonly lastWrite: boolean;
+}
+
+/** How a statement leaves the block that ends with it. */
+type Jump = 'return' | 'raise' | 'break' | 'continue';
+
+const JUMPS: ReadonlyMap<string, Jump> = new Map([
+  ['return_statement', 'return'],
+  ['raise_statement', 'raise'],
+  ['break_statement', 'break'],
+  ['continue_statement', 'continue'],
+]);
 
 /**
  * A branching statement: its arms, in source order, and the node whose end
@@ -33,10 +76,26 @@ export interface BranchArm {
  * hold one arm stands for it.
  */
 interface Branch {
+  /** `loop`: one arm, a loop body that may run zero times or repeat.
+   *  `try`: one arm, a `try` body; `join` is the statement. */
+  readonly kind: 'arms' | 'loop' | 'try';
   readonly arms: readonly SyntaxNode[];
   readonly join: SyntaxNode;
   /** Every path through the branch runs one of its arms. */
   readonly exhaustive: boolean;
+  /** The `finally` of the `try` the branch belongs to: it runs after a jump out of an arm too. */
+  readonly final?: SyntaxNode;
+  /** For `try`: the statement's `except` handlers and `else`. */
+  readonly handlers?: readonly SyntaxNode[];
+  readonly orElse?: SyntaxNode;
+  // Per-branch results, computed once (#4483 review: they were recomputed per rebinding).
+  jumps?: readonly (Jump | undefined)[];
+  settled?: Map<string, SyntaxNode[] | null>;
+  rebound?: Map<string, boolean>;
+  tryBodies?: Map<
+    string,
+    { readonly body: Omit<TryBody, 'lastWrite'>; readonly last?: SyntaxNode }
+  >;
 }
 
 /** The arm at `index` of `branch`. */
@@ -55,7 +114,19 @@ interface Region {
   readonly fn?: true;
   parameterNames?: readonly string[];
   /** Per name, the value bindings the function owns, in source order. */
-  valueBindings?: Map<string, readonly SyntaxNode[]>;
+  valueBindings?: Map<string, ValueBindings>;
+}
+
+/** A function's value bindings of one name, in source order, with their start offsets. */
+interface ValueBindings {
+  readonly nodes: readonly SyntaxNode[];
+  readonly starts: readonly number[];
+}
+
+/** Per parse tree: the module region, and each `for` loop's own body arm (its target's first). */
+interface TreeRegions {
+  readonly root: Region;
+  readonly loops: ReadonlyMap<number, HeldArm>;
 }
 
 /** Nodes that can hold statements; arms are found only through these. */
@@ -79,8 +150,7 @@ const STATEMENT_CONTAINERS = new Set([
   'case_clause',
 ]);
 
-/** Per parse tree: the module region. */
-const regionMemo = new WeakMap<Parser.Tree, Region>();
+const regionMemo = new WeakMap<Parser.Tree, TreeRegions>();
 
 /**
  * tree-sitter nodes have no parent pointer: each `.parent` walks down from the
@@ -88,10 +158,11 @@ const regionMemo = new WeakMap<Parser.Tree, Region>();
  * over its statements records each function, class and arm from above; each
  * lookup then descends that small region tree.
  */
-function regionsFor(tree: Parser.Tree): Region {
-  let root = regionMemo.get(tree);
-  if (root !== undefined) return root;
-  root = { node: tree.rootNode, children: [] };
+function regionsFor(tree: Parser.Tree): TreeRegions {
+  const memo = regionMemo.get(tree);
+  if (memo !== undefined) return memo;
+  const root: Region = { node: tree.rootNode, children: [] };
+  const loops = new Map<number, HeldArm>();
   const pendingArms = new Map<number, HeldArm[]>();
   // An explicit stack: statement nesting is input-controlled.
   const tasks: Array<{ node: SyntaxNode; region: Region }> = [
@@ -119,6 +190,7 @@ function regionsFor(tree: Parser.Tree): Region {
       const held = pendingArms.get(holder.id);
       if (held === undefined) pendingArms.set(holder.id, [arm]);
       else held.push(arm);
+      if (node.type === 'for_statement' && arm.branch.kind === 'loop') loops.set(node.id, arm);
     }
     const children = node.namedChildren;
     for (let i = children.length - 1; i >= 0; i--) {
@@ -126,8 +198,9 @@ function regionsFor(tree: Parser.Tree): Region {
       if (STATEMENT_CONTAINERS.has(child.type)) tasks.push({ node: child, region });
     }
   }
-  regionMemo.set(tree, root);
-  return root;
+  const regions: TreeRegions = { root, loops };
+  regionMemo.set(tree, regions);
+  return regions;
 }
 
 /** The region among sorted, disjoint `regions` that holds `node`. */
@@ -151,10 +224,11 @@ function regionHolding(regions: readonly Region[], node: SyntaxNode): Region | u
  * parameter named `name`. A class body binds no parameter of its function.
  */
 export function parameterBranchArms(declaration: SyntaxNode, name: string): BranchArm[] {
+  const { root, loops } = regionsFor(declaration.tree);
   let fn: Region | undefined;
   let arms: HeldArm[] = [];
   for (
-    let region = regionHolding(regionsFor(declaration.tree).children, declaration);
+    let region = regionHolding(root.children, declaration);
     // A nested `def` or `class` is declared in the regions around it.
     region !== undefined && region.node.id !== declaration.id;
     region = regionHolding(region.children, declaration)
@@ -167,68 +241,233 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
     fn = region.fn === true ? region : undefined;
     arms = [];
   }
+  // A `for` loop (the declaration of its target) binds the target in its own
+  // body first: the body may run zero times.
+  const ownLoop = loops.get(declaration.id);
+  if (ownLoop !== undefined) arms.unshift(ownLoop);
   if (fn === undefined || arms.length === 0) return [];
   const owner = fn;
   owner.parameterNames ??= computePythonArityMetadata(owner.node).parameterNames;
   if (!owner.parameterNames.includes(name)) return [];
+  // A jump out of an inner arm takes the rebinding past every join up to the
+  // branch it lands in.
+  let escaping: Jump | undefined;
   return arms.map(({ branch, index }): BranchArm => {
-    const settledBy = branch.exhaustive ? settlingAssignments(owner, branch, name) : undefined;
+    const jump = escaping ?? jumpsOf(branch)[index];
+    const lands = jump !== undefined && landsIn(branch, jump);
+    escaping = lands ? undefined : jump;
+    const settledBy =
+      jump === undefined && branch.exhaustive
+        ? settlingAssignments(owner, branch, name)
+        : undefined;
     return {
       arm: branch.arms[index]!,
       join: branch.join,
       followed: index < branch.arms.length - 1,
-      ...(settledBy === undefined ? {} : { settledBy }),
+      ...(settledBy === undefined
+        ? {}
+        : { settledBy, rebinds: (bound: string) => bindsWithin(owner, branch, bound) }),
+      ...(jump === undefined ? {} : lands ? { landed: true } : { escapes: true }),
+      ...(branch.kind === 'try' ? { tryBody: tryBodyOf(owner, branch, name, declaration) } : {}),
     };
   });
 }
 
 /**
- * The assignments that end each arm of `branch` with `name` rebound, one per
- * arm, or `undefined` unless every arm has one: the arm's last binding of
- * `name` is a plain assignment among the arm's own statements, so every path
- * from the arm into the join runs it, and nothing rebinds the name after it.
+ * Does a jump out of an arm of `branch` land inside the branch's statement?
+ * A loop catches `break` and `continue`; a `try` body's handlers and
+ * `finally` can follow any part of it; a `finally` runs after any jump out
+ * of the handlers.
  */
-function settlingAssignments(fn: Region, branch: Branch, name: string): SyntaxNode[] | undefined {
+function landsIn(branch: Branch, jump: Jump): boolean {
+  if (branch.kind === 'loop') return jump === 'break' || jump === 'continue';
+  return branch.kind === 'try' || branch.final !== undefined;
+}
+
+/** How each arm of `branch` ends, if by a jump. */
+function jumpsOf(branch: Branch): readonly (Jump | undefined)[] {
+  // An `except*` handler's `raise` does not skip the later handlers.
+  branch.jumps ??= branch.arms.map((arm) =>
+    isExceptGroupHandler(arm) ? undefined : jumpEnding(armBlock(arm)),
+  );
+  return branch.jumps;
+}
+
+/** The jump a block ends with. */
+function jumpEnding(block: SyntaxNode | null): Jump | undefined {
+  const statements = block?.namedChildren ?? [];
+  for (let i = statements.length - 1; i >= 0; i--) {
+    const statement = statements[i]!;
+    if (statement.type !== 'comment') return JUMPS.get(statement.type);
+  }
+  return undefined;
+}
+
+/** The block of statements an arm runs. */
+function armBlock(arm: SyntaxNode): SyntaxNode | null {
+  switch (arm.type) {
+    case 'block':
+      return arm;
+    case 'case_clause':
+      return arm.childForFieldName('consequence');
+    case 'else_clause':
+      return arm.childForFieldName('body');
+    case 'except_clause':
+    case 'except_group_clause': {
+      const children = arm.namedChildren;
+      for (let i = children.length - 1; i >= 0; i--)
+        if (children[i]!.type === 'block') return children[i]!;
+      return null;
+    }
+    default:
+      return null;
+  }
+}
+
+/** `fn`'s value bindings of `name`, computed once per function and name. */
+function valueBindingsOf(fn: Region, name: string): ValueBindings {
   fn.valueBindings ??= new Map();
   let bindings = fn.valueBindings.get(name);
   if (bindings === undefined) {
-    bindings = pythonValueBindingsInScope(fn.node, name);
+    const nodes = pythonValueBindingsInScope(fn.node, name);
+    bindings = { nodes, starts: nodes.map((node) => node.startIndex) };
     fn.valueBindings.set(name, bindings);
   }
-  const settling: SyntaxNode[] = [];
-  for (const arm of branch.arms) {
-    const block = arm.type === 'case_clause' ? arm.childForFieldName('consequence') : arm;
-    let last: SyntaxNode | undefined;
-    for (const binding of bindings)
-      if (arm.startIndex <= binding.startIndex && binding.endIndex <= arm.endIndex) last = binding;
-    const assignment = last?.parent;
-    if (
-      block === null ||
-      last === undefined ||
-      assignment == null ||
-      assignment.type !== 'assignment' ||
-      assignment.childForFieldName('left')?.id !== last.id ||
-      assignment.parent?.type !== 'expression_statement' ||
-      assignment.parent.parent?.id !== block.id
-    )
-      return undefined;
+  return bindings;
+}
+
+/** The last of `bindings` that starts inside `node`. */
+function lastBindingWithin(bindings: ValueBindings, node: SyntaxNode): SyntaxNode | undefined {
+  const { starts } = bindings;
+  let low = 0;
+  let high = starts.length - 1;
+  let found = -1;
+  const end = node.endIndex;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (starts[mid]! < end) {
+      found = mid;
+      low = mid + 1;
+    } else high = mid - 1;
+  }
+  return found >= 0 && starts[found]! >= node.startIndex ? bindings.nodes[found] : undefined;
+}
+
+/** Does `fn` bind `name` anywhere in `branch`'s statement? */
+function bindsWithin(fn: Region, branch: Branch, name: string): boolean {
+  branch.rebound ??= new Map();
+  let bound = branch.rebound.get(name);
+  if (bound === undefined) {
+    bound = lastBindingWithin(valueBindingsOf(fn, name), branch.join) !== undefined;
+    branch.rebound.set(name, bound);
+  }
+  return bound;
+}
+
+/**
+ * The assignments that end each arm of `branch` that reaches the join with
+ * `name` rebound, one per such arm, or `undefined` unless every such arm has
+ * one: the arm's last binding of `name` is a plain assignment among the arm's
+ * own statements, so every path from the arm into the join runs it, and
+ * nothing rebinds the name after it. An arm that ends with a jump never
+ * reaches the join. Computed once per branch and name.
+ */
+function settlingAssignments(fn: Region, branch: Branch, name: string): SyntaxNode[] | undefined {
+  branch.settled ??= new Map();
+  const memo = branch.settled.get(name);
+  if (memo !== undefined) return memo ?? undefined;
+  const bindings = valueBindingsOf(fn, name);
+  const jumps = jumpsOf(branch);
+  let settling: SyntaxNode[] | null = [];
+  for (let i = 0; i < branch.arms.length; i++) {
+    if (jumps[i] !== undefined) continue;
+    const arm = branch.arms[i]!;
+    const block = armBlock(arm);
+    const last = lastBindingWithin(bindings, arm);
+    const assignment =
+      block === null || last === undefined ? undefined : assignmentStatement(block, last);
+    if (assignment === undefined) {
+      settling = null;
+      break;
+    }
     settling.push(assignment);
   }
-  return settling;
+  if (settling?.length === 0) settling = null;
+  branch.settled.set(name, settling);
+  return settling ?? undefined;
+}
+
+/** The plain assignment, a statement of `block`, whose target is `target`. */
+function assignmentStatement(block: SyntaxNode, target: SyntaxNode): SyntaxNode | undefined {
+  for (const statement of block.namedChildren) {
+    if (statement.type !== 'expression_statement') continue;
+    const assignment = statement.firstNamedChild;
+    if (assignment?.type === 'assignment' && assignment.childForFieldName('left')?.id === target.id)
+      return assignment;
+  }
+  return undefined;
+}
+
+/**
+ * What follows a `try` body that rebinds `name` at `declaration`; computed
+ * once per statement and name.
+ */
+function tryBodyOf(fn: Region, branch: Branch, name: string, declaration: SyntaxNode): TryBody {
+  branch.tryBodies ??= new Map();
+  let memo = branch.tryBodies.get(name);
+  if (memo === undefined) {
+    const handlers = branch.handlers ?? [];
+    const { orElse, final } = branch;
+    const bindings = valueBindingsOf(fn, name);
+    const decidedLater = [orElse, final].some(
+      (clause) => clause !== undefined && lastBindingWithin(bindings, clause) !== undefined,
+    );
+    // A handler that ends with a jump never reaches past the `try`.
+    const fallsThrough = handlers.some((handler) => jumpEnding(armBlock(handler)) === undefined);
+    const last = lastBindingWithin(bindings, branch.arms[0]!);
+    memo = {
+      body: {
+        ...(handlers.length === 0 ? {} : { handlers: handlers[handlers.length - 1] }),
+        ...(orElse === undefined ? {} : { orElse }),
+        ...(final === undefined ? {} : { final }),
+        ...(decidedLater
+          ? {}
+          : { after: fallsThrough ? ('untyped' as const) : ('typed' as const) }),
+      },
+      ...(last === undefined ? {} : { last }),
+    };
+    branch.tryBodies.set(name, memo);
+  }
+  const { last } = memo;
+  const lastWrite =
+    last !== undefined &&
+    declaration.startIndex <= last.startIndex &&
+    last.endIndex <= declaration.endIndex;
+  return { ...memo.body, lastWrite };
 }
 
 /**
  * The arms of the branches of a statement, each with the node that holds it.
  * An `if` with an `else`, or a `match` whose last case matches anything,
- * always runs one of its arms. A `try` body is not an arm (a handler can run
- * after part of it), and the join of `except` arms is the last of them, so a
- * `finally` block follows every arm.
+ * always runs one of its arms. A loop body is an arm of its own, which may
+ * run zero times. A `try` body is not one of the `except` arms (a handler can
+ * run after part of it) but an arm of its own, and the join of `except` arms
+ * is the last of them, so a `finally` block follows every arm.
  */
 function branchArmsOf(node: SyntaxNode): Array<readonly [SyntaxNode, HeldArm]> {
-  const branch = (arms: readonly SyntaxNode[], join: SyntaxNode, exhaustive = false) => {
-    const held: Branch = { arms, join, exhaustive };
+  const branch = (
+    arms: readonly SyntaxNode[],
+    join: SyntaxNode,
+    exhaustive = false,
+    extra: Partial<Pick<Branch, 'kind' | 'final' | 'handlers' | 'orElse'>> = {},
+  ) => {
+    const held: Branch = { kind: 'arms', arms, join, exhaustive, ...extra };
     return arms.map((arm, index) => [arm, { branch: held, index }] as const);
   };
+  if (node.type === 'for_statement' || node.type === 'while_statement') {
+    const body = node.childForFieldName('body');
+    return body === null ? [] : branch([body], body, false, { kind: 'loop' });
+  }
   if (node.type === 'if_statement') {
     const arms: SyntaxNode[] = [];
     const consequence = node.childForFieldName('consequence');
@@ -257,16 +496,35 @@ function branchArmsOf(node: SyntaxNode): Array<readonly [SyntaxNode, HeldArm]> {
       (clause) => clause.type === 'except_clause' || clause.type === 'except_group_clause',
     );
     const orElse = node.namedChildren.find((clause) => clause.type === 'else_clause');
+    const final = node.namedChildren.find((clause) => clause.type === 'finally_clause');
+    const body = node.childForFieldName('body');
+    const held: Array<readonly [SyntaxNode, HeldArm]> =
+      body === null
+        ? []
+        : branch([body], node, false, {
+            kind: 'try',
+            handlers,
+            ...(orElse === undefined ? {} : { orElse }),
+            ...(final === undefined ? {} : { final }),
+          });
+    const finalOf = final === undefined ? {} : { final };
     const arms = orElse === undefined ? handlers : [...handlers, orElse];
     const last = handlers[handlers.length - 1];
-    if (last === undefined) return [];
-    if (!handlers.some(isExceptGroupHandler)) return branch(arms, arms[arms.length - 1]!);
+    if (last === undefined) return held;
+    if (!handlers.some(isExceptGroupHandler))
+      return [...held, ...branch(arms, arms[arms.length - 1]!, false, finalOf)];
     // Every `except*` handler that matches part of an exception group runs,
     // in order: each is a branch of its own, joined at its end. The `else`
     // still never runs after any of them, so together they are one arm.
-    const held = handlers.flatMap((handler) => branch([handler], handler));
+    held.push(...handlers.flatMap((handler) => branch([handler], handler, false, finalOf)));
     if (orElse === undefined) return held;
-    const group: Branch = { arms: [last, orElse], join: orElse, exhaustive: false };
+    const group: Branch = {
+      kind: 'arms',
+      arms: [last, orElse],
+      join: orElse,
+      exhaustive: false,
+      ...finalOf,
+    };
     for (const handler of handlers) held.push([handler, { branch: group, index: 0 }]);
     held.push([orElse, { branch: group, index: 1 }]);
     return held;

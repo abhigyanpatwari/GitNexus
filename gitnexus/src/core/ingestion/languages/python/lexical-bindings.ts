@@ -52,6 +52,8 @@ interface Event {
   identity?: string;
   packageRoot?: string;
   importedName?: string;
+  /** The `for` loop whose target this is: its branches are the loop's. */
+  loop?: SyntaxNode;
 }
 
 /** Attach plain-data facts only: no syntax nodes survive worker transport. */
@@ -275,7 +277,11 @@ export function applyPythonLexicalBindings(
       if (annotationOnly(node))
         for (let i = first; i < events.length; i++) events[i]!.annotationOnly = true;
     }
-    if (node.type === 'for_statement') bind(env, node.childForFieldName('left'));
+    if (node.type === 'for_statement') {
+      const first = events.length;
+      bind(env, node.childForFieldName('left'));
+      for (let i = first; i < events.length; i++) events[i]!.loop = node;
+    }
     if (node.type === 'delete_statement') {
       const first = events.length;
       for (const child of node.namedChildren) bind(env, child, 'blocked');
@@ -358,20 +364,35 @@ export function applyPythonLexicalBindings(
     const availableFrom = { startLine: eventRange.endLine, startCol: eventRange.endCol };
     // A parameter's rebinding in one branch arm is not visible in the later
     // arms, which never run after it; it is visible again after the branch
-    // joins (#4483). A lambda's own binding never rebinds a parameter of the
+    // joins (#4483), unless the arm jumps past the join: then only where the
+    // jump lands. A lambda's own binding never rebinds a parameter of the
     // function around it.
-    const arms =
+    const splits =
       event.hoisted ||
       event.annotationOnly ||
       event.kind !== 'binding' ||
       owner !== event.env ||
       owner.node.type !== 'function_definition'
         ? []
-        : parameterBranchArms(event.node, event.name).filter(({ followed }) => followed);
+        : parameterBranchArms(event.loop ?? event.node, event.name);
     const end = (node: SyntaxNode) => {
       const nodeRange = mapRange(range(node));
       return { startLine: nodeRange.endLine, startCol: nodeRange.endCol };
     };
+    // The same spans the rebinding's type fact owns (`confineBranchRebindings`).
+    const availableSpans = [availableFrom];
+    let visible = true;
+    for (const split of splits) {
+      if (visible && (split.escapes || split.followed)) {
+        availableSpans.push(end(split.arm));
+        visible = false;
+      }
+      if (!visible && !split.escapes) {
+        // A `try` body's rebinding is seen again right after the body.
+        availableSpans.push(end(split.tryBody === undefined ? split.join : split.arm));
+        visible = true;
+      }
+    }
     const claim: NameClaim = {
       name: event.name,
       // Imports under guards (including TYPE_CHECKING) still provide static
@@ -380,13 +401,8 @@ export function applyPythonLexicalBindings(
       range: eventRange,
       ...(event.hoisted || event.annotationOnly
         ? { hoisted: true }
-        : arms.length > 0
-          ? {
-              availableSpans: [
-                availableFrom,
-                ...arms.flatMap(({ arm, join }) => [end(arm), end(join)]),
-              ],
-            }
+        : availableSpans.length > 1
+          ? { availableSpans }
           : { availableFrom }),
       inactive: owner.kind === 'Class' ? 'module' : 'blocked',
       ...((event.deletion || event.annotationOnly) && owner.kind === 'Class'
