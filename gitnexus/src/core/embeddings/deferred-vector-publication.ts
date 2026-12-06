@@ -137,7 +137,6 @@ export async function syncDeferredVectors(
         !vector ||
         vector.graphGeneration !== generation ||
         vector.vectorIdentity !== identity ||
-        current.deferredVectorIdentity !== identity ||
         !isDeepStrictEqual(current.embeddingJob, meta.embeddingJob)
       )
         throw new Error(
@@ -147,6 +146,10 @@ export async function syncDeferredVectors(
         if (current.vectorGeneration?.identity === vector.identity) return current;
         throw new Error('Deferred vector publication has been replaced');
       }
+      if (current.deferredVectorIdentity !== identity)
+        throw new Error(
+          'Deferred vector publication no longer matches the graph or model identity',
+        );
       // The private phase has closed and verified the sealed native database.
       // Retain it durably before changing the online metadata pointer.
       await retainSharedVectorArtifact(snapshot, slot, vector);
@@ -159,6 +162,7 @@ export async function syncDeferredVectors(
             ? current.legacyVectorSource
             : undefined,
         embeddingDeferred: undefined,
+        deferredVectorIdentity: undefined,
         embeddingJob: undefined,
         embeddingCheckpoint: undefined,
         capabilities: {

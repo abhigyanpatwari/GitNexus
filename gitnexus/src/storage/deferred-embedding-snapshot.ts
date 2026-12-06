@@ -16,7 +16,8 @@ import {
   requireExclusiveIndexLock,
 } from './index-lock.js';
 import { logger } from '../core/logger.js';
-import { activeDeferredReaders } from './deferred-vector-readers.js';
+import { acquireFileLock } from './file-lock.js';
+import { branchRetirementLock, activeDeferredReaders } from './deferred-vector-readers.js';
 import type { RepoMeta } from './repo-meta.js';
 
 const PREFIX = 'embedding-snapshot.';
@@ -214,12 +215,17 @@ export async function removeIdleBranchDirectory(directory: string): Promise<void
   const lock = await acquireIndexLock(directory, { sweep: false, timeoutMs: 1 });
   try {
     requireExclusiveIndexLock(lock, 'Cannot verify ownership before branch cleanup');
-    if (
-      (await hasActiveDeferredWorker(directory)) ||
-      (await activeDeferredReaders(directory)).length
-    )
-      throw new Error('Deferred embedding snapshot is in use; retry branch cleanup later');
-    await fs.rm(directory, { recursive: true, force: true });
+    const finishRetirement = await acquireFileLock(branchRetirementLock(directory));
+    try {
+      if (
+        (await hasActiveDeferredWorker(directory)) ||
+        (await activeDeferredReaders(directory)).length
+      )
+        throw new Error('Deferred embedding snapshot is in use; retry branch cleanup later');
+      await fs.rm(directory, { recursive: true, force: true });
+    } finally {
+      await finishRetirement();
+    }
   } finally {
     lock.release();
   }

@@ -134,7 +134,7 @@ export interface RepoMeta {
   /** Published atomically with a graph awaiting separately scheduled vectors. */
   embeddingDeferred?: true;
   embeddingSkipped?: { reason: 'node-limit'; nodeCount: number; nodeLimit: number };
-  /** Expected vector space for the deferred generation, retained for idempotent retries. */
+  /** Expected vector space while a deferred generation awaits publication. */
   deferredVectorIdentity?: string;
   /** Private worker only: compatible completed groups from an interrupted online store. */
   snapshotReuse?: { artifactIdentity: string } & ({ spaceKey: string } | { jobIdentity: string });

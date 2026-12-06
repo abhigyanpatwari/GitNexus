@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { embeddingJobDirectory } from './embedding-job.js';
 import { acquireFileLock, FileLockBusyError } from './file-lock.js';
 import { loadMeta, isMissingFilesystemError } from './repo-meta.js';
@@ -9,9 +9,53 @@ import type { RepoMeta } from './repo-meta.js';
 const READERS = 'embedding-readers';
 const PIN = /^(shared|lbug\.generation\.[a-f0-9]{32})-([a-f0-9]{64})-[a-f0-9-]{36}$/;
 
-/** Announce before re-reading the current pointer. GC only retires old
- * generations after changing that pointer, so a late admission observes the
- * new graph, while a successfully admitted reader is visible to its sweep. */
+// The retirement lock lives outside the slot so readers can observe it until
+// recursive removal completes. Only cleanup takes it on the normal path.
+export function branchRetirementLock(slot: string): string {
+  const id = createHash('sha256').update(path.basename(slot)).digest('hex');
+  return path.join(path.dirname(slot), '.retire-' + id);
+}
+
+async function branchIsRetiring(slot: string): Promise<boolean> {
+  if (path.basename(path.dirname(slot)) !== 'branches') return false;
+  const lock = branchRetirementLock(slot);
+  try {
+    await fs.lstat(lock);
+  } catch (error) {
+    if (isMissingFilesystemError(error)) return false;
+    throw error;
+  }
+  // An interrupted cleanup can leave an owner file. Reuse normal stale-owner recovery.
+  try {
+    const release = await acquireFileLock(lock, { createParent: false });
+    await release();
+    return false;
+  } catch (error) {
+    if (error instanceof FileLockBusyError || isReadOnly(error)) return true;
+    if (isMissingFilesystemError(error)) return false;
+    throw error;
+  }
+}
+
+function isReadOnly(error: unknown): boolean {
+  return ['EROFS', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '');
+}
+
+export async function vectorReadIsCurrent(slot: string, meta: RepoMeta): Promise<boolean> {
+  const live = await loadMeta(slot);
+  return Boolean(
+    live?.vectorGeneration &&
+    meta.vectorGeneration &&
+    live.graphGeneration?.id === meta.graphGeneration?.id &&
+    live.vectorGeneration.identity === meta.vectorGeneration.identity &&
+    (live.vectorGeneration.artifactIdentity ?? live.vectorGeneration.identity) ===
+      (meta.vectorGeneration.artifactIdentity ?? meta.vectorGeneration.identity) &&
+    !live.embeddingDeferred &&
+    !live.incrementalInProgress &&
+    !(await branchIsRetiring(slot)),
+  );
+}
+
 export async function pinDeferredVector(
   slot: string,
   meta: RepoMeta,
@@ -23,40 +67,35 @@ export async function pinDeferredVector(
     : 'shared';
   const name = `${graph}-${artifact}-${randomUUID()}`;
   if (!PIN.test(name)) throw new Error('Invalid deferred vector read reference');
+  if (await branchIsRetiring(slot)) return undefined;
   const dir = path.join(slot, READERS);
-  let release;
+  let release: (() => Promise<void>) | undefined;
   try {
-    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    await embeddingJobDirectory(dir);
-    release = await acquireFileLock(path.join(dir, name));
-  } catch (error) {
-    // Read-only consumers still pin the open native database. A race retiring
-    // its pathname before open is handled by rechecking the graph on ENOENT.
-    if (!['EROFS', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? ''))
-      throw error;
-    // The native pool pin holds this inode even if another process later unlinks it.
-    // Admit the read only after the database is open, including on read-only mounts.
-    await open();
-    return async () => {};
-  }
-  const live = await loadMeta(slot);
-  if (
-    live?.graphGeneration?.id === meta.graphGeneration?.id &&
-    live?.vectorGeneration?.identity === meta.vectorGeneration?.identity &&
-    live?.vectorGeneration?.artifactIdentity === meta.vectorGeneration?.artifactIdentity &&
-    !live?.embeddingDeferred &&
-    !live?.incrementalInProgress
-  ) {
     try {
-      await open();
-      return release;
+      // A query must never recreate a branch that cleanup just removed.
+      await fs.mkdir(dir, { mode: 0o700 }).catch((error) => {
+        if (error.code !== 'EEXIST') throw error;
+      });
+      await embeddingJobDirectory(dir);
+      release = await acquireFileLock(path.join(dir, name), { createParent: false });
     } catch (error) {
-      await release();
-      throw error;
+      if (!isReadOnly(error)) throw error;
     }
+    if (!(await vectorReadIsCurrent(slot, meta))) return undefined;
+    await open();
+    // Without a writable pin, validate the opened native handle against the
+    // live pointer again. The caller holds the pool pin throughout the query.
+    if (!release && !(await vectorReadIsCurrent(slot, meta))) return undefined;
+    const held = release;
+    release = undefined;
+    return held ?? (async () => {});
+  } catch (error) {
+    if (isMissingFilesystemError(error) && !(await vectorReadIsCurrent(slot, meta)))
+      return undefined;
+    throw error;
+  } finally {
+    await release?.();
   }
-  await release();
-  return undefined;
 }
 
 export async function activeDeferredReaders(

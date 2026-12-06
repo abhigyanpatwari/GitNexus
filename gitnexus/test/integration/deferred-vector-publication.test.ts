@@ -129,15 +129,17 @@ async function fixture(
   }
 }
 
-function command(repo: string, home: string, url: string, providerEnv: NodeJS.ProcessEnv) {
+function command(
+  repo: string,
+  home: string,
+  url: string,
+  providerEnv: NodeJS.ProcessEnv,
+  entry = '../../dist/cli/index.js',
+) {
   return (...args: string[]) =>
     promisify(execFile)(
       process.execPath,
-      [
-        '--max-old-space-size=512',
-        fileURLToPath(new URL('../../dist/cli/index.js', import.meta.url)),
-        ...args,
-      ],
+      ['--max-old-space-size=512', fileURLToPath(new URL(entry, import.meta.url)), ...args],
       {
         cwd: repo,
         timeout: 45000,
@@ -212,6 +214,35 @@ it.each(['pending', 'ready'])(
   },
   100000,
 );
+
+it('allows a model switch after a deferred generation is ready', async () => {
+  await fixture(async ({ repo, slot, url, cli, analyze, release }) => {
+    release();
+    await analyze();
+    const graph = (await publishedGraph(slot)).graphGeneration.id;
+    const newModel = command(repo, path.join(path.dirname(repo), 'home'), url, {
+      GITNEXUS_EMBEDDING_MODEL: 'replacement',
+    });
+    await expect(newModel('embeddings', 'sync', repo)).rejects.toThrow(/model identity mismatch/i);
+    await cli('embeddings', 'sync', repo);
+    const before = await publishedGraph(slot);
+    expect(before.deferredVectorIdentity).toBeUndefined();
+    // Previous releases retained the completed model stamp. This must upgrade in place.
+    await saveMeta(slot, {
+      ...before,
+      deferredVectorIdentity: before.vectorGeneration?.vectorIdentity,
+    });
+    await newModel('embeddings', 'sync', repo);
+    const after = await publishedGraph(slot);
+    expect(after.graphGeneration.id).toBe(graph);
+    expect(after.deferredVectorIdentity).toBeUndefined();
+    expect(before.vectorGeneration?.vectorIdentity).toBeTruthy();
+    expect(after.vectorGeneration?.vectorIdentity).toBeTruthy();
+    expect(after.vectorGeneration?.vectorIdentity).not.toBe(
+      before.vectorGeneration?.vectorIdentity,
+    );
+  });
+}, 100000);
 
 it('retries a killed sealed worker and serves its vectors to a reader across GC', async () => {
   await fixture(async ({ repo, slot, url, cli, analyze, release, inputs }) => {
@@ -525,11 +556,19 @@ it('pins the branch slot while its worktree is on another branch', async () => {
   });
 }, 100000);
 
-it.each([200, 503])(
-  'stops a superseded graph before submitting another provider batch after HTTP %i',
-  async (status) => {
+it.each([
+  { status: 200, helper: false },
+  { status: 503, helper: false },
+  { status: 200, helper: true },
+])(
+  'stops a superseded graph before submitting another provider batch after HTTP $status (helper=$helper)',
+  async ({ status, helper }) => {
+    const providerEnv = {
+      GITNEXUS_EMBEDDING_CONCURRENCY: '1',
+      GITNEXUS_EMBEDDING_MAX_ATTEMPTS: '2',
+    };
     await fixture(
-      async ({ repo, slot, cli, analyze, reachedProvider, release, inputs }) => {
+      async ({ repo, slot, url, cli, analyze, reachedProvider, release, inputs }) => {
         await fs.writeFile(
           path.join(repo, 'account.ts'),
           Array.from({ length: 40 }, (_, i) => `export function amber${i}() { return ${i}; }`).join(
@@ -538,7 +577,16 @@ it.each([200, 503])(
         );
         await analyze();
         const a = await publishedGraph(slot);
-        const worker = cli('embeddings', 'sync', repo, '--generation', a.graphGeneration.id).then(
+        const running = helper
+          ? command(
+              repo,
+              path.join(path.dirname(repo), 'home'),
+              url,
+              providerEnv,
+              '../helpers/deferred-embedding-worker.mjs',
+            )(slot)
+          : cli('embeddings', 'sync', repo, '--generation', a.graphGeneration.id);
+        const worker = running.then(
           () => 'unexpected success',
           (error) => String(error),
         );
@@ -575,10 +623,7 @@ it.each([200, 503])(
       },
       {
         firstResponseStatus: status,
-        providerEnv: {
-          GITNEXUS_EMBEDDING_CONCURRENCY: '1',
-          GITNEXUS_EMBEDDING_MAX_ATTEMPTS: '2',
-        },
+        providerEnv,
       },
     );
   },

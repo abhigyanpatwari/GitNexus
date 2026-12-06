@@ -20,16 +20,19 @@ try {
     meta,
     path.join(slot, meta.graphPath),
     lock,
-    async (metadataDirectory, graphPath) => {
+    async (metadataDirectory, graphPath, beforeProviderBatch) => {
       const completed = await runAnalysisEmbeddingPhase({
         metadataDirectory,
         graphPath,
+        beforeProviderBatch,
         resources,
         nodeLimit: 0,
         callbacks: { onProgress() {} },
       });
-      process.send('sealed');
-      await new Promise((resolve) => process.once('message', resolve));
+      if (process.send) {
+        process.send('sealed');
+        await new Promise((resolve) => process.once('message', resolve));
+      }
       return completed;
     },
   );

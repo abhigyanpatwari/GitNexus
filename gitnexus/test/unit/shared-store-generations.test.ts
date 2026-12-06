@@ -27,6 +27,9 @@ import {
   sharedMemberGatePath,
 } from '../../src/storage/analysis-slot-lock.js';
 
+import { pinDeferredVector } from '../../src/storage/deferred-vector-readers.js';
+import { removeIdleBranchDirectory } from '../../src/storage/deferred-embedding-snapshot.js';
+
 it('reports named slot-local generations as private and commit graphs as shared', () => {
   const slot = path.resolve('store/checkouts/owner');
   expect(describeSharedGraph(path.join(slot, 'lbug'), slot)).toBe('private');
@@ -171,6 +174,91 @@ describe('shared-store logical generations', () => {
     expect(resolveGraphPath(slot)).toBe(graph);
     expect(await loadMeta(slot)).toMatchObject(meta);
     expect(await fs.readFile(graph, 'utf8')).toBe('graph with preserved legacy vectors');
+  });
+
+  function readyVectors(): RepoMeta {
+    return modern({
+      graphPath: generation,
+      deferredVectorIdentity: 'c'.repeat(64),
+      vectorGeneration: {
+        version: 1,
+        identity: 'b'.repeat(64),
+        graphGeneration: 'a'.repeat(32),
+        vectorIdentity: 'c'.repeat(64),
+        inputIdentity: 'd'.repeat(64),
+        dimensions: 4,
+        nodes: 1,
+        chunks: 1,
+        indexKind: 'exact',
+      },
+    });
+  }
+
+  it('declines a new reader after branch cleanup finishes scanning pins', async () => {
+    const branch = path.join(slot, 'branches', 'feature');
+    await fs.mkdir(branch, { recursive: true });
+    const meta = readyVectors();
+    await saveMeta(branch, meta);
+    const held = await pinDeferredVector(branch, meta, async () => {});
+    expect(held).toBeDefined();
+    try {
+      await expect(removeIdleBranchDirectory(branch)).rejects.toThrow(/in use/i);
+    } finally {
+      await held?.();
+    }
+    const open = vi.fn(async () => {});
+    const rm = fs.rm.bind(fs);
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, opts) => {
+      if (target === branch) {
+        const release = await pinDeferredVector(branch, meta, open);
+        await release?.();
+      }
+      return rm(target, opts);
+    });
+    try {
+      await removeIdleBranchDirectory(branch);
+      expect(open).not.toHaveBeenCalled();
+      await expect(fs.stat(branch)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('rechecks the artifact on a read-only mount when the graph stays the same', async () => {
+    const meta = readyVectors();
+    await saveMeta(slot, meta);
+    const mkdir = fs.mkdir.bind(fs);
+    const spy = vi.spyOn(fs, 'mkdir').mockImplementation(async (target, opts) => {
+      if (target === path.join(slot, 'embedding-readers'))
+        throw Object.assign(new Error('read only'), { code: 'EROFS' });
+      return mkdir(target, opts);
+    });
+    const missing = Object.assign(new Error('retired vector file'), { code: 'ENOENT' });
+    try {
+      await expect(
+        pinDeferredVector(slot, meta, async () => {
+          throw missing;
+        }),
+      ).rejects.toBe(missing);
+      const replaceArtifact = () =>
+        saveMeta(slot, {
+          ...meta,
+          vectorGeneration: { ...meta.vectorGeneration!, artifactIdentity: 'e'.repeat(64) },
+        });
+      const stable = await pinDeferredVector(slot, meta, async () => {});
+      expect(stable).toBeDefined();
+      await stable?.();
+      await expect(pinDeferredVector(slot, meta, replaceArtifact)).resolves.toBeUndefined();
+      await saveMeta(slot, meta);
+      await expect(
+        pinDeferredVector(slot, meta, async () => {
+          await replaceArtifact();
+          throw missing;
+        }),
+      ).resolves.toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('finishes the orphan scan when a listed branch disappears during inspection', async () => {

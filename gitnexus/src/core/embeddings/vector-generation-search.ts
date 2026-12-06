@@ -1,5 +1,6 @@
-import { pinDeferredVector } from '../../storage/deferred-vector-readers.js';
-import { loadMeta, isMissingFilesystemError } from '../../storage/repo-meta.js';
+import path from 'node:path';
+import { pinDeferredVector, vectorReadIsCurrent } from '../../storage/deferred-vector-readers.js';
+import { isMissingFilesystemError } from '../../storage/repo-meta.js';
 import type { RepoMeta } from '../../storage/repo-meta.js';
 import type { EmbeddingIdentity } from './embedding-identity.js';
 import { embeddingVectorIdentity, legacyVectorsServable } from './embedding-job-identity.js';
@@ -68,7 +69,16 @@ export async function searchVectorGeneration(
   }
   const dbPath = selected.path;
   const artifactIdentity = selected.generation.artifactIdentity ?? selected.generation.identity;
-  const deferred = snapshot.metadata?.deferredVectorIdentity && snapshot.metadata;
+  // Deferred workers publish a private artifact incarnation. Older completed
+  // receipts also carried the deferred model stamp after publication.
+  const deferred =
+    snapshot.metadata &&
+    (snapshot.metadata.deferredVectorIdentity ||
+      artifactIdentity !== selected.generation.identity ||
+      (snapshot.metadata.vectorGeneration &&
+        path.basename(path.dirname(snapshot.metadataDirectory)) === 'branches'))
+      ? snapshot.metadata
+      : undefined;
   const open = async () => {
     await assertOwnedVectorGeneration(snapshot.metadataDirectory, artifactIdentity);
     await initLbug(dbPath, dbPath, {
@@ -158,8 +168,7 @@ export async function searchVectorGeneration(
     if (
       deferred &&
       isMissingFilesystemError(error) &&
-      (await loadMeta(snapshot.metadataDirectory))?.graphGeneration?.id !==
-        deferred.graphGeneration?.id
+      !(await vectorReadIsCurrent(snapshot.metadataDirectory, deferred))
     )
       return [];
     throw error;

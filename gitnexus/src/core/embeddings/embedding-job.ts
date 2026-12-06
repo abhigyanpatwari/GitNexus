@@ -206,6 +206,7 @@ export async function runPublishedEmbeddingJob(
     contentRetentionFromMeta(metadata),
   );
   if (
+    metadata.embeddingDeferred &&
     metadata.deferredVectorIdentity &&
     identities.vectorIdentity !== metadata.deferredVectorIdentity
   )
