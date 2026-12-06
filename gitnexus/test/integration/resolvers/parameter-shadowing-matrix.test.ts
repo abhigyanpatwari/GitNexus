@@ -736,6 +736,7 @@ function tryFinallyMayWrite(Address $l, bool $d) { try { risky(); $l = new HUser
 function switchCaseNoMatch(Address $l, int $x) { switch ($x) { case 1: $l = new HUser(); $l->before(); break; } $l->save(); }
 function switchCaseFallsInto(Address $l, int $x) { switch ($x) { case 1: $l = new HUser(); case 2: $l->save(); } }
 function switchCaseReturns(Address $l, int $x) { switch ($x) { case 1: $l = new HUser(); return; } $l->save(); }
+function switchCaseBreaks(Address $l, int $x) { switch ($x) { case 1: $l = new HUser(); break; case 2: $l->save(); } $l->after(); }
 class PromotedTeam {
   /** @param HUser[] $members */
   public function __construct(Address $l, private array $members) { foreach ($this->members as $l) { $l->save(); } }
@@ -1854,6 +1855,14 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'switch-returning-case-keeps-param-after',
         callerId: `Function:${PHP_FILE}:switchCaseReturns`,
+        targets: [phpM('Address.save'), `Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // A later case can be entered directly: after a case that breaks, it
+        // reads the parameter. After the switch, either one holds.
+        name: 'switch-breaking-case-keeps-param-in-later-case',
+        callerId: `Function:${PHP_FILE}:switchCaseBreaks`,
         targets: [phpM('Address.save'), `Class:${PHP_FILE}:HUser`],
         status: 'resolves',
       },

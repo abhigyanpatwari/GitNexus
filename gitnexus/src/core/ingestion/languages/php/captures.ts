@@ -1938,8 +1938,11 @@ function phpBranchLevel(
       return arm === undefined ? null : level('catch', arm, handlers[handlers.length - 1]);
     }
     case 'switch_statement': {
+      // A later case can be entered directly, so the rebinding reaches it only
+      // by falling through; a case that leaves joins after the whole switch.
       const arm = node.childForFieldName('body')?.namedChildren.find(holds);
-      return arm === undefined ? null : level('loop', arm, arm);
+      if (arm === undefined) return null;
+      return level('loop', arm, phpCaseLeaves(arm, memo) ? node : arm);
     }
   }
   return null;
@@ -1997,6 +2000,19 @@ function phpEnds(node: SyntaxNode, memo: PhpBranchMemo): boolean {
     memo.ends,
     node.id,
     () => phpTailEnds(node, memo) && phpFirstLoopJump(node) === Infinity,
+  );
+}
+
+/**
+ * A `switch` case whose last statement leaves it (`break`, `continue`,
+ * `return`, `throw`, `exit`): control never falls into the next case.
+ */
+function phpCaseLeaves(node: SyntaxNode, memo: PhpBranchMemo): boolean {
+  const statements = node.namedChildren.filter((child) => child.type !== 'comment');
+  const last = statements[statements.length - 1];
+  if (last === undefined || last.id === node.childForFieldName('value')?.id) return false;
+  return (
+    last.type === 'break_statement' || last.type === 'continue_statement' || phpTailEnds(last, memo)
   );
 }
 
