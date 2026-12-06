@@ -124,6 +124,7 @@ import {
   type GroundedTypeArgument,
   type HeritageTypeArguments,
 } from '../utils/generic-instantiation.js';
+import { inferredMethodResultsForFile } from './inferred-method-results.js';
 import { resolveCallerGraphId, resolveDefGraphId } from '../graph-bridge/ids.js';
 import { withCachedNameLookups } from '../scope/name-lookup-cache.js';
 import {
@@ -1771,6 +1772,9 @@ function emitReceiverBoundCallsInPass(
         },
       };
     };
+    const methodResultAt = inferredMethodResultsForFile(scopes, parsed);
+    const nestedMethodResult = (site: ReferenceSite) =>
+      site.nameRange && methodResultAt?.(site.inScope, site.atRange, site.nameRange);
     const fileNamespaces = namespaceContext();
     // Per-file resolved-callee-id capture context (#2227 U2). Built once per
     // file; `undefined` when the sink is absent (pdg off) so the `tryEmitEdge`
@@ -2348,6 +2352,7 @@ function emitReceiverBoundCallsInPass(
           producer === undefined
             ? resolveCompoundReceiverTyped(receiverName, site.inScope, scopes, index, {
                 ...fileCompoundOpts,
+                invokedMethodResult: nestedMethodResult(site),
                 receiverChain: site.receiverChain,
               })
             : returnedClass === undefined

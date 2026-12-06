@@ -20,6 +20,7 @@
  * either don't trigger the call branch or skip this pass entirely.
  */
 
+import type { MethodResultLookup } from './inferred-method-results.js';
 import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
 import type { Range, Scope, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ElementAccessRoute, ScopeResolver } from '../contract/scope-resolver.js';
@@ -143,6 +144,7 @@ interface ResolveCompoundReceiverOptions {
    *  walk counts only when a member of the class being asked about declared
    *  it — see `hoistedMemberBinding`. */
   readonly hoistedTypeBindingsRequireOwner?: boolean;
+  readonly invokedMethodResult?: MethodResultLookup;
   /** Authoritative method declarations from SemanticModel; no parallel symbol index. */
   readonly lookupOwnedMethods?: (
     ownerId: string,
@@ -826,6 +828,32 @@ function boundCalleeReturnType(
     : undefined;
 }
 
+function inferredMemberResult(
+  owner: SymbolDefinition,
+  memberName: string,
+  ownerChain: readonly string[],
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  originFor: MethodResultLookup | undefined,
+  invoked: boolean,
+): FoldState | undefined {
+  if (!invoked || !originFor) return undefined;
+  // Only the first owner declaring the method can supply a result.
+  for (const ownerId of ownerChain) {
+    const methods = index.classScopeByDefId
+      .get(ownerId)
+      ?.bindings.get(memberName)
+      ?.filter((binding) => binding.origin === 'local' && binding.def.type === 'Method');
+    if (!methods?.length) continue;
+    if (methods.length !== 1) return undefined;
+    const origin = originFor(methods[0].def, memberName);
+    if (!origin) return undefined;
+    const def = origin === 'receiver' ? owner : scopes.defs.get(ownerId);
+    return { def, declaredType: def?.qualifiedName };
+  }
+  return undefined;
+}
+
 function typeOfMemberOnClass(
   owner: SymbolDefinition,
   memberName: string,
@@ -836,6 +864,16 @@ function typeOfMemberOnClass(
 ): FoldState | undefined {
   const classScopeByDefId = index.classScopeByDefId;
   const ownerChain = [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)];
+  const result = inferredMemberResult(
+    owner,
+    memberName,
+    ownerChain,
+    scopes,
+    index,
+    options.invokedMethodResult,
+    invoked,
+  );
+  if (result) return result;
   for (const ownerId of ownerChain) {
     const classScope = classScopeByDefId.get(ownerId);
     const memberType = classScope?.typeBindings.get(memberName);

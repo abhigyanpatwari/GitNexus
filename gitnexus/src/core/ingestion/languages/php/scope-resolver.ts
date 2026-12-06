@@ -19,10 +19,12 @@
  * read (lazily, at resolution time), `phpProvider` is fully initialized.
  */
 
+import { indexPhpFluentArguments } from './fluent-arguments.js';
 import type { ParsedFile } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
+  findEnclosingClassDef,
   findReceiverTypeBinding,
   findUntypedReceiverBinder,
   isReceiverOwnedButUnbound,
@@ -382,16 +384,34 @@ function phpEmitUnresolvedReceiverEdges(
 const phpScopeResolver: ScopeResolver = {
   // PHP has separate method and property namespaces. A same-spelled
   // method must never satisfy `$object->property`, or vice versa.
-  resolveReceiverMember(owner, name, site, indexes, model) {
+  receiverMemberLookupCoversAllCalls: true,
+  resolveReceiverMember(owner, name, site, indexes, model, excludeMember) {
     if (!['call', 'read', 'write'].includes(site.kind)) return undefined;
     const members = site.kind === 'call' ? model.methods : model.fields;
     for (const ownerId of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
       const candidates = members.lookupAllByOwner(ownerId, name);
       if (!candidates.length) continue;
+      const permitted = candidates.filter((candidate) => {
+        if (excludeMember?.(candidate)) return false;
+        if (!candidate.restrictedVisibility) return true;
+        const caller = findEnclosingClassDef(site.inScope, indexes, { stopAtUnnamedClass: true });
+        if (!caller) return false;
+        if (caller.nodeId === ownerId) return true;
+        const dispatch = indexes.methodDispatch;
+        // A trait's private members belong to its direct using class.
+        const declaring = dispatch.implementorsOf(ownerId).includes(caller.nodeId);
+        if (declaring) return true;
+        return (
+          candidate.restrictedVisibility === 'protected' &&
+          (dispatch.mroFor(caller.nodeId).includes(ownerId) ||
+            dispatch.mroFor(ownerId).includes(caller.nodeId))
+        );
+      });
+      if (permitted.length === 0) return { kind: 'inapplicable', candidateIds: [] };
       const compatible =
         site.kind === 'call'
-          ? narrowOverloadCandidates(candidates, site.arity, site.argumentTypes)
-          : candidates;
+          ? narrowOverloadCandidates(permitted, site.arity, site.argumentTypes)
+          : permitted;
       return compatible.length === 1
         ? { kind: 'resolved', definition: compatible[0]! }
         : { kind: 'ambiguous', candidateIds: compatible.map((def) => def.nodeId) };
@@ -449,7 +469,10 @@ const phpScopeResolver: ScopeResolver = {
   // PHP same-namespace cross-file visibility — classes in the same
   // PHP namespace are visible without explicit `use` statements.
   // Mirrors C#'s `populateNamespaceSiblings`.
-  populateNamespaceSiblings: populatePhpNamespaceSiblings,
+  populateNamespaceSiblings(files, indexes, inputs) {
+    indexPhpFluentArguments(files, indexes);
+    populatePhpNamespaceSiblings(files, indexes, inputs);
+  },
 
   // PHP uses `parent` for super-class dispatch (not `super()`).
   isSuperReceiver: (text) => text.trim() === 'parent',

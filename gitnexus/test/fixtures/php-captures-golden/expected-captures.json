@@ -69,7 +69,7 @@
   },
   "php-app/app/Services/UserService.php": {
     "captureGroups": 44,
-    "digest": "7bea00d2630efb25470794847a88d7299f92fd05ae3a2dafd594fae71d425a99"
+    "digest": "98a1f7f498c0b8298f6ca23ace99f9a767b6b0ca402c9ed881b114ce64098eab"
   },
   "php-app/app/Traits/HasTimestamps.php": {
     "captureGroups": 11,

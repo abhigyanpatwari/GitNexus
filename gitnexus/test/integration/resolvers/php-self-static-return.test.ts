@@ -1,8 +1,7 @@
 /**
  * Fluent chains through PHP `: static` / `: self` return types: the result is
  * typed as the enclosing class, so the next call in the chain gets its CALLS
- * edge. `static` follows the receiver (a subclass stays the subclass, a trait
- * method returns the using class); `self` stays the declaring class.
+ * edge when the method body proves which object it returns.
  */
 import { describe, expect, it } from 'vitest';
 import { getRelationships, useFixture } from './helpers.js';
@@ -147,8 +146,11 @@ function useSubclassVariable()
     );
   });
 
-  it('keeps the declaring class for an inherited `self` method', () => {
-    expect(calls('useSubclassSelf')).toEqual(['Method:src/Query.php:Query.copy#0']);
+  it('keeps the concrete subclass when an inherited `self` method clones $this', () => {
+    expect(calls('useSubclassSelf')).toEqual([
+      'Method:src/AuditedQuery.php:AuditedQuery.audit#0',
+      'Method:src/Query.php:Query.copy#0',
+    ]);
   });
 
   it('types a trait `static` method as the using class', () => {
@@ -237,5 +239,159 @@ function useSharedNamePlain()
       'Method:src/Same.php:Other.run#0',
       'Method:src/Same.php:Plain.where#0',
     ]);
+  });
+});
+
+describe('PHP method result dispatch', () => {
+  const result = useFixture('php-call-result-dispatch', {
+    'calls.php': `<?php
+declare(strict_types=1);
+namespace Checks;
+class Value { function tag() { return __METHOD__; } }
+class Base { public Value $item; function __construct() { $this->item = new Value; } }
+class Child extends Base {
+    function item(): self { return $this; }
+    function tag() { return __METHOD__; }
+    function __get($name): Value { return new Value; }
+    function virtual(): self { return $this; }
+}
+function readField() { $c = new Child; return $c->item->tag(); }
+function callMethod() { $c = new Child; return $c->item()->tag(); }
+function magicField() { $c = new Child; return $c->virtual->tag(); }
+class Source { function adapt(): Value { return new Value; } }
+function factory(): Value { return new Value; }
+class Observer {
+    function adapt(): self { return $this; }
+    function factory(): self { return $this; }
+    function tag() { return __METHOD__; }
+    function assigned(Source $source) { $x = $source->adapt(); return $x->tag(); }
+    function direct(Source $source) { return $source->adapt()->tag(); }
+    function freeChain() { return factory()->tag(); }
+    function freeStored() { $x = factory(); return $x->tag(); }
+    function qualified() { return \\Checks\\factory()->tag(); }
+}
+trait Build {
+    function lexical(): self { return new self(); }
+    function late(): static { return new static(); }
+}
+class Owner {
+    use Build;
+    function copy(): self { return clone $this; }
+    function same(): self { return $this; }
+    function exact(): self { return new self(); }
+    function derived(): static { return new Sub(); }
+    function tag() { return __METHOD__; }
+}
+class Sub extends Owner { function tag() { return __METHOD__; } }
+function traitSelf() { $c = new Sub; return $c->lexical()->tag(); }
+function traitStatic() { $c = new Sub; return $c->late()->tag(); }
+function selfClone() { $c = new Sub; return $c->copy()->tag(); }
+function selfThis() { $c = new Sub; return $c->same()->tag(); }
+function selfNew() { $c = new Sub; return $c->exact()->tag(); }
+function staticSubtype() { $c = new Owner; return $c->derived()->tag(); }
+class Closed {
+    function open(): self { return new self; }
+    private function finish() { return __METHOD__; }
+    function __call($name, $args) { return __METHOD__; }
+    function inside() { return $this->open()->finish(); }
+}
+function outside() { $c = new Closed; return $c->open()->finish(); }
+class Maybe {
+    function emptyResult(): ?static { return null; }
+    function tag() { return __METHOD__; }
+}
+function nullsafe() { $c = new Maybe; return $c->emptyResult()?->tag(); }
+class Arguments {
+    function required(string $name): self { return $this; }
+    function collect(...$items): static { return $this; }
+    function byReference(&$name): self { return $this; }
+    private function hidden(): self { return $this; }
+    function __call($name, $args): Value { return new Value; }
+    function tag() { return __METHOD__; }
+}
+function missingArg() { $a = new Arguments; return $a->required()->tag(); }
+function unknownArg() { $a = new Arguments; return $a->required(other: 'x')->tag(); }
+function namedArg() { $a = new Arguments; return $a->required(name: 'x')->tag(); }
+function extraArg() { $a = new Arguments; return $a->required('x', 'y')->tag(); }
+function variadicArg() { $a = new Arguments; return $a->collect(other: 'x')->tag(); }
+function wrongType() { $a = new Arguments; return $a->required([])->tag(); }
+function wrongScalar() { $a = new Arguments; return $a->required(123)->tag(); }
+function literalReference() { $a = new Arguments; return $a->byReference('x')->tag(); }
+function typedMatch() { $a = new Arguments; return $a->required('x')->tag(); }
+function hiddenProducer() { $a = new Arguments; return $a->hidden()->tag(); }
+interface Contract { function again(): static; function dispatch(); }
+final class Implementation implements Contract {
+    function again(): static { return $this; }
+    function dispatch() { return __METHOD__; }
+}
+function interfaceDirect(Contract $c) { return $c->dispatch(); }
+function interfaceChain(Contract $c) { return $c->again()->dispatch(); }
+class self\u00a0 { function tag() { return __METHOD__; } }
+class \u00a0static { function tag() { return __METHOD__; } }
+class Unicode {
+    function suffix(): self\u00a0 { return new self\u00a0(); }
+    function prefix(): \u00a0static { return new \u00a0static(); }
+    function tag() { return __METHOD__; }
+}
+function spacedSelf() { $c = new Unicode; return $c->suffix()->tag(); }
+function spacedStatic() { $c = new Unicode; return $c->prefix()->tag(); }
+`,
+  });
+
+  const targets = (caller: string, method: string) =>
+    getRelationships(result(), 'CALLS')
+      .filter((edge) => edge.source === caller && edge.rel.targetId.endsWith(`.${method}#0`))
+      .map((edge) => edge.rel.targetId);
+
+  it.each([
+    ['readField', 'Value'],
+    ['callMethod', 'Child'],
+    ['direct', 'Value'],
+    ['qualified', 'Value'],
+    ['traitStatic', 'Sub'],
+    ['selfClone', 'Sub'],
+    ['selfThis', 'Sub'],
+    ['selfNew', 'Owner'],
+    ['typedMatch', 'Arguments'],
+    ['namedArg', 'Arguments'],
+    ['extraArg', 'Arguments'],
+    ['variadicArg', 'Arguments'],
+  ])('%s dispatches to %s::tag', (caller, owner) => {
+    expect(targets(caller, 'tag')).toEqual([`Method:calls.php:${owner}.tag#0`]);
+  });
+
+  it.each([
+    ['magicField', 'Child'],
+    ['missingArg', 'Arguments'],
+    ['unknownArg', 'Arguments'],
+    ['hiddenProducer', 'Arguments'],
+    ['wrongType', 'Arguments'],
+    ['wrongScalar', 'Arguments'],
+    ['literalReference', 'Arguments'],
+    ['assigned', 'Observer'],
+    ['freeChain', 'Observer'],
+    ['freeStored', 'Observer'],
+    ['traitSelf', 'Sub'],
+    ['staticSubtype', 'Owner'],
+    ['nullsafe', 'Maybe'],
+    ['spacedSelf', 'Unicode'],
+    ['spacedStatic', 'Unicode'],
+  ])('%s does not dispatch to %s::tag', (caller, wrongOwner) => {
+    expect(targets(caller, 'tag')).not.toContain(`Method:calls.php:${wrongOwner}.tag#0`);
+  });
+
+  it('keeps direct interface dispatch and declines a bodyless call result', () => {
+    expect(targets('interfaceDirect', 'dispatch').sort()).toEqual([
+      'Method:calls.php:Contract.dispatch#0',
+      'Method:calls.php:Implementation.dispatch#0',
+    ]);
+    expect(targets('interfaceChain', 'dispatch')).not.toContain(
+      'Method:calls.php:Contract.dispatch#0',
+    );
+  });
+
+  it('respects the private method boundary on a chained call', () => {
+    expect(targets('outside', 'finish')).toEqual([]);
+    expect(targets('inside', 'finish')).toEqual(['Method:calls.php:Closed.finish#0']);
   });
 });

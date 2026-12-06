@@ -1,0 +1,103 @@
+import type { ParsedFile, ReferenceSite } from 'gitnexus-shared';
+import type { ParameterInfo } from '../../method-types.js';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import {
+  registerInferredMethodResult,
+  type MethodResultOrigin,
+} from '../../scope-resolution/passes/inferred-method-results.js';
+import { sourceRangeKey } from '../../utils/ast-helpers.js';
+
+type Formal = Pick<ParameterInfo, 'name' | 'isOptional' | 'isVariadic' | 'rawType'>;
+type Actual = { labels: readonly (string | null)[]; literalTypes: readonly string[] } | 'unpacked';
+export interface PhpFluentArguments {
+  formals: Record<string, { origin: MethodResultOrigin; parameters: Formal[] }>;
+  named: Record<string, Actual>;
+}
+
+const pending = new Map<string, PhpFluentArguments>();
+
+export function storePhpFluentArguments(path: string, facts?: PhpFluentArguments): void {
+  if (facts && (Object.keys(facts.formals).length || Object.keys(facts.named).length))
+    pending.set(path, facts);
+  else pending.delete(path);
+}
+
+export function collectPhpFluentArguments(path: string): PhpFluentArguments | undefined {
+  const facts = pending.get(path);
+  pending.delete(path);
+  return facts;
+}
+
+export function indexPhpFluentArguments(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+): void {
+  const namedByFile = new Map<string, PhpFluentArguments['named']>();
+  for (const file of files) {
+    const facts = file.captureSideChannel as PhpFluentArguments | undefined;
+    if (!facts) continue;
+    namedByFile.set(file.filePath, facts.named);
+    for (const def of file.localDefs) {
+      if (def.type !== 'Method' || !def.nameRange) continue;
+      const result = facts.formals[sourceRangeKey(def.nameRange)];
+      if (result) {
+        registerInferredMethodResult(
+          indexes,
+          def.nodeId,
+          result.origin,
+          (site, _method, callerFile) =>
+            phpAcceptsFluentArguments(
+              site,
+              result.parameters,
+              namedByFile.get(callerFile)?.[sourceRangeKey(site.atRange)],
+            ),
+        );
+      }
+    }
+  }
+}
+
+function phpAcceptsFluentArguments(
+  site: ReferenceSite,
+  params: readonly Formal[],
+  actual: Actual | undefined,
+): boolean {
+  if (site.arity === undefined || actual === 'unpacked') return false;
+  const labels = actual?.labels ?? [];
+  const types = actual?.literalTypes ?? site.argumentTypes;
+  const supplied = new Set<string>();
+  const variadic = params.find((param) => param.isVariadic);
+  const firstNamed = labels.findIndex((label) => label !== null);
+  if (firstNamed >= 0 && labels.lastIndexOf(null) > firstNamed) return false;
+  for (let i = 0; i < site.arity; i++) {
+    const label = labels[i];
+    const formal = (label ? params.find((param) => param.name === label) : params[i]) ?? variadic;
+    if (!bindArgument(supplied, formal, label, types?.[i])) return false;
+  }
+  return params.every((param) => param.isOptional || param.isVariadic || supplied.has(param.name));
+}
+
+function bindArgument(
+  supplied: Set<string>,
+  formal: Formal | undefined,
+  label: string | null | undefined,
+  literalType: string | undefined,
+): boolean {
+  // User-defined methods accept extra positional arguments.
+  if (!formal) return !label;
+  if (!acceptsArgumentType(formal.rawType, literalType)) return false;
+  const slot = label ?? formal.name;
+  if (supplied.has(slot) && (label || !formal.isVariadic)) return false;
+  supplied.add(slot);
+  return true;
+}
+
+function acceptsArgumentType(
+  written: string | null | undefined,
+  literal: string | undefined,
+): boolean {
+  if (!written || written.toLowerCase() === 'mixed') return true;
+  // A matching literal works under strict and coercive typing. An unknown
+  // expression or coercion-dependent match does not establish an invocation.
+  return written.toLowerCase() === literal;
+}

@@ -20,6 +20,7 @@
  */
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import type { MethodResultOrigin } from '../../scope-resolution/passes/inferred-method-results.js';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
 const TYPE_DECL_NODE_TYPES = new Set([
@@ -55,40 +56,65 @@ function typeName(typeNode: SyntaxNode): string | null {
   return typeNode.childForFieldName('name')?.text ?? null;
 }
 
-/** The class a native `self` / `static` method return type names. */
-export interface PhpSelfReturnType {
-  readonly className: string;
-  /** The result is the class the method was called on, not the declaring one. */
-  readonly receiverRelative: boolean;
+/** PHP accepts non-ASCII bytes in identifiers; the grammar can omit them as whitespace. */
+function isPhpKeyword(node: SyntaxNode, source: string): boolean {
+  return !(
+    source.charCodeAt(node.startIndex - 1) >= 0x80 || source.charCodeAt(node.endIndex) >= 0x80
+  );
 }
 
-/**
- * Resolve a native `: self` / `: static` return type (also `?self` /
- * `?static`) on a method to the type declaration it names, or `null` when
- * `writtenType` is neither or the method has no named enclosing type.
- *
- * PHP's `self` is the declaring type and `static` is the late-static-bound
- * class the method was called on, so only `static` is receiver-relative:
- * `(new Child)->withName()` with `withName(): static` declared on `Base` is a
- * `Child`. Inside a trait both keywords mean the class that uses the trait,
- * which only the receiver knows, so both are receiver-relative there.
- * Anonymous classes have no name to bind and are skipped.
- */
+function straightLineReturnValue(method: SyntaxNode): SyntaxNode | null {
+  const body = method.childForFieldName('body');
+  const statements = body?.namedChildren.filter((child) => child.type !== 'comment');
+  return statements?.length === 1 && statements[0].type === 'return_statement'
+    ? statements[0].firstNamedChild
+    : null;
+}
+
+/** A self/static annotation is a bound. Only a known return expression identifies the result. */
 export function phpSelfReturnType(
-  fnNode: SyntaxNode,
-  writtenType: string,
-): PhpSelfReturnType | null {
-  const keyword = writtenType.trim().toLowerCase();
-  if (keyword !== 'self' && keyword !== 'static') return null;
-  if (fnNode.type !== 'method_declaration') return null;
-  const enclosingType = findEnclosingTypeDeclaration(fnNode);
-  if (enclosingType === null || enclosingType.type === 'anonymous_class') return null;
-  const className = typeName(enclosingType);
-  if (className === null) return null;
-  return {
-    className,
-    receiverRelative: keyword === 'static' || enclosingType.type === 'trait_declaration',
-  };
+  method: SyntaxNode,
+  source: string,
+): MethodResultOrigin | undefined {
+  if (method.type !== 'method_declaration') return undefined;
+  const annotation = method.childForFieldName('return_type');
+  const type = annotation?.type === 'optional_type' ? annotation.firstNamedChild : annotation;
+  const keyword = type?.text.toLowerCase();
+  if (!type || (keyword !== 'self' && keyword !== 'static') || !isPhpKeyword(type, source)) {
+    return undefined;
+  }
+  const owner = findEnclosingTypeDeclaration(method);
+  if (!owner || owner.type === 'anonymous_class') return undefined;
+  const value = straightLineReturnValue(method);
+  if (!value) return undefined;
+  const instance = value.type === 'clone_expression' ? value.firstNamedChild : value;
+  if (
+    instance?.type === 'variable_name' &&
+    instance.text === '$this' &&
+    isPhpKeyword(instance, source)
+  ) {
+    return isStaticMethod(method) ? undefined : 'receiver';
+  }
+  return phpConstructionOrigin(value, owner, keyword, source);
+}
+
+function phpConstructionOrigin(
+  value: SyntaxNode,
+  owner: SyntaxNode,
+  keyword: string,
+  source: string,
+): MethodResultOrigin | undefined {
+  if (value.type !== 'object_creation_expression') return undefined;
+  const name = value.firstNamedChild;
+  if (name?.type !== 'name' || !isPhpKeyword(name, source)) return undefined;
+  if (name.text.toLowerCase() === 'static') return 'receiver';
+  // In a trait `new self` constructs the class that directly used the trait.
+  // The lexical owner recorded on the declaration is the trait itself.
+  return keyword === 'self' &&
+    name.text.toLowerCase() === 'self' &&
+    owner.type !== 'trait_declaration'
+    ? 'declaring-type'
+    : undefined;
 }
 
 /**

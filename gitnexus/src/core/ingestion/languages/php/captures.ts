@@ -45,6 +45,9 @@ import {
 } from '../../utils/ast-helpers.js';
 import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 import { computePhpArityMetadata } from './arity-metadata.js';
+import { phpMethodConfig } from '../../method-extractors/configs/php.js';
+import { sourceRangeKey } from '../../utils/ast-helpers.js';
+import { storePhpFluentArguments, type PhpFluentArguments } from './fluent-arguments.js';
 import { phpSelfReturnType, synthesizePhpReceiverBinding } from './receiver-binding.js';
 import { getPhpParser, getPhpScopeQuery } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
@@ -132,9 +135,11 @@ function receiverCreatesCallable(
 
 export function emitPhpScopeCaptures(
   sourceText: string,
-  _filePath: string,
+  filePath: string,
   cachedTree?: unknown,
 ): readonly CaptureMatch[] {
+  storePhpFluentArguments(filePath);
+  const fluentArgs: PhpFluentArguments = { formals: {}, named: {} };
   // Skip the parse when the caller already produced a Tree for this source.
   // The cachedTree parameter is typed as `unknown` at the LanguageProvider
   // contract layer; cast here at the use site.
@@ -227,42 +232,6 @@ export function emitPhpScopeCaptures(
       isDeclinedPhpDocParamLocal(localBindingAnchor, localBindingName, docParamDecisions)
     )
       continue;
-
-    // A native `: self` / `: static` method return type names the enclosing
-    // type, not a primitive: bind it to that class (receiver-relative for
-    // `static`, PHP's late static binding) so a chain through a fluent
-    // method keeps its type. Without this, `interpretPhpTypeBinding` drops
-    // the keyword as a pseudo-type and the result is untyped.
-    if (
-      grouped['@type-binding.return'] !== undefined &&
-      nodeMap['@type-binding.type'] !== undefined
-    ) {
-      const selfReturn = phpSelfReturnType(
-        nodeMap['@type-binding.return'],
-        nodeMap['@type-binding.type'].text,
-      );
-      if (selfReturn !== null) {
-        const typeNode = nodeMap['@type-binding.type'];
-        grouped['@type-binding.type'] = syntheticCapture(
-          '@type-binding.type',
-          typeNode,
-          selfReturn.className,
-        );
-        // Read by `phpBindingScopeFor`: keep the binding in its own class scope.
-        grouped['@type-binding.class-scoped'] = syntheticCapture(
-          '@type-binding.class-scoped',
-          typeNode,
-          '',
-        );
-        if (selfReturn.receiverRelative) {
-          grouped['@type-binding.receiver-relative'] = syntheticCapture(
-            '@type-binding.receiver-relative',
-            typeNode,
-            '',
-          );
-        }
-      }
-    }
 
     // Normalize PHP property declarations: strip leading `$` from
     // `@declaration.name` for @declaration.property matches. PHP stores
@@ -382,6 +351,7 @@ export function emitPhpScopeCaptures(
     if (declTag !== undefined) {
       const fnNode = nodeIfType(nodeMap[declTag], ...FUNCTION_NODE_TYPES);
       if (fnNode !== null) {
+        recordPhpMethodResult(fnNode, sourceText, grouped, fluentArgs);
         const arity = computePhpArityMetadata(fnNode);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
@@ -478,6 +448,7 @@ export function emitPhpScopeCaptures(
           callNode,
           String(args.length),
         );
+        recordNamedArguments(callTag, grouped, args, fluentArgs);
         // Infer argument types from literal nodes for type-based narrowing.
         // Non-literal arguments emit empty string ("unknown" = any-match).
         const argTypes = args.map((arg) => inferPhpArgType(arg));
@@ -503,6 +474,7 @@ export function emitPhpScopeCaptures(
   out.push(...walked.docProperties);
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, PHP_CALLABLE_CAPTURE_OPTIONS));
 
+  storePhpFluentArguments(filePath, fluentArgs);
   return out;
 }
 
@@ -702,6 +674,61 @@ function normalizePhpReceiver(raw: string): string {
   return segments.join('.');
 }
 
+function recordPhpMethodResult(
+  method: SyntaxNode,
+  source: string,
+  grouped: Record<string, Capture>,
+  facts: PhpFluentArguments,
+): void {
+  if (method.type !== 'method_declaration') return;
+  const modifier = method.namedChildren.find((node) => node.type === 'visibility_modifier');
+  const access = modifier?.text.toLowerCase();
+  if (modifier && (access === 'private' || access === 'protected')) {
+    grouped['@declaration.restricted-visibility'] = syntheticCapture(
+      '@declaration.restricted-visibility',
+      modifier,
+      access,
+    );
+    return;
+  }
+  const origin = phpSelfReturnType(method, source);
+  if (!origin) return;
+  const parameters = method.childForFieldName('parameters')?.namedChildren;
+  if (parameters?.some((parameter) => parameter.childForFieldName('reference_modifier'))) return;
+  facts.formals[sourceRangeKey(grouped['@declaration.name'].range)] = {
+    origin,
+    parameters: phpMethodConfig
+      .extractParameters(method)
+      .map(({ name, isOptional, isVariadic, rawType }) => ({
+        name,
+        isOptional,
+        isVariadic,
+        rawType,
+      })),
+  };
+}
+
+function recordNamedArguments(
+  callTag: string,
+  grouped: CaptureMatch,
+  args: readonly SyntaxNode[],
+  facts: PhpFluentArguments,
+): void {
+  if (callTag !== '@reference.call.member') return;
+  const key = sourceRangeKey(grouped[callTag].range);
+  if (args.some((arg) => arg.firstNamedChild?.type === 'variadic_unpacking')) {
+    facts.named[key] = 'unpacked';
+    return;
+  }
+  const labels = args.map((arg) => arg.childForFieldName('name')?.text ?? null);
+  if (labels.some((name) => name !== null)) {
+    facts.named[key] = {
+      labels,
+      literalTypes: args.map((arg) => inferPhpArgType(arg, arg.lastNamedChild)),
+    };
+  }
+}
+
 // ─── PHP argument type inference ─────────────────────────────────────────────
 
 /**
@@ -709,9 +736,8 @@ function normalizePhpReceiver(raw: string): string {
  * Returns an empty string for non-literals (treated as "unknown" = any-match).
  * Mirrors C#'s `inferArgType` helper.
  */
-function inferPhpArgType(argNode: SyntaxNode): string {
-  // argument node wraps the actual expression
-  const expr = argNode.firstNamedChild ?? argNode;
+function inferPhpArgType(argNode: SyntaxNode, value = argNode.firstNamedChild): string {
+  const expr = value ?? argNode;
   switch (expr.type) {
     case 'integer':
       return 'int';

@@ -47,15 +47,7 @@ export function phpBindingScopeFor(
     if (cur !== undefined && (cur.kind === 'Namespace' || cur.kind === 'Module')) return cur.id;
   }
 
-  // The Module scope holds one binding per method name, so a `: self` /
-  // `: static` binding hoisted there would be read by every class whose method
-  // shares the name (`class A { where(): static }`, `class B { where(): Other }`
-  // typing `$b->where()` as `B`). The enclosing class's own scope is read per
-  // owner, through its MRO, with the receiver-relative rule already applied.
-  if (
-    decl['@type-binding.return'] !== undefined &&
-    decl['@type-binding.class-scoped'] === undefined
-  ) {
+  if (decl['@type-binding.return'] !== undefined) {
     let cur: Scope | undefined = innermost;
     while (cur !== undefined && cur.kind !== 'Module') {
       const parentId: ScopeId | null = cur.parent ?? null;

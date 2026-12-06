@@ -1,10 +1,6 @@
-/**
- * PHP native `: self` / `: static` method return types name the enclosing
- * type instead of being dropped as pseudo-types. `static` (late static
- * binding) is receiver-relative; `self` is the declaring type, except inside a
- * trait, where only the receiver knows the using class.
- */
 import { describe, expect, it } from 'vitest';
+import type { PhpFluentArguments } from '../../../src/core/ingestion/languages/php/fluent-arguments.js';
+import { sourceRangeKey } from '../../../src/core/ingestion/utils/ast-helpers.js';
 import { phpProvider } from '../../../src/core/ingestion/languages/php.js';
 import { extractParsedFile } from '../../../src/core/ingestion/scope-extractor-bridge.js';
 
@@ -17,7 +13,17 @@ const makeReturn = (source: string) => {
   return { rawName: ref?.rawName, receiverRelative: ref?.receiverRelative };
 };
 
-/** The scope kind that holds the `make` return binding. */
+/** A proven invocation result belongs to the method, outside the name-based type bindings. */
+const makeOrigin = (source: string) => {
+  const parsed = extractParsedFile(phpProvider, `<?php\n${source}`, 'src/m.php');
+  const method = parsed?.localDefs.find((def) => def.type === 'Method');
+  const facts = phpProvider.collectCaptureSideChannel?.('src/m.php') as
+    | PhpFluentArguments
+    | undefined;
+  return method?.nameRange && facts?.formals[sourceRangeKey(method.nameRange)]?.origin;
+};
+
+/** The scope kind that holds a name-based `make` return binding. */
 const makeScopeKind = (source: string) =>
   extractParsedFile(phpProvider, `<?php\n${source}`, 'src/m.php')?.scopes.find((scope) =>
     scope.typeBindings.has('make'),
@@ -27,41 +33,52 @@ describe('PHP `self` / `static` method return types', () => {
   it.each([
     ['static', 'class Factory { public function make(): static { return $this; } }'],
     ['nullable static', 'class Factory { public function make(): ?static { return $this; } }'],
-    ['static on an interface', 'interface Factory { public function make(): static; }'],
-    [
-      'static on an abstract method',
-      'abstract class Factory { abstract public function make(): static; }',
-    ],
     ['STATIC in any case', 'class Factory { public function make(): STATIC { return $this; } }'],
   ])('binds %s to the receiver', (_label, source) => {
-    expect(makeReturn(source)).toEqual({ rawName: 'Factory', receiverRelative: true });
+    expect(makeOrigin(source)).toBe('receiver');
   });
 
   it.each([
     ['self', 'class Factory { public function make(): self { return $this; } }'],
     ['nullable self', 'class Factory { public function make(): ?self { return $this; } }'],
-    [
-      'a static method returning self',
-      'class Factory { public static function make(): self { return new self(); } }',
-    ],
     ['self on an enum', 'enum Factory { case A; public function make(): self { return $this; } }'],
-  ])('binds %s to the declaring type', (_label, source) => {
-    expect(makeReturn(source)).toEqual({ rawName: 'Factory', receiverRelative: undefined });
+  ])('follows the returned receiver for %s', (_label, source) => {
+    expect(makeOrigin(source)).toBe('receiver');
+  });
+
+  it('uses the declaring type for a static method constructing new self', () => {
+    expect(
+      makeOrigin('class Factory { static function make(): self { return new self(); } }'),
+    ).toBe('declaring-type');
+  });
+
+  it('declines new self under a late-static return bound', () => {
+    expect(
+      makeOrigin('class Factory { function make(): static { return new self(); } }'),
+    ).toBeUndefined();
+  });
+
+  it.each([
+    'interface Factory { public function make(): static; }',
+    'abstract class Factory { abstract public function make(): static; }',
+  ])('declines a bodyless method on %s', (source) => {
+    expect(makeOrigin(source)).toBeUndefined();
   });
 
   it.each([
     ['static', 'trait Factory { public function make(): static { return $this; } }'],
     ['self', 'trait Factory { public function make(): self { return $this; } }'],
   ])('binds %s in a trait to the receiver', (_label, source) => {
-    expect(makeReturn(source)).toEqual({ rawName: 'Factory', receiverRelative: true });
+    expect(makeOrigin(source)).toBe('receiver');
   });
 
   it.each([
     ['static', 'class Factory { public function make(): static { return $this; } }'],
     ['self', 'class Factory { public function make(): self { return $this; } }'],
     ['static in a trait', 'trait Factory { public function make(): static { return $this; } }'],
-  ])('keeps the %s binding in its class scope, not the shared Module scope', (_label, source) => {
-    expect(makeScopeKind(source)).toBe('Class');
+  ])('keeps the %s invocation result out of lexical type bindings', (_label, source) => {
+    expect(makeScopeKind(source)).toBeUndefined();
+    expect(makeOrigin(source)).toBe('receiver');
   });
 
   it('still hoists a written class return type to the Module scope', () => {
@@ -73,6 +90,9 @@ describe('PHP `self` / `static` method return types', () => {
   });
 
   it('binds nothing for `static` in an anonymous class', () => {
+    expect(
+      makeOrigin('$o = new class { public function make(): static { return $this; } };'),
+    ).toBeUndefined();
     expect(
       makeReturn('$o = new class { public function make(): static { return $this; } };'),
     ).toEqual({ rawName: undefined, receiverRelative: undefined });
