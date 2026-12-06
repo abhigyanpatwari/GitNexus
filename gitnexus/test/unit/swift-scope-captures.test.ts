@@ -315,3 +315,53 @@ lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
     ['xs', 34],
   ]);
 });
+
+describe('optional named array access within its binding region', () => {
+  const markerChains = (program: string) =>
+    emitSwiftScopeCaptures(program, 'optional.swift').flatMap((match) =>
+      match['@reference.name']?.text === 'marker'
+        ? [[match['@reference.name'].range.startLine, match['@reference.receiver-chain']?.text]]
+        : [],
+    );
+
+  it('accepts guarded, condition-bound, locally rebound and explicitly unwrapped indices', () => {
+    const source = `struct Item { func marker() { print("item") } }
+func conditions(_ xs: Array<Item>?) {
+    if let xs = xs { xs[0].marker() }
+    while let xs { xs[0].marker(); break }
+    guard let xs else { return }
+    xs[0].marker()
+}
+func local(_ xs: Array<Item>?, _ replacement: [Item]) {
+    let xs = replacement
+    xs[0].marker()
+}
+func elements(_ xs: Array<Item?>?) {
+    xs?[0]?.marker()
+    xs![0]!.marker()
+}
+conditions([Item()])
+local(nil, [Item()])
+elements([Item()])
+`;
+    expect(markerChains(source)).toEqual([
+      [3, '2|xs|i'],
+      [4, '2|xs|i'],
+      [6, '2|xs|i'],
+      [10, '2|xs|i'],
+      [13, '2|xs|i'],
+      [14, '2|xs|i'],
+    ]);
+  });
+
+  it('records an unresolved step for a missing container or element unwrap', () => {
+    const source = `struct Item { func marker() {} }
+func missingContainer(_ xs: Array<Item>?) { xs[0].marker() }
+func missingElement(_ xs: Array<Item?>) { xs[0].marker() }
+`;
+    expect(markerChains(source)).toEqual([
+      [2, '2|xs|i|~'],
+      [3, '2|xs|i|~'],
+    ]);
+  });
+});
