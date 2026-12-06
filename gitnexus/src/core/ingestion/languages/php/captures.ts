@@ -1551,6 +1551,8 @@ function synthesizeSingleForeach(
   // function-scoped, so the value variable owns its name from its binding
   // site to the end of the callable, after the loop too. Anchoring on the
   // body made a reused parameter name take over only after the loop (#4483).
+  // A reused parameter name is confined to the loop like a branch arm, since
+  // the loop may run zero times: after it the name continues untyped.
   const anchorNode = loopVarNode;
 
   return confineBranchRebinding(
@@ -1581,7 +1583,8 @@ function isPhpParameterOf(node: SyntaxNode, name: string): boolean {
  * Keep a rebinding of a parameter inside the branch arm that holds it (#4483).
  * PHP variables are function-scoped, so a local that reuses a parameter's
  * name owns it from its declaration on. When the declaration sits in one arm
- * of an `if`/`elseif`/`else` or in one `catch` clause of a `try`, that span
+ * of an `if`/`elseif`/`else`, in one `catch` clause of a `try`, or in a
+ * `foreach` (an arm that may not run), that span
  * would also cover the sibling arms, which never run after it, and the code
  * after the branch, which also runs when the arm did not. So the rebinding is
  * confined to its arm (`@type-binding.extent`) and continues after the
@@ -1657,9 +1660,12 @@ interface PhpBranch {
  * the node whose end joins them. A `try` body is not an arm (a handler can run
  * after part of it). Its `catch` clauses are, joined by the last of them so a
  * `finally` block counts as after the join; they never cover every path.
- * `switch` cases fall through, so they are not arms.
+ * A `foreach` is one arm, itself: its value variable and body run only when
+ * the iterable is not empty, so after the loop the name may still hold the
+ * value it had before. `switch` cases fall through, so they are not arms.
  */
 function phpBranchArms(node: SyntaxNode): PhpBranch | null {
+  if (node.type === 'foreach_statement') return { arms: [node], join: node, exhaustive: false };
   const bodyOf = (clause: SyntaxNode): SyntaxNode | undefined =>
     clause.childForFieldName('body') ??
     clause.namedChildren.find(

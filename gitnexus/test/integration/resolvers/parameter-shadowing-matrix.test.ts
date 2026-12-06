@@ -16,8 +16,8 @@
  *   local inside an inner block keeps the name only to the block's end: Kotlin
  *   and Swift, whose blocks are not scopes, mark it with `@type-binding.extent`.
  *   Python and PHP variables are function-scoped, so a local keeps the name
- *   after its block; only a rebinding in one arm of a branch is confined to
- *   that arm. After the statement that joins the arms the arm may not have
+ *   after its block; only a rebinding in one arm of a branch (for PHP, also
+ *   in a `foreach`, which may run zero times) is confined to that arm. After the statement that joins the arms the arm may not have
  *   run, so the name continues untyped there (`@type-binding.resume` with
  *   `@type-binding.untyped`); PHP keeps the type when every arm of an
  *   `if`/`else` constructs the same class.
@@ -314,6 +314,14 @@ function oneArmCall(Address $l, bool $c) { if ($c) { $l = makeErr(); } $l->save(
 function joinSameClass(Address $l, bool $c) { if ($c) { $l = new HUser(); } else { $l = new HUser(); } $l->save(); }
 function joinOtherClass(Address $l, bool $c) { if ($c) { $l = new HUser(); } else { $l = new HErr(); } $l->save(); }
 function joinNoElse(Address $l, bool $c, bool $d) { if ($c) { $l = new HUser(); } elseif ($d) { $l = new HUser(); } $l->save(); }
+/** @param HUser[] $users */
+function loopAfter(Address $l, array $users) { foreach ($users as $l) { $l->before(); } $l->save(); }
+/** @param HUser[] $users */
+function loopRefAfter(Address $l, array $users) { foreach ($users as &$l) { $l->before(); } $l->save(); }
+/** @param HUser[] $users */
+function loopPairAfter(Address $l, array $users) { foreach ($users as $k => $l) { $l->before(); } $l->save(); }
+function untypedLoopAfter(Address $l, array $xs) { foreach ($xs as $l) { $l->before(); } $l->save(); }
+function loopAssignAfter(Address $l, array $xs) { foreach ($xs as $x) { $l = new HUser(); $l->save(); } $l->after(); }
 `;
 const phpM = (name: string) => `Method:${PHP_FILE}:${name}#0`;
 
@@ -742,6 +750,38 @@ const CASES: readonly LanguageCase[] = [
         name: 'elseif-without-else-join-untyped',
         callerId: `Function:${PHP_FILE}:joinNoElse`,
         targets: [`Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // The loop can run zero times: element type inside, untyped after it.
+        name: 'foreach-rebind-then-after-untyped',
+        callerId: `Function:${PHP_FILE}:loopAfter`,
+        targets: [phpM('HUser.before')],
+        status: 'resolves',
+      },
+      {
+        name: 'foreach-by-ref-rebind-then-after-untyped',
+        callerId: `Function:${PHP_FILE}:loopRefAfter`,
+        targets: [phpM('HUser.before')],
+        status: 'resolves',
+      },
+      {
+        name: 'foreach-key-value-rebind-then-after-untyped',
+        callerId: `Function:${PHP_FILE}:loopPairAfter`,
+        targets: [phpM('HUser.before')],
+        status: 'resolves',
+      },
+      {
+        name: 'untyped-foreach-then-after-untyped',
+        callerId: `Function:${PHP_FILE}:untypedLoopAfter`,
+        targets: [],
+        status: 'resolves',
+      },
+      {
+        // A rebinding in the loop body is confined the same way.
+        name: 'foreach-body-assign-then-after-untyped',
+        callerId: `Function:${PHP_FILE}:loopAssignAfter`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
         status: 'resolves',
       },
     ],
