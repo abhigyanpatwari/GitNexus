@@ -133,6 +133,8 @@ describe('analyzeCommand heap respawn', () => {
 
   beforeEach(() => {
     initialNodeOptions = process.env.NODE_OPTIONS;
+    // A heap pin in the developer's shell would change admission; cases that need one set it.
+    delete process.env.NODE_OPTIONS;
     delete process.env.GITNEXUS_MEMORY;
     vi.resetModules();
     spawnMock.mockReset();

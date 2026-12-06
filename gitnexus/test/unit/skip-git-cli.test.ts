@@ -3,6 +3,7 @@ import { execSync } from 'child_process';
 import path from 'path';
 import os from 'os';
 import fs from 'fs';
+import { cliAnalysisEnv } from '../helpers/cli-entry.js';
 
 describe('--skip-git CLI flag', () => {
   const cliPath = path.resolve(__dirname, '../../dist/cli/index.js');
@@ -66,15 +67,14 @@ describe('--skip-git CLI flag', () => {
     execSync('git init', { cwd: tmpDir, stdio: 'ignore' });
     fs.writeFileSync(path.join(tmpDir, 'a.ts'), 'export const a = 1;\n');
 
-    const env = {
-      ...process.env,
+    const env = cliAnalysisEnv({
       HOME: gitnexusHome,
       GITNEXUS_HOME: gitnexusHome,
       // This suite tests repository-root selection, not extension installation.
       // Keep child CLI runs offline so an unavailable FTS download cannot consume
       // Vitest's per-test timeout.
       GITNEXUS_LBUG_EXTENSION_INSTALL: 'never',
-    };
+    });
 
     try {
       let output: string;
@@ -132,12 +132,11 @@ describe('--skip-git CLI flag', () => {
       'export function leaked() { return 42; }\n',
     );
 
-    const env = {
-      ...process.env,
+    const env = cliAnalysisEnv({
       HOME: gitnexusHome,
       GITNEXUS_HOME: gitnexusHome,
       GITNEXUS_LBUG_EXTENSION_INSTALL: 'never',
-    };
+    });
 
     try {
       try {
@@ -201,12 +200,11 @@ describe('--skip-git CLI flag', () => {
     let gitnexusHome: string;
 
     function testEnv() {
-      return {
-        ...process.env,
+      return cliAnalysisEnv({
         HOME: gitnexusHome,
         GITNEXUS_HOME: gitnexusHome,
         GITNEXUS_LBUG_EXTENSION_INSTALL: 'never',
-      };
+      });
     }
 
     function readRegistry(): Array<{ name: string; path: string }> {

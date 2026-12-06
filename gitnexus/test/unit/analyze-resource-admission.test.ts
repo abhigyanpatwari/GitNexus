@@ -36,6 +36,8 @@ beforeEach(() => {
   });
   process.exitCode = undefined;
   vi.stubEnv('GITNEXUS_MEMORY', 'off');
+  // A heap pin in the developer's shell is a reservation here; cases that need one stub it.
+  vi.stubEnv('NODE_OPTIONS', '');
   for (const key of [
     'GITNEXUS_ANALYSIS_SUPERVISED',
     'GITNEXUS_ANALYSIS_MAIN_HEAP_MB',

@@ -8,6 +8,8 @@
  * Boots createServer the same way as api-fts-mode.test.ts (mocked listen,
  * no LadybugDB/MCP). analyze-api.test.ts cannot import api.ts.
  */
+// /api/embed admits the running heap before it checks the slot; pin the host.
+import '../helpers/mock-analysis-host.js';
 import express from 'express';
 import { EventEmitter } from 'node:events';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
