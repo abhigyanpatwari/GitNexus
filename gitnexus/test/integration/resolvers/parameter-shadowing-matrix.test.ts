@@ -127,6 +127,9 @@ function loopRebind(Address $l, array $users) { $l->before(); foreach ($users as
 function controlLoop(array $users) { foreach ($users as $u) { $u->save(); } }
 function controlCatch() { try { } catch (HErr $u) { $u->save(); } }
 function catchRebind(Address $l) { $l->before(); try { $l->after(); } catch (HErr $l) { $l->save(); } }
+function makeErr(): HErr { return new HErr(); }
+/** @param HUser[] $users */
+function loopThenCall(Address $l, array $users) { foreach ($users as $l) { $l->before(); } $l = makeErr(); $l->save(); }
 `;
 const phpM = (name: string) => `Method:${PHP_FILE}:${name}#0`;
 
@@ -302,6 +305,13 @@ const CASES: readonly LanguageCase[] = [
         name: 'foreach-rebinding',
         callerId: `Function:${PHP_FILE}:loopRebind`,
         targets: [phpM('Address.before'), phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        // A call-result assignment after the loop owns the name again.
+        name: 'foreach-then-call-result',
+        callerId: `Function:${PHP_FILE}:loopThenCall`,
+        targets: [phpM('HErr.save'), `Function:${PHP_FILE}:makeErr`, phpM('HUser.before')],
         status: 'resolves',
       },
       {

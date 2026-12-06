@@ -610,8 +610,11 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
   // is taken as the name (not as a value).
   let pendingName: SyntaxNode | null = null;
   let awaitingName = false;
-  // Names bound by earlier clauses of this statement.
+  // Names bound by earlier clauses of this statement, and the type source of
+  // those that were typed: a guard alias of one reuses it, since a guard
+  // binding starts after the whole guard and cannot read the earlier clause.
   const boundEarlier = new Set<string>();
+  const typedEarlier = new Map<string, { readonly call: boolean; readonly type: SyntaxNode }>();
 
   for (let i = 0; i < stmtNode.childCount; i++) {
     const child = stmtNode.child(i);
@@ -645,7 +648,26 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
     // pendingName either way so an untyped clause doesn't steal the next
     // clause's value.
     const callee = optionalBindingCallee(child);
-    if (callee !== null) {
+    const earlier =
+      !isIf && child.type === 'simple_identifier' && child.text !== pendingName.text
+        ? typedEarlier.get(child.text)
+        : undefined;
+    if (earlier !== undefined) {
+      // `guard let a = f(), let u = a`: `u` takes `a`'s own type source.
+      const tag = earlier.call ? '@type-binding.constructor' : '@type-binding.alias';
+      out.push({
+        [tag]: nodeToCapture(tag, stmtNode),
+        '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
+        '@type-binding.type': syntheticCapture(
+          '@type-binding.type',
+          earlier.type,
+          earlier.type.text,
+        ),
+        ...confinement,
+      });
+      typedEarlier.set(pendingName.text, earlier);
+    } else if (callee !== null) {
+      typedEarlier.set(pendingName.text, { call: true, type: callee });
       out.push({
         '@type-binding.constructor': isIf
           ? spanCapture('@type-binding.constructor', stmtNode, child)
@@ -663,7 +685,9 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       // An if-let alias is anchored on its own value, so the aliased name is
       // looked up there: after any earlier clause that rebinds it
       // (`if let a = f(), let u = a`). A guard-let binding starts after the
-      // whole guard, so a guard alias of an earlier clause's name declines.
+      // whole guard; a guard alias of an earlier typed clause is handled
+      // above, and one of an untyped clause declines.
+      typedEarlier.set(pendingName.text, { call: false, type: child });
       out.push({
         '@type-binding.alias': isIf
           ? nodeToCapture('@type-binding.alias', child)
@@ -672,6 +696,9 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
         '@type-binding.type': syntheticCapture('@type-binding.type', child, child.text),
         ...confinement,
       });
+    } else {
+      // An untyped clause hides any earlier typed clause of the same name.
+      typedEarlier.delete(pendingName.text);
     }
     boundEarlier.add(pendingName.text);
     pendingName = null;
@@ -852,13 +879,42 @@ function isPlainOptionalParameter(node: SyntaxNode, name: string): boolean {
 /** The written type of parameter `name` of the function enclosing `node`. */
 function writtenParameterType(node: SyntaxNode, name: string): string | undefined {
   let owner = node.parent;
-  while (owner !== null && !SWIFT_PARAMETER_OWNERS.has(owner.type)) owner = owner.parent;
+  while (owner !== null && !SWIFT_PARAMETER_OWNERS.has(owner.type)) {
+    // A closure parameter of the same name hides the enclosing function's.
+    if (owner.type === 'lambda_literal' && closureDeclares(owner, name)) return undefined;
+    owner = owner.parent;
+  }
   if (owner === null) return undefined;
   const parameter = swiftMethodConfig
     .extractParameters?.(owner)
     ?.find((candidate) => candidate.name === name);
   // The source spelling, not the simplified type name (`[User]`, not `User`).
   return (parameter?.rawType ?? parameter?.type)?.replace(/^inout\s+/, '').trim();
+}
+
+/**
+ * Does closure `lambda` bind `name` itself: as a parameter (`{ (xs: Repo) in }`,
+ * `{ xs in }`) or in its capture list (`{ [xs = other] in }`)?
+ */
+function closureDeclares(lambda: SyntaxNode, name: string): boolean {
+  const captured = lambda.namedChildren
+    .find((child) => child.type === 'capture_list')
+    ?.namedChildren.some(
+      (item) =>
+        item.type === 'capture_list_item' &&
+        item.children.some((child) => child.type === '=') &&
+        item.namedChildren.find((child) => child.type === 'simple_identifier')?.text === name,
+    );
+  if (captured === true) return true;
+  const signature = lambda.namedChildren.find((child) => child.type === 'lambda_function_type');
+  if (signature === undefined) return false;
+  return signature
+    .descendantsOfType('lambda_parameter')
+    .some((parameter) =>
+      parameter.namedChildren.some(
+        (child) => child.type === 'simple_identifier' && child.text === name,
+      ),
+    );
 }
 
 /** Is this navigation_expression the callee of a call (`a.b` in `a.b()`)?

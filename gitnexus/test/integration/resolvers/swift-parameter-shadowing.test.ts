@@ -87,6 +87,9 @@ func loopThenIfLet(_ users: [User], _ maybe: Address?) {
 func clauseChain(_ a: Address) { if let a = findNested(1), let u = a { u.inside() } }
 func guardChain(_ a: Address) { guard let a = findNested(1), let u = a else { return }; u.after() }
 func guardElse(_ l: Address) { guard let l = findUserFor(0) else { l.other(); return }; l.after() }
+func closureParam(_ xs: [User]) { let g = { (xs: Repo) in for u in xs { u.inside() } }; g(Repo()) }
+func captureRebind(_ xs: [User], _ admins: [Admin]) { let g = { [xs = admins] in for u in xs { u.inside() } }; g() }
+func closureOuter(_ xs: [User]) { let g = { for u in xs { u.save() } }; g() }
 func optionalArray(_ users: [User]?) { if let list = users { list.save() } }
 func loopOverOwnName(_ l: Address) { for l: User in l.items() { l.inside() } }
 func nestedShadow(_ l: Address) {
@@ -177,15 +180,32 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
   },
   {
     // A guard binding starts after the guard, so an alias of an earlier
-    // clause's name declines rather than read the parameter.
-    name: 'a guard-let alias of an earlier clause name is not typed as the parameter',
+    // clause takes that clause's own type source, never the parameter's.
+    name: 'a guard-let alias reads the name as an earlier clause bound it',
     caller: 'guardChain',
-    targets: [],
+    targets: ['User.after'],
   },
   {
     name: 'a guard-let does not own the name in its else branch',
     caller: 'guardElse',
     targets: ['Address.other', 'User.after'],
+  },
+  {
+    // The closure's `xs` hides the function's `[User]` parameter: iterating
+    // the custom `Repo` leaves `u` untyped.
+    name: 'a loop in a closure does not borrow an outer parameter of the same name',
+    caller: 'closureParam',
+    targets: [],
+  },
+  {
+    name: 'a closure capture that rebinds the name hides the outer parameter',
+    caller: 'captureRebind',
+    targets: [],
+  },
+  {
+    name: 'a closure that does not rebind the name still reads the outer parameter',
+    caller: 'closureOuter',
+    targets: ['User.save'],
   },
   {
     // `list` is the array, not an element: no element method may be reached.
