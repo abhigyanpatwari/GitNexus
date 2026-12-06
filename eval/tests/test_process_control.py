@@ -860,6 +860,42 @@ def test_parse_proc_stat_handles_parens_and_spaces_in_comm() -> None:
     assert process_control._parse_proc_stat("42 (short) Z 1") is None
 
 
+def _fake_proc_member(proc_root: Path, pid: int, state: str, pgid: int) -> None:
+    entry = proc_root / str(pid)
+    (entry / "task" / str(pid)).mkdir(parents=True)
+    stat = f"{pid} (p) {state} 1 {pgid} {pgid} 0\n"
+    (entry / "stat").write_text(stat)
+    (entry / "task" / str(pid) / "stat").write_text(stat)
+
+
+@pytest.mark.parametrize(("successor_state", "expected"), [("S", True), ("Z", None)])
+def test_group_liveness_sees_a_member_forked_while_proc_is_listed(
+    tmp_path: Path, monkeypatch, successor_state: str, expected: bool | None
+) -> None:
+    """A member created after `/proc` was listed must not be read as "zombies only".
+
+    The listing is a snapshot. Process 101 is alive when it is taken, forks 102
+    and is a zombie by the time its stat is read; 102 is not in the listing. A
+    live 102 makes the group live. A 102 that is itself a zombie by the next
+    pass may have forked in turn, so the verdict is "uncertain", never False.
+    """
+    _fake_proc_member(tmp_path, 101, "Z", 101)
+    real_scandir = os.scandir
+    listings = 0
+
+    def scandir(path):
+        nonlocal listings
+        snapshot = list(real_scandir(path))
+        if Path(path) == tmp_path:
+            listings += 1
+            if listings == 1:
+                _fake_proc_member(tmp_path, 102, successor_state, 101)
+        return iter(snapshot)
+
+    monkeypatch.setattr(process_control.os, "scandir", scandir)
+    assert process_control._classify_proc_group_liveness(101, proc_root=tmp_path) is expected
+
+
 def test_group_liveness_falls_back_conservatively_when_uncertain(tmp_path: Path, monkeypatch) -> None:
     # 1. All zombie members + zombie task -> False (safe, no SIGKILL)
     z_dir = tmp_path / "101"

@@ -294,19 +294,17 @@ def _task_group_has_non_zombie(proc_entry: Path) -> bool | None | Literal["missi
     return False if saw_zombie_task else "missing"
 
 
-def _classify_proc_group_liveness(pgid: int, *, proc_root: Path = _PROC_ROOT) -> bool | None:
-    """Inspect Linux `/proc` to tell live/stopped members from zombie-only groups.
-
-    Returns ``True`` if any non-zombie process or task in ``pgid`` exists,
-    ``False`` if at least one member of ``pgid`` was observed and every observed
-    member and task is a zombie (``'Z'``), or ``None`` if liveness is uncertain.
+def _scan_proc_group(pgid: int, proc_root: Path) -> frozenset[int] | bool | None:
+    """One pass over `/proc`: ``True`` for any non-zombie member of ``pgid``,
+    the pids of its zombie members when only zombies were seen, ``None`` when
+    the pass is inconclusive (unreadable entries, or no member seen at all).
     """
     try:
         entries = list(os.scandir(proc_root))
     except OSError:
         return None
 
-    saw_zombie_member = False
+    zombies: set[int] = set()
     for entry in entries:
         if not entry.name.isdigit():
             continue
@@ -327,8 +325,31 @@ def _classify_proc_group_liveness(pgid: int, *, proc_root: Path = _PROC_ROOT) ->
             return None
         if tasks_live:
             return True
-        saw_zombie_member = True
-    return False if saw_zombie_member else None
+        zombies.add(int(entry.name))
+    return frozenset(zombies) if zombies else None
+
+
+def _classify_proc_group_liveness(pgid: int, *, proc_root: Path = _PROC_ROOT) -> bool | None:
+    """Inspect Linux `/proc` to tell live/stopped members from zombie-only groups.
+
+    Returns ``True`` if any non-zombie process or task in ``pgid`` exists,
+    ``False`` if the group provably holds only zombies (``'Z'``), or ``None``
+    if liveness is uncertain.
+
+    A directory listing is a snapshot: a member forked while it is being read
+    is not in it, and its parent may be a zombie by the time it is read. So a
+    single zombie-only pass proves nothing. Zombies cannot fork, though: when
+    a second listing shows no member beyond the zombies of the first, no live
+    member existed in between. Anything else in the second pass (a live
+    member, a zombie the first pass did not see) is not zombie-only.
+    """
+    first = _scan_proc_group(pgid, proc_root)
+    if not isinstance(first, frozenset):
+        return first
+    second = _scan_proc_group(pgid, proc_root)
+    if not isinstance(second, frozenset):
+        return second
+    return False if second <= first else None
 
 
 def _group_has_live_members(pgid: int) -> bool:
