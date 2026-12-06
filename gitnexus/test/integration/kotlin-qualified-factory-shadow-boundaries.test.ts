@@ -26,6 +26,10 @@ const cases: Record<string, string> = {
   'implicit.kt': `fun probeImplicit() { listOf(Shadow()).forEach { val x = it.make(); x.m(); it.make().m() } }`,
   'catch.kt': `fun probeCatch() { try { throw ShadowError() } catch (kqfmod: ShadowError) { ${body} } }`,
   'loop.kt': `fun probeLoop(items: List<Shadow>) { for (kqfmod in items) { ${body} } }`,
+  // A typed loop variable owns its name only inside the body (#4483); the
+  // head is still that value there.
+  'annotatedloop.kt': `fun probeAnnotatedLoop(items: List<Shadow>) { for (kqfmod: Shadow in items) { ${body} } }`,
+  'nestedloop.kt': `fun probeNestedLoop(flag: Boolean, items: List<Shadow>) { if (flag) { for (kqfmod in items) { ${body} } } }`,
   'member.kt': `class Host(val kqfmod: Shadow) { fun probeMember() { ${body} } }`,
   'companion.kt': `class Host { companion object { val kqfmod = Shadow() }; fun probeCompanion() { ${body} } }`,
   'alias.kt': `import parents.kqfObject as kqfmod\nfun probeAlias() { ${body} }`,

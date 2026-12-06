@@ -156,6 +156,11 @@ export function resolveKotlinQualifiedCallee(
     // Block scopes include receiver lambdas. Their implicit receiver contract
     // is not retained, so they cannot prove that a head names a package.
     if (scope.kind === 'Block') return undefined;
+    // A typed loop variable declares no symbol, and its type fact owns the name
+    // only inside the loop body (#4483), so the position-free claim lookup
+    // above cannot see it. The hook has no call position to place the call
+    // inside or outside that body: any such fact keeps the head a value.
+    if (scope.typeBindingTakeovers?.has(head) === true) return undefined;
     const owner = findEnclosingClassDef(current, scopes);
     if (owner !== undefined) owners.add(owner.nodeId);
     const receiver = scope.typeBindings.get('this');
