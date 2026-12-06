@@ -292,6 +292,9 @@ function touchesOwnLines(sorted: SymbolRow[], i: number, lo: number, hi: number)
     if (Math.max(from, other.startLine) > next) return true;
     next = Math.max(next, Math.min(to, other.endLine) + 1);
     if (next > to) return false;
+    // `byPosition` orders ties in `startLine` by `endLine` descending, so no
+    // later row sharing `other.startLine` can open a gap or extend `next`.
+    j = startsAfter(sorted, other.startLine) - 1;
   }
   return next <= to;
 }
@@ -367,14 +370,18 @@ function primaryHits(
   hits: SymbolRow[],
   lo: number,
   hi: number,
+  needEnclosing: boolean,
 ): { row: SymbolRow; enclosing: SymbolRow[] }[] {
   const primary: { row: SymbolRow; enclosing: SymbolRow[] }[] = [];
   let open: SymbolRow[] = [];
   for (let i = 0; i < hits.length; i++) {
     const row = hits[i];
-    open = open.filter((outer) => outer.endLine >= row.startLine);
-    const enclosing = open.filter((outer) => strictlyInside(row, outer));
-    open.push(row);
+    let enclosing: SymbolRow[] = [];
+    if (needEnclosing) {
+      open = open.filter((outer) => outer.endLine >= row.startLine);
+      enclosing = open.filter((outer) => strictlyInside(row, outer));
+      open.push(row);
+    }
     if (touchesOwnLines(hits, i, lo, hi)) primary.push({ row, enclosing });
   }
   return primary;
@@ -519,13 +526,17 @@ interface AssociationBudget {
 
 function recordPrimaryHits(
   matches: Map<string, Match>,
-  hits: SymbolRow[],
+  primary: readonly { row: SymbolRow; enclosing: SymbolRow[] }[],
   range: RangeRequest,
   lo: number,
   hi: number,
   budget: AssociationBudget,
 ): void {
-  for (const { row, enclosing } of primaryHits(hits, lo, hi)) {
+  if (budget.kept >= budget.cap) {
+    budget.total += primary.length;
+    return;
+  }
+  for (const { row, enclosing } of primary) {
     budget.total++;
     if (budget.kept >= budget.cap) continue;
     budget.kept++;
@@ -561,6 +572,9 @@ export function matchRangesToSymbols(
   const matches = new Map<string, Match>();
   const unmatched: UnmatchedRange[] = [];
   const budget: AssociationBudget = { kept: 0, total: 0, cap: maxMatchedRanges };
+  // Cache primary hits per `(indexedPath, lo, hi)` so duplicate ranges do not
+  // repeat the overlap and own-lines work.
+  const primaryCache = new Map<string, { row: SymbolRow; enclosing: SymbolRow[] }[] | null>();
   for (const range of ranges) {
     const echo = {
       index: range.index,
@@ -583,13 +597,18 @@ export function matchRangesToSymbols(
     }
     const lo = toZeroBasedLine(range.startLine);
     const hi = toZeroBasedLine(range.endLine);
-    const indexed = indexedByPath.get(resolution.indexedPath);
-    const hits = hitsIn(indexed, lo, hi);
-    if (hits.length === 0) {
+    const cacheKey = `${resolution.indexedPath}\0${lo}\0${hi}`;
+    let primary = primaryCache.get(cacheKey);
+    if (primary === undefined) {
+      const hits = hitsIn(indexedByPath.get(resolution.indexedPath), lo, hi);
+      primary = hits.length === 0 ? null : primaryHits(hits, lo, hi, budget.kept < budget.cap);
+      primaryCache.set(cacheKey, primary);
+    }
+    if (primary === null) {
       unmatched.push({ ...echo, reason: 'no-symbol-in-range' });
       continue;
     }
-    recordPrimaryHits(matches, hits, range, lo, hi, budget);
+    recordPrimaryHits(matches, primary, range, lo, hi, budget);
   }
 
   for (const { symbol, parents } of matches.values()) {

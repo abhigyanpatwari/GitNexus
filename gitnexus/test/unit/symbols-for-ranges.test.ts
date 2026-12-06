@@ -336,6 +336,34 @@ describe('matchRangesToSymbols cost and definition', () => {
     expect(counter.n).toBeLessThan(count * 60);
   });
 
+  it('memoizes duplicate broad ranges and skips same-start nested ties in touchesOwnLines', () => {
+    const count = 200;
+    const probe = (copies: number, maxMatchedRanges: number) => {
+      const counter = { n: 0 };
+      // Same-start nested spans [0, count], [0, count - 1], ..., [0, 1].
+      const rows = Array.from({ length: count }, (_, i) =>
+        countingRow(`Function:src/a.ts:n${i}`, 0, count - i, counter),
+      );
+      const ranges = Array.from({ length: copies }, (_, i) => range(i, file, 1, count + 1));
+      const matched = matchRangesToSymbols(ranges, resolved, rows, maxMatchedRanges);
+      return { matched, reads: counter.n };
+    };
+
+    // With association cap = 0, enclosing parents are skipped and only
+    // touchesOwnLines runs: tie-skipping keeps reads O(N log N), not Θ(N²).
+    const ownLinesOnly = probe(1, 0);
+    expect(ownLinesOnly.matched.totalMatchedRanges).toBe(count);
+    expect(ownLinesOnly.reads).toBeLessThan(count * 40);
+
+    // 1,000 duplicate broad ranges reuse the cached primaryHits from the first
+    // range instead of repeating the matching work 1,000 times.
+    const once = probe(1, 500);
+    const thousand = probe(1_000, 500);
+    expect(thousand.matched.totalMatchedRanges).toBe(count * 1_000);
+    expect(thousand.matched.symbols.reduce((sum, s) => sum + s.matchedRanges.length, 0)).toBe(500);
+    expect(thousand.reads).toBeLessThan(once.reads + 2_000);
+  });
+
   it('agrees with the slice-and-filter scan on random multi-range requests', () => {
     // The overlap scan as it was before the segment tree (slice, then filter),
     // with the own-lines rule written out pairwise, accumulated per symbol.
