@@ -1123,9 +1123,8 @@ const SWIFT_TYPE_DECLARATIONS = new Set(['class_declaration', 'protocol_declarat
 function shadowsAt(owner: SyntaxNode, child: SyntaxNode, name: string): boolean {
   if (owner.type === 'lambda_literal') return closureDeclares(owner, name);
   if (owner.type === 'statements') {
-    for (let sibling = child.previousNamedSibling; sibling; sibling = sibling.previousNamedSibling)
-      if (declaresAfterItself(sibling, name)) return true;
-    return false;
+    const first = blockDeclarations(owner).get(name);
+    return first !== undefined && first < child.startIndex;
   }
   if (child.type !== 'statements') return false;
   switch (owner.type) {
@@ -1157,37 +1156,73 @@ function followsElse(node: SyntaxNode): boolean {
   return false;
 }
 
-/** Does statement `stmt` declare `name` for the statements after it (`let`, `var`, `guard let`)? */
-function declaresAfterItself(stmt: SyntaxNode, name: string): boolean {
+/**
+ * Per tree, per `statements` block: each name a statement of the block declares
+ * for the statements after it (`let`, `var`, `guard let`), mapped to where the
+ * first such statement starts. Built once per block, so checking every loop and
+ * optional binding of a long block against what precedes it stays linear.
+ */
+const blockDeclarationsByTree = new WeakMap<object, Map<number, ReadonlyMap<string, number>>>();
+
+function blockDeclarations(block: SyntaxNode): ReadonlyMap<string, number> {
+  let byBlock = blockDeclarationsByTree.get(block.tree);
+  if (byBlock === undefined) blockDeclarationsByTree.set(block.tree, (byBlock = new Map()));
+  let first = byBlock.get(block.id);
+  if (first === undefined) {
+    const names = new Map<string, number>();
+    for (const stmt of block.namedChildren)
+      for (const name of namesDeclaredAfter(stmt))
+        if (!names.has(name)) names.set(name, stmt.startIndex);
+    byBlock.set(block.id, (first = names));
+  }
+  return first;
+}
+
+/** The names statement `stmt` declares for the statements after it (`let`, `var`, `guard let`). */
+function namesDeclaredAfter(stmt: SyntaxNode): readonly string[] {
   if (stmt.type === 'property_declaration')
-    return stmt.childrenForFieldName('name').some((pattern) => patternBinds(pattern, name, true));
-  if (stmt.type === 'guard_statement') return headerBinds(stmt, name);
-  return false;
+    return stmt.childrenForFieldName('name').flatMap((pattern) => patternBoundNames(pattern, true));
+  if (stmt.type === 'guard_statement') return headerBoundNames(stmt);
+  return [];
 }
 
 /** Does the condition list of an `if` / `guard` / `while` statement bind `name`? */
 function headerBinds(stmt: SyntaxNode, name: string): boolean {
-  return (
-    stmt.childrenForFieldName('bound_identifier').some((id) => id.text === name) ||
-    stmt.namedChildren.some((child) => child.type === 'pattern' && patternBinds(child, name, false))
-  );
+  return headerBoundNames(stmt).includes(name);
+}
+
+/** The names the condition list of an `if` / `guard` / `while` statement binds. */
+function headerBoundNames(stmt: SyntaxNode): string[] {
+  return [
+    ...stmt.childrenForFieldName('bound_identifier').map((id) => id.text),
+    ...stmt.namedChildren
+      .filter((child) => child.type === 'pattern')
+      .flatMap((child) => patternBoundNames(child, false)),
+  ];
+}
+
+/** Does `pattern` bind `name` (`patternBoundNames`)? */
+function patternBinds(pattern: SyntaxNode | null, name: string, implicit: boolean): boolean {
+  return patternBoundNames(pattern, implicit).includes(name);
 }
 
 /**
- * Does `pattern` bind `name`? Always through a `bound_identifier`. Where the
+ * The names `pattern` binds: always through a `bound_identifier`. Where the
  * pattern binds without `let` (a `for` item, a `let` declaration's tuple),
  * also through a bare name, but never an enum case (`.user(let n)`).
  */
-function patternBinds(pattern: SyntaxNode | null, name: string, implicit: boolean): boolean {
-  if (pattern === null) return false;
-  return pattern.descendantsOfType('simple_identifier').some((id) => {
-    if (id.text !== name) return false;
-    const parent = id.parent;
-    if (parent === null) return false;
-    if (parent.childrenForFieldName('bound_identifier').some((bound) => bound.id === id.id))
-      return true;
-    return implicit && parent.type === 'pattern' && id.previousSibling?.type !== '.';
-  });
+function patternBoundNames(pattern: SyntaxNode | null, implicit: boolean): string[] {
+  if (pattern === null) return [];
+  return pattern
+    .descendantsOfType('simple_identifier')
+    .filter((id) => {
+      const parent = id.parent;
+      if (parent === null) return false;
+      if (parent.childrenForFieldName('bound_identifier').some((bound) => bound.id === id.id))
+        return true;
+      return implicit && parent.type === 'pattern' && id.previousSibling?.type !== '.';
+    })
+    .map((id) => id.text);
 }
 
 /** The capture-list item of closure `lambda` that rebinds `name` (`[name = value]`). */
