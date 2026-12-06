@@ -12,7 +12,13 @@
  * - a loop variable that shadows a parameter is scoped to the loop, and two
  *   loops may reuse one name over different element types;
  * - the parameter is found through any declarator shape, including a function
- *   returning a reference.
+ *   returning a reference;
+ * - the range source is its nearest declaration, as in C++ name lookup: a
+ *   local declared before the loop, a parameter, a data member of the
+ *   enclosing class, or a namespace-scope variable. A nearer declaration whose
+ *   type is not written out (`auto`, an enclosing loop variable) gives no
+ *   binding; an outer same-named declaration is never used in its place;
+ * - a type written on the loop variable is used when the source gives none.
  *
  * User, Address and Order share member names, so a wrong element type shows up
  * as a wrong target instead of a silent miss.
@@ -161,6 +167,83 @@ void seq(std::vector<User> a, std::vector<Order> b) {
 }
 `;
 
+// (i) Range sources that are not parameters: a data member (in-class and
+// out-of-line member functions), a local, a namespace-scope variable, and a
+// loop variable with a written type over a source whose type is not written.
+const DECLARED = `#include "models.h"
+#include <vector>
+
+std::vector<Address> g_addresses;
+
+std::vector<User> loadUsers();
+
+class Team {
+public:
+    std::vector<Order> orders;
+    std::vector<User> members;
+    void inClass() {
+        for (auto& o : orders) { o.save(); }
+    }
+    void outOfLine();
+};
+
+void Team::outOfLine() {
+    for (auto& mem : members) { mem.append(); }
+}
+
+void localSource() {
+    std::vector<User> locals;
+    for (auto& u : locals) { u.save(); }
+}
+
+void globalSource() {
+    for (auto& a : g_addresses) { a.save(); }
+}
+
+void explicitType() {
+    auto loaded = loadUsers();
+    for (User& u : loaded) { u.before(); }
+}
+`;
+
+// (j) The nearest declaration of the source wins over an outer one with the
+// same name. Where the nearest one has no written container type, the loop
+// variable stays untyped: g++ binds Order's member in loopVariable and
+// untypedLocal, so an edge to User's would be wrong.
+const NEAREST = `#include "models.h"
+#include <vector>
+
+std::vector<Order> loadOrders();
+
+void innerLocal(std::vector<User> xs) {
+    if (xs.empty()) {
+        std::vector<Order> xs;
+        for (auto& x : xs) { x.save(); }
+    }
+}
+
+void loopVariable(std::vector<User> row, std::vector<std::vector<Order>> grid) {
+    for (auto& row : grid) {
+        for (auto& cell : row) { cell.append(); }
+    }
+}
+
+void untypedLocal(std::vector<User> ys) {
+    {
+        auto ys = loadOrders();
+        for (auto& y : ys) { y.save(); }
+    }
+}
+
+std::vector<User> items;
+
+void declaredLater() {
+    for (auto& first : items) { first.before(); }
+    std::vector<Order> items;
+    for (auto& second : items) { second.append(); }
+}
+`;
+
 interface Row {
   readonly source: string;
   readonly member: string;
@@ -198,6 +281,18 @@ const ROWS: readonly Row[] = [
   { source: 'deref', member: 'save', targets: [m('User', 'save')] },
   { source: 'seq', member: 'before', targets: [m('User', 'before')] },
   { source: 'seq', member: 'append', targets: [m('Order', 'append')] },
+  // (i)
+  { source: 'inClass', member: 'save', targets: [m('Order', 'save')] },
+  { source: 'outOfLine', member: 'append', targets: [m('User', 'append')] },
+  { source: 'localSource', member: 'save', targets: [m('User', 'save')] },
+  { source: 'globalSource', member: 'save', targets: [m('Address', 'save')] },
+  { source: 'explicitType', member: 'before', targets: [m('User', 'before')] },
+  // (j)
+  { source: 'innerLocal', member: 'save', targets: [m('Order', 'save')] },
+  { source: 'loopVariable', member: 'append', targets: [] },
+  { source: 'untypedLocal', member: 'save', targets: [] },
+  { source: 'declaredLater', member: 'before', targets: [m('User', 'before')] },
+  { source: 'declaredLater', member: 'append', targets: [m('Order', 'append')] },
 ];
 
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.CPlusPlus))(
@@ -212,6 +307,8 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CPlusPlus))(
       'methods.cpp': METHODS,
       'existing.cpp': EXISTING,
       'shapes.cpp': SHAPES,
+      'declared.cpp': DECLARED,
+      'nearest.cpp': NEAREST,
     });
 
     it.each(ROWS)('$member called from $source reaches $targets', ({ source, member, targets }) => {

@@ -13,10 +13,13 @@ import { logger } from '../../../logger.js';
  *   2. `for (auto& [key, user] : userMap)` — structured binding
  *   3. `for (auto& user : *usersPtr)` — dereference range-for
  *
- * Strategy: read the range source parameter's declared type from the
- * enclosing function or lambda, extract the last template argument as the
- * element type, and inject a typeBinding for the loop variable on the loop's
- * own block scope.
+ * Strategy: find the range source's nearest declaration (a local declared
+ * before the loop, a parameter of an enclosing function or lambda, a data
+ * member of the enclosing class, or a namespace-scope variable), extract the
+ * last template argument of its type as the element type, and inject a
+ * typeBinding for the loop variable on the loop's own block scope. When that
+ * gives no element type, a type written on the loop variable itself
+ * (`for (User& u : v)`) is used.
  */
 export function populateCppRangeBindings(
   parsedFiles: readonly ParsedFile[],
@@ -70,18 +73,10 @@ export function populateCppRangeBindings(
       const varNames = extractLoopVarNames(declarator);
       if (varNames.length === 0) continue;
 
-      // Determine the range source variable name (handle dereference)
-      const sourceVarName = extractSourceVarName(right);
-      if (sourceVarName === null) continue;
-
-      // Look up the source variable's full template type from the enclosing
-      // function's own parameters (scope typeBindings have been normalized
-      // and lost template params)
-      const fullType = findParamTemplateType(rangeNode, sourceVarName);
-      if (fullType === undefined) continue;
-
-      // Extract element type from the container type
-      const elementType = extractCppElementType(fullType);
+      // The element type of the range source's nearest declaration, read from
+      // the syntax tree (scope typeBindings have been normalized and lost
+      // template params), or else the type written on the loop variable.
+      const elementType = loopVariableType(rangeNode, extractSourceVarName(right));
       if (elementType === null) continue;
 
       // The loop variable is scoped to the loop: bind it on the loop's own
@@ -111,6 +106,8 @@ interface TsNode {
   readonly childCount: number;
   readonly isNamed: boolean;
   readonly parent: TsNode | null;
+  readonly startIndex: number;
+  readonly endIndex: number;
   readonly startPosition: { readonly row: number; readonly column: number };
   readonly endPosition: { readonly row: number; readonly column: number };
   child(index: number): TsNode | null;
@@ -167,30 +164,172 @@ function innerDeclarator(decl: TsNode): TsNode | null {
 }
 
 /**
- * The full (un-normalized) type text of parameter `name`, e.g.
- * `std::vector<User>`, from the nearest enclosing function or lambda that
- * declares it. This bypasses `normalizeCppTypeName`, which strips template
- * params. Walking outward lets a lambda read a captured outer parameter.
+ * The loop variable's type name: the element type of the range source's
+ * nearest declaration when that is a container whose type is written out,
+ * otherwise the type written on the loop variable itself.
  */
-function findParamTemplateType(node: TsNode, name: string): string | undefined {
-  for (let fn = node.parent; fn !== null; fn = fn.parent) {
-    if (!FUNCTION_LIKE_TYPES.has(fn.type)) continue;
-    const params = parameterListOf(fn);
-    if (params === null) continue;
-    for (let i = 0; i < params.childCount; i++) {
-      const param = params.child(i);
-      if (param === null || !PARAM_TYPES.has(param.type)) continue;
-      const typeNode = param.childForFieldName('type');
-      // The declarator may be: identifier, reference_declarator > identifier,
-      // or pointer_declarator > identifier.
-      const declNode = param.childForFieldName('declarator');
-      if (typeNode === null || declNode === null) continue;
-      const idents =
-        declNode.type === 'identifier' ? [declNode] : declNode.descendantsOfType('identifier');
-      if (idents.length > 0 && idents[idents.length - 1].text === name) return typeNode.text;
+function loopVariableType(rangeNode: TsNode, sourceVarName: string | null): string | null {
+  const sourceType =
+    sourceVarName === null ? undefined : findDeclaredType(rangeNode, sourceVarName);
+  const elementType = sourceType === undefined ? null : extractCppElementType(sourceType);
+  return elementType ?? explicitLoopVariableType(rangeNode);
+}
+
+/** The type written on the loop variable, unless it is a placeholder such as `auto`. */
+function explicitLoopVariableType(rangeNode: TsNode): string | null {
+  const typeNode = rangeNode.childForFieldName('type');
+  if (typeNode === null || typeNode.type === 'placeholder_type_specifier') return null;
+  return stripTypeDecorations(typeNode.text);
+}
+
+/**
+ * The full (un-normalized) type text of the nearest declaration of `name`
+ * visible at `node`, e.g. `std::vector<User>`. This bypasses
+ * `normalizeCppTypeName`, which strips template params.
+ *
+ * Walks outward and stops at the first declaration of the name, as C++ name
+ * lookup does: a local declared before `node`, the variable of an enclosing
+ * range-for, a parameter (a lambda can read a captured outer one), a data
+ * member of the enclosing class, a namespace-scope variable. A declaration
+ * whose type is not written out (`auto`, an enclosing loop variable) is
+ * returned as-is, so an outer same-named declaration is never used instead.
+ */
+function findDeclaredType(node: TsNode, name: string): string | undefined {
+  let inner = node;
+  for (let scope = node.parent; scope !== null; scope = scope.parent) {
+    const found = declaredTypeIn(scope, inner, name);
+    if (found !== undefined) return found;
+    inner = scope;
+  }
+  return undefined;
+}
+
+const BLOCK_TYPES: ReadonlySet<string> = new Set(['compound_statement']);
+const MEMBER_LIST_TYPES: ReadonlySet<string> = new Set(['field_declaration_list']);
+const NAMESPACE_TYPES: ReadonlySet<string> = new Set(['translation_unit', 'declaration_list']);
+const VARIABLE_DECLARATION_TYPES: ReadonlySet<string> = new Set([
+  'declaration',
+  'field_declaration',
+]);
+const CLASS_TYPES = ['class_specifier', 'struct_specifier'] as const;
+
+/** The type `scope` itself declares for `name`, seen from its child `inner`. */
+function declaredTypeIn(scope: TsNode, inner: TsNode, name: string): string | undefined {
+  if (BLOCK_TYPES.has(scope.type)) return variableTypeIn(scope, name, inner.startIndex);
+  if (MEMBER_LIST_TYPES.has(scope.type) || NAMESPACE_TYPES.has(scope.type)) {
+    return variableTypeIn(scope, name);
+  }
+  if (scope.type === 'for_range_loop') return enclosingLoopVariableType(scope, inner, name);
+  if (!FUNCTION_LIKE_TYPES.has(scope.type)) return undefined;
+  return parameterType(scope, name) ?? outOfLineMemberType(scope, name);
+}
+
+/**
+ * The type of a variable or data member `name` declared directly in `scope`;
+ * with `before`, only declarations that end before that source offset.
+ */
+function variableTypeIn(scope: TsNode, name: string, before?: number): string | undefined {
+  for (let i = 0; i < scope.childCount; i++) {
+    const child = scope.child(i);
+    if (child === null || !VARIABLE_DECLARATION_TYPES.has(child.type)) continue;
+    if (before !== undefined && child.endIndex > before) break;
+    if (declaresVariable(child, name)) return child.childForFieldName('type')?.text ?? '';
+  }
+  return undefined;
+}
+
+/** Whether a declaration has a declarator that names the variable `name`. */
+function declaresVariable(declaration: TsNode, name: string): boolean {
+  for (let i = 0; i < declaration.childCount; i++) {
+    const child = declaration.child(i);
+    if (child !== null && child.isNamed && declaredVariableName(child) === name) return true;
+  }
+  return false;
+}
+
+const WRAPPING_DECLARATOR_TYPES: ReadonlySet<string> = new Set([
+  'init_declarator',
+  'pointer_declarator',
+  'reference_declarator',
+  'array_declarator',
+]);
+const NAME_TYPES: ReadonlySet<string> = new Set(['identifier', 'field_identifier']);
+
+/** The variable name a declarator introduces; undefined for a function or a type. */
+function declaredVariableName(declarator: TsNode): string | undefined {
+  let current: TsNode | null = declarator;
+  while (current !== null && WRAPPING_DECLARATOR_TYPES.has(current.type)) {
+    current = innerDeclarator(current);
+  }
+  return current !== null && NAME_TYPES.has(current.type) ? current.text : undefined;
+}
+
+/**
+ * An enclosing range-for whose own variable is `name` declares it for its
+ * body. Its element type is not derived here, so the answer is "declared,
+ * type unknown" (an empty type), which stops the outward walk.
+ */
+function enclosingLoopVariableType(loop: TsNode, inner: TsNode, name: string): string | undefined {
+  const declarator = loop.childForFieldName('declarator');
+  const body = loop.childForFieldName('body');
+  if (declarator === null || body === null || body.startIndex !== inner.startIndex) {
+    return undefined;
+  }
+  return extractLoopVarNames(declarator).includes(name) ? '' : undefined;
+}
+
+/** The type of parameter `name` of a function definition or lambda. */
+function parameterType(fn: TsNode, name: string): string | undefined {
+  const params = parameterListOf(fn);
+  if (params === null) return undefined;
+  for (let i = 0; i < params.childCount; i++) {
+    const param = params.child(i);
+    if (param === null || !PARAM_TYPES.has(param.type)) continue;
+    const typeNode = param.childForFieldName('type');
+    // The declarator may be: identifier, reference_declarator > identifier,
+    // or pointer_declarator > identifier.
+    const declNode = param.childForFieldName('declarator');
+    if (typeNode === null || declNode === null) continue;
+    const idents =
+      declNode.type === 'identifier' ? [declNode] : declNode.descendantsOfType('identifier');
+    if (idents.length > 0 && idents[idents.length - 1].text === name) return typeNode.text;
+  }
+  return undefined;
+}
+
+/**
+ * For a member function defined outside its class (`void Repo::run() {}`),
+ * the type of data member `name` of that class when the class is defined in
+ * the same file.
+ */
+function outOfLineMemberType(fn: TsNode, name: string): string | undefined {
+  const className = outOfLineClassName(fn);
+  if (className === undefined) return undefined;
+  let root = fn;
+  while (root.parent !== null) root = root.parent;
+  for (const classType of CLASS_TYPES) {
+    for (const classNode of root.descendantsOfType(classType)) {
+      const body = classNode.childForFieldName('body');
+      if (body === null || classNode.childForFieldName('name')?.text !== className) continue;
+      const found = variableTypeIn(body, name);
+      if (found !== undefined) return found;
     }
   }
   return undefined;
+}
+
+/** `Repo` for a definition declared as `Repo::run` (the innermost qualifier). */
+function outOfLineClassName(fn: TsNode): string | undefined {
+  if (fn.type !== 'function_definition') return undefined;
+  let decl = fn.childForFieldName('declarator');
+  while (decl !== null && decl.type !== 'function_declarator') decl = innerDeclarator(decl);
+  let qualified = decl?.childForFieldName('declarator') ?? null;
+  let className: string | undefined;
+  while (qualified !== null && qualified.type === 'qualified_identifier') {
+    className = qualified.childForFieldName('scope')?.text ?? className;
+    qualified = qualified.childForFieldName('name');
+  }
+  return className;
 }
 
 /**
@@ -269,10 +408,13 @@ function extractCppElementType(rawType: string): string | null {
     }
   }
 
-  if (lastArg === '') return null;
+  return lastArg === '' ? null : stripTypeDecorations(lastArg);
+}
 
+/** `const ns::User&` → `User`: drop const, pointer/reference marks and the namespace prefix. */
+function stripTypeDecorations(typeText: string): string | null {
   // Strip pointer/reference qualifiers and const
-  let elementType = lastArg
+  let elementType = typeText
     .replace(/^const\s+/, '')
     .replace(/\s*[*&]+\s*$/, '')
     .trim();
