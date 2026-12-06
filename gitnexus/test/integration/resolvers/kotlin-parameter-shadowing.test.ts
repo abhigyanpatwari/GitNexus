@@ -139,13 +139,17 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip)(
       if (dir !== '') cleanupTempDirSync(dir);
     });
 
+    // Each row checks which receiver a call on the shadowed name reaches, so
+    // only method and function targets count. Constructor calls such as
+    // `KUser()` are left out: whether one gets an edge is not what these rows test.
     function callTargets(callerId: string): string[] {
       if (result === undefined) throw new Error('pipeline did not run');
       return [
         ...new Set(
           getRelationships(result, 'CALLS')
             .filter((edge) => edge.rel.sourceId === callerId)
-            .map((edge) => edge.rel.targetId),
+            .map((edge) => edge.rel.targetId)
+            .filter((targetId) => !/^(Class|Constructor):/.test(targetId)),
         ),
       ].sort();
     }

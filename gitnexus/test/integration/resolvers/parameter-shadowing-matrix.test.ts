@@ -286,6 +286,33 @@ def except_group(l: Address):
         l.after()
 
 
+# Three handlers: the ones after the rebinding read neither type.
+def except_group_first_of_three(l: Address):
+    try:
+        l.before()
+    except* ValueError:
+        l = PUser()
+    except* KeyError:
+        l.save()
+    except* OSError:
+        l.save()
+    else:
+        l.after()
+
+
+def except_group_middle_of_three(l: Address):
+    try:
+        pass
+    except* ValueError:
+        l.before()
+    except* KeyError:
+        l = PUser()
+    except* OSError:
+        l.save()
+    else:
+        l.after()
+
+
 def try_body_except(l: Address):
     try:
         l.before()
@@ -1064,6 +1091,22 @@ const CASES: readonly LanguageCase[] = [
         // after no handler and keeps the parameter.
         name: 'except-group-later-handler-untyped',
         callerId: `Function:${PY_FILE}:except_group`,
+        targets: [pyM('Address.after'), pyM('Address.before'), `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // A rebinding in the first of three handlers: the later two read
+        // neither PUser.save nor Address.save; the `else` keeps the parameter.
+        name: 'except-group-first-of-three-later-handlers-untyped',
+        callerId: `Function:${PY_FILE}:except_group_first_of_three`,
+        targets: [pyM('Address.after'), pyM('Address.before'), `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // A rebinding in the middle handler: the first still reads the
+        // parameter, the last reads neither type, the `else` keeps the parameter.
+        name: 'except-group-middle-of-three-later-handler-untyped',
+        callerId: `Function:${PY_FILE}:except_group_middle_of_three`,
         targets: [pyM('Address.after'), pyM('Address.before'), `Class:${PY_FILE}:PUser`],
         status: 'resolves',
       },
