@@ -1,6 +1,7 @@
 import type { ParsedFile, Scope, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { getGoParser } from './query.js';
+import { normalizeGoTypeName } from './interpret.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe, ParseTimeoutError } from '../../../tree-sitter/safe-parse.js';
 import { logger } from '../../../logger.js';
@@ -67,24 +68,12 @@ export function populateGoRangeBindings(
       );
       if (rangeExpr === undefined) continue;
 
-      // Identify the value variable (skip the `_` discard if present)
       const idents = left.namedChildren.filter((c) => c.type === 'identifier');
-      let valueVar: string | null = null;
-      if (idents.length >= 2) {
-        valueVar = idents[1].text; // for _, v := range ...
-      } else if (idents.length === 1) {
-        valueVar = idents[0].text; // for v := range ...
-      }
-
       const bodyNode = rangeNode.childForFieldName('body');
       const bodyScope = bodyNode === null ? undefined : scopeByRange.get(nodeRangeKey(bodyNode));
-      if (valueVar === null || valueVar === '_') {
-        hideUntypedRangeVariables(bodyScope, idents, undefined);
-        continue;
-      }
 
       // Resolve range expression type
-      let elementType: string | null = null;
+      let collection: TypeRef | undefined;
       const functionScope = findEnclosingFunctionScope(rangeNode, scopeMap);
       const loopScope = scopeByRange.get(nodeRangeKey(rangeNode));
 
@@ -92,7 +81,7 @@ export function populateGoRangeBindings(
         // The ranged expression is evaluated outside the loop, so read it from
         // the scopes enclosing the loop, which run up to the function and the
         // module: an outer loop's range variable (`for _, cell := range row`)
-        // lives on that loop's scope, and a nearer declaration hides it (#4483).
+        // lives on that loop's body, and a nearer declaration hides it (#4483).
         const binding =
           loopScope === undefined
             ? (functionScope?.typeBindings.get(rangeExpr.text) ??
@@ -101,9 +90,7 @@ export function populateGoRangeBindings(
                 startLine: rangeExpr.startPosition.row + 1,
                 startCol: rangeExpr.startPosition.column,
               });
-        if (binding !== null && binding !== undefined) {
-          elementType = extractElementType(binding);
-        }
+        if (binding !== null && binding !== undefined) collection = binding;
       } else if (rangeExpr.type === 'call_expression') {
         const fnNode = rangeExpr.childForFieldName('function');
         if (fnNode !== null) {
@@ -113,33 +100,83 @@ export function populateGoRangeBindings(
               : fnNode.text;
           if (fnName !== undefined) {
             const binding = moduleScope.typeBindings.get(fnName);
-            if (binding !== null && binding !== undefined) {
-              elementType = extractElementType(binding);
-            }
+            if (binding !== null && binding !== undefined) collection = binding;
           }
         }
       }
 
-      if (elementType !== null && valueVar !== null) {
-        // Range variables are scoped to the for statement, so host the binding
-        // on its block scope: `for _, l := range xs` then shadows a parameter
-        // `l` only inside the loop instead of overwriting it function-wide
-        // (#4483). The function scope remains the fallback.
-        const targetScope = loopScope ?? functionScope ?? moduleScope;
-        const mutable = targetScope.typeBindings as Map<string, TypeRef>;
-        mutable.set(valueVar, {
-          rawName: elementType,
-          declaredAtScope: targetScope.id,
+      // Range variables are declared for the loop body only, so host their
+      // types on the body's scope (#4483): `for _, l := range xs` then shadows
+      // a parameter `l` only inside the loop, and the range expression, which
+      // the loop's own scope also covers, still reads the outer `l`. A
+      // declaration of the same name in the body's own block (`l := GUser{}`)
+      // stays the body's fact; the loop and function scopes remain the
+      // fallbacks.
+      const fallbackScope = loopScope ?? functionScope ?? moduleScope;
+      const types = collection === undefined ? [] : rangeVariableTypes(collection, idents.length);
+      const typed = new Set<string>();
+      idents.forEach(({ text }, index) => {
+        const type = types[index];
+        if (text === '_' || type === undefined || type === null) return;
+        const declaredInBody =
+          bodyScope?.bindings.get(text)?.some((ref) => ref.origin === 'local') === true;
+        const host = bodyScope === undefined || declaredInBody ? fallbackScope : bodyScope;
+        (host.typeBindings as Map<string, TypeRef>).set(text, {
+          ...type,
+          declaredAtScope: host.id,
           source: 'annotation',
         });
-      }
-      hideUntypedRangeVariables(bodyScope, idents, elementType === null ? undefined : valueVar);
+        typed.add(text);
+      });
+      hideUntypedRangeVariables(bodyScope, idents, typed);
     }
   }
 }
 
+/** The type a range variable takes, or `null` for one with no class (an index). */
+type RangeVariableType = { readonly rawName: string; readonly declaredSpelling?: string } | null;
+
 /**
- * A range variable with no type fact (the key, or a value whose element type
+ * The types the variables of a range clause take, by position, when it ranges
+ * over a value of type `collection` (#4483). Which variable gets the element
+ * depends on the collection: `[key, value]` over a map, `[index, element]`
+ * over a slice, an array or a pointer to an array, whose int index has no
+ * class, and `[element]` over a channel; neither variable of a string range
+ * has a class. A collection whose kind its spelling does not show (a named
+ * slice type, say) keeps the old reading: the last variable takes the element.
+ *
+ * The kind comes from `declaredSpelling`: capture normalization has already
+ * reduced `rawName` to the element (`map[Key]Val` to `Val`).
+ */
+function rangeVariableTypes(collection: TypeRef, arity: number): readonly RangeVariableType[] {
+  const element = extractElementType(collection);
+  const value: RangeVariableType = element === null ? null : { rawName: element };
+  const spelling = (collection.declaredSpelling ?? collection.rawName).trim();
+  const key = goMapKeySpelling(spelling);
+  if (key !== undefined) {
+    const rawName = normalizeGoTypeName(key);
+    return [rawName === key ? { rawName } : { rawName, declaredSpelling: key }, value];
+  }
+  if (/^\*?\s*\[[^\]]*\]/.test(spelling)) return [null, value];
+  if (spelling === 'string') return [null, null];
+  if (/^(?:<-\s*)?chan\b/.test(spelling)) return [value];
+  return arity >= 2 ? [null, value] : [value];
+}
+
+/** The key spelling of a `map[K]V` spelling, brackets in `K` balanced. */
+function goMapKeySpelling(spelling: string): string | undefined {
+  if (!spelling.startsWith('map[')) return undefined;
+  let depth = 0;
+  for (let index = 3; index < spelling.length; index++) {
+    const char = spelling[index];
+    if (char === '[') depth++;
+    else if (char === ']' && --depth === 0) return spelling.slice(4, index).trim();
+  }
+  return undefined;
+}
+
+/**
+ * A range variable with no type fact (an index, or a value whose element type
  * is unknown, as in `for _, l := range h.items`) still hides every outer
  * declaration of its name inside the loop (#4483). List it on the loop body
  * as a name bound there without a type, so a lookup in the body stops at it
@@ -149,11 +186,12 @@ export function populateGoRangeBindings(
 function hideUntypedRangeVariables(
   bodyScope: Scope | undefined,
   idents: readonly { readonly text: string }[],
-  typedName: string | undefined,
+  typedNames: ReadonlySet<string>,
 ): void {
   if (bodyScope === undefined) return;
   for (const { text } of idents) {
-    if (text === '_' || text === typedName || bodyScope.lexicalNames?.has(text) === true) continue;
+    if (text === '_' || typedNames.has(text) || bodyScope.lexicalNames?.has(text) === true)
+      continue;
     (bodyScope as { lexicalNames?: ReadonlySet<string> }).lexicalNames = new Set([
       ...(bodyScope.lexicalNames ?? []),
       text,

@@ -190,8 +190,13 @@ function synthesizeElementAccessBindings(rootNode: SyntaxNode, out: CaptureMatch
     }
   }
 
-  // Handle for-range: for _, user := range GetUsers() / range slice / range map
+  // Handle for-range: for _, user = range GetUsers() / range slice / range map
   for (const rangeClause of rootNode.descendantsOfType('range_clause')) {
+    // `for k, v := range xs` declares its variables for the loop body only.
+    // `populateGoRangeBindings` types them there; a fact from here would land
+    // on the loop's own scope, which also covers the range expression,
+    // evaluated before the variables exist (#4483).
+    if (rangeClause.children.some((c) => c.type === ':=')) continue;
     const right = rangeClause.childForFieldName('right');
     if (right === null || right.namedChildren.length === 0) continue;
     const left = rangeClause.childForFieldName('left');

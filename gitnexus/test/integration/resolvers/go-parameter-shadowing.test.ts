@@ -165,6 +165,78 @@ func rangeOverParam(l GAddress) {
 		l.Save()
 	}
 }
+
+type Key struct{}
+
+func (k Key) Save() {}
+
+type Val struct{}
+
+func (v Val) Save() {}
+
+func mapKeyBlockLocal(k Key) {
+	if true {
+		var mm map[Key]Val
+		for k := range mm {
+			k.Save()
+		}
+	}
+}
+
+func mapKeyOnly(mm map[Key]Val) {
+	for k := range mm {
+		k.Save()
+	}
+}
+
+func mapKeyValue(mm map[Key]Val) {
+	for k, v := range mm {
+		k.Save()
+		v.Save()
+	}
+}
+
+func sliceIndex(l GAddress, xs []GUser) {
+	for l := range xs {
+		l.Save()
+	}
+	l.After()
+}
+
+func arrayIndex(l GAddress, xs [3]GUser) {
+	for l := range xs {
+		l.Save()
+	}
+	l.After()
+}
+
+func chanElement(l GAddress, ch chan GUser, in <-chan GUser) {
+	for l := range ch {
+		l.Save()
+	}
+	for l := range in {
+		l.Before()
+	}
+	l.After()
+}
+
+func (u GUser) Arg() GAddress    { return GAddress{} }
+func (a GAddress) Arg() GAddress { return a }
+
+func Users(a GAddress) []GUser { return nil }
+
+func rangeHeaderCall(l GAddress) {
+	for _, l := range Users(l.Arg()) {
+		l.Save()
+	}
+}
+
+func bodyRedeclares(xs []GUser) {
+	for _, l := range xs {
+		l := GAddress{}
+		l.After()
+	}
+}
 `;
 
 const method = (name: string) => `Method:${FILE}:${name}#0`;
@@ -254,5 +326,38 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     const targets = methodTargets('rangeOverParam');
     expect(targets).toContain(method('GAddress.Holder'));
     expect(targets).not.toContain(method('GAddress.Save'));
+  });
+
+  it('a one-variable range over a map binds the key type', () => {
+    expect(methodTargets('mapKeyBlockLocal')).toEqual([method('Key.Save')]);
+    expect(methodTargets('mapKeyOnly')).toEqual([method('Key.Save')]);
+  });
+
+  it('a two-variable range over a map binds the key and the value types', () => {
+    expect(methodTargets('mapKeyValue')).toEqual([method('Key.Save'), method('Val.Save')]);
+  });
+
+  it('a one-variable range over a slice or array binds the int index, not the element', () => {
+    // The index has no class, yet it still hides the parameter in the loop.
+    expect(methodTargets('sliceIndex')).toEqual([method('GAddress.After')]);
+    expect(methodTargets('arrayIndex')).toEqual([method('GAddress.After')]);
+  });
+
+  it('a one-variable range over a channel binds the element type', () => {
+    expect(methodTargets('chanElement')).toEqual(
+      [method('GAddress.After'), method('GUser.Before'), method('GUser.Save')].sort(),
+    );
+  });
+
+  it('a typed range variable does not reach its own range expression', () => {
+    // `Users(l.Arg())` is evaluated with the parameter `l`, before the loop
+    // variable `l` exists.
+    expect(methodTargets('rangeHeaderCall')).toEqual(
+      [method('GAddress.Arg'), method('GUser.Save')].sort(),
+    );
+  });
+
+  it("the body's own declaration of the name still hides the range variable", () => {
+    expect(methodTargets('bodyRedeclares')).toEqual([method('GAddress.After')]);
   });
 });

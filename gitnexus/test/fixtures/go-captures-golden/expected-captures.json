@@ -132,8 +132,8 @@
     "digest": "9125a5a04d25873b3628447f74302a577a391c12f67f433fc75dbdc702173a5c"
   },
   "go-for-call-expr/cmd/main.go": {
-    "captureGroups": 27,
-    "digest": "e6d355eb633b2ca03848caf4eae79c3425ee2546bd37e637ce6b8121f26a13a0"
+    "captureGroups": 23,
+    "digest": "0841f61202b1c0bc02dd8fc9d109431d0067e60649ee2f4b856bab4591ef8ac0"
   },
   "go-for-call-expr/models/repo.go": {
     "captureGroups": 14,
