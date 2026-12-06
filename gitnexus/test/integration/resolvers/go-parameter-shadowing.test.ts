@@ -289,6 +289,28 @@ func bodyUsesBeforeUntypedRedeclare(xs []GUser, ch chan GAddress) {
 		l.After()
 	}
 }
+
+type Box[T any] struct{}
+
+func makeGenericKeyMap() {
+	mm := make(map[Box[int]]Val)
+	for _, v := range mm {
+		v.Save()
+	}
+}
+
+func makeArrayKeyMap() {
+	mm := make(map[[2]int]Val)
+	for _, v := range mm {
+		v.Save()
+	}
+}
+
+func paramGenericKeyMap(mm map[Box[int]]Val) {
+	for _, v := range mm {
+		v.Save()
+	}
+}
 `;
 
 const method = (name: string) => `Method:${FILE}:${name}#0`;
@@ -435,5 +457,12 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     );
     // An untyped redeclaration ends the range variable's type too.
     expect(methodTargets('bodyUsesBeforeUntypedRedeclare')).toEqual([method('GUser.Save')]);
+  });
+
+  it('a map whose key type has brackets still ranges its value type', () => {
+    // The key ends at the `]` that balances `map[`, not at the first `]`.
+    expect(methodTargets('makeGenericKeyMap')).toEqual([method('Val.Save')]);
+    expect(methodTargets('makeArrayKeyMap')).toEqual([method('Val.Save')]);
+    expect(methodTargets('paramGenericKeyMap')).toEqual([method('Val.Save')]);
   });
 });

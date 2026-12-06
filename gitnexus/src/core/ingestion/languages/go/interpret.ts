@@ -89,16 +89,38 @@ export function interpretGoTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   return { boundName: name, rawTypeName: normalizedType, source };
 }
 
-/** Shallow `map[K]V` spelling match — the key is anything up to the first `]`,
- *  so a nested map key (`map[map[a]b]V`) is deliberately NOT recognised. Held
- *  in one place so the capture-side normalizers and the resolver's element-type
- *  hook cannot drift on what counts as a map spelling. */
-const GO_MAP_VALUE_RE = /^map\[[^\]]+\]\s*(.+)$/;
+/** The value of a `map[K]V` spelling: what follows the key's closing `]`. */
+const GO_MAP_VALUE_RE = /^\s*(.+)$/;
+
+/**
+ * The key and value spellings of a `map[K]V` spelling, trimmed, or `undefined`
+ * when `text` is not one. The key ends at the `]` that balances `map[`, so a
+ * key that is itself bracketed (`map[Box[int]]V`, `map[[2]int]V`) keeps its
+ * brackets and the value stays `V`. Held in one place so the capture-side
+ * normalizers, the resolver's element-type hook and the range-variable typing
+ * cannot drift on what counts as a map spelling.
+ */
+export function goMapTypeParts(
+  text: string,
+): { readonly key: string; readonly value: string } | undefined {
+  if (!text.startsWith('map[')) return undefined;
+  let depth = 0;
+  for (let index = 3; index < text.length; index++) {
+    const char = text[index];
+    if (char === '[') depth++;
+    else if (char === ']' && --depth === 0) {
+      const key = text.slice(4, index);
+      const value = GO_MAP_VALUE_RE.exec(text.slice(index + 1));
+      if (key.length === 0 || value === null) return undefined;
+      return { key: key.trim(), value: value[1].trim() };
+    }
+  }
+  return undefined;
+}
 
 /** `map[K]V` → `V`, trimmed. `undefined` when `text` is not a map spelling. */
 export function goMapValueType(text: string): string | undefined {
-  const match = GO_MAP_VALUE_RE.exec(text);
-  return match === null ? undefined : match[1].trim();
+  return goMapTypeParts(text)?.value;
 }
 
 export function normalizeGoTypeName(text: string): string {

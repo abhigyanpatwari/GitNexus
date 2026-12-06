@@ -2,7 +2,7 @@ import { typeBindingAt } from 'gitnexus-shared';
 import type { ParsedFile, Scope, TypeBindingTakeover, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { getGoParser } from './query.js';
-import { normalizeGoTypeName } from './interpret.js';
+import { goMapTypeParts, normalizeGoTypeName } from './interpret.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe, ParseTimeoutError } from '../../../tree-sitter/safe-parse.js';
 import { logger } from '../../../logger.js';
@@ -154,7 +154,7 @@ function rangeVariableTypes(collection: TypeRef, arity: number): readonly RangeV
   const element = extractElementType(collection);
   const value: RangeVariableType = element === null ? null : { rawName: element };
   const spelling = (collection.declaredSpelling ?? collection.rawName).trim();
-  const key = goMapKeySpelling(spelling);
+  const key = goMapTypeParts(spelling)?.key;
   if (key !== undefined) {
     const rawName = normalizeGoTypeName(key);
     return [rawName === key ? { rawName } : { rawName, declaredSpelling: key }, value];
@@ -163,18 +163,6 @@ function rangeVariableTypes(collection: TypeRef, arity: number): readonly RangeV
   if (spelling === 'string') return [null, null];
   if (/^(?:<-\s*)?chan\b/.test(spelling)) return [value];
   return arity >= 2 ? [null, value] : [value];
-}
-
-/** The key spelling of a `map[K]V` spelling, brackets in `K` balanced. */
-function goMapKeySpelling(spelling: string): string | undefined {
-  if (!spelling.startsWith('map[')) return undefined;
-  let depth = 0;
-  for (let index = 3; index < spelling.length; index++) {
-    const char = spelling[index];
-    if (char === '[') depth++;
-    else if (char === ']' && --depth === 0) return spelling.slice(4, index).trim();
-  }
-  return undefined;
 }
 
 /**

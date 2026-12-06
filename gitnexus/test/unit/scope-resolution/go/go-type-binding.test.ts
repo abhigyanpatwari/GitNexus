@@ -164,6 +164,10 @@ func main() {
     expect(normalizeGoTypeName('func() error')).toBe('error');
     expect(normalizeGoTypeName('models.User')).toBe('User');
     expect(normalizeGoTypeName('List[User]')).toBe('List');
+    // A bracketed map key ends at its balancing `]` (#4483).
+    expect(normalizeGoTypeName('map[Box[int]]User')).toBe('User');
+    expect(normalizeGoTypeName('map[[2]int]*models.User')).toBe('User');
+    expect(normalizeGoTypeName('map[map[string]int]User')).toBe('User');
   });
 
   it('captures and normalizes fixed-array parameter type bindings', () => {
