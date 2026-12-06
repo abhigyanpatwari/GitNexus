@@ -423,6 +423,70 @@ fun aliasAfterLambda(l: Address) {
     val copy = l
     copy.after()
 }
+
+fun aliasLoopVariable(us: List<KUser>) {
+    val l = Address()
+    for (l in us) {
+        val c = l
+        c.after()
+    }
+}
+
+fun aliasLambdaParameter(us: List<KUser>) {
+    val l = Address()
+    us.forEach { l ->
+        val c = l
+        c.after()
+    }
+}
+
+fun aliasUntypedLocal(flag: Boolean) {
+    val l = Address()
+    if (flag) {
+        val l = unknownThing()
+        val c = l
+        c.after()
+    }
+}
+
+fun aliasCatchParameter() {
+    val l = Address()
+    try {
+    } catch (l: Exception) {
+        val c = l
+        c.after()
+    }
+}
+
+fun catchParameterHidesLocal() {
+    val l = Address()
+    try {
+    } catch (l: Exception) {
+        l.after()
+    }
+}
+
+class KErr : Exception() {
+    fun after() {}
+}
+
+fun catchParameterTyped(l: Address) {
+    try {
+    } catch (l: KErr) {
+        val c = l
+        c.after()
+    }
+    l.save()
+}
+
+fun aliasAfterLoopReadsLocal(us: List<KUser>) {
+    val l = Address()
+    for (l in us) {
+        l.save()
+    }
+    val c = l
+    c.after()
+}
 `;
 const ktM = (name: string) => `Method:${KT_FILE}:${name}#0`;
 
@@ -922,6 +986,53 @@ const CASES: readonly LanguageCase[] = [
         targets: [ktM('KUser.save')],
         status: 'known-gap',
         reason: 'an alias of a parameter is untyped even without shadowing (alias-control)',
+      },
+      {
+        // An alias reads the loop variable, as a direct `l.after()` does.
+        name: 'alias-of-loop-variable',
+        callerId: `Function:${KT_FILE}:aliasLoopVariable`,
+        targets: [ktM('KUser.after')],
+        status: 'resolves',
+      },
+      {
+        name: 'alias-of-lambda-parameter',
+        callerId: `Function:${KT_FILE}:aliasLambdaParameter`,
+        targets: [ktM('KUser.after')],
+        status: 'resolves',
+      },
+      {
+        // The inner local has no known type, but it still hides the outer one.
+        name: 'alias-of-untyped-local',
+        callerId: `Function:${KT_FILE}:aliasUntypedLocal`,
+        targets: [],
+        status: 'resolves',
+      },
+      {
+        // `Exception` has no `after`: the catch parameter hides the outer local.
+        name: 'alias-of-catch-parameter',
+        callerId: `Function:${KT_FILE}:aliasCatchParameter`,
+        targets: [],
+        status: 'resolves',
+      },
+      {
+        name: 'catch-parameter-hides-local',
+        callerId: `Function:${KT_FILE}:catchParameterHidesLocal`,
+        targets: [],
+        status: 'resolves',
+      },
+      {
+        // The catch parameter types its block only; the parameter owns `l` after it.
+        name: 'catch-parameter-shadows-param-in-block',
+        callerId: `Function:${KT_FILE}:catchParameterTyped`,
+        targets: [ktM('Address.save'), ktM('KErr.after')],
+        status: 'resolves',
+      },
+      {
+        // After the loop the outer local is in effect again for an alias.
+        name: 'alias-after-loop-reads-local',
+        callerId: `Function:${KT_FILE}:aliasAfterLoopReadsLocal`,
+        targets: [ktM('Address.after'), ktM('KUser.save')],
+        status: 'resolves',
       },
     ],
   },

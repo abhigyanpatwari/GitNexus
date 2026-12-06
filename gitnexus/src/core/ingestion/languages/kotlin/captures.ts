@@ -170,11 +170,28 @@ export function emitKotlinScopeCaptures(
   }
 
   const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
-  out.push(...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes, scopeNodes));
   const typedLoopVariables = new Set<number>();
-  out.push(...synthesizeKotlinLoopBindings(tree.rootNode, returnTypes, typedLoopVariables));
+  // The loop and lambda bindings record the types they give their variables,
+  // so an alias (`val c = l`) reads the same fact as a direct `l.m()` (#4483).
+  const binderTypes: KotlinBinderTypes = { loops: new Map(), lambdas: new Map() };
+  const loopBindings = synthesizeKotlinLoopBindings(
+    tree.rootNode,
+    returnTypes,
+    typedLoopVariables,
+    binderTypes.loops,
+  );
+  const lambdaBindings = synthesizeKotlinLambdaBindings(
+    tree.rootNode,
+    returnTypes,
+    binderTypes.lambdas,
+  );
+  out.push(
+    ...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes, scopeNodes, binderTypes),
+  );
+  out.push(...loopBindings);
   out.push(...synthesizeKotlinSmartCastBindings(tree.rootNode));
-  out.push(...synthesizeKotlinLambdaBindings(tree.rootNode, returnTypes));
+  out.push(...lambdaBindings);
+  out.push(...synthesizeKotlinCatchParameterBindings(tree.rootNode));
   out.push(...synthesizeKotlinInheritanceReferences(tree.rootNode));
   out.push(...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode));
 
@@ -725,10 +742,22 @@ function kotlinUserTypeNameNode(userType: SyntaxNode): SyntaxNode | null {
   return nameNode;
 }
 
+/**
+ * The types the loop and lambda bindings give their variables, keyed by the
+ * `for_statement` and the `lambda_literal` node (#4483). A loop's entry is its
+ * variable's element type, `null` when it is not known in this file; a
+ * lambda's maps each parameter name (or `it`) to its type, `''` when unknown.
+ */
+interface KotlinBinderTypes {
+  readonly loops: Map<number, string | null>;
+  readonly lambdas: Map<number, ReadonlyMap<string, string>>;
+}
+
 function synthesizeKotlinLoopBindings(
   rootNode: SyntaxNode,
   returnTypes: ReadonlyMap<string, string>,
   typedVariables: Set<number>,
+  loopTypes?: KotlinBinderTypes['loops'],
 ): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   for (const fnNode of descendantsOfType(rootNode, 'function_declaration')) {
@@ -742,11 +771,14 @@ function synthesizeKotlinLoopBindings(
       const iterable = forNode.namedChildren.find(
         (child) => child.id !== variable.id && child.type !== 'control_structure_body',
       );
-      const rawType =
-        explicitType?.text ??
-        (iterable === undefined
+      const elementType = (crossFile: boolean): string | null =>
+        iterable === undefined
           ? null
-          : inferKotlinIterableElementType(iterable, localTypes, returnTypes));
+          : inferKotlinIterableElementType(iterable, localTypes, returnTypes, crossFile);
+      // A callee name left for the cross-file follow is not a type yet.
+      const knownType = explicitType?.text ?? elementType(false);
+      loopTypes?.set(forNode.id, knownType?.trim() ? knownType : null);
+      const rawType = knownType ?? elementType(true);
       if (rawType === null || rawType.trim() === '') continue;
       typedVariables.add(variable.id);
 
@@ -991,6 +1023,7 @@ function buildNarrowedTypeBindingCapture(
 function synthesizeKotlinLambdaBindings(
   rootNode: SyntaxNode,
   returnTypes: ReadonlyMap<string, string>,
+  lambdaTypes?: KotlinBinderTypes['lambdas'],
 ): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   const classMembers = collectKotlinClassMembers(rootNode);
@@ -1009,12 +1042,15 @@ function synthesizeKotlinLambdaBindings(
       );
 
       const params = explicitLambdaParameters(lambdaNode);
+      const types = new Map<string, string>();
+      lambdaTypes?.set(lambdaNode.id, types);
       if (params.length === 0) {
         // No explicit `(x ->)` parameter list — implicit `it` is in
         // scope inside the body. Synthesize the `it` type-binding so
         // calls like `it.save()` resolve through the typeBinding chain.
         const typeNode = inferredType?.typeNode ?? lambdaNode;
         const typeText = inferredType?.typeText ?? '';
+        types.set('it', typeText);
         out.push(buildLambdaTypeBindingCapture(anchor, 'it', typeNode, typeText));
       } else {
         // Explicit parameters: `{ user -> ... }`, `{ (a, b) -> ... }`,
@@ -1029,6 +1065,7 @@ function synthesizeKotlinLambdaBindings(
           const paramName = params[i]!.text;
           const typeNode = i === 0 ? (inferredType?.typeNode ?? params[i]!) : params[i]!;
           const typeText = i === 0 ? (inferredType?.typeText ?? '') : '';
+          types.set(paramName, typeText);
           out.push(buildLambdaTypeBindingCapture(anchor, paramName, typeNode, typeText));
         }
       }
@@ -1273,32 +1310,79 @@ function findEnclosingCallExpression(lambdaNode: SyntaxNode): SyntaxNode | null 
   return null;
 }
 
+/** The nodes that declare a name in a function body, for the local-assignment
+ *  synthesis: a local, a loop body (its loop's variables), a lambda (its
+ *  parameters) and a catch block (its parameter). */
+const KOTLIN_LOCAL_BINDERS = [
+  'property_declaration',
+  'control_structure_body',
+  'lambda_literal',
+  'catch_block',
+];
+
 function synthesizeKotlinLocalAssignmentBindings(
   rootNode: SyntaxNode,
   returnTypes: ReadonlyMap<string, string>,
   scopeNodes: ReadonlySet<number>,
+  binderTypes: KotlinBinderTypes,
 ): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   const classMembers = collectKotlinClassMembers(rootNode);
   for (const fnNode of descendantsOfType(rootNode, 'function_declaration')) {
     const localTypes = new Map<string, string>();
-    // Locals still in `localTypes` that go out of scope before the function
-    // ends, innermost (earliest end) last, with the type each one hid.
+    // Names still in `localTypes` (or hidden from it) that go out of scope
+    // before the function ends, innermost (earliest end) last, with the type
+    // each one hid.
     const expiring: { end: Point; name: string; hidden: string | undefined }[] = [];
-    for (const prop of descendantsOfType(fnNode, 'property_declaration')) {
+    // `name` has `type` (none: it is declared, but its type is not known
+    // here) until `end`, the end of its block or scope, if before the
+    // function's end; the declaration it hid is in effect again after that.
+    const declare = (name: string, type: string | undefined, end: Point | undefined): void => {
+      if (end !== undefined) expiring.push({ end, name, hidden: localTypes.get(name) });
+      if (type === undefined) localTypes.delete(name);
+      else localTypes.set(name, type);
+    };
+    for (const node of fnNode.descendantsOfType(KOTLIN_LOCAL_BINDERS)) {
+      if (node.id === fnNode.id) continue;
       // A value reads the declaration in effect where it is written (#4483):
-      // drop locals whose block or scope ended before `prop`, so
+      // drop names whose block or scope ended before `node`, so
       // `val copy = l` after `if (c) { val l = KUser() }` does not read the
       // block's `l`; the outer declaration it hid is in effect again.
       while (expiring.length > 0) {
         const top = expiring[expiring.length - 1]!;
-        if (comparePoints(top.end, prop.startPosition) > 0) break;
+        if (comparePoints(top.end, node.startPosition) > 0) break;
         expiring.pop();
         if (top.hidden === undefined) localTypes.delete(top.name);
         else localTypes.set(top.name, top.hidden);
       }
+      // A loop variable, lambda parameter or catch parameter hides an outer
+      // declaration of its name inside its body, with the type its own
+      // binding has: `for (l in us) { val c = l }` types `c` as `l` does.
+      if (node.type === 'control_structure_body') {
+        const loop = node.parent;
+        if (loop?.type !== 'for_statement') continue;
+        const names = kotlinDeclaredNames(loop);
+        const type = names.length === 1 ? binderTypes.loops.get(loop.id) : undefined;
+        for (const name of names) declare(name, type ?? undefined, node.endPosition);
+        continue;
+      }
+      if (node.type === 'lambda_literal') {
+        for (const [name, type] of binderTypes.lambdas.get(node.id) ?? [])
+          declare(name, type === '' ? undefined : type, node.endPosition);
+        continue;
+      }
+      if (node.type === 'catch_block') {
+        const parameter = kotlinCatchParameter(node);
+        if (parameter !== undefined)
+          declare(parameter.name.text, parameter.type?.text, node.endPosition);
+        continue;
+      }
+      const prop = node;
       const inferred = inferKotlinPropertyType(prop, localTypes, returnTypes, classMembers);
+      const end = kotlinLocalScopeEnd(prop, fnNode, scopeNodes);
       if (inferred === null) {
+        // Declared with a type not known here: it still hides an outer one.
+        for (const name of kotlinDeclaredNames(prop)) declare(name, undefined, end);
         const qualified = kotlinPackageQualifiedCallBinding(prop);
         if (qualified !== null) {
           // Confined like any other local in a nested block (#4483).
@@ -1307,10 +1391,7 @@ function synthesizeKotlinLocalAssignmentBindings(
         }
         continue;
       }
-      const end = kotlinLocalScopeEnd(prop, fnNode, scopeNodes);
-      if (end !== undefined)
-        expiring.push({ end, name: inferred.name.text, hidden: localTypes.get(inferred.name.text) });
-      localTypes.set(inferred.name.text, inferred.rawType);
+      declare(inferred.name.text, inferred.rawType, end);
       if (inferred.synthetic) {
         const extent = kotlinLocalBlockExtent(prop, scopeNodes);
         out.push({
@@ -1338,6 +1419,59 @@ type Point = SyntaxNode['startPosition'];
 
 function comparePoints(a: Point, b: Point): number {
   return a.row - b.row || a.column - b.column;
+}
+
+/** The names a `val`/`var` or a `for` loop declares, destructured or not. */
+function kotlinDeclaredNames(node: SyntaxNode): string[] {
+  const names: string[] = [];
+  for (const child of node.namedChildren) {
+    const variables =
+      child.type === 'variable_declaration'
+        ? [child]
+        : child.type === 'multi_variable_declaration'
+          ? child.namedChildren.filter((c) => c.type === 'variable_declaration')
+          : [];
+    for (const variable of variables) {
+      const name = variable.namedChildren.find((c) => c.type === 'simple_identifier');
+      if (name !== undefined && name.text !== '_') names.push(name.text);
+    }
+  }
+  return names;
+}
+
+/** The parameter of `catch (e: T)`: its name and its written type. */
+function kotlinCatchParameter(
+  catchBlock: SyntaxNode,
+): { name: SyntaxNode; type: SyntaxNode | undefined } | undefined {
+  const name = catchBlock.namedChildren.find((c) => c.type === 'simple_identifier');
+  if (name === undefined) return undefined;
+  return { name, type: catchBlock.namedChildren.find((c) => isKotlinTypeNode(c)) };
+}
+
+/**
+ * A catch parameter's type, on the catch block's scope (#4483). Without it the
+ * parameter bound no name, so `catch (l: E) { l.m() }` read a parameter or
+ * local `l` of the enclosing function. The anchor is the parameter's name,
+ * inside the block, so the binding stays on the block's scope; it is the
+ * block's parameter, so a later local of the same name in the block takes the
+ * name over from its own declaration on.
+ */
+function synthesizeKotlinCatchParameterBindings(rootNode: SyntaxNode): CaptureMatch[] {
+  const out: CaptureMatch[] = [];
+  for (const catchBlock of descendantsOfType(rootNode, 'catch_block')) {
+    const parameter = kotlinCatchParameter(catchBlock);
+    if (parameter?.type === undefined) continue;
+    out.push({
+      '@type-binding.parameter': nodeToCapture('@type-binding.parameter', parameter.name),
+      '@type-binding.name': syntheticCapture(
+        '@type-binding.name',
+        parameter.name,
+        parameter.name.text,
+      ),
+      '@type-binding.type': nodeToCapture('@type-binding.type', parameter.type),
+    });
+  }
+  return out;
 }
 
 /**
@@ -1641,6 +1775,7 @@ function inferKotlinIterableElementType(
   iterable: SyntaxNode,
   localTypes: ReadonlyMap<string, string>,
   returnTypes: ReadonlyMap<string, string>,
+  crossFile = true,
 ): string | null {
   if (iterable.type === 'simple_identifier') {
     const raw = localTypes.get(iterable.text);
@@ -1662,6 +1797,7 @@ function inferKotlinIterableElementType(
     if (callee === undefined) return null;
     const raw = returnTypes.get(callee.text);
     if (raw !== undefined) return kotlinContainerElementType(raw, 'values');
+    if (!crossFile) return null;
     // Cross-file fallback (#1759): the callee's return type is unknown
     // locally because the function lives in another file. Emit the
     // callee name itself as the binding's rawName; `propagateImported
