@@ -237,13 +237,26 @@ describe('Kotlin locals of unknown type (#4483)', () => {
     expect(untypedOfX(source)).toEqual([anchor]);
   });
 
+  /** The types the other bindings of `x` (not the parameter's) give it. */
+  function typedOfX(source: string): string[] {
+    return captureTexts(source)
+      .filter(
+        (match) =>
+          match['@type-binding.name'] === 'x' &&
+          match['@type-binding.untyped'] === undefined &&
+          match['@type-binding.parameter'] === undefined,
+      )
+      .map((match) => match['@type-binding.type'] ?? '');
+  }
+
   it.each([
-    ['a written type', 'fun f(x: A) { val x: B = make() }'],
-    ['a call the query types by its callee', 'fun f(x: A) { val x = load() }'],
-    ['a package-qualified call', 'fun f(x: A) { val x = kqfmod.make() }'],
-    ['a destructured written type', 'fun f(x: A) { val (x: B, y) = load() }'],
-  ])('leaves %s typed', (_label, source) => {
+    ['a written type', 'fun f(x: A) { val x: B = a }', 'B'],
+    ['a call the query types by its callee', 'fun f(x: A) { val x = load() }', 'load'],
+    ['a package-qualified call', 'fun f(x: A) { val x = kqfmod.make() }', 'kqfmod.make'],
+    ['a destructured written type', 'fun f(x: A) { val (x: B, y) = load() }', 'B'],
+  ])('leaves %s typed', (_label, source, type) => {
     expect(untypedOfX(source)).toEqual([]);
+    expect(typedOfX(source)).toEqual([type]);
   });
 });
 
