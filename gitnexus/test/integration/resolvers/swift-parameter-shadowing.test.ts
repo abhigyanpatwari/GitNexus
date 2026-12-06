@@ -65,12 +65,12 @@ func annotatedInIf(_ l: Address, _ flag: Bool) {
   if flag { let l: User = findUser(); l.inside() }
   l.after()
 }
-func guardAfterParam(_ l: Address) { l.before(); guard let l = findUser() else { return }; l.after() }
+func guardAfterParam(_ l: Address) { l.before(); guard let l = findUserFor(0) else { return }; l.after() }
 func guardInBlock(_ l: Address, _ flag: Bool) {
-  if flag { guard let l = findUser() else { return }; l.inside() }
+  if flag { guard let l = findUserFor(0) else { return }; l.inside() }
   l.after()
 }
-func ifLetShadow(_ l: Address) { if let l = findUser() { l.inside() } else { l.other() }; l.after() }
+func ifLetShadow(_ l: Address) { if let l = findUserFor(0) { l.inside() } else { l.other() }; l.after() }
 func annotatedLoop(_ l: Address, _ xs: [Any]) { for l: User in xs { l.inside() }; l.after() }
 func plainLoop(_ users: [User]) { for u in users { u.save() } }
 func loopOverLocal(_ users: [User]) { let u = Address(); for u in users { u.inside() }; u.after() }
@@ -90,8 +90,8 @@ func guardElse(_ l: Address) { guard let l = findUserFor(0) else { l.other(); re
 func closureParam(_ xs: [User]) { let g = { (xs: Repo) in for u in xs { u.inside() } }; g(Repo()) }
 func captureRebind(_ xs: [User], _ admins: [Admin]) { let g = { [xs = admins] in for u in xs { u.inside() } }; g() }
 func closureOuter(_ xs: [User]) { let g = { for u in xs { u.save() } }; g() }
-func ifChainLocal() { if let user = findUserFor(0), let alias = user { alias.inside() } }
-func guardChainLocal() { guard let user = findUserFor(0), let alias = user else { return }; alias.after() }
+func ifChainLocal() { if let user = findNested(0), let alias = user { alias.inside() } }
+func guardChainLocal() { guard let user = findNested(0), let alias = user else { return }; alias.after() }
 func sameNameOptional(_ user: User?) { if let user = user { user.inside() } }
 func sameNameLoop(_ users: [User]) { for users in users { users.save() } }
 func optionalArray(_ users: [User]?) { if let list = users { list.save() } }
