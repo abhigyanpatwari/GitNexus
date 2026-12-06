@@ -7,6 +7,8 @@
  * unresolved receiver instead of typing it.
  */
 import { describe, it, expect } from 'vitest';
+import { extractParsedFile } from '../../../src/core/ingestion/scope-extractor-bridge.js';
+import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SCOPE_RESOLVERS } from '../../../src/core/ingestion/scope-resolution/pipeline/registry.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 import { interpretSwiftTypeBinding } from '../../../src/core/ingestion/languages/swift/interpret.js';
@@ -127,3 +129,61 @@ describe('interpretSwiftTypeBinding', () => {
     });
   });
 });
+
+describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))('Swift array name lookup', () => {
+  it.each([
+    ['struct Item {}', 'Array<Item>'],
+    ['struct Item {}\nstruct Array<T> {}', 'Array'],
+    ['struct Item {}\ntypealias Array<T> = [Int]', '?'],
+    ['struct Item {}\n#if false\nstruct Array<T> {}\n#endif', 'Array<Item>'],
+    ['struct Item {}\nfunc other() { struct Array<T> {} }', 'Array<Item>'],
+  ])('%s gives the parameter spelling %s', (declarations, expected) => {
+    const source = declarations + '\nfunc use(_ xs: Array<Item>) { _ = xs }';
+    const file = 'Example.swift';
+    const resolver = SCOPE_RESOLVERS.get(SupportedLanguages.Swift)!;
+    const provider = resolver.languageProvider;
+    const parsed = extractParsedFile(provider, source, file, () => {});
+    expect(parsed).toBeDefined();
+    const files = [{ ...parsed!, captureSideChannel: provider.collectCaptureSideChannel?.(file) }];
+    resolver.populateWorkspaceReferences!(files, { fileContents: new Map([[file, source]]) });
+    const xs = files[0]!.scopes
+      .flatMap((scope) => [...scope.typeBindings])
+      .find(([name]) => name === 'xs');
+    expect(xs?.[1].declaredSpelling).toBe(expected);
+  });
+});
+
+describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
+  'Swift array package access',
+  () => {
+    it.each([
+      { manifests: ['Package.swift'], expected: 'Array' },
+      { manifests: ['Package.swift', 'Dependency/Package.swift'], expected: 'Array<Item>' },
+      { manifests: [], expected: '?' },
+    ])('qualifies the imported Array with manifests $manifests', ({ manifests, expected }) => {
+      const resolver = SCOPE_RESOLVERS.get(SupportedLanguages.Swift)!;
+      const provider = resolver.languageProvider;
+      const fileContents = new Map([
+        ['Dependency/Sources/Coll/Models.swift', 'package struct Array<T> {}'],
+        [
+          'Sources/App/main.swift',
+          'import Coll\nstruct Item {}\nfunc use(_ xs: Array<Item>) { _ = xs }',
+        ],
+      ]);
+      const files = [...fileContents].map(([filePath, source]) => ({
+        ...extractParsedFile(provider, source, filePath)!,
+        captureSideChannel: provider.collectCaptureSideChannel?.(filePath),
+      }));
+      for (const manifest of manifests) fileContents.set(manifest, '// swift-tools-version: 5.9');
+      const targets = new Map([
+        ['Coll', 'Dependency/Sources/Coll'],
+        ['App', 'Sources/App'],
+      ]);
+      resolver.populateWorkspaceReferences!(files, { fileContents, resolutionConfig: { targets } });
+      const xs = files[1]!.scopes
+        .flatMap((scope) => [...scope.typeBindings])
+        .find(([name]) => name === 'xs');
+      expect(xs?.[1].declaredSpelling).toBe(expected);
+    });
+  },
+);

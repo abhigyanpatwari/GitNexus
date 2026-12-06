@@ -86,6 +86,7 @@ import {
 import { SWIFT_SUBSCRIPT_MEMBER } from './captures.js';
 import { groupSwiftFilesByModule } from './target-grouping.js';
 import { swiftIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
+import { qualifySwiftArrayBindings } from './array-identity.js';
 import { swiftIsCallableVisibleFromCaller } from './callable-visibility.js';
 import { SWIFT_ON_DEMAND_IMPORT_KINDS, swiftOnDemandImportTargets } from './on-demand-imports.js';
 
@@ -93,8 +94,10 @@ const ZERO_RANGE = { startLine: 0, startCol: 0, endLine: 0, endCol: 0 } as const
 
 const swiftScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
-  populateWorkspaceReferences: (parsedFiles) =>
-    canonicalizeWorkspaceBindings(parsedFiles, canonicalName),
+  populateWorkspaceReferences: (parsedFiles, ctx) => {
+    canonicalizeWorkspaceBindings(parsedFiles, canonicalName);
+    qualifySwiftArrayBindings(parsedFiles, ctx.resolutionConfig, ctx.fileContents);
+  },
   language: SupportedLanguages.Swift,
   languageProvider: swiftProvider,
   elementTypeOf: swiftElementType,

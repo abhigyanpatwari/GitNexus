@@ -967,6 +967,363 @@ func ifLetTypedGenericIndex(_ l: Array<User>?, _ o: [Address]?) {
     ],
   },
   {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() -> String { "Item" } }
+struct Guest { func marker() -> String { "Guest" } }
+extension Array { func marker() -> String { "Array" } }
+
+func outer(_ xs: [Item]) -> [String] {
+    func loop() -> String {
+        for xs in xs { return xs.marker() }
+        return ""
+    }
+    func pattern() -> String {
+        if case let xs? = xs.first { return xs.marker() }
+        return ""
+    }
+    func closure() -> String {
+        let read = { xs.map { xs in xs.marker() }.joined() }
+        return read()
+    }
+    func container() -> String { xs.marker() }
+    return [loop(), pattern(), closure(), container()]
+}
+func named(_ xs: Array<Item>, _ other: Array<Guest>) -> String {
+    func nested() -> String {
+        let read = { [xs = other] in xs[0].marker() }
+        return read()
+    }
+    return nested()
+}
+print(outer([Item()]).joined(separator: ","), named([Item()], [Guest()]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'loop',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'pattern',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'closure',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      { language: 'swift', source: 'container', member: 'marker', targets: [], drops: [] },
+      {
+        language: 'swift',
+        source: 'nested',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:23'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() -> String { "Item" } }
+struct Guest { func marker() -> String { "Guest" } }
+
+func outer(_ xs: [Item]) -> String {
+    func replace(_ xs: [Guest]) -> String {
+        func element() -> String {
+            for xs in xs { return xs.marker() }
+            return ""
+        }
+        return element()
+    }
+    return replace([Guest()])
+}
+func capture(_ xs: Array<Item>, _ gs: [Guest]) -> String {
+    func replacement() -> String {
+        let xs = gs
+        func picked() -> String { xs[0].marker() }
+        return picked()
+    }
+    return replacement()
+}
+print(outer([Item()]), capture([], [Guest()]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'element',
+        member: 'marker',
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'picked',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:17'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() -> String { "Item" } }
+struct Guest: Mark { func marker() -> String { "Guest" } }
+protocol Mark { func marker() -> String }
+struct T { func marker() -> String { "global T" } }
+extension Array { func marker() -> String { "Array" } }
+
+func variadic(_ xs: Array<Item>...) -> String { xs[0].marker() }
+func generic<T: Mark>(_ xs: Array<T>) -> String { xs[0].marker() }
+func valid(_ xs: Array<Item?>?) -> String { xs?[0]?.marker() ?? "" }
+func optionalPattern(_ xs: Array<Item>, _ other: Array<Guest>?) -> String {
+    if case let xs? = other { return xs[0].marker() }
+    return ""
+}
+func guarded(_ xs: Array<Item>?) -> String {
+    guard let xs else { return "" }
+    return xs[0].marker()
+}
+func nestedOther(_ xs: Array<Item>) -> String {
+    func inner() -> String {
+        for xs in [[Guest()]] { return xs[0].marker() }
+        return ""
+    }
+    return inner()
+}
+print(variadic([Item()]), generic([Guest()]), valid([Item()]), optionalPattern([], [Guest()]), guarded([Item()]), nestedOther([]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'variadic',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:7'],
+      },
+      {
+        language: 'swift',
+        source: 'generic',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:8'],
+      },
+      {
+        language: 'swift',
+        source: 'valid',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'optionalPattern',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:11'],
+      },
+      {
+        language: 'swift',
+        source: 'guarded',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'inner',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:20'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() {} }
+func missingContainer(_ xs: Array<Item>?) { xs[0].marker() }
+func missingElement(_ xs: Array<Item?>) { xs[0].marker() }
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'missingContainer',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:2'],
+      },
+      {
+        language: 'swift',
+        source: 'missingElement',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:3'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() -> String { "Item" } }
+struct Other { func marker() -> String { "Other" } }
+enum Swift { typealias Array<T> = [Other] }
+func qualified(_ xs: Swift.Array<Item>) -> String { xs[0].marker() }
+print(qualified([Other()]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'qualified',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:4'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'Types.swift': `struct Item { func marker() -> String { "Item" } }
+struct Other { func marker() -> String { "Other" } }
+typealias Array<T> = [Other]
+`,
+      'main.swift': `func read(_ xs: Array<Item>) -> String { xs[0].marker() }
+print(read([Other()]))
+`,
+    },
+    rows: [
+      { language: 'swift', source: 'read', member: 'marker', targets: [], drops: ['main.swift:1'] },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'Package.swift': `// swift-tools-version: 5.7
+import PackageDescription
+let package = Package(name: "Sample", targets: [.target(name: "Models", dependencies: []), .target(name: "Coll", dependencies: ["Models"]), .target(name: "Middle", dependencies: ["Coll"]), .executableTarget(name: "App", dependencies: ["Models", "Middle"])])
+`,
+      'Sources/App/main.swift': `import Models
+import Middle
+func observe(_ t: Array<Bad>) { t[0].save() }
+observe(Array<Bad>())
+`,
+      'Sources/Coll/Coll.swift': `import Models
+public struct Marker {}
+public struct Array<T> {
+    public init() {}
+    public subscript(_ i: Int) -> Good { Good() }
+}
+`,
+      'Sources/Middle/Middle.swift': `@_exported import Coll
+`,
+      'Sources/Models/Models.swift': `public struct Bad { public init() {}
+    public func save() { print("Bad") } }
+public struct Good { public init() {}
+    public func save() { print("Good") } }
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'observe',
+        member: 'save',
+        targets: [],
+        drops: ['Sources/App/main.swift:3'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Bad { func save() -> Int { 42 } }
+struct Good { func save() -> String { "Good" } }
+extension Array where Element == Bad {
+    subscript(_ i: Int) -> Good { Good() }
+}
+func observe(_ t: Array<Bad>) -> String { t[0].save() }
+print(observe([Bad()]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'observe',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:6'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'Package.swift': `// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "Sample", targets: [.target(name: "Models", dependencies: []), .target(name: "Coll", dependencies: ["Models"]), .executableTarget(name: "App", dependencies: ["Models", "Coll"])])
+`,
+      'Sources/App/main.swift': `import Models
+import Coll
+func observe(_ t: Array<Bad>) { t[0].save() }
+observe(Array<Bad>())
+`,
+      'Sources/Coll/Coll.swift': `import Models
+public struct Marker {}
+package struct Array<T> {
+    public init() {}
+    package subscript(_ i: Int) -> Good { Good() }
+}
+`,
+      'Sources/Models/Models.swift': `public struct Bad { public init() {}
+    public func save() { print("Bad") } }
+public struct Good { public init() {}
+    public func save() { print("Good") } }
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'observe',
+        member: 'save',
+        targets: [],
+        drops: ['Sources/App/main.swift:3'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func append(_ item: Item) { print("item") } }
+extension Array {
+    subscript(keyPath index: Int) -> Item { Item() }
+}
+func add(_ items: inout Array<Item>) {
+    items.append(Item())
+}
+var items: [Item] = []
+add(&items)
+print(items.count)
+`,
+    },
+    rows: [
+      { language: 'swift', source: 'add', member: 'append', targets: [], drops: ['main.swift:6'] },
+    ],
+  },
+  {
     language: SupportedLanguages.Ruby,
     files: {
       'models.rb': RUBY_MODELS,

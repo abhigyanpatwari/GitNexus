@@ -338,3 +338,25 @@ describe('Swift rebound parameter spelling beyond Array<T>', () => {
     expect(declared(parameter, body)).toBe(expected);
   });
 });
+
+it('binds a captured array element only inside the nested pattern body', () => {
+  const matches = emitSwiftScopeCaptures(
+    'func f(_ xs: [Item]) { func g() { for xs in xs { xs.marker() } }; func h() { xs.marker() } }',
+    'nested.swift',
+  );
+  const local = matches.find((m) => m['@type-binding.pattern']);
+  expect(local && interpretSwiftTypeBinding(local)).toMatchObject({
+    boundName: 'xs',
+    rawTypeName: 'Item',
+  });
+  const outer = matches.find((m) => m['@type-binding.parameter']);
+  expect(outer && interpretSwiftTypeBinding(outer)?.rawTypeName).toBe('[Item]');
+});
+
+it('distinguishes a variadic parameter from its element annotation', () => {
+  const source = 'struct Item {}\nfunc f(_ repos: Array<Item>...) { _ = repos }';
+  const match = emitSwiftScopeCaptures(source, 'variadic.swift').find(
+    (capture) => capture['@type-binding.parameter'],
+  );
+  expect(match && interpretSwiftTypeBinding(match)?.rawTypeName).toBe('[Array<Item>]');
+});
