@@ -157,12 +157,39 @@ function bindingOf(identifier: SyntaxNode): Omit<NameBinding, 'redirect'> | null
 }
 
 /**
- * The scope `identifier` binds its name in, by the same binding constructs:
- * a function or lambda, a class, a comprehension, or the module (`null`);
- * `undefined` for a plain read.
+ * The namespace `identifier` binds its name in, by the same binding
+ * constructs: a function or lambda, a class, a comprehension, or the module
+ * (`null`), after `global` / `nonlocal` (`pythonWrittenScope`); `undefined`
+ * for a plain read.
  */
 export function pythonBindingScope(identifier: SyntaxNode): SyntaxNode | null | undefined {
-  return bindingOf(identifier) === null ? undefined : scopeOf(identifier);
+  return bindingOf(identifier) === null
+    ? undefined
+    : pythonWrittenScope(scopeOf(identifier), identifier.text);
+}
+
+/**
+ * The namespace a binding of `name` in `scope` writes (Language Reference
+ * 4.2.2): the module (`null`) when `scope` declares it `global`; when it
+ * declares it `nonlocal`, the nearest enclosing function that binds it
+ * itself; otherwise `scope`.
+ */
+export function pythonWrittenScope(scope: SyntaxNode | null, name: string): SyntaxNode | null {
+  if (scope === null) return null;
+  const redirects = redirectsOf(scope.tree);
+  const redirect = redirects.get(`${name}@${scope.id}`);
+  if (redirect !== 'nonlocal') return redirect === 'global' ? null : scope;
+  // Class bodies are skipped; a function that redirects the name passes it on.
+  for (let outer = scopeOf(scope); outer !== null; outer = scopeOf(outer)) {
+    if (outer.type !== 'function_definition' || redirects.has(`${name}@${outer.id}`)) continue;
+    const owns = outer
+      .descendantsOfType('identifier')
+      .some(
+        (node) => node.text === name && scopeOf(node)?.id === outer.id && bindingOf(node) !== null,
+      );
+    if (owns) return outer;
+  }
+  return null;
 }
 
 /** Value bindings (including deletion) owned by this scope, in source order.
@@ -182,14 +209,16 @@ export function pythonValueBindingsInScope(scope: SyntaxNode, name: string): Syn
 }
 
 const bindingsByTree = new WeakMap<object, ReadonlyMap<string, readonly NameBinding[]>>();
+const redirectsByTree = new WeakMap<object, ReadonlyMap<string, 'global' | 'nonlocal'>>();
 
-/** Every binding of a builtin descriptor name in the file, in source order. */
-function descriptorBindings(node: SyntaxNode): ReadonlyMap<string, readonly NameBinding[]> {
-  const tree = node.tree;
-  const cached = bindingsByTree.get(tree);
+/**
+ * `global x` / `nonlocal x` bind nothing themselves; they redirect the
+ * declaring scope's own bindings of `x` to an outer namespace. Keyed
+ * `x@<scope id>` (`undefined` for the module).
+ */
+function redirectsOf(tree: SyntaxNode['tree']): ReadonlyMap<string, 'global' | 'nonlocal'> {
+  const cached = redirectsByTree.get(tree);
   if (cached !== undefined) return cached;
-  // `global x` / `nonlocal x` bind nothing themselves; they redirect the
-  // declaring scope's own bindings of `x` to an outer namespace.
   const redirected = new Map<string, 'global' | 'nonlocal'>();
   for (const statement of tree.rootNode.descendantsOfType([
     'global_statement',
@@ -199,6 +228,16 @@ function descriptorBindings(node: SyntaxNode): ReadonlyMap<string, readonly Name
     const kind = statement.type === 'global_statement' ? 'global' : 'nonlocal';
     for (const name of statement.namedChildren) redirected.set(`${name.text}@${scope}`, kind);
   }
+  redirectsByTree.set(tree, redirected);
+  return redirected;
+}
+
+/** Every binding of a builtin descriptor name in the file, in source order. */
+function descriptorBindings(node: SyntaxNode): ReadonlyMap<string, readonly NameBinding[]> {
+  const tree = node.tree;
+  const cached = bindingsByTree.get(tree);
+  if (cached !== undefined) return cached;
+  const redirected = redirectsOf(tree);
   const bindings = new Map<string, NameBinding[]>();
   const add = (name: string, binding: NameBinding) => {
     const list = bindings.get(name);

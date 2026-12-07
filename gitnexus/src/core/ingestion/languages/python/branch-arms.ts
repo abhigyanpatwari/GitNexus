@@ -25,7 +25,11 @@
 import type Parser from 'tree-sitter';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { computePythonArityMetadata } from './arity-metadata.js';
-import { pythonBindingScope, pythonValueBindingsInScope } from './builtin-descriptors.js';
+import {
+  pythonBindingScope,
+  pythonValueBindingsInScope,
+  pythonWrittenScope,
+} from './builtin-descriptors.js';
 import { splitImportStatement } from './import-decomposer.js';
 
 /** One branch around a rebinding: the arm holding it, and the node whose end joins the branch. */
@@ -677,7 +681,9 @@ function suppressesExceptions(node: SyntaxNode): boolean {
 /**
  * One binding of a name that some import of `contextlib` binds: what it binds
  * the name to (the module, its `suppress`, or anything else), where it
- * starts, and the `def` or `class` whose body holds it (none at module level).
+ * starts, and the `def` or `class` whose namespace it writes (none for the
+ * module): the one whose body holds it, unless that declares the name
+ * `global` or `nonlocal`.
  */
 interface ContextlibBinding {
   readonly name: string;
@@ -747,7 +753,7 @@ function contextlibBindings(tree: Parser.Tree): ContextlibBindings {
       name,
       binds,
       start: node.startIndex,
-      owner: innermostDefinition(definitions, node),
+      owner: pythonWrittenScope(innermostDefinition(definitions, node), name),
     }));
   // Any other binding of the name rebinds it: an assignment, a `def` or
   // `class`, a parameter, a `for`, `with ... as` or `except ... as` target,

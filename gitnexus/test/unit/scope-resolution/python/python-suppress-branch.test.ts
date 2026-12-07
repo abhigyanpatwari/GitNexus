@@ -154,6 +154,86 @@ def f(l: A):
     ).toBe(false);
   });
 
+  // `global` / `nonlocal` make a binding in a function write the outer name.
+  it.each([
+    [
+      'a `global` rebinding in an earlier function',
+      'from contextlib import suppress\n\ndef rebind():\n    global suppress\n    suppress = make_manager()\n\nrebind()',
+      false,
+    ],
+    [
+      'a `global` import in an earlier function',
+      'from contextlib import suppress\n\ndef rebind():\n    global suppress\n    from other import suppress\n\nrebind()',
+      false,
+    ],
+    [
+      'a `global` rebinding in a class body',
+      'from contextlib import suppress\n\nclass C:\n    global suppress\n    suppress = make_manager()',
+      false,
+    ],
+    [
+      'a `global` import of `contextlib.suppress`',
+      'def setup():\n    global suppress\n    from contextlib import suppress\n\nsetup()',
+      true,
+    ],
+  ])('reads %s', (_label, prelude, untyped) => {
+    expect(untypedAfterWith(prelude, 'suppress(ValueError)')).toBe(untyped);
+  });
+
+  it('keeps the import past a `global` rebinding later in the same function', () => {
+    const source = `from contextlib import suppress
+
+class A:
+    def m(self): pass
+
+def f(l: A):
+    global suppress
+    with suppress(ValueError):
+        l = A()
+    l.m()
+    suppress = make_manager()
+`;
+    expect(
+      emitPythonScopeCaptures(source, 'global.py').some(
+        (match) => match['@type-binding.untyped'] !== undefined,
+      ),
+    ).toBe(true);
+  });
+
+  it.each([
+    [
+      'a nested function',
+      'def inner():\n        nonlocal suppress\n        suppress = make()\n    inner()',
+      false,
+    ],
+    [
+      'a function nested past one that does not bind the name',
+      'def mid():\n        def inner():\n            nonlocal suppress\n            suppress = make()\n        inner()\n    mid()',
+      false,
+    ],
+    [
+      'a function nested in one that binds the name itself',
+      'def mid():\n        suppress = make()\n        def inner():\n            nonlocal suppress\n            suppress = make()\n        inner()\n    mid()',
+      true,
+    ],
+  ])('reads a `nonlocal` rebinding in %s', (_label, nested, untyped) => {
+    const source = `class A:
+    def m(self): pass
+
+def f(l: A):
+    from contextlib import suppress
+    ${nested}
+    with suppress(ValueError):
+        l = A()
+    l.m()
+`;
+    expect(
+      emitPythonScopeCaptures(source, 'nonlocal.py').some(
+        (match) => match['@type-binding.untyped'] !== undefined,
+      ),
+    ).toBe(untyped);
+  });
+
   it('reads an import in an enclosing function', () => {
     const source = `class A:
     def m(self): pass
