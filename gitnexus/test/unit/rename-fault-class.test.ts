@@ -229,6 +229,24 @@ describe('sources that change under a rename plan', () => {
     expect(fault).toBe('client');
   });
 
+  it('a semantic-evidence file replaced by a symlink loop is a client fault', async (ctx) => {
+    const file = path.join(root, 'c.ts');
+    await fs.writeFile(file, 'export {};');
+    const evidence = new Map([[file, await readRenameSourceVersion(file)]]);
+    await fs.rm(file);
+    try {
+      await fs.symlink('c.loop', file);
+      await fs.symlink('c.ts', path.join(root, 'c.loop'));
+    } catch (error) {
+      if (!['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      ctx.skip();
+    }
+    const { result, fault } = await applied(evidence);
+    expect(result).toMatchObject({ status: 'error', code: 'rename_failed' });
+    expect(result.error).toMatch(/^ELOOP: /);
+    expect(fault).toBe('client');
+  });
+
   it('a source replaced by a directory is a client fault', async () => {
     await fs.rm(path.join(root, 'lib', 'b.ts'));
     await fs.mkdir(path.join(root, 'lib', 'b.ts'));

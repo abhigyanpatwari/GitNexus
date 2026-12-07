@@ -4,6 +4,29 @@ import { markFault, markPathFault } from '../../core/fault-class.js';
 
 const MISSING_PATH_CODES = new Set(['ENOENT', 'ENOTDIR', 'EISDIR']);
 
+/** `error[key]`, or undefined when reading it throws (a getter or proxy trap). */
+function fieldOf(error: unknown, key: 'code' | 'path'): unknown {
+  try {
+    return (error as Record<string, unknown> | null | undefined)?.[key];
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether `failedPath` is `root` itself, lies under it, or lies outside it. */
+function placeOf(failedPath: string, root: string): 'root' | 'under' | 'outside' {
+  const relative = path.relative(path.resolve(root), path.resolve(failedPath));
+  if (!relative) return 'root';
+  return relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)
+    ? 'outside'
+    : 'under';
+}
+
+async function isLiveDirectory(root: string): Promise<boolean> {
+  const stat = await fs.stat(root).catch(() => undefined);
+  return stat?.isDirectory() === true;
+}
+
 /**
  * Whether `error` is a path under `root` that is missing, became a directory,
  * or sits under an ancestor that is no longer a directory (`ENOTDIR`), while
@@ -14,43 +37,41 @@ const MISSING_PATH_CODES = new Set(['ENOENT', 'ENOTDIR', 'EISDIR']);
  * itself, is not.
  */
 export async function missingUnderLiveRoot(error: unknown, root: string): Promise<boolean> {
-  const { code, path: failedPath } = (error ?? {}) as NodeJS.ErrnoException;
-  if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'EISDIR') return false;
-  if (typeof failedPath === 'string') {
-    const relative = path.relative(path.resolve(root), path.resolve(failedPath));
-    const outside =
-      !relative ||
-      relative === '..' ||
-      relative.startsWith(`..${path.sep}`) ||
-      path.isAbsolute(relative);
-    if (outside) return false;
-  }
-  const stat = await fs.stat(root).catch(() => undefined);
-  return stat?.isDirectory() === true;
+  const code = fieldOf(error, 'code');
+  if (typeof code !== 'string' || !MISSING_PATH_CODES.has(code)) return false;
+  const failedPath = fieldOf(error, 'path');
+  if (typeof failedPath === 'string' && placeOf(failedPath, root) !== 'under') return false;
+  return isLiveDirectory(root);
 }
 
 /**
- * Mark an error from reading a path under `root` after it resolved: a missing
- * path is the caller's only while `root` is still a directory, and any other
- * path code (a symlink swapped for a loop, a rejected name) is classed by
- * `markPathFault` as when resolving.
+ * Mark an error from a read under `root`, whether it resolves a path or reads
+ * one that resolved. A missing path is the caller's only while `root` is still
+ * a directory, and so is an `EISDIR` naming `root` itself, which proves `root`
+ * is a directory the caller named. Any other path code (a symlink swapped for
+ * a loop, a rejected name) is classed by `markPathFault` by code; I/O and
+ * permission errors stay unmarked.
  */
 export async function markResolvedReadFault<T>(error: T, root: string): Promise<T> {
-  if (await missingUnderLiveRoot(error, root)) return markFault(error, 'client');
-  const { code } = (error ?? {}) as NodeJS.ErrnoException;
-  return MISSING_PATH_CODES.has(code ?? '') ? error : markPathFault(error);
+  const code = fieldOf(error, 'code');
+  if (typeof code !== 'string' || !MISSING_PATH_CODES.has(code)) return markPathFault(error);
+  const failedPath = fieldOf(error, 'path');
+  const namesRoot =
+    code === 'EISDIR' && typeof failedPath === 'string' && placeOf(failedPath, root) === 'root';
+  const callers = namesRoot ? await isLiveDirectory(root) : await missingUnderLiveRoot(error, root);
+  return callers ? markFault(error, 'client') : error;
 }
 
 /**
- * Rethrow a source read error, marked client when the source vanished, became
- * a directory or lost a directory ancestor since it was read while the
- * repository root is still a directory: the working copy changed, which a
- * fresh preview resolves. A root that is gone or no longer a directory is the
- * server's, whichever read failed first.
+ * Rethrow a source read error marked as `markResolvedReadFault` marks it: a
+ * source that vanished, became a directory, lost a directory ancestor or was
+ * swapped for a symlink loop since it was read is the caller's, since the
+ * working copy changed and a fresh preview resolves it. A missing source under
+ * a root that is gone or no longer a directory is the server's, whichever read
+ * failed first.
  */
 export const rethrowVanishedSource =
   (root: string) =>
   async (error: unknown): Promise<never> => {
-    if (await missingUnderLiveRoot(error, root)) markFault(error, 'client');
-    throw error;
+    throw await markResolvedReadFault(error, root);
   };

@@ -261,6 +261,36 @@ describe('immutable rename preview capabilities', () => {
     expect(error).toMatchObject({ code: 'EISDIR' });
     expect(faultOf(error)).toBe('client');
   });
+  it('a source replaced by a symlink loop after preview is a client fault with its own error', async (ctx) => {
+    const token = await save();
+    const source = path.join(root, 'a.ts');
+    await fs.rm(source);
+    try {
+      await fs.symlink('a.loop', source);
+      await fs.symlink('a.ts', path.join(root, 'a.loop'));
+    } catch (error) {
+      if (!['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      ctx.skip();
+    }
+    const error = await take(token).catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: 'ELOOP' });
+    expect(faultOf(error)).toBe('client');
+  });
+  // A path code other than ENOENT and ENOTDIR keeps its own error; a missing
+  // one is still the server's once the repository root is gone.
+  it('a source read failing with EISDIR after the repository root went is a server fault', async () => {
+    const token = await save();
+    const source = path.join(root, 'a.ts');
+    const realpath = fs.realpath.bind(fs);
+    vi.spyOn(fs, 'realpath').mockImplementation(async (file, ...rest) => {
+      if (file !== source) return realpath(file, ...rest);
+      await fs.rm(root, { recursive: true, force: true });
+      throw Object.assign(new Error('EISDIR: injected, realpath'), { code: 'EISDIR' });
+    });
+    const error = await take(token).catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: 'EISDIR' });
+    expect(renameFailureFault(error)).toBe('server');
+  });
   // The source set is read first, so only a removal during the version check reaches it.
   it.each([
     ['the source', 'client', () => path.join(root, 'a.ts')],

@@ -179,6 +179,7 @@ describe('read_file path errors', () => {
   const onWindows = (posixCode: string) => (process.platform === 'win32' ? 'ENOENT' : posixCode);
   it.for([
     ['a directory', 'src', 'EISDIR'],
+    ['the checkout root', '.', 'EISDIR'],
     ['a path through a file', 'src/auth.ts/x', onWindows('ENOTDIR')],
     ['a NUL byte', 'src/a\u0000b', 'ERR_INVALID_ARG_VALUE'],
     ['an over-long name', 'x'.repeat(300), onWindows('ENAMETOOLONG')],
@@ -258,6 +259,39 @@ describe('read_file path errors', () => {
         await fs.rename(path.join(root, 'src', 'auth.ts.moved'), path.join(root, 'src', 'auth.ts'));
     }
   });
+
+  // Windows refuses to open a directory and names it in the error, so reading
+  // the checkout itself fails with EISDIR naming the root: the caller's
+  // directory while the checkout is still one, the server's once it is gone.
+  it.each([
+    ['live', 'client'],
+    ['gone', 'server'],
+  ] as const)(
+    'an EISDIR naming the checkout itself, with the checkout %s, is a %s fault',
+    async (state, fault) => {
+      const moved = `${root}.moved`;
+      const realRoot = await fs.realpath(root);
+      const readFile = fs.readFile;
+      const spy = vi.spyOn(fs, 'readFile').mockImplementation((async (target, ...rest) => {
+        if (String(target) !== realRoot) return readFile(target, ...rest);
+        if (state === 'gone') await fs.rename(root, moved);
+        throw Object.assign(
+          new Error(`EISDIR: illegal operation on a directory, open '${realRoot}'`),
+          { code: 'EISDIR', path: realRoot },
+        );
+      }) as typeof fs.readFile);
+      try {
+        const response = await callTool('read_file', { repo: NAME, path: '.' });
+        expect(response.isError).toBe(true);
+        expect(response.text.startsWith('Error [EISDIR]: ')).toBe(true);
+        expect(response.meta?.[KEY]).toBe(fault);
+        expect(spy).toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+        if (state === 'gone') await fs.rename(moved, root);
+      }
+    },
+  );
 
   it('a missing file stays a soft client fault and a real file reads', async () => {
     const missing = await callTool('read_file', { repo: NAME, path: 'nope.txt' });
