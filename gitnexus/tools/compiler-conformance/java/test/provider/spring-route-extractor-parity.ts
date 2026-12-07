@@ -17,6 +17,10 @@
 import { compareCodeUnits } from '../../../compare.mjs';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { HttpRouteExtractor } from '../../../../../src/core/group/extractors/http-route-extractor.js';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
 import { extractSpringRoutes } from '../../../../../src/core/ingestion/route-extractors/spring.js';
@@ -124,6 +128,46 @@ class RootController {
         .sort(compareCodeUnits),
       expected,
     );
+  });
+
+  it('preserves the declared prefix in raw endpoints and interior slashes in contract IDs', async (t) => {
+    const source = `package r;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping(path = {"twins", "/twins/", "/in//ternal"})
+public class PrefixPaths {
+    @GetMapping("") public void literal() {}
+    @PostMapping public void omitted() {}
+}`;
+    const paths = JAVA_HTTP_PLUGIN.scan(parse(source))
+      .filter((d) => d.role === 'provider')
+      .map((d) => `${d.method} ${d.path}`)
+      .sort(compareCodeUnits);
+    assert.deepEqual(paths, [
+      'GET /in//ternal',
+      'GET /twins',
+      'GET /twins/',
+      'POST /in//ternal',
+      'POST /twins',
+      'POST /twins/',
+    ]);
+
+    const dir = await mkdtemp(join(tmpdir(), 'spring-prefix-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await writeFile(join(dir, 'PrefixPaths.java'), source);
+    const contracts = await new HttpRouteExtractor().extract(null, dir, {
+      id: 'prefixes',
+      path: dir,
+      repoPath: dir,
+      storagePath: dir,
+    });
+    assert.deepEqual(contracts.map((c) => c.contractId).sort(compareCodeUnits), [
+      'http::GET::/in//ternal',
+      'http::GET::/twins',
+      'http::POST::/in//ternal',
+      'http::POST::/twins',
+    ]);
   });
 
   it('agree when there is no class-level prefix', () => {

@@ -17,6 +17,7 @@
 
 import type { HttpDetection, HttpFileDetections } from './types.js';
 import {
+  joinPath,
   resolveInheritedSpringRoutes,
   type SharedSpringType,
 } from '../../../ingestion/route-extractors/spring-shared.js';
@@ -78,6 +79,12 @@ export const EXCHANGE_ANNOTATION_TO_HTTP: Record<string, string> = {
   DeleteExchange: 'DELETE',
   PatchExchange: 'PATCH',
 };
+
+// Spring preserves the type-level pattern verbatim when the method adds no path.
+export function springProviderPath(prefix: string, methodPath: string): string {
+  if (methodPath !== '') return joinPath(prefix, methodPath);
+  return prefix.startsWith('/') ? prefix : `/${prefix}`;
+}
 
 /**
  * Accumulate a route prefix (de-duped) under a class/interface declaration node
