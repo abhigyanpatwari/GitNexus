@@ -159,6 +159,15 @@ const SWIFT_SCOPE_QUERY = `
     (call_expression
       (simple_identifier) @type-binding.type))) @type-binding.constructor
 
+;; \`let u = try await fetchUser()\` — unwrap both wrappers to the call.
+(property_declaration
+  name: (pattern
+    bound_identifier: (simple_identifier) @type-binding.name)
+  value: (try_expression
+    (await_expression
+      (call_expression
+        (simple_identifier) @type-binding.type)))) @type-binding.constructor
+
 ;; ── Optional binding anchors: if-let / guard-let / while-let. In
 ;; tree-sitter-swift 0.7.1 these are if_statement / guard_statement /
 ;; while_statement with a flat shape — a \`bound_identifier:\` field for the

@@ -319,6 +319,12 @@ export function emitSwiftScopeCaptures(
       ) {
         continue;
       }
+      const lhs = nodeMap['@call-result-assignment.lhs'];
+      const owner =
+        callNode == null || lhs === undefined
+          ? null
+          : synthesizeCallResultOwner(property, callNode, lhs);
+      if (owner !== null) out.push(owner);
       out.push(grouped);
       continue;
     }
@@ -955,6 +961,33 @@ function synthesizeInitCtorBinding(propNode: SyntaxNode): CaptureMatch | null {
     '@type-binding.type': syntheticCapture('@type-binding.type', target, target.text),
   };
   attachBlockExtent(m, propNode);
+  return m;
+}
+
+/**
+ * The declaration fact of an untyped `let l = repo.admin()` whose value no
+ * type-binding pattern reads (a member or static callee, an additive call),
+ * where `l` hides a name declared around it (#4483). Like any declaration of
+ * a value of unknown type, it owns `l` over its span with no type, so its call
+ * result has a declaration to type. Without it the result is dropped where an
+ * outer local owns `l`, and retypes `l` scope-wide where only the parameter
+ * does. A simple callee (also under `try` / `await`) is read by the
+ * `@type-binding.constructor` patterns, `Type.init(…)` by
+ * `synthesizeInitCtorBinding`; both already declare `l`.
+ */
+function synthesizeCallResultOwner(
+  property: SyntaxNode,
+  call: SyntaxNode,
+  name: SyntaxNode,
+): CaptureMatch | null {
+  if (call.namedChild(0)?.type === 'simple_identifier') return null;
+  if (synthesizeInitCtorBinding(property) !== null) return null;
+  if (!enclosingDeclares(property, name.text)) return null;
+  const m: Record<string, Capture> = {
+    '@type-binding.annotation': nodeToCapture('@type-binding.annotation', property),
+    ...bindingCaptures(name, undefined),
+  };
+  attachBlockExtent(m, property);
   return m;
 }
 

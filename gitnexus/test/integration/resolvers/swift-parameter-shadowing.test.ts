@@ -115,9 +115,12 @@ class Repo: Sequence {
   func next() -> Repo? { return nil }
   func first() -> Admin? { return nil }
   func admin() -> Admin { return Admin() }
+  func adminAsync() async throws -> Admin { return Admin() }
+  static func shared() -> Admin { return Admin() }
   func nestedUser() -> User?? { return nil }
   func each(_ body: (Admin) -> Void) {}
 }
+func makeUserAsync() async throws -> User { return User() }
 extension Array { func save() {} }
 enum Pick { case user(Int) }
 enum Wrap: Error { case user(User), pair(User, Admin), none }
@@ -129,6 +132,39 @@ func loopLocal(_ l: Address) { let arr = [User()]; for l in arr { l.inside() }; 
 func ifLetMember(_ l: Address, _ repo: Repo) { if let l = repo.first() { l.inside() } }
 func whileLetMember(_ xs: [User], _ r: Repo) { while let xs = r.next() { xs.inside() } }
 func memberLocal(_ l: Address, _ repo: Repo) { let l = repo.admin(); l.inside() }
+func memberInOuter(_ l: Address, _ repo: Repo, _ flag: Bool) {
+  let l = User()
+  if flag { let l = repo.admin(); l.inside() }
+  l.after()
+}
+func memberOverLocal(_ repo: Repo, _ flag: Bool) {
+  let l = User()
+  if flag { let l = repo.admin(); l.inside() }
+  l.after()
+}
+func tryAwaitLocal(_ l: Address, _ flag: Bool) async throws {
+  if flag { let l = try await makeUserAsync(); l.inside() }
+  l.after()
+}
+func tryAwaitInOuter(_ l: Address, _ flag: Bool) async throws {
+  let l = makeAdmin()
+  if flag { let l = try await makeUserAsync(); l.inside() }
+  l.after()
+}
+func memberTryAwaitInOuter(_ l: Address, _ repo: Repo, _ flag: Bool) async throws {
+  let l = User()
+  if flag { let l = try await repo.adminAsync(); l.inside() }
+  l.after()
+}
+func staticInOuter(_ l: Address, _ flag: Bool) {
+  let l = User()
+  if flag { let l = Repo.shared(); l.inside() }
+  l.after()
+}
+func staticLocal(_ l: Address, _ flag: Bool) {
+  if flag { let l = Repo.shared(); l.inside() }
+  l.after()
+}
 func capShadow(_ admins: [Admin]) { let g = { [xs = admins] in let admins = Repo(); for u in xs { u.inside() }; _ = admins }; g() }
 func customSequence(_ repo: Repo) { for u in repo { u.inside() } }
 func ifLetCondition(_ l: Address) { if let l = findUserFor(l.before()) { l.inside() } }
@@ -450,11 +486,46 @@ const ROWS: readonly Row[] = [
     targets: ['Repo.next'],
   },
   {
-    // Wants Admin.inside and Repo.admin.
     name: 'a local initialized by a member call takes over the parameter',
     caller: 'memberLocal',
-    targets: ['Address.inside', 'Admin.inside', 'Repo.admin'],
-    gap: 'a member-call local has no declaration fact, so the call result is scope-wide',
+    targets: ['Admin.inside', 'Repo.admin'],
+  },
+  {
+    // The outer local owns `l` at the nested call; the member call's result
+    // must type the nested local, not be dropped.
+    name: 'a member-call local inside a block under an outer local takes the call result',
+    caller: 'memberInOuter',
+    targets: ['Admin.inside', 'Repo.admin', 'User.after'],
+  },
+  {
+    name: 'a member-call local inside a block does not retype the outer local',
+    caller: 'memberOverLocal',
+    targets: ['Admin.inside', 'Repo.admin', 'User.after'],
+  },
+  {
+    name: 'a try-await local inside a block does not leak past the block',
+    caller: 'tryAwaitLocal',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'a try-await local inside a block under an outer local takes the call result',
+    caller: 'tryAwaitInOuter',
+    targets: ['Admin.after', 'User.inside'],
+  },
+  {
+    name: 'a try-await member-call local under an outer local takes the call result',
+    caller: 'memberTryAwaitInOuter',
+    targets: ['Admin.inside', 'Repo.adminAsync', 'User.after'],
+  },
+  {
+    name: 'a static-call local inside a block under an outer local takes the call result',
+    caller: 'staticInOuter',
+    targets: ['Admin.inside', 'Repo.shared', 'User.after'],
+  },
+  {
+    name: 'a static-call local inside a block does not leak past the block',
+    caller: 'staticLocal',
+    targets: ['Address.after', 'Admin.inside', 'Repo.shared'],
   },
   {
     name: 'an if-let condition still reads the parameter it shadows',
@@ -1007,6 +1078,104 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Swift).skip)(
       const label = row.gap === undefined ? row.name : `${row.name} (known gap: ${row.gap})`;
       it(`${row.caller}: ${label}`, () => {
         expect(methodTargets(row.caller)).toEqual(row.targets);
+      });
+    }
+  },
+);
+
+/**
+ * The call result of a nested local whose value no type-binding pattern reads
+ * (a member call, a static call, `try await`), with the models in another
+ * file. Under an outer local that owns the name, the result used to be
+ * dropped; under only the parameter, it retyped the whole function.
+ */
+const CROSS_FILE_MODELS = `
+class Address { func save() {}; func before() {}; func after() {} }
+class User { func save() {}; func before() {}; func after() {} }
+class Other { func save() {}; func before() {}; func after() {} }
+class Factory {
+  func makeUser() -> User { return User() }
+  static func shared() -> User { return User() }
+}
+func makeOther() -> Other { return Other() }
+func makeUserAsync() async throws -> User { return User() }
+`;
+
+const CROSS_FILE_SOURCE = `
+func swMemberInOuter(_ u: Address, _ f: Factory, _ flag: Bool) {
+  u.before(); let u = makeOther(); if flag { let u = f.makeUser(); u.save() }; u.after()
+}
+func swTryAwaitInOuter(_ u: Address, _ flag: Bool) async throws {
+  u.before(); let u = makeOther(); if flag { let u = try await makeUserAsync(); u.save() }; u.after()
+}
+func swStaticInOuter(_ u: Address, _ flag: Bool) {
+  u.before(); let u = makeOther(); if flag { let u = Factory.shared(); u.save() }; u.after()
+}
+func swTryAwait(_ u: Address, _ flag: Bool) async throws {
+  u.before(); if flag { let u = try await makeUserAsync(); u.save() }; u.after()
+}
+`;
+
+const CROSS_FILE_ROWS: readonly Row[] = [
+  {
+    name: 'a nested member-call local under an outer local takes the call result',
+    caller: 'swMemberInOuter',
+    targets: ['Address.before', 'Factory.makeUser', 'Other.after', 'User.save', 'makeOther'],
+  },
+  {
+    name: 'a nested try-await local under an outer local takes the call result',
+    caller: 'swTryAwaitInOuter',
+    targets: ['Address.before', 'Other.after', 'User.save', 'makeOther', 'makeUserAsync'],
+  },
+  {
+    name: 'a nested static-call local under an outer local takes the call result',
+    caller: 'swStaticInOuter',
+    targets: ['Address.before', 'Factory.shared', 'Other.after', 'User.save', 'makeOther'],
+  },
+  {
+    name: 'a nested try-await local does not retype the parameter',
+    caller: 'swTryAwait',
+    targets: ['Address.after', 'Address.before', 'User.save', 'makeUserAsync'],
+  },
+];
+
+describe.skipIf(optionalGrammarGate(SupportedLanguages.Swift).skip)(
+  'Swift nested call-result locals with models in another file (#4483)',
+  () => {
+    let result: PipelineResult | undefined;
+
+    beforeAll(async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-swift-call-result-shadow-'));
+      try {
+        writeFixtureRepo(dir, {
+          'Models.swift': CROSS_FILE_MODELS,
+          'main.swift': CROSS_FILE_SOURCE,
+        });
+        result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
+      } finally {
+        cleanupTempDirSync(dir);
+      }
+    }, 120000);
+
+    /** Distinct targets in `Models.swift` called by one function, sorted. */
+    function modelTargets(caller: string): string[] {
+      if (result === undefined) throw new Error('pipeline did not run');
+      const callerId = `Function:main.swift:${caller}`;
+      expect(result.graph.getNode(callerId)).toBeDefined();
+      return [
+        ...new Set(
+          getRelationships(result, 'CALLS')
+            .filter((edge) => edge.rel.sourceId === callerId)
+            .map((edge) => /^Function:Models\.swift:([\w.]+?)(?:#\d+)?$/.exec(edge.rel.targetId))
+            .filter((match): match is RegExpExecArray => match !== null)
+            .map((match) => match[1]!),
+        ),
+      ].sort();
+    }
+
+    for (const row of CROSS_FILE_ROWS) {
+      it(`${row.caller}: ${row.name}`, () => {
+        expect(modelTargets(row.caller)).toEqual(row.targets);
       });
     }
   },
