@@ -748,26 +748,48 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills).toHaveLength(0);
   });
 
-  it.each(['req[k] = req.query;', 'req[`body`] = req.query;', 'req[k] += req.query;'])(
-    'does not suppress after a computed member write (%s)',
-    (write) => {
-      const { flows } = analyze(`
+  // Rows from #4521 (#4518): a string key is compared by its decoded value, so
+  // an escaped spelling of the validated property invalidates it and an
+  // escaped spelling of another property does not.
+  it.each([
+    'req[k] = req.query;',
+    'req[`body`] = req.query;',
+    'req[`${k}`] = req.query;',
+    'req[k] += req.query;',
+    'req["\\x62ody"] = req.query;',
+    "req['\\u0062ody'] = req.query;",
+    'req["\\u{62}ody"] = req.query;',
+    'req["b\\ody"] = req.query;',
+    'req[ "body" ] = req.query;',
+    'req["oth\\x65r"] = req.query;\nreq.body = req.query;',
+    '({ x: req["\\x62ody"] } = req);',
+  ])('does not suppress after a computed or matching escaped member write (%s)', (write) => {
+    const { flows } = analyze(`
       function f(req: any, k: string) {
         if (!isValidHostName(req.body)) return;
         ${write}
         exec(req.body);
       }
     `);
-      expect(flows.findings.length).toBeGreaterThanOrEqual(1);
-      expect(flows.kills).toHaveLength(0);
-    },
-  );
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
 
-  it('still suppresses after a bracket write to a different literal property', () => {
+  it.each([
+    "req['other'] = req.query;",
+    'req[ "other" ] = req.query;',
+    'req["oth\\x65r"] = req.query;',
+    "req['oth\\u0065r'] = req.query;",
+    'req["oth\\u{65}r"] = req.query;',
+    'req["oth\\er"] = req.query;',
+    'req["oth\\\ner"] = req.query;',
+    'req["a]b"] = req.query;',
+    '({ x: req["oth\\x65r"] } = req);',
+  ])('still suppresses after a bracket write to a different constant property (%s)', (write) => {
     const { flows } = analyze(`
       function f(req: any) {
         if (!isValidHostName(req.body)) return;
-        req['other'] = req.query;
+        ${write}
         exec(req.body);
       }
     `);
