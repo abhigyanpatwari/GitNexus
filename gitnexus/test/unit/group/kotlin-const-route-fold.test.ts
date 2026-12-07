@@ -538,11 +538,13 @@ class OrderController : OrderApi {
         })),
       );
       expect(
-        detections.flatMap((file) =>
-          file.detections
-            .filter((detection) => detection.role === 'provider')
-            .map((detection) => `${detection.method} ${detection.path}`),
-        ).sort(),
+        detections
+          .flatMap((file) =>
+            file.detections
+              .filter((detection) => detection.role === 'provider')
+              .map((detection) => `${detection.method} ${detection.path}`),
+          )
+          .sort(),
       ).toEqual([`GET ${emptyPath}`, `POST ${slashPath}`]);
     },
   );
