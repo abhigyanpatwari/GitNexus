@@ -110,10 +110,15 @@ describe('moveIngest progress on a slow package build', () => {
     await buildStarted;
     await vi.advanceTimersByTimeAsync(300_000);
     await failure;
+    const atRejection = messages.length;
+    await vi.advanceTimersByTimeAsync(90_000);
 
-    expect(messages.filter((m) => m.startsWith('still compiling'))).toEqual(
-      Array.from({ length: 10 }, (_, i) => `still compiling pkg (${(i + 1) * 30}s elapsed)`),
+    // The tenth heartbeat and the timeout are both due at 300 s, so only the ones before the deadline are certain.
+    const elapsed = (m: string) => Number(/\((\d+)s elapsed\)$/.exec(m)?.[1]);
+    expect(messages.filter((m) => m.startsWith('still compiling') && elapsed(m) < 300)).toEqual(
+      Array.from({ length: 9 }, (_, i) => `still compiling pkg (${(i + 1) * 30}s elapsed)`),
     );
+    expect(messages).toHaveLength(atRejection);
     await client.shutdown();
   });
 });
