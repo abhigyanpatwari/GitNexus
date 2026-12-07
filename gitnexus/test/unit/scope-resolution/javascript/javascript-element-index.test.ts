@@ -9,6 +9,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { emitJsScopeCaptures } from '../../../../src/core/ingestion/languages/javascript/captures.js';
+import { interpretJsTypeBinding } from '../../../../src/core/ingestion/languages/javascript/interpret.js';
 import { SCOPE_RESOLVERS } from '../../../../src/core/ingestion/scope-resolution/pipeline/registry.js';
 import { SupportedLanguages } from '../../../../src/config/supported-languages.js';
 
@@ -44,10 +45,83 @@ describe('JavaScript subscript receiver chains', () => {
   it.each([
     ['repos[0].save();', '2|repos|i'],
     ['repos[0x1].save();', '2|repos|i'],
+    ['repos[1.0].save();', '2|repos|i'],
+    ['repos[1e0].save();', '2|repos|i'],
+    ['repos[4_294_967_294].save();', '2|repos|i'],
+    ['repos[1.5].save();', '2|repos|i|~'],
+    ['repos[-1].save();', '2|repos|i|~'],
+    ['repos[4294967295].save();', '2|repos|i|~'],
+    ['repos[4294967296].save();', '2|repos|i|~'],
+    ['repos[1e309].save();', '2|repos|i|~'],
+    ['repos[0n].save();', '2|repos|i|~'],
     ["repos['extra'].save();", '2|repos|i|~'],
     ['repos[k].save();', '2|repos|i|~'],
     ['repos[k + 1].save();', '2|repos|i|~'],
   ])('%s mints %s', (statement, chain) => {
     expect(chainOf(statement)).toBe(chain);
+  });
+});
+
+describe('JSDoc array binding scope', () => {
+  it('keeps the built-in array type beside a value parameter', () => {
+    const captures = emitJsScopeCaptures(
+      'function wrap(Array) { /** @param {Array<Item>} xs */ function call(xs) {} }',
+      'scope.js',
+    );
+    const match = captures.find((entry) => entry['@type-binding.name']?.text === 'xs');
+    expect(match?.['@type-binding.type']?.text).toBe('Array<Item>');
+    expect(match?.['@jsdoc.shadowed-array']).toBeUndefined();
+  });
+
+  it.each([
+    ['class Array {}', 'Array<Item>', '', true],
+    ['class ReadonlyArray {}', 'ReadonlyArray<Item>', '', true],
+    ['const Array = class {};', 'Array<Item>', '', false],
+    ['/** @template U */ const Array = class {};', 'Array<Item>', '', true],
+    ['const Array = 42;', 'Array<Item>', '', false],
+    ['/** @template U @typedef {{0: Other, item: U}} Array */', 'Array<Item>', '', true],
+    ["/** @import { Container as Array } from './other.js' */", 'Array<Item>', '', true],
+    ["/** @import { Array as Items } from './other.js' */", 'Array<Item>', '', false],
+    ['/** @typedef {Other} Item */', 'Item[]', '', true],
+    ['function other() { /** @typedef {Other} Item */ }', 'Array<Item>', '', false],
+    ['class Array {}', 'Item[]', '', false],
+    ['function other() { class Array {} }', 'Array<Item>', '', false],
+    ['', 'Item[]', '@template {{save(): string}} Item', true],
+    ['', 'Array<Item>', '@template Other, Item', true],
+    ['', 'Item[]', '@template Other', false],
+  ])('checks %s / %s / %s in its declaration scope', (declaration, type, tag, blocked) => {
+    const source = `${declaration}\n/** ${tag} @param {${type}} xs */\nfunction call(xs) { xs[0].save(); }`;
+    const match = emitJsScopeCaptures(source, 'scope.js').find(
+      (entry) => entry['@type-binding.name']?.text === 'xs',
+    );
+    if (!match) throw new Error('Missing JSDoc parameter binding');
+    const binding = interpretJsTypeBinding(match);
+    expect(binding?.rawTypeName).toBe('Item');
+    expect(binding?.declaredSpelling ?? match['@type-binding.type']?.text).toBe(
+      blocked ? 'Item' : type,
+    );
+  });
+});
+
+it('keeps the ordinary field binding when its JSDoc container is shadowed', () => {
+  const captures = emitJsScopeCaptures(
+    `class Array {}
+class Holder {
+  constructor() {
+    /** @type {Array<Item>} */
+    this.entries = new Array();
+  }
+}`,
+    'field.js',
+  );
+  const field = captures.find(
+    (match) =>
+      match['@type-binding.class-field'] && match['@type-binding.type']?.text === 'Array<Item>',
+  );
+  if (!field) throw new Error('Missing JSDoc field binding');
+  expect(interpretJsTypeBinding(field)).toMatchObject({
+    rawTypeName: 'Item',
+    declaredSpelling: 'Item',
+    source: 'annotation',
   });
 });

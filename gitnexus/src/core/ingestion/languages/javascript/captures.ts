@@ -48,7 +48,8 @@ import { splitImportStatement } from '../typescript/import-decomposer.js';
 import { getJsParser, getJsScopeQuery, jsCachedTreeMatchesGrammar } from './query.js';
 import { computeTsArityMetadata } from '../typescript/arity-metadata.js';
 import { synthesizeTsReceiverBinding } from '../typescript/receiver-binding.js';
-import { literalMethodName } from '../typescript/identifiers.js';
+import { literalMethodName, numericLiteralValue } from '../typescript/identifiers.js';
+import { jsDocArrayTypeCaptures } from './jsdoc-arrays.js';
 import { unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
 import {
@@ -83,20 +84,22 @@ import {
 } from '../typescript/property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 
-/**
- * A JavaScript subscript selects an array element only with a numeric-literal
- * key (`repos[0]`). A string key (`repos['extra']`) reads a named property, and
- * any other key may hold either, so neither is typed as the element.
- */
-function jsSubscriptSelectsElement(subscript: SyntaxNode): boolean {
-  return subscript.childForFieldName('index')?.type === 'number';
-}
 import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
   isBlockedPairCallbackRegistration,
   isDefaultExportHocFunctionNode,
 } from '../../ts-js-hoc-utils.js';
+
+/**
+ * Only an integral Number literal below the maximum array length proves an
+ * index. A fraction, an overflowing literal or the length limit is a named property.
+ */
+function jsSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+  const key = subscript.childForFieldName('index');
+  const value = key?.type === 'number' ? numericLiteralValue(key.text) : undefined;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 0xffffffff;
+}
 
 /** JS function-like node types that may carry a synthesized `this` binding.
  *  Kept in sync with the `@scope.function` patterns in `query.ts`. */
@@ -446,6 +449,7 @@ function emitJsDocFieldBinding(
  * has emitted.
  */
 function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
+  const typeCaptures = jsDocArrayTypeCaptures(out);
   const stack: SyntaxNode[] = [root];
   for (;;) {
     const node = stack.pop();
@@ -499,7 +503,7 @@ function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
         for (const p of params) {
           out.push({
             '@type-binding.name': syntheticCapture('@type-binding.name', anchor, p.name),
-            '@type-binding.type': syntheticCapture('@type-binding.type', anchor, p.type),
+            ...typeCaptures(anchor, p.type),
             '@type-binding.parameter': syntheticCapture('@type-binding.parameter', anchor, '1'),
           });
         }
@@ -522,7 +526,7 @@ function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
           if (fnName !== null) {
             out.push({
               '@type-binding.name': syntheticCapture('@type-binding.name', anchor, fnName),
-              '@type-binding.type': syntheticCapture('@type-binding.type', anchor, retType),
+              ...typeCaptures(anchor, retType),
               '@type-binding.return': syntheticCapture('@type-binding.return', anchor, '1'),
             });
           }
@@ -538,7 +542,7 @@ function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
             if (nameNode === null || nameNode.type !== 'identifier') continue;
             out.push({
               '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
-              '@type-binding.type': syntheticCapture('@type-binding.type', nameNode, varType),
+              ...typeCaptures(nameNode, varType),
               '@type-binding.annotation': syntheticCapture(
                 '@type-binding.annotation',
                 nameNode,
@@ -635,6 +639,7 @@ function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]):
  *   2. `new Y()` constructor inference
  */
 function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[]): void {
+  const typeCaptures = jsDocArrayTypeCaptures(out);
   const stack: SyntaxNode[] = [root];
   for (;;) {
     const node = stack.pop();
@@ -698,7 +703,7 @@ function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[
 
       out.push({
         '@type-binding.name': syntheticCapture('@type-binding.name', prop, fieldName),
-        '@type-binding.type': syntheticCapture('@type-binding.type', prop, typeName),
+        ...typeCaptures(prop, typeName),
         // Anchor: positioned inside the constructor body so tsBindingScopeFor
         // can walk up from the Function (constructor) scope to the Class scope.
         '@type-binding.class-field': syntheticCapture('@type-binding.class-field', stmt, '1'),

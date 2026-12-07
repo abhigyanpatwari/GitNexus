@@ -45,6 +45,7 @@ import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bi
 import { javascriptProvider, typescriptProvider } from '../typescript.js';
 import { javascriptParseContext } from './parse-context.js';
 import { jsMergeBindings } from './merge-bindings.js';
+import { jsDocArrayElement } from './jsdoc-arrays.js';
 import { jsArityCompatibility } from './arity.js';
 import { makeJsResolveImportTarget } from './import-target.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
@@ -69,10 +70,7 @@ import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js'
  * routes.
  */
 function jsArrayElementType(type: string, via: ElementAccessRoute): string | undefined {
-  if (via.kind !== 'index') return undefined;
-  const spelling = type.replace(/\s+/g, '');
-  if (spelling.endsWith('[]')) return spelling.slice(0, -2) || undefined;
-  return /^(?:Readonly)?Array<(.+)>$/.exec(spelling)?.[1];
+  return via.kind === 'index' ? jsDocArrayElement(type) : undefined;
 }
 
 async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
