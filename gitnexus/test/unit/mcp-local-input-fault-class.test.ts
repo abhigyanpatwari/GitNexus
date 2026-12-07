@@ -260,8 +260,8 @@ describe('read_file path errors', () => {
     }
   });
 
-  // Windows refuses to open a directory and names it in the error, so reading
-  // the checkout itself fails with EISDIR naming the root: the caller's
+  // An EISDIR that names the checkout itself, as from an open that refuses a
+  // directory (a read after a successful open names no path): the caller's
   // directory while the checkout is still one, the server's once it is gone.
   it.each([
     ['live', 'client'],
