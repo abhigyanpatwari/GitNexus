@@ -486,6 +486,12 @@ func closureNamed(l GAddress) {
 		r.After()
 		return
 	}
+	reuse := func(p Afterer) {
+		p, fresh := GAddress{}, 0
+		p.After()
+		_ = fresh
+	}
+	reuse(GUser{})
 	inner(GUser{})
 }
 
@@ -973,6 +979,10 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
   it('a function literal types its own parameters and named results', () => {
     expect(methodTargets(closureCaller('closureNamed', 'inner'))).toEqual(
       [method('GUser.After'), method('GUser.Before')].sort(),
+    );
+    // `p, fresh := ...` assigns to the parameter: it keeps its declared type.
+    expect(methodTargets(closureCaller('closureNamed', 'reuse'))).toEqual(
+      [method('Afterer.After'), method('GAddress.After'), method('GUser.After')].sort(),
     );
   });
 

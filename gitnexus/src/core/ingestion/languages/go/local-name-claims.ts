@@ -22,7 +22,11 @@ const GO_LOCAL_SCOPE_TYPES = new Set([
   'communication_case',
 ]);
 
-const GO_DECLARED_FUNCTION_TYPES = new Set(['function_declaration', 'method_declaration']);
+const GO_DECLARED_FUNCTION_TYPES = new Set([
+  'function_declaration',
+  'method_declaration',
+  'func_literal',
+]);
 
 function rangeOf(node: SyntaxNode): Range {
   return {
@@ -57,9 +61,8 @@ function rangeVariablesOfBody(body: SyntaxNode): ReadonlySet<string> | undefined
 
 /**
  * Names the receiver, parameters (a variadic one included) and named results
- * of a function or method declaration declare, when `body` is its body. Their
- * type facts sit on the function's scope. A func literal's parameters and
- * named results have no type fact, so they are not listed.
+ * of a function or method declaration or a func literal declare, when `body`
+ * is its body. Their type facts sit on the function's scope.
  */
 function parameterNamesOfBody(body: SyntaxNode): ReadonlySet<string> | undefined {
   const fn = body.parent;
