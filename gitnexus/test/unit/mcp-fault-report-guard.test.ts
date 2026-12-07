@@ -10,36 +10,39 @@
  * work failed), so a handler that recovers fully, as a fallback does, must not
  * report.
  *
- * A handler is a `catch` block, a `.catch(cb)` callback or the rejection
- * callback of `.then(ok, cb)`. It needs a report when it builds an object
- * literal with an `error` key (returned, or assigned: an assigned one counts
- * even if it is never returned) or a blocked rename result. The report must
- * start a statement in the same block as that literal, or in an enclosing
- * one, before it: a report in another branch, behind a braceless `if`, or
- * after the `return` does not count.
+ * The scan parses each file with tree-sitter. A handler is the body of a
+ * `catch` clause, or of the callback of `.catch(cb)` or the rejection callback
+ * of `.then(ok, cb)` when that callback is an arrow or function expression
+ * (its own body, not a function in its parameters). A handler needs a report
+ * when it builds, anywhere in its body, an object literal with an `error` key,
+ * plain or quoted, or a blocked rename result (`blocked(…)`). The literal counts when
+ * its value is returned, yielded, assigned or declared (an assigned one counts
+ * even if it is never returned), is an arrow's expression body, or is passed
+ * to `resolve(…)` or `Promise.resolve(…)` that is itself one of those or a
+ * `resolve(…)` statement. Parentheses, type assertions, `await`, `||`/`&&`/`??`
+ * operands, `?:` branches, array elements, spreads and enclosing object
+ * literals pass that test through to the outer expression. Any other call
+ * argument is not a result, nested or not: log records and HTTP error bodies
+ * are not counted.
  *
- * What this scan cannot see, or misjudges, by construction:
+ * The report must be a `reportCaughtFault(…)` or `reportFault(…)` expression
+ * statement in a statement list (a block or one `case` of a `switch`) that
+ * encloses the result, before it. A report in another branch or another
+ * `case`, behind a braceless `if`, after the result, or in a nested function
+ * the result is not in does not count.
+ *
+ * What a syntactic check cannot see, by construction:
  * - `{ error }` results built outside a handler (a validation branch, a
  *   `null` turned into an error later); those sites report explicitly and
  *   have their own tests;
  * - an error object built by a helper called from the handler (other than
- *   the rename result builder), under a computed key, or under a quoted key
- *   (`{ "error": … }`: string contents are masked);
- * - a literal that is an operand of `||`/`&&`, an array element, a `yield`
- *   operand or a call argument (a call argument is excluded on purpose, so
- *   log records and HTTP error bodies are not counted), except the argument of
- *   a returned `Promise.resolve(…)` or `resolve(…)` (not of
- *   `return await Promise.resolve(…)`); a literal passed through any other
- *   helper, `Promise.reject(…)` or a stored promise is not seen;
- * - a literal spread into the result (`{ ...{ error } }`, `{ ...({ error }) }`)
- *   or assigned in parentheses (`r = ({ error })`);
- * - a named callback (`p.catch(toError)`) or a call with type arguments
- *   (`p.then<A, B>(ok, onError)`);
- * - regex literals, found from the token before the `/`: a division right
- *   after a postfix `++` or `--` (`i++ / 2`) is read as a regex and hides the
- *   rest of the line;
- * - whether a report is reached at run time (loops, early `throw`, a report in
- *   another `case` of the same `switch`).
+ *   the rename result builder), passed through any call other than
+ *   `resolve`, or keyed by a computed key (`{ [key]: … }`);
+ * - a named callback (`p.catch(toError)`): its body is elsewhere;
+ * - run-time paths: a report in every branch of an `if`, or in a `case` that
+ *   falls through into the result's `case`, is rejected although it always
+ *   runs; a result in dead code still needs a report; and whether the class a
+ *   report states is the right one is for the handler's own tests.
  * The per-file site counts below are pinned, but they count only the sites
  * this scan recognises: they notice a recognised handler added or removed,
  * not a handler written in one of the forms above.
@@ -50,245 +53,155 @@
 import { readFileSync, readdirSync, statSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import Parser from 'tree-sitter';
+import TypeScript from 'tree-sitter-typescript';
 import { describe, expect, it } from 'vitest';
+import { getTreeSitterBufferSize } from '../../src/core/ingestion/constants.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.resolve(__dirname, '../../src');
 // Group mode (`repo: "@group"`, group_* tools) is on the tools/call path too.
 const SCANNED_ROOTS = ['mcp', path.join('core', 'group')];
 
-const REGEX_PREFIX_CHARS = '(,=:[!&|?{};+-*%<>~^';
-const REGEX_PREFIX_WORDS = new Set([
-  'return',
-  'typeof',
-  'case',
-  'in',
-  'of',
-  'void',
-  'throw',
-  'await',
-  'yield',
-]);
+type Node = Parser.SyntaxNode;
 
-/** Blank out comments, string, template and regex literal text, keeping offsets. */
-function maskSource(src: string): string {
-  let out = '';
-  let i = 0;
-  const keep = (count = 1) => {
-    out += src.slice(i, i + count);
-    i += count;
-  };
-  const blank = (count = 1) => {
-    out += src.slice(i, i + count).replace(/[^\n]/g, ' ');
-    i += count;
-  };
-  /** Blank a literal body up to `isEnd`; escapes are blanked as a pair. */
-  const blankUntil = (isEnd: () => boolean) => {
-    while (i < src.length && !isEnd()) blank(src[i] === '\\' ? 2 : 1);
-  };
-  /** Mask code to the end, or inside `${…}` to the brace that closes it. */
-  const code = (interpolation: boolean) => {
-    let braces = 0;
-    while (i < src.length) {
-      const c = src[i];
-      if (interpolation && c === '}' && braces === 0) return;
-      if (src.startsWith('//', i)) {
-        blankUntil(() => src[i] === '\n');
-      } else if (src.startsWith('/*', i)) {
-        blankUntil(() => src.startsWith('*/', i));
-        blank(2);
-      } else if (c === "'" || c === '"') {
-        keep();
-        blankUntil(() => src[i] === c);
-        keep();
-      } else if (c === '`') {
-        template();
-      } else if (c === '/' && startsRegex(out)) {
-        keep();
-        let inClass = false;
-        blankUntil(() => {
-          if (src[i] === '\n' || (!inClass && src[i] === '/')) return true;
-          if (src[i] === '[') inClass = true;
-          else if (src[i] === ']') inClass = false;
-          return false;
-        });
-        keep();
-      } else {
-        if (c === '{') braces++;
-        else if (c === '}') braces--;
-        keep();
-      }
-    }
-  };
-  /** Blank a template's text; each `${…}` is code, masked like any other. */
-  const template = () => {
-    keep();
-    while (i < src.length && src[i] !== '`') {
-      if (src[i] === '\\') blank(2);
-      else if (src.startsWith('${', i)) {
-        keep(2);
-        code(true);
-        keep();
-      } else blank();
-    }
-    keep();
-  };
-  code(false);
-  return out;
+const CALLBACK_TYPES = new Set(['arrow_function', 'function_expression']);
+/** Position of the rejection callback: `.catch(cb)`, `.then(ok, cb)`. */
+const REJECTION_ARGUMENT = new Map([
+  ['catch', 0],
+  ['then', 1],
+]);
+const STATEMENT_LISTS = new Set(['statement_block', 'switch_case', 'switch_default']);
+const REPORTS = new Set(['reportCaughtFault', 'reportFault']);
+/** Expressions whose value is the value of each child: the literal's fate is the parent's. */
+const TRANSPARENT = new Set([
+  'parenthesized_expression',
+  'as_expression',
+  'satisfies_expression',
+  'non_null_expression',
+  'type_assertion',
+  'await_expression',
+  'array',
+  'spread_element',
+  'object',
+]);
+const LOGICAL_OPERATORS = new Set(['||', '&&', '??']);
+
+const parser = new Parser();
+parser.setLanguage(TypeScript.typescript);
+
+const isNode = (a: Node | null | undefined, b: Node): boolean =>
+  a !== null && a !== undefined && a.startIndex === b.startIndex && a.endIndex === b.endIndex;
+
+/** The handler body of a `.catch(cb)` / `.then(ok, cb)` call, if `cb` is written inline. */
+function promiseCallbackBody(call: Node): Node | undefined {
+  const callee = call.childForFieldName('function');
+  if (callee?.type !== 'member_expression') return undefined;
+  const position = REJECTION_ARGUMENT.get(callee.childForFieldName('property')?.text ?? '');
+  if (position === undefined) return undefined;
+  const args = call.childForFieldName('arguments')?.namedChildren ?? [];
+  const callback = args.filter((arg) => arg.type !== 'comment')[position];
+  if (!callback || !CALLBACK_TYPES.has(callback.type)) return undefined;
+  return callback.childForFieldName('body') ?? undefined;
 }
 
-function startsRegex(before: string): boolean {
-  const trimmed = before.trimEnd();
-  if (trimmed === '') return true;
-  if (trimmed.endsWith(')')) return closesStatementHead(trimmed);
-  // A property named like a keyword (`row.of`) is a value, not the keyword.
-  const word = /(\.\s*)?([A-Za-z_$]+)$/.exec(trimmed);
-  return (
-    REGEX_PREFIX_CHARS.includes(trimmed[trimmed.length - 1]) ||
-    (word !== null && word[1] === undefined && REGEX_PREFIX_WORDS.has(word[2]))
-  );
+/** Calls whose argument is the value they produce: `resolve(…)`, `Promise.resolve(…)`. */
+function isResolveCall(call: Node): boolean {
+  const callee = call.childForFieldName('function');
+  if (callee?.type === 'identifier') return callee.text === 'resolve';
+  return callee?.type === 'member_expression' && callee.text === 'Promise.resolve';
 }
 
 /**
- * Whether the `)` that ends `before` closes the head of an `if`, `while`, `for`
- * or `with` statement, after which a `/` starts a regex; after any other `)`,
- * including a call of a method with one of those names, it is a division.
+ * One step out from `cur`: the enclosing node whose value `cur`'s value becomes,
+ * or the verdict on whether it leaves the handler as a result (see the header).
  */
-function closesStatementHead(before: string): boolean {
-  let depth = 0;
-  for (let i = before.length - 1; i >= 0; i--) {
-    if (before[i] === ')') depth++;
-    else if (before[i] === '(' && --depth === 0) {
-      let end = i;
-      while (end > 0 && /\s/.test(before[end - 1])) end--;
-      const head = before.slice(Math.max(0, end - 32), end);
-      return /(?<![\w$]|\.\s*)(?:if|while|for(?:\s+await)?|with)$/.test(head);
-    }
+function outward(cur: Node): Node | boolean {
+  const parent = cur.parent;
+  if (!parent) return false;
+  if (TRANSPARENT.has(parent.type)) return parent;
+  const isField = (field: string) => isNode(parent.childForFieldName(field), cur);
+  switch (parent.type) {
+    case 'pair':
+      return isField('value') && parent;
+    case 'ternary_expression':
+      return !isField('condition') && parent;
+    case 'binary_expression':
+      return LOGICAL_OPERATORS.has(parent.childForFieldName('operator')?.text ?? '') && parent;
+    case 'arguments':
+      return parent.parent !== null && isResolveCall(parent.parent) && parent.parent;
+    case 'return_statement':
+    case 'yield_expression':
+      return true;
+    case 'arrow_function':
+      return isField('body');
+    case 'variable_declarator':
+      return isField('value');
+    case 'assignment_expression':
+    case 'augmented_assignment_expression':
+      return isField('right');
+    case 'expression_statement':
+      return (
+        cur.type === 'call_expression' && cur.childForFieldName('function')?.text === 'resolve'
+      );
+    default:
+      return false;
   }
-  return false;
 }
 
-/** Index just past the bracket that closes the one at `open`. */
-function closeOf(masked: string, open: number): number {
-  const pairs: Record<string, string> = { '{': '}', '(': ')', '[': ']' };
-  const stack: string[] = [];
-  for (let i = open; i < masked.length; i++) {
-    const ch = masked[i];
-    if (pairs[ch]) stack.push(pairs[ch]);
-    else if (ch === stack[stack.length - 1] && stack.pop() !== undefined && stack.length === 0) {
-      return i + 1;
-    }
-  }
-  return masked.length;
+function isResult(node: Node): boolean {
+  let step: Node | boolean = node;
+  while (typeof step !== 'boolean') step = outward(step);
+  return step;
 }
 
-interface Handler {
-  at: number;
-  start: number;
-  end: number;
+function hasErrorKey(object: Node): boolean {
+  return object.namedChildren.some((member) => {
+    if (member.type === 'shorthand_property_identifier') return member.text === 'error';
+    if (member.type !== 'pair') return false;
+    const key = member.childForFieldName('key');
+    if (key?.type === 'property_identifier') return key.text === 'error';
+    return key?.type === 'string' && key.text.slice(1, -1) === 'error';
+  });
 }
 
-/** Offset of the `=>` outside any bracket in `[from, to)`, or -1: the callback's own arrow. */
-function topLevelArrow(masked: string, from: number, to: number): number {
-  for (let i = from; i < to - 1; i++) {
-    if ('({['.includes(masked[i])) i = closeOf(masked, i) - 1;
-    else if (masked.startsWith('=>', i)) return i;
-  }
-  return -1;
-}
-
-/** Body of a callback argument spanning `[from, to)`: a block, or an expression body. */
-function callbackBody(masked: string, from: number, to: number): Handler | undefined {
-  const arrow = topLevelArrow(masked, from, to);
-  const fn = /\bfunction\b/.exec(masked.slice(from, to));
-  let bodyFrom: number;
-  if (arrow !== -1) bodyFrom = arrow + 2;
-  else if (fn) bodyFrom = closeOf(masked, masked.indexOf('(', from + fn.index));
-  else return undefined;
-  while (/\s/.test(masked[bodyFrom] ?? '')) bodyFrom++;
-  if (masked[bodyFrom] === '{') {
-    return { at: from, start: bodyFrom + 1, end: closeOf(masked, bodyFrom) - 1 };
-  }
-  return { at: from, start: bodyFrom, end: to };
-}
-
-/** Top-level comma positions of the argument list opened at `open`. */
-function argumentRanges(masked: string, open: number): Array<[number, number]> {
-  const close = closeOf(masked, open) - 1;
-  const ranges: Array<[number, number]> = [];
-  let from = open + 1;
-  for (let i = open + 1; i < close; i++) {
-    if ('({['.includes(masked[i])) i = closeOf(masked, i) - 1;
-    else if (masked[i] === ',') {
-      ranges.push([from, i]);
-      from = i + 1;
-    }
-  }
-  ranges.push([from, close]);
-  return ranges;
-}
-
-/** Every place that runs when an error is caught. */
-function handlers(masked: string): Handler[] {
-  const found: Handler[] = [];
-  for (const m of masked.matchAll(/\bcatch\s*(?:\([^)]*\))?\s*\{/g)) {
-    const open = m.index + m[0].length - 1;
-    found.push({ at: m.index, start: open + 1, end: closeOf(masked, open) - 1 });
-  }
-  for (const m of masked.matchAll(/\.(catch|then)\s*\(/g)) {
-    const args = argumentRanges(masked, m.index + m[0].length - 1);
-    const range = m[1] === 'catch' ? args[0] : args[1];
-    const body = range && callbackBody(masked, range[0], range[1]);
-    if (body) found.push({ ...body, at: m.index });
-  }
-  return found.sort((a, b) => a.at - b.at);
-}
-
-/** Whether an object literal preceded by `before` is a value: returned, assigned, nested, or an arrow body. */
-function isResultLiteral(before: string): boolean {
-  if (/\breturn$|=>$|[^=!<>]=$|[:?]$/.test(before)) return true;
-  // A parenthesised literal, `return ({ error })` or an arrow body `=> ({ error })`,
-  // and a literal resolved as the result: `return Promise.resolve({ error })`.
+function isReport(node: Node): boolean {
+  const call = node.type === 'expression_statement' ? node.namedChildren[0] : undefined;
   return (
-    before.endsWith('(') &&
-    /(\breturn|=>)\s*(?:(?:Promise\.)?resolve)?$/.test(before.slice(0, -1).trimEnd())
+    call?.type === 'call_expression' &&
+    REPORTS.has(call.childForFieldName('function')?.text ?? '') &&
+    STATEMENT_LISTS.has(node.parent?.type ?? '')
   );
 }
 
-/** Offsets in `[start, end)` where an `{ error }` result is built. */
-function errorResults(masked: string, start: number, end: number): number[] {
-  const body = masked.slice(start, end);
-  const offsets: number[] = [];
-  for (const m of body.matchAll(/(?:^|[{,\s])(error)\s*[:,}]/g)) {
-    const at = m.index + m[0].indexOf('error');
-    let depth = 0;
-    let open = -1;
-    for (let i = at - 1; i >= 0; i--) {
-      if (body[i] === '}') depth++;
-      else if (body[i] === '{' && depth-- === 0) {
-        open = i;
-        break;
-      }
-    }
-    // `error` must key an object literal that is returned or stored (or nested in
-    // one), not an argument such as a log record or an HTTP error body.
-    if (open !== -1 && isResultLiteral(masked.slice(0, start + open).trimEnd())) {
-      offsets.push(start + at);
-    }
-  }
-  for (const m of body.matchAll(/\bblocked\(/g)) offsets.push(start + m.index);
-  return offsets;
+/** Results and reports in a handler body. */
+function scanHandler(body: Node): { results: Node[]; reports: Node[] } {
+  const results: Node[] = [];
+  const reports: Node[] = [];
+  const visit = (node: Node) => {
+    if (node.type === 'object' && hasErrorKey(node) && isResult(node)) results.push(node);
+    else if (
+      node.type === 'call_expression' &&
+      node.childForFieldName('function')?.text === 'blocked'
+    ) {
+      results.push(node);
+    } else if (isReport(node)) reports.push(node);
+    for (const child of node.namedChildren) visit(child);
+  };
+  visit(body);
+  return { results, reports };
 }
 
-/** Unclosed `{` offsets in `[start, at)`: the blocks enclosing `at`. */
-function blockPath(masked: string, start: number, at: number): number[] {
-  const path: number[] = [];
-  for (let i = start; i < at; i++) {
-    if (masked[i] === '{') path.push(i);
-    else if (masked[i] === '}') path.pop();
-  }
-  return path;
-}
+/** A report dominates a result when its statement list encloses the result and it comes first. */
+const dominates = (report: Node, result: Node): boolean => {
+  const list = report.parent;
+  return (
+    list !== null &&
+    report.endIndex <= result.startIndex &&
+    list.startIndex <= result.startIndex &&
+    result.endIndex <= list.endIndex
+  );
+};
 
 interface CatchSite {
   location: string;
@@ -297,24 +210,25 @@ interface CatchSite {
 
 /** Handlers that build an `{ error }` result, and whether every such result is reported first. */
 function catchToResultSites(file: string, src: string): CatchSite[] {
-  const masked = maskSource(src);
+  const tree = parser.parse(src, undefined, { bufferSize: getTreeSitterBufferSize(src) });
+  const handlers: Array<{ anchor: Node; body: Node }> = [];
+  for (const node of tree.rootNode.descendantsOfType(['catch_clause', 'call_expression'])) {
+    if (node.type === 'catch_clause') {
+      const block = node.childForFieldName('body');
+      if (block) handlers.push({ anchor: node, body: block });
+      continue;
+    }
+    const body = promiseCallbackBody(node);
+    const anchor = node.childForFieldName('function')?.childForFieldName('property');
+    if (body && anchor) handlers.push({ anchor, body });
+  }
+  handlers.sort((a, b) => a.anchor.startIndex - b.anchor.startIndex);
   const sites: CatchSite[] = [];
-  for (const h of handlers(masked)) {
-    const results = errorResults(masked, h.start, h.end);
+  for (const { anchor, body } of handlers) {
+    const { results, reports } = scanHandler(body);
     if (results.length === 0) continue;
-    const reports = [...masked.slice(h.start, h.end).matchAll(/\breport(?:Caught)?Fault\(/g)]
-      .map((m) => h.start + m.index)
-      .filter((at) => /(^|[;{}])$/.test(masked.slice(h.start, at).trimEnd()));
-    const covered = results.every((result) => {
-      const resultPath = blockPath(masked, h.start, result);
-      return reports.some((report) => {
-        if (report > result) return false;
-        const reportPath = blockPath(masked, h.start, report);
-        return reportPath.every((open, i) => resultPath[i] === open);
-      });
-    });
-    const line = masked.slice(0, h.at).split('\n').length;
-    sites.push({ location: `${file}:${line}`, reports: covered });
+    const covered = results.every((result) => reports.some((report) => dominates(report, result)));
+    sites.push({ location: `${file}:${anchor.startPosition.row + 1}`, reports: covered });
   }
   return sites;
 }
@@ -356,26 +270,43 @@ describe('MCP fault report guard', () => {
       'async function t() { try { await x(); } catch (e) { return Promise.resolve({ error: 1 }); } }',
       'async function u() { try { await x(); } catch (e) { reportCaughtFault(e); return Promise.resolve({ error: 1 }); } }',
       'const v = new Promise((resolve) => { try { x(); } catch (e) { return resolve({ error: 1 }); } });',
-      // Interpolations are code: a block or a quoted brace inside one does not end it.
       'const w = `${invoke({ x: 1 }, () => { try { f(); } catch (e) { return { error: e }; } })}`;',
       "const y = `${g('}') + p.catch((e) => ({ error: e }))}`;",
-      // A regex after `await` is masked, so a report spelled inside it does not count.
+      // A report spelled inside a regex is not a report.
       'async function z() { try { await x(); } catch (e) { await /;reportFault(.*)/.test(s); return { error: e }; } }',
-      // The callback's own arrow or function body, not an arrow nested in it.
+      // The callback's own body: a result or a report in a nested function is not the handler's.
       'const aa = p.catch((e = (() => {})) => { return { error: e }; });',
       "const ab = p.then((v) => v, function (e) { const h = () => { reportFault('server'); return { error: e }; }; return { error: e }; });",
-      // A `/` after the head of an `if` starts a regex; after any other `)` it divides.
       'async function ac() { try { await x(); } catch (e) { if (a) /}reportFault(1)/.test(s); return { error: e }; } }',
       'async function ad() { try { await x(); } catch (e) { const h = (a) / 2 / b; return { error: e }; } }',
       "async function ae() { try { await x(); } catch (e) { if                    (a) /;reportFault('server');/.test(s); return { error: e }; } }",
-      // A method named like a statement keyword ends a call; the `/` after it divides.
       "async function af() { try { await x(); } catch (e) { const h = list.with(0, v) / 2; reportFault('server'); return { error: e }; } }",
       "async function ag() { try { await x(); } catch (e) { const h = a?. for(x) / 2; reportFault('server'); return { error: e }; } }",
-      // The body starts after the whole parameter list, not at its first `)`.
+      // Parameters are not the body: a default value is not a result.
       'const ah = p.then((v) => v, function (e = f(), r = { error: e }) { return null; });',
       'const ai = p.then((v) => v, function (e = f()) { return { error: e }; });',
-      // A property named like a keyword that may precede a regex is a value; the `/` after it divides.
       "async function aj() { try { await x(); } catch (e) { const h = row.of / 2; reportFault('server'); return { error: e }; } }",
+      // Each `case` is its own statement list: a report in another case does not cover the result.
+      "async function ak() { try { await x(); } catch (e) { switch (k) { case 1: log(e); reportFault('server'); break; case 2: return { error: e }; } } }",
+      "async function al() { try { await x(); } catch (e) { switch (k) { case 1: reportFault('server'); return { error: e }; default: reportCaughtFault(e); return { error: 1 }; } } }",
+      // A call argument is not a result, however deeply the `error` key is nested in it.
+      'async function am() { try { await x(); } catch (e) { logger.warn({ details: { error: e } }); return null; } }',
+      "async function an() { try { await x(); } catch (e) { res.status(500).json({ body: [{ error: 'x' }] }); return; } }",
+      // Forms a lexical scan could not read: quoted keys, operands, spreads, type arguments, `await`.
+      "async function ao() { try { await x(); } catch (e) { return { 'error': e }; } }",
+      'async function ap() { try { await x(); } catch (e) { return cached ?? { error: e }; } }',
+      'async function aq() { try { await x(); } catch (e) { let r; r = ({ error: e }); return r; } }',
+      'async function ar() { try { await x(); } catch (e) { return { ...{ error: e } }; } }',
+      'const as2 = p.then<A, B>((v) => v, (e) => ({ error: e }));',
+      'async function at() { try { await x(); } catch (e) { return await Promise.resolve({ error: e }); } }',
+      "async function au() { try { await x(); } catch (e) { const h = i++ / 2; reportFault('server'); return { error: e }; } }",
+      'const av = new Promise((resolve) => { try { x(); } catch (e) { resolve({ error: e }); } });',
+      // A result built in a nested function is the handler's too; a report covers it from an enclosing list.
+      'async function aw() { try { await x(); } catch (e) { return xs.map((v) => ({ error: v })); } }',
+      "async function ax() { try { await x(); } catch (e) { reportFault('server'); return xs.map((v) => ({ error: v })); } }",
+      "async function ay() { try { await x(); } catch (e) { return xs.map((v) => { reportFault('server'); return { error: v }; }); } }",
+      // A comment is not an argument: the callback after it is still the handler.
+      'const az = p.then((v) => v, /* rejected */ (e) => ({ error: e }));',
     ].join('\n');
     expect(catchToResultSites('fixture.ts', src)).toEqual([
       { location: 'fixture.ts:1', reports: false },
@@ -409,6 +340,20 @@ describe('MCP fault report guard', () => {
       { location: 'fixture.ts:33', reports: true },
       { location: 'fixture.ts:35', reports: false },
       { location: 'fixture.ts:36', reports: true },
+      { location: 'fixture.ts:37', reports: false },
+      { location: 'fixture.ts:38', reports: true },
+      { location: 'fixture.ts:41', reports: false },
+      { location: 'fixture.ts:42', reports: false },
+      { location: 'fixture.ts:43', reports: false },
+      { location: 'fixture.ts:44', reports: false },
+      { location: 'fixture.ts:45', reports: false },
+      { location: 'fixture.ts:46', reports: false },
+      { location: 'fixture.ts:47', reports: true },
+      { location: 'fixture.ts:48', reports: false },
+      { location: 'fixture.ts:49', reports: false },
+      { location: 'fixture.ts:50', reports: true },
+      { location: 'fixture.ts:51', reports: true },
+      { location: 'fixture.ts:52', reports: false },
     ]);
   });
 
