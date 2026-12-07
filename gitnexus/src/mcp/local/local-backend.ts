@@ -2054,6 +2054,8 @@ export class LocalBackend {
   private readonly discoveryMetadata = new DiscoveryMetadataCache();
   private registryRefreshSequence = 0;
   private publishedRegistryRefresh = 0;
+  /** Registry rows the published refresh dropped as unusable (index missing or unusable). */
+  private unusableRegistrations: readonly RegistryEntry[] = [];
   private contextCache: Map<string, CodebaseContext> = new Map();
   private initializedRepos: Set<string> = new Set();
   private reinitPromises: Map<string, Promise<void>> = new Map();
@@ -2334,9 +2336,10 @@ export class LocalBackend {
     reindexOrder = false,
   ): Promise<Map<string, DiscoveryHandle>> {
     const sequence = ++this.registryRefreshSequence;
+    const unusable: RegistryEntry[] = [];
     const entries: DiscoveredRegistryEntry[] = discovery
-      ? await listRegisteredRepos({ validate: true, discovery })
-      : await listRegisteredRepos({ validate: true });
+      ? await listRegisteredRepos({ validate: true, discovery, unusable })
+      : await listRegisteredRepos({ validate: true, unusable });
     // Transient inspection failures establish neither a graph replacement nor
     // source availability. A clone's name-derived id can move on refresh.
     const priorByCheckout =
@@ -2455,8 +2458,26 @@ export class LocalBackend {
 
     this.repos = nextRepos;
     this.contextCache = nextContext;
+    this.unusableRegistrations = unusable;
     this.publishedRegistryRefresh = sequence;
     return nextRepos;
+  }
+
+  /**
+   * Whether `repoParam` names a registration the published refresh dropped as
+   * unusable, by its exact name (any case) or its canonical path. An id, or a
+   * part of a dropped name, does not name it.
+   */
+  private namesUnusableRegistration(repoParam: string): boolean {
+    const nameLower = repoParam.toLowerCase();
+    const canonical = canonicalizePath(repoParam);
+    const samePath = (stored: string) =>
+      process.platform === 'win32'
+        ? stored.toLowerCase() === canonical.toLowerCase()
+        : stored === canonical;
+    return this.unusableRegistrations.some(
+      (entry) => entry.name.toLowerCase() === nameLower || samePath(canonicalizePath(entry.path)),
+    );
   }
 
   /**
@@ -2652,7 +2673,11 @@ export class LocalBackend {
     );
 
     if (repoParam) {
-      throw clientError(`Repository "${repoParam}" not found. Available: ${labels.join(', ')}`);
+      const message = `Repository "${repoParam}" not found. Available: ${labels.join(', ')}`;
+      // A registered repository whose index is missing or unusable is not the
+      // caller's to fix: the same text, unmarked, is the server's.
+      if (this.namesUnusableRegistration(repoParam)) throw new Error(message);
+      throw clientError(message);
     }
     throw clientError(
       `Multiple repositories indexed. Specify which one with the "repo" parameter. Available: ${labels.join(', ')}`,

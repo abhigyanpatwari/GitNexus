@@ -178,15 +178,19 @@ a server failure without parsing the response text:
 ```
 
 - `client`: the caller can fix the call, for example invalid Cypher, a write
-  attempt, an unknown tool, symbol, repository, group or argument, a
-  `read_file` path that is a directory or otherwise not a readable file path,
-  a read-only or repository-policy denial, or a `maxTokens` the call set too
-  small for the result (a too-small `GITNEXUS_MCP_DEFAULT_MAX_TOKENS` is
-  `server`).
+  attempt, an unknown tool, symbol, group or argument, a repository the
+  registry does not list, a `read_file` path that is a directory or otherwise
+  not a readable file path, a read-only or repository-policy denial, or a
+  `maxTokens` the call set too small for the result (a too-small
+  `GITNEXUS_MCP_DEFAULT_MAX_TOKENS` is `server`).
 - `server`: the engine, its storage, or the server failed, for example a
   LadybugDB failure, an exhausted connection pool, a query timeout in an
-  internal tool, a corrupted WAL, an index that cannot be opened, a file the
-  server may not read, or invalid server configuration.
+  internal tool, a corrupted WAL, an index that cannot be opened, a registered
+  repository whose index is missing or unusable, a file the server may not
+  read, or invalid server configuration. A registration whose whole storage
+  directory is gone is removed from the registry by the read that finds it, so
+  it is `server` only on the call that removed it; later calls name a
+  repository the registry does not list.
 
 The key is set on results with `isError: true` and on results whose
 top-level object has an `error` field (without `isError`). A result without

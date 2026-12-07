@@ -302,4 +302,39 @@ describe('listRegisteredRepos validation persistence', () => {
     expect(persisted).toHaveLength(1);
     expect(persisted[0]).toMatchObject({ name: 'new-repo', path: addedRepoPath });
   });
+
+  it('reports the rows it skips or prunes in the unusable out-list, and no others', async () => {
+    const registryPath = path.join(tmpHome.dbPath, 'registry.json');
+    const row = (name: string) => ({
+      name,
+      path: path.join(tmpRepo.dbPath, name),
+      storagePath: path.join(tmpRepo.dbPath, name, '.gitnexus'),
+    });
+    await fs.writeFile(
+      registryPath,
+      JSON.stringify(['usable', 'no-index', 'gone', 'unreadable'].map(row)),
+    );
+    const inspections: Record<string, Omit<StorageInspection, 'repoPath' | 'storagePath'>> = {
+      usable: { state: 'owned', hasCodeIndexDB: true },
+      'no-index': { state: 'owned', hasCodeIndexDB: false },
+      gone: { state: 'missing', hasCodeIndexDB: false },
+      unreadable: {
+        state: 'invalid_storage',
+        hasCodeIndexDB: false,
+        reason: 'EIO: Storage directory could not be inspected.',
+      },
+    };
+    storageResolverCtx.inspectRegisteredStorage.mockImplementation(
+      async (entry: RegistryEntry): Promise<StorageInspection> => ({
+        repoPath: entry.path,
+        storagePath: entry.storagePath,
+        ...(inspections[entry.name] ?? { state: 'missing', hasCodeIndexDB: false }),
+      }),
+    );
+
+    const unusable: RegistryEntry[] = [];
+    const listed = await listRegisteredRepos({ validate: true, unusable });
+    expect(listed.map((entry) => entry.name)).toEqual(['usable', 'unreadable']);
+    expect(unusable.map((entry) => entry.name).sort()).toEqual(['gone', 'no-index']);
+  });
 });
