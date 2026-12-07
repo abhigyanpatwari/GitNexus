@@ -14,7 +14,8 @@ import {
   type MemberType,
 } from './argument-evidence.js';
 import { csharpArityCompatibility } from './arity.js';
-import { csharpConversionRank } from './conversion-rank.js';
+import { csharpConversionRank } from './extension-methods.js';
+import type { collectExtensionFacts } from './extension-facts.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import {
   enclosingCsharpTypePath,
@@ -26,7 +27,7 @@ type Value = { type: string; location: Location; staticReceiver?: true };
 type Declaration = { def: SymbolDefinition; location: Location; info?: MemberType };
 
 function factsOf(file: ParsedFile): ArgumentFacts | undefined {
-  return file.captureSideChannel as ArgumentFacts | undefined;
+  return (file.captureSideChannel as ReturnType<typeof collectExtensionFacts>)?.members;
 }
 
 class MemberResults {
@@ -189,12 +190,10 @@ function enrichSite(
   if (!types.some((t, i) => fromMember(i) && (t === 'int' || t === 'long'))) {
     return { ...site, argumentTypes: types };
   }
-  const shapes: ParameterTypeClass[] = types.map((base, i) => ({
-    base,
-    cv: fromMember(i) ? 'none' : 'unknown',
-    indirection: 'value',
-    pointerDepth: 0,
-  }));
+  const shapes = types.map((base, i): ParameterTypeClass => {
+    if (!fromMember(i) && site.argumentTypeClasses?.[i]) return site.argumentTypeClasses[i];
+    return { base, cv: fromMember(i) ? 'none' : 'unknown', indirection: 'value', pointerDepth: 0 };
+  });
   return { ...site, argumentTypes: types, argumentTypeClasses: shapes };
 }
 

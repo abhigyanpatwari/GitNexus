@@ -7,8 +7,7 @@
  */
 
 import { SupportedLanguages } from 'gitnexus-shared';
-import { assertCloneable } from '../workers/clone-safety.js';
-import { collectArgumentFacts } from './csharp/argument-evidence.js';
+import { collectExtensionFacts } from './csharp/extension-facts.js';
 import { csharpTupleOverride } from './csharp/tuple-overrides.js';
 import { csharpRenameProvider } from './csharp/rename.js';
 import { createCollisionQualifiedClassExtractor } from '../class-extractors/collision-qualified.js';
@@ -248,7 +247,7 @@ export const csharpProvider = defineLanguage({
   // the full per-hook rationale and the canonical capture vocabulary
   // in ./csharp/query.ts (CSHARP_SCOPE_QUERY constant).
   emitScopeCaptures: emitCsharpScopeCaptures,
-  collectCaptureSideChannel: (file) => assertCloneable(collectArgumentFacts(file)),
+  collectCaptureSideChannel: collectExtensionFacts,
   cfgVisitor: createCsharpCfgVisitor(),
   interpretImport: interpretCsharpImport,
   interpretTypeBinding: interpretCsharpTypeBinding,

@@ -44,15 +44,3 @@ export function captureMemberType(facts: ArgumentFacts, name: Range, node: Synta
     isPublic: modifiers.has('public'),
   };
 }
-
-// Extraction and collection are synchronous on each worker. Keep only the
-// last file, including for direct users of the capture API that never collect.
-let last: { file: string; facts: ArgumentFacts } | undefined;
-export function beginArgumentFacts(file: string): ArgumentFacts {
-  const facts: ArgumentFacts = { calls: {}, declarations: {} };
-  last = { file, facts };
-  return facts;
-}
-export function collectArgumentFacts(file: string): ArgumentFacts | undefined {
-  return last?.file === file ? last.facts : undefined;
-}

@@ -47,15 +47,39 @@ import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
-import { csharpConversionRank } from './conversion-rank.js';
 import { populateCsharpArgumentTypes } from './member-arguments.js';
 import { markNativeIntegerParameters } from './native-integers.js';
-import { resolveCsharpExtensionMember } from './extension-methods.js';
+import { csharpConversionRank, resolveCsharpExtensionMember } from './extension-methods.js';
 
 const declarationImports = new WeakMap<
   readonly ParsedFile[],
   ReadonlyMap<string, readonly string[]>
 >();
+
+function filesByDeclaration(
+  parsedFiles: readonly ParsedFile[],
+): ReadonlyMap<string, readonly string[]> {
+  const cached = declarationImports.get(parsedFiles);
+  if (cached) return cached;
+  const filesByName = new Map<string, Set<string>>();
+  for (const parsed of parsedFiles) {
+    for (const def of parsed.localDefs) {
+      if (!CLASS_KINDS.includes(def.type) && def.type !== 'Namespace') continue;
+      const qualified =
+        def.namespacePrefix && !def.qualifiedName?.startsWith(def.namespacePrefix + '.')
+          ? def.namespacePrefix + '.' + def.qualifiedName
+          : def.qualifiedName;
+      if (!qualified) continue;
+      const key = qualified.replace(/@/g, '');
+      const paths = filesByName.get(key) ?? new Set<string>();
+      paths.add(parsed.filePath);
+      filesByName.set(key, paths);
+    }
+  }
+  const declarations = new Map([...filesByName].map(([name, paths]) => [name, [...paths].sort()]));
+  declarationImports.set(parsedFiles, declarations);
+  return declarations;
+}
 
 const csharpScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
@@ -77,27 +101,7 @@ const csharpScopeResolver: ScopeResolver = {
     // Prefer the already-extracted namespace identity; file suffixes are only
     // the fallback for imports with no source declaration in this workspace.
     const target = targetRaw.replace(/^global::/, '').replace(/@/g, '');
-    let declarations = context && declarationImports.get(context.parsedFiles);
-    if (context && !declarations) {
-      const filesByName = new Map<string, Set<string>>();
-      for (const parsed of context.parsedFiles) {
-        for (const def of parsed.localDefs) {
-          if (!CLASS_KINDS.includes(def.type) && def.type !== 'Namespace') continue;
-          const qualified =
-            def.namespacePrefix && !def.qualifiedName?.startsWith(def.namespacePrefix + '.')
-              ? def.namespacePrefix + '.' + def.qualifiedName
-              : def.qualifiedName;
-          if (!qualified) continue;
-          const key = qualified.replace(/@/g, '');
-          const paths = filesByName.get(key) ?? new Set<string>();
-          paths.add(parsed.filePath);
-          filesByName.set(key, paths);
-        }
-      }
-      declarations = new Map([...filesByName].map(([name, paths]) => [name, [...paths].sort()]));
-      declarationImports.set(context.parsedFiles, declarations);
-    }
-    const exactFiles = declarations?.get(target);
+    const exactFiles = context && filesByDeclaration(context.parsedFiles).get(target);
     if (exactFiles?.length) return exactFiles;
     const config = resolutionConfig as CsharpResolutionConfig | undefined;
     const ws: CsharpResolveContext = {
@@ -163,6 +167,9 @@ const csharpScopeResolver: ScopeResolver = {
   // `cart.Latest().IsLarge()`); the hook declines for `base.` itself.
   receiverMemberLookupCoversAllCalls: true,
 
+  // Keep uncertain arguments opaque when comparing ordinary overloads.
+  conversionRankFn: csharpConversionRank,
+
   // The inheritance pre-pass runs before those siblings exist, so a base
   // declared in another file of the SAME named namespace binds here. Exact
   // namespace only (the `namespacePrefix` sidecar from `populateOwners`):
@@ -209,10 +216,6 @@ const csharpScopeResolver: ScopeResolver = {
   // to the value / key element type. Other languages use method-call
   // syntax for the same access and leave this hook undefined.
   elementTypeOf: unwrapCsharpElementType,
-
-  // Rank implicit conversions so a typed argument picks its overload when no
-  // candidate matches every slot exactly (`Project(log, 5)` → `ulong tick`).
-  conversionRankFn: csharpConversionRank,
 
   // C# matches legacy DAG by collapsing member-call CALLS edges to
   // `(caller, target)` — multiple `g.Greet(...)` sites from Main

@@ -79,6 +79,8 @@ export type ConversionRankFn = ((
    * declare different parameter types in its slot, that argument may decide
    * which overload applies, so narrowing only drops candidates a known
    * argument rules out and does not pick one by the remaining slots.
+   * Eliminating competitors also cannot prove an unranked conversion
+   * applicable on the sole survivor.
    */
   readonly unknownArgumentsAreOpaque?: boolean;
   /**
@@ -418,6 +420,12 @@ function rankByConversion(
     const ranks = conversionRanks(def, params, argTypes, rankFn, argTypeClasses);
     if (ranks) viable.push({ def, params, ranks });
   }
+  if (
+    viable.length === 1 &&
+    rankFn.unknownArgumentsAreOpaque &&
+    viable[0].ranks.includes(undefined)
+  )
+    return candidates;
   if (viable.length <= 1) return viable.map((v) => v.def);
   if (rankFn.unorderedConversionTargets || viable.some((v) => v.ranks.includes(undefined))) {
     return viable

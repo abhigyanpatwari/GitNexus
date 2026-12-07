@@ -3,6 +3,16 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { runPipelineFromRepo } from '../../../src/core/ingestion/pipeline.js';
 import { FIXTURES, getRelationships } from './helpers.js';
 
+it('declines an overload whose only remaining conversion is unproved (CS1503)', async () => {
+  const result = await runPipelineFromRepo(
+    path.resolve(FIXTURES, '../csharp-unproven-conversion'),
+    () => {},
+  );
+  const calls = getRelationships(result, 'CALLS');
+  expect(calls.some((edge) => edge.source === 'Main' && edge.target === 'Rejected')).toBe(true);
+  expect(calls.filter((edge) => edge.source === 'Rejected' && edge.target === 'Pick')).toEqual([]);
+});
+
 // Running the fixture as a console project prints the compiler-selected overload for each caller.
 const rows = [
   ['cU1', 'U1', 'S.U1#2~string,int'],
