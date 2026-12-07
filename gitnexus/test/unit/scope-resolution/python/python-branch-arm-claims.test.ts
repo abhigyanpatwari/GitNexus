@@ -77,6 +77,77 @@ describe('Python branch-arm name claims (#4483)', () => {
     expect(claimAt(source, 8, 4)).toBe('parameter');
   });
 
+  it('shows a returning handler rebinding in the finally, and hides it past the try', () => {
+    const source = `def f(l):
+    try:
+        pass
+    except ValueError:
+        l = 1
+        return
+    except KeyError:
+        l.m()
+    finally:
+        l.m()
+    l.m()
+`;
+    expect(claimAt(source, 8, 8)).toBe('parameter');
+    expect(claimAt(source, 10, 8)).toBe('rebinding');
+    expect(claimAt(source, 11, 4)).toBe('parameter');
+  });
+
+  it('shows a returning else rebinding in the finally, and hides it past the try', () => {
+    const source = `def f(l):
+    try:
+        pass
+    except ValueError:
+        pass
+    else:
+        l = 1
+        return
+    finally:
+        l.m()
+    l.m()
+`;
+    expect(claimAt(source, 10, 8)).toBe('rebinding');
+    expect(claimAt(source, 11, 4)).toBe('parameter');
+  });
+
+  it('carries a returning handler rebinding past the loop when the finally breaks', () => {
+    const source = `def f(l, xs):
+    for x in xs:
+        try:
+            pass
+        except ValueError:
+            l = 1
+            return
+        finally:
+            break
+        l.m()
+    l.m()
+`;
+    expect(claimAt(source, 10, 8)).toBe('parameter');
+    expect(claimAt(source, 11, 4)).toBe('rebinding');
+  });
+
+  it('shows an except* handler raising rebinding in the later handler and finally only', () => {
+    const source = `def f(l, c):
+    try:
+        pass
+    except* ValueError:
+        if c:
+            l = 1
+            raise
+    except* KeyError:
+        l.m()
+    finally:
+        l.m()
+    l.m()
+`;
+    expect(claimAt(source, 9, 8)).toBe('rebinding');
+    expect(claimAt(source, 11, 8)).toBe('rebinding');
+    expect(claimAt(source, 12, 4)).toBe('parameter');
+  });
+
   it('orders nested arms: hidden in each later arm, visible after each join', () => {
     const source = `def f(l, c, d):
     if c:

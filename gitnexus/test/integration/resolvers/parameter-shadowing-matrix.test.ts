@@ -566,6 +566,43 @@ def except_arm_raises(l: Address):
     l.save()
 
 
+def except_arm_returns_finally(l: Address):
+    try:
+        l.before()
+    except ValueError:
+        l = PUser()
+        return
+    finally:
+        l.after()
+    l.save()
+
+
+def except_arm_breaks_finally(l: Address, xs: list[int]):
+    for x in xs:
+        try:
+            l.before()
+        except ValueError:
+            l = PUser()
+            break
+        finally:
+            l.save()
+        l.after()
+
+
+def except_group_arm_raises_finally(l: Address, c: bool):
+    try:
+        l.before()
+    except* ValueError:
+        if c:
+            l = PUser()
+            raise
+    except* KeyError:
+        l.after()
+    finally:
+        l.after()
+    l.save()
+
+
 def loop_target_returns(l: Address, users: list[PUser]):
     for l in users:
         return l.before()
@@ -1505,6 +1542,30 @@ const CASES: readonly LanguageCase[] = [
       {
         name: 'raising-handler-keeps-param-after-try',
         callerId: `Function:${PY_FILE}:except_arm_raises`,
+        targets: [pyM('Address.before'), pyM('Address.save'), `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // The `finally` runs after the handler's `return` and reads neither
+        // type; the `return` still leaves, so past the `try` the parameter.
+        name: 'returning-handler-finally-keeps-param-after-try',
+        callerId: `Function:${PY_FILE}:except_arm_returns_finally`,
+        targets: [pyM('Address.before'), pyM('Address.save'), `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // The handler's `break` passes the `finally` (neither type) and leaves
+        // the loop: the rest of the body and later iterations keep the parameter.
+        name: 'breaking-handler-finally-keeps-param-in-loop',
+        callerId: `Function:${PY_FILE}:except_arm_breaks_finally`,
+        targets: [pyM('Address.after'), pyM('Address.before'), `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // A `raise` in an `except*` handler runs the later handlers and the
+        // `finally` (neither type), then leaves: the parameter past the `try`.
+        name: 'raising-except-group-handler-finally-keeps-param-after-try',
+        callerId: `Function:${PY_FILE}:except_group_arm_raises_finally`,
         targets: [pyM('Address.before'), pyM('Address.save'), `Class:${PY_FILE}:PUser`],
         status: 'resolves',
       },

@@ -419,7 +419,8 @@ const NON_LOCAL_BINDING_TAGS = [
  * arm's. Only when every arm of a branch that always runs one, and reaches
  * the join, ends by assigning the name the same way does the type continue
  * past the join. An arm that jumps out continues only where the jump lands,
- * and untyped in the handlers and `finally` of each `try` body it leaves.
+ * and untyped in the handlers and `finally` of each `try` body it leaves and
+ * in the `finally` of each handler or `else` it leaves.
  * A `try` body's handlers and `finally` read the name untyped; its `else`,
  * and the code past the `try` when no handler finishes normally, keep the
  * type. A loop body that runs again with the rebinding's value reads the
@@ -520,6 +521,8 @@ function confineBranchRebindings(
       // `finally` still follow it: something before the jump can raise.
       if (split.escapes) {
         if (split.tryBody !== undefined) resume(split.arm, false, split.join);
+        // One out of a handler or the `else` still runs the `finally`.
+        else if (split.final !== undefined) resume(split.join, false, split.final);
         continue;
       }
       // The loop runs its body again with this value: the body before the

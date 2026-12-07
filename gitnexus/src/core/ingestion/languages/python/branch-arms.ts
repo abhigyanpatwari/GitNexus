@@ -16,8 +16,9 @@
  * its rebinding, so its handlers and `finally` read the name untyped; so may
  * a `with contextlib.suppress(...)` body, so the name continues untyped after
  * it. An arm that ends with `return`, `raise` or `break` never reaches its
- * join; the rebinding continues only where the jump lands, and in the
- * handlers and `finally` of each `try` body it leaves. Something before the
+ * join; the rebinding continues only where the jump lands, in the handlers
+ * and `finally` of each `try` body it leaves, and in the `finally` of each
+ * `try` whose handler or `else` it leaves. Something before the
  * jump can raise instead, so it lands in each `suppress` body it leaves too.
  * One that ends with `continue` reaches the joins inside its loop untyped,
  * through the loop's later iterations.
@@ -51,9 +52,14 @@ export interface BranchArm {
    *  the body with the rebinding's value, so it reaches them untyped. A
    *  `try` body's handlers and `finally` still follow the jump. */
   readonly escapes?: true;
+  /** With `escapes`, out of an `except` handler or the `else`: the `finally`
+   *  the jump runs on its way past it. From the end of `join` to the end of
+   *  this node the name may hold the rebinding's value. */
+  readonly final?: SyntaxNode;
   /** Such a jump lands here (a loop for `break`/`continue`, a `try` with a
    *  handler that finishes normally or ends with `break`/`continue`, a
-   *  `suppress`, a `finally`): the name continues untyped after the arm. */
+   *  `suppress`, a `finally` that goes on into the loop around it): the
+   *  name continues untyped after the arm. */
   readonly landed?: true;
   /** The arm is a `try` body, which a handler or `finally` can follow after
    *  only part of it ran; `join` is the `try` statement. */
@@ -304,7 +310,9 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
         ? { landed: true }
         : jump === undefined || jump === 'continue'
           ? {}
-          : { escapes: true }),
+          : branch.kind === 'arms' && branch.final !== undefined
+            ? { escapes: true, final: branch.final }
+            : { escapes: true }),
       ...(branch.kind === 'try' ? { tryBody: tryBodyOf(owner, branch, name, declaration) } : {}),
       ...(loopsAgain ? { loopsFrom: branch.top } : {}),
     };
@@ -321,29 +329,27 @@ function bindsTarget(fn: Region, branch: Branch, name: string): boolean {
 
 /**
  * Does a jump out of an arm of `branch` land inside the branch's statement?
- * A loop catches `break` and `continue`; a `finally` runs after any jump out
- * of the handlers. Something before any jump can raise: `suppress` may
- * swallow that, and a `try` body's handlers and `finally` follow it. The
- * jump itself goes on past them, so it lands in the `try` only through a
- * handler that finishes normally or a handler or `finally` with a
- * `continue` anywhere in it, which carries the rebinding on into the loop
- * around the `try`. When only a `break` in one reaches that loop, the
- * rebinding leaves the loop as a `break` does (`'break'`).
+ * A loop catches `break` and `continue`. Something before any jump can
+ * raise: `suppress` may swallow that, and a `try` body's handlers and
+ * `finally` follow it. A `finally` also runs after a jump out of the
+ * handlers or the `else`. The jump itself goes on past them, so it lands in
+ * the `try` only through a handler of its body that finishes normally or a
+ * handler or `finally` with a `continue` anywhere in it, which carries the
+ * rebinding on into the loop around the `try`. When only a `break` in one
+ * reaches that loop, the rebinding leaves the loop as a `break` does
+ * (`'break'`).
  */
 function landsIn(branch: Branch, jump: Jump): boolean | 'break' {
   if (branch.kind === 'loop') return jump === 'break' || jump === 'continue';
   if (branch.kind === 'suppress') return true;
-  if (branch.kind === 'try') {
-    const handlers = (branch.handlers ?? []).map(armBlock);
-    if (handlers.some((block) => jumpEnding(block) === undefined)) return true;
-    const blocks = [...handlers, branch.final ?? null].filter(
-      (block): block is SyntaxNode => block !== null,
-    );
-    if (jump === 'continue' || blocks.some((block) => reachesLoop(block, CONTINUE)))
-      return blocks.some((block) => reachesLoop(block, LOOP_JUMPS));
-    return blocks.some((block) => reachesLoop(block, BREAK)) ? 'break' : false;
-  }
-  return branch.final !== undefined;
+  const handlers = branch.kind === 'try' ? (branch.handlers ?? []).map(armBlock) : [];
+  if (handlers.some((block) => jumpEnding(block) === undefined)) return true;
+  const blocks = [...handlers, branch.final ?? null].filter(
+    (block): block is SyntaxNode => block !== null,
+  );
+  if (jump === 'continue' || blocks.some((block) => reachesLoop(block, CONTINUE)))
+    return blocks.some((block) => reachesLoop(block, LOOP_JUMPS));
+  return blocks.some((block) => reachesLoop(block, BREAK)) ? 'break' : false;
 }
 
 /** How each arm of `branch` ends, if by a jump. */

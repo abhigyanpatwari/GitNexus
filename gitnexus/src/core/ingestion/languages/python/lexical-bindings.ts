@@ -392,6 +392,13 @@ export function applyPythonLexicalBindings(
         visible = false;
         continue;
       }
+      // One out of a handler or the `else` passes only the `finally`.
+      if (split.escapes && split.final !== undefined) {
+        if (visible) availableSpans.push(end(split.arm));
+        availableSpans.push(end(split.join), end(split.final));
+        visible = false;
+        continue;
+      }
       if (visible && (split.escapes || split.followed)) {
         availableSpans.push(end(split.arm));
         visible = false;
