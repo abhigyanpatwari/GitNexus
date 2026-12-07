@@ -52,6 +52,7 @@ interface FileFacts {
   nonInvocable: Record<string, ScalarMember>;
   valueTypes: Record<string, 'boxable' | 'ref'>;
   restrictedParameters: Record<string, true>;
+  privateMethods: Record<string, true>;
 }
 
 function position(range: Pick<Range, 'startLine' | 'startCol'>): string {
@@ -74,6 +75,7 @@ export function beginExtensionFacts(path: string): FileFacts {
     nonInvocable: {},
     valueTypes: {},
     restrictedParameters: {},
+    privateMethods: {},
   };
   pending = { path, facts };
   return facts;
@@ -136,6 +138,18 @@ function scalarMember(property: SyntaxNode): ScalarMember | undefined {
   return { type: type.text, writable };
 }
 
+function recordMethod(facts: FileFacts, method: SyntaxNode, name: SyntaxNode): void {
+  const key = nodePosition(name);
+  // An unmodified interface member is public. Class and struct members default to private.
+  const canBePrivate =
+    method.parent?.parent?.type !== 'interface_declaration' || hasModifier(method, 'private');
+  if (canBePrivate && csharpMethodConfig.extractVisibility(method) === 'private') {
+    facts.privateMethods[key] = true;
+  }
+  const signature = extensionSignature(method);
+  if (signature) facts.signatures[key] = signature;
+}
+
 export function recordExtensionDeclaration(
   facts: FileFacts,
   nodes: Record<string, SyntaxNode>,
@@ -147,10 +161,7 @@ export function recordExtensionDeclaration(
   const name = nodes['@declaration.name'];
   if (!name) return;
   const method = nodes['@declaration.method'];
-  if (method) {
-    const signature = extensionSignature(method);
-    if (signature) facts.signatures[nodePosition(name)] = signature;
-  }
+  if (method) recordMethod(facts, method, name);
   const value =
     nodes['@declaration.struct'] ?? nodes['@declaration.enum'] ?? nodes['@declaration.record'];
   if (
@@ -235,6 +246,14 @@ export function signatureOf(
 ): ExtensionSignature | undefined {
   const facts = workspaces.get(scopes.scopeTree)?.files.get(def.filePath);
   return def.nameRange && facts?.signatures[position(def.nameRange)];
+}
+
+export function isPrivateInstanceCandidate(
+  def: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const facts = workspaces.get(scopes.scopeTree)?.files.get(def.filePath);
+  return !!def.nameRange && facts?.privateMethods?.[position(def.nameRange)] === true;
 }
 
 export function valueTypeOf(

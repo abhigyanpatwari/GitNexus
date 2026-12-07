@@ -13,6 +13,32 @@ it('declines an overload whose only remaining conversion is unproved (CS1503)', 
   expect(calls.filter((edge) => edge.source === 'Rejected' && edge.target === 'Pick')).toEqual([]);
 });
 
+describe('C# member arguments in instance and extension lookup', () => {
+  let edges: ReturnType<typeof getRelationships>;
+  beforeAll(async () => {
+    const result = await runPipelineFromRepo(
+      path.resolve(FIXTURES, '../csharp-member-extension-arguments'),
+      () => {},
+    );
+    edges = getRelationships(result, 'CALLS');
+  });
+
+  it.each([
+    ['cInside', 'Hidden', 'Receiver.Hidden#1'],
+    ['cInsideDefault', 'HiddenDefault', 'Receiver.HiddenDefault#1'],
+    ['cHidden', 'Hidden', 'Extensions.Hidden#2'],
+    ['cDefaultPrivate', 'HiddenDefault', 'Extensions.HiddenDefault#2'],
+    ['cInterface', 'Open', 'IReadable.Open#1'],
+    ['cMethod', 'Relay', 'Extensions.Relay#2'],
+    ['cProperty', 'Relay', 'Extensions.Relay#2'],
+    ['cField', 'Relay', 'Extensions.Relay#2'],
+    ['cInt', 'Relay', 'Receiver.Relay#1'],
+  ])('%s reaches %s', (caller, method, target) => {
+    const matches = edges.filter((edge) => edge.source === caller && edge.target === method);
+    expect(matches.map((edge) => edge.rel.targetId)).toEqual(['Method:Program.cs:' + target]);
+  });
+});
+
 // Running the fixture as a console project prints the compiler-selected overload for each caller.
 const rows = [
   ['cU1', 'U1', 'S.U1#2~string,int'],
@@ -72,6 +98,8 @@ describe.each([
       ['cNative', 'Ext.Native#2'],
       ['cNativeU', 'Ext.NativeU#2'],
       ['cNativeChar', 'Service.Prefer#1~nint'],
+      ['cAlias', 'AliasReceiver.Alias#1', 'Unrelated.cs'],
+      ['cInherited', 'Derived.Nested#1', 'Unrelated.cs'],
     ],
   },
   {
@@ -91,8 +119,8 @@ describe.each([
     );
     edges = getRelationships(result, 'CALLS');
   });
-  it.each(calls)('%s calls %s', (caller, target) => {
+  it.each(calls)('%s calls %s', (caller, target, file = 'Program.cs') => {
     const targets = edges.filter((edge) => edge.source === caller).map((edge) => edge.rel.targetId);
-    expect(targets).toEqual(target === undefined ? [] : ['Method:Program.cs:' + target]);
+    expect(targets).toEqual(target === undefined ? [] : ['Method:' + file + ':' + target]);
   });
 });

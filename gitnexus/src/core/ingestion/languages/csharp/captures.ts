@@ -511,22 +511,17 @@ function captureCallArguments(
   facts: ReturnType<typeof beginExtensionFacts>,
 ): void {
   if (grouped['@reference.arity']) return;
-  const call =
-    nodes['@reference.call.member'] ??
-    nodes['@reference.call.free'] ??
-    nodes['@reference.call.constructor'];
-  if (!call || !['invocation_expression', 'object_creation_expression'].includes(call.type)) return;
+  const tag = [
+    '@reference.call.member',
+    '@reference.call.free',
+    '@reference.call.constructor',
+  ].find((kind) => nodes[kind] !== undefined);
+  if (!tag) return;
+  const call = nodes[tag];
+  if (!['invocation_expression', 'object_creation_expression'].includes(call.type)) return;
   const args =
     call.childForFieldName('arguments')?.namedChildren.filter((c) => c.type === 'argument') ?? [];
-  // A named argument can move every following slot. Extension applicability
-  // maps its written names separately, using the original argument list.
-  const named = args.some((arg) => arg.childForFieldName('name'));
-  const values = args.map((arg) => (named ? '' : inferArgType(arg)));
-  const types = values.map((value) => (typeof value === 'string' ? value : ''));
-  if (values.some((value) => typeof value !== 'string')) {
-    const key = positionKey(nodeToCapture('', call).range);
-    facts.members.calls[key] = values.map((value) => (typeof value === 'string' ? null : value));
-  }
+  const types = callArgumentTypes(args, grouped[tag].range, facts);
   grouped['@reference.arity'] = syntheticCapture('@reference.arity', call, String(args.length));
   grouped['@reference.parameter-types'] = syntheticCapture(
     '@reference.parameter-types',
@@ -540,6 +535,23 @@ function captureCallArguments(
     });
   }
   captureNumericLiteralShapes(grouped, call, args, types);
+}
+
+function callArgumentTypes(
+  args: readonly SyntaxNode[],
+  range: Capture['range'],
+  facts: ReturnType<typeof beginExtensionFacts>,
+): string[] {
+  // A named argument can move every following slot. Extension applicability
+  // maps its written names separately, using the original argument list.
+  const named = args.some((arg) => arg.childForFieldName('name'));
+  const values = args.map((arg) => (named ? '' : inferArgType(arg)));
+  const types = values.map((value) => (typeof value === 'string' ? value : ''));
+  if (values.some((value) => typeof value !== 'string')) {
+    const key = positionKey(range);
+    facts.members.calls[key] = values.map((value) => (typeof value === 'string' ? null : value));
+  }
+  return types;
 }
 
 // A newly typed literal and a construction such as new float() can have the

@@ -309,9 +309,10 @@ class CsharpConstructorNames {
   private readonly compilations = new Map<Project, Compilation>();
   /** A file whose project membership is unknown may declare any type a lookup misses. */
   private readonly unknownMembership: boolean;
+  private inheritance?: { nested: Set<string>; derived: Set<string> };
 
   constructor(
-    files: readonly ParsedFile[],
+    private readonly files: readonly ParsedFile[],
     private readonly projects?: CsharpConstructorProjects,
   ) {
     this.unknownMembership = projects?.opaque === true;
@@ -377,6 +378,32 @@ class CsharpConstructorNames {
       if (bound?.types) types.set(bound.types.map((def) => def.nodeId).join('|'), bound.types);
     }
     return types.size === 0 && this.unknownMembership ? undefined : [...types.values()];
+  }
+
+  /** A contextual keyword is a framework alias only after type-parameter,
+   * namespace, type and using-directive lookup have all missed in every compilation. */
+  contextualTypeUnclaimed(name: string, start: NameScope): boolean {
+    const owners = this.ownersOf(start.file);
+    if (!owners?.length || this.unknownMembership) return false;
+    const inheritance = (this.inheritance ??= inheritedTypeNames(this.files));
+    const derived = inheritance.nested.has(name) ? inheritance.derived : undefined;
+    return owners.every((owner) => {
+      if (owner !== undefined && this.projects?.inputsUnknown(owner)) return false;
+      const query: Query = {
+        head: name,
+        rest: [],
+        space: this.space(owner),
+        owner,
+        start,
+        insideDirective: false,
+      };
+      for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
+        if (scope.def?.typeParameters?.some((t) => canonicalName(t.name) === name)) return false;
+        // An inherited nested type can bind here even when lexical lookup misses.
+        if (derived?.has(scope.path) || this.lookupScope(scope, query)) return false;
+      }
+      return true;
+    });
   }
 
   private lookup(
@@ -468,18 +495,57 @@ function viaEnclosingNamespaces(scope: NameScope, { head, rest, space }: Query):
 
 const constructorNames = new WeakMap<readonly ParsedFile[], CsharpConstructorNames>();
 
+function namesFor(files: readonly ParsedFile[], config: unknown): CsharpConstructorNames {
+  let names = constructorNames.get(files);
+  if (!names) {
+    const projects = (config as CsharpResolutionConfig | undefined)?.constructorProjects;
+    names = new CsharpConstructorNames(files, projects);
+    constructorNames.set(files, names);
+  }
+  return names;
+}
+
+/** Compute only when a workspace declaration could shadow a contextual keyword. */
+function inheritedTypeNames(files: readonly ParsedFile[]): {
+  nested: Set<string>;
+  derived: Set<string>;
+} {
+  const nested = new Set<string>();
+  const derived = new Set<string>();
+  for (const file of files) {
+    const scopes = csharpNameScopes(file);
+    for (const scope of new Set(scopes.values())) {
+      if (scope.kind === 'Class' && scope.parent?.kind === 'Class')
+        nested.add(scope.path.split('.').at(-1)!);
+    }
+    for (const site of file.referenceSites) {
+      const owner = site.kind === 'inherits' && scopes.get(site.inScope);
+      if (owner) derived.add(owner.path);
+    }
+  }
+  return { nested, derived };
+}
+
+export function unclaimedCsharpContextualType(
+  name: string,
+  file: ParsedFile,
+  id: ScopeId | undefined,
+  files: readonly ParsedFile[],
+  config: unknown,
+): boolean {
+  const scope = id && csharpNameScopes(file).get(id);
+  return Boolean(scope && namesFor(files, config).contextualTypeUnclaimed(name, scope));
+}
+
 export const resolveCsharpQualifiedConstructor: NonNullable<
   ScopeResolver['resolveQualifiedConstructor']
 > = (ctx) => {
   const scope = ctx.callerScope && csharpNameScopes(ctx.callerParsed).get(ctx.callerScope);
   if (!scope) return undefined;
-  let names = constructorNames.get(ctx.workspaceParsedFiles);
-  if (!names) {
-    const config = ctx.resolutionConfig as CsharpResolutionConfig | undefined;
-    names = new CsharpConstructorNames(ctx.workspaceParsedFiles, config?.constructorProjects);
-    constructorNames.set(ctx.workspaceParsedFiles, names);
-  }
-  return names.targets(ctx.rawQualifiedName, scope);
+  return namesFor(ctx.workspaceParsedFiles, ctx.resolutionConfig).targets(
+    ctx.rawQualifiedName,
+    scope,
+  );
 };
 
 export function csharpOverrideTypeNeedsScope(type: string): boolean {

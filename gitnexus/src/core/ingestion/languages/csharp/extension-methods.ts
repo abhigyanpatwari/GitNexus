@@ -17,6 +17,7 @@ import { csharpArityCompatibility } from './arity.js';
 import {
   extensionArguments,
   extensionLookupTiers,
+  isPrivateInstanceCandidate,
   scalarMemberOf,
   signatureOf,
   valueTypeOf,
@@ -32,8 +33,8 @@ import {
   type Fit,
 } from './extension-applicability.js';
 import {
-  IMPLICIT_NUMERIC,
-  LITERAL_CONSTANT,
+  canConvertNumeric,
+  isLiftedValueType,
   NARROW_INTEGERS,
   TARGET_RANK,
   isClosedPredefined,
@@ -51,22 +52,16 @@ export function csharpConversionRank(
 ): number | undefined {
   if (argType === 'null') return undefined;
   if (argType === paramType) return 0;
-  if (paramType.endsWith('?')) {
-    const underlying = paramType.slice(0, -1);
-    const rank = csharpConversionRank(argType, underlying, literal, formal);
-    if (rank !== undefined && (IMPLICIT_NUMERIC.has(underlying) || underlying === 'bool'))
-      return rank + 0.5;
-    return rank;
-  }
+  const target = paramType.replace(/\?$/u, '');
+  const lift = target !== paramType && isLiftedValueType(target) ? 0.5 : 0;
+  if (argType === target) return lift;
   if (!isClosedPredefined(argType) || isNativeInteger(argType)) return undefined;
-  if (!hasBuiltinParameterIdentity(paramType, formal)) return undefined;
-  if (paramType === 'object') return 14;
-  if (!isClosedPredefined(paramType)) return undefined;
-  if (IMPLICIT_NUMERIC.get(argType)?.has(paramType)) return TARGET_RANK.get(paramType);
-  if (literal?.cv !== 'none') {
-    if (LITERAL_CONSTANT.get(argType)?.has(paramType)) return TARGET_RANK.get(paramType);
-    if (argType === 'int' && NARROW_INTEGERS.has(paramType)) return undefined;
-  }
+  if (!hasBuiltinParameterIdentity(target, formal)) return undefined;
+  if (target === 'object') return 14;
+  if (!isClosedPredefined(target)) return undefined;
+  const constant = literal?.cv !== 'none';
+  if (canConvertNumeric(argType, target, constant)) return TARGET_RANK.get(target)! + lift;
+  if (constant && argType === 'int' && NARROW_INTEGERS.has(target)) return undefined;
   return Infinity;
 }
 
@@ -404,9 +399,14 @@ function hasApplicableInstanceMember(
   const chain = [ownerDef.nodeId, ...scopes.methodDispatch.mroFor(ownerDef.nodeId)];
   return chain.some(
     (ownerId) =>
-      model.methods
-        .lookupAllByOwner(ownerId, memberName)
-        .some((member) => acceptsInstanceCall(member, site)) ||
+      model.methods.lookupAllByOwner(ownerId, memberName).some((member) => {
+        if (
+          isPrivateInstanceCandidate(member, scopes) &&
+          insideOwner(member, site.inScope, scopes) === false
+        )
+          return false;
+        return acceptsInstanceCall(member, site);
+      }) ||
       model.fields
         .lookupAllByOwner(ownerId, memberName)
         .some((field) => scalarMemberOf(field, scopes) === undefined),
@@ -473,7 +473,7 @@ function checkCandidate(
 ): RankedCandidate | undefined {
   const { signature, def } = candidate;
   if (signature.fileLocal && def.filePath !== call.path) return undefined;
-  if (signature.privateMember && !insideOwner(def, call)) return undefined;
+  if (signature.privateMember && !insideOwner(def, call.scope, call.scopes)) return undefined;
   const receiver = receiverMatch(candidate, call);
   if (receiver.fit === 'no') return undefined;
   const generic = genericArguments(def, signature, call.args);
@@ -488,12 +488,27 @@ function checkCandidate(
   return { def, types, receiver: receiver.rank, fit: eligible ? 'yes' : 'unknown' };
 }
 
-function insideOwner(def: SymbolDefinition, call: CallEvidence): boolean {
-  const owner = findEnclosingClassDef(call.scope, call.scopes);
-  const declaringOwner = def.ownerId && call.scopes.defs.get(def.ownerId);
+function insideOwner(
+  def: SymbolDefinition,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): boolean | undefined {
+  const owner = findEnclosingClassDef(scope, scopes);
+  const declaringOwner = def.ownerId && scopes.defs.get(def.ownerId);
   const here = owner && typeKey(owner);
   const there = declaringOwner && typeKey(declaringOwner);
-  return !!here && !!there && (here === there || here.startsWith(there + '.'));
+  if (!here || !there) return undefined;
+  return here === there || here.startsWith(there + '.');
+}
+
+function betterArgument(arg: ExtensionArgument, a: string, b: string): boolean {
+  const shape: ParameterTypeClass | undefined = arg.integer
+    ? undefined
+    : { base: arg.type, cv: 'none', indirection: 'value', pointerDepth: 0 };
+  const left = csharpConversionRank(arg.type, a, shape);
+  const right = csharpConversionRank(arg.type, b, shape);
+  if (left === undefined || unorderedConversionTargets(a, b)) return false;
+  return right === undefined ? left === 0 : left < right;
 }
 
 /** A better receiver cannot compensate for a worse argument, or vice versa.
@@ -509,13 +524,7 @@ function better(
     const x = a.types[i];
     const y = b.types[i];
     if (x === y) continue;
-    const shape: ParameterTypeClass | undefined = arg.integer
-      ? undefined
-      : { base: arg.type, cv: 'none', indirection: 'value', pointerDepth: 0 };
-    const left = csharpConversionRank(arg.type, x, shape);
-    const right = csharpConversionRank(arg.type, y, shape);
-    if (left === undefined || unorderedConversionTargets(x, y)) return false;
-    if (right === undefined ? left !== 0 : left >= right) return false;
+    if (!betterArgument(arg, x, y)) return false;
     improved = true;
   }
   return improved;

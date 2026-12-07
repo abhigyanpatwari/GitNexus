@@ -1,5 +1,12 @@
-import { CLASS_KINDS, type ParameterTypeClass, type ParsedFile } from 'gitnexus-shared';
+import {
+  CLASS_KINDS,
+  type ParameterTypeClass,
+  type ParsedFile,
+  type ScopeId,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import { canonicalName } from './identifiers.js';
+import { unclaimedCsharpContextualType } from './qualified-type-names.js';
 
 const RUNTIME_TYPES = new Map([
   ['nint', 'System.IntPtr'],
@@ -34,18 +41,42 @@ function collectNativeShadows(file: ParsedFile, shadowed: Set<string>): void {
   }
 }
 
-/** Unlike reserved numeric keywords, the native integer aliases can also
- * name a workspace type, a type parameter, or a using alias. */
-export function markNativeIntegerParameters(files: readonly ParsedFile[]): void {
-  const candidates = files.flatMap((file) =>
-    file.localDefs.filter((d) =>
-      (d.declaredParameterTypes ?? d.parameterTypes)?.some(nativeParameter),
-    ),
+type NativeSite = { file: ParsedFile; def: SymbolDefinition; scope?: ScopeId };
+
+function nativeSites(file: ParsedFile): NativeSite[] {
+  const defs = file.localDefs.filter((d) =>
+    (d.declaredParameterTypes ?? d.parameterTypes)?.some(nativeParameter),
   );
+  if (!defs.length) return [];
+  const scopes = new Map<string, ScopeId>();
+  for (const scope of file.scopes) {
+    for (const def of scope.ownedDefs) scopes.set(def.nodeId, scope.id);
+  }
+  return defs.map((def) => ({ file, def, scope: scopes.get(def.nodeId) }));
+}
+
+function nativeIdentity(
+  name: string,
+  site: NativeSite,
+  files: readonly ParsedFile[],
+  config: unknown,
+  claims: ReadonlySet<string>,
+): string | undefined {
+  if (!claims.has(name)) return RUNTIME_TYPES.get(name);
+  if (site.def.typeParameters?.some((t) => canonicalName(t.name) === name)) return undefined;
+  return unclaimedCsharpContextualType(name, site.file, site.scope, files, config)
+    ? RUNTIME_TYPES.get(name)
+    : undefined;
+}
+
+/** Resolve native integer aliases in the scope that declares each parameter. */
+export function markNativeIntegerParameters(files: readonly ParsedFile[], config: unknown): void {
+  const candidates = files.flatMap(nativeSites);
   if (!candidates.length) return;
-  const shadowed = new Set<string>();
-  for (const file of files) collectNativeShadows(file, shadowed);
-  for (const def of candidates) {
+  const claims = new Set<string>();
+  for (const file of files) collectNativeShadows(file, claims);
+  for (const site of candidates) {
+    const def = site.def;
     const params = def.declaredParameterTypes ?? def.parameterTypes!;
     def.parameterTypeClasses = params.map((type, i) => {
       const name = nativeParameter(type);
@@ -56,7 +87,7 @@ export function markNativeIntegerParameters(files: readonly ParsedFile[]): void 
         pointerDepth: 0,
       };
       if (!name) return shape;
-      return { ...shape, base: shadowed.has(name) ? type : RUNTIME_TYPES.get(name)! };
+      return { ...shape, base: nativeIdentity(name, site, files, config, claims) ?? type };
     });
   }
 }

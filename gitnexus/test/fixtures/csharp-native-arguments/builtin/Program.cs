@@ -18,5 +18,7 @@ class Host {
         Console.WriteLine("cNative "+c.cNative(s));
         Console.WriteLine("cNativeU "+c.cNativeU(s));
         Console.WriteLine("cNativeChar "+c.cNativeChar(s));
+        Console.WriteLine("cAlias "+Separate.More.cAlias(new Separate.AliasReceiver()));
+        Console.WriteLine("cInherited "+Separate.More.cInherited(new Separate.Derived()));
     }
 }

@@ -85,7 +85,7 @@ const csharpScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
   populateWorkspaceReferences: (parsedFiles, context) => {
     canonicalizeWorkspaceBindings(parsedFiles, canonicalName);
-    markNativeIntegerParameters(parsedFiles);
+    markNativeIntegerParameters(parsedFiles, context.resolutionConfig);
     populateCsharpArgumentTypes(parsedFiles, context.resolutionConfig);
   },
   // Construction is keyword-prefixed: `new Service(db).doWork()` (#2708).

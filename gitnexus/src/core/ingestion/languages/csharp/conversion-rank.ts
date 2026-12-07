@@ -1,4 +1,4 @@
-export const IMPLICIT_NUMERIC: ReadonlyMap<string, ReadonlySet<string>> = new Map(
+const IMPLICIT_NUMERIC: ReadonlyMap<string, ReadonlySet<string>> = new Map(
   (
     [
       ['sbyte', ['short', 'int', 'nint', 'long', 'float', 'double', 'decimal']],
@@ -38,7 +38,7 @@ export const IMPLICIT_NUMERIC: ReadonlyMap<string, ReadonlySet<string>> = new Ma
 );
 
 /** Conversions every non-negative constant of the source type satisfies. */
-export const LITERAL_CONSTANT: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+const LITERAL_CONSTANT: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['int', new Set(['uint', 'nuint', 'ulong'])],
   ['long', new Set(['ulong'])],
 ]);
@@ -72,6 +72,17 @@ export function isClosedPredefined(type: string): boolean {
 }
 
 export const NARROW_INTEGERS = new Set(['sbyte', 'byte', 'short', 'ushort']);
+
+export function isLiftedValueType(type: string): boolean {
+  return IMPLICIT_NUMERIC.has(type) || type === 'bool';
+}
+
+export function canConvertNumeric(arg: string, target: string, constant: boolean): boolean {
+  return (
+    IMPLICIT_NUMERIC.get(arg)?.has(target) === true ||
+    (constant && LITERAL_CONSTANT.get(arg)?.has(target) === true)
+  );
+}
 
 const SIGNED = new Set(['sbyte', 'short', 'int', 'nint', 'long']);
 const UNSIGNED = new Set(['byte', 'ushort', 'uint', 'nuint', 'ulong']);
