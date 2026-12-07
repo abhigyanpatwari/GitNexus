@@ -12,7 +12,25 @@ export type ValueExpression =
   | { readonly kind: 'literal'; readonly value: string }
   | { readonly kind: 'concat'; readonly parts: readonly ValueExpression[] };
 
+/** A possible mutation of a slot on a binding. An absent key can affect any slot. */
+export interface BarrierWrite {
+  readonly binding: number;
+  readonly property?: string;
+  readonly end: number;
+}
+
+export interface BarrierEffects {
+  /** Pairs of [statement-local call site, end offset] in the same coordinates as writes. */
+  readonly calls?: ReadonlyArray<readonly [number, number]>;
+  /** The entire condition calls a predicate on a binding or one of its immediate slots. */
+  readonly simpleCondition?: true;
+  readonly writes?: readonly BarrierWrite[];
+  /** A whole-binding assignment, [target, source], used with reaching definitions. */
+  readonly aliases?: ReadonlyArray<readonly [number, number]>;
+}
+
 export interface StatementValueFacts {
+  readonly barrier?: BarrierEffects;
   readonly predicate?: {
     readonly site?: number;
     readonly subject: number;

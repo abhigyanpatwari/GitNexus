@@ -88,6 +88,21 @@ describe('hasTaintSafeSites — valid shapes pass', () => {
 });
 
 describe('hasTaintSafeSites — malformed indices reject', () => {
+  it.each([
+    { aliases: [[0, 999]] },
+    { aliases: 'invalid' },
+    { writes: [{ binding: 0, end: -1 }] },
+    { writes: [{ binding: 0, end: 1, property: 42 }] },
+    { simpleCondition: 'true' },
+    { calls: [[0, -1]] },
+  ])('rejects malformed barrier facts on a statement without sites', (barrier) => {
+    const cfg = cfgOf('function f(req) { const other = req; }');
+    const stmt = cfg.blocks.flatMap((block) => block.statements ?? []).find((s) => !s.sites);
+    if (!stmt) throw new Error('missing statement');
+    Object.assign(stmt, { refinement: { barrier } });
+    expect(hasTaintSafeSites(cfg)).toBe(false);
+  });
+
   it('out-of-range receiver', () => {
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.receiver = 999)))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.receiver = -1)))).toBe(false);

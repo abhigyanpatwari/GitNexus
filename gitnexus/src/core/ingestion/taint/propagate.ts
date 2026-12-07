@@ -635,7 +635,14 @@ export function computeTaintFlows(
       return false;
     if (
       sinkSiteIndex !== undefined &&
-      subjectMutatedThroughOtherChannels(cfg, barrierIndex, controller, sinkPoint, sinkSiteIndex)
+      subjectMutatedThroughOtherChannels(
+        cfg,
+        barrierIndex,
+        controller,
+        sinkPoint,
+        sinkSiteIndex,
+        defUse,
+      )
     )
       return false;
     // Record only the suppressed sink kind — not KIND_ORDER (validators are
@@ -1028,18 +1035,14 @@ export function computeTaintFlows(
               // Dedup BEFORE chainHops: already-recorded identities discard
               // their hop chain anyway (first write wins), so skip the walk.
               if (findingsByIdentity.has(findingKey(kind, t.source, sinkOcc))) continue;
-              // Transform paths in this argument (unmodeled call / kind-partial
-              // sanitizer) must not let a direct path win. Property-path: a
-              // pure `b.prop` use can match a `b.prop` barrier; mixed /
-              // deeper args under-kill without falling through as plain (#4424).
-              if (!paths.some(pathMayTransform)) {
-                const match = sinkBarrierArgMatch(ctx.sites, siteIndex, argPos, b);
-                if (match.kind !== 'underKill') {
-                  const sinkProp = match.kind === 'property' ? match.property : undefined;
-                  if (suppressedByBarrier(b, ctx.point, kind, t.point, sinkProp, siteIndex))
-                    continue;
-                }
-              }
+              // A new read through a tainted local may invoke an accessor. Only
+              // a captured binding carries the value the validator actually saw.
+              if (
+                !paths.some(pathMayTransform) &&
+                sinkBarrierArgMatch(ctx.sites, siteIndex, argPos, b).kind === 'plain' &&
+                suppressedByBarrier(b, ctx.point, kind, t.point, undefined, siteIndex)
+              )
+                continue;
               const chain = chainHops(key);
               chain.hops.push({
                 bindingIdx: b,

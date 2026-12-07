@@ -20,9 +20,62 @@
  * consumer, and the guard must evolve with the matcher that dereferences
  * these fields.
  */
-import type { FunctionCfg, SiteRecord } from '../cfg/types.js';
+import type { BarrierEffects } from './value-refinement.js';
+import type { FunctionCfg, SiteRecord, StatementFacts } from '../cfg/types.js';
 
 const SITE_KINDS = new Set<SiteRecord['kind']>(['call', 'new', 'member-read']);
+
+function safeEffects(value: BarrierEffects, count: number, siteCount: number): boolean {
+  const validBinding = (b: number) => Number.isInteger(b) && b >= 0 && b < count;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (value.simpleCondition !== undefined && value.simpleCondition !== true) return false;
+  const { aliases, writes, calls } = value;
+  if (
+    calls !== undefined &&
+    !(
+      Array.isArray(calls) &&
+      calls.every(
+        (c) =>
+          Array.isArray(c) &&
+          c.length === 2 &&
+          Number.isInteger(c[0]) &&
+          c[0] >= 0 &&
+          c[0] < siteCount &&
+          Number.isSafeInteger(c[1]) &&
+          c[1] >= 0,
+      )
+    )
+  )
+    return false;
+  if (
+    aliases !== undefined &&
+    !(
+      Array.isArray(aliases) &&
+      aliases.every((a) => Array.isArray(a) && a.length === 2 && a.every(validBinding))
+    )
+  )
+    return false;
+  return (
+    writes === undefined ||
+    (Array.isArray(writes) &&
+      writes.every(
+        (w) =>
+          w &&
+          validBinding(w.binding) &&
+          Number.isSafeInteger(w.end) &&
+          w.end >= 0 &&
+          (w.property === undefined || typeof w.property === 'string'),
+      ))
+  );
+}
+
+function safeStatementSites(statement: StatementFacts | undefined, bindingCount: number): boolean {
+  const sites = statement?.sites;
+  const effects = statement?.refinement?.barrier;
+  if (effects !== undefined && !safeEffects(effects, bindingCount, sites?.length ?? 0))
+    return false;
+  return sites === undefined || (bindingCount >= 0 && isSafeSiteList(sites, bindingCount));
+}
 
 /**
  * Whether a structurally-valid CFG's M3 `sites` annotations are safe to feed
@@ -37,14 +90,21 @@ export const hasTaintSafeSites = (cfg: FunctionCfg): boolean => {
     const stmts = block.statements;
     if (stmts === undefined) continue;
     if (!Array.isArray(stmts)) return false;
-    for (const s of stmts) {
-      if (s?.sites === undefined) continue;
-      if (bindingCount < 0) return false;
-      if (!isSafeSiteList(s.sites, bindingCount)) return false;
-    }
+    if (!stmts.every((s) => safeStatementSites(s, bindingCount))) return false;
   }
   return true;
 };
+
+function safeArgPositions(positions: unknown, accept: (entry: unknown) => boolean): boolean {
+  if (!Array.isArray(positions)) return false;
+  for (const position of positions) {
+    if (!Array.isArray(position)) return false;
+    for (const entry of position) {
+      if (!accept(entry)) return false;
+    }
+  }
+  return true;
+}
 
 const isSafeSiteList = (sites: unknown, bindingCount: number): boolean => {
   if (!Array.isArray(sites)) return false;
@@ -53,6 +113,12 @@ const isSafeSiteList = (sites: unknown, bindingCount: number): boolean => {
     Number.isInteger(i) && (i as number) >= 0 && (i as number) < bindingCount;
   const siteInRange = (i: unknown): boolean =>
     Number.isInteger(i) && (i as number) >= 0 && (i as number) < siteCount;
+  const occurrenceInRange = (entry: unknown): boolean =>
+    bindingInRange(entry) ||
+    (Array.isArray(entry) &&
+      entry.length === 2 &&
+      bindingInRange(entry[0]) &&
+      siteInRange(entry[1]));
 
   for (const site of sites as ReadonlyArray<Partial<SiteRecord> | null | undefined>) {
     if (site === null || typeof site !== 'object') return false;
@@ -76,28 +142,9 @@ const isSafeSiteList = (sites: unknown, bindingCount: number): boolean => {
     if (site.resultDefs !== undefined) {
       if (!Array.isArray(site.resultDefs) || !site.resultDefs.every(bindingInRange)) return false;
     }
-    if (site.args !== undefined) {
-      if (!Array.isArray(site.args)) return false;
-      for (const position of site.args) {
-        if (!Array.isArray(position)) return false;
-        for (const entry of position) {
-          if (typeof entry === 'number') {
-            if (!bindingInRange(entry)) return false;
-          } else if (Array.isArray(entry) && entry.length === 2) {
-            if (!bindingInRange(entry[0]) || !siteInRange(entry[1])) return false;
-          } else {
-            return false;
-          }
-        }
-      }
-    }
+    if (site.args !== undefined && !safeArgPositions(site.args, occurrenceInRange)) return false;
     // Bare-arg positions are binding-index lists (no via-tags).
-    if (site.argBare !== undefined) {
-      if (!Array.isArray(site.argBare)) return false;
-      for (const position of site.argBare) {
-        if (!Array.isArray(position) || !position.every(bindingInRange)) return false;
-      }
-    }
+    if (site.argBare !== undefined && !safeArgPositions(site.argBare, bindingInRange)) return false;
     if (site.kind === 'member-read') {
       // The matcher dereferences both unconditionally on member reads.
       if (!bindingInRange(site.object) || typeof site.property !== 'string') return false;

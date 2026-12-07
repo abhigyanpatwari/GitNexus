@@ -45,7 +45,12 @@ import {
   type RefinementFileContext,
 } from './typescript-refinement.js';
 import type { FunctionCfg } from '../types.js';
-import type { StatementValueFacts, ValueExpression } from '../../taint/value-refinement.js';
+import { readBarrierEffects } from '../../languages/typescript/barrier-effects.js';
+import type {
+  BarrierEffects,
+  StatementValueFacts,
+  ValueExpression,
+} from '../../taint/value-refinement.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { BindingEntry, SiteArgOccurrence, SiteRecord, StatementFacts } from '../types.js';
 import { alphabetFromAnchoredPattern, barrierRegexFlagsOk } from '../../taint/barrier-alphabet.js';
@@ -146,6 +151,7 @@ export class TsHarvester {
   private captureShapes = false;
   private readonly checkDynamicNames: boolean;
   private readonly hasGuardCandidate: boolean;
+  private readonly hasBarrierCandidate: boolean;
   private activeShapes?: {
     sites?: Map<number, number>;
     definitions?: NonNullable<StatementValueFacts['definitions']>[number][];
@@ -194,6 +200,9 @@ export class TsHarvester {
     const source = fnNode.text;
     this.checkDynamicNames =
       source.includes('eval') || source.includes('arguments') || source.includes('\\');
+    // All supported alphabet validator names contain this stem. Most functions
+    // need no additional operand facts or call-end anchors.
+    this.hasBarrierCandidate = /valid/i.test(source);
     this.hasGuardCandidate =
       source.includes('test') || source.includes('===') || source.includes('!==');
     if (
@@ -456,12 +465,25 @@ export class TsHarvester {
 
   // ── phase 2: per-statement fact extraction ───────────────────────────────
 
+  private accumulator(node: SyntaxNode): FactAccumulator {
+    const line = node.startPosition.row + 1;
+    if (!this.hasBarrierCandidate) return new FactAccumulator(line);
+    return new FactAccumulator(line, () =>
+      readBarrierEffects(node, {
+        resolve: (id) => this.resolve(id),
+        key: staticTsKeyName,
+        opaque: (n) => NESTED_FUNCTION_TYPES.has(n.type) || TYPE_CONTEXT_TYPES.has(n.type),
+        external: (id) => this.bindings[this.resolve(id)]?.synthetic === true,
+      }),
+    );
+  }
+
   /**
    * Def/use facts for one statement (or construct-header expression) node.
    * Safe from any walk order — resolution consults the completed scope tree.
    */
   facts(node: SyntaxNode): StatementFacts {
-    const acc = new FactAccumulator(node.startPosition.row + 1);
+    const acc = this.accumulator(node);
     if (!this.refinementSafe || (!this.hasGuardCandidate && !this.needsValueFacts)) {
       this.walkValue(node, acc);
       return acc.finish();
@@ -506,14 +528,14 @@ export class TsHarvester {
    * inside becomes a may-def.
    */
   factsConditional(node: SyntaxNode): StatementFacts {
-    const acc = new FactAccumulator(node.startPosition.row + 1);
+    const acc = this.accumulator(node);
     this.conditional(() => this.walkValue(node, acc));
     return acc.finish();
   }
 
   /** Facts for a `for (left in/of right)` head: left binds/assigns, right is used. */
   forInHeadFacts(stmt: SyntaxNode): StatementFacts {
-    const acc = new FactAccumulator(stmt.startPosition.row + 1);
+    const acc = this.accumulator(stmt);
     const left = stmt.childForFieldName('left');
     const right = stmt.childForFieldName('right');
     if (left) this.walkDefPattern(left, acc);
@@ -910,7 +932,7 @@ export class TsHarvester {
     // `node` IS the call_expression/new_expression — the SAME node the
     // scope-extractor anchors `@reference.call.*` (its `atRange`) on (KTD7).
     const position = node.startPosition;
-    const siteIdx = acc.openCallSite(kind, [position.row + 1, position.column]);
+    const siteIdx = acc.openCallSite(kind, [position.row + 1, position.column], node.endIndex);
     let capturedArgs: SyntaxNode[] | undefined;
     let argumentValues: ValueExpression[] | undefined;
     if (argsNode?.type === 'arguments' && argsNode.namedChildCount > 0 && this.captureShapes) {
@@ -1126,7 +1148,12 @@ class FactAccumulator {
   /** Stack of open call/new sites — the occurrence fan-out targets. */
   private readonly frames: SiteFrame[] = [];
 
-  constructor(private readonly line: number) {}
+  private barrierCalls?: [number, number][];
+
+  constructor(
+    private readonly line: number,
+    private readonly readEffects?: () => BarrierEffects | undefined,
+  ) {}
 
   addDef(idx: number): void {
     if (this.defSeen.has(idx)) return;
@@ -1191,13 +1218,14 @@ class FactAccumulator {
    * the SAME position the CALLS-edge resolution keys on (KTD7; see
    * {@link SiteRecord.at}).
    */
-  openCallSite(kind: 'call' | 'new', at?: readonly [number, number]): number {
+  openCallSite(kind: 'call' | 'new', at: readonly [number, number], end: number): number {
     // Always allocate argBare so its presence marks a provider that tracks
     // bare-vs-member uses; empty means "no bare identifier in any arg" (#4424).
     const site: MutableSite = { kind, argBare: [] };
     const parent = this.innermostArgPosition();
     if (parent) site.parent = parent;
-    if (at) site.at = [at[0], at[1]];
+    site.at = [at[0], at[1]];
+    if (this.readEffects) (this.barrierCalls ??= []).push([this.sites.length, end]);
     this.sites.push(site);
     return this.sites.length - 1;
   }
@@ -1344,6 +1372,11 @@ class FactAccumulator {
   }
 
   finish(refinement?: StatementValueFacts): StatementFacts {
+    const effects = this.readEffects?.();
+    if (effects || this.barrierCalls) {
+      const barrier = { ...effects, ...(this.barrierCalls ? { calls: this.barrierCalls } : {}) };
+      refinement = { ...refinement, barrier };
+    }
     return {
       line: this.line,
       defs: this.defs,

@@ -115,7 +115,7 @@ export interface SiteRecord {
    * (`data[key]`) are also recorded here — the property is unproven, so
    * barrier matching must treat them like a whole-object use (#4399 / #4424).
    * Trailing empties trimmed. Present (even as `[]`) when the harvester
-   * tracks bare-vs-member uses (TypeScript); absent when the provider does
+   * tracks bare-vs-member uses; absent when the provider does
    * not — property-path suppression then under-kills.
    */
   readonly argBare?: ReadonlyArray<readonly number[]>;

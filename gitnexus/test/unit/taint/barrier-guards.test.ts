@@ -1,7 +1,8 @@
 /**
  * #3913 — validating-predicate barrier guards (CDG, `__proto__` callees, filter).
  */
-import { describe, it, expect } from 'vitest';
+import { runInNewContext } from 'node:vm';
+import { describe, it, expect, vi } from 'vitest';
 import { cfgOf, cfgsOf, importsFor } from '../../helpers/ts-cfg-harness.js';
 import { computeReachingDefs } from '../../../src/core/ingestion/cfg/reaching-defs.js';
 import { hasTaintSafeSites } from '../../../src/core/ingestion/taint/site-safety.js';
@@ -212,6 +213,168 @@ describe('barrier-guards CDG index', () => {
     if (!sinkBlock) throw new Error('missing sink block');
     expect(isBarrierGuarded(index, hostname, sinkBlock.index)?.callee).toBe('isValidHostName');
   });
+});
+
+describe('barrier values observed by the recorder (#4424)', () => {
+  const validator = String.raw`function isValidText(h) { return /^[a-z0-9.-]+(?![\s\S])/i.test(h); }`;
+  const recorder = { ...MECH, sinks: [{ ...MECH.sinks[0], name: 'record' }] };
+  const changed = 'changed value';
+
+  function check(
+    body: string,
+    request: () => object,
+    expected: { checked: string; recorded: string[]; finding: boolean },
+    flag = false,
+  ) {
+    const source = `function f(req, flag) { ${body} }\n${validator}`;
+    const checked: string[] = [];
+    const recorded: string[] = [];
+    runInNewContext(
+      `${source}\nconst validate = isValidText; isValidText = h => { checked.push(String(h)); return validate(h); }; f(req, flag);`,
+      {
+        req: request(),
+        flag,
+        checked,
+        record: (v: unknown) => recorded.push(String(v)),
+        observe: () => {},
+        writeValue: (obj: Record<string, unknown>, v: unknown) => {
+          obj.body = v;
+        },
+      },
+    );
+    expect(checked).toEqual([expected.checked]);
+    expect(recorded).toEqual(expected.recorded);
+    const { flows } = analyze(source, 0, { mech: recorder });
+    expect(flows.findings.length > 0).toBe(expected.finding);
+    expect(flows.kills.length > 0).toBe(!expected.finding);
+  }
+
+  const scalar = () => ({ body: 'good', query: changed, other: {} });
+  const property = () => ({ body: { host: 'good' }, query: changed });
+  function getter(frozen: boolean) {
+    let reads = 0;
+    const body = {
+      get host() {
+        return reads++ === 0 ? 'good' : changed;
+      },
+    };
+    return { body: frozen ? Object.freeze(body) : body, query: changed };
+  }
+  const guard = 'if (!isValidText(req.body)) return;';
+  const sink = 'record(req.body);';
+  const warning = { checked: 'good', recorded: [changed], finding: true };
+  const safe = { checked: 'good', recorded: ['good'], finding: false };
+
+  it.each([false, true])('keeps the warning for a second accessor read (frozen %s)', (frozen) => {
+    check(
+      'const data = req.body; if (!isValidText(data.host)) return; record(data.host);',
+      () => getter(frozen),
+      warning,
+    );
+  });
+
+  it('can validate and record a single captured getter result', () => {
+    check(
+      'const data = req.body; const host = data.host; if (!isValidText(host)) return; record(host);',
+      () => getter(true),
+      safe,
+    );
+  });
+
+  it.each([
+    ['const a = data;', 'a.host = req.query;'],
+    ['const {body: a} = req;', 'a.host = req.query;'],
+    ['const outer = {...req};', 'outer.body.host = req.query;'],
+  ])('keeps a local-property warning through %s', (before, write) => {
+    check(
+      `const data = req.body; ${before} if (!isValidText(data.host)) return; ${write} record(data.host);`,
+      property,
+      warning,
+    );
+  });
+
+  it.each([
+    ['', '[req.body] = [req.query];'],
+    ['', 'req[ "body" ] = req.query;'],
+    ['', String.raw`req["\u0062ody"] = req.query;`],
+    ['', 'Object.assign((req), {body: req.query});'],
+    ['', 'Object.assign(...[req, {body: req.query}]);'],
+    ['', 'writeValue?.(req, req.query);'],
+    ['', '(writeValue)(req, req.query);'],
+    ['req.update = function(value) { this.body = value; };', 'req.update?.(req.query);'],
+    ['const a = req;', 'a.body = req.query;'],
+  ])('observes a changed source property after %s %s', (before, write) => {
+    check(`${before} ${guard} ${write} ${sink}`, scalar, warning);
+  });
+
+  it('does not rescan the statement text for each binding in a long alias chain', () => {
+    const aliases = Array.from(
+      { length: 256 },
+      (_, i) => `const alias${i} = ${i ? 'alias' + (i - 1) : 'req'};`,
+    ).join('\n');
+    const scans = vi.spyOn(String.prototype, 'matchAll');
+    try {
+      check(`${guard} ${aliases} ${sink}`, scalar, safe);
+      const fullBlockPasses = scans.mock.contexts.filter((text) =>
+        String(text).includes('const alias255 ='),
+      );
+      expect(fullBlockPasses.length).toBeLessThan(32);
+    } finally {
+      scans.mockRestore();
+    }
+  });
+
+  it('distinguishes an alias to the previous receiver from the checked receiver', () => {
+    check(
+      `const old = req; req = {body: 'good', query: old.query}; ${guard} old.body = req.query; ${sink}`,
+      scalar,
+      safe,
+    );
+  });
+
+  it('distinguishes the operand from the result of typeof', () => {
+    check(
+      'if (!isValidText(typeof req.body)) return; record(req.body);',
+      () => ({ body: changed }),
+      { ...warning, checked: 'string' },
+    );
+  });
+
+  it.each([
+    'const note = "🎈";',
+    'const ratio = 4/2; const note = "ignore(req)";',
+    'const note = `v${"ignore(req)"}`;',
+    'delete req.other;',
+    'const a = req.other; a.body = req.query;',
+    'Object.assign(req.other, {body: req.query});',
+    'observe(req.body);',
+    'observe({...req});',
+    'Object.freeze(req);',
+    'Object.assign(req, {other: req.query});',
+    'let a = req; a = {}; a.body = req.query;',
+  ])('keeps the checked source property through %s', (between) => {
+    check(`${guard} ${between} ${sink}`, scalar, safe);
+  });
+
+  it('a copy of a checked scalar leaves the original binding intact', () => {
+    check(
+      'const host = req.body; if (!isValidText(host)) return; const copy = host; record(host);',
+      scalar,
+      safe,
+    );
+  });
+
+  it.each([false, true])(
+    'a write followed by return cannot reach the recorder (flag %s)',
+    (flag) => {
+      check(
+        `${guard} if (flag) { delete req.body; return; } ${sink}`,
+        scalar,
+        { ...safe, recorded: flag ? [] : ['good'] },
+        flag,
+      );
+    },
+  );
 });
 
 describe('barrier-guards via computeTaintFlows (#3913)', () => {
@@ -638,9 +801,8 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills).toHaveLength(0);
   });
 
-  it('suppresses a pure property-validated local at the sink (#4399)', () => {
-    // Restored precision: bare `data.host` (no whole-object use) matches the
-    // `data.host` barrier again.
+  it('keeps a finding when a tainted local property is read a second time (#4399)', () => {
+    // The same function can receive an accessor. Only a captured value has one read.
     const { flows } = analyze(`
       function f(req: any) {
         const data = req.body;
@@ -648,8 +810,8 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
         exec(data.host);
       }
     `);
-    expect(flows.findings).toHaveLength(0);
-    expect(flows.kills.length).toBeGreaterThanOrEqual(1);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
   });
 
   it('under-kills property matching when the call site omits argBare (#4424)', () => {
@@ -711,7 +873,7 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
   });
 
   it('does not suppress after a computed write whose key contains a regex (#4424)', () => {
-    // balancedCloser cannot read `/…/`; under-kill the barrier on recv[.
+    // The key depends on a runtime expression.
     const { flows } = analyze(`
       function f(req: any) {
         if (!isValidHostName(req.body)) return;
@@ -737,9 +899,7 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
   });
 
   it('does not let an unpinable sink self-invalidate via the call channel (#4399)', () => {
-    // A `/` in the sink block makes leafCallOpens unreadable (regex vs division),
-    // so the sink `(` cannot be pinned. roughLeafCallOpens excludes only the
-    // last same-leaf open so the sink does not self-match.
+    // The division and the recorder are separate AST nodes.
     const { flows } = analyze(`
       function f(req: any, a: number, b: number) {
         if (!isValidHostName(req.body)) return;
@@ -765,7 +925,7 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
   });
 
   it('still sees an earlier same-callee call in an unreadable sink block (#4424)', () => {
-    // exclude only the last rough `exec(` — a prior exec(req) still mutates.
+    // The first invocation receives the entire object before the second invocation reads it.
     const { flows } = analyze(`
       function f(req: any, a: number, b: number) {
         if (!isValidHostName(req.body)) return;
@@ -809,8 +969,7 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
   });
 
   it('does not let a sink that is not the last same-callee call self-invalidate (#4424)', () => {
-    // `/` makes the sink block unreadable; the sink is the first `exec(` here,
-    // so excluding only the last one would count the sink as a mutating call.
+    // The later invocation receives a different object.
     const { flows } = analyze(`
       function f(req: any, other: any, a: number, b: number) {
         if (!isValidHostName(req.body)) return;
