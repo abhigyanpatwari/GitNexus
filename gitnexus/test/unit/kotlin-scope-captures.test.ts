@@ -230,6 +230,16 @@ describe('Kotlin locals of unknown type (#4483)', () => {
       'val x = if (c) a else b',
     ],
     ['an elvis of an unknown value', 'fun f(x: A) { val x = a ?: b }', 'val x = a ?: b'],
+    [
+      'an elvis whose fallback has another type',
+      'fun f(x: A, a: B?, b: C) { val x = a ?: b }',
+      'val x = a ?: b',
+    ],
+    [
+      'a read of a local class member after the class',
+      'fun f(x: A) {\n  class H { val m = B() }\n  val x = m\n}',
+      'val x = m',
+    ],
     ['a destructuring', 'fun f(x: A) { val (x, y) = load() }', 'val (x, y) = load()'],
     ['a block local', 'fun f(x: A) { if (c) { val x = a!! } }', 'val x = a!!'],
     ['a copy of a vararg parameter', 'fun f(vararg x: A) { val x = x }', 'val x = x'],
@@ -294,7 +304,8 @@ describe('Kotlin locals typed from the value they read (#4483)', () => {
       'fun f(x: A, a: B) { val x = if (c) { log(); a } else null }',
       'B',
     ],
-    ['an elvis on another parameter', 'fun f(x: A, a: B?, b: C) { val x = a ?: b }', 'B'],
+    ['an elvis on another parameter', 'fun f(x: A, a: B?, b: B) { val x = a ?: b }', 'B'],
+    ['an elvis with a null fallback', 'fun f(x: A, a: B?) { val x = a ?: null }', 'B'],
     ['a block copy of the parameter', 'fun f(x: A) { if (c) { val x = x } }', 'A'],
     ['a nested function parameter', 'fun f(x: A) { fun g(x: B) { val x = x } }', 'B'],
   ])('types %s', (_label, source, type) => {

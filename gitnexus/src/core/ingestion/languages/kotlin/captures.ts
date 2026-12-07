@@ -1837,9 +1837,22 @@ function inferKotlinValueType(
         : { ...operand, rawType: stripKotlinNullable(operand.rawType) };
     }
     case 'elvis_expression': {
-      // `a ?: b` is `a` without its nullable marker: `b` only stands in for a null.
-      const left = inner(namedNonComments(value)[0]);
-      return left === null ? null : { ...left, rawType: stripKotlinNullable(left.rawType) };
+      // `a ?: b` is `a` without its nullable marker, or `b` when `a` is null:
+      // the two must agree, unless `b` jumps (`?: return`) or is `null`.
+      const [leftNode, rightNode] = namedNonComments(value);
+      const left = inner(leftNode);
+      if (left === null) return null;
+      const type = stripKotlinNullable(left.rawType);
+      if (
+        rightNode === undefined ||
+        rightNode.type === 'jump_expression' ||
+        rightNode.text === 'null'
+      )
+        return { ...left, rawType: type };
+      const right = inner(rightNode);
+      return right !== null && stripKotlinNullable(right.rawType) === type
+        ? { ...left, rawType: type }
+        : null;
     }
     case 'if_expression':
     case 'when_expression':
