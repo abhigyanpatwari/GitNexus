@@ -537,6 +537,36 @@ for (const [language, grammar] of [
       expect(context.facts(request)).toMatchObject({ exportedNames: ['default'], seed: true });
     });
 
+    it.each([
+      ["{ method: 'POST' }", 'POST'],
+      ['options', undefined],
+    ] as const)('matches provider method evidence for %s', (options, expectedMethod) => {
+      const { tree, parsedFile, context } = analyze(
+        `export function request(url, options) { return fetch(url, ${options}); }`,
+      );
+      const definition = tree.rootNode.firstNamedChild!;
+      const fromContext = context.facts(definition);
+      const provider = language === 'JavaScript' ? javascriptProvider : typescriptProvider;
+      expect(fromContext).toEqual(
+        provider.extractFetchWrapperFacts!(definition, undefined, parsedFile, 0),
+      );
+      expect(fromContext?.urlArguments).toHaveLength(1);
+      expect(fromContext?.urlArguments?.[0]?.httpMethod).toBe(expectedMethod);
+    });
+
+    it('keeps the raw wrapper URL when the provider records a mount base', () => {
+      const { tree, parsedFile, context } = analyze(
+        'function load(base) { return send(`${base}/extra`); }',
+      );
+      const [legacy] = context.calls();
+      expect(legacy?.fetchURL).toBe('${base}/extra');
+      expect(legacy?.hasOmittedBase).toBeUndefined();
+      const provider = language === 'JavaScript' ? javascriptProvider : typescriptProvider;
+      expect(provider.extractFetchWrapperCalls!(tree, parsedFile, 0)).toMatchObject([
+        { fetchURL: '${base}/extra', hasOmittedBase: true },
+      ]);
+    });
+
     it('recognizes an anonymous default export', () => {
       const { tree, context } = analyze('export default function (url) { return fetch(url); }');
       expect(context.facts(tree.rootNode.firstNamedChild!)).toMatchObject({

@@ -3,6 +3,7 @@ import type Parser from 'tree-sitter';
 import type { ParsedFile } from 'gitnexus-shared';
 import type { ExtractedFetchCall, FetchMountEvidence } from '../workers/parse-worker.js';
 import { stripLeadingTemplatePrefix } from './route-path.js';
+import { fetchWrapperMethodForFile } from '../languages/fetch-wrapper-syntax.js';
 import {
   readFetchUrlExpression,
   type FetchUrlArgument,
@@ -185,6 +186,7 @@ export function createFetchWrapperContext(
 ): FetchWrapperContext {
   const bindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode);
   const filePath = parsedFile.filePath;
+  const requestMethod = syntax?.method ?? fetchWrapperMethodForFile(filePath);
   const imports = new Map<string, CalleeTarget>();
   for (const imported of parsedFile.parsedImports) {
     // `export { x } from` declares no local binding; reexports() reads it directly.
@@ -853,7 +855,7 @@ export function createFetchWrapperContext(
       if (!name) return;
       const argument = readUrl(argumentNode);
       if (argument !== undefined && dependsOnParameter(argument)) {
-        const httpMethod = fetch ? syntax?.method(call) : undefined;
+        const httpMethod = fetch ? requestMethod?.(call) : undefined;
         urlArguments.push({
           callee: { callee: name, target: targetOf(callee) },
           argument,
@@ -913,10 +915,10 @@ export function createFetchWrapperContext(
     return id && !invalid.has(id) ? bindingValues.get(id) : undefined;
   };
   const requestEvidence = (call: Node, argument: Node): FetchMountEvidence => {
-    if (!syntax) return {};
+    if (!requestMethod) return {};
     const callee = unwrap(call.childForFieldName('function'));
-    const httpMethod = platformFetch(callee) ? syntax.method(call) : undefined;
-    return { ...syntax.base(argument, literalInitializer), ...(httpMethod ? { httpMethod } : {}) };
+    const httpMethod = platformFetch(callee) ? requestMethod(call) : undefined;
+    return { ...syntax?.base(argument, literalInitializer), ...(httpMethod ? { httpMethod } : {}) };
   };
   return {
     bindings,
