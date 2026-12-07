@@ -491,8 +491,7 @@ def try_body_breaks_handler_continues(l: Address, xs: list[int]):
 def loop_zero_trip(l: Address, users: list[PUser]):
     for l in users:
         l.before()
-    if not users:
-        return l.save()
+    l.save()
 
 
 def loop_body_rebind(l: Address, xs: list[int]):
@@ -1442,7 +1441,9 @@ const CASES: readonly LanguageCase[] = [
         status: 'resolves',
       },
       {
-        // An empty iterable leaves the parameter: untyped after the loop.
+        // An empty iterable leaves the parameter, any other the last user:
+        // untyped after the loop. (A guard such as `if not users:` would pin
+        // the parameter there; that path-sensitive narrowing is not modelled.)
         name: 'loop-target-untyped-after-zero-trip-loop',
         callerId: `Function:${PY_FILE}:loop_zero_trip`,
         targets: [pyM('PUser.before')],
