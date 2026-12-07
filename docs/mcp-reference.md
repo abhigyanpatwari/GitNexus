@@ -182,7 +182,9 @@ a server failure without parsing the response text:
   registry does not list, a `read_file` path that is a directory or otherwise
   not a readable file path, a read-only or repository-policy denial, or a
   `maxTokens` the call set too small for the result (a too-small
-  `GITNEXUS_MCP_DEFAULT_MAX_TOKENS` is `server`).
+  `GITNEXUS_MCP_DEFAULT_MAX_TOKENS` is `server`). With no usable repository
+  left, a repository call is answered `No indexed repositories` with class
+  `server`, whatever name it gives, including one the registry does not list.
 - `server`: the engine, its storage, or the server failed, for example a
   LadybugDB failure, an exhausted connection pool, a query timeout in an
   internal tool, a corrupted WAL, an index that cannot be opened, a registered
@@ -196,10 +198,10 @@ The key is set on results with `isError: true` and on results whose
 top-level object has an `error` field (without `isError`). A result without
 an error carries `server` when part of the work failed on the server side: a
 multi-repository `query` in which one repository failed
-(`per_repo[i].status: "error"`), a `group_context` member with
-`payload.error`, a group `trace` that could not open a member or follow a
-segment, or a member of an `@group` `query` whose search failed. A member the
-registry does not list does not key such a result. Every other result has no
+(`per_repo[i].status: "error"`), a `context` call on an `@group` repository
+in which a member failed (its `payload.error`), a group `trace` that could not
+open a member or follow a segment, or a member of an `@group` `query` whose
+search failed. A member the registry does not list does not key such a result. Every other result has no
 key. Timeouts and fallbacks report nothing, for example a group `impact` whose
 local phase timed out (`local.error`) or a search that falls back from
 full-text to semantic results, so a missing key is not proof that the answer
