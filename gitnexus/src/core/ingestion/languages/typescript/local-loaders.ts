@@ -1243,8 +1243,13 @@ export function synthesizeTsLocalImports(
       }
       if (name.text === 'require' && !owner) ambientLoaderWritten = true;
       if (owner) bindingWrites.push({ node, scope: owner, name: name.text });
-      if (owner && opaqueParameters.get(owner)?.has(canonical))
-        opaqueParameterWrites.add(rangeKey(rangeOf(name)));
+      if (opaqueParameters.size > 0) {
+        // An escaped spelling and the plain one name one variable: find the owner by canonical name.
+        escaped ??= indexEscapedNames(scopes.values());
+        const paramOwner = bindingOwner(scope, canonical, escaped);
+        if (paramOwner && opaqueParameters.get(paramOwner)?.has(canonical))
+          opaqueParameterWrites.add(rangeKey(rangeOf(name)));
+      }
     }
   }
   for (const owners of mutableBindings.values()) {

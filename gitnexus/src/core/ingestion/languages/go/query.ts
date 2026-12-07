@@ -235,13 +235,18 @@ const GO_SCOPE_QUERY = `
   left: (expression_list (identifier) @type-binding.name)
   right: (expression_list (identifier) @type-binding.type)) @type-binding.alias
 
-;; Type bindings — variable alias var form (var x = y)
+;; Type bindings — variable alias var form (var x = y). Not when the spec
+;; writes its type (var x T = y), which the explicit var type pattern binds.
 (var_spec
+  !type
   name: (identifier) @type-binding.name
   value: (expression_list (identifier) @type-binding.type)) @type-binding.alias
 
-;; Type bindings — call-return var form (var x = Func())
+;; Type bindings — call-return var form (var x = Func()). Not when the spec
+;; writes its type (var x T = Func()): the explicit var type pattern binds that,
+;; and the callee's return type must not replace it.
 (var_spec
+  !type
   name: (identifier) @type-binding.name
   value: (expression_list (call_expression
     function: (identifier) @type-binding.type))) @type-binding.call-return

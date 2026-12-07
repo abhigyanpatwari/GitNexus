@@ -96,7 +96,10 @@ export function interpretGoTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   };
 }
 
-const GO_WORD_CHAR_RE = /[\p{L}\p{Nd}_]/u;
+// A character of an identifier. Reads go by UTF-16 unit, so half of a
+// supplementary letter (`𐐀`) counts too: outside strings, which the reads
+// skip, Go allows such a character only in an identifier.
+const GO_WORD_CHAR_RE = /[\p{L}\p{Nd}_\uD800-\uDFFF]/u;
 const GO_SPACE_RE = /\s/;
 
 /** `text` ends with the keyword `keyword`, not with a longer identifier. */

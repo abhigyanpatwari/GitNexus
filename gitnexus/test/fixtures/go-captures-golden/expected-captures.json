@@ -20,8 +20,8 @@
     "digest": "58bed05b21968f435b9c9abaa71602fdc0544724ef43e71d9eb6bdece4d5bfe1"
   },
   "go-assignment-chain/cmd/main.go": {
-    "captureGroups": 54,
-    "digest": "20bd8f7fafe8a0a1cf2c0ba69b13a8da430bb3a891fff484e66ec444d04ddc65"
+    "captureGroups": 50,
+    "digest": "384829f52810fc75ed292a98c3fdb92a985c84954555cca13ec9d3f288107bfc"
   },
   "go-assignment-chain/models/repo.go": {
     "captureGroups": 8,
@@ -172,8 +172,8 @@
     "digest": "a10c68642a9f4390765ea4679edeb38af54414e0d05d53f54161c3ff74976090"
   },
   "go-interface-decorator-dispatch/repo.go": {
-    "captureGroups": 114,
-    "digest": "89ed353c77569c8b92a05a207013afe9b25763ac2726e23c72d3c4e5dfaedbf4"
+    "captureGroups": 113,
+    "digest": "532132b6e3269854bf1967cdb7c864b586f3e823ee9daffda10a465902594856"
   },
   "go-interface-field-dispatch/internal/handlers/orders.go": {
     "captureGroups": 22,
@@ -324,8 +324,8 @@
     "digest": "c00fe49983ed36e5af137f9c6b230256b957b84ff92c0590535a040edaa1dde0"
   },
   "go-nullable-receiver/cmd/main.go": {
-    "captureGroups": 27,
-    "digest": "f629596a4e649b246f3e900a41f53030d5bdffcdfc42bfd731fcbc22fc0bd692"
+    "captureGroups": 25,
+    "digest": "9d08638d66afbfdda8b30080e7ed2e22fcb33ab1f69661b49472cf53c56316e4"
   },
   "go-nullable-receiver/models/repo.go": {
     "captureGroups": 8,

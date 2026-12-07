@@ -1719,9 +1719,60 @@ function writtenTypeAt(node: SyntaxNode, name: string): string | undefined {
       patternBinds(owner.childForFieldName('item'), name, true)
     )
       return loopVariableType(owner);
-    if (shadowsAt(owner, child, name)) return undefined;
+    if (shadowsAt(owner, child, name)) {
+      // `if let users` / `guard let users = users`: the unwrapped value of a
+      // plain name, read where the statement reads it.
+      const stmt =
+        owner.type === 'if_statement' ? owner : lastDeclarationBefore(owner, child, name);
+      const source = stmt === null ? undefined : optionalAliasSource(stmt, name);
+      if (source === undefined) return undefined;
+      const written = writtenTypeAt(stmt!, source);
+      const unwrapped = unwrapOptional(written === undefined ? undefined : { written });
+      return unwrapped !== undefined && 'written' in unwrapped ? unwrapped.written : undefined;
+    }
   }
   return undefined;
+}
+
+/** The last guard of block `owner` before `child` that declares `name`; `null` for any other declaration. */
+function lastDeclarationBefore(
+  owner: SyntaxNode,
+  child: SyntaxNode,
+  name: string,
+): SyntaxNode | null {
+  if (owner.type !== 'statements') return null;
+  for (let i = owner.namedChildCount - 1; i >= 0; i--) {
+    const stmt = owner.namedChild(i);
+    if (stmt === null || stmt.startIndex >= child.startIndex) continue;
+    if (!namesDeclaredAfter(stmt).includes(name)) continue;
+    return stmt.type === 'guard_statement' ? stmt : null;
+  }
+  return null;
+}
+
+/**
+ * The plain name an `if let` / `guard let` clause binding `name` unwraps:
+ * `name` itself for a shorthand clause (`let users`), else the bare name of
+ * its value (`let list = users`). `undefined` for a written type, any other
+ * value, or when another clause of the statement binds either name.
+ */
+function optionalAliasSource(stmt: SyntaxNode, name: string): string | undefined {
+  const bound = headerBoundNames(stmt);
+  if (bound.filter((n) => n === name).length !== 1) return undefined;
+  const id = stmt.childrenForFieldName('bound_identifier').find((n) => n.text === name);
+  if (id === undefined) return undefined;
+  const ends = (node: SyntaxNode | null): boolean =>
+    node === null ||
+    node.type === ',' ||
+    node.type === '{' ||
+    node.type === 'else' ||
+    node.type === 'statements';
+  const next = id.nextSibling;
+  if (ends(next)) return name;
+  if (next?.type !== '=') return undefined;
+  const value = next.nextSibling;
+  if (value?.type !== 'simple_identifier' || !ends(value.nextSibling)) return undefined;
+  return value.text === name || !bound.includes(value.text) ? value.text : undefined;
 }
 
 /**

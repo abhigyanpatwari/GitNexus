@@ -302,4 +302,46 @@ type Shapes interface {
       { name: 'Touch', returns: undefined },
     ]);
   });
+
+  it('a var spec that writes its type binds only that type, grouped or not', () => {
+    // The callee's return type (or an aliased variable's type) must not
+    // compete with the written type: on equal strength the later fact wins.
+    const src = `
+package main
+
+func f(src Impl) {
+  var a Iface = newImpl()
+  var (
+    b Iface = newImpl()
+    c Iface = src
+  )
+  var d = newImpl()
+  var (
+    e = src
+  )
+}
+`;
+    const bindings = emitGoScopeCaptures(src, 'main.go')
+      .filter(
+        (m) => m['@type-binding.name'] !== undefined && m['@type-binding.parameter'] === undefined,
+      )
+      .map((m) => {
+        const kind = Object.keys(m).find(
+          (k) =>
+            k.startsWith('@type-binding.') &&
+            k !== '@type-binding.name' &&
+            k !== '@type-binding.type',
+        );
+        return `${m['@type-binding.name']!.text}:${kind}:${m['@type-binding.type']!.text}`;
+      })
+      .sort();
+
+    expect(bindings).toEqual([
+      'a:@type-binding.assignment:Iface',
+      'b:@type-binding.assignment:Iface',
+      'c:@type-binding.assignment:Iface',
+      'd:@type-binding.call-return:newImpl',
+      'e:@type-binding.alias:src',
+    ]);
+  });
 });

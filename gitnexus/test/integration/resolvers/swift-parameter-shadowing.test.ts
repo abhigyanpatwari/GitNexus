@@ -312,6 +312,9 @@ func guardShorthandArray(_ users: [User]?) { guard let users else { return }; us
 func commaShorthandArray(_ users: [User]?) { if let users, ok(User()) { users.save() } }
 func ifShorthandSet(_ users: Set<User>?) { if let users { users.save() } }
 func ifShorthandGenericArray(_ users: Array<User>?) { if let users { users.save() } }
+func ifShorthandArrayLoop(_ users: [User]?) { if let users { for u in users { u.save() } } }
+func guardShorthandArrayLoop(_ users: [User]?) { guard let users else { return }; for u in users { u.save() } }
+func ifExplicitArrayLoop(_ users: [User]?) { if let users = users { for u in users { u.save() } } }
 class Box<T> { func open() {} }
 func ifShorthandBox(_ b: Box<User>?) { if let b { b.open() } }
 func guardShorthandBox(_ b: Box<User>?) { guard let b else { return }; b.open() }
@@ -963,6 +966,23 @@ const ROWS: readonly Row[] = [
     name: 'a shorthand last if-let clause over an optional Array<T> parameter never takes the element type',
     caller: 'ifShorthandGenericArray',
     targets: [],
+  },
+  {
+    // The clause hides the parameter's element binding, but a loop over the
+    // unwrapped name still iterates the array.
+    name: 'a loop over a shorthand if-let of an optional array parameter takes its element',
+    caller: 'ifShorthandArrayLoop',
+    targets: ['User.save'],
+  },
+  {
+    name: 'a loop over a shorthand guard-let of an optional array parameter takes its element',
+    caller: 'guardShorthandArrayLoop',
+    targets: ['User.save'],
+  },
+  {
+    name: 'a loop over an explicit if-let of an optional array parameter takes its element',
+    caller: 'ifExplicitArrayLoop',
+    targets: ['User.save'],
   },
   {
     // A generic parameter binds its base type (`Box`), which is already the

@@ -620,6 +620,15 @@ describe('emitTsScopeCaptures — type bindings', () => {
       ['z', 7],
     ]);
   });
+
+  it('drops the type facts of a write that spells the destructured parameter differently', () => {
+    // An escaped name and its plain spelling are one variable (#4483).
+    const facts = [
+      String.raw`function f({ \u0078 }: { x: Base }) { x = new Sub(); }`,
+      String.raw`function f({ x }: { x: Base }) { \u0078 = new Sub(); }`,
+    ].flatMap((src) => emitTsScopeCaptures(src, 'test.ts').filter((m) => m['@type-binding.name']));
+    expect(facts).toEqual([]);
+  });
 });
 
 describe('emitTsScopeCaptures — references', () => {

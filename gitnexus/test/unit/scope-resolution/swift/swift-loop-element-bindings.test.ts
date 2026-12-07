@@ -67,6 +67,28 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       ]);
     });
 
+    // An optional binding of an optional array parameter unwraps it, so a loop
+    // over the bound name iterates the array.
+    it.each([
+      ['if let xs { for u in xs { u.save() } }'],
+      ['if let xs = xs { for u in xs { u.save() } }'],
+      ['if let ys = xs { for u in ys { u.save() } }'],
+      ['if let xs, true { for u in xs { u.save() } }'],
+      ['guard let xs else { return }\n  for u in xs { u.save() }'],
+      ['guard let ys = xs else { return }\n  for u in ys { u.save() }'],
+    ])('binds the element of an unwrapped optional array: %s', (loop) => {
+      expect(loopBinding('[User]?', loop)).toEqual(['@type-binding.annotation', 'User', 'User']);
+    });
+
+    it.each([
+      // The else branch does not see the binding; the parameter is still optional.
+      ['if let xs { } else { for u in xs { u.save() } }'],
+      // A clause whose value is not a plain name is not followed.
+      ['if let xs = xs.first { for u in xs { u.save() } }'],
+    ])('declines a loop not over an unwrapped optional array: %s', (loop) => {
+      expect(loopBinding('[User]?', loop)).toBeNull();
+    });
+
     it('binds a loop variable that reuses the collection name to its element', () => {
       const match = emitSwiftScopeCaptures(
         'func f(_ xs: [User]) {\n  for xs in xs { xs.save() }\n}\n',
