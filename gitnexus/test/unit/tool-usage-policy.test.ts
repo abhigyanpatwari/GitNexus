@@ -14,12 +14,13 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { generateAIContextFiles, generateGitNexusContent } from '../../src/cli/ai-context.js';
 import {
-  DEFAULT_POLICY_RUNNER,
-  DEFAULT_POLICY_RUNNER_PATH,
   mcpServerInstructions,
+  regressionReviewGuidance,
   renderToolUsagePolicy,
 } from '../../src/mcp/tool-usage-policy.js';
 
+const DEFAULT_POLICY_RUNNER_PATH = '.gitnexus/run.cjs';
+const DEFAULT_POLICY_RUNNER = `node ${DEFAULT_POLICY_RUNNER_PATH}`;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.resolve(HERE, '../../src');
 const STATS = { files: 7, nodes: 50, edges: 100, communities: 2, clusters: 3, processes: 5 };
@@ -102,9 +103,7 @@ describe('tool-usage policy source', () => {
       defaultBranch: 'main',
     });
     expect(policySection(GOLDEN.default)).toBe(baseline);
-    const serverPolicy = renderToolUsagePolicy({
-      showRepoSelector: true,
-    });
+    const serverPolicy = renderToolUsagePolicy({});
     expect(mcpServerInstructions().endsWith(`\n\n${serverPolicy}`)).toBe(true);
     expect(mcpServerInstructions()).not.toContain('## Resources');
     expect(mcpServerInstructions()).not.toContain('## CLI');
@@ -133,8 +132,16 @@ describe('tool-usage policy source', () => {
       'explain',
     ]);
     for (const [, tool, args] of examples) {
-      expect(args, tool).toContain('repo: "<checkout path>"');
+      expect(args, tool).toContain('repo: "<repo>"');
     }
+  });
+
+  it('keeps the merge-base SHA and a quoted server selector in separate compare arguments', () => {
+    const selector = JSON.stringify('/srv/Team "Apps"/service');
+    const review = regressionReviewGuidance('release', undefined, selector);
+    expect(review).toContain(
+      `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: ${selector}})`,
+    );
   });
 
   it('keeps local CLI commands tied to the runner recorded for the checkout', () => {
@@ -147,7 +154,8 @@ describe('tool-usage policy source', () => {
   });
 
   it('keeps the policy bullets in the shared module only', () => {
-    const bullet = 'MUST run impact before code/config/test edits.';
+    // The generator recognizes old bullet prefixes when migrating retained blocks.
+    const bullet = 'Never substitute grep for graph analysis. Docs-only exempt.';
     const policy = readFileSync(path.join(SRC, 'mcp/tool-usage-policy.ts'), 'utf8');
     const aiContext = readFileSync(path.join(SRC, 'cli/ai-context.ts'), 'utf8');
     const server = readFileSync(path.join(SRC, 'mcp/server.ts'), 'utf8');

@@ -254,8 +254,7 @@ jobs:
       contents: read
       actions: read
       pull-requests: read
-      # ci.yml declares a PR-only SonarQube caller. Test jobs retain contents: read.
-      id-token: write
+      checks: read
 
   # ── Phase 4: publish to npm + push refs (RC path) ──────────────────────────
   # INVARIANT: `timeout-minutes` MUST stay below the App-token TTL (~60 min
@@ -306,7 +305,7 @@ jobs:
       - name: Mint GitHub App token (RC)
         if: needs.route.outputs.mode == 'rc'
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           # `client-id` is the renamed input that supersedes the deprecated
           # `app-id` in v3.x. The action accepts the App's numeric ID or
@@ -702,6 +701,7 @@ jobs:
             ../.claude-plugin/marketplace.json \
             ../gitnexus-claude-plugin/.codex-plugin/plugin.json \
             ../.agents/plugins/marketplace.json \
+            ../gitnexus-claude-plugin/.mcp.json \
             ../gitnexus-factory-plugin/.factory-plugin/plugin.json \
             ../gitnexus-factory-plugin/mcp.json \
             ../.factory-plugin/marketplace.json \
