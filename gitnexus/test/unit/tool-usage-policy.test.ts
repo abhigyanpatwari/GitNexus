@@ -111,14 +111,16 @@ describe('tool-usage policy source', () => {
     expect(mcpServerInstructions()).not.toContain('Spring Actuator');
   });
 
-  it('shows the selected checkout in every repository-scoped server example', () => {
+  it('uses the server selector when the client and server have different checkout paths', () => {
     const instructions = mcpServerInstructions();
-    expect(instructions).toContain('list_repos');
-    expect(instructions).toContain(
-      'Apply the following policy only when the current checkout appears in the result.',
-    );
-    expect(instructions.indexOf('only when the current checkout')).toBeLessThan(
-      instructions.indexOf('## Always Do'),
+    const [discovery] = instructions.split('## Always Do');
+    expect(discovery).toContain('Call `list_repos` on this server');
+    expect(discovery).toContain('only to the matching indexed repository');
+    expect(discovery).toContain('match the Git remote (`remoteUrl`)');
+    expect(discovery).toContain('`branch` or `lastCommit`');
+    expect(discovery).toContain('ask which listed repository to use');
+    expect(discovery).toContain(
+      'replace `<repo>` with the selected entry’s server path or unique name',
     );
     const examples = [
       ...instructions.matchAll(/`(impact|detect_changes|query|context|explain)\(\{([^}]+)\}\)`/g),

@@ -113,9 +113,11 @@ When a repo contains an `.agents/` directory, the standard and generated skills 
 
 ## Server instructions
 
-The `initialize` response includes `instructions`: the Always Do / Never Do tool-usage policy. It tells the model to run `impact` before an edit, run `detect_changes` before a commit, treat `risk: UNKNOWN` as unresolved, and prefer `query`, `context`, and `impact` over text search. Hosts that honor server instructions, including Claude Code and Cursor, surface that field to the model for the session.
+The `initialize` response includes the Always Do / Never Do tool-usage policy in `instructions`. It tells the model to run `impact` before an edit, run `detect_changes` before a commit, treat `risk: UNKNOWN` as unresolved, and prefer `query`, `context`, and `impact` over text search. Hosts that honor server instructions, including Claude Code and Cursor, surface that field to the model for the session.
 
-`gitnexus analyze` writes the same policy into the managed block in `AGENTS.md` and `CLAUDE.md`. Both copies are rendered from `gitnexus/src/mcp/tool-usage-policy.ts`, so a wording change reaches the server and the next analyze together. The server uses the default project-local runner (`node .gitnexus/run.cjs`) and asks clients to determine the selected repository's target branch. Per-index `--pdg` and Spring Actuator lines stay in the file block when that index was built with them. Symbol counts, resource links, and the skills table stay in the file block.
+Call `list_repos` on the connected server to identify the repository the policy applies to. A shared filesystem allows a path match. Across mounts or machines, match the Git remote and use the branch or indexed commit to distinguish checkouts. For example, a client at `/client/GitNexus` might match a server entry named `gitnexus-release` at `/srv/gitnexus`. Pass the listed server path or unique name as `repo` in subsequent MCP calls. If the match is unclear, ask which listed entry to use. Git diff scopes use the server checkout.
+
+The server gives MCP tool examples and asks clients to determine the selected repository’s target branch. `gitnexus analyze` uses the same policy renderer in `gitnexus/src/mcp/tool-usage-policy.ts` for the managed blocks in `AGENTS.md` and `CLAUDE.md`. These files also show local shell commands using the checkout’s runner, such as `node .gitnexus/run.cjs`. They include the configured target branch, any enabled PDG or Spring Actuator guidance, symbol counts when enabled, resource links, and the skills table when available.
 
 The field is always sent. With `GITNEXUS_MCP_READ_ONLY=1`, the server describes `rename` as preview-only.
 

@@ -91,8 +91,12 @@ export function renderToolUsagePolicy(opts: ToolUsagePolicyOptions): string {
 - NEVER commit before MCP/CLI graph change analysis.`;
 }
 
-const SERVER_INSTRUCTIONS_PREAMBLE =
-  'Call `list_repos`. Apply the following policy only when the current checkout appears in the result. Replace `<repo>` with its listed path. Use these MCP examples through this connection.';
+const SERVER_INSTRUCTIONS_PREAMBLE = [
+  'Call `list_repos` on this server. Apply this policy only to the matching indexed repository.',
+  'On a shared filesystem, match the checkout path. For a remote server or container, match the Git remote (`remoteUrl`) and use `branch` or `lastCommit` to distinguish checkouts.',
+  'If the match is unclear, ask which listed repository to use.',
+  'In the MCP calls below, replace `<repo>` with the selected entry’s server path or unique name. Git diff scopes read changes in that server checkout.',
+].join(' ');
 
 /**
  * `instructions` for the MCP initialize result.
