@@ -31,6 +31,7 @@ const UNINFORMATIVE_DESTRUCTURE_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 const NON_OBJECT_UTILITY_RE = /^(?:Partial|Required|Pick|Omit|Record)<.+>$/;
+const STRUCTURAL_OR_LITERAL_RE = /^[{['"`]/;
 export const JS_IDENT_PART = '[$_\\p{ID_Start}][$\\p{ID_Continue}]*';
 const SIMPLE_IDENT_RE = new RegExp(`^${JS_IDENT_PART}$`, 'u');
 
@@ -174,8 +175,7 @@ export function normalizeDestructureParamType(rawType: string): string | null {
     UNINFORMATIVE_DESTRUCTURE_TYPES.has(trimmed) ||
     trimmed.includes('=>') ||
     trimmed.includes('&') ||
-    trimmed.startsWith('{') ||
-    trimmed.startsWith('[')
+    STRUCTURAL_OR_LITERAL_RE.test(trimmed)
   ) {
     return null;
   }
@@ -193,8 +193,13 @@ export function normalizeDestructureParamType(rawType: string): string | null {
   // Transparent Readonly<T> preserves properties; Promise/Array/Set wrappers do not.
   const readonlyInner = /^Readonly<([^<>]+)>$/.exec(single);
   const candidate = readonlyInner ? readonlyInner[1].trim() : single;
-  if (UNINFORMATIVE_DESTRUCTURE_TYPES.has(candidate) || reducesToContainedType(candidate))
+  if (
+    UNINFORMATIVE_DESTRUCTURE_TYPES.has(candidate) ||
+    STRUCTURAL_OR_LITERAL_RE.test(candidate) ||
+    reducesToContainedType(candidate)
+  ) {
     return null;
+  }
   return candidate;
 }
 

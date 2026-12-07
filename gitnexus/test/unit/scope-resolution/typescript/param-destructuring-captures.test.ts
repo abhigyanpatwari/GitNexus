@@ -393,4 +393,29 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
       constructor: true,
     });
   });
+
+  it('ignores delimiters inside quoted JSDoc string-literal types without binding literal names', () => {
+    const src = `
+      /**
+       * @param {{ mode: "a,b", semi: 'x;y', brace: "a}b", esc: "p\\"q,r", opt: "k" | null, address: Address }} opts
+       */
+      function quotedOk({ mode, semi, brace, esc, opt, address }) {}
+
+      /** @param {{ bad: "unclosed, ignored: Address }} opts */
+      function quotedUnclosed({ bad, ignored }) {}
+    `;
+    const bindings = typeBindings(emitJsScopeCaptures(src, 'sample.js'));
+    expect(bindings).toContainEqual({
+      name: 'address',
+      type: 'Address',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(
+      bindings.some((b) =>
+        ['mode', 'semi', 'brace', 'esc', 'opt', 'bad', 'ignored'].includes(b.name),
+      ),
+    ).toBe(false);
+  });
 });

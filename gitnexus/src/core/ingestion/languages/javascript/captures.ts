@@ -273,6 +273,22 @@ function hasValidBraceCloseFollow(text: string, closeIdx: number): boolean {
   return text[after] !== '}' && text[after] !== '{';
 }
 
+function scanQuotedLiteralEnd(text: string, openIdx: number): number | null {
+  const quote = text[openIdx];
+  for (let i = openIdx + 1; i < text.length; i++) {
+    if (text[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (text[i] === quote) return i;
+  }
+  return null;
+}
+
+function isQuoteChar(ch: string): boolean {
+  return ch === '"' || ch === "'" || ch === '`';
+}
+
 /**
  * Scan balanced `{...}` braces starting at `openIdx`. Rejects unbalanced
  * delimiters or malformed extra closing braces (`{{ a: A }}} opts`) cleanly.
@@ -284,6 +300,12 @@ function extractBalancedBraces(
   let depth = 0;
   for (let i = openIdx; i < text.length; i++) {
     const ch = text[i];
+    if (isQuoteChar(ch)) {
+      const endQuote = scanQuotedLiteralEnd(text, i);
+      if (endQuote === null) return null;
+      i = endQuote;
+      continue;
+    }
     if (ch === '{') depth++;
     else if (ch === '}') depth--;
     if (depth < 0) return null;
@@ -373,6 +395,12 @@ function scanRecordValueEnd(inner: string, start: number): number | null {
   const counts: DelimCounts = { brace: 0, angle: 0, paren: 0, bracket: 0 };
   for (let i = start; i < inner.length; i++) {
     const ch = inner[i];
+    if (isQuoteChar(ch)) {
+      const endQuote = scanQuotedLiteralEnd(inner, i);
+      if (endQuote === null) return null;
+      i = endQuote;
+      continue;
+    }
     if (isAtTopDelim(counts) && (ch === ',' || ch === ';')) return i;
     if (!stepRecordDelimiters(ch, counts)) return null;
   }
