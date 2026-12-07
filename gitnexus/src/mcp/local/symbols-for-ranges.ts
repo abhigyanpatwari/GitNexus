@@ -273,28 +273,41 @@ const strictlyInside = (inner: SymbolRow, outer: SymbolRow) =>
 const byPosition = (a: SymbolRow, b: SymbolRow) =>
   a.startLine - b.startLine || b.endLine - a.endLine || compareCodeUnits(a.id, b.id);
 
+/** First index in `[low, high)` whose `endLine` is at most `maxEnd` (`endLine` is descending). */
+function firstEndingAtMost(sorted: SymbolRow[], low: number, high: number, maxEnd: number): number {
+  let l = low;
+  let r = high;
+  while (l < r) {
+    const mid = (l + r) >>> 1;
+    if (sorted[mid].endLine > maxEnd) l = mid + 1;
+    else r = mid;
+  }
+  return l;
+}
+
 /**
  * Does the range [lo, hi] touch a line of `sorted[i]` that no smaller symbol
- * covers? `sorted` is in `byPosition` order, so every symbol strictly inside
- * this one comes after it, and the scan stops at the first symbol that starts
- * past the clipped range. Disjoint siblings therefore cost one comparison
- * each instead of a pass over every hit. Lines are 0-based.
+ * covers? `sorted` is in `byPosition` order (`startLine` asc, `endLine` desc),
+ * so every symbol strictly inside this one comes after it, and each
+ * `startLine` group is processed in O(log n) via binary search rather than
+ * scanning identical-span or same-start ties linearly. Lines are 0-based.
  */
 function touchesOwnLines(sorted: SymbolRow[], i: number, lo: number, hi: number): boolean {
   const symbol = sorted[i];
   const from = Math.max(lo, symbol.startLine);
   const to = Math.min(hi, symbol.endLine);
   let next = from;
-  for (let j = i + 1; j < sorted.length && sorted[j].startLine <= to; j++) {
-    const other = sorted[j];
-    if (!strictlyInside(other, symbol)) continue;
-    // Starts only grow along `sorted`, so the clipped spans arrive in order.
-    if (Math.max(from, other.startLine) > next) return true;
-    next = Math.max(next, Math.min(to, other.endLine) + 1);
-    if (next > to) return false;
-    // `byPosition` orders ties in `startLine` by `endLine` descending, so no
-    // later row sharing `other.startLine` can open a gap or extend `next`.
-    j = startsAfter(sorted, other.startLine) - 1;
+  for (let j = i + 1; j < sorted.length && sorted[j].startLine <= to; ) {
+    const start = sorted[j].startLine;
+    const groupEnd = startsAfter(sorted, start);
+    const maxEnd = start === symbol.startLine ? symbol.endLine - 1 : symbol.endLine;
+    const k = firstEndingAtMost(sorted, j, groupEnd, maxEnd);
+    if (k < groupEnd) {
+      if (Math.max(from, start) > next) return true;
+      next = Math.max(next, Math.min(to, sorted[k].endLine) + 1);
+      if (next > to) return false;
+    }
+    j = groupEnd;
   }
   return next <= to;
 }
@@ -556,7 +569,12 @@ export function matchRangesToSymbols(
   resolutions: Map<string, PathResolution>,
   rows: SymbolRow[],
   maxMatchedRanges: number = MAX_OUTPUT_MATCHED_RANGES,
-): { symbols: MatchedSymbol[]; unmatched: UnmatchedRange[]; totalMatchedRanges: number } {
+): {
+  symbols: MatchedSymbol[];
+  unmatched: UnmatchedRange[];
+  totalSymbols: number;
+  totalMatchedRanges: number;
+} {
   const rowsByPath = new Map<string, SymbolRow[]>();
   for (const row of rows) {
     const list = rowsByPath.get(row.filePath) ?? [];
@@ -570,11 +588,26 @@ export function matchRangesToSymbols(
   }
 
   const matches = new Map<string, Match>();
+  const seenSymbolIds = new Set<string>();
   const unmatched: UnmatchedRange[] = [];
   const budget: AssociationBudget = { kept: 0, total: 0, cap: maxMatchedRanges };
   // Cache primary hits per `(indexedPath, lo, hi)` so duplicate ranges do not
   // repeat the overlap and own-lines work.
   const primaryCache = new Map<string, { row: SymbolRow; enclosing: SymbolRow[] }[] | null>();
+  const lookupPrimary = (indexedPath: string, lo: number, hi: number) => {
+    const cacheKey = `${indexedPath}\0${lo}\0${hi}`;
+    const cached = primaryCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const hits = hitsIn(indexedByPath.get(indexedPath), lo, hi);
+    const primary = hits.length === 0 ? null : primaryHits(hits, lo, hi, budget.kept < budget.cap);
+    primaryCache.set(cacheKey, primary);
+    // Track every distinct matched symbol id once per unique range so
+    // `totalSymbols` remains exact even after `budget.cap` stops adding rows.
+    if (primary !== null) {
+      for (const { row } of primary) seenSymbolIds.add(row.id);
+    }
+    return primary;
+  };
   for (const range of ranges) {
     const echo = {
       index: range.index,
@@ -597,13 +630,7 @@ export function matchRangesToSymbols(
     }
     const lo = toZeroBasedLine(range.startLine);
     const hi = toZeroBasedLine(range.endLine);
-    const cacheKey = `${resolution.indexedPath}\0${lo}\0${hi}`;
-    let primary = primaryCache.get(cacheKey);
-    if (primary === undefined) {
-      const hits = hitsIn(indexedByPath.get(resolution.indexedPath), lo, hi);
-      primary = hits.length === 0 ? null : primaryHits(hits, lo, hi, budget.kept < budget.cap);
-      primaryCache.set(cacheKey, primary);
-    }
+    const primary = lookupPrimary(resolution.indexedPath, lo, hi);
     if (primary === null) {
       unmatched.push({ ...echo, reason: 'no-symbol-in-range' });
       continue;
@@ -622,7 +649,12 @@ export function matchRangesToSymbols(
         a.startLine - b.startLine ||
         compareCodeUnits(a.id, b.id),
     );
-  return { symbols: sorted, unmatched, totalMatchedRanges: budget.total };
+  return {
+    symbols: sorted,
+    unmatched,
+    totalSymbols: seenSymbolIds.size,
+    totalMatchedRanges: budget.total,
+  };
 }
 
 export interface SymbolsTruncation {

@@ -7255,7 +7255,7 @@ export class LocalBackend {
       warnings,
       truncation: buildSymbolsTruncation(
         returnedSymbols,
-        matched.symbols.length,
+        matched.totalSymbols,
         matched.totalMatchedRanges,
         MAX_OUTPUT_MATCHED_RANGES,
       ),

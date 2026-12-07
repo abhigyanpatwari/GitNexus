@@ -355,6 +355,20 @@ describe('matchRangesToSymbols cost and definition', () => {
     expect(ownLinesOnly.matched.totalMatchedRanges).toBe(count);
     expect(ownLinesOnly.reads).toBeLessThan(count * 40);
 
+    // Identical-span ties [0, 10] repeated `count` times must also stay O(N log N).
+    const tieCounter = { n: 0 };
+    const identicalRows = Array.from({ length: count }, (_, i) =>
+      countingRow(`Function:src/a.ts:eq${i}`, 0, 10, tieCounter),
+    );
+    const identicalMatched = matchRangesToSymbols(
+      [range(0, file, 1, 11)],
+      resolved,
+      identicalRows,
+      0,
+    );
+    expect(identicalMatched.totalSymbols).toBe(count);
+    expect(tieCounter.n).toBeLessThan(count * 40);
+
     // 1,000 duplicate broad ranges reuse the cached primaryHits from the first
     // range instead of repeating the matching work 1,000 times.
     const once = probe(1, 500);
@@ -690,6 +704,24 @@ describe('matchedRanges association cap and truncation', () => {
       ),
     ).toEqual({
       matchedRanges: { returned: 3, total: 6 },
+    });
+  });
+
+  it('keeps totalSymbols exact when distinct symbols exceed maxMatchedRanges', () => {
+    const file = 'src/a.ts';
+    const resolved = new Map<string, PathResolution>([[file, { indexedPath: file }]]);
+    const rows = Array.from({ length: 5 }, (_, i) =>
+      row(`Function:src/a.ts:f${i}`, file, i * 2, i * 2),
+    );
+    const matched = matchRangesToSymbols([range(0, file, 1, 10)], resolved, rows, 3);
+    expect(matched.symbols).toHaveLength(3);
+    expect(matched.totalSymbols).toBe(5);
+    expect(matched.totalMatchedRanges).toBe(5);
+    expect(
+      buildSymbolsTruncation(matched.symbols, matched.totalSymbols, matched.totalMatchedRanges, 3),
+    ).toEqual({
+      symbols: { returned: 3, total: 5 },
+      matchedRanges: { returned: 3, total: 5 },
     });
   });
 
