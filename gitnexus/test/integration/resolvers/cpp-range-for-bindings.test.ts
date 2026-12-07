@@ -25,7 +25,9 @@
  * - a declaration in an if, switch, while, for or range-for header (an
  *   init-statement or a condition declaration) is the nearest one inside that
  *   statement and is not in effect after it;
- * - a type written on the loop variable is used when the source gives none.
+ * - a type written on the loop variable is used when the source gives none;
+ * - an element or loop variable type that names a template parameter in scope
+ *   where it is written gives no binding, even when a class shares its name.
  *
  * User, Address and Order share member names, so a wrong element type shows up
  * as a wrong target instead of a silent miss.
@@ -539,6 +541,44 @@ void Cabinet::Drawer::drawerLoop() {
 }
 `;
 
+// (n) An element type that names a template parameter in scope where it is
+// written is no class, even when a class shares its name: Box<Order> calls
+// Order::save. A member's type is read under its class's own parameters.
+const TEMPLATE_PARAMS = `#include "models.h"
+#include <vector>
+
+template <class User> struct Bin {
+    std::vector<User> items;
+    void binInClass() { for (auto& i : items) { i.save(); } }
+    void binOutOfLine();
+};
+
+template <class T> void Bin<T>::binOutOfLine() {
+    for (auto& i : items) { i.append(); }
+}
+
+template <class Item> struct Rack {
+    std::vector<User> items;
+    void definitionParam();
+};
+
+template <class User> void Rack<User>::definitionParam() {
+    for (auto& i : items) { i.before(); }
+}
+
+template <class User> void eachParam(std::vector<User> xs) {
+    for (auto& x : xs) { x.save(); }
+}
+
+template <class Order, class Range> void typedParam(Range xs) {
+    for (Order& o : xs) { o.append(); }
+}
+
+template <class Item> void realElement(std::vector<Order> xs) {
+    for (auto& x : xs) { x.save(); }
+}
+`;
+
 interface Row {
   readonly source: string;
   readonly member: string;
@@ -614,6 +654,13 @@ const ROWS: readonly Row[] = [
   { source: 'viaInline', member: 'before', targets: [m('User', 'before')] },
   { source: 'anonymous', member: 'after', targets: [m('User', 'after')] },
   { source: 'drawerLoop', member: 'append', targets: [m('Address', 'append')] },
+  // (n)
+  { source: 'binInClass', member: 'save', targets: [] },
+  { source: 'binOutOfLine', member: 'append', targets: [] },
+  { source: 'definitionParam', member: 'before', targets: [m('User', 'before')] },
+  { source: 'eachParam', member: 'save', targets: [] },
+  { source: 'typedParam', member: 'append', targets: [] },
+  { source: 'realElement', member: 'save', targets: [m('Order', 'save')] },
 ];
 
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.CPlusPlus))(
@@ -633,6 +680,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CPlusPlus))(
       'headers.cpp': HEADERS,
       'qualified.cpp': QUALIFIED,
       'scoped.cpp': SCOPED,
+      'template_params.cpp': TEMPLATE_PARAMS,
     });
 
     it.each(ROWS)('$member called from $source reaches $targets', ({ source, member, targets }) => {

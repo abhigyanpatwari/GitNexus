@@ -169,11 +169,19 @@ function innerDeclarator(decl: TsNode): TsNode | null {
  * The loop variable's type name: the element type of the range source's
  * nearest declaration when that is a container whose type is written out,
  * otherwise the type written on the loop variable itself.
+ *
+ * A type that names a template parameter in scope where it is written
+ * (`template <class Item> ... std::vector<Item>`) is no class, even when a
+ * class shares its name, so it gives no type.
  */
 function loopVariableType(rangeNode: TsNode, source: TsNode): string | null {
   const sourceVarName = extractSourceVarName(source);
-  const sourceType = sourceVarName === null ? undefined : findDeclaredType(source, sourceVarName);
-  const elementType = sourceType === undefined ? null : extractCppElementType(sourceType);
+  const declared = sourceVarName === null ? undefined : findDeclaredType(source, sourceVarName);
+  const element = declared === undefined ? null : elementArgument(declared.type);
+  const elementType =
+    element === null || declared === undefined || namesTemplateParameter(element, declared.scope)
+      ? null
+      : stripTypeDecorations(element);
   return elementType ?? explicitLoopVariableType(rangeNode);
 }
 
@@ -181,7 +189,32 @@ function loopVariableType(rangeNode: TsNode, source: TsNode): string | null {
 function explicitLoopVariableType(rangeNode: TsNode): string | null {
   const typeNode = rangeNode.childForFieldName('type');
   if (typeNode === null || typeNode.type === 'placeholder_type_specifier') return null;
+  if (namesTemplateParameter(typeNode.text, rangeNode)) return null;
   return stripTypeDecorations(typeNode.text);
+}
+
+/**
+ * Whether `typeText` (`Item`, `const Item&`, `typename Item::value_type`)
+ * starts with a template parameter in scope at `at`: one of an enclosing
+ * template or a template lambda. A leading `::` names a namespace-scope class.
+ */
+function namesTemplateParameter(typeText: string, at: TsNode): boolean {
+  const head = /^(?:(?:const|volatile|typename)\s+)*([A-Za-z_]\w*)/.exec(typeText.trim())?.[1];
+  if (head === undefined) return false;
+  for (let node: TsNode | null = at; node !== null; node = node.parent) {
+    const list =
+      node.type === 'template_declaration'
+        ? node.childForFieldName('parameters')
+        : node.type === 'lambda_expression'
+          ? (namedChildren(node).find((child) => child.type === 'template_parameter_list') ?? null)
+          : null;
+    if (list === null) continue;
+    const names = namedChildren(list).map((param) =>
+      templateParameterSpelling(param)?.replace(/\.\.\.$/, ''),
+    );
+    if (names.includes(head)) return true;
+  }
+  return false;
 }
 
 /**
@@ -199,7 +232,7 @@ function explicitLoopVariableType(rangeNode: TsNode): string | null {
  * variable) is returned as-is, so an outer same-named declaration is never
  * used instead.
  */
-function findDeclaredType(node: TsNode, name: string): string | undefined {
+function findDeclaredType(node: TsNode, name: string): DeclaredType | undefined {
   let inner = node;
   for (let scope = node.parent; scope !== null; scope = scope.parent) {
     const found = declaredTypeIn(scope, inner, name);
@@ -240,21 +273,29 @@ const HEADER_SCOPE_TYPES: ReadonlySet<string> = new Set([
   'for_range_loop',
 ]);
 
+/** A declaration's written type and a node of the scope it is declared in. */
+interface DeclaredType {
+  readonly type: string;
+  readonly scope: TsNode;
+}
+
 /** The type `scope` itself declares for `name`, seen from its child `inner`. */
-function declaredTypeIn(scope: TsNode, inner: TsNode, name: string): string | undefined {
-  if (BLOCK_TYPES.has(scope.type)) return variableTypeIn(scope, name, inner.startIndex);
+function declaredTypeIn(scope: TsNode, inner: TsNode, name: string): DeclaredType | undefined {
+  const at = (type: string | undefined): DeclaredType | undefined =>
+    type === undefined ? undefined : { type, scope };
+  if (BLOCK_TYPES.has(scope.type)) return at(variableTypeIn(scope, name, inner.startIndex));
   if (MEMBER_LIST_TYPES.has(scope.type) || NAMESPACE_TYPES.has(scope.type)) {
-    return variableTypeIn(scope, name);
+    return at(variableTypeIn(scope, name));
   }
   if (HEADER_SCOPE_TYPES.has(scope.type)) {
     // A range-for's own variable is declared after its init-statement, so it
     // is the nearer of the two for the body.
     const loopVariable =
       scope.type === 'for_range_loop' ? enclosingLoopVariableType(scope, inner, name) : undefined;
-    return loopVariable ?? headerVariableType(scope, name, inner.startIndex);
+    return at(loopVariable ?? headerVariableType(scope, name, inner.startIndex));
   }
   if (!FUNCTION_LIKE_TYPES.has(scope.type)) return undefined;
-  return parameterType(scope, name) ?? outOfLineMemberType(scope, name);
+  return at(parameterType(scope, name)) ?? outOfLineMemberType(scope, name);
 }
 
 /**
@@ -395,7 +436,7 @@ function parameterType(fn: TsNode, name: string): string | undefined {
  * both arms of an `#if`), a member any of them declares gets no type rather
  * than one of theirs.
  */
-function outOfLineMemberType(fn: TsNode, name: string): string | undefined {
+function outOfLineMemberType(fn: TsNode, name: string): DeclaredType | undefined {
   const qualifier = outOfLineQualifier(fn);
   if (qualifier === undefined) return undefined;
   const enclosing = qualifier.global ? [] : scopePath(fn);
@@ -408,8 +449,12 @@ function outOfLineMemberType(fn: TsNode, name: string): string | undefined {
     const matches = classes.filter((candidate) => pathMatches(candidate.path, target, 0, 0));
     if (matches.length === 0) continue;
     const types = matches.map((candidate) => variableTypeIn(candidate.body, name));
-    if (types.length === 1) return types[0];
-    return types.some((type) => type !== undefined) ? '' : undefined;
+    // The member's type is read in its class, under the class's own
+    // template parameters, not the definition's.
+    if (types.length === 1) {
+      return types[0] === undefined ? undefined : { type: types[0], scope: matches[0].body };
+    }
+    return types.some((type) => type !== undefined) ? { type: '', scope: fn } : undefined;
   }
   return undefined;
 }
@@ -695,18 +740,18 @@ function extractSourceVarName(right: TsNode): string | null {
 }
 
 /**
- * Extract the element type from a C++ container type string.
+ * The element type argument of a C++ container type string, as written.
  *
  * Examples:
  *   - `vector<User>` → `User`
- *   - `std::vector<User>` → `User`
+ *   - `std::vector<const ns::User*>` → `const ns::User*`
  *   - `map<std::string, User>` → `User` (last template arg)
  *   - `map<string, User>` → `User`
  *
  * For structured bindings with maps, the last template arg is the value type.
  * For vectors/sets, the first (and only) template arg is the element type.
  */
-function extractCppElementType(rawType: string): string | null {
+function elementArgument(rawType: string): string | null {
   // Find the outermost template argument list
   const ltIdx = rawType.indexOf('<');
   if (ltIdx === -1) return null;
@@ -731,7 +776,7 @@ function extractCppElementType(rawType: string): string | null {
     }
   }
 
-  return lastArg === '' ? null : stripTypeDecorations(lastArg);
+  return lastArg === '' ? null : lastArg;
 }
 
 /** `const ns::User&` → `User`: drop const, pointer/reference marks and the namespace prefix. */
