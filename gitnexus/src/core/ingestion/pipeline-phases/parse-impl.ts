@@ -109,7 +109,7 @@ import {
 } from '../route-extractors/fastapi-router-prefixes.js';
 import { normalizeExtractedRoutePath } from '../route-extractors/route-path.js';
 import { resolveOperands } from '../route-extractors/python-const-resolver.js';
-import type { ModuleConstants } from '../route-extractors/constant-resolver.js';
+import type { ModuleConstants, RepoConstants } from '../route-extractors/constant-resolver.js';
 import { prepareRouteConstantsByProvider, runPostParseHooks } from '../language-provider.js';
 import {
   resolveInheritedSpringRoutes,
@@ -429,6 +429,24 @@ export function handleWorkerStartupFailure(err: Error): never {
       `worker-startup regression as a 2-hour "stuck" run in #1741). Fix:\n` +
       `  • ${fixHint}`,
   );
+}
+
+function resolveDecoratorRoutePath(
+  route: ExtractedDecoratorRoute,
+  constants: RepoConstants,
+): ExtractedDecoratorRoute | null {
+  if (route.routePathExpr === undefined) return route;
+  if (!route.routePathOperands) return null;
+  const fold = getProviderForFile(route.filePath)?.foldRoutePathOperands ?? resolveOperands;
+  const routePath = fold(route.filePath, route.routePathOperands, constants);
+  if (routePath === null || (routePath === '' && route.emptyPathTarget === 'unresolved'))
+    return null;
+  const resolved = { ...route, routePath };
+  if (routePath === '' && route.emptyPathTarget === 'file') {
+    delete resolved.handlerName;
+    delete resolved.handlerRange;
+  }
+  return resolved;
 }
 
 /**
@@ -1649,28 +1667,11 @@ export async function runChunkedParseAndResolve(
   }
   if (allDecoratorRoutes.some((dr) => dr.routePathExpr !== undefined)) {
     const resolvedRoutes: ExtractedDecoratorRoute[] = [];
-    let skipped = 0;
-    for (const dr of allDecoratorRoutes) {
-      if (dr.routePathExpr === undefined) {
-        resolvedRoutes.push(dr);
-        continue;
-      }
-      // Provider-driven fold (#2980): languages with qualified-ref semantics
-      // (Java `ApiPaths.X` / `com.example.ApiPaths.X`) fold through their
-      // provider hook; everything else uses the shared language-agnostic
-      // operand fold. No language names in the shared layer.
-      const fold = getProviderForFile(dr.filePath)?.foldRoutePathOperands;
-      const value = dr.routePathOperands
-        ? fold
-          ? fold(dr.filePath, dr.routePathOperands, repoConstants)
-          : resolveOperands(dr.filePath, dr.routePathOperands, repoConstants)
-        : null;
-      if (value === null) {
-        skipped++;
-        continue;
-      }
-      resolvedRoutes.push({ ...dr, routePath: value });
+    for (const route of allDecoratorRoutes) {
+      const resolved = resolveDecoratorRoutePath(route, repoConstants);
+      if (resolved) resolvedRoutes.push(resolved);
     }
+    const skipped = allDecoratorRoutes.length - resolvedRoutes.length;
     allDecoratorRoutes.length = 0;
     for (const dr of resolvedRoutes) allDecoratorRoutes.push(dr);
     if (isDev && skipped > 0) {

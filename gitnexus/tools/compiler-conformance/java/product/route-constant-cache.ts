@@ -66,10 +66,10 @@ public class UserController {
 let repoDir: string;
 let storageDir: string;
 
-function writeFixture(): { path: string; size: number }[] {
+function writeFixture(controller = USER_CONTROLLER): { path: string; size: number }[] {
   const files: [string, string][] = [
     ['src/main/java/com/example/common/ApiPaths.java', API_PATHS],
-    ['src/main/java/com/example/UserController.java', USER_CONTROLLER],
+    ['src/main/java/com/example/UserController.java', controller],
   ];
   const out: { path: string; size: number }[] = [];
   for (const [rel, content] of files) {
@@ -97,7 +97,7 @@ function foldedRoutesOf(result: PipelineResult): Array<{ path: string; method: s
 }
 
 async function runPipeline(
-  cache: ParseCache,
+  cache: ParseCache | undefined,
   files: { path: string; size: number }[],
 ): Promise<PipelineResult> {
   const kg = createKnowledgeGraph();
@@ -128,6 +128,34 @@ describe('#2980 provider-hook constant harvest — real pipeline (cold + warm)',
   afterEach(() => {
     for (const d of [repoDir]) fs.rmSync(d, { recursive: true, force: true });
   });
+
+  for (const [label, path, keepFile] of [
+    ['scalar', '""', true],
+    ['array', '{""}', false],
+  ] as const) {
+    it(`preserves only the file association already present for ${label} method paths`, async () => {
+      const files = writeFixture(`package com.example;
+import com.example.common.ApiPaths;
+import org.springframework.web.bind.annotation.*;
+@RestController @Deprecated class Unmapped implements java.io.Serializable {
+  @GetMapping(ApiPaths.ROOT) public void uncertainRoot() {}
+}
+@RestController @RequestMapping({"/a", "/a/"}) class Twin {
+  @GetMapping(${path}) public void literalTwin() {}
+}`);
+      const result = await runPipeline(undefined, files);
+      const routes = result.allDecoratorRoutes.filter((route) => route.httpMethod === 'GET');
+      const roots = routes.filter((route) => !route.prefix && route.routePath === '');
+      assert.deepEqual(
+        roots.map((route) => route.handlerName),
+        keepFile ? [undefined] : [],
+      );
+      assert.deepEqual(
+        routes.filter((route) => route.prefix === '/a').map((route) => route.handlerName),
+        ['literalTwin'],
+      );
+    });
+  }
 
   it(
     'cold run: folds qualified / FQN / concat paths from a non-*Constants class',

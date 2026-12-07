@@ -2952,8 +2952,9 @@ interface InventoryClient {
       },
     );
 
-    itKotlinConsumer('applies @FeignClient(path) and @RequestMapping prefixes', async () => {
-      // One interface per file — the real-world layout (e.g. InventoryClient.kt).
+    itKotlinConsumer('rejects type-level MVC mappings on Feign clients', async () => {
+      // OpenFeign rejects PrecedenceClient. InventoryClient fails Kotlin compilation
+      // because the named path argument requires an array.
       const dir = path.join(tmpDir, 'kotlin-feign-prefix');
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
       fs.writeFileSync(
@@ -2990,13 +2991,8 @@ interface InventoryClient {
       const contracts = await extractor.extract(null, dir, makeRepo(dir));
       const consumers = contracts.filter((c) => c.role === 'consumer');
 
-      // @FeignClient(path) wins over @RequestMapping.
-      expect(consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders')).toBeDefined();
+      expect(consumers).toEqual([]);
       expect(consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders')).toBeUndefined();
-      // @RequestMapping is the fallback prefix when there is no @FeignClient(path).
-      expect(
-        consumers.find((c) => c.contractId === 'http::GET::/api/inventory/{param}'),
-      ).toBeDefined();
     });
 
     itKotlinConsumer(
@@ -3126,12 +3122,8 @@ interface AiClient {
     });
 
     itKotlinConsumer(
-      'applies the @RequestMapping interface prefix to @RequestLine consumers (no @FeignClient path) — #2254 P2 parity',
+      'rejects a type-level MVC mapping on a Feign client using RequestLine',
       async () => {
-        // Parity with java.ts, which merges the @RequestMapping prefix into
-        // feignPrefixByInterfaceId: an interface with @RequestMapping("/orders")
-        // and a @RequestLine method (no @FeignClient(path)) must apply the prefix.
-        // Kotlin previously dropped it (PR #2254 tri-review, kotlin.ts:978).
         const dir = path.join(tmpDir, 'kotlin-request-line-rm-prefix');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
         fs.writeFileSync(
@@ -3153,21 +3145,13 @@ interface OrderClient {
         const contracts = await extractor.extract(null, dir, makeRepo(dir));
         const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        expect(
-          consumers.find(
-            (c) =>
-              c.contractId === 'http::GET::/orders/{param}' &&
-              c.meta.framework === 'openfeign' &&
-              c.confidence === 0.75,
-          ),
-        ).toBeDefined();
-        // The un-prefixed form must NOT be emitted (the prefix was applied).
+        expect(consumers).toEqual([]);
         expect(consumers.find((c) => c.contractId === 'http::GET::/{param}')).toBeUndefined();
       },
     );
 
     itKotlinConsumer(
-      'prefers @FeignClient(path) over @RequestMapping for @RequestLine consumers',
+      'rejects a type-level MVC mapping after a Feign client path on a RequestLine interface',
       async () => {
         const dir = path.join(tmpDir, 'kotlin-request-line-feign-path-wins');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
@@ -3190,10 +3174,7 @@ interface OrderClient {
         const contracts = await extractor.extract(null, dir, makeRepo(dir));
         const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        // @FeignClient(path) wins over @RequestMapping (parity with the @GetMapping path).
-        expect(
-          consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders/{param}'),
-        ).toBeDefined();
+        expect(consumers).toEqual([]);
         expect(
           consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders/{param}'),
         ).toBeUndefined();
@@ -3369,16 +3350,12 @@ interface MalformedClient {
       },
     );
 
-    itKotlinConsumer(
-      'prefers @FeignClient(path) over @RequestMapping when @RequestMapping appears first (Kotlin)',
-      async () => {
-        // Source-order independence twin: @FeignClient(path) wins even when
-        // @RequestMapping is the first annotation.
-        const dir = path.join(tmpDir, 'kotlin-feign-prefix-precedence-reversed');
-        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-        fs.writeFileSync(
-          path.join(dir, 'src', 'ReversedClient.kt'),
-          `package com.example
+    itKotlinConsumer('rejects a type-level MVC mapping before a Feign client path', async () => {
+      const dir = path.join(tmpDir, 'kotlin-feign-prefix-precedence-reversed');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src', 'ReversedClient.kt'),
+        `package com.example
 import org.springframework.cloud.openfeign.FeignClient
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.RequestMapping
@@ -3390,19 +3367,14 @@ interface ReversedClient {
     fun getOrders(): Any
 }
 `,
-        );
+      );
 
-        const contracts = await extractor.extract(null, dir, makeRepo(dir));
-        const consumers = contracts.filter((c) => c.role === 'consumer');
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        expect(
-          consumers.find((c) => c.contractId === 'http::GET::/feign-path/orders'),
-        ).toBeDefined();
-        expect(
-          consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders'),
-        ).toBeUndefined();
-      },
-    );
+      expect(consumers).toEqual([]);
+      expect(consumers.find((c) => c.contractId === 'http::GET::/rm-path/orders')).toBeUndefined();
+    });
 
     itKotlinConsumer(
       'classifies a @RestController class as provider and a @FeignClient interface as consumer',
@@ -3594,11 +3566,8 @@ class WarehouseController(private val svc: Svc) : com.example.WarehouseApi {
     );
 
     itKotlinConsumer(
-      'a @FeignClient API interface implemented by a controller yields both a consumer and a provider',
+      'keeps the implementing controller route when OpenFeign rejects its interface',
       async () => {
-        // catalog-service pattern: an `api` module publishes a @FeignClient contract that
-        // the service's own @RestController implements. The interface is the
-        // client SDK (consumer); the implementing controller is the provider.
         const dir = path.join(tmpDir, 'kotlin-feign-api-implemented');
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
         fs.writeFileSync(
@@ -3632,14 +3601,7 @@ class WarehouseController(private val svc: Svc) : WarehouseApi {
         const providers = contracts.filter((c) => c.role === 'provider');
         const consumers = contracts.filter((c) => c.role === 'consumer');
 
-        // Interface (published @FeignClient client SDK) → consumer.
-        expect(
-          consumers.find(
-            (c) =>
-              c.contractId === 'http::GET::/warehouses/{param}/stock' &&
-              c.meta.framework === 'openfeign',
-          ),
-        ).toBeDefined();
+        expect(consumers).toEqual([]);
         // Implementing @RestController → provider (route inherited from the interface).
         expect(
           providers.find(

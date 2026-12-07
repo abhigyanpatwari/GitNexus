@@ -15,16 +15,11 @@
  *     unprefixed would publish a path the application does not serve;
  *   • without a repo context the group side emits nothing (the documented skip
  *     floor, and the branch that makes the 1-arg guards blind);
- *   • an empty-valued constant behaves as the literal `""` on each side;
- *   • a Feign interface whose prefix is a constant (`@RequestMapping` or
- *     `@FeignClient(path)`) publishes no consumer, `@RequestLine` included,
- *     unless a literal `@FeignClient(path)` wins over a constant
- *     `@RequestMapping`;
- *   • under an array-form class prefix ingestion emits nothing, unless every
- *     element is a literal spelling the same prefix (`{"", "/"}`); the group
- *     side emits the cross-product of the LITERAL elements, and nothing only
- *     when no element is a literal (a mixed array keeps its literal arm, as
- *     `main` does);
+ *   • an empty-valued constant uses the verified prefix of its owning type;
+ *   • OpenFeign rejects a type-level MVC mapping even with a literal client
+ *     path. A client with an unreadable path also yields no consumer;
+ *   • ingestion can use a known root arm or a single graph identity from a
+ *     prefix array. The group scan emits every readable literal arm;
  *   • constant arrays under non-route members (`produces`, …) change nothing;
  *   • a type-level mapping the extractors cannot read (a record or enum
  *     carrying one, a parenthesized or ternary element, `@FeignClient(path =
@@ -40,7 +35,7 @@ import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
 import { JAVA_HTTP_PLUGIN } from '../../../../../src/core/group/extractors/http-patterns/java.js';
 import type { HttpDetection } from '../../../../../src/core/group/extractors/http-patterns/types.js';
-import { extractSpringRoutes } from '../../../../../src/core/ingestion/route-extractors/spring.js';
+import { extractSpringRoutes } from '../../../../../src/core/ingestion/languages/java/spring-routes.js';
 import { javaProvider } from '../../../../../src/core/ingestion/languages/java.js';
 import {
   expandJavaWildcardStaticImports,
@@ -106,7 +101,7 @@ function ingestionRoutes(files: Record<string, string>): string[] {
       const path = route.routePathOperands
         ? foldJavaOperands(rel, route.routePathOperands, repo)
         : route.routePath;
-      if (path === null) continue;
+      if (path === null || (path === '' && route.emptyPathTarget === 'unresolved')) continue;
       out.push(`${route.httpMethod} ${normalizeExtractedRoutePath(path, route.prefix ?? null)}`);
     }
   }
@@ -434,6 +429,8 @@ const CLIENT = 'src/main/java/com/example/BooksClient.java';
 
 const feignClient = (annotations: string): string => `package com.example;
 import com.example.ApiPaths;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.*;
 ${annotations}
 public interface BooksClient {
   @GetMapping("")
@@ -483,9 +480,7 @@ describe('a Feign interface prefix that cannot be folded suppresses its consumer
     assert.deepEqual(await groupConsumers(files), []);
   });
 
-  it('emits no consumer when a constant @FeignClient(path) overrides a literal @RequestMapping', async () => {
-    // `@FeignClient(path)` wins over `@RequestMapping`, so the literal is not
-    // the prefix Feign uses: the real one is the unknown constant.
+  it('rejects a Feign interface with a constant client path and a literal MVC mapping', async () => {
     const files = {
       [CONSTS]: SHAPES_CONSTS,
       [CLIENT]: feignClient(
@@ -515,26 +510,16 @@ describe('a Feign interface prefix that cannot be folded suppresses its consumer
       '@FeignClient(name = "books", path = "/lit")\n@RequestMapping({ApiPaths.V1})',
     ],
   ]) {
-    it(`keeps every consumer under a literal @FeignClient(path) over a constant @RequestMapping (${order})`, async () => {
-      // `@FeignClient(path)` wins over `@RequestMapping`, so the constant is
-      // not the prefix Feign uses and hides nothing: the literal path is known.
+    it(`rejects a Feign interface with a type-level MVC mapping (${order})`, async () => {
       const files = { [CONSTS]: SHAPES_CONSTS, [CLIENT]: feignClient(annotations) };
-      assert.deepEqual(await groupConsumers(files), [
-        'DELETE /lit/x',
-        'GET /lit/',
-        'PATCH /lit/items',
-        'POST /lit/',
-        'PUT /lit/',
-      ]);
+      assert.deepEqual(await groupConsumers(files), []);
     });
   }
 
-  it('keeps every consumer under a literal prefix, the constant spelling included', async () => {
-    // The control: a literal interface prefix stays foldable, and the
-    // empty-valued constant behaves as the literal `""` under it.
+  it('uses the literal Feign path for a client with no type-level MVC mapping', async () => {
     const files = {
       [CONSTS]: SHAPES_CONSTS,
-      [CLIENT]: feignClient('@FeignClient(name = "books")\n@RequestMapping("/lit")'),
+      [CLIENT]: feignClient('@FeignClient(name = "books", path = "/lit")'),
     };
     assert.deepEqual(await groupConsumers(files), [
       'DELETE /lit/x',
@@ -545,22 +530,19 @@ describe('a Feign interface prefix that cannot be folded suppresses its consumer
     ]);
   });
 
-  it('keeps the literal arm of a mixed literal-and-constant array prefix', async () => {
-    // Spring serves the methods under `/a` as well as under the constant's
-    // value, so the `/a` consumers are real; only the constant half is
-    // unknown. `main` publishes the `/a` arm, and so must this.
-    const files = {
-      [CONSTS]: SHAPES_CONSTS,
-      [CLIENT]: feignClient('@FeignClient(name = "books")\n@RequestMapping({"/a", ApiPaths.V2})'),
-    };
-    assert.deepEqual(await groupConsumers(files), [
-      'DELETE /a/x',
-      'GET /a/',
-      'PATCH /a/items',
-      'POST /a/',
-      'PUT /a/',
-    ]);
-  });
+  for (const mapping of [
+    '@RequestMapping("/lit")',
+    '@RequestMapping({"/a", ApiPaths.V2})',
+    '@RequestMapping',
+  ]) {
+    it(`rejects the type-level MVC annotation ${mapping} on a Feign client`, async () => {
+      const files = {
+        [CONSTS]: SHAPES_CONSTS,
+        [CLIENT]: feignClient('@FeignClient(name = "books")\n' + mapping),
+      };
+      assert.deepEqual(await groupConsumers(files), []);
+    });
+  }
 
   it('emits no native @RequestLine consumer under @FeignClient(path = ApiPaths.V1)', async () => {
     // `@RequestLine` routes take the same interface prefix as the Spring
@@ -614,6 +596,8 @@ public class Outer {
 
 const shapesController = (annotations: string): string => `package com.example;
 import com.example.ApiPaths;
+import org.springframework.web.bind.annotation.*;
+@RestController
 ${annotations}
 public class BooksController {
   @GetMapping("")
@@ -745,10 +729,19 @@ describe('an array-form class prefix is not a known single prefix', () => {
       'POST /a',
       'PUT /a',
     ]);
-    // The same routes on the group side.
+    // Spring registers both prefix spellings for each empty method path.
     assert.deepEqual(
       [...new Set(await groupProviders(files))],
-      ['DELETE /a/x', 'GET /a', 'PATCH /a/items', 'POST /a', 'PUT /a'],
+      [
+        'DELETE /a/x',
+        'GET /a',
+        'GET /a/',
+        'PATCH /a/items',
+        'POST /a',
+        'POST /a/',
+        'PUT /a',
+        'PUT /a/',
+      ],
     );
   });
 
@@ -960,5 +953,166 @@ public interface BooksClient {
     const expected = ['DELETE /x', 'GET /', 'PATCH /items', 'POST /', 'PUT /'];
     assert.deepEqual(await groupProviders(files), expected);
     assert.deepEqual(ingestionRoutes(files), expected);
+  });
+});
+
+describe('Spring handler mappings for empty constant paths', () => {
+  const paths = `package r;
+public class ApiPaths {
+  public static final String EMPTY = "";
+  public static final String BASE = "/external";
+}`;
+  const filesFor = (source: string) => ({
+    'src/main/java/r/ApiPaths.java': paths,
+    'src/main/java/r/Controllers.java': `package r;
+import org.springframework.web.bind.annotation.*;
+import java.lang.annotation.*;
+import org.springframework.core.annotation.AliasFor;
+import r.ApiPaths;
+${source}`,
+  });
+
+  for (const [label, source] of [
+    [
+      'composed',
+      `@Target(ElementType.TYPE) @Retention(RetentionPolicy.RUNTIME)
+@RequestMapping("/org") @interface OrgPrefix {}
+@RestController @OrgPrefix class Composed {
+  @GetMapping(ApiPaths.EMPTY) public void composedRoot() {}
+}`,
+    ],
+    [
+      'aliased',
+      `@Target(ElementType.TYPE) @Retention(RetentionPolicy.RUNTIME)
+@RequestMapping @interface OrgPath {
+  @AliasFor(annotation = RequestMapping.class, attribute = "path") String[] value() default {};
+}
+@RestController @OrgPath("/alias-org") class ComposedAlias {
+  @PostMapping(ApiPaths.EMPTY) public void aliasRoot() {}
+}`,
+    ],
+    [
+      'interface',
+      `@RequestMapping("/inherited") interface Contract {}
+@RestController class Inherited implements Contract {
+  @PutMapping(ApiPaths.EMPTY) public void inheritedRoot() {}
+}`,
+    ],
+    [
+      'superclass',
+      `@RequestMapping("/super") class RootBase {}
+@RestController class SuperCtl extends RootBase {
+  @DeleteMapping(ApiPaths.EMPTY) public void superRoot() {}
+}`,
+    ],
+    [
+      'property',
+      `@RestController @RequestMapping("\${api.prefix}") class PropertyCtl {
+  @GetMapping(ApiPaths.EMPTY) public void configuredRoot() {}
+}`,
+    ],
+  ]) {
+    it(`declines a folded empty path under an unresolved ${label} mapping`, async () => {
+      const files = filesFor(source);
+      assert.deepEqual(await groupProviders(files), []);
+      assert.deepEqual(ingestionRoutes(files), []);
+    });
+  }
+
+  it('retains existing nonempty and omitted routes under an unverified type hierarchy', async () => {
+    const files =
+      filesFor(`@RestController @Deprecated class Unmapped implements java.io.Serializable {
+  @GetMapping(ApiPaths.EMPTY) public void uncertainRoot() {}
+  @PostMapping(ApiPaths.BASE) public void existingConstant() {}
+  @PutMapping("/literal") public void existingLiteral() {}
+  @DeleteMapping public void existingOmitted() {}
+}`);
+    const expected = ['DELETE /', 'POST /external', 'PUT /literal'];
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
+  });
+
+  it('preserves a URI template in a known type mapping', async () => {
+    const files = filesFor(`@RestController @RequestMapping("/{id}") class Variable {
+  @GetMapping(ApiPaths.EMPTY) public void variableRoot() {}
+}`);
+    assert.deepEqual(await groupProviders(files), ['GET /{id}']);
+    assert.deepEqual(ingestionRoutes(files), ['GET /{id}']);
+  });
+
+  for (const other of ['"/v2"', 'ApiPaths.BASE']) {
+    for (const arms of [`"", ${other}`, `${other}, ""`]) {
+      it(`retains the root arm of {${arms}} for literal, folded and omitted method paths`, () => {
+        const files = filesFor(`@RestController @RequestMapping(path = {${arms}}) class RootArm {
+  @GetMapping("/health") public void health() {}
+  @PostMapping(ApiPaths.EMPTY) public void emptyRootArm() {}
+  @DeleteMapping public void omitted() {}
+}`);
+        assert.deepEqual(ingestionRoutes(files), ['DELETE /', 'GET /health', 'POST /']);
+      });
+    }
+  }
+
+  it('uses the nested controller as the owner of its own mapping', async () => {
+    const files = filesFor(`@RequestMapping(ApiPaths.BASE) interface Holder {
+  @RestController @RequestMapping("/inner") class Nested {
+    @GetMapping("/books") public void nestedBooks() {}
+  }
+}`);
+    assert.deepEqual(await groupProviders(files), ['GET /inner/books']);
+    assert.deepEqual(ingestionRoutes(files), ['GET /inner/books']);
+  });
+
+  it('reads the path on a nested Feign interface independently of its enclosing type', async () => {
+    const files = filesFor(`@RequestMapping(ApiPaths.BASE) class ClientOwner {
+  @org.springframework.cloud.openfeign.FeignClient(name = "nested", path = "/client")
+  interface Client {
+    @GetMapping("/books") String books();
+  }
+}`);
+    assert.deepEqual(await groupConsumers(files), ['GET /client/books']);
+  });
+
+  it('declines Spring MVC consumers for a locally declared FeignClient annotation', async () => {
+    const files = filesFor(`@interface FeignClient { String name(); String path(); }
+@RequestMapping(ApiPaths.BASE) class ClientOwner {
+  @FeignClient(name = "local", path = "/client")
+  interface Client { @GetMapping("/books") String books(); }
+}`);
+    assert.deepEqual(await groupConsumers(files), []);
+  });
+
+  it('keeps an anonymous object’s method out of the controller', async () => {
+    const files = filesFor(`@RestController @RequestMapping("/outer") class AnonymousCtl {
+  final Object worker = new Object() {
+    @GetMapping(ApiPaths.EMPTY) public void anonymousOnly() {}
+  };
+  @GetMapping("/real") public void outerReal() {}
+}`);
+    assert.deepEqual(await groupProviders(files), ['GET /outer/real']);
+    assert.deepEqual(ingestionRoutes(files), ['GET /outer/real']);
+  });
+
+  it('reads duplicate prefix arrays a bounded number of times per declaration', (t) => {
+    const length = 96;
+    const source = `package r;
+import org.springframework.web.bind.annotation.*;
+@RestController @RequestMapping(path = {${Array(length).fill('"/p"').join(',')}})
+class Repeated96 { @GetMapping("/ok") public void repeated() {} }`;
+    const tree = parse(source);
+    const array = tree.rootNode.descendantsOfType('element_value_array_initializer')[0];
+    const proto: Parser.SyntaxNode = Reflect.get(Parser, 'SyntaxNode').prototype;
+    const read = Object.getOwnPropertyDescriptor(proto, 'namedChildren')!.get!;
+    let reads = 0;
+    t.mock.getter(proto, 'namedChildren', function (this: Parser.SyntaxNode) {
+      if (this.id === array.id) reads++;
+      return read.call(this);
+    });
+    const routes = extractSpringRoutes(tree, 'Repeated96.java');
+    assert.deepEqual(
+      routes.map((r) => normalizeExtractedRoutePath(r.routePath, r.prefix ?? null)),
+      ['/p/ok'],
+    );
+    assert.ok(reads <= 4, `read the same prefix array ${reads} times`);
   });
 });

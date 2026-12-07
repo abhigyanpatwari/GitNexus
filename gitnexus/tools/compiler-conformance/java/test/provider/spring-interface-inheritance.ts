@@ -19,7 +19,7 @@ import Java from 'tree-sitter-java';
 import {
   extractSpringRoutes,
   extractSpringTypes,
-} from '../../../../../src/core/ingestion/route-extractors/spring.js';
+} from '../../../../../src/core/ingestion/languages/java/spring-routes.js';
 import { resolveInheritedSpringRoutes } from '../../../../../src/core/ingestion/route-extractors/spring-shared.js';
 import { JAVA_HTTP_PLUGIN } from '../../../../../src/core/group/extractors/http-patterns/java.js';
 import { runProjectScan } from '../../../../../test/helpers/run-project-scan.js';

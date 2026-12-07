@@ -1,6 +1,6 @@
 /**
  * Unit test: Java Spring @RequestMapping / @GetMapping route extraction
- * via the dedicated `route-extractors/spring.ts` module.
+ * via the dedicated `languages/java/spring-routes.ts` module.
  *
  * Tests the extractSpringRoutes function directly (no worker pool needed)
  * and validates per-class prefix resolution, multi-class handling, and
@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
-import { extractSpringRoutes } from '../../../../../src/core/ingestion/route-extractors/spring.js';
+import { extractSpringRoutes } from '../../../../../src/core/ingestion/languages/java/spring-routes.js';
 
 function parse(code: string): Parser.Tree {
   const parser = new Parser();
@@ -22,7 +22,8 @@ function parse(code: string): Parser.Tree {
 it('compiles Spring queries on first use and reuses them across files', async (t) => {
   const compile = t.mock.method(Parser, 'Query');
   try {
-    const spring = await import('../../../../../src/core/ingestion/route-extractors/spring.js');
+    const spring =
+      await import('../../../../../src/core/ingestion/languages/java/spring-routes.js');
     assert.equal(compile.mock.callCount(), 0);
 
     const source = '@RestController class C { @GetMapping("/x") String x() { return ""; } }';

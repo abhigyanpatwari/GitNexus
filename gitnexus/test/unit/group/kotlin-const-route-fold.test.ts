@@ -24,12 +24,9 @@
  *     ones;
  *   • a `@RequestMapping` with no path argument at all is not a prefix and does
  *     not suppress anything;
- *   • an OpenFeign consumer folds a constant method path, and both consumer
- *     lanes (`@(Get|…)Mapping` and `@RequestLine`) are suppressed by an
- *     unresolvable governing prefix for the same reason a provider is —
- *     resolved in "path wins" order, so a literal `@FeignClient(path)` rescues
- *     an interface whose `@RequestMapping` is a constant, and an unresolvable
- *     `path` is fatal on its own;
+ *   • an OpenFeign consumer folds a constant method path under a known client
+ *     prefix. OpenFeign rejects interfaces that also have a type-level MVC
+ *     mapping, including those with `@RequestLine` methods;
  *   • an unresolvable constant emits nothing rather than a guessed path;
  *   • a cross-file fold survives BACKSLASHED repository keys — the shape glob
  *     v13 hands the orchestrator on Windows, and the one every other fixture
@@ -624,8 +621,8 @@ interface OrderClient {
       await consumers({
         ...files,
         [CLIENT]: files[CLIENT].replace(
-          '@RequestMapping(ApiPaths.BASE)',
-          '@RequestMapping("/api/v1")',
+          '@FeignClient(name = "orders")\n@RequestMapping(ApiPaths.BASE)',
+          '@FeignClient(name = "orders", path = "/api/v1")',
         ),
       }),
     ).toEqual(['GET /api/v1/orders']);
@@ -660,17 +657,15 @@ interface OrderClient {
     ).toEqual(['GET /svc/api/v1/orders']);
   });
 
-  it('lets a literal @FeignClient(path) outrank a CONSTANT @RequestMapping', async () => {
-    // `path` wins over `@RequestMapping` when the URL is assembled, so it has to
-    // win when resolvability is judged too — otherwise an interface whose real
-    // prefix is perfectly knowable loses its consumer to a `@RequestMapping`
-    // that never governed it.
+  it('rejects a Feign client with both a literal client path and a type-level MVC mapping', async () => {
     expect(
       await consumers({
         [CONSTS]: CONSTS_SRC,
         [CLIENT]: `package com.example.app.client
 
 import com.example.app.api.ApiPaths
+import org.springframework.cloud.openfeign.FeignClient
+import org.springframework.web.bind.annotation.*
 
 @FeignClient(name = "orders", path = "/svc")
 @RequestMapping(ApiPaths.BASE)
@@ -680,14 +675,10 @@ interface OrderClient {
 }
 `,
       }),
-    ).toEqual(['GET /svc/orders']);
+    ).toEqual([]);
   });
 
   it('drops a @RequestLine consumer under an unresolvable interface prefix', async () => {
-    // `@RequestLine` carries its own verb and path but is still prefixed by the
-    // interface, and it resolves through the same "path wins" fallback chain as
-    // the `@(Get|…)Mapping` lane — so an unresolvable governing prefix leaves
-    // the remote URL just as unknowable here.
     const files = {
       [CONSTS]: CONSTS_SRC,
       [CLIENT]: `package com.example.app.client
@@ -703,13 +694,13 @@ interface OrderClient {
 `,
     };
     expect(await consumers(files)).toEqual([]);
-    // Control: a literal interface prefix still yields the prefixed consumer.
+    // The client path alone provides a known prefix.
     expect(
       await consumers({
         ...files,
         [CLIENT]: files[CLIENT].replace(
-          '@RequestMapping(ApiPaths.BASE)',
-          '@RequestMapping("/lit")',
+          '@FeignClient(name = "orders")\n@RequestMapping(ApiPaths.BASE)',
+          '@FeignClient(name = "orders", path = "/lit")',
         ),
       }),
     ).toEqual(['GET /lit/list']);

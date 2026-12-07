@@ -312,7 +312,7 @@ describe('parseJavaConstOperands', () => {
 describe('extractSpringRoutes constant value', () => {
   it('emits routePathExpr + operands for @Mapping(CONSTS.X)', async () => {
     const { extractSpringRoutes } =
-      await import('../../../../../src/core/ingestion/route-extractors/spring.js');
+      await import('../../../../../src/core/ingestion/languages/java/spring-routes.js');
     const tree = parser.parse(`
 package com.winning.opt.demo;
 public class DemoController {
@@ -329,7 +329,7 @@ public class DemoController {
 
   it('keeps literal routes unchanged', async () => {
     const { extractSpringRoutes } =
-      await import('../../../../../src/core/ingestion/route-extractors/spring.js');
+      await import('../../../../../src/core/ingestion/languages/java/spring-routes.js');
     const tree = parser.parse(`
 package com.winning.opt.demo;
 public class DemoController {

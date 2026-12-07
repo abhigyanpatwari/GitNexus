@@ -24,16 +24,9 @@
     ]
   },
   {
-    "name": "@RequestLine with @RequestMapping prefix fallback",
+    "name": "rejects a type-level MVC mapping on a Feign client using RequestLine",
     "project": "-requestline-with-requestmapping-prefix-fallback",
-    "expected": [
-      {
-        "role": "consumer",
-        "contractId": "http::GET::/orders/{param}",
-        "framework": "openfeign",
-        "confidence": 0.75
-      }
-    ]
+    "expected": []
   },
   {
     "name": "named @RequestLine(value=...)",

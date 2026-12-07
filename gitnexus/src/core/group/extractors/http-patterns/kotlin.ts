@@ -66,11 +66,8 @@ import {
  * `@RequestMapping("/lit", ApiPaths.BASE)`) still publishes its resolvable arm:
  * suppression exists to avoid wrong routes, not to discard right ones. An EMPTY
  * path array (`@RequestMapping(arrayOf())`) is not a prefix at all and
- * suppresses nothing — see `classifyPathArgument`. On a
- * `@FeignClient` the same rule is applied to whichever prefix GOVERNS, in the
- * "path wins" order the URL is assembled in — `@FeignClient(path)` first, then
- * the interface's `@RequestMapping` — and to both consumer lanes, `@(Get|...)Mapping`
- * and `@RequestLine`.
+ * suppresses nothing — see `classifyPathArgument`. The default Spring MVC contract rejects a type-level
+ * `@RequestMapping` on a Feign client. Its base path comes from `@FeignClient(path)`.
  *
  * **Consumers** — four call-site patterns common in Kotlin
  * Spring projects:
@@ -734,15 +731,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
    * Ids of `@FeignClient` interfaces whose `path` argument is present but not
    * resolvable to a literal.
    *
-   * `collectUnfoldablePrefixClassIds` cannot see these: it matches
-   * `@RequestMapping` only, so `@FeignClient(path = ApiPaths.BASE)` fell through
-   * to the `['']` prefix fallback and published the consumer at its unprefixed
-   * path — a call the service never makes. Kept as its own set rather than
-   * merged into the `@RequestMapping` one because `path` OUTRANKS
-   * `@RequestMapping` on a Feign client: an unresolvable `path` is fatal
-   * whatever the `@RequestMapping` says, and a resolvable `path` rescues a route
-   * whose `@RequestMapping` is a constant. The consumer lanes therefore consult
-   * the two in that same "path wins" order.
+   * A method on such a client cannot be assigned a known consumer URL.
    */
   const collectFeignUnfoldablePathClassIds = (tree: Parser.Tree): Set<number> => {
     const ids = new Set<number>();
@@ -1226,12 +1215,16 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
   const kotlinFunctionName = (fn: Parser.SyntaxNode): string | null =>
     fn.namedChildren.find((c) => c.type === 'simple_identifier')?.text ?? null;
 
-  const kotlinTypeRequestMethods = (typeNode: Parser.SyntaxNode): readonly string[] => {
+  const kotlinTypeMappings = (typeNode: Parser.SyntaxNode): Parser.SyntaxNode[] => {
     const modifiers = typeNode.namedChildren.find((child) => child.type === 'modifiers');
-    const mappings = (modifiers?.namedChildren ?? []).filter((annotation) => {
+    return (modifiers?.namedChildren ?? []).filter((annotation) => {
       if (annotation.type !== 'annotation') return false;
       return isClassLevelMappingAnnotation(kotlinAnnotationName(annotation) ?? '');
     });
+  };
+
+  const kotlinTypeRequestMethods = (typeNode: Parser.SyntaxNode): readonly string[] => {
+    const mappings = kotlinTypeMappings(typeNode);
     if (mappings.length === 0) return ['*'];
     if (mappings.length !== 1) return [];
     const mapping = mappings[0];
@@ -1456,18 +1449,19 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       // mis-emitted as providers. Collect the FeignClient class ids (and their
       // optional `path` prefix) so the method-route loop can reclassify them.
       const feignClassIds = new Set<number>();
+      const blockedFeignClients = collectFeignUnfoldablePathClassIds(tree);
       const feignPrefixByClassId = new Map<number, string[]>();
       for (const match of runCompiledPatterns(SPRING_FEIGN_CLIENT_PATTERNS, tree)) {
         const classNode = match.captures.class;
         if (!classNode) continue;
         feignClassIds.add(classNode.id);
+        if (kotlinTypeMappings(classNode).length) blockedFeignClients.add(classNode.id);
         const prefixNode = match.captures.prefix;
         if (prefixNode && isPlainStringLiteral(prefixNode)) {
           const prefix = unquoteLiteral(prefixNode.text);
           if (prefix !== null) pushPrefix(feignPrefixByClassId, classNode.id, prefix);
         }
       }
-      const feignClassesWithUnfoldablePath = collectFeignUnfoldablePathClassIds(tree);
       const httpExchangePrefixByClassId = new Map<number, string[]>();
       for (const match of runCompiledPatterns(SPRING_HTTP_EXCHANGE_CLASS_PATTERNS, tree)) {
         const classNode = match.captures.class;
@@ -1562,27 +1556,9 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         // A @(Get|...)Mapping inside a @FeignClient interface is an OpenFeign
         // consumer (a remote call), not a route this service serves.
         if (enclosingClass && feignClassIds.has(enclosingClass.id)) {
-          // Whichever prefix GOVERNS must be resolvable, or the remote URL is
-          // unknowable and an unprefixed consumer would be a call this service
-          // never makes. Checked in the same "path wins" order the fallback
-          // below resolves in, so an unresolvable `@RequestMapping` does not
-          // suppress a client whose literal `@FeignClient(path)` outranks it,
-          // and an unresolvable `path` is fatal even when `@RequestMapping` is
-          // a literal.
-          //
-          // This reaches a Feign INTERFACE at all because tree-sitter-kotlin
-          // models `interface` as a `class_declaration`, and it should: Spring
-          // Cloud prepends the governing prefix to every method of the client.
-          // Java diverges only by accident of its grammar — `findEnclosingClass`
-          // skips `interface_declaration`, so `java.ts` still emits such a
-          // consumer at its unprefixed path. Aligning Java is a change to Java's
-          // behavior and belongs in its own follow-up, not in the Kotlin binding.
-          if (feignClassesWithUnfoldablePath.has(enclosingClass.id)) continue;
-          const feignPrefixes = feignPrefixByClassId.get(enclosingClass.id);
-          if (!feignPrefixes && classesWithUnfoldablePrefix.has(enclosingClass.id)) continue;
-          // @FeignClient(path) wins over @RequestMapping; a multi-element prefix
-          // yields one consumer per (prefix × this route).
-          const prefixes = feignPrefixes ?? prefixByClassId.get(enclosingClass.id) ?? [''];
+          // SpringMvcContract rejects a type-level MVC mapping on a Feign client.
+          if (blockedFeignClients.has(enclosingClass.id)) continue;
+          const prefixes = feignPrefixByClassId.get(enclosingClass.id) ?? [''];
           for (const prefix of prefixes) {
             out.push({
               role: 'consumer',
@@ -1769,20 +1745,10 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         if (!parsed) continue;
         const enclosingClass = findEnclosingClass(methodNode);
         if (!enclosingClass || !isKotlinInterface(enclosingClass)) continue;
-        // The same governing-prefix resolvability guard the @(Get|...)Mapping-in-Feign
-        // lane applies, in the same "path wins" order — this loop resolves through
-        // the identical fallback chain, so an unresolvable governing prefix leaves
-        // the remote URL just as unknowable here. Without it a single interface
-        // could suppress its @(Get|...)Mapping routes and publish its @RequestLine
-        // routes under the very same unresolvable prefix.
-        if (feignClassesWithUnfoldablePath.has(enclosingClass.id)) continue;
+        if (blockedFeignClients.has(enclosingClass.id)) continue;
         const feignPrefixes = feignPrefixByClassId.get(enclosingClass.id);
         if (!feignPrefixes && classesWithUnfoldablePrefix.has(enclosingClass.id)) continue;
-        // Mirror java.ts (which pre-merges the @RequestMapping fallback into
-        // feignPrefixByInterfaceId, "path wins"): @FeignClient(path) wins, else
-        // the interface's class-level @RequestMapping prefix, else none. Without
-        // the prefixByClassId fallback Kotlin dropped the class prefix that Java
-        // applies — the same fallback chain the @GetMapping-in-Feign path uses above.
+        // Plain Feign interfaces using the native contract also use this lane.
         const prefixes = feignPrefixes ?? prefixByClassId.get(enclosingClass.id) ?? [''];
         for (const prefix of prefixes) {
           out.push({

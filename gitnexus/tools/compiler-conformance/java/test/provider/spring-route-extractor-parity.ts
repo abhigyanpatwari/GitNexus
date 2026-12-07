@@ -1,7 +1,7 @@
 /**
  * Parity test: the two Spring route extractors must agree.
  *
- * The ingestion-layer extractor (`route-extractors/spring.ts`, producing
+ * The ingestion-layer extractor (`languages/java/spring-routes.ts`, producing
  * graph `Route` nodes) and the group-layer extractor
  * (`group/extractors/http-patterns/java.ts`, producing cross-repo HTTP
  * contracts) share their low-level primitives via `route-extractors/
@@ -23,7 +23,7 @@ import { join } from 'node:path';
 import { HttpRouteExtractor } from '../../../../../src/core/group/extractors/http-route-extractor.js';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
-import { extractSpringRoutes } from '../../../../../src/core/ingestion/route-extractors/spring.js';
+import { extractSpringRoutes } from '../../../../../src/core/ingestion/languages/java/spring-routes.js';
 import { JAVA_HTTP_PLUGIN } from '../../../../../src/core/group/extractors/http-patterns/java.js';
 import { normalizeExtractedRoutePath } from '../../../../../src/core/ingestion/route-extractors/route-path.js';
 

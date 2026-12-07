@@ -347,6 +347,8 @@ export interface ExtractedDecoratorRoute {
    * attribute access), in which case the route is dropped at resolution.
    */
   routePathOperands?: Operand[];
+  /** Level of evidence the provider has for an empty folded path. Omitted for a known handler. */
+  emptyPathTarget?: 'unresolved' | 'file';
   /**
    * FastAPI `app.include_router(prefix='/x')` prefix that applies to
    * this route. Filled by parse-impl after cross-file aggregation; the

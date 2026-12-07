@@ -3,7 +3,7 @@
  * #2138 follow-up).
  *
  * GitNexus parses Spring `@(Get|Post|...)Mapping` annotations in TWO places:
- *   - ingestion `route-extractors/spring.ts` → `extractSpringRoutes` (produces
+ *   - ingestion `languages/java/spring-routes.ts` → `extractSpringRoutes` (produces
  *     graph `Route` nodes)
  *   - group `http-patterns/java.ts` → `JAVA_HTTP_PLUGIN.scan` (produces
  *     cross-repo HTTP contracts)
@@ -29,7 +29,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
-import { extractSpringRoutes } from '../../../../../src/core/ingestion/route-extractors/spring.js';
+import { extractSpringRoutes } from '../../../../../src/core/ingestion/languages/java/spring-routes.js';
 import { JAVA_HTTP_PLUGIN } from '../../../../../src/core/group/extractors/http-patterns/java.js';
 
 function parse(src: string): Parser.Tree {
@@ -206,7 +206,7 @@ public class ConstrainedController {
     assert.deepEqual(ingestionProviders(src), expected);
   });
 
-  it('uses GET for verb-less Feign RequestMapping and rejects multi-method contracts', () => {
+  it('rejects a Feign interface with a type-level MVC mapping before reading its methods', () => {
     const src = `package com.example;
 import org.springframework.cloud.openfeign.FeignClient;
 import org.springframework.web.bind.annotation.*;
@@ -220,7 +220,15 @@ public interface OrdersClient {
 }
 `;
 
-    assert.deepEqual(groupConsumers(src), new Set(['GET /api/default']));
+    assert.deepEqual(groupConsumers(src), new Set());
+    const valid = `package com.example;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.RequestMapping;
+@FeignClient(name = "valid")
+public interface DefaultClient {
+  @RequestMapping("/default") Object defaultCall();
+}`;
+    assert.deepEqual(groupConsumers(valid), new Set(['GET /default']));
   });
   it('fails closed when @RequestMapping method is not statically resolvable', () => {
     const src = `package com.example;

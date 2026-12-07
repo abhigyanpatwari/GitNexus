@@ -15,7 +15,7 @@ import { defineLanguage } from '../language-provider.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
 import { javaTypeConfig } from '../type-extractors/jvm.js';
-import { extractSpringRoutes, extractSpringTypes } from '../route-extractors/spring.js';
+import { extractSpringRoutes, extractSpringTypes } from './java/spring-routes.js';
 import {
   extractJavaModuleConstants,
   foldJavaOperands,
