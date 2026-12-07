@@ -43,6 +43,9 @@ import {
   syntheticCapture,
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
+import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { phpSubscriptSelectsElement } from './index-operand.js';
 import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 import { computePhpArityMetadata } from './arity-metadata.js';
 import { synthesizePhpReceiverBinding } from './receiver-binding.js';
@@ -51,9 +54,27 @@ import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
-import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 
 type SyntaxNode = ReturnType<ReturnType<typeof getPhpParser>['parse']>['rootNode'];
+
+// A native array display can contain spaces and cannot always be encoded as
+// the chain's base. A refused chain is used only to suppress the name fallback.
+const refusedArrayOffset = encodeReceiverChain('array', [
+  { kind: 'index', operand: { kind: 'rejected' } },
+]);
+
+function capturePhpReceiverChain(grouped: Record<string, Capture>, receiver?: SyntaxNode): void {
+  if (!receiver) return;
+  let rejected = false;
+  synthesizeReceiverChainCapture(grouped, receiver, undefined, (node) => {
+    if (phpSubscriptSelectsElement(node)) return true;
+    rejected = true;
+    return { kind: 'rejected' };
+  });
+  const tag = '@reference.receiver-chain';
+  if (rejected && grouped[tag] === undefined)
+    grouped[tag] = syntheticCapture(tag, receiver, refusedArrayOffset);
+}
 
 const PHP_CALLABLE_CAPTURE_OPTIONS = {
   functionNodeTypes: new Set([
@@ -302,7 +323,7 @@ export function emitPhpScopeCaptures(
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
       if (!receiverCreatesCallable(nodeMap['@reference.receiver'], receiverCallableCache))
-        synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+        capturePhpReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
       continue;
     }
@@ -316,7 +337,7 @@ export function emitPhpScopeCaptures(
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
       if (!receiverCreatesCallable(nodeMap['@reference.receiver'], receiverCallableCache))
-        synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+        capturePhpReceiverChain(grouped, nodeMap['@reference.receiver']);
       const fnNode = nodeIfType(nodeMap['@scope.function'], ...FUNCTION_NODE_TYPES);
       const docParams = fnNode === null ? NO_PHP_DOC_PARAMS : docParamDecisions(fnNode);
       // Shadow every declined `@param` name on this callable's own scope.
@@ -459,7 +480,7 @@ export function emitPhpScopeCaptures(
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
     if (!receiverCreatesCallable(nodeMap['@reference.receiver'], receiverCallableCache))
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      capturePhpReceiverChain(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
   }
 

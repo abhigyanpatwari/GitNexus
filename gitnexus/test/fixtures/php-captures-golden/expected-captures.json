@@ -279,6 +279,10 @@
     "captureGroups": 15,
     "digest": "aef9ddf30722a053664637b7fefdfcdd541baf09b24e65a3a0d80fe920189828"
   },
+  "php-index-operands/main.php": {
+    "captureGroups": 118,
+    "digest": "4414f2d40e09a0c8c92c727ba6cd9489822adc3151b97003443b26ebee4a1b24"
+  },
   "php-local-shadow/app/Services/Main.php": {
     "captureGroups": 10,
     "digest": "bb72a6453d4f54935a0cdab1eb35b65182340ddc9a335dc94cafdadab2a5f586"
