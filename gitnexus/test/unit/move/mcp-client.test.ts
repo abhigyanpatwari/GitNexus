@@ -214,6 +214,77 @@ describe('MoveFlowMcpClient', () => {
     await client.shutdown();
   });
 
+  /** Wire the mock server to answer `initialize` only: every package query is still building. */
+  function serveInitializeOnly(proc: any): void {
+    proc.stdin.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString().split('\n')) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          proc.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\n');
+        }
+      }
+    });
+  }
+
+  it.each([
+    { configured: undefined, timeoutMs: 300_000, value: '300000 (the default)' },
+    { configured: '25', timeoutMs: 25, value: '25' },
+  ])(
+    'names GITNEXUS_MOVE_FLOW_TIMEOUT_MS and its value $value when a package query times out',
+    async ({ configured, timeoutMs, value }) => {
+      vi.useFakeTimers();
+      if (configured !== undefined) process.env.GITNEXUS_MOVE_FLOW_TIMEOUT_MS = configured;
+      const proc = createMockProc();
+      mockSpawn.mockReturnValue(proc as any);
+      serveInitializeOnly(proc);
+
+      const client = new MoveFlowMcpClient('move-flow');
+      const failure = expect(client.callGraph('/repo/pkg')).rejects.toThrow(
+        `move-flow 'move_package_query' timed out after ${timeoutMs}ms on /repo/pkg. ` +
+          `GITNEXUS_MOVE_FLOW_TIMEOUT_MS is ${value}; raise it for large packages, ` +
+          'such as a first build that fetches git dependencies.',
+      );
+
+      await vi.advanceTimersByTimeAsync(timeoutMs);
+      await failure;
+      await client.shutdown();
+    },
+  );
+
+  it('reports a slow package build every 30 s until move-flow answers', async () => {
+    vi.useFakeTimers();
+    const proc = createMockProc();
+    mockSpawn.mockReturnValue(proc as any);
+    let answer: (() => void) | undefined;
+    proc.stdin.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString().split('\n')) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          proc.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\n');
+        } else if (msg.method === 'tools/call') {
+          const result = { content: [{ type: 'text', text: '{"built":true}' }], isError: false };
+          answer = () =>
+            proc.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\n');
+        }
+      }
+    });
+
+    const client = new MoveFlowMcpClient('move-flow');
+    const elapsed: number[] = [];
+    const graph = client.callGraph('/repo/pkg', { onStillRunning: (s) => elapsed.push(s) });
+
+    await vi.advanceTimersByTimeAsync(75_000);
+    expect(elapsed).toEqual([30, 60]);
+
+    answer?.();
+    await expect(graph).resolves.toEqual({ built: true });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(elapsed).toEqual([30, 60]);
+    await client.shutdown();
+  });
+
   it('retries unrelated in-flight requests when another request times out', async () => {
     vi.useFakeTimers();
     process.env.GITNEXUS_MOVE_FLOW_TIMEOUT_MS = '25';
