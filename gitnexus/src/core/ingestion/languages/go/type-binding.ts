@@ -236,7 +236,8 @@ function synthesizeTypeSwitchCaseBindings(rootNode: SyntaxNode, out: CaptureMatc
 }
 
 /**
- * `func f(xs ...T)` declares `xs` with type `[]T` (Go spec, Function types).
+ * `func f(xs ...T)` (or a literal `func(xs ...T)`) declares `xs` with type
+ * `[]T` (Go spec, Function types).
  * The query's parameter patterns match only a `parameter_declaration`, which
  * left a variadic parameter with no fact on the function's scope: a range
  * over it read a package variable of its name, and a short declaration that
@@ -245,7 +246,11 @@ function synthesizeTypeSwitchCaseBindings(rootNode: SyntaxNode, out: CaptureMatc
  * others, anchored on the function.
  */
 function synthesizeVariadicParameterBindings(rootNode: SyntaxNode, out: CaptureMatch[]): void {
-  for (const fn of rootNode.descendantsOfType(['function_declaration', 'method_declaration'])) {
+  for (const fn of rootNode.descendantsOfType([
+    'function_declaration',
+    'method_declaration',
+    'func_literal',
+  ])) {
     for (const parameter of fn.childForFieldName('parameters')?.namedChildren ?? []) {
       if (parameter.type !== 'variadic_parameter_declaration') continue;
       const name = parameter.childForFieldName('name');

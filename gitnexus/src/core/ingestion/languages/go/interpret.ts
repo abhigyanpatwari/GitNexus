@@ -222,6 +222,15 @@ export function goMapTypeParts(
   let depth = 0;
   for (let index = 3; index < text.length; index++) {
     const char = text[index];
+    // A string or rune in an array length (`[len("]")]int`) holds no bracket.
+    if (char === '"' || char === "'" || char === '`') {
+      let end = index + 1;
+      while (end < text.length && text[end] !== char)
+        end += char !== '`' && text[end] === '\\' ? 2 : 1;
+      if (end >= text.length) return undefined;
+      index = end;
+      continue;
+    }
     if (char === '[') depth++;
     else if (char === ']' && --depth === 0) {
       const key = text.slice(4, index);

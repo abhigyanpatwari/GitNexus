@@ -492,6 +492,12 @@ func closureNamed(l GAddress) {
 		_ = fresh
 	}
 	reuse(GUser{})
+	each := func(xs ...GUser) {
+		for _, x := range xs {
+			x.Save()
+		}
+	}
+	each()
 	inner(GUser{})
 }
 
@@ -980,6 +986,8 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     expect(methodTargets(closureCaller('closureNamed', 'inner'))).toEqual(
       [method('GUser.After'), method('GUser.Before')].sort(),
     );
+    // A variadic parameter of a literal is a `[]T` too.
+    expect(methodTargets(closureCaller('closureNamed', 'each'))).toEqual([method('GUser.Save')]);
     // `p, fresh := ...` assigns to the parameter: it keeps its declared type.
     expect(methodTargets(closureCaller('closureNamed', 'reuse'))).toEqual(
       [method('Afterer.After'), method('GAddress.After'), method('GUser.After')].sort(),

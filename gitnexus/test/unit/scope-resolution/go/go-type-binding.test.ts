@@ -170,6 +170,9 @@ func main() {
     // A bracketed map key ends at its balancing `]` (#4483).
     expect(normalizeGoTypeName('map[Box[int]]User')).toBe('User');
     expect(normalizeGoTypeName('map[[2]int]*models.User')).toBe('User');
+    // A bracket inside a string in the key's array length is not the key's end.
+    expect(normalizeGoTypeName('map[[len("]")]int]*models.User')).toBe('User');
+    expect(normalizeGoTypeName('map[[len(`]`)]int]User')).toBe('User');
     expect(normalizeGoTypeName('map[map[string]int]User')).toBe('User');
   });
 
