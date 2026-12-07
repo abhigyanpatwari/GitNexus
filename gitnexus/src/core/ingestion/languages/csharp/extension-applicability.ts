@@ -1,0 +1,244 @@
+import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import {
+  findClassBindingInScope,
+  findReceiverTypeBinding,
+  lookupNameClaim,
+} from '../../scope-resolution/scope/walkers.js';
+import {
+  scalarMemberOf,
+  type ExtensionArgument,
+  type ExtensionParameter,
+  type ExtensionSignature,
+} from './extension-facts.js';
+
+const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
+const REAL_TARGETS = ['float', 'double', 'decimal'];
+const LITERAL_TARGETS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['int', new Set([...INTEGER_TARGETS, 'nint', 'nuint', ...REAL_TARGETS])],
+  ['uint', new Set(['uint', 'long', 'ulong', 'nuint', ...REAL_TARGETS])],
+  ['long', new Set(['long', 'ulong', ...REAL_TARGETS])],
+  ['ulong', new Set(['ulong', ...REAL_TARGETS])],
+  [
+    'char',
+    new Set(['char', 'ushort', 'int', 'uint', 'long', 'ulong', 'nint', 'nuint', ...REAL_TARGETS]),
+  ],
+  ['float', new Set(['float', 'double'])],
+  ['double', new Set(['double'])],
+  ['decimal', new Set(['decimal'])],
+  ['bool', new Set(['bool'])],
+  ['string', new Set(['string'])],
+  ['null', new Set(['string'])],
+]);
+const PREDEFINED = new Set([
+  ...INTEGER_TARGETS,
+  ...REAL_TARGETS,
+  'char',
+  'bool',
+  'string',
+  'nint',
+  'nuint',
+]);
+
+export function literalRulesOut(argument: string, type: string): boolean {
+  const parameter = type.trim();
+  if (parameter.endsWith('?') && argument === 'null') return false;
+  const target = parameter.replace(/\?$/u, '');
+  return PREDEFINED.has(target) && LITERAL_TARGETS.get(argument)?.has(target) === false;
+}
+
+export type Fit = 'yes' | 'no' | 'unknown';
+interface CallContext {
+  scopes: ScopeResolutionIndexes;
+  caller: ScopeId;
+  declaration: ScopeId;
+}
+
+export function actualArguments(
+  args: readonly ExtensionArgument[],
+  caller: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): ExtensionArgument[] {
+  return args.map((arg) => {
+    if (!arg.variable) return arg;
+    if (arg.mode) {
+      const claim = lookupNameClaim(caller, arg.variable, scopes);
+      const bindings = claim.bindings;
+      const field = bindings.length === 1 && bindings[0]?.origin === 'local' && bindings[0].def;
+      const storage = field && scalarMemberOf(field, scopes);
+      if (storage) return { ...arg, ...storage };
+    }
+    const binding = findReceiverTypeBinding(caller, arg.variable, scopes);
+    return { ...arg, type: binding?.declaredSpelling ?? binding?.rawName ?? '' };
+  });
+}
+
+// The only implicit int-constant conversions which depend on its magnitude.
+// A literal token is nonnegative; negative expressions have no captured value.
+const MAX_CONSTANT = new Map<string, bigint>([
+  ['sbyte', 127n],
+  ['byte', 255n],
+  ['short', 32767n],
+  ['ushort', 65535n],
+  ['uint', 4294967295n],
+  ['ulong', 18446744073709551615n],
+  ['nuint', 4294967295n],
+]);
+
+function integerFits(arg: ExtensionArgument, target: string): Fit {
+  const max = MAX_CONSTANT.get(target);
+  if (arg.type === 'long' && target === 'ulong') return arg.integer ? 'yes' : 'unknown';
+  if (arg.type !== 'int' || max === undefined) return 'yes';
+  if (!arg.integer) return 'unknown';
+  const n = BigInt(arg.integer.replaceAll('_', ''));
+  return n <= max ? 'yes' : 'no';
+}
+
+function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
+  const nullable = type.endsWith('?');
+  const target = nullable ? type.slice(0, -1) : type;
+  if (arg.type === 'dynamic') return 'no';
+  if (!arg.type) return 'unknown';
+  if (arg.type === 'default') return 'yes';
+  if (arg.type === 'null' && (nullable || type.endsWith(']'))) return 'yes';
+  if (target === 'object' && (PREDEFINED.has(arg.type) || arg.type === 'null')) return 'yes';
+  if (!PREDEFINED.has(target)) return undefined;
+  const conversions = LITERAL_TARGETS.get(arg.type);
+  if (!conversions) return 'unknown';
+  if (!conversions.has(target)) return 'no';
+  return integerFits(arg, target);
+}
+
+function derivesFrom(actual: SymbolDefinition, base: SymbolDefinition, ctx: CallContext): boolean {
+  return ctx.scopes.methodDispatch.mroFor(actual.nodeId).includes(base.nodeId);
+}
+
+function nullFit(target: SymbolDefinition): Fit {
+  if (target.type === 'Class' || target.type === 'Interface') return 'yes';
+  return target.type === 'Record' ? 'unknown' : 'no';
+}
+
+function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit {
+  const actual = findClassBindingInScope(ctx.caller, arg.type, ctx.scopes);
+  if (type === 'object')
+    return actual?.type === 'Class' || actual?.type === 'Interface' ? 'yes' : 'unknown';
+  const target = findClassBindingInScope(ctx.declaration, type.replace(/\?$/u, ''), ctx.scopes);
+  if (!target) return 'unknown';
+  if (arg.type === 'null') return nullFit(target);
+  if (target.type === 'Enum' && arg.integer && arg.type === 'int') {
+    return BigInt(arg.integer.replaceAll('_', '')) === 0n ? 'yes' : 'no';
+  }
+  if (!actual) return 'unknown'; // A user-defined conversion may exist.
+  if (actual.nodeId === target.nodeId || derivesFrom(actual, target, ctx)) return 'yes';
+  // A base class cannot declare an implicit conversion to its derived class.
+  return derivesFrom(target, actual, ctx) ? 'no' : 'unknown';
+}
+
+function argumentFit(
+  arg: ExtensionArgument,
+  param: ExtensionParameter,
+  type: string,
+  ctx: CallContext,
+): Fit {
+  if (arg.mode || param.mode === 'ref' || param.mode === 'out') {
+    if (arg.mode !== param.mode || !arg.variable) return 'no';
+    if (!arg.writable) return 'unknown';
+    return arg.type === type ? 'yes' : 'no';
+  }
+  return builtinFit(arg, type) ?? nominalFit(arg, type, ctx);
+}
+
+interface Slot {
+  parameter: ExtensionParameter;
+  type: string;
+}
+
+function parameterIndex(
+  params: readonly ExtensionParameter[],
+  position: number,
+  name?: string,
+): number {
+  if (name) return params.findIndex((p) => p.name === name);
+  return params.at(-1)?.variadic ? Math.min(position, params.length - 1) : position;
+}
+
+function slotType(p: ExtensionParameter, arg: ExtensionArgument, normalArity: boolean): string {
+  if (!p.variadic || arg.name) return p.type;
+  if (normalArity && (arg.type === 'null' || arg.type === p.type)) return p.type;
+  return p.type.replace(/\[\]$/u, '');
+}
+
+// Map written arguments before testing conversions. Multiple positional arguments
+// may consume the expanded params element. A named argument consumes its array.
+function argumentSlots(
+  args: readonly ExtensionArgument[],
+  params: readonly ExtensionParameter[],
+): Slot[] | undefined {
+  const used = new Set<number>();
+  const slots: Slot[] = [];
+  let reordered = false;
+  let expandedIndex = -1;
+  for (const [i, arg] of args.entries()) {
+    if (reordered && !arg.name) return undefined;
+    const index = parameterIndex(params, i, arg.name);
+    const p = params[index];
+    if (!p || (used.has(index) && (arg.name || index !== expandedIndex))) return undefined;
+    reordered ||= !!arg.name && index !== i;
+    if (p.variadic && !arg.name) expandedIndex = index;
+    used.add(index);
+    slots.push({ parameter: p, type: slotType(p, arg, args.length === params.length) });
+  }
+  if (params.some((p, i) => !p.optional && !p.variadic && !used.has(i))) return undefined;
+  return slots;
+}
+
+interface ArgumentMatch {
+  fit: Fit;
+  types: string[];
+}
+
+/** Infer one type parameter directly from its single, by-value input. More
+ * complicated inference or constraints keep the candidate undecided. */
+export function genericArguments(
+  def: SymbolDefinition,
+  signature: ExtensionSignature,
+  args: readonly ExtensionArgument[],
+): { fit: Fit; params: ExtensionParameter[] } {
+  const params = signature.parameters.slice(1);
+  const formals = def.typeParameters;
+  if (!formals?.length) return { fit: 'yes', params };
+  const inputs = signature.parameters.flatMap((p) => p.type.match(/[\p{ID_Continue}]+/gu) ?? []);
+  if (formals.some((p) => !inputs.includes(p.name))) return { fit: 'no', params };
+  const name = formals[0].name;
+  const type = args[0]?.type;
+  if (
+    formals.length !== 1 ||
+    params.length !== 1 ||
+    params[0].type !== name ||
+    !PREDEFINED.has(type)
+  ) {
+    return { fit: 'unknown', params };
+  }
+  const constraints = signature.constraints;
+  if (
+    constraints.length > 1 ||
+    (constraints.length && constraints[0] !== 'where' + name + ':class')
+  )
+    return { fit: 'unknown', params };
+  if (constraints.length && type !== 'string') return { fit: 'no', params };
+  return { fit: 'yes', params: [{ ...params[0], type }] };
+}
+
+export function matchExtensionArguments(
+  args: readonly ExtensionArgument[],
+  params: readonly ExtensionParameter[],
+  ctx: CallContext,
+): ArgumentMatch {
+  const slots = argumentSlots(args, params);
+  if (!slots) return { fit: 'no', types: [] };
+  const fits = slots.map((s, i) => argumentFit(args[i], s.parameter, s.type, ctx));
+  let fit: Fit = 'yes';
+  if (fits.includes('unknown')) fit = 'unknown';
+  if (fits.includes('no')) fit = 'no';
+  return { fit, types: slots.map((s) => s.type) };
+}

@@ -18,8 +18,10 @@
  *   receiver (identity conversion is better), and two equally good candidates
  *   are ambiguous (CS0121), so no edge is guessed.
  */
-import { describe, it, expect } from 'vitest';
-import { getRelationships, useFixture } from './helpers.js';
+import { afterAll, beforeAll, describe, it, expect, vi } from 'vitest';
+import { emitCsharpScopeCaptures } from '../../../src/core/ingestion/languages/csharp/captures.js';
+import { csharpScopeResolver } from '../../../src/core/ingestion/languages/csharp/scope-resolver.js';
+import { getNodesByLabel, getRelationships, useFixture } from './helpers.js';
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 
@@ -441,6 +443,17 @@ const MODELS_FILE = 'Models/Models.cs';
 const QUALIFIED_FILE = 'Extensions/QualifiedExtensions.cs';
 const ROOTED_FILE = 'Rooted/RootedExtensions.cs';
 
+function memberCallsByLine(files: Record<string, string>) {
+  return Object.entries(files).flatMap(([path, text]) => {
+    const lines = text.split('\n');
+    return emitCsharpScopeCaptures(text, path).flatMap((match) => {
+      const name = match['@reference.name'];
+      if (!name || !match['@reference.call.member']) return [];
+      return [{ line: lines[name.range.startLine - 1], member: name.text }];
+    });
+  });
+}
+
 const ROWS: readonly Row[] = [
   {
     source: 'Price',
@@ -688,7 +701,7 @@ const ROWS: readonly Row[] = [
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
   'C# extension-method calls',
   () => {
-    const result = useFixture('csharp-extension-methods', {
+    const files = {
       [MODELS_FILE]: MODELS,
       [ORDER_EXT]: ORDER_EXTENSIONS,
       [OTHER_EXT]: OTHER_EXTENSIONS,
@@ -704,6 +717,16 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
       'App/Dispatch.cs': DISPATCH,
       [ROOTED_FILE]: ROOTED,
       'App/Pinning.cs': ROOTED_CALLER,
+    };
+    const result = useFixture('csharp-extension-methods', files);
+
+    it('captures the caller and member invocation for every unresolved row', () => {
+      const methods = getNodesByLabel(result(), 'Method');
+      const sites = memberCallsByLine(files);
+      for (const { source, member } of ROWS.filter((row) => row.targets.length === 0)) {
+        expect(methods).toContain(source);
+        expect(sites).toContainEqual({ line: expect.stringContaining(` ${source}(`), member });
+      }
     });
 
     it.each(ROWS)('$member called from $source reaches $targets', ({ source, member, targets }) => {
@@ -715,3 +738,297 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
     });
   },
 );
+
+const CANDIDATES = `namespace Model {
+    public class Parent { }
+    public class Ticket : Parent {
+        public string Pack(params int[] xs) => "instance";
+        public string Widen(long value) => "long";
+        public string Widen(Shift value) => "shift";
+        public string Pair(uint value, bool flag) => "wrong";
+        public string Pair(Shift value, object flag) => "pair";
+        public string RealValue(Tiny value) => "tiny";
+        public string RealValue(double value) => "double";
+    }
+    public struct Shift {
+        public static implicit operator Shift(uint value) => new Shift();
+        public static implicit operator long(Shift value) => 0;
+    }
+    public struct Tiny {
+        public static implicit operator Tiny(float value) => new Tiny();
+        public static implicit operator double(Tiny value) => 0d;
+    }
+    public unsafe class Pointer {
+        static int Run() => 23;
+        public delegate*<int> Op = &Run;
+    }
+    public class BoxBase { }
+    public class Box<T> : BoxBase { }
+    public class TextBox : Box<string> { }
+    public enum Flag { Off, On }
+    public struct Stamp { }
+}
+namespace Imported {
+    using Model;
+    public static class Candidates {
+        public static string Pack(this Ticket x, object v) => "extension";
+        public static int Op(this Pointer x) => 811;
+        public static string Tier(this Ticket x) => "outer";
+        private static string Access(this Ticket x) => "private";
+        public static string Closed(this Box<int> x) => "int-box";
+        public static string Infer<T>(this Ticket x) => "generic";
+        public static string Fit(this Ticket x, byte n) => "byte";
+        public static string Color(this Ticket x, Flag f) => "flag";
+        public static string Value(this Ticket x, Ticket v) => "ticket";
+        public static string Passing(this Ticket x, ref int v) => "ref";
+        public static string Need(this Ticket x, int n, params string[] labels) => "prefix";
+        public static string Label(this Ticket x, int index) => "index";
+        public static string Describe(this Stamp? x) => "nullable";
+        public static string Describe(this object x) => "boxed";
+        public static int Step(this ref Stamp x) => 11;
+        public static string Write(this Ticket x, out int value) { value = 7; return "out"; }
+        public static string StructArg(this Ticket x, Stamp v) => "stamp";
+        public static string BoxArg(this Ticket x, Box<int> v) => "int-box";
+        public static string Required(this Ticket x, int n, string label = "") => label;
+        public static string ExactOnly(this Box<int> x) => "int-box";
+        public static string Cross(this Ticket x, long n) => "derived";
+        public static string Cross(this Parent x, int n) => "exact";
+        public static string Bound<T>(this Ticket x, T item) where T : class => "class";
+        public static string Dynamic(this Ticket x, int v) => "int";
+        public static string Sized(this Ticket x, ulong v) => "ulong";
+        public static string Real(this Ticket x, float v) => "float";
+        public static string Double(this Ticket x, double v) => "double";
+        public static string Decimal(this Ticket x, decimal v) => "decimal";
+    }
+    file static class LocalOnly { public static string FileOnly(this Ticket x) => "file"; }
+    public static class Safe {
+        public static string Access(this Parent x) => "public";
+        public static string FileOnly(this Parent x) => "public";
+        public static string Closed(this BoxBase x) => "base";
+        public static string Infer(this Parent x) => "non-generic";
+        public static string Fit(this Parent x, long n) => "long";
+        public static string Color(this Parent x, double n) => "double";
+        public static string Value(this Parent x, object v) => "object";
+        public static string Passing(this Parent x, long v) => "long";
+        public static string Need(this Parent x) => "no-extra";
+        public static string Label(this Parent x, long value) => "value";
+    }
+}
+namespace StaticImports {
+    using Model;
+    public static class Yes { public static string Visible(this Ticket x) => "yes"; }
+    public static class No { public static string Invisible(this Ticket x) => "no"; }
+}
+`;
+
+const REVIEW_CALLS = `using Model;
+using Imported;
+using static StaticImports.Yes;
+namespace Client {
+    public static class Local { public static string Tier(this Parent x) => "local"; }
+    public class Calls {
+        static int slot;
+        public static string ArrayCall(Ticket x) => x.Pack(null);
+        public static unsafe int PointerCall(Pointer x) => x.Op();
+        public static string Conversion(Ticket x) => x.Widen(5U);
+        public static string TierCall(Ticket x) => x.Tier();
+        public static string AccessCall(Ticket x) => x.Access();
+        public static string FileCall(Ticket x) => x.FileOnly();
+        public static string BoxCall(Box<string> x) => x.Closed();
+        public static string GenericCall(Ticket x) => x.Infer();
+        public static string RangeCall(Ticket x) => x.Fit(256);
+        public static string EnumCall(Ticket x) => x.Color(1);
+        public static string ObjectCall(Ticket x) => x.Value(new Parent());
+        public static string RefCall(Ticket x) => x.Passing(3);
+        public static string ParamsCall(Ticket x) => x.Need();
+        public static string NamedCall(Ticket x) => x.Label(value: 4);
+        public static string Boxed(Stamp x) => x.Describe();
+        public static string Nullable(Stamp? x) => x.Describe();
+        public static string StaticCall(Ticket x) => x.Visible();
+        public static string PairCall(Ticket x) => x.Pair(5U, 7);
+        public static string ConstructedFloat(Ticket x) => x.RealValue(new float());
+        public static string BoundString(Ticket x) => x.Bound("ok");
+        public static string RefStorage(Ticket x) => x.Passing(ref slot);
+        public static string WithPrefix(Ticket x) => x.Need(7, "more");
+        public static string ExactBox(Box<int> x) => x.Closed();
+        public static int MutableStamp(Stamp x) => x.Step();
+        public static string OutStorage(Ticket x) => x.Write(out slot);
+        public static string MaxFloat(Ticket x) => x.Real(3.4028234e38F);
+        public static string MaxDouble(Ticket x) => x.Double(1.7976931348623157E308D);
+        public static string MaxDecimal(Ticket x) => x.Decimal(79228162514264337593543950335M);
+    }
+}
+`;
+
+const REJECTED = `using Model;
+using Imported;
+using static StaticImports.Yes;
+public class Rejected {
+    static int slot;
+    static readonly Stamp frozen;
+    public string Ambiguous(Ticket x) => x.Cross(1);
+    public string Sibling(Ticket x) => x.Invisible();
+    public string Dynamic(Ticket x, dynamic v) => x.Dynamic(v);
+    public string Constrained(Ticket x) => x.Bound(1);
+    public string BadName(Ticket x) => x.Label(other: 4);
+    public string IntegerOverflow(Ticket x) => x.Sized(18446744073709551616);
+    public string FloatOverflow(Ticket x) => x.Real(3.5e38F);
+    public string DoubleOverflow(Ticket x) => x.Double(1.9e308D);
+    public string DecimalOverflow(Ticket x) => x.Decimal(79228162514264337593543950336M);
+    public int ReadonlyField() => frozen.Step();
+    public int ReadonlyParameter(in Stamp s) => s.Step();
+    public string ShadowReadonly(Ticket x, in int slot) => x.Passing(ref slot);
+    public string ShadowType(Ticket x, long slot) => x.Passing(ref slot);
+    public int Temporary() => new Stamp().Step();
+    public string WrongOut(Ticket x) => x.Write(ref slot);
+    public string WrongRef(Ticket x) => x.Passing(out slot);
+    public string StructNull(Ticket x) => x.StructArg(null);
+    public string WrongBox(Ticket x) => x.BoxArg(new Box<string>());
+    public string MissingRequired(Ticket x) => x.Required(label: "ok");
+    public string WrongBase(TextBox x) => x.ExactOnly();
+}
+`;
+
+type ExpectedCall = readonly [caller: string, member: string, target: string | undefined];
+
+const COMPILING_ROWS: readonly ExpectedCall[] = [
+  ['ArrayCall', 'Pack', 'Method:Candidates.cs:Ticket.Pack'],
+  ['PointerCall', 'Op', 'Property:Candidates.cs:Pointer.Op'],
+  ['Conversion', 'Widen', undefined],
+  ['TierCall', 'Tier', 'Method:Calls.cs:Local.Tier#1'],
+  ['AccessCall', 'Access', 'Method:Candidates.cs:Safe.Access#1'],
+  ['FileCall', 'FileOnly', 'Method:Candidates.cs:Safe.FileOnly#1'],
+  ['BoxCall', 'Closed', 'Method:Candidates.cs:Safe.Closed#1'],
+  ['GenericCall', 'Infer', 'Method:Candidates.cs:Safe.Infer#1'],
+  ['RangeCall', 'Fit', 'Method:Candidates.cs:Safe.Fit#2'],
+  ['EnumCall', 'Color', 'Method:Candidates.cs:Safe.Color#2'],
+  ['ObjectCall', 'Value', 'Method:Candidates.cs:Safe.Value#2'],
+  ['RefCall', 'Passing', 'Method:Candidates.cs:Safe.Passing#2'],
+  ['ParamsCall', 'Need', 'Method:Candidates.cs:Safe.Need#1'],
+  ['NamedCall', 'Label', 'Method:Candidates.cs:Safe.Label#2'],
+  ['Boxed', 'Describe', 'Method:Candidates.cs:Candidates.Describe#1~object'],
+  ['Nullable', 'Describe', 'Method:Candidates.cs:Candidates.Describe#1~Stamp?'],
+  ['StaticCall', 'Visible', 'Method:Candidates.cs:Yes.Visible#1'],
+  ['PairCall', 'Pair', undefined],
+  ['ConstructedFloat', 'RealValue', undefined],
+  ['BoundString', 'Bound', 'Method:Candidates.cs:Candidates.Bound#2'],
+  ['RefStorage', 'Passing', 'Method:Candidates.cs:Candidates.Passing#2'],
+  ['WithPrefix', 'Need', 'Method:Candidates.cs:Candidates.Need'],
+  ['ExactBox', 'Closed', 'Method:Candidates.cs:Candidates.Closed#1'],
+  ['MutableStamp', 'Step', 'Method:Candidates.cs:Candidates.Step#1'],
+  ['OutStorage', 'Write', 'Method:Candidates.cs:Candidates.Write#2'],
+  ['MaxFloat', 'Real', 'Method:Candidates.cs:Candidates.Real#2'],
+  ['MaxDouble', 'Double', 'Method:Candidates.cs:Candidates.Double#2'],
+  ['MaxDecimal', 'Decimal', 'Method:Candidates.cs:Candidates.Decimal#2'],
+];
+
+const REJECTED_ROWS: readonly ExpectedCall[] = [
+  ['Ambiguous', 'Cross', undefined],
+  ['Sibling', 'Invisible', undefined],
+  ['Dynamic', 'Dynamic', undefined],
+  ['Constrained', 'Bound', undefined],
+  ['BadName', 'Label', undefined],
+  ['IntegerOverflow', 'Sized', undefined],
+  ['FloatOverflow', 'Real', undefined],
+  ['DoubleOverflow', 'Double', undefined],
+  ['DecimalOverflow', 'Decimal', undefined],
+  ['ReadonlyField', 'Step', undefined],
+  ['ReadonlyParameter', 'Step', undefined],
+  ['ShadowReadonly', 'Passing', undefined],
+  ['ShadowType', 'Passing', undefined],
+  ['Temporary', 'Step', undefined],
+  ['WrongOut', 'Write', undefined],
+  ['WrongRef', 'Passing', undefined],
+  ['StructNull', 'StructArg', undefined],
+  ['WrongBox', 'BoxArg', undefined],
+  ['MissingRequired', 'Required', undefined],
+  ['WrongBase', 'ExactOnly', undefined],
+];
+
+// Roslyn compiles the positive callers together. Each rejected line was also
+// compiled separately because a lexical overflow can mask later diagnostics.
+describe.each([
+  { owner: 'Calls', content: REVIEW_CALLS, rows: COMPILING_ROWS },
+  { owner: 'Rejected', content: REJECTED, rows: REJECTED_ROWS },
+])('C# extension applicability in $owner', ({ owner, content, rows }) => {
+  const file = owner + '.cs';
+  const result = useFixture('csharp-extension-' + owner, {
+    'Candidates.cs': CANDIDATES,
+    [file]: content,
+  });
+
+  it('captures the member invocation on each unresolved line', () => {
+    const sites = memberCallsByLine({ [file]: content });
+    for (const [caller, member] of rows.filter(([, , target]) => target === undefined)) {
+      expect(sites).toContainEqual({ line: expect.stringContaining(` ${caller}(`), member });
+    }
+  });
+
+  it.each(rows)('%s calls %s', (caller, member, expected) => {
+    const callerNode = [...result().graph.iterNodes()].find((node) =>
+      node.id.startsWith(`Method:${file}:${owner}.${caller}#`),
+    );
+    expect(callerNode).toBeDefined();
+    const targets = getRelationships(result(), 'CALLS')
+      .filter((edge) => edge.rel.sourceId === callerNode?.id && edge.target === member)
+      .map((edge) => edge.rel.targetId);
+    expect(targets).toEqual(expected ? [expected] : []);
+  });
+});
+
+const DEPTH = 16;
+const DEEP_PROGRAM = [
+  'public class Depth0 { public int Mark; }',
+  ...Array.from({ length: DEPTH - 1 }, (_, i) => `public class Depth${i + 1} : Depth${i} { }`),
+  'public static class DeepExtensions { public static int Mark(this Depth0 x) => 11; }',
+  `public class DeepCall { public int Repeat(Depth${DEPTH - 1} x) => x.Mark() + x.Mark() + x.Mark() + x.Mark(); }`,
+].join('\n');
+
+describe('C# extension lookup cost', () => {
+  let lookups = 0;
+  let copiedAncestors = 0;
+  let fieldScopeWalks = 0;
+  beforeAll(() => {
+    const resolve = csharpScopeResolver.resolveReceiverMember;
+    if (!resolve) throw new Error('Missing C# receiver resolver');
+    vi.spyOn(csharpScopeResolver, 'resolveReceiverMember').mockImplementation((...args) => {
+      const [owner, name, , scopes] = args;
+      if (name !== 'Mark' || owner.qualifiedName !== 'Depth15') return resolve(...args);
+      lookups++;
+
+      // Count work inside dispatch only. A complete ancestor suffix per base
+      // or a descendant walk to rediscover the field would scale per call.
+      const children = vi.spyOn(scopes.scopeTree, 'getChildren');
+      const slice = Array.prototype.slice;
+      Array.prototype.slice = function (start, end) {
+        const part = slice.call(this, start, end);
+        if (this[0] === owner.qualifiedName && this.at(-1) === 'Depth0')
+          copiedAncestors += part.length;
+        return part;
+      };
+      try {
+        return resolve(...args);
+      } finally {
+        Array.prototype.slice = slice;
+        fieldScopeWalks += children.mock.calls.length;
+        children.mockRestore();
+      }
+    });
+  });
+  afterAll(() => vi.restoreAllMocks());
+  const result = useFixture('csharp-extension-depth', { 'Deep.cs': DEEP_PROGRAM });
+
+  it('resolves four calls through the inherited value field', () => {
+    expect(lookups).toBe(4);
+    const targets = getRelationships(result(), 'CALLS').filter((e) => e.source === 'Repeat');
+    expect(targets.map((e) => e.rel.targetId)).toEqual(['Method:Deep.cs:DeepExtensions.Mark#1']);
+  });
+
+  it('uses linear ancestor storage', () => {
+    expect(copiedAncestors).toBeLessThanOrEqual(4 * DEPTH);
+  });
+
+  it('looks up the field without rescanning its file', () => {
+    expect(fieldScopeWalks).toBe(0);
+  });
+});
