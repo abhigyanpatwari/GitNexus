@@ -1,4 +1,5 @@
 import { summarizeUnresolvedOverloads } from '../../src/core/ingestion/scope-resolution/unresolved-overloads.js';
+import { summarizeCompetingBindingDrops } from '../../src/core/ingestion/scope-resolution/competing-binding-drops.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import * as integrityModule from '../../src/core/graph/relationship-integrity.js';
@@ -813,6 +814,7 @@ describe('native impact/context result integrity (#3354)', () => {
       indexedAt: new Date().toISOString(),
       scopeExtractionReceipt: 1 as const,
       unresolvedOverloads: summarizeUnresolvedOverloads([]),
+      competingBindingDrops: summarizeCompetingBindingDrops([]),
       stats: { files: 8, nodes: 11, processes: 3, communities: 0 },
     };
     await saveMeta(paths.storagePath, meta);
@@ -1149,6 +1151,7 @@ describe.skipIf(process.platform === 'win32')('warm backend index replacement (#
         indexedAt: new Date().toISOString(),
         scopeExtractionReceipt: 1 as const,
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        competingBindingDrops: summarizeCompetingBindingDrops([]),
         stats: { files: 3, nodes: 4, processes: 1, communities: 0 },
       };
       await saveMeta(paths.storagePath, meta);

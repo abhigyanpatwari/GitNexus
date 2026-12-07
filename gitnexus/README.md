@@ -91,6 +91,20 @@ codex plugin marketplace add abhigyanpatwari/GitNexus
 
 > **Codex notes:** SessionStart is intentionally not registered — Codex reads [AGENTS.md natively](https://developers.openai.com/codex/guides/agents-md), which already carries the GitNexus context block. Newly installed hooks need a one-time approval in Codex via `/hooks` before they run. Pick **one** install route (`gitnexus setup -c codex` **or** the plugin): plugin hooks load alongside `~/.codex/hooks.json`, so installing both can fire duplicate hooks per tool call.
 
+#### Codex can read resources but reports `unsupported call`
+
+In a fresh Codex session, ask it to discover the GitNexus `list_repos` tool and call it with `{}`. Even an empty repository list confirms that Codex reached the tool. Reading `gitnexus://repo/{name}/context` exercises a separate MCP request.
+
+To capture the tool name and dispatch result, run this from your repository:
+
+```bash
+codex exec --json "Discover the GitNexus list_repos tool and call it with {}."
+```
+
+Look for a completed `mcp_tool_call` event with server `gitnexus` and tool `list_repos`. If Codex reports `unsupported call`, include the exact rejected name, your Codex and GitNexus versions, and the model/provider in the issue. Share only the relevant redacted event or error line.
+
+If you use a Responses API proxy, check how it forwards the discovered tool. With Codex CLI 0.153.4, discovery returned `list_repos` in namespace `mcp__gitnexus`. A function call carrying that namespace and name reached GitNexus. Sending `mcp__gitnexus__list_repos` as a single function name produced `unsupported call` before dispatch.
+
 ### Factory (Droid) (full support — MCP + skills + hooks)
 
 `gitnexus setup -c droid` writes the MCP server to `~/.factory/mcp.json` and installs skills to
@@ -324,7 +338,7 @@ gitnexus update                  # Install the latest published GitNexus (`npm i
 gitnexus query "<concept>"                                    # Process-grouped hybrid search
 gitnexus context <symbol> [--uid <uid> | --file <path>]       # 360° symbol view; flags disambiguate a shared name
 gitnexus impact <symbol> [--uid <uid> | --file <path> | --kind <kind>]  # Blast radius; flags disambiguate a shared name
-gitnexus trace <from> <to>       # Shortest directed path between two symbols
+gitnexus trace [from] [to] [--from-uid <uid>] [--to-uid <uid>]  # Shortest directed path; a UID flag replaces its name
 gitnexus detect-changes          # Map the working-tree diff to affected symbols and execution flows
 gitnexus check                   # Read-only structural checks against the indexed graph
 gitnexus cypher "<query>"        # Run a raw Cypher query against the knowledge graph
@@ -522,14 +536,17 @@ entirely (logged as `skipping package with N files`) and every file in them is
 marked visibility-incomplete. `GITNEXUS_MAX_INJECTED_SIBLINGS` does not lift
 that skip — including at `0`.
 
-## Wildcard Import Storage
+## Import Storage
 
-For Java, an on-demand import (`import pkg.*;`) is stored once per statement
-and once per package, not once per importing file and package file. This
-changes memory use only; the graph is the same. Set
+Imports that name no single file are stored once per statement and once per
+imported file list, not once per importing file and imported file: a Java
+on-demand import (`import pkg.*;`) and a Swift module import (`import X`).
+This changes memory use only; the graph is the same. Set
 `GITNEXUS_DISABLE_IMPORT_GROUPS=1` to store one import edge per imported file
 again, for example to compare memory or to rule the grouped form out while
-investigating a result.
+investigating a result. The flag changes in-memory storage only: the persisted
+`IMPORTS` edges of a Swift `import X`, which keep only the module files the
+importer reaches, are the same with and without it.
 
 ```bash
 export GITNEXUS_DISABLE_IMPORT_GROUPS=1
@@ -593,6 +610,10 @@ Installed automatically by both `gitnexus analyze` (per-repo) and `gitnexus setu
   LadybugDB native binary ships as a prebuild against that floor, so on an older host it cannot
   load and reinstalling does not help — see
   [Linux: `GLIBC_2.34' not found`](#linux-glibc_234-not-found).
+- **macOS and Linux: OpenSSL 3** (`libssl.3.dylib` / `libcrypto.3.dylib` on macOS,
+  `libssl.so.3` / `libcrypto.so.3` on Linux). The LadybugDB native binary loads these libraries
+  from the host. See
+  [macOS/Linux: missing shared library (OpenSSL 3)](#macoslinux-missing-shared-library-openssl-3).
 - **Windows, for full-text search:** the Microsoft Visual C++ 2015-2022 Redistributable (x64) _and_
   OpenSSL 3 (`libssl-3-x64.dll`, `libcrypto-3-x64.dll`) resolvable on `PATH` — see
   [Windows: full-text search unavailable](#windows-full-text-search-unavailable).
@@ -714,6 +735,61 @@ pnpm add -g --allow-build=@ladybugdb/core --allow-build=gitnexus --allow-build=t
 gitnexus serve
 ```
 
+### WSL: Windows native binary (invalid ELF header)
+
+When Linux Node.js under WSL attempts to load a Windows-built LadybugDB
+native binary (`lbugjs.node`), the load can fail with `invalid ELF header`.
+
+This can happen when WSL inherits Windows npm executable paths or when
+Windows and Linux share the same `node_modules` directory.
+
+A non-interactive WSL launch used by an MCP client may resolve a different
+executable than your interactive Linux shell.
+
+Inside WSL, check the selected executables and npm installation prefix:
+
+```bash
+command -v node
+node -p process.platform
+command -v npm
+npm config get prefix
+command -v gitnexus
+```
+
+From Windows PowerShell, you can also inspect non-interactive resolution:
+
+```powershell
+wsl.exe bash -lc 'command -v node; node -p process.platform; command -v npm; npm config get prefix; command -v gitnexus'
+```
+
+Use the same WSL distribution and user as your MCP configuration when
+comparing these results.
+
+If `command -v gitnexus` prints nothing, GitNexus is not available on
+that shell's `PATH`. The command exits with status 1.
+
+Ensure Node.js and npm belong to Linux and npm uses a Linux-owned
+installation prefix before installing GitNexus inside WSL:
+
+```bash
+npm install -g gitnexus
+hash -r
+command -v gitnexus
+```
+
+If GitNexus still resolves to a Windows installation, place the Linux npm
+global executable directory before Windows npm directories on `PATH`,
+or configure the MCP launch command to use the Linux installation explicitly.
+
+Do not attempt to repair the Windows native addon from Linux. Keep separate
+Windows and Linux installations and independently installed dependencies.
+Do not share `node_modules` between operating systems.
+
+A Windows-mounted path alone does not establish binary incompatibility,
+and `invalid ELF header` can also have other causes.
+
+See [#1220](https://github.com/abhigyanpatwari/GitNexus/issues/1220).
+
 ### Linux: `GLIBC_2.34' not found`
 
 ```
@@ -734,6 +810,33 @@ newer C library:
 
 `gitnexus doctor` reports the required and detected glibc versions when this happens
 ([#2672](https://github.com/abhigyanpatwari/GitNexus/issues/2672)).
+
+### macOS/Linux: missing shared library (OpenSSL 3)
+
+```
+LadybugDB native binary (lbugjs.node) exists but failed to load:
+  dlopen(.../lbugjs.node, 0x0001): Library not loaded: @rpath/libssl.3.dylib
+```
+
+On Linux the loader reports `libssl.so.3: cannot open shared object file: No such file or directory`.
+Either loader can also name the corresponding `libcrypto` library. The LadybugDB addon links both
+libraries from the host. On macOS it looks in the Homebrew (`/opt/homebrew/opt/openssl@3/lib`,
+`/usr/local/opt/openssl@3/lib`) and MacPorts (`/opt/local/lib`) locations. Homebrew's `openssl@4`
+does not supply the OpenSSL 3 libraries.
+
+**Reinstalling does not help** — every download delivers the same prebuilt binary. Install the
+runtime instead:
+
+- macOS (Homebrew): `brew install openssl@3`
+- macOS (MacPorts): `sudo port install openssl3`
+- Linux: install your distribution's OpenSSL 3 runtime package. Examples include `libssl3` on
+  Debian 12 and Ubuntu 22.04, `libssl3t64` on Ubuntu 24.04+, and `openssl-libs` on
+  RHEL/Rocky/Alma 9+ and Fedora.
+
+For other library names, install the package that supplies the named file. If it is already
+installed in a nonstandard directory, add that directory to `LD_LIBRARY_PATH` on Linux or
+`DYLD_LIBRARY_PATH` on macOS. `gitnexus doctor` reports the library named by the loader
+([#4280](https://github.com/abhigyanpatwari/GitNexus/issues/4280)).
 
 ### Windows: full-text search unavailable
 
@@ -862,29 +965,42 @@ workers, not a worker bug (#2649).
 
 If analyze says the repository doesn't fit, do what the message says:
 
-- **The machine has more memory to give** (a `NODE_OPTIONS`
-  `--max-old-space-size` pin from your environment is holding analyze back):
-  re-run without the pin — no flags needed.
+- **Resource admission sized the main heap.** The warning reports any explicit
+  `GITNEXUS_LBUG_BUFFER_POOL_SIZE` reservation in whole MiB. Lower its value
+  in bytes or unset it for automatic pool sizing. To request a larger main
+  heap, use `--memory-budget` and raise `--resource-budget` if needed.
+- **A Node flag pins the heap.** Remove `--max-old-space-size` from
+  `NODE_OPTIONS` or the Node command line and rerun analyze.
 - **The machine is the ceiling**: shrink the scope (exclude generated or
   vendored directories, below) or use a machine with more RAM.
 
 To set the main-thread heap yourself on a memory-constrained host, pass
 `--memory-budget <mb>`: analyze re-runs with exactly that V8 heap, overriding
-the auto-sizer and any `--max-old-space-size` pin. Node also applies this
-process-wide heap flag to parser workers, overriding their per-worker limits.
+the auto-sizer and any `--max-old-space-size` pin. During parser startup,
+the pool temporarily clears `--max-old-space-size`, `--max-semi-space-size`
+and `--max-heap-size` so V8 can apply the worker's own limits.
+Community-detection workers get the main heap those flags give (under
+`--max-heap-size` alone, slightly more). When the flags must not be cleared,
+because `--freeze-flags-after-init` froze them or the flags analyze reads from
+the command line and `NODE_OPTIONS` do not match the main heap V8 reports,
+parser workers keep the main heap and admission charges each one for it. A
+preload that changes heap flags after startup (`v8.setFlagsFromString`, or
+removing them from `NODE_OPTIONS`) goes unseen, and the module-hooks thread a
+preload's `module.register()` starts in a parser worker gets V8's default heap.
 
-Use `--resource-budget <MiB>` to admit the complete analyzer process family,
+Use `--resource-budget <MiB>` to set the reservation for parsing and embeddings,
 including the frontend, main heap, workers, native pools, embedding model, input
 queue, and headroom. An explicit heap or pool that cannot fit is rejected before
 work starts. Automatic sizing fixes the aggregate phase ceiling at 75% of
 effective process/container RAM, divided among concurrent auto-sync analyses.
 The main heap, workers, pools, and embedding reservations must fit that ceiling.
-Each parser worker reserves at least the main-heap allocation to account for
-Node's inherited limit. Automatic concurrency may shrink to fit; explicit worker
-counts must fit with that per-worker reservation. Automatic main-heap sizing
-leaves room for explicit worker counts and heap requests.
-The reservation is not an operating-system RSS limit. `analyze --watch` accepts
-the same budget. To enlarge the main heap, use `--memory-budget`; increase
+Each parser worker reserves its old-space cap plus 128 MiB for the young
+generation and native allocations. The automatic main heap takes what the pools, headroom and required
+workers leave; automatic worker count then uses only the remainder, and explicit
+worker counts must fit beside the main heap.
+Community-detection workers run outside these reservations. Process RSS can
+exceed the reserved total. `analyze --watch` accepts the same budget.
+To enlarge the main heap, use `--memory-budget`; increase
 `--resource-budget` as well if needed, within available RAM.
 
 `embeddings sync` runs in its current process and reserves its actual V8 heap
@@ -962,6 +1078,8 @@ npx gitnexus analyze
 
 Values above **32768 KB (32 MB)** are clamped to the tree-sitter parser ceiling; invalid values fall back to the 512 KB default with a one-time warning. When an override is active, `analyze` prints the effective threshold in its startup banner (e.g. `GITNEXUS_MAX_FILE_SIZE: effective threshold 2048KB (default 512KB)`).
 
+Parser workers have a 512 MiB minimum old-space cap. Their automatic cap depends on the memory left after sizing the main heap and on how many workers share it. Files above roughly 2 MB, or large explicit sub-batches (`GITNEXUS_WORKER_SUB_BATCH_MAX_BYTES`), can exceed it: the worker stops with `worker hit its <N>MB heap cap` and the file is quarantined, so it is missing from the graph. Raise the cap with `GITNEXUS_WORKER_HEAP_MB` when you raise `--max-file-size`.
+
 ### Code under a dot directory is missing
 
 The walker skips hidden paths, so symbols defined under a directory such as `.scallywag/` or `.config/` never reach the graph: `impact` and `context` answer `Target not found`, and `detect_changes` reports no changed symbols for a diff that only touches them. To index specific dot directories, list their names (comma-separated) and re-run `analyze`:
@@ -1021,7 +1139,7 @@ Four env vars expose the pool's resilience layers (respawn budget, cumulative-ti
 | `GITNEXUS_WORKER_READY_TIMEOUT_MS`              | `5000`                             | Startup budget for a parse worker to load its grammar bindings and report `{type:'ready'}`. Slots that miss it are treated as startup crashes. Raise it on a slow or heavily loaded host where a full pool cold-starting concurrently needs more than 5s. |
 | `GITNEXUS_MEMORY`                               | `off`                              | unset (autopilot on)                                                                                                                                                                                                                                      | `off` declines GitNexus's memory autopilot: analyze will neither re-run itself with a RAM-aware heap cap nor abort the parse before V8 enters its ineffective-mark-compact death spiral. Use it when you want to drive memory manually; to simply pin a heap size, pass Node's own `--max-old-space-size`, which is already honoured as your decision. |
 | `GITNEXUS_ANALYSIS_SUPERVISOR_BYTES` | nonnegative integer bytes | automatic | Internal inherited reservation for the waiting parent process. Leave unset for automatic accounting; a supplied value counts toward analysis admission and does not set the parent heap. |
-| `GITNEXUS_WORKER_HEAP_MB`                       | automatic admission              | Requested per-worker V8 old-generation limit, at least 512 MiB. Node's process heap flag can override it, so admission reserves the larger of the requested worker allocation and main-heap allocation, plus native memory. Automatic concurrency shrinks to fit the aggregate budget.                                                                                           |
+| `GITNEXUS_WORKER_HEAP_MB`                       | automatic admission              | Requested per-worker V8 old-generation limit, at least 512 MiB. Enforced on every parser worker; admission reserves it plus 128 MiB of native memory per worker. Automatic concurrency shrinks to fit the aggregate budget.                                                                                                                                                      |
 | `GITNEXUS_HEAP_LIMIT_SOURCE`                    | unset                              | Set by analyze itself (`budget` or `auto`) to record where the heap limit came from, so out-of-memory advice points at `--memory-budget` rather than a `--max-old-space-size` pin.                                                                        | Never — internal; set `--memory-budget` instead.                                                                                                                                                                                                                                                                                                       |
 | `GITNEXUS_SERVER_ANALYZE_HEAP_MB`               | automatic admission              | V8 old-generation heap for the web/MCP server's forked analyze worker. Defaults to the admitted main-heap reservation minus 48 MiB for young space. A positive integer overrides the old-generation heap in MiB; admission reserves that value plus 48 MiB and rejects it if the aggregate budget cannot fit.                                                              |
 | `GITNEXUS_CPP_CAPTURE_BUDGET_MS`                | `20000`                            | Per-file wall-clock budget for C++ capture extraction; on breach the file keeps partial captures with a warning (#2432). `0` expires immediately.                                                                                                         |

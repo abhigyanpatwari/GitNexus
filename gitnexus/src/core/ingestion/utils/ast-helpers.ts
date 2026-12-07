@@ -10,8 +10,25 @@ import {
 import { splitQualifiedName } from './qualified-name.js';
 import { isOverloadableCallable } from './callable-labels.js';
 
+/** Stable identity for a source range within one file. */
+export function sourceRangeKey(range: Range): string {
+  return `${range.startLine}:${range.startCol}-${range.endLine}:${range.endCol}`;
+}
+
 /** Tree-sitter AST node. Re-exported for use across ingestion modules. */
 export type SyntaxNode = Parser.SyntaxNode;
+
+/** Keep the same expression while stepping out through grouping parentheses. */
+export function outerParenthesizedExpression(node: SyntaxNode): SyntaxNode {
+  for (
+    let parent = node.parent;
+    parent?.type === 'parenthesized_expression';
+    parent = node.parent
+  ) {
+    node = parent;
+  }
+  return node;
+}
 
 /**
  * Qualify a name by its enclosing `mod_item` scope, so two same-tail items nested
@@ -173,6 +190,8 @@ export const isValueDefinitionLabel = (label: NodeLabel): boolean =>
  * concrete-typedef ranges the loop's separate typedef guard consumes.
  */
 export interface DefinitionPreScan {
+  /** Matches rejected by the provider cannot claim a name or emit a definition. */
+  readonly skippedMatches?: ReadonlySet<QueryMatchLike>;
   /**
    * Keys claimed by any non-value capture — consulted by `Const`/`Static`/
    * `Variable`. Includes `Property`, so an annotated Python attribute still
@@ -235,9 +254,20 @@ export const buildDefinitionPreScan = (
   matches: readonly QueryMatchLike[],
   provider: LanguageProvider,
 ): DefinitionPreScan => {
+  let skippedMatches: Set<QueryMatchLike> | undefined;
   const nonValue = new Set<string>();
   const callable = new Set<string>();
   const concreteTypedefRanges = new Set<string>();
+  const recordNameClaim = (
+    definition: SyntaxNode,
+    name: SyntaxNode | undefined,
+    label: NodeLabel,
+  ) => {
+    if (!name || isValueDefinitionLabel(label)) return;
+    const key = `${definition.startIndex}:${name.text}`;
+    nonValue.add(key);
+    if (isOverloadableCallable(label)) callable.add(key);
+  };
   for (const match of matches) {
     // ONE capture-map build per match feeds both suppression sets. These used
     // to be two independent passes over `matches` (each rebuilding this object)
@@ -254,21 +284,18 @@ export const buildDefinitionPreScan = (
       concreteTypedefRanges.add(nodeRangeKey(definitionNode));
     }
 
-    // No `@name` capture means nothing a lower-ranked capture could collide
-    // with — a value or property pattern always binds a name. Checked before
-    // `getLabelFromCaptures` so a nameless match never pays for label
-    // resolution (which can reach a provider's `labelOverride`).
     const nameNode = captureMap['name'];
-    if (nameNode === undefined) continue;
-
+    if (!nameNode && !provider.shouldSkipDefinitionCapture) continue;
     const label = getLabelFromCaptures(captureMap, provider);
-    if (label === null || isValueDefinitionLabel(label)) continue;
-
-    const key = `${definitionNode.startIndex}:${nameNode.text}`;
-    nonValue.add(key);
-    if (isOverloadableCallable(label)) callable.add(key);
+    if (label === null) continue;
+    if (provider.shouldSkipDefinitionCapture?.(captureMap, label)) {
+      skippedMatches ??= new Set();
+      skippedMatches.add(match);
+      continue;
+    }
+    recordNameClaim(definitionNode, nameNode, label);
   }
-  return { nonValue, callable, concreteTypedefRanges };
+  return { nonValue, callable, concreteTypedefRanges, skippedMatches };
 };
 
 /**
@@ -677,6 +704,12 @@ export interface EnclosingClassInfo {
    * node id. When absent, `classId` (the simple-tail key) is unchanged.
    */
   qualifiedClassId?: string;
+  /**
+   * The enclosing type's qualified name (e.g. "N.Box<bool>" or "N.Box")
+   * when `qualifiedNodeId` is enabled and the qualified name adds scope or
+   * normalization beyond `className`. Used to qualify member node IDs.
+   */
+  qualifiedClassName?: string;
 }
 
 /** Walk up AST to find enclosing class/struct/interface/impl, return its ID and name.
@@ -787,10 +820,50 @@ const javaIdentityCandidatesBelow = (root: SyntaxNode): SyntaxNode[] => {
   return candidates.sort((left, right) => left.startIndex - right.startIndex);
 };
 
+/** Group ordinary declarations by lexical type, including members of a
+ * generated owner. A literal dollar can overlap a binary-name separator. */
+const javaDeclaredBinaryNameMembers = (root: SyntaxNode, generated: readonly SyntaxNode[]) => {
+  const members = new Map<string, SyntaxNode[]>();
+  const named =
+    root.descendantsOfType?.([
+      ...JAVA_NAMED_TYPE_NODE_LABELS.keys(),
+      'annotation_type_declaration',
+    ]) ?? [];
+  if (!named.some((type) => type.childForFieldName?.('name')?.text.includes('$'))) return members;
+  if (JAVA_ANON_HOST_TYPES.has(root.type)) named.unshift(root);
+  const types = new Set([...named, ...generated].map(javaHostKey));
+  for (const type of named) {
+    if (isJavaLocalTypeNode(type)) continue;
+    let owner = type.parent;
+    while (owner && !types.has(javaHostKey(owner))) owner = owner.parent;
+    const key = owner ? javaHostKey(owner) : '';
+    const siblings = members.get(key);
+    if (siblings) siblings.push(type);
+    else members.set(key, [type]);
+  }
+  return members;
+};
+
 const buildJavaTypeIdentityState = (root: SyntaxNode): JavaTypeIdentityState => {
   const ordinalByStart = new Map<number, number>();
   const sequenceCounts = new Map<string, number>();
-  for (const candidate of javaIdentityCandidatesBelow(root)) {
+  const occupied = new Set<string>();
+  const namesByHost = new Map<string, string>();
+  const candidates = javaIdentityCandidatesBelow(root);
+  const members = javaDeclaredBinaryNameMembers(root, candidates);
+
+  // javac enters named members when it enters their owner, before attributing
+  // method bodies. A later source declaration can therefore reserve an ordinal.
+  function enterType(hostKey: string, binaryName: string): void {
+    occupied.add(binaryName);
+    namesByHost.set(hostKey, binaryName);
+    for (const member of members.get(hostKey) ?? []) {
+      const name = member.childForFieldName?.('name')?.text;
+      if (name) enterType(javaHostKey(member), binaryName ? binaryName + '$' + name : name);
+    }
+  }
+  enterType('', '');
+  for (const candidate of candidates) {
     const host = nearestJavaEnclosingType(candidate);
     if (host === null) continue;
     const isAnonymous = isJavaAnonymousBodyNode(candidate);
@@ -798,8 +871,15 @@ const buildJavaTypeIdentityState = (root: SyntaxNode): JavaTypeIdentityState => 
     // Anonymous types deliberately use the empty sequence key; malformed named
     // declarations must not enter that sequence.
     if (!isAnonymous && !bindingName) continue;
-    const sequenceKey = `${javaHostKey(host)}:${bindingName}`;
-    const ordinal = (sequenceCounts.get(sequenceKey) ?? 0) + 1;
+    const hostKey = javaHostKey(host);
+    const sequenceKey = `${hostKey}:${bindingName}`;
+    let ordinal = (sequenceCounts.get(sequenceKey) ?? 0) + 1;
+    const hostName = namesByHost.get(hostKey);
+    if (hostName !== undefined) {
+      const prefix = hostName + '$';
+      while (occupied.has(prefix + ordinal + bindingName)) ordinal++;
+      enterType(javaHostKey(candidate), prefix + ordinal + bindingName);
+    }
     sequenceCounts.set(sequenceKey, ordinal);
     ordinalByStart.set(candidate.startIndex, ordinal);
   }
@@ -915,6 +995,16 @@ export const synthesizeJavaTypeIdentity = (
   return identity;
 };
 
+/**
+ * An owner name as one line (#4384). A name the source splits across lines,
+ * such as a C++ specialization `formatter<A,\n    B>`, keeps the line break
+ * and indentation in `node.text`, and a CRLF checkout adds a carriage return
+ * that no node id may contain. Each whitespace run that holds a line break
+ * becomes one space, so a name written on one line is returned unchanged.
+ */
+export const singleLineName = (text: string): string =>
+  /[\r\n]/.test(text) ? text.replace(/\s+/g, (run) => (/[\r\n]/.test(run) ? ' ' : run)) : text;
+
 export const findEnclosingClassInfo = (
   node: SyntaxNode,
   filePath: string,
@@ -948,11 +1038,15 @@ export const findEnclosingClassInfo = (
    * binding wrapper, an enclosing callable, an anonymous ordinal). Null falls
    * through to the generic derivation.
    */
-  resolveContainerTypeOwner?: (
-    container: SyntaxNode,
-    filePath: string,
-  ) => { readonly name: string; readonly label: NodeLabel } | null,
-  resolveDetachedOwnerName?: LanguageProvider['resolveDetachedOwnerName'],
+  resolveContainerTypeOwner?: LanguageProvider['resolveContainerTypeOwner'],
+  {
+    resolveDetachedOwnerName,
+    qualifiedMemberIds = false,
+  }: {
+    resolveDetachedOwnerName?: LanguageProvider['resolveDetachedOwnerName'];
+    /** Also answer `qualifiedClassName` (`ClassExtractor.qualifiedMemberIds`). */
+    qualifiedMemberIds?: boolean;
+  } = {},
 ): EnclosingClassInfo | null => {
   let current = node.parent;
   let iterations = 0;
@@ -966,7 +1060,7 @@ export const findEnclosingClassInfo = (
       return null;
     }
     const detachedOwnerName = resolveDetachedOwnerName?.(current);
-    if (detachedOwnerName !== undefined) return { className: detachedOwnerName };
+    if (detachedOwnerName !== undefined) return { className: singleLineName(detachedOwnerName) };
     // Go: the `type_spec` IS the declared type (`type User struct { ... }`, and
     // one per member of a grouped `type ( A struct{…}; B struct{…} )` block).
     //
@@ -1018,6 +1112,7 @@ export const findEnclosingClassInfo = (
       resolveEnclosingOwner(current) === current
     ) {
       const syntheticOwner = resolveContainerTypeOwner(current, filePath);
+      if (syntheticOwner === false) return null;
       if (syntheticOwner !== null) {
         return {
           classId: generateId(syntheticOwner.label, `${filePath}:${syntheticOwner.name}`),
@@ -1054,6 +1149,7 @@ export const findEnclosingClassInfo = (
       // class-like node is minted under, so owner id == node id.
       if (resolveContainerTypeOwner !== undefined) {
         const containerOwner = resolveContainerTypeOwner(current, filePath);
+        if (containerOwner === false) return null;
         if (containerOwner !== null) {
           return {
             classId: generateId(containerOwner.label, `${filePath}:${containerOwner.name}`),
@@ -1209,6 +1305,21 @@ export const findEnclosingClassInfo = (
         // unchanged. (Go receiver / Rust impl branches return earlier and are
         // intentionally untouched here.)
         const qualifiedOwnerName = getQualifiedOwnerName?.(current, nameNode.text);
+        // Member ids keep the class's own template arguments (`N.Box<bool>`)
+        // unless the qualified path already carries them.
+        let qualifiedClassName: string | undefined;
+        if (qualifiedMemberIds && qualifiedOwnerName != null) {
+          const templateSuffix = nameNode.text.slice(stripTemplateArguments(nameNode.text).length);
+          const trailingOwnerSegment = qualifiedOwnerName.slice(
+            qualifiedOwnerName.lastIndexOf('.') + 1,
+          );
+          const memberOwnerName =
+            templateSuffix && !trailingOwnerSegment.includes('<')
+              ? `${qualifiedOwnerName}${templateSuffix}`
+              : qualifiedOwnerName;
+          const ownerName = singleLineName(memberOwnerName);
+          if (ownerName !== singleLineName(nameNode.text)) qualifiedClassName = ownerName;
+        }
         const qualifiedClassId =
           qualifiedOwnerName != null && qualifiedOwnerName !== nameNode.text
             ? generateId(
@@ -1222,8 +1333,9 @@ export const findEnclosingClassInfo = (
             : undefined;
         return {
           classId: generateId(label, `${filePath}:${classIdName}`),
-          className: nameNode.text,
+          className: singleLineName(nameNode.text),
           ...(qualifiedClassId !== undefined ? { qualifiedClassId } : {}),
+          ...(qualifiedClassName !== undefined ? { qualifiedClassName } : {}),
         };
       }
     }

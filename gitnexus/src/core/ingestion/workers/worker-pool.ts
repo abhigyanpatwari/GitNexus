@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 
 import { logger } from '../../logger.js';
 import { createQuarantine } from './quarantine.js';
+import type { ParseWorkerInput } from './parse-worker.js';
+import { spawnWithOwnHeapLimit } from './worker-heap-limit.js';
 
 /**
  * Worker IPC uses Node's native `worker.postMessage(value, transferList)`
@@ -20,7 +22,7 @@ import { createQuarantine } from './quarantine.js';
  * removing it cut one full structured-clone pass per message.
  *
  * Sub-batch dispatch payload shape:
- *   `{ type: 'sub-batch', files: Array<{ path: string; content: Uint8Array; cacheKey?: string }> }`
+ *   `{ type: 'sub-batch', files: Array<{ path: string; content: Uint8Array; cacheKey?: string; parseContext?: string }> }`
  *
  * The file `content` is a `Uint8Array` (not a string) so its
  * underlying `ArrayBuffer` can be transferred zero-copy via
@@ -35,8 +37,6 @@ import { createQuarantine } from './quarantine.js';
  * bypasses the pool, so transferring its outputs is safe.
  */
 
-type ParseWorkerItem = { path: string; content: string; cacheKey?: string };
-
 /**
  * Type guard: every element of `items` has the parse-worker shape
  * (`{path: string, content: string}`). Used to narrow the generic input
@@ -46,7 +46,7 @@ type ParseWorkerItem = { path: string; content: string; cacheKey?: string };
  */
 function isParseWorkerItemArray<T>(
   items: readonly T[],
-): items is readonly T[] & readonly ParseWorkerItem[] {
+): items is readonly T[] & readonly ParseWorkerInput[] {
   if (items.length === 0) return false;
   for (const it of items) {
     if (it == null || typeof it !== 'object') return false;
@@ -71,7 +71,10 @@ function isParseWorkerItemArray<T>(
  */
 export function buildDispatchMessage<T>(items: readonly T[]): {
   message:
-    | { type: 'sub-batch'; files: Array<{ path: string; content: Uint8Array; cacheKey?: string }> }
+    | {
+        type: 'sub-batch';
+        files: ParseWorkerInput<Uint8Array>[];
+      }
     | {
         type: 'sub-batch';
         files: readonly T[];
@@ -82,9 +85,9 @@ export function buildDispatchMessage<T>(items: readonly T[]): {
     return { message: { type: 'sub-batch', files: items } };
   }
 
-  // After the type guard, `items` is narrowed to `readonly ParseWorkerItem[]`.
+  // After the type guard, `items` is narrowed to `readonly ParseWorkerInput[]`.
   const encoder = new TextEncoder();
-  const files: Array<{ path: string; content: Uint8Array; cacheKey?: string }> = [];
+  const files: ParseWorkerInput<Uint8Array>[] = [];
   const transferList: ArrayBuffer[] = [];
   for (const item of items) {
     const u8 = encoder.encode(item.content);
@@ -92,6 +95,7 @@ export function buildDispatchMessage<T>(items: readonly T[]): {
       path: item.path,
       content: u8,
       ...(item.cacheKey === undefined ? {} : { cacheKey: item.cacheKey }),
+      ...(item.parseContext === undefined ? {} : { parseContext: item.parseContext }),
     });
     transferList.push(u8.buffer as ArrayBuffer);
   }
@@ -1113,27 +1117,23 @@ export const createWorkerPool = (
   const stallTracker = options?.stallMsProbe
     ? { read: options.stallMsProbe, stop: (): void => undefined }
     : startHeartbeatStallTracker();
+  const workerOptions = {
+    // Pipe stderr for crash reports and stdout for hosts where inheritance breaks startup.
+    stdout: true,
+    stderr: true,
+    workerData: workerStoreData,
+    resourceLimits: {
+      // Deeply nested CFG visitors need more than Node's 4 MiB worker stack.
+      stackSizeMb: 16,
+      maxOldGenerationSizeMb: workerHeapCapMb,
+      // Three 32 MiB semi-spaces fit inside the 128 MiB worker allowance.
+      // Asking V8 for 128 MiB rounds the young generation up to 192 MiB.
+      maxYoungGenerationSizeMb: 96,
+    },
+  };
   const spawnWorker =
     options?.workerFactory ??
-    ((url: URL) =>
-      new Worker(url, {
-        // Piped (not inherited) stdio: stderr for crash capture (#1741),
-        // stdout because inherited stdout triggers silent startup crashes on
-        // some hosts (see forwardWorkerStdout).
-        stdout: true,
-        stderr: true,
-        workerData: workerStoreData,
-        // The CFG visitors build per-function control-flow graphs by RECURSIVE
-        // descent over the tree-sitter AST, so deeply-nested source overflows
-        // the worker thread's call stack. A worker's stack is governed by
-        // `resourceLimits.stackSizeMb` (Node default 4 MB) — the main process's
-        // `--stack-size` flag does NOT propagate to worker threads — so raise it
-        // here. This pushes the overflow threshold from ~1.5k to several-k
-        // nesting levels (far beyond any hand-written code); a deeper machine-
-        // generated nest is still caught per-function (buildFunctionCfg's R4
-        // try/catch) and only that function's PDG is skipped, never a crash.
-        resourceLimits: { stackSizeMb: 16, maxOldGenerationSizeMb: workerHeapCapMb },
-      }));
+    ((url: URL) => spawnWithOwnHeapLimit(() => new Worker(url, workerOptions)));
   /** Spawn + wire stdio capture/forwarding in one step (used by all spawn sites). */
   const spawnAndCapture = (url: URL): Worker => {
     const worker = spawnWorker(url);

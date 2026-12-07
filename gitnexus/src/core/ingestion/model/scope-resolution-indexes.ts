@@ -45,6 +45,7 @@ import type {
   DefIndex,
   FinalizedScc,
   FinalizeStats,
+  FinalizeOutput,
   ImportVisibility,
   MethodDispatchIndex,
   ModuleScopeIndex,
@@ -57,12 +58,16 @@ import type {
 } from 'gitnexus-shared';
 
 export interface ScopeResolutionIndexes {
+  /** Public module exports after re-export linking. */
+  readonly moduleExports?: FinalizeOutput['moduleExports'];
   /** Optional authoritative namespace exports, installed when the bundle is
    *  built, before return propagation. */
   readonly namespaceExportsByFile?: ReadonlyMap<string, ReadonlyMap<string, SymbolDefinition>>;
   readonly scopeTree: ScopeTree;
   readonly defs: DefIndex;
   readonly qualifiedNames: QualifiedNameIndex;
+  /** Scope boundary for optional workspace-wide guesses after lexical/import lookup fails. */
+  readonly nameFallbackFiles?: ReadonlySet<string>;
   readonly moduleScopes: ModuleScopeIndex;
   readonly methodDispatch: MethodDispatchIndex;
   /** What each scope imports, as finalize resolved it. The only access path:

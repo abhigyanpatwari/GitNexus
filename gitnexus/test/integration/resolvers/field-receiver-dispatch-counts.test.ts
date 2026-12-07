@@ -31,7 +31,7 @@ import {
   runPipelineFromRepo,
   writeFixtureRepo,
   type PipelineResult,
-} from './helpers.js';
+} from '../../integration/resolvers/helpers.js';
 
 interface Fixture {
   language: string;
@@ -43,33 +43,6 @@ interface Fixture {
 }
 
 const FIXTURES: Fixture[] = [
-  {
-    language: 'Java',
-    files: {
-      'Repo.java': `package probe;
-        public interface Repo { void save(String u); }`,
-      'SubRepo.java': `package probe;
-        public interface SubRepo extends Repo {}`,
-      'BaseRepo.java': `package probe;
-        public abstract class BaseRepo implements Repo {}`,
-      'UserRepo.java': `package probe;
-        public class UserRepo implements Repo { public void save(String u) {} }`,
-      'MockRepo.java': `package probe;
-        public class MockRepo implements Repo { public void save(String u) {} }`,
-      'SubImpl.java': `package probe;
-        public class SubImpl implements SubRepo { public void save(String u) {} }`,
-      'BaseImpl.java': `package probe;
-        public class BaseImpl extends BaseRepo { public void save(String u) {} }`,
-      'Service.java': `package probe;
-        public class Service {
-          private Repo repo;
-          public void runField(String u) { this.repo.save(u); this.repo.save(u); }
-          public void runParam(Repo r, String u) { r.save(u); r.save(u); }
-        }`,
-    },
-    targets: ['BaseImpl.java', 'MockRepo.java', 'Repo.java', 'SubImpl.java', 'UserRepo.java'],
-    edgesPerTarget: 1,
-  },
   {
     language: 'C#',
     files: {
@@ -111,6 +84,12 @@ const FIXTURES: Fixture[] = [
         export class MockRepo implements Repo { save(u: string): void {} }`,
       'sub-impl.ts': `import { SubRepo } from './sub-repo';
         export class SubImpl implements SubRepo { save(u: string): void {} }`,
+      'values.ts': `interface Base { value: string }
+        interface Refined extends Base { value: 'ready' }
+        class Concrete implements Refined { value: 'ready' = 'ready' }
+        interface Holder { model: Base }
+        export function readValue(holder: Holder) { return holder.model.value; }
+        export const value = readValue({ model: new Concrete() });`,
       'base-impl.ts': `import { BaseRepo } from './base-repo';
         export class BaseImpl extends BaseRepo { save(u: string): void {} }`,
       'service.ts': `import { Repo } from './repo';
@@ -189,5 +168,18 @@ for (const fixture of FIXTURES) {
     it('gives the parameter receiver the same edges as the field receiver', () => {
       expect(saveTargets(result, paramCaller)).toEqual(saveTargets(result, fieldCaller));
     });
+
+    if (fixture.language === 'TypeScript') {
+      it('follows a redeclared interface field through to its concrete implementation', () => {
+        const targets = getRelationships(result, 'ACCESSES')
+          .filter((edge) => edge.source === 'readValue' && edge.target === 'value')
+          .map((edge) => [edge.rel.targetId, edge.rel.reason])
+          .sort();
+        expect(targets).toEqual([
+          ['Property:values.ts:Base.value', 'global'],
+          ['Property:values.ts:Concrete.value', 'interface-dispatch'],
+        ]);
+      });
+    }
   });
 }

@@ -136,11 +136,27 @@ describe('incremental wiki update of a module with sub-modules', () => {
 
   afterEach(async () => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     await fs.rm(repoPath, { recursive: true, force: true });
+  });
+
+  it('rejects a relative custom Git path', () => {
+    vi.stubEnv('GITNEXUS_WIKI_GIT_PATH', 'git');
+    expect(() => run()).toThrow(/GITNEXUS_WIKI_GIT_PATH must be the absolute path/);
+  });
+
+  it('does not report an up-to-date wiki when neither revision is known', async () => {
+    await fs.rename(path.join(repoPath, '.git'), path.join(repoPath, 'saved-git'));
+    const metaPath = path.join(wikiPath, 'meta.json');
+    const meta = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+    await fs.writeFile(metaPath, JSON.stringify({ ...meta, fromCommit: '' }));
+    expect((await run()).mode).toBe('full');
   });
 
   it('regenerates the sub-module page of a changed file before its parent page', async () => {
     await commitChange('billing.ts');
+    // Git discovery during wiki generation must be independent of the checkout and PATH.
+    vi.stubEnv('PATH', repoPath);
 
     expect(await run()).toEqual({ pagesGenerated: 3, mode: 'incremental', failedModules: [] });
 
@@ -338,18 +354,19 @@ describe('incremental wiki update of a module with sub-modules', () => {
     expect(await page('shop')).toContain('Commerce page, revision 3.');
   });
 
-  it('still finds a renamed module by the page name it kept', async () => {
-    // The catch-all module renamed on --review: new files are still listed as Other.
+  it('resolves an existing file recorded under its module’s old name', async () => {
     await regenerateWith((tree) => {
       tree[1] = { name: 'Misc', slug: 'other', files: ['notes.ts'] };
     });
-    await fs.writeFile(path.join(repoPath, 'todo.ts'), 'export const todo = 1;\n');
-    vi.mocked(getAllFiles).mockResolvedValue(['billing.ts', 'shipping.ts', 'notes.ts', 'todo.ts']);
-    git('add', 'todo.ts');
-    git('-c', 'user.name=Wiki Test', '-c', 'user.email=wiki@example.test', 'commit', '-qm', 'add');
+    const metaPath = path.join(wikiPath, 'meta.json');
+    const meta = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+    meta.moduleFiles.Other = meta.moduleFiles.Misc;
+    delete meta.moduleFiles.Misc;
+    await fs.writeFile(metaPath, JSON.stringify(meta));
+    await commitChange('notes.ts');
 
     expect(await run()).toEqual({ pagesGenerated: 2, mode: 'incremental', failedModules: [] });
-
     expect(requests.map((r) => r.page)).toEqual(['Misc', 'overview']);
+    expect(requests[0].prompt).toContain('--- notes.ts ---');
   });
 });
