@@ -59,7 +59,9 @@ function scanOwner(
   for (const takeover of takeovers) {
     if (!atOrBefore(takeover.from, position)) continue;
     // `until` is the block's exclusive end: the position just past it.
-    if (takeover.until === undefined || !atOrBefore(takeover.until, position)) owner = takeover;
+    if (takeover.until !== undefined && atOrBefore(takeover.until, position)) continue;
+    // The latest start wins, wherever it sits; a tie goes to the later entry.
+    if (owner === undefined || atOrBefore(owner.from, takeover.from)) owner = takeover;
   }
   return owner;
 }

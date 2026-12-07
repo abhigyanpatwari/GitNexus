@@ -80,16 +80,32 @@ it.each(['unrelatedBound', 'unrelatedInline'])(
     expect(calls[0]?.rel.targetId).toBe('Method:factory.kt:Product.m#0');
   },
 );
-it.each(['afterLoopBound', 'afterLoopInline', 'afterAnnotatedLoopBound', 'beforeLoopBound'])(
-  'uses the package factory outside the loop variable span in %s',
-  (caller) => {
-    const targets = getRelationships(result, 'CALLS')
-      .filter((edge) => edge.source === caller && edge.target === 'm')
-      .map((edge) => edge.rel.targetId)
-      .sort();
-    expect(targets).toEqual(['Method:factory.kt:Product.m#0', 'Method:parents.kt:Other.m#0']);
-  },
-);
+const product = 'Method:factory.kt:Product.m#0';
+const other = 'Method:parents.kt:Other.m#0';
+// Each CALLS edge id ends with its call site `:line:col:line:col`; ordering by
+// that site ties each target to the loop-body call or the call outside it.
+const callSite = (id: string, targetId: string): [number, number] => {
+  const [line, col] = id
+    .slice(id.lastIndexOf(targetId) + targetId.length + 1)
+    .split(':')
+    .map(Number);
+  // A parse miss must fail loudly; a NaN site would leave edge order to chance.
+  if (!Number.isInteger(line) || !Number.isInteger(col)) throw new Error(`no call site in ${id}`);
+  return [line, col];
+};
+it.each([
+  ['afterLoopBound', [other, product]],
+  ['afterLoopInline', [other, product]],
+  ['afterAnnotatedLoopBound', [other, product]],
+  ['beforeLoopBound', [product, other]],
+])('uses the package factory outside the loop variable span in %s', (caller, expected) => {
+  const targets = getRelationships(result, 'CALLS')
+    .filter((edge) => edge.source === caller && edge.target === 'm')
+    .map((edge) => ({ id: edge.rel.targetId, site: callSite(edge.rel.id, edge.rel.targetId) }))
+    .sort((a, b) => a.site[0] - b.site[0] || a.site[1] - b.site[1])
+    .map((call) => call.id);
+  expect(targets).toEqual(expected);
+});
 it.each(Object.keys(cases))('never uses a package factory for a shadowed head in %s', (file) => {
   const calls = getRelationships(result, 'CALLS').filter(
     (edge) => edge.rel.sourceId.includes(`:${file}:`) && edge.rel.targetId.includes('Product.m'),

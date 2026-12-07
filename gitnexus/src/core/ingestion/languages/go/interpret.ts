@@ -182,6 +182,15 @@ export function canonicalGoTypeSpelling(text: string): string {
   let depth = 0;
   for (let index = 0; index < source.length; index++) {
     const char = source.charAt(index);
+    // A string or rune (`[len("a  b")]int`) is copied as written.
+    if (char === '"' || char === "'" || char === '`') {
+      let end = index + 1;
+      while (end < source.length && source.charAt(end) !== char)
+        end += char !== '`' && source.charAt(end) === '\\' ? 2 : 1;
+      write(source.slice(index, end + 1));
+      index = end;
+      continue;
+    }
     if (GO_SPACE_RE.test(char)) {
       let end = index + 1;
       while (end < source.length && GO_SPACE_RE.test(source.charAt(end))) end++;

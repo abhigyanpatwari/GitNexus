@@ -150,6 +150,14 @@ describe('typeBindingTakeoverAt over many spans', () => {
     expect(typeBindingTakeoverAt(scope, 'l', at(6))).toBeUndefined();
   });
 
+  it('gives an unordered overlap to the latest start, not the last entry', () => {
+    const late: TypeBindingTakeover = { from: at(9), declaration, type: user };
+    const wide: TypeBindingTakeover = { from: at(3), until: at(12), declaration, type: parameter };
+    const scope = { typeBindingTakeovers: new Map([['l', [late, wide]]]) };
+    expect(typeBindingTakeoverAt(scope, 'l', at(10))).toBe(late);
+    expect(typeBindingTakeoverAt(scope, 'l', at(5))).toBe(wide);
+  });
+
   it('reads the live entry after inference replaces it with a typed copy', () => {
     const takeovers: TypeBindingTakeover[] = [
       { from: at(3), declaration },

@@ -347,6 +347,8 @@ describe('canonicalGoTypeSpelling (#4483)', () => {
     ['interface { }', 'interface{}'],
     ['struct {\n\tx int\n}', 'struct{ x int }'],
     ['( *User , error )', '(*User, error)'],
+    ['map[ [len("a  b")]int ]V', 'map[[len("a  b")]int]V'],
+    ['[len(`x  ]`)] User', '[len(`x  ]`)]User'],
   ])('spells %j as gofmt does', (written, canonical) => {
     expect(canonicalGoTypeSpelling(written)).toBe(canonical);
   });
