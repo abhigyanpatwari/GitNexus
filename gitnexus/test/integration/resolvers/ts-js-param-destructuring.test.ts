@@ -246,6 +246,12 @@ export function jsFromDirectFieldNameWorkaround({ address }) {
 export function jsFromUntypedControl({ address }) {
   address.save();
 }
+
+/** @param {Address} second */
+export function jsFromOmittedFirstJsDoc({ other }, { address }) {
+  other.save();
+  address.save();
+}
 `,
   });
 
@@ -315,5 +321,9 @@ export function jsFromUntypedControl({ address }) {
 
   it('keeps untyped JS destructured parameter unresolved (#1646 negative control)', () => {
     expect(callTargets('jsFromUntypedControl')).toEqual([]);
+  });
+
+  it('does not misbind omitted earlier JSDoc parameters onto another destructured slot', () => {
+    expect(callTargets('jsFromOmittedFirstJsDoc')).toEqual([]);
   });
 });

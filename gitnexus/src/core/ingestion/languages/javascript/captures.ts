@@ -401,6 +401,7 @@ function scanRecordValueEnd(inner: string, start: number): number | null {
       i = endQuote;
       continue;
     }
+    if (ch === '>' && i > start && inner[i - 1] === '=') continue;
     if (isAtTopDelim(counts) && (ch === ',' || ch === ';')) return i;
     if (!stepRecordDelimiters(ch, counts)) return null;
   }
@@ -694,7 +695,7 @@ function collectJsParamSlots(fnNode: SyntaxNode | null): readonly JsParamSlot[] 
     null;
   if (formalParams === null) return [];
   return formalParams.namedChildren
-    .filter((p): p is SyntaxNode => p !== null)
+    .filter((p): p is SyntaxNode => p !== null && !p.isExtra && p.type !== 'comment')
     .map(extractJsParamSlot);
 }
 
@@ -824,7 +825,9 @@ function bindJsDocDestructuredSlot(
   // Direct local workaround (`/** @param {User} user */ function f({ user })`):
   // preserve direct binding so valid edges are not rewritten as `User.user`.
   if (isDirectFieldWorkaround(entries, rootName, matchedSlot)) {
-    emitDirectParamBinding(rootName, entries[0].type, matchedSlot.node, out);
+    const normalized = normalizeDestructureParamType(entries[0].type);
+    if (normalized === null) return;
+    emitDirectParamBinding(rootName, normalized, matchedSlot.node, out);
     for (const field of matchedSlot.destructuredFields) {
       if (field.localName === rootName) boundFieldNodeIds.add(field.localNode.id);
     }
@@ -872,7 +875,7 @@ function emitRootJsDocEntries(
   entries: readonly JsDocParam[],
   slots: readonly JsParamSlot[],
   plainNames: ReadonlySet<string>,
-  singleDestructuredSlot: JsParamSlot | null,
+  hasAlignedAllParams: boolean,
   fnNode: SyntaxNode | null,
   fallbackAnchor: SyntaxNode,
   out: CaptureMatch[],
@@ -883,9 +886,8 @@ function emitRootJsDocEntries(
     emitPlainEntries(entries, fnNode ?? fallbackAnchor, out);
     return;
   }
-  const posSlot = rootIdx < slots.length ? slots[rootIdx] : null;
-  const hasPosDestructured = posSlot !== null && posSlot.destructuredFields.length > 0;
-  const matchedSlot = hasPosDestructured ? posSlot : singleDestructuredSlot;
+  const posSlot = hasAlignedAllParams && rootIdx < slots.length ? slots[rootIdx] : null;
+  const matchedSlot = posSlot !== null && posSlot.destructuredFields.length > 0 ? posSlot : null;
   if (matchedSlot === null) {
     emitPlainEntries(entries, fallbackAnchor, out);
     return;
@@ -905,9 +907,10 @@ function emitJsDocParamsForFunction(
 
   const slots = collectJsParamSlots(fnNode);
   const plainNames = new Set(slots.map((s) => s.plainName).filter((n): n is string => n !== null));
-  const destructuredSlots = slots.filter((s) => s.destructuredFields.length > 0);
-  const singleDestructuredSlot = destructuredSlots.length === 1 ? destructuredSlots[0] : null;
   const { rootOrder, byRoot } = groupJsDocParamsByRoot(params);
+  const hasAlignedAllParams =
+    rootOrder.length === slots.length &&
+    slots.every((slot, idx) => slot.plainName === null || rootOrder[idx] === slot.plainName);
 
   for (let rootIdx = 0; rootIdx < rootOrder.length; rootIdx++) {
     const rootName = rootOrder[rootIdx];
@@ -919,7 +922,7 @@ function emitJsDocParamsForFunction(
       entries,
       slots,
       plainNames,
-      singleDestructuredSlot,
+      hasAlignedAllParams,
       fnNode,
       fallbackAnchor,
       out,

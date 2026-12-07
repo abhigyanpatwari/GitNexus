@@ -31,9 +31,9 @@ const UNINFORMATIVE_DESTRUCTURE_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 const NON_OBJECT_UTILITY_RE = /^(?:Partial|Required|Pick|Omit|Record)<.+>$/;
-const STRUCTURAL_OR_LITERAL_RE = /^[{['"`]/;
 export const JS_IDENT_PART = '[$_\\p{ID_Start}][$\\p{ID_Continue}]*';
 const SIMPLE_IDENT_RE = new RegExp(`^${JS_IDENT_PART}$`, 'u');
+const DOTTED_IDENT_RE = new RegExp(`^${JS_IDENT_PART}(?:\\.${JS_IDENT_PART})*$`, 'u');
 
 export interface DestructuredParamField {
   readonly path: readonly string[];
@@ -174,8 +174,7 @@ export function normalizeDestructureParamType(rawType: string): string | null {
   if (
     UNINFORMATIVE_DESTRUCTURE_TYPES.has(trimmed) ||
     trimmed.includes('=>') ||
-    trimmed.includes('&') ||
-    STRUCTURAL_OR_LITERAL_RE.test(trimmed)
+    trimmed.includes('&')
   ) {
     return null;
   }
@@ -195,8 +194,8 @@ export function normalizeDestructureParamType(rawType: string): string | null {
   const candidate = readonlyInner ? readonlyInner[1].trim() : single;
   if (
     UNINFORMATIVE_DESTRUCTURE_TYPES.has(candidate) ||
-    STRUCTURAL_OR_LITERAL_RE.test(candidate) ||
-    reducesToContainedType(candidate)
+    reducesToContainedType(candidate) ||
+    !DOTTED_IDENT_RE.test(candidate)
   ) {
     return null;
   }

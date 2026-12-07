@@ -68,10 +68,12 @@ describe('TS destructured parameter capture synthesis', () => {
       function util({ address }: Partial<User>) {}
       function inter({ address }: A & B) {}
       function unk({ address }: unknown) {}
+      function nonIdent({ a }: typeof user, { b }: keyof User, { c }: User['prop'], { d }: (User)) {}
       function nullable({ address }: User | null) {}
       function wrapped({ address }: Readonly<Profile>) {}
     `;
     const bindings = typeBindings(emitTsScopeCaptures(src, 'sample.ts'));
+    expect(bindings.some((b) => ['a', 'b', 'c', 'd'].includes(b.name))).toBe(false);
     expect(bindings.filter((b) => b.name === 'address')).toHaveLength(2);
     expect(bindings).toContainEqual({
       name: '__destruct_param_0',
@@ -417,5 +419,48 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
         ['mode', 'semi', 'brace', 'esc', 'opt', 'bad', 'ignored'].includes(b.name),
       ),
     ).toBe(false);
+  });
+
+  it('guards omitted or misaligned JSDoc param tags, parameter comments, nested generic arrows, and Object workarounds', () => {
+    const src = `
+      /** @param {SecondOptions} secondOptions */
+      function omittedFirst({ a }, { b }) {}
+
+      /** @param {WrongId} misnamed */
+      function misalignedPlain(id, { c }) {}
+
+      /** @param {Address} opts.addr */
+      function withComment(/* leading comment */ { addr }) {}
+
+      /** @param {{ cb: Pair<() => Foo, Bar>, target: Target }} opts */
+      function genericArrow({ cb, target }) {}
+
+      /** @param {Object} objUser */
+      function objectWorkaround({ objUser = new User() }) {}
+    `;
+    const bindings = typeBindings(emitJsScopeCaptures(src, 'sample.js'));
+    expect(bindings.some((b) => ['a', 'b', 'c', 'cb'].includes(b.name))).toBe(false);
+    expect(bindings.some((b) => b.name.startsWith('__destruct_param_'))).toBe(false);
+    expect(bindings).toContainEqual({
+      name: 'addr',
+      type: 'Address',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: 'target',
+      type: 'Target',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: 'objUser',
+      type: 'User',
+      parameter: true,
+      destructured: false,
+      constructor: true,
+    });
   });
 });
