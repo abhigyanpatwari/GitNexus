@@ -346,6 +346,11 @@ export function applyPythonLexicalBindings(
     return env;
   };
   const globalWrites = new Set<string>();
+  // The loop bodies around a parameter's rebinding, by `claimKey` (later passes
+  // copy claims): a later iteration can run it after any point in them.
+  const loopBodies = new Map<string, Range[]>();
+  const claimKey = (claim: NameClaim): string =>
+    `${claim.name}@${claim.range.startLine}:${claim.range.startCol}`;
   for (const env of environments) {
     for (const [name, redirect] of env.directives)
       env.claims.push({
@@ -382,8 +387,10 @@ export function applyPythonLexicalBindings(
     };
     // The same spans the rebinding's type fact owns (`confineBranchRebindings`).
     const availableSpans = [availableFrom];
+    const loops: Range[] = [];
     let visible = true;
     for (const split of splits) {
+      if (split.loopsFrom !== undefined) loops.push(mapRange(range(split.arm)));
       // A jump out of a `try` body passes its handlers and `finally`: the
       // rebinding is seen there, and hidden past the `try`.
       if (split.escapes && split.tryBody !== undefined) {
@@ -425,6 +432,7 @@ export function applyPythonLexicalBindings(
         ? { redirect: 'module' }
         : {}),
     };
+    if (loops.length > 0) loopBodies.set(claimKey(claim), loops);
     const redirected = owner !== event.env;
     if (redirected)
       event.env.claims.push({ ...claim, redirect: event.env.directives.get(event.name) });
@@ -505,11 +513,20 @@ export function applyPythonLexicalBindings(
     }
     return visible;
   };
-  /** Does `claim` bind its name only after `at`, or become visible again
-   *  after it: a rebinding hidden in a later branch arm resumes past the join? */
+  /** Does `claim` bind its name only after `at`? A rebinding hidden at `at`
+   *  binds it after `at` too when a loop body holds both: a later iteration
+   *  runs it. One in an arm that excludes `at`'s never runs after `at`. */
   const availableAfter = (claim: NameClaim, at: Range): boolean => {
-    const starts = claim.availableSpans ?? (claim.availableFrom ? [claim.availableFrom] : []);
-    return !availableAt(claim, at) && starts.some((start, i) => i % 2 === 0 && after(start, at));
+    const from = claim.availableFrom ?? claim.availableSpans?.[0];
+    if (from !== undefined && after(from, at)) return true;
+    return (
+      !availableAt(claim, at) &&
+      (loopBodies.get(claimKey(claim)) ?? []).some(
+        (body) =>
+          !after({ startLine: body.startLine, startCol: body.startCol }, at) &&
+          after({ startLine: body.endLine, startCol: body.endCol }, at),
+      )
+    );
   };
   /** Does the nearest environment that binds `name` (re)bind it after `at`?
    *  Then the value at module end can differ from the one bound at `at`. */

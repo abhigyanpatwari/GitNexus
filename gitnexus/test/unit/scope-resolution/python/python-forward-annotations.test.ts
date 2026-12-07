@@ -111,10 +111,17 @@ describe('Python forward-annotation deferral', () => {
       expected: true,
     },
     {
-      // #4483: the rebinding is hidden in the later arm and visible again past the join.
-      label: "a quoted annotation in a later arm than a parameter's rebinding, which resumes",
+      // #4483: the arms exclude each other, so the rebinding never runs after the def.
+      label: "a quoted annotation in a later arm than a parameter's rebinding",
       source:
         'def outer(Config, c):\n    if c:\n        Config = Other\n    else:\n        def inner(x: "Config"): return x\n    return Config\n',
+      expected: false,
+    },
+    {
+      // #4483: a later iteration can run the rebinding after the def.
+      label: "a quoted annotation in a later arm than a parameter's rebinding, in a loop",
+      source:
+        'def outer(Config, xs):\n    for c in xs:\n        if c:\n            Config = Other\n        else:\n            def inner(x: "Config"): return x\n    return Config\n',
       expected: true,
     },
     {
