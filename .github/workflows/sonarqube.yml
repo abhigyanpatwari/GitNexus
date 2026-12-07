@@ -88,8 +88,9 @@ jobs:
         run: |
           install -m 0644 .sonar-settings/sonar-project.properties "$RUNNER_TEMP/sonar-project.properties"
           rm -rf .sonar-settings
-          # Java sources are analysed without compiled classes.
-          mkdir -p "$RUNNER_TEMP/sonar-java-binaries"
+          # Java sources are analysed without compiled classes, and the
+          # scanner's version check below starts from here, not from the tree.
+          mkdir -p "$RUNNER_TEMP/sonar-empty"
 
       - name: Authenticate to SonarQube Cloud
         uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2
@@ -99,6 +100,7 @@ jobs:
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         with:
           args: --version
+          projectBaseDir: ${{ runner.temp }}/sonar-empty
 
       - name: SonarQube scan
         shell: bash
@@ -114,7 +116,7 @@ jobs:
                 -Dsonar.projectKey=abhigyanpatwari_GitNexus
                 -Dsonar.qualitygate.wait=true
                 -Dsonar.java.source=21
-                "-Dsonar.java.binaries=$RUNNER_TEMP/sonar-java-binaries"
+                "-Dsonar.java.binaries=$RUNNER_TEMP/sonar-empty"
                 "-Dsonar.scm.revision=$HEAD_SHA")
           if [[ -n "$PR_NUMBER" ]]; then
             if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ || -z "$HEAD_REF" || -z "$BASE_REF" ]]; then
@@ -129,8 +131,18 @@ jobs:
           fi
           # An analyzer can log ERROR and still upload a successful report.
           # bash pipefail also propagates scanner and quality gate failures.
+          # One message is expected: the JavaScript analyzer cannot hand over
+          # the syntax tree of a file whose string literals hold a lone UTF-16
+          # surrogate, which GitNexus sources and tests need. The analysis
+          # still completes and reports its quality gate.
           sonar-scanner "${args[@]}" 2>&1 | awk '
             { print; fflush() }
-            /^[0-9:.]+[[:space:]]+ERROR([[:space:]]|$)/ { errors++ }
-            END { if (errors) { print "::error::SonarScanner logged " errors " error(s)"; exit 1 } }
+            /^[0-9:.]+[[:space:]]+ERROR([[:space:]]|$)/ {
+              if (/ERROR Failed to deserialize Protobuf message: Protocol message had invalid UTF-8\.$/) known++
+              else errors++
+            }
+            END {
+              if (known) print "::notice::SonarScanner logged " known " syntax tree handover error(s) for lone surrogates"
+              if (errors) { print "::error::SonarScanner logged " errors " error(s)"; exit 1 }
+            }
           '

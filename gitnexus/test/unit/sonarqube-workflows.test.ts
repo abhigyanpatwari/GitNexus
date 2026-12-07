@@ -123,6 +123,13 @@ describe('SonarQube Cloud analysis in GitHub Actions', () => {
     const move = scanStep('Move the settings out of the analysed tree').run ?? '';
     expect(move).toContain('"$RUNNER_TEMP/sonar-project.properties"');
     expect(move).toContain('rm -rf .sonar-settings');
+    // The version check that installs the scanner starts from an empty
+    // directory, so it does not look at a settings file in the analysed tree.
+    expect(move).toContain('mkdir -p "$RUNNER_TEMP/sonar-empty"');
+    expect(scanStep('Install SonarScanner').with).toEqual({
+      args: '--version',
+      projectBaseDir: '${{ runner.temp }}/sonar-empty',
+    });
   });
 
   it('analyses a pull request once: here for this repository, after the handoff for a fork', () => {
@@ -258,7 +265,7 @@ describe.skipIf(process.platform === 'win32')('SonarQube scan step', () => {
         '-Dsonar.organization=abhigyanpatwari',
         '-Dsonar.projectKey=abhigyanpatwari_GitNexus',
         '-Dsonar.qualitygate.wait=true',
-        '-Dsonar.java.binaries=/runner/temp/sonar-java-binaries',
+        '-Dsonar.java.binaries=/runner/temp/sonar-empty',
         `-Dsonar.scm.revision=${HEAD}`,
         '-Dsonar.pullrequest.key=4396',
         // One argument, whatever the fork named its branch.
@@ -293,5 +300,16 @@ describe.skipIf(process.platform === 'win32')('SonarQube scan step', () => {
     expect(logged.status).toBe(1);
     expect(logged.output).toContain('::error::SonarScanner logged 1 error(s)');
     expect(scan({}, 'echo "10:00:00.000 INFO  ERROR in a message is not a level"').status).toBe(0);
+  });
+
+  it('reports the known lone-surrogate message without failing, and still counts other errors', () => {
+    const known =
+      'echo "10:00:00.000 ERROR Failed to deserialize Protobuf message: Protocol message had invalid UTF-8."';
+    const alone = scan({}, known);
+    expect(alone.status).toBe(0);
+    expect(alone.output).toContain('::notice::SonarScanner logged 1 syntax tree handover error(s)');
+    const mixed = scan({}, known + '; echo "10:00:01.000 ERROR Unable to parse file"');
+    expect(mixed.status).toBe(1);
+    expect(mixed.output).toContain('::error::SonarScanner logged 1 error(s)');
   });
 });
