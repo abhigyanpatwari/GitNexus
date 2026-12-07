@@ -6,6 +6,7 @@ import {
   type NameClaim,
   type Range,
   type ScopeKind,
+  type SourcePosition,
 } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { splitImportStatement } from './import-decomposer.js';
@@ -481,17 +482,30 @@ export function applyPythonLexicalBindings(
     }
     return index.get(name);
   };
+  const after = (position: SourcePosition, at: Range): boolean =>
+    position.startLine > at.startLine ||
+    (position.startLine === at.startLine && position.startCol > at.startCol);
+  /** Is `claim` visible at `at`? Each of its spans' boundaries toggles that,
+   *  as the shared lookup reads them (`NameClaim.availableSpans`). */
+  const availableAt = (claim: NameClaim, at: Range): boolean => {
+    const spans = claim.availableSpans;
+    if (spans === undefined)
+      return claim.availableFrom === undefined || !after(claim.availableFrom, at);
+    let visible = false;
+    for (const boundary of spans) {
+      if (after(boundary, at)) break;
+      visible = !visible;
+    }
+    return visible;
+  };
+  /** Does `claim` bind its name only after `at`, or become visible again
+   *  after it: a rebinding hidden in a later branch arm resumes past the join? */
+  const availableAfter = (claim: NameClaim, at: Range): boolean => {
+    const starts = claim.availableSpans ?? (claim.availableFrom ? [claim.availableFrom] : []);
+    return !availableAt(claim, at) && starts.some((start, i) => i % 2 === 0 && after(start, at));
+  };
   /** Does the nearest environment that binds `name` (re)bind it after `at`?
    *  Then the value at module end can differ from the one bound at `at`. */
-  /** Does `claim` bind its name only after `at`? */
-  const availableAfter = (claim: NameClaim, at: Range): boolean => {
-    const from = claim.availableFrom ?? claim.availableSpans?.[0];
-    return (
-      from !== undefined &&
-      (from.startLine > at.startLine ||
-        (from.startLine === at.startLine && from.startCol > at.startCol))
-    );
-  };
   const boundAfter = (from: Environment, name: string, at: Range): boolean => {
     for (let env: Environment | undefined = from; env; env = env.parent) {
       const claims = claimsNamed(env, name);
@@ -513,7 +527,7 @@ export function applyPythonLexicalBindings(
    *  (NameError), and the enclosing binding is never read. */
   const namesTypingSelf = (from: Environment, written: string, at?: Range): boolean => {
     const [head = '', member] = pythonAnnotationNames(written);
-    const visible = (claim: NameClaim) => at === undefined || !availableAfter(claim, at);
+    const visible = (claim: NameClaim) => at === undefined || availableAt(claim, at);
     for (let env: Environment | undefined = from; env; env = env.parent) {
       const named = claimsNamed(env, head);
       if (named === undefined) continue;

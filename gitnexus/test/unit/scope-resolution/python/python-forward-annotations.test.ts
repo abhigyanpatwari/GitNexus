@@ -110,6 +110,19 @@ describe('Python forward-annotation deferral', () => {
         'from __future__ import annotations\n\ndef use(x: Report): return x\n\nclass Report:\n    pass\n',
       expected: true,
     },
+    {
+      // #4483: the rebinding is hidden in the later arm and visible again past the join.
+      label: "a quoted annotation in a later arm than a parameter's rebinding, which resumes",
+      source:
+        'def outer(Config, c):\n    if c:\n        Config = Other\n    else:\n        def inner(x: "Config"): return x\n    return Config\n',
+      expected: true,
+    },
+    {
+      label: "a quoted annotation in a later arm than a parameter's rebinding that returns",
+      source:
+        'def outer(Config, c):\n    if c:\n        Config = Other\n        return Config\n    else:\n        def inner(x: "Config"): return x\n    return Config\n',
+      expected: false,
+    },
   ])('$label: deferred=$expected', ({ source, expected }) => {
     expect(deferred(source, 'x')).toBe(expected);
   });
