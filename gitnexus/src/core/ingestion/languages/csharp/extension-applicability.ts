@@ -6,7 +6,9 @@ import {
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import {
+  functionVariableOf,
   scalarMemberOf,
+  writableParameter,
   type ExtensionArgument,
   type ExtensionParameter,
   type ExtensionSignature,
@@ -59,9 +61,12 @@ export function actualArguments(
   caller: ScopeId,
   scopes: ScopeResolutionIndexes,
 ): ExtensionArgument[] {
+  const callerPath = scopes.scopeTree.getScope(caller)?.filePath;
   return args.map((arg) => {
     if (!arg.variable) return arg;
     if (arg.mode) {
+      const localVar = functionVariableOf(caller, arg.variable, scopes);
+      if (localVar) return { ...arg, ...localVar };
       const claim = lookupNameClaim(caller, arg.variable, scopes);
       const bindings = claim.bindings;
       const field = bindings.length === 1 && bindings[0]?.origin === 'local' && bindings[0].def;
@@ -69,7 +74,9 @@ export function actualArguments(
       if (storage) return { ...arg, ...storage };
     }
     const binding = findReceiverTypeBinding(caller, arg.variable, scopes);
-    return { ...arg, type: binding?.declaredSpelling ?? binding?.rawName ?? '' };
+    const type = binding?.declaredSpelling ?? binding?.rawName ?? '';
+    if (!arg.mode || !callerPath) return { ...arg, type };
+    return { ...arg, type, writable: writableParameter(binding, callerPath, scopes) };
   });
 }
 

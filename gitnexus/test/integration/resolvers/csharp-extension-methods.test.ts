@@ -1032,3 +1032,93 @@ describe('C# extension lookup cost', () => {
     expect(fieldScopeWalks).toBe(0);
   });
 });
+
+const PROPS_AND_REF_FIXTURE = `
+namespace Support
+{
+    public class RemoteWidget { }
+}
+namespace Demo
+{
+    using Support;
+    public delegate void Hook();
+    public class Widget { }
+    public struct Badge { }
+    public class BaseThing
+    {
+        public RemoteWidget Remote { get; set; }
+    }
+    public class Thing : BaseThing
+    {
+        public Widget Caption { get { return new Widget(); } }
+        public Badge Tag { get; set; }
+        public Hook Callback { get; set; }
+    }
+    public class RefUser { }
+    public static class PropAndRefExt
+    {
+        public static void Caption(this Thing t) { }
+        public static void Tag(this Thing t) { }
+        public static void Remote(this Thing t) { }
+        public static void Callback(this Thing t) { }
+        public static void Fill(this RefUser u, ref int[] xs) { }
+        public static void Scalar(this RefUser u, ref int n) { }
+    }
+    public class Callers
+    {
+        public void ClassProperty(Thing t) => t.Caption();
+        public void StructProperty(Thing t) => t.Tag();
+        public void InheritedRemoteProperty(Thing t) => t.Remote();
+        public void DelegateProperty(Thing t) => t.Callback();
+        public void ViaLocal(RefUser u)
+        {
+            int[] ys = new int[1];
+            u.Fill(ref ys);
+        }
+        public void ViaInferredLocal(RefUser u)
+        {
+            var ys = new int[1];
+            u.Fill(ref ys);
+        }
+        public void ViaScalarLocal(RefUser u)
+        {
+            int n = 1;
+            u.Scalar(ref n);
+        }
+        public void ViaConstLocal(RefUser u)
+        {
+            const int n = 1;
+            u.Scalar(ref n);
+        }
+        public void ViaParams(RefUser u, params int[] xs) => u.Fill(ref xs);
+        public void ViaInParams(RefUser u, in int[] xs) => u.Fill(ref xs);
+    }
+}
+`;
+
+const PROP_REF_CASES: readonly ExpectedCall[] = [
+  ['ClassProperty', 'Caption', 'Method:PropsAndRef.cs:PropAndRefExt.Caption#1'],
+  ['StructProperty', 'Tag', 'Method:PropsAndRef.cs:PropAndRefExt.Tag#1'],
+  ['InheritedRemoteProperty', 'Remote', 'Method:PropsAndRef.cs:PropAndRefExt.Remote#1'],
+  ['DelegateProperty', 'Callback', 'Property:PropsAndRef.cs:Thing.Callback'],
+  ['ViaLocal', 'Fill', 'Method:PropsAndRef.cs:PropAndRefExt.Fill#2'],
+  ['ViaInferredLocal', 'Fill', 'Method:PropsAndRef.cs:PropAndRefExt.Fill#2'],
+  ['ViaScalarLocal', 'Scalar', 'Method:PropsAndRef.cs:PropAndRefExt.Scalar#2'],
+  ['ViaConstLocal', 'Scalar', undefined],
+  ['ViaParams', 'Fill', 'Method:PropsAndRef.cs:PropAndRefExt.Fill#2'],
+  ['ViaInParams', 'Fill', undefined],
+];
+
+describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
+  'C# non-delegate properties and ref extension arguments (#4530)',
+  () => {
+    const result = useFixture('csharp-extension-4530', { 'PropsAndRef.cs': PROPS_AND_REF_FIXTURE });
+
+    it.each(PROP_REF_CASES)('%s calls %s -> %s', (caller, member, expected) => {
+      const targets = getRelationships(result(), 'CALLS')
+        .filter((e) => e.source === caller && e.target === member)
+        .map((e) => e.rel.targetId);
+      expect(targets).toEqual(expected ? [expected] : []);
+    });
+  },
+);

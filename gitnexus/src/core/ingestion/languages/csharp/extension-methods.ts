@@ -17,6 +17,7 @@ import { csharpArityCompatibility } from './arity.js';
 import {
   extensionArguments,
   extensionLookupTiers,
+  memberTypeOf,
   scalarMemberOf,
   signatureOf,
   valueTypeOf,
@@ -62,7 +63,13 @@ interface ExtensionCandidate {
 
 type ExtensionTable = ReadonlyMap<string, readonly ExtensionCandidate[]>;
 
-const tables = new WeakMap<ScopeResolutionIndexes, ExtensionTable>();
+interface ExtensionWorkspaceIndex {
+  readonly byName: ExtensionTable;
+  readonly typeKeys: ReadonlyMap<string, SymbolDefinition>;
+  readonly declaringScopes: ReadonlyMap<string, ScopeId>;
+}
+
+const tables = new WeakMap<ScopeResolutionIndexes, ExtensionWorkspaceIndex>();
 
 /** Whether a type ends in an array rank (`Order[]`, `Order[,]?`,
  *  `Box<int>[]`). String checks instead of a regex keep this linear. */
@@ -182,12 +189,14 @@ function resolveReceiverTypeKey(
   return def === undefined ? undefined : typeKey(def);
 }
 
-/** Scope that owns each definition, for resolving names where it was declared. */
+/** Scope that owns each method/property definition, for resolving names where it was declared. */
 function owningScopes(scopes: ScopeResolutionIndexes): ReadonlyMap<string, ScopeId> {
   const byDef = new Map<string, ScopeId>();
   for (const scope of scopes.scopeTree.byId.values()) {
     for (const def of scope.ownedDefs) {
-      if (def.type === 'Method' && !byDef.has(def.nodeId)) byDef.set(def.nodeId, scope.id);
+      if ((def.type === 'Method' || def.type === 'Property') && !byDef.has(def.nodeId)) {
+        byDef.set(def.nodeId, scope.id);
+      }
     }
   }
   return byDef;
@@ -229,27 +238,27 @@ function toCandidate(
   };
 }
 
-function buildTable(scopes: ScopeResolutionIndexes): ExtensionTable {
-  const table = new Map<string, ExtensionCandidate[]>();
+function buildWorkspaceIndex(scopes: ScopeResolutionIndexes): ExtensionWorkspaceIndex {
+  const byName = new Map<string, ExtensionCandidate[]>();
   const declaringScopes = owningScopes(scopes);
   const typeKeys = workspaceTypeKeys(scopes);
   for (const def of scopes.defs.byId.values()) {
     const entry = toCandidate(def, scopes, declaringScopes, typeKeys);
     if (entry === undefined) continue;
-    const bucket = table.get(entry.name);
-    if (bucket === undefined) table.set(entry.name, [entry.candidate]);
+    const bucket = byName.get(entry.name);
+    if (bucket === undefined) byName.set(entry.name, [entry.candidate]);
     else bucket.push(entry.candidate);
   }
-  return table;
+  return { byName, typeKeys, declaringScopes };
 }
 
-function extensionTable(scopes: ScopeResolutionIndexes): ExtensionTable {
-  let table = tables.get(scopes);
-  if (table === undefined) {
-    table = buildTable(scopes);
-    tables.set(scopes, table);
+function extensionWorkspace(scopes: ScopeResolutionIndexes): ExtensionWorkspaceIndex {
+  let index = tables.get(scopes);
+  if (index === undefined) {
+    index = buildWorkspaceIndex(scopes);
+    tables.set(scopes, index);
   }
-  return table;
+  return index;
 }
 
 function visibleNamespaces(scopeId: ScopeId, scopes: ScopeResolutionIndexes) {
@@ -353,6 +362,30 @@ function isInstanceReceiverCall(
   return receiverName !== ownerName || isValueBinding(receiverName, site.inScope, scopes);
 }
 
+const NON_DELEGATE_TYPES = new Set(['Class', 'Struct', 'Record', 'Enum', 'Interface']);
+
+function isNonInvocableMember(
+  field: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  index: ExtensionWorkspaceIndex,
+): boolean {
+  if (scalarMemberOf(field, scopes) !== undefined) return true;
+  const spelling = memberTypeOf(field, scopes);
+  if (!spelling) return false;
+  const scope = index.declaringScopes.get(field.nodeId);
+  const owner = field.ownerId && scopes.defs.get(field.ownerId);
+  if (!scope || !owner) return false;
+  const key = resolveReceiverTypeKey(
+    spelling,
+    scope,
+    namespaceOfClass(owner),
+    scopes,
+    index.typeKeys,
+  );
+  const resolved = key ? index.typeKeys.get(key) : undefined;
+  return resolved !== undefined && NON_DELEGATE_TYPES.has(resolved.type);
+}
+
 /** C# §12.8.10.3: extension invocation is tried only when ordinary member
  *  lookup finds nothing applicable on the receiver type or its bases. A
  *  method counts as applicable unless its arity or a literal argument type
@@ -364,6 +397,7 @@ function hasApplicableInstanceMember(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   model: SemanticModel,
+  index: ExtensionWorkspaceIndex,
 ): boolean {
   const chain = [ownerDef.nodeId, ...scopes.methodDispatch.mroFor(ownerDef.nodeId)];
   return chain.some(
@@ -373,7 +407,7 @@ function hasApplicableInstanceMember(
         .some((member) => acceptsInstanceCall(member, site)) ||
       model.fields
         .lookupAllByOwner(ownerId, memberName)
-        .some((field) => scalarMemberOf(field, scopes) === undefined),
+        .some((field) => !isNonInvocableMember(field, scopes, index)),
   );
 }
 
@@ -506,8 +540,9 @@ export function resolveCsharpExtensionMember(
 ): ReceiverMemberResolution | undefined {
   const receiver = site.explicitReceiver;
   if (!receiver || !isInstanceReceiverCall(ownerDef, site, scopes)) return undefined;
-  const candidates = extensionTable(scopes).get(memberName);
-  if (!candidates || hasApplicableInstanceMember(ownerDef, memberName, site, scopes, model))
+  const index = extensionWorkspace(scopes);
+  const candidates = index.byName.get(memberName);
+  if (!candidates || hasApplicableInstanceMember(ownerDef, memberName, site, scopes, model, index))
     return undefined;
   const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
   if (!path) return undefined;

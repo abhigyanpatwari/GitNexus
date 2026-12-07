@@ -48,8 +48,10 @@ interface FileFacts {
   calls: Record<string, ExtensionArgument[]>;
   signatures: Record<string, ExtensionSignature>;
   nonInvocable: Record<string, ScalarMember>;
+  memberTypes: Record<string, string>;
   valueTypes: Record<string, 'boxable' | 'ref'>;
   restrictedParameters: Record<string, true>;
+  functionVariables: Record<string, Record<string, ScalarMember>>;
 }
 
 function position(range: Pick<Range, 'startLine' | 'startCol'>): string {
@@ -69,8 +71,10 @@ export function beginExtensionFacts(path: string): FileFacts {
     calls: {},
     signatures: {},
     nonInvocable: {},
+    memberTypes: {},
     valueTypes: {},
     restrictedParameters: {},
+    functionVariables: {},
   };
   pending = { path, facts };
   return facts;
@@ -119,12 +123,30 @@ function extensionSignature(method: SyntaxNode): ExtensionSignature | undefined 
   };
 }
 
-// A scalar field or property cannot be invoked. A mutable static field also
-// provides unambiguous storage for a directly named ref/out argument.
+const ALWAYS_NON_INVOCABLE_TYPES = new Set(['array_type', 'tuple_type']);
+const NAMED_MEMBER_TYPES = new Set([
+  'identifier',
+  'qualified_name',
+  'alias_qualified_name',
+  'generic_name',
+]);
+
+function isNonDynamicPredefined(type: SyntaxNode): boolean {
+  if (type.type === 'predefined_type') return type.text !== 'dynamic';
+  if (type.type !== 'nullable_type') return false;
+  const inner = type.firstNamedChild;
+  return inner?.type === 'predefined_type' && inner.text !== 'dynamic';
+}
+
+// A scalar, array, or tuple field/property cannot be invoked. A mutable static
+// field also provides unambiguous storage for a directly named ref/out argument.
 function scalarMember(property: SyntaxNode): ScalarMember | undefined {
   const declaration = property.namedChildren.find((c) => c.type === 'variable_declaration');
   const type = (declaration ?? property).childForFieldName('type');
-  if (type?.type !== 'predefined_type' || type.text === 'dynamic') return undefined;
+  if (!type) return undefined;
+  if (!isNonDynamicPredefined(type) && !ALWAYS_NON_INVOCABLE_TYPES.has(type.type)) {
+    return undefined;
+  }
   const writable =
     !!declaration &&
     hasModifier(property, 'static') &&
@@ -133,12 +155,175 @@ function scalarMember(property: SyntaxNode): ScalarMember | undefined {
   return { type: type.text, writable };
 }
 
+function nominalMemberType(property: SyntaxNode): string | undefined {
+  const declaration = property.namedChildren.find((c) => c.type === 'variable_declaration');
+  let type = (declaration ?? property).childForFieldName('type');
+  if (type?.type === 'nullable_type') type = type.firstNamedChild;
+  if (!type || !NAMED_MEMBER_TYPES.has(type.type)) return undefined;
+  let spelling = type.text.replace(/^global\s*::\s*/u, 'global::').trim();
+  const generic = spelling.indexOf('<');
+  if (generic >= 0) spelling = spelling.slice(0, generic);
+  spelling = spelling.replace(/[?\s]/gu, '');
+  return spelling.length > 0 ? spelling : undefined;
+}
+
+function isWritableLocalDeclaration(statement: SyntaxNode): boolean {
+  if (statement.type !== 'local_declaration_statement') return false;
+  if (hasModifier(statement, 'const')) return false;
+  return !statement.children.some((c) => c.type === 'const' || c.type === 'using');
+}
+
+const NESTED_CALLABLE_TYPES = new Set([
+  'method_declaration',
+  'constructor_declaration',
+  'destructor_declaration',
+  'operator_declaration',
+  'conversion_operator_declaration',
+  'local_function_statement',
+  'lambda_expression',
+  'anonymous_method_expression',
+]);
+
+function normalizeArrayRank(text: string): string {
+  if (!text.includes('[')) return text;
+  return text.replace(/\[[^[\]]*\]/gu, (bracket) => {
+    let commas = 0;
+    for (const ch of bracket) {
+      if (ch === ',') commas++;
+    }
+    return `[${','.repeat(commas)}]`;
+  });
+}
+
+function normalizeLocalType(typeNode: SyntaxNode): string {
+  const text = typeNode.text.trim();
+  if (typeNode.type === 'array_type') {
+    return normalizeArrayRank(text.replaceAll(/\s+/gu, ''));
+  }
+  return normalizeArrayRank(text);
+}
+
+function setLocalVariable(
+  vars: Record<string, ScalarMember>,
+  name: string,
+  entry: ScalarMember,
+): void {
+  const existing = vars[name];
+  if (existing && existing.type !== entry.type) {
+    vars[name] = { type: '', writable: false };
+    return;
+  }
+  vars[name] = entry;
+}
+
+function findParamsBinding(
+  paramList: SyntaxNode,
+  paramsIndex: number,
+): { typeNode: SyntaxNode; nameNode: SyntaxNode; nextIndex: number } | undefined {
+  let typeNode: SyntaxNode | null = null;
+  for (let j = paramsIndex + 1; j < paramList.childCount; j++) {
+    const sibling = paramList.child(j);
+    if (!sibling?.isNamed || sibling.type === 'parameter') continue;
+    if (!typeNode) {
+      typeNode = sibling;
+    } else if (sibling.type === 'identifier') {
+      return { typeNode, nameNode: sibling, nextIndex: j };
+    }
+  }
+  return undefined;
+}
+
+function recordSingleParameter(param: SyntaxNode, vars: Record<string, ScalarMember>): void {
+  const name = param.childForFieldName('name')?.text;
+  const typeNode = param.childForFieldName('type');
+  if (!name || !typeNode) return;
+  const restricted = param.namedChildren.some(
+    (c) => c.type === 'modifier' && c.text !== 'ref' && c.text !== 'params',
+  );
+  setLocalVariable(vars, name, { type: normalizeLocalType(typeNode), writable: !restricted });
+}
+
+function recordCallableParameters(fn: SyntaxNode, vars: Record<string, ScalarMember>): void {
+  const paramList = fn.childForFieldName('parameters');
+  if (!paramList) return;
+  for (let i = 0; i < paramList.childCount; i++) {
+    const child = paramList.child(i);
+    if (!child) continue;
+    if (child.type === 'parameter') {
+      recordSingleParameter(child, vars);
+    } else if (!child.isNamed && child.type === 'params') {
+      const match = findParamsBinding(paramList, i);
+      if (!match) continue;
+      i = match.nextIndex;
+      setLocalVariable(vars, match.nameNode.text, {
+        type: normalizeLocalType(match.typeNode),
+        writable: true,
+      });
+    }
+  }
+}
+
+function inferredDeclaratorType(
+  declarator: SyntaxNode,
+  vars: Record<string, ScalarMember>,
+): string {
+  const rhs = declarator.lastNamedChild;
+  if (!rhs) return '';
+  if (rhs.type === 'object_creation_expression' || rhs.type === 'array_creation_expression') {
+    const createdType = rhs.childForFieldName('type');
+    return createdType ? normalizeLocalType(createdType) : '';
+  }
+  if (rhs.type === 'identifier') return vars[rhs.text]?.type ?? '';
+  return '';
+}
+
+function recordLocalDeclaration(stmt: SyntaxNode, vars: Record<string, ScalarMember>): void {
+  const decl = stmt.namedChildren.find((c) => c.type === 'variable_declaration');
+  const typeNode = decl?.childForFieldName('type');
+  if (!decl || !typeNode) return;
+  const writable = isWritableLocalDeclaration(stmt);
+  for (const child of decl.namedChildren) {
+    if (child.type !== 'variable_declarator') continue;
+    const name = child.childForFieldName('name')?.text;
+    if (!name) continue;
+    const type =
+      typeNode.type === 'implicit_type'
+        ? inferredDeclaratorType(child, vars)
+        : normalizeLocalType(typeNode);
+    setLocalVariable(vars, name, { type, writable });
+  }
+}
+
+function walkCallableLocals(node: SyntaxNode, vars: Record<string, ScalarMember>): void {
+  for (const child of node.namedChildren) {
+    if (child.type === 'local_declaration_statement') {
+      recordLocalDeclaration(child, vars);
+    } else if (!NESTED_CALLABLE_TYPES.has(child.type)) {
+      walkCallableLocals(child, vars);
+    }
+  }
+}
+
+function recordFunctionVariables(facts: FileFacts, fn: SyntaxNode): void {
+  const vars: Record<string, ScalarMember> = {};
+  recordCallableParameters(fn, vars);
+  const body = fn.childForFieldName('body');
+  if (body) walkCallableLocals(body, vars);
+  if (Object.keys(vars).length > 0) facts.functionVariables[nodePosition(fn)] = vars;
+}
+
 export function recordExtensionDeclaration(
   facts: FileFacts,
   nodes: Record<string, SyntaxNode>,
 ): void {
+  const fnScope = nodes['@scope.function'];
+  if (fnScope) recordFunctionVariables(facts, fnScope);
   const parameter = nodes['@type-binding.parameter'];
-  if (parameter?.namedChildren.some((c) => c.type === 'modifier' && c.text !== 'ref')) {
+  if (
+    parameter?.namedChildren.some(
+      (c) => c.type === 'modifier' && c.text !== 'ref' && c.text !== 'params',
+    )
+  ) {
     facts.restrictedParameters[nodePosition(parameter)] = true;
   }
   const name = nodes['@declaration.name'];
@@ -157,8 +342,14 @@ export function recordExtensionDeclaration(
     facts.valueTypes[nodePosition(name)] = hasModifier(value, 'ref') ? 'ref' : 'boxable';
   }
   const property = nodes['@declaration.property'];
-  const scalar = property && scalarMember(property);
-  if (scalar !== undefined) facts.nonInvocable[nodePosition(name)] = scalar;
+  if (!property) return;
+  const scalar = scalarMember(property);
+  if (scalar !== undefined) {
+    facts.nonInvocable[nodePosition(name)] = scalar;
+    return;
+  }
+  const named = nominalMemberType(property);
+  if (named !== undefined) facts.memberTypes[nodePosition(name)] = named;
 }
 
 export function recordExtensionCall(
@@ -213,8 +404,8 @@ export function extensionLookupTiers(
   return workspaces.get(scopes.scopeTree)?.tiers;
 }
 
-// A by-value or ref parameter is writable storage. An in, ref readonly or
-// possibly unassigned out parameter cannot supply that proof.
+// A by-value, ref, or params parameter is writable storage. An in, ref readonly
+// or possibly unassigned out parameter cannot supply that proof.
 export function writableParameter(
   ref: TypeRef | undefined,
   path: string,
@@ -224,6 +415,26 @@ export function writableParameter(
   if (scopes.scopeTree.getScope(ref.declaredAtScope)?.filePath !== path) return false;
   const restricted = workspaces.get(scopes.scopeTree)?.files.get(path)?.restrictedParameters;
   return !!restricted && !restricted[position(ref.bindingRange)];
+}
+
+export function functionVariableOf(
+  caller: ScopeId,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+): ScalarMember | undefined {
+  const files = workspaces.get(scopes.scopeTree)?.files;
+  if (!files) return undefined;
+  const visited = new Set<ScopeId>();
+  let current: ScopeId | null = caller;
+  while (current !== null && !visited.has(current)) {
+    visited.add(current);
+    const scope = scopes.scopeTree.getScope(current);
+    if (!scope || (scope.kind !== 'Function' && scope.kind !== 'Block')) break;
+    const found = files.get(scope.filePath)?.functionVariables?.[position(scope.range)]?.[name];
+    if (found) return found;
+    current = scope.parent;
+  }
+  return undefined;
 }
 
 export function signatureOf(
@@ -250,6 +461,14 @@ export function scalarMemberOf(
 ): ScalarMember | undefined {
   const facts = workspaces.get(scopes.scopeTree)?.files.get(def.filePath);
   return def.nameRange && facts?.nonInvocable[position(def.nameRange)];
+}
+
+export function memberTypeOf(
+  def: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+): string | undefined {
+  const facts = workspaces.get(scopes.scopeTree)?.files.get(def.filePath);
+  return def.nameRange && facts?.memberTypes?.[position(def.nameRange)];
 }
 
 export function extensionArguments(
