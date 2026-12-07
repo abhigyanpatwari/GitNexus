@@ -14,6 +14,7 @@ import {
 import { detectGoInterfaceImplementations } from './interface-impls.js';
 import { populateGoRangeBindings } from './range-binding.js';
 import { expandGoWildcardNames } from './expand-wildcards.js';
+import { permitsGoIndex } from './index-operand.js';
 import { goMapValueType, goQualifiedTypeLookupSpelling } from './interpret.js';
 import { goIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { goIsNamespaceMemberVisible } from './namespace-member-visibility.js';
@@ -23,7 +24,7 @@ import { emitMethodOwnerEdges } from '../../scope-resolution/graph-bridge/owners
 
 /** Slice `[]T` and array `[N]T` / `[...]T` → the element spelling. Hoisted —
  *  a literal inside the hook would mint a fresh RegExp per folded subscript. */
-const GO_SLICE_ELEMENT_RE = /^\[[^\]]*\]\s*(.+)$/;
+const GO_SLICE_ELEMENT_RE = /^\[([^\]]*)\]\s*(.+)$/;
 
 export const goScopeResolver: ScopeResolver = {
   language: SupportedLanguages.Go,
@@ -79,15 +80,13 @@ export const goScopeResolver: ScopeResolver = {
   elementTypeOf: (containerType, via) => {
     if (via.kind !== 'index') return undefined;
     const t = containerType.trim();
-    // `map[K]V` — a subscript yields V. Literally the same matcher
-    // `normalizeGoTypeName` uses, so the two cannot disagree on what a map
-    // spelling is.
-    const mapValue = goMapValueType(t);
-    if (mapValue !== undefined) return mapValue;
-    // Slice `[]T` and array `[N]T` / `[...]T`.
-    const sliceMatch = GO_SLICE_ELEMENT_RE.exec(t);
-    if (sliceMatch !== null) return sliceMatch[1]!.trim();
-    return undefined;
+    if (t.startsWith('map[')) {
+      return goMapValueType(t, (key) => permitsGoIndex(via, key), via.rejectOperand);
+    }
+    const slice = GO_SLICE_ELEMENT_RE.exec(t);
+    if (slice === null) return undefined;
+    if (!permitsGoIndex(via, undefined, slice[1])) return via.rejectOperand?.();
+    return slice[2].trim();
   },
 
   buildMro: (graph, parsedFiles, nodeLookup) =>

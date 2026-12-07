@@ -1,3 +1,4 @@
+import { matchingGoDelimiter } from './generic-type-parameters.js';
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
 
 export function interpretGoImport(captures: CaptureMatch): ParsedImport | null {
@@ -89,16 +90,20 @@ export function interpretGoTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   return { boundName: name, rawTypeName: normalizedType, source };
 }
 
-/** Shallow `map[K]V` spelling match — the key is anything up to the first `]`,
- *  so a nested map key (`map[map[a]b]V`) is deliberately NOT recognised. Held
- *  in one place so the capture-side normalizers and the resolver's element-type
- *  hook cannot drift on what counts as a map spelling. */
-const GO_MAP_VALUE_RE = /^map\[[^\]]+\]\s*(.+)$/;
-
-/** `map[K]V` → `V`, trimmed. `undefined` when `text` is not a map spelling. */
-export function goMapValueType(text: string): string | undefined {
-  const match = GO_MAP_VALUE_RE.exec(text);
-  return match === null ? undefined : match[1].trim();
+/** map[K]V yields V when the operand is assignable to K. Array and interface keys can contain brackets. */
+export function goMapValueType(
+  text: string,
+  acceptsKey?: (key: string) => boolean,
+  rejectOperand?: () => undefined,
+): string | undefined {
+  if (!text.startsWith('map[')) return undefined;
+  const close = matchingGoDelimiter(text, 3);
+  if (close <= 4 || text[close] !== ']') return undefined;
+  const key = text.slice(4, close).trim();
+  const value = text.slice(close + 1).trim();
+  if (!key || !value) return undefined;
+  if (acceptsKey !== undefined && !acceptsKey(key)) return rejectOperand?.();
+  return value;
 }
 
 export function normalizeGoTypeName(text: string): string {

@@ -63,7 +63,25 @@ const GO_SCOPE_QUERY = `
 ;; Same lockstep requirement as @declaration.struct above (#2837).
 (type_declaration
   (type_spec name: (type_identifier) @declaration.name
-    type: (interface_type)) @declaration.interface)
+    type: (interface_type) @declaration.field-type) @declaration.interface)
+
+;; Keep the RHS with its declaration across worker and disk caches. An alias retains the
+;; RHS identity; a defined type has its own identity and inherits the RHS's underlying type.
+(type_alias name: (type_identifier) @declaration.name
+  type: (_) @declaration.field-type) @declaration.type_alias
+(type_spec name: (type_identifier) @declaration.name
+  type: [(type_identifier) (qualified_type) (generic_type) (pointer_type) (array_type) (slice_type)
+         (map_type) (channel_type) (function_type) (parenthesized_type)] @declaration.field-type) @declaration.typedef
+(function_declaration type_parameters: (type_parameter_list
+  (type_parameter_declaration name: (identifier) @declaration.name) @declaration.typedef))
+(type_spec type_parameters: (type_parameter_list
+  (type_parameter_declaration name: (identifier) @declaration.name) @declaration.typedef)
+  type: [(struct_type) (interface_type)])
+;; A method's receiver type arguments declare the corresponding type parameters in its signature.
+(method_declaration receiver: (parameter_list (parameter_declaration type: [
+  (generic_type type_arguments: (type_arguments (type_elem (type_identifier) @declaration.name) @declaration.typedef))
+  (pointer_type (generic_type type_arguments: (type_arguments (type_elem (type_identifier) @declaration.name) @declaration.typedef)))
+])))
 
 ;; Declarations — function
 (function_declaration
@@ -106,18 +124,25 @@ const GO_SCOPE_QUERY = `
 ;; Declarations — variables
 (var_declaration
   (var_spec
-    (identifier) @declaration.name)) @declaration.variable
+    name: (identifier) @declaration.name
+    type: (_)? @declaration.field-type)) @declaration.variable
 (var_declaration
   (var_spec_list
     (var_spec
-      (identifier) @declaration.name))) @declaration.variable
+      name: (identifier) @declaration.name
+      type: (_)? @declaration.field-type))) @declaration.variable
 
 (const_declaration
   (const_spec
-    (identifier) @declaration.name)) @declaration.const
+    ;; Only the first identifier has a name field in a const_spec.
+    (identifier) @declaration.name
+    type: (_)? @declaration.field-type)) @declaration.const
 
 (short_var_declaration
-  left: (expression_list (identifier) @declaration.name)) @declaration.variable
+  left: (expression_list [(identifier) (true) (false) (nil)] @declaration.name)) @declaration.variable
+(range_clause
+  left: (expression_list [(true) (false) (nil)] @declaration.name)
+  ":=") @declaration.variable
 
 ;; Imports
 (import_spec) @import.statement

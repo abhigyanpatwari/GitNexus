@@ -1,6 +1,8 @@
 import type { BindingRef, ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 
+import { GO_PREDECLARED_VALUES } from './index-operand.js';
+import { GO_INDEX_SCALAR, goTypeDeclarationKey } from './index-scalar.js';
 import { expandGoDotImports } from './expand-wildcards.js';
 import { goPackageDir, inferGoPackageName } from './package-clause.js';
 
@@ -51,14 +53,29 @@ function defBareName(def: SymbolDefinition): string {
   return def.qualifiedName?.split('.').pop() ?? def.qualifiedName ?? '';
 }
 
-function appendToIndex(
-  index: NameIndex,
-  filePath: string,
-  defs: readonly SymbolDefinition[],
-): void {
-  for (const def of defs) {
+const SCOPED_TYPES = new Set(['Typedef', 'TypeAlias', 'Interface', 'Struct']);
+
+function appendToIndex(index: NameIndex, file: ParsedFile): void {
+  const { filePath } = file;
+  const moduleBindings = file.scopes.find((scope) => scope.id === file.moduleScope)?.bindings;
+  for (const def of file.localDefs) {
     const name = defBareName(def);
     if (name === '') continue;
+    // A block-local type or predeclared-value shadow is invisible to its sibling files.
+    const scoped =
+      SCOPED_TYPES.has(def.type) ||
+      name === 'any' ||
+      name === 'error' ||
+      GO_INDEX_SCALAR.test(name) ||
+      GO_PREDECLARED_VALUES.has(name);
+    if (
+      scoped &&
+      moduleBindings &&
+      !moduleBindings
+        .get(name)
+        ?.some((b) => goTypeDeclarationKey(b.def) === goTypeDeclarationKey(def))
+    )
+      continue;
     const list = index.get(name) ?? [];
     list.push({ filePath, ref: { def, origin: 'namespace' } });
     index.set(name, list);
@@ -126,7 +143,7 @@ export function populateGoPackageSiblings(
   //    rules below decide who sees whom.
   interface SiblingFile {
     readonly filePath: string;
-    readonly defs: readonly SymbolDefinition[];
+    readonly parsed: ParsedFile;
     readonly isTest: boolean;
     readonly external: boolean;
   }
@@ -157,7 +174,7 @@ export function populateGoPackageSiblings(
       : { pkg: declared, external: false };
     const key = `${dir}\0${pkg}`;
     const list = filesByPackage.get(key) ?? [];
-    list.push({ filePath: parsed.filePath, defs: parsed.localDefs, isTest, external });
+    list.push({ filePath: parsed.filePath, parsed, isTest, external });
     filesByPackage.set(key, list);
   }
 
@@ -176,9 +193,9 @@ export function populateGoPackageSiblings(
       const module = indexes.moduleScopes.byFilePath.get(file.filePath);
       if (module === undefined) continue;
       receivers.push({ file, module });
-      if (file.external) appendToIndex(external, file.filePath, file.defs);
-      else if (file.isTest) appendToIndex(internalTest, file.filePath, file.defs);
-      else appendToIndex(production, file.filePath, file.defs);
+      if (file.external) appendToIndex(external, file.parsed);
+      else if (file.isTest) appendToIndex(internalTest, file.parsed);
+      else appendToIndex(production, file.parsed);
     }
     for (const { file, module } of receivers) {
       if (file.external) {
