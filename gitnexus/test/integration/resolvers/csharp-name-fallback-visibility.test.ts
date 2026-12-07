@@ -38,14 +38,367 @@ function callTargetsFrom(result: PipelineResult, caller: string, file: string) {
     .map((edge) => [edge.target, edge.targetFilePath]);
 }
 
+const sdkProject = (body = '') =>
+  `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework><ImplicitUsings>disable</ImplicitUsings></PropertyGroup>${body}</Project>`;
+const testPainter =
+  'namespace Game { public class Painter { public object Paint() => new Color(); } }';
+const testVendor =
+  'namespace Vendor.Proto { public class Color { public Color() {} } public class Outer { public class Nested { public Nested() {} } } }';
+const usingGroup = '<ItemGroup><Using Include="Vendor.Proto" /></ItemGroup>';
+const baseProgram = {
+  'App.csproj': sdkProject(),
+  'Painter.cs': testPainter,
+  'Vendor.cs': testVendor,
+};
+
+interface VisibilityProgram {
+  name: string;
+  files: Record<string, string>;
+  visible: boolean;
+  caller?: string;
+  indexRoot?: string;
+  target?: [name: string, file: string];
+}
+
+const visibilityPrograms: VisibilityProgram[] = [
+  {
+    name: 'global type alias',
+    files: { 'Globals.cs': 'global using Color = Vendor.Proto.Color;' },
+    visible: true,
+  },
+  {
+    name: 'property-valued Using',
+    files: {
+      'App.csproj': sdkProject(
+        '<PropertyGroup><ImportedNs>Vendor.Proto</ImportedNs></PropertyGroup><ItemGroup><Using Include="$(ImportedNs)" /></ItemGroup>',
+      ),
+    },
+    visible: true,
+  },
+  {
+    name: 'imported Using item',
+    files: {
+      'App.csproj': sdkProject('<Import Project="Namespaces.props" />'),
+      'Namespaces.props': `<Project>${usingGroup}</Project>`,
+    },
+    visible: true,
+  },
+  {
+    name: 'automatic NuGet props',
+    files: { 'Directory.Packages.props': `<Project>${usingGroup}</Project>` },
+    visible: true,
+  },
+  {
+    name: 'MSBuild response file import',
+    files: {
+      'Directory.Build.rsp':
+        '-property:CustomAfterMicrosoftCommonTargets=%MSBuildThisFileDirectory%Namespace.targets',
+      'Namespace.targets': `<Project>${usingGroup}</Project>`,
+    },
+    visible: true,
+  },
+  {
+    name: 'linked global using',
+    files: {
+      'App/App.csproj': sdkProject(
+        '<ItemGroup><Compile Include="../Shared/Globals.cs" Link="Globals.cs" /></ItemGroup>',
+      ),
+      'Shared/Globals.cs': 'global using Vendor.Proto;',
+    },
+    caller: 'App/Painter.cs',
+    visible: true,
+  },
+  {
+    name: 'using in sibling block',
+    files: {
+      'Painter.cs': 'namespace First { using Vendor.Proto; public class One {} }\n' + testPainter,
+    },
+    visible: false,
+  },
+  {
+    name: 'static import of sibling type',
+    files: { 'Globals.cs': 'global using static Vendor.Proto.Outer;' },
+    visible: false,
+  },
+  {
+    name: 'false Using item',
+    files: {
+      'App.csproj': sdkProject(
+        '<ItemGroup><Using Include="Vendor.Proto" Condition="false" /></ItemGroup>',
+      ),
+    },
+    visible: false,
+  },
+  {
+    name: 'nearer empty props',
+    caller: 'src/App/Painter.cs',
+    files: {
+      'Directory.Build.props': `<Project>${usingGroup}</Project>`,
+      'src/Directory.Build.props': '<Project/>',
+    },
+    visible: false,
+  },
+  {
+    name: 'child namespace import',
+    files: {
+      'Other.cs': 'namespace Vendor.Proto.Child { public class Other {} }',
+      'Painter.cs': 'using Vendor.Proto.Child;\n' + testPainter,
+    },
+    visible: false,
+  },
+  {
+    name: 'shadowing relative namespace in same file',
+    files: {
+      'Vendor.cs': '',
+      'Painter.cs':
+        testVendor +
+        '\nnamespace Game.Vendor.Proto { public class Decoy {} }\n' +
+        testPainter.replace('namespace Game {', 'namespace Game { using Vendor.Proto;'),
+    },
+    visible: false,
+  },
+  {
+    name: 'shadowing relative namespace across files',
+    files: {
+      'Other.cs': 'namespace Game.Vendor.Proto { public class Decoy {} }',
+      'Painter.cs': testPainter.replace('namespace Game {', 'namespace Game { using Vendor.Proto;'),
+    },
+    visible: false,
+  },
+  {
+    name: 'rooted using despite shadow',
+    files: {
+      'Other.cs': 'namespace Game.Vendor.Proto { public class Decoy {} }',
+      'Painter.cs': testPainter.replace(
+        'namespace Game {',
+        'namespace Game { using global::Vendor.Proto;',
+      ),
+    },
+    visible: true,
+  },
+  {
+    name: 'using in enclosing block',
+    files: {
+      'Painter.cs': testPainter.replace('namespace Game {', 'namespace Game { using Vendor.Proto;'),
+    },
+    visible: true,
+  },
+  {
+    name: 'qualified base constructor initializer',
+    files: {
+      'Painter.cs':
+        'namespace Game { public class Paint : Vendor.Proto.Color { public Paint() : base() {} } }',
+    },
+    visible: true,
+  },
+  {
+    name: 'removed global source',
+    files: {
+      'App.csproj': sdkProject('<ItemGroup><Compile Remove="Excluded/Globals.cs" /></ItemGroup>'),
+      'Excluded/Globals.cs': 'global using Vendor.Proto;',
+    },
+    visible: false,
+  },
+  {
+    name: 'false Using group',
+    files: {
+      'App.csproj': sdkProject(
+        '<ItemGroup Condition="false"><Using Include="Vendor.Proto"/></ItemGroup>',
+      ),
+    },
+    visible: false,
+  },
+  {
+    name: 'conditional property true',
+    files: {
+      'App.csproj': sdkProject(
+        '<ItemGroup><Using Include="Vendor.Proto" Condition="\'$(TargetFramework)\' == \'net11.0\'" /></ItemGroup>',
+      ),
+    },
+    visible: true,
+  },
+  {
+    name: 'explicit parent props import',
+    caller: 'src/App/Painter.cs',
+    files: {
+      'Directory.Build.props': `<Project>${usingGroup}</Project>`,
+      'src/Directory.Build.props':
+        '<Project><Import Project="../Directory.Build.props" /></Project>',
+    },
+    visible: true,
+  },
+  {
+    name: 'nearest props independent of targets',
+    caller: 'src/App/Painter.cs',
+    files: {
+      'Directory.Build.props': '<Project/>',
+      'Directory.Build.targets': `<Project>${usingGroup}</Project>`,
+      'src/Directory.Build.props': '<Project/>',
+    },
+    visible: true,
+  },
+  {
+    name: 'MSBuild type alias',
+    files: {
+      'App.csproj': sdkProject(
+        '<ItemGroup><Using Include="Vendor.Proto.Color" Alias="Color" /></ItemGroup>',
+      ),
+    },
+    visible: true,
+  },
+  {
+    name: 'generated global using',
+    files: {
+      'App.csproj': sdkProject(
+        '<Target Name="WriteGlobals" BeforeTargets="CoreCompile"><WriteLinesToFile File="$(IntermediateOutputPath)Custom.g.cs" Lines="global using Vendor.Proto%3B" Overwrite="true" /><ItemGroup><Compile Include="$(IntermediateOutputPath)Custom.g.cs" /></ItemGroup></Target>',
+      ),
+    },
+    visible: true,
+  },
+  {
+    name: 'global alias with trivia',
+    files: {
+      'Globals.cs': '/* header */ global /* trivia */ using Color = global::Vendor.Proto.Color;',
+    },
+    visible: true,
+  },
+  {
+    name: 'linked source outside index',
+    caller: 'App/Painter.cs',
+    indexRoot: 'App',
+    files: {
+      'App/App.csproj': sdkProject(
+        '<ItemGroup><Compile Include="../Shared/Alias.cs" /></ItemGroup>',
+      ),
+      'Shared/Alias.cs': 'global using Color = Vendor.Proto.Color;',
+    },
+    visible: true,
+  },
+  {
+    name: 'props outside index',
+    caller: 'App/Painter.cs',
+    indexRoot: 'App',
+    files: { 'Directory.Build.props': `<Project>${usingGroup}</Project>` },
+    visible: true,
+  },
+  {
+    name: 'enclosing compilation outside index',
+    caller: 'src/Painter.cs',
+    indexRoot: 'src',
+    files: {
+      'App.csproj': sdkProject(),
+      'Globals.cs': 'global using Color = Vendor.Proto.Color;',
+    },
+    visible: true,
+  },
+  {
+    name: 'transitive package Using',
+    caller: 'App/Painter.cs',
+    files: {
+      'App/App.csproj': sdkProject(
+        '<ItemGroup><ProjectReference Include="../Bridge/Bridge.csproj" /></ItemGroup>',
+      ),
+      'Bridge/Bridge.csproj': sdkProject(
+        '<ItemGroup><PackageReference Include="Local.TransitiveUsing" Version="1.0.0" /></ItemGroup>',
+      ),
+      'Bridge/Marker.cs': 'namespace Vendor.Proto { public class Marker {} }',
+      'NuGet.Config':
+        '<configuration><packageSources><clear/><add key="local" value="./feed"/></packageSources></configuration>',
+      // Reproduce the compiler input with `dotnet pack Package/Local.TransitiveUsing.nuspec -o feed`.
+      'Package/Local.TransitiveUsing.nuspec':
+        '<package><metadata><id>Local.TransitiveUsing</id><version>1.0.0</version><authors>Fixture</authors><description>Compiler fixture</description></metadata><files><file src="buildTransitive/*.props" target="buildTransitive"/></files></package>',
+      'Package/buildTransitive/Local.TransitiveUsing.props': `<Project>${usingGroup}</Project>`,
+    },
+    visible: true,
+  },
+  {
+    name: 'conditional shadow',
+    files: {
+      'Other.cs': '#if SHADOW\nnamespace Game.Vendor.Proto { public class Decoy {} }\n#endif\n',
+      'Painter.cs': testPainter.replace('namespace Game {', 'namespace Game { using Vendor.Proto;'),
+    },
+    visible: true,
+  },
+  {
+    name: 'global source in nested project directory',
+    files: {
+      'Inner/Inner.csproj': sdkProject(),
+      'Inner/Globals.cs': 'global using Color = Vendor.Proto.Color;',
+    },
+    visible: true,
+  },
+  {
+    name: 'local alias with a different spelling',
+    files: {
+      'Painter.cs':
+        'using Hue = Vendor.Proto.Color;\n' + testPainter.replace('new Color()', 'new Hue()'),
+    },
+    visible: true,
+  },
+  {
+    name: 'nested type from global static import',
+    files: {
+      'Vendor.cs': '',
+      'Painter.cs': [
+        'global using static Vendor.Proto.Outer;',
+        testVendor,
+        testPainter.replace('new Color()', 'new Nested()'),
+      ].join('\n'),
+    },
+    visible: true,
+    target: ['Nested', 'Painter.cs'],
+  },
+  {
+    name: 'compiled global alias omitted by index',
+    files: {
+      '.gitignore': 'Ignored.cs\n',
+      'Ignored.cs': 'global using Color = Vendor.Proto.Color;',
+    },
+    visible: true,
+  },
+  {
+    name: 'nearer empty targets',
+    caller: 'src/App/Painter.cs',
+    files: {
+      'Directory.Build.targets': `<Project>${usingGroup}</Project>`,
+      'src/Directory.Build.targets': '<Project/>',
+    },
+    visible: false,
+  },
+];
+
+function visibilityFixture(program: VisibilityProgram): Record<string, string> {
+  const dir = path.posix.dirname(program.caller ?? 'Painter.cs');
+  const files = Object.fromEntries(
+    Object.entries(baseProgram).map(([name, text]) => [path.posix.join(dir, name), text]),
+  );
+  return { ...files, ...program.files };
+}
+
 describe('C# global-name fallback respects namespace visibility', () => {
   const dirs: string[] = [];
-  const analyze = async (files: Record<string, string>): Promise<PipelineResult> => {
+  const analyze = async (
+    files: Record<string, string>,
+    indexRoot = '.',
+  ): Promise<PipelineResult> => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-csharp-fallback-'));
     dirs.push(dir);
     writeFixtureRepo(dir, files);
-    return runPipelineFromRepo(dir, () => {});
+    return runPipelineFromRepo(path.join(dir, indexRoot), () => {});
   };
+
+  it.each(visibilityPrograms)(
+    'checks the effective compilation for $name',
+    async (program) => {
+      const caller = path.posix.relative(program.indexRoot ?? '.', program.caller ?? 'Painter.cs');
+      const result = await analyze(visibilityFixture(program), program.indexRoot);
+      const expectedFile = path.posix.join(path.posix.dirname(caller), 'Vendor.cs');
+      expect(callTargetsFrom(result, 'Paint', caller)).toEqual(
+        program.visible ? [program.target ?? ['Color', expectedFile]] : [],
+      );
+    },
+    60_000,
+  );
 
   let plain: PipelineResult;
   beforeAll(async () => {

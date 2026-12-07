@@ -148,7 +148,7 @@ const csharpScopeResolver: ScopeResolver = {
   // `namespace-siblings.ts` for the implementation.
   populateNamespaceSiblings: populateCsharpNamespaceSiblings,
 
-  isGlobalNameFallbackPlausible: csharpIsGlobalNameFallbackPlausible,
+  isBareConstructorCandidatePlausible: csharpIsGlobalNameFallbackPlausible,
 
   // The inheritance pre-pass runs before those siblings exist, so a base
   // declared in another file of the SAME named namespace binds here. Exact

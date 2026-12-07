@@ -12,13 +12,16 @@
  * Pure functions over synthetic stubs — no pipeline, no fixtures.
  */
 
-import { describe, it, expect } from 'vitest';
+import { assert, describe, it, expect } from 'vitest';
 import type { ParsedFile, ParsedImport, SymbolDefinition } from 'gitnexus-shared';
 import { goIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/go/name-fallback-visibility.js';
 import { dartIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/dart/name-fallback-visibility.js';
 import { rustIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/rust/name-fallback-visibility.js';
 import { swiftIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/swift/name-fallback-visibility.js';
 import { rubyIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/ruby/name-fallback-visibility.js';
+import { csharpProvider } from '../../../src/core/ingestion/languages/csharp.js';
+import { populateCsharpNamespacePrefixes } from '../../../src/core/ingestion/languages/csharp/qualified-type-names.js';
+import type { BuildUsing } from '../../../src/core/ingestion/languages/csharp/msbuild-usings.js';
 import { csharpIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/csharp/name-fallback-visibility.js';
 import { isJsSelfBoundCallableFallbackPlausible } from '../../../src/core/ingestion/languages/javascript/callable-visibility.js';
 import { javascriptProvider } from '../../../src/core/ingestion/languages/typescript.js';
@@ -1051,46 +1054,62 @@ describe('Ruby: isGlobalNameFallbackPlausible', () => {
 describe('C#: isGlobalNameFallbackPlausible', () => {
   const nsImport = (targetRaw: string): ParsedImport => ({
     kind: 'namespace',
-    localName: targetRaw.split('.').pop()!,
+    localName: targetRaw.slice(targetRaw.lastIndexOf('.') + 1),
     importedName: targetRaw,
     targetRaw,
   });
-  const mkType = (filePath: string, name: string, namespacePrefix?: string): SymbolDefinition =>
-    ({
-      nodeId: `def:${filePath}:${name}`,
-      filePath,
-      type: 'Class',
-      qualifiedName: name,
-      namespacePrefix,
-    }) as unknown as SymbolDefinition;
-  const config = (
-    overrides: {
-      declaredNamespaces?: string[];
-      globalUsings?: {
-        namespace: string;
-        scopeDir: string;
-        reach: 'project' | 'tree';
-        static?: boolean;
-      }[];
-      projectDirs?: string[];
-      truncated?: boolean;
-    } = {},
-  ) => ({
-    csharpConfigs: [],
-    namespaces: {
-      declaredNamespaces: new Set(overrides.declaredNamespaces ?? []),
-      rootNamespaces: new Set<string>(),
-      globalUsings: overrides.globalUsings ?? [],
-      projectDirs: new Set(overrides.projectDirs ?? []),
-      truncated: overrides.truncated ?? false,
+  const mkType = (filePath: string, name: string, namespace?: string, enclosingType?: string) => {
+    const declaration = `public class ${name} {}`;
+    const type = enclosingType ? `public class ${enclosingType} { ${declaration} }` : declaration;
+    const source = namespace ? `namespace ${namespace} { ${type} }` : type;
+    const parsed = extractParsedFile(csharpProvider, source, filePath);
+    assert.isOk(parsed);
+    populateCsharpNamespacePrefixes(parsed);
+    const def = parsed.localDefs.find((def) => def.type === 'Class' && def.qualifiedName === name);
+    assert.isDefined(def);
+    return { def, parsed };
+  };
+  const config = ({
+    declaredNamespaces = [],
+    truncated = false,
+    imports,
+  }: {
+    declaredNamespaces?: string[];
+    truncated?: boolean;
+    imports?: Readonly<Record<string, readonly BuildUsing[]>>;
+  } = {}) => ({
+    sources: new Map(),
+    namespaces: { declaredNamespaces: new Set(declaredNamespaces), truncated },
+    constructorProjects: imports && {
+      owners: (file: string) => [file],
+      globalUsings: (owner: string) => imports[owner] ?? [],
+      inputsUnknown: () => false,
+      references: () => new Set<string>(),
     },
   });
   const plausible = (
-    callerParsed: ParsedFile,
-    candidate: SymbolDefinition,
+    caller: ParsedFile,
+    type: ReturnType<typeof mkType>,
     resolutionConfig: unknown = config(),
     site: { rawQualifiedName?: string } = {},
-  ) => csharpIsGlobalNameFallbackPlausible({ callerParsed, candidate, resolutionConfig, site });
+  ) => {
+    const parsed = extractParsedFile(
+      csharpProvider,
+      `class Painter { object Paint() => new ${type.def.qualifiedName}(); }`,
+      caller.filePath,
+    );
+    assert.isOk(parsed);
+    const callerParsed = { ...parsed, parsedImports: caller.parsedImports };
+    const callsite = parsed.referenceSites.find((ref) => ref.callForm === 'constructor');
+    assert.isDefined(callsite);
+    return csharpIsGlobalNameFallbackPlausible({
+      callerParsed,
+      candidate: type.def,
+      resolutionConfig,
+      workspaceParsedFiles: [callerParsed, type.parsed],
+      site: { ...callsite, ...site },
+    });
+  };
 
   const color = mkType('Lib/Color.cs', 'Color', 'Vendor.Proto');
 
@@ -1114,7 +1133,7 @@ describe('C#: isGlobalNameFallbackPlausible', () => {
   });
 
   it('allows a type path that is not a declared namespace (`using static T;`)', () => {
-    const nested = mkType('Lib/Outer.cs', 'Nested', 'Vendor');
+    const nested = mkType('Lib/Outer.cs', 'Nested', 'Vendor', 'Outer');
     expect(
       plausible(
         mkCaller('App/Caller.cs', [nsImport('Vendor.Outer')]),
@@ -1126,8 +1145,7 @@ describe('C#: isGlobalNameFallbackPlausible', () => {
 
   it('scopes a project `global using` to that project', () => {
     const resolutionConfig = config({
-      projectDirs: ['A', 'B'],
-      globalUsings: [{ namespace: 'Vendor.Proto', scopeDir: 'A', reach: 'project' }],
+      imports: { 'A/Painter.cs': [{ target: 'Vendor.Proto', static: false }] },
     });
     expect(plausible(mkCaller('A/Painter.cs'), color, resolutionConfig)).toBe(true);
     expect(plausible(mkCaller('B/Painter.cs'), color, resolutionConfig)).toBe(false);
@@ -1135,8 +1153,7 @@ describe('C#: isGlobalNameFallbackPlausible', () => {
 
   it('applies a `Directory.Build.props` using to every file below its directory', () => {
     const resolutionConfig = config({
-      projectDirs: ['src/B', 'other'],
-      globalUsings: [{ namespace: 'Vendor.Proto', scopeDir: 'src', reach: 'tree' }],
+      imports: { 'src/B/Painter.cs': [{ target: 'Vendor.Proto', static: false }] },
     });
     expect(plausible(mkCaller('src/B/Painter.cs'), color, resolutionConfig)).toBe(true);
     expect(plausible(mkCaller('other/Painter.cs'), color, resolutionConfig)).toBe(false);
@@ -1163,7 +1180,7 @@ describe('C#: isGlobalNameFallbackPlausible', () => {
     const alias = (localName: string, targetRaw: string): ParsedImport => ({
       kind: 'alias',
       localName,
-      importedName: targetRaw.split('.').pop()!,
+      importedName: targetRaw.slice(targetRaw.lastIndexOf('.') + 1),
       alias: localName,
       targetRaw,
     });
@@ -1177,11 +1194,11 @@ describe('C#: isGlobalNameFallbackPlausible', () => {
 
   it('lets a `global using static T;` reach types nested under T only', () => {
     const resolutionConfig = config({
-      globalUsings: [
-        { namespace: 'Vendor.Proto.Outer', scopeDir: '', reach: 'project', static: true },
-      ],
+      imports: { 'App/P.cs': [{ target: 'Vendor.Proto.Outer', static: true }] },
     });
-    expect(plausible(mkCaller('App/P.cs'), color, resolutionConfig)).toBe(true);
+    const nested = mkType('Lib/Outer.cs', 'Nested', 'Vendor.Proto', 'Outer');
+    expect(plausible(mkCaller('App/P.cs'), nested, resolutionConfig)).toBe(true);
+    expect(plausible(mkCaller('App/P.cs'), color, resolutionConfig)).toBe(false);
     const unrelated = mkType('Lib/X.cs', 'X', 'Other');
     expect(plausible(mkCaller('App/P.cs'), unrelated, resolutionConfig)).toBe(false);
   });

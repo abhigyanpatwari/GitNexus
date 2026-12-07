@@ -20,7 +20,7 @@ import {
   importAlignsWithDeclaredNamespaces,
 } from '../../../../src/core/ingestion/languages/csharp/namespace-gate.js';
 import { csharpScopeResolver } from '../../../../src/core/ingestion/languages/csharp/scope-resolver.js';
-import type { CSharpProjectConfig } from '../../../../src/core/ingestion/language-config.js';
+import type { CSharpProjectConfig } from '../../../../src/core/ingestion/languages/csharp/project-scan.js';
 import type { ParsedImport, WorkspaceIndex } from 'gitnexus-shared';
 
 function importsFor(src: string): ParsedImport[] {

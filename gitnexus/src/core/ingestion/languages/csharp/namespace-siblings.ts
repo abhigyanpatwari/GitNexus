@@ -70,8 +70,11 @@ export interface CsharpFileStructure {
    *  names only `A`. Populated by the line scanner only (it feeds the
    *  workspace scan); absent from the AST walk. */
   readonly globalUsingNamespaces?: readonly string[];
+  readonly hasGlobalAlias?: boolean;
   /** Type paths from `global using static T;` — a subset of `usingStaticPaths`. */
   readonly globalUsingStaticPaths?: readonly string[];
+  /** Only the global using scan was incomplete; namespace declarations still cover the file. */
+  readonly onlyGlobalUsingsIncomplete?: boolean;
   /** True when the scanner saw a `namespace` / `using static` declaration it
    *  could not fully capture (keyword not at line start, split across lines, or
    *  an unparseable identifier form). Callers feeding the #1881 gate must treat
@@ -135,7 +138,6 @@ function looksLikeUncapturedDeclaration(line: string): boolean {
     CS_USING_STATIC_BARE.test(line) ||
     CS_NAMESPACE_AT_START.test(line) ||
     CS_USING_STATIC_AT_START.test(line) ||
-    CS_GLOBAL_USING_AT_START.test(line) ||
     CS_NAMESPACE_AFTER_CODE.test(line)
   );
 }
@@ -281,41 +283,45 @@ export function createCsharpStructureScanner(): CsharpStructureLineScanner {
   const globalUsingNamespaces: string[] = [];
   const globalUsingStaticPaths: string[] = [];
   let incomplete = false;
+  let globalIncomplete = false;
+  let hasGlobalAlias = false;
   let state: CsScanState = 'code';
   let rawFence = 0;
+  function scanCodeLine(line: string): void {
+    const ns = CS_NAMESPACE_RE.exec(line);
+    if (ns) {
+      namespaces.push(ns[1].replace(/@/g, ''));
+      return;
+    }
+    const us = CS_USING_STATIC_RE.exec(line);
+    if (us) {
+      const path = us[1].replace(/@/g, '');
+      usingStaticPaths.push(path);
+      if (CS_GLOBAL_PREFIX_RE.test(line)) globalUsingStaticPaths.push(path);
+      return;
+    }
+    incomplete ||= looksLikeUncapturedDeclaration(line);
+    const gu = CS_GLOBAL_USING_RE.exec(line);
+    if (gu) {
+      if (gu[1] === undefined) globalUsingNamespaces.push(gu[2].replace(/@/g, ''));
+      else hasGlobalAlias = true;
+    }
+    if (!gu && CS_GLOBAL_USING_AT_START.test(line)) globalIncomplete = true;
+  }
   return {
     pushLine(line: string): void {
-      // Only match when the line START is real code — keywords reached while
-      // inside a block comment / multi-line string are skipped.
-      if (state === 'code') {
-        const ns = CS_NAMESPACE_RE.exec(line);
-        if (ns !== null) {
-          namespaces.push(ns[1]!.replace(/@/g, ''));
-        } else {
-          const us = CS_USING_STATIC_RE.exec(line);
-          const gu = us === null ? CS_GLOBAL_USING_RE.exec(line) : null;
-          if (us !== null) {
-            const path = us[1]!.replace(/@/g, '');
-            usingStaticPaths.push(path);
-            if (CS_GLOBAL_PREFIX_RE.test(line)) globalUsingStaticPaths.push(path);
-          } else if (gu !== null) {
-            if (gu[1] === undefined) globalUsingNamespaces.push(gu[2]!.replace(/@/g, ''));
-          } else if (looksLikeUncapturedDeclaration(line)) {
-            // A declaration the precise matchers couldn't capture → mark the
-            // file incomplete so the #1881 gate fails OPEN (Codex F3).
-            incomplete = true;
-          }
-        }
-      }
+      if (state === 'code') scanCodeLine(line);
       [state, rawFence] = advanceCsScanState(line, state, rawFence);
     },
     result(): CsharpFileStructure {
       return {
         namespaces,
         usingStaticPaths,
+        ...(hasGlobalAlias ? { hasGlobalAlias } : {}),
         ...(globalUsingNamespaces.length > 0 ? { globalUsingNamespaces } : {}),
         ...(globalUsingStaticPaths.length > 0 ? { globalUsingStaticPaths } : {}),
-        ...(incomplete ? { incomplete } : {}),
+        ...(incomplete || globalIncomplete ? { incomplete: true } : {}),
+        ...(globalIncomplete && !incomplete ? { onlyGlobalUsingsIncomplete: true } : {}),
       };
     },
   };
