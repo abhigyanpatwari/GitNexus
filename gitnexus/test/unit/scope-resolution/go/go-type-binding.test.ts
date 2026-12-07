@@ -350,6 +350,7 @@ describe('canonicalGoTypeSpelling (#4483)', () => {
     ['map[ [len("a  b")]int ]V', 'map[[len("a  b")]int]V'],
     ['[len(`x  ]`)] User', '[len(`x  ]`)]User'],
     ['X𐐀chan [T]', 'X𐐀chan[T]'],
+    ['func(a Box [[len("]")]int])', 'func(a Box[[len("]")]int])'],
   ])('spells %j as gofmt does', (written, canonical) => {
     expect(canonicalGoTypeSpelling(written)).toBe(canonical);
   });

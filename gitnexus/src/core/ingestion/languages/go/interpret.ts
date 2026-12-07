@@ -151,6 +151,14 @@ function closesTypeArguments(after: string): boolean {
   let depth = 0;
   for (let index = 0; index < after.length; index++) {
     const char = after.charAt(index);
+    // A string or rune in an array length (`[len("]")]int`) holds no bracket.
+    if (char === '"' || char === "'" || char === '`') {
+      let end = index + 1;
+      while (end < after.length && after.charAt(end) !== char)
+        end += char !== '`' && after.charAt(end) === '\\' ? 2 : 1;
+      index = end;
+      continue;
+    }
     if (char === '[') depth++;
     else if (char === ']' && --depth === 0) {
       const rest = after.slice(index + 1).trimStart();
