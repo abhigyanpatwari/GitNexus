@@ -290,14 +290,7 @@ export function snapshotDependencies(file: ParsedFile): string[] | undefined {
   ];
 }
 
-/** Fresh construction is intentional: callers may cache only at the per-file provider boundary. */
-export function createFetchWrapperContext(
-  tree: Parser.Tree,
-  parsedFile: ParsedFile,
-  lineOffset = 0,
-): FetchWrapperContext {
-  const bindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode);
-  const filePath = parsedFile.filePath;
+function indexFetchImports(parsedFile: ParsedFile) {
   const imports = new Map<string, CalleeTarget>();
   // `import * as api` and `const api = require('./api')`: the module, not one of its exports.
   const moduleImports = new Set<string>();
@@ -324,6 +317,56 @@ export function createFetchWrapperContext(
     if (imports.has(id)) imports.set(id, { kind: 'blocked' });
     else imports.set(id, target);
   }
+  return { imports, moduleImports };
+}
+
+function objectExportName(key: Node | null): string | undefined {
+  if (key?.type === 'property_identifier') return key.text;
+  if (key?.type === 'string')
+    return key.namedChildren.find((child) => child.type === 'string_fragment')?.text;
+  return undefined;
+}
+
+function childExecutionRegion(parent: Frame, evaluated: boolean): Region {
+  if (evaluated) return parent.region;
+  if (parent.children === 'callable') return parent.inner;
+  if (parent.children === 'field' && !parent.isStatic) return parent.classRegion ?? parent.region;
+  return parent.region;
+}
+
+function childClassRegion(parent: Frame): Region | undefined {
+  if (parent.children === 'class') return parent.inner;
+  if (parent.children === 'plain') return parent.classRegion;
+  return undefined;
+}
+
+function dependsOnParameter(expression: FetchUrlExpression): boolean {
+  if (typeof expression === 'string') return false;
+  switch (expression.kind) {
+    case 'parameter':
+      return true;
+    case 'concat':
+      return expression.parts.some(dependsOnParameter);
+    case 'call':
+      return dependsOnParameter(expression.argument);
+    case 'leading-slash':
+      return (
+        dependsOnParameter(expression.value) ||
+        dependsOnParameter(expression.consequence) ||
+        dependsOnParameter(expression.alternative)
+      );
+  }
+}
+
+/** Fresh construction is intentional: callers may cache only at the per-file provider boundary. */
+export function createFetchWrapperContext(
+  tree: Parser.Tree,
+  parsedFile: ParsedFile,
+  lineOffset = 0,
+): FetchWrapperContext {
+  const bindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode);
+  const filePath = parsedFile.filePath;
+  const { imports, moduleImports } = indexFetchImports(parsedFile);
   const stableBinding = (node: Node, atUse = true): string | undefined => {
     const id = bindings.bindingId(node, node.text, atUse);
     return id && !bindings.ambiguous(id) ? id : undefined;
@@ -445,17 +488,23 @@ export function createFetchWrapperContext(
       if (id) invalid.add(id);
     }
   };
+  const initializeBinding = (
+    name: Node,
+    pattern: Node | null,
+    value: Node | null,
+    parameter: boolean,
+  ) => {
+    const id = stableBinding(name, false);
+    if (!id) return;
+    if (parameter) parameters.add(id);
+    if (!value) return;
+    initialized.set(id, (initialized.get(id) ?? 0) + 1);
+    if (!parameter && (parameters.has(id) || selfNamed.has(id))) invalid.add(id);
+    if (!parameter && pattern?.type === 'identifier') bindingValues.set(id, value);
+    if (pattern?.type === 'identifier' && namesFetch(value)) aliases.add(id);
+  };
   const initialize = (pattern: Node | null, value: Node | null, parameter = false) => {
-    for (const name of markPattern(pattern)) {
-      const id = stableBinding(name, false);
-      if (!id) continue;
-      if (parameter) parameters.add(id);
-      if (!value) continue;
-      initialized.set(id, (initialized.get(id) ?? 0) + 1);
-      if (!parameter && (parameters.has(id) || selfNamed.has(id))) invalid.add(id);
-      if (!parameter && pattern?.type === 'identifier') bindingValues.set(id, value);
-      if (pattern?.type === 'identifier' && namesFetch(value)) aliases.add(id);
-    }
+    for (const name of markPattern(pattern)) initializeBinding(name, pattern, value, parameter);
   };
   // A destructuring default supplies a value for its leaf binding only; the
   // enclosing declaration or parameter has already counted the initialization.
@@ -707,26 +756,24 @@ export function createFetchWrapperContext(
   // their order of evaluation is not the order they are written in.
   const inModuleBody = () => frames.length === 2 && frames[1].type === 'expression_statement';
   // `module.exports = …`, `module.exports.name = …` and `exports.name = …`.
+  const replaceCommonJsExport = (right: Node | null) => {
+    commonJsReplaces = true;
+    if (inModuleBody()) commonJs.replace(right);
+    const value = unwrap(right);
+    if (value?.type !== 'object') return exportValue(value, 'default');
+    for (const member of value.namedChildren) {
+      if (member.type === 'shorthand_property_identifier') exportValue(member, member.text);
+      else if (member.type === 'pair') {
+        const key = member.childForFieldName('key');
+        const name = objectExportName(key);
+        if (name) exportValue(member.childForFieldName('value'), name);
+      }
+    }
+  };
   const commonJsExport = (left: Node | null, right: Node | null) => {
     if (left?.type !== 'member_expression') return;
     if (isModuleExports(bindings, left)) {
-      commonJsReplaces = true;
-      if (inModuleBody()) commonJs.replace(right);
-      const value = unwrap(right);
-      if (value?.type !== 'object') return exportValue(value, 'default');
-      for (const member of value.namedChildren) {
-        if (member.type === 'shorthand_property_identifier') exportValue(member, member.text);
-        else if (member.type === 'pair') {
-          const key = member.childForFieldName('key');
-          const name =
-            key?.type === 'property_identifier'
-              ? key.text
-              : key?.type === 'string'
-                ? key.namedChildren.find((child) => child.type === 'string_fragment')?.text
-                : undefined;
-          if (name) exportValue(member.childForFieldName('value'), name);
-        }
-      }
+      replaceCommonJsExport(right);
       return;
     }
     const object = left.childForFieldName('object');
@@ -772,6 +819,336 @@ export function createFetchWrapperContext(
     },
   ];
   const cursor = tree.walk();
+  const recoveredFrame = (type: string, first: boolean, parent: Frame): Frame => {
+    // Recovered syntax can still hold complete calls; nothing else in it is trusted.
+    if (type === 'call_expression') {
+      const node = cursor.currentNode;
+      if (!node.hasError) allCalls.push(node);
+    }
+    return {
+      type,
+      first,
+      region: parent.region,
+      children: 'plain',
+      inner: parent.region,
+      named: false,
+      error: true,
+    };
+  };
+  const observeArguments = () => {
+    if (!evaluatedIn(ownsThis)) commonJsUnknown = true;
+    // In a script, `arguments[0] = …` writes the first parameter of its function.
+    const owner = evaluatedIn((frame) => frame.inner.node.type !== 'arrow_function');
+    const formals = owner?.inner.node.childForFieldName('parameters') ?? null;
+    for (const formal of patternBindingNames(formals)) {
+      const id = stableBinding(formal, false);
+      if (id) defaulted.add(id);
+    }
+  };
+  const observeIdentifier = (
+    text: string,
+    first: boolean,
+    parent: Frame,
+    active: Region,
+    deferred: boolean | undefined,
+  ) => {
+    // Identifiers only: the `exports` of `module.exports` is a property
+    // name, so that expression counts once, for its `module`.
+    if (text === 'module' || text === 'exports') commonJsNamed++;
+    // `eval` reads and writes any binding; a name written with an escape
+    // (`m\u006fdule`, `\u0041PI`) is one nothing here compares.
+    else if (text === 'eval' || text.includes('\\')) dynamicScope = commonJsUnknown = true;
+    else if (text === 'arguments') {
+      observeArguments();
+    }
+    // `require.cache`, `require.main`: looked at when the exports are read.
+    else if (text === 'require')
+      observeLoaderReference(first, parent.type, cursor.startIndex, active === rootRegion);
+    if (!declarations.has(cursor.startIndex))
+      references.push({
+        text,
+        start: cursor.startIndex,
+        end: cursor.endIndex,
+        region: active,
+        deferred,
+      });
+  };
+  const visitLeaf = (
+    type: string,
+    first: boolean,
+    parent: Frame,
+    active: Region,
+    deferred: boolean | undefined,
+  ): boolean => {
+    switch (type) {
+      case 'this':
+        if (!evaluatedIn(ownsThis)) commonJsUnknown = true;
+        return true;
+      case 'with_statement':
+        dynamicScope = true;
+        break;
+      case 'shorthand_property_identifier_pattern': {
+        // `({ exports } = …)` names it too.
+        const text = cursor.nodeText;
+        if (text === 'module' || text === 'exports') commonJsNamed++;
+        break;
+      }
+      case 'identifier':
+      case 'shorthand_property_identifier':
+        observeIdentifier(cursor.nodeText, first, parent, active, deferred);
+        return true;
+    }
+    return false;
+  };
+  const bindCallableName = (
+    name: Node | null,
+    stored: Node | null,
+    callable: Region,
+    declaration: boolean,
+  ) => {
+    bindRegion(declaration ? name : stored, callable);
+    if (!declaration && name?.type === 'identifier') {
+      bindRegion(name, callable);
+      // `function API() { … var API = '/api'; }`: the name the expression
+      // gives itself is the function until the `var` runs.
+      const self = stableBinding(name, false);
+      if (self) selfNamed.add(self);
+    }
+    // A function declared in a block is hoisted out of it in a script, over
+    // a binding of that name the lexical model keeps apart.
+    if (declaration && name && !bodyStatement(frames.length - 1)) blockFunctions.add(name.text);
+    if (name) declarations.add(name.startIndex);
+  };
+  const initializeCallableParameters = (node: Node) => {
+    const formals = node.childForFieldName('parameters') ?? node.childForFieldName('parameter');
+    for (const formal of markPattern(formals)) {
+      const formalId = stableBinding(formal, false);
+      if (formalId) parameters.add(formalId);
+    }
+  };
+  const initializeDeclaredFunction = (name: Node) => {
+    const nameId = stableBinding(name, false);
+    if (nameId) {
+      // A declaration initializes its binding, so a `var` initializer rebinds it.
+      initialized.set(nameId, (initialized.get(nameId) ?? 0) + 1);
+      if (parameters.has(nameId)) invalid.add(nameId);
+    }
+  };
+  const enterCallable = (frame: Frame, parent: Frame): Frame | undefined => {
+    const { type, first, region: active, classRegion } = frame;
+    const node = cursor.currentNode;
+    // A bodyless overload or ambient signature declares no separate callable:
+    // its implementation alone owns the binding.
+    if (!node.childForFieldName('body')) return undefined;
+    const id = node.id;
+    const callable = region(node);
+    callableRegions.set(id, callable);
+    const name = node.childForFieldName('name');
+    const stored = storedAt(frames, first, cursor.currentFieldName);
+    storedNames.set(id, stored);
+    if (parent.defaultExport) defaultExports.add(id);
+    const declaration =
+      type === 'function_declaration' || type === 'generator_function_declaration';
+    bindCallableName(name, stored, callable, declaration);
+    if (type === 'method_definition') (classRegion ?? active).edges.add(callable);
+    else if (!declaration && !stored) active.edges.add(callable);
+    if (declaration && name) initializeDeclaredFunction(name);
+    initializeCallableParameters(node);
+    return { ...frame, children: 'callable', inner: callable };
+  };
+  const enterClass = (frame: Frame): Frame => {
+    const { first, region: active } = frame;
+    const node = cursor.currentNode;
+    const classBody = region(node);
+    const name = node.childForFieldName('name');
+    const stored = storedAt(frames, first, cursor.currentFieldName);
+    bindRegion(stored ?? name, classBody);
+    if (stored && name) bindRegion(name, classBody);
+    if (!stored && !name) active.edges.add(classBody);
+    return { ...frame, children: 'class', inner: classBody };
+  };
+  const visitDeclarator = (node: Node, parent: Frame) => {
+    const name = node.childForFieldName('name');
+    if (name) declarators.set(name.id, node);
+    initialize(name, node.childForFieldName('value'));
+    const branched = parent.type === 'variable_declaration' && !bodyStatement(frames.length - 2);
+    const required = requires(node.childForFieldName('value'));
+    for (const local of branched || required ? patternBindingNames(name) : []) {
+      const id = stableBinding(local, false);
+      if (id && branched) conditional.add(id);
+      else if (id) requiredAt.set(id, node);
+    }
+  };
+  const visitForBinding = (node: Node, eager: boolean) => {
+    const left = node.childForFieldName('left');
+    if (node.childForFieldName('kind')) markPattern(left);
+    // `for (window.API_ROOT of roots)` assigns its target at each turn.
+    else writtenThrough(left, eager);
+    invalidate(left);
+  };
+  const visitImportAlias = (node: Node) => {
+    const name = firstNamed(node);
+    if (name?.type === 'identifier') importAliases.add(name.text);
+  };
+  const visitWrite = (node: Node, eager: boolean) => {
+    const left = node.childForFieldName(node.type === 'update_expression' ? 'argument' : 'left');
+    invalidate(left);
+    writtenThrough(left, eager);
+    if (node.type === 'assignment_expression')
+      commonJsExport(left, node.childForFieldName('right'));
+  };
+  const exportDeclarationBindings = (
+    declaration: Node,
+    isDefault: boolean,
+    kind: 'member' | 'declared',
+  ) => {
+    const record = (name: Node) => exported(name, isDefault ? 'default' : name.text, kind);
+    // An interface or a type alias is named by a type identifier as a
+    // TypeScript class is, and exports no value: only the class is taken.
+    const name = declaration.childForFieldName('name');
+    if (name?.type === 'identifier' || (name && CLASS_DECLARATION_TYPES.has(declaration.type))) {
+      record(name);
+      return;
+    }
+    // `N.API = …` assigns a member a namespace exports by `let` or `var`.
+    const assignable = kind === 'member' && declaration.childForFieldName('kind')?.text !== 'const';
+    for (const declarator of declaration.namedChildren) {
+      for (const local of patternBindingNames(declarator.childForFieldName('name'))) {
+        record(local);
+        const id = assignable ? stableBinding(local, false) : undefined;
+        if (id) conditional.add(id);
+      }
+    }
+  };
+  const exportOpaqueDeclaration = (declaration: Node, kind: 'member' | 'declared') => {
+    // `export namespace A.B {}` exports `A`; `export import X = N.Y` exports `X`.
+    const name = declaration.childForFieldName('name') ?? firstNamed(declaration);
+    const head = name?.type === 'nested_identifier' ? firstNamed(name) : name;
+    if (kind === 'declared' && head?.type === 'identifier') opaqueExports.push(head.text);
+  };
+  const exportDefaultValue = (value: Node | null) => {
+    // `export default (request)` exports the binding the parentheses wrap.
+    // The statement reads the binding where it stands, not when it is imported.
+    const target = unwrap(value);
+    if (target?.type === 'identifier')
+      exported(target, 'default', stableBinding(target) ? 'declared' : 'unsettled');
+    else if (target) defaultValue = target;
+  };
+  const visitExportStatement = (node: Node, frame: Frame) => {
+    let declaration = node.childForFieldName('declaration');
+    // `export declare const x: T` declares `x` inside its `declare`.
+    if (declaration?.type === 'ambient_declaration') declaration = firstNamed(declaration);
+    const value = node.childForFieldName('value');
+    const isDefault = node.children.some((child) => child.type === 'default');
+    frame.defaultExport = isDefault;
+    if (!frames.some((ancestor) => ancestor.type === 'export_statement'))
+      exportStatements.push(node);
+    // An `export` inside a namespace block gives a member of that block.
+    const kind = frames.some((ancestor) => NAMESPACE_TYPES.has(ancestor.type))
+      ? 'member'
+      : 'declared';
+    if (declaration && OPAQUE_DECLARATION_TYPES.has(declaration.type))
+      exportOpaqueDeclaration(declaration, kind);
+    else if (declaration) exportDeclarationBindings(declaration, isDefault, kind);
+    else if (isDefault) exportDefaultValue(value);
+  };
+  const visitExportSpecifier = (node: Node) => {
+    // `export { x } from './y'` declares no local export.
+    if (frames[frames.length - 2]?.node?.childForFieldName('source')) return;
+    const name = node.childForFieldName('name');
+    const alias = node.childForFieldName('alias');
+    // `export type { x }` and `export { type x }` export no value.
+    const statement = frames.at(-2)?.node;
+    const typeOnly = [node, statement].some((part) =>
+      part?.children.some((child) => child.type === 'type'),
+    );
+    if (name && !typeOnly)
+      exported(
+        name,
+        // `export { x as 'API' }`: the name is the text of the string.
+        alias?.type === 'string' ? (firstNamed(alias)?.text ?? '') : (alias?.text ?? name.text),
+        frames.some((ancestor) => NAMESPACE_TYPES.has(ancestor.type)) ? 'member' : 'declared',
+      );
+  };
+  const visitReturn = (node: Node, active: Region, parent: Frame) => {
+    if (inModule(LEXICAL_FUNCTION_TYPES)) commonJsUnknown = true;
+    active.returns.push(node);
+    if (parent.type === 'statement_block' && frames[frames.length - 2]?.children === 'callable')
+      directReturns.add(node.id);
+  };
+  const visitCall = (node: Node, frame: Frame) => {
+    if (node.hasError) return;
+    const { region: active, deferred } = frame;
+    observeModuleCall(node, active === rootRegion);
+    if (MEMBER_WRITERS.has(calleeName(node.childForFieldName('function')) ?? ''))
+      writtenThrough(firstNamed(node.childForFieldName('arguments')), active === rootRegion, true);
+    active.calls.push(node);
+    allCalls.push(node);
+    if (deferred) {
+      deferredCalls.add(node);
+      deferredCallStarts.add(node.startIndex);
+    }
+  };
+  const visitInspected = (node: Node, frame: Frame, parent: Frame) => {
+    switch (frame.type) {
+      case 'variable_declarator':
+        visitDeclarator(node, parent);
+        break;
+      case 'required_parameter':
+      case 'optional_parameter':
+        initialize(parameterPattern(node), node.childForFieldName('value'), true);
+        break;
+      case 'assignment_pattern':
+        if (parent.type === 'formal_parameters')
+          initialize(node.childForFieldName('left'), node.childForFieldName('right'), true);
+        else destructuringDefault(node.childForFieldName('left'), node.childForFieldName('right'));
+        break;
+      case 'object_assignment_pattern':
+        destructuringDefault(node.childForFieldName('left'), node.childForFieldName('right'));
+        break;
+      case 'catch_clause':
+        markPattern(node.childForFieldName('parameter'));
+        break;
+      case 'assignment_expression':
+      case 'augmented_assignment_expression':
+      case 'update_expression':
+        visitWrite(node, frame.region === rootRegion);
+        break;
+      case 'import_alias':
+        visitImportAlias(node);
+        break;
+      case 'for_in_statement':
+        visitForBinding(node, frame.region === rootRegion);
+        break;
+      case 'export_statement':
+        visitExportStatement(node, frame);
+        break;
+      case 'export_specifier':
+        visitExportSpecifier(node);
+        break;
+      case 'return_statement':
+        visitReturn(node, frame.region, parent);
+        break;
+      case 'call_expression':
+        visitCall(node, frame);
+        break;
+    }
+  };
+  const enterFrame = (frame: Frame, parent: Frame): Frame | undefined => {
+    const type = frame.type;
+    if (LEXICAL_FUNCTION_TYPES.has(type)) return enterCallable(frame, parent);
+    if (type === 'class_declaration' || type === 'class') return enterClass(frame);
+    if (type === 'field_definition' || type === 'public_field_definition') {
+      const isStatic = cursor.currentNode.children.some((child) => child.type === 'static');
+      return { ...frame, children: 'field', isStatic };
+    }
+    if (UNWRAPPED_TYPES.has(type)) frame.field = cursor.currentFieldName;
+    if (!INSPECTED_TYPES.has(type)) return frame;
+    const node = cursor.currentNode;
+    frame.node = node;
+    visitInspected(node, frame, parent);
+    return frame;
+  };
   const enter = (): Frame | undefined => {
     if (!cursor.nodeIsNamed) return undefined;
     const type = cursor.nodeType;
@@ -781,298 +1158,56 @@ export function createFetchWrapperContext(
     const first = counted && !parent.named;
     if (counted) parent.named = true;
     if (SKIPPED_TYPES.has(type)) return undefined;
-    if (parent.error || type === 'ERROR') {
-      // Recovered syntax can still hold complete calls; nothing else in it is trusted.
-      if (type === 'call_expression') {
-        const node = cursor.currentNode;
-        if (!node.hasError) allCalls.push(node);
-      }
-      return {
-        type,
-        first,
-        region: parent.region,
-        children: 'plain',
-        inner: parent.region,
-        named: false,
-        error: true,
-      };
-    }
+    if (parent.error || type === 'ERROR') return recoveredFrame(type, first, parent);
     // Computed names and decorators are evaluated where the member is created;
     // other method and instance-field code runs later, in its own region.
     const evaluated = type === 'computed_property_name' || type === 'decorator';
-    const active =
-      parent.children === 'callable' && !evaluated
-        ? parent.inner
-        : parent.children === 'field' && !evaluated && !parent.isStatic
-          ? (parent.classRegion ?? parent.region)
-          : parent.region;
-    const classRegion =
-      parent.children === 'class'
-        ? parent.inner
-        : parent.children === 'plain'
-          ? parent.classRegion
-          : undefined;
+    const active = childExecutionRegion(parent, evaluated);
     const deferred =
       parent.deferred || (parent.children === 'field' && !parent.isStatic && !evaluated);
-    if (type === 'this') {
-      if (!evaluatedIn(ownsThis)) commonJsUnknown = true;
-      return undefined;
-    }
-    if (type === 'with_statement') dynamicScope = true;
-    // `({ exports } = …)` names it too.
-    if (type === 'shorthand_property_identifier_pattern') {
-      const text = cursor.nodeText;
-      if (text === 'module' || text === 'exports') commonJsNamed++;
-    }
-    if (type === 'identifier' || type === 'shorthand_property_identifier') {
-      const text = cursor.nodeText;
-      // Identifiers only: the `exports` of `module.exports` is a property
-      // name, so that expression counts once, for its `module`.
-      if (text === 'module' || text === 'exports') commonJsNamed++;
-      // `eval` reads and writes any binding; a name written with an escape
-      // (`m\u006fdule`, `\u0041PI`) is one nothing here compares.
-      else if (text === 'eval' || text.includes('\\')) dynamicScope = commonJsUnknown = true;
-      else if (text === 'arguments') {
-        if (!evaluatedIn(ownsThis)) commonJsUnknown = true;
-        // In a script, `arguments[0] = …` writes the first parameter of its function.
-        const owner = evaluatedIn((frame) => frame.inner.node.type !== 'arrow_function');
-        const formals = owner?.inner.node.childForFieldName('parameters') ?? null;
-        for (const formal of patternBindingNames(formals)) {
-          const id = stableBinding(formal, false);
-          if (id) defaulted.add(id);
-        }
-      }
-      // `require.cache`, `require.main`: looked at when the exports are read.
-      else if (text === 'require')
-        observeLoaderReference(first, parent.type, cursor.startIndex, active === rootRegion);
-      if (!declarations.has(cursor.startIndex))
-        references.push({
-          text,
-          start: cursor.startIndex,
-          end: cursor.endIndex,
-          region: active,
-          deferred,
-        });
-      return undefined;
-    }
+    if (visitLeaf(type, first, parent, active, deferred)) return undefined;
     const frame: Frame = {
       type,
       first,
       region: active,
-      classRegion,
+      classRegion: childClassRegion(parent),
       children: 'plain',
       inner: active,
       named: false,
       deferred,
     };
-    if (LEXICAL_FUNCTION_TYPES.has(type)) {
-      const node = cursor.currentNode;
-      // A bodyless overload or ambient signature declares no separate callable:
-      // its implementation alone owns the binding.
-      if (!node.childForFieldName('body')) return undefined;
-      const id = node.id;
-      const callable = region(node);
-      callableRegions.set(id, callable);
-      const name = node.childForFieldName('name');
-      const stored = storedAt(frames, first, cursor.currentFieldName);
-      storedNames.set(id, stored);
-      if (parent.defaultExport) defaultExports.add(id);
-      const declaration =
-        type === 'function_declaration' || type === 'generator_function_declaration';
-      bindRegion(declaration ? name : stored, callable);
-      if (!declaration && name?.type === 'identifier') {
-        bindRegion(name, callable);
-        // `function API() { … var API = '/api'; }`: the name the expression
-        // gives itself is the function until the `var` runs.
-        const self = stableBinding(name, false);
-        if (self) selfNamed.add(self);
-      }
-      // A function declared in a block is hoisted out of it in a script, over
-      // a binding of that name the lexical model keeps apart.
-      if (declaration && name && !bodyStatement(frames.length - 1)) blockFunctions.add(name.text);
-      if (name) declarations.add(name.startIndex);
-      if (type === 'method_definition') (classRegion ?? active).edges.add(callable);
-      else if (!declaration && !stored) active.edges.add(callable);
-      if (declaration && name) {
-        const nameId = stableBinding(name, false);
-        if (nameId) {
-          // A declaration initializes its binding, so a `var` initializer rebinds it.
-          initialized.set(nameId, (initialized.get(nameId) ?? 0) + 1);
-          if (parameters.has(nameId)) invalid.add(nameId);
-        }
-      }
-      const formals = node.childForFieldName('parameters') ?? node.childForFieldName('parameter');
-      for (const formal of markPattern(formals)) {
-        const formalId = stableBinding(formal, false);
-        if (formalId) parameters.add(formalId);
-      }
-      return { ...frame, children: 'callable', inner: callable };
-    }
-    if (type === 'class_declaration' || type === 'class') {
-      const node = cursor.currentNode;
-      const classBody = region(node);
-      const name = node.childForFieldName('name');
-      const stored = storedAt(frames, first, cursor.currentFieldName);
-      bindRegion(stored ?? name, classBody);
-      if (stored && name) bindRegion(name, classBody);
-      if (!stored && !name) active.edges.add(classBody);
-      return { ...frame, children: 'class', inner: classBody };
-    }
-    if (type === 'field_definition' || type === 'public_field_definition') {
-      const isStatic = cursor.currentNode.children.some((child) => child.type === 'static');
-      return { ...frame, children: 'field', isStatic };
-    }
-    if (UNWRAPPED_TYPES.has(type)) frame.field = cursor.currentFieldName;
-    if (!INSPECTED_TYPES.has(type)) return frame;
-    const node = cursor.currentNode;
-    frame.node = node;
-    if (type === 'variable_declarator') {
-      const name = node.childForFieldName('name');
-      if (name) declarators.set(name.id, node);
-      initialize(name, node.childForFieldName('value'));
-      const branched = parent.type === 'variable_declaration' && !bodyStatement(frames.length - 2);
-      const required = requires(node.childForFieldName('value'));
-      for (const local of branched || required ? patternBindingNames(name) : []) {
-        const id = stableBinding(local, false);
-        if (id && branched) conditional.add(id);
-        else if (id) requiredAt.set(id, node);
-      }
-    } else if (type === 'required_parameter' || type === 'optional_parameter')
-      initialize(parameterPattern(node), node.childForFieldName('value'), true);
-    else if (type === 'assignment_pattern' && parent.type === 'formal_parameters')
-      initialize(node.childForFieldName('left'), node.childForFieldName('right'), true);
-    else if (type === 'assignment_pattern' || type === 'object_assignment_pattern')
-      destructuringDefault(node.childForFieldName('left'), node.childForFieldName('right'));
-    else if (type === 'catch_clause') markPattern(node.childForFieldName('parameter'));
-    else if (type === 'assignment_expression') {
-      invalidate(node.childForFieldName('left'));
-      writtenThrough(node.childForFieldName('left'), active === rootRegion);
-      commonJsExport(node.childForFieldName('left'), node.childForFieldName('right'));
-    } else if (type === 'augmented_assignment_expression') {
-      invalidate(node.childForFieldName('left'));
-      writtenThrough(node.childForFieldName('left'), active === rootRegion);
-    } else if (type === 'update_expression') {
-      invalidate(node.childForFieldName('argument'));
-      writtenThrough(node.childForFieldName('argument'), active === rootRegion);
-    } else if (type === 'import_alias') {
-      const name = firstNamed(node);
-      if (name?.type === 'identifier') importAliases.add(name.text);
-    } else if (type === 'for_in_statement') {
-      const left = node.childForFieldName('left');
-      if (node.childForFieldName('kind')) markPattern(left);
-      // `for (window.API_ROOT of roots)` assigns its target at each turn.
-      else writtenThrough(left, active === rootRegion);
-      invalidate(left);
-    } else if (type === 'export_statement') {
-      let declaration = node.childForFieldName('declaration');
-      // `export declare const x: T` declares `x` inside its `declare`.
-      if (declaration?.type === 'ambient_declaration') declaration = firstNamed(declaration);
-      const value = node.childForFieldName('value');
-      const isDefault = node.children.some((child) => child.type === 'default');
-      frame.defaultExport = isDefault;
-      if (!frames.some((ancestor) => ancestor.type === 'export_statement'))
-        exportStatements.push(node);
-      // An `export` inside a namespace block gives a member of that block.
-      const kind = frames.some((ancestor) => NAMESPACE_TYPES.has(ancestor.type))
-        ? 'member'
-        : 'declared';
-      const opaque = declaration && OPAQUE_DECLARATION_TYPES.has(declaration.type);
-      if (opaque) {
-        // `export namespace A.B {}` exports `A`; `export import X = N.Y` exports `X`.
-        const name = declaration.childForFieldName('name') ?? firstNamed(declaration);
-        const head = name?.type === 'nested_identifier' ? firstNamed(name) : name;
-        if (kind === 'declared' && head?.type === 'identifier') opaqueExports.push(head.text);
-      } else if (declaration) {
-        const name = declaration.childForFieldName('name');
-        // An interface or a type alias is named by a type identifier as a
-        // TypeScript class is, and exports no value: only the class is taken.
-        if (name?.type === 'identifier' || (name && CLASS_DECLARATION_TYPES.has(declaration.type)))
-          exported(name, isDefault ? 'default' : name.text, kind);
-        else {
-          // `N.API = …` assigns a member a namespace exports by `let` or `var`.
-          const assignable =
-            kind === 'member' && declaration.childForFieldName('kind')?.text !== 'const';
-          for (const declarator of declaration.namedChildren) {
-            for (const local of patternBindingNames(declarator.childForFieldName('name'))) {
-              exported(local, isDefault ? 'default' : local.text, kind);
-              const id = assignable ? stableBinding(local, false) : undefined;
-              if (id) conditional.add(id);
-            }
-          }
-        }
-      } else if (isDefault) {
-        // `export default (request)` exports the binding the parentheses wrap.
-        // The statement reads the binding where it stands, not when it is imported.
-        const target = unwrap(value);
-        if (target?.type === 'identifier')
-          exported(target, 'default', stableBinding(target) ? 'declared' : 'unsettled');
-        else if (target) defaultValue = target;
-      }
-    } else if (
-      type === 'export_specifier' &&
-      // `export { x } from './y'` declares no local export.
-      !frames[frames.length - 2]?.node?.childForFieldName('source')
-    ) {
-      const name = node.childForFieldName('name');
-      const alias = node.childForFieldName('alias');
-      // `export type { x }` and `export { type x }` export no value.
-      const statement = frames.at(-2)?.node;
-      const typeOnly = [node, statement].some((part) =>
-        part?.children.some((child) => child.type === 'type'),
-      );
-      if (name && !typeOnly)
-        exported(
-          name,
-          // `export { x as 'API' }`: the name is the text of the string.
-          alias?.type === 'string' ? (firstNamed(alias)?.text ?? '') : (alias?.text ?? name.text),
-          frames.some((ancestor) => NAMESPACE_TYPES.has(ancestor.type)) ? 'member' : 'declared',
-        );
-    } else if (type === 'return_statement') {
-      if (inModule(LEXICAL_FUNCTION_TYPES)) commonJsUnknown = true;
-      active.returns.push(node);
-      if (parent.type === 'statement_block' && frames[frames.length - 2]?.children === 'callable')
-        directReturns.add(node.id);
-    } else if (type === 'call_expression' && !node.hasError) {
-      observeModuleCall(node, active === rootRegion);
-      if (MEMBER_WRITERS.has(calleeName(node.childForFieldName('function')) ?? ''))
-        writtenThrough(
-          firstNamed(node.childForFieldName('arguments')),
-          active === rootRegion,
-          true,
-        );
-      active.calls.push(node);
-      allCalls.push(node);
-      if (deferred) {
-        deferredCalls.add(node);
-        deferredCallStarts.add(node.startIndex);
-      }
-    }
-    return frame;
+    return enterFrame(frame, parent);
   };
-  for (let more = !SKIPPED_TYPES.has(rootNode.type) && cursor.gotoFirstChild(); more; ) {
-    const frame = enter();
-    if (frame) {
-      frames.push(frame);
-      if (cursor.gotoFirstChild()) continue;
-      frames.pop();
+  const walkTree = () => {
+    for (let more = !SKIPPED_TYPES.has(rootNode.type) && cursor.gotoFirstChild(); more; ) {
+      const frame = enter();
+      if (frame) {
+        frames.push(frame);
+        if (cursor.gotoFirstChild()) continue;
+        frames.pop();
+      }
+      while (more && !cursor.gotoNextSibling()) {
+        cursor.gotoParent();
+        frames.pop();
+        more = frames.length > 0;
+      }
     }
-    while (more && !cursor.gotoNextSibling()) {
-      cursor.gotoParent();
-      frames.pop();
-      more = frames.length > 0;
+  };
+  walkTree();
+  const linkReferencedRegions = () => {
+    for (const [id, count] of initialized) if (count > 1) invalid.add(id);
+    for (const id of invalid) aliases.delete(id);
+    // Only references naming a bound callable or class can add an edge, so other
+    // identifiers skip the lexical lookup.
+    for (const { text, start, end, region: owner, deferred } of references) {
+      if (!boundNames.has(text)) continue;
+      const id = stableBinding(rootNode.descendantForIndex(start, end), !deferred);
+      if (!id || invalid.has(id)) continue;
+      const targets = boundRegions.get(id);
+      if (targets?.length === 1) owner.edges.add(targets[0]);
     }
-  }
-  for (const [id, count] of initialized) if (count > 1) invalid.add(id);
-  for (const id of invalid) aliases.delete(id);
-  // Only references naming a bound callable or class can add an edge, so other
-  // identifiers skip the lexical lookup.
-  for (const { text, start, end, region: owner, deferred } of references) {
-    if (!boundNames.has(text)) continue;
-    const id = stableBinding(rootNode.descendantForIndex(start, end), !deferred);
-    if (!id || invalid.has(id)) continue;
-    const targets = boundRegions.get(id);
-    if (targets?.length === 1) owner.edges.add(targets[0]);
-  }
+  };
+  linkReferencedRegions();
   const firstParameter = (fn: Node): string | undefined => {
     const first =
       fn.childForFieldName('parameter') ?? firstNamed(fn.childForFieldName('parameters'));
@@ -1136,22 +1271,24 @@ export function createFetchWrapperContext(
   }
   const directSeeds = new Set<Region>();
   const parameterCalls = new Map<string, CallEvidence[]>();
-  for (const owner of regions)
-    for (const call of owner.calls) {
-      const callee = unwrap(call.childForFieldName('function'));
-      const name = calleeName(callee);
-      if (!name) continue;
-      const argument = firstNamed(call.childForFieldName('arguments')) ?? undefined;
-      const alias = callee?.type === 'identifier' ? stableBinding(callee) : undefined;
-      const seed = platformFetch(callee) || !!(alias && aliases.has(alias));
-      if (seed) directSeeds.add(owner);
-      const evidence = { region: owner, argument, callee, name, seed };
-      for (const id of carried(argument)) {
-        const bucket = parameterCalls.get(id);
-        if (bucket) bucket.push(evidence);
-        else parameterCalls.set(id, [evidence]);
-      }
+  const indexRegionCall = (owner: Region, call: Node) => {
+    const callee = unwrap(call.childForFieldName('function'));
+    const name = calleeName(callee);
+    if (!name) return;
+    const argument = firstNamed(call.childForFieldName('arguments')) ?? undefined;
+    const alias = callee?.type === 'identifier' ? stableBinding(callee) : undefined;
+    const seed = platformFetch(callee) || !!(alias && aliases.has(alias));
+    if (seed) directSeeds.add(owner);
+    const evidence = { region: owner, argument, callee, name, seed };
+    for (const id of carried(argument)) {
+      const bucket = parameterCalls.get(id);
+      if (bucket) bucket.push(evidence);
+      else parameterCalls.set(id, [evidence]);
     }
+  };
+  for (const owner of regions) {
+    for (const call of owner.calls) indexRegionCall(owner, call);
+  }
   // A nested region's seed and outward references are reusable for every
   // enclosing definition. Sibling references escape a helper summary and are
   // followed only when analyzing a region that actually contains both helpers.
@@ -1178,6 +1315,21 @@ export function createFetchWrapperContext(
     frame.result.seed ||= child.seed;
     for (const next of child.external) frame.queue.push(next);
   };
+  const nextNestedRegion = (frame: SummaryFrame): Region | undefined => {
+    while (frame.cursor < frame.queue.length) {
+      const next = frame.queue[frame.cursor++];
+      if (frame.seen.has(next)) continue;
+      frame.seen.add(next);
+      if (!contains(frame.root.node, next.node)) {
+        frame.result.external.add(next);
+        continue;
+      }
+      const child = summaries.get(next);
+      if (child) absorb(frame, child);
+      else return next;
+    }
+    return undefined;
+  };
   // Explicit frames instead of recursion: nested regions are summarized first,
   // so nesting depth cannot exhaust the call stack.
   const summarize = (start: Region): Summary => {
@@ -1186,22 +1338,7 @@ export function createFetchWrapperContext(
     const frames = [openSummary(start)];
     while (frames.length > 0) {
       const frame = frames[frames.length - 1];
-      let nested: Region | undefined;
-      while (frame.cursor < frame.queue.length) {
-        const next = frame.queue[frame.cursor++];
-        if (frame.seen.has(next)) continue;
-        frame.seen.add(next);
-        if (!contains(frame.root.node, next.node)) {
-          frame.result.external.add(next);
-          continue;
-        }
-        const child = summaries.get(next);
-        if (child) absorb(frame, child);
-        else {
-          nested = next;
-          break;
-        }
-      }
+      const nested = nextNestedRegion(frame);
       if (nested) {
         frames.push(openSummary(nested));
         continue;
@@ -1214,24 +1351,7 @@ export function createFetchWrapperContext(
     return summaries.get(start)!;
   };
   const factsCache = new Map<string, FetchWrapperFacts>();
-  const facts: FetchWrapperContext['facts'] = (definition, nameNode) => {
-    const fn = findFunction(definition, nameNode);
-    if (!fn) return undefined;
-    // The name node picks the binding, so it is part of the key.
-    const key = `${fn.id}\0${nameNode?.id ?? ''}`;
-    const cached = factsCache.get(key);
-    if (cached) return cached;
-    // Only a binding identifier names a lexical binding; object keys and
-    // method names are properties.
-    const candidate = nameNode ?? storedNames.get(fn.id) ?? fn.childForFieldName('name');
-    const name = candidate?.type === 'identifier' ? candidate : undefined;
-    const id = name ? stableBinding(name, false) : undefined;
-    const inline = inlineExports.get(fn.id) ?? [];
-    const url = firstParameter(fn);
-    const root = callableRegions.get(fn.id)!;
-    const seed = summarize(root).seed;
-    let forwardsUrl = false;
-    const forwardsTo = new Map<string, ForwardedCallee>();
+  const reachableFrom = (fn: Node, root: Region) => {
     let reachable: Set<Region> | undefined;
     const reaches = (target: Region): boolean => {
       if (target === root) return true;
@@ -1249,7 +1369,12 @@ export function createFetchWrapperContext(
       }
       return reachable.has(target);
     };
-    for (const call of url ? (parameterCalls.get(url) ?? []) : []) {
+    return reaches;
+  };
+  const forwardedCalls = (calls: readonly CallEvidence[], reaches: (target: Region) => boolean) => {
+    let forwardsUrl = false;
+    const forwardsTo = new Map<string, ForwardedCallee>();
+    for (const call of calls) {
       if (!reaches(call.region)) continue;
       if (call.seed) forwardsUrl = true;
       if (call.argument?.type === 'identifier') {
@@ -1258,10 +1383,9 @@ export function createFetchWrapperContext(
         forwardsTo.set(JSON.stringify(forwarded), forwarded);
       }
     }
-    const defaultExport = defaultExports.has(fn.id);
-    // A rebound binding no longer names this function, so it proves no wrapper
-    // across files either; its names are kept so they still collide.
-    const rebound = !!id && invalid.has(id);
+    return { forwardsUrl, forwardsTo };
+  };
+  const wrapperReadUrl = (url: string | undefined) => {
     const readUrl = (node: Node | null | undefined) =>
       readFetchUrlExpression(
         node,
@@ -1281,23 +1405,14 @@ export function createFetchWrapperContext(
           return bindings.isGlobal(value, value.text) || (!!key && !invalid.has(key));
         },
       );
-    const dependsOnParameter = (expression: FetchUrlExpression): boolean => {
-      if (typeof expression === 'string') return false;
-      switch (expression.kind) {
-        case 'parameter':
-          return true;
-        case 'concat':
-          return expression.parts.some(dependsOnParameter);
-        case 'call':
-          return dependsOnParameter(expression.argument);
-        case 'leading-slash':
-          return (
-            dependsOnParameter(expression.value) ||
-            dependsOnParameter(expression.consequence) ||
-            dependsOnParameter(expression.alternative)
-          );
-      }
-    };
+    return readUrl;
+  };
+  const wrapperUrlArguments = (
+    root: Region,
+    calls: readonly CallEvidence[],
+    reaches: (target: Region) => boolean,
+    readUrl: ReturnType<typeof wrapperReadUrl>,
+  ) => {
     const urlArguments: FetchUrlArgument[] = [];
     const recordUrl = (
       callee: Node | null,
@@ -1318,21 +1433,81 @@ export function createFetchWrapperContext(
       const fetch = platformFetch(callee) || !!(alias && aliases.has(alias));
       recordUrl(callee, firstNamed(call.childForFieldName('arguments')), fetch);
     }
-    for (const call of url ? (parameterCalls.get(url) ?? []) : [])
+    for (const call of calls)
       if (call.region !== root && reaches(call.region))
         recordUrl(call.callee, call.argument, call.seed);
+    return urlArguments;
+  };
+  const wrapperReturnNode = (fn: Node, root: Region) => {
     const body = fn.childForFieldName('body');
+    if (body?.type !== 'statement_block') return body;
     const explicitReturn = root.returns.length === 1 ? root.returns[0] : undefined;
-    const returnNode =
-      body?.type !== 'statement_block'
-        ? body
-        : explicitReturn && directReturns.has(explicitReturn.id)
-          ? firstNamed(explicitReturn)
-          : undefined;
+    return explicitReturn && directReturns.has(explicitReturn.id)
+      ? firstNamed(explicitReturn)
+      : undefined;
+  };
+  const readWrapperReturn = (
+    fn: Node,
+    root: Region,
+    url: string | undefined,
+    rebound: boolean,
+    readUrl: ReturnType<typeof wrapperReadUrl>,
+  ) => {
+    const returnNode = wrapperReturnNode(fn, root);
     const returnsString =
       !fn.type.startsWith('generator_') &&
       !fn.children.some((child) => child.type === 'async' || child.type === '*');
-    const urlReturn = !rebound && url && returnsString ? readUrl(returnNode) : undefined;
+    return !rebound && url && returnsString ? readUrl(returnNode) : undefined;
+  };
+  const exportedFunctionNames = (
+    fn: Node,
+    id: string | undefined,
+    inline: readonly string[],
+    defaultExport: boolean,
+  ) => {
+    return [
+      ...new Set([
+        ...(id
+          ? [...(exports.get(id) ?? [])].filter((name) => {
+              if (declaredExports.has(`${id}\0${name}`)) return true;
+              const final = unwrap(commonJsEnding().get(name) ?? null);
+              return !final || stableBinding(final) === id;
+            })
+          : []),
+        ...inline.filter((name) => {
+          const final = commonJsEnding().get(name);
+          return !final || findFunction(final)?.id === fn.id;
+        }),
+        ...(defaultExport ? ['default'] : []),
+      ]),
+    ];
+  };
+  const facts: FetchWrapperContext['facts'] = (definition, nameNode) => {
+    const fn = findFunction(definition, nameNode);
+    if (!fn) return undefined;
+    // The name node picks the binding, so it is part of the key.
+    const key = `${fn.id}\0${nameNode?.id ?? ''}`;
+    const cached = factsCache.get(key);
+    if (cached) return cached;
+    // Only a binding identifier names a lexical binding; object keys and
+    // method names are properties.
+    const candidate = nameNode ?? storedNames.get(fn.id) ?? fn.childForFieldName('name');
+    const name = candidate?.type === 'identifier' ? candidate : undefined;
+    const id = name ? stableBinding(name, false) : undefined;
+    const inline = inlineExports.get(fn.id) ?? [];
+    const url = firstParameter(fn);
+    const root = callableRegions.get(fn.id)!;
+    const seed = summarize(root).seed;
+    const calls = url ? (parameterCalls.get(url) ?? []) : [];
+    const reaches = reachableFrom(fn, root);
+    const { forwardsUrl, forwardsTo } = forwardedCalls(calls, reaches);
+    const defaultExport = defaultExports.has(fn.id);
+    // A rebound binding no longer names this function, so it proves no wrapper
+    // across files either; its names are kept so they still collide.
+    const rebound = !!id && invalid.has(id);
+    const readUrl = wrapperReadUrl(url);
+    const urlArguments = wrapperUrlArguments(root, calls, reaches, readUrl);
+    const urlReturn = readWrapperReturn(fn, root, url, rebound, readUrl);
     const result: FetchWrapperFacts = {
       definitionId: `${filePath}:${fn.startPosition.row + lineOffset + 1}:${fn.startPosition.column}:${fn.endPosition.row + lineOffset + 1}:${fn.endPosition.column}`,
       ...(id ? { bindingId: id } : {}),
@@ -1340,22 +1515,7 @@ export function createFetchWrapperContext(
         defaultExport ||
         inline.length > 0 ||
         (!!name && id === bindingKey(parsedFile.moduleScope, name.text)),
-      exportedNames: [
-        ...new Set([
-          ...(id
-            ? [...(exports.get(id) ?? [])].filter((name) => {
-                if (declaredExports.has(`${id}\0${name}`)) return true;
-                const final = unwrap(commonJsEnding().get(name) ?? null);
-                return !final || stableBinding(final) === id;
-              })
-            : []),
-          ...inline.filter((name) => {
-            const final = commonJsEnding().get(name);
-            return !final || findFunction(final)?.id === fn.id;
-          }),
-          ...(defaultExport ? ['default'] : []),
-        ]),
-      ],
+      exportedNames: exportedFunctionNames(fn, id, inline, defaultExport),
       seed: seed && !rebound,
       forwardsUrl: forwardsUrl && !rebound,
       forwardsTo: rebound ? [] : [...forwardsTo.values()],
