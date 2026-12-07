@@ -1,0 +1,321 @@
+import { describe, expect, it } from 'vitest';
+import { emitTsScopeCaptures } from '../../../../src/core/ingestion/languages/typescript/captures.js';
+import { emitJsScopeCaptures } from '../../../../src/core/ingestion/languages/javascript/captures.js';
+
+function typeBindings(matches: ReturnType<typeof emitTsScopeCaptures>) {
+  return matches
+    .filter((m) => m['@type-binding.name'] && m['@type-binding.type'])
+    .map((m) => ({
+      name: m['@type-binding.name']?.text ?? '',
+      type: m['@type-binding.type']?.text ?? '',
+      parameter: m['@type-binding.parameter'] !== undefined,
+      destructured: m['@type-binding.destructured'] !== undefined,
+      constructor: m['@type-binding.constructor'] !== undefined,
+    }));
+}
+
+describe('TS destructured parameter capture synthesis', () => {
+  it('emits carrier + destructured bindings for named and nested TS parameters', () => {
+    const src = `
+      function f({ address }: User, { profile: { city } }: Outer) {}
+    `;
+    const bindings = typeBindings(emitTsScopeCaptures(src, 'sample.ts'));
+    expect(bindings).toContainEqual({
+      name: '__destruct_param_0',
+      type: 'User',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: 'address',
+      type: '__destruct_param_0.address',
+      parameter: true,
+      destructured: true,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: '__destruct_param_1',
+      type: 'Outer',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: 'city',
+      type: '__destruct_param_1.profile.city',
+      parameter: true,
+      destructured: true,
+      constructor: false,
+    });
+  });
+
+  it('caps recursive object_pattern nesting cleanly at depth 6', () => {
+    const src = `
+      function deep({ l1: { l2: { l3: { l4: { l5: { l6: { tooDeep } } } } } } }: Root) {}
+      function ok({ l1: { l2: { l3: { l4: { l5: { okLeaf } } } } } }: Root) {}
+    `;
+    const bindings = typeBindings(emitTsScopeCaptures(src, 'sample.ts'));
+    expect(bindings.some((b) => b.name === 'tooDeep')).toBe(false);
+    expect(bindings.some((b) => b.name === 'okLeaf')).toBe(true);
+  });
+
+  it('ignores container/utility/intersection/unknown types while unwrapping nullable and Readonly<T> types', () => {
+    const src = `
+      function arr({ address }: User[]) {}
+      function prom({ address }: Promise<User>) {}
+      function setWrap({ address }: ReadonlySet<User>) {}
+      function util({ address }: Partial<User>) {}
+      function inter({ address }: A & B) {}
+      function unk({ address }: unknown) {}
+      function nullable({ address }: User | null) {}
+      function wrapped({ address }: Readonly<Profile>) {}
+    `;
+    const bindings = typeBindings(emitTsScopeCaptures(src, 'sample.ts'));
+    expect(bindings.filter((b) => b.name === 'address')).toHaveLength(2);
+    expect(bindings).toContainEqual({
+      name: '__destruct_param_0',
+      type: 'User',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: '__destruct_param_1',
+      type: 'Profile',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+  });
+
+  it('binds inline object_type members, nested object types, intermediate carriers, and ignores uninformative members', () => {
+    const src = `
+      function f({
+        profile,
+        nested: { deep },
+        holder: { item },
+        ignoredObj,
+        ignoredAny,
+        missingField,
+      }: {
+        profile: Profile;
+        nested: { deep: DeepType };
+        holder: Holder;
+        ignoredObj: { inner: string };
+        ignoredAny: any;
+      }) {}
+    `;
+    const bindings = typeBindings(emitTsScopeCaptures(src, 'sample.ts'));
+    expect(bindings).toContainEqual({
+      name: 'profile',
+      type: 'Profile',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: 'deep',
+      type: 'DeepType',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: '__destruct_param_0',
+      type: 'Holder',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: 'item',
+      type: '__destruct_param_0.item',
+      parameter: true,
+      destructured: true,
+      constructor: false,
+    });
+    expect(bindings.some((b) => b.name === 'ignoredObj' || b.name === 'ignoredAny')).toBe(false);
+    expect(bindings.some((b) => b.name === 'missingField')).toBe(false);
+  });
+
+  it('synthesizes constructor defaults while keeping explicit types and non-new defaults unaffected', () => {
+    const src = `
+      function innerDefaults({
+        a = new Alpha(),
+        b: renamedB = new ns.Beta(),
+        c: parenC = (new Gamma()),
+        ignored = makeThing(),
+        typed: typedVal = new Shadowed(),
+      }: { typed?: ExplicitType }) {}
+
+      function outerDefault({ z } = (new OuterCtor())) {}
+    `;
+    const bindings = typeBindings(emitTsScopeCaptures(src, 'sample.ts'));
+    expect(bindings).toContainEqual({
+      name: 'a',
+      type: 'Alpha',
+      parameter: true,
+      destructured: false,
+      constructor: true,
+    });
+    expect(bindings).toContainEqual({
+      name: 'renamedB',
+      type: 'ns.Beta',
+      parameter: true,
+      destructured: false,
+      constructor: true,
+    });
+    expect(bindings).toContainEqual({
+      name: 'parenC',
+      type: 'Gamma',
+      parameter: true,
+      destructured: false,
+      constructor: true,
+    });
+    expect(bindings.some((b) => b.name === 'ignored')).toBe(false);
+    expect(bindings).toContainEqual({
+      name: 'typedVal',
+      type: 'ExplicitType',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: '__destruct_param_0',
+      type: 'OuterCtor',
+      parameter: true,
+      destructured: false,
+      constructor: true,
+    });
+    expect(bindings).toContainEqual({
+      name: 'z',
+      type: '__destruct_param_0.z',
+      parameter: true,
+      destructured: true,
+      constructor: false,
+    });
+  });
+});
+
+describe('JS JSDoc & default destructured parameter capture synthesis', () => {
+  it('rejects malformed balanced JSDoc braces (`}}}`) and uninformative `{Object}` carriers', () => {
+    const src = `
+      /** @param {{ address: Address }}} opts */
+      function bad({ address }) {}
+
+      /**
+       * @param {Object} opts
+       * @param {Address} opts.address
+       */
+      function good({ address }) {}
+    `;
+    const bindings = typeBindings(emitJsScopeCaptures(src, 'sample.js'));
+    expect(bindings.filter((b) => b.type === 'Object')).toEqual([]);
+    expect(bindings.filter((b) => b.name === 'address')).toEqual([
+      {
+        name: 'address',
+        type: 'Address',
+        parameter: true,
+        destructured: false,
+        constructor: false,
+      },
+    ]);
+  });
+
+  it('parses JSDoc inline records (including generics, callbacks, semicolons) and rejects broken records', () => {
+    const src = `
+      /**
+       * @param {{ user: User; profile: { address: Address }, map?: Map<string, Entry>, cb: (x: Arg) => Ret }} opts
+       */
+      const handler = ({ user, profile: { address }, cb }) => {};
+
+      /** @param {{ broken: Foo<Bar }} opts */
+      function unclosedAngle({ broken }) {}
+
+      /** @param {{ badEntry }} opts */
+      function missingColon({ badEntry }) {}
+    `;
+    const bindings = typeBindings(emitJsScopeCaptures(src, 'sample.js'));
+    expect(bindings).toContainEqual({
+      name: 'user',
+      type: 'User',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: 'address',
+      type: 'Address',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings.some((b) => b.name === 'broken' || b.name === 'badEntry')).toBe(false);
+  });
+
+  it('handles dotted subpaths with intermediate carriers, mixed plain params, workaround params, and field defaults', () => {
+    const src = `
+      /**
+       * @param {number} id
+       * @param {Profile} opts.profile
+       */
+      function mixed(id = 1, { profile: { city }, fallback = new FallbackAddr() }) {}
+
+      /** @param {Extra} orphan */
+      function noDestructure(x) {}
+
+      /** @param {User} user */
+      function workaround({ user }) {}
+    `;
+    const bindings = typeBindings(emitJsScopeCaptures(src, 'sample.js'));
+    expect(bindings).toContainEqual({
+      name: 'id',
+      type: 'number',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: 'city',
+      type: '__destruct_param_0.city',
+      parameter: true,
+      destructured: true,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: 'fallback',
+      type: 'FallbackAddr',
+      parameter: true,
+      destructured: false,
+      constructor: true,
+    });
+    expect(bindings).toContainEqual({
+      name: 'orphan',
+      type: 'Extra',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: 'user',
+      type: 'User',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+  });
+
+  it('allocates unique carrier indices across nested closures and default params', () => {
+    const src = `
+      /** @param {User} opts */
+      function outer({ address }) {
+        const inner = ({ street } = new StreetHolder()) => {};
+      }
+    `;
+    const bindings = typeBindings(emitJsScopeCaptures(src, 'sample.js'));
+    const carriers = bindings.filter((b) => b.name.startsWith('__destruct_param_'));
+    expect(new Set(carriers.map((c) => c.name)).size).toBe(2);
+    expect(carriers[1].constructor).toBe(true);
+  });
+});

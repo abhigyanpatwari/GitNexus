@@ -48,6 +48,14 @@ import { splitImportStatement } from '../typescript/import-decomposer.js';
 import { getJsParser, getJsScopeQuery, jsCachedTreeMatchesGrammar } from './query.js';
 import { computeTsArityMetadata } from '../typescript/arity-metadata.js';
 import { synthesizeTsReceiverBinding } from '../typescript/receiver-binding.js';
+import {
+  collectObjectPatternFields,
+  emitCarrierGroup,
+  emitDirectParamBinding,
+  normalizeDestructureParamType,
+  synthesizeJsDestructuredParamDefaults,
+  type DestructuredParamField,
+} from '../typescript/param-destructuring.js';
 import { literalMethodName } from '../typescript/identifiers.js';
 import { unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
@@ -247,19 +255,159 @@ function inferArgType(argNode: SyntaxNode): string {
 
 interface JsDocParam {
   readonly name: string;
+  readonly path: readonly string[];
   readonly type: string;
 }
 
-/** Extract `@param {Type} name` entries from a JSDoc comment block. */
+const JSDOC_PARAM_PATH_RE = /^\[?\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)(?:\s*=[^\]]*)?\]?/;
+
+function hasValidBraceCloseFollow(text: string, closeIdx: number): boolean {
+  let after = closeIdx + 1;
+  while (after < text.length && (text[after] === ' ' || text[after] === '\t')) after++;
+  return text[after] !== '}' && text[after] !== '{';
+}
+
+/**
+ * Scan balanced `{...}` braces starting at `openIdx`. Rejects unbalanced
+ * delimiters or malformed extra closing braces (`{{ a: A }}} opts`) cleanly.
+ */
+function extractBalancedBraces(
+  text: string,
+  openIdx: number,
+): { content: string; end: number } | null {
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '{') depth++;
+    else if (ch === '}') depth--;
+    if (depth < 0) return null;
+    if (depth === 0) {
+      if (!hasValidBraceCloseFollow(text, i)) return null;
+      return { content: text.slice(openIdx + 1, i).trim(), end: i + 1 };
+    }
+  }
+  return null;
+}
+
+/** Extract `@param {Type} name` (incl. dotted paths and inline records) from a JSDoc comment. */
 function parseJsDocParams(text: string): readonly JsDocParam[] {
   const results: JsDocParam[] = [];
-  // Match @param {Type} name or @param {Type} [name] (optional)
-  const re = /@param\s+\{([^}]+)\}\s+\[?(\w+)\]?/g;
+  const tagRe = /@param\s+\{/g;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    results.push({ type: m[1].trim(), name: m[2].trim() });
+  while ((m = tagRe.exec(text)) !== null) {
+    const braceStart = m.index + m[0].length - 1;
+    const extracted = extractBalancedBraces(text, braceStart);
+    if (extracted === null || extracted.content === '') continue;
+
+    // Require whitespace after closing brace, allowing optional JSDoc line wrap (`* `).
+    const rest = text.slice(extracted.end);
+    const wsMatch = /^(?:[ \t]+|\r?\n[ \t]*\*?[ \t]*)/.exec(rest);
+    if (wsMatch === null) continue;
+    const afterWs = rest.slice(wsMatch[0].length);
+    const nameMatch = JSDOC_PARAM_PATH_RE.exec(afterWs);
+    if (nameMatch === null) continue;
+
+    const parts = nameMatch[1].split('.');
+    results.push({
+      type: extracted.content,
+      name: parts[0],
+      path: parts.slice(1),
+    });
+    tagRe.lastIndex = extracted.end;
   }
   return results;
+}
+
+const MAX_JSDOC_RECORD_DEPTH = 6;
+
+interface DelimCounts {
+  brace: number;
+  angle: number;
+  paren: number;
+}
+
+function stepRecordDelimiters(ch: string, counts: DelimCounts): boolean {
+  if (ch === '{') counts.brace++;
+  else if (ch === '}') {
+    if (counts.brace === 0) return false;
+    counts.brace--;
+  } else if (ch === '<') counts.angle++;
+  else if (ch === '>') counts.angle = Math.max(0, counts.angle - 1);
+  else if (ch === '(') counts.paren++;
+  else if (ch === ')') counts.paren = Math.max(0, counts.paren - 1);
+  return true;
+}
+
+/** Scan a single balanced inline JSDoc record value up to top-level `,` or `;`. */
+function scanRecordValueEnd(inner: string, start: number): number | null {
+  const counts: DelimCounts = { brace: 0, angle: 0, paren: 0 };
+  for (let i = start; i < inner.length; i++) {
+    const ch = inner[i];
+    const atTop = counts.brace === 0 && counts.angle === 0 && counts.paren === 0;
+    if (atTop && (ch === ',' || ch === ';')) return i;
+    if (!stepRecordDelimiters(ch, counts)) return null;
+  }
+  return counts.brace === 0 && counts.angle === 0 && counts.paren === 0 ? inner.length : null;
+}
+
+function readNextRecordEntry(
+  inner: string,
+  fromIndex: number,
+): { key: string; valueStart: number } | null {
+  let i = fromIndex;
+  while (i < inner.length && /[\s,;]/.test(inner[i])) i++;
+  if (i >= inner.length) return null;
+
+  const keyMatch = /^([A-Za-z_$][\w$]*)\??\s*:/.exec(inner.slice(i));
+  if (keyMatch === null) return null;
+  i += keyMatch[0].length;
+  while (i < inner.length && /\s/.test(inner[i])) i++;
+  return { key: keyMatch[1], valueStart: i };
+}
+
+function parseInlineRecordEntry(
+  inner: string,
+  fromIndex: number,
+  depth: number,
+  prefix: readonly string[],
+  out: Array<{ path: readonly string[]; type: string }>,
+): number | null {
+  const entry = readNextRecordEntry(inner, fromIndex);
+  if (entry === null) return null;
+  const end = scanRecordValueEnd(inner, entry.valueStart);
+  if (end === null) return null;
+
+  const valText = inner.slice(entry.valueStart, end).trim();
+  const nextPrefix = [...prefix, entry.key];
+  if (valText.startsWith('{')) {
+    if (parseJsDocInlineRecord(valText, depth + 1, nextPrefix, out) === null) return null;
+  } else if (valText !== '') {
+    out.push({ path: nextPrefix, type: valText });
+  }
+  return end + 1;
+}
+
+/** Parse `{ a: Foo, b: { c: Bar } }` inline JSDoc object-record fields. */
+function parseJsDocInlineRecord(
+  rawType: string,
+  depth = 0,
+  prefix: readonly string[] = [],
+  out: Array<{ path: readonly string[]; type: string }> = [],
+): Array<{ path: readonly string[]; type: string }> | null {
+  if (depth >= MAX_JSDOC_RECORD_DEPTH) return out;
+  const trimmed = rawType.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+
+  const inner = trimmed.slice(1, -1);
+  let i = 0;
+  for (;;) {
+    while (i < inner.length && /[\s,;]/.test(inner[i])) i++;
+    if (i >= inner.length) break;
+    const next = parseInlineRecordEntry(inner, i, depth, prefix, out);
+    if (next === null) return null;
+    i = next;
+  }
+  return out;
 }
 
 /** Extract `@returns {Type}` or `@return {Type}` from a JSDoc comment. */
@@ -436,7 +584,297 @@ function emitJsDocFieldBinding(
  * comment search and nothing else, so the branch below returns as soon as it
  * has emitted.
  */
-function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
+interface JsParamSlot {
+  readonly node: SyntaxNode;
+  readonly plainName: string | null;
+  readonly destructuredFields: readonly DestructuredParamField[];
+}
+
+function resolveJsFunctionNode(
+  node: SyntaxNode,
+  isFnDecl: boolean,
+  isMethodDef: boolean,
+  isLexDecl: boolean,
+): SyntaxNode | null {
+  if (isFnDecl || isMethodDef) return node;
+  if (!isLexDecl) return null;
+  const declarator = node.namedChild(0);
+  const init = declarator?.childForFieldName('value');
+  if (
+    init?.type === 'arrow_function' ||
+    init?.type === 'function_expression' ||
+    init?.type === 'generator_function'
+  ) {
+    return init;
+  }
+  return null;
+}
+
+function extractJsParamSlot(param: SyntaxNode): JsParamSlot {
+  if (param.type === 'identifier') {
+    return { node: param, plainName: param.text.trim(), destructuredFields: [] };
+  }
+  if (param.type === 'object_pattern') {
+    return { node: param, plainName: null, destructuredFields: collectObjectPatternFields(param) };
+  }
+  if (param.type === 'assignment_pattern') {
+    const left = param.childForFieldName('left');
+    if (left?.type === 'identifier') {
+      return { node: param, plainName: left.text.trim(), destructuredFields: [] };
+    }
+    if (left?.type === 'object_pattern') {
+      return { node: param, plainName: null, destructuredFields: collectObjectPatternFields(left) };
+    }
+  }
+  return { node: param, plainName: null, destructuredFields: [] };
+}
+
+function collectJsParamSlots(fnNode: SyntaxNode | null): readonly JsParamSlot[] {
+  if (fnNode === null) return [];
+  const formalParams =
+    fnNode.childForFieldName('parameters') ??
+    fnNode.namedChildren.find((c) => c?.type === 'formal_parameters') ??
+    null;
+  if (formalParams === null) return [];
+  return formalParams.namedChildren
+    .filter((p): p is SyntaxNode => p !== null)
+    .map(extractJsParamSlot);
+}
+
+function pathMatchesPrefix(path: readonly string[], prefix: readonly string[]): boolean {
+  return path.length >= prefix.length && prefix.every((seg, i) => path[i] === seg);
+}
+
+function emitJsDocSubpathMatches(
+  fields: readonly DestructuredParamField[],
+  subPath: readonly string[],
+  rawSubType: string,
+  anchorNode: SyntaxNode,
+  out: CaptureMatch[],
+  boundFieldNodeIds: Set<number>,
+  nextParamIndex: () => number,
+): void {
+  const normalized = normalizeDestructureParamType(rawSubType);
+  if (normalized === null) return;
+
+  const exactFields: DestructuredParamField[] = [];
+  const nestedFields: DestructuredParamField[] = [];
+  for (const field of fields) {
+    if (!pathMatchesPrefix(field.path, subPath)) continue;
+    (field.path.length === subPath.length ? exactFields : nestedFields).push(field);
+  }
+
+  for (const field of exactFields) {
+    boundFieldNodeIds.add(field.localNode.id);
+    emitDirectParamBinding(field.localName, normalized, field.localNode, out);
+  }
+  if (nestedFields.length > 0) {
+    emitCarrierGroup(
+      nestedFields,
+      subPath.length,
+      normalized,
+      anchorNode,
+      nextParamIndex(),
+      false,
+      out,
+      boundFieldNodeIds,
+    );
+  }
+}
+
+function isDirectFieldWorkaround(
+  entries: readonly JsDocParam[],
+  rootName: string,
+  matchedSlot: JsParamSlot,
+): boolean {
+  return (
+    entries.length === 1 &&
+    entries[0].path.length === 0 &&
+    !entries[0].type.startsWith('{') &&
+    matchedSlot.destructuredFields.some((f) => f.localName === rootName)
+  );
+}
+
+function bindJsDocEntrySubpaths(
+  entry: JsDocParam,
+  matchedSlot: JsParamSlot,
+  out: CaptureMatch[],
+  boundFieldNodeIds: Set<number>,
+  nextParamIndex: () => number,
+): void {
+  if (entry.path.length > 0) {
+    emitJsDocSubpathMatches(
+      matchedSlot.destructuredFields,
+      entry.path,
+      entry.type,
+      matchedSlot.node,
+      out,
+      boundFieldNodeIds,
+      nextParamIndex,
+    );
+    return;
+  }
+  if (!entry.type.startsWith('{') || !entry.type.endsWith('}')) return;
+
+  for (const rf of parseJsDocInlineRecord(entry.type) ?? []) {
+    emitJsDocSubpathMatches(
+      matchedSlot.destructuredFields,
+      rf.path,
+      rf.type,
+      matchedSlot.node,
+      out,
+      boundFieldNodeIds,
+      nextParamIndex,
+    );
+  }
+}
+
+function bindJsDocCarrierFallback(
+  entries: readonly JsDocParam[],
+  matchedSlot: JsParamSlot,
+  out: CaptureMatch[],
+  boundFieldNodeIds: Set<number>,
+  nextParamIndex: () => number,
+): void {
+  for (const p of entries) {
+    if (p.path.length > 0 || p.type.startsWith('{')) continue;
+    const carrierType = normalizeDestructureParamType(p.type);
+    if (carrierType === null) continue;
+    const unbound = matchedSlot.destructuredFields.filter(
+      (f) => !boundFieldNodeIds.has(f.localNode.id),
+    );
+    emitCarrierGroup(
+      unbound,
+      0,
+      carrierType,
+      matchedSlot.node,
+      nextParamIndex(),
+      false,
+      out,
+      boundFieldNodeIds,
+    );
+  }
+}
+
+function bindJsDocDestructuredSlot(
+  entries: readonly JsDocParam[],
+  matchedSlot: JsParamSlot,
+  rootName: string,
+  out: CaptureMatch[],
+  boundFieldNodeIds: Set<number>,
+  nextParamIndex: () => number,
+): void {
+  // Direct local workaround (`/** @param {User} user */ function f({ user })`):
+  // preserve direct binding so valid edges are not rewritten as `User.user`.
+  if (isDirectFieldWorkaround(entries, rootName, matchedSlot)) {
+    emitDirectParamBinding(rootName, entries[0].type, matchedSlot.node, out);
+    return;
+  }
+
+  for (const entry of entries) {
+    bindJsDocEntrySubpaths(entry, matchedSlot, out, boundFieldNodeIds, nextParamIndex);
+  }
+  bindJsDocCarrierFallback(entries, matchedSlot, out, boundFieldNodeIds, nextParamIndex);
+}
+
+function groupJsDocParamsByRoot(params: readonly JsDocParam[]): {
+  rootOrder: string[];
+  byRoot: Map<string, JsDocParam[]>;
+} {
+  const rootOrder: string[] = [];
+  const byRoot = new Map<string, JsDocParam[]>();
+  for (const p of params) {
+    const existing = byRoot.get(p.name);
+    if (existing) existing.push(p);
+    else {
+      rootOrder.push(p.name);
+      byRoot.set(p.name, [p]);
+    }
+  }
+  return { rootOrder, byRoot };
+}
+
+function emitPlainEntries(
+  entries: readonly JsDocParam[],
+  anchor: SyntaxNode,
+  out: CaptureMatch[],
+): void {
+  for (const p of entries) {
+    if (p.path.length === 0 && !p.type.startsWith('{')) {
+      emitDirectParamBinding(p.name, p.type, anchor, out);
+    }
+  }
+}
+
+function emitRootJsDocEntries(
+  rootName: string,
+  rootIdx: number,
+  entries: readonly JsDocParam[],
+  slots: readonly JsParamSlot[],
+  plainNames: ReadonlySet<string>,
+  singleDestructuredSlot: JsParamSlot | null,
+  fnNode: SyntaxNode | null,
+  fallbackAnchor: SyntaxNode,
+  out: CaptureMatch[],
+  boundFieldNodeIds: Set<number>,
+  nextParamIndex: () => number,
+): void {
+  if (plainNames.has(rootName)) {
+    emitPlainEntries(entries, fnNode ?? fallbackAnchor, out);
+    return;
+  }
+  const posSlot = rootIdx < slots.length ? slots[rootIdx] : null;
+  const hasPosDestructured = posSlot !== null && posSlot.destructuredFields.length > 0;
+  const matchedSlot = hasPosDestructured ? posSlot : singleDestructuredSlot;
+  if (matchedSlot === null) {
+    emitPlainEntries(entries, fallbackAnchor, out);
+    return;
+  }
+  bindJsDocDestructuredSlot(entries, matchedSlot, rootName, out, boundFieldNodeIds, nextParamIndex);
+}
+
+function emitJsDocParamsForFunction(
+  params: readonly JsDocParam[],
+  fnNode: SyntaxNode | null,
+  fallbackAnchor: SyntaxNode,
+  out: CaptureMatch[],
+  boundFieldNodeIds: Set<number>,
+  nextParamIndex: () => number,
+): void {
+  if (params.length === 0) return;
+
+  const slots = collectJsParamSlots(fnNode);
+  const plainNames = new Set(slots.map((s) => s.plainName).filter((n): n is string => n !== null));
+  const destructuredSlots = slots.filter((s) => s.destructuredFields.length > 0);
+  const singleDestructuredSlot = destructuredSlots.length === 1 ? destructuredSlots[0] : null;
+  const { rootOrder, byRoot } = groupJsDocParamsByRoot(params);
+
+  for (let rootIdx = 0; rootIdx < rootOrder.length; rootIdx++) {
+    const rootName = rootOrder[rootIdx];
+    const entries = byRoot.get(rootName);
+    if (entries === undefined) continue;
+    emitRootJsDocEntries(
+      rootName,
+      rootIdx,
+      entries,
+      slots,
+      plainNames,
+      singleDestructuredSlot,
+      fnNode,
+      fallbackAnchor,
+      out,
+      boundFieldNodeIds,
+      nextParamIndex,
+    );
+  }
+}
+
+function synthesizeJsDocBindings(
+  root: SyntaxNode,
+  out: CaptureMatch[],
+  nextParamIndex: () => number,
+): Set<number> {
+  const boundFieldNodeIds = new Set<number>();
   const stack: SyntaxNode[] = [root];
   for (;;) {
     const node = stack.pop();
@@ -486,14 +924,9 @@ function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
 
         // Determine the anchor node (the function-like node, for hoisting).
         const anchor = node;
+        const fnNode = resolveJsFunctionNode(node, isFnDecl, isMethodDef, isLexDecl);
 
-        for (const p of params) {
-          out.push({
-            '@type-binding.name': syntheticCapture('@type-binding.name', anchor, p.name),
-            '@type-binding.type': syntheticCapture('@type-binding.type', anchor, p.type),
-            '@type-binding.parameter': syntheticCapture('@type-binding.parameter', anchor, '1'),
-          });
-        }
+        emitJsDocParamsForFunction(params, fnNode, anchor, out, boundFieldNodeIds, nextParamIndex);
 
         if (retType !== null) {
           // For named functions, use the function name as the binding name so
@@ -544,6 +977,7 @@ function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
       sibling = sibling.previousNamedSibling;
     }
   }
+  return boundFieldNodeIds;
 }
 
 // ─── Destructuring / for-of / instanceof (shared with TS captures) ───────
@@ -1143,7 +1577,10 @@ export function emitJsScopeCaptures(
     cachedTree,
   );
   synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
-  synthesizeJsDocBindings(tree.rootNode, out);
+  let paramIndex = 0;
+  const nextParamIndex = () => paramIndex++;
+  const boundJsDocFieldIds = synthesizeJsDocBindings(tree.rootNode, out, nextParamIndex);
+  synthesizeJsDestructuredParamDefaults(tree.rootNode, out, boundJsDocFieldIds, nextParamIndex);
   synthesizeConstructorFieldBindings(tree.rootNode, out);
   synthesizeDestructuringBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
