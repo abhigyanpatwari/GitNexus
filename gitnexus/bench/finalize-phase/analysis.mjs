@@ -13,7 +13,7 @@ export const FINALIZE_SHARE_LIMIT = 0.2;
  * still rejecting any polynomial scan.
  */
 export const LOOKUP_GROWTH_LIMIT = 0.25;
-/** p99 / p50 ratio above which a lookup tier is reported as having a tail. */
+/** Per-call p99 / p50 ratio above which a lookup tier is reported as having a tail. */
 export const LOOKUP_TAIL_LIMIT = 10;
 
 const PROF_PATTERN =
@@ -98,6 +98,10 @@ export function summarizePipeline(samples) {
   if (samples.length === 0) throw new Error('No pipeline samples');
   const files = new Set(samples.map((sample) => sample.files));
   if (files.size !== 1) throw new Error('Pipeline samples mix workload sizes');
+  const workloads = new Set(
+    samples.map((s) => JSON.stringify([s.language, s.methodsPerEntity, s.workloadFingerprint])),
+  );
+  if (workloads.size !== 1) throw new Error('Pipeline samples mix workloads');
   const fingerprints = new Set(samples.map((sample) => sample.fingerprint));
   if (fingerprints.size !== 1) throw new Error('Pipeline graph differs between samples');
   const pick = (/** @type {(s: PipelineSample) => number} */ read) => median(samples.map(read));
@@ -107,7 +111,10 @@ export function summarizePipeline(samples) {
   const resolutionMs = pick((s) => s.prof.totalMs);
   const emittedEdges = samples[0].emittedEdges;
   return {
+    language: samples[0].language,
+    methodsPerEntity: samples[0].methodsPerEntity,
     files: samples[0].files,
+    workloadFingerprint: samples[0].workloadFingerprint,
     samples: samples.length,
     parseMs,
     resolutionMs,
@@ -147,20 +154,40 @@ export function finalizeShareVerdict(summary, limit = FINALIZE_SHARE_LIMIT) {
 }
 
 /**
- * Summarize lookup latency samples (nanoseconds per call) for one tier.
+ * Percentiles of one latency sample set, in nanoseconds per call.
  *
- * @param {number} defs
- * @param {readonly number[]} nanos
+ * @param {ArrayLike<number>} nanos
  */
-export function summarizeLookupTier(defs, nanos) {
-  const p50 = percentile(nanos, 50);
-  const p99 = percentile(nanos, 99);
-  return { defs, samples: nanos.length, p50, p99, max: Math.max(...nanos), tail: p99 / p50 };
+export function summarizeLatency(nanos) {
+  const values = Array.from(nanos);
+  const p50 = percentile(values, 50);
+  const p99 = percentile(values, 99);
+  // reduce, not Math.max(...values): spreading 100,000+ samples overflows the
+  // argument limit.
+  const max = values.reduce((highest, value) => (value > highest ? value : highest), -Infinity);
+  return { samples: values.length, p50, p99, max, tail: p99 / p50 };
 }
 
 /**
- * #946 acceptance for `Registry.lookup`: median latency grows no faster than
- * O(log N) across tiers, and no tier has an outsized p99 tail.
+ * Summarize one lookup tier from two independent sample sets:
+ *
+ * - `batchNanos`: mean cost per call over batches of calls. Precise, so it
+ *   drives the growth check, but a batch mean hides how single calls spread,
+ *   so it is reported as throughput only.
+ * - `callNanos`: single calls, each timed on its own. This is the latency
+ *   distribution the tail check reads.
+ *
+ * @param {number} defs
+ * @param {ArrayLike<number>} batchNanos
+ * @param {ArrayLike<number>} callNanos
+ */
+export function summarizeLookupTier(defs, batchNanos, callNanos) {
+  return { defs, throughput: summarizeLatency(batchNanos), perCall: summarizeLatency(callNanos) };
+}
+
+/**
+ * #946 acceptance for `Registry.lookup`: mean cost per call grows no faster
+ * than O(log N) across tiers, and no tier has an outsized per-call p99 tail.
  *
  * @param {readonly ReturnType<typeof summarizeLookupTier>[]} tiers
  */
@@ -169,8 +196,10 @@ export function lookupVerdict(
   growthLimit = LOOKUP_GROWTH_LIMIT,
   tailLimit = LOOKUP_TAIL_LIMIT,
 ) {
-  const exponent = growthExponent(tiers.map((tier) => ({ n: tier.defs, value: tier.p50 })));
-  const tails = tiers.filter((tier) => tier.tail > tailLimit).map((tier) => tier.defs);
+  const exponent = growthExponent(
+    tiers.map((tier) => ({ n: tier.defs, value: tier.throughput.p50 })),
+  );
+  const tails = tiers.filter((tier) => tier.perCall.tail > tailLimit).map((tier) => tier.defs);
   return {
     pass: exponent <= growthLimit && tails.length === 0,
     exponent,
@@ -204,23 +233,33 @@ export function checkCycleResult(result) {
   return problems;
 }
 
+/** Fields that define a pipeline workload; runs that differ in any are not comparable. */
+const WORKLOAD_KEYS = ['language', 'methodsPerEntity', 'files', 'workloadFingerprint'];
+/** Numeric fields that describe the workload or the run, not a measurement. */
+const NOT_MEASURED = new Set(['size', 'files', 'samples', 'methodsPerEntity']);
+
 /**
  * Percent change of every numeric pipeline metric between a baseline summary
  * and a candidate summary of the same workload. Positive means the candidate
- * is larger (slower / more memory).
+ * is larger (slower / more memory). Throws before computing any delta when
+ * the two summaries describe different workloads, so a different language,
+ * method count or generated corpus can never read as a timing change.
  *
  * @param {Record<string, unknown>} baseline
  * @param {Record<string, unknown>} candidate
  */
 export function compareSummaries(baseline, candidate) {
-  if (baseline.files !== candidate.files) {
-    throw new Error(`Cannot compare ${baseline.files}-file and ${candidate.files}-file runs`);
+  const mismatches = WORKLOAD_KEYS.filter(
+    (key) => baseline[key] === undefined || baseline[key] !== candidate[key],
+  ).map((key) => `${key} ${JSON.stringify(baseline[key])} != ${JSON.stringify(candidate[key])}`);
+  if (mismatches.length > 0) {
+    throw new Error(`Cannot compare different workloads: ${mismatches.join('; ')}`);
   }
   /** @type {Record<string, { baseline: number, candidate: number, changePct: number | null }>} */
   const deltas = {};
   for (const [key, before] of Object.entries(baseline)) {
     const after = candidate[key];
-    if (key === 'size' || key === 'files' || key === 'samples') continue;
+    if (NOT_MEASURED.has(key)) continue;
     if (typeof before !== 'number' || typeof after !== 'number') continue;
     deltas[key] = {
       baseline: before,
@@ -232,8 +271,35 @@ export function compareSummaries(baseline, candidate) {
 }
 
 /**
+ * Compare a candidate pipeline run with a baseline run, row by row. Every
+ * candidate size must have a baseline row of the same workload; a missing row
+ * or any workload mismatch throws instead of reporting partial deltas.
+ *
+ * @param {PipelineRun} baseline
+ * @param {PipelineRun} candidate
+ */
+export function compareRuns(baseline, candidate) {
+  const rows = candidate.summaries.map((after) => {
+    const before = baseline.summaries.find((row) => row.size === after.size);
+    if (before === undefined) throw new Error(`Baseline has no ${after.size}-entity row`);
+    return { size: after.size, ...compareSummaries(before, after) };
+  });
+  const harness = (/** @type {PipelineRun} */ run) => run.revisions?.harness ?? null;
+  return {
+    revisions: { baseline: baseline.revisions ?? null, candidate: candidate.revisions ?? null },
+    // Not a rejection: the pinned-main workflow copies the harness onto an
+    // older analyzer, so only the analyzer is expected to differ.
+    harnessChanged: harness(baseline) === null || harness(baseline) !== harness(candidate),
+    rows,
+  };
+}
+
+/**
  * @typedef {object} PipelineSample
+ * @property {string} language
+ * @property {number} methodsPerEntity
  * @property {number} files
+ * @property {string} workloadFingerprint
  * @property {number} parseMs
  * @property {NonNullable<ReturnType<typeof parseProfLine>>} prof
  * @property {number} peakRssBytes
@@ -241,6 +307,12 @@ export function compareSummaries(baseline, candidate) {
  * @property {number} edges
  * @property {number} emittedEdges
  * @property {string} fingerprint
+ */
+
+/**
+ * @typedef {object} PipelineRun
+ * @property {{ harness: string, analyzer: string | null, analyzerDirty: boolean | null } | null} [revisions]
+ * @property {readonly (Record<string, unknown> & { size: number })[]} summaries
  */
 
 /**

@@ -9,6 +9,17 @@ so every comparison here is against a **pinned `main` commit**: run the same
 scripts on that commit, save the JSON with `--output`, and pass it to the
 candidate run with `--baseline`.
 
+A comparison only reports deltas between runs of the same workload. Each row
+records its language, methods per entity, file count and a hash of the
+generated input files. If any of those differ, or the baseline has no row
+for a candidate size, the run fails before printing any delta. Each run
+also records `revisions`: a content hash of the harness (`pipeline.mts`,
+`analysis.mjs`, the corpus generator) and the analyzer's git `HEAD`, with
+`analyzerDirty` set when `src/` or `gitnexus-shared/src/` has uncommitted
+changes. A harness that differs from the baseline's is reported as
+`harnessChanged` and printed as a warning. It is not a failure, because the
+pinned-main workflow copies this harness onto an older analyzer.
+
 Run from `gitnexus/` after `npm run build`:
 
 ```sh
@@ -26,7 +37,7 @@ node --import tsx bench/finalize-phase/pipeline.mts --baseline /tmp/finalize-pip
 ```
 
 Smaller diagnostic runs: `--sizes 100,1000`, `--repetitions 1`, `--defs 100,1000`,
-`--shapes dense`, `--language python`.
+`--calls 50000`, `--shapes dense`, `--language python`.
 
 ## What each script measures
 
@@ -67,13 +78,24 @@ that only the global qualified-name fallback can answer (step 6 of
 `lookupCore`, which runs for dotted names only): a hit such as `big.C0` and a
 miss such as `big.Missing0`. Each tier runs in a fresh process. Its 5,120
 queries are built before timing, and every answer is checked in an untimed pass
-(hits must find the declaration, misses must return nothing), so the timed loop
-only calls `lookup`. Latency is sampled per batch of 1,000 calls, so p99
-describes batch means, not single calls.
+(hits must find the declaration, misses must return nothing), so the timed
+loops only call `lookup`.
 
-`--check` fits `p50 ~ N^k` across the tiers. It fails if `k > 0.25` (log N between
-100 and 100,000 fits about 0.13; a linear scan is 1.0) or if any tier's p99
-exceeds 10× its p50.
+Each tier takes two independent samples:
+
+| Sample | How | Used for |
+| --- | --- | --- |
+| Throughput | mean cost per call over each of 500 batches of 1,000 calls | growth across tiers |
+| Per call | 200,000 calls (`--calls`), each timed on its own, minus the measured clock-read overhead (about 100 ns) | tail latency |
+
+A batch mean hides how single calls are spread: a batch of fast calls with a
+few 20× slower ones has the same mean as every other batch. So batch numbers
+are reported as throughput only, and the tail check reads the per-call
+distribution.
+
+`--check` fits throughput `p50 ~ N^k` across the tiers. It fails if `k > 0.25`
+(log N between 100 and 100,000 fits about 0.13; a linear scan is 1.0) or if
+any tier's per-call p99 exceeds 10× its per-call p50.
 
 ### `cycles.mts`: the SCC fixpoint cap
 
@@ -108,7 +130,7 @@ compare ratios and shapes, not absolute times, with other machines.
 | #946 criterion | Result | Verdict |
 | --- | --- | --- |
 | Finalize < 20% of parse time on the medium benchmark | 1.72% (385 ms of 22,363 ms) | pass |
-| Per-call lookup latency bounded, no unexpected tail | p50 growth `k = 0.044`; worst p99/p50 = 2.81 | pass |
+| Per-call lookup latency bounded, no unexpected tail | throughput growth `k = 0.021`; worst per-call p99/p50 = 2.40 | pass |
 | SCC fixpoint bounded by its cap in the worst case | every shape terminates, all edges accounted for; time grows as `edges^0.73` to `edges^1.02` | pass |
 
 ### Pipeline (TypeScript corpus, median of 3 fresh processes)
@@ -130,25 +152,28 @@ GC pressure (2.2 GiB peak RSS on an 8 GiB host); a heap profile of the large
 workload (`GITNEXUS_DEBUG_HEAP=1`, `sr-finalize-*` markers) would be the next
 step.
 
-### `Registry.lookup` (500 batches of 1,000 calls per tier)
+### `Registry.lookup` (per tier: 500 batches of 1,000 calls, then 200,000 single calls)
 
-| Declarations in file | p50 per call | p99 (batch mean) | p99 / p50 |
-| ---: | ---: | ---: | ---: |
-| 100 | 3,056 ns | 6,181 ns | 2.02 |
-| 1,000 | 3,215 ns | 6,759 ns | 2.10 |
-| 10,000 | 3,425 ns | 7,181 ns | 2.10 |
-| 100,000 | 4,188 ns | 11,779 ns | 2.81 |
+| Declarations in file | Throughput p50 | Throughput p99 | Per-call p50 | Per-call p99 | Per-call p99 / p50 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 3,239 ns | 7,150 ns | 2,950 ns | 6,867 ns | 2.33 |
+| 1,000 | 3,450 ns | 6,451 ns | 2,935 ns | 7,043 ns | 2.40 |
+| 10,000 | 3,568 ns | 8,013 ns | 3,141 ns | 6,881 ns | 2.19 |
+| 100,000 | 3,758 ns | 7,676 ns | 3,362 ns | 7,449 ns | 2.22 |
 
-A 1,000× larger file costs 37% more per lookup: `k = 0.044`, below the 0.13 a
+A 1,000× larger file costs 16% more per lookup: `k = 0.021`, below the 0.13 a
 log-N curve would fit over this range. The bindings, definition and
 qualified-name indexes are hash maps, so the remaining growth is consistent
-with cache effects rather than a scan.
+with cache effects rather than a scan. Single calls show no outsized tail at
+any size: p99 stays within 2.4× of p50.
 
-Run-to-run variation on this host is large. Three runs of the same build gave
-`k = 0.014`, `0.044` and `0.015`. The first ran while the host was still loaded
-(load average above 6 on 2 cores) and failed the tail check at 1,000
-declarations (p99/p50 = 12.4); both reruns passed, with every tier at or below
-4.5. Run `lookup.mts --check` on an otherwise idle machine.
+This run was measured on `f3a44b51` plus the per-call sampling change; it
+adds no analyzer changes. The host was busy during the run (load average
+about 7 on 2 cores), so these are upper bounds. Run-to-run variation is
+large on this host. Earlier batch-only runs of the same lookup code gave `k`
+between 0.014 and 0.044, and one run under heavier load failed the old
+batch tail check at 1,000 declarations. Run `lookup.mts --check` on an
+otherwise idle machine.
 
 ### Adversarial cycles (median of 5 runs)
 
@@ -184,5 +209,7 @@ passes.
 - Fixpoint iterations are not counted directly. `finalize` does not expose them,
   and this benchmark adds no analyzer instrumentation; the bound is shown by
   termination, edge accounting and linear time instead.
-- Lookup p99 is over batch means of 1,000 calls, so a rare slow single call is
-  averaged into its batch.
+- Per-call latencies include what one clock read cannot separate from the
+  call: scheduler preemption and GC pauses that land inside a call. The
+  measured clock overhead is subtracted, but `hrtime` reads still cost about
+  100 ns each, so a per-call figure carries about that much uncertainty.

@@ -10,9 +10,14 @@
  * (`big.C0`) and a miss (`big.Missing0`).
  *
  * Each tier runs in a fresh process. Its 5,120 queries are built and their
- * answers checked before timing; the timed loop only calls `lookup`. Latency
- * is sampled per batch of `BATCH` calls, so p99 describes batch means, not
- * single calls.
+ * answers checked before timing; the timed loops only call `lookup`. Two
+ * independent samples are taken:
+ *
+ * - throughput: the mean cost per call over batches of `BATCH` calls. Precise
+ *   enough to fit growth across tiers, but a batch mean hides how single calls
+ *   spread, so it says nothing about tail latency.
+ * - per call: every call timed on its own, minus the measured cost of reading
+ *   the clock. Its p99 / p50 is the tail check.
  *
  *   node --import tsx bench/finalize-phase/lookup.mts --check
  */
@@ -42,6 +47,8 @@ const FILE = 'src/big.ts';
 // does not dominate a batch and read as algorithmic tail latency.
 const BATCH = 1000;
 const WARMUP_BATCHES = 20;
+/** Single calls timed on their own per tier, for the per-call latency distribution. */
+const DEFAULT_CALLS = 200_000;
 
 function scope(
   id: ScopeId,
@@ -151,7 +158,17 @@ function verifyQueries(queries: readonly Query[]): void {
   }
 }
 
-function sampleTier(defs: number, batches: number) {
+/** Median cost of one clock read pair with nothing between them. */
+function timerOverheadNs(): number {
+  const samples = new Float64Array(10_000);
+  for (let i = 0; i < samples.length; i++) {
+    const started = process.hrtime.bigint();
+    samples[i] = Number(process.hrtime.bigint() - started);
+  }
+  return samples.sort()[samples.length / 2];
+}
+
+function sampleTier(defs: number, batches: number, calls: number) {
   const queries = buildQueries(defs, buildTier(defs));
   verifyQueries(queries);
   // Summed result counts keep the calls observable, so they cannot be
@@ -172,12 +189,24 @@ function sampleTier(defs: number, batches: number) {
     run(BATCH);
     nanos.push(Number(process.hrtime.bigint() - started) / BATCH);
   }
-  return { ...summarizeLookupTier(defs, nanos), results };
+  // Per-call pass. Each sample is clamped to 1 ns so a call faster than the
+  // measured clock overhead cannot produce a zero or negative latency.
+  const overhead = timerOverheadNs();
+  const callNanos = new Float64Array(calls);
+  for (let i = 0; i < calls; i++) {
+    const query = queries[next];
+    const started = process.hrtime.bigint();
+    results += query.registry.lookup(query.name, 'scope:block').length;
+    callNanos[i] = Math.max(1, Number(process.hrtime.bigint() - started) - overhead);
+    next = next + 1 === POOL_SIZE ? 0 : next + 1;
+  }
+  return { ...summarizeLookupTier(defs, nanos, callNanos), timerOverheadNs: overhead, results };
 }
 
 const args = process.argv.slice(2);
 if (args[0] === '--worker') {
-  console.log(MARKER + JSON.stringify(sampleTier(Number(args[1]), Number(args[2]))));
+  const tier = sampleTier(Number(args[1]), Number(args[2]), Number(args[3]));
+  console.log(MARKER + JSON.stringify(tier));
 } else {
   const value = (flag: string, fallback: string) => {
     const index = args.indexOf(flag);
@@ -185,12 +214,13 @@ if (args[0] === '--worker') {
   };
   const tiers = value('--defs', '100,1000,10000,100000').split(',').map(Number);
   const batches = Number(value('--batches', '500'));
+  const calls = Number(value('--calls', String(DEFAULT_CALLS)));
   const output = value('--output', '');
   const check = args.includes('--check');
   assert.ok(tiers.length >= 2, 'Need at least two --defs tiers');
   assert.ok(
-    [...tiers, batches].every((n) => Number.isSafeInteger(n) && n >= 2),
-    'Tiers and batches must be integers >= 2',
+    [...tiers, batches, calls].every((n) => Number.isSafeInteger(n) && n >= 2),
+    'Tiers, batches and calls must be integers >= 2',
   );
   const results = tiers.map((defs) => {
     const child = spawnSync(
@@ -202,6 +232,7 @@ if (args[0] === '--worker') {
         '--worker',
         String(defs),
         String(batches),
+        String(calls),
       ],
       { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
     );
@@ -211,14 +242,21 @@ if (args[0] === '--worker') {
     }
     const tier = JSON.parse(line.slice(MARKER.length));
     console.error(
-      `defs=${defs} p50=${tier.p50.toFixed(0)}ns p99=${tier.p99.toFixed(0)}ns ` +
-        `tail=${tier.tail.toFixed(2)}`,
+      `defs=${defs} throughput p50=${tier.throughput.p50.toFixed(0)}ns ` +
+        `per-call p50=${tier.perCall.p50.toFixed(0)}ns p99=${tier.perCall.p99.toFixed(0)}ns ` +
+        `tail=${tier.perCall.tail.toFixed(2)}`,
     );
     return tier;
   });
   const verdict = lookupVerdict(results);
   const json = JSON.stringify(
-    { benchmark: 'finalize-phase/lookup', batchSize: BATCH, tiers: results, verdict },
+    {
+      benchmark: 'finalize-phase/lookup',
+      batchSize: BATCH,
+      callsPerTier: calls,
+      tiers: results,
+      verdict,
+    },
     null,
     2,
   );
@@ -227,7 +265,7 @@ if (args[0] === '--worker') {
   if (check && !verdict.pass) {
     console.error(
       `Lookup latency growth exponent ${verdict.exponent.toFixed(3)} ` +
-        `(limit ${verdict.growthLimit}); tiers with a tail: ${verdict.tiersWithTail.join(', ') || 'none'}`,
+        `(limit ${verdict.growthLimit}); tiers with a per-call tail: ${verdict.tiersWithTail.join(', ') || 'none'}`,
     );
     process.exit(1);
   }

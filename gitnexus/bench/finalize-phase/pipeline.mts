@@ -28,7 +28,7 @@ import { generateId } from '../../src/lib/utils.js';
 import { parseFilesWithWorkers } from '../../test/helpers/worker-parse.js';
 import { corpus } from '../scope-resolution/corpus.mjs';
 import {
-  compareSummaries,
+  compareRuns,
   finalizeShareVerdict,
   parseProfLine,
   summarizePipeline,
@@ -39,6 +39,34 @@ const MARKER = 'FINALIZE_BENCH_RESULT ';
 const MEDIUM_SIZE = 1000;
 const digest = (rows: string[]) =>
   createHash('sha256').update(rows.sort().join('\n')).digest('hex');
+/** Sources that decide what is generated and measured; hashed as the harness revision. */
+const HARNESS_FILES = ['pipeline.mts', 'analysis.mjs', '../scope-resolution/corpus.mts'];
+
+/**
+ * The harness revision (a content hash, so it also identifies a harness copied
+ * onto a pinned-main checkout) and the analyzer revision (git HEAD, plus
+ * whether analyzer sources have uncommitted changes).
+ */
+function revisions() {
+  const hash = createHash('sha256');
+  for (const file of HARNESS_FILES) {
+    hash.update(`${file}\0`).update(readFileSync(new URL(file, import.meta.url)));
+  }
+  const git = (...gitArgs: string[]) => {
+    const result = spawnSync('git', gitArgs, {
+      cwd: fileURLToPath(new URL('../..', import.meta.url)),
+      encoding: 'utf8',
+    });
+    return result.status === 0 ? result.stdout.trim() : null;
+  };
+  const head = git('rev-parse', 'HEAD');
+  const status = git('status', '--porcelain', '--', 'src', '../gitnexus-shared/src');
+  return {
+    harness: hash.digest('hex'),
+    analyzer: head,
+    analyzerDirty: head === null || status === null ? null : status.length > 0,
+  };
+}
 
 async function sample(language: SupportedLanguages, count: number, methods: number) {
   const { files, config } = corpus(language, count, methods);
@@ -98,6 +126,11 @@ async function sample(language: SupportedLanguages, count: number, methods: numb
       language,
       files: files.length,
       methodsPerEntity: methods,
+      // The generated input, so a baseline of another corpus is rejected
+      // rather than compared.
+      workloadFingerprint: digest(
+        [...files, ...config].map((file) => JSON.stringify([file.path, file.content])),
+      ),
       parseMs,
       prof,
       peakRssBytes,
@@ -181,18 +214,16 @@ if (args[0] === '--worker') {
 
   const medium = summaries.find((summary) => summary.size === MEDIUM_SIZE);
   const acceptance = medium === undefined ? null : finalizeShareVerdict(medium);
+  const run = { revisions: revisions(), summaries };
   const baseline = baselinePath ? JSON.parse(readFileSync(baselinePath, 'utf8')) : null;
-  const comparison =
-    baseline === null
-      ? null
-      : summaries.flatMap((summary) => {
-          const before = baseline.summaries.find(
-            (row: { size: number }) => row.size === summary.size,
-          );
-          return before === undefined
-            ? []
-            : [{ size: summary.size, ...compareSummaries(before, summary) }];
-        });
+  // Throws, before any delta is reported, when the baseline has another
+  // workload or lacks a row for one of the candidate sizes.
+  const comparison = baseline === null ? null : compareRuns(baseline, run);
+  if (comparison?.harnessChanged) {
+    console.error(
+      'Baseline was measured with a different harness revision; deltas may not be comparable.',
+    );
+  }
 
   const json = JSON.stringify(
     {
@@ -202,6 +233,7 @@ if (args[0] === '--worker') {
       repetitions,
       node: process.version,
       platform: `${process.platform}-${process.arch}`,
+      revisions: run.revisions,
       summaries,
       acceptance,
       comparison,

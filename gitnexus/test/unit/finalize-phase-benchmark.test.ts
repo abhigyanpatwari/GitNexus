@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   FINALIZE_SHARE_LIMIT,
   checkCycleResult,
+  compareRuns,
   compareSummaries,
   finalizeShareVerdict,
   growthExponent,
@@ -9,6 +10,7 @@ import {
   median,
   parseProfLine,
   percentile,
+  summarizeLatency,
   summarizeLookupTier,
   summarizePipeline,
 } from '../../bench/finalize-phase/analysis.mjs';
@@ -22,7 +24,10 @@ if (prof === null) throw new Error('PROF fixture no longer matches the parser');
 
 function pipelineSample(overrides: Record<string, unknown> = {}) {
   return {
+    language: 'typescript',
+    methodsPerEntity: 20,
     files: 1000,
+    workloadFingerprint: 'corpus-1000',
     parseMs: 2000,
     prof,
     peakRssBytes: 500 * 2 ** 20,
@@ -111,6 +116,9 @@ describe('finalize-phase benchmark: pipeline summary and acceptance', () => {
     expect(() => summarizePipeline([pipelineSample(), pipelineSample({ files: 100 })])).toThrow(
       'mix workload sizes',
     );
+    expect(() =>
+      summarizePipeline([pipelineSample(), pipelineSample({ methodsPerEntity: 5 })]),
+    ).toThrow('mix workloads');
     expect(() => summarizePipeline([])).toThrow('No pipeline samples');
   });
 
@@ -138,11 +146,62 @@ describe('finalize-phase benchmark: pipeline summary and acceptance', () => {
       compareSummaries(before, summarizePipeline([pipelineSample({ files: 100 })])),
     ).toThrow('Cannot compare');
   });
+
+  it('rejects a baseline of another workload before reporting any delta', () => {
+    const before = { size: 1000, ...summarizePipeline([pipelineSample()]) };
+    const workload = (overrides: Record<string, unknown>) => ({
+      size: 1000,
+      ...summarizePipeline([pipelineSample({ parseMs: 4000, ...overrides })]),
+    });
+    expect(() => compareSummaries(before, workload({ language: 'python' }))).toThrow(
+      'language "typescript" != "python"',
+    );
+    expect(() => compareSummaries(before, workload({ methodsPerEntity: 5 }))).toThrow(
+      'methodsPerEntity 20 != 5',
+    );
+    expect(() => compareSummaries(before, workload({ workloadFingerprint: 'other' }))).toThrow(
+      'workloadFingerprint',
+    );
+    // A baseline written before workload metadata existed cannot be trusted.
+    const { workloadFingerprint: _, ...legacy } = before;
+    expect(() => compareSummaries(legacy, workload({}))).toThrow('workloadFingerprint');
+  });
+
+  it('compares whole runs and records both revisions', () => {
+    const row = (parseMs: number) => ({
+      size: 1000,
+      ...summarizePipeline([pipelineSample({ parseMs })]),
+    });
+    const baseline = {
+      revisions: { harness: 'h1', analyzer: 'main', analyzerDirty: false },
+      summaries: [row(2000)],
+    };
+    const candidate = {
+      revisions: { harness: 'h1', analyzer: 'branch', analyzerDirty: false },
+      summaries: [row(2200)],
+    };
+    const comparison = compareRuns(baseline, candidate);
+    expect(comparison.harnessChanged).toBe(false);
+    expect(comparison.revisions.baseline?.analyzer).toBe('main');
+    expect(comparison.rows[0].deltas.parseMs.changePct).toBeCloseTo(10, 10);
+    expect(
+      compareRuns(baseline, { ...candidate, revisions: { ...candidate.revisions, harness: 'h2' } })
+        .harnessChanged,
+    ).toBe(true);
+    expect(() =>
+      compareRuns(baseline, { ...candidate, summaries: [{ ...row(2200), size: 100 }] }),
+    ).toThrow('no 100-entity row');
+  });
 });
 
 describe('finalize-phase benchmark: lookup verdict', () => {
+  const spread = (p50: number, tail: number) => [
+    ...Array.from({ length: 98 }, () => p50),
+    p50 * tail,
+    p50 * tail,
+  ];
   const tier = (defs: number, p50: number, tail = 1.5) =>
-    summarizeLookupTier(defs, [...Array.from({ length: 98 }, () => p50), p50 * tail, p50 * tail]);
+    summarizeLookupTier(defs, spread(p50, 1.1), spread(p50, tail));
 
   it('accepts latency that grows logarithmically', () => {
     const tiers = [100, 1000, 10_000, 100_000].map((n) => tier(n, 200 * Math.log2(n)));
@@ -161,6 +220,31 @@ describe('finalize-phase benchmark: lookup verdict', () => {
     const verdict = lookupVerdict([tier(100, 500), tier(1000, 520, 50)]);
     expect(verdict.tiersWithTail).toEqual([1000]);
     expect(verdict.pass).toBe(false);
+  });
+
+  it('reads the tail from single calls, not from flat batch means', () => {
+    // Every batch of 100 calls has 98 fast calls and 2 calls 20x slower, so all
+    // batch means are equal while the per-call p99 / p50 is 20.
+    const calls = Array.from({ length: 100 }, () => spread(100, 20)).flat();
+    const batchMeans = Array.from({ length: 100 }, () => (98 * 100 + 2 * 2000) / 100);
+    const flat = summarizeLookupTier(1000, batchMeans, calls);
+    expect(flat.throughput.tail).toBe(1);
+    expect(flat.perCall.tail).toBe(20);
+    const verdict = lookupVerdict([tier(100, 138), flat]);
+    expect(verdict.tiersWithTail).toEqual([1000]);
+    expect(verdict.pass).toBe(false);
+  });
+
+  it('summarizes large sample sets without spreading them into arguments', () => {
+    const samples = new Float64Array(300_000).fill(5);
+    samples[0] = 50;
+    expect(summarizeLatency(samples)).toEqual({
+      samples: 300_000,
+      p50: 5,
+      p99: 5,
+      max: 50,
+      tail: 1,
+    });
   });
 });
 
