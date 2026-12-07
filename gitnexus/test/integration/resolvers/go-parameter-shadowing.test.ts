@@ -603,6 +603,28 @@ func nestedSliceIndex(l GAddress, ch chan []GUser) {
 	}
 	l.After()
 }
+
+var variadicXs []GAddress
+
+func variadicRange(variadicXs ...GUser) {
+	for _, x := range variadicXs {
+		x.Save()
+	}
+}
+
+func variadicReuse(variadicXs ...GUser) {
+	variadicXs, n := ext.LoadAll(), 1
+	for _, x := range variadicXs {
+		x.Before()
+	}
+	_ = n
+}
+
+func (u GUser) variadicMethodRange(variadicXs ...GUser) {
+	for _, x := range variadicXs {
+		x.After()
+	}
+}
 `;
 
 const method = (name: string) => `Method:${FILE}:${name}#0`;
@@ -922,5 +944,14 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     // ranging over them is the map's key and the slice's int index.
     expect(methodTargets('nestedMapKey')).toEqual([method('Key.Save')]);
     expect(methodTargets('nestedSliceIndex')).toEqual([method('GAddress.After')]);
+  });
+
+  it('a variadic parameter is a []T that hides a package variable and survives reuse', () => {
+    // `variadicXs ...GUser` is a `[]GUser`; the package `variadicXs` is a
+    // `[]GAddress`. `variadicXs, n := ext.LoadAll(), 1` assigns to the parameter.
+    expect(methodTargets('variadicRange')).toEqual([method('GUser.Save')]);
+    expect(methodTargets('variadicReuse')).toEqual([method('GUser.Before')]);
+    const variadicMethod = `Method:${FILE}:GUser.variadicMethodRange`;
+    expect(methodTargets('variadicMethodRange', variadicMethod)).toEqual([method('GUser.After')]);
   });
 });

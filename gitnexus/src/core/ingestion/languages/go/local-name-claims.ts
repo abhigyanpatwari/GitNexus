@@ -56,10 +56,10 @@ function rangeVariablesOfBody(body: SyntaxNode): ReadonlySet<string> | undefined
 }
 
 /**
- * Names the receiver, parameters and named results of a function or method
- * declaration declare, when `body` is its body. Their type facts sit on the
- * function's scope. A func literal's parameters and named results have no type
- * fact, so they are not listed.
+ * Names the receiver, parameters (a variadic one included) and named results
+ * of a function or method declaration declare, when `body` is its body. Their
+ * type facts sit on the function's scope. A func literal's parameters and
+ * named results have no type fact, so they are not listed.
  */
 function parameterNamesOfBody(body: SyntaxNode): ReadonlySet<string> | undefined {
   const fn = body.parent;
@@ -70,7 +70,11 @@ function parameterNamesOfBody(body: SyntaxNode): ReadonlySet<string> | undefined
   const names = new Set<string>();
   for (const field of ['receiver', 'parameters', 'result']) {
     for (const declaration of fn.childForFieldName(field)?.namedChildren ?? []) {
-      if (declaration.type !== 'parameter_declaration') continue;
+      if (
+        declaration.type !== 'parameter_declaration' &&
+        declaration.type !== 'variadic_parameter_declaration'
+      )
+        continue;
       for (const name of declaration.childrenForFieldName('name')) names.add(name.text);
     }
   }

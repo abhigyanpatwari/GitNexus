@@ -576,8 +576,8 @@
     "digest": "443f9736b9c67df30fe97d8353ddc2584de4c88ba698e62878683d5d77362d89"
   },
   "go-variadic-resolution/internal/logger/logger.go": {
-    "captureGroups": 6,
-    "digest": "7c8738c8300962e5ade309013e229008499c6e34971eacf1d785bf17cf17af7f"
+    "captureGroups": 7,
+    "digest": "022a62af8bbd32c2a56157d5692124f5fb1d2e432336478976fdb1f118438f6d"
   },
   "go-write-access/main.go": {
     "captureGroups": 21,
