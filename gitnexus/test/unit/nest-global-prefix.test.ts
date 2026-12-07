@@ -14,14 +14,8 @@
  * pin that the join then leaves every route where it was rather than choose.
  */
 import { describe, expect, it, vi } from 'vitest';
-import Parser from 'tree-sitter';
-import TypeScript from 'tree-sitter-typescript';
-import JavaScript from 'tree-sitter-javascript';
-import {
-  javascriptProvider,
-  typescriptProvider,
-} from '../../src/core/ingestion/languages/typescript.js';
-import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
+import type Parser from 'tree-sitter';
+import { parseNestFixture as parse } from '../helpers/nest-fixture-parser.js';
 import {
   extractNestInheritanceFacts,
   extractNestRoutes,
@@ -40,25 +34,6 @@ import type { ExtractedDecoratorRoute } from '../../src/core/ingestion/workers/p
 
 type Sources = Record<string, string>;
 type NestFile = { filePath: string; facts: NestInheritanceFacts };
-
-const tsParser = new Parser();
-tsParser.setLanguage(TypeScript.typescript);
-const jsParser = new Parser();
-jsParser.setLanguage(JavaScript);
-
-function parse(filePath: string, source: string) {
-  const isJs = filePath.endsWith('.js');
-  const tree = (isJs ? jsParser : tsParser).parse(source);
-  const parsed = extractParsedFile(
-    isJs ? javascriptProvider : typescriptProvider,
-    source,
-    filePath,
-    undefined,
-    tree,
-  );
-  if (!parsed) throw new Error(`no parsed file for ${filePath}`);
-  return { tree, parsed };
-}
 
 function factsOf(filePath: string, source: string) {
   const { tree, parsed } = parse(filePath, source);
@@ -1352,3 +1327,109 @@ describe('NestJS global prefix', () => {
 function unprefixed(route: string) {
   return route.replace(' /api/', ' /');
 }
+
+describe('NestJS application startup and ownership', () => {
+  it.each([
+    ['registration at init', `await app.init(); app.setGlobalPrefix('api');`],
+    [
+      'registration through escaped identifiers',
+      String.raw`await \u0061pp.\u0069nit(); app.setGlobalPrefix('api');`,
+    ],
+    [
+      'an earlier startup and return',
+      `if (plain) { await app.listen(0); return; } app.setGlobalPrefix('api');`,
+    ],
+    [
+      'fluent URI versioning',
+      `app.setGlobalPrefix('api'); app.useGlobalGuards().enableVersioning({ type: VersioningType.URI, defaultVersion: '2' });`,
+    ],
+    [
+      'an escaped fluent application',
+      `app.setGlobalPrefix('api'); const other = app.useGlobalGuards(); other.enableVersioning({ type: VersioningType.URI, defaultVersion: '2' });`,
+    ],
+    [
+      'a locally shadowed exclusion enum',
+      `const RequestMethod = { GET: 1 as const }; app.setGlobalPrefix('api', { exclude: [{path: 'cats', method: RequestMethod.GET}] });`,
+    ],
+    ['a prefix with an interior double slash', `app.setGlobalPrefix('api//internal');`],
+  ])('keeps the controller-relative fallback for %s', (_label, body) => {
+    const main = application(
+      body,
+      `import { RequestMethod, VersioningType } from '@nestjs/common';`,
+    );
+    expect(served(cats(main))).toEqual(CATS_RELATIVE);
+  });
+
+  it('mounts a controller reached only through a local const array spread', () => {
+    const sources = cats(application(`app.setGlobalPrefix('api');`));
+    sources['app.module.ts'] = APP_MODULE.replace(
+      '@Module(',
+      'const controllers = [CatsController];\n@Module(',
+    ).replace('controllers: [CatsController]', 'controllers: [...controllers]');
+    expect(served(sources)).toEqual(CATS_UNDER_API);
+  });
+
+  it.each([
+    ['a local const array spread', 'const list = [CatsController];', '[...list]'],
+    ['a computed list', 'function controllers() { return [CatsController]; }', 'controllers()'],
+    [
+      'mutation through an escaped identifier',
+      String.raw`@Controller('first') class First {} const list = [First]; \u006cist.push(CatsController);`,
+      '[...list]',
+    ],
+    [
+      'an array populated before registration',
+      'const list = []; list.push(CatsController);',
+      '[...list]',
+    ],
+  ])('retains the relative mount of a second application using %s', (_label, setup, list) => {
+    const sources = cats(application(`app.setGlobalPrefix('api');`));
+    sources['plain.ts'] = `
+      import { Module, Controller } from '@nestjs/common';
+      import { NestFactory } from '@nestjs/core';
+      import { CatsController } from './cats.controller';
+      ${setup}
+      @Module({ controllers: ${list} }) class Plain {}
+      async function start() { const app = await NestFactory.create(Plain); await app.listen(0); }
+    `;
+    expect(served(sources)).toEqual([...CATS_RELATIVE, ...CATS_UNDER_API].sort());
+  });
+
+  it('retains the relative route of a second factory call with an unresolved root', () => {
+    const sources = cats(application(`app.setGlobalPrefix('api');`));
+    sources['plain.ts'] = `
+      import { NestFactory } from '@nestjs/core';
+      import { AppModule } from './app.module';
+      function root() { return AppModule; }
+      async function start() { const app = await NestFactory.create(root()); await app.listen(0); }
+    `;
+    expect(served(sources)).toEqual([...CATS_RELATIVE, ...CATS_UNDER_API].sort());
+  });
+
+  it('scans application references once for multiple bindings in one bootstrap', () => {
+    const count = 48;
+    const source = bootstrap(
+      Array.from(
+        { length: count },
+        (_, i) =>
+          `const app${i} = await NestFactory.create(AppModule); app${i}.setGlobalPrefix('api');`,
+      ).join('\n'),
+    );
+    const { tree, parsed } = parse('main.ts', source);
+    const bindings = createLexicalBindings(parsed, 0, tree.rootNode);
+    const proto: Parser.SyntaxNode = Object.getPrototypeOf(Object.getPrototypeOf(tree.rootNode));
+    const scans = vi.spyOn(proto, 'descendantsOfType');
+    try {
+      const facts = extractNestInheritanceFacts(tree, 'main.ts', parsed.parsedImports, 0, bindings);
+      expect(facts?.applications?.filter((app) => app.globalPrefix?.prefix === 'api')).toHaveLength(
+        count,
+      );
+      const referenceScans = scans.mock.calls.filter(
+        ([types]) => Array.isArray(types) && types.includes('shorthand_property_identifier'),
+      );
+      expect(referenceScans.length).toBeLessThanOrEqual(1);
+    } finally {
+      scans.mockRestore();
+    }
+  });
+});

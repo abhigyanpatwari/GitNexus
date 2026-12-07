@@ -26,6 +26,7 @@ export function buildFetchWrapperIndex(
 ): {
   isWrapperCall(call: Pick<FetchWrapperCall, 'filePath' | 'functionName' | 'target'>): boolean;
   urlsForCall(call: FetchWrapperCall): string[];
+  methodForCall(call: FetchWrapperCall): string | undefined;
 } {
   const configured = new Set(configuredNames);
   const seen = new Set<string>();
@@ -254,6 +255,17 @@ export function buildFetchWrapperIndex(
   };
   return {
     isWrapperCall,
+    methodForCall: (call) => {
+      if (call.target.kind !== 'binding' && call.target.kind !== 'resolved-import')
+        return undefined;
+      const index = targetDefinition(call.filePath, call.functionName, call.target);
+      if (index == null) return undefined;
+      const flows = defs[identityRoot(index)].urlArguments;
+      const method = flows?.[0]?.httpMethod;
+      return method && flows?.every((flow) => flow.fetch && flow.httpMethod === method)
+        ? method
+        : undefined;
+    },
     urlsForCall: (call) => {
       if (!isWrapperCall(call)) return [];
       const index = targetDefinition(call.filePath, call.functionName, call.target);

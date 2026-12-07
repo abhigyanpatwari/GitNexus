@@ -25,6 +25,7 @@
  */
 
 import type Parser from 'tree-sitter';
+import { canonicalTypeScriptName } from './identifiers.js';
 import { plainString, propertyName } from '../../route-extractors/data-route-table.js';
 import {
   LEXICAL_FUNCTION_TYPES,
@@ -124,23 +125,68 @@ function listedElement(
   return registersPaths ? MODULE_PATHS : undefined;
 }
 
-/**
- * The classes one array of `@Module()` names, and whether it registers module
- * paths. An element that is not a plain class name is skipped: it hides the
- * classes it stands for, and the routes of a controller no list reaches stay
- * where they are.
- */
+/** Local array literals whose binding is private and used only to spread its elements. */
+const spreadArrays = new WeakMap<Parser.Tree, Map<string, Node>>();
+function privateArrays(root: Node): Map<string, Node> {
+  const arrays = new Map<string, Node>();
+  const declarations = new Set<number>();
+  for (const declarator of root.descendantsOfType('variable_declarator')) {
+    const statement = declarator.parent;
+    if (statement?.parent?.id !== root.id || statement.firstChild?.text !== 'const') continue;
+    const name = declarator.childForFieldName('name');
+    const array = declarator.childForFieldName('value');
+    if (name?.type !== 'identifier' || array?.type !== 'array') continue;
+    arrays.set(canonicalTypeScriptName(name.text), array);
+    declarations.add(name.id);
+  }
+  for (const ref of root.descendantsOfType(['identifier', 'shorthand_property_identifier'])) {
+    const name = canonicalTypeScriptName(ref.text);
+    if (!arrays.has(name) || declarations.has(ref.id)) continue;
+    if (ref.parent?.type !== 'spread_element' || ref.parent.parent?.type !== 'array')
+      arrays.delete(name);
+  }
+  return arrays;
+}
+
+function spreadArray(element: Node): Node | undefined {
+  const value = element.firstNamedChild;
+  if (value?.type === 'array') return value;
+  if (value?.type !== 'identifier') return undefined;
+  const tree = value.tree;
+  let arrays = spreadArrays.get(tree);
+  if (!arrays) {
+    arrays = privateArrays(tree.rootNode);
+    spreadArrays.set(tree, arrays);
+  }
+  const array = arrays.get(canonicalTypeScriptName(value.text));
+  return array && array.endIndex < value.startIndex ? array : undefined;
+}
+
+/** Read known entries even when another entry conceals additional controllers or modules. */
 function listedClasses(list: Node | undefined, scope: NestFileScope) {
   const refs: NestBaseRef[] = [];
   let routed = false;
-  if (list?.type !== 'array') return { refs, routed };
-  for (const element of parts(list)) {
+  let incomplete = list !== undefined && list.type !== 'array';
+  const record = (element: Node) => {
     const listed = listedElement(element, scope);
     if (listed === MODULE_PATHS) routed = true;
-    const ref = listed && listed !== MODULE_PATHS ? scope.classRef(listed.text) : undefined;
-    if (ref) refs.push(ref);
+    else {
+      const ref = listed && scope.classRef(listed.text);
+      if (ref) refs.push(ref);
+      else incomplete = true;
+    }
+  };
+  if (list?.type === 'array') {
+    for (const element of parts(list)) {
+      if (element.type !== 'spread_element') record(element);
+      else {
+        const array = spreadArray(element);
+        if (array) parts(array).forEach(record);
+        else incomplete = true;
+      }
+    }
   }
-  return { refs, routed };
+  return { refs, routed, incomplete };
 }
 
 /**
@@ -159,11 +205,13 @@ export function nestModuleFacts(
     const args = call.childForFieldName('arguments');
     const metadata = args && parts(args)[0];
     const values = metadata && literalObject(metadata);
-    if (!values) return undefined;
+    if (!values) return { controllers: [], imports: [], incomplete: true };
     const imports = listedClasses(values.get('imports'), scope);
+    const controllers = listedClasses(values.get('controllers'), scope);
     return {
-      controllers: listedClasses(values.get('controllers'), scope).refs,
+      controllers: controllers.refs,
       imports: imports.refs,
+      ...(controllers.incomplete || imports.incomplete ? { incomplete: true as const } : {}),
       ...(imports.routed ? { routed: true as const } : {}),
     };
   }
@@ -171,17 +219,27 @@ export function nestModuleFacts(
 }
 
 /** `RequestMethod.GET` → `GET`; `RequestMethod.ALL` → every method. */
-function requestMethod(node: Node, scope: NestFileScope): { method?: string } | undefined {
+function requestMethod(
+  node: Node,
+  scope: NestFileScope,
+  atModule: (node: Node) => boolean,
+): { method?: string } | undefined {
   if (node.type !== 'member_expression') return undefined;
-  if (!isExport(scope, node.childForFieldName('object'), NEST_COMMON, 'RequestMethod'))
+  const receiver = node.childForFieldName('object');
+  if (!receiver || !atModule(receiver) || !isExport(scope, receiver, NEST_COMMON, 'RequestMethod'))
     return undefined;
   const member = node.childForFieldName('property');
   if (member?.type !== 'property_identifier') return undefined;
-  return member.text === 'ALL' ? {} : { method: member.text };
+  const method = canonicalTypeScriptName(member.text);
+  return method === 'ALL' ? {} : { method };
 }
 
 /** One element of `exclude`: a path, or `{ path, method }`. */
-function exclusion(node: Node, scope: NestFileScope): NestPrefixExclusion | undefined {
+function exclusion(
+  node: Node,
+  scope: NestFileScope,
+  atModule: (node: Node) => boolean,
+): NestPrefixExclusion | undefined {
   const path = plainString(node);
   if (path !== null) return { path };
   const entry = literalObject(node);
@@ -190,16 +248,21 @@ function exclusion(node: Node, scope: NestFileScope): NestPrefixExclusion | unde
   const entryPath = entry.get('path');
   const entryMethod = entry.get('method');
   const literal = entryPath && plainString(entryPath);
-  const method = entryMethod && requestMethod(entryMethod, scope);
+  const method = entryMethod && requestMethod(entryMethod, scope, atModule);
   return literal == null || !method ? undefined : { path: literal, ...method };
 }
 
 /** The arguments of one `setGlobalPrefix()` call, when every part of them is a literal. */
-function literalPrefix(call: Node, scope: NestFileScope): NestGlobalPrefix | undefined {
+function literalPrefix(
+  call: Node,
+  scope: NestFileScope,
+  atModule: (node: Node) => boolean,
+): NestGlobalPrefix | undefined {
   const args = call.childForFieldName('arguments');
   const [first, second] = args ? parts(args) : [];
   const prefix = first && plainString(first);
-  if (prefix == null) return undefined;
+  // The graph's route identity collapses repeated slashes. Nest preserves interior ones.
+  if (prefix == null || prefix.includes('//')) return undefined;
   if (second === undefined) return { prefix, exclude: [] };
   const options = literalObject(second);
   if (!options || [...options.keys()].some((key) => key !== 'exclude')) return undefined;
@@ -208,7 +271,7 @@ function literalPrefix(call: Node, scope: NestFileScope): NestGlobalPrefix | und
   if (list.type !== 'array') return undefined;
   const exclude: NestPrefixExclusion[] = [];
   for (const element of parts(list)) {
-    const entry = exclusion(element, scope);
+    const entry = exclusion(element, scope, atModule);
     if (!entry) return undefined;
     exclude.push(entry);
   }
@@ -231,6 +294,9 @@ function calleeRoot(callee: Node | null): Node | undefined {
 
 /** What the uses of one application binding add up to. */
 interface ApplicationUse {
+  readonly name: Node;
+  readonly declarator: Node;
+  readonly functionId: number;
   /** `setGlobalPrefix()` calls made on the binding itself. */
   readonly prefixCalls: Node[];
   /** Specifiers of the imported callees the binding was passed to. */
@@ -248,16 +314,61 @@ function calleeOf(call: Node | null): Node | null {
   return null;
 }
 
-/** A member read off the binding, `app.x`, called or not. */
+/** These application configuration methods return the same application instance. */
+const FLUENT = new Set([
+  'use',
+  'enableCsrfProtection',
+  'useSecurityHeaders',
+  'enableVersioning',
+  'setGlobalPrefix',
+  'useWebSocketAdapter',
+  'useGlobalFilters',
+  'useGlobalPipes',
+  'useGlobalInterceptors',
+  'useGlobalGuards',
+]);
+
+function configurationUse(
+  member: string,
+  call: Node | undefined,
+  direct: boolean,
+  use: ApplicationUse,
+) {
+  if (member === 'init' || member === 'listen') {
+    // A nested function can be invoked before the prefix regardless of source order.
+    if (!call || !use.prefixCalls.length || visibilityRoot(call).id !== use.functionId)
+      use.opaque = true;
+  } else if (PREFIX_AFFECTING.has(member)) {
+    if (member === 'setGlobalPrefix' && direct && call) use.prefixCalls.push(call);
+    else use.opaque = true;
+  }
+}
+
+/** A direct member or a call chain rooted in the application binding. */
 function recordMember(access: Node, use: ApplicationUse): void {
-  const member = access.childForFieldName('property')?.text ?? '';
-  if (!PREFIX_AFFECTING.has(member)) return;
-  const call = access.parent;
-  const called =
-    call?.type === 'call_expression' && call.childForFieldName('function')?.id === access.id;
-  if (called && member === 'setGlobalPrefix') use.prefixCalls.push(call);
-  // `enableVersioning()`, or either method taken without being called here.
-  else use.opaque = true;
+  let current = access;
+  for (;;) {
+    const member = canonicalTypeScriptName(current.childForFieldName('property')?.text ?? '');
+    const parent = current.parent;
+    const call =
+      parent?.type === 'call_expression' && calleeOf(parent)?.id === current.id
+        ? parent
+        : undefined;
+    configurationUse(member, call, current.id === access.id, use);
+    if (!call || use.opaque) return;
+    const result = unwrapped(call);
+    const next = result.parent;
+    if (next?.type === 'member_expression' && next.childForFieldName('object')?.id === result.id) {
+      current = next;
+      continue;
+    }
+    if (
+      next?.type === 'subscript_expression' ||
+      (FLUENT.has(member) && next?.type !== 'expression_statement')
+    )
+      use.opaque = true;
+    return;
+  }
 }
 
 /** The binding passed as an argument: to an imported callee, or to code of this file. */
@@ -300,44 +411,60 @@ function visibilityRoot(node: Node): Node {
   return node.tree.rootNode;
 }
 
-/**
- * The prefix one application binding ends up with, when its uses prove one.
- * `declarator` is the `variable_declarator` the `await NestFactory.create()`
- * initializes.
- */
+/** The single direct, unconditional prefix statement on the freshly created application. */
 function boundPrefix(
-  declarator: Node,
+  use: ApplicationUse,
+  scope: NestFileScope,
+  atModule: (identifier: Node) => boolean,
+): Pick<NestApplicationFacts, 'globalPrefix' | 'handedTo'> {
+  if (use.opaque || use.prefixCalls.length !== 1) return {};
+  const [call] = use.prefixCalls;
+  const statement = call.parent;
+  if (
+    statement?.type !== 'expression_statement' ||
+    statement.parent?.id !== use.declarator.parent?.parent?.id ||
+    statement.startIndex < use.declarator.endIndex
+  )
+    return {};
+  const globalPrefix = literalPrefix(call, scope, atModule);
+  if (!globalPrefix) return {};
+  return { globalPrefix, ...(use.handedTo.size ? { handedTo: [...use.handedTo] } : {}) };
+}
+
+/** Gather all application uses in source order. Each identifier is visited once per file. */
+function collectUses(
+  root: Node,
+  uses: Map<string, ApplicationUse>,
   scope: NestFileScope,
   bindings: LexicalBindings,
   atModule: (identifier: Node) => boolean,
-): Pick<NestApplicationFacts, 'globalPrefix' | 'handedTo'> {
-  const name = declarator.childForFieldName('name');
-  const declaration = declarator.parent;
-  const block = declaration?.parent;
-  if (name?.type !== 'identifier' || !declaration || !block) return {};
-  const binding = bindings.bindingId(name);
-  if (binding === undefined || bindings.ambiguous(binding)) return {};
-
-  const use: ApplicationUse = { prefixCalls: [], handedTo: new Set(), opaque: false };
-  const references = visibilityRoot(declarator).descendantsOfType([
+): void {
+  if (!uses.size) return;
+  const names = new Set([...uses.values()].map((use) => use.name.text));
+  const lastExit = new Map<number, number>();
+  for (const reference of root.descendantsOfType([
     'identifier',
     'shorthand_property_identifier',
-  ]);
-  for (const reference of references) {
-    if (reference.text !== name.text || reference.id === name.id) continue;
-    if (bindings.bindingId(reference, name.text, true) !== binding) continue;
+    'return_statement',
+    'throw_statement',
+    'break_statement',
+    'continue_statement',
+  ])) {
+    if (reference.type.endsWith('_statement')) {
+      lastExit.set(visibilityRoot(reference).id, reference.startIndex);
+      continue;
+    }
+    const name = canonicalTypeScriptName(reference.text);
+    if (!names.has(name)) continue;
+    const binding = bindings.bindingId(reference, name);
+    const use = binding === undefined ? undefined : uses.get(binding);
+    if (!use || use.opaque || reference.id === use.name.id) continue;
+    if (!use.prefixCalls.length && (lastExit.get(use.functionId) ?? -1) > use.declarator.endIndex) {
+      use.opaque = true;
+      continue;
+    }
     recordUse(reference, use, scope, atModule);
-    if (use.opaque || use.prefixCalls.length > 1) return {};
   }
-  const [call] = use.prefixCalls;
-  if (call === undefined) return {};
-  // One statement of the declaring block: it runs once, unconditionally. A use
-  // above the declaration is not a reference to the binding, so it is below.
-  const statement = call.parent;
-  if (statement?.type !== 'expression_statement' || statement.parent?.id !== block.id) return {};
-  const globalPrefix = literalPrefix(call, scope);
-  if (!globalPrefix) return {};
-  return { globalPrefix, ...(use.handedTo.size ? { handedTo: [...use.handedTo] } : {}) };
 }
 
 /**
@@ -361,6 +488,37 @@ function initialized(awaited: Node | undefined): Node | undefined {
   return declarator?.type === 'variable_declarator' ? declarator : undefined;
 }
 
+function trackApplication(
+  declarator: Node | undefined,
+  bindings: LexicalBindings,
+  uses: Map<string, ApplicationUse>,
+): ApplicationUse | undefined {
+  const name = declarator?.childForFieldName('name');
+  if (
+    !declarator ||
+    name?.type !== 'identifier' ||
+    name.text !== canonicalTypeScriptName(name.text)
+  )
+    return undefined;
+  const binding = bindings.bindingId(name);
+  if (binding === undefined || bindings.ambiguous(binding)) return undefined;
+  const existing = uses.get(binding);
+  if (existing) {
+    existing.opaque = true;
+    return undefined;
+  }
+  const use: ApplicationUse = {
+    name,
+    declarator,
+    functionId: visibilityRoot(name).id,
+    prefixCalls: [],
+    handedTo: new Set(),
+    opaque: false,
+  };
+  uses.set(binding, use);
+  return use;
+}
+
 /**
  * The `NestFactory.create(RootModule)` calls of a file. `createMicroservice()`
  * and `createApplicationContext()` build no HTTP application and are not read.
@@ -372,7 +530,8 @@ export function extractNestApplications(
 ): NestApplicationFacts[] {
   const atModule = (identifier: Node) =>
     bindings.ownership(identifier, identifier.text, true)?.scope?.kind === 'Module';
-  const out: NestApplicationFacts[] = [];
+  const applications: { root?: NestBaseRef; use?: ApplicationUse }[] = [];
+  const uses = new Map<string, ApplicationUse>();
   for (const call of root.descendantsOfType('call_expression')) {
     const { callee, awaited } = awaitedCall(call);
     if (callee?.type !== 'member_expression') continue;
@@ -382,14 +541,18 @@ export function extractNestApplications(
       continue;
     const args = call.childForFieldName('arguments');
     const rootModule = args ? parts(args)[0] : undefined;
-    if (rootModule?.type !== 'identifier' || !atModule(rootModule)) continue;
-    const ref = scope.classRef(rootModule.text);
-    if (!ref) continue;
-    const declarator = initialized(awaited);
-    out.push({
+    const ref =
+      rootModule?.type === 'identifier' && atModule(rootModule)
+        ? scope.classRef(rootModule.text)
+        : undefined;
+    applications.push({
       root: ref,
-      ...(declarator ? boundPrefix(declarator, scope, bindings, atModule) : {}),
+      use: ref ? trackApplication(initialized(awaited), bindings, uses) : undefined,
     });
   }
-  return out;
+  collectUses(root, uses, scope, bindings, atModule);
+  return applications.map(({ root: ref, use }) => ({
+    ...(ref ? { root: ref } : {}),
+    ...(use ? boundPrefix(use, scope, atModule) : {}),
+  }));
 }

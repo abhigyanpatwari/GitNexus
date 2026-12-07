@@ -57,7 +57,11 @@ import type {
   FetchWrapperFacts,
   FetchWrapperReexport,
 } from './route-extractors/fetch-wrapper.js';
-import type { ExtractedDecoratorRoute, ExtractedToolDef } from './workers/parse-worker.js';
+import type {
+  ExtractedDecoratorRoute,
+  ExtractedToolDef,
+  FetchMountEvidence,
+} from './workers/parse-worker.js';
 import type { ElementAccessRoute } from './scope-resolution/contract/scope-resolver.js';
 import type { SemanticModel } from './model/semantic-model.js';
 
@@ -794,6 +798,14 @@ interface LanguageProviderConfig {
     },
   ) => ((route: ExtractedDecoratorRoute) => readonly ExtractedDecoratorRoute[]) | undefined;
 
+  /** Request-site evidence for matching routes relocated by a provider. */
+  readonly fetchMountEvidence?: (
+    tree: Parser.Tree,
+    parsed: ParsedFile,
+    lineOffset: number,
+    call: Parser.SyntaxNode,
+    argument: Parser.SyntaxNode,
+  ) => FetchMountEvidence;
   /** URL-bearing call candidates from the existing AST, before wrapper names
    * are known across files. Routes selects known wrappers after parsing. */
   readonly extractFetchWrapperCalls?: (

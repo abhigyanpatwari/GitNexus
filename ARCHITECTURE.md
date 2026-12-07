@@ -221,17 +221,17 @@ both receivers are proven Express instances, mounting a router joins the literal
 prefix to its registered paths before handler selection. Nested and repeated
 mounts, literal path arrays, and middleware arrays share this composition.
 
-A NestJS `app.setGlobalPrefix()` joins its literal prefix to the routes of the
-controllers the application's root module reaches through `@Module()` lists,
-except the routes a literal `exclude` entry names. The prefix is read in one
-shape only: a single call, written as a statement of the block that declares
-the binding `await NestFactory.create()` initializes. A prefix held in a
-constant, a call under a condition or in a helper the application is handed
-to, `enableVersioning()` and `RouterModule` paths leave every route of that
-application at its controller-relative URL, which is where all NestJS routes
-were before. A route the prefix moved still matches a consumer written against
-that URL, for a client that holds the prefix in its base URL, unless another
-route is served there.
+A NestJS `app.setGlobalPrefix()` joins its literal prefix to the controllers
+reachable from the application's root `@Module()`. A direct prefix statement
+must follow the application binding and precede any startup or alternate exit.
+Method exclusions use the lexically bound `RequestMethod` import. URI versioning,
+`RouterModule` paths and prefixes with repeated slashes retain the controller-relative
+URL. A private array literal used only in spreads can enumerate module members.
+If another application's membership is incomplete, a known mounted controller
+also keeps its relative URL. A request template with an omitted leading base can
+match a mounted route through its original path. A literal base supplies its
+actual path. Newly mounted consumer edges require a matching HTTP method from
+the request or its bound wrapper. Ordinary routes match requests by URL.
 
 Express receiver facts reuse the existing AST and `ParsedFile` lexical identities.
 They follow explicit ESM/CommonJS imports and exports through the configured

@@ -96,6 +96,33 @@ const SOURCES: Record<string, string> = {
   'web/src/legacy.ts': consumer('listLegacyCats', '`${API_URL}/legacy/cats`'),
 };
 
+const collisionController = (name: string, route: string, label: string) => `
+import { Controller, Get, Post } from '@nestjs/common';
+@Controller('${route}')
+export class ${name} {
+  @Get()
+  list() { return '${label}-get'; }
+  @Post()
+  create() { return '${label}-post'; }
+}`;
+
+const COLLIDING_APPS: Record<string, string> = {
+  'mounted.controller.ts': collisionController('Mounted', 'cats', 'mounted'),
+  'ordinary.controller.ts': collisionController('Ordinary', 'api/cats', 'ordinary'),
+  'apps.ts': `import { Module } from '@nestjs/common';
+import {NestFactory} from '@nestjs/core';
+import {Mounted} from './mounted.controller';
+import {Ordinary} from './ordinary.controller';
+@Module({controllers:[Mounted]}) class MountedRoot {}
+@Module({controllers:[Ordinary]}) class OrdinaryRoot {}
+export async function first(observe:(server:any)=>Promise<void>){const app=await NestFactory.create(MountedRoot,{logger:false});app.setGlobalPrefix('api');await app.listen(0,'127.0.0.1');try{await observe(app.getHttpServer());}finally{await app.close();}}
+export async function second(observe:(server:any)=>Promise<void>){const app=await NestFactory.create(OrdinaryRoot,{logger:false});await app.listen(0,'127.0.0.1');try{await observe(app.getHttpServer());}finally{await app.close();}}`,
+  'client.ts': "export function request(options:RequestInit){return fetch('/api/cats',options);}",
+  'alias.ts':
+    'export function request(base:string,options:RequestInit){return fetch(`${base}/cats`,options);}',
+  'alias-get.ts': 'export function request(base:string){return fetch(`${base}/cats`);}',
+};
+
 describe('NestJS global prefix in the graph', () => {
   let repo: string;
   let result: PipelineResult;
@@ -107,6 +134,42 @@ describe('NestJS global prefix in the graph', () => {
       await fs.mkdir(path.dirname(path.join(repo, file)), { recursive: true });
       await fs.writeFile(path.join(repo, file), source);
     }
+    await fs.writeFile(
+      path.join(repo, 'web/src/unmounted-literal.ts'),
+      consumer('literal', `'/cats'`),
+    );
+    await fs.writeFile(
+      path.join(repo, 'web/src/quoted-base.ts'),
+      consumer('quoted', "'${API_URL}/cats'"),
+    );
+    await fs.writeFile(path.join(repo, 'web/src/empty-base.ts'), consumer('empty', "`${''}/cats`"));
+    await fs.writeFile(
+      path.join(repo, 'web/src/base-wrapper.ts'),
+      `
+      function send(path: string) { return fetch(path); }
+      export function listCats(base: string) { return send(\`\${base}/cats\`); }
+    `,
+    );
+    await fs.writeFile(
+      path.join(repo, 'web/src/post-cats.ts'),
+      `export function create() { return fetch('/api/cats', { method: 'POST' }); }`,
+    );
+    await fs.writeFile(
+      path.join(repo, 'web/src/constant-empty.ts'),
+      "export function missing() { const base = ''; return fetch(`${base}/cats`); }",
+    );
+    await fs.writeFile(
+      path.join(repo, 'web/src/constant-api.ts'),
+      "export function list() { const base = '/api'; return fetch(`${base}/cats`); }",
+    );
+    await fs.writeFile(
+      path.join(repo, 'web/src/opaque-method.ts'),
+      "export function send(options: RequestInit) { return fetch('/api/cats', options); }",
+    );
+    await fs.writeFile(
+      path.join(repo, 'web/src/foreign-base.ts'),
+      "export function list() { const base = 'https://other.invalid/api'; return fetch(`${base}/cats`); }",
+    );
     result = await runPipelineFromRepo(repo, () => {}, {});
     result.graph.forEachRelationship((rel) => void relationships.push(rel));
   }, 120_000);
@@ -148,9 +211,27 @@ describe('NestJS global prefix in the graph', () => {
   });
 
   it('links a consumer that spells the served URL and one that holds the prefix in its base', () => {
-    for (const identity of ['GET /api/cats', 'POST /api/cats']) {
-      expect(sourcesOf('FETCHES', identity)).toEqual(['base-url.ts', 'full-path.ts']);
-    }
+    expect(sourcesOf('FETCHES', 'GET /api/cats')).toEqual([
+      'base-url.ts',
+      'base-wrapper.ts',
+      'constant-api.ts',
+      'full-path.ts',
+    ]);
+    expect(sourcesOf('FETCHES', 'POST /api/cats')).toEqual(['post-cats.ts']);
+  });
+
+  it('leaves a literal request to the unmounted URL unmatched', () => {
+    const fetched = relationships.filter(
+      (edge) =>
+        edge.type === 'FETCHES' &&
+        [
+          'File:web/src/unmounted-literal.ts',
+          'File:web/src/quoted-base.ts',
+          'File:web/src/empty-base.ts',
+          'File:web/src/constant-empty.ts',
+        ].includes(edge.sourceId),
+    );
+    expect(fetched).toEqual([]);
   });
 
   it('links the consumers of the routes it left in place as before', () => {
@@ -209,3 +290,38 @@ export class PlainCatsController {
     expect(consumersOf('GET /api/cats')).toEqual(['full-path.ts']);
   });
 });
+
+it('keeps ordinary and mounted owners that serve one method/path on different applications', async () => {
+  const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-nest-shared-route-'));
+  try {
+    await Promise.all(
+      Object.entries(COLLIDING_APPS).map(([name, text]) =>
+        fs.writeFile(path.join(repo, name), text),
+      ),
+    );
+    const { graph } = await runPipelineFromRepo(repo, () => {}, {});
+    const owners = (kind: string, verb: string) => {
+      const out: string[] = [];
+      graph.forEachRelationship((edge) => {
+        if (edge.type === kind && edge.targetId === `Route:${verb} /api/cats`)
+          out.push(edge.sourceId);
+      });
+      return out.sort();
+    };
+    for (const [verb, handler] of [
+      ['GET', 'list'],
+      ['POST', 'create'],
+    ]) {
+      expect(owners('HANDLES_ROUTE', verb)).toEqual([
+        'File:mounted.controller.ts',
+        'File:ordinary.controller.ts',
+        `Method:mounted.controller.ts:Mounted.${handler}#0`,
+        `Method:ordinary.controller.ts:Ordinary.${handler}#0`,
+      ]);
+    }
+    expect(owners('FETCHES', 'GET')).toEqual(['File:alias-get.ts', 'File:client.ts']);
+    expect(owners('FETCHES', 'POST')).toEqual(['File:client.ts']);
+  } finally {
+    await fs.rm(repo, { recursive: true, force: true });
+  }
+}, 120_000);

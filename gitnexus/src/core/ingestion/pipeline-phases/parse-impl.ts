@@ -52,6 +52,7 @@ import {
   resolveRouteHandlerSymbols,
   buildExportedTypeMapFromGraph,
   type ExportedTypeMap,
+  type MountedRouteCollision,
 } from '../call-processor.js';
 import { createSemanticModel, type MutableSemanticModel } from '../model/index.js';
 import {
@@ -462,6 +463,7 @@ export async function runChunkedParseAndResolve(
   allExtractedRoutes: ExtractedRoute[];
   allDecoratorRoutes: ExtractedDecoratorRoute[];
   selectedRoutes: ReadonlySet<ExtractedRoute | ExtractedDecoratorRoute>;
+  mountedRouteCollisions: ReadonlyMap<string, MountedRouteCollision>;
   allToolDefs: ExtractedToolDef[];
   allORMQueries: ExtractedORMQuery[];
   bindingAccumulator: BindingAccumulator;
@@ -1992,6 +1994,7 @@ export async function runChunkedParseAndResolve(
     };
   });
   const selectedRoutes = new Set<ExtractedRoute | ExtractedDecoratorRoute>();
+  const mountedRouteCollisions = new Map<string, MountedRouteCollision>();
   const routeHandlerSymbols = resolveRouteHandlerSymbols(
     model,
     allExtractedRoutes,
@@ -2015,6 +2018,7 @@ export async function runChunkedParseAndResolve(
       },
     },
     selectedRoutes,
+    mountedRouteCollisions,
   );
   return {
     exportedTypeMap,
@@ -2024,6 +2028,7 @@ export async function runChunkedParseAndResolve(
     allExtractedRoutes,
     allDecoratorRoutes,
     selectedRoutes,
+    mountedRouteCollisions,
     allToolDefs,
     allORMQueries,
     bindingAccumulator,

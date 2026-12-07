@@ -1,7 +1,7 @@
 /** Binding-aware HTTP evidence collected from the provider's existing AST. */
 import type Parser from 'tree-sitter';
 import type { ParsedFile } from 'gitnexus-shared';
-import type { ExtractedFetchCall } from '../workers/parse-worker.js';
+import type { ExtractedFetchCall, FetchMountEvidence } from '../workers/parse-worker.js';
 import { stripLeadingTemplatePrefix } from './route-path.js';
 import {
   readFetchUrlExpression,
@@ -69,6 +69,7 @@ export interface FetchWrapperReexport {
 }
 export interface FetchWrapperContext {
   bindings: LexicalBindings;
+  requestEvidence(call: Node, argument: Node): FetchMountEvidence;
   facts(definition: Node, nameNode?: Node): FetchWrapperFacts | undefined;
   calls(): FetchWrapperCall[];
   reexports(): FetchWrapperReexport[];
@@ -177,6 +178,10 @@ export function createFetchWrapperContext(
   tree: Parser.Tree,
   parsedFile: ParsedFile,
   lineOffset = 0,
+  syntax?: {
+    base(template: Node, valueOf: (identifier: Node) => Node | undefined): FetchMountEvidence;
+    method(call: Node): string | undefined;
+  },
 ): FetchWrapperContext {
   const bindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode);
   const filePath = parsedFile.filePath;
@@ -666,6 +671,7 @@ export function createFetchWrapperContext(
   const contains = (outer: Node, inner: Node) =>
     outer.startIndex <= inner.startIndex && inner.endIndex <= outer.endIndex;
   interface CallEvidence {
+    call: Node;
     region: Region;
     argument?: Node;
     callee: Node | null;
@@ -683,7 +689,7 @@ export function createFetchWrapperContext(
       const alias = callee?.type === 'identifier' ? stableBinding(callee) : undefined;
       const seed = platformFetch(callee) || !!(alias && aliases.has(alias));
       if (seed) directSeeds.add(owner);
-      const evidence = { region: owner, argument, callee, name, seed };
+      const evidence = { region: owner, call, argument, callee, name, seed };
       for (const id of carried(argument)) {
         const bucket = parameterCalls.get(id);
         if (bucket) bucket.push(evidence);
@@ -838,6 +844,7 @@ export function createFetchWrapperContext(
     };
     const urlArguments: FetchUrlArgument[] = [];
     const recordUrl = (
+      call: Node,
       callee: Node | null,
       argumentNode: Node | null | undefined,
       fetch: boolean,
@@ -845,8 +852,15 @@ export function createFetchWrapperContext(
       const name = calleeName(callee);
       if (!name) return;
       const argument = readUrl(argumentNode);
-      if (argument !== undefined && dependsOnParameter(argument))
-        urlArguments.push({ callee: { callee: name, target: targetOf(callee) }, argument, fetch });
+      if (argument !== undefined && dependsOnParameter(argument)) {
+        const httpMethod = fetch ? syntax?.method(call) : undefined;
+        urlArguments.push({
+          callee: { callee: name, target: targetOf(callee) },
+          argument,
+          fetch,
+          ...(httpMethod ? { httpMethod } : {}),
+        });
+      }
     };
     for (const call of root.calls) {
       const callee = unwrap(call.childForFieldName('function'));
@@ -854,11 +868,11 @@ export function createFetchWrapperContext(
       if (!name) continue;
       const alias = callee?.type === 'identifier' ? stableBinding(callee) : undefined;
       const fetch = platformFetch(callee) || !!(alias && aliases.has(alias));
-      recordUrl(callee, firstNamed(call.childForFieldName('arguments')), fetch);
+      recordUrl(call, callee, firstNamed(call.childForFieldName('arguments')), fetch);
     }
     for (const call of url ? (parameterCalls.get(url) ?? []) : [])
       if (call.region !== root && reaches(call.region))
-        recordUrl(call.callee, call.argument, call.seed);
+        recordUrl(call.call, call.callee, call.argument, call.seed);
     const body = fn.childForFieldName('body');
     const explicitReturn = root.returns.length === 1 ? root.returns[0] : undefined;
     const returnNode =
@@ -894,8 +908,19 @@ export function createFetchWrapperContext(
     factsCache.set(key, result);
     return result;
   };
+  const literalInitializer = (identifier: Node) => {
+    const id = stableBinding(identifier);
+    return id && !invalid.has(id) ? bindingValues.get(id) : undefined;
+  };
+  const requestEvidence = (call: Node, argument: Node): FetchMountEvidence => {
+    if (!syntax) return {};
+    const callee = unwrap(call.childForFieldName('function'));
+    const httpMethod = platformFetch(callee) ? syntax.method(call) : undefined;
+    return { ...syntax.base(argument, literalInitializer), ...(httpMethod ? { httpMethod } : {}) };
+  };
   return {
     bindings,
+    requestEvidence,
     facts,
     reexports: () => {
       const result: FetchWrapperReexport[] = [];
@@ -945,6 +970,7 @@ export function createFetchWrapperContext(
           filePath,
           functionName,
           fetchURL,
+          ...requestEvidence(call, argument),
           lineNumber: call.startPosition.row + lineOffset + 1,
           target,
           callPosition: { row: call.startPosition.row, column: call.startPosition.column },

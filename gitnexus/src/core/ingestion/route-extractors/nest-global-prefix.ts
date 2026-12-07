@@ -51,7 +51,8 @@ export interface NestGlobalPrefix {
 
 /** One `NestFactory.create(RootModule)` call and what its file proves about the application. */
 export interface NestApplicationFacts {
-  readonly root: NestBaseRef;
+  /** Absent for a factory call whose root is dynamic or locally shadowed. */
+  readonly root?: NestBaseRef;
   /**
    * The prefix every route of the application is served under. Absent when the
    * file sets none, or sets one this module cannot vouch for; either way the
@@ -70,6 +71,8 @@ export interface NestApplicationFacts {
 export interface NestModuleFacts {
   readonly controllers: readonly NestBaseRef[];
   readonly imports: readonly NestBaseRef[];
+  /** Other controllers or modules may be present beyond the known entries. */
+  readonly incomplete?: true;
   /**
    * The module registers module paths (`RouterModule.register`). They sit
    * between the prefix and the controller path, and are not modelled yet, so
@@ -184,7 +187,7 @@ function applications(
   files: readonly NestFile[],
   resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[],
 ) {
-  const out: { filePath: string; root: NestBaseRef; mount: Mount }[] = [];
+  const out: { filePath: string; root?: NestBaseRef; mount: Mount }[] = [];
   for (const { filePath, facts } of files) {
     for (const application of facts.applications ?? []) {
       const escapes = application.handedTo?.some(
@@ -210,22 +213,51 @@ function reach(root: ResolvedNestClass, lookup: NestClassResolver) {
   const seen = new Set<NestClassFacts>([root.facts]);
   const pending = [root];
   let routed = false;
+  let incomplete = false;
+  const follow = (file: string, ref: NestBaseRef) => {
+    const resolved = lookup.follow(file, ref);
+    incomplete ||= resolved === undefined;
+    return resolved;
+  };
   for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
     const module = next.facts.module;
-    if (module === undefined) continue;
+    incomplete ||= module === undefined || module.incomplete === true;
+    if (!module) continue;
     routed ||= module.routed === true;
     for (const ref of module.controllers) {
-      const controller = lookup.follow(next.filePath, ref);
+      const controller = follow(next.filePath, ref);
       if (controller?.facts.controllerPrefix !== undefined) controllers.add(controller.facts);
     }
     for (const ref of module.imports) {
-      const imported = lookup.follow(next.filePath, ref);
-      if (imported === undefined || seen.has(imported.facts)) continue;
+      const imported = follow(next.filePath, ref);
+      if (!imported || seen.has(imported.facts)) continue;
       seen.add(imported.facts);
       pending.push(imported);
     }
   }
-  return { controllers, routed };
+  return { controllers, routed, incomplete };
+}
+
+/** An incomplete second root can also serve the controller at its original URL. */
+function retainPossibleMounts(
+  mounts: Map<NestClassFacts, Mount[]>,
+  reached: Iterable<ReturnType<typeof reach>>,
+  unknownRoot: boolean,
+): void {
+  // Count the partial roots that already prove each controller without a pairwise scan.
+  const known = new Map<NestClassFacts, number>();
+  let partialRoots = 0;
+  for (const root of reached) {
+    if (!root.incomplete) continue;
+    partialRoots++;
+    for (const controller of root.controllers)
+      known.set(controller, (known.get(controller) ?? 0) + 1);
+  }
+  if (unknownRoot || partialRoots) {
+    for (const [controller, served] of mounts) {
+      if (unknownRoot || (known.get(controller) ?? 0) < partialRoots) served.push(null);
+    }
+  }
 }
 
 /** The mounts of each controller, one per application that serves it. */
@@ -237,9 +269,13 @@ function mountsByController(
   const mounts = new Map<NestClassFacts, Mount[]>();
   // Applications of one repository often share a root module; walk it once.
   const reached = new Map<NestClassFacts, ReturnType<typeof reach>>();
+  let unknownRoot = false;
   for (const application of applications(files, resolveImportTargets)) {
-    const root = lookup.follow(application.filePath, application.root);
-    if (root === undefined) continue;
+    const root = application.root && lookup.follow(application.filePath, application.root);
+    if (!root) {
+      unknownRoot = true;
+      continue;
+    }
     let graph = reached.get(root.facts);
     if (!graph) {
       graph = reach(root, lookup);
@@ -252,6 +288,7 @@ function mountsByController(
       else mounts.set(controller, [mount]);
     }
   }
+  retainPossibleMounts(mounts, reached.values(), unknownRoot);
   return mounts;
 }
 

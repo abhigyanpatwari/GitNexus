@@ -135,6 +135,7 @@ import {
   extractNestRoutes,
   isNestDecoratorRoute,
 } from './typescript/nest.js';
+import { fetchMountBase, fetchRequestMethod } from './typescript/fetch-base.js';
 import { resolveNestGlobalPrefixes } from '../route-extractors/nest-global-prefix.js';
 import {
   NestClassLookup,
@@ -555,11 +556,21 @@ function httpContext(
 ): FetchWrapperContext {
   const cached = httpContexts.get(tree);
   if (cached?.parsedFile === parsedFile && cached.lineOffset === lineOffset) return cached.context;
-  const context = createFetchWrapperContext(tree, parsedFile, lineOffset);
+  const context = createFetchWrapperContext(tree, parsedFile, lineOffset, {
+    base: fetchMountBase,
+    method: fetchRequestMethod,
+  });
   httpContexts.set(tree, { parsedFile, lineOffset, context });
   return context;
 }
 const httpExtraction = {
+  fetchMountEvidence: (
+    tree: Parser.Tree,
+    parsed: ParsedFile,
+    lineOffset: number,
+    call: Parser.SyntaxNode,
+    argument: Parser.SyntaxNode,
+  ) => httpContext(tree, parsed, lineOffset).requestEvidence(call, argument),
   extractRouteFacts: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) => {
     const facts = extractFrameworkRouteFacts(
       tree,

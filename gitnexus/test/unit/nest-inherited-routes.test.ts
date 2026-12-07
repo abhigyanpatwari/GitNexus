@@ -12,14 +12,7 @@
  * does not parse — pin what the join does with input it cannot prove.
  */
 import { describe, expect, it, vi } from 'vitest';
-import Parser from 'tree-sitter';
-import TypeScript from 'tree-sitter-typescript';
-import JavaScript from 'tree-sitter-javascript';
-import {
-  javascriptProvider,
-  typescriptProvider,
-} from '../../src/core/ingestion/languages/typescript.js';
-import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
+import { parseNestFixture as parse, parseTypeScriptTree } from '../helpers/nest-fixture-parser.js';
 import * as tsImports from '../../src/core/ingestion/languages/typescript/import-decomposer.js';
 import {
   extractNestInheritanceFacts,
@@ -31,28 +24,9 @@ import { resolverFor } from '../helpers/relative-import-resolver.js';
 
 type Sources = Record<string, string>;
 
-const tsParser = new Parser();
-tsParser.setLanguage(TypeScript.typescript);
-const jsParser = new Parser();
-jsParser.setLanguage(JavaScript);
-
-function parse(filePath: string, source: string) {
-  const isJs = filePath.endsWith('.js');
-  const tree = (isJs ? jsParser : tsParser).parse(source);
-  const parsed = extractParsedFile(
-    isJs ? javascriptProvider : typescriptProvider,
-    source,
-    filePath,
-    undefined,
-    tree,
-  );
-  if (!parsed) throw new Error(`no parsed file for ${filePath}`);
-  return { tree, parsedImports: parsed.parsedImports };
-}
-
 function factsOf(filePath: string, source: string) {
-  const { tree, parsedImports } = parse(filePath, source);
-  return extractNestInheritanceFacts(tree, filePath, parsedImports);
+  const { tree, parsed } = parse(filePath, source);
+  return extractNestInheritanceFacts(tree, filePath, parsed.parsedImports);
 }
 
 function inherited(sources: Sources, resolveImportTargets = resolverFor(sources)) {
@@ -199,7 +173,7 @@ describe('NestJS routes inherited across files', () => {
     ['unrelated escapes and names', String.raw`function Get() { return /\d+/.test('42'); }`],
   ])('skips import decomposition for scoped packages with %s', (_, extraSource) => {
     const imports = Array.from({ length: 128 }, (_, i) => `import { Value${i} } from '@acme/ui';`);
-    const tree = tsParser.parse([...imports, extraSource].join('\n'));
+    const tree = parseTypeScriptTree([...imports, extraSource].join('\n'));
     const splits = vi.spyOn(tsImports, 'splitImportStatement');
     try {
       expect(extractNestRoutes(tree, 'ui.ts')).toEqual([]);
@@ -532,9 +506,9 @@ describe('NestJS routes inherited across files', () => {
       )
       .join('\n');
     const file = `bases.${extension}`;
-    const { tree, parsedImports } = parse(file, source);
+    const { tree, parsed } = parse(file, source);
     let reads = 0;
-    const imports = new Proxy(parsedImports, {
+    const imports = new Proxy(parsed.parsedImports, {
       get(target, key, receiver) {
         if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
         return Reflect.get(target, key, receiver);
@@ -1609,12 +1583,15 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
         "@Controller('x')",
         `${keyword} XController extends Base {}`,
       ].join('\n');
-      const { tree, parsedImports } = parse('x.ts', source);
+      const { tree, parsed } = parse('x.ts', source);
 
       const lineOf = (lineOffset?: number) =>
-        extractNestInheritanceFacts(tree, 'x.ts', parsedImports, lineOffset)?.controllers.map(
-          (controller) => controller.lineNumber,
-        );
+        extractNestInheritanceFacts(
+          tree,
+          'x.ts',
+          parsed.parsedImports,
+          lineOffset,
+        )?.controllers.map((controller) => controller.lineNumber);
 
       expect(lineOf()).toEqual([4]);
       // An embedded script block starts further down its file.
@@ -1631,12 +1608,15 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
         '  }',
         '}',
       ].join('\n');
-      const { tree, parsedImports } = parse('base.ts', source);
+      const { tree, parsed } = parse('base.ts', source);
 
       const rangesOf = (lineOffset?: number) =>
-        extractNestInheritanceFacts(tree, 'base.ts', parsedImports, lineOffset)?.classes.flatMap(
-          (cls) => cls.routes.map((route) => route.handlerRange),
-        );
+        extractNestInheritanceFacts(
+          tree,
+          'base.ts',
+          parsed.parsedImports,
+          lineOffset,
+        )?.classes.flatMap((cls) => cls.routes.map((route) => route.handlerRange));
 
       expect(rangesOf()).toEqual([{ startLine: 4, startCol: 2, endLine: 6, endCol: 3 }]);
       // Further down for an embedded script block; the columns do not move.

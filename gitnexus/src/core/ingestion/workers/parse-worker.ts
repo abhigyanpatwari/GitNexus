@@ -296,7 +296,14 @@ export interface ExtractedAssignment {
   line?: number;
 }
 
-export interface ExtractedFetchCall {
+export interface FetchMountEvidence {
+  hasOmittedBase?: true;
+  /** Concrete request path for a literal base, or null when it cannot identify a mounted path. */
+  mountedFetchURL?: string | null;
+  httpMethod?: string;
+}
+
+export interface ExtractedFetchCall extends FetchMountEvidence {
   filePath: string;
   fetchURL: string;
   lineNumber: number;
@@ -1894,6 +1901,14 @@ const processFileGroupFiles = (
         );
       httpFailed = true;
     };
+    const fetchMountEvidence = (call: SyntaxNode, argument?: SyntaxNode) => {
+      if (!parsedFile || !argument || httpFailed) return;
+      try {
+        return provider.fetchMountEvidence?.(tree, parsedFile, lineOffset, call, argument);
+      } catch (err) {
+        httpFailure(err);
+      }
+    };
 
     for (const match of matches) {
       const captureMap: Record<string, SyntaxNode> = {};
@@ -1999,9 +2014,11 @@ const processFileGroupFiles = (
         // variable, so the sink signal was absent from 94% of them and
         // sink-terminated flows could effectively never fire.
         const fetchEnclosingId = requestEnclosingId(captureMap['route.fetch']);
+        const fetchURL = urlNode?.text ?? '';
         result.fetchCalls.push({
           filePath: file.path,
-          fetchURL: urlNode ? urlNode.text : '',
+          fetchURL,
+          ...fetchMountEvidence(captureMap['route.fetch'], urlNode),
           lineNumber: captureMap['route.fetch'].startPosition.row + lineOffset,
           enclosingId: fetchEnclosingId,
         });
