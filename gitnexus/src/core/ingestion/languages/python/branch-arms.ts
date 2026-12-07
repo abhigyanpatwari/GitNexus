@@ -177,7 +177,6 @@ const STATEMENT_CONTAINERS = new Set([
   'with_statement',
   'try_statement',
   'except_clause',
-  'except_group_clause',
   'finally_clause',
   'match_statement',
   'case_clause',
@@ -392,8 +391,7 @@ function armBlock(arm: SyntaxNode): SyntaxNode | null {
       return arm.childForFieldName('consequence');
     case 'else_clause':
       return arm.childForFieldName('body');
-    case 'except_clause':
-    case 'except_group_clause': {
+    case 'except_clause': {
       const children = arm.namedChildren;
       for (let i = children.length - 1; i >= 0; i--)
         if (children[i]!.type === 'block') return children[i]!;
@@ -589,9 +587,7 @@ function branchArmsOf(node: SyntaxNode): Array<readonly [SyntaxNode, HeldArm]> {
     return branch(arms, node, last !== undefined && matchesAnything(last));
   }
   if (node.type === 'try_statement') {
-    const handlers = node.namedChildren.filter(
-      (clause) => clause.type === 'except_clause' || clause.type === 'except_group_clause',
-    );
+    const handlers = node.namedChildren.filter((clause) => clause.type === 'except_clause');
     const orElse = node.namedChildren.find((clause) => clause.type === 'else_clause');
     const final = node.namedChildren.find((clause) => clause.type === 'finally_clause');
     const body = node.childForFieldName('body');
@@ -638,7 +634,6 @@ const BREAK_CONTAINERS = new Set([
   'with_statement',
   'try_statement',
   'except_clause',
-  'except_group_clause',
   'finally_clause',
   'match_statement',
   'case_clause',
@@ -820,9 +815,7 @@ function exceptTargetHandler(identifier: SyntaxNode): SyntaxNode | undefined {
   const target = identifier.parent;
   const pattern = target?.type === 'as_pattern_target' ? target.parent : null;
   const handler = pattern?.type === 'as_pattern' ? pattern.parent : null;
-  return handler?.type === 'except_clause' || handler?.type === 'except_group_clause'
-    ? handler
-    : undefined;
+  return handler?.type === 'except_clause' ? handler : undefined;
 }
 
 /** Is `identifier` a name in an import statement? The import pass reads those. */
@@ -974,12 +967,9 @@ function insideFunction(node: SyntaxNode): boolean {
   return false;
 }
 
-/** `except* E:`; older grammars name the clause, newer ones keep the `*` token. */
+/** `except* E:` parses as an `except_clause` that keeps the `*` token. */
 function isExceptGroupHandler(clause: SyntaxNode): boolean {
-  return (
-    clause.type === 'except_group_clause' ||
-    (clause.type === 'except_clause' && clause.children.some((child) => child.type === '*'))
-  );
+  return clause.type === 'except_clause' && clause.children.some((child) => child.type === '*');
 }
 
 /** A `case` with no guard whose one pattern is `_` or a bare capture name. */

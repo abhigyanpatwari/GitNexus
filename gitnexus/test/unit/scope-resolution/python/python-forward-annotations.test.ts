@@ -130,6 +130,21 @@ describe('Python forward-annotation deferral', () => {
         'def outer(Config, c):\n    if c:\n        Config = Other\n        return Config\n    else:\n        def inner(x: "Config"): return x\n    return Config\n',
       expected: false,
     },
+    {
+      // #4483: the `break` hides the rebinding at the def until the loop ends,
+      // but a later iteration still runs it after the def.
+      label: "a quoted annotation after a parameter's rebinding that breaks, in a loop",
+      source:
+        'def outer(Config, xs):\n    for c in xs:\n        if c:\n            Config = Other\n            break\n        def inner(x: "Config"): return x\n    return inner\n',
+      expected: true,
+    },
+    {
+      label:
+        "a quoted annotation in a later arm than a parameter's rebinding that returns, in a loop",
+      source:
+        'def outer(Config, c):\n    while True:\n        if c:\n            Config = Other\n            return inner\n        else:\n            def inner(x: "Config"): return x\n',
+      expected: true,
+    },
   ])('$label: deferred=$expected', ({ source, expected }) => {
     expect(deferred(source, 'x')).toBe(expected);
   });

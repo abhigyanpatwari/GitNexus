@@ -761,8 +761,8 @@ function synthesizeKotlinLoopBindings(
 ): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   for (const fnNode of descendantsOfType(rootNode, 'function_declaration')) {
-    const localTypes = collectKotlinLocalTypeTexts(fnNode, returnTypes);
     for (const forNode of descendantsOfType(fnNode, 'for_statement')) {
+      const localTypes = collectKotlinLocalTypeTexts(fnNode, returnTypes, forNode);
       const variable = forNode.namedChildren.find((child) => child.type === 'variable_declaration');
       const name = variable?.namedChildren.find((child) => child.type === 'simple_identifier');
       if (variable === undefined || name === undefined) continue;
@@ -1029,8 +1029,8 @@ function synthesizeKotlinLambdaBindings(
   const classMembers = collectKotlinClassMembers(rootNode);
 
   for (const fnNode of descendantsOfType(rootNode, 'function_declaration')) {
-    const localTypes = collectKotlinLocalTypeTexts(fnNode, returnTypes);
     for (const lambdaNode of descendantsOfType(fnNode, 'lambda_literal')) {
+      const localTypes = collectKotlinLocalTypeTexts(fnNode, returnTypes, lambdaNode);
       const anchor = lambdaBodyAnchor(lambdaNode);
       if (anchor === null) continue;
 
@@ -1727,14 +1727,33 @@ function collectKotlinFunctionReturn(fnNode: SyntaxNode, target: Map<string, str
   if (mname !== undefined && rtype !== undefined) target.set(mname, rtype);
 }
 
+/**
+ * Whether the parameter or property `decl` is in scope at `at`: it ends
+ * before `at`, in a function or block that holds `at` (#4483).
+ */
+function kotlinDeclarationVisibleAt(decl: SyntaxNode, at: SyntaxNode): boolean {
+  if (decl.endIndex > at.startIndex) return false;
+  const holder = decl.type === 'parameter' ? decl.parent?.parent : decl.parent;
+  return (
+    holder !== null &&
+    holder !== undefined &&
+    holder.startIndex <= at.startIndex &&
+    at.endIndex <= holder.endIndex
+  );
+}
+
 function collectKotlinLocalTypeTexts(
   fnNode: SyntaxNode,
   returnTypes: ReadonlyMap<string, string>,
+  at?: SyntaxNode,
 ): Map<string, string> {
   const out = new Map<string, string>();
   // Preserve declaration order for local inference while skipping expression
   // nodes that cannot introduce either a parameter or a property binding.
+  // Given `at`, keep only the declarations in scope there, so a later or
+  // nested same-named local does not replace the one `at` reads.
   for (const node of fnNode.descendantsOfType(['parameter', 'property_declaration'])) {
+    if (at !== undefined && !kotlinDeclarationVisibleAt(node, at)) continue;
     if (node.type === 'parameter') {
       const name = descendantsOfType(node, 'simple_identifier')[0];
       const type = node.namedChildren.find((child) => isKotlinTypeNode(child));

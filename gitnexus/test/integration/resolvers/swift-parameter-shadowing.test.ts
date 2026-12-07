@@ -325,6 +325,8 @@ func tupleInBlock(_ l: Address, _ t: (Admin, User), _ flag: Bool) { if flag { le
 func tupleLoop(_ l: Address, _ ts: [(User, Int)]) { for (l, _) in ts { l.inside() }; l.after() }
 func forCaseOptional(_ l: Address, _ xs: [User?]) { for case let l? in xs { l.inside() }; l.after() }
 func dictLoop(_ u: Address, _ m: [String: User]) { for (k, u) in m { u.inside(); _ = k }; u.after() }
+func dictEntryLoop(_ u: Address, _ m: [String: User]) { for entry in m { let (_, u) = entry; u.inside(); entry.save() }; u.after() }
+func tupleEntryLoop(_ u: Address, _ ts: [(Int, User)]) { for entry in ts { let (_, u) = entry; u.inside() }; u.after() }
 func catchPayload(_ l: Address) {
   do { try work() } catch Wrap.user(let l) { l.inside() } catch {}
   l.after()
@@ -1029,6 +1031,17 @@ const ROWS: readonly Row[] = [
   {
     name: 'a key-value loop over a dictionary takes the value type for the loop only',
     caller: 'dictLoop',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    // A dictionary yields a (key, value) tuple, so `entry` destructures to the value type.
+    name: 'a plain loop variable over a dictionary holds its key-value tuple',
+    caller: 'dictEntryLoop',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'a plain loop variable over a tuple array holds the tuple',
+    caller: 'tupleEntryLoop',
     targets: ['Address.after', 'User.inside'],
   },
   {

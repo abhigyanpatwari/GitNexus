@@ -1662,7 +1662,8 @@ function loopAnnotation(forNode: SyntaxNode): SyntaxNode | undefined {
 /**
  * The written type a plain `for` loop variable holds: its annotation, else
  * what iterating its collection yields, when the collection is a name whose
- * written type is known where the loop reads it (`writtenTypeAt`).
+ * written type is known where the loop reads it (`writtenTypeAt`), a tuple
+ * included (`collectionElement`).
  */
 function loopVariableType(forNode: SyntaxNode): string | undefined {
   if (plainLoopVariable(forNode) === null) return undefined;
@@ -1670,7 +1671,8 @@ function loopVariableType(forNode: SyntaxNode): string | undefined {
   if (annotated !== undefined) return annotated.text;
   const collection = forNode.childForFieldName('collection');
   if (collection?.type !== 'simple_identifier') return undefined;
-  return iterationElement(writtenTypeAt(forNode, collection.text));
+  // A dictionary or tuple array yields a tuple (`[String: User]` → `(String, User)`).
+  return collectionElement(writtenTypeAt(forNode, collection.text));
 }
 
 /** Function-like nodes whose parameters a loop in their body can iterate. */

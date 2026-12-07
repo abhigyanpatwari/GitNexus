@@ -2096,9 +2096,10 @@ function phpTailEnds(node: SyntaxNode, memo: PhpBranchMemo): boolean {
     case 'colon_block':
     case 'case_statement':
     case 'default_statement': {
-      const value = node.childForFieldName('value');
+      let valueId: number | undefined;
+      if (node.type === 'case_statement') valueId = node.childForFieldName('value')?.id;
       const statements = node.namedChildren.filter(
-        (child) => child.type !== 'comment' && child.id !== value?.id,
+        (child) => child.type !== 'comment' && child.id !== valueId,
       );
       const last = statements[statements.length - 1];
       return last !== undefined && phpTailEnds(last, memo);

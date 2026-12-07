@@ -319,6 +319,20 @@ describe('Kotlin locals typed from the value they read (#4483)', () => {
   it('reads the outer parameter again after a nested function', () => {
     expect(localTypesOfX('fun f(x: A) { fun g(x: B) {}; val x = x }')).toEqual(['A']);
   });
+
+  it.each([
+    ['a loop variable', 'fun f(xs: List<A>) { for (x in xs) {}; if (c) { val xs: List<B> = l } }'],
+    [
+      'a loop variable before a same-scope shadow',
+      'fun f(xs: List<A>) { for (x in xs) {}; val xs: List<B> = l }',
+    ],
+    [
+      'a lambda parameter',
+      'fun f(xs: List<A>) { xs.forEach { x -> }; if (c) { val xs: List<B> = l } }',
+    ],
+  ])('types %s from the declaration in scope, not a later shadow', (_label, source) => {
+    expect(localTypesOfX(source)).toEqual(['A']);
+  });
 });
 
 describe('Kotlin nominal projections', () => {

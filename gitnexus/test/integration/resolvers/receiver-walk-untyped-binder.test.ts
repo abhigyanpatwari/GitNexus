@@ -18,8 +18,10 @@
  * The TypeScript and Python shapes are already correct on this tree (their
  * name claims stop the walk); they are pinned so the shared change cannot
  * regress them. Ruby now publishes parameter names (RUBY-03), so its block
- * parameter stops the walk too. PHP emits no lexical binder names: its pins
- * characterize today's edges, including known wrong ones, until it opts in.
+ * parameter stops the walk too. PHP publishes the outer variables a function
+ * or closure cannot see (no `global`/`use`), so a closure or function parameter
+ * stops the walk; its pins characterize the remaining edges, including the
+ * known wrong flow-insensitive one.
  */
 import { describe, expect, it } from 'vitest';
 import type { PipelineResult } from '../../../src/types/pipeline.js';
@@ -544,7 +546,7 @@ def g_py(cs):
   });
 });
 
-// ── Ruby opts into lexical binder names; PHP remains a characterization ───
+// ── Ruby and PHP opt into lexical binder names ──────────────────────────
 describe('Ruby — a block parameter stops the receiver walk (RUBY-03)', () => {
   const run = useFixture('dart11-rb', {
     'models.rb': `class Address
@@ -630,26 +632,31 @@ function only_fallback($date) {
 `,
   });
 
-  it('KNOWN WRONG EDGES at the closure site (6:4) and in g_php (5:2): PHP publishes no lexical binders', () => {
+  it('the closure (6:4) and g_php (5:2) sites stop at their own untyped parameter; the pre-rebind call in before_then_rebind (5:2) is still a KNOWN WRONG EDGE', () => {
     expect(memberCalls(run(), 'savePhp')).toEqual([
-      'Function:php_closure.php:f_php -> Method:models.php:Address.savePhp#0 @6:4',
       'Function:php_closure.php:f_php -> Method:models.php:Address.savePhp#0 @8:2',
-      'Function:php_module.php:g_php -> Method:models.php:Address2.savePhp#0 @5:2',
       'Function:php_routes.php:before_then_rebind -> Method:models.php:AuditLog.savePhp#0 @5:2',
     ]);
   });
 
-  it('the 0.6 unique-name fallback is unchanged: no PHP site stops at a lexical binder today', () => {
+  it('the 0.6 unique-name fallback is unchanged; only the closure and g_php sites decline at a lexical binder', () => {
     expect(memberCalls(run(), 'formatCoal')).toEqual([
       'Function:php_routes.php:render_date_default -> Method:models.php:FormatOwner.formatCoal#0 @-',
     ]);
     expect(memberCalls(run(), 'formatOnly')).toEqual([
       'Function:php_routes.php:only_fallback -> Method:models.php:OnlyFormat.formatOnly#0 @-',
     ]);
+    expect(declinesAt(run(), 'php_closure.php', 6, 4, 'savePhp')).toEqual([
+      `${UNTYPED} scope:php_closure.php#5:15-7:3:Function`,
+    ]);
+    expect(declinesAt(run(), 'php_module.php', 5, 2, 'savePhp')).toEqual([
+      `${UNTYPED} scope:php_module.php#4:0-6:1:Function`,
+    ]);
     for (const [file, line, col, name] of [
-      ['php_closure.php', 6, 4, 'savePhp'],
-      ['php_module.php', 5, 2, 'savePhp'],
+      ['php_closure.php', 8, 2, 'savePhp'],
+      ['php_routes.php', 5, 2, 'savePhp'],
       ['php_routes.php', 11, 2, 'formatCoal'],
+      ['php_routes.php', 15, 2, 'savePhp'],
       ['php_routes.php', 20, 2, 'formatOnly'],
     ] as const) {
       expect(

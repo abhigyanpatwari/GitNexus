@@ -387,10 +387,25 @@ export function applyPythonLexicalBindings(
     };
     // The same spans the rebinding's type fact owns (`confineBranchRebindings`).
     const availableSpans = [availableFrom];
+    // Every loop body around the rebinding in its function: a later iteration
+    // runs it after any point in the body, even when its arm jumps (`break`,
+    // `return`) and so hides it from there until the jump lands.
     const loops: Range[] = [];
+    if (splits.length > 0)
+      for (let node = event.node.parent; node && node !== owner.node; node = node.parent) {
+        const body =
+          node.type === 'for_statement' || node.type === 'while_statement'
+            ? node.childForFieldName('body')
+            : null;
+        if (
+          body &&
+          body.startIndex <= event.node.startIndex &&
+          event.node.endIndex <= body.endIndex
+        )
+          loops.push(mapRange(range(body)));
+      }
     let visible = true;
     for (const split of splits) {
-      if (split.loopsFrom !== undefined) loops.push(mapRange(range(split.arm)));
       // A jump out of a `try` body passes its handlers and `finally`: the
       // rebinding is seen there, and hidden past the `try`.
       if (split.escapes && split.tryBody !== undefined) {
@@ -515,7 +530,8 @@ export function applyPythonLexicalBindings(
   };
   /** Does `claim` bind its name only after `at`? A rebinding hidden at `at`
    *  binds it after `at` too when a loop body holds both: a later iteration
-   *  runs it. One in an arm that excludes `at`'s never runs after `at`. */
+   *  runs it, even past a `break` or `return`. Otherwise one in an arm that
+   *  excludes `at`'s, or that jumps past `at`, never runs after `at`. */
   const availableAfter = (claim: NameClaim, at: Range): boolean => {
     const from = claim.availableFrom ?? claim.availableSpans?.[0];
     if (from !== undefined && after(from, at)) return true;
