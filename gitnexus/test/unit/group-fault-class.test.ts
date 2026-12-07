@@ -366,9 +366,11 @@ describe('group service fault classes', () => {
    * at once, or only after its timeout fired, once the timed-out result exists
    * and before the response is built.
    */
-  const groupImpactThroughServer = (when: 'before the timeout' | 'after the timeout') => {
+  const groupImpactThroughServer = (
+    when: 'before the timeout' | 'after the timeout',
+    failure: Error = new Error('graph read failed'),
+  ) => {
     let rejectLocal: (error: Error) => void = () => {};
-    const failure = new Error('graph read failed');
     return groupCallThroughServer(
       async () => {},
       {
@@ -404,13 +406,20 @@ describe('group service fault classes', () => {
     expect(meta).toBeUndefined();
   });
 
-  it('a local impact that rejects before its timeout is a server fault', async () => {
-    const { result, meta } = await groupImpactThroughServer('before the timeout');
-    expect(result).toMatchObject({
-      error: 'Local impact failed for app/backend: graph read failed',
-    });
-    expect(meta?.[MCP_FAULT_META_KEY]).toBe('server');
-  });
+  // The failure that decides the race keeps its own class.
+  it.each([
+    ['an unmarked', 'server', new Error('graph read failed')],
+    ['a client-marked', 'client', clientError('bad request')],
+  ] as const)(
+    'a local impact that rejects before its timeout with %s error is a %s fault',
+    async (_label, fault, failure) => {
+      const { result, meta } = await groupImpactThroughServer('before the timeout', failure);
+      expect(result).toMatchObject({
+        error: `Local impact failed for app/backend: ${failure.message}`,
+      });
+      expect(meta?.[MCP_FAULT_META_KEY]).toBe(fault);
+    },
+  );
 
   const groupQueryThroughServer = (port: Partial<GroupToolPort>) =>
     groupCallThroughServer(
