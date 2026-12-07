@@ -563,4 +563,43 @@ func missingElement(_ xs: Array<Item?>) { xs[0].marker() }
       [3, '2|xs|i|~'],
     ]);
   });
+
+  it(
+    'rejects unwrapped sugar optional elements and keeps chained/force-unwrapped forms (#4527)',
+    () => {
+    const source = `struct Item {
+    var prop: Item? { nil }
+    func marker() {}
+}
+func n3(_ xs: [Item?]) { xs[0].marker() }
+func v1(_ xs: [Item?]) { xs[0]?.marker() }
+func v2(_ ys: [Item]?) { ys?[0].marker() }
+func v3(_ xs: [Item?]) { xs[0]!.marker() }
+func n4(_ xs: [Optional<Item>]) { xs[0].marker() }
+func n5(_ ys: [Item]?) { ys[0].marker() }
+func n6(_ xs: [Item?]) { xs[0].prop?.marker() }
+func localOpt() {
+    let ls: [Item?] = []
+    ls[0].marker()
+    ls[0]?.marker()
+}
+func shadowedLoopAndIf(_ xs: [Item?], _ other: [[Item]]) {
+    for xs in other { xs[0].marker() }
+    if let xs = other.first { xs[0].marker() }
+}
+`;
+    expect(markerChains(source)).toEqual([
+      [5, '2|xs|i|~'],
+      [6, '2|xs|i'],
+      [7, '2|ys|i'],
+      [8, '2|xs|i'],
+      [9, '2|xs|i|~'],
+      [10, '2|ys|i|~'],
+      [11, '2|xs|i|fprop|~'],
+      [14, '2|ls|i|~'],
+      [15, '2|ls|i'],
+      [18, '2|xs|i'],
+      [19, '2|xs|i'],
+    ]);
+  });
 });

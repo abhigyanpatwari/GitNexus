@@ -969,6 +969,77 @@ func ifLetTypedGenericIndex(_ l: Array<User>?, _ o: [Address]?) {
   {
     language: SupportedLanguages.Swift,
     files: {
+      'main.swift': `struct Item { func marker() {} }
+func n3(_ xs: [Item?]) { xs[0].marker() }
+func v1(_ xs: [Item?]) { xs[0]?.marker() }
+func v2(_ ys: [Item]?) { ys?[0].marker() }
+func v3(_ xs: [Item?]) { xs[0]!.marker() }
+func n5(_ ys: [Item]?) { ys[0].marker() }
+func localOpt() {
+    let ls: [Item?] = []
+    ls[0].marker()
+}
+func localOptChained() {
+    let ls: [Item?] = []
+    ls[0]?.marker()
+}
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'n3',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:2'],
+      },
+      {
+        language: 'swift',
+        source: 'v1',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'v2',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'v3',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'n5',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:6'],
+      },
+      {
+        language: 'swift',
+        source: 'localOpt',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:9'],
+      },
+      {
+        language: 'swift',
+        source: 'localOptChained',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
       'main.swift': `struct Item { func marker() -> String { "Item" } }
 struct Guest { func marker() -> String { "Guest" } }
 extension Array { func marker() -> String { "Array" } }
