@@ -849,9 +849,10 @@ export const getInferredRepoName = (repoPath: string): string | null => {
 };
 
 /**
- * An inclusive run of changed lines in the NEW file, 1-based like `@@` headers
- * and every other git line number. Graph rows are 0-based (#2377), so a consumer
- * comparing the two converts one side first — see `coalesceHunks` callers.
+ * A 1-based line range on the diff side specified by its containing field.
+ * Nonempty ranges are inclusive. An old-side insertion can be an empty range
+ * (see {@link FileDiffPreImage.hunks}). Graph rows are 0-based (#2377), so
+ * convert coordinates before comparing them.
  */
 export interface DiffHunk {
   startLine: number;
@@ -864,6 +865,7 @@ export interface FileDiff {
   filePath: string;
   /** Decoded pre-rename path; either side can identify a source-file change. */
   oldFilePath?: string;
+  /** Hunks in the new file's line space. */
   hunks: DiffHunk[];
 }
 
