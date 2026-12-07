@@ -480,6 +480,15 @@ func closureDecl(l GUser) {
 	l.Save()
 }
 
+func closureNamed(l GAddress) {
+	inner := func(p GUser) (r GUser) {
+		p.Before()
+		r.After()
+		return
+	}
+	inner(GUser{})
+}
+
 func topBlockReuse(l GUser) {
 	l.Before()
 	l, fresh := GUser{}, 0
@@ -958,6 +967,12 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     // second variable is the element, also from a nested block.
     expect(methodTargets('topBlockReuseRangeKeyValue')).toEqual(
       [method('GAddress.After'), method('GUser.Before')].sort(),
+    );
+  });
+
+  it('a function literal types its own parameters and named results', () => {
+    expect(methodTargets(closureCaller('closureNamed', 'inner'))).toEqual(
+      [method('GUser.After'), method('GUser.Before')].sort(),
     );
   });
 

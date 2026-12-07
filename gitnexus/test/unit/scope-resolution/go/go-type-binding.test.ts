@@ -324,6 +324,9 @@ describe('canonicalGoTypeSpelling (#4483)', () => {
   it.each<[string, string]>([
     ['map [string]User', 'map[string]User'],
     ['map [ Key ] Val', 'map[Key]Val'],
+    ['func(a Box [int])', 'func(a Box[int])'],
+    ['func(a Box [int], b [ ]User)', 'func(a Box[int], b []User)'],
+    ['struct{ x Pair [K, V] }', 'struct{ x Pair[K, V] }'],
     ['map[ Box [int] ]Val', 'map[Box[int]]Val'],
     ['[ ]User', '[]User'],
     ['[ 3 ] User', '[3]User'],

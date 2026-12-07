@@ -111,9 +111,9 @@ function endsWithGoKeyword(text: string, keyword: string): boolean {
  * (the last characters written) and `after` (the next ones). Never inside
  * brackets or parentheses, after a `*` or a `]`, around a qualifier's `.`,
  * before a `,`, between `map`, `func`, `struct` or `interface` and what opens
- * it, or between a channel keyword and its arrow. Nor before the type
- * arguments of a type outside any signature or struct (`Box [int]`); inside
- * one (`depth > 0`) a name may come before a type (`a []T`). One space
+ * it, or between a channel keyword and its arrow. Nor before a type's
+ * arguments (`Box [int]`); inside a signature or struct (`depth > 0`) a name
+ * may come before an array or slice type (`a []T`). One space
  * everywhere else: between two words, after a `,`, `;` or `)`, inside a
  * struct's braces, after a channel keyword.
  */
@@ -126,13 +126,35 @@ function gofmtKeepsSpace(before: string, after: string, depth: number): boolean 
   if (next === '.') return after.startsWith('...');
   if (next === '[') {
     if (endsWithGoKeyword(before, 'chan')) return true;
-    return !endsWithGoKeyword(before, 'map') && !(depth === 0 && GO_WORD_CHAR_RE.test(last));
+    if (endsWithGoKeyword(before, 'map')) return false;
+    if (!GO_WORD_CHAR_RE.test(last)) return true;
+    // Inside a signature or struct a name may come before an array or slice
+    // type (`a []T`), whose element follows the `]`; type arguments end the
+    // type (`a Box [int]`, then `,` or `)`).
+    return depth > 0 && !closesTypeArguments(after);
   }
   if (next === '(') return !endsWithGoKeyword(before, 'func');
   if (before.endsWith('<-') && !before.endsWith('chan<-')) {
     return !(after.startsWith('chan') && !GO_WORD_CHAR_RE.test(after.charAt(4)));
   }
   return !(next === '<' && endsWithGoKeyword(before, 'chan') && !before.endsWith('<-chan'));
+}
+
+/**
+ * Whether the brackets `after` opens are a type's arguments: nothing but the
+ * end of a parameter, field or type follows their `]`.
+ */
+function closesTypeArguments(after: string): boolean {
+  let depth = 0;
+  for (let index = 0; index < after.length; index++) {
+    const char = after.charAt(index);
+    if (char === '[') depth++;
+    else if (char === ']' && --depth === 0) {
+      const rest = after.slice(index + 1).trimStart();
+      return rest === '' || ',)]};'.includes(rest.charAt(0));
+    }
+  }
+  return false;
 }
 
 /**
@@ -163,7 +185,7 @@ export function canonicalGoTypeSpelling(text: string): string {
     if (GO_SPACE_RE.test(char)) {
       let end = index + 1;
       while (end < source.length && GO_SPACE_RE.test(source.charAt(end))) end++;
-      if (gofmtKeepsSpace(tail, source.slice(end, end + 8), depth)) write(' ');
+      if (gofmtKeepsSpace(tail, source.slice(end), depth)) write(' ');
       index = end - 1;
       continue;
     }
