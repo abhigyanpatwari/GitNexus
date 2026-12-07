@@ -99,7 +99,7 @@ const ROWS: readonly Row[] = [
   },
 ];
 
-describe('PHP callables never see the variables around them (#4483)', () => {
+describe('PHP callables reach outer variables only by PHP capture rules (#4483)', () => {
   let result: PipelineResult | undefined;
 
   beforeAll(async () => {

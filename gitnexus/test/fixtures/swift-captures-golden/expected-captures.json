@@ -96,8 +96,8 @@
     "digest": "cb40d6eee9315b77bb6f1b1f82644a3636e7ef9aa30cf5edddd55d845b832486"
   },
   "swift-for-loop-inference/App.swift": {
-    "captureGroups": 6,
-    "digest": "3cc11f21b6c5b8ec712c419c289736749dd0b6e4710c2fe4de3a3f1b59a854a7"
+    "captureGroups": 7,
+    "digest": "7839caa48a6f66c85a1c91b1988ec5b68209b141887fbe1538d53b1b420c3447"
   },
   "swift-for-loop-inference/Models.swift": {
     "captureGroups": 11,

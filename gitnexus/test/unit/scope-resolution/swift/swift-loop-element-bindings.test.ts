@@ -89,6 +89,19 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       expect(loopBinding('[User]?', loop)).toBeNull();
     });
 
+    // A typed local that hides the parameter yields its own element.
+    it.each([
+      ['let xs: [Admin] = []\n  for u in xs { u.save() }'],
+      ['var a = 1, xs: Array<Admin> = []\n  for u in xs { u.save() }'],
+      ['let xs: [Admin]? = nil\n  guard let xs else { return }\n  for u in xs { u.save() }'],
+    ])('binds the element of a typed local array: %s', (loop) => {
+      expect(loopBinding('[User]', loop)).toEqual(['@type-binding.annotation', 'Admin', 'Admin']);
+    });
+
+    it('declines a loop over an untyped local that hides the parameter', () => {
+      expect(loopBinding('[User]', 'let xs = make()\n  for u in xs { u.save() }')).toBeNull();
+    });
+
     it('binds a loop variable that reuses the collection name to its element', () => {
       const match = emitSwiftScopeCaptures(
         'func f(_ xs: [User]) {\n  for xs in xs { xs.save() }\n}\n',

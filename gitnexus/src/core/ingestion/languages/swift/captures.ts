@@ -1720,10 +1720,12 @@ function writtenTypeAt(node: SyntaxNode, name: string): string | undefined {
     )
       return loopVariableType(owner);
     if (shadowsAt(owner, child, name)) {
-      // `if let users` / `guard let users = users`: the unwrapped value of a
-      // plain name, read where the statement reads it.
       const stmt =
         owner.type === 'if_statement' ? owner : lastDeclarationBefore(owner, child, name);
+      // `let users: [User] = []`: the local's written type.
+      if (stmt?.type === 'property_declaration') return declaredType(stmt, name);
+      // `if let users` / `guard let users = users`: the unwrapped value of a
+      // plain name, read where the statement reads it.
       const source = stmt === null ? undefined : optionalAliasSource(stmt, name);
       if (source === undefined) return undefined;
       const written = writtenTypeAt(stmt!, source);
@@ -1734,7 +1736,28 @@ function writtenTypeAt(node: SyntaxNode, name: string): string | undefined {
   return undefined;
 }
 
-/** The last guard of block `owner` before `child` that declares `name`; `null` for any other declaration. */
+/**
+ * The written type `let` / `var` declaration `stmt` gives plain name `name`
+ * (`let xs: [User] = []`, `let a = 1, xs: [User] = []`); `undefined` when its
+ * own clause has no annotation or binds it through a tuple.
+ */
+function declaredType(stmt: SyntaxNode, name: string): string | undefined {
+  const children = stmt.namedChildren;
+  const at = children.findIndex(
+    (child) =>
+      child.type === 'pattern' &&
+      child.namedChildCount === 1 &&
+      child.childForFieldName('bound_identifier')?.text === name,
+  );
+  const annotation = at < 0 ? undefined : children[at + 1];
+  if (annotation?.type !== 'type_annotation') return undefined;
+  return annotation.childForFieldName('name')?.text;
+}
+
+/**
+ * The last `let` / `var` / guard of block `owner` before `child` that declares
+ * `name`; `null` for any other owner.
+ */
 function lastDeclarationBefore(
   owner: SyntaxNode,
   child: SyntaxNode,
@@ -1745,7 +1768,7 @@ function lastDeclarationBefore(
     const stmt = owner.namedChild(i);
     if (stmt === null || stmt.startIndex >= child.startIndex) continue;
     if (!namesDeclaredAfter(stmt).includes(name)) continue;
-    return stmt.type === 'guard_statement' ? stmt : null;
+    return stmt.type === 'guard_statement' || stmt.type === 'property_declaration' ? stmt : null;
   }
   return null;
 }
