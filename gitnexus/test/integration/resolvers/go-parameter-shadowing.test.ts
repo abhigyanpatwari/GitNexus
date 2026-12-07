@@ -534,6 +534,30 @@ func topBlockReuseRangeKeyValue(xs []GUser, l GAddress) {
 	}
 	l.After()
 }
+
+var namedOut GAddress
+
+func namedResultReuse() (namedOut GUser, err error) {
+	namedOut.Before()
+	namedOut, fresh := ext.Load(), 0
+	namedOut.After()
+	_ = fresh
+	return
+}
+
+func namedResultReuseInterface() (l Afterer) {
+	l, fresh := GAddress{}, 0
+	l.After()
+	_ = fresh
+	return
+}
+
+func (u GUser) namedResultReuseMethod() (l GAddress) {
+	l, fresh := ext.Load(), 0
+	l.Save()
+	_ = fresh
+	return
+}
 `;
 
 const method = (name: string) => `Method:${FILE}:${name}#0`;
@@ -819,6 +843,21 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     // second variable is the element, also from a nested block.
     expect(methodTargets('topBlockReuseRangeKeyValue')).toEqual(
       [method('GAddress.After'), method('GUser.Before')].sort(),
+    );
+  });
+
+  it('a named result keeps its declared type through a top-block redeclaration', () => {
+    // A named result is a variable of the function body, as a parameter is: it
+    // hides the package variable of its name, and `l, fresh := ...` assigns to
+    // it rather than declaring a local typed by the value.
+    expect(methodTargets('namedResultReuse')).toEqual(
+      [method('GUser.After'), method('GUser.Before')].sort(),
+    );
+    expect(methodTargets('namedResultReuseInterface')).toEqual(
+      [method('Afterer.After'), method('GAddress.After'), method('GUser.After')].sort(),
+    );
+    expect(methodTargets('namedResultReuseMethod', method('GUser.namedResultReuseMethod'))).toEqual(
+      [method('GAddress.Save')],
     );
   });
 });
