@@ -9,7 +9,7 @@ import {
 } from '../../route-extractors/lexical-bindings.js';
 import { extractParsedFile } from '../../scope-extractor-bridge.js';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
-import { endpointUrl, type Endpoint } from '../../../group/extractors/socketio-endpoint.js';
+import { endpointUrl, type Endpoint } from '../../socketio-endpoint.js';
 
 type Node = Parser.SyntaxNode;
 type StableBinding = (node: Node | null | undefined, atUse?: boolean) => string | undefined;
@@ -18,7 +18,7 @@ function stringValue(node: Node | null | undefined): string | undefined {
 }
 
 function importedFactories(parsed: ParsedFile) {
-  const factories = new Map<string, 'client' | 'server'>();
+  const factories = new Map<string, 'client' | 'server' | 'httpFactory' | 'httpModule'>();
   for (const entry of parsed.parsedImports) {
     if (
       !('localName' in entry && 'importedName' in entry) ||
@@ -26,8 +26,17 @@ function importedFactories(parsed: ParsedFile) {
       ('typeOnly' in entry && entry.typeOnly)
     )
       continue;
-    if (entry.targetRaw === 'socket.io-client' && entry.importedName === 'io')
+    if (
+      entry.targetRaw === 'socket.io-client' &&
+      (entry.importedName === 'io' || entry.importedName === 'default')
+    )
       factories.set(importBindingKey(parsed, entry), 'client');
+    if (['http', 'https', 'node:http', 'node:https'].includes(entry.targetRaw)) {
+      if (entry.importedName === 'createServer')
+        factories.set(importBindingKey(parsed, entry), 'httpFactory');
+      if (entry.importedName === 'default' || entry.importedName === '*')
+        factories.set(importBindingKey(parsed, entry), 'httpModule');
+    }
     if (entry.targetRaw === 'socket.io' && entry.importedName === 'Server')
       factories.set(importBindingKey(parsed, entry), 'server');
   }
@@ -93,11 +102,6 @@ function clientUrl(args: Node[]): URL | undefined {
   return endpointUrl(stringValue(args[0]));
 }
 
-// Only bare construction and a literal port rule out custom transport options.
-function hasDefaultServerPath(args: Node[]): boolean {
-  return args.length === 0 || (args.length === 1 && args[0].type === 'number');
-}
-
 function factoryInitializer(decl: Node, stable: StableBinding) {
   const value = decl.childForFieldName('value');
   const factory = value?.childForFieldName(
@@ -119,14 +123,34 @@ function socketInstances(
 ) {
   const clients = new Map<string, URL | undefined>();
   const servers = new Set<string>();
+  const httpServers = new Set<string>();
   let serverCount = 0;
   for (const decl of root.descendantsOfType('variable_declarator')) {
+    const valueNode = decl.childForFieldName('value');
+    const fn = valueNode?.childForFieldName('function');
+    if (
+      fn?.type === 'member_expression' &&
+      fn.childForFieldName('property')?.text === 'createServer' &&
+      factories.get(stable(fn.childForFieldName('object')) ?? '') === 'httpModule'
+    ) {
+      const binding = stable(decl.childForFieldName('name'), false);
+      if (binding) httpServers.add(binding);
+    }
     const instance = factoryInitializer(decl, stable);
     if (!instance) continue;
     const { value, factoryId, args, id } = instance;
+    if (id && factories.get(factoryId) === 'httpFactory' && value.type === 'call_expression')
+      httpServers.add(id);
     if (factories.get(factoryId) === 'server' && value.type === 'new_expression') {
       serverCount++;
-      if (id && origin && hasDefaultServerPath(args)) servers.add(id);
+      if (
+        id &&
+        origin &&
+        (args.length === 0 ||
+          (args.length === 1 &&
+            (args[0].type === 'number' || httpServers.has(stable(args[0]) ?? ''))))
+      )
+        servers.add(id);
     }
     if (id && factories.get(factoryId) === 'client' && value.type === 'call_expression') {
       clients.set(id, clientUrl(args));
@@ -158,7 +182,8 @@ function serverNamespace(
 function observedMethod(call: Node) {
   const method = call.childForFieldName('function');
   if (method?.type !== 'member_expression') return;
-  const op = method.childForFieldName('property')?.text;
+  const name = method.childForFieldName('property')?.text;
+  const op = name === 'emitWithAck' ? 'emit' : name;
   if (op !== 'on' && op !== 'emit') return;
   const receiver = method.childForFieldName('object');
   const args =
@@ -180,8 +205,24 @@ function collectEndpoints(
     method: NonNullable<ReturnType<typeof observedMethod>>,
   ): Endpoint | undefined {
     const { op, receiver, args, eventName } = method;
-    const namespace = serverNamespace(receiver, servers, stable);
-    const id = stable(receiver);
+    let target = receiver;
+    if (op === 'emit') {
+      while (target?.type === 'call_expression') {
+        const fn = target.childForFieldName('function');
+        if (fn?.type !== 'member_expression' || fn.childForFieldName('property')?.text !== 'to')
+          break;
+        target = fn.childForFieldName('object');
+      }
+      if (
+        target?.type === 'member_expression' &&
+        target.childForFieldName('property')?.text === 'broadcast'
+      ) {
+        target = target.childForFieldName('object');
+        if (!peers.has(stable(target) ?? '')) return;
+      }
+    }
+    const namespace = serverNamespace(target, servers, stable);
+    const id = stable(target);
     if (op === 'emit' && namespace)
       return { operation: 'server.emit', origin, namespace, eventName };
     if (op === 'on' && !args[1]) return;
@@ -197,13 +238,17 @@ function collectEndpoints(
     if (peers.has(id))
       return {
         operation: op === 'emit' ? 'server.emit' : 'server.on',
-        origin, namespace: peers.get(id), eventName,
+        origin,
+        namespace: peers.get(id),
+        eventName,
       };
-    if (clients.has(id)) {
+    if (target === receiver && clients.has(id)) {
       const url = clients.get(id);
       return {
         operation: op === 'emit' ? 'client.emit' : 'client.on',
-        origin: url?.origin, namespace: url?.pathname, eventName,
+        origin: url?.origin,
+        namespace: url?.pathname,
+        eventName,
       };
     }
   }

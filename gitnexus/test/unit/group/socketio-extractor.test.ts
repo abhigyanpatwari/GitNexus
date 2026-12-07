@@ -4,20 +4,34 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { SocketIOExtractor } from '../../../src/core/group/extractors/socketio-extractor.js';
 
-it.each(['client.ts', 'client.mts', 'client.cts'])('recognizes a named Socket.IO listener in %s', async filePath => {
+it.each([
+  'client.ts',
+  'client.mts',
+  'client.cts',
+  'client.js',
+  'client.jsx',
+  'client.mjs',
+  'client.cjs',
+])('recognizes a named Socket.IO listener in %s', async (filePath) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
   try {
-    fs.writeFileSync(path.join(dir, filePath), `
+    fs.writeFileSync(
+      path.join(dir, filePath),
+      `
       import { io } from 'socket.io-client';
       const socket = io();
       socket.on('question.progress', () => {});
-    `);
+    `,
+    );
 
-    fs.writeFileSync(path.join(dir, 'local-events.ts'), `
+    fs.writeFileSync(
+      path.join(dir, 'local-events.ts'),
+      `
       import { EventEmitter } from 'node:events';
       const socket = new EventEmitter();
       socket.on('question.progress', () => {});
-    `);
+    `,
+    );
 
     const repo = {
       id: 'test-client',
@@ -41,20 +55,23 @@ it.each(['client.ts', 'client.mts', 'client.cts'])('recognizes a named Socket.IO
 it('recognizes a Python Socket.IO client emitting a named event', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
   try {
-    fs.writeFileSync(path.join(dir, 'sender.py'), [
-      'import socketio',
-      'sio = socketio.AsyncClient()',
-      '',
-      'async def send_progress():',
-      '    await sio.emit("question.progress", {"percent": 50})',
-      '',
-      'async def log_debug():',
-      '    sio = LocalEmitter()',
-      '    await sio.emit("local.only", {})',
-      '',
-      'async def log_locally(sio):',
-      '    await sio.emit("local.debug", {})',
-    ].join('\n'));
+    fs.writeFileSync(
+      path.join(dir, 'sender.py'),
+      [
+        'import socketio',
+        'sio = socketio.AsyncClient()',
+        '',
+        'async def send_progress():',
+        '    await sio.emit("question.progress", {"percent": 50})',
+        '',
+        'async def log_debug():',
+        '    sio = LocalEmitter()',
+        '    await sio.emit("local.only", {})',
+        '',
+        'async def log_locally(sio):',
+        '    await sio.emit("local.debug", {})',
+      ].join('\n'),
+    );
 
     const repo = {
       id: 'test-sender',
@@ -79,7 +96,9 @@ it('recognizes a Python Socket.IO client emitting a named event', async () => {
 it('resolves nested listeners to their client binding across callbacks and blocks', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
   try {
-    fs.writeFileSync(path.join(dir, 'client.ts'), `
+    fs.writeFileSync(
+      path.join(dir, 'client.ts'),
+      `
       import { io as connect } from 'socket.io-client';
       const socket = connect();
       function setup() {
@@ -98,13 +117,15 @@ it('resolves nested listeners to their client binding across callbacks and block
         const local = connect();
         local.on('factory-shadow', handler);
       }
-    `);
+    `,
+    );
     const contracts = await new SocketIOExtractor().extract(null, dir, {
-      id: 'client', path: 'client', repoPath: dir, storagePath: path.join(dir, '.gitnexus'),
+      id: 'client',
+      path: 'client',
+      repoPath: dir,
+      storagePath: path.join(dir, '.gitnexus'),
     });
-    expect(contracts.map(contract => contract.meta.eventName).sort()).toEqual([
-      'inner', 'outer',
-    ]);
+    expect(contracts.map((contract) => contract.meta.eventName).sort()).toEqual(['inner', 'outer']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -116,13 +137,16 @@ it.each([
 ])('recognizes a function-local Python client using %s', async (importLine, constructor) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
   try {
-    fs.writeFileSync(path.join(dir, 'sender.py'), [
-      importLine,
-      '',
-      'async def send():',
-      `    client = ${constructor}`,
-      '    await client.emit("upload.finished", {})',
-    ].join('\n'));
+    fs.writeFileSync(
+      path.join(dir, 'sender.py'),
+      [
+        importLine,
+        '',
+        'async def send():',
+        `    client = ${constructor}`,
+        '    await client.emit("upload.finished", {})',
+      ].join('\n'),
+    );
 
     const contracts = await new SocketIOExtractor().extract(null, dir, {
       id: 'backend',
@@ -131,7 +155,7 @@ it.each([
       storagePath: path.join(dir, '.gitnexus'),
     });
 
-    expect(contracts.map(contract => [contract.role, contract.meta.eventName])).toEqual([
+    expect(contracts.map((contract) => [contract.role, contract.meta.eventName])).toEqual([
       ['provider', 'upload.finished'],
     ]);
   } finally {
@@ -142,11 +166,14 @@ it.each([
 it('decodes an escaped TypeScript event name', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
   try {
-    fs.writeFileSync(path.join(dir, 'client.ts'), String.raw`
+    fs.writeFileSync(
+      path.join(dir, 'client.ts'),
+      String.raw`
       import { io } from 'socket.io-client';
       const socket = io();
       socket.on('task\u002ecomplete', () => {});
-    `);
+    `,
+    );
 
     const contracts = await new SocketIOExtractor().extract(null, dir, {
       id: 'frontend',
@@ -155,9 +182,7 @@ it('decodes an escaped TypeScript event name', async () => {
       storagePath: path.join(dir, '.gitnexus'),
     });
 
-    expect(contracts.map(contract => contract.meta.eventName)).toEqual([
-      'task.complete',
-    ]);
+    expect(contracts.map((contract) => contract.meta.eventName)).toEqual(['task.complete']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -166,13 +191,16 @@ it('decodes an escaped TypeScript event name', async () => {
 it('decodes an escaped Python event name', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
   try {
-    fs.writeFileSync(path.join(dir, 'sender.py'), String.raw`
+    fs.writeFileSync(
+      path.join(dir, 'sender.py'),
+      String.raw`
 import socketio
 client = socketio.AsyncClient()
 
 async def send():
     await client.emit("task\u002ecomplete", {})
-`);
+`,
+    );
 
     const contracts = await new SocketIOExtractor().extract(null, dir, {
       id: 'backend',
@@ -181,9 +209,7 @@ async def send():
       storagePath: path.join(dir, '.gitnexus'),
     });
 
-    expect(contracts.map(contract => contract.meta.eventName)).toEqual([
-      'task.complete',
-    ]);
+    expect(contracts.map((contract) => contract.meta.eventName)).toEqual(['task.complete']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -225,19 +251,25 @@ it.each([
 ])('limits Python sends to the literal connect namespaces %s', async (namespaces, expected) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
   try {
-    fs.writeFileSync(path.join(dir, 'sender.py'), [
-      'import socketio',
-      'client = socketio.AsyncClient()',
-      'async def send():',
-      `    await client.connect("https://events.example", namespaces=${namespaces})`,
-      '    await client.emit("default", {})',
-      '    await client.emit("jobs", {}, namespace="/jobs")',
-      '    await client.emit("other", {}, namespace="/other")',
-    ].join('\n'));
+    fs.writeFileSync(
+      path.join(dir, 'sender.py'),
+      [
+        'import socketio',
+        'client = socketio.AsyncClient()',
+        'async def send():',
+        `    await client.connect("https://events.example", namespaces=${namespaces})`,
+        '    await client.emit("default", {})',
+        '    await client.emit("jobs", {}, namespace="/jobs")',
+        '    await client.emit("other", {}, namespace="/other")',
+      ].join('\n'),
+    );
     const contracts = await new SocketIOExtractor().extract(null, dir, {
-      id: 'backend', path: 'backend', repoPath: dir, storagePath: dir,
+      id: 'backend',
+      path: 'backend',
+      repoPath: dir,
+      storagePath: dir,
     });
-    expect(contracts.map(c => c.meta.eventName).sort()).toEqual(expected);
+    expect(contracts.map((c) => c.meta.eventName).sort()).toEqual(expected);
     for (const contract of contracts) expect(contract.meta.origin).toBe('https://events.example');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -247,24 +279,32 @@ it.each([
 it('distinguishes a TypeScript client emit from a server socket reply', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
   try {
-    fs.writeFileSync(path.join(dir, 'client.ts'), `
+    fs.writeFileSync(
+      path.join(dir, 'client.ts'),
+      `
       import { io } from 'socket.io-client';
       const socket = io('https://events.example/jobs');
       socket.emit('job.requested', {});
-    `);
-    fs.writeFileSync(path.join(dir, 'server.ts'), `
+    `,
+    );
+    fs.writeFileSync(
+      path.join(dir, 'server.ts'),
+      `
       import { Server } from 'socket.io';
       const server = new Server(3000);
       server.of('/jobs').on('connection', socket => {
         socket.emit('job.ready', {});
       });
-    `);
+    `,
+    );
 
     const extractor = new SocketIOExtractor({
       'app/server.ts': 'https://events.example',
     });
     const contracts = await extractor.extract(null, dir, {
-      id: 'app', path: 'app', repoPath: dir,
+      id: 'app',
+      path: 'app',
+      repoPath: dir,
       storagePath: path.join(dir, '.gitnexus'),
     });
 
@@ -273,12 +313,17 @@ it('distinguishes a TypeScript client emit from a server socket reply', async ()
       ['job.requested', 'client.emit'],
       ['job.ready', 'server.emit'],
     ]) {
-      expect(contracts).toContainEqual(expect.objectContaining({
-        role: 'provider',
-        meta: expect.objectContaining({
-          eventName, operation, origin: 'https://events.example', namespace: '/jobs',
+      expect(contracts).toContainEqual(
+        expect.objectContaining({
+          role: 'provider',
+          meta: expect.objectContaining({
+            eventName,
+            operation,
+            origin: 'https://events.example',
+            namespace: '/jobs',
+          }),
         }),
-      }));
+      );
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -288,15 +333,20 @@ it('distinguishes a TypeScript client emit from a server socket reply', async ()
 it('recognizes a Python emit with a positional namespace', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
   try {
-    fs.writeFileSync(path.join(dir, 'sender.py'), [
-      'import socketio',
-      'client = socketio.Client()',
-      'client.connect("https://events.example", namespaces=["/chat"])',
-      'client.emit("message.sent", {}, "/chat")',
-    ].join('\n'));
+    fs.writeFileSync(
+      path.join(dir, 'sender.py'),
+      [
+        'import socketio',
+        'client = socketio.Client()',
+        'client.connect("https://events.example", namespaces=["/chat"])',
+        'client.emit("message.sent", {}, "/chat")',
+      ].join('\n'),
+    );
 
     const contracts = await new SocketIOExtractor().extract(null, dir, {
-      id: 'app', path: 'app', repoPath: dir,
+      id: 'app',
+      path: 'app',
+      repoPath: dir,
       storagePath: path.join(dir, '.gitnexus'),
     });
 
@@ -322,11 +372,14 @@ it('continues scanning after one Socket.IO file times out', async () => {
 
   try {
     for (const name of ['first', 'second']) {
-      fs.writeFileSync(path.join(dir, `${name}.ts`), `
+      fs.writeFileSync(
+        path.join(dir, `${name}.ts`),
+        `
         import { io } from 'socket.io-client';
         const socket = io();
         socket.on('${name}', () => {});
-      `);
+      `,
+      );
     }
 
     const attempted: string[] = [];
@@ -340,13 +393,75 @@ it('continues scanning after one Socket.IO file times out', async () => {
         return realParse(...args);
       });
       const contracts = await new SocketIOExtractor().extract(null, dir, {
-        id: 'app', path: 'app', repoPath: dir, storagePath: path.join(dir, '.gitnexus'),
+        id: 'app',
+        path: 'app',
+        repoPath: dir,
+        storagePath: path.join(dir, '.gitnexus'),
       });
 
       expect(attempted.slice().sort()).toEqual(['first.ts', 'second.ts']);
-      expect(contracts.map(c => c.symbolRef.filePath)).toEqual([attempted[1]]);
+      expect(contracts.map((c) => c.symbolRef.filePath)).toEqual([attempted[1]]);
     } finally {
       spy.mockRestore();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  ["import { createServer } from 'node:http'", 'createServer()'],
+  ["import http from 'http'", 'http.createServer()'],
+])('tracks server sends and client acknowledgements with %s', async (imports, initializer) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'server.js'),
+      `
+      ${imports};
+      import { Server } from 'socket.io';
+      const httpServer = ${initializer};
+      const io = new Server(httpServer);
+      io.of('/jobs').to('room').emit('ready');
+      io.of('/jobs').on('connection', socket => {
+        socket.broadcast.emit('update');
+        socket.on('disconnect', () => {});
+      });
+    `,
+    );
+    fs.writeFileSync(
+      path.join(dir, 'client.jsx'),
+      `
+      import io from 'socket.io-client';
+      const client = io('https://events.example/jobs');
+      client.emitWithAck('request');
+      client.on('connect', () => {});
+      client.onAny((event) => {});
+      client.to('room').emit('invalid');
+    `,
+    );
+    const contracts = await new SocketIOExtractor({
+      'app/server.js': 'https://events.example',
+    }).extract(null, dir, {
+      id: 'app',
+      path: 'app',
+      repoPath: dir,
+      storagePath: path.join(dir, '.gitnexus'),
+    });
+    expect(contracts).toHaveLength(3);
+    for (const [eventName, operation] of [
+      ['ready', 'server.emit'],
+      ['update', 'server.emit'],
+      ['request', 'client.emit'],
+    ]) {
+      expect(contracts.map((c) => c.meta)).toContainEqual(
+        expect.objectContaining({
+          eventName,
+          operation,
+          namespace: '/jobs',
+          origin: 'https://events.example',
+        }),
+      );
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

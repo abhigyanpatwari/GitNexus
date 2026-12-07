@@ -9,7 +9,7 @@ import { pythonStringLiteral } from './string-literal.js';
 import type { LanguageProvider } from '../../language-provider.js';
 import { bindingKey, importBindingKey } from '../../route-extractors/lexical-bindings.js';
 import { extractParsedFile } from '../../scope-extractor-bridge.js';
-import { endpointUrl, type Endpoint } from '../../../group/extractors/socketio-endpoint.js';
+import { endpointUrl, type Endpoint } from '../../socketio-endpoint.js';
 
 type Node = Parser.SyntaxNode;
 type Connection = { origin?: string; namespaces?: Set<string> };

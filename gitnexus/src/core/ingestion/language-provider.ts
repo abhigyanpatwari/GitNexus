@@ -52,7 +52,7 @@ import type {
   RepoConstants,
 } from './route-extractors/constant-resolver.js';
 import type Parser from 'tree-sitter';
-import type { Endpoint as SocketIoEndpoint } from '../group/extractors/socketio-endpoint.js';
+import type { Endpoint as SocketIoEndpoint } from './socketio-endpoint.js';
 import type {
   FetchWrapperCall,
   FetchWrapperFacts,

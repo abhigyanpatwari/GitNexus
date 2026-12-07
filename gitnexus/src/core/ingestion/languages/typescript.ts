@@ -655,6 +655,7 @@ export const typescriptProvider = defineLanguage({
 });
 
 export const javascriptProvider = defineLanguage({
+  socketIoEndpoints: findTypeScriptEndpoints,
   id: SupportedLanguages.JavaScript,
   rename: typescriptRenameProvider,
   extensions: ['.js', '.jsx', '.mjs', '.cjs'],

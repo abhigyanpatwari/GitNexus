@@ -10,13 +10,14 @@ import { ParseTimeoutError, parseSourceSafe } from '../../tree-sitter/safe-parse
 import type { CypherExecutor } from '../contract-extractor.js';
 import type { ExtractedContract, RepoHandle } from '../types.js';
 import { readSafe } from './fs-utils.js';
-import type { Endpoint } from './socketio-endpoint.js';
+import type { Endpoint } from '../../ingestion/socketio-endpoint.js';
 
 function fileContracts(filePath: string, endpoints: Endpoint[]): ExtractedContract[] {
   const contracts: ExtractedContract[] = [];
   const seen = new Set<string>();
 
   for (const { eventName, operation, origin, namespace } of endpoints) {
+    if (eventName === 'connect' || eventName === 'disconnect') continue;
     const inbound = operation === 'client.emit' || operation === 'server.on';
     const role = operation.endsWith('.emit') ? 'provider' : 'consumer';
     const contractId =
@@ -48,7 +49,7 @@ export class SocketIOExtractor {
     repoPath: string,
     repo: RepoHandle,
   ): Promise<ExtractedContract[]> {
-    const files = globIterate('**/*.{ts,tsx,mts,cts,py}', {
+    const files = globIterate('**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,py}', {
       cwd: repoPath,
       nodir: true,
       ignore: await createIgnoreFilter(repoPath),
@@ -67,9 +68,15 @@ export class SocketIOExtractor {
       parser.setLanguage(getLanguageGrammar(provider.id, filePath));
       let tree: Parser.Tree;
       try {
-        tree = parseSourceSafe(parser, content, undefined, {
-          bufferSize: getTreeSitterBufferSize(content),
-        }, filePath);
+        tree = parseSourceSafe(
+          parser,
+          content,
+          undefined,
+          {
+            bufferSize: getTreeSitterBufferSize(content),
+          },
+          filePath,
+        );
       } catch (error) {
         if (error instanceof ParseTimeoutError) continue;
         throw error;
