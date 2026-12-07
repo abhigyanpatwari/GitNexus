@@ -158,6 +158,9 @@ export function resetChain(repo: Key | Other | Value, replacement: Key | Other |
   }
 }
 // A write keeps a non-union declared type: every call below is Base.run.
+// TypeScript narrows on assignment only when the declared type is a union, so
+// after `value = new Second()` tsc still types `value` as `Base` (a
+// Second-only method is TS2339). controls.test.mjs checks this against tsc.
 export function declaredWrite(value: Base) {
   value = new Second();
   value.run();

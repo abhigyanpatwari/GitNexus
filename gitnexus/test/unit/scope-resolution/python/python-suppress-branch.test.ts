@@ -370,7 +370,9 @@ def f(l: A, c):
       .filter((match) => match['@type-binding.untyped'] !== undefined)
       .map((match) => match['@type-binding.resume']?.range.startLine);
     // After the loop body (the loop's join), and from its top after a
-    // `continue` or, past a swallowed raise, a body that runs on to its end.
+    // `continue` or, past a swallowed raise, a body that runs on to its end:
+    // a `break` that runs leaves the loop, but one that a raise before it
+    // skips does not, and `suppress` swallows that raise.
     expect(starts).toContain(bodyLine);
     expect(starts.includes(whileLine)).toBe(
       jump === 'continue' || (tail === 'pass' && header.startsWith('with')),

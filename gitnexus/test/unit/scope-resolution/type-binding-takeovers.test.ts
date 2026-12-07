@@ -202,9 +202,9 @@ describe('typeBindingTakeoverAt over many spans', () => {
     const small = reads(1000);
     const large = reads(2000);
     // Quadratic work reads about 4x as many positions for twice the spans
-    // (2,002,000 vs 8,004,000 by the linear scan: 2n + 2 reads per lookup,
-    // as a comparison `<` does not decide reads `startLine` twice); n log n
-    // reads just over 2x.
+    // (1,004,998 vs 4,009,998 by the linear scan: n^2 + 5n - 2 reads, one
+    // per bound of each earlier span as its `<` short-circuits, plus a few
+    // at the current and next span); n log n reads just over 2x.
     expect(large / small).toBeLessThan(2.5);
     expect(large).toBeLessThan(200_000);
   });

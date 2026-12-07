@@ -286,6 +286,8 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip)(
       ).toEqual([]);
     });
 
+    // Kotlin resolves a local of an enclosing scope before a member of an
+    // implicit receiver, so `user` in `memberRead` is the function's `KUser`.
     it('a member of a local object hides no local of the function around it', () => {
       if (result === undefined) throw new Error('pipeline did not run');
       const targets = getRelationships(result, 'CALLS')

@@ -1410,6 +1410,8 @@ function synthesizeKotlinLocalAssignmentBindings(
       }
       const prop = node;
       const inferred = inferKotlinPropertyType(prop, localTypes, returnTypes, classMembers);
+      // A class-body member ends with its class body, so it never reaches a
+      // read after the class in the enclosing function.
       const end = kotlinLocalScopeEnd(prop, fnNode, scopeNodes);
       // A member of a local class or object hides no local or parameter of
       // the function around it: a name resolves to the function's first.
