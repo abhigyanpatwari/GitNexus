@@ -344,7 +344,9 @@ function functionTypeSpelling(node: SyntaxNode): string {
   const types: string[] = [];
   for (const param of parameters.children) {
     if (param === null) continue;
-    if (param.type === '...' || param.type === 'variadic_parameter') {
+    // An ellipsis is an anonymous `...` token in one grammar and a named node
+    // in the other; its text is the same in both.
+    if (param.text === '...') {
       types.push('...');
     } else if (param.type.endsWith('parameter_declaration')) {
       const layers = declaratorLayers(param.childForFieldName('declarator'));

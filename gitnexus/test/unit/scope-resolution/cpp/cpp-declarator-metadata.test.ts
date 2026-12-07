@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { classifyCppParameterDeclaration } from '../../../../src/core/ingestion/languages/cpp/arity-metadata.js';
 import { getCppParser } from '../../../../src/core/ingestion/languages/cpp/query.js';
+import { getCParser } from '../../../../src/core/ingestion/languages/c/query.js';
 
 function parameterClasses(source: string) {
   const root = getCppParser().parse(source).rootNode;
@@ -68,5 +69,22 @@ template<class X> void removed(X&&) = delete;`);
     expect(pair.typeIdentity).not.toEqual(triple.typeIdentity);
     const [empty, explicitVoid] = parameterClasses('void f(int (*a)(), int (*b)(void));');
     expect(explicitVoid).toEqual(empty);
+  });
+
+  it('keeps an ellipsis in a function pointer type, from either grammar', () => {
+    // `...` is an anonymous token in one grammar and a named node in the other.
+    const source = 'void f(int (*log)(const char*, ...), int (*plain)(const char*));';
+    const [variadic, , plain] = parameterClasses(source);
+    expect(variadic.typeIdentity).toContain('...');
+    expect(variadic.typeIdentity).not.toEqual(plain.typeIdentity);
+
+    const fromC = getCParser()
+      .parse(source)
+      .rootNode.descendantsOfType('parameter_declaration')
+      .map((param) =>
+        classifyCppParameterDeclaration(param, param.childForFieldName('type')!.text),
+      );
+    expect(fromC[0]).toEqual(variadic);
+    expect(fromC[2]).toEqual(plain);
   });
 });
