@@ -22,6 +22,21 @@ function placeOf(failedPath: string, root: string): 'root' | 'under' | 'outside'
     : 'under';
 }
 
+/**
+ * Where `failedPath` lies relative to `root`, by its spelling or else by the
+ * root's real path while the root resolves: a root registered through a
+ * symlink still contains the real paths that reads under it report.
+ */
+async function placeUnderRoot(
+  failedPath: string,
+  root: string,
+): Promise<'root' | 'under' | 'outside'> {
+  const spelled = placeOf(failedPath, root);
+  if (spelled !== 'outside') return spelled;
+  const real = await fs.realpath(root).catch(() => undefined);
+  return real === undefined || real === path.resolve(root) ? spelled : placeOf(failedPath, real);
+}
+
 async function isLiveDirectory(root: string): Promise<boolean> {
   const stat = await fs.stat(root).catch(() => undefined);
   return stat?.isDirectory() === true;
@@ -34,13 +49,15 @@ async function isLiveDirectory(root: string): Promise<boolean> {
  * than a checkout that is gone or no longer a directory. Callers pass only
  * errors from their own reads under `root`, so an error that names no path is
  * taken to come from one; an error that names a path outside `root`, or `root`
- * itself, is not.
+ * itself, is not. A path counts as under `root` when it is spelled under it or
+ * under the real path `root` resolves to.
  */
 export async function missingUnderLiveRoot(error: unknown, root: string): Promise<boolean> {
   const code = fieldOf(error, 'code');
   if (typeof code !== 'string' || !MISSING_PATH_CODES.has(code)) return false;
   const failedPath = fieldOf(error, 'path');
-  if (typeof failedPath === 'string' && placeOf(failedPath, root) !== 'under') return false;
+  if (typeof failedPath === 'string' && (await placeUnderRoot(failedPath, root)) !== 'under')
+    return false;
   return isLiveDirectory(root);
 }
 
@@ -57,7 +74,9 @@ export async function markResolvedReadFault<T>(error: T, root: string): Promise<
   if (typeof code !== 'string' || !MISSING_PATH_CODES.has(code)) return markPathFault(error);
   const failedPath = fieldOf(error, 'path');
   const namesRoot =
-    code === 'EISDIR' && typeof failedPath === 'string' && placeOf(failedPath, root) === 'root';
+    code === 'EISDIR' &&
+    typeof failedPath === 'string' &&
+    (await placeUnderRoot(failedPath, root)) === 'root';
   const callers = namesRoot ? await isLiveDirectory(root) : await missingUnderLiveRoot(error, root);
   return callers ? markFault(error, 'client') : error;
 }

@@ -197,6 +197,45 @@ describe('sources that change under a rename plan', () => {
     }
   });
 
+  // A checkout registered through a symlink: the stat before writing reads the
+  // source's real path, so its error names a path under the root's real path.
+  it.for<[string, 'client' | 'server', (real: string) => Promise<void>]>([
+    ['the source', 'client', async () => {}],
+    ['the repository root', 'server', (real) => fs.rm(real, { recursive: true })],
+  ])(
+    'a source missing under a symlinked root because %s vanished is a %s fault',
+    async ([, expected, removeMore], ctx) => {
+      const real = root;
+      const link = `${real}-link`;
+      try {
+        await fs.symlink(real, link, process.platform === 'win32' ? 'junction' : 'dir');
+      } catch (error) {
+        if (!['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+        ctx.skip();
+      }
+      root = link;
+      const edited = path.join(real, 'a.ts');
+      const stat = fs.stat.bind(fs);
+      vi.spyOn(fs, 'stat').mockImplementation(async (...args: Parameters<typeof fs.stat>) => {
+        if (args[0] !== edited) return stat(...args);
+        await removeMore(real);
+        throw Object.assign(new Error(`ENOENT: injected, stat '${edited}'`), {
+          code: 'ENOENT',
+          path: edited,
+        });
+      });
+      try {
+        const { result, fault } = await applied();
+        expect(result.error).toMatch(/^ENOENT: /);
+        expect(fault).toBe(expected);
+      } finally {
+        vi.restoreAllMocks();
+        root = real;
+        await fs.rm(link, { force: true });
+      }
+    },
+  );
+
   // The rest use the real filesystem. Windows reports ENOENT for a path through
   // a file, where POSIX systems report ENOTDIR; the class must not depend on which.
   const throughAFile = process.platform === 'win32' ? 'ENOENT' : 'ENOTDIR';
