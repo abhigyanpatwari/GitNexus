@@ -57,6 +57,7 @@ import {
   type PipelineContext,
   type CommunitiesOutput,
   type ProcessesOutput,
+  type ParseOutput,
 } from './pipeline-phases/index.js';
 
 export interface PipelineOptions {
@@ -466,6 +467,7 @@ export const runPipelineFromRepo = async (
 
   // Extract final results for the PipelineResult contract
   const {
+    parserCoverage,
     totalFiles,
     usedWorkerPool,
     reparsedFileCount,
@@ -473,6 +475,7 @@ export const runPipelineFromRepo = async (
     parseCacheHitFileCount,
     unavailableScopeLanguageFiles,
   } = getPhaseOutput<{
+    parserCoverage: ParseOutput['parserCoverage'];
     totalFiles: number;
     usedWorkerPool: boolean;
     reparsedFileCount: number;
@@ -544,6 +547,7 @@ export const runPipelineFromRepo = async (
     unavailableScopeLanguageFiles,
     pdgEmitManifest,
     propertyInference,
+    parserCoverage,
     relationshipIntegrity: integrity.snapshot(),
   };
 

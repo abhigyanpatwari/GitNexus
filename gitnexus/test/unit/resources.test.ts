@@ -15,6 +15,7 @@ import {
   parseResourceUri,
   readResource,
 } from '../../src/mcp/resources.js';
+import { load as loadYaml } from 'js-yaml';
 import type { RepoMeta } from '../../src/storage/repo-manager.js';
 
 // Mock loadMeta so getContextResource doesn't hit the filesystem (#2438 fix).
@@ -417,6 +418,30 @@ describe('readResource', () => {
 // the staleness banner and stats always reflect the actual on-disk state.
 
 describe('context resource freshness after out-of-process analyze (#2438)', () => {
+  it('escapes filename-derived coverage extensions in YAML', async () => {
+    const extension = '.draft"old';
+    loadMetaMock.mockResolvedValue({
+      lastCommit: 'abc1234',
+      stats: {
+        parserCoverage: {
+          totalFiles: 1,
+          supportedFiles: 0,
+          unsupportedFiles: 1,
+          unsupportedByExtension: [{ extension, count: 1 }],
+          unavailableParserFiles: 0,
+          unavailableByLanguage: [],
+        },
+      },
+    });
+    const body = await readResource(
+      'gitnexus://repo/test-repo/context',
+      createMockBackend({ context: { projectName: 'test-repo', stats: {} } }),
+    );
+    expect((loadYaml(body) as any).parser_coverage.unsupported_by_extension[0].extension).toBe(
+      extension,
+    );
+  });
+
   beforeEach(() => {
     loadMetaMock.mockReset();
     loadMetaMock.mockResolvedValue(null); // default: no fresh meta
@@ -426,6 +451,32 @@ describe('context resource freshness after out-of-process analyze (#2438)', () =
     projectName: 'test-project',
     stats: { fileCount: 100, functionCount: 500, communityCount: 3, processCount: 10 },
   };
+
+  it('does not reuse cached coverage when fresh metadata has no measurement', async () => {
+    loadMetaMock.mockResolvedValue({
+      repoPath: '/tmp/test-repo',
+      lastCommit: 'current-head',
+      indexedAt: new Date().toISOString(),
+      stats: { files: 1, nodes: 2, processes: 0 },
+    });
+    const backend = createMockBackend({
+      context: {
+        ...CONTEXT,
+        parserCoverage: {
+          totalFiles: 2,
+          supportedFiles: 1,
+          unsupportedFiles: 1,
+          unsupportedByExtension: [{ extension: '.sh', count: 1 }],
+          unavailableParserFiles: 0,
+          unavailableByLanguage: [],
+        },
+      },
+    });
+    const body = await readResource('gitnexus://repo/test-repo/context', backend);
+    const resource = loadYaml(body) as { stats: { files: number }; parser_coverage?: unknown };
+    expect(resource.stats.files).toBe(1);
+    expect(resource.parser_coverage).toBeUndefined();
+  });
 
   it('uses fresh lastCommit from disk meta for staleness check', async () => {
     // Simulate: the cached handle has an old commit, but the on-disk meta has

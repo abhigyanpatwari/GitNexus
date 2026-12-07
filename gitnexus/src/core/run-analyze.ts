@@ -833,6 +833,7 @@ export interface AnalyzeResult {
     communities?: number;
     processes?: number;
     embeddings?: number;
+    parserCoverage?: import('../types/pipeline.js').ParserCoverage;
   };
   alreadyUpToDate?: boolean;
   /**
@@ -6065,6 +6066,7 @@ async function runFullAnalysisInner(
         processes:
           pipelineResult.processResult?.stats.totalProcesses ?? existingMeta?.stats?.processes,
         embeddings: persistedEmbeddingCount,
+        parserCoverage: pipelineResult.parserCoverage,
       },
       capabilities: {
         graph: { provider: 'ladybugdb', status: runtimeCapabilities.graph },

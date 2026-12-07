@@ -18,6 +18,8 @@
 
 import type { PipelinePhase, PipelineContext, PhaseResult } from './types.js';
 import { getPhaseOutput } from './types.js';
+import type { MarkdownOutput } from './markdown.js';
+import type { CobolOutput } from './cobol.js';
 import type { StructureOutput } from './structure.js';
 import type { BindingAccumulator } from '../binding-accumulator.js';
 import type { ParsedFile, SupportedLanguages } from 'gitnexus-shared';
@@ -31,6 +33,7 @@ import type {
 } from '../workers/parse-worker.js';
 import { runChunkedParseAndResolve } from './parse-impl.js';
 import type { MutableSemanticModel } from '../model/index.js';
+import type { ParserCoverage } from '../../../types/pipeline.js';
 import type { FetchWrapperCall } from '../route-extractors/fetch-wrapper.js';
 import type { ModuleConstants } from '../route-extractors/constant-resolver.js';
 
@@ -88,6 +91,8 @@ export interface ParseOutput {
    * costing ~58s on a 1000-file repo).
    */
   readonly parsedFiles: readonly ParsedFile[];
+  /** Parser coverage — parsed vs skipped (unsupported extension or unavailable parser) */
+  readonly parserCoverage: ParserCoverage;
   /**
    * Content-derived language decisions for files such as `.h` whose extension
    * is ambiguous. Scope resolution reuses this result rather than rereading
@@ -133,6 +138,11 @@ export const parsePhase: PipelinePhase<ParseOutput> = {
     const { scannedFiles, allPaths, allPathSet, totalFiles, resolutionConfigs } =
       getPhaseOutput<StructureOutput>(deps, 'structure');
 
+    const standalonePaths = new Set([
+      ...getPhaseOutput<MarkdownOutput>(deps, 'markdown').supportedFilePaths,
+      ...getPhaseOutput<CobolOutput>(deps, 'cobol').supportedFilePaths,
+    ]);
+
     const result = await runChunkedParseAndResolve(
       ctx.graph,
       scannedFiles,
@@ -144,6 +154,7 @@ export const parsePhase: PipelinePhase<ParseOutput> = {
       ctx.options,
       resolutionConfigs,
       ctx.recordSourceHash,
+      standalonePaths,
     );
 
     return {
