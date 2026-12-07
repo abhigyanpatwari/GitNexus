@@ -49,6 +49,7 @@ import { getJsParser, getJsScopeQuery, jsCachedTreeMatchesGrammar } from './quer
 import { computeTsArityMetadata } from '../typescript/arity-metadata.js';
 import { synthesizeTsReceiverBinding } from '../typescript/receiver-binding.js';
 import {
+  JS_IDENT_PART,
   collectObjectPatternFields,
   emitCarrierGroup,
   emitDirectParamBinding,
@@ -259,7 +260,12 @@ interface JsDocParam {
   readonly type: string;
 }
 
-const JSDOC_PARAM_PATH_RE = /^\[?\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)(?:\s*=[^\]]*)?\]?/;
+const JSDOC_PARAM_DOTTED = `${JS_IDENT_PART}(?:\\.${JS_IDENT_PART})*`;
+const JSDOC_PARAM_PATH_RE = new RegExp(
+  `^(?:\\[\\s*(${JSDOC_PARAM_DOTTED})\\s*(?:=[^\\]]*)?\\]|(${JSDOC_PARAM_DOTTED}))(?=\\s|$)`,
+  'u',
+);
+const RECORD_KEY_RE = new RegExp(`^(${JS_IDENT_PART})\\??\\s*:`, 'u');
 
 function hasValidBraceCloseFollow(text: string, closeIdx: number): boolean {
   let after = closeIdx + 1;
@@ -307,7 +313,7 @@ function parseJsDocParams(text: string): readonly JsDocParam[] {
     const nameMatch = JSDOC_PARAM_PATH_RE.exec(afterWs);
     if (nameMatch === null) continue;
 
-    const parts = nameMatch[1].split('.');
+    const parts = (nameMatch[1] ?? nameMatch[2]).split('.');
     results.push({
       type: extracted.content,
       name: parts[0],
@@ -358,7 +364,7 @@ function readNextRecordEntry(
   while (i < inner.length && /[\s,;]/.test(inner[i])) i++;
   if (i >= inner.length) return null;
 
-  const keyMatch = /^([A-Za-z_$][\w$]*)\??\s*:/.exec(inner.slice(i));
+  const keyMatch = RECORD_KEY_RE.exec(inner.slice(i));
   if (keyMatch === null) return null;
   i += keyMatch[0].length;
   while (i < inner.length && /\s/.test(inner[i])) i++;

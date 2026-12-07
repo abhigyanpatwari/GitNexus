@@ -200,6 +200,11 @@ export function jsFromOptionalJsDocDotted({ address }) {
   address.save();
 }
 
+/** @param {Address} opts.café */
+export function jsFromUnicodeJsDocPath({ café }) {
+  café.save();
+}
+
 /**
  * @param {Object} opts
  * @param {Address} opts.address
@@ -270,6 +275,10 @@ export function jsFromUntypedControl({ address }) {
       'Method:models.js:Address.save#0',
     );
     expect(callTargets('jsFromOptionalJsDocDotted')).toContain('Method:models.js:Address.save#0');
+  });
+
+  it('resolves JSDoc destructured param with Unicode field path: @param {Address} opts.café', () => {
+    expect(callTargets('jsFromUnicodeJsDocPath')).toContain('Method:models.js:Address.save#0');
   });
 
   it('resolves JSDoc dotted destructured param: @param {Address} opts.address', () => {

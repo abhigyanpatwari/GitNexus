@@ -31,7 +31,8 @@ const UNINFORMATIVE_DESTRUCTURE_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 const NON_OBJECT_UTILITY_RE = /^(?:Partial|Required|Pick|Omit|Record)<.+>$/;
-const SIMPLE_IDENT_RE = /^[$_\p{ID_Start}][$\p{ID_Continue}]*$/u;
+export const JS_IDENT_PART = '[$_\\p{ID_Start}][$\\p{ID_Continue}]*';
+const SIMPLE_IDENT_RE = new RegExp(`^${JS_IDENT_PART}$`, 'u');
 
 export interface DestructuredParamField {
   readonly path: readonly string[];

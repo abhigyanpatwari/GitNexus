@@ -318,4 +318,44 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
     expect(new Set(carriers.map((c) => c.name)).size).toBe(2);
     expect(carriers[1].constructor).toBe(true);
   });
+
+  it('supports Unicode JSDoc parameter paths and record keys while rejecting boundary-broken tokens', () => {
+    const src = `
+      /**
+       * @param {Address} opts.café
+       * @param {Profile} [opts.naïve={}]
+       * @param {{ rösti: Dish }} dishOpts
+       */
+      function unicodeOk({ café, naïve }, { rösti }) {}
+
+      /**
+       * @param {Address} opts.caf-bar
+       * @param {Address} [opts.unclosed
+       */
+      function malformedPath({ caf, unclosed }) {}
+    `;
+    const bindings = typeBindings(emitJsScopeCaptures(src, 'sample.js'));
+    expect(bindings).toContainEqual({
+      name: 'café',
+      type: 'Address',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: 'naïve',
+      type: 'Profile',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings).toContainEqual({
+      name: 'rösti',
+      type: 'Dish',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings.some((b) => b.name === 'caf' || b.name === 'unclosed')).toBe(false);
+  });
 });
