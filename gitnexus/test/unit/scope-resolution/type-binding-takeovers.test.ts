@@ -165,17 +165,6 @@ describe('typeBindingTakeoverAt over many spans', () => {
     expect(typeBindingAt(scope, 'l', at(4))).toBeUndefined();
   });
 
-  it('re-indexes a list whose spans changed in place', () => {
-    const takeovers: TypeBindingTakeover[] = [
-      { from: at(3), until: at(5), declaration, type: user },
-    ];
-    const scope = { typeBindingTakeovers: new Map([['l', takeovers]]) };
-    expect(typeBindingTakeoverAt(scope, 'l', at(4))).toBe(takeovers[0]);
-    takeovers[0] = { from: at(8), declaration, type: user };
-    expect(typeBindingTakeoverAt(scope, 'l', at(4))).toBeUndefined();
-    expect(typeBindingTakeoverAt(scope, 'l', at(9))).toBe(takeovers[0]);
-  });
-
   it('does near-linear work for a lookup at each of n successive spans', () => {
     /** Span-position reads for n successive takeovers, one lookup inside each. */
     const reads = (n: number): number => {

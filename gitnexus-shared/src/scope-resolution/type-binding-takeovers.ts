@@ -22,16 +22,9 @@ export function typeBindingTakeoverAt(
   if (position === undefined) return undefined;
   const takeovers = scope.typeBindingTakeovers?.get(name);
   if (takeovers === undefined) return undefined;
-  let index = ownerIndexOf(takeovers, false);
+  const index = ownerIndexOf(takeovers);
   if (index === undefined) return scanOwner(takeovers, position);
-  let owner = ownerAt(index, position);
-  // Entries are replaced only by copies that keep their span (inference
-  // types them); a changed span means the list was rebuilt in place.
-  if (owner >= 0 && !sameSpan(index, takeovers, owner)) {
-    index = ownerIndexOf(takeovers, true);
-    if (index === undefined) return scanOwner(takeovers, position);
-    owner = ownerAt(index, position);
-  }
+  const owner = ownerAt(index, position);
   // Read the entry live: inference replaces an entry with a typed copy of it.
   return owner < 0 ? undefined : takeovers[owner];
 }
@@ -79,7 +72,6 @@ function scanOwner(
  */
 interface OwnerIndex {
   readonly length: number;
-  readonly spans: readonly (readonly [SourcePosition, SourcePosition | undefined])[];
   readonly boundaries: readonly SourcePosition[];
   readonly owners: readonly number[];
 }
@@ -87,30 +79,20 @@ interface OwnerIndex {
 const ownerIndexes = new WeakMap<readonly TypeBindingTakeover[], OwnerIndex | null>();
 
 /**
- * The cached index of `takeovers`, rebuilt when its length changed or on
- * `rebuild`. `undefined` for a list not ordered by `from`.
+ * The cached index of `takeovers`, rebuilt when its length changed.
+ * `undefined` for a list not ordered by `from`.
+ *
+ * A list's spans never change once it is built: inference only replaces an
+ * entry with a copy that keeps its `from` and `until` (it sets `type`), so an
+ * index stays valid for the entries' spans and reads their types live.
  */
-function ownerIndexOf(
-  takeovers: readonly TypeBindingTakeover[],
-  rebuild: boolean,
-): OwnerIndex | undefined {
+function ownerIndexOf(takeovers: readonly TypeBindingTakeover[]): OwnerIndex | undefined {
   const cached = ownerIndexes.get(takeovers);
-  if (!rebuild && cached === null) return undefined;
-  if (!rebuild && cached !== undefined && cached !== null && cached.length === takeovers.length) {
-    return cached;
-  }
+  if (cached === null) return undefined;
+  if (cached !== undefined && cached.length === takeovers.length) return cached;
   const built = buildOwnerIndex(takeovers);
   ownerIndexes.set(takeovers, built ?? null);
   return built;
-}
-
-function sameSpan(
-  index: OwnerIndex,
-  takeovers: readonly TypeBindingTakeover[],
-  at: number,
-): boolean {
-  const [from, until] = index.spans[at];
-  return takeovers[at].from === from && takeovers[at].until === until;
 }
 
 function comparePositions(a: SourcePosition, b: SourcePosition): number {
@@ -174,7 +156,6 @@ function buildOwnerIndex(takeovers: readonly TypeBindingTakeover[]): OwnerIndex 
   }
   return {
     length: takeovers.length,
-    spans: takeovers.map((takeover) => [takeover.from, takeover.until] as const),
     boundaries,
     owners,
   };
