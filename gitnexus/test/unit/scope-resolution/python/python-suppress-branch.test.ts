@@ -53,6 +53,20 @@ describe('Python `contextlib.suppress` branches (#4483)', () => {
       'from contextlib import suppress\nwith make_manager() as suppress: pass',
       'suppress(ValueError)',
     ],
+    // A `with` target is an expression: its tuples and lists bind each name.
+    [
+      'from contextlib import suppress\nwith make_manager() as (first, suppress): pass',
+      'suppress(ValueError)',
+    ],
+    [
+      'from contextlib import suppress\nwith make_manager() as [first, *suppress]: pass',
+      'suppress(ValueError)',
+    ],
+    [
+      'import contextlib\nwith make_manager() as (first, (second, contextlib)): pass',
+      'contextlib.suppress(ValueError)',
+    ],
+    ['from contextlib import suppress\ndel (first, suppress)', 'suppress(ValueError)'],
     [
       'from contextlib import suppress\ntry:\n    pass\nexcept ValueError as suppress:\n    pass',
       'suppress(ValueError)',
@@ -72,6 +86,9 @@ describe('Python `contextlib.suppress` branches (#4483)', () => {
   it.each([
     ['a comprehension target', '[suppress for suppress in managers]'],
     ['a lambda parameter', 'f = lambda suppress: suppress'],
+    // Read, not bound: a tuple the `with` evaluates, and one `del` reads into.
+    ['a `with` value tuple', 'with make_manager((first, suppress)) as other: pass'],
+    ['a `del` subscript', 'del table[(first, suppress)]'],
   ])('keeps the import past %s, which binds only inside itself', (_label, statement) => {
     expect(untypedAfterWith(`from contextlib import suppress\n${statement}`, 'suppress(E)')).toBe(
       true,

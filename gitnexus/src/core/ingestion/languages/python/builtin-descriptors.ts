@@ -67,6 +67,9 @@ const COMPREHENSIONS = new Set([
   'dictionary_comprehension',
   'generator_expression',
 ]);
+// A `with ... as` target and a `del` operand are expressions: their tuples,
+// lists and starred names parse as `tuple`, `list` and `list_splat`. The
+// field each walk ends at decides whether the name is bound.
 const TARGET_WRAPPERS = new Set([
   'pattern_list',
   'tuple_pattern',
@@ -76,6 +79,9 @@ const TARGET_WRAPPERS = new Set([
   'as_pattern_target',
   'expression_list',
   'parenthesized_expression',
+  'tuple',
+  'list',
+  'list_splat',
 ]);
 /** Simple statements whose effect always happens once execution reaches them. */
 const SIMPLE_STATEMENTS = new Set([
