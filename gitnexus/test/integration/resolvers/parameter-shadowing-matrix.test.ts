@@ -939,6 +939,10 @@ class HGlobal { public function before() {} public function after() {} public fu
 $gx = new HGlobal();
 function untypedOwner(Address $gx, bool $c) { if ($c) { $gx = new HUser(); } $gx->after(); }
 function untypedForeachOwner(Address $gx, array $xs) { foreach ($xs as $gx) { $gx->save(); } $gx->after(); }
+class StaticHost {
+  public function save() {}
+  public function viaClosure() { $f = function () { $this->save(); }; }
+}
 `;
 const phpM = (name: string) => `Method:${PHP_FILE}:${name}#0`;
 
@@ -2214,6 +2218,13 @@ const CASES: readonly LanguageCase[] = [
         name: 'foreach-this-promoted-param-element-type',
         callerId: `Method:${PHP_FILE}:PromotedTeam.__construct#2`,
         targets: [phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        // A closure binds the method's `$this`.
+        name: 'closure-reads-method-this',
+        callerId: `Function:${PHP_FILE}:StaticHost.viaClosure.$f@100:33`,
+        targets: [phpM('StaticHost.save')],
         status: 'resolves',
       },
       {

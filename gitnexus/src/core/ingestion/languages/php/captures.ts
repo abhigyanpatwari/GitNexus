@@ -909,7 +909,8 @@ const PHP_REBINDING_NODE_TYPES: readonly string[] = [
  * binds, except its own `global` and `use` names and `$this`. An arrow
  * function reads the enclosing variables by value, so it hides only the names
  * it binds itself (its parameters). Names no enclosing scope binds stay off
- * the list, so a receiver nothing could type keeps its fallbacks.
+ * the list, so a receiver nothing could type keeps its fallbacks. A `static`
+ * closure or arrow function has no `$this`, so it also lists `$this`.
  */
 function phpHiddenOuterVariables(root: SyntaxNode): ReadonlyMap<number, readonly string[]> {
   const hidden = new Map<number, readonly string[]>();
@@ -954,6 +955,11 @@ function phpHiddenOuterVariables(root: SyntaxNode): ReadonlyMap<number, readonly
     const outer = visible.get(scopeOf(callable)) ?? new Set<string>();
     const own = bound.get(callable.id) ?? new Set<string>();
     const names: string[] = [];
+    // A `static` closure or arrow function has no `$this`, even inside an
+    // instance method.
+    const isStatic =
+      (callable.type === 'anonymous_function' || callable.type === 'arrow_function') &&
+      callable.namedChildren.some((child) => child.type === 'static_modifier');
     if (callable.type === 'arrow_function') {
       for (const name of own) if (outer.has(name)) names.push(name);
     } else {
@@ -961,6 +967,7 @@ function phpHiddenOuterVariables(root: SyntaxNode): ReadonlyMap<number, readonly
       for (const name of outer)
         if (name !== '$this' && excluded?.has(name) !== true) names.push(name);
     }
+    if (isStatic && !names.includes('$this')) names.push('$this');
     if (names.length > 0) hidden.set(callable.id, names.sort());
     visible.set(callable.id, own.size === 0 ? outer : new Set([...outer, ...own]));
   }
