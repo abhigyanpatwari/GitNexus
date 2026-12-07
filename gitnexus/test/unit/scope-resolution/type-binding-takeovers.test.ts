@@ -90,3 +90,110 @@ describe('typeBindingAt', () => {
     expect(typeBindingAt(bounded, 'm', at(6))).toBeUndefined();
   });
 });
+
+describe('typeBindingTakeoverAt over many spans', () => {
+  /** The owner as the linear scan picks it: the latest span holding the position. */
+  const scan = (
+    takeovers: readonly TypeBindingTakeover[],
+    position: { startLine: number; startCol: number },
+  ): TypeBindingTakeover | undefined => {
+    const before = (a: typeof position, b: typeof position) =>
+      a.startLine < b.startLine || (a.startLine === b.startLine && a.startCol <= b.startCol);
+    let owner: TypeBindingTakeover | undefined;
+    for (const takeover of takeovers) {
+      if (!before(takeover.from, position)) break;
+      if (takeover.until === undefined || !before(takeover.until, position)) owner = takeover;
+    }
+    return owner;
+  };
+
+  it('picks the owner the linear scan picks, for nested, overlapping and shared boundaries', () => {
+    // A deterministic generator: spans start in order and end anywhere after.
+    let seed = 7;
+    const next = (bound: number) => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return seed % bound;
+    };
+    for (let round = 0; round < 50; round++) {
+      const takeovers: TypeBindingTakeover[] = [];
+      let line = 1;
+      for (let i = 0; i < 12; i++) {
+        line += next(3);
+        const from = at(line, next(3));
+        const until = next(4) === 0 ? undefined : at(line + next(6), next(3));
+        takeovers.push({
+          from,
+          ...(until === undefined ? {} : { until }),
+          declaration,
+          type: user,
+        });
+      }
+      const scope = { typeBindingTakeovers: new Map([['l', takeovers]]) };
+      for (let l = 0; l <= line + 7; l++) {
+        for (let c = 0; c < 4; c++) {
+          expect(typeBindingTakeoverAt(scope, 'l', at(l, c))).toBe(scan(takeovers, at(l, c)));
+        }
+      }
+    }
+  });
+
+  it('reads the live entry after inference replaces it with a typed copy', () => {
+    const takeovers: TypeBindingTakeover[] = [
+      { from: at(3), declaration },
+      { from: at(5), until: at(7), declaration },
+    ];
+    const scope = {
+      typeBindings: new Map([['l', parameter]]),
+      typeBindingTakeovers: new Map([['l', takeovers]]),
+    };
+    expect(typeBindingAt(scope, 'l', at(6))).toBeUndefined();
+    takeovers[1] = { ...takeovers[1], type: user };
+    expect(typeBindingAt(scope, 'l', at(6))).toBe(user);
+    expect(typeBindingAt(scope, 'l', at(4))).toBeUndefined();
+  });
+
+  it('re-indexes a list whose spans changed in place', () => {
+    const takeovers: TypeBindingTakeover[] = [
+      { from: at(3), until: at(5), declaration, type: user },
+    ];
+    const scope = { typeBindingTakeovers: new Map([['l', takeovers]]) };
+    expect(typeBindingTakeoverAt(scope, 'l', at(4))).toBe(takeovers[0]);
+    takeovers[0] = { from: at(8), declaration, type: user };
+    expect(typeBindingTakeoverAt(scope, 'l', at(4))).toBeUndefined();
+    expect(typeBindingTakeoverAt(scope, 'l', at(9))).toBe(takeovers[0]);
+  });
+
+  it('does near-linear work for a lookup at each of n successive spans', () => {
+    /** Span-position reads for n successive takeovers, one lookup inside each. */
+    const reads = (n: number): number => {
+      let count = 0;
+      const counted = (startLine: number) => ({
+        get startLine() {
+          count++;
+          return startLine;
+        },
+        startCol: 0,
+      });
+      const takeovers: TypeBindingTakeover[] = [];
+      for (let i = 0; i < n; i++) {
+        takeovers.push({
+          from: counted(2 * i + 1),
+          until: counted(2 * i + 2),
+          declaration,
+          type: user,
+        });
+      }
+      const scope = { typeBindingTakeovers: new Map([['l', takeovers]]) };
+      for (let i = 0; i < n; i++) {
+        expect(typeBindingTakeoverAt(scope, 'l', at(2 * i + 1))).toBe(takeovers[i]);
+      }
+      return count;
+    };
+    const small = reads(1000);
+    const large = reads(2000);
+    // Quadratic work reads about 4x as many positions for twice the spans
+    // (501,499 vs 2,002,999 by the linear scan); n log n reads just over 2x.
+    expect(large / small).toBeLessThan(2.5);
+    expect(large).toBeLessThan(200_000);
+  });
+});
