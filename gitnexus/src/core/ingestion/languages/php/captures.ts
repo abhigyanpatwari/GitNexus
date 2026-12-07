@@ -2182,7 +2182,8 @@ const PHP_ASSIGNMENTS: ReadonlySet<string> = new Set([
 
 /**
  * `node` writes the variable `name`: an assignment to it (or to a
- * destructuring target holding it), a `foreach` value, or a `catch` variable.
+ * destructuring target holding it), a `foreach` value, a `catch` variable, or
+ * an `unset($name)` (which leaves it undefined, not `unset($name->p)`).
  * A closure, arrow function or class nested in `node` writes only its own
  * variables, and only when called.
  */
@@ -2199,7 +2200,7 @@ function phpWritesVariable(node: SyntaxNode, name: string): boolean {
   if (holder === null) return false;
   if (PHP_ASSIGNMENTS.has(holder.type)) return holder.childForFieldName('left')?.id === target.id;
   if (holder.type === 'foreach_statement') return holder.firstNamedChild?.id !== target.id;
-  return holder.type === 'catch_clause';
+  return holder.type === 'catch_clause' || holder.type === 'unset_statement';
 }
 
 /**

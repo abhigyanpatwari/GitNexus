@@ -943,6 +943,7 @@ class StaticHost {
   public function save() {}
   public function viaClosure() { $f = function () { $this->save(); }; }
 }
+function joinUnset(Address $l, bool $c) { if ($c) { $l = new HUser(); unset($l); } else { $l = new HUser(); } $l->save(); }
 `;
 const phpM = (name: string) => `Method:${PHP_FILE}:${name}#0`;
 
@@ -1907,6 +1908,14 @@ const CASES: readonly LanguageCase[] = [
         // No `else`: the parameter still holds when neither arm runs.
         name: 'elseif-without-else-join-untyped',
         callerId: `Function:${PHP_FILE}:joinNoElse`,
+        targets: [`Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // An arm that unsets the name after constructing into it does not end
+        // with that construction: the name is undefined on that path.
+        name: 'exhaustive-join-unset-arm-untyped',
+        callerId: `Function:${PHP_FILE}:joinUnset`,
         targets: [`Class:${PHP_FILE}:HUser`],
         status: 'resolves',
       },

@@ -298,7 +298,11 @@ describe('Kotlin locals typed from the value they read (#4483)', () => {
       'fun f(x: A?) { val x = when { x != null -> x; else -> return } }',
       'A',
     ],
-    ['an if whose branches agree', 'fun f(x: A, a: B, b: B?) { val x = if (c) a else b }', 'B'],
+    [
+      'an if whose branches agree up to nullability',
+      'fun f(x: A, a: B, b: B?) { val x = if (c) a else b }',
+      'B',
+    ],
     [
       'an if with a null branch',
       'fun f(x: A, a: B) { val x = if (c) { log(); a } else null }',
