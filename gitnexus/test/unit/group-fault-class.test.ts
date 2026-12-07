@@ -18,6 +18,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createMCPServer, MCP_FAULT_META_KEY } from '../../src/mcp/server.js';
+import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { BRIDGE_SCHEMA_VERSION } from '../../src/core/group/bridge-schema.js';
 
 // Fails the next read of a group.yaml with an injected error code, so each code
@@ -447,6 +448,46 @@ describe('group service fault classes', () => {
       status: 'error',
       error: expect.stringMatching(/^No bridge\.lbug/),
     });
+    expect(meta?.[MCP_FAULT_META_KEY]).toBe('server');
+  });
+
+  /** Both endpoints resolve in the frontend member only, so the trace stays in that repo. */
+  const endpointsInFrontend = async (handle: { id: string }, query: { name?: string }) =>
+    handle.id === 'test-frontend'
+      ? symbolIn(`${handle.id}:${query.name}`)
+      : { kind: 'not_found' as const };
+
+  // The segment runs through LocalBackend's own trace, whose graph read fails:
+  // the trace answers not_found, and the failed read is the only sign of it.
+  it('a same-repo segment whose graph read fails gives a not_found result the server class', async () => {
+    const backend = new LocalBackend();
+    const internals = backend as unknown as {
+      _traceImpl: () => Promise<unknown>;
+      traceForGroup: NonNullable<GroupToolPort['trace']>;
+    };
+    vi.spyOn(internals, '_traceImpl').mockRejectedValue(new Error('graph read failed'));
+    const { result, meta } = await traceThroughServer(async () => {}, {
+      resolveRepo: reachableBackend,
+      trace: (handle, params) => internals.traceForGroup(handle, params),
+      resolveSymbol: vi.fn(endpointsInFrontend),
+    });
+    expect(internals._traceImpl).toHaveBeenCalled();
+    expect(result).toMatchObject({ status: 'not_found' });
+    expect(result).not.toHaveProperty('error');
+    expect(meta?.[MCP_FAULT_META_KEY]).toBe('server');
+  });
+
+  it('a member whose symbol lookup fails gives an ok result the server class', async () => {
+    const { result, meta } = await traceThroughServer(async () => {}, {
+      resolveRepo: reachableBackend,
+      trace: vi.fn(async () => ({ status: 'ok', hops: [], edges: [] })),
+      resolveSymbol: vi.fn(async (handle: { id: string }, query: { name?: string }) => {
+        if (handle.id === 'test-backend') throw new Error('symbol lookup failed');
+        return endpointsInFrontend(handle, query);
+      }),
+    });
+    expect(result).toMatchObject({ status: 'ok' });
+    expect(result).not.toHaveProperty('error');
     expect(meta?.[MCP_FAULT_META_KEY]).toBe('server');
   });
 
