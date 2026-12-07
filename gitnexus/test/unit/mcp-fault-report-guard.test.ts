@@ -161,8 +161,32 @@ function hasErrorKey(object: Node): boolean {
     if (member.type !== 'pair') return false;
     const key = member.childForFieldName('key');
     if (key?.type === 'property_identifier') return key.text === 'error';
-    return key?.type === 'string' && key.text.slice(1, -1) === 'error';
+    return key?.type === 'string' && stringValue(key) === 'error';
   });
+}
+
+const SIMPLE_ESCAPES: Record<string, string> = {
+  b: '\b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+  v: '\v',
+  '0': '\0',
+};
+
+/** The value of a string literal node, its escape sequences decoded. */
+function stringValue(literal: Node): string {
+  return literal.namedChildren
+    .map((part) => {
+      if (part.type !== 'escape_sequence') return part.text;
+      const hex = /^\\(?:u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))$/.exec(part.text);
+      if (hex) return String.fromCodePoint(Number.parseInt(hex[1] ?? hex[2] ?? hex[3], 16));
+      const escaped = part.text.slice(1);
+      if (/^(?:\r?\n|\r|\u2028|\u2029)$/.test(escaped)) return '';
+      return SIMPLE_ESCAPES[escaped] ?? escaped;
+    })
+    .join('');
 }
 
 function isReport(node: Node): boolean {
@@ -307,6 +331,11 @@ describe('MCP fault report guard', () => {
       "async function ay() { try { await x(); } catch (e) { return xs.map((v) => { reportFault('server'); return { error: v }; }); } }",
       // A comment is not an argument: the callback after it is still the handler.
       'const az = p.then((v) => v, /* rejected */ (e) => ({ error: e }));',
+      // A quoted key counts by its value, escape sequences decoded.
+      "async function ba() { try { await x(); } catch (e) { return { '\\u0065rror': e }; } }",
+      'async function bb() { try { await x(); } catch (e) { return { "\\x65rror": e }; } }',
+      "async function bc() { try { await x(); } catch (e) { return { '\\u{65}rror': e }; } }",
+      "async function bd() { try { await x(); } catch (e) { return { 'e\\rror': e }; } }",
     ].join('\n');
     expect(catchToResultSites('fixture.ts', src)).toEqual([
       { location: 'fixture.ts:1', reports: false },
@@ -354,6 +383,9 @@ describe('MCP fault report guard', () => {
       { location: 'fixture.ts:50', reports: true },
       { location: 'fixture.ts:51', reports: true },
       { location: 'fixture.ts:52', reports: false },
+      { location: 'fixture.ts:53', reports: false },
+      { location: 'fixture.ts:54', reports: false },
+      { location: 'fixture.ts:55', reports: false },
     ]);
   });
 
