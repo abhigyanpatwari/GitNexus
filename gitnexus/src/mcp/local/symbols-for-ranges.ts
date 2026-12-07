@@ -537,16 +537,34 @@ interface AssociationBudget {
   readonly cap: number;
 }
 
+type PrimaryHit = { row: SymbolRow; enclosing: SymbolRow[] };
+
+function countDuplicateRangeKeys(
+  ranges: readonly RangeRequest[],
+  resolutions: ReadonlyMap<string, PathResolution>,
+): Set<string> {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const range of ranges) {
+    const resolution = resolutions.get(range.filePath);
+    if (!resolution || !('indexedPath' in resolution)) continue;
+    const key = `${resolution.indexedPath}\0${toZeroBasedLine(range.startLine)}\0${toZeroBasedLine(range.endLine)}`;
+    if (seen.has(key)) duplicates.add(key);
+    else seen.add(key);
+  }
+  return duplicates;
+}
+
 function recordPrimaryHits(
   matches: Map<string, Match>,
-  primary: readonly { row: SymbolRow; enclosing: SymbolRow[] }[],
+  primary: readonly PrimaryHit[] | number,
   range: RangeRequest,
   lo: number,
   hi: number,
   budget: AssociationBudget,
 ): void {
-  if (budget.kept >= budget.cap) {
-    budget.total += primary.length;
+  if (typeof primary === 'number' || budget.kept >= budget.cap) {
+    budget.total += typeof primary === 'number' ? primary : primary.length;
     return;
   }
   for (const { row, enclosing } of primary) {
@@ -591,20 +609,31 @@ export function matchRangesToSymbols(
   const seenSymbolIds = new Set<string>();
   const unmatched: UnmatchedRange[] = [];
   const budget: AssociationBudget = { kept: 0, total: 0, cap: maxMatchedRanges };
-  // Cache primary hits per `(indexedPath, lo, hi)` so duplicate ranges do not
-  // repeat the overlap and own-lines work.
-  const primaryCache = new Map<string, { row: SymbolRow; enclosing: SymbolRow[] }[] | null>();
+  // Only cache `(indexedPath, lo, hi)` keys that appear more than once, and
+  // bound total cached entries to `maxMatchedRanges` (storing count-only once
+  // the association budget is exhausted) so distinct ranges retain zero arrays.
+  const duplicateKeys = countDuplicateRangeKeys(ranges, resolutions);
+  const primaryCache = new Map<string, PrimaryHit[] | number | null>();
+  let cachedEntries = 0;
   const lookupPrimary = (indexedPath: string, lo: number, hi: number) => {
     const cacheKey = `${indexedPath}\0${lo}\0${hi}`;
     const cached = primaryCache.get(cacheKey);
     if (cached !== undefined) return cached;
     const hits = hitsIn(indexedByPath.get(indexedPath), lo, hi);
-    const primary = hits.length === 0 ? null : primaryHits(hits, lo, hi, budget.kept < budget.cap);
-    primaryCache.set(cacheKey, primary);
-    // Track every distinct matched symbol id once per unique range so
-    // `totalSymbols` remains exact even after `budget.cap` stops adding rows.
+    const needEnclosing = budget.kept < budget.cap;
+    const primary = hits.length === 0 ? null : primaryHits(hits, lo, hi, needEnclosing);
     if (primary !== null) {
       for (const { row } of primary) seenSymbolIds.add(row.id);
+    }
+    if (duplicateKeys.has(cacheKey)) {
+      if (primary === null) {
+        primaryCache.set(cacheKey, null);
+      } else if (!needEnclosing) {
+        primaryCache.set(cacheKey, primary.length);
+      } else if (cachedEntries + primary.length <= maxMatchedRanges) {
+        cachedEntries += primary.length;
+        primaryCache.set(cacheKey, primary);
+      }
     }
     return primary;
   };
