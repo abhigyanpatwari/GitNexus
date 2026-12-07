@@ -79,4 +79,63 @@ describe('incremental resolution groups', () => {
   ])('reports whether a repository with %s has a resolution group', (_label, paths, expected) => {
     expect(hasResolutionGroups(paths)).toBe(expected);
   });
+
+  describe('build configuration read by a resolver (#4531)', () => {
+    const repo = [
+      'tsconfig.json',
+      'web/app.ts',
+      'web/legacy.js',
+      'web/View.vue',
+      'go.mod',
+      'cmd/main.go',
+      'util/util.go',
+      'composer.json',
+      'src/Client.php',
+      'models/Foo.py',
+      'README.md',
+    ];
+    const jsFamily = ['web/app.ts', 'web/legacy.js', 'web/View.vue'];
+    const goFiles = ['cmd/main.go', 'util/util.go'];
+
+    it.each([
+      ['tsconfig.json', jsFamily],
+      ['packages/app/tsconfig.app.json', jsFamily],
+      ['jsconfig.json', jsFamily],
+      ['packages/utils/package.json', jsFamily],
+      ['pnpm-workspace.yaml', jsFamily],
+      ['go.mod', goFiles],
+      ['go.work', goFiles],
+      ['composer.json', ['src/Client.php']],
+    ])('makes every file of the reading providers a candidate when %s changes', (config, files) => {
+      expect(collectResolutionGroupFiles([config], repo)).toEqual(new Set(files));
+    });
+
+    it('treats a deleted config file like a changed one', () => {
+      const withoutConfig = repo.filter((p) => p !== 'composer.json');
+      expect(collectResolutionGroupFiles(['composer.json'], withoutConfig)).toEqual(
+        new Set(['src/Client.php']),
+      );
+    });
+
+    it('matches config names only, not lookalikes, and accepts Windows separators', () => {
+      for (const path of ['tsconfig.json.bak', 'my-package.json', 'go.mod.orig', 'go.work.sum']) {
+        expect(collectResolutionGroupFiles([path], repo)).toEqual(new Set());
+      }
+      expect(collectResolutionGroupFiles(['sub\\go.mod'], repo)).toEqual(new Set(goFiles));
+    });
+
+    it('leaves languages that read no config unaffected', () => {
+      const changed = collectResolutionGroupFiles(['tsconfig.json', 'go.mod'], repo);
+      expect(changed.has('models/Foo.py')).toBe(false);
+      expect(changed.has('src/Client.php')).toBe(false);
+    });
+
+    it.each([
+      ['a tsconfig', ['web/app.ts', 'tsconfig.json']],
+      ['a package manifest', ['package.json', 'models/Foo.py']],
+      ['a composer manifest', ['composer.json']],
+    ])('records row digests for a repository with %s', (_label, paths) => {
+      expect(hasResolutionGroups(paths)).toBe(true);
+    });
+  });
 });

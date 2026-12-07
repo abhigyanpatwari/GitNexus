@@ -331,6 +331,16 @@ interface LanguageProviderConfig {
    */
   readonly incrementalResolutionGroup?: (filePath: string) => string | undefined;
 
+  /**
+   * Whether a repository-relative path names a build configuration file this
+   * provider's import resolution reads (a module manifest, path-alias or
+   * autoload map). Editing one can re-target imports between files that did
+   * not change, so every file of this provider becomes a rewrite candidate
+   * with the same row-digest check as a resolution group. The path is any
+   * scanned file, including deleted ones; decide from the path alone.
+   */
+  readonly isResolutionConfigFile?: (filePath: string) => boolean;
+
   /** Entry-point function name patterns specific to this language.
    *  Merged with universal patterns at runtime for process detection scoring.
    *  Default: [] (only universal patterns apply). */

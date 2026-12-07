@@ -1,0 +1,195 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { closeLbug, executeQuery, initLbug } from '../../src/core/lbug/lbug-adapter.js';
+import { runFullAnalysis } from '../../src/core/run-analyze.js';
+import { getStoragePaths } from '../../src/storage/repo-manager.js';
+import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
+import { createTempDir } from '../helpers/test-db.js';
+
+// #4531: editing build configuration (path aliases, package names, module
+// paths, autoload maps) re-targets imports between files that did not change.
+// Nothing imports the config file, so the importer walk never reaches those
+// files; only a cold rebuild re-bound their IMPORTS and CALLS edges.
+interface ConfigCase {
+  name: string;
+  files: Record<string, string>;
+  edit: Record<string, string>;
+  caller: string;
+  before: string[];
+  after: string[];
+}
+
+const CASES: ConfigCase[] = [
+  {
+    name: 'tsconfig paths alias',
+    files: {
+      'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libB/*"]}}}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
+  {
+    name: 'tsconfig reached through extends',
+    files: {
+      'tsconfig.base.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libA/*"]}}}\n',
+      'tsconfig.json': '{"extends":"./tsconfig.base.json"}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'tsconfig.base.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libB/*"]}}}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
+  {
+    name: 'workspace package names',
+    files: {
+      'package.json': '{"name":"root","private":true,"workspaces":["packages/*"]}\n',
+      'packages/a/package.json': '{"name":"@acme/utils","main":"index.ts"}\n',
+      'packages/a/index.ts': 'export function work() { return 1; }\n',
+      'packages/b/package.json': '{"name":"@acme/legacy","main":"index.ts"}\n',
+      'packages/b/index.ts': 'export function work() { return 2; }\n',
+      'packages/app/package.json': '{"name":"@acme/app"}\n',
+      'packages/app/main.ts':
+        "import { work } from '@acme/utils';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'packages/a/package.json': '{"name":"@acme/legacy","main":"index.ts"}\n',
+      'packages/b/package.json': '{"name":"@acme/utils","main":"index.ts"}\n',
+    },
+    caller: 'Function:packages/app/main.ts:main',
+    before: ['Function:packages/a/index.ts:work'],
+    after: ['Function:packages/b/index.ts:work'],
+  },
+  {
+    name: 'composer PSR-4 map',
+    files: {
+      'composer.json': '{"autoload":{"psr-4":{"Lib\\\\":"libA/"}}}\n',
+      'libA/Helper.php':
+        '<?php\nnamespace Lib;\nclass Helper { public static function go() { return 1; } }\n',
+      'libB/Helper.php':
+        '<?php\nnamespace Lib;\nclass Helper { public static function go() { return 2; } }\n',
+      'app/Client.php':
+        '<?php\nnamespace App;\nuse Lib\\Helper;\n' +
+        'class Client { public function run() { return Helper::go(); } }\n',
+    },
+    edit: { 'composer.json': '{"autoload":{"psr-4":{"Lib\\\\":"libB/"}}}\n' },
+    caller: 'Method:app/Client.php:Client.run#0',
+    before: ['Method:libA/Helper.php:Helper.go#0'],
+    after: ['Method:libB/Helper.php:Helper.go#0'],
+  },
+  {
+    name: 'go.mod module path',
+    files: {
+      'go.mod': 'module example.com/a\n\ngo 1.21\n',
+      'util/util.go': 'package util\n\nfunc Work() int { return 1 }\n',
+      'cmd/main.go':
+        'package main\n\nimport "example.com/b/util"\n\nfunc Run() int { return util.Work() }\n',
+    },
+    edit: { 'go.mod': 'module example.com/b\n\ngo 1.21\n' },
+    caller: 'Function:cmd/main.go:Run',
+    before: [],
+    after: ['Function:util/util.go:Work'],
+  },
+  {
+    name: 'go.work added',
+    files: {
+      'lib/go.mod': 'module example.com/lib\n\ngo 1.21\n',
+      'lib/util.go': 'package lib\n\nfunc Work() int { return 1 }\n',
+      'app/go.mod': 'module example.com/app\n\ngo 1.21\n',
+      'app/main.go':
+        'package main\n\nimport "example.com/lib"\n\nfunc Run() int { return lib.Work() }\n',
+    },
+    edit: { 'go.work': 'go 1.21\n\nuse (\n\t./lib\n\t./app\n)\n' },
+    caller: 'Function:app/main.go:Run',
+    before: [],
+    after: ['Function:lib/util.go:Work'],
+  },
+];
+
+async function readCallTargets(repo: string, caller: string): Promise<string[]> {
+  await initLbug(getStoragePaths(repo).lbugPath, { skipFts: true });
+  try {
+    const rows = await executeQuery(
+      "MATCH (a)-[r:CodeRelation]->(b) WHERE r.type = 'CALLS' AND a.id = " +
+        `'${caller}' RETURN b.id AS target ORDER BY target`,
+    );
+    return rows.map((row) => String(row.target));
+  } finally {
+    await closeLbug();
+  }
+}
+
+describe('incremental analyze re-resolves unchanged files when build configuration changes', () => {
+  it.each(CASES)(
+    '$name: a config-only commit matches a cold rebuild',
+    async (c) => {
+      const temp = await createTempDir();
+      try {
+        const root = await fs.realpath(temp.dbPath);
+        vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
+        vi.stubEnv('GITNEXUS_STORAGE_PATH', undefined);
+        vi.stubEnv('GITNEXUS_STORAGE_ROOT', undefined);
+        vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
+        vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
+        const repo = path.join(root, 'incremental');
+        const coldRepo = path.join(root, 'cold');
+        const write = async (target: string, files: Record<string, string>): Promise<void> => {
+          for (const [file, source] of Object.entries(files)) {
+            await fs.mkdir(path.dirname(path.join(target, file)), { recursive: true });
+            await fs.writeFile(path.join(target, file), source);
+          }
+        };
+        for (const target of [repo, coldRepo]) {
+          await fs.mkdir(target, { recursive: true });
+          await fs.writeFile(path.join(target, '.gitignore'), '.gitnexus/\n');
+          await write(target, c.files);
+          initGitRepo(target);
+          execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: target });
+          commitAll(target, 'initial layout');
+        }
+        const options = { skipAgentsMd: true, skipSkills: true, skipFts: true };
+        const callbacks = { onProgress: () => {} };
+        const expectColdParity = async (expected: string[]): Promise<void> => {
+          await runFullAnalysis(
+            coldRepo,
+            { ...options, force: true, useParseCache: false },
+            callbacks,
+          );
+          const cold = await readCallTargets(coldRepo, c.caller);
+          expect(cold).toEqual(expected);
+          expect(await readCallTargets(repo, c.caller)).toEqual(cold);
+        };
+
+        await runFullAnalysis(repo, options, callbacks);
+        await expectColdParity(c.before);
+
+        // Only configuration changes; the caller and both targets are untouched.
+        for (const target of [repo, coldRepo]) {
+          await write(target, c.edit);
+          commitAll(target, 'edit build configuration');
+        }
+        const edited = await runFullAnalysis(repo, options, callbacks);
+        expect(edited.incrementalStats).toMatchObject({ writeMode: 'incremental' });
+        await expectColdParity(c.after);
+      } finally {
+        await closeLbug();
+        vi.unstubAllEnvs();
+        await temp.cleanup();
+      }
+    },
+    180_000,
+  );
+});

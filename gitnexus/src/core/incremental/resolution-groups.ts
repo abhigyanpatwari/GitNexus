@@ -1,16 +1,34 @@
-import { getProviderForFile } from '../ingestion/languages/index.js';
+import { getProviderForFile, providers } from '../ingestion/languages/index.js';
+import type { LanguageProvider } from '../ingestion/language-provider.js';
+
+const configReaders: readonly { id: string; reads: (filePath: string) => boolean }[] =
+  Object.values(providers).flatMap((provider: LanguageProvider) =>
+    provider.isResolutionConfigFile
+      ? [{ id: provider.id, reads: provider.isResolutionConfigFile }]
+      : [],
+  );
+
+/** Providers whose import resolution reads this path as build configuration. */
+function providersReadingConfig(filePath: string): string[] {
+  return configReaders.filter((reader) => reader.reads(filePath)).map((reader) => reader.id);
+}
 
 /**
- * Collect current files whose resolution may change with a sibling. Provider
- * keys are language-local, and changed paths may include deleted files.
- * Two linear passes avoid rescanning the repository for every changed file.
+ * Collect current files whose resolution may change with a sibling or with a
+ * build configuration file they resolve through. Provider keys are
+ * language-local, and changed paths may include deleted files. Two linear
+ * passes avoid rescanning the repository for every changed file.
  */
 export function collectResolutionGroupFiles(
   changedFiles: readonly string[],
   currentFiles: readonly string[],
 ): Set<string> {
   const changedGroups = new Set<string>();
+  // A changed config file can re-target any import of the providers reading
+  // it, so all of their files are candidates (row digests bound the rewrite).
+  const configChanged = new Set<string>();
   for (const filePath of changedFiles) {
+    for (const id of providersReadingConfig(filePath)) configChanged.add(id);
     const provider = getProviderForFile(filePath);
     if (!provider?.incrementalResolutionGroup) continue;
     const group = provider.incrementalResolutionGroup(filePath);
@@ -18,10 +36,15 @@ export function collectResolutionGroupFiles(
   }
 
   const affected = new Set<string>();
-  if (changedGroups.size === 0) return affected;
+  if (changedGroups.size === 0 && configChanged.size === 0) return affected;
   for (const filePath of currentFiles) {
     const provider = getProviderForFile(filePath);
-    if (!provider?.incrementalResolutionGroup) continue;
+    if (!provider) continue;
+    if (configChanged.has(provider.id)) {
+      affected.add(filePath);
+      continue;
+    }
+    if (!provider.incrementalResolutionGroup) continue;
     const group = provider.incrementalResolutionGroup(filePath);
     if (group !== undefined && changedGroups.has(`${provider.id}\0${group}`)) {
       affected.add(filePath);
@@ -30,10 +53,12 @@ export function collectResolutionGroupFiles(
   return affected;
 }
 
-/** Whether any current file belongs to a resolution group. Repositories with
- * none never pay for per-file row digests. */
+/** Whether any current file belongs to a resolution group or is build
+ * configuration a resolver reads. Repositories with neither never pay for
+ * per-file row digests. */
 export function hasResolutionGroups(currentFiles: readonly string[]): boolean {
   return currentFiles.some((filePath) => {
+    if (configReaders.some((reader) => reader.reads(filePath))) return true;
     const provider = getProviderForFile(filePath);
     return provider?.incrementalResolutionGroup?.(filePath) !== undefined;
   });
