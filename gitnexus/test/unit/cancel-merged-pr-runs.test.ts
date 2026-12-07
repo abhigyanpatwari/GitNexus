@@ -24,6 +24,7 @@ const fork = { id: 2, owner: { login: 'contributor' } };
 const pr = {
   number: 42,
   merged: true,
+  merge_commit_sha: 'c'.repeat(40),
   created_at: '2026-01-01T00:00:00Z',
   merged_at: '2026-01-05T00:00:00Z',
   closed_at: '2026-01-05T00:00:00Z',
@@ -51,18 +52,34 @@ type Options = {
   pulls?: (typeof pr)[];
   reads?: Partial<typeof check>[];
   conflict?: boolean;
+  after?: string;
+  commits?: string[];
+  split?: boolean;
 };
 
-async function cleanup({ run, pulls = [pr], reads = [{}], conflict }: Options = {}) {
+async function cleanup({
+  run,
+  pulls = [pr],
+  reads = [{}],
+  conflict,
+  after = pr.merge_commit_sha,
+  commits = [],
+  split = false,
+}: Options = {}) {
   const listed = { ...check, ...run };
-  const listWorkflowRunsForRepo = vi.fn();
+  const listWorkflowRunsForRepo = vi.fn(async ({ status, created, per_page }) => {
+    expect(per_page).toBe(100);
+    const [from, to] = created.split('..');
+    const included =
+      status === listed.status && from <= listed.created_at && listed.created_at <= to;
+    if (split && included && from.startsWith('1970-01-01')) {
+      return { data: { total_count: 101, workflow_runs: [] } };
+    }
+    return { data: { total_count: Number(included), workflow_runs: included ? [listed] : [] } };
+  });
   const listPulls = vi.fn();
   const paginate = vi.fn(async (endpoint, params) => {
     expect(params).toMatchObject({ ...repo, per_page: 100 });
-    if (endpoint === listWorkflowRunsForRepo) {
-      expect(params.branch).toBe(pr.head.ref);
-      return params.status === listed.status ? [listed] : [];
-    }
     expect(endpoint).toBe(listPulls);
     expect(params).toMatchObject({ head: 'contributor:feature', state: 'all' });
     return pulls.filter((p) => !params.base || p.base.ref === params.base);
@@ -83,7 +100,11 @@ async function cleanup({ run, pulls = [pr], reads = [{}], conflict }: Options = 
     },
   };
   const core = { info: vi.fn(), warning: vi.fn(), setFailed: vi.fn() };
-  await execute(github, { repo, payload: { pull_request: pr } }, core);
+  await execute(
+    github,
+    { repo, payload: { after, commits: commits.map((id) => ({ id })), repository: pr.base.repo } },
+    core,
+  );
   return { cancellations: cancelWorkflowRun.mock.calls, failures: core.setFailed.mock.calls };
 }
 
@@ -93,10 +114,13 @@ const skipped = { cancellations: [], failures: [] };
 describe('cancel merged PR checks', () => {
   it('runs only trusted metadata code for merges into main', () => {
     expect(workflow).toHaveProperty('on', {
-      pull_request_target: { types: ['closed'], branches: ['main'] },
+      push: { branches: ['main'] },
     });
     expect(workflow).toHaveProperty('permissions', {});
-    expect(workflow.jobs.cleanup).toHaveProperty('if', 'github.event.pull_request.merged == true');
+    expect(workflow.jobs.cleanup).toHaveProperty(
+      'if',
+      'github.event.deleted == false && github.event.forced == false',
+    );
     expect(workflow.jobs.cleanup).toHaveProperty('permissions', {
       actions: 'write',
       'pull-requests': 'read',
@@ -106,6 +130,26 @@ describe('cancel merged PR checks', () => {
         uses: expect.stringMatching(/^actions\/github-script@[a-f0-9]{40}$/),
       }),
     ]);
+  });
+
+  it('skips a direct push whose commits match no merged PR', async () => {
+    expect(await cleanup({ after: 'd'.repeat(40) })).toEqual(skipped);
+  });
+
+  it('recognizes a merge earlier in a batched push', async () => {
+    expect(await cleanup({ after: 'd'.repeat(40), commits: [pr.merge_commit_sha] })).toEqual(
+      cancelled,
+    );
+  });
+
+  it('skips a matching revision merged into a different base branch', async () => {
+    expect(await cleanup({ pulls: [{ ...pr, base: { ...pr.base, ref: 'release' } }] })).toEqual(
+      skipped,
+    );
+  });
+
+  it('subdivides a crowded status query before cancelling', async () => {
+    expect(await cleanup({ split: true })).toEqual(cancelled);
   });
 
   it('cancels the target-side label check', async () => {
@@ -140,7 +184,7 @@ describe('cancel merged PR checks', () => {
   it.each([
     ['explicitly associated with another PR', { pull_requests: [otherPR] }],
     ['associated with multiple PRs', { pull_requests: [pr, otherPR] }],
-    ['from another repository', { head_repository: pr.base.repo }],
+    ['from another repository', { head_repository: { ...fork, id: pr.base.repo.id } }],
     ['triggered by a push', { event: 'push' }],
     ['requested by label', { path: '.github/workflows/test-scenario-map.yml' }],
     ['manually dispatched', { event: 'workflow_dispatch' }],
