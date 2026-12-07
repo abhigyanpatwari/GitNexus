@@ -304,7 +304,11 @@ async function safeLocalImpact(
   // race, so one that lands after the timeout cannot class the timed-out result.
   const impactP = port.impact(repo, impactParams).then(
     (value: unknown) => ({ settled: 'value' as const, value }),
-    (failure: unknown) => ({ settled: 'failure' as const, failure }),
+    (error) => ({
+      settled: 'failure' as const,
+      failure: error as unknown,
+      message: error instanceof Error ? error.message : String(error),
+    }),
   );
   const timeoutP = new Promise<'timeout'>((resolve) => {
     timer = setTimeout(() => resolve('timeout'), safeTimeoutMs);
@@ -321,9 +325,8 @@ async function safeLocalImpact(
     };
   }
   if (won.v.settled === 'value') return { value: won.v.value, timedOut: false };
-  const err = won.v.failure;
-  reportCaughtFault(err);
-  return { value: { error: err instanceof Error ? err.message : String(err) }, timedOut: false };
+  reportCaughtFault(won.v.failure);
+  return { value: { error: won.v.message }, timedOut: false };
 }
 
 /**
