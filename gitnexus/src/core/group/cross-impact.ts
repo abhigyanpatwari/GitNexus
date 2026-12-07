@@ -300,10 +300,12 @@ async function safeLocalImpact(
 ): Promise<{ value: unknown; timedOut: boolean }> {
   const safeTimeoutMs = clampTimeout(timeoutMs);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const impactP = port.impact(repo, impactParams).catch((err) => {
-    reportCaughtFault(err);
-    return { error: err instanceof Error ? err.message : String(err) };
-  });
+  // Settle without reporting: a rejection is reported only if it decides the
+  // race, so one that lands after the timeout cannot class the timed-out result.
+  const impactP = port.impact(repo, impactParams).then(
+    (value: unknown) => ({ settled: 'value' as const, value }),
+    (failure: unknown) => ({ settled: 'failure' as const, failure }),
+  );
   const timeoutP = new Promise<'timeout'>((resolve) => {
     timer = setTimeout(() => resolve('timeout'), safeTimeoutMs);
   });
@@ -318,7 +320,10 @@ async function safeLocalImpact(
       timedOut: true,
     };
   }
-  return { value: won.v, timedOut: false };
+  if (won.v.settled === 'value') return { value: won.v.value, timedOut: false };
+  const err = won.v.failure;
+  reportCaughtFault(err);
+  return { value: { error: err instanceof Error ? err.message : String(err) }, timedOut: false };
 }
 
 /**

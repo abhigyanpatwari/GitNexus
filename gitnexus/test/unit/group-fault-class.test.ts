@@ -361,6 +361,57 @@ describe('group service fault classes', () => {
     expect(meta).toBeUndefined();
   });
 
+  /**
+   * Group impact through tools/call whose local phase rejects with `failure`:
+   * at once, or only after its timeout fired, once the timed-out result exists
+   * and before the response is built.
+   */
+  const groupImpactThroughServer = (when: 'before the timeout' | 'after the timeout') => {
+    let rejectLocal: (error: Error) => void = () => {};
+    const failure = new Error('graph read failed');
+    return groupCallThroughServer(
+      async () => {},
+      {
+        resolveRepo: reachableBackend,
+        impact: vi.fn(() =>
+          when === 'before the timeout'
+            ? Promise.reject(failure)
+            : new Promise<never>((_resolve, reject) => {
+                rejectLocal = reject;
+              }),
+        ),
+      },
+      { name: 'impact', arguments: { target: 'x', direction: 'upstream', repo: '@test-group' } },
+      async (svc) => {
+        const result = await svc.groupImpact({
+          name: 'test-group',
+          repo: 'app/backend',
+          target: 'x',
+          direction: 'upstream',
+          timeoutMs: 100,
+        });
+        rejectLocal(failure);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return result;
+      },
+    );
+  };
+
+  it('a local impact that rejects after its timeout leaves the timed-out result without a key', async () => {
+    const { result, meta } = await groupImpactThroughServer('after the timeout');
+    expect(result).toMatchObject({ local: { error: 'Local impact timed out', partial: true } });
+    expect(result).not.toHaveProperty('error');
+    expect(meta).toBeUndefined();
+  });
+
+  it('a local impact that rejects before its timeout is a server fault', async () => {
+    const { result, meta } = await groupImpactThroughServer('before the timeout');
+    expect(result).toMatchObject({
+      error: 'Local impact failed for app/backend: graph read failed',
+    });
+    expect(meta?.[MCP_FAULT_META_KEY]).toBe('server');
+  });
+
   const groupQueryThroughServer = (port: Partial<GroupToolPort>) =>
     groupCallThroughServer(
       async () => {},

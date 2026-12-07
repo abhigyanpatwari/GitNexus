@@ -364,7 +364,7 @@ describe('MCP fault report guard', () => {
       counts[file] = (counts[file] ?? 0) + 1;
     }
     expect(counts, 'A handler was added or removed: review it, then update these counts').toEqual({
-      'core/group/cross-impact.ts': 4,
+      'core/group/cross-impact.ts': 3,
       'core/group/cross-trace.ts': 1,
       'core/group/resolve-at-member.ts': 1,
       'core/group/service.ts': 9,
