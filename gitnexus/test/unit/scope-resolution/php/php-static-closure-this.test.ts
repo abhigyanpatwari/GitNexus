@@ -6,14 +6,20 @@
 import { describe, expect, it } from 'vitest';
 import { emitPhpScopeCaptures } from '../../../../src/core/ingestion/languages/php/index.js';
 
-/** The names each callable's scope owns, by the callable's first line of text. */
+/**
+ * The names each callable's scope owns, by the callable's first line of text.
+ * Every captured function scope gets an entry; one with no lexical names owns none.
+ */
 function ownedNames(source: string): Map<string, readonly string[]> {
   const owned = new Map<string, readonly string[]>();
   for (const match of emitPhpScopeCaptures(source, 'host.php')) {
-    const names = match['@scope.lexical-names'];
     const fn = match['@scope.function'];
-    if (names === undefined || fn === undefined) continue;
-    owned.set(fn.text.split('\n')[0]!.trim(), JSON.parse(names.text) as string[]);
+    if (fn === undefined) continue;
+    const names = match['@scope.lexical-names'];
+    owned.set(
+      fn.text.split('\n')[0]!.trim(),
+      names === undefined ? [] : (JSON.parse(names.text) as string[]),
+    );
   }
   return owned;
 }
@@ -43,7 +49,9 @@ describe('PHP `$this` in closures', () => {
   it.each([['function () { $this->save(); }'], ['fn() => $this->save()']])(
     'a non-static callable `%s` reads the method’s `$this`',
     (text) => {
-      expect(owned.get(text) ?? []).not.toContain('$this');
+      const names = owned.get(text);
+      expect(names).toBeDefined();
+      expect(names).not.toContain('$this');
     },
   );
 });

@@ -285,11 +285,23 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
   // A jump out of an inner arm takes the rebinding past every join up to the
   // branch it lands in.
   let escaping: Jump | undefined;
+  // A `suppress` lands a jump only for a raise before it: a `break` or
+  // `continue` that runs still goes on to the loop around it, whatever that
+  // loop's body ends with past the `with`.
+  let carried: Jump | undefined;
   return arms.map(({ branch, index }): BranchArm => {
-    const jump = escaping ?? jumpsOf(branch)[index];
+    let jump = escaping ?? jumpsOf(branch)[index];
+    if (branch.kind === 'loop' && carried !== undefined) {
+      // A body that runs on to its end, or a `continue` (which also reaches
+      // the loop's exit through its condition), already covers both.
+      if (jump !== undefined && jump !== 'continue') jump = carried;
+      carried = undefined;
+    }
     const landing = jump === undefined ? false : landsIn(branch, jump);
     const lands = landing === true;
     escaping = lands ? undefined : landing === 'break' ? 'break' : jump;
+    if (branch.kind === 'suppress' && (jump === 'break' || jump === 'continue'))
+      carried = carried === 'continue' ? carried : jump;
     const settledBy =
       jump === undefined && branch.exhaustive
         ? settlingAssignments(owner, branch, name)

@@ -335,6 +335,48 @@ def f(l: A):
     ).toBe(untyped);
   });
 
+  // A `break` or `continue` that no raise interrupts still goes on to the
+  // loop around the `with`, whatever the loop body ends with past it: the
+  // name is untyped after the loop, and at its top after a `continue`.
+  it.each(
+    ['with suppress(ValueError)', 'if c'].flatMap((header) =>
+      ['break', 'continue'].flatMap((jump) =>
+        ['return', 'raise ValueError', 'break', 'pass'].map((tail) => [header, jump, tail]),
+      ),
+    ),
+  )('`%s` ending in `%s`, then `%s`, reaches the loop', (header, jump, tail) => {
+    const source = `from contextlib import suppress
+
+class A:
+    def m(self): pass
+
+class B:
+    def n(self): pass
+
+def f(l: A, c):
+    while c:
+        l.m()
+        ${header}:
+            l = B()
+            ${jump}
+        ${tail}
+    l.m()
+`;
+    const lines = source.split('\n');
+    // Resume ranges are 1-based.
+    const whileLine = lines.findIndex((line) => line.includes('while c:')) + 1;
+    const bodyLine = whileLine + 1;
+    const starts = emitPythonScopeCaptures(source, 'jump.py')
+      .filter((match) => match['@type-binding.untyped'] !== undefined)
+      .map((match) => match['@type-binding.resume']?.range.startLine);
+    // After the loop body (the loop's join), and from its top after a
+    // `continue` or, past a swallowed raise, a body that runs on to its end.
+    expect(starts).toContain(bodyLine);
+    expect(starts.includes(whileLine)).toBe(
+      jump === 'continue' || (tail === 'pass' && header.startsWith('with')),
+    );
+  });
+
   it('reads an import in an enclosing function', () => {
     const source = `class A:
     def m(self): pass
