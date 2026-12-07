@@ -174,6 +174,8 @@ func main() {
     expect(normalizeGoTypeName('map[[len("]")]int]*models.User')).toBe('User');
     expect(normalizeGoTypeName('map[[len(`]`)]int]User')).toBe('User');
     expect(normalizeGoTypeName('map[map[string]int]User')).toBe('User');
+    // A raw string in the value's array length may span lines.
+    expect(normalizeGoTypeName('map[int][len(`a\nb`)]User')).toBe('User');
   });
 
   it('captures and normalizes fixed-array parameter type bindings', () => {

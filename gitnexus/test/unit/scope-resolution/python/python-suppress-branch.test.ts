@@ -358,6 +358,7 @@ def f(l: A, c):
         l.m()
         ${header}:
             l = B()
+            g()
             ${jump}
         ${tail}
     l.m()
@@ -372,7 +373,8 @@ def f(l: A, c):
     // After the loop body (the loop's join), and from its top after a
     // `continue` or, past a swallowed raise, a body that runs on to its end:
     // a `break` that runs leaves the loop, but one that a raise before it
-    // skips does not, and `suppress` swallows that raise.
+    // (here from `g()`, after the rebinding) skips does not, and `suppress`
+    // swallows that raise.
     expect(starts).toContain(bodyLine);
     expect(starts.includes(whileLine)).toBe(
       jump === 'continue' || (tail === 'pass' && header.startsWith('with')),

@@ -224,8 +224,12 @@ export function canonicalGoTypeSpelling(text: string): string {
   return out.join('');
 }
 
-/** The value of a `map[K]V` spelling: what follows the key's closing `]`. */
-const GO_MAP_VALUE_RE = /^\s*(.+)$/;
+/**
+ * The value of a `map[K]V` spelling: what follows the key's closing `]`. It may
+ * span lines: a raw string in an array length (`[len(\`a<newline>b\`)]T`) is
+ * kept as written.
+ */
+const GO_MAP_VALUE_RE = /^\s*([\s\S]+)$/;
 
 /**
  * The key and value spellings of a `map[K]V` spelling, trimmed, or `undefined`

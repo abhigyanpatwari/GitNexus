@@ -111,8 +111,10 @@ describe('typeBindingTakeoverAt over many spans', () => {
     // A deterministic generator: spans start in order and end anywhere after.
     let seed = 7;
     const next = (bound: number) => {
-      seed = (seed * 1103515245 + 12345) % 2 ** 31;
-      return seed % bound;
+      // 32-bit integer math: a float product past 2^53 loses its low bits and the
+      // sequence collapses (only 3 of 600 spans drew an end). High bits vary best.
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return (seed >>> 16) % bound;
     };
     for (let round = 0; round < 50; round++) {
       const takeovers: TypeBindingTakeover[] = [];
@@ -120,7 +122,16 @@ describe('typeBindingTakeoverAt over many spans', () => {
       for (let i = 0; i < 12; i++) {
         line += next(3);
         const from = at(line, next(3));
-        const until = next(4) === 0 ? undefined : at(line + next(6), next(3));
+        const endLine = line + next(6);
+        // A same-line end keeps its column at or after the start column.
+        const endCol = endLine === line ? from.startCol + next(3) : next(3);
+        const until = next(4) === 0 ? undefined : at(endLine, endCol);
+        if (until !== undefined) {
+          const reversed =
+            until.startLine < from.startLine ||
+            (until.startLine === from.startLine && until.startCol < from.startCol);
+          expect(reversed).toBe(false);
+        }
         takeovers.push({
           from,
           ...(until === undefined ? {} : { until }),
@@ -134,7 +145,7 @@ describe('typeBindingTakeoverAt over many spans', () => {
       );
       const scope = { typeBindingTakeovers: new Map([['l', takeovers]]) };
       for (let l = 0; l <= line + 7; l++) {
-        for (let c = 0; c < 4; c++) {
+        for (let c = 0; c < 5; c++) {
           expect(typeBindingTakeoverAt(scope, 'l', at(l, c))).toBe(scan(takeovers, at(l, c)));
         }
       }

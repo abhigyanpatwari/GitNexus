@@ -44,6 +44,8 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       // A Set, ContiguousArray or ArraySlice yields its element.
       ['Set<User>', 'User', 'User'],
       ['Swift.ArraySlice<User>', 'User', 'User'],
+      // A dictionary yields its (key, value) pairs.
+      ['[String: User]', '(String, User)', '(String, User)'],
     ])('binds the element of %s', (parameterType, written, interpreted) => {
       expect(loopBinding(parameterType)).toEqual([
         '@type-binding.annotation',
@@ -52,7 +54,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       ]);
     });
 
-    it.each([['[String: User]'], ['[User]?'], ['[Set<User>]'], ['[() -> User]']])(
+    it.each([['[String: User]?'], ['[User]?'], ['[Set<User>]'], ['[() -> User]']])(
       'declines %s',
       (parameterType) => {
         expect(loopBinding(parameterType)).toBeNull();
