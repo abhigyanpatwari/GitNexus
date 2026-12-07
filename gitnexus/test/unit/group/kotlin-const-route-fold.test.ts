@@ -498,6 +498,55 @@ class OrderController : OrderApi {
     ).toEqual(['GET /orders']);
   });
 
+  it.each([
+    ['', '@RequestMapping("/api")', '/api', '/api/'],
+    ['@RequestMapping("/api")', '', '/api', '/api/'],
+    ['@RequestMapping("/api")', '@RequestMapping("/api")', '/api', '/api/'],
+    ['@RequestMapping("/orders")', '@RequestMapping("/api")', '/api/orders', '/api/orders/'],
+    ['@RequestMapping("/orders/")', '@RequestMapping("/api")', '/api/orders/', '/api/orders/'],
+    ['', '', '/', '/'],
+  ])(
+    'preserves inherited empty mappings for interface %s and controller %s',
+    (interfaceMapping, controllerMapping, emptyPath, slashPath) => {
+      const files = {
+        'src/OrderApi.kt': `package com.example.app
+
+${interfaceMapping}
+interface OrderApi {
+    @GetMapping("")
+    fun list()
+
+    @PostMapping("/")
+    fun create()
+}
+`,
+        'src/OrderController.kt': `package com.example.app
+
+@RestController
+${controllerMapping}
+class OrderController : OrderApi {
+    override fun list() {}
+    override fun create() {}
+}
+`,
+      };
+      const detections = runProjectScan(
+        plugin,
+        Object.entries(files).map(([filePath, source]) => ({
+          filePath,
+          tree: parseSource(new Parser(), source),
+        })),
+      );
+      expect(
+        detections.flatMap((file) =>
+          file.detections
+            .filter((detection) => detection.role === 'provider')
+            .map((detection) => `${detection.method} ${detection.path}`),
+        ).sort(),
+      ).toEqual([`GET ${emptyPath}`, `POST ${slashPath}`]);
+    },
+  );
+
   it('still suppresses a NON-empty array whose only element is a constant', async () => {
     // The control for the empty `arrayOf()` case: an array that DOES designate
     // a prefix still suppresses when that prefix is unknowable.
