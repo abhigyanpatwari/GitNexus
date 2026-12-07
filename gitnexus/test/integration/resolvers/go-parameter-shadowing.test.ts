@@ -595,6 +595,23 @@ func nestedMapKey(outer []map[Key]Val) {
 	}
 }
 
+func nestedMapOfMapKey(outer map[string]map[Key]Val) {
+	for _, inner := range outer {
+		for k, v := range inner {
+			k.Save()
+			v.Save()
+		}
+	}
+}
+
+func nestedChanOfMapKey(ch chan map[Key]Val) {
+	for m := range ch {
+		for k := range m {
+			k.Save()
+		}
+	}
+}
+
 func nestedSliceIndex(l GAddress, ch chan []GUser) {
 	for row := range ch {
 		for l := range row {
@@ -975,6 +992,9 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     // ranging over them is the map's key and the slice's int index.
     expect(methodTargets('nestedMapKey')).toEqual([method('Key.Save')]);
     expect(methodTargets('nestedSliceIndex')).toEqual([method('GAddress.After')]);
+    // A map of maps and a channel of maps collapse to the inner map's name.
+    expect(methodTargets('nestedMapOfMapKey')).toEqual([method('Key.Save'), method('Val.Save')]);
+    expect(methodTargets('nestedChanOfMapKey')).toEqual([method('Key.Save')]);
   });
 
   it('a variadic parameter is a []T that hides a package variable and survives reuse', () => {

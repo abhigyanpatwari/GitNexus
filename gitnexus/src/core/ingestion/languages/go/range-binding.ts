@@ -165,8 +165,10 @@ function rangeVariableTypes(collection: TypeRef, arity: number): readonly RangeV
       ? null
       : written !== undefined &&
           goElementSpelling(written) !== undefined &&
-          normalizeGoTypeName(written) === element
-        ? { rawName: element, declaredSpelling: written }
+          // `map[string]map[K]V` and `chan map[K]V` collapse to the inner
+          // collection's name, so the element's own spelling is read too.
+          (normalizeGoTypeName(written) === element || normalizeGoTypeName(spelling) === element)
+        ? { rawName: normalizeGoTypeName(written), declaredSpelling: written }
         : { rawName: element };
   const key = goMapTypeParts(spelling)?.key;
   if (key !== undefined) {
