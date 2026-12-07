@@ -92,15 +92,14 @@ const skipped = { cancellations: [], failures: [] };
 
 describe('cancel merged PR checks', () => {
   it('runs only trusted metadata code for merges into main', () => {
-    expect(workflow).toMatchObject({
-      on: { pull_request_target: { types: ['closed'], branches: ['main'] } },
-      permissions: {},
-      jobs: {
-        cleanup: {
-          if: 'github.event.pull_request.merged == true',
-          permissions: { actions: 'write', 'pull-requests': 'read' },
-        },
-      },
+    expect(workflow).toHaveProperty('on', {
+      pull_request_target: { types: ['closed'], branches: ['main'] },
+    });
+    expect(workflow).toHaveProperty('permissions', {});
+    expect(workflow.jobs.cleanup).toHaveProperty('if', 'github.event.pull_request.merged == true');
+    expect(workflow.jobs.cleanup).toHaveProperty('permissions', {
+      actions: 'write',
+      'pull-requests': 'read',
     });
     expect(workflow.jobs.cleanup.steps).toEqual([
       expect.objectContaining({
