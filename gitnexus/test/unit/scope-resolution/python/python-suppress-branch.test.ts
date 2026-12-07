@@ -38,6 +38,21 @@ describe('Python `contextlib.suppress` branches (#4483)', () => {
       'from contextlib import suppress\ntry:\n    pass\nexcept ValueError as suppress:\n    pass',
       'suppress(ValueError)',
     ],
+    // A rebinding that may not run leaves the import possibly in effect: a
+    // loop may run zero times, an arm may not be taken.
+    ['from contextlib import suppress\nfor suppress in managers: pass', 'suppress(ValueError)'],
+    ['import contextlib\nfor contextlib in modules: pass', 'contextlib.suppress(ValueError)'],
+    ['from contextlib import suppress\nwhile cond:\n    suppress = make()', 'suppress(ValueError)'],
+    ['from contextlib import suppress\nif cond:\n    suppress = make()', 'suppress(ValueError)'],
+    [
+      'from contextlib import suppress\ntry:\n    suppress = make()\nexcept E:\n    pass',
+      'suppress(ValueError)',
+    ],
+    [
+      'from contextlib import suppress\nmatch m:\n    case 1:\n        pass\n    case suppress:\n        pass',
+      'suppress(ValueError)',
+    ],
+    ['from contextlib import suppress\ncond or (suppress := make())', 'suppress(ValueError)'],
   ])('`%s` + `with %s` may stop the body partway', (prelude, header) => {
     expect(untypedAfterWith(prelude, header)).toBe(true);
   });
@@ -66,6 +81,26 @@ ${postlude}
     ).toBe(true);
   });
 
+  /** A function `f` reading `suppress`, indented by `indent`. */
+  const reader = (indent: string) =>
+    `${indent}def f(l: A):\n${indent}    with suppress(ValueError):\n${indent}        l = A()\n${indent}    l.m()\n`;
+  const classA = 'from contextlib import suppress\nclass A:\n    def m(self): pass\n';
+
+  // A rebinding in one part of a statement, read from a later part of it.
+  it.each([
+    ['an earlier `if` arm', 'if c:\n    suppress = make()\nelse:\n', true],
+    ['a `try` body, from a handler', 'try:\n    suppress = make()\nexcept E:\n', true],
+    ['a `for` body, from its `else`', 'for suppress in ms:\n    pass\nelse:\n', true],
+    ['a `for` target, from its body', 'for suppress in ms:\n', false],
+    [
+      'a `try` body, from its `else`',
+      'try:\n    suppress = make()\nexcept E:\n    pass\nelse:\n',
+      false,
+    ],
+  ])('reads a rebinding in %s', (_label, prelude, expected) => {
+    expect(untyped(classA + prelude + reader('    '))).toBe(expected);
+  });
+
   it('reads the last module binding: a later rebinding replaces the later import', () => {
     expect(
       untyped(`class A:
@@ -92,8 +127,6 @@ suppress = make_manager()
     ['from contextlib import suppress\nfrom other import suppress', 'suppress(ValueError)'],
     ['import contextlib\ncontextlib = make_module()', 'contextlib.suppress(ValueError)'],
     // So does every other binding form.
-    ['from contextlib import suppress\nfor suppress in managers: pass', 'suppress(ValueError)'],
-    ['import contextlib\nfor contextlib in modules: pass', 'contextlib.suppress(ValueError)'],
     [
       'from contextlib import suppress\nwith make_manager() as suppress: pass',
       'suppress(ValueError)',
@@ -116,6 +149,16 @@ suppress = make_manager()
     ['from contextlib import suppress\nsuppress += extra', 'suppress(ValueError)'],
     ['from contextlib import suppress\n[suppress] = managers', 'suppress(ValueError)'],
     ['from contextlib import suppress\ndel suppress', 'suppress(ValueError)'],
+    // Parts that always run rebind it.
+    ['from contextlib import suppress\nif (suppress := make()):\n    pass', 'suppress(ValueError)'],
+    [
+      'from contextlib import suppress\ntry:\n    pass\nfinally:\n    suppress = make()',
+      'suppress(ValueError)',
+    ],
+    [
+      'from contextlib import suppress\nfor x in (suppress := make()): pass',
+      'suppress(ValueError)',
+    ],
     [
       'from contextlib import suppress\nmatch managers:\n    case suppress:\n        pass',
       'suppress(ValueError)',

@@ -695,6 +695,8 @@ interface ContextlibBinding {
   readonly name: string;
   readonly binds: 'modules' | 'suppress' | 'other';
   readonly start: number;
+  /** The import statement or the bound identifier. */
+  readonly site: SyntaxNode;
   /** For an `except ... as` target: the end of its handler, which unbinds the
    *  name, so the binding is in effect only inside the handler. */
   readonly end?: number;
@@ -762,6 +764,7 @@ function contextlibBindings(tree: Parser.Tree): ContextlibBindings {
       name,
       binds,
       start: node.startIndex,
+      site: node,
       owner: pythonWrittenScope(innermostDefinition(definitions, node), name),
     }));
   // Any other binding of the name rebinds it: an assignment, a `def` or
@@ -785,6 +788,7 @@ function contextlibBindings(tree: Parser.Tree): ContextlibBindings {
       name: identifier.text,
       binds: 'other',
       start: identifier.startIndex,
+      site: identifier,
       ...(handler === undefined ? {} : { end: handler.endIndex }),
       owner: scope,
     });
@@ -866,17 +870,89 @@ function contextlibNamesAt(node: SyntaxNode, kind: 'modules' | 'suppress', name:
       entry.owner?.id === nearest.owner?.id &&
       (entry.end === undefined || entry.end > node.startIndex),
   );
-  const lastOf = (entries: readonly ContextlibBinding[]) =>
-    entries.length === 0
-      ? undefined
-      : entries.reduce((best, entry) => (entry.start > best.start ? entry : best));
-  const before = lastOf(owned.filter((entry) => entry.start < node.startIndex));
-  if (before?.binds === kind) return true;
+  // Walk back from the last binding: one that may not run (a `for` target,
+  // an `if` arm, ...) leaves the binding before it possibly in effect.
+  const mayHold = (entries: readonly ContextlibBinding[]): boolean => {
+    for (const entry of [...entries].sort((a, b) => b.start - a.start)) {
+      if (entry.binds === kind) return true;
+      if (!mayBeSkipped(entry, node)) return false;
+    }
+    return false;
+  };
+  if (mayHold(owned.filter((entry) => entry.start < node.startIndex))) return true;
   // A function reads a module global when it runs, which is usually after the
   // whole module ran: an import written after the function is in effect too.
   if (nearest.owner !== null || !insideFunction(node)) return false;
-  const last = lastOf(owned.filter((entry) => entry.end === undefined));
-  return last?.binds === kind;
+  return mayHold(owned.filter((entry) => entry.end === undefined));
+}
+
+/**
+ * May `binding` not run before `node`? It sits in a part of a statement that
+ * may run zero times (a `for` target or body, a `while` body, an `if` arm, a
+ * `try` part other than `finally`, a `case` that is not the first and
+ * irrefutable one, an operand evaluated only on a condition) that does not
+ * also hold `node`, or in an earlier part of the statement whose later part
+ * holds `node` and may run without it (another `if` arm, a handler).
+ */
+function mayBeSkipped(binding: ContextlibBinding, node: SyntaxNode): boolean {
+  for (
+    let child = binding.site, parent = child.parent;
+    parent !== null && parent.id !== binding.owner?.id;
+    child = parent, parent = parent.parent
+  ) {
+    if (parent.startIndex <= node.startIndex && parent.endIndex >= node.endIndex) {
+      const part = parent.namedChildren.find(
+        (each) => each.startIndex <= node.startIndex && each.endIndex >= node.endIndex,
+      );
+      return part !== undefined && skippedBeforePart(parent, child, part);
+    }
+    if (mayRunZeroTimes(parent, child)) return true;
+  }
+  return false;
+}
+
+/**
+ * `child` and `part` are different parts of `parent`, `child` first: may
+ * `child` not have run when `part` runs? An `if` arm before another arm, a
+ * `try` body before a handler or `finally`, or a loop body before its `else`.
+ */
+function skippedBeforePart(parent: SyntaxNode, child: SyntaxNode, part: SyntaxNode): boolean {
+  switch (parent.type) {
+    case 'for_statement':
+      return child.id !== parent.childForFieldName('right')?.id && part.type === 'else_clause';
+    case 'while_statement':
+      return child.id !== parent.childForFieldName('condition')?.id;
+    case 'if_statement':
+      return child.id !== parent.childForFieldName('condition')?.id;
+    case 'try_statement':
+      return part.type !== 'else_clause' || child.type !== 'block';
+    default:
+      return false;
+  }
+}
+
+/** May `child`, a part of `parent`, run zero times when `parent` runs? */
+function mayRunZeroTimes(parent: SyntaxNode, child: SyntaxNode): boolean {
+  switch (parent.type) {
+    case 'for_statement':
+      return parent.childForFieldName('right')?.id !== child.id;
+    case 'while_statement':
+      return parent.childForFieldName('condition')?.id !== child.id;
+    case 'if_statement':
+      return parent.childForFieldName('condition')?.id !== child.id;
+    case 'try_statement':
+      return child.type !== 'finally_clause';
+    case 'case_clause': {
+      const first = parent.parent?.namedChildren.find((arm) => arm.type === 'case_clause');
+      return first?.id !== parent.id || !matchesAnything(parent);
+    }
+    case 'boolean_operator':
+      return parent.childForFieldName('right')?.id === child.id;
+    case 'conditional_expression':
+      return parent.namedChildren[1]?.id !== child.id;
+    default:
+      return false;
+  }
 }
 
 /** Is `node` inside a `def`, whose body runs when it is called? */

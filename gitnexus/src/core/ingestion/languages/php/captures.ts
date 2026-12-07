@@ -1803,8 +1803,38 @@ function confineBranchRebinding(
   let reaches = true;
   // It holds, typed, after the statement of the level below.
   let typedAfter = false;
+  // The loop or `switch` a `break` ending an arm leaves: the joins inside it
+  // are skipped, and the rebinding resumes after it. A `continue` is not one:
+  // the next iteration runs the rest of the body after the rebinding.
+  let jumpTarget: SyntaxNode | null = null;
+  const inside = (node: SyntaxNode, target: SyntaxNode): boolean =>
+    node.id !== target.id &&
+    target.startIndex <= node.startIndex &&
+    node.endIndex <= target.endIndex;
   for (const [index, level] of levels.entries()) {
     const outer = levels[index + 1]?.arm;
+    if (jumpTarget === null && reaches) {
+      const target = phpTailJumpTarget(level.arm);
+      if (target !== null && inside(level.statement, target)) jumpTarget = target;
+    }
+    if (jumpTarget !== null) {
+      if (inside(level.statement, jumpTarget)) {
+        typedAfter = false;
+        // Handlers and `finally` can still run after the rebinding.
+        if (level.kind === 'try') out.push(continuation(level.arm, false, level.statement));
+        else if (level.kind === 'catch') {
+          const cleanup = level.statement.namedChildren.find(
+            (clause) => clause.type === 'finally_clause',
+          );
+          if (cleanup !== undefined) out.push(continuation(level.join, false, cleanup));
+        }
+        continue;
+      }
+      // A target that is not a level of its own: resume right after it.
+      if (level.statement.id !== jumpTarget.id)
+        out.push(continuation(jumpTarget, false, level.arm));
+      jumpTarget = null;
+    }
     if (level.kind === 'try') {
       const handlers = phpCatchClauses(level.statement);
       const cleanup = level.statement.namedChildren.find(
@@ -1872,7 +1902,31 @@ function confineBranchRebinding(
     out.push(continuation(level.join, typed, outer));
     typedAfter = typed;
   }
+  if (jumpTarget !== null) out.push(continuation(jumpTarget, false, undefined));
   return out;
+}
+
+/**
+ * The loop or `switch` that the `break` ending `arm` (its last statement)
+ * leaves, or `null` when `arm` does not end in one. `break N` leaves `N` of
+ * them. A `continue` returns `null`: the loop goes on, so the rest of its body
+ * can still run after the rebinding.
+ */
+function phpTailJumpTarget(arm: SyntaxNode): SyntaxNode | null {
+  let jump: SyntaxNode | undefined = arm;
+  if (arm.type === 'compound_statement' || arm.type === 'colon_block') {
+    const statements = arm.namedChildren.filter((child) => child.type !== 'comment');
+    jump = statements[statements.length - 1];
+  }
+  if (jump?.type !== 'break_statement') return null;
+  const operand = jump.namedChildren.find((child) => child.type !== 'comment');
+  const count = operand?.type === 'integer' ? Number.parseInt(operand.text, 10) : 1;
+  let remaining = Number.isInteger(count) && count > 1 ? count : 1;
+  for (let node = jump.parent; node !== null; node = node.parent) {
+    if (PHP_CALLABLE_BOUNDARIES.has(node.type)) return null;
+    if (PHP_JUMP_TARGETS.has(node.type) && --remaining === 0) return node;
+  }
+  return null;
 }
 
 /** A branching statement around a rebinding, seen from the arm that holds it. */

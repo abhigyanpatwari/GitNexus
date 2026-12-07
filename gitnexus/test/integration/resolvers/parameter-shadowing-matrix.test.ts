@@ -944,6 +944,9 @@ class StaticHost {
   public function viaClosure() { $f = function () { $this->save(); }; }
 }
 function joinUnset(Address $l, bool $c) { if ($c) { $l = new HUser(); unset($l); } else { $l = new HUser(); } $l->save(); }
+function armBreaksBeforeUse(Address $l, array $xs) { foreach ($xs as $x) { if ($x) { $l = new HUser(); break; } $l->save(); } }
+function armContinuesBeforeUse(Address $l, array $xs) { foreach ($xs as $x) { if ($x) { $l = new HUser(); continue; } $l->save(); } }
+function armBreaksDo(Address $l, bool $c) { do { if ($c) { $l = new HUser(); break; } $l->before(); } while ($c); $l->save(); }
 `;
 const phpM = (name: string) => `Method:${PHP_FILE}:${name}#0`;
 
@@ -2078,6 +2081,28 @@ const CASES: readonly LanguageCase[] = [
         name: 'breaking-arm-then-after-loop-untyped',
         callerId: `Function:${PHP_FILE}:armBreaksLoop`,
         targets: [`Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // `break` skips the rest of the body: the use after the arm sees the parameter.
+        name: 'breaking-arm-skips-use-in-loop-body',
+        callerId: `Function:${PHP_FILE}:armBreaksBeforeUse`,
+        targets: [phpM('Address.save'), `Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // `continue` runs the next iteration: the use later in the body can
+        // see the rebinding there, so it stays untyped.
+        name: 'continuing-arm-leaves-use-in-loop-body-untyped',
+        callerId: `Function:${PHP_FILE}:armContinuesBeforeUse`,
+        targets: [`Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // `break` out of a `do` skips the body's use; after the loop it is untyped.
+        name: 'breaking-arm-in-do-untyped-after-loop',
+        callerId: `Function:${PHP_FILE}:armBreaksDo`,
+        targets: [phpM('Address.before'), `Class:${PHP_FILE}:HUser`],
         status: 'resolves',
       },
       {
