@@ -194,3 +194,30 @@ describe('a repository the registry does not list', () => {
     expect(response.meta?.[KEY]).toBe('client');
   });
 });
+
+// The registry read is lenient, so a malformed row reaches validation and is
+// dropped with the unusable rows; it must not break the not-found decision.
+describe('a registry with malformed rows', () => {
+  async function addMalformedRows(): Promise<void> {
+    const file = path.join(home, 'registry.json');
+    const rows = JSON.parse(await fs.readFile(file, 'utf8')) as unknown[];
+    rows.push({}, { name: 7, path: null });
+    await fs.writeFile(file, JSON.stringify(rows));
+  }
+
+  it.each([
+    ['a name the registry does not list', 'nosuchrepo', 'client'],
+    ['the dropped repository', 'gamma', 'server'],
+  ] as const)('naming %s (%s) is a %s fault', async (_label, repo, expected) => {
+    const alpha = await makeRepo('alpha');
+    const gamma = await makeRepo('gamma');
+    await register(alpha, gamma);
+    await addMalformedRows();
+    await removeGraph(gamma);
+    await backend.init();
+    const response = await callTool('context', { name: 'needle', repo });
+    expect(response.isError).toBe(true);
+    expect(response.text).toBe(`Error: Repository "${repo}" not found. Available: alpha`);
+    expect(response.meta?.[KEY]).toBe(expected);
+  });
+});

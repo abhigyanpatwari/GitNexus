@@ -2466,7 +2466,9 @@ export class LocalBackend {
   /**
    * Whether `repoParam` names a registration the published refresh dropped as
    * unusable, by its exact name (any case) or its canonical path. An id, or a
-   * part of a dropped name, does not name it.
+   * part of a dropped name, does not name it. The registry read is lenient, so
+   * a dropped row can be malformed: a name or path that is not a string names
+   * nothing.
    */
   private namesUnusableRegistration(repoParam: string): boolean {
     const nameLower = repoParam.toLowerCase();
@@ -2475,9 +2477,13 @@ export class LocalBackend {
       process.platform === 'win32'
         ? stored.toLowerCase() === canonical.toLowerCase()
         : stored === canonical;
-    return this.unusableRegistrations.some(
-      (entry) => entry.name.toLowerCase() === nameLower || samePath(canonicalizePath(entry.path)),
-    );
+    return this.unusableRegistrations.some((entry) => {
+      const { name, path: stored } = (entry ?? {}) as { name?: unknown; path?: unknown };
+      return (
+        (typeof name === 'string' && name.toLowerCase() === nameLower) ||
+        (typeof stored === 'string' && samePath(canonicalizePath(stored)))
+      );
+    });
   }
 
   /**
