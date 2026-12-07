@@ -103,6 +103,8 @@ describe('incremental resolution groups', () => {
       ['jsconfig.json', jsFamily],
       ['packages/utils/package.json', jsFamily],
       ['pnpm-workspace.yaml', jsFamily],
+      ['pnpm-workspace.yml', jsFamily],
+      ['lerna.json', jsFamily],
       ['go.mod', goFiles],
       ['go.work', goFiles],
       ['composer.json', ['src/Client.php']],
