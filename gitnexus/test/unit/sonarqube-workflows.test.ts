@@ -63,10 +63,14 @@ const scanStep = (name: string) => {
 const sameRepository = 'github.event.pull_request.head.repo.full_name == github.repository';
 const otherRepository = 'github.event.pull_request.head.repo.full_name != github.repository';
 
-let temp: string | undefined;
+const temps: string[] = [];
+function tempDir(prefix: string) {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  temps.push(dir);
+  return dir;
+}
 afterEach(() => {
-  if (temp) rmSync(temp, { recursive: true, force: true });
-  temp = undefined;
+  for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 describe('SonarQube Cloud analysis in GitHub Actions', () => {
@@ -122,6 +126,16 @@ describe('SonarQube Cloud analysis in GitHub Actions', () => {
       ref: "${{ inputs.pr-number != '' && format('refs/pull/{0}/head', inputs.pr-number) || inputs.head-sha }}",
     });
     expect(scanStep('Check out the revision to analyse').with).not.toHaveProperty('repository');
+    // actions/checkout refuses fork code under workflow_run unless a step opts
+    // in. Only this step does, and only for the workflow_run caller.
+    expect(scanStep('Check out the revision to analyse').with).toMatchObject({
+      'allow-unsafe-pr-checkout': "${{ github.event_name == 'workflow_run' }}",
+    });
+    for (const name of [SCAN, ENTRY, FORK]) {
+      expect(workflowText(name).match(/allow-unsafe-pr-checkout:/g) ?? []).toHaveLength(
+        name === SCAN ? 1 : 0,
+      );
+    }
   });
 
   it('takes the scanner settings from the revision that owns the workflow', () => {
@@ -247,7 +261,7 @@ describe('SonarQube Cloud analysis in GitHub Actions', () => {
 
 describe.skipIf(process.platform === 'win32')('links in the analysed checkout', () => {
   function check(setup: (dir: string) => void) {
-    temp = mkdtempSync(path.join(tmpdir(), 'gitnexus-sonar-links-'));
+    const temp = tempDir('gitnexus-sonar-links-');
     const checkout = path.join(temp, 'checkout');
     mkdirSync(path.join(checkout, 'src'), { recursive: true });
     mkdirSync(path.join(checkout, '.git'));
@@ -298,7 +312,7 @@ describe.skipIf(process.platform === 'win32')('SonarQube scan step', () => {
   const HEAD = 'a'.repeat(40);
 
   function scan(env: Record<string, string>, scanner = 'printf "%s\\n" "$@"') {
-    temp = mkdtempSync(path.join(tmpdir(), 'gitnexus-sonar-scan-'));
+    const temp = tempDir('gitnexus-sonar-scan-');
     writeFileSync(path.join(temp, 'sonar-scanner'), `#!/usr/bin/env bash\n${scanner}\n`);
     chmodSync(path.join(temp, 'sonar-scanner'), 0o755);
     const result = spawnSync('bash', ['-c', scanStep('SonarQube scan').run ?? 'exit 99'], {
