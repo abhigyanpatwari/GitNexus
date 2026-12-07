@@ -774,6 +774,27 @@ class OrderController {
     ).toEqual(['GET /api/v1/orders']);
   });
 
+  it('preserves a trailing slash on the prefix for literal and folded empty paths', async () => {
+    const paths = await providers({
+      'src/main/kotlin/r/KtCtl.kt': `package r
+import org.springframework.web.bind.annotation.*
+@RestController
+@RequestMapping(path = ["/kt/"])
+class KtCtl {
+    @GetMapping("")
+    fun kotlinEmpty() {}
+    @DeleteMapping("/")
+    fun kotlinSlash() {}
+    @PutMapping(KtPaths.EMPTY)
+    fun kotlinConst() {}
+}
+object KtPaths {
+    const val EMPTY = ""
+}`,
+    });
+    expect(paths).toEqual(['DELETE /kt/', 'GET /kt/', 'PUT /kt/']);
+  });
+
   it('treats a constant that folds to "" as the class prefix itself', async () => {
     // Literal and folded empty paths both map to the controller prefix.
     // A deliberately explicit slash (unlike an empty path) is preserved.
