@@ -327,6 +327,8 @@ export interface ExtractedFetchCall {
    * request in the client file.
    */
   underBase?: string;
+  /** 1-based line and 0-based column of the captured request, for group attribution. */
+  requestSite?: string;
 }
 
 export interface FetchWrapperDef extends FetchWrapperFacts {
@@ -2028,6 +2030,7 @@ const processFileGroupFiles = (
           fetchURL: urlNode ? urlNode.text : '',
           lineNumber: captureMap['route.fetch'].startPosition.row + lineOffset,
           enclosingId: fetchEnclosingId,
+          requestSite: `${captureMap['route.fetch'].startPosition.row + lineOffset + 1}:${captureMap['route.fetch'].startPosition.column}`,
           ...(urlBase ? { urlBase } : {}),
         });
         continue;

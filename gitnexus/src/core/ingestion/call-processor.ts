@@ -23,7 +23,7 @@ import { yieldToEventLoop } from './utils/event-loop.js';
 import type { ExtractedRoute, ExtractedFetchCall } from './workers/parse-worker.js';
 import type { ExtractedDecoratorRoute } from './workers/parse-worker.js';
 import type { LanguageProvider, RouteHookConfig } from './language-provider.js';
-import { normalizeFetchURL, routeMatches } from './route-extractors/nextjs.js';
+import { normalizeFetchSiteURL, routeMatches } from './route-extractors/nextjs.js';
 import {
   isTestRouteFile,
   normalizeExtractedRoutePath,
@@ -861,6 +861,46 @@ export const matchFetchRouteKeys = (
   return tied ? undefined : best;
 };
 
+interface FetchEdgeEvidence {
+  via: Set<string>;
+  bases: Set<string>;
+  requests: Set<string>;
+}
+
+function routeKeysForRequest(
+  call: ExtractedFetchCall,
+  normalized: string,
+  routes: Map<string, string[]>,
+): string[] | undefined {
+  const keys = matchFetchRouteKeys(normalized, routes);
+  const method = call.underBase && call.urlBase?.method;
+  if (!method || !keys) return keys;
+  return keys.filter((key) => key.startsWith('/') || key.startsWith(`${method} `));
+}
+
+function recordFetchSite(
+  edge: FetchEdgeEvidence,
+  call: ExtractedFetchCall,
+  callable: string | undefined,
+): void {
+  const owner = callable?.includes('|') ? undefined : callable;
+  if (owner !== undefined) edge.via.add(owner);
+  if (call.requestSite) {
+    const method = call.underBase && call.urlBase?.method;
+    const siteOwner = owner || (call.enclosingId === null ? '-' : '');
+    edge.requests.add(`${call.requestSite}:${method || ''}:${siteOwner}`);
+  }
+  if (call.underBase !== undefined && !call.underBase.includes('|')) edge.bases.add(call.underBase);
+}
+
+function appendFetchSites(reason: string, edge: FetchEdgeEvidence): string {
+  if (edge.bases.size > 0) {
+    for (const request of [...edge.requests].sort(compareCodeUnits)) reason += `|site:${request}`;
+  }
+  for (const base of [...edge.bases].sort(compareCodeUnits)) reason += `|base:${base}`;
+  return reason;
+}
+
 /**
  * Create FETCHES edges from extracted fetch() calls to matching Route nodes.
  * When consumerContents is provided, extracts property access patterns from
@@ -911,9 +951,10 @@ export const processNextjsFetchRoutes = (
   const linkedRoutes: (string[] | undefined)[] = [];
   const sites = new Map<number, { filePath: string; routes: Set<string> }>();
   fetchCalls.forEach((call, index) => {
-    const normalized = normalizeFetchURL(call.fetchURL);
+    const normalized = normalizeFetchSiteURL(call.fetchURL, call.underBase !== undefined);
     if (!normalized) return;
-    const routeKeys = matchFetchRouteKeys(normalized, routeUrlToKeys);
+    const routeKeys = routeKeysForRequest(call, normalized, routeUrlToKeys);
+    if (routeKeys?.length === 0) return;
     linkedRoutes[index] = routeKeys;
     if (!routeKeys && !matchesSomeRoute(normalized, routeUrlToKeys)) return;
     if (call.site === undefined) {
@@ -937,13 +978,7 @@ export const processNextjsFetchRoutes = (
   // callable that contains it.
   const edges = new Map<
     string,
-    {
-      sourceId: string;
-      targetId: string;
-      filePath: string;
-      via: Set<string>;
-      bases: Set<string>;
-    }
+    FetchEdgeEvidence & { sourceId: string; targetId: string; filePath: string }
   >();
   for (const [index, call] of fetchCalls.entries()) {
     const routeKeys = linkedRoutes[index];
@@ -963,12 +998,11 @@ export const processNextjsFetchRoutes = (
           filePath: call.filePath,
           via: new Set<string>(),
           bases: new Set<string>(),
+          requests: new Set<string>(),
         };
         edges.set(id, edge);
       }
-      if (callable !== undefined && !callable.includes('|')) edge.via.add(callable);
-      if (call.underBase !== undefined && !call.underBase.includes('|'))
-        edge.bases.add(call.underBase);
+      recordFetchSite(edge, call, callable);
     }
   }
 
@@ -992,9 +1026,8 @@ export const processNextjsFetchRoutes = (
     for (const via of [...edge.via].sort(compareCodeUnits)) {
       reason = `${reason}|via:${via}`;
     }
-    for (const base of [...edge.bases].sort(compareCodeUnits)) {
-      reason = `${reason}|base:${base}`;
-    }
+    // A based edge may include several distinct requests with the same spelling.
+    reason = appendFetchSites(reason, edge);
 
     graph.addRelationship({
       id,

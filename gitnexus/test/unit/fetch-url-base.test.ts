@@ -3,26 +3,28 @@
  * `${name}` that opens a request URL, what a module exports for the calls that
  * import one, and how an imported base is resolved after parsing.
  */
+import { createFetchWrapperContext } from '../../src/core/ingestion/languages/typescript/fetch-wrapper.js';
+import {
+  readUrlBasePath,
+  urlBaseName,
+  type UrlBaseScope,
+} from '../../src/core/ingestion/languages/typescript/fetch-url-base.js';
 import { describe, expect, it } from 'vitest';
 import Parser from 'tree-sitter';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
 import {
-  createFetchWrapperContext,
   type FetchWrapperCall,
   type FetchWrapperReexport,
 } from '../../src/core/ingestion/route-extractors/fetch-wrapper.js';
 import { resolveFetchWrapperTargets } from '../../src/core/ingestion/route-extractors/fetch-wrapper-index.js';
 import type { FetchWrapperDef } from '../../src/core/ingestion/workers/parse-worker.js';
 import {
-  readUrlBasePath,
   resolveFetchUrlBases,
   urlBaseLabel,
-  urlBaseName,
   withUrlBasePath,
   type FetchUrlBase,
   type FetchUrlConstant,
-  type UrlBaseScope,
 } from '../../src/core/ingestion/route-extractors/fetch-url-base.js';
 import { normalizeFetchURL } from '../../src/core/ingestion/route-extractors/nextjs.js';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
@@ -2152,6 +2154,12 @@ describe('TypeScript only: the path of a URL base', () => {
     expect(baseOf(`${outer}namespace Legacy { export const API = '/v2'; }\n${use}`)).toEqual(
       path('/api'),
     );
+  });
+
+  it('keeps a module binding visible inside an unrelated namespace', () => {
+    const source =
+      "export {}; const API='/module'; namespace Other { export const API='/foreign'; } namespace Client { function send() { request(`${API}/users`); } }";
+    expect(baseOf(source)).toEqual(path('/module'));
   });
 
   it('declines a namespace member the namespace object can be assigned through', () => {

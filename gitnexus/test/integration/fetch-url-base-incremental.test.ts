@@ -14,6 +14,7 @@ import * as lbugAdapter from '../../src/core/lbug/lbug-adapter.js';
 import { runFullAnalysis } from '../../src/core/run-analyze.js';
 import { getStoragePaths } from '../../src/storage/repo-manager.js';
 import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
+import { createIsolatedAnalysisRepo } from '../helpers/incremental-test-repo.js';
 import { createTempDir } from '../helpers/test-db.js';
 
 async function readFetchTargets(repo: string) {
@@ -31,13 +32,7 @@ async function readFetchTargets(repo: string) {
 it('moves the links of unchanged clients when the base constant changes', async () => {
   const temp = await createTempDir();
   try {
-    const root = await fs.realpath(temp.dbPath);
-    const repo = path.join(root, 'repo');
-    await fs.mkdir(repo);
-    vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
-    vi.stubEnv('GITNEXUS_STORAGE_PATH', undefined);
-    vi.stubEnv('GITNEXUS_STORAGE_ROOT', undefined);
-    vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
+    const repo = await createIsolatedAnalysisRepo(temp.dbPath, vi.stubEnv);
 
     const write = (file: string, source: string) => fs.writeFile(path.join(repo, file), source);
     const route = (url: string) =>

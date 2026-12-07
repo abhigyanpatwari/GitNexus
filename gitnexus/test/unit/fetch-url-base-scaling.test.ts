@@ -5,15 +5,18 @@
 import { describe, expect, it, vi } from 'vitest';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
-import { createFetchWrapperContext } from '../../src/core/ingestion/route-extractors/fetch-wrapper.js';
-import * as urlBase from '../../src/core/ingestion/route-extractors/fetch-url-base.js';
+import { createFetchWrapperContext } from '../../src/core/ingestion/languages/typescript/fetch-wrapper.js';
+import * as urlBase from '../../src/core/ingestion/languages/typescript/fetch-url-base.js';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
 import { typescriptProvider } from '../../src/core/ingestion/languages/typescript.js';
 
-vi.mock('../../src/core/ingestion/route-extractors/fetch-url-base.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof urlBase>();
-  return { ...actual, readUrlBasePath: vi.fn(actual.readUrlBasePath) };
-});
+vi.mock(
+  '../../src/core/ingestion/languages/typescript/fetch-url-base.js',
+  async (importOriginal) => {
+    const actual = await importOriginal<typeof urlBase>();
+    return { ...actual, readUrlBasePath: vi.fn(actual.readUrlBasePath) };
+  },
+);
 
 const parser = new Parser();
 parser.setLanguage(TypeScript.typescript);
@@ -105,4 +108,25 @@ describe('reading URL bases as a file grows', () => {
       expect(reads).toBeLessThanOrEqual(forwards * (Math.ceil(Math.log2(forwards)) + 2));
     },
   );
+});
+
+it('collects repeated aliases without copying the entire bucket for each declaration', () => {
+  const source = [
+    "const API = externalOrigin + '/api';",
+    'function send() { return fetch(`${API}/users`); }',
+    ...Array.from({ length: 200 }, (_, i) => `function unit${i}() { const signal = reading; }`),
+  ].join('\n');
+  const { context } = contextOf(source);
+  let visited = 0;
+  const iterator = Array.prototype[Symbol.iterator];
+  Array.prototype[Symbol.iterator] = function () {
+    if (this[0] === 'reading') visited += this.length;
+    return iterator.call(this);
+  };
+  try {
+    expect(context.calls()).toHaveLength(1);
+  } finally {
+    Array.prototype[Symbol.iterator] = iterator;
+  }
+  expect(visited).toBeLessThanOrEqual(200);
 });

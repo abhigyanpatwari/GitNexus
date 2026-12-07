@@ -495,6 +495,66 @@ function basesOfEdge(reason: unknown): Map<string, string[]> {
   return bases;
 }
 
+interface FetchRequest {
+  method: string;
+  detection?: HttpDetection;
+  /** Persisted callable id, or `-` for a request outside a callable. */
+  owner?: string;
+}
+
+/** A recorded site identifies the exact request even when two scopes spell a base alike. */
+function requestsForFetchContract(
+  consumers: HttpDetection[],
+  pathNorm: string,
+  routePath: string,
+  reason: string,
+): FetchRequest[] {
+  const sites = [...reason.matchAll(/\|site:(\d+:\d+):([A-Z]*):([^|]*)(?=\||$)/g)];
+  if (!sites.length) {
+    const candidates = requestsOfEdge(consumers, pathNorm, basesOfEdge(reason));
+    const methods = new Set(candidates.map((d) => d.method));
+    return [
+      {
+        method: methods.size === 1 ? candidates[0].method : 'GET',
+        detection: candidates.length === 1 ? candidates[0] : undefined,
+      },
+    ];
+  }
+  const bySite = new Map(consumers.map((d) => [d.requestSite, d]));
+  const requests: FetchRequest[] = [];
+  for (const [, site, provedMethod, owner] of sites) {
+    const detection = bySite.get(site);
+    const method = provedMethod || detection?.method;
+    if (!method) continue;
+    requests.push({
+      method,
+      owner,
+      detection: detection ?? {
+        role: 'consumer',
+        framework: 'fetch',
+        method,
+        path: routePath,
+        name: null,
+        line: Number(site.split(':')[0]),
+        confidence: 0.9,
+      },
+    });
+  }
+  return requests;
+}
+
+async function resolveFetchOwner(
+  { owner, detection }: FetchRequest,
+  filePath: string,
+  symbols: FileSymbols,
+  resolve: (file: string, detection: HttpDetection) => Promise<ResolvedSymbol | null>,
+): Promise<ResolvedSymbol | null> {
+  if (owner === '-') return null;
+  if (!owner) return detection ? resolve(filePath, detection) : null;
+  const hit = await symbols.findById(filePath, owner);
+  return hit ? { uid: owner, name: String(hit.name ?? hit[1]), filePath } : null;
+}
+
 function contractIdFor(method: string, pathNorm: string): string {
   return `http::${method.toUpperCase()}::${pathNorm}`;
 }
@@ -958,7 +1018,12 @@ export class HttpRouteExtractor implements ContractExtractor {
 
     const graphConsumers =
       dbExecutor != null
-        ? await this.extractConsumersGraph(dbExecutor, getDetections, resolveDetectionSymbol)
+        ? await this.extractConsumersGraph(
+            dbExecutor,
+            getDetections,
+            resolveDetectionSymbol,
+            fileSymbols,
+          )
         : [];
     const consumers = this.mergeGraphAndSourceContracts(
       graphConsumers,
@@ -1214,6 +1279,7 @@ export class HttpRouteExtractor implements ContractExtractor {
     db: CypherExecutor,
     getDetections: (rel: string) => Promise<HttpDetection[]>,
     resolveSymbol: (filePath: string, d: HttpDetection) => Promise<ResolvedSymbol | null>,
+    fileSymbols: FileSymbols,
   ): Promise<ExtractedContract[]> {
     const out: ExtractedContract[] = [];
     let rows: Record<string, unknown>[];
@@ -1231,65 +1297,32 @@ export class HttpRouteExtractor implements ContractExtractor {
       const filePath = String(row.filePath ?? '');
       const routePath = String(row.routePath ?? '');
       const pathNorm = normalizeHttpPath(routePath);
-      let method = 'GET';
-      // Prefer the plugin's detected method if we can find a matching
-      // fetch/axios call in the same file.
       const detections = filePath ? await getDetections(filePath) : [];
-      // Symmetric to the provider path: if multiple consumer calls in
-      // the same file share the same normalized path (e.g. a GET
-      // fetch AND a POST fetch to `/api/orders`), `.find()` silently
-      // picked the first verb and keyed the contract id on the wrong
-      // method. With no upstream method signal here, refuse to guess
-      // when candidates are ambiguous — leave `method` at its
-      // conservative 'GET' default.
-      // The ingestion also links a request under the path its base constant
-      // holds, `${API_BASE}/orders` to `/api/orders`, and says so on the edge.
-      // That request is a candidate too, though it is not written with the
-      // route's path.
-      const consumerCandidates = requestsOfEdge(
-        detections.filter((d) => d.role === 'consumer'),
-        pathNorm,
-        basesOfEdge(row.fetchReason),
-      );
-      if (consumerCandidates.length === 1) {
-        method = consumerCandidates[0].method;
+      const consumers = detections.filter((d) => d.role === 'consumer');
+      const reason = String(row.fetchReason ?? '');
+      const requests = requestsForFetchContract(consumers, pathNorm, routePath, reason);
+      for (const request of requests) {
+        const { method } = request;
+        const resolved = await resolveFetchOwner(request, filePath, fileSymbols, resolveSymbol);
+        const symbolName = resolved?.name ?? 'fetch';
+        out.push({
+          contractId: contractIdFor(method, pathNorm),
+          type: 'http',
+          role: 'consumer',
+          symbolUid: resolved?.uid ?? '',
+          symbolRef: { filePath: resolved?.filePath || filePath, name: symbolName },
+          symbolName,
+          confidence: 0.9,
+          meta: {
+            method,
+            path: pathNorm,
+            extractionStrategy: 'graph_assisted',
+            fetchReason: reason,
+          },
+        });
       }
-
-      const cid = contractIdFor(method, pathNorm);
-      let symbolUid = '';
-      let symbolName = 'fetch';
-      let symPath = filePath;
-      // Resolve the function CONTAINING the fetch by line-span. Do NOT fall back
-      // to the old `pickSymbolUid(syms, null)` first-symbol-in-file guess: an
-      // arbitrary wrong uid is worse than an empty one because it would win the
-      // contractId merge over a correctly-resolved source-scan contract (and the
-      // empty case degrades to the file-level boundary fallback downstream).
-      const resolved =
-        consumerCandidates.length === 1
-          ? await resolveSymbol(filePath, consumerCandidates[0])
-          : null;
-      if (resolved) {
-        symbolUid = resolved.uid;
-        symbolName = resolved.name;
-        symPath = resolved.filePath || filePath;
-      }
-      out.push({
-        contractId: cid,
-        type: 'http',
-        role: 'consumer',
-        symbolUid,
-        symbolRef: { filePath: symPath, name: symbolName },
-        symbolName,
-        confidence: 0.9,
-        meta: {
-          method,
-          path: pathNorm,
-          extractionStrategy: 'graph_assisted',
-          fetchReason: String(row.fetchReason ?? ''),
-        },
-      });
     }
-    return out;
+    return this.dedupeContracts(out);
   }
 
   // ─── Source-scan consumers ─────────────────────────────────────────

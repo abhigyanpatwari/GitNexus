@@ -11,6 +11,10 @@ const { loadBaselineClosure, moduleStem } = require('./baseline-closure.cjs');
 
 const ROOT = resolve(__dirname, '../../..');
 const SOURCE = resolve(process.env.BENCH_SOURCE_ROOT ?? ROOT, 'gitnexus');
+const providerWrapper = 'core/ingestion/languages/typescript/fetch-wrapper.ts';
+const wrapperSourceFile = existsSync(join(SOURCE, 'src', providerWrapper))
+  ? providerWrapper
+  : 'core/ingestion/route-extractors/fetch-wrapper.ts';
 const SETTINGS = JSON.parse(readFileSync(join(__dirname, 'baseline.json'), 'utf8'));
 const FILE = 'bench.ts';
 const hash = (identities) =>
@@ -55,7 +59,8 @@ function sourceMetadata() {
   const files = [
     '../gitnexus-shared/src/scope-resolution/position-index.ts',
     '../gitnexus-shared/src/scope-resolution/name-claims.ts',
-    'src/core/ingestion/route-extractors/fetch-wrapper.ts',
+    `src/${wrapperSourceFile}`,
+    'src/core/ingestion/languages/typescript/fetch-url-base.ts',
     'src/core/ingestion/route-extractors/fetch-wrapper-index.ts',
     'src/core/ingestion/route-extractors/framework-route-facts.ts',
     'src/core/ingestion/route-extractors/lexical-bindings.ts',
@@ -298,7 +303,7 @@ async function main() {
     import(
       pathToFileURL(join(SOURCE, '../gitnexus-shared/src/scope-resolution/position-index.ts')).href
     ),
-    load('core/ingestion/route-extractors/fetch-wrapper.ts'),
+    load(wrapperSourceFile),
   ]);
   const parser = new Parser();
   parser.setLanguage(TypeScript.typescript);

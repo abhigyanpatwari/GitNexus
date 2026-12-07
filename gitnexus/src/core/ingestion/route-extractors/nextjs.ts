@@ -66,13 +66,18 @@ function collapseInterpolations(url: string): string {
 // - Returns null for URLs that cannot be statically resolved (string
 //   concatenation, function calls, non-API paths).
 export function normalizeFetchURL(rawURL: string): string | null {
+  return normalizeFetchSiteURL(rawURL, false);
+}
+
+/** A request with a resolved base sends its path without the URL fragment. */
+export function normalizeFetchSiteURL(rawURL: string, hasResolvedBase: boolean): string | null {
   const unquoted = rawURL.replace(/^`|`$/g, '');
   const unbound = stripLeadingTemplatePrefix(unquoted);
   if (unbound === null) return null;
   // Collapse interpolations before splitting, so the `?` of
   // `${repo ? `?repo=${repo}` : ''}` does not end the path; one glued to the
   // end of the last static segment is a query or suffix, not a segment.
-  let url = collapseInterpolations(unbound).split('?')[0];
+  let url = collapseInterpolations(unbound).split(hasResolvedBase ? /[?#]/ : '?', 1)[0];
   url = url.replace(/([^/\uE000])\uE000+$/, '$1').replace(/\uE000/g, '[param]');
   // Strip file extensions from URLs (PHP projects use /api/upload.php but routes are /api/upload)
   url = url.replace(/\.(php|asp|aspx|jsp|cgi)$/, '');

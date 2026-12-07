@@ -808,6 +808,10 @@ interface LanguageProviderConfig {
     lineOffset: number,
   ) => FetchUrlConstant[];
 
+  /** Dependencies that can participate in a partially initialized export. An
+   * incomplete inventory leaves that export unresolved. */
+  readonly snapshotDependencies?: (file: ParsedFile) => readonly string[] | undefined;
+
   /** Scope-aware evidence for every callable declaration, including non-wrappers. */
   readonly extractFetchWrapperFacts?: (
     definition: Parser.SyntaxNode,

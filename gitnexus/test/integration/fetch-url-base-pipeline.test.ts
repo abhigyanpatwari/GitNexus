@@ -15,6 +15,7 @@ import type { GraphRelationship } from 'gitnexus-shared';
 import { HttpRouteExtractor } from '../../src/core/group/extractors/http-route-extractor.js';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
 import type { PipelineResult } from '../../src/types/pipeline.js';
+import { writeFixtureRepo } from '../helpers/resolution-graph.js';
 
 const SERVER = `const express = require('express');
 const app = express();
@@ -242,10 +243,7 @@ describe('a request URL that opens with a base constant', () => {
 
   beforeAll(async () => {
     repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-fetch-url-base-'));
-    for (const [file, source] of Object.entries(SOURCES)) {
-      await fs.mkdir(path.dirname(path.join(repo, file)), { recursive: true });
-      await fs.writeFile(path.join(repo, file), source);
-    }
+    writeFixtureRepo(repo, SOURCES);
     result = await runPipelineFromRepo(repo, () => {}, {});
     result.graph.forEachRelationship((rel) => void relationships.push(rel));
   }, 120_000);
@@ -491,10 +489,7 @@ describe('one request whose two readings reach one route', () => {
       'web/under-base.js':
         "const V1 = '/api/v1';\nexport const loadV1Status = () => fetch(`${V1}/status`);\n",
     };
-    for (const [file, source] of Object.entries(sources)) {
-      await fs.mkdir(path.dirname(path.join(repo, file)), { recursive: true });
-      await fs.writeFile(path.join(repo, file), source);
-    }
+    writeFixtureRepo(repo, sources);
     result = await runPipelineFromRepo(repo, () => {}, {});
     result.graph.forEachRelationship((rel) => void relationships.push(rel));
   }, 120_000);
@@ -566,10 +561,7 @@ describe('the group contracts of requests linked under a base', () => {
         '',
       ].join('\n'),
     };
-    for (const [file, source] of Object.entries(sources)) {
-      await fs.mkdir(path.dirname(path.join(repo, file)), { recursive: true });
-      await fs.writeFile(path.join(repo, file), source);
-    }
+    writeFixtureRepo(repo, sources);
     result = await runPipelineFromRepo(repo, () => {}, {});
   }, 120_000);
 
@@ -630,5 +622,166 @@ describe('the group contracts of requests linked under a base', () => {
       ['http::DELETE::/api/sessions', 'endSession'],
       ['http::POST::/api/orders', 'createOrder'],
     ]);
+  });
+});
+
+describe('settled exports and individual fetch sites', () => {
+  const sources: Record<string, string> = {
+    'real.js': `function request(url) { return fetch(url); } exports.request = request;`,
+    'config.js': `exports.API = '/cfg';`,
+    'barrel.js': `const { request } = require('./real'); exports.request = null; exports.request = request;`,
+    'forward.js': `const { request } = require('./barrel'); exports.run = () => request('/wrapper-real');`,
+    'config-barrel.js': `const { API } = require('./config'); exports.API = null; exports.API = API;`,
+    'base-forward.js':
+      "const { API } = require('./config-barrel'); exports.run = () => fetch(`${API}/forward`, {method: 'DELETE'});",
+    'cycle-config.js': `exports.API = '/initial'; require('./cycle'); exports.API = '/final';`,
+    'cycle.js':
+      "const { API } = require('./cycle-config'); exports.run = () => fetch(`${API}/cycle`, {method: 'DELETE'});",
+    'opaque-config.js':
+      "exports.API='/first'; const name='./opaque'; require(name); exports.API='/final';",
+    'opaque.js':
+      "const {API}=require('./opaque-config'); exports.run=()=>fetch(`${API}/opaque`,{method:'DELETE'});",
+    'loader-config.js':
+      "exports.API='/first';const load=require;load('./loader');exports.API='/final';",
+    'loader.js':
+      "const {API}=require('./loader-config');exports.run=()=>fetch(`${API}/aliased-load`,{method:'DELETE'});",
+    'write.js':
+      "const cfg = require('./config'); const alias = cfg; alias.API = '/actual'; const { API } = require('./config'); exports.run = () => fetch(`${API}/mutable`, {method: 'PATCH'});",
+    'shadow.js':
+      "const API = '/api'; function fetch(key) { return key; } exports.run = () => fetch(`${API}/local`, {method: 'POST'});",
+    'environment.js':
+      "const { env } = require('node:process'); env.TEST_FETCH = '/actual'; const API = process.env.TEST_FETCH || '/false'; exports.run = () => fetch(`${API}/env`, {method: 'POST'});",
+    'owner.js':
+      "globalThis.cfg = { process: { env: { API: '/actual' } } }; const API = cfg.process.env.API || '/false'; exports.run = () => fetch(`${API}/owner`, {method: 'POST'});",
+    'global.js':
+      "globalThis.process = {env: {API: '/actual'}}; const API = process.env.API || '/false'; fetch(`${API}/global`, {method: 'POST'});",
+    'alias.js':
+      "var API = '/false'; const page = globalThis; page.API = '/actual'; fetch(`${API}/alias`, {method: 'POST'});",
+    'double.js': "const API='/api'; exports.run = () => fetch(`${API}/a//b`, {method: 'POST'});",
+    'blocks.js':
+      "exports.run = () => { { const API='/one'; fetch(`${API}/items`, {method:'PUT'}); } { const API='/two'; fetch(`${API}/items`, {method:'PATCH'}); } };",
+    'combined.js': [
+      "const API='/plain';",
+      "function makeOne() { return fetch('/plain/both', {method:'POST'}); }",
+      "function makeTwo() { return fetch(`${API}/both`, {method:'POST'}); }",
+      'module.exports = {makeOne, makeTwo};',
+    ].join('\n'),
+    'fragment.js':
+      "const API='/api'; exports.run=()=>fetch(`${API}/fragment#header`, {method:'POST'});",
+    'numeric.js': "const API='/v/'+2; exports.run=()=>fetch(`${API}/save`, {method:'POST'});",
+    'comment.js':
+      "const API='/api'; exports.run=()=>fetch(`${API /* | */}/comment`, {method:'POST'});",
+  };
+  const providers = [
+    ['get', '/wrapper-real'],
+    ['delete', '/cfg/forward'],
+    ['delete', '/final/cycle'],
+    ['delete', '/final/opaque'],
+    ['delete', '/final/aliased-load'],
+    ['patch', '/cfg/mutable'],
+    ['post', '/api/local'],
+    ['post', '/false/env'],
+    ['post', '/false/owner'],
+    ['post', '/false/global'],
+    ['post', '/false/alias'],
+    ['post', '/api/a/b'],
+    ['put', '/one/items'],
+    ['patch', '/two/items'],
+    ['post', '/plain/both'],
+    ['post', '/api/fragment'],
+    ['post', '/v/2/save'],
+    ['post', '/api/comment'],
+  ];
+  let repo: string;
+  const edges: Record<string, unknown>[] = [];
+  let contracts: string[][];
+  beforeAll(async () => {
+    repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-fetch-sites-'));
+    writeFixtureRepo(repo, {
+      'server.js': [
+        "const app = require('express')();",
+        ...providers.map(([method, url]) => `app.${method}('${url}', (req,res) => res.end());`),
+      ].join('\n'),
+      ...sources,
+    });
+    const { graph } = await runPipelineFromRepo(repo, () => {}, {});
+    for (const rel of graph.iterRelationshipsByType('FETCHES'))
+      edges.push({
+        fileId: rel.sourceId,
+        filePath: graph.getNode(rel.sourceId)?.properties.filePath,
+        routePath: graph.getNode(rel.targetId)?.properties.name,
+        routeId: rel.targetId,
+        fetchReason: rel.reason,
+      });
+    const symbols = [...graph.iterNodes()]
+      .filter((n) => n.label === 'Function')
+      .map((n) => ({ ...n.properties, uid: n.id, labels: [n.label] }));
+    const query = async (q: string, p?: Record<string, unknown>) => {
+      if (q.includes("'FETCHES'")) return edges;
+      if (!q.includes('UNION ALL')) return [];
+      const files = Array.isArray(p?.filePaths) ? p.filePaths : [p?.filePath];
+      return symbols.filter((s) => files.includes(s.filePath));
+    };
+    const extracted = await new HttpRouteExtractor().extract(query, repo, {
+      id: 'web',
+      path: '.',
+      repoPath: repo,
+      storagePath: path.join(repo, '.gitnexus'),
+    });
+    contracts = extracted
+      .filter((c) => c.role === 'consumer' && c.meta.extractionStrategy === 'graph_assisted')
+      .map((c) => [c.symbolRef.filePath, c.contractId, c.symbolName]);
+  }, 120_000);
+  afterAll(async () => {
+    await fs.rm(repo, { recursive: true, force: true });
+  });
+
+  it.each([
+    'cycle',
+    'opaque',
+    'loader',
+    'write',
+    'shadow',
+    'environment',
+    'owner',
+    'global',
+    'alias',
+    'double',
+  ])('keeps an unproved prefix out of %s', (file) => {
+    expect(edges.filter((e) => e.filePath === `${file}.js`)).toEqual([]);
+  });
+  it.each([
+    ['forward', 'GET /wrapper-real'],
+    ['base-forward', 'DELETE /cfg/forward'],
+  ])('follows the final export used by %s', (file, route) => {
+    expect(edges.filter((e) => e.filePath === `${file}.js`).map((e) => e.routeId)).toEqual([
+      `Route:${route}`,
+    ]);
+  });
+  it.each([
+    [
+      'blocks',
+      [
+        ['http::PATCH::/two/items', 'run'],
+        ['http::PUT::/one/items', 'run'],
+      ],
+    ],
+    [
+      'combined',
+      [
+        ['http::POST::/plain/both', 'makeOne'],
+        ['http::POST::/plain/both', 'makeTwo'],
+      ],
+    ],
+    ['fragment', [['http::POST::/api/fragment', 'run']]],
+    ['numeric', [['http::POST::/v/2/save', 'run']]],
+    ['comment', [['http::POST::/api/comment', 'run']]],
+  ] as const)('uses the method and caller of each contributing request in %s', (file, expected) => {
+    expect(
+      contracts
+        .filter(([name]) => name === `${file}.js`)
+        .map(([, ...row]) => row)
+        .sort(),
+    ).toEqual(expected);
   });
 });

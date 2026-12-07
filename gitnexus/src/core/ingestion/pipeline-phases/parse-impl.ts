@@ -18,7 +18,11 @@
 import type { LanguageProvider } from '../language-provider.js';
 import type { FetchWrapperCall, FetchWrapperReexport } from '../route-extractors/fetch-wrapper.js';
 import { resolveFetchWrapperTargets } from '../route-extractors/fetch-wrapper-index.js';
-import { resolveFetchUrlBases, type FetchUrlConstant } from '../route-extractors/fetch-url-base.js';
+import {
+  reentrantExports,
+  resolveFetchUrlBases,
+  type FetchUrlConstant,
+} from '../route-extractors/fetch-url-base.js';
 import {
   BindingAccumulator,
   enrichExportedTypeMap,
@@ -363,6 +367,40 @@ export async function extractCrossFileRoutes(
   }
 
   return out;
+}
+
+async function settleFetchExports(
+  constants: readonly FetchUrlConstant[],
+  reexports: readonly FetchWrapperReexport[],
+  parsedFiles: readonly import('gitnexus-shared').ParsedFile[],
+  parsedFileStorePath: string | undefined,
+  resolveModule: (file: string, specifier: string) => readonly string[],
+) {
+  const startupExports = new Set(
+    [...constants, ...reexports].filter((fact) => fact.afterLoad).map((fact) => fact.filePath),
+  );
+  const filesInMemory =
+    startupExports.size && !parsedFileStorePath
+      ? new Map(parsedFiles.map((file) => [file.filePath, file]))
+      : undefined;
+  const unsettled = await reentrantExports(startupExports, resolveModule, async (paths) => {
+    const files = parsedFileStorePath
+      ? await loadParsedFilesForPaths(parsedFileStorePath, paths)
+      : filesInMemory;
+    const dependencies = new Map<string, readonly string[]>();
+    for (const path of paths) {
+      const file = files?.get(path);
+      const loads = file && getProviderForFile(path)?.snapshotDependencies?.(file);
+      if (loads) dependencies.set(path, loads);
+    }
+    return dependencies;
+  });
+  return {
+    constants: constants.filter((fact) => !fact.afterLoad || !unsettled.has(fact.filePath)),
+    reexports: reexports.map((fact) =>
+      fact.afterLoad && unsettled.has(fact.filePath) ? { ...fact, loose: true as const } : fact,
+    ),
+  };
 }
 
 /**
@@ -788,11 +826,6 @@ export async function runChunkedParseAndResolve(
   // collect types from the refined graph below, before enriching file-scope bindings.
   const chunkExportedTypes = postParseLanguages.size === 0 ? exportedTypeMap : undefined;
   const bindingAccumulator = new BindingAccumulator();
-  let allFetchCalls: ExtractedFetchCall[] = [];
-  let allFetchWrapperDefs: FetchWrapperDef[] = [];
-  let allFetchWrapperCalls: FetchWrapperCall[] = [];
-  const allFetchWrapperReexports: FetchWrapperReexport[] = [];
-  const allFetchUrlConstants: FetchUrlConstant[] = [];
   const allExtractedRoutes: ExtractedRoute[] = [];
   const allDecoratorRoutes: ExtractedDecoratorRoute[] = [];
   const allRouteFacts: { filePath: string; facts: unknown; routePosition: number }[] = [];
@@ -800,6 +833,11 @@ export async function runChunkedParseAndResolve(
   const allRouterImports: ExtractedRouterImport[] = [];
   const allRouterConstructorPrefixes: ExtractedRouterConstructorPrefix[] = [];
   const allRouterModuleAliases: ExtractedRouterModuleAlias[] = [];
+  let allFetchCalls: ExtractedFetchCall[] = [];
+  let allFetchWrapperDefs: FetchWrapperDef[] = [];
+  let allFetchWrapperCalls: FetchWrapperCall[] = [];
+  const allFetchWrapperReexports: FetchWrapperReexport[] = [];
+  const allFetchUrlConstants: FetchUrlConstant[] = [];
   // Per-file Python module constants (#2391); resolved into decorator route paths
   // below, after cross-file aggregation, alongside the include_router prefix pass.
   const allModuleConstants: ExtractedModuleConstants[] = [];
@@ -1567,12 +1605,19 @@ export async function runChunkedParseAndResolve(
   ): readonly string[] =>
     resolveRouteModuleTargets(fromFile, parsedImport.targetRaw ?? '', parsedImport);
 
+  const { constants: settledConstants, reexports: settledReexports } = await settleFetchExports(
+    allFetchUrlConstants,
+    allFetchWrapperReexports,
+    allParsedFiles,
+    parsedFileStorePath,
+    resolveRouteModuleTargets,
+  );
   const resolvedFetchWrappers = resolveFetchWrapperTargets(
     allFetchWrapperDefs,
     allFetchWrapperCalls,
     resolveRouteModuleTargets,
-    allFetchWrapperReexports,
-    allFetchUrlConstants,
+    settledReexports,
+    settledConstants,
   );
   allFetchWrapperDefs = resolvedFetchWrappers.definitions;
   // A request URL may open with a base another module exports: find its path
@@ -1582,12 +1627,12 @@ export async function runChunkedParseAndResolve(
   // forwards it.
   allFetchCalls = resolveFetchUrlBases(
     allFetchCalls,
-    allFetchUrlConstants,
+    settledConstants,
     resolvedFetchWrappers.resolveImport,
   );
   allFetchWrapperCalls = resolveFetchUrlBases(
     resolvedFetchWrappers.calls,
-    allFetchUrlConstants,
+    settledConstants,
     resolvedFetchWrappers.resolveImport,
   );
 
