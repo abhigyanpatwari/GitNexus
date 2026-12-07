@@ -298,9 +298,11 @@ import type {
   ParsedImport,
   ReferenceSite,
   ScopeId,
+  SourcePosition,
   SupportedLanguages,
   SymbolDefinition,
   ImportItem,
+  NameClaimResult,
   TypeRef,
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
@@ -370,7 +372,30 @@ export type { ConstraintContext } from 'gitnexus-shared';
  *  it does not recognize, which is an answer ("not that kind of container"),
  *  so a language without an await route keeps the fold's identity behaviour. */
 export type ElementAccessRoute =
-  | { readonly kind: 'index' }
+  | {
+      readonly kind: 'index';
+      /** Record a proven invalid operand so later name lookups skip this reference. */
+      readonly rejectOperand?: () => undefined;
+      /** An independent walk already checked the operand using established
+       * container types. A candidate from a heuristic cannot reject it again. */
+      readonly operandChecked?: boolean;
+      /** Provider-classified literal or the lexical operand's declared type. */
+      readonly operand?: { readonly kind: 'literal' | 'type'; readonly value: string };
+      /** Imports and type parameters are resolved where the respective type was written. */
+      readonly declarationContext?: {
+        readonly scope: ScopeId;
+        readonly position?: SourcePosition;
+        readonly indexes: ScopeResolutionIndexes;
+        readonly operandBinding?: TypeRef;
+        /** The subscript can use a different lexical environment from the container. */
+        readonly useSite: { readonly inScope: ScopeId; readonly atRange?: SourcePosition };
+      };
+      /** Can a visible declaration override a built-in name used by this rule? */
+      readonly hasDeclaration?: (
+        name: string,
+        matches?: (claim: NameClaimResult) => boolean,
+      ) => boolean;
+    }
   | { readonly kind: 'await'; readonly name?: undefined }
   | { readonly kind: 'accessor'; readonly name: string };
 
@@ -1060,6 +1085,9 @@ export interface ScopeResolver {
    * `stripTypePreservingDecoration`, so the pointer resolves.
    */
   readonly elementTypeOf?: (containerType: string, via: ElementAccessRoute) => string | undefined;
+  /** Element spellings for validating a chain when the provider does not publish
+   * indexed receiver owners. Only a proven operand rejection affects resolution. */
+  readonly indexValidationElementType?: ScopeResolver['elementTypeOf'];
 
   /**
    * The type of an element reached from a call's result: a call-result

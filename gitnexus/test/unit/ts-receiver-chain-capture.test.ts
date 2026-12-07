@@ -61,7 +61,7 @@ describe('TypeScript receiver-chain capture', () => {
     // punctuation gate never fired and this call was INVISIBLE — no edge and no
     // recorded drop. The chain is what makes it visible; the `i` step carries no
     // name because a subscript key is a value, not a member.
-    expect(chainsFor(`${MODELS}\nrepos[0].save();\n`)).toMatchObject({ save: '2|repos|i' });
+    expect(chainsFor(`${MODELS}\nrepos[0].save();\n`)).toMatchObject({ save: '3|repos|i' });
   });
 
   it('emits one index step per subscript, so a nested container is not flattened', () => {
@@ -69,7 +69,7 @@ describe('TypeScript receiver-chain capture', () => {
     // COUNT is the only thing that distinguishes `nested[0]` (still a container)
     // from `nested[0][1]` (an element).
     const src = `${MODELS}\ndeclare const nested: User[][];\nnested[0][1].save();\n`;
-    expect(chainsFor(src)).toMatchObject({ save: '2|nested|i|i' });
+    expect(chainsFor(src)).toMatchObject({ save: '3|nested|i|i' });
   });
 
   it('emits no chain for a bare-name receiver — there is nothing to fold', () => {

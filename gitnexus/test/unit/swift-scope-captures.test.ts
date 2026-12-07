@@ -54,15 +54,15 @@ describe('Swift subscript receiver chains', () => {
       ?.text;
 
   it.each([
-    ['repos[0].save()', '2|repos|i'],
-    ['repos[0x1].save()', '2|repos|i'],
-    ['repos?[0].save()', '2|repos|i'],
-    ['repos[i].save()', '2|repos|i|~'],
-    ['repos[keyPath: 0].save()', '2|repos|i|~'],
-    ['repos[0, 1].save()', '2|repos|i|~'],
-    ['repos[-1].save()', '2|repos|i|~'],
-    ['byName["a"]?.save()', '2|byName|i|~'],
-    ['repos[0..<2].first?.save()', '2|repos|i|ffirst|~'],
+    ['repos[0].save()', '3|repos|i'],
+    ['repos[0x1].save()', '3|repos|i'],
+    ['repos?[0].save()', '3|repos|i'],
+    ['repos[i].save()', '3|repos|i|~'],
+    ['repos[keyPath: 0].save()', '3|repos|i|~'],
+    ['repos[0, 1].save()', '3|repos|i|~'],
+    ['repos[-1].save()', '3|repos|i|~'],
+    ['byName["a"]?.save()', '3|byName|i|~'],
+    ['repos[0..<2].first?.save()', '3|repos|i|ffirst|~'],
   ])('%s mints %s', (statement, chain) => {
     expect(chainOf(statement)).toBe(chain);
   });

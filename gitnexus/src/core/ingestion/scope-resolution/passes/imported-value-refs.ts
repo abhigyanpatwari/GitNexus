@@ -22,6 +22,7 @@
  * of this one, so the file guard is what keeps this pass proportional.
  */
 
+import { skipsReferenceSite } from '../reference-site-skip.js';
 import type { ParsedFile } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -65,7 +66,7 @@ export function emitImportedValueReferences(
       // this pass exists for the BARE identifier an import binds.
       if (site.explicitReceiver !== undefined) continue;
       const siteKey = callableFlowSiteKey(parsed.filePath, site.atRange);
-      if (skipSites.has(siteKey)) continue;
+      if (skipsReferenceSite(skipSites, siteKey, site)) continue;
 
       const def = findValueBindingInScope(
         site.inScope,

@@ -36,6 +36,7 @@
  * name inference, and keep being reported when it declines.
  */
 
+import { skipsReferenceSite } from '../reference-site-skip.js';
 import type { CallableFlowOperand, ParsedFile, Scope, ScopeId } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { answeredSiteKey } from '../resolution-outcome.js';
@@ -364,7 +365,7 @@ export function emitReturnShapeMemberAccesses(
       const receiver = site.explicitReceiver?.name;
       if (receiver === undefined || receiver.length === 0) continue;
       const siteKey = callableFlowSiteKey(parsed.filePath, site.atRange);
-      if (skipSites.has(siteKey)) continue;
+      if (skipsReferenceSite(skipSites, siteKey, site)) continue;
 
       // The receiver's binding names the PRODUCER, not a class. That is the
       // whole point: `formatSpikeAlert` is a function, and before R3-4 there
