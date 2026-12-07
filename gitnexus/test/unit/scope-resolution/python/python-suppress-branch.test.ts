@@ -33,8 +33,53 @@ describe('Python `contextlib.suppress` branches (#4483)', () => {
     // A bare annotation at module level binds nothing.
     ['from contextlib import suppress\nsuppress: object', 'suppress(ValueError)'],
     ['import contextlib\ncontextlib: object', 'contextlib.suppress(ValueError)'],
+    // An `except ... as` target is unbound when its handler ends.
+    [
+      'from contextlib import suppress\ntry:\n    pass\nexcept ValueError as suppress:\n    pass',
+      'suppress(ValueError)',
+    ],
   ])('`%s` + `with %s` may stop the body partway', (prelude, header) => {
     expect(untypedAfterWith(prelude, header)).toBe(true);
+  });
+
+  /** Does the rebinding of `l` in a `with` continue untyped after it? */
+  const untyped = (source: string): boolean =>
+    emitPythonScopeCaptures(source, 'order.py').some(
+      (match) => match['@type-binding.untyped'] !== undefined,
+    );
+
+  it.each([
+    ['from contextlib import suppress', 'suppress(ValueError)'],
+    ['import contextlib', 'contextlib.suppress(ValueError)'],
+  ])('`%s` written after the function still names it for `with %s`', (postlude, header) => {
+    expect(
+      untyped(`class A:
+    def m(self): pass
+
+def f(l: A):
+    with ${header}:
+        l = A()
+    l.m()
+
+${postlude}
+`),
+    ).toBe(true);
+  });
+
+  it('reads the last module binding: a later rebinding replaces the later import', () => {
+    expect(
+      untyped(`class A:
+    def m(self): pass
+
+def f(l: A):
+    with suppress(ValueError):
+        l = A()
+    l.m()
+
+from contextlib import suppress
+suppress = make_manager()
+`),
+    ).toBe(false);
   });
 
   it.each([
@@ -67,10 +112,6 @@ describe('Python `contextlib.suppress` branches (#4483)', () => {
       'contextlib.suppress(ValueError)',
     ],
     ['from contextlib import suppress\ndel (first, suppress)', 'suppress(ValueError)'],
-    [
-      'from contextlib import suppress\ntry:\n    pass\nexcept ValueError as suppress:\n    pass',
-      'suppress(ValueError)',
-    ],
     ['from contextlib import suppress\n(suppress := make_manager())', 'suppress(ValueError)'],
     ['from contextlib import suppress\nsuppress += extra', 'suppress(ValueError)'],
     ['from contextlib import suppress\n[suppress] = managers', 'suppress(ValueError)'],

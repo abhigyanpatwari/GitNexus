@@ -695,6 +695,9 @@ interface ContextlibBinding {
   readonly name: string;
   readonly binds: 'modules' | 'suppress' | 'other';
   readonly start: number;
+  /** For an `except ... as` target: the end of its handler, which unbinds the
+   *  name, so the binding is in effect only inside the handler. */
+  readonly end?: number;
   readonly owner: SyntaxNode | null;
 }
 
@@ -777,16 +780,33 @@ function contextlibBindings(tree: Parser.Tree): ContextlibBindings {
     const bare =
       identifier.parent?.type === 'assignment' && !identifier.parent.childForFieldName('right');
     if (bare && scope?.type !== 'function_definition') continue;
+    const handler = exceptTargetHandler(identifier);
     bindings.push({
       name: identifier.text,
       binds: 'other',
       start: identifier.startIndex,
+      ...(handler === undefined ? {} : { end: handler.endIndex }),
       owner: scope,
     });
   }
   const result: ContextlibBindings = { bindings, definitions };
   contextlibMemo.set(tree, result);
   return result;
+}
+
+/**
+ * The `except` handler whose `as` target `identifier` is. Python unbinds the
+ * target when the handler ends, so after it the name holds no value of the
+ * handler's: a read either sees the binding from before the `try` (the
+ * handler did not run) or fails.
+ */
+function exceptTargetHandler(identifier: SyntaxNode): SyntaxNode | undefined {
+  const target = identifier.parent;
+  const pattern = target?.type === 'as_pattern_target' ? target.parent : null;
+  const handler = pattern?.type === 'as_pattern' ? pattern.parent : null;
+  return handler?.type === 'except_clause' || handler?.type === 'except_group_clause'
+    ? handler
+    : undefined;
 }
 
 /** Is `identifier` a name in an import statement? The import pass reads those. */
@@ -841,12 +861,29 @@ function contextlibNamesAt(node: SyntaxNode, kind: 'modules' | 'suppress', name:
   const nearest = visible.reduce((best, entry) =>
     span(entry.owner) < span(best.owner) ? entry : best,
   );
-  const before = visible.filter(
-    (entry) => entry.owner?.id === nearest.owner?.id && entry.start < node.startIndex,
+  const owned = visible.filter(
+    (entry) =>
+      entry.owner?.id === nearest.owner?.id &&
+      (entry.end === undefined || entry.end > node.startIndex),
   );
-  if (before.length === 0) return false;
-  const last = before.reduce((best, entry) => (entry.start > best.start ? entry : best));
-  return last.binds === kind;
+  const lastOf = (entries: readonly ContextlibBinding[]) =>
+    entries.length === 0
+      ? undefined
+      : entries.reduce((best, entry) => (entry.start > best.start ? entry : best));
+  const before = lastOf(owned.filter((entry) => entry.start < node.startIndex));
+  if (before?.binds === kind) return true;
+  // A function reads a module global when it runs, which is usually after the
+  // whole module ran: an import written after the function is in effect too.
+  if (nearest.owner !== null || !insideFunction(node)) return false;
+  const last = lastOf(owned.filter((entry) => entry.end === undefined));
+  return last?.binds === kind;
+}
+
+/** Is `node` inside a `def`, whose body runs when it is called? */
+function insideFunction(node: SyntaxNode): boolean {
+  for (let parent = node.parent; parent !== null; parent = parent.parent)
+    if (parent.type === 'function_definition') return true;
+  return false;
 }
 
 /** `except* E:`; older grammars name the clause, newer ones keep the `*` token. */
