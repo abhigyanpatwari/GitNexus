@@ -1,5 +1,14 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { load } from 'js-yaml';
@@ -76,11 +85,14 @@ describe('SonarQube Cloud analysis in GitHub Actions', () => {
   });
 
   it('reads the analysed revision as data', () => {
+    // The settings checkout comes first, into an empty workspace: nothing a
+    // fork commits can sit at its path.
     expect(scanSteps.map((step) => step.name)).toEqual([
+      "Check out the scanner settings of this workflow's revision",
+      'Move the settings out of the workspace',
       'Check out the revision to analyse',
       'Require the expected commit',
-      "Check out the scanner settings of this workflow's revision",
-      'Move the settings out of the analysed tree',
+      'Refuse links that leave the checkout',
       'Authenticate to SonarQube Cloud',
       'Install SonarScanner',
       'SonarQube scan',
@@ -120,7 +132,7 @@ describe('SonarQube Cloud analysis in GitHub Actions', () => {
       'sparse-checkout': 'sonar-project.properties',
       'sparse-checkout-cone-mode': false,
     });
-    const move = scanStep('Move the settings out of the analysed tree').run ?? '';
+    const move = scanStep('Move the settings out of the workspace').run ?? '';
     expect(move).toContain('"$RUNNER_TEMP/sonar-project.properties"');
     expect(move).toContain('rm -rf .sonar-settings');
     // The version check that installs the scanner starts from an empty
@@ -230,6 +242,55 @@ describe('SonarQube Cloud analysis in GitHub Actions', () => {
     }
     expect(settings.get('sonar.coverage.exclusions')).toBe('**/*');
     expect([...settings.keys()].some((key) => key.includes('lcov'))).toBe(false);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('links in the analysed checkout', () => {
+  function check(setup: (dir: string) => void) {
+    temp = mkdtempSync(path.join(tmpdir(), 'gitnexus-sonar-links-'));
+    const checkout = path.join(temp, 'checkout');
+    mkdirSync(path.join(checkout, 'src'), { recursive: true });
+    mkdirSync(path.join(checkout, '.git'));
+    writeFileSync(path.join(checkout, 'src', 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(path.join(temp, 'outside.txt'), 'runner file\n');
+    setup(checkout);
+    const step = scanStep('Refuse links that leave the checkout');
+    return spawnSync('bash', ['-c', step.run ?? 'exit 99'], { cwd: checkout, encoding: 'utf8' });
+  }
+
+  it('accepts a checkout without links and a link that stays inside', () => {
+    expect(check(() => {}).status).toBe(0);
+    expect(check((dir) => symlinkSync('src/a.ts', path.join(dir, 'alias.ts'))).status).toBe(0);
+    // Git's own directory is not analysed.
+    expect(check((dir) => symlinkSync('/etc/hostname', path.join(dir, '.git', 'x'))).status).toBe(
+      0,
+    );
+  });
+
+  it.each([
+    [
+      'an absolute path on the runner',
+      (dir: string) => symlinkSync('/proc/self/environ', path.join(dir, 'env.py')),
+    ],
+    [
+      'a relative path above the checkout',
+      (dir: string) => symlinkSync('../../outside.txt', path.join(dir, 'src', 'up.ts')),
+    ],
+    [
+      'a directory outside the checkout',
+      (dir: string) => symlinkSync('/etc', path.join(dir, 'etc')),
+    ],
+    [
+      'a chain that ends outside',
+      (dir: string) => {
+        symlinkSync('../outside.txt', path.join(dir, 'hop'));
+        symlinkSync('hop', path.join(dir, 'src', 'via.ts'));
+      },
+    ],
+  ])('fails on a link to %s', (_name, setup) => {
+    const result = check(setup);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('::error::A symbolic link resolves outside the checkout');
   });
 });
 

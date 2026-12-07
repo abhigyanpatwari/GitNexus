@@ -11,6 +11,8 @@ name: SonarQube scan
 #
 # The analysed revision can come from a fork, so this job treats it as data:
 #   - nothing from that checkout is installed, built, compiled or run;
+#   - a symbolic link that resolves outside the checkout fails the job, so
+#     the scanner cannot be made to read and upload a file of the runner;
 #   - the scanner settings come from the revision that owns this workflow
 #     (`github.sha`), are moved out of the workspace and passed with
 #     `project.settings`, so a settings file in the analysed tree is not read;
@@ -50,6 +52,26 @@ jobs:
       contents: read
       id-token: write
     steps:
+      # First, while the workspace is still empty: nothing a fork commits can
+      # sit at this path or redirect it.
+      - name: Check out the scanner settings of this workflow's revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .sonar-settings
+          persist-credentials: false
+          sparse-checkout: sonar-project.properties
+          sparse-checkout-cone-mode: false
+
+      - name: Move the settings out of the workspace
+        shell: bash
+        run: |
+          install -m 0644 .sonar-settings/sonar-project.properties "$RUNNER_TEMP/sonar-project.properties"
+          rm -rf .sonar-settings
+          # Java sources are analysed without compiled classes, and the
+          # scanner's version check below starts from here, not from the tree.
+          mkdir -p "$RUNNER_TEMP/sonar-empty"
+
       # A pull request is read through this repository's refs/pull/N/head, so
       # origin/main is this repository's main, also for a fork.
       - name: Check out the revision to analyse
@@ -74,23 +96,22 @@ jobs:
             exit 1
           fi
 
-      - name: Check out the scanner settings of this workflow's revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          path: .sonar-settings
-          persist-credentials: false
-          sparse-checkout: sonar-project.properties
-          sparse-checkout-cone-mode: false
-
-      - name: Move the settings out of the analysed tree
+      # The scanner uploads what it reads, and the project is public. A link
+      # to a file of the runner would publish that file.
+      - name: Refuse links that leave the checkout
         shell: bash
         run: |
-          install -m 0644 .sonar-settings/sonar-project.properties "$RUNNER_TEMP/sonar-project.properties"
-          rm -rf .sonar-settings
-          # Java sources are analysed without compiled classes, and the
-          # scanner's version check below starts from here, not from the tree.
-          mkdir -p "$RUNNER_TEMP/sonar-empty"
+          set -euo pipefail
+          root=$(pwd -P)
+          outside=0
+          while IFS= read -r -d '' link; do
+            target=$(realpath -m -- "$link")
+            if [[ "$target" != "$root" && "$target" != "$root"/* ]]; then
+              printf '::error::A symbolic link resolves outside the checkout: %q\n' "$link" >&2
+              outside=1
+            fi
+          done < <(find . -path ./.git -prune -o -type l -print0)
+          exit "$outside"
 
       - name: Authenticate to SonarQube Cloud
         uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2
@@ -131,10 +152,11 @@ jobs:
           fi
           # An analyzer can log ERROR and still upload a successful report.
           # bash pipefail also propagates scanner and quality gate failures.
-          # One message is expected: the JavaScript analyzer cannot hand over
-          # the syntax tree of a file whose string literals hold a lone UTF-16
-          # surrogate, which GitNexus sources and tests need. The analysis
-          # still completes and reports its quality gate.
+          # One message is expected on every run. Its likely cause: the
+          # JavaScript analyzer cannot hand over the syntax tree of a file
+          # whose string literals hold a lone UTF-16 surrogate, which GitNexus
+          # sources and tests need. The log names no file. The analysis still
+          # completes and reports its quality gate.
           sonar-scanner "${args[@]}" 2>&1 | awk '
             { print; fflush() }
             /^[0-9:.]+[[:space:]]+ERROR([[:space:]]|$)/ {
