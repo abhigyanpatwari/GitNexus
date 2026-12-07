@@ -90,7 +90,9 @@ describe.skipIf(optionalGrammarGate(SupportedLanguages.Swift).skip)(
         ...new Set(
           getRelationships(result, 'CALLS')
             .filter((edge) => edge.rel.sourceId === callerId)
-            .map((edge) => /^Function:main\.swift:((?:Address|User)\.\w+)#0$/.exec(edge.rel.targetId))
+            .map((edge) =>
+              /^Function:main\.swift:((?:Address|User)\.\w+)#0$/.exec(edge.rel.targetId),
+            )
             .filter((match): match is RegExpExecArray => match !== null)
             .map((match) => match[1]!),
         ),
