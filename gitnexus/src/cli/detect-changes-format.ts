@@ -38,6 +38,8 @@ type DetectChangesResult = {
   affected_processes?: AffectedProcess[];
   unmapped_files?: string[];
   omitted_untracked_sources?: string[];
+  omitted_untracked_sources_count?: number;
+  untracked_probe_failed?: boolean;
   incompatible_calls?: import('../core/ingestion/call-compatibility.js').BrokenKeywordCall[];
   incompatible_call_skips?: { filePath?: string; reason: string }[];
 };
@@ -83,17 +85,34 @@ export function formatDetectChangesResult(result: unknown): string {
       }),
     );
   }
-  // Scope `all` is tracked-vs-HEAD. When that diff is empty, name the untracked
-  // indexed sources Git never showed so the clean sentence is not the whole story.
+  // Scope `all` is tracked-vs-HEAD. Name untracked indexed sources outside that
+  // diff whether tracked changes exist or not; cap the preview at 10 while
+  // computing overflow against `omitted_untracked_sources_count`.
   if (payload.omitted_untracked_sources?.length) {
     const listed = payload.omitted_untracked_sources.slice(0, 10);
     const files = listed.map(formatPathForTerminal).join(', ');
-    const overflow = payload.omitted_untracked_sources.length - listed.length;
-    notes.push(
-      t('tool.detectChanges.omittedUntracked', {
-        files: overflow > 0 ? `${files}, … (+${overflow})` : files,
-      }),
+    const total = Math.max(
+      payload.omitted_untracked_sources.length,
+      payload.omitted_untracked_sources_count ?? 0,
     );
+    const overflow = total - listed.length;
+    const hasTrackedChanges =
+      (summary.changed_files ?? 0) > 0 ||
+      (summary.changed_count ?? 0) > 0 ||
+      (payload.incompatible_calls?.length ?? 0) > 0;
+    notes.push(
+      t(
+        hasTrackedChanges
+          ? 'tool.detectChanges.omittedUntrackedScope'
+          : 'tool.detectChanges.omittedUntracked',
+        {
+          files: overflow > 0 ? `${files}, … (+${overflow})` : files,
+        },
+      ),
+    );
+  }
+  if (payload.untracked_probe_failed && !summary.message) {
+    notes.push(t('tool.detectChanges.untrackedProbeFailed'));
   }
   // The plain truncation note reassures that the counts are whole. That is only
   // true when the run did NOT also degrade — `changed_count` sums the batches

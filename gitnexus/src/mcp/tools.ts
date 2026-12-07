@@ -454,7 +454,8 @@ GIT WORKTREE SUPPORT: The server automatically detects its linked git worktree. 
 
 Mixed diffs count Markdown sections separately. incompatible_calls lists call sites whose language provider verified a removed keyword. summary.incompatible_call_count includes sites beyond the 1000-row limit. When checked, summary.incompatible_calls_checked records coverage. False means partial: incompatible_call_skips explains why and proven high/critical risk is retained. Providers report unresolved argument expansions as coverage limits.
 - partial: true — symbol mapping, process lookup, or keyword checking was incomplete. Failed symbol queries and unparseable diffs can affect both counts and risk. A failed process lookup alone leaves changed_count intact but can undercount affected processes and affect risk. unmapped_files lists supported source files with no mapped symbols, including source renames without hunks. Rebuild the index and inspect the diff. A zero count with partial:true is inconclusive.
-- truncated: true — a listing was capped. Summary counts include every result observed and may be lower bounds when partial:true.`,
+- truncated: true — a listing was capped. Summary counts include every result observed and may be lower bounds when partial:true.
+- omitted_untracked_sources: with scope="all", up to 10 untracked indexed sources (plus omitted_untracked_sources_count).`,
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -462,7 +463,7 @@ Mixed diffs count Markdown sections separately. incompatible_calls lists call si
         scope: {
           type: 'string',
           description:
-            'What to analyze: "unstaged" (default), "staged", "all" (tracked changes vs HEAD; untracked indexed sources are reported as omitted when that diff is empty), or "compare"',
+            'What to analyze: "unstaged" (default), "staged", "all" (tracked changes vs HEAD; reports omitted untracked indexed sources), or "compare"',
           enum: [...DETECT_CHANGES_SCOPES],
           default: 'unstaged',
         },

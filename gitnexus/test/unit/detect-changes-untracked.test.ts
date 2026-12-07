@@ -124,4 +124,105 @@ describe('detect_changes scope all — untracked source omission (#4177)', () =>
     expect(result.omitted_untracked_sources).toEqual(['extra.ts']);
     expect(result.summary.message).toMatch(/No tracked changes vs HEAD/);
   });
+
+  it('names untracked indexed sources alongside tracked changes under scope all (#4503)', async () => {
+    vi.spyOn(pool, 'executeParameterized').mockImplementation(async (_lbugPath, query) => {
+      if (query.includes('RETURN b.path AS diffPath')) {
+        return [
+          {
+            diffPath: 'app.ts',
+            id: 'func:app.ts:answer',
+            name: 'answer',
+            type: 'Function',
+            filePath: 'app.ts',
+            startLine: 0,
+            endLine: 0,
+          },
+        ];
+      }
+      return [];
+    });
+    writeFileSync(path.join(repoDir, 'app.ts'), 'export function answer() { return 99; }\n');
+    writeFileSync(path.join(repoDir, 'extra.ts'), 'export function added() { return 1; }\n');
+    writeFileSync(path.join(repoDir, 'notes.md'), '# scratch\n');
+
+    const result = (await backend.callTool('detect_changes', params)) as {
+      summary: { changed_files: number; changed_count: number; risk_level: string };
+      changed_symbols: Array<{ name: string }>;
+      omitted_untracked_sources?: string[];
+      omitted_untracked_sources_count?: number;
+      partial?: boolean;
+    };
+
+    expect(result.summary.changed_files).toBe(1);
+    expect(result.summary.changed_count).toBe(1);
+    expect(result.summary.risk_level).toBe('low');
+    expect(result.changed_symbols.map((s) => s.name)).toEqual(['answer']);
+    expect(result.omitted_untracked_sources).toEqual(['extra.ts']);
+    expect(result.omitted_untracked_sources_count).toBe(1);
+    expect(result.partial).toBeUndefined();
+  });
+
+  it('does not report untracked sources on a non-empty diff when scope is unstaged (#4503)', async () => {
+    writeFileSync(path.join(repoDir, 'app.ts'), 'export function answer() { return 99; }\n');
+    writeFileSync(path.join(repoDir, 'extra.ts'), 'export function added() { return 1; }\n');
+    const spy = vi.spyOn(git, 'listUntrackedPaths');
+
+    const result = (await backend.callTool('detect_changes', {
+      scope: 'unstaged',
+      repo: params.repo,
+    })) as {
+      omitted_untracked_sources?: string[];
+      omitted_untracked_sources_count?: number;
+    };
+
+    expect(spy).not.toHaveBeenCalled();
+    expect(result.omitted_untracked_sources).toBeUndefined();
+    expect(result.omitted_untracked_sources_count).toBeUndefined();
+  });
+
+  it('fails closed on a non-empty diff when untracked status cannot be listed (#4503)', async () => {
+    writeFileSync(path.join(repoDir, 'app.ts'), 'export function answer() { return 99; }\n');
+    vi.spyOn(git, 'listUntrackedPaths').mockReturnValue(null);
+
+    const result = (await backend.callTool('detect_changes', params)) as {
+      summary: { changed_files: number; risk_level: string };
+      omitted_untracked_sources?: string[];
+      partial?: boolean;
+      untracked_probe_failed?: boolean;
+    };
+
+    expect(result.summary.changed_files).toBe(1);
+    expect(result.summary.risk_level).toBe('unknown');
+    expect(result.partial).toBe(true);
+    expect(result.untracked_probe_failed).toBe(true);
+    expect(result.omitted_untracked_sources).toBeUndefined();
+  });
+
+  it('caps omitted_untracked_sources at 10 entries while keeping total count (#4503)', async () => {
+    const untrackedPaths = Array.from(
+      { length: 3000 },
+      (_, i) => `src-${String(i).padStart(4, '0')}.ts`,
+    );
+    untrackedPaths.push('notes.md');
+    vi.spyOn(git, 'listUntrackedPaths').mockReturnValue([...untrackedPaths].reverse());
+
+    const cleanResult = (await backend.callTool('detect_changes', params)) as {
+      omitted_untracked_sources?: string[];
+      omitted_untracked_sources_count?: number;
+    };
+    expect(cleanResult.omitted_untracked_sources).toHaveLength(10);
+    expect(cleanResult.omitted_untracked_sources?.[0]).toBe('src-0000.ts');
+    expect(cleanResult.omitted_untracked_sources?.[9]).toBe('src-0009.ts');
+    expect(cleanResult.omitted_untracked_sources_count).toBe(3000);
+
+    writeFileSync(path.join(repoDir, 'app.ts'), 'export function answer() { return 99; }\n');
+    const dirtyResult = (await backend.callTool('detect_changes', params)) as {
+      omitted_untracked_sources?: string[];
+      omitted_untracked_sources_count?: number;
+    };
+    expect(dirtyResult.omitted_untracked_sources).toHaveLength(10);
+    expect(dirtyResult.omitted_untracked_sources?.[9]).toBe('src-0009.ts');
+    expect(dirtyResult.omitted_untracked_sources_count).toBe(3000);
+  });
 });

@@ -145,6 +145,9 @@ export const en = {
     'No symbols mapped for changed source files: {{files}}. Rebuild the index and inspect the diff; retry alone may not resolve missing or out-of-range symbols.',
   'tool.detectChanges.omittedUntracked':
     'No tracked changes vs HEAD. Scope "all" covers tracked paths only; untracked source files are outside this diff (stage them or review separately): {{files}}.',
+  'tool.detectChanges.omittedUntrackedScope':
+    'Scope "all" covers tracked paths only; untracked source files are outside this diff (stage them or review separately): {{files}}.',
+  'tool.detectChanges.untrackedProbeFailed': 'Could not list untracked sources (git status failed).',
   'tool.detectChanges.truncated':
     'LISTING CAPPED: one or more result lists were shortened. Counts include all observed results.',
   // The reassurance above is only true on its own. When the run also degraded,
