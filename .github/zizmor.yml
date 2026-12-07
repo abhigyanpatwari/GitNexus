@@ -61,6 +61,11 @@ rules:
       # Tests lock down base checkout, maintainer gate and changed-head denial.
       - pr-cost-evaluation.yml
 
+      # Merged fork PR cleanup needs Actions write on the base repository.
+      # The pinned GitHub Script step reads API metadata only, with no checkout,
+      # artifacts, cache, or interpolation of PR input into executable code.
+      - cancel-merged-pr-runs.yml
+
   # Note: cache-poisoning is NOT exempted. The two prior findings in
   # publish.yml and the former release-candidate.yml were fixed structurally
   # by dropping `cache: npm` from those workflows (matches the pattern used

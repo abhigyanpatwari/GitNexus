@@ -1,0 +1,105 @@
+name: Cancel merged PR checks
+
+on:
+  pull_request_target:
+    types: [closed]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Cancel unfinished pre-merge checks
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            if (!pr.head.repo) {
+              core.warning('Head repository unavailable; skipping cleanup.');
+              return;
+            }
+
+            // Only automatic pre-merge checks. Label-requested work has a separate lifecycle.
+            const checks = new Set([
+              'build-tree-sitter-prebuilds', 'ci', 'ci-devcontainer', 'codeql',
+              'dependency-review', 'docker', 'gitleaks', 'mutation-runner-validation',
+              'pr-autofix', 'pr-description-check', 'pr-labeler', 'skill-sync',
+              'tree-sitter-upgrade-readiness', 'trivy', 'workflow-lint',
+            ].map(name => '.github/workflows/' + name + '.yml'));
+            const active = ['requested', 'waiting', 'pending', 'queued', 'in_progress'];
+            const actions = github.rest.actions;
+            const candidates = new Map();
+            for (const status of active) {
+              const runs = await github.paginate(actions.listWorkflowRunsForRepo, {
+                ...context.repo, branch: pr.head.ref, status, per_page: 100,
+                created: pr.created_at + '..' + pr.merged_at,
+              });
+              if (runs.length >= 1000) core.setFailed('GitHub may have truncated the ' + status + ' run list.');
+              for (const run of runs) {
+                if (checks.has(run.path) && (run.event === 'pull_request' ||
+                    (run.event === 'pull_request_target' && run.path === '.github/workflows/pr-labeler.yml'))) {
+                  candidates.set(run.id, run);
+                }
+              }
+            }
+
+            let history;
+            async function belongsToMergedPR(run) {
+              if (run.head_repository?.id !== pr.head.repo.id || run.head_branch !== pr.head.ref ||
+                  !(pr.created_at <= run.created_at && run.created_at < pr.merged_at) ||
+                  (run.run_attempt > 1 && !(run.run_started_at && run.run_started_at < pr.merged_at))) return false;
+              if (!Array.isArray(run.pull_requests)) return false;
+              if (run.pull_requests.length) {
+                return run.pull_requests.length === 1 && run.pull_requests[0].number === pr.number;
+              }
+
+              // GitHub omits fork associations. Compare every base branch and include closed PRs
+              // so a reused source branch or a concurrent release PR cannot claim this run.
+              history ??= await github.paginate(github.rest.pulls.list, {
+                ...context.repo, head: pr.head.repo.owner.login + ':' + pr.head.ref, state: 'all', per_page: 100,
+              });
+              const owners = history.filter(p => p.head.ref === pr.head.ref &&
+                (!p.head.repo || p.head.repo.id === pr.head.repo.id) &&
+                p.created_at <= run.created_at && (!p.closed_at || run.created_at <= p.closed_at));
+              return owners.length === 1 && owners[0].number === pr.number;
+            }
+
+            const pending = new Map();
+            for (const run of candidates.values()) {
+              if (!(await belongsToMergedPR(run))) continue;
+              const request = { ...context.repo, run_id: run.id };
+              const { data: current } = await actions.getWorkflowRun(request);
+              if (!active.includes(current.status) || current.run_attempt !== run.run_attempt) continue;
+              try {
+                await actions.cancelWorkflowRun(request);
+                core.info('Requested cancellation of ' + run.html_url);
+                pending.set(run.id, current.run_attempt);
+              } catch (error) {
+                if (error.status === 409 && (await actions.getWorkflowRun(request)).data.status === 'completed') continue;
+                core.setFailed('Could not cancel run ' + run.id + ': ' + error.message);
+              }
+            }
+
+            const deadline = Date.now() + 5 * 60_000;
+            while (pending.size && Date.now() < deadline) {
+              for (const [run_id, attempt] of pending) {
+                const { data: run } = await actions.getWorkflowRun({ ...context.repo, run_id });
+                if (run.status === 'completed' || run.run_attempt !== attempt) {
+                  core.info('Run ' + run_id + ': ' + (run.conclusion ?? 'new attempt'));
+                  pending.delete(run_id);
+                }
+              }
+              if (pending.size) await new Promise(resolve => setTimeout(resolve, 5000));
+            }
+            if (pending.size) core.setFailed('Cancellation still pending for ' + [...pending.keys()].join(', '));
