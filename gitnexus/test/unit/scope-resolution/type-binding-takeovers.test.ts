@@ -128,6 +128,10 @@ describe('typeBindingTakeoverAt over many spans', () => {
           type: user,
         });
       }
+      // Lists are built ordered by `from` (a shared line can draw a lower column).
+      takeovers.sort(
+        (a, b) => a.from.startLine - b.from.startLine || a.from.startCol - b.from.startCol,
+      );
       const scope = { typeBindingTakeovers: new Map([['l', takeovers]]) };
       for (let l = 0; l <= line + 7; l++) {
         for (let c = 0; c < 4; c++) {
@@ -135,6 +139,15 @@ describe('typeBindingTakeoverAt over many spans', () => {
         }
       }
     }
+  });
+
+  it('scans a list not ordered by from to its end', () => {
+    const late: TypeBindingTakeover = { from: at(9), declaration, type: user };
+    const early: TypeBindingTakeover = { from: at(3), until: at(5), declaration, type: parameter };
+    const scope = { typeBindingTakeovers: new Map([['l', [late, early]]]) };
+    expect(typeBindingTakeoverAt(scope, 'l', at(4))).toBe(early);
+    expect(typeBindingTakeoverAt(scope, 'l', at(10))).toBe(late);
+    expect(typeBindingTakeoverAt(scope, 'l', at(6))).toBeUndefined();
   });
 
   it('reads the live entry after inference replaces it with a typed copy', () => {

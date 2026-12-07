@@ -54,14 +54,17 @@ function ownerAt(index: OwnerIndex, position: SourcePosition): number {
   return found < 0 ? -1 : index.owners[found];
 }
 
-/** The owner by linear scan, for a list not ordered by `from`. */
+/**
+ * The owner by linear scan, for a list not ordered by `from`: the latest
+ * entry whose span holds `position`, wherever it sits in the list.
+ */
 function scanOwner(
   takeovers: readonly TypeBindingTakeover[],
   position: SourcePosition,
 ): TypeBindingTakeover | undefined {
   let owner: TypeBindingTakeover | undefined;
   for (const takeover of takeovers) {
-    if (!atOrBefore(takeover.from, position)) break; // ordered by `from`
+    if (!atOrBefore(takeover.from, position)) continue;
     // `until` is the block's exclusive end: the position just past it.
     if (takeover.until === undefined || !atOrBefore(takeover.until, position)) owner = takeover;
   }
