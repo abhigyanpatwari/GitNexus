@@ -531,6 +531,40 @@ withTestLbugDB(
         expect(result.process_symbols.map((s: { id: string }) => s.id)).toEqual(['func:login']);
       });
 
+      // A second registration shares the database; its search fails as a
+      // storage or engine failure would, and the other repository still answers.
+      it('a multi-repo query in which one repository fails is a server fault', async () => {
+        const [entry] = await listRegisteredRepos({ validate: true });
+        if (!entry) throw new Error('the fixture repository is not registered');
+        const twin = { ...entry, name: 'fault-class-twin', path: '/fault-class/twin' };
+        vi.mocked(listRegisteredRepos).mockResolvedValue([entry, twin]);
+        try {
+          const both = new LocalBackend();
+          await both.init();
+          type MemberQuery = (repo: { name: string }, ...rest: unknown[]) => Promise<unknown>;
+          const internals = both as unknown as { query: MemberQuery };
+          const query = internals.query.bind(both);
+          vi.spyOn(internals, 'query').mockImplementation(async (repo, ...rest) => {
+            if (repo.name === 'fault-class-twin') throw new Error('injected member failure');
+            return query(repo, ...rest);
+          });
+          const response = await callThroughServer(both, 'query', {
+            search_query: 'login',
+            repo: ['fault-class-repo', 'fault-class-twin'],
+          });
+          expect(response).not.toHaveProperty('isError');
+          const result = body(response.text);
+          expect(result).not.toHaveProperty('error');
+          expect(result.partial).toBe(true);
+          expect(result.per_repo).toContainEqual(
+            expect.objectContaining({ name: 'fault-class-twin', status: 'error' }),
+          );
+          expect(response.meta?.[KEY]).toBe('server');
+        } finally {
+          vi.mocked(listRegisteredRepos).mockResolvedValue([entry]);
+        }
+      });
+
       // Expected texts are literals: the bytes the handler produced before the
       // fault key existed, recorded once. These calls run against the current
       // server only, so they pin the text rather than compare two servers.

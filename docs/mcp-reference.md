@@ -188,16 +188,21 @@ a server failure without parsing the response text:
   internal tool, a corrupted WAL, an index that cannot be opened, a file the
   server may not read, or invalid server configuration.
 
-The key is set on exactly two kinds of result: results with `isError: true`,
-and results whose top-level object has an `error` field (without `isError`).
-Every other result has no key, including results that succeed only in part or
-report a failure in a nested field: a multi-repository `query` in which one
-repository failed (`per_repo[i].status: "error"`), a group `impact` whose local
-phase timed out (`local.error`), or a `group_context` member with
-`payload.error`. Read those fields to find partial failures. The response text
-and `isError` are the same as without the key. A result with `isError: true` or
-a top-level `error` but no key comes from a server older than this
-classification.
+The key is set on results with `isError: true` and on results whose
+top-level object has an `error` field (without `isError`). A result without
+an error carries `server` when part of the work failed on the server side: a
+multi-repository `query` in which one repository failed
+(`per_repo[i].status: "error"`), a `group_context` member with
+`payload.error`, a group `trace` that could not open a member or follow a
+segment, or a member of an `@group` `query` whose search failed. A member the
+registry does not list does not key such a result. Every other result has no
+key. Timeouts and fallbacks report nothing, for example a group `impact` whose
+local phase timed out (`local.error`) or a search that falls back from
+full-text to semantic results, so a missing key is not proof that the answer
+is complete: read the nested fields to find partial failures. The response
+text and `isError` are the same as without the key. A result with
+`isError: true` or a top-level `error` but no key comes from a server older
+than this classification.
 
 An argument whose JSON type is not one the tool's `inputSchema` declares for a
 `string` or `array` property, or for a union of the two, is rejected before the

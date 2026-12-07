@@ -805,9 +805,10 @@ export async function runGroupTrace(
     else members.push(m);
   }
   // Every failure was reported as it was caught, as `resolveGroupRepo` does, so
-  // a server fault wins whatever order the members failed in. A later error
-  // result then carries it, since the trace ran on incomplete group data; a
-  // result without an error carries no fault class at all.
+  // a server fault wins whatever order the members failed in. The result
+  // carries it whether it ends in an error or not, since the trace ran on
+  // incomplete group data; a member the registry does not list reports client,
+  // which flags only an error result.
   if (members.length === 0) {
     return {
       status: 'error',

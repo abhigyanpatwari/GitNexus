@@ -235,16 +235,21 @@ describe('group service fault classes', () => {
     },
   );
 
-  /** Group trace through tools/call: its result and the fault class the response carries. */
-  const traceThroughServer = (
+  /**
+   * A group call through tools/call: `run` stands in for the backend's group
+   * dispatch, and the result is the call's JSON with the `_meta` it carries.
+   */
+  const groupCallThroughServer = (
     setup: (groupDir: string) => Promise<void>,
     port: Partial<GroupToolPort>,
+    tool: { name: string; arguments: Record<string, unknown> },
+    run: (svc: GroupService) => Promise<unknown>,
   ) =>
     faultOfGroupCall(
       setup,
       async (svc) => {
         const backend = {
-          callTool: vi.fn(() => svc.groupTrace({ name: 'test-group', from: 'a', to: 'b' })),
+          callTool: vi.fn(() => run(svc)),
           listRepos: vi.fn().mockResolvedValue([]),
           countRepos: vi.fn().mockResolvedValue(0),
           cachedRepoCount: vi.fn().mockReturnValue(0),
@@ -256,12 +261,7 @@ describe('group service fault classes', () => {
         const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
         try {
           await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-          const response = CallToolResultSchema.parse(
-            await client.callTool({
-              name: 'trace',
-              arguments: { from: 'a', to: 'b', repo: '@test-group' },
-            }),
-          );
+          const response = CallToolResultSchema.parse(await client.callTool(tool));
           return {
             result: JSON.parse(
               response.content[0].type === 'text'
@@ -278,6 +278,18 @@ describe('group service fault classes', () => {
       port,
     ).then(
       ({ result }) => result as { result: Record<string, unknown>; meta?: Record<string, unknown> },
+    );
+
+  /** Group trace through tools/call: its result and the fault class the response carries. */
+  const traceThroughServer = (
+    setup: (groupDir: string) => Promise<void>,
+    port: Partial<GroupToolPort>,
+  ) =>
+    groupCallThroughServer(
+      setup,
+      port,
+      { name: 'trace', arguments: { from: 'a', to: 'b', repo: '@test-group' } },
+      (svc) => svc.groupTrace({ name: 'test-group', from: 'a', to: 'b' }),
     );
 
   const reachableBackend = async (registryName?: string) => ({
@@ -313,11 +325,13 @@ describe('group service fault classes', () => {
       ? symbolIn(`${handle.id}:${query.name}`)
       : { kind: 'not_found' as const };
 
+  // The trace ran without one member, so its answer may be incomplete: a
+  // result without an error carries the server class of that failure.
   it.each([
     ['not_found', async () => ({ kind: 'not_found' as const })],
     ['ok', async (_handle: unknown, query: { name?: string }) => symbolIn(query.name ?? '')],
   ] as const)(
-    'one unreachable member leaves a %s result without an error unclassified',
+    'one unreachable member gives a %s result without an error the server class',
     async (status, resolveSymbol) => {
       const { result, meta } = await traceThroughServer(async () => {}, {
         resolveRepo: unreachableBackend,
@@ -326,9 +340,82 @@ describe('group service fault classes', () => {
       });
       expect(result).toMatchObject({ status });
       expect(result).not.toHaveProperty('error');
-      expect(meta).toBeUndefined();
+      expect(meta?.[MCP_FAULT_META_KEY]).toBe('server');
     },
   );
+
+  it('a member the registry does not list leaves an ok trace result without a key', async () => {
+    const { result, meta } = await traceThroughServer(async () => {}, {
+      resolveRepo: async (registryName?: string) => {
+        if (registryName === 'test-backend')
+          throw clientError('Repository "test-backend" not found.');
+        return reachableBackend(registryName);
+      },
+      trace: vi.fn(async () => ({ status: 'ok', hops: [], edges: [] })),
+      resolveSymbol: vi.fn(async (_handle: unknown, query: { name?: string }) =>
+        symbolIn(query.name ?? ''),
+      ),
+    });
+    expect(result).toMatchObject({ status: 'ok' });
+    expect(meta).toBeUndefined();
+  });
+
+  const groupQueryThroughServer = (port: Partial<GroupToolPort>) =>
+    groupCallThroughServer(
+      async () => {},
+      port,
+      { name: 'query', arguments: { search_query: 'auth', repo: '@test-group' } },
+      (svc) => svc.groupQuery({ name: 'test-group', query: 'auth' }),
+    );
+
+  it('a group query member whose search fails gives the result the server class', async () => {
+    const { result, meta } = await groupQueryThroughServer({
+      resolveRepo: reachableBackend,
+      query: vi.fn(async (handle: { id?: string }) => {
+        if (handle.id === 'test-backend') throw new Error('search failed');
+        return { processes: [{ id: 'p1', summary: 'auth' }] };
+      }),
+    });
+    expect(result).not.toHaveProperty('error');
+    expect(result.per_repo).toEqual([
+      { repo: 'app/backend', count: 0 },
+      { repo: 'app/frontend', count: 1 },
+    ]);
+    expect(meta?.[MCP_FAULT_META_KEY]).toBe('server');
+  });
+
+  it('a group query member the registry does not list leaves the result without a key', async () => {
+    const { result, meta } = await groupQueryThroughServer({
+      resolveRepo: async (registryName?: string) => {
+        if (registryName === 'test-backend')
+          throw clientError('Repository "test-backend" not found.');
+        return reachableBackend(registryName);
+      },
+      query: vi.fn(async () => ({ processes: [{ id: 'p1', summary: 'auth' }] })),
+    });
+    expect(result).not.toHaveProperty('error');
+    expect(meta).toBeUndefined();
+  });
+
+  it('a group context member that fails gives the result the server class', async () => {
+    const { result, meta } = await groupCallThroughServer(
+      async () => {},
+      {
+        resolveRepo: reachableBackend,
+        context: vi.fn(async (handle: { id?: string }) => {
+          if (handle.id === 'test-backend') throw new Error('context read failed');
+          return { status: 'found', symbol: { name: 'auth', filePath: 'src/x.ts' } };
+        }),
+      },
+      { name: 'context', arguments: { name: 'auth', repo: '@test-group' } },
+      (svc) => svc.groupContext({ name: 'test-group', target: 'auth' }),
+    );
+    expect(result).not.toHaveProperty('error');
+    expect(result.results).toContainEqual(
+      expect.objectContaining({ payload: { error: 'context read failed' } }),
+    );
+    expect(meta?.[MCP_FAULT_META_KEY]).toBe('server');
+  });
 
   it('one unreachable member makes a later error result a server fault', async () => {
     // A third member resolves too, so the trace reaches the bridge, which was

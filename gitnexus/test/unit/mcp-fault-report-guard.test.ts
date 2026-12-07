@@ -5,7 +5,10 @@
  * exception from the `tools/call` handler, so the handler cannot read the
  * error's fault mark. Each such handler must state the class itself with
  * `reportCaughtFault(...)` or `reportFault(...)`; otherwise an engine or
- * storage failure would surface as a client fault.
+ * storage failure would surface as a client fault. A server report also keys
+ * the call's result as `server` when that result has no `error` (part of the
+ * work failed), so a handler that recovers fully, as a fallback does, must not
+ * report.
  *
  * A handler is a `catch` block, a `.catch(cb)` callback or the rejection
  * callback of `.then(ok, cb)`. It needs a report when it builds an object

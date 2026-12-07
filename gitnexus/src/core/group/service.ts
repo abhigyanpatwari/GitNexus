@@ -896,6 +896,9 @@ export class GroupService {
               integrityError: undefined,
             };
           } catch (error) {
+            // A failed member answers like an empty one, so its class is the
+            // only sign that the result is missing its hits.
+            reportCaughtFault(error);
             return {
               repo: repoPath,
               score: 0,

@@ -2,8 +2,8 @@
  * Fault class of failed `tools/call` responses, through the real handler and
  * SDK client: `_meta["io.github.abhigyanpatwari.gitnexus/fault"]` is `client`
  * or `server` on every `isError` result and every result with a top-level
- * `error`, absent on success, and the response text is the same as before the
- * key existed.
+ * `error`, `server` on any other result after a reported server fault, absent
+ * otherwise, and the response text is the same as before the key existed.
  *
  * The fault-class module is imported dynamically where a test needs it, so
  * this file also loads against an older server.ts that does not import the
@@ -176,6 +176,50 @@ describe('tools/call fault class', () => {
     );
     expect(response).not.toHaveProperty('isError');
     expect(response.meta?.[KEY]).toBeUndefined();
+    expect(response.meta).toBeUndefined();
+  });
+
+  it('a result without an error after a reported server fault is a server fault', async () => {
+    const { reportFault } = await import('../../src/core/fault-class.js');
+    const backend = mockBackend(async () => {
+      await Promise.resolve();
+      reportFault('server');
+      return {
+        partial: true,
+        per_repo: [
+          { repo: '/a', status: 'ok' },
+          {
+            repo: '/b',
+            status: 'error',
+            error: 'Repository search failed; retry this repository individually for details.',
+          },
+        ],
+      };
+    });
+    const response = await callTool(backend, 'query', { search_query: 'auth', repo: ['a', 'b'] });
+    expect(response).not.toHaveProperty('isError');
+    expect(response.meta?.[KEY]).toBe('server');
+  });
+
+  it('a result without an error after only a client report carries no fault key', async () => {
+    const { reportFault } = await import('../../src/core/fault-class.js');
+    const backend = mockBackend(async () => {
+      reportFault('client');
+      return { result: 'ok' };
+    });
+    const response = await callTool(backend, 'context', { name: 'auth' });
+    expect(response).not.toHaveProperty('isError');
+    expect(response.meta).toBeUndefined();
+  });
+
+  it('a partial result with only a fallback warning carries no fault key', async () => {
+    const backend = mockBackend(async () => ({
+      partial: true,
+      warning: 'Full-text search is unavailable; results are semantic only.',
+      processes: [],
+    }));
+    const response = await callTool(backend, 'query', { search_query: 'auth' });
+    expect(response).not.toHaveProperty('isError');
     expect(response.meta).toBeUndefined();
   });
 

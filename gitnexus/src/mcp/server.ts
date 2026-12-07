@@ -74,8 +74,11 @@ import {
  * `_meta` key with the fault class of a failed `tools/call`: `client` when the
  * caller can fix the call, `server` for engine, storage and server faults. It
  * is set on `isError` results and on results that report `{ error }`, and is
- * absent on success, so a proxy or gateway in front of the server can tell the
- * two apart without parsing the text.
+ * `server` on any other result when part of the work failed on the server side
+ * (a repository, group member or trace segment); otherwise it is absent, so a
+ * proxy or gateway in front of the server can tell them apart without parsing
+ * the text. Timeouts and fallbacks report nothing, so a missing key does not
+ * prove the answer complete.
  */
 export const MCP_FAULT_META_KEY = 'io.github.abhigyanpatwari.gitnexus/fault';
 
@@ -101,14 +104,17 @@ function markBudgetFault(error: unknown, args: Record<string, unknown> | undefin
 
 /**
  * The `_meta` of a returned result: a returned error is the caller's unless
- * the tool reported a server fault, and a result without one has no `_meta`.
+ * the tool reported a server fault. A result without one carries `server` when
+ * the tool reported a server fault while it ran, since part of the work
+ * failed, and no `_meta` otherwise; a client report alone does not flag it.
  */
 function returnedFaultMeta(
   result: unknown,
   scope: FaultScope,
 ): { _meta?: Record<string, FaultClass> } {
-  if (!hasToolError(result)) return {};
-  return { _meta: { [MCP_FAULT_META_KEY]: scope.fault() === 'server' ? 'server' : 'client' } };
+  const server = scope.fault() === 'server';
+  if (!hasToolError(result)) return server ? { _meta: { [MCP_FAULT_META_KEY]: 'server' } } : {};
+  return { _meta: { [MCP_FAULT_META_KEY]: server ? 'server' : 'client' } };
 }
 
 /** The `_meta` of a thrown error: its class, or server for an unclassified one. */
