@@ -7,6 +7,31 @@ import { describe, it, expect } from 'vitest';
 import type { CaptureMatch, Range } from 'gitnexus-shared';
 import { emitRustScopeCaptures } from '../../../../src/core/ingestion/languages/rust/index.js';
 
+import {
+  collectRustCaptureSideChannel,
+  synthesizeRustMacroArgumentCalls,
+} from '../../../../src/core/ingestion/languages/rust/captures.js';
+import { parseMacroSource } from '../../../../src/core/ingestion/languages/rust/macro-argument-calls.js';
+import {
+  standardMacro,
+  macroDefinitionEvaluation,
+} from '../../../../src/core/ingestion/languages/rust/macro-evaluation.js';
+
+// These cases exercise argument syntax and ranges with known workspace definitions.
+// The integration fixture checks the registry's selection across files and imports.
+const definitions = parseMacroSource(`
+macro_rules! custom { ($a:expr, $b:expr) => { ($a, $b) }; ($a:expr) => { $a } }
+macro_rules! wrap { ($e:expr) => { $e } }
+macro_rules! g_printerr { ($($t:tt)*) => { std::eprintln!($($t)*) } }
+macro_rules! outer { ($a:expr, $b:expr) => { ($a, $b) } }
+macro_rules! inner { ($a:expr, $b:expr) => { ($a, $b) } }
+`).namedChildren;
+const contracts = new Map(
+  definitions.map(
+    (node) => [node.childForFieldName('name')!.text, macroDefinitionEvaluation(node)] as const,
+  ),
+);
+
 const CALL_TAGS = [
   '@reference.call.free',
   '@reference.call.member',
@@ -14,7 +39,12 @@ const CALL_TAGS = [
 ] as const;
 
 function callMatches(source: string): CaptureMatch[] {
-  return emitRustScopeCaptures(source, 'src/lib.rs').filter((match) =>
+  const direct = emitRustScopeCaptures(source, 'src/lib.rs');
+  const inputs = collectRustCaptureSideChannel('src/lib.rs')?.invocations ?? {};
+  const evaluated = Object.values(inputs).flatMap((input) =>
+    synthesizeRustMacroArgumentCalls(input, (path) => contracts.get(path) ?? standardMacro(path)),
+  );
+  return [...direct, ...evaluated].filter((match) =>
     CALL_TAGS.some((tag) => match[tag] !== undefined),
   );
 }
@@ -44,8 +74,8 @@ describe('Rust calls in macro arguments', () => {
     ['format!("{x}", x = helper());', ['helper()']],
     ['let v = vec![first(), second()];', ['first()', 'second()']],
     ['let v = vec![filler(); size()];', ['filler()', 'size()']],
-    ['assert_eq!(left(), right(), "{}", detail());', ['detail()', 'left()', 'right()']],
-    ['log::warn!("{}", utils::describe(code));', ['utils::describe(code)']],
+    ['assert_eq!(left(), right(), "{}", detail());', ['left()', 'right()']],
+    ['log::warn!("{}", utils::describe(code));', []],
     ['println!("{}", self.repo.load());', ['self.repo.load()']],
     ['println!("{}", items.drain(..).count());', ['items.drain(..)', 'items.drain(..).count()']],
     ['custom!(first(), [second()]);', ['first()', 'second()']],
@@ -79,9 +109,8 @@ describe('Rust calls in macro arguments', () => {
     expect(calls('let hit = matches!(classify(x), Kind::Leaf(depth));')).toEqual(['classify(x)']);
   });
 
-  it('keeps calls around a name the arguments bind', () => {
+  it('keeps calls around a closure without attributing its body to the caller', () => {
     expect(calls('assert!(rows().iter().all(|row| check(row)));')).toEqual([
-      'check(row)',
       'rows()',
       'rows().iter()',
       'rows().iter().all(|row| check(row))',

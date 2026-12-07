@@ -3815,7 +3815,10 @@ impl Row {
     pub fn render(&self) -> String { String::new() }
 }
 `,
-      'src/main.rs': `mod utils;
+      'src/main.rs': `macro_rules! g_printerr { ($($tokens:tt)*) => { std::eprintln!($($tokens)*) } }
+macro_rules! items { ($($tokens:tt)*) => {{}} }
+macro_rules! custom { ($($tokens:tt)*) => {{}} }
+mod utils;
 use utils::{gettext_f, probe, Row};
 
 struct Holder { row: Row }

@@ -900,6 +900,16 @@ export interface ScopeResolver {
     },
   ) => void;
 
+  /** Resolve references whose existence depends on a declaration selected by
+   * finalized imports and namespace bindings. Return replacement site lists
+   * only for affected files, preserving the cached extraction snapshots. */
+  readonly resolveDependentReferences?: (
+    files: readonly ParsedFile[],
+    indexes: ScopeResolutionIndexes,
+    workspaceIndex: WorkspaceResolutionIndex,
+    allFilePaths: ReadonlySet<string>,
+  ) => ReadonlyMap<string, readonly ReferenceSite[]>;
+
   /**
    * Recognize a `super(...)`-style receiver text. Python returns
    * `/^super\s*\(/.test(t)`. Java returns `t === 'super'`. C++ may

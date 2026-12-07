@@ -1442,9 +1442,29 @@ function typeBindingStrength(source: TypeRef['source']): number {
 
 // ─── Pass 5: collect reference sites ───────────────────────────────────────
 
+/** Interpret captures in a token region with a known enclosing source scope. */
+export function referenceSitesInScope(
+  matches: readonly CaptureMatch[],
+  filePath: string,
+  inScope: ScopeId,
+  provider: ScopeExtractorHooks,
+  scopeTree: ReturnType<typeof buildScopeTree>,
+): ReferenceSite[] {
+  const sites: ReferenceSite[] = [];
+  pass5CollectReferences(
+    matches,
+    { atPosition: () => inScope },
+    filePath,
+    sites,
+    provider,
+    scopeTree,
+  );
+  return sites;
+}
+
 function pass5CollectReferences(
   matches: readonly CaptureMatch[],
-  positionIndex: ReturnType<typeof buildPositionIndex>,
+  positionIndex: Pick<ReturnType<typeof buildPositionIndex>, 'atPosition'>,
   filePath: string,
   referenceSites: ReferenceSite[],
   provider: ScopeExtractorHooks,

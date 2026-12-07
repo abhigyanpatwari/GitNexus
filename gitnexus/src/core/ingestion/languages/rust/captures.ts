@@ -26,11 +26,20 @@ import {
 import { rustModuleDeclarations, type RustModuleDeclaration } from './cargo-module-files.js';
 import { collectRustNameClaims } from './lexical-bindings.js';
 import {
+  rustBoundAt,
   isRustPatternCall,
+  rustMacroInput,
+  type RustMacroInput,
   offsetRustCapture,
-  parseRustMacroArguments,
   rustReceiverRoot,
 } from './macro-argument-calls.js';
+import {
+  isEvaluatedIn,
+  macroDefinitionEvaluation,
+  parseRustMacroArguments,
+  MAX_MACRO_NESTING,
+  type MacroEvaluation,
+} from './macro-evaluation.js';
 
 const RUST_CALLABLE_CAPTURE_OPTIONS = {
   functionNodeTypes: new Set(['function_item', 'closure_expression']),
@@ -43,9 +52,6 @@ const RUST_CALLABLE_CAPTURE_OPTIONS = {
   callableReferenceNodeTypes: new Set(['scoped_identifier']),
   normalizeQualifiedName: (raw: string) => raw.replaceAll('::', '.'),
 } as const;
-
-/** Each nesting level of `a!(b!(c!(…)))` is parsed again, so the walk is bounded. */
-const MAX_MACRO_NESTING = 8;
 
 /** Declaration tags that do not anchor an item. */
 const NON_ITEM_DECLARATION_TAGS: ReadonlySet<string> = new Set([
@@ -176,6 +182,10 @@ function hasAttribute(item: SyntaxNode, name: string): boolean {
  * 1-based, as capture ranges are, so textual order can be compared.
  */
 export interface RustMacroFacts {
+  readonly invocations?: Readonly<Record<string, RustMacroInput>>;
+  readonly definitions?: Readonly<Record<string, MacroEvaluation>>;
+  readonly uncertainPrelude?: boolean;
+  readonly unexpandedItems?: boolean;
   readonly moduleDeclarations?: readonly RustModuleDeclaration[];
   readonly macros: readonly {
     readonly name: string;
@@ -244,6 +254,38 @@ function appendFileMacroScope(
     out.push({ '@scope.block': nodeToCapture('@scope.block', invocation) });
 }
 
+/** An item macro can create a competing binding (E0659), including for a
+ * source-level macro_rules! definition. Its token tree has no binding table. */
+function canIntroduceMacroItems(node: SyntaxNode): boolean {
+  if (node.type === 'macro_invocation') {
+    const owner = node.parent?.type === 'expression_statement' ? node.parent.parent : node.parent;
+    return (
+      node.childForFieldName('macro')?.text === 'include' ||
+      owner?.type === 'source_file' ||
+      owner?.parent?.type === 'mod_item'
+    );
+  }
+  return node.namedChildren.some((rule) => {
+    const expansion = rule.childForFieldName('right');
+    return (
+      expansion?.text.includes('macro_rules') &&
+      expansion.descendantsOfType('identifier').some((id) => id.text === 'macro_rules')
+    );
+  });
+}
+
+/** External imports and prelude attributes can change the standard bindings. */
+function hasOpaqueMacroPrelude(root: SyntaxNode, text: string): boolean {
+  if (!/no_std|no_implicit_prelude|macro_use|extern\s+crate/u.test(text)) return false;
+  return root
+    .descendantsOfType(['inner_attribute_item', 'attribute_item', 'extern_crate_declaration'])
+    .some((node) => {
+      if (node.type === 'extern_crate_declaration')
+        return node.childForFieldName('alias')?.text === 'std';
+      return /\b(?:no_std|no_implicit_prelude|macro_use)\b/u.test(node.text);
+    });
+}
+
 export function emitRustScopeCaptures(
   sourceText: string,
   filePath: string,
@@ -260,12 +302,9 @@ export function emitRustScopeCaptures(
   }
 
   const facts = rustMacroFacts(tree.rootNode);
-  if (
-    facts.macros.length > 0 ||
-    facts.mods.length > 0 ||
-    (facts.moduleDeclarations?.length ?? 0) > 0
-  )
-    macroFactsByFile.set(filePath, facts);
+  const invocations: Record<string, RustMacroInput> = {};
+  const definitions: Record<string, MacroEvaluation> = {};
+  let unexpandedItems = false;
   const rawMatches = getRustScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
   const nameClaims = collectRustNameClaims(tree.rootNode);
@@ -429,10 +468,38 @@ export function emitRustScopeCaptures(
     attachRustReferenceFacts(grouped, nodeMap);
     out.push(grouped);
 
-    const macroNode = nodeIfType(nodeMap['@reference.macro'], 'macro_invocation');
-    if (macroNode !== null) out.push(...synthesizeRustMacroArgumentCalls(macroNode));
+    const macroNode = nodeMap['@reference.macro'];
+    if (macroNode) {
+      const input = rustMacroInput(macroNode);
+      if (input) invocations[macroPosition(macroNode)] = input;
+    }
+    const definition = nodeMap['@declaration.macro'];
+    if (definition) definitions[macroPosition(definition)] = macroDefinitionEvaluation(definition);
+    const macro = macroNode ?? definition;
+    if (macro && !unexpandedItems) unexpandedItems = canIntroduceMacroItems(macro);
   }
 
+  // An external macro prelude or an include can introduce names invisible to the index.
+  const uncertainPrelude = hasOpaqueMacroPrelude(tree.rootNode, sourceText);
+  if (
+    Object.keys(invocations).length ||
+    Object.keys(definitions).length ||
+    uncertainPrelude ||
+    unexpandedItems ||
+    facts.macros.length ||
+    facts.mods.length ||
+    facts.moduleDeclarations?.length
+  ) {
+    macroFactsByFile.set(filePath, {
+      ...facts,
+      invocations,
+      definitions,
+      uncertainPrelude,
+      unexpandedItems,
+    });
+  } else {
+    macroFactsByFile.delete(filePath);
+  }
   out.push(...synthesizeRustInheritanceReferences(tree.rootNode));
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, RUST_CALLABLE_CAPTURE_OPTIONS));
 
@@ -579,61 +646,71 @@ function attachRustReferenceFacts(
   synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
 }
 
-/**
- * Call references found in a macro's arguments, positioned like any other call
- * so they resolve against the scope the invocation sits in.
- *
- * Closures and blocks inside the arguments get no scope of their own here, so a
- * call that depends on a name they bind is dropped: resolving it from the outer
- * scope could pick an unrelated symbol of the same name.
- */
-function synthesizeRustMacroArgumentCalls(
-  invocation: SyntaxNode,
-  outerBound: ReadonlySet<string> = new Set(),
+const macroPosition = (node: SyntaxNode) =>
+  node.startPosition.row + 1 + ':' + node.startPosition.column;
+
+/** Resolve each nested invocation independently. Source ranges compose one token tree at a time. */
+export function synthesizeRustMacroArgumentCalls(
+  input: RustMacroInput,
+  resolve: (path: string) => MacroEvaluation | undefined,
+  inherited: ReadonlySet<string> = new Set(),
   depth = 0,
 ): CaptureMatch[] {
   if (depth >= MAX_MACRO_NESTING) return [];
-  const parsed = parseRustMacroArguments(invocation);
-  if (parsed === null) return [];
-
-  const bound = new Set(outerBound);
-  for (const claims of collectRustNameClaims(parsed.root).values()) {
-    for (const claim of claims) bound.add(claim.name);
-  }
-
   const out: CaptureMatch[] = [];
-  for (const match of getRustScopeQuery().matches(parsed.root)) {
-    const { grouped, nodeMap } = groupRustCaptures(match);
-
-    const nested = nodeIfType(nodeMap['@reference.macro'], 'macro_invocation');
-    if (nested !== null) {
-      out.push(...synthesizeRustMacroArgumentCalls(nested, bound, depth + 1));
-      continue;
-    }
-
-    const freeCall = nodeMap['@reference.call.free'];
-    const memberCall = nodeMap['@reference.call.member'];
-    const call = freeCall ?? memberCall ?? nodeMap['@reference.call.constructor'];
-    if (call === undefined || isRustPatternCall(call)) continue;
-
-    const receiver = nodeMap['@reference.receiver'];
-    if (receiver !== undefined && bound.has(rustReceiverRoot(receiver))) continue;
+  for (const expression of parseRustMacroArguments(input, resolve)) {
+    // Items, conditional attributes and local imports need a scope model of
+    // their own. Never attribute a nested item's calls to the invoking function.
     if (
-      freeCall !== undefined &&
-      nodeMap['@reference.qualified-name'] === undefined &&
-      bound.has(nodeMap['@reference.name']!.text)
+      expression.descendantsOfType([
+        'function_item',
+        'mod_item',
+        'impl_item',
+        'attribute_item',
+        'inner_attribute_item',
+        'use_declaration',
+        'macro_definition',
+        'return_expression',
+        'break_expression',
+        'continue_expression',
+      ]).length
     )
       continue;
-
-    attachRustReferenceFacts(grouped, nodeMap);
-    out.push(grouped);
+    const claims = collectRustNameClaims(expression);
+    for (const match of getRustScopeQuery().matches(expression)) {
+      const { grouped, nodeMap } = groupRustCaptures(match);
+      const nested = nodeMap['@reference.macro'];
+      if (nested) {
+        const child = isEvaluatedIn(nested, expression) && rustMacroInput(nested);
+        if (child)
+          out.push(
+            ...synthesizeRustMacroArgumentCalls(
+              child,
+              resolve,
+              rustBoundAt(nested, claims, inherited),
+              depth + 1,
+            ),
+          );
+        continue;
+      }
+      const free = nodeMap['@reference.call.free'];
+      const call =
+        free ?? nodeMap['@reference.call.member'] ?? nodeMap['@reference.call.constructor'];
+      if (!call || !isEvaluatedIn(call, expression) || isRustPatternCall(call)) continue;
+      const receiver = nodeMap['@reference.receiver'];
+      const qualifier = receiver ?? nodeMap['@reference.qualified-name'];
+      const root = qualifier ? rustReceiverRoot(qualifier) : nodeMap['@reference.name']!.text;
+      const bound = rustBoundAt(call, claims, inherited);
+      if (bound.has(root)) continue;
+      attachRustReferenceFacts(grouped, nodeMap);
+      out.push(grouped);
+    }
   }
-
   return out.map((match) =>
     Object.fromEntries(
       Object.entries(match).map(([tag, capture]) => [
         tag,
-        offsetRustCapture(capture!, parsed.origin),
+        offsetRustCapture(capture!, input.origin),
       ]),
     ),
   );

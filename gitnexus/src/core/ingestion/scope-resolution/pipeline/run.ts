@@ -1419,7 +1419,7 @@ export function runScopeResolution(
   // once, and downstream passes get an object whose readonly guarantees
   // match the type system.
   const sourceResolverForFile = input.sourceResolverForFile;
-  const indexes: ScopeResolutionIndexes = {
+  let indexes: ScopeResolutionIndexes = {
     ...finalized,
     // Keep all files available through lexical and import bindings. Name-only
     // guesses see the same file universe as the pass's own language.
@@ -1445,6 +1445,21 @@ export function runScopeResolution(
       treeCache,
       resolutionConfig,
     });
+  }
+
+  const providerFiles = indexes.nameFallbackFiles;
+  const dependentSites = provider.resolveDependentReferences?.(
+    providerFiles ? parsedFiles.filter((file) => providerFiles.has(file.filePath)) : parsedFiles,
+    indexes,
+    workspaceIndex,
+    allFilePaths,
+  );
+  if (dependentSites?.size) {
+    for (const [i, file] of parsedFiles.entries()) {
+      const referenceSites = dependentSites.get(file.filePath);
+      if (referenceSites) parsedFiles[i] = { ...file, referenceSites };
+    }
+    indexes = { ...indexes, referenceSites: parsedFiles.flatMap((file) => file.referenceSites) };
   }
 
   const hasHeritageBindings = input.heritageSubstitutions?.hasBindings;

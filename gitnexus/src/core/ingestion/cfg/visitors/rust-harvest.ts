@@ -56,10 +56,10 @@
  * resolved via the MacroRegistry to Macro defs, never a fn of the same name) —
  * NOT `@reference.call.*` — so opening a call site for the macro itself would put
  * a leaf (`println`) into `callees` that the resolution side never produces.
- * Calls written in a macro's arguments DO resolve to CALLS edges (captures.ts,
- * #1388), but this harvest records no site for them, so their callee ids stay
- * unjoined and are absent from `BasicBlock.calleeIds`. Argument identifiers
- * still walk for uses via the default token-tree descent.
+ * The resolver can emit CALLS for arguments the selected macro evaluates
+ * (#1388). This visitor sees the unexpanded token tree, so those call sites
+ * have no entry in `BasicBlock.calleeIds`. Argument identifiers still walk
+ * for uses via the default token-tree descent.
  *
  * ANCHOR ALIGNMENT (plan KTD7 — load-bearing): a call site's `at` MUST be the
  * SAME `[line (1-based), col (0-based)]` the Rust CALLS resolution keys its

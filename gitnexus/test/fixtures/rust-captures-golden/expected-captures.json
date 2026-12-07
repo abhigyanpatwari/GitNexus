@@ -388,12 +388,12 @@
     "digest": "a883ceac2a92670308a6dd8fa0118650e1ee4d8c146862d67c2b491d37bed710"
   },
   "rust-for-call-expr/src/repo.rs": {
-    "captureGroups": 16,
-    "digest": "3858aaf2752abe5a1ad9f67fc65b0536697ae4598b7b75935cb1c754eb182565"
+    "captureGroups": 14,
+    "digest": "04970b4de9f2c4b5af579169c07d03fe9f3ded1c631575550a09b0d24f635251"
   },
   "rust-for-call-expr/src/user.rs": {
-    "captureGroups": 16,
-    "digest": "5dc87fa907041de57659fce4fca3e5c5c9cd217193bf8022249487ccd158964c"
+    "captureGroups": 14,
+    "digest": "41a9edd3c4b08fceb9bc2cd6e690b6e661df50ec9ab23df3049bfb11a77803c2"
   },
   "rust-for-loop/src/main.rs": {
     "captureGroups": 28,

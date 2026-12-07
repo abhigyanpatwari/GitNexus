@@ -1,0 +1,127 @@
+#![allow(dead_code, unused_macros)]
+mod macros;
+
+use std::fmt::Write;
+use crate::take as imported_forward;
+
+fn helper() -> i32 { 7 }
+fn condition() -> bool { true }
+fn actual() -> i32 { 42 }
+fn decoy() -> i32 { 99 }
+
+macro_rules! forward { ($e:expr) => { $e } }
+macro_rules! discard { ($e:expr) => { 19 } }
+macro_rules! redirect { ($e:expr) => { actual() } }
+macro_rules! custom { ($first:block, $second:expr) => {{ $first; $second }} }
+macro_rules! select { (skip, $v:expr) => { 0 }; (keep, $v:expr) => { $v + 1 } }
+macro_rules! quoted { ($e:expr) => { stringify!($e) } }
+macro_rules! output { ($($tokens:tt)*) => { ::std::eprintln!($($tokens)*) } }
+
+macro_rules! chain { ($e:expr) => { forward!($e) } }
+macro_rules! log_value { ($e:expr) => { std::eprintln!("{}", $e) } }
+macro_rules! second { ($a:expr, $b:expr) => { $b } }
+macro_rules! delayed { ($e:expr) => { || $e } }
+macro_rules! maybe_comma { ($e:expr $(,)?) => { $e } }
+macro_rules! by_kind {
+    ($i:ident, $e:expr) => { 0 };
+    ($x:expr, $e:expr) => { $e };
+}
+fn via_chain() -> i32 { chain!(helper()) }
+fn via_log_value() { log_value!(helper()); }
+fn via_second() -> i32 { second!(decoy(), helper()) }
+fn via_delayed() { let _f = delayed!(helper()); }
+fn via_cfg() -> i32 { forward!({ #[cfg(any())] helper(); 0 }) }
+fn via_comma() -> i32 { maybe_comma!(helper(),) }
+fn via_ident() -> i32 { by_kind!(true, helper()) }
+fn via_nonident() -> i32 { by_kind!(1, helper()) }
+fn via_deferred_argument() { let _f = forward!(|| helper()); }
+fn via_diagnostic() { assert!(true, "{}", helper()); assert_eq!(7, 7, "{}", helper()); }
+fn via_branch() -> i32 { forward!(if false { helper() } else { 0 }) }
+fn via_short_circuit() -> bool { forward!(false && condition()) }
+fn before_redefinition() {
+    println!("{}", helper());
+    macro_rules! println { ($($t:tt)*) => { 0 } }
+    let _ = println!("{}", decoy());
+}
+fn via_println() { println!("{}", helper()); }
+fn via_print() { print!("{}", helper()); }
+fn via_eprintln() { eprintln!("{}", helper()); }
+fn via_eprint() { eprint!("{}", helper()); }
+fn via_format() -> String { format!("{}", helper()) }
+fn via_write() { let mut buf = String::new(); write!(buf, "{}", helper()).unwrap(); }
+fn via_writeln() { let mut buf = String::new(); writeln!(buf, "{}", helper()).unwrap(); }
+fn via_panic() { panic!("{}", helper()); }
+fn via_assert() { assert!(condition()); }
+fn via_assert_eq() { assert_eq!(helper(), 7); }
+fn via_assert_ne() { assert_ne!(helper(), 8); }
+fn via_vec() -> Vec<i32> { vec![helper(); 1] }
+fn via_dbg() -> i32 { dbg!(helper()) }
+fn via_matches() -> bool { matches!(helper(), 7) }
+fn via_forward() -> i32 { forward!(helper()) }
+fn via_import() -> i32 { imported_forward!(helper()) }
+fn via_path() -> i32 { crate::take!(helper()) }
+fn via_output() { output!("{}", helper()); }
+fn via_discard() -> i32 { discard!(helper()) }
+fn via_redirect() -> i32 { redirect!(helper()) }
+fn via_quote() -> &'static str { quoted!(helper()) }
+fn via_skip() -> i32 { select!(skip, helper()) }
+fn via_keep() -> i32 { select!(keep, helper()) }
+fn sibling() -> i32 { custom!({ let helper = 1; let _ = helper; }, helper()) }
+fn before_binding() -> i32 { forward!({ let n = helper(); let helper = 1; n + helper }) }
+fn active_binding() -> i32 { forward!({ let helper = || 9; helper() }) }
+fn nested_discard() { println!("{}", discard!(helper())); }
+fn shadow_in_argument() -> i32 {
+    forward!({ macro_rules! dbg { ($e:expr) => { 3 } } dbg!(helper()) })
+}
+mod local_shadow {
+    macro_rules! println { ($($t:tt)*) => { 23 } }
+    pub fn via_shadow() -> i32 { println!("{}", super::helper()) }
+}
+mod standard_alias {
+    use std::println as display;
+    pub fn via_std_alias() { display!("{}", super::helper()); }
+}
+mod std_shadow {
+    mod std { pub use crate::erase_local as println; }
+    pub fn via_fake_std() -> i32 { std::println!(super::helper()) }
+    pub fn via_absolute_std() { ::std::println!("{}", super::helper()); }
+    pub fn via_absolute_wrapper() { output!("{}", super::helper()); }
+}
+mod named_import {
+    use crate::erase_local as print;
+    pub fn via_named_shadow() -> i32 { print!(super::helper()) }
+}
+mod external {
+    use opaque::erase as dbg;
+    pub fn via_proc() -> i32 { opaque::erase!(super::helper()) }
+    pub fn via_proc_import() -> i32 { dbg!(super::helper()) }
+}
+mod glob {
+    mod names { pub use opaque::erase as vec; }
+    use names::*;
+    pub fn via_glob() -> i32 { self::vec![super::helper()] }
+}
+struct MmapChoice;
+impl MmapChoice { fn open(_: &str) -> i32 { 17 } }
+fn via_external_path() { let _ = forward!(std::fs::File::open("missing")); }
+fn direct_external_path() { let _ = std::fs::File::open("missing"); }
+fn direct_local_path() -> i32 { MmapChoice::open("x") }
+
+fn main() {
+    via_println(); via_print(); via_eprintln(); via_eprint(); via_write(); via_writeln(); via_output();
+    via_log_value(); via_delayed(); assert_eq!([via_chain(), via_second(), via_cfg()], [7, 7, 0]);
+    via_deferred_argument(); via_diagnostic(); before_redefinition();
+    assert_eq!([via_comma(), via_branch()], [7, 0]); assert!(!via_short_circuit());
+    assert_eq!([via_ident(), via_nonident()], [0, 7]);
+    standard_alias::via_std_alias(); assert_eq!(std_shadow::via_fake_std(), 0);
+    std_shadow::via_absolute_std(); std_shadow::via_absolute_wrapper();
+    via_assert(); via_assert_eq(); via_assert_ne(); nested_discard();
+    assert!(std::panic::catch_unwind(via_panic).is_err());
+    assert_eq!(via_format(), "7"); assert_eq!(via_vec(), [7]); assert!(via_matches());
+    assert_eq!([via_dbg(), via_forward(), via_import(), via_path(), sibling()], [7; 5]);
+    assert_eq!([via_discard(), via_redirect(), via_skip(), via_keep()], [19, 42, 0, 8]);
+    assert_eq!([before_binding(), active_binding(), shadow_in_argument()], [8, 9, 3]);
+    assert_eq!(via_quote(), "helper()");
+    assert_eq!([local_shadow::via_shadow(), named_import::via_named_shadow(), external::via_proc(), external::via_proc_import(), glob::via_glob()], [23, 0, 0, 0, 0]);
+    via_external_path(); direct_external_path(); assert_eq!(direct_local_path(), 17);
+}
