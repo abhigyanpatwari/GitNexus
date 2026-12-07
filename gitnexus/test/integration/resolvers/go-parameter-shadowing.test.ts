@@ -586,6 +586,23 @@ func spacedSliceIndex(l GAddress, xs [ ]GUser) {
 	}
 	l.After()
 }
+
+func nestedMapKey(outer []map[Key]Val) {
+	for _, inner := range outer {
+		for k := range inner {
+			k.Save()
+		}
+	}
+}
+
+func nestedSliceIndex(l GAddress, ch chan []GUser) {
+	for row := range ch {
+		for l := range row {
+			l.Save()
+		}
+	}
+	l.After()
+}
 `;
 
 const method = (name: string) => `Method:${FILE}:${name}#0`;
@@ -898,5 +915,12 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
       [method('GAddress.After'), method('GUser.Save')].sort(),
     );
     expect(methodTargets('spacedSliceIndex')).toEqual([method('GAddress.After')]);
+  });
+
+  it('a range over a range variable reads the kind of the element it holds', () => {
+    // `inner` is a `map[Key]Val` and `row` a `[]GUser`: the lone variable
+    // ranging over them is the map's key and the slice's int index.
+    expect(methodTargets('nestedMapKey')).toEqual([method('Key.Save')]);
+    expect(methodTargets('nestedSliceIndex')).toEqual([method('GAddress.After')]);
   });
 });

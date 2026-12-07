@@ -150,12 +150,24 @@ type RangeVariableType = { readonly rawName: string; readonly declaredSpelling?:
  * The kind comes from `declaredSpelling`: capture normalization has already
  * reduced `rawName` to the element (`map[Key]Val` to `Val`). A collection
  * typed by a call that returns several values (`([]T, error)`) has the first
- * result's kind, the result `rawName` was reduced from.
+ * result's kind, the result `rawName` was reduced from. An element that is
+ * itself a collection keeps its written spelling, so a range over the range
+ * variable reads that kind: in `for _, inner := range outer` over
+ * `[]map[Key]Val`, `inner` is `map[Key]Val`, and `for k := range inner` binds
+ * `Key`. Any other element keeps only its name, as before.
  */
 function rangeVariableTypes(collection: TypeRef, arity: number): readonly RangeVariableType[] {
   const element = extractElementType(collection);
-  const value: RangeVariableType = element === null ? null : { rawName: element };
   const spelling = firstResultSpelling((collection.declaredSpelling ?? collection.rawName).trim());
+  const written = goElementSpelling(spelling);
+  const value: RangeVariableType =
+    element === null
+      ? null
+      : written !== undefined &&
+          goElementSpelling(written) !== undefined &&
+          normalizeGoTypeName(written) === element
+        ? { rawName: element, declaredSpelling: written }
+        : { rawName: element };
   const key = goMapTypeParts(spelling)?.key;
   if (key !== undefined) {
     const rawName = normalizeGoTypeName(key);
@@ -165,6 +177,19 @@ function rangeVariableTypes(collection: TypeRef, arity: number): readonly RangeV
   if (spelling === 'string') return [null, null];
   if (/^(?:<-\s*)?chan\b/.test(spelling)) return [value];
   return arity >= 2 ? [null, value] : [value];
+}
+
+/**
+ * The written type of the value a range over `spelling` yields: a map's value,
+ * the element of a slice, an array, a pointer to an array or a channel.
+ * `undefined` when the spelling shows no collection (a named type).
+ */
+function goElementSpelling(spelling: string): string | undefined {
+  const map = goMapTypeParts(spelling);
+  if (map !== undefined) return map.value;
+  const element =
+    /^\*?\[[^\]]*\](.+)$/.exec(spelling) ?? /^(?:<-)?chan(?:<-)?\s+(.+)$/.exec(spelling);
+  return element?.[1]?.trim();
 }
 
 /**
