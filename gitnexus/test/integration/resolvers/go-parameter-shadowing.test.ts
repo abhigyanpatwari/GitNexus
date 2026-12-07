@@ -558,6 +558,34 @@ func (u GUser) namedResultReuseMethod() (l GAddress) {
 	_ = fresh
 	return
 }
+
+func spacedMapKeyValue(mm map [Key] Val) {
+	for k, v := range mm {
+		k.Save()
+		v.Save()
+	}
+}
+
+func spacedMakeMapKey() {
+	mm := make(map [Key]Val)
+	for k := range mm {
+		k.Save()
+	}
+}
+
+func spacedRecvChanElement(l GAddress, in <- chan GUser) {
+	for l := range in {
+		l.Save()
+	}
+	l.After()
+}
+
+func spacedSliceIndex(l GAddress, xs [ ]GUser) {
+	for l := range xs {
+		l.Save()
+	}
+	l.After()
+}
 `;
 
 const method = (name: string) => `Method:${FILE}:${name}#0`;
@@ -859,5 +887,16 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     expect(methodTargets('namedResultReuseMethod', method('GUser.namedResultReuseMethod'))).toEqual(
       [method('GAddress.Save')],
     );
+  });
+
+  it('a range types its variables from a collection written with spaces gofmt drops', () => {
+    // `map [Key] Val`, `<- chan GUser` and `[ ]GUser` are the types gofmt
+    // writes as `map[Key]Val`, `<-chan GUser` and `[]GUser`.
+    expect(methodTargets('spacedMapKeyValue')).toEqual([method('Key.Save'), method('Val.Save')]);
+    expect(methodTargets('spacedMakeMapKey')).toEqual([method('Key.Save')]);
+    expect(methodTargets('spacedRecvChanElement')).toEqual(
+      [method('GAddress.After'), method('GUser.Save')].sort(),
+    );
+    expect(methodTargets('spacedSliceIndex')).toEqual([method('GAddress.After')]);
   });
 });
