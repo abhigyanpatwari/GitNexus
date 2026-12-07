@@ -330,30 +330,53 @@ interface DelimCounts {
   brace: number;
   angle: number;
   paren: number;
+  bracket: number;
+}
+
+const OPEN_DELIM_KEY = new Map<string, keyof DelimCounts>([
+  ['{', 'brace'],
+  ['<', 'angle'],
+  ['(', 'paren'],
+  ['[', 'bracket'],
+]);
+
+const CLOSE_DELIM_KEY = new Map<string, keyof DelimCounts>([
+  ['}', 'brace'],
+  ['>', 'angle'],
+  [')', 'paren'],
+  [']', 'bracket'],
+]);
+
+function isAtTopDelim(counts: DelimCounts): boolean {
+  return counts.brace === 0 && counts.angle === 0 && counts.paren === 0 && counts.bracket === 0;
 }
 
 function stepRecordDelimiters(ch: string, counts: DelimCounts): boolean {
-  if (ch === '{') counts.brace++;
-  else if (ch === '}') {
-    if (counts.brace === 0) return false;
-    counts.brace--;
-  } else if (ch === '<') counts.angle++;
-  else if (ch === '>') counts.angle = Math.max(0, counts.angle - 1);
-  else if (ch === '(') counts.paren++;
-  else if (ch === ')') counts.paren = Math.max(0, counts.paren - 1);
+  const openKey = OPEN_DELIM_KEY.get(ch);
+  if (openKey !== undefined) {
+    counts[openKey]++;
+    return true;
+  }
+  const closeKey = CLOSE_DELIM_KEY.get(ch);
+  if (closeKey === undefined) return true;
+  if (closeKey === 'brace' || closeKey === 'bracket') {
+    if (counts[closeKey] === 0) return false;
+    counts[closeKey]--;
+  } else {
+    counts[closeKey] = Math.max(0, counts[closeKey] - 1);
+  }
   return true;
 }
 
 /** Scan a single balanced inline JSDoc record value up to top-level `,` or `;`. */
 function scanRecordValueEnd(inner: string, start: number): number | null {
-  const counts: DelimCounts = { brace: 0, angle: 0, paren: 0 };
+  const counts: DelimCounts = { brace: 0, angle: 0, paren: 0, bracket: 0 };
   for (let i = start; i < inner.length; i++) {
     const ch = inner[i];
-    const atTop = counts.brace === 0 && counts.angle === 0 && counts.paren === 0;
-    if (atTop && (ch === ',' || ch === ';')) return i;
+    if (isAtTopDelim(counts) && (ch === ',' || ch === ';')) return i;
     if (!stepRecordDelimiters(ch, counts)) return null;
   }
-  return counts.brace === 0 && counts.angle === 0 && counts.paren === 0 ? inner.length : null;
+  return isAtTopDelim(counts) ? inner.length : null;
 }
 
 function readNextRecordEntry(
@@ -774,6 +797,9 @@ function bindJsDocDestructuredSlot(
   // preserve direct binding so valid edges are not rewritten as `User.user`.
   if (isDirectFieldWorkaround(entries, rootName, matchedSlot)) {
     emitDirectParamBinding(rootName, entries[0].type, matchedSlot.node, out);
+    for (const field of matchedSlot.destructuredFields) {
+      if (field.localName === rootName) boundFieldNodeIds.add(field.localNode.id);
+    }
     return;
   }
 

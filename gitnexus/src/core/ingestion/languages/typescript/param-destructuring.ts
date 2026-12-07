@@ -174,7 +174,8 @@ export function normalizeDestructureParamType(rawType: string): string | null {
     UNINFORMATIVE_DESTRUCTURE_TYPES.has(trimmed) ||
     trimmed.includes('=>') ||
     trimmed.includes('&') ||
-    trimmed.startsWith('{')
+    trimmed.startsWith('{') ||
+    trimmed.startsWith('[')
   ) {
     return null;
   }

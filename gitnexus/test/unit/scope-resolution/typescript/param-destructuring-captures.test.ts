@@ -358,4 +358,39 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
     });
     expect(bindings.some((b) => b.name === 'caf' || b.name === 'unclosed')).toBe(false);
   });
+
+  it('tracks square-bracket tuples in JSDoc inline records and avoids constructor override on direct workaround', () => {
+    const src = `
+      /** @param {{ pair: [Foo, Bar], label: Label }} opts */
+      function withTuple({ pair, label }) {}
+
+      /** @param {User} user */
+      function workaroundDefault({ user = new Fallback(), extra = new Extra() }) {}
+    `;
+    const bindings = typeBindings(emitJsScopeCaptures(src, 'sample.js'));
+    expect(bindings).toContainEqual({
+      name: 'label',
+      type: 'Label',
+      parameter: true,
+      destructured: false,
+      constructor: false,
+    });
+    expect(bindings.some((b) => b.name === 'pair')).toBe(false);
+    expect(bindings.filter((b) => b.name === 'user')).toEqual([
+      {
+        name: 'user',
+        type: 'User',
+        parameter: true,
+        destructured: false,
+        constructor: false,
+      },
+    ]);
+    expect(bindings).toContainEqual({
+      name: 'extra',
+      type: 'Extra',
+      parameter: true,
+      destructured: false,
+      constructor: true,
+    });
+  });
 });
