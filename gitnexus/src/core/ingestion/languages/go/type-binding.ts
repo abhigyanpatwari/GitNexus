@@ -150,39 +150,88 @@ export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
   return out;
 }
 
+/** One clause of a type switch that declares `name`, and the type it lists, if exactly one. */
+interface GoTypeSwitchClause {
+  readonly clause: SyntaxNode;
+  readonly name: SyntaxNode;
+  /** The switch's guard expression: `x` in `switch l := x.(type)`. */
+  readonly guard: SyntaxNode | null;
+  /** The clause's one listed type; `undefined` for several, `nil` or `default`. */
+  readonly type: SyntaxNode | undefined;
+}
+
+function goTypeSwitchClauses(rootNode: SyntaxNode): GoTypeSwitchClause[] {
+  const out: GoTypeSwitchClause[] = [];
+  for (const node of rootNode.descendantsOfType('type_switch_statement')) {
+    const alias = node.childForFieldName('alias')?.namedChildren ?? [];
+    const name = alias.length === 1 ? alias[0] : undefined;
+    if (name?.type !== 'identifier' || name.text === '_') continue;
+    const guard = node.childForFieldName('value');
+    for (const clause of node.namedChildren) {
+      if (clause.type !== 'type_case' && clause.type !== 'default_case') continue;
+      const types = clause.type === 'type_case' ? clause.childrenForFieldName('type') : [];
+      const type = types.length === 1 && types[0]!.text !== 'nil' ? types[0] : undefined;
+      out.push({ clause, name, guard, type });
+    }
+  }
+  return out;
+}
+
+/** The clause lists no single type and its guard is not the declared name itself. */
+function takesGuardType({ name, guard, type }: GoTypeSwitchClause): boolean {
+  return type === undefined && !(guard?.type === 'identifier' && guard.text === name.text);
+}
+
+/**
+ * The names each type-switch clause declares with the guard's type, keyed by
+ * the clause node's id, for `@scope.lexical-names` on the clause's scope: the
+ * clause's `l` hides an outer `l` even when the guard's type is unknown
+ * (`switch l := h.Get().(type)`). See `synthesizeTypeSwitchCaseBindings`.
+ */
+export function goTypeSwitchClauseNames(rootNode: SyntaxNode): ReadonlyMap<number, string[]> {
+  const names = new Map<number, string[]>();
+  for (const entry of goTypeSwitchClauses(rootNode)) {
+    if (takesGuardType(entry)) names.set(entry.clause.id, [entry.name.text]);
+  }
+  return names;
+}
+
 /**
  * `switch l := x.(type) { case T: ... }` declares `l` anew in every clause:
  * with the clause's type when it lists exactly one, else with the type of
  * `x` (Go spec, Type switches). Type the single-type clauses on the clause's
  * own scope (#4483), so `l` there is `T` rather than whatever an outer `l` is;
  * the guard `x.(type)` sits outside every clause and still reads the outer
- * name. A clause listing several types, or `default`, gets no fact and keeps
- * the outer `l`, which in the common `switch l := l.(type)` form is `x`.
+ * name. A clause listing several types, `nil` or `default` aliases `l` to the
+ * guard `x`, read from the clause as the guard reads it, so an outer `l` of
+ * another type does not reach it; a guard that is no plain name leaves `l`
+ * untyped there (`goTypeSwitchClauseNames`). In the common
+ * `switch l := l.(type)` form such a clause gets nothing: the outer `l` it
+ * reads is `x`.
  *
- * Anchored on the case's type, which lies inside the clause's scope; the
- * clause node itself would hoist the fact to the switch.
+ * Anchored inside the clause's scope, on the case's first type or the
+ * `default` keyword; the clause node itself would hoist the fact to the switch.
  */
 function synthesizeTypeSwitchCaseBindings(rootNode: SyntaxNode, out: CaptureMatch[]): void {
-  for (const node of rootNode.descendantsOfType('type_switch_statement')) {
-    const alias = node.childForFieldName('alias')?.namedChildren ?? [];
-    const name = alias.length === 1 ? alias[0] : undefined;
-    if (name?.type !== 'identifier' || name.text === '_') continue;
-    for (const clause of node.namedChildren) {
-      if (clause.type !== 'type_case') continue;
-      const types = clause.childrenForFieldName('type');
-      if (types.length !== 1) continue;
-      const typeNode = types[0]!;
-      if (typeNode.text === 'nil') continue;
+  for (const entry of goTypeSwitchClauses(rootNode)) {
+    const { clause, name, guard, type } = entry;
+    if (type !== undefined) {
       out.push({
-        '@type-binding.assertion': syntheticCapture(
-          '@type-binding.assertion',
-          typeNode,
-          typeNode.text,
-        ),
+        '@type-binding.assertion': syntheticCapture('@type-binding.assertion', type, type.text),
         '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
-        '@type-binding.type': syntheticCapture('@type-binding.type', typeNode, typeNode.text),
+        '@type-binding.type': syntheticCapture('@type-binding.type', type, type.text),
       });
+      continue;
     }
+    if (!takesGuardType(entry) || guard?.type !== 'identifier') continue;
+    const anchor =
+      clause.type === 'type_case' ? clause.childrenForFieldName('type')[0] : clause.child(0);
+    if (anchor === undefined || anchor === null) continue;
+    out.push({
+      '@type-binding.alias': syntheticCapture('@type-binding.alias', anchor, guard.text),
+      '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+      '@type-binding.type': syntheticCapture('@type-binding.type', anchor, guard.text),
+    });
   }
 }
 

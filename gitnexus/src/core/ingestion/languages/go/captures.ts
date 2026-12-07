@@ -10,7 +10,11 @@ import { recordGoCacheHit, recordGoCacheMiss } from './cache-stats.js';
 import { computeGoCallArity, computeGoDeclarationArity } from './arity-metadata.js';
 import { splitGoImportStatement } from './import-decomposer.js';
 import { synthesizeGoReceiverBinding } from './receiver-binding.js';
-import { synthesizeGoTypeBindings, extractSimpleTypeNameText } from './type-binding.js';
+import {
+  synthesizeGoTypeBindings,
+  extractSimpleTypeNameText,
+  goTypeSwitchClauseNames,
+} from './type-binding.js';
 import { collectGoLocalNameClaims } from './local-name-claims.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
@@ -123,6 +127,7 @@ export function emitGoScopeCaptures(
   const rawMatches = getGoScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
   const nameClaims = collectGoLocalNameClaims(tree.rootNode);
+  const clauseNames = goTypeSwitchClauseNames(tree.rootNode);
 
   for (const m of rawMatches) {
     const grouped: Record<string, Capture> = {};
@@ -151,6 +156,17 @@ export function emitGoScopeCaptures(
         '@scope.name-claims',
         claimScopeNode,
         JSON.stringify(claims),
+      );
+    }
+    // A type-switch clause without a single type declares the switch's name
+    // with the guard's type; see `goTypeSwitchClauseNames`.
+    const clauseNode = nodeMap['@scope.block'];
+    const declared = clauseNode === undefined ? undefined : clauseNames.get(clauseNode.id);
+    if (clauseNode !== undefined && declared !== undefined) {
+      grouped['@scope.lexical-names'] = syntheticCapture(
+        '@scope.lexical-names',
+        clauseNode,
+        JSON.stringify(declared),
       );
     }
 

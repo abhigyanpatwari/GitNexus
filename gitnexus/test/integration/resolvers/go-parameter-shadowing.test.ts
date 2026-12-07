@@ -625,6 +625,37 @@ func (u GUser) variadicMethodRange(variadicXs ...GUser) {
 		x.After()
 	}
 }
+
+func typeSwitchGuardType(l GAddress, x any) {
+	switch l := x.(type) {
+	case GUser, *GUser:
+		l.Save()
+	case nil:
+		l.After()
+	default:
+		l.Save()
+	}
+	l.Before()
+}
+
+func typeSwitchGuardInterface(l GAddress, x Afterer) {
+	switch l := x.(type) {
+	case GUser, *GUser:
+		l.After()
+	}
+}
+
+func LoadAny() any { return nil }
+
+func typeSwitchGuardCall(l GAddress) {
+	switch l := LoadAny().(type) {
+	case GUser, *GUser:
+		l.Save()
+	default:
+		l.After()
+	}
+	l.Before()
+}
 `;
 
 const method = (name: string) => `Method:${FILE}:${name}#0`;
@@ -953,5 +984,17 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     expect(methodTargets('variadicReuse')).toEqual([method('GUser.Before')]);
     const variadicMethod = `Method:${FILE}:GUser.variadicMethodRange`;
     expect(methodTargets('variadicMethodRange', variadicMethod)).toEqual([method('GUser.After')]);
+  });
+
+  it("a type switch clause without a single type binds the guard's type, not an outer name", () => {
+    // Several types, `nil` and `default` give `l` the type of the guard `x`:
+    // `any` has no methods, so only the call after the switch reads the
+    // parameter. An interface guard dispatches through the interface.
+    expect(methodTargets('typeSwitchGuardType')).toEqual([method('GAddress.Before')]);
+    expect(methodTargets('typeSwitchGuardInterface')).toEqual(
+      [method('Afterer.After'), method('GAddress.After'), method('GUser.After')].sort(),
+    );
+    // A guard that is no plain name leaves the clause's `l` untyped.
+    expect(methodTargets('typeSwitchGuardCall')).toEqual([method('GAddress.Before')]);
   });
 });
