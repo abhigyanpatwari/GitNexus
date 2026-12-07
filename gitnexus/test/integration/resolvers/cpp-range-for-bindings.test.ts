@@ -542,8 +542,9 @@ void Cabinet::Drawer::drawerLoop() {
 `;
 
 // (n) An element type that names a template parameter in scope where it is
-// written is no class, even when a class shares its name: Box<Order> calls
-// Order::save. A member's type is read under its class's own parameters.
+// written is no class, even when a class shares its name: Bin<Order> would
+// call Order::save, not User::save. A member's type is read under its class's
+// own parameters (Rack<User>::definitionParam reads the class User).
 const TEMPLATE_PARAMS = `#include "models.h"
 #include <vector>
 
