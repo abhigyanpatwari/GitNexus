@@ -1,0 +1,86 @@
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+
+// Standard implicit numeric conversions between the reserved C# primitive types.
+const conversions = new Map<string, readonly string[]>([
+  ['sbyte', ['short', 'int', 'long', 'float', 'double', 'decimal']],
+  ['byte', ['short', 'ushort', 'int', 'uint', 'long', 'ulong', 'float', 'double', 'decimal']],
+  ['short', ['int', 'long', 'float', 'double', 'decimal']],
+  ['ushort', ['int', 'uint', 'long', 'ulong', 'float', 'double', 'decimal']],
+  ['int', ['long', 'float', 'double', 'decimal']],
+  ['uint', ['long', 'ulong', 'float', 'double', 'decimal']],
+  ['long', ['float', 'double', 'decimal']],
+  ['ulong', ['float', 'double', 'decimal']],
+  ['char', ['ushort', 'int', 'uint', 'long', 'ulong', 'float', 'double', 'decimal']],
+  ['float', ['double']],
+  ['double', []],
+  ['decimal', []],
+]);
+
+const constantRanges = new Map<string, readonly [bigint, bigint]>([
+  ['sbyte', [-128n, 127n]],
+  ['byte', [0n, 255n]],
+  ['short', [-32768n, 32767n]],
+  ['ushort', [0n, 65535n]],
+  ['uint', [0n, 0xffff_ffffn]],
+  ['ulong', [0n, 0xffff_ffff_ffff_ffffn]],
+]);
+
+const integerTypes = new Map([
+  ['', ['int', 'uint', 'long', 'ulong']],
+  ['u', ['uint', 'ulong']],
+  ['l', ['long', 'ulong']],
+  ['ul', ['ulong']],
+  ['lu', ['ulong']],
+]);
+const integerMax = new Map([
+  ['int', 0x7fff_ffffn],
+  ['uint', 0xffff_ffffn],
+  ['long', 0x7fff_ffff_ffff_ffffn],
+  ['ulong', 0xffff_ffff_ffff_ffffn],
+]);
+
+function integerOperand(text: string, negative: boolean): string | undefined {
+  const spelling = text.replaceAll('_', '').toLowerCase();
+  const match = /^(0x[0-9a-f]+|0b[01]+|[0-9]+)([ul]*)$/u.exec(spelling);
+  if (!match) return;
+  const value = BigInt(match[1]);
+  const type = integerTypes.get(match[2])?.find((name) => value <= integerMax.get(name));
+  // The unary-minus promotion of uint/ulong includes special decimal spellings
+  // for the minimum signed values. Leave those to the existing element walk.
+  if (!type || (negative && type.startsWith('u'))) return;
+  return `${type}:${negative ? -value : value}`;
+}
+
+/** Preserve constant values separately from the types of lexical variables. */
+export function numericIndexOperand(node: SyntaxNode): string | undefined {
+  let negative = false;
+  if (node.type === 'prefix_unary_expression') {
+    const sign = node.firstChild?.text;
+    if ((sign !== '+' && sign !== '-') || !node.lastNamedChild) return;
+    negative = sign === '-';
+    node = node.lastNamedChild;
+  }
+  if (node.type === 'integer_literal') return integerOperand(node.text, negative);
+  if (node.type !== 'real_literal') return;
+  const suffix = node.text.at(-1)?.toLowerCase();
+  if (suffix === 'f') return 'float';
+  return suffix === 'm' ? 'decimal' : 'double';
+}
+
+export function incompatibleNumericKey(
+  key: string,
+  source: string,
+  literalValue: string | undefined,
+  parameter: boolean,
+): boolean {
+  const targets = conversions.get(source);
+  if (!targets || !conversions.has(key) || key === source || targets.includes(key)) return false;
+  const range = constantRanges.get(key);
+  if (!range || (source !== 'int' && !(source === 'long' && key === 'ulong'))) return true;
+  // A parameter cannot be a constant expression. An indexed local or field
+  // can be const even when the scope facts contain only its annotated type.
+  if (literalValue === undefined) return parameter;
+  if (!/^-?[0-9]+$/u.test(literalValue)) return false;
+  const value = BigInt(literalValue);
+  return value < range[0] || value > range[1];
+}

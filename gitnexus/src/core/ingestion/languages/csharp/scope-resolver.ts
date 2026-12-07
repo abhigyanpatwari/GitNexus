@@ -45,7 +45,7 @@ import {
 } from './index.js';
 import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
-import { unwrapCsharpElementType } from './accessor-unwrap.js';
+import { unwrapCsharpElementType, validateCsharpIndexElement } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
 
 const declarationImports = new WeakMap<
@@ -193,6 +193,7 @@ const csharpScopeResolver: ScopeResolver = {
   // to the value / key element type. Other languages use method-call
   // syntax for the same access and leave this hook undefined.
   elementTypeOf: unwrapCsharpElementType,
+  indexValidationElementType: validateCsharpIndexElement,
 
   // C# matches legacy DAG by collapsing member-call CALLS edges to
   // `(caller, target)` — multiple `g.Greet(...)` sites from Main

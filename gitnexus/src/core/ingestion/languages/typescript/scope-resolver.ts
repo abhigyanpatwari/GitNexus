@@ -51,7 +51,8 @@ import {
   type NodeWorkspacePackages,
   type WorkspacePackageOptions,
 } from './workspace-packages.js';
-import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import { tsElementType, validateTsIndexElement } from './index-operand.js';
+import { indexTsSignatures } from './index-signatures.js';
 import { typescriptArityCompatibility, typescriptMergeBindings, resolveTsTarget } from './index.js';
 import {
   getNuxtAutoImportEntry,
@@ -127,6 +128,7 @@ const typescriptScopeResolver: ScopeResolver = {
     bindGlobalDeclarations(files, indexes);
     indexPublishedNamespaceRoots(files, indexes);
     indexTsCallArguments(files, indexes);
+    indexTsSignatures(files, indexes);
   },
   isGlobalNameFallbackPlausible: projectNameFallback,
   selectReceiverTypeOwner: representativeUnionOwner,
@@ -140,7 +142,8 @@ const typescriptScopeResolver: ScopeResolver = {
   // (`.values()`), which the call-expression branch already handles, so the
   // accessor route yields nothing here — but it is now the same hook rather
   // than a second one left undefined.
-  elementTypeOf: indexOnlyElementType,
+  elementTypeOf: tsElementType,
+  indexValidationElementType: validateTsIndexElement,
   qualifiedTypeLookupSpelling: tsQualifiedTypeLookupSpelling,
   qualifiedTypeMemberKind: (owner) => (owner.type === 'Enum' ? 'Property' : undefined),
 

@@ -12,6 +12,7 @@ import type {
 import {
   findClassBindingInScope,
   findReceiverTypeBinding,
+  moduleScopeIdOf,
 } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
@@ -41,6 +42,21 @@ const nullModesByScopeTree = new WeakMap<
   ScopeResolutionIndexes['scopeTree'],
   Map<string, readonly CallNullMode[]>
 >();
+
+const implicitIndexFiles = new WeakMap<ScopeResolutionIndexes['scopeTree'], Set<string>>();
+const possibleEmbeddedArrayExtensions = new WeakSet<ScopeResolutionIndexes['scopeTree']>();
+function acceptsImplicitAny(project: TsconfigScope | string): boolean {
+  return typeof project !== 'string' && !(project.noImplicitAny ?? project.strict ?? true);
+}
+
+/** A permissive program may read an undeclared property with result type `any`. */
+export function allowsImplicitIndex(scope: ScopeId, indexes: ScopeResolutionIndexes): boolean {
+  return (
+    implicitIndexFiles
+      .get(indexes.scopeTree)
+      ?.has(indexes.scopeTree.getScope(scope)?.filePath ?? '') ?? false
+  );
+}
 
 /** Preserve the code-unit order of the serialized IDs, including numeric program indices. */
 export function compareGlobalProjectIds(
@@ -116,6 +132,19 @@ export function overloadNameTable(bindings: ReadonlyMap<string, readonly Binding
   return bindings instanceof UnshadowedGlobals ? bindings.globals : bindings;
 }
 
+/** Array shorthand uses the global Array even when a module declares its own Array. */
+export function projectAugmentsArray(scope: ScopeId, indexes: ScopeResolutionIndexes): boolean {
+  if (possibleEmbeddedArrayExtensions.has(indexes.scopeTree)) return true;
+  const module = moduleScopeIdOf(scope, indexes);
+  if (!module) return true;
+  return (
+    indexes.accessibleNamespacesByScope.get(module)?.some((namespace) => {
+      const table = indexes.namespaceFqnBindings.get(namespace);
+      return table && overloadNameTable(table).has('Array');
+    }) ?? false
+  );
+}
+
 export const projectNameFallback: ScopeResolver['isGlobalNameFallbackPlausible'] = ({
   callerParsed,
   candidate,
@@ -170,7 +199,9 @@ export function rememberDeclarationProjects(
   config: Projects | undefined,
 ) {
   if (
-    config?.tsconfigs?.scopes.some((scope) => projectNullMode(scope) !== 'strict') ||
+    config?.tsconfigs?.scopes.some(
+      (scope) => projectNullMode(scope) !== 'strict' || acceptsImplicitAny(scope),
+    ) ||
     files.some((file) => {
       const scope = declarationScope(file.captureSideChannel);
       return scope && (scope.globalNames.length || scope.scriptNames?.length);
@@ -541,25 +572,55 @@ class GlobalBindings {
   }
 }
 
-/** Publish globals at the module scope so lexical declarations retain precedence. */
-export function bindGlobalDeclarations(
+function declarationPrograms(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
+  config: Projects | undefined,
 ) {
-  nullModesByScopeTree.delete(indexes.scopeTree);
-  if (!projectsByFiles.has(files)) return;
-  const config = projectsByFiles.get(files);
   const projectOf = (file: ParsedFile) =>
     tsconfigFor(config?.tsconfigs ?? null, file.filePath) ??
     owningPackage(file.filePath, config?.nodeWorkspacePackages)?.dir ??
     '';
   const membership = projectMembers(files, config, indexes, projectOf);
   const standalone = new Set(config?.tsconfigs?.standalonePrograms);
+  return { projectOf, membership, standalone };
+}
+
+/** Embedded scripts need their compiler options without publishing TS globals into the host. */
+export function indexEmbeddedProjectOptions(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+  config: Projects | undefined,
+) {
+  if (files.some((file) => file.localDefs.some((def) => def.qualifiedName === 'Array')))
+    possibleEmbeddedArrayExtensions.add(indexes.scopeTree);
+  if (!config?.tsconfigs?.scopes.some(acceptsImplicitAny)) return;
+  const { projectOf, membership, standalone } = declarationPrograms(files, indexes, config);
+  const permissive = new Set<string>();
+  for (const file of files) {
+    const projects = visiblePrograms(projectOf(file), membership?.get(file), standalone);
+    if (projects.some(acceptsImplicitAny)) permissive.add(file.filePath);
+  }
+  implicitIndexFiles.set(indexes.scopeTree, permissive);
+}
+
+/** Publish globals at the module scope so lexical declarations retain precedence. */
+export function bindGlobalDeclarations(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+) {
+  implicitIndexFiles.delete(indexes.scopeTree);
+  nullModesByScopeTree.delete(indexes.scopeTree);
+  if (!projectsByFiles.has(files)) return;
+  const config = projectsByFiles.get(files);
+  const { projectOf, membership, standalone } = declarationPrograms(files, indexes, config);
   const programIds = new Map(config?.tsconfigs?.scopes.map((scope, index) => [scope, index]));
   const nullModes = config?.tsconfigs?.scopes.some((scope) => projectNullMode(scope) !== 'strict')
     ? new Map<string, readonly CallNullMode[]>()
     : undefined;
   if (nullModes) nullModesByScopeTree.set(indexes.scopeTree, nullModes);
+  const permissive = new Set<string>();
+  implicitIndexFiles.set(indexes.scopeTree, permissive);
   const bindings = new GlobalBindings(indexes, programIds, config?.nodeWorkspacePackages);
   for (const file of files) bindings.collect(file, membership, projectOf);
   for (const file of files) {
@@ -569,6 +630,7 @@ export function bindGlobalDeclarations(
     if (membership && !projects) continue;
     const visible = visiblePrograms(owner, projects, standalone);
     if (nullModes) recordProjectNullModes(file.filePath, visible, nullModes);
+    if (visible.some(acceptsImplicitAny)) permissive.add(file.filePath);
     bindings.publish(file, visible.includes(owner) ? [owner] : visible);
   }
 }

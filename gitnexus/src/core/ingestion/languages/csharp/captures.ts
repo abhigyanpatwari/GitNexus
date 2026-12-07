@@ -16,7 +16,7 @@
  * Pure given the input source text. No I/O, no globals consulted.
  */
 
-import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import type { Capture, CaptureMatch, IndexOperand } from 'gitnexus-shared';
 import {
   nodeIfType,
   nodeToCapture,
@@ -24,7 +24,8 @@ import {
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
 import { splitUsingDirective } from './import-decomposer.js';
-import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
+import { numericIndexOperand } from './numeric-index.js';
 import { csharpNullableConstraints } from './nullable-heritage.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
@@ -41,6 +42,65 @@ const FUNCTION_DECL_TAGS = [
   '@declaration.constructor',
   '@declaration.function',
 ] as const;
+
+function hasModifier(node: SyntaxNode, name: string): boolean {
+  return node.namedChildren.some((child) => child.type === 'modifier' && child.text === name);
+}
+
+function publicGetter(node: SyntaxNode): boolean {
+  if (!hasModifier(node, 'public')) return false;
+  if (node.childForFieldName('value')) return true;
+  return !!node
+    .childForFieldName('accessors')
+    ?.namedChildren.some(
+      (accessor) =>
+        accessor.children.some((child) => child.type === 'get') &&
+        !accessor.namedChildren.some((child) => child.type === 'modifier'),
+    );
+}
+
+/** Every indexer participates in ambiguity checks, including unreadable or multi-key overloads. */
+function captureCsharpIndexer(group: Record<string, Capture>, node: SyntaxNode | undefined): void {
+  if (node?.type !== 'indexer_declaration') return;
+  const parameters = node.childForFieldName('parameters')?.namedChildren ?? [];
+  const keys = parameters.map((p) => p.childForFieldName('type')?.text ?? '');
+  group['@declaration.parameter-types'] = syntheticCapture(
+    '@declaration.parameter-types',
+    node,
+    JSON.stringify(keys),
+  );
+  const owner = node.parent?.parent;
+  if (
+    !owner ||
+    hasModifier(owner, 'partial') ||
+    owner.namedChildren.some((child) => child.type === 'base_list')
+  )
+    return;
+  const type = node.childForFieldName('type');
+  if (type && publicGetter(node))
+    group['@declaration.field-type'] = nodeToCapture('@declaration.field-type', type);
+}
+
+/** Both a[k] and a?[k] carry an argument node. */
+function csharpIndexOperand(subscript: SyntaxNode): IndexOperand | undefined {
+  const list = subscript.childForFieldName('subscript') ?? subscript;
+  const args = list.namedChildren.filter((child) => child.type === 'argument');
+  if (args.length !== 1) return undefined;
+  // A named indexer argument also has a name child before its value.
+  let operand = args[0].namedChildren.filter((child) => child.type !== 'comment').at(-1);
+  while (operand?.type === 'parenthesized_expression') {
+    operand = operand.namedChildren.find((child) => child.type !== 'comment');
+  }
+  if (operand?.type === 'identifier')
+    return { kind: 'binding', value: canonicalName(operand.text) };
+  if (!operand || operand.type === 'object_creation_expression') return undefined;
+  const type = numericIndexOperand(operand) ?? csharpExpressionType(operand);
+  return type ? { kind: 'literal', value: type } : undefined;
+}
+
+function synthesizeCsharpReceiverChain(grouped: Record<string, Capture>, receiver?: SyntaxNode) {
+  synthesizeReceiverChainCapture(grouped, receiver, undefined, csharpIndexOperand);
+}
 
 /** tree-sitter-c-sharp node types that the method extractor accepts. */
 const FUNCTION_NODE_TYPES = [
@@ -128,6 +188,7 @@ export function emitCsharpScopeCaptures(
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
+    captureCsharpIndexer(grouped, nodeMap['@declaration.property']);
     // The grammar ends this node at the semicolon. Its lexical scope includes
     // the declarations and usings that follow it in the compilation unit.
     const namespace = grouped['@scope.namespace'];
@@ -161,7 +222,7 @@ export function emitCsharpScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeCsharpReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
       continue;
     }
@@ -185,7 +246,7 @@ export function emitCsharpScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeCsharpReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
       const fnNode = nodeIfType(nodeMap['@scope.function'], ...FUNCTION_NODE_TYPES);
       if (fnNode !== null) {
@@ -320,7 +381,7 @@ export function emitCsharpScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    synthesizeCsharpReceiverChain(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
 
     // Synthesize primary-constructor declarations on class/record
@@ -616,7 +677,10 @@ type SyntaxNode = ReturnType<ReturnType<typeof getCsharpParser>['parse']>['rootN
  *  type (e.g. identifier — would require full type inference). */
 function inferArgType(argNode: SyntaxNode): string {
   // `argument > expression` — tree-sitter-c-sharp wraps the value.
-  const expr = argNode.namedChild(0);
+  return csharpExpressionType(argNode.namedChild(0));
+}
+
+function csharpExpressionType(expr: SyntaxNode | null): string {
   if (expr === null) return '';
   switch (expr.type) {
     case 'integer_literal':

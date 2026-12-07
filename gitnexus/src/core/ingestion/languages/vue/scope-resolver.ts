@@ -58,6 +58,9 @@ import { typescriptScopeResolver } from '../typescript/scope-resolver.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bindings.js';
+import { indexEmbeddedProjectOptions } from '../typescript/global-declarations.js';
+import { validateTsIndexElement } from '../typescript/index-operand.js';
+import { indexTsSignatures } from '../typescript/index-signatures.js';
 import { simpleKey } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { vueProvider } from '../vue.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
@@ -92,6 +95,12 @@ async function loadResolutionConfig(repoPath: string, fresh = false) {
 
 const vueScopeResolver: ScopeResolver = {
   populateWorkspaceReferences: canonicalizeEcmaWorkspaceBindings,
+  populateNamespaceSiblings(files, indexes, context) {
+    const config = context?.resolutionConfig as Awaited<ReturnType<typeof loadResolutionConfig>>;
+    indexEmbeddedProjectOptions(files, indexes, config);
+    indexTsSignatures(files, indexes);
+  },
+  indexValidationElementType: validateTsIndexElement,
   language: SupportedLanguages.Vue,
   languageProvider: vueProvider,
   importEdgeReason: 'vue-scope: import',

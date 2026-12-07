@@ -28,6 +28,8 @@
 
 import { recordCommonJsModuleKind, recordConditionalEsmExports } from './module-kind.js';
 import { enumConstants, type EnumValues } from './enum-arguments.js';
+import { recordIndexSignature, type IndexSignatures } from './index-signatures.js';
+import { createTsIndexOperandClassifier } from './index-operand.js';
 import { argumentEvidence, callRangeKey, type CallEvidence } from './argument-evidence.js';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { anonymousDefaultClassKeyword } from '../../class-extractors/configs/typescript-javascript.js';
@@ -754,6 +756,8 @@ export function emitTsScopeCaptures(
   let bracketReceivers: Map<string, string> | undefined;
   let callArguments: CallEvidence | undefined;
   let enumValues: EnumValues | undefined;
+  let indexSignatures: IndexSignatures | undefined;
+  const indexOperand = createTsIndexOperandClassifier(sourceMeta?.scriptLanguage);
 
   for (const m of rawMatches) {
     // Group captures by their tag name. Tree-sitter strips the leading
@@ -767,6 +771,7 @@ export function emitTsScopeCaptures(
       groupedNodes[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0 || !classifyMemberAccess(grouped, groupedNodes)) continue;
+    indexSignatures = recordIndexSignature(groupedNodes, indexSignatures);
     const enumeration = groupedNodes['@declaration.enum'];
     if (enumeration) {
       const values = enumConstants(enumeration);
@@ -1203,7 +1208,12 @@ export function emitTsScopeCaptures(
         );
       }
     }
-    synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver'], literalMethodName);
+    synthesizeReceiverChainCapture(
+      grouped,
+      groupedNodes['@reference.receiver'],
+      literalMethodName,
+      indexOperand,
+    );
     // Fresh allocations and receiver evidence must precede loop classification.
     capturePropertyOwner(
       grouped,
@@ -1308,7 +1318,15 @@ export function emitTsScopeCaptures(
       '[]',
     );
   }
-  recordCommonJsModuleKind(tree.rootNode, filePath, sourceText, out, callArguments, enumValues);
+  recordCommonJsModuleKind(
+    tree.rootNode,
+    filePath,
+    sourceText,
+    out,
+    callArguments,
+    enumValues,
+    indexSignatures,
+  );
   synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
