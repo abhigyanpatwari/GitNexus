@@ -27,7 +27,7 @@ and no same-named call to a different owner. WRONG-TARGET records incorrect edge
 | `decoratedReceiverBase` | N/A            | TypeScript `this` carries no type decoration — there is no pointer/reference spelling on a method receiver. |
 | `decoratedFieldType`    | RESOLVES       | `this.repo!.save();`                                                                                        |
 
-The row now runs a real `<script lang="ts">` SFC against the same typed declarations used by TypeScript. All ten applicable shapes reach their exact expected owners. `repos[0].save()` resolves via `elementTypeOf: indexOnlyElementType` in the Vue scope resolver (VUE-01). Template expressions and `<script setup>` remain separate coverage surfaces.
+The row now runs a real `<script lang="ts">` SFC against the same typed declarations used by TypeScript. All ten applicable shapes reach their exact expected owners. `repos[0].save()` resolves the declared array element for a numeric literal index (VUE-01). Generic containers with custom index signatures remain unresolved. Template expressions and `<script setup>` remain separate coverage surfaces.
 
 ## Planning candidates
 

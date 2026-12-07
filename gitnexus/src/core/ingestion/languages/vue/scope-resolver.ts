@@ -93,7 +93,9 @@ async function loadResolutionConfig(repoPath: string, fresh = false) {
 
 const vueScopeResolver: ScopeResolver = {
   populateWorkspaceReferences: canonicalizeEcmaWorkspaceBindings,
-  elementTypeOf: indexOnlyElementType,
+  // T[] has a built-in number index. A generic name (even Array) can instead
+  // declare an index signature whose result is unrelated to its type argument.
+  elementTypeOf: (type, via) => (type.endsWith('[]') ? indexOnlyElementType(type, via) : undefined),
   language: SupportedLanguages.Vue,
   languageProvider: vueProvider,
   importEdgeReason: 'vue-scope: import',
