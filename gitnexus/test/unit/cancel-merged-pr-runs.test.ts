@@ -54,7 +54,7 @@ type Options = {
   conflict?: boolean;
   after?: string;
   commits?: string[];
-  split?: boolean;
+  split?: 'parent-only' | 'child-only';
 };
 
 async function cleanup({
@@ -64,7 +64,7 @@ async function cleanup({
   conflict,
   after = pr.merge_commit_sha,
   commits = [],
-  split = false,
+  split,
 }: Options = {}) {
   const listed = { ...check, ...run };
   const listWorkflowRunsForRepo = vi.fn(async ({ status, created, per_page }) => {
@@ -73,9 +73,10 @@ async function cleanup({
     const included =
       status === listed.status && from <= listed.created_at && listed.created_at <= to;
     if (split && included && from.startsWith('1970-01-01')) {
-      return { data: { total_count: 101, workflow_runs: [] } };
+      return { data: { total_count: 101, workflow_runs: split === 'parent-only' ? [listed] : [] } };
     }
-    return { data: { total_count: Number(included), workflow_runs: included ? [listed] : [] } };
+    const visible = included && split !== 'parent-only';
+    return { data: { total_count: Number(visible), workflow_runs: visible ? [listed] : [] } };
   });
   const listPulls = vi.fn();
   const paginate = vi.fn(async (endpoint, params) => {
@@ -148,9 +149,12 @@ describe('cancel merged PR checks', () => {
     );
   });
 
-  it('subdivides a crowded status query before cancelling', async () => {
-    expect(await cleanup({ split: true })).toEqual(cancelled);
-  });
+  it.each(['parent-only', 'child-only'] as const)(
+    'retains a %s match when subdividing a crowded status query',
+    async (split) => {
+      expect(await cleanup({ split })).toEqual(cancelled);
+    },
+  );
 
   it('cancels the target-side label check', async () => {
     const run = { event: 'pull_request_target', path: '.github/workflows/pr-labeler.yml' };

@@ -46,6 +46,12 @@ jobs:
               const { data } = await actions.listWorkflowRunsForRepo({
                 ...context.repo, status, created, per_page: 100,
               });
+              for (const run of data.workflow_runs) {
+                if (checks.has(run.path) && (run.event === 'pull_request' ||
+                    (run.event === 'pull_request_target' && run.path === '.github/workflows/pr-labeler.yml'))) {
+                  candidates.set(run.id, run);
+                }
+              }
               if (data.total_count > data.workflow_runs.length) {
                 if (from < to) {
                   const middle = Math.floor((from + to) / 2);
@@ -54,12 +60,6 @@ jobs:
                   return;
                 }
                 core.setFailed('More than one page of ' + status + ' runs created at ' + iso(from));
-              }
-              for (const run of data.workflow_runs) {
-                if (checks.has(run.path) && (run.event === 'pull_request' ||
-                    (run.event === 'pull_request_target' && run.path === '.github/workflows/pr-labeler.yml'))) {
-                  candidates.set(run.id, run);
-                }
               }
             }
             const until = Math.floor(Date.now() / 1000);
