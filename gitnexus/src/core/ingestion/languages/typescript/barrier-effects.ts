@@ -159,17 +159,22 @@ export function readBarrierEffects(
       if (ref)
         writes.push({ ...ref, ...(property !== undefined && { property }), end: node.endIndex });
     };
+    /** One binding or assignment: an identifier-to-identifier copy is an alias. */
+    const assignment = (left: SyntaxNode | null, right: SyntaxNode | null): void => {
+      const lhs = unwrap(left);
+      const rhs = unwrap(right);
+      if (lhs?.type === 'identifier' && rhs?.type === 'identifier') {
+        aliases.push([operands.resolve(lhs), operands.resolve(rhs)]);
+      }
+      assignedMembers(lhs, add);
+    };
     switch (node.type) {
       case 'variable_declarator':
-      case 'assignment_expression': {
-        const lhs = unwrap(node.childForFieldName('name') ?? node.childForFieldName('left'));
-        const rhs = unwrap(node.childForFieldName('value') ?? node.childForFieldName('right'));
-        if (lhs?.type === 'identifier' && rhs?.type === 'identifier') {
-          aliases.push([operands.resolve(lhs), operands.resolve(rhs)]);
-        }
-        assignedMembers(lhs, add);
+        assignment(node.childForFieldName('name'), node.childForFieldName('value'));
         break;
-      }
+      case 'assignment_expression':
+        assignment(node.childForFieldName('left'), node.childForFieldName('right'));
+        break;
       case 'augmented_assignment_expression':
         assignedMembers(node.childForFieldName('left'), add);
         break;

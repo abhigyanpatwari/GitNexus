@@ -63,16 +63,10 @@ const NESTED_FUNCTION_TYPES = new Set([
   'method_definition',
   'generator_function_declaration',
   'generator_function',
-  'async_function_declaration',
-  'async_arrow_function',
 ]);
 
 /** Function-ish declaration statements whose NAME still binds in the enclosing scope. */
-const FUNCTION_DECL_TYPES = new Set([
-  'function_declaration',
-  'generator_function_declaration',
-  'async_function_declaration',
-]);
+const FUNCTION_DECL_TYPES = new Set(['function_declaration', 'generator_function_declaration']);
 
 /**
  * Nodes that open a lexical scope for `let`/`const`/`class`/catch bindings.
