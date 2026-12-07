@@ -199,11 +199,16 @@ describe('emitCppScopeCaptures — function declarations', () => {
     ['rvalue ref definition', 'int&& take() { return 1; }', 'take'],
     ['lvalue ref prototype', 'int& slot();', 'slot'],
     ['deleted ref declaration', 'int& gone() = delete;', 'gone'],
-  ])('captures free function with reference return (%s) as @declaration.function', (_label, src, name) => {
-    const m = findMatch(src, (t) => t.includes('@declaration.function'));
-    expect(m).toBeDefined();
-    expect(m!['@declaration.name'].text).toBe(name);
-  });
+    ['pointer ref definition', 'int*& cell() { return p; }', 'cell'],
+    ['pointer ref prototype', 'int*& cell();', 'cell'],
+  ])(
+    'captures free function with reference return (%s) as @declaration.function',
+    (_label, src, name) => {
+      const m = findMatch(src, (t) => t.includes('@declaration.function'));
+      expect(m).toBeDefined();
+      expect(m!['@declaration.name'].text).toBe(name);
+    },
+  );
 
   it.each([
     ['free ref definition', 'User& getUser() { static User u; return u; }', 'getUser'],

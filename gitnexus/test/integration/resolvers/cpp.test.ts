@@ -4619,6 +4619,8 @@ int& slot() { return g_value; }
 const int& peek() { return g_value; }
 int&& take() { return 1; }
 int* addr() { return &g_value; }
+int* g_cell = &g_value;
+int*& cell() { return g_cell; }
 int ref() { return 1; }
 void sink(int) {}
 void run() {
@@ -4627,10 +4629,11 @@ void run() {
   peek();
   ref();
   take();
+  cell();
   sink(slot());
 }
 
-struct User { void save() {} };
+struct User { void save() const {} };
 User g_user;
 User& getUser() { return g_user; }
 const User& peekUser();
@@ -4652,7 +4655,7 @@ int main() {
       .filter((c) => c.source === 'run')
       .map((c) => c.target)
       .sort();
-    expect(runTargets).toEqual(['addr', 'peek', 'ref', 'sink', 'slot', 'take']);
+    expect(runTargets).toEqual(['addr', 'cell', 'peek', 'ref', 'sink', 'slot', 'take']);
   });
 
   it('resolves chained member calls on reference-returning free functions', () => {

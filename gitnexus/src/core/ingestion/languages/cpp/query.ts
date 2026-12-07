@@ -135,6 +135,13 @@ const CPP_SCOPE_QUERY = `
     (function_declarator
       declarator: (identifier) @declaration.name))) @declaration.function
 
+;; Reference to a pointer: User*& slot() { ... }
+(function_definition
+  declarator: (pointer_declarator
+    declarator: (reference_declarator
+      (function_declarator
+        declarator: (identifier) @declaration.name)))) @declaration.function
+
 ;; Unwrap return-type declarators in the provider. An ordinary function with
 ;; a bare name has its own query above and needs no detached-owner lookup.
 (function_definition
@@ -248,6 +255,12 @@ const CPP_SCOPE_QUERY = `
   declarator: (reference_declarator
     (function_declarator
       declarator: (identifier) @declaration.name))) @declaration.function
+
+(declaration
+  declarator: (pointer_declarator
+    declarator: (reference_declarator
+      (function_declarator
+        declarator: (identifier) @declaration.name)))) @declaration.function
 
 ;; Free operator prototype with reference return.
 (declaration
