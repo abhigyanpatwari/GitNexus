@@ -97,6 +97,14 @@ const jdkParents: Readonly<Record<string, readonly string[]>> = {
   'java.io.Serializable': ['java.lang.Object'],
   'java.lang.Iterable': ['java.lang.Object'],
   'java.lang.Runnable': ['java.lang.Object'],
+  'java.lang.AutoCloseable': ['java.lang.Object'],
+  'java.io.Closeable': ['java.lang.AutoCloseable'],
+  'java.lang.Comparable': ['java.lang.Object'],
+  'java.lang.Throwable': ['java.lang.Object', 'java.io.Serializable'],
+  'java.lang.Exception': ['java.lang.Throwable'],
+  'java.lang.RuntimeException': ['java.lang.Exception'],
+  'java.lang.Error': ['java.lang.Throwable'],
+  'java.io.IOException': ['java.lang.Exception'],
   'java.util.Collection': ['java.lang.Iterable'],
   'java.util.List': ['java.util.Collection'],
   'java.util.Set': ['java.util.Collection'],
@@ -107,6 +115,7 @@ const jdkParents: Readonly<Record<string, readonly string[]>> = {
   'java.util.HashMap': ['java.util.Map', 'java.lang.Cloneable', 'java.io.Serializable'],
 };
 const parameterizedJdk = new Set([
+  'java.lang.Comparable',
   'java.lang.Iterable',
   'java.util.Collection',
   'java.util.List',
