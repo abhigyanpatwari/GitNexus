@@ -725,10 +725,16 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
         continue;
       }
       // `case let u? = find()`: each name the pattern binds, typed from the
-      // value. A name an earlier clause rebound is not read from outside.
+      // value. A name an earlier clause rebound is not read from outside: it
+      // holds that clause's value (`if let a = makeA(), case let b = a`).
       const rebound = child.type === 'simple_identifier' && boundEarlier.has(child.text);
       const bindings: PatternBinding[] = [];
-      bindPattern(casePattern, rebound ? undefined : patternValueOf(child, child), false, bindings);
+      bindPattern(
+        casePattern,
+        rebound ? earlierPatternValue(typedEarlier.get(child.text)) : patternValueOf(child, child),
+        false,
+        bindings,
+      );
       for (const { name, value } of bindings) {
         const typed = typedPatternValue(value, name);
         boundEarlier.add(name.text);
@@ -1094,6 +1100,19 @@ function synthesizeForInBindings(forNode: SyntaxNode): CaptureMatch[] {
  * return type a name takes; `undefined` when neither is known.
  */
 type PatternValue = { readonly written: string } | { readonly callee: SyntaxNode } | undefined;
+
+/**
+ * The value an earlier clause bound a name to, as a pattern reads it: its
+ * written type or its constructing call. An alias of another name is not
+ * followed here.
+ */
+function earlierPatternValue(
+  earlier: { readonly tag: string; readonly at: SyntaxNode; readonly text: string } | undefined,
+): PatternValue {
+  if (earlier?.tag === '@type-binding.constructor') return { callee: earlier.at };
+  if (earlier?.tag === '@type-binding.annotation') return { written: earlier.text };
+  return undefined;
+}
 
 /** A name a pattern binds, and the value it holds. */
 interface PatternBinding {

@@ -298,6 +298,7 @@ func caseMember(_ l: Address, _ r: Repo) {
 }
 func ifCaseSome(_ l: Address, _ o: User?) { if case .some(let l) = o { l.inside() }; l.after() }
 func ifCaseCall(_ item: Address) { if case let item? = findUserFor(0), item.check() { item.inside() }; item.after() }
+func ifCaseAlias(_ b: Address) { if let a = findUserFor(0), case let b = a { b.inside() }; b.after() }
 func guardCaseCall(_ item: Address, _ flag: Bool) {
   if flag { guard case let item? = findUserFor(0), item.check() else { item.other(); return }; item.inside() }
   item.after()
@@ -901,6 +902,12 @@ const ROWS: readonly Row[] = [
     name: 'an if-case optional binding is visible to later conditions and the body',
     caller: 'ifCaseCall',
     targets: ['Address.after', 'User.check', 'User.inside'],
+  },
+  {
+    // `a` holds the earlier clause's value, so `b` takes its type.
+    name: 'an if-case binding of a name an earlier clause rebound takes that clause type',
+    caller: 'ifCaseAlias',
+    targets: ['Address.after', 'User.inside'],
   },
   {
     name: 'a guard-case binding is visible to later conditions and after the guard',
