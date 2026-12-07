@@ -1731,6 +1731,14 @@ const ROUTES = { USERS: '/api/v1/users' } as const;
 
 router.get(ROUTES.USERS, listUsers);
 router.delete(BASE + '/users/:id', removeUser);
+router.get('/num/' + 2, listUsers);
+const OPTIONAL = '/books/:id?';
+try { router.get(OPTIONAL, listUsers); } catch {}
+const MUTABLE = { A: '/stale' };
+\\u004dUTABLE.A = '/current';
+router.get(MUTABLE.A, listUsers);
+const DOUBLE = '/only//double';
+router.get(DOUBLE, listUsers);
 function scoped() {
   const BASE = '/shadowed';
   router.get(BASE, handler);

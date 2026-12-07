@@ -139,7 +139,7 @@ import {
   createFetchWrapperContext,
   type FetchWrapperContext,
 } from '../route-extractors/fetch-wrapper.js';
-import { extractFrameworkRouteFacts } from '../route-extractors/framework-route-facts.js';
+import { extractFrameworkRouteFacts } from './typescript/framework-constant-paths.js';
 import { resolveProjectFrameworkRouteFacts } from '../route-extractors/framework-route-paths.js';
 import { extractTrpcRoutes, shouldScanForTrpcRoutes } from '../route-extractors/trpc.js';
 import { extractConvexEndpointProperties } from './typescript/convex-endpoint-metadata.js';

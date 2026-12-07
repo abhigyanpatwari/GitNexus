@@ -19,7 +19,7 @@ import type {
 import { getProviderForFile } from '../../../ingestion/languages/index.js';
 import { extractParsedFile } from '../../../ingestion/scope-extractor-bridge.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
-import { extractFrameworkRouteFacts } from '../../../ingestion/route-extractors/framework-route-facts.js';
+import { extractFrameworkRouteFacts } from '../../../ingestion/languages/typescript/framework-constant-paths.js';
 import { resolveFrameworkRoutePaths } from '../../../ingestion/route-extractors/framework-route-paths.js';
 import type {
   FrameworkRoute,
@@ -51,7 +51,7 @@ import {
   resolveJsPathExpression,
   type JsModuleFacts,
   type JsRepoFacts,
-} from '../../../ingestion/route-extractors/js-const-resolver.js';
+} from '../../../ingestion/languages/typescript/js-const-resolver.js';
 
 /**
  * Node.js / TypeScript HTTP plugin family. Handles:

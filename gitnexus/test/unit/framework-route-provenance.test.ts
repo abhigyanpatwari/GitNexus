@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { Router } from 'express';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
 import JavaScript from 'tree-sitter-javascript';
@@ -8,7 +9,7 @@ import {
   javascriptProvider,
 } from '../../src/core/ingestion/languages/typescript.js';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
-import { extractFrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-facts.js';
+import { extractFrameworkRouteFacts } from '../../src/core/ingestion/languages/typescript/framework-constant-paths.js';
 import { resolveFrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-resolver.js';
 import { composeFrameworkRoutePaths } from '../../src/core/ingestion/route-extractors/framework-route-paths.js';
 import type { FrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-types.js';
@@ -308,6 +309,137 @@ function handler() {} function other() {}`);
       const FILES = '/files/\${name}';
       app.get(FILES, handler);`),
     ).toEqual(literal);
+  });
+
+  it('requires every operand of a provider path to have a known string value', () => {
+    const calls = [
+      "const BASE = '/safe';",
+      "app.get('/num/' + 2, h);",
+      'app.get(`/bool/${true}`, h);',
+      "app.get(`/choice/${BASE ? 'yes' : 'no'}`, h);",
+      'app.get(`${BASE}${`/inner/${false}`}`, h);',
+      "app.get(`${BASE}${'/all' + '/known'}`, h);",
+    ].join('\n');
+    for (const setup of [
+      "import express from 'express'; const app = express();",
+      "import { Hono } from 'hono'; const app = new Hono();",
+    ]) {
+      expect(urls(setup + calls)).toEqual(['GET /safe/all/known']);
+    }
+  });
+
+  it('compares table keys and binding uses by their runtime names', () => {
+    const body = String.raw`
+      const D = { A: '/live', \u0041: '/other' };
+      app.get(D.A, other);
+      app.get('/live', live);
+      const W = { A: '/write-old' }; \u0057.A = '/write-real';
+      app.get(W.A, other);
+      const E = { A: '/alias-old' }; const alias = \u0045; alias.A = '/alias-real';
+      app.get(E.A, other);
+      const K = { \u{41}: '/safe-key' }; app.get(K.A, live);
+      const \u0052 = '/written'; app.get(\u0052, live); app.get(R + '/read', live);
+      const P = '/outer'; { const \u0050 = '/inner'; app.get(P, other); }
+      function live() {} function other() {}
+    `;
+    const entries = routes("import express from 'express'; const app = express();" + body);
+    expect(entries.map(({ routePath, handlerName }) => [routePath, handlerName])).toEqual([
+      ['/live', 'live'],
+      ['/safe-key', 'live'],
+      ['/written', 'live'],
+      ['/written/read', 'live'],
+    ]);
+  });
+
+  it('checks folded paths against the resolved router at registrations, builders, mounts and helper calls', () => {
+    const router = Router();
+    for (const invalid of ['/items/:id?', '/adjacent/:a:b']) {
+      expect(() => router.get(invalid, () => undefined)).toThrow(TypeError);
+    }
+    expect(() => router.use('/docs{/v2}', () => undefined)).not.toThrow();
+    const result = resolve({
+      'routes.ts': `
+        import express from 'express'; import { Hono } from 'hono';
+        const app = express(); const hono = new Hono();
+        const BAD = '/items/:id?'; const ADJACENT = '/adjacent/:a:b';
+        try { app.get(BAD, h).get('/unreachable', h); } catch {}
+        try { app.route(BAD).get(h); } catch {}
+        try { app.get(ADJACENT, h); } catch {}
+        function wire(target, path) { target.get(path, h); }
+        try { wire(app, BAD); } catch {}
+        const router = express.Router(); router.get('/child', h);
+        try { app.use(BAD, router).get('/unreachable-mount', h); } catch {}
+        const DOCS = '/docs{/v2}'; function afterMount() {}
+        app.use(DOCS, (_req, _res, next) => next()).get('/after-mount', afterMount);
+        const MOUNT = '/prefix//mount';
+        app.use(MOUNT, (_req, _res, next) => next()).get('/after-double-mount', afterMount);
+        hono.get(BAD, h);
+        const NAMED = '/plain/:id'; wire(app, NAMED);
+        app.get('/control', h);`,
+    });
+    expect(
+      result.registrations.map(({ framework, route }) => [framework, route.routePath]).sort(),
+    ).toEqual([
+      ['express', '/after-double-mount'],
+      ['express', '/after-mount'],
+      ['express', '/child'],
+      ['express', '/control'],
+      ['express', '/plain/:id'],
+      ['hono', '/items/:id?'],
+    ]);
+    expect(
+      composeFrameworkRoutePaths(result)
+        .map(({ routePath }) => routePath)
+        .sort(),
+    ).toEqual(['/after-double-mount', '/after-mount', '/control', '/items/:id?', '/plain/:id']);
+    expect(
+      result.registrations.find(({ route }) => route.routePath === '/after-mount')?.route
+        .handlerName,
+    ).toBe('afterMount');
+  });
+
+  it.each([
+    [
+      'Express',
+      "import express from 'express'; const app = express(); app.enable('strict routing');",
+    ],
+    ['Hono', "import { Hono } from 'hono'; const app = new Hono({ strict: true });"],
+  ])(
+    'preserves %s handlers when folded paths would normalize to another registration',
+    (_, setup) => {
+      const result = resolve({
+        'routes.ts': `${setup}
+        function folded() {} function single() {} function nextRoute() {}
+        const DUP = '/dual//spelling'; app.get(DUP, folded);
+        app.get('/dual/spelling', single);
+        const ONLY = '/only//double'; app.get(ONLY, folded).get('/after-verb', nextRoute);
+        const TAIL = '/dual-tail/'; app.get(TAIL, folded);
+        app.get('/dual-tail', single);`,
+      });
+      expect(
+        composeFrameworkRoutePaths(result)
+          .map(({ routePath, handlerName }) => [routePath, handlerName])
+          .sort(),
+      ).toEqual([
+        ['/after-verb', 'nextRoute'],
+        ['/dual-tail', 'single'],
+        ['/dual/spelling', 'single'],
+      ]);
+    },
+  );
+
+  it('resolves a long alias chain once across repeated registrations and skips single-argument Map reads', () => {
+    const n = 96;
+    const aliases = [
+      "const P0 = '/scale';",
+      ...Array.from({ length: n - 1 }, (_, i) => `const P${i + 1} = P${i};`),
+    ].join('\n');
+    const calls = Array.from({ length: n }, () => `app.get(P${n - 1}, h);`).join('\n');
+    expect(
+      urls(`import express from 'express'; const app = express(); ${aliases}\n${calls}`),
+    ).toEqual(Array<string>(n).fill('GET /scale'));
+    const store = facts("const store = new Map(); const KEY = '/key'; store.get(KEY);");
+    expect(store.calls.map(({ paths }) => paths)).toEqual([null]);
   });
 
   it('folds constant paths through route builders, mounts and one helper call', () => {

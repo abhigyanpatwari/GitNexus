@@ -35,7 +35,7 @@
  */
 
 import type Parser from 'tree-sitter';
-import { decodeStringLiteral } from '../utils/ecmascript-literals.js';
+import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import {
   MAX_FOLD_LENGTH,
   resolveConstant as foldConstant,
@@ -43,14 +43,14 @@ import {
   type ModuleConstants,
   type Operand,
   type RepoConstants,
-} from './constant-resolver.js';
+} from '../../route-extractors/constant-resolver.js';
 
 export type {
   ImportBinding,
   ModuleConstants,
   Operand,
   RepoConstants,
-} from './constant-resolver.js';
+} from '../../route-extractors/constant-resolver.js';
 
 /** Extensions an extensionless JS/TS import may resolve to, in resolution order. */
 const JS_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts'] as const;
@@ -436,25 +436,27 @@ export function parseJsConstOperands(node: Parser.SyntaxNode, depth = 0): Operan
     return l === null || r === null ? null : [...l, ...r];
   }
 
-  if (n.type === 'template_string') {
-    const out: Operand[] = [];
-    for (const child of n.namedChildren) {
-      if (child.type === 'string_fragment' || child.type === 'escape_sequence') {
-        const value = templatePieceText(child);
-        if (value === null) return null;
-        out.push({ kind: 'literal', value });
-      } else if (child.type === 'template_substitution') {
-        const inner = child.namedChild(0);
-        if (!inner) return null;
-        const parsed = parseJsConstOperands(inner, depth + 1);
-        if (parsed === null) return null;
-        out.push(...parsed);
-      }
-    }
-    return out;
-  }
+  if (n.type === 'template_string') return parseTemplateOperands(n, depth);
 
   return null;
+}
+
+function parseTemplateOperands(node: Parser.SyntaxNode, depth: number): Operand[] | null {
+  const out: Operand[] = [];
+  for (const child of node.namedChildren) {
+    if (child.type === 'string_fragment' || child.type === 'escape_sequence') {
+      const value = templatePieceText(child);
+      if (value === null) return null;
+      out.push({ kind: 'literal', value });
+    } else if (child.type === 'template_substitution') {
+      const inner = child.namedChild(0);
+      if (!inner) return null;
+      const parsed = parseJsConstOperands(inner, depth + 1);
+      if (parsed === null) return null;
+      out.push(...parsed);
+    }
+  }
+  return out;
 }
 
 /**
@@ -1086,6 +1088,19 @@ function flattenConcat(node: Parser.SyntaxNode, depth: number): Parser.SyntaxNod
   return out;
 }
 
+function foldPathTerm(
+  fileKey: string,
+  term: Parser.SyntaxNode,
+  facts: JsRepoFacts,
+  depth: number,
+): FoldedTerm | null {
+  if (term.type !== 'string_fragment' && term.type !== 'escape_sequence') {
+    return foldTermOrPlaceholder(fileKey, term, facts, depth);
+  }
+  const text = templatePieceText(term);
+  return text === null ? null : { text, concrete: true };
+}
+
 /**
  * The fold behind {@link resolveJsPathExpression}, carrying the recursion depth
  * and reporting whether the result is anchored.
@@ -1138,15 +1153,7 @@ function foldPathExpression(
   let out = '';
   let anchored: boolean | null = null;
   for (const term of terms) {
-    const piece =
-      term.type === 'string_fragment' || term.type === 'escape_sequence'
-        ? templatePieceText(term)
-        : undefined;
-    if (piece === null) return null;
-    const folded =
-      piece !== undefined
-        ? { text: piece, concrete: true }
-        : foldTermOrPlaceholder(fileKey, term, facts, depth + 1);
+    const folded = foldPathTerm(fileKey, term, facts, depth + 1);
     if (folded === null) return null;
     if (anchored === null) anchored = folded.concrete;
     out += folded.text;
