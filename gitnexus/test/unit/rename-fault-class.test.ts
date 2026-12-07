@@ -205,8 +205,12 @@ describe('sources that change under a rename plan', () => {
   ])(
     'a source missing under a symlinked root because %s vanished is a %s fault',
     async ([, expected, removeMore], ctx) => {
-      const real = root;
-      const link = `${real}-link`;
+      // The real path, not the temp directory's spelling (/var vs /private/var on
+      // macOS, an 8.3 short name on Windows), so the injected error names what
+      // the stat receives.
+      const original = root;
+      const real = await fs.realpath(original);
+      const link = `${original}-link`;
       try {
         await fs.symlink(real, link, process.platform === 'win32' ? 'junction' : 'dir');
       } catch (error) {
@@ -230,7 +234,7 @@ describe('sources that change under a rename plan', () => {
         expect(fault).toBe(expected);
       } finally {
         vi.restoreAllMocks();
-        root = real;
+        root = original;
         await fs.rm(link, { force: true });
       }
     },
