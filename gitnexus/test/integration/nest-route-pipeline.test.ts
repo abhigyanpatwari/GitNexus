@@ -720,3 +720,65 @@ describe('NestJS routes inherited from a base file written on one line', () => {
     });
   });
 });
+
+describe('NestJS controllers in one file with a handler of the same name', () => {
+  // #4540: each decorator sits on one method of one class, so the owner is
+  // known without a name lookup. Before, `x` matched two methods in the file
+  // and neither route kept its method edge.
+  const SOURCES: Record<string, string> = {
+    'src/pair.controller.ts': [
+      "import { Controller, Get, Res } from '@nestjs/common';",
+      '',
+      "@Controller('one')",
+      'export class OneController {',
+      "  @Get('x')",
+      '  x(@Res() res: any) {',
+      '    res.json({ oneKey: 1 });',
+      '  }',
+      '}',
+      '',
+      "@Controller('two')",
+      'export class TwoController {',
+      "  @Get('x')",
+      '  x(@Res() res: any) {',
+      '    res.json({ twoKey: 2 });',
+      '  }',
+      '}',
+      '',
+    ].join('\n'),
+  };
+  let repo: string | undefined;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-nest-same-name-'));
+    for (const [file, source] of Object.entries(SOURCES)) {
+      await fs.mkdir(path.join(repo, path.dirname(file)), { recursive: true });
+      await fs.writeFile(path.join(repo, file), source);
+    }
+    result = await runPipelineFromRepo(repo, () => {}, {});
+  }, 120_000);
+
+  afterAll(async () => {
+    if (repo !== undefined) await fs.rm(repo, { recursive: true, force: true });
+  });
+
+  const responseKeys = (url: string): unknown => {
+    let keys: unknown = 'no route';
+    result.graph.forEachNode((node) => {
+      if (node.label === 'Route' && node.properties.name === url)
+        keys = node.properties.responseKeys;
+    });
+    return keys;
+  };
+
+  it('links each route to the method of its own controller', () => {
+    expect(handlingMethods(result, '/one/x')).toEqual(['OneController.x']);
+    expect(handlingMethods(result, '/two/x')).toEqual(['TwoController.x']);
+  });
+
+  it('reads each response shape from its own method', () => {
+    expect(responseKeys('/one/x')).toEqual(['oneKey']);
+    expect(responseKeys('/two/x')).toEqual(['twoKey']);
+  });
+});

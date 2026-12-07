@@ -1352,7 +1352,6 @@ interface MethodRoutes {
 interface PrototypeMethod {
   member?: Parser.SyntaxNode;
   mapping?: MethodMapping;
-  redeclared: boolean;
 }
 
 interface MethodMapping {
@@ -1397,7 +1396,6 @@ function recordPrototypeMethod(
   // the earlier path, unless a later request decorator replaces that metadata.
   methods.set(key, {
     member: modifier === undefined ? member : undefined,
-    redeclared: previous !== undefined,
     mapping: mapping ?? previous?.mapping,
   });
 }
@@ -1442,8 +1440,8 @@ function* decoratedMethods(body: Parser.SyntaxNode) {
     // absorbed onto the method after it.
     pending.length = 0;
   }
-  for (const { member, mapping, redeclared } of prototypeOrder(methods)) {
-    if (member && mapping) yield { member, mapping, redeclared };
+  for (const { member, mapping } of prototypeOrder(methods)) {
+    if (member && mapping) yield { member, mapping };
   }
 }
 
@@ -1477,7 +1475,6 @@ interface ClassRouteContext {
   filePath: string;
   prefix: string | null;
   lineOffset: number;
-  expression: boolean;
 }
 
 function collectClassRoutes(
@@ -1490,20 +1487,15 @@ function collectClassRoutes(
 ): void {
   const body = classNode.childForFieldName('body');
   if (!body) return;
-  const context = {
-    filePath,
-    prefix: prefix || null,
-    lineOffset,
-    expression: topLevelConstClass(classNode) !== undefined,
-  };
+  const context = { filePath, prefix: prefix || null, lineOffset };
   for (const method of decoratedMethods(body)) {
     collectMethodRoutes(method, context, out, inherited);
   }
 }
 
 function collectMethodRoutes(
-  { member, mapping, redeclared }: Required<PrototypeMethod>,
-  { filePath, prefix, lineOffset, expression }: ClassRouteContext,
+  { member, mapping }: Required<PrototypeMethod>,
+  { filePath, prefix, lineOffset }: ClassRouteContext,
   out: ExtractedDecoratorRoute[],
   inherited?: InheritedMethods,
 ): void {
@@ -1526,7 +1518,9 @@ function collectMethodRoutes(
       lineNumber: member.startPosition.row + 1 + lineOffset,
       prefix,
       ...(handlerName === undefined ? {} : { handlerName }),
-      ...(expression || redeclared || literal != null ? { handlerRange: rangeOf() } : {}),
+      // The decorated declaration's position: another class in the file can
+      // declare a method of the same name, which a name lookup cannot tell apart.
+      handlerRange: rangeOf(),
     };
     out.push(route);
     if (inherited?.handlers && key !== null)
