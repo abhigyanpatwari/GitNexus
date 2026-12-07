@@ -11,7 +11,7 @@ import { canonicalName } from './identifiers.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
-import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import { kotlinElementType, kotlinIndexValidationElementType } from './index-operand.js';
 import { kotlinProvider } from '../kotlin.js';
 import {
   kotlinArityCompatibility,
@@ -152,7 +152,8 @@ export const kotlinScopeResolver: ScopeResolver = {
   // `normalizeKotlinType` had already reduced to `User`. `undefined` means "not
   // a container", so an `operator fun get` class does not fold `cache[k]` onto
   // `Cache` itself.
-  elementTypeOf: indexOnlyElementType,
+  elementTypeOf: kotlinElementType,
+  indexValidationElementType: kotlinIndexValidationElementType,
 
   isStaticOnly: isKotlinStaticOnly,
 

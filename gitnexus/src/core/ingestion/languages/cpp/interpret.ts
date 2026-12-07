@@ -38,6 +38,16 @@ export function interpretCppImport(captures: CaptureMatch): ParsedImport | null 
 /** Placeholder type specifiers: the declared type is deduced, never named. */
 const CPP_PLACEHOLDER_TYPES: ReadonlySet<string> = new Set(['auto', 'decltype(auto)']);
 
+export const CPP_STANDARD_INDEX_CONTAINER =
+  /^(?:::)?std::(vector|deque|array|span|map|unordered_map)\s*</;
+
+function cppFieldSpelling(type: string, effectiveType: string): string | undefined {
+  if (type === effectiveType) return undefined;
+  // Specializations still use the bare lookup name. Indexing must also know
+  // whether the written owner was std::vector or a project-defined vector.
+  return CPP_STANDARD_INDEX_CONTAINER.test(type) ? type : effectiveType;
+}
+
 /**
  * Interpret a C++ type-binding capture into a ParsedTypeBinding.
  *
@@ -112,8 +122,8 @@ export function interpretCppTypeBinding(captures: CaptureMatch): ParsedTypeBindi
     captures['@type-binding.field'] !== undefined && type.includes('<')
       ? cppQualifiedTail(type)
       : type;
-  // The reduced spelling is also the AS-WRITTEN one, and saying so is load
-  // bearing. `collectTypeBindings` derives `TypeRef.declaredSpelling` from
+  // For other fields the reduced spelling is also the as-written one.
+  // `collectTypeBindings` derives `TypeRef.declaredSpelling` from
   // `@type-binding.type` whenever that text differs from `rawTypeName`, and it
   // now does for every qualified member. `declaredSpelling` exists to keep a
   // CONTAINER distinguishable from a class of the same name after capture
@@ -122,8 +132,7 @@ export function interpretCppTypeBinding(captures: CaptureMatch): ParsedTypeBindi
   // "container, as written" for a plain member and hand `elementTypeOf` a
   // spelling it never sees for the bare form.
   const declaredSpelling =
-    cppPointerSpelling(captures, effectiveType, name) ??
-    (effectiveType === type ? undefined : effectiveType);
+    cppPointerSpelling(captures, effectiveType, name) ?? cppFieldSpelling(type, effectiveType);
   return declaredSpelling === undefined
     ? { boundName: name, rawTypeName: normalizeCppTypeName(effectiveType), source }
     : {
@@ -173,6 +182,9 @@ const CPP_WHOLE_DECLARATION_ANCHORS = [
   '@type-binding.assignment',
 ] as const;
 
+const CPP_FUNDAMENTAL_POINTEE =
+  /^(?:(?:signed|unsigned|short|long|char|int|bool|float|double|void)(?:\s+|$))+$/;
+
 const squeezeWhitespace = (text: string): string => text.replace(/\s+/g, '');
 
 /**
@@ -213,7 +225,12 @@ function cppPointerSpelling(
       if (type.length === 0 || name.length === 0) return undefined;
       target = `${type}*${name}`;
     }
-    if (squeezeWhitespace(text) === target) return `${typeText.trim()}*`;
+    // A cv-qualified primitive pointer is also index-operand evidence: a
+    // const char* key cannot act as an offset into another built-in pointer.
+    const declaration = CPP_FUNDAMENTAL_POINTEE.test(typeText.trim())
+      ? text.replace(/\b(?:const|volatile)\b/g, '')
+      : text;
+    if (squeezeWhitespace(declaration) === target) return `${typeText.trim()}*`;
   }
   return undefined;
 }
