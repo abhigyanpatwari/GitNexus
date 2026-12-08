@@ -3144,6 +3144,7 @@ describe('Python union receiver resolution', () => {
     'private_member',
     'redirected_member',
     'replaced_typing',
+    'global_rebound_union',
   ])('declines %s without a common callable implementation', (source) => {
     expect(callsFrom(source)).toEqual([]);
   });

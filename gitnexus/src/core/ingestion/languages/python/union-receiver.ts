@@ -4,8 +4,10 @@ import {
   rangesOverlap,
   scopeImportsForName,
   type ParsedFile,
+  type NameClaim,
   type ParsedImport,
   type ReferenceSite,
+  type Scope,
   type SymbolDefinition,
 } from 'gitnexus-shared';
 import type { UnionReceiverContext } from '../../scope-resolution/contract/scope-resolver.js';
@@ -108,9 +110,30 @@ function typingConstructor(
   if (origin.kind !== 'namespace' && member !== undefined) return undefined;
   const constructor = origin.kind === 'namespace' ? member : origin.importedName;
   if (constructor !== 'Union' && constructor !== 'Optional') return undefined;
-  return constructorWasReplaced(constructor, origin, facts.writes, context)
+  return constructorWasReplaced(constructor, origin, facts.writes, context) ||
+    reboundFromNestedScope(scope, root, claim, context)
     ? undefined
     : constructor;
+}
+
+/**
+ * A `global` write inside a function or class body rebinds the module name at a
+ * time the annotation cannot be ordered against, like an attribute write in a function.
+ */
+function reboundFromNestedScope(
+  scope: Scope,
+  name: string,
+  importClaim: NameClaim,
+  context: UnionReceiverContext,
+): boolean {
+  const { scopeTree } = context.scopes;
+  const nested = scopeTree
+    .getChildren(scope.id)
+    .map((id) => scopeTree.getScope(id)?.range)
+    .filter((range) => range !== undefined);
+  return nameClaimsFor(scope, name).some(
+    (claim) => claim !== importClaim && nested.some((range) => rangesOverlap(claim.range, range)),
+  );
 }
 
 function ordinaryDispatch(owner: SymbolDefinition, context: UnionReceiverContext): boolean {
