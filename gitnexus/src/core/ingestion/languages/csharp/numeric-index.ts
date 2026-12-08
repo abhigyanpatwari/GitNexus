@@ -21,8 +21,8 @@ const constantRanges = new Map<string, readonly [bigint, bigint]>([
   ['byte', [0n, 255n]],
   ['short', [-32768n, 32767n]],
   ['ushort', [0n, 65535n]],
-  ['uint', [0n, 0xffff_ffffn]],
-  ['ulong', [0n, 0xffff_ffff_ffff_ffffn]],
+  ['uint', [0n, 0xff_ff_ff_ffn]],
+  ['ulong', [0n, 0xff_ff_ff_ff_ff_ff_ff_ffn]],
 ]);
 
 const integerTypes = new Map([
@@ -33,15 +33,15 @@ const integerTypes = new Map([
   ['lu', ['ulong']],
 ]);
 const integerMax = new Map([
-  ['int', 0x7fff_ffffn],
-  ['uint', 0xffff_ffffn],
-  ['long', 0x7fff_ffff_ffff_ffffn],
-  ['ulong', 0xffff_ffff_ffff_ffffn],
+  ['int', 0x7f_ff_ff_ffn],
+  ['uint', 0xff_ff_ff_ffn],
+  ['long', 0x7f_ff_ff_ff_ff_ff_ff_ffn],
+  ['ulong', 0xff_ff_ff_ff_ff_ff_ff_ffn],
 ]);
 
 function integerOperand(text: string, negative: boolean): string | undefined {
   const spelling = text.replaceAll('_', '').toLowerCase();
-  const match = /^(0x[0-9a-f]+|0b[01]+|[0-9]+)([ul]*)$/u.exec(spelling);
+  const match = /^(0x[\da-f]+|0b[01]+|\d+)([ul]*)$/u.exec(spelling);
   if (!match) return;
   const value = BigInt(match[1]);
   const type = integerTypes.get(match[2])?.find((name) => value <= integerMax.get(name));
@@ -80,7 +80,7 @@ export function incompatibleNumericKey(
   // A parameter cannot be a constant expression. An indexed local or field
   // can be const even when the scope facts contain only its annotated type.
   if (literalValue === undefined) return parameter;
-  if (!/^-?[0-9]+$/u.test(literalValue)) return false;
+  if (!/^-?\d+$/u.test(literalValue)) return false;
   const value = BigInt(literalValue);
   return value < range[0] || value > range[1];
 }

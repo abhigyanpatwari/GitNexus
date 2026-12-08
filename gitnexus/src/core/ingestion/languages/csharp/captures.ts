@@ -87,7 +87,7 @@ function csharpIndexOperand(subscript: SyntaxNode): IndexOperand | undefined {
   const args = list.namedChildren.filter((child) => child.type === 'argument');
   if (args.length !== 1) return undefined;
   // A named indexer argument also has a name child before its value.
-  let operand = args[0].namedChildren.filter((child) => child.type !== 'comment').at(-1);
+  let operand = args[0].namedChildren.findLast((child) => child.type !== 'comment');
   while (operand?.type === 'parenthesized_expression') {
     operand = operand.namedChildren.find((child) => child.type !== 'comment');
   }
