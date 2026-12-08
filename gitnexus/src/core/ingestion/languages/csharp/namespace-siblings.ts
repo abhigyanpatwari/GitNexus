@@ -290,12 +290,12 @@ export function createCsharpStructureScanner(): CsharpStructureLineScanner {
   function scanCodeLine(line: string): void {
     const ns = CS_NAMESPACE_RE.exec(line);
     if (ns) {
-      namespaces.push(ns[1].replace(/@/g, ''));
+      namespaces.push(ns[1].replaceAll('@', ''));
       return;
     }
     const us = CS_USING_STATIC_RE.exec(line);
     if (us) {
-      const path = us[1].replace(/@/g, '');
+      const path = us[1].replaceAll('@', '');
       usingStaticPaths.push(path);
       if (CS_GLOBAL_PREFIX_RE.test(line)) globalUsingStaticPaths.push(path);
       return;
@@ -303,7 +303,7 @@ export function createCsharpStructureScanner(): CsharpStructureLineScanner {
     incomplete ||= looksLikeUncapturedDeclaration(line);
     const gu = CS_GLOBAL_USING_RE.exec(line);
     if (gu) {
-      if (gu[1] === undefined) globalUsingNamespaces.push(gu[2].replace(/@/g, ''));
+      if (gu[1] === undefined) globalUsingNamespaces.push(gu[2].replaceAll('@', ''));
       else hasGlobalAlias = true;
     }
     if (!gu && CS_GLOBAL_USING_AT_START.test(line)) globalIncomplete = true;

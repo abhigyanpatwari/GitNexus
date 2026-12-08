@@ -39,9 +39,18 @@ const groupElements = new Set([
   'Using',
 ]);
 
+/** Attribute values are scalars; anything else cannot spell a literal and stringifies to nothing. */
+function scalarText(value: unknown): string {
+  return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+    ? String(value)
+    : '';
+}
+
 function element(value: unknown): Element {
   return typeof value === 'object' && value !== null ? (value as Element) : {};
 }
+
+const usingAttributes = new Set(['@Include', '@Alias', '@Static', '@Condition']);
 
 function literalUsing(item: Element): BuildUsing[] | undefined {
   const include = item['@Include'];
@@ -52,23 +61,20 @@ function literalUsing(item: Element): BuildUsing[] | undefined {
     (alias !== undefined && (typeof alias !== 'string' || !itemName.test(alias)))
   )
     return undefined;
-  if (isStatic !== undefined && !/^(?:true|false)$/i.test(String(isStatic))) return undefined;
-  if (
-    Object.keys(item).some((key) => !['@Include', '@Alias', '@Static', '@Condition'].includes(key))
-  )
-    return undefined;
+  if (isStatic !== undefined && !/^(?:true|false)$/i.test(scalarText(isStatic))) return undefined;
+  if (Object.keys(item).some((key) => !usingAttributes.has(key))) return undefined;
   const targets = include.split(';').map((target) => target.trim().replace(/^global::/, ''));
   if (!targets.every((target) => target.split('.').every((part) => itemName.test(part))))
     return undefined;
   return targets.map((target) => ({
     target,
     alias: typeof alias === 'string' ? alias : undefined,
-    static: String(isStatic).toLowerCase() === 'true',
+    static: scalarText(isStatic).toLowerCase() === 'true',
   }));
 }
 
 function condition(item: Element): string {
-  return String(item['@Condition'] ?? 'true')
+  return scalarText(item['@Condition'] ?? 'true')
     .trim()
     .toLowerCase();
 }

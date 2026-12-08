@@ -1069,29 +1069,28 @@ describe('C#: isGlobalNameFallbackPlausible', () => {
     assert.isDefined(def);
     return { def, parsed };
   };
-  const config = ({
-    declaredNamespaces = [],
-    truncated = false,
-    imports,
-  }: {
+  const config = (options?: {
     declaredNamespaces?: string[];
     truncated?: boolean;
     imports?: Readonly<Record<string, readonly BuildUsing[]>>;
-  } = {}) => ({
-    sources: new Map(),
-    namespaces: { declaredNamespaces: new Set(declaredNamespaces), truncated },
-    constructorProjects: imports && {
-      owners: (file: string) => [file],
-      globalUsings: (owner: string) => imports[owner] ?? [],
-      inputsUnknown: () => false,
-      references: () => new Set<string>(),
-    },
-  });
+  }) => {
+    const { declaredNamespaces = [], truncated = false, imports } = options ?? {};
+    return {
+      sources: new Map(),
+      namespaces: { declaredNamespaces: new Set(declaredNamespaces), truncated },
+      constructorProjects: imports && {
+        owners: (file: string) => [file],
+        globalUsings: (owner: string) => imports[owner] ?? [],
+        inputsUnknown: () => false,
+        references: () => new Set<string>(),
+      },
+    };
+  };
   const plausible = (
     caller: ParsedFile,
     type: ReturnType<typeof mkType>,
     resolutionConfig: unknown = config(),
-    site: { rawQualifiedName?: string } = {},
+    site?: { rawQualifiedName?: string },
   ) => {
     const parsed = extractParsedFile(
       csharpProvider,

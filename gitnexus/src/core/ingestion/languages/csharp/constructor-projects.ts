@@ -535,8 +535,8 @@ async function markImportedCompileInputs(
     concurrency: READ_CONCURRENCY,
   });
   const found = new Map(files.map((file, i) => [file, results[i]]));
-  const outside = new Set<string>();
-  for (const name of propsFiles) if (await hasOutsideBuildFile(root, name)) outside.add(name);
+  const hasOutside = await Promise.all(propsFiles.map((name) => hasOutsideBuildFile(root, name)));
+  const outside = new Set(propsFiles.filter((_, i) => hasOutside[i]));
   for (const [project, manifest] of manifests) {
     const ancestors = propsFilesFor(project);
     // Keep the existing conservative membership evidence for qualified constructor resolution.
@@ -668,6 +668,17 @@ function transitiveTargets(
   return found;
 }
 
+/** A literal Compile Include can reach outside the indexed root or into skipped generated output. */
+function dropUsingsOutsideScan(
+  manifests: ReadonlyMap<string, ProjectManifest>,
+  scanned: Pick<ReadonlySet<string>, 'has'>,
+): void {
+  for (const manifest of manifests.values()) {
+    if ([...manifest.files].some(([file, included]) => included !== false && !scanned.has(file)))
+      manifest.usings = undefined;
+  }
+}
+
 /**
  * `scanTruncated` is the shared scan's own flag: a directory it could not read or a subtree it
  * pruned may hold projects it never saw, so the result is reported opaque.
@@ -686,17 +697,7 @@ export async function loadCsharpConstructorProjects(
     referencesUnscannedProject(manifests) ||
     [...manifests.values()].some((manifest) => manifest.opaque || manifest.defaults === undefined);
   const linked = linkFiles(manifests);
-  // A literal Compile Include can reach outside the indexed root or into skipped generated output.
-  if (scannedSources) {
-    for (const manifest of manifests.values()) {
-      if (
-        [...manifest.files].some(
-          ([file, included]) => included !== false && !scannedSources.has(file),
-        )
-      )
-        manifest.usings = undefined;
-    }
-  }
+  if (scannedSources) dropUsingsOutsideScan(manifests, scannedSources);
   const owned = new Map<string, readonly string[] | undefined>();
   const unknownInputs = new Map<string, boolean>();
   const usings = new Map<string, BuildUsings>();

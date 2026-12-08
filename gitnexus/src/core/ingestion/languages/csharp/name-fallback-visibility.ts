@@ -104,6 +104,27 @@ function visibleInSource(
   return names.globalDirectives(owner).some(exposes);
 }
 
+/** Whether one compilation of the caller may see the type; unknown inputs count as seeing it. */
+function compilationSeesType(
+  owner: string | undefined,
+  projects: CsharpResolutionConfig['constructorProjects'],
+  names: Names,
+  start: NameScope,
+  type: TypeName,
+): boolean {
+  if (names.missingSources.has(owner)) return true;
+  if (owner !== undefined && projects) {
+    const imports = projects.globalUsings(owner);
+    if (
+      !imports ||
+      projects.inputsUnknown(owner) ||
+      imports.some((item) => targetExposes(item, type))
+    )
+      return true;
+  }
+  return visibleInSource(start, names, owner, type);
+}
+
 /** Veto the selected type only when every compilation of the caller proves it invisible.
  * This also checks file-wide local/import picks that precede the workspace name fallback. */
 export const csharpIsGlobalNameFallbackPlausible: Visibility = (ctx) => {
@@ -133,17 +154,5 @@ export const csharpIsGlobalNameFallbackPlausible: Visibility = (ctx) => {
     path: namespace + '.' + canonicalName(simple),
     written: canonicalName(ctx.site.name),
   };
-  return owners.some((owner) => {
-    if (names.missingSources.has(owner)) return true;
-    if (owner !== undefined && projects) {
-      const imports = projects.globalUsings(owner);
-      if (
-        !imports ||
-        projects.inputsUnknown(owner) ||
-        imports.some((item) => targetExposes(item, type))
-      )
-        return true;
-    }
-    return visibleInSource(start, names, owner, type);
-  });
+  return owners.some((owner) => compilationSeesType(owner, projects, names, start, type));
 };
