@@ -682,6 +682,39 @@ function inCallingScope(expression: SyntaxNode): boolean {
   );
 }
 
+/** Calls evaluated by one macro argument; a nested invocation is resolved with its own token tree. */
+function expressionMacroCalls(
+  expression: SyntaxNode,
+  resolve: (path: string) => MacroEvaluation | undefined,
+  inherited: ReadonlySet<string>,
+  depth: number,
+): CaptureMatch[] {
+  const out: CaptureMatch[] = [];
+  const claims = collectRustNameClaims(expression);
+  for (const match of getRustScopeQuery().matches(expression)) {
+    const { grouped, nodeMap } = groupRustCaptures(match);
+    const nested = nodeMap['@reference.macro'];
+    if (nested) {
+      const child = isEvaluatedIn(nested, expression) && rustMacroInput(nested);
+      if (child)
+        out.push(
+          ...synthesizeRustMacroArgumentCalls(
+            child,
+            resolve,
+            rustBoundAt(nested, claims, inherited),
+            depth + 1,
+          ),
+        );
+      continue;
+    }
+    if (isMacroArgumentCall(nodeMap, expression, claims, inherited)) {
+      attachRustReferenceFacts(grouped, nodeMap);
+      out.push(grouped);
+    }
+  }
+  return out;
+}
+
 /** Resolve each nested invocation independently. Source ranges compose one token tree at a time. */
 export function synthesizeRustMacroArgumentCalls(
   input: RustMacroInput,
@@ -691,30 +724,8 @@ export function synthesizeRustMacroArgumentCalls(
 ): CaptureMatch[] {
   if (depth >= MAX_MACRO_NESTING) return [];
   const out: CaptureMatch[] = [];
-  for (const expression of parseRustMacroArguments(input, resolve).filter(inCallingScope)) {
-    const claims = collectRustNameClaims(expression);
-    for (const match of getRustScopeQuery().matches(expression)) {
-      const { grouped, nodeMap } = groupRustCaptures(match);
-      const nested = nodeMap['@reference.macro'];
-      if (nested) {
-        const child = isEvaluatedIn(nested, expression) && rustMacroInput(nested);
-        if (child)
-          out.push(
-            ...synthesizeRustMacroArgumentCalls(
-              child,
-              resolve,
-              rustBoundAt(nested, claims, inherited),
-              depth + 1,
-            ),
-          );
-        continue;
-      }
-      if (isMacroArgumentCall(nodeMap, expression, claims, inherited)) {
-        attachRustReferenceFacts(grouped, nodeMap);
-        out.push(grouped);
-      }
-    }
-  }
+  for (const expression of parseRustMacroArguments(input, resolve).filter(inCallingScope))
+    out.push(...expressionMacroCalls(expression, resolve, inherited, depth));
   return out.map((match) =>
     Object.fromEntries(
       Object.entries(match).map(([tag, capture]) => [

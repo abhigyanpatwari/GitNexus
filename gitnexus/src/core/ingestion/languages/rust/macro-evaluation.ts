@@ -197,13 +197,48 @@ export function isEvaluatedIn(node: SyntaxNode, expression: SyntaxNode): boolean
 
 const EVALUATED_FRAGMENT_KINDS = new Set(['expr', 'expr_2021', 'block', 'ident']);
 
-function macroParameter(part: SyntaxNode): MacroArm['parameters'][number] | undefined {
+function macroParameter(part: SyntaxNode): MacroParameter | undefined {
   if (part.type === 'identifier' || part.type.endsWith('_literal'))
     return { kind: 'exact', name: part.text };
   if (part.type !== 'token_binding_pattern') return;
   const kind = part.childForFieldName('type')?.text;
   const name = part.childForFieldName('name')?.text;
   if (kind && name && EVALUATED_FRAGMENT_KINDS.has(kind)) return { kind, name };
+}
+
+type MacroParameter = MacroArm['parameters'][number];
+
+/** Parameters sit at even positions, separated by commas; any other shape is unsupported. */
+function macroParameters(parts: readonly SyntaxNode[]): MacroParameter[] | null {
+  const parameters: MacroParameter[] = [];
+  for (const [i, part] of parts.entries()) {
+    if (i % 2 === 1) {
+      if (part.type !== ',') return null;
+      continue;
+    }
+    const parameter = macroParameter(part);
+    if (!parameter) return null;
+    parameters.push(parameter);
+  }
+  return parameters;
+}
+
+const TRANSCRIBER_BARRIERS = [
+  'attribute_item',
+  'inner_attribute_item',
+  'break_expression',
+  'continue_expression',
+  'macro_definition',
+  'use_declaration',
+];
+
+function transcriberUses(transcriber: SyntaxNode): FragmentUses {
+  const body = parseMacroSource('fn f(){' + transcriber.text.slice(1, -1) + '}');
+  const block = body.firstNamedChild?.childForFieldName('body');
+  const uses: FragmentUses = { names: [], forwards: [] };
+  if (block && !body.hasError && body.descendantsOfType(TRANSCRIBER_BARRIERS).length === 0)
+    evaluatedFragments(block, uses);
+  return uses;
 }
 
 function macroArm(rule: SyntaxNode): MacroArm | null {
@@ -215,35 +250,11 @@ function macroArm(rule: SyntaxNode): MacroArm | null {
   const optionalComma =
     last?.type === 'token_repetition_pattern' && last.text.replace(/\s+/gu, '') === '$(,)?';
   if (optionalComma) parts.pop();
-  const parameters = [];
-  for (const [i, part] of parts.entries()) {
-    if (i % 2 === 1) {
-      if (part.type !== ',') return null;
-      continue;
-    }
-    const parameter = macroParameter(part);
-    if (!parameter) return null;
-    parameters.push(parameter);
-  }
-  const body = parseMacroSource('fn f(){' + transcriber.text.slice(1, -1) + '}');
-  const block = body.firstNamedChild?.childForFieldName('body');
-  const uses: FragmentUses = { names: [], forwards: [] };
-  if (
-    block &&
-    !body.hasError &&
-    body.descendantsOfType([
-      'attribute_item',
-      'inner_attribute_item',
-      'break_expression',
-      'continue_expression',
-      'macro_definition',
-      'use_declaration',
-    ]).length === 0
-  )
-    evaluatedFragments(block, uses);
+  const parameters = macroParameters(parts);
+  if (!parameters) return null;
   return {
     parameters,
-    uses,
+    uses: transcriberUses(transcriber),
     trailingComma: optionalComma ? 'optional' : parts.at(-1)?.type === ',',
   };
 }
@@ -282,6 +293,8 @@ function forwardedTokenStream(rule: SyntaxNode): StandardEvaluation | undefined 
     return { standard: target.text, absolute };
 }
 
+const HARMLESS_MACRO_ATTRIBUTES = new Set(['allow', 'doc', 'macro_export']);
+
 export function macroDefinitionEvaluation(definition: SyntaxNode): MacroEvaluation {
   for (let attr = definition.previousNamedSibling; attr; attr = attr.previousNamedSibling) {
     if (attr.type.endsWith('_comment')) continue;
@@ -289,7 +302,7 @@ export function macroDefinitionEvaluation(definition: SyntaxNode): MacroEvaluati
     const spec = attr.firstNamedChild;
     const name = spec?.firstNamedChild?.text;
     if (
-      !['allow', 'doc', 'macro_export'].includes(name ?? '') ||
+      !HARMLESS_MACRO_ATTRIBUTES.has(name ?? '') ||
       (name === 'macro_export' && spec?.childForFieldName('arguments'))
     )
       return { rules: [] };
@@ -301,6 +314,9 @@ export function macroDefinitionEvaluation(definition: SyntaxNode): MacroEvaluati
 }
 
 type ResolveMacro = (path: string) => MacroEvaluation | undefined;
+type MacroBudget = { remaining: number };
+const newMacroBudget = (): MacroBudget => ({ remaining: 64 });
+const EXPR_FRAGMENT_KINDS = new Set(['expr', 'expr_2021']);
 
 /** Resolve nested forwarding in the invoking scope. Each expansion must prove
  * the next one; cyclic rules and unknown macros contribute no fragments. */
@@ -308,7 +324,7 @@ function usedNames(
   uses: FragmentUses,
   resolve: ResolveMacro,
   depth: number,
-  budget: { remaining: number },
+  budget: MacroBudget,
 ): Set<string> {
   const names = new Set(uses.names);
   for (const input of uses.forwards) {
@@ -321,7 +337,7 @@ function usedNames(
   return names;
 }
 
-function matchesParameter(parameter: MacroArm['parameters'][number], arg: SyntaxNode): boolean {
+function matchesParameter(parameter: MacroParameter, arg: SyntaxNode): boolean {
   switch (parameter.kind) {
     case 'exact':
       return arg.text === parameter.name;
@@ -329,55 +345,78 @@ function matchesParameter(parameter: MacroArm['parameters'][number], arg: Syntax
       return arg.type === 'block';
     case 'ident':
       // The ident fragment also accepts keywords (including true and self).
-      return /^(?:r#)?[_\p{XID_Start}][\p{XID_Continue}]*$/u.test(arg.text);
+      return /^(?:r#)?[_\p{XID_Start}]\p{XID_Continue}*$/u.test(arg.text);
     default:
       return true;
   }
+}
+
+/** Bound both long chains and a transcriber that forwards the same fragment many times. */
+function consumeMacroBudget(depth: number, budget: MacroBudget): boolean {
+  if (depth >= MAX_MACRO_NESTING) return false;
+  budget.remaining -= 1;
+  return budget.remaining >= 0;
+}
+
+/** Assertion diagnostics are evaluated only on the failure branch. */
+function standardArguments(standard: string, args: readonly SyntaxNode[]): readonly SyntaxNode[] {
+  if (standard === 'assert') return args.slice(0, 1);
+  if (standard === 'assert_eq' || standard === 'assert_ne') return args.slice(0, 2);
+  return args;
+}
+
+/** The arm's arity and trailing comma admit this invocation. */
+function armFitsShape(arm: MacroArm, argCount: number, trailingComma: boolean): boolean {
+  return (
+    arm.parameters.length === argCount &&
+    (arm.trailingComma === 'optional' || arm.trailingComma === trailingComma)
+  );
+}
+
+/** The grammar of an opaque forwarded fragment and the edition of expr
+ * determine whether a more specific matcher can accept it. */
+function hasOpaqueArgument(arm: MacroArm, args: readonly SyntaxNode[]): boolean {
+  return args.some(
+    (arg, i) =>
+      (arg.type === 'metavariable' && !EXPR_FRAGMENT_KINDS.has(arm.parameters[i].kind)) ||
+      arg.type === 'const_block' ||
+      arg.text === '_',
+  );
+}
+
+function selectedRuleArguments(
+  rules: readonly (MacroArm | null)[],
+  list: SyntaxNode,
+  args: readonly SyntaxNode[],
+  resolve: ResolveMacro,
+  depth: number,
+  budget: MacroBudget,
+): readonly SyntaxNode[] {
+  const trailingComma = significant(list).at(-1)?.type === ',';
+  for (const arm of rules) {
+    if (!arm) break; // An unsupported earlier arm could match.
+    if (!armFitsShape(arm, args.length, trailingComma)) continue;
+    if (hasOpaqueArgument(arm, args)) break;
+    if (!arm.parameters.every((parameter, i) => matchesParameter(parameter, args[i]))) continue;
+    const names = usedNames(arm.uses, resolve, depth, budget);
+    return args.filter((_, i) => names.has(arm.parameters[i].name));
+  }
+  return [];
 }
 
 export function parseRustMacroArguments(
   input: RustMacroInput,
   resolve: ResolveMacro,
   depth = 0,
-  budget = { remaining: 64 },
+  budget: MacroBudget = newMacroBudget(),
 ): readonly SyntaxNode[] {
-  // Bound both long chains and a transcriber that forwards the same fragment many times.
-  if (depth >= MAX_MACRO_NESTING || budget.remaining-- <= 0) return [];
+  if (!consumeMacroBudget(depth, budget)) return [];
   const evaluation = resolve(input.path);
   if (!evaluation) return [];
   const standard = 'standard' in evaluation ? evaluation.standard : undefined;
   const list = rustArgumentList(input, standard);
   if (!list) return [];
   const args = list.namedChildren.filter((node) => !node.type.endsWith('_comment'));
-  if ('standard' in evaluation) {
-    // Assertion diagnostics are evaluated only on the failure branch.
-    if (standard === 'assert') return args.slice(0, 1);
-    if (standard === 'assert_eq' || standard === 'assert_ne') return args.slice(0, 2);
-    return args;
-  }
-  const trailingComma = significant(list).at(-1)?.type === ',';
-  for (const arm of evaluation.rules) {
-    if (!arm) break; // An unsupported earlier arm could match.
-    if (
-      arm.parameters.length !== args.length ||
-      (arm.trailingComma !== 'optional' && arm.trailingComma !== trailingComma)
-    )
-      continue;
-    // The grammar of an opaque forwarded fragment and the edition of expr
-    // determine whether a more specific matcher can accept it.
-    if (
-      args.some(
-        (arg, i) =>
-          (arg.type === 'metavariable' &&
-            !['expr', 'expr_2021'].includes(arm.parameters[i].kind)) ||
-          arg.type === 'const_block' ||
-          arg.text === '_',
-      )
-    )
-      break;
-    if (!arm.parameters.every((parameter, i) => matchesParameter(parameter, args[i]))) continue;
-    const names = usedNames(arm.uses, resolve, depth, budget);
-    return args.filter((_, i) => names.has(arm.parameters[i].name));
-  }
-  return [];
+  if ('standard' in evaluation) return standardArguments(evaluation.standard, args);
+  return selectedRuleArguments(evaluation.rules, list, args, resolve, depth, budget);
 }

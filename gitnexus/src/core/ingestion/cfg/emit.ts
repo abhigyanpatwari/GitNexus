@@ -311,26 +311,42 @@ export function calleesOfBlock(block: BasicBlockData): string {
 
 type ResolvedCallMap = ReadonlyMap<string, ReadonlySet<string>>;
 
+interface CallPosition {
+  readonly line: number;
+  readonly column: number;
+  readonly ids: ReadonlySet<string>;
+}
+
+const startsBefore = (pos: CallPosition, line: number, column: number) =>
+  pos.line < line || (pos.line === line && pos.column < column);
+
+function sortedCallPositions(fileMap?: ResolvedCallMap): CallPosition[] {
+  return Array.from(fileMap ?? [], ([at, ids]) => {
+    const [line, column] = at.split(':').map(Number);
+    return { line, column, ids };
+  }).sort((a, b) => a.line - b.line || a.column - b.column);
+}
+
+/** Index of the first position at or after the given line and column. */
+function firstPositionFrom(positions: readonly CallPosition[], line: number, column: number) {
+  let low = 0;
+  let high = positions.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (startsBefore(positions[mid], line, column)) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
 /** Build the ordered position index lazily. Ordinary call sites still use exact map lookups. */
 function callsInSourceRange(fileMap?: ResolvedCallMap) {
-  let positions: { line: number; column: number; ids: ReadonlySet<string> }[] | undefined;
+  let positions: readonly CallPosition[] | undefined;
   return ([startLine, startCol, endLine, endCol]: CallSourceRange, into: Set<string>) => {
-    positions ??= Array.from(fileMap ?? [], ([at, ids]) => {
-      const [line, column] = at.split(':').map(Number);
-      return { line, column, ids };
-    }).sort((a, b) => a.line - b.line || a.column - b.column);
-    let low = 0;
-    let high = positions.length;
-    while (low < high) {
-      const mid = Math.floor((low + high) / 2);
-      const pos = positions[mid];
-      if (pos.line < startLine || (pos.line === startLine && pos.column < startCol)) low = mid + 1;
-      else high = mid;
-    }
-    for (let i = low; i < positions.length; i++) {
-      const pos = positions[i];
-      if (pos.line > endLine || (pos.line === endLine && pos.column >= endCol)) break;
-      for (const id of pos.ids) into.add(id);
+    positions ??= sortedCallPositions(fileMap);
+    for (let i = firstPositionFrom(positions, startLine, startCol); i < positions.length; i++) {
+      if (!startsBefore(positions[i], endLine, endCol)) break;
+      for (const id of positions[i].ids) into.add(id);
     }
   };
 }

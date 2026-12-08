@@ -77,21 +77,12 @@ function resolveEvaluation(
     );
   if (!candidates.length) return importedStandard(name, context);
   const def = selectedMacro(candidates, file, name, site);
-  if (!def || !def.declarationRange) {
+  if (!def?.declarationRange) {
     // A later textual declaration cannot shadow a prelude macro yet. A name
     // also declared elsewhere may still arrive from an outer textual scope.
-    const all = context.declarations.get(name) ?? [];
-    if (
-      all.length &&
-      all.every(
-        (d) =>
-          d.filePath === file.filePath &&
-          d.declarationRange &&
-          precedes(site.atRange, d.declarationRange),
-      )
-    )
-      return importedStandard(name, context);
-    return;
+    return onlyPrecedingDeclarations(name, site, file, context)
+      ? importedStandard(name, context)
+      : undefined;
   }
   if (!importsPermitMacro(name, def, context)) return;
   const evaluation = context.definitions.get(def.filePath + ':' + key(def.declarationRange));
@@ -100,43 +91,77 @@ function resolveEvaluation(
   return visible ? evaluation : undefined;
 }
 
+function onlyPrecedingDeclarations(
+  name: string,
+  site: ReferenceSite,
+  file: ParsedFile,
+  context: MacroLookup,
+): boolean {
+  const all = context.declarations.get(name) ?? [];
+  return (
+    all.length > 0 &&
+    all.every(
+      (d) =>
+        d.filePath === file.filePath &&
+        d.declarationRange &&
+        precedes(site.atRange, d.declarationRange),
+    )
+  );
+}
+
+type ParsedImport = ParsedFile['parsedImports'][number];
+
 function importsPermitMacro(name: string, def: SymbolDefinition, context: MacroLookup): boolean {
   const sources = context.imports.filter((imp) => 'localName' in imp && imp.localName === name);
   if (!sources.length) {
     // A macro glob and the macro prelude can make an unqualified name ambiguous (E0659).
-    if (name.startsWith('crate::')) return true;
-    for (const imp of context.imports) {
-      if (imp.kind !== 'wildcard') continue;
-      const at = imp.atRange;
-      if (!at || !imp.declaredAtScope || standardMacro(name)) return false;
-      const edges = context.indexes.imports.edgesAt(imp.declaredAtScope) ?? [];
-      if (
-        !edges.some(
-          (edge) =>
-            edge.atRange &&
-            key(edge.atRange) === key(at) &&
-            edge.targetFile !== null &&
-            edge.linkStatus !== 'unresolved',
-        )
-      )
-        return false;
-    }
-    return true;
+    return name.startsWith('crate::') || wildcardsKeepNameUnambiguous(name, context);
   }
-  return sources.every(
-    (imp) =>
-      imp.declaredAtScope &&
-      context.indexes.bindings
-        .get(imp.declaredAtScope)
-        ?.get(name)
-        ?.some(
-          (binding) =>
-            binding.def.nodeId === def.nodeId &&
-            binding.via?.atRange &&
-            binding.via.linkStatus !== 'unresolved' &&
-            imp.atRange &&
-            key(binding.via.atRange) === key(imp.atRange),
-        ),
+  return sources.every((imp) => importBindsMacro(imp, name, def, context));
+}
+
+function wildcardsKeepNameUnambiguous(name: string, context: MacroLookup): boolean {
+  for (const imp of context.imports) {
+    if (imp.kind !== 'wildcard') continue;
+    const at = imp.atRange;
+    if (!at || !imp.declaredAtScope || standardMacro(name)) return false;
+    if (!hasResolvedEdgeAt(imp.declaredAtScope, at, context)) return false;
+  }
+  return true;
+}
+
+function hasResolvedEdgeAt(
+  scope: ScopeId,
+  at: NonNullable<ParsedImport['atRange']>,
+  context: MacroLookup,
+): boolean {
+  const edges = context.indexes.imports.edgesAt(scope) ?? [];
+  return edges.some(
+    (edge) =>
+      edge.atRange &&
+      key(edge.atRange) === key(at) &&
+      edge.targetFile !== null &&
+      edge.linkStatus !== 'unresolved',
+  );
+}
+
+function importBindsMacro(
+  imp: ParsedImport,
+  name: string,
+  def: SymbolDefinition,
+  context: MacroLookup,
+): boolean {
+  if (!imp.declaredAtScope) return false;
+  const bindings = context.indexes.bindings.get(imp.declaredAtScope)?.get(name);
+  return (
+    bindings?.some(
+      (binding) =>
+        binding.def.nodeId === def.nodeId &&
+        binding.via?.atRange &&
+        binding.via.linkStatus !== 'unresolved' &&
+        imp.atRange &&
+        key(binding.via.atRange) === key(imp.atRange),
+    ) ?? false
   );
 }
 
@@ -169,6 +194,118 @@ function selectedMacro(
 const precedes = (a: ReferenceSite['atRange'], b: ReferenceSite['atRange']) =>
   a.startLine < b.startLine || (a.startLine === b.startLine && a.startCol < b.startCol);
 
+interface ResolutionEnv {
+  readonly indexes: ScopeResolutionIndexes;
+  readonly workspace: Parameters<typeof resolveRustQualifiedFreeCall>[3];
+  readonly paths: Parameters<typeof resolveRustQualifiedFreeCall>[4];
+  readonly lookup: MacroLookup['lookup'];
+  readonly definitions: ReadonlyMap<string, MacroEvaluation>;
+  readonly declarations: ReadonlyMap<string, readonly SymbolDefinition[]>;
+}
+
+function indexMacros(files: readonly ParsedFile[]) {
+  const definitions = new Map<string, MacroEvaluation>();
+  const declarations = new Map<string, SymbolDefinition[]>();
+  for (const file of files) {
+    for (const def of file.localDefs) {
+      const name = def.type === 'Macro' && def.qualifiedName?.split('.').at(-1);
+      if (!name) continue;
+      const defs = declarations.get(name) ?? [];
+      defs.push(def);
+      declarations.set(name, defs);
+    }
+    for (const [at, behavior] of Object.entries(rustMacroFactsOf(file).definitions ?? {}))
+      definitions.set(file.filePath + ':' + at, behavior);
+  }
+  return { definitions, declarations };
+}
+
+const STD_QUALIFIED_CALL = /^(?:::)?std\s*::/u;
+
+/** Promote the calls evaluated by one file's macro invocations. The result is
+ * undefined when the file's reference sites stay as they are. */
+function resolveFileMacroArguments(
+  file: ParsedFile,
+  implicitPrelude: boolean,
+  env: ResolutionEnv,
+): readonly ReferenceSite[] | undefined {
+  const { indexes } = env;
+  const importsByScope = new Map<ScopeId, ParsedFile['parsedImports']>();
+  const importsAt = (scope: ScopeId) => {
+    let imports = importsByScope.get(scope);
+    if (!imports) {
+      imports = visibleImports(file, indexes, scope);
+      importsByScope.set(scope, imports);
+    }
+    return imports;
+  };
+  const rootIsStd = (site: ReferenceSite) =>
+    implicitPrelude &&
+    lookupNameClaim(site.inScope, 'std', indexes, { position: site.atRange, purpose: 'type' })
+      .status === 'absent' &&
+    !importsAt(site.inScope).some(
+      (imp) => imp.kind === 'wildcard' || ('localName' in imp && imp.localName === 'std'),
+    );
+  const qualified = (site: ReferenceSite) =>
+    resolveRustQualifiedFreeCall(site, file, indexes, env.workspace, env.paths);
+
+  const ordinary = file.referenceSites.filter(
+    (site) =>
+      !(
+        site.kind === 'call' &&
+        STD_QUALIFIED_CALL.test(site.rawQualifiedName ?? '') &&
+        rootIsStd(site) &&
+        !qualified(site)
+      ),
+  );
+  const inputs = rustMacroFactsOf(file).invocations;
+  const additions: ReferenceSite[] = [];
+  for (const site of ordinary) {
+    const input = site.kind === 'macro' && inputs?.[key(site.atRange)];
+    if (!input) continue;
+    const context: MacroLookup = {
+      lookup: env.lookup,
+      definitions: env.definitions,
+      declarations: env.declarations,
+      indexes,
+      imports: importsAt(site.inScope),
+      implicitPrelude,
+      standardRoot: rootIsStd(site),
+    };
+    const captures = synthesizeRustMacroArgumentCalls(input, (path) =>
+      resolveEvaluation(path, site, file, context),
+    );
+    additions.push(
+      ...referenceSitesInScope(
+        captures,
+        file.filePath,
+        site.inScope,
+        rustProvider,
+        indexes.scopeTree,
+      ),
+    );
+  }
+  const proven = additions.filter((site) => isProvenAddition(site, qualified, indexes));
+  if (proven.length || ordinary.length !== file.referenceSites.length)
+    return ordinary.concat(proven);
+}
+
+function isProvenAddition(
+  site: ReferenceSite,
+  qualified: (site: ReferenceSite) => unknown,
+  indexes: ScopeResolutionIndexes,
+): boolean {
+  if (site.rawQualifiedName) return qualified(site) !== undefined;
+  if (site.callForm !== 'free') return true;
+  return (
+    findAllCallableBindingsInScope(site.inScope, site.name, indexes, {
+      position: site.atRange,
+      purpose: 'value',
+      callee: true,
+    }).length === 1
+  );
+}
+
 /** Promote evaluated expressions only after textual and imported macro bindings are available. */
 export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDependentReferences']> = (
   files,
@@ -177,8 +314,7 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
   paths,
 ) => {
   const replacements = new Map<string, readonly ReferenceSite[]>();
-  const definitions = new Map<string, MacroEvaluation>();
-  const declarations = new Map<string, SymbolDefinition[]>();
+  const { definitions, declarations } = indexMacros(files);
   const lookup = createReferenceLookup({ scopes: indexes, ownedMembersByOwner: () => [] });
   const crateOf = (file: ParsedFile) =>
     rustLayoutCrateRootOf(file.filePath, { parsedFiles: files }, paths);
@@ -188,18 +324,7 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
   const unexpandedCrates = new Set(
     files.filter((file) => rustMacroFactsOf(file).unexpandedItems).map(crateOf),
   );
-  for (const file of files) {
-    for (const def of file.localDefs) {
-      const name = def.type === 'Macro' && def.qualifiedName?.split('.').at(-1);
-      if (name) {
-        const defs = declarations.get(name) ?? [];
-        defs.push(def);
-        declarations.set(name, defs);
-      }
-    }
-    for (const [at, behavior] of Object.entries(rustMacroFactsOf(file).definitions ?? {}))
-      definitions.set(file.filePath + ':' + at, behavior);
-  }
+  const env: ResolutionEnv = { indexes, workspace, paths, lookup, definitions, declarations };
 
   for (const file of files) {
     if (
@@ -207,76 +332,10 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
       (unexpandedCrates.has(null) || unexpandedCrates.has(crateOf(file)))
     )
       continue;
-    const inputs = rustMacroFactsOf(file).invocations;
     const implicitPrelude =
       !opaqueCrates.size || (!opaqueCrates.has(null) && !opaqueCrates.has(crateOf(file)));
-    const additions: ReferenceSite[] = [];
-    const importsByScope = new Map<ScopeId, ParsedFile['parsedImports']>();
-    function importsAt(scope: ScopeId) {
-      let imports = importsByScope.get(scope);
-      if (!imports) {
-        imports = visibleImports(file, indexes, scope);
-        importsByScope.set(scope, imports);
-      }
-      return imports;
-    }
-    const rootIsStd = (site: ReferenceSite) =>
-      implicitPrelude &&
-      lookupNameClaim(site.inScope, 'std', indexes, { position: site.atRange, purpose: 'type' })
-        .status === 'absent' &&
-      !importsAt(site.inScope).some(
-        (imp) => imp.kind === 'wildcard' || ('localName' in imp && imp.localName === 'std'),
-      );
-    const qualified = (site: ReferenceSite) =>
-      resolveRustQualifiedFreeCall(site, file, indexes, workspace, paths);
-
-    const ordinary = file.referenceSites.filter(
-      (site) =>
-        !(
-          site.kind === 'call' &&
-          /^(?:::)?std\s*::/u.test(site.rawQualifiedName ?? '') &&
-          rootIsStd(site) &&
-          !qualified(site)
-        ),
-    );
-    for (const site of ordinary) {
-      const input = site.kind === 'macro' && inputs?.[key(site.atRange)];
-      if (!input) continue;
-      const context = {
-        lookup,
-        definitions,
-        declarations,
-        indexes,
-        imports: importsAt(site.inScope),
-        implicitPrelude,
-        standardRoot: rootIsStd(site),
-      };
-      const captures = synthesizeRustMacroArgumentCalls(input, (path) =>
-        resolveEvaluation(path, site, file, context),
-      );
-      additions.push(
-        ...referenceSitesInScope(
-          captures,
-          file.filePath,
-          site.inScope,
-          rustProvider,
-          indexes.scopeTree,
-        ),
-      );
-    }
-    const proven = additions.filter((site) => {
-      if (site.rawQualifiedName) return qualified(site) !== undefined;
-      if (site.callForm !== 'free') return true;
-      return (
-        findAllCallableBindingsInScope(site.inScope, site.name, indexes, {
-          position: site.atRange,
-          purpose: 'value',
-          callee: true,
-        }).length === 1
-      );
-    });
-    if (proven.length || ordinary.length !== file.referenceSites.length)
-      replacements.set(file.filePath, ordinary.concat(proven));
+    const sites = resolveFileMacroArguments(file, implicitPrelude, env);
+    if (sites) replacements.set(file.filePath, sites);
   }
   return replacements;
 };
