@@ -1219,7 +1219,10 @@ class FactAccumulator {
     const parent = this.innermostArgPosition();
     if (parent) site.parent = parent;
     site.at = [at[0], at[1]];
-    if (this.readEffects) (this.barrierCalls ??= []).push([this.sites.length, end]);
+    if (this.readEffects) {
+      this.barrierCalls ??= [];
+      this.barrierCalls.push([this.sites.length, end]);
+    }
     this.sites.push(site);
     return this.sites.length - 1;
   }

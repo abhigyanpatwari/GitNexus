@@ -124,8 +124,7 @@ function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): voi
   const args = argumentsInOrder(callArguments(node));
   if (
     callee &&
-    receiver &&
-    receiver.type === 'identifier' &&
+    receiver?.type === 'identifier' &&
     receiver.text === 'Object' &&
     operands.external(receiver)
   ) {
