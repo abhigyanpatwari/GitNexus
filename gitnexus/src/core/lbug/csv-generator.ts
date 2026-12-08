@@ -633,12 +633,15 @@ export const streamAllCSVsToDisk = async (
       'id,name,filePath,startLine,endLine,content,description,declaredType,isDetail';
     const multiLangWriters = new Map<string, BufferedCSVWriter>();
     for (const t of MULTI_LANG_TYPES) {
+      let header = multiLangHeader;
+      if (t === 'Property') {
+        header = propertyHeader;
+      } else if (t === 'Const') {
+        header = constHeader;
+      }
       multiLangWriters.set(
         t,
-        new BufferedCSVWriter(
-          path.join(csvDir, `${t.toLowerCase()}.csv`),
-          t === 'Property' ? propertyHeader : t === 'Const' ? constHeader : multiLangHeader,
-        ),
+        new BufferedCSVWriter(path.join(csvDir, `${t.toLowerCase()}.csv`), header),
       );
     }
 
@@ -864,28 +867,26 @@ export const streamAllCSVsToDisk = async (
             const mlWriter = multiLangWriters.get(node.label);
             if (mlWriter) {
               const content = await extractContent(node, contentCache, contentRetention);
-              pending = mlWriter.addRow(
-                [
-                  escapeCSVField(node.id),
-                  escapeCSVField(node.properties.name || ''),
-                  escapeCSVField(node.properties.filePath || ''),
-                  escapeCSVNumber(node.properties.startLine, -1),
-                  escapeCSVNumber(node.properties.endLine, -1),
-                  escapeCSVField(content),
-                  escapeCSVField(formatFtsDescription(node.properties.description || '')),
-                  ...(node.label === 'Property'
-                    ? [
-                        escapeCSVField(node.properties.declaredType || ''),
-                        // R3-4 detail symbols — see PROPERTY_SCHEMA. Written as
-                        // an explicit boolean so the column is never empty; an
-                        // empty BOOLEAN cell fails the COPY.
-                        node.properties.isDetail === true ? 'true' : 'false',
-                      ]
-                    : node.label === 'Const'
-                      ? [escapeCSVField(String(node.properties.convexEndpointFactory ?? ''))]
-                      : []),
-                ].join(','),
-              );
+              const row = [
+                escapeCSVField(node.id),
+                escapeCSVField(node.properties.name || ''),
+                escapeCSVField(node.properties.filePath || ''),
+                escapeCSVNumber(node.properties.startLine, -1),
+                escapeCSVNumber(node.properties.endLine, -1),
+                escapeCSVField(content),
+                escapeCSVField(formatFtsDescription(node.properties.description || '')),
+              ];
+              if (node.label === 'Property') {
+                // R3-4 detail symbols — see PROPERTY_SCHEMA. Written as an explicit
+                // boolean so the column is never empty; an empty BOOLEAN cell fails COPY.
+                row.push(
+                  escapeCSVField(node.properties.declaredType || ''),
+                  node.properties.isDetail === true ? 'true' : 'false',
+                );
+              } else if (node.label === 'Const') {
+                row.push(escapeCSVField(String(node.properties.convexEndpointFactory ?? '')));
+              }
+              pending = mlWriter.addRow(row.join(','));
             } else {
               // Unknown label: not in codeWriterMap or multiLangWriters, so there
               // is no CSV table for it and it is intentionally NOT persisted —
