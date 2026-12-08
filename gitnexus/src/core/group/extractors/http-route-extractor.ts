@@ -9,6 +9,7 @@ import { parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import { toZeroBasedLine } from '../../ingestion/utils/line-base.js';
 import { logger } from '../../logger.js';
+import { inSeries } from '../../../lib/utils.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../../ingestion/route-extractors/data-route-table.js';
 import { stripLeadingTemplatePrefix } from '../../ingestion/route-extractors/route-path.js';
 import { urlBaseLabel, withUrlBasePath } from '../../ingestion/route-extractors/fetch-url-base.js';
@@ -512,7 +513,9 @@ async function resolveFetchOwner(
   if (owner === '-') return null;
   if (!owner) return detection ? resolve(filePath, detection) : null;
   const hit = await symbols.findById(filePath, owner);
-  return hit ? { uid: owner, name: String(hit.name ?? hit[1]), filePath } : null;
+  if (!hit) return null;
+  const name = hit.name ?? hit[1];
+  return { uid: owner, name: typeof name === 'string' ? name : '', filePath };
 }
 
 function contractIdFor(method: string, pathNorm: string): string {
@@ -1253,15 +1256,17 @@ export class HttpRouteExtractor implements ContractExtractor {
       );
       return [];
     }
-    for (const row of rows) {
+    // Sequential: the resolvers share one database connection and fill caches
+    // as they go, and `out` keeps row order, then request order within a row.
+    await inSeries(rows, async (row) => {
       const filePath = String(row.filePath ?? '');
       const routePath = String(row.routePath ?? '');
       const pathNorm = normalizeHttpPath(routePath);
       const detections = filePath ? await getDetections(filePath) : [];
       const consumers = detections.filter((d) => d.role === 'consumer');
-      const reason = String(row.fetchReason ?? '');
+      const reason = typeof row.fetchReason === 'string' ? row.fetchReason : '';
       const requests = requestsForFetchContract(consumers, pathNorm, routePath, reason);
-      for (const request of requests) {
+      await inSeries(requests, async (request) => {
         const { method } = request;
         const resolved = await resolveFetchOwner(request, filePath, fileSymbols, resolveSymbol);
         const symbolName = resolved?.name ?? 'fetch';
@@ -1280,8 +1285,8 @@ export class HttpRouteExtractor implements ContractExtractor {
             fetchReason: reason,
           },
         });
-      }
-    }
+      });
+    });
     return this.dedupeContracts(out);
   }
 
