@@ -195,6 +195,10 @@ import {
 } from '../../core/ingestion/scope-resolution/unresolved-receivers.js';
 import type { UnresolvedReceiverSummary } from '../../core/ingestion/scope-resolution/unresolved-receivers.js';
 import {
+  probeCompetingBindingBoundaries,
+  type CompetingBindingBoundary,
+} from '../../core/ingestion/scope-resolution/competing-binding-drops.js';
+import {
   probeOverloadBoundaries,
   type OverloadBoundary,
 } from '../../core/ingestion/scope-resolution/unresolved-overloads.js';
@@ -211,6 +215,7 @@ import {
   pdgStampForMode,
   resolvePdgBlockAnchor,
   runImpactPDG,
+  validateImpactDirection,
   validateImpactMode,
   pdgBridgeEvidenceForImpact,
   betterBridgeEvidence,
@@ -385,6 +390,12 @@ function assertSymbolRowIdentity(row: unknown): void {
     ['type', 2],
     ['filePath', 3],
   ]);
+}
+
+/** A symbol row's name, from its named or positional column. */
+function symbolRowName(row: { name?: unknown; 1?: unknown }): string {
+  const name = row.name ?? row[1];
+  return typeof name === 'string' ? name : '';
 }
 
 function assertContextRefs(rows: unknown[]): void {
@@ -869,6 +880,13 @@ export interface EpistemicCauses {
    */
   readonly receiverTyping: number;
   /**
+   * Call SITES dropped at index time because the invoked name's bindings
+   * compete (e.g. an import with a `try/except ImportError` fallback) and the
+   * provider declined to pick one. Unit: call sites, taken from the index's
+   * `competingBindingDrops` summary — the same number the prose note quotes.
+   */
+  readonly competingBindings: number;
+  /**
    * Unique call sites whose overload or implementation targets were unresolved.
    * Counted once across all queried candidates. A partial/unverified receipt
    * can report zero with a boundary note; zero alone does not prove completeness.
@@ -979,6 +997,7 @@ function mergeOverloadBoundary(
     causes: {
       scopeExtractionFiles: 0,
       receiverTyping: 0,
+      competingBindings: 0,
       dispatchBoundary: 0,
       externalBoundary: 0,
       undecidedSatisfaction: 0,
@@ -989,9 +1008,34 @@ function mergeOverloadBoundary(
   };
 }
 
+/** Fold competing-binding drops found along an impact walk into its result. */
+function mergeCompetingBindingBoundary(
+  existing: EpistemicBoundary,
+  drops: CompetingBindingBoundary,
+): EpistemicBoundary {
+  if (drops.notes.length === 0) return existing;
+  const causes: EpistemicCauses = {
+    scopeExtractionFiles: 0,
+    receiverTyping: 0,
+    competingBindings: 0,
+    dispatchBoundary: 0,
+    externalBoundary: 0,
+    undecidedSatisfaction: 0,
+    callableValueReferences: 0,
+    ...existing.causes,
+  };
+  return {
+    ...existing,
+    epistemic: 'lower-bound',
+    boundaries: [...(existing.boundaries ?? []), ...drops.notes],
+    causes: { ...causes, competingBindings: causes.competingBindings + drops.competing },
+  };
+}
+
 function epistemicFrom(dropped: {
   notes: readonly string[];
   sites: number;
+  competing: number;
   external: number;
   undecided: number;
   dispatch: number;
@@ -1012,6 +1056,7 @@ function epistemicFrom(dropped: {
           causes: {
             scopeExtractionFiles: dropped.scopeExtraction,
             receiverTyping: 0,
+            competingBindings: 0,
             dispatchBoundary: dropped.dispatch,
             externalBoundary: dropped.external,
             undecidedSatisfaction: 0,
@@ -1029,6 +1074,7 @@ function epistemicFrom(dropped: {
         causes: {
           scopeExtractionFiles: dropped.scopeExtraction,
           receiverTyping: dropped.sites,
+          competingBindings: dropped.competing,
           dispatchBoundary: dropped.dispatch,
           externalBoundary: dropped.external,
           undecidedSatisfaction: dropped.undecided,
@@ -5861,7 +5907,7 @@ export class LocalBackend {
       MATCH (caller)-[r:CodeRelation]->${referenceAnchor}
       WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'MEMBER_OF', 'USES', 'DECLARES', 'HAS_METHOD', 'HAS_PROPERTY', 'METHOD_OVERRIDES', 'OVERRIDES', 'METHOD_IMPLEMENTS', 'ACCESSES']
         AND (r.type <> 'MEMBER_OF' OR labels(n) <> 'Community')
-      RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+      RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
       ORDER BY uid, relType
       LIMIT 30
     `,
@@ -5877,7 +5923,7 @@ export class LocalBackend {
         repo.lbugPath,
         `
       MATCH (caller)-[r:CodeRelation {type: 'ADVISED_BY'}]->${referenceAnchor}
-      RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+      RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
       ORDER BY uid
       LIMIT 30
     `,
@@ -5933,7 +5979,7 @@ export class LocalBackend {
             WHERE hm.type = 'HAS_METHOD'
             MATCH (caller)-[r:CodeRelation]->(ctor)
             WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'USES', 'ACCESSES']
-            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
             LIMIT 30
           `,
@@ -5946,7 +5992,7 @@ export class LocalBackend {
             WHERE rel.type = 'DEFINES'
             MATCH (caller)-[r:CodeRelation]->(f)
             WHERE r.type IN ['CALLS', 'IMPORTS']
-            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
             LIMIT 30
           `,
@@ -5961,7 +6007,7 @@ export class LocalBackend {
                OR p.declaredType CONTAINS $genericArg
             MATCH (caller)-[r:CodeRelation]->(p)
             WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'USES', 'ACCESSES']
-            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
             LIMIT 30
           `,
@@ -5978,7 +6024,7 @@ export class LocalBackend {
             WHERE p.declaredType = $name
                OR p.declaredType STARTS WITH $genericPrefix
                OR p.declaredType CONTAINS $genericArg
-            RETURN p.id AS uid, p.name AS name, p.filePath AS filePath, labels(p)[0] AS kind,
+            RETURN p.id AS uid, p.name AS name, p.filePath AS filePath, labels(p) AS kind,
                    p.declaredType AS declaredType
             ORDER BY uid
             LIMIT 30
@@ -6030,7 +6076,7 @@ export class LocalBackend {
       MATCH ${referenceAnchor}-[r:CodeRelation]->(target)
       WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'MEMBER_OF', 'USES', 'DECLARES', 'HAS_METHOD', 'HAS_PROPERTY', 'METHOD_OVERRIDES', 'OVERRIDES', 'METHOD_IMPLEMENTS', 'ACCESSES']
         AND (r.type <> 'MEMBER_OF' OR labels(target) <> 'Community')
-      RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target)[0] AS kind
+      RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target) AS kind
       ORDER BY uid, relType
       LIMIT 30
     `,
@@ -6040,7 +6086,7 @@ export class LocalBackend {
         repo.lbugPath,
         `
       MATCH ${referenceAnchor}-[r:CodeRelation {type: 'ADVISED_BY'}]->(target)
-      RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target)[0] AS kind
+      RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target) AS kind
       ORDER BY uid
       LIMIT 30
     `,
@@ -7036,124 +7082,6 @@ export class LocalBackend {
   }
 
   /**
-   * Legacy explore — kept for backwards compatibility with resources.ts.
-   * Routes cluster/process types to direct graph queries.
-   */
-  private async explore(
-    repo: RepoHandle,
-    params: { name: string; type: 'symbol' | 'cluster' | 'process' },
-  ): Promise<any> {
-    await this.ensureInitialized(repo);
-    const { name, type } = params;
-
-    if (type === 'symbol') {
-      return this.context(repo, { name });
-    }
-
-    if (type === 'cluster') {
-      const clusters = await executeParameterized(
-        repo.lbugPath,
-        `
-        MATCH (c:Community)
-        WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
-        RETURN c.id AS id, c.label AS label, c.heuristicLabel AS heuristicLabel, c.cohesion AS cohesion, c.symbolCount AS symbolCount
-      `,
-        { clusterName: name },
-      );
-      if (clusters.length === 0) return { error: `Cluster '${name}' not found` };
-
-      const rawClusters = clusters.map((c: any) => ({
-        id: c.id || c[0],
-        label: c.label || c[1],
-        heuristicLabel: c.heuristicLabel || c[2],
-        cohesion: c.cohesion || c[3],
-        symbolCount: c.symbolCount || c[4],
-      }));
-
-      let totalSymbols = 0,
-        weightedCohesion = 0;
-      for (const c of rawClusters) {
-        const s = c.symbolCount || 0;
-        totalSymbols += s;
-        weightedCohesion += (c.cohesion || 0) * s;
-      }
-
-      const members = await executeParameterized(
-        repo.lbugPath,
-        `
-        MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
-        WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
-        RETURN DISTINCT n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
-        ORDER BY filePath, name, type
-        LIMIT 30
-      `,
-        { clusterName: name },
-      );
-
-      return {
-        cluster: {
-          id: rawClusters[0].id,
-          label: rawClusters[0].heuristicLabel || rawClusters[0].label,
-          heuristicLabel: rawClusters[0].heuristicLabel || rawClusters[0].label,
-          cohesion: totalSymbols > 0 ? weightedCohesion / totalSymbols : 0,
-          symbolCount: totalSymbols,
-          subCommunities: rawClusters.length,
-        },
-        members: members.map((m: any) => ({
-          name: m.name || m[0],
-          type: m.type || m[1],
-          filePath: m.filePath || m[2],
-        })),
-      };
-    }
-
-    if (type === 'process') {
-      const processes = await executeParameterized(
-        repo.lbugPath,
-        `
-        MATCH (p:Process)
-        WHERE p.label = $processName OR p.heuristicLabel = $processName
-        RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount
-        ORDER BY id
-        LIMIT 1
-      `,
-        { processName: name },
-      );
-      if (processes.length === 0) return { error: `Process '${name}' not found` };
-
-      const proc = processes[0];
-      const procId = proc.id || proc[0];
-      const steps = await executeParameterized(
-        repo.lbugPath,
-        `
-        MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p {id: $procId})
-        RETURN n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, r.step AS step
-        ORDER BY r.step
-      `,
-        { procId },
-      );
-
-      return {
-        process: {
-          id: procId,
-          label: proc.label || proc[1],
-          heuristicLabel: proc.heuristicLabel || proc[2],
-          processType: proc.processType || proc[3],
-          stepCount: proc.stepCount || proc[4],
-        },
-        steps: steps.map((s: any) => ({
-          step: s.step || s[3],
-          name: s.name || s[0],
-          type: s.type || s[1],
-          filePath: s.filePath || s[2],
-        })),
-      };
-    }
-
-    return { error: 'Invalid type. Use: symbol, cluster, or process' };
-  }
-
-  /**
    * Detect changes — git-diff based impact analysis.
    * Maps changed lines to indexed symbols, then finds affected processes.
    */
@@ -7963,7 +7891,7 @@ export class LocalBackend {
         repo.lbugPath,
         `MATCH (n)-[r:CodeRelation]->(m)
          WHERE n.id IN $frontierIds AND r.type IN $edgeTypes
-         RETURN n.id AS sourceId, m.id AS id, m.name AS name, labels(m)[0] AS type,
+         RETURN n.id AS sourceId, m.id AS id, m.name AS name, labels(m) AS type,
                 m.filePath AS filePath, m.startLine AS startLine,
                 r.type AS edgeType, r.confidence AS confidence
          ORDER BY sourceId, id, edgeType
@@ -8144,6 +8072,18 @@ export class LocalBackend {
       };
     }
     const mode = modeResult.mode;
+    // A typo'd direction must not quietly run a partial walk (see
+    // validateImpactDirection): fail before any traversal, like mode.
+    const directionResult = validateImpactDirection(direction);
+    if ('error' in directionResult) {
+      return {
+        error: directionResult.error,
+        target: { name: target },
+        direction,
+        impactedCount: 0,
+        risk: 'UNKNOWN',
+      };
+    }
 
     // #2279: some MCP client/agent adapters serialize an *omitted* optional
     // numeric field as `0` rather than dropping it, so callgraph calls arrive
@@ -8791,7 +8731,7 @@ export class LocalBackend {
     symType: string,
     symName: string,
     direction?: 'upstream' | 'downstream',
-    includeOverloads = true,
+    includeTraversalProbes = true,
   ): Promise<EpistemicBoundary> {
     const HERITAGE_TYPES = EPISTEMIC_HERITAGE_RELATION_TYPES;
     const CONSUMER_TYPES = EPISTEMIC_CONSUMER_RELATION_TYPES;
@@ -8813,6 +8753,16 @@ export class LocalBackend {
       meta = undefined;
     }
     const receiverDrops = unresolvedReceiverBoundaries(meta?.unresolvedReceiverMembers, symName);
+    // Free calls a competing-binding barrier dropped. Upstream only, like the
+    // value-reference probe below: a lost CALLER of this name says nothing
+    // about what this symbol itself reaches. Impact defers this probe, like the
+    // overload probe below, until it knows every node whose callers it
+    // expanded: a drop at an intermediate caller shortens the walk too.
+    // `context()` lists test callers as well, so it reads every drop.
+    const competingDrops: CompetingBindingBoundary =
+      direction === 'downstream' || !includeTraversalProbes
+        ? { notes: [], competing: 0 }
+        : probeCompetingBindingBoundaries(meta?.competingBindingDrops, [symName]);
     // Declined property references affect incoming completeness in BOTH tools.
     // The stable id covers older DBs whose label probe returns an empty string;
     // a same-named callable must not inherit a property's warning.
@@ -8833,7 +8783,7 @@ export class LocalBackend {
           };
     // Context has both incoming and outgoing references. Impact defers this
     // probe until its expanded frontier is known, avoiding root double-counts.
-    const overloadDrops = includeOverloads
+    const overloadDrops = includeTraversalProbes
       ? probeOverloadBoundaries(meta?.unresolvedOverloads, new Set([symId]), direction ?? 'both')
       : { notes: [], sites: 0 };
     const scopeExtractionDrops = scopeExtractionBoundaries(
@@ -8870,7 +8820,7 @@ export class LocalBackend {
       repo.lbugPath,
       `MATCH (x)-[r:CodeRelation]->(iface)
        WHERE x.id = $symId AND r.type IN $heritage
-       RETURN DISTINCT iface.id AS id, iface.name AS name, labels(iface)[0] AS label
+       RETURN DISTINCT iface.id AS id, iface.name AS name, labels(iface) AS label
        ORDER BY id
        LIMIT 25`,
       { symId, heritage: HERITAGE_TYPES },
@@ -8894,12 +8844,14 @@ export class LocalBackend {
       ...receiverDrops,
       notes: [
         ...receiverDrops.notes,
+        ...competingDrops.notes,
         ...scopeExtractionDrops.notes,
         ...undecidedDrops.notes,
         ...valueRefDrops.notes,
         ...(crossLanguageAnchor.unresolved ? [crossLanguageAnchor.unresolved] : []),
         ...(convexDispatch === undefined ? [] : [convexDispatch.boundary]),
       ],
+      competing: competingDrops.competing,
       undecided: undecidedDrops.undecided,
       // Endpoint/probe evidence proves incompleteness but does not expose a
       // count of omitted symbols. Keep the magnitude at zero rather than
@@ -9013,6 +8965,7 @@ export class LocalBackend {
           causes: {
             scopeExtractionFiles: droppedBoundaries.scopeExtraction,
             receiverTyping: droppedBoundaries.sites,
+            competingBindings: droppedBoundaries.competing,
             dispatchBoundary: droppedBoundaries.dispatch + dispatchBoundarySymbols,
             externalBoundary: droppedBoundaries.external,
             undecidedSatisfaction: droppedBoundaries.undecided,
@@ -9140,12 +9093,13 @@ export class LocalBackend {
           false,
         );
     const checkOverloads = !opts.skipEpistemic && relationTypes.includes('CALLS');
+    // Dropped callers matter only to an upstream walk, and only through CALLS.
+    const checkCompetingBindings = checkOverloads && direction === 'upstream';
     // readToolMetadata is request-cached: this shares the existing probe's
     // metadata read and needs no graph queries for individual frontier nodes.
-    const overloadMetadataPromise = checkOverloads
+    const traversalMetadataPromise = checkOverloads
       ? Promise.resolve()
           .then(() => this.readToolMetadata(repo))
-          .then((meta) => meta?.unresolvedOverloads)
           .catch(() => undefined)
       : Promise.resolve(undefined);
     const expandedOverloadIds = new Set<string>();
@@ -9166,6 +9120,10 @@ export class LocalBackend {
     const importTarget = direction === 'upstream' && symType !== 'File' ? symId : undefined;
     const pdgBridgeEvidenceById = new Map<string, PdgBridgeEvidenceInfo>();
     let frontier = [symId];
+    // Structural seeds (constructors, the owning file, typed properties) join
+    // the frontier without entering `impacted`; keep their names so the
+    // competing-binding probe can match drops at them too.
+    const seedNames = new Map<string, string>();
     const typeImportEdges: ImpactFrontierEdge[] = [];
     let typeImportsIncomplete = false;
     const objectCallableFrontier: string[] = [];
@@ -9197,7 +9155,7 @@ export class LocalBackend {
             `
             MATCH (n)-[hm:CodeRelation]->(c:Constructor)
             WHERE n.id = $symId AND hm.type = 'HAS_METHOD'
-            RETURN c.id AS id, c.name AS name, labels(c)[0] AS type, c.filePath AS filePath
+            RETURN c.id AS id, c.name AS name, labels(c) AS type, c.filePath AS filePath
           `,
             { symId },
           ),
@@ -9208,7 +9166,7 @@ export class LocalBackend {
             `
             MATCH (f:File)-[rel:CodeRelation]->(n:${typeLabel})
             WHERE n.id = $symId AND rel.type = 'DEFINES'
-            RETURN f.id AS id, f.name AS name, labels(f)[0] AS type, f.filePath AS filePath, n.isExported AS isExported,
+            RETURN f.id AS id, f.name AS name, labels(f) AS type, f.filePath AS filePath, n.isExported AS isExported,
                    CASE WHEN n.isExported = false THEN f.content ELSE NULL END AS content
           `,
             { symId },
@@ -9221,6 +9179,7 @@ export class LocalBackend {
           if (rid && !visited.has(rid)) {
             visited.add(rid);
             frontier.push(rid);
+            seedNames.set(String(rid), symbolRowName(r));
           }
         }
         const queryProviders =
@@ -9276,6 +9235,7 @@ export class LocalBackend {
           if (rid && !visited.has(rid)) {
             visited.add(rid);
             frontier.push(rid);
+            seedNames.set(String(rid), symbolRowName(r));
           }
         }
 
@@ -9286,7 +9246,7 @@ export class LocalBackend {
           WHERE p.declaredType = $name
              OR p.declaredType STARTS WITH $genericPrefix
              OR p.declaredType CONTAINS $genericArg
-          RETURN p.id AS id, p.name AS name, labels(p)[0] AS type, p.filePath AS filePath
+          RETURN p.id AS id, p.name AS name, labels(p) AS type, p.filePath AS filePath
         `,
           {
             name: sym.name,
@@ -9301,6 +9261,7 @@ export class LocalBackend {
           if (rid && !visited.has(rid)) {
             visited.add(rid);
             frontier.push(rid);
+            seedNames.set(String(rid), symbolRowName(r));
           }
         }
       } catch (e) {
@@ -9422,9 +9383,9 @@ export class LocalBackend {
       const query =
         direction === 'upstream'
           ? // determinism: probe — safety ceiling, not a page; rows vary only past the cap, which marks the walk partial.
-            `MATCH (caller)-[r:CodeRelation]->(n) WHERE n.id IN $frontierIds AND r.type IN $relTypes${confidenceFilter} RETURN n.id AS sourceId, caller.id AS id, caller.name AS name, labels(caller)[0] AS type, caller.filePath AS filePath, r.type AS relType, r.confidence AS confidence, r.staticGated AS staticGated, r.reason AS reason LIMIT ${IMPACT_FRONTIER_ROW_CAP + 1}`
+            `MATCH (caller)-[r:CodeRelation]->(n) WHERE n.id IN $frontierIds AND r.type IN $relTypes${confidenceFilter} RETURN n.id AS sourceId, caller.id AS id, caller.name AS name, labels(caller) AS type, caller.filePath AS filePath, r.type AS relType, r.confidence AS confidence, r.staticGated AS staticGated, r.reason AS reason LIMIT ${IMPACT_FRONTIER_ROW_CAP + 1}`
           : // determinism: probe — safety ceiling, not a page; rows vary only past the cap, which marks the walk partial.
-            `MATCH (n)-[r:CodeRelation]->(callee) WHERE n.id IN $frontierIds AND r.type IN $relTypes${confidenceFilter} RETURN n.id AS sourceId, callee.id AS id, callee.name AS name, labels(callee)[0] AS type, callee.filePath AS filePath, r.type AS relType, r.confidence AS confidence, r.staticGated AS staticGated, r.reason AS reason LIMIT ${IMPACT_FRONTIER_ROW_CAP + 1}`;
+            `MATCH (n)-[r:CodeRelation]->(callee) WHERE n.id IN $frontierIds AND r.type IN $relTypes${confidenceFilter} RETURN n.id AS sourceId, callee.id AS id, callee.name AS name, labels(callee) AS type, callee.filePath AS filePath, r.type AS relType, r.confidence AS confidence, r.staticGated AS staticGated, r.reason AS reason LIMIT ${IMPACT_FRONTIER_ROW_CAP + 1}`;
 
       try {
         const queryParams = {
@@ -9742,7 +9703,7 @@ export class LocalBackend {
             OPTIONAL MATCH (ep {id: p.entryPointId})
             RETURN p.id AS pId, p.heuristicLabel AS name, p.processType AS processType,
                    p.entryPointId AS entryPointId, hits, minStep, p.stepCount AS stepCount,
-                   ep.name AS epName, labels(ep)[0] AS epType, ep.filePath AS epFilePath
+                   ep.name AS epName, labels(ep) AS epType, ep.filePath AS epFilePath
                    ${params.riskIds ? ', riskHit' : ''}
             ORDER BY pId
           `,
@@ -10116,25 +10077,57 @@ export class LocalBackend {
 
     // #1858 — await the epistemic boundary probe kicked off alongside the BFS
     // above. Additive: leaves impactedCount and every existing field untouched.
-    const [targetEpistemic, beanMetadata, aopMetadata, overloadSummary] = await Promise.all([
+    const [targetEpistemic, beanMetadata, aopMetadata, traversalMetadata] = await Promise.all([
       epistemicPromise,
       beanMetadataPromise,
       aopMetadataPromise,
-      overloadMetadataPromise,
+      traversalMetadataPromise,
     ]);
-    const epistemic =
-      checkOverloads && targetEpistemic.epistemic !== undefined
-        ? mergeOverloadBoundary(
+    // Every node whose callers this walk asked for: the target, then each
+    // node it expanded. A barrier that dropped a call to any of them hid
+    // callers this result would otherwise contain.
+    const expandedNames = new Set<string>();
+    if (checkCompetingBindings) {
+      const nameById = new Map<string, string>([
+        ...seedNames,
+        [symId, String(sym.name || sym[1] || '')],
+      ]);
+      for (const item of impacted) {
+        const id = String(item.id);
+        if (!nameById.has(id)) nameById.set(id, String(item.name ?? ''));
+      }
+      for (const id of expandedOverloadIds) {
+        const name = nameById.get(id);
+        if (name) expandedNames.add(name);
+      }
+    }
+    const withCompetingBindings =
+      checkCompetingBindings && targetEpistemic.epistemic !== undefined
+        ? mergeCompetingBindingBoundary(
             { ...targetEpistemic, epistemic: targetEpistemic.epistemic },
+            probeCompetingBindingBoundaries(
+              traversalMetadata?.competingBindingDrops,
+              expandedNames,
+              {
+                traversalComplete,
+                includeTests,
+              },
+            ),
+          )
+        : targetEpistemic;
+    const epistemic =
+      checkOverloads && withCompetingBindings.epistemic !== undefined
+        ? mergeOverloadBoundary(
+            { ...withCompetingBindings, epistemic: withCompetingBindings.epistemic },
             probeOverloadBoundaries(
-              overloadSummary,
+              traversalMetadata?.unresolvedOverloads,
               expandedOverloadIds,
               direction,
               (site) => direction !== 'upstream' || includeTests || !isTestFilePath(site.filePath),
               traversalComplete,
             ),
           )
-        : targetEpistemic;
+        : withCompetingBindings;
 
     function unresolvedRiskNote(): string {
       if (typeImportsIncomplete)
@@ -10375,7 +10368,7 @@ export class LocalBackend {
       rows = await executeParameterized(
         repo.lbugPath, // pool keyed by the resolved clone's path, not the id
         `MATCH (n) WHERE n.id = $uid
-         RETURN n.id AS id, n.name AS name, n.filePath AS filePath, labels(n)[0] AS type
+         RETURN n.id AS id, n.name AS name, n.filePath AS filePath, labels(n) AS type
          LIMIT 1`,
         { uid },
       );
@@ -11552,7 +11545,7 @@ export class LocalBackend {
       `
       MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
       WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
-      RETURN DISTINCT n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
+      RETURN DISTINCT n.name AS name, labels(n) AS type, n.filePath AS filePath
       ORDER BY filePath, name, type
       LIMIT 30
     `,
@@ -11603,7 +11596,7 @@ export class LocalBackend {
       repo.lbugPath,
       `
       MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p {id: $procId})
-      RETURN n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, r.step AS step
+      RETURN n.name AS name, labels(n) AS type, n.filePath AS filePath, r.step AS step
       ORDER BY r.step
     `,
       { procId },
