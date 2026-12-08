@@ -2131,6 +2131,7 @@ describe('WikiGenerator lang-mismatch cache guard', () => {
   async function seedMeta(wikiDir: string, meta: object) {
     await fs.mkdir(wikiDir, { recursive: true });
     await fs.writeFile(path.join(wikiDir, 'meta.json'), JSON.stringify(meta));
+    await fs.writeFile(path.join(wikiDir, 'overview.md'), '# Existing overview\n');
   }
 
   it('throws an actionable error when commit matches but lang differs', async () => {

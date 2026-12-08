@@ -83,7 +83,7 @@ import {
   type PropertyLoopContext,
 } from './property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
-import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
+import { unwrapTransparentReceiver, type ElementIndexEvidence } from '../../utils/call-analysis.js';
 import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
@@ -706,6 +706,7 @@ export function emitTsScopeCaptures(
   filePath: string,
   cachedTree?: unknown,
   sourceMeta?: { scriptLanguage?: string },
+  isElementIndex?: ElementIndexEvidence,
 ): readonly CaptureMatch[] {
   const grammarPath = sourceMeta?.scriptLanguage === 'tsx' ? `${filePath}.tsx` : filePath;
   // Reuse a pre-parsed Tree when the caller passes one via `cachedTree`; a
@@ -758,6 +759,11 @@ export function emitTsScopeCaptures(
   let enumValues: EnumValues | undefined;
   let indexSignatures: IndexSignatures | undefined;
   const indexOperand = createTsIndexOperandClassifier(sourceMeta?.scriptLanguage);
+  // The operand classified here is the stronger evidence: it is checked against the
+  // container later. Where it says nothing, a provider that embeds this grammar may
+  // still refuse the subscript.
+  const indexEvidence: ElementIndexEvidence = (subscript) =>
+    indexOperand?.(subscript) ?? isElementIndex?.(subscript);
 
   for (const m of rawMatches) {
     // Group captures by their tag name. Tree-sitter strips the leading
@@ -1212,7 +1218,7 @@ export function emitTsScopeCaptures(
       grouped,
       groupedNodes['@reference.receiver'],
       literalMethodName,
-      indexOperand,
+      indexEvidence,
     );
     // Fresh allocations and receiver evidence must precede loop classification.
     capturePropertyOwner(
