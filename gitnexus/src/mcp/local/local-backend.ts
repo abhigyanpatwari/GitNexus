@@ -612,6 +612,42 @@ export const VALID_RELATION_TYPES = new Set([
   'CONSUMES_FROM',
 ]);
 
+/** Relations an impact walk follows when the caller names none. */
+const IMPACT_RELATION_TYPES = [
+  'CALLS',
+  'IMPORTS',
+  'EXTENDS',
+  'IMPLEMENTS',
+  'USES',
+  'METHOD_OVERRIDES',
+  'OVERRIDES',
+  'METHOD_IMPLEMENTS',
+] as const;
+/** The same defaults for an impact walk that starts from a UID, which leaves `USES` out. */
+const UID_IMPACT_RELATION_TYPES = IMPACT_RELATION_TYPES.filter((type) => type !== 'USES');
+
+/**
+ * The relation types an impact walk follows. A list from the caller keeps only
+ * the supported names and may end up empty: an unsupported filter selects
+ * nothing rather than everything. No list, or an empty one, selects the
+ * defaults. The legacy `OVERRIDES` name also selects `METHOD_OVERRIDES`.
+ */
+function selectRelationTypes(
+  requested: readonly string[] | undefined,
+  defaults: readonly string[],
+): { relationTypes: string[]; hasExplicitRelationTypes: boolean } {
+  const mapped = requested?.flatMap((type) =>
+    type === 'OVERRIDES' ? ['OVERRIDES', 'METHOD_OVERRIDES'] : [type],
+  );
+  if (mapped === undefined || mapped.length === 0) {
+    return { relationTypes: [...defaults], hasExplicitRelationTypes: false };
+  }
+  return {
+    relationTypes: mapped.filter((type) => VALID_RELATION_TYPES.has(type)),
+    hasExplicitRelationTypes: true,
+  };
+}
+
 /**
  * Relation types the #1858 epistemic-boundary probe keys on. Kept as
  * module-level `readonly` arrays (not Sets) because computeEpistemicBoundary
@@ -8106,37 +8142,10 @@ export class LocalBackend {
     }
 
     const maxDepth = params.maxDepth || 3;
-    // Map legacy relation type names before filtering (backward compat for OVERRIDES → METHOD_OVERRIDES)
-    const mappedRelTypes = params.relationTypes?.flatMap((t: string) =>
-      t === 'OVERRIDES' ? ['OVERRIDES', 'METHOD_OVERRIDES'] : [t],
+    const { relationTypes, hasExplicitRelationTypes } = selectRelationTypes(
+      params.relationTypes,
+      IMPACT_RELATION_TYPES,
     );
-    const hasExplicitRelationTypes = mappedRelTypes !== undefined && mappedRelTypes.length > 0;
-    const rawRelTypes =
-      mappedRelTypes && mappedRelTypes.length > 0
-        ? mappedRelTypes.filter((t: string) => VALID_RELATION_TYPES.has(t))
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'USES',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
-    const relationTypes =
-      rawRelTypes.length > 0 || hasExplicitRelationTypes
-        ? rawRelTypes
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'USES',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
     const includeTests = params.includeTests ?? false;
     const minConfidence = params.minConfidence ?? 0;
 
@@ -10331,35 +10340,7 @@ export class LocalBackend {
     const symType =
       typeof labelRaw === 'string' && labelRaw.trim().length > 0 ? labelRaw.trim() : '';
 
-    // Map legacy relation type names (backward compat for OVERRIDES → METHOD_OVERRIDES)
-    const mappedRelTypes = opts.relationTypes?.flatMap((t: string) =>
-      t === 'OVERRIDES' ? ['OVERRIDES', 'METHOD_OVERRIDES'] : [t],
-    );
-    const hasExplicitRelationTypes = mappedRelTypes !== undefined && mappedRelTypes.length > 0;
-    const rawRelTypes =
-      mappedRelTypes && mappedRelTypes.length > 0
-        ? mappedRelTypes.filter((t: string) => VALID_RELATION_TYPES.has(t))
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
-    const relationTypes =
-      rawRelTypes.length > 0 || hasExplicitRelationTypes
-        ? rawRelTypes
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
+    const { relationTypes } = selectRelationTypes(opts.relationTypes, UID_IMPACT_RELATION_TYPES);
 
     try {
       assertSymbolIdentity(sym.id ?? sym[0], uid);
