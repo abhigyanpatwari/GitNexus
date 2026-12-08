@@ -340,6 +340,8 @@ export function streamSSE<T = unknown>(
 
         const decoder = new TextDecoder();
         let buffer = '';
+        // A network chunk can end between an event's type and its data.
+        let eventType = 'message';
 
         while (true) {
           const { done, value } = await reader.read();
@@ -349,8 +351,11 @@ export function streamSSE<T = unknown>(
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
 
-          let eventType = 'message';
           for (const line of lines) {
+            if (line === '' || line === '\r') {
+              eventType = 'message';
+              continue;
+            }
             if (line.startsWith('id: ')) {
               lastEventId = line.slice(4).trim();
               continue;
@@ -819,6 +824,25 @@ export const probeBackendStatus = async (): Promise<BackendProbeStatus> => {
     return response.status === 401 ? 'unauthorized' : 'unreachable';
   } catch {
     return 'unreachable';
+  }
+};
+
+/**
+ * Check that the backend can run a query against `repo`. `/api/health` only
+ * answers liveness; this goes through `/api/query`, the same path user queries
+ * take, so a missing repo or a graph database that cannot be opened reports as
+ * unavailable. Never throws.
+ */
+export const probeQueryService = async (repo?: string): Promise<boolean> => {
+  try {
+    const response = await fetchWithTimeout(`${_backendUrl}/api/query`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cypher: 'RETURN 1', repo }),
+    });
+    return response.ok;
+  } catch {
+    return false;
   }
 };
 

@@ -150,6 +150,38 @@ freshness still has its runner-identity receipt. Intentional wire-format
 versions, including the V8 envelope and receiver-chain codec, retain their
 own compatibility rules. Preserve those checks when changing a format.
 
+## SonarQube Cloud and test coverage
+
+GitHub Actions runs the SonarQube Cloud scanner on pushes to `main` and on every pull request, including forks and documentation changes. Sonar's GitHub App publishes **SonarCloud Code Analysis**. CI Gate verifies the project, PR number, and head commit. On PRs targeting the GitNexus default branch, it also verifies that GitHub requires the check from Sonar's app. These lookups use read-only GitHub access. SpotBugs checks the Java conformance tools separately because Sonar analyses them without compiled classes.
+
+The scanner authenticates without a stored token. `SonarSource/sonarqube-auth-action` exchanges the run's OIDC token for an analysis token that Sonar issues for this project and expires after 30 minutes. Do not add a `SONAR_TOKEN` secret. [Secretless analysis](https://docs.sonarsource.com/sonarqube-cloud/analyzing-source-code/ci-based-analysis/secretless-analysis)
+
+| Workflow                 | Runs on                                 | Role                                                                                           |
+| ------------------------ | --------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `sonarqube-analysis.yml` | `pull_request`, `push` to `main`        | Scans branches of this repository and `main`. For a fork it only completes.                    |
+| `sonarqube-fork.yml`     | `workflow_run` after the workflow above | Scans a fork's pull request from the default branch, where an OIDC token is available.         |
+| `sonarqube.yml`          | called by both                          | The scan job. It reads the analysed revision as data and installs, builds and runs none of it. |
+
+GitHub does not give a fork's `pull_request` run an OIDC token. A fork PR is therefore analysed after its **SonarQube** run completes, which for a first-time contributor is after a maintainer approves the run. `sonarqube-fork.yml` resolves the pull request from `workflow_run.head_repository`, `head_branch` and `head_sha`, skips a head that has moved, and takes `sonar-project.properties` from the default branch. `actions/checkout` refuses fork pull request code in a `workflow_run` job by default; the scan job's checkout sets `allow-unsafe-pr-checkout` for that caller only, which is acceptable because the job never executes what it checks out. The scan fails on a symbolic link that resolves outside the checkout, because the scanner uploads what it reads. A fork PR opened before these workflows reached `main` has no **SonarQube** run yet: it is analysed on its next push, branch update or reopen.
+
+GitHub Actions enforces the selected packages' Vitest thresholds and an 80% changed-code coverage threshold across the instrumented CLI and web sources. PRs publish the available package-relative reports in the **lcov** artifact, including when a threshold fails. Releases publish their reports in **coverage-reports**. Sonar imports no coverage report, and the project's quality gate has no coverage condition.
+
+### Settings outside this repository
+
+1. In SonarQube Cloud, **Automatic Analysis** stays off for the project. Sonar accepts one analysis method per project, and Automatic Analysis runs out of memory on this repository. [GitNexus analysis settings](https://sonarcloud.io/project/analysis_method?id=abhigyanpatwari_GitNexus)
+2. A Sonar organization administrator enables **Secretless analysis for GitHub Actions** under Organization settings → Analysis. "Access denied" in the **Authenticate to SonarQube Cloud** step means it is off.
+3. The `main` ruleset requires **SonarCloud Code Analysis** with **SonarQube Cloud** as its expected source (GitHub App ID `12526`). This lets GitHub enforce Sonar's result even on a PR that edits CI Gate. The following read-only command prints `true`. [Main branch ruleset](https://github.com/abhigyanpatwari/GitNexus/rules/16106945)
+
+```bash
+gh api repos/abhigyanpatwari/GitNexus/rules/branches/main --paginate --slurp |
+  jq -e 'any(.[][] | select(.type == "required_status_checks") | .parameters.required_status_checks[];
+             .context == "SonarCloud Code Analysis" and .integration_id == 12526)'
+```
+
+### Analysis scope
+
+`sonar-project.properties` holds the scope for source files, tests and duplication. A value there replaces the same setting under **Administration → General Settings → Analysis Scope**, so change the file, not the project settings. Both roots are `.` because GitNexus has dedicated test directories and also keeps tests beside production code. Every pattern in `sonar.test.inclusions` is repeated in `sonar.exclusions`, which keeps a file out of the source set once it is a test. A PR from a branch of this repository is scanned with its own copy of the file, so a scope change shows its effect before it merges.
+
 ## GitHub Actions — Concurrency Convention
 
 Every workflow under `.github/workflows/` MUST declare a top-level `concurrency:` block using this convention:
@@ -159,7 +191,7 @@ Every workflow under `.github/workflows/` MUST declare a top-level `concurrency:
   - Per-PR scope (for `issue_comment`, `pull_request_review*`, `pull_request` meta events): `${{ github.workflow }}-${{ github.event.pull_request.number || github.event.issue.number }}`
   - `workflow_run` scope (e.g. `ci-report.yml`): `${{ github.workflow }}-${{ github.event.workflow_run.pull_requests[0].number || format('{0}/{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}` — the fork fallback must be stable across reruns (never `workflow_run.id`, which is per-run-unique and defeats serialization).
   - Global single-slot (manual dispatch utilities): `${{ github.workflow }}`
-  - **Reusable workflows invoked via `workflow_call`:** do NOT use `${{ github.workflow }}` in the group key — in called-workflow context its evaluation is ambiguous and can resolve to the caller's name, which would deadlock against the caller's own group. Use a hardcoded literal prefix and a `github.event_name`-aware expression that falls through to `github.run_id` for reusable invocations (see `ci.yml` for the canonical form). Approved literal prefixes: `CI-` (`ci.yml`) and `docker-build-push-` (`docker.yml`). The `check-workflow-concurrency.py` validation script must be updated whenever a new approved literal prefix is added.
+  - **Reusable workflows invoked via `workflow_call`:** do NOT use `${{ github.workflow }}` in the group key — in called-workflow context its evaluation is ambiguous and can resolve to the caller's name, which would deadlock against the caller's own group. Use a hardcoded literal prefix and a `github.event_name`-aware expression that falls through to `github.run_id` for reusable invocations (see `ci.yml` for the canonical form). The approved prefixes are `CI-` (`ci.yml`), `docker-build-push-` (`docker.yml`), and `java-static-analysis-` (`java-static-analysis.yml`). The `check-workflow-concurrency.py` validation script must be updated whenever a new approved literal prefix is added.
   - **Shared EC2 resource:** `gitnexus-skill-evolution.yml` and `release-evaluation.yml` use the exact group `gitnexus-evolution-runner` with `cancel-in-progress: false`. They must serialize startup, paid work and hosted shutdown across both workflows. This exception is limited to those two files.
   - **Merge queue (`merge_group`)**: when this event is added, use `${{ github.workflow }}-${{ github.event.merge_group.head_ref }}` with `cancel-in-progress: false` (every queue entry is a distinct ref; never cancel).
 - **`cancel-in-progress` policy:**
