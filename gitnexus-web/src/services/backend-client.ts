@@ -931,11 +931,11 @@ export const fetchGraph = async (
       return await parseNdjsonGraphResponse(response, onProgress, opts?.maxNodes, opts?.maxEdges);
     }
 
-    if (!opts?.onProgress || !response.body) {
+    if (!response.body) {
       return (await response.json()) as { nodes: GraphNode[]; relationships: GraphRelationship[] };
     }
 
-    // Streaming download with progress
+    // Every chunk restarts the idle timer, including downloads without a progress callback.
     const contentLength = response.headers.get('Content-Length');
     const total = contentLength ? parseInt(contentLength, 10) : null;
     const reader = response.body.getReader();

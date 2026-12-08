@@ -219,10 +219,14 @@ describe('fetchGraph download timeouts (#705)', () => {
     vi.useRealTimers();
   });
 
-  /** Sends one node row every `everyMs` until `rows` are out, then closes the
-   * body (or leaves it open when `stall`). Like real fetch, an abort errors the
-   * body with the signal's reason. */
-  const streamingFetch = (rows: number, everyMs: number, stall = false) =>
+  const nodeRows = (count: number) => Array.from({ length: count }, (_, i) => nodeLine(i));
+
+  /** An abort errors the body with the signal's reason, just as fetch does. */
+  const streamingFetch = (
+    chunks: string[],
+    everyMs: number,
+    { stall = false, contentType = 'application/x-ndjson' } = {},
+  ) =>
     vi.fn((_url: string, init?: RequestInit) => {
       const signal = init?.signal;
       const encoder = new TextEncoder();
@@ -230,8 +234,9 @@ describe('fetchGraph download timeouts (#705)', () => {
         start(controller) {
           let sent = 0;
           const timer = setInterval(() => {
-            if (sent < rows) {
-              controller.enqueue(encoder.encode(nodeLine(sent++)));
+            if (sent < chunks.length) {
+              controller.enqueue(encoder.encode(chunks[sent]));
+              sent++;
               return;
             }
             clearInterval(timer);
@@ -246,7 +251,7 @@ describe('fetchGraph download timeouts (#705)', () => {
       return Promise.resolve(
         new Response(body, {
           status: 200,
-          headers: { 'Content-Type': 'application/x-ndjson' },
+          headers: { 'Content-Type': contentType },
         }),
       );
     });
@@ -262,7 +267,7 @@ describe('fetchGraph download timeouts (#705)', () => {
   };
 
   it('finishes a download that keeps streaming rows past 120 s', async () => {
-    vi.stubGlobal('fetch', streamingFetch(30, 10_000));
+    vi.stubGlobal('fetch', streamingFetch(nodeRows(30), 10_000));
 
     const result = settle(fetchGraph('big-repo'));
     await vi.advanceTimersByTimeAsync(310_000);
@@ -271,8 +276,19 @@ describe('fetchGraph download timeouts (#705)', () => {
     expect(result.value?.nodes).toHaveLength(30);
   });
 
+  it('finishes a slow JSON download without a progress subscriber', async () => {
+    const chunks = ['{"nodes":', '[],', '"relationships":', '[]}'];
+    vi.stubGlobal('fetch', streamingFetch(chunks, 50_000, { contentType: 'application/json' }));
+
+    const result = settle(fetchGraph('big-repo'));
+    await vi.advanceTimersByTimeAsync(250_000);
+
+    expect(result.error).toBeUndefined();
+    expect(result.value).toEqual({ nodes: [], relationships: [] });
+  });
+
   it('fails with a timeout BackendError when the stream stops sending data', async () => {
-    vi.stubGlobal('fetch', streamingFetch(3, 1_000, true));
+    vi.stubGlobal('fetch', streamingFetch(nodeRows(3), 1_000, { stall: true }));
 
     const result = settle(fetchGraph('big-repo'));
     // The last row arrives at 3 s; the idle limit runs from there.
@@ -285,7 +301,7 @@ describe('fetchGraph download timeouts (#705)', () => {
   });
 
   it('leaves caller cancellation as an AbortError', async () => {
-    vi.stubGlobal('fetch', streamingFetch(10, 1_000));
+    vi.stubGlobal('fetch', streamingFetch(nodeRows(10), 1_000));
     const controller = new AbortController();
 
     const result = settle(fetchGraph('big-repo', { signal: controller.signal }));
