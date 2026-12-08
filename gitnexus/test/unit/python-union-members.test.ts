@@ -22,6 +22,9 @@ describe('pythonUnionMembers', () => {
     ['Optional[Union[AsyncServer, SyncServer]]', ['AsyncServer', 'SyncServer']],
     ['typing.Optional[AsyncServer | SyncServer]', ['AsyncServer', 'SyncServer']],
     ['Сервер | caféServer', ['Сервер', 'caféServer']],
+    // A combining mark after the letter (decomposed é) and a digit are identifier parts.
+    ['Cafe\u0301 | Server2', ['Cafe\u0301', 'Server2']],
+    ['typing.Union[_Private, Cafe\u0301]', ['_Private', 'Cafe\u0301']],
   ])('splits %s into its arms', (spelling, arms) => {
     expect(pythonUnionMembers(spelling, (name) => typingImports.get(name))).toEqual(arms);
   });
@@ -97,6 +100,9 @@ describe('pythonUnionMembers', () => {
     'User | list[Admin]',
     'Union[User, list[Admin]]',
     'Callable[[int], User]',
+    // A mark or a digit cannot start an identifier.
+    '\u0301Cafe | Server',
+    '2Server | Other',
     '',
   ])('declines %s', (spelling) => {
     expect(pythonUnionMembers(spelling)).toBeUndefined();
