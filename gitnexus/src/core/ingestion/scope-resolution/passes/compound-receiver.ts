@@ -939,6 +939,108 @@ export interface IndexedElement {
   readonly definition?: SymbolDefinition;
 }
 
+type IndexStepOptions = Pick<
+  ResolveCompoundReceiverOptions,
+  | 'elementTypeOf'
+  | 'indexedTypeName'
+  | 'subscriptMemberName'
+  | 'resolveIndexedMember'
+  | 'subscriptSite'
+  | 'lookupOwnedMethods'
+  | 'indexedTypeVisible'
+  | 'qualifiedTypeLookupSpelling'
+  | 'namespaceMemberVisible'
+>;
+
+/** The named type decides nothing: the written spelling answers as before. */
+const STANDARD_READING = 'standard-reading';
+
+function elementFromSpelling(
+  declared: string,
+  declaredAtScope: ScopeId,
+  options: Pick<IndexStepOptions, 'elementTypeOf'>,
+): IndexedElement | undefined {
+  const element = options.elementTypeOf?.(declared, { kind: 'index' });
+  return element === undefined ? undefined : { spelling: element, scope: declaredAtScope };
+}
+
+/** The types declared under exactly this name (a nested `Outer.Array` is not an
+ *  `Array`) that the language lets this file see. */
+function visibleDeclaredTypeElement(
+  typeName: string,
+  declaredAtScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: IndexStepOptions,
+): IndexedElement | undefined | typeof STANDARD_READING {
+  const visible = options.indexedTypeVisible;
+  const declaredTypes = [...scopes.qualifiedNames.get(typeName)]
+    .map((id) => scopes.defs.get(id))
+    .filter(
+      (candidate): candidate is SymbolDefinition =>
+        candidate !== undefined &&
+        isClassLike(candidate.type) &&
+        (visible === undefined || visible(declaredAtScope, candidate)),
+    );
+  const [only] = declaredTypes;
+  if (only === undefined) return STANDARD_READING;
+  return declaredTypes.length === 1 && visible !== undefined
+    ? subscriptElement(only, declaredAtScope, scopes, index, options)
+    : undefined;
+}
+
+function namedTypeElement(
+  typeName: string,
+  declared: string,
+  declaredAtScope: ScopeId,
+  position: TypeRef['lookupPosition'],
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: IndexStepOptions,
+): IndexedElement | undefined | typeof STANDARD_READING {
+  const ref: TypeRef = {
+    rawName: typeName,
+    declaredSpelling: declared,
+    declaredAtScope,
+    lookupPosition: position,
+    source: 'annotation',
+  };
+  const origin = options.qualifiedTypeLookupSpelling?.(ref, scopes);
+  const originName = typeof origin === 'string' ? origin : origin?.spelling;
+  // Qualification can establish a standard head which no program declaration
+  // can replace. Read its argument from the original annotation.
+  if (originName !== undefined && options.indexedTypeName?.(originName) === undefined) {
+    return STANDARD_READING;
+  }
+  const qualified =
+    origin === undefined
+      ? undefined
+      : classOfQualifiedTypeSpelling(
+          ref,
+          scopes,
+          () => origin,
+          { purpose: 'type', position },
+          options.namespaceMemberVisible,
+        );
+  if (qualified !== undefined) {
+    return qualified === null
+      ? undefined
+      : subscriptElement(qualified, declaredAtScope, scopes, index, options);
+  }
+  const bound = findClassBindingInScope(declaredAtScope, typeName, scopes, undefined, {
+    purpose: 'type',
+    position,
+    uniqueQualifiedNameFallback: false,
+  });
+  if (bound !== undefined) {
+    return reachesNestedType(bound, declaredAtScope, scopes, index)
+      ? subscriptElement(bound, declaredAtScope, scopes, index, options)
+      : undefined;
+  }
+  if (typeName.includes('.')) return undefined;
+  return visibleDeclaredTypeElement(typeName, declaredAtScope, scopes, index, options);
+}
+
 /**
  * The element an index step reads off a position whose declared type is
  * `declared` (#4461).
@@ -973,84 +1075,22 @@ export function elementOfIndexStep(
   position: TypeRef['lookupPosition'],
   scopes: ScopeResolutionIndexes,
   index: WorkspaceResolutionIndex,
-  options: Pick<
-    ResolveCompoundReceiverOptions,
-    | 'elementTypeOf'
-    | 'indexedTypeName'
-    | 'subscriptMemberName'
-    | 'resolveIndexedMember'
-    | 'subscriptSite'
-    | 'lookupOwnedMethods'
-    | 'indexedTypeVisible'
-    | 'qualifiedTypeLookupSpelling'
-    | 'namespaceMemberVisible'
-  >,
+  options: IndexStepOptions,
 ): IndexedElement | undefined {
-  const fromSpelling = (): IndexedElement | undefined => {
-    const element = options.elementTypeOf?.(declared, { kind: 'index' });
-    return element === undefined ? undefined : { spelling: element, scope: declaredAtScope };
-  };
   const typeName = options.indexedTypeName?.(declared);
   if (typeName !== undefined) {
-    const ref: TypeRef = {
-      rawName: typeName,
-      declaredSpelling: declared,
+    const named = namedTypeElement(
+      typeName,
+      declared,
       declaredAtScope,
-      lookupPosition: position,
-      source: 'annotation',
-    };
-    const origin = options.qualifiedTypeLookupSpelling?.(ref, scopes);
-    const originName = typeof origin === 'string' ? origin : origin?.spelling;
-    // Qualification can establish a standard head which no program declaration
-    // can replace. Read its argument from the original annotation.
-    if (originName !== undefined && options.indexedTypeName?.(originName) === undefined) {
-      return fromSpelling();
-    }
-    const qualified =
-      origin === undefined
-        ? undefined
-        : classOfQualifiedTypeSpelling(
-            ref,
-            scopes,
-            () => origin,
-            { purpose: 'type', position },
-            options.namespaceMemberVisible,
-          );
-    if (qualified !== undefined) {
-      return qualified === null
-        ? undefined
-        : subscriptElement(qualified, declaredAtScope, scopes, index, options);
-    }
-    const bound = findClassBindingInScope(declaredAtScope, typeName, scopes, undefined, {
-      purpose: 'type',
       position,
-      uniqueQualifiedNameFallback: false,
-    });
-    if (bound !== undefined) {
-      return reachesNestedType(bound, declaredAtScope, scopes, index)
-        ? subscriptElement(bound, declaredAtScope, scopes, index, options)
-        : undefined;
-    }
-    if (typeName.includes('.')) return undefined;
-    // Types declared under exactly this name (a nested `Outer.Array` is not an
-    // `Array`) that the language lets this file see.
-    const visible = options.indexedTypeVisible;
-    const declaredTypes = [...scopes.qualifiedNames.get(typeName)]
-      .map((id) => scopes.defs.get(id))
-      .filter(
-        (candidate): candidate is SymbolDefinition =>
-          candidate !== undefined &&
-          isClassLike(candidate.type) &&
-          (visible === undefined || visible(declaredAtScope, candidate)),
-      );
-    const [only] = declaredTypes;
-    if (only !== undefined) {
-      return declaredTypes.length === 1 && visible !== undefined
-        ? subscriptElement(only, declaredAtScope, scopes, index, options)
-        : undefined;
-    }
+      scopes,
+      index,
+      options,
+    );
+    if (named !== STANDARD_READING) return named;
   }
-  return fromSpelling();
+  return elementFromSpelling(declared, declaredAtScope, options);
 }
 
 /**
