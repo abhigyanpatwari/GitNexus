@@ -41,4 +41,15 @@ describe('resolveWorkerPoolOptions', () => {
     expect(options.subBatchIdleTimeoutMs).toBe(7000);
     expect(options.subBatchMaxBytes).toBe(8192);
   });
+
+  it('caps the idle timeout at the largest delay setTimeout honours', () => {
+    // `analyze --worker-timeout 2147484` sets 2147484000 ms; setTimeout would
+    // overflow and fire after 1 ms, timing out every job at once.
+    process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS = '2147484000';
+    expect(resolveWorkerPoolOptions().subBatchIdleTimeoutMs).toBe(0x7fffffff);
+
+    expect(resolveWorkerPoolOptions({ subBatchIdleTimeoutMs: 1e12 }).subBatchIdleTimeoutMs).toBe(
+      0x7fffffff,
+    );
+  });
 });
