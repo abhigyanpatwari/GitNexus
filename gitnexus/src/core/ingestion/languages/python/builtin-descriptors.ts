@@ -198,20 +198,56 @@ export function pythonWrittenScope(scope: SyntaxNode | null, name: string): Synt
   return null;
 }
 
-/** Value bindings (including deletion) owned by this scope, in source order.
- * Reuse the descriptor classifier so constructor ownership observes the same
- * imports, pattern captures, and nested-scope boundaries as decorator lookup. */
-export function pythonValueBindingsInScope(scope: SyntaxNode, name: string): SyntaxNode[] {
-  return scope.descendantsOfType('identifier').filter((node) => {
-    if (node.text !== name || scopeOf(node)?.id !== scope.id || bindingOf(node) === null) {
-      return false;
+interface ValueBindingIndex {
+  readonly identifiers: Map<string, SyntaxNode[]>;
+  readonly scoped: Map<string, ReadonlyMap<number, readonly SyntaxNode[]>>;
+}
+
+const valueBindingTrees = new WeakMap<SyntaxNode['tree'], ValueBindingIndex>();
+
+/** Group identifiers in source order once, then classify only names that are queried. */
+function valueBindingIndex(tree: SyntaxNode['tree']): ValueBindingIndex {
+  const cached = valueBindingTrees.get(tree);
+  if (cached !== undefined) return cached;
+  const identifiers = new Map<string, SyntaxNode[]>();
+  for (const node of tree.rootNode.descendantsOfType('identifier')) {
+    const name = node.text;
+    const list = identifiers.get(name);
+    if (list === undefined) identifiers.set(name, [node]);
+    else list.push(node);
+  }
+  const index: ValueBindingIndex = { identifiers, scoped: new Map() };
+  valueBindingTrees.set(tree, index);
+  return index;
+}
+
+/** A bare annotation leaves the current value intact, and a wildcard pattern binds no value. */
+function isPythonValueBinding(node: SyntaxNode): boolean {
+  if (bindingOf(node) === null) return false;
+  const parent = node.parent;
+  if (parent?.type === 'assignment' && parent.childForFieldName('right') === null) return false;
+  return node.text !== '_' || !inCasePattern(node);
+}
+
+/** Value bindings, including deletion, in this lexical scope and source order. */
+export function pythonValueBindingsInScope(scope: SyntaxNode, name: string): readonly SyntaxNode[] {
+  const index = valueBindingIndex(scope.tree);
+  let scoped = index.scoped.get(name);
+  if (scoped === undefined) {
+    const rows = new Map<number, SyntaxNode[]>();
+    const moduleId = scope.tree.rootNode.id;
+    for (const node of index.identifiers.get(name) ?? []) {
+      if (!isPythonValueBinding(node)) continue;
+      const id = scopeOf(node)?.id ?? moduleId;
+      const owned = rows.get(id);
+      if (owned === undefined) rows.set(id, [node]);
+      else owned.push(node);
     }
-    // A bare annotation does not replace the current value.
-    if (node.parent?.type === 'assignment' && node.parent.childForFieldName('right') === null) {
-      return false;
-    }
-    return name !== '_' || !inCasePattern(node);
-  });
+    index.identifiers.delete(name);
+    index.scoped.set(name, rows);
+    scoped = rows;
+  }
+  return scoped.get(scope.id) ?? [];
 }
 
 const bindingsByTree = new WeakMap<object, ReadonlyMap<string, readonly NameBinding[]>>();
