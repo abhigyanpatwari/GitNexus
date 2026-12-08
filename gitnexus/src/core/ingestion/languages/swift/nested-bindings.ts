@@ -170,11 +170,20 @@ function bindingValue(identifier: SyntaxNode, owner: SyntaxNode, parameter: Para
   };
 }
 
+/** `await f()`, `try f()`, `try? await f()` initialize from the call `f()`. */
+function unwrapEffects(value: SyntaxNode | null): SyntaxNode | null {
+  let node = value;
+  while (node?.type === 'await_expression' || node?.type === 'try_expression') {
+    node = node.childForFieldName('expr');
+  }
+  return node;
+}
+
 function hasCapturedPropertyType(owner: SyntaxNode): boolean {
   return (
     owner.type === 'property_declaration' &&
     (owner.namedChildren.some((child) => child.type === 'type_annotation') ||
-      owner.childForFieldName('value')?.type === 'call_expression')
+      unwrapEffects(owner.childForFieldName('value'))?.type === 'call_expression')
   );
 }
 
