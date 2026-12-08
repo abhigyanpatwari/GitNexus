@@ -4,8 +4,8 @@
  *
  * GraphNode startLine/endLine are stored 0-based (the tree-sitter convention;
  * see ingestion/utils/line-base.ts). Human/LLM-facing tools (context, query,
- * impact) add 1 at the response boundary so the numbers line up with editors /
- * `sed`; the raw `cypher` passthrough stays 0-based and is documented.
+ * impact, trace) add 1 at the response boundary so the numbers line up with
+ * editors / `sed`; the raw `cypher` passthrough stays 0-based and is documented.
  *
  * One shared LadybugDB (with FTS) backs every case so query()'s BM25 path is
  * exercised without a second full DB+FTS setup.
@@ -44,6 +44,15 @@ const SEED = [
   `CREATE (f:Function {id:'Function:src/a.ts:DupFn', name:'DupFn', filePath:'src/a.ts', startLine:41, endLine:50, content:'function DupFn() {}', description:''})`,
   `CREATE (f:Function {id:'Function:src/b.ts:DupFn', name:'DupFn', filePath:'src/b.ts', startLine:7, endLine:12, content:'function DupFn() {}', description:''})`,
   `CREATE (c:Class {id:'Class:src/svc.ts:Zqxwvbm', name:'Zqxwvbm', filePath:'src/svc.ts', startLine:41, endLine:58, content:'class Zqxwvbm zqxwvbmtoken', description:'zqxwvbmtoken service'})`,
+  // A call chain for trace(): TraceTop (the file's first line, stored 0) calls
+  // TraceMid (stored 9), which calls TraceEnd (stored 41). Nothing reaches
+  // TraceIsland (stored 70), so a trace to it ends in no_path at TraceEnd.
+  `CREATE (f:Function {id:'Function:src/trace.ts:TraceTop', name:'TraceTop', filePath:'src/trace.ts', startLine:0, endLine:2, content:'function TraceTop() {}', description:''})`,
+  `CREATE (f:Function {id:'Function:src/trace.ts:TraceMid', name:'TraceMid', filePath:'src/trace.ts', startLine:9, endLine:12, content:'function TraceMid() {}', description:''})`,
+  `CREATE (f:Function {id:'Function:src/trace.ts:TraceEnd', name:'TraceEnd', filePath:'src/trace.ts', startLine:41, endLine:58, content:'function TraceEnd() {}', description:''})`,
+  `CREATE (f:Function {id:'Function:src/trace.ts:TraceIsland', name:'TraceIsland', filePath:'src/trace.ts', startLine:70, endLine:72, content:'function TraceIsland() {}', description:''})`,
+  `MATCH (a:Function {id:'Function:src/trace.ts:TraceTop'}), (b:Function {id:'Function:src/trace.ts:TraceMid'}) CREATE (a)-[:CodeRelation {type:'CALLS', confidence:1.0, reason:'direct', step:0}]->(b)`,
+  `MATCH (a:Function {id:'Function:src/trace.ts:TraceMid'}), (b:Function {id:'Function:src/trace.ts:TraceEnd'}) CREATE (a)-[:CodeRelation {type:'CALLS', confidence:1.0, reason:'direct', step:0}]->(b)`,
 ];
 
 let backend: LocalBackend;
@@ -91,6 +100,31 @@ withTestLbugDB(
         expect(sym).toBeDefined();
         expect(sym!.startLine).toBe(42); // 41 + 1, converted exactly once
         expect(sym!.endLine).toBe(59); // 58 + 1
+      });
+
+      it('trace() reports 1-based lines on both endpoints and every hop', async () => {
+        const result = await backend.callTool('trace', { from: 'TraceTop', to: 'TraceEnd' });
+        expect(result.status).toBe('ok');
+        expect(result.from.startLine).toBe(1); // stored 0-based 0 -> display 1
+        expect(result.to.startLine).toBe(42); // stored 0-based 41 -> display 42
+        const hopLines = (result.hops as Array<{ startLine: number }>).map((h) => h.startLine);
+        expect(hopLines).toEqual([1, 10, 42]); // each converted exactly once
+      });
+
+      it('trace() no_path reports the furthest symbol 1-based', async () => {
+        const result = await backend.callTool('trace', { from: 'TraceTop', to: 'TraceIsland' });
+        expect(result.status).toBe('no_path');
+        expect(result.to.startLine).toBe(71); // stored 0-based 70 -> display 71
+        expect(result.furthest).toMatchObject({ name: 'TraceEnd', startLine: 42 });
+      });
+
+      it('trace() ambiguous candidates report 1-based startLine and endLine', async () => {
+        const result = await backend.callTool('trace', { from: 'DupFn', to: 'TraceEnd' });
+        expect(result.status).toBe('ambiguous');
+        const cand = (
+          result.candidates as Array<{ filePath: string; startLine: number; endLine: number }>
+        ).find((c) => c.filePath === 'src/a.ts');
+        expect(cand).toMatchObject({ startLine: 42, endLine: 51 }); // stored 41..50
       });
 
       it('raw cypher returns the stored 0-based value unchanged', async () => {
