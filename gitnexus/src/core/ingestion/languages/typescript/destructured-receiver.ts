@@ -60,6 +60,13 @@ function unsafeProjection(
   return false;
 }
 
+/**
+ * Refuses a receiver only when it is a local bound by a destructured formal of
+ * its declaring scope: `lexicalNames` is captured for those formals alone
+ * (`captureDestructuredParamNames`). Every other receiver, and every receiver in
+ * a file with no destructured parameter, returns false at the first check,
+ * before any guard fact is read.
+ */
 export const suppressDestructuredReceiver: Lookup = (binding, ctx) => {
   const name = ctx.site.explicitReceiver?.name;
   if (!name || !ctx.scopes.scopeTree.getScope(binding.declaredAtScope)?.lexicalNames?.has(name))

@@ -858,3 +858,56 @@ function restPattern(x, ...[item]) { return item.ping(); }
     );
   });
 });
+
+describe('nullable receivers that are not destructured parameters', () => {
+  const nullableCallers = `
+export function guardedLocal(): void { const u: User | null = find(); if (u) u.save(); }
+export function guardClause(u: User | null): void { if (!u) return; u.save(); }
+export function unguarded(u: User | null): void { u.save(); }
+export function viaAnd(u: User | null): void { u && u.save(); }
+export function optional(u: User | null): void { u?.save(); }
+export function undef(u: User | undefined): void { u.save(); }
+`;
+  const mixedSource = `
+export class User { save(): void {} }
+export class Other { save(): void {} }
+function find(): User | null { return null; }
+${nullableCallers}
+export function guardedDestructured({ y }: { y: User | null }): void { if (y) y.save(); }
+export function unguardedDestructured({ y }: { y: User | null }): void { y.save(); }
+`;
+  const plainSource = mixedSource.split('\nexport function guardedDestructured')[0];
+  const result = useFixture('destructured-params', {
+    'plain.ts': plainSource,
+    'mixed.ts': mixedSource,
+  });
+
+  it.each(['plain.ts', 'mixed.ts'])(
+    'keeps every nullable local and plain parameter of %s resolved, guarded or not',
+    (file) => {
+      for (const caller of [
+        'guardedLocal',
+        'guardClause',
+        'unguarded',
+        'viaAnd',
+        'optional',
+        'undef',
+      ]) {
+        const targets = getRelationships(result(), 'CALLS')
+          .filter((edge) => edge.source === caller && edge.rel.sourceId.includes(file))
+          .map((edge) => edge.rel.targetId);
+        expect(targets).toContain(`Method:${file}:User.save#0`);
+      }
+    },
+  );
+
+  it('refuses only the unguarded nullable destructured local', () => {
+    const targets = (caller: string): string[] => methodTargets(result(), caller);
+    expect(targets('guardedDestructured')).toEqual(['Method:mixed.ts:User.save#0']);
+    expect(targets('unguardedDestructured')).toEqual([]);
+    const line =
+      mixedSource.split('\n').findIndex((text) => text.includes('function unguardedDestructured')) +
+      1;
+    expectRefusal(result(), 'mixed.ts', line, 'save', 'receiver-unresolved');
+  });
+});
