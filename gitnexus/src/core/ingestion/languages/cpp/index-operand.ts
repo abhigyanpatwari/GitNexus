@@ -222,14 +222,20 @@ function namesConcreteClass(
   );
 }
 
+/** Drop trailing `&` characters and the whitespace before them. A plain scan:
+ * the `\s*&+$` regex rescans every whitespace or `&` run quadratically. */
+export function stripCppReferences(type: string): string {
+  let end = type.length;
+  while (end > 0 && type[end - 1] === '&') end--;
+  return end === type.length ? type : type.slice(0, end).trimEnd();
+}
+
 export function incompatibleCppKey(
   container: string,
   via: Extract<ElementAccessRoute, { kind: 'index' }>,
 ): boolean {
   if (via.operand === undefined) return false;
-  const type = stripCppSpecifiers(via.operand.value)
-    .replace(/\s*&+$/, '')
-    .trim();
+  const type = stripCppReferences(stripCppSpecifiers(via.operand.value)).trim();
   const nullType = type === 'std::nullptr_t' && !hasCppStdShadow(via);
   const pointer = type.endsWith('*') || type === 'nullptr' || nullType;
   if (container.endsWith('*')) return pointer || FLOATING.test(type);

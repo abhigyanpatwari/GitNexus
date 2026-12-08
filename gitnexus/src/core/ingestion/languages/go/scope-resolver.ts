@@ -22,9 +22,27 @@ import { resolveGoImportBinding } from './import-binding.js';
 import { captureGoWorkspaceConfig, loadGoWorkspaceConfig } from './workspace-config.js';
 import { emitMethodOwnerEdges } from '../../scope-resolution/graph-bridge/ownership.js';
 
-/** Slice `[]T` and array `[N]T` / `[...]T` → the element spelling. Hoisted —
- *  a literal inside the hook would mint a fresh RegExp per folded subscript. */
-const GO_SLICE_ELEMENT_RE = /^\[([^\]]*)\]\s*(.+)$/;
+const LINE_TERMINATOR_RE = /[\n\r\u2028\u2029]/;
+
+/**
+ * Slice `[]T` and array `[N]T` / `[...]T` → the bracket text and the element
+ * spelling. Scanned by hand: the equivalent `^\[([^\]]*)\]\s*(.+)$` regex
+ * backtracks quadratically on long whitespace runs. Same strings, same
+ * captures: the element is the text after the first `]` and its leading
+ * whitespace, or — when only whitespace follows — the last whitespace char.
+ */
+export function matchGoSliceElement(
+  type: string,
+): { readonly bracket: string; readonly element: string } | undefined {
+  if (!type.startsWith('[')) return undefined;
+  const close = type.indexOf(']');
+  if (close < 0) return undefined;
+  const rest = type.slice(close + 1);
+  const first = rest.search(/\S/);
+  const element = first < 0 ? rest.slice(-1) : rest.slice(first);
+  if (element === '' || LINE_TERMINATOR_RE.test(element)) return undefined;
+  return { bracket: type.slice(1, close), element };
+}
 
 export const goScopeResolver: ScopeResolver = {
   language: SupportedLanguages.Go,
@@ -83,10 +101,10 @@ export const goScopeResolver: ScopeResolver = {
     if (t.startsWith('map[')) {
       return goMapValueType(t, (key) => permitsGoIndex(via, key), via.rejectOperand);
     }
-    const slice = GO_SLICE_ELEMENT_RE.exec(t);
-    if (slice === null) return undefined;
-    if (!permitsGoIndex(via, undefined, slice[1])) return via.rejectOperand?.();
-    return slice[2].trim();
+    const slice = matchGoSliceElement(t);
+    if (slice === undefined) return undefined;
+    if (!permitsGoIndex(via, undefined, slice.bracket)) return via.rejectOperand?.();
+    return slice.element.trim();
   },
 
   buildMro: (graph, parsedFiles, nodeLookup) =>
