@@ -773,11 +773,22 @@ const URI_SCOPE_BOUNDARIES = new Set([
   'lambda_expression',
 ]);
 
-function eligibleUriInitializer(type: string | null, value: Parser.SyntaxNode | null): boolean {
+function eligibleUriInitializer(
+  type: string | null,
+  value: Parser.SyntaxNode | null,
+  isFinal: boolean,
+): boolean {
   if (!value) return false;
   if (type === 'URI' || type === 'HttpUrl') return true;
+  if (type !== 'String' && type !== 'var') return false;
+  // A `final` String initialised with a literal is a constant variable (JLS 4.12.4).
   // An ordinary string local can be a runtime URL; require evidence of construction.
-  return (type === 'String' || type === 'var') && value.type !== 'string_literal';
+  return isFinal || value.type !== 'string_literal';
+}
+
+function isFinalDeclaration(declaration: Parser.SyntaxNode): boolean {
+  const modifiers = declaration.namedChildren.find((child) => child.type === 'modifiers');
+  return modifiers?.children.some((child) => child.type === 'final') ?? false;
 }
 
 /**
@@ -788,11 +799,16 @@ function eligibleUriInitializer(type: string | null, value: Parser.SyntaxNode | 
  */
 export function collectScopeUriVars(
   scopeNode: Parser.SyntaxNode,
-  resolveInitializer: JavaArgResolver,
+  resolveInitializer: (
+    node: Parser.SyntaxNode,
+    finals: ReadonlyMap<string, string>,
+  ) => string | null,
   fallbackVars?: ReadonlyMap<string, string>,
 ): Map<string, string> {
   const vars = new Map<string, string>();
   const poisoned = new Set<string>();
+  // Constant variables (JLS 4.12.4) read by a later initializer while the scope is collected.
+  const finals = new Map<string, string>();
 
   const isControlFlowBranch = (n: Parser.SyntaxNode): boolean =>
     n.type === 'if_statement' ||
@@ -809,20 +825,27 @@ export function collectScopeUriVars(
     if (!name) return;
     poisoned.add(name);
     vars.delete(name);
+    finals.delete(name);
   }
 
   function recordDeclaration(declaration: Parser.SyntaxNode, inBranch: boolean): void {
     const type = simpleTypeName(declaration.childForFieldName('type'));
+    const isFinal = isFinalDeclaration(declaration);
     for (const child of declaration.namedChildren) {
       if (child.type !== 'variable_declarator') continue;
       const name = child.childForFieldName('name')?.text;
       if (!name) continue;
       const value = child.childForFieldName('value');
       const eligible =
-        !inBranch && !poisoned.has(name) && !vars.has(name) && eligibleUriInitializer(type, value);
-      const resolved = eligible ? resolveInitializer(value) : null;
+        !inBranch &&
+        !poisoned.has(name) &&
+        !vars.has(name) &&
+        eligibleUriInitializer(type, value, isFinal);
+      const resolved = eligible ? resolveInitializer(value, finals) : null;
       if (resolved === null) poison(name);
       else vars.set(name, resolved);
+      if (resolved !== null && isFinal && (type === 'String' || type === 'var'))
+        finals.set(name, resolved);
     }
   }
 

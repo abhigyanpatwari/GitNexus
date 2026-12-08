@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, beforeEach, afterEach } from 'node:test';
+import { compareCodeUnits } from '../../../../../src/lib/utils.js';
 import { extractHttpContracts } from '../http-consumer-fixture.js';
 
 describe('Java imperative HTTP consumer constant and concat resolution (#1870)', () => {
@@ -133,5 +134,57 @@ public class DynamicService {
     const contracts = await extractHttpContracts(dir);
     const consumers = contracts.filter((c) => c.role === 'consumer');
     assert.equal(consumers.length, 0);
+  });
+  // javac: `case x:` accepts a `final` String or `final var` initialised with a constant
+  // expression, a `static final` or `final` field, and a concatenation of such constants. It
+  // rejects a non-final local, a reassigned local and a `final` one set from a runtime value
+  // ("constant string expression required"), so only the first group may be folded.
+  it('folds final String locals and fields that hold constant expressions, and no other local', async () => {
+    const dir = path.join(tmpDir, 'final-constants');
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'src/FinalClient.java'),
+      `import org.springframework.web.client.RestTemplate;
+
+class FinalClient {
+  final String instancePath = "/api/instance-field/1";
+  private final String base = "/api/base";
+
+  void run(RestTemplate restTemplate, boolean other) {
+    final String constantPath = "/api/final-users/1";
+    final String joined = constantPath + "/details";
+    final var finalVar = "/api/final-var/1";
+    String dynamicPath = "/api/dynamic-users/99";
+    String path = "/api/first";
+    if (other) path = "/api/second";
+    final String chosen = other ? "/api/chosen-a" : "/api/chosen-b";
+    var plainVar = "/api/plain-var/1";
+    restTemplate.getForObject(constantPath, String.class);
+    restTemplate.getForObject(joined, String.class);
+    restTemplate.getForObject(finalVar, String.class);
+    restTemplate.getForObject(instancePath, String.class);
+    restTemplate.getForObject(base + "/field-concat", String.class);
+    restTemplate.getForObject(dynamicPath, String.class);
+    restTemplate.getForObject(path, String.class);
+    restTemplate.getForObject(chosen, String.class);
+    restTemplate.getForObject(plainVar, String.class);
+  }
+}
+`,
+    );
+
+    const contracts = await extractHttpContracts(dir);
+    const ids = contracts
+      .filter((c) => c.role === 'consumer')
+      .map((c) => c.contractId)
+      .sort(compareCodeUnits);
+
+    assert.deepEqual(ids, [
+      'http::GET::/api/base/field-concat',
+      'http::GET::/api/final-users/{param}',
+      'http::GET::/api/final-users/{param}/details',
+      'http::GET::/api/final-var/{param}',
+      'http::GET::/api/instance-field/{param}',
+    ]);
   });
 });

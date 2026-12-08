@@ -1181,6 +1181,8 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     interface ResolveConsumerOptions {
       allowLambda?: boolean;
       allowHttpUrl?: boolean;
+      /** `final` String locals declared so far in the scope being collected. */
+      locals?: ReadonlyMap<string, string>;
     }
 
     const scopeVarsCache = new Map<number, Map<string, string>>();
@@ -1216,7 +1218,8 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       }
       const computed = collectScopeUriVars(
         scope,
-        (initNode) => resolveConstOrConcat(initNode, { allowHttpUrl: true }, depth + 1),
+        (initNode, locals) =>
+          resolveConstOrConcat(initNode, { allowHttpUrl: true, locals }, depth + 1),
         clsVars,
       );
       scopeVarsCache.set(scope.id, computed);
@@ -1237,7 +1240,14 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       return foldJavaOperands(effectiveFileRel, operands, constants);
     };
 
-    const resolveReference = (node: Parser.SyntaxNode, depth: number): string | null => {
+    const resolveReference = (
+      node: Parser.SyntaxNode,
+      depth: number,
+      locals?: ReadonlyMap<string, string>,
+    ): string | null => {
+      // A final local is read while its scope is still being collected; it hides a constant.
+      const local = node.type === 'identifier' ? locals?.get(node.text) : undefined;
+      if (local !== undefined) return local;
       const folded = resolveConstant(node);
       if (folded !== null || node.type !== 'identifier') return folded;
       return getScopeVars(node, depth).get(node.text) ?? null;
@@ -1255,9 +1265,9 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
         (opts.allowLambda ? extractWebClientUriBuilderLambdaPath(pathNode, argResolver) : null) ??
         (opts.allowHttpUrl ? extractOkHttpUrlExpression(pathNode, argResolver) : null) ??
         extractStaticPathExpression(pathNode, argResolver) ??
-        resolveReference(pathNode, depth);
+        resolveReference(pathNode, depth, opts.locals);
       if (path !== null || pathNode.type !== 'binary_expression') return path;
-      const operands = flattenPlus(pathNode, (node) => resolveReference(node, depth));
+      const operands = flattenPlus(pathNode, (node) => resolveReference(node, depth, opts.locals));
       return operands && renderConcatPath(operands);
     };
 
