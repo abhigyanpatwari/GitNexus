@@ -3,6 +3,7 @@ import {
   collectResolutionGroupFiles,
   hasResolutionGroups,
 } from '../../src/core/incremental/resolution-groups.js';
+import { VITE_CONFIG_FILES } from '../../src/core/ingestion/languages/typescript/workspace-packages.js';
 
 describe('incremental resolution groups', () => {
   it('refreshes Java across directories when an unmentioned package type changes or is deleted', () => {
@@ -108,6 +109,8 @@ describe('incremental resolution groups', () => {
       ['go.mod', goFiles],
       ['go.work', goFiles],
       ['composer.json', ['src/Client.php']],
+      // `workspace-packages.ts` reads `build.lib.entry` from the first of these names.
+      ...VITE_CONFIG_FILES.map((name): [string, string[]] => [`packages/ui/${name}`, jsFamily]),
     ])('makes every file of the reading providers a candidate when %s changes', (config, files) => {
       expect(collectResolutionGroupFiles([config], repo)).toEqual(new Set(files));
     });

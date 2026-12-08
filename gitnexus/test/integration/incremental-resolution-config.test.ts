@@ -66,6 +66,29 @@ const CASES: ConfigCase[] = [
     before: ['Function:libA/work.ts:work'],
     after: ['Function:libB/work.ts:work'],
   },
+  ...['vite.config.ts', 'vite.config.mjs', 'vite.config.cts'].map(
+    (config): ConfigCase => ({
+      name: `${config} library entry`,
+      files: {
+        'package.json': '{"name":"root","private":true,"workspaces":["packages/*"]}\n',
+        'packages/lib/package.json': '{"name":"@acme/lib","main":"./dist/bundle.js"}\n',
+        [`packages/lib/${config}`]:
+          "export default { build: { lib: { entry: 'src/first.ts' } } };\n",
+        'packages/lib/src/first.ts': 'export function work() { return 1; }\n',
+        'packages/lib/src/second.ts': 'export function work() { return 2; }\n',
+        'packages/app/package.json': '{"name":"@acme/app"}\n',
+        'packages/app/main.ts':
+          "import { work } from '@acme/lib';\nexport function main() { return work(); }\n",
+      },
+      edit: {
+        [`packages/lib/${config}`]:
+          "export default { build: { lib: { entry: 'src/second.ts' } } };\n",
+      },
+      caller: 'Function:packages/app/main.ts:main',
+      before: ['Function:packages/lib/src/first.ts:work'],
+      after: ['Function:packages/lib/src/second.ts:work'],
+    }),
+  ),
   {
     name: 'workspace package names',
     files: {

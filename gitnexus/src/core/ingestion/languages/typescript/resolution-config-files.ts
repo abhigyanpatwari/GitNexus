@@ -1,17 +1,20 @@
 /**
- * Build configuration read by TS/JS/Vue module resolution: every tsconfig or
- * jsconfig variant (`findTsconfigFiles`), package manifests and the workspace
- * declarations `workspace-packages.ts` reads (pnpm in both spellings, lerna).
+ * Build configuration read by TS/JS/Vue module resolution. The names come from
+ * the readers themselves: every tsconfig or jsconfig variant
+ * (`findTsconfigFiles`), `package.json` and the workspace declarations, and the
+ * Vite configs whose `build.lib.entry` picks a package's source entry
+ * (`workspace-packages.ts`).
  */
+import { VITE_CONFIG_FILES, WORKSPACE_DECLARATION_FILES } from './workspace-packages.js';
+
 const TS_CONFIG = /^(ts|js)config(\..+)?\.json$/;
-const WORKSPACE_FILES = new Set([
+const CONFIG_FILE_NAMES: ReadonlySet<string> = new Set([
   'package.json',
-  'pnpm-workspace.yaml',
-  'pnpm-workspace.yml',
-  'lerna.json',
+  ...WORKSPACE_DECLARATION_FILES,
+  ...VITE_CONFIG_FILES,
 ]);
 
 export function isJsResolutionConfigFile(filePath: string): boolean {
   const name = filePath.slice(Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\')) + 1);
-  return TS_CONFIG.test(name) || WORKSPACE_FILES.has(name);
+  return TS_CONFIG.test(name) || CONFIG_FILE_NAMES.has(name);
 }
