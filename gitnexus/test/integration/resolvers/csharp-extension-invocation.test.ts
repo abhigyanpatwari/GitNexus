@@ -12,16 +12,14 @@ function checkInvocations(
   filenames: readonly string[],
   bindings: readonly Binding[],
   refusals: readonly Refusal[] = [],
+  family = 'csharp-extension-invocation',
 ): void {
   describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(directory, () => {
     const files = Object.fromEntries(
       filenames.map((file) => [
         file,
         readFileSync(
-          new URL(
-            `../../fixtures/csharp-extension-invocation/${directory}/${file}`,
-            import.meta.url,
-          ),
+          new URL(`../../fixtures/${family}/${directory}/${file}`, import.meta.url),
           'utf8',
         ),
       ]),
@@ -186,4 +184,34 @@ checkInvocations(
     ['CountScalar', 'Count', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
     ['NoWidening', 'Widen', 'receiver-unresolved'],
   ],
+);
+
+checkInvocations(
+  'builtin',
+  ['Program.cs', 'Unrelated.cs'],
+  [
+    ['cAlias', 'Alias', 'Method:Unrelated.cs:AliasReceiver.Alias#1'],
+    ['cInherited', 'Nested', 'Method:Unrelated.cs:Derived.Nested#1'],
+    ['cNative', 'Native', 'Method:Program.cs:Ext.Native#2'],
+    ['cNativeU', 'NativeU', 'Method:Program.cs:Ext.NativeU#2'],
+    ['cUnrelated', 'Check', 'Method:Unrelated.cs:Proof.Check#2'],
+  ],
+  [],
+  'csharp-native-arguments',
+);
+
+checkInvocations(
+  'shadowed',
+  ['Program.cs'],
+  [['cNative', 'Native', 'Method:Program.cs:Service.Native#1']],
+  [],
+  'csharp-native-arguments',
+);
+
+checkInvocations(
+  'no-conversion',
+  ['Program.cs'],
+  [['NoConversion', 'Native', 'Method:Program.cs:Extensions.Native#2']],
+  [],
+  'csharp-native-arguments',
 );
