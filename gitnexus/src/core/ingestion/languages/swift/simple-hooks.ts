@@ -35,6 +35,21 @@ export function swiftBindingScopeFor(
   innermost: Scope,
   tree: ScopeTree,
 ): ScopeId | null {
+  const property = decl['@type-binding.annotation'] ?? decl['@type-binding.constructor'];
+  if (property) {
+    // A shadow starts after its initializer. The provider emits a block from
+    // that position through the rest of the statement list.
+    const { endLine, endCol } = property.range;
+    for (const id of tree.getChildren(innermost.id)) {
+      const child = tree.getScope(id);
+      if (
+        child?.kind === 'Block' &&
+        child.range.startLine === endLine &&
+        child.range.startCol === endCol
+      )
+        return id;
+    }
+  }
   if (decl['@type-binding.return'] !== undefined) {
     let cur: Scope | undefined = innermost;
     while (cur !== undefined && cur.kind !== 'Module') {

@@ -55,15 +55,9 @@ export function interpretSwiftTypeBinding(captures: CaptureMatch): ParsedTypeBin
   else if (captures['@type-binding.alias'] !== undefined) source = 'assignment-inferred';
   else if (captures['@type-binding.return'] !== undefined) source = 'return-annotation';
 
-  // Normalize so receiver-typed resolution treats compatible spellings consistently.
-  // Annotated properties/locals (SWIFT-05) and unshadowed array parameters (#4457)
-  // keep their written array spelling (`[User]`) so member calls do not bind to the
-  // element type; only the index step reads the element via `elementTypeOf`.
-  // Parameters shadowed by a same-named local or loop variable (#4483) still unwrap
-  // so the inner call keeps its element binding until displacement lands.
-  const preserveArraySugar =
-    captures['@type-binding.annotation'] !== undefined ||
-    (source === 'parameter-annotation' && captures['@type-binding.shadowed'] === undefined);
+  // A collection stays a collection at its declaration. Pattern variables carry
+  // their own type in the lexical region where the pattern succeeded.
+  const preserveArraySugar = source === 'annotation' || source === 'parameter-annotation';
   const rawType = normalizeSwiftTypeName(typeCap.text, { preserveArraySugar });
 
   return { boundName: nameCap.text, rawTypeName: rawType, source };

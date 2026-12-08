@@ -880,6 +880,41 @@ print(outer([Item()]), capture([], [Guest()]))
     ],
   },
   {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': fs.readFileSync(
+        new URL('../../fixtures/lang-resolution/swift-lexical-array/main.swift', import.meta.url),
+        'utf8',
+      ),
+    },
+    rows: [
+      { language: 'swift', source: 'partial', member: 'append', targets: [], drops: [] },
+      {
+        language: 'swift',
+        source: 'picked',
+        member: 'marker',
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'typedCapture',
+        member: 'marker',
+        targets: ['Function:main.swift:Guest.marker#0', 'Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      ...['conditional', 'guarding', 'looping', 'choosing'].map((source) => ({
+        language: 'swift',
+        source,
+        member: 'ready',
+        targets: Array<string>(source === 'guarding' ? 2 : 1).fill(
+          'Function:main.swift:Item.ready#0',
+        ),
+        drops: [],
+      })),
+    ],
+  },
+  {
     language: SupportedLanguages.Ruby,
     files: {
       'models.rb': RUBY_MODELS,
