@@ -22,6 +22,16 @@ export function positionKey(range: Range): string {
   return [range.startLine, range.startCol, range.endLine, range.endCol].join(':');
 }
 
+const ACCESS_MODIFIERS = new Set(['public', 'private', 'protected', 'internal']);
+
+export function publicMember(node: SyntaxNode, modifiers: ReadonlySet<string>): boolean {
+  if (modifiers.has('public')) return true;
+  return (
+    node.parent?.parent?.type === 'interface_declaration' &&
+    ![...modifiers].some((modifier) => ACCESS_MODIFIERS.has(modifier))
+  );
+}
+
 /** Keep member-result evidence private to overload arguments. The ordinary
  * receiver pipeline has independent rules for return-type propagation. */
 export function captureMemberType(facts: ArgumentFacts, name: Range, node: SyntaxNode): void {
@@ -41,6 +51,6 @@ export function captureMemberType(facts: ArgumentFacts, name: Range, node: Synta
   facts.declarations[positionKey(name)] = {
     type: type.text,
     isStatic: modifiers.has('static'),
-    isPublic: modifiers.has('public'),
+    isPublic: publicMember(node, modifiers),
   };
 }

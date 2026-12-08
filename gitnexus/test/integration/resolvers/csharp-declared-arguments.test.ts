@@ -29,6 +29,8 @@ describe('C# member arguments in instance and extension lookup', () => {
     ['cHidden', 'Hidden', 'Extensions.Hidden#2'],
     ['cDefaultPrivate', 'HiddenDefault', 'Extensions.HiddenDefault#2'],
     ['cInterface', 'Open', 'IReadable.Open#1'],
+    ['cOpen', 'Select', 'Program.Select#1~string'],
+    ['cTitle', 'Select', 'Program.Select#1~string'],
     ['cMethod', 'Relay', 'Extensions.Relay#2'],
     ['cProperty', 'Relay', 'Extensions.Relay#2'],
     ['cField', 'Relay', 'Extensions.Relay#2'],

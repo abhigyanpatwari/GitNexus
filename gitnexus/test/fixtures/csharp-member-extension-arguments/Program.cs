@@ -1,4 +1,6 @@
 public interface IReadable {
+    string Read() => "read";
+    string Title => "title";
     string Open(string value) => "IReadable.Open";
 }
 
@@ -18,6 +20,10 @@ public static class Extensions {
 }
 
 public class Program {
+    public static string Select(string x) => "string";
+    public static string Select(object x) => "object";
+    public string cOpen(IReadable r) => Program.Select(r.Read());
+    public string cTitle(IReadable r) => Program.Select(r.Title);
     string Text() => "text";
     int Count() => 3;
     string Word => "property";
@@ -34,6 +40,8 @@ public class Program {
     public static void Main() {
         var p = new Program();
         var r = new Receiver();
+        System.Console.WriteLine("cOpen " + p.cOpen(r));
+        System.Console.WriteLine("cTitle " + p.cTitle(r));
         System.Console.WriteLine("cInside " + r.cInside());
         System.Console.WriteLine("cInsideDefault " + r.cInsideDefault());
         System.Console.WriteLine("cHidden " + p.cHidden(r));
