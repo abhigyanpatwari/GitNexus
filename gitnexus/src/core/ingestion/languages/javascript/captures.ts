@@ -800,6 +800,44 @@ function paramTagsByFormalIndex(params: readonly JsDocParam[]): JsDocParam[][] {
   return tags;
 }
 
+/** The tags a binding pattern takes by its index; they are not available to a formal named by an identifier. */
+function tagsTakenByPatterns(
+  slots: readonly JsParamSlot[],
+  tagAtFormalIndex: readonly (readonly JsDocParam[])[],
+): ReadonlySet<JsDocParam> {
+  const taken = new Set<JsDocParam>();
+  for (const [index, slot] of slots.entries()) {
+    const tag = slot.plainName === undefined ? tagAtFormalIndex[index]?.[0] : undefined;
+    if (tag) taken.add(tag);
+  }
+  return taken;
+}
+
+/** The first typed tag with this exact name, the way tsc picks the type of a formal named by an identifier. */
+function directParamTag(
+  params: readonly JsDocParam[],
+  name: string,
+  taken: ReadonlySet<JsDocParam>,
+): JsDocParam | undefined {
+  return params.find(
+    (entry) => entry.name === name && !entry.path.length && entry.type && !taken.has(entry),
+  );
+}
+
+/** A destructured formal binds its fields from the tag at its own index, when that tag has a type. */
+function emitPatternSlotFromTag(
+  group: readonly JsDocParam[] | undefined,
+  slot: JsParamSlot,
+  documented: Set<number>,
+  emit: EmitParamField,
+): void {
+  if (!group?.[0].type || !slot.fields.length) return;
+  documented.add(slot.node.id);
+  if (group[0].optional && !slot.defaultValue) return;
+  const members = documentedPaths(group);
+  for (const field of slot.fields) bindJsDocField(field, members, slot, emit);
+}
+
 function emitJsDocParamsForFunction(
   params: readonly JsDocParam[],
   fn: SyntaxNode | null,
@@ -809,19 +847,16 @@ function emitJsDocParamsForFunction(
 ): void {
   if (!params.length || !fn) return;
   const tagAtFormalIndex = paramTagsByFormalIndex(params);
-  for (const [index, slot] of collectJsParamSlots(fn).entries()) {
+  const slots = collectJsParamSlots(fn);
+  const taken = tagsTakenByPatterns(slots, tagAtFormalIndex);
+  for (const [index, slot] of slots.entries()) {
     if (slot.plainName !== undefined) {
-      const tag = params.find((entry) => entry.name === slot.plainName && !entry.path.length);
-      if (tag?.type && !tag.type.startsWith('{'))
+      const tag = directParamTag(params, slot.plainName, taken);
+      if (tag && !tag.type.startsWith('{'))
         emitDirectParamBinding(slot.plainName, tag.type, fn, out);
       continue;
     }
-    const group = tagAtFormalIndex[index];
-    if (!group?.[0].type || !slot.fields.length) continue;
-    documented.add(slot.node.id);
-    if (group[0].optional && !slot.defaultValue) continue;
-    const members = documentedPaths(group);
-    for (const field of slot.fields) bindJsDocField(field, members, slot, emit);
+    emitPatternSlotFromTag(tagAtFormalIndex[index], slot, documented, emit);
   }
 }
 

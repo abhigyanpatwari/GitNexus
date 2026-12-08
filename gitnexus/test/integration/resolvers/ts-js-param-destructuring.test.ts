@@ -825,6 +825,23 @@ function nameFirstTagTakesSlot({item}) { return item.ping(); }
 /** @arg {{item: First}} opts */
 function argSynonym({item}) { return item.ping(); }
 /**
+ * @param x note
+ * @param {First} x
+ */
+function untypedTagThenTyped(x) { return x.ping(); }
+/** @param {First} nested */
+function tagTakenByPattern({item}, nested) { return nested.ping(); }
+/**
+ * @param {First} nested
+ * @param {Second} nested
+ */
+function sameNameAfterPattern({item}, nested) { return nested.ping(); }
+/**
+ * @param {First} nested
+ * @param {Second} nested
+ */
+function sameNameBeforePattern(nested, {item}) { return nested.ping(); }
+/**
  * @param {Object} opts
  * @param {number} other
  * @param {First} opts.item
@@ -850,6 +867,10 @@ function restPattern(x, ...[item]) { return item.ping(); }
     ['namelessTagTakesSlot', []],
     ['nameFirstTagTakesSlot', []],
     ['argSynonym', ['First']],
+    ['untypedTagThenTyped', ['First']],
+    ['tagTakenByPattern', []],
+    ['sameNameAfterPattern', ['Second']],
+    ['sameNameBeforePattern', ['First']],
     ['childAfterAnotherTag', []],
     ['restPattern', []],
   ] as const)('%s binds the locals of the tag at their formal index', (caller, owners) => {
@@ -875,6 +896,7 @@ function find(): User | null { return null; }
 ${nullableCallers}
 export function guardedDestructured({ y }: { y: User | null }): void { if (y) y.save(); }
 export function unguardedDestructured({ y }: { y: User | null }): void { y.save(); }
+export function mixedParameters(u: User | null, { y }: { y: Other | null }): void { u.save(); y.save(); }
 `;
   const plainSource = mixedSource.split('\nexport function guardedDestructured')[0];
   const result = useFixture('destructured-params', {
@@ -909,5 +931,7 @@ export function unguardedDestructured({ y }: { y: User | null }): void { y.save(
       mixedSource.split('\n').findIndex((text) => text.includes('function unguardedDestructured')) +
       1;
     expectRefusal(result(), 'mixed.ts', line, 'save', 'receiver-unresolved');
+    // A plain nullable parameter of the same function is untouched; only the destructured local is refused.
+    expect(targets('mixedParameters')).toEqual(['Method:mixed.ts:User.save#0']);
   });
 });
