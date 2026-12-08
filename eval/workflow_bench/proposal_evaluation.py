@@ -29,6 +29,7 @@ from .proposer_sandbox import (
     baseline_gitnexus_mounts,
     build_claude_settings,
     build_sandbox_environment,
+    redact_text,
 )
 from .proposal_tools import TOOLS
 from .release_controls import REFERENCES
@@ -126,8 +127,40 @@ def _probe_servers(source: Source, client: ModelClient, parent: Path) -> None:
             # message reported only the tool-result tally, which reads "2/2 successful"
             # even when the tally was fine and a different predicate rejected the probe.
             problems = []
-            if not result["ok"]:
-                problems.append(f"the CLI session failed ({result.get('error_kind') or 'unknown error'})")
+            if not result.get("ok"):
+                detail = result.get("error_detail")
+                kind = result.get("error_kind")
+                err_msg = ""
+                if isinstance(detail, dict):
+                    err = (
+                        detail.get("event_stream_error")
+                        or detail.get("stderr_tail")
+                        or detail.get("stdout_tail")
+                        or detail.get("process_detail")
+                    )
+                    if err:
+                        err = redact_text(str(err), (client.api_key,))
+                    rc = detail.get("returncode")
+                    # The final result event's subtype is session output like the tails above.
+                    subtype = detail.get("subtype")
+                    if subtype:
+                        subtype = redact_text(str(subtype), (client.api_key,))
+                    state = detail.get("process_state")
+                    if state and state not in ("ok", "completed", "exited"):
+                        err_msg = f": {state} ({err})" if err else f": {state}"
+                    elif subtype:
+                        err_msg = f": {subtype} ({err})" if err else f": {subtype}"
+                    elif rc is not None and rc != 0:
+                        err_msg = f": exit code {rc} ({err})" if err else f": exit code {rc}"
+                    elif err:
+                        err_msg = f": {err}"
+                elif detail:
+                    err_msg = f": {redact_text(str(detail), (client.api_key,))}"
+                elif kind:
+                    err_msg = f" ({kind})"
+                else:
+                    err_msg = " (unknown error)"
+                problems.append(f"the CLI session failed{err_msg}")
             if not required <= names:
                 problems.append(f"required tools missing from the model request: {sorted(required - names)}")
             if not names <= permitted:
