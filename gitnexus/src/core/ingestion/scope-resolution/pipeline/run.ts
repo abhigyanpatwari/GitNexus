@@ -1696,6 +1696,12 @@ export function runScopeResolution(
     scopes: indexes,
     providers: registryProviders,
     qualifiedTypeMemberKind: provider.qualifiedTypeMemberKind,
+    typeReferenceBindings: provider.bindTypeReferences?.(
+      parsedFiles,
+      indexes,
+      input.resolutionConfig,
+    ),
+    recordResolutionOutcome,
     isNamespaceMemberVisible:
       memberVisibleToQualifier === undefined
         ? undefined

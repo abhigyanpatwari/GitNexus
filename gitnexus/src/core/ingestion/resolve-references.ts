@@ -78,11 +78,16 @@ import {
   resolveQualifiedInheritanceBase,
 } from './scope-resolution/scope/walkers.js';
 import { normalizeQualifiedName } from './utils/qualified-name.js';
-import type { ScopeResolver } from './scope-resolution/contract/scope-resolver.js';
+import type {
+  ScopeResolver,
+  TypeReferenceBinding,
+} from './scope-resolution/contract/scope-resolver.js';
 import {
   sourceBindingForDefinition,
   type SourceBindingRecorder,
 } from './scope-resolution/source-binding-resolution.js';
+
+import type { ResolutionOutcomeRecorder } from './scope-resolution/resolution-outcome.js';
 
 // ─── Public API ─────────────────────────────────────────────────────────────
 
@@ -93,6 +98,8 @@ export interface ResolveReferencesInput {
   /** Required owner-keyed member lookup used by Step 2 receiver/MRO walks. */
   readonly ownedMembersByOwner: RegistryContext['ownedMembersByOwner'];
   readonly recordSourceBinding?: SourceBindingRecorder;
+  readonly typeReferenceBindings?: ReadonlyMap<ReferenceSite, TypeReferenceBinding>;
+  readonly recordResolutionOutcome?: ResolutionOutcomeRecorder;
   /**
    * `ScopeResolver.isNamespaceMemberVisible`, bound to the provider. Consulted
    * for a type written through a namespace import (`x: ns.Type`): a declaration
@@ -157,6 +164,46 @@ function lookupOwnedTypeMember(
   return members.size === 1 ? members.values().next().value : undefined;
 }
 
+function resolveBoundType(
+  input: ResolveReferencesInput,
+  site: ReferenceSite,
+  binding: TypeReferenceBinding,
+): readonly Resolution[] {
+  const phase = 'type-reference';
+  if ('definition' in binding) {
+    input.recordSourceBinding?.(site, sourceBindingForDefinition(binding.definition, phase));
+    return [
+      { def: binding.definition, confidence: 1, evidence: [{ kind: 'kind-match', weight: 1 }] },
+    ];
+  }
+  input.recordSourceBinding?.(site, { status: 'blocked', targetDefIds: [], basis: binding.detail });
+  const scope = input.scopes.scopeTree.getScope(site.inScope);
+  if (scope)
+    input.recordResolutionOutcome?.({
+      kind: 'suppressed',
+      reason: binding.reason,
+      detail: binding.detail,
+      candidateIds: [],
+      phase,
+      siteKind: site.kind,
+      name: site.name,
+      filePath: scope.filePath,
+      range: site.atRange,
+    });
+  return [];
+}
+
+type ReferenceLookup = (site: ReferenceSite) => readonly Resolution[];
+
+function withBoundTypes(input: ResolveReferencesInput, lookup: ReferenceLookup): ReferenceLookup {
+  const bindings = input.typeReferenceBindings;
+  if (!bindings?.size) return lookup;
+  return (site) => {
+    const binding = bindings.get(site);
+    return binding ? resolveBoundType(input, site, binding) : lookup(site);
+  };
+}
+
 /** Preserve every candidate for callers that must reject ambiguous edits. */
 export function createReferenceLookup(
   input: ResolveReferencesInput,
@@ -199,7 +246,7 @@ export function createReferenceLookup(
   const methods = buildMethodRegistry(ctx);
   const fields = buildFieldRegistry(ctx);
   const macros = buildMacroRegistry(ctx);
-  return (site) => {
+  return withBoundTypes(input, (site) => {
     if (site.kind === 'type-reference' && site.rawQualifiedName !== undefined) {
       const scope = site.lookupScope ?? site.inScope;
       const qualified = normalizeQualifiedName(site.rawQualifiedName);
@@ -329,7 +376,7 @@ export function createReferenceLookup(
     }
     currentSite = undefined;
     return resolutions;
-  };
+  });
 }
 
 function qualifierOwnsDefinition(

@@ -45,6 +45,17 @@ describe.skipIf(!swiftAvailable)('Swift @Environment / @Query type dependencies'
   const result = useFixture('swift-property-wrapper-deps', {
     'Svc.swift': 'class Svc {\n    func run() {}\n}\n',
     'Product.swift': 'class Product {\n    var name = ""\n}\n',
+    ...Object.fromEntries(
+      views.map(([file, property, , imports]) => [
+        file,
+        view(file.replace('.swift', ''), property, imports),
+      ]),
+    ),
+  });
+
+  const custom = useFixture('swift-user-property-wrappers', {
+    'Svc.swift': 'class Svc {}',
+    'Product.swift': 'class Product {}',
     // User-declared wrappers that shadow the SwiftUI / SwiftData names.
     'UserWrappers.swift': `import Foundation
 
@@ -61,12 +72,6 @@ struct UserWrapperView {
     @Environment(Svc.self) var svc
 }
 `,
-    ...Object.fromEntries(
-      views.map(([file, property, , imports]) => [
-        file,
-        view(file.replace('.swift', ''), property, imports),
-      ]),
-    ),
   });
 
   const byTarget = (a: { target: string }, b: { target: string }) =>
@@ -90,6 +95,10 @@ struct UserWrapperView {
   });
 
   it('user-declared Query / Environment wrappers do not make UserWrapperView use Svc or Product', () => {
-    expect(usesFrom('UserWrapperView.swift')).toEqual([]);
+    expect(getRelationships(custom(), 'USES')).toEqual([]);
+    const refusals = custom().resolutionOutcomes?.filter(
+      (outcome) => outcome.kind === 'suppressed' && outcome.siteKind === 'type-reference',
+    );
+    expect(refusals).toHaveLength(2);
   });
 });
