@@ -139,7 +139,7 @@ export function emitPhpScopeCaptures(
   cachedTree?: unknown,
 ): readonly CaptureMatch[] {
   storePhpFluentArguments(filePath);
-  const fluentArgs: PhpFluentArguments = { formals: {}, named: {} };
+  const fluentArgs: PhpFluentArguments = { formals: {}, named: {}, heads: [] };
   // Skip the parse when the caller already produced a Tree for this source.
   // The cachedTree parameter is typed as `unknown` at the LanguageProvider
   // contract layer; cast here at the use site.
@@ -449,6 +449,7 @@ export function emitPhpScopeCaptures(
           String(args.length),
         );
         recordNamedArguments(callTag, grouped, args, fluentArgs);
+        recordGroupedReceiverHead(callTag, grouped, callNode, fluentArgs);
         // Infer argument types from literal nodes for type-based narrowing.
         // Non-literal arguments emit empty string ("unknown" = any-match).
         const argTypes = args.map((arg) => inferPhpArgType(arg));
@@ -705,6 +706,27 @@ function recordPhpMethodResult(
         rawType,
       })),
   };
+}
+
+/**
+ * `($q->where())->run()`: the receiver is wrapped in parentheses, so the call that
+ * produces it does not start where the outer call does. Only a receiver that is
+ * exactly one member call, however many parentheses wrap it, has a head; a
+ * conditional, a `??`, `new` or `clone` inside the group does not.
+ */
+function recordGroupedReceiverHead(
+  callTag: string,
+  grouped: CaptureMatch,
+  callNode: SyntaxNode,
+  facts: PhpFluentArguments,
+): void {
+  if (callTag !== '@reference.call.member') return;
+  let receiver = callNode.childForFieldName('object');
+  if (receiver?.type !== 'parenthesized_expression') return;
+  while (receiver?.type === 'parenthesized_expression') receiver = receiver.firstNamedChild;
+  if (receiver?.type !== 'member_call_expression') return;
+  const head = syntheticCapture('@reference.call.member', receiver, '').range;
+  facts.heads?.push({ call: grouped[callTag].range, head });
 }
 
 function recordNamedArguments(

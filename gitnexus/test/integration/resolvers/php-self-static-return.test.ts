@@ -667,3 +667,51 @@ function outsideChild(CPrivate $c): string { return $c->m(); }
     },
   );
 });
+
+describe('PHP parenthesised fluent receivers', () => {
+  // php 8.6: `($q->where())->run()` calls the same `run` as `$q->where()->run()`.
+  const result = useFixture('php-parenthesised-receiver', {
+    'src/Chain.php': `<?php
+namespace App;
+
+class Query
+{
+    public function where(): static { return $this; }
+    public function run(): string { return 'query'; }
+}
+class Other { public function run(): string { return 'other'; } }
+class Wrapper { public function __construct(public Query $q) {} public function run(): string { return 'wrapper'; } }
+function wrap(Query $q): Other { return new Other; }
+
+function direct(Query $q): string { return $q->where()->run(); }
+function grouped(Query $q): string { return ($q->where())->run(); }
+function groupedTwice(Query $q): string { return (($q->where()))->run(); }
+function groupedChain(Query $q): string { return ($q->where()->where())->run(); }
+function conditional(Query $q, Query $r, bool $c): string { return ($c ? $q->where() : $r->where())->run(); }
+function viaArgument(Query $q): string { return (wrap($q->where()))->run(); }
+function coalesced(Query $q, Other $o): string { return ($q->where() ?? $o)->run(); }
+function ternary(Query $q, Other $o, bool $c): string { return ($c ? $q->where() : $o)->run(); }
+function constructed(Query $q): string { return (new Wrapper($q->where()))->run(); }
+function cloned(Query $q): string { return (clone $q->where())->run(); }
+`,
+  });
+
+  const runTargets = (caller: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.rel.targetId.includes('.run#'))
+      .map((c) => c.rel.targetId);
+
+  it.each(['direct', 'grouped', 'groupedTwice', 'groupedChain'])(
+    '%s reaches Query.run',
+    (caller) => {
+      expect(runTargets(caller)).toEqual(['Method:src/Chain.php:Query.run#0']);
+    },
+  );
+
+  it.each(['conditional', 'viaArgument', 'coalesced', 'ternary', 'constructed', 'cloned'])(
+    '%s stays unresolved: the group is not exactly one `where()` call',
+    (caller) => {
+      expect(runTargets(caller)).toEqual([]);
+    },
+  );
+});

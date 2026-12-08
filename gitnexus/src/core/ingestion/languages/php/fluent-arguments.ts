@@ -1,8 +1,9 @@
-import type { ParsedFile, ReferenceSite } from 'gitnexus-shared';
+import type { ParsedFile, Range, ReferenceSite } from 'gitnexus-shared';
 import type { ParameterInfo } from '../../method-types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   registerInferredMethodResult,
+  registerReceiverHead,
   type MethodResultOrigin,
 } from '../../scope-resolution/passes/inferred-method-results.js';
 import { phpMemberIsAccessible } from './member-visibility.js';
@@ -13,12 +14,17 @@ type Actual = { labels: readonly (string | null)[]; literalTypes: readonly strin
 export interface PhpFluentArguments {
   formals: Record<string, { origin: MethodResultOrigin; parameters: Formal[] }>;
   named: Record<string, Actual>;
+  /** Calls on a parenthesised receiver, each with the range of the call that is the whole receiver. */
+  heads?: { call: Range; head: Range }[];
 }
 
 const pending = new Map<string, PhpFluentArguments>();
 
 export function storePhpFluentArguments(path: string, facts?: PhpFluentArguments): void {
-  if (facts && (Object.keys(facts.formals).length || Object.keys(facts.named).length))
+  if (
+    facts &&
+    (Object.keys(facts.formals).length || Object.keys(facts.named).length || facts.heads?.length)
+  )
     pending.set(path, facts);
   else pending.delete(path);
 }
@@ -38,6 +44,9 @@ export function indexPhpFluentArguments(
     const facts = file.captureSideChannel as PhpFluentArguments | undefined;
     if (!facts) continue;
     namedByFile.set(file.filePath, facts.named);
+    for (const { call, head } of facts.heads ?? []) {
+      registerReceiverHead(indexes, file.filePath, call, head);
+    }
     for (const def of file.localDefs) {
       if (def.type !== 'Method' || !def.nameRange) continue;
       const result = facts.formals[sourceRangeKey(def.nameRange)];
