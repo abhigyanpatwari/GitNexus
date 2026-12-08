@@ -275,20 +275,23 @@ function classOfProducedElement(
   );
 }
 
+interface SiteReceiverInput {
+  readonly site: ReferenceSite & {
+    readonly explicitReceiver: NonNullable<ReferenceSite['explicitReceiver']>;
+  };
+  readonly chain: DecodedReceiverChain | undefined;
+  readonly scopes: ScopeResolutionIndexes;
+  readonly index: WorkspaceResolutionIndex;
+  readonly options: FoldOptions;
+  readonly validate: ScopeResolver['indexValidationElementType'];
+  readonly usesProducer: boolean;
+  readonly returned?: TypeRef;
+}
+
 /** A validation hook may inspect intermediate types without supplying a new
  * dispatch target. Only a proven rejection can affect normal resolution. */
-function resolveSiteReceiver(
-  site: ReferenceSite & {
-    readonly explicitReceiver: NonNullable<ReferenceSite['explicitReceiver']>;
-  },
-  chain: DecodedReceiverChain | undefined,
-  scopes: ScopeResolutionIndexes,
-  index: WorkspaceResolutionIndex,
-  options: FoldOptions,
-  validate: ScopeResolver['indexValidationElementType'],
-  usesProducer: boolean,
-  returned?: TypeRef,
-): TypedCompoundReceiver | undefined {
+function resolveSiteReceiver(input: SiteReceiverInput): TypedCompoundReceiver | undefined {
+  const { site, chain, scopes, index, options, validate, usesProducer, returned } = input;
   const check = options.indexOperandCheck;
   if (check?.rejected) return undefined;
   if (check && chain && validate) {
@@ -2417,21 +2420,21 @@ function emitReceiverBoundCallsInPass(
         const returned =
           selected == null ? undefined : index.declaredReturnTypeByCallableId.get(selected.nodeId);
         const indexOperandCheck = IndexOperandCheck.forChain(decodedChain);
-        const resolved = resolveSiteReceiver(
+        const resolved = resolveSiteReceiver({
           site,
-          decodedChain,
+          chain: decodedChain,
           scopes,
           index,
-          {
+          options: {
             ...fileCompoundOpts,
             receiverChain: site.receiverChain,
             indexOperandPosition: site.atRange,
             indexOperandCheck,
           },
-          provider.indexValidationElementType,
-          producer !== undefined,
+          validate: provider.indexValidationElementType,
+          usesProducer: producer !== undefined,
           returned,
-        );
+        });
         if (indexOperandCheck?.rejected) {
           // Other members and producer calls can start at the same position.
           handledSites.add(rejectedIndexSiteKey(siteKey, site));
