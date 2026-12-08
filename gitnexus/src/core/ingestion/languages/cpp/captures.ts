@@ -1649,36 +1649,77 @@ function inferCppLiteralType(node: SyntaxNode): string {
   }
 }
 
+const INTEGER_DIGIT_FORMS = [/^0x[0-9a-f]+$/i, /^0b[01]+$/i, /^0[0-7]*$/, /^[1-9]\d*$/];
+const INTEGER_SUFFIX = /^(?:u(?:ll?)?|ll?u?)?$/i;
+const DECIMAL_FLOAT_FORMS = [/^(?:\d+\.\d*|\.\d+)(?:e[+-]?\d+)?$/i, /^\d+e[+-]?\d+$/i];
+const HEX_FLOAT = /^0x([a-f\d.]+)p[+-]?\d+$/i;
+const HEX_FLOAT_MANTISSAS = [/^[a-f\d]+(?:\.[a-f\d]*)?$/i, /^\.[a-f\d]+$/i];
+
+/**
+ * Split an integer literal into its digits and `u`/`l` suffix. No digit form
+ * contains `u` or `l`, so the suffix starts at the first one.
+ */
+function splitIntegerLiteral(text: string): { digits: string; suffix: string } | undefined {
+  const cut = text.search(/[ul]/i);
+  const digits = cut === -1 ? text : text.slice(0, cut);
+  const suffix = cut === -1 ? '' : text.slice(cut);
+  if (!INTEGER_DIGIT_FORMS.some((form) => form.test(digits)) || !INTEGER_SUFFIX.test(suffix)) {
+    return undefined;
+  }
+  return { digits, suffix };
+}
+
+function integerLiteralType(length: string): string {
+  if (length === 'll') return 'long long';
+  if (length === 'l') return 'long';
+  return 'int';
+}
+
+/** Whether a literal wider than six digits still fits the first type its suffix allows. */
+function integerLiteralFits(digits: string, type: string, unsigned: boolean): boolean {
+  if (digits.length > 66) return false;
+  const magnitude = BigInt(/^0[0-7]+$/.test(digits) ? `0o${digits.slice(1)}` : digits);
+  const bits = type === 'long long' ? 64 : 32;
+  return magnitude < 1n << BigInt(bits - (unsigned ? 0 : 1));
+}
+
+function integerLiteralClass(digits: string, rawSuffix: string): ParameterTypeClass | undefined {
+  const suffix = rawSuffix.toLowerCase();
+  const unsigned = suffix.includes('u');
+  const type = integerLiteralType(suffix.replace('u', ''));
+  // Large integer literals can advance to an implementation-dependent type.
+  if (digits.length > 6 && !integerLiteralFits(digits, type, unsigned)) return undefined;
+  return valueTypeClass('int', 'rvalue', unsigned ? `unsigned ${type}` : type);
+}
+
+/** A hexadecimal floating literal needs a mantissa with at least one digit and a binary exponent. */
+function isHexFloatBody(body: string): boolean {
+  const mantissa = HEX_FLOAT.exec(body)?.[1];
+  return mantissa !== undefined && HEX_FLOAT_MANTISSAS.some((form) => form.test(mantissa));
+}
+
+function floatingLiteralType(suffix: string): string {
+  if (suffix === 'f') return 'float';
+  if (suffix === 'l') return 'long double';
+  return 'double';
+}
+
+/** A floating literal's body never ends in `f` or `l`, so a trailing one is the suffix. */
+function floatingLiteralClass(text: string): ParameterTypeClass | undefined {
+  const suffix = /[fl]$/i.test(text) ? text.slice(-1).toLowerCase() : '';
+  const body = text.slice(0, text.length - suffix.length);
+  if (!DECIMAL_FLOAT_FORMS.some((form) => form.test(body)) && !isHexFloatBody(body)) {
+    return undefined;
+  }
+  return valueTypeClass('double', 'rvalue', floatingLiteralType(suffix));
+}
+
 /** Return the first type of a built-in literal suffix when the value fits it. */
 function cppNumberLiteralClass(raw: string): ParameterTypeClass | undefined {
   const text = raw.replace(/^[+-]/, '').replaceAll("'", '');
-  const integer = /^(0x[0-9a-f]+|0b[01]+|0[0-7]*|[1-9]\d*)(u(?:ll?)?|ll?u?)?$/i.exec(text);
-  if (integer) {
-    const suffix = integer[2]?.toLowerCase() ?? '';
-    const length = suffix.replace('u', '');
-    const unsigned = suffix.includes('u');
-    const type = length === 'll' ? 'long long' : length === 'l' ? 'long' : 'int';
-    // Large integer literals can advance to an implementation-dependent type.
-    const digits = integer[1]!;
-    if (digits.length > 6) {
-      if (digits.length > 66) return undefined;
-      const magnitude = BigInt(/^0[0-7]+$/.test(digits) ? `0o${digits.slice(1)}` : digits);
-      const bits = type === 'long long' ? 64 : 32;
-      if (magnitude >= 1n << BigInt(bits - (unsigned ? 0 : 1))) return undefined;
-    }
-    return valueTypeClass('int', 'rvalue', unsigned ? `unsigned ${type}` : type);
-  }
-  const floating =
-    /^(?:(?:\d+\.\d*|\.\d+)(?:e[+-]?\d+)?|\d+e[+-]?\d+|0x(?:[a-f\d]+(?:\.[a-f\d]*)?|\.[a-f\d]+)p[+-]?\d+)([fl]?)$/i.exec(
-      text,
-    );
-  if (!floating) return undefined;
-  const suffix = floating[1]?.toLowerCase();
-  return valueTypeClass(
-    'double',
-    'rvalue',
-    suffix === 'f' ? 'float' : suffix === 'l' ? 'long double' : 'double',
-  );
+  const integer = splitIntegerLiteral(text);
+  if (integer !== undefined) return integerLiteralClass(integer.digits, integer.suffix);
+  return floatingLiteralClass(text);
 }
 
 function inferCppBracedInitType(node: SyntaxNode): string {
@@ -1804,6 +1845,27 @@ function lookupDeclaredTypeClassForIdentifier(identNode: SyntaxNode): ParameterT
     : typeClass;
 }
 
+function functionDeclaratorOf(fnNode: SyntaxNode): SyntaxNode | null {
+  if (fnNode.type === 'lambda_expression') return fnNode.childForFieldName('declarator');
+  if (fnNode.type === 'function_declarator') return fnNode;
+  return findFirstDescendantOfType(fnNode, 'function_declarator');
+}
+
+function indexParametersByName(params: SyntaxNode): Map<string, SyntaxNode> {
+  const index = new Map<string, SyntaxNode>();
+  for (let i = 0; i < params.namedChildCount; i++) {
+    const param = params.namedChild(i);
+    if (param?.type !== 'parameter_declaration' && param?.type !== 'optional_parameter_declaration')
+      continue;
+    const declarator = param.childForFieldName('declarator');
+    if (declarator === null) continue;
+    const name = extractDeclaratorLeafName(declarator);
+    if (!name || index.has(name)) continue;
+    index.set(name, param);
+  }
+  return index;
+}
+
 /**
  * First-wins map of a function's `parameter_declaration`s by declarator
  * leaf name (#2432; was a per-identifier scan). `null` when the function
@@ -1813,30 +1875,8 @@ function lookupDeclaredTypeClassForIdentifier(identNode: SyntaxNode): ParameterT
 function enclosingFunctionParametersFor(fnNode: SyntaxNode): Map<string, SyntaxNode> | null {
   const cached = fileLookupIndex.fnParams.get(fnNode.id);
   if (cached !== undefined) return cached;
-  const fnDecl =
-    fnNode.type === 'lambda_expression'
-      ? fnNode.childForFieldName('declarator')
-      : fnNode.type === 'function_declarator'
-        ? fnNode
-        : findFirstDescendantOfType(fnNode, 'function_declarator');
-  const params = fnDecl?.childForFieldName('parameters') ?? null;
-  let index: Map<string, SyntaxNode> | null = null;
-  if (params !== null) {
-    index = new Map();
-    for (let i = 0; i < params.namedChildCount; i++) {
-      const param = params.namedChild(i);
-      if (
-        param?.type !== 'parameter_declaration' &&
-        param?.type !== 'optional_parameter_declaration'
-      )
-        continue;
-      const declarator = param.childForFieldName('declarator');
-      if (declarator === null) continue;
-      const name = extractDeclaratorLeafName(declarator);
-      if (!name || index.has(name)) continue;
-      index.set(name, param);
-    }
-  }
+  const params = functionDeclaratorOf(fnNode)?.childForFieldName('parameters') ?? null;
+  const index = params === null ? null : indexParametersByName(params);
   fileLookupIndex.fnParams.set(fnNode.id, index);
   return index;
 }
