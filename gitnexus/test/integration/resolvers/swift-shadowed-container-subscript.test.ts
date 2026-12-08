@@ -26,6 +26,7 @@ import {
   type PipelineResult,
 } from './helpers.js';
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 
 const PUBLIC_MODELS = `public class User { public init() {}; public func save() {} }
@@ -1628,7 +1629,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
         const reached = getRelationships(result, 'CALLS')
           .filter((edge) => edge.source === source && edge.target === 'save')
           .map((edge) => edge.rel.targetId)
-          .sort();
+          .sort(compareCodeUnits);
         expect(reached).toEqual(mayDecline && reached.length === 0 ? [] : targets);
 
         const definition = definitionOf(result, source);
@@ -1644,7 +1645,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
               ? [`${outcome.filePath}:${outcome.range.startLine}`]
               : [],
           )
-          .sort();
+          .sort(compareCodeUnits);
         expect(dropped).toEqual(mayDecline && reached.length > 0 ? [] : drops);
       });
 
