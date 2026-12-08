@@ -26,7 +26,7 @@ const FILE_LOCAL = new Set(['private', 'fileprivate']);
 const FORM_RANK = { ordinary: 0, defaulted: 1, variadic: 2 } as const;
 
 const checks = new WeakMap<ScopeResolutionIndexes, SubscriptCheck>();
-const NOMINAL_RESULT = new RegExp(`^${SWIFT_TYPE_IDENT}(?:\\.${SWIFT_TYPE_IDENT})*$`, 'u');
+const NOMINAL_RESULT = new RegExp(String.raw`^${SWIFT_TYPE_IDENT}(?:\.${SWIFT_TYPE_IDENT})*$`, 'u');
 
 // Platform-sized integers use the native target when the workspace supplies no target triple.
 const NATIVE_INTEGER_WIDTH = new Set<string>(['ia32', 'arm', 'mips', 'mipsel', 'ppc', 's390']).has(
@@ -52,7 +52,7 @@ function integerOperandsFit(type: string, receiver: string): boolean {
       const value = suffix.slice(0, end).trim().replaceAll('_', '');
       return (
         value.length <= 130 &&
-        /^(?:[0-9]+|0x[0-9a-f]+|0b[01]+|0o[0-7]+)$/i.test(value) &&
+        /^(?:\d+|0x[0-9a-f]+|0b[01]+|0o[0-7]+)$/i.test(value) &&
         BigInt(value) < limit
       );
     })
@@ -356,7 +356,12 @@ export function prepareSwiftSubscriptChecks(
     };
   }
 
-  checks.set(indexes, (owner, members, declaredAt, site) => {
+  function selectSubscript(
+    owner: SymbolDefinition,
+    members: readonly SymbolDefinition[],
+    declaredAt: ScopeId,
+    site: ReferenceSite,
+  ): RankedSubscript | undefined {
     const declared = files.get(indexes.scopeTree.getScope(declaredAt)?.filePath ?? '');
     const from = files.get(indexes.scopeTree.getScope(site.inScope)?.filePath ?? '');
     const receiver = site.explicitReceiver?.name;
@@ -377,7 +382,8 @@ export function prepareSwiftSubscriptChecks(
       if (candidate !== 'hidden') viable.push(candidate);
     }
     return preferredSubscript(viable);
-  });
+  }
+  checks.set(indexes, selectSubscript);
 }
 
 function preferredSubscript(viable: readonly RankedSubscript[]): RankedSubscript | undefined {
@@ -391,7 +397,7 @@ function preferredSubscript(viable: readonly RankedSubscript[]): RankedSubscript
       ),
   );
   const [first] = best;
-  if (first === undefined || first.resultSpelling === undefined) return undefined;
+  if (first?.resultSpelling === undefined) return undefined;
   if (best.length === 1) return first;
   // Overrides of one signature are one dispatch family. Equal-ranked
   // unrelated signatures (e.g. Int8 and UInt8) can be ambiguous in Swift.

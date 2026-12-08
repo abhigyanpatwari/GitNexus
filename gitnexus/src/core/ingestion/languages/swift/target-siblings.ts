@@ -261,9 +261,11 @@ export function swiftExtensionOwner(
   const declaration = sliceScopeRange(source, scope.range, lineStarts ?? lineStartsOf(source));
   if (declaration === undefined) return undefined;
   const cleaned = cleanExtensionHeader(declaration);
+  // The owner is identifier segments joined by dots, so trimming each piece
+  // drops exactly the whitespace around the dots.
   return EXTENSION_OWNER.exec(cleaned)?.[1]
-    ?.split(/\s*\.\s*/)
-    .map(canonicalName)
+    ?.split('.')
+    .map((part) => canonicalName(part.trim()))
     .join('.');
 }
 
