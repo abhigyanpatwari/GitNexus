@@ -1708,6 +1708,25 @@ export function resolveTsFunctionName(fnNode: SyntaxNode): string | undefined {
   return staticTsKeyName(fnNode.childForFieldName('name'));
 }
 
+/** Trim trailing empty bare-argument positions, keeping `[]` as the "tracked, no bare uses" sentinel (#4424). */
+function trimBareArguments(site: MutableSite): void {
+  const bare = site.argBare;
+  if (bare === undefined) return;
+  let end = bare.length;
+  while (end > 0 && bare[end - 1].length === 0) end--;
+  if (end < bare.length) site.argBare = bare.slice(0, end);
+}
+
+/** Trim trailing empty dynamic-argument positions; drop `argDynamic` when all-empty. */
+function trimDynamicArguments(site: MutableSite): void {
+  const dynamic = site.argDynamic;
+  if (dynamic === undefined) return;
+  let end = dynamic.length;
+  while (end > 0 && dynamic[end - 1].length === 0) end--;
+  if (end === 0) delete site.argDynamic;
+  else if (end < dynamic.length) site.argDynamic = dynamic.slice(0, end);
+}
+
 /**
  * Trim trailing empty arg positions; drop `args` when all-empty.
  * Keep `argBare` even when empty — absence means the provider did not track
@@ -1721,19 +1740,7 @@ const finalizeSite = (site: MutableSite): SiteRecord => {
     if (end === 0) delete site.args;
     else if (end < args.length) site.args = args.slice(0, end);
   }
-  const bare = site.argBare;
-  if (bare !== undefined) {
-    let end = bare.length;
-    while (end > 0 && bare[end - 1].length === 0) end--;
-    // Preserve empty `[]` as the "tracked, no bare uses" sentinel (#4424).
-    if (end < bare.length) site.argBare = bare.slice(0, end);
-  }
-  const dynamic = site.argDynamic;
-  if (dynamic !== undefined) {
-    let end = dynamic.length;
-    while (end > 0 && dynamic[end - 1].length === 0) end--;
-    if (end === 0) delete site.argDynamic;
-    else if (end < dynamic.length) site.argDynamic = dynamic.slice(0, end);
-  }
+  trimBareArguments(site);
+  trimDynamicArguments(site);
   return site as SiteRecord;
 };
