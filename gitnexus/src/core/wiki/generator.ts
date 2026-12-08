@@ -420,8 +420,19 @@ export class WikiGenerator {
       // A failure must not leave the previous wiki marked complete at this commit.
       await fs.rm(path.join(this.wikiDir, 'meta.json'), { force: true });
       await this.discardSavedGrouping(existingMeta);
+
       // Delete existing module pages so they get regenerated
-      const existingFiles = await fs.readdir(this.wikiDir).catch(() => [] as string[]);
+      let existingFiles: string[];
+      try {
+        existingFiles = await fs.readdir(this.wikiDir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          existingFiles = [];
+        } else {
+          throw error;
+        }
+      }
+
       for (const f of existingFiles) {
         if (f.endsWith('.md')) {
           try {
@@ -468,7 +479,10 @@ export class WikiGenerator {
 
   private async ensureHTMLViewer(): Promise<void> {
     // Only generate if there are markdown pages to bundle
-    const dirEntries = await fs.readdir(this.wikiDir).catch(() => [] as string[]);
+    const dirEntries = await fs.readdir(this.wikiDir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
     const hasMd = dirEntries.some((f) => f.endsWith('.md'));
     if (!hasMd) return;
 
