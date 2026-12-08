@@ -30,6 +30,7 @@ export type CalleeTarget =
   | { kind: 'resolved-import'; filePath: string; importedName: string }
   | { kind: 'unresolved' }
   | { kind: 'blocked' }
+  | { kind: 'fetch-alias' }
   | { kind: 'member' };
 
 export interface FetchWrapperCall extends ExtractedFetchCall {
@@ -914,10 +915,15 @@ export function createFetchWrapperContext(
     const id = stableBinding(identifier);
     return id && !invalid.has(id) ? bindingValues.get(id) : undefined;
   };
+  // The initializer must itself be fetch. A parameter default or a conditional
+  // containing fetch can call a different function with the same arguments.
+  const directFetchAlias = (callee: Node | null): boolean =>
+    callee?.type === 'identifier' && platformFetch(unwrap(literalInitializer(callee) ?? null));
   const requestEvidence = (call: Node, argument: Node): FetchMountEvidence => {
     if (!requestMethod) return {};
     const callee = unwrap(call.childForFieldName('function'));
-    const httpMethod = platformFetch(callee) ? requestMethod(call) : undefined;
+    const httpMethod =
+      platformFetch(callee) || directFetchAlias(callee) ? requestMethod(call) : undefined;
     return { ...syntax?.base(argument, literalInitializer), ...(httpMethod ? { httpMethod } : {}) };
   };
   return {
@@ -967,7 +973,9 @@ export function createFetchWrapperContext(
         const callee = call.childForFieldName('function');
         const functionName = calleeName(callee);
         if (!functionName) continue;
-        const target = targetOf(callee, !deferredCalls.has(call));
+        const target: CalleeTarget = directFetchAlias(unwrap(callee))
+          ? { kind: 'fetch-alias' }
+          : targetOf(callee, !deferredCalls.has(call));
         calls.push({
           filePath,
           functionName,

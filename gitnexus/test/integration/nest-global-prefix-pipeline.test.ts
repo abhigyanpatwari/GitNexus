@@ -120,6 +120,10 @@ export async function second(observe:(server:any)=>Promise<void>){const app=awai
   'client.ts': "export function request(options:RequestInit){return fetch('/api/cats',options);}",
   'alias.ts':
     'export function request(base:string,options:RequestInit){return fetch(`${base}/cats`,options);}',
+  'wrapper-dynamic.ts': `function forward(url: string, options: RequestInit) { return fetch(url, options); }
+    export function load(base: string, options: RequestInit) { return forward(\`\${base}/cats\`, options); }`,
+  'post-alias.ts': `const send = fetch; const α = '/api';
+    export function load() { return send(\`\${α}/cats\`, { method: 'POST' }); }`,
   'alias-get.ts': 'export function request(base:string){return fetch(`${base}/cats`);}',
 };
 
@@ -320,7 +324,7 @@ it('keeps ordinary and mounted owners that serve one method/path on different ap
       ]);
     }
     expect(owners('FETCHES', 'GET')).toEqual(['File:alias-get.ts', 'File:client.ts']);
-    expect(owners('FETCHES', 'POST')).toEqual(['File:client.ts']);
+    expect(owners('FETCHES', 'POST')).toEqual(['File:client.ts', 'File:post-alias.ts']);
   } finally {
     await fs.rm(repo, { recursive: true, force: true });
   }

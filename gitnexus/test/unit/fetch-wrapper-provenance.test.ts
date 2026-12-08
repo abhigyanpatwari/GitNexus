@@ -554,6 +554,33 @@ for (const [language, grammar] of [
       expect(fromContext?.urlArguments?.[0]?.httpMethod).toBe(expectedMethod);
     });
 
+    function providerCalls(source: string) {
+      const { tree, parsedFile } = analyze(source);
+      const provider = language === 'JavaScript' ? javascriptProvider : typescriptProvider;
+      return provider.extractFetchWrapperCalls?.(tree, parsedFile, 0) ?? [];
+    }
+
+    it('reads the method of a direct fetch alias and a Unicode literal base', () => {
+      const source = "const α = '/api'; const send = fetch; send(`${α}/cats`, { method: 'POST' });";
+      const [call] = providerCalls(source);
+      expect(call.mountedFetchURL).toBe('/api/cats');
+      expect(call.httpMethod).toBe('POST');
+    });
+
+    it('withholds fetch method evidence for an injectable default or conditional callee', () => {
+      const calls = providerCalls(`
+        function select(flag, replacement) {
+          const choose = flag ? fetch : replacement;
+          choose('/conditional', { method: 'PUT' });
+        }
+        function use(send = fetch) { send('/injected', { method: 'POST' }); }
+      `);
+      expect(calls.map((call) => [call.fetchURL, call.httpMethod])).toEqual([
+        ['/conditional', undefined],
+        ['/injected', undefined],
+      ]);
+    });
+
     it('keeps the raw wrapper URL when the provider records a mount base', () => {
       const { tree, parsedFile, context } = analyze(
         'function load(base) { return send(`${base}/extra`); }',

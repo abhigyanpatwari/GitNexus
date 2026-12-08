@@ -133,7 +133,7 @@ export function buildFetchWrapperIndex(
     functionName,
     target,
   }: Pick<FetchWrapperCall, 'filePath' | 'functionName' | 'target'>) => {
-    if (configured.has(functionName)) return true;
+    if (target.kind === 'fetch-alias' || configured.has(functionName)) return true;
     if (target.kind === 'member') return names.get(functionName)?.hasWrapper ?? false;
     const index = targetDefinition(filePath, functionName, target);
     return index !== undefined && index !== null && (defs[index].seed || carriers.has(index));
