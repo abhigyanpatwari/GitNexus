@@ -9,7 +9,7 @@ import {
 } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { splitImportStatement } from './import-decomposer.js';
-import { interpretPythonImport, interpretPythonTypeBinding } from './interpret.js';
+import { interpretPythonImport, interpretPythonTypeBinding, PY_NAME } from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
 import { pythonAnnotationNames, pythonSelfReturnClassName } from './receiver-binding.js';
 
@@ -30,10 +30,12 @@ const CONDITIONAL = new Set([
 /** A string annotation (PEP 484 forward reference): Python evaluates it later. */
 const isQuoted = (text: string): boolean => /^(["']).*\1$/s.test(text);
 
+const DEFERRED_NAME_RE = new RegExp(PY_NAME, 'gu');
+
 /** Deferred unions look up their arms and any enclosing typing constructors. */
 function deferredUnionNames(spelling: string): readonly string[] {
   if (!spelling.includes('|') && !spelling.includes(',')) return [];
-  return spelling.match(/[\p{L}_][\p{L}\p{N}_]*/gu) ?? [];
+  return spelling.match(DEFERRED_NAME_RE) ?? [];
 }
 
 interface Environment {

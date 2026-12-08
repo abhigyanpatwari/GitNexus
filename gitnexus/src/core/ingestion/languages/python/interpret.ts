@@ -153,7 +153,7 @@ export function interpretPythonTypeBinding(captures: CaptureMatch): ParsedTypeBi
 }
 
 // Python identifiers: XID_Start or an underscore, then XID_Continue (marks and digits included).
-const PY_NAME = String.raw`[\p{XID_Start}_]\p{XID_Continue}*`;
+export const PY_NAME = String.raw`[\p{XID_Start}_]\p{XID_Continue}*`;
 const UNION_ARM_NAME_RE = new RegExp(String.raw`^${PY_NAME}(?:\.${PY_NAME})*$`, 'u');
 const SUBSCRIPT_RE = new RegExp(String.raw`^((?:${PY_NAME}\.)?${PY_NAME})\[(.+)\]$`, 'su');
 
