@@ -196,7 +196,7 @@ Release CI starts when a maintainer requests an RC with `gh workflow run publish
 
 Paired benchmarks compare against the nearest earlier first-parent RC marker with a successful main Publish run that passed all seven benchmark jobs. Stable Docker images build after npm publication for the same commit.
 
-Reused package reports and eval receipts feed the same release audit as fresh results. SonarQube Cloud automatically analyzes pushes to `main`. The six legacy three-shard platform check names summarize the full native matrix on releases.
+Reused package reports and eval receipts feed the same release audit as fresh results. GitHub Actions scans pushes to `main` for SonarQube Cloud. The six legacy three-shard platform check names summarize the full native matrix on releases.
 
 ### Complete execution, including platform and benchmark tests
 
