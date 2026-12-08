@@ -762,7 +762,8 @@ export interface NameClaim {
   readonly neverCallee?: boolean;
   /** Set on a `blocked` claim when two or more bindings of the name compete
    * and the provider declined to pick a winner. Marks a barrier, not a missing
-   * binding: a call it blocks had a real target the index cannot name. */
+   * binding or proof that a target exists: a call it blocks may have had one,
+   * so results it touches are a lower bound. */
   readonly competing?: boolean;
   /** With `competing`: the source-side names the competing imports bind, when
    * they differ from the local spelling (`from m import f as g` binds `g` to

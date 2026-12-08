@@ -635,6 +635,35 @@ describe('CLI end-to-end', () => {
         cleanupTempDirSync(parentB);
       }
     }, 360000); // 6-min outer budget (4 × ~60s analyze calls + fixture setup)
+
+    // A blank alias used to be written to the registry at the end of a complete
+    // analysis. The strict reader refuses such a row together with the whole
+    // file, so that one run made every later analyze on the machine fail.
+    it('a blank --name is refused before anything is indexed or registered', () => {
+      const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-home-blank-name-'));
+      const repo = makeMiniRepoCopy('blank-name', 'gn-blank-name-');
+      const parent = path.dirname(repo);
+
+      try {
+        for (const name of ['', '   ']) {
+          const result = runCliWithEnv(
+            ['analyze', '--name', name],
+            repo,
+            { GITNEXUS_HOME: gnHome },
+            60000,
+          );
+          const label = `gitnexus analyze --name ${JSON.stringify(name)}`;
+          const output = `${result.stdout}${result.stderr}`;
+          expect(result.status, `${label}\n${output}`).toBe(1);
+          expect(output, label).toContain('--name must not be empty.');
+          expect(fs.existsSync(path.join(repo, '.gitnexus')), label).toBe(false);
+          expect(fs.existsSync(path.join(gnHome, 'registry.json')), label).toBe(false);
+        }
+      } finally {
+        cleanupTempDirSync(gnHome);
+        cleanupTempDirSync(parent);
+      }
+    }, 150000); // 2 calls that stop before the analysis; on the code before the fix each one runs it
   });
 
   // ─── gitnexus remove <target> (#664) ─────────────────────────────

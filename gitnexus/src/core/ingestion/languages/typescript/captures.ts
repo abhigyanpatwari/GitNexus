@@ -82,7 +82,7 @@ import {
 } from './property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
-import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
+import { unwrapTransparentReceiver, type ElementIndexEvidence } from '../../utils/call-analysis.js';
 import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
@@ -786,6 +786,7 @@ export function emitTsScopeCaptures(
   filePath: string,
   cachedTree?: unknown,
   sourceMeta?: { scriptLanguage?: string },
+  isElementIndex?: ElementIndexEvidence,
 ): readonly CaptureMatch[] {
   const grammarPath = sourceMeta?.scriptLanguage === 'tsx' ? `${filePath}.tsx` : filePath;
   // Reuse a pre-parsed Tree when the caller passes one via `cachedTree`; a
@@ -1301,7 +1302,12 @@ export function emitTsScopeCaptures(
         );
       }
     }
-    synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver'], literalMethodName);
+    synthesizeReceiverChainCapture(
+      grouped,
+      groupedNodes['@reference.receiver'],
+      literalMethodName,
+      isElementIndex,
+    );
     // Fresh allocations and receiver evidence must precede loop classification.
     capturePropertyOwner(
       grouped,
