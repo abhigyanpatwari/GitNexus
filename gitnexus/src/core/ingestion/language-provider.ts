@@ -1173,6 +1173,10 @@ interface LanguageProviderConfig {
    * disk store WITHOUT a main-thread re-parse. The main thread restores them
    * via the matching `ScopeResolver.applyCaptureSideChannel` hook.
    *
+   * When extraction fails, `extractParsedFile` calls this hook once and
+   * discards the result, so a provider that consumes its per-file state on
+   * collection releases whatever the failed capture pass recorded.
+   *
    * Cloneability contract: MUST return plain data (objects / arrays /
    * primitives — no functions, symbols, or tree-sitter `SyntaxNode`s) so it
    * survives BOTH the worker→main structured clone AND `JSON.stringify` + the

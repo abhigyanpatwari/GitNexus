@@ -5016,3 +5016,57 @@ void caller() { const int x = 0; const int* p = &x; const int** cpp = &p; f(cpp)
     expect(calls).toEqual([]);
   });
 });
+
+describe('C++ calls to reference-returning free functions (#4519)', () => {
+  const fixture = useFixture('cpp-reference-return-free-calls', {
+    'main.cpp': `int g_value = 0;
+int& slot() { return g_value; }
+const int& peek() { return g_value; }
+int&& take() { return 1; }
+int* addr() { return &g_value; }
+int* g_cell = &g_value;
+int*& cell() { return g_cell; }
+int ref() { return 1; }
+void sink(int) {}
+void run() {
+  slot();
+  addr();
+  peek();
+  ref();
+  take();
+  cell();
+  sink(slot());
+}
+
+struct User { void save() const {} };
+User g_user;
+User& getUser() { return g_user; }
+const User& peekUser();
+const User& peekUser() { return g_user; }
+void chainRef() {
+  getUser().save();
+  peekUser().save();
+}
+
+int main() {
+  run();
+  chainRef();
+}
+`,
+  });
+
+  it('links CALLS edges from caller to lvalue, const, and rvalue reference-returning free functions', () => {
+    const runTargets = getRelationships(fixture(), 'CALLS')
+      .filter((c) => c.source === 'run')
+      .map((c) => c.target)
+      .sort();
+    expect(runTargets).toEqual(['addr', 'cell', 'peek', 'ref', 'sink', 'slot', 'take']);
+  });
+
+  it('resolves chained member calls on reference-returning free functions', () => {
+    const chainCalls = getRelationships(fixture(), 'CALLS').filter(
+      (c) => c.source === 'chainRef' && c.target === 'save',
+    );
+    expect(chainCalls).toHaveLength(2);
+  });
+});
