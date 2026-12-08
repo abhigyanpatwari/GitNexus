@@ -4,6 +4,7 @@ import {
   CONDITION_BINDING_NODE_TYPES,
   binderNamed,
   conditionBinderOf,
+  headerBinds,
 } from './condition-binders.js';
 
 interface WrittenType {
@@ -55,6 +56,16 @@ function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
   return undefined;
 }
 
+const UNTYPED_BINDERS = new Set(['for_statement', 'switch_entry', 'catch_block']);
+
+/** A loop variable, case pattern or catch pattern hides an outer `name` inside its body
+ * but has no written type here, so the lookup stops with an untyped binding. */
+function untypedBinding(node: SyntaxNode, name: string): Binding | undefined {
+  const parent = node.parent;
+  if (node.type !== 'statements' || !parent || !UNTYPED_BINDERS.has(parent.type)) return undefined;
+  return headerBinds(parent, name) ? { scope: parent } : undefined;
+}
+
 /** A later condition of an `if let` / `while let`, or its successful arm. */
 function conditionBinding(node: SyntaxNode, name: string): Binding | undefined {
   const bound = conditionBinderOf(node, name);
@@ -97,7 +108,10 @@ export function swiftWrittenBinding(site: SyntaxNode, name: string): Binding | u
   for (let node: SyntaxNode | null = site; node; node = node.parent) {
     if (node.type === 'class_declaration' || node.type === 'protocol_declaration') return undefined;
     const binding =
-      precedingLocal(node, name) ?? conditionBinding(node, name) ?? enclosingBinding(node, name);
+      precedingLocal(node, name) ??
+      conditionBinding(node, name) ??
+      untypedBinding(node, name) ??
+      enclosingBinding(node, name);
     if (binding) return binding;
   }
   return undefined;

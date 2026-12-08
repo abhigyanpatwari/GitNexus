@@ -1514,6 +1514,58 @@ labeled(source: [User()], other: [Guest()])
   },
   {
     language: SupportedLanguages.Swift,
+    // Swift 6.4.3 prints address.marker five times. A loop, case or catch variable named
+    // `other` hides the `[Guest]?` parameter, so `if let xs = other` must not read it:
+    // those four calls stay unresolved rather than link `Guest.marker`.
+    files: {
+      'main.swift': `struct User { func marker() { print("user.marker") } }
+struct Guest { func marker() { print("guest.marker") } }
+struct Address { func marker() { print("address.marker") } }
+enum E: Error { case w([Address]?) }
+func forShadow(_ xs: [User], _ other: [Guest]?, _ rows: [[Address]?]) {
+    for other in rows { if let xs = other { xs[0].marker() } }
+}
+func caseShadow(_ xs: [User], _ other: [Guest]?, _ rows: [[Address]??]) {
+    switch rows[0] { case .some(let other): if let xs = other { xs[0].marker() }; case .none: break }
+}
+func catchShadow(_ xs: [User], _ other: [Guest]?) {
+    do { throw E.w([Address()]) } catch E.w(let other) { if let xs = other { xs[0].marker() } } catch {}
+}
+func closureShadow(_ xs: [User], _ other: [Guest]?, _ rows: [[Address]?]) {
+    rows.forEach { other in if let xs = other { xs[0].marker() } }
+}
+func lambdaParam(_ xs: [User], _ other: [Guest]?) {
+    let f = { (other: [Address]?) in if let xs = other { xs[0].marker() } }
+    f([Address()])
+}
+forShadow([], [Guest()], [[Address()]]); caseShadow([], [Guest()], [[Address()]]); catchShadow([], [Guest()])
+closureShadow([], [Guest()], [[Address()]]); lambdaParam([], [Guest()])
+`,
+    },
+    rows: [
+      ...[
+        ['forShadow', 6],
+        ['caseShadow', 9],
+        ['catchShadow', 12],
+        ['closureShadow', 15],
+      ].map(([source, line]) => ({
+        language: 'swift',
+        source: String(source),
+        member: 'marker',
+        targets: [],
+        drops: [`main.swift:${line}`],
+      })),
+      {
+        language: 'swift',
+        source: 'lambdaParam',
+        member: 'marker',
+        targets: ['Function:main.swift:Address.marker#0'],
+        drops: [],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
     files: {
       'main.swift': `struct Original { func marker() -> String { "Original" } }
 struct Guest { func marker() -> String { "Guest" } }
