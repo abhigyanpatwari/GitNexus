@@ -715,3 +715,35 @@ export function afterWrite({item}: GuardBox) { if (!item) return; item = null; r
     expectRefusal(result(), 'guards.ts', line, 'ping', 'receiver-unresolved');
   });
 });
+
+describe('JSDoc object property tag owners', () => {
+  const result = useFixture('destructured-params', {
+    'doc-objects.js': `
+export class ObjectDocLeaf { ping() { return 'leaf'; } }
+/** @param {Object} opts
+ * @param {ObjectDocLeaf} opts.item */
+export function upperObject({item}) { return item.ping(); }
+/** @param {object} opts
+ * @param {ObjectDocLeaf} opts.item */
+export function lowerObject({item}) { return item.ping(); }
+/** @param {{}} opts
+ * @param {ObjectDocLeaf} opts.item */
+export function emptyRecord({item}) { return item.ping(); }
+/** @param {{ }} opts
+ * @param {ObjectDocLeaf} opts.item */
+export function spacedRecord({item}) { return item.ping(); }
+`,
+  });
+
+  it.each(['upperObject', 'lowerObject'])('uses the property tag for %s', (caller) => {
+    expect(methodTargets(result(), caller)).toEqual(['Method:doc-objects.js:ObjectDocLeaf.ping#0']);
+  });
+
+  it.each([
+    ['emptyRecord', 11],
+    ['spacedRecord', 14],
+  ] as const)('records why %s cannot use a property tag', (caller, line) => {
+    expect(methodTargets(result(), caller)).toEqual([]);
+    expectRefusal(result(), 'doc-objects.js', line, 'ping', 'receiver-type-unresolved');
+  });
+});

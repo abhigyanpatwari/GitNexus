@@ -684,12 +684,17 @@ function collectJsParamSlots(fn: SyntaxNode): JsParamSlot[] {
     .map(extractJsParamSlot);
 }
 
-const DOC_OBJECT_TYPES = new Set(['Object', 'object', '{}']);
+const PROPERTY_TAG_ROOTS = new Set(['Object', 'object']);
+
+/** TypeScript groups dotted property tags under a documented object parameter. */
+function ownsPropertyTags({ type: spelling }: JsDocMember): boolean {
+  return PROPERTY_TAG_ROOTS.has(spelling);
+}
 
 function documentedPaths(entries: readonly JsDocParam[]): readonly JsDocMember[] {
   const first = entries[0];
   const root = { ...first, path: [] };
-  if (first.path.length || !DOC_OBJECT_TYPES.has(first.type)) {
+  if (first.path.length || !ownsPropertyTags(first)) {
     if (first.type.startsWith('{')) return parseJsDocInlineRecord(first.type) ?? [];
     return [root];
   }
@@ -698,7 +703,7 @@ function documentedPaths(entries: readonly JsDocParam[]): readonly JsDocMember[]
   const members: JsDocMember[] = [];
   for (const entry of entries.slice(1)) {
     if (!objects.has(entry.path.slice(0, -1).join('.'))) continue;
-    if (DOC_OBJECT_TYPES.has(entry.type)) objects.add(entry.path.join('.'));
+    if (ownsPropertyTags(entry)) objects.add(entry.path.join('.'));
     members.push(entry);
   }
   return members;
