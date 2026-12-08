@@ -32,6 +32,8 @@ const expected = {
     'sameJoin',
     'sameJump',
     'sameJoinTwice',
+    'superglobalFunction',
+    'superglobalClosure',
   ],
   B: [
     'takenAnd',

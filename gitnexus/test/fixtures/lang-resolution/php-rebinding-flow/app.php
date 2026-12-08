@@ -69,8 +69,11 @@ function caught(A $p) { try { throw new E(); } catch (E $p) { return $p->m(); } 
 function unionCatch(A $p, bool $flag) { try { throw $flag ? new E() : new F(); } catch (E|F $p) { return $p->m(); } }
 function opaqueFactory() { $name = ['B'][0]; return new $name(); }
 function unreadable(A $p) { $p = opaqueFactory(); return $p->m(); }
+$_SESSION = new A();
+function superglobalFunction() { return $_SESSION->m(); }
+function superglobalClosure() { $f = function () { return $_SESSION->m(); }; return $f(); }
 
-foreach (['skippedAnd', 'skippedUnary', 'skippedArray', 'takenEmptyArray', 'takenAnd', 'skippedOr', 'takenOr', 'skippedTernary', 'takenTernary', 'skippedMatch', 'takenMatch', 'skippedCoalesce', 'takenCoalesce', 'skippedCoalesceAssign', 'takenCoalesceAssign', 'writeField', 'destructure', 'localFactory', 'escapedFactory', 'importGlobal', 'variableWrite', 'aliasWrite', 'detachedAlias', 'refClosure', 'valueClosure', 'mixedRefClosure', 'unsetCapture', 'nestedInvoke', 'reusedClosure', 'resetClosure', 'jump', 'caught', 'unreadable'] as $probe) {
+foreach (['skippedAnd', 'skippedUnary', 'skippedArray', 'takenEmptyArray', 'takenAnd', 'skippedOr', 'takenOr', 'skippedTernary', 'takenTernary', 'skippedMatch', 'takenMatch', 'skippedCoalesce', 'takenCoalesce', 'skippedCoalesceAssign', 'takenCoalesceAssign', 'writeField', 'destructure', 'localFactory', 'escapedFactory', 'importGlobal', 'variableWrite', 'aliasWrite', 'detachedAlias', 'refClosure', 'valueClosure', 'mixedRefClosure', 'unsetCapture', 'nestedInvoke', 'reusedClosure', 'resetClosure', 'jump', 'caught', 'unreadable', 'superglobalFunction', 'superglobalClosure'] as $probe) {
     echo $probe, ' ', $probe(new A()), PHP_EOL;
 }
 foreach (['mixedAnd', 'mixedTernary', 'mixedMatch', 'mixedJump', 'sameJump', 'unionCatch', 'detachedCapture', 'conditionalReset', 'sameMatch', 'sameJoin', 'sameJoinTwice', 'conditionalExit'] as $probe) {
