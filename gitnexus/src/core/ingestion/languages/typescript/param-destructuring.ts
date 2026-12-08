@@ -370,7 +370,8 @@ function comparedWithNull(
     return undefined;
   const operator = test.childForFieldName('operator')?.type;
   if (operator === (branch ? '!=' : '==')) return true;
-  return operator === (branch ? '!==' : '===') ? 'null' : undefined;
+  const strict = branch ? '!==' : '===';
+  return operator === strict ? 'null' : undefined;
 }
 
 function guardClause(statement: SyntaxNode, local: string): ParamAccessGuard | undefined {
