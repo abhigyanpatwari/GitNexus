@@ -1,4 +1,6 @@
 import type { ScopeId, SourcePosition } from 'gitnexus-shared';
+import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { getGoParser } from './query.js';
 import { matchingGoDelimiter } from './generic-type-parameters.js';
 import type { GoIndexType } from './index-scalar.js';
 
@@ -23,6 +25,7 @@ export interface GoStructure {
   readonly element?: string;
   readonly direction?: 'send' | 'receive' | 'both';
   readonly needsMethod?: boolean;
+  readonly embedded?: readonly string[];
 }
 
 function sequenceType(name: string): GoStructure | undefined {
@@ -36,17 +39,31 @@ function sequenceType(name: string): GoStructure | undefined {
   return { kind: 'array', size, element };
 }
 
+function interfaceStructure(name: string): GoStructure {
+  if (/^interface\s*\{\s*\}$/.test(name)) return { kind: 'interface' };
+  // Only direct method elements contribute methods. In particular a method inside
+  // the signature of an embedded type is not a method on this interface.
+  const tree = parseSourceSafe(getGoParser(), 'package p\ntype K ' + name);
+  const node = tree.rootNode.lastNamedChild?.firstNamedChild?.childForFieldName('type');
+  if (node?.type !== 'interface_type' || node.hasError) return { kind: 'interface' };
+  const members = node.namedChildren;
+  const embedded = members
+    .filter((member) => member.type === 'type_elem')
+    .map((member) => member.text);
+  return {
+    kind: 'interface',
+    needsMethod: members.some((member) => member.type === 'method_elem'),
+    embedded,
+  };
+}
+
 function structure(name: string): GoStructure | undefined {
   if (name.startsWith('[')) return sequenceType(name);
   if (name.startsWith('*')) return { kind: 'pointer', element: name.slice(1).trim() };
   if (/^struct\s*\{/.test(name)) return { kind: 'struct' };
   if (/^map\s*\[/.test(name)) return { kind: 'map' };
   if (/^func\s*\(/.test(name)) return { kind: 'function' };
-  if (/^interface\s*\{/.test(name)) {
-    // Only a written method proves a requirement; embedded interface types can be empty.
-    const needsMethod = /^interface\s*\{\s*[\p{L}_][\p{L}\p{Nd}_]*\s*\(/u.test(name);
-    return { kind: 'interface', needsMethod };
-  }
+  if (/^interface\s*\{/.test(name)) return interfaceStructure(name);
   const channel = /^(<-\s*)?chan\b\s*(<-)?\s*/.exec(name);
   if (!channel) return undefined;
   let direction: GoStructure['direction'] = 'both';

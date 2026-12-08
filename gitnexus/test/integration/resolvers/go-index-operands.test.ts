@@ -179,6 +179,8 @@ it('preserves the compiler-accepted Go targets through a worker parse and a disk
     'ArrayWide',
     'GoodArrayKey',
     'GoodChannel',
+    'GoodEmbeddedEmpty',
+    'GoodEmbeddedMethod',
     'GoodReceiveChannel',
     'GoodStructKey',
     'MapAliasBuiltin',

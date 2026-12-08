@@ -121,6 +121,14 @@ type MethodKeyInterface interface{ M() }
 type MethodKeyAlias = MethodKeyInterface
 type EmptyKeyInterface interface{}
 
+type NestedMethods interface { EmptyKeyInterface; M() }
+type RequiredKey interface { NestedMethods }
+type OptionalKey interface { EmptyKeyInterface }
+func BadLaterMethod(m map[NestedMethods]User, k bool) { m[k].Save() }
+func BadEmbeddedMethod(m map[RequiredKey]User) { m[true].Save() }
+func GoodEmbeddedMethod(m map[RequiredKey]User, k MethodKey) { m[k].Save() }
+func GoodEmbeddedEmpty(m map[OptionalKey]User, k bool) { m[k].Save() }
+
 func MapInterfaceBadLiteral(m map[interface{ M() }]User)           { m[true].Save() }
 func MapInterfaceBadTyped(m map[interface{ M() }]User, k bool)     { m[k].Save() }
 func MapInterfaceDefined(m map[interface{ M() }]User, k MethodKey) { m[k].Save() }

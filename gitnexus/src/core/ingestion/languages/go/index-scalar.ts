@@ -140,6 +140,24 @@ export function goElementType(shape: GoStructure, via: IndexRoute): GoIndexType 
   return resolveGoIndexType(shape.element, shape.site, via.declarationContext.indexes);
 }
 
+/** Include methods promoted from embedded interfaces in the declaring scope. */
+export function goInterfaceNeedsMethod(key: GoStructure, via: IndexRoute): boolean {
+  const pending = [key];
+  const seen = new Set<string>();
+  for (let i = 0; i < pending.length; i++) {
+    const next = pending[i];
+    if (next.needsMethod) return true;
+    for (const element of next.embedded ?? []) {
+      const marker = `${next.site?.scope}:${next.site?.position?.startLine}:${next.site?.position?.startCol}:${element}`;
+      if (seen.has(marker)) continue;
+      seen.add(marker);
+      const base = goElementType({ ...next, element }, via);
+      if (base?.kind === 'interface') pending.push(base);
+    }
+  }
+  return false;
+}
+
 /** true, false and nil can be redeclared; only a name visible at the subscript changes the literal. */
 export function shadowsGoIndexValue(name: string, via: IndexRoute): boolean {
   const ctx = via.declarationContext;

@@ -6,6 +6,7 @@ import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js'
 import {
   goElementType,
   goIndexType,
+  goInterfaceNeedsMethod,
   shadowsGoIndexValue,
   type GoIndexType,
 } from './index-scalar.js';
@@ -158,14 +159,17 @@ function permitsMapKey(via: IndexRoute, key: GoIndexType): boolean {
   const operand = via.operand;
   if (operand.kind === 'literal') {
     if (key.kind === 'scalar') return assignableLiteral(operand.value, key.base);
-    if (key.kind === 'interface') return !key.needsMethod || operand.value === 'nil';
+    if (key.kind === 'interface')
+      return !goInterfaceNeedsMethod(key, via) || operand.value === 'nil';
     return operand.value === 'nil' && (key.kind === 'pointer' || key.kind === 'channel');
   }
   const type = goIndexType(operand.value, via, 'operand');
   if (!type) return true;
   if (key.kind === 'interface') {
     // Predeclared scalars have no methods. A defined scalar may implement the interface.
-    return !key.needsMethod || type.kind !== 'scalar' || type.base !== type.identity;
+    return (
+      !goInterfaceNeedsMethod(key, via) || type.kind !== 'scalar' || type.base !== type.identity
+    );
   }
   return compatibleGoTypes(type, key, (shape) => goElementType(shape, via));
 }
