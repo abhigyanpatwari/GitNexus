@@ -434,7 +434,7 @@ function landsIn(branch: Branch, jump: Jump): boolean | 'break' {
   if (branch.kind === 'loop') return jump === 'break' || jump === 'continue';
   if (branch.kind === 'suppress') return true;
   const handlers = branch.kind === 'try' ? (branch.handlers ?? []).map(armBlock) : [];
-  if (handlers.some((block) => jumpEnding(block) === undefined)) return true;
+  if (handlers.some((block) => terminalJumps(block) === undefined)) return true;
   const blocks = [...handlers, branch.final ?? null].filter(
     (block): block is SyntaxNode => block !== null,
   );
@@ -653,7 +653,7 @@ function tryBodyOf(fn: Region, branch: Branch, name: string, declaration: Syntax
       (clause) => clause !== undefined && lastBindingWithin(bindings, clause) !== undefined,
     );
     // A handler that ends with a jump never reaches past the `try`.
-    const fallsThrough = handlers.some((handler) => jumpEnding(armBlock(handler)) === undefined);
+    const fallsThrough = handlers.some((handler) => terminalJumps(armBlock(handler)) === undefined);
     const last = lastBindingWithin(bindings, branch.arms[0]!);
     memo = {
       body: {

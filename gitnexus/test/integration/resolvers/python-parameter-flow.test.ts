@@ -28,6 +28,7 @@ const expected = [
   ['mixed_exits', 'A'],
   ['one_element', 'A'],
   ['first_iteration', 'A'],
+  ['mixed_handler', 'A'],
 ];
 const ambiguous = [
   'uncertain_and',
@@ -39,8 +40,9 @@ const ambiguous = [
   'splat',
   'rebound_range',
   'repeatable',
+  'handler_resumes',
 ];
-const unresolvedReceivers = new Set(['manager', 'manager_value']);
+const unresolvedReceivers = new Set(['manager', 'manager_value', 'handler_resumes']);
 
 describe('Python parameter receivers on reachable paths', () => {
   const result = useFixture(

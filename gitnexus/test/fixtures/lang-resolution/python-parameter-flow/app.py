@@ -231,6 +231,36 @@ def repeatable(p: A, flag):
     return ''.join(seen)
 
 
+def mixed_handler(p: A, change, fail, stop):
+    seen = []
+    for _ in range(2):
+        try:
+            if change:
+                p = B()
+                may_raise(fail)
+                return 'returned'
+            may_raise(fail)
+        except ValueError:
+            if stop: break
+            return 'caught'
+        seen.append(p.mark())
+    return ''.join(seen)
+
+
+def handler_resumes(p: A, change, fail, stop):
+    seen = []
+    for _ in range(2):
+        try:
+            if change:
+                p = B()
+                may_raise(fail)
+                return 'returned'
+        except ValueError:
+            if stop: break
+        seen.append(p.mark())
+    return ''.join(seen)
+
+
 if __name__ == '__main__':
     cases = (
         (skipped_and, [()], ['A']), (taken_and, [()], ['B']),
@@ -255,6 +285,9 @@ if __name__ == '__main__':
         (one_element, [()], ['A']), (splat, [([],), ([0, 0],)], ['', 'AB']),
         (first_iteration, [()], ['A']), (rebound_range, [(lambda _: [0, 0],)], ['AB']),
         (repeatable, [(False,), (True,)], ['AB', 'A']),
+        (mixed_handler, [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
+         ['AA', 'returned', 'caught', '']),
+        (handler_resumes, [(False, False, False), (True, True, False), (True, True, True)], ['AA', 'BB', '']),
     )
     for function, inputs, expected in cases:
         actual = [function(A(), *args) for args in inputs]
