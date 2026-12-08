@@ -1429,6 +1429,39 @@ outerStill([User()], [Address()]); sameName([User()])
   },
   {
     language: SupportedLanguages.Swift,
+    // Swift 6.4.3 prints guest.marker twice and user.marker twice.
+    files: {
+      'main.swift': `struct User { func marker() { print("user.marker") } }
+struct Guest { func marker() { print("guest.marker") } }
+func guardCopy(_ xs: [Guest]?) {
+    guard let xs = xs else { return }
+    do { let xs = xs; xs[0].marker() }
+}
+func paramCopy(_ xs: [User]) { do { let xs = xs; xs[0].marker() } }
+func paramCopyTop(_ xs: [User]) { let xs = xs; xs[0].marker() }
+func ifCopy(_ xs: [User], _ g: [Guest]?) { if let xs = g { let xs = xs; xs[0].marker() } }
+guardCopy([Guest()]); paramCopy([User()]); paramCopyTop([User()]); ifCopy([], [Guest()])
+`,
+    },
+    rows: [
+      ...['guardCopy', 'ifCopy'].map((source) => ({
+        language: 'swift',
+        source,
+        member: 'marker',
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
+      })),
+      ...['paramCopy', 'paramCopyTop'].map((source) => ({
+        language: 'swift',
+        source,
+        member: 'marker',
+        targets: ['Function:main.swift:User.marker#0'],
+        drops: [],
+      })),
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
     // Swift 6.4.3 prints user.marker three times: an extension of the standard
     // `Swift.Array` does not change what a written `[User]` parameter subscripts to.
     files: {
