@@ -7,6 +7,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import {
   scalarMemberOf,
+  valueTypeOf,
   writableParameter,
   type ExtensionArgument,
   type ExtensionParameter,
@@ -130,10 +131,23 @@ function nullFit(target: SymbolDefinition): Fit {
   return target.type === 'Record' ? 'unknown' : 'no';
 }
 
+function objectFit(actual: SymbolDefinition | undefined, scopes: ScopeResolutionIndexes): Fit {
+  if (!actual) return 'unknown';
+  const value = valueTypeOf(actual, scopes);
+  if (value === 'ref') return 'no';
+  if (
+    value === 'boxable' ||
+    actual.type === 'Class' ||
+    actual.type === 'Interface' ||
+    actual.type === 'Record'
+  )
+    return 'yes';
+  return 'unknown';
+}
+
 function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit {
   const actual = findClassBindingInScope(ctx.caller, arg.type, ctx.scopes);
-  if (type === 'object')
-    return actual?.type === 'Class' || actual?.type === 'Interface' ? 'yes' : 'unknown';
+  if (type === 'object') return objectFit(actual, ctx.scopes);
   const target = findClassBindingInScope(ctx.declaration, type.replace(/\?$/u, ''), ctx.scopes);
   if (!target) return 'unknown';
   if (arg.type === 'null') return nullFit(target);

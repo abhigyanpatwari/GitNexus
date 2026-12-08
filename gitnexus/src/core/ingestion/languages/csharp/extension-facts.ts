@@ -165,7 +165,9 @@ export function recordExtensionDeclaration(
     value &&
     (value.type !== 'record_declaration' || value.children.some((c) => c.type === 'struct'))
   ) {
-    facts.valueTypes[nodePosition(name)] = hasModifier(value, 'ref') ? 'ref' : 'boxable';
+    // The grammar puts the ref keyword directly on a ref struct declaration.
+    const byRefLike = value.children.some((child) => child.type === 'ref');
+    facts.valueTypes[nodePosition(name)] = byRefLike ? 'ref' : 'boxable';
   }
   const property = nodes['@declaration.property'];
   const scalar = property && scalarMember(property);

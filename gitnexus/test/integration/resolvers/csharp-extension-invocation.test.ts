@@ -65,3 +65,14 @@ checkInvocations(
     ['WrongElement', 'Exact', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
   ],
 );
+
+checkInvocations(
+  'boxing',
+  ['Program.cs', 'Rejected.cs'],
+  [
+    ['StructBox', 'Box', 'Method:Program.cs:Ext.Box#2'],
+    ['RecordStructBox', 'Box', 'Method:Program.cs:Ext.Box#2'],
+    ['RecordClassObject', 'Box', 'Method:Program.cs:Ext.Box#2'],
+  ],
+  [['RefStructBox', 'Box', 'overload-inapplicable', 'csharp-extension-method-inapplicable']],
+);
