@@ -144,8 +144,8 @@ export function goElementType(shape: GoStructure, via: IndexRoute): GoIndexType 
 export function goInterfaceNeedsMethod(key: GoStructure, via: IndexRoute): boolean {
   const pending = [key];
   const seen = new Set<string>();
-  for (let i = 0; i < pending.length; i++) {
-    const next = pending[i];
+  // The list grows while it is read: an embedded interface is visited after the ones before it.
+  for (const next of pending) {
     if (next.needsMethod) return true;
     for (const element of next.embedded ?? []) {
       const marker = `${next.site?.scope}:${next.site?.position?.startLine}:${next.site?.position?.startCol}:${element}`;
