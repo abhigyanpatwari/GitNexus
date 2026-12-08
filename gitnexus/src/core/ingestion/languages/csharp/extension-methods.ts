@@ -5,7 +5,11 @@
 import type { ReferenceSite, ScopeId, SymbolDefinition, ParameterTypeClass } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
-import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
+import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import type {
+  ReceiverMemberResolution,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
 import {
   findClassBindingInScope,
   findEnclosingClassDef,
@@ -210,12 +214,14 @@ function toCandidate(
   const name = simpleName(def);
   const owner = def.ownerId && scopes.defs.get(def.ownerId);
   const scope = declaringScopes.get(def.nodeId);
-  if (!signature || !base || !name || !owner || !scope) return undefined;
+  if (!signature || !name || !owner || !scope) return undefined;
+  if (!base && !isArrayType(signature.parameters[0].type)) return undefined;
   const namespace = namespaceOfClass(owner);
   const ownerKey = typeKey(owner);
   if (!ownerKey) return undefined;
   const receiverTypeKey =
-    base === 'object' ? base : resolveReceiverTypeKey(base, scope, namespace, scopes, typeKeys);
+    base &&
+    (base === 'object' ? base : resolveReceiverTypeKey(base, scope, namespace, scopes, typeKeys));
   return {
     name,
     candidate: {
@@ -253,6 +259,21 @@ function extensionTable(scopes: ScopeResolutionIndexes): ExtensionTable {
   }
   return table;
 }
+
+/** A framework primitive has no source owner. Numeric widening is an argument
+ * conversion, but cannot make a differently typed extension receiver applicable. */
+export const selectCsharpExtensionReceiver: NonNullable<
+  ScopeResolver['selectReceiverTypeOwner']
+> = (ref, site, scopes) => {
+  const actual = ref.declaredSpelling ?? ref.rawName;
+  if (site.kind !== 'call' || !isCsharpReservedTypeKeyword(actual)) return undefined;
+  const candidates = extensionTable(scopes).get(site.name);
+  const mismatched = candidates?.every(
+    ({ spelling }) =>
+      isCsharpReservedTypeKeyword(spelling) && spelling !== 'object' && spelling !== actual,
+  );
+  return mismatched ? null : undefined;
+};
 
 function visibleNamespaces(scopeId: ScopeId, scopes: ScopeResolutionIndexes) {
   const tiers = extensionLookupTiers(scopes);
@@ -383,8 +404,17 @@ function constructedReceiverFit(formal: string, actual?: string): Fit {
   return a === b ? 'yes' : 'no';
 }
 
+function valueReceiverFit(formal: string, actual?: string): Fit {
+  if (!actual) return 'unknown';
+  if (formal.endsWith('?') !== actual.endsWith('?')) return 'no';
+  return constructedReceiverFit(formal, actual);
+}
+
 function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): ReceiverMatch {
   const { ranks, owner, spelling } = call;
+  if (isArrayType(candidate.spelling) && spelling && !isArrayType(spelling)) {
+    return { fit: 'no', rank: Infinity };
+  }
   const key = candidate.receiverTypeKey;
   if (!key) return { fit: 'unknown', rank: Infinity };
   const rank = ranks.get(key);
@@ -394,10 +424,7 @@ function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): Recei
   const value = valueTypeOf(owner, call.scopes);
   if (value === 'ref' && (key === 'object' || candidate.interfaceReceiver))
     return { fit: 'no', rank };
-  if (rank === 0 && value) {
-    if (!spelling) return { fit: 'unknown', rank };
-    if (candidate.spelling.endsWith('?') !== spelling.endsWith('?')) return { fit: 'no', rank };
-  }
+  if (rank === 0 && value) return { fit: valueReceiverFit(candidate.spelling, spelling), rank };
   const fit = constructedReceiverFit(candidate.spelling, rank === 0 ? spelling : undefined);
   return { fit, rank };
 }

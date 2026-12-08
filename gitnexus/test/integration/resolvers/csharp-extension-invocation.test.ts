@@ -5,7 +5,7 @@ import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader
 import { getRelationships, useFixture } from './helpers.js';
 
 type Binding = readonly [caller: string, member: string, target: string];
-type Refusal = readonly [caller: string, member: string, reason: string, detail: string];
+type Refusal = readonly [caller: string, member: string, reason: string, detail?: string];
 
 function checkInvocations(
   directory: string,
@@ -36,16 +36,16 @@ function checkInvocations(
       expect(targets(caller, member)).toEqual([target]);
     });
     it.each(refusals)('%s refuses %s', (caller, member, reason, detail) => {
-      const outcome = result().resolutionOutcomes?.find(
-        (entry) =>
-          entry.kind === 'suppressed' &&
-          entry.siteKind === 'call' &&
-          entry.name === member &&
-          entry.callerId?.includes('.' + caller + '#'),
-      );
+      const outcome = result().resolutionOutcomes?.find((entry) => {
+        if (entry.kind !== 'suppressed' || entry.siteKind !== 'call' || entry.name !== member)
+          return false;
+        if (entry.callerId) return entry.callerId.includes('.' + caller + '#');
+        const line = files[entry.filePath]?.split('\n').at(entry.range.startLine - 1);
+        return line?.includes(caller + '(');
+      });
       expect({ targets: targets(caller, member), outcome }).toEqual({
         targets: [],
-        outcome: expect.objectContaining({ reason, detail }),
+        outcome: expect.objectContaining(detail ? { reason, detail } : { reason }),
       });
     });
   });
@@ -176,4 +176,14 @@ checkInvocations(
   ['Program.cs'],
   [['FrameworkType', 'Known', 'Property:Program.cs:Receiver.Known']],
   [['MissingType', 'Unbound', 'overload-unknown', 'csharp-member-type-unknown']],
+);
+
+checkInvocations(
+  'receiver-errors',
+  ['Rejected.cs'],
+  [],
+  [
+    ['CountScalar', 'Count', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+    ['NoWidening', 'Widen', 'receiver-unresolved'],
+  ],
 );
