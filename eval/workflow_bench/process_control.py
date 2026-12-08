@@ -227,16 +227,20 @@ def _pid_namespace_wrapper(command: Sequence[str] | str, shell: bool) -> bool:
     return "--unshare-pid" in args and "--die-with-parent" in args
 
 
-def _group_exists(pgid: int) -> bool:
+def _probe_group(pgid: int) -> Literal["gone", "exists", "uncertain"]:
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
-        return False
+        return "gone"
     except PermissionError:
         # The group exists but ownership is unexpectedly insufficient. Keep
         # the conservative path and attempt the terminating signal.
-        return True
-    return True
+        return "uncertain"
+    return "exists"
+
+
+def _group_exists(pgid: int) -> bool:
+    return _probe_group(pgid) != "gone"
 
 
 _PROC_ROOT = Path("/proc")
@@ -348,26 +352,23 @@ def _classify_proc_group_liveness(pgid: int, *, proc_root: Path = _PROC_ROOT) ->
     return False if second <= first else None
 
 
-def _kill_remaining_group(pgid: int, reap_grace: float, cancel_event: threading.Event | None) -> bool:
-    """Return whether the exited leader's process group needed SIGKILL."""
-    if sys.platform == "linux":
-        # killpg succeeds even when all that remains is a zombie awaiting
-        # reaping by init. Stop any live descendants immediately so they
-        # cannot keep working while we wait for the kernel to retire the group.
-        os.killpg(pgid, signal.SIGSTOP)
-        deadline = time.monotonic() + reap_grace
-        while True:
-            if not _group_exists(pgid):
-                return False
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
-                break
-            time.sleep(min(0.02, remaining))
-        # An unreaped group can still accept signals after every member exited.
-        if _classify_proc_group_liveness(pgid) is False:
-            return False
-    os.killpg(pgid, signal.SIGKILL)
-    return True
+def _group_has_live_members(pgid: int) -> bool:
+    """Return whether `pgid` may contain live (including stopped) processes.
+
+    On Linux, distinguishes a zombie-only process group awaiting reaping
+    (returns ``False``) from one with any running, sleeping, or stopped member
+    (returns ``True``). Falls back conservatively to ``True`` whenever liveness
+    cannot be verified.
+    """
+    probe = _probe_group(pgid)
+    if probe == "gone":
+        return False
+    if probe == "uncertain" or sys.platform != "linux":
+        return True
+    live = _classify_proc_group_liveness(pgid)
+    if live is not None:
+        return live
+    return _probe_group(pgid) != "gone"
 
 
 class _WindowsJob:
@@ -562,6 +563,28 @@ def _empty_result(state: ProcessState, started: float, detail: str) -> ManagedPr
         duration_s=round(time.monotonic() - started, 3),
         detail=detail,
     )
+
+
+def _kill_remaining_group(pgid: int, reap_grace: float, cancel_event: threading.Event | None) -> bool:
+    """Return whether the exited leader's process group needed SIGKILL."""
+    if sys.platform == "linux":
+        # killpg succeeds even when all that remains is a zombie awaiting
+        # reaping by init. Stop any live descendants immediately so they
+        # cannot keep working while we wait for the kernel to retire the group.
+        os.killpg(pgid, signal.SIGSTOP)
+        deadline = time.monotonic() + reap_grace
+        while True:
+            if not _group_exists(pgid):
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
+                break
+            time.sleep(min(0.02, remaining))
+        # An unreaped group can still accept signals after every member exited.
+        if not _group_has_live_members(pgid):
+            return False
+    os.killpg(pgid, signal.SIGKILL)
+    return True
 
 
 def _abort_owned_process(
