@@ -86,8 +86,13 @@ function csharpIndexOperand(subscript: SyntaxNode): IndexOperand | undefined {
   const list = subscript.childForFieldName('subscript') ?? subscript;
   const args = list.namedChildren.filter((child) => child.type === 'argument');
   if (args.length !== 1) return undefined;
-  // A named indexer argument also has a name child before its value.
-  let operand = args[0].namedChildren.findLast((child) => child.type !== 'comment');
+  // A named indexer argument also has a name child before its value: take the
+  // last child that is not a comment (the target library has no findLast).
+  const children = args[0].namedChildren;
+  let operand: SyntaxNode | undefined;
+  for (let i = children.length - 1; i >= 0 && !operand; i--) {
+    if (children[i].type !== 'comment') operand = children[i];
+  }
   while (operand?.type === 'parenthesized_expression') {
     operand = operand.namedChildren.find((child) => child.type !== 'comment');
   }
