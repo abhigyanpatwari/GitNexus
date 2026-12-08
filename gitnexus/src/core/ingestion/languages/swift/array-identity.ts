@@ -330,11 +330,11 @@ function candidateVisible(
   file: ParsedFile,
   view: FileView,
   candidate: Candidate,
-  ref: TypeRef,
+  position: TypeRef['lookupPosition'],
 ): boolean {
   const { declaration, moduleKeys } = candidate;
   if (declaration.scope) {
-    return candidate.file === file && contains(declaration.scope, ref.lookupPosition);
+    return candidate.file === file && contains(declaration.scope, position);
   }
   if (candidate.file === file) return true;
   if (FILE_LOCAL_ACCESS.has(declaration.access)) return false;
@@ -374,7 +374,8 @@ function wrapperDisplaced(
     !!wrapper &&
     (missingImport(file, view, wrapper) ||
       candidates.some(
-        (c) => c.declaration.name === wrapper && candidateVisible(file, view, c, ref),
+        (c) =>
+          c.declaration.name === wrapper && candidateVisible(file, view, c, ref.lookupPosition),
       ))
   );
 }
@@ -388,6 +389,58 @@ function refineScope(scope: Scope, refineBinding: (ref: TypeRef) => TypeRef): Sc
     bindings.set(name, updated);
   }
   return bindings ? { ...scope, typeBindings: bindings } : scope;
+}
+
+function fileViewOf(
+  file: ParsedFile,
+  filesByModule: ReadonlyMap<string, ParsedFile[]>,
+  resolutionConfig: unknown,
+  packageRoots: ReadonlySet<string>,
+): FileView {
+  const ownKeys = swiftModuleKeysOf(file.filePath, resolutionConfig);
+  return {
+    resolutionConfig,
+    filesByModule,
+    ownKeys,
+    ownKeySet: new Set(ownKeys),
+    ownPackage: swiftPackageDirectory(file.filePath, packageRoots),
+    testable: new Set(
+      (file.captureSideChannel as { testableModules?: readonly string[] } | undefined)
+        ?.testableModules,
+    ),
+    visibleModules: new Map<string, Set<string>>(),
+  };
+}
+
+/** Whether an active top-level declaration named `head` (`Array`, or the module name
+ * `Swift`) is visible in `file`: an `extension <head>` there then extends that declaration
+ * rather than the standard type. A declaration that is inactive, or that no import
+ * of the file reaches, does not count. */
+export function swiftArrayHeadDeclaredIn(
+  parsedFiles: readonly ParsedFile[],
+  resolutionConfig: unknown,
+  fileContents: ReadonlyMap<string, string>,
+): (file: ParsedFile, head: string) => boolean {
+  const packageRoots = swiftPackageRoots(fileContents.keys());
+  const { candidates, filesByModule } = collectArrayWorkspace(
+    parsedFiles,
+    resolutionConfig,
+    fileContents,
+    packageRoots,
+  );
+  const views = new Map<string, FileView>();
+  return (file, head) => {
+    const view =
+      views.get(file.filePath) ?? fileViewOf(file, filesByModule, resolutionConfig, packageRoots);
+    views.set(file.filePath, view);
+    return candidates.some(
+      (c) =>
+        c.declaration.name === head &&
+        c.declaration.kind !== 'subscript' &&
+        !c.declaration.scope &&
+        candidateVisible(file, view, c, undefined),
+    );
+  };
 }
 
 /** Resolve named array spellings in the declaration's module and lexical scope
@@ -406,23 +459,7 @@ export function qualifySwiftArrayBindings(
   );
   for (const [i, file] of parsedFiles.entries()) {
     const origins = new Map<string, ArrayOrigin>();
-    const ownKeys = swiftModuleKeysOf(file.filePath, resolutionConfig);
-    const ownKeySet = new Set(ownKeys);
-    const ownPackage = swiftPackageDirectory(file.filePath, packageRoots);
-    const testable = new Set(
-      (file.captureSideChannel as { testableModules?: readonly string[] } | undefined)
-        ?.testableModules,
-    );
-    const visibleModules = new Map<string, Set<string>>();
-    const view: FileView = {
-      resolutionConfig,
-      filesByModule,
-      ownKeys,
-      ownKeySet,
-      ownPackage,
-      testable,
-      visibleModules,
-    };
+    const view = fileViewOf(file, filesByModule, resolutionConfig, packageRoots);
     const uncertain = uncertainFor(view);
 
     function refineBinding(ref: TypeRef): TypeRef {
@@ -443,7 +480,7 @@ export function qualifySwiftArrayBindings(
         (c) =>
           (c.declaration.name === head ||
             (c.declaration.kind === 'subscript' && c.declaration.name === 'Array')) &&
-          candidateVisible(file, view, c, ref),
+          candidateVisible(file, view, c, ref.lookupPosition),
       );
       const updated = applyArrayIdentity(ref, head, array.element, projection, shadows, uncertain);
       if (!projection && head === 'Array') {

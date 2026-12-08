@@ -1576,6 +1576,57 @@ print(use(Table(), [Guest()]).joined(separator: ","))
   },
   {
     language: SupportedLanguages.Swift,
+    // Swift 6.4.3 prints Array.marker: `#if false` removes the other file's `Array`.
+    files: {
+      'inactive.swift': `#if false
+struct Array {}
+#endif
+`,
+      'main.swift': `struct Item {}
+extension Array { func marker() -> String { "Array.marker" } }
+func inactive(_ xs: [Item]) -> String { xs.marker() }
+print(inactive([Item()]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'inactive',
+        member: 'marker',
+        targets: ['Function:main.swift:Array.marker#0'],
+        drops: [],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    // Swift 6.4.3 prints Array.marker: `App` does not import `Other`, so its
+    // `extension Array` extends the standard type.
+    files: {
+      'Package.swift': `// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "Sample", targets: [.target(name: "Other"), .executableTarget(name: "App")])
+`,
+      'Sources/Other/Other.swift': `public struct Array<T> { public init() {} }
+`,
+      'Sources/App/main.swift': `struct Item {}
+extension Array { func marker() -> String { "Array.marker" } }
+func unrelated(_ xs: [Item]) -> String { xs.marker() }
+print(unrelated([Item()]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'unrelated',
+        member: 'marker',
+        targets: ['Function:Sources/App/main.swift:Array.marker#0'],
+        drops: [],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
     files: {
       'main.swift': fs.readFileSync(
         new URL('../../fixtures/lang-resolution/swift-lexical-array/main.swift', import.meta.url),

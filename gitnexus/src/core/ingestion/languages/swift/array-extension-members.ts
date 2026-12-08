@@ -3,6 +3,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { findReceiverTypeBinding } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalName } from './identifiers.js';
+import { swiftArrayHeadDeclaredIn } from './array-identity.js';
 import { swiftArraySpelling } from './array-spelling.js';
 import { swiftConditionalLines } from './conditional-directive-preprocess.js';
 import { swiftDeclaredAccess } from './declared-access.js';
@@ -141,22 +142,16 @@ export function prepareSwiftArrayExtensionMethods(
   );
   if (!candidates.length) return;
   const byName = new Map<string, Candidate[]>();
-  const declared = new Set(
-    files.flatMap((file) => {
-      const facts = file.captureSideChannel as SwiftCaptureSideChannel | undefined;
-      return (facts?.arrayDeclarations ?? [])
-        .filter((d) => d.kind !== 'subscript' && !d.scope)
-        .map((d) => d.name);
-    }),
-  );
+  const sources = new Map(files.map((file) => [file.filePath, file]));
+  const declaredIn = swiftArrayHeadDeclaredIn(files, ctx.resolutionConfig, ctx.fileContents);
   for (const candidate of candidates) {
     const key = candidate.definition.qualifiedName?.split('.').at(-1);
-    if (!key || declared.has(candidate.method.head)) continue;
+    const source = sources.get(candidate.definition.filePath);
+    if (!key || !source || declaredIn(source, candidate.method.head)) continue;
     const group = byName.get(key) ?? [];
     group.push(candidate);
     byName.set(key, group);
   }
-  const sources = new Map(files.map((file) => [file.filePath, file]));
   lookupByIndex.set(indexes, (name, from) => {
     const file = sources.get(from);
     const group = byName.get(name);
