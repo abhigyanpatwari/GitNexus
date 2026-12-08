@@ -322,14 +322,15 @@ function extractBalancedBraces(
 function parseJsDocParams(text: string): readonly JsDocParam[] {
   const results: JsDocParam[] = [];
   const tagRe = /@param\s+\{/g;
-  let m: RegExpExecArray | null;
-  while ((m = tagRe.exec(text)) !== null) {
+  // The comment terminator is a token boundary even without preceding whitespace.
+  const body = text.endsWith('*/') ? text.slice(0, -2) : text;
+  for (let m = tagRe.exec(body); m !== null; m = tagRe.exec(body)) {
     const braceStart = m.index + m[0].length - 1;
-    const extracted = extractBalancedBraces(text, braceStart);
+    const extracted = extractBalancedBraces(body, braceStart);
     if (extracted === null || extracted.content === '') continue;
 
     // Require whitespace after closing brace, allowing optional JSDoc line wrap (`* `).
-    const rest = text.slice(extracted.end);
+    const rest = body.slice(extracted.end);
     const wsMatch = /^(?:[ \t]+|\r?\n[ \t]*\*?[ \t]*)/.exec(rest);
     if (wsMatch === null) continue;
     const afterWs = rest.slice(wsMatch[0].length);
@@ -690,6 +691,8 @@ function extractJsParamSlot(param: SyntaxNode): JsParamSlot {
 
 function collectJsParamSlots(fnNode: SyntaxNode | null): readonly JsParamSlot[] {
   if (fnNode === null) return [];
+  const single = fnNode.childForFieldName('parameter');
+  if (single) return [extractJsParamSlot(single)];
   const formalParams =
     fnNode.childForFieldName('parameters') ??
     fnNode.namedChildren.find((c) => c?.type === 'formal_parameters') ??

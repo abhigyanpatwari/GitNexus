@@ -360,3 +360,33 @@ export const arrowCollision = (__destruct_param_0, {item: local}) => [__destruct
     );
   });
 });
+
+describe('compact JSDoc parameters', () => {
+  const result = useFixture('destructured-params', {
+    'comment-end.js': `
+export class EndLeaf { ping() { return 'end-leaf'; } }
+export class EndDecoy { ping() { return 'decoy'; } }
+/** @param {EndLeaf} item*/
+export function closingComment(item) { return item.ping(); }
+`,
+    'compact-forms.js': `
+export class CompactLeaf { ping() { return 'compact'; } }
+/** @param {CompactLeaf} item*/
+export const compactArrow = item => item.ping();
+/** @param {CompactLeaf} [item]*/
+export function compactOptional(item = new CompactLeaf()) { return item.ping(); }
+`,
+  });
+
+  it.each([
+    ['closingComment', 'comment-end.js:EndLeaf'],
+    ['compactArrow', 'compact-forms.js:CompactLeaf'],
+    ['compactOptional', 'compact-forms.js:CompactLeaf'],
+  ])('binds a name touching the closing delimiter in %s', (caller, owner) => {
+    expect(
+      getRelationships(result(), 'CALLS')
+        .filter((edge) => edge.source === caller)
+        .map((edge) => edge.rel.targetId),
+    ).toContain(`Method:${owner}.ping#0`);
+  });
+});
