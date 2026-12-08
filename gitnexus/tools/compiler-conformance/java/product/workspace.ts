@@ -143,7 +143,7 @@ describe('JavaWorkspaceExtractor', () => {
     ]);
   });
 
-  async function extractNamed(names: string[]) {
+  function extractNamed(names: string[]) {
     return extractJavaWorkspaceLinks(
       Object.fromEntries(names.map((name) => [name, name])),
       new Map(names.map((name) => [name, path.join(tmpDir, name)])),
@@ -635,6 +635,11 @@ dependencies {
         ['lib', 'wildcard', 'lib::Constants'],
       ],
     );
+    const reversed = await extractJavaWorkspaceLinks(
+      { wildcard: 'wildcard', named: 'named', lib: 'lib' },
+      paths,
+    );
+    assert.deepEqual([...new Set(reversed.links.map((link) => link.to))], ['wildcard', 'named']);
   });
 
   it('deduplicates identical imports from multiple files', async () => {

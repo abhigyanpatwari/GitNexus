@@ -63,26 +63,29 @@ interface GrpcImports {
   names: Set<string>;
 }
 
-function readGrpcImports(tree: Parser.Tree): GrpcImports {
-  const imports: GrpcImports = { found: false, names: new Set() };
+function collectGrpcImport(statement: Parser.SyntaxNode, imports: GrpcImports): void {
   const bind = (local: Parser.SyntaxNode | null | undefined) => {
     imports.found = true;
     if (local) imports.names.add(local.text);
   };
+  const module = statement.childForFieldName('module_name');
+  const fromGrpcModule = module !== null && hasGrpcPart(module);
+  if (fromGrpcModule) imports.found = true;
+  for (const item of statement.childrenForFieldName('name')) {
+    const aliased = item.type === 'aliased_import';
+    const name = aliased ? item.childForFieldName('name') : item;
+    if (!name || (!fromGrpcModule && !hasGrpcPart(name))) continue;
+    if (aliased) bind(item.childForFieldName('alias'));
+    // `import a.x_pb2_grpc` binds `a`; `from a import x_pb2_grpc` binds `x_pb2_grpc`.
+    else bind(statement.type === 'import_statement' ? name.namedChild(0) : name);
+  }
+}
+
+function readGrpcImports(tree: Parser.Tree): GrpcImports {
+  const imports: GrpcImports = { found: false, names: new Set() };
   for (const { captures } of runCompiledPatterns(IMPORT_PATTERNS, tree)) {
     const statement = captures.import;
-    if (!statement) continue;
-    const module = statement.childForFieldName('module_name');
-    const fromGrpcModule = module !== null && hasGrpcPart(module);
-    if (fromGrpcModule) imports.found = true;
-    for (const item of statement.childrenForFieldName('name')) {
-      const aliased = item.type === 'aliased_import';
-      const name = aliased ? item.childForFieldName('name') : item;
-      if (!name || (!fromGrpcModule && !hasGrpcPart(name))) continue;
-      if (aliased) bind(item.childForFieldName('alias'));
-      // `import a.x_pb2_grpc` binds `a`; `from a import x_pb2_grpc` binds `x_pb2_grpc`.
-      else bind(statement.type === 'import_statement' ? name.namedChild(0) : name);
-    }
+    if (statement) collectGrpcImport(statement, imports);
   }
   return imports;
 }
@@ -142,6 +145,14 @@ const CALL_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
+// A call through a gRPC module reaches the generated stub, whatever the file defines.
+function callsGeneratedStub(fnNode: Parser.SyntaxNode, names: Set<string>): boolean {
+  const receiver = fnNode.parent;
+  if (receiver?.type !== 'attribute') return false;
+  const root = leftmostName(receiver.childForFieldName('object') ?? receiver);
+  return root !== null && names.has(root);
+}
+
 export const PYTHON_GRPC_PLUGIN: GrpcLanguagePlugin = {
   name: 'python-grpc',
   language: Python,
@@ -172,10 +183,7 @@ export const PYTHON_GRPC_PLUGIN: GrpcLanguagePlugin = {
       if (!stubMatch || STUB_IGNORE.has(stubMatch[1])) continue;
       imports ??= readGrpcImports(tree);
       if (!imports.found) continue;
-      // A call through a gRPC module reaches the generated stub, whatever the file defines.
-      const receiver = fnNode.parent?.type === 'attribute' ? fnNode.parent : null;
-      const root = receiver ? leftmostName(receiver.childForFieldName('object') ?? receiver) : null;
-      if (root === null || !imports.names.has(root)) {
+      if (!callsGeneratedStub(fnNode, imports.names)) {
         fileClasses ??= localClasses(tree, imports.names);
         if (fileClasses.has(fnText)) continue;
       }

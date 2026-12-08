@@ -8,7 +8,7 @@
  * monorepo otherwise held every tree of the family pass at once (gigabytes of
  * native memory) between two graph queries.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -44,6 +44,26 @@ describe('HTTP source scan tree lifetime', () => {
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('stops collecting project facts at the first plugin error', async () => {
+    const projectScan = getPluginForFile('first.ts')?.projectScan;
+    if (!projectScan) throw new Error('Missing TypeScript project scan');
+    for (const file of ['first.ts', 'second.ts']) write(tmpDir, file, 'export const route = "/";');
+    const collect = vi.spyOn(projectScan, 'collect').mockImplementation(() => {
+      throw new Error('failed to collect facts');
+    });
+    const resolve = vi.spyOn(projectScan, 'resolve');
+    try {
+      await expect(
+        new HttpRouteExtractor().extract(null, tmpDir, makeRepo(tmpDir)),
+      ).rejects.toThrow('failed to collect facts');
+      expect(collect).toHaveBeenCalledTimes(1);
+      expect(resolve).not.toHaveBeenCalled();
+    } finally {
+      collect.mockRestore();
+      resolve.mockRestore();
+    }
   });
 
   it('keeps no file source alive through the cached scan detections', async () => {

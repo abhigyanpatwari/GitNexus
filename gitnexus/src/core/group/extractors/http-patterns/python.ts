@@ -1,3 +1,4 @@
+import { inSeries } from '../../../../lib/utils.js';
 import type Parser from 'tree-sitter';
 import Python from 'tree-sitter-python';
 import {
@@ -1016,34 +1017,117 @@ function recordPrefix(target: Map<string, Set<string>>, key: string, prefix: str
 const NONLITERAL_ROUTE_DECORATOR_RE =
   /@\s*(?:app|router)\s*\.\s*(?:get|post|put|delete|patch)\s*\(\s*(?:[A-Za-z_]|["'][^)]*\+)/;
 
-async function buildPythonRepoContext(
-  files: string[],
-  parser: Parser,
-  readFile: (rel: string) => string | null,
-  parseSource: (parser: Parser, src: string) => Parser.Tree | null,
-  releaseTrees: () => Promise<void> = createTreeReleaser(),
-): Promise<PythonRepoContext> {
-  const prefixesByLongKey = new Map<string, Set<string>>();
-  const prefixesByShortKey = new Map<string, Set<string>>();
+interface LocalRouterImport {
+  moduleShort: string;
+  moduleLong: string;
+}
+
+type RouterPrefixMaps = Pick<PythonRepoContext, 'prefixesByLongKey' | 'prefixesByShortKey'>;
+
+function readRouterImports(tree: Parser.Tree): Map<string, LocalRouterImport> {
+  const localNameToModule = new Map<string, LocalRouterImport>();
+  for (const m of runCompiledPatterns(FROM_IMPORT_ROUTER_PATTERNS, tree)) {
+    const moduleNode = m.captures.module;
+    const aliasNode = m.captures.alias;
+    const importedNode = m.captures.imported;
+    if (!moduleNode || !importedNode) continue;
+    const localName = aliasNode?.text ?? importedNode.text;
+    const moduleShort = lastSegmentOfDotted(moduleNode.text);
+    if (!moduleShort) continue;
+    const moduleLong = lastTwoSegmentsAsLongKey(moduleNode.text);
+    localNameToModule.set(localName, { moduleShort, moduleLong });
+  }
+  return localNameToModule;
+}
+
+function readRouterModuleAliases(tree: Parser.Tree): Map<string, string> {
+  // Module-alias map: name imported from a multi-segment package →
+  // long key. Lets Shape A look up the precise file for `<name>.router`
+  // even when `<name>` collides with another package's basename.
+  const localNameToModuleAlias = new Map<string, string>();
+  for (const m of runCompiledPatterns(FROM_IMPORT_MODULE_PATTERNS, tree)) {
+    const moduleNode = m.captures.module;
+    const importedNode = m.captures.imported;
+    const aliasNode = m.captures.alias;
+    if (!moduleNode || !importedNode) continue;
+    // Skip the `router` shape — already handled by FROM_IMPORT_ROUTER_PATTERNS
+    // above and stored under its router-aware semantics.
+    if (importedNode.text === 'router') continue;
+    const moduleLong = lastTwoSegmentsAsLongKey(`${moduleNode.text}.${importedNode.text}`);
+    if (!moduleLong) continue;
+    const localName = aliasNode?.text ?? importedNode.text;
+    localNameToModuleAlias.set(localName, moduleLong);
+  }
+  return localNameToModuleAlias;
+}
+
+function recordAttributeRouterPrefixes(
+  tree: Parser.Tree,
+  rel: string,
+  resolvedIncludeKeys: Set<string>,
+  localNameToModule: Map<string, LocalRouterImport>,
+  localNameToModuleAlias: Map<string, string>,
+  { prefixesByLongKey, prefixesByShortKey }: RouterPrefixMaps,
+): void {
+  // Shape A: `<host>.include_router(<module>.router, prefix='/x')`.
+  // The call site gives us only a short module name. We promote to a
+  // long key when the same file imports `<module>` via either
+  // `from <pkg> import <module>` (recorded in `localNameToModuleAlias`
+  // — the typical pattern) or, less commonly, a router-aware import
+  // statement. Only fall back to the basename short key when neither
+  // alias is available.
+  for (const m of runCompiledPatterns(INCLUDE_ROUTER_ATTR_PATTERNS, tree)) {
+    const modNode = m.captures.router_module;
+    const prefixNode = m.captures.prefix;
+    if (!modNode || !prefixNode) continue;
+    const prefix = unquoteLiteral(prefixNode.text);
+    if (prefix === null) continue;
+    const moduleShort = modNode.text;
+    if (resolvedIncludeKeys.has(JSON.stringify([rel, `${moduleShort}.router`, prefix]))) continue;
+    const aliasLong = localNameToModuleAlias.get(moduleShort);
+    const sameFileImport = localNameToModule.get(moduleShort);
+    const longKey = aliasLong ?? sameFileImport?.moduleLong;
+    if (longKey) {
+      recordPrefix(prefixesByLongKey, longKey, prefix);
+    } else {
+      recordPrefix(prefixesByShortKey, moduleShort, prefix);
+    }
+  }
+}
+
+function recordNamedRouterPrefixes(
+  tree: Parser.Tree,
+  rel: string,
+  resolvedIncludeKeys: Set<string>,
+  localNameToModule: Map<string, LocalRouterImport>,
+  { prefixesByLongKey, prefixesByShortKey }: RouterPrefixMaps,
+): void {
+  // Shape B: `<host>.include_router(my_router, prefix='/x')` — resolve
+  // `my_router` via the import map built above. Whenever the import
+  // statement supplied a multi-segment module path the long key is
+  // recorded, eliminating cross-package collisions.
+  for (const m of runCompiledPatterns(INCLUDE_ROUTER_NAME_PATTERNS, tree)) {
+    const nameNode = m.captures.router_name;
+    const prefixNode = m.captures.prefix;
+    if (!nameNode || !prefixNode) continue;
+    const localImp = localNameToModule.get(nameNode.text);
+    if (!localImp) continue;
+    const prefix = unquoteLiteral(prefixNode.text);
+    if (prefix === null) continue;
+    if (resolvedIncludeKeys.has(JSON.stringify([rel, nameNode.text, prefix]))) continue;
+    if (localImp.moduleLong) {
+      recordPrefix(prefixesByLongKey, localImp.moduleLong, prefix);
+    } else {
+      recordPrefix(prefixesByShortKey, localImp.moduleShort, prefix);
+    }
+  }
+}
+
+function resolveRepoRouterPrefixes(files: string[], pyContents: Map<string, string>) {
   const routerIncludes: ExtractedRouterInclude[] = [];
   const routerImports: ExtractedRouterImport[] = [];
   const routerModuleAliases: ExtractedRouterModuleAlias[] = [];
   const routerConstructorPrefixes: ExtractedRouterConstructorPrefix[] = [];
-
-  // Single read pass (#2393): slurp every `.py` file's content ONCE. This used to
-  // be two passes — the include_router pre-pass below and the #2391 constant cost
-  // gate each re-read every `.py` file. The composed-route cost gate is computed
-  // in the same pass so a literal-only repo still does exactly one read and zero
-  // parses.
-  const pyContents = new Map<string, string>();
-  let hasComposedRoute = false;
-  for (const rel of files) {
-    if (!rel.endsWith('.py')) continue;
-    const src = readFile(rel);
-    if (!src) continue;
-    pyContents.set(rel, src);
-    if (!hasComposedRoute && NONLITERAL_ROUTE_DECORATOR_RE.test(src)) hasComposedRoute = true;
-  }
 
   for (const [rel, src] of pyContents) {
     if (src.includes('include_router')) {
@@ -1070,6 +1154,36 @@ async function buildPythonRepoContext(
     [...resolvedIncludes].map((inc) => JSON.stringify([inc.filePath, inc.routerExpr, inc.prefix])),
   );
 
+  return { prefixesByFile, resolvedIncludeKeys };
+}
+
+async function buildPythonRepoContext(
+  files: string[],
+  parser: Parser,
+  readFile: (rel: string) => string | null,
+  parseSource: (parser: Parser, src: string) => Parser.Tree | null,
+  releaseTrees: () => Promise<void> = createTreeReleaser(),
+): Promise<PythonRepoContext> {
+  const prefixes: RouterPrefixMaps = {
+    prefixesByLongKey: new Map(),
+    prefixesByShortKey: new Map(),
+  };
+  // Single read pass (#2393): slurp every `.py` file's content ONCE. This used to
+  // be two passes — the include_router pre-pass below and the #2391 constant cost
+  // gate each re-read every `.py` file. The composed-route cost gate is computed
+  // in the same pass so a literal-only repo still does exactly one read and zero
+  // parses.
+  const pyContents = new Map<string, string>();
+  let hasComposedRoute = false;
+  for (const rel of files) {
+    if (!rel.endsWith('.py')) continue;
+    const src = readFile(rel);
+    if (!src) continue;
+    pyContents.set(rel, src);
+    if (!hasComposedRoute && NONLITERAL_ROUTE_DECORATOR_RE.test(src)) hasComposedRoute = true;
+  }
+  const { prefixesByFile, resolvedIncludeKeys } = resolveRepoRouterPrefixes(files, pyContents);
+
   // Single PARSE pass (#2391): parse each `.py` at most once and feed BOTH the
   // include_router prefix pre-pass and the composed-constant map below. This used
   // to be two loops, so an include_router file in a composed repo was parsed
@@ -1079,100 +1193,20 @@ async function buildPythonRepoContext(
   // declared in one file to a router defined in another. Same-file
   // `APIRouter(prefix=...)` is resolved in scan() from the file's own tree.
   const constantsByFile = new Map<string, ModuleConstants>();
-  for (const [rel, src] of pyContents) {
+  await inSeries(pyContents, async ([rel, src]) => {
     const needsRouter = src.includes('include_router');
-    if (!needsRouter && !hasComposedRoute) continue;
+    if (!needsRouter && !hasComposedRoute) return;
     // Lets the previous iterations' dropped trees be freed.
     await releaseTrees();
     parser.setLanguage(Python);
     const tree = parseSource(parser, src);
-    if (!tree) continue;
+    if (!tree) return;
 
     if (needsRouter) {
-      // Local name → (short, long) map for the current file, populated
-      // from `from <module> import router [as <alias>]` statements. The
-      // alias (or 'router' when there is no alias) is the local name
-      // we'll later see passed to `<host>.include_router`.
-      interface LocalImport {
-        moduleShort: string;
-        moduleLong: string;
-      }
-      const localNameToModule = new Map<string, LocalImport>();
-      for (const m of runCompiledPatterns(FROM_IMPORT_ROUTER_PATTERNS, tree)) {
-        const moduleNode = m.captures.module;
-        const aliasNode = m.captures.alias;
-        const importedNode = m.captures.imported;
-        if (!moduleNode || !importedNode) continue;
-        const localName = aliasNode?.text ?? importedNode.text;
-        const moduleShort = lastSegmentOfDotted(moduleNode.text);
-        if (!moduleShort) continue;
-        const moduleLong = lastTwoSegmentsAsLongKey(moduleNode.text);
-        localNameToModule.set(localName, { moduleShort, moduleLong });
-      }
-
-      // Module-alias map: name imported from a multi-segment package →
-      // long key. Lets Shape A look up the precise file for `<name>.router`
-      // even when `<name>` collides with another package's basename.
-      const localNameToModuleAlias = new Map<string, string>();
-      for (const m of runCompiledPatterns(FROM_IMPORT_MODULE_PATTERNS, tree)) {
-        const moduleNode = m.captures.module;
-        const importedNode = m.captures.imported;
-        const aliasNode = m.captures.alias;
-        if (!moduleNode || !importedNode) continue;
-        // Skip the `router` shape — already handled by FROM_IMPORT_ROUTER_PATTERNS
-        // above and stored under its router-aware semantics.
-        if (importedNode.text === 'router') continue;
-        const moduleLong = lastTwoSegmentsAsLongKey(`${moduleNode.text}.${importedNode.text}`);
-        if (!moduleLong) continue;
-        const localName = aliasNode?.text ?? importedNode.text;
-        localNameToModuleAlias.set(localName, moduleLong);
-      }
-
-      // Shape A: `<host>.include_router(<module>.router, prefix='/x')`.
-      // The call site gives us only a short module name. We promote to a
-      // long key when the same file imports `<module>` via either
-      // `from <pkg> import <module>` (recorded in `localNameToModuleAlias`
-      // — the typical pattern) or, less commonly, a router-aware import
-      // statement. Only fall back to the basename short key when neither
-      // alias is available.
-      for (const m of runCompiledPatterns(INCLUDE_ROUTER_ATTR_PATTERNS, tree)) {
-        const modNode = m.captures.router_module;
-        const prefixNode = m.captures.prefix;
-        if (!modNode || !prefixNode) continue;
-        const prefix = unquoteLiteral(prefixNode.text);
-        if (prefix === null) continue;
-        const moduleShort = modNode.text;
-        if (resolvedIncludeKeys.has(JSON.stringify([rel, `${moduleShort}.router`, prefix])))
-          continue;
-        const aliasLong = localNameToModuleAlias.get(moduleShort);
-        const sameFileImport = localNameToModule.get(moduleShort);
-        const longKey = aliasLong ?? sameFileImport?.moduleLong;
-        if (longKey) {
-          recordPrefix(prefixesByLongKey, longKey, prefix);
-        } else {
-          recordPrefix(prefixesByShortKey, moduleShort, prefix);
-        }
-      }
-
-      // Shape B: `<host>.include_router(my_router, prefix='/x')` — resolve
-      // `my_router` via the import map built above. Whenever the import
-      // statement supplied a multi-segment module path the long key is
-      // recorded, eliminating cross-package collisions.
-      for (const m of runCompiledPatterns(INCLUDE_ROUTER_NAME_PATTERNS, tree)) {
-        const nameNode = m.captures.router_name;
-        const prefixNode = m.captures.prefix;
-        if (!nameNode || !prefixNode) continue;
-        const localImp = localNameToModule.get(nameNode.text);
-        if (!localImp) continue;
-        const prefix = unquoteLiteral(prefixNode.text);
-        if (prefix === null) continue;
-        if (resolvedIncludeKeys.has(JSON.stringify([rel, nameNode.text, prefix]))) continue;
-        if (localImp.moduleLong) {
-          recordPrefix(prefixesByLongKey, localImp.moduleLong, prefix);
-        } else {
-          recordPrefix(prefixesByShortKey, localImp.moduleShort, prefix);
-        }
-      }
+      const imports = readRouterImports(tree);
+      const aliases = readRouterModuleAliases(tree);
+      recordAttributeRouterPrefixes(tree, rel, resolvedIncludeKeys, imports, aliases, prefixes);
+      recordNamedRouterPrefixes(tree, rel, resolvedIncludeKeys, imports, prefixes);
     }
 
     // #2391: build the repo-wide constant map for resolving non-literal decorator
@@ -1185,14 +1219,13 @@ async function buildPythonRepoContext(
         constantsByFile.set(rel, mc);
       }
     }
-  }
+  });
 
   // The context outlives every file; the clone copies the prefixes, keys and
   // constants sliced from their sources, so they do not keep the sources alive.
   return structuredClone({
     prefixesByFile,
-    prefixesByLongKey,
-    prefixesByShortKey,
+    ...prefixes,
     constantsByFile,
   });
 }

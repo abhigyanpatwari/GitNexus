@@ -18,6 +18,7 @@ import Parser from 'tree-sitter';
 import { compareCodeUnits } from '../../../compare.mjs';
 import {
   countingTurns,
+  fixtureParseOrder,
   maxParsesPerTurn,
   recordParseTurns,
   turnProbe,
@@ -670,6 +671,7 @@ describe('HTTP source scan tree lifetime', () => {
       const release = createTreeReleaser();
       let released = 0;
       let parses = 0;
+      const events: string[] = [];
 
       await plugin.prepareRepo({
         repoPath: tmpDir,
@@ -677,17 +679,23 @@ describe('HTTP source scan tree lifetime', () => {
         parser: new Parser(),
         readFile: (rel) => files.get(rel) ?? null,
         parseSource: (parser, src) => {
+          events.push(src);
           parses += 1;
           return parses % 3 === 0 ? null : parser.parse(src);
         },
         releaseTrees: async () => {
           released += 1;
           await release();
+          events.push('release');
         },
       });
 
       assert.equal(parses, BULK);
       assert.equal(released, parses);
+      assert.deepEqual(
+        events,
+        [...files.values()].flatMap((src) => ['release', src]),
+      );
     });
   }
 
@@ -832,7 +840,10 @@ describe('sibling extractors release Java trees as they parse', () => {
       t.after(() => fs.rmSync(root, { recursive: true, force: true }));
       const files = 3 * PARSES_PER_RELEASE;
       for (let i = 0; i < files; i++) write(root, `src/C${i}.java`, `class C${i} {}\n`);
-      await countingTurns(() => make().extract(null, root, makeRepo(root)));
+      const { parsed, discovered } = await fixtureParseOrder(root, () =>
+        make().extract(null, root, makeRepo(root)),
+      );
+      assert.deepEqual(parsed, discovered);
       assert.equal(turnProbe.parseTurns.length, files);
       assert.ok(maxParsesPerTurn() <= PARSES_PER_RELEASE);
     });

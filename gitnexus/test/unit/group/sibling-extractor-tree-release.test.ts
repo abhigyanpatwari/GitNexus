@@ -22,7 +22,7 @@ import { IncludeExtractor } from '../../../src/core/group/extractors/include-ext
 import type { ContractExtractor } from '../../../src/core/group/contract-extractor.js';
 import type { RepoHandle } from '../../../src/core/group/types.js';
 import { PARSES_PER_RELEASE } from '../../../src/core/tree-sitter/native-tree-release.js';
-import { countingTurns, maxParsesPerTurn, turnProbe } from '../../helpers/event-loop-turns.js';
+import { fixtureParseOrder, maxParsesPerTurn, turnProbe } from '../../helpers/event-loop-turns.js';
 
 const FILES = 3 * PARSES_PER_RELEASE;
 
@@ -60,9 +60,12 @@ describe('sibling extractors release trees as they parse', () => {
       fs.writeFileSync(path.join(tmpDir, rel), text);
     }
 
-    await countingTurns(() => make().extract(null, tmpDir, makeRepo(tmpDir)));
+    const { parsed, discovered } = await fixtureParseOrder(tmpDir, () =>
+      make().extract(null, tmpDir, makeRepo(tmpDir)),
+    );
+    expect(parsed).toEqual(discovered);
 
-    expect(turnProbe.parseTurns.length).toBe(FILES);
+    expect(turnProbe.parseTurns).toHaveLength(FILES);
     expect(maxParsesPerTurn()).toBeLessThanOrEqual(PARSES_PER_RELEASE);
   });
 });
