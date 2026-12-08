@@ -45,6 +45,9 @@ export function populateGoRangeBindings(
     if (moduleScope === undefined) continue;
 
     const scopeMap = new Map(parsed.scopes.map((s) => [s.id, s]));
+    const loopScopes = new Map(
+      parsed.scopes.filter((s) => s.kind === 'Block').map((s) => [rangeKey(s.range), s]),
+    );
 
     for (const rangeNode of tree.rootNode.descendantsOfType('for_statement')) {
       const rangeClause = rangeNode.namedChildren.find((c) => c.type === 'range_clause');
@@ -73,8 +76,11 @@ export function populateGoRangeBindings(
       let elementType: string | null = null;
       const functionScope = findEnclosingFunctionScope(rangeNode, scopeMap);
 
+      const loopScope = loopScopes.get(scopeRangeKey(rangeNode));
       if (rangeExpr.type === 'identifier') {
+        // An enclosing range variable is bound on its own loop scope.
         const binding =
+          nearestTypeBinding(loopScope, rangeExpr.text, scopeMap) ??
           functionScope?.typeBindings.get(rangeExpr.text) ??
           moduleScope.typeBindings.get(rangeExpr.text);
         if (binding !== null && binding !== undefined) {
@@ -97,8 +103,10 @@ export function populateGoRangeBindings(
       }
 
       if (elementType !== null && valueVar !== null) {
-        // Inject type binding for the range variable onto the enclosing function scope
-        const targetScope = functionScope ?? moduleScope;
+        // `:=` declares the variable in the scope of its for statement, so its
+        // type belongs there. An assignment leaves the declared variable alone.
+        const declared = rangeClause.children.some((c) => c.type === ':=');
+        const targetScope = (declared ? loopScope : undefined) ?? functionScope ?? moduleScope;
         const mutable = targetScope.typeBindings as Map<string, TypeRef>;
         mutable.set(valueVar, {
           rawName: elementType,
@@ -108,6 +116,39 @@ export function populateGoRangeBindings(
       }
     }
   }
+}
+
+/** The closest type binding of a name, searching outward from a scope. A loop scope
+ * binds its own variable after its range expression was evaluated, so the
+ * expression's name is looked up from the enclosing scope. */
+function nearestTypeBinding(
+  loop: Scope | undefined,
+  name: string,
+  scopes: ReadonlyMap<string, Scope>,
+): TypeRef | undefined {
+  let scope = loop?.parent ? scopes.get(loop.parent) : undefined;
+  while (scope) {
+    const binding = scope.typeBindings.get(name);
+    if (binding) return binding;
+    scope = scope.parent ? scopes.get(scope.parent) : undefined;
+  }
+}
+
+function rangeKey(range: Scope['range']): string {
+  return `${range.startLine}:${range.startCol}:${range.endLine}:${range.endCol}`;
+}
+
+/** The scope of a node has the node's own range, which tree-sitter counts from row 0. */
+function scopeRangeKey(node: {
+  readonly startPosition: { readonly row: number; readonly column: number };
+  readonly endPosition: { readonly row: number; readonly column: number };
+}): string {
+  return rangeKey({
+    startLine: node.startPosition.row + 1,
+    startCol: node.startPosition.column,
+    endLine: node.endPosition.row + 1,
+    endCol: node.endPosition.column,
+  });
 }
 
 function extractElementType(binding: TypeRef): string | null {

@@ -141,7 +141,7 @@ const GO_SCOPE_QUERY = `
 (short_var_declaration
   left: (expression_list [(identifier) (true) (false) (nil)] @declaration.name)) @declaration.variable
 (range_clause
-  left: (expression_list [(true) (false) (nil)] @declaration.name)
+  left: (expression_list [(identifier) (true) (false) (nil)] @declaration.name)
   ":=") @declaration.variable
 
 ;; Imports
