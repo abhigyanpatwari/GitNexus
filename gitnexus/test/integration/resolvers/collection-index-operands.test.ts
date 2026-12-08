@@ -113,6 +113,9 @@ fun listString(xs: List<User>) { xs["s"].save() }
 fun mapBool(xs: Map<Boolean, User>) { xs[true]!!.save() }
 fun mapFloat(xs: Map<Float, User>) { xs[1f]!!.save() }
 fun mapWrong(xs: Map<String, User>) { xs[4]!!.save() }
+fun mapNull(xs: Map<String, User>) { xs[null]!!.save() }
+fun mutableMapNull(xs: MutableMap<String, User>) { xs[null]!!.save() }
+fun nullableKeyMap(xs: Map<String?, User>) { xs[null]!!.save() }
 fun signedKey(xs: Map<UInt,User>) { xs[-1]!!.save() }
 fun unsuffixedKey(xs: Map<UInt,User>) { xs[1]!!.save() }
 fun unsignedKey(xs: Map<UInt,User>) { xs[1u]!!.save() }
@@ -120,7 +123,16 @@ fun ulongKey(xs: Map<ULong,User>) { xs[1uL]!!.save() }
 fun custom(xs: Bag<User>) { xs["s"].save() }
 `,
     reads: { bothAccepted: ['Row.items'], wrongInner: ['Row.items'], wrongOuter: [] },
-    calls: ['bothAccepted', 'listInt', 'mapBool', 'mapFloat', 'unsignedKey', 'ulongKey', 'custom'],
+    calls: [
+      'bothAccepted',
+      'listInt',
+      'mapBool',
+      'mapFloat',
+      'nullableKeyMap',
+      'unsignedKey',
+      'ulongKey',
+      'custom',
+    ],
   },
   {
     language: SupportedLanguages.Kotlin,

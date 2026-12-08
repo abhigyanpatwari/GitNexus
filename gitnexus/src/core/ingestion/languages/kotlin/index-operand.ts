@@ -107,7 +107,8 @@ function incompatibleMapKey(
   if (!STANDARD_KEYS.has(expected) || via.hasDeclaration?.(expected)) return false;
   if (value === 'integer') return !LITERAL_INTEGER_TARGETS.has(expected);
   if (value === 'unsigned') return !UNSIGNED_INTEGER_TARGETS.has(expected);
-  return STANDARD_KEYS.has(value) && expected !== value;
+  // A key type spelled without `?` does not admit the null literal.
+  return value === 'Nothing?' || (STANDARD_KEYS.has(value) && expected !== value);
 }
 
 function maySupplyExtensionGet(claim: NameClaimResult): boolean {
