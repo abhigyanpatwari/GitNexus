@@ -1,138 +1,112 @@
-import { nameClaimsFor, typeBindingAt } from 'gitnexus-shared';
 import type { ParsedFile, Scope, TypeBindingTakeover, TypeRef } from 'gitnexus-shared';
+import type Parser from 'tree-sitter';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { getGoParser } from './query.js';
+import type { SemanticModel } from '../../model/semantic-model.js';
+import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { goRangeExpressionType, type GoExpressionTypeContext } from './expression-types.js';
+import { splitTopLevelGoList } from './generic-type-parameters.js';
 import { goMapTypeParts, normalizeGoTypeName } from './interpret.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe, ParseTimeoutError } from '../../../tree-sitter/safe-parse.js';
 import { logger } from '../../../logger.js';
 
+interface GoBindingInput {
+  readonly model?: SemanticModel;
+  readonly fileContents: ReadonlyMap<string, string>;
+  readonly treeCache?: { get(filePath: string): unknown };
+}
+
+function treeForFile(path: string, parser: Parser, ctx: GoBindingInput): Parser.Tree | undefined {
+  const source = ctx.fileContents.get(path);
+  if (source === undefined) return undefined;
+  const cached = ctx.treeCache?.get(path) as Parser.Tree | undefined;
+  if (cached) return cached;
+  try {
+    return parseSourceSafe(parser, source, undefined, {
+      bufferSize: getTreeSitterBufferSize(source),
+    });
+  } catch (error) {
+    if (!(error instanceof ParseTimeoutError)) throw error;
+    logger.warn({ file: path }, 'go range-binding: parse timed out, skipping file');
+    return undefined;
+  }
+}
+
+function enclosingScope(
+  node: SyntaxNode,
+  scopes: ReadonlyMap<string, Scope>,
+  kind?: Scope['kind'],
+): Scope | undefined {
+  for (let current: SyntaxNode | null = node; current; current = current.parent) {
+    const scope = scopes.get(nodeRangeKey(current));
+    if (scope && (kind === undefined || kind === scope.kind)) return scope;
+  }
+  return undefined;
+}
+
 export function populateGoRangeBindings(
   parsedFiles: readonly ParsedFile[],
-  _indexes: ScopeResolutionIndexes,
-  ctx: {
-    readonly fileContents: ReadonlyMap<string, string>;
-    readonly treeCache?: { get(filePath: string): unknown };
-  },
+  indexes: ScopeResolutionIndexes,
+  ctx: GoBindingInput,
 ): void {
   const parser = getGoParser();
-
   for (const parsed of parsedFiles) {
-    const sourceText = ctx.fileContents.get(parsed.filePath);
-    if (sourceText === undefined) continue;
-
-    const cachedTree = ctx.treeCache?.get(parsed.filePath) as
-      | ReturnType<typeof parser.parse>
-      | undefined;
-    let tree: ReturnType<typeof parser.parse>;
-    if (cachedTree !== undefined) {
-      tree = cachedTree;
-    } else {
-      try {
-        tree = parseSourceSafe(parser, sourceText, undefined, {
-          bufferSize: getTreeSitterBufferSize(sourceText),
-        });
-      } catch (err) {
-        if (err instanceof ParseTimeoutError) {
-          logger.warn(
-            { file: parsed.filePath },
-            'go range-binding: parse timed out, skipping file',
-          );
-          continue;
-        }
-        throw err;
-      }
-    }
+    const tree = treeForFile(parsed.filePath, parser, ctx);
+    if (!tree) continue;
     const moduleScope = parsed.scopes.find((s) => s.kind === 'Module');
     if (moduleScope === undefined) continue;
 
-    const scopeMap = new Map(parsed.scopes.map((s) => [s.id, s]));
-    const scopeByRange = new Map(
-      parsed.scopes.map((s) => [
-        `${s.range.startLine}:${s.range.startCol}-${s.range.endLine}:${s.range.endCol}`,
-        s,
-      ]),
-    );
-
-    for (const rangeNode of tree.rootNode.descendantsOfType('for_statement')) {
-      const rangeClause = rangeNode.namedChildren.find((c) => c.type === 'range_clause');
-      if (rangeClause === undefined) continue;
-
-      const left = rangeClause.namedChildren.find((c) => c.type === 'expression_list');
-      if (left === undefined) continue;
-      // `for _, h = range hs` assigns to a variable declared elsewhere, which
-      // keeps its own declared type; only `:=` declares a loop variable.
-      if (!rangeClause.children.some((c) => c.type === ':=')) continue;
-
-      const rangeExpr = rangeClause.namedChildren.find(
-        (c, idx) => c.type !== 'expression_list' && idx > rangeClause.namedChildren.indexOf(left),
-      );
-      if (rangeExpr === undefined) continue;
-
-      const idents = left.namedChildren.filter((c) => c.type === 'identifier');
-      const bodyNode = rangeNode.childForFieldName('body');
-      const bodyScope = bodyNode === null ? undefined : scopeByRange.get(nodeRangeKey(bodyNode));
-
-      // Resolve range expression type
-      let collection: TypeRef | undefined;
-      const functionScope = findEnclosingFunctionScope(rangeNode, scopeMap);
-      const loopScope = scopeByRange.get(nodeRangeKey(rangeNode));
-
-      if (rangeExpr.type === 'identifier') {
-        // The ranged expression is evaluated outside the loop, so read it from
-        // the scopes enclosing the loop, which run up to the function and the
-        // module: an outer loop's range variable (`for _, cell := range row`)
-        // lives on that loop's body, and a nearer declaration hides it (#4483).
-        const binding =
-          loopScope === undefined
-            ? (functionScope?.typeBindings.get(rangeExpr.text) ??
-              moduleScope.typeBindings.get(rangeExpr.text))
-            : enclosingTypeBinding(loopScope.parent, rangeExpr.text, scopeMap, {
-                startLine: rangeExpr.startPosition.row + 1,
-                startCol: rangeExpr.startPosition.column,
-              });
-        if (binding !== null && binding !== undefined) collection = binding;
-      } else if (rangeExpr.type === 'call_expression') {
-        const fnNode = rangeExpr.childForFieldName('function');
-        if (fnNode !== null) {
-          const fnName =
-            fnNode.type === 'selector_expression'
-              ? fnNode.childForFieldName('field')?.text
-              : fnNode.text;
-          if (fnName !== undefined) {
-            const binding = moduleScope.typeBindings.get(fnName);
-            if (binding !== null && binding !== undefined) collection = binding;
-          }
-        }
-      }
-
-      // Range variables are declared for the loop body only, so host their
-      // types on the body's scope (#4483): `for _, l := range xs` then shadows
-      // a parameter `l` only inside the loop, and the range expression, which
-      // the loop's own scope also covers, still reads the outer `l`. The loop
-      // and function scopes remain the fallbacks for a loop without a body.
-      const fallbackScope = loopScope ?? functionScope ?? moduleScope;
-      const types = collection === undefined ? [] : rangeVariableTypes(collection, idents.length);
-      const typed = new Set<string>();
-      idents.forEach(({ text }, index) => {
-        if (text === '_') return;
-        // A declaration of the same name in the body's own block
-        // (`l := GAddress{}`) owns it only from its end: before that the
-        // range variable does, as a parameter does in a function body.
-        if (bodyScope !== undefined) yieldToBodyDeclaration(bodyScope, text);
-        const type = types[index];
-        if (type === undefined || type === null) return;
-        const host = bodyScope ?? fallbackScope;
-        (host.typeBindings as Map<string, TypeRef>).set(text, {
-          ...type,
-          declaredAtScope: host.id,
-          source: 'annotation',
-        });
-        typed.add(text);
-      });
-      hideUntypedRangeVariables(bodyScope, idents, typed);
-    }
+    const nodes = tree.rootNode.descendantsOfType('for_statement');
+    if (nodes.length === 0) continue;
+    const scopes = new Map(parsed.scopes.map((scope) => [sourceRangeKey(scope.range), scope]));
+    const context: GoExpressionTypeContext = {
+      indexes,
+      model: ctx.model,
+      file: parsed,
+      root: tree.rootNode,
+      scopeOf: (node, kind) => enclosingScope(node, scopes, kind),
+    };
+    for (const node of nodes) bindRange(node, scopes, moduleScope, context);
   }
+}
+
+function bindRange(
+  loop: SyntaxNode,
+  scopes: ReadonlyMap<string, Scope>,
+  module: Scope,
+  context: GoExpressionTypeContext,
+): void {
+  const clause = loop.namedChildren.find((node) => node.type === 'range_clause');
+  // Assignment reuses variables whose declared types already determine their methods.
+  if (!clause?.children.some((child) => child.type === ':=')) return;
+  const left = clause.childForFieldName('left');
+  const right = clause.childForFieldName('right');
+  if (!left || !right) return;
+  const loopScope = scopes.get(nodeRangeKey(loop));
+  const body = loop.childForFieldName('body');
+  const bodyScope = body && scopes.get(nodeRangeKey(body));
+  // The range operand is outside the iteration variables' scope. Use the
+  // indexed loop parent, or walk its syntax ancestors if extraction missed it.
+  const enclosing = loopScope?.parent ?? context.scopeOf(loop, 'Function')?.id ?? module.id;
+  const collection = goRangeExpressionType(right, enclosing, context);
+  const host = bodyScope ?? loopScope ?? context.indexes.scopeTree.getScope(enclosing) ?? module;
+  const names = left.namedChildren.filter((child) => child.type === 'identifier');
+  const types = collection && rangeVariableTypes(collection, names.length);
+  const typed = new Set<string>();
+  for (const [index, { text }] of names.entries()) {
+    if (text === '_') continue;
+    if (bodyScope) yieldToBodyDeclaration(bodyScope, text);
+    const type = types?.[index];
+    if (!type || !collection) continue;
+    (host.typeBindings as Map<string, TypeRef>).set(text, {
+      ...type,
+      declaredAtScope: collection.declaredAtScope,
+      source: 'annotation',
+    });
+    typed.add(text);
+  }
+  hideUntypedRangeVariables(bodyScope ?? undefined, names, typed);
 }
 
 /** The type a range variable takes, or `null` for one with no class (an index). */
@@ -157,19 +131,8 @@ type RangeVariableType = { readonly rawName: string; readonly declaredSpelling?:
  * `Key`. Any other element keeps only its name, as before.
  */
 function rangeVariableTypes(collection: TypeRef, arity: number): readonly RangeVariableType[] {
-  const element = extractElementType(collection);
   const spelling = firstResultSpelling((collection.declaredSpelling ?? collection.rawName).trim());
-  const written = goElementSpelling(spelling);
-  const value: RangeVariableType =
-    element === null
-      ? null
-      : written !== undefined &&
-          goElementSpelling(written) !== undefined &&
-          // `map[string]map[K]V` and `chan map[K]V` collapse to the inner
-          // collection's name, so the element's own spelling is read too.
-          (normalizeGoTypeName(written) === element || normalizeGoTypeName(spelling) === element)
-        ? { rawName: normalizeGoTypeName(written), declaredSpelling: written }
-        : { rawName: element };
+  const value = rangeValueType(collection, spelling);
   const key = goMapTypeParts(spelling)?.key;
   if (key !== undefined) {
     const rawName = normalizeGoTypeName(key);
@@ -179,6 +142,19 @@ function rangeVariableTypes(collection: TypeRef, arity: number): readonly RangeV
   if (spelling === 'string') return [null, null];
   if (/^(?:<-\s*)?chan\b/.test(spelling)) return [value];
   return arity >= 2 ? [null, value] : [value];
+}
+
+function rangeValueType(collection: TypeRef, spelling: string): RangeVariableType {
+  const element = extractElementType(collection);
+  if (element === null) return null;
+  const written = goElementSpelling(spelling);
+  if (written === undefined || written === element) return { rawName: element };
+  const normalized = normalizeGoTypeName(written);
+  // Keep the element's own pointer, qualification or container spelling.
+  // A propagated fact can carry a different initializer's spelling.
+  if (normalized === element || normalizeGoTypeName(spelling) === element)
+    return { rawName: normalized, declaredSpelling: written };
+  return { rawName: element };
 }
 
 /**
@@ -199,8 +175,8 @@ function goElementSpelling(spelling: string): string | undefined {
  * splits it; any other spelling unchanged.
  */
 function firstResultSpelling(spelling: string): string {
-  if (!spelling.startsWith('(') || !spelling.includes(',')) return spelling;
-  return spelling.slice(1, spelling.indexOf(',')).trim();
+  if (!spelling.startsWith('(') || !spelling.endsWith(')')) return spelling;
+  return splitTopLevelGoList(spelling.slice(1, -1))[0] ?? spelling;
 }
 
 /**
@@ -268,57 +244,6 @@ function hideUntypedRangeVariables(
   }
 }
 
-/**
- * The type fact of the declaration of `name` visible at `at`, walking outward
- * from scope `id`. In a function or block, a declaration is in effect from
- * where it is written: one made before `at` without a type fact
- * (`row := <-ch`, or an untyped range variable listed on a loop body) still
- * shadows every outer declaration, so the walk stops there, and one made only
- * after `at` is skipped. A package-level declaration is in effect throughout
- * the package, so at module scope its position does not matter. In a loop
- * body whose own declaration took the name over from the range variable
- * (`yieldToBodyDeclaration`), the range variable is in effect from the start
- * of the body and the declaration from its end. A function body's short
- * declaration that lists a parameter (`xs, n := f(), 1`) reuses it rather
- * than declaring a local: its claim redirects the name to the function's
- * scope (`collectGoLocalNameClaims`), so the walk skips the body and reads
- * the parameter's declared type there.
- */
-function enclosingTypeBinding(
-  id: Scope['parent'],
-  name: string,
-  scopeMap: ReadonlyMap<Scope['id'], Scope>,
-  at: { readonly startLine: number; readonly startCol: number },
-): TypeRef | undefined {
-  for (let scope = id === null ? undefined : scopeMap.get(id); scope !== undefined; ) {
-    if (nameClaimsFor(scope, name).some((claim) => claim.redirect === 'enclosing-function')) {
-      // The claimed block is the function's body; its parent is the function.
-      scope = scope.parent === null ? undefined : scopeMap.get(scope.parent);
-      continue;
-    }
-    const locals = scope.bindings.get(name)?.filter((ref) => ref.origin === 'local') ?? [];
-    const declaredBefore = locals.some(
-      (ref) =>
-        ref.declarationRange === undefined ||
-        ref.declarationRange.startLine < at.startLine ||
-        (ref.declarationRange.startLine === at.startLine &&
-          ref.declarationRange.startCol < at.startCol),
-    );
-    const declared =
-      declaredBefore ||
-      (scope.kind === 'Module' && locals.length > 0) ||
-      scope.lexicalNames?.has(name) === true ||
-      scope.typeBindingTakeovers?.has(name) === true;
-    if (locals.length === 0 || declared) {
-      const binding = typeBindingAt(scope, name, at);
-      if (binding !== undefined) return binding;
-      if (declared) return undefined;
-    }
-    scope = scope.parent === null ? undefined : scopeMap.get(scope.parent);
-  }
-  return undefined;
-}
-
 function nodeRangeKey(node: {
   readonly startPosition: { readonly row: number; readonly column: number };
   readonly endPosition: { readonly row: number; readonly column: number };
@@ -334,35 +259,4 @@ function extractElementType(binding: TypeRef): string | null {
   const arrMatch = raw.match(/^\[\d+\](.+)$/);
   if (arrMatch) return arrMatch[1].trim();
   return raw;
-}
-
-function findEnclosingFunctionScope(
-  node: unknown,
-  scopeMap: ReadonlyMap<string, Scope>,
-): Scope | null {
-  const tsNode = node as {
-    readonly parent: unknown;
-    readonly type: string;
-    readonly startPosition: { readonly row: number; readonly column: number };
-  };
-  // Walk up the AST to find the enclosing function or method declaration.
-  let current: typeof tsNode | null = tsNode;
-  while (current !== null) {
-    if (current.type === 'function_declaration' || current.type === 'method_declaration') {
-      // Match by source position: the scope whose range starts at the
-      // same line/column as the tree-sitter node.
-      for (const scope of scopeMap.values()) {
-        if (
-          scope.kind === 'Function' &&
-          scope.range.startLine === current.startPosition.row + 1 &&
-          scope.range.startCol === current.startPosition.column
-        ) {
-          return scope;
-        }
-      }
-      break;
-    }
-    current = (current.parent as typeof tsNode) ?? null;
-  }
-  return null;
 }

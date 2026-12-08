@@ -1,4 +1,5 @@
 import type { ScopeResolutionIndexes } from '../../src/core/ingestion/model/scope-resolution-indexes.js';
+import { finalizeScopeModel } from '../../src/core/ingestion/finalize-orchestrator.js';
 import { describe, it, expect, afterEach } from 'vitest';
 import type { ParsedFile } from 'gitnexus-shared';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
@@ -83,6 +84,7 @@ func main() {
 
     const goodParsed = parse(goScopeResolver as unknown as ResolverLike, good, 'good.go');
     const badParsed = parse(goScopeResolver as unknown as ResolverLike, bad, 'bad.go');
+    const indexes = finalizeScopeModel([badParsed, goodParsed]);
     const fileContents = new Map<string, string>([
       ['good.go', good],
       ['bad.go', bad],
@@ -96,7 +98,7 @@ func main() {
     // isolated hook-level test does not run, so it would be undefined either way.
     process.env.GITNEXUS_PARSE_TIMEOUT_MS = '1';
     expect(() =>
-      populateGoRangeBindings([badParsed, goodParsed], makeEmptyIndexes(), { fileContents }),
+      populateGoRangeBindings([badParsed, goodParsed], indexes, { fileContents }),
     ).not.toThrow();
   });
 

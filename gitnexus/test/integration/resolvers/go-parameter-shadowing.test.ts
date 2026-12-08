@@ -246,6 +246,7 @@ func rangeHeaderCall(l GAddress) {
 
 func bodyRedeclares(xs []GUser) {
 	for _, l := range xs {
+		_ = l
 		l := GAddress{}
 		l.After()
 	}
@@ -282,6 +283,7 @@ func makeSliceElement() {
 
 func rangeHeaderBodyRedeclares(l GAddress) {
 	for _, l := range Users(l.Arg()) {
+		_ = l
 		l := GAddress{}
 		l.After()
 	}
