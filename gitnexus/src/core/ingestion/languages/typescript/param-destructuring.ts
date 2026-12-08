@@ -6,9 +6,9 @@ import { recordParamGuards, type ParamAccessGuard } from './module-kind.js';
 import { reducesToContainedType } from './interpret.js';
 
 const MAX_DESTRUCTURE_DEPTH = 6;
-export const JS_IDENT_PART = '[$_\\p{ID_Start}][$\\p{ID_Continue}\\u200C\\u200D]*';
+export const JS_IDENT_PART = String.raw`[$_\p{ID_Start}][$\p{ID_Continue}\u200C\u200D]*`;
 const SIMPLE_IDENT_RE = new RegExp(`^${JS_IDENT_PART}$`, 'u');
-const DOTTED_IDENT_RE = new RegExp(`^${JS_IDENT_PART}(?:\\.${JS_IDENT_PART})*$`, 'u');
+const DOTTED_IDENT_RE = new RegExp(String.raw`^${JS_IDENT_PART}(?:\.${JS_IDENT_PART})*$`, 'u');
 const UNINFORMATIVE_TYPES = new Set([
   'any',
   'unknown',
@@ -95,7 +95,8 @@ export function newExprConstructorName(node: SyntaxNode | null | undefined): str
   }
   if (head?.type !== 'identifier' && head?.type !== 'type_identifier') return undefined;
   parts.push(canonicalTypeScriptName(head.text));
-  return parts.reverse().join('.');
+  parts.reverse();
+  return parts.join('.');
 }
 
 /** These initializers supply a defined object even when the incoming value is undefined. */
@@ -237,18 +238,24 @@ function declaredFieldType(
   let node: SyntaxNode | null = annotation;
   let consumed = 0;
   let optional = false;
+  // The last member consumed decides; without one the caller's value stands.
+  let leafDefaulted = defaulted;
   while (node?.type === 'object_type' && consumed < field.path.length) {
     const member = inlineProperty(node, field.path[consumed]);
     if (!member) return undefined;
-    defaulted = providesObjectDefault(field.defaults[consumed]);
-    optional = member.children.some((child) => child?.type === '?') && !defaulted;
+    leafDefaulted = providesObjectDefault(field.defaults[consumed]);
+    optional = member.children.some((child) => child?.type === '?') && !leafDefaulted;
     node = member.childForFieldName('type')?.lastNamedChild ?? null;
     consumed++;
     if (optional && consumed < field.path.length) return undefined;
   }
   if (!node) return undefined;
   const spelling = optional ? node.text + ' | undefined' : node.text;
-  const name = normalizeDestructureParamType(spelling, defaulted, consumed === field.path.length);
+  const name = normalizeDestructureParamType(
+    spelling,
+    leafDefaulted,
+    consumed === field.path.length,
+  );
   return name ? { name, consumed, anchor: node } : undefined;
 }
 

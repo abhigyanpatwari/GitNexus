@@ -269,12 +269,12 @@ interface JsDocParam extends JsDocMember {
   readonly name: string;
 }
 
-const JSDOC_PARAM_DOTTED = `${JS_IDENT_PART}(?:\\.${JS_IDENT_PART})*`;
+const JSDOC_PARAM_DOTTED = String.raw`${JS_IDENT_PART}(?:\.${JS_IDENT_PART})*`;
 const JSDOC_PARAM_PATH_RE = new RegExp(
-  `^(?:\\[\\s*(${JSDOC_PARAM_DOTTED})\\s*(?:=[^\\]]*)?\\]|(${JSDOC_PARAM_DOTTED}))(?=\\s|$)`,
+  String.raw`^(?:\[\s*(${JSDOC_PARAM_DOTTED})\s*(?:=[^\]]*)?\]|(${JSDOC_PARAM_DOTTED}))(?=\s|$)`,
   'u',
 );
-const RECORD_KEY_RE = new RegExp(`^(${JS_IDENT_PART})(\\?)?\\s*:`, 'u');
+const RECORD_KEY_RE = new RegExp(String.raw`^(${JS_IDENT_PART})(\?)?\s*:`, 'u');
 
 function hasValidBraceCloseFollow(text: string, closeIdx: number): boolean {
   let after = closeIdx + 1;
@@ -284,12 +284,11 @@ function hasValidBraceCloseFollow(text: string, closeIdx: number): boolean {
 
 function scanQuotedLiteralEnd(text: string, openIdx: number): number | null {
   const quote = text[openIdx];
-  for (let i = openIdx + 1; i < text.length; i++) {
-    if (text[i] === '\\') {
-      i++;
-      continue;
-    }
+  let i = openIdx + 1;
+  while (i < text.length) {
     if (text[i] === quote) return i;
+    // A backslash escapes the character after it.
+    i += text[i] === '\\' ? 2 : 1;
   }
   return null;
 }
@@ -307,12 +306,13 @@ function extractBalancedBraces(
   openIdx: number,
 ): { content: string; end: number } | null {
   let depth = 0;
-  for (let i = openIdx; i < text.length; i++) {
+  let i = openIdx;
+  while (i < text.length) {
     const ch = text[i];
     if (isQuoteChar(ch)) {
       const endQuote = scanQuotedLiteralEnd(text, i);
       if (endQuote === null) return null;
-      i = endQuote;
+      i = endQuote + 1;
       continue;
     }
     if (ch === '{') depth++;
@@ -321,6 +321,7 @@ function extractBalancedBraces(
     if (depth === 0) {
       return { content: text.slice(openIdx + 1, i).trim(), end: i + 1 };
     }
+    i++;
   }
   return null;
 }
@@ -429,17 +430,21 @@ function stepRecordDelimiters(ch: string, counts: DelimCounts): boolean {
 /** Scan a single balanced inline JSDoc record value up to top-level `,` or `;`. */
 function scanRecordValueEnd(inner: string, start: number): number | null {
   const counts: DelimCounts = { brace: 0, angle: 0, paren: 0, bracket: 0 };
-  for (let i = start; i < inner.length; i++) {
+  let i = start;
+  while (i < inner.length) {
     const ch = inner[i];
     if (isQuoteChar(ch)) {
       const endQuote = scanQuotedLiteralEnd(inner, i);
       if (endQuote === null) return null;
-      i = endQuote;
+      i = endQuote + 1;
       continue;
     }
-    if (ch === '>' && i > start && inner[i - 1] === '=') continue;
-    if (isAtTopDelim(counts) && (ch === ',' || ch === ';')) return i;
-    if (!stepRecordDelimiters(ch, counts)) return null;
+    const arrow = ch === '>' && i > start && inner[i - 1] === '=';
+    if (!arrow) {
+      if (isAtTopDelim(counts) && (ch === ',' || ch === ';')) return i;
+      if (!stepRecordDelimiters(ch, counts)) return null;
+    }
+    i++;
   }
   return isAtTopDelim(counts) ? inner.length : null;
 }
