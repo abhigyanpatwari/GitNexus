@@ -19,9 +19,8 @@ import { logger } from '../../../logger.js';
  * init-capture (which shadows the outer name without a written type), a data
  * member of the enclosing class, or a namespace-scope variable), extract the
  * last template argument of its type as the element type, and inject a
- * typeBinding for the loop variable on the loop's own block scope. When that
- * gives no element type, a type written on the loop variable itself
- * (`for (User& u : v)`) is used.
+ * typeBinding for the loop variable on the loop's own block scope. A known
+ * type written on the loop variable (`for (User& u : v)`) takes precedence.
  */
 export function populateCppRangeBindings(
   parsedFiles: readonly ParsedFile[],
@@ -75,9 +74,8 @@ export function populateCppRangeBindings(
       const varNames = extractLoopVarNames(declarator);
       if (varNames.length === 0) continue;
 
-      // The element type of the range source's nearest declaration, read from
-      // the syntax tree (scope typeBindings have been normalized and lost
-      // template params), or else the type written on the loop variable.
+      // Use the type written on the loop variable, or infer it from the range
+      // source's syntax tree (scope typeBindings have lost template params).
       const elementType = loopVariableType(rangeNode, right);
       if (elementType === null) continue;
 
@@ -167,23 +165,24 @@ function innerDeclarator(decl: TsNode): TsNode | null {
 }
 
 /**
- * The loop variable's type name: the element type of the range source's
- * nearest declaration when that is a container whose type is written out,
- * otherwise the type written on the loop variable itself.
+ * Use the loop variable's written type when known. Otherwise, infer the
+ * element type from the range source's nearest declaration.
  *
  * A type that names a template parameter in scope where it is written
  * (`template <class Item> ... std::vector<Item>`) is no class, even when a
  * class shares its name, so it gives no type.
  */
 function loopVariableType(rangeNode: TsNode, source: TsNode): string | null {
+  const explicit = explicitLoopVariableType(rangeNode);
+  if (explicit !== null) return explicit;
   const sourceVarName = extractSourceVarName(source);
   const declared = sourceVarName === null ? undefined : findDeclaredType(source, sourceVarName);
   const element = declared === undefined ? null : elementArgument(declared.type);
-  const elementType =
-    element === null || declared === undefined || namesTemplateParameter(element, declared.scope)
-      ? null
-      : stripTypeDecorations(element);
-  return elementType ?? explicitLoopVariableType(rangeNode);
+  return element === null ||
+    declared === undefined ||
+    namesTemplateParameter(element, declared.scope)
+    ? null
+    : stripTypeDecorations(element);
 }
 
 /** The type written on the loop variable, unless it is a placeholder such as `auto`. */
@@ -395,7 +394,7 @@ function variableTypeIn(scope: TsNode, name: string, before?: number): string | 
 function declaresVariable(declaration: TsNode, name: string): boolean {
   return declaration
     .childrenForFieldName('declarator')
-    .some((declarator) => declaredVariableName(declarator) === name);
+    .some((declarator) => declaratorDeclaresName(declarator, name));
 }
 
 const WRAPPING_DECLARATOR_TYPES: ReadonlySet<string> = new Set([
@@ -406,13 +405,20 @@ const WRAPPING_DECLARATOR_TYPES: ReadonlySet<string> = new Set([
 ]);
 const NAME_TYPES: ReadonlySet<string> = new Set(['identifier', 'field_identifier']);
 
-/** The variable name a declarator introduces; undefined for a function or a type. */
-function declaredVariableName(declarator: TsNode): string | undefined {
+/** Check only names this variable declarator introduces, not its initializer. */
+function declaratorDeclaresName(declarator: TsNode, name: string): boolean {
   let current: TsNode | null = declarator;
   while (current !== null && WRAPPING_DECLARATOR_TYPES.has(current.type)) {
     current = innerDeclarator(current);
   }
-  return current !== null && NAME_TYPES.has(current.type) ? current.text : undefined;
+  if (current === null) return false;
+  if (current.type === 'structured_binding_declarator') {
+    // A deduced binding still shadows an outer declaration.
+    return namedChildren(current).some(
+      (child) => child.type === 'identifier' && child.text === name,
+    );
+  }
+  return NAME_TYPES.has(current.type) && current.text === name;
 }
 
 /**
