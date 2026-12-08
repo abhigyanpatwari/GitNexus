@@ -4,6 +4,7 @@
  * edge when the method body proves which object it returns.
  */
 import { describe, expect, it } from 'vitest';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 import { getRelationships, useFixture } from './helpers.js';
 
 describe('PHP `self` / `static` return type chains', () => {
@@ -118,7 +119,7 @@ function useSubclassVariable()
     getRelationships(result(), 'CALLS')
       .filter((c) => c.source === caller && c.rel.targetId.startsWith('Method:'))
       .map((c) => c.rel.targetId)
-      .sort();
+      .sort(compareCodeUnits);
 
   it('follows every link of a chain through `static` and `?static`', () => {
     expect(calls('useChain')).toEqual([
@@ -226,7 +227,7 @@ function useSharedNamePlain()
     getRelationships(result(), 'CALLS')
       .filter((c) => c.source === caller && c.rel.targetId.startsWith('Method:'))
       .map((c) => c.rel.targetId)
-      .sort();
+      .sort(compareCodeUnits);
 
   it('types each class by its own `self` / `static` method', () => {
     expect(calls('useSharedNameFluent')).toEqual([
@@ -302,7 +303,7 @@ function outside(Base $b): void
     getRelationships(result(), 'CALLS')
       .filter((c) => c.source === caller && c.rel.targetId.startsWith('Method:'))
       .map((c) => c.rel.targetId)
-      .sort();
+      .sort(compareCodeUnits);
 
   it('continues a chain through a private `static` method inside its class', () => {
     expect(calls('go')).toEqual([
@@ -534,7 +535,7 @@ function spacedStatic() { $c = new Unicode; return $c->prefix()->tag(); }
   });
 
   it('keeps direct interface dispatch and declines a bodyless call result', () => {
-    expect(targets('interfaceDirect', 'dispatch').sort()).toEqual([
+    expect(targets('interfaceDirect', 'dispatch').sort(compareCodeUnits)).toEqual([
       'Method:calls.php:Contract.dispatch#0',
       'Method:calls.php:Implementation.dispatch#0',
     ]);
