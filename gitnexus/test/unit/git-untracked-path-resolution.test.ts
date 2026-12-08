@@ -72,5 +72,10 @@ describe.skipIf(process.platform === 'win32')('listUntrackedPaths git resolution
     chmodSync(path.join(decoy, 'git'), 0o644);
     process.env.PATH = [decoy, ''].join(path.delimiter);
     expect(listUntrackedPaths(repo)).toBeNull();
+
+    const usable = tempDirs.dir();
+    symlinkSync(realGit(), path.join(usable, 'git'));
+    process.env.PATH = [decoy, '', usable].join(path.delimiter);
+    expect(listUntrackedPaths(repo)).toEqual(['extra.ts']);
   });
 });
