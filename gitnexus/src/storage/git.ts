@@ -6,7 +6,7 @@ import {
   existsSync,
   lstatSync,
   realpathSync,
-} from 'fs';
+} from 'node:fs';
 import path from 'path';
 import os from 'os';
 import { logger } from '../core/logger.js';
