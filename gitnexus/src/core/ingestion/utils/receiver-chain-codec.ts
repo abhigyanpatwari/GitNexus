@@ -163,10 +163,10 @@ function decodeStep(part: string): MixedChainStep | undefined {
   if (name === 'x') return { kind, operand: { kind: 'rejected' } };
   const value = name.slice(1);
   if (name.length > MAX_INDEX_EVIDENCE_BYTES || !isEncodableSegment(value)) return undefined;
-  if (name[0] === 'h' && BINDING_DIGEST.test(value))
+  if (name.startsWith('h') && BINDING_DIGEST.test(value))
     return { kind, operand: { kind: 'binding-digest', value } };
-  if (name[0] === 'l') return { kind, operand: { kind: 'literal', value } };
-  if (name[0] === 'b') return { kind, operand: { kind: 'binding', value } };
+  if (name.startsWith('l')) return { kind, operand: { kind: 'literal', value } };
+  if (name.startsWith('b')) return { kind, operand: { kind: 'binding', value } };
   return undefined;
 }
 
