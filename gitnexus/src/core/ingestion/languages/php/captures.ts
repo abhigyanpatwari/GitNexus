@@ -40,13 +40,13 @@ import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import {
   nodeIfType,
   nodeToCapture,
+  sourceRangeKey,
   syntheticCapture,
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
 import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 import { computePhpArityMetadata } from './arity-metadata.js';
 import { phpMethodConfig } from '../../method-extractors/configs/php.js';
-import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { storePhpFluentArguments, type PhpFluentArguments } from './fluent-arguments.js';
 import { phpSelfReturnType, synthesizePhpReceiverBinding } from './receiver-binding.js';
 import { getPhpParser, getPhpScopeQuery } from './query.js';

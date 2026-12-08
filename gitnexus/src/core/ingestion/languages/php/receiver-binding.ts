@@ -58,9 +58,8 @@ function typeName(typeNode: SyntaxNode): string | null {
 
 /** PHP accepts non-ASCII bytes in identifiers; the grammar can omit them as whitespace. */
 function isPhpKeyword(node: SyntaxNode, source: string): boolean {
-  return !(
-    source.charCodeAt(node.startIndex - 1) >= 0x80 || source.charCodeAt(node.endIndex) >= 0x80
-  );
+  const isNonAscii = (index: number): boolean => (source.codePointAt(index) ?? 0) >= 0x80;
+  return !(isNonAscii(node.startIndex - 1) || isNonAscii(node.endIndex));
 }
 
 function straightLineReturnValue(method: SyntaxNode): SyntaxNode | null {
