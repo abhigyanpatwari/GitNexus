@@ -60,9 +60,8 @@ export interface NestApplicationFacts {
    */
   readonly globalPrefix?: NestGlobalPrefix;
   /**
-   * Module specifiers of the imported functions and classes the application
-   * was passed to. One that resolves inside the repository may set a prefix of
-   * its own, and `globalPrefix` then proves nothing.
+   * Framework observers that received the application. A locally resolved
+   * replacement can change its prefix.
    */
   readonly handedTo?: readonly string[];
 }
@@ -102,18 +101,30 @@ const PATTERN_SYNTAX = /[:*{}()[\]+?!\\]/;
 /** The form Nest compares paths in: one leading slash, no trailing one, case folded. */
 const comparablePath = (path: string) => normalizeExtractedRoutePath(path, null).toLowerCase();
 
+// A bare :name occupies exactly one non-empty segment in the router versions Nest supports.
+function namedSegmentMatch(entry: string, routePath: string): boolean | undefined {
+  if (entry.includes('//')) return undefined;
+  const segments = comparablePath(entry).split('/');
+  const named = /^:[a-z_][a-z0-9_]*$/i;
+  if (segments.some((segment) => PATTERN_SYNTAX.test(segment) && !named.test(segment)))
+    return undefined;
+  const route = routePath.split('/');
+  return (
+    segments.length === route.length &&
+    segments.every((segment, i) =>
+      named.test(segment) ? route[i].length > 0 : segment === route[i],
+    )
+  );
+}
+
 /**
  * Whether an exclusion's path matches a route's, or `undefined` when only
  * path-to-regexp could tell.
  *
- * Nest compiles the entry with path-to-regexp and tests it against the route's
- * DECLARED path: case-insensitively, with or without a trailing slash. An
- * entry without pattern syntax therefore matches exactly one path. One with
- * pattern syntax matches a set this module does not compute, since the syntax
- * changed between the path-to-regexp versions Nest has shipped; but the text
- * before its first special character must still match literally, so a route
- * that does not start with it is certainly outside the set.
- *
+ * Nest compares the declared route path case-insensitively and ignores a
+ * trailing slash. Literal segments and bare named parameters have stable
+ * semantics across supported versions. For other patterns, only the text
+ * before the first special character can establish a mismatch.
  * When that text ends on a slash, it ends a segment: `health/{*rest}` matches
  * `/health` and the paths below it, and not `/healthful`. When it does not,
  * the pattern continues the segment, and `health{*rest}` matches both.
@@ -121,6 +132,8 @@ const comparablePath = (path: string) => normalizeExtractedRoutePath(path, null)
 function exclusionMatches(entry: string, routePath: string): boolean | undefined {
   const special = entry.search(PATTERN_SYNTAX);
   if (special < 0) return comparablePath(entry) === routePath;
+  const matched = namedSegmentMatch(entry, routePath);
+  if (matched !== undefined) return matched;
   const literal = entry.slice(0, special);
   const head = comparablePath(literal);
   // No literal text at all: any path may match.
@@ -179,9 +192,8 @@ function indexControllers(files: readonly NestFile[]) {
 }
 
 /**
- * The applications of the project with the mount each one proves. An
- * application handed to code of the repository proves none: that code may set
- * the prefix, or replace the one the bootstrap file set.
+ * A package observer recognized at the call site can still resolve to a local
+ * implementation. That implementation may overwrite the bootstrap prefix.
  */
 function applications(
   files: readonly NestFile[],

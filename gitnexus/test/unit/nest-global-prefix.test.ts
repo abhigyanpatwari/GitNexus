@@ -248,6 +248,14 @@ describe('NestJS global prefix', () => {
       ).toEqual(['GET /api/cats']);
     });
 
+    it('withholds the bootstrap prefix after handing the app to an external configurator', () => {
+      const main = application(
+        `app.setGlobalPrefix('api'); configure(app);`,
+        `import { configure } from 'prefix-package';`,
+      );
+      expect(served(cats(main))).toEqual(CATS_RELATIVE);
+    });
+
     it('leaves the application usable by the packages it is handed to', () => {
       const main = application(
         `app.setGlobalPrefix('api');
@@ -419,7 +427,6 @@ describe('NestJS global prefix', () => {
     it.each([
       ['a wildcard', `['health/{*rest}']`],
       ['a legacy wildcard', `['health/(.*)']`],
-      ['a parameter', `['health/:probe']`],
     ])('keeps the routes %s may match where they are', (_label, exclude) => {
       // path-to-regexp decides which of these the pattern matches, and its
       // syntax changed between the versions Nest ships. Every route that starts
@@ -448,11 +455,17 @@ describe('NestJS global prefix', () => {
       ]);
     });
 
+    it('excludes exactly one required parameter segment', () => {
+      expect(served(withExclude(`['health/:probe']`))).toEqual(
+        under('* /health/any', 'GET /health/live', 'POST /health/live'),
+      );
+    });
+
     it.each([
       ['a parameter', `[':probe']`],
       ['a slash and a parameter', `['/:probe']`],
-    ])('lets a pattern that starts with %s hold every route back', (_label, exclude) => {
-      expect(served(withExclude(exclude))).toEqual(under(...under().map(unprefixed)));
+    ])('matches one route segment with %s', (_label, exclude) => {
+      expect(served(withExclude(exclude))).toEqual(under('GET /health'));
     });
 
     it('tells a route below an excluded segment from a route beside it', () => {

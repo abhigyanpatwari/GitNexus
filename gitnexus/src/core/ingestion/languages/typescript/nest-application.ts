@@ -371,16 +371,46 @@ function recordMember(access: Node, use: ApplicationUse): void {
   }
 }
 
-/** The binding passed as an argument: to an imported callee, or to code of this file. */
+/** The framework operations that consume an application without changing its routing prefix. */
+function observesApplication(
+  callee: Node | null,
+  imported: NestImport,
+  args: Node,
+  value: Node,
+): boolean {
+  const position = parts(args).findIndex((argument) => argument.id === value.id);
+  if (imported.source === '@nestjs/platform-ws') {
+    return (
+      imported.name === 'WsAdapter' &&
+      args.parent?.type === 'new_expression' &&
+      callee?.type === 'identifier' &&
+      position === 0
+    );
+  }
+  if (
+    imported.source !== '@nestjs/swagger' ||
+    imported.name !== 'SwaggerModule' ||
+    callee?.type !== 'member_expression' ||
+    callee.childForFieldName('object')?.type !== 'identifier'
+  )
+    return false;
+  const method = callee.childForFieldName('property')?.text;
+  return (method === 'setup' && position === 1) || (method === 'createDocument' && position === 0);
+}
+
+/** An arbitrary package can replace the prefix just as a local helper can. */
 function recordArgument(
   args: Node,
+  value: Node,
   use: ApplicationUse,
   scope: NestFileScope,
   atModule: (identifier: Node) => boolean,
 ): void {
-  const root = calleeRoot(calleeOf(args.parent));
+  const callee = calleeOf(args.parent);
+  const root = calleeRoot(callee);
   const imported = root && atModule(root) ? scope.imports.get(root.text) : undefined;
-  if (imported) use.handedTo.add(imported.source);
+  if (imported && observesApplication(callee, imported, args, value))
+    use.handedTo.add(imported.source);
   else use.opaque = true;
 }
 
@@ -396,7 +426,7 @@ function recordUse(
   if (parent?.type === 'member_expression' && parent.childForFieldName('object')?.id === value.id) {
     recordMember(parent, use);
   } else if (parent?.type === 'arguments') {
-    recordArgument(parent, use, scope, atModule);
+    recordArgument(parent, value, use, scope, atModule);
   } else {
     // Returned, aliased, stored, spread, reassigned, read through a subscript.
     use.opaque = true;
