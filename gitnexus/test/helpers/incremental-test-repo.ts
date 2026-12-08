@@ -29,6 +29,21 @@ export async function readWildcardServiceAnnotations(repoPath: string): Promise<
   }
 }
 
+/** Sorted `CALLS` targets of one caller, read from the repository's persisted graph. */
+export async function readCallTargets(repoPath: string, caller: string): Promise<string[]> {
+  const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+  await adapter.initLbug(getStoragePaths(repoPath).lbugPath, { skipFts: true });
+  try {
+    const rows = await adapter.executeQuery(
+      "MATCH (a)-[r:CodeRelation]->(b) WHERE r.type = 'CALLS' AND a.id = " +
+        `'${caller}' RETURN b.id AS target ORDER BY target`,
+    );
+    return rows.map((row) => String(row.target));
+  } finally {
+    await adapter.closeLbug();
+  }
+}
+
 export function gitCommitAll(cwd: string, message: string): void {
   const overrides = ['-c', 'user.name=test', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false'];
   const git = fixtureGitExecutable();

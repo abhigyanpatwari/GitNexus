@@ -2,10 +2,10 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { closeLbug, executeQuery, initLbug } from '../../src/core/lbug/lbug-adapter.js';
+import { closeLbug } from '../../src/core/lbug/lbug-adapter.js';
 import { runFullAnalysis } from '../../src/core/run-analyze.js';
-import { getStoragePaths } from '../../src/storage/repo-manager.js';
 import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
+import { readCallTargets } from '../helpers/incremental-test-repo.js';
 import { createTempDir } from '../helpers/test-db.js';
 
 // #4531: editing build configuration (path aliases, package names, module
@@ -163,19 +163,6 @@ function stubIsolatedStorage(root: string): void {
 
 const OPTIONS = { skipAgentsMd: true, skipSkills: true, skipFts: true };
 const CALLBACKS = { onProgress: () => {} };
-
-async function readCallTargets(repo: string, caller: string): Promise<string[]> {
-  await initLbug(getStoragePaths(repo).lbugPath, { skipFts: true });
-  try {
-    const rows = await executeQuery(
-      "MATCH (a)-[r:CodeRelation]->(b) WHERE r.type = 'CALLS' AND a.id = " +
-        `'${caller}' RETURN b.id AS target ORDER BY target`,
-    );
-    return rows.map((row) => String(row.target));
-  } finally {
-    await closeLbug();
-  }
-}
 
 describe('incremental analyze re-resolves unchanged files when build configuration changes', () => {
   it.each(CASES)(
