@@ -7,11 +7,14 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import {
   scalarMemberOf,
+  valueTypeOf,
   writableParameter,
   type ExtensionArgument,
   type ExtensionParameter,
   type ExtensionSignature,
 } from './extension-facts.js';
+
+import { arrayConversion } from './array-conversions.js';
 
 const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
 const REAL_TARGETS = ['float', 'double', 'decimal'];
@@ -128,10 +131,23 @@ function nullFit(target: SymbolDefinition): Fit {
   return target.type === 'Record' ? 'unknown' : 'no';
 }
 
+function objectFit(actual: SymbolDefinition | undefined, scopes: ScopeResolutionIndexes): Fit {
+  if (!actual) return 'unknown';
+  const value = valueTypeOf(actual, scopes);
+  if (value === 'ref') return 'no';
+  if (
+    value === 'boxable' ||
+    actual.type === 'Class' ||
+    actual.type === 'Interface' ||
+    actual.type === 'Record'
+  )
+    return 'yes';
+  return 'unknown';
+}
+
 function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit {
   const actual = findClassBindingInScope(ctx.caller, arg.type, ctx.scopes);
-  if (type === 'object')
-    return actual?.type === 'Class' || actual?.type === 'Interface' ? 'yes' : 'unknown';
+  if (type === 'object') return objectFit(actual, ctx.scopes);
   const target = findClassBindingInScope(ctx.declaration, type.replace(/\?$/u, ''), ctx.scopes);
   if (!target) return 'unknown';
   if (arg.type === 'null') return nullFit(target);
@@ -162,7 +178,9 @@ function argumentFit(
     if (!knownRefType(arg.type) || !knownRefType(type)) return 'unknown';
     return arg.type === type ? 'yes' : 'no';
   }
-  return builtinFit(arg, type) ?? nominalFit(arg, type, ctx);
+  return (
+    arrayConversion(arg.type, type, ctx) ?? builtinFit(arg, type) ?? nominalFit(arg, type, ctx)
+  );
 }
 
 interface Slot {
@@ -179,9 +197,24 @@ function parameterIndex(
   return params.at(-1)?.variadic ? Math.min(position, params.length - 1) : position;
 }
 
-function slotType(p: ExtensionParameter, arg: ExtensionArgument, normalArity: boolean): string {
+function slotType(
+  p: ExtensionParameter,
+  arg: ExtensionArgument,
+  normalArity: boolean,
+  ctx: CallContext,
+): string {
   if (!p.variadic || arg.name) return p.type;
-  if (normalArity && (arg.type === 'null' || arg.type === p.type)) return p.type;
+  if (normalArity) {
+    const conversion = arrayConversion(arg.type, p.type, ctx);
+    if (
+      arg.type === 'null' ||
+      arg.type === 'default' ||
+      arg.type === p.type ||
+      conversion === 'yes' ||
+      conversion === 'unknown'
+    )
+      return p.type;
+  }
   return p.type.replace(/\[\]$/u, '');
 }
 
@@ -190,6 +223,7 @@ function slotType(p: ExtensionParameter, arg: ExtensionArgument, normalArity: bo
 function argumentSlots(
   args: readonly ExtensionArgument[],
   params: readonly ExtensionParameter[],
+  ctx: CallContext,
 ): Slot[] | undefined {
   const used = new Set<number>();
   const slots: Slot[] = [];
@@ -203,7 +237,7 @@ function argumentSlots(
     reordered ||= !!arg.name && index !== i;
     if (p.variadic && !arg.name) expandedIndex = index;
     used.add(index);
-    slots.push({ parameter: p, type: slotType(p, arg, args.length === params.length) });
+    slots.push({ parameter: p, type: slotType(p, arg, args.length === params.length, ctx) });
   }
   if (params.some((p, i) => !p.optional && !p.variadic && !used.has(i))) return undefined;
   return slots;
@@ -253,7 +287,7 @@ export function matchExtensionArguments(
   params: readonly ExtensionParameter[],
   ctx: CallContext,
 ): ArgumentMatch {
-  const slots = argumentSlots(args, params);
+  const slots = argumentSlots(args, params, ctx);
   if (!slots) return { fit: 'no', types: [] };
   const fits = new Set(slots.map((s, i) => argumentFit(args[i], s.parameter, s.type, ctx)));
   let fit: Fit = 'yes';

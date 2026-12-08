@@ -1,5 +1,10 @@
 import { csharpParameterMode, renderCsharpHeritageType } from './heritage-type-shape.js';
-import { canonicalName, csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
+import {
+  CSHARP_PREDEFINED_TYPE_ALIASES,
+  canonicalName,
+  csharpSystemKeyword,
+  isCsharpReservedTypeKeyword,
+} from './identifiers.js';
 import type { CsharpConstructorProjects } from './constructor-projects.js';
 import type { CsharpResolutionConfig } from './resolution-config.js';
 import type { CsharpParsedImport } from './interpret.js';
@@ -154,6 +159,17 @@ const frameworkLists: Compilation = {
   globals: [],
 };
 
+const frameworkPrimitives: Compilation = {
+  types: new Map(
+    Array.from(CSHARP_PREDEFINED_TYPE_ALIASES.values(), (name): [string, SymbolDefinition[]] => [
+      'System.' + name,
+      [],
+    ]),
+  ),
+  namespaces: new Set(['System']),
+  globals: [],
+};
+
 interface DirectiveSite {
   readonly directive: Directive;
   readonly scope: NameScope;
@@ -288,11 +304,15 @@ function descend(
   return base;
 }
 
+function addType(compilation: Compilation, path: string, def: SymbolDefinition): void {
+  const parts = compilation.types.get(path);
+  if (parts) parts.push(def);
+  else compilation.types.set(path, [def]);
+}
+
 function addScope(compilation: Compilation, scope: NameScope): void {
   if (scope.kind === 'Class' && scope.def) {
-    const parts = compilation.types.get(scope.path);
-    if (parts) parts.push(scope.def);
-    else compilation.types.set(scope.path, [scope.def]);
+    addType(compilation, scope.path, scope.def);
   } else if (scope.kind === 'Namespace') {
     for (let ns = scope.path; ns && !compilation.namespaces.has(ns); ns = parentName(ns))
       compilation.namespaces.add(ns);
@@ -325,6 +345,7 @@ class CsharpConstructorNames {
   constructor(
     private readonly files: readonly ParsedFile[],
     private readonly projects?: CsharpConstructorProjects,
+    private readonly includeDelegates = false,
   ) {
     this.unknownMembership = projects?.opaque === true;
     for (const file of files) {
@@ -345,7 +366,9 @@ class CsharpConstructorNames {
       compilation = { types: new Map(), namespaces: new Set(), globals: [] };
       this.compilations.set(owner, compilation);
     }
-    for (const scope of new Set(csharpNameScopes(file).values())) addScope(compilation, scope);
+    const scopes = csharpNameScopes(file);
+    for (const scope of new Set(scopes.values())) addScope(compilation, scope);
+    if (this.includeDelegates) addDelegates(compilation, file, scopes);
   }
 
   private space(owner: Project, alias = 'global', framework?: Compilation): NameSpace {
@@ -525,6 +548,34 @@ class CsharpConstructorNames {
     return false;
   }
 
+  predefinedKeyword(raw: string, start: NameScope): string | undefined {
+    const owners = this.ownersOf(start.file);
+    if (!owners?.length || this.unknownMembership) return undefined;
+    const identities = new Set(owners.map((owner) => this.nativeKeywordIn(raw, start, owner)));
+    return identities.size === 1 ? [...identities][0] : undefined;
+  }
+
+  private nativeKeywordIn(raw: string, start: NameScope, owner: Project): string | undefined {
+    if (owner !== undefined && this.projects?.inputsUnknown(owner)) return undefined;
+    const query: Query = {
+      head: raw,
+      rest: [],
+      space: this.space(owner, 'global', frameworkPrimitives),
+      owner,
+      start,
+      insideDirective: false,
+    };
+    for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
+      const step = this.lookupScope(scope, query);
+      if (!step) continue;
+      const bound = step.result;
+      if (!bound?.types || bound.types !== frameworkPrimitives.types.get(bound.path))
+        return undefined;
+      return csharpSystemKeyword(bound.path);
+    }
+    return raw;
+  }
+
   private lookup(
     raw: string,
     start: NameScope,
@@ -611,6 +662,76 @@ function viaEnclosingNamespaces(scope: NameScope, { head, rest, space }: Query):
     if (ancestor !== undefined) return { result: descend(ancestor, rest) };
   }
   return undefined;
+}
+
+function addDelegates(
+  compilation: Compilation,
+  file: ParsedFile,
+  scopes: ReadonlyMap<ScopeId, NameScope>,
+): void {
+  for (const scope of file.scopes) {
+    const lexical = scopes.get(scope.id);
+    if (!lexical) continue;
+    for (const def of scope.ownedDefs) {
+      if (def.type === 'Delegate' && def.qualifiedName) {
+        addType(compilation, joinName(lexical.path, classSegment(def, def.qualifiedName)), def);
+      }
+    }
+  }
+}
+
+/** Resolve every partial declaration and every written base in its own lexical
+ * and assembly context, including generic arity on enclosing types. */
+export function createCsharpInvocationTypeNames(
+  files: readonly ParsedFile[],
+  projects?: CsharpConstructorProjects,
+) {
+  const names = new CsharpConstructorNames(files, projects, true);
+  const owners = new Map<string, NameScope>();
+  const cachedParts = new Map<string, readonly SymbolDefinition[] | undefined>();
+  for (const file of files) {
+    for (const scope of csharpNameScopes(file).values()) {
+      if (scope.kind === 'Class' && scope.def) owners.set(scope.def.nodeId, scope);
+    }
+  }
+  function lookup(owner: SymbolDefinition, spelling: string) {
+    const scope = owners.get(owner.nodeId);
+    const groups = scope && names.targets(spelling, scope);
+    return groups?.length === 1 ? groups[0] : undefined;
+  }
+  return {
+    lookup,
+    predefinedKeyword(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return scope && names.predefinedKeyword(name, scope);
+    },
+    typeParameter(owner: SymbolDefinition, name: string) {
+      for (let scope = owners.get(owner.nodeId); scope; scope = scope.parent) {
+        if (scope.def?.typeParameters?.some((p) => canonicalName(p.name) === name)) return true;
+      }
+      return false;
+    },
+    nested(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return scope && lookup(owner, 'global::' + scope.path + '.' + name);
+    },
+    parts(owner: SymbolDefinition) {
+      if (!cachedParts.has(owner.nodeId)) {
+        const scope = owners.get(owner.nodeId);
+        cachedParts.set(owner.nodeId, scope && lookup(owner, 'global::' + scope.path));
+      }
+      return cachedParts.get(owner.nodeId);
+    },
+    sameAssembly(declaration: string, caller: string): boolean | undefined {
+      if (!projects || declaration === caller) return true;
+      const declarations = projects.owners(declaration);
+      const callers = projects.owners(caller);
+      if (!declarations?.length || !callers?.length) return undefined;
+      const assemblies = new Set(declarations);
+      if (callers.every((id) => assemblies.has(id))) return true;
+      return callers.some((id) => assemblies.has(id)) ? undefined : false;
+    },
+  };
 }
 
 const constructorNames = new WeakMap<readonly ParsedFile[], CsharpConstructorNames>();

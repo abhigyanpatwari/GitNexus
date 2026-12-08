@@ -110,6 +110,10 @@ const nativeIntegerCases = [
     calls: [['cNative', 'Service.Native#1']],
   },
   {
+    fixture: 'no-conversion',
+    calls: [['NoConversion', 'Extensions.Native#2']],
+  },
+  {
     fixture: 'ambiguous',
     calls: [['cNativeAmbiguous', undefined]],
   },

@@ -1,0 +1,189 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { SupportedLanguages } from '../../../src/config/supported-languages.js';
+import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
+import { getRelationships, useFixture } from './helpers.js';
+
+type Binding = readonly [caller: string, member: string, target: string];
+type Refusal = readonly [caller: string, member: string, reason: string, detail?: string];
+
+function checkInvocations(
+  directory: string,
+  filenames: readonly string[],
+  bindings: readonly Binding[],
+  refusals: readonly Refusal[] = [],
+): void {
+  describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(directory, () => {
+    const files = Object.fromEntries(
+      filenames.map((file) => [
+        file,
+        readFileSync(
+          new URL(
+            `../../fixtures/csharp-extension-invocation/${directory}/${file}`,
+            import.meta.url,
+          ),
+          'utf8',
+        ),
+      ]),
+    );
+    const result = useFixture(directory, files);
+    function targets(caller: string, member: string) {
+      return getRelationships(result(), 'CALLS')
+        .filter((edge) => edge.source === caller && edge.target === member)
+        .map((edge) => edge.rel.targetId);
+    }
+    it.each(bindings)('%s calls %s on its declaring type', (caller, member, target) => {
+      expect(targets(caller, member)).toEqual([target]);
+    });
+    it.each(refusals)('%s refuses %s', (caller, member, reason, detail) => {
+      const outcome = result().resolutionOutcomes?.find((entry) => {
+        if (entry.kind !== 'suppressed' || entry.siteKind !== 'call' || entry.name !== member)
+          return false;
+        if (entry.callerId) return entry.callerId.includes('.' + caller + '#');
+        const line = files[entry.filePath]?.split('\n').at(entry.range.startLine - 1);
+        return line?.includes(caller + '(');
+      });
+      expect({ targets: targets(caller, member), outcome }).toEqual({
+        targets: [],
+        outcome: expect.objectContaining(detail ? { reason, detail } : { reason }),
+      });
+    });
+  });
+}
+
+checkInvocations(
+  'arrays',
+  ['Program.cs', 'Rejected.cs'],
+  [
+    ['ExactArray', 'Exact', 'Method:Program.cs:Ext.Exact#2'],
+    ['NormalParams', 'Covariant', 'Method:Program.cs:Ext.Covariant'],
+    ['ExpandedParams', 'Covariant', 'Method:Program.cs:Ext.Covariant'],
+    ['BestArray', 'Ranked', 'Method:Program.cs:Ext.Ranked#2~Receiver,Child[,]'],
+  ],
+  [
+    ['WrongRank', 'Exact', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+    ['WrongElement', 'Exact', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+  ],
+);
+
+checkInvocations(
+  'boxing',
+  ['Program.cs', 'Rejected.cs'],
+  [
+    ['StructBox', 'Box', 'Method:Program.cs:Ext.Box#2'],
+    ['RecordStructBox', 'Box', 'Method:Program.cs:Ext.Box#2'],
+    ['RecordClassObject', 'Box', 'Method:Program.cs:Ext.Box#2'],
+  ],
+  [['RefStructBox', 'Box', 'overload-inapplicable', 'csharp-extension-method-inapplicable']],
+);
+
+checkInvocations(
+  'members',
+  ['Bases.cs', 'Parts.cs', 'Calls.cs', 'Rejected.cs'],
+  [
+    ['FirstBase', 'Stay', 'Property:Bases.cs:Base.Stay'],
+    ['HiddenProperty', 'Go', 'Property:Bases.cs:Base.Go'],
+    ['HiddenField', 'Go', 'Property:Bases.cs:Base.Go'],
+    ['HiddenConstant', 'Go', 'Property:Bases.cs:Base.Go'],
+    ['HiddenNested', 'Go', 'Property:Bases.cs:Base.Go'],
+    ['InNested', 'Go', 'Property:Bases.cs:Base.Go'],
+    ['StructInterface', 'Mark', 'Method:Parts.cs:Ext.Mark#1'],
+    ['ViaStruct', 'Explicit', 'Method:Parts.cs:Ext.Explicit#1'],
+    ['ViaInterface', 'Explicit', 'Method:Bases.cs:IItem.Explicit#0'],
+    ['GoodMethod', 'Method', 'Method:Bases.cs:Base.Method#1'],
+    ['GoodVariable', 'Method', 'Method:Bases.cs:Base.Method#1'],
+    ['OtherVariable', 'Method', 'Method:Parts.cs:Ext.Method#2'],
+    ['OtherArgs', 'Method', 'Method:Parts.cs:Ext.Method#2'],
+    ['PrivateBase', 'Secret', 'Method:Parts.cs:Ext.Secret#1'],
+    ['ProtectedBase', 'Family', 'Method:Parts.cs:Ext.Family#1'],
+    ['InFamily', 'Family', 'Property:Bases.cs:Base.Family'],
+    ['Raise', 'Signal', 'Property:Bases.cs:Base.Signal'],
+  ],
+  [
+    ['OutsideEvent', 'Signal', 'overload-inapplicable', 'csharp-event-invocation'],
+    ['StaticInstance', 'Shared', 'overload-inapplicable', 'csharp-static-member-through-instance'],
+    ['WrongDelegate', 'Stay', 'overload-inapplicable', 'csharp-delegate-arguments'],
+  ],
+);
+
+for (const fixture of ['external-base', 'missing-base']) {
+  checkInvocations(
+    fixture,
+    ['Program.cs'],
+    [],
+    [['UnknownBase', 'Tag', 'overload-unknown', 'csharp-incomplete-base-types']],
+  );
+}
+
+checkInvocations(
+  'events',
+  ['Program.cs'],
+  [['Run', 'Fire', 'Property:Program.cs:Base.Fire']],
+  [['InCustom', 'Custom', 'overload-inapplicable', 'csharp-event-invocation']],
+);
+
+checkInvocations(
+  'accessors',
+  ['Program.cs'],
+  [['OwnRead', 'Restricted', 'Property:Program.cs:Base.Restricted']],
+  [
+    ['PrivateGetter', 'Restricted', 'overload-inapplicable', 'csharp-property-getter'],
+    ['MissingGetter', 'WriteOnly', 'overload-inapplicable', 'csharp-property-getter'],
+  ],
+);
+
+checkInvocations(
+  'same-file',
+  ['Program.cs'],
+  [
+    ['PartialHides', 'Go', 'Property:Program.cs:Base.Go'],
+    ['BaseDelegateKept', 'Stay', 'Property:Program.cs:Base.Stay'],
+  ],
+);
+
+checkInvocations(
+  'part-forms',
+  ['Program.cs', 'Rejected.cs'],
+  [
+    ['ActionName', 'Put', 'Property:Program.cs:Named.Put'],
+    ['FuncName', 'Get', 'Property:Program.cs:Named.Get'],
+    ['FromGeneric', 'F', 'Property:Program.cs:Base.F'],
+    ['FromNested', 'F', 'Property:Program.cs:Base.F'],
+    ['LateBase', 'F', 'Property:Program.cs:Base.F'],
+    ['RepeatedBase', 'F', 'Property:Program.cs:Base.F'],
+  ],
+  [
+    ['WrongActionName', 'Put', 'overload-inapplicable', 'csharp-delegate-arguments'],
+    ['WrongFuncName', 'Get', 'overload-inapplicable', 'csharp-delegate-arguments'],
+  ],
+);
+
+checkInvocations(
+  'partial-ref-interface',
+  ['Program.cs'],
+  [['ViaIdentity', 'Keep', 'Method:Program.cs:Extensions.Keep#1']],
+  [['ViaInterface', 'Mark', 'overload-inapplicable', 'csharp-extension-method-inapplicable']],
+);
+
+checkInvocations(
+  'enum-receiver',
+  ['Program.cs'],
+  [['EnumReceiver', 'Describe', 'Method:Program.cs:Extensions.Describe#1']],
+);
+
+checkInvocations(
+  'rooted-delegate',
+  ['Program.cs'],
+  [['FrameworkType', 'Known', 'Property:Program.cs:Receiver.Known']],
+  [['MissingType', 'Unbound', 'overload-unknown', 'csharp-member-type-unknown']],
+);
+
+checkInvocations(
+  'receiver-errors',
+  ['Rejected.cs'],
+  [],
+  [
+    ['CountScalar', 'Count', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+    ['NoWidening', 'Widen', 'receiver-unresolved'],
+  ],
+);

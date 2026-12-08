@@ -50,6 +50,7 @@ import {
   installExtensionFacts,
   type ExtensionImport,
 } from './extension-facts.js';
+import type { CsharpResolutionConfig } from './resolution-config.js';
 import type { CsharpParsedImport } from './interpret.js';
 import { compilationGlobalUsings } from './qualified-type-names.js';
 import type { SyntaxNode } from 'tree-sitter';
@@ -369,7 +370,11 @@ export function populateCsharpNamespaceSiblings(
   indexes: ScopeResolutionIndexes,
   inputs: CsharpSiblingInputs,
 ): void {
-  installExtensionFacts(indexes, parsedFiles);
+  installExtensionFacts(
+    indexes,
+    parsedFiles,
+    inputs.resolutionConfig as CsharpResolutionConfig | undefined,
+  );
   const structures = new Map<string, CsharpFileStructure>();
   const buckets = new Map<string, NamespaceBucket>();
   const fileByPath = new Map<string, ParsedFile>();

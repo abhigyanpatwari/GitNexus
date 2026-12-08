@@ -5,7 +5,11 @@
 import type { ReferenceSite, ScopeId, SymbolDefinition, ParameterTypeClass } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
-import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
+import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import type {
+  ReceiverMemberResolution,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
 import {
   findClassBindingInScope,
   findEnclosingClassDef,
@@ -19,9 +23,8 @@ import { csharpArityCompatibility } from './arity.js';
 import {
   extensionArguments,
   extensionLookupTiers,
-  isPrivateInstanceCandidate,
   methodAccessOf,
-  scalarMemberOf,
+  hasInvocationEvent,
   signatureOf,
   valueTypeOf,
   writableParameter,
@@ -36,6 +39,8 @@ import {
   matchExtensionArguments,
   type Fit,
 } from './extension-applicability.js';
+import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
+import { lookupInvocationMember } from './invocation-members.js';
 import {
   canConvertNumeric,
   isLiftedValueType,
@@ -254,12 +259,14 @@ function toCandidate(
   const name = simpleName(def);
   const owner = def.ownerId && scopes.defs.get(def.ownerId);
   const scope = declaringScopes.get(def.nodeId);
-  if (!signature || !base || !name || !owner || !scope) return undefined;
+  if (!signature || !name || !owner || !scope) return undefined;
+  if (!base && !isArrayType(signature.parameters[0].type)) return undefined;
   const namespace = namespaceOfClass(owner);
   const ownerKey = typeKey(owner);
   if (!ownerKey) return undefined;
   const receiverTypeKey =
-    base === 'object' ? base : resolveReceiverTypeKey(base, scope, namespace, scopes, typeKeys);
+    base &&
+    (base === 'object' ? base : resolveReceiverTypeKey(base, scope, namespace, scopes, typeKeys));
   return {
     name,
     candidate: {
@@ -298,6 +305,21 @@ function extensionTable(scopes: ScopeResolutionIndexes): ExtensionTable {
   return table;
 }
 
+/** A framework primitive has no source owner. Numeric widening is an argument
+ * conversion, but cannot make a differently typed extension receiver applicable. */
+export const selectCsharpExtensionReceiver: NonNullable<
+  ScopeResolver['selectReceiverTypeOwner']
+> = (ref, site, scopes) => {
+  const actual = ref.declaredSpelling ?? ref.rawName;
+  if (site.kind !== 'call' || !isCsharpReservedTypeKeyword(actual)) return undefined;
+  const candidates = extensionTable(scopes).get(site.name);
+  const mismatched = candidates?.every(
+    ({ spelling }) =>
+      isCsharpReservedTypeKeyword(spelling) && spelling !== 'object' && spelling !== actual,
+  );
+  return mismatched ? null : undefined;
+};
+
 function visibleNamespaces(scopeId: ScopeId, scopes: ScopeResolutionIndexes) {
   const tiers = extensionLookupTiers(scopes);
   const visited = new Set<ScopeId>();
@@ -314,14 +336,14 @@ function visibleNamespaces(scopeId: ScopeId, scopes: ScopeResolutionIndexes) {
 /** C# has single class inheritance. The first occurrence is the shortest
  * distance; retaining the full ancestor suffix at each hop would be quadratic. */
 function supertypeKeys(
-  owner: SymbolDefinition,
+  hierarchy: InvocationHierarchy,
   scopes: ScopeResolutionIndexes,
 ): Map<string, number> {
   const ranks = new Map<string, number>();
-  for (const id of [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)]) {
+  for (const [id, depth] of hierarchy.owners) {
     const def = scopes.defs.get(id);
     const key = def && typeKey(def);
-    if (key && !ranks.has(key)) ranks.set(key, ranks.size);
+    if (key && !ranks.has(key)) ranks.set(key, depth);
   }
   ranks.set('object', ranks.size);
   return ranks;
@@ -554,36 +576,6 @@ function isInstanceReceiverCall(
   return receiverName !== ownerName || isValueBinding(receiverName, site.inScope, scopes);
 }
 
-/** C# §12.8.10.3: extension invocation is tried only when ordinary member
- *  lookup finds nothing applicable on the receiver type or its bases. A
- *  method counts as applicable unless its arity or a literal argument type
- *  rules it out (`Tag(string)` for `order.Tag(7)`); a field or property
- *  counts only when it is invocable. */
-function hasApplicableInstanceMember(
-  ownerDef: SymbolDefinition,
-  memberName: string,
-  site: ReferenceSite,
-  scopes: ScopeResolutionIndexes,
-  model: SemanticModel,
-  args: readonly ExtensionArgument[],
-): boolean {
-  const chain = [ownerDef.nodeId, ...scopes.methodDispatch.mroFor(ownerDef.nodeId)];
-  return chain.some(
-    (ownerId) =>
-      model.methods.lookupAllByOwner(ownerId, memberName).some((member) => {
-        if (
-          isPrivateInstanceCandidate(member, scopes) &&
-          insideOwner(member, site.inScope, scopes) === false
-        )
-          return false;
-        return acceptsInstanceCall(member, site, args);
-      }) ||
-      model.fields
-        .lookupAllByOwner(ownerId, memberName)
-        .some((field) => scalarMemberOf(field, scopes) === undefined),
-  );
-}
-
 interface ReceiverMatch {
   fit: Fit;
   rank: number;
@@ -609,8 +601,17 @@ function constructedReceiverFit(formal: string, actual?: string): Fit {
   return a === b ? 'yes' : 'no';
 }
 
+function valueReceiverFit(formal: string, actual?: string): Fit {
+  if (!actual) return 'unknown';
+  if (formal.endsWith('?') !== actual.endsWith('?')) return 'no';
+  return constructedReceiverFit(formal, actual);
+}
+
 function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): ReceiverMatch {
   const { ranks, owner, spelling } = call;
+  if (isArrayType(candidate.spelling) && spelling && !isArrayType(spelling)) {
+    return { fit: 'no', rank: Infinity };
+  }
   const key = candidate.receiverTypeKey;
   if (!key) return { fit: 'unknown', rank: Infinity };
   const rank = ranks.get(key);
@@ -618,11 +619,9 @@ function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): Recei
     return { fit: candidate.interfaceReceiver ? 'unknown' : 'no', rank: Infinity };
   if (candidate.signature.byRefReceiver && !call.writableReceiver) return { fit: 'unknown', rank };
   const value = valueTypeOf(owner, call.scopes);
-  if (key === 'object' && value === 'ref') return { fit: 'no', rank };
-  if (rank === 0 && value) {
-    if (!spelling) return { fit: 'unknown', rank };
-    if (candidate.spelling.endsWith('?') !== spelling.endsWith('?')) return { fit: 'no', rank };
-  }
+  if (value === 'ref' && (key === 'object' || candidate.interfaceReceiver))
+    return { fit: 'no', rank };
+  if (rank === 0 && value) return { fit: valueReceiverFit(candidate.spelling, spelling), rank };
   const fit = constructedReceiverFit(candidate.spelling, rank === 0 ? spelling : undefined);
   return { fit, rank };
 }
@@ -719,6 +718,30 @@ function pickBetterConversion(
   };
 }
 
+function lookupExtensionCandidates(
+  candidates: readonly ExtensionCandidate[],
+  call: CallEvidence,
+): ReceiverMemberResolution {
+  const rejected: string[] = [];
+  for (const tier of visibleNamespaces(call.scope, call.scopes)) {
+    const visible = candidates.filter((c) =>
+      tier.some((target) => target.path === (target.staticClass ? c.ownerKey : c.namespace)),
+    );
+    const matches = visible
+      .map((c) => checkCandidate(c, call))
+      .filter((c): c is RankedCandidate => c !== undefined);
+    if (matches.length) return pickBetterConversion(matches, call.args);
+    rejected.push(...visible.map((candidate) => candidate.def.nodeId));
+  }
+  return {
+    kind: 'inapplicable',
+    candidateIds: rejected,
+    detail: rejected.length
+      ? 'csharp-extension-method-inapplicable'
+      : 'csharp-extension-method-out-of-scope',
+  };
+}
+
 export function resolveCsharpExtensionMember(
   ownerDef: SymbolDefinition,
   memberName: string,
@@ -731,14 +754,27 @@ export function resolveCsharpExtensionMember(
   if (!isInstanceReceiverCall(ownerDef, site, scopes))
     return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
   const candidates = extensionTable(scopes).get(memberName);
-  if (!candidates) return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
+  if (!candidates && !hasInvocationEvent(scopes, memberName))
+    return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
   const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
   if (!path) return undefined;
   const args = extensionArguments(scopes, path, site);
   if (!args) return undefined;
-  if (hasApplicableInstanceMember(ownerDef, memberName, site, scopes, model, args)) {
+  const hierarchy = invocationHierarchy(ownerDef, scopes);
+  const actual = actualArguments(args, site.inScope, scopes);
+  const ordinary = lookupInvocationMember({
+    site,
+    scopes,
+    model,
+    hierarchy,
+    args: actual,
+    onlyEvents: !candidates,
+    acceptsMethod: (member) => acceptsInstanceCall(member, site, args),
+  });
+  if (ordinary === 'method-group')
     return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
-  }
+  if (ordinary) return ordinary;
+  if (!candidates) return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
   const ref = findReceiverTypeBinding(site.inScope, receiver.name, scopes);
   const spelling = ref?.declaredSpelling ?? ref?.rawName;
   // Some type bindings project a collection to its element for chain lookup.
@@ -748,23 +784,17 @@ export function resolveCsharpExtensionMember(
     if (written !== simpleName(ownerDef)) return undefined;
   }
   const call: CallEvidence = {
-    args: actualArguments(args, site.inScope, scopes),
+    args: actual,
     scope: site.inScope,
     path,
     owner: ownerDef,
     spelling,
     writableReceiver: !site.receiverChain && writableParameter(ref, path, scopes),
-    ranks: supertypeKeys(ownerDef, scopes),
+    ranks: supertypeKeys(hierarchy, scopes),
     scopes,
   };
-  for (const tier of visibleNamespaces(site.inScope, scopes)) {
-    const matches = candidates
-      .filter((c) =>
-        tier.some((target) => target.path === (target.staticClass ? c.ownerKey : c.namespace)),
-      )
-      .map((c) => checkCandidate(c, call))
-      .filter((c): c is RankedCandidate => c !== undefined);
-    if (matches.length) return pickBetterConversion(matches, call.args);
-  }
-  return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
+  const extension = lookupExtensionCandidates(candidates, call);
+  if (extension.kind === 'inapplicable')
+    return rejectIntegerCall(ownerDef, memberName, site, scopes, model) ?? extension;
+  return extension;
 }

@@ -14,6 +14,10 @@ import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js
 import { csharpMethodConfig } from '../../method-extractors/configs/csharp.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
+import { captureInvocationFacts, type InvocationFacts } from './binding-facts.js';
+import { createCsharpInvocationTypeNames } from './qualified-type-names.js';
+import type { CsharpResolutionConfig } from './resolution-config.js';
+
 export interface ExtensionArgument {
   type: string;
   name?: string;
@@ -51,6 +55,8 @@ export interface ExtensionImport {
 
 interface FileFacts {
   members: ArgumentFacts;
+  invocations: Record<string, InvocationFacts>;
+  events: string[];
   calls: Record<string, ExtensionArgument[]>;
   signatures: Record<string, ExtensionSignature>;
   nonInvocable: Record<string, ScalarMember>;
@@ -75,6 +81,8 @@ let pending: { path: string; facts: FileFacts } | undefined;
 export function beginExtensionFacts(path: string): FileFacts {
   const facts: FileFacts = {
     members: { calls: {}, declarations: {} },
+    invocations: {},
+    events: [],
     calls: {},
     signatures: {},
     nonInvocable: {},
@@ -97,7 +105,21 @@ function hasModifier(node: SyntaxNode, text: string): boolean {
   return node.namedChildren.some((child) => child.type === 'modifier' && child.text === text);
 }
 
-function extensionSignature(method: SyntaxNode): ExtensionSignature | undefined {
+function signatureParameters(method: SyntaxNode): ExtensionParameter[] {
+  const params = csharpMethodConfig.extractParameters?.(method) ?? [];
+  return params.map((p) => ({
+    type: p.rawType ?? '',
+    name: p.name,
+    mode: /^(ref|out|in)\s/u.exec(p.type ?? '')?.[1],
+    optional: p.isOptional === true,
+    variadic: p.isVariadic === true,
+  }));
+}
+
+function extensionSignature(
+  method: SyntaxNode,
+  parameters: ExtensionParameter[] | undefined,
+): ExtensionSignature | undefined {
   const receiver = method.childForFieldName('parameters')?.firstNamedChild;
   if (!receiver || !hasModifier(receiver, 'this')) return undefined;
   const owner = method.parent?.parent;
@@ -110,8 +132,7 @@ function extensionSignature(method: SyntaxNode): ExtensionSignature | undefined 
   const container = owner.parent;
   if (container?.type !== 'compilation_unit' && container?.parent?.type !== 'namespace_declaration')
     return undefined;
-  const params = csharpMethodConfig.extractParameters?.(method) ?? [];
-  if (!params[0]?.type?.startsWith('this ')) return undefined;
+  if (!parameters?.[0]?.type) return undefined;
   return {
     privateMember: !hasModifier(method, 'public') && !hasModifier(method, 'internal'),
     fileLocal: hasModifier(owner, 'file'),
@@ -119,13 +140,7 @@ function extensionSignature(method: SyntaxNode): ExtensionSignature | undefined 
     constraints: method.namedChildren
       .filter((c) => c.type === 'type_parameter_constraints_clause')
       .map((c) => c.text.replace(/\s+/gu, '')),
-    parameters: params.map((p) => ({
-      type: p.rawType ?? '',
-      name: p.name,
-      mode: /^(ref|out|in)\s/u.exec(p.type ?? '')?.[1],
-      optional: p.isOptional === true,
-      variadic: p.isVariadic === true,
-    })),
+    parameters,
   };
 }
 
@@ -159,7 +174,7 @@ function recordMethod(facts: FileFacts, method: SyntaxNode, name: SyntaxNode): v
     isPublic: publicMember(method, modifiers),
     isStatic: modifiers.has('static'),
   };
-  const signature = extensionSignature(method);
+  const signature = extensionSignature(method, facts.invocations[key]?.parameters);
   if (signature) facts.signatures[key] = signature;
 }
 
@@ -179,6 +194,11 @@ export function recordExtensionDeclaration(
   }
   const name = nodes['@declaration.name'];
   if (!name) return;
+  const invocation = captureInvocationFacts(nodes, signatureParameters);
+  if (invocation) {
+    facts.invocations[nodePosition(name)] = invocation;
+    if (invocation.event) facts.events.push(name.text);
+  }
   const method = nodes['@declaration.method'];
   if (method) recordMethod(facts, method, name);
   const value =
@@ -187,7 +207,9 @@ export function recordExtensionDeclaration(
     value &&
     (value.type !== 'record_declaration' || value.children.some((c) => c.type === 'struct'))
   ) {
-    facts.valueTypes[nodePosition(name)] = hasModifier(value, 'ref') ? 'ref' : 'boxable';
+    // The grammar puts the ref keyword directly on a ref struct declaration.
+    const byRefLike = value.children.some((child) => child.type === 'ref');
+    facts.valueTypes[nodePosition(name)] = byRefLike ? 'ref' : 'boxable';
   }
   const property = nodes['@declaration.property'];
   const scalar = property && scalarMember(property);
@@ -220,6 +242,8 @@ export function recordExtensionCall(
 }
 
 interface ExtensionScope {
+  names: () => ReturnType<typeof createCsharpInvocationTypeNames>;
+  events: ReadonlySet<string>;
   files: ReadonlyMap<string, FileFacts>;
   tiers: Map<ScopeId, readonly (readonly ExtensionImport[])[]>;
 }
@@ -230,6 +254,7 @@ const workspaces = new WeakMap<ScopeResolutionIndexes['scopeTree'], ExtensionSco
 export function installExtensionFacts(
   scopes: ScopeResolutionIndexes,
   files: readonly ParsedFile[],
+  config?: CsharpResolutionConfig,
 ): void {
   if (!scopes.scopeTree) return;
   const byFile = new Map<string, FileFacts>();
@@ -237,7 +262,37 @@ export function installExtensionFacts(
     const facts = parsed.captureSideChannel as FileFacts | undefined;
     if (facts?.calls && facts.signatures && facts.nonInvocable) byFile.set(parsed.filePath, facts);
   }
-  workspaces.set(scopes.scopeTree, { files: byFile, tiers: new Map() });
+  const events = new Set([...byFile.values()].flatMap((facts) => facts.events ?? []));
+  let names: ReturnType<typeof createCsharpInvocationTypeNames> | undefined;
+  workspaces.set(scopes.scopeTree, {
+    files: byFile,
+    tiers: new Map(),
+    events,
+    names: () => {
+      if (!names)
+        names = createCsharpInvocationTypeNames(
+          files.filter((file) => byFile.has(file.filePath)),
+          config?.constructorProjects,
+        );
+      return names;
+    },
+  });
+}
+
+export function hasInvocationEvent(scopes: ScopeResolutionIndexes, name: string): boolean {
+  return workspaces.get(scopes.scopeTree)?.events.has(name) === true;
+}
+
+export function invocationTypeNames(scopes: ScopeResolutionIndexes) {
+  return workspaces.get(scopes.scopeTree)?.names();
+}
+
+export function invocationFacts(
+  def: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+): InvocationFacts | undefined {
+  const facts = workspaces.get(scopes.scopeTree)?.files.get(def.filePath);
+  return def.nameRange && facts?.invocations?.[position(def.nameRange)];
 }
 
 export function extensionLookupTiers(

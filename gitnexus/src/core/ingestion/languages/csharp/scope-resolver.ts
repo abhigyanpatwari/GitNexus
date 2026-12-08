@@ -55,6 +55,7 @@ import {
   csharpConversionRank,
   rejectCsharpUnqualifiedArguments,
   resolveCsharpExtensionMember,
+  selectCsharpExtensionReceiver,
 } from './extension-methods.js';
 
 const declarationImports = new WeakMap<
@@ -173,6 +174,7 @@ const csharpScopeResolver: ScopeResolver = {
   // `extension-methods.ts` for the lookup rules.
   resolveReceiverMember: resolveCsharpExtensionMember,
   resolveUnqualifiedCall: rejectCsharpUnqualifiedArguments,
+  selectReceiverTypeOwner: selectCsharpExtensionReceiver,
   // Also run it for compound receivers (`cart.Current.WithTax(..)`,
   // `cart.Latest().IsLarge()`); the hook declines for `base.` itself.
   receiverMemberLookupCoversAllCalls: true,

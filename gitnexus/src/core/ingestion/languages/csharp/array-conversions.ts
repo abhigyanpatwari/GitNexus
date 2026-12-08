@@ -1,0 +1,56 @@
+import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js';
+import { csharpArraySuffix } from './heritage-type-shape.js';
+import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import { valueTypeOf } from './extension-facts.js';
+import type { Fit } from './extension-applicability.js';
+
+interface TypeContext {
+  caller: ScopeId;
+  declaration: ScopeId;
+  scopes: ScopeResolutionIndexes;
+}
+
+function referenceElement(def: SymbolDefinition, scopes: ScopeResolutionIndexes): boolean {
+  return (
+    def.type === 'Class' ||
+    def.type === 'Interface' ||
+    (def.type === 'Record' && valueTypeOf(def, scopes) === undefined)
+  );
+}
+
+/** Array covariance uses reference conversion between elements. Boxing and
+ * user-defined element conversions do not convert the enclosing array. */
+function elementFit(from: string, to: string, ctx: TypeContext): Fit {
+  if (isCsharpReservedTypeKeyword(from)) {
+    if (from === to || (from === 'string' && to === 'object')) return 'yes';
+    return isCsharpReservedTypeKeyword(to) ? 'no' : 'unknown';
+  }
+  const opts = { uniqueQualifiedNameFallback: false };
+  const actual = findClassBindingInScope(ctx.caller, from, ctx.scopes, undefined, opts);
+  if (!actual) return 'unknown';
+  if (to === 'object') return referenceElement(actual, ctx.scopes) ? 'yes' : 'no';
+  const formal = findClassBindingInScope(ctx.declaration, to, ctx.scopes, undefined, opts);
+  if (!formal) return 'unknown';
+  if (actual.nodeId === formal.nodeId) return 'yes';
+  if (!referenceElement(actual, ctx.scopes)) return 'no';
+  return ctx.scopes.methodDispatch.mroFor(actual.nodeId).includes(formal.nodeId)
+    ? 'yes'
+    : 'unknown';
+}
+
+export function arrayConversion(from: string, to: string, ctx: TypeContext): Fit | undefined {
+  const actual = csharpArraySuffix(from);
+  if (!actual) return undefined;
+  if (to === 'object' || to === 'object?') return 'yes';
+  const formal = csharpArraySuffix(to);
+  if (!formal) return undefined;
+  for (const [i, rank] of formal.ranks.entries()) {
+    if (actual.ranks[i] !== rank) return 'no';
+  }
+  if (actual.ranks.length > formal.ranks.length) {
+    return formal.element === 'object' ? 'yes' : 'unknown';
+  }
+  return elementFit(actual.element, formal.element, ctx);
+}
