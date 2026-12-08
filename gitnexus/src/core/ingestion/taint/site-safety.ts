@@ -73,46 +73,53 @@ function validWrite(
   );
 }
 
+/** Escaped-key pairs: each `[literal, decoded name]` is two strings. */
+function validKeys(keys: unknown): boolean {
+  return (
+    Array.isArray(keys) &&
+    keys.every(
+      (key) =>
+        Array.isArray(key) &&
+        key.length === 2 &&
+        typeof key[0] === 'string' &&
+        typeof key[1] === 'string',
+    )
+  );
+}
+
+/** Call-site end offsets: a statement-local site index and an absolute offset inside the statement. */
+function validCalls(calls: unknown, siteCount: number, bound: readonly [number, number]): boolean {
+  return (
+    Array.isArray(calls) &&
+    calls.every(
+      (c) =>
+        Array.isArray(c) &&
+        c.length === 2 &&
+        Number.isInteger(c[0]) &&
+        c[0] >= 0 &&
+        c[0] < siteCount &&
+        endsInSpan(c[1], bound),
+    )
+  );
+}
+
+/** The bound of write and call offsets: the statement span, or none needed when no offset is recorded. */
+function offsetBound(value: BarrierEffects): readonly [number, number] | undefined {
+  const { span, writes, calls } = value;
+  if (validSpan(span)) return span;
+  return span === undefined && writes === undefined && calls === undefined ? [0, 0] : undefined;
+}
+
 function safeEffects(value: BarrierEffects, count: number, siteCount: number): boolean {
   const validBinding = (b: number) => Number.isInteger(b) && b >= 0 && b < count;
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   if (value.simpleCondition !== undefined && value.simpleCondition !== true) return false;
-  const { aliases, writes, calls, keys, span } = value;
+  const { aliases, writes, calls, keys } = value;
   // Offsets are only meaningful against the statement they came from.
-  const hasOffsets = writes !== undefined || calls !== undefined;
-  if (span === undefined ? hasOffsets : !validSpan(span)) return false;
-  const bound: readonly [number, number] = validSpan(span) ? span : [0, 0];
-  if (
-    keys !== undefined &&
-    !(
-      Array.isArray(keys) &&
-      keys.every(
-        (key) =>
-          Array.isArray(key) &&
-          key.length === 2 &&
-          typeof key[0] === 'string' &&
-          typeof key[1] === 'string',
-      )
-    )
-  )
-    return false;
-  if (
-    calls !== undefined &&
-    !(
-      Array.isArray(calls) &&
-      calls.every(
-        (c) =>
-          Array.isArray(c) &&
-          c.length === 2 &&
-          Number.isInteger(c[0]) &&
-          c[0] >= 0 &&
-          c[0] < siteCount &&
-          // An absolute end offset inside the statement's own source range.
-          endsInSpan(c[1], bound),
-      )
-    )
-  )
-    return false;
+  const bound = offsetBound(value);
+  if (!bound) return false;
+  if (keys !== undefined && !validKeys(keys)) return false;
+  if (calls !== undefined && !validCalls(calls, siteCount, bound)) return false;
   if (
     aliases !== undefined &&
     !(Array.isArray(aliases) && aliases.every((alias) => validAlias(alias, validBinding)))
