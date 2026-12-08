@@ -23,6 +23,7 @@ import {
   syntheticCapture,
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
+import { synthesizeCsharpLocalDeclarations } from './local-declarations.js';
 import { splitUsingDirective } from './import-decomposer.js';
 import { isCsharpReservedTypeKeyword } from './identifiers.js';
 import { csharpNullableConstraints } from './nullable-heritage.js';
@@ -34,6 +35,7 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { collectModifierTexts } from '../../field-extractors/configs/helpers.js';
 
 /** Declaration anchors that carry function-like arity metadata. */
 const FUNCTION_DECL_TAGS = [
@@ -88,6 +90,46 @@ function shouldEmitReadMember(memberNode: SyntaxNode): boolean {
   }
 }
 
+function captureGetterRestriction(captures: Record<string, Capture>, property?: SyntaxNode): void {
+  const accessors = property?.childForFieldName('accessors');
+  if (!accessors) return;
+  const getter = accessors.namedChildren.find(
+    (node) => node.childForFieldName('name')?.type === 'get',
+  );
+  if (!getter) {
+    captures['@declaration.restricted-visibility'] = syntheticCapture(
+      '@declaration.restricted-visibility',
+      accessors,
+      'no getter',
+    );
+    return;
+  }
+  const modifiers = collectModifierTexts(getter);
+  if (modifiers.has('private') || (modifiers.has('internal') && !modifiers.has('protected')))
+    captures['@declaration.restricted-visibility'] = syntheticCapture(
+      '@declaration.restricted-visibility',
+      getter,
+      [...modifiers].join(' ') + ' get',
+    );
+}
+
+function groupCsharpCaptures(
+  captures: readonly { name: string; node: SyntaxNode }[],
+  declarations: ReturnType<typeof synthesizeCsharpLocalDeclarations>['declarations'],
+) {
+  const grouped: Record<string, Capture> = {};
+  const nodeMap: Record<string, SyntaxNode> = {};
+  for (const { name, node } of captures) {
+    const tag = '@' + name;
+    if (tag === '@type-binding.alias' && declarations.projectedForeach.has(node.id))
+      return undefined;
+    grouped[tag] = nodeToCapture(tag, node);
+    nodeMap[tag] = node;
+  }
+  captureGetterRestriction(grouped, nodeMap['@declaration.property']);
+  return captures.length ? { grouped, nodeMap } : undefined;
+}
+
 export function emitCsharpScopeCaptures(
   sourceText: string,
   _filePath: string,
@@ -108,6 +150,7 @@ export function emitCsharpScopeCaptures(
     recordCacheHit();
   }
 
+  const localDeclarations = synthesizeCsharpLocalDeclarations(tree.rootNode, _filePath);
   const rawMatches = getCsharpScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
 
@@ -115,19 +158,14 @@ export function emitCsharpScopeCaptures(
     // Group captures by their tag name. Tree-sitter strips the leading
     // `@`; we put it back so the central extractor's prefix lookups
     // (`@scope.`, `@declaration.`, …) work.
-    const grouped: Record<string, Capture> = {};
     // Parallel tag -> captured SyntaxNode map: the query hands us each matched
     // node as c.node, so anchors resolve via a type-guarded lookup (nodeIfType)
     // instead of re-deriving them with findNodeAtRange(tree.rootNode, ...) per
     // match — the O(matches x rootChildren) root-walk fixed for go #1915 /
     // python #1918, mirrored here.
-    const nodeMap: Record<string, SyntaxNode> = {};
-    for (const c of m.captures) {
-      const tag = '@' + c.name;
-      grouped[tag] = nodeToCapture(tag, c.node);
-      nodeMap[tag] = c.node;
-    }
-    if (Object.keys(grouped).length === 0) continue;
+    const match = groupCsharpCaptures(m.captures, localDeclarations.declarations);
+    if (!match) continue;
+    const { grouped, nodeMap } = match;
     // The grammar ends this node at the semicolon. Its lexical scope includes
     // the declarations and usings that follow it in the compilation unit.
     const namespace = grouped['@scope.namespace'];
@@ -217,6 +255,7 @@ export function emitCsharpScopeCaptures(
       const fnNode = nodeIfType(nodeMap[declTag], ...FUNCTION_NODE_TYPES);
       if (fnNode !== null) {
         const arity = computeCsharpArityMetadata(fnNode);
+        captureProjectedReturn(grouped, fnNode, arity.parameterTypes);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
             '@declaration.parameter-count',
@@ -291,6 +330,11 @@ export function emitCsharpScopeCaptures(
         'object_creation_expression',
       );
       if (callNode !== null) {
+        localDeclarations.declarations.captureUnavailableReceiver(
+          out,
+          callNode,
+          nodeMap['@reference.receiver'],
+        );
         const argList = callNode.childForFieldName('arguments');
         const args =
           argList === null
@@ -346,12 +390,28 @@ export function emitCsharpScopeCaptures(
     }
   }
 
+  out.push(...localDeclarations.bindings);
   out.push(...synthesizeGenericTypeArgumentReferences(tree.rootNode));
   out.push(...synthesizeCsharpInheritanceReferences(tree.rootNode));
   out.push(...synthesizeCsharpConstructorInitializerReferences(tree.rootNode));
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, CSHARP_CALLABLE_CAPTURE_OPTIONS));
 
   return out;
+}
+
+function captureProjectedReturn(
+  captures: Record<string, Capture>,
+  fn: SyntaxNode,
+  parameters: readonly string[] | undefined,
+): void {
+  const type = fn.childForFieldName('returns') ?? fn.childForFieldName('type');
+  if (!type) return;
+  // A selected output needs a callable fact even when its own return type is void.
+  const output = parameters?.some((parameter) => parameter.startsWith('out '));
+  // A single constructed argument can instantiate an identity method or select a concrete-return overload.
+  const unary = parameters?.length === 1 && type.type !== 'predefined_type';
+  if (output || type.type === 'tuple_type' || unary)
+    captures['@declaration.return-type'] = nodeToCapture('@declaration.return-type', type);
 }
 
 /**

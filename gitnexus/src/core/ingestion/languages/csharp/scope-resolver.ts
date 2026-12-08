@@ -8,7 +8,7 @@
 
 import type { ParsedFile, ScopeId } from 'gitnexus-shared';
 import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
-import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
+import { csharpStorageMro, mirrorCsharpInheritedStorage } from './inherited-storage.js';
 import {
   populateClassOwnedMembers,
   resolveSameNamespaceInheritanceBase,
@@ -46,6 +46,7 @@ import {
 import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
+import { csharpCallResultElementType, csharpProjectedReceiverOwner } from './call-result-types.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
 
 const declarationImports = new WeakMap<
@@ -125,8 +126,8 @@ const csharpScopeResolver: ScopeResolver = {
   specializeNullableHeritageFormal: specializeCsharpNullableFormal,
   normalizeNullableHeritageSignature: normalizeCsharpNullableSignature,
 
-  buildMro: (graph, parsedFiles, nodeLookup) =>
-    buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),
+  buildMro: csharpStorageMro,
+  mirrorNamespaceTypeBindings: mirrorCsharpInheritedStorage,
 
   populateOwners: (parsed: ParsedFile) => {
     populateClassOwnedMembers(parsed);
@@ -193,6 +194,8 @@ const csharpScopeResolver: ScopeResolver = {
   // to the value / key element type. Other languages use method-call
   // syntax for the same access and leave this hook undefined.
   elementTypeOf: unwrapCsharpElementType,
+  callResultElementType: csharpCallResultElementType,
+  selectReceiverTypeOwner: csharpProjectedReceiverOwner,
 
   // C# matches legacy DAG by collapsing member-call CALLS edges to
   // `(caller, target)` — multiple `g.Greet(...)` sites from Main

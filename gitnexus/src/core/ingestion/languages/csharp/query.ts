@@ -63,7 +63,7 @@ const CSHARP_SCOPE_QUERY = `
 (operator_declaration) @scope.function
 (conversion_operator_declaration) @scope.function
 ;; Property accessors are blocks within a property; not scoped here.
-;; Anonymous methods / lambdas are not scoped — out of scope per plan.
+;; Anonymous-function parameter scopes are synthesized with their lexical names.
 
 ;; Declarations — types
 ;; The parameter list is matched as an UNNAMED optional child, not through a
@@ -182,8 +182,7 @@ const CSHARP_SCOPE_QUERY = `
 ;;   (\`Box<User>[]\`, \`Cell<User>[,]\`) is not bound, because later spelling
 ;;   reductions read the type argument or the generic owner as the receiver;
 ;; - the owner is one of the scoped declarations above. Delegate, indexer,
-;;   anonymous-method and lambda parameters have no scope, so their binding
-;;   would land in the enclosing namespace and leak to same-named receivers.
+;;   anonymous-method and lambda array parameters have no array type binding.
 ;;
 ;; Not covered: \`params\` (a different node shape), qualified and nullable
 ;; elements, primary-constructor parameters. Jagged and rank arrays bind but
@@ -494,7 +493,7 @@ const CSHARP_SCOPE_QUERY = `
   right: (invocation_expression
     function: (identifier) @type-binding.type)) @type-binding.alias
 
-;; Return-type captures on method_declaration / property_declaration /
+;; Additional property/field type captures on property_declaration /
 ;; field_declaration are deferred — tree-sitter-c-sharp does not expose
 ;; the return/field type under a simple named field that pattern-matches
 ;; cleanly. When Unit 7's parity gate surfaces a gap requiring these
