@@ -62,3 +62,61 @@ export function conditionBinderOf(node: SyntaxNode, name: string): SyntaxNode | 
     )
     .at(-1);
 }
+
+export const BINDERS = new Set([
+  'for_statement',
+  'switch_entry',
+  'catch_block',
+  'if_statement',
+  'guard_statement',
+  'while_statement',
+  'lambda_literal',
+  'property_declaration',
+]);
+
+export function boundRegion(nameNode: SyntaxNode): SyntaxNode | undefined {
+  for (let node = nameNode.parent; node !== null; node = node.parent) {
+    if (BINDERS.has(node.type)) return node;
+    if (node.type === 'statements' || node.type === 'parameter') return undefined;
+  }
+  return undefined;
+}
+
+export function declaredName(node: SyntaxNode): boolean {
+  const parent = node.parent;
+  if (!parent) return false;
+  if (parent.type === 'capture_list_item' && !parent.childForFieldName('value')) return false;
+  if (parent.type === 'lambda_parameter' || parent.type === 'capture_list_item')
+    return parent.childForFieldName('name')?.id === node.id;
+  if (parent.childrenForFieldName('bound_identifier').some((bound) => bound.id === node.id))
+    return true;
+  if (parent.type !== 'pattern' || parent.childCount !== 1) return false;
+  // Tuple patterns in a declaration/iteration can have bare identifier leaves.
+  // An expression pattern in a switch can instead refer to an existing value.
+  let pattern = parent;
+  while (pattern.parent?.type === 'pattern') {
+    pattern = pattern.parent;
+    if (pattern.namedChildren.some((c) => c.type === 'value_binding_pattern')) return true;
+  }
+  const owner = pattern.parent;
+  return (
+    (owner?.type === 'for_statement' && owner.childForFieldName('item')?.id === pattern.id) ||
+    (owner?.type === 'property_declaration' && owner.childForFieldName('name')?.id === pattern.id)
+  );
+}
+
+export function headerBinds(owner: SyntaxNode, name: string): boolean {
+  const end =
+    owner.namedChildren.find((child) => child.type === 'statements')?.startIndex ??
+    owner.childForFieldName('value')?.startIndex ??
+    owner.endIndex;
+  return owner
+    .descendantsOfType('simple_identifier')
+    .some(
+      (id) =>
+        id.startIndex < end &&
+        id.text === name &&
+        declaredName(id) &&
+        boundRegion(id)?.id === owner.id,
+    );
+}
