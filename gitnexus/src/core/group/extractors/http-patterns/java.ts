@@ -23,6 +23,7 @@ import {
   EXCHANGE_ANNOTATION_TO_HTTP,
   parseRequestLine,
   pushPrefix,
+  springProviderPath,
   scanSpringInheritanceProject,
   OPENFEIGN_FRAMEWORK,
   HTTP_INTERFACE_FRAMEWORK,
@@ -1045,7 +1046,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
           role: 'provider',
           framework: 'spring',
           method: route.httpMethod,
-          path: joinPath(prefix, route.rawPath),
+          path: springProviderPath(prefix, route.rawPath),
           name: route.methodName,
           // Spring providers are named controller methods resolved BY NAME, so
           // `line` is inert — a named provider never falls through to line-span

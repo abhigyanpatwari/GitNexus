@@ -301,4 +301,4 @@ jobs:
               if (Date.now() + 30_000 >= deadline) break;
               await sleep(30_000);
             } while (Date.now() < deadline);
-            core.setFailed(`No completed SonarQube Cloud check for PR #${number} at ${head.sha}. Verify Automatic Analysis in the project's Analysis Method settings.`);
+            core.setFailed(`No completed SonarQube Cloud check for PR #${number} at ${head.sha}. Check the SonarQube workflow run for this commit.`);

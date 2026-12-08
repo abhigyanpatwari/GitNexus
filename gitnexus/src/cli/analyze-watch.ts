@@ -187,6 +187,10 @@ export async function resolveWatchOptions(
   );
   const branch =
     merged.branch === undefined ? undefined : validateBranchName(merged.branch, '--branch');
+  // Same refusal as a one-shot analyze: a blank name must not reach the registry.
+  if (merged.name?.trim() === '') {
+    throw new Error('--name must not be empty.');
+  }
   const workerPoolSize = positiveInteger(merged.workers, '--workers');
   const workerTimeoutSeconds = positiveInteger(merged.workerTimeout, 'workerTimeout');
   const maxFileSize = positiveInteger(merged.maxFileSize, 'maxFileSize', MAX_FILE_SIZE_KB);

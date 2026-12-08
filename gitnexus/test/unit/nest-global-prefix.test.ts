@@ -1,0 +1,1448 @@
+/**
+ * The global prefix a NestJS application serves its controllers under.
+ *
+ * `nest-decorator-routes.test.ts` pins what one controller file yields, and
+ * `nest-inherited-routes.test.ts` the handlers joined across files. This suite
+ * pins the mount: the facts `extractNestInheritanceFacts` records about
+ * applications and modules, joined by `resolveNestGlobalPrefixes`.
+ *
+ * Where a case describes an application NestJS can run, the expected URLs were
+ * checked against a running NestJS 12.5.0 application: each listed URL answers
+ * and the others return 404. The cases under "keeps the URL it has" are the
+ * opposite kind: bootstraps whose prefix the join cannot prove. NestJS serves
+ * most of them under a prefix all the same, and a few cannot run at all. They
+ * pin that the join then leaves every route where it was rather than choose.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import type Parser from 'tree-sitter';
+import { parseNestFixture as parse } from '../helpers/nest-fixture-parser.js';
+import {
+  extractNestInheritanceFacts,
+  extractNestRoutes,
+  isNestDecoratorRoute,
+} from '../../src/core/ingestion/languages/typescript/nest.js';
+import { createLexicalBindings } from '../../src/core/ingestion/route-extractors/lexical-bindings.js';
+import { resolveNestGlobalPrefixes } from '../../src/core/ingestion/route-extractors/nest-global-prefix.js';
+import {
+  NestClassLookup,
+  resolveNestInheritedRoutes,
+  type NestInheritanceFacts,
+} from '../../src/core/ingestion/route-extractors/nest-inherited-routes.js';
+import { normalizeExtractedRoutePath } from '../../src/core/ingestion/route-extractors/route-path.js';
+import { resolverFor } from '../helpers/relative-import-resolver.js';
+import type { ExtractedDecoratorRoute } from '../../src/core/ingestion/workers/parse-worker.js';
+
+type Sources = Record<string, string>;
+type NestFile = { filePath: string; facts: NestInheritanceFacts };
+
+function factsOf(filePath: string, source: string) {
+  const { tree, parsed } = parse(filePath, source);
+  return extractNestInheritanceFacts(
+    tree,
+    filePath,
+    parsed.parsedImports,
+    0,
+    createLexicalBindings(parsed, 0, tree.rootNode),
+  );
+}
+
+const url = (route: ExtractedDecoratorRoute) =>
+  `${route.httpMethod} ${normalizeExtractedRoutePath(route.routePath, route.prefix ?? null)}`;
+
+/** A project's routes before any mount, and how its applications re-mount one. */
+function project(sources: Sources, resolveImportTargets = resolverFor(sources)) {
+  const files: NestFile[] = Object.entries(sources).flatMap(([filePath, source]) => {
+    const facts = factsOf(filePath, source);
+    return facts ? [{ filePath, facts }] : [];
+  });
+  const lookup = new NestClassLookup(
+    new Map(files.map((file) => [file.filePath, file.facts])),
+    resolveImportTargets,
+  );
+  const routes = [
+    ...Object.entries(sources).flatMap(([filePath, source]) =>
+      extractNestRoutes(parse(filePath, source).tree, filePath),
+    ),
+    ...resolveNestInheritedRoutes(files, resolveImportTargets, lookup),
+  ];
+  const remount = resolveNestGlobalPrefixes(
+    files,
+    lookup,
+    resolveImportTargets,
+    isNestDecoratorRoute,
+  );
+  return { routes, remount };
+}
+
+/** What the graph ends up with: every file's routes, the inherited ones, then the mounts. */
+function mountedRoutes(sources: Sources, resolveImportTargets = resolverFor(sources)) {
+  const { routes, remount } = project(sources, resolveImportTargets);
+  return remount ? routes.flatMap(remount) : routes;
+}
+
+const served = (sources: Sources) => mountedRoutes(sources).map(url).sort();
+
+const CATS = `
+  import { Controller, Get, Post } from '@nestjs/common';
+
+  @Controller('cats')
+  export class CatsController {
+    @Get()
+    list() {}
+
+    @Get(':id')
+    one() {}
+
+    @Post()
+    create() {}
+  }
+`;
+const CATS_RELATIVE = ['GET /cats', 'GET /cats/:id', 'POST /cats'];
+const CATS_UNDER_API = ['GET /api/cats', 'GET /api/cats/:id', 'POST /api/cats'];
+
+const APP_MODULE = `
+  import { Module } from '@nestjs/common';
+  import { CatsController } from './cats.controller';
+
+  @Module({ controllers: [CatsController] })
+  export class AppModule {}
+`;
+
+/** A bootstrap file whose function body is `body`. */
+const bootstrap = (body: string, imports = '') => `
+  import { NestFactory } from '@nestjs/core';
+  import { AppModule } from './app.module';
+  ${imports}
+
+  async function bootstrap() {
+    ${body}
+  }
+  bootstrap();
+`;
+
+/** An application that sets its prefix with `call`, in the one shape the join reads. */
+const application = (call: string, imports = '') =>
+  bootstrap(
+    `const app = await NestFactory.create(AppModule);
+     ${call}
+     await app.listen(3000);`,
+    imports,
+  );
+
+/** The cats application, started by `main`. */
+const cats = (main: string, extra: Sources = {}): Sources => ({
+  'main.ts': main,
+  'app.module.ts': APP_MODULE,
+  'cats.controller.ts': CATS,
+  ...extra,
+});
+
+describe('NestJS global prefix', () => {
+  describe('serves a controller under the prefix of its application', () => {
+    it('joins the prefix to the routes of a controller the root module lists', () => {
+      expect(served(cats(application(`app.setGlobalPrefix('api');`)))).toEqual(CATS_UNDER_API);
+    });
+
+    it.each([
+      ['a slash on each side', `app.setGlobalPrefix('/api/');`, 'api'],
+      ['a prefix of two segments', `app.setGlobalPrefix('api/v1');`, 'api/v1'],
+      ['a template without substitution', 'app.setGlobalPrefix(`api`);', 'api'],
+      ['an optional call', `app?.setGlobalPrefix('api');`, 'api'],
+      [
+        'a call on the cast application',
+        `(app as INestApplication).setGlobalPrefix('api');`,
+        'api',
+      ],
+    ])('reads %s', (_label, call, prefix) => {
+      expect(served(cats(application(call)))).toEqual(
+        CATS_RELATIVE.map((route) => route.replace(' /', ` /${prefix}/`)),
+      );
+    });
+
+    it.each([
+      ['an empty prefix', `''`],
+      ['a prefix that is one slash', `'/'`],
+    ])('adds nothing for %s', (_label, argument) => {
+      expect(served(cats(application(`app.setGlobalPrefix(${argument});`)))).toEqual(CATS_RELATIVE);
+    });
+
+    it('reaches a controller through the modules the root module imports', () => {
+      expect(
+        served({
+          'main.ts': application(`app.setGlobalPrefix('api');`),
+          'app.module.ts': `
+            import { Module } from '@nestjs/common';
+            import { CatsModule } from './cats/cats.module';
+            import { HealthController } from './health.controller';
+
+            @Module({ imports: [CatsModule], controllers: [HealthController] })
+            export class AppModule {}
+          `,
+          'health.controller.ts': `
+            import { Controller, Get } from '@nestjs/common';
+            @Controller('health')
+            export class HealthController { @Get() check() {} }
+          `,
+          'cats/cats.module.ts': `
+            import { Module } from '@nestjs/common';
+            import { CatsController } from './cats.controller';
+
+            @Module({ controllers: [CatsController] })
+            export class CatsModule {}
+          `,
+          'cats/cats.controller.ts': CATS,
+        }),
+      ).toEqual([...CATS_UNDER_API, 'GET /api/health'].sort());
+    });
+
+    it('mounts a controller without a path at the prefix', () => {
+      expect(
+        served(
+          cats(application(`app.setGlobalPrefix('api');`), {
+            'cats.controller.ts': `
+              import { Controller, Get } from '@nestjs/common';
+              @Controller()
+              export class CatsController {
+                @Get() index() {}
+                @Get('ping') ping() {}
+              }
+            `,
+          }),
+        ),
+      ).toEqual(['GET /api', 'GET /api/ping']);
+    });
+
+    it('reads a generic create() call, which the grammar nests under its await', () => {
+      const main = bootstrap(
+        `const app = await NestFactory.create<NestExpressApplication>(AppModule, new ExpressAdapter(), {
+           rawBody: true,
+         });
+         app.setGlobalPrefix('api');
+         await app.listen(3000);`,
+        `import { ExpressAdapter, type NestExpressApplication } from '@nestjs/platform-express';`,
+      );
+      expect(served(cats(main))).toEqual(CATS_UNDER_API);
+    });
+
+    it('follows the decorators and the factory through import aliases', () => {
+      expect(
+        served({
+          'main.ts': `
+            import { Controller as Ctl, Get, Module as Mod } from '@nestjs/common';
+            import { NestFactory as Factory } from '@nestjs/core';
+
+            @Ctl('cats')
+            export class CatsController { @Get() list() {} }
+
+            @Mod({ controllers: [CatsController] })
+            export class AppModule {}
+
+            async function bootstrap() {
+              let app = await Factory.create(AppModule);
+              app.setGlobalPrefix('api');
+              await app.listen(3000);
+            }
+            bootstrap();
+          `,
+        }),
+      ).toEqual(['GET /api/cats']);
+    });
+
+    it('withholds the bootstrap prefix after handing the app to an external configurator', () => {
+      const main = application(
+        `app.setGlobalPrefix('api'); configure(app);`,
+        `import { configure } from 'prefix-package';`,
+      );
+      expect(served(cats(main))).toEqual(CATS_RELATIVE);
+    });
+
+    it('leaves the application usable by the packages it is handed to', () => {
+      const main = application(
+        `app.setGlobalPrefix('api');
+         app.useWebSocketAdapter(new WsAdapter(app));
+         SwaggerModule.setup('docs', app, SwaggerModule.createDocument(app, {}));
+         app.useLogger(app.get(Logger));`,
+        `import { Logger } from '@nestjs/common';
+         import { WsAdapter } from '@nestjs/platform-ws';
+         import { SwaggerModule } from '@nestjs/swagger';`,
+      );
+      expect(served(cats(main))).toEqual(CATS_UNDER_API);
+    });
+
+    it('moves the routes a controller inherits from another file with its own', () => {
+      expect(
+        served(
+          cats(application(`app.setGlobalPrefix('api', { exclude: ['dogs'] });`), {
+            'app.module.ts': `
+              import { Module } from '@nestjs/common';
+              import { CatsController, DogsController } from './cats.controller';
+
+              @Module({ controllers: [CatsController, DogsController] })
+              export class AppModule {}
+            `,
+            'crud.ts': `
+              import { Get } from '@nestjs/common';
+              export class Crud {
+                @Get() list() {}
+                @Get(':id') one() {}
+              }
+            `,
+            'cats.controller.ts': `
+              import { Controller, Get } from '@nestjs/common';
+              import { Crud } from './crud';
+
+              @Controller('cats')
+              export class CatsController extends Crud { @Get('own') own() {} }
+
+              @Controller('dogs')
+              export class DogsController extends Crud {}
+            `,
+          }),
+        ),
+      ).toEqual([
+        'GET /api/cats',
+        'GET /api/cats/:id',
+        'GET /api/cats/own',
+        'GET /api/dogs/:id',
+        'GET /dogs',
+      ]);
+    });
+
+    it('reads an application written in JavaScript', () => {
+      expect(
+        served({
+          'main.js': `
+            import { NestFactory } from '@nestjs/core';
+            import { AppModule } from './app.module';
+
+            async function bootstrap() {
+              const app = await NestFactory.create(AppModule);
+              app.setGlobalPrefix('api');
+              await app.listen(3000);
+            }
+            bootstrap();
+          `,
+          'app.module.js': `
+            import { Module } from '@nestjs/common';
+            import { CatsController } from './cats.controller';
+
+            @Module({ controllers: [CatsController] })
+            export class AppModule {}
+          `,
+          'cats.controller.js': `
+            import { Controller, Get } from '@nestjs/common';
+
+            @Controller('cats')
+            export class CatsController {
+              @Get()
+              list() {}
+            }
+          `,
+        }),
+      ).toEqual(['GET /api/cats']);
+    });
+  });
+
+  describe('exclude', () => {
+    /** One controller per excluded path, and one the prefix applies to. */
+    const withExclude = (exclude: string, imports = '') =>
+      cats(application(`app.setGlobalPrefix('api', { exclude: ${exclude} });`, imports), {
+        'cats.controller.ts': `
+          import { All, Controller, Get, Post } from '@nestjs/common';
+
+          @Controller('health')
+          export class CatsController {
+            @Get() check() {}
+            @Get('live') live() {}
+            @Get('live/deep') deep() {}
+            @Post('live') push() {}
+            @All('any') any() {}
+          }
+        `,
+      });
+    const under = (...excluded: string[]) =>
+      [
+        '* /health/any',
+        'GET /health',
+        'GET /health/live',
+        'GET /health/live/deep',
+        'POST /health/live',
+      ]
+        .map((route) => (excluded.includes(route) ? route : route.replace(' /', ' /api/')))
+        .sort();
+
+    it.each([
+      ['the path as written', `['health']`],
+      ['a leading slash', `['/health']`],
+      ['a trailing slash', `['health/']`],
+      ['another letter case', `['HEALTH']`],
+    ])('keeps a route out of the prefix by %s', (_label, exclude) => {
+      expect(served(withExclude(exclude))).toEqual(under('GET /health'));
+    });
+
+    it('excludes one path for every method, and none of the paths below it', () => {
+      expect(served(withExclude(`['health/live']`))).toEqual(
+        under('GET /health/live', 'POST /health/live'),
+      );
+    });
+
+    it('excludes only the method a { path, method } entry names', () => {
+      expect(
+        served(
+          withExclude(
+            `[{ path: 'health/live', method: RequestMethod.POST }]`,
+            `import { RequestMethod } from '@nestjs/common';`,
+          ),
+        ),
+      ).toEqual(under('POST /health/live'));
+    });
+
+    it('excludes every method for RequestMethod.ALL', () => {
+      expect(
+        served(
+          withExclude(
+            `[{ path: 'health/live', method: RequestMethod.ALL }]`,
+            `import { RequestMethod } from '@nestjs/common';`,
+          ),
+        ),
+      ).toEqual(under('GET /health/live', 'POST /health/live'));
+    });
+
+    it('leaves an @All() route under the prefix when the entry names a method', () => {
+      // Nest compares the two RequestMethod values, and ALL is not GET.
+      expect(
+        served(
+          withExclude(
+            `[{ path: 'health/any', method: RequestMethod.GET }]`,
+            `import { RequestMethod } from '@nestjs/common';`,
+          ),
+        ),
+      ).toEqual(under());
+    });
+
+    it('excludes an @All() route by a string entry', () => {
+      expect(served(withExclude(`['health/any']`))).toEqual(under('* /health/any'));
+    });
+
+    it.each([
+      ['a wildcard', `['health/{*rest}']`],
+      ['a legacy wildcard', `['health/(.*)']`],
+    ])('keeps the routes %s may match where they are', (_label, exclude) => {
+      // path-to-regexp decides which of these the pattern matches, and its
+      // syntax changed between the versions Nest ships. Every route that starts
+      // with the pattern's literal text stays; a route elsewhere takes the prefix.
+      const sources = withExclude(exclude);
+      sources['app.module.ts'] = `
+        import { Module } from '@nestjs/common';
+        import { CatsController } from './cats.controller';
+        import { DogsController } from './dogs.controller';
+
+        @Module({ controllers: [CatsController, DogsController] })
+        export class AppModule {}
+      `;
+      sources['dogs.controller.ts'] = `
+        import { Controller, Get } from '@nestjs/common';
+        @Controller('dogs')
+        export class DogsController { @Get() list() {} }
+      `;
+      expect(served(sources)).toEqual([
+        '* /health/any',
+        'GET /api/dogs',
+        'GET /health',
+        'GET /health/live',
+        'GET /health/live/deep',
+        'POST /health/live',
+      ]);
+    });
+
+    it('excludes exactly one required parameter segment', () => {
+      expect(served(withExclude(`['health/:probe']`))).toEqual(
+        under('* /health/any', 'GET /health/live', 'POST /health/live'),
+      );
+    });
+
+    it.each([
+      ['a parameter', `[':probe']`],
+      ['a slash and a parameter', `['/:probe']`],
+    ])('matches one route segment with %s', (_label, exclude) => {
+      expect(served(withExclude(exclude))).toEqual(under('GET /health'));
+    });
+
+    it('tells a route below an excluded segment from a route beside it', () => {
+      // `wild/{*rest}` ends a segment before its wildcard, `glue{*rest}` continues one.
+      const controller = (path: string) => `
+        @Controller('${path}')
+        export class ${path[0].toUpperCase()}${path.slice(1)}Controller { @Get() list() {} }
+      `;
+      const paths = ['wild', 'wildcard', 'glue', 'glued'];
+      const names = paths.map((path) => `${path[0].toUpperCase()}${path.slice(1)}Controller`);
+      expect(
+        served({
+          'main.ts': application(
+            `app.setGlobalPrefix('api', { exclude: ['wild/{*rest}', 'glue{*rest}'] });`,
+          ),
+          'app.module.ts': `
+            import { Module } from '@nestjs/common';
+            import { ${names.join(', ')} } from './controllers';
+
+            @Module({ controllers: [${names.join(', ')}] })
+            export class AppModule {}
+          `,
+          'controllers.ts': `
+            import { Controller, Get } from '@nestjs/common';
+            ${paths.map(controller).join('')}
+          `,
+        }),
+      ).toEqual(['GET /api/wildcard', 'GET /glue', 'GET /glued', 'GET /wild']);
+    });
+
+    it.each([
+      ['a variable in the list', `[HEALTH]`],
+      ['a spread list', `[...PROBES]`],
+      ['a list held in a variable', `PROBES`],
+      ['an entry without a method', `[{ path: 'health' }]`],
+      ['an entry with a version', `[{ path: 'health', method: RequestMethod.GET, version: '1' }]`],
+      ['a method that is not RequestMethod', `[{ path: 'health', method: Verb.GET }]`],
+    ])('reads no prefix at all next to %s', (_label, exclude) => {
+      expect(
+        served(
+          withExclude(
+            exclude,
+            `import { RequestMethod } from '@nestjs/common';
+             const HEALTH = 'health';
+             const PROBES = ['health'];
+             const Verb = RequestMethod;`,
+          ),
+        ),
+      ).toEqual(under(...under().map(unprefixed)));
+    });
+  });
+
+  describe('several applications', () => {
+    const SHARED = `
+      import { Module } from '@nestjs/common';
+      import { CatsController } from './cats.controller';
+
+      @Module({ controllers: [CatsController] })
+      export class SharedModule {}
+    `;
+    /** An application whose root module imports the shared one. */
+    const sharing = (name: string, prefixCall: string) => `
+      import { Module } from '@nestjs/common';
+      import { NestFactory } from '@nestjs/core';
+      import { SharedModule } from './shared.module';
+
+      @Module({ imports: [SharedModule] })
+      export class ${name}Module {}
+
+      async function bootstrap() {
+        const app = await NestFactory.create(${name}Module);
+        ${prefixCall}
+        await app.listen(3000);
+      }
+      bootstrap();
+    `;
+    const shared = (mains: Sources): Sources => ({
+      ...mains,
+      'shared.module.ts': SHARED,
+      'cats.controller.ts': `
+        import { Controller, Get } from '@nestjs/common';
+        @Controller('cats')
+        export class CatsController { @Get() list() {} }
+      `,
+    });
+
+    it('serves a shared controller under the prefix of each application', () => {
+      expect(
+        served(
+          shared({
+            'admin.ts': sharing('Admin', `app.setGlobalPrefix('admin');`),
+            'public.ts': sharing('Public', `app.setGlobalPrefix('public');`),
+          }),
+        ),
+      ).toEqual(['GET /admin/cats', 'GET /public/cats']);
+    });
+
+    it('keeps the URL an application without a prefix serves the controller at', () => {
+      expect(
+        served(
+          shared({
+            'admin.ts': sharing('Admin', `app.setGlobalPrefix('admin');`),
+            'plain.ts': sharing('Plain', ''),
+          }),
+        ),
+      ).toEqual(['GET /admin/cats', 'GET /cats']);
+    });
+
+    it('yields one URL when two applications agree on it', () => {
+      expect(
+        served(
+          shared({
+            'main.ts': sharing('Main', `app.setGlobalPrefix('api');`),
+            'export-openapi.ts': sharing('Script', `app.setGlobalPrefix('/api/');`),
+          }),
+        ),
+      ).toEqual(['GET /api/cats']);
+    });
+
+    it('leaves a controller no root module reaches where it is', () => {
+      expect(
+        served(
+          cats(application(`app.setGlobalPrefix('api');`), {
+            'cats.controller.spec.ts': `
+              import { Controller, Get } from '@nestjs/common';
+              @Controller('fixture')
+              export class FixtureController { @Get() list() {} }
+            `,
+          }),
+        ),
+      ).toEqual([...CATS_UNDER_API, 'GET /fixture'].sort());
+    });
+
+    it('leaves two controllers of one file alone when they share a prefix and not an application', () => {
+      // Their routes carry the same file and prefix, so nothing tells them apart.
+      expect(
+        served(
+          cats(application(`app.setGlobalPrefix('api');`), {
+            'cats.controller.ts': `
+              import { Controller, Get } from '@nestjs/common';
+
+              @Controller('cats')
+              export class CatsController { @Get() list() {} }
+
+              @Controller('cats')
+              export class StrayController { @Get('stray') stray() {} }
+            `,
+          }),
+        ),
+      ).toEqual(['GET /cats', 'GET /cats/stray']);
+    });
+  });
+
+  describe('module lists', () => {
+    /** A root module with these `imports`, over one module per controller. */
+    const rooted = (imports: string, extraImports = '') =>
+      cats(application(`app.setGlobalPrefix('api');`), {
+        'app.module.ts': `
+          import { Module, forwardRef } from '@nestjs/common';
+          import { RouterModule } from '@nestjs/core';
+          import { CatsModule } from './modules';
+          ${extraImports}
+
+          @Module({ imports: [${imports}] })
+          export class AppModule {}
+        `,
+        'modules.ts': `
+          import { Module } from '@nestjs/common';
+          import { CatsController } from './cats.controller';
+
+          @Module({ controllers: [CatsController] })
+          export class CatsModule {
+            static forRoot() {
+              return { module: CatsModule };
+            }
+          }
+
+          export const EXTRA = [CatsModule];
+        `,
+      });
+
+    it.each([
+      ['a forwardRef', `forwardRef(() => CatsModule)`],
+      ['a module beside a dynamic one', `ConfigModule.forRoot(), CatsModule`],
+    ])('reads %s', (_label, imports) => {
+      expect(served(rooted(imports, `import { ConfigModule } from '@nestjs/config';`))).toEqual(
+        CATS_UNDER_API,
+      );
+    });
+
+    it('reads a module imported through a barrel', () => {
+      const sources = rooted(`CatsModule`);
+      sources['app.module.ts'] = sources['app.module.ts'].replace(`'./modules'`, `'./barrel'`);
+      sources['barrel/index.ts'] = `export * from '../modules';`;
+      expect(served(sources)).toEqual(CATS_UNDER_API);
+    });
+
+    it.each([
+      ['a dynamic module', `CatsModule.forRoot()`],
+      ['a spread list', `...EXTRA`],
+      ['a conditional', `process.env.CATS ? CatsModule : CatsModule`],
+      ['a forwardRef with a block body', `forwardRef(() => { return CatsModule; })`],
+    ])('does not look behind %s', (_label, imports) => {
+      // The entry hides the classes it stands for; their routes stay where they are.
+      expect(served(rooted(imports, `import { EXTRA } from './modules';`))).toEqual(CATS_RELATIVE);
+    });
+
+    it('ends on modules that import each other', () => {
+      const sources = rooted(`forwardRef(() => CatsModule)`);
+      sources['modules.ts'] = `
+        import { Module, forwardRef } from '@nestjs/common';
+        import { AppModule } from './app.module';
+        import { CatsController } from './cats.controller';
+
+        @Module({ imports: [forwardRef(() => AppModule)], controllers: [CatsController] })
+        export class CatsModule {}
+      `;
+      expect(served(sources)).toEqual(CATS_UNDER_API);
+    });
+
+    it('keeps every route of an application that registers module paths', () => {
+      // RouterModule puts a path between the prefix and the controller's.
+      expect(
+        served(
+          rooted(`CatsModule, RouterModule.register([{ path: 'admin', module: CatsModule }])`),
+        ),
+      ).toEqual(CATS_RELATIVE);
+    });
+
+    it.each([
+      ['metadata held in a variable', `@Module(METADATA)`],
+      ['a spread in the metadata', `@Module({ ...METADATA, controllers: [CatsController] })`],
+      ['a list written twice', `@Module({ controllers: [], controllers: [CatsController] })`],
+      ['a shorthand list', `@Module({ controllers })`],
+      ['a list held in a variable', `@Module({ controllers: LIST })`],
+    ])('lists nothing for %s', (_label, decorator) => {
+      expect(
+        served(
+          cats(application(`app.setGlobalPrefix('api');`), {
+            'app.module.ts': `
+              import { Module } from '@nestjs/common';
+              import { CatsController } from './cats.controller';
+
+              const LIST = [CatsController];
+              const controllers = LIST;
+              const METADATA = { controllers: LIST };
+
+              ${decorator}
+              export class AppModule {}
+            `,
+          }),
+        ),
+      ).toEqual(CATS_RELATIVE);
+    });
+
+    it.each([
+      ['forwardRef', `forwardRef(() => CatsModule)`, CATS_RELATIVE],
+      ['RouterModule', `CatsModule, RouterModule.register([])`, CATS_UNDER_API],
+    ])('reads a %s that is not the NestJS one as any other call', (_label, imports, expected) => {
+      const sources = rooted(imports);
+      sources['app.module.ts'] = sources['app.module.ts']
+        .replace(`import { Module, forwardRef } from '@nestjs/common';`, '')
+        .replace(
+          `import { RouterModule } from '@nestjs/core';`,
+          `import { Module } from '@nestjs/common';
+           import { RouterModule, forwardRef } from './di';`,
+        );
+      expect(served(sources)).toEqual(expected);
+    });
+
+    it('ignores a Module decorator that is not the NestJS one', () => {
+      expect(
+        served(
+          cats(application(`app.setGlobalPrefix('api');`), {
+            'app.module.ts': `
+              import { Module } from './di';
+              import { CatsController } from './cats.controller';
+
+              @Module({ controllers: [CatsController] })
+              export class AppModule {}
+            `,
+          }),
+        ),
+      ).toEqual(CATS_RELATIVE);
+    });
+  });
+
+  describe('keeps the URL it has when the prefix is not proven', () => {
+    it.each([
+      [
+        'a second call',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('first');
+         app.setGlobalPrefix('api');`,
+      ],
+      [
+        'a call under a condition',
+        `const app = await NestFactory.create(AppModule);
+         if (process.env.PREFIX !== 'off') app.setGlobalPrefix('api');`,
+      ],
+      [
+        'a call in a nested block',
+        `const app = await NestFactory.create(AppModule);
+         { app.setGlobalPrefix('api'); }`,
+      ],
+      [
+        'a call in a callback',
+        `const app = await NestFactory.create(AppModule);
+         process.nextTick(() => { app.setGlobalPrefix('api'); });`,
+      ],
+      [
+        'a call chained on the awaited value',
+        `const app = (await NestFactory.create(AppModule)).setGlobalPrefix('api');`,
+      ],
+      [
+        'a call chained with another',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api').enableShutdownHooks();`,
+      ],
+      [
+        'a call through a subscript',
+        `const app = await NestFactory.create(AppModule);
+         app['setGlobalPrefix']('api');`,
+      ],
+      [
+        'the method taken without a call',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api');
+         const set = app.setGlobalPrefix;`,
+      ],
+      [
+        'a prefix held in a constant',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix(PREFIX);`,
+      ],
+      [
+        'a template with a substitution',
+        'const app = await NestFactory.create(AppModule);\n app.setGlobalPrefix(`${PREFIX}/v1`);',
+      ],
+      [
+        'a spread argument',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix(...ARGS);`,
+      ],
+      [
+        'options held in a variable',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api', OPTIONS);`,
+      ],
+      [
+        'an option other than exclude',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api', { exclude: [], strict: true });`,
+      ],
+      [
+        'a promise callback',
+        `await NestFactory.create(AppModule).then((app) => { app.setGlobalPrefix('api'); });`,
+      ],
+      [
+        'URI versioning',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api');
+         app.enableVersioning();`,
+      ],
+      [
+        'a binding assigned again',
+        `let app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api');
+         app = await NestFactory.create(AppModule);`,
+      ],
+      [
+        'an alias of the application',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api');
+         const server = app;`,
+      ],
+      [
+        'an application that is returned',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api');
+         return app;`,
+      ],
+      [
+        'an application stored on an object',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api');
+         holder.app = app;`,
+      ],
+      [
+        'a helper of the same file',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api');
+         configure(app);`,
+      ],
+      [
+        'a helper of the repository',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api');
+         setupApp(app);`,
+      ],
+      [
+        'a callee that shadows an import',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api');
+         const hand = (SwaggerModule) => SwaggerModule.setup(app);`,
+      ],
+      [
+        'a call whose result is returned',
+        `const app = await NestFactory.create(AppModule);
+         return app.setGlobalPrefix('api');`,
+      ],
+      [
+        'a helper under a namespace import',
+        `const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api');
+         helpers.setupApp(app);`,
+      ],
+      [
+        'a destructured application',
+        `const { app } = { app: await NestFactory.create(AppModule) };
+         app.setGlobalPrefix('api');`,
+      ],
+      [
+        'a root module that is a call',
+        `const app = await NestFactory.create(AppModule.forRoot());
+         app.setGlobalPrefix('api');`,
+      ],
+    ])('for %s', (_label, body) => {
+      const main = bootstrap(
+        body,
+        `import { SwaggerModule } from '@nestjs/swagger';
+         import { setupApp } from './setup-app';
+         import * as helpers from './setup-app';
+         const PREFIX = 'api';
+         const ARGS = ['api'];
+         const OPTIONS = {};
+         const holder = {};
+         const configure = (application) => application.enableCors();`,
+      );
+      expect(
+        served(
+          cats(main, { 'setup-app.ts': `export function setupApp(app) { app.enableCors(); }` }),
+        ),
+      ).toEqual(CATS_RELATIVE);
+    });
+
+    it('reads no prefix from a call written above the declaration', () => {
+      // `var` hoists the name, not the value: this call throws before any
+      // application exists. Hoisting must not tie it to the binding below.
+      const main = bootstrap(
+        `app.setGlobalPrefix('api');
+         var app = await NestFactory.create(AppModule);`,
+      );
+      expect(served(cats(main))).toEqual(CATS_RELATIVE);
+    });
+
+    it('keeps it for an application another function creates', () => {
+      // `create()` holds the NestFactory call; nothing ties its result to this binding.
+      const main = bootstrap(
+        `const app = await create();
+         app.setGlobalPrefix('api');`,
+        `const create = () => NestFactory.create(AppModule);`,
+      );
+      expect(served(cats(main))).toEqual(CATS_RELATIVE);
+    });
+
+    it.each([
+      ['createMicroservice', `NestFactory.createMicroservice(AppModule)`],
+      ['createApplicationContext', `NestFactory.createApplicationContext(AppModule)`],
+      ['a factory that is not NestFactory', `Factory.create(AppModule)`],
+      ['a NestFactory under a namespace import', `core.NestFactory.create(AppModule)`],
+    ])('reads no application in %s', (_label, creation) => {
+      const main = bootstrap(
+        `const app = await ${creation};
+         app.setGlobalPrefix('api');`,
+        `import * as core from '@nestjs/core';
+         import { Factory } from './factory';`,
+      );
+      expect(served(cats(main))).toEqual(CATS_RELATIVE);
+    });
+
+    it('reads no application from a NestFactory that is not the import', () => {
+      const main = `
+        import { NestFactory } from '@nestjs/core';
+        import { AppModule } from './app.module';
+
+        async function bootstrap(NestFactory) {
+          const app = await NestFactory.create(AppModule);
+          app.setGlobalPrefix('api');
+        }
+      `;
+      expect(served(cats(main))).toEqual(CATS_RELATIVE);
+    });
+
+    it('reads no application whose root module is not the module-level class', () => {
+      const main = `
+        import { NestFactory } from '@nestjs/core';
+        import { AppModule } from './app.module';
+
+        async function bootstrap(AppModule) {
+          const app = await NestFactory.create(AppModule);
+          app.setGlobalPrefix('api');
+        }
+      `;
+      expect(served(cats(main))).toEqual(CATS_RELATIVE);
+    });
+
+    it('reads no application from a type-only NestFactory', () => {
+      const main = `
+        import type { NestFactory } from '@nestjs/core';
+        import { AppModule } from './app.module';
+        declare const factory: typeof NestFactory;
+
+        async function bootstrap() {
+          const app = await NestFactory.create(AppModule);
+          app.setGlobalPrefix('api');
+        }
+      `;
+      expect(served(cats(main))).toEqual(CATS_RELATIVE);
+    });
+
+    it('ignores a prefix set on another value of the same name', () => {
+      const main = bootstrap(
+        `const app = await NestFactory.create(AppModule);
+         const configure = (app) => { app.setGlobalPrefix('other'); };
+         app.setGlobalPrefix('api');
+         await app.listen(3000);`,
+      );
+      expect(served(cats(main))).toEqual(CATS_UNDER_API);
+    });
+
+    it('ignores a look-alike object', () => {
+      const main = bootstrap(
+        `lookalike.setGlobalPrefix('other');
+         const app = await NestFactory.create(AppModule);
+         app.setGlobalPrefix('api');
+         await app.listen(3000);`,
+        `const lookalike = { setGlobalPrefix(prefix) { return prefix; } };`,
+      );
+      expect(served(cats(main))).toEqual(CATS_UNDER_API);
+    });
+  });
+
+  describe('facts', () => {
+    it('are plain data, so they survive the worker and cache boundary', () => {
+      const facts = factsOf(
+        'main.ts',
+        `
+          import { Module, RequestMethod } from '@nestjs/common';
+          import { NestFactory } from '@nestjs/core';
+          import { SwaggerModule } from '@nestjs/swagger';
+          import { CatsModule } from './cats.module';
+          import { HealthController } from './health.controller';
+
+          @Module({ imports: [CatsModule], controllers: [HealthController] })
+          export class AppModule {}
+
+          async function bootstrap() {
+            const app = await NestFactory.create(AppModule);
+            app.setGlobalPrefix('api', {
+              exclude: ['health', { path: 'metrics', method: RequestMethod.GET }],
+            });
+            SwaggerModule.setup('docs', app, {});
+          }
+        `,
+      );
+
+      expect(JSON.parse(JSON.stringify(facts))).toEqual(facts);
+      expect(facts).toEqual({
+        classes: [
+          {
+            name: 'AppModule',
+            exportedAs: ['AppModule'],
+            names: [],
+            routes: [],
+            module: {
+              controllers: [{ source: './health.controller', name: 'HealthController' }],
+              imports: [{ source: './cats.module', name: 'CatsModule' }],
+            },
+          },
+        ],
+        controllers: [],
+        reexports: [],
+        starExports: [],
+        applications: [
+          {
+            root: { local: 'AppModule' },
+            globalPrefix: {
+              prefix: 'api',
+              exclude: [{ path: 'health' }, { path: 'metrics', method: 'GET' }],
+            },
+            handedTo: ['@nestjs/swagger'],
+          },
+        ],
+      });
+    });
+
+    it('record the prefix of a controller and the module paths of a module', () => {
+      const facts = factsOf(
+        'cats.module.ts',
+        `
+          import { Controller, Get, Module } from '@nestjs/common';
+          import { RouterModule } from '@nestjs/core';
+
+          @Controller('cats')
+          export class CatsController { @Get() list() {} }
+
+          @Module({ imports: [RouterModule.register([])], controllers: [CatsController] })
+          export class CatsModule {}
+        `,
+      );
+      expect(
+        facts?.classes.map(({ name, controllerPrefix, module }) => ({
+          name,
+          controllerPrefix,
+          module,
+        })),
+      ).toEqual([
+        { name: 'CatsController', controllerPrefix: 'cats', module: undefined },
+        {
+          name: 'CatsModule',
+          controllerPrefix: undefined,
+          module: { controllers: [{ local: 'CatsController' }], imports: [], routed: true },
+        },
+      ]);
+    });
+
+    it('record no prefix for a controller that declares several', () => {
+      // Its routes are not emitted, so no route may be tied to one of its paths.
+      const facts = factsOf(
+        'cats.controller.ts',
+        `
+          import { Controller, Get } from '@nestjs/common';
+          import { Crud } from './crud';
+          @Controller(['cats', 'kittens'])
+          export class CatsController extends Crud { @Get() list() {} }
+        `,
+      );
+      expect(facts?.classes.map(({ name, controllerPrefix }) => [name, controllerPrefix])).toEqual([
+        ['CatsController', undefined],
+      ]);
+    });
+
+    it('record an application without a prefix as an application all the same', () => {
+      expect(
+        factsOf('main.ts', bootstrap(`const app = await NestFactory.create(AppModule);`)),
+      ).toEqual({
+        classes: [],
+        controllers: [],
+        reexports: [],
+        starExports: [],
+        applications: [{ root: { source: './app.module', name: 'AppModule' } }],
+      });
+    });
+
+    it('record nothing about applications without lexical bindings', () => {
+      const { tree, parsed } = parse('main.ts', application(`app.setGlobalPrefix('api');`));
+      expect(extractNestInheritanceFacts(tree, 'main.ts', parsed.parsedImports)).toBeUndefined();
+    });
+
+    it('record no module for a class that only carries the name', () => {
+      // The cheap gate lets the file in; the import decides.
+      expect(
+        factsOf(
+          'plain.ts',
+          `
+            import { Module } from './di';
+            @Module({ controllers: [] })
+            export class PlainModule {}
+          `,
+        )?.classes,
+      ).toEqual([]);
+    });
+  });
+
+  describe('the join', () => {
+    it('answers nothing for a project without an application', () => {
+      expect(
+        project({ 'app.module.ts': APP_MODULE, 'cats.controller.ts': CATS }).remount,
+      ).toBeUndefined();
+    });
+
+    it('returns a route it does not move as the same object', () => {
+      const { routes, remount } = project(
+        cats(application(`app.setGlobalPrefix('api', { exclude: ['cats'] });`)),
+      );
+      if (!remount) throw new Error('the application re-mounts no route');
+      const [excluded] = routes.filter((route) => url(route) === 'GET /cats');
+      expect(remount(excluded)).toEqual([excluded]);
+      expect(remount(excluded)[0]).toBe(excluded);
+    });
+
+    it('returns a route another extractor found in a controller file as it is', () => {
+      const { routes, remount } = project(cats(application(`app.setGlobalPrefix('api');`)));
+      if (!remount) throw new Error('the application re-mounts no route');
+      const [listed] = routes.filter((route) => url(route) === 'GET /cats');
+      expect(remount(listed).map(url)).toEqual(['GET /api/cats']);
+      // Same file, same prefix, same verb: only its provenance says it is not a NestJS route.
+      const foreign: ExtractedDecoratorRoute = { ...listed, source: 'dispatch-guard' };
+      expect(remount(foreign)).toEqual([foreign]);
+      expect(remount(foreign)[0]).toBe(foreign);
+    });
+
+    it('answers nothing when the lists of an application name no controller', () => {
+      const sources = cats(application(`app.setGlobalPrefix('api');`), {
+        'app.module.ts': `
+          import { Module } from '@nestjs/common';
+          import { Crud } from './crud';
+
+          @Module({ controllers: [Crud] })
+          export class AppModule {}
+        `,
+        'crud.ts': `
+          import { Get } from '@nestjs/common';
+          export class Crud { @Get() list() {} }
+        `,
+      });
+      expect(project(sources).remount).toBeUndefined();
+    });
+
+    it('records the prefix a moved route had, and none on a route it left in place', () => {
+      // The routes phase matches a consumer that holds the mount in its base URL by it.
+      const routes = mountedRoutes(
+        cats(application(`app.setGlobalPrefix('api', { exclude: ['cats'] });`)),
+      );
+      expect(routes.map((route) => [url(route), route.prefix, route.unmountedPrefix])).toEqual([
+        ['GET /cats', 'cats', undefined],
+        ['GET /api/cats/:id', 'api/cats', 'cats'],
+        ['POST /cats', 'cats', undefined],
+      ]);
+    });
+
+    it('resolves each module once, however many applications and branches reach it', () => {
+      const count = 96;
+      const sources: Sources = {
+        'leaf.ts': `
+          import { Controller, Get, Module } from '@nestjs/common';
+          @Controller('leaf')
+          export class LeafController { @Get() list() {} }
+          @Module({ controllers: [LeafController] })
+          export class LeafModule {}
+        `,
+      };
+      for (let i = 0; i < count; i++) {
+        // A chain, and a second branch from every module straight to the leaf.
+        const next = i + 1 < count ? `M${i + 1}` : 'LeafModule';
+        const from = i + 1 < count ? `./m${i + 1}` : './leaf';
+        sources[`m${i}.ts`] = `
+          import { Module } from '@nestjs/common';
+          import { ${next} } from '${from}';
+          import { LeafModule as Leaf } from './leaf';
+          @Module({ imports: [${next}, Leaf] })
+          export class M${i} {}
+        `;
+        sources[`main${i}.ts`] = `
+          import { NestFactory } from '@nestjs/core';
+          import { M0 } from './m0';
+          async function bootstrap() {
+            const app = await NestFactory.create(M0);
+            app.setGlobalPrefix('api');
+            await app.listen(3000);
+          }
+          bootstrap();
+        `;
+      }
+      const resolve = vi.fn(resolverFor(sources));
+      expect(mountedRoutes(sources, resolve).map(url)).toEqual(['GET /api/leaf']);
+      // One resolution per import specifier of the project: two per module, one per application.
+      expect(resolve.mock.calls.length).toBeLessThanOrEqual(3 * count);
+    });
+
+    it('walks the modules of a root once for all the applications that share it', () => {
+      const count = 64;
+      let listReads = 0;
+      const modules = Array.from({ length: count }, (_, i) => ({
+        name: `M${i}`,
+        exportedAs: [],
+        names: [],
+        routes: [],
+        get module() {
+          listReads++;
+          return { controllers: [], imports: i + 1 < count ? [{ local: `M${i + 1}` }] : [] };
+        },
+      }));
+      const files: NestFile[] = [
+        {
+          filePath: 'app.ts',
+          facts: {
+            classes: modules,
+            controllers: [],
+            reexports: [],
+            starExports: [],
+            applications: Array.from({ length: count }, () => ({ root: { local: 'M0' } })),
+          },
+        },
+      ];
+      const lookup = new NestClassLookup(new Map([['app.ts', files[0].facts]]), () => []);
+      expect(
+        resolveNestGlobalPrefixes(files, lookup, () => [], isNestDecoratorRoute),
+      ).toBeUndefined();
+      expect(listReads).toBeLessThanOrEqual(4 * count);
+    });
+
+    it('asks one question per route, whatever the number of controllers', () => {
+      const count = 256;
+      let prefixReads = 0;
+      const classes = Array.from({ length: count }, (_, i) => ({
+        name: `C${i}`,
+        exportedAs: [`C${i}`],
+        names: [],
+        routes: [],
+        get controllerPrefix() {
+          prefixReads++;
+          return `c${i}`;
+        },
+      }));
+      const files: NestFile[] = [
+        {
+          filePath: 'controllers.ts',
+          facts: { classes, controllers: [], reexports: [], starExports: [] },
+        },
+        {
+          filePath: 'main.ts',
+          facts: {
+            classes: [
+              {
+                name: 'AppModule',
+                exportedAs: [],
+                names: [],
+                routes: [],
+                module: {
+                  controllers: classes.map(({ name }) => ({ source: './controllers', name })),
+                  imports: [],
+                },
+              },
+            ],
+            controllers: [],
+            reexports: [],
+            starExports: [],
+            applications: [
+              { root: { local: 'AppModule' }, globalPrefix: { prefix: 'api', exclude: [] } },
+            ],
+          },
+        },
+      ];
+      const resolve = (_from: string, specifier: string) =>
+        specifier === './controllers' ? ['controllers.ts'] : [];
+      const lookup = new NestClassLookup(
+        new Map(files.map((file) => [file.filePath, file.facts])),
+        resolve,
+      );
+      const remount = resolveNestGlobalPrefixes(files, lookup, resolve, isNestDecoratorRoute);
+      if (!remount) throw new Error('the application re-mounts no route');
+      const built = prefixReads;
+      const routes = classes.map((_, i) => ({
+        filePath: 'controllers.ts',
+        routePath: '/',
+        httpMethod: 'GET',
+        decoratorName: 'Get',
+        lineNumber: i + 1,
+        prefix: `c${i}`,
+      }));
+      expect(routes.flatMap(remount).map(url)).toEqual(classes.map((_, i) => `GET /api/c${i}`));
+      expect(built).toBeLessThanOrEqual(4 * count);
+      // Mounting a route reads no controller again.
+      expect(prefixReads).toBe(built);
+    });
+  });
+});
+
+/** `GET /health` for `GET /api/health`: the route, wherever it is mounted. */
+function unprefixed(route: string) {
+  return route.replace(' /api/', ' /');
+}
+
+describe('NestJS application startup and ownership', () => {
+  it.each([
+    ['registration at init', `await app.init(); app.setGlobalPrefix('api');`],
+    [
+      'registration through escaped identifiers',
+      String.raw`await \u0061pp.\u0069nit(); app.setGlobalPrefix('api');`,
+    ],
+    [
+      'an earlier startup and return',
+      `if (plain) { await app.listen(0); return; } app.setGlobalPrefix('api');`,
+    ],
+    [
+      'fluent URI versioning',
+      `app.setGlobalPrefix('api'); app.useGlobalGuards().enableVersioning({ type: VersioningType.URI, defaultVersion: '2' });`,
+    ],
+    [
+      'an escaped fluent application',
+      `app.setGlobalPrefix('api'); const other = app.useGlobalGuards(); other.enableVersioning({ type: VersioningType.URI, defaultVersion: '2' });`,
+    ],
+    [
+      'a locally shadowed exclusion enum',
+      `const RequestMethod = { GET: 1 as const }; app.setGlobalPrefix('api', { exclude: [{path: 'cats', method: RequestMethod.GET}] });`,
+    ],
+    ['a prefix with an interior double slash', `app.setGlobalPrefix('api//internal');`],
+  ])('keeps the controller-relative fallback for %s', (_label, body) => {
+    const main = application(
+      body,
+      `import { RequestMethod, VersioningType } from '@nestjs/common';`,
+    );
+    expect(served(cats(main))).toEqual(CATS_RELATIVE);
+  });
+
+  it('mounts a controller reached only through a local const array spread', () => {
+    const sources = cats(application(`app.setGlobalPrefix('api');`));
+    sources['app.module.ts'] = APP_MODULE.replace(
+      '@Module(',
+      'const controllers = [CatsController];\n@Module(',
+    ).replace('controllers: [CatsController]', 'controllers: [...controllers]');
+    expect(served(sources)).toEqual(CATS_UNDER_API);
+  });
+
+  it.each([
+    ['a local const array spread', 'const list = [CatsController];', '[...list]'],
+    ['a computed list', 'function controllers() { return [CatsController]; }', 'controllers()'],
+    [
+      'mutation through an escaped identifier',
+      String.raw`@Controller('first') class First {} const list = [First]; \u006cist.push(CatsController);`,
+      '[...list]',
+    ],
+    [
+      'an array populated before registration',
+      'const list = []; list.push(CatsController);',
+      '[...list]',
+    ],
+  ])('retains the relative mount of a second application using %s', (_label, setup, list) => {
+    const sources = cats(application(`app.setGlobalPrefix('api');`));
+    sources['plain.ts'] = `
+      import { Module, Controller } from '@nestjs/common';
+      import { NestFactory } from '@nestjs/core';
+      import { CatsController } from './cats.controller';
+      ${setup}
+      @Module({ controllers: ${list} }) class Plain {}
+      async function start() { const app = await NestFactory.create(Plain); await app.listen(0); }
+    `;
+    expect(served(sources)).toEqual([...CATS_RELATIVE, ...CATS_UNDER_API].sort());
+  });
+
+  it('retains the relative route of a second factory call with an unresolved root', () => {
+    const sources = cats(application(`app.setGlobalPrefix('api');`));
+    sources['plain.ts'] = `
+      import { NestFactory } from '@nestjs/core';
+      import { AppModule } from './app.module';
+      function root() { return AppModule; }
+      async function start() { const app = await NestFactory.create(root()); await app.listen(0); }
+    `;
+    expect(served(sources)).toEqual([...CATS_RELATIVE, ...CATS_UNDER_API].sort());
+  });
+
+  it('scans application references once for multiple bindings in one bootstrap', () => {
+    const count = 48;
+    const source = bootstrap(
+      Array.from(
+        { length: count },
+        (_, i) =>
+          `const app${i} = await NestFactory.create(AppModule); app${i}.setGlobalPrefix('api');`,
+      ).join('\n'),
+    );
+    const { tree, parsed } = parse('main.ts', source);
+    const bindings = createLexicalBindings(parsed, 0, tree.rootNode);
+    const proto: Parser.SyntaxNode = Object.getPrototypeOf(Object.getPrototypeOf(tree.rootNode));
+    const scans = vi.spyOn(proto, 'descendantsOfType');
+    try {
+      const facts = extractNestInheritanceFacts(tree, 'main.ts', parsed.parsedImports, 0, bindings);
+      expect(facts?.applications?.filter((app) => app.globalPrefix?.prefix === 'api')).toHaveLength(
+        count,
+      );
+      const referenceScans = scans.mock.calls.filter(
+        ([types]) => Array.isArray(types) && types.includes('shorthand_property_identifier'),
+      );
+      expect(referenceScans.length).toBeLessThanOrEqual(1);
+    } finally {
+      scans.mockRestore();
+    }
+  });
+});
