@@ -550,10 +550,10 @@ function confineBranchRebindings(
         resume(split.join, typed, outer);
         continue;
       }
-      const settled = settles(split);
+      const settled = split.definite === true || settles(split);
       // The last arm's assignment carries the settled type past the join; it
       // is the latest declaration there, so the name's claim agrees.
-      if (settled && split.settledBy![split.settledBy!.length - 1]!.id !== declaration.id) break;
+      if (settled && split.settledBy && split.settledBy.at(-1)?.id !== declaration.id) break;
       typed = settled;
       resume(split.join, settled, outer);
     }

@@ -14,7 +14,7 @@
  * untyped after the body; a `break` skips the loop's `else`, so its
  * rebinding continues untyped after the loop. A `try` body may stop before
  * its rebinding, so its handlers and `finally` read the name untyped; so may
- * a `with contextlib.suppress(...)` body, so the name continues untyped after
+ * a potentially suppressing context manager’s body, so the name continues untyped after
  * it. An arm that ends with `return`, `raise` or `break` never reaches its
  * join; the rebinding continues only where the jump lands, in the handlers
  * and `finally` of each `try` body it leaves, and in the `finally` of each
@@ -32,6 +32,7 @@ import {
   pythonValueBindingsInScope,
   pythonWrittenScope,
 } from './builtin-descriptors.js';
+import { managerCompletion } from './branch-flow.js';
 import { splitImportStatement } from './import-decomposer.js';
 
 /** One branch around a rebinding: the arm holding it, and the node whose end joins the branch. */
@@ -40,6 +41,8 @@ export interface BranchArm {
   readonly join: SyntaxNode;
   /** Later arms follow `arm` that never run after it: from the end of `arm` to the end of `join`. */
   readonly followed: boolean;
+  /** Every path reaching the continuation holds this pattern capture. */
+  readonly definite?: true;
   /** When the branch always runs one of its arms and each one that reaches
    *  the join ends by assigning the name (see `settlingAssignments`): those
    *  assignments, one per such arm. */
@@ -120,6 +123,10 @@ interface Branch {
   /** For `loop`: each iteration starts after this node (the `for` iterable,
    *  the `while` keyword: its condition runs again). */
   readonly top?: SyntaxNode;
+  /** A non-throwing store at entry to an otherwise interruptible with-suite. */
+  firstWrite?: SyntaxNode;
+  readonly manager?: SyntaxNode;
+  interruptible?: boolean;
   /** For a `for` loop: its target, which every iteration binds first. */
   readonly target?: SyntaxNode;
   // Per-branch results, computed once (#4483 review: they were recomputed per rebinding).
@@ -289,46 +296,49 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
   // `continue` that runs still goes on to the loop around it, whatever that
   // loop's body ends with past the `with`.
   let carried: Jump | undefined;
-  return arms.map(({ branch, index }): BranchArm => {
-    let jump = escaping ?? jumpsOf(branch)[index];
-    if (branch.kind === 'loop' && carried !== undefined) {
-      // A body that runs on to its end, or a `continue` (which also reaches
-      // the loop's exit through its condition), already covers both.
-      if (jump !== undefined && jump !== 'continue') jump = carried;
-      carried = undefined;
-    }
-    const landing = jump === undefined ? false : landsIn(branch, jump);
-    const lands = landing === true;
-    escaping = lands ? undefined : landing === 'break' ? 'break' : jump;
-    if (branch.kind === 'suppress' && (jump === 'break' || jump === 'continue'))
-      carried = carried === 'continue' ? carried : jump;
-    const settledBy =
-      jump === undefined && branch.exhaustive
-        ? settlingAssignments(owner, branch, name)
-        : undefined;
-    const loopsAgain =
-      branch.top !== undefined &&
-      (jump === undefined || jump === 'continue') &&
-      !bindsTarget(owner, branch, name);
-    return {
-      arm: branch.arms[index]!,
-      join: branch.join,
-      followed: index < branch.arms.length - 1,
-      ...(settledBy === undefined
-        ? {}
-        : { settledBy, rebinds: (bound: string) => bindsWithin(owner, branch, bound) }),
-      // Never settled (`settledBy` needs no jump), a `continue` joins untyped.
-      ...(lands
-        ? { landed: true }
-        : jump === undefined || jump === 'continue'
+  return arms
+    .filter(({ branch }) => interruptibleArm(branch))
+    .map(({ branch, index }): BranchArm => {
+      let jump = escaping ?? jumpsOf(branch)[index];
+      if (branch.kind === 'loop' && carried !== undefined) {
+        // A body that runs on to its end, or a `continue` (which also reaches
+        // the loop's exit through its condition), already covers both.
+        if (jump !== undefined && jump !== 'continue') jump = carried;
+        carried = undefined;
+      }
+      const landing = jump === undefined ? false : landsIn(branch, jump);
+      const lands = landing === true;
+      escaping = lands ? undefined : landing === 'break' ? 'break' : jump;
+      if (branch.kind === 'suppress' && (jump === 'break' || jump === 'continue'))
+        carried = carried === 'continue' ? carried : jump;
+      const settledBy =
+        jump === undefined && branch.exhaustive
+          ? settlingAssignments(owner, branch, name)
+          : undefined;
+      const loopsAgain =
+        branch.top !== undefined &&
+        (jump === undefined || jump === 'continue') &&
+        !bindsTarget(owner, branch, name);
+      return {
+        arm: branch.arms[index]!,
+        join: branch.join,
+        followed: index < branch.arms.length - 1,
+        ...(branch.firstWrite?.id === declaration.id ? { definite: true as const } : {}),
+        ...(settledBy === undefined
           ? {}
-          : branch.kind === 'arms' && branch.final !== undefined
-            ? { escapes: true, final: branch.final }
-            : { escapes: true }),
-      ...(branch.kind === 'try' ? { tryBody: tryBodyOf(owner, branch, name, declaration) } : {}),
-      ...(loopsAgain ? { loopsFrom: branch.top } : {}),
-    };
-  });
+          : { settledBy, rebinds: (bound: string) => bindsWithin(owner, branch, bound) }),
+        // Never settled (`settledBy` needs no jump), a `continue` joins untyped.
+        ...(lands
+          ? { landed: true }
+          : jump === undefined || jump === 'continue'
+            ? {}
+            : branch.kind === 'arms' && branch.final !== undefined
+              ? { escapes: true, final: branch.final }
+              : { escapes: true }),
+        ...(branch.kind === 'try' ? { tryBody: tryBodyOf(owner, branch, name, declaration) } : {}),
+        ...(loopsAgain ? { loopsFrom: branch.top } : {}),
+      };
+    });
 }
 
 /** Does the target of `branch`'s `for` loop bind `name`? Each iteration starts by binding it. */
@@ -543,100 +553,142 @@ function tryBodyOf(fn: Region, branch: Branch, name: string, declaration: Syntax
  * An `if` with an `else`, or a `match` whose last case matches anything,
  * always runs one of its arms. A loop body is an arm of its own, which may
  * run zero times, and so is the loop's `else` when the body can `break` out
- * of it; so is a `with suppress(...)` body, which may stop partway. A `try` body is not one of the `except` arms (a handler can
+ * of it; so is a potentially suppressing context manager, whose body may stop partway. A `try` body is not one of the `except` arms (a handler can
  * run after part of it) but an arm of its own, and the join of `except` arms
  * is the last of them, so a `finally` block follows every arm.
  */
+type HeldBranches = Array<readonly [SyntaxNode, HeldArm]>;
+type BranchFactory = (
+  arms: readonly SyntaxNode[],
+  join: SyntaxNode,
+  exhaustive?: boolean,
+  extra?: Partial<
+    Pick<Branch, 'kind' | 'final' | 'handlers' | 'orElse' | 'top' | 'target' | 'manager'>
+  >,
+) => HeldBranches;
+
 function branchArmsOf(node: SyntaxNode): Array<readonly [SyntaxNode, HeldArm]> {
   const branch = (
     arms: readonly SyntaxNode[],
     join: SyntaxNode,
     exhaustive = false,
-    extra: Partial<Pick<Branch, 'kind' | 'final' | 'handlers' | 'orElse' | 'top' | 'target'>> = {},
+    extra: Partial<
+      Pick<Branch, 'kind' | 'final' | 'handlers' | 'orElse' | 'top' | 'target' | 'manager'>
+    > = {},
   ) => {
     const held: Branch = { kind: 'arms', arms, join, exhaustive, ...extra };
     return arms.map((arm, index) => [arm, { branch: held, index }] as const);
   };
-  if (node.type === 'for_statement' || node.type === 'while_statement') {
-    const body = node.childForFieldName('body');
-    if (body === null) return [];
-    const isFor = node.type === 'for_statement';
-    const target = isFor ? node.childForFieldName('left') : null;
-    const top = isFor ? node.childForFieldName('right') : node.child(0);
-    const held = branch([body], body, false, {
-      kind: 'loop',
-      ...(top === null ? {} : { top }),
-      ...(target === null ? {} : { target }),
-    });
-    // A `break` skips the loop's `else`: an arm that the loop may not run.
-    const orElse = node.childForFieldName('alternative')?.childForFieldName('body') ?? null;
-    if (orElse !== null && breaksOutOf(body)) held.push(...branch([orElse], node));
-    return held;
+  switch (node.type) {
+    case 'for_statement':
+    case 'while_statement':
+      return loopArmsOf(node, branch);
+    case 'with_statement':
+      return withArmsOf(node, branch);
+    case 'if_statement':
+      return ifArmsOf(node, branch);
+    case 'match_statement':
+      return matchArmsOf(node, branch);
+    case 'try_statement':
+      return tryArmsOf(node, branch);
+    default:
+      return [];
   }
-  if (node.type === 'with_statement' && suppressesExceptions(node)) {
-    const body = node.childForFieldName('body');
-    return body === null ? [] : branch([body], body, false, { kind: 'suppress' });
+}
+
+function loopArmsOf(node: SyntaxNode, branch: BranchFactory): HeldBranches {
+  const body = node.childForFieldName('body');
+  if (body === null) return [];
+  const isFor = node.type === 'for_statement';
+  const target = isFor ? node.childForFieldName('left') : null;
+  const top = isFor ? node.childForFieldName('right') : node.child(0);
+  const held = branch([body], body, false, {
+    kind: 'loop',
+    ...(top ? { top } : {}),
+    ...(target === null ? {} : { target }),
+  });
+  // A `break` skips the loop's `else`: an arm that the loop may not run.
+  const orElse = node.childForFieldName('alternative')?.childForFieldName('body') ?? null;
+  if (orElse !== null && breaksOutOf(body)) held.push(...branch([orElse], node));
+  return held;
+}
+
+function withArmsOf(node: SyntaxNode, branch: BranchFactory): HeldBranches {
+  const body = node.childForFieldName('body');
+  return body ? branch([body], body, false, { kind: 'suppress', manager: node }) : [];
+}
+
+/** Resolve a manager only when the suite actually rebinds a parameter. */
+function interruptibleArm(branch: Branch): boolean {
+  if (!branch.manager) return true;
+  if (branch.interruptible !== undefined) return branch.interruptible;
+  const body = branch.arms[0]!;
+  if (suppressesExceptions(branch.manager)) {
+    branch.interruptible = true;
+  } else {
+    const completion = managerCompletion(branch.manager, body);
+    if (completion.propagates === false) branch.firstWrite = completion.firstWrite;
+    branch.interruptible = !completion.propagates && branch.firstWrite?.endIndex !== body.endIndex;
   }
-  if (node.type === 'if_statement') {
-    const arms: SyntaxNode[] = [];
-    const consequence = node.childForFieldName('consequence');
-    if (consequence !== null) arms.push(consequence);
-    let exhaustive = false;
-    for (const clause of node.namedChildren) {
-      if (clause.type === 'else_clause') exhaustive = true;
-      const body =
-        clause.type === 'elif_clause'
-          ? clause.childForFieldName('consequence')
-          : clause.type === 'else_clause'
-            ? clause.childForFieldName('body')
-            : null;
-      if (body !== null) arms.push(body);
-    }
-    return branch(arms, node, exhaustive);
+  return branch.interruptible;
+}
+
+function ifArmsOf(node: SyntaxNode, branch: BranchFactory): HeldBranches {
+  const arms: SyntaxNode[] = [];
+  const consequence = node.childForFieldName('consequence');
+  if (consequence !== null) arms.push(consequence);
+  let exhaustive = false;
+  for (const clause of node.namedChildren) {
+    if (clause.type === 'else_clause') exhaustive = true;
+    if (clause.type !== 'elif_clause' && clause.type !== 'else_clause') continue;
+    const body = clause.childForFieldName(clause.type === 'else_clause' ? 'body' : 'consequence');
+    if (body !== null) arms.push(body);
   }
-  if (node.type === 'match_statement') {
-    const body = node.childForFieldName('body');
-    const arms = (body?.namedChildren ?? []).filter((clause) => clause.type === 'case_clause');
-    const last = arms[arms.length - 1];
-    return branch(arms, node, last !== undefined && matchesAnything(last));
-  }
-  if (node.type === 'try_statement') {
-    const handlers = node.namedChildren.filter((clause) => clause.type === 'except_clause');
-    const orElse = node.namedChildren.find((clause) => clause.type === 'else_clause');
-    const final = node.namedChildren.find((clause) => clause.type === 'finally_clause');
-    const body = node.childForFieldName('body');
-    const held: Array<readonly [SyntaxNode, HeldArm]> =
-      body === null
-        ? []
-        : branch([body], node, false, {
-            kind: 'try',
-            handlers,
-            ...(orElse === undefined ? {} : { orElse }),
-            ...(final === undefined ? {} : { final }),
-          });
-    const finalOf = final === undefined ? {} : { final };
-    const arms = orElse === undefined ? handlers : [...handlers, orElse];
-    const last = handlers[handlers.length - 1];
-    if (last === undefined) return held;
-    if (!handlers.some(isExceptGroupHandler))
-      return [...held, ...branch(arms, arms[arms.length - 1]!, false, finalOf)];
-    // Every `except*` handler that matches part of an exception group runs,
-    // in order: each is a branch of its own, joined at its end. The `else`
-    // still never runs after any of them, so together they are one arm.
-    held.push(...handlers.flatMap((handler) => branch([handler], handler, false, finalOf)));
-    if (orElse === undefined) return held;
-    const group: Branch = {
-      kind: 'arms',
-      arms: [last, orElse],
-      join: orElse,
-      exhaustive: false,
-      ...finalOf,
-    };
-    for (const handler of handlers) held.push([handler, { branch: group, index: 0 }]);
-    held.push([orElse, { branch: group, index: 1 }]);
-    return held;
-  }
-  return [];
+  return branch(arms, node, exhaustive);
+}
+
+function matchArmsOf(node: SyntaxNode, branch: BranchFactory): HeldBranches {
+  const body = node.childForFieldName('body');
+  const arms = (body?.namedChildren ?? []).filter((clause) => clause.type === 'case_clause');
+  const last = arms.at(-1);
+  return branch(arms, node, last !== undefined && matchesAnything(last));
+}
+
+function tryArmsOf(node: SyntaxNode, branch: BranchFactory): HeldBranches {
+  const handlers = node.namedChildren.filter((clause) => clause.type === 'except_clause');
+  const orElse = node.namedChildren.find((clause) => clause.type === 'else_clause');
+  const final = node.namedChildren.find((clause) => clause.type === 'finally_clause');
+  const body = node.childForFieldName('body');
+  const held: Array<readonly [SyntaxNode, HeldArm]> =
+    body === null
+      ? []
+      : branch([body], node, false, {
+          kind: 'try',
+          handlers,
+          ...(orElse === undefined ? {} : { orElse }),
+          ...(final === undefined ? {} : { final }),
+        });
+  const finalOf = final === undefined ? {} : { final };
+  const arms = orElse === undefined ? handlers : [...handlers, orElse];
+  const last = handlers.at(-1);
+  if (last === undefined) return held;
+  if (!handlers.some(isExceptGroupHandler))
+    return [...held, ...branch(arms, arms.at(-1)!, false, finalOf)];
+  // Every `except*` handler that matches part of an exception group runs,
+  // in order: each is a branch of its own, joined at its end. The `else`
+  // still never runs after any of them, so together they are one arm.
+  held.push(...handlers.flatMap((handler) => branch([handler], handler, false, finalOf)));
+  if (orElse === undefined) return held;
+  const group: Branch = {
+    kind: 'arms',
+    arms: [last, orElse],
+    join: orElse,
+    exhaustive: false,
+    ...finalOf,
+  };
+  for (const handler of handlers) held.push([handler, { branch: group, index: 0 }]);
+  held.push([orElse, { branch: group, index: 1 }]);
+  return held;
 }
 
 /** Statements a `break` that leaves the loop around them can sit in. */
@@ -684,11 +736,11 @@ function reachesLoop(body: SyntaxNode, types: ReadonlySet<string>): boolean {
 
 /**
  * `with suppress(...)` (`contextlib.suppress`): an exception it swallows
- * leaves the body partway and runs the code after the statement. Any context
- * manager may swallow one; only this one exists to. The callee must name it
+ * leaves the body partway and runs the code after the statement. Other context managers use the local
+ * completion evidence in `managerCompletion`. The callee must name it
  * through an import of `contextlib` in the file (`suppress`, `quiet` from
- * `suppress as quiet`, `contextlib.suppress`, `cl.suppress`): another
- * object's `suppress` method is an ordinary context manager.
+ * `suppress as quiet`, `contextlib.suppress`, `cl.suppress`): a method
+ * named `suppress` alone does not identify this library contract.
  */
 function suppressesExceptions(node: SyntaxNode): boolean {
   const clause = node.namedChildren.find((child) => child.type === 'with_clause');
