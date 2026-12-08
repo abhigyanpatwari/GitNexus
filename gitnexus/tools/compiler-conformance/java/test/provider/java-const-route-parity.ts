@@ -972,6 +972,40 @@ import r.ApiPaths;
 ${source}`,
   });
 
+  const annotated = `@RestController @SuppressWarnings("unused") @RequestMapping("/api")
+class Annotated {
+  static final String ROOT = "";
+  static final String LOCAL = "/one";
+  @GetMapping(ROOT) public void root() {}
+  @GetMapping({LOCAL, ApiPaths.BASE}) public void get() {}
+  @PostMapping(path = {ApiPaths.BASE + "/more", LOCAL}, produces = {"application/json"})
+  public void post() {}
+}`;
+
+  it('retains the declared type prefix beside a non-routing annotation', () => {
+    assert.ok(ingestionRoutes(filesFor(annotated)).includes('GET /api'));
+  });
+
+  it('withholds an empty route under an unrelated annotation named RequestMapping', () => {
+    const foreign = `class Other {
+  @Target(ElementType.TYPE) @Retention(RetentionPolicy.RUNTIME)
+  @interface RequestMapping { String value(); }
+}
+@RestController @SuppressWarnings("unused") @Other.RequestMapping("/foreign")
+class Foreign {
+  static final String EMPTY = "";
+  @GetMapping(EMPTY) public void root() {}
+}`;
+    assert.deepEqual(ingestionRoutes(filesFor(foreign)), []);
+  });
+
+  it('folds every positional and named mapping array element', () => {
+    assert.deepEqual(
+      ingestionRoutes(filesFor(annotated)).filter((route) => route !== 'GET /api'),
+      ['GET /api/external', 'GET /api/one', 'POST /api/external/more', 'POST /api/one'],
+    );
+  });
+
   for (const [label, source] of [
     [
       'composed',

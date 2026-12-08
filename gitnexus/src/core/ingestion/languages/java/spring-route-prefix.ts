@@ -6,6 +6,8 @@ import {
   unquoteSpringLiteral,
 } from '../../route-extractors/spring-shared.js';
 
+const NON_MAPPING_TYPES = new Set(['RestController', 'Controller', 'FeignClient']);
+
 const namedTypes = new Set([
   'class_declaration',
   'interface_declaration',
@@ -125,7 +127,36 @@ function sameAliasValue(left: PrefixArms, right: PrefixArms): boolean {
   );
 }
 
-function readTypeMapping(owner: Parser.SyntaxNode, hasLocalFeign: boolean) {
+const MVC_ANNOTATIONS = 'org.springframework.web.bind.annotation';
+const REQUEST_MAPPING = MVC_ANNOTATIONS + '.RequestMapping';
+
+function importsRequestMapping(root: Parser.SyntaxNode): boolean {
+  let wildcard = false;
+  for (const node of root.namedChildren) {
+    if (node.type !== 'import_declaration') continue;
+    const target = node.namedChildren.find((child) => child.type === 'scoped_identifier')?.text;
+    if (target?.endsWith('.RequestMapping')) return target === REQUEST_MAPPING;
+    if (target === MVC_ANNOTATIONS && node.namedChildren.some((child) => child.type === 'asterisk'))
+      wildcard = true;
+  }
+  return wildcard;
+}
+
+function directMappingNames(root: Parser.SyntaxNode): ReadonlySet<string> {
+  const names = new Set([REQUEST_MAPPING]);
+  if (!importsRequestMapping(root)) return names;
+  const local = root
+    .descendantsOfType('annotation_type_declaration')
+    .some((node) => node.childForFieldName('name')?.text === 'RequestMapping');
+  if (!local) names.add('RequestMapping');
+  return names;
+}
+
+function readTypeMapping(
+  owner: Parser.SyntaxNode,
+  hasLocalFeign: boolean,
+  directNames: ReadonlySet<string>,
+) {
   const annotations = declarationAnnotations(owner);
   const mvc = annotations.find((ann) => isClassLevelMappingAnnotation(annotationName(ann)));
   const client = annotations.find((ann) => annotationName(ann) === 'FeignClient');
@@ -136,9 +167,7 @@ function readTypeMapping(owner: Parser.SyntaxNode, hasLocalFeign: boolean) {
     owner.childForFieldName('interfaces') ||
     owner.namedChildren.some((node) => node.type === 'extends_interfaces');
   const mayBeComposed = annotations.some(
-    (ann) =>
-      !['RestController', 'Controller', 'FeignClient'].includes(annotationName(ann)) &&
-      ann.id !== mvc?.id,
+    (ann) => !NON_MAPPING_TYPES.has(annotationName(ann)) && ann.id !== mvc?.id,
   );
   return {
     prefix,
@@ -146,7 +175,10 @@ function readTypeMapping(owner: Parser.SyntaxNode, hasLocalFeign: boolean) {
     isFeign: client !== undefined,
     localFeign: client?.childForFieldName('name')?.text === 'FeignClient' && hasLocalFeign,
     rejectedClient: !!client && !!mvc,
-    permitsEmptyFold: !mayBeComposed && (!!mvc || !indirect),
+    // Spring chooses a direct RequestMapping ahead of meta-annotations on the same type.
+    permitsEmptyFold:
+      directNames.has(mvc?.childForFieldName('name')?.text ?? '') ||
+      (!mayBeComposed && (!!mvc || !indirect)),
   };
 }
 
@@ -154,6 +186,7 @@ export type SpringTypeMapping = ReturnType<typeof readTypeMapping>;
 
 /** Syntax node IDs and their inferred prefixes are local to one parsed tree. */
 export function springTypeMappings(root: Parser.SyntaxNode) {
+  const directNames = directMappingNames(root);
   const hasLocalFeign = root.namedChildren.some(
     (node) =>
       node.type === 'annotation_type_declaration' &&
@@ -163,7 +196,7 @@ export function springTypeMappings(root: Parser.SyntaxNode) {
   return (owner: Parser.SyntaxNode): SpringTypeMapping => {
     let mapping = mappings.get(owner.id);
     if (!mapping) {
-      mapping = readTypeMapping(owner, hasLocalFeign);
+      mapping = readTypeMapping(owner, hasLocalFeign, directNames);
       mappings.set(owner.id, mapping);
     }
     return mapping;

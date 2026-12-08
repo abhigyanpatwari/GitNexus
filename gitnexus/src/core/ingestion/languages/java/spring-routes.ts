@@ -68,7 +68,9 @@ const ROUTE_ANNOTATION_QUERY = `
           arguments: (annotation_argument_list
             [(identifier) @value_expr
              (field_access) @value_expr
-             (binary_expression) @value_expr])))) @node
+             (binary_expression) @value_expr
+             (element_value_array_initializer
+               [(identifier) (field_access) (binary_expression)] @value_expr)])))) @node
     (method_declaration
       (modifiers
         (annotation
@@ -78,7 +80,9 @@ const ROUTE_ANNOTATION_QUERY = `
               key: (identifier) @key
               value: [(identifier) @value_expr
                       (field_access) @value_expr
-                      (binary_expression) @value_expr]))))) @node
+                      (binary_expression) @value_expr
+                      (element_value_array_initializer
+                        [(identifier) (field_access) (binary_expression)] @value_expr)]))))) @node
   ]
 `;
 
