@@ -1,6 +1,7 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { phpGuardedLoopReads } from './loop-writes.js';
 import { PhpGotoRanges } from './goto-ranges.js';
+import { PhpForeachReferences } from './foreach-references.js';
 import { PhpClosureWrites, phpClosureResult, type PhpClosureReference } from './closure-writes.js';
 import {
   phpExpressionArms,
@@ -48,6 +49,7 @@ const EVENTS = [
   'goto_statement',
   'named_label_statement',
   'for_statement',
+  'foreach_statement',
 ];
 
 export interface PhpWrite {
@@ -155,9 +157,11 @@ function bindList(
 export class PhpVariableWrites {
   readonly extra: PhpWrite[] = [];
   readonly loopReads: PhpWrite[] = [];
+  readonly completedForeach = new Set<number>();
   private readonly owners = new Map<number, SyntaxNode>();
   private readonly scopes = new Map<number, LocalFacts>();
   private readonly jumps?: PhpGotoRanges;
+  private readonly elements?: PhpForeachReferences;
   private readonly globalTypes = new Map<string, string | undefined>();
   private readonly closureTypes = new Map<number, string | undefined>();
   private readonly closures: PhpClosureWrites;
@@ -165,7 +169,7 @@ export class PhpVariableWrites {
   private readonly captured: ReadonlySet<number>;
   readonly expressionArm: ReturnType<typeof phpExpressionArms>;
 
-  constructor(root: SyntaxNode, captured: ReadonlySet<number>) {
+  constructor(root: SyntaxNode, captured: ReadonlySet<number>, sharedNames: ReadonlySet<string>) {
     this.root = root;
     this.captured = captured;
     this.expressionArm = phpExpressionArms(this.valueAt);
@@ -174,6 +178,7 @@ export class PhpVariableWrites {
     if (this.closures.escapes.size) nodes = root.descendantsOfType([...EVENTS, 'variable_name']);
     if (nodes.some((node) => node.type === 'goto_statement'))
       this.jumps = new PhpGotoRanges(nodes, this.scopeOf);
+    this.elements = PhpForeachReferences.collect(root, nodes, this.scopeOf, sharedNames);
     this.collectGlobalTypes(nodes);
     // An inner assignment finishes before the store of its result to an outer variable.
     const pending: SyntaxNode[] = [];
@@ -464,6 +469,15 @@ export class PhpVariableWrites {
 
   private observe(node: SyntaxNode): void {
     if (this.jumpPast(node)?.definite) return;
+    if (this.elements) {
+      const scope = this.scopeOf(node);
+      this.elements.observe(scope.id, node, this.valueAt, (name, value) => {
+        const local = this.local(scope);
+        if (node.type === 'foreach_statement' && local.params.has(name))
+          this.completedForeach.add(node.id);
+        this.store(local, { anchor: node, name, value }, true);
+      });
+    }
     switch (node.type) {
       case 'catch_clause':
         this.caught(node);

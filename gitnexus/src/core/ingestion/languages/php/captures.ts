@@ -196,7 +196,7 @@ export function emitPhpScopeCaptures(
   // parameter and foreach bindings, and the local-inference drop below.
   const docParamDecisions = createPhpDocParamDecisions();
   const { assignments, typedPropertyAnchorIds } = phpQueryAnchors(rawMatches);
-  const writes = new PhpVariableWrites(tree.rootNode, assignments);
+  const writes = new PhpVariableWrites(tree.rootNode, assignments, PHP_SUPERGLOBALS);
   const branchMemo = createPhpBranchMemo(writes);
 
   // The one full-tree walk: class/trait heritage, and PHPDoc `@var` on an
@@ -1671,7 +1671,8 @@ function synthesizeSingleForeach(
     const child = foreachNode.namedChild(i);
     if (child !== null && child !== bodyNode) children.push(child);
   }
-  if (children.length < 2) return [];
+  // An empty loop over known slots already supplied its exact post-loop binding.
+  if (children.length < 2 || memo.writes.completedForeach.has(foreachNode.id)) return [];
 
   const iterableNode = children[0];
   const valueOrPair = children[1];

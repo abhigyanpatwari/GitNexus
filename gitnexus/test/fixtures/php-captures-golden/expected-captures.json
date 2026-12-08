@@ -199,6 +199,10 @@
     "captureGroups": 11,
     "digest": "b2b0f855d37a2df864933c57082d1e699806e2e2c082055c7e925a6ed80be360"
   },
+  "php-foreach-element-reference/app.php": {
+    "captureGroups": 261,
+    "digest": "b7ff0dc992447a28b164d7524811e7cf0d2fb9378d54cce48c91da705989f4e6"
+  },
   "php-foreach-generic/App.php": {
     "captureGroups": 18,
     "digest": "ada385966d8e1d7dfb0627f537b611ab6bfd20ca1d5595dcd6c5122ccafb8a48"
