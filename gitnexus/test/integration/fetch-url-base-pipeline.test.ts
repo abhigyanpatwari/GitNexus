@@ -28,6 +28,8 @@ app.get('/api/teams', (req, res) => res.json({ teams: [] }));
 app.get('/api/reports/:id', (req, res) => res.json({ report: null }));
 app.get('/api/v1/users', (req, res) => res.json({ users: [] }));
 app.get('/api/v1/twice', (req, res) => res.json({ ok: true }));
+app.get('/api/v1/sent-twice', (req, res) => res.json({ ok: true }));
+app.get('/api/v1/sent-once', (req, res) => res.json({ ok: true }));
 app.get('/api/deep', (req, res) => res.json({ ok: true }));
 app.get('/api/audit', (req, res) => res.json({ entries: [] }));
 app.post('/api/ext/sync', (req, res) => res.json({ ok: true }));
@@ -231,6 +233,32 @@ const SOURCES: Record<string, string> = {
     "import { twice } from './twice';\nexport const twiceLiteral = () => twice('/api/v1/twice');\n",
   'web/src/twice-base.js':
     "import { twice } from './twice';\nconst V1 = '/api/v1';\nexport const twiceUnderBase = () => twice(`${V1}/twice`);\n",
+  // Two sends of one URL are two requests; one send is one.
+  'web/src/sends.js': [
+    'export function sendTwice(url) {',
+    '  fetch(url);',
+    '  fetch(url);',
+    '}',
+    'export function sendOnce(url) {',
+    '  return fetch(url);',
+    '}',
+    '',
+  ].join('\n'),
+  'web/src/sent-twice-literal.js':
+    "import { sendTwice } from './sends';\nexport const sentTwice = () => sendTwice('/api/v1/sent-twice');\n",
+  'web/src/sent-twice-base.js':
+    "import { sendTwice } from './sends';\nconst V1 = '/api/v1';\nexport const sentTwiceUnderBase = () => sendTwice(`${V1}/sent-twice`);\n",
+  'web/src/sent-once-literal.js':
+    "import { sendOnce } from './sends';\nexport const sentOnce = () => sendOnce('/api/v1/sent-once');\n",
+  'web/src/sent-once-base.js':
+    "import { sendOnce } from './sends';\nconst V1 = '/api/v1';\nexport const sentOnceUnderBase = () => sendOnce(`${V1}/sent-once`);\n",
+  // One file: three wrappers called once each send 2 + 2 + 1 requests.
+  'web/src/sent-all.js': [
+    "import { sendTwice, sendOnce } from './sends';",
+    "const V1 = '/api/v1';",
+    "export const all = () => { sendTwice('/api/v1/sent-twice'); sendTwice(`${V1}/sent-twice`); sendOnce(`${V1}/sent-once`); };",
+    '',
+  ].join('\n'),
   // A wrapper that reads its URL only when it knows how the URL opens.
   'web/src/rooted.js': [
     'export function rooted(url) {',
@@ -426,6 +454,19 @@ describe('a request URL that opens with a base constant', () => {
       expect(routesOf(file)).toEqual(['Route:GET /api/v1/retried']);
       expect(fetchCountsOf(file)).toEqual(['fetches:2']);
     }
+  });
+
+  it('counts two sends of one URL as two requests, and one send as one, with a base as without', () => {
+    for (const file of ['web/src/sent-twice-literal.js', 'web/src/sent-twice-base.js']) {
+      expect(routesOf(file)).toEqual(['Route:GET /api/v1/sent-twice']);
+      expect(fetchCountsOf(file)).toEqual(['fetches:2']);
+    }
+    for (const file of ['web/src/sent-once-literal.js', 'web/src/sent-once-base.js']) {
+      expect(routesOf(file)).toEqual(['Route:GET /api/v1/sent-once']);
+      expect(fetchCountsOf(file)).toEqual([undefined]);
+    }
+    // Each call counts its own sends: 2 + 2 + 1 requests of one file.
+    expect(fetchCountsOf('web/src/sent-all.js')).toEqual(['fetches:5', 'fetches:5']);
   });
 
   it('counts each request of a wrapper that one reading cannot evaluate', () => {

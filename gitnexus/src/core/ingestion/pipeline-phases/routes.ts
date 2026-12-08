@@ -274,8 +274,9 @@ function readingUnderBase(
 /**
  * The requests a wrapper sends for one call, from the URLs it builds for the
  * argument as written and for the argument under its base path. The wrapper
- * sends one request per URL it builds, and each URL names its request, so the
- * two readings of one request share a site, as those of a direct request do.
+ * sends one request per send it makes, and each reading names its request by
+ * that send, so the two readings of one request share a site, as those of a
+ * direct request do. Two sends of one URL are two requests.
  * A request one reading cannot evaluate is read alone: it never folds another
  * request of the wrapper into its site. A URL the base does not change is one
  * reading, and a call without a base has no second list. A URL only the

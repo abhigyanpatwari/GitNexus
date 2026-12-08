@@ -606,6 +606,35 @@ describe('composed URL compatibility (#2858)', () => {
     ]);
   });
 
+  it('keeps one reading per send, so two sends of one URL are two requests', () => {
+    const twice = definition('twice', {
+      seed: true,
+      forwardsUrl: true,
+      urlArguments: [
+        { callee: sink, fetch: true, argument: parameter },
+        { callee: sink, fetch: true, argument: parameter },
+      ],
+    });
+    const once = definition('once', {
+      seed: true,
+      forwardsUrl: true,
+      urlArguments: [{ callee: sink, fetch: true, argument: parameter }],
+    });
+    const index = buildFetchWrapperIndex([twice, once]);
+
+    expect(index.readingsForCall(call({ kind: 'binding', bindingId: 'twice' }, 'twice'))).toEqual([
+      { url: '/api/items', flow: '0' },
+      { url: '/api/items', flow: '1' },
+    ]);
+    // The distinct URLs a call reaches stay one list entry each.
+    expect(index.urlsForCall(call({ kind: 'binding', bindingId: 'twice' }, 'twice'))).toEqual([
+      '/api/items',
+    ]);
+    expect(index.readingsForCall(call({ kind: 'binding', bindingId: 'once' }, 'once'))).toEqual([
+      { url: '/api/items', flow: '0' },
+    ]);
+  });
+
   it('keeps explicitly configured seed wrappers opaque when their URL is unreadable', () => {
     const index = buildFetchWrapperIndex(
       [

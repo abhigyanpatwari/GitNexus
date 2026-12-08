@@ -203,11 +203,9 @@ export function buildFetchWrapperIndex(
       evaluateFetchUrlExpression(expression, input, (callee, argument) =>
         returnedUrl(index, callee, argument, active, budget),
       );
-    // A URL two requests build is one reading, under the request that built it first.
-    const urls = new Map<string, string>();
-    const add = (url: string, flow: string) => {
-      if (!urls.has(url)) urls.set(url, flow);
-    };
+    // One reading per request site: two sends of one URL are two requests, told apart by `flow`.
+    const urls = new Map<string, WrapperRequestUrl>();
+    const add = (url: string, flow: string) => urls.set(`${flow}\0${url}`, { url, flow });
     for (const [position, flow] of definition.urlArguments.entries()) {
       if (--budget.remaining < 0) break;
       const argument = evaluate(flow.argument);
@@ -244,7 +242,7 @@ export function buildFetchWrapperIndex(
     active.delete(index);
     if (urls.size === 0 && configured.has(definition.functionName))
       return [{ url: input, flow: '' }];
-    return Array.from(urls, ([url, flow]) => ({ url, flow }));
+    return [...urls.values()];
   };
   const returnedUrl = (
     from: number,
@@ -303,7 +301,7 @@ export function buildFetchWrapperIndex(
         ? method
         : undefined;
     },
-    urlsForCall: (call) => readingsForCall(call).map(({ url }) => url),
+    urlsForCall: (call) => [...new Set(readingsForCall(call).map(({ url }) => url))],
     readingsForCall,
   };
 }
