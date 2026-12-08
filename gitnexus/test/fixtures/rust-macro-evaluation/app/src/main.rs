@@ -36,6 +36,16 @@ fn via_ident() -> i32 { by_kind!(true, helper()) }
 fn via_nonident() -> i32 { by_kind!(1, helper()) }
 fn via_deferred_argument() { let _f = forward!(|| helper()); }
 fn via_diagnostic() { assert!(true, "{}", helper()); assert_eq!(7, 7, "{}", helper()); }
+fn via_break() { loop { forward!({ helper(); break; }); } }
+fn via_continue() { for _ in 0..1 { forward!({ helper(); continue; }); } }
+fn after_break() { loop { forward!({ break; decoy() }); } }
+fn after_continue() { for _ in 0..1 { forward!({ continue; decoy() }); } }
+fn via_break_value() -> i32 { loop { forward!(break helper()); } }
+fn via_labeled_break() -> i32 { forward!({ 'done: { break 'done; } helper() }) }
+fn via_inner_loop_break() -> i32 { forward!({ loop { break; } helper() }) }
+fn via_labeled_maybe(take: bool) -> i32 { forward!({ 'a: { if take { break 'a; } return 1; } helper() }) }
+fn after_labeled_return() -> i32 { forward!({ 'done: { return 1; } decoy() }) }
+fn after_labeled_continue() { 'outer: for _ in 0..1 { forward!({ 'a: { continue 'outer; } decoy() }); } }
 fn via_branch() -> i32 { forward!(if false { helper() } else { 0 }) }
 macro_rules! give { ($e:expr) => { return $e }; }
 macro_rules! leave { ($e:expr) => {{ return 3; $e }}; }
@@ -131,6 +141,10 @@ fn main() {
     assert_eq!([via_return(), via_early_exit()], [7, 3]);
     assert_eq!([via_known_exit(), via_optional_exit(true), via_optional_exit(false)], [11, 11, 7]);
     assert_eq!([cfg_branches(true), cfg_branches(false)], [7, 19]);
+    via_break(); via_continue(); after_break(); after_continue();
+    assert_eq!([via_break_value(), via_labeled_break(), via_inner_loop_break()], [7, 7, 7]);
+    assert_eq!([via_labeled_maybe(true), via_labeled_maybe(false)], [7, 1]);
+    assert_eq!(after_labeled_return(), 1); after_labeled_continue();
     via_assert(); via_assert_eq(); via_assert_ne(); nested_discard();
     assert!(std::panic::catch_unwind(via_panic).is_err());
     assert_eq!(via_format(), "7"); assert_eq!(via_vec(), [7]); assert!(via_matches());

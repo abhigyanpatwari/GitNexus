@@ -676,8 +676,6 @@ function inCallingScope(expression: SyntaxNode): boolean {
       'inner_attribute_item',
       'use_declaration',
       'macro_definition',
-      'break_expression',
-      'continue_expression',
     ]).length === 0
   );
 }

@@ -73,6 +73,7 @@ const EAGER_NODES = new Set([
   'field_expression',
   'index_expression',
   'try_expression',
+  'break_expression',
   'struct_expression',
   'field_initializer_list',
   'field_initializer',
@@ -85,14 +86,25 @@ const EAGER_NODES = new Set([
 const literalBoolean = (node: SyntaxNode | null) =>
   node?.type === 'boolean_literal' ? node.text === 'true' : undefined;
 
-/** An unconditional return prevents evaluation of later expressions in the same sequence. */
+/** `break 'label` leaves only the labeled block it names, so execution continues after that block. */
+function breaksOwnLabel(block: SyntaxNode): boolean {
+  const label = block.firstNamedChild;
+  if (label?.type !== 'label') return false;
+  return block
+    .descendantsOfType('break_expression')
+    .some((jump) => jump.namedChildren.some((child) => child.text === label.text));
+}
+
+/** An unconditional return, break or continue prevents evaluation of later expressions in the same sequence. */
 function exitsExpression(node: SyntaxNode | null): boolean {
   if (!node) return false;
   switch (node.type) {
     case 'return_expression':
+    case 'break_expression':
+    case 'continue_expression':
       return true;
     case 'block':
-      return node.namedChildren.some(exitsExpression);
+      return node.namedChildren.some(exitsExpression) && !breaksOwnLabel(node);
     case 'expression_statement':
     case 'parenthesized_expression':
     case 'else_clause':
