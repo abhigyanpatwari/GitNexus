@@ -1753,7 +1753,9 @@ export const findRegistryEntryByName = (
 // On a cold mirror a detached branch may finish while the primary is still
 // building. Admit its registry entry only with its own generation evidence.
 async function hasPublishedBranch(entry: RegistryEntry): Promise<boolean> {
-  for (const summary of entry.branches ?? []) {
+  if (!Array.isArray(entry.branches)) return false;
+  for (const summary of entry.branches) {
+    if (typeof summary?.branch !== 'string' || !summary.branch) continue;
     const dir = path.join(entry.storagePath, BRANCHES_DIR, branchSlug(summary.branch));
     try {
       if (

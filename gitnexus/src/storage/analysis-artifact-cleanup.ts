@@ -8,6 +8,8 @@ import {
   readLegacyEmbeddingSource,
   readLegacyEmbeddingSourceReceipt,
 } from './legacy-embedding-source.js';
+import { activeDeferredReaders, vectorRetirementLock } from './deferred-vector-readers.js';
+import { acquireFileLock } from './file-lock.js';
 import { logger } from '../core/logger.js';
 
 const GRAPH = /^lbug\.generation\.[a-f0-9]{32}$/;
@@ -26,8 +28,12 @@ export async function reclaimAnalysisArtifacts(
   dropEmbeddings = false,
 ): Promise<void> {
   const warn = log ?? ((message: string) => logger.warn(message));
+  let finishRetirement: (() => Promise<void>) | undefined;
   try {
     const root = await embeddingJobDirectory(directory);
+    if (dropEmbeddings) {
+      finishRetirement = await acquireFileLock(vectorRetirementLock(root), { createParent: false });
+    }
     const entries = await fs.readdir(root, { withFileTypes: true });
     if (entries.some((entry) => entry.name === 'analysis-publication.json')) {
       if (dropEmbeddings) throw new Error('Recover the pending graph before dropping embeddings');
@@ -55,15 +61,12 @@ export async function reclaimAnalysisArtifacts(
       if (!ID.test(id)) throw new Error('Invalid referenced embedding identity');
       jobs.add(id);
     };
-    if (entries.some((entry) => entry.name === 'embedding-readers')) {
-      const { activeDeferredReaders } = await import('./deferred-vector-readers.js');
-      const readers = await activeDeferredReaders(root);
-      if (readers.length && dropEmbeddings)
-        throw new Error('Deferred vector readers are still active');
-      for (const reader of readers) {
-        keepGraph(reader.graph);
-        keepJob(reader.artifact);
-      }
+    const readers = await activeDeferredReaders(root);
+    if (dropEmbeddings && readers.length)
+      throw new Error('Deferred vector readers are still active');
+    for (const reader of readers) {
+      keepGraph(reader.graph);
+      keepJob(reader.artifact);
     }
     keepGraph(metadata.graphPath);
     keepGraph(previousGraph);
@@ -199,5 +202,7 @@ export async function reclaimAnalysisArtifacts(
     warn(
       `Retained analysis artifacts because ownership could not be verified (${(error as Error).message}).`,
     );
+  } finally {
+    await finishRetirement?.();
   }
 }

@@ -16,9 +16,16 @@ export function branchRetirementLock(slot: string): string {
   return path.join(path.dirname(slot), '.retire-' + id);
 }
 
+// Branch deletion also needs to exclude vector readers. Flat slots only drop
+// their contents, so their lock can stay inside the writable slot directory.
+export function vectorRetirementLock(slot: string): string {
+  return path.basename(path.dirname(slot)) === 'branches'
+    ? branchRetirementLock(slot)
+    : path.join(slot, '.retire-vectors');
+}
+
 async function branchIsRetiring(slot: string): Promise<boolean> {
-  if (path.basename(path.dirname(slot)) !== 'branches') return false;
-  const lock = branchRetirementLock(slot);
+  const lock = vectorRetirementLock(slot);
   try {
     await fs.lstat(lock);
   } catch (error) {

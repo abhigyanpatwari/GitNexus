@@ -27,6 +27,8 @@ import {
   sharedMemberGatePath,
 } from '../../src/storage/analysis-slot-lock.js';
 
+import { reclaimAnalysisArtifacts } from '../../src/storage/analysis-artifact-cleanup.js';
+import { writeEmbeddingJobRecord } from '../../src/storage/embedding-job.js';
 import { pinDeferredVector } from '../../src/storage/deferred-vector-readers.js';
 import { removeIdleBranchDirectory } from '../../src/storage/deferred-embedding-snapshot.js';
 
@@ -193,6 +195,42 @@ describe('shared-store logical generations', () => {
       },
     });
   }
+
+  it.each(['flat', 'branch'])(
+    'excludes readers during an explicit vector drop (%s)',
+    async (kind) => {
+      const dir = kind === 'flat' ? slot : path.join(slot, 'branches', 'feature');
+      const meta = readyVectors();
+      const payload = await writeVector(dir);
+      await writeEmbeddingJobRecord(path.dirname(payload), 'job.json', {
+        version: 1,
+        identity: path.basename(path.dirname(payload)),
+      });
+      await saveMeta(dir, meta);
+      const drop = () => reclaimAnalysisArtifacts(dir, meta, undefined, undefined, true);
+      const held = await pinDeferredVector(dir, meta, async () => {});
+      expect(held).toBeDefined();
+      try {
+        await expect(drop()).rejects.toThrow(/readers are still active/);
+        expect(await fs.readFile(payload, 'utf8')).toBe('sealed vector filesystem fixture');
+      } finally {
+        await held?.();
+      }
+      await fs.rmdir(path.join(dir, 'embedding-readers'));
+      const open = vi.fn(async () => {});
+      const remove = fs.rm.bind(fs);
+      vi.spyOn(fs, 'rm').mockImplementation(async (file, opts) => {
+        if (file === payload) {
+          const reader = await pinDeferredVector(dir, meta, open);
+          await reader?.();
+        }
+        return remove(file, opts);
+      });
+      await drop();
+      expect(open).not.toHaveBeenCalled();
+      await expect(fs.stat(payload)).rejects.toMatchObject({ code: 'ENOENT' });
+    },
+  );
 
   it('declines a new reader after branch cleanup finishes scanning pins', async () => {
     const branch = path.join(slot, 'branches', 'feature');
