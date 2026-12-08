@@ -1,4 +1,5 @@
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
+import { goLiteralEnd, isGoLiteralDelimiter } from './type-literals.js';
 
 export function interpretGoImport(captures: CaptureMatch): ParsedImport | null {
   const kind = captures['@import.kind']?.text;
@@ -120,52 +121,79 @@ function endsWithGoKeyword(text: string, keyword: string): boolean {
  * everywhere else: between two words, after a `,`, `;` or `)`, inside a
  * struct's braces, after a channel keyword.
  */
-function gofmtKeepsSpace(before: string, after: string, depth: number): boolean {
+function gofmtKeepsSpace(
+  before: string,
+  text: string,
+  at: number,
+  depth: number,
+  endsWithTypeArguments: (index: number) => boolean,
+): boolean {
   const last = before.charAt(before.length - 1);
-  const next = after.charAt(0);
+  const next = text.charAt(at);
   if (last === '' || next === '') return false;
   if (next === '}') return !'[({'.includes(last);
   if ('[(*.]'.includes(last) || ']),;{'.includes(next)) return false;
-  if (next === '.') return after.startsWith('...');
+  if (next === '.') return text.startsWith('...', at);
   if (next === '[') {
-    if (endsWithGoKeyword(before, 'chan')) return true;
-    if (endsWithGoKeyword(before, 'map')) return false;
-    if (!GO_WORD_CHAR_RE.test(last)) return true;
-    // Inside a signature or struct a name may come before an array or slice
-    // type (`a []T`), whose element follows the `]`; type arguments end the
-    // type (`a Box [int]`, then `,` or `)`).
-    return depth > 0 && !closesTypeArguments(after);
+    return spaceBeforeGoBracket(before, depth, at, endsWithTypeArguments);
   }
   if (next === '(') return !endsWithGoKeyword(before, 'func');
   if (before.endsWith('<-') && !before.endsWith('chan<-')) {
-    return !(after.startsWith('chan') && !GO_WORD_CHAR_RE.test(after.charAt(4)));
+    return !(text.startsWith('chan', at) && !GO_WORD_CHAR_RE.test(text.charAt(at + 4)));
   }
   return !(next === '<' && endsWithGoKeyword(before, 'chan') && !before.endsWith('<-chan'));
 }
 
-/**
- * Whether the brackets `after` opens are a type's arguments: nothing but the
- * end of a parameter, field or type follows their `]`.
- */
-function closesTypeArguments(after: string): boolean {
-  let depth = 0;
-  for (let index = 0; index < after.length; index++) {
-    const char = after.charAt(index);
-    // A string or rune in an array length (`[len("]")]int`) holds no bracket.
-    if (char === '"' || char === "'" || char === '`') {
-      let end = index + 1;
-      while (end < after.length && after.charAt(end) !== char)
-        end += char !== '`' && after.charAt(end) === '\\' ? 2 : 1;
-      index = end;
-      continue;
-    }
-    if (char === '[') depth++;
-    else if (char === ']' && --depth === 0) {
-      const rest = after.slice(index + 1).trimStart();
-      return rest === '' || ',)]};'.includes(rest.charAt(0));
+function spaceBeforeGoBracket(
+  before: string,
+  depth: number,
+  at: number,
+  endsWithTypeArguments: (index: number) => boolean,
+): boolean {
+  if (endsWithGoKeyword(before, 'chan')) return true;
+  if (endsWithGoKeyword(before, 'map')) return false;
+  if (!GO_WORD_CHAR_RE.test(before.charAt(before.length - 1))) return true;
+  // In a signature, an element type follows the brackets in `a [N]T` but
+  // the type ends at the closing bracket in `a Box[T]`.
+  return depth > 0 && !endsWithTypeArguments(at);
+}
+
+const GO_TYPE_LIST_ENDS = new Set([',', ')', ']', '}', ';', '']);
+
+/** Opening brackets whose matching close ends a parameter, field or type. */
+function goTypeArgumentBrackets(text: string): Set<number> {
+  const openings: number[] = [];
+  const result = new Set<number>();
+  for (let index = 0; index < text.length; index++) {
+    const char = text.charAt(index);
+    if (isGoLiteralDelimiter(char)) {
+      index = goLiteralEnd(text, index);
+    } else if (char === '[') {
+      openings.push(index);
+    } else if (char === ']') {
+      const start = openings.pop();
+      const next = nextGoToken(text, index + 1);
+      if (start !== undefined && GO_TYPE_LIST_ENDS.has(text.charAt(next))) result.add(start);
     }
   }
-  return false;
+  return result;
+}
+
+function nextGoToken(text: string, index: number): number {
+  while (index < text.length && GO_SPACE_RE.test(text.charAt(index))) index++;
+  return index;
+}
+
+function goSignatureDepth(depth: number, char: string): number {
+  if (char === '(' || char === '{') return depth + 1;
+  if ((char === ')' || char === '}') && depth > 0) return depth - 1;
+  return depth;
+}
+
+function needsGoChannelSpace(tail: string, next: string): boolean {
+  if (next === '' || GO_SPACE_RE.test(next)) return false;
+  if (tail.endsWith('chan<-')) return endsWithGoKeyword(tail.slice(0, -2), 'chan');
+  return endsWithGoKeyword(tail, 'chan') && '*[('.includes(next);
 }
 
 /**
@@ -189,37 +217,30 @@ export function canonicalGoTypeSpelling(text: string): string {
     out.push(chunk);
     tail = (tail + chunk).slice(-8);
   };
-  // Open parentheses and braces: inside a signature or a struct.
+  // Most spellings have no ambiguous spaced brackets. Match them once on demand.
+  let brackets: Set<number> | undefined;
+  const endsWithTypeArguments = (index: number): boolean => {
+    brackets ??= goTypeArgumentBrackets(source);
+    return brackets.has(index);
+  };
   let depth = 0;
   for (let index = 0; index < source.length; index++) {
     const char = source.charAt(index);
-    // A string or rune (`[len("a  b")]int`) is copied as written.
-    if (char === '"' || char === "'" || char === '`') {
-      let end = index + 1;
-      while (end < source.length && source.charAt(end) !== char)
-        end += char !== '`' && source.charAt(end) === '\\' ? 2 : 1;
+    if (isGoLiteralDelimiter(char)) {
+      const end = goLiteralEnd(source, index);
       write(source.slice(index, end + 1));
       index = end;
       continue;
     }
     if (GO_SPACE_RE.test(char)) {
-      let end = index + 1;
-      while (end < source.length && GO_SPACE_RE.test(source.charAt(end))) end++;
-      if (gofmtKeepsSpace(tail, source.slice(end), depth)) write(' ');
+      const end = nextGoToken(source, index + 1);
+      if (gofmtKeepsSpace(tail, source, end, depth, endsWithTypeArguments)) write(' ');
       index = end - 1;
       continue;
     }
-    if (char === '(' || char === '{') depth++;
-    else if ((char === ')' || char === '}') && depth > 0) depth--;
+    depth = goSignatureDepth(depth, char);
     write(char);
-    const next = source.charAt(index + 1);
-    if (next === '' || GO_SPACE_RE.test(next)) continue;
-    if (
-      (tail.endsWith('chan<-') && endsWithGoKeyword(tail.slice(0, -2), 'chan')) ||
-      (endsWithGoKeyword(tail, 'chan') && '*[('.includes(next))
-    ) {
-      write(' ');
-    }
+    if (needsGoChannelSpace(tail, source.charAt(index + 1))) write(' ');
   }
   return out.join('');
 }
@@ -246,13 +267,9 @@ export function goMapTypeParts(
   let depth = 0;
   for (let index = 3; index < text.length; index++) {
     const char = text[index];
-    // A string or rune in an array length (`[len("]")]int`) holds no bracket.
-    if (char === '"' || char === "'" || char === '`') {
-      let end = index + 1;
-      while (end < text.length && text[end] !== char)
-        end += char !== '`' && text[end] === '\\' ? 2 : 1;
-      if (end >= text.length) return undefined;
-      index = end;
+    if (isGoLiteralDelimiter(char)) {
+      index = goLiteralEnd(text, index);
+      if (index >= text.length) return undefined;
       continue;
     }
     if (char === '[') depth++;
