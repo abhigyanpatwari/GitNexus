@@ -19,6 +19,17 @@ function addUnique(index: Map<string, number | null>, key: string, definition: n
   else if (existing !== definition) index.set(key, null);
 }
 
+/**
+ * A URL a wrapper sends for one call. `flow` names the request of the wrapper
+ * that sends it, the same text for the readings of one call that differ only in
+ * the argument: the position of each request in the wrapper, and of the ones
+ * behind it when the wrapper forwards the argument to another.
+ */
+export interface WrapperRequestUrl {
+  url: string;
+  flow: string;
+}
+
 /** Build target indexes and propagate URL carriers once through each dependency. */
 export function buildFetchWrapperIndex(
   definitions: readonly FetchWrapperDef[],
@@ -26,6 +37,8 @@ export function buildFetchWrapperIndex(
 ): {
   isWrapperCall(call: Pick<FetchWrapperCall, 'filePath' | 'functionName' | 'target'>): boolean;
   urlsForCall(call: FetchWrapperCall): string[];
+  /** The same URLs, each with the request of the wrapper that sends it. */
+  readingsForCall(call: FetchWrapperCall): WrapperRequestUrl[];
 } {
   const configured = new Set(configuredNames);
   const seen = new Set<string>();
@@ -177,31 +190,35 @@ export function buildFetchWrapperIndex(
     input: string,
     active: Set<number>,
     budget: { remaining: number },
-  ): string[] => {
+  ): WrapperRequestUrl[] => {
     index = identityRoot(index);
     if (active.has(index) || active.size >= 32 || --budget.remaining < 0) return [];
     const definition = defs[index];
     // Existing/configured wrappers without string-operation evidence retain
     // their literal path. New facts with an empty list explicitly prove none.
-    if (definition.urlArguments === undefined) return [input];
+    if (definition.urlArguments === undefined) return [{ url: input, flow: '' }];
     active.add(index);
     const evaluate = (expression: FetchUrlExpression): string | undefined =>
       evaluateFetchUrlExpression(expression, input, (callee, argument) =>
         returnedUrl(index, callee, argument, active, budget),
       );
-    const urls = new Set<string>();
-    for (const flow of definition.urlArguments) {
+    // A URL two requests build is one reading, under the request that built it first.
+    const urls = new Map<string, string>();
+    const add = (url: string, flow: string) => {
+      if (!urls.has(url)) urls.set(url, flow);
+    };
+    for (const [position, flow] of definition.urlArguments.entries()) {
       if (--budget.remaining < 0) break;
       const argument = evaluate(flow.argument);
       if (argument === undefined) continue;
-      if (flow.fetch) urls.add(argument);
+      if (flow.fetch) add(argument, `${position}`);
       else if (flow.callee.target.kind === 'member') {
         const group = names.get(flow.callee.callee);
         if (
           configured.has(flow.callee.callee) ||
           (group?.hasWrapper && group.remainingCarriers === 0)
         )
-          urls.add(argument);
+          add(argument, `${position}`);
       } else {
         const target = targetDefinition(
           definition.filePath,
@@ -217,13 +234,16 @@ export function buildFetchWrapperIndex(
             flow.callee.target.kind === 'binding' ||
             flow.callee.target.kind === 'resolved-import'
           )
-            for (const url of urlsForDefinition(target, argument, active, budget)) urls.add(url);
-          else urls.add(argument); // Legacy name-only classification cannot prove a transformation.
-        } else if (configured.has(flow.callee.callee)) urls.add(argument);
+            for (const forwarded of urlsForDefinition(target, argument, active, budget))
+              add(forwarded.url, `${position}.${forwarded.flow}`);
+          else add(argument, `${position}`); // Legacy name-only classification cannot prove a transformation.
+        } else if (configured.has(flow.callee.callee)) add(argument, `${position}`);
       }
     }
     active.delete(index);
-    return urls.size === 0 && configured.has(definition.functionName) ? [input] : [...urls];
+    if (urls.size === 0 && configured.has(definition.functionName))
+      return [{ url: input, flow: '' }];
+    return Array.from(urls, ([url, flow]) => ({ url, flow }));
   };
   const returnedUrl = (
     from: number,
@@ -252,24 +272,27 @@ export function buildFetchWrapperIndex(
     active.delete(target);
     return result;
   };
+  const readingsForCall = (call: FetchWrapperCall): WrapperRequestUrl[] => {
+    if (!isWrapperCall(call)) return [];
+    const index = targetDefinition(call.filePath, call.functionName, call.target);
+    const literal = [{ url: call.fetchURL, flow: '' }];
+    // Configuration explicitly establishes an opaque HTTP sink, including
+    // custom clients whose internals are outside auto-detection's evidence.
+    if (
+      configured.has(call.functionName) &&
+      (index === undefined || index === null || (!defs[index].seed && !carriers.has(index)))
+    )
+      return literal;
+    return index === undefined ||
+      index === null ||
+      (call.target.kind !== 'binding' && call.target.kind !== 'resolved-import')
+      ? literal
+      : urlsForDefinition(index, call.fetchURL, new Set(), { remaining: 256 });
+  };
   return {
     isWrapperCall,
-    urlsForCall: (call) => {
-      if (!isWrapperCall(call)) return [];
-      const index = targetDefinition(call.filePath, call.functionName, call.target);
-      // Configuration explicitly establishes an opaque HTTP sink, including
-      // custom clients whose internals are outside auto-detection's evidence.
-      if (
-        configured.has(call.functionName) &&
-        (index === undefined || index === null || (!defs[index].seed && !carriers.has(index)))
-      )
-        return [call.fetchURL];
-      return index === undefined ||
-        index === null ||
-        (call.target.kind !== 'binding' && call.target.kind !== 'resolved-import')
-        ? [call.fetchURL]
-        : urlsForDefinition(index, call.fetchURL, new Set(), { remaining: 256 });
-    },
+    urlsForCall: (call) => readingsForCall(call).map(({ url }) => url),
+    readingsForCall,
   };
 }
 

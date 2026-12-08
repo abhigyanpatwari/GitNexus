@@ -18,7 +18,10 @@ import type { ParseOutput } from './parse.js';
 import type { ExtractedFetchCall } from '../workers/parse-worker.js';
 import { isTemplateRouteCandidate } from '../utils/template-file.js';
 import { nextjsFileToRouteURL, normalizeFetchURL } from '../route-extractors/nextjs.js';
-import { buildFetchWrapperIndex } from '../route-extractors/fetch-wrapper-index.js';
+import {
+  buildFetchWrapperIndex,
+  type WrapperRequestUrl,
+} from '../route-extractors/fetch-wrapper-index.js';
 import { urlBaseLabel, withUrlBasePath } from '../route-extractors/fetch-url-base.js';
 import { expoFileToRouteURL } from '../route-extractors/expo.js';
 import { phpFileToRouteURL } from '../route-extractors/php.js';
@@ -161,34 +164,35 @@ function readingUnderBase(
 /**
  * The requests a wrapper sends for one call, from the URLs it builds for the
  * argument as written and for the argument under its base path. The wrapper
- * sends one request per URL it builds, so the two lists pair up: the two
- * readings of one request share a site, as those of a direct request do. A
- * URL the base does not change is one reading, and a call without a base has
- * no second list. Lists of different lengths do not pair: every URL of the
- * call then shares one site, which never counts more than the routes linked.
- * A URL only the reading under the base gives carries `base`, as the reading
- * of a direct request does.
+ * sends one request per URL it builds, and each URL names its request, so the
+ * two readings of one request share a site, as those of a direct request do.
+ * A request one reading cannot evaluate is read alone: it never folds another
+ * request of the wrapper into its site. A URL the base does not change is one
+ * reading, and a call without a base has no second list. A URL only the
+ * reading under the base gives carries `base`, as the reading of a direct
+ * request does.
  */
 function requestsOfWrapperCall(
-  written: readonly string[],
-  underBase: readonly string[],
+  written: readonly WrapperRequestUrl[],
+  underBase: readonly WrapperRequestUrl[],
   nextSite: () => number,
   base: string,
 ): { fetchURL: string; site?: number; underBase?: string }[] {
-  if (underBase.length === 0) return written.map((fetchURL) => ({ fetchURL }));
-  const based = new Set(underBase.filter((fetchURL) => !written.includes(fetchURL)));
+  if (underBase.length === 0) return written.map(({ url }) => ({ fetchURL: url }));
+  const writtenUrls = new Set(written.map(({ url }) => url));
   // The reading under the base names it, as for a direct request.
   const reading = (fetchURL: string, site: number) =>
-    based.has(fetchURL) ? { fetchURL, site, underBase: base } : { fetchURL, site };
-  if (underBase.length !== written.length) {
+    writtenUrls.has(fetchURL) ? { fetchURL, site } : { fetchURL, site, underBase: base };
+  const counterpart = new Map(underBase.map(({ flow, url }) => [flow, url]));
+  const requests = written.flatMap(({ flow, url }) => {
+    const other = counterpart.get(flow);
+    counterpart.delete(flow);
+    if (other === undefined || other === url) return [{ fetchURL: url }];
     const site = nextSite();
-    return [...new Set([...written, ...underBase])].map((fetchURL) => reading(fetchURL, site));
-  }
-  return written.flatMap((fetchURL, index) => {
-    if (underBase[index] === fetchURL) return [{ fetchURL }];
-    const site = nextSite();
-    return [reading(fetchURL, site), reading(underBase[index], site)];
+    return [reading(url, site), reading(other, site)];
   });
+  for (const url of counterpart.values()) requests.push(reading(url, nextSite()));
+  return requests;
 }
 
 /** Per-phase memoization for immutable source inputs. Undefined is a cached result too. */
@@ -703,7 +707,9 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
         // A wrapper transforms what it is given, so it is given both readings.
         const based = readingUnderBase(call);
         const readings = based ? [call, { ...call, fetchURL: based.fetchURL }] : [call];
-        const [written, underBase = []] = readings.map((reading) => wrappers.urlsForCall(reading));
+        const [written, underBase = []] = readings.map((reading) =>
+          wrappers.readingsForCall(reading),
+        );
         if (written.length + underBase.length === 0 && !wrappers.isWrapperCall(call))
           unprovenCalls.push(...readings);
         const requests = requestsOfWrapperCall(

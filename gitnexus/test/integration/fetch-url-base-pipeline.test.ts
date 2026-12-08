@@ -27,6 +27,7 @@ app.get('/api/tags', (req, res) => res.json({ tags: [] }));
 app.get('/api/teams', (req, res) => res.json({ teams: [] }));
 app.get('/api/reports/:id', (req, res) => res.json({ report: null }));
 app.get('/api/v1/users', (req, res) => res.json({ users: [] }));
+app.get('/api/v1/twice', (req, res) => res.json({ ok: true }));
 app.get('/api/audit', (req, res) => res.json({ entries: [] }));
 app.post('/api/ext/sync', (req, res) => res.json({ ok: true }));
 app.get('/api/invoices', (req, res) => res.json({ invoices: [] }));
@@ -211,6 +212,19 @@ const SOURCES: Record<string, string> = {
     "import { retrying } from './retry';\nexport const retryLiteral = () => retrying('/api/v1/retried');\n",
   'web/src/retry-base.js':
     "import { retrying } from './retry';\nconst V1 = '/api/v1';\nexport const retryUnderBase = () => retrying(`${V1}/retried`);\n",
+  // Two requests to one route: one is read only when the wrapper knows how its
+  // URL opens, the other whatever the URL is.
+  'web/src/twice.js': [
+    'export function twice(url) {',
+    "  fetch(url.startsWith('/') ? url : `/${url}`);",
+    "  return fetch(url + '?retry=1');",
+    '}',
+    '',
+  ].join('\n'),
+  'web/src/twice-literal.js':
+    "import { twice } from './twice';\nexport const twiceLiteral = () => twice('/api/v1/twice');\n",
+  'web/src/twice-base.js':
+    "import { twice } from './twice';\nconst V1 = '/api/v1';\nexport const twiceUnderBase = () => twice(`${V1}/twice`);\n",
   // A wrapper that reads its URL only when it knows how the URL opens.
   'web/src/rooted.js': [
     'export function rooted(url) {',
@@ -399,6 +413,15 @@ describe('a request URL that opens with a base constant', () => {
     // Two requests that reach one route are two requests still.
     for (const file of ['web/src/retry-literal.js', 'web/src/retry-base.js']) {
       expect(routesOf(file)).toEqual(['Route:GET /api/v1/retried']);
+      expect(fetchCountsOf(file)).toEqual(['fetches:2']);
+    }
+  });
+
+  it('counts each request of a wrapper that one reading cannot evaluate', () => {
+    // A request the wrapper reads only when it knows how the URL opens does not
+    // fold the wrapper's other request into it: two requests, as when the URL is a literal.
+    for (const file of ['web/src/twice-literal.js', 'web/src/twice-base.js']) {
+      expect(routesOf(file)).toEqual(['Route:GET /api/v1/twice']);
       expect(fetchCountsOf(file)).toEqual(['fetches:2']);
     }
   });

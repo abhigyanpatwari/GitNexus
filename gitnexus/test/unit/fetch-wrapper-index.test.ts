@@ -576,6 +576,36 @@ describe('composed URL compatibility (#2858)', () => {
     ).toEqual(['/api/items']);
   });
 
+  it('names the request of the wrapper that sends each URL, through a forwarder as well', () => {
+    const twice = definition('twice', {
+      seed: true,
+      forwardsUrl: true,
+      urlArguments: [
+        { callee: sink, fetch: true, argument: { kind: 'concat', parts: ['/a', parameter] } },
+        { callee: sink, fetch: true, argument: { kind: 'concat', parts: ['/b', parameter] } },
+      ],
+    });
+    const outer = definition('outer', {
+      functionName: 'outer',
+      urlArguments: [
+        { callee: sink, fetch: true, argument: parameter },
+        { callee: ref('twice'), fetch: false, argument: parameter },
+      ],
+    });
+    const index = buildFetchWrapperIndex([twice, outer]);
+
+    expect(index.readingsForCall(call({ kind: 'binding', bindingId: 'twice' }, 'twice'))).toEqual([
+      { url: '/a/api/items', flow: '0' },
+      { url: '/b/api/items', flow: '1' },
+    ]);
+    // The URL `outer` sends itself, then the two its forward to `twice` sends.
+    expect(index.readingsForCall(call({ kind: 'binding', bindingId: 'outer' }, 'outer'))).toEqual([
+      { url: '/api/items', flow: '0' },
+      { url: '/a/api/items', flow: '1.0' },
+      { url: '/b/api/items', flow: '1.1' },
+    ]);
+  });
+
   it('keeps explicitly configured seed wrappers opaque when their URL is unreadable', () => {
     const index = buildFetchWrapperIndex(
       [
