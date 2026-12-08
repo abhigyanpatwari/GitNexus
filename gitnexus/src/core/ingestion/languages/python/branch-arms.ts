@@ -630,7 +630,7 @@ function assignmentStatement(block: SyntaxNode, target: SyntaxNode): SyntaxNode 
       if (statement.type !== 'expression_statement') continue;
       const assignment = statement.firstNamedChild;
       const left = assignment?.type === 'assignment' ? assignment.childForFieldName('left') : null;
-      if (left !== null) targets.set(left.id, assignment!);
+      if (left !== null) targets.set(left.id, assignment);
     }
     blocks.set(block.id, targets);
     assignments = targets;
@@ -953,8 +953,8 @@ function contextlibScopes(root: SyntaxNode): ReadonlyMap<number, ContextlibScope
     'import_from_statement',
   ])) {
     const start = node.startIndex;
-    while (path.length > 1 && path.at(-1)!.end <= start) path.pop();
-    const parent = path.at(-1)!;
+    while (path.length > 1 && path.at(-1).end <= start) path.pop();
+    const parent = path.at(-1);
     if (node.type !== 'class_definition' && node.type !== 'function_definition') {
       scopes.set(node.id, parent);
       continue;
@@ -973,6 +973,15 @@ interface ContextlibImport {
   readonly binds: ContextlibBinding['binds'];
 }
 
+/** A module import binds its leading package name or its explicit alias. */
+function contextlibModuleImport(
+  name: string | undefined,
+  source: string | undefined,
+): ContextlibImport | undefined {
+  if (name === undefined) return undefined;
+  return { name, binds: source === 'contextlib' ? 'modules' : 'other' };
+}
+
 /** The local spelling introduced by one import clause. */
 function contextlibImport(imported: CaptureMatch): ContextlibImport | undefined {
   const kind = imported['@import.kind']?.text;
@@ -981,15 +990,12 @@ function contextlibImport(imported: CaptureMatch): ContextlibImport | undefined 
   const alias = imported['@import.alias']?.text;
   if (kind === 'plain') {
     const head = name?.split('.')[0];
-    if (head === undefined) return undefined;
-    return { name: head, binds: head === 'contextlib' ? 'modules' : 'other' };
+    return contextlibModuleImport(head, head);
   }
   if (kind === 'wildcard') {
     return source === 'contextlib' ? { name: 'suppress', binds: 'suppress' } : undefined;
   }
-  if (kind === 'aliased' && alias !== undefined) {
-    return { name: alias, binds: source === 'contextlib' ? 'modules' : 'other' };
-  }
+  if (kind === 'aliased') return contextlibModuleImport(alias, source);
   if (kind !== 'from' && kind !== 'from-alias') return undefined;
   const bound = kind === 'from' ? name : alias;
   if (bound === undefined) return undefined;
@@ -1057,7 +1063,7 @@ function contextlibBindings(tree: Parser.Tree): ContextlibBindings {
         binds,
         start: node.startIndex,
         site: node,
-        owner: pythonWrittenScope(scopes.get(node.id)!.node, name),
+        owner: pythonWrittenScope(scopes.get(node.id).node, name),
       });
     }
     for (const identifier of root.descendantsOfType('identifier')) {
@@ -1094,15 +1100,51 @@ function inImport(identifier: SyntaxNode): boolean {
   );
 }
 
+const lastContextlibPosition = new WeakMap<readonly ContextlibBinding[], number>();
+
+/** First binding strictly before the use in a newest-first list. Uses interleaved
+ * with imports in source order usually move to the neighboring binding. */
+function firstPriorBinding(
+  entries: readonly ContextlibBinding[],
+  start: number,
+  last: number,
+): number {
+  const end = Math.min(entries.length, last + 1);
+  for (let i = Math.max(0, last - 1); i <= end; i++) {
+    if ((entries[i - 1]?.start ?? Infinity) >= start && (entries[i]?.start ?? -Infinity) < start) {
+      return i;
+    }
+  }
+  // Other traversal orders can skip any number of bindings.
+  let low = 0;
+  let high = entries.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (entries[middle].start >= start) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
 /** Walk back through conditional bindings until a certain binding replaces all earlier ones. */
 function mayHoldContextlibBinding(
   entries: readonly ContextlibBinding[],
   kind: 'modules' | 'suppress',
   node: SyntaxNode,
-  active: (entry: ContextlibBinding) => boolean,
+  before?: number,
 ): boolean {
-  for (const entry of entries) {
-    if (!active(entry)) continue;
+  let first = 0;
+  if (before !== undefined) {
+    first = firstPriorBinding(
+      entries,
+      before,
+      lastContextlibPosition.get(entries) ?? entries.length,
+    );
+    lastContextlibPosition.set(entries, first);
+  }
+  for (let i = first; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.end !== undefined && (before === undefined || entry.end <= before)) continue;
     if (entry.binds === kind) return true;
     if (!mayBeSkipped(entry, node)) return false;
   }
@@ -1114,21 +1156,16 @@ function contextlibNamesAt(node: SyntaxNode, kind: 'modules' | 'suppress', name:
   const { byName, scopes } = contextlibBindings(node.tree);
   const owners = byName.get(name);
   if (owners === undefined) return false;
-  const site = scopes.get(node.id)!;
+  const site = scopes.get(node.id);
   let owner: ContextlibScope | undefined = site;
   while (owner?.node != null && !owners.has(owner.node.id)) owner = owner.enclosingFunction;
   const entries = owners.get(owner?.node?.id ?? node.tree.rootNode.id);
   if (entries === undefined) return false;
   // An except target expires when its handler ends. Module imports written after a
   // function definition may already be in effect when the function runs.
-  const start = node.startIndex;
-  const before = (entry: ContextlibBinding) =>
-    entry.start < start && (entry.end === undefined || entry.end > start);
-  if (mayHoldContextlibBinding(entries, kind, node, before)) return true;
+  if (mayHoldContextlibBinding(entries, kind, node, node.startIndex)) return true;
   return (
-    owner?.node == null &&
-    insideFunction(site) &&
-    mayHoldContextlibBinding(entries, kind, node, (entry) => entry.end === undefined)
+    owner?.node == null && insideFunction(site) && mayHoldContextlibBinding(entries, kind, node)
   );
 }
 
