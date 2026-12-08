@@ -1806,7 +1806,7 @@ interface PhpBranchMemo {
   readonly ifArms: Map<number, PhpIfArms>;
   readonly ends: Map<number, boolean>;
   readonly firstJumps: Map<number, number>;
-  readonly finalWrites: Map<string, SyntaxNode | null>;
+  readonly finalWrites: Map<number, ReadonlyMap<string, SyntaxNode>>;
   readonly constructions: Map<string, string | null>;
 }
 
@@ -2391,13 +2391,26 @@ function phpEndsWithWrite(
 
 /** The last statement of `arm` that writes the variable `name`, if any. */
 function phpFinalWrite(arm: SyntaxNode, name: string, memo: PhpBranchMemo): SyntaxNode | null {
-  return memoized(memo.finalWrites, `${arm.id}:${name}`, () => {
+  const finalWrites = memoized(memo.finalWrites, arm.id, () => {
+    const byName = new Map<string, SyntaxNode>();
     const statements =
       arm.type === 'compound_statement' || arm.type === 'colon_block' ? arm.namedChildren : [arm];
-    let last: SyntaxNode | null = null;
-    for (const statement of statements) if (phpWritesVariable(statement, name)) last = statement;
-    return last;
+    for (const statement of statements) collectPhpStatementWrites(statement, byName);
+    return byName;
   });
+  return finalWrites.get(name) ?? null;
+}
+
+/** Index every name written by this statement in one traversal, including nested branches. */
+function collectPhpStatementWrites(statement: SyntaxNode, byName: Map<string, SyntaxNode>): void {
+  const pending = [statement];
+  while (pending.length) {
+    const node = pending.pop()!;
+    if (PHP_CALLABLE_BOUNDARIES.has(node.type)) continue;
+    if (node.type === 'variable_name' && phpWritesVariable(node, node.text))
+      byName.set(node.text, statement);
+    for (const child of node.namedChildren) pending.push(child);
+  }
 }
 
 /** Nodes between a written variable and the statement that writes it. */
