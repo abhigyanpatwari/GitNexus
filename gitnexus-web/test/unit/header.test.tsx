@@ -100,11 +100,14 @@ function makeRepo(index: number): BackendRepo {
 
 // Latest finished job per repo for the polled snapshot; tests set it as needed.
 let latestOutcomes: AnalyzeOutcome[] = [];
+let hasFocus: ReturnType<typeof vi.spyOn>;
 
 describe('Header', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     latestOutcomes = [];
+    // jsdom only reports focus after an element is focused; tests run focused.
+    hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
     vi.mocked(fetchActiveAnalyzeJobs).mockResolvedValue([]);
     // The hook polls the full snapshot; tests script its running jobs through
     // fetchActiveAnalyzeJobs and its outcomes through latestOutcomes.
@@ -115,6 +118,7 @@ describe('Header', () => {
   });
 
   afterEach(() => {
+    hasFocus.mockRestore();
     vi.unstubAllGlobals();
     // Reset the URL mutated by the delete handler's hygiene pass.
     window.history.replaceState(null, '', '/');
@@ -653,6 +657,23 @@ describe('Header', () => {
       }
     });
 
+    it('polls only while its window has focus, and catches up on focus', async () => {
+      vi.useFakeTimers();
+      hasFocus.mockReturnValue(false);
+      render(<Header availableRepos={repos()} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /reels/i }));
+      await act(() => vi.advanceTimersByTimeAsync(ACTIVE_ANALYZE_POLL_MS * 3));
+      expect(fetchActiveAnalyzeJobs).not.toHaveBeenCalled();
+
+      hasFocus.mockReturnValue(true);
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(fetchActiveAnalyzeJobs).toHaveBeenCalledTimes(1);
+    });
+
     it('pauses polling for Retry-After when rate-limited, then recovers', async () => {
       vi.useFakeTimers();
       vi.mocked(fetchActiveAnalyzeJobs)
@@ -689,6 +710,37 @@ describe('Header', () => {
 
       expect(getAnalyzeStatus).not.toHaveBeenCalled();
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    it('keeps a 409 alert when an empty poll sent before it lands afterwards', async () => {
+      vi.useFakeTimers();
+      // The first poll is sent before another tab starts a job and answers
+      // only after this tab's 409 is shown.
+      let answerFirstPoll: (value: {
+        jobs: ActiveAnalyzeJob[];
+        latest: AnalyzeOutcome[];
+      }) => void = () => {};
+      vi.mocked(fetchAnalyzeJobs)
+        .mockImplementationOnce(() => new Promise((resolve) => (answerFirstPoll = resolve)))
+        .mockResolvedValue({ jobs: [runningJob()], latest: [] });
+      vi.mocked(fetchActiveAnalyzeJobs).mockResolvedValue([runningJob()]);
+      vi.mocked(startAnalyze).mockRejectedValue(
+        new BackendError('Analysis already in progress (job job-running)', 409, 'client'),
+      );
+      render(<Header availableRepos={repos()} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /reels/i }));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      fireEvent.click(screen.getByTitle('Re-analyze repo-1'));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+
+      await act(async () => {
+        answerFirstPoll({ jobs: [], latest: [] });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(screen.getByRole('alert')).toBeInTheDocument();
     });
 
     it('describes a terminal worker holding the slot as stopping', async () => {

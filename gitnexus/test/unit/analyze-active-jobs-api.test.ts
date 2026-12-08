@@ -10,6 +10,7 @@ import { EventEmitter } from 'node:events';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { isTerminalJobStatus, type JobManager } from '../../src/server/analyze-job.js';
 import { publicRepoId } from '../../src/server/public-repo-id.js';
+import { getCloneDir } from '../../src/server/git-clone.js';
 
 const captured = vi.hoisted(() => ({
   managers: [] as JobManager[],
@@ -56,6 +57,11 @@ vi.mock('../../src/server/grep-scan.js', () => ({
   runGrepScanInWorker: vi.fn(async () => ({ results: [], timedOut: false })),
 }));
 vi.mock('../../src/server/sse-progress.js', () => ({ mountSSEProgress: vi.fn() }));
+// A clone that never finishes, so a URL job stays in its cloning phase.
+vi.mock('../../src/server/git-clone.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/server/git-clone.js')>()),
+  cloneOrPull: vi.fn(() => new Promise(() => {})),
+}));
 vi.mock('../../src/server/analyze-job.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/server/analyze-job.js')>();
   return {
@@ -268,6 +274,38 @@ describe('GET /api/analyze', () => {
     expect(res.body).toMatchObject({ id: job.id, repoId: publicRepoId('/tmp/status-repo-id') });
     expect(res.body).not.toHaveProperty('repoPath');
     expect(JSON.stringify(res.body)).not.toContain('/tmp/status-repo-id');
+  });
+
+  it('gives a URL job its repo ID while it is still cloning', async () => {
+    const layer = app.router.stack.find(
+      (item: any) => item.route?.path === '/api/analyze' && item.route.methods?.post,
+    );
+    const handler = layer.route.stack.at(-1).handle;
+    const res = {
+      statusCode: 200,
+      body: undefined as any,
+      status(code: number) {
+        this.statusCode = code;
+        return this;
+      },
+      json(body: unknown) {
+        this.body = body;
+        return this;
+      },
+    };
+
+    await handler(
+      { body: { url: 'https://github.com/acme/clone-badge' }, headers: {} } as express.Request,
+      res as unknown as express.Response,
+      vi.fn(),
+    );
+    expect(res.statusCode).toBe(202);
+    await vi.waitFor(() => expect(invokeList().body.jobs[0]?.status).toBe('cloning'));
+
+    expect(invokeList().body.jobs[0]).toMatchObject({
+      repoName: 'clone-badge',
+      repoId: publicRepoId(getCloneDir('clone-badge')),
+    });
   });
 
   it('never exposes the repo URL, path or branch', () => {

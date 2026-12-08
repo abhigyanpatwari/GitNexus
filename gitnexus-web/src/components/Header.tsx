@@ -80,7 +80,12 @@ export const Header = ({
   const [showAnalyzer, setShowAnalyzer] = useState(false);
   const [reanalyzing, setReanalyzing] = useState<string | null>(null); // repo identity being re-analyzed
   const [deleteError, setDeleteError] = useState<string | null>(null); // surfaced when a delete is rejected (e.g. origin-blocked 403)
-  const [analyzeError, setAnalyzeError] = useState<{ message: string; busy: boolean } | null>(null);
+  // `at`: when the error was shown; a busy (409) alert clears only on a poll sent after it.
+  const [analyzeError, setAnalyzeError] = useState<{
+    message: string;
+    busy: boolean;
+    at: number;
+  } | null>(null);
   const [reanalyzeProgress, setReanalyzeProgress] = useState<JobProgress | null>(null);
   const reanalyzeSseRef = useRef<AbortController | null>(null);
   const repoDropdownRef = useRef<HTMLDivElement>(null);
@@ -113,7 +118,11 @@ export const Header = ({
 
   // Server-side analyze jobs, polled while the switcher is open (#1584). The
   // server runs one job at a time, so any running job blocks a new analyze.
-  const { jobs: runningJobs, readyRepoIds } = useActiveAnalyzeJobs(isRepoDropdownOpen, () => {
+  const {
+    jobs: runningJobs,
+    jobsAsOf,
+    readyRepoIds,
+  } = useActiveAnalyzeJobs(isRepoDropdownOpen, () => {
     fetchRepos()
       .then((repos) => onReposChanged?.(repos))
       .catch(() => {});
@@ -121,10 +130,11 @@ export const Header = ({
   const analyzeBlocked = !!reanalyzing || runningJobs.length > 0;
 
   useEffect(() => {
-    if (runningJobs.length === 0) {
-      setAnalyzeError((error) => (error?.busy ? null : error));
-    }
-  }, [runningJobs]);
+    if (runningJobs.length > 0) return;
+    // An empty list from a poll sent before the 409 says nothing about the job
+    // that caused it, so only a later poll clears the busy alert.
+    setAnalyzeError((error) => (error?.busy && jobsAsOf > error.at ? null : error));
+  }, [runningJobs, jobsAsOf]);
 
   // Handle clicking outside search or repo dropdown to close them
   useEffect(() => {
@@ -371,6 +381,7 @@ export const Header = ({
                                         setAnalyzeError({
                                           message: await formatAnalyzeStartError(err, t),
                                           busy: err instanceof BackendError && err.status === 409,
+                                          at: Date.now(),
                                         });
                                       }
                                     }}

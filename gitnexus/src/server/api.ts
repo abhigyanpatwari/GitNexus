@@ -2051,6 +2051,9 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
 
               jobManager.updateJob(job.id, {
                 status: 'cloning',
+                // The clone target is known now, so the job has a repo ID (and
+                // a re-analyzed repo its switcher badge) for the whole clone.
+                repoPath: targetPath,
                 // url+branch: same value as registryName (dir basename), not
                 // the extractWebRepoName stem used only as getCloneDir's first arg.
                 repoName: analyzeBranch ? path.basename(targetPath) : repoName,

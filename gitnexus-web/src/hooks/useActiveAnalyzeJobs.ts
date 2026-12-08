@@ -6,7 +6,10 @@ import {
   type ActiveAnalyzeJob,
 } from '../services/backend-client';
 
-/** `GET /api/analyze` allows 60 requests/min per IP; 3s is 20/min for the visible tab. */
+/**
+ * `GET /api/analyze` allows 60 requests/min per IP. Only the focused window
+ * polls, so a browser makes 20/min at 3s however many tabs are open.
+ */
 export const ACTIVE_ANALYZE_POLL_MS = 3_000;
 
 /** Pause after a 429 that carries no Retry-After: the limiter's window length. */
@@ -24,6 +27,9 @@ const RATE_LIMIT_FALLBACK_MS = 60_000;
 export function useActiveAnalyzeJobs(enabled: boolean, onJobComplete?: () => void) {
   const [jobs, setJobs] = useState<ActiveAnalyzeJob[]>([]);
   const [readyRepoIds, setReadyRepoIds] = useState<string[]>([]);
+  // When the poll behind `jobs` was sent, so callers can tell a snapshot that
+  // predates an event (e.g. a 409) from one taken after it.
+  const [jobsAsOf, setJobsAsOf] = useState(0);
   const onJobCompleteRef = useRef(onJobComplete);
   onJobCompleteRef.current = onJobComplete;
   const seenRef = useRef<ActiveAnalyzeJob[]>([]);
@@ -73,11 +79,13 @@ export function useActiveAnalyzeJobs(enabled: boolean, onJobComplete?: () => voi
     };
 
     const poll = async () => {
-      // Background tabs skip polling so several open tabs stay under the route's
-      // per-IP limit; the visible tab catches up on its next tick.
-      if (inFlight || document.hidden || Date.now() < pausedUntilRef.current) return;
+      // Only the focused window polls, so several open tabs or windows stay
+      // under the route's per-IP limit; a window catches up when it regains focus.
+      if (inFlight || document.hidden || !document.hasFocus()) return;
+      if (Date.now() < pausedUntilRef.current) return;
       inFlight = true;
       try {
+        const requestedAt = Date.now();
         const snapshot = await fetchAnalyzeJobs().catch((err) => {
           // On a 429, wait out the server's Retry-After instead of polling into
           // the limit again; the first poll after it refreshes the state.
@@ -108,6 +116,7 @@ export function useActiveAnalyzeJobs(enabled: boolean, onJobComplete?: () => voi
         seenRef.current = current;
         unconfirmedRef.current = [];
         setJobs(current);
+        setJobsAsOf(requestedAt);
         // A job that left the list either completed or failed; look it up in
         // case the server's snapshot can't place it (no repo ID yet).
         const results = await Promise.allSettled(finished.map((job) => getAnalyzeStatus(job.id)));
@@ -134,14 +143,17 @@ export function useActiveAnalyzeJobs(enabled: boolean, onJobComplete?: () => voi
       }
     };
 
-    void poll();
-    const timer = setInterval(() => void poll(), ACTIVE_ANALYZE_POLL_MS);
+    const pollNow = () => void poll();
+    pollNow();
+    const timer = setInterval(pollNow, ACTIVE_ANALYZE_POLL_MS);
+    window.addEventListener('focus', pollNow);
     return () => {
       cancelled = true;
       clearInterval(timer);
+      window.removeEventListener('focus', pollNow);
       setJobs([]);
     };
   }, [enabled]);
 
-  return { jobs, readyRepoIds };
+  return { jobs, jobsAsOf, readyRepoIds };
 }
