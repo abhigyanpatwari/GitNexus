@@ -48,7 +48,9 @@ function visibleRegions(owner: SyntaxNode, identifier: SyntaxNode): BindingRegio
     (child) => child.type === 'else' || child.type === '{' || child.type === ':',
   );
   const end = delimiter?.previousSibling;
-  return end && end.endIndex >= start.endIndex ? [{ start, end }, ...ordinary] : ordinary;
+  if (!end) return ordinary;
+  if (end.endIndex < start.endIndex) return ordinary;
+  return [{ start, end }, ...ordinary];
 }
 
 const BINDERS = new Set([
@@ -134,7 +136,11 @@ function masksParameter(node: SyntaxNode, name: string): boolean {
 }
 
 function seesParameter(owner: SyntaxNode, body: SyntaxNode, name: string): boolean {
-  for (let node: SyntaxNode | null = owner; node && node.id !== body.id; node = node.parent) {
+  for (
+    let node: SyntaxNode | null = owner;
+    node !== null && node.id !== body.id;
+    node = node.parent
+  ) {
     if (masksParameter(node, name) || precedingBinding(node, name)) return false;
     if (node.id !== owner.id && BINDERS.has(node.type) && headerBinds(node, name)) return false;
   }
