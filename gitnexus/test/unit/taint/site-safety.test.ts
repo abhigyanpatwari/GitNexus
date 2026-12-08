@@ -99,6 +99,9 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
     { writes: [{ binding: 0, end: 1, property: 'body', tail: [false] }] },
     { simpleCondition: 'true' },
     { calls: [[0, -1]] },
+    { keys: 'invalid' },
+    { keys: [['"oth\\x65r"']] },
+    { keys: [['"oth\\x65r"', 42]] },
   ])('rejects malformed barrier facts on a statement without sites', (barrier) => {
     const cfg = cfgOf('function f(req) { const other = req; }');
     const stmt = cfg.blocks.flatMap((block) => block.statements ?? []).find((s) => !s.sites);
