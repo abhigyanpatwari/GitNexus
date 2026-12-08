@@ -167,32 +167,94 @@ def manager_after_store(p: A, flag):
     return p.mark()
 
 
+def terminal_if(p: A, flag):
+    for _ in range(2):
+        value = p.mark()
+        p = B()
+        if flag: return value
+        else: return value
+
+
+def terminal_finally(p: A):
+    for _ in range(2):
+        value = p.mark()
+        p = B()
+        try: pass
+        finally: return value
+
+
+def mixed_exits(p: A, flag):
+    for _ in range(2):
+        value = p.mark()
+        p = B()
+        if flag: return value
+        else: break
+    return value
+
+
+def one_element(p: A):
+    for _ in [0]:
+        value = p.mark()
+        p = B()
+    return value
+
+
+def splat(p: A, xs):
+    seen = []
+    for _ in [*xs]:
+        seen.append(p.mark())
+        p = B()
+    return ''.join(seen)
+
+
+def first_iteration(p: A):
+    for i in range(2):
+        if i == 0: value = p.mark()
+        p = B()
+    return value
+
+
+def rebound_range(p: A, range):
+    seen = []
+    for i in range(2):
+        if i == 0: seen.append(p.mark())
+        p = B()
+    return ''.join(seen)
+
+
+def repeatable(p: A, flag):
+    seen = []
+    for _ in range(2):
+        seen.append(p.mark())
+        p = B()
+        if flag: return ''.join(seen)
+    return ''.join(seen)
+
+
 if __name__ == '__main__':
     cases = (
-        (skipped_and, [()], ['A']),
-        (taken_and, [()], ['B']),
-        (skipped_or, [()], ['A']),
-        (taken_or, [()], ['B']),
-        (zero_imaginary, [()], ['A']),
-        (empty_string, [()], ['A']),
-        (nonempty_string, [()], ['B']),
+        (skipped_and, [()], ['A']), (taken_and, [()], ['B']),
+        (skipped_or, [()], ['A']), (taken_or, [()], ['B']),
+        (zero_imaginary, [()], ['A']), (empty_string, [()], ['A']), (nonempty_string, [()], ['B']),
         (walrus_rhs, [()], ['A']),
-        (skipped_ternary, [()], ['A']),
-        (taken_else, [()], ['B']),
+        (skipped_ternary, [()], ['A']), (taken_else, [()], ['B']),
         (uncertain_and, [(False,), (True,)], ['A', 'B']),
         (uncertain_ternary, [(False,), (True,)], ['A', 'B']),
         (same_conditional, [(False,), (True,)], ['A', 'A']),
         (taken_guard, [(False,), (True,)], ['skipped', 'B']),
         (settled_ternary, [(False,), (True,)], ['B', 'B']),
-        (guard_captures, [()], ['B']),
-        (later_case_guard, [()], ['B']),
-        (guard_keeps_parameter, [([],), ([B()],)], ['A', 'matched']),
+        (guard_captures, [()], ['B']), (later_case_guard, [()], ['B']), (guard_keeps_parameter, [([],), ([B()],)], ['A', 'matched']),
         (guard_undecided, [([], True), ([B()], False), ([B()], True)], ['A', 'B', 'matched']),
         (manager, [(False,), (True,)], ['B', 'A']),
         (manager_value, [(Ignore(), False), (Ignore(), True)], ['B', 'A']),
         (manager_propagates, [(False,)], ['B']),
         (manager_ctor, [(False,), (True,)], ['Fallible', 'A']),
         (manager_after_store, [(False,), (True,)], ['B', 'B']),
+        (terminal_if, [(False,), (True,)], ['A', 'A']), (terminal_finally, [()], ['A']),
+        (mixed_exits, [(False,), (True,)], ['A', 'A']),
+        (one_element, [()], ['A']), (splat, [([],), ([0, 0],)], ['', 'AB']),
+        (first_iteration, [()], ['A']), (rebound_range, [(lambda _: [0, 0],)], ['AB']),
+        (repeatable, [(False,), (True,)], ['AB', 'A']),
     )
     for function, inputs, expected in cases:
         actual = [function(A(), *args) for args in inputs]

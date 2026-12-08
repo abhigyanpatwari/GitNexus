@@ -368,19 +368,25 @@ def f(l: A, c):
     l.m()
 `;
     const lines = source.split('\n');
-    // Resume ranges are 1-based.
-    const whileLine = lines.findIndex((line) => line.includes('while c:')) + 1;
-    const bodyLine = whileLine + 1;
+    const headerIndex = lines.indexOf('    while c:');
+    const tailIndex = lines.lastIndexOf(`        ${tail}`);
+    // A resumed takeover starts at the end of its captured node. The loop
+    // keyword and the body's last statement end at distinct coordinates.
+    const top = `${headerIndex + 1}:${lines[headerIndex]!.indexOf('while') + 'while'.length}`;
+    const join = `${tailIndex + 1}:${lines[tailIndex]!.length}`;
     const starts = emitPythonScopeCaptures(source, 'jump.py')
       .filter((match) => match['@type-binding.untyped'] !== undefined)
-      .map((match) => match['@type-binding.resume']?.range.startLine);
+      .flatMap((match) => {
+        const range = match['@type-binding.resume']?.range;
+        return range ? [`${range.endLine}:${range.endCol}`] : [];
+      });
     // After the loop body (the loop's join), and from its top after a
     // `continue` or, past a swallowed raise, a body that runs on to its end:
     // a `break` that runs leaves the loop, but one that a raise before it
     // (here from `g()`, after the rebinding) skips does not, and `suppress`
     // swallows that raise.
-    expect(starts).toContain(bodyLine);
-    expect(starts.includes(whileLine)).toBe(
+    expect(starts).toContain(join);
+    expect(starts.includes(top)).toBe(
       jump === 'continue' || (tail === 'pass' && header.startsWith('with')),
     );
   });

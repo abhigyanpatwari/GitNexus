@@ -23,6 +23,11 @@ const expected = [
   ['guard_keeps_parameter', 'A'],
   ['manager_propagates', 'B'],
   ['manager_after_store', 'B'],
+  ['terminal_if', 'A'],
+  ['terminal_finally', 'A'],
+  ['mixed_exits', 'A'],
+  ['one_element', 'A'],
+  ['first_iteration', 'A'],
 ];
 const ambiguous = [
   'uncertain_and',
@@ -31,6 +36,9 @@ const ambiguous = [
   'manager',
   'manager_value',
   'manager_ctor',
+  'splat',
+  'rebound_range',
+  'repeatable',
 ];
 const unresolvedReceivers = new Set(['manager', 'manager_value']);
 

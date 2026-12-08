@@ -397,3 +397,64 @@ function externalWrites(root: SyntaxNode): ExternalWrites {
   writesByTree.set(root.tree, writes);
   return writes;
 }
+
+interface LiteralRange {
+  readonly first: number;
+  readonly single: boolean;
+}
+
+function literalRange(iterable: SyntaxNode): LiteralRange | undefined {
+  if (iterable.type !== 'call' || iterable.childForFieldName('function')?.text !== 'range')
+    return undefined;
+  const args = iterable.childForFieldName('arguments');
+  if (!args) return undefined;
+  const values = operands(args);
+  if (!values.length || values.length > 3 || values.some((part) => part.type !== 'integer'))
+    return undefined;
+  const numbers = values.map((value) => Number(value.text.replaceAll('_', '')));
+  if (!numbers.every(Number.isSafeInteger)) return undefined;
+  if (
+    moduleBindings(iterable, 'range')?.length !== 0 ||
+    externalWrites(iterable.tree.rootNode).wildcards.length > 0
+  )
+    return undefined;
+  const [start, stop, step = 1] = numbers.length === 1 ? [0, ...numbers] : numbers;
+  if (step === 0 || start! >= stop!) return undefined;
+  return { first: start!, single: start! + step >= stop! };
+}
+
+/** A later iteration cannot enter a leading `if i == first` for the builtin
+ * range; the integer loop target is rebound immediately before its condition. */
+export function loopReentry(
+  loop: SyntaxNode,
+  top: SyntaxNode,
+  body: SyntaxNode,
+): SyntaxNode | undefined {
+  if (loop.type !== 'for_statement') return top;
+  const iterable = ungroup(top);
+  if (!iterable) return top;
+  if (SEQUENCES.has(iterable.type)) {
+    const items = operands(iterable);
+    if (items.length === 1 && !items.some((child) => SPLATS.has(child.type))) return undefined;
+  }
+  const range = literalRange(iterable);
+  if (!range) return top;
+  if (range.single) return undefined;
+  const first = body.namedChildren.find((node) => node.type !== 'comment');
+  if (first?.type !== 'if_statement') return top;
+  if (!isFirstRangeGuard(first, loop.childForFieldName('left'), range.first)) return top;
+  return first.childForFieldName('consequence') ?? top;
+}
+
+function isFirstRangeGuard(first: SyntaxNode, target: SyntaxNode | null, initial: number): boolean {
+  const condition = ungroup(first.childForFieldName('condition'));
+  if (!condition || condition.type !== 'comparison_operator' || condition.childCount !== 3)
+    return false;
+  const [left, operator, right] = condition.children;
+  if (operator?.type !== '==' || target?.type !== 'identifier') return false;
+  const value = left?.type === 'identifier' && left.text === target.text ? right : left;
+  const name = value === right ? left : right;
+  if (name?.type !== 'identifier' || name.text !== target.text || value?.type !== 'integer')
+    return false;
+  return initial === Number(value.text.replaceAll('_', ''));
+}

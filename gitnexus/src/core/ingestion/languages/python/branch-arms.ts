@@ -32,7 +32,12 @@ import {
   pythonValueBindingsInScope,
   pythonWrittenScope,
 } from './builtin-descriptors.js';
-import { guardedBindingArm, managerCompletion, walrusBranches } from './branch-flow.js';
+import {
+  guardedBindingArm,
+  loopReentry,
+  managerCompletion,
+  walrusBranches,
+} from './branch-flow.js';
 import { splitImportStatement } from './import-decomposer.js';
 
 /** One branch around a rebinding: the arm holding it, and the node whose end joins the branch. */
@@ -133,6 +138,7 @@ interface Branch {
   readonly target?: SyntaxNode;
   // Per-branch results, computed once (#4483 review: they were recomputed per rebinding).
   jumps?: readonly (Jump | undefined)[];
+  reentry?: SyntaxNode | null;
   settled?: Map<string, SyntaxNode[] | null>;
   rebound?: Map<string, boolean>;
   tryBodies?: Map<
@@ -361,10 +367,7 @@ function parameterStatementArm(
   const jump = jumpFromArm(held, state);
   const settledBy =
     jump === undefined && branch.exhaustive ? settlingAssignments(owner, branch, name) : undefined;
-  const loopsFrom =
-    branch.top && (jump === undefined || jump === 'continue') && !bindsTarget(owner, branch, name)
-      ? branch.top
-      : undefined;
+  const loopsFrom = loopFrom(owner, branch, name, jump);
   return {
     arm: branch.arms[index]!,
     join: branch.join,
@@ -377,6 +380,31 @@ function parameterStatementArm(
     ...(branch.kind === 'try' ? { tryBody: tryBodyOf(owner, branch, name, declaration) } : {}),
     ...(loopsFrom ? { loopsFrom } : {}),
   };
+}
+
+/** Compute iteration facts only for a receiver binding that can reach the
+ * backedge. All rebindings in the same loop share its re-entry boundary. */
+function loopFrom(
+  owner: Region,
+  branch: Branch,
+  name: string,
+  jump: Jump | undefined,
+): SyntaxNode | undefined {
+  if (
+    !branch.top ||
+    (jump !== undefined && jump !== 'continue') ||
+    bindsTarget(owner, branch, name)
+  )
+    return undefined;
+  if (branch.reentry === undefined) {
+    const body = branch.arms[0]!;
+    const exits = terminalJumps(body);
+    const loop = body.parent;
+    const repeats = !exits || exits.has('continue');
+    const from = repeats && loop ? loopReentry(loop, branch.top, body) : undefined;
+    branch.reentry = from ?? null;
+  }
+  return branch.reentry ?? undefined;
 }
 
 /** Does the target of `branch`'s `for` loop bind `name`? Each iteration starts by binding it. */
@@ -423,12 +451,71 @@ function jumpsOf(branch: Branch): readonly (Jump | undefined)[] {
 
 /** The jump a block ends with. */
 function jumpEnding(block: SyntaxNode | null): Jump | undefined {
-  const statements = block?.namedChildren ?? [];
-  for (let i = statements.length - 1; i >= 0; i--) {
-    const statement = statements[i]!;
-    if (statement.type !== 'comment') return JUMPS.get(statement.type);
+  const exits = terminalJumps(block);
+  return exits?.size === 1 ? exits.values().next().value : undefined;
+}
+
+/** An exhaustive conditional and a terminating finally may contain different
+ * jumps. A loop repeats only on a continue or ordinary fallthrough. */
+const terminalMemo = new WeakMap<object, Map<number, ReadonlySet<Jump> | undefined>>();
+function terminalJumps(block: SyntaxNode | null): ReadonlySet<Jump> | undefined {
+  if (!block) return undefined;
+  let blocks = terminalMemo.get(block.tree);
+  if (!blocks) {
+    blocks = new Map();
+    terminalMemo.set(block.tree, blocks);
   }
-  return undefined;
+  if (!blocks.has(block.id)) blocks.set(block.id, terminalExits(block));
+  return blocks.get(block.id);
+}
+
+function terminalExits(block: SyntaxNode): ReadonlySet<Jump> | undefined {
+  const pending = [block];
+  const exits = new Set<Jump>();
+  while (pending.length > 0) {
+    const statements = pending.pop()!.namedChildren.filter((node) => node.type !== 'comment');
+    const last = statements.pop();
+    if (!last) return undefined;
+    collectEarlierLoopJumps(statements, exits);
+    const jump = JUMPS.get(last.type);
+    if (jump !== undefined) exits.add(jump);
+    else {
+      const tails = terminalSuites(last);
+      if (!tails) return undefined;
+      for (const tail of tails) pending.push(tail);
+    }
+  }
+  return exits;
+}
+
+function collectEarlierLoopJumps(statements: readonly SyntaxNode[], exits: Set<Jump>): void {
+  for (const statement of statements) {
+    const jump = JUMPS.get(statement.type);
+    if (jump !== undefined) {
+      exits.add(jump);
+      continue;
+    }
+    if (!BREAK_CONTAINERS.has(statement.type)) continue;
+    if (reachesLoop(statement, BREAK)) exits.add('break');
+    if (reachesLoop(statement, CONTINUE)) exits.add('continue');
+  }
+}
+
+function terminalSuites(statement: SyntaxNode): SyntaxNode[] | undefined {
+  if (statement.type === 'try_statement') {
+    const final = statement.namedChildren.find((child) => child.type === 'finally_clause');
+    const suite = final?.namedChildren.find((child) => child.type === 'block');
+    return suite ? [suite] : undefined;
+  }
+  if (statement.type !== 'if_statement') return undefined;
+  const clauses = statement.namedChildren.filter(
+    (child) => child.type === 'elif_clause' || child.type === 'else_clause',
+  );
+  if (clauses.at(-1)?.type !== 'else_clause') return undefined;
+  const arms = [statement, ...clauses].map((node) =>
+    node.childForFieldName(node.type === 'else_clause' ? 'body' : 'consequence'),
+  );
+  return arms.every((arm): arm is SyntaxNode => arm !== null) ? arms : undefined;
 }
 
 /** The block of statements an arm runs. */
