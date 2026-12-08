@@ -262,8 +262,8 @@ export function scalarMemberOf(
   const facts = workspaces.get(scopes.scopeTree)?.files.get(def.filePath);
   const member = def.nameRange && facts?.nonInvocable[position(def.nameRange)];
   if (!member?.nominal) return member;
-  const owner = def.ownerId && scopes.defs.get(def.ownerId);
-  if (!owner || !owner.declarationRange) return undefined;
+  const owner = def.ownerId ? scopes.defs.get(def.ownerId) : undefined;
+  if (!owner?.declarationRange) return undefined;
   const scope = makeScopeId({
     filePath: owner.filePath,
     range: owner.declarationRange,
