@@ -16,6 +16,13 @@ int constReceiver(const CvReceiver& h, int x) { return h.chooseCv(x); }
 int mutableReceiver(CvReceiver& h, int x) { return h.chooseCv(x); }
 int pointerReceiver(const CvReceiver* h, int x) { return h->chooseCv(x); }
 
+struct SameParameters {
+  int take(int&) { return 1; }
+  int take(int&) const { return 2; }
+};
+int mutableObject(SameParameters& m, int i) { return m.take(i); }
+int immutableObject(const SameParameters& m, int i) { return m.take(i); }
+
 struct Source { operator int() & { return 1; } };
 int accept(int) { return 1; }
 int accept(...) { return 2; }
@@ -63,6 +70,8 @@ int sameArguments(SameArguments& object, int x) { return object.use(x); }
 `;
 
 const targets = [
+  ['mutableObject', 'take', 'int take(int&) {'],
+  ['immutableObject', 'take', 'int take(int&) const {'],
   ['longLiteral', 'widthLong', 'int widthLong(const long&)'],
   ['intLiteral', 'widthLong', 'int widthLong(int&&)'],
   ['floatLiteral', 'widthFloat', 'int widthFloat(const float&)'],
@@ -122,4 +131,46 @@ describe('C++ overloads with qualified receivers and conversion results', () => 
       ]);
     },
   );
+});
+
+describe('out-of-class bodies of equally shaped member overloads', () => {
+  const fixture = useFixture('cpp-detached-member-shape', {
+    'members.cpp': `struct A {
+  int take(int&);
+  int take(int&) const;
+};
+int nonConstBody() { return 1; }
+int constBody() { return 2; }
+int A::take(int&) { return nonConstBody(); }
+int A::take(int&) const { return constBody(); }
+int readConst(const A& object, int value) { return object.take(value); }
+int readMutable(A& object, int value) { return object.take(value); }
+int main() { A object; return readConst(object, 0) != 2 || readMutable(object, 0) != 1; }
+`,
+  });
+  it('attributes the helper calls to the matching receiver qualifications', () => {
+    const pipeline = fixture();
+    const calls = getRelationships(pipeline, 'CALLS');
+    const bodies = calls
+      .filter(({ source, target }) => source === 'take' && target.endsWith('Body'))
+      .map(({ rel, target }) => [
+        target,
+        pipeline.graph.getNode(rel.sourceId)?.properties.isConst === true,
+      ]);
+    expect(bodies).toHaveLength(2);
+    expect(bodies).toEqual(
+      expect.arrayContaining([
+        ['constBody', true],
+        ['nonConstBody', false],
+      ]),
+    );
+    for (const [caller, body] of [
+      ['readMutable', 'nonConstBody'],
+      ['readConst', 'constBody'],
+    ]) {
+      const invocation = calls.find(({ source, target }) => source === caller && target === 'take');
+      const helper = calls.find(({ source, target }) => source === 'take' && target === body);
+      expect(invocation?.rel.targetId).toBe(helper?.rel.sourceId);
+    }
+  });
 });

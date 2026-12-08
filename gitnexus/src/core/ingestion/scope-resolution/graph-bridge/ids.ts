@@ -460,15 +460,11 @@ function resolveDefGraphIdUncached(
       const cHit = lookupTagged(templateConstraintsIdTag(def.templateConstraints));
       if (cHit !== undefined) return cHit;
     }
-    if (
-      isOverloadableCallable(def.type) &&
-      def.parameterTypes !== undefined &&
-      def.parameterTypeClasses !== undefined
-    ) {
+    if (isOverloadableCallable(def.type)) {
       const shapeTag = parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses, true);
       if (shapeTag !== '') {
         const shapeHit = lookupTagged(shapeTag);
-        if (shapeHit !== undefined) return shapeHit;
+        if (shapeHit !== undefined) return shapeHit || undefined;
       }
     }
     // Overload disambiguation: when the def carries parameter types,

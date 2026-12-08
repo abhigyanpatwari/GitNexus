@@ -1,6 +1,11 @@
 import type { ParsedFile, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
-import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
+import {
+  AMBIGUOUS_POSITION,
+  qualifiedKey,
+  receiverShapeTag,
+  type GraphNodeLookup,
+} from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
@@ -12,10 +17,12 @@ import {
 } from '../../scope-resolution/passes/overload-narrowing.js';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { parameterShapeIdTag } from '../../utils/method-props.js';
 import { cppConstraintCompatibility } from './constraint-filter.js';
 import {
   clearCppImplicitObjects,
   cppCallObject,
+  cppImplicitObjectFacts,
   cppMethodObject,
   cppObjectCanBind,
   cppObjectNoWorse,
@@ -131,11 +138,41 @@ export function applyCppMemberLookupSideChannel(
   });
 }
 
+/** Join detached bodies to their declaration when explicit parameter shapes coincide. */
+function anchorQualifiedMember(
+  def: SymbolDefinition,
+  graph: KnowledgeGraph,
+  lookup: GraphNodeLookup,
+): void {
+  if (def.type !== 'Method' || !def.qualifiedName?.includes('.')) return;
+  const shape = parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses, true);
+  if (!shape) return;
+  const name = definitionQualifiedName(def);
+  const key = (tag: string) => qualifiedKey(def.filePath, 'Method', name + tag);
+  if (lookup.get(key(shape)) !== AMBIGUOUS_POSITION) return;
+  // An unqualified detached definition has no implicit-object record. Use that
+  // convention only when the file's provider facts were actually collected.
+  if (!cppImplicitObjectFacts(def.filePath)) return;
+  const receiver = cppMethodObject(def);
+  const id = lookup.get(key(receiverShapeTag(shape, receiver?.cv.includes('const') === true)));
+  const declaration = id && graph.getNode(id)?.properties;
+  if (
+    declaration &&
+    declaration.startLine !== undefined &&
+    typeof declaration.startColumn === 'number'
+  ) {
+    def.graphPosition = { startLine: declaration.startLine + 1, startCol: declaration.startColumn };
+  }
+}
+
 export function buildCppMemberLookupMro(
   graph: KnowledgeGraph,
   parsedFiles: readonly ParsedFile[],
   nodeLookup: GraphNodeLookup,
 ): Map<string, string[]> {
+  for (const parsed of parsedFiles) {
+    for (const def of parsed.localDefs) anchorQualifiedMember(def, graph, nodeLookup);
+  }
   populateResolvedHierarchy(graph, parsedFiles, nodeLookup);
   return buildMro(graph, parsedFiles, nodeLookup, defaultLinearize);
 }
@@ -335,6 +372,78 @@ function differentObjectRequirements(methods: readonly SymbolDefinition[]): bool
   });
 }
 
+/** Compare the explicit conversions before allowing a better object binding to break a tie. */
+function explicitArgumentsNoWorse(
+  preferred: SymbolDefinition,
+  other: SymbolDefinition,
+  site: ReferenceSite,
+): boolean {
+  if (site.arity === 0) return true;
+  if (!site.argumentTypes || site.argumentTypes.length !== site.arity) return false;
+  return site.argumentTypes.every((type, index) => {
+    const argument = site.argumentTypeClasses?.[index];
+    const left = preferred.parameterTypeClasses?.[index];
+    const right = other.parameterTypeClasses?.[index];
+    const leftType = preferred.parameterTypes?.[index];
+    const rightType = other.parameterTypes?.[index];
+    if (!type || !argument || !left || !right || !leftType || !rightType) return false;
+    const leftRank = cppConversionRank(type, leftType, argument, left);
+    const rightRank = cppConversionRank(type, rightType, argument, right);
+    return (
+      Number.isFinite(leftRank) &&
+      Number.isFinite(rightRank) &&
+      cppConversionRank.compare(leftRank, rightRank, argument, left, right) <= 0
+    );
+  });
+}
+
+function rankTiedMemberObjects(
+  candidates: readonly SymbolDefinition[],
+  receiver: CppImplicitObject | undefined,
+  site: ReferenceSite,
+): readonly SymbolDefinition[] {
+  if (!receiver || candidates.length < 2) return candidates;
+  return candidates.filter((candidate) => {
+    const object = cppMethodObject(candidate);
+    return !candidates.some((other) => {
+      const otherObject = cppMethodObject(other);
+      return (
+        cppObjectNoWorse(otherObject, object, receiver) &&
+        !cppObjectNoWorse(object, otherObject, receiver) &&
+        explicitArgumentsNoWorse(other, candidate, site)
+      );
+    });
+  });
+}
+
+function confirmSelectedMember(
+  selected: SymbolDefinition,
+  eligible: readonly SymbolDefinition[],
+  receiver: CppImplicitObject | undefined,
+  acceptsArguments: (candidate: SymbolDefinition) => boolean,
+): ReceiverMemberResolution {
+  if (unaddressableMemberDefs.has(selected.nodeId)) {
+    return { kind: 'unknown', candidateIds: [selected.nodeId] };
+  }
+  const method = cppMethodObject(selected);
+  // Better explicit arguments cannot compensate for a worse implicit object.
+  // A competing receiver matters only when that member's other arguments fit.
+  const competing =
+    receiver &&
+    eligible.filter(
+      (candidate) =>
+        !cppObjectNoWorse(method, cppMethodObject(candidate), receiver) &&
+        acceptsArguments(candidate),
+    );
+  if (competing?.length) {
+    return {
+      kind: 'ambiguous',
+      candidateIds: [selected, ...competing].map((candidate) => candidate.nodeId),
+    };
+  }
+  return { kind: 'resolved', definition: selected };
+}
+
 function chooseOverload(
   candidates: readonly SymbolDefinition[],
   callsite: ReferenceSite,
@@ -367,34 +476,16 @@ function chooseOverload(
       return { kind: 'unknown', candidateIds: possible.map((candidate) => candidate.nodeId) };
     }
   }
-  const narrowed = narrowOverloadCandidates(
+  const explicit = narrowOverloadCandidates(
     eligible,
     callsite.arity,
     callsite.argumentTypes,
     hooks,
   );
+  const narrowed = rankTiedMemberObjects(explicit, receiver, callsite);
   if (narrowed.length === 1) {
     const selected = narrowed[0]!;
-    if (unaddressableMemberDefs.has(selected.nodeId)) {
-      return { kind: 'unknown', candidateIds: [selected.nodeId] };
-    }
-    const method = cppMethodObject(selected);
-    // Better explicit arguments cannot compensate for a worse implicit object.
-    // A competing receiver matters only when that member's other arguments fit.
-    const competing =
-      receiver &&
-      eligible.filter(
-        (candidate) =>
-          !cppObjectNoWorse(method, cppMethodObject(candidate), receiver) &&
-          acceptsArguments(candidate),
-      );
-    if (competing?.length) {
-      return {
-        kind: 'ambiguous',
-        candidateIds: [selected, ...competing].map((candidate) => candidate.nodeId),
-      };
-    }
-    return { kind: 'resolved', definition: selected };
+    return confirmSelectedMember(selected, eligible, receiver, acceptsArguments);
   }
   if (receiverFiltered && narrowed.length === 0)
     return { kind: 'inapplicable', candidateIds: eligible.map((candidate) => candidate.nodeId) };
