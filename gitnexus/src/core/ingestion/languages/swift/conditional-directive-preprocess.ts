@@ -323,7 +323,7 @@ function scanSwiftConditionalGroups(
     scanSwiftLine(text, state);
     const braceDelta = state.braceDepth - braceDepthAtStart;
 
-    const openGroup = openGroups[openGroups.length - 1];
+    const openGroup = openGroups.at(-1);
     const directive = match?.[1];
     if (directive === undefined) {
       if (openGroup !== undefined) openGroup.currentBranchDelta += braceDelta;
