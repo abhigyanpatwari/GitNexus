@@ -42,6 +42,8 @@ import { declarationScope } from './module-kind.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { acceptsEnum, enumArgument, indexEnumArguments } from './enum-arguments.js';
 
+import { typescriptArityCompatibility } from './arity.js';
+
 type Argument = Extract<CallableFlowSite, { kind: 'argument' }>;
 const argumentsByCall = new WeakMap<ReferenceSite, Argument[]>();
 const evidenceByCall = new WeakMap<ReferenceSite, (ArgumentEvidence | null)[]>();
@@ -54,6 +56,7 @@ function hasSpreadArguments(site: ReferenceSite): boolean {
   return evidenceByCall.get(site)?.some(isSpreadArgument) ?? false;
 }
 const receiverCalls = new WeakMap<ReferenceSite, ReferenceSite>();
+const inapplicableFluentCalls = new WeakMap<ReferenceSite, string>();
 type OverloadUse = { argument: Argument; call: ReferenceSite; owners: ReadonlySet<string> };
 type AssignmentUse = {
   consumers: OverloadUse[];
@@ -168,15 +171,17 @@ function indexOverloadFamilies(files: readonly ParsedFile[], indexes: ScopeResol
 function indexReferenceCalls(
   sites: readonly ReferenceSite[],
   families: OverloadFamilies,
+  fluentNames: ReadonlySet<string>,
   argumentFacts?: CallEvidence,
 ) {
-  const hasOverload = sites.some(
+  const needsCallLookup = sites.some(
     (site) =>
       site.kind === 'call' &&
-      (families.methodOwners.has(site.name) ||
+      (fluentNames.has(site.name) ||
+        families.methodOwners.has(site.name) ||
         (site.callForm === 'free' && families.functionNames.has(site.name))),
   );
-  const calls = hasOverload ? new Map<string, ReferenceSite>() : undefined;
+  const calls = needsCallLookup ? new Map<string, ReferenceSite>() : undefined;
   for (const site of sites) {
     if (site.kind !== 'call') continue;
     if (calls) {
@@ -187,6 +192,7 @@ function indexReferenceCalls(
     }
     argumentsByCall.delete(site);
     receiverCalls.delete(site);
+    inapplicableFluentCalls.delete(site);
   }
   return calls;
 }
@@ -278,20 +284,82 @@ function recordAssignmentUse(
   usesByAssignment.set(assignment, entry);
 }
 
+function fluentMethodsByOwner(files: readonly ParsedFile[]) {
+  const names = new Set<string>();
+  const byOwner = new Map<string, Map<string, SymbolDefinition | null>>();
+  for (const file of files) {
+    for (const method of file.localDefs) {
+      if (!method.ownerId || !method.untypedReturnKind || method.untypedReturnKind === 'unknown')
+        continue;
+      const name = simpleQualifiedName(method);
+      if (!name) continue;
+      names.add(name);
+      const methods = byOwner.get(method.ownerId) ?? new Map<string, SymbolDefinition | null>();
+      methods.set(name, methods.has(name) ? null : method);
+      byOwner.set(method.ownerId, methods);
+    }
+  }
+  return { names, byOwner };
+}
+
+type FluentMethods = ReturnType<typeof fluentMethodsByOwner>;
+
+function fluentDeclaration(
+  call: ReferenceSite,
+  nested: ReferenceSite | undefined,
+  methods: FluentMethods,
+  indexes: ScopeResolutionIndexes,
+) {
+  if (!methods.names.has(call.name)) return undefined;
+  const owner = argumentReceiverOwner(call, indexes, nested);
+  if (!owner) return undefined;
+  for (const id of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
+    const method = methods.byOwner.get(id)?.get(call.name);
+    if (method !== undefined) return method;
+  }
+}
+
+/** An inapplicable invocation cannot supply a value, even if its body returns this. */
+function indexInapplicableFluentCalls(
+  calls: ReadonlyMap<string, ReferenceSite>,
+  methods: FluentMethods,
+  indexes: ScopeResolutionIndexes,
+): void {
+  for (const outer of calls.values()) {
+    const inner = chainedReceiver(outer, calls)?.inner;
+    if (!inner?.explicitReceiver) continue;
+    const method = fluentDeclaration(inner, chainedReceiver(inner, calls)?.inner, methods, indexes);
+    if (!method || (method.parameterCount === 0 && inner.arity === 0)) continue;
+    const wrongCount =
+      !hasSpreadArguments(inner) && typescriptArityCompatibility(method, inner) === 'incompatible';
+    if (!wrongCount && selectProjectOverload([method], inner, indexes) !== null) continue;
+    inapplicableFluentCalls.set(inner, method.nodeId);
+    receiverCalls.set(outer, inner);
+  }
+}
+
 /** Join worker facts after imports and their local aliases have been bound. */
 export function indexTsCallArguments(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
 ): void {
   const families = indexOverloadFamilies(files, indexes);
-  if (!families.methodOwners.size && !families.functionNames.size) return;
+  const fluent = fluentMethodsByOwner(files);
+  if (!families.methodOwners.size && !families.functionNames.size && !fluent.names.size) return;
   for (const file of files) {
     indexEnumArguments(file, indexes);
     const argumentFacts = declarationScope(file.captureSideChannel)?.callArguments;
     const assignments = file.callResultAssignmentSites ?? [];
-    if (!file.callableFlowSites?.length && !assignments.length && !argumentFacts) continue;
-    const calls = indexReferenceCalls(file.referenceSites, families, argumentFacts);
+    if (
+      !fluent.names.size &&
+      !file.callableFlowSites?.length &&
+      !assignments.length &&
+      !argumentFacts
+    )
+      continue;
+    const calls = indexReferenceCalls(file.referenceSites, families, fluent.names, argumentFacts);
     if (!calls) continue;
+    if (fluent.names.size) indexInapplicableFluentCalls(calls, fluent, indexes);
     const usesByScope = assignmentScopes(assignments);
     for (const fact of file.callableFlowSites ?? [])
       recordArgumentUse(fact, calls, families, usesByScope, indexes);
@@ -331,28 +399,36 @@ function chainedReceiverOwner(inner: ReferenceSite, indexes: ScopeResolutionInde
   });
 }
 
-function matchesOverloadOwner(
+function argumentReceiverOwner(
   call: ReferenceSite,
-  owners: ReadonlySet<string>,
   indexes: ScopeResolutionIndexes,
   inner?: ReferenceSite,
-): boolean {
+) {
   const receiver = call.explicitReceiver?.name;
-  if (!receiver) return false;
+  if (!receiver) return undefined;
   const type =
     !inner &&
     findReceiverTypeBinding(call.inScope, receiver, indexes, {
       purpose: 'value',
       position: call.atRange,
     });
-  const owner = inner
+  return inner
     ? chainedReceiverOwner(inner, indexes)
     : type &&
-      findClassBindingInScope(type.declaredAtScope, type.rawName, indexes, undefined, {
-        purpose: type.lookupPurpose ?? 'type',
-        position: type.lookupPosition,
-        uniqueQualifiedNameFallback: false,
-      });
+        findClassBindingInScope(type.declaredAtScope, type.rawName, indexes, undefined, {
+          purpose: type.lookupPurpose ?? 'type',
+          position: type.lookupPosition,
+          uniqueQualifiedNameFallback: false,
+        });
+}
+
+function matchesOverloadOwner(
+  call: ReferenceSite,
+  owners: ReadonlySet<string>,
+  indexes: ScopeResolutionIndexes,
+  inner?: ReferenceSite,
+): boolean {
+  const owner = argumentReceiverOwner(call, indexes, inner);
   return (
     !!owner &&
     [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)].some((id) => owners.has(id))
@@ -615,6 +691,21 @@ function methodsForArguments(
   return methods;
 }
 
+function inapplicableFluentResult(
+  owner: SymbolDefinition,
+  name: string,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  excludeMember?: (method: SymbolDefinition) => boolean,
+): ReceiverMemberResolution | undefined {
+  const rejected = inapplicableFluentCalls.get(site);
+  if (!rejected) return undefined;
+  const methods = methodsForArguments(owner, name, indexes, model, excludeMember);
+  if (methods.length === 1 && methods[0]?.nodeId === rejected)
+    return { kind: 'inapplicable', candidateIds: [rejected] };
+}
+
 export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = (
   owner,
   name,
@@ -625,6 +716,8 @@ export const resolveTsMemberArguments: ScopeResolver['resolveReceiverMember'] = 
 ) => {
   if (receiverTypeIsOutOfScope(owner, site, indexes))
     return { kind: 'inapplicable', candidateIds: [] };
+  const fluent = inapplicableFluentResult(owner, name, site, indexes, model, excludeMember);
+  if (fluent) return fluent;
   const declarations = interfaceDeclarationOrder(owner, indexes);
   if (declarations) {
     const methods = [...declarations.keys()].flatMap((id) =>

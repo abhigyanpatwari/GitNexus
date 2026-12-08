@@ -465,6 +465,25 @@ function useSubSuper() {
     expectCallsClassMethod(result, calls, 'useSubSuper', 'SubSuper', 'run');
   });
 
+  it('rejects fluent calls with TypeScript argument-count and argument-type errors', async () => {
+    const { result, calls } = await runCase({
+      'arity.ts': `class Fluent {
+  step(n: number) { return this; }
+  run() { return 'Fluent.run'; }
+}
+class Noise { run() { return 'Noise.run'; } }
+function good() { const x = new Fluent(); return x.step(1).run(); }
+function missing() { const x = new Fluent(); return x.step().run(); }
+function excess() { const x = new Fluent(); return x.step(1, 2).run(); }
+function wrongType() { const x = new Fluent(); return x.step("bad").run(); }`,
+    });
+    expectCallsClassMethod(result, calls, 'good', 'Fluent', 'run');
+    for (const caller of ['missing', 'excess', 'wrongType']) {
+      expectDeclined(result, calls, caller, 'step', 'overload-inapplicable');
+      expectDeclined(result, calls, caller);
+    }
+  });
+
   it('declines the incompatible override diagnosed by TS2416', async () => {
     const { result, calls } = await runCase({
       'invalid.ts': `class Product {
