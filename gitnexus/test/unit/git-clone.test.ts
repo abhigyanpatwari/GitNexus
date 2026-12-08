@@ -29,12 +29,13 @@ import {
   isAzureDevOpsUrl,
   warnIfInsecureAzureConfig,
   runGitForTest,
+  withWindowsLongPaths,
   getRemoteOriginUrl as serverGetRemoteOriginUrl,
 } from '../../src/server/git-clone.js';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs/promises';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { pathToFileURL } from 'node:url';
 import { getRemoteOriginUrl } from '../../src/storage/git.js';
@@ -1882,6 +1883,27 @@ describe('git-clone', () => {
         await fs.rm(tmp, { recursive: true, force: true });
       }
     });
+  });
+
+  it('keeps long paths enabled across a system config include', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gnx-system-config-'));
+    const original = path.join(root, 'system.gitconfig');
+    try {
+      await fs.writeFile(original, '[core]\n  longpaths = false\n');
+      vi.stubEnv('GIT_CONFIG_SYSTEM', original);
+      vi.stubEnv('GIT_CONFIG_NOSYSTEM', '0');
+      const values = await withWindowsLongPaths(root, 5000, process.env, async (env) =>
+        execFileSync('git', ['config', '--system', '--includes', '--get-all', 'core.longpaths'], {
+          cwd: root,
+          env,
+          encoding: 'utf8',
+        }),
+      );
+      expect(values.trim().split(/\r?\n/)).toEqual(['true', 'false', 'true']);
+    } finally {
+      vi.unstubAllEnvs();
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   describe.skipIf(process.platform !== 'win32')('native Windows long-path refresh', () => {

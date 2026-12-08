@@ -944,7 +944,8 @@ export function buildGitEnv(
 
 const execFileAsync = promisify(execFile);
 
-async function withWindowsLongPaths(
+/** @internal */
+export async function withWindowsLongPaths(
   cwd: string | undefined,
   timeoutMs: number | undefined,
   env: NodeJS.ProcessEnv,
@@ -977,10 +978,12 @@ async function withWindowsLongPaths(
   let childEnv = env;
   try {
     config = path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-git-')), 'gitconfig');
+    // Git for Windows reads the early value, while normal lookup uses the last one.
+    const longPaths = '[core]\n\tlongpaths = true\n';
     const include = includeSystemConfig
-      ? `[include]\n\tpath = ${JSON.stringify(path.resolve(cwd ?? process.cwd(), systemConfig).replace(/\\/g, '/'))}\n`
+      ? `[include]\n\tpath = ${JSON.stringify(path.resolve(cwd ?? process.cwd(), systemConfig).replace(/\\/g, '/'))}\n${longPaths}`
       : '';
-    await fs.writeFile(config, `[core]\n\tlongpaths = true\n${include}`, { flag: 'wx' });
+    await fs.writeFile(config, longPaths + include, { flag: 'wx' });
     childEnv = { ...env, GIT_CONFIG_SYSTEM: config, GIT_CONFIG_NOSYSTEM: '0' };
   } catch {
     logger.warn('Could not prepare the temporary Git for Windows configuration');
