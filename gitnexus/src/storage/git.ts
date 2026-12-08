@@ -849,10 +849,11 @@ export const getInferredRepoName = (repoPath: string): string | null => {
 };
 
 /**
- * A 1-based line range on the diff side specified by its containing field.
- * Nonempty ranges are inclusive. An old-side insertion can be an empty range
- * (see {@link FileDiffPreImage.hunks}). Graph rows are 0-based (#2377), so
- * convert coordinates before comparing them.
+ * An inclusive run of changed lines on one side of a diff, 1-based like `@@`
+ * headers and every other git line number. {@link FileDiff} hunks are in the NEW
+ * file; {@link FileDiffPreImage} hunks are in the OLD file and may be empty (an
+ * insertion gap). Graph rows are 0-based (#2377), so a consumer
+ * comparing the two converts one side first — see `coalesceHunks` callers.
  */
 export interface DiffHunk {
   startLine: number;
@@ -1208,7 +1209,7 @@ function applyIndexLine(state: DiffParseState, line: string): void {
 function applyPlusPlusPlus(state: DiffParseState, line: string): void {
   const filePath = pathFromPlusPlusPlus(line);
   if (!filePath) return;
-  if (!state.current || state.current.filePath !== filePath) openFileDiff(state, filePath);
+  if (state.current?.filePath !== filePath) openFileDiff(state, filePath);
 }
 
 function applyHunkHeader(state: DiffParseState, line: string): void {
