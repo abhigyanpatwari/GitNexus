@@ -104,6 +104,14 @@ const programs: Program[] = [
     refusals: [3, 4, 5, 8].map((line) => `Views.swift:${line} query sort key not proven`),
   },
   {
+    // Only the property outside every `#if` is certain to be compiled.
+    name: 'nested-conditions',
+    edges: ['InBody -> Class:Service.swift:Service'],
+    refusals: [4, 10, 17, 26].map(
+      (line) => `Views.swift:${line} wrapper compilation condition unknown`,
+    ),
+  },
+  {
     name: 'ambiguous',
     edges: [],
     refusals: ['Views.swift:2 ambiguous type declaration'],

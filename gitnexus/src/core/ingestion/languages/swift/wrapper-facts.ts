@@ -3,6 +3,7 @@ import { nodeToCapture, walkNamedTree, type SyntaxNode } from '../../utils/ast-h
 import { canonicalName } from './identifiers.js';
 import { isStaticMember } from './name-facts.js';
 import { splitSwiftImport } from './import-decomposer.js';
+import { swiftDirectiveLines } from './conditional-directive-preprocess.js';
 import { nominalType, swiftWrapperOperand, type NominalType } from './wrapper-operand.js';
 
 const FRAMEWORKS = new Map([
@@ -90,29 +91,48 @@ function advanceBranch(stack: Branch[], text: string) {
   const match = /^#(if|elseif|else|endif)\b(.*)$/u.exec(text);
   if (!match) return;
   const directive = match[1];
+  // The first entry is the file itself: a stray `#else` or `#endif` has no group.
+  if (directive !== 'if' && stack.length < 2) return;
+  if (directive === 'if') stack.push({ active: undefined, remaining: stack.at(-1)?.active });
   if (directive === 'endif') {
     stack.pop();
     return;
   }
-  if (directive === 'if') stack.push({ active: undefined, remaining: stack.at(-1)?.active });
   const branch = stack.at(-1);
   if (!branch) return;
-  const condition = directive === 'else' || literals.get(match[2].trim());
+  const condition = directive === 'else' || literals.get(match[2].replace(/\/\/.*$/u, '').trim());
   branch.active = conjunction(branch.remaining, condition);
   branch.remaining = conjunction(
     branch.remaining,
     condition === undefined ? undefined : !condition,
   );
 }
-function compilationBranches(root: SyntaxNode): Map<number, Condition> {
-  const result = new Map<number, Condition>();
+
+interface BranchStart {
+  readonly offset: number;
+  readonly active: Condition;
+}
+// The directive lines of the parsed text, at whatever depth they nest, decide
+// every declaration's branch. The tree cannot: blanking removes the nested
+// ones before parsing. `#if` lines are read from `source`, whose indices are
+// the tree's because blanking preserves length.
+function compilationBranches(source: string): (index: number) => Condition {
   const stack: Branch[] = [{ active: true, remaining: true }];
-  for (const child of root.namedChildren) {
-    if (!child) continue;
-    if (child.type === 'directive') advanceBranch(stack, child.text);
-    else result.set(child.startIndex, stack.at(-1)?.active);
+  const starts: BranchStart[] = [];
+  for (const { offset, text } of swiftDirectiveLines(source)) {
+    advanceBranch(stack, text);
+    starts.push({ offset, active: stack.at(-1)?.active });
   }
-  return result;
+  return (index) => {
+    let low = 0;
+    let high = starts.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (starts[middle].offset <= index) low = middle + 1;
+      else high = middle;
+    }
+    return low ? starts[low - 1].active : true;
+  };
 }
 
 function importName(node: SyntaxNode): { name: string; reexport: boolean } | undefined {
@@ -127,11 +147,11 @@ function importName(node: SyntaxNode): { name: string; reexport: boolean } | und
   };
 }
 
-function importsOf(root: SyntaxNode, branches: ReadonlyMap<number, Condition>) {
+function importsOf(root: SyntaxNode, conditionAt: (index: number) => Condition) {
   const imports = new Set<string>();
   const reexports: string[] = [];
   for (const node of root.namedChildren) {
-    if (node?.type !== 'import_declaration' || !branches.get(node.startIndex)) continue;
+    if (node?.type !== 'import_declaration' || conditionAt(node.startIndex) !== true) continue;
     const entry = importName(node);
     if (!entry) continue;
     imports.add(entry.name);
@@ -258,15 +278,17 @@ function recordProperty(
 // Source ranges let the preorder walk discard completed owners and visit
 // each declaration once, even in deeply nested types.
 function recordSubtree(
-  top: SyntaxNode,
+  root: SyntaxNode,
   file: string,
-  active: Condition,
+  conditionAt: (index: number) => Condition,
   facts: SwiftWrapperFacts,
   out: CaptureMatch[],
 ) {
   const owners: LexicalOwner[] = [];
-  walkNamedTree(top, (node) => {
+  walkNamedTree(root, (node) => {
     while (owners.length && owners.at(-1).end <= node.startIndex) owners.pop();
+    const active = conditionAt(node.startIndex);
+    if (active === false) return;
     const owner = owners.at(-1)?.path ?? '';
     if (NOMINAL.has(node.type)) {
       const name = declaredName(node);
@@ -286,20 +308,16 @@ export function collectSwiftWrapperFacts(
   root: SyntaxNode,
   file: string,
   out: CaptureMatch[],
+  source: string = root.text,
 ): SwiftWrapperFacts {
-  const branches = compilationBranches(root);
-  const { imports, reexports } = importsOf(root, branches);
+  const conditionAt = compilationBranches(source);
+  const { imports, reexports } = importsOf(root, conditionAt);
   const facts: SwiftWrapperFacts = {
     imports: [...imports],
     reexports,
     declarations: [],
     sites: [],
   };
-  for (const top of root.namedChildren) {
-    if (!top) continue;
-    const active = branches.get(top.startIndex);
-    if (active === false) continue;
-    recordSubtree(top, file, active, facts, out);
-  }
+  recordSubtree(root, file, conditionAt, facts, out);
   return facts;
 }
