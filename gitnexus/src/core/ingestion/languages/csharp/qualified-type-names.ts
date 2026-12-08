@@ -380,6 +380,27 @@ class CsharpConstructorNames {
     return types.size === 0 && this.unknownMembership ? undefined : [...types.values()];
   }
 
+  globalUsings(file: string): readonly Directive[] | undefined {
+    const owners = this.ownersOf(file);
+    if (!owners?.length || this.unknownMembership) return undefined;
+    let known: readonly Directive[] | undefined;
+    let signature: string | undefined;
+    for (const owner of owners) {
+      if (owner !== undefined && this.projects?.inputsUnknown(owner)) return undefined;
+      const globals = (this.compilations.get(owner)?.globals ?? [])
+        .map((site) => site.directive)
+        .filter((directive) => directive.kind === 'namespace');
+      if (owners.length === 1) return globals;
+      const key = JSON.stringify(
+        globals.map((d) => JSON.stringify([d.targetRaw, d.importsMembers === true])).sort(),
+      );
+      if (signature !== undefined && signature !== key) return undefined;
+      known = globals;
+      signature = key;
+    }
+    return known;
+  }
+
   /** A contextual keyword is a framework alias only after type-parameter,
    * namespace, type and using-directive lookup have all missed in every compilation. */
   contextualTypeUnclaimed(name: string, start: NameScope): boolean {
@@ -524,6 +545,12 @@ function inheritedTypeNames(files: readonly ParsedFile[]): {
     }
   }
   return { nested, derived };
+}
+
+export function compilationGlobalUsings(files: readonly ParsedFile[], config: unknown) {
+  if (!files.some((file) => file.parsedImports.some((imp) => imp.global))) return undefined;
+  const names = namesFor(files, config);
+  return (path: string) => names.globalUsings(path);
 }
 
 export function unclaimedCsharpContextualType(

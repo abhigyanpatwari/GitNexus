@@ -51,6 +51,7 @@ import {
   type ExtensionImport,
 } from './extension-facts.js';
 import type { CsharpParsedImport } from './interpret.js';
+import { compilationGlobalUsings } from './qualified-type-names.js';
 import type { SyntaxNode } from 'tree-sitter';
 import type {
   BindingRef,
@@ -349,6 +350,7 @@ function usingStaticPath(node: SyntaxNode): string | undefined {
  *  parser, was removed), so the providers re-parse. Kept as an extension
  *  point that would let cache hits avoid a second `parser.parse()`. */
 export interface CsharpSiblingInputs {
+  readonly resolutionConfig?: unknown;
   readonly fileContents: ReadonlyMap<string, string>;
   readonly treeCache?: { get(filePath: string): unknown };
 }
@@ -383,11 +385,19 @@ export function populateCsharpNamespaceSiblings(
     installReturnTypeBindings(indexes, name, bucket);
     installNamespaceClasses(indexes, name, bucket.classDefs);
   }
+  const globalUsings = compilationGlobalUsings(parsedFiles, inputs.resolutionConfig);
   for (const parsed of parsedFiles) {
     const moduleScope = parsed.scopes.find((scope) => scope.kind === 'Module');
     if (!moduleScope) continue;
     const structure = structures.get(parsed.filePath);
-    installNamespaceLookup(parsed, moduleScope, structure?.namespaces ?? [], inputs, indexes);
+    installNamespaceLookup(
+      parsed,
+      moduleScope,
+      structure?.namespaces ?? [],
+      inputs,
+      indexes,
+      globalUsings?.(parsed.filePath),
+    );
     importStaticMethods(
       moduleScope.id,
       structure?.usingStaticPaths ?? [],
@@ -512,10 +522,11 @@ function installNamespaceLookup(
   declared: readonly string[],
   inputs: CsharpSiblingInputs,
   indexes: ScopeResolutionIndexes,
+  globals?: readonly CsharpParsedImport[],
 ): void {
   const namespaceScopes = namespaceScopesInOrder(parsed);
   const namesByScope = namespaceNames(namespaceScopes, declared);
-  const usings = usingTargetsByDeclaration(parsed, declared, namespaceScopes);
+  const usings = usingTargetsByDeclaration(parsed, declared, namespaceScopes, globals);
   const scopesById = new Map(namespaceScopes.map((scope) => [scope.id, scope]));
   const sourceLines = (inputs.fileContents.get(parsed.filePath) ?? '').split('\n');
   const fileScoped = namespaceScopes.find((scope) => isFileScoped(scope, sourceLines));
@@ -705,13 +716,17 @@ function usingTargetsByDeclaration(
   parsed: ParsedFile,
   declared: readonly string[],
   namespaceScopes: readonly Scope[],
+  globals?: readonly CsharpParsedImport[],
 ): UsingTargetsByDeclaration {
   const byDeclaration = new Map<ScopeId, ExtensionImport[]>();
   const compilationUnit: ExtensionImport[] = [];
-  for (const imp of parsed.parsedImports as readonly CsharpParsedImport[]) {
+  const imports = globals
+    ? [...parsed.parsedImports.filter((imp) => !imp.global), ...globals]
+    : parsed.parsedImports;
+  for (const imp of imports as readonly CsharpParsedImport[]) {
     if (imp.kind !== 'namespace' || imp.targetRaw === null) continue;
     const target = { path: imp.targetRaw, staticClass: imp.importsMembers === true };
-    const at = imp.atRange;
+    const at = imp.global ? undefined : imp.atRange;
     const owner = at ? precedingNamespace(namespaceScopes, at) : -1;
     const name = owner === -1 ? undefined : declaredNameAt(declared, namespaceScopes.length, owner);
     if (name === undefined) {
