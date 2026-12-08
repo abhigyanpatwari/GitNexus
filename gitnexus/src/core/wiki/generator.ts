@@ -1863,7 +1863,10 @@ export class WikiGenerator {
   }
 
   private async existingPageSlugs(): Promise<string[]> {
-    const entries = await fs.readdir(this.wikiDir).catch(() => [] as string[]);
+    const entries = await fs.readdir(this.wikiDir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
     return entries
       .filter((name) => name.toLowerCase().endsWith('.md'))
       .map((name) => name.slice(0, -3).toLowerCase());

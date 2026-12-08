@@ -397,6 +397,21 @@ describe('WikiGenerator saved-tree slug repair on resume', () => {
     expect(await fs.readFile(path.join(tmpWikiDir, '認証-2.md'), 'utf-8')).toContain('# 認証');
   });
 
+  it('stops slug repair when existing pages cannot be listed', async () => {
+    getAllFilesMock.mockResolvedValue(['auth.ts']);
+    const tree = JSON.stringify([{ name: 'Auth', slug: '', files: ['auth.ts'] }]);
+    const treePath = path.join(tmpWikiDir, 'module_tree.json');
+    const pagePath = path.join(tmpWikiDir, 'auth.md');
+    await fs.writeFile(treePath, tree);
+    await fs.writeFile(pagePath, '# Unrelated notes');
+    const denied = Object.assign(new Error('Cannot list wiki directory'), { code: 'EACCES' });
+    vi.spyOn(fs, 'readdir').mockRejectedValue(denied);
+
+    await expect(createGenerator({ reviewOnly: true }).run()).rejects.toBe(denied);
+    expect(await fs.readFile(treePath, 'utf8')).toBe(tree);
+    expect(await fs.readFile(pagePath, 'utf8')).toBe('# Unrelated notes');
+  });
+
   it('does not reassign an unowned .md file to an empty-slug module', async () => {
     getAllFilesMock.mockResolvedValue(['auth.ts', 'billing.ts']);
     await fs.writeFile(
