@@ -98,6 +98,11 @@ export function newExprConstructorName(node: SyntaxNode | null | undefined): str
   return parts.reverse().join('.');
 }
 
+/** These initializers supply a defined object even when the incoming value is undefined. */
+export function providesObjectDefault(value: SyntaxNode | null): boolean {
+  return value?.type === 'object' || newExprConstructorName(value) !== undefined;
+}
+
 /** Remove undefined only when a default supplies the value. Preserve nullable leaf types
  * for the resolver to check at each dereference. A nullable intermediate cannot be destructured. */
 export function normalizeDestructureParamType(
@@ -235,7 +240,7 @@ function declaredFieldType(
   while (node?.type === 'object_type' && consumed < field.path.length) {
     const member = inlineProperty(node, field.path[consumed]);
     if (!member) return undefined;
-    defaulted = newExprConstructorName(field.defaults[consumed]) !== undefined;
+    defaulted = providesObjectDefault(field.defaults[consumed]);
     optional = member.children.some((child) => child?.type === '?') && !defaulted;
     node = member.childForFieldName('type')?.lastNamedChild ?? null;
     consumed++;
@@ -247,13 +252,13 @@ function declaredFieldType(
   return name ? { name, consumed, anchor: node } : undefined;
 }
 
-function objectLiteralValue(object: SyntaxNode, key: string): SyntaxNode | null {
-  // A later computed key or spread can overwrite an earlier property.
+/** A missing property may take its binding default. An unknown overwrite cannot. */
+function objectLiteralValue(object: SyntaxNode, key: string): SyntaxNode | 'unknown' | null {
   for (const member of [...object.namedChildren].reverse()) {
     if (!member || member.isExtra) continue;
-    if (member.type !== 'pair') return null;
+    if (member.type !== 'pair') return 'unknown';
     const name = propertyKey(member.childForFieldName('key'));
-    if (!name) return null;
+    if (!name) return 'unknown';
     if (name === key) return member.childForFieldName('value');
   }
   return null;
@@ -269,7 +274,9 @@ function inferredFieldType(
     if (value && name) return { name, consumed, anchor: value, inferred: true };
     if (consumed === field.path.length || (value && value.type !== 'object')) return undefined;
     const key = field.path[consumed];
-    value = (value && objectLiteralValue(value, key)) ?? field.defaults[consumed] ?? null;
+    const property = value === null ? null : objectLiteralValue(value, key);
+    if (property === 'unknown') return undefined;
+    value = property ?? field.defaults[consumed] ?? null;
   }
   return undefined;
 }
@@ -283,7 +290,7 @@ export function synthesizeTsDestructuredParamBindings(root: SyntaxNode, out: Cap
     const value = param.childForFieldName('value');
     for (const field of collectObjectPatternFields(pattern)) {
       const evidence = type
-        ? declaredFieldType(field, type, value !== null)
+        ? declaredFieldType(field, type, providesObjectDefault(value))
         : inferredFieldType(field, value);
       if (evidence) emit(field, evidence);
     }
@@ -372,7 +379,7 @@ function parameterDefaultSteps(root: SyntaxNode): Record<string, number[]> {
 function collectDefaultSteps(pattern: SyntaxNode, result: Record<string, number[]>): void {
   for (const field of collectObjectPatternFields(pattern)) {
     const steps = field.defaults.flatMap((value, i) =>
-      value?.type === 'object' || newExprConstructorName(value) ? [field.path.length - 1 - i] : [],
+      providesObjectDefault(value) ? [field.path.length - 1 - i] : [],
     );
     if (steps.length) {
       const { row, column } = field.localNode.startPosition;

@@ -54,7 +54,7 @@ import {
   createParamFieldEmitter,
   captureDestructuredParamNames,
   recordParamAccessGuards,
-  newExprConstructorName,
+  providesObjectDefault,
   type EmitParamField,
   emitDirectParamBinding,
   normalizeDestructureParamType,
@@ -715,8 +715,8 @@ function bindJsDocField(
     const consumed = member.path.length;
     const defaulted =
       consumed === 0
-        ? slot.defaultValue !== null
-        : newExprConstructorName(field.defaults[consumed - 1]) !== undefined;
+        ? providesObjectDefault(slot.defaultValue)
+        : providesObjectDefault(field.defaults[consumed - 1]);
     const leaf = consumed === field.path.length;
     if (member.optional && !defaulted && !leaf) return;
     const spelling = member.optional ? member.type + ' | undefined' : member.type;
@@ -728,6 +728,16 @@ function bindJsDocField(
   }
 }
 
+function groupJsDocParamsByName(params: readonly JsDocParam[]): Map<string, JsDocParam[]> {
+  const byName = new Map<string, JsDocParam[]>();
+  for (const param of params) {
+    const group = byName.get(param.name);
+    if (group) group.push(param);
+    else byName.set(param.name, [param]);
+  }
+  return byName;
+}
+
 function emitJsDocParamsForFunction(
   params: readonly JsDocParam[],
   fn: SyntaxNode | null,
@@ -736,12 +746,7 @@ function emitJsDocParamsForFunction(
   emit: EmitParamField,
 ): void {
   if (!params.length || !fn) return;
-  const byName = new Map<string, JsDocParam[]>();
-  for (const param of params) {
-    const group = byName.get(param.name);
-    if (group) group.push(param);
-    else byName.set(param.name, [param]);
-  }
+  const byName = groupJsDocParamsByName(params);
   const roots = [...byName.values()];
   for (const [index, slot] of collectJsParamSlots(fn).entries()) {
     if (slot.plainName !== undefined) {

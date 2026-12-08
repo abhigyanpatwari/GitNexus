@@ -648,3 +648,40 @@ export function computedKey({['item']: local}: {'item': KeyLeaf}) { return local
     expect(methodTargets(result(), caller)).toEqual(['Method:quoted.ts:KeyLeaf.ping#0']);
   });
 });
+
+describe('destructuring initializer evidence', () => {
+  const result = useFixture('destructured-params', {
+    'default-values.ts': `
+export class ValueLeaf { ping() { return 'value'; } }
+export class ValueBox { item = new ValueLeaf(); }
+export class OtherValue { stop() { return 'other'; } }
+const overwrites = {item: new OtherValue()};
+export function undefinedOuter({item}: ValueBox | undefined = undefined) { return item.ping(); }
+export function objectIntermediate({box: {item} = {item: new ValueLeaf()}}: {box?: ValueBox}) { return item.ping(); }
+export function spreadField({item = new ValueLeaf()} = {...overwrites}) { return item.ping(); }
+export function ownAfterSpread({item} = {...overwrites, item: new ValueLeaf()}) { return item.ping(); }
+export class ChoiceBox { item: ValueLeaf | OtherValue = new ValueLeaf(); }
+export function namedChoice({item = new ValueLeaf()}: ChoiceBox) { return item.ping(); }
+`,
+  });
+
+  it.each([
+    ['undefinedOuter', 6],
+    ['spreadField', 8],
+  ] as const)('refuses the unproven initializer in %s', (caller, line) => {
+    expect(methodTargets(result(), caller)).toEqual([]);
+    expectRefusal(result(), 'default-values.ts', line, 'ping', 'receiver-type-unresolved');
+  });
+  it('refuses a member unique to one arm of a named property', () => {
+    expect(methodTargets(result(), 'namedChoice')).toEqual([]);
+    expectRefusal(result(), 'default-values.ts', 11, 'ping', 'receiver-unresolved');
+  });
+  it.each(['objectIntermediate', 'ownAfterSpread'])(
+    'retains the definite object value in %s',
+    (caller) => {
+      expect(methodTargets(result(), caller)).toEqual([
+        'Method:default-values.ts:ValueLeaf.ping#0',
+      ]);
+    },
+  );
+});
