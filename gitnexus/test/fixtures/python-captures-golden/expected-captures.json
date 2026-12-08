@@ -907,6 +907,10 @@
     "captureGroups": 128,
     "digest": "b916031842b9ba9f1b0c8d977ca86829dc3486e6a4573fbc2ee46a89cea5a539"
   },
+  "python-union-receiver/combining_mark.py": {
+    "captureGroups": 11,
+    "digest": "768969d0f57919e5392b1db6ce52e0a3ba4eea461771fe99cd9ff97766cbd901"
+  },
   "python-union-receiver/deferred.py": {
     "captureGroups": 24,
     "digest": "a720c9464ca0ae6c3f55e76824a30abf3bbcf8628021c44e8053e7ef18d63021"
@@ -914,6 +918,10 @@
   "python-union-receiver/generic_union.py": {
     "captureGroups": 25,
     "digest": "a6a4e274900cb49407dd070d47612af48647bcf1a5f29a94a00719a503c3ee09"
+  },
+  "python-union-receiver/global_union.py": {
+    "captureGroups": 23,
+    "digest": "111938db46a85e432a9d70e463e6e8f6ffa796d154c3e031ca6562383695b5c3"
   },
   "python-union-receiver/guards.py": {
     "captureGroups": 348,
