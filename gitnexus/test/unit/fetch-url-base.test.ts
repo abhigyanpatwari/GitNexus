@@ -78,6 +78,16 @@ for (const [name, grammar, provider, filePath] of grammars) {
     const { context, baseOf } = harness(grammar, provider, filePath);
 
     it.each([
+      {
+        label: 'a numeric zero default',
+        declaration: "const API = 0 || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a bound zero default',
+        declaration: "const ZERO = 0; const API = ZERO || '/api';",
+        expected: '/api',
+      },
       { label: 'a path', declaration: `const API = '/api';`, expected: '/api' },
       { label: 'a nested path', declaration: `const API = "/api/v1";`, expected: '/api/v1' },
       {
@@ -513,6 +523,9 @@ for (const [name, grammar, provider, filePath] of grammars) {
       { label: 'a conditional', declaration: `const API = dev ? '/dev' : '/api';` },
       { label: 'a call', declaration: `const API = getBase();` },
       { label: 'a member', declaration: `const API = config.api;` },
+      { label: 'a truthy numeric default', declaration: "const API = 1 || '/api';" },
+      { label: 'a non-null numeric default', declaration: "const API = 0 ?? '/api';" },
+      { label: 'a truthy string zero default', declaration: "const API = '0' || '/api';" },
       { label: 'a number', declaration: `const API = 42;` },
       { label: 'an origin with no slash after', declaration: 'const API = `${origin}api`;' },
       { label: 'a host inside the template', declaration: 'const API = `${proto}//host/api`;' },
@@ -1118,6 +1131,7 @@ for (const [name, grammar, provider, filePath] of grammars) {
       { label: 'a concatenation', url: `API + '/users'` },
       { label: 'a parent segment in the path', url: '`${API}/../admin`' },
       { label: 'a current segment in the path', url: '`${API}/./users`' },
+      { label: 'a backslash before a path segment', url: '`${API}/users\\\\admin`' },
       { label: 'an escape in the path', url: '`${API}/\\x2e\\x2e/admin`' },
       { label: 'a line break in the path', url: '`${API}/\n../admin`' },
       { label: 'a tab in the path', url: '`${API}/\t../admin`' },
@@ -2154,6 +2168,12 @@ describe('TypeScript only: the path of a URL base', () => {
     expect(baseOf(`${outer}namespace Legacy { export const API = '/v2'; }\n${use}`)).toEqual(
       path('/api'),
     );
+  });
+
+  it('reads a local base when another namespace exports its own base', () => {
+    const source = `namespace First { export const API = '/first'; }
+      namespace Second { const API = '/second'; ${use} }`;
+    expect(baseOf(source)).toEqual(path('/second'));
   });
 
   it('keeps a module binding visible inside an unrelated namespace', () => {

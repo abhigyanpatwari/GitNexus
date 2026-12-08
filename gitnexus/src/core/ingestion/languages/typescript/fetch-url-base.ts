@@ -485,15 +485,27 @@ export function readUrlBasePath(
     }
     return out;
   };
+  // The text "0" alone cannot distinguish a falsy number from a truthy string.
+  const isZeroLiteral = (input: Node | null): boolean => {
+    let node = transparent(input);
+    while (node?.type === 'identifier' && !exhausted()) {
+      const bound = scope.binding(node);
+      if (!bound || typeof bound === 'string') return false;
+      node = transparent(bound.value);
+    }
+    return node?.type === 'number' && Number(node.text.replaceAll('_', '').replace(/n$/, '')) === 0;
+  };
   const readBinary = (node: Node, depth: number): string | undefined => {
     const operator = node.childForFieldName('operator')?.text;
     if (operator !== '+' && operator !== '||' && operator !== '??')
       return originLike(node) ? NOT_STATIC : undefined;
     const leftNode = node.childForFieldName('left');
     const rightNode = node.childForFieldName('right');
-    // Two numbers add up, and a number on the left of `||` or `??` is chosen
-    // by its value: neither is the text this reading joins.
-    if (numeric(leftNode) && (operator !== '+' || numeric(rightNode))) return undefined;
+    if (numeric(leftNode)) {
+      if (numeric(rightNode)) return undefined;
+      if (operator === '||' && isZeroLiteral(leftNode)) return read(rightNode, depth + 1);
+      if (operator !== '+') return undefined;
+    }
     const left = read(leftNode, depth + 1);
     const right = () => read(rightNode, depth + 1);
     if (operator !== '+') return readDefault(operator, leftNode, left, right);
