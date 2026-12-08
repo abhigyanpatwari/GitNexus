@@ -37,6 +37,7 @@
  */
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import { compareCodeUnits } from '../../../../lib/utils.js';
 import {
   nodeIfType,
   nodeToCapture,
@@ -894,82 +895,155 @@ const PHP_REBINDING_NODE_TYPES: readonly string[] = [
   'reference_modifier',
 ];
 
-/**
- * The variables each callable cannot see from its enclosing scopes, for its
- * `@scope.lexical-names` (#4483), keyed by the callable node's id.
- *
- * A PHP function, method or closure body sees none of the variables of the
- * code around it: `$x = new A();` at file level (or in an enclosing function)
- * is a different variable from a function's own `$x`, read or written. Only
- * `global $x` reaches the file-level one, and a closure's `use ($x)` copies the
- * enclosing one. The lexical walk would otherwise climb from the function to
- * the binding around it and type an untyped (or never assigned) local with it.
- *
- * So each callable lists, as names it owns, every variable an enclosing scope
- * binds, except its own `global` and `use` names and `$this`. An arrow
- * function reads the enclosing variables by value, so it hides only the names
- * it binds itself (its parameters). Names no enclosing scope binds stay off
- * the list, so a receiver nothing could type keeps its fallbacks. A `static`
- * closure or arrow function has no `$this`, so it also lists `$this`.
- */
-function phpHiddenOuterVariables(root: SyntaxNode): ReadonlyMap<number, readonly string[]> {
-  const hidden = new Map<number, readonly string[]>();
+/** PHP's predefined variables that are in every scope without a `global` declaration. */
+const PHP_SUPERGLOBALS = new Set([
+  '$GLOBALS',
+  '$_SERVER',
+  '$_GET',
+  '$_POST',
+  '$_FILES',
+  '$_COOKIE',
+  '$_SESSION',
+  '$_REQUEST',
+  '$_ENV',
+]);
+
+interface PhpVariableScope {
+  readonly node: SyntaxNode;
+  readonly parent?: PhpVariableScope;
+  readonly outerBoundary?: PhpVariableScope;
+  readonly depth: number;
+  readonly end: number;
+  readonly hidden: Set<string>;
+  readonly bound: Set<string>;
+  readonly referenced: Set<string>;
+  readonly imported: Set<string>;
+}
+
+function phpVariableScope(node: SyntaxNode, parent?: PhpVariableScope): PhpVariableScope {
+  const outerBoundary = parent?.node.type === 'arrow_function' ? parent.outerBoundary : parent;
+  return {
+    node,
+    parent,
+    outerBoundary,
+    depth: (parent?.depth ?? -1) + 1,
+    end: node.endIndex,
+    hidden: new Set(),
+    bound: new Set(),
+    referenced: new Set(),
+    imported: new Set(),
+  };
+}
+
+function collectPhpScopeVariables(scope: PhpVariableScope, node: SyntaxNode): void {
+  if (node.type === 'variable_name') {
+    scope.referenced.add(node.text);
+    return;
+  }
+  if (node.type === 'dynamic_variable_name') {
+    if (isPhpInterpolatedPlainVariable(node))
+      scope.referenced.add(`$${node.firstNamedChild!.text}`);
+    return;
+  }
+  if (node.type === 'anonymous_function_use_clause') {
+    collectChildBindings(node, scope.imported);
+    collectChildBindings(node, scope.bound);
+    return;
+  }
+  collectReboundNames(node, scope.bound);
+  if (node.type === 'global_declaration') collectChildBindings(node, scope.imported);
+}
+
+/** Record each read at the callable that blocks it, including reads through nested arrows. */
+function recordPhpMasks(
+  scope: PhpVariableScope,
+  ancestorBindings: ReadonlyMap<string, number[]>,
+): void {
+  const arrow = scope.node.type === 'arrow_function';
+  for (const name of scope.referenced) {
+    if (name === '$this' || PHP_SUPERGLOBALS.has(name)) continue;
+    const bindingDepth = ancestorBindings.get(name)?.at(-1);
+    if (bindingDepth === undefined) continue;
+    const capturesOuter = arrow ? !scope.bound.has(name) : scope.imported.has(name);
+    if (!capturesOuter) {
+      scope.hidden.add(name);
+      continue;
+    }
+    // Free reads traverse arrows by value. An intervening parameter or import
+    // supplies the name. Otherwise the nearest ordinary callable hides the
+    // outer binding, even when only a deeply nested arrow mentions the name.
+    const boundary = scope.outerBoundary;
+    if (boundary !== undefined && bindingDepth < boundary.depth) boundary.hidden.add(name);
+  }
+  if (
+    (arrow || scope.node.type === 'anonymous_function') &&
+    scope.node.namedChildren.some((child) => child.type === 'static_modifier')
+  )
+    scope.hidden.add('$this');
+}
+
+function pushPhpBindings(scope: PhpVariableScope, levels: Map<string, number[]>): void {
+  for (const name of scope.bound) {
+    const stack = levels.get(name);
+    if (stack === undefined) levels.set(name, [scope.depth]);
+    else stack.push(scope.depth);
+  }
+}
+
+const PHP_VARIABLE_SCOPE_NODES = [
+  ...FUNCTION_NODE_TYPES,
+  ...PHP_REBINDING_NODE_TYPES,
+  'anonymous_function_use_clause',
+  'dynamic_variable_name',
+  'variable_name',
+];
+
+/** Preorder keeps each callable on the scope stack until its last descendant. */
+function phpVariableScopes(root: SyntaxNode): PhpVariableScope[] {
+  const file = phpVariableScope(root);
+  const scopes = [file];
   const callables = root.descendantsOfType([...FUNCTION_NODE_TYPES]);
-  if (callables.length === 0) return hidden;
+  if (callables.length === 0) return scopes;
   const callableIds = new Set(callables.map((node) => node.id));
-  const scopeOf = (node: SyntaxNode): number => {
-    for (let current = node.parent; current !== null; current = current.parent)
-      if (callableIds.has(current.id)) return current.id;
-    return root.id;
-  };
-  const bound = new Map<number, Set<string>>();
-  const ownedElsewhere = new Map<number, Set<string>>();
-  const addTo = (map: Map<number, Set<string>>, id: number): Set<string> => {
-    let names = map.get(id);
-    if (names === undefined) map.set(id, (names = new Set()));
-    return names;
-  };
-  for (const node of root.descendantsOfType([
-    ...PHP_REBINDING_NODE_TYPES,
-    'anonymous_function_use_clause',
-  ])) {
-    const scope = scopeOf(node);
-    if (node.type === 'anonymous_function_use_clause') {
-      // `use ($x, &$y)` names the enclosing variables the closure takes.
-      const used = new Set<string>();
-      collectChildBindings(node, used);
-      for (const name of used) addTo(ownedElsewhere, scope).add(name);
-      for (const name of used) addTo(bound, scope).add(name);
+  const path = [file];
+  for (const node of root.descendantsOfType(PHP_VARIABLE_SCOPE_NODES)) {
+    const start = node.startIndex;
+    while (path.length > 1 && path.at(-1)!.end <= start) path.pop();
+    const enclosing = path.at(-1)!;
+    if (callableIds.has(node.id)) {
+      const scope = phpVariableScope(node, enclosing);
+      path.push(scope);
+      scopes.push(scope);
     } else {
-      collectReboundNames(node, addTo(bound, scope));
-      // `global $x` is the file-level variable itself.
-      if (node.type === 'global_declaration')
-        collectChildBindings(node, addTo(ownedElsewhere, scope));
+      collectPhpScopeVariables(enclosing, node);
     }
   }
-  // Pre-order: an enclosing callable is visited before the ones it contains.
-  const visible = new Map<number, ReadonlySet<string>>([
-    [root.id, bound.get(root.id) ?? new Set()],
-  ]);
-  for (const callable of callables) {
-    const outer = visible.get(scopeOf(callable)) ?? new Set<string>();
-    const own = bound.get(callable.id) ?? new Set<string>();
-    const names: string[] = [];
-    // A `static` closure or arrow function has no `$this`, even inside an
-    // instance method.
-    const isStatic =
-      (callable.type === 'anonymous_function' || callable.type === 'arrow_function') &&
-      callable.namedChildren.some((child) => child.type === 'static_modifier');
-    if (callable.type === 'arrow_function') {
-      for (const name of own) if (outer.has(name)) names.push(name);
-    } else {
-      const excluded = ownedElsewhere.get(callable.id);
-      for (const name of outer)
-        if (name !== '$this' && excluded?.has(name) !== true) names.push(name);
+  return scopes;
+}
+
+/**
+ * A function hides file and outer locals with the same spelling as its own
+ * reads and writes. A closure's `use` and an arrow's free variables cross
+ * the boundary. Visit callables in source order, carrying just the binding
+ * names on the current ancestry, so sibling functions never copy a file's
+ * unrelated globals into their masks.
+ */
+function phpHiddenOuterVariables(root: SyntaxNode): ReadonlyMap<number, readonly string[]> {
+  const [file, ...scopes] = phpVariableScopes(root);
+  const hidden = new Map<number, readonly string[]>();
+  const levels = new Map<string, number[]>();
+  const path = [file];
+  pushPhpBindings(file, levels);
+  for (const scope of scopes) {
+    while (path.at(-1) !== scope.parent) {
+      for (const name of path.pop()!.bound) levels.get(name)!.pop();
     }
-    if (isStatic && !names.includes('$this')) names.push('$this');
-    if (names.length > 0) hidden.set(callable.id, names.sort());
-    visible.set(callable.id, own.size === 0 ? outer : new Set([...outer, ...own]));
+    recordPhpMasks(scope, levels);
+    pushPhpBindings(scope, levels);
+    path.push(scope);
+  }
+  for (const scope of scopes) {
+    if (scope.hidden.size > 0) hidden.set(scope.node.id, [...scope.hidden].sort(compareCodeUnits));
   }
   return hidden;
 }
