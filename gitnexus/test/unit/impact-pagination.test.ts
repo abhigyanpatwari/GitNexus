@@ -308,6 +308,42 @@ describe('impact: pagination and summaryOnly (#414)', () => {
     expect(resNeg.byDepth[1].length).toBe(1);
   });
 
+  it.each([-1, 0.5])('maxDepth %s walks the default depth, not zero hops', async (maxDepth) => {
+    const { backend, repoHandle } = makeBackend();
+    setupMultiDepthHub(2, 1);
+
+    const res = await (backend as any)._impactImpl(repoHandle, {
+      target: 'HubSymbol',
+      direction: 'upstream',
+      maxDepth,
+    });
+
+    expect(res.impactedCount).toBe(3);
+    expect(res.byDepthCounts).toEqual({ 1: 2, 2: 1 });
+  });
+
+  it('maxDepth above the schema maximum is capped at 32', async () => {
+    const { backend, repoHandle } = makeBackend();
+    // A chain that never ends: every frontier query returns one new caller.
+    setupMultiDepthHub(1, 1);
+    let depth = 0;
+    const base = executeParameterizedMock.getMockImplementation()!;
+    executeParameterizedMock.mockImplementation(async (...args: any[]) => {
+      const query = typeof args[1] === 'string' ? args[1] : String(args[0] ?? '');
+      if (!query.includes('r.type IN') || query.includes('iface')) return base(...args);
+      depth++;
+      return [{ id: `c${depth}`, name: `c${depth}`, filePath: `c${depth}.ts`, relType: 'CALLS' }];
+    });
+
+    const res = await (backend as any)._impactImpl(repoHandle, {
+      target: 'HubSymbol',
+      direction: 'upstream',
+      maxDepth: 1000,
+    });
+
+    expect(Math.max(...Object.keys(res.byDepthCounts).map(Number))).toBe(32);
+  });
+
   it('multi-depth: each depth paginates independently', async () => {
     const { backend, repoHandle } = makeBackend();
     setupMultiDepthHub(150, 50);
