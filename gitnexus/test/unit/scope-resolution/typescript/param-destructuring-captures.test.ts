@@ -271,16 +271,22 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
     expect(bindings.some((b) => b.name === 'broken' || b.name === 'badEntry')).toBe(false);
   });
 
-  it('handles dotted subpaths with intermediate carriers, mixed plain params, workaround params, and field defaults', () => {
+  it('binds documented object paths, ordinary parameters and same-name properties', () => {
     const src = `
+      class Profile { city = 1; }
+      class FallbackAddr {}
+      class Extra {}
+      class User { user = new Extra(); }
       /**
        * @param {number} id
+       * @param {Object} opts
        * @param {Profile} opts.profile
+       * @param {FallbackAddr} [opts.fallback]
        */
       function mixed(id = 1, { profile: { city }, fallback = new FallbackAddr() }) {}
 
       /** @param {Extra} orphan */
-      function noDestructure(x) {}
+      function noDestructure(orphan) {}
 
       /** @param {User} user */
       function workaround({ user }) {}
@@ -295,7 +301,7 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
     });
     expect(bindings).toContainEqual({
       name: 'city',
-      type: '__destruct_param_:0.city',
+      type: bindings.find((b) => b.type === 'Profile')?.name + '.city',
       parameter: true,
       destructured: true,
       constructor: false,
@@ -305,7 +311,7 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
       type: 'FallbackAddr',
       parameter: true,
       destructured: false,
-      constructor: true,
+      constructor: false,
     });
     expect(bindings).toContainEqual({
       name: 'orphan',
@@ -316,9 +322,9 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
     });
     expect(bindings).toContainEqual({
       name: 'user',
-      type: 'User',
+      type: bindings.find((b) => b.type === 'User')?.name + '.user',
       parameter: true,
-      destructured: false,
+      destructured: true,
       constructor: false,
     });
   });
@@ -338,12 +344,16 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
 
   it('supports Unicode JSDoc parameter paths and record keys while rejecting boundary-broken tokens', () => {
     const src = `
+      class Address {}
+      class Profile {}
+      class Dish {}
       /**
+       * @param {Object} opts
        * @param {Address} opts.café
        * @param {Profile} [opts.naïve={}]
        * @param {{ rösti: Dish }} dishOpts
        */
-      function unicodeOk({ café, naïve }, { rösti }) {}
+      function unicodeOk({ café, naïve = new Profile() }, { rösti }) {}
 
       /**
        * @param {Address} opts.caf-bar
@@ -376,12 +386,18 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
     expect(bindings.some((b) => b.name === 'caf' || b.name === 'unclosed')).toBe(false);
   });
 
-  it('tracks square-bracket tuples in JSDoc inline records and avoids constructor override on direct workaround', () => {
+  it('preserves tuple siblings and declared fields with constructor defaults', () => {
     const src = `
+      class Foo {}
+      class Bar {}
+      class Label {}
+      class User {}
+      class Fallback extends User {}
+      class Extra {}
       /** @param {{ pair: [Foo, Bar], label: Label }} opts */
       function withTuple({ pair, label }) {}
 
-      /** @param {User} user */
+      /** @param {{user: User, extra?: Extra}} user */
       function workaroundDefault({ user = new Fallback(), extra = new Extra() }) {}
     `;
     const bindings = typeBindings(emitJsScopeCaptures(src, 'sample.js'));
@@ -407,7 +423,7 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
       type: 'Extra',
       parameter: true,
       destructured: false,
-      constructor: true,
+      constructor: false,
     });
   });
 
@@ -438,13 +454,24 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
 
   it('guards omitted or misaligned JSDoc param tags, parameter comments, nested generic arrows, and Object workarounds', () => {
     const src = `
+      class SecondOptions { a = 1; }
+      class WrongId {}
+      class Address {}
+      class Target {}
+      class Foo {}
+      class Bar {}
+      /** @template A, B */ class Pair {}
+      class User {}
       /** @param {SecondOptions} secondOptions */
       function omittedFirst({ a }, { b }) {}
 
       /** @param {WrongId} misnamed */
       function misalignedPlain(id, { c }) {}
 
-      /** @param {Address} opts.addr */
+      /**
+       * @param {Object} opts
+       * @param {Address} opts.addr
+       */
       function withComment(/* leading comment */ { addr }) {}
 
       /** @param {{ cb: Pair<() => Foo, Bar>, target: Target }} opts */
@@ -454,8 +481,13 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
       function objectWorkaround({ objUser = new User() }) {}
     `;
     const bindings = typeBindings(emitJsScopeCaptures(src, 'sample.js'));
-    expect(bindings.some((b) => ['a', 'b', 'c', 'cb'].includes(b.name))).toBe(false);
-    expect(bindings.some((b) => b.name.startsWith('__destruct_param_'))).toBe(false);
+    expect(bindings.some((b) => ['b', 'c', 'cb', 'misnamed'].includes(b.name))).toBe(false);
+    expect(bindings).toContainEqual(
+      expect.objectContaining({
+        name: 'a',
+        type: bindings.find((b) => b.type === 'SecondOptions')?.name + '.a',
+      }),
+    );
     expect(bindings).toContainEqual({
       name: 'addr',
       type: 'Address',
@@ -470,12 +502,6 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
       destructured: false,
       constructor: false,
     });
-    expect(bindings).toContainEqual({
-      name: 'objUser',
-      type: 'User',
-      parameter: true,
-      destructured: false,
-      constructor: true,
-    });
+    expect(bindings.some((b) => b.name === 'objUser')).toBe(false);
   });
 });

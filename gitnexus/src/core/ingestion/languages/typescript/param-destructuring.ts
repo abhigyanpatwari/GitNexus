@@ -161,10 +161,7 @@ interface FieldType {
 
 export type EmitParamField = (field: DestructuredParamField, type: FieldType) => void;
 
-export function createParamFieldEmitter(
-  out: CaptureMatch[],
-  nextIndex?: () => number,
-): EmitParamField {
+export function createParamFieldEmitter(out: CaptureMatch[]): EmitParamField {
   const carriers = new Map<string, string>();
   return (field, type) => {
     if (type.consumed === field.path.length) {
@@ -175,7 +172,7 @@ export function createParamFieldEmitter(
     let carrier = carriers.get(key);
     if (!carrier) {
       // A colon cannot occur in a source identifier, even via a Unicode escape.
-      carrier = `__destruct_param_:${nextIndex?.() ?? carriers.size}`;
+      carrier = `__destruct_param_:${carriers.size}`;
       carriers.set(key, carrier);
       emitDirectParamBinding(carrier, type.name, type.anchor, out, type.inferred);
     }
@@ -293,41 +290,27 @@ export function synthesizeTsDestructuredParamBindings(root: SyntaxNode, out: Cap
   }
 }
 
-export function emitCarrierGroup(
-  fields: readonly DestructuredParamField[],
-  consumed: number,
-  name: string,
-  anchor: SyntaxNode,
-  index: number,
-  inferred: boolean,
-  out: CaptureMatch[],
-  bound: Set<number>,
-): void {
-  const emit = createParamFieldEmitter(out, () => index);
-  for (const field of fields) {
-    bound.add(field.localNode.id);
-    emit(field, { name, consumed, anchor, inferred });
+function emitJsDefault(param: SyntaxNode, emit: EmitParamField): void {
+  const pattern = objectPattern(param);
+  if (!pattern) return;
+  for (const field of collectObjectPatternFields(pattern)) {
+    const inferred = inferredFieldType(field, param.childForFieldName('right'));
+    if (inferred) emit(field, inferred);
   }
 }
+
 export function synthesizeJsDestructuredParamDefaults(
   root: SyntaxNode,
-  out: CaptureMatch[],
-  bound: ReadonlySet<number>,
-  nextIndex: () => number,
+  documented: ReadonlySet<number>,
+  emit: EmitParamField,
 ): void {
-  const emit = createParamFieldEmitter(out, nextIndex);
   for (const params of root.descendantsOfType('formal_parameters')) {
     for (const param of params.namedChildren) {
-      const pattern = param && objectPattern(param);
-      if (!param || !pattern) continue;
-      for (const field of collectObjectPatternFields(pattern)) {
-        if (bound.has(field.localNode.id)) continue;
-        const inferred = inferredFieldType(field, param.childForFieldName('right'));
-        if (inferred) emit(field, inferred);
-      }
+      if (param && !documented.has(param.id)) emitJsDefault(param, emit);
     }
   }
 }
+
 /** A nullable parameter field may be dereferenced at an optional access or after an explicit guard. */
 export function recordParamAccessGuards(
   root: SyntaxNode,

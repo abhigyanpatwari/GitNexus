@@ -217,17 +217,23 @@ export function jsFromNestedDefaultParam({ profile: { address = new Address() } 
   address.save();
 }
 
-/** @param {User} [opts={}] */
-export function jsFromOptionalJsDocOuterDefault({ address } = {}) {
+/** @param {User} [opts] */
+export function jsFromOptionalJsDocOuterDefault({ address } = new User()) {
   address.save();
 }
 
-/** @param {Address} [opts.address] */
-export function jsFromOptionalJsDocDotted({ address }) {
+/**
+ * @param {Object} opts
+ * @param {Address} [opts.address]
+ */
+export function jsFromOptionalJsDocDotted({ address = new Address() }) {
   address.save();
 }
 
-/** @param {Address} opts.café */
+/**
+ * @param {Object} opts
+ * @param {Address} opts.café
+ */
 export function jsFromUnicodeJsDocPath({ café }) {
   café.save();
 }
@@ -240,7 +246,11 @@ export function jsFromJsDocDottedParam({ address }) {
   address.save();
 }
 
-/** @param {Address} opts.profile.address */
+/**
+ * @param {Object} opts
+ * @param {Object} opts.profile
+ * @param {Address} opts.profile.address
+ */
 export function jsFromJsDocNestedDottedParam({ profile: { address: addr } }) {
   addr.save();
 }
@@ -265,7 +275,7 @@ export const jsFromArrowJsDocParam = ({ address }) => {
   address.save();
 };
 
-/** @param {Address} address */
+/** @param {User} address */
 export function jsFromDirectFieldNameWorkaround({ address }) {
   address.save();
 }
@@ -303,7 +313,7 @@ export function jsFromOmittedFirstJsDoc({ other }, { address }) {
     expect(callTargets('jsFromNestedDefaultParam')).toContain('Method:models.js:Address.save#0');
   });
 
-  it('resolves optional JSDoc [opts={}] and [opts.address] bracket syntax on `= {}` defaulted params', () => {
+  it('resolves optional JSDoc parameter and property tags with compatible defaults', () => {
     expect(callTargets('jsFromOptionalJsDocOuterDefault')).toContain(
       'Method:models.js:Address.save#0',
     );
@@ -340,7 +350,7 @@ export function jsFromOmittedFirstJsDoc({ other }, { address }) {
     expect(callTargets('jsFromArrowJsDocParam')).toContain('Method:models.js:Address.save#0');
   });
 
-  it('preserves existing direct field-name @param workaround without regression', () => {
+  it('projects a class property when the JSDoc name matches the destructured local', () => {
     expect(callTargets('jsFromDirectFieldNameWorkaround')).toContain(
       'Method:models.js:Address.save#0',
     );
@@ -515,5 +525,111 @@ export function guarded({item}: WithNull) { if (item) return item.ping(); }
     ['validField', 'optional-fields.ts:OptLeaf'],
   ])('keeps the initialized receiver in %s', (caller, owner) => {
     expect(methodTargets(result(), caller)).toEqual([`Method:${owner}.ping#0`]);
+  });
+});
+
+describe('JSDoc destructured parameter ownership', () => {
+  const result = useFixture('destructured-params', {
+    'root-name.js': `
+export class ActualPart { ping() { return 'part'; } }
+export class EntireParam { item = new ActualPart(); ping() { return 'outer'; } }
+/** @param {EntireParam} item */
+export function sameName({item}) { return item.ping(); }
+`,
+    'direct-default.js': `
+export class ExplicitPart { ping() { return 'explicit-part'; } }
+export class DefaultOuter { item = new ExplicitPart(); ping() { return 'wrong-outer'; } }
+/** @param {DefaultOuter} item */
+export function directDefault({item = new ExplicitPart()}) { return item.ping(); }
+`,
+    'omitted.js': `
+export class FirstActual { ping() { return 'first'; } }
+export class SecondActual { ping() { return 'second'; } }
+export class SomeOptions { a = new FirstActual(); b = new SecondActual(); }
+/** @param {SomeOptions} secondOptions */
+export function partialDocs({a}, {b}) { return [a.ping(),b.ping()]; }
+`,
+    'js-roots.js': `
+export class RootLeaf { ping() {return 'root-leaf';} }
+/** @param {RootLeaf} opts.item */
+export function dottedAlone({item}) { return item.ping(); }
+/** @param {RootLeaf} item */
+export function wrongOwner({item}) { return item.ping(); }
+/**
+ * @param {Object} opts
+ * @param {Object} opts.nest
+ * @param {RootLeaf} opts.nest.item
+ */
+export function nestedDoc({nest: {item: local}}) { return local.ping(); }
+`,
+    'js-negative.js': `
+export class JsChoice { only() {return 'choice';} }
+export class JsOther { other() {return 'other';} }
+/** @param {{item?: JsChoice | JsOther}} opts */
+export function jsUnion({item: local = new JsChoice()}) { return local.only(); }
+/** @param {{other: number}} opts */
+export function jsMissing({item = new JsChoice()}) { return item.only(); }
+/** @param {?JsChoiceBox} opts */
+export function jsNullable({item}) { return item.only(); }
+export class JsChoiceBox { item = new JsChoice(); }
+`,
+    'optional-js.js': `
+export class DocOptional { ping() {return 'optional';} }
+/**
+ * @param {Object} opts
+ * @param {DocOptional} [opts.item]
+ */
+export function optionalDoc({item = new DocOptional()}) { return item.ping(); }
+/** @param {{item?: DocOptional}} opts */
+export function missingGuard({item}) { return item.ping(); }
+`,
+    'explicit.js': `
+class Declared {
+  /** @type {Declared} */
+  item = this;
+  ping() { return 'declared'; }
+}
+class Fallback extends Declared {}
+/** @param {Declared} item */
+function explicit({item = new Fallback()}) { return item.ping(); }
+`,
+    'slots.js': `
+class FirstItem { ping() { return 'first'; } }
+class SecondItem { ping() { return 'second'; } }
+class SecondOptions { a = new FirstItem(); }
+/** @param {SecondOptions} secondOptions */
+function slots({a}, {b} = {b:new SecondItem()}) { return [a.ping(),b.ping()]; }
+`,
+  });
+
+  it.each([
+    ['sameName', 'root-name.js:ActualPart'],
+    ['directDefault', 'direct-default.js:ExplicitPart'],
+    ['partialDocs', 'omitted.js:FirstActual'],
+    ['nestedDoc', 'js-roots.js:RootLeaf'],
+    ['optionalDoc', 'optional-js.js:DocOptional'],
+    ['explicit', 'explicit.js:Declared'],
+  ])('projects the documented field in %s', (caller, owner) => {
+    expect(methodTargets(result(), caller)).toEqual([`Method:${owner}.ping#0`]);
+  });
+
+  it('associates the lone tag with the first pattern and infers the second from its own default', () => {
+    const targets = methodTargets(result(), 'slots');
+    expect(new Set(targets)).toEqual(
+      new Set(['Method:slots.js:FirstItem.ping#0', 'Method:slots.js:SecondItem.ping#0']),
+    );
+    expectRefusal(result(), 'omitted.js', 6, 'ping', 'receiver-type-unresolved');
+  });
+
+  it.each([
+    ['dottedAlone', 'js-roots.js', 4, 'ping', 'receiver-unresolved'],
+    ['wrongOwner', 'js-roots.js', 6, 'ping', 'receiver-unresolved'],
+    ['jsUnion', 'js-negative.js', 5, 'only', 'receiver-type-unresolved'],
+    ['jsMissing', 'js-negative.js', 7, 'only', 'receiver-type-unresolved'],
+    ['jsNullable', 'js-negative.js', 9, 'only', 'receiver-type-unresolved'],
+    ['missingGuard', 'optional-js.js', 9, 'ping', 'receiver-unresolved'],
+  ] as const)('records the refused call in %s', (caller, file, line, method, reason) => {
+    expect(methodTargets(result(), caller)).toEqual([]);
+    expectRefusal(result(), file, line, method, reason);
   });
 });
