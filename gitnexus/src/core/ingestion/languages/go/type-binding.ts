@@ -1,4 +1,4 @@
-import type { CaptureMatch } from 'gitnexus-shared';
+import { makeScopeId, type CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
 const COMPOSITE_LITERAL_TYPE_NODE_TYPES = new Set([
@@ -165,13 +165,13 @@ function appendFactoryBinding(
   }
 }
 
-export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
+export function synthesizeGoTypeBindings(rootNode: SyntaxNode, filePath?: string): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   for (const spec of rootNode.descendantsOfType('var_spec')) appendGoVarBindings(spec, out);
   for (const node of rootNode.descendantsOfType('short_var_declaration'))
     appendShortVarInitializers(node, out);
 
-  synthesizeTypeSwitchCaseBindings(rootNode, out);
+  synthesizeTypeSwitchCaseBindings(rootNode, out, filePath);
   synthesizeVariadicParameterBindings(rootNode, out);
 
   // Synthesize typeBindings for for-range loop variables and index
@@ -208,11 +208,6 @@ function goTypeSwitchClauses(rootNode: SyntaxNode): GoTypeSwitchClause[] {
   return out;
 }
 
-/** The clause lists no single type and its guard is not the declared name itself. */
-function takesGuardType({ name, guard, type }: GoTypeSwitchClause): boolean {
-  return type === undefined && !(guard?.type === 'identifier' && guard.text === name.text);
-}
-
 /**
  * The names each type-switch clause declares with the guard's type, keyed by
  * the clause node's id, for `@scope.lexical-names` on the clause's scope: the
@@ -222,7 +217,7 @@ function takesGuardType({ name, guard, type }: GoTypeSwitchClause): boolean {
 export function goTypeSwitchClauseNames(rootNode: SyntaxNode): ReadonlyMap<number, string[]> {
   const names = new Map<number, string[]>();
   for (const entry of goTypeSwitchClauses(rootNode)) {
-    if (takesGuardType(entry)) names.set(entry.clause.id, [entry.name.text]);
+    if (entry.type === undefined) names.set(entry.clause.id, [entry.name.text]);
   }
   return names;
 }
@@ -236,16 +231,20 @@ export function goTypeSwitchClauseNames(rootNode: SyntaxNode): ReadonlyMap<numbe
  * name. A clause listing several types, `nil` or `default` aliases `l` to the
  * guard `x`, read from the clause as the guard reads it, so an outer `l` of
  * another type does not reach it; a guard that is no plain name leaves `l`
- * untyped there (`goTypeSwitchClauseNames`). In the common
- * `switch l := l.(type)` form such a clause gets nothing: the outer `l` it
- * reads is `x`.
+ * untyped there (`goTypeSwitchClauseNames`). In `switch l := l.(type)` the
+ * new clause-local l gets its type from the enclosing switch scope. The
+ * distinct scope anchors keep the alias from resolving to itself.
  *
  * Anchored inside the clause's scope, on the case's first type or the
  * `default` keyword; the clause node itself would hoist the fact to the switch.
  */
-function synthesizeTypeSwitchCaseBindings(rootNode: SyntaxNode, out: CaptureMatch[]): void {
+function synthesizeTypeSwitchCaseBindings(
+  rootNode: SyntaxNode,
+  out: CaptureMatch[],
+  filePath?: string,
+): void {
   for (const entry of goTypeSwitchClauses(rootNode)) {
-    const { clause, name, guard, type } = entry;
+    const { name, type } = entry;
     if (type !== undefined) {
       out.push({
         '@type-binding.assertion': syntheticCapture('@type-binding.assertion', type, type.text),
@@ -254,16 +253,30 @@ function synthesizeTypeSwitchCaseBindings(rootNode: SyntaxNode, out: CaptureMatc
       });
       continue;
     }
-    if (!takesGuardType(entry) || guard?.type !== 'identifier') continue;
-    const anchor =
-      clause.type === 'type_case' ? clause.childrenForFieldName('type')[0] : clause.child(0);
-    if (anchor === undefined || anchor === null) continue;
-    out.push({
-      '@type-binding.alias': syntheticCapture('@type-binding.alias', anchor, guard.text),
-      '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
-      '@type-binding.type': syntheticCapture('@type-binding.type', anchor, guard.text),
-    });
+    const alias = goTypeSwitchGuardAlias(entry, filePath);
+    if (alias !== undefined) out.push(alias);
   }
+}
+
+function goTypeSwitchGuardAlias(
+  { clause, name, guard }: GoTypeSwitchClause,
+  filePath?: string,
+): CaptureMatch | undefined {
+  if (guard?.type !== 'identifier') return undefined;
+  const anchor =
+    clause.type === 'type_case' ? clause.childrenForFieldName('type')[0] : clause.child(0);
+  if (anchor === undefined || anchor === null) return undefined;
+  const alias = {
+    '@type-binding.alias': syntheticCapture('@type-binding.alias', anchor, guard.text),
+    '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+    '@type-binding.type': syntheticCapture('@type-binding.type', anchor, guard.text),
+  };
+  if (name.text !== guard.text) return alias;
+  const enclosingSwitch = clause.parent;
+  if (filePath === undefined || enclosingSwitch === null) return undefined;
+  const lookup = syntheticCapture('@type.lookup-scope', enclosingSwitch, '');
+  const text = makeScopeId({ filePath, range: lookup.range, kind: 'Block' });
+  return { ...alias, '@type.lookup-scope': { ...lookup, text } };
 }
 
 /**

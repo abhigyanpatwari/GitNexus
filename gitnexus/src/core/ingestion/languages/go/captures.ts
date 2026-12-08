@@ -317,7 +317,7 @@ export function emitGoScopeCaptures(
   }
 
   // Layer on type-binding synthesis (new/make/qualified composite literal)
-  const synthesized = synthesizeGoTypeBindings(tree.rootNode);
+  const synthesized = synthesizeGoTypeBindings(tree.rootNode, _filePath);
   out.push(...synthesized);
 
   // Synthesize typeBindings for struct fields so compound receiver
