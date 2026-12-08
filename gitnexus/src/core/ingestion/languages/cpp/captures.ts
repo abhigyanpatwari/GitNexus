@@ -787,6 +787,7 @@ export function emitCppScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
+    markCppTemporaryConstructor(grouped, nodeMap['@reference.call.free']);
     synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
   }
@@ -1535,10 +1536,16 @@ function inferCppCallTemporaryType(node: SyntaxNode): string {
   if (callee === null) return '';
   const candidate = normalizeCppParamType(callee.text);
   if (candidate === '') return '';
-  if (callee.type === 'qualified_identifier') {
-    return isKnownQualifiedClassName(node, candidate) ? candidate : '';
-  }
-  return isKnownClassName(node, candidate) ? candidate : '';
+  return isKnownQualifiedClassName(callee, candidate) ? candidate : '';
+}
+
+/** Record the same constructor on the inner call that supplied the outer argument type. */
+function markCppTemporaryConstructor(grouped: Record<string, Capture>, call?: SyntaxNode): void {
+  if (call?.type !== 'call_expression' || call.parent?.type !== 'argument_list') return;
+  if (call.childForFieldName('function')?.type !== 'identifier' || !inferCppCallTemporaryType(call))
+    return;
+  grouped['@reference.call.constructor'] = nodeToCapture('@reference.call.constructor', call);
+  delete grouped['@reference.call.free'];
 }
 
 function inferCppTemporaryConstructedType(node: SyntaxNode): string {
@@ -1700,7 +1707,7 @@ function inferCppBracedInitType(node: SyntaxNode): string {
  * recreated per access by the tree-sitter binding, so object identity (and
  * therefore WeakMap keys) would silently never hit.
  *
- * - `enumNames`: every named `enum_specifier` in the translation unit,
+ * - `typeNames`: enum names and scoped ordinary/class declaration positions,
  *   collected by ONE root DFS on first `isKnownEnumName` query (was: one
  *   full-tree DFS per identifier argument — the #2432 hotspot).
  * - `scopeDecls`: each block's variable declarators by name. Lookup checks
@@ -1710,30 +1717,20 @@ function inferCppBracedInitType(node: SyntaxNode): string {
  *   no parameter list, preserving the scan's early-return semantics).
  */
 interface CppFileLookupIndex {
-  enumNames: Set<string> | null;
-  classNames: Set<string> | null;
-  qualifiedClassNames: Set<string> | null;
-  /** Free/member function name -> scopes (`ns::Cls`, `''` for global) that declare it. */
-  functionScopes: Map<string, Set<string>> | null;
+  typeNames: CppTypeNames | null;
   scopeDecls: Map<number, Map<string, SyntaxNode>>;
   fnParams: Map<number, Map<string, SyntaxNode> | null>;
 }
 
 let fileLookupIndex: CppFileLookupIndex = {
-  enumNames: null,
-  classNames: null,
-  qualifiedClassNames: null,
-  functionScopes: null,
+  typeNames: null,
   scopeDecls: new Map(),
   fnParams: new Map(),
 };
 
 function resetCppFileLookupIndex(): void {
   fileLookupIndex = {
-    enumNames: null,
-    classNames: null,
-    qualifiedClassNames: null,
-    functionScopes: null,
+    typeNames: null,
     scopeDecls: new Map(),
     fnParams: new Map(),
   };
@@ -1855,147 +1852,150 @@ function normalizeCppTypeText(text: string): string {
   return t;
 }
 
-function enclosingCppTypeScopeParts(node: SyntaxNode): string[] {
-  const parts: string[] = [];
-  let cur: SyntaxNode | null = node.parent ?? null;
-  while (cur !== null) {
-    if (
-      cur.type === 'namespace_definition' ||
-      cur.type === 'class_specifier' ||
-      cur.type === 'struct_specifier' ||
-      cur.type === 'union_specifier'
-    ) {
-      const nameNode = cur.childForFieldName('name');
-      if (nameNode !== null && nameNode.text !== '') {
-        parts.unshift(normalizeCppParamType(nameNode.text));
-      }
+interface CppTypeNames {
+  enumNames: Set<string>;
+  classNames: Set<string>;
+  classes: Map<string, number>;
+  ordinaryNames: Map<string, number>;
+}
+
+const classSpecifiers = new Set(['class_specifier', 'struct_specifier', 'union_specifier']);
+const localScopes = new Set([
+  'compound_statement',
+  'function_definition',
+  'lambda_expression',
+  'for_statement',
+  'for_range_loop',
+  'if_statement',
+  'switch_statement',
+  'while_statement',
+  'catch_clause',
+]);
+
+/** Named scopes can reopen. A local block is visible only to its own descendants. */
+function cppTypeScopePart(node: SyntaxNode): string | undefined {
+  if (localScopes.has(node.type)) return `@${node.id}`;
+  if (classSpecifiers.has(node.type) || node.type === 'namespace_definition') {
+    const name = node.childForFieldName('name');
+    return name ? normalizeCppParamType(name.text) : undefined;
+  }
+  return undefined;
+}
+
+function enclosingCppTypeScopeParts(node: SyntaxNode): { name: string; at: number }[] {
+  const parts: { name: string; at: number }[] = [];
+  let child = node;
+  let inBody = false;
+  for (let scope = node.parent; scope; scope = scope.parent) {
+    if (scope.type === 'function_definition' && scope.childForFieldName('body')?.id === child.id) {
+      inBody = true;
     }
-    cur = cur.parent;
+    const part = cppTypeScopePart(scope);
+    if (part) {
+      // An inline member body sees the complete class, including members declared later.
+      const at = inBody && classSpecifiers.has(scope.type) ? scope.endIndex : node.startIndex;
+      parts.unshift({ name: part, at });
+    }
+    child = scope;
   }
   return parts;
 }
 
-/**
- * Record the scope a plain-identifier function is declared in. A function hides a
- * class of the same name in that scope, so `Widget()` there calls the function.
- * Constructors (`Widget()` inside `struct Widget`) declare no such function.
- */
-function recordFunctionScope(
-  declarator: SyntaxNode,
-  functionScopes: Map<string, Set<string>>,
-): void {
-  const nameNode = declarator.childForFieldName('declarator');
-  if (nameNode?.type !== 'identifier') return;
-  const scopeParts = enclosingCppTypeScopeParts(declarator);
-  if (scopeParts[scopeParts.length - 1] === nameNode.text) return;
-  const scopes = functionScopes.get(nameNode.text) ?? new Set<string>();
-  scopes.add(scopeParts.join('::'));
-  functionScopes.set(nameNode.text, scopes);
-}
-
-function collectNodeTypeNames(
-  cur: SyntaxNode,
-  enumNames: Set<string>,
-  classNames: Set<string>,
-  qualifiedClassNames: Set<string>,
-  functionScopes: Map<string, Set<string>>,
-): void {
-  if (cur.type === 'function_declarator') {
-    recordFunctionScope(cur, functionScopes);
-    return;
-  }
-  const nameNode = cur.childForFieldName('name');
-  if (nameNode === null) return;
-  if (cur.type === 'enum_specifier') {
-    enumNames.add(nameNode.text);
-  } else if (
-    cur.type === 'class_specifier' ||
-    cur.type === 'struct_specifier' ||
-    cur.type === 'union_specifier'
-  ) {
-    const simpleName = normalizeCppParamType(nameNode.text);
-    classNames.add(simpleName);
-    const scopeParts = enclosingCppTypeScopeParts(cur);
-    qualifiedClassNames.add([...scopeParts, simpleName].join('::'));
-  }
-}
-
-function ensureTypeNamesIndexed(node: SyntaxNode): {
-  enumNames: Set<string>;
-  classNames: Set<string>;
-  qualifiedClassNames: Set<string>;
-  functionScopes: Map<string, Set<string>>;
-} {
-  if (
-    fileLookupIndex.enumNames !== null &&
-    fileLookupIndex.classNames !== null &&
-    fileLookupIndex.qualifiedClassNames !== null &&
-    fileLookupIndex.functionScopes !== null
-  ) {
-    return {
-      enumNames: fileLookupIndex.enumNames,
-      classNames: fileLookupIndex.classNames,
-      qualifiedClassNames: fileLookupIndex.qualifiedClassNames,
-      functionScopes: fileLookupIndex.functionScopes,
-    };
-  }
-  let root: SyntaxNode = node;
-  while (root.parent !== null) root = root.parent;
-  const enumNames = new Set<string>();
-  const classNames = new Set<string>();
-  const qualifiedClassNames = new Set<string>();
-  const functionScopes = new Map<string, Set<string>>();
-  const stack: SyntaxNode[] = [root];
-  while (stack.length > 0) {
-    const cur = stack.pop();
-    if (cur === undefined) continue;
-    collectNodeTypeNames(cur, enumNames, classNames, qualifiedClassNames, functionScopes);
-    for (let i = 0; i < cur.childCount; i++) {
-      const child = cur.child(i);
-      if (child !== null) stack.push(child);
+function cppScopeVisibility(node: SyntaxNode): Map<string, number> {
+  const positions = new Map([['', node.startIndex]]);
+  let prefix = '';
+  for (const { name, at } of enclosingCppTypeScopeParts(node)) {
+    for (const part of name.split('::')) {
+      prefix += part + '::';
+      positions.set(prefix, at);
     }
   }
-  fileLookupIndex.enumNames = enumNames;
-  fileLookupIndex.classNames = classNames;
-  fileLookupIndex.qualifiedClassNames = qualifiedClassNames;
-  fileLookupIndex.functionScopes = functionScopes;
-  return { enumNames, classNames, qualifiedClassNames, functionScopes };
+  return positions;
+}
+
+function recordFirstDeclaration(index: Map<string, number>, key: string, at: number): void {
+  index.set(key, Math.min(at, index.get(key) ?? Infinity));
+}
+
+function collectNodeTypeNames(node: SyntaxNode, scope: string, names: CppTypeNames): void {
+  const nameNode = node.childForFieldName('name');
+  if (node.type === 'enum_specifier' && nameNode) names.enumNames.add(nameNode.text);
+  if (classSpecifiers.has(node.type) && nameNode) {
+    const name = normalizeCppParamType(nameNode.text);
+    names.classNames.add(name.split('::').pop() ?? name);
+    recordFirstDeclaration(names.classes, scope + name, nameNode.startIndex);
+  }
+  if (!ordinaryDeclarations.has(node.type)) return;
+  for (const declarator of node.childrenForFieldName('declarator')) {
+    if (!declarator) continue;
+    const name = extractDeclaratorLeafName(declarator, true);
+    // A constructor does not introduce an ordinary name hiding its class.
+    if (!name || scope.endsWith(`::${name}::`) || scope === name + '::') continue;
+    recordFirstDeclaration(names.ordinaryNames, scope + name, declarator.startIndex);
+  }
+}
+
+const ordinaryDeclarations = new Set(['declaration', 'field_declaration', 'function_definition']);
+
+function recordScopeParameters(node: SyntaxNode, scope: string, names: CppTypeNames): void {
+  if (node.type !== 'function_definition' && node.type !== 'lambda_expression') return;
+  const parameters = enclosingFunctionParametersFor(node);
+  if (!parameters) return;
+  for (const [name, parameter] of parameters) {
+    recordFirstDeclaration(names.ordinaryNames, scope + name, parameter.startIndex);
+  }
+}
+
+function ensureTypeNamesIndexed(node: SyntaxNode): CppTypeNames {
+  if (fileLookupIndex.typeNames) return fileLookupIndex.typeNames;
+  const names: CppTypeNames = {
+    enumNames: new Set(),
+    classNames: new Set(),
+    classes: new Map(),
+    ordinaryNames: new Map(),
+  };
+  let root = node;
+  while (root.parent) root = root.parent;
+  const stack = [{ node: root, scope: '' }];
+  while (stack.length) {
+    const entry = stack.pop();
+    if (!entry) continue;
+    collectNodeTypeNames(entry.node, entry.scope, names);
+    const part = cppTypeScopePart(entry.node);
+    const scope = part ? entry.scope + part + '::' : entry.scope;
+    recordScopeParameters(entry.node, scope, names);
+    for (const child of entry.node.namedChildren) {
+      if (child) stack.push({ node: child, scope });
+    }
+  }
+  fileLookupIndex.typeNames = names;
+  return names;
 }
 
 function isKnownEnumName(node: SyntaxNode, typeName: string): boolean {
   if (typeName === '' || typeName === 'unknown') return false;
-  // One full-tree DFS per FILE (lazy), not per identifier argument — the
-  // per-identifier walk here was the dominant cost of #2432 (87s of a 151s
-  // extraction on a file that parses in 46ms).
   return ensureTypeNamesIndexed(node).enumNames.has(typeName);
 }
 
-function isKnownClassName(node: SyntaxNode, typeName: string): boolean {
-  if (typeName === '' || typeName === 'unknown') return false;
-  const { classNames, functionScopes } = ensureTypeNamesIndexed(node);
-  if (!classNames.has(typeName)) return false;
-  // A same-named function visible from the call site hides the class: `Widget()`
-  // calls the function, so it is not a temporary of the class.
-  const hidingScopes = functionScopes.get(typeName);
-  if (hidingScopes === undefined) return true;
-  const scopeParts = enclosingCppTypeScopeParts(node);
-  for (let depth = scopeParts.length; depth >= 0; depth--) {
-    if (hidingScopes.has(scopeParts.slice(0, depth).join('::'))) return false;
-  }
-  return true;
+function classAtScope(names: CppTypeNames, key: string, at: number): boolean | undefined {
+  if ((names.ordinaryNames.get(key) ?? Infinity) <= at) return false;
+  if ((names.classes.get(key) ?? Infinity) <= at) return true;
+  return undefined;
 }
 
 function isKnownQualifiedClassName(node: SyntaxNode, qualifiedName: string): boolean {
-  const { qualifiedClassNames } = ensureTypeNamesIndexed(node);
-  const trimmed = qualifiedName.replace(/^::/, '');
-  if (trimmed === '') return false;
-  if (qualifiedName.startsWith('::')) return qualifiedClassNames.has(trimmed);
-
-  const scopeParts = enclosingCppTypeScopeParts(node);
-  for (let depth = scopeParts.length; depth >= 0; depth--) {
-    const prefix = scopeParts.slice(0, depth).join('::');
-    const fullName = prefix === '' ? trimmed : `${prefix}::${trimmed}`;
-    if (qualifiedClassNames.has(fullName)) return true;
+  const names = ensureTypeNamesIndexed(node);
+  const leaf = qualifiedName.split('::').at(-1) ?? '';
+  if (!names.classNames.has(leaf)) return false;
+  const positions = cppScopeVisibility(node);
+  const absolute = qualifiedName.startsWith('::');
+  const name = absolute ? qualifiedName.slice(2) : qualifiedName;
+  const prefixes = absolute ? [''] : Array.from(positions.keys()).reverse();
+  for (const prefix of prefixes) {
+    const key = prefix + name;
+    const owner = key.slice(0, -leaf.length);
+    const found = classAtScope(names, key, positions.get(owner) ?? node.startIndex);
+    if (found !== undefined) return found;
   }
   return false;
 }
@@ -2440,6 +2440,8 @@ function extractNamespaceFromQualifiedText(text: string): string {
   return normalizeQualifiedName(cleaned.slice(0, idx));
 }
 
+const declaratorLeafKinds = new Set(['identifier', 'type_identifier', 'operator_name']);
+
 /**
  * Walk a declarator node chain, unwrapping pointer/reference/function/
  * parenthesized wrappers, and return the text of the innermost identifier.
@@ -2447,14 +2449,13 @@ function extractNamespaceFromQualifiedText(text: string): string {
  * Used by `lookupAdlIdentifierType` to extract the variable name from
  * function-pointer declarator trees such as `(*g)()` in `void (*g)()`.
  */
-function extractDeclaratorLeafName(node: SyntaxNode): string | null {
+function extractDeclaratorLeafName(node: SyntaxNode, includeFieldName = false): string | null {
   let cur: SyntaxNode = node;
   let safety = 16;
   while (safety-- > 0) {
     if (
-      cur.type === 'identifier' ||
-      cur.type === 'type_identifier' ||
-      cur.type === 'operator_name'
+      declaratorLeafKinds.has(cur.type) ||
+      (includeFieldName && cur.type === 'field_identifier')
     ) {
       return cur.text;
     }

@@ -5,6 +5,7 @@
  * the scope-resolution pipeline reads. Runs against tree-sitter-cpp.
  */
 
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, beforeEach } from 'vitest';
 import Parser from 'tree-sitter';
 import { SupportedLanguages } from 'gitnexus-shared';
@@ -799,6 +800,38 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
       .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? '[]'));
 
     expect(argTypes).toEqual([['Celsius'], ['Celsius'], ['TempUnion'], ['']]);
+  });
+
+  it('uses the nearest visible declaration when typing a parenthesized temporary', () => {
+    const source = readFileSync(
+      new URL('../../../fixtures/cpp-temporary-lookup/names.cpp', import.meta.url),
+      'utf8',
+    );
+    const matches = emitCppScopeCaptures(source, 'names.cpp');
+    const args = matches
+      .filter((match) => match['@reference.name']?.text === 'take')
+      .map((match) => JSON.parse(match['@reference.parameter-types'].text));
+    expect(args).toEqual([['Widget'], ['Callable'], [''], ['Callable'], [''], ['Later'], ['']]);
+    const laterCalls = matches.filter((match) => match['@reference.name']?.text === 'Later');
+    expect(laterCalls.map((match) => Boolean(match['@reference.call.constructor']))).toEqual([
+      true,
+      false,
+    ]);
+    expect(laterCalls.map((match) => Boolean(match['@reference.call.free']))).toEqual([
+      false,
+      true,
+    ]);
+  });
+
+  it('uses the nearest visible declaration throughout an inline member body', () => {
+    const source = readFileSync(
+      new URL('../../../fixtures/cpp-temporary-lookup/members.cpp', import.meta.url),
+      'utf8',
+    );
+    const argumentsAtCalls = emitCppScopeCaptures(source, 'members.cpp')
+      .filter((match) => match['@reference.name']?.text === 'pick')
+      .map((match) => JSON.parse(match['@reference.parameter-types'].text));
+    expect(argumentsAtCalls).toEqual([[''], ['Nested']]);
   });
 
   it('does not type a call to a function as a class temporary when a function hides the class', () => {
