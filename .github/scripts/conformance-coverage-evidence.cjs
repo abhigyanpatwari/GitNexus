@@ -1,5 +1,39 @@
-const { readFileSync } = require('node:fs');
+const { readFileSync, realpathSync } = require('node:fs');
 const path = require('node:path');
+
+function insideDirectory(directory, file) {
+  const relative = path.relative(directory, file);
+  return (
+    relative !== '' &&
+    relative !== '..' &&
+    !relative.startsWith('..' + path.sep) &&
+    !path.isAbsolute(relative)
+  );
+}
+
+// Local reports belong to the checkout. The workflow also stages artifacts in
+// named subdirectories of RUNNER_TEMP, which can live outside the checkout.
+function coverageReportPath(file, runnerDirectories = []) {
+  const requested = path.resolve(file);
+  const runner = process.env.RUNNER_TEMP;
+  const workspace = process.cwd();
+  // When the roots overlap, the more specific one owns the report.
+  const inRunner =
+    runner &&
+    insideDirectory(runner, requested) &&
+    (!insideDirectory(workspace, requested) || insideDirectory(workspace, runner));
+  const root = inRunner ? runner : workspace;
+  const directories = inRunner ? runnerDirectories : [''];
+  const directory = directories.find((dir) => insideDirectory(path.resolve(root, dir), requested));
+  const outside = () => new Error(`Report outside the allowed coverage directory: ${file}`);
+  if (directory === undefined) throw outside();
+  // Check the physical target against the trusted root too. A symlink in a
+  // downloaded report directory must not redirect the read to another tree.
+  const realFile = realpathSync.native(requested);
+  const allowedPrefix = path.join(realpathSync.native(root), directory, path.sep);
+  if (!realFile.startsWith(allowedPrefix)) throw outside();
+  return realFile;
+}
 
 function sourcePoint(location) {
   const start = location?.start;
@@ -51,9 +85,13 @@ function addBranchHits(file, baseline, reports, fileName) {
 }
 
 function supplementConformanceCoverage(files, vitestPath, evidencePaths) {
-  const vitest = JSON.parse(readFileSync(vitestPath, 'utf8'));
+  const runnerDirectories = (process.env.CONFORMANCE_PROVIDERS ?? '')
+    .split(/\s+/)
+    .filter((provider) => /^[a-z0-9-]+$/i.test(provider))
+    .map((provider) => `${provider}-conformance-coverage`);
+  const vitest = JSON.parse(readFileSync(coverageReportPath(vitestPath), 'utf8'));
   const evidence = evidencePaths.map((evidencePath) =>
-    JSON.parse(readFileSync(evidencePath, 'utf8')),
+    JSON.parse(readFileSync(coverageReportPath(evidencePath, runnerDirectories), 'utf8')),
   );
   for (const source of new Set(evidence.flatMap(Object.keys))) {
     const name = `gitnexus/${source}`;
@@ -67,4 +105,4 @@ function supplementConformanceCoverage(files, vitestPath, evidencePaths) {
   }
 }
 
-module.exports = { supplementConformanceCoverage };
+module.exports = { coverageReportPath, supplementConformanceCoverage };

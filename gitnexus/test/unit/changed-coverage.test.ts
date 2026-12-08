@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -54,17 +55,25 @@ function check(
   webSelected = false,
   conformance = false,
   evidence: string[] = ['conformance.json'],
+  reports = { cli: cliReport, web: webReport, vitest: 'vitest.json' },
+  runnerTemp = path.join(cwd, 'runner'),
 ) {
-  return spawnSync(process.execPath, [script, cliReport, webReport, 'vitest.json', ...evidence], {
-    cwd,
-    env: {
-      ...env,
-      CLI: String(cliSelected),
-      WEB: String(webSelected),
-      CONFORMANCE: String(conformance),
+  return spawnSync(
+    process.execPath,
+    [script, reports.cli, reports.web, reports.vitest, ...evidence],
+    {
+      cwd,
+      env: {
+        ...env,
+        RUNNER_TEMP: runnerTemp,
+        CONFORMANCE_PROVIDERS: 'java typescript',
+        CLI: String(cliSelected),
+        WEB: String(webSelected),
+        CONFORMANCE: String(conformance),
+      },
+      encoding: 'utf8',
     },
-    encoding: 'utf8',
-  });
+  );
 }
 
 function coveragePoint(start: number, end = start + 1) {
@@ -102,6 +111,77 @@ beforeEach(() => {
   commit('empty base');
 });
 afterEach(() => rmSync(cwd, { force: true, recursive: true }));
+
+it.each(['cli', 'web', 'vitest', 'evidence'] as const)(
+  'rejects a %s report outside its allowed directory before reading it',
+  (kind) => {
+    commit('unchanged');
+    write(cliReport, lcov(cli, []));
+    write('vitest.json', '{}');
+    write('conformance.json', '{}');
+    const reports = { cli: cliReport, web: webReport, vitest: 'vitest.json' };
+    const outside = path.join('..', path.basename(cwd) + '-sibling', 'unused-coverage-report.json');
+    if (kind !== 'evidence') reports[kind] = outside;
+    const evidence = [kind === 'evidence' ? outside : 'conformance.json'];
+    expect(check(kind !== 'web', kind === 'web', true, evidence, reports)).toMatchObject({
+      status: 1,
+      stderr: expect.stringContaining('outside the allowed coverage directory'),
+    });
+  },
+);
+
+it('reads staged package and provider reports with RUNNER_TEMP outside the checkout', () => {
+  commit('unchanged');
+  write('vitest.json', '{}');
+  const runner = mkdtempSync(path.join(tmpdir(), 'changed-coverage-runner-'));
+  const stage = (rel: string, text: string) => {
+    const file = path.join(runner, rel);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, text);
+    return file;
+  };
+  try {
+    const reports = {
+      cli: stage('lcov/gitnexus/coverage/vitest-lcov.info', lcov(cli, [])),
+      web: stage('lcov/gitnexus-web/coverage/lcov.info', lcov(web, [])),
+      vitest: 'vitest.json',
+    };
+    const evidence = [stage('java-conformance-coverage/source-coverage.json', '{}')];
+    expect(check(true, true, true, evidence, reports, runner)).toMatchObject({
+      status: 0,
+      stderr: '',
+    });
+  } finally {
+    rmSync(runner, { recursive: true, force: true });
+  }
+});
+
+it('reads workspace reports when the checkout itself is inside RUNNER_TEMP', () => {
+  commit('unchanged');
+  write(cliReport, lcov(cli, []));
+  write('vitest.json', '{}');
+  write('conformance.json', '{}');
+  const reports = { cli: cliReport, web: webReport, vitest: 'vitest.json' };
+  expect(check(true, false, true, ['conformance.json'], reports, path.dirname(cwd))).toMatchObject({
+    status: 0,
+    stderr: '',
+  });
+});
+
+it('checks the real report path and the selected runner evidence directories', () => {
+  commit('unchanged');
+  write(cliReport, lcov(cli, []));
+  write('vitest.json', '{}');
+  write('runner/unselected/source-coverage.json', '{}');
+  const named = 'runner/java-conformance-coverage/source-coverage.json';
+  symlinkSync(path.join(cwd, 'runner/unselected'), path.dirname(path.join(cwd, named)), 'junction');
+  for (const report of [named, 'runner/unselected/source-coverage.json']) {
+    expect(check(true, false, true, [report])).toMatchObject({
+      status: 1,
+      stderr: expect.stringContaining('outside the allowed coverage directory'),
+    });
+  }
+});
 
 it('omits conformance coverage for compiled files whose imports were rewritten after source mapping', () => {
   write(cli, source(20));
