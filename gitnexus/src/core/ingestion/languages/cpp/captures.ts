@@ -752,6 +752,39 @@ export function emitCppScopeCaptures(
     const prototypeReturn = nodeIfType(nodeMap['@type-binding.return'], 'declaration');
     if (prototypeReturn !== null && !isCppNamespaceScopeDeclaration(prototypeReturn)) continue;
 
+    // Out-of-class qualified definitions (`User Foo::pick() {}`) belong to the
+    // detached owner, never to the enclosing Module or Namespace scope (#4562):
+    // 1. Suppress bare-name value binding in `pass2AttachDeclarations` via empty
+    //    `@declaration.binding-name` while keeping `Method` node identity,
+    //    `qualifiedName`, and `@declaration.name` intact. Inline class methods
+    //    lack `@declaration.qualified_name` and keep their Class-scope binding.
+    // 2. Drop any `@type-binding.return` attached to a qualified function
+    //    definition (defense against future pointer/reference return rules).
+    if (
+      nodeMap['@declaration.qualified-candidate'] !== undefined &&
+      grouped['@declaration.method'] !== undefined &&
+      grouped['@declaration.qualified_name'] !== undefined &&
+      grouped['@declaration.binding-name'] === undefined
+    ) {
+      const bindingNode =
+        nodeMap['@declaration.name'] ??
+        nodeMap['@declaration.method'] ??
+        nodeMap['@declaration.qualified-candidate']!;
+      grouped['@declaration.binding-name'] = syntheticCapture(
+        '@declaration.binding-name',
+        bindingNode,
+        '',
+      );
+    }
+    const returnFn = nodeIfType(nodeMap['@type-binding.return'], 'function_definition');
+    if (returnFn !== null && resolveCppDetachedOwnerName(returnFn) !== undefined) {
+      if (grouped['@declaration.method'] !== undefined || grouped['@declaration.function'] !== undefined) {
+        delete grouped['@type-binding.return'];
+      } else {
+        continue;
+      }
+    }
+
     const parameterNode = nodeMap['@type-binding.parameter'];
     const parameterCapture = grouped['@type-binding.parameter'];
     if (parameterNode !== undefined && parameterCapture !== undefined) {

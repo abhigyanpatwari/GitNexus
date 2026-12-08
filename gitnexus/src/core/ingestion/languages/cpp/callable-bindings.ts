@@ -98,9 +98,11 @@ export function findCallableBindingsAndAdlBlocker(
           )
         : [],
   });
+  const allowMethodBindings =
+    claim.scope?.kind !== 'Module' && claim.scope?.kind !== 'Namespace';
   const isCallable = (binding: BindingRef): boolean =>
     binding.def.type === 'Function' ||
-    binding.def.type === 'Method' ||
+    (allowMethodBindings && binding.def.type === 'Method') ||
     binding.def.type === 'Constructor';
   const callables = new Map<string, SymbolDefinition>();
   for (const binding of normalizeIncludedCallableDeclarations(claim.bindings, scopes)) {
