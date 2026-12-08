@@ -943,7 +943,10 @@ async function respawnWithHeap(
     childEnv.MALLOC_ARENA_MAX === undefined &&
     !/(?:^|:)glibc\.malloc\.arena_max=/.test(childEnv.GLIBC_TUNABLES ?? '') &&
     hostGlibcVersion() !== null;
+  // An inherited value must not make the child redraw in place into a stream
+  // the supervisor will not forward to a terminal.
   if (shouldBridgeRespawnProgressTty()) childEnv[RESPAWN_PROGRESS_ENV] = '1';
+  else delete childEnv[RESPAWN_PROGRESS_ENV];
   let childExit = await runRespawnedAnalyze(
     childArgs,
     limitWriterArenas ? { ...childEnv, MALLOC_ARENA_MAX: '2' } : childEnv,
