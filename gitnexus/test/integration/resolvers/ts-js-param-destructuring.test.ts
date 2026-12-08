@@ -600,6 +600,13 @@ class SecondOptions { a = new FirstItem(); }
 /** @param {SecondOptions} secondOptions */
 function slots({a}, {b} = {b:new SecondItem()}) { return [a.ping(),b.ping()]; }
 `,
+    'bare-tag.js': `
+class Pinger { ping() { return 'pinger'; } }
+/** @param {Object} opts */
+function bareObject({ address = new Pinger() } = {}) { return address.ping(); }
+/** @param {*} opts */
+function bareAny({ address = new Pinger() } = {}) { return address.ping(); }
+`,
   });
 
   it.each([
@@ -620,6 +627,19 @@ function slots({a}, {b} = {b:new SecondItem()}) { return [a.ping(),b.ping()]; }
     );
     expectRefusal(result(), 'omitted.js', 6, 'ping', 'receiver-type-unresolved');
   });
+
+  it.each([
+    ['bareObject', 4],
+    ['bareAny', 6],
+  ])(
+    'leaves %s unresolved: the tag types the parameter, so its default adds no evidence',
+    (caller, line) => {
+      // tsc binds the tag's type to the parameter and leaves the element `any`;
+      // the binding's own default is not consulted.
+      expect(methodTargets(result(), caller)).toEqual([]);
+      expectRefusal(result(), 'bare-tag.js', line, 'ping', 'receiver-type-unresolved');
+    },
+  );
 
   it.each([
     ['dottedAlone', 'js-roots.js', 4, 'ping', 'receiver-unresolved'],
