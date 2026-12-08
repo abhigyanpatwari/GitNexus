@@ -23,6 +23,7 @@ import path from 'node:path';
 import type { GraphNode, GraphRelationship } from 'gitnexus-shared';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
 import type { PipelineResult } from '../../src/types/pipeline.js';
+import { useFixture } from './resolvers/helpers.js';
 
 const FIXTURE = path.resolve(__dirname, '..', 'fixtures', 'nest-route-app');
 
@@ -747,34 +748,13 @@ describe('NestJS controllers in one file with a handler of the same name', () =>
       '',
     ].join('\n'),
   };
-  let repo: string | undefined;
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-nest-same-name-'));
-    for (const [file, source] of Object.entries(SOURCES)) {
-      await fs.mkdir(path.join(repo, path.dirname(file)), { recursive: true });
-      await fs.writeFile(path.join(repo, file), source);
-    }
-    result = await runPipelineFromRepo(repo, () => {}, {});
-  }, 120_000);
-
-  afterAll(async () => {
-    if (repo !== undefined) await fs.rm(repo, { recursive: true, force: true });
-  });
-
-  const responseKeys = (url: string): unknown => {
-    let keys: unknown = 'no route';
-    result.graph.forEachNode((node) => {
-      if (node.label === 'Route' && node.properties.name === url)
-        keys = node.properties.responseKeys;
-    });
-    return keys;
-  };
+  const result = useFixture('nest-same-name', SOURCES, {}, 120_000);
+  const responseKeys = (url: string) =>
+    result().graph.getNode(`Route:GET ${url}`)?.properties.responseKeys;
 
   it('links each route to the method of its own controller', () => {
-    expect(handlingMethods(result, '/one/x')).toEqual(['OneController.x']);
-    expect(handlingMethods(result, '/two/x')).toEqual(['TwoController.x']);
+    expect(handlingMethods(result(), '/one/x')).toEqual(['OneController.x']);
+    expect(handlingMethods(result(), '/two/x')).toEqual(['TwoController.x']);
   });
 
   it('reads each response shape from its own method', () => {
