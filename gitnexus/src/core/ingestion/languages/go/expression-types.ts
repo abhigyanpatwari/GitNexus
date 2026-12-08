@@ -13,6 +13,7 @@ import { classOfQualifiedTypeSpelling } from '../../scope-resolution/passes/comp
 import {
   findClassBindingInScope,
   findReceiverTypeBinding,
+  isClassLike,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
@@ -119,6 +120,24 @@ function parameterResult(
   return resultAtArity(returns.get(name), arity);
 }
 
+export interface GoSelectedReturnCall {
+  readonly arity: number | undefined;
+  readonly indexArgument?: SyntaxNode;
+  readonly definition: SymbolDefinition;
+  readonly node: SyntaxNode;
+  readonly inScope: string;
+}
+
+const selectedReturns = new WeakMap<
+  TypeRef,
+  GoSelectedReturnCall | { readonly definition: SymbolDefinition }
+>();
+
+export function goSelectedCallForResult(type: TypeRef): GoSelectedReturnCall | undefined {
+  const selected = selectedReturns.get(type);
+  return selected && 'node' in selected ? selected : undefined;
+}
+
 function definitionType(
   def: SymbolDefinition,
   context: GoExpressionTypeContext,
@@ -126,9 +145,10 @@ function definitionType(
 ): TypeRef | undefined {
   const origin = context.indexes.moduleScopes.get(def.filePath);
   if (origin === undefined) return undefined;
-  return invoked
-    ? declaredType(def.returnType, origin, 'return-annotation')
-    : declaredType(def.declaredType, origin);
+  if (!invoked) return declaredType(def.declaredType, origin);
+  const returned = declaredType(def.returnType, origin, 'return-annotation');
+  if (returned) selectedReturns.set(returned, { definition: def });
+  return returned;
 }
 
 function moduleFunctions(
@@ -280,6 +300,101 @@ export function goRangeExpressionType(
   return goCallResultType(expr, inScope, context, seen);
 }
 
+const INDEXED_COLLECTIONS = new Set(['array_type', 'slice_type', 'map_type']);
+
+function declaredIndexedSignature(node: SyntaxNode, name: string): SyntaxNode | undefined {
+  let type = node.childForFieldName('type') ?? node.parent?.childForFieldName('type');
+  for (const list of [node.childForFieldName('parameters'), node.childForFieldName('result')]) {
+    const parameter = list?.namedChildren.find((p) =>
+      p.childrenForFieldName('name').some((id) => id.text === name),
+    );
+    if (parameter) type = parameter.childForFieldName('type');
+  }
+  if (!type || !INDEXED_COLLECTIONS.has(type.type)) return undefined;
+  const element = type.childForFieldName('element') ?? type.childForFieldName('value');
+  return element?.type === 'function_type' ? element : undefined;
+}
+
+function indexedValueResult(
+  base: SyntaxNode,
+  inScope: string,
+  context: GoExpressionTypeContext,
+  arity: number | undefined,
+): TypeRef | undefined {
+  if (base.type !== 'identifier') return undefined;
+  const binding = findReceiverTypeBinding(inScope, base.text, context.indexes, {
+    position: positionOf(base),
+  });
+  if (
+    !binding?.bindingRange ||
+    binding.source === 'return-annotation' ||
+    context.indexes.scopeTree.getScope(binding.declaredAtScope)?.filePath !== context.file.filePath
+  )
+    return undefined;
+  const signature = declaredIndexedSignature(nodeAt(context.root, binding.bindingRange), base.text);
+  if (!signature) return undefined;
+  const result = resultAtArity(computeGoDeclarationArity(signature), arity);
+  const type = declaredType(result, binding.declaredAtScope, binding.source);
+  return type && { ...type, lookupPosition: positionOf(signature) };
+}
+
+function possibleIndexType(
+  index: SyntaxNode,
+  inScope: string,
+  context: GoExpressionTypeContext,
+): boolean {
+  const qualified = index.type === 'selector_expression';
+  const name = qualified ? index.childForFieldName('operand') : index;
+  if (name?.type !== 'identifier') return false;
+  const claim = lookupNameClaim(inScope, name.text, context.indexes, {
+    position: positionOf(name),
+    purpose: 'value',
+  });
+  if (qualified) return claim.imports.some((entry) => entry.kind === 'namespace');
+  if (claim.status === 'blocked' || claim.claims.some((entry) => entry.purpose === 'value'))
+    return false;
+  if (claim.bindings.length) return claim.bindings.every(({ def }) => isClassLike(def.type));
+  return !claim.typeBinding && !claim.scope?.lexicalNames?.has(name.text);
+}
+
+function callArity(call: SyntaxNode): number | undefined {
+  const args = call
+    .childForFieldName('arguments')
+    ?.namedChildren.filter((arg) => arg.type !== 'comment');
+  // A single call can supply several positional arguments in Go.
+  return args?.length === 1 && args[0]?.type === 'call_expression' ? undefined : args?.length;
+}
+
+/** A single identifier between brackets can index a value or instantiate a function.
+ * The range pass validates a selected function's signature before using its result. */
+export function goRangeProducerType(
+  node: SyntaxNode,
+  inScope: string,
+  context: GoExpressionTypeContext,
+): TypeRef | undefined {
+  const call = unwrapTransparentReceiver(node);
+  const indexed = call.type === 'call_expression' ? call.childForFieldName('function') : undefined;
+  if (indexed?.type !== 'index_expression') return goRangeExpressionType(call, inScope, context);
+  const base = indexed.childForFieldName('operand');
+  const index = indexed.childForFieldName('index');
+  if (!base || !index) return undefined;
+  const arity = callArity(call);
+  const value = indexedValueResult(base, inScope, context, arity);
+  if (value) return value;
+  if (!possibleIndexType(index, inScope, context)) return undefined;
+  const result = callableType(base, inScope, context, new Set(), arity);
+  const selected = result && selectedReturns.get(result);
+  if (!result || !selected) return undefined;
+  selectedReturns.set(result, {
+    definition: selected.definition,
+    node: call,
+    inScope,
+    arity,
+    indexArgument: index,
+  });
+  return result;
+}
+
 /** The selected callable's result spelling, including every slot of a result list. */
 export function goCallResultType(
   call: SyntaxNode,
@@ -289,13 +404,12 @@ export function goCallResultType(
 ): TypeRef | undefined {
   const fn = call.childForFieldName('function');
   if (fn === null) return undefined;
-  const args = call
-    .childForFieldName('arguments')
-    ?.namedChildren.filter((arg) => arg.type !== 'comment');
-  // A single call can supply several positional arguments in Go.
-  const arity =
-    args?.length === 1 && args[0]?.type === 'call_expression' ? undefined : args?.length;
-  return callableType(fn, inScope, context, seen, arity);
+  const arity = callArity(call);
+  const result = callableType(fn, inScope, context, seen, arity);
+  const selected = result && selectedReturns.get(result);
+  if (result && selected)
+    selectedReturns.set(result, { definition: selected.definition, node: call, inScope, arity });
+  return result;
 }
 
 /** A selector can use a function value's result after an explicit invocation. */

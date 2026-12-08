@@ -73,29 +73,32 @@ describe('Go method selection on unnamed containers', () => {
   it.each([
     ['Visit', /\b(?:p|xs|k)\.Visit\(/, 8],
     ['Probe', /(?:\(f\)|\bf\(\)|\bxs)\.Probe\(/, 5],
-  ] as const)('records each compiler-rejected %s without a call or member read', (name, pattern, count) => {
-    const result = graph();
-    for (const kind of ['CALLS', 'ACCESSES']) {
-      expect(
-        getRelationships(result, kind).filter(
-          (edge) => edge.sourceFilePath === 'invalid/main.go' && edge.target === name,
-        ),
-      ).toEqual([]);
-    }
-
-    const sites = invalidSource.split('\n').flatMap((line, index) => {
-      const start = pattern.exec(line)?.index;
-      return start === undefined ? [] : [{ line: index + 1, col: start }];
-    });
-    expect(sites).toHaveLength(count);
-    for (const { line, col } of sites) {
-      for (const kind of ['call', 'read'] as const) {
-        expect(suppressionReasonsAt(result, ['invalid/main.go', line, col, name, kind])).toEqual([
-          'receiver-unresolved',
-        ]);
+  ] as const)(
+    'records each compiler-rejected %s without a call or member read',
+    (name, pattern, count) => {
+      const result = graph();
+      for (const kind of ['CALLS', 'ACCESSES']) {
+        expect(
+          getRelationships(result, kind).filter(
+            (edge) => edge.sourceFilePath === 'invalid/main.go' && edge.target === name,
+          ),
+        ).toEqual([]);
       }
-    }
-  });
+
+      const sites = invalidSource.split('\n').flatMap((line, index) => {
+        const start = pattern.exec(line)?.index;
+        return start === undefined ? [] : [{ line: index + 1, col: start }];
+      });
+      expect(sites).toHaveLength(count);
+      for (const { line, col } of sites) {
+        for (const kind of ['call', 'read'] as const) {
+          expect(suppressionReasonsAt(result, ['invalid/main.go', line, col, name, kind])).toEqual([
+            'receiver-unresolved',
+          ]);
+        }
+      }
+    },
+  );
 
   it.each(['indexed', 'mapped', 'ranged', 'invoked', 'groupedCallee', 'variadicCallee'])(
     'resolves the projected value in %s',

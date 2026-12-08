@@ -6,7 +6,7 @@ import type { SemanticModel } from '../../model/semantic-model.js';
 import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
 import {
   bindGoInvokedReceivers,
-  goRangeExpressionType,
+  goRangeProducerType,
   type GoExpressionTypeContext,
 } from './expression-types.js';
 import { bindGoVarResults } from './var-spec.js';
@@ -116,7 +116,7 @@ function bindRange(loop: SyntaxNode, file: RangeFile, namedTypes: GoNamedRangeTy
   // The range operand is outside the iteration variables' scope. Use the
   // indexed loop parent, or walk its syntax ancestors if extraction missed it.
   const enclosing = loopScope?.parent ?? context.scopeOf(loop, 'Function')?.id ?? module.id;
-  const original = goRangeExpressionType(right, enclosing, context);
+  const original = goRangeProducerType(right, enclosing, context);
   const collection =
     original &&
     namedTypes.resolve(

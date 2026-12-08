@@ -1,7 +1,8 @@
 import { importEdgeFiles, type ParsedFile, type Scope, type TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
-import type { GoExpressionTypeContext } from './expression-types.js';
+import { goSelectedCallForResult, type GoExpressionTypeContext } from './expression-types.js';
+import { GoGenericRangeResults } from './generic-range-result.js';
 import { canonicalGoTypeSpelling, normalizeGoReturnType } from './interpret.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
@@ -51,6 +52,7 @@ export class GoNamedRangeTypes {
   private readonly imports = new Map<string, Names>();
   private readonly answers = new WeakMap<TypeRef, GoRangeType | null>();
   private readonly templates = new WeakMap<TypeRef, GoRangeTemplate>();
+  private readonly callResults = new GoGenericRangeResults(receiverTypeParameters);
 
   constructor(
     files: readonly ParsedFile[],
@@ -181,19 +183,21 @@ export class GoNamedRangeTypes {
     spellings: readonly string[],
     ref: GoRangeType,
     current: GoExpressionTypeContext,
-  ): GoRangeType[] | undefined {
-    const args: GoRangeType[] = [];
-    for (const spelling of spellings) {
-      // A type parameter of the caller never names a concrete same-spelled type
-      // from its package. Qualified names already supply their own namespace.
-      for (const token of spelling.matchAll(/[\p{L}_][\p{L}\p{Nd}_]*/gu)) {
-        const offset = token.index ?? 0;
-        if (spelling[offset - 1] === '.' || spelling[offset + token[0].length] === '.') continue;
-        if (this.lookup(token[0], ref, current) === null) return undefined;
-      }
-      args.push(rangeTypeAt(spelling, ref));
+  ): readonly GoRangeType[] | undefined {
+    const args = ref.rangeTypeArguments ?? spellings.map((spelling) => rangeTypeAt(spelling, ref));
+    return args.every((argument) => this.concreteArgument(argument, current)) ? args : undefined;
+  }
+
+  private concreteArgument(argument: TypeRef, current: GoExpressionTypeContext): boolean {
+    const spelling = argument.declaredSpelling ?? argument.rawName;
+    // A type parameter of the caller never names a concrete same-spelled type
+    // from its package. Qualified names already supply their own namespace.
+    for (const token of spelling.matchAll(/[\p{L}_][\p{L}\p{Nd}_]*/gu)) {
+      const offset = token.index ?? 0;
+      if (spelling[offset - 1] === '.' || spelling[offset + token[0].length] === '.') continue;
+      if (this.lookup(token[0], argument, current) === null) return false;
     }
-    return args;
+    return true;
   }
 
   private nextType(
@@ -215,7 +219,7 @@ export class GoNamedRangeTypes {
     if (!template) return application.arguments === undefined ? target : undefined;
     if (application.arguments?.length !== template.parameters.length || instantiated.has(target))
       return undefined;
-    const args = ref.rangeTypeArguments ?? this.argumentsAtUse(application.arguments, ref, current);
+    const args = this.argumentsAtUse(application.arguments, ref, current);
     if (!args) return undefined;
     instantiated.add(target);
     return instantiateGoRangeType(template, args, target);
@@ -228,8 +232,15 @@ export class GoNamedRangeTypes {
     spelling: string,
     current: GoExpressionTypeContext,
   ): GoRangeType | undefined {
-    if (RANGE_CONTAINER.test(spelling)) return binding;
-    let ref: GoRangeType | undefined = binding;
+    const call = goSelectedCallForResult(binding);
+    let ref: GoRangeType | undefined = call
+      ? this.callResults.resolve(call, binding, current, this.contextFor, (argument) =>
+          this.concreteArgument(argument, current),
+        )
+      : binding;
+    if (!ref) return undefined;
+    if (ref !== binding) spelling = ref.declaredSpelling ?? ref.rawName;
+    if (RANGE_CONTAINER.test(spelling)) return ref;
     let resolved: GoRangeType | undefined;
     const instantiated = new Set<TypeRef>();
     const path = new Set<TypeRef>();
