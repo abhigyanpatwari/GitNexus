@@ -1,0 +1,23 @@
+using System;
+public class Receiver { }
+public class Parent { }
+public class Child : Parent { }
+public static class Ext
+{
+    public static void Exact(this Receiver r, string[] a) => Console.WriteLine("Ext.Exact(string[])");
+    public static void Covariant(this Receiver r, params object[] a) => Console.WriteLine(a.GetType());
+    public static void Ranked(this Receiver r, Parent[,] a) => Console.WriteLine("Ext.Ranked(Parent[,])");
+    public static void Ranked(this Receiver r, Child[,] a) => Console.WriteLine("Ext.Ranked(Child[,])");
+}
+public class Calls
+{
+    public static void ExactArray(Receiver r, string[] a) => r.Exact(a);
+    public static void NormalParams(Receiver r, string[] a) => r.Covariant(a);
+    public static void ExpandedParams(Receiver r, int[] a) => r.Covariant(a);
+    public static void BestArray(Receiver r, Child[,] a) => r.Ranked(a);
+    public static void Main() {
+        var r = new Receiver();
+        ExactArray(r, new string[0]); NormalParams(r, new string[0]);
+        ExpandedParams(r, new int[0]); BestArray(r, new Child[0, 0]);
+    }
+}

@@ -501,6 +501,30 @@ function pickBetterConversion(
   };
 }
 
+function lookupExtensionCandidates(
+  candidates: readonly ExtensionCandidate[],
+  call: CallEvidence,
+): ReceiverMemberResolution {
+  const rejected: string[] = [];
+  for (const tier of visibleNamespaces(call.scope, call.scopes)) {
+    const visible = candidates.filter((c) =>
+      tier.some((target) => target.path === (target.staticClass ? c.ownerKey : c.namespace)),
+    );
+    const matches = visible
+      .map((c) => checkCandidate(c, call))
+      .filter((c): c is RankedCandidate => c !== undefined);
+    if (matches.length) return pickBetterConversion(matches, call.args);
+    rejected.push(...visible.map((candidate) => candidate.def.nodeId));
+  }
+  return {
+    kind: 'inapplicable',
+    candidateIds: rejected,
+    detail: rejected.length
+      ? 'csharp-extension-method-inapplicable'
+      : 'csharp-extension-method-out-of-scope',
+  };
+}
+
 export function resolveCsharpExtensionMember(
   ownerDef: SymbolDefinition,
   memberName: string,
@@ -535,14 +559,5 @@ export function resolveCsharpExtensionMember(
     ranks: supertypeKeys(ownerDef, scopes),
     scopes,
   };
-  for (const tier of visibleNamespaces(site.inScope, scopes)) {
-    const matches = candidates
-      .filter((c) =>
-        tier.some((target) => target.path === (target.staticClass ? c.ownerKey : c.namespace)),
-      )
-      .map((c) => checkCandidate(c, call))
-      .filter((c): c is RankedCandidate => c !== undefined);
-    if (matches.length) return pickBetterConversion(matches, call.args);
-  }
-  return undefined;
+  return lookupExtensionCandidates(candidates, call);
 }
