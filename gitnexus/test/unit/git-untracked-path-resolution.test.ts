@@ -5,14 +5,14 @@
  * reported a clean tree as partial/unknown (CLI exit 1) instead of exit 0.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, existsSync, symlinkSync, writeFileSync } from 'fs';
-import path from 'path';
+import { chmodSync, existsSync, symlinkSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { createTempDirPool } from '../helpers/temp-dir-pool.js';
 import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
 
 // Hide every `which` binary: the old resolver shelled out to one of them.
-vi.mock('fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('fs')>();
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
   const hideWhich = (p: unknown) => /[\\/]which(\.exe)?$/.test(String(p));
   return {
     ...actual,
@@ -70,7 +70,11 @@ describe.skipIf(process.platform === 'win32')('listUntrackedPaths git resolution
     const decoy = tempDirs.dir();
     writeFileSync(path.join(decoy, 'git'), '#!/bin/sh\nexit 0\n');
     chmodSync(path.join(decoy, 'git'), 0o644);
-    process.env.PATH = [decoy, ''].join(path.delimiter);
-    expect(listUntrackedPaths(repo)).toBeNull();
+    const bin = tempDirs.dir();
+    symlinkSync(realGit(), path.join(bin, 'git'));
+    // Decoy first: null alone could mean exec of the decoy failed. A later
+    // valid entry must still resolve, which only happens if the decoy is skipped.
+    process.env.PATH = [decoy, '', bin].join(path.delimiter);
+    expect(listUntrackedPaths(repo)).toEqual(['extra.ts']);
   });
 });
