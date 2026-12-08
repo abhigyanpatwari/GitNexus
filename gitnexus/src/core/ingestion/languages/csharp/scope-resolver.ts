@@ -47,6 +47,7 @@ import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
+import { csharpConversionRank, resolveCsharpExtensionMember } from './extension-methods.js';
 
 const declarationImports = new WeakMap<
   readonly ParsedFile[],
@@ -146,6 +147,19 @@ const csharpScopeResolver: ScopeResolver = {
   // same namespace, without any `using` directive. See
   // `namespace-siblings.ts` for the implementation.
   populateNamespaceSiblings: populateCsharpNamespaceSiblings,
+
+  // Extension methods: `order.WithTax(rate)` dispatches to a static
+  // `WithTax(this Order order, decimal rate)` in an imported static class when
+  // `Order` declares no applicable member of that name. See
+  // `extension-methods.ts` for the lookup rules.
+  resolveReceiverMember: resolveCsharpExtensionMember,
+  // Also run it for compound receivers (`cart.Current.WithTax(..)`,
+  // `cart.Latest().IsLarge()`); the hook declines for `base.` itself.
+  receiverMemberLookupCoversAllCalls: true,
+
+  // Overloads the exact-type filter rejects (`1.5f` for `G(double)`): drop the
+  // ones a literal provably cannot convert to instead of keeping every arity match.
+  conversionRankFn: csharpConversionRank,
 
   // The inheritance pre-pass runs before those siblings exist, so a base
   // declared in another file of the SAME named namespace binds here. Exact
