@@ -123,8 +123,14 @@ export function collectGoLocalNameClaims(
   root: SyntaxNode,
 ): ReadonlyMap<number, readonly NameClaim[]> {
   const byScope = new Map<number, NameClaim[]>();
-  const rangeVariables = new Map<number, ReadonlySet<string> | undefined>();
-  const parameters = new Map<number, ReadonlySet<string> | undefined>();
+  const bindingsByScope = new Map<
+    number,
+    {
+      seen: Set<string>;
+      loopVariables?: ReadonlySet<string>;
+      parameters?: ReadonlySet<string>;
+    }
+  >();
 
   const add = (
     scope: SyntaxNode | null,
@@ -134,20 +140,26 @@ export function collectGoLocalNameClaims(
   ): void => {
     if (scope === null) return;
     let claims = byScope.get(scope.id);
-    if (!rangeVariables.has(scope.id)) {
-      rangeVariables.set(scope.id, rangeVariablesOfBody(scope));
-      parameters.set(scope.id, parameterNamesOfBody(scope));
+    let bindings = bindingsByScope.get(scope.id);
+    if (!bindings) {
+      bindings = {
+        seen: new Set<string>(),
+        loopVariables: rangeVariablesOfBody(scope),
+        parameters: parameterNamesOfBody(scope),
+      };
+      bindingsByScope.set(scope.id, bindings);
     }
-    const loopVariables = rangeVariables.get(scope.id);
-    const parameterNames = parameters.get(scope.id);
     for (const nameNode of names) {
       const name = nameNode.text;
       if (nameNode.type !== 'identifier' || name === '_') continue;
-      if (loopVariables?.has(name) === true) continue;
-      if (claims?.some((claim) => claim.name === name) === true) continue;
-      if (claims === undefined) byScope.set(scope.id, (claims = []));
+      if (bindings.loopVariables?.has(name) || bindings.seen.has(name)) continue;
+      bindings.seen.add(name);
+      if (claims === undefined) {
+        claims = [];
+        byScope.set(scope.id, claims);
+      }
       claims.push(
-        parameterNames?.has(name) === true
+        bindings.parameters?.has(name)
           ? {
               name,
               range: rangeOf(scope),
