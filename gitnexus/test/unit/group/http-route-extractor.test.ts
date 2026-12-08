@@ -4959,7 +4959,7 @@ async def standalone():
         const uid = 'Constructor:client.js:Client.constructor';
         fs.writeFileSync(
           path.join(tmpDir, filePath),
-          "export class Client { constructor() { this.ready = fetch('/api/users'); } }",
+          "const API = '/api';\nexport class Client { constructor() { this.ready = fetch(`${API}/users`); } }",
         );
         const rows = async (query: string) => {
           if (query.includes("'FETCHES'"))
@@ -4969,7 +4969,8 @@ async def standalone():
                 filePath,
                 routeId: 'Route:GET /api/users',
                 routePath: '/api/users',
-                fetchReason: `fetch-url-match|site:0:0:GET:${uid}`,
+                // The ingestion writes a site only for a request linked under its base.
+                fetchReason: `fetch-url-match|via:${uid}|site:2:51:GET:${uid}|base:API=/api`,
               },
             ];
           if (fallback && query.includes('UNWIND $filePaths'))
