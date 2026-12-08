@@ -442,8 +442,10 @@ async function projectsIn(
 }
 
 // Automatic NuGet imports and MSBuild command-line properties can also change the compilation.
-const opaqueBuildFiles = new Set(['Directory.Packages.props', 'Directory.Build.rsp']);
-const propsFiles = ['Directory.Build.props', 'Directory.Build.targets', ...opaqueBuildFiles];
+// Neither file's usings are modelled. A response file is not XML: its properties can import any file.
+const unmodelledUsingFiles = new Set(['Directory.Packages.props', 'Directory.Build.rsp']);
+const responseFile = 'Directory.Build.rsp';
+const propsFiles = ['Directory.Build.props', 'Directory.Build.targets', ...unmodelledUsingFiles];
 // `ProjectReference` also matches DisableTransitiveProjectReferences and item-definition metadata.
 const importedCompileInputs = /Compile|EnableDefault|ProjectReference|<Import\b/;
 
@@ -468,19 +470,21 @@ async function readDirectoryBuildFile(
   file: string,
 ): Promise<DirectoryBuildFile | undefined> {
   const absolute = path.join(root, file);
-  const opaque = opaqueBuildFiles.has(path.posix.basename(file));
+  const name = path.posix.basename(file);
   try {
-    if (opaque) {
+    if (name === responseFile) {
       await fs.access(absolute);
-    } else {
-      const text = await readManifestText(absolute);
-      if (text !== undefined)
-        return { mayCompile: importedCompileInputs.test(text), usings: directoryBuildUsings(text) };
+      return { mayCompile: true, usings: undefined };
+    }
+    const text = await readManifestText(absolute);
+    if (text !== undefined) {
+      const usings = unmodelledUsingFiles.has(name) ? undefined : directoryBuildUsings(text);
+      return { mayCompile: importedCompileInputs.test(text), usings };
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
   }
-  return { mayCompile: !opaque, usings: undefined };
+  return { mayCompile: true, usings: undefined };
 }
 
 /** The Directory.Build files that apply to a project: its directory and every ancestor. */

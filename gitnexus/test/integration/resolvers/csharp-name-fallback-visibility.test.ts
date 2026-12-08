@@ -400,6 +400,40 @@ const visibilityPrograms: VisibilityProgram[] = [
     visible: true,
     target: ['Color', 'B/Vendor.cs'],
   },
+  // Roslyn compiles B/Vendor.cs into project A in the next two: the response file imports a targets
+  // file, and Directory.Packages.props itself, each adding a Compile item.
+  {
+    name: 'response file adding a Compile item',
+    caller: 'A/Painter.cs',
+    files: {
+      'A/Painter.cs':
+        'namespace Vendor.Proto { public class Painter { public object Paint() => new Color(); } }',
+      'A/Vendor.cs': '',
+      'A/Directory.Build.rsp':
+        '-property:CustomAfterMicrosoftCommonTargets=%MSBuildThisFileDirectory%Extra.targets',
+      'A/Extra.targets':
+        '<Project><ItemGroup><Compile Include="../B/Vendor.cs" /></ItemGroup></Project>',
+      'B/B.csproj': sdkProject(),
+      'B/Vendor.cs': testVendor,
+    },
+    visible: true,
+    target: ['Color', 'B/Vendor.cs'],
+  },
+  {
+    name: 'Directory.Packages.props adding a Compile item',
+    caller: 'A/Painter.cs',
+    files: {
+      'A/Painter.cs':
+        'namespace Vendor.Proto { public class Painter { public object Paint() => new Color(); } }',
+      'A/Vendor.cs': '',
+      'A/Directory.Packages.props':
+        '<Project><ItemGroup><Compile Include="../B/Vendor.cs" /></ItemGroup></Project>',
+      'B/B.csproj': sdkProject(),
+      'B/Vendor.cs': testVendor,
+    },
+    visible: true,
+    target: ['Color', 'B/Vendor.cs'],
+  },
   {
     name: 'nearer empty targets',
     caller: 'src/App/Painter.cs',
