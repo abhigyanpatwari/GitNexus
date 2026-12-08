@@ -21,6 +21,10 @@ describe('Java HttpClient and Apache HttpClient symbol attribution (#1870)', () 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  // java 21 (java.net.http, a local server): `HttpRequest.newBuilder()...build()` alone sends
+  // nothing, only `client.send(req, ...)` does, so every request below is passed to a client.
+  // The scanner has no data flow to tell a request that is never sent from one that is returned
+  // or stored for another method to send, so it reports a request where it is built.
   it('resolves enclosing method symbols for Apache HttpClient and Java HttpClient calls', async () => {
     const dir = path.join(tmpDir, 'java-http-symbol-attribution');
     const rel = 'src/main/java/com/example/GatewayClient.java';
@@ -40,12 +44,13 @@ public class GatewayClient {
         .uri(URI.create("/api/users/42"))
         .GET()
         .build();
+    client.send(req, null);
     client.send(HttpRequest.newBuilder(URI.create("/api/users")).POST(HttpRequest.BodyPublishers.noBody()).build(), null);
   }
 
-  public void createOrder() {
-    new HttpGet("/api/orders/1");
-    new HttpPost("/api/orders");
+  public void createOrder(org.apache.http.client.HttpClient apache) throws Exception {
+    apache.execute(new HttpGet("/api/orders/1"));
+    apache.execute(new HttpPost("/api/orders"));
   }
 }
 `,
@@ -65,15 +70,15 @@ public class GatewayClient {
             name: 'fetchUsers',
             filePath: rel,
             startLine: 8,
-            endLine: 14,
+            endLine: 15,
             labels: ['Method'],
           },
           {
             uid: 'Method:GatewayClient.createOrder',
             name: 'createOrder',
             filePath: rel,
-            startLine: 16,
-            endLine: 19,
+            startLine: 17,
+            endLine: 20,
             labels: ['Method'],
           },
         ];
