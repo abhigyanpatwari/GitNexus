@@ -49,3 +49,27 @@ export function phpMemberIsAccessible(
       dispatch.mroFor(ownerId).includes(caller.nodeId))
   );
 }
+
+/**
+ * The declaring owners whose PRIVATE method of the called name a call written in
+ * `inScope` binds to before it looks at the receiver's own class. PHP resolves a
+ * private method against the class the call is written in: inside `Parent`, a
+ * call on a `Child` receiver reaches `Parent`'s private method even when `Child`
+ * declares one of the same name. That holds when the calling class is an ancestor
+ * of the receiver's class; the owners are the calling class and the traits it
+ * composes (their members were copied into it).
+ */
+export function phpCallerPrivateOwners(
+  receiverOwnerId: string,
+  inScope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+): readonly string[] {
+  const caller = findEnclosingClassDef(inScope, indexes, { stopAtUnnamedClass: true });
+  const dispatch = indexes.methodDispatch;
+  if (!caller || caller.nodeId === receiverOwnerId) return [];
+  if (!dispatch.extendsOnlyMroFor?.(receiverOwnerId).includes(caller.nodeId)) return [];
+  const traits = dispatch
+    .mroFor(caller.nodeId)
+    .filter((traitId) => composesTrait(caller.nodeId, traitId, indexes));
+  return [caller.nodeId, ...traits];
+}

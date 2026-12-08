@@ -619,3 +619,51 @@ class UsesOuter
     expect(targets(caller)).toEqual([]);
   });
 });
+
+// php 8.6: a call written in `P` reaches `P`'s own private `m` on a `C` receiver,
+// whatever `C` declares under that name (private, protected or public); written
+// in a class that does not declare it, it is refused: "Call to private method
+// C3::m() from scope P3", "P5::m() from scope C5".
+describe('PHP private methods by the class the call is written in', () => {
+  const result = useFixture('php-private-calling-scope', {
+    'src/Scope.php': `<?php
+namespace App;
+
+class P
+{
+    private function m(): string { return 'P'; }
+    public function callPrivate(CPrivate $c): string { return $c->m(); }
+    public function callProtected(CProtected $c): string { return $c->m(); }
+    public function callPublic(CPublic $c): string { return $c->m(); }
+}
+class CPrivate extends P { private function m(): string { return 'CPrivate'; } }
+class CProtected extends P { protected function m(): string { return 'CProtected'; } }
+class CPublic extends P { public function m(): string { return 'CPublic'; } }
+
+class P3 { public function callM3(C3 $c): string { return $c->m(); } }
+class C3 extends P3 { private function m(): string { return 'C3'; } }
+
+class P5 { private function m(): string { return 'P5'; } }
+class C5 extends P5 { public function callM5(): string { return $this->m(); } }
+
+function outsideChild(CPrivate $c): string { return $c->m(); }
+`,
+  });
+
+  const targets = (caller: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.rel.targetId.startsWith('Method:'))
+      .map((c) => c.rel.targetId)
+      .sort(compareCodeUnits);
+
+  it.each(['callPrivate', 'callProtected', 'callPublic'])('%s binds to P.m', (caller) => {
+    expect(targets(caller)).toEqual(['Method:src/Scope.php:P.m#0']);
+  });
+
+  it.each(['callM3', 'callM5', 'outsideChild'])(
+    'refuses the private call in %s, as php does',
+    (caller) => {
+      expect(targets(caller)).toEqual([]);
+    },
+  );
+});

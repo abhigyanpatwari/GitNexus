@@ -20,7 +20,7 @@
  */
 
 import { indexPhpFluentArguments } from './fluent-arguments.js';
-import { phpMemberIsAccessible } from './member-visibility.js';
+import { phpCallerPrivateOwners, phpMemberIsAccessible } from './member-visibility.js';
 import { collectTransitiveTraits, rememberDirectTraitUse } from './trait-use.js';
 import type { ParsedFile } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
@@ -31,7 +31,10 @@ import {
   isReceiverOwnedButUnbound,
   populateClassOwnedMembers,
 } from '../../scope-resolution/scope/walkers.js';
-import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import type {
+  ReceiverMemberResolution,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { GraphNodeLookup } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import {
@@ -364,9 +367,14 @@ const phpScopeResolver: ScopeResolver = {
   resolveReceiverMember(owner, name, site, indexes, model, excludeMember) {
     if (!['call', 'read', 'write'].includes(site.kind)) return undefined;
     const members = site.kind === 'call' ? model.methods : model.fields;
-    for (const ownerId of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
-      const candidates = members.lookupAllByOwner(ownerId, name);
-      if (!candidates.length) continue;
+    const resolveAt = (
+      ownerId: string,
+      privateOnly: boolean,
+    ): ReceiverMemberResolution | undefined => {
+      const candidates = members
+        .lookupAllByOwner(ownerId, name)
+        .filter((candidate) => !privateOnly || candidate.restrictedVisibility === 'private');
+      if (!candidates.length) return undefined;
       const permitted = candidates.filter(
         (candidate) =>
           !excludeMember?.(candidate) &&
@@ -380,6 +388,16 @@ const phpScopeResolver: ScopeResolver = {
       return compatible.length === 1
         ? { kind: 'resolved', definition: compatible[0]! }
         : { kind: 'ambiguous', candidateIds: compatible.map((def) => def.nodeId) };
+    };
+    // A private method of the class the call is written in outranks the receiver's own.
+    const callerOwners = phpCallerPrivateOwners(owner.nodeId, site.inScope, indexes);
+    for (const ownerId of callerOwners) {
+      const found = resolveAt(ownerId, true);
+      if (found) return found;
+    }
+    for (const ownerId of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
+      const found = resolveAt(ownerId, false);
+      if (found) return found;
     }
     return { kind: 'ambiguous', candidateIds: [] };
   },
