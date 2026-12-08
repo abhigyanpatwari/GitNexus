@@ -180,7 +180,8 @@ def test_probe_servers_classifies_sandbox_error_causes(monkeypatch, tmp_path):
         evaluator.SandboxError, match=r"the CLI session failed: error_\[REDACTED\]_\[REDACTED\]"
     ) as caught:
         evaluator._probe_servers(source, client, tmp_path)
-    assert client.api_key not in str(caught.value) and "secret12345" not in str(caught.value)
+    assert client.api_key not in str(caught.value)
+    assert "secret12345" not in str(caught.value)
 
     # Process timeout prefers process_state and detail even with a termination return code
     monkeypatch.setattr(
@@ -471,4 +472,5 @@ def test_preflight_failure_names_the_predicate_that_rejected_the_probe(
     with pytest.raises(evaluator.SandboxError, match=expected) as caught:
         evaluator._probe_servers(source, client, tmp_path)
     message = str(caught.value)
-    assert "without GitNexus" in message and "(1/1 successful tool results)" in message
+    assert "without GitNexus" in message
+    assert "(1/1 successful tool results)" in message
