@@ -123,7 +123,7 @@ export function invalidJavaIndex(via: IndexRoute): boolean {
   if (operand === undefined) return false;
   if (operand.kind === 'literal') return operand.value === 'invalid';
   const type = writtenIndexType(operand.value, via.declarationContext);
-  if (!type || !type.name || type.name === 'var' || /[@/]/.test(type.name)) return false;
+  if (!type?.name || type.name === 'var' || /[@/]/.test(type.name)) return false;
   const name = type.name.replace(/\s+/g, '');
   if (INDEX_PRIMITIVES.has(name)) return false;
   if (NON_INDEX_PRIMITIVES.has(name) || name.endsWith('[]') || name.includes('<')) return true;
