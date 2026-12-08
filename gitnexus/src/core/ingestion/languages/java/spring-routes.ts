@@ -272,7 +272,8 @@ const TYPE_DECLARATION_QUERY = `[(class_declaration) @type (interface_declaratio
 let typeDeclarationQuery: Parser.Query | undefined;
 
 function getTypeDeclarationQuery(): Parser.Query {
-  return (typeDeclarationQuery ??= new Parser.Query(Java, TYPE_DECLARATION_QUERY));
+  typeDeclarationQuery ??= new Parser.Query(Java, TYPE_DECLARATION_QUERY);
+  return typeDeclarationQuery;
 }
 
 /**
@@ -368,9 +369,9 @@ export function extractSpringTypes(tree: Parser.Tree, filePath: string): SharedS
     if (!name) continue;
     const kind = typeNode.type === 'interface_declaration' ? 'interface' : 'class';
 
-    const annNames = declarationAnnotations(typeNode).map(annotationName);
+    const annNames = new Set(declarationAnnotations(typeNode).map(annotationName));
     const isController =
-      kind === 'class' && (annNames.includes('RestController') || annNames.includes('Controller'));
+      kind === 'class' && (annNames.has('RestController') || annNames.has('Controller'));
     const classMethods = typeRequestMethods(typeNode);
 
     const methods = directMethods(typeNode)
