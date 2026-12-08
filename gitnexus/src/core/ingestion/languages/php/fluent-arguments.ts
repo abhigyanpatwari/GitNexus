@@ -96,8 +96,17 @@ function acceptsArgumentType(
   written: string | null | undefined,
   literal: string | undefined,
 ): boolean {
-  if (!written || written.toLowerCase() === 'mixed') return true;
+  if (!written) return true;
   // A matching literal works under strict and coercive typing. An unknown
   // expression or coercion-dependent match does not establish an invocation.
-  return written.toLowerCase() === literal;
+  const members = written.replace(/\/\*[\s\S]*?\*\/|(?:\/\/|#)[^\r\n]*/g, ' ').split('|');
+  return members.some((branch) => {
+    // PHP permits non-ASCII whitespace code points in identifiers.
+    const member = /^[\t\n\r ]*(\??[a-z]+)[\t\n\r ]*$/i.exec(branch)?.[1]?.toLowerCase();
+    if (member === 'mixed') return true;
+    if (!literal || !member) return false;
+    if (member.startsWith('?') && literal === 'null') return true;
+    const type = member.replace(/^\?/, '');
+    return type === literal || (type === 'float' && literal === 'int');
+  });
 }

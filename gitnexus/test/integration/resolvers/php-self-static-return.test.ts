@@ -303,6 +303,9 @@ class Maybe {
 function nullsafe() { $c = new Maybe; return $c->emptyResult()?->tag(); }
 class Arguments {
     function required(string $name): self { return $this; }
+    function union(string|int $value): static { return $this; }
+    function approximate(float /* |string| */ | Arguments $value): static { return $this; }
+    function optional(?string $value): static { return $this; }
     function collect(...$items): static { return $this; }
     function byReference(&$name): self { return $this; }
     private function hidden(): self { return $this; }
@@ -318,6 +321,12 @@ function wrongType() { $a = new Arguments; return $a->required([])->tag(); }
 function wrongScalar() { $a = new Arguments; return $a->required(123)->tag(); }
 function literalReference() { $a = new Arguments; return $a->byReference('x')->tag(); }
 function typedMatch() { $a = new Arguments; return $a->required('x')->tag(); }
+function unionString() { $a = new Arguments; return $a->union('x')->tag(); }
+function unionInt() { $a = new Arguments; return $a->union(value: 2)->tag(); }
+function widenInt() { $a = new Arguments; return $a->approximate(4)->tag(); }
+function commentType() { $a = new Arguments; return $a->approximate('text')->tag(); }
+function nullableArg() { $a = new Arguments; return $a->optional(null)->tag(); }
+function unionInvalid() { $a = new Arguments; return $a->union([])->tag(); }
 function hiddenProducer() { $a = new Arguments; return $a->hidden()->tag(); }
 interface Contract { function again(): static; function dispatch(); }
 final class Implementation implements Contract {
@@ -353,6 +362,10 @@ function spacedStatic() { $c = new Unicode; return $c->prefix()->tag(); }
     ['selfThis', 'Sub'],
     ['selfNew', 'Owner'],
     ['typedMatch', 'Arguments'],
+    ['unionString', 'Arguments'],
+    ['unionInt', 'Arguments'],
+    ['widenInt', 'Arguments'],
+    ['nullableArg', 'Arguments'],
     ['namedArg', 'Arguments'],
     ['extraArg', 'Arguments'],
     ['variadicArg', 'Arguments'],
@@ -366,6 +379,8 @@ function spacedStatic() { $c = new Unicode; return $c->prefix()->tag(); }
     ['unknownArg', 'Arguments'],
     ['hiddenProducer', 'Arguments'],
     ['wrongType', 'Arguments'],
+    ['unionInvalid', 'Arguments'],
+    ['commentType', 'Arguments'],
     ['wrongScalar', 'Arguments'],
     ['literalReference', 'Arguments'],
     ['assigned', 'Observer'],
