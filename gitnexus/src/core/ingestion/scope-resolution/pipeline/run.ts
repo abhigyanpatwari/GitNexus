@@ -1705,16 +1705,17 @@ export function runScopeResolution(
   // chain can consume a selected result even without an assignment.
   const receiverCallSite = provider.receiverCallSite;
   const callResultFiles = new Set<string>();
-  if (receiverCallSite !== undefined) {
+  if (receiverCallSite !== undefined || provider.callResultElementType !== undefined) {
     for (const file of parsedFiles) {
       if (
         file.callResultAssignmentSites?.some((site) => !refusedCallResultSites.has(site)) ||
-        file.referenceSites.some(
-          (site) =>
-            site.kind === 'call' &&
-            site.explicitReceiver !== undefined &&
-            receiverCallSite(site, indexes) !== undefined,
-        )
+        (receiverCallSite !== undefined &&
+          file.referenceSites.some(
+            (site) =>
+              site.kind === 'call' &&
+              site.explicitReceiver !== undefined &&
+              receiverCallSite(site, indexes) !== undefined,
+          ))
       ) {
         callResultFiles.add(file.filePath);
       }

@@ -1,4 +1,5 @@
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
+import { splitTopLevelGoList } from './generic-type-parameters.js';
 import { goLiteralEnd, isGoLiteralDelimiter } from './type-literals.js';
 
 export function interpretGoImport(captures: CaptureMatch): ParsedImport | null {
@@ -315,9 +316,9 @@ export function normalizeGoReturnType(text: string): string {
   let t = text.trim();
   // Multi-return syntax: (*T, error) → extract first type. Handles
   // the common Go pattern where functions return (value, error).
-  if (t.startsWith('(') && t.includes(',')) {
-    const closeIdx = t.indexOf(',');
-    t = t.slice(1, closeIdx).trim();
+  if (t.startsWith('(') && t.endsWith(')') && t.includes(',')) {
+    const slots = splitTopLevelGoList(t.slice(1, -1));
+    if (slots.length > 1) t = slots[0] ?? t;
   }
   t = stripGoOuterTypePrefixes(t);
   const mapValue = goMapValueType(t);

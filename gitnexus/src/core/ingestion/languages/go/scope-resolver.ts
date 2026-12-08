@@ -14,6 +14,7 @@ import {
 import { detectGoInterfaceImplementations } from './interface-impls.js';
 import { populateGoRangeBindings } from './range-binding.js';
 import { expandGoWildcardNames } from './expand-wildcards.js';
+import { goCallResultElementType, goVarResultNeedsSelection } from './var-spec.js';
 import { goMapValueType, goQualifiedTypeLookupSpelling } from './interpret.js';
 import { goIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { goIsNamespaceMemberVisible } from './namespace-member-visibility.js';
@@ -47,6 +48,9 @@ export const goScopeResolver: ScopeResolver = {
     expandGoWildcardNames(targetModuleScope, parsedFiles),
 
   mergeBindings: (existing, incoming, scopeId) => goMergeBindings(existing, incoming, scopeId),
+
+  callResultElementType: goCallResultElementType,
+  callResultAssignmentApplies: goVarResultNeedsSelection,
 
   arityCompatibility: (callsite, def) => goArityCompatibility(def, callsite),
 

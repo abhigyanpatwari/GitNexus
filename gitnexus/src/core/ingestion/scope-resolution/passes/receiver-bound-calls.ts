@@ -1981,11 +1981,12 @@ function emitReceiverBoundCallsInPass(
           const assignment = options.callResultProducers.get(
             callResultBindingKey(currentScopeId, baseName),
           );
+          // Arguments still read the previous binding while the producer is evaluating.
           if (
             assignment !== undefined &&
-            (assignment.callSite.startLine < site.atRange.startLine ||
-              (assignment.callSite.startLine === site.atRange.startLine &&
-                assignment.callSite.startCol <= site.atRange.startCol))
+            (assignment.callSite.endLine < site.atRange.startLine ||
+              (assignment.callSite.endLine === site.atRange.startLine &&
+                assignment.callSite.endCol <= site.atRange.startCol))
           ) {
             producerKey = selectedCallKey(parsed.filePath, assignment.callSite);
             selectedProducer = options.selectedCalls?.get(producerKey);

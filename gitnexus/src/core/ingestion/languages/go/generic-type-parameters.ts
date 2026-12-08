@@ -1,3 +1,4 @@
+import { goLiteralEnd, isGoLiteralDelimiter } from './type-literals.js';
 import type { ParsedFile, Range, SymbolDefinition } from 'gitnexus-shared';
 
 /**
@@ -119,7 +120,8 @@ export function splitTopLevelGoList(text: string): string[] {
   let start = 0;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
-    if (ch === '[' || ch === '{' || ch === '(') depth += 1;
+    if (isGoLiteralDelimiter(ch)) i = goLiteralEnd(text, i);
+    else if (ch === '[' || ch === '{' || ch === '(') depth += 1;
     else if (ch === ']' || ch === '}' || ch === ')') depth -= 1;
     else if (ch === ',' && depth === 0) {
       parts.push(text.slice(start, i));

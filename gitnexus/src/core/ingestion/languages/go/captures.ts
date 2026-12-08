@@ -14,6 +14,7 @@ import {
   synthesizeGoTypeBindings,
   extractSimpleTypeNameText,
   goTypeSwitchClauseNames,
+  goVarInitializers,
 } from './type-binding.js';
 import { collectGoLocalNameClaims } from './local-name-claims.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -75,15 +76,21 @@ const GO_CALLABLE_CAPTURE_OPTIONS = {
   // review). A length mismatch (multi-return call RHS) recognizes the node
   // but emits nothing.
   extractAssignment: (node: SyntaxNode) => {
-    if (node.type !== 'short_var_declaration' && node.type !== 'assignment_statement') {
-      return undefined;
+    let destinations: readonly SyntaxNode[];
+    let sources: readonly SyntaxNode[];
+    if (node.type === 'var_spec') {
+      const spec = goVarInitializers(node);
+      destinations = spec.names;
+      sources = spec.values;
+    } else {
+      if (node.type !== 'short_var_declaration' && node.type !== 'assignment_statement')
+        return undefined;
+      const left = node.childForFieldName('left');
+      const right = node.childForFieldName('right');
+      if (left?.type !== 'expression_list' || right?.type !== 'expression_list') return undefined;
+      destinations = left.namedChildren;
+      sources = right.namedChildren;
     }
-    const left = node.childForFieldName('left');
-    const right = node.childForFieldName('right');
-    if (left === null || right === null) return undefined;
-    if (left.type !== 'expression_list' || right.type !== 'expression_list') return undefined;
-    const destinations = left.namedChildren.filter((child): child is SyntaxNode => child !== null);
-    const sources = right.namedChildren.filter((child): child is SyntaxNode => child !== null);
     if (destinations.length <= 1 && sources.length <= 1) return undefined;
     if (destinations.length !== sources.length) return [];
     return destinations.map((destination, index) => ({ destination, source: sources[index]! }));

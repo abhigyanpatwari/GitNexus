@@ -1,5 +1,5 @@
 import type { CaptureMatch } from 'gitnexus-shared';
-import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
 const COMPOSITE_LITERAL_TYPE_NODE_TYPES = new Set([
   'type_identifier',
@@ -7,138 +7,169 @@ const COMPOSITE_LITERAL_TYPE_NODE_TYPES = new Set([
   'generic_type',
 ]);
 
-export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
-  const out: CaptureMatch[] = [];
+export interface GoVarInitializers {
+  readonly names: readonly SyntaxNode[];
+  readonly values: readonly SyntaxNode[];
+}
 
-  for (const node of rootNode.descendantsOfType('var_spec')) {
-    const name = node.childForFieldName('name');
-    const value = node.childForFieldName('value');
-    if (name?.type !== 'identifier' || value === null) continue;
+export function goVarInitializers(spec: SyntaxNode): GoVarInitializers {
+  return {
+    names: spec.childrenForFieldName('name'),
+    values:
+      spec.childForFieldName('value')?.namedChildren.filter((child) => child.type !== 'comment') ??
+      [],
+  };
+}
 
-    const rhsExpr = value.namedChildren[0];
-    if (rhsExpr === undefined) continue;
-    const typeNode = extractCompositeLiteralTypeNode(rhsExpr);
-    if (typeNode === null) continue;
+export function goMultiResultCall(
+  spec: SyntaxNode,
+  { names, values }: GoVarInitializers,
+): SyntaxNode | undefined {
+  if (names.length < 2 || values.length !== 1 || spec.childForFieldName('type') !== null)
+    return undefined;
+  const value = values[0];
+  return value?.type === 'call_expression' ? value : undefined;
+}
 
+interface GoVarInference {
+  readonly tag: string;
+  readonly type: SyntaxNode;
+  readonly spelling?: string;
+}
+
+function goVarInference(value: SyntaxNode, explicitlyTyped: boolean): GoVarInference | undefined {
+  const constructor = extractCompositeLiteralTypeNode(value);
+  if (constructor !== null) {
+    return {
+      tag: '@type-binding.constructor',
+      type: constructor,
+      spelling: extractSimpleTypeNameText(constructor),
+    };
+  }
+  if (explicitlyTyped) return undefined;
+  if (value.type === 'identifier') return { tag: '@type-binding.alias', type: value };
+  if (value.type === 'type_assertion_expression') {
+    const type = value.childForFieldName('type');
+    return type === null ? undefined : { tag: '@type-binding.assertion', type };
+  }
+  if (value.type !== 'call_expression') return undefined;
+  const fn = value.childForFieldName('function');
+  const name = fn?.type === 'selector_expression' ? fn.childForFieldName('field') : fn;
+  if (name?.type !== 'identifier' && name?.type !== 'field_identifier') return undefined;
+  return { tag: '@type-binding.call-return', type: name };
+}
+
+/** Each Go VarSpec initializes names from expressions, or from the distinct
+ * result slots of one call. The spec ends where its names enter block scope. */
+function appendGoVarBindings(spec: SyntaxNode, out: CaptureMatch[]): void {
+  const initializers = goVarInitializers(spec);
+  const { names, values } = initializers;
+  const call = goMultiResultCall(spec, initializers);
+  if (call !== undefined) {
+    const capturedCall = nodeToCapture('@call-result-assignment.call', call);
+    for (const [index, name] of names.entries()) {
+      if (name.text === '_') continue;
+      out.push({
+        '@call-result-assignment.call': capturedCall,
+        '@call-result-assignment.lhs': nodeToCapture('@call-result-assignment.lhs', name),
+        '@call-result-assignment.element': syntheticCapture(
+          '@call-result-assignment.element',
+          name,
+          `result:${index}:${names.length}`,
+        ),
+      });
+    }
+    return;
+  }
+  if (names.length !== values.length) return;
+  const explicitlyTyped = spec.childForFieldName('type') !== null;
+  for (const [index, name] of names.entries()) {
+    const value = values[index];
+    if (value === undefined || name.text === '_') continue;
+    const fact = goVarInference(value, explicitlyTyped);
+    if (fact === undefined) continue;
     out.push({
-      '@type-binding.constructor': syntheticCapture('@type-binding.constructor', node, node.text),
-      '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+      [fact.tag]:
+        names.length === 1
+          ? nodeToCapture(fact.tag, spec)
+          : syntheticCapture(fact.tag, spec, name.text),
+      '@type-binding.name': nodeToCapture('@type-binding.name', name),
       '@type-binding.type': syntheticCapture(
         '@type-binding.type',
-        typeNode,
-        extractSimpleTypeNameText(typeNode),
+        fact.type,
+        fact.spelling ?? fact.type.text,
       ),
     });
   }
+}
 
-  for (const node of rootNode.descendantsOfType('short_var_declaration')) {
-    const right = node.childForFieldName('right');
-    if (right === null) continue;
-    const lhs = node.childForFieldName('left');
-    if (lhs === null) continue;
+const GO_SIMPLE_TYPE_NODES = new Set(['type_identifier', 'qualified_type']);
 
-    // Multi-assignment: pair LHS identifiers positionally with RHS
-    // expressions. The tree-sitter query produces all LHS/RHS
-    // combinations; emit only the positions whose RHS carries an
-    // inferable type.
-    const lhsIds = lhs.namedChildren.filter((c) => c.type === 'identifier');
-    const rhsExprs = right.namedChildren;
-    if (lhsIds.length >= 2 && rhsExprs.length >= 2) {
-      for (let i = 0; i < Math.min(lhsIds.length, rhsExprs.length); i++) {
-        const lhsId = lhsIds[i]!;
-        const rhsExpr = rhsExprs[i]!;
-        const typeNode = extractTypeNode(rhsExpr);
-        if (typeNode === null) continue;
-        // A `make(...)` keeps its written collection, as the single form does.
-        const typeName = makeCollectionNode(rhsExpr)?.text ?? extractSimpleTypeNameText(typeNode);
-        out.push({
-          '@type-binding.multi-assign': syntheticCapture(
-            '@type-binding.multi-assign',
-            node,
-            lhsId.text,
-          ),
-          '@type-binding.name': syntheticCapture('@type-binding.name', lhsId, lhsId.text),
-          '@type-binding.type': syntheticCapture(
-            '@type-binding.type',
-            typeNode ?? rhsExpr,
-            typeName,
-          ),
-        });
-      }
-      continue; // synthesized matches replace tree-sitter combinations
-    }
-
-    // Walk the expression_list for call_expression function == "new" or "make"
-    for (let i = 0; i < right.namedChildCount; i++) {
-      const expr = right.namedChild(i);
-      if (expr?.type === 'call_expression') {
-        const fn = expr.childForFieldName('function');
-        const args = expr.childForFieldName('arguments');
-        if (fn?.type === 'identifier' && fn.text === 'new' && args !== null) {
-          const typeArg = args.namedChildren.find((c) =>
-            ['type_identifier', 'qualified_type'].includes(c.type),
-          );
-          if (typeArg !== undefined) {
-            const typeName = extractSimpleTypeNameText(typeArg);
-            const nameNodes = lhs.namedChildren.filter((c) => c.type === 'identifier');
-            if (nameNodes.length > 0) {
-              out.push({
-                '@type-binding.new': syntheticCapture('@type-binding.new', node, 'new'),
-                '@type-binding.name': syntheticCapture(
-                  '@type-binding.name',
-                  nameNodes[0],
-                  nameNodes[0].text,
-                ),
-                '@type-binding.type': syntheticCapture('@type-binding.type', typeArg, typeName),
-              });
-            }
-          }
-        }
-        if (fn?.type === 'identifier' && fn.text === 'make' && args !== null) {
-          const sliceOrMap = args.namedChildren.find((c) =>
-            // V1: channel_type not handled — make(chan T) produces no typeBinding.
-            ['slice_type', 'map_type'].includes(c.type),
-          );
-          if (sliceOrMap !== undefined) {
-            let typeName = '';
-            if (sliceOrMap.type === 'slice_type') {
-              const elem = sliceOrMap.namedChildren.find((c) =>
-                ['type_identifier', 'qualified_type'].includes(c.type),
-              );
-              if (elem !== undefined) typeName = extractSimpleTypeNameText(elem);
-            } else if (sliceOrMap.type === 'map_type') {
-              const typeChildren = sliceOrMap.namedChildren.filter((c) =>
-                ['type_identifier', 'qualified_type'].includes(c.type),
-              );
-              const valueType = typeChildren[1] ?? typeChildren[0];
-              if (valueType !== undefined) typeName = extractSimpleTypeNameText(valueType);
-            }
-            if (typeName !== '') {
-              const nameNodes = lhs.namedChildren.filter((c) => c.type === 'identifier');
-              if (nameNodes.length > 0) {
-                out.push({
-                  '@type-binding.make': syntheticCapture('@type-binding.make', node, 'make'),
-                  '@type-binding.name': syntheticCapture(
-                    '@type-binding.name',
-                    nameNodes[0],
-                    nameNodes[0].text,
-                  ),
-                  // The written `map[K]V` / `[]T`: normalization reduces it to
-                  // the element, and the spelling keeps the collection kind a
-                  // range clause reads to pick key, index or element (#4483).
-                  '@type-binding.type': syntheticCapture(
-                    '@type-binding.type',
-                    sliceOrMap,
-                    sliceOrMap.text,
-                  ),
-                });
-              }
-            }
-          }
-        }
-      }
-    }
+function appendShortVarInitializers(node: SyntaxNode, out: CaptureMatch[]): void {
+  const names =
+    node.childForFieldName('left')?.namedChildren.filter((child) => child.type === 'identifier') ??
+    [];
+  const values = node.childForFieldName('right')?.namedChildren ?? [];
+  const first = names[0];
+  if (first === undefined) return;
+  if (names.length < 2 || values.length < 2) {
+    for (const value of values) appendFactoryBinding(node, first, value, out);
+    return;
   }
+  // The raw patterns otherwise produce all LHS/RHS combinations.
+  for (const [index, name] of names.entries()) {
+    const value = values[index];
+    if (value === undefined) break;
+    const type = extractTypeNode(value);
+    if (type === null) continue;
+    const spelling = makeCollectionNode(value)?.text ?? extractSimpleTypeNameText(type);
+    out.push({
+      '@type-binding.multi-assign': syntheticCapture('@type-binding.multi-assign', node, name.text),
+      '@type-binding.name': nodeToCapture('@type-binding.name', name),
+      '@type-binding.type': syntheticCapture('@type-binding.type', type, spelling),
+    });
+  }
+}
+
+function appendFactoryBinding(
+  spec: SyntaxNode,
+  name: SyntaxNode,
+  value: SyntaxNode,
+  out: CaptureMatch[],
+): void {
+  if (value.type !== 'call_expression') return;
+  const fn = value.childForFieldName('function');
+  if (fn?.type !== 'identifier') return;
+  if (fn.text === 'new') {
+    const type = value
+      .childForFieldName('arguments')
+      ?.namedChildren.find((node) => GO_SIMPLE_TYPE_NODES.has(node.type));
+    if (type === undefined) return;
+    out.push({
+      '@type-binding.new': syntheticCapture('@type-binding.new', spec, 'new'),
+      '@type-binding.name': nodeToCapture('@type-binding.name', name),
+      '@type-binding.type': syntheticCapture(
+        '@type-binding.type',
+        type,
+        extractSimpleTypeNameText(type),
+      ),
+    });
+  } else if (fn.text === 'make') {
+    const type = makeCollectionNode(value);
+    if (!type?.namedChildren.some((node) => GO_SIMPLE_TYPE_NODES.has(node.type))) return;
+    out.push({
+      '@type-binding.make': syntheticCapture('@type-binding.make', spec, 'make'),
+      '@type-binding.name': nodeToCapture('@type-binding.name', name),
+      '@type-binding.type': nodeToCapture('@type-binding.type', type),
+    });
+  }
+}
+
+export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
+  const out: CaptureMatch[] = [];
+  for (const spec of rootNode.descendantsOfType('var_spec')) appendGoVarBindings(spec, out);
+  for (const node of rootNode.descendantsOfType('short_var_declaration'))
+    appendShortVarInitializers(node, out);
 
   synthesizeTypeSwitchCaseBindings(rootNode, out);
   synthesizeVariadicParameterBindings(rootNode, out);

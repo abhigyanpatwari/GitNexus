@@ -5,6 +5,7 @@ import { getGoParser } from './query.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { goRangeExpressionType, type GoExpressionTypeContext } from './expression-types.js';
+import { bindGoVarResults } from './var-spec.js';
 import { splitTopLevelGoList } from './generic-type-parameters.js';
 import { goMapTypeParts, normalizeGoTypeName } from './interpret.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -57,7 +58,7 @@ export function populateGoRangeBindings(
     const moduleScope = parsed.scopes.find((s) => s.kind === 'Module');
     if (moduleScope === undefined) continue;
 
-    const nodes = tree.rootNode.descendantsOfType('for_statement');
+    const nodes = tree.rootNode.descendantsOfType(['for_statement', 'var_spec']);
     if (nodes.length === 0) continue;
     const scopes = new Map(parsed.scopes.map((scope) => [sourceRangeKey(scope.range), scope]));
     const context: GoExpressionTypeContext = {
@@ -67,7 +68,10 @@ export function populateGoRangeBindings(
       root: tree.rootNode,
       scopeOf: (node, kind) => enclosingScope(node, scopes, kind),
     };
-    for (const node of nodes) bindRange(node, scopes, moduleScope, context);
+    for (const node of nodes) {
+      if (node.type === 'var_spec') bindGoVarResults(node, context);
+      else bindRange(node, scopes, moduleScope, context);
+    }
   }
 }
 
