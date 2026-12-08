@@ -4157,11 +4157,15 @@ async function runFullAnalysisInner(
     // every group member a rewrite candidate when one member changes. The row
     // digests are what let an unchanged member whose rows are identical in the
     // new graph stay out of the write set. Repositories with no group skip this.
+    // Once an index has recorded digests, keep computing them: removing the
+    // last group member or resolution config would otherwise compare every
+    // candidate against nothing and discard the baseline a later restore needs.
     const { collectResolutionGroupFiles, hasResolutionGroups } =
       await import('./incremental/resolution-groups.js');
-    const currentRowDigests = hasResolutionGroups(allFilePaths)
-      ? computeFileRowDigests(pipelineResult.graph)
-      : undefined;
+    const currentRowDigests =
+      hasResolutionGroups(allFilePaths) || existingMeta?.fileRowDigests !== undefined
+        ? computeFileRowDigests(pipelineResult.graph)
+        : undefined;
     // The files whose rows a surgical write replaces; undefined on any run that
     // writes the whole graph.
     let surgicalWriteSet: ReadonlySet<string> | undefined;
@@ -6171,7 +6175,8 @@ async function runFullAnalysisInner(
       ...(pipelineResult.fileParseContexts?.size
         ? { fileParseContexts: Object.fromEntries(pipelineResult.fileParseContexts) }
         : {}),
-      // Recorded only where a resolution group exists. A file's entry moves
+      // Recorded where a resolution group or resolution config exists, and
+      // kept once recorded (see currentRowDigests). A file's entry moves
       // to its new digest only when this run wrote that file's rows.
       fileRowDigests:
         currentRowDigests === undefined

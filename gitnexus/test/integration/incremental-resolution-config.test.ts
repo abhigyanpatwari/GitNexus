@@ -15,7 +15,8 @@ import { createTempDir } from '../helpers/test-db.js';
 interface ConfigCase {
   name: string;
   files: Record<string, string>;
-  edit: Record<string, string>;
+  /** New contents per path; null deletes the file. */
+  edit: Record<string, string | null>;
   caller: string;
   before: string[];
   after: string[];
@@ -36,6 +37,18 @@ const CASES: ConfigCase[] = [
     caller: 'Function:app.ts:main',
     before: ['Function:libA/work.ts:work'],
     after: ['Function:libB/work.ts:work'],
+  },
+  {
+    name: 'tsconfig deleted',
+    files: {
+      'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: { 'tsconfig.json': null },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: [],
   },
   {
     name: 'tsconfig reached through extends',
@@ -119,6 +132,38 @@ const CASES: ConfigCase[] = [
   },
 ];
 
+async function writeFiles(target: string, files: Record<string, string | null>): Promise<void> {
+  for (const [file, source] of Object.entries(files)) {
+    const full = path.join(target, file);
+    if (source === null) {
+      await fs.rm(full, { force: true });
+      continue;
+    }
+    await fs.mkdir(path.dirname(full), { recursive: true });
+    await fs.writeFile(full, source);
+  }
+}
+
+async function makeRepo(target: string, files: Record<string, string>): Promise<void> {
+  await fs.mkdir(target, { recursive: true });
+  await fs.writeFile(path.join(target, '.gitignore'), '.gitnexus/\n');
+  await writeFiles(target, files);
+  initGitRepo(target);
+  execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: target });
+  commitAll(target, 'initial layout');
+}
+
+function stubIsolatedStorage(root: string): void {
+  vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
+  vi.stubEnv('GITNEXUS_STORAGE_PATH', undefined);
+  vi.stubEnv('GITNEXUS_STORAGE_ROOT', undefined);
+  vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
+  vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
+}
+
+const OPTIONS = { skipAgentsMd: true, skipSkills: true, skipFts: true };
+const CALLBACKS = { onProgress: () => {} };
+
 async function readCallTargets(repo: string, caller: string): Promise<string[]> {
   await initLbug(getStoragePaths(repo).lbugPath, { skipFts: true });
   try {
@@ -139,29 +184,12 @@ describe('incremental analyze re-resolves unchanged files when build configurati
       const temp = await createTempDir();
       try {
         const root = await fs.realpath(temp.dbPath);
-        vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
-        vi.stubEnv('GITNEXUS_STORAGE_PATH', undefined);
-        vi.stubEnv('GITNEXUS_STORAGE_ROOT', undefined);
-        vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
-        vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
+        stubIsolatedStorage(root);
         const repo = path.join(root, 'incremental');
         const coldRepo = path.join(root, 'cold');
-        const write = async (target: string, files: Record<string, string>): Promise<void> => {
-          for (const [file, source] of Object.entries(files)) {
-            await fs.mkdir(path.dirname(path.join(target, file)), { recursive: true });
-            await fs.writeFile(path.join(target, file), source);
-          }
-        };
-        for (const target of [repo, coldRepo]) {
-          await fs.mkdir(target, { recursive: true });
-          await fs.writeFile(path.join(target, '.gitignore'), '.gitnexus/\n');
-          await write(target, c.files);
-          initGitRepo(target);
-          execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: target });
-          commitAll(target, 'initial layout');
-        }
-        const options = { skipAgentsMd: true, skipSkills: true, skipFts: true };
-        const callbacks = { onProgress: () => {} };
+        for (const target of [repo, coldRepo]) await makeRepo(target, c.files);
+        const options = OPTIONS;
+        const callbacks = CALLBACKS;
         const expectColdParity = async (expected: string[]): Promise<void> => {
           await runFullAnalysis(
             coldRepo,
@@ -178,7 +206,7 @@ describe('incremental analyze re-resolves unchanged files when build configurati
 
         // Only configuration changes; the caller and both targets are untouched.
         for (const target of [repo, coldRepo]) {
-          await write(target, c.edit);
+          await writeFiles(target, c.edit);
           commitAll(target, 'edit build configuration');
         }
         const edited = await runFullAnalysis(repo, options, callbacks);
@@ -192,4 +220,41 @@ describe('incremental analyze re-resolves unchanged files when build configurati
     },
     180_000,
   );
+
+  // Review on #4533: removing the last recognised config used to drop the
+  // recorded row digests, so every candidate compared unequal and was rewritten,
+  // and restoring the config then had no baseline either.
+  it('removing and restoring an unrelated last config rewrites nothing', async () => {
+    const temp = await createTempDir();
+    try {
+      const root = await fs.realpath(temp.dbPath);
+      stubIsolatedStorage(root);
+      const repo = path.join(root, 'repo');
+      const manifest = '{"name":"docs"}\n';
+      await makeRepo(repo, {
+        'docs/package.json': manifest,
+        'util.ts': 'export function work() { return 1; }\n',
+        'app.ts': "import { work } from './util';\nexport function main() { return work(); }\n",
+        'other.ts': 'export const x = 1;\n',
+      });
+      await runFullAnalysis(repo, OPTIONS, CALLBACKS);
+
+      for (const edit of [{ 'docs/package.json': null }, { 'docs/package.json': manifest }]) {
+        await writeFiles(repo, edit);
+        commitAll(repo, 'toggle the unrelated manifest');
+        const run = await runFullAnalysis(repo, OPTIONS, CALLBACKS);
+        expect(run.incrementalStats).toMatchObject({
+          writeMode: 'incremental',
+          affectedDependents: 0,
+        });
+        expect(await readCallTargets(repo, 'Function:app.ts:main')).toEqual([
+          'Function:util.ts:work',
+        ]);
+      }
+    } finally {
+      await closeLbug();
+      vi.unstubAllEnvs();
+      await temp.cleanup();
+    }
+  }, 180_000);
 });
