@@ -1096,6 +1096,44 @@ print(outer([Item()]), capture([], [Guest()]))
   },
   {
     language: SupportedLanguages.Swift,
+    // Swift 6.4.3 compiles and runs this: every call prints `guest.marker`.
+    files: {
+      'main.swift': `struct User { func marker() { print("user.marker") } }
+struct Guest { func marker() { print("guest.marker") } }
+func makeGuest() async -> Guest { Guest() }
+func tryGuest() throws -> Guest { Guest() }
+func awaitInit(_ items: [User]) async {
+    let items = await makeGuest()
+    items.marker()
+}
+func tryInit(_ items: [User]) throws {
+    let items = try tryGuest()
+    items.marker()
+}
+func tryAwaitInit(_ items: [User]) async throws {
+    let items = try await makeGuest()
+    items.marker()
+}
+func optionalTryInit(_ items: [User]) {
+    let items = try? tryGuest()
+    items?.marker()
+}
+func run() async throws {
+    await awaitInit([]); try tryInit([]); try await tryAwaitInit([]); optionalTryInit([])
+}
+try await run()
+`,
+    },
+    rows: ['awaitInit', 'tryInit', 'tryAwaitInit', 'optionalTryInit'].map((source) => ({
+      language: 'swift',
+      source,
+      member: 'marker',
+      targets: ['Function:main.swift:Guest.marker#0'],
+      drops: [],
+    })),
+  },
+  {
+    language: SupportedLanguages.Swift,
     files: {
       'main.swift': `struct Item { func marker() -> String { "Item" } }
 struct Guest: Mark { func marker() -> String { "Guest" } }
