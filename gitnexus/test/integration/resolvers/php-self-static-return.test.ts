@@ -323,6 +323,63 @@ function outside(Base $b): void
   });
 });
 
+describe('PHP protected members declared in a subclass', () => {
+  // PHP lets a parent class call a protected method that only its subclass
+  // declares (`Parent::callChild` prints `Child::hidden`), and refuses a
+  // sibling subclass and an unrelated class.
+  const result = useFixture('php-protected-subclass-member', {
+    'src/Protected.php': `<?php
+namespace App;
+
+class Base
+{
+    public function callChild(Child $c): void
+    {
+        $c->hidden();
+    }
+
+    public function callUnrelated(Unrelated $u): void
+    {
+        $u->hidden();
+    }
+}
+
+class Child extends Base
+{
+    protected function hidden(): void
+    {
+    }
+}
+
+class Sibling extends Base
+{
+    public function callChild2(Child $c): void
+    {
+        $c->hidden();
+    }
+}
+
+class Unrelated
+{
+    protected function hidden(): void
+    {
+    }
+}
+`,
+  });
+
+  const calls = (caller: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.rel.targetId.startsWith('Method:'))
+      .map((c) => c.rel.targetId);
+
+  it('links the call from the parent, not from a sibling or an unrelated class', () => {
+    expect(calls('callChild')).toEqual(['Method:src/Protected.php:Child.hidden#0']);
+    expect(calls('callChild2')).toEqual([]);
+    expect(calls('callUnrelated')).toEqual([]);
+  });
+});
+
 describe('PHP method result dispatch', () => {
   const result = useFixture('php-call-result-dispatch', {
     'calls.php': `<?php
