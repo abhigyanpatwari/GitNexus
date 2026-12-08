@@ -45,6 +45,17 @@ const CLOSURE_STORES = new Set([
   'unset_statement',
 ]);
 
+/** A sole unconditional constructor assignment determines the captured variable on return. */
+function definiteClosureStore(body: SyntaxNode): { name: string; type: string } | undefined {
+  const statements = body.namedChildren.filter((child) => child.type !== 'comment');
+  if (statements.length !== 1) return undefined;
+  const assignment = statements[0].firstNamedChild;
+  if (assignment?.type !== 'assignment_expression') return undefined;
+  const name = assignment.childForFieldName('left')?.text;
+  const type = phpConstructedType(assignment.childForFieldName('right'));
+  return name && type ? { name, type } : undefined;
+}
+
 function closureWrites(
   closure: SyntaxNode,
   names: Set<string>,
@@ -57,7 +68,7 @@ function closureWrites(
   for (const store of stores) {
     if (store.type === 'unset_statement') {
       if (store.parent?.id === body.id)
-        for (const variable of store.namedChildren) detached.add(variable.text);
+        store.namedChildren.forEach((variable) => detached.add(variable.text));
       continue;
     }
     let target = store.childForFieldName('left');
@@ -65,14 +76,9 @@ function closureWrites(
     if (target?.type === 'variable_name' && names.has(target.text) && !detached.has(target.text))
       writes.set(target.text, undefined);
   }
-  // Only an unconditional, single direct store supplies a definite exit value.
-  const statements = body.namedChildren.filter((child) => child.type !== 'comment');
-  if (statements.length !== 1) return writes;
-  const assignment = statements[0].firstNamedChild;
-  if (assignment?.type !== 'assignment_expression') return writes;
-  const name = assignment.childForFieldName('left')?.text;
-  const type = phpConstructedType(assignment.childForFieldName('right'));
-  if (type && writes.has(name)) writes.set(name, { kind: 'object', type });
+  const direct = definiteClosureStore(body);
+  if (direct && writes.has(direct.name))
+    writes.set(direct.name, { kind: 'object', type: direct.type });
   return writes;
 }
 

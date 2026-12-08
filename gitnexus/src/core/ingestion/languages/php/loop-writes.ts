@@ -95,13 +95,15 @@ const MEMBER_KINDS = new Set(MEMBERS);
 
 function receiverSites(returned: SyntaxNode, name: string): SyntaxNode[] {
   const sites: SyntaxNode[] = [];
-  const pending = [returned];
-  while (pending.length) {
-    const node = pending.pop()!;
-    if (DEFERRED.has(node.type)) continue;
-    if (MEMBER_KINDS.has(node.type) && node.childForFieldName('object')?.text === name)
-      sites.push(node);
-    for (const child of node.namedChildren) pending.push(child);
+  const pending: SyntaxNode[] = [];
+  let node: SyntaxNode | undefined = returned;
+  while (node) {
+    if (!DEFERRED.has(node.type)) {
+      if (MEMBER_KINDS.has(node.type) && node.childForFieldName('object')?.text === name)
+        sites.push(node);
+      for (const child of node.namedChildren) pending.push(child);
+    }
+    node = pending.pop();
   }
   return sites;
 }

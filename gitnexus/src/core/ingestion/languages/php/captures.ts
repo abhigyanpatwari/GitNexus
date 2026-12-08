@@ -138,6 +138,39 @@ function receiverCreatesCallable(
   return result;
 }
 
+/** The untyped property rule overlaps the typed one. The assignment rules can also
+ * cover stores which the PHP positional write pass observes. Keep one capture per anchor. */
+function phpQueryAnchors(matches: ReturnType<ReturnType<typeof getPhpScopeQuery>['matches']>) {
+  const assignments = new Set<number>();
+  const typedPropertyAnchorIds = new Set<number>();
+  for (const match of matches) {
+    const binding = match.captures.find(
+      (entry) => entry.name === 'type-binding.constructor' || entry.name === 'type-binding.alias',
+    );
+    const property = match.captures.find((entry) => entry.name === 'declaration.property');
+    if (binding) assignments.add(binding.node.id);
+    if (property) typedPropertyAnchorIds.add(property.node.id);
+  }
+  return { assignments, typedPropertyAnchorIds };
+}
+
+function appendPhpVariableWrites(
+  out: CaptureMatch[],
+  branchMemo: PhpBranchMemo,
+  docParamDecisions: PhpDocParamDecisions,
+): void {
+  for (const write of branchMemo.writes.extra) {
+    if (!isDeclinedPhpDocParamLocal(write.anchor, write.name, docParamDecisions))
+      out.push(
+        ...confineBranchRebinding(phpWriteCapture(write), write.anchor, write.name, branchMemo),
+      );
+  }
+  for (const read of branchMemo.writes.loopReads) {
+    if (!isDeclinedPhpDocParamLocal(read.anchor, read.name, docParamDecisions))
+      out.push(phpWriteCapture(read));
+  }
+}
+
 export function emitPhpScopeCaptures(
   sourceText: string,
   _filePath: string,
@@ -162,39 +195,9 @@ export function emitPhpScopeCaptures(
   // One PHPDoc `@param` decision per callable, shared by the scope mask, the
   // parameter and foreach bindings, and the local-inference drop below.
   const docParamDecisions = createPhpDocParamDecisions();
-  // The branch-arm answers shared by every rebinding of a parameter.
-  const capturedAssignments = new Set<number>();
-  for (const match of rawMatches) {
-    const binding = match.captures.find(
-      (entry) => entry.name === 'type-binding.constructor' || entry.name === 'type-binding.alias',
-    );
-    if (binding) capturedAssignments.add(binding.node.id);
-  }
-  const writes = new PhpVariableWrites(tree.rootNode, capturedAssignments);
+  const { assignments, typedPropertyAnchorIds } = phpQueryAnchors(rawMatches);
+  const writes = new PhpVariableWrites(tree.rootNode, assignments);
   const branchMemo = createPhpBranchMemo(writes);
-
-  // Pre-scan: collect anchor node IDs of property_declaration nodes already
-  // matched by the typed @declaration.property pattern (query.ts ~lines 95–98).
-  // The untyped @declaration.variable catch-all (query.ts ~lines 101–103) is
-  // intentionally loose — it has no `type:` constraint, so tree-sitter also
-  // matches it against typed property declarations and emits a second capture
-  // for the same property_declaration anchor. Graph-level def-id collision
-  // currently masks the duplicate at the node-emit layer, but the catch-all
-  // capture still flows through scope-binding / name-keyed registries with a
-  // `$`-prefixed name that the typed branch's `$`-strip never normalizes —
-  // a known vector for receiver-binding lookup pollution. The two patterns
-  // produce separate rawMatches entries with separate `grouped` maps, so the
-  // dedup has to be cross-match: build the set here, then skip
-  // @declaration.variable matches whose anchor is in it (loop below).
-  const typedPropertyAnchorIds = new Set<number>();
-  for (const m of rawMatches) {
-    for (const c of m.captures) {
-      if (c.name === 'declaration.property') {
-        typedPropertyAnchorIds.add(c.node.id);
-        break;
-      }
-    }
-  }
 
   // The one full-tree walk: class/trait heritage, and PHPDoc `@var` on an
   // untyped property. Run BEFORE the match loop rather than appended after it,
@@ -498,16 +501,7 @@ export function emitPhpScopeCaptures(
     else out.push(grouped);
   }
 
-  for (const write of writes.extra) {
-    if (!isDeclinedPhpDocParamLocal(write.anchor, write.name, docParamDecisions))
-      out.push(
-        ...confineBranchRebinding(phpWriteCapture(write), write.anchor, write.name, branchMemo),
-      );
-  }
-  for (const read of writes.loopReads) {
-    if (!isDeclinedPhpDocParamLocal(read.anchor, read.name, docParamDecisions))
-      out.push(phpWriteCapture(read));
-  }
+  appendPhpVariableWrites(out, branchMemo, docParamDecisions);
   out.push(...walked.inheritance);
   out.push(...walked.docProperties);
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, PHP_CALLABLE_CAPTURE_OPTIONS));
@@ -1833,6 +1827,75 @@ function memoized<K, V>(cache: Map<K, V>, key: K, compute: () => V): V {
   return value;
 }
 
+/** A continuation carries only this binding. An earlier range must not follow it into the next arm. */
+function phpContinuationBinding(match: CaptureMatch): Record<string, Capture> {
+  const binding: Record<string, Capture> = {};
+  for (const [key, capture] of Object.entries(match)) {
+    if (key === '@type-binding.resume' || key === '@type-binding.extent') continue;
+    if (key.startsWith('@type-binding.') || key.startsWith('@type.')) binding[key] = capture;
+  }
+  return binding;
+}
+
+function phpContinuationFrom(binding: Record<string, Capture>) {
+  return (resume: SyntaxNode, typed: boolean, extent: SyntaxNode | undefined): CaptureMatch => ({
+    ...binding,
+    '@type-binding.resume': nodeToCapture('@type-binding.resume', resume),
+    ...(typed
+      ? {}
+      : { '@type-binding.untyped': syntheticCapture('@type-binding.untyped', resume, '') }),
+    ...(extent ? { '@type-binding.extent': nodeToCapture('@type-binding.extent', extent) } : {}),
+  });
+}
+
+interface PhpRebindingPath {
+  levels: PhpBranchLevel[];
+  callable: SyntaxNode | null;
+}
+
+const PHP_BRANCH_CALLABLES = new Set<string>(FUNCTION_NODE_TYPES);
+
+function phpRebindingPath(
+  declaration: SyntaxNode,
+  memo: PhpBranchMemo,
+): PhpRebindingPath | undefined {
+  const levels: PhpBranchLevel[] = [];
+  const jump = memo.writes.jumpPast(declaration);
+  if (jump?.definite) return undefined;
+  if (jump) {
+    const expression: PhpExpressionArm = {
+      arm: jump.label,
+      execution: 'conditional',
+      alternatives: [declaration, null],
+    };
+    levels.push({
+      kind: 'expression',
+      statement: jump.origin,
+      arm: jump.label,
+      join: jump.label,
+      expression,
+    });
+  }
+  for (let node = declaration.parent; node; node = node.parent) {
+    if (PHP_BRANCH_CALLABLES.has(node.type)) return { levels, callable: node };
+    const expression = memo.writes.expressionArm(node, declaration);
+    if (expression?.execution === 'skipped') return undefined;
+    if (expression)
+      levels.push({
+        kind: 'expression',
+        statement: node,
+        arm: expression.arm,
+        join: node,
+        expression,
+      });
+    else {
+      const level = phpBranchLevel(node, declaration, memo);
+      if (level) levels.push(level);
+    }
+  }
+  return { levels, callable: null };
+}
+
 /**
  * Keep a rebinding of a parameter inside the branch arm that holds it (#4483).
  * PHP variables are function-scoped, so a local that reuses a parameter's
@@ -1864,61 +1927,15 @@ function confineBranchRebinding(
   name: string,
   memo: PhpBranchMemo,
 ): CaptureMatch[] {
-  const levels: PhpBranchLevel[] = [];
-  const jump = memo.writes.jumpPast(declaration);
-  if (jump?.definite) return [];
-  if (jump) {
-    const expression: PhpExpressionArm = {
-      arm: jump.label,
-      execution: 'conditional',
-      alternatives: [declaration, null],
-    };
-    levels.push({
-      kind: 'expression',
-      statement: jump.origin,
-      arm: jump.label,
-      join: jump.label,
-      expression,
-    });
-  }
-  let callable: SyntaxNode | null = null;
-  for (let node = declaration.parent; node !== null; node = node.parent) {
-    if ((FUNCTION_NODE_TYPES as readonly string[]).includes(node.type)) {
-      callable = node;
-      break;
-    }
-    const level = phpBranchLevel(node, declaration, memo);
-    if (level?.expression?.execution === 'skipped') return [];
-    if (level !== null) levels.push(level);
-  }
+  const path = phpRebindingPath(declaration, memo);
+  if (!path) return [];
+  const { levels, callable } = path;
   const innermost = levels[0];
-  if (innermost === undefined || callable === null) return [match];
-  const owner = callable;
-  if (!memoized(memo.parameters, owner.id, () => phpParameterNames(owner)).includes(name))
+  if (!innermost || !callable) return [match];
+  if (!memoized(memo.parameters, callable.id, () => phpParameterNames(callable)).includes(name))
     return [match];
-  // A continuation carries only the binding, never the match's other facts.
-  const binding: Record<string, Capture> = {};
-  for (const [key, capture] of Object.entries(match))
-    if (
-      key !== '@type-binding.resume' &&
-      key !== '@type-binding.extent' &&
-      (key.startsWith('@type-binding.') || key.startsWith('@type.'))
-    )
-      binding[key] = capture;
-  const continuation = (
-    resume: SyntaxNode,
-    typed: boolean,
-    extent: SyntaxNode | undefined,
-  ): CaptureMatch => ({
-    ...binding,
-    '@type-binding.resume': nodeToCapture('@type-binding.resume', resume),
-    ...(typed
-      ? {}
-      : { '@type-binding.untyped': syntheticCapture('@type-binding.untyped', resume, '') }),
-    ...(extent === undefined
-      ? {}
-      : { '@type-binding.extent': nodeToCapture('@type-binding.extent', extent) }),
-  });
+  const binding = phpContinuationBinding(match);
+  const continuation = phpContinuationFrom(binding);
   const out: CaptureMatch[] = [
     { ...match, '@type-binding.extent': nodeToCapture('@type-binding.extent', innermost.arm) },
   ];
@@ -1968,11 +1985,10 @@ function confineBranchRebinding(
       // handlers see what the name held before it. `finally` also runs after
       // a completed body: it sees the rebinding untyped either way.
       const statements = level.arm.namedChildren.filter((child) => child.type !== 'comment');
-      const tail =
-        index === 0 && statements[statements.length - 1]?.firstNamedChild?.id === declaration.id;
+      const tail = index === 0 && statements.at(-1)?.firstNamedChild?.id === declaration.id;
       if (!tail) out.push(continuation(level.arm, false, level.statement));
       else if (cleanup !== undefined)
-        out.push(continuation(handlers[handlers.length - 1] ?? level.arm, false, level.statement));
+        out.push(continuation(handlers.at(-1) ?? level.arm, false, level.statement));
       // A completed body leaves the rebinding, typed, when the body's last
       // write of the name is the rebinding itself or the statement of the
       // level below, which leaves it typed. A last write that assigns the
@@ -2138,9 +2154,6 @@ function phpBranchLevel(
   declaration: SyntaxNode,
   memo: PhpBranchMemo,
 ): PhpBranchLevel | null {
-  const expression = memo.writes.expressionArm(node, declaration);
-  if (expression)
-    return { kind: 'expression', statement: node, arm: expression.arm, join: node, expression };
   const holds = (arm: SyntaxNode | null | undefined): arm is SyntaxNode =>
     arm != null && arm.startIndex <= declaration.startIndex && declaration.endIndex <= arm.endIndex;
   const level = (kind: PhpBranchLevel['kind'], arm: SyntaxNode, join = node): PhpBranchLevel => ({
@@ -2253,6 +2266,12 @@ function phpCaseLeaves(node: SyntaxNode, memo: PhpBranchMemo): boolean {
   );
 }
 
+function phpIfEnds(node: SyntaxNode, memo: PhpBranchMemo): boolean {
+  const { arms, exhaustive } = phpIfArms(node, memo);
+  if (phpRepeatedGuard(node, memo)) return arms.length > 0 && phpTailEnds(arms[0], memo);
+  return exhaustive && arms.every((arm) => phpTailEnds(arm, memo));
+}
+
 /** Every path through `node` ends in `return`, `throw`, `exit` or `die`. */
 function phpTailEnds(node: SyntaxNode, memo: PhpBranchMemo): boolean {
   switch (node.type) {
@@ -2284,11 +2303,8 @@ function phpTailEnds(node: SyntaxNode, memo: PhpBranchMemo): boolean {
       const body = node.childForFieldName('body');
       return body !== null && phpTailEnds(body, memo);
     }
-    case 'if_statement': {
-      const { arms, exhaustive } = phpIfArms(node, memo);
-      if (phpRepeatedGuard(node, memo)) return arms.length > 0 && phpTailEnds(arms[0], memo);
-      return exhaustive && arms.every((arm) => phpTailEnds(arm, memo));
-    }
+    case 'if_statement':
+      return phpIfEnds(node, memo);
     case 'try_statement': {
       const cleanup = node.namedChildren
         .find((clause) => clause.type === 'finally_clause')
@@ -2358,29 +2374,27 @@ function phpCommonArmConstruction(
     for (const arm of arms) {
       if (phpEnds(arm, memo)) continue;
       const last = phpFinalWrite(arm, name, memo);
-      if (!last) {
-        if (incoming === null || (found !== null && found !== incoming)) return null;
-        found = incoming;
-        continue;
-      }
-      const assignment = last.firstNamedChild;
-      const value =
-        assignment?.type === 'assignment_expression' &&
-        assignment.childForFieldName('left')?.text === name
-          ? assignment.childForFieldName('right')
-          : null;
-      const constructed =
-        value?.type === 'object_creation_expression'
-          ? value.namedChildren.find(
-              (child) => child.type === 'name' || child.type === 'qualified_name',
-            )?.text
-          : undefined;
-      if (constructed === undefined || (found !== null && constructed !== found)) return null;
+      const constructed = last ? phpLastConstructedType(last, name) : incoming;
+      if (!constructed || (found !== null && constructed !== found)) return null;
       found = constructed;
     }
     return found;
   });
   return common ?? undefined;
+}
+
+function phpLastConstructedType(last: SyntaxNode, name: string): string | undefined {
+  const assignment = last.firstNamedChild;
+  if (
+    assignment?.type !== 'assignment_expression' ||
+    assignment.childForFieldName('left')?.text !== name
+  )
+    return undefined;
+  const value = assignment.childForFieldName('right');
+  if (value?.type !== 'object_creation_expression') return undefined;
+  return value.namedChildren.find(
+    (child) => child.type === 'name' || child.type === 'qualified_name',
+  )?.text;
 }
 
 /** `declaration` is the last statement of `arm` that writes `name`. */
@@ -2407,13 +2421,15 @@ function phpFinalWrite(arm: SyntaxNode, name: string, memo: PhpBranchMemo): Synt
 
 /** Index every name written by this statement in one traversal, including nested branches. */
 function collectPhpStatementWrites(statement: SyntaxNode, byName: Map<string, SyntaxNode>): void {
-  const pending = [statement];
-  while (pending.length) {
-    const node = pending.pop()!;
-    if (PHP_CALLABLE_BOUNDARIES.has(node.type)) continue;
-    if (node.type === 'variable_name' && phpWritesVariable(node, node.text))
-      byName.set(node.text, statement);
-    for (const child of node.namedChildren) pending.push(child);
+  const pending: SyntaxNode[] = [];
+  let node: SyntaxNode | undefined = statement;
+  while (node) {
+    if (!PHP_CALLABLE_BOUNDARIES.has(node.type)) {
+      if (node.type === 'variable_name' && phpWritesVariable(node, node.text))
+        byName.set(node.text, statement);
+      for (const child of node.namedChildren) pending.push(child);
+    }
+    node = pending.pop();
   }
 }
 

@@ -40,11 +40,13 @@ function countWork(shape: Shape, n: number): { count: number; resumed: number; c
   let count = 0;
   const restore: Array<() => void> = [];
   for (const key of ['startIndex', 'endIndex', 'text', 'namedChildren']) {
-    const old = Object.getOwnPropertyDescriptor(proto, key)!;
+    const old = Object.getOwnPropertyDescriptor(proto, key);
+    const get = old?.get;
+    if (!old || !get) throw new Error(`Missing tree-sitter getter ${key}`);
     Object.defineProperty(proto, key, {
       ...old,
       get() {
-        const value = old.get!.call(this);
+        const value = get.call(this);
         if (key === 'namedChildren') {
           if (
             shape === 'closure' &&

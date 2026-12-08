@@ -117,14 +117,15 @@ function preceding(entries: readonly HistoryEntry[], at: number): HistoryEntry |
 
 function literalValues(array: SyntaxNode | null): readonly SyntaxNode[] {
   if (array?.type !== 'array_creation_expression') return [];
-  const elements = array.namedChildren.filter((child) => child.type !== 'comment');
-  if (
-    !elements.every(
-      (element) => element.type === 'array_element_initializer' && element.namedChildCount === 1,
-    )
-  )
-    return [];
-  return elements.map((element) => element.firstNamedChild!);
+  const values: SyntaxNode[] = [];
+  for (const element of array.namedChildren) {
+    if (element.type === 'comment') continue;
+    const value = element.firstNamedChild;
+    if (element.type !== 'array_element_initializer' || element.namedChildCount !== 1 || !value)
+      return [];
+    values.push(value);
+  }
+  return values;
 }
 
 function bindList(
@@ -176,11 +177,15 @@ export class PhpVariableWrites {
     // An inner assignment finishes before the store of its result to an outer variable.
     const pending: SyntaxNode[] = [];
     for (const node of nodes) {
-      while (pending.length && pending.at(-1)!.endIndex <= node.startIndex)
-        this.observe(pending.pop()!);
+      let previous = pending.at(-1);
+      while (previous && previous.endIndex <= node.startIndex) {
+        pending.pop();
+        this.observe(previous);
+        previous = pending.at(-1);
+      }
       pending.push(node);
     }
-    while (pending.length) this.observe(pending.pop()!);
+    for (const node of pending.reverse()) this.observe(node);
     this.bindCapturedReferences();
     for (const node of nodes) {
       if (node.type !== 'for_statement') continue;
@@ -237,7 +242,10 @@ export class PhpVariableWrites {
     return changed(local.writes.get(name)) || changed(local.escapes.get(name));
   }
 
-  private collectGlobalTypes(nodes: readonly SyntaxNode[]): void {
+  private globalImports(nodes: readonly SyntaxNode[]): {
+    imports: Map<string, number>;
+    names: Set<string>;
+  } {
     const imports = new Map<string, number>();
     const names = new Set<string>();
     for (const node of nodes) {
@@ -248,6 +256,11 @@ export class PhpVariableWrites {
         imports.set(`${this.scopeOf(node).id}:${name.text}`, node.endIndex);
       }
     }
+    return { imports, names };
+  }
+
+  private collectGlobalTypes(nodes: readonly SyntaxNode[]): void {
+    const { imports, names } = this.globalImports(nodes);
     if (!names.size) return;
     for (const node of nodes) {
       const target = node.childForFieldName('left');
