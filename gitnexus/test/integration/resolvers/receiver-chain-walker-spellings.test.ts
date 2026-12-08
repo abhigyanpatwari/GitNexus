@@ -402,6 +402,158 @@ func localArrayMethod() {
     var users: [User] = []
     users.append(User())
 }
+
+func arrayParameterAppend(_ l: inout [User]) {
+    l.append(User())
+}
+
+func inoutIndexElement(_ l: inout [User]) {
+    l[0].save()
+}
+
+func shArr(_ l: [User]) {
+    let l = User()
+    l.save()
+}
+
+func shFor(_ l: [User]) {
+    for l in l {
+        l.save()
+    }
+}
+
+func shForAddr(_ l: [Address]) {
+    for l in l {
+        l.save()
+    }
+}
+
+func shadow(_ l: [User]) {
+    let l = User()
+    l.append(User())
+}
+
+enum PatternError: Error { case wrapped(User) }
+
+func swSome(_ l: [User], _ o: User?) {
+    switch o {
+    case .some(let l): l.save()
+    case .none: break
+    }
+}
+
+func swCast(_ l: [User], _ a: Any) {
+    switch a {
+    case let l as User: l.save()
+    default: break
+    }
+}
+
+func swSomeAddr(_ l: [Address], _ o: Address?) {
+    switch o {
+    case .some(let l): l.save()
+    case .none: break
+    }
+}
+
+func ifCaseSome(_ l: [User], _ o: User?) {
+    if case .some(let l) = o { l.save() }
+}
+
+func tupLet(_ l: [User], _ t: (User, Int)) {
+    let (l, _) = t
+    l.save()
+}
+
+func tupFor(_ l: [User], _ ts: [(User, Int)]) {
+    for (l, _) in ts { l.save() }
+}
+
+func catchLet(_ l: [User]) {
+    do { throw PatternError.wrapped(User()) } catch PatternError.wrapped(let l) { l.save() } catch {}
+}
+
+func closureParam(_ l: [User], _ xs: [User]) {
+    xs.forEach { l in l.save() }
+}
+
+func closureTyped(_ l: [User]) {
+    let f = { (l: User) in l.save() }
+    f(User())
+}
+
+func genericDecoyIndexElement(addresses: Array<Address>) {
+    addresses[0].save()
+}
+
+func optionalGenericIndexElement(repos: Array<User>?) {
+    repos?[0].save()
+}
+
+func genericDictionaryValue(byId: Dictionary<Int, User>) {
+    byId[0]?.save()
+}
+
+func genericParameterAppend(_ l: inout Array<User>) {
+    l.append(User())
+}
+
+func inoutGenericIndexElement(_ l: inout Array<User>) {
+    l[0].save()
+}
+
+func guardLetGenericIndex(_ repos: Array<User>?) {
+    guard let repos = repos else { return }
+    repos[0].save()
+}
+
+func shShadowedGenericIndex(_ l: Array<User>) {
+    let l = [Address()]
+    l[0].save()
+}
+
+func ifLetGenericIndex(_ repos: Array<User>?) {
+    if let repos = repos { repos[0].save() }
+}
+
+func ifLetShorthandGenericIndex(_ repos: Array<User>?) {
+    if let repos { repos[0].save() }
+}
+
+func guardLetShorthandGenericIndex(_ repos: Array<User>?) {
+    guard let repos else { return }
+    repos[0].save()
+}
+
+func guardVarGenericIndex(_ repos: Array<User>?) {
+    guard var repos = repos else { return }
+    repos.append(User())
+    repos[0].save()
+}
+
+func guardThenRebindGenericIndex(_ l: Array<User>?) {
+    guard let l = l else { return }
+    do {
+        let l = [Address()]
+        l[0].save()
+    }
+}
+
+func forRebindGenericIndex(_ l: Array<User>) {
+    for l in [[Address()]] { l[0].save() }
+}
+
+func closureRebindGenericIndex(_ l: Array<User>) {
+    [[Address()]].forEach { l in l[0].save() }
+}
+
+func ifLetOtherInitGenericIndex(_ l: Array<User>?, _ o: [Address]?) {
+    if let l = o { l[0].save() }
+}
+
+func ifLetTypedGenericIndex(_ l: Array<User>?, _ o: [Address]?) {
+    if let l: [Address] = o { l[0].save() }
+}
 `,
     },
     rows: [
@@ -439,13 +591,13 @@ func localArrayMethod() {
         drops: [],
       },
       {
-        // KNOWN GAP. Parameter capture keeps `Array<User>` only as `Array`, so
-        // there is no element for `elementTypeOf` to read.
+        // The parameter keeps its written `Array<User>` as the declared
+        // spelling, so the index step reads the element (SWIFT-04).
         language: 'swift',
         source: 'genericIndexElement',
         member: 'save',
-        targets: [],
-        drops: ['main.swift:18'],
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
       },
       {
         // An optional container is indexed through `?[` / `![`.
@@ -578,6 +730,876 @@ func localArrayMethod() {
         source: 'localArrayMethod',
         member: 'append',
         targets: [],
+        drops: [],
+      },
+      {
+        // #4457: an un-subscripted member call on an array parameter binds to
+        // `Array.append`, never the element's `User.append`.
+        language: 'swift',
+        source: 'arrayParameterAppend',
+        member: 'append',
+        targets: [],
+        drops: [],
+      },
+      {
+        // Subscripting `inout [User]` still reads `User` via `elementTypeOf`.
+        language: 'swift',
+        source: 'inoutIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // Shadowing local / for-loop rebinds keep element resolution (#4483).
+        language: 'swift',
+        source: 'shArr',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'shFor',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'shForAddr',
+        member: 'save',
+        targets: ['Function:models.swift:Address.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'shadow',
+        member: 'append',
+        targets: ['Function:models.swift:User.append#1'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'swSome',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'swCast',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'swSomeAddr',
+        member: 'save',
+        targets: ['Function:models.swift:Address.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'ifCaseSome',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'tupLet',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'tupFor',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'catchLet',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'closureParam',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'closureTyped',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // The element of `Array<Address>` is `Address`, not any `save`.
+        language: 'swift',
+        source: 'genericDecoyIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:Address.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'optionalGenericIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // A generic dictionary is keyed even by an integer literal, so it
+        // declines as `[Int: User]` does.
+        language: 'swift',
+        source: 'genericDictionaryValue',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:182'],
+      },
+      {
+        // #4457 and SWIFT-04 together: the written `Array<User>` is neither the
+        // element for a member call nor lost for an index.
+        language: 'swift',
+        source: 'genericParameterAppend',
+        member: 'append',
+        targets: [],
+        drops: ['main.swift:186'],
+      },
+      {
+        language: 'swift',
+        source: 'inoutGenericIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // `guard let repos = repos` rebinds the name; the written spelling
+        // survives, as it does for `[User]` (#4483 displacement is separate).
+        language: 'swift',
+        source: 'guardLetGenericIndex',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // Rebound to a `[Address]` local: the written `Array<User>` no longer names the
+        // element, so the index step reads nothing (swiftc binds `Address.save`).
+        language: 'swift',
+        source: 'shShadowedGenericIndex',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:200'],
+      },
+      {
+        language: 'swift',
+        source: 'ifLetGenericIndex',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'ifLetShorthandGenericIndex',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'guardLetShorthandGenericIndex',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'guardVarGenericIndex',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // `guard let l = l` keeps the element, but the later `let l = [Address()]` is a
+        // different value: nothing is recorded (swiftc binds `Address.save`).
+        language: 'swift',
+        source: 'guardThenRebindGenericIndex',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:226'],
+      },
+      {
+        language: 'swift',
+        source: 'forRebindGenericIndex',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:231'],
+      },
+      {
+        language: 'swift',
+        source: 'closureRebindGenericIndex',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:235'],
+      },
+      {
+        language: 'swift',
+        source: 'ifLetOtherInitGenericIndex',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:239'],
+      },
+      {
+        language: 'swift',
+        source: 'ifLetTypedGenericIndex',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:243'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() {} }
+func n3(_ xs: [Item?]) { xs[0].marker() }
+func v1(_ xs: [Item?]) { xs[0]?.marker() }
+func v2(_ ys: [Item]?) { ys?[0].marker() }
+func v3(_ xs: [Item?]) { xs[0]!.marker() }
+func n5(_ ys: [Item]?) { ys[0].marker() }
+func localOpt() {
+    let ls: [Item?] = []
+    ls[0].marker()
+}
+func localOptChained() {
+    let ls: [Item?] = []
+    ls[0]?.marker()
+}
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'n3',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:2'],
+      },
+      {
+        language: 'swift',
+        source: 'v1',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'v2',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'v3',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'n5',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:6'],
+      },
+      {
+        language: 'swift',
+        source: 'localOpt',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:9'],
+      },
+      {
+        language: 'swift',
+        source: 'localOptChained',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      // Positive review cases (all compile under Swift 6.4.3).
+      'main.swift': `struct Item {
+    func marker() {}
+    func ready() -> Bool { true }
+}
+enum Box { case some([Item]) }
+func parenOpt(_ xs: [Item?]) { (xs[0])?.marker() }
+func parenBang(_ xs: [Item?]) { (xs[0])!.marker() }
+func condList(_ xs: [Item]?) { if let xs, xs[0].ready() { xs[0].marker() } }
+func closureShadow(_ xs: [Item?], _ rows: [[Item]]) { rows.forEach { xs in xs[0].marker() } }
+func switchCase(_ xs: [Item?], _ e: Box) {
+    switch e {
+    case .some(let xs): xs[0].marker()
+    }
+}
+func pairedDecl(_ _xs: [Item?]) {
+    let xs = [Item()], decoy: [Item?] = []
+    _ = decoy.count
+    xs[0].marker()
+}
+func plainOpt(_ xs: [Item?]) { xs[0]?.marker() }
+func plainBang(_ xs: [Item?]) { xs[0]!.marker() }
+func guardOpt(_ xs: [Item]?) {
+    guard let xs else { return }
+    xs[0].marker()
+}
+func nonOptional(_ xs: [Item]) { xs[0].marker() }
+parenOpt([Item()])
+parenBang([Item()])
+condList([Item()])
+closureShadow([Item()], [[Item()]])
+switchCase([Item()], .some([Item()]))
+pairedDecl([Item()])
+plainOpt([Item()])
+plainBang([Item()])
+guardOpt([Item()])
+nonOptional([Item()])
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'parenOpt',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'parenBang',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'condList',
+        member: 'ready',
+        targets: ['Function:main.swift:Item.ready#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'condList',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'closureShadow',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'switchCase',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'pairedDecl',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'plainOpt',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'plainBang',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'guardOpt',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'nonOptional',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      // Negative review case: swiftc rejects unwrapped element inside loop despite nested helper binding.
+      'main.swift': `struct Item { func marker() {} }
+func helperInLoop(xs: Array<Item?>) {
+    for _ in [0] {
+        xs[0].marker()
+        func helper() { let xs = 1; _ = xs }
+        helper()
+    }
+}
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'helperInLoop',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:4'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() -> String { "Item" } }
+struct Guest { func marker() -> String { "Guest" } }
+extension Array { func marker() -> String { "Array" } }
+
+func outer(_ xs: [Item]) -> [String] {
+    func loop() -> String {
+        for xs in xs { return xs.marker() }
+        return ""
+    }
+    func pattern() -> String {
+        if case let xs? = xs.first { return xs.marker() }
+        return ""
+    }
+    func closure() -> String {
+        let read = { xs.map { xs in xs.marker() }.joined() }
+        return read()
+    }
+    func container() -> String { xs.marker() }
+    return [loop(), pattern(), closure(), container()]
+}
+func named(_ xs: Array<Item>, _ other: Array<Guest>) -> String {
+    func nested() -> String {
+        let read = { [xs = other] in xs[0].marker() }
+        return read()
+    }
+    return nested()
+}
+print(outer([Item()]).joined(separator: ","), named([Item()], [Guest()]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'loop',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'pattern',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'closure',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      { language: 'swift', source: 'container', member: 'marker', targets: [], drops: [] },
+      {
+        language: 'swift',
+        source: 'nested',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:23'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() -> String { "Item" } }
+struct Guest { func marker() -> String { "Guest" } }
+
+func outer(_ xs: [Item]) -> String {
+    func replace(_ xs: [Guest]) -> String {
+        func element() -> String {
+            for xs in xs { return xs.marker() }
+            return ""
+        }
+        return element()
+    }
+    return replace([Guest()])
+}
+func capture(_ xs: Array<Item>, _ gs: [Guest]) -> String {
+    func replacement() -> String {
+        let xs = gs
+        func picked() -> String { xs[0].marker() }
+        return picked()
+    }
+    return replacement()
+}
+print(outer([Item()]), capture([], [Guest()]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'element',
+        member: 'marker',
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'picked',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:17'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() -> String { "Item" } }
+struct Guest: Mark { func marker() -> String { "Guest" } }
+protocol Mark { func marker() -> String }
+struct T { func marker() -> String { "global T" } }
+extension Array { func marker() -> String { "Array" } }
+
+func variadic(_ xs: Array<Item>...) -> String { xs[0].marker() }
+func generic<T: Mark>(_ xs: Array<T>) -> String { xs[0].marker() }
+func valid(_ xs: Array<Item?>?) -> String { xs?[0]?.marker() ?? "" }
+func optionalPattern(_ xs: Array<Item>, _ other: Array<Guest>?) -> String {
+    if case let xs? = other { return xs[0].marker() }
+    return ""
+}
+func guarded(_ xs: Array<Item>?) -> String {
+    guard let xs else { return "" }
+    return xs[0].marker()
+}
+func nestedOther(_ xs: Array<Item>) -> String {
+    func inner() -> String {
+        for xs in [[Guest()]] { return xs[0].marker() }
+        return ""
+    }
+    return inner()
+}
+print(variadic([Item()]), generic([Guest()]), valid([Item()]), optionalPattern([], [Guest()]), guarded([Item()]), nestedOther([]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'variadic',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:7'],
+      },
+      {
+        language: 'swift',
+        source: 'generic',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:8'],
+      },
+      {
+        language: 'swift',
+        source: 'valid',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'optionalPattern',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:11'],
+      },
+      {
+        language: 'swift',
+        source: 'guarded',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'inner',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:20'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() {} }
+func missingContainer(_ xs: Array<Item>?) { xs[0].marker() }
+func missingElement(_ xs: Array<Item?>) { xs[0].marker() }
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'missingContainer',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:2'],
+      },
+      {
+        language: 'swift',
+        source: 'missingElement',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:3'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func marker() -> String { "Item" } }
+struct Other { func marker() -> String { "Other" } }
+enum Swift { typealias Array<T> = [Other] }
+func qualified(_ xs: Swift.Array<Item>) -> String { xs[0].marker() }
+print(qualified([Other()]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'qualified',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:4'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'Types.swift': `struct Item { func marker() -> String { "Item" } }
+struct Other { func marker() -> String { "Other" } }
+typealias Array<T> = [Other]
+`,
+      'main.swift': `func read(_ xs: Array<Item>) -> String { xs[0].marker() }
+print(read([Other()]))
+`,
+    },
+    rows: [
+      { language: 'swift', source: 'read', member: 'marker', targets: [], drops: ['main.swift:1'] },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'Package.swift': `// swift-tools-version: 5.7
+import PackageDescription
+let package = Package(name: "Sample", targets: [.target(name: "Models", dependencies: []), .target(name: "Coll", dependencies: ["Models"]), .target(name: "Middle", dependencies: ["Coll"]), .executableTarget(name: "App", dependencies: ["Models", "Middle"])])
+`,
+      'Sources/App/main.swift': `import Models
+import Middle
+func observe(_ t: Array<Bad>) { t[0].save() }
+observe(Array<Bad>())
+`,
+      'Sources/Coll/Coll.swift': `import Models
+public struct Marker {}
+public struct Array<T> {
+    public init() {}
+    public subscript(_ i: Int) -> Good { Good() }
+}
+`,
+      'Sources/Middle/Middle.swift': `@_exported import Coll
+`,
+      'Sources/Models/Models.swift': `public struct Bad { public init() {}
+    public func save() { print("Bad") } }
+public struct Good { public init() {}
+    public func save() { print("Good") } }
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'observe',
+        member: 'save',
+        targets: ['Function:Sources/Models/Models.swift:Good.save#0'],
+        drops: [],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Bad { func save() -> Int { 42 } }
+struct Good { func save() -> String { "Good" } }
+extension Array where Element == Bad {
+    subscript(_ i: Int) -> Good { Good() }
+}
+func observe(_ t: Array<Bad>) -> String { t[0].save() }
+print(observe([Bad()]))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'observe',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:6'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'Package.swift': `// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "Sample", targets: [.target(name: "Models", dependencies: []), .target(name: "Coll", dependencies: ["Models"]), .executableTarget(name: "App", dependencies: ["Models", "Coll"])])
+`,
+      'Sources/App/main.swift': `import Models
+import Coll
+func observe(_ t: Array<Bad>) { t[0].save() }
+observe(Array<Bad>())
+`,
+      'Sources/Coll/Coll.swift': `import Models
+public struct Marker {}
+package struct Array<T> {
+    public init() {}
+    package subscript(_ i: Int) -> Good { Good() }
+}
+`,
+      'Sources/Models/Models.swift': `public struct Bad { public init() {}
+    public func save() { print("Bad") } }
+public struct Good { public init() {}
+    public func save() { print("Good") } }
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'observe',
+        member: 'save',
+        targets: ['Function:Sources/Models/Models.swift:Good.save#0'],
+        drops: [],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Item { func append(_ item: Item) { print("item") } }
+extension Array {
+    subscript(keyPath index: Int) -> Item { Item() }
+}
+func add(_ items: inout Array<Item>) {
+    items.append(Item())
+}
+var items: [Item] = []
+add(&items)
+print(items.count)
+`,
+    },
+    rows: [
+      { language: 'swift', source: 'add', member: 'append', targets: [], drops: ['main.swift:6'] },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Original { func marker() -> String { "Original" } }
+struct Guest { func marker() -> String { "Guest" } }
+struct Trap { func marker() -> String { "Trap" } }
+struct \`Any\` { subscript(_ i: Int) -> Trap { Trap() } }
+func use(_ xs: Array<Original>, _ gs: [Guest]) -> String {
+  let xs = gs
+  return xs[0].marker()
+}
+print(use([Original()],[Guest()]))
+`,
+    },
+    rows: [
+      { language: 'swift', source: 'use', member: 'marker', targets: [], drops: ['main.swift:7'] },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `struct Guest { func marker() -> String { "Guest" } }
+struct Original { func marker() -> String { "Original" } }
+struct Table { subscript(_ i: Int) -> Original { Original() } }
+func use(_ xs: Table, _ other: [Guest]) -> [String] {
+    func aliased() -> String {
+        let xs = other
+        func nested() -> String { xs[0].marker() }
+        return nested()
+    }
+    func captured() -> String {
+        let visit = { [xs = other] in xs[0].marker() }
+        return visit()
+    }
+    func sibling() -> String { xs[0].marker() }
+    return [aliased(), captured(), sibling()]
+}
+print(use(Table(), [Guest()]).joined(separator: ","))
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'nested',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:7'],
+      },
+      {
+        language: 'swift',
+        source: 'captured',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:11'],
+      },
+      {
+        language: 'swift',
+        source: 'sibling',
+        member: 'marker',
+        targets: ['Function:main.swift:Original.marker#0'],
         drops: [],
       },
     ],

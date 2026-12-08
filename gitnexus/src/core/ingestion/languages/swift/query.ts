@@ -91,6 +91,10 @@ const SWIFT_SCOPE_QUERY = `
 ;; init has no name field — captures.ts synthesizes @declaration.name = "init".
 (init_declaration) @declaration.constructor
 
+;; subscript (#4461): captures.ts turns the ones a plain \`x[0]\` can select into a
+;; \`subscript\` method def carrying the element type, and drops the rest.
+(subscript_declaration) @declaration.subscript
+
 (property_declaration
   name: (pattern
     bound_identifier: (simple_identifier) @declaration.name)) @declaration.property

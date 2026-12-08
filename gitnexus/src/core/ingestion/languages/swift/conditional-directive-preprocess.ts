@@ -215,6 +215,14 @@ function scanSwiftLine(line: string, state: SwiftPreprocessScanState): void {
  * Must stay pure and idempotent — see `LanguageProvider.preprocessSource`.
  */
 export function preprocessSwiftConditionalDirectives(sourceText: string): string {
+  return scanSwiftConditionalGroups(sourceText);
+}
+
+function scanSwiftConditionalGroups(
+  sourceText: string,
+  visitGroup?: (firstLine: number, lastLine: number) => void,
+  visitInactive?: (firstLine: number, lastLine: number) => void,
+): string {
   if (!HAS_CONDITIONAL_DIRECTIVE_HINT.test(sourceText)) return sourceText;
 
   // Alternating [line, terminator, line, terminator, …, line]; joining it back
@@ -266,6 +274,18 @@ export function preprocessSwiftConditionalDirectives(sourceText: string): string
     if (match[1] !== 'endif') continue;
 
     openGroups.pop();
+    if (visitInactive) {
+      let taken = false;
+      for (let i = 0; i + 1 < openGroup.directiveLines.length; i++) {
+        const first = openGroup.directiveLines[i]!;
+        const last = openGroup.directiveLines[i + 1]!;
+        const condition = parts[first]!.trim();
+        if (taken || /^#(?:if|elseif)\s+false\s*(?:\/\/.*)?$/.test(condition))
+          visitInactive(first / 2 + 2, last / 2);
+        if (/^#(?:if|elseif)\s+true\s*(?:\/\/.*)?$/.test(condition)) taken = true;
+      }
+    }
+    if (openGroups.length === 0) visitGroup?.(openGroup.directiveLines[0]! / 2 + 1, index / 2 + 1);
     const parentGroup = openGroups[openGroups.length - 1];
     // Every branch survives preprocessing, so the enclosing branch sees the sum
     // — not one branch's delta.
@@ -279,5 +299,28 @@ export function preprocessSwiftConditionalDirectives(sourceText: string): string
     }
   }
 
+  const unclosed = openGroups[0];
+  if (unclosed !== undefined)
+    visitGroup?.(unclosed.directiveLines[0]! / 2 + 1, (parts.length + 1) / 2);
   return blankedAny ? parts.join('') : sourceText;
+}
+
+/** Source lines in a conditional-compilation group. Every branch is possible
+ *  until a build configuration has proved which branch supplies a declaration. */
+export function swiftConditionalLines(source: string): ReadonlySet<number> {
+  const lines = new Set<number>();
+  scanSwiftConditionalGroups(source, (first, last) => {
+    for (let line = first; line <= last; line++) lines.add(line);
+  });
+  return lines;
+}
+
+/** Declarations in a literal-false branch, or after a literal-true branch,
+ * cannot take part in name lookup under any compiler configuration. */
+export function swiftInactiveLines(source: string): ReadonlySet<number> {
+  const lines = new Set<number>();
+  scanSwiftConditionalGroups(source, undefined, (first, last) => {
+    for (let line = first; line <= last; line++) lines.add(line);
+  });
+  return lines;
 }
