@@ -11,6 +11,7 @@ import os from 'os';
 import path from 'path';
 import {
   splitModuleByDirectory,
+  trimModuleNameEnd,
   TOP_LEVEL_LABEL,
   type ModulePart,
 } from '../../src/core/wiki/module-split.js';
@@ -26,6 +27,31 @@ interface GeneratorInternals {
 const range = (count: number) => Array.from({ length: count }, (_, i) => i);
 const labels = (parts: ModulePart[]) => parts.map((part) => part.label);
 const sorted = (files: readonly string[]) => [...files].sort();
+
+describe('trimModuleNameEnd', () => {
+  it.each([
+    ['', ''],
+    ['資料🦉', '資料🦉'],
+    ['alpha — beta', 'alpha — beta'],
+    [' .lead', ' .lead'],
+    ['name,;:.—–-', 'name'],
+    ['a—b.,\t\n\r\u00a0\ufeff', 'a—b'],
+    ['. ;:—–-', ''],
+    ['name_/', 'name_/'],
+    ['name\u200b', 'name\u200b'],
+  ])('trims only trailing page-name separators in %j', (input, expected) => {
+    expect(trimModuleNameEnd(input)).toBe(expected);
+  });
+
+  it('handles long matching and nonmatching suffixes in bounded time', () => {
+    const separators = '—'.repeat(250_000);
+    const internal = `name${separators}x`;
+    const start = performance.now();
+    expect(trimModuleNameEnd(internal)).toBe(internal);
+    expect(trimModuleNameEnd('name' + separators)).toBe('name');
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+});
 
 describe('splitModuleByDirectory', () => {
   it('splits a Maven module at its packages, not at src/main', () => {
@@ -566,7 +592,7 @@ describe('WikiGenerator.uniqueModuleName', () => {
       range(11).map((i) => `main/entity ${i + 2}`),
     );
     // The first name keeps its slug cut at 60 characters; a numbered one fits.
-    expect(slugs[0].length).toBe(60);
+    expect(slugs[0]).toHaveLength(60);
     for (const slug of slugs.slice(1)) expect(slug.length).toBeLessThan(60);
     expect([...taken].sort()).toEqual([...slugs].sort());
   });

@@ -151,6 +151,22 @@ describe('wiki runs that group the files again', () => {
   describe('--force', () => {
     beforeEach(() => generate([...API, ...CORE], { Api: API, Core: CORE }));
 
+    it('stops estimating module sizes when the first estimate fails', async () => {
+      grouping = { First: API, Second: CORE };
+      const estimator = WikiGenerator.prototype as unknown as {
+        estimateFileTokens(files: string[]): Promise<Map<string, number>>;
+      };
+      const estimate = vi
+        .spyOn(estimator, 'estimateFileTokens')
+        .mockRejectedValue(new Error('size unavailable'));
+      try {
+        await expect(run({ force: true })).rejects.toThrow('size unavailable');
+        expect(estimate.mock.calls).toEqual([[API]]);
+      } finally {
+        estimate.mockRestore();
+      }
+    });
+
     it('groups the files again after a completed generation', async () => {
       grouping = { Services: [...API, ...CORE] };
 
@@ -236,6 +252,18 @@ describe('wiki runs that group the files again', () => {
 
   describe('more than five new files', () => {
     beforeEach(() => generate([...API, ...CORE], { Api: API, Core: CORE }));
+
+    it('keeps later stale pages when the first one cannot be removed', async () => {
+      await commit(...JOBS);
+      const blocked = path.join(wikiPath, 'api.md');
+      await fs.unlink(blocked);
+      await fs.mkdir(blocked);
+      const later = path.join(wikiPath, 'core.md');
+      const previous = await fs.readFile(later, 'utf8');
+      grouping = { Services: [...API, ...CORE, ...JOBS] };
+      await expect(run()).rejects.toMatchObject({ path: blocked });
+      expect(await fs.readFile(later, 'utf8')).toBe(previous);
+    });
 
     it('groups again and writes the page of the new module only', async () => {
       await commit(...JOBS);

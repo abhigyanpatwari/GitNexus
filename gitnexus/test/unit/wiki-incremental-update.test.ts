@@ -153,6 +153,32 @@ describe('incremental wiki update of a module with sub-modules', () => {
     expect((await run()).mode).toBe('full');
   });
 
+  it.each(['changed pages', 'failed pages'])(
+    'stops removing %s at the first filesystem error',
+    async (kind) => {
+      await commitChange('billing.ts', 'shipping.ts');
+      if (kind === 'failed pages') {
+        const file = path.join(wikiPath, 'meta.json');
+        const meta = JSON.parse(await fs.readFile(file, 'utf8'));
+        await fs.writeFile(
+          file,
+          JSON.stringify({
+            ...meta,
+            fromCommit: 'missing-revision',
+            failedModules: ['Billing', 'Shipping'],
+          }),
+        );
+      }
+      const blocked = path.join(wikiPath, 'billing.md');
+      await fs.unlink(blocked);
+      await fs.mkdir(blocked);
+      const previous = await page('shipping');
+      await expect(run()).rejects.toThrow();
+      expect(await page('shipping')).toBe(previous);
+      expect(requests).toEqual([]);
+    },
+  );
+
   it('regenerates the sub-module page of a changed file before its parent page', async () => {
     await commitChange('billing.ts');
     // Git discovery during wiki generation must be independent of the checkout and PATH.
