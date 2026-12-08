@@ -1,5 +1,4 @@
 import { selectImportedConstructor } from './constructor-overload.js';
-import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import { csharpParameterMode, renderCsharpHeritageType } from './heritage-type-shape.js';
 import { canonicalName, csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
 import { extractTemplateArguments } from '../../utils/template-arguments.js';
@@ -15,6 +14,7 @@ import type { CsharpParsedImport } from './interpret.js';
 import type {
   ConstructorCallSite,
   QualifiedConstructorResult,
+  ReceiverMemberResolution,
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
 import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
