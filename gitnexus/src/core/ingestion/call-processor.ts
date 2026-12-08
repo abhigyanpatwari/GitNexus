@@ -943,8 +943,9 @@ export const processNextjsFetchRoutes = (
   // link, the ones the edges below are drawn to: once when they link one
   // route, twice when they link two, which leaves the accessed keys with two
   // candidate routes as two requests would. Readings that match routes and
-  // link none, a tie, count once as a call without a site does; readings that
-  // match no route count for nothing. The order of the routes plays no part.
+  // link none, a tie or a method no route there serves, count once as a call
+  // without a site does; readings that match no route count for nothing. The
+  // order of the routes plays no part.
   const routeCountByFile = new Map<string, number>();
   const count = (filePath: string, requests: number) =>
     routeCountByFile.set(filePath, (routeCountByFile.get(filePath) ?? 0) + requests);
@@ -954,7 +955,6 @@ export const processNextjsFetchRoutes = (
     const normalized = normalizeFetchSiteURL(call.fetchURL, call.underBase !== undefined);
     if (!normalized) return;
     const routeKeys = routeKeysForRequest(call, normalized, routeUrlToKeys);
-    if (routeKeys?.length === 0) return;
     linkedRoutes[index] = routeKeys;
     if (!routeKeys && !matchesSomeRoute(normalized, routeUrlToKeys)) return;
     if (call.site === undefined) {
@@ -967,7 +967,7 @@ export const processNextjsFetchRoutes = (
       sites.set(call.site, site);
     }
     // The keys of one URL, one per verb: the first names the URL.
-    if (routeKeys) site.routes.add(routeKeys[0]);
+    if (routeKeys?.length) site.routes.add(routeKeys[0]);
   });
   for (const { filePath, routes } of sites.values()) count(filePath, Math.max(routes.size, 1));
 

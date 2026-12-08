@@ -178,6 +178,27 @@ describe('FETCHES consumer attribution (#3644)', () => {
     ]);
   });
 
+  it('counts a request once when the method it is sent with leaves no route to link', () => {
+    const graph = createKnowledgeGraph();
+    // `${API}/repos` sent with POST: the route under the base serves GET only.
+    const written: ExtractedFetchCall = { ...site(3, FILE, '`${API}/repos`'), site: 0 };
+    const based: ExtractedFetchCall = {
+      ...written,
+      fetchURL: '`/api/repos`',
+      underBase: 'API=/api',
+      urlBase: { kind: 'path', path: '/api', method: 'POST' },
+    };
+    const routes = new Map([
+      ['/api/repos', ['GET /api/repos']],
+      ['/api/orders', ['GET /api/orders']],
+    ]);
+
+    processNextjsFetchRoutes(graph, [written, based, site(9, FILE, '/api/orders')], routes);
+
+    // The request that links nothing and the one that links `/api/orders`: two requests.
+    expect(reasons(graph)).toEqual(['fetch-url-match|fetches:2']);
+  });
+
   it('counts nothing for a request that matches no route', () => {
     for (const unserved of [
       site(8, FILE, '/api/unserved'),
