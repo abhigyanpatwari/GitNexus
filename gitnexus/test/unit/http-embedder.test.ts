@@ -199,7 +199,7 @@ describe('HTTP embedding backend', () => {
         output_dimension: 2048,
       });
       expect(body.dimensions).toBeUndefined();
-      expect(result.length).toBe(2048);
+      expect(result).toHaveLength(2048);
     });
 
     it('does not treat a voyageai.com lookalike host as Voyage', async () => {
@@ -291,7 +291,7 @@ describe('HTTP embedding backend', () => {
       const body = JSON.parse((fetch as any).mock.calls[0][1].body);
       expect(body.output_dimension).toBe(2048);
       expect(body.dimensions).toBeUndefined();
-      expect(result.length).toBe(2048);
+      expect(result).toHaveLength(2048);
     });
 
     it('can omit dimensions on the single-query path while validating custom dims', async () => {
