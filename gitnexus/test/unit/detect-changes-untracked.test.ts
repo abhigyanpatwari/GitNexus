@@ -4,8 +4,9 @@
  * that keeps a tracked-clean tree from reading as "nothing to review" (#4177).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, writeFileSync } from 'fs';
-import path from 'path';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import * as pool from '../../src/core/lbug/pool-adapter.js';
 import * as registry from '../../src/storage/repo-manager.js';
@@ -197,6 +198,31 @@ describe('detect_changes scope all — untracked source omission (#4177)', () =>
     expect(result.partial).toBe(true);
     expect(result.untracked_probe_failed).toBe(true);
     expect(result.omitted_untracked_sources).toBeUndefined();
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'omits only untracked paths after a staged rename',
+    async () => {
+      const original = '?? old.ts';
+      writeFileSync(path.join(repoDir, original), 'export const original = 1;\n');
+      commitAll(repoDir, 'track the original path');
+      execFileSync('git', ['mv', '--', original, 'renamed.ts'], { cwd: repoDir });
+      writeFileSync(path.join(repoDir, 'extra.ts'), 'export const extra = 2;\n');
+
+      const result = await backend.callTool('detect_changes', params);
+      expect(result.omitted_untracked_sources).toEqual(['extra.ts']);
+      expect(result.omitted_untracked_sources_count).toBe(1);
+    },
+  );
+
+  it('selects the same ten untracked paths in code-unit order across locales', async () => {
+    const names = ['ä.ts', 'z.ts', ...Array.from({ length: 9 }, (_, i) => `file-${i}.ts`)];
+    for (const name of names) writeFileSync(path.join(repoDir, name), 'export const value = 1;\n');
+
+    const result = await backend.callTool('detect_changes', params);
+    expect(result.omitted_untracked_sources).toHaveLength(10);
+    expect(result.omitted_untracked_sources.at(-1)).toBe('z.ts');
+    expect(result.omitted_untracked_sources_count).toBe(11);
   });
 
   it('caps omitted_untracked_sources at 10 entries while keeping total count (#4503)', async () => {

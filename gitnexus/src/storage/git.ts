@@ -6,7 +6,7 @@ import {
   existsSync,
   lstatSync,
   realpathSync,
-} from 'fs';
+} from 'node:fs';
 import path from 'path';
 import os from 'os';
 import { logger } from '../core/logger.js';
@@ -148,6 +148,8 @@ export const listUntrackedPaths = (repoPath: string): string[] | null => {
         '--no-optional-locks',
         'status',
         '--porcelain=v1',
+        // A rename's second NUL-delimited path can itself start with the untracked marker.
+        '--no-renames',
         '-z',
         '--untracked-files=all',
         '--',

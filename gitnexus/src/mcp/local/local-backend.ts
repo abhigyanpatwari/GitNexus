@@ -1500,7 +1500,7 @@ async function probeUntrackedSources(
   if (untracked === null) return { failed: true };
   if (untracked.length === 0) return { failed: false };
   const filterSource = isIndexedSourceFile ?? (await loadQueryProviders()).isIndexedSourceFile;
-  const matched = untracked.filter(filterSource).sort((a, b) => a.localeCompare(b));
+  const matched = untracked.filter(filterSource).sort(compareCodeUnits);
   if (matched.length === 0) return { failed: false };
   return {
     failed: false,
