@@ -797,6 +797,12 @@ function buildDefFromDeclarationMatch(
   const isExplicit = parseBooleanCapture(match['@declaration.is-explicit']);
   const isDeleted = parseBooleanCapture(match['@declaration.is-deleted']);
   const isSynthetic = parseBooleanCapture(match['@declaration.is-synthetic']);
+  const restrictedVisibility = match['@declaration.restricted-visibility']?.text;
+  const typeNamespaceOnly = match['@declaration.type-namespace-only'] !== undefined;
+  const valueNamespaceRestrictions = parseJsonStringArrayCapture(
+    match['@declaration.value-namespace-restrictions'],
+  );
+  const tupleConstructorArity = parseIntCapture(match['@declaration.tuple-constructor-arity']);
   // Tri-state on purpose: only a producer that saw the file's export surface
   // emits the marker, and both `true` and `false` are verdicts (see
   // `SymbolDefinition.isExported`). Absent stays absent.
@@ -832,6 +838,10 @@ function buildDefFromDeclarationMatch(
     ...(isOverloadSignature ? { isOverloadSignature: true } : {}),
     ...(isDeleted === true ? { isDeleted: true } : {}),
     ...(isSynthetic === true ? { isSynthetic: true } : {}),
+    ...(restrictedVisibility !== undefined ? { restrictedVisibility } : {}),
+    ...(typeNamespaceOnly ? { typeNamespaceOnly: true as const } : {}),
+    ...(valueNamespaceRestrictions && { valueNamespaceRestrictions }),
+    ...(tupleConstructorArity !== undefined && { tupleConstructorArity }),
     ...(match['@declaration.property-owner-origin']
       ? { propertyOwnerOrigin: match['@declaration.property-owner-origin'].range }
       : {}),
@@ -1281,6 +1291,11 @@ function pass4CollectTypeBindings(
       match['@type.lookup-deferred'] === undefined
         ? { lookupPosition: { startLine: anchor.range.startLine, startCol: anchor.range.startCol } }
         : {};
+    const lookupPurpose =
+      parsed.lookupPurpose ??
+      (parsed.source === 'constructor-inferred' || parsed.source === 'assignment-inferred'
+        ? 'value'
+        : 'type');
     const typeRef: TypeRef =
       declaredSpelling === undefined
         ? {
@@ -1290,10 +1305,7 @@ function pass4CollectTypeBindings(
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
             ...lookupPosition,
-            lookupPurpose:
-              parsed.source === 'constructor-inferred' || parsed.source === 'assignment-inferred'
-                ? 'value'
-                : 'type',
+            lookupPurpose,
             source: parsed.source,
           }
         : {
@@ -1304,10 +1316,7 @@ function pass4CollectTypeBindings(
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
             ...lookupPosition,
-            lookupPurpose:
-              parsed.source === 'constructor-inferred' || parsed.source === 'assignment-inferred'
-                ? 'value'
-                : 'type',
+            lookupPurpose,
             source: parsed.source,
           };
     // Prefer stronger sources when multiple matches fire for the same
@@ -1381,6 +1390,14 @@ function followChainedRef(
     );
     const next = claim.typeBinding;
 
+    // The import's target is unavailable during extraction. Keep its type name
+    // for finalization instead of following a local callable's return annotation.
+    if (
+      current.lookupPurpose === 'type' &&
+      next?.source === 'return-annotation' &&
+      claim.claims.some((owner) => owner.kind === 'import')
+    )
+      return current;
     if (next === undefined) return current; // dead end — nothing to chain to
     if (next === current) return current; // self-ref
     if (visited.has(next.rawName)) return current; // cycle guard
@@ -2089,6 +2106,9 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.arity',
   '@reference.parameter-types',
   '@reference.parameter-type-classes',
+  '@declaration.tuple-constructor-arity',
+  '@declaration.value-namespace-restrictions',
+  '@declaration.type-namespace-only',
   '@declaration.parameter-count',
   '@declaration.required-parameter-count',
   '@declaration.parameter-types',

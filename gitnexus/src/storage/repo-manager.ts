@@ -665,6 +665,14 @@ const sanitizeEntries = (entries: RegistryEntry[]): RegistryEntry[] =>
   });
 
 /**
+ * What a registry row needs in the fields that identify a repo: a string that
+ * is not blank. One predicate for both sides of the file, so that a row
+ * {@link registerRepo} writes is always a row the strict reader accepts.
+ */
+const identifies = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim() !== '';
+
+/**
  * A registry row we can actually resolve a repo from.
  *
  * `Array.isArray` is not enough on the strict path: `[{}]` is a JSON array, so
@@ -697,7 +705,6 @@ const sanitizeEntries = (entries: RegistryEntry[]): RegistryEntry[] =>
 const isResolvableEntry = (value: unknown): value is RegistryEntry => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const e = value as Record<string, unknown>;
-  const identifies = (v: unknown): boolean => typeof v === 'string' && v.trim() !== '';
   return identifies(e.name) && identifies(e.storagePath) && typeof e.path === 'string';
 };
 
@@ -964,6 +971,22 @@ const hasCustomAlias = (entry: RegistryEntry, inferredName: string | null): bool
   return true;
 };
 
+/**
+ * The strict reader refuses a row whose name is blank, and the whole registry
+ * with it. Writing one would lock every later analyze, remove and query on this
+ * machine out until registry.json is edited by hand, so the write is refused,
+ * whatever supplied the name: a caller's `opts.name` (`explicit`), or a
+ * repository nothing names (a filesystem root has an empty basename).
+ */
+const assertNameIdentifies = (name: string, repoPath: string, explicit: boolean): void => {
+  if (identifies(name)) return;
+  throw new Error(
+    explicit
+      ? `Refusing to register ${repoPath}: the registry name must not be empty.`
+      : `Refusing to register ${repoPath}: neither its git remote nor its path gives it a registry name. Pass one with --name <alias>.`,
+  );
+};
+
 type RegisterRepoUnlockedResult = {
   name: string;
   rename?: { previousName: string; nextName: string };
@@ -1092,6 +1115,8 @@ const registerRepoUnlocked = async (
       name = inferred ?? path.basename(resolveRepoIdentityRoot(resolved));
     }
   }
+
+  assertNameIdentifies(name, resolved, opts?.name !== undefined);
 
   // Duplicate-name guard: only fire when the user EXPLICITLY asked for
   // this name (via opts.name or a preserved alias). Unqualified basename
@@ -1636,6 +1661,36 @@ export const assertSafeStoragePath = async (entry: RegistryEntry): Promise<void>
   }
 };
 
+/** A registry field the lenient reader returned as usable text. */
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value !== '';
+
+/**
+ * The miss of {@link resolveRegistryEntry}, with what the caller could have
+ * typed instead. resolveRepo-style disambiguated labels (`app (/path)`) are
+ * applied when the same name appears in multiple entries so the user sees
+ * the same hint shape as `-r <name>` errors.
+ *
+ * The lenient registry reader returns a row as it is. A row with no name, or
+ * with an empty one that no target matches, is offered by its path, which
+ * still resolves it. A row with neither is left out.
+ */
+const registryMiss = (entries: RegistryEntry[], target: string): RegistryNotFoundError => {
+  const nameCounts = new Map<string, number>();
+  for (const e of entries) {
+    if (!isNonEmptyString(e.name)) continue;
+    const key = e.name.toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
+  const labelOf = (e: RegistryEntry): string | undefined => {
+    if (!isNonEmptyString(e.name)) return isNonEmptyString(e.path) ? e.path : undefined;
+    const shared = (nameCounts.get(e.name.toLowerCase()) ?? 0) > 1;
+    return shared && isNonEmptyString(e.path) ? `${e.name} (${e.path})` : e.name;
+  };
+  const available = entries.map((e) => labelOf(e)).filter((label) => label !== undefined);
+  return new RegistryNotFoundError(target, available);
+};
+
 /**
  * Resolve a user-supplied target string (from `gitnexus remove <target>`
  * or equivalent MCP tool argument) to a single registry entry.
@@ -1652,7 +1707,8 @@ export const assertSafeStoragePath = async (entry: RegistryEntry): Promise<void>
  * No fuzzy / partial matching — unambiguous, scriptable behaviour is
  * more important than convenience for destructive commands.
  *
- * Throws {@link RegistryNotFoundError} if no entry matches.
+ * Throws {@link RegistryNotFoundError} if no entry matches. An empty
+ * target never matches.
  *
  * `entries` is passed in (rather than re-read) so callers that already
  * hold the registry snapshot (e.g. to print a "before" state) can avoid
@@ -1660,6 +1716,13 @@ export const assertSafeStoragePath = async (entry: RegistryEntry): Promise<void>
  * `GITNEXUS_HOME`.
  */
 export const resolveRegistryEntry = (entries: RegistryEntry[], target: string): RegistryEntry => {
+  // An empty target names nothing, in either tier. As a path it is the
+  // working directory (`path.resolve('')`), and as a name it equals the name
+  // of an entry `analyze --name ""` wrote before that name was refused; a
+  // registry from then can still hold one. `remove ""` would resolve to the
+  // repository the caller stands in, or to that entry.
+  if (target === '') throw registryMiss(entries, target);
+
   // Tier 1: path match. Canonicalise BOTH sides so symlink and
   // Windows-8.3 quirks don't cause a false miss — e.g. the caller
   // passes `/var/folders/.../repo` while the registry has
@@ -1687,19 +1750,8 @@ export const resolveRegistryEntry = (entries: RegistryEntry[], target: string): 
     throw new RegistryAmbiguousTargetError(target, nameMatches);
   }
 
-  // Tier 3: miss. Build the available-names hint ONCE; resolveRepo-style
-  // disambiguated labels (`app (/path)`) are applied when the same name
-  // appears in multiple entries so the user sees the same hint shape as
-  // `-r <name>` errors.
-  const nameCounts = new Map<string, number>();
-  for (const e of entries) {
-    const key = e.name.toLowerCase();
-    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
-  }
-  const availableNames = entries.map((e) =>
-    (nameCounts.get(e.name.toLowerCase()) ?? 0) > 1 ? `${e.name} (${e.path})` : e.name,
-  );
-  throw new RegistryNotFoundError(target, availableNames);
+  // Tier 3: miss.
+  throw registryMiss(entries, target);
 };
 
 /**

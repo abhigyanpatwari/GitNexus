@@ -21,6 +21,8 @@ const registries = new Set([
   'gitnexus/src/core/analysis-feature-registry.ts',
   'gitnexus/src/core/ingestion/languages/index.ts',
   'gitnexus/src/core/ingestion/languages/analyze-config.ts',
+  'gitnexus/src/core/ingestion/languages/declared-source-directories.ts',
+  'gitnexus/src/core/ingestion/languages/fetch-wrapper-syntax.ts',
   'gitnexus/src/core/ingestion/languages/query-providers.ts',
   'gitnexus/src/core/ingestion/languages/import-candidates.ts',
   'gitnexus/src/core/ingestion/scope-resolution/pipeline/registry.ts',
