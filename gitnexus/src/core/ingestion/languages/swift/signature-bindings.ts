@@ -23,6 +23,7 @@
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { mentionsSwiftTypeParameter } from './array-spelling.js';
 import { nestedParameterBindings } from './nested-bindings.js';
 import { UNRESOLVED_SWIFT_INDEX } from './array-identity.js';
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
@@ -31,32 +32,6 @@ const NAMED_FUNCTION_NODE_TYPES = new Set([
   'function_declaration',
   'protocol_function_declaration',
 ]);
-
-const CONDITION_BINDING_NODE_TYPES = new Set([
-  'if_statement',
-  'guard_statement',
-  'while_statement',
-]);
-
-/**
- * `if let x = x`, `guard var x = x` and the shorthand `if let x` unwrap the same value
- * under the same name, so an array's element type is unchanged. The condition list is
- * flat: `bound_identifier`, then `=` and the initializer, or the next `,` / `{` / `else`;
- * a `: Type` annotation counts as another binding.
- */
-export function isSameNameOptionalBinding(bound: SyntaxNode): boolean {
-  if (bound.parent === null || !CONDITION_BINDING_NODE_TYPES.has(bound.parent.type)) return false;
-  const previous = bound.previousSibling;
-  if (previous?.type !== 'value_binding_pattern' || previous.previousSibling?.type === 'case')
-    return false;
-  const next = bound.nextSibling;
-  if (next?.type === '=') {
-    const initializer = next.nextSibling;
-    return initializer?.type === 'simple_identifier' && initializer.text === bound.text;
-  }
-  // Shorthand: nothing but `,` / `{` / `else` follows. A typed binding may change the type.
-  return next?.type === ',' || next?.type === '{' || next?.type === 'else';
-}
 
 export function synthesizeSwiftSignatureBindings(fnNode: SyntaxNode): CaptureMatch[] {
   const returnBinding = synthesizeReturnBinding(fnNode);
@@ -72,14 +47,16 @@ function synthesizeParameterBindings(fnNode: SyntaxNode): CaptureMatch[] {
   if (bodyNode === null) return [];
   const params = swiftMethodConfig.extractParameters?.(fnNode) ?? [];
   if (params.length === 0) return [];
-  const out = nestedParameterBindings(bodyNode, params);
   const genericNames = enclosingTypeParameters(fnNode);
+  const out = nestedParameterBindings(bodyNode, params, genericNames);
   for (const p of params) {
     if (p.type === null || p.name === '') continue;
     const raw = p.rawType ?? p.type;
     const type = p.isVariadic ? `[${raw}]` : p.type;
     const declaredSpelling = parameterIndexSpelling(raw, type, p.isVariadic, genericNames);
-    out.push(buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, type, declaredSpelling));
+    out.push(
+      buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, type, declaredSpelling),
+    );
   }
   return out;
 }
@@ -105,11 +82,7 @@ function parameterIndexSpelling(
   variadic: boolean,
   genericNames: Set<string>,
 ): string | undefined {
-  if (
-    genericNames.size &&
-    raw.split(/[^\p{L}\p{N}_.]+/u).some((part) => genericNames.has(part.split('.')[0]!))
-  )
-    return UNRESOLVED_SWIFT_INDEX;
+  if (mentionsSwiftTypeParameter(raw, genericNames)) return UNRESOLVED_SWIFT_INDEX;
   if (variadic) return undefined;
   return raw === type ? undefined : raw;
 }

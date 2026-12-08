@@ -3,7 +3,9 @@
  * only inside its body. In particular it cannot change the parameter seen
  * by a sibling nested function. */
 import type { CaptureMatch } from 'gitnexus-shared';
-import { swiftElementType } from './interpret.js';
+import { swiftArraySpelling, mentionsSwiftTypeParameter } from './array-spelling.js';
+import { swiftInitializerType } from './binding-initializer.js';
+import { isSameNameOptionalBinding } from './optional-index.js';
 import type { ParameterInfo } from '../../method-types.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
@@ -134,40 +136,103 @@ function masksParameter(node: SyntaxNode, name: string): boolean {
 }
 
 function seesParameter(owner: SyntaxNode, body: SyntaxNode, name: string): boolean {
+  const value = owner.childForFieldName('value');
+  const local =
+    owner.type === 'property_declaration' &&
+    owner.childForFieldName('name')?.childForFieldName('bound_identifier')?.text === name &&
+    (value?.type === 'array_literal' ||
+      value?.type === 'simple_identifier' ||
+      hasCapturedPropertyType(owner));
   for (let node: SyntaxNode | null = owner; node && node.id !== body.id; node = node.parent) {
-    if (masksParameter(node, name) || precedingBinding(node, name)) return false;
+    if (masksParameter(node, name)) return false;
+    // A standalone local has its own initializer even after a successful guard.
+    if (local) continue;
+    if (precedingBinding(node, name)) return false;
     if (node.id !== owner.id && BINDERS.has(node.type) && headerBinds(node, name)) return false;
   }
   return true;
 }
 
-/** A direct assignment takes the type of its initializer. The scope extractor
- * follows an alias through enclosing scopes, including inside captured functions. */
-function bindingValue(identifier: SyntaxNode, owner: SyntaxNode, parameter: ParameterInfo) {
-  const collectionType = parameter.type ?? '?';
-  const parent = identifier.parent;
-  if (parent?.type === 'lambda_parameter') {
-    // The grammar labels both the identifier and its annotation as `name`.
-    const annotation =
-      parent
-        .childrenForFieldName('name')
-        .find((child) => child.startIndex > identifier.endIndex && child.isNamed) ??
-      parent.childForFieldName('type');
-    if (annotation) return { tag: '@type-binding.pattern', type: annotation.text };
+interface LexicalType {
+  tag: string;
+  type: string;
+  spelling?: string;
+}
+
+function parameterCollection(parameter: ParameterInfo): string {
+  const raw = parameter.rawType ?? parameter.type ?? '?';
+  return parameter.isVariadic ? `[${raw}]` : raw;
+}
+
+function patternType(type: string): LexicalType {
+  const array = swiftArraySpelling(type);
+  const head = array?.optionalHead ?? array?.arrayHead;
+  return head
+    ? { tag: '@type-binding.pattern', type: head, spelling: type }
+    : { tag: '@type-binding.pattern', type };
+}
+
+function elementBinding(
+  identifier: SyntaxNode,
+  owner: SyntaxNode,
+  collection: string,
+): LexicalType {
+  const array = swiftArraySpelling(collection);
+  if (!array) return patternType('?');
+  if (!array.arrayHead) return patternType(array.element);
+  const sequence = owner.childForFieldName('collection');
+  if (
+    owner.type === 'for_statement' &&
+    sequence?.type === 'simple_identifier' &&
+    sequence.text === identifier.text &&
+    !array.optional
+  ) {
+    // The Element associated type is known only after workspace name lookup
+    // distinguishes the standard Array from an imported or locally defined type.
+    return { tag: '@type-binding.pattern', type: '?', spelling: `${array.container}.Element` };
   }
-  const declaration = parent?.type === 'capture_list_item' ? parent : owner;
-  const value = declaration.childForFieldName('value');
-  const standalone =
-    parent?.type === 'capture_list_item' || owner.childForFieldName('name')?.id === parent?.id;
-  if (standalone && value?.type === 'simple_identifier') {
-    if (value.text === identifier.text)
-      return { tag: '@type-binding.pattern', type: collectionType };
+  return patternType('?');
+}
+
+function initializerBinding(
+  identifier: SyntaxNode,
+  value: SyntaxNode,
+  collection: string,
+): LexicalType {
+  if (value.type === 'simple_identifier') {
+    if (value.text === identifier.text) return patternType(collection);
     return { tag: '@type-binding.alias', type: value.text };
   }
-  return {
-    tag: '@type-binding.pattern',
-    type: swiftElementType(collectionType, { kind: 'index' }) ?? '?',
-  };
+  const callee = value.firstNamedChild;
+  if (value.type === 'call_expression' && callee?.type === 'simple_identifier') {
+    return { tag: '@type-binding.constructor', type: callee.text };
+  }
+  return patternType(swiftInitializerType(value)?.text ?? '?');
+}
+
+/** A direct assignment follows its initializer through enclosing scopes. */
+function bindingValue(
+  identifier: SyntaxNode,
+  owner: SyntaxNode,
+  parameter: ParameterInfo,
+): LexicalType {
+  const collectionType = parameterCollection(parameter);
+  if (isSameNameOptionalBinding(identifier)) {
+    const array = swiftArraySpelling(collectionType);
+    if (array?.optionalHead) return patternType(collectionType);
+    return patternType(array?.container ?? '?');
+  }
+  const parent = identifier.parent;
+  if (parent?.type === 'lambda_parameter') {
+    const annotation = parent.childrenForFieldName('name')[1];
+    if (annotation) return patternType(annotation.text);
+  }
+  const capture = parent?.type === 'capture_list_item';
+  if (capture || owner.childForFieldName('name')?.id === parent?.id) {
+    const value = (capture ? parent : owner).childForFieldName('value');
+    if (value) return initializerBinding(identifier, value, collectionType);
+  }
+  return elementBinding(identifier, owner, collectionType);
 }
 
 function hasCapturedPropertyType(owner: SyntaxNode): boolean {
@@ -201,22 +266,35 @@ function addLexicalBinding(
   }
   // Its existing annotation or constructor capture lands in the continuation.
   if (hasCapturedPropertyType(owner)) return;
-  const { tag, type } = bindingValue(identifier, owner, parameter);
+  const { tag, type, spelling } = bindingValue(identifier, owner, parameter);
   const anchor = { ...range, endLine: range.startLine, endCol: range.startCol };
   out.push({
     [tag]: { name: tag, text: '', range: anchor },
     '@type-binding.name': syntheticCapture('@type-binding.name', identifier, parameter.name),
     '@type-binding.type': syntheticCapture('@type-binding.type', identifier, type),
+    ...(spelling && {
+      '@type-binding.declared-spelling': {
+        name: '@type-binding.declared-spelling',
+        text: spelling,
+        range: anchor,
+      },
+    }),
   });
 }
 
 export function nestedParameterBindings(
   body: SyntaxNode,
   parameters: readonly ParameterInfo[],
+  genericNames: ReadonlySet<string>,
 ): CaptureMatch[] {
   const arrays = new Map(
     parameters
-      .filter((p) => p.type?.startsWith('[') || /^(?:Swift\.)?Array</.test(p.rawType ?? ''))
+      .filter((p) => {
+        const collection = parameterCollection(p);
+        return (
+          swiftArraySpelling(collection) && !mentionsSwiftTypeParameter(collection, genericNames)
+        );
+      })
       .map((p) => [p.name, p]),
   );
   if (!arrays.size) return [];

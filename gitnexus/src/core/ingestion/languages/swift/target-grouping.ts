@@ -38,7 +38,7 @@ export { coerceDeclaredSwiftTargets } from '../../language-config.js';
 
 export const DEFAULT_SWIFT_MODULE = '__default__';
 
-const SWIFT_MANIFEST_RE = /(^|\/)Package(@swift-[\d.]+)?\.swift$/;
+export const SWIFT_MANIFEST_RE = /(^|\/)Package(@swift-[\d.]+)?\.swift$/;
 
 /**
  * The module name the compiler derives from a target or product name: every

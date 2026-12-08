@@ -163,39 +163,39 @@ describe('Swift parameter binding spellings', () => {
   });
 });
 
-describe('Swift parameter binding that is both shadowed and spelled', () => {
+describe('Swift parameter spelling across lexical rebindings', () => {
   const bindingOf = (body: string) =>
     emitSwiftScopeCaptures(
       `func f(repos: Array<User>?) { ${body} }`,
       'shadowed-generic.swift',
     ).find((capture) => capture['@type-binding.parameter'] !== undefined);
 
-  // A same-name optional unwrap keeps the element; any other rebinding may not.
+  // Each nested declaration has its own scope. The original annotation survives every form.
   it.each([
-    ['guard let repos = repos else { return }', true],
-    ['guard var repos = repos else { return }', true],
-    ['if let repos = repos { _ = repos }', true],
-    ['if var repos = repos { _ = repos }', true],
-    ['if let repos { _ = repos }', true],
-    ['guard let repos else { return }', true],
-    ['if let repos = repos, let first = repos.first { _ = first }', true],
-    ['if let repos = repos { do { let repos = [Address()]; _ = repos } }', false],
-    ['let repos = [Address()]', false],
-    ['if let repos = other { _ = repos }', false],
-    ['if let repos: [Address] = other { _ = repos }', false],
-    ['if let repos = repos.map { $0 } { _ = repos }', false],
-    ['for repos in other { _ = repos }', false],
-    ['if case .some(let repos) = other { _ = repos }', false],
-    ['let (repos, _) = pair', false],
-    ['other.forEach { repos in _ = repos }', false],
-    ['do { try g() } catch E.x(let repos) { _ = repos }', false],
-  ])('%s keeps the written spelling: %s', (body, kept) => {
+    'guard let repos = repos else { return }',
+    'guard var repos = repos else { return }',
+    'if let repos = repos { _ = repos }',
+    'if var repos = repos { _ = repos }',
+    'if let repos { _ = repos }',
+    'guard let repos else { return }',
+    'if let repos = repos, let first = repos.first { _ = first }',
+    'if let repos = repos { do { let repos = [Address()]; _ = repos } }',
+    'let repos = [Address()]',
+    'if let repos = other { _ = repos }',
+    'if let repos: [Address] = other { _ = repos }',
+    'if let repos = repos.map { $0 } { _ = repos }',
+    'for repos in other { _ = repos }',
+    'if case .some(let repos) = other { _ = repos }',
+    'let (repos, _) = pair',
+    'other.forEach { repos in _ = repos }',
+    'do { try g() } catch E.x(let repos) { _ = repos }',
+  ])('%s preserves the outer parameter annotation', (body) => {
     const binding = bindingOf(body);
-    expect(binding?.['@type-binding.shadowed']).toBeDefined();
+    expect(binding?.['@type-binding.shadowed']).toBeUndefined();
     expect(binding && interpretSwiftTypeBinding(binding)).toEqual({
       boundName: 'repos',
       rawTypeName: 'Array',
-      ...(kept ? { declaredSpelling: 'Array<User>?' } : {}),
+      declaredSpelling: 'Array<User>?',
       source: 'parameter-annotation',
     });
   });

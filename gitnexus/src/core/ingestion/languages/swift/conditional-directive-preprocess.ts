@@ -1,3 +1,5 @@
+import { skipBlockComment } from './comments.js';
+
 /**
  * A conditional-compilation directive occupying a whole line.
  *
@@ -218,6 +220,38 @@ export function preprocessSwiftConditionalDirectives(sourceText: string): string
   return scanSwiftConditionalGroups(sourceText);
 }
 
+function literalCondition(directive: string): string | undefined {
+  let code = '';
+  for (let index = 0; index < directive.length; ) {
+    if (directive.startsWith('//', index)) break;
+    if (directive.startsWith('/*', index)) {
+      const end = skipBlockComment(directive, index);
+      if (end === undefined) break;
+      index = end;
+      code += ' ';
+    } else {
+      code += directive[index];
+      index++;
+    }
+  }
+  return /^\s*#(?:if|elseif)\s+(true|false)\s*$/.exec(code)?.[1];
+}
+
+function visitInactiveBranches(
+  parts: readonly string[],
+  group: DirectiveGroup,
+  visit: (firstLine: number, lastLine: number) => void,
+): void {
+  let taken = false;
+  for (const [i, first] of group.directiveLines.entries()) {
+    const last = group.directiveLines[i + 1];
+    if (last === undefined) break;
+    const literal = literalCondition(parts[first] ?? '');
+    if (taken || literal === 'false') visit(first / 2 + 2, last / 2);
+    if (literal === 'true') taken = true;
+  }
+}
+
 function scanSwiftConditionalGroups(
   sourceText: string,
   visitGroup?: (firstLine: number, lastLine: number) => void,
@@ -236,25 +270,15 @@ function scanSwiftConditionalGroups(
   const openGroups: DirectiveGroup[] = [];
   let blankedAny = false;
 
-  for (let index = 0; index < parts.length; index += 2) {
-    const text = parts[index]!;
-    const insideLiteralOrComment =
-      state.multilineStringPounds !== null || state.blockCommentDepth > 0;
-    const match = insideLiteralOrComment ? null : SWIFT_CONDITIONAL_DIRECTIVE_RE.exec(text);
-
-    const braceDepthAtStart = state.braceDepth;
-    scanSwiftLine(text, state);
-    const braceDelta = state.braceDepth - braceDepthAtStart;
-
-    const openGroup = openGroups[openGroups.length - 1];
-    if (match === null) {
-      if (openGroup !== undefined) openGroup.currentBranchDelta += braceDelta;
-      continue;
-    }
-
+  function visitDirective(
+    kind: string,
+    index: number,
+    braceDepthAtStart: number,
+    openGroup: DirectiveGroup | undefined,
+  ): void {
     // Directive lines are blanked as a unit, so their own braces (if any) never
     // reach the parser and must not count toward a branch's balance.
-    if (match[1] === 'if') {
+    if (kind === 'if') {
       openGroups.push({
         braceDepthAtStart,
         directiveLines: [index],
@@ -262,29 +286,19 @@ function scanSwiftConditionalGroups(
         allBranchesBalanced: true,
         currentBranchDelta: 0,
       });
-      continue;
+      return;
     }
     // A `#else`/`#endif` with no open `#if` is malformed source — leave it be.
-    if (openGroup === undefined) continue;
+    if (openGroup === undefined) return;
 
     openGroup.directiveLines.push(index);
     openGroup.totalDelta += openGroup.currentBranchDelta;
     openGroup.allBranchesBalanced &&= openGroup.currentBranchDelta === 0;
     openGroup.currentBranchDelta = 0;
-    if (match[1] !== 'endif') continue;
+    if (kind !== 'endif') return;
 
     openGroups.pop();
-    if (visitInactive) {
-      let taken = false;
-      for (let i = 0; i + 1 < openGroup.directiveLines.length; i++) {
-        const first = openGroup.directiveLines[i]!;
-        const last = openGroup.directiveLines[i + 1]!;
-        const condition = parts[first]!.trim();
-        if (taken || /^#(?:if|elseif)\s+false\s*(?:\/\/.*)?$/.test(condition))
-          visitInactive(first / 2 + 2, last / 2);
-        if (/^#(?:if|elseif)\s+true\s*(?:\/\/.*)?$/.test(condition)) taken = true;
-      }
-    }
+    if (visitInactive) visitInactiveBranches(parts, openGroup, visitInactive);
     if (openGroups.length === 0) visitGroup?.(openGroup.directiveLines[0]! / 2 + 1, index / 2 + 1);
     const parentGroup = openGroups[openGroups.length - 1];
     // Every branch survives preprocessing, so the enclosing branch sees the sum
@@ -297,6 +311,26 @@ function scanSwiftConditionalGroups(
       for (const line of openGroup.directiveLines) parts[line] = ' '.repeat(parts[line]!.length);
       blankedAny = true;
     }
+  }
+
+  for (let index = 0; index < parts.length; index += 2) {
+    const text = parts[index] ?? '';
+    const insideLiteralOrComment =
+      state.multilineStringPounds !== null || state.blockCommentDepth > 0;
+    const match = insideLiteralOrComment ? null : SWIFT_CONDITIONAL_DIRECTIVE_RE.exec(text);
+
+    const braceDepthAtStart = state.braceDepth;
+    scanSwiftLine(text, state);
+    const braceDelta = state.braceDepth - braceDepthAtStart;
+
+    const openGroup = openGroups[openGroups.length - 1];
+    const directive = match?.[1];
+    if (directive === undefined) {
+      if (openGroup !== undefined) openGroup.currentBranchDelta += braceDelta;
+      continue;
+    }
+
+    visitDirective(directive, index, braceDepthAtStart, openGroup);
   }
 
   const unclosed = openGroups[0];
