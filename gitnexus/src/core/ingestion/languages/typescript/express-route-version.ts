@@ -64,7 +64,7 @@ function comparatorInterval(op: string, p: number[]): Interval {
 }
 
 /** One space-separated comparator set (`>=4.0.0 <5`, `4.0 - 4.9`, `^4.17`), or `null` when not understood. */
-function setInterval(set: string): Interval | null {
+function setRangeInterval(set: string): Interval | null {
   const tokens = set
     .trim()
     .replace(/([<>=~^]+)\s+/g, '$1')
@@ -94,7 +94,7 @@ function setInterval(set: string): Interval | null {
 export function rangeIsExpressFour(range: string): boolean {
   let admitsFour = false;
   for (const set of range.split('||')) {
-    const interval = setInterval(set);
+    const interval = setRangeInterval(set);
     if (!interval) return false;
     if (compare(interval.lo, interval.hi) >= 0) continue; // admits nothing
     if (compare(interval.lo, FOUR) < 0 || compare(interval.hi, FIVE) > 0) return false;
