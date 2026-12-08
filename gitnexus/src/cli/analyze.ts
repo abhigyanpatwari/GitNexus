@@ -1253,8 +1253,9 @@ const analyzeCommandImpl = async (
       process.exitCode = 1;
       return;
     }
+    // Keep finite seconds finite in the environment so the pool can apply its timer limit.
     process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS = String(
-      Math.round(workerTimeoutSeconds * 1000),
+      Math.min(Math.round(workerTimeoutSeconds * 1000), Number.MAX_SAFE_INTEGER),
     );
   }
 
