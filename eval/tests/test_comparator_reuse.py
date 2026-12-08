@@ -18,6 +18,7 @@ from workflow_bench.comparator_reuse import (
     select_reusable_comparator_rows,
 )
 from workflow_bench.proposer_sandbox import SandboxError
+from workflow_bench.review_scoring import REVIEW_SCORING_POLICY
 from workflow_bench.runner_sessions import PARENT_EVENT_STREAM_SOURCE
 
 
@@ -64,6 +65,7 @@ def _row(**overrides) -> dict:
         "review_artifact": "review-pr-2718-defect-review-run0.review.json",
         "review_score": {"weighted_f1": 0.4},
         "review_weighted_f1": 0.4,
+        "review_scoring_policy": REVIEW_SCORING_POLICY,
         "transcript_missing": False,
         "transcript_artifacts": [_artifact()],
         "recorded_at": datetime.now(UTC).isoformat(),
@@ -121,6 +123,26 @@ def test_excluded_or_failed_rows_are_not_reusable() -> None:
     assert row_is_reusable_comparator(_row(ok=False), expected) is False
     assert row_is_reusable_comparator(_row(review_evidence_valid=False), expected) is False
     assert row_is_reusable_comparator(_row(recorded_at=(datetime.now(UTC) - timedelta(days=91)).isoformat()), expected) is False
+
+
+def test_review_row_scored_before_the_span_cap_is_not_reusable() -> None:
+    # Rows written before scoring policies were stamped carry no policy. Their
+    # weighted F1 came from any-overlap matching, so reusing one would let the
+    # gate compare it against a candidate scored under the span cap.
+    pre_cap = _row()
+    del pre_cap["review_scoring_policy"]
+    assert row_is_reusable_comparator(pre_cap, _expected()) is False
+    assert select_reusable_comparator_rows([pre_cap], expected=_expected()) == {}
+
+
+@pytest.mark.parametrize("arm", ["review", "ce_review"])
+def test_review_row_scored_under_another_policy_is_not_reusable(arm: str) -> None:
+    extra = {"skill_digest": None, "ce_plugin_version": "3.24.0", "ce_plugin_manifest_digest": _digest("ce")}
+    overrides = extra if arm == "ce_review" else {}
+    current = _row(arm=arm, **overrides)
+    stale = _row(arm=arm, review_scoring_policy="any-overlap-v0", **overrides)
+    assert row_is_reusable_comparator(current, _expected()) is True
+    assert row_is_reusable_comparator(stale, _expected()) is False
 
 
 def test_runtime_digest_mismatch_rejects_when_both_sides_are_bound() -> None:
