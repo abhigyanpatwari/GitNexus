@@ -44,7 +44,10 @@ const nullModesByScopeTree = new WeakMap<
 >();
 
 const implicitIndexFiles = new WeakMap<ScopeResolutionIndexes['scopeTree'], Set<string>>();
-const possibleEmbeddedArrayExtensions = new WeakSet<ScopeResolutionIndexes['scopeTree']>();
+const possibleEmbeddedArrayExtensions = new WeakMap<
+  ScopeResolutionIndexes['scopeTree'],
+  Set<string>
+>();
 function acceptsImplicitAny(project: TsconfigScope | string): boolean {
   return typeof project !== 'string' && !(project.noImplicitAny ?? project.strict ?? true);
 }
@@ -134,7 +137,12 @@ export function overloadNameTable(bindings: ReadonlyMap<string, readonly Binding
 
 /** Array shorthand uses the global Array even when a module declares its own Array. */
 export function projectAugmentsArray(scope: ScopeId, indexes: ScopeResolutionIndexes): boolean {
-  if (possibleEmbeddedArrayExtensions.has(indexes.scopeTree)) return true;
+  if (
+    possibleEmbeddedArrayExtensions
+      .get(indexes.scopeTree)
+      ?.has(indexes.scopeTree.getScope(scope)?.filePath ?? '')
+  )
+    return true;
   const module = moduleScopeIdOf(scope, indexes);
   if (!module) return true;
   return (
@@ -586,19 +594,60 @@ function declarationPrograms(
   return { projectOf, membership, standalone };
 }
 
+function arrayExtensionProjects(
+  files: readonly ParsedFile[],
+  programs: ReturnType<typeof declarationPrograms>,
+  config: Projects | undefined,
+  hostFiles: ReadonlySet<string> | undefined,
+) {
+  const augmented = new Set<GlobalProject>();
+  for (const file of files) {
+    const facts = declarationScope(file.captureSideChannel);
+    if (!facts) continue;
+    const arrays = new Set(
+      file.localDefs.flatMap(({ qualifiedName, nameRange }) =>
+        qualifiedName === 'Array' && nameRange
+          ? [`${nameRange.startLine}:${nameRange.startCol}`]
+          : [],
+      ),
+    );
+    if (!arrays.size) continue;
+    const members = programs.membership
+      ? programs.membership.get(file)
+      : [programs.projectOf(file)];
+    for (const project of members ?? []) {
+      // Host scripts are modules even when their embedded program has no export.
+      // Context files keep their own compiler module-detection rules.
+      const positions =
+        !hostFiles || hostFiles.has(file.filePath)
+          ? facts.globalNames
+          : declarationPositions(facts, file.filePath, project, config?.nodeWorkspacePackages);
+      if (positions.some((position) => arrays.has(position))) augmented.add(project);
+    }
+  }
+  return augmented;
+}
+
 /** Embedded scripts need their compiler options without publishing TS globals into the host. */
 export function indexEmbeddedProjectOptions(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
   config: Projects | undefined,
 ) {
-  if (files.some((file) => file.localDefs.some((def) => def.qualifiedName === 'Array')))
-    possibleEmbeddedArrayExtensions.add(indexes.scopeTree);
-  if (!config?.tsconfigs?.scopes.some(acceptsImplicitAny)) return;
-  const { projectOf, membership, standalone } = declarationPrograms(files, indexes, config);
+  if (
+    !config?.tsconfigs?.scopes.some(acceptsImplicitAny) &&
+    !files.some((file) => file.localDefs.some((def) => def.qualifiedName === 'Array'))
+  )
+    return;
+  const programs = declarationPrograms(files, indexes, config);
+  const { projectOf, membership, standalone } = programs;
+  const augmented = arrayExtensionProjects(files, programs, config, indexes.nameFallbackFiles);
+  const affected = new Set<string>();
+  possibleEmbeddedArrayExtensions.set(indexes.scopeTree, affected);
   const permissive = new Set<string>();
   for (const file of files) {
     const projects = visiblePrograms(projectOf(file), membership?.get(file), standalone);
+    if (projects.some((project) => augmented.has(project))) affected.add(file.filePath);
     if (projects.some(acceptsImplicitAny)) permissive.add(file.filePath);
   }
   implicitIndexFiles.set(indexes.scopeTree, permissive);

@@ -13,7 +13,7 @@ export interface IndexProperty {
   value?: string;
 }
 export interface IndexSignature {
-  key: IndexKeyType;
+  key?: IndexKeyType;
   value?: string;
   namedProperties?: IndexProperty[];
 }
@@ -49,13 +49,12 @@ function soleIndexSignature(declaration: SyntaxNode): IndexSignature | undefined
 function memberName(node: SyntaxNode): string | undefined {
   const name = node.childForFieldName('name');
   if (name?.type === 'property_identifier') return canonicalTypeScriptName(name.text);
-  if (name?.type === 'string') return literalMethodName(name);
+  return literalMethodName(name);
 }
 
 function isNamedProperty(node: SyntaxNode): boolean {
   if (node.type !== 'property_signature' && node.type !== 'method_signature') return false;
-  const key = memberName(node);
-  return key !== undefined && String(Number(key)) !== key;
+  return memberName(node) !== undefined;
 }
 
 function resultSpelling(member: SyntaxNode): string | undefined {
@@ -67,23 +66,26 @@ function resultSpelling(member: SyntaxNode): string | undefined {
 function signatureFromMembers(body: SyntaxNode): IndexSignature | undefined {
   const members = body.namedChildren.filter((child) => child.type !== 'comment');
   const signature = members.find((child) => child.type === 'index_signature');
-  if (!signature || members.some((member) => member !== signature && !isNamedProperty(member)))
+  const properties = members.filter((member) => member !== signature);
+  if (properties.some((member) => !isNamedProperty(member))) return;
+  const key = indexKeyType(signature?.childForFieldName('index_type')?.text);
+  if (signature && !key) return;
+  // A numeric property can be declared on its own, without an index signature.
+  if (
+    !signature &&
+    !properties.some((member) => {
+      const name = memberName(member);
+      return name !== undefined && String(Number(name)) === name;
+    })
+  )
     return;
-  const key = indexKeyType(signature.childForFieldName('index_type')?.text);
-  if (!key) return;
-  const fact: IndexSignature = { key };
-  if (members.length > 1) {
-    // An ordinary identifier such as tag can shadow a string signature. It
-    // cannot shadow a numeric signature, whose keys are numerical property names.
-    if (key !== 'number') return;
-    fact.namedProperties = members
-      .filter((member) => member !== signature)
-      .map((member) => ({
-        name: memberName(member),
-        value: member.type === 'property_signature' ? resultSpelling(member) : undefined,
-      }));
+  const fact: IndexSignature = signature ? { key, value: resultSpelling(signature) } : {};
+  if (properties.length) {
+    fact.namedProperties = properties.map((member) => ({
+      name: memberName(member),
+      value: member.type === 'property_signature' ? resultSpelling(member) : undefined,
+    }));
   }
-  fact.value = resultSpelling(signature);
   return fact;
 }
 

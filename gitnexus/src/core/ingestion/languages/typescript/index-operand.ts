@@ -202,9 +202,9 @@ const objectProperties = new Set(Object.getOwnPropertyNames(Object.prototype).ma
 const arrayProperties = new Set(Object.getOwnPropertyNames(Array.prototype).map(propertyToken));
 
 function literalStringKey(name: string | undefined): string | undefined {
-  const kind = stringKey(name);
-  if (name !== undefined && kind === 'string') return propertyToken(name);
-  return kind;
+  if (name === undefined) return;
+  const token = propertyToken(name);
+  return stringKey(name) === 'numeric-string' ? 'n:' + token : token;
 }
 
 function literalIndexType(node: SyntaxNode): string | undefined {
@@ -223,7 +223,8 @@ function literalIndexType(node: SyntaxNode): string | undefined {
         node.type === 'number' ? node.text : signedNumericLiteral(node, 'property-key');
       if (spelling !== undefined) {
         const value = numericLiteralValue(spelling);
-        if (value !== undefined) return typeof value;
+        if (typeof value === 'number') return 'n:' + propertyToken(String(value));
+        if (typeof value === 'bigint') return 'bigint';
       }
     }
   }
@@ -274,7 +275,7 @@ type OperandType = IndexKeyType | 'numeric-string' | 'invalid';
 function operandType(spelling: string): OperandType | undefined {
   if (['boolean', 'true', 'false', 'bigint', 'null', 'undefined'].includes(spelling))
     return 'invalid';
-  if (spelling === 'numeric-string') return spelling;
+  if (spelling === 'numeric-string' || spelling.startsWith('n:')) return 'numeric-string';
   if (spelling.startsWith('p:') || spelling.startsWith('h:')) return 'string';
   const named = indexKeyType(spelling);
   if (named) return named;
@@ -310,7 +311,8 @@ function mayNameProperty(
 }
 
 function exactProperty(operand: NonNullable<IndexRoute['operand']>): string | undefined {
-  if (operand.kind === 'literal') return operand.value;
+  if (operand.kind === 'literal')
+    return operand.value.startsWith('n:') ? operand.value.slice(2) : operand.value;
   const name = decodeStringLiteral(operand.value);
   if (name !== null) return propertyToken(name);
 }
@@ -319,14 +321,10 @@ function namedElement(
   container: string,
   name: string,
   via: IndexRoute,
-  signature: ReturnType<typeof boundIndexSignature>,
+  token: string | undefined,
   previous: string | undefined,
 ): string | undefined {
   const context = via.declarationContext;
-  const token = exactProperty(via.operand);
-  const member = mayNameProperty(signature?.namedProperties, via.operand, token);
-  if (member === 'unknown') return previous;
-  if (member && signature) return signatureElement(signature, container, context, member.value);
   if (token && objectProperties.has(token)) return previous;
   if (token && arrayProperties.has(token) && builtinArray(container, name, via)) return previous;
   if (
@@ -350,13 +348,17 @@ function checkedTsElement(
   const name = container.split('<', 1)[0].trim();
   const signature = boundIndexSignature(name, context);
   const key = signature?.key ?? builtinKey(container, name, via);
+  const token = exactProperty(via.operand);
+  const member = mayNameProperty(signature?.namedProperties, via.operand, token);
+  if (member === 'unknown') return previous;
+  if (member && signature) return signatureElement(signature, container, context, member.value);
   if (!key) return previous;
   if (matchesIndex(key, operand)) {
     return signature?.value
       ? signatureElement(signature, container, context, signature.value)
       : previous;
   }
-  return namedElement(container, name, via, signature, previous);
+  return namedElement(container, name, via, token, previous);
 }
 
 export function tsElementType(container: string, via: ElementAccessRoute): string | undefined {

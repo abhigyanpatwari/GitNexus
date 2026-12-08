@@ -382,6 +382,74 @@ function localNamed(v: Array<User>) { v['missing'].save() }`,
   },
 );
 
+describe('numeric property names', () => {
+  const result = useFixture('ts-numeric-property', {
+    'numeric.ts': `export {};
+class Element { save() { return "Element" } }
+class Special extends Element { save() { return "Special" } }
+interface Box<T> { [key: symbol]: T; '0': Special }
+interface Numeric<T extends Element> { [key: number]: Element; 0: Special }
+interface Only<T> { '0': Special; other: T }
+function byNumber(xs: Only<Element>) { return xs[0].save() }
+function only(xs: Only<Element>) { return xs['0'].save() }
+function quoted(xs: Box<Element>) { return xs['0'].save() }
+function numeric(xs: Numeric<Element>) { return xs['0'].save() }
+function other(xs: Numeric<Element>) { return xs['1'].save() }`,
+  });
+  it('uses the exact property before the index signature', () => {
+    const calls = getRelationships(result(), 'CALLS').filter(({ target }) => target === 'save');
+    expect(calls.map(({ source, rel }) => [source, rel.targetId]).sort()).toEqual([
+      ['byNumber', 'Method:numeric.ts:Special.save#0'],
+      ['numeric', 'Method:numeric.ts:Special.save#0'],
+      ['only', 'Method:numeric.ts:Special.save#0'],
+      ['other', 'Method:numeric.ts:Element.save#0'],
+      ['quoted', 'Method:numeric.ts:Special.save#0'],
+    ]);
+  });
+});
+
+describe.each([
+  ['normal', '<script lang="ts">', 'export {};'],
+  ['setup', '<script setup lang="ts">', ''],
+])('module-local Array in a %s Vue script', (mode, open, moduleMarker) => {
+  const result = useFixture('vue-local-array-' + mode, {
+    'App.vue': `${open}
+${moduleMarker}
+interface Array<T> { [k: string]: T }
+class User { marker = 1 }
+function allowed(xs: User[]) { return xs[0].marker }
+function missing(xs: User[], k: string) { return xs[k].marker }
+</script>`,
+    'tsconfig.json': '{"compilerOptions":{"strict":true}}',
+  });
+  it('keeps array shorthand subject to the built-in numeric index', () => {
+    const reads = getRelationships(result(), 'ACCESSES').filter(
+      ({ rel }) => rel.targetId === 'Property:App.vue:User.marker',
+    );
+    expect(reads.map(({ source }) => source)).toEqual(['allowed']);
+  });
+});
+
+describe('global Array augmentation in an embedded program', () => {
+  const result = useFixture('vue-global-array', {
+    'App.vue': `<script lang="ts">
+export {};
+declare global { interface Array<T> { entry: T } }
+class User { marker = 1 }
+function globalEntry(xs: User[]) { return xs['entry'].marker }
+</script>`,
+    'tsconfig.json': '{"compilerOptions":{"strict":true}}',
+  });
+  it('preserves the element reached through the global property', () => {
+    expect(
+      getRelationships(result(), 'ACCESSES').some(
+        ({ source, rel }) =>
+          source === 'globalEntry' && rel.targetId === 'Property:App.vue:User.marker',
+      ),
+    ).toBe(true);
+  });
+});
+
 describe('TypeScript literal subscript spellings', () => {
   const name = 'longProperty' + 'x'.repeat(550);
   const result = useFixture('ts-index-property-spellings', {

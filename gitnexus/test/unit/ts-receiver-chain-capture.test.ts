@@ -80,8 +80,10 @@ describe('TypeScript receiver-chain capture', () => {
     });
   });
 
-  it('carries the numeric literal type to subscript resolution', () => {
-    expect(chainsFor(`${MODELS}\nrepos[0].save();\n`)).toMatchObject({ save: '3|repos|ilnumber' });
+  it.each(['0', '"0"', '0x0'])('keeps the numeric property key of %s in the index step', (key) => {
+    expect(chainsFor(`${MODELS}\nrepos[${key}].save();\n`)).toMatchObject({
+      save: '3|repos|iln:p:0',
+    });
   });
 
   it('emits one index step per subscript, so a nested container is not flattened', () => {
@@ -89,7 +91,7 @@ describe('TypeScript receiver-chain capture', () => {
     // COUNT is the only thing that distinguishes `nested[0]` (still a container)
     // from `nested[0][1]` (an element).
     const src = `${MODELS}\ndeclare const nested: User[][];\nnested[0][1].save();\n`;
-    expect(chainsFor(src)).toMatchObject({ save: '3|nested|ilnumber|ilnumber' });
+    expect(chainsFor(src)).toMatchObject({ save: '3|nested|iln:p:0|iln:p:1' });
   });
 
   it('emits no chain for a bare-name receiver — there is nothing to fold', () => {
