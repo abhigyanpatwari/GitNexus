@@ -251,6 +251,7 @@ export function classifyCppParameterType(
   const lastStar = outerType.lastIndexOf('*');
   const outerPointer = lastStar < 0 ? '' : outerType.slice(lastStar + 1);
   const reference = /&&?/.exec(outerPointer)?.[0];
+  const referenceKind = reference === '&&' ? 'rvalue-ref' : 'lvalue-ref';
   const pointerCv = cvLevelOf(outerPointer);
   const base = normalizeCppParamType(rawType);
   const bareType = rawType.replace(/\b(const|volatile|restrict)\b|[&*]/g, ' ').trim();
@@ -262,9 +263,7 @@ export function classifyCppParameterType(
     indirection: classifyParameterIndirection(outerType, pointerDepth),
     pointerDepth,
     ...cvLevelsFor(outerType, pointerDepth),
-    ...(reference !== undefined
-      ? { referenceKind: reference === '&&' ? 'rvalue-ref' : 'lvalue-ref' }
-      : {}),
+    ...(reference !== undefined ? { referenceKind } : {}),
     ...(reference !== undefined && pointerCv !== 'none' ? { pointerCv } : {}),
     ...(reference !== undefined && pointerCv !== 'none' && pointerDepth === 1
       ? { cvLevels: [cvLevelOf(outerType.slice(0, lastStar))] }
@@ -368,38 +367,64 @@ function functionTypeSpelling(node: SyntaxNode): string {
   return `(${types.join(',')})${suffix}`;
 }
 
-/** Follow only the declared name's type operators, from the base type outwards. */
-function declaratorLayers(first: SyntaxNode | null): DeclaratorLayer[] {
-  const layers: DeclaratorLayer[] = [];
-  for (let node = first; node !== null; ) {
-    const kind = node.type.replace(/^abstract_/, '');
-    if (kind === 'pointer_declarator') {
+const TRANSPARENT_DECLARATORS = new Set([
+  'init_declarator',
+  'parenthesized_declarator',
+  'attributed_declarator',
+]);
+
+/** A pointer-to-member declarator: `Owner::*name` adds a member layer, then a pointer layer. */
+function appendMemberPointerLayers(layers: DeclaratorLayer[], node: SyntaxNode): void {
+  const member = node.childForFieldName('name');
+  const owner = node.childForFieldName('scope');
+  if (member?.type === 'pointer_type_declarator' && owner !== null) {
+    layers.push(
+      { kind: 'member', spelling: ` ${owner.text}::*` },
+      {
+        kind: 'pointer',
+        cv: declaredCv(member),
+      },
+    );
+  }
+}
+
+/** Append the layers one declarator node contributes; false when the walk ends at it. */
+function appendDeclaratorLayers(
+  layers: DeclaratorLayer[],
+  node: SyntaxNode,
+  kind: string,
+): boolean {
+  switch (kind) {
+    case 'pointer_declarator':
       layers.push({ kind: 'pointer', cv: declaredCv(node) });
-    } else if (kind === 'reference_declarator') {
+      return true;
+    case 'reference_declarator':
       layers.push({ kind: node.firstChild?.type === '&&' ? 'rvalue-ref' : 'lvalue-ref' });
-    } else if (kind === 'array_declarator') {
+      return true;
+    case 'array_declarator':
       layers.push({
         kind: 'array',
         cv: declaredCv(node),
         spelling: `[${node.childForFieldName('size')?.text ?? ''}]`,
       });
-    } else if (kind === 'function_declarator') {
+      return true;
+    case 'function_declarator':
       layers.push({ kind: 'function', spelling: functionTypeSpelling(node) });
-    } else if (kind === 'qualified_identifier') {
-      const member = node.childForFieldName('name');
-      const owner = node.childForFieldName('scope');
-      if (member?.type === 'pointer_type_declarator' && owner !== null) {
-        layers.push({ kind: 'member', spelling: ` ${owner.text}::*` });
-        layers.push({ kind: 'pointer', cv: declaredCv(member) });
-      }
-      break;
-    } else if (
-      kind !== 'init_declarator' &&
-      kind !== 'parenthesized_declarator' &&
-      kind !== 'attributed_declarator'
-    ) {
-      break;
-    }
+      return true;
+    case 'qualified_identifier':
+      appendMemberPointerLayers(layers, node);
+      return false;
+    default:
+      return TRANSPARENT_DECLARATORS.has(kind);
+  }
+}
+
+/** Follow only the declared name's type operators, from the base type outwards. */
+function declaratorLayers(first: SyntaxNode | null): DeclaratorLayer[] {
+  const layers: DeclaratorLayer[] = [];
+  for (let node = first; node !== null; ) {
+    const kind = node.type.replace(/^abstract_/, '');
+    if (!appendDeclaratorLayers(layers, node, kind)) break;
     node =
       node.childForFieldName('declarator') ??
       node.namedChildren.find(
@@ -417,29 +442,44 @@ function declaratorLayers(first: SyntaxNode | null): DeclaratorLayer[] {
   return layers;
 }
 
-/** Classify a variable or parameter from its type and selected declarator. */
-export function classifyCppDeclaredType(
+/**
+ * A named array can bind a reference to the original array or decay at the
+ * call. An array parameter has already been adjusted to a pointer.
+ */
+function sourceArrayTypeOf(
   declaration: SyntaxNode,
-  declarator = declaration.childForFieldName('declarator'),
-): ParameterTypeClass {
-  const type = declaration.childForFieldName('type');
-  if (type === null) return unknownTypeClass('unknown');
-  const rawType = type.text;
-  const base = normalizeCppParamType(rawType);
-  const baseCv = declaredCv(declaration);
-  const layers = declaratorLayers(declarator);
+  rawType: string,
+  baseCv: CvLevel,
+  layers: readonly DeclaratorLayer[],
+): string | undefined {
   const last = layers.at(-1);
-  // A named array can bind a reference to the original array or decay at the
-  // call. An array parameter has already been adjusted to a pointer.
-  const sourceArrayType =
-    declaration.type === 'declaration' &&
-    last?.kind === 'pointer' &&
-    last.adjustedArray !== undefined
-      ? spellType(typeSpelling(rawType), baseCv, [
-          ...layers.slice(0, -1),
-          { kind: 'array', cv: last.cv, spelling: last.adjustedArray },
-        ])
-      : undefined;
+  if (
+    declaration.type !== 'declaration' ||
+    last?.kind !== 'pointer' ||
+    last.adjustedArray === undefined
+  ) {
+    return undefined;
+  }
+  return spellType(typeSpelling(rawType), baseCv, [
+    ...layers.slice(0, -1),
+    { kind: 'array', cv: last.cv, spelling: last.adjustedArray },
+  ]);
+}
+
+interface LayerSummary {
+  pointeeKind: ParameterTypeClass['pointeeKind'];
+  typeIdentity: string | undefined;
+  levels: CvLevel[];
+  referenceKind: ParameterTypeClass['referenceKind'];
+}
+
+/** Fold the declarator layers into pointer cv levels, reference kind and pointee kind. */
+function summarizeLayers(
+  rawType: string,
+  base: string,
+  baseCv: CvLevel,
+  layers: readonly DeclaratorLayer[],
+): LayerSummary {
   let pointeeKind: ParameterTypeClass['pointeeKind'];
   let typeIdentity = scalarIdentity(rawType, base);
   let levels = [baseCv];
@@ -454,27 +494,66 @@ export function classifyCppDeclaredType(
       typeIdentity = spellType(typeSpelling(rawType), baseCv, layers.slice(0, index + 1));
       // Array elements supply the array's cv. A function's return type does
       // not qualify that function or add pointer levels to its address.
-      levels = [layer.kind === 'array' ? levels[levels.length - 1] : 'none'];
+      levels = [layer.kind === 'array' ? (levels.at(-1) ?? 'none') : 'none'];
     }
   }
+  return { pointeeKind, typeIdentity, levels, referenceKind };
+}
+
+/** The class cv: the pointee's cv levels for a pointer, or all levels when a reference is present. */
+function declaredTypeCv(
+  baseCv: CvLevel,
+  levels: readonly CvLevel[],
+  referenceKind: ParameterTypeClass['referenceKind'],
+): CvLevel {
+  const pointerDepth = levels.length - 1;
+  if (pointerDepth === 0) return baseCv;
+  const source = referenceKind === undefined ? levels.slice(0, pointerDepth) : levels;
+  return cvLevelOf(source.join(' '));
+}
+
+/** The pointer-related optional fields of a declared type class. */
+function pointerFields(
+  levels: readonly CvLevel[],
+  referenceKind: ParameterTypeClass['referenceKind'],
+): Pick<ParameterTypeClass, 'cvLevels' | 'referenceKind' | 'pointerCv'> {
   const pointerDepth = levels.length - 1;
   const pointerCv = levels[pointerDepth];
-  const pointeeLevels = levels.slice(0, pointerDepth);
-  const cv =
-    pointerDepth === 0
-      ? baseCv
-      : cvLevelOf((referenceKind === undefined ? pointeeLevels : levels).join(' '));
   return {
-    base,
-    cv,
-    indirection: pointerDepth > 0 ? 'pointer' : (referenceKind ?? 'value'),
-    pointerDepth,
     ...(pointerDepth > 1 ||
     (referenceKind !== undefined && pointerDepth > 0 && pointerCv !== 'none')
-      ? { cvLevels: pointeeLevels }
+      ? { cvLevels: levels.slice(0, pointerDepth) }
       : {}),
     ...(pointerDepth > 0 && referenceKind !== undefined ? { referenceKind } : {}),
     ...(pointerDepth > 0 && pointerCv !== 'none' ? { pointerCv } : {}),
+  };
+}
+
+/** Classify a variable or parameter from its type and selected declarator. */
+export function classifyCppDeclaredType(
+  declaration: SyntaxNode,
+  declarator = declaration.childForFieldName('declarator'),
+): ParameterTypeClass {
+  const type = declaration.childForFieldName('type');
+  if (type === null) return unknownTypeClass('unknown');
+  const rawType = type.text;
+  const base = normalizeCppParamType(rawType);
+  const baseCv = declaredCv(declaration);
+  const layers = declaratorLayers(declarator);
+  const sourceArrayType = sourceArrayTypeOf(declaration, rawType, baseCv, layers);
+  const { pointeeKind, typeIdentity, levels, referenceKind } = summarizeLayers(
+    rawType,
+    base,
+    baseCv,
+    layers,
+  );
+  const pointerDepth = levels.length - 1;
+  return {
+    base,
+    cv: declaredTypeCv(baseCv, levels, referenceKind),
+    indirection: pointerDepth > 0 ? 'pointer' : (referenceKind ?? 'value'),
+    pointerDepth,
+    ...pointerFields(levels, referenceKind),
     ...(pointeeKind !== undefined ? { pointeeKind } : {}),
     ...(sourceArrayType !== undefined ? { sourceArrayType } : {}),
     ...(typeIdentity !== undefined ? { typeIdentity } : {}),
