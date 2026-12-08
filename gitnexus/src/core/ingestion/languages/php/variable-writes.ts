@@ -71,6 +71,7 @@ interface AliasCell {
 interface LocalFacts {
   readonly scope: SyntaxNode;
   readonly params: Map<string, PhpValue | undefined>;
+  readonly captured: Map<string, PhpValue | undefined>;
   readonly writes: Map<string, HistoryEntry[]>;
   readonly aliases: Map<string, AliasCell>;
   readonly possibleAliases: Set<string>;
@@ -215,6 +216,7 @@ export class PhpVariableWrites {
     const facts = {
       scope,
       params: parameters(scope),
+      captured: new Map(),
       writes: new Map(),
       aliases: new Map(),
       possibleAliases: new Set<string>(),
@@ -231,7 +233,7 @@ export class PhpVariableWrites {
   private inScope(local: LocalFacts, name: string, site: SyntaxNode): PhpValue | undefined {
     const entries = local.writes.get(name);
     const entry = entries && preceding(entries, site.startIndex);
-    if (!entry) return local.params.get(name);
+    if (!entry) return local.params.get(name) ?? local.captured.get(name);
     return !entry.arm || phpHolds(entry.arm, site) ? entry.value : entry.joined;
   }
 
@@ -539,14 +541,31 @@ export class PhpVariableWrites {
     closures: readonly PhpClosureReference[],
     direct: boolean,
   ): void {
+    const local = this.local(this.scopeOf(node));
     for (const closure of closures) {
-      for (const [name, value] of closure.writes)
-        this.store(
-          this.local(this.scopeOf(node)),
-          { anchor: node, name, value: direct ? value : undefined },
-          true,
-        );
+      for (const [name, value] of closure.writes) {
+        const write = { anchor: node, name, value: direct ? value : undefined };
+        this.store(local, write, true);
+        this.forwardCapturedWrite(local, write);
+      }
     }
+  }
+
+  /** A call through an inner closure can write an explicitly captured outer cell. Only a
+   * guaranteed tail call forwards a definite value into the caller of the outer closure. */
+  private forwardCapturedWrite(local: LocalFacts, write: PhpWrite): void {
+    const scope = this.closures.scopes.get(local.scope.id);
+    if (!scope?.names.has(write.name)) return;
+    const tail = scope.tailCall;
+    if (tail?.id === write.anchor.id && !tail.reachable) return;
+    const arm = this.enclosingArm(write.anchor);
+    if (arm === false) return;
+    this.extra.push(arm ? { ...write, value: undefined } : write);
+    if (!scope.shared.has(write.name)) return;
+    const reference = this.closures.byClosure.get(local.scope.id);
+    if (!reference) return;
+    const definite = tail?.id === write.anchor.id && !local.detached.has(write.name);
+    reference.writes.set(write.name, definite ? write.value : undefined);
   }
 
   private capturedValue(
@@ -564,7 +583,8 @@ export class PhpVariableWrites {
   private capturedOwner(closure: PhpClosureReference, capture: SyntaxNode): PhpValue | undefined {
     const first = closure.calls[0];
     const last = closure.calls.at(-1);
-    if (closure.escapes || !first || !last) return undefined;
+    if (closure.escapes) return undefined;
+    if (!first || !last) return this.stableUnusedCapture(closure, capture);
     const initial = this.capturedValue(closure, capture, first);
     if (initial?.kind !== 'object' || first.id === last.id) return initial;
     const agrees = (call: SyntaxNode) => {
@@ -577,11 +597,37 @@ export class PhpVariableWrites {
     return closure.calls.every(agrees) ? initial : undefined;
   }
 
+  /** A closed, uninvoked literal can only see a single type if the cell stays unchanged
+   * throughout the remainder of its enclosing scope. */
+  private stableUnusedCapture(
+    closure: PhpClosureReference,
+    capture: SyntaxNode,
+  ): PhpValue | undefined {
+    const enclosing = closure.binding.parent;
+    if (!enclosing) return undefined;
+    const local = this.local(this.scopeOf(enclosing));
+    const changed = [local.writes, local.detached, local.escapes].some(
+      (history) => (history.get(capture.text)?.at(-1)?.at ?? -1) > closure.binding.endIndex,
+    );
+    return changed ? undefined : this.inScope(local, capture.text, closure.binding);
+  }
+
+  /** Source order visits an enclosing closure before its nested closures. A value capture
+   * is read at creation, whereas a reference is read at every possible invocation. */
   private bindCapturedReferences(): void {
-    for (const closure of this.closures.references) {
-      for (const capture of closure.captures) {
-        const value = this.capturedOwner(closure, capture);
-        this.extra.push({ anchor: capture, name: capture.text, value, extent: closure.binding });
+    for (const scope of this.closures.scopes.values()) {
+      const enclosing = scope.binding.parent;
+      if (!enclosing) continue;
+      const parent = this.local(this.scopeOf(enclosing));
+      const local = this.local(scope.binding);
+      for (const copy of scope.copies)
+        local.captured.set(copy.text, this.inScope(parent, copy.text, scope.binding));
+      const reference = this.closures.byClosure.get(scope.binding.id);
+      if (!reference) continue;
+      for (const capture of reference.captures) {
+        const value = this.capturedOwner(reference, capture);
+        local.captured.set(capture.text, value);
+        this.extra.push({ anchor: capture, name: capture.text, value, extent: reference.binding });
       }
     }
   }

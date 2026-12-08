@@ -29,13 +29,58 @@ export function phpClosureResult(node: SyntaxNode | null): string | undefined {
   return phpConstructedType(statements[0].firstNamedChild);
 }
 
-function referencedCaptures(closure: SyntaxNode): SyntaxNode[] {
-  const use = closure.namedChildren.find((child) => child.type === 'anonymous_function_use_clause');
+interface ClosureScope {
+  readonly binding: SyntaxNode;
+  readonly copies: readonly SyntaxNode[];
+  readonly references: readonly SyntaxNode[];
+  readonly names: ReadonlySet<string>;
+  readonly shared: ReadonlySet<string>;
+  readonly tailCall?: { id: number; reachable: boolean };
+}
+
+/** A local closure declaration has no user code to execute before its following call. */
+function isClosureDeclaration(statement: SyntaxNode): boolean {
+  const assignment = statement.firstNamedChild;
+  const value = assignment?.childForFieldName('right');
   return (
-    use?.namedChildren.flatMap((child) =>
-      child.type === 'by_ref' && child.firstNamedChild ? [child.firstNamedChild] : [],
-    ) ?? []
+    statement.type === 'expression_statement' &&
+    assignment?.type === 'assignment_expression' &&
+    assignment.childForFieldName('left')?.type === 'variable_name' &&
+    (value?.type === 'arrow_function' || value?.type === 'anonymous_function')
   );
+}
+
+function definiteTailCall(closure: SyntaxNode): ClosureScope['tailCall'] {
+  const body = closure.childForFieldName('body');
+  const statements = body?.namedChildren.filter((child) => child.type !== 'comment');
+  if (!statements?.length) return undefined;
+  const tail = statements.at(-1)?.firstNamedChild;
+  if (tail?.type !== 'function_call_expression') return undefined;
+  for (const statement of statements.slice(0, -1)) {
+    if (statement.type === 'return_statement') return { id: tail.id, reachable: false };
+    if (!isClosureDeclaration(statement)) return undefined;
+  }
+  return { id: tail.id, reachable: true };
+}
+
+function referencedCaptures(closure: SyntaxNode): ClosureScope | undefined {
+  const use = closure.namedChildren.find((child) => child.type === 'anonymous_function_use_clause');
+  if (!use) return undefined;
+  const copies: SyntaxNode[] = [];
+  const references: SyntaxNode[] = [];
+  for (const entry of use.namedChildren) {
+    if (entry.type === 'variable_name') copies.push(entry);
+    if (entry.type === 'by_ref' && entry.firstNamedChild) references.push(entry.firstNamedChild);
+  }
+  const shared = new Set(references.map((node) => node.text));
+  return {
+    binding: closure,
+    copies,
+    references,
+    names: new Set([...shared, ...copies.map((node) => node.text)]),
+    shared,
+    tailCall: definiteTailCall(closure),
+  };
 }
 
 const CLOSURE_STORES = new Set([
@@ -84,26 +129,34 @@ function closureWrites(
 
 /** Local closures that share a variable with their enclosing callable. */
 export class PhpClosureWrites {
-  readonly references: PhpClosureReference[] = [];
-  private readonly byClosure = new Map<number, PhpClosureReference>();
+  readonly scopes = new Map<number, ClosureScope>();
+  readonly byClosure = new Map<number, PhpClosureReference>();
   private readonly locals = new Map<number, Map<string, PhpClosureReference[]>>();
   readonly escapes = new Map<number, PhpClosureReference[]>();
 
   constructor(root: SyntaxNode, nodes: readonly SyntaxNode[], scopeOf: ScopeOf) {
-    const captured = nodes
-      .filter((node) => node.type === 'anonymous_function')
-      .map((closure) => ({
-        closure,
-        names: referencedCaptures(closure),
-        stores: [] as SyntaxNode[],
-      }))
-      .filter(({ names }) => names.length > 0);
-    if (!captured.length) return;
-    const stores = new Map(captured.map((entry) => [entry.closure.id, entry.stores]));
+    const captured: ClosureScope[] = [];
+    for (const node of nodes) {
+      if (node.type !== 'anonymous_function') continue;
+      const uses = referencedCaptures(node);
+      if (!uses) continue;
+      this.scopes.set(node.id, uses);
+      if (uses.references.length) captured.push(uses);
+    }
+    if (!captured.length) {
+      this.scopes.clear();
+      return;
+    }
+    const stores = new Map(captured.map((entry) => [entry.binding.id, [] as SyntaxNode[]]));
     for (const node of nodes)
       if (CLOSURE_STORES.has(node.type)) stores.get(scopeOf(node).id)?.push(node);
     for (const entry of captured)
-      this.addReference(entry.closure, entry.names, entry.stores, scopeOf);
+      this.addReference(
+        entry.binding,
+        entry.references,
+        stores.get(entry.binding.id) ?? [],
+        scopeOf,
+      );
     for (const variable of root.descendantsOfType('variable_name'))
       this.checkUse(variable, scopeOf);
   }
@@ -128,7 +181,7 @@ export class PhpClosureWrites {
 
   private addReference(
     closure: SyntaxNode,
-    captures: SyntaxNode[],
+    captures: readonly SyntaxNode[],
     stores: SyntaxNode[],
     scopeOf: ScopeOf,
   ): void {
@@ -142,7 +195,6 @@ export class PhpClosureWrites {
       calls: [],
       escapes: false,
     };
-    this.references.push(reference);
     this.byClosure.set(closure.id, reference);
     if (assignment?.type !== 'assignment_expression' || variable?.type !== 'variable_name') {
       reference.escapes = true;

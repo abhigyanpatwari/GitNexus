@@ -355,6 +355,10 @@
     "captureGroups": 5,
     "digest": "61a67454c4e1a950b86e7240ac3700a6e2ef4256a3a78ddb533c111823a5cbd1"
   },
+  "php-nested-reference-captures/app.php": {
+    "captureGroups": 253,
+    "digest": "6c96204cc991ead8c2c1f8d487a957ed24718221f738842ce0e49c30c7b32fec"
+  },
   "php-nullable-receiver/app/Models/Repo.php": {
     "captureGroups": 7,
     "digest": "44921bb2ae5aba27957cd45a7d3e515425f27f8e93af5d6285125b94f5d9ba88"
