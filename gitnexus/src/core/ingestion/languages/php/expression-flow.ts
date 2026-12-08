@@ -122,6 +122,7 @@ export interface PhpExpressionArm {
   readonly execution: 'skipped' | 'conditional';
   /** Possible result expressions. A missing operand leaves the incoming variable alone. */
   readonly alternatives: readonly (SyntaxNode | null)[];
+  readonly join?: (name: string, incoming: string | undefined) => string | undefined;
 }
 
 const AND = new Set(['&&', 'and']);
@@ -175,6 +176,42 @@ interface MatchArmIndex {
   readonly results: readonly (SyntaxNode | null)[];
   readonly tests: ReadonlyMap<number, boolean | undefined>;
   readonly chosen: number | null | undefined;
+  readonly join: (name: string, incoming: string | undefined) => string | undefined;
+}
+
+function summarizeResults(results: readonly (SyntaxNode | null)[]) {
+  const writes = new Map<string, { type: string | undefined; count: number }>();
+  let opaque = false;
+  for (const result of results) {
+    const node = unparenthesized(result);
+    if (!node || phpValueOf(node, () => undefined)?.kind === 'literal') continue;
+    const left = node.childForFieldName('left');
+    const right = node.childForFieldName('right');
+    const type = phpConstructedType(right);
+    const argumentsUsed = right?.namedChildren.some(
+      (child) => child.type === 'arguments' && child.namedChildCount > 0,
+    );
+    if (
+      argumentsUsed ||
+      node.type !== 'assignment_expression' ||
+      left?.type !== 'variable_name' ||
+      !type
+    ) {
+      opaque = true;
+      break;
+    }
+    const previous = writes.get(left.text);
+    if (!previous) writes.set(left.text, { type, count: 1 });
+    else {
+      if (previous.type !== type) previous.type = undefined;
+      previous.count++;
+    }
+  }
+  return (name: string, incoming: string | undefined): string | undefined => {
+    const write = writes.get(name);
+    if (opaque || !write) return undefined;
+    return write.count === results.length || incoming === write.type ? write.type : undefined;
+  };
 }
 
 interface MatchSelection {
@@ -218,7 +255,7 @@ function indexMatch(node: SyntaxNode, lookup: PhpValueLookup): MatchArmIndex {
   }
   if (selection.runs === true) selection.chosen = fallback;
   const results = arms.map((arm) => arm.childForFieldName('return_expression'));
-  return { results, tests, chosen: selection.chosen };
+  return { results, tests, chosen: selection.chosen, join: summarizeResults(results) };
 }
 
 function matchArm(
@@ -237,7 +274,7 @@ function matchArm(
       continue;
     const selected = index.chosen === undefined ? undefined : index.chosen === parent.id;
     const arm = armExecution(child, selected, index.results);
-    return arm;
+    return arm && { ...arm, join: index.join };
   }
   return undefined;
 }
@@ -261,4 +298,29 @@ export function phpExpressionArms(lookup: PhpValueLookup) {
         return undefined;
     }
   };
+}
+
+function outgoingType(
+  expression: SyntaxNode | null,
+  name: string,
+  incoming: string | undefined,
+): string | undefined {
+  const node = unparenthesized(expression);
+  if (!node) return incoming;
+  if (node.type === 'assignment_expression' && node.childForFieldName('left')?.text === name) {
+    return phpConstructedType(node.childForFieldName('right'));
+  }
+  // A scalar literal cannot write the receiver. An arbitrary expression can.
+  return phpValueOf(node, () => undefined)?.kind === 'literal' ? incoming : undefined;
+}
+
+export function phpExpressionJoin(
+  arm: PhpExpressionArm,
+  name: string,
+  incoming: string | undefined,
+): string | undefined {
+  if (arm.join) return arm.join(name, incoming);
+  const types = arm.alternatives.map((expression) => outgoingType(expression, name, incoming));
+  const first = types[0];
+  return first !== undefined && types.every((type) => type === first) ? first : undefined;
 }

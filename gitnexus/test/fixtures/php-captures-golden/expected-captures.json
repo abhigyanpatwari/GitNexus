@@ -472,8 +472,8 @@
     "digest": "0394adb6e9a478294d4ae6809c7f7669405164547c066a30e37f1e8a4eb0cc56"
   },
   "php-rebinding-flow/app.php": {
-    "captureGroups": 376,
-    "digest": "b707bc17bbcf735558ddc9b87981ec28ab0af01bc2d96baa9e36ec16f2aa4f03"
+    "captureGroups": 614,
+    "digest": "bcc0453ab0a78565c90231049a5ad210c8369777ea3f4579ab0f03ba802852a9"
   },
   "php-rebinding-flow/external.php": {
     "captureGroups": 6,

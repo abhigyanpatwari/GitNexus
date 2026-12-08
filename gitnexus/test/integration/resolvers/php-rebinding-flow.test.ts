@@ -13,6 +13,14 @@ const fixture = path.join(FIXTURES, 'php-rebinding-flow');
 const lines = readFileSync(path.join(fixture, 'app.php'), 'utf8').split('\n');
 const expected = {
   A: [
+    'skippedAnd',
+    'skippedUnary',
+    'skippedArray',
+    'skippedOr',
+    'skippedTernary',
+    'skippedMatch',
+    'skippedCoalesce',
+    'skippedCoalesceAssign',
     'destructure',
     'importGlobal',
     'variableWrite',
@@ -20,14 +28,32 @@ const expected = {
     'aliasWrite',
     'refClosure',
     'resetClosure',
+    'jump',
+    'sameJoin',
+    'sameJump',
+    'sameJoinTwice',
   ],
   B: [
+    'takenAnd',
+    'takenEmptyArray',
+    'takenOr',
+    'takenTernary',
+    'takenMatch',
+    'sameMatch',
+    'takenCoalesce',
+    'takenCoalesceAssign',
     'detachedAlias',
     'unsetCapture',
     'valueClosure',
   ],
 };
 const unresolved = [
+  'mixedAnd',
+  'objectGuard',
+  'mixedTernary',
+  'mixedMatch',
+  'mixedCoalesce',
+  'mixedJump',
   'conditionalReset',
   'detachedCapture',
   'nestedInvoke',
@@ -85,6 +111,8 @@ describe('PHP method owners after conditional and indirect writes', () => {
     ).toEqual(['receiver-type-unresolved']);
   });
   it.each([
+    ['conditionalExit', 1, 'B'],
+    ['conditionalExit', 2, 'A'],
     ['reusedClosure', 1, 'A'],
     ['reusedClosure', 4, 'B'],
   ] as const)('%s +%i calls %s.m at that site', (fn, offset, owner) => {
@@ -97,5 +125,7 @@ describe('PHP method owners after conditional and indirect writes', () => {
       targetId: `def:app.php#${declaration + 1}:${column}:Method:m`,
     });
   });
-
+  it('assigns the property on the object that survives a skipped RHS', () => {
+    expect(memberTargets('writeField', 'ACCESSES', 'tag')).toEqual(['Property:app.php:A.tag']);
+  });
 });

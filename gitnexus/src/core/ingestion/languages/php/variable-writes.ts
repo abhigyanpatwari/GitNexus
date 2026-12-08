@@ -42,6 +42,8 @@ const EVENTS = [
   'argument',
   'function_call_expression',
   'anonymous_function',
+  'goto_statement',
+  'named_label_statement',
 ];
 
 export interface PhpWrite {
@@ -65,6 +67,18 @@ interface LocalFacts {
   readonly detached: Map<string, HistoryEntry[]>;
   readonly escapes: Map<string, HistoryEntry[]>;
 }
+interface Jump {
+  readonly origin: SyntaxNode;
+  readonly start: number;
+  readonly label: SyntaxNode;
+  readonly unreachableUntil: number;
+}
+interface BackwardJump {
+  readonly jump: SyntaxNode;
+  readonly label: SyntaxNode;
+  readonly names: Set<string>;
+}
+
 function parameters(scope: SyntaxNode): Map<string, PhpValue | undefined> {
   const names = new Map<string, PhpValue | undefined>();
   for (const param of scope.childForFieldName('parameters')?.namedChildren ?? []) {
@@ -142,6 +156,8 @@ export class PhpVariableWrites {
   readonly extra: PhpWrite[] = [];
   private readonly owners = new Map<number, SyntaxNode>();
   private readonly scopes = new Map<number, LocalFacts>();
+  private readonly jumps = new Map<number, Jump[]>();
+  private readonly backward = new Map<number, BackwardJump[]>();
   private readonly globalTypes = new Map<string, string | undefined>();
   private readonly closures: PhpClosureWrites;
   private readonly root: SyntaxNode;
@@ -155,6 +171,7 @@ export class PhpVariableWrites {
     let nodes = root.descendantsOfType(EVENTS);
     this.closures = new PhpClosureWrites(root, nodes, this.scopeOf);
     if (this.closures.escapes.size) nodes = root.descendantsOfType([...EVENTS, 'variable_name']);
+    this.collectJumps(nodes);
     this.collectGlobalTypes(nodes);
     // An inner assignment finishes before the store of its result to an outer variable.
     const pending: SyntaxNode[] = [];
@@ -243,6 +260,78 @@ export class PhpVariableWrites {
     else if (this.globalTypes.get(name) !== type) this.globalTypes.set(name, undefined);
   }
 
+  private collectJumps(nodes: readonly SyntaxNode[]): void {
+    const labels = new Map<string, SyntaxNode>();
+    for (const node of nodes) {
+      if (node.type === 'named_label_statement')
+        labels.set(`${this.scopeOf(node).id}:${node.firstNamedChild?.text}`, node);
+    }
+    const transfers = nodes.filter((node) => node.type === 'goto_statement');
+    const targets = new Set(
+      transfers.map(
+        (node) => labels.get(`${this.scopeOf(node).id}:${node.firstNamedChild?.text}`)?.id,
+      ),
+    );
+    for (const node of transfers) {
+      const scope = this.scopeOf(node);
+      const label = labels.get(`${scope.id}:${node.firstNamedChild?.text}`);
+      if (label) this.addJump(node, label, scope, targets);
+    }
+  }
+
+  private addJump(
+    node: SyntaxNode,
+    label: SyntaxNode,
+    scope: SyntaxNode,
+    targets: ReadonlySet<number>,
+  ): void {
+    if (label.startIndex < node.startIndex) {
+      const jumps = this.backward.get(scope.id) ?? [];
+      jumps.push({ jump: node, label, names: new Set() });
+      this.backward.set(scope.id, jumps);
+      return;
+    }
+    let unreachableUntil = node.endIndex;
+    if (node.parent?.id === label.parent?.id) {
+      let sibling = node.nextNamedSibling;
+      while (sibling && sibling.startIndex < label.startIndex && !targets.has(sibling.id))
+        sibling = sibling.nextNamedSibling;
+      unreachableUntil = sibling?.startIndex ?? label.startIndex;
+    }
+    const jumps = this.jumps.get(scope.id) ?? [];
+    jumps.push({ origin: node, start: node.endIndex, label, unreachableUntil });
+    this.jumps.set(scope.id, jumps);
+  }
+
+  jumpPast(
+    node: SyntaxNode,
+  ): { origin: SyntaxNode; label: SyntaxNode; definite: boolean } | undefined {
+    if (!this.jumps.size) return undefined;
+    const jumps = this.jumps.get(this.scopeOf(node).id);
+    const jump = jumps?.find(
+      (span) => span.start <= node.startIndex && node.endIndex <= span.label.startIndex,
+    );
+    return (
+      jump && {
+        origin: jump.origin,
+        label: jump.label,
+        definite: node.endIndex <= jump.unreachableUntil,
+      }
+    );
+  }
+
+  private backwardJoin(local: LocalFacts, write: PhpWrite): void {
+    for (const back of this.backward.get(local.scope.id) ?? []) {
+      if (
+        write.anchor.startIndex < back.label.endIndex ||
+        write.anchor.endIndex > back.jump.startIndex
+      )
+        continue;
+      if (!back.names.has(write.name)) this.extra.push({ anchor: back.label, name: write.name });
+      back.names.add(write.name);
+    }
+  }
+
   private enclosingArm(node: SyntaxNode): SyntaxNode | false | undefined {
     let arm: SyntaxNode | undefined;
     for (let child = node; child.parent; child = child.parent) {
@@ -259,6 +348,7 @@ export class PhpVariableWrites {
   private store(local: LocalFacts, write: PhpWrite, synthesize: boolean): void {
     const arm = this.enclosingArm(write.anchor);
     if (arm === false) return;
+    if (this.backward.size && local.params.has(write.name)) this.backwardJoin(local, write);
     for (const name of local.aliases.get(write.name) ?? [write.name]) {
       const entries = local.writes.get(name) ?? [];
       const value =
@@ -371,6 +461,7 @@ export class PhpVariableWrites {
   }
 
   private observe(node: SyntaxNode): void {
+    if (this.jumps.size && this.jumpPast(node)?.definite) return;
     switch (node.type) {
       case 'assignment_expression':
       case 'augmented_assignment_expression':
