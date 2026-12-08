@@ -328,6 +328,12 @@ def prefixed(key):
 def interpolated_literal():
     xs: list[User] = [User()]
     return xs[f'{0}'].save()
+def interpolated_string_literal():
+    xs: list[User] = [User()]
+    return xs[f"{'x'}"].save()
+def interpolated_string_literal_spec():
+    xs: list[User] = [User()]
+    return xs[f"{'x':>3}"].save()
 def negative_float():
     xs: list[User] = [User()]
     xs[-1.5].save()

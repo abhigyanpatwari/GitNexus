@@ -64,6 +64,7 @@ function concreteSequenceReceiver(subscript: SyntaxNode): SyntaxNode | undefined
   if (receiver?.type === 'subscript') return nestedSequenceDisplay(receiver);
 }
 
+// A plain literal is an exact built-in value. Formatting it yields a plain str.
 const EXACT_FORMAT_VALUES = new Set(['integer', 'float', 'true', 'false', 'none']);
 
 function plainFormattedString(key: SyntaxNode): boolean {
@@ -73,7 +74,10 @@ function plainFormattedString(key: SyntaxNode): boolean {
   // CPython can preserve a str subclass returned by __format__ for one field.
   // Joining it with literal text or another field constructs a plain str.
   if (parts.length !== 1 || parts[0].type !== 'interpolation') return true;
-  return EXACT_FORMAT_VALUES.has(parts[0].childForFieldName('expression')?.type ?? '');
+  const expression = parts[0].childForFieldName('expression');
+  if (expression?.type === 'string')
+    return !expression.namedChildren.some((child) => child.type === 'interpolation');
+  return EXACT_FORMAT_VALUES.has(expression?.type ?? '');
 }
 
 function invalidSequenceKey(key: SyntaxNode): boolean {
