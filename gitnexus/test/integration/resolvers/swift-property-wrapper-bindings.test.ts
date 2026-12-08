@@ -44,6 +44,74 @@ const programs: Program[] = [
       'Unimported.swift:1 framework wrapper not imported',
     ],
   },
+  {
+    name: 'operands',
+    edges: [
+      'Eastern -> Class:Models.swift:East.Service',
+      'Western -> Class:Models.swift:West.Service',
+      'Objects -> Class:Models.swift:West.Service',
+      'Rows -> Class:Models.swift:East.Service',
+      'Generic -> Class:Models.swift:Box',
+      'NestedGeneric -> Class:Models.swift:Pair',
+      'ActorConsumer -> Class:Models.swift:Worker',
+      'EmptyArguments -> Class:Models.swift:West.Service',
+      'EmptyArguments -> Struct:Models.swift:Product',
+      'Escaped -> Class:Models.swift:West.Service',
+      'EscapedImport -> Class:Models.swift:West.Service',
+      'Constrained -> Class:Models.swift:Restricted',
+      'Specialized -> Class:Models.swift:West.Service',
+      'Valid -> Struct:Models.swift:Product',
+    ],
+    refusals: [
+      'Bad.swift:3 type declaration not found',
+      'Bad.swift:4 type declaration not found',
+      'Bad.swift:5 generic argument count mismatch',
+      'Bad.swift:6 type declaration not found',
+      'Bad.swift:7 generic argument count mismatch',
+      'Bad.swift:8 generic argument count mismatch',
+      'Bad.swift:9 generic requirements not proven',
+      'Bad.swift:10 type declaration not found',
+      'Bad.swift:11 type declaration not found',
+      'Bad.swift:12 type declaration not found',
+      'Bad.swift:13 incompatible wrapped value type',
+      'Bad.swift:14 object wrapper requires a class',
+      'Bad.swift:15 wrapper generic argument mismatch',
+      'Bad.swift:16 query sort key not proven',
+      'Bad.swift:17 unproven wrapper composition',
+      'Bad.swift:18 object wrapper argument binding not proven',
+      'Bad.swift:19 unsupported wrapped-value initializer',
+      'Bad.swift:20 unsupported wrapped-value initializer',
+      'Bad.swift:21 unproven wrapper composition',
+      'Bad.swift:22 expected a nominal metatype',
+      'Bad.swift:23 incompatible wrapped value type',
+      'Collection.swift:4 not the standard array type',
+    ],
+  },
+  {
+    name: 'visibility',
+    edges: ['Visible -> Class:One.swift:DataTypes.PublicType'],
+    refusals: [
+      'Scopes.swift:4 metatype operand names a value',
+      'Scopes.swift:6 type declaration not found',
+      'Scopes.swift:7 type declaration not proven',
+    ],
+  },
+  {
+    name: 'ambiguous',
+    edges: [],
+    refusals: ['Views.swift:2 ambiguous type declaration'],
+  },
+  {
+    name: 'modules-project',
+    edges: ['Reexport', 'ImportedRoot', 'Qualified'].map(
+      (name) => `${name} -> Class:Sources/Support/Models.swift:Catalog.Service`,
+    ),
+    refusals: [
+      'Sources/Feature/Bad.swift:4 competing imported declaration',
+      'Sources/Feature/Bad.swift:6 type declaration not found',
+      'Sources/Feature/Scoped.swift:3 competing imported declaration',
+    ],
+  },
 ];
 
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
@@ -57,11 +125,26 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
         const uses = getRelationships(result, 'USES').map(
           (edge) => `${edge.source} -> ${edge.rel.targetId}`,
         );
-        const drops = (result.resolutionOutcomes ?? []).flatMap((outcome) =>
-          outcome.kind === 'suppressed' && outcome.siteKind === 'type-reference'
-            ? [`${outcome.filePath}:${outcome.range.startLine} ${outcome.detail}`]
-            : [],
-        );
+        const unresolved = new Set([
+          'type declaration not found',
+          'type declaration not proven',
+          'generic requirements not proven',
+          'query sort key not proven',
+        ]);
+        const drops = (result.resolutionOutcomes ?? []).flatMap((outcome) => {
+          if (outcome.kind !== 'suppressed' || outcome.siteKind !== 'type-reference') return [];
+          let reason = 'type-reference-inapplicable';
+          if (unresolved.has(outcome.detail ?? '')) reason = 'type-reference-unresolved';
+          if (outcome.detail === 'ambiguous type declaration') {
+            reason = 'type-reference-ambiguous';
+            expect([...outcome.candidateIds].sort(compareCodeUnits)).toEqual([
+              'def:First.swift#1:0:Class:Service',
+              'def:Second.swift#1:0:Class:Service',
+            ]);
+          }
+          expect(outcome.reason).toBe(reason);
+          return [`${outcome.filePath}:${outcome.range.startLine} ${outcome.detail}`];
+        });
         expect(uses.sort(compareCodeUnits)).toEqual([...edges].sort(compareCodeUnits));
         expect(drops.sort(compareCodeUnits)).toEqual([...refusals].sort(compareCodeUnits));
       },

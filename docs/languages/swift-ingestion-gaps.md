@@ -149,7 +149,7 @@ receiver or cross-file form is covered by the current pipeline.
 | `self` / `super` resolution           | `lookupInEnv` handles `self`/`super` via AST walk                                                                                                                                                                                                | `16b1a63` |
 | Optional chaining `obj?.method()`     | Handled via `optional_chaining_expression`                                                                                                                                                                                                       | `16b1a63` |
 | Initial inheritance capture           | First-specifier capture was added; this does not establish complete protocol-list coverage                                                                                                                                                       | `16b1a63` |
-| SwiftUI / SwiftData property wrappers | USES to `T` from `@Environment(T.self)` (also `T<U>.self`), `@Query var x: [T]` and annotated `@EnvironmentObject` / `@StateObject` / `@ObservedObject var x: T`, in files that import SwiftUI (SwiftData for `@Query`). Key-path `@Environment(\.x)` emits nothing | TBD       |
+| SwiftUI / SwiftData property wrappers | Framework `@Environment(T.self)`, annotated object wrappers and array `@Query` refer to the visible model declaration. Resolution preserves owners and generic arguments. Unproven imports, wrapper identity or operands produce a type-reference refusal. | #4561 |
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and
 [current roadmap](../../type-resolution-roadmap.md#current-backlog).

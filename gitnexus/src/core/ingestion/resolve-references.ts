@@ -183,7 +183,7 @@ function resolveBoundType(
       kind: 'suppressed',
       reason: binding.reason,
       detail: binding.detail,
-      candidateIds: [],
+      candidateIds: binding.candidateIds ?? [],
       phase,
       siteKind: site.kind,
       name: site.name,

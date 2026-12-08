@@ -329,7 +329,11 @@ export type ArityVerdict = 'compatible' | 'unknown' | 'incompatible';
 /** Authoritative binding or refusal for a provider-owned type-reference site. */
 export type TypeReferenceBinding =
   | { readonly definition: SymbolDefinition }
-  | { readonly reason: TypeReferenceSuppressionReason; readonly detail: string };
+  | {
+      readonly reason: TypeReferenceSuppressionReason;
+      readonly detail: string;
+      readonly candidateIds?: readonly string[];
+    };
 
 export type ReceiverMemberResolution =
   | { readonly kind: 'resolved'; readonly definition: SymbolDefinition }

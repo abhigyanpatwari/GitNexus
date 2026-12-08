@@ -5,7 +5,10 @@
  * one property declaration (stacked wrappers, repeated `@Environment(T.self)`)
  * are only observable here, at capture synthesis.
  */
-import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { describe, it, expect, vi } from 'vitest';
+import { getSwiftParser } from '../../../../src/core/ingestion/languages/swift/query.js';
+import { collectSwiftWrapperFacts } from '../../../../src/core/ingestion/languages/swift/wrapper-facts.js';
 import { emitSwiftScopeCaptures } from '../../../../src/core/ingestion/languages/swift/index.js';
 import { isLanguageAvailable } from '../../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../../src/config/supported-languages.js';
@@ -18,17 +21,46 @@ function typeReferenceNames(src: string): string[] {
     .map((m) => m['@reference.name']?.text ?? '');
 }
 
-const HEADER = 'import SwiftUI\nimport SwiftData\n';
+const HEADER = `import SwiftUI
+import SwiftData
+final class Svc {}
+struct Model {}
+class Store<T> {}
+enum Models { final class Store<T> {} }
+`;
 
 describe.skipIf(!swiftAvailable)('Swift property-wrapper type captures', () => {
+  it('records nested declaration paths without rereading syntax parents', () => {
+    const source = readFileSync(
+      new URL(
+        '../../../fixtures/lang-resolution/swift-property-wrappers/operands/Models.swift',
+        import.meta.url,
+      ),
+      'utf8',
+    );
+    const root = getSwiftParser().parse(source).rootNode;
+    const declaration = root.firstNamedChild;
+    if (!declaration) throw new Error('expected a model declaration');
+    const parent = vi.spyOn(Object.getPrototypeOf(declaration), 'parent', 'get');
+    try {
+      const facts = collectSwiftWrapperFacts(root, 'Models.swift', []);
+      expect(facts.declarations.map((d) => d.path)).toEqual(
+        expect.arrayContaining(['East.Service', 'West.Service']),
+      );
+      expect(parent).not.toHaveBeenCalled();
+    } finally {
+      parent.mockRestore();
+    }
+  });
+
   it.each([
     {
-      title: 'two wrappers on one declaration emit one capture',
+      title: 'a rejected wrapper composition retains one reference site for its refusal',
       body: '  @EnvironmentObject @ObservedObject var vm: Svc\n',
       expected: ['Svc'],
     },
     {
-      title: 'a repeated @Environment(Svc.self) on one declaration emits one capture',
+      title: 'a repeated Environment retains one reference site for its refusal',
       body: '  @Environment(Svc.self) @Environment(Svc.self) var svc\n',
       expected: ['Svc'],
     },

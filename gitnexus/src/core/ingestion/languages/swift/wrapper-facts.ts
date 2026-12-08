@@ -2,7 +2,7 @@ import type { CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture, walkNamedTree, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalName } from './identifiers.js';
 import { splitSwiftImport } from './import-decomposer.js';
-import { swiftQualifiedBaseTail } from './base-type.js';
+import { nominalType, swiftWrapperOperand, type NominalType } from './wrapper-operand.js';
 
 const FRAMEWORKS = new Map([
   ['Environment', 'SwiftUI'],
@@ -24,16 +24,28 @@ export interface WrapperDeclaration {
   readonly access?: string;
   readonly position: string;
   readonly conditional?: true;
+  readonly kind: string;
+  readonly arity: number;
+  readonly bounds?: readonly (string | null)[];
+  readonly constrained?: true;
 }
 export interface WrapperSite {
   readonly position: string;
   readonly owners: readonly string[];
   readonly wrapper: string;
   readonly module: string;
-  readonly imported: boolean;
+  readonly operand?: NominalType;
+  readonly companions?: readonly string[];
+  readonly specialization?: readonly NominalType[];
+  readonly sort?: readonly string[];
+  readonly annotation?: NominalType;
+  readonly array?: string;
+  readonly detail?: string;
   readonly conditional?: true;
 }
 export interface SwiftWrapperFacts {
+  readonly imports: string[];
+  readonly reexports: string[];
   readonly declarations: WrapperDeclaration[];
   readonly sites: WrapperSite[];
 }
@@ -48,17 +60,9 @@ function declaredName(node: SyntaxNode): string | undefined {
   return name?.text.split('.').map(canonicalName).join('.');
 }
 
-function enclosingOwners(node: SyntaxNode, file: string): string[] {
-  const parts: string[] = [];
-  for (let parent = node.parent; parent; parent = parent.parent) {
-    if (NOMINAL.has(parent.type)) {
-      const name = declaredName(parent);
-      if (name) parts.push(name);
-    } else if (LOCAL_SCOPE.has(parent.type)) parts.push(`#${file}:${position(parent)}`);
-  }
-  const owners = [''];
-  for (const part of parts.reverse()) owners.push(qualified(owners.at(-1)!, part));
-  return owners.reverse();
+interface LexicalOwner {
+  readonly path: string;
+  readonly end: number;
 }
 
 // The index has no compiler flags or SDK inventory. An import under an unknown
@@ -86,7 +90,7 @@ function advanceBranch(stack: Branch[], text: string) {
   if (directive === 'if') stack.push({ active: undefined, remaining: stack.at(-1)?.active });
   const branch = stack.at(-1);
   if (!branch) return;
-  const condition = directive === 'else' || literals.get(match[2]!.trim());
+  const condition = directive === 'else' || literals.get(match[2].trim());
   branch.active = conjunction(branch.remaining, condition);
   branch.remaining = conjunction(
     branch.remaining,
@@ -104,93 +108,147 @@ function compilationBranches(root: SyntaxNode): Map<number, Condition> {
   return result;
 }
 
-function importsOf(
-  root: SyntaxNode,
-  branches: ReadonlyMap<number, boolean | undefined>,
-): Set<string> {
+function importName(node: SyntaxNode): { name: string; reexport: boolean } | undefined {
+  const match = splitSwiftImport(node);
+  const module = match?.['@import.source']?.text.split('.').map(canonicalName).join('.');
+  const name = match?.['@import.name']?.text.split('.').map(canonicalName).join('.');
+  if (!module || !name) return;
+  if (FRAMEWORKS.get(name) === module && !node.children.some((c) => c?.type === 'struct')) return;
+  return {
+    name: module === name ? module : `${module}.${name}`,
+    reexport: match?.['@import.kind']?.text === 'reexport',
+  };
+}
+
+function importsOf(root: SyntaxNode, branches: ReadonlyMap<number, Condition>) {
   const imports = new Set<string>();
+  const reexports: string[] = [];
   for (const node of root.namedChildren) {
     if (!node || node.type !== 'import_declaration' || !branches.get(node.startIndex)) continue;
-    const match = splitSwiftImport(node);
-    const module = match?.['@import.source']?.text;
-    const name = match?.['@import.name']?.text;
-    if (module && name) imports.add(module === name ? module : `${module}.${name}`);
+    const entry = importName(node);
+    if (!entry) continue;
+    imports.add(entry.name);
+    if (entry.reexport) reexports.push(entry.name);
   }
-  return imports;
+  return { imports, reexports };
 }
 
 function recordDeclaration(
   node: SyntaxNode,
-  file: string,
-  active: boolean | undefined,
+  path: string,
+  active: Condition,
   facts: SwiftWrapperFacts,
 ) {
-  const name = declaredName(node);
-  if (!name || node.childForFieldName('name')?.type === 'user_type') return; // extension
+  if (node.childForFieldName('name')?.type === 'user_type') return; // extension
   const access = childOfType(node, 'modifiers')?.namedChildren.find(
     (c) => c?.type === 'visibility_modifier',
   )?.text;
+  const parameters = childOfType(node, 'type_parameters');
+  const params =
+    parameters?.namedChildren.filter((n): n is SyntaxNode => n?.type === 'type_parameter') ?? [];
+  const bounds = params.map((param) => param.childForFieldName('name')?.text ?? null);
+  const constrained =
+    params.some((param, i) => param.namedChildCount > (bounds[i] ? 2 : 1)) ||
+    Boolean(childOfType(node, 'type_constraints'));
+  const kind = node.childForFieldName('declaration_kind')?.text ?? node.type;
   facts.declarations.push({
-    path: qualified(enclosingOwners(node, file)[0]!, name),
+    kind,
+    arity: params.length,
+    ...(bounds.some(Boolean) && { bounds }),
+    ...(constrained && { constrained: true as const }),
+    path,
     position: position(node),
     ...(access && { access }),
     ...(active === undefined && { conditional: true as const }),
   });
 }
 
-function wrapperOperand(attr: SyntaxNode, prop: SyntaxNode, name: string): SyntaxNode | undefined {
-  if (name === 'Environment') {
-    const arg = attr.namedChild(1);
-    if (!arg || arg.text.startsWith('\\')) return;
-    if (arg.type === 'comparison_expression') return arg.childForFieldName('lhs') ?? arg;
-    return arg.childForFieldName('target') ?? arg;
-  }
-  let type = childOfType(prop, 'type_annotation')?.childForFieldName('name');
-  while (type?.type === 'optional_type') type = type.childForFieldName('wrapped');
-  if (name === 'Query') {
-    if (type?.type === 'array_type') type = type.childForFieldName('name');
-    else if (type && swiftQualifiedBaseTail(type)?.text === 'Array')
-      type = childOfType(type, 'type_arguments')?.firstNamedChild;
-  }
-  return type ?? undefined;
-}
-
-function operandName(operand: SyntaxNode): SyntaxNode {
-  if (operand.type === 'user_type') return swiftQualifiedBaseTail(operand) ?? operand;
-  return operand.childForFieldName('suffix')?.childForFieldName('suffix') ?? operand;
+function recordParameter(node: SyntaxNode, owner: string, facts: SwiftWrapperFacts) {
+  const name = node.firstNamedChild;
+  if (!name) return;
+  facts.declarations.push({
+    path: qualified(owner, canonicalName(name.text)),
+    position: position(node),
+    kind: 'parameter',
+    arity: 0,
+  });
 }
 
 function recordProperty(
   node: SyntaxNode,
-  file: string,
-  imports: ReadonlySet<string>,
+  owners: readonly LexicalOwner[],
   facts: SwiftWrapperFacts,
   out: CaptureMatch[],
   active: Condition,
 ) {
   const seen = new Set<string>();
-  for (const attr of childOfType(node, 'modifiers')?.namedChildren ?? []) {
+  const attrs = childOfType(node, 'modifiers')?.namedChildren ?? [];
+  const wrappers = attrs.flatMap((attr) => {
     const wrapper = attr?.type === 'attribute' ? attr.firstNamedChild : null;
-    if (!attr || !wrapper) continue;
-    const name = canonicalName(swiftQualifiedBaseTail(wrapper)?.text ?? '');
-    const module = FRAMEWORKS.get(name);
-    if (!module) continue;
-    const operand = wrapperOperand(attr, node, name);
-    if (!operand || seen.has(operand.text)) continue;
-    seen.add(operand.text);
+    const type = nominalType(wrapper);
+    const name = type?.at(-1)?.name;
+    const module = FRAMEWORKS.get(name ?? '');
+    return attr && type && name && module ? [{ attr, type, name, module }] : [];
+  });
+  const recognized = new Set(wrappers.map(({ attr }) => attr.startIndex));
+  const companions = attrs.flatMap((node) =>
+    node?.type === 'attribute' && !recognized.has(node.startIndex)
+      ? [node.firstNamedChild?.text ?? '']
+      : [],
+  );
+  for (const { attr, type, name, module } of wrappers) {
+    const operand = swiftWrapperOperand(attr, node, name);
+    if (!operand) continue;
+    const siteKey = operand.anchor.text;
+    if (seen.has(siteKey)) continue;
+    seen.add(siteKey);
+    const detail = wrappers.length > 1 ? 'unproven wrapper composition' : operand.detail;
     out.push({
       '@reference.type': nodeToCapture('@reference.type', attr),
-      '@reference.name': nodeToCapture('@reference.name', operandName(operand)),
+      '@reference.name': nodeToCapture('@reference.name', operand.anchor),
     });
     facts.sites.push({
       position: position(attr),
+      owners: [...owners.map((owner) => owner.path).reverse(), ''],
       ...(active === undefined && { conditional: true as const }),
-      owners: enclosingOwners(node, file),
-      wrapper: wrapper.text.split('.').map(canonicalName).join('.'),
+      wrapper: type.map((p) => p.name).join('.'),
       module,
-      imported: imports.has(module) || imports.has(`${module}.${name}`),
+      ...(companions.length && { companions }),
+      specialization: type.at(-1)?.args,
+      sort: operand.sort,
+      operand: operand.type,
+      annotation: operand.annotation,
+      array: operand.array,
+      detail,
     });
   }
+}
+
+// Source ranges let the preorder walk discard completed owners and visit
+// each declaration once, even in deeply nested types.
+function recordSubtree(
+  top: SyntaxNode,
+  file: string,
+  active: Condition,
+  facts: SwiftWrapperFacts,
+  out: CaptureMatch[],
+) {
+  const owners: LexicalOwner[] = [];
+  walkNamedTree(top, (node) => {
+    while (owners.length && owners.at(-1).end <= node.startIndex) owners.pop();
+    const owner = owners.at(-1)?.path ?? '';
+    if (NOMINAL.has(node.type)) {
+      const name = declaredName(node);
+      if (name) {
+        const path = qualified(owner, name);
+        recordDeclaration(node, path, active, facts);
+        owners.push({ path, end: node.endIndex });
+      }
+    } else if (LOCAL_SCOPE.has(node.type)) {
+      owners.push({ path: qualified(owner, `#${file}:${position(node)}`), end: node.endIndex });
+    } else if (node.type === 'type_parameter') recordParameter(node, owner, facts);
+    else if (node.type === 'property_declaration') recordProperty(node, owners, facts, out, active);
+  });
 }
 
 export function collectSwiftWrapperFacts(
@@ -198,18 +256,19 @@ export function collectSwiftWrapperFacts(
   file: string,
   out: CaptureMatch[],
 ): SwiftWrapperFacts {
-  const facts: SwiftWrapperFacts = { declarations: [], sites: [] };
   const branches = compilationBranches(root);
-  const imports = importsOf(root, branches);
+  const { imports, reexports } = importsOf(root, branches);
+  const facts: SwiftWrapperFacts = {
+    imports: [...imports],
+    reexports,
+    declarations: [],
+    sites: [],
+  };
   for (const top of root.namedChildren) {
     if (!top) continue;
     const active = branches.get(top.startIndex);
     if (active === false) continue;
-    walkNamedTree(top, (node) => {
-      if (NOMINAL.has(node.type)) recordDeclaration(node, file, active, facts);
-      if (node.type === 'property_declaration')
-        recordProperty(node, file, imports, facts, out, active);
-    });
+    recordSubtree(top, file, active, facts, out);
   }
   return facts;
 }
