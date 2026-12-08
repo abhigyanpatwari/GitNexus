@@ -74,12 +74,18 @@ jobs:
 
       # A pull request is read through this repository's refs/pull/N/head, so
       # origin/main is this repository's main, also for a fork.
+      #
+      # actions/checkout refuses fork pull request code in a workflow_run job
+      # unless the step opts in. This job is the reviewed exception: it never
+      # executes the checkout (see the header), so the opt-in is given for the
+      # workflow_run caller only and nowhere else.
       - name: Check out the revision to analyse
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ inputs.pr-number != '' && format('refs/pull/{0}/head', inputs.pr-number) || inputs.head-sha }}
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'workflow_run' }}
 
       - name: Require the expected commit
         shell: bash
