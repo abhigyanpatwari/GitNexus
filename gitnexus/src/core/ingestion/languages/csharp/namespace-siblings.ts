@@ -188,7 +188,7 @@ function nextMultilineStart(line: string, from: number): MultilineStart | undefi
     const next = tokens.lastIndex;
     if (token === '//') return undefined;
     if (token === '/*') return { next, state: 'block', fence: 0 };
-    if (token[0] !== '"') return { next, state: 'verbatim', fence: 0 };
+    if (!token.startsWith('"')) return { next, state: 'verbatim', fence: 0 };
     if (token.length >= 3) return { next, state: 'raw', fence: token.length };
     if (token.length === 1) tokens.lastIndex = regularStringEnd(line, next);
   }
@@ -268,11 +268,11 @@ export function createCsharpStructureScanner(): CsharpStructureLineScanner {
       if (state === 'code') {
         const ns = CS_NAMESPACE_RE.exec(line)?.[1];
         if (ns !== undefined) {
-          namespaces.push(ns.replace(/@/g, ''));
+          namespaces.push(ns.replaceAll('@', ''));
         } else {
           const us = CS_USING_STATIC_RE.exec(line)?.[1];
           if (us !== undefined) {
-            usingStaticPaths.push(us.replace(/@/g, ''));
+            usingStaticPaths.push(us.replaceAll('@', ''));
           } else if (looksLikeUncapturedDeclaration(line)) {
             // A declaration the precise matchers couldn't capture → mark the
             // file incomplete so the #1881 gate fails OPEN (Codex F3).

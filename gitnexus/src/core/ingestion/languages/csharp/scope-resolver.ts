@@ -8,6 +8,7 @@
 
 import type { ParsedFile, ScopeId } from 'gitnexus-shared';
 import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
+import { compareCodeUnits } from '../../../../lib/utils.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
   populateClassOwnedMembers,
@@ -68,13 +69,15 @@ function filesByDeclaration(
           ? def.namespacePrefix + '.' + def.qualifiedName
           : def.qualifiedName;
       if (!qualified) continue;
-      const key = qualified.replace(/@/g, '');
+      const key = qualified.replaceAll('@', '');
       const paths = filesByName.get(key) ?? new Set<string>();
       paths.add(parsed.filePath);
       filesByName.set(key, paths);
     }
   }
-  const declarations = new Map([...filesByName].map(([name, paths]) => [name, [...paths].sort()]));
+  const declarations = new Map(
+    [...filesByName].map(([name, paths]) => [name, [...paths].sort(compareCodeUnits)]),
+  );
   declarationImports.set(parsedFiles, declarations);
   return declarations;
 }

@@ -224,8 +224,10 @@ export function genericArguments(
   const params = signature.parameters.slice(1);
   const formals = def.typeParameters;
   if (!formals?.length) return { fit: 'yes', params };
-  const inputs = signature.parameters.flatMap((p) => p.type.match(/[\p{ID_Continue}]+/gu) ?? []);
-  if (formals.some((p) => !inputs.includes(p.name))) return { fit: 'no', params };
+  const inputs = new Set(
+    signature.parameters.flatMap((p) => p.type.match(/\p{ID_Continue}+/gu) ?? []),
+  );
+  if (formals.some((p) => !inputs.has(p.name))) return { fit: 'no', params };
   const name = formals[0].name;
   const type = args[0]?.type;
   if (
@@ -253,9 +255,9 @@ export function matchExtensionArguments(
 ): ArgumentMatch {
   const slots = argumentSlots(args, params);
   if (!slots) return { fit: 'no', types: [] };
-  const fits = slots.map((s, i) => argumentFit(args[i], s.parameter, s.type, ctx));
+  const fits = new Set(slots.map((s, i) => argumentFit(args[i], s.parameter, s.type, ctx)));
   let fit: Fit = 'yes';
-  if (fits.includes('unknown')) fit = 'unknown';
-  if (fits.includes('no')) fit = 'no';
+  if (fits.has('unknown')) fit = 'unknown';
+  if (fits.has('no')) fit = 'no';
   return { fit, types: slots.map((s) => s.type) };
 }
