@@ -36,6 +36,7 @@ import {
   swiftArityCompatibility,
 } from './swift/index.js';
 import { preprocessSwiftConditionalDirectives } from './swift/conditional-directive-preprocess.js';
+import { collectSwiftOverloadLabels } from './swift/overload-labels.js';
 import { collectSwiftCaptureSideChannel } from './swift/name-facts.js';
 import { assertCloneable } from '../workers/clone-safety.js';
 
@@ -261,9 +262,13 @@ export const swiftProvider = defineLanguage({
   // ── Scope-based resolution hooks (RFC #909 Ring 3, issue #937). See
   //    languages/swift/ for the implementations. ──────────────────────
   emitScopeCaptures: emitSwiftScopeCaptures,
-  // What each file declares and uses, for narrowing persisted `import X` edges.
-  collectCaptureSideChannel: (filePath) =>
-    assertCloneable(collectSwiftCaptureSideChannel(filePath)),
+  // Keep import-name facts and overload/access facts in the same worker/cache payload.
+  collectCaptureSideChannel: (filePath) => {
+    const facts = collectSwiftCaptureSideChannel(filePath);
+    const labels = collectSwiftOverloadLabels(filePath);
+    if (facts === undefined && labels === undefined) return undefined;
+    return assertCloneable({ ...facts, ...labels });
+  },
   cfgVisitor: createSwiftCfgVisitor(),
   interpretImport: interpretSwiftImport,
   interpretTypeBinding: interpretSwiftTypeBinding,

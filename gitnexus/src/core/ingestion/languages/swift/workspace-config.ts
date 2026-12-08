@@ -73,6 +73,9 @@ export async function loadSwiftWorkspaceConfig(
         name: swiftC99ModuleName(name),
         dir,
         importable,
+        ...(config.origin === 'package.swift' && declared.has(name)
+          ? { packageRoot: packageDir === '' ? '.' : packageDir }
+          : {}),
         ...(sources !== undefined ? { sources: sources.filter(isPath) } : {}),
         ...(excluded !== undefined ? { excluded: excluded.filter(isPath) } : {}),
       });
