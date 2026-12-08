@@ -978,7 +978,7 @@ async function withWindowsLongPaths(
   try {
     config = path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-git-')), 'gitconfig');
     const include = includeSystemConfig
-      ? `[include]\n\tpath = ${JSON.stringify(path.resolve(cwd ?? process.cwd(), systemConfig).replace(/\\/g, '/'))}\n`
+      ? `[include]\n\tpath = ${JSON.stringify(path.resolve(cwd ?? process.cwd(), systemConfig).replaceAll('\\', '/'))}\n`
       : '';
     await fs.writeFile(config, `[core]\n\tlongpaths = true\n${include}`, { flag: 'wx' });
     childEnv = { ...env, GIT_CONFIG_SYSTEM: config, GIT_CONFIG_NOSYSTEM: '0' };
@@ -1035,12 +1035,13 @@ export function runGit(args: string[], cwd?: string, options?: RunGitOptions): P
       let settled = false;
       let timedOut = false;
       let killTimer: NodeJS.Timeout | undefined;
-      const finish = (fn: () => void) => {
+      const finish = (error?: Error) => {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
-        fn();
+        if (error) reject(error);
+        else resolve(stdout);
       };
       const timer =
         remaining !== undefined
@@ -1049,7 +1050,7 @@ export function runGit(args: string[], cwd?: string, options?: RunGitOptions): P
               proc.kill('SIGTERM');
               killTimer = setTimeout(() => {
                 proc.kill('SIGKILL');
-                finish(() => reject(timeoutError()));
+                finish(timeoutError());
               }, options?.timeoutKillGraceMs ?? 1_000);
             }, remaining)
           : undefined;
@@ -1062,10 +1063,10 @@ export function runGit(args: string[], cwd?: string, options?: RunGitOptions): P
 
       proc.on('close', (code) => {
         if (timedOut) {
-          finish(() => reject(timeoutError()));
+          finish(timeoutError());
           return;
         }
-        if (code === 0) finish(() => resolve(stdout));
+        if (code === 0) finish();
         else {
           // Log full stderr internally but don't expose it to API callers (SSRF mitigation)
           if (stderr.trim()) logger.error(`git ${args[0]} stderr: ${stderr.trim()}`);
@@ -1078,12 +1079,12 @@ export function runGit(args: string[], cwd?: string, options?: RunGitOptions): P
           const message = longPathError
             ? `${failure}: Filename too long. For web imports, shorten GITNEXUS_HOME and restart the server. For auto-sync, shorten the project's localPath and retry.`
             : failure;
-          finish(() => reject(new Error(message)));
+          finish(new Error(message));
         }
       });
 
       proc.on('error', (err) => {
-        finish(() => reject(new Error(`Failed to spawn git: ${err.message}`)));
+        finish(new Error(`Failed to spawn git: ${err.message}`));
       });
     });
   const env = buildGitEnv(process.env, options);
