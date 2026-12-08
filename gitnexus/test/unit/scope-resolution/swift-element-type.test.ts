@@ -72,18 +72,13 @@ describe('interpretSwiftTypeBinding', () => {
     });
   });
 
-  it('unwraps shadowed parameter array sugar until #4483 displacement lands', () => {
+  it('keeps the collection layer on a lexical pattern bound to a collection', () => {
     const parsed = interpretSwiftTypeBinding({
       '@type-binding.name': cap('@type-binding.name', 'l'),
       '@type-binding.type': cap('@type-binding.type', '[User]'),
-      '@type-binding.parameter': cap('@type-binding.parameter', 'l'),
-      '@type-binding.shadowed': cap('@type-binding.shadowed', 'l'),
+      '@type-binding.pattern': cap('@type-binding.pattern', 'l'),
     });
-    expect(parsed).toEqual({
-      boundName: 'l',
-      rawTypeName: 'User',
-      source: 'parameter-annotation',
-    });
+    expect(parsed?.rawTypeName).toBe('[User]');
   });
 });
 

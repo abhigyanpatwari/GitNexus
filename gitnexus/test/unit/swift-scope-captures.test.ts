@@ -125,18 +125,18 @@ describe('Swift shadowed array parameter bindings', () => {
 
   it.each([
     ['func f(_ l: inout [User]) { l.append(User()) }', '[User]'],
-    ['func f(_ l: [User]) { _ = l.map { l in l.save() } }', 'User'],
+    ['func f(_ l: [User]) { _ = l.map { l in l.save() } }', '[User]'],
     [
       'func f(_ l: [User], _ o: User?) { switch o { case .some(let l): l.save(); case .none: break } }',
-      'User',
+      '[User]',
     ],
-    ['func f(_ l: [User], _ t: (User, Int)) { let (l, _) = t; l.save() }', 'User'],
-    ['func f(_ l: [User]) { do { } catch E.x(let l) { l.save() } }', 'User'],
+    ['func f(_ l: [User], _ t: (User, Int)) { let (l, _) = t; l.save() }', '[User]'],
+    ['func f(_ l: [User]) { do { } catch E.x(let l) { l.save() } }', '[User]'],
     ['func f(_ l: [User]) { func inner(_ l: User) { l.save() }; l.count }', '[User]'],
-    ['func f(_ l: [User]) { let l = User(); l.save() }', 'User'],
-    ['func f(_ l: [User]) { for l in l { l.save() } }', 'User'],
-    ['func f(_ l: [Address]) { for l in l { l.save() } }', 'Address'],
-    ['func f(_ l: [User]) { if let l = l.first { l.save() } }', 'User'],
+    ['func f(_ l: [User]) { let l = User(); l.save() }', '[User]'],
+    ['func f(_ l: [User]) { for l in l { l.save() } }', '[User]'],
+    ['func f(_ l: [Address]) { for l in l { l.save() } }', '[Address]'],
+    ['func f(_ l: [User]) { if let l = l.first { l.save() } }', '[User]'],
   ])('%s resolves parameter type %s', (fnSource, expected) => {
     expect(paramTypeOf(fnSource)).toBe(expected);
   });
@@ -302,6 +302,8 @@ lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
     [20, 23],
     [24, 24],
     [27, 27],
+    [29, 29],
+    [30, 30],
     [34, 34],
   ]);
   expect(patterns).toEqual([
