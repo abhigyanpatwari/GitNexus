@@ -24,6 +24,8 @@ import {
   INDEX_METADATA_FILE,
   ensureGitNexusIgnored,
   readRegistry,
+  readRegistryStrict,
+  getGlobalRegistryPath,
   loadCLIConfig,
   registerRepo,
   unregisterRepo,
@@ -1138,6 +1140,122 @@ describe('registerRepo name override + collision guard (#829)', () => {
   });
 });
 
+// ─── a blank registry name ───────────────────────────────────────────
+//
+// The strict reader refuses a row whose name is blank, and the whole file with
+// it. A row like that used to be written by `analyze --name ""`: from then on
+// every analyze, remove and query on the machine failed with "registry is
+// corrupt" until registry.json was edited by hand. The writer applies the
+// reader's rule, so no caller can produce such a row.
+describe('registerRepo refuses a registry name the strict reader would refuse', () => {
+  let tmpHome: Awaited<ReturnType<typeof createTempDir>>;
+  let tmpRepoA: Awaited<ReturnType<typeof createTempDir>>;
+  let tmpRepoB: Awaited<ReturnType<typeof createTempDir>>;
+  let savedGitnexusHome: string | undefined;
+
+  const meta: RepoMeta = {
+    repoPath: '',
+    lastCommit: 'abc1234',
+    indexedAt: '2026-12-06T00:00:00.000Z',
+    stats: { files: 1, nodes: 1 },
+  };
+
+  // Empty, ASCII whitespace, and the Unicode spaces `String.prototype.trim`
+  // removes (no-break space, ideographic space, byte order mark).
+  const BLANK = ['', ' ', '\t', '\n', ' \t\r\n ', '\u00a0', '\u3000', '\ufeff'];
+
+  beforeEach(async () => {
+    tmpHome = await createTempDir('gitnexus-registry-home-');
+    tmpRepoA = await createTempDir('gitnexus-repo-a-');
+    tmpRepoB = await createTempDir('gitnexus-repo-b-');
+    savedGitnexusHome = process.env.GITNEXUS_HOME;
+    process.env.GITNEXUS_HOME = tmpHome.dbPath;
+  });
+
+  afterEach(async () => {
+    if (savedGitnexusHome === undefined) delete process.env.GITNEXUS_HOME;
+    else process.env.GITNEXUS_HOME = savedGitnexusHome;
+    await tmpHome.cleanup();
+    await tmpRepoA.cleanup();
+    await tmpRepoB.cleanup();
+  });
+
+  it.each(BLANK)('refuses the name %j and leaves the registry as it was', async (name) => {
+    await registerRepo(tmpRepoA.dbPath, meta, { name: 'kept' });
+    const registryPath = getGlobalRegistryPath();
+    const before = await fs.readFile(registryPath, 'utf-8');
+
+    // A new repo under a blank name, and the rename of a registered one to it.
+    const refused = (repoPath: string) =>
+      expect(registerRepo(repoPath, meta, { name })).rejects.toThrow(
+        `Refusing to register ${path.resolve(repoPath)}: the registry name must not be empty.`,
+      );
+    await refused(tmpRepoB.dbPath);
+    await refused(tmpRepoA.dbPath);
+    // The duplicate-name bypass is about a name another repo holds, not a missing one.
+    await expect(
+      registerRepo(tmpRepoB.dbPath, meta, { name, allowDuplicateName: true }),
+    ).rejects.toThrow('the registry name must not be empty');
+
+    expect(await fs.readFile(registryPath, 'utf-8')).toBe(before);
+    // What the defect broke: the next registration on this machine still goes through.
+    await registerRepo(tmpRepoB.dbPath, meta, { name: 'next' });
+    expect((await readRegistryStrict()).map((entry) => entry.name).sort()).toEqual([
+      'kept',
+      'next',
+    ]);
+  });
+
+  it('creates no registry when the first registration has a blank name', async () => {
+    await expect(registerRepo(tmpRepoA.dbPath, meta, { name: '' })).rejects.toThrow(
+      'the registry name must not be empty',
+    );
+
+    await expect(fs.access(getGlobalRegistryPath())).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readRegistryStrict()).toEqual([]);
+  });
+
+  it('refuses a path with no last segment to name the repo by', async () => {
+    // A filesystem root has an empty basename, and nothing else names it here:
+    // no `--name`, no registered alias, no git remote.
+    const root = path.parse(tmpRepoA.dbPath).root;
+    expect(path.basename(root)).toBe('');
+
+    await expect(registerRepo(root, meta)).rejects.toThrow(
+      `Refusing to register ${root}: neither its git remote nor its path gives it a registry name. Pass one with --name <alias>.`,
+    );
+    await expect(fs.access(getGlobalRegistryPath())).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // With a name, the same path registers.
+    await registerRepo(root, meta, { name: 'root-repo' });
+    expect((await readRegistryStrict()).map((entry) => entry.name)).toEqual(['root-repo']);
+  });
+
+  // One rule on both sides of the file. Each candidate is tried twice on an
+  // empty registry: written by hand and read strictly, then registered.
+  it.each([
+    ...BLANK.map((name) => [name, false] as const),
+    ...['a', '0', '.', ' padded ', 'two words', 'é', '名前'].map((name) => [name, true] as const),
+  ])('accepts the name %j exactly when the strict reader does (%s)', async (name, usable) => {
+    const registryPath = getGlobalRegistryPath();
+    const row = { ...meta, name, path: tmpRepoA.dbPath, storagePath: tmpRepoA.dbPath };
+    await fs.mkdir(path.dirname(registryPath), { recursive: true });
+    await fs.writeFile(registryPath, JSON.stringify([row]));
+    const reader = await readRegistryStrict().then(
+      () => true,
+      () => false,
+    );
+    await fs.rm(registryPath, { force: true });
+
+    const writer = await registerRepo(tmpRepoA.dbPath, meta, { name }).then(
+      () => true,
+      () => false,
+    );
+
+    expect({ reader, writer }).toEqual({ reader: usable, writer: usable });
+  });
+});
+
 // ─── registerRepo branch nesting (#2106) ─────────────────────────────
 
 // ─── remoteUrl credentials (#2914) ───────────────────────────────────
@@ -2035,7 +2153,8 @@ describe('resolveRegistryEntry (#664)', () => {
   });
 
   it('an empty target does not match an entry whose name is empty', () => {
-    // `analyze --name ""` writes such an entry. The name tier compared the
+    // `analyze --name ""` wrote such an entry before that name was refused,
+    // and a registry from then can still hold one. The name tier compared the
     // two empty strings, so `gitnexus remove ""` resolved to it.
     const unnamed: RegistryEntry = { ...entries[2], name: '' };
     expect(() => resolveRegistryEntry([unnamed], '')).toThrow(RegistryNotFoundError);
