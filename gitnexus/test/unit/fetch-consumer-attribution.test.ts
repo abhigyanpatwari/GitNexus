@@ -199,6 +199,56 @@ describe('FETCHES consumer attribution (#3644)', () => {
     expect(reasons(graph)).toEqual(['fetch-url-match|fetches:2']);
   });
 
+  describe('a request whose URL reaches only method-mounted routes', () => {
+    // `GET /api/repos` is mounted for GET only: its key is in `methods` and not in `ordinary`.
+    const mounts = {
+      urls: new Map<string, string[]>(),
+      methods: new Map([['GET /api/repos', 'GET']]),
+      ordinary: new Set<string>(),
+    };
+    const routes = new Map([
+      ['/api/repos', ['GET /api/repos']],
+      ['/api/orders', ['GET /api/orders']],
+    ]);
+
+    it('counts a request under a base once when the method it is sent with reaches none of them', () => {
+      const graph = createKnowledgeGraph();
+      const written: ExtractedFetchCall = { ...site(3, FILE, '`${API}/repos`'), site: 0 };
+      const based: ExtractedFetchCall = {
+        ...written,
+        fetchURL: '`/api/repos`',
+        underBase: 'API=/api',
+        urlBase: { kind: 'path', path: '/api', method: 'POST' },
+      };
+
+      processNextjsFetchRoutes(
+        graph,
+        [written, based, site(9, FILE, '/api/orders')],
+        routes,
+        undefined,
+        mounts,
+      );
+
+      // The request that links nothing and the one that links `/api/orders`: two requests.
+      expect(reasons(graph)).toEqual(['fetch-url-match|fetches:2']);
+    });
+
+    it('still counts nothing for a plain request whose method reaches none of them', () => {
+      const graph = createKnowledgeGraph();
+      const plain: ExtractedFetchCall = { ...site(3, FILE, '/api/repos'), httpMethod: 'POST' };
+
+      processNextjsFetchRoutes(
+        graph,
+        [plain, site(9, FILE, '/api/orders')],
+        routes,
+        undefined,
+        mounts,
+      );
+
+      expect(reasons(graph)).toEqual(['fetch-url-match']);
+    });
+  });
+
   it('counts nothing for a request that matches no route', () => {
     for (const unserved of [
       site(8, FILE, '/api/unserved'),

@@ -958,8 +958,14 @@ export function requestRouteKeys(
   return [...keys];
 }
 
-/** An ambiguous ordinary match still contributes to the file's historical request count. */
-function matchesOrdinaryRoute(
+/**
+ * A request that reaches routes and links none still contributes to the file's historical
+ * request count. A request under a base counts for a match of any kind, a method-mounted route
+ * included, for the method it is sent with may be the one reason nothing links; a plain request
+ * counts only for an ordinary route, as before.
+ */
+function matchesCountedRoute(
+  call: ExtractedFetchCall,
   normalized: string,
   served: Map<string, string[]>,
   mounts?: MountedFetchRoutes,
@@ -967,7 +973,8 @@ function matchesOrdinaryRoute(
   for (const [url, keys] of served) {
     if (
       routeMatches(normalized, url) &&
-      keys.some((key) => !mounts?.methods.has(key) || mounts.ordinary.has(key))
+      (call.underBase !== undefined ||
+        keys.some((key) => !mounts?.methods.has(key) || mounts.ordinary.has(key)))
     )
       return true;
   }
@@ -1056,8 +1063,10 @@ export const processNextjsFetchRoutes = (
   // route, twice when they link two, which leaves the accessed keys with two
   // candidate routes as two requests would. Readings that match routes and
   // link none, a tie or a method no route there serves, count once as a call
-  // without a site does; readings that match no route count for nothing. The
-  // order of the routes plays no part.
+  // without a site does; readings that match no route count for nothing. A
+  // reading under a base matches a route of any kind; any other reading
+  // matches ordinary routes only, so a method-mounted route it does not reach
+  // adds nothing (`matchesCountedRoute`). The order of the routes plays no part.
   const routeCountByFile = new Map<string, number>();
   const count = (filePath: string, requests: number) =>
     routeCountByFile.set(filePath, (routeCountByFile.get(filePath) ?? 0) + requests);
@@ -1067,7 +1076,7 @@ export const processNextjsFetchRoutes = (
     if (!normalized) continue;
     const keys = routeKeysForRequest(call, normalized, routeUrlToKeys, mounts);
     keysByCall.set(call, keys);
-    if (!keys.length && !matchesOrdinaryRoute(normalized, routeUrlToKeys, mounts)) continue;
+    if (!keys.length && !matchesCountedRoute(call, normalized, routeUrlToKeys, mounts)) continue;
     if (call.site === undefined) {
       count(call.filePath, 1);
       continue;
