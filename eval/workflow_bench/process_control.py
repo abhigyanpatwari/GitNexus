@@ -294,6 +294,18 @@ def _task_group_has_non_zombie(proc_entry: Path) -> bool | None | Literal["missi
     return False if saw_zombie_task else "missing"
 
 
+def _proc_group_member_liveness(entry: Path, pgid: int) -> bool | None | Literal["missing"]:
+    parsed = _read_proc_stat(entry / "stat")
+    if parsed is None or parsed == "missing":
+        return parsed
+    state, pgrp = parsed
+    if pgrp != pgid:
+        return "missing"
+    if state != "Z":
+        return True
+    return _task_group_has_non_zombie(entry)
+
+
 def _scan_proc_group(pgid: int, proc_root: Path) -> frozenset[int] | bool | None:
     """One pass over `/proc`: ``True`` for any non-zombie member of ``pgid``,
     the pids of its zombie members when only zombies were seen, ``None`` when
@@ -308,23 +320,11 @@ def _scan_proc_group(pgid: int, proc_root: Path) -> frozenset[int] | bool | None
     for entry in entries:
         if not entry.name.isdigit():
             continue
-        parsed = _read_proc_stat(Path(entry.path) / "stat")
-        if parsed == "missing":
+        live = _proc_group_member_liveness(Path(entry.path), pgid)
+        if live == "missing":
             continue
-        if parsed is None:
-            return None
-        state, pgrp = parsed
-        if pgrp != pgid:
-            continue
-        if state != "Z":
-            return True
-        tasks_live = _task_group_has_non_zombie(Path(entry.path))
-        if tasks_live == "missing":
-            continue
-        if tasks_live is None:
-            return None
-        if tasks_live:
-            return True
+        if live is not False:
+            return live
         zombies.add(int(entry.name))
     return frozenset(zombies) if zombies else None
 
