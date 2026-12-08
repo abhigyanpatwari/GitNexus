@@ -1652,6 +1652,23 @@ print(inactive([Item()]))
   },
   {
     language: SupportedLanguages.Swift,
+    // swiftc rejects `xs.marker()` ("value of type '[Item]' has no member 'marker'"): the
+    // active `struct Array` in the other file makes `extension Array` extend that struct,
+    // so the standard Array has no `marker` and no edge may be linked.
+    files: {
+      'active.swift': `struct Array<T> {}
+`,
+      'main.swift': `struct Item {}
+extension Array { func marker() -> String { "Array.marker" } }
+func activeSibling(_ xs: [Item]) -> String { xs.marker() }
+`,
+    },
+    rows: [
+      { language: 'swift', source: 'activeSibling', member: 'marker', targets: [], drops: [] },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
     // Swift 6.4.3 prints Array.marker: `App` does not import `Other`, so its
     // `extension Array` extends the standard type.
     files: {
