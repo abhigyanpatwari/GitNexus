@@ -381,8 +381,12 @@ function handler() {} function other() {}`);
         resolutionConfigFor: () => config,
       },
     );
+    // `lineNumber` is the 0-based syntax row of the registration call.
+    const serverRows = files['server.ts'].split(LF);
+    const row = serverRows.findIndex((line) => line.includes('router.get(OPTIONAL, handle)'));
+    expect(row).toBeGreaterThanOrEqual(0);
     expect(routes?.map(({ routePath, lineNumber }) => [routePath, lineNumber])).toEqual([
-      ['/items/:id?', 4],
+      ['/items/:id?', row],
     ]);
   });
 
