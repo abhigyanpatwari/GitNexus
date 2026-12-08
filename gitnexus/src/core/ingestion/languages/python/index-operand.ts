@@ -64,13 +64,24 @@ function concreteSequenceReceiver(subscript: SyntaxNode): SyntaxNode | undefined
   if (receiver?.type === 'subscript') return nestedSequenceDisplay(receiver);
 }
 
+const EXACT_FORMAT_VALUES = new Set(['integer', 'float', 'true', 'false', 'none']);
+
+function plainFormattedString(key: SyntaxNode): boolean {
+  const parts = key.namedChildren.filter(
+    (child) => child.type !== 'string_start' && child.type !== 'string_end',
+  );
+  // CPython can preserve a str subclass returned by __format__ for one field.
+  // Joining it with literal text or another field constructs a plain str.
+  if (parts.length !== 1 || parts[0].type !== 'interpolation') return true;
+  return EXACT_FORMAT_VALUES.has(parts[0].childForFieldName('expression')?.type ?? '');
+}
+
 function invalidSequenceKey(key: SyntaxNode): boolean {
   if (key.type === 'unary_operator' && key.childForFieldName('argument')?.type === 'float') {
     const sign = key.firstChild?.text;
     return sign === '-' || sign === '+';
   }
-  if (key.type === 'string')
-    return !key.namedChildren.some((child) => child.type === 'interpolation');
+  if (key.type === 'string') return plainFormattedString(key);
   return NON_SEQUENCE_KEYS.has(key.type);
 }
 

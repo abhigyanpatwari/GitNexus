@@ -66,6 +66,9 @@ export function kotlinIndexOperand(subscript: SyntaxNode): IndexOperand | undefi
   if (operand.type === 'simple_identifier') {
     return { kind: 'binding', value: canonicalName(operand.text) };
   }
+  if (operand.type === 'unsigned_literal') {
+    return { kind: 'literal', value: /l$/i.test(operand.text) ? 'ULong' : 'unsigned' };
+  }
   if (operand.type === 'real_literal') {
     return { kind: 'literal', value: /f$/i.test(operand.text) ? 'Float' : 'Double' };
   }
@@ -79,25 +82,18 @@ export function kotlinIndexOperand(subscript: SyntaxNode): IndexOperand | undefi
   return value === undefined ? undefined : { kind: 'literal', value };
 }
 
-const LITERAL_INTEGER_TARGETS = new Set([
-  'Byte',
-  'Short',
-  'Int',
-  'Long',
-  'UByte',
-  'UShort',
-  'UInt',
-  'ULong',
-]);
+const LITERAL_INTEGER_TARGETS = new Set(['Byte', 'Short', 'Int', 'Long']);
+const UNSIGNED_INTEGER_TARGETS = new Set(['UByte', 'UShort', 'UInt', 'ULong']);
 const STANDARD_KEYS = new Set([
   ...LITERAL_INTEGER_TARGETS,
+  ...UNSIGNED_INTEGER_TARGETS,
   'Boolean',
   'Char',
   'String',
   'Float',
   'Double',
 ]);
-const NON_INT_KEYS = new Set([...STANDARD_KEYS, 'Nothing?', 'IntRange']);
+const NON_INT_KEYS = new Set([...STANDARD_KEYS, 'Nothing?', 'IntRange', 'unsigned']);
 NON_INT_KEYS.delete('Int');
 const KOTLIN_CONTAINER =
   /^(kotlin(?:\.collections)?\.)?(Array|List|MutableList|ArrayList|Map|MutableMap|HashMap|LinkedHashMap)\s*</;
@@ -110,6 +106,7 @@ function incompatibleMapKey(
   const expected = /^(?:kotlin\.)?(\w+)\s*,/.exec(args.trimStart())?.[1];
   if (!STANDARD_KEYS.has(expected) || via.hasDeclaration?.(expected)) return false;
   if (value === 'integer') return !LITERAL_INTEGER_TARGETS.has(expected);
+  if (value === 'unsigned') return !UNSIGNED_INTEGER_TARGETS.has(expected);
   return STANDARD_KEYS.has(value) && expected !== value;
 }
 

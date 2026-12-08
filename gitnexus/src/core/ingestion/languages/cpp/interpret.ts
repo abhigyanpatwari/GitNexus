@@ -183,7 +183,7 @@ const CPP_WHOLE_DECLARATION_ANCHORS = [
 ] as const;
 
 const CPP_FUNDAMENTAL_POINTEE =
-  /^(?:(?:signed|unsigned|short|long|char|int|bool|float|double|void)(?:\s+|$))+$/;
+  /^(?:(?:signed|unsigned|short|long|char|wchar_t|char8_t|char16_t|char32_t|int|bool|float|double|void)(?:\s+|$))+$/;
 
 const squeezeWhitespace = (text: string): string => text.replace(/\s+/g, '');
 

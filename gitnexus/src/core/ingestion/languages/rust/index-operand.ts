@@ -8,6 +8,7 @@ import type {
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
+import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { extractTemplateArguments } from '../../utils/template-arguments.js';
@@ -36,6 +37,10 @@ export function rustIndexOperand(subscript: SyntaxNode): IndexOperand | undefine
   if (!operand) return undefined;
   if (isNegativeNumber(operand)) return { kind: 'literal', value: '<negative>' };
   if (operand.type === 'identifier') return { kind: 'binding', value: operand.text };
+  if (operand.type === 'reference_expression') {
+    const inner = operand.childForFieldName('value');
+    if (inner?.type === 'identifier') return { kind: 'literal', value: '<borrow>.' + inner.text };
+  }
   if (operand.type === 'range_expression') {
     const field = subscript.parent?.childForFieldName('field');
     return { kind: 'literal', value: field ? `<range>.${field.text}` : '<range>' };
@@ -123,12 +128,35 @@ function isStandardCollection(
 
 /** A range selects a slice. A visible trait can supply the same method to
  * the element and the slice, including one shared default implementation. */
+function borrowsPrimitiveIndex(
+  type: string,
+  via: Extract<ElementAccessRoute, { kind: 'index' }>,
+): boolean {
+  const ctx = via.declarationContext;
+  if (type.startsWith('<borrow>.') && ctx) {
+    const bound = indexAccessRoute(
+      { kind: 'binding', value: type.slice('<borrow>.'.length) },
+      ctx.useSite,
+      ctx.indexes,
+      {
+        declaredAtScope: ctx.scope,
+        lookupPosition: ctx.position,
+      },
+    );
+    if (bound.operand?.kind !== 'type') return false;
+    type = '&' + bound.operand.value;
+  }
+  if (!type.startsWith('&')) return false;
+  const pointee = type.replace(SLICE_REFERENCE, '');
+  return (pointee === 'usize' || NON_USIZE.test(pointee)) && !via.hasDeclaration?.(pointee);
+}
+
 function incompatibleSequenceKey(
   container: string,
   type: string,
   via: Extract<ElementAccessRoute, { kind: 'index' }>,
 ): boolean {
-  if (!type.startsWith('<range>.')) return NON_USIZE.test(type);
+  if (!type.startsWith('<range>.')) return NON_USIZE.test(type) || borrowsPrimitiveIndex(type, via);
   const indexes = via.declarationContext?.indexes;
   if (!indexes || !via.hasDeclaration) return false;
   const member = type.slice('<range>.'.length);

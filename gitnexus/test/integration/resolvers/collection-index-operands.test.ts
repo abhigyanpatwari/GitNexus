@@ -52,6 +52,11 @@ void pointerConv(User *xs, Offset i) { xs[i].save(); }
 void pointerFloat(User *xs) { xs[1.2].save(); }
 void pointerFloatVariable(User *xs, double d) { xs[d].save(); }
 void pointerText(User *xs, const char* s) { xs[s].save(); }
+void widePointer(User *xs, const wchar_t* key) { xs[key].save(); }
+void utf8Pointer(User *xs, volatile char8_t* key) { xs[key].save(); }
+void utf16Pointer(User *xs, char16_t const* key) { xs[key].save(); }
+void utf32Pointer(User *xs, const char32_t* key) { xs[key].save(); }
+void wideCharacter(User *xs, wchar_t key) { xs[key].save(); }
 void typedNull(User *xs, std::nullptr_t key) { xs[key].save(); }
 void vectorFloat(std::vector<User> xs) { xs[1.2].save(); }
 void vectorString(std::vector<User> xs) { xs["bad"].save(); }
@@ -65,6 +70,7 @@ void custom(Bag<User> xs) { xs["key"].save(); }
       'bothAccepted',
       'pointerInt',
       'pointerConv',
+      'wideCharacter',
       'vectorFloat',
       'mapString',
       'mapBoolean',
@@ -107,10 +113,14 @@ fun listString(xs: List<User>) { xs["s"].save() }
 fun mapBool(xs: Map<Boolean, User>) { xs[true]!!.save() }
 fun mapFloat(xs: Map<Float, User>) { xs[1f]!!.save() }
 fun mapWrong(xs: Map<String, User>) { xs[4]!!.save() }
+fun signedKey(xs: Map<UInt,User>) { xs[-1]!!.save() }
+fun unsuffixedKey(xs: Map<UInt,User>) { xs[1]!!.save() }
+fun unsignedKey(xs: Map<UInt,User>) { xs[1u]!!.save() }
+fun ulongKey(xs: Map<ULong,User>) { xs[1uL]!!.save() }
 fun custom(xs: Bag<User>) { xs["s"].save() }
 `,
     reads: { bothAccepted: ['Row.items'], wrongInner: ['Row.items'], wrongOuter: [] },
-    calls: ['bothAccepted', 'listInt', 'mapBool', 'mapFloat', 'custom'],
+    calls: ['bothAccepted', 'listInt', 'mapBool', 'mapFloat', 'unsignedKey', 'ulongKey', 'custom'],
   },
   {
     language: SupportedLanguages.Kotlin,
@@ -148,6 +158,11 @@ fn converted(xs: Vec<User>, i: u8) { xs[i as usize].save(); }
 fn custom(xs: Vec<User>, i: LocalKey) { xs[i].save(); }
 fn wrong(xs: Vec<User>, i: u32) { xs[i].save(); }
 fn signed(xs: Vec<User>) { xs[0i32].save(); }
+fn ref_vec(xs: Vec<User>, k: &usize) { xs[k].save(); }
+fn ref_slice(xs: &[User], k: &usize) { xs[k].save(); }
+fn ref_deque(xs: std::collections::VecDeque<User>, k: &usize) { xs[k].save(); }
+fn borrow_vec(xs: Vec<User>, k: usize) { xs[&k].save(); }
+fn deref_vec(xs: Vec<User>, k: &usize) { xs[*k].save(); }
 fn negative(xs: Vec<User>) { xs[-1].save(); }
 fn range(xs: Vec<User>) { xs[0..1].save(); }
 fn string(xs: &[User]) { xs["bad"].save(); }
@@ -156,7 +171,15 @@ fn map_key(xs: HashMap<String, User>) { xs["s"].save(); }
 fn map_value(xs: HashMap<String, User>) { xs[4].save(); }
 `,
     reads: { bothAccepted: ['Row.items', 'User.save'], wrongInner: ['Row.items'], wrongOuter: [] },
-    calls: ['bothAccepted', 'number', 'converted', 'custom', 'borrowed_key', 'map_key'],
+    calls: [
+      'bothAccepted',
+      'number',
+      'converted',
+      'custom',
+      'deref_vec',
+      'borrowed_key',
+      'map_key',
+    ],
   },
   {
     language: SupportedLanguages.Rust,
@@ -280,6 +303,19 @@ def index_protocol():
 def string():
     xs: list[User] = [User()]
     xs["s"].save()
+class IndexableText(str):
+    def __index__(self): return 0
+class Formatter:
+    def __format__(self, spec): return IndexableText("index")
+def interpolated(key):
+    xs: list[User] = [User()]
+    return xs[f'{key}'].save()
+def prefixed(key):
+    xs: list[User] = [User()]
+    return xs[f'key={key}'].save()
+def interpolated_literal():
+    xs: list[User] = [User()]
+    return xs[f'{0}'].save()
 def negative_float():
     xs: list[User] = [User()]
     xs[-1.5].save()
@@ -296,7 +332,7 @@ def subclass(xs: list[User]):
     xs["s"].save()
 `,
     reads: { field: ['Row.items'], wrong_outer: [] },
-    calls: ['field', 'integer', 'index_protocol', 'mapping', 'subclass'],
+    calls: ['field', 'integer', 'index_protocol', 'interpolated', 'mapping', 'subclass'],
   },
   {
     language: SupportedLanguages.Kotlin,
