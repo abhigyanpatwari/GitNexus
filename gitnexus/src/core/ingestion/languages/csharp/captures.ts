@@ -828,7 +828,10 @@ function callableVariableType(scope: SyntaxNode, name: string): ArgumentValue | 
 const shadowNamesByTree = new WeakMap<object, Map<number, Set<string>>>();
 function shadowNames(scope: SyntaxNode): ReadonlySet<string> {
   let scopes = shadowNamesByTree.get(scope.tree);
-  if (!scopes) shadowNamesByTree.set(scope.tree, (scopes = new Map()));
+  if (!scopes) {
+    scopes = new Map();
+    shadowNamesByTree.set(scope.tree, scopes);
+  }
   const cached = scopes.get(scope.id);
   if (cached) return cached;
   const names = new Set<string>();

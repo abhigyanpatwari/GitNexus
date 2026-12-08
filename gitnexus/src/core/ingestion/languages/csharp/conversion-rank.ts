@@ -90,9 +90,23 @@ const UNSIGNED = new Set(['byte', 'ushort', 'uint', 'nuint', 'ulong']);
 /** Better conversion target (§12.6.4.7). A nullable value type cannot
  * implicitly convert to a non-nullable numeric target. The signed target
  * preference applies to both the plain and nullable integral spellings. */
-function betterNumericTarget(left: string, right: string, a: string, b: string): boolean {
-  if (SIGNED.has(a) && UNSIGNED.has(b) && TARGET_RANK.get(a)! < TARGET_RANK.get(b)!) return true;
-  return (!left.endsWith('?') || right.endsWith('?')) && IMPLICIT_NUMERIC.get(a)!.has(b);
+/** Whether `candidate` is the better conversion target than `other`; each comes with its non-nullable spelling. */
+function betterNumericTarget(
+  candidate: string,
+  other: string,
+  candidateType: string,
+  otherType: string,
+): boolean {
+  if (
+    SIGNED.has(candidateType) &&
+    UNSIGNED.has(otherType) &&
+    TARGET_RANK.get(candidateType)! < TARGET_RANK.get(otherType)!
+  )
+    return true;
+  return (
+    (!candidate.endsWith('?') || other.endsWith('?')) &&
+    IMPLICIT_NUMERIC.get(candidateType)!.has(otherType)
+  );
 }
 
 export function unorderedConversionTargets(left: string, right: string): boolean {

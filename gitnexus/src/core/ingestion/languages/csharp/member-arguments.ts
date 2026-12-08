@@ -69,7 +69,10 @@ class MemberResults {
     if (def.type === 'Variable' || def.type === 'Function') return;
     if (!def.ownerId || !def.qualifiedName || !def.nameRange) return;
     let names = this.members.get(def.ownerId);
-    if (!names) this.members.set(def.ownerId, (names = new Map()));
+    if (!names) {
+      names = new Map();
+      this.members.set(def.ownerId, names);
+    }
     const name = canonicalName(def.qualifiedName.split('.').at(-1)!);
     const decls = names.get(name) ?? [];
     const info = factsOf(location.file)?.declarations[positionKey(def.nameRange)];
