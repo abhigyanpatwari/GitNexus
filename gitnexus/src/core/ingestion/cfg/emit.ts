@@ -32,7 +32,13 @@ import { DEFAULT_PDG_MAX_SITES_PER_STATEMENT } from './visitors/call-site-harves
 import { calleeIdPosKey } from '../scope-resolution/graph-bridge/callee-id-sink.js';
 import { encodeReachingDefReasonPairs } from './reaching-def-reason-codec.js';
 import { CALLEES_TRUNCATED_SENTINEL, CALLEE_ID_SEP } from './callee-cell-format.js';
-import type { BasicBlockData, BindingEntry, FunctionCfg } from './types.js';
+import type {
+  BasicBlockData,
+  BindingEntry,
+  BlockWithCallRanges,
+  CallSourceRange,
+  FunctionCfg,
+} from './types.js';
 
 /**
  * Cell-format constants live in the LEAF module `callee-cell-format.ts` and are
@@ -303,6 +309,32 @@ export function calleesOfBlock(block: BasicBlockData): string {
   return [...names].sort().join(' ');
 }
 
+type ResolvedCallMap = ReadonlyMap<string, ReadonlySet<string>>;
+
+/** Build the ordered position index lazily. Ordinary call sites still use exact map lookups. */
+function callsInSourceRange(fileMap?: ResolvedCallMap) {
+  let positions: { line: number; column: number; ids: ReadonlySet<string> }[] | undefined;
+  return ([startLine, startCol, endLine, endCol]: CallSourceRange, into: Set<string>) => {
+    positions ??= Array.from(fileMap ?? [], ([at, ids]) => {
+      const [line, column] = at.split(':').map(Number);
+      return { line, column, ids };
+    }).sort((a, b) => a.line - b.line || a.column - b.column);
+    let low = 0;
+    let high = positions.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      const pos = positions[mid];
+      if (pos.line < startLine || (pos.line === startLine && pos.column < startCol)) low = mid + 1;
+      else high = mid;
+    }
+    for (let i = low; i < positions.length; i++) {
+      const pos = positions[i];
+      if (pos.line > endLine || (pos.line === endLine && pos.column >= endCol)) break;
+      for (const id of pos.ids) into.add(id);
+    }
+  };
+}
+
 /**
  * Tab-joined ({@link CALLEE_ID_SEP}), sorted, de-duplicated RESOLVED callee symbol ids invoked
  * directly in a block — the SOUND parallel to {@link calleesOfBlock}'s leaf
@@ -330,11 +362,13 @@ export function calleesOfBlock(block: BasicBlockData): string {
  * contributes no id (graceful, never throws).
  */
 export function calleeIdsOfBlock(
-  block: BasicBlockData,
-  fileMap: ReadonlyMap<string, ReadonlySet<string>> | undefined,
+  block: BlockWithCallRanges,
+  fileMap: ResolvedCallMap | undefined,
+  appendRange = callsInSourceRange(fileMap),
 ): string {
   if (fileMap === undefined) return '';
   const ids = new Set<string>();
+  for (const range of block.resolvedCallRanges ?? []) appendRange(range, ids);
   for (const stmt of block.statements ?? []) {
     // Mirror calleesOfBlock's cap signal: an over-cap statement dropped sites,
     // so the id list is INCOMPLETE — flag the block callee-unknown (R7).
@@ -342,12 +376,9 @@ export function calleeIdsOfBlock(
       ids.add(CALLEES_TRUNCATED_SENTINEL);
     }
     for (const site of stmt.sites ?? []) {
-      if (site.kind === 'member-read') continue;
       const at = site.at;
-      if (!at) continue;
-      const resolved = fileMap.get(calleeIdPosKey(at[0], at[1]));
-      if (resolved === undefined) continue;
-      for (const id of resolved) ids.add(id);
+      if (site.kind === 'member-read' || !at) continue;
+      for (const id of fileMap.get(calleeIdPosKey(at[0], at[1])) ?? []) ids.add(id);
     }
   }
   return [...ids].sort().join(CALLEE_ID_SEP);
@@ -360,6 +391,7 @@ export function emitFileCfgs(
   onWarn?: (message: string) => void,
   calleeIdMap?: ReadonlyMap<string, ReadonlySet<string>>,
 ): CfgEmitResult {
+  const appendRange = callsInSourceRange(calleeIdMap);
   const result: CfgEmitResult = { blocks: 0, edges: 0, droppedEdges: 0, cappedFunctions: 0 };
   const cap = maxEdgesPerFunction > 0 ? maxEdgesPerFunction : Infinity;
 
@@ -385,7 +417,7 @@ export function emitFileCfgs(
           // `callees`, joined from the U2 map by each site's exact `at`
           // position (#2227 follow-up U3). Absent map (pdg off / no captures)
           // ⇒ `''`, and the bridge falls back to the leaf-name match (R3).
-          calleeIds: calleeIdsOfBlock(b, calleeIdMap),
+          calleeIds: calleeIdsOfBlock(b, calleeIdMap, appendRange),
           ...(cfg.ownerId === undefined ? {} : { ownerId: cfg.ownerId }),
         },
       });

@@ -37,6 +37,17 @@ fn via_nonident() -> i32 { by_kind!(1, helper()) }
 fn via_deferred_argument() { let _f = forward!(|| helper()); }
 fn via_diagnostic() { assert!(true, "{}", helper()); assert_eq!(7, 7, "{}", helper()); }
 fn via_branch() -> i32 { forward!(if false { helper() } else { 0 }) }
+macro_rules! give { ($e:expr) => { return $e }; }
+macro_rules! leave { ($e:expr) => {{ return 3; $e }}; }
+fn via_conditional(take: bool) -> i32 { forward!(if take { helper() } else { decoy() }) }
+fn via_match(take: bool) -> i32 { forward!(match take { true => helper(), false => decoy() }) }
+fn via_return() -> i32 { give!(helper()) }
+fn via_early_exit() -> i32 { leave!(decoy()) }
+fn via_known_exit() -> i32 { forward!({ if true { return 11; } helper() }) }
+fn via_optional_exit(take: bool) -> i32 { forward!({ if take { return 11; } helper() }) }
+fn cfg_branches(take: bool) -> i32 {
+    if take { forward!({ /* cfg_keep */ helper() }) } else { discard!({ /* cfg_drop */ helper() }) }
+}
 fn via_short_circuit() -> bool { forward!(false && condition()) }
 fn before_redefinition() {
     println!("{}", helper());
@@ -115,6 +126,11 @@ fn main() {
     assert_eq!([via_ident(), via_nonident()], [0, 7]);
     standard_alias::via_std_alias(); assert_eq!(std_shadow::via_fake_std(), 0);
     std_shadow::via_absolute_std(); std_shadow::via_absolute_wrapper();
+    assert_eq!([via_conditional(true), via_conditional(false)], [7, 99]);
+    assert_eq!([via_match(true), via_match(false)], [7, 99]);
+    assert_eq!([via_return(), via_early_exit()], [7, 3]);
+    assert_eq!([via_known_exit(), via_optional_exit(true), via_optional_exit(false)], [11, 11, 7]);
+    assert_eq!([cfg_branches(true), cfg_branches(false)], [7, 19]);
     via_assert(); via_assert_eq(); via_assert_ne(); nested_discard();
     assert!(std::panic::catch_unwind(via_panic).is_err());
     assert_eq!(via_format(), "7"); assert_eq!(via_vec(), [7]); assert!(via_matches());

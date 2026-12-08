@@ -28,6 +28,7 @@ import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { rustVariableConfig } from '../variable-extractors/configs/rust.js';
 import { createCallExtractor } from '../call-extractors/generic.js';
 import { rustCallConfig } from '../call-extractors/configs/rust.js';
+import { macroArgumentRange } from './rust/macro-argument-calls.js';
 import { createRustCfgVisitor } from '../cfg/visitors/rust.js';
 import {
   emitRustScopeCaptures,
@@ -190,7 +191,7 @@ export const rustProvider = defineLanguage({
   // ── RFC #909 Ring 3: scope-based resolution hooks ──────────
   emitScopeCaptures: emitRustScopeCaptures,
   collectCaptureSideChannel: (filePath) => assertCloneable(collectRustCaptureSideChannel(filePath)),
-  cfgVisitor: createRustCfgVisitor(),
+  cfgVisitor: createRustCfgVisitor(macroArgumentRange),
   interpretImport: interpretRustImport,
   // `use` is a compile-time path alias, not a statement that runs. Writing one
   // inside a function body — `fn f() { use crate::m::X; }`, which is legal —

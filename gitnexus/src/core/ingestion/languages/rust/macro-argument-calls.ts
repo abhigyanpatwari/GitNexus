@@ -19,6 +19,19 @@ export interface RustMacroInput {
   readonly firstComma?: number;
 }
 
+/** Only resolved source calls inside the argument tokens belong to the enclosing statement. */
+export function macroArgumentRange(node: SyntaxNode) {
+  if (node.type !== 'macro_invocation') return;
+  const tokens = node.namedChildren.find((child) => child.type === 'token_tree');
+  if (tokens)
+    return [
+      tokens.startPosition.row + 1,
+      tokens.startPosition.column,
+      tokens.endPosition.row + 1,
+      tokens.endPosition.column,
+    ] as const;
+}
+
 /** Keep source coordinates across worker and parse-cache boundaries. */
 export function rustMacroInput(
   invocation: SyntaxNode,

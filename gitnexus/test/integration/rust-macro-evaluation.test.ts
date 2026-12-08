@@ -6,11 +6,19 @@ const fixture = fileURLToPath(new URL('../fixtures/rust-macro-evaluation/app/', 
 
 describe('Rust macro argument evaluation', () => {
   const edges = new Map<string, string[]>();
+  const blocks: { text: string; ids: string[] }[] = [];
 
   beforeAll(async () => {
-    const { graph } = await runPipelineFromRepo(fixture, () => {});
+    const { graph } = await runPipelineFromRepo(fixture, () => {}, { pdg: true });
     for (const node of graph.iterNodes()) {
       if (node.label === 'Function') edges.set(node.properties.name, []);
+      if (node.label === 'BasicBlock') {
+        const calleeIds = node.properties.calleeIds;
+        blocks.push({
+          text: node.properties.text ?? '',
+          ids: typeof calleeIds === 'string' ? calleeIds.split('\t') : [],
+        });
+      }
     }
     for (const edge of graph.iterRelationshipsByType('CALLS')) {
       const caller = graph.getNode(edge.sourceId)?.properties.name;
@@ -44,6 +52,8 @@ describe('Rust macro argument evaluation', () => {
     'via_absolute_std',
     'via_absolute_wrapper',
     'via_keep',
+    'via_return',
+    'via_optional_exit',
     'sibling',
     'before_binding',
   ])('%s evaluates the source call to helper', (caller) => {
@@ -53,6 +63,22 @@ describe('Rust macro argument evaluation', () => {
   it('evaluates only the fragment selected by the transcriber', () => {
     expect(edges.get('via_second')).toEqual(['Function:src/main.rs:helper']);
     expect(edges.get('before_redefinition')).toEqual(['Function:src/main.rs:helper']);
+  });
+
+  it.each(['via_conditional', 'via_match'])('%s can evaluate either branch', (caller) => {
+    expect(new Set(edges.get(caller))).toEqual(
+      new Set(['Function:src/main.rs:decoy', 'Function:src/main.rs:helper']),
+    );
+  });
+
+  it('associates the evaluated call with its own CFG block', () => {
+    const callees = (text: string) => {
+      const matched = blocks.filter((block) => block.text.includes(text));
+      expect(matched.length).toBeGreaterThan(0);
+      return matched.flatMap((block) => block.ids);
+    };
+    expect(callees('/* cfg_keep */')).toContain('Function:src/main.rs:helper');
+    expect(callees('/* cfg_drop */')).not.toContain('Function:src/main.rs:helper');
   });
 
   it('resolves the assertion condition and an ordinary associated function', () => {
@@ -76,6 +102,8 @@ describe('Rust macro argument evaluation', () => {
     'via_deferred_argument',
     'via_diagnostic',
     'via_branch',
+    'via_early_exit',
+    'via_known_exit',
     'via_short_circuit',
     'via_ident',
     'via_proc',

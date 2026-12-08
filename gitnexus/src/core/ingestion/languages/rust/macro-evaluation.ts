@@ -82,20 +82,106 @@ const EAGER_NODES = new Set([
   'range_expression',
 ]);
 
+const literalBoolean = (node: SyntaxNode | null) =>
+  node?.type === 'boolean_literal' ? node.text === 'true' : undefined;
+
+/** An unconditional return prevents evaluation of later expressions in the same sequence. */
+function exitsExpression(node: SyntaxNode | null): boolean {
+  if (!node) return false;
+  switch (node.type) {
+    case 'return_expression':
+      return true;
+    case 'block':
+      return node.namedChildren.some(exitsExpression);
+    case 'expression_statement':
+    case 'parenthesized_expression':
+    case 'else_clause':
+      return exitsExpression(node.firstNamedChild);
+    case 'if_expression': {
+      const known = literalBoolean(node.childForFieldName('condition'));
+      if (known !== undefined)
+        return exitsExpression(node.childForFieldName(known ? 'consequence' : 'alternative'));
+      return (
+        exitsExpression(node.childForFieldName('consequence')) &&
+        exitsExpression(node.childForFieldName('alternative'))
+      );
+    }
+    default:
+      return false;
+  }
+}
+
+function reachedInSequence(child: SyntaxNode): boolean {
+  for (
+    let previous = child.previousNamedSibling;
+    previous;
+    previous = previous.previousNamedSibling
+  ) {
+    if (exitsExpression(previous)) return false;
+  }
+  return true;
+}
+
+function conditionalChild(parent: SyntaxNode, child: SyntaxNode): boolean {
+  const condition = parent.childForFieldName('condition');
+  if (child.id === condition?.id) return true;
+  const value = literalBoolean(condition);
+  return (
+    value === undefined ||
+    child.id === parent.childForFieldName(value ? 'consequence' : 'alternative')?.id
+  );
+}
+
+function selectedMatchArm(block: SyntaxNode, arm: SyntaxNode): boolean {
+  if (arm.type !== 'match_arm') return false;
+  const value = literalBoolean(block.parent?.childForFieldName('value') ?? null);
+  const pattern = arm.childForFieldName('pattern');
+  const bool = literalBoolean(pattern?.firstNamedChild ?? null);
+  if (value !== undefined && bool !== undefined && value !== bool) return false;
+  for (
+    let previous = arm.previousNamedSibling;
+    previous;
+    previous = previous.previousNamedSibling
+  ) {
+    const earlier = previous.childForFieldName('pattern');
+    if (!earlier || earlier.childForFieldName('condition')) continue;
+    if (earlier.text === '_' || (bool !== undefined && earlier.text === String(bool))) return false;
+  }
+  return true;
+}
+
 function evaluatesChild(parent: SyntaxNode, child: SyntaxNode): boolean {
   switch (parent.type) {
     case 'let_declaration':
-    case 'match_expression':
       return child.id === parent.childForFieldName('value')?.id;
     case 'if_expression':
-      return child.id === parent.childForFieldName('condition')?.id;
-    case 'binary_expression':
+      return conditionalChild(parent, child);
+    case 'match_expression':
+      return true;
+    case 'match_block':
+      return selectedMatchArm(parent, child);
+    case 'match_arm': {
+      const pattern = parent.childForFieldName('pattern');
       return (
-        child.id === parent.childForFieldName('left')?.id ||
-        !['&&', '||'].includes(parent.childForFieldName('operator')?.type ?? '')
+        child.id === pattern?.id ||
+        literalBoolean(pattern?.childForFieldName('condition') ?? null) !== false
       );
+    }
+    case 'match_pattern':
+      return child.id === parent.childForFieldName('condition')?.id;
+    case 'else_clause':
+    case 'return_expression':
+      return true;
+    case 'binary_expression': {
+      const left = parent.childForFieldName('left');
+      if (child.id === left?.id) return true;
+      const operator = parent.childForFieldName('operator')?.type;
+      const value = literalBoolean(left);
+      if (operator === '&&') return value !== false;
+      return operator !== '||' || value !== true;
+    }
     default:
-      return EAGER_NODES.has(parent.type);
+      return EAGER_NODES.has(parent.type) && reachedInSequence(child);
   }
 }
 
@@ -107,6 +193,17 @@ export function isEvaluatedIn(node: SyntaxNode, expression: SyntaxNode): boolean
     child = parent;
   }
   return true;
+}
+
+const EVALUATED_FRAGMENT_KINDS = new Set(['expr', 'expr_2021', 'block', 'ident']);
+
+function macroParameter(part: SyntaxNode): MacroArm['parameters'][number] | undefined {
+  if (part.type === 'identifier' || part.type.endsWith('_literal'))
+    return { kind: 'exact', name: part.text };
+  if (part.type !== 'token_binding_pattern') return;
+  const kind = part.childForFieldName('type')?.text;
+  const name = part.childForFieldName('name')?.text;
+  if (kind && name && EVALUATED_FRAGMENT_KINDS.has(kind)) return { kind, name };
 }
 
 function macroArm(rule: SyntaxNode): MacroArm | null {
@@ -122,16 +219,11 @@ function macroArm(rule: SyntaxNode): MacroArm | null {
   for (const [i, part] of parts.entries()) {
     if (i % 2 === 1) {
       if (part.type !== ',') return null;
-    } else if (part.type === 'token_binding_pattern') {
-      const kind = part.childForFieldName('type')?.text;
-      const name = part.childForFieldName('name')?.text;
-      if (!name || !['expr', 'expr_2021', 'block', 'ident'].includes(kind)) return null;
-      parameters.push({ kind, name });
-    } else if (part.type === 'identifier' || part.type.endsWith('_literal')) {
-      parameters.push({ kind: 'exact', name: part.text });
-    } else {
-      return null;
+      continue;
     }
+    const parameter = macroParameter(part);
+    if (!parameter) return null;
+    parameters.push(parameter);
   }
   const body = parseMacroSource('fn f(){' + transcriber.text.slice(1, -1) + '}');
   const block = body.firstNamedChild?.childForFieldName('body');
@@ -142,7 +234,6 @@ function macroArm(rule: SyntaxNode): MacroArm | null {
     body.descendantsOfType([
       'attribute_item',
       'inner_attribute_item',
-      'return_expression',
       'break_expression',
       'continue_expression',
       'macro_definition',
