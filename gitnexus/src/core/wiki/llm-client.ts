@@ -556,6 +556,8 @@ export async function callLLM(
     return readAnthropicMessage(json as AnthropicMessage | null, config.maxTokens);
   }
   const choice = json.choices?.[0];
+  const providerError = chatCompletionsError(json);
+  if (providerError) throw new Error(`LLM API error: ${providerError}`);
   if (choice?.finish_reason === 'length') {
     throw truncatedResponseError(config.maxTokens, chatCompletionsStream.truncationReason);
   }
@@ -769,7 +771,30 @@ interface StreamProtocol {
 /** OpenAI-compatible chat completions chunks. */
 /** The fields of a chat completions stream chunk the wiki reads. */
 interface ChatCompletionsChunk {
-  choices?: Array<{ finish_reason?: string | null; delta?: { content?: string | null } }>;
+  error?: ChatCompletionsError | string | null;
+  choices?: Array<{
+    finish_reason?: string | null;
+    delta?: { content?: string | null };
+    error?: ChatCompletionsError | string | null;
+  }>;
+}
+
+interface ChatCompletionsError {
+  code?: string | number | null;
+  message?: string;
+}
+
+/**
+ * The error in a chat completions payload, if any. A provider that fails after
+ * a 200 was sent can only report it here. OpenRouter puts it on the payload or
+ * on the choice, next to the partial answer.
+ */
+function chatCompletionsError(payload: ChatCompletionsChunk | null): string | undefined {
+  const choice = payload?.choices?.[0];
+  const error = payload?.error ?? choice?.error;
+  if (!error && choice?.finish_reason !== 'error') return undefined;
+  if (typeof error === 'string') return `error: ${error}`;
+  return `${error?.code ?? 'error'}: ${error?.message ?? 'no message'}`;
 }
 
 /** The fields of an Anthropic stream event the wiki reads. */
@@ -781,7 +806,10 @@ interface AnthropicStreamPayload {
 
 const chatCompletionsStream: StreamProtocol = {
   readEvent: (payload) => {
-    const choice = (payload as ChatCompletionsChunk | null)?.choices?.[0];
+    const chunk = payload as ChatCompletionsChunk | null;
+    const providerError = chatCompletionsError(chunk);
+    if (providerError) throw new Error(`LLM API error mid-stream: ${providerError}`);
+    const choice = chunk?.choices?.[0];
     // A content-filtered chunk's delta is dropped.
     if (choice?.finish_reason === 'content_filter') return { stop: 'content_filter' };
     const text = choice?.delta?.content;
