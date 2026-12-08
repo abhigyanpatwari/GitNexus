@@ -386,19 +386,19 @@ it('keeps native context references when the resolved label is unavailable', asy
   vi.stubEnv('GITNEXUS_STORAGE_PATH', path.join(temp.dbPath, 'index'));
   vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
   const paths = getStoragePaths(temp.dbPath);
-  const target = 'Property:src/unknown.ts:target';
+  const target = 'Enum:src/unknown.ts:target';
   const caller = 'Function:src/a.ts:caller';
   let backend: LocalBackend | undefined;
   try {
     await adapter.initLbug(paths.lbugPath);
     await adapter.executeQuery(
-      `CREATE (:Property {id: '${target}', name: 'target', filePath: 'src/unknown.ts'})`,
+      `CREATE (:Enum {id: '${target}', name: 'target', filePath: 'src/unknown.ts'})`,
     );
     await adapter.executeQuery(
       `CREATE (:Function {id: '${caller}', name: 'caller', filePath: 'src/a.ts'})`,
     );
     await adapter.executeQuery(
-      `MATCH (a:Function {id: '${caller}'}), (b:Property {id: '${target}'})
+      `MATCH (a:Function {id: '${caller}'}), (b:Enum {id: '${target}'})
        UNWIND range(1, 35) AS site
        CREATE (a)-[:CodeRelation {type: 'CALLS', step: site}]->(b),
               (b)-[:CodeRelation {type: 'CALLS', step: site}]->(a)`,
