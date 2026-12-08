@@ -25,12 +25,32 @@ export function swiftOptionalSpelling(type: string):
   return { wrapped: generic[2].trim(), optional: true, optionalHead };
 }
 
+/** `[T]` as a whole. A colon directly inside the outer brackets makes a dictionary
+ * (`[K: V]`), and a bracket that closes before the end is only the first of two types
+ * (`[A] -> [B]`); a colon in a nested type (`[[K: V]]`, `[(name: A)]`) is part of the element. */
+function isBracketArray(type: string): boolean {
+  if (!type.startsWith('[') || !type.endsWith(']')) return false;
+  let depth = 0;
+  let closed = false;
+  let previous = '';
+  for (const char of type) {
+    if (closed) return false;
+    if (char === ':' && depth === 1) return false;
+    if (char === '[' || char === '(' || char === '<') depth++;
+    // The `>` of `->` does not close an angle bracket.
+    else if (char === ']' || char === ')' || (char === '>' && previous !== '-')) depth--;
+    closed = depth === 0;
+    previous = char;
+  }
+  return closed;
+}
+
 export function swiftArraySpelling(type: string): SwiftArraySpelling | undefined {
   const wrapper = swiftOptionalSpelling(type);
   const container = wrapper?.wrapped ?? type.trim();
   const optional = wrapper?.optional ?? false;
   const optionalHead = wrapper?.optionalHead;
-  if (container.startsWith('[') && container.endsWith(']') && !container.includes(':')) {
+  if (isBracketArray(container)) {
     return { container, element: container.slice(1, -1).trim(), optional, optionalHead };
   }
   const array = /^(Swift\.)?Array\s*<(.+)>$/s.exec(container);
