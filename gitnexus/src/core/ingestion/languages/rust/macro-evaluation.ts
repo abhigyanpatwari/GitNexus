@@ -371,11 +371,35 @@ function consumeMacroBudget(depth: number, budget: MacroBudget): boolean {
   return budget.remaining >= 0;
 }
 
+const DECIMAL_INTEGER = /^\d+$/u;
+
+/** Whether two operands are provably equal or unequal; undefined when only a run can tell. */
+function literalsEqual(left: SyntaxNode, right: SyntaxNode): boolean | undefined {
+  if (left.type !== right.type) return undefined;
+  if (left.text === right.text) return left.type.endsWith('_literal') ? true : undefined;
+  if (left.type === 'boolean_literal') return false;
+  if (left.type === 'integer_literal' && DECIMAL_INTEGER.test(left.text + right.text))
+    return BigInt(left.text) === BigInt(right.text);
+  return undefined;
+}
+
+const ASSERTION_OPERANDS = new Map([
+  ['assert', 1],
+  ['assert_eq', 2],
+  ['assert_ne', 2],
+]);
+
+/** Like a conditional branch, a failure path counts unless a literal outcome rules it out. */
+function mayFail(standard: string, args: readonly SyntaxNode[]): boolean {
+  if (standard === 'assert') return literalBoolean(args[0] ?? null) !== true;
+  const equal = args.length > 1 ? literalsEqual(args[0], args[1]) : undefined;
+  return equal !== (standard === 'assert_eq');
+}
+
 /** Assertion diagnostics are evaluated only on the failure branch. */
 function standardArguments(standard: string, args: readonly SyntaxNode[]): readonly SyntaxNode[] {
-  if (standard === 'assert') return args.slice(0, 1);
-  if (standard === 'assert_eq' || standard === 'assert_ne') return args.slice(0, 2);
-  return args;
+  const operands = ASSERTION_OPERANDS.get(standard);
+  return operands === undefined || mayFail(standard, args) ? args : args.slice(0, operands);
 }
 
 /** The arm's arity and trailing comma admit this invocation. */

@@ -38,7 +38,13 @@ fn via_comma() -> i32 { maybe_comma!(helper(),) }
 fn via_ident() -> i32 { by_kind!(true, helper()) }
 fn via_nonident() -> i32 { by_kind!(1, helper()) }
 fn via_deferred_argument() { let _f = forward!(|| helper()); }
-fn via_diagnostic() { assert!(true, "{}", helper()); assert_eq!(7, 7, "{}", helper()); }
+fn via_diagnostic() {
+    assert!(true, "{}", helper()); assert_eq!(7, 7, "{}", helper()); assert_ne!(1, 2, "{}", helper());
+}
+fn via_failed_assert() { assert!(false, "{}", helper()); }
+fn via_failed_assert_eq() { assert_eq!(1, 2, "{}", helper()); }
+fn via_failed_assert_ne() { assert_ne!(1, 1, "{}", helper()); }
+fn via_assert_message() { assert!(condition(), "{}", helper()); }
 async fn async_helper() -> i32 { 7 }
 async fn via_await() -> i32 { forward!(async_helper().await) }
 async fn via_discarded_await() -> i32 { discard!(async_helper().await) }
@@ -170,6 +176,10 @@ fn main() {
     assert_eq!([via_labeled_maybe(true), via_labeled_maybe(false)], [7, 1]);
     assert_eq!(after_labeled_return(), 1); after_labeled_continue();
     assert_eq!(block_on(via_transcriber_await()), 7);
+    via_assert_message();
+    assert!(std::panic::catch_unwind(via_failed_assert).is_err());
+    assert!(std::panic::catch_unwind(via_failed_assert_eq).is_err());
+    assert!(std::panic::catch_unwind(via_failed_assert_ne).is_err());
     via_assert(); via_assert_eq(); via_assert_ne(); nested_discard();
     assert!(std::panic::catch_unwind(via_panic).is_err());
     assert_eq!(via_format(), "7"); assert_eq!(via_vec(), [7]); assert!(via_matches());

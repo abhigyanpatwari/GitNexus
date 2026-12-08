@@ -60,6 +60,10 @@ describe('Rust macro argument evaluation', () => {
     'via_labeled_break',
     'via_inner_loop_break',
     'via_labeled_maybe',
+    'via_failed_assert',
+    'via_failed_assert_eq',
+    'via_failed_assert_ne',
+    'via_assert_message',
     'sibling',
     'before_binding',
   ])('%s evaluates the source call to helper', (caller) => {
