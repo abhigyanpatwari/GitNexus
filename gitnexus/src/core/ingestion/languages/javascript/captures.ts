@@ -325,33 +325,59 @@ function extractBalancedBraces(
   return null;
 }
 
-/** Extract `@param {Type} name` (incl. dotted paths and inline records) from a JSDoc comment. */
+/** `{Type} name` of one tag, or null when the tag has no balanced type or no name after it. */
+function parseTypedParamTag(
+  body: string,
+  afterTag: number,
+): { param: JsDocParam; end: number } | null {
+  const brace = /^\s+\{/.exec(body.slice(afterTag));
+  if (brace === null) return null;
+  const extracted = extractBalancedBraces(body, afterTag + brace[0].length - 1);
+  if (extracted === null || extracted.content === '') return null;
+
+  // Require whitespace after closing brace, allowing optional JSDoc line wrap (`* `).
+  const rest = body.slice(extracted.end);
+  const wsMatch = /^(?:[ \t]+|\r?\n[ \t]*\*?[ \t]*)/.exec(rest);
+  if (wsMatch === null) return null;
+  const nameMatch = JSDOC_PARAM_PATH_RE.exec(rest.slice(wsMatch[0].length));
+  if (nameMatch === null) return null;
+
+  const parts = (nameMatch[1] ?? nameMatch[2]).split('.');
+  const param = {
+    type: extracted.content,
+    name: parts[0],
+    optional: nameMatch[1] !== undefined,
+    path: parts.slice(1),
+  };
+  return { param, end: extracted.end };
+}
+
+/**
+ * A tag the typed form did not accept (`@param x text`, `@param {T}` without a
+ * name, ...). It still takes a slot in the tag list, so it is kept with an empty
+ * type: nothing binds from it, but the tags after it keep their index.
+ */
+function untypedParamTag(body: string, afterTag: number): JsDocParam {
+  const nameMatch = JSDOC_PARAM_PATH_RE.exec(body.slice(afterTag).trimStart());
+  const parts = (nameMatch?.[1] ?? nameMatch?.[2] ?? '').split('.');
+  return { type: '', name: parts[0], optional: nameMatch?.[1] !== undefined, path: parts.slice(1) };
+}
+
+/**
+ * Every `@param` tag of a JSDoc comment (incl. dotted paths and inline records),
+ * in source order. `@arg` and `@argument` are the same tag for TypeScript
+ * (`parseTag` in its parser), and a tag without a usable type still counts.
+ */
 function parseJsDocParams(text: string): readonly JsDocParam[] {
   const results: JsDocParam[] = [];
-  const tagRe = /@param\s+\{/g;
+  const tagRe = /@(?:param|arg|argument)(?=\s|$)/g;
   // The comment terminator is a token boundary even without preceding whitespace.
   const body = text.endsWith('*/') ? text.slice(0, -2) : text;
   for (let m = tagRe.exec(body); m !== null; m = tagRe.exec(body)) {
-    const braceStart = m.index + m[0].length - 1;
-    const extracted = extractBalancedBraces(body, braceStart);
-    if (extracted === null || extracted.content === '') continue;
-
-    // Require whitespace after closing brace, allowing optional JSDoc line wrap (`* `).
-    const rest = body.slice(extracted.end);
-    const wsMatch = /^(?:[ \t]+|\r?\n[ \t]*\*?[ \t]*)/.exec(rest);
-    if (wsMatch === null) continue;
-    const afterWs = rest.slice(wsMatch[0].length);
-    const nameMatch = JSDOC_PARAM_PATH_RE.exec(afterWs);
-    if (nameMatch === null) continue;
-
-    const parts = (nameMatch[1] ?? nameMatch[2]).split('.');
-    results.push({
-      type: extracted.content,
-      name: parts[0],
-      optional: nameMatch[1] !== undefined,
-      path: parts.slice(1),
-    });
-    tagRe.lastIndex = extracted.end;
+    const afterTag = m.index + m[0].length;
+    const typed = parseTypedParamTag(body, afterTag);
+    results.push(typed?.param ?? untypedParamTag(body, afterTag));
+    if (typed) tagRe.lastIndex = typed.end;
   }
   return results;
 }
@@ -733,14 +759,40 @@ function bindJsDocField(
   }
 }
 
-function groupJsDocParamsByName(params: readonly JsDocParam[]): Map<string, JsDocParam[]> {
-  const byName = new Map<string, JsDocParam[]>();
+/** `Object`, `object` and arrays of them: the types under which TypeScript nests dotted tags. */
+const OBJECT_TAG_TYPE_RE = /^(?:Object|object)(?:\s*\[\s*\])*$/;
+
+function parentTagName(param: JsDocParam): string | undefined {
+  return param.path.length ? [param.name, ...param.path.slice(0, -1)].join('.') : undefined;
+}
+
+/**
+ * The `@param` tags of one function as TypeScript lists them
+ * (`getJSDocParameterTagsWorker`, utilitiesPublic.ts). A destructured formal
+ * takes the tag at ITS OWN INDEX in this list, whatever that tag is called; a
+ * formal named by an identifier takes the tags with its name instead.
+ *
+ * A dotted tag (`opts.a`) belongs to the tag above it only while that tag is an
+ * `Object` / `Object[]` exactly one level up (`parseNestedTypeLiteral` in the
+ * parser). Every other tag, a dotted one under a non-object type, a repeated
+ * name, or a tag without a type, is an entry of its own.
+ */
+function paramTagsByFormalIndex(params: readonly JsDocParam[]): JsDocParam[][] {
+  const tags: JsDocParam[][] = [];
+  let open: string[] = []; // dotted names of the object tags that can still take a child
   for (const param of params) {
-    const group = byName.get(param.name);
-    if (group) group.push(param);
-    else byName.set(param.name, [param]);
+    const parent = parentTagName(param);
+    const depth = parent === undefined ? -1 : open.indexOf(parent);
+    if (depth >= 0) {
+      tags.at(-1)?.push(param);
+      open = open.slice(0, depth + 1);
+    } else {
+      tags.push([param]);
+      open = [];
+    }
+    if (OBJECT_TAG_TYPE_RE.test(param.type)) open.push([param.name, ...param.path].join('.'));
   }
-  return byName;
+  return tags;
 }
 
 function emitJsDocParamsForFunction(
@@ -751,17 +803,16 @@ function emitJsDocParamsForFunction(
   emit: EmitParamField,
 ): void {
   if (!params.length || !fn) return;
-  const byName = groupJsDocParamsByName(params);
-  const roots = [...byName.values()];
+  const tagAtFormalIndex = paramTagsByFormalIndex(params);
   for (const [index, slot] of collectJsParamSlots(fn).entries()) {
     if (slot.plainName !== undefined) {
-      const tag = byName.get(slot.plainName)?.find((entry) => entry.path.length === 0);
-      if (tag && !tag.type.startsWith('{'))
+      const tag = params.find((entry) => entry.name === slot.plainName && !entry.path.length);
+      if (tag?.type && !tag.type.startsWith('{'))
         emitDirectParamBinding(slot.plainName, tag.type, fn, out);
       continue;
     }
-    const group = roots[index];
-    if (!group || !slot.fields.length) continue;
+    const group = tagAtFormalIndex[index];
+    if (!group?.[0].type || !slot.fields.length) continue;
     documented.add(slot.node.id);
     if (group[0].optional && !slot.defaultValue) continue;
     const members = documentedPaths(group);

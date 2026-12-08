@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 import { getRelationships, getResolutionOutcomes, useFixture } from './helpers.js';
 
 import type { PipelineResult } from '../../../src/types/pipeline.js';
@@ -765,5 +766,95 @@ export function spacedRecord({item}) { return item.ping(); }
   ] as const)('records why %s cannot use a property tag', (caller, line) => {
     expect(methodTargets(result(), caller)).toEqual([]);
     expectRefusal(result(), 'doc-objects.js', line, 'ping', 'receiver-type-unresolved');
+  });
+});
+
+// A destructured formal takes the `@param` tag at its own index in the list of
+// ALL the function's param tags, whatever that tag is called (TypeScript's
+// `getJSDocParameterTagsWorker`). Every expectation below is the type `tsc
+// --checkJs --strict` gives the destructured local of the same program.
+describe('JSDoc tag slot of a destructured parameter', () => {
+  const result = useFixture('destructured-params', {
+    'tag-slots.js': `
+class First { ping() { return 'first'; } }
+class Second { ping() { return 'second'; } }
+/** @param {{item: First}} opts */
+function identBeforePattern(x, {item}) { return item.ping(); }
+/** @param {string} x */
+function patternAfterDocumentedIdent(x, {item}) { return item.ping(); }
+/**
+ * @param {{item: First}} o
+ * @param {{item: Second}} o
+ */
+function sameNameTwice({item}, {item: again}) { return [item.ping(), again.ping()]; }
+/**
+ * @param {Object} opts
+ * @param {First} opts.item
+ * @param {{item: Second}} second
+ */
+function nestedTagBelongsToParent({item}, {item: again}) { return [item.ping(), again.ping()]; }
+/**
+ * @param {Object[]} opts
+ * @param {Second} opts.item
+ * @param {{item: Second}} second
+ */
+function objectArrayParent(x, {item}) { return item.ping(); }
+/** @param {{item: First}} one */
+function fewerTagsThanFormals({item}, {item: again}) { return [item.ping(), again.ping()]; }
+/**
+ * @param {{item: First}} opts
+ * @param {Second} opts.item
+ * @param {{item: Second}} third
+ */
+function nestedTagUnderRecord({item}, {item: again}) { return [item.ping(), again.ping()]; }
+/**
+ * @param x not typed
+ * @param {{item: Second}} second
+ */
+function untypedTagTakesSlot({item}) { return item.ping(); }
+/**
+ * @param {string}
+ * @param {{item: Second}} second
+ */
+function namelessTagTakesSlot({item}) { return item.ping(); }
+/**
+ * @param x {string}
+ * @param {{item: Second}} second
+ */
+function nameFirstTagTakesSlot({item}) { return item.ping(); }
+/** @arg {{item: First}} opts */
+function argSynonym({item}) { return item.ping(); }
+/**
+ * @param {Object} opts
+ * @param {number} other
+ * @param {First} opts.item
+ */
+function childAfterAnotherTag({item}) { return item.ping(); }
+/**
+ * @param {number} x
+ * @param {{item: First}} y
+ */
+function restPattern(x, ...[item]) { return item.ping(); }
+`,
+  });
+
+  it.each([
+    ['identBeforePattern', []],
+    ['patternAfterDocumentedIdent', []],
+    ['sameNameTwice', ['First', 'Second']],
+    ['nestedTagBelongsToParent', ['First', 'Second']],
+    ['objectArrayParent', ['Second']],
+    ['fewerTagsThanFormals', ['First']],
+    ['nestedTagUnderRecord', ['First']],
+    ['untypedTagTakesSlot', []],
+    ['namelessTagTakesSlot', []],
+    ['nameFirstTagTakesSlot', []],
+    ['argSynonym', ['First']],
+    ['childAfterAnotherTag', []],
+    ['restPattern', []],
+  ] as const)('%s binds the locals of the tag at their formal index', (caller, owners) => {
+    expect(methodTargets(result(), caller).sort(compareCodeUnits)).toEqual(
+      owners.map((owner) => `Method:tag-slots.js:${owner}.ping#0`),
+    );
   });
 });
