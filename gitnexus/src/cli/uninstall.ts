@@ -529,7 +529,9 @@ export const uninstallCommand = async (options?: { force?: boolean }) => {
 
   try {
     const status = await manageReasonixMcp(dryRun ? 'preview' : 'remove');
-    if (status === 'existing' || status === 'removed') {
+    if (status === 'unavailable') {
+      result.skipped.push('Reasonix MCP (Reasonix CLI not on PATH)');
+    } else if (status === 'existing' || status === 'removed') {
       result.removed.push('Reasonix MCP server in user configuration');
     }
   } catch (error) {

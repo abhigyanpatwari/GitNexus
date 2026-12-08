@@ -18,6 +18,7 @@ vi.mock('child_process', () => ({
   // imports execFileSync — the mock must export it or the import throws.
   execFileSync: vi.fn(),
 }));
+vi.mock('node:child_process', () => ({ execFile: execFileMock }));
 
 describe('uninstallCommand', () => {
   let tempHome: string;

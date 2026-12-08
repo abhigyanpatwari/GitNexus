@@ -1,10 +1,11 @@
 import { existsSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { manageReasonixMcp } from '../../src/cli/reasonix-mcp.js';
+import { buildReasonixLauncher, manageReasonixMcp } from '../../src/cli/reasonix-mcp.js';
 
 const { execFile } = vi.hoisted(() => ({ execFile: vi.fn() }));
-vi.mock('child_process', () => ({ execFile }));
+vi.mock('node:child_process', () => ({ execFile }));
 
 const launcher = ['node', '/path with spaces/gitnexus.js', 'mcp'];
 
@@ -44,6 +45,22 @@ describe('Reasonix MCP configuration', () => {
     expect(await manageReasonixMcp('remove')).toBe('absent');
     expect([...servers]).toEqual([['existing-server', ['node', 'existing.mjs']]]);
     expect(existsSync(execFile.mock.calls[0][2].cwd)).toBe(false);
+  });
+
+  it('registers the installed CLI in an npm exec cache as a separate path argument', () => {
+    const cachedPackage = path.join(
+      os.tmpdir(),
+      'npm cache',
+      '_npx',
+      'hash',
+      'node_modules',
+      'gitnexus',
+    );
+    expect(buildReasonixLauncher(path.join(cachedPackage, 'dist', 'cli'))).toEqual([
+      process.execPath,
+      path.join(cachedPackage, 'dist', 'cli', 'index.js'),
+      'mcp',
+    ]);
   });
 
   it('preserves a pre-existing GitNexus command', async () => {

@@ -28,7 +28,7 @@ import { packageVersion } from '../core/package-version.js';
 import { composeWin32Command } from '../core/embeddings/runtime-install.js';
 import { getGlobalDir } from '../storage/repo-manager.js';
 import { writeFileAtomic } from '../storage/fs-atomic.js';
-import { manageReasonixMcp } from './reasonix-mcp.js';
+import { buildReasonixLauncher, manageReasonixMcp } from './reasonix-mcp.js';
 import {
   claudeConfigPaths,
   getEditorTargets,
@@ -1715,8 +1715,7 @@ async function setupReasonix(result: SetupResult): Promise<void> {
         // Reasonix probes the server before saving it. Run the current package
         // directly so a cold npm cache cannot exhaust Reasonix's startup budget
         // and Windows never has to launch an npm batch shim.
-        const cliPath = path.resolve(__dirname, '..', '..', 'dist', 'cli', 'index.js');
-        return [process.execPath, cliPath, 'mcp'];
+        return buildReasonixLauncher(__dirname);
       },
     });
     if (status === 'unavailable') {

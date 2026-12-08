@@ -1,4 +1,4 @@
-import { execFile } from 'child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +9,15 @@ const SERVER = 'gitnexus';
 
 type ReasonixMcpAction = { install: () => string[] } | 'preview' | 'remove';
 type ReasonixMcpResult = 'unavailable' | 'absent' | 'existing' | 'installed' | 'removed';
+
+/** Build separate Node and script arguments so paths with spaces need no shell quoting. */
+export function buildReasonixLauncher(cliDirectory: string): string[] {
+  return [
+    process.execPath,
+    path.resolve(cliDirectory, '..', '..', 'dist', 'cli', 'index.js'),
+    'mcp',
+  ];
+}
 
 /** Use Reasonix's own config editor, with no project config in scope. */
 export async function manageReasonixMcp(action: ReasonixMcpAction): Promise<ReasonixMcpResult> {
