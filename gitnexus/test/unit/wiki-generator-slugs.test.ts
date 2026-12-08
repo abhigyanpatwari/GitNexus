@@ -412,6 +412,33 @@ describe('WikiGenerator saved-tree slug repair on resume', () => {
     expect(await fs.readFile(pagePath, 'utf8')).toBe('# Unrelated notes');
   });
 
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'stops slug repair, moving nothing, when an existing page cannot be read',
+    async () => {
+      getAllFilesMock.mockResolvedValue(['a.ts', 'b.ts', 'c.ts', 'd.ts']);
+      const tree = JSON.stringify([
+        { name: 'Auth (1)', slug: 'auth', files: ['a.ts'] },
+        { name: 'Auth [1]', slug: 'auth', files: ['b.ts'] },
+        { name: 'Bill (1)', slug: 'bill', files: ['c.ts'] },
+        { name: 'Bill [1]', slug: 'bill', files: ['d.ts'] },
+      ]);
+      const treePath = path.join(tmpWikiDir, 'module_tree.json');
+      const unreadable = path.join(tmpWikiDir, 'auth.md');
+      const movable = path.join(tmpWikiDir, 'bill.md');
+      await fs.writeFile(treePath, tree);
+      await fs.writeFile(unreadable, '# Auth [1]');
+      await fs.writeFile(movable, '# Bill [1]');
+      await fs.chmod(unreadable, 0o000);
+
+      await expect(createGenerator({ reviewOnly: true }).run()).rejects.toMatchObject({
+        code: 'EACCES',
+      });
+      expect(await fs.readFile(treePath, 'utf8')).toBe(tree);
+      expect(await fs.readFile(movable, 'utf8')).toBe('# Bill [1]');
+      expect(await fs.readdir(tmpWikiDir)).toHaveLength(3);
+    },
+  );
+
   it('does not reassign an unowned .md file to an empty-slug module', async () => {
     getAllFilesMock.mockResolvedValue(['auth.ts', 'billing.ts']);
     await fs.writeFile(

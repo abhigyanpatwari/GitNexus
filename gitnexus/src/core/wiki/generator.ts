@@ -185,6 +185,12 @@ interface Regrouping {
   changedFiles: string[];
 }
 
+/** A saved page to move to the slug its module was given. */
+interface PageMove {
+  oldPath: string;
+  targetSlug: string;
+}
+
 /** `value` as JSON with every object's keys in name order; arrays keep theirs. */
 const keyOrderFreeJson = (value: unknown): string =>
   JSON.stringify(value, (_key, item: unknown) =>
@@ -1809,37 +1815,44 @@ export class WikiGenerator {
     const groupsToRename = Array.from(byOldSlugKey.entries()).filter(([, claimants]) =>
       claimants.some((node) => node.slug !== oldSlugs.get(node)),
     );
-    await Promise.all(
+    // Read every page before moving any: an unreadable page must stop the
+    // repair while the tree on disk and every page are still as they were.
+    const plans = await Promise.all(
       groupsToRename.map(([oldSlugKey, claimants]) =>
-        this.renameClaimantGroup(oldSlugKey, claimants, oldSlugs),
+        this.planClaimantGroup(oldSlugKey, claimants, oldSlugs),
       ),
     );
+    await plans
+      .flat()
+      .reduce(
+        (chain, move) => chain.then(() => this.movePageIfFree(move.oldPath, move.targetSlug)),
+        Promise.resolve(),
+      );
   }
 
-  private async renameClaimantGroup(
+  private async planClaimantGroup(
     oldSlugKey: string,
     claimants: ModuleTreeNode[],
     oldSlugs: Map<ModuleTreeNode, string>,
-  ): Promise<void> {
+  ): Promise<PageMove[]> {
     const rawOldSlugs = [...new Set(claimants.map((node) => oldSlugs.get(node) ?? ''))];
-    await rawOldSlugs.reduce(
-      (chain, rawOldSlug) =>
-        chain.then(() => this.renameClaimantFile(rawOldSlug, oldSlugKey, claimants)),
-      Promise.resolve(),
+    const moves = await Promise.all(
+      rawOldSlugs.map((rawOldSlug) => this.planClaimantMove(rawOldSlug, oldSlugKey, claimants)),
     );
+    return moves.filter((move): move is PageMove => move !== null);
   }
 
-  private async renameClaimantFile(
+  private async planClaimantMove(
     rawOldSlug: string,
     oldSlugKey: string,
     claimants: ModuleTreeNode[],
-  ): Promise<void> {
+  ): Promise<PageMove | null> {
     const oldPath = path.join(this.wikiDir, `${rawOldSlug}.md`);
     const firstLine = await this.readFirstLine(oldPath);
-    if (firstLine === null) return;
+    if (firstLine === null) return null;
 
     const targetSlug = this.resolveMovedPageSlug(firstLine, oldSlugKey, claimants);
-    if (targetSlug) await this.movePageIfFree(oldPath, targetSlug);
+    return targetSlug ? { oldPath, targetSlug } : null;
   }
 
   private resolveMovedPageSlug(
@@ -1853,12 +1866,14 @@ export class WikiGenerator {
     return owner.slug.toLowerCase() === oldSlugKey ? null : owner.slug;
   }
 
+  /** The first line of a page, or null when there is no such page. Any other failure propagates. */
   private async readFirstLine(filePath: string): Promise<string | null> {
     try {
       const content = await fs.readFile(filePath, 'utf-8');
       return content.split(/\r?\n/, 1)[0];
-    } catch {
-      return null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
     }
   }
 
