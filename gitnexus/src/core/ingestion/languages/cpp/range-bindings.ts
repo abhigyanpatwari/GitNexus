@@ -15,7 +15,8 @@ import { logger } from '../../../logger.js';
  *
  * Strategy: find the range source's nearest declaration (a local declared
  * before the loop, a declaration in an enclosing if / switch / while / for /
- * range-for header, a parameter of an enclosing function or lambda, a data
+ * range-for header, a parameter of an enclosing function or lambda, a lambda
+ * init-capture (which shadows the outer name without a written type), a data
  * member of the enclosing class, or a namespace-scope variable), extract the
  * last template argument of its type as the element type, and inject a
  * typeBinding for the loop variable on the loop's own block scope. When that
@@ -297,7 +298,31 @@ function declaredTypeIn(scope: TsNode, inner: TsNode, name: string): DeclaredTyp
     return at(loopVariable ?? headerVariableType(scope, name, inner.startIndex));
   }
   if (!FUNCTION_LIKE_TYPES.has(scope.type)) return undefined;
-  return at(parameterType(scope, name)) ?? outOfLineMemberType(scope, name);
+  return (
+    at(parameterType(scope, name)) ??
+    at(lambdaInitCaptureType(scope, inner, name)) ??
+    outOfLineMemberType(scope, name)
+  );
+}
+
+/** An init-capture declares a new, deduced local in the lambda body. */
+function lambdaInitCaptureType(scope: TsNode, inner: TsNode, name: string): string | undefined {
+  if (scope.type !== 'lambda_expression') return undefined;
+  const body = scope.childForFieldName('body');
+  if (body === null || inner.startIndex < body.startIndex) return undefined;
+  const captures = scope.childForFieldName('captures');
+  if (captures === null) return undefined;
+  for (let i = 0; i < captures.childCount; i++) {
+    const capture = captures.child(i);
+    if (
+      capture?.type === 'lambda_capture_initializer' &&
+      capture.childForFieldName('left')?.text === name
+    ) {
+      // Like an auto local, stop lookup rather than bind to the outer name.
+      return '';
+    }
+  }
+  return undefined;
 }
 
 /**
