@@ -4,8 +4,12 @@
  * by a sibling nested function. */
 import type { CaptureMatch } from 'gitnexus-shared';
 import { swiftArraySpelling, mentionsSwiftTypeParameter } from './array-spelling.js';
-import { swiftInitializerType } from './binding-initializer.js';
-import { isSameNameOptionalBinding } from './optional-index.js';
+import {
+  conditionBindingType,
+  conditionInitializer,
+  swiftInitializerType,
+} from './binding-initializer.js';
+import { isSameNameOptionalBinding } from './condition-binders.js';
 import type { ParameterInfo } from '../../method-types.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
@@ -237,6 +241,9 @@ function bindingValue(
   if (capture || owner.childForFieldName('name')?.id === parent?.id) {
     const value = (capture ? parent : owner).childForFieldName('value');
     if (value) return initializerBinding(identifier, value, collectionType);
+  }
+  if (conditionInitializer(identifier)) {
+    return patternType(conditionBindingType(identifier)?.text ?? '?');
   }
   return elementBinding(identifier, owner, collectionType);
 }

@@ -970,11 +970,13 @@ func ifLetTypedGenericIndex(_ l: Array<User>?, _ o: [Address]?) {
         drops: ['main.swift:235'],
       },
       {
+        // Swift 6.4.3 runs this and prints `address.save`: `l` is the `[Address]`
+        // that `o` unwraps to, not the `Array<User>?` parameter it shadows.
         language: 'swift',
         source: 'ifLetOtherInitGenericIndex',
         member: 'save',
-        targets: [],
-        drops: ['main.swift:239'],
+        targets: ['Function:models.swift:Address.save#0'],
+        drops: [],
       },
       {
         language: 'swift',
@@ -1185,11 +1187,13 @@ print(variadic([Item()]), generic([Guest()]), valid([Item()]), optionalPattern([
         drops: [],
       },
       {
+        // Swift 6.4.3 prints `Guest`: `if case let xs? = other` unwraps the
+        // `Array<Guest>?` that `other` holds.
         language: 'swift',
         source: 'optionalPattern',
         member: 'marker',
-        targets: [],
-        drops: ['main.swift:11'],
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
       },
       {
         language: 'swift',
@@ -1378,6 +1382,49 @@ print(items.count)
     },
     rows: [
       { language: 'swift', source: 'add', member: 'append', targets: [], drops: ['main.swift:6'] },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    // `main.swift` compiles and runs with Swift 6.4.3. `invalid.swift` is rejected
+    // ("value of optional type 'Address?' must be unwrapped"), so its call is no edge.
+    files: {
+      'main.swift': `struct User { func marker() { print("user.marker") } }
+struct Address { func marker() { print("address.marker") } }
+func ifLet(_ xs: [User?], _ other: [Address]?) { if let xs = other { xs[0].marker() } }
+func ifLetGeneric(_ xs: Array<User?>, _ other: Array<Address>?) { if let xs = other { xs[0].marker() } }
+func guardLet(_ xs: [User?], _ other: [Address]?) { guard let xs = other else { return }; xs[0].marker() }
+func ifCase(_ xs: [User?], _ other: [Address]?) { if case let xs? = other { xs[0].marker() } }
+func outerStill(_ xs: [User?], _ other: [Address]?) { if let other = other { xs[0]?.marker(); other[0].marker() } }
+func sameName(_ xs: [User?]?) { if let xs = xs { xs[0]?.marker() } }
+ifLet([nil], [Address()]); ifLetGeneric([nil], [Address()]); guardLet([nil], [Address()]); ifCase([nil], [Address()])
+outerStill([User()], [Address()]); sameName([User()])
+`,
+      'invalid.swift': `func mirrored(_ xs: [User], _ other: [Address?]?) { if let xs = other { xs[0].marker() } }
+`,
+    },
+    rows: [
+      ...['ifLet', 'ifLetGeneric', 'guardLet', 'ifCase'].map((source) => ({
+        language: 'swift',
+        source,
+        member: 'marker',
+        targets: ['Function:main.swift:Address.marker#0'],
+        drops: [],
+      })),
+      {
+        language: 'swift',
+        source: 'sameName',
+        member: 'marker',
+        targets: ['Function:main.swift:User.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'mirrored',
+        member: 'marker',
+        targets: [],
+        drops: ['invalid.swift:1'],
+      },
     ],
   },
   {
