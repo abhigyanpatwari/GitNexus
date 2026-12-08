@@ -4952,6 +4952,50 @@ async def standalone():
   });
 
   describe('consumer extraction — graph-first (Strategy A)', () => {
+    it.each([false, true])(
+      'loads a constructor-owned request with per-file fallback %s',
+      async (fallback) => {
+        const filePath = 'client.js';
+        const uid = 'Constructor:client.js:Client.constructor';
+        fs.writeFileSync(
+          path.join(tmpDir, filePath),
+          "export class Client { constructor() { this.ready = fetch('/api/users'); } }",
+        );
+        const rows = async (query: string) => {
+          if (query.includes("'FETCHES'"))
+            return [
+              {
+                fileId: 'File:client.js',
+                filePath,
+                routeId: 'Route:GET /api/users',
+                routePath: '/api/users',
+                fetchReason: `fetch-url-match|site:0:0:GET:${uid}`,
+              },
+            ];
+          if (fallback && query.includes('UNWIND $filePaths'))
+            throw new Error('use the single-file query');
+          return query.includes('MATCH (sym:Constructor)')
+            ? [
+                {
+                  uid,
+                  filePath,
+                  name: 'constructor',
+                  startLine: 0,
+                  endLine: 0,
+                  labels: ['Constructor'],
+                },
+              ]
+            : [];
+        };
+        const contracts = await extractor.extract(rows, tmpDir, makeRepo(tmpDir));
+        expect(contracts.find((c) => c.role === 'consumer')).toMatchObject({
+          contractId: 'http::GET::/api/users',
+          symbolName: 'constructor',
+          symbolUid: uid,
+        });
+      },
+    );
+
     it('extracts consumers from FETCHES graph edges, resolved to the containing fn', async () => {
       const dir = path.join(tmpDir, 'graph-consumers');
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });

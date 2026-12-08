@@ -83,69 +83,29 @@ function orderGraphContractRows(rows: Record<string, unknown>[]): Record<string,
     .map(({ row }) => row);
 }
 
-// Function/Method/CodeElement symbols (with line spans) in a file, addressed by
-// repo-relative path so the source-scan paths — which have a path but no graph
-// `fileId` — can resolve the symbol CONTAINING an HTTP call by line-span
-// containment. Matched by `filePath` rather than a File-[DEFINES]->sym edge so
-// it also reaches methods nested in classes (Java/Kotlin), where the File
-// defines the class and the class defines the method. (Exported, with
-// CONTAINING_FILES_QUERY, so integration tests can compare the two against a
-// real LadybugDB.)
-//
-// No ORDER BY: on a connection with more than one execution thread the engine
-// returns the UNION ALL branches, and the rows inside one branch, in an order
-// that changes from call to call. `ord` is the row's scan offset in its node
-// table; orderFileSymbols sorts on it, so the resolvers never see that order.
-export const CONTAINING_QUERY = `
-MATCH (sym:Function)
-WHERE sym.filePath = $filePath AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
-RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
-       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
-       offset(id(sym)) AS ord
-UNION ALL
-MATCH (sym:Method)
-WHERE sym.filePath = $filePath AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
-RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
-       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
-       offset(id(sym)) AS ord
-UNION ALL
-MATCH (sym:CodeElement)
-WHERE sym.filePath = $filePath AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
-RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
-       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
-       offset(id(sym)) AS ord`;
+// Keep the historical ordering for fallback by name or span. A persisted site
+// can also name a Constructor by ID. Both query shapes must read the same tables.
+const SYMBOL_LABEL_ORDER = ['Function', 'Method', 'CodeElement', 'Constructor'];
 
-// CONTAINING_QUERY for many files in one query. `filePath` has no index, so
-// each CONTAINING_QUERY scans the three node tables to find one file's rows.
-// Joining the tables to the unwound path list is a hash join in the engine:
-// one scan per table whatever the length of the list, and only the listed
-// files' rows come back. (`sym.filePath IN $filePaths` is a LIST_CONTAINS
-// filter instead, which walks the whole list for every scanned row.) The paths
-// must be distinct, or a file's rows repeat.
-export const CONTAINING_FILES_QUERY = `
-UNWIND $filePaths AS fp MATCH (sym:Function)
-WHERE sym.filePath = fp AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
+function containingQuery(batch: boolean): string {
+  const match = batch ? 'UNWIND $filePaths AS fp MATCH' : 'MATCH';
+  const file = batch ? 'fp' : '$filePath';
+  return SYMBOL_LABEL_ORDER.map(
+    (label) => `
+${match} (sym:${label})
+WHERE sym.filePath = ${file} AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
 RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
        sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
-       offset(id(sym)) AS ord
-UNION ALL
-UNWIND $filePaths AS fp MATCH (sym:Method)
-WHERE sym.filePath = fp AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
-RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
-       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
-       offset(id(sym)) AS ord
-UNION ALL
-UNWIND $filePaths AS fp MATCH (sym:CodeElement)
-WHERE sym.filePath = fp AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
-RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
-       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
-       offset(id(sym)) AS ord`;
+       offset(id(sym)) AS ord`,
+  ).join('\nUNION ALL');
+}
 
-const SYMBOL_LABEL_ORDER = ['Function', 'Method', 'CodeElement'];
+export const CONTAINING_QUERY = containingQuery(false);
+export const CONTAINING_FILES_QUERY = containingQuery(true);
 
 /**
  * One file's symbol rows in a fixed order: Function rows, then Method, then
- * CodeElement, each by scan offset. That is the order a single-thread
+ * CodeElement and Constructor, each by scan offset. That is the order a single-thread
  * CONTAINING_QUERY returns. resolveSymbolByName takes the first name match and
  * resolveContainingSymbol the first of two equal spans, so without this the
  * winner of such a tie would depend on the engine's row order and on which
