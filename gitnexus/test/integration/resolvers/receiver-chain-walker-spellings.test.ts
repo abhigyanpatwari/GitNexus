@@ -1040,6 +1040,152 @@ func localOptChained() {
   {
     language: SupportedLanguages.Swift,
     files: {
+      // Positive review cases (all compile under Swift 6.4.3).
+      'main.swift': `struct Item {
+    func marker() {}
+    func ready() -> Bool { true }
+}
+enum Box { case some([Item]) }
+func parenOpt(_ xs: [Item?]) { (xs[0])?.marker() }
+func parenBang(_ xs: [Item?]) { (xs[0])!.marker() }
+func condList(_ xs: [Item]?) { if let xs, xs[0].ready() { xs[0].marker() } }
+func closureShadow(_ xs: [Item?], _ rows: [[Item]]) { rows.forEach { xs in xs[0].marker() } }
+func switchCase(_ xs: [Item?], _ e: Box) {
+    switch e {
+    case .some(let xs): xs[0].marker()
+    }
+}
+func pairedDecl(_ _xs: [Item?]) {
+    let xs = [Item()], decoy: [Item?] = []
+    _ = decoy.count
+    xs[0].marker()
+}
+func plainOpt(_ xs: [Item?]) { xs[0]?.marker() }
+func plainBang(_ xs: [Item?]) { xs[0]!.marker() }
+func guardOpt(_ xs: [Item]?) {
+    guard let xs else { return }
+    xs[0].marker()
+}
+func nonOptional(_ xs: [Item]) { xs[0].marker() }
+parenOpt([Item()])
+parenBang([Item()])
+condList([Item()])
+closureShadow([Item()], [[Item()]])
+switchCase([Item()], .some([Item()]))
+pairedDecl([Item()])
+plainOpt([Item()])
+plainBang([Item()])
+guardOpt([Item()])
+nonOptional([Item()])
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'parenOpt',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'parenBang',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'condList',
+        member: 'ready',
+        targets: ['Function:main.swift:Item.ready#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'condList',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'closureShadow',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'switchCase',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'pairedDecl',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'plainOpt',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'plainBang',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'guardOpt',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'nonOptional',
+        member: 'marker',
+        targets: ['Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      // Negative review case: swiftc rejects unwrapped element inside loop despite nested helper binding.
+      'main.swift': `struct Item { func marker() {} }
+func helperInLoop(xs: Array<Item?>) {
+    for _ in [0] {
+        xs[0].marker()
+        func helper() { let xs = 1; _ = xs }
+        helper()
+    }
+}
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'helperInLoop',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:4'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
       'main.swift': `struct Item { func marker() -> String { "Item" } }
 struct Guest { func marker() -> String { "Guest" } }
 extension Array { func marker() -> String { "Array" } }
