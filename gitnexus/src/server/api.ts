@@ -56,7 +56,7 @@ import { assertReadOnlyFtsCrashSafe } from '../core/lbug/sidecar-recovery.js';
 import { isValidQueryParams } from '../core/lbug/query-params.js';
 import { NODE_TABLES, type GraphNode, type GraphRelationship } from 'gitnexus-shared';
 import { searchFTSFromLbug } from '../core/search/bm25-index.js';
-import { hybridSearch } from '../core/search/hybrid-search.js';
+import { classifySearchConfidence, hybridSearch } from '../core/search/hybrid-search.js';
 import { ftsDegradedWarning, redactPaths } from '../core/search/fts-indexes.js';
 import {
   checkoutIsDirectory,
@@ -1558,6 +1558,25 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             );
           };
 
+          const annotateBm25 = (rows: any[]) =>
+            rows.map((r: any, i: number) => {
+              const bm25Score = typeof r.bm25Score === 'number' ? r.bm25Score : r.score;
+              return {
+                ...r,
+                rank: r.rank ?? i + 1,
+                sources: ['bm25'] as const,
+                bm25Score,
+                ...classifySearchConfidence({
+                  query,
+                  filePath: r.filePath ?? '',
+                  sources: ['bm25'],
+                  name: r.name,
+                  label: r.label,
+                  bm25Score,
+                }),
+              };
+            });
+
           if (mode === 'semantic') {
             if (!semanticReady) {
               return {
@@ -1567,22 +1586,35 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             }
             searchResults = await semanticLane(executeQuery, query, limit);
             // Normalize semantic results to HybridSearchResult shape
-            searchResults = searchResults.map((r: any, i: number) => ({
-              ...r,
-              score: r.score ?? 1 - (r.distance ?? 0),
-              rank: i + 1,
-              sources: ['semantic'],
-            }));
+            searchResults = searchResults.map((r: any, i: number) => {
+              let semanticScore = r.score;
+              if (typeof r.semanticScore === 'number') {
+                semanticScore = r.semanticScore;
+              } else if (typeof r.distance === 'number') {
+                semanticScore = 1 - r.distance;
+              }
+              return {
+                ...r,
+                score: r.score ?? 1 - (r.distance ?? 0),
+                rank: i + 1,
+                sources: ['semantic'],
+                semanticScore,
+                ...classifySearchConfidence({
+                  query,
+                  filePath: r.filePath ?? '',
+                  sources: ['semantic'],
+                  name: r.name,
+                  label: r.label,
+                  semanticScore,
+                }),
+              };
+            });
           } else if (mode === 'bm25') {
             const ftsResponse = await searchFTSFromLbug(query, limit, undefined, ftsDisabledReason);
             ftsAvailable = ftsResponse.ftsAvailable;
             ftsQueryErrors = ftsResponse.nonBenignErrors ?? [];
             ftsMissingIndexes = ftsResponse.missingIndexes ?? [];
-            searchResults = ftsResponse.results.map((r: any, i: number) => ({
-              ...r,
-              rank: i + 1,
-              sources: ['bm25'],
-            }));
+            searchResults = annotateBm25(ftsResponse.results);
           } else {
             // hybrid (default)
             if (semanticReady) {
@@ -1607,7 +1639,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
               ftsAvailable = ftsResponse.ftsAvailable;
               ftsQueryErrors = ftsResponse.nonBenignErrors ?? [];
               ftsMissingIndexes = ftsResponse.missingIndexes ?? [];
-              searchResults = ftsResponse.results;
+              searchResults = annotateBm25(ftsResponse.results);
             }
           }
 

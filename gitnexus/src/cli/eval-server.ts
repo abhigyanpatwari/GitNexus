@@ -54,6 +54,7 @@ import { logger } from '../core/logger.js';
 import { cliInfo, cliWarn, cliError } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
 import { formatSymbolLine } from './format-symbol.js';
+import { formatConfidenceTag, type SearchConfidence } from '../core/search/hybrid-search.js';
 import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 import { MCP_REFRESH_TOOL, resolveMcpRefreshMode } from '../mcp/refresh-policy.js';
 import { RegistryAmbiguousTargetError } from '../storage/repo-manager.js';
@@ -613,6 +614,15 @@ export function formatQueryResult(result: any): string {
     return 'No matching execution flows found. Try a different search term or use grep.';
   }
 
+  const formatConfidenceSuffix = (row: {
+    confidence?: SearchConfidence;
+    matchType?: string;
+  }): string => {
+    if (!row.confidence) return '';
+    const tag = formatConfidenceTag(row.confidence);
+    return row.matchType ? ` ${tag} ${row.matchType}` : ` ${tag}`;
+  };
+
   lines.push(`Found ${processes.length} execution flow(s):\n`);
 
   for (let i = 0; i < processes.length; i++) {
@@ -623,7 +633,7 @@ export function formatQueryResult(result: any): string {
     const procSymbols = symbols.filter((s: any) => s.process_id === p.id);
     for (const s of procSymbols.slice(0, 6)) {
       const loc = s.startLine ? `:${s.startLine}` : '';
-      lines.push(`   ${s.type} ${s.name} → ${s.filePath}${loc}`);
+      lines.push(`   ${s.type} ${s.name} → ${s.filePath}${loc}${formatConfidenceSuffix(s)}`);
     }
     if (procSymbols.length > 6) {
       lines.push(`   ... and ${procSymbols.length - 6} more`);
@@ -634,7 +644,7 @@ export function formatQueryResult(result: any): string {
   if (defs.length > 0) {
     lines.push(`Standalone definitions:`);
     for (const d of defs.slice(0, 8)) {
-      lines.push(formatSymbolLine(d.type, d.name, d.filePath));
+      lines.push(`${formatSymbolLine(d.type, d.name, d.filePath)}${formatConfidenceSuffix(d)}`);
     }
     if (defs.length > 8) lines.push(`  ... and ${defs.length - 8} more`);
   }
