@@ -49,10 +49,25 @@ const JSDOC_ALIAS = new RegExp(
   'gu',
 );
 
+/**
+ * The binding list of each `@import … from '…'` tag: the text between the tag
+ * and the first `from` that is followed by a quote. A tag ends at the next `@`.
+ * Scanned tag by tag, so the cost stays linear in the comment's length.
+ */
+export function* jsDocImportBindings(text: string): Iterable<string> {
+  for (const tag of text.matchAll(/@import\s/gu)) {
+    const rest = text.slice(tag.index + tag[0].length);
+    const nextTag = rest.indexOf('@');
+    const scope = nextTag < 0 ? rest : rest.slice(0, nextTag);
+    const from = /\sfrom\s+['"]/u.exec(scope);
+    if (from) yield scope.slice(0, from.index).trim();
+  }
+}
+
 function* jsDocArrayNames(text: string): Iterable<string> {
   for (const [, name] of text.matchAll(JSDOC_ALIAS)) yield name;
   // @import introduces the local name after "as", or the original name if unaliased.
-  for (const [, bindings] of text.matchAll(/@import\s+([^@]*?)\s+from\s+['"]/gu)) {
+  for (const bindings of jsDocImportBindings(text)) {
     for (const [, name] of bindings.matchAll(/\b(ReadonlyArray|Array)\b(?=\s*(?:[,}]|$))/gu)) {
       yield name;
     }
@@ -89,14 +104,35 @@ const TEMPLATE_PARAMETERS = new RegExp(
   'gu',
 );
 
+/**
+ * Join the continuation lines of a JSDoc block: from a line break, through the
+ * indentation, to the leading `*` and one following space becomes one space.
+ * Whitespace before the line break stays, as does whitespace without a `*`.
+ */
+export function joinJsDocLines(text: string): string {
+  return text.replace(/(\s+)(\*\s?)?/gu, (match: string, space: string, star?: string) => {
+    const lineBreak = space.indexOf('\n');
+    return star === undefined || lineBreak < 0 ? match : `${space.slice(0, lineBreak)} `;
+  });
+}
+
+/** Split a comma-separated list, dropping only the whitespace around each comma. */
+export function splitCommaList(list: string): string[] {
+  const parts = list.split(',');
+  return parts.map((part, index) => {
+    const start = index === 0 ? part : part.trimStart();
+    return index === parts.length - 1 ? start : start.trimEnd();
+  });
+}
+
 function hasTemplateParameter(node: SyntaxNode, typeNames: ReadonlySet<string>): boolean {
   const doc = node.previousNamedSibling;
   if (doc?.type !== 'comment' || !doc.text.startsWith('/**') || !doc.text.includes('@template')) {
     return false;
   }
-  const text = doc.text.replace(/\n\s*\*\s?/gu, ' ');
+  const text = joinJsDocLines(doc.text);
   for (const [, params] of text.matchAll(TEMPLATE_PARAMETERS)) {
-    if (params.split(/\s*,\s*/u).some((name) => typeNames.has(name))) return true;
+    if (splitCommaList(params).some((name) => typeNames.has(name))) return true;
   }
   return false;
 }
