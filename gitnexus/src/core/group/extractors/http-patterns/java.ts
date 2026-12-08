@@ -54,7 +54,9 @@ import {
   isWebClientReceiver,
   resolveWebClientReceiverBaseUrl,
   joinWebClientBaseAndPath,
+  bindingOfSimpleName,
   collectScopeUriVars,
+  thisFieldOwner,
 } from './java-static-path.js';
 import type { HttpDetection, HttpLanguagePlugin, HttpProjectScan } from './types.js';
 
@@ -1248,6 +1250,20 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       // A final local is read while its scope is still being collected; it hides a constant.
       const local = node.type === 'identifier' ? locals?.get(node.text) : undefined;
       if (local !== undefined) return local;
+      // `this.x` names the field of the class around it, whatever hides the simple name `x`.
+      const own = node.type === 'field_access' ? thisFieldOwner(node) : null;
+      if (own)
+        return getScopeVars(own.owner.namedChildren[0] ?? own.owner, depth).get(own.name) ?? null;
+      // The innermost declaration of a simple name wins: a local, a parameter or a lambda,
+      // catch or loop variable hides a constant field, and only a final variable with a
+      // constant initializer is a constant variable (JLS 4.12.4), which the variable map records.
+      const binding = node.type === 'identifier' ? bindingOfSimpleName(node) : null;
+      if (binding?.kind === 'other-local') return null;
+      if (binding?.kind === 'method-local') {
+        return binding.scope.id === findEnclosingScope(node).id
+          ? (getScopeVars(node, depth).get(node.text) ?? null)
+          : null;
+      }
       const folded = resolveConstant(node);
       if (folded !== null || node.type !== 'identifier') return folded;
       return getScopeVars(node, depth).get(node.text) ?? null;

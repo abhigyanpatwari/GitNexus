@@ -773,6 +773,164 @@ const URI_SCOPE_BOUNDARIES = new Set([
   'lambda_expression',
 ]);
 
+/** Where a simple name is declared, innermost first (JLS 6.4.1: the innermost declaration wins). */
+export type NameBinding =
+  /** A local or parameter of `scope`, a method or constructor, whose value its variable map holds. */
+  | { kind: 'method-local'; scope: Parser.SyntaxNode }
+  /** A lambda, catch, loop, resource or pattern variable, or a local inside a lambda. */
+  | { kind: 'other-local' }
+  | { kind: 'field'; owner: Parser.SyntaxNode };
+
+const METHOD_SCOPES = new Set(['method_declaration', 'constructor_declaration']);
+
+function declaresName(declaration: Parser.SyntaxNode, name: string): boolean {
+  return declaration.namedChildren.some(
+    (child) =>
+      child.type === 'variable_declarator' && child.childForFieldName('name')?.text === name,
+  );
+}
+
+function parameterNames(parameters: Parser.SyntaxNode | null): string[] {
+  if (!parameters) return [];
+  if (parameters.type === 'identifier') return [parameters.text];
+  return parameters.namedChildren.flatMap((parameter) =>
+    parameter.type === 'identifier'
+      ? [parameter.text]
+      : [parameter.childForFieldName('name')?.text ?? parameter.namedChildren.at(-1)?.text ?? ''],
+  );
+}
+
+function hasPatternBinding(scope: Parser.SyntaxNode, name: string): boolean {
+  return (
+    scope
+      .descendantsOfType('instanceof_expression')
+      .some((e) => e.childForFieldName('name')?.text === name) ||
+    scope.descendantsOfType('type_pattern').some((p) => p.namedChildren.at(-1)?.text === name)
+  );
+}
+
+function methodScopeOf(node: Parser.SyntaxNode): Parser.SyntaxNode | null {
+  for (let cur = node.parent; cur; cur = cur.parent) {
+    if (cur.type === 'lambda_expression') return null; // a lambda body has no map of its own
+    if (METHOD_SCOPES.has(cur.type) || cur.type === 'class_declaration') return cur;
+  }
+  return null;
+}
+
+function declaresField(body: Parser.SyntaxNode, name: string): boolean {
+  const members = body.namedChildren.flatMap((child) =>
+    child.type === 'enum_body_declarations' ? child.namedChildren : [child],
+  );
+  return members.some(
+    (member) => member.type === 'field_declaration' && declaresName(member, name),
+  );
+}
+
+type ScopeReader = (
+  parent: Parser.SyntaxNode,
+  node: Parser.SyntaxNode,
+  name: string,
+) => NameBinding | null;
+
+const OTHER_LOCAL: NameBinding = { kind: 'other-local' };
+
+const parametersDeclare = (parent: Parser.SyntaxNode, name: string): boolean =>
+  parameterNames(parent.childForFieldName('parameters')).includes(name);
+
+/** The locals a block declares before `node`; a local inside a lambda has no map. */
+const blockLocal: ScopeReader = (parent, node, name) => {
+  const statements = parent.namedChildren.flatMap((child) =>
+    child.type === 'switch_block_statement_group' ? child.namedChildren : [child],
+  );
+  const declaration = statements.find(
+    (statement) =>
+      statement.type === 'local_variable_declaration' &&
+      statement.startIndex <= node.startIndex &&
+      declaresName(statement, name),
+  );
+  if (!declaration) return null;
+  const scope = methodScopeOf(declaration);
+  return scope ? { kind: 'method-local', scope } : OTHER_LOCAL;
+};
+
+const SCOPE_READERS: Record<string, ScopeReader> = {
+  lambda_expression: (parent, _node, name) =>
+    parametersDeclare(parent, name) || hasPatternBinding(parent, name) ? OTHER_LOCAL : null,
+  method_declaration: (parent, _node, name) => {
+    if (parametersDeclare(parent, name)) return { kind: 'method-local', scope: parent };
+    return hasPatternBinding(parent, name) ? OTHER_LOCAL : null;
+  },
+  block: blockLocal,
+  constructor_body: blockLocal,
+  switch_block: blockLocal,
+  for_statement: (parent, _node, name) =>
+    parent
+      .childrenForFieldName('init')
+      .some((init) => init.type === 'local_variable_declaration' && declaresName(init, name))
+      ? OTHER_LOCAL
+      : null,
+  enhanced_for_statement: (parent, _node, name) =>
+    parent.childForFieldName('name')?.text === name ? OTHER_LOCAL : null,
+  catch_clause: (parent, _node, name) =>
+    parent.namedChildren.some(
+      (child) =>
+        child.type === 'catch_formal_parameter' && child.childForFieldName('name')?.text === name,
+    )
+      ? OTHER_LOCAL
+      : null,
+  try_with_resources_statement: (parent, _node, name) =>
+    (parent.childForFieldName('resources')?.namedChildren ?? []).some(
+      (resource) => resource.childForFieldName('name')?.text === name,
+    )
+      ? OTHER_LOCAL
+      : null,
+};
+SCOPE_READERS.constructor_declaration = SCOPE_READERS.method_declaration;
+
+/** The declaration `parent` contributes for `name` read at `node`, if any. */
+function localDeclaredBy(
+  parent: Parser.SyntaxNode,
+  node: Parser.SyntaxNode,
+  name: string,
+): NameBinding | null {
+  return SCOPE_READERS[parent.type]?.(parent, node, name) ?? null;
+}
+
+/**
+ * Which declaration the simple name `node` reads: a local or parameter, a field of an enclosing
+ * class, or none the file can see (inherited, imported, unknown). A declaration hides every
+ * outer one, so a local never reads a constant of the same name.
+ */
+export function bindingOfSimpleName(node: Parser.SyntaxNode): NameBinding | null {
+  const name = node.text;
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    const local = localDeclaredBy(parent, node, name);
+    if (local) return local;
+    if (TYPE_BODIES.has(parent.type) && declaresField(parent, name))
+      return { kind: 'field', owner: parent };
+  }
+  return null;
+}
+
+/**
+ * The named class whose field `this.<name>` reads, with that name, or null when `this` is not
+ * the instance of a class that declares it (an anonymous class, an enum, an inherited field).
+ */
+export function thisFieldOwner(
+  access: Parser.SyntaxNode,
+): { owner: Parser.SyntaxNode; name: string } | null {
+  const name = thisField(access)?.text;
+  if (!name) return null;
+  for (let parent = access.parent; parent; parent = parent.parent) {
+    if (parent.type !== 'class_body') continue;
+    const owner = parent.parent;
+    return owner?.type === 'class_declaration' && declaresField(parent, name)
+      ? { owner, name }
+      : null;
+  }
+  return null;
+}
+
 function eligibleUriInitializer(
   type: string | null,
   value: Parser.SyntaxNode | null,
@@ -871,7 +1029,8 @@ export function collectScopeUriVars(
     const scanThisAssignments = (node: Parser.SyntaxNode): void => {
       if (node !== scopeNode && node.type === 'class_declaration') return;
       if (node.type === 'assignment_expression') {
-        poison(thisField(node.childForFieldName('left'))?.text);
+        const left = node.childForFieldName('left');
+        poison(left && receiverName(left));
       }
       for (const child of node.namedChildren) scanThisAssignments(child);
     };

@@ -188,3 +188,191 @@ class FinalClient {
     ]);
   });
 });
+
+// A simple name resolves to the innermost declaration in scope (JLS 6.4.1, 6.4): a local variable,
+// parameter, lambda parameter or catch parameter hides a field of the same name, `this.x` always
+// names the field, and a local is in scope only from its declarator on, inside its own block.
+// Only a `final` variable of type String with a constant initializer is a constant variable
+// (JLS 4.12.4). javac 21 ran every row below, with `RestTemplate.getForObject` printing its URL
+// and `case NAME:` accepting exactly the constant variables, and printed the value in `sent`.
+// An extractor that cannot prove a name refuses it, so `expected` may omit a URL javac sends
+// (marked below) but never names one the program does not send.
+interface NameRow {
+  name: string;
+  members?: string;
+  params?: string;
+  body: string;
+  expected: string[];
+  /** What javac's run sends; differs from `expected` only where the extractor must refuse. */
+  sent: string[];
+}
+
+const NAME_ROWS: NameRow[] = [
+  {
+    name: 'a final local hides a constant field',
+    members: 'static final String PATH = "/api/field";',
+    body: 'final String PATH = "/api/local"; restTemplate.getForObject(PATH, String.class);',
+    expected: ['http::GET::/api/local'],
+    sent: ['/api/local'],
+  },
+  {
+    name: 'a non-final local hides a constant field',
+    members: 'static final String PATH = "/api/field";',
+    body: 'String PATH = "/api/plain-local"; restTemplate.getForObject(PATH, String.class);',
+    expected: [],
+    sent: ['/api/plain-local'],
+  },
+  {
+    name: 'a dynamic local hides a constant field',
+    members:
+      'static final String PATH = "/api/field"; static String compute() { return "/api/c"; }',
+    body: 'String PATH = compute(); restTemplate.getForObject(PATH, String.class);',
+    expected: [],
+    sent: ['/api/c'],
+  },
+  {
+    name: 'a parameter hides a constant field',
+    members: 'static final String PATH = "/api/field";',
+    params: ', String PATH',
+    body: 'restTemplate.getForObject(PATH, String.class);',
+    expected: [],
+    sent: ['<argument>'],
+  },
+  {
+    name: 'a lambda parameter hides a constant field',
+    members: 'static final String PATH = "/api/field";',
+    body: 'java.util.function.Consumer<String> c = PATH -> restTemplate.getForObject(PATH, String.class);',
+    expected: [],
+    sent: ['<argument>'],
+  },
+  {
+    name: 'a final local inside a lambda hides a constant field',
+    members: 'static final String PATH = "/api/field";',
+    body: 'Runnable r = () -> { final String PATH = "/api/lambda-local"; restTemplate.getForObject(PATH, String.class); };',
+    expected: [], // javac sends /api/lambda-local: refused, not guessed
+    sent: ['/api/lambda-local'],
+  },
+  {
+    name: 'a loop variable hides a constant field',
+    members: 'static final String PATH = "/api/field";',
+    body: 'for (String PATH : java.util.List.of("/api/each")) restTemplate.getForObject(PATH, String.class);',
+    expected: [],
+    sent: ['/api/each'],
+  },
+  {
+    name: 'a local declared after the use does not hide the field',
+    members: 'static final String PATH = "/api/field";',
+    body: 'restTemplate.getForObject(PATH, String.class); String PATH = "/api/later";',
+    expected: ['http::GET::/api/field'],
+    sent: ['/api/field'],
+  },
+  {
+    name: 'a local of a closed block does not hide the field',
+    members: 'static final String PATH = "/api/field";',
+    body: '{ String PATH = "/api/sibling"; } restTemplate.getForObject(PATH, String.class);',
+    expected: ['http::GET::/api/field'],
+    sent: ['/api/field'],
+  },
+  {
+    name: 'this.x names a final field',
+    members: 'final String fieldUrl = "/api/this-field";',
+    body: 'restTemplate.getForObject(this.fieldUrl, String.class);',
+    expected: ['http::GET::/api/this-field'],
+    sent: ['/api/this-field'],
+  },
+  {
+    name: 'this.x names the field although a local hides the simple name',
+    members:
+      'final String fieldUrl = "/api/this-field"; static String compute() { return "/api/c"; }',
+    body: 'String fieldUrl = compute(); restTemplate.getForObject(this.fieldUrl, String.class); restTemplate.getForObject(fieldUrl, String.class);',
+    expected: ['http::GET::/api/this-field'],
+    sent: ['/api/this-field', '/api/c'],
+  },
+  {
+    name: 'this.x names a final field inside a lambda',
+    members: 'final String fieldUrl = "/api/this-field";',
+    body: 'Runnable r = () -> restTemplate.getForObject(this.fieldUrl, String.class);',
+    expected: ['http::GET::/api/this-field'],
+    sent: ['/api/this-field'],
+  },
+  {
+    name: 'this.x of a non-final field is not a constant',
+    members: 'String mutableUrl = "/api/mutable";',
+    body: 'restTemplate.getForObject(this.mutableUrl, String.class);',
+    expected: [],
+    sent: ['/api/mutable'],
+  },
+  {
+    name: 'this.x of a reassigned field is not a constant',
+    members: 'String mutableUrl = "/api/mutable";',
+    body: 'mutableUrl = "/api/changed"; restTemplate.getForObject(this.mutableUrl, String.class);',
+    expected: [],
+    sent: ['/api/changed'],
+  },
+  {
+    name: 'a field reassigned by its simple name is not a constant',
+    members: 'static final String BASE = "/api"; String built = BASE + "/x";',
+    body: 'built = "/api/other"; restTemplate.getForObject(this.built, String.class); restTemplate.getForObject(built, String.class);',
+    expected: [],
+    sent: ['/api/other', '/api/other'],
+  },
+  {
+    name: 'this.x of a field set from a runtime value is not a constant',
+    members: 'final String computedUrl = compute(); static String compute() { return "/api/c"; }',
+    body: 'restTemplate.getForObject(this.computedUrl, String.class);',
+    expected: [],
+    sent: ['/api/c'],
+  },
+  {
+    name: 'this.x inside an anonymous class names that class, not the outer field',
+    members: 'final String fieldUrl = "/api/outer";',
+    body: 'new Object() { final String fieldUrl = "/api/anon"; void go() { restTemplate.getForObject(this.fieldUrl, String.class); } }.go();',
+    expected: [], // javac sends /api/anon: refused, and never /api/outer
+    sent: ['/api/anon'],
+  },
+];
+
+describe('Java HTTP consumer names follow the scope rules of the language (#1870)', () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-java-names-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  for (const row of NAME_ROWS) {
+    it(row.name, async () => {
+      const dir = path.join(tmpDir, 'row');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/Row.java'),
+        `import org.springframework.web.client.RestTemplate;
+
+class Row {
+  ${row.members ?? ''}
+
+  void run(RestTemplate restTemplate${row.params ?? ''}) {
+    ${row.body}
+  }
+}
+`,
+      );
+      const contracts = await extractHttpContracts(dir);
+      const ids = contracts
+        .filter((c) => c.role === 'consumer')
+        .map((c) => c.contractId)
+        .sort(compareCodeUnits);
+      assert.deepEqual(ids, row.expected);
+      // Never a URL the program does not send.
+      for (const id of ids) {
+        assert.ok(
+          row.sent.some((url) => id.endsWith(url)),
+          `${id} is not among the URLs javac sent: ${row.sent.join(', ')}`,
+        );
+      }
+    });
+  }
+});
