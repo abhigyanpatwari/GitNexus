@@ -156,6 +156,7 @@ export const FUNCTION_NODE_TYPES = [
   // `test/unit/ts-js-function-node-type-lists.test.ts`.
   'generator_function',
   'function_signature',
+  'class_static_block',
 ] as const;
 
 /** Nodes whose `statement_block` child is their BODY, not a nested block.

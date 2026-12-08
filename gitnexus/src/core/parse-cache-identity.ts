@@ -54,6 +54,7 @@ export const PARSE_CACHE_PACKAGE_INPUTS = [
   'node-gyp-build',
   'js-yaml',
   'smol-toml',
+  'fast-xml-parser',
   'glob',
   'minimatch',
   'ignore',

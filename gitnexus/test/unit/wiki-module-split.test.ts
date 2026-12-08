@@ -458,8 +458,6 @@ describe('WikiGenerator module tree for a Gradle module (#1060)', () => {
   });
 
   it('gives no split page the slug of the overview or the empty slug', async () => {
-    // `資料` has no ASCII letter or digit, so its pages' slugs come from their
-    // directories alone.
     const files: Record<string, number> = {};
     for (const i of range(4)) {
       files[`資料/overview/O${i}.md`] = 400;
@@ -468,11 +466,17 @@ describe('WikiGenerator module tree for a Gradle module (#1060)', () => {
 
     const { tree } = await buildTree(files, 500);
 
-    const children = moduleNamed(tree, '資料').children ?? [];
+    const parent = moduleNamed(tree, '資料');
+    expect(parent.slug).toBe('資料');
+    const children = parent.children ?? [];
     expect(children.map((child) => [child.name, child.slug])).toEqual([
-      ['資料 — overview 2', 'overview-2'],
-      ['資料 — 資料 2', '2'],
+      ['資料 — overview', '資料-overview'],
+      ['資料 — 資料', '資料-資料'],
     ]);
+    const slugs = [parent.slug, ...children.map((child) => child.slug)];
+    expect(slugs.every((slug) => slug.length > 0)).toBe(true);
+    expect(slugs).not.toContain('overview');
+    expect(new Set(slugs).size).toBe(slugs.length);
   });
 
   it('numbers a page whose slug another page already has', async () => {
@@ -497,6 +501,42 @@ describe('WikiGenerator module tree for a Gradle module (#1060)', () => {
       ['svc — api_v1 2', 'svc-api-v1-2'],
       ['svc — core 2', 'svc-core-2'],
     ]);
+  });
+
+  it('gives top-level Cyrillic modules unique nonempty slugs', async () => {
+    const { tree } = await buildTree({ 'авторизация/a.ts': 100, 'документация/b.ts': 100 }, 5000);
+
+    expect(tree.map((node) => node.name).sort()).toEqual(['авторизация', 'документация']);
+    const slugs = tree.map((node) => node.slug);
+    expect(slugs.every((slug) => slug.length > 0)).toBe(true);
+    expect(new Set(slugs).size).toBe(2);
+    expect(slugs).not.toContain('');
+  });
+
+  it('gives top-level modules whose names fold to the same slug distinct page slugs', async () => {
+    const { tree } = await buildTree({ 'foo-bar/a.ts': 100, 'foo_bar/b.ts': 100 }, 5000);
+
+    expect(tree).toHaveLength(2);
+    const slugs = tree.map((node) => node.slug);
+    expect(slugs.every((slug) => slug.length > 0)).toBe(true);
+    expect(new Set(slugs).size).toBe(2);
+  });
+
+  it('writes a page file for each non-ASCII module instead of skipping a duplicate empty slug', async () => {
+    const { tree } = await buildTree(
+      { 'авторизация/a.ts': 100, 'документация/b.ts': 100 },
+      5000,
+      false,
+    );
+
+    const wikiDir = path.join(tmpDir, 'storage', 'wiki');
+    const files = await fs.readdir(wikiDir);
+    expect(files).not.toContain('.md');
+    expect(tree).toHaveLength(2);
+    for (const node of tree) {
+      expect(node.slug.length).toBeGreaterThan(0);
+      expect(files).toContain(`${node.slug}.md`);
+    }
   });
 });
 
@@ -566,9 +606,74 @@ describe('WikiGenerator.uniqueModuleName', () => {
     expect(gen.slugify(name).length).toBeLessThan(60);
   });
 
-  it('numbers a name whose slug is empty', async () => {
+  it('numbers a name whose slug is already taken', async () => {
+    const gen = await generator();
+    const taken = new Set([gen.slugify('資料'), 'overview']);
+    const slug = gen.slugify(gen.uniqueModuleName('資料', '—', taken));
+
+    expect(slug.length).toBeGreaterThan(0);
+    expect(slug).not.toBe('資料');
+    expect(slug).not.toBe('overview');
+  });
+
+  it('numbers a punctuation-only page whose slug would be overview', async () => {
+    const gen = await generator();
+    const taken = new Set(['overview']);
+
+    expect(gen.slugify(gen.uniqueModuleName('!!!', 'overview', taken))).toBe('overview-2');
+  });
+});
+
+describe('WikiGenerator.slugify', () => {
+  async function generator(): Promise<GeneratorInternals> {
+    const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
+    return new WikiGenerator('/repo', '/storage', '/lbug', {
+      apiKey: '',
+      baseUrl: '',
+      model: 'test',
+      maxTokens: 1000,
+      temperature: 0,
+      provider: 'openai',
+    }) as unknown as GeneratorInternals;
+  }
+
+  it('keeps Cyrillic letters so a localized module name is not an empty slug', async () => {
     const gen = await generator();
 
-    expect(gen.slugify(gen.uniqueModuleName('資料', '—', new Set(['', 'overview'])))).toBe('2');
+    expect(gen.slugify('Авторизация')).toBe('авторизация');
+    expect(gen.slugify('Документация')).toBe('документация');
+  });
+
+  it('gives distinct non-ASCII names distinct nonempty slugs', async () => {
+    const gen = await generator();
+    const auth = gen.slugify('Авторизация');
+    const docs = gen.slugify('Документация');
+    const cjk = gen.slugify('資料');
+
+    expect(auth.length).toBeGreaterThan(0);
+    expect(docs.length).toBeGreaterThan(0);
+    expect(cjk.length).toBeGreaterThan(0);
+    expect(new Set([auth, docs, cjk]).size).toBe(3);
+  });
+
+  it('falls back to a nonempty filesystem-safe slug when the name has no letters or digits', async () => {
+    const gen = await generator();
+    const dashes = gen.slugify('---');
+    const bangs = gen.slugify('!!!');
+
+    expect(dashes.length).toBeGreaterThan(0);
+    expect(bangs.length).toBeGreaterThan(0);
+    expect(dashes).toBe(gen.slugify('---'));
+    expect(dashes).not.toBe(bangs);
+    expect(dashes).toMatch(/^[a-z0-9-]+$/);
+    expect(bangs).toMatch(/^[a-z0-9-]+$/);
+  });
+
+  it('keeps ASCII slugs stable', async () => {
+    const gen = await generator();
+
+    expect(gen.slugify('API Routes')).toBe('api-routes');
+    expect(gen.slugify('foo_bar')).toBe('foo-bar');
+    expect(gen.slugify('svc-core')).toBe('svc-core');
   });
 });
