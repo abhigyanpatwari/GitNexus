@@ -17,8 +17,14 @@ export function fingerprintIds(ids) {
     .digest('hex');
 }
 
-/** Yield one measurement at a time, rotating the first fixture each round. */
-export function* rotatingSamples(fixtures, lastRound, measure) {
+/**
+ * Yield one completed measurement at a time, rotating the first fixture each round.
+ * @template F, T
+ * @param {F[]} fixtures
+ * @param {number} lastRound
+ * @param {(fixture: F, index: number, round: number) => Promise<T>} measure
+ */
+export async function* rotatingSamples(fixtures, lastRound, measure) {
   for (let round = 0; round <= lastRound; round++) {
     for (let offset = 0; offset < fixtures.length; offset++) {
       const index = (round + offset) % fixtures.length;
