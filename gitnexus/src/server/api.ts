@@ -2183,12 +2183,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     }
     // Same public serializer as `/api/ops` — job ids on the ops feed must not
     // unlock raw repoUrl/repoPath/userinfo through this pre-existing poll.
-    // `repoId` is the public hash `GET /api/repos` already exposes, so the
-    // repo switcher can place a job that only gained a path while running.
-    res.json({
-      ...serializeOpsJob(job, 'analyze'),
-      repoId: job.repoPath ? publicRepoId(job.repoPath) : undefined,
-    });
+    res.json(serializeOpsJob(job, 'analyze'));
   });
 
   // GET /api/analyze/:jobId/progress — SSE stream (shared helper)

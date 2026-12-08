@@ -263,7 +263,9 @@ describe('GET /api/analyze', () => {
     ]);
   });
 
-  it("GET /api/analyze/:jobId includes the job's public repo ID, not its path", () => {
+  // The shared ops serializer adds `repoId` once a job completes, which is
+  // the outcome the switcher's Ready flow looks up.
+  it("GET /api/analyze/:jobId includes a completed job's public repo ID, not its path", () => {
     const jobs = analyzeJobs();
     const job = jobs.createJob({ repoPath: '/tmp/status-repo-id' });
     jobs.updateJob(job.id, { status: 'complete' });
