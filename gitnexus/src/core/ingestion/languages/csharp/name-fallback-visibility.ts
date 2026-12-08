@@ -132,7 +132,7 @@ function compilationSeesType(
     if (projects.inputsUnknown(owner)) return true;
     if (declaredOutsideCompilation(owner, projects, file)) return false;
     const imports = projects.globalUsings(owner);
-    if (!imports || imports.some((item) => targetExposes(item, type))) return true;
+    if (imports?.some((item) => targetExposes(item, type)) ?? true) return true;
   }
   return visibleInSource(start, names, owner, type);
 }

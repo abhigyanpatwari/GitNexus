@@ -145,7 +145,7 @@ async function hasEnclosingProject(root: string): Promise<boolean> {
   while (dir !== path.dirname(dir)) {
     dir = path.dirname(dir);
     const entries = await fs.readdir(dir).catch(() => undefined);
-    if (!entries || entries.some((name) => name.toLowerCase().endsWith('.csproj'))) return true;
+    if (entries?.some((name) => name.toLowerCase().endsWith('.csproj')) ?? true) return true;
   }
   return false;
 }
@@ -193,7 +193,7 @@ async function skippedLinks(dir: string, entries: readonly Dirent[]): Promise<bo
       if (/\.cs$/i.test(name)) return true;
       // A linked directory can supply SDK compile items through its descendants.
       const target = await fs.stat(path.join(dir, name)).catch(() => undefined);
-      return !target || target.isDirectory();
+      return target?.isDirectory() ?? true;
     },
     { concurrency: CSHARP_SCAN_READ_CONCURRENCY },
   );
