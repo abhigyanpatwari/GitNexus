@@ -19,7 +19,7 @@
  * read (lazily, at resolution time), `phpProvider` is fully initialized.
  */
 
-import type { ParsedFile, ReferenceSite } from 'gitnexus-shared';
+import type { ParsedFile, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { decodeReceiverChain, hasRejectedIndexOperand } from '../../utils/receiver-chain-codec.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
@@ -39,7 +39,6 @@ import {
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import type { SymbolDefinition } from 'gitnexus-shared';
 import { phpProvider } from '../php.js';
 import { phpArityCompatibility, phpMergeBindings } from './index.js';
 import {
