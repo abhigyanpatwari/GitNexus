@@ -17,6 +17,8 @@ import { isDev } from '../utils/env.js';
 
 import { logger } from '../../logger.js';
 export interface CobolOutput {
+  /** Paths admitted by this standalone phase, including files with no symbols. */
+  readonly supportedFilePaths: ReadonlySet<string>;
   programs: number;
   paragraphs: number;
   sections: number;
@@ -35,7 +37,7 @@ export const cobolPhase: PipelinePhase<CobolOutput> = {
     const cobolScanned = scannedFiles.filter((f) => isCobolFile(f.path) || isJclFile(f.path));
 
     if (cobolScanned.length === 0) {
-      return { programs: 0, paragraphs: 0, sections: 0 };
+      return { programs: 0, paragraphs: 0, sections: 0, supportedFilePaths: new Set() };
     }
 
     const cobolContents = await readFileContents(
@@ -66,6 +68,7 @@ export const cobolPhase: PipelinePhase<CobolOutput> = {
     }
 
     return {
+      supportedFilePaths: new Set(cobolScanned.map((file) => file.path)),
       programs: cobolResult.programs,
       paragraphs: cobolResult.paragraphs,
       sections: cobolResult.sections,

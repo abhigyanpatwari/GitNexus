@@ -144,6 +144,49 @@ export function projectCliPreparedAnalysis(
       throw new Error(`Invalid graph phase counter: ${key}`);
     stats[key] = value;
   }
+  const coverage = result.stats.parserCoverage;
+  if (coverage !== undefined) {
+    const counts = [
+      coverage.totalFiles,
+      coverage.supportedFiles,
+      coverage.unsupportedFiles,
+      coverage.unavailableParserFiles,
+    ];
+    if (
+      counts.some((value) => !Number.isSafeInteger(value) || value < 0) ||
+      coverage.totalFiles !==
+        coverage.supportedFiles + coverage.unsupportedFiles + coverage.unavailableParserFiles ||
+      !Array.isArray(coverage.unsupportedByExtension) ||
+      !Array.isArray(coverage.unavailableByLanguage)
+    ) {
+      throw new Error('Invalid graph phase parser coverage');
+    }
+    const unsupportedByExtension = coverage.unsupportedByExtension.map(({ extension, count }) => {
+      if (typeof extension !== 'string' || !Number.isSafeInteger(count) || count < 0)
+        throw new Error('Invalid graph phase extension coverage');
+      return { extension, count };
+    });
+    const unavailableByLanguage = coverage.unavailableByLanguage.map(({ language, count }) => {
+      if (typeof language !== 'string' || !Number.isSafeInteger(count) || count < 0)
+        throw new Error('Invalid graph phase language coverage');
+      return { language, count };
+    });
+    if (
+      unsupportedByExtension.reduce((sum, item) => sum + item.count, 0) !==
+        coverage.unsupportedFiles ||
+      unavailableByLanguage.reduce((sum, item) => sum + item.count, 0) !==
+        coverage.unavailableParserFiles
+    )
+      throw new Error('Invalid graph phase coverage breakdown');
+    stats.parserCoverage = {
+      totalFiles: coverage.totalFiles,
+      supportedFiles: coverage.supportedFiles,
+      unsupportedFiles: coverage.unsupportedFiles,
+      unavailableParserFiles: coverage.unavailableParserFiles,
+      unsupportedByExtension,
+      unavailableByLanguage,
+    };
+  }
   for (const key of ['ftsSkipped', 'isPrimaryBranch'] as const) {
     if (result[key] !== undefined && typeof result[key] !== 'boolean')
       throw new Error(`Invalid graph phase flag: ${key}`);

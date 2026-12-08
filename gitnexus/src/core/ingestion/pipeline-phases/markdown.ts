@@ -18,6 +18,8 @@ import { isDev } from '../utils/env.js';
 
 import { logger } from '../../logger.js';
 export interface MarkdownOutput {
+  /** Paths admitted by this standalone phase, including files with no symbols. */
+  readonly supportedFilePaths: ReadonlySet<string>;
   /** Number of markdown sections extracted. */
   sections: number;
   /** Number of cross-links created. */
@@ -37,7 +39,7 @@ export const markdownPhase: PipelinePhase<MarkdownOutput> = {
     const mdScanned = scannedFiles.filter((f) => isIndexedDocumentationPath(f.path));
 
     if (mdScanned.length === 0) {
-      return { sections: 0, links: 0 };
+      return { sections: 0, links: 0, supportedFilePaths: new Set() };
     }
 
     const mdContents = await readFileContents(
@@ -55,6 +57,10 @@ export const markdownPhase: PipelinePhase<MarkdownOutput> = {
       );
     }
 
-    return { sections: mdResult.sections, links: mdResult.links };
+    return {
+      sections: mdResult.sections,
+      links: mdResult.links,
+      supportedFilePaths: new Set(mdScanned.map((file) => file.path)),
+    };
   },
 };

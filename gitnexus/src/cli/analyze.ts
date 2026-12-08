@@ -121,6 +121,15 @@ import { warnIfNpm11NpxRisk } from './resolve-invocation.js';
 const realStderrWrite = process.stderr.write.bind(process.stderr);
 const realStdoutWrite = process.stdout.write.bind(process.stdout);
 
+/** Drain the JSON document before native-handle cleanup force-exits the CLI. */
+const writeAnalyzeJson = (value: unknown): Promise<void> =>
+  new Promise((resolve, reject) => {
+    process.stdout.write(JSON.stringify(value, null, 2) + '\n', (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+
 const writeFatalToStderr = (label: string, err: unknown): void => {
   const isErr = err instanceof Error;
   const message = isErr ? err.message : String(err);
@@ -1063,6 +1072,10 @@ export const analyzeCommand = async (
   // Snapshot before ensureHeap: it records GITNEXUS_HEAP_LIMIT_SOURCE on a
   // kept process, which must not leak into a later programmatic call.
   const envSnap = snapshotAnalyzeEnv();
+  // JSON owns stdout for the whole command, including validation and fast paths.
+  const savedLog = console.log;
+  // eslint-disable-next-line no-console -- intentional stderr routing for JSON stdout
+  if (options?.json) console.log = console.error.bind(console);
 
   // Install fatal handlers before admission so any
   // async error that escapes the try/catch below (#1169) surfaces with
@@ -1080,6 +1093,7 @@ export const analyzeCommand = async (
     await analyzeCommandImpl(inputPath, options, runnerIdentityAtBootstrap);
   } finally {
     restoreAnalyzeEnv(envSnap);
+    if (options?.json) console.log = savedLog;
   }
   // If analyzeCommandImpl returned via a soft `process.exitCode = 1` error path
   // while LadybugDB native handles are still open, the event loop won't drain and
@@ -1786,7 +1800,7 @@ const analyzeCommandImpl = async (
   const origError = console.error.bind(console);
   let barCurrentValue = 0;
   const barLog = (...args: unknown[]) => {
-    process.stdout.write('\x1b[2K\r');
+    if (!options.json) process.stdout.write('\x1b[2K\r');
     origLog(args.map((a) => (typeof a === 'string' ? a : String(a))).join(' '));
     bar.update(barCurrentValue);
   };
@@ -2031,6 +2045,13 @@ const analyzeCommandImpl = async (
       if (options.selfCommit === true && selfCommitSafety) {
         selfCommitContextFiles(repoPath, contextFiles, selfCommitSafety);
       }
+      if (options.json)
+        await writeAnalyzeJson({
+          repoPath,
+          totalTime: ((Date.now() - t0) / 1000).toFixed(1),
+          ...result.stats,
+        });
+      if (options.json) process.exitCode ??= 0;
       // Safe to return without process.exit(0) — the early-return path in
       // runFullAnalysis never opens LadybugDB, so no native handles prevent exit.
       return;
@@ -2046,6 +2067,13 @@ const analyzeCommandImpl = async (
       console.error = origError;
       bar.stop();
       console.log('  FTS indexes repaired successfully\n');
+      if (options.json)
+        await writeAnalyzeJson({
+          repoPath,
+          totalTime: ((Date.now() - t0) / 1000).toFixed(1),
+          ...result.stats,
+        });
+      if (options.json) process.exitCode ??= 0;
       return;
     }
 
@@ -2165,28 +2193,50 @@ const analyzeCommandImpl = async (
       process.exitCode = 1;
       return;
     }
-    console.log(`\n  Repository indexed successfully (${totalTime}s)\n`);
-    console.log(
-      `  ${(s.nodes ?? 0).toLocaleString()} nodes | ${(s.edges ?? 0).toLocaleString()} edges | ${s.communities ?? 0} clusters | ${s.processes ?? 0} flows`,
-    );
-    console.log(`  ${repoPath}`);
+    if (options?.json) {
+      await writeAnalyzeJson({ repoPath, totalTime, ...s });
+    } else {
+      console.log(`\n  Repository indexed successfully (${totalTime}s)\n`);
+      console.log(
+        `  ${(s.nodes ?? 0).toLocaleString()} nodes | ${(s.edges ?? 0).toLocaleString()} edges | ${s.communities ?? 0} clusters | ${s.processes ?? 0} flows`,
+      );
+      if (s.parserCoverage && s.parserCoverage.unsupportedFiles > 0) {
+        const pc = s.parserCoverage;
+        const topExts = pc.unsupportedByExtension
+          .slice(0, 5)
+          .map((e) => `${e.extension}: ${e.count}`);
+        console.log(
+          `  Skipped ${pc.unsupportedFiles} files with unsupported extensions (${topExts.join(', ')}${pc.unsupportedByExtension.length > 5 ? ', ...' : ''})`,
+        );
+      }
+      if (s.parserCoverage && s.parserCoverage.unavailableParserFiles > 0) {
+        const pc = s.parserCoverage;
+        const topLangs = pc.unavailableByLanguage
+          .slice(0, 5)
+          .map((e) => `${e.language}: ${e.count}`);
+        console.log(
+          `  Skipped ${pc.unavailableParserFiles} files with unavailable parsers (${topLangs.join(', ')}${pc.unavailableByLanguage.length > 5 ? ', ...' : ''})`,
+        );
+      }
+      console.log(`  ${repoPath}`);
 
-    // Persistent (non-scrolling) warning when FTS indexing was skipped — the
-    // progress-bar log() that fired mid-run has already scrolled away, so the
-    // degraded-search state must also appear in the final summary (#1161).
-    if (result.ftsSkipped) {
-      // Total switch (#2658 L2 + native-abort/tuple-missing): a new skip
-      // reason must not inherit the network-install remedy.
-      console.log(`\n  ${formatAnalyzeFtsSkipSummary(result.ftsSkipReason)}`);
+      // Persistent (non-scrolling) warning when FTS indexing was skipped — the
+      // progress-bar log() that fired mid-run has already scrolled away, so the
+      // degraded-search state must also appear in the final summary (#1161).
+      if (result.ftsSkipped) {
+        // Total switch (#2658 L2 + native-abort/tuple-missing): a new skip
+        // reason must not inherit the network-install remedy.
+        console.log(`\n  ${formatAnalyzeFtsSkipSummary(result.ftsSkipReason)}`);
+      }
+
+      try {
+        await fs.access(getGlobalRegistryPath());
+      } catch {
+        console.log('\n  Tip: Run `gitnexus setup` to configure MCP for your editor.');
+      }
+
+      console.log('');
     }
-
-    try {
-      await fs.access(getGlobalRegistryPath());
-    } catch {
-      console.log('\n  Tip: Run `gitnexus setup` to configure MCP for your editor.');
-    }
-
-    console.log('');
   } catch (err: unknown) {
     clearInterval(elapsedTimer);
     process.removeListener('SIGINT', sigintHandler);

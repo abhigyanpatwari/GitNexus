@@ -135,6 +135,57 @@ afterEach(() => {
 });
 
 describe('CLI graph phase handoff', () => {
+  it.each(['fresh', 'up-to-date', 'repair'] as const)(
+    'prints one JSON document for %s success',
+    async (kind) => {
+      result.preparedGraph = undefined;
+      result.pipelineResult = undefined;
+      result.alreadyUpToDate = kind === 'up-to-date';
+      result.ftsRepairedOnly = kind === 'repair';
+      result.ftsSkipped = true;
+      result.ftsSkipReason = 'extension-unavailable';
+      mocks.nativeReady.mockReturnValue(kind === 'repair');
+      const writes: string[] = [];
+      vi.spyOn(process.stdout, 'write').mockImplementation((chunk, callback) => {
+        writes.push(String(chunk));
+        if (typeof callback === 'function') callback();
+        return true;
+      });
+      const { analyzeCommand } = await import('../../src/cli/analyze.js');
+      await analyzeCommand(undefined, { json: true });
+      const output = JSON.parse(writes.join(''));
+      expect(output.repoPath).toBe('/repo');
+      expect(output.nodes).toBe(result.stats.nodes);
+      if (kind === 'fresh') expect(process.exit).toHaveBeenCalledWith(0);
+      expect(process.exit).not.toHaveBeenCalledWith(1);
+    },
+  );
+
+  it('round-trips coverage through the existing IPC projection', async () => {
+    const { projectCliPreparedAnalysis, parseCliPreparedAnalysis } =
+      await import('../../src/cli/analyze-phase-ipc.js');
+    const coverage = {
+      totalFiles: 2,
+      supportedFiles: 1,
+      unsupportedFiles: 1,
+      unsupportedByExtension: [{ extension: '.sh', count: 1 }],
+      unavailableParserFiles: 0,
+      unavailableByLanguage: [],
+    };
+    result.stats.parserCoverage = coverage;
+    const message = projectCliPreparedAnalysis(result, '/repo', Date.now());
+    expect(parseCliPreparedAnalysis(message).result.stats.parserCoverage).toEqual(coverage);
+    expect(() =>
+      parseCliPreparedAnalysis({
+        ...message,
+        result: {
+          ...message.result,
+          stats: { ...message.result.stats, parserCoverage: { ...coverage, totalFiles: -1 } },
+        },
+      }),
+    ).toThrow();
+  });
+
   it('announces cancellation readiness before starting graph work', async () => {
     vi.stubEnv('GITNEXUS_ANALYSIS_SUPERVISED', '1');
     vi.stubEnv('GITNEXUS_ANALYSIS_MANUAL_HEAP', '1');

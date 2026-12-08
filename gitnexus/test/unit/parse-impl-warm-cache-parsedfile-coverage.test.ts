@@ -501,6 +501,51 @@ describe('parse-impl warm-cache ParsedFile coverage', () => {
     expect((await run(cache, [file])).reparsedFileCount).toBe(1);
     expect(fs.existsSync(markerPath)).toBe(true);
   });
+  it('keeps parser coverage consistent across cold, mixed and warm replay and file deletion', async () => {
+    const a = writeFile('file0.ts');
+    const b = writeFile('file13.ts');
+    const unsupported = writeFile('run.sh', 'echo hello');
+    const expected = {
+      totalFiles: 3,
+      supportedFiles: 2,
+      unsupportedFiles: 1,
+      unsupportedByExtension: [{ extension: '.sh', count: 1 }],
+      unavailableParserFiles: 0,
+      unavailableByLanguage: [],
+    };
+    const coldCache = newCache();
+    const cold = await run(coldCache, [a, b, unsupported]);
+    expect(cold.reparsedFileCount).toBe(2);
+    expect(cold.parseCacheHitFileCount).toBe(0);
+    expect(cold.parserCoverage).toEqual(expected);
+    await persist(coldCache);
+
+    const changed = writeFile(a.path, 'export const changed = 2;');
+    const mixedCache = await warmCache();
+    const mixed = await run(mixedCache, [changed, b, unsupported]);
+    expect(mixed.reparsedFileCount).toBe(1);
+    expect(mixed.parseCacheHitFileCount).toBe(1);
+    expect(mixed.parserCoverage).toEqual(expected);
+    await persist(mixedCache);
+
+    const warm = await run(await warmCache(), [changed, b, unsupported]);
+    expect(warm.usedWorkerPool).toBe(false);
+    expect(warm.reparsedFileCount).toBe(0);
+    expect(warm.parseCacheHitFileCount).toBe(2);
+    expect(warm.parserCoverage).toEqual(expected);
+
+    fs.rmSync(path.join(repoDir, unsupported.path));
+    const afterDeletion = await run(await warmCache(), [changed, b]);
+    expect(afterDeletion.reparsedFileCount).toBe(0);
+    expect(afterDeletion.parseCacheHitFileCount).toBe(2);
+    expect(afterDeletion.parserCoverage).toEqual({
+      ...expected,
+      totalFiles: 2,
+      unsupportedFiles: 0,
+      unsupportedByExtension: [],
+    });
+  });
+
   it('one file changes while an unchanged member of the same chunk restores', async () => {
     const a = writeFile('file0.ts'),
       b = writeFile('file13.ts'),
