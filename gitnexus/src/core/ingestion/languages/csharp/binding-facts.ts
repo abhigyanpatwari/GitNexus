@@ -3,7 +3,11 @@ import { collectModifierTexts } from '../../field-extractors/configs/helpers.js'
 import type { ExtensionParameter } from './extension-facts.js';
 import { csharpConfig } from '../../field-extractors/configs/csharp.js';
 
+import { canonicalName, isCsharpNativeInteger } from './identifiers.js';
+
 export interface InvocationFacts {
+  /** A null input preserves an implicit conversion whose full signature is unknown. */
+  implicitNativeInputs?: (string | null)[];
   partial?: boolean;
   bases?: readonly string[];
   type?: string;
@@ -19,13 +23,49 @@ export interface InvocationFacts {
 const ACCESS_MODIFIERS = new Set(['private', 'protected', 'internal', 'public']);
 const PARAMETER_MODES = new Set(['in', 'ref', 'out']);
 
-function typeFacts(decl: SyntaxNode): InvocationFacts {
+type ParametersOf = (decl: SyntaxNode) => ExtensionParameter[];
+
+function nativeConversionInput(
+  op: SyntaxNode,
+  name: string,
+  parametersOf: ParametersOf,
+): string | null {
+  const target = canonicalName(op.childForFieldName('type')?.text ?? '');
+  if (
+    target !== name ||
+    !csharpConfig.isStatic(op) ||
+    csharpConfig.extractVisibility(op) !== 'public'
+  )
+    return null;
+  return parametersOf(op)[0]?.type || null;
+}
+
+function implicitNativeInputs(
+  decl: SyntaxNode,
+  parametersOf: ParametersOf,
+): (string | null)[] | undefined {
+  const name = canonicalName(decl.childForFieldName('name')?.text ?? '');
+  if (!isCsharpNativeInteger(name)) return undefined;
+  const body = decl.childForFieldName('body');
+  return body?.namedChildren
+    .filter(
+      (op) =>
+        op.type === 'conversion_operator_declaration' &&
+        op.children.some((c) => c.text === 'implicit'),
+    )
+    .map((op) => nativeConversionInput(op, name, parametersOf));
+}
+
+function typeFacts(decl: SyntaxNode, parametersOf: ParametersOf): InvocationFacts {
   const bases = decl.namedChildren.find((n) => n.type === 'base_list');
   const partial = decl.children.some(
     (child) => child.type === 'partial' || (child.type === 'modifier' && child.text === 'partial'),
   );
+  const inputs = implicitNativeInputs(decl, parametersOf);
   return {
     partial,
+    implicitNativeInputs: inputs,
+    visibility: inputs ? csharpConfig.extractVisibility(decl) : undefined,
     bases: bases?.namedChildren
       .filter((n) => n.type !== 'comment' && n.type !== 'argument_list')
       .map((n) =>
@@ -44,7 +84,7 @@ function getterVisibility(property: SyntaxNode): string | null | undefined {
 
 export function captureInvocationFacts(
   nodes: Record<string, SyntaxNode>,
-  parametersOf: (decl: SyntaxNode) => ExtensionParameter[],
+  parametersOf: ParametersOf,
 ): InvocationFacts | undefined {
   // An enum's underlying integer type is not an inherited member scope.
   if (nodes['@declaration.enum']) return {};
@@ -53,7 +93,7 @@ export function captureInvocationFacts(
     nodes['@declaration.struct'] ??
     nodes['@declaration.interface'] ??
     nodes['@declaration.record'];
-  if (owner) return typeFacts(owner);
+  if (owner) return typeFacts(owner, parametersOf);
   const delegate = nodes['@declaration.delegate'];
   if (delegate) return { parameters: parametersOf(delegate) };
   const decl = nodes['@declaration.property'] ?? nodes['@declaration.method'];

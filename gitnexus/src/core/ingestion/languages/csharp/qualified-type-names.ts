@@ -1,5 +1,10 @@
 import { csharpParameterMode, renderCsharpHeritageType } from './heritage-type-shape.js';
-import { canonicalName, csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
+import {
+  CSHARP_PREDEFINED_TYPE_ALIASES,
+  canonicalName,
+  csharpSystemKeyword,
+  isCsharpReservedTypeKeyword,
+} from './identifiers.js';
 import type { CsharpConstructorProjects } from './constructor-projects.js';
 import type { CsharpResolutionConfig } from './resolution-config.js';
 import type { CsharpParsedImport } from './interpret.js';
@@ -144,6 +149,17 @@ interface Compilation {
   readonly namespaces: Set<string>;
   readonly globals: DirectiveSite[];
 }
+const frameworkPrimitives: Compilation = {
+  types: new Map(
+    Array.from(CSHARP_PREDEFINED_TYPE_ALIASES.values(), (name): [string, SymbolDefinition[]] => [
+      'System.' + name,
+      [],
+    ]),
+  ),
+  namespaces: new Set(['System']),
+  globals: [],
+};
+
 interface DirectiveSite {
   readonly directive: Directive;
   readonly scope: NameScope;
@@ -151,6 +167,7 @@ interface DirectiveSite {
 interface NameSpace {
   readonly local?: Compilation;
   readonly references: readonly Compilation[];
+  readonly framework?: Compilation;
 }
 interface BoundName {
   readonly path: string;
@@ -337,7 +354,7 @@ class CsharpConstructorNames {
     if (this.includeDelegates) addDelegates(compilation, file, scopes);
   }
 
-  private space(owner: Project, alias = 'global'): NameSpace {
+  private space(owner: Project, alias = 'global', framework?: Compilation): NameSpace {
     const references: Compilation[] = [];
     if (owner !== undefined && this.projects) {
       for (const ref of this.projects.references(owner, alias)) {
@@ -345,15 +362,30 @@ class CsharpConstructorNames {
         if (compilation) references.push(compilation);
       }
     }
-    return { local: alias === 'global' ? this.compilations.get(owner) : undefined, references };
+    if (framework && alias === 'global') references.push(framework);
+    return {
+      local: alias === 'global' ? this.compilations.get(owner) : undefined,
+      references,
+      framework,
+    };
   }
 
-  private directiveTarget(site: DirectiveSite, owner: Project): BoundName | null | undefined {
+  private directiveTarget(
+    site: DirectiveSite,
+    owner: Project,
+    framework?: Compilation,
+  ): BoundName | null | undefined {
     const { directive, scope } = site;
     if (directive.kind !== 'alias' && directive.kind !== 'namespace') return undefined;
     if (directive.externalAlias)
       return { path: '', space: this.space(owner, canonicalName(directive.localName)) };
-    return this.lookup(directive.writtenTarget ?? directive.targetRaw, scope, owner, true);
+    return this.lookup(
+      directive.writtenTarget ?? directive.targetRaw,
+      scope,
+      owner,
+      true,
+      framework,
+    );
   }
 
   /**
@@ -380,15 +412,44 @@ class CsharpConstructorNames {
     return types.size === 0 && this.unknownMembership ? undefined : [...types.values()];
   }
 
+  predefinedKeyword(raw: string, start: NameScope): string | undefined {
+    const owners = this.ownersOf(start.file);
+    if (!owners?.length || this.unknownMembership) return undefined;
+    const identities = new Set(owners.map((owner) => this.nativeKeywordIn(raw, start, owner)));
+    return identities.size === 1 ? [...identities][0] : undefined;
+  }
+
+  private nativeKeywordIn(raw: string, start: NameScope, owner: Project): string | undefined {
+    if (owner !== undefined && this.projects?.inputsUnknown(owner)) return undefined;
+    const query: Query = {
+      head: raw,
+      rest: [],
+      space: this.space(owner, 'global', frameworkPrimitives),
+      owner,
+      start,
+      insideDirective: false,
+    };
+    for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
+      const step = this.lookupScope(scope, query);
+      if (!step) continue;
+      const bound = step.result;
+      if (!bound?.types || bound.types !== frameworkPrimitives.types.get(bound.path))
+        return undefined;
+      return csharpSystemKeyword(bound.path);
+    }
+    return raw;
+  }
+
   private lookup(
     raw: string,
     start: NameScope,
     owner: Project,
     insideDirective = false,
+    framework?: Compilation,
   ): BoundName | null | undefined {
     const { alias, rooted, path } = writtenCsharpTypePath(raw);
     const [head, ...rest] = path.split('.');
-    const space = this.space(owner);
+    const space = this.space(owner, 'global', framework);
     if (rooted) return descend({ path: '', space }, [head, ...rest]);
     const query: Query = { alias, head, rest, space, owner, start, insideDirective };
     for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
@@ -429,10 +490,10 @@ class CsharpConstructorNames {
   private viaAlias(
     aliases: readonly DirectiveSite[],
     direct: BoundName | null | undefined,
-    { alias, head, rest, owner }: Query,
+    { alias, head, rest, owner, space }: Query,
   ): BoundName | null | undefined {
     if (aliases.length !== 1 || direct !== undefined) return null;
-    const target = this.directiveTarget(aliases[0], owner);
+    const target = this.directiveTarget(aliases[0], owner, space.framework);
     if (alias !== undefined && target?.types) return null;
     return descend(target, alias === undefined ? rest : [head, ...rest]);
   }
@@ -440,12 +501,12 @@ class CsharpConstructorNames {
   /** The type every namespace import supplies, null when two import different types. */
   private viaImports(
     visible: readonly DirectiveSite[],
-    { head, owner }: Query,
+    { head, owner, space }: Query,
   ): BoundName | null | undefined {
     let imported: BoundName | undefined;
     for (const site of visible) {
       if (site.directive.kind !== 'namespace') continue;
-      const target = this.directiveTarget(site, owner);
+      const target = this.directiveTarget(site, owner, space.framework);
       if (!target || Boolean(target.types) !== Boolean(site.directive.importsMembers)) continue;
       const type = member(target.space, joinName(target.path, head));
       if (type === null) return null;
@@ -504,6 +565,20 @@ export function createCsharpInvocationTypeNames(
   }
   return {
     lookup,
+    predefinedKeyword(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return scope && names.predefinedKeyword(name, scope);
+    },
+    typeParameter(owner: SymbolDefinition, name: string) {
+      for (let scope = owners.get(owner.nodeId); scope; scope = scope.parent) {
+        if (scope.def?.typeParameters?.some((p) => canonicalName(p.name) === name)) return true;
+      }
+      return false;
+    },
+    nested(owner: SymbolDefinition, name: string) {
+      const scope = owners.get(owner.nodeId);
+      return scope && lookup(owner, 'global::' + scope.path + '.' + name);
+    },
     parts(owner: SymbolDefinition) {
       if (!cachedParts.has(owner.nodeId)) {
         const scope = owners.get(owner.nodeId);

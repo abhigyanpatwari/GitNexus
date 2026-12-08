@@ -16,7 +16,12 @@ import {
   type ExtensionArgument,
   type ExtensionParameter,
 } from './extension-facts.js';
-import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import {
+  canonicalName,
+  isCsharpNativeInteger,
+  isCsharpReservedTypeKeyword,
+} from './identifiers.js';
+import { csharpArityCompatibility } from './arity.js';
 import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
 import { matchExtensionArguments, type Fit } from './extension-applicability.js';
 
@@ -197,9 +202,84 @@ function fieldsAtLevel(parts: readonly SymbolDefinition[], ctx: Lookup): Decisio
   return undefined;
 }
 
+function contextualTypeParts(
+  owner: SymbolDefinition,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+) {
+  const names = invocationTypeNames(scopes);
+  if (!names || names.typeParameter(owner, name)) return null;
+  const hierarchy = invocationHierarchy(owner, scopes);
+  for (const [depth, parts] of hierarchy.levels.entries()) {
+    const nested = parts.flatMap((part) => names.nested(part, name) ?? []);
+    if (!nested.length) continue;
+    if (depth && nested.some((type) => invocationFacts(type, scopes)?.visibility !== 'public'))
+      return null;
+    return nested;
+  }
+  return hierarchy.incomplete ? null : names.lookup(owner, name);
+}
+
+function nativeInputFit(
+  parts: readonly SymbolDefinition[],
+  actual: string,
+  scopes: ScopeResolutionIndexes,
+): Fit {
+  if (
+    !parts.every(
+      (type) => type.type === 'Class' || type.type === 'Struct' || type.type === 'Record',
+    )
+  )
+    return 'unknown';
+  const declarations = new Map(parts.map((type) => [type.nodeId, invocationFacts(type, scopes)]));
+  const evidence = [...declarations.values()];
+  if (evidence.length > 1 && evidence.some((facts) => !facts?.partial)) return 'unknown';
+  const conversions = evidence.map((facts) => facts?.implicitNativeInputs);
+  if (conversions.some((types) => !types)) return 'unknown';
+  const inputs = new Set(conversions.flat());
+  if (inputs.has(actual)) return 'yes';
+  return inputs.size ? 'unknown' : 'no';
+}
+
+/** A shadowed native integer spelling denotes the declaration's type. Its
+ * conversions depend on its using alias or on a source conversion operator. */
+function contextualNativeFit(
+  method: SymbolDefinition,
+  params: readonly ExtensionParameter[],
+  part: SymbolDefinition,
+  ctx: Lookup,
+): Fit | undefined {
+  if (!params.some((p) => isCsharpNativeInteger(p.type.replace(/\?$/u, '')))) return undefined;
+  if (
+    ctx.site.arity !== undefined &&
+    csharpArityCompatibility(method, { arity: ctx.site.arity }) === 'incompatible'
+  )
+    return 'no';
+  const param = params[0];
+  const arg = ctx.args[0];
+  if (params.length !== 1 || ctx.args.length !== 1 || !isCsharpReservedTypeKeyword(arg.type))
+    return 'unknown';
+  if (param.mode || arg.mode || param.variadic || !isCsharpNativeInteger(param.type))
+    return 'unknown';
+  if (method.typeParameters?.some((p) => canonicalName(p.name) === param.type)) return 'unknown';
+  if (arg.name && arg.name !== param.name) return 'no';
+  const parts = contextualTypeParts(part, param.type, ctx.scopes);
+  if (parts === null) return 'unknown';
+  if (parts?.length) return nativeInputFit(parts, arg.type, ctx.scopes);
+  const keyword = invocationTypeNames(ctx.scopes)?.predefinedKeyword(part, param.type);
+  if (!keyword) return 'unknown';
+  return matchExtensionArguments(ctx.args, [{ ...param, type: keyword }], {
+    caller: ctx.site.inScope,
+    declaration: declaringScope(part) ?? ctx.site.inScope,
+    scopes: ctx.scopes,
+  }).fit;
+}
+
 function methodFit(method: SymbolDefinition, part: SymbolDefinition, ctx: Lookup): Fit {
-  if (!ctx.acceptsMethod(method)) return 'no';
   const params = invocationFacts(method, ctx.scopes)?.parameters;
+  const contextual = params && contextualNativeFit(method, params, part, ctx);
+  if (contextual) return contextual;
+  if (!ctx.acceptsMethod(method)) return 'no';
   if (!params) return 'unknown';
   return matchExtensionArguments(ctx.args, params, {
     caller: ctx.site.inScope,
