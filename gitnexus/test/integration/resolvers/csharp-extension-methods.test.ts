@@ -739,6 +739,8 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
   },
 );
 
+const describeCsharp = describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp));
+
 const CANDIDATES = `namespace Model {
     public class Parent { }
     public class Ticket : Parent {
@@ -947,7 +949,7 @@ const REJECTED_ROWS: readonly ExpectedCall[] = [
 
 // Roslyn compiles the positive callers together. Each rejected line was also
 // compiled separately because a lexical overflow can mask later diagnostics.
-describe.each([
+describeCsharp.each([
   { owner: 'Calls', content: REVIEW_CALLS, rows: COMPILING_ROWS },
   { owner: 'Rejected', content: REJECTED, rows: REJECTED_ROWS },
 ])('C# extension applicability in $owner', ({ owner, content, rows }) => {
@@ -984,7 +986,7 @@ const DEEP_PROGRAM = [
   `public class DeepCall { public int Repeat(Depth${DEPTH - 1} x) => x.Mark() + x.Mark() + x.Mark() + x.Mark(); }`,
 ].join('\n');
 
-describe('C# extension lookup cost', () => {
+describeCsharp('C# extension lookup cost', () => {
   let lookups = 0;
   let copiedAncestors = 0;
   let fieldScopeWalks = 0;
