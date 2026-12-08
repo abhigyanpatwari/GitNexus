@@ -261,6 +261,8 @@ namespace Lib {
         public class Primary(int n) { public int Value => n; }
         public class Count { public Count(int n) {} }
         public class Many { public Many(int[] values) {} }
+        public class Any { public Any(object value) {} }
+        public class Pick { public Pick(object value) {} public Pick(int[] values) {} }
     }
 }
 namespace Client {
@@ -272,6 +274,11 @@ namespace Client {
         public object ArrayMismatch() => new Many(1);
         public object TypedArray(int[] ns) => new Many(ns);
         public object WrongArray(string[] text) => new Many(text);
+        public object ArrayAsObject(int[] ns) => new Any(ns);
+        public object MatrixAsObject(int[,] ns) => new Any(ns);
+        public object ReferenceArrayAsObject(Variables[] vs) => new Any(vs);
+        public object ExactArray(int[] ns) => new Pick(ns);
+        public object OtherArray(string[] text) => new Pick(text);
     }
 }`,
   });
@@ -279,10 +286,20 @@ namespace Client {
     ['TypedParameter', 'Count'],
     ['PrimaryParameter', 'Primary'],
     ['TypedArray', 'Many'],
+    ['ArrayAsObject', 'Any'],
+    ['MatrixAsObject', 'Any'],
+    ['ReferenceArrayAsObject', 'Any'],
   ])('constructs %s', (method, type) => {
     expect(calls.targetsOf(`Method:Types.cs:Variables.${method}#1`)).toEqual([
       `Constructor:Types.cs:${type}.${type}#1`,
     ]);
+  });
+  // The array overload wins for int[]; string[] has no conversion to int[] but converts to object.
+  it.each([
+    ['ExactArray', 'Constructor:Types.cs:Pick.Pick#1~int[]'],
+    ['OtherArray', 'Constructor:Types.cs:Pick.Pick#1~object'],
+  ])('picks the overload for %s', (method, target) => {
+    expect(calls.targetsOf(`Method:Types.cs:Variables.${method}#1`)).toEqual([target]);
   });
   it.each([
     ['WrongPrimary', 0],

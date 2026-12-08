@@ -25,12 +25,18 @@ function vectorConversion(actual: string, formal: string): Match {
   return from === to || (from === 'string' && to === 'object') ? 'applicable' : 'inapplicable';
 }
 
+/** Every array type, whatever its rank or element type, converts to object. */
+function isArrayType(type: string): boolean {
+  return /\[,*\]$/u.test(type);
+}
+
 function conversion(actual: string, formal: string): Match {
   if (!actual) return 'unknown';
   if (formal.endsWith('[]')) return vectorConversion(actual, formal);
   if (!isCsharpReservedTypeKeyword(formal)) return 'unknown';
   if (actual === 'null')
     return formal === 'object' || formal === 'string' ? 'applicable' : 'inapplicable';
+  if (formal === 'object' && isArrayType(actual)) return 'applicable';
   if (!isCsharpReservedTypeKeyword(actual)) return 'unknown';
   if (actual === formal || formal === 'object' || hasImplicitNumericConversion(actual, formal))
     return 'applicable';
