@@ -346,6 +346,12 @@ export type UnqualifiedCallResolution =
       readonly commonReturnSource?: SymbolDefinition;
     };
 
+export interface ConstructorCallSite {
+  readonly site: ReferenceSite;
+  readonly scopes: ScopeResolutionIndexes;
+  readonly constructorsOf: (owner: SymbolDefinition) => readonly SymbolDefinition[];
+}
+
 /** A bound type may be split across declarations or constructed in several compilations. */
 export type QualifiedConstructorResult =
   | readonly (readonly SymbolDefinition[])[]
@@ -1312,6 +1318,7 @@ export interface ScopeResolver {
     readonly callerScope?: ScopeId;
     readonly workspaceParsedFiles: readonly ParsedFile[];
     readonly rawQualifiedName: string;
+    readonly call?: ConstructorCallSite;
     readonly resolutionConfig?: unknown;
   }) => QualifiedConstructorResult | undefined;
 

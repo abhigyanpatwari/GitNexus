@@ -563,7 +563,7 @@ const CSHARP_SCOPE_QUERY = `
 
 (object_creation_expression
   type: (generic_name
-    (identifier) @reference.name)) @reference.call.constructor
+    (identifier) @reference.name) @reference.qualified-name) @reference.call.constructor
 
 (object_creation_expression
   type: (qualified_name) @reference.call.constructor.qualified) @reference.call.constructor

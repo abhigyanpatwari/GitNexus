@@ -327,6 +327,11 @@ export function emitFreeCallFallback(
           ? options.resolveQualifiedConstructor?.({
               callerParsed: parsed,
               callerScope: site.inScope,
+              call: {
+                site,
+                scopes,
+                constructorsOf: (owner) => explicitConstructors(owner, workspaceIndex, scopes),
+              },
               workspaceParsedFiles: parsedFiles,
               rawQualifiedName: site.rawQualifiedName ?? site.name,
               resolutionConfig: options.resolutionConfig,

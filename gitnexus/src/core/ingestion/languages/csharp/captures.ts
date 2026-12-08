@@ -74,6 +74,52 @@ const CSHARP_CALLABLE_CAPTURE_OPTIONS = {
   },
 } as const;
 
+const simpleTypeConstraints = new Set(['class', 'struct']);
+const constructionModifiers = new Set([
+  'public',
+  'private',
+  'protected',
+  'internal',
+  'file',
+  'static',
+  'abstract',
+]);
+const constructionDeclarations = new Set([
+  'class_declaration',
+  'interface_declaration',
+  'struct_declaration',
+  'record_declaration',
+  'enum_declaration',
+  'constructor_declaration',
+]);
+
+/** Keep the declaration facts needed at a construction site across worker/cache boundaries. */
+function captureConstructionModifiers(
+  grouped: Record<string, Capture>,
+  owner?: SyntaxNode | null,
+): void {
+  if (!owner || !constructionDeclarations.has(owner.type)) return;
+  const modifiers = owner.namedChildren
+    .filter((child) => child.type === 'modifier' && constructionModifiers.has(child.text))
+    .map((child) => child.text);
+  if (
+    owner.namedChildren.some(
+      (clause) =>
+        clause.type === 'type_parameter_constraints_clause' &&
+        clause.namedChildren.some(
+          (constraint) =>
+            constraint.type === 'type_parameter_constraint' &&
+            !simpleTypeConstraints.has(constraint.firstChild?.type ?? ''),
+        ),
+    )
+  )
+    modifiers.push('other generic constraints');
+  if (modifiers.length) {
+    const tag = '@declaration.value-namespace-restrictions';
+    grouped[tag] = syntheticCapture(tag, owner, JSON.stringify(modifiers));
+  }
+}
+
 function shouldEmitReadMember(memberNode: SyntaxNode): boolean {
   const parent = memberNode.parent;
   if (parent === null) return true;
@@ -200,6 +246,7 @@ export function emitCsharpScopeCaptures(
     // registry can narrow overloads (C# relies heavily on this). Mirrors
     // Python's captures.ts pattern — one anchor per match, so we find
     // the first tag that matches.
+    captureConstructionModifiers(grouped, nodeMap['@declaration.name']?.parent);
     const formals = nodeMap['@declaration.type-parameters'];
     if (formals?.parent && !grouped['@declaration.method']) {
       const constraints = csharpNullableConstraints(formals.parent);
