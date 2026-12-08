@@ -17,6 +17,12 @@ const wrapperSourceFile = existsSync(join(SOURCE, 'src', providerWrapper))
   : 'core/ingestion/route-extractors/fetch-wrapper.ts';
 const SETTINGS = JSON.parse(readFileSync(join(__dirname, 'baseline.json'), 'utf8'));
 const FILE = 'bench.ts';
+const frameworkProvider = 'core/ingestion/languages/typescript/framework-constant-paths.ts';
+const frameworkCollector = 'core/ingestion/route-extractors/framework-route-facts.ts';
+// Historical baselines implemented the production extractor directly in the collector.
+const frameworkExtractor = existsSync(join(SOURCE, 'src', frameworkProvider))
+  ? frameworkProvider
+  : frameworkCollector;
 const hash = (identities) =>
   createHash('sha256')
     .update([...identities].sort().join('\n'))
@@ -62,7 +68,8 @@ function sourceMetadata() {
     `src/${wrapperSourceFile}`,
     'src/core/ingestion/languages/typescript/fetch-url-base.ts',
     'src/core/ingestion/route-extractors/fetch-wrapper-index.ts',
-    'src/core/ingestion/route-extractors/framework-route-facts.ts',
+    `src/${frameworkCollector}`,
+    `src/${frameworkProvider}`,
     'src/core/ingestion/route-extractors/lexical-bindings.ts',
     'src/core/ingestion/pipeline-phases/routes.ts',
   ];
@@ -298,7 +305,7 @@ async function main() {
     import('tree-sitter-typescript'),
     load('core/ingestion/languages/typescript.ts'),
     load('core/ingestion/scope-extractor-bridge.ts'),
-    load('core/ingestion/route-extractors/framework-route-facts.ts'),
+    load(frameworkExtractor),
     load('core/ingestion/route-extractors/framework-route-resolver.ts'),
     import(
       pathToFileURL(join(SOURCE, '../gitnexus-shared/src/scope-resolution/position-index.ts')).href

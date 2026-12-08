@@ -26,6 +26,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import path from 'path';
+import { declaresExpressFour } from './express-route-version.js';
 import { createRequire } from 'node:module';
 import type Parser from 'tree-sitter';
 
@@ -65,6 +66,7 @@ export interface NodeWorkspacePackage {
 }
 
 export interface NodeWorkspacePackages {
+  readonly expressFourDirs?: ReadonlySet<string>;
   /** Package name (`@repo/utils`, `utils`) -> that package. */
   readonly byName: ReadonlyMap<string, NodeWorkspacePackage>;
   /** Nearest package.json controls module format, including unnamed and non-workspace packages. */
@@ -78,13 +80,19 @@ const SCAN_MAX_DEPTH = 24;
 interface PackageFormatFrontier {
   readonly repoRoot: string;
   readonly roots: ReadonlySet<string>;
-  readonly declarations: Map<string, boolean | null>;
+  readonly declarations: Map<string, UnscannedPackage | null>;
   readonly cacheLimit: number;
+}
+
+/** What the nearest manifest of a directory beyond the scan says about its files. */
+interface UnscannedPackage {
+  readonly esm: boolean;
+  readonly expressFour: boolean;
 }
 const formatsBeyondScan = new WeakMap<NodeWorkspacePackages, PackageFormatFrontier>();
 
 /** Mirrors the directory walk: read only a regular, in-repo manifest and skip absent inputs. */
-function readUnscannedPackageFormat(repoRoot: string, directory: string): boolean | null {
+function readUnscannedPackage(repoRoot: string, directory: string): UnscannedPackage | null {
   const manifest = path.join(repoRoot, directory, 'package.json');
   try {
     const fd = openSync(
@@ -99,7 +107,9 @@ function readUnscannedPackageFormat(repoRoot: string, directory: string): boolea
       const entry = lstatSync(manifest, { bigint: true });
       if (!entry.isFile() || entry.dev !== opened.dev || entry.ino !== opened.ino) return null;
       const contents = JSON.parse(readFileSync(fd, 'utf8'));
-      return contents && typeof contents === 'object' ? contents.type === 'module' : null;
+      return contents && typeof contents === 'object'
+        ? { esm: contents.type === 'module', expressFour: declaresExpressFour(contents) }
+        : null;
     } finally {
       closeSync(fd);
     }
@@ -108,7 +118,10 @@ function readUnscannedPackageFormat(repoRoot: string, directory: string): boolea
   }
 }
 
-function formatBeyondScan(directory: string, frontier: PackageFormatFrontier): boolean | null {
+function packageBeyondScan(
+  directory: string,
+  frontier: PackageFormatFrontier,
+): UnscannedPackage | null {
   if (!directory || path.isAbsolute(directory)) return null;
   const ancestors = [directory];
   let dir = directory;
@@ -128,15 +141,15 @@ function formatBeyondScan(directory: string, frontier: PackageFormatFrontier): b
     return null;
 
   for (const candidate of ancestors) {
-    let format = frontier.declarations.get(candidate);
-    if (format === undefined) {
-      format = readUnscannedPackageFormat(frontier.repoRoot, candidate);
+    let declared = frontier.declarations.get(candidate);
+    if (declared === undefined) {
+      declared = readUnscannedPackage(frontier.repoRoot, candidate);
       if (frontier.declarations.size >= frontier.cacheLimit) {
         frontier.declarations.delete(frontier.declarations.keys().next().value!);
       }
-      frontier.declarations.set(candidate, format);
+      frontier.declarations.set(candidate, declared);
     }
-    if (format !== null) return format;
+    if (declared !== null) return declared;
   }
   return null;
 }
@@ -146,8 +159,8 @@ export function nodePackageIsEsm(file: string, packages?: NodeWorkspacePackages 
   if (!packages?.packageModules) return false;
   const frontier = formatsBeyondScan.get(packages);
   if (frontier) {
-    const format = formatBeyondScan(path.posix.dirname(file), frontier);
-    if (format !== null) return format;
+    const declared = packageBeyondScan(path.posix.dirname(file), frontier);
+    if (declared !== null) return declared.esm;
   }
   let directory = file;
   for (;;) {
@@ -155,6 +168,22 @@ export function nodePackageIsEsm(file: string, packages?: NodeWorkspacePackages 
     directory = slash === -1 ? '' : directory.slice(0, slash);
     const esm = packages.packageModules.get(directory);
     if (esm !== undefined || !directory) return esm === true;
+  }
+}
+
+/** The package of the factory import owns the router, including when a client re-exports it. */
+export function importsExpressFour(file: string, resolutionConfig: unknown): boolean {
+  const config = resolutionConfig as { nodeWorkspacePackages?: NodeWorkspacePackages } | undefined;
+  const packages = config?.nodeWorkspacePackages;
+  if (!packages?.expressFourDirs) return false;
+  const frontier = formatsBeyondScan.get(packages);
+  const declared = frontier && packageBeyondScan(path.posix.dirname(file), frontier);
+  if (declared) return declared.expressFour;
+  let dir = file;
+  for (;;) {
+    const slash = dir.lastIndexOf('/');
+    dir = slash < 0 ? '' : dir.slice(0, slash);
+    if (!dir || packages.packageModules?.has(dir)) return packages.expressFourDirs.has(dir);
   }
 }
 
@@ -662,19 +691,22 @@ async function loadWorkspacePackageSnapshot(
   // standalone lookup without a source inventory needs the on-demand frontier afterwards.
   const capture = {
     ...frontier,
-    declarations: new Map<string, boolean | null>(),
+    declarations: new Map<string, UnscannedPackage | null>(),
     cacheLimit: Infinity,
   };
   const directories = new Set<string>();
   for (const file of options.filePaths) {
     if (/\.[jt]sx?$/i.test(file)) directories.add(path.posix.dirname(file));
   }
-  for (const directory of directories) formatBeyondScan(directory, capture);
+  for (const directory of directories) packageBeyondScan(directory, capture);
   const packageModules = new Map(packages.packageModules);
-  for (const [directory, format] of capture.declarations) {
-    if (format !== null) packageModules.set(directory, format);
+  const expressFourDirs = new Set(packages.expressFourDirs);
+  for (const [directory, declared] of capture.declarations) {
+    if (declared === null) continue;
+    packageModules.set(directory, declared.esm);
+    if (declared.expressFour) expressFourDirs.add(directory);
   }
-  return { byName: packages.byName, packageModules };
+  return { byName: packages.byName, packageModules, expressFourDirs };
 }
 
 function cachedWorkspacePackages(repoRoot: string): Promise<NodeWorkspacePackages | null> {
@@ -749,12 +781,14 @@ async function loadNodeWorkspacePackagesUncached(
   const scope = await loadWorkspaceScope(repoRoot);
   const byName = new Map<string, NodeWorkspacePackage>();
   const packageModules = new Map<string, boolean>();
+  const expressFourDirs = new Set<string>();
   const unscanned = new Set<string>();
   for await (const entry of workspaceManifests(repoRoot, unscanned)) {
     if (!entry) continue;
     const { dir, manifest } = entry;
     const relDir = repoRelativeDir(repoRoot, dir);
     packageModules.set(relDir, manifest.type === 'module');
+    if (declaresExpressFour(manifest)) expressFourDirs.add(relDir);
     // A manifest outside the declared workspace supplies its format but is not addressable.
     if (!admits(scope, relDir)) continue;
     const pkg = await readManifest(manifest, repoRoot, dir);
@@ -764,7 +798,7 @@ async function loadNodeWorkspacePackagesUncached(
 
   if (!packageModules.has('') && (await inheritsEsmPackage(repoRoot))) packageModules.set('', true);
   if (unscanned.size > 0) {
-    const packages = { byName, packageModules };
+    const packages = { byName, packageModules, expressFourDirs };
     formatsBeyondScan.set(packages, {
       repoRoot: await fs.realpath(repoRoot),
       roots: unscanned,
@@ -774,6 +808,15 @@ async function loadNodeWorkspacePackagesUncached(
     });
     return packages;
   }
+  return completeWorkspacePackages(byName, packageModules, expressFourDirs);
+}
+
+function completeWorkspacePackages(
+  byName: Map<string, NodeWorkspacePackage>,
+  packageModules: Map<string, boolean>,
+  expressFourDirs: Set<string>,
+): NodeWorkspacePackages | null {
+  if (expressFourDirs.size) return { byName, packageModules, expressFourDirs };
   if ([...packageModules.values()].includes(true)) return { byName, packageModules };
   return byName.size === 0 ? null : { byName };
 }

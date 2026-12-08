@@ -7,7 +7,7 @@ import {
   JAVASCRIPT_HTTP_PLUGIN,
 } from '../../../src/core/group/extractors/http-patterns/node.js';
 import { runProjectScan } from '../../helpers/run-project-scan.js';
-import { resolveJsImport } from '../../../src/core/ingestion/route-extractors/js-const-resolver.js';
+import { resolveJsImport } from '../../../src/core/ingestion/languages/typescript/js-const-resolver.js';
 import { normalizeRepoRelPath } from '../../../src/core/group/extractors/http-route-extractor.js';
 import type { HttpDetection } from '../../../src/core/group/extractors/http-patterns/types.js';
 
@@ -81,6 +81,21 @@ const API_ROUTES = `
 `;
 
 describe('JS/TS HTTP consumer resolution', () => {
+  it('decodes escapes in both table values and interpolated consumer paths', async () => {
+    const src = [
+      String.raw`const PATHS = { ITEMS: '/api\x2fwidgets' };`,
+      "const BASE = '/service';",
+      'axios.get(PATHS.ITEMS);',
+      'axios.get(`${BASE}\\u002Fuser\\x73`);',
+    ].join('\n');
+    const detections = await scanRepo({ 'src/client.ts': src }, 'src/client.ts');
+    expect(
+      consumers(detections)
+        .map(({ path }) => path)
+        .sort(),
+    ).toEqual(['/api/widgets', '/service/users']);
+  });
+
   it('resolves a configured client and a table path imported from other files', async () => {
     const detections = await scanRepo(
       {

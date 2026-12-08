@@ -1,17 +1,29 @@
 import { describe, expect, it } from 'vitest';
+import { Router } from 'express';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
 import JavaScript from 'tree-sitter-javascript';
 import path from 'node:path';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { createTempDirPool } from '../helpers/temp-dir-pool.js';
+import { typescriptScopeResolver } from '../../src/core/ingestion/languages/typescript/scope-resolver.js';
 import {
   typescriptProvider,
   javascriptProvider,
 } from '../../src/core/ingestion/languages/typescript.js';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
-import { extractFrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-facts.js';
+import { extractFrameworkRouteFacts } from '../../src/core/ingestion/languages/typescript/framework-constant-paths.js';
 import { resolveFrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-resolver.js';
+import { loadNodeWorkspacePackages } from '../../src/core/ingestion/languages/typescript/workspace-packages.js';
+import {
+  declaresExpressFour,
+  rangeIsExpressFour,
+} from '../../src/core/ingestion/languages/typescript/express-route-version.js';
 import { composeFrameworkRoutePaths } from '../../src/core/ingestion/route-extractors/framework-route-paths.js';
 import type { FrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-types.js';
+
+const CRLF = String.fromCharCode(13, 10);
+const LF = String.fromCharCode(10);
 
 function facts(source: string, filePath = 'server.ts') {
   const parser = new Parser();
@@ -154,6 +166,611 @@ function handler() {} function other() {}`);
     `import express from 'express'; let r = express.Router(); for (r of replacements) {}`,
   ])('declines erased or conflicting provenance: %s', (setup) => {
     expect(urls(`${setup} r.get('/unsafe', handler);`)).toEqual([]);
+  });
+
+  it('folds route paths written through the same file’s module constants', () => {
+    expect(
+      urls(`
+      import express from 'express'; const app = express();
+      export const USERS = '/api/users';
+      const BASE = '/api/v1';
+      const PATHS = { ORDERS: '/api/orders', ADMIN: { AUDIT: '/api/admin/audit' } } as const;
+      const NESTED = BASE + '/nested';
+      app.get(USERS, handler);
+      app.post(BASE + '/items', handler);
+      app.put(\`\${BASE}/items/:id\`, handler);
+      app.delete(PATHS.ORDERS, handler);
+      app.get(PATHS.ADMIN.AUDIT, handler);
+      app.patch(NESTED, handler);
+      // Leaf reads and type-only queries do not let the table escape.
+      logger.info(PATHS.ORDERS, PATHS.ADMIN.AUDIT);
+      export type Path = (typeof PATHS)[keyof typeof PATHS];
+    `).sort(),
+    ).toEqual([
+      'DELETE /api/orders',
+      'GET /api/admin/audit',
+      'GET /api/users',
+      'PATCH /api/v1/nested',
+      'POST /api/v1/items',
+      'PUT /api/v1/items/:id',
+    ]);
+  });
+
+  // Runtime/extraction parity: for each table literal, read the member the
+  // route uses at runtime, then require the extractor to emit exactly that path
+  // (plain tables) or nothing at all (every shape the flattener cannot model).
+  it.each([
+    ['{ A: "/plain" }', 'T.A', true],
+    ['{ N: { A: "/nested" } }', 'T.N.A', true],
+    ['{ "A": "/quoted" }', 'T.A', true],
+    ['{ A: "/plain" } as const', 'T.A', true],
+    ['{ A: "/stale", get A() { return "/actual"; } }', 'T.A', false],
+    ['{ N: { A: "/stale", get A() { return "/actual"; } } }', 'T.N.A', false],
+    ['{ get A() { return "/getter-only"; } }', 'T.A', false],
+    ['{ A: "/stale", ["A"]: "/computed" }', 'T.A', false],
+    ['{ A: "/first", A: "/second" }', 'T.A', false],
+    ['{ A: "/own", __proto__: { B: "/proto" } }', 'T.A', false],
+    ['{ A: "/stale", ...{ A: "/spread" } }', 'T.A', false],
+  ] as const)('matches runtime for the table %s read as %s', (table, read, folds) => {
+    const runtime = new Function(`const T = ${table.replace(/ as const$/, '')}; return ${read};`)();
+    expect(typeof runtime).toBe('string');
+    const emitted = urls(`import express from 'express'; const app = express();
+      const T = ${table};
+      app.get(${read}, handler);`);
+    expect(emitted).toEqual(folds ? [`GET ${runtime}`] : []);
+  });
+
+  it('keeps a table whose leaves are only read, including inside loops and patterns', () => {
+    expect(
+      urls(`import express from 'express'; const app = express();
+      const T = { A: '/a', B: '/b' };
+      for (const x of [T.A]) {}
+      for (const k in { [T.B]: 1 }) {}
+      const { x = T.A } = {};
+      const [y = T.B] = [];
+      f({ a: T.A }, [T.B]);
+      app.get(T.A, handler);
+      app.post(T.B, handler);`).sort(),
+    ).toEqual(['GET /a', 'POST /b']);
+  });
+
+  // A constant must read exactly as the same literal would, escapes included.
+  it.each([
+    ['a unicode escape', String.raw`'/a\u002Fb'`],
+    ['a braced unicode escape', String.raw`'/caf\u{e9}'`],
+    ['a hex escape', String.raw`'/x\x2Dy'`],
+    ['an escaped quote', String.raw`'/it\'s'`],
+    ['an escape-only template', '`/t\\u0061b`'],
+  ])('decodes %s in a constant path exactly as the literal does', (_label, literal) => {
+    const direct = urls(`import express from 'express'; const app = express();
+      app.get(${literal}, handler);`);
+    expect(direct).toHaveLength(1);
+    expect(
+      urls(`import express from 'express'; const app = express();
+      const P = ${literal};
+      app.get(P, handler);`),
+    ).toEqual(direct);
+  });
+
+  it('decodes escapes in the static pieces of an interpolated constant path', () => {
+    // Plain string so the escapes reach the parsed source undecoded.
+    const source = [
+      "import express from 'express'; const app = express();",
+      "const BASE = '/api';",
+      "const T = { USERS: '/us\\u0065rs' };",
+      'app.get(`${BASE}\\u002Fv1${T.USERS}`, handler);',
+      "app.post(BASE + '\\x2Fitems', handler);",
+    ].join('\n');
+    expect(source).toContain('\\u002F');
+    expect(urls(source).sort()).toEqual(['GET /api/v1/users', 'POST /api/items']);
+  });
+
+  it('folds consts derived from a trusted table, at any depth', () => {
+    expect(
+      urls(`import express from 'express'; const app = express();
+      const T = { A: '/a' };
+      const P = T.A;
+      const Q = P + '/q';
+      const R = ${'`'}${'$'}{Q}/r${'`'};
+      app.get(P, handler);
+      app.post(Q, handler);
+      app.put(R, handler);`).sort(),
+    ).toEqual(['GET /a', 'POST /a/q', 'PUT /a/q/r']);
+  });
+
+  // A quoted key containing `.` must not collide with the nested path it spells.
+  it.each([
+    ['{ A: { B: "/actual" }, "A.B": "/wrong" }', 'T.A.B'],
+    ['{ "A.B": "/wrong", A: { B: "/actual" } }', 'T.A.B'],
+    ['{ "A.B": "/dotted", A: { C: "/other" } }', 'T.A.C'],
+  ] as const)('reads nested members of %s by structure, not by dotted text', (table, read) => {
+    const runtime = new Function(`const T = ${table}; return ${read};`)();
+    expect(
+      urls(`import express from 'express'; const app = express();
+      const T = ${table};
+      app.get(${read}, handler);`),
+    ).toEqual([`GET ${runtime}`]);
+  });
+
+  // Exact CRLF source: a template's cooked value turns each CRLF into LF.
+  it.each([
+    ['an interpolated route path', 'app.get(`${BASE}/a' + CRLF + 'b`, handler);'],
+    ['an interpolated const', 'const P = `${BASE}/a' + CRLF + 'b`; app.get(P, handler);'],
+  ])('normalizes CRLF in %s exactly as the runtime does', (_label, route) => {
+    const source = [
+      "import express from 'express'; const app = express();",
+      "const BASE = '/api';",
+      route,
+    ].join(CRLF);
+    expect(source).toContain(CRLF);
+    const runtime = new Function("const BASE = '/api'; return `${BASE}/a" + CRLF + 'b`;')();
+    expect(runtime).toBe('/api/a' + LF + 'b');
+    expect(urls(source)).toEqual([`GET ${runtime}`]);
+  });
+
+  it('keeps a string constant that contains ${…} exactly as its literal would', () => {
+    const literal = urls(`import express from 'express'; const app = express();
+      app.get('/files/\${name}', handler);`);
+    expect(literal).toHaveLength(1);
+    expect(
+      urls(`import express from 'express'; const app = express();
+      const FILES = '/files/\${name}';
+      app.get(FILES, handler);`),
+    ).toEqual(literal);
+  });
+
+  it('requires every operand of a provider path to have a known string value', () => {
+    const calls = [
+      "const BASE = '/safe';",
+      "app.get('/num/' + 2, h);",
+      'app.get(`/bool/${true}`, h);',
+      "app.get(`/choice/${BASE ? 'yes' : 'no'}`, h);",
+      'app.get(`${BASE}${`/inner/${false}`}`, h);',
+      "app.get(`${BASE}${'/all' + '/known'}`, h);",
+    ].join('\n');
+    for (const setup of [
+      "import express from 'express'; const app = express();",
+      "import { Hono } from 'hono'; const app = new Hono();",
+    ]) {
+      expect(urls(setup + calls)).toEqual(['GET /safe/all/known']);
+    }
+  });
+
+  it('compares table keys and binding uses by their runtime names', () => {
+    const body = String.raw`
+      const D = { A: '/live', \u0041: '/other' };
+      app.get(D.A, other);
+      app.get('/live', live);
+      const W = { A: '/write-old' }; \u0057.A = '/write-real';
+      app.get(W.A, other);
+      const E = { A: '/alias-old' }; const alias = \u0045; alias.A = '/alias-real';
+      app.get(E.A, other);
+      const K = { \u{41}: '/safe-key' }; app.get(K.A, live);
+      const \u0052 = '/written'; app.get(\u0052, live); app.get(R + '/read', live);
+      const P = '/outer'; { const \u0050 = '/inner'; app.get(P, other); }
+      function live() {} function other() {}
+    `;
+    const entries = routes("import express from 'express'; const app = express();" + body);
+    expect(entries.map(({ routePath, handlerName }) => [routePath, handlerName])).toEqual([
+      ['/live', 'live'],
+      ['/safe-key', 'live'],
+      ['/written', 'live'],
+      ['/written/read', 'live'],
+    ]);
+  });
+
+  const packages = createTempDirPool('express-route-versions-');
+
+  it('uses the package importing Express to interpret folded optional parameters', async () => {
+    const root = packages.dir();
+    mkdirSync(path.join(root, 'legacy'));
+    writeFileSync(path.join(root, 'package.json'), '{"dependencies":{"express":"^5.3.0"}}');
+    writeFileSync(path.join(root, 'legacy/package.json'), '{"dependencies":{"express":"^4.21.2"}}');
+    const config = await typescriptScopeResolver.loadResolutionConfig?.(root);
+    const files = {
+      'legacy/router.ts': `import express from 'express'; export const router = express.Router();`,
+      'server.ts': `import express from 'express'; import { router } from './legacy/router';
+        const modern = express();
+        const OPTIONAL = '/items/:id?';
+        try { modern.get(OPTIONAL, handle); } catch {}
+        router.get(OPTIONAL, handle);
+        function handle(req, res) { res.end('items'); }`,
+    };
+    const routes = typescriptProvider.resolveRouteFacts?.(
+      Object.entries(files).map(([filePath, source]) => ({
+        filePath,
+        facts: facts(source, filePath),
+      })),
+      {
+        resolveImportTargets: (_, name) => (name === './legacy/router' ? ['legacy/router.ts'] : []),
+        resolutionConfigFor: () => config,
+      },
+    );
+    // `lineNumber` is the 0-based syntax row of the registration call.
+    const serverRows = files['server.ts'].split(LF);
+    const row = serverRows.findIndex((line) => line.includes('router.get(OPTIONAL, handle)'));
+    expect(row).toBeGreaterThanOrEqual(0);
+    expect(routes?.map(({ routePath, lineNumber }) => [routePath, lineNumber])).toEqual([
+      ['/items/:id?', row],
+    ]);
+  });
+
+  async function foldedRoutes(manifest: string, filePath: string, source: string) {
+    const root = packages.dir();
+    writeFileSync(path.join(root, 'package.json'), manifest);
+    const config = await typescriptScopeResolver.loadResolutionConfig?.(root);
+    return typescriptProvider
+      .resolveRouteFacts?.([{ filePath, facts: facts(source, filePath) }], {
+        resolveImportTargets: () => [],
+        resolutionConfigFor: () => config,
+      })
+      ?.map(({ routePath }) => routePath);
+  }
+
+  const optionalRoute = (route: string) => `import express from 'express'; const app = express();
+    const OPTIONAL = '${route}'; try { app.get(OPTIONAL, handle); } catch {}
+    function handle() {}`;
+
+  it.each(['server.ts', 'src/api/server.ts'])(
+    'applies an Express 4 dependency declared only in the root manifest to %s',
+    async (filePath) => {
+      const source = optionalRoute('/items/:id?');
+      expect(
+        await foldedRoutes('{"dependencies":{"express":"^4.21.2"}}', filePath, source),
+      ).toEqual(['/items/:id?']);
+      expect(await foldedRoutes('{"dependencies":{"express":"^5.3.0"}}', filePath, source)).toEqual(
+        [],
+      );
+    },
+  );
+
+  // The judge is semver: a range selects Express 4 only when it admits a version and every
+  // version it admits has major 4.
+  it.each([
+    ['^4.21.2', true],
+    ['~4.18', true],
+    ['4.x', true],
+    ['4', true],
+    ['4.17.1', true],
+    ['v4.1.0', true],
+    ['>=4.0.0 <5.0.0', true],
+    ['>= 4.0.0 < 5', true],
+    ['>=4.17 <=4.21.2', true],
+    ['4.0.0 - 4.9.9', true],
+    ['^4.0.0 || ~4.18', true],
+    ['>=4', false],
+    ['>=4.0.0 <6', false],
+    ['*', false],
+    ['', false],
+    ['4 || 5', false],
+    ['^5.3.0', false],
+    ['>=3 <5', false],
+    ['<5', false],
+    ['>4.0.0', false],
+    ['latest', false],
+    ['npm:express@4', false],
+    ['workspace:*', false],
+  ])('classifies the express range %j as Express 4 only: %s', (range, expected) => {
+    expect(rangeIsExpressFour(range)).toBe(expected);
+    expect(declaresExpressFour({ dependencies: { express: range } })).toBe(expected);
+  });
+
+  it('requires every express declaration of a manifest to be Express 4 only', () => {
+    expect(
+      declaresExpressFour({
+        dependencies: { express: '^4.21.2' },
+        devDependencies: { express: '>=4.0.0 <5.0.0' },
+      }),
+    ).toBe(true);
+    expect(
+      declaresExpressFour({
+        dependencies: { express: '^4.21.2' },
+        devDependencies: { express: '>=4' },
+      }),
+    ).toBe(false);
+    expect(declaresExpressFour({ dependencies: { hono: '^4.0.0' } })).toBe(false);
+  });
+
+  const deepDir = Array.from({ length: 25 }, (_, i) => `d${i}`).join('/');
+
+  // Past the 24-level discovery depth the workspace scan is truncated; the manifest nearest to
+  // the file still decides which Express interprets its route paths.
+  it.each([
+    ['a root Express 4 manifest', '^4.21.2', null, ['/items/:id?']],
+    [
+      'a deep Express 4 manifest under a root Express 5',
+      '^5.3.0',
+      '>=4.0.0 <5.0.0',
+      ['/items/:id?'],
+    ],
+    ['a deep Express 5 manifest under a root Express 4', '^4.21.2', '^5.3.0', []],
+  ])(
+    'applies %s to a file beyond the truncated workspace scan',
+    async (_label, rootExpress, deepExpress, expected) => {
+      const root = packages.dir();
+      const filePath = `${deepDir}/server.ts`;
+      mkdirSync(path.join(root, deepDir), { recursive: true });
+      writeFileSync(
+        path.join(root, 'package.json'),
+        JSON.stringify({ dependencies: { express: rootExpress } }),
+      );
+      if (deepExpress) {
+        writeFileSync(
+          path.join(root, deepDir, 'package.json'),
+          JSON.stringify({ dependencies: { express: deepExpress } }),
+        );
+      }
+      const source = optionalRoute('/items/:id?');
+      for (const options of [undefined, { scanFiles: [filePath] }]) {
+        const config = { nodeWorkspacePackages: await loadNodeWorkspacePackages(root, options) };
+        const resolved = typescriptProvider.resolveRouteFacts?.(
+          [{ filePath, facts: facts(source, filePath) }],
+          { resolveImportTargets: () => [], resolutionConfigFor: () => config },
+        );
+        expect(resolved?.map(({ routePath }) => routePath)).toEqual(expected);
+      }
+    },
+  );
+
+  // path-to-regexp 0.1.12, the matcher of Express 4, rewrites only `.`, `*` and `/(` in a
+  // literal and reads a parameter name as `\w+`, so a non-ASCII literal segment is plain text.
+  it.each(['/café/:id?', '/日本/:id?', '/a/ü-é_~/:id?'])(
+    'folds the Express 4 optional parameter of %s',
+    async (route) => {
+      const manifest = '{"dependencies":{"express":"~4.21.0"}}';
+      expect(await foldedRoutes(manifest, 'server.ts', optionalRoute(route))).toEqual([route]);
+    },
+  );
+
+  it('keeps a non-ASCII parameter name unresolved on Express 4', async () => {
+    const manifest = '{"dependencies":{"express":"~4.21.0"}}';
+    expect(await foldedRoutes(manifest, 'server.ts', optionalRoute('/items/:índice?'))).toEqual([]);
+  });
+
+  it('checks folded paths against the resolved router at registrations, builders, mounts and helper calls', () => {
+    const router = Router();
+    for (const invalid of ['/items/:id?', '/adjacent/:a:b']) {
+      expect(() => router.get(invalid, () => undefined)).toThrow(TypeError);
+    }
+    expect(() => router.use('/docs{/v2}', () => undefined)).not.toThrow();
+    const result = resolve({
+      'routes.ts': `
+        import express from 'express'; import { Hono } from 'hono';
+        const app = express(); const hono = new Hono();
+        const BAD = '/items/:id?'; const ADJACENT = '/adjacent/:a:b';
+        try { app.get(BAD, h).get('/unreachable', h); } catch {}
+        try { app.route(BAD).get(h); } catch {}
+        try { app.get(ADJACENT, h); } catch {}
+        function wire(target, path) { target.get(path, h); }
+        try { wire(app, BAD); } catch {}
+        const router = express.Router(); router.get('/child', h);
+        try { app.use(BAD, router).get('/unreachable-mount', h); } catch {}
+        const DOCS = '/docs{/v2}'; function afterMount() {}
+        app.use(DOCS, (_req, _res, next) => next()).get('/after-mount', afterMount);
+        const MOUNT = '/prefix//mount';
+        app.use(MOUNT, (_req, _res, next) => next()).get('/after-double-mount', afterMount);
+        hono.get(BAD, h);
+        const NAMED = '/plain/:id'; wire(app, NAMED);
+        app.get('/control', h);`,
+    });
+    expect(
+      result.registrations.map(({ framework, route }) => [framework, route.routePath]).sort(),
+    ).toEqual([
+      ['express', '/after-double-mount'],
+      ['express', '/after-mount'],
+      ['express', '/child'],
+      ['express', '/control'],
+      ['express', '/plain/:id'],
+      ['hono', '/items/:id?'],
+    ]);
+    expect(
+      composeFrameworkRoutePaths(result)
+        .map(({ routePath }) => routePath)
+        .sort(),
+    ).toEqual(['/after-double-mount', '/after-mount', '/control', '/items/:id?', '/plain/:id']);
+    expect(
+      result.registrations.find(({ route }) => route.routePath === '/after-mount')?.route
+        .handlerName,
+    ).toBe('afterMount');
+  });
+
+  it.each([
+    [
+      'Express',
+      "import express from 'express'; const app = express(); app.enable('strict routing');",
+    ],
+    ['Hono', "import { Hono } from 'hono'; const app = new Hono({ strict: true });"],
+  ])(
+    'preserves %s handlers when folded paths would normalize to another registration',
+    (_, setup) => {
+      const result = resolve({
+        'routes.ts': `${setup}
+        function folded() {} function single() {} function nextRoute() {}
+        const DUP = '/dual//spelling'; app.get(DUP, folded);
+        app.get('/dual/spelling', single);
+        const ONLY = '/only//double'; app.get(ONLY, folded).get('/after-verb', nextRoute);
+        const TAIL = '/dual-tail/'; app.get(TAIL, folded);
+        app.get('/dual-tail', single);`,
+      });
+      expect(
+        composeFrameworkRoutePaths(result)
+          .map(({ routePath, handlerName }) => [routePath, handlerName])
+          .sort(),
+      ).toEqual([
+        ['/after-verb', 'nextRoute'],
+        ['/dual-tail', 'single'],
+        ['/dual/spelling', 'single'],
+      ]);
+    },
+  );
+
+  it('resolves a long alias chain once across repeated registrations and skips single-argument Map reads', () => {
+    const n = 96;
+    const aliases = [
+      "const P0 = '/scale';",
+      ...Array.from({ length: n - 1 }, (_, i) => `const P${i + 1} = P${i};`),
+    ].join('\n');
+    const calls = Array.from({ length: n }, () => `app.get(P${n - 1}, h);`).join('\n');
+    expect(
+      urls(`import express from 'express'; const app = express(); ${aliases}\n${calls}`),
+    ).toEqual(Array<string>(n).fill('GET /scale'));
+    const store = facts("const store = new Map(); const KEY = '/key'; store.get(KEY);");
+    expect(store.calls.map(({ paths }) => paths)).toEqual([null]);
+  });
+
+  it('folds constant paths through route builders, mounts and one helper call', () => {
+    const result = resolve({
+      'server.ts': `
+      import express from 'express';
+      import { mount } from './helper';
+      const API = '/api';
+      const BOOKS = API + '/books';
+      const app = express();
+      const books = express.Router();
+      books.route('/:id').get(handler);
+      app.use(BOOKS, books);
+      app.route(\`\${API}/authors\`).get(handler).post(handler);
+      mount(app, \`\${API}/health\`);`,
+      'helper.ts': `
+      export function mount(app, routePath) { app.get(routePath, handler); }`,
+    });
+    expect(
+      composeFrameworkRoutePaths(result)
+        .map((route) => `${route.httpMethod} ${route.routePath}`)
+        .sort(),
+    ).toEqual(['GET /api/authors', 'GET /api/books/:id', 'GET /api/health', 'POST /api/authors']);
+  });
+
+  it.each([
+    ['a shadowing local', `const P = '/top'; function f() { const P = '/local'; app.get(P, h); }`],
+    ['a shadowing parameter', `const P = '/top'; function f(P) { app.get(P, h); }`],
+    ['a let binding', `let P = '/let'; app.get(P, h);`],
+    ['a reassigned var', `var P = '/var'; P = '/other'; app.get(P, h);`],
+    ['a function-local const', `function f() { const P = '/local'; app.get(P, h); }`],
+    ['an imported constant', `import { P } from './paths'; app.get(P, h);`],
+    ['a written table member', `const T = { A: '/a' }; T.A = '/b'; app.get(T.A, h);`],
+    ['a deleted table member', `const T = { A: '/a' }; delete T.A; app.get(T.A, h);`],
+    [
+      'a table written through an alias',
+      `const T = { A: '/a' }; const alias = T; alias.A = '/b'; app.get(T.A, h);`,
+    ],
+    [
+      'a table passed to a call',
+      `const T = { A: '/a' }; Object.assign(T, { A: '/b' }); app.get(T.A, h);`,
+    ],
+    [
+      'a table in a shorthand property',
+      `const T = { A: '/a' }; const o = { T }; o.T.A = '/b'; app.get(T.A, h);`,
+    ],
+    [
+      'a sub-table written through an alias',
+      `const T = { N: { A: '/a' } }; const n = T.N; n.A = '/b'; app.get(T.N.A, h);`,
+    ],
+    [
+      'a table read by subscript elsewhere',
+      `const T = { A: '/a' }; const k = 'A'; T[k] = '/b'; app.get(T.A, h);`,
+    ],
+    ['an exported table', `export const T = { A: '/a' } as const; app.get(T.A, h);`],
+    ['a table exported by specifier', `const T = { A: '/a' }; export { T }; app.get(T.A, h);`],
+    ['a table exported as default', `const T = { A: '/a' }; export default T; app.get(T.A, h);`],
+    [
+      'a table on module.exports',
+      `const T = { A: '/a' }; module.exports = { T }; app.get(T.A, h);`,
+    ],
+    [
+      'a non-string const in a template',
+      `const P = '/p'; const S = other; app.get(\`\${P}/\${S}\`, h);`,
+    ],
+    [
+      'a getter overriding a literal',
+      `const T = { A: '/stale', get A() { return '/actual'; } }; app.get(T.A, h);`,
+    ],
+    [
+      'a nested getter',
+      `const T = { N: { A: '/stale', get A() { return '/actual'; } } }; app.get(T.N.A, h);`,
+    ],
+    ['a setter', `const T = { A: '/a', set B(v) {} }; app.get(T.A, h);`],
+    ['a method', `const T = { A: '/a', toString() { return '/x'; } }; app.get(T.A, h);`],
+    ['a spread', `const T = { A: '/a', ...OVERRIDES }; app.get(T.A, h);`],
+    ['a computed key', `const T = { A: '/stale', ['A']: '/actual' }; app.get(T.A, h);`],
+    ['a repeated key', `const T = { A: '/first', 'A': '/second' }; app.get(T.A, h);`],
+    ['a __proto__ entry', `const T = { __proto__: BASE, A: '/a' }; app.get(T.A, h);`],
+    ['a for-of target', `const T = { A: '/a' }; for (T.A of ['/b']) {} app.get(T.A, h);`],
+    ['a for-in target', `const T = { A: '/a' }; for (T.A in { '/b': 1 }) {} app.get(T.A, h);`],
+    ['an array destructuring target', `const T = { A: '/a' }; [T.A] = ['/b']; app.get(T.A, h);`],
+    [
+      'an object destructuring target',
+      `const T = { A: '/a' }; ({ x: T.A } = { x: '/b' }); app.get(T.A, h);`,
+    ],
+    [
+      'a nested destructuring target',
+      `const T = { A: '/a' }; ({ o: [T.A] } = { o: ['/b'] }); app.get(T.A, h);`,
+    ],
+    [
+      'a destructuring default target',
+      `const T = { A: '/a' }; [T.A = '/d'] = []; app.get(T.A, h);`,
+    ],
+    ['a rest target', `const T = { A: '/a' }; [...T.A] = ['/b']; app.get(T.A, h);`],
+    [
+      'a destructuring for-of target',
+      `const T = { A: '/a' }; for ([T.A] of [['/b']]) {} app.get(T.A, h);`,
+    ],
+    ['a parenthesized target', `const T = { A: '/a' }; (T.A) = '/b'; app.get(T.A, h);`],
+    ['a TS-wrapped target', `const T = { A: '/a' }; (T.A as string) = '/b'; app.get(T.A, h);`],
+    ['a compound assignment', `const T = { A: '/a' }; T.A += '/b'; app.get(T.A, h);`],
+    [
+      'a const derived from a written table',
+      `const T = { A: '/a' }; T.A = '/b'; const P = T.A; app.get(P, h);`,
+    ],
+    [
+      'a two-hop derivation from a written table',
+      `const T = { A: '/a' }; T.A = '/b'; const Q = T.A; const P = Q + '/x'; app.get(P, h);`,
+    ],
+    [
+      'a template derived from a written table',
+      `const T = { A: '/a' }; T.A = '/b'; const P = ${'`'}${'$'}{T.A}/x${'`'}; app.get(P, h);`,
+    ],
+    [
+      'a const derived from an exported table',
+      `export const T = { A: '/a' }; const P = T.A; app.get(P, h);`,
+    ],
+    [
+      'a const derived from a getter table',
+      `const T = { A: '/s', get A() { return '/x'; } }; const P = T.A; app.get(P, h);`,
+    ],
+    [
+      'a const derived from an aliased table',
+      `const T = { A: '/a' }; const U = T; U.A = '/b'; const P = T.A; app.get(P, h);`,
+    ],
+    [
+      'a const derived from a reassigned let',
+      `let B = '/old'; B = '/new'; const P = B; app.get(P, h);`,
+    ],
+    [
+      'a const derived from a let in a concat',
+      `let B = '/old'; B = '/new'; const P = B + '/x'; app.get(P, h);`,
+    ],
+    [
+      'a two-hop derivation from a let',
+      `let B = '/old'; B = '/new'; const Q = B; const P = Q; app.get(P, h);`,
+    ],
+    [
+      'a const derived from a var',
+      `var B = '/old'; B = '/new'; const P = ${'`'}${'$'}{B}/x${'`'}; app.get(P, h);`,
+    ],
+    [
+      'a const derived from an import',
+      `import { B } from './b'; const P = B + '/x'; app.get(P, h);`,
+    ],
+    ['a const derived from an undeclared global', `const P = GLOBAL_BASE + '/x'; app.get(P, h);`],
+    ['a subscript', `const T = { A: '/a' }; app.get(T['A'], h);`],
+    ['a call', `const P = '/p'; app.get(build(P), h);`],
+    ['a call in a template', `const P = '/p'; app.get(\`\${P}/\${id()}\`, h);`],
+    ['a runtime term in a template', `const P = '/p'; app.get(\`\${P}/\${slug}\`, h);`],
+    ['a relative constant', `const P = 'relative'; app.get(P, h);`],
+    ['an undeclared name', `app.get(UNDECLARED, h);`],
+  ])('leaves a constant path unknown through %s', (_label, body) => {
+    expect(urls(`import express from 'express'; const app = express(); ${body}`)).toEqual([]);
   });
 
   // GitNexus's own server registers through helpers that receive the app and,
