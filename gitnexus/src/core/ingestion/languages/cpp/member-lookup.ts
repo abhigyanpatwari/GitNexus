@@ -591,20 +591,22 @@ function populateResolvedHierarchy(
   memberUsingsByDefId = nextUsings;
 }
 
-/** Some method graph IDs omit trailing ref/volatile qualifiers. A lexical
- * winner can only name that graph node if it represents the same declaration. */
-function recordMemberTargetCollisions(
-  parsed: ParsedFile,
-  graph: KnowledgeGraph,
-  nodeLookup: GraphNodeLookup,
-): void {
+/** Qualified names of methods whose trailing ref/volatile qualifiers a graph ID can omit. */
+function qualifiedNamesWithObjectQualifiers(parsed: ParsedFile): Set<string> {
   const names = new Set<string>();
   for (const def of parsed.localDefs) {
     if (def.type !== 'Method' || !def.qualifiedName) continue;
     const object = cppMethodObject(def);
     if (object?.category || object?.cv.includes('volatile')) names.add(def.qualifiedName);
   }
-  if (!names.size) return;
+  return names;
+}
+
+function groupMethodsByGraphId(
+  parsed: ParsedFile,
+  names: ReadonlySet<string>,
+  nodeLookup: GraphNodeLookup,
+): Map<string, SymbolDefinition[]> {
   const groups = new Map<string, SymbolDefinition[]>();
   for (const def of parsed.localDefs) {
     if (def.type !== 'Method' || !def.qualifiedName || !names.has(def.qualifiedName)) continue;
@@ -614,21 +616,40 @@ function recordMemberTargetCollisions(
     if (group) group.push(def);
     else groups.set(id, [def]);
   }
-  for (const [id, group] of groups) {
-    if (!differentObjectRequirements(group)) continue;
-    const props = graph.getNode(id)?.properties;
-    const represented = group.filter((def) => {
-      const start = def.declarationRange;
-      return (
-        start &&
-        props?.startLine === start.startLine - 1 &&
-        (props.startColumn === undefined || props.startColumn === start.startCol)
-      );
-    });
-    for (const def of group) {
-      if (represented.length !== 1 || def !== represented[0])
-        unaddressableMemberDefs.add(def.nodeId);
-    }
+  return groups;
+}
+
+/** Mark every member of a colliding group except the one declaration the graph node represents. */
+function markUnrepresentedMembers(
+  graph: KnowledgeGraph,
+  id: string,
+  group: readonly SymbolDefinition[],
+): void {
+  const props = graph.getNode(id)?.properties;
+  const represented = group.filter((def) => {
+    const start = def.declarationRange;
+    return (
+      start &&
+      props?.startLine === start.startLine - 1 &&
+      (props.startColumn === undefined || props.startColumn === start.startCol)
+    );
+  });
+  for (const def of group) {
+    if (represented.length !== 1 || def !== represented[0]) unaddressableMemberDefs.add(def.nodeId);
+  }
+}
+
+/** Some method graph IDs omit trailing ref/volatile qualifiers. A lexical
+ * winner can only name that graph node if it represents the same declaration. */
+function recordMemberTargetCollisions(
+  parsed: ParsedFile,
+  graph: KnowledgeGraph,
+  nodeLookup: GraphNodeLookup,
+): void {
+  const names = qualifiedNamesWithObjectQualifiers(parsed);
+  if (!names.size) return;
+  for (const [id, group] of groupMethodsByGraphId(parsed, names, nodeLookup)) {
+    if (differentObjectRequirements(group)) markUnrepresentedMembers(graph, id, group);
   }
 }
 

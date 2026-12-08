@@ -886,16 +886,21 @@ function isCvLevel(x: unknown): x is NonNullable<ParameterTypeClass['cvLevels']>
   return x === 'none' || x === 'const' || x === 'volatile' || x === 'const volatile';
 }
 
-/** Copy the optional sidecar fields of a parsed shape; false when one is malformed. */
-function attachOptionalShapeFields(shape: ParameterTypeClass, o: Record<string, unknown>): boolean {
-  if (o.typeIdentity !== undefined) {
-    if (typeof o.typeIdentity !== 'string' || o.typeIdentity === '') return false;
-    shape.typeIdentity = o.typeIdentity;
-  }
-  if (o.sourceArrayType !== undefined) {
-    if (typeof o.sourceArrayType !== 'string' || o.sourceArrayType === '') return false;
-    shape.sourceArrayType = o.sourceArrayType;
-  }
+/** Copy a present, non-empty string sidecar field; false when it is malformed. */
+function attachNonEmptyString(
+  shape: ParameterTypeClass,
+  o: Record<string, unknown>,
+  key: 'typeIdentity' | 'sourceArrayType',
+): boolean {
+  const value = o[key];
+  if (value === undefined) return true;
+  if (typeof value !== 'string' || value === '') return false;
+  shape[key] = value;
+  return true;
+}
+
+/** Copy the reference, pointer-cv and pointee-kind fields; false when one is malformed. */
+function attachReferenceFields(shape: ParameterTypeClass, o: Record<string, unknown>): boolean {
   if (o.referenceKind !== undefined) {
     if (o.referenceKind !== 'lvalue-ref' && o.referenceKind !== 'rvalue-ref') return false;
     shape.referenceKind = o.referenceKind;
@@ -910,6 +915,11 @@ function attachOptionalShapeFields(shape: ParameterTypeClass, o: Record<string, 
     }
     shape.pointeeKind = o.pointeeKind;
   }
+  return true;
+}
+
+/** Copy the template-argument and cv-level lists; false when one is malformed. */
+function attachListFields(shape: ParameterTypeClass, o: Record<string, unknown>): boolean {
   if (Array.isArray(o.templateArguments)) {
     if (!o.templateArguments.every((x): x is string => typeof x === 'string')) return false;
     shape.templateArguments = [...o.templateArguments];
@@ -917,6 +927,19 @@ function attachOptionalShapeFields(shape: ParameterTypeClass, o: Record<string, 
   if (Array.isArray(o.cvLevels)) {
     if (!o.cvLevels.every(isCvLevel)) return false;
     shape.cvLevels = [...o.cvLevels];
+  }
+  return true;
+}
+
+/** Copy the optional sidecar fields of a parsed shape; false when one is malformed. */
+function attachOptionalShapeFields(shape: ParameterTypeClass, o: Record<string, unknown>): boolean {
+  if (
+    !attachNonEmptyString(shape, o, 'typeIdentity') ||
+    !attachNonEmptyString(shape, o, 'sourceArrayType') ||
+    !attachReferenceFields(shape, o) ||
+    !attachListFields(shape, o)
+  ) {
+    return false;
   }
   if (o.valueCategory === 'lvalue' || o.valueCategory === 'rvalue') {
     shape.valueCategory = o.valueCategory;
