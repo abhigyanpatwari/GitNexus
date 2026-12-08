@@ -180,10 +180,15 @@ function unwrapEffects(value: SyntaxNode | null): SyntaxNode | null {
 }
 
 function hasCapturedPropertyType(owner: SyntaxNode): boolean {
+  if (owner.type !== 'property_declaration') return false;
+  if (owner.namedChildren.some((child) => child.type === 'type_annotation')) return true;
+  const value = owner.childForFieldName('value');
+  // A wrapped call is typed by the query only when it names its callee bare; a
+  // member callee (`try h.make()`) keeps the lexical binding below.
+  const call = unwrapEffects(value);
   return (
-    owner.type === 'property_declaration' &&
-    (owner.namedChildren.some((child) => child.type === 'type_annotation') ||
-      unwrapEffects(owner.childForFieldName('value'))?.type === 'call_expression')
+    value?.type === 'call_expression' ||
+    (call?.type === 'call_expression' && call.firstNamedChild?.type === 'simple_identifier')
   );
 }
 
