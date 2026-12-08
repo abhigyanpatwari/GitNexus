@@ -633,3 +633,18 @@ function slots({a}, {b} = {b:new SecondItem()}) { return [a.ping(),b.ping()]; }
     expectRefusal(result(), file, line, method, reason);
   });
 });
+
+describe('literal destructured keys', () => {
+  const result = useFixture('destructured-params', {
+    'quoted.ts': `
+export class KeyLeaf { ping() {return 'key';} }
+export class KeyBox { item = new KeyLeaf(); }
+export function quotedKey({'item': local}: KeyBox) { return local.ping(); }
+export function computedKey({['item']: local}: {'item': KeyLeaf}) { return local.ping(); }
+`,
+  });
+
+  it.each(['quotedKey', 'computedKey'])('projects a literal key in %s', (caller) => {
+    expect(methodTargets(result(), caller)).toEqual(['Method:quoted.ts:KeyLeaf.ping#0']);
+  });
+});

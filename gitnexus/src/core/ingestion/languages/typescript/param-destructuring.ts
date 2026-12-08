@@ -1,7 +1,7 @@
 /** Object binding patterns in formal parameters, shared by the two ECMAScript grammars. */
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { canonicalTypeScriptName } from './identifiers.js';
+import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
 import { recordParamGuards } from './module-kind.js';
 import { reducesToContainedType } from './interpret.js';
 
@@ -34,7 +34,7 @@ function propertyKey(node: SyntaxNode | null): string | undefined {
   const name =
     node.type === 'property_identifier' || BINDING_IDENTIFIERS.has(node.type)
       ? canonicalTypeScriptName(node.text)
-      : undefined;
+      : literalMethodName(node);
   // Dots in a literal key would be interpreted as separate path segments.
   return name && SIMPLE_IDENT_RE.test(name) ? name : undefined;
 }
