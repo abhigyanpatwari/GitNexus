@@ -177,6 +177,40 @@ export function invalid(v: Imported<User>) { v['missing'].save() }`,
   }, 120_000);
 });
 
+describe('TypeScript index signatures of same-named declarations', () => {
+  // tsc: inA selects Address.save and inB Slot.save, as the two Box interfaces
+  // live in different modules. inScript selects Cat.save: the global script
+  // declarations of Shared merge, so its named property is the one that applies.
+  const result = useFixture('ts-same-name-index-signatures', {
+    'a.ts': `export class User { save(): number { return 1 } }
+export class Address { save(): number { return 2 } }
+export interface Box<T> { [k: number]: Address }
+export function inA(v: Box<User>) { return v[0].save() }`,
+    'b.ts': `export class Item { save(): number { return 3 } }
+export class Slot { save(): number { return 4 } }
+export interface Box<T> { [k: number]: Slot }
+export function inB(v: Box<Item>) { return v[0].save() }`,
+    'one.ts': `class Cat { save(): number { return 5 } }
+class Dog { save(): number { return 6 } }
+interface Shared<T> { [k: number]: Dog }`,
+    'two.ts': `interface Shared<T> { tag: T }
+function inScript(v: Shared<Cat>) { return v['tag'].save() }`,
+    'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true } }),
+  });
+  it('keeps the signature of a type that no other declaration of its name can join', () => {
+    const calls = getRelationships(result(), 'CALLS').filter(({ target }) => target === 'save');
+    expect(
+      calls
+        .map(({ source, rel }) => [source, rel.targetId])
+        .sort(([a], [b]) => compareCodeUnits(a, b)),
+    ).toEqual([
+      ['inA', 'Method:a.ts:Address.save#0'],
+      ['inB', 'Method:b.ts:Slot.save#0'],
+      ['inScript', 'Method:one.ts:Cat.save#0'],
+    ]);
+  });
+});
+
 describe('TypeScript indices with noImplicitAny disabled', () => {
   const result = useFixture('ts-loose-index-operands', {
     'main.ts': `class T { save() {} }

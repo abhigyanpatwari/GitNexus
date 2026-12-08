@@ -1,4 +1,4 @@
-import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
@@ -124,6 +124,71 @@ function declaredSignatures(file: ParsedFile): DeclaredSignature[] {
 
 const simpleName = (def: SymbolDefinition) => def.qualifiedName?.split('.').at(-1);
 
+/** The top level of a module file is a scope of its own. A script file shares the
+ * global scope, and a namespace, an ambient module block or `declare global` can
+ * augment a declaration elsewhere. */
+function isOpenScope(file: ParsedFile, scope: Scope, scopes: ReadonlyMap<ScopeId, Scope>): boolean {
+  if (declarationScope(file.captureSideChannel)?.script === true) return true;
+  // A class or interface owns the scope of its own body: its declaration sits in the parent.
+  const host = scope.kind === 'Class' && scope.parent ? scopes.get(scope.parent) : scope;
+  return host?.parent !== null;
+}
+
+interface NameDeclarations {
+  total: number;
+  open: number;
+  /** Declarations at the top level of each module file. */
+  perFile: Map<string, number>;
+}
+
+interface DeclarationCounts {
+  readonly counts: Map<string, NameDeclarations>;
+  /** Node ids of the open declarations. */
+  readonly open: Set<string>;
+}
+
+function countDeclaration(
+  tally: DeclarationCounts,
+  file: ParsedFile,
+  def: SymbolDefinition,
+  name: string,
+  isOpen: boolean,
+): void {
+  const known = tally.counts.get(name) ?? { total: 0, open: 0, perFile: new Map() };
+  known.total++;
+  if (isOpen) {
+    known.open++;
+    tally.open.add(def.nodeId);
+  } else known.perFile.set(file.filePath, (known.perFile.get(file.filePath) ?? 0) + 1);
+  tally.counts.set(name, known);
+}
+
+function countDeclarations(
+  files: readonly ParsedFile[],
+  names: ReadonlySet<string>,
+): DeclarationCounts {
+  const tally: DeclarationCounts = { counts: new Map(), open: new Set() };
+  for (const file of files) {
+    const scopes = new Map(file.scopes.map((scope) => [scope.id, scope]));
+    for (const scope of file.scopes) {
+      const isOpen = isOpenScope(file, scope, scopes);
+      for (const def of scope.ownedDefs) {
+        const name = simpleName(def);
+        if (name !== undefined && names.has(name) && signatureDeclarations.has(def.type))
+          countDeclaration(tally, file, def, name, isOpen);
+      }
+    }
+  }
+  return tally;
+}
+
+/** Declarations merge in a shared scope: one module, or any open declaration. A
+ * same-named type in another module is unrelated and lexical lookup tells them apart. */
+function mayMerge(known: NameDeclarations, def: SymbolDefinition, open: ReadonlySet<string>) {
+  if (open.has(def.nodeId)) return known.total > 1;
+  return known.open > 0 || (known.perFile.get(def.filePath) ?? 0) > 1;
+}
+
 /** Merging can contribute named properties in another file or a module augmentation. */
 export function indexTsSignatures(
   files: readonly ParsedFile[],
@@ -131,21 +196,14 @@ export function indexTsSignatures(
 ): void {
   const signatures = files.flatMap(declaredSignatures);
   if (!signatures.length) return;
-  const names = new Set(signatures.map(({ def }) => simpleName(def)));
-  const seen = new Set<string>();
-  const merged = new Set<string>();
-  for (const file of files) {
-    for (const def of file.localDefs) {
-      const name = simpleName(def);
-      if (!name || !names.has(name) || !signatureDeclarations.has(def.type)) continue;
-      if (seen.has(name)) merged.add(name);
-      seen.add(name);
-    }
-  }
+  const { counts, open } = countDeclarations(
+    files,
+    new Set(signatures.flatMap(({ def }) => simpleName(def) ?? [])),
+  );
   const byId = new Map<string, DeclaredSignature>();
   for (const signature of signatures) {
-    const name = simpleName(signature.def);
-    if (name && !merged.has(name)) byId.set(signature.def.nodeId, signature);
+    const known = counts.get(simpleName(signature.def) ?? '');
+    if (known && !mayMerge(known, signature.def, open)) byId.set(signature.def.nodeId, signature);
   }
   signaturesByTree.set(indexes.scopeTree, byId);
 }
