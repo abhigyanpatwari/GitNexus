@@ -293,12 +293,7 @@ function plainClass(call: SyntaxNode | null): SyntaxNode | undefined {
   if (definition?.type !== 'class_definition' || definition.parent?.type !== 'module')
     return undefined;
   if (definition.childForFieldName('superclasses') !== null) return undefined;
-  if (
-    externalWrites(call.tree.rootNode).wildcards.some(
-      (star) => star.startIndex > definition.endIndex,
-    )
-  )
-    return undefined;
+  if (externalWrites(call.tree.rootNode).lastWildcard > definition.endIndex) return undefined;
   return definition.childForFieldName('body') ?? undefined;
 }
 
@@ -383,15 +378,16 @@ export function managerCompletion(
 
 interface ExternalWrites {
   readonly globals: Set<string>;
-  readonly wildcards: SyntaxNode[];
+  lastWildcard: number;
 }
 const writesByTree = new WeakMap<object, ExternalWrites>();
 function externalWrites(root: SyntaxNode): ExternalWrites {
   const cached = writesByTree.get(root.tree);
   if (cached) return cached;
-  const writes: ExternalWrites = { globals: new Set(), wildcards: [] };
+  const writes: ExternalWrites = { globals: new Set(), lastWildcard: -1 };
   for (const statement of root.descendantsOfType(['wildcard_import', 'global_statement'])) {
-    if (statement.type === 'wildcard_import') writes.wildcards.push(statement);
+    if (statement.type === 'wildcard_import')
+      writes.lastWildcard = Math.max(writes.lastWildcard, statement.startIndex);
     else for (const name of statement.namedChildren) writes.globals.add(name.text);
   }
   writesByTree.set(root.tree, writes);
@@ -415,7 +411,7 @@ function literalRange(iterable: SyntaxNode): LiteralRange | undefined {
   if (!numbers.every(Number.isSafeInteger)) return undefined;
   if (
     moduleBindings(iterable, 'range')?.length !== 0 ||
-    externalWrites(iterable.tree.rootNode).wildcards.length > 0
+    externalWrites(iterable.tree.rootNode).lastWildcard >= 0
   )
     return undefined;
   const [start, stop, step = 1] = numbers.length === 1 ? [0, ...numbers] : numbers;
