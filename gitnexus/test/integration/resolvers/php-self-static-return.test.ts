@@ -549,3 +549,73 @@ function spacedStatic() { $c = new Unicode; return $c->prefix()->tag(); }
     expect(targets('inside', 'finish')).toEqual(['Method:calls.php:Closed.finish#0']);
   });
 });
+
+// php 8.6: a private trait method runs from the class that uses the trait (also
+// through `$this` inside the trait) and is refused from outside and from a
+// subclass ("Call to private method UsesSecret::secret() from scope SubSecret");
+// a subclass that uses the trait itself, and a trait that uses another trait, run
+// the private method too.
+describe('PHP private trait methods', () => {
+  const result = useFixture('php-private-trait-method', {
+    'src/Traits.php': `<?php
+namespace App;
+
+trait Secret
+{
+    private function secret(): string { return 'trait'; }
+    public function viaThis(): string { return $this->secret(); }
+}
+
+class UsesSecret
+{
+    use Secret;
+    public function own(): string { return $this->secret(); }
+}
+
+class SubSecret extends UsesSecret
+{
+    public function child(): string { return $this->secret(); }
+}
+
+function outsideTrait(UsesSecret $u): string { return $u->secret(); }
+
+class SubAgain extends UsesSecret
+{
+    use Secret;
+    public function again(): string { return $this->secret(); }
+}
+
+trait InnerTrait { private function hidden(): string { return 'inner'; } }
+trait OuterTrait
+{
+    use InnerTrait;
+    public function go(): string { return $this->hidden(); }
+}
+class UsesOuter
+{
+    use OuterTrait;
+    public function ownInner(): string { return $this->hidden(); }
+}
+`,
+  });
+
+  const targets = (caller: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.rel.targetId.startsWith('Method:'))
+      .map((c) => c.rel.targetId)
+      .sort(compareCodeUnits);
+
+  it.each([
+    ['own', 'Secret.secret'],
+    ['viaThis', 'Secret.secret'],
+    ['again', 'Secret.secret'],
+    ['go', 'InnerTrait.hidden'],
+    ['ownInner', 'InnerTrait.hidden'],
+  ])('%s binds to %s', (caller, target) => {
+    expect(targets(caller)).toEqual([`Method:src/Traits.php:${target}#0`]);
+  });
+
+  it.each(['child', 'outsideTrait'])('refuses the private call in %s, as php does', (caller) => {
+    expect(targets(caller)).toEqual([]);
+  });
+});

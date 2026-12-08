@@ -21,6 +21,7 @@
 
 import { indexPhpFluentArguments } from './fluent-arguments.js';
 import { phpMemberIsAccessible } from './member-visibility.js';
+import { collectTransitiveTraits, rememberDirectTraitUse } from './trait-use.js';
 import type { ParsedFile } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
@@ -220,33 +221,8 @@ function buildPhpMro(
     }
   }
 
+  rememberDirectTraitUse(mro, directTraitUse);
   return mro;
-}
-
-/**
- * Collect the transitive closure of traits reachable from the seed set.
- * BFS over `directTraitUse` until fixpoint. The `seen` set guards against
- * cycles (invalid PHP but defensively handled) and prevents duplicate
- * entries when multiple seeds converge on the same trait. Insertion order
- * is preserved — first-seen wins for MRO ordering.
- */
-function collectTransitiveTraits(
-  seeds: readonly string[],
-  directTraitUse: ReadonlyMap<string, readonly string[]>,
-): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const queue: string[] = [...seeds];
-  while (queue.length > 0) {
-    const t = queue.shift()!;
-    if (seen.has(t)) continue;
-    seen.add(t);
-    out.push(t);
-    for (const next of directTraitUse.get(t) ?? []) {
-      if (!seen.has(next)) queue.push(next);
-    }
-  }
-  return out;
 }
 
 /**
