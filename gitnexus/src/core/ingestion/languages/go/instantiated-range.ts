@@ -1,5 +1,6 @@
 import type { TypeRef } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { goIteratorYieldTypes } from './range-iterator.js';
 import { splitTopLevelGoList } from './generic-type-parameters.js';
 import { canonicalGoTypeSpelling, normalizeGoReturnType } from './interpret.js';
 
@@ -156,8 +157,26 @@ export function instantiateGoRangeType(
     if (name === undefined) return undefined;
     bindings.set(name, type);
   }
+  const yielded = goIteratorYieldTypes(template.underlying);
+  if (yielded) {
+    if (bindings.has('bool')) return undefined;
+    const variables: GoRangeType[] = [];
+    for (const slot of yielded) {
+      const type = instantiateRangeNode(slot, bindings, origin);
+      if (!type) return undefined;
+      variables.push(type);
+    }
+    return {
+      ...rangeTypeAt(canonicalGoTypeSpelling(template.underlying.text), origin),
+      rangeVariables: variables,
+    };
+  }
+  return instantiateRangeNode(template.underlying, bindings, origin);
+}
+
+function instantiateRangeNode(underlying: SyntaxNode, bindings: Substitution, origin: TypeRef) {
   // Substitute children before their parent without recursing on source nesting.
-  const nodes = [template.underlying];
+  const nodes = [underlying];
   for (const node of nodes) {
     if (!NESTED_TYPES.has(node.type)) continue;
     for (const child of node.namedChildren) nodes.push(child);
@@ -168,5 +187,5 @@ export function instantiateGoRangeType(
     const type = substituteRangeType(node, bindings, origin, resolved);
     if (type) types.set(node.id, type);
   }
-  return resolved(template.underlying);
+  return resolved(underlying);
 }

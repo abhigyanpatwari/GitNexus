@@ -1,8 +1,10 @@
 import { importEdgeFiles, type ParsedFile, type Scope, type TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { hasExplicitNameClaim, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { goSelectedCallForResult, type GoExpressionTypeContext } from './expression-types.js';
+import { goIteratorSignatureAt, goIteratorYieldTypes } from './range-iterator.js';
 import { GoGenericRangeResults } from './generic-range-result.js';
+import { GO_RANGE_INTEGERS, isGoPredeclaredScalar } from './basic-types.js';
 import { canonicalGoTypeSpelling, normalizeGoReturnType } from './interpret.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import {
@@ -19,21 +21,7 @@ import { isExportedGoName } from './name-fallback-visibility.js';
 
 // A named integer's range variable has the original integer type. Other
 // rangeable types project their key or element from their underlying type.
-export const GO_RANGE_INTEGERS = new Set([
-  'int',
-  'int8',
-  'int16',
-  'int32',
-  'int64',
-  'uint',
-  'uint8',
-  'uint16',
-  'uint32',
-  'uint64',
-  'uintptr',
-  'byte',
-  'rune',
-]);
+export { GO_RANGE_INTEGERS } from './basic-types.js';
 const RANGE_CONTAINER = /^(?:\*?\[|map\[|(?:<-)?chan\s)/;
 const GO_TYPE_NAME = /^(?:([\p{L}_][\p{L}\p{Nd}_]*)\.)?([\p{L}_][\p{L}\p{Nd}_]*)$/u;
 
@@ -225,6 +213,43 @@ export class GoNamedRangeTypes {
     return instantiateGoRangeType(template, args, target);
   }
 
+  private iteratorType(
+    ref: GoRangeType,
+    spelling: string,
+    current: GoExpressionTypeContext,
+  ): GoRangeType | undefined {
+    const claim = lookupNameClaim(ref.declaredAtScope, 'bool', this.indexes, {
+      position: ref.lookupPosition,
+    });
+    if (
+      this.lookup('bool', ref, current) !== undefined ||
+      claim.bindings.length ||
+      hasExplicitNameClaim(claim, 'bool')
+    )
+      return undefined;
+    let variables = ref.rangeVariables;
+    if (!variables) {
+      const file = this.indexes.scopeTree.getScope(ref.declaredAtScope)?.filePath;
+      const ctx = file === current.file.filePath ? current : file && this.contextFor(file);
+      const signature = ctx && goIteratorSignatureAt(ctx.root, ref, spelling);
+      const slots = signature && goIteratorYieldTypes(signature);
+      if (!slots) return undefined;
+      variables = slots.map((slot) => rangeTypeAt(canonicalGoTypeSpelling(slot.text), ref));
+    }
+    return {
+      ...ref,
+      rangeVariables: variables.map((type) => {
+        if (
+          !type ||
+          !this.concreteArgument(type, current) ||
+          isGoPredeclaredScalar(type, this.indexes)
+        )
+          return null;
+        return type;
+      }),
+    };
+  }
+
   /** The structural type of the range expression. A missing declaration
    * supplies no evidence for the types of its iteration variables. */
   resolve(
@@ -233,7 +258,7 @@ export class GoNamedRangeTypes {
     current: GoExpressionTypeContext,
   ): GoRangeType | undefined {
     const call = goSelectedCallForResult(binding);
-    let ref: GoRangeType | undefined = call
+    const ref: GoRangeType | undefined = call
       ? this.callResults.resolve(call, binding, current, this.contextFor, (argument) =>
           this.concreteArgument(argument, current),
         )
@@ -241,20 +266,32 @@ export class GoNamedRangeTypes {
     if (!ref) return undefined;
     if (ref !== binding) spelling = ref.declaredSpelling ?? ref.rawName;
     if (RANGE_CONTAINER.test(spelling)) return ref;
+    return this.underlyingType(ref, spelling, current);
+  }
+
+  private underlyingType(
+    ref: GoRangeType | undefined,
+    spelling: string,
+    current: GoExpressionTypeContext,
+  ): GoRangeType | undefined {
     let resolved: GoRangeType | undefined;
     const instantiated = new Set<TypeRef>();
     const path = new Set<TypeRef>();
     while (ref && !path.has(ref)) {
-      if (RANGE_CONTAINER.test(spelling)) {
-        resolved = ref;
-        break;
-      }
       const cached = this.answers.get(ref);
       if (cached !== undefined) {
         resolved = cached ?? undefined;
         break;
       }
       path.add(ref);
+      if (/^func\s*\(/.test(spelling)) {
+        resolved = this.iteratorType(ref, spelling, current);
+        break;
+      }
+      if (RANGE_CONTAINER.test(spelling)) {
+        resolved = ref;
+        break;
+      }
       const next = this.nextType(spelling, ref, current, instantiated);
       if (next === ref) {
         if (spelling === 'string' || GO_RANGE_INTEGERS.has(spelling)) resolved = ref;

@@ -1,20 +1,10 @@
 import type { Scope, TypeRef } from 'gitnexus-shared';
-import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { isGoPredeclaredScalar } from './basic-types.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { goRangeExpressionType, type GoExpressionTypeContext } from './expression-types.js';
 import { rangeTypeAt } from './instantiated-range.js';
-import { GO_RANGE_INTEGERS, type GoNamedRangeTypes } from './named-range-types.js';
-
-const BASIC_TYPES = new Set([
-  ...GO_RANGE_INTEGERS,
-  'bool',
-  'string',
-  'float32',
-  'float64',
-  'complex64',
-  'complex128',
-]);
+import type { GoNamedRangeTypes } from './named-range-types.js';
 
 /** The receive operands are evaluated before the selected case declares its variables. */
 export function goSelectReceiveStatement(body: SyntaxNode): SyntaxNode | undefined {
@@ -43,15 +33,7 @@ function receivedElement(
   const element = /^(?:<-)?chan\s+(.+)$/.exec(channel.declaredSpelling ?? channel.rawName)?.[1];
   if (!element) return undefined;
   const type = channel.rangeVariables?.[0] ?? rangeTypeAt(element, channel);
-  // Predeclared basic types have no members. A package can declare its own
-  // type under the same name, so verify the spelling where the type was written.
-  const spelling = type.declaredSpelling ?? type.rawName;
-  if (!BASIC_TYPES.has(spelling)) return type;
-  const declaration = lookupNameClaim(type.declaredAtScope, spelling, context.indexes, {
-    purpose: 'type',
-    position: type.lookupPosition,
-  });
-  return declaration.status === 'absent' ? undefined : type;
+  return isGoPredeclaredScalar(type, context.indexes) ? undefined : type;
 }
 
 export function bindGoSelectReceive(
