@@ -19,6 +19,8 @@ type DeclarationScope = {
   scriptNames?: string[];
   containsJsx?: boolean;
   referencePaths?: string[];
+  safeParamAccesses?: Record<string, true>;
+  paramDefaultSteps?: Record<string, number[]>;
   callArguments?: CallEvidence;
   enumValues?: EnumValues;
   possibleCommonJsDefaults?: string[];
@@ -53,6 +55,18 @@ function ensureDeclarationScope(entry: PendingDeclarations): DeclarationScope {
 
 function pendingDeclarations(filePath: string): DeclarationScope | undefined {
   if (pending?.filePath === filePath) return ensureDeclarationScope(pending);
+}
+
+export function recordParamGuards(
+  filePath: string,
+  sites: Record<string, true>,
+  defaults: Record<string, number[]>,
+): void {
+  const scope = pendingDeclarations(filePath);
+  if (scope) {
+    scope.safeParamAccesses = sites;
+    scope.paramDefaultSteps = defaults;
+  }
 }
 
 /** An import-bearing .ts file may emit a Node wrapper under its project's module setting. */

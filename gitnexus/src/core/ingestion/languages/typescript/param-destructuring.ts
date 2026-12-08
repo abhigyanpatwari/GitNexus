@@ -1,26 +1,15 @@
-/**
- * Synthesize `@type-binding.*` captures for destructured object parameters
- * (`function f({ address }: User)`, `function f({ address = new Address() })`,
- * `/** @param {User} opts *\/ function f({ address })`) in TypeScript and
- * JavaScript (#1646).
- *
- * Reuses existing `@type-binding.parameter`, `@type-binding.destructured`, and
- * `@type-binding.constructor` captures so `tsBindingScopeFor` places bindings
- * on the `Function` scope and `compound-receiver.ts` resolves nested paths
- * across files without touching shared scope-resolution passes.
- */
-
-import type { CaptureMatch } from 'gitnexus-shared';
+/** Object binding patterns in formal parameters, shared by the two ECMAScript grammars. */
+import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { canonicalTypeScriptName } from './identifiers.js';
+import { recordParamGuards } from './module-kind.js';
 import { reducesToContainedType } from './interpret.js';
 
-/** Caps pattern recursion so paths stay within `COMPOUND_RECEIVER_MAX_DEPTH` (8). */
 const MAX_DESTRUCTURE_DEPTH = 6;
-// A colon cannot occur in a source identifier, even via a Unicode escape.
-const SYNTHETIC_PARAM_PREFIX = '__destruct_param_:';
-
-const UNINFORMATIVE_DESTRUCTURE_TYPES: ReadonlySet<string> = new Set([
-  '',
+export const JS_IDENT_PART = '[$_\\p{ID_Start}][$\\p{ID_Continue}\\u200C\\u200D]*';
+const SIMPLE_IDENT_RE = new RegExp(`^${JS_IDENT_PART}$`, 'u');
+const DOTTED_IDENT_RE = new RegExp(`^${JS_IDENT_PART}(?:\\.${JS_IDENT_PART})*$`, 'u');
+const UNINFORMATIVE_TYPES = new Set([
   'any',
   'unknown',
   'object',
@@ -30,499 +19,381 @@ const UNINFORMATIVE_DESTRUCTURE_TYPES: ReadonlySet<string> = new Set([
   'null',
   'undefined',
 ]);
-
-const NON_OBJECT_UTILITY_RE = /^(?:Partial|Required|Pick|Omit|Record)<.+>$/;
-export const JS_IDENT_PART = '[$_\\p{ID_Start}][$\\p{ID_Continue}]*';
-const SIMPLE_IDENT_RE = new RegExp(`^${JS_IDENT_PART}$`, 'u');
-const DOTTED_IDENT_RE = new RegExp(`^${JS_IDENT_PART}(?:\\.${JS_IDENT_PART})*$`, 'u');
+const BINDING_IDENTIFIERS = new Set(['identifier', 'shorthand_property_identifier_pattern']);
 
 export interface DestructuredParamField {
   readonly path: readonly string[];
-  readonly localName: string;
+  /** A default acts on undefined at this step only. It never removes null. */
+  readonly defaults: readonly (SyntaxNode | null)[];
   readonly localNode: SyntaxNode;
-  readonly defaultRhsNode: SyntaxNode | null;
+  readonly localName: string;
 }
 
-function isSimplePropName(node: SyntaxNode | null): node is SyntaxNode {
-  return (
-    node !== null &&
-    (node.type === 'property_identifier' || node.type === 'identifier') &&
-    SIMPLE_IDENT_RE.test(node.text.trim())
-  );
+function propertyKey(node: SyntaxNode | null): string | undefined {
+  if (!node) return undefined;
+  const name =
+    node.type === 'property_identifier' || BINDING_IDENTIFIERS.has(node.type)
+      ? canonicalTypeScriptName(node.text)
+      : undefined;
+  // Dots in a literal key would be interpreted as separate path segments.
+  return name && SIMPLE_IDENT_RE.test(name) ? name : undefined;
 }
 
-function collectPairPatternField(
-  pairNode: SyntaxNode,
-  depth: number,
-  prefix: readonly string[],
-  out: DestructuredParamField[],
-): void {
-  const keyNode = pairNode.childForFieldName('key');
-  const valueNode = pairNode.childForFieldName('value');
-  if (!isSimplePropName(keyNode) || valueNode === null) return;
+function patternProperty(node: SyntaxNode) {
+  const pair = node.type === 'pair_pattern';
+  const binding = pair ? node.childForFieldName('value') : node;
+  const target = binding?.childForFieldName('left') ?? binding;
+  const key = propertyKey(pair ? node.childForFieldName('key') : target);
+  if (!target || !binding || !key) return undefined;
+  return { key, target, initializer: binding.childForFieldName('right') };
+}
 
-  const propName = keyNode.text.trim();
-  const isDefault = valueNode.type === 'assignment_pattern';
-  const target = isDefault ? valueNode.childForFieldName('left') : valueNode;
-  const defaultRhsNode = isDefault ? valueNode.childForFieldName('right') : null;
-  if (target === null) return;
-
-  if (target.type === 'identifier') {
-    const localName = target.text.trim();
-    if (SIMPLE_IDENT_RE.test(localName)) {
-      out.push({ path: [...prefix, propName], localName, localNode: target, defaultRhsNode });
+export function collectObjectPatternFields(pattern: SyntaxNode): DestructuredParamField[] {
+  const fields: DestructuredParamField[] = [];
+  function visit(
+    node: SyntaxNode,
+    path: readonly string[],
+    defaults: readonly (SyntaxNode | null)[],
+  ) {
+    if (path.length >= MAX_DESTRUCTURE_DEPTH) return;
+    for (const child of node.namedChildren) {
+      const prop = child && patternProperty(child);
+      if (!prop) continue;
+      const nextPath = [...path, prop.key];
+      const nextDefaults = [...defaults, prop.initializer];
+      if (prop.target.type === 'object_pattern') {
+        visit(prop.target, nextPath, nextDefaults);
+      } else if (BINDING_IDENTIFIERS.has(prop.target.type)) {
+        fields.push({
+          path: nextPath,
+          defaults: nextDefaults,
+          localNode: prop.target,
+          localName: canonicalTypeScriptName(prop.target.text),
+        });
+      }
     }
-  } else if (target.type === 'object_pattern') {
-    collectObjectPatternFields(target, depth + 1, [...prefix, propName], out);
   }
+  if (pattern.type === 'object_pattern') visit(pattern, [], []);
+  return fields;
 }
 
-function collectAssignmentPatternField(
-  child: SyntaxNode,
-  prefix: readonly string[],
-  out: DestructuredParamField[],
-): void {
-  const left = child.childForFieldName('left');
-  if (left?.type !== 'shorthand_property_identifier_pattern') return;
-  const name = left.text.trim();
-  if (!SIMPLE_IDENT_RE.test(name)) return;
-  out.push({
-    path: [...prefix, name],
-    localName: name,
-    localNode: left,
-    defaultRhsNode: child.childForFieldName('right'),
-  });
-}
-
-function collectObjectPatternChild(
-  child: SyntaxNode,
-  depth: number,
-  prefix: readonly string[],
-  out: DestructuredParamField[],
-): void {
-  if (child.type === 'shorthand_property_identifier_pattern') {
-    const name = child.text.trim();
-    if (SIMPLE_IDENT_RE.test(name)) {
-      out.push({
-        path: [...prefix, name],
-        localName: name,
-        localNode: child,
-        defaultRhsNode: null,
-      });
-    }
-    return;
+export function newExprConstructorName(node: SyntaxNode | null | undefined): string | undefined {
+  let current = node;
+  while (current?.type === 'parenthesized_expression') {
+    current = current.namedChildren.find((child) => child && !child.isExtra) ?? null;
   }
-  if (child.type === 'object_assignment_pattern') {
-    collectAssignmentPatternField(child, prefix, out);
-    return;
-  }
-  if (child.type === 'pair_pattern') {
-    collectPairPatternField(child, depth, prefix, out);
-  }
-}
-
-/** Collect object-pattern leaves recursively up to {@link MAX_DESTRUCTURE_DEPTH}. */
-export function collectObjectPatternFields(
-  patternNode: SyntaxNode,
-  depth = 0,
-  prefix: readonly string[] = [],
-  out: DestructuredParamField[] = [],
-): DestructuredParamField[] {
-  if (depth >= MAX_DESTRUCTURE_DEPTH || patternNode.type !== 'object_pattern') return out;
-
-  for (const child of patternNode.namedChildren) {
-    if (child !== null) collectObjectPatternChild(child, depth, prefix, out);
-  }
-  return out;
-}
-
-function qualifiedConstructorTarget(ctor: SyntaxNode): string | null {
-  if (ctor.type === 'identifier' || ctor.type === 'type_identifier') {
-    return SIMPLE_IDENT_RE.test(ctor.text.trim()) ? ctor.text.trim() : null;
-  }
-  if (ctor.type !== 'member_expression') return null;
-
+  if (current?.type !== 'new_expression') return undefined;
+  const ctor = current.childForFieldName('constructor');
+  if (!ctor) return undefined;
   const parts: string[] = [];
-  let cur: SyntaxNode | null = ctor;
-  while (cur?.type === 'member_expression') {
-    const prop = cur.childForFieldName('property');
-    if (!isSimplePropName(prop)) return null;
-    parts.push(prop.text.trim());
-    cur = cur.childForFieldName('object');
+  let head: SyntaxNode | null = ctor;
+  while (head?.type === 'member_expression') {
+    const key = propertyKey(head.childForFieldName('property'));
+    if (!key) return undefined;
+    parts.push(key);
+    head = head.childForFieldName('object');
   }
-  if (cur === null || (cur.type !== 'identifier' && cur.type !== 'type_identifier')) return null;
-  parts.push(cur.text.trim());
+  if (head?.type !== 'identifier' && head?.type !== 'type_identifier') return undefined;
+  parts.push(canonicalTypeScriptName(head.text));
   return parts.reverse().join('.');
 }
 
-/** Return the constructor target name for a `new Class()` expression, or null. */
-export function newExprConstructorName(node: SyntaxNode | null): string | null {
-  let current = node;
-  while (current?.type === 'parenthesized_expression') {
-    current = current.namedChildren.find((c) => c !== null && !c.isExtra) ?? null;
-  }
-  if (current?.type !== 'new_expression') return null;
-  const ctor = current.childForFieldName('constructor');
-  return ctor === null ? null : qualifiedConstructorTarget(ctor);
-}
-
-/**
- * Strip `null` / `undefined` union arms while leaving multi-type unions,
- * intersections, container wrappers, and uninformative types suppressed.
- */
-export function normalizeDestructureParamType(rawType: string): string | null {
-  const trimmed = rawType.trim().replace(/^[?!]+/, '');
-  if (
-    UNINFORMATIVE_DESTRUCTURE_TYPES.has(trimmed) ||
-    trimmed.includes('=>') ||
-    trimmed.includes('&')
-  ) {
-    return null;
-  }
-
-  const nonNull = trimmed
-    .split('|')
-    .map((p) => p.trim())
-    .filter((p) => p !== 'null' && p !== 'undefined' && p !== '');
-  if (nonNull.length !== 1) return null;
-
-  const single = nonNull[0];
-  if (UNINFORMATIVE_DESTRUCTURE_TYPES.has(single) || NON_OBJECT_UTILITY_RE.test(single))
-    return null;
-
-  // Transparent Readonly<T> preserves properties; Promise/Array/Set wrappers do not.
-  const readonlyInner = /^Readonly<([^<>]+)>$/.exec(single);
-  const candidate = readonlyInner ? readonlyInner[1].trim() : single;
-  if (
-    UNINFORMATIVE_DESTRUCTURE_TYPES.has(candidate) ||
-    reducesToContainedType(candidate) ||
-    !DOTTED_IDENT_RE.test(candidate)
-  ) {
-    return null;
-  }
-  return candidate;
-}
-
-/** Emit a direct `@type-binding.parameter` binding on `Function` scope. */
-export function emitDirectParamBinding(
-  localName: string,
-  typeName: string,
-  anchor: SyntaxNode,
-  out: CaptureMatch[],
-): void {
-  out.push({
-    '@type-binding.name': syntheticCapture('@type-binding.name', anchor, localName),
-    '@type-binding.type': syntheticCapture('@type-binding.type', anchor, typeName),
-    '@type-binding.parameter': syntheticCapture('@type-binding.parameter', anchor, '1'),
-  });
-}
-
-/** Emit the carrier-head binding (`__destruct_param_:<idx> -> carrierType`). */
-export function emitCarrierHead(
-  paramIndex: number,
-  carrierType: string,
-  anchor: SyntaxNode,
-  isConstructorCarrier: boolean,
-  out: CaptureMatch[],
-): string {
-  const carrierName = `${SYNTHETIC_PARAM_PREFIX}${paramIndex}`;
-  out.push({
-    '@type-binding.name': syntheticCapture('@type-binding.name', anchor, carrierName),
-    '@type-binding.type': syntheticCapture('@type-binding.type', anchor, carrierType),
-    '@type-binding.parameter': syntheticCapture('@type-binding.parameter', anchor, '1'),
-    ...(isConstructorCarrier
-      ? {
-          '@type-binding.constructor': syntheticCapture(
-            '@type-binding.constructor',
-            anchor,
-            carrierType,
-          ),
-        }
-      : {}),
-  });
-  return carrierName;
-}
-
-function emitCarrierLeaf(
-  field: DestructuredParamField,
-  carrierName: string,
-  pathOffset: number,
-  out: CaptureMatch[],
-  boundFieldNodeIds: Set<number>,
-): void {
-  boundFieldNodeIds.add(field.localNode.id);
-  const memberPath = field.path.slice(pathOffset).join('.');
-  out.push({
-    '@type-binding.name': syntheticCapture('@type-binding.name', field.localNode, field.localName),
-    '@type-binding.type': syntheticCapture(
-      '@type-binding.type',
-      field.localNode,
-      `${carrierName}.${memberPath}`,
-    ),
-    '@type-binding.destructured': syntheticCapture(
-      '@type-binding.destructured',
-      field.localNode,
-      field.localName,
-    ),
-    '@type-binding.parameter': syntheticCapture('@type-binding.parameter', field.localNode, '1'),
-  });
-}
-
-/**
- * Emit a synthetic parameter carrier (`__destruct_param_:<index>`) plus
- * `@type-binding.destructured` path bindings for each `field`.
- */
-export function emitCarrierGroup(
-  fields: readonly DestructuredParamField[],
-  pathOffset: number,
-  carrierType: string,
-  paramAnchor: SyntaxNode,
-  paramIndex: number,
-  isConstructorCarrier: boolean,
-  out: CaptureMatch[],
-  boundFieldNodeIds: Set<number>,
-): void {
-  if (fields.length === 0) return;
-  const carrierName = emitCarrierHead(
-    paramIndex,
-    carrierType,
-    paramAnchor,
-    isConstructorCarrier,
-    out,
+/** Remove undefined only when a default supplies the value. Preserve nullable leaf types
+ * for the resolver to check at each dereference. A nullable intermediate cannot be destructured. */
+export function normalizeDestructureParamType(
+  raw: string,
+  defaulted = false,
+  leaf = false,
+): string | null {
+  let type = raw.trim();
+  if (type.startsWith('!')) type = type.slice(1).trim();
+  if (type.startsWith('(') && type.endsWith(')')) type = type.slice(1, -1).trim();
+  const nullablePrefix = type.startsWith('?');
+  const alternatives = new Set(
+    (nullablePrefix ? type.slice(1) : type).split('|').map((arm) => arm.trim()),
   );
-  for (const field of fields) {
-    emitCarrierLeaf(field, carrierName, pathOffset, out, boundFieldNodeIds);
-  }
+  const hasNull = alternatives.delete('null');
+  const hasUndefined = alternatives.delete('undefined');
+  if (alternatives.size !== 1) return null;
+  const [member] = alternatives;
+  const candidate = /^Readonly<([^<>]+)>$/.exec(member)?.[1].trim() ?? member;
+  if (
+    !DOTTED_IDENT_RE.test(candidate) ||
+    UNINFORMATIVE_TYPES.has(candidate) ||
+    reducesToContainedType(candidate)
+  )
+    return null;
+  const nullish = [];
+  if (nullablePrefix || hasNull) nullish.push('null');
+  if (!defaulted && hasUndefined) nullish.push('undefined');
+  if (!leaf && nullish.length) return null;
+  return [candidate, ...nullish].join(' | ');
 }
 
-function findObjectTypeMemberType(objectType: SyntaxNode, propName: string): SyntaxNode | null {
-  for (const member of objectType.namedChildren) {
-    if (member?.type !== 'property_signature') continue;
-    const nameNode = member.childForFieldName('name');
-    if (!isSimplePropName(nameNode) || nameNode.text.trim() !== propName) continue;
-    return member.childForFieldName('type')?.lastNamedChild ?? null;
+export function emitDirectParamBinding(
+  local: string,
+  type: string,
+  anchor: SyntaxNode,
+  out: CaptureMatch[],
+  constructor = false,
+): void {
+  const match: Record<string, Capture> = {
+    '@type-binding.name': syntheticCapture('@type-binding.name', anchor, local),
+    '@type-binding.type': syntheticCapture('@type-binding.type', anchor, type),
+    '@type-binding.parameter': syntheticCapture('@type-binding.parameter', anchor, '1'),
+  };
+  if (constructor)
+    match['@type-binding.constructor'] = syntheticCapture(
+      '@type-binding.constructor',
+      anchor,
+      type,
+    );
+  out.push(match);
+}
+
+interface FieldType {
+  readonly name: string;
+  /** Number of consumed properties. Zero denotes the parameter itself. */
+  readonly consumed: number;
+  readonly anchor: SyntaxNode;
+  readonly inferred?: boolean;
+}
+
+export type EmitParamField = (field: DestructuredParamField, type: FieldType) => void;
+
+export function createParamFieldEmitter(
+  out: CaptureMatch[],
+  nextIndex?: () => number,
+): EmitParamField {
+  const carriers = new Map<string, string>();
+  return (field, type) => {
+    if (type.consumed === field.path.length) {
+      emitDirectParamBinding(field.localName, type.name, field.localNode, out, type.inferred);
+      return;
+    }
+    const key = `${type.anchor.id}:${field.path.slice(0, type.consumed).join('.')}`;
+    let carrier = carriers.get(key);
+    if (!carrier) {
+      // A colon cannot occur in a source identifier, even via a Unicode escape.
+      carrier = `__destruct_param_:${nextIndex?.() ?? carriers.size}`;
+      carriers.set(key, carrier);
+      emitDirectParamBinding(carrier, type.name, type.anchor, out, type.inferred);
+    }
+    const path = [carrier, ...field.path.slice(type.consumed)].join('.');
+    const anchor = field.localNode;
+    out.push({
+      '@type-binding.name': syntheticCapture('@type-binding.name', anchor, field.localName),
+      '@type-binding.type': syntheticCapture('@type-binding.type', anchor, path),
+      '@type-binding.destructured': syntheticCapture(
+        '@type-binding.destructured',
+        anchor,
+        field.localName,
+      ),
+      '@type-binding.parameter': syntheticCapture('@type-binding.parameter', anchor, '1'),
+    });
+  };
+}
+
+function objectPattern(param: SyntaxNode): SyntaxNode | null {
+  const pattern = param.childForFieldName('pattern') ?? param.childForFieldName('left') ?? param;
+  return pattern.type === 'object_pattern' ? pattern : null;
+}
+
+/** Preserve the local binder even when no receiver type can be proved. */
+export function captureDestructuredParamNames(
+  fn: SyntaxNode,
+  match: Record<string, Capture>,
+): void {
+  const names: string[] = [];
+  for (const param of fn.childForFieldName('parameters')?.namedChildren ?? []) {
+    const pattern = param && objectPattern(param);
+    if (pattern) {
+      for (const field of collectObjectPatternFields(pattern)) names.push(field.localName);
+    }
+  }
+  if (names.length)
+    match['@scope.lexical-names'] = syntheticCapture(
+      '@scope.lexical-names',
+      fn,
+      JSON.stringify(names),
+    );
+}
+
+function inlineProperty(node: SyntaxNode, key: string) {
+  return node.namedChildren.find(
+    (member) =>
+      member?.type === 'property_signature' &&
+      propertyKey(member.childForFieldName('name')) === key,
+  );
+}
+
+function declaredFieldType(
+  field: DestructuredParamField,
+  annotation: SyntaxNode,
+  defaulted: boolean,
+): FieldType | undefined {
+  let node: SyntaxNode | null = annotation;
+  let consumed = 0;
+  let optional = false;
+  while (node?.type === 'object_type' && consumed < field.path.length) {
+    const member = inlineProperty(node, field.path[consumed]);
+    if (!member) return undefined;
+    defaulted = newExprConstructorName(field.defaults[consumed]) !== undefined;
+    optional = member.children.some((child) => child?.type === '?') && !defaulted;
+    node = member.childForFieldName('type')?.lastNamedChild ?? null;
+    consumed++;
+    if (optional && consumed < field.path.length) return undefined;
+  }
+  if (!node) return undefined;
+  const spelling = optional ? node.text + ' | undefined' : node.text;
+  const name = normalizeDestructureParamType(spelling, defaulted, consumed === field.path.length);
+  return name ? { name, consumed, anchor: node } : undefined;
+}
+
+function objectLiteralValue(object: SyntaxNode, key: string): SyntaxNode | null {
+  // A later computed key or spread can overwrite an earlier property.
+  for (const member of [...object.namedChildren].reverse()) {
+    if (!member || member.isExtra) continue;
+    if (member.type !== 'pair') return null;
+    const name = propertyKey(member.childForFieldName('key'));
+    if (!name) return null;
+    if (name === key) return member.childForFieldName('value');
   }
   return null;
 }
 
-function emitIntermediateObjectCarrier(
+function inferredFieldType(
   field: DestructuredParamField,
-  pathIdx: number,
-  memberType: SyntaxNode,
-  rootObjectType: SyntaxNode,
-  carrierCache: Map<string, string>,
-  out: CaptureMatch[],
-  boundFieldNodeIds: Set<number>,
-  nextParamIndex: () => number,
-): void {
-  const intermediateType = normalizeDestructureParamType(memberType.text);
-  if (intermediateType === null) return;
-
-  const prefixKey = `${rootObjectType.id}:${field.path.slice(0, pathIdx + 1).join('.')}`;
-  let carrierName = carrierCache.get(prefixKey);
-  if (carrierName === undefined) {
-    carrierName = emitCarrierHead(nextParamIndex(), intermediateType, memberType, false, out);
-    carrierCache.set(prefixKey, carrierName);
+  outer: SyntaxNode | null,
+): FieldType | undefined {
+  let value = outer;
+  for (let consumed = 0; consumed <= field.path.length; consumed++) {
+    const name = newExprConstructorName(value);
+    if (value && name) return { name, consumed, anchor: value, inferred: true };
+    if (consumed === field.path.length || (value && value.type !== 'object')) return undefined;
+    const key = field.path[consumed];
+    value = (value && objectLiteralValue(value, key)) ?? field.defaults[consumed] ?? null;
   }
-  emitCarrierLeaf(field, carrierName, pathIdx + 1, out, boundFieldNodeIds);
+  return undefined;
 }
 
-function bindTsObjectTypeLeaf(
-  field: DestructuredParamField,
-  memberType: SyntaxNode,
-  out: CaptureMatch[],
-  boundFieldNodeIds: Set<number>,
-): void {
-  if (memberType.type === 'object_type') return;
-  const normalized = normalizeDestructureParamType(memberType.text);
-  if (normalized === null) return;
-  boundFieldNodeIds.add(field.localNode.id);
-  emitDirectParamBinding(field.localName, normalized, field.localNode, out);
-}
-
-function bindTsObjectTypeField(
-  field: DestructuredParamField,
-  rootObjectType: SyntaxNode,
-  carrierCache: Map<string, string>,
-  out: CaptureMatch[],
-  boundFieldNodeIds: Set<number>,
-  nextParamIndex: () => number,
-): void {
-  let curType: SyntaxNode | null = rootObjectType;
-  for (let i = 0; i < field.path.length; i++) {
-    if (curType?.type !== 'object_type') return;
-    const memberType = findObjectTypeMemberType(curType, field.path[i]);
-    if (memberType === null) return;
-
-    if (i === field.path.length - 1) {
-      bindTsObjectTypeLeaf(field, memberType, out, boundFieldNodeIds);
-      return;
-    }
-    if (memberType.type === 'object_type') {
-      curType = memberType;
-      continue;
-    }
-    emitIntermediateObjectCarrier(
-      field,
-      i,
-      memberType,
-      rootObjectType,
-      carrierCache,
-      out,
-      boundFieldNodeIds,
-      nextParamIndex,
-    );
-    return;
-  }
-}
-
-function emitTsObjectTypeBindings(
-  fields: readonly DestructuredParamField[],
-  rootObjectType: SyntaxNode,
-  out: CaptureMatch[],
-  boundFieldNodeIds: Set<number>,
-  nextParamIndex: () => number,
-): void {
-  const carrierCache = new Map<string, string>();
-  for (const field of fields) {
-    bindTsObjectTypeField(
-      field,
-      rootObjectType,
-      carrierCache,
-      out,
-      boundFieldNodeIds,
-      nextParamIndex,
-    );
-  }
-}
-
-/** Emit constructor bindings for unbound field defaults (`{ address = new Address() }`). */
-export function emitDestructuredFieldDefaults(
-  fields: readonly DestructuredParamField[],
-  boundFieldNodeIds: ReadonlySet<number>,
-  out: CaptureMatch[],
-): void {
-  for (const field of fields) {
-    if (boundFieldNodeIds.has(field.localNode.id) || field.defaultRhsNode === null) continue;
-    const ctorName = newExprConstructorName(field.defaultRhsNode);
-    if (ctorName === null) continue;
-    out.push({
-      '@type-binding.name': syntheticCapture(
-        '@type-binding.name',
-        field.localNode,
-        field.localName,
-      ),
-      '@type-binding.type': syntheticCapture('@type-binding.type', field.localNode, ctorName),
-      '@type-binding.constructor': syntheticCapture(
-        '@type-binding.constructor',
-        field.localNode,
-        ctorName,
-      ),
-      '@type-binding.parameter': syntheticCapture('@type-binding.parameter', field.localNode, '1'),
-    });
-  }
-}
-
-function bindTsDestructuredParam(
-  param: SyntaxNode,
-  fields: readonly DestructuredParamField[],
-  out: CaptureMatch[],
-  boundFieldNodeIds: Set<number>,
-  nextParamIndex: () => number,
-): void {
-  const typeNode = param.childForFieldName('type')?.lastNamedChild ?? null;
-  if (typeNode !== null) {
-    if (typeNode.type === 'object_type') {
-      emitTsObjectTypeBindings(fields, typeNode, out, boundFieldNodeIds, nextParamIndex);
-    } else {
-      const carrierType = normalizeDestructureParamType(typeNode.text);
-      if (carrierType !== null) {
-        emitCarrierGroup(
-          fields,
-          0,
-          carrierType,
-          param,
-          nextParamIndex(),
-          false,
-          out,
-          boundFieldNodeIds,
-        );
-      }
-    }
-    return;
-  }
-
-  const outerCtor = newExprConstructorName(param.childForFieldName('value'));
-  if (outerCtor !== null) {
-    emitCarrierGroup(fields, 0, outerCtor, param, nextParamIndex(), true, out, boundFieldNodeIds);
-  }
-}
-
-/**
- * Synthesize parameter-destructuring bindings for TypeScript
- * (`required_parameter` / `optional_parameter` with `object_pattern`).
- */
 export function synthesizeTsDestructuredParamBindings(root: SyntaxNode, out: CaptureMatch[]): void {
-  let paramCounter = 0;
-  const nextParamIndex = () => paramCounter++;
-  const boundFieldNodeIds = new Set<number>();
-
-  for (const param of root.descendantsOfType(['required_parameter', 'optional_parameter'])) {
-    const pattern = param.childForFieldName('pattern');
-    if (pattern?.type !== 'object_pattern') continue;
-    const fields = collectObjectPatternFields(pattern);
-    if (fields.length === 0) continue;
-
-    bindTsDestructuredParam(param, fields, out, boundFieldNodeIds, nextParamIndex);
-    emitDestructuredFieldDefaults(fields, boundFieldNodeIds, out);
+  const emit = createParamFieldEmitter(out);
+  for (const param of root.descendantsOfType('required_parameter')) {
+    const pattern = objectPattern(param);
+    if (!pattern) continue;
+    const type = param.childForFieldName('type')?.lastNamedChild;
+    const value = param.childForFieldName('value');
+    for (const field of collectObjectPatternFields(pattern)) {
+      const evidence = type
+        ? declaredFieldType(field, type, value !== null)
+        : inferredFieldType(field, value);
+      if (evidence) emit(field, evidence);
+    }
   }
 }
 
-function unwrapJsDestructuredParam(
-  param: SyntaxNode,
-): { pattern: SyntaxNode; outerDefault: SyntaxNode | null } | null {
-  if (param.type === 'object_pattern') return { pattern: param, outerDefault: null };
-  if (param.type !== 'assignment_pattern') return null;
-  const left = param.childForFieldName('left');
-  if (left?.type !== 'object_pattern') return null;
-  return { pattern: left, outerDefault: param.childForFieldName('right') };
-}
-
-function emitJsParamDefault(
-  param: SyntaxNode,
-  boundFieldNodeIds: Set<number>,
+export function emitCarrierGroup(
+  fields: readonly DestructuredParamField[],
+  consumed: number,
+  name: string,
+  anchor: SyntaxNode,
+  index: number,
+  inferred: boolean,
   out: CaptureMatch[],
-  nextParamIndex: () => number,
+  bound: Set<number>,
 ): void {
-  const unwrapped = unwrapJsDestructuredParam(param);
-  if (unwrapped === null) return;
-
-  const fields = collectObjectPatternFields(unwrapped.pattern);
-  if (fields.length === 0) return;
-
-  const outerCtor = newExprConstructorName(unwrapped.outerDefault);
-  if (outerCtor !== null) {
-    const unbound = fields.filter((f) => !boundFieldNodeIds.has(f.localNode.id));
-    emitCarrierGroup(unbound, 0, outerCtor, param, nextParamIndex(), true, out, boundFieldNodeIds);
+  const emit = createParamFieldEmitter(out, () => index);
+  for (const field of fields) {
+    bound.add(field.localNode.id);
+    emit(field, { name, consumed, anchor, inferred });
   }
-  emitDestructuredFieldDefaults(fields, boundFieldNodeIds, out);
 }
-
-/**
- * Unwrap JS parameter slots (`object_pattern` or `assignment_pattern` with
- * `object_pattern` LHS) and emit `new Class()` defaults for unbound fields.
- */
 export function synthesizeJsDestructuredParamDefaults(
   root: SyntaxNode,
   out: CaptureMatch[],
-  alreadyBoundFieldIds: ReadonlySet<number>,
-  nextParamIndex: () => number,
+  bound: ReadonlySet<number>,
+  nextIndex: () => number,
 ): void {
-  const boundFieldNodeIds = new Set<number>(alreadyBoundFieldIds);
+  const emit = createParamFieldEmitter(out, nextIndex);
+  for (const params of root.descendantsOfType('formal_parameters')) {
+    for (const param of params.namedChildren) {
+      const pattern = param && objectPattern(param);
+      if (!param || !pattern) continue;
+      for (const field of collectObjectPatternFields(pattern)) {
+        if (bound.has(field.localNode.id)) continue;
+        const inferred = inferredFieldType(field, param.childForFieldName('right'));
+        if (inferred) emit(field, inferred);
+      }
+    }
+  }
+}
+/** A nullable parameter field may be dereferenced at an optional access or after an explicit guard. */
+export function recordParamAccessGuards(
+  root: SyntaxNode,
+  filePath: string,
+  matches: readonly CaptureMatch[],
+): void {
+  if (!matches.some((match) => match['@scope.lexical-names'])) return;
+  const safe: Record<string, true> = {};
+  for (const access of root.descendantsOfType('member_expression')) {
+    if (
+      access.children.some((c) => c?.type === 'optional_chain') ||
+      access.childForFieldName('object')?.type === 'non_null_expression' ||
+      guardedAccess(access)
+    ) {
+      safe[`${access.startPosition.row + 1}:${access.startPosition.column}`] = true;
+    }
+  }
+  const defaults = parameterDefaultSteps(root);
+  if (Object.keys(safe).length || Object.keys(defaults).length)
+    recordParamGuards(filePath, safe, defaults);
+}
 
-  for (const formalParams of root.descendantsOfType('formal_parameters')) {
-    for (const param of formalParams.namedChildren) {
-      if (param !== null) emitJsParamDefault(param, boundFieldNodeIds, out, nextParamIndex);
+function guardedAccess(access: SyntaxNode): boolean {
+  const name = access.childForFieldName('object');
+  if (name?.type !== 'identifier') return false;
+  // Only a direct consequent: a preceding statement could have reassigned the local.
+  let child = access.parent;
+  while (
+    child?.type === 'call_expression' ||
+    child?.type === 'return_statement' ||
+    child?.type === 'expression_statement'
+  )
+    child = child.parent;
+  if (child?.type === 'statement_block' && child.namedChildCount === 1) child = child.parent;
+  if (child?.type !== 'if_statement') return false;
+  const branch = child.childForFieldName('consequence');
+  const condition = child.childForFieldName('condition')?.firstNamedChild;
+  return (
+    !!branch &&
+    access.startIndex >= branch.startIndex &&
+    access.endIndex <= branch.endIndex &&
+    condition?.type === 'identifier' &&
+    condition.text === name.text
+  );
+}
+
+/** Distances from the leaf keep defaults aligned when an inline member starts a shorter carrier path. */
+function parameterDefaultSteps(root: SyntaxNode): Record<string, number[]> {
+  const result: Record<string, number[]> = {};
+  for (const params of root.descendantsOfType('formal_parameters')) {
+    for (const param of params.namedChildren) {
+      const pattern = param && objectPattern(param);
+      if (pattern) collectDefaultSteps(pattern, result);
+    }
+  }
+  return result;
+}
+
+function collectDefaultSteps(pattern: SyntaxNode, result: Record<string, number[]>): void {
+  for (const field of collectObjectPatternFields(pattern)) {
+    const steps = field.defaults.flatMap((value, i) =>
+      value?.type === 'object' || newExprConstructorName(value) ? [field.path.length - 1 - i] : [],
+    );
+    if (steps.length) {
+      const { row, column } = field.localNode.startPosition;
+      result[`${row + 1}:${column}`] = steps;
     }
   }
 }

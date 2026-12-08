@@ -1,5 +1,32 @@
 import { describe, expect, it } from 'vitest';
-import { getRelationships, useFixture } from './helpers.js';
+import { getRelationships, getResolutionOutcomes, useFixture } from './helpers.js';
+
+import type { PipelineResult } from '../../../src/types/pipeline.js';
+
+function methodTargets(result: PipelineResult, caller: string): string[] {
+  return getRelationships(result, 'CALLS')
+    .filter((edge) => edge.source === caller && edge.rel.targetId.startsWith('Method:'))
+    .map((edge) => edge.rel.targetId);
+}
+
+function expectRefusal(
+  result: PipelineResult,
+  filePath: string,
+  startLine: number,
+  name: string,
+  reason: string,
+): void {
+  expect(getResolutionOutcomes(result)).toContainEqual(
+    expect.objectContaining({
+      kind: 'suppressed',
+      reason,
+      filePath,
+      name,
+      siteKind: 'call',
+      range: expect.objectContaining({ startLine }),
+    }),
+  );
+}
 
 describe('TS destructured parameter type bindings (#1646)', () => {
   const result = useFixture('ts-param-destructuring', {
@@ -388,5 +415,105 @@ export function compactOptional(item = new CompactLeaf()) { return item.ping(); 
         .filter((edge) => edge.source === caller)
         .map((edge) => edge.rel.targetId),
     ).toContain(`Method:${owner}.ping#0`);
+  });
+});
+
+describe('declared destructuring types', () => {
+  const result = useFixture('destructured-params', {
+    'union.ts': `
+export class LeftUnion { only() { return 'left'; } }
+export class RightUnion { other() { return 'right'; } }
+export class DecoyUnion { only() { return 'decoy'; } }
+export function unsafeDefault({item = new LeftUnion()}: {item?: LeftUnion | RightUnion}) { return item.only(); }
+`,
+    'missing.ts': `
+export class MissingLeaf { ping() { return 'missing'; } }
+export class MissingDecoy { ping() { return 'decoy'; } }
+export function missing({item = new MissingLeaf()}: {other: boolean}) { return item.ping(); }
+`,
+    'nullable.ts': `
+export class NullLeaf { ping() { return 'nullable-leaf'; } }
+export class NullDecoy { ping() { return 'decoy'; } }
+export class NullBox { item = new NullLeaf(); }
+export function nullable({item}: NullBox | null) { return item.ping(); }
+`,
+    'undefined.ts': `
+export class MaybeLeaf { ping() { return 'leaf'; } }
+export class MaybeBox { item = new MaybeLeaf(); }
+export function maybe({item}: MaybeBox | undefined) { return item.ping(); }
+export const withDefault = ({item}: MaybeBox | undefined = new MaybeBox()) => item.ping();
+export function optional({item}?: MaybeBox) { return item.ping(); }
+`,
+    'annotated-default.ts': `
+export class Expected { ping() {return 'expected';} }
+export class Derived extends Expected {}
+export class Rejected { only() {return 'no';} }
+export const inferred = ({item: local = new Expected()}) => local.ping();
+export const annotated = ({item: local = new Derived()}: {item?: Expected}) => local.ping();
+export function renamedMissing({item: local = new Rejected()}: {other: string}) { return local.only(); }
+`,
+    'nested-maybe.ts': `
+export class NestLeaf { ping() {return 'nested';} }
+export class NestBox { item = new NestLeaf(); }
+export function nestedNull({box: {item}}: {box: NestBox | null}) { return item.ping(); }
+export function nestedDefault({box: {item} = new NestBox()}: {box?: NestBox}) { return item.ping(); }
+`,
+    'optional-fields.ts': `
+export class OptLeaf { ping() {return 'optional';} }
+export function optionalField({item}: {item?: OptLeaf}) { return item.ping(); }
+export function validField({item = new OptLeaf()}: {item?: OptLeaf}) { return item.ping(); }
+export function nullField({item = new OptLeaf()}: {item: OptLeaf | null}) { return item.ping(); }
+export function defaultOnly({item = new OptLeaf()}: {item?: undefined}) { return item.ping(); }
+`,
+    'named-fields.ts': `
+export class FieldLeaf { ping() {return 'leaf';} }
+export class NullableMember { item: FieldLeaf | null = null; }
+export function namedNullableField({item}: NullableMember) { return item.ping(); }
+export function namedSafeField({item}: NullableMember) { return item?.ping(); }
+export function inlineSafeField({item}: {item?: FieldLeaf}) { return item?.ping(); }
+`,
+    'named-defaults.ts': `
+export class OptPart { ping() { return 'part'; } }
+export class WithUndef { item: OptPart | undefined = undefined; }
+export class WithNull { item: OptPart | null = null; }
+export class DeepNullable { box: WithNull | null = null; }
+export function namedDefault({item = new OptPart()}: WithUndef) { return item.ping(); }
+export function namedNullDefault({item = new OptPart()}: WithNull) { return item.ping(); }
+export function deepInvalid({box: {item}}: DeepNullable) { return item?.ping(); }
+export function guarded({item}: WithNull) { if (item) return item.ping(); }
+`,
+  });
+
+  it.each([
+    ['unsafeDefault', 'union.ts', 5, 'only', 'receiver-type-unresolved'],
+    ['missing', 'missing.ts', 4, 'ping', 'receiver-type-unresolved'],
+    ['nullable', 'nullable.ts', 5, 'ping', 'receiver-type-unresolved'],
+    ['maybe', 'undefined.ts', 4, 'ping', 'receiver-type-unresolved'],
+    ['optional', 'undefined.ts', 6, 'ping', 'receiver-type-unresolved'],
+    ['renamedMissing', 'annotated-default.ts', 7, 'only', 'receiver-type-unresolved'],
+    ['nestedNull', 'nested-maybe.ts', 4, 'ping', 'receiver-type-unresolved'],
+    ['optionalField', 'optional-fields.ts', 3, 'ping', 'receiver-unresolved'],
+    ['nullField', 'optional-fields.ts', 5, 'ping', 'receiver-unresolved'],
+    ['defaultOnly', 'optional-fields.ts', 6, 'ping', 'receiver-type-unresolved'],
+    ['namedNullableField', 'named-fields.ts', 4, 'ping', 'receiver-unresolved'],
+    ['namedNullDefault', 'named-defaults.ts', 7, 'ping', 'receiver-unresolved'],
+    ['deepInvalid', 'named-defaults.ts', 8, 'ping', 'receiver-unresolved'],
+  ] as const)('records why %s has no method target', (caller, file, line, method, reason) => {
+    expect(methodTargets(result(), caller)).toEqual([]);
+    expectRefusal(result(), file, line, method, reason);
+  });
+
+  it.each([
+    ['withDefault', 'undefined.ts:MaybeLeaf'],
+    ['inferred', 'annotated-default.ts:Expected'],
+    ['annotated', 'annotated-default.ts:Expected'],
+    ['nestedDefault', 'nested-maybe.ts:NestLeaf'],
+    ['namedSafeField', 'named-fields.ts:FieldLeaf'],
+    ['namedDefault', 'named-defaults.ts:OptPart'],
+    ['guarded', 'named-defaults.ts:OptPart'],
+    ['inlineSafeField', 'named-fields.ts:FieldLeaf'],
+    ['validField', 'optional-fields.ts:OptLeaf'],
+  ])('keeps the initialized receiver in %s', (caller, owner) => {
+    expect(methodTargets(result(), caller)).toEqual([`Method:${owner}.ping#0`]);
   });
 });

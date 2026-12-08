@@ -60,8 +60,13 @@ describe('TS destructured parameter capture synthesis', () => {
     expect(bindings.some((b) => b.name === 'okLeaf')).toBe(true);
   });
 
-  it('ignores container/utility/intersection/unknown types while unwrapping nullable and Readonly<T> types', () => {
+  it('ignores container/utility/intersection/unknown types and refuses a nullable carrier while accepting Readonly<T> and parenthesized types', () => {
     const src = `
+      interface User { address: string; d: number; prop: number; }
+      interface Profile { address: string; }
+      interface A { a: number; }
+      interface B { b: number; }
+      declare const user: { a: number };
       function arr({ address }: User[]) {}
       function prom({ address }: Promise<User>) {}
       function setWrap({ address }: ReadonlySet<User>) {}
@@ -73,8 +78,9 @@ describe('TS destructured parameter capture synthesis', () => {
       function wrapped({ address }: Readonly<Profile>) {}
     `;
     const bindings = typeBindings(emitTsScopeCaptures(src, 'sample.ts'));
-    expect(bindings.some((b) => ['a', 'b', 'c', 'd'].includes(b.name))).toBe(false);
-    expect(bindings.filter((b) => b.name === 'address')).toHaveLength(2);
+    expect(bindings.some((b) => ['a', 'b', 'c'].includes(b.name))).toBe(false);
+    expect(bindings.filter((b) => b.name === 'address')).toHaveLength(1);
+    expect(bindings.some((b) => b.name === 'd')).toBe(true);
     expect(bindings).toContainEqual({
       name: '__destruct_param_:0',
       type: 'User',
@@ -143,11 +149,20 @@ describe('TS destructured parameter capture synthesis', () => {
 
   it('synthesizes constructor defaults while keeping explicit types and non-new defaults unaffected', () => {
     const src = `
+      class Alpha {}
+      namespace ns { export class Beta {} }
+      class Gamma {}
+      class ExplicitType {}
+      class Shadowed extends ExplicitType {}
+      class OuterCtor { z = true; }
+      function makeThing() { return 1; }
       function innerDefaults({
         a = new Alpha(),
         b: renamedB = new ns.Beta(),
         c: parenC = (new Gamma()),
         ignored = makeThing(),
+      }) {}
+      function typedDefault({
         typed: typedVal = new Shadowed(),
       }: { typed?: ExplicitType }) {}
 

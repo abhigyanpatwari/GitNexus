@@ -50,7 +50,11 @@ import { splitImportStatement } from './import-decomposer.js';
 import { getTsParser, getTsScopeQuery, tsCachedTreeMatchesGrammar } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { synthesizeTsReceiverBinding } from './receiver-binding.js';
-import { synthesizeTsDestructuredParamBindings } from './param-destructuring.js';
+import {
+  captureDestructuredParamNames,
+  recordParamAccessGuards,
+  synthesizeTsDestructuredParamBindings,
+} from './param-destructuring.js';
 import {
   canonicalModuleExportName,
   canonicalTypeScriptName,
@@ -1236,6 +1240,7 @@ export function emitTsScopeCaptures(
         groupedNodes['@scope.function'],
       );
       if (fnNode !== null) {
+        captureDestructuredParamNames(fnNode, grouped);
         const synth = synthesizeTsReceiverBinding(fnNode);
         if (synth !== null) out.push(synth);
       }
@@ -1317,6 +1322,7 @@ export function emitTsScopeCaptures(
     );
   }
   recordCommonJsModuleKind(tree.rootNode, filePath, sourceText, out, callArguments, enumValues);
+  recordParamAccessGuards(tree.rootNode, filePath, out);
   synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
