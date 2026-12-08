@@ -147,10 +147,9 @@ export const SWIFT_SUBSCRIPT_MEMBER = 'subscript';
 /** Capture each declaration callable with one unlabeled operand. A declaration
  *  whose signature or access cannot establish a concrete result still competes
  *  with other subscripts on the same type. */
-function synthesizeSwiftSubscript(
-  node: SyntaxNode,
-  signatures: SwiftIndexSignature[],
-): CaptureMatch | null {
+/** The type body whose subscript `node` is, or null when the declaration is not a
+ *  non-static member of a class, struct, enum, actor or extension. */
+function subscriptTypeDeclaration(node: SyntaxNode): SyntaxNode | null {
   const typeDecl = findEnclosingTypeDeclaration(node);
   if (
     typeDecl === null ||
@@ -160,20 +159,55 @@ function synthesizeSwiftSubscript(
   ) {
     return null;
   }
+  return typeDecl;
+}
 
-  const parameters = node.namedChildren.filter((child) => child.type === 'parameter');
+function isUnlabeledParameter(parameter: SyntaxNode): boolean {
+  const label = parameter.childForFieldName('external_name');
+  return label === null || label.text === '_';
+}
+
+function isVariadicParameter(parameter: SyntaxNode): boolean {
+  return parameter.children.some((c) => c.type === '...');
+}
+
+/** The parameters one unlabeled operand could be passed to, or null when the
+ *  call shape cannot be a single unlabeled index. */
+function operandParameters(parameters: readonly SyntaxNode[]): readonly SyntaxNode[] | null {
   const required = parameters.filter(
-    (param) => param.nextSibling?.type !== '=' && !param.children.some((c) => c.type === '...'),
+    (param) => param.nextSibling?.type !== '=' && !isVariadicParameter(param),
   );
   const possible = required.length > 0 ? required : parameters;
-  if (
-    required.length > 1 ||
-    !possible.some((param) => {
-      const label = param.childForFieldName('external_name');
-      return label === null || label.text === '_';
-    })
-  )
-    return null;
+  if (required.length > 1 || !possible.some(isUnlabeledParameter)) return null;
+  return possible;
+}
+
+function singleOperandType(possible: readonly SyntaxNode[]): string | undefined {
+  const operandTypes = new Set(
+    possible
+      .filter(isUnlabeledParameter)
+      .map(
+        (parameter) => parameter.namedChildren.find((child) => child.type === 'user_type')?.text,
+      ),
+  );
+  return operandTypes.size === 1 ? [...operandTypes][0] : undefined;
+}
+
+function subscriptForm(parameters: readonly SyntaxNode[]): SwiftIndexSignature['form'] {
+  if (parameters.some(isVariadicParameter)) return 'variadic';
+  return parameters.length > 1 ? 'defaulted' : 'ordinary';
+}
+
+function synthesizeSwiftSubscript(
+  node: SyntaxNode,
+  signatures: SwiftIndexSignature[],
+): CaptureMatch | null {
+  const typeDecl = subscriptTypeDeclaration(node);
+  if (typeDecl === null) return null;
+
+  const parameters = node.namedChildren.filter((child) => child.type === 'parameter');
+  const possible = operandParameters(parameters);
+  if (possible === null) return null;
   const owner = swiftEnclosingTypeName(node);
   if (owner === null) return null;
 
@@ -187,17 +221,7 @@ function synthesizeSwiftSubscript(
     ),
   };
   attachArityMetadata(match, node);
-  const operandTypes = new Set(
-    possible
-      .filter((parameter) => {
-        const label = parameter.childForFieldName('external_name');
-        return label === null || label.text === '_';
-      })
-      .map(
-        (parameter) => parameter.namedChildren.find((child) => child.type === 'user_type')?.text,
-      ),
-  );
-  const operand = operandTypes.size === 1 ? [...operandTypes][0] : undefined;
+  const operand = singleOperandType(possible);
   const modifiers =
     node.namedChildren.find((child) => child.type === 'modifiers')?.namedChildren ?? [];
   const extensionResult =
@@ -206,11 +230,7 @@ function synthesizeSwiftSubscript(
     line: node.startPosition.row + 1,
     column: node.startPosition.column,
     operand,
-    form: parameters.some((p) => p.children.some((c) => c.type === '...'))
-      ? 'variadic'
-      : parameters.length > 1
-        ? 'defaulted'
-        : 'ordinary',
+    form: subscriptForm(parameters),
     access: subscriptAccess(node, typeDecl),
     contextual: subscriptNeedsContext(node, typeDecl, modifiers),
     ...(extensionResult && { extensionResult }),
@@ -223,6 +243,24 @@ function synthesizeSwiftSubscript(
   return match;
 }
 
+/** What an enclosing declaration's access does to a member's access so far. */
+function accessUnder(access: string, node: SyntaxNode, decl: SyntaxNode): string {
+  const enclosing = swiftDeclaredAccess(decl);
+  if (swiftDeclarationKind(decl) === 'extension') {
+    // An extension supplies a default, not an upper bound on its members.
+    const explicit = node.namedChildren
+      .find((child) => child.type === 'modifiers')
+      ?.namedChildren.some((modifier) => modifier.type === 'visibility_modifier');
+    return explicit ? access : enclosing;
+  }
+  if (enclosing === 'private' || enclosing === 'fileprivate') {
+    return access !== 'private' ? 'fileprivate' : access;
+  }
+  if (enclosing === 'internal' && (access === 'package' || access === 'public')) return 'internal';
+  if (enclosing === 'package' && access === 'public') return 'package';
+  return access;
+}
+
 function subscriptAccess(node: SyntaxNode, typeDecl: SyntaxNode): SwiftIndexSignature['access'] {
   const declared = swiftDeclaredAccess(node);
   let access = declared === 'open' ? 'public' : declared;
@@ -231,20 +269,7 @@ function subscriptAccess(node: SyntaxNode, typeDecl: SyntaxNode): SwiftIndexSign
     decl !== null;
     decl = findEnclosingTypeDeclaration(decl)
   ) {
-    const enclosing = swiftDeclaredAccess(decl);
-    if (swiftDeclarationKind(decl) === 'extension') {
-      // An extension supplies a default, not an upper bound on its members.
-      const explicit = node.namedChildren
-        .find((child) => child.type === 'modifiers')
-        ?.namedChildren.some((modifier) => modifier.type === 'visibility_modifier');
-      if (!explicit) access = enclosing;
-    } else if (enclosing === 'private' || enclosing === 'fileprivate') {
-      if (access !== 'private') access = 'fileprivate';
-    } else if (enclosing === 'internal' && (access === 'package' || access === 'public')) {
-      access = 'internal';
-    } else if (enclosing === 'package' && access === 'public') {
-      access = 'package';
-    }
+    access = accessUnder(access, node, decl);
   }
   return access === 'public' ||
     access === 'package' ||
@@ -302,26 +327,15 @@ function extendsNongenericFileType(extension: SyntaxNode): boolean {
   return types.length === 1 && !types[0].namedChildren.some((c) => c.type === 'type_parameters');
 }
 
-/** Could an isolation, availability, generic or accessor requirement decide this access? */
-function subscriptNeedsContext(
-  node: SyntaxNode,
-  typeDecl: SyntaxNode,
-  modifiers: readonly SyntaxNode[],
-): boolean {
-  if (
-    swiftDeclarationKind(typeDecl) === 'actor' &&
-    !modifiers.some((m) => m.text === 'nonisolated')
-  )
-    return true;
+function declaresGenericOperand(node: SyntaxNode): boolean {
   const names = enclosingGenericNames(node);
-  if (
-    node.namedChildren.some(
-      (child) =>
-        child.type === 'type_parameters' ||
-        (child.type === 'parameter' && mentionsAny(child, names)),
-    )
-  )
-    return true;
+  return node.namedChildren.some(
+    (child) =>
+      child.type === 'type_parameters' || (child.type === 'parameter' && mentionsAny(child, names)),
+  );
+}
+
+function enclosedByContext(node: SyntaxNode, typeDecl: SyntaxNode): boolean {
   for (let cur: SyntaxNode | null = node; cur !== null; cur = cur.parent) {
     if (cur.type === 'function_declaration' || cur.type === 'lambda_literal') return true;
     if (
@@ -340,6 +354,10 @@ function subscriptNeedsContext(
     )
       return true;
   }
+  return false;
+}
+
+function getterNeedsContext(node: SyntaxNode): boolean {
   const getter = node.namedChildren
     .find((child) => child.type === 'computed_property')
     ?.namedChildren.find((child) => child.type === 'computed_getter');
@@ -352,6 +370,22 @@ function subscriptNeedsContext(
           child.children.some((c) => c.type === 'async' || c.type === 'throws')),
     ) === true
   );
+}
+
+/** Could an isolation, availability, generic or accessor requirement decide this access? */
+function subscriptNeedsContext(
+  node: SyntaxNode,
+  typeDecl: SyntaxNode,
+  modifiers: readonly SyntaxNode[],
+): boolean {
+  if (
+    swiftDeclarationKind(typeDecl) === 'actor' &&
+    !modifiers.some((m) => m.text === 'nonisolated')
+  )
+    return true;
+  if (declaresGenericOperand(node)) return true;
+  if (enclosedByContext(node, typeDecl)) return true;
+  return getterNeedsContext(node);
 }
 
 /** Preserve a concrete return spelling separately from the evidence that a
