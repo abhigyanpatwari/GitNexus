@@ -257,7 +257,11 @@ describe('barrier values observed by the recorder (#4424)', () => {
         flag,
         checked,
         record: (v: unknown) => recorded.push(String(v)),
-        observe: () => {},
+        // The callee may replace what a later read observes of any object it is handed.
+        observe: (value: unknown) => {
+          if (typeof value === 'object' && value !== null)
+            Object.assign(value, { toString: () => changed });
+        },
         writeValue: (obj: Record<string, unknown>, v: unknown) => {
           obj.body = v;
         },
@@ -449,7 +453,7 @@ describe('barrier values observed by the recorder (#4424)', () => {
     'delete req.other;',
     'const a = req.other; a.body = req.query;',
     'Object.assign(req.other, {body: req.query});',
-    'observe(req.body);',
+    'observe(req.other);',
     'observe({...req});',
     'Object.freeze(req);',
     'Object.assign(req, {other: req.query});',
@@ -459,6 +463,18 @@ describe('barrier values observed by the recorder (#4424)', () => {
   ])('keeps the checked source property through %s', (between) => {
     check(`${guard} ${between} ${sink}`, scalar, safe);
   });
+
+  it.each(['observe(req.body);', "observe(req['body']);", 'observe(flag ? req.body : req.other);'])(
+    'sees %s replace what an object body reads as at the recorder',
+    (between) => {
+      check(
+        `${guard} ${between} ${sink}`,
+        () => ({ body: { toString: () => 'good' }, query: changed, other: {} }),
+        warning,
+        { flag: true },
+      );
+    },
+  );
 
   it('a copy of a checked scalar leaves the original binding intact', () => {
     check(
@@ -1117,6 +1133,48 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
         exec(req.body);
       }
     `);
+    expect(flows.findings).toHaveLength(0);
+    expect(flows.kills.length).toBeGreaterThanOrEqual(1);
+  });
+
+  // node: the validated member OBJECT is passed by reference, so the callee can
+  // replace what the later read observes (`mutate(req.body)` swaps `toString`).
+  it.each([
+    ['a member argument', 'mutate(req.body);'],
+    ['a subscripted member argument', "mutate(req['body']);"],
+    ['a nested member argument', 'mutate(req.body.inner);'],
+    ['a spread member argument', 'mutate(...req.body);'],
+    ['a member inside a spread array', 'mutate(...[req.body]);'],
+    ['a member in a conditional argument', 'mutate(flag ? req.body : fallback);'],
+    ['a member in a short-circuit argument', 'mutate(req.body || fallback);'],
+    ['a member constructor argument', 'new Mutator(req.body);'],
+    ['a method call on the member', 'req.body.mutate();'],
+    ['an optional-chained argument', 'mutate?.(req.body);'],
+  ])('does not suppress after %s is handed to a call (#4424)', (_label, stmt) => {
+    const { flows } = analyze(`
+      function f(req: any, flag: boolean, fallback: any) {
+        if (!isValidHostName(req.body)) return;
+        ${stmt}
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it.each([
+    ['another member of the object', 'mutate(req.query);'],
+    ['a member of another object', 'mutate(other.body);'],
+    ['a fresh container', 'mutate({ ...req.body });'],
+  ])('keeps the barrier when %s is handed to a call (#4424)', (_label, stmt) => {
+    const { flows } = analyze(`
+      function f(req: any, other: any) {
+        if (!isValidHostName(req.body)) return;
+        ${stmt}
+        exec(req.body);
+      }
+    `);
+    // A copy cannot reach the checked object; the other property or object is not the checked slot.
     expect(flows.findings).toHaveLength(0);
     expect(flows.kills.length).toBeGreaterThanOrEqual(1);
   });

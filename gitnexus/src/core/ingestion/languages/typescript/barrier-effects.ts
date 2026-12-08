@@ -117,6 +117,40 @@ function assignWrites(args: Generator<SyntaxNode>, operands: Operands, add: Reco
   }
 }
 
+const SHORT_CIRCUIT_OPERATORS = new Set(['||', '&&', '??']);
+
+/**
+ * The bindings and member paths an argument hands to the callee BY REFERENCE: the
+ * operand itself, a spread operand, and either side of a conditional or
+ * short-circuit expression. A fresh container (`{ ...a }`, `[a]`) or a call result
+ * hands over a new object, never the operand's own.
+ */
+function passedOperands(arg: SyntaxNode | null): SyntaxNode[] {
+  const value = unwrap(arg);
+  switch (value?.type) {
+    case 'identifier':
+    case 'member_expression':
+    case 'subscript_expression':
+      return [value];
+    case 'spread_element':
+      return passedOperands(value.namedChild(0));
+    case 'ternary_expression':
+      return [
+        ...passedOperands(value.childForFieldName('consequence')),
+        ...passedOperands(value.childForFieldName('alternative')),
+      ];
+    case 'binary_expression':
+      return SHORT_CIRCUIT_OPERATORS.has(value.childForFieldName('operator')?.type ?? '')
+        ? [
+            ...passedOperands(value.childForFieldName('left')),
+            ...passedOperands(value.childForFieldName('right')),
+          ]
+        : [];
+    default:
+      return [];
+  }
+}
+
 function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): void {
   const callee = unwrap(
     node.childForFieldName('function') ?? node.childForFieldName('constructor'),
@@ -137,11 +171,8 @@ function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): voi
     }
   }
   if (receiver) add(receiver, null);
-  for (const arg of args) {
-    const value = unwrap(arg);
-    // Passing a member value or a fresh container does not pass its owning slot.
-    if (value?.type === 'identifier') add(value, null);
-  }
+  // A callee may mutate any object it is handed, so record every one it may receive.
+  for (const arg of args) for (const operand of passedOperands(arg)) add(operand, null);
 }
 
 function bindPatternAliases(
