@@ -224,10 +224,21 @@ describe('auto-sync runner', () => {
   });
 
   it('passes embeddings from .gitnexusrc into runAnalysis', async () => {
-    const targetDir = '/tmp/repos/gitee.com/qts_server/qts_account';
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-auto-sync-embeddings-'));
+    const localPath = await fs.realpath(tempDir);
+    const targetDir = path.join(localPath, 'gitee.com', 'qts_server', 'qts_account');
+    const testConfig: AutoSyncConfig = {
+      ...config,
+      projects: [{ ...config.projects[0], localPath }],
+    };
     await fs.mkdir(targetDir, { recursive: true });
     await fs.writeFile(path.join(targetDir, '.gitnexusrc'), '{"embeddings": true}');
     const deps: Partial<AutoSyncRunDeps> = withCloneRoot({
+      resolveCloneRoot: vi.fn(async () => ({
+        ...cloneRoot,
+        root: localPath,
+        quarantineRoot: path.join(localPath, '.quarantine'),
+      })),
       cloneOrPull: vi.fn(async () => targetDir),
       getCurrentBranch: vi.fn(async () => 'master'),
       getCurrentCommit: vi.fn(async () => 'commit-2'),
@@ -242,7 +253,7 @@ describe('auto-sync runner', () => {
     });
 
     try {
-      await runAutoSyncOnce(config, {
+      await runAutoSyncOnce(testConfig, {
         deps,
         logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
       });
@@ -256,7 +267,7 @@ describe('auto-sync runner', () => {
         1,
       );
     } finally {
-      await fs.rm(path.join(targetDir, '.gitnexusrc'), { force: true });
+      await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
 
