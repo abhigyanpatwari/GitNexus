@@ -689,7 +689,6 @@ function recordPhpMethodResult(
       modifier,
       access,
     );
-    return;
   }
   const origin = phpSelfReturnType(method, source);
   if (!origin) return;

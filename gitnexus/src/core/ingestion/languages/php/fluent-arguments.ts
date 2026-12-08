@@ -5,6 +5,7 @@ import {
   registerInferredMethodResult,
   type MethodResultOrigin,
 } from '../../scope-resolution/passes/inferred-method-results.js';
+import { phpMemberIsAccessible } from './member-visibility.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 
 type Formal = Pick<ParameterInfo, 'name' | 'isOptional' | 'isVariadic' | 'rawType'>;
@@ -45,7 +46,9 @@ export function indexPhpFluentArguments(
           indexes,
           def.nodeId,
           result.origin,
-          (site, _method, callerFile) =>
+          (site, method, callerFile) =>
+            // The call must be allowed to name a private or protected method at all.
+            phpMemberIsAccessible(method, method.ownerId ?? '', site.inScope, indexes) &&
             phpAcceptsFluentArguments(
               site,
               result.parameters,

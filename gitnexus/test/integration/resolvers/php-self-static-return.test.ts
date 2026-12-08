@@ -242,6 +242,87 @@ function useSharedNamePlain()
   });
 });
 
+describe('PHP `static` results of private and protected methods', () => {
+  // PHP runs `Base::inner` and `Base::guarded` from inside the hierarchy and
+  // refuses both from outside it, so only the inside chains may continue.
+  const result = useFixture('php-self-static-restricted', {
+    'src/Hierarchy.php': `<?php
+namespace App;
+
+class Base
+{
+    private function inner(): static
+    {
+        return $this;
+    }
+
+    protected function guarded(): static
+    {
+        return $this;
+    }
+
+    public function run(): void
+    {
+    }
+
+    public function go(): void
+    {
+        $this->inner()->run();
+    }
+}
+
+class Other
+{
+    public function run(): void
+    {
+    }
+}
+
+class Kid extends Base
+{
+    public function run(): void
+    {
+    }
+
+    public function kidGo(): void
+    {
+        $this->guarded()->run();
+    }
+}
+
+function outside(Base $b): void
+{
+    $b->inner()->run();
+    $b->guarded()->run();
+}
+`,
+  });
+
+  const calls = (caller: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.rel.targetId.startsWith('Method:'))
+      .map((c) => c.rel.targetId)
+      .sort();
+
+  it('continues a chain through a private `static` method inside its class', () => {
+    expect(calls('go')).toEqual([
+      'Method:src/Hierarchy.php:Base.inner#0',
+      'Method:src/Hierarchy.php:Base.run#0',
+    ]);
+  });
+
+  it('continues a chain through a protected `static` method inside a subclass', () => {
+    expect(calls('kidGo')).toEqual([
+      'Method:src/Hierarchy.php:Base.guarded#0',
+      'Method:src/Hierarchy.php:Kid.run#0',
+    ]);
+  });
+
+  it('does not link the chain from outside the hierarchy', () => {
+    expect(calls('outside')).toEqual([]);
+  });
+});
+
 describe('PHP method result dispatch', () => {
   const result = useFixture('php-call-result-dispatch', {
     'calls.php': `<?php

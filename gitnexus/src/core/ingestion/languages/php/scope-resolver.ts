@@ -20,11 +20,11 @@
  */
 
 import { indexPhpFluentArguments } from './fluent-arguments.js';
+import { phpMemberIsAccessible } from './member-visibility.js';
 import type { ParsedFile } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
-  findEnclosingClassDef,
   findReceiverTypeBinding,
   findUntypedReceiverBinder,
   isReceiverOwnedButUnbound,
@@ -391,22 +391,11 @@ const phpScopeResolver: ScopeResolver = {
     for (const ownerId of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
       const candidates = members.lookupAllByOwner(ownerId, name);
       if (!candidates.length) continue;
-      const permitted = candidates.filter((candidate) => {
-        if (excludeMember?.(candidate)) return false;
-        if (!candidate.restrictedVisibility) return true;
-        const caller = findEnclosingClassDef(site.inScope, indexes, { stopAtUnnamedClass: true });
-        if (!caller) return false;
-        if (caller.nodeId === ownerId) return true;
-        const dispatch = indexes.methodDispatch;
-        // A trait's private members belong to its direct using class.
-        const declaring = dispatch.implementorsOf(ownerId).includes(caller.nodeId);
-        if (declaring) return true;
-        return (
-          candidate.restrictedVisibility === 'protected' &&
-          (dispatch.mroFor(caller.nodeId).includes(ownerId) ||
-            dispatch.mroFor(ownerId).includes(caller.nodeId))
-        );
-      });
+      const permitted = candidates.filter(
+        (candidate) =>
+          !excludeMember?.(candidate) &&
+          phpMemberIsAccessible(candidate, ownerId, site.inScope, indexes),
+      );
       if (permitted.length === 0) return { kind: 'inapplicable', candidateIds: [] };
       const compatible =
         site.kind === 'call'
