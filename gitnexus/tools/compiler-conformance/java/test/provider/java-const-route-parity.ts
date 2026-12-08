@@ -1006,6 +1006,13 @@ class Foreign {
     );
   });
 
+  it('reports the same mapping array routes from the group scan', async () => {
+    assert.deepEqual(
+      await groupProviders(filesFor(annotated)),
+      ingestionRoutes(filesFor(annotated)),
+    );
+  });
+
   for (const [label, source] of [
     [
       'composed',

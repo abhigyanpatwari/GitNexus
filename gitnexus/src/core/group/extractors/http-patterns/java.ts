@@ -213,7 +213,7 @@ const JAVA_ROUTE_ANNOTATION_PATTERNS = compilePatterns({
             (modifiers
               (annotation
                 name: [(identifier) (scoped_identifier)] @ann
-                arguments: (annotation_argument_list [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr])))
+                arguments: (annotation_argument_list [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)])))
             name: (identifier) @member) @node
           (method_declaration
             (modifiers
@@ -222,7 +222,7 @@ const JAVA_ROUTE_ANNOTATION_PATTERNS = compilePatterns({
                 arguments: (annotation_argument_list
                   (element_value_pair
                     key: (identifier) @key
-                    value: [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr]))))
+                    value: [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)]))))
             name: (identifier) @member) @node
         ]
       `,
