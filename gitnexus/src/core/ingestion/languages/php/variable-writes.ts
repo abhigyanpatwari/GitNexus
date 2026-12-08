@@ -242,6 +242,19 @@ export class PhpVariableWrites {
     return !entry.arm || phpHolds(entry.arm, site) ? entry.value : entry.joined;
   }
 
+  /** A direct store can also carry a return annotation resolved later by the scope extractor. */
+  hasReceiverAssignment(
+    name: string,
+    site: SyntaxNode,
+    untypedCalls: ReadonlySet<number>,
+  ): boolean {
+    const entries = this.local(this.scopeOf(site)).writes.get(name);
+    const entry = entries && preceding(entries, site.startIndex);
+    if (!entry || untypedCalls.has(entry.at)) return false;
+    if (entry.arm && !phpHolds(entry.arm, site)) return entry.joined?.kind === 'object';
+    return entry.value === undefined || entry.value.kind === 'object';
+  }
+
   wroteBetween(name: string, before: SyntaxNode, after: SyntaxNode): boolean {
     const local = this.local(this.scopeOf(after));
     const changed = (entries: readonly HistoryEntry[] = []) =>

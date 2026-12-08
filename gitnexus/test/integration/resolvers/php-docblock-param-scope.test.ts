@@ -876,8 +876,8 @@ describe('PHP declined @param shadows its name against every other route (PHP-04
   // The four routes a declined tag used to leave open. Each needs its trap
   // armed: a method name with exactly ONE workspace owner (`format`, `where`,
   // `get`), top-level code in another file binding a same-named variable, and
-  // a call before the rebinding. A typed AuditLog control exercises its two
-  // decoy methods. The untagged coalescing twins can receive other objects.
+  // a call before the rebinding. Typed AuditLog and Report controls exercise
+  // the methods at sites with a known receiver.
   let result: PipelineResult;
   let tmpDir: string;
   const ids: Record<string, string> = {};
@@ -977,6 +977,13 @@ function audit_route(AuditLog $entry) {
 
 audit_route(new AuditLog());
 
+function report_route(Report $query) {
+    $next = $query->where();
+    $next->get();
+}
+
+report_route(new Report());
+
 /** @param User $user */
 function kept($user) {
     $user->save();
@@ -1052,14 +1059,25 @@ function kept($user) {
     ]);
   });
 
+  it('keeps the untyped receiver unresolved before its first assignment', () => {
+    const fn = 'before_then_rebind_untagged';
+    expect(callsFrom(fn).filter((edge) => edge.startsWith('save '))).toEqual([]);
+    expect(suppressedAt(fn, '$account->save(')).toEqual(['receiver-type-unresolved']);
+  });
+
   it.each([
-    ['before_then_rebind_untagged', 'AuditLog::save'],
-    ['query_alias_untagged', 'Report::get'],
-    ['query_alias_untagged', 'Report::where'],
-  ] as const)(
-    'the trap is armed: untagged twin %s still reaches %s (pre-existing, outside the guard)',
-    (fn, target) => {
-      expect(callsFrom(fn)).toContain(`${target.split('::')[1]} ${ids[target]}`);
-    },
-  );
+    ['where', '$query->where('],
+    ['get', '$query->get('],
+  ] as const)('query_alias_untagged leaves the %s receiver unresolved', (member, call) => {
+    const fn = 'query_alias_untagged';
+    expect(callsFrom(fn).filter((edge) => edge.startsWith(`${member} `))).toEqual([]);
+    expect(suppressedAt(fn, call)).toEqual(['receiver-type-unresolved']);
+  });
+
+  it('resolves both methods on a typed Report and its returned Report', () => {
+    expect(callsFrom('report_route')).toEqual([
+      `get ${ids['Report::get']}`,
+      `where ${ids['Report::where']}`,
+    ]);
+  });
 });

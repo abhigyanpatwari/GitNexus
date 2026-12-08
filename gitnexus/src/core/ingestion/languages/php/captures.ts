@@ -197,7 +197,7 @@ export function emitPhpScopeCaptures(
   const docParamDecisions = createPhpDocParamDecisions();
   const { assignments, typedPropertyAnchorIds } = phpQueryAnchors(rawMatches);
   const writes = new PhpVariableWrites(tree.rootNode, assignments, PHP_SUPERGLOBALS);
-  const branchMemo = createPhpBranchMemo(writes);
+  const branchMemo = createPhpBranchMemo(writes, docParamDecisions);
 
   // The one full-tree walk: class/trait heritage, and PHPDoc `@var` on an
   // untyped property. Run BEFORE the match loop rather than appended after it,
@@ -768,15 +768,17 @@ const PHP_OPAQUE_WRITE_CALLS: ReadonlySet<string> = new Set(['extract', 'eval', 
  * `variable_name` in a `by_ref` node; it is a formal like any other.
  */
 function phpParameterNames(fnNode: SyntaxNode): string[] {
-  const params = fnNode.childForFieldName('parameters');
-  if (params === null) return [];
-  const names: string[] = [];
-  for (let i = 0; i < params.namedChildCount; i++) {
-    let name = params.namedChild(i)?.childForFieldName('name') ?? null;
-    if (name !== null && name.type === 'by_ref') name = name.firstNamedChild;
-    if (name !== null && name.type === 'variable_name') names.push(name.text);
+  return [...phpFormalParameters(fnNode).keys()];
+}
+
+function phpFormalParameters(callable: SyntaxNode): ReadonlyMap<string, SyntaxNode> {
+  const formals = new Map<string, SyntaxNode>();
+  for (const parameter of callable.childForFieldName('parameters')?.namedChildren ?? []) {
+    let variable = parameter.childForFieldName('name');
+    if (variable?.type === 'by_ref') variable = variable.firstNamedChild;
+    if (variable?.type === 'variable_name') formals.set(variable.text, parameter);
   }
-  return names;
+  return formals;
 }
 
 /**
@@ -1800,7 +1802,9 @@ function isPhpParameterOf(node: SyntaxNode, name: string): boolean {
  */
 interface PhpBranchMemo {
   readonly writes: PhpVariableWrites;
-  readonly parameters: Map<number, readonly string[]>;
+  readonly parameters: Map<number, ReadonlyMap<string, SyntaxNode>>;
+  readonly docParams: PhpDocParamDecisions;
+  readonly untypedFormalCalls: Map<number, Set<number>>;
   readonly ifArms: Map<number, PhpIfArms>;
   readonly ends: Map<number, boolean>;
   readonly firstJumps: Map<number, number>;
@@ -1808,10 +1812,15 @@ interface PhpBranchMemo {
   readonly constructions: Map<string, string | null>;
 }
 
-function createPhpBranchMemo(writes: PhpVariableWrites): PhpBranchMemo {
+function createPhpBranchMemo(
+  writes: PhpVariableWrites,
+  docParams: PhpDocParamDecisions,
+): PhpBranchMemo {
   return {
     writes,
     parameters: new Map(),
+    docParams,
+    untypedFormalCalls: new Map(),
     ifArms: new Map(),
     ends: new Map(),
     firstJumps: new Map(),
@@ -1896,6 +1905,63 @@ function phpRebindingPath(
   return { levels, callable: null };
 }
 
+/** An untyped argument can implement the called method with a different return type. */
+function phpCallsIncomingFormal(
+  declaration: SyntaxNode,
+  name: string,
+  writes: PhpVariableWrites,
+  untypedCalls: ReadonlySet<number>,
+): boolean {
+  const rhs = declaration.childForFieldName('right');
+  if (rhs?.type !== 'member_call_expression' && rhs?.type !== 'nullsafe_member_call_expression')
+    return false;
+  const receiver = rhs.childForFieldName('object');
+  return (
+    receiver?.type === 'variable_name' &&
+    receiver.text === name &&
+    !writes.hasReceiverAssignment(name, receiver, untypedCalls)
+  );
+}
+
+/** The incoming value of a rebound untyped formal lasts until an assignment executes. */
+function phpFormalWrite(
+  match: CaptureMatch,
+  declaration: SyntaxNode,
+  name: string,
+  path: PhpRebindingPath,
+  memo: PhpBranchMemo,
+): { readonly initial: CaptureMatch[]; readonly binding: CaptureMatch } | undefined {
+  const callable = path.callable;
+  if (!callable) return undefined;
+  const parameters = memoized(memo.parameters, callable.id, () => phpFormalParameters(callable));
+  const formal = parameters.get(name);
+  if (!formal) return undefined;
+  const doc = memo.docParams(callable);
+  if (formal.childForFieldName('type') || doc.types.has(name) || doc.declined.has(name))
+    return { initial: [], binding: match };
+
+  const initial: CaptureMatch[] = [];
+  let untypedCalls = memo.untypedFormalCalls.get(formal.id);
+  if (!untypedCalls) {
+    untypedCalls = new Set<number>();
+    memo.untypedFormalCalls.set(formal.id, untypedCalls);
+    initial.push(phpWriteCapture({ name, anchor: formal }));
+  }
+  const result = phpCallsIncomingFormal(declaration, name, memo.writes, untypedCalls)
+    ? {
+        ...match,
+        '@type-binding.untyped': syntheticCapture('@type-binding.untyped', declaration, ''),
+      }
+    : match;
+  if (result !== match) untypedCalls.add(declaration.endIndex);
+  // An unconditional constructor or alias owns the name only after its RHS completes.
+  const binding =
+    path.levels.length === 0 && !result['@type-binding.resume']
+      ? { ...result, '@type-binding.resume': nodeToCapture('@type-binding.resume', declaration) }
+      : result;
+  return { initial, binding };
+}
+
 /**
  * Keep a rebinding of a parameter inside the branch arm that holds it (#4483).
  * PHP variables are function-scoped, so a local that reuses a parameter's
@@ -1929,15 +1995,19 @@ function confineBranchRebinding(
 ): CaptureMatch[] {
   const path = phpRebindingPath(declaration, memo);
   if (!path) return [];
-  const { levels, callable } = path;
+  const formal = phpFormalWrite(match, declaration, name, path, memo);
+  if (!formal) return [match];
+  const { levels } = path;
   const innermost = levels[0];
-  if (!innermost || !callable) return [match];
-  if (!memoized(memo.parameters, callable.id, () => phpParameterNames(callable)).includes(name))
-    return [match];
-  const binding = phpContinuationBinding(match);
+  if (!innermost) return [...formal.initial, formal.binding];
+  const binding = phpContinuationBinding(formal.binding);
   const continuation = phpContinuationFrom(binding);
   const out: CaptureMatch[] = [
-    { ...match, '@type-binding.extent': nodeToCapture('@type-binding.extent', innermost.arm) },
+    ...formal.initial,
+    {
+      ...formal.binding,
+      '@type-binding.extent': nodeToCapture('@type-binding.extent', innermost.arm),
+    },
   ];
   // The rebinding can still hold where the current arm ends normally.
   let reaches = true;
