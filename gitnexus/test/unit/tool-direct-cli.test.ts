@@ -465,6 +465,46 @@ describe('direct CLI tool commands', () => {
     }
   });
 
+  it.each([
+    ['12.5', '--line must be a positive integer'],
+    ['12oops', '--line must be a positive integer'],
+    ['1e2', '--line must be a positive integer'],
+    ['0x10', '--line must be a positive integer'],
+    ['0', '--line must be a positive integer'],
+    ['-1', '--line must be a positive integer'],
+    ['', '--line must be a positive integer'],
+    ['9007199254740992', '--line is too large'],
+  ])('rejects malformed impact line %j before opening the graph', async (line, reason) => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+      throw new Error('process.exit');
+    });
+    try {
+      const { impactCommand } = await import('../../src/cli/tool.js');
+      await expect(impactCommand('A', { mode: 'pdg', line })).rejects.toThrow('process.exit');
+      expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+      expect(stderr).toHaveBeenCalledWith(`${reason}\n`);
+      expect(initMock).not.toHaveBeenCalled();
+      expect(callToolMock).not.toHaveBeenCalled();
+    } finally {
+      exit.mockRestore();
+      stderr.mockRestore();
+    }
+  });
+
+  it.each([
+    ['12', 12],
+    [' 0012 ', 12],
+  ])('forwards valid impact line %j', async (line, expected) => {
+    callToolMock.mockResolvedValue({});
+    const { impactCommand } = await import('../../src/cli/tool.js');
+    await impactCommand('A', { mode: 'pdg', line });
+    expect(callToolMock).toHaveBeenCalledExactlyOnceWith(
+      'impact',
+      expect.objectContaining({ mode: 'pdg', line: expected }),
+    );
+  });
+
   it('localizes detect_changes formatter labels for Simplified Chinese', async () => {
     vi.stubEnv('GITNEXUS_LANG', 'zh-CN');
     callToolMock.mockResolvedValue({
