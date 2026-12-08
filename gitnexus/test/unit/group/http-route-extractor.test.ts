@@ -4196,7 +4196,7 @@ class WidgetController : WidgetApi {
     // not serve. Mirrors the Java rule (`prefixUnreadable`).
     describe.each([
       ['a constant', '@RequestMapping(Paths.BASE)'],
-      ['a placeholder', '@RequestMapping("\\${api.base}")'],
+      ['a placeholder', String.raw`@RequestMapping("\${api.base}")`],
       ['a constant element', '@RequestMapping(["/a", Paths.BASE])'],
       ['arrayOf with a constant', '@RequestMapping(path = arrayOf(Paths.BASE))'],
     ])('a Kotlin class prefix that is %s', (_label, mapping) => {
