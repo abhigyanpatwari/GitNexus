@@ -379,6 +379,14 @@
     "captureGroups": 13,
     "digest": "e030ed15a8fc8bc669df590eba327d002923032fc85ef05420abd8fe6f0238ec"
   },
+  "swift-property-wrappers/sort-access/Model.swift": {
+    "captureGroups": 21,
+    "digest": "d45a1ad8668dd36191db60c7b33e243489d5ac063594eebae854bd961d5e41df"
+  },
+  "swift-property-wrappers/sort-access/Views.swift": {
+    "captureGroups": 44,
+    "digest": "0d4f225ba9f1869f3fc9bb26cd23656241892b7daba1cee3abd1d22e6d8d1ef8"
+  },
   "swift-property-wrappers/visibility/One.swift": {
     "captureGroups": 9,
     "digest": "c19e8173404b1d1fa4dce16dc20285ab3ef2dd93427dbccb8e7e3a46b0ac8040"

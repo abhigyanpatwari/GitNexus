@@ -1,9 +1,4 @@
-import {
-  makeScopeId,
-  type ParsedFile,
-  type ReferenceSite,
-  type SymbolDefinition,
-} from 'gitnexus-shared';
+import { type ParsedFile, type ReferenceSite, type SymbolDefinition } from 'gitnexus-shared';
 import type { TypeReferenceBinding } from '../../scope-resolution/contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
@@ -47,7 +42,11 @@ function addDeclarations(index: TypeIndex, module: string, file: ParsedFile) {
   }
 }
 
-function visible(name: Declaration, file: string, owners: readonly string[]): boolean {
+function visible(
+  name: Pick<Declaration, 'path' | 'file' | 'access'>,
+  file: string,
+  owners: readonly string[],
+): boolean {
   if (!name.access || !fileAccess.has(name.access)) return true;
   if (name.file !== file) return false;
   const dot = name.path.lastIndexOf('.');
@@ -287,14 +286,14 @@ function sortKeyMatches(sort: readonly string[], decl: Declaration, ctx: LookupC
     if ('reason' in bound || bound.declaration?.definition?.nodeId !== definition.nodeId)
       return false;
   }
-  const scope = ctx.scopes.scopeTree.getScope(
-    makeScopeId({ filePath: decl.file, range: definition.declarationRange, kind: 'Class' }),
-  );
-  return (
-    scope?.ownedDefs.some(
-      (member) =>
-        member.type === 'Property' && member.qualifiedName?.split('.').at(-1) === sort.at(-1),
-    ) ?? false
+  const keys = decl.sortKeys?.filter((key) => key.name === sort.at(-1));
+  if (keys?.length !== 1) return false;
+  const [key] = keys;
+  if (decl.names !== ctx.names && !publicAccess.has(key.access ?? '')) return false;
+  return visible(
+    { path: `${decl.path}.${key.name}`, access: key.access, file: decl.file },
+    ctx.file,
+    ctx.site.owners,
   );
 }
 

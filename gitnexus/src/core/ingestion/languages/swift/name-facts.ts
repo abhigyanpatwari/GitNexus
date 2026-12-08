@@ -432,7 +432,7 @@ function assertParsed(node: SyntaxNode): void {
 }
 
 /** A `static` or `class` member declaration. */
-function isStaticMember(decl: SyntaxNode): boolean {
+export function isStaticMember(decl: SyntaxNode): boolean {
   for (const child of decl.children) {
     if (child === null) continue;
     if (child.type === 'static' || child.type === 'class') return true;

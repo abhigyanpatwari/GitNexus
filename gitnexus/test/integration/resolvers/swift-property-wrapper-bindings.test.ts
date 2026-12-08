@@ -97,6 +97,13 @@ const programs: Program[] = [
     ],
   },
   {
+    name: 'sort-access',
+    edges: ['Visible', 'VisibleInferred', 'Getter', 'Nested', 'FileLocal'].map(
+      (owner) => `${owner} -> Struct:Model.swift:Product`,
+    ),
+    refusals: [3, 4, 5, 8].map((line) => `Views.swift:${line} query sort key not proven`),
+  },
+  {
     name: 'ambiguous',
     edges: [],
     refusals: ['Views.swift:2 ambiguous type declaration'],

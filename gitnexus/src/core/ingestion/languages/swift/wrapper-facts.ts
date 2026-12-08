@@ -1,6 +1,7 @@
 import type { CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture, walkNamedTree, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalName } from './identifiers.js';
+import { isStaticMember } from './name-facts.js';
 import { splitSwiftImport } from './import-decomposer.js';
 import { nominalType, swiftWrapperOperand, type NominalType } from './wrapper-operand.js';
 
@@ -19,7 +20,13 @@ const LOCAL_SCOPE = new Set([
   'statements',
 ]);
 
+interface SortKey {
+  readonly name: string;
+  readonly access?: string;
+}
+
 export interface WrapperDeclaration {
+  readonly sortKeys?: readonly SortKey[];
   readonly path: string;
   readonly access?: string;
   readonly position: string;
@@ -133,6 +140,30 @@ function importsOf(root: SyntaxNode, branches: ReadonlyMap<number, Condition>) {
   return { imports, reexports };
 }
 
+const accessLevels = new Set(['open', 'public', 'package', 'internal', 'fileprivate', 'private']);
+
+function readAccess(node: SyntaxNode): string | undefined {
+  return childOfType(node, 'modifiers')?.namedChildren.find(
+    (part) => part?.type === 'visibility_modifier' && accessLevels.has(part.text),
+  )?.text;
+}
+
+function instanceSortKeys(type: SyntaxNode): SortKey[] {
+  const keys: SortKey[] = [];
+  const body = type.childForFieldName('body');
+  if (!body) return keys;
+  for (const member of body.namedChildren) {
+    if (member?.type !== 'property_declaration' || isStaticMember(member)) continue;
+    const access = readAccess(member);
+    for (const pattern of member.childrenForFieldName('name')) {
+      const identifier = pattern?.childForFieldName('bound_identifier');
+      if (identifier?.type === 'simple_identifier')
+        keys.push({ name: canonicalName(identifier.text), access });
+    }
+  }
+  return keys;
+}
+
 function recordDeclaration(
   node: SyntaxNode,
   path: string,
@@ -140,9 +171,8 @@ function recordDeclaration(
   facts: SwiftWrapperFacts,
 ) {
   if (node.childForFieldName('name')?.type === 'user_type') return; // extension
-  const access = childOfType(node, 'modifiers')?.namedChildren.find(
-    (c) => c?.type === 'visibility_modifier',
-  )?.text;
+  const access = readAccess(node);
+  const sortKeys = instanceSortKeys(node);
   const parameters = childOfType(node, 'type_parameters');
   const params =
     parameters?.namedChildren.filter((n): n is SyntaxNode => n?.type === 'type_parameter') ?? [];
@@ -155,6 +185,7 @@ function recordDeclaration(
     kind,
     arity: params.length,
     ...(bounds.some(Boolean) && { bounds }),
+    ...(sortKeys.length && { sortKeys }),
     ...(constrained && { constrained: true as const }),
     path,
     position: position(node),
