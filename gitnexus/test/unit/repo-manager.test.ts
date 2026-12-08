@@ -1382,7 +1382,9 @@ describe('registerRepo branch nesting (#2106)', () => {
         }
 
         expect(await recover(storage)).toEqual(['ready']);
-        expect(await fs.readdir(outside)).toEqual(escape === 'slot' ? ['lbug', 'slot'] : ['lbug']);
+        expect((await fs.readdir(outside)).sort()).toEqual(
+          escape === 'slot' ? ['lbug', 'slot'] : ['lbug'],
+        );
       },
     );
 
