@@ -190,6 +190,137 @@ function collectArrayWorkspace(
   return { candidates, filesByModule, incomplete };
 }
 
+/** What one file sees of the workspace while its array spellings are resolved. */
+interface FileView {
+  readonly resolutionConfig: unknown;
+  readonly filesByModule: ReadonlyMap<string, ParsedFile[]>;
+  readonly ownKeys: readonly string[];
+  readonly ownKeySet: ReadonlySet<string>;
+  readonly ownPackage: string | undefined;
+  readonly testable: ReadonlySet<string>;
+  readonly visibleModules: Map<string, Set<string>>;
+}
+
+function reexportTargets(imported: ParsedFile, name: string): string[] {
+  return imported.parsedImports
+    .filter((imp) => imp.kind === 'reexport' && importsName(imp, name))
+    .map((imp) => imp.targetRaw!);
+}
+
+function ownModuleNames(view: FileView): string[] {
+  const names: string[] = [];
+  for (const key of view.ownKeys) {
+    const module = swiftModuleSpecOf(key, view.resolutionConfig)?.name;
+    if (module) names.push(module);
+  }
+  return names;
+}
+
+function importedModules(file: ParsedFile, view: FileView, name: string): Set<string> {
+  const cached = view.visibleModules.get(name);
+  if (cached) return cached;
+  const seen = new Set<string>();
+  const queue = [
+    ...file.parsedImports.filter((imp) => importsName(imp, name)).map((imp) => imp.targetRaw!),
+    ...ownModuleNames(view),
+  ];
+  for (const module of queue) {
+    if (seen.has(module)) continue;
+    seen.add(module);
+    for (const imported of view.filesByModule.get(module) ?? []) {
+      queue.push(...reexportTargets(imported, name));
+    }
+  }
+  view.visibleModules.set(name, seen);
+  return seen;
+}
+
+function packageHidden(view: FileView, candidate: Candidate): boolean {
+  return (
+    candidate.declaration.access === 'package' &&
+    !!candidate.packageDirectory &&
+    !!view.ownPackage &&
+    candidate.packageDirectory !== view.ownPackage
+  );
+}
+
+function importedThroughKey(
+  file: ParsedFile,
+  view: FileView,
+  candidate: Candidate,
+  key: string,
+): boolean {
+  const { declaration } = candidate;
+  const module = swiftModuleSpecOf(key, view.resolutionConfig)?.name;
+  if (!module) return true;
+  if (declaration.access === 'internal' && !view.testable.has(module)) return false;
+  return importedModules(file, view, declaration.name).has(module);
+}
+
+function candidateVisible(
+  file: ParsedFile,
+  view: FileView,
+  candidate: Candidate,
+  ref: TypeRef,
+): boolean {
+  const { declaration, moduleKeys } = candidate;
+  if (declaration.scope) {
+    return candidate.file === file && contains(declaration.scope, ref.lookupPosition);
+  }
+  if (candidate.file === file) return true;
+  if (FILE_LOCAL_ACCESS.has(declaration.access)) return false;
+  if (moduleKeys.some((key) => view.ownKeySet.has(key))) return true;
+  if (packageHidden(view, candidate)) return false;
+  return moduleKeys.some((key) => importedThroughKey(file, view, candidate, key));
+}
+
+function missingImport(file: ParsedFile, view: FileView, head: string): boolean {
+  return [...importedModules(file, view, head)].some(
+    (module) => module !== 'Swift' && !view.filesByModule.has(module),
+  );
+}
+
+function uncertainFor(view: FileView): (candidate: Candidate) => boolean {
+  return (candidate) => {
+    const declaration = candidate.declaration;
+    if (candidate.conditional || declaration.kind === 'alias') return true;
+    return (
+      declaration.access === 'package' &&
+      !candidate.moduleKeys.some((key) => view.ownKeySet.has(key)) &&
+      (!candidate.packageDirectory || !view.ownPackage)
+    );
+  };
+}
+
+/** An optional spelling that is missing an import or names a visible workspace
+ * declaration cannot be trusted. */
+function wrapperDisplaced(
+  file: ParsedFile,
+  view: FileView,
+  candidates: readonly Candidate[],
+  wrapper: string | undefined,
+  ref: TypeRef,
+): boolean {
+  return (
+    !!wrapper &&
+    (missingImport(file, view, wrapper) ||
+      candidates.some(
+        (c) => c.declaration.name === wrapper && candidateVisible(file, view, c, ref),
+      ))
+  );
+}
+
+function refineScope(scope: Scope, refineBinding: (ref: TypeRef) => TypeRef): Scope {
+  let bindings: Map<string, TypeRef> | undefined;
+  for (const [name, ref] of scope.typeBindings) {
+    const updated = refineBinding(ref);
+    if (updated === ref) continue;
+    bindings ??= new Map(scope.typeBindings);
+    bindings.set(name, updated);
+  }
+  return bindings ? { ...scope, typeBindings: bindings } : scope;
+}
+
 /** Resolve named array spellings in the declaration's module and lexical scope
  * before the language-independent index step sees them. */
 export function qualifySwiftArrayBindings(
@@ -213,64 +344,16 @@ export function qualifySwiftArrayBindings(
         ?.testableModules,
     );
     const visibleModules = new Map<string, Set<string>>();
-    function imports(name: string): Set<string> {
-      let seen = visibleModules.get(name);
-      if (seen) return seen;
-      seen = new Set<string>();
-      const queue = file.parsedImports
-        .filter((imp) => importsName(imp, name))
-        .map((imp) => imp.targetRaw!);
-      for (const key of ownKeys) {
-        const module = swiftModuleSpecOf(key, resolutionConfig)?.name;
-        if (module) queue.push(module);
-      }
-      for (const module of queue) {
-        if (seen.has(module)) continue;
-        seen.add(module);
-        for (const imported of filesByModule.get(module) ?? []) {
-          for (const imp of imported.parsedImports) {
-            if (imp.kind === 'reexport' && importsName(imp, name)) queue.push(imp.targetRaw!);
-          }
-        }
-      }
-      visibleModules.set(name, seen);
-      return seen;
-    }
-    function visible(candidate: Candidate, ref: TypeRef): boolean {
-      const { declaration, moduleKeys } = candidate;
-      if (declaration.scope) {
-        return candidate.file === file && contains(declaration.scope, ref.lookupPosition);
-      }
-      if (candidate.file === file) return true;
-      if (FILE_LOCAL_ACCESS.has(declaration.access)) return false;
-      if (moduleKeys.some((key) => ownKeySet.has(key))) return true;
-      if (
-        declaration.access === 'package' &&
-        candidate.packageDirectory &&
-        ownPackage &&
-        candidate.packageDirectory !== ownPackage
-      )
-        return false;
-      return moduleKeys.some((key) => {
-        const module = swiftModuleSpecOf(key, resolutionConfig)?.name;
-        if (!module) return true;
-        if (declaration.access === 'internal' && !testable.has(module)) return false;
-        return imports(declaration.name).has(module);
-      });
-    }
-    function missingImport(head: string): boolean {
-      return [...imports(head)].some((module) => module !== 'Swift' && !filesByModule.has(module));
-    }
-
-    function uncertain(candidate: Candidate): boolean {
-      const declaration = candidate.declaration;
-      if (candidate.conditional || declaration.kind === 'alias') return true;
-      return (
-        declaration.access === 'package' &&
-        !candidate.moduleKeys.some((key) => ownKeySet.has(key)) &&
-        (!candidate.packageDirectory || !ownPackage)
-      );
-    }
+    const view: FileView = {
+      resolutionConfig,
+      filesByModule,
+      ownKeys,
+      ownKeySet,
+      ownPackage,
+      testable,
+      visibleModules,
+    };
+    const uncertain = uncertainFor(view);
 
     function refineBinding(ref: TypeRef): TypeRef {
       const written = ref.declaredSpelling;
@@ -279,37 +362,23 @@ export function qualifySwiftArrayBindings(
       const array = swiftArraySpelling(projection ? written.slice(0, -'.Element'.length) : written);
       if (!array || (!array.arrayHead && !array.optionalHead)) return ref;
       const wrapper = array.optionalHead;
-      if (
-        incomplete ||
-        (wrapper &&
-          (missingImport(wrapper) ||
-            candidates.some((c) => c.declaration.name === wrapper && visible(c, ref))))
-      ) {
+      if (incomplete || wrapperDisplaced(file, view, candidates, wrapper, ref)) {
         return { ...ref, declaredSpelling: UNRESOLVED_SWIFT_INDEX };
       }
       const head = array.arrayHead;
       if (!head) return ref;
-      if (missingImport(head)) return { ...ref, declaredSpelling: UNRESOLVED_SWIFT_INDEX };
+      if (missingImport(file, view, head))
+        return { ...ref, declaredSpelling: UNRESOLVED_SWIFT_INDEX };
       const shadows = candidates.filter(
         (c) =>
           (c.declaration.name === head ||
             (c.declaration.kind === 'subscript' && c.declaration.name === 'Array')) &&
-          visible(c, ref),
+          candidateVisible(file, view, c, ref),
       );
       return applyArrayIdentity(ref, head, array.element, projection, shadows, uncertain);
     }
 
-    function refine(scope: Scope): Scope {
-      let bindings: Map<string, TypeRef> | undefined;
-      for (const [name, ref] of scope.typeBindings) {
-        const updated = refineBinding(ref);
-        if (updated === ref) continue;
-        bindings ??= new Map(scope.typeBindings);
-        bindings.set(name, updated);
-      }
-      return bindings ? { ...scope, typeBindings: bindings } : scope;
-    }
-    const scopes = file.scopes.map(refine);
+    const scopes = file.scopes.map((scope) => refineScope(scope, refineBinding));
     if (scopes.some((scope, index) => scope !== file.scopes[index]))
       parsedFiles[i] = { ...file, scopes };
   }
