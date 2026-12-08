@@ -357,7 +357,7 @@ describe('hybrid graph writes (real LadybugDB)', () => {
         signal.throwIfAborted();
         const args = ['--import', tsxLoaderUrl(), runner, repo.dbPath];
         if (expectedFunctions !== undefined) args.push(String(expectedFunctions));
-        await promisify(execFile)(process.execPath, args, {
+        const { stdout } = await promisify(execFile)(process.execPath, args, {
           env: {
             ...process.env,
             GITNEXUS_HOME: path.join(repo.dbPath, '.git', 'gitnexus-home'),
@@ -371,6 +371,7 @@ describe('hybrid graph writes (real LadybugDB)', () => {
             cause: error,
           });
         });
+        return stdout;
       }
       try {
         initGitRepo(repo.dbPath);
@@ -382,12 +383,12 @@ describe('hybrid graph writes (real LadybugDB)', () => {
           Array.from({ length: functions }, (_, i) => `export function f${i}() {}`).join('\n'),
         );
         commitAll(repo.dbPath, 'add one large source file');
-        await analyze('growth', functions);
+        expect(await analyze('growth', functions)).toMatch(/^Mutation write mode: full$/m);
 
         // Only the persisted rows can put the now-empty file over the threshold.
         await writeFile(source, 'export {};\n');
         commitAll(repo.dbPath, 'empty the large source file');
-        await analyze('shrink', 0);
+        expect(await analyze('shrink', 0)).toMatch(/^Mutation write mode: full$/m);
       } finally {
         await repo.cleanup();
       }

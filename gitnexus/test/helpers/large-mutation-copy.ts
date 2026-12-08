@@ -12,6 +12,7 @@ const callbacks = { onProgress() {}, onLog: (message: string) => logs.push(messa
 try {
   const { incrementalStats } = await runFullAnalysis(repo, options, callbacks);
   if (expectedFunctions !== undefined) {
+    process.stdout.write(`Mutation write mode: ${incrementalStats?.writeMode}\n`);
     assert.equal(incrementalStats?.changedFiles, 1, logs.join('\n'));
     assert.equal(incrementalStats.writeMode, 'full', logs.join('\n'));
     assert.ok(
