@@ -266,15 +266,6 @@ export function recordCommonJsModuleKind(
     ensureDeclarationScope(pending).classicScript = true;
 }
 
-/**
- * `ScopeResolver.topLevelDeclarationsAreProgramGlobal`: only a classic script
- * shares its top-level declarations with the other files. An ES module or a
- * CommonJS module keeps them to itself.
- */
-export function topLevelDeclarationsAreProgramGlobal(file: ParsedFile): boolean {
-  return declarationScope(file.captureSideChannel)?.classicScript === true;
-}
-
 export function collectCommonJsModuleKind(
   filePath: string,
 ): boolean | DeclarationScope | undefined {

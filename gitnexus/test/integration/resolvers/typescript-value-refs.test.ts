@@ -1017,6 +1017,14 @@ const moduleLocalFixtures = {
     'registry.js': `${REGISTRY_BODY}\nmodule.exports = { registry };\n`,
     'caller.js': `function run() {${CALLER_BODY}}\nmodule.exports = { run };\n`,
   },
+  // Node reads every `.js` file of a `"type": "module"` package as an ES module,
+  // even one with no import or export statement.
+  'ES module package (.js without import or export)': {
+    'package.json': '{ "name": "esm-pkg", "type": "module" }\n',
+    'local.js': `${LOCAL_DECLARATIONS}\nfunction useLocal() { return [Promise, Object, Reflect]; }\n`,
+    'registry.js': `${REGISTRY_BODY}\nexport { registry };\n`,
+    'caller.js': `export function run() {${CALLER_BODY}}\n`,
+  },
   'ES module (.ts)': {
     'local.ts': `${LOCAL_DECLARATIONS}\nexport const useLocal = () => [Promise, Object, Reflect];\n`,
     'registry.ts': `${REGISTRY_BODY}\nexport { registry };\n`,

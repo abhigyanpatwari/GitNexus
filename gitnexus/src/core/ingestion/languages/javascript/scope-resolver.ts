@@ -48,6 +48,7 @@ import { loadTsconfigIndex } from '../typescript/tsconfig.js';
 import {
   bindModuleFormatExports,
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
+  topLevelDeclarationsAreProgramGlobal,
   typescriptModuleExports,
 } from '../typescript/module-exports.js';
 import { isCommonJsExportAssignment } from '../typescript/cjs-export-receiver.js';
@@ -56,7 +57,6 @@ import {
   type WorkspacePackageOptions,
 } from '../typescript/workspace-packages.js';
 import { isJsSelfBoundCallableFallbackPlausible } from './callable-visibility.js';
-import { topLevelDeclarationsAreProgramGlobal } from '../typescript/module-kind.js';
 import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
 
 async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {

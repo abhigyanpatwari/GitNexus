@@ -55,7 +55,6 @@ import type { ParsedFile } from 'gitnexus-shared';
 import { SupportedLanguages, getLanguageFromFilename } from 'gitnexus-shared';
 import { generateId } from '../../../../lib/utils.js';
 import { typescriptScopeResolver } from '../typescript/scope-resolver.js';
-import { topLevelDeclarationsAreProgramGlobal } from '../typescript/module-kind.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bindings.js';
@@ -64,6 +63,8 @@ import { vueProvider } from '../vue.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
 import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
+  bindPackageEsmScripts,
+  topLevelDeclarationsAreProgramGlobal,
   typescriptModuleExports,
 } from '../typescript/module-exports.js';
 import { loadNodeWorkspacePackages } from '../typescript/workspace-packages.js';
@@ -93,7 +94,13 @@ async function loadResolutionConfig(repoPath: string, fresh = false) {
 }
 
 const vueScopeResolver: ScopeResolver = {
-  populateWorkspaceReferences: canonicalizeEcmaWorkspaceBindings,
+  populateWorkspaceReferences(files, context) {
+    canonicalizeEcmaWorkspaceBindings(files);
+    const config = context.resolutionConfig as
+      | Awaited<ReturnType<typeof loadResolutionConfig>>
+      | undefined;
+    bindPackageEsmScripts(files, null, config?.nodeWorkspacePackages ?? null);
+  },
   // T[] has a built-in number index. A generic name (even Array) can instead
   // declare an index signature whose result is unrelated to its type argument.
   elementTypeOf: (type, via) => (type.endsWith('[]') ? indexOnlyElementType(type, via) : undefined),

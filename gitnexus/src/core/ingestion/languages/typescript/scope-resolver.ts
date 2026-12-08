@@ -42,11 +42,11 @@ import { typescriptProvider, javascriptProvider } from '../typescript.js';
 import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
   bindModuleFormatExports,
+  topLevelDeclarationsAreProgramGlobal,
   typescriptModuleExports,
 } from './module-exports.js';
 import { isCommonJsExportAssignment } from './cjs-export-receiver.js';
 import { loadTsconfigIndex, type TsconfigIndex } from './tsconfig.js';
-import { topLevelDeclarationsAreProgramGlobal } from './module-kind.js';
 import {
   loadNodeWorkspacePackages,
   type NodeWorkspacePackages,
