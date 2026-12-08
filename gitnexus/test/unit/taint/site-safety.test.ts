@@ -110,6 +110,23 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
     expect(hasTaintSafeSites(cfg)).toBe(false);
   });
 
+  it('rejects a call end offset of zero, which no call expression can have', () => {
+    const cfg = cfgOf('function f(req) { if (!isValidText(req.body)) return; exec(req.body); }');
+    expect(hasTaintSafeSites(cfg)).toBe(true);
+    const calls = cfg.blocks
+      .flatMap((block) => block.statements ?? [])
+      .flatMap((statement) => statement.refinement?.barrier?.calls ?? []);
+    expect(calls.length).toBeGreaterThan(0);
+    // Every harvested end is the absolute offset one past the call's last character.
+    expect(calls.every(([, end]) => end > 0)).toBe(true);
+    for (const statement of cfg.blocks.flatMap((block) => block.statements ?? [])) {
+      const barrier = statement.refinement?.barrier;
+      if (barrier?.calls)
+        Object.assign(barrier, { calls: barrier.calls.map(([site]) => [site, 0]) });
+    }
+    expect(hasTaintSafeSites(cfg)).toBe(false);
+  });
+
   it('out-of-range receiver', () => {
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.receiver = 999)))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.receiver = -1)))).toBe(false);

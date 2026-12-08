@@ -84,8 +84,9 @@ function safeEffects(value: BarrierEffects, count: number, siteCount: number): b
           Number.isInteger(c[0]) &&
           c[0] >= 0 &&
           c[0] < siteCount &&
+          // An absolute end offset: a call expression always ends after position 0.
           Number.isSafeInteger(c[1]) &&
-          c[1] >= 0,
+          c[1] > 0,
       )
     )
   )
