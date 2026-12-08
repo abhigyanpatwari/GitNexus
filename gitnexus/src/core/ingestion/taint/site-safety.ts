@@ -20,10 +20,39 @@
  * consumer, and the guard must evolve with the matcher that dereferences
  * these fields.
  */
-import type { BarrierEffects } from './value-refinement.js';
+import type { BarrierAlias, BarrierEffects, BarrierWrite } from './value-refinement.js';
 import type { FunctionCfg, SiteRecord, StatementFacts } from '../cfg/types.js';
 
 const SITE_KINDS = new Set<SiteRecord['kind']>(['call', 'new', 'member-read']);
+
+function validPath(path: unknown): boolean {
+  return Array.isArray(path) && path.every((slot) => slot === null || typeof slot === 'string');
+}
+
+function validAlias(alias: BarrierAlias, validBinding: (binding: number) => boolean): boolean {
+  if (!Array.isArray(alias) || !validBinding(alias[0]) || !validBinding(alias[1])) return false;
+  if (alias.length === 2) return true;
+  const access = alias[2];
+  if (alias.length !== 3 || !access || !validPath(access.path)) return false;
+  if (access.targetProperty !== undefined)
+    return typeof access.targetProperty === 'string' && access.copiedExcept === undefined;
+  return (
+    access.copiedExcept === undefined ||
+    (Array.isArray(access.copiedExcept) &&
+      access.copiedExcept.every((key) => typeof key === 'string'))
+  );
+}
+
+function validWrite(write: BarrierWrite, validBinding: (binding: number) => boolean): boolean {
+  return (
+    write &&
+    validBinding(write.binding) &&
+    Number.isSafeInteger(write.end) &&
+    write.end >= 0 &&
+    (write.property === undefined || typeof write.property === 'string') &&
+    (write.tail === undefined || validPath(write.tail))
+  );
+}
 
 function safeEffects(value: BarrierEffects, count: number, siteCount: number): boolean {
   const validBinding = (b: number) => Number.isInteger(b) && b >= 0 && b < count;
@@ -49,23 +78,12 @@ function safeEffects(value: BarrierEffects, count: number, siteCount: number): b
     return false;
   if (
     aliases !== undefined &&
-    !(
-      Array.isArray(aliases) &&
-      aliases.every((a) => Array.isArray(a) && a.length === 2 && a.every(validBinding))
-    )
+    !(Array.isArray(aliases) && aliases.every((alias) => validAlias(alias, validBinding)))
   )
     return false;
   return (
     writes === undefined ||
-    (Array.isArray(writes) &&
-      writes.every(
-        (w) =>
-          w &&
-          validBinding(w.binding) &&
-          Number.isSafeInteger(w.end) &&
-          w.end >= 0 &&
-          (w.property === undefined || typeof w.property === 'string'),
-      ))
+    (Array.isArray(writes) && writes.every((write) => validWrite(write, validBinding)))
   );
 }
 

@@ -2,6 +2,7 @@
  * #3913 — validating-predicate barrier guards (CDG, `__proto__` callees, filter).
  */
 import { runInNewContext } from 'node:vm';
+import { transformSync } from 'esbuild';
 import { describe, it, expect, vi } from 'vitest';
 import { cfgOf, cfgsOf, importsFor } from '../../helpers/ts-cfg-harness.js';
 import { computeReachingDefs } from '../../../src/core/ingestion/cfg/reaching-defs.js';
@@ -224,13 +225,14 @@ describe('barrier values observed by the recorder (#4424)', () => {
     body: string,
     request: () => object,
     expected: { checked: string; recorded: string[]; finding: boolean },
-    flag = false,
+    { flag = false, mech = recorder } = {},
   ) {
     const source = `function f(req, flag) { ${body} }\n${validator}`;
     const checked: string[] = [];
     const recorded: string[] = [];
+    const executable = transformSync(source, { loader: 'ts' }).code;
     runInNewContext(
-      `${source}\nconst validate = isValidText; isValidText = h => { checked.push(String(h)); return validate(h); }; f(req, flag);`,
+      `${executable}\nconst validate = isValidText; isValidText = h => { checked.push(String(h)); return validate(h); }; f(req, flag);`,
       {
         req: request(),
         flag,
@@ -244,7 +246,7 @@ describe('barrier values observed by the recorder (#4424)', () => {
     );
     expect(checked).toEqual([expected.checked]);
     expect(recorded).toEqual(expected.recorded);
-    const { flows } = analyze(source, 0, { mech: recorder });
+    const { flows } = analyze(source, 0, { mech });
     expect(flows.findings.length > 0).toBe(expected.finding);
     expect(flows.kills.length > 0).toBe(!expected.finding);
   }
@@ -281,17 +283,60 @@ describe('barrier values observed by the recorder (#4424)', () => {
     );
   });
 
-  it.each([
-    ['const a = data;', 'a.host = req.query;'],
+  const memberAliases = [
     ['const {body: a} = req;', 'a.host = req.query;'],
     ['const outer = {...req};', 'outer.body.host = req.query;'],
-  ])('keeps a local-property warning through %s', (before, write) => {
+  ] as const;
+
+  it.each([['const a = data;', 'a.host = req.query;'], ...memberAliases])(
+    'keeps a local-property warning through %s',
+    (before, write) => {
+      check(
+        `const data = req.body; ${before} if (!isValidText(data.host)) return; ${write} record(data.host);`,
+        property,
+        warning,
+      );
+    },
+  );
+
+  it.each(memberAliases)('observes changes inside the checked body through %s', (alias, write) => {
     check(
-      `const data = req.body; ${before} if (!isValidText(data.host)) return; ${write} record(data.host);`,
-      property,
+      `${alias} ${guard} ${write} ${sink}`,
+      () => ({
+        body: {
+          host: 'good',
+          toString() {
+            return this.host;
+          },
+        },
+        query: changed,
+      }),
       warning,
     );
   });
+
+  it.each([
+    ['const {body: a} = req;', 'a.host = req.query;', warning],
+    ['const {other: a} = req;', 'a.host = req.query;', safe],
+    ['const outer = {...req};', 'outer.body.host = req.query;', warning],
+    ['const outer = {...req};', 'outer.body = {host: req.query};', safe],
+    ['const outer = {...req, body: {host: "own"}};', 'outer.body.host = req.query;', safe],
+    ['const outer = {...req, body: req.body};', 'outer.body.host = req.query;', warning],
+  ] as const)(
+    'checks writes through %s %s when data.host is the source',
+    (alias, write, result) => {
+      const mech = {
+        ...recorder,
+        sources: [{ ...MECH.sources[0], objects: ['data'], properties: ['host'] }],
+      };
+      check(
+        `const data = req.body; ${alias} if (!isValidText(data.host)) return; ${write} record(data.host);`,
+        () => ({ ...property(), other: { host: 'other' } }),
+        result,
+        { mech },
+      );
+    },
+  );
 
   it.each([
     ['', '[req.body] = [req.query];'],
@@ -299,6 +344,7 @@ describe('barrier values observed by the recorder (#4424)', () => {
     ['', String.raw`req["\u0062ody"] = req.query;`],
     ['', 'Object.assign((req), {body: req.query});'],
     ['', 'Object.assign(...[req, {body: req.query}]);'],
+    ['', '(<any>req).body = req.query;'],
     ['', 'writeValue?.(req, req.query);'],
     ['', '(writeValue)(req, req.query);'],
     ['req.update = function(value) { this.body = value; };', 'req.update?.(req.query);'],
@@ -351,6 +397,8 @@ describe('barrier values observed by the recorder (#4424)', () => {
     'observe({...req});',
     'Object.freeze(req);',
     'Object.assign(req, {other: req.query});',
+    'Object.assign(req, { "": req.query });',
+    '(<any>req).other = req.query;',
     'let a = req; a = {}; a.body = req.query;',
   ])('keeps the checked source property through %s', (between) => {
     check(`${guard} ${between} ${sink}`, scalar, safe);
@@ -371,7 +419,7 @@ describe('barrier values observed by the recorder (#4424)', () => {
         `${guard} if (flag) { delete req.body; return; } ${sink}`,
         scalar,
         { ...safe, recorded: flag ? [] : ['good'] },
-        flag,
+        { flag },
       );
     },
   );

@@ -91,8 +91,12 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
   it.each([
     { aliases: [[0, 999]] },
     { aliases: 'invalid' },
+    { aliases: [[0, 0, { path: [42] }]] },
+    { aliases: [[0, 0, { path: [], copiedExcept: 'host' }]] },
+    { aliases: [[0, 0, { path: [], targetProperty: 42 }]] },
     { writes: [{ binding: 0, end: -1 }] },
     { writes: [{ binding: 0, end: 1, property: 42 }] },
+    { writes: [{ binding: 0, end: 1, property: 'body', tail: [false] }] },
     { simpleCondition: 'true' },
     { calls: [[0, -1]] },
   ])('rejects malformed barrier facts on a statement without sites', (barrier) => {

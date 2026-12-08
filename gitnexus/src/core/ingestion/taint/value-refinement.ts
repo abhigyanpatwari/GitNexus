@@ -16,8 +16,23 @@ export type ValueExpression =
 export interface BarrierWrite {
   readonly binding: number;
   readonly property?: string;
+  /** Further slots down to the actual write. A dynamic subscript is null. */
+  readonly tail?: BarrierPath;
   readonly end: number;
 }
+
+export type BarrierPath = readonly (string | null)[];
+
+export interface BarrierAliasAccess {
+  readonly path: BarrierPath;
+  /** A named slot of the target holds this value. */
+  readonly targetProperty?: string;
+  /** Present for a shallow copy. Later initializers override the listed source slots. */
+  readonly copiedExcept?: readonly string[];
+}
+
+/** A two-element pair copies the source binding. The optional access describes member aliases. */
+export type BarrierAlias = readonly [target: number, source: number, access?: BarrierAliasAccess];
 
 export interface BarrierEffects {
   /** Pairs of [statement-local call site, end offset] in the same coordinates as writes. */
@@ -25,8 +40,7 @@ export interface BarrierEffects {
   /** The entire condition calls a predicate on a binding or one of its immediate slots. */
   readonly simpleCondition?: true;
   readonly writes?: readonly BarrierWrite[];
-  /** A whole-binding assignment, [target, source], used with reaching definitions. */
-  readonly aliases?: ReadonlyArray<readonly [number, number]>;
+  readonly aliases?: readonly BarrierAlias[];
 }
 
 export interface StatementValueFacts {

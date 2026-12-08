@@ -1,5 +1,11 @@
-import type { BarrierEffects, BarrierWrite } from '../../taint/value-refinement.js';
+import type {
+  BarrierAlias,
+  BarrierEffects,
+  BarrierPath,
+  BarrierWrite,
+} from '../../taint/value-refinement.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { propertyValueNode } from './property-assignment-loop.js';
 
 interface Operands {
   resolve(node: SyntaxNode): number;
@@ -8,39 +14,32 @@ interface Operands {
   external(node: SyntaxNode): boolean;
 }
 
-type Target = Omit<BarrierWrite, 'end'>;
-const wrappers = new Set([
-  'parenthesized_expression',
-  'non_null_expression',
-  'as_expression',
-  'satisfies_expression',
-]);
+interface Target {
+  binding: number;
+  path: BarrierPath;
+}
 
 function unwrap(node: SyntaxNode | null): SyntaxNode | null {
-  while (node && wrappers.has(node.type))
-    node = node.namedChildren.find((c) => c.type !== 'comment') ?? null;
-  return node;
+  return propertyValueNode(node ?? undefined) ?? null;
 }
 
 function isMember(node: SyntaxNode): boolean {
   return node.type === 'member_expression' || node.type === 'subscript_expression';
 }
 
-/** The first slot off the binding. An unknown subscript may select any slot. */
+/** Keep the root and every selected slot. An unknown subscript may select any slot. */
 function targetOf(node: SyntaxNode | null, operands: Operands): Target | undefined {
   let root = unwrap(node);
-  let property: string | undefined;
+  const path: (string | null)[] = [];
   while (root && isMember(root)) {
     const key = root.childForFieldName('property') ?? root.childForFieldName('index');
-    property =
-      key && (root.type === 'member_expression' || key.type === 'string')
-        ? operands.key(key)
-        : undefined;
+    const literal = key && (root.type === 'member_expression' || key.type === 'string');
+    path.push(literal ? (operands.key(key) ?? null) : null);
     root = unwrap(root.childForFieldName('object'));
   }
-  if (root?.type !== 'identifier') return undefined;
-  const binding = operands.resolve(root);
-  return property === undefined ? { binding } : { binding, property };
+  if (root?.type !== 'identifier' && root?.type !== 'shorthand_property_identifier')
+    return undefined;
+  return { binding: operands.resolve(root), path: path.reverse() };
 }
 
 function assignedMembers(node: SyntaxNode | null, add: (node: SyntaxNode) => void): void {
@@ -89,7 +88,7 @@ function* argumentsInOrder(args: SyntaxNode[]): Generator<SyntaxNode> {
   }
 }
 
-type RecordWrite = (target: SyntaxNode, property?: string) => void;
+type RecordWrite = (target: SyntaxNode, property?: string | null) => void;
 
 function assignedKeys(source: SyntaxNode, operands: Operands): string[] | undefined {
   if (source.type !== 'object') return undefined;
@@ -98,7 +97,7 @@ function assignedKeys(source: SyntaxNode, operands: Operands): string[] | undefi
     if (entry.type === 'comment') continue;
     const key = entry.childForFieldName('key');
     const name = key && operands.key(key);
-    if (entry.type !== 'pair' || !name) return undefined;
+    if (entry.type !== 'pair' || typeof name !== 'string') return undefined;
     keys.push(name);
   }
   return keys;
@@ -108,9 +107,9 @@ function assignWrites(args: Generator<SyntaxNode>, operands: Operands, add: Reco
   const target = unwrap(args.next().value ?? null);
   if (!target) return;
   for (const source of args) {
-    const keys = target.type === 'identifier' && assignedKeys(source, operands);
+    const keys = assignedKeys(source, operands);
     if (!keys) {
-      add(target);
+      add(target, null);
       return;
     }
     for (const property of keys) add(target, property);
@@ -137,11 +136,95 @@ function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): voi
       return;
     }
   }
-  if (receiver) add(receiver);
+  if (receiver) add(receiver, null);
   for (const arg of args) {
     const value = unwrap(arg);
     // Passing a member value or a fresh container does not pass its owning slot.
-    if (value?.type === 'identifier') add(value);
+    if (value?.type === 'identifier') add(value, null);
+  }
+}
+
+function bindPatternAliases(
+  left: SyntaxNode | null,
+  source: Target,
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  switch (left?.type) {
+    case 'identifier':
+    case 'shorthand_property_identifier_pattern': {
+      const target = operands.resolve(left);
+      aliases.push(
+        source.path.length
+          ? [target, source.binding, { path: source.path }]
+          : [target, source.binding],
+      );
+      break;
+    }
+    case 'assignment_pattern':
+    case 'object_assignment_pattern':
+      bindPatternAliases(left.childForFieldName('left'), source, operands, aliases);
+      break;
+    case 'object_pattern':
+      for (const entry of left.namedChildren) {
+        if (entry.type === 'rest_pattern' || entry.type === 'comment') continue;
+        const key = entry.childForFieldName('key');
+        const binding = entry.childForFieldName('value') ?? entry;
+        const shorthand = entry.childForFieldName('left') ?? entry;
+        const property = key ? operands.key(key) : shorthand.text;
+        bindPatternAliases(
+          binding,
+          { binding: source.binding, path: [...source.path, property ?? null] },
+          operands,
+          aliases,
+        );
+      }
+  }
+}
+
+function literalSlot(entry: SyntaxNode, operands: Operands): string | undefined {
+  if (entry.type === 'shorthand_property_identifier') return entry.text;
+  const key = entry.childForFieldName('key') ?? entry.childForFieldName('name');
+  if (!key) return undefined;
+  const name = operands.key(key);
+  // An uncomputed prototype setter in a literal does not define an own slot.
+  if (entry.type === 'pair' && key.type !== 'computed_property_name' && name === '__proto__')
+    return undefined;
+  return name;
+}
+
+function collectAliases(
+  left: SyntaxNode | null,
+  right: SyntaxNode | null,
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  if (left?.type !== 'identifier' || right?.type !== 'object') {
+    const source = targetOf(right, operands);
+    if (source) bindPatternAliases(left, source, operands, aliases);
+    return;
+  }
+  const target = operands.resolve(left);
+  const overridden = new Set<string>();
+  for (const entry of [...right.namedChildren].reverse()) {
+    if (entry.type === 'spread_element') {
+      const source = targetOf(
+        entry.namedChildren.find((child) => !child.isExtra) ?? null,
+        operands,
+      );
+      if (source)
+        aliases.push([
+          target,
+          source.binding,
+          { path: source.path, copiedExcept: [...overridden] },
+        ]);
+      continue;
+    }
+    const name = literalSlot(entry, operands);
+    if (name === undefined || overridden.has(name)) continue;
+    overridden.add(name);
+    const source = targetOf(entry.childForFieldName('value') ?? entry, operands);
+    if (source) aliases.push([target, source.binding, { path: source.path, targetProperty: name }]);
   }
 }
 
@@ -150,22 +233,25 @@ export function readBarrierEffects(
   statement: SyntaxNode,
   operands: Operands,
 ): BarrierEffects | undefined {
-  const aliases: [number, number][] = [];
+  const aliases: BarrierAlias[] = [];
   const writes: BarrierWrite[] = [];
   function visit(node: SyntaxNode): void {
     if (operands.opaque(node)) return;
     const add: RecordWrite = (target, property) => {
       const ref = targetOf(target, operands);
-      if (ref)
-        writes.push({ ...ref, ...(property !== undefined && { property }), end: node.endIndex });
+      if (!ref) return;
+      const path = property === undefined ? ref.path : [...ref.path, property];
+      const [first, ...tail] = path;
+      writes.push({
+        binding: ref.binding,
+        ...(typeof first === 'string' && { property: first }),
+        ...(tail.length && { tail }),
+        end: node.endIndex,
+      });
     };
-    /** One binding or assignment: an identifier-to-identifier copy is an alias. */
     const assignment = (left: SyntaxNode | null, right: SyntaxNode | null): void => {
       const lhs = unwrap(left);
-      const rhs = unwrap(right);
-      if (lhs?.type === 'identifier' && rhs?.type === 'identifier') {
-        aliases.push([operands.resolve(lhs), operands.resolve(rhs)]);
-      }
+      collectAliases(lhs, unwrap(right), operands, aliases);
       assignedMembers(lhs, add);
     };
     switch (node.type) {
