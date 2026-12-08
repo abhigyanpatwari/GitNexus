@@ -303,21 +303,33 @@ function hasConversionOnlyArgType(
   return argTypes.some((type) => prefixes.some((prefix) => type.startsWith(prefix)));
 }
 
-function exactTypeSlotMatches(
-  argType: string,
-  paramType: string,
-  argTypeClass?: ParameterTypeClass,
-  paramTypeClass?: ParameterTypeClass,
-): boolean {
-  if (argType !== paramType) return false;
-  // The normalized names alone establish an exact match only when a shape
-  // is unavailable. Two known shapes need the provider's conversion ordering.
-  return (
-    argTypeClass === undefined ||
-    paramTypeClass === undefined ||
-    argTypeClass.indirection === 'unknown' ||
-    paramTypeClass.indirection === 'unknown'
-  );
+function hasConcreteShape(type?: ParameterTypeClass): boolean {
+  return type !== undefined && type.indirection !== 'unknown';
+}
+
+// A known argument shape needs conversion ranking even when a candidate's own
+// shape is missing. Without argument shape evidence, preserve spelling matches.
+const exactTypeSlotMatches: (...slot: Parameters<ConversionRankFn>) => boolean = (
+  argType,
+  paramType,
+  argument,
+) => argType === paramType && !hasConcreteShape(argument);
+
+function conversionSlotRank(
+  rank: ConversionRankFn,
+  argument: string,
+  parameter: string,
+  argumentClass?: ParameterTypeClass,
+  parameterClass?: ParameterTypeClass,
+): number {
+  // A missing shape can still be an exact match for this spelling. Compare it
+  // alongside candidates with complete evidence, including the other slots.
+  if (
+    argument === parameter &&
+    (!hasConcreteShape(argumentClass) || !hasConcreteShape(parameterClass))
+  )
+    return 0;
+  return rank(argument, parameter, argumentClass, parameterClass);
 }
 
 function isPointerShape(typeClass: ParameterTypeClass): boolean {
@@ -359,7 +371,8 @@ function rankByConversion(
         ranks.push(0); // unknown arg → any-match (rank 0)
         continue;
       }
-      const r = rankFn(
+      const r = conversionSlotRank(
+        rankFn,
         argTypes[i],
         paramType,
         argTypeClasses?.[i],

@@ -223,6 +223,30 @@ describe('narrowOverloadCandidates with C++ pointer-rank sidecars (#1637)', () =
     expect(result.map((d) => d.nodeId)).toEqual(['f:intptr']);
   });
 
+  it('retains the pointer overload when a competing normalized parameter lacks shape metadata', () => {
+    const source = `int narrow(int) { return 1; }
+int narrow(int*) { return 2; }
+int withPointer(int* p) { return narrow(p); }`;
+    const defs = (extractParsedFile(cppProvider, source, 'ranks.cpp')?.localDefs ?? []).filter(
+      (def) => def.qualifiedName === 'narrow',
+    );
+    const scalar = { ...defs[0], parameterTypeClasses: undefined };
+    const exact = defs[1];
+    for (const candidates of [
+      [scalar, exact],
+      [exact, scalar],
+    ]) {
+      const winners = narrowOverloadCandidates(candidates, 1, ['int'], {
+        argumentTypeClasses: exact.parameterTypeClasses,
+        conversionRankFn: cppConversionRank,
+      });
+      expect(winners).toEqual(candidates);
+      expect(
+        narrowOverloadCandidates(candidates, 1, ['int'], { conversionRankFn: cppConversionRank }),
+      ).toEqual(candidates);
+    }
+  });
+
   it('does not treat normalized value and pointer types as exact matches', () => {
     const byPointer = mkDef('f:intptr', ['int'], [pointer('int')]);
     const byBool = mkDef('f:bool', ['bool'], [value('bool')]);
