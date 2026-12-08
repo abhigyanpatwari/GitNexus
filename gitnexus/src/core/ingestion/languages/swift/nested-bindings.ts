@@ -50,7 +50,9 @@ function visibleRegions(owner: SyntaxNode, identifier: SyntaxNode): BindingRegio
     (child) => child.type === 'else' || child.type === '{' || child.type === ':',
   );
   const end = delimiter?.previousSibling;
-  return end && end.endIndex >= start.endIndex ? [{ start, end }, ...ordinary] : ordinary;
+  if (!end) return ordinary;
+  if (end.endIndex < start.endIndex) return ordinary;
+  return [{ start, end }, ...ordinary];
 }
 
 const BINDERS = new Set([
@@ -143,7 +145,11 @@ function seesParameter(owner: SyntaxNode, body: SyntaxNode, name: string): boole
     (value?.type === 'array_literal' ||
       value?.type === 'simple_identifier' ||
       hasCapturedPropertyType(owner));
-  for (let node: SyntaxNode | null = owner; node && node.id !== body.id; node = node.parent) {
+  for (
+    let node: SyntaxNode | null = owner;
+    node !== null && node.id !== body.id;
+    node = node.parent
+  ) {
     if (masksParameter(node, name)) return false;
     // A standalone local has its own initializer even after a successful guard.
     if (local) continue;
@@ -245,10 +251,15 @@ function unwrapEffects(value: SyntaxNode | null): SyntaxNode | null {
 }
 
 function hasCapturedPropertyType(owner: SyntaxNode): boolean {
+  if (owner.type !== 'property_declaration') return false;
+  if (owner.namedChildren.some((child) => child.type === 'type_annotation')) return true;
+  const value = owner.childForFieldName('value');
+  // A wrapped call is typed by the query only when it names its callee bare; a
+  // member callee (`try h.make()`) keeps the lexical binding below.
+  const call = unwrapEffects(value);
   return (
-    owner.type === 'property_declaration' &&
-    (owner.namedChildren.some((child) => child.type === 'type_annotation') ||
-      unwrapEffects(owner.childForFieldName('value'))?.type === 'call_expression')
+    value?.type === 'call_expression' ||
+    (call?.type === 'call_expression' && call.firstNamedChild?.type === 'simple_identifier')
   );
 }
 
