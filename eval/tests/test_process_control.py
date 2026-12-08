@@ -862,7 +862,7 @@ def test_parse_proc_stat_handles_parens_and_spaces_in_comm() -> None:
 
 def _fake_proc_member(proc_root: Path, pid: int, state: str, pgid: int) -> None:
     entry = proc_root / str(pid)
-    (entry / "task" / str(pid)).mkdir(parents=True)
+    (entry / "task" / str(pid)).mkdir(parents=True, exist_ok=True)
     stat = f"{pid} (p) {state} 1 {pgid} {pgid} 0\n"
     (entry / "stat").write_text(stat)
     (entry / "task" / str(pid) / "stat").write_text(stat)
@@ -879,7 +879,7 @@ def test_group_liveness_sees_a_member_forked_while_proc_is_listed(
     live 102 makes the group live. A 102 that is itself a zombie by the next
     pass may have forked in turn, so the verdict is "uncertain", never False.
     """
-    _fake_proc_member(tmp_path, 101, "Z", 101)
+    _fake_proc_member(tmp_path, 101, "S", 101)
     real_scandir = os.scandir
     listings = 0
 
@@ -889,7 +889,10 @@ def test_group_liveness_sees_a_member_forked_while_proc_is_listed(
         if Path(path) == tmp_path:
             listings += 1
             if listings == 1:
+                parent_stat = (tmp_path / "101" / "stat").read_text()
+                assert process_control._parse_proc_stat(parent_stat) == ("S", 101)
                 _fake_proc_member(tmp_path, 102, successor_state, 101)
+                _fake_proc_member(tmp_path, 101, "Z", 101)
         return iter(snapshot)
 
     monkeypatch.setattr(process_control.os, "scandir", scandir)
