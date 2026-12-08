@@ -66,7 +66,7 @@ export function swiftArrayDeclarations(root: SyntaxNode): ArrayDeclaration[] {
       kind: declarationKind(node, extension),
       access: swiftDeclaredAccess(node),
       line: node.startPosition.row + 1,
-      ...(owner && owner.type !== 'source_file'
+      ...(owner !== null && owner.type !== 'source_file'
         ? { scope: syntheticCapture('', owner, '').range }
         : {}),
     });
