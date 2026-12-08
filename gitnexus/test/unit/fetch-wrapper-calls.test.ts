@@ -525,5 +525,19 @@ for (const [name, grammar, provider] of grammars.slice(1)) {
       `);
       expect(calls).toEqual([]);
     });
+
+    it('follows chained single-init const aliases and guards against alias cycles', () => {
+      const calls = extract(`
+        const base = '/api/chained';
+        const alias = base;
+        readJson(alias);
+        const a = b;
+        const b = a;
+        readJson(a);
+      `);
+      expect(calls.map((call) => [call.functionName, normalizeFetchURL(call.fetchURL)])).toEqual([
+        ['readJson', '/api/chained'],
+      ]);
+    });
   });
 }
