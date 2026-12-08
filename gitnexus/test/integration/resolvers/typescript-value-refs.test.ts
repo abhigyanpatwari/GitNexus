@@ -26,6 +26,7 @@ import {
   PROPERTY_DISPATCH_CONFIDENCE,
 } from '../../../src/core/ingestion/scope-resolution/passes/property-dispatch.js';
 import { _captureLogger, type PinoLogRecord } from '../../../src/core/logger.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 function edgesFrom(edges: RelEdge[], sourceFile: string): RelEdge[] {
   return edges.filter((c) => c.sourceFilePath === sourceFile);
@@ -980,7 +981,7 @@ function useKeys() { return Reflect.get({}, 'x'); }
     const calls = edgesFrom(getRelationships(result, 'CALLS'), 'script-b.js').filter(
       (c) => c.rel.reason === DISPATCH_REASON,
     );
-    expect(calls.map((c) => `${c.source}->${c.target}`).sort()).toEqual([
+    expect(calls.map((c) => `${c.source}->${c.target}`).sort(compareCodeUnits)).toEqual([
       'useAll->userAll',
       'useKeys->userGet',
     ]);
