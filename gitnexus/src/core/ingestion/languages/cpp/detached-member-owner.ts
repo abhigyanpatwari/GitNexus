@@ -178,6 +178,12 @@ export function findCppOutOfLineQualifiedDeclarator(node: SyntaxNode): SyntaxNod
   return directQualifiedDeclarator(node);
 }
 
+/** Accept only conversion operators under a qualified definition declarator. */
+export function conversionDeclaratorName(declarator: SyntaxNode): SyntaxNode | null {
+  const name = unwrapCppQualifiedNameNode(declarator);
+  return name?.type === 'operator_cast' ? name : null;
+}
+
 /** The scope segments a qualified name writes (`N::Box<int>::save` → `N`, `Box<int>`). */
 function qualifierScopes(qualified: SyntaxNode): string[] {
   const scopes: string[] = [];

@@ -2,6 +2,7 @@ import {
   findCppFunctionDeclarator,
   resolveCppDetachedOwnerName,
   unwrapCppQualifiedNameNode,
+  conversionDeclaratorName,
 } from './cpp/detached-member-owner.js';
 import { cppRenameProvider } from './cpp/rename.js';
 import { cRenameProvider } from './c/rename.js';
@@ -443,6 +444,7 @@ export const cppProvider = defineLanguage({
     },
   ] satisfies AstFrameworkPatternConfig[],
   treeSitterQueries: CPP_QUERIES,
+  declaratorName: conversionDeclaratorName,
   preprocessSource: stripUeMacros,
   typeConfig: cCppConfig,
   exportChecker: cCppExportChecker,

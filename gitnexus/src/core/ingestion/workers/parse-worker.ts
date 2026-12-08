@@ -63,6 +63,7 @@ import {
   findSplitBodyCallableAncestor,
   SPLIT_SIGNATURE_NODE_TYPES,
   getDefinitionNodeFromCaptures,
+  definitionCaptureMap,
   findEnclosingClassInfo,
   findObjectLiteralBindingInfo,
   isArrayContainedObjectLiteralMember,
@@ -1888,10 +1889,7 @@ const processFileGroupFiles = (
     };
 
     for (const match of matches) {
-      const captureMap: Record<string, SyntaxNode> = {};
-      for (const c of match.captures) {
-        captureMap[c.name] = c.node;
-      }
+      const captureMap = definitionCaptureMap(match, provider);
 
       if (isSuppressedConcreteTypedefDuplicate(captureMap, concreteTypedefRanges)) continue;
 
