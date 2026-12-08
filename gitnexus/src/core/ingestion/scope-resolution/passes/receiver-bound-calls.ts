@@ -222,6 +222,7 @@ function elementAfterTrailingIndexSteps(
 
 type ReceiverBoundProviderSubset = Pick<
   ScopeResolver,
+  | 'isMethodReturnUnavailable'
   | 'isSuperReceiver'
   | 'isSuperReceiverInContext'
   | 'fieldFallbackOnMethodLookup'
@@ -1141,6 +1142,10 @@ function emitReceiverBoundCallsInPass(
     namespaceSkipsEnclosingClasses: provider.namespaceSkipsEnclosingClasses,
     hoistTypeBindingsToModule,
     hoistedTypeBindingsRequireOwner: provider.hoistedTypeBindingsRequireOwner === true,
+    isMethodReturnUnavailable:
+      provider.isMethodReturnUnavailable &&
+      ((method: SymbolDefinition) =>
+        provider.isMethodReturnUnavailable?.(method, scopes, model) === true),
     lookupOwnedMethods: (ownerId: string, memberName: string) =>
       model.methods.lookupAllByOwner(ownerId, memberName),
     stripReceiverCastExpressions: provider.stripReceiverCastExpressions === true,

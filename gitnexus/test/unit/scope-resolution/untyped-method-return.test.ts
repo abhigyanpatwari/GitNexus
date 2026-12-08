@@ -11,6 +11,7 @@ import { javascriptScopeResolver } from '../../../src/core/ingestion/languages/j
 import { rubyScopeResolver } from '../../../src/core/ingestion/languages/ruby/scope-resolver.js';
 import { phpScopeResolver } from '../../../src/core/ingestion/languages/php/scope-resolver.js';
 import { dartScopeResolver } from '../../../src/core/ingestion/languages/dart/scope-resolver.js';
+import { extract } from '../../../src/core/ingestion/scope-extractor.js';
 import { buildScopeModel } from '../../helpers/scope-model.js';
 
 function untypedKindsByMethod(
@@ -204,6 +205,25 @@ class C extends Base {
       'C.separate': 'self',
       'C.wrongParent': 'unknown',
     });
+  });
+
+  it('carries native method contracts and inferred returns through serialized declaration captures', () => {
+    const source = `<?php
+class Factory {
+    private function prototype(): self { return $this; }
+    public function copy() { return new self(); }
+}`;
+    const provider = phpScopeResolver.languageProvider;
+    const matches = provider.emitScopeCaptures?.(source, 'wire.php');
+    if (!matches) throw new Error('Missing capture emitter');
+    const { localDefs } = extract(JSON.parse(JSON.stringify(matches)), 'wire.php', provider);
+    expect(localDefs.find((def) => def.qualifiedName?.endsWith('prototype'))).toMatchObject({
+      returnType: 'self',
+      restrictedVisibility: 'private',
+    });
+    expect(localDefs.find((def) => def.qualifiedName?.endsWith('copy'))?.untypedReturnKind).toBe(
+      'declaring-type',
+    );
   });
 
   it('records a qualified Ruby type only when the class header has a constant path', () => {

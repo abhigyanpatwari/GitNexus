@@ -48,7 +48,11 @@ import {
   loadPhpComposerConfig,
 } from './import-target.js';
 import { populatePhpNamespaceSiblings, getPhpNamespaceForFile } from './namespace-siblings.js';
-import { resolvePhpQualifiedCallee, resolvePhpQualifiedFreeCall } from './qualified-function.js';
+import {
+  asciiLowerCase,
+  resolvePhpQualifiedCallee,
+  resolvePhpQualifiedFreeCall,
+} from './qualified-function.js';
 
 /**
  * PHP MRO builder — extends the generic EXTENDS-only MRO with trait-use
@@ -134,6 +138,34 @@ function buildPhpExtendsOnlyMro(
   return buildMro(graph, parsedFiles, nodeLookup, defaultLinearize);
 }
 
+const DISPATCH_OWNER_TYPES = new Set(['Class', 'Trait', 'Interface']);
+const PHP_MEMBER_REFERENCES = new Set(['call', 'read', 'write']);
+
+const interfaceImplementorsByMro = new WeakMap<
+  ReadonlyMap<string, readonly string[]>,
+  ReadonlyMap<string, ReadonlySet<string>>
+>();
+
+function phpInterfaceImplementors(
+  graph: KnowledgeGraph,
+  defIds: ReadonlyMap<string, string>,
+  inheritance: ReadonlyMap<string, readonly string[]>,
+) {
+  const implementors = new Map<string, Set<string>>();
+  for (const edge of graph.iterRelationshipsByType('IMPLEMENTS')) {
+    if (graph.getNode(edge.targetId)?.label !== 'Interface') continue;
+    const iface = defIds.get(edge.targetId);
+    const owner = defIds.get(edge.sourceId);
+    if (!iface || !owner) continue;
+    for (const contract of [iface, ...(inheritance.get(iface) ?? [])]) {
+      const classes = implementors.get(contract) ?? new Set<string>();
+      classes.add(owner);
+      implementors.set(contract, classes);
+    }
+  }
+  return implementors;
+}
+
 function buildPhpMro(
   graph: KnowledgeGraph,
   parsedFiles: readonly ParsedFile[],
@@ -147,7 +179,7 @@ function buildPhpMro(
   const defIdByGraphId = new Map<string, string>();
   for (const parsed of parsedFiles) {
     for (const def of parsed.localDefs) {
-      if (def.type !== 'Class' && def.type !== 'Trait') continue;
+      if (!DISPATCH_OWNER_TYPES.has(def.type)) continue;
       const graphId = resolveDefGraphId(parsed.filePath, def, nodeLookup);
       if (graphId !== undefined) defIdByGraphId.set(graphId, def.nodeId);
     }
@@ -218,6 +250,7 @@ function buildPhpMro(
     }
   }
 
+  interfaceImplementorsByMro.set(mro, phpInterfaceImplementors(graph, defIdByGraphId, mro));
   return mro;
 }
 
@@ -379,11 +412,50 @@ function phpEmitUnresolvedReceiverEdges(
   return emitted;
 }
 
+const nativeContracts = new WeakMap<ScopeResolutionIndexes, ReadonlySet<string>>();
+
+function phpMethodName(method: SymbolDefinition): string {
+  return asciiLowerCase(method.qualifiedName?.split('.').at(-1) ?? '');
+}
+
+function phpNativeContracts(indexes: ScopeResolutionIndexes): ReadonlySet<string> {
+  const found = nativeContracts.get(indexes);
+  if (found) return found;
+  const contracts = new Set<string>();
+  const interfaces = interfaceImplementorsByMro.get(indexes.methodDispatch.mroByOwnerDefId);
+  for (const def of indexes.defs.byId.values()) {
+    if (!def.ownerId || !def.returnType || def.restrictedVisibility === 'private') continue;
+    const name = phpMethodName(def);
+    contracts.add(def.ownerId + '\0' + name);
+    for (const implementor of interfaces?.get(def.ownerId) ?? []) {
+      contracts.add(implementor + '\0' + name);
+    }
+  }
+  nativeContracts.set(indexes, contracts);
+  return contracts;
+}
+
+/** An override must repeat an inherited non-private native return type. PHPDoc imposes no such requirement. */
+function phpMissingInheritedReturn(
+  method: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+): boolean {
+  if (method.returnType || !method.ownerId || !method.untypedReturnKind) return false;
+  const required = phpNativeContracts(indexes);
+  const name = phpMethodName(method);
+  const owners = [
+    method.ownerId,
+    ...(indexes.methodDispatch.extendsOnlyMroFor?.(method.ownerId) ?? []),
+  ];
+  return owners.some((owner) => required.has(owner + '\0' + name));
+}
+
 const phpScopeResolver: ScopeResolver = {
+  isMethodReturnUnavailable: phpMissingInheritedReturn,
   // PHP has separate method and property namespaces. A same-spelled
   // method must never satisfy `$object->property`, or vice versa.
   resolveReceiverMember(owner, name, site, indexes, model) {
-    if (!['call', 'read', 'write'].includes(site.kind)) return undefined;
+    if (!PHP_MEMBER_REFERENCES.has(site.kind)) return undefined;
     const members = site.kind === 'call' ? model.methods : model.fields;
     for (const ownerId of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
       const candidates = members.lookupAllByOwner(ownerId, name);
@@ -392,9 +464,18 @@ const phpScopeResolver: ScopeResolver = {
         site.kind === 'call'
           ? narrowOverloadCandidates(candidates, site.arity, site.argumentTypes)
           : candidates;
-      return compatible.length === 1
-        ? { kind: 'resolved', definition: compatible[0]! }
-        : { kind: 'ambiguous', candidateIds: compatible.map((def) => def.nodeId) };
+      const match = compatible.at(0);
+      if (compatible.length !== 1 || !match) {
+        return { kind: 'ambiguous', candidateIds: compatible.map((def) => def.nodeId) };
+      }
+      if (site.kind === 'call' && phpMissingInheritedReturn(match, indexes)) {
+        return {
+          kind: 'inapplicable',
+          candidateIds: [match.nodeId],
+          detail: 'Override omits inherited native return type',
+        };
+      }
+      return { kind: 'resolved', definition: match };
     }
     return { kind: 'ambiguous', candidateIds: [] };
   },

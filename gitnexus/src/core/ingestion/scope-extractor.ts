@@ -798,7 +798,8 @@ function buildDefFromDeclarationMatch(
   const isExplicit = parseBooleanCapture(match['@declaration.is-explicit']);
   const isDeleted = parseBooleanCapture(match['@declaration.is-deleted']);
   const isSynthetic = parseBooleanCapture(match['@declaration.is-synthetic']);
-  const restrictedVisibility = match['@declaration.restricted-visibility']?.text;
+  const restrictedVisibility =
+    facts?.restrictedVisibility ?? match['@declaration.restricted-visibility']?.text;
   const typeNamespaceOnly = match['@declaration.type-namespace-only'] !== undefined;
   const valueNamespaceRestrictions = parseJsonStringArrayCapture(
     match['@declaration.value-namespace-restrictions'],

@@ -84,7 +84,7 @@ export interface Capture {
   /** Provider facts attached to the declaration this capture anchors. */
   readonly declaration?: Pick<
     SymbolDefinition,
-    'untypedReturnKind' | 'returnType' | 'qualifiedName'
+    'untypedReturnKind' | 'returnType' | 'restrictedVisibility' | 'qualifiedName'
   >;
 }
 

@@ -100,6 +100,11 @@ const PHP_NESTED_SCOPE_TYPES = new Set([
 ]);
 
 const PHP_RETURN_BLOCKS = new Set(['compound_statement', 'colon_block']);
+const PHP_HERITAGE_DECLARATIONS = new Set([
+  'class_declaration',
+  'trait_declaration',
+  'interface_declaration',
+]);
 
 function phpEnclosingClassName(fnNode: SyntaxNode): SyntaxNode | null {
   let cur = fnNode.parent;
@@ -202,13 +207,26 @@ function classifyPhpUntypedMethodReturn(fnNode: SyntaxNode, methodName: string |
 
 function attachPhpMethodReturn(grouped: Record<string, Capture>, fnNode: SyntaxNode): void {
   const anchor = grouped['@declaration.method'];
+  const returnType = fnNode.childForFieldName('return_type')?.text;
   const untypedReturnKind = classifyPhpUntypedMethodReturn(
     fnNode,
     grouped['@declaration.name']?.text,
   );
-  if (anchor && untypedReturnKind) {
-    grouped['@declaration.method'] = { ...anchor, declaration: { untypedReturnKind } };
-  }
+  if (!anchor || (!untypedReturnKind && !returnType)) return;
+  const privateMethod =
+    returnType &&
+    fnNode.namedChildren.some(
+      (modifier) =>
+        modifier.type === 'visibility_modifier' && asciiLowerCase(modifier.text) === 'private',
+    );
+  grouped['@declaration.method'] = {
+    ...anchor,
+    declaration: {
+      ...(returnType && { returnType }),
+      ...(privateMethod && { restrictedVisibility: 'private' }),
+      ...(untypedReturnKind && { untypedReturnKind }),
+    },
+  };
 }
 
 const FUNCTION_DECL_TAGS = ['@declaration.method', '@declaration.function'] as const;
@@ -625,7 +643,7 @@ function synthesizePhpTreeWalkCaptures(root: SyntaxNode): {
   const docProperties: CaptureMatch[] = [];
   const docPropertyAnchorIds = new Set<number>();
   walkNamedTree(root, (node) => {
-    if (node.type === 'class_declaration' || node.type === 'trait_declaration') {
+    if (PHP_HERITAGE_DECLARATIONS.has(node.type)) {
       emitPhpHeritageReferences(node, inheritance);
     } else if (node.type === 'property_declaration') {
       emitPhpDocPropertyBinding(node, docProperties, docPropertyAnchorIds);
@@ -635,8 +653,7 @@ function synthesizePhpTreeWalkCaptures(root: SyntaxNode): {
 }
 
 /**
- * Emit `@reference.inherits` for the heritage of one `class_declaration` or
- * `trait_declaration`.
+ * Emit inheritance references for a class, trait, or interface declaration.
  *
  * Scope matches the legacy PHP heritage query (tree-sitter-queries.ts
  * PHP_QUERIES extends / implements / trait-use captures):
@@ -645,6 +662,7 @@ function synthesizePhpTreeWalkCaptures(root: SyntaxNode): {
  *   2. `class_declaration` > `class_interface_clause` > [(name) (qualified_name)] — implements
  *   3. `class_declaration` body `use_declaration` > [(name) (qualified_name)] — trait use
  *   4. `trait_declaration` body `use_declaration` > [(name) (qualified_name)] — trait use
+ *   5. `interface_declaration` > `base_clause` — an explicit EXTENDS edge to each parent interface
  *
  * The EXTENDS-vs-IMPLEMENTS split is decided downstream from the resolved
  * target's symbol kind (`preEmitInheritanceEdges`: `Interface` → IMPLEMENTS,
@@ -659,6 +677,16 @@ function synthesizePhpTreeWalkCaptures(root: SyntaxNode): {
  * IMPLEMENTS on both the legacy and registry-primary paths.
  */
 function emitPhpHeritageReferences(node: SyntaxNode, out: CaptureMatch[]): void {
+  if (node.type === 'interface_declaration') {
+    const bases = findNamedChild(node, 'base_clause');
+    if (bases) {
+      const parents: CaptureMatch[] = [];
+      emitPhpBaseNames(bases, parents);
+      const kind = syntheticCapture('@reference.heritage-kind', bases, 'EXTENDS');
+      for (const parent of parents) out.push({ ...parent, '@reference.heritage-kind': kind });
+    }
+    return;
+  }
   if (node.type === 'class_declaration') {
     // extends: single base_clause child carrying one base name.
     const baseClause = findNamedChild(node, 'base_clause');

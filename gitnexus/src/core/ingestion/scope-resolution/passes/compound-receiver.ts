@@ -149,6 +149,7 @@ interface ResolveCompoundReceiverOptions {
   readonly hoistedTypeBindingsRequireOwner?: boolean;
   readonly recordMethodResult?: (owner: SymbolDefinition) => void;
   readonly useMethodBody?: boolean;
+  readonly isMethodReturnUnavailable?: (method: SymbolDefinition) => boolean;
   /** Authoritative method declarations from SemanticModel; no parallel symbol index. */
   readonly lookupOwnedMethods?: (
     ownerId: string,
@@ -874,6 +875,7 @@ function resolveMemberAtOwner(
   const methods = uniqueOwnedMethods(ownerId, lookup);
   const [method] = methods;
   if (!method) return direct;
+  if (methods.some((def) => options.isMethodReturnUnavailable?.(def))) return null;
   if (withoutArguments && methods.some((def) => (def.requiredParameterCount ?? 1) > 0)) return null;
   if (
     options.hoistedTypeBindingsRequireOwner &&

@@ -1982,6 +1982,13 @@ export interface ScopeResolver {
    * Existing providers retain their historical simple-receiver paths. */
   readonly receiverMemberLookupCoversAllCalls?: boolean;
 
+  /** A rejected override cannot produce a value for a following member access. */
+  readonly isMethodReturnUnavailable?: (
+    method: SymbolDefinition,
+    scopes: ScopeResolutionIndexes,
+    model: SemanticModel,
+  ) => boolean;
+
   /** Source identity of a call whose result is this site's immediate receiver.
    * Captured from the AST, never inferred by comparing expression strings.
    * Enables typing from the selected compile-time declaration; an unresolved
