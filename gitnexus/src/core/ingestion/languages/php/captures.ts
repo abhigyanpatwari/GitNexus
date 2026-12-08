@@ -43,6 +43,8 @@ import {
   syntheticCapture,
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
+import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
+import { asciiLowerCase } from './qualified-function.js';
 import { classifyUntypedMethodReturn } from '../../utils/untyped-method-return.js';
 import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 import { computePhpArityMetadata } from './arity-metadata.js';
@@ -92,68 +94,121 @@ const PHP_NESTED_SCOPE_TYPES = new Set([
   'function_definition',
   'method_declaration',
   'anonymous_function',
-  'anonymous_function_creation_expression',
   'arrow_function',
   'class_declaration',
   'anonymous_class',
 ]);
 
-function phpEnclosingClassName(fnNode: SyntaxNode): string | null {
-  let cur: SyntaxNode | null = fnNode.parent;
+const PHP_RETURN_BLOCKS = new Set(['compound_statement', 'colon_block']);
+
+function phpEnclosingClassName(fnNode: SyntaxNode): SyntaxNode | null {
+  let cur = fnNode.parent;
   while (cur !== null) {
-    if (cur.type === 'class_declaration') {
-      return cur.childForFieldName('name')?.text ?? null;
-    }
+    if (cur.type === 'class_declaration') return cur.childForFieldName('name');
     if (cur.type === 'anonymous_class' || cur.type === 'trait_declaration') return null;
     cur = cur.parent;
   }
   return null;
 }
 
-function classifyPhpUntypedMethodReturn(
-  fnNode: SyntaxNode,
-  methodName: string | undefined,
-): 'self' | 'super' | undefined {
-  if (fnNode.type !== 'method_declaration') return undefined;
-  if (fnNode.childForFieldName('return_type') !== null) return undefined;
-  const className = phpEnclosingClassName(fnNode);
-  const body = fnNode.childForFieldName('body');
-  const expectedLower = methodName?.toLowerCase();
-  return classifyUntypedMethodReturn(body, {
-    nestedScopeTypes: PHP_NESTED_SCOPE_TYPES,
-    returnNodeType: 'return_statement',
-    unwrapReturnExpr: (ret) => ret.namedChild(0),
-    isSelfExpr: (expr) => expr.type === 'variable_name' && expr.text === '$this',
-    isSelfConstructionExpr: (expr) => {
-      if (expr.type !== 'object_creation_expression') return false;
-      const ctor = expr.namedChild(0);
-      if (ctor === null) return false;
-      const ctorName = ctor.text;
-      return (
-        ctorName === 'self' ||
-        ctorName === 'static' ||
-        (className !== null && ctorName.toLowerCase() === className.toLowerCase())
-      );
-    },
-    isSuperCallExpr: (expr) => {
-      if (expectedLower === undefined || expr.type !== 'scoped_call_expression') return false;
-      const scope = expr.childForFieldName('scope');
-      const name = expr.childForFieldName('name');
-      return (
-        scope?.type === 'relative_scope' &&
-        scope.text.toLowerCase() === 'parent' &&
-        name?.text.toLowerCase() === expectedLower
-      );
-    },
-    extractExhaustiveBranchArms: (stmt) => {
-      if (stmt.type !== 'if_statement') return null;
-      const bodyArm = stmt.childForFieldName('body');
-      const alt = stmt.childForFieldName('alternative');
-      if (bodyArm === null || alt === null) return null;
-      const altBody = alt.type === 'else_clause' ? alt.childForFieldName('body') : alt;
-      return altBody === null ? null : [bodyArm, altBody];
-    },
+function phpNamespaceOf(node: SyntaxNode): string {
+  let root = node;
+  while (root.parent && root.parent.type !== 'program') {
+    root = root.parent;
+    if (root.type === 'namespace_definition') return root.childForFieldName('name')?.text ?? '';
+  }
+  for (let prev = root.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
+    if (prev.type === 'namespace_definition') return prev.childForFieldName('name')?.text ?? '';
+  }
+  return '';
+}
+
+function phpConstructsOwner(expr: SyntaxNode, className: SyntaxNode | null): boolean {
+  if (!className || expr.type !== 'object_creation_expression') return false;
+  const ctor = expr.namedChild(0);
+  if (!ctor) return false;
+  const name = asciiLowerCase(ctor.text);
+  const local = asciiLowerCase(className.text);
+  if (ctor.type === 'name') return name === 'self' || name === local;
+  if (ctor.type === 'relative_name') return name === `namespace\\${local}`;
+  if (ctor.type !== 'qualified_name' || !name.startsWith('\\')) return false;
+  const namespace = asciiLowerCase(phpNamespaceOf(className));
+  return name.slice(1) === [namespace, local].filter(Boolean).join('\\');
+}
+
+function phpReturnsCurrentClass(expr: SyntaxNode, bound: boolean): boolean {
+  if (expr.type === 'variable_name') return bound && expr.text === '$this';
+  const ctor = expr.type === 'object_creation_expression' ? expr.namedChild(0) : null;
+  return ctor?.type === 'name' && asciiLowerCase(ctor.text) === 'static';
+}
+
+function phpDelegatesToParent(expr: SyntaxNode, methodName: string): boolean {
+  if (expr.type !== 'scoped_call_expression') return false;
+  const scope = expr.childForFieldName('scope');
+  const name = expr.childForFieldName('name');
+  return (
+    scope?.type === 'relative_scope' &&
+    asciiLowerCase(scope.text) === 'parent' &&
+    name?.type === 'name' &&
+    asciiLowerCase(name.text) === methodName &&
+    expr.childForFieldName('arguments')?.namedChild(0)?.type !== 'variadic_placeholder'
+  );
+}
+
+function phpReturnBranchArms(stmt: SyntaxNode): SyntaxNode[] | null {
+  if (stmt.type !== 'if_statement') return null;
+  const first = stmt.childForFieldName('body');
+  const arms = stmt.childrenForFieldName('alternative');
+  if (!first || arms.at(-1)?.type !== 'else_clause') return null;
+  const bodies = arms.map((arm) => arm.childForFieldName('body'));
+  return bodies.every((body) => body !== null) ? [first, ...bodies] : null;
+}
+
+function phpMethodYields(body: SyntaxNode): boolean {
+  return body.descendantsOfType('yield_expression').some((expr) => {
+    let owner = expr.parent;
+    while (owner && owner.id !== body.id && !PHP_NESTED_SCOPE_TYPES.has(owner.type))
+      owner = owner.parent;
+    return owner?.id === body.id;
   });
+}
+
+function classifyPhpUntypedMethodReturn(fnNode: SyntaxNode, methodName: string | undefined) {
+  const native = fnNode.childForFieldName('return_type');
+  const className = phpEnclosingClassName(fnNode);
+  if (native && (!className || asciiLowerCase(native.text) !== asciiLowerCase(className.text)))
+    return undefined;
+  const unknown = native ? undefined : 'unknown';
+  const body = fnNode.childForFieldName('body');
+  if (!body || !methodName || phpMethodYields(body)) return unknown;
+  const name = asciiLowerCase(methodName);
+  const bound = !fnNode.namedChildren.some((child) => child.type === 'static_modifier');
+  const kind = classifyUntypedMethodReturn(body, {
+    nestedScopeTypes: PHP_NESTED_SCOPE_TYPES,
+    blockTypes: PHP_RETURN_BLOCKS,
+    returnNodeType: 'return_statement',
+    unwrapReturnExpr: (ret) => {
+      const value = ret.namedChild(0);
+      return value && unwrapTransparentReceiver(value);
+    },
+    isSelfExpr: (expr) => phpReturnsCurrentClass(expr, bound),
+    isSelfConstructionExpr: (expr) => phpConstructsOwner(expr, className),
+    isSuperCallExpr: (expr) => phpDelegatesToParent(expr, name),
+    extractExhaustiveBranchArms: phpReturnBranchArms,
+  });
+  if (native && kind !== 'self') return undefined;
+  return kind ?? unknown;
+}
+
+function attachPhpMethodReturn(grouped: Record<string, Capture>, fnNode: SyntaxNode): void {
+  const anchor = grouped['@declaration.method'];
+  const untypedReturnKind = classifyPhpUntypedMethodReturn(
+    fnNode,
+    grouped['@declaration.name']?.text,
+  );
+  if (anchor && untypedReturnKind) {
+    grouped['@declaration.method'] = { ...anchor, declaration: { untypedReturnKind } };
+  }
 }
 
 const FUNCTION_DECL_TAGS = ['@declaration.method', '@declaration.function'] as const;
@@ -437,19 +492,7 @@ export function emitPhpScopeCaptures(
             JSON.stringify(arity.parameterTypes),
           );
         }
-        if (declTag === '@declaration.method') {
-          const untypedKind = classifyPhpUntypedMethodReturn(
-            fnNode,
-            grouped['@declaration.name']?.text,
-          );
-          if (untypedKind !== undefined) {
-            grouped['@declaration.untyped-return-kind'] = syntheticCapture(
-              '@declaration.untyped-return-kind',
-              fnNode,
-              untypedKind,
-            );
-          }
-        }
+        if (declTag === '@declaration.method') attachPhpMethodReturn(grouped, fnNode);
       }
     }
 

@@ -7,7 +7,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
-import path from 'path';
+import path from 'node:path';
 import {
   getRelationships,
   runPipelineFromRepo,
@@ -19,9 +19,7 @@ import {
 const tempDirs: string[] = [];
 
 afterEach(() => {
-  while (tempDirs.length > 0) {
-    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
-  }
+  for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
 async function runCase(files: Record<string, string>) {
@@ -32,27 +30,6 @@ async function runCase(files: Record<string, string>) {
   return { result, calls: getRelationships(result, 'CALLS') };
 }
 
-function targetStartLine(result: PipelineResult, edge: RelEdge | undefined): number {
-  if (edge === undefined) return -1;
-  return result.graph.getNode(edge.rel.targetId)?.properties.startLine ?? -1;
-}
-
-function classMethodLine(result: PipelineResult, className: string, methodName: string): number {
-  for (const node of result.graph.iterNodes()) {
-    if (node.label === 'Class' && node.properties.name === className) {
-      for (const rel of result.graph.iterRelationships()) {
-        if (rel.type === 'HAS_METHOD' && rel.sourceId === node.id) {
-          const target = result.graph.getNode(rel.targetId);
-          if (target?.properties.name === methodName) {
-            return target.properties.startLine ?? -1;
-          }
-        }
-      }
-    }
-  }
-  return -1;
-}
-
 function expectCallsClassMethod(
   result: PipelineResult,
   calls: RelEdge[],
@@ -60,11 +37,62 @@ function expectCallsClassMethod(
   className: string,
   methodName: string,
 ): void {
-  const edge = calls.find((e) => e.source === callerName && e.target === methodName);
-  expect(edge, `expected ${callerName} -> ${className}.${methodName}`).toBeDefined();
-  const expectedLine = classMethodLine(result, className, methodName);
-  expect(expectedLine).toBeGreaterThanOrEqual(0);
-  expect(targetStartLine(result, edge)).toBe(expectedLine);
+  const targetIds = new Set(
+    calls
+      .filter((edge) => edge.source === callerName && edge.target === methodName)
+      .map((edge) => edge.rel.targetId),
+  );
+  const methods = result.graph.relationships.filter(
+    (rel) =>
+      rel.type === 'HAS_METHOD' &&
+      result.graph.getNode(rel.sourceId)?.properties.name === className &&
+      result.graph.getNode(rel.targetId)?.properties.name === methodName,
+  );
+  expect(targetIds.size, callerName).toBe(1);
+  expect(targetIds, callerName).toEqual(new Set(methods.map((relation) => relation.targetId)));
+}
+
+function expectDeclined(
+  result: PipelineResult,
+  calls: RelEdge[],
+  callerName: string,
+  methodName = 'run',
+  reason = 'receiver-unresolved',
+): void {
+  expect(calls.filter((e) => e.source === callerName && e.target === methodName)).toEqual([]);
+  const caller = result.graph.nodes.find((node) => node.properties.name === callerName);
+  if (!caller) throw new Error(`Missing caller ${callerName}`);
+  const { filePath, startLine } = caller.properties;
+  const lines = fs.readFileSync(path.join(result.repoPath, filePath), 'utf8').split('\n');
+  // Some grammars anchor a callable on its signature alone. Locate its call in
+  // the source so an adjacent caller's outcome cannot satisfy the assertion.
+  const line =
+    lines.findIndex(
+      (source, i) =>
+        i >= (startLine ?? 0) &&
+        [...source.matchAll(/(?:\.|->|::)(\w+)/gu)].some((m) => m[1] === methodName),
+    ) + 1;
+  const nextFunction = result.graph.nodes.some(
+    ({ label, properties }) =>
+      label === 'Function' &&
+      properties.filePath === filePath &&
+      (properties.startLine ?? -1) > (startLine ?? 0) &&
+      (properties.startLine ?? -1) < line,
+  );
+  expect(line, callerName).toBeGreaterThan(0);
+  expect(nextFunction, callerName).toBe(false);
+  const reasons = (result.resolutionOutcomes ?? [])
+    .filter((o) => o.kind === 'suppressed')
+    .filter(
+      (o) =>
+        o.filePath === filePath &&
+        o.name === methodName &&
+        (o.siteKind === undefined || o.siteKind === 'call') &&
+        o.range.startLine <= line &&
+        o.range.endLine >= line,
+    )
+    .map((o) => o.reason);
+  expect(reasons, callerName).toContain(reason);
 }
 
 describe('untyped override return-type boundary (#4488)', () => {
@@ -215,18 +243,146 @@ def use_untyped_other():
 `,
     });
 
-    expect(calls.some((e) => e.source === 'use_sub_other' && e.target === 'run')).toBe(false);
+    expectDeclined(result, calls, 'use_sub_other');
     expectCallsClassMethod(result, calls, 'use_sub_self', 'SubSelf', 'run');
     expectCallsClassMethod(result, calls, 'use_sub_alias', 'SubAlias', 'run');
     expectCallsClassMethod(result, calls, 'use_sub_fresh', 'SubFresh', 'run');
     expectCallsClassMethod(result, calls, 'use_sub_custom_param', 'SubCustomParam', 'run');
     expectCallsClassMethod(result, calls, 'use_sub_branch', 'SubBranch', 'run');
     expectCallsClassMethod(result, calls, 'use_sub_super', 'SubSuper', 'run');
-    expect(calls.some((e) => e.source === 'use_sub_rebind' && e.target === 'run')).toBe(false);
-    expect(calls.some((e) => e.source === 'use_sub_static' && e.target === 'run')).toBe(false);
-    expect(calls.some((e) => e.source === 'use_sub_async' && e.target === 'run')).toBe(false);
+    expectDeclined(result, calls, 'use_sub_rebind');
+    expectDeclined(result, calls, 'use_sub_static');
+    expectDeclined(result, calls, 'use_sub_async');
     expectCallsClassMethod(result, calls, 'use_untyped_inherit', 'SubUntypedInherit', 'run');
-    expect(calls.some((e) => e.source === 'use_untyped_other' && e.target === 'run')).toBe(false);
+    expectDeclined(result, calls, 'use_untyped_other');
+  });
+
+  it('Python only propagates proven results of bound overrides', async () => {
+    const { result, calls } = await runCase({
+      'app.py': `from typing import Self
+
+class Other:
+    def run(self): return "Other.run"
+
+class Parent:
+    def step(self) -> Self: return self
+    def run(self): return "Parent.run"
+
+class Alias(Parent):
+    def step(receiver):
+        alias = receiver
+        return alias
+    def run(self): return "Alias.run"
+
+class Rebound(Parent):
+    def step(self):
+        self = Other()
+        alias = self
+        return alias
+    def run(self): return "Rebound.run"
+
+class Fresh(Parent):
+    def step(self): return Fresh()
+    def run(self): return "Fresh.run"
+
+class Derived(Fresh):
+    def run(self): return "Derived.run"
+
+class Delegate(Parent):
+    def step(self): return super().step()
+    def run(self): return "Delegate.run"
+
+class Generator(Parent):
+    def step(self):
+        yield 1
+        return self
+    def run(self): return "Generator.run"
+
+class Unknown(Parent):
+    def step(self):
+        value = Other()
+        return getattr(value, "next", value)
+    def run(self): return "Unknown.run"
+
+def use_alias(): return Alias().step().run()
+def use_rebound_alias(): return Rebound().step().run()
+def use_fresh_child(): return Derived().step().run()
+def use_delegation(): return Delegate().step().run()
+def use_unknown(): return Unknown().step().run()
+def use_generator(): return Generator().step().run()
+def use_invalid_positional(): return Alias().step(1).run()
+def use_invalid_keyword(): return Delegate().step(unknown=1).run()
+
+class Explicit(Parent):
+    def step(receiver): return super(Explicit, receiver).step()
+    def run(self): return "Explicit.run"
+
+class Required:
+    def step(self, arg) -> Self: return self
+    def run(self): return "Required.run"
+
+class Missing(Required):
+    def step(self): return super().step()
+    def run(self): return "Missing.run"
+
+def use_explicit(): return Explicit().step().run()
+def use_invalid_delegation(): return Missing().step().run()
+
+class Saved(Parent):
+    def step(self):
+        same = self
+        self = Other()
+        return same
+    def run(self): return "Saved.run"
+
+def use_saved(): return Saved().step().run()
+`,
+    });
+    expectCallsClassMethod(result, calls, 'use_alias', 'Alias', 'run');
+    expectCallsClassMethod(result, calls, 'use_saved', 'Saved', 'run');
+    expectCallsClassMethod(result, calls, 'use_fresh_child', 'Fresh', 'run');
+    expectCallsClassMethod(result, calls, 'use_delegation', 'Delegate', 'run');
+    expectCallsClassMethod(result, calls, 'use_explicit', 'Explicit', 'run');
+    for (const caller of [
+      'use_rebound_alias',
+      'use_unknown',
+      'use_generator',
+      'use_invalid_keyword',
+      'use_invalid_positional',
+      'use_invalid_delegation',
+    ]) {
+      expectDeclined(result, calls, caller);
+    }
+  });
+
+  it('Python requires a callable initializer for a fresh declaring-class result', async () => {
+    const { result, calls } = await runCase({
+      'app.py': `class Base:
+    def step(self) -> 'Base': return self
+    def run(self): return 'Base.run'
+
+class Fresh(Base):
+    def __init__(self, value): pass
+    def step(self): return Fresh()
+    def run(self): return 'Fresh.run'
+
+class Inherited(Fresh):
+    def step(self): return Inherited()
+    def run(self): return 'Inherited.run'
+
+class Optional(Base):
+    def __init__(self, value=2): pass
+    def step(self): return Optional()
+    def run(self): return 'Optional.run'
+
+def use_fresh_required(): return Fresh(1).step().run()
+def use_inherited_required(): return Inherited(1).step().run()
+def use_fresh_optional(): return Optional(1).step().run()
+`,
+    });
+    expectCallsClassMethod(result, calls, 'use_fresh_optional', 'Optional', 'run');
+    expectDeclined(result, calls, 'use_fresh_required');
+    expectDeclined(result, calls, 'use_inherited_required');
   });
 
   it('TypeScript: stops at untyped/async overrides, preserves this, alias, else-branch, and super.step()', async () => {
@@ -302,11 +458,32 @@ function useSubSuper() {
 `,
     });
 
-    expect(calls.some((e) => e.source === 'useSubOther' && e.target === 'run')).toBe(false);
+    expectDeclined(result, calls, 'useSubOther');
     expectCallsClassMethod(result, calls, 'useSubSelf', 'SubSelf', 'run');
     expectCallsClassMethod(result, calls, 'useSubAlias', 'SubAlias', 'run');
     expectCallsClassMethod(result, calls, 'useSubBranch', 'SubBranch', 'run');
-    expectCallsClassMethod(result, calls, 'useSubSuper', 'Q', 'run');
+    expectCallsClassMethod(result, calls, 'useSubSuper', 'SubSuper', 'run');
+  });
+
+  it('declines the incompatible override diagnosed by TS2416', async () => {
+    const { result, calls } = await runCase({
+      'invalid.ts': `class Product {
+  run() { return "Product.run"; }
+}
+class Root {
+  step(): Root { return this; }
+  run() { return "Root.run"; }
+}
+class Invalid extends Root {
+  step() { return new Product(); }
+  run() { return "Invalid.run"; }
+}
+function useInvalid() {
+  const x = new Invalid();
+  return x.step().run();
+}`,
+    });
+    expectDeclined(result, calls, 'useInvalid');
   });
 
   it('JavaScript: stops at untyped/async overrides, preserves this and super.step() -> SubSuper.run', async () => {
@@ -340,6 +517,33 @@ class SubAsync extends Q {
   run() { return "SubAsync.run"; }
 }
 
+class Fresh extends Q {
+  step() { return new Fresh(); }
+  run() { return "Fresh.run"; }
+}
+class Inherited extends Fresh {
+  run() { return "Inherited.run"; }
+  only() { return "Inherited.only"; }
+}
+class Generator extends Q {
+  *step() { return this; }
+  run() { return "Generator.run"; }
+}
+class Duplicate extends Q {
+  step() { return this; }
+  step() { return new Other(); }
+  run() { return "Duplicate.run"; }
+}
+class Unknown extends Q {
+  step(value) { return value; }
+  run() { return "Unknown.run"; }
+}
+function useFresh() { const s = new Inherited(); return s.step().run(); }
+function useFreshOnly() { const s = new Inherited(); return s.step().only(); }
+function useGenerator() { const s = new Generator(); return s.step().run(); }
+function useDuplicate() { const s = new Duplicate(); return s.step().run(); }
+function useUnknown() { const s = new Unknown(); return s.step(new Other()).run(); }
+
 function useSubOther() {
   const s = new SubOther();
   return s.step().run();
@@ -362,10 +566,64 @@ function useSubAsync() {
 `,
     });
 
-    expect(calls.some((e) => e.source === 'useSubOther' && e.target === 'run')).toBe(false);
+    expectDeclined(result, calls, 'useSubOther');
     expectCallsClassMethod(result, calls, 'useSubSelf', 'SubSelf', 'run');
     expectCallsClassMethod(result, calls, 'useSubSuper', 'SubSuper', 'run');
-    expect(calls.some((e) => e.source === 'useSubAsync' && e.target === 'run')).toBe(false);
+    expectCallsClassMethod(result, calls, 'useFresh', 'Fresh', 'run');
+    expectDeclined(result, calls, 'useFreshOnly', 'only', 'overload-inapplicable');
+    expectCallsClassMethod(result, calls, 'useFreshOnly', 'Fresh', 'step');
+    expectDeclined(result, calls, 'useGenerator');
+    expectDeclined(result, calls, 'useDuplicate');
+    expectDeclined(result, calls, 'useUnknown');
+    expectDeclined(result, calls, 'useSubAsync');
+  });
+
+  it('respects a documented result type when a JavaScript body returns this', async () => {
+    const { result, calls } = await runCase({
+      'documented.js': `class Documented {
+  /** @returns {object} */
+  step() { return this; }
+  run() { return "Documented.run"; }
+}
+function useDocumented() {
+  const x = new Documented();
+  return x.step().run();
+}`,
+    });
+    expectDeclined(result, calls, 'useDocumented');
+  });
+
+  it('declines a member absent from a named JavaScript return contract', async () => {
+    const { result, calls } = await runCase({
+      'external.js': `class ExternalType {}
+class Documented {
+  /** @return {ExternalType} */
+  step() { return this; }
+  run() { return 'Documented.run'; }
+}
+function useExternal() {
+  const subject = new Documented();
+  return subject.step().run();
+}`,
+    });
+    expectDeclined(result, calls, 'useExternal', 'run', 'overload-inapplicable');
+  });
+
+  it('retains the method declared by a named JavaScript return contract', async () => {
+    const { result, calls } = await runCase({
+      'external.js': `class ExternalType {
+  run() { return 'ExternalType.run'; }
+}
+class Documented extends ExternalType {
+  /** @returns {ExternalType} */
+  step() { return this; }
+}
+function useExternal() {
+  const subject = new Documented();
+  return subject.step().run();
+}`,
+    });
+    expectCallsClassMethod(result, calls, 'useExternal', 'ExternalType', 'run');
   });
 
   it('Ruby: stops at untyped override and block return, preserves self and super -> SubSuper.run', async () => {
@@ -427,6 +685,18 @@ class SubSuper < Q
   end
 end
 
+module Makers; end
+class Makers::Factory < Q
+  def step; Makers::Factory.new; end
+  def run; 'Makers::Factory.run'; end
+end
+class ChildFactory < Makers::Factory
+  def run; 'ChildFactory.run'; end
+end
+def use_factory
+  ChildFactory.new.step.run
+end
+
 def use_sub_other
   SubOther.new.step.run
 end
@@ -445,14 +715,9 @@ end
 `,
     });
 
-    // Ruby infers Other.new -> Other, so use_sub_other -> run resolves to Other.run, NEVER SubOther.run or Q.run
-    const subOtherRun = calls.find((e) => e.source === 'use_sub_other' && e.target === 'run');
-    if (subOtherRun !== undefined) {
-      expect(targetStartLine(result, subOtherRun)).toBe(classMethodLine(result, 'Other', 'run'));
-    }
-    expect(calls.some((e) => e.source === 'use_sub_block_return' && e.target === 'run')).toBe(
-      false,
-    );
+    expectCallsClassMethod(result, calls, 'use_sub_other', 'Other', 'run');
+    expectCallsClassMethod(result, calls, 'use_factory', 'Makers::Factory', 'run');
+    expectDeclined(result, calls, 'use_sub_block_return');
     expectCallsClassMethod(result, calls, 'use_sub_self', 'SubSelf', 'run');
     expectCallsClassMethod(result, calls, 'use_sub_super', 'SubSuper', 'run');
   });
@@ -460,6 +725,7 @@ end
   it('PHP: stops at untyped override, ignores unused closure, preserves $this and case-insensitive parent::STEP()', async () => {
     const { result, calls } = await runCase({
       'app.php': `<?php
+namespace App;
 class Other {
   public function run() { return "Other.run"; }
 }
@@ -493,6 +759,22 @@ class SubSuper extends Q {
   public function run() { return "SubSuper.run"; }
 }
 
+class Factory extends Q {
+  public function step() { return new \\App\\FACTORY(); }
+  public function here() { return new self(); }
+  public function late() { return new static(); }
+  public function run() { return 'Factory.run'; }
+}
+class ChildFactory extends Factory { public function run() { return 'ChildFactory.run'; } }
+class Unclear extends Q {
+  public function step() { return $this->getValue(); }
+  public function getValue() { return new Other(); }
+}
+function use_unknown() { $s = new Unclear(); return $s->step()->run(); }
+function use_factory() { $s = new ChildFactory(); return $s->step()->run(); }
+function use_self_constructor() { $s = new ChildFactory(); return $s->here()->run(); }
+function use_late_constructor() { $s = new ChildFactory(); return $s->late()->run(); }
+
 function use_sub_other() {
   $s = new SubOther();
   return $s->step()->run();
@@ -515,10 +797,26 @@ function use_sub_super() {
 `,
     });
 
-    expect(calls.some((e) => e.source === 'use_sub_other' && e.target === 'run')).toBe(false);
+    expectDeclined(result, calls, 'use_sub_other');
+    expectCallsClassMethod(result, calls, 'use_factory', 'Factory', 'run');
+    expectDeclined(result, calls, 'use_unknown');
+    expectCallsClassMethod(result, calls, 'use_self_constructor', 'Factory', 'run');
+    expectCallsClassMethod(result, calls, 'use_late_constructor', 'ChildFactory', 'run');
     expectCallsClassMethod(result, calls, 'use_sub_self', 'SubSelf', 'run');
     expectCallsClassMethod(result, calls, 'use_sub_closure', 'SubClosure', 'run');
-    expectCallsClassMethod(result, calls, 'use_sub_super', 'Q', 'run');
+    expectCallsClassMethod(result, calls, 'use_sub_super', 'SubSuper', 'run');
+  });
+
+  it('Dart declines a chain whose override returns an incompatible type', async () => {
+    const { result, calls } = await runCase({
+      'invalid.dart': `class Q { Q step() => this; String run() => 'Q.run'; }
+class Other { String run() => 'Other.run'; }
+class Sub extends Q { step() => Other(); }
+String viaInvalid() { final s = Sub(); return s.step().run(); }
+void main() { print(viaInvalid()); }
+`,
+    });
+    expectDeclined(result, calls, 'viaInvalid');
   });
 
   it('Dart: stops at untyped override and super.step().other(), preserves this, arrow and block super.step()', async () => {
@@ -560,35 +858,43 @@ class SubSuperBlock extends Q {
   String run() => 'SubSuperBlock.run';
 }
 
-void useSubOther() {
+class Deferred extends Q { step() async { return this; } String run() => 'Deferred.run'; }
+class Factory extends Q { step() => Factory(); String run() => 'Factory.run'; }
+class ChildFactory extends Factory { String run() => 'ChildFactory.run'; }
+
+String viaDeferred() { final s = Deferred(); return s.step().run(); }
+String viaFactory() { final s = ChildFactory(); return s.step().run(); }
+String useSubOther() {
   final s = SubOther();
-  s.step().run();
+  return s.step().run();
 }
 
-void useSubSuperChain() {
+String useSubSuperChain() {
   final s = SubSuperChain();
-  s.step().run();
+  return s.step().run();
 }
 
-void useSubSelf() {
+String useSubSelf() {
   final s = SubSelf();
-  s.step().run();
+  return s.step().run();
 }
 
-void useSubSuperArrow() {
+String useSubSuperArrow() {
   final s = SubSuperArrow();
-  s.step().run();
+  return s.step().run();
 }
 
-void useSubSuperBlock() {
+String useSubSuperBlock() {
   final s = SubSuperBlock();
-  s.step().run();
+  return s.step().run();
 }
 `,
     });
 
-    expect(calls.some((e) => e.source === 'useSubOther' && e.target === 'run')).toBe(false);
-    expect(calls.some((e) => e.source === 'useSubSuperChain' && e.target === 'run')).toBe(false);
+    expectDeclined(result, calls, 'useSubOther');
+    expectDeclined(result, calls, 'useSubSuperChain');
+    expectDeclined(result, calls, 'viaDeferred');
+    expectCallsClassMethod(result, calls, 'viaFactory', 'Factory', 'run');
     expectCallsClassMethod(result, calls, 'useSubSelf', 'SubSelf', 'run');
     expectCallsClassMethod(result, calls, 'useSubSuperArrow', 'SubSuperArrow', 'run');
     expectCallsClassMethod(result, calls, 'useSubSuperBlock', 'SubSuperBlock', 'run');

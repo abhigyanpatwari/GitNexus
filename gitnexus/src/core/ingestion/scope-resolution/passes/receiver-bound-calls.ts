@@ -111,6 +111,7 @@ import {
   classOfQualifiedTypeSpelling,
   resolveCompoundReceiverClass,
   resolveCompoundReceiverTyped,
+  invokedMemberBinding,
   methodResultForBinding,
   type FoldedReceiverPosition,
 } from '../passes/compound-receiver.js';
@@ -2345,20 +2346,19 @@ function emitReceiverBoundCallsInPass(
                   },
                 )
               : (qualifiedElement ?? undefined);
-        const canUseCompoundFallback =
+        let resolved;
+        if (returnedClass) {
+          resolved = { def: returnedClass, declaredSpelling: producedSpelling };
+        } else if (
           producer === undefined ||
-          (returnedClass === undefined &&
-            selected != null &&
-            (selected.untypedReturnKind === 'self' || selected.untypedReturnKind === 'super'));
-        const resolved = canUseCompoundFallback
-          ? resolveCompoundReceiverTyped(receiverName, site.inScope, scopes, index, {
-              ...fileCompoundOpts,
-              receiverChain: site.receiverChain,
-              inferBoundMethodResults: resultForReceiver(site),
-            })
-          : returnedClass === undefined
-            ? undefined
-            : { def: returnedClass, declaredSpelling: producedSpelling };
+          (selected?.untypedReturnKind && returned === undefined)
+        ) {
+          resolved = resolveCompoundReceiverTyped(receiverName, site.inScope, scopes, index, {
+            ...fileCompoundOpts,
+            receiverChain: site.receiverChain,
+            inferBoundMethodResults: resultForReceiver(site),
+          });
+        }
         if (producer !== undefined && resolved === undefined) {
           // Defer without claiming the shared start-position key: the inner
           // free call may still need that key during this pass. Finalization
@@ -2394,6 +2394,23 @@ function emitReceiverBoundCallsInPass(
           currentClass !== undefined &&
           emitFoldedMember(currentClass, resolved.declaredSpelling)
         ) {
+          continue;
+        }
+        if (
+          resolved &&
+          'fromMethodResult' in resolved &&
+          resolved.fromMethodResult &&
+          site.kind === 'call'
+        ) {
+          suppressProviderResult(
+            {
+              kind: 'inapplicable',
+              candidateIds: [],
+              detail: `No member ${memberName} on the returned type ${resolved.def.qualifiedName ?? resolved.def.nodeId}.`,
+            },
+            site,
+            parsed.filePath,
+          );
           continue;
         }
       }
@@ -3121,38 +3138,33 @@ function emitReceiverBoundCallsInPass(
           : undefined;
       if (typeRef !== undefined && chainHead !== undefined && !namespaceTargets.has(chainHead)) {
         sourceBindingGrounded = true;
-        // Try the plain dotted-field walk first — covers property /
-        // collection-accessor shapes (`.Values`, Kotlin `.size`) and
-        // field chains. Fall back to call-form (`x()`) which treats
-        // the last segment as a method invocation. For rawNames that
-        // already contain `()` (Ruby member-call-return captures),
-        // pass through directly — the compound resolver handles the
-        // full expression including the call syntax.
-        // Each attempt carries its OWN spelling: the retry below used to reuse a
-        // recorder reset once, before the first call, so a spelling reported by
-        // the attempt that FAILED could be read as the retry's.
-        let resolved = resolveCompoundReceiverTyped(
-          typeRef.rawName,
-          typeRef.declaredAtScope,
-          scopes,
-          index,
-          { ...fileCompoundOpts, lookupPosition: typeRef.lookupPosition },
-        );
+        // A constructor-inferred binding records the callee of an actual call.
+        // Looking up that spelling as a field first can bind an inherited method's
+        // declared class instead of the instance on which it was invoked.
+        const called = invokedMemberBinding(typeRef);
         const invoked = methodResultForBinding(
           typeRef,
           methodResultProof?.(typeRef.declaredAtScope, typeRef.bindingRange),
         );
-        if (resolved === undefined && (!typeRef.rawName.includes('(') || invoked)) {
+        const bindingOptions = {
+          ...fileCompoundOpts,
+          lookupPosition: typeRef.lookupPosition,
+          inferBoundMethodResults: invoked,
+        };
+        let resolved = resolveCompoundReceiverTyped(
+          called ?? typeRef.rawName,
+          typeRef.declaredAtScope,
+          scopes,
+          index,
+          bindingOptions,
+        );
+        if (resolved === undefined && !called && (!typeRef.rawName.includes('(') || invoked)) {
           resolved = resolveCompoundReceiverTyped(
             typeRef.rawName + '()',
             typeRef.declaredAtScope,
             scopes,
             index,
-            {
-              ...fileCompoundOpts,
-              lookupPosition: typeRef.lookupPosition,
-              inferBoundMethodResults: invoked,
-            },
+            { ...bindingOptions, useMethodBody: typeRef.source === 'constructor-inferred' },
           );
         }
         const ownerDef = resolved?.def;

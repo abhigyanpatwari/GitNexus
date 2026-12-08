@@ -763,8 +763,8 @@ function buildDefFromDeclarationMatch(
     match['@declaration.name'] ?? match[`@declaration.${kindStr}.name`] ?? match[anchor.name];
   if (nameCap === undefined) return undefined;
 
-  const qualifiedCap = match['@declaration.qualified_name'];
-  const qualifiedName = qualifiedCap?.text;
+  const facts = match[anchor.name]?.declaration;
+  const qualifiedName = facts?.qualifiedName ?? match['@declaration.qualified_name']?.text;
   const templateArguments =
     extractTemplateArguments(match['@declaration.template-arguments']?.text ?? '') ??
     extractTemplateArguments(qualifiedName ?? nameCap.text);
@@ -786,12 +786,8 @@ function buildDefFromDeclarationMatch(
     match['@declaration.parameter-type-classes'],
   );
   const declaredType = match['@declaration.field-type']?.text;
-  const returnType = match['@declaration.return-type']?.text;
-  const untypedReturnKindRaw = match['@declaration.untyped-return-kind']?.text;
-  const untypedReturnKind =
-    untypedReturnKindRaw === 'self' || untypedReturnKindRaw === 'super'
-      ? untypedReturnKindRaw
-      : undefined;
+  const returnType = facts?.returnType ?? match['@declaration.return-type']?.text;
+  const untypedReturnKind = facts?.untypedReturnKind;
   const templateConstraints = parseJsonCapture(match['@declaration.template-constraints']);
   // The DECLARED parameters, a different axis from `templateArguments` above:
   // that reads the arguments written on the name, this reads the list the

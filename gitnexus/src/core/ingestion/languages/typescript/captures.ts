@@ -29,7 +29,7 @@
 import { recordCommonJsModuleKind, recordConditionalEsmExports } from './module-kind.js';
 import { enumConstants, type EnumValues } from './enum-arguments.js';
 import { argumentEvidence, callRangeKey, type CallEvidence } from './argument-evidence.js';
-import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import type { Capture, CaptureMatch, SymbolDefinition } from 'gitnexus-shared';
 import { anonymousDefaultClassKeyword } from '../../class-extractors/configs/typescript-javascript.js';
 import { synthesizeTsJsClassIdentity } from './class-identity.js';
 import {
@@ -114,63 +114,99 @@ function tsJsEnclosingClassName(fnNode: SyntaxNode): string | null {
   return null;
 }
 
-function tsJsIsAsyncMethod(fnNode: SyntaxNode): boolean {
-  for (let i = 0; i < fnNode.childCount; i++) {
-    if (fnNode.child(i)?.type === 'async') return true;
-  }
-  return false;
+const WRAPPED_METHOD_MODIFIERS = new Set(['async', '*', 'get', 'set', 'static']);
+const STATEMENT_BLOCK = new Set(['statement_block']);
+const VARIABLE_DECLARATIONS = new Set(['lexical_declaration', 'variable_declaration']);
+
+function methodAliasAssignment(stmt: SyntaxNode) {
+  if (!VARIABLE_DECLARATIONS.has(stmt.type) || stmt.namedChildCount !== 1) return null;
+  const declaration = stmt.namedChild(0);
+  const name = declaration?.childForFieldName('name');
+  if (name?.type !== 'identifier') return null;
+  return { targetName: name.text, valueNode: declaration?.childForFieldName('value') ?? null };
+}
+
+function conditionalArms(stmt: SyntaxNode) {
+  if (stmt.type !== 'if_statement') return null;
+  const first = stmt.childForFieldName('consequence');
+  const alternate = stmt.childForFieldName('alternative');
+  const last = alternate?.type === 'else_clause' ? alternate.namedChild(0) : alternate;
+  return first && last ? [first, last] : null;
+}
+
+function callsParentMethod(expr: SyntaxNode, methodName: string | undefined): boolean {
+  if (expr.type !== 'call_expression' || methodName === undefined) return false;
+  const fn = expr.childForFieldName('function');
+  if (fn?.childForFieldName('object')?.type !== 'super') return false;
+  if (fn.type === 'member_expression') return fn.childForFieldName('property')?.text === methodName;
+  return (
+    fn.type === 'subscript_expression' &&
+    literalMethodName(fn.childForFieldName('index')) === methodName
+  );
+}
+
+function constructsEnclosingClass(expr: SyntaxNode, name: string | null, fn: SyntaxNode): boolean {
+  const ctor = expr.type === 'new_expression' ? expr.childForFieldName('constructor') : null;
+  if (ctor?.type !== 'identifier' || ctor.text !== name) return false;
+  // A parameter or a local binding can hide the class inside its own method.
+  return !fn
+    .descendantsOfType('identifier')
+    .some((id) => id.text === name && id.parent?.childForFieldName('constructor')?.id !== id.id);
 }
 
 export function classifyTsJsUntypedMethodReturn(
   fnNode: SyntaxNode,
   methodName: string | undefined,
-): 'self' | 'super' | undefined {
+  documentedType?: string | null,
+): SymbolDefinition['untypedReturnKind'] {
   if (fnNode.type !== 'method_definition') return undefined;
-  if (fnNode.childForFieldName('return_type') !== null) return undefined;
-  if (tsJsIsAsyncMethod(fnNode)) return undefined;
   const className = tsJsEnclosingClassName(fnNode);
-  const body = fnNode.childForFieldName('body');
-  return classifyUntypedMethodReturn(body, {
+  const declared = fnNode.childForFieldName('return_type')?.namedChild(0)?.text ?? documentedType;
+  if (declared && declared !== className) return undefined;
+  if (fnNode.children.some((child) => WRAPPED_METHOD_MODIFIERS.has(child.type))) {
+    return declared ? undefined : 'unknown';
+  }
+  const kind = classifyUntypedMethodReturn(fnNode.childForFieldName('body'), {
     nestedScopeTypes: TS_JS_NESTED_SCOPE_TYPES,
+    blockTypes: STATEMENT_BLOCK,
     returnNodeType: 'return_statement',
-    unwrapReturnExpr: (ret) => ret.namedChild(0),
+    unwrapReturnExpr: (ret) => {
+      const expr = ret.namedChildren.find((child) => !child.isExtra);
+      return expr ? unwrapTransparentReceiver(expr) : null;
+    },
     isSelfExpr: (expr) => expr.type === 'this',
-    isSelfConstructionExpr: (expr) =>
-      className !== null &&
-      expr.type === 'new_expression' &&
-      expr.childForFieldName('constructor')?.type === 'identifier' &&
-      expr.childForFieldName('constructor')?.text === className,
-    isSuperCallExpr: (expr) => {
-      if (methodName === undefined || expr.type !== 'call_expression') return false;
-      const fn = expr.childForFieldName('function');
-      if (fn === null || fn.type !== 'member_expression') return false;
-      const obj = fn.childForFieldName('object');
-      const prop = fn.childForFieldName('property');
-      return obj?.type === 'super' && prop?.text === methodName;
-    },
-    parseSimpleAssignment: (stmt) => {
-      if (stmt.type === 'lexical_declaration' || stmt.type === 'variable_declaration') {
-        if (stmt.namedChildCount !== 1) return null;
-        const decl = stmt.namedChild(0);
-        const name = decl?.childForFieldName('name');
-        if (name?.type !== 'identifier') return null;
-        return { targetName: name.text, valueNode: decl?.childForFieldName('value') ?? null };
-      }
-      const expr = stmt.type === 'expression_statement' ? stmt.namedChild(0) : stmt;
-      if (expr?.type !== 'assignment_expression') return null;
-      const left = expr.childForFieldName('left');
-      if (left?.type !== 'identifier') return null;
-      return { targetName: left.text, valueNode: expr.childForFieldName('right') };
-    },
-    extractExhaustiveBranchArms: (stmt) => {
-      if (stmt.type !== 'if_statement') return null;
-      const consequence = stmt.childForFieldName('consequence');
-      const alternative = stmt.childForFieldName('alternative');
-      if (consequence === null || alternative === null) return null;
-      const altBody = alternative.type === 'else_clause' ? alternative.namedChild(0) : alternative;
-      return altBody === null ? null : [consequence, altBody];
-    },
+    isSelfConstructionExpr: (expr) => constructsEnclosingClass(expr, className, fnNode),
+    isSuperCallExpr: (expr) => callsParentMethod(expr, methodName),
+    aliasName: (expr) => (expr.type === 'identifier' ? expr.text : undefined),
+    parseSimpleAssignment: methodAliasAssignment,
+    extractExhaustiveBranchArms: conditionalArms,
   });
+  // When delegating to a parent declared to return its own class, its body
+  // distinguishes returning the original receiver from constructing a fresh instance.
+  if (declared) return kind === 'self' ? kind : undefined;
+  return kind ?? 'unknown';
+}
+
+export function captureTsJsMethodReturn(
+  node: SyntaxNode,
+  grouped: Record<string, Capture>,
+  documentedType?: string | null,
+): void {
+  const anchor = grouped['@declaration.method'];
+  if (!anchor || grouped['@declaration.overload-signature']) return;
+  const kind = classifyTsJsUntypedMethodReturn(
+    node,
+    grouped['@declaration.name']?.text,
+    documentedType,
+  );
+  if (documentedType) {
+    grouped['@declaration.method'] = {
+      ...anchor,
+      declaration: { returnType: documentedType, untypedReturnKind: kind ?? 'unknown' },
+    };
+  } else if (kind) {
+    grouped['@declaration.method'] = { ...anchor, declaration: { untypedReturnKind: kind } };
+  }
 }
 
 function collectNamespaceAliases(
@@ -1131,22 +1167,7 @@ export function emitTsScopeCaptures(
             JSON.stringify(arity.declaredParameterTypes),
           );
         }
-        if (
-          grouped['@declaration.method'] !== undefined &&
-          !grouped['@declaration.overload-signature']
-        ) {
-          const untypedKind = classifyTsJsUntypedMethodReturn(
-            fnNode,
-            grouped['@declaration.name']?.text,
-          );
-          if (untypedKind !== undefined) {
-            grouped['@declaration.untyped-return-kind'] = syntheticCapture(
-              '@declaration.untyped-return-kind',
-              fnNode,
-              untypedKind,
-            );
-          }
-        }
+        captureTsJsMethodReturn(fnNode, grouped);
       }
     }
 

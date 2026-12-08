@@ -30,7 +30,7 @@
  */
 
 import { setTreeParseContext } from '../../file-parse-context.js';
-import { classifyTsJsUntypedMethodReturn } from '../typescript/captures.js';
+import { captureTsJsMethodReturn } from '../typescript/captures.js';
 import {
   recordCommonJsModuleKind,
   recordConditionalEsmExports,
@@ -262,6 +262,17 @@ function parseJsDocParams(text: string): readonly JsDocParam[] {
     results.push({ type: m[1].trim(), name: m[2].trim() });
   }
   return results;
+}
+
+function leadingJsDoc(node: SyntaxNode): string | undefined {
+  for (
+    let sibling = node.previousNamedSibling;
+    sibling?.type === 'comment';
+    sibling = sibling.previousNamedSibling
+  ) {
+    if (sibling.text.startsWith('/**')) return sibling.text;
+  }
+  return undefined;
 }
 
 /** Extract `@returns {Type}` or `@return {Type}` from a JSDoc comment. */
@@ -1055,18 +1066,9 @@ export function emitJsScopeCaptures(
             JSON.stringify(arity.parameterTypes),
           );
         }
-        if (grouped['@declaration.method'] !== undefined) {
-          const untypedKind = classifyTsJsUntypedMethodReturn(
-            fnNode,
-            grouped['@declaration.name']?.text,
-          );
-          if (untypedKind !== undefined) {
-            grouped['@declaration.untyped-return-kind'] = syntheticCapture(
-              '@declaration.untyped-return-kind',
-              fnNode,
-              untypedKind,
-            );
-          }
+        if (grouped['@declaration.method']) {
+          const doc = leadingJsDoc(fnNode);
+          captureTsJsMethodReturn(fnNode, grouped, doc && parseJsDocReturn(doc));
         }
       }
     }

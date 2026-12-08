@@ -29,57 +29,81 @@ const RUBY_NESTED_SCOPE_TYPES = new Set([
   'singleton_class',
 ]);
 
-function rubyEnclosingClassName(fnNode: SyntaxNode): string | null {
-  let cur: SyntaxNode | null = fnNode.parent;
-  while (cur !== null) {
-    if (cur.type === 'class') {
-      const nameNode = cur.childForFieldName('name');
-      return nameNode?.type === 'constant' ? nameNode.text : null;
-    }
-    if (cur.type === 'module' || cur.type === 'singleton_class') return null;
-    cur = cur.parent;
-  }
-  return null;
+function rubyEnclosingClassName(fnNode: SyntaxNode): string | undefined {
+  const lexicalOwner = findEnclosingClassOrModule(fnNode);
+  return lexicalOwner?.type === 'class' ? lexicalOwner.childForFieldName('name')?.text : undefined;
 }
 
-function classifyRubyUntypedMethodReturn(fnNode: SyntaxNode): 'self' | 'super' | undefined {
-  if (fnNode.type !== 'method') return undefined;
-  const className = rubyEnclosingClassName(fnNode);
+function attachRubyQualifiedType(
+  captures: Record<string, Capture>,
+  nodes: Readonly<Record<string, SyntaxNode>>,
+): void {
+  const anchor = captures['@declaration.class'] ?? captures['@declaration.trait'];
+  if (!anchor) return;
+  const name = nodes[anchor.name]?.childForFieldName('name');
+  if (name?.type !== 'scope_resolution') return;
+  let qualifier = name.childForFieldName('scope');
+  while (qualifier?.type === 'scope_resolution') qualifier = qualifier.childForFieldName('scope');
+  if (qualifier && qualifier.type !== 'constant') return;
+  captures[anchor.name] = {
+    ...anchor,
+    declaration: { qualifiedName: buildEnclosingQualifiedName(name) },
+  };
+}
+
+function rubyReturnValue(expr: SyntaxNode): SyntaxNode {
+  let value = expr;
+  while (value.type === 'parenthesized_statements' && value.namedChildCount === 1) {
+    const inner = value.namedChild(0);
+    if (!inner) break;
+    value = inner;
+  }
+  return value;
+}
+
+function rubyConstructsOwner(expr: SyntaxNode, fnNode: SyntaxNode): boolean {
+  if (expr.type !== 'call' || expr.childForFieldName('method')?.text !== 'new') return false;
+  const receiver = expr.childForFieldName('receiver');
+  if (!receiver || (receiver.type !== 'constant' && receiver.type !== 'scope_resolution'))
+    return false;
+  const name = rubyEnclosingClassName(fnNode);
+  if (!name) return false;
+  if (receiver.text === name) return true;
+  // Compare the entire namespace. A different module may define the same leaf.
+  return splitQualifiedName(receiver.text).join('.') === buildEnclosingQualifiedName(fnNode);
+}
+
+function classifyRubyUntypedMethodReturn(fnNode: SyntaxNode) {
+  if (!isRubyLexicalMethod(fnNode)) return 'unknown';
   const body = fnNode.childForFieldName('body');
-  return classifyUntypedMethodReturn(body, {
-    nestedScopeTypes: RUBY_NESTED_SCOPE_TYPES,
-    returnNodeType: 'return',
-    allowImplicitLastExpr: true,
-    unwrapReturnExpr: (ret) => {
-      const argList = ret.namedChild(0);
-      if (argList === null) return null;
-      if (argList.type === 'argument_list') {
+  return (
+    classifyUntypedMethodReturn(body, {
+      nestedScopeTypes: RUBY_NESTED_SCOPE_TYPES,
+      returnNodeType: 'return',
+      allowImplicitLastExpr: true,
+      unwrapReturnExpr: (ret) => {
+        const argList = ret.namedChild(0);
+        if (argList?.type !== 'argument_list') return argList;
         return argList.namedChildCount === 1 ? argList.namedChild(0) : null;
-      }
-      return argList;
-    },
-    isSelfExpr: (expr) => expr.type === 'self',
-    isSelfConstructionExpr: (expr) =>
-      className !== null &&
-      expr.type === 'call' &&
-      expr.childForFieldName('receiver')?.type === 'constant' &&
-      expr.childForFieldName('receiver')?.text === className &&
-      expr.childForFieldName('method')?.text === 'new',
-    isSuperCallExpr: (expr) => {
-      if (expr.type === 'super') return true;
-      if (expr.type === 'call') {
-        const method = expr.childForFieldName('method');
-        return method?.type === 'super';
-      }
-      return false;
-    },
-    parseSimpleAssignment: (stmt) => {
-      if (stmt.type !== 'assignment') return null;
-      const left = stmt.childForFieldName('left');
-      if (left?.type !== 'identifier') return null;
-      return { targetName: left.text, valueNode: stmt.childForFieldName('right') };
-    },
-  });
+      },
+      isSelfExpr: (expr) => rubyReturnValue(expr).type === 'self',
+      isSelfConstructionExpr: (expr) => rubyConstructsOwner(rubyReturnValue(expr), fnNode),
+      isSuperCallExpr: (expr) => {
+        const value = rubyReturnValue(expr);
+        return (
+          value.type === 'super' ||
+          (value.type === 'call' && value.childForFieldName('method')?.type === 'super')
+        );
+      },
+      aliasName: (expr) => (expr.type === 'identifier' ? expr.text : undefined),
+      parseSimpleAssignment: (stmt) => {
+        if (stmt.type !== 'assignment') return null;
+        const left = stmt.childForFieldName('left');
+        if (left?.type !== 'identifier') return null;
+        return { targetName: left.text, valueNode: stmt.childForFieldName('right') };
+      },
+    }) ?? 'unknown'
+  );
 }
 
 const FUNCTION_NODE_TYPES = ['method', 'singleton_method'] as const;
@@ -1255,6 +1279,9 @@ export function emitRubyScopeCaptures(
       continue;
     }
 
+    // Keep the compact class declaration's full identity for owner and MRO lookup.
+    attachRubyQualifiedType(grouped, nodeMap);
+
     // Reclassify declaration.function as declaration.method + attach arity
     if (grouped['@declaration.function'] !== undefined) {
       const fnNode = nodeIfType(nodeMap['@declaration.function'], ...FUNCTION_NODE_TYPES);
@@ -1272,12 +1299,12 @@ export function emitRubyScopeCaptures(
             grouped['@declaration.name'] = nameCap;
           }
           const untypedKind = classifyRubyUntypedMethodReturn(fnNode);
-          if (untypedKind !== undefined) {
-            grouped['@declaration.untyped-return-kind'] = syntheticCapture(
-              '@declaration.untyped-return-kind',
-              fnNode,
-              untypedKind,
-            );
+          const method = grouped['@declaration.method'];
+          if (method && untypedKind) {
+            grouped['@declaration.method'] = {
+              ...method,
+              declaration: { untypedReturnKind: untypedKind },
+            };
           }
         }
 

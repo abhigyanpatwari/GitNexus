@@ -276,12 +276,12 @@ describe('foldReceiverChain', () => {
     },
   );
   it('preserves receiver class across mixed-chain text fallback for hoisted self-returning methods', () => {
-    const src = `class Leaf { run() {} }
+    const src = `class Leaf { run() { return "Leaf.run"; } }
 class Box {
   leaf: Leaf = new Leaf();
   step() { return this; }
 }
-declare const box: Box;
+const box: Box = new Box();
 `;
     const f = buildScopeModel(typescriptScopeResolver, src, 'mixed.ts');
     const model = createSemanticModel();
@@ -301,7 +301,7 @@ declare const box: Box;
   });
 
   it('stops at untyped override returning Other, preserves return this', () => {
-    const src = `class Other { run() {} }
+    const src = `class Other { step(): Q { return new Q(); } run() {} }
 class Q {
   step(): Q { return this; }
   run() {}
@@ -314,8 +314,8 @@ class SubSelf extends Q {
   step() { return this; }
   run() {}
 }
-declare const so: SubOther;
-declare const ss: SubSelf;
+const so: SubOther = new SubOther();
+const ss: SubSelf = new SubSelf();
 `;
     const f = buildScopeModel(typescriptScopeResolver, src, 'override.ts');
     const c: FoldContext = { fixture: f, inScope: f.moduleScope };

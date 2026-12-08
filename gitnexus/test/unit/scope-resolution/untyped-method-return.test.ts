@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import { pythonScopeResolver } from '../../../src/core/ingestion/languages/python/scope-resolver.js';
+import {
+  applyPythonSubtypeDispatchSideChannel,
+  collectPythonSubtypeDispatchSideChannel,
+  registerPythonImplicitMethodResults,
+} from '../../../src/core/ingestion/languages/python/subtype-dispatch.js';
+import { getInferredMethodResults } from '../../../src/core/ingestion/scope-resolution/passes/inferred-method-results.js';
 import { typescriptScopeResolver } from '../../../src/core/ingestion/languages/typescript/scope-resolver.js';
 import { javascriptScopeResolver } from '../../../src/core/ingestion/languages/javascript/scope-resolver.js';
 import { rubyScopeResolver } from '../../../src/core/ingestion/languages/ruby/scope-resolver.js';
@@ -24,7 +30,11 @@ function untypedKindsByMethod(
 
 describe('untyped-return-kind capture classification (#4488)', () => {
   it('classifies Python untyped methods accurately', () => {
-    const src = `class C:
+    const src = `class Other: pass
+class Parent:
+    def ret_super(self): return self
+    def ret_forwarded(self): return self
+class C(Parent):
     def ret_self(self):
         return self
     def ret_alias(self):
@@ -32,6 +42,20 @@ describe('untyped-return-kind capture classification (#4488)', () => {
         return same
     def ret_fresh(self):
         return C()
+    def ret_grouped(self):
+        same = (self)
+        value = same
+        return (value)
+    def ret_shadow(self, C=Other):
+        return C()
+    def ret_rebound_alias(self):
+        self = Other()
+        same = self
+        return same
+    def ret_mutated_alias(self):
+        same = self
+        same = Other()
+        return same
     def ret_custom(receiver):
         return receiver
     def ret_branch(self, flag):
@@ -60,19 +84,48 @@ describe('untyped-return-kind capture classification (#4488)', () => {
         return self
     def ret_other(self):
         return Other()
+    def ret_forwarded(self):
+        return super().ret_forwarded(12)
     def ret_fallthrough(self, flag):
         if flag:
             return self
+class Allocator:
+    def __new__(cls): return Other()
+    def ret_fresh(self): return Allocator()
+class Factory(Allocator):
+    def ret_fresh(self): return Factory()
 `;
-    const kinds = untypedKindsByMethod(pythonScopeResolver, src, 'app.py');
+    const { parsed, scopes } = buildScopeModel(pythonScopeResolver, src, 'app.py');
+    const snapshot = collectPythonSubtypeDispatchSideChannel('app.py');
+    expect(snapshot).toBeDefined();
+    applyPythonSubtypeDispatchSideChannel({
+      ...parsed,
+      captureSideChannel: structuredClone(snapshot),
+    });
+    registerPythonImplicitMethodResults([parsed], scopes);
+    const proofs = getInferredMethodResults(scopes);
+    const kinds = Object.fromEntries(
+      parsed.localDefs.map((def) => [def.qualifiedName, proofs?.get(def.nodeId)?.origin]),
+    );
     expect(kinds).toMatchObject({
-      'C.ret_self': 'self',
-      'C.ret_alias': 'self',
-      'C.ret_fresh': 'self',
-      'C.ret_custom': 'self',
-      'C.ret_branch': 'self',
+      'C.ret_self': 'receiver',
+      'C.ret_alias': 'receiver',
+      'C.ret_fresh': 'declaring-type',
+      'C.ret_custom': 'receiver',
+      'C.ret_grouped': 'receiver',
+      'C.ret_branch': 'receiver',
       'C.ret_super': 'super',
     });
+    for (const name of [
+      'C.ret_shadow',
+      'C.ret_forwarded',
+      'C.ret_rebound_alias',
+      'C.ret_mutated_alias',
+      'Allocator.ret_fresh',
+      'Factory.ret_fresh',
+    ]) {
+      expect(kinds[name], name).toBeUndefined();
+    }
     expect(kinds['C.ret_rebind']).toBeUndefined();
     expect(kinds['C.ret_nested_rebind']).toBeUndefined();
     expect(kinds['C.ret_static']).toBeUndefined();
@@ -83,7 +136,9 @@ describe('untyped-return-kind capture classification (#4488)', () => {
   });
 
   it('classifies TypeScript and JavaScript untyped methods accurately', () => {
-    const tsSrc = `class C extends Q {
+    const tsSrc = `class Q { retSuper() { return this; } }
+class Other {}
+class C extends Q {
   retThis() { return this; }
   retAlias() { const same = this; return same; }
   retFresh() { return new C(); }
@@ -96,75 +151,165 @@ describe('untyped-return-kind capture classification (#4488)', () => {
     expect(tsKinds).toMatchObject({
       'C.retThis': 'self',
       'C.retAlias': 'self',
-      'C.retFresh': 'self',
+      'C.retFresh': 'declaring-type',
       'C.retBranch': 'self',
       'C.retSuper': 'super',
     });
-    expect(tsKinds['C.retAsync']).toBeUndefined();
-    expect(tsKinds['C.retOther']).toBeUndefined();
+    expect(tsKinds['C.retAsync']).toBe('unknown');
+    expect(tsKinds['C.retOther']).toBe('unknown');
 
-    const jsSrc = `class C extends Q {
+    const jsSrc = `class Q { retSuper() { return this; } }
+class C extends Q {
   retThis() { return this; }
   retSuper() { return super.retSuper(); }
   async retAsync() { return this; }
 }`;
     const jsKinds = untypedKindsByMethod(javascriptScopeResolver, jsSrc, 'app.js');
     expect(jsKinds).toMatchObject({ 'C.retThis': 'self', 'C.retSuper': 'super' });
-    expect(jsKinds['C.retAsync']).toBeUndefined();
+    expect(jsKinds['C.retAsync']).toBe('unknown');
+  });
+
+  it('requires an unconditional, consistent result from an ordinary method', () => {
+    const source = `class Base {
+  step() { return this; }
+}
+class C extends Base {
+  step() { return super["step"](); }
+  fresh() { return new C(); }
+  shadowed(C) { return new C(); }
+  mixed(flag) { if (flag) return this; return new C(); }
+  fallthrough(flag) { if (flag) return this; }
+  bare() { return; }
+  *iterator() { return this; }
+  static make() { return this; }
+  branches(a, b) { if (a) return (this); else if (b) return this; else return this; }
+  alias() { const same = this; const another = same; return another; }
+  replaced() { let same = this; same = new Base(); return same; }
+  separate() { function inner() { return new Base(); } return this; }
+  wrongParent() { return super.step(); }
+}`;
+    const kinds = untypedKindsByMethod(javascriptScopeResolver, source, 'exits.js');
+    expect(kinds).toMatchObject({
+      'C.step': 'super',
+      'C.fresh': 'declaring-type',
+      'C.shadowed': 'unknown',
+      'C.mixed': 'unknown',
+      'C.fallthrough': 'unknown',
+      'C.bare': 'unknown',
+      'C.iterator': 'unknown',
+      'C.make': 'unknown',
+      'C.branches': 'self',
+      'C.alias': 'self',
+      'C.replaced': 'unknown',
+      'C.separate': 'self',
+      'C.wrongParent': 'unknown',
+    });
+  });
+
+  it('records a qualified Ruby type only when the class header has a constant path', () => {
+    const source = `module Api
+  module V2; end
+end
+module HeaderSpace; end
+class Api::V2::Product; end
+class ::Api::V2::Absolute; end
+class (owner = Object)::Simple; end
+class (owner = Object)::HeaderSpace::Deep; end`;
+    const matches = rubyScopeResolver.languageProvider.emitScopeCaptures?.(source, 'headers.rb');
+    const names = matches
+      ?.filter((match) => match['@declaration.class'])
+      .map((match) => match['@declaration.class'].declaration?.qualifiedName);
+    expect(names).toEqual(['Api.V2.Product', 'Api.V2.Absolute', undefined, undefined]);
   });
 
   it('classifies Ruby, PHP, and Dart untyped methods accurately', () => {
-    const rbSrc = `class C < Q
+    const rbSrc = `class Q
+  def ret_super; self; end
+end
+class Other; end
+module Api; end
+class Api::Product
+  def factory; ::Api::Product.new; end
+end
+class C < Q
   def ret_self; self; end
   def ret_alias; same = self; same; end
   def ret_fresh; C.new; end
-  def ret_super; super; end
+  def ret_super; (super); end
   def ret_block; [1].each { return Other.new }; self; end
 end`;
     const rbKinds = untypedKindsByMethod(rubyScopeResolver, rbSrc, 'app.rb');
     expect(rbKinds).toMatchObject({
+      'Api.Product.factory': 'declaring-type',
       'C.ret_self': 'self',
       'C.ret_alias': 'self',
-      'C.ret_fresh': 'self',
+      'C.ret_fresh': 'declaring-type',
       'C.ret_super': 'super',
     });
-    expect(rbKinds['C.ret_block']).toBeUndefined();
+    expect(rbKinds['C.ret_block']).toBe('unknown');
 
     const phpSrc = `<?php
+namespace App;
+class Other {}
+class Q { public function retSuper() { return $this; } }
 class C extends Q {
-  public function retThis() { return $this; }
+  public function retThis() { return ($this); }
   public function retFresh() { return new self(); }
+  public function retLate() { return new STATIC(); }
+  public function retQualified() { return new \\App\\C(); }
+  public function retRelative() { return new namespace\\C(); }
+  public function retDifferent() { return new \\OtherNamespace\\C(); }
+  public function retGenerator() { yield 1; return $this; }
   public function retBranch($flag) { if ($flag) { return $this; } else { return $this; } }
   public function retClosure() { $fn = function () { return new Other(); }; return $this; }
-  public function retSuper() { return parent::RETSUPER(); }
+  public function retSuper() { return (parent::RETSUPER()); }
   public function retOther() { return new Other(); }
 }`;
     const phpKinds = untypedKindsByMethod(phpScopeResolver, phpSrc, 'app.php');
     expect(phpKinds).toMatchObject({
       'C.retThis': 'self',
-      'C.retFresh': 'self',
+      'C.retFresh': 'declaring-type',
+      'C.retLate': 'self',
+      'C.retQualified': 'declaring-type',
+      'C.retRelative': 'declaring-type',
+      'C.retDifferent': 'unknown',
+      'C.retGenerator': 'unknown',
       'C.retBranch': 'self',
       'C.retClosure': 'self',
       'C.retSuper': 'super',
     });
-    expect(phpKinds['C.retOther']).toBeUndefined();
+    expect(phpKinds['C.retOther']).toBe('unknown');
 
-    const dartSrc = `class C extends Q {
+    const dartSrc = `class Q {
+  retSuperArrow() => this;
+  retSuperBlock() => this;
+  retSuperChain() => this;
+  other() => this;
+}
+class C extends Q {
   retThis() => this;
   retFresh() => C();
+  retNew() => new C();
+  retAsync() async => this;
+  retGenerator() sync* { yield this; }
+  retLocal() { dynamic inner() { return 1; } inner(); return this; }
   retBranch(bool flag) { if (flag) { return this; } else { return this; } }
-  retSuperArrow() => super.retSuperArrow();
+  retSuperArrow() => (super.retSuperArrow());
   retSuperBlock() { return super.retSuperBlock(); }
   retSuperChain() => super.retSuperChain().other();
 }`;
     const dartKinds = untypedKindsByMethod(dartScopeResolver, dartSrc, 'app.dart');
     expect(dartKinds).toMatchObject({
       'C.retThis': 'self',
-      'C.retFresh': 'self',
+      'C.retFresh': 'declaring-type',
+      'C.retNew': 'declaring-type',
+      'C.retAsync': 'unknown',
+      'C.retGenerator': 'unknown',
+      'C.retLocal': 'self',
       'C.retBranch': 'self',
       'C.retSuperArrow': 'super',
       'C.retSuperBlock': 'super',
     });
-    expect(dartKinds['C.retSuperChain']).toBeUndefined();
+    expect(dartKinds['C.retSuperChain']).toBe('unknown');
   });
 });

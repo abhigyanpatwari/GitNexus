@@ -1,16 +1,25 @@
 import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { registerInferredMethodResult } from '../../scope-resolution/passes/inferred-method-results.js';
+import {
+  registerInferredMethodResult,
+  type MethodResultOrigin,
+} from '../../scope-resolution/passes/inferred-method-results.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { computePythonArityMetadata } from './arity-metadata.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
 import {
   classifyPythonBoundReceiver,
   hasPythonProvenCallShape,
-  pythonImplicitSelfReturnClassName,
+  pythonImplicitMethodResult,
   isPythonStaticLikeMethod,
 } from './receiver-binding.js';
 
 type PositionTuple = readonly [line: number, column: number];
+// A position alone is the original receiver-return encoding. Other results
+// travel with the same declaration provenance and call-shape evidence.
+type MethodResultTuple =
+  | PositionTuple
+  | readonly [number, number, Exclude<MethodResultOrigin, 'receiver'>];
 type CallShapeTuple = readonly [line: number, column: number, positionalCount: number];
 type CapacityTuple = readonly [line: number, column: number, capacity: number];
 type LineMapper = (line: number) => number;
@@ -24,13 +33,13 @@ export interface PythonSubtypeDispatchSideChannel {
   readonly kind: 'python-subtype-dispatch';
   readonly simplePositionalCalls: readonly CallShapeTuple[];
   readonly memberPositionalCalls?: readonly CallShapeTuple[];
-  readonly receiverReturnMethods?: readonly PositionTuple[];
+  readonly receiverReturnMethods?: readonly MethodResultTuple[];
   readonly positionalCapacities: readonly CapacityTuple[];
 }
 
 const simplePositionalCallsByFile = new Map<string, Map<string, number>>();
 const memberPositionalCallsByFile = new Map<string, Map<string, number>>();
-const receiverReturnMethodsByFile = new Map<string, Set<string>>();
+const receiverReturnMethodsByFile = new Map<string, Map<string, MethodResultOrigin>>();
 const positionalCapacitiesByFile = new Map<string, Map<string, number>>();
 
 /** Shared by every Python capture side channel so capture and replay key
@@ -149,13 +158,19 @@ export function recordPythonSubtypeMethodShape(
   // its parameter list cannot prove a concrete subtype dispatch target.
   if (!hasPythonProvenCallShape(fnNode)) return;
   const [line, column] = nodePosition(fnNode, mapLine);
-  if (pythonImplicitSelfReturnClassName(fnNode) !== null) {
+  const origin = pythonImplicitMethodResult(
+    fnNode,
+    (init) =>
+      positionalCapacity(init) !== undefined &&
+      computePythonArityMetadata(init).requiredParameterCount === 0,
+  );
+  if (origin) {
     let methods = receiverReturnMethodsByFile.get(filePath);
     if (!methods) {
-      methods = new Set();
+      methods = new Map();
       receiverReturnMethodsByFile.set(filePath, methods);
     }
-    methods.add(positionKey(line, column));
+    methods.set(positionKey(line, column), origin);
   }
   const capacity = positionalCapacity(fnNode);
   if (capacity === undefined) return;
@@ -188,10 +203,11 @@ export function collectPythonSubtypeDispatchSideChannel(
   const callSites = snapshotCounts(simplePositionalCallsByFile);
   const memberCalls = snapshotCounts(memberPositionalCallsByFile);
   const capacities = snapshotCounts(positionalCapacitiesByFile);
-  const receiverReturnMethods: PositionTuple[] = [];
-  for (const key of receiverReturnMethodsByFile.get(filePath) ?? []) {
+  const receiverReturnMethods: MethodResultTuple[] = [];
+  for (const [key, origin] of receiverReturnMethodsByFile.get(filePath) ?? []) {
     const position = parsePositionKey(key);
-    if (position) receiverReturnMethods.push(position);
+    if (position)
+      receiverReturnMethods.push(origin === 'receiver' ? position : [...position, origin]);
   }
   if (!callSites.length && !capacities.length && !receiverReturnMethods.length) return undefined;
   return {
@@ -232,14 +248,22 @@ export function applyPythonSubtypeDispatchSideChannel(parsed: ParsedFile): void 
   restoreCounts(data.simplePositionalCalls, simplePositionalCallsByFile);
   if (Array.isArray(data.memberPositionalCalls))
     restoreCounts(data.memberPositionalCalls, memberPositionalCallsByFile);
-  if (Array.isArray(data.receiverReturnMethods)) {
-    const methods = new Set<string>();
-    for (const at of data.receiverReturnMethods) {
-      if (Array.isArray(at) && validPosition(at)) methods.add(positionKey(at[0], at[1]));
-    }
-    if (methods.size) receiverReturnMethodsByFile.set(parsed.filePath, methods);
-  }
+  restoreMethodResults(parsed.filePath, data.receiverReturnMethods);
   restoreCounts(data.positionalCapacities, positionalCapacitiesByFile);
+}
+
+function restoreMethodResults(filePath: string, entries?: readonly MethodResultTuple[]): void {
+  if (!Array.isArray(entries)) return;
+  const methods = new Map<string, MethodResultOrigin>();
+  for (const entry of entries) {
+    if (!Array.isArray(entry) || !validPosition(entry.slice(0, 2))) continue;
+    const [line, column, origin] = entry;
+    if (entry.length === 2) methods.set(positionKey(line, column), 'receiver');
+    else if (entry.length === 3 && (origin === 'declaring-type' || origin === 'super')) {
+      methods.set(positionKey(line, column), origin);
+    }
+  }
+  if (methods.size) receiverReturnMethodsByFile.set(filePath, methods);
 }
 
 function validPosition(value: readonly number[]): value is PositionTuple {
@@ -266,12 +290,11 @@ export function pythonSubtypeCallPositionalCount(
 }
 
 /** Capture-time declaration provenance is independent of attribute or free-name bindings. */
-function pythonMethodReturnsReceiver(method: SymbolDefinition): boolean {
+function pythonMethodResultOrigin(method: SymbolDefinition): MethodResultOrigin | undefined {
+  if (method.type !== 'Method') return undefined;
   const at = definitionIdPosition(method.nodeId, method.filePath);
-  return (
-    at !== undefined &&
-    receiverReturnMethodsByFile.get(method.filePath)?.has(positionKey(at.line, at.column)) === true
-  );
+  if (at === undefined) return undefined;
+  return receiverReturnMethodsByFile.get(method.filePath)?.get(positionKey(at.line, at.column));
 }
 
 /** Snapshot call evidence for this resolution run, then register only proven method declarations. */
@@ -284,14 +307,15 @@ export function registerPythonImplicitMethodResults(
     const sites = memberPositionalCallsByFile.get(file.filePath);
     if (sites) calls.set(file.filePath, sites);
     for (const method of file.localDefs) {
-      if (method.type !== 'Method' || !pythonMethodReturnsReceiver(method)) continue;
+      const origin = pythonMethodResultOrigin(method);
+      if (!origin) continue;
       const min = method.requiredParameterCount;
       const max = pythonSubtypePositionalCapacity(method);
       if (min === undefined || max === undefined) continue;
       registerInferredMethodResult(
         scopes,
         method.nodeId,
-        'receiver',
+        origin,
         (site, _method, callerFilePath) => {
           const at = site.nameRange;
           if (!at) return false;

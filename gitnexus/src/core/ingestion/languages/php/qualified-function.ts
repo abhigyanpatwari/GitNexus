@@ -62,8 +62,8 @@ const CALLEE_PATH_RE =
 const IDENTIFIER_RE = /^[A-Za-z_\u0080-\u{10FFFF}][A-Za-z0-9_\u0080-\u{10FFFF}]*$/u;
 
 // PHP's case-insensitive names fold ASCII letters only.
-const asciiLowerCase = (name: string): string =>
-  name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+export const asciiLowerCase = (name: string): string =>
+  name.replaceAll(/[A-Z]/g, (letter) => letter.toLowerCase());
 
 const within = (namespace: string, path: string): string =>
   namespace === '' ? path : `${namespace}\\${path}`;

@@ -1,7 +1,7 @@
 import type { ParsedFile, Range, ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 
-export type MethodResultOrigin = 'receiver' | 'declaring-type';
+export type MethodResultOrigin = 'receiver' | 'declaring-type' | 'super';
 export type AcceptsMethodResultCall = (
   site: ReferenceSite,
   method: SymbolDefinition,
