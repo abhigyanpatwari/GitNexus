@@ -53,16 +53,48 @@ function importsOfTyping(files: readonly ParsedFile[]): Map<string, TypingImport
   return byFile;
 }
 
+/**
+ * Whether the receiver of an attribute write names the imported module at the
+ * write: a parameter, a local variable or a class-body name called the same
+ * (`def f(typing): typing.Union = tuple`) is another object. Python scopes a
+ * name to the whole function that binds it, and a class body is not visible
+ * from the functions nested in it.
+ */
+function writesImportedModule(
+  write: ReferenceSite,
+  modules: readonly ConstructorImport[],
+  context: UnionReceiverContext,
+): boolean {
+  const alias = write.explicitReceiver?.name;
+  const importScope = modules.find(
+    (imp) => imp.kind === 'namespace' && imp.localName === alias,
+  )?.declaredAtScope;
+  const { scopeTree } = context.scopes;
+  let id: string | null = write.inScope;
+  while (id !== null && id !== importScope) {
+    const scope = scopeTree.getScope(id);
+    if (!scope) return true;
+    const visible = scope.kind !== 'Class' || id === write.inScope;
+    // A `global` or `nonlocal` directive redirects the name; it makes no local.
+    const local =
+      alias !== undefined && nameClaimsFor(scope, alias).some((claim) => !claim.redirect);
+    if (visible && local) return false;
+    id = scope.parent;
+  }
+  return true;
+}
+
 /** A named import takes a snapshot. A namespace attribute is read when the annotation is evaluated. */
 function constructorWasReplaced(
   constructor: PythonUnionConstructor,
   origin: ConstructorImport,
-  writes: readonly ReferenceSite[],
+  facts: TypingImports,
   context: UnionReceiverContext,
 ): boolean {
   const at = origin.kind === 'namespace' ? context.position : origin.atRange;
-  return writes.some((write) => {
+  return facts.writes.some((write) => {
     if (write.name !== constructor) return false;
+    if (!writesImportedModule(write, facts.statements, context)) return false;
     if (!at || context.scopes.scopeTree.getScope(write.inScope)?.kind === 'Function') return true;
     return (
       write.atRange.startLine < at.startLine ||
@@ -110,7 +142,7 @@ function typingConstructor(
   if (origin.kind !== 'namespace' && member !== undefined) return undefined;
   const constructor = origin.kind === 'namespace' ? member : origin.importedName;
   if (constructor !== 'Union' && constructor !== 'Optional') return undefined;
-  return constructorWasReplaced(constructor, origin, facts.writes, context) ||
+  return constructorWasReplaced(constructor, origin, facts, context) ||
     reboundFromNestedScope(scope, root, claim, context)
     ? undefined
     : constructor;

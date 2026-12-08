@@ -3260,6 +3260,72 @@ class Decoy:
   );
 });
 
+// python3.13: `def helper(typing): typing.Union = tuple` mutates its argument, and
+// a local `Union` or `Optional` is not the module's; only a write that reaches the
+// imported module (also through `global typing`) replaces the constructor.
+describe('Python union receiver and names that shadow typing inside a scope', () => {
+  const HEAD = `import typing
+from typing import Union, Optional
+
+class Base:
+    def go(self): return 1
+class A(Base): pass
+class B(Base): pass
+class Decoy:
+    def go(self): return 2
+class Box: pass
+
+`;
+  const TAIL = `
+def probe_attr(x: typing.Union[A, B]): return x.go()
+def probe_named(x: Union[A, B]): return x.go()
+`;
+  const SHADOWS: ReadonlyArray<readonly [string, string, boolean]> = [
+    ['a parameter named typing', 'def helper(typing): typing.Union = tuple', true],
+    [
+      'a local variable named typing',
+      'def helper():\n    typing = Box()\n    typing.Union = tuple',
+      true,
+    ],
+    ['a class-body name typing', 'class K:\n    typing = Box()\n    typing.Union = tuple', true],
+    [
+      'a local typing of an enclosing function',
+      'def outer():\n    typing = Box()\n    def inner():\n        typing.Union = tuple',
+      true,
+    ],
+    ['a parameter named Union', 'def helper(Union): return Union', true],
+    [
+      'a local variable named Optional',
+      'def helper():\n    Optional = list\n    return Optional',
+      true,
+    ],
+    ['a write through the module', 'def patch(): typing.Union = tuple', false],
+    [
+      'a write through global typing',
+      'def patch():\n    global typing\n    typing.Union = tuple',
+      false,
+    ],
+  ];
+  const run = useFixture(
+    'python-union-shadows',
+    Object.fromEntries(
+      SHADOWS.map(([, source], index) => [`case_${index}.py`, HEAD + source + '\n' + TAIL]),
+    ),
+  );
+  const probes = (index: number): string[] =>
+    getRelationships(run(), 'CALLS')
+      .filter((c) => c.rel.sourceId.includes(`case_${index}.py`) && c.source.startsWith('probe_'))
+      .map((c) => c.source)
+      .sort(compareCodeUnits);
+
+  it.each(SHADOWS.map(([label, , keeps], index) => [label, index, keeps] as const))(
+    'with %s in the file',
+    (_label, index, keeps) => {
+      expect(probes(index)).toEqual(keeps ? ['probe_attr', 'probe_named'] : []);
+    },
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Nullable receiver: user: User | None = find_user(); user.save()
 // Python 3.10+ union syntax — stripNullable unwraps `User | None` → `User`
