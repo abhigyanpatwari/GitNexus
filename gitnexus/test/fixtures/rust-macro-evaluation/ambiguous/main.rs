@@ -25,4 +25,13 @@ mod collision {
     use crate::second::*;
     pub fn ambiguous_globs() -> i32 { choose!(super::helper()) }
 }
+// A glob in the inner scope competes with the outer named import: rustc rejects
+// the invocation with E0659, so no argument is evaluated.
+#[macro_export]
+macro_rules! keep_arg { ($e:expr) => { $e } }
+#[macro_export]
+macro_rules! erase_arg { ($e:expr) => { 0 } }
+mod erasing { pub(crate) use crate::erase_arg as pick; }
+use crate::keep_arg as pick;
+fn nearer_glob() -> i32 { use erasing::*; pick!(helper()) }
 fn main() {}

@@ -132,6 +132,28 @@ mod external {
     pub fn via_proc() -> i32 { opaque::erase!(super::helper()) }
     pub fn via_proc_import() -> i32 { dbg!(super::helper()) }
 }
+// A block-scoped `use` shadows an import of the same name in an outer scope,
+// so the innermost import of `pick` decides whether the argument is evaluated.
+mod import_erases {
+    use crate::erase_local as pick;
+    pub fn via_outer_import() -> i32 { pick!(super::helper()) }
+    pub fn via_inner_import() -> i32 { use crate::take as pick; pick!(super::helper()) }
+    pub fn via_nested_block() -> i32 { use crate::take as pick; { pick!(super::helper()) } }
+}
+mod import_std {
+    use std::println as pick;
+    pub fn via_inner_user() -> i32 { use crate::erase_local as pick; pick!(super::helper()) }
+}
+mod import_takes {
+    use crate::take as pick;
+    pub fn via_inner_erase() -> i32 { use crate::erase_local as pick; pick!(super::helper()) }
+}
+mod exporters { pub(crate) use crate::erase_local as pick; }
+mod import_same_scope {
+    use crate::take as pick;
+    use crate::exporters::*;
+    pub fn via_same_scope_glob() -> i32 { pick!(super::helper()) }
+}
 mod glob {
     mod names { pub use opaque::erase as vec; }
     use names::*;
@@ -189,5 +211,8 @@ fn main() {
     assert_eq!([before_binding(), active_binding(), shadow_in_argument()], [8, 9, 3]);
     assert_eq!(via_quote(), "helper()");
     assert_eq!([local_shadow::via_shadow(), named_import::via_named_shadow(), external::via_proc(), external::via_proc_import(), glob::via_glob()], [23, 0, 0, 0, 0]);
+    assert_eq!([import_erases::via_outer_import(), import_erases::via_inner_import(), import_erases::via_nested_block(), import_takes::via_inner_erase()], [0, 7, 7, 0]);
+    assert_eq!(import_std::via_inner_user(), 0);
+    assert_eq!(import_same_scope::via_same_scope_glob(), 7);
     via_external_path(); direct_external_path(); assert_eq!(direct_local_path(), 17);
 }

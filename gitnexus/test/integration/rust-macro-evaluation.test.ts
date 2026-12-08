@@ -64,6 +64,9 @@ describe('Rust macro argument evaluation', () => {
     'via_failed_assert_eq',
     'via_failed_assert_ne',
     'via_assert_message',
+    'via_inner_import',
+    'via_nested_block',
+    'via_same_scope_glob',
     'sibling',
     'before_binding',
   ])('%s evaluates the source call to helper', (caller) => {
@@ -131,6 +134,9 @@ describe('Rust macro argument evaluation', () => {
     'via_glob',
     'via_external_path',
     'direct_external_path',
+    'via_outer_import',
+    'via_inner_erase',
+    'via_inner_user',
   ])('%s has no call to an unrelated source function', (caller) => {
     expect(edges.get(caller)).toEqual([]);
   });

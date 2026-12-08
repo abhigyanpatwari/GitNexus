@@ -19,24 +19,60 @@ import { standardMacro, type MacroEvaluation } from './macro-evaluation.js';
 import { rustLayoutCrateRootOf, rustMacroFactsOf } from './import-target.js';
 import { resolveRustQualifiedFreeCall } from './qualified-call.js';
 
+type ParsedImport = ParsedFile['parsedImports'][number];
+
 const key = (position: { startLine: number; startCol: number }) =>
   position.startLine + ':' + position.startCol;
 
-function visibleImports(file: ParsedFile, indexes: ScopeResolutionIndexes, start: ScopeId) {
-  const scopes = new Set<ScopeId>();
+interface NamedImports {
+  readonly sources: ParsedFile['parsedImports'];
+  /** Globs in scopes nearer than the imports of the name. They compete with those
+   * imports (E0659) when they export the name, and the macro bindings do not say. */
+  readonly nearerGlobs: ParsedFile['parsedImports'];
+}
+
+interface VisibleImports {
+  readonly imports: ParsedFile['parsedImports'];
+  /** The imports that bind `name` at the invocation: a block-scoped `use`
+   * shadows an outer one, so the innermost scope that imports the name wins. */
+  readonly named: (name: string) => NamedImports;
+}
+
+function visibleImports(
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+  start: ScopeId,
+): VisibleImports {
+  const chain: ScopeId[] = [];
   for (const id of [start, ...indexes.scopeTree.getAncestors(start)]) {
-    scopes.add(id);
+    chain.push(id);
     // A child module has its own item imports. Textual macro_rules! scope is
     // handled separately by the registry.
     if (indexes.scopeTree.getScope(id)?.kind === 'Namespace') break;
   }
-  return file.parsedImports.filter((imp) => scopes.has(imp.declaredAtScope ?? file.moduleScope));
+  const scopeOf = (imp: ParsedImport) => imp.declaredAtScope ?? file.moduleScope;
+  const imports = file.parsedImports.filter((imp) => chain.includes(scopeOf(imp)));
+  return {
+    imports,
+    named(name) {
+      const named = imports.filter((imp) => 'localName' in imp && imp.localName === name);
+      const nearerGlobs: ParsedImport[] = [];
+      for (const scope of chain) {
+        const sources = named.filter((imp) => scopeOf(imp) === scope);
+        if (sources.length) return { sources, nearerGlobs };
+        for (const imp of imports)
+          if (imp.kind === 'wildcard' && scopeOf(imp) === scope) nearerGlobs.push(imp);
+      }
+      return { sources: [], nearerGlobs: [] };
+    },
+  };
 }
 
 interface MacroLookup {
   readonly lookup: ReturnType<typeof createReferenceLookup>;
   readonly definitions: ReadonlyMap<string, MacroEvaluation>;
   readonly imports: ParsedFile['parsedImports'];
+  readonly importsNamed: VisibleImports['named'];
   readonly indexes: ScopeResolutionIndexes;
   readonly declarations: ReadonlyMap<string, readonly SymbolDefinition[]>;
   readonly implicitPrelude: boolean;
@@ -52,9 +88,11 @@ function standardFromPath(path: string, context: MacroLookup): MacroEvaluation |
 }
 
 function importedStandard(name: string, context: MacroLookup): MacroEvaluation | undefined {
-  const sources = context.imports.filter((imp) => 'localName' in imp && imp.localName === name);
+  const { sources, nearerGlobs } = context.importsNamed(name);
   if (sources.length) {
-    return sources.length === 1 ? standardFromPath(sources[0].targetRaw, context) : undefined;
+    return sources.length === 1 && !nearerGlobs.length
+      ? standardFromPath(sources[0].targetRaw, context)
+      : undefined;
   }
   if (context.implicitPrelude && !context.imports.some((imp) => imp.kind === 'wildcard'))
     return standardMacro(name);
@@ -109,10 +147,9 @@ function onlyPrecedingDeclarations(
   );
 }
 
-type ParsedImport = ParsedFile['parsedImports'][number];
-
 function importsPermitMacro(name: string, def: SymbolDefinition, context: MacroLookup): boolean {
-  const sources = context.imports.filter((imp) => 'localName' in imp && imp.localName === name);
+  const { sources, nearerGlobs } = context.importsNamed(name);
+  if (sources.length && nearerGlobs.length) return false;
   if (!sources.length) {
     // A macro glob and the macro prelude can make an unqualified name ambiguous (E0659).
     return name.startsWith('crate::') || wildcardsKeepNameUnambiguous(name, context);
@@ -230,20 +267,20 @@ function resolveFileMacroArguments(
   env: ResolutionEnv,
 ): readonly ReferenceSite[] | undefined {
   const { indexes } = env;
-  const importsByScope = new Map<ScopeId, ParsedFile['parsedImports']>();
+  const importsByScope = new Map<ScopeId, VisibleImports>();
   const importsAt = (scope: ScopeId) => {
-    let imports = importsByScope.get(scope);
-    if (!imports) {
-      imports = visibleImports(file, indexes, scope);
-      importsByScope.set(scope, imports);
+    let visible = importsByScope.get(scope);
+    if (!visible) {
+      visible = visibleImports(file, indexes, scope);
+      importsByScope.set(scope, visible);
     }
-    return imports;
+    return visible;
   };
   const rootIsStd = (site: ReferenceSite) =>
     implicitPrelude &&
     lookupNameClaim(site.inScope, 'std', indexes, { position: site.atRange, purpose: 'type' })
       .status === 'absent' &&
-    !importsAt(site.inScope).some(
+    !importsAt(site.inScope).imports.some(
       (imp) => imp.kind === 'wildcard' || ('localName' in imp && imp.localName === 'std'),
     );
   const qualified = (site: ReferenceSite) =>
@@ -263,12 +300,14 @@ function resolveFileMacroArguments(
   for (const site of ordinary) {
     const input = site.kind === 'macro' && inputs?.[key(site.atRange)];
     if (!input) continue;
+    const visible = importsAt(site.inScope);
     const context: MacroLookup = {
       lookup: env.lookup,
       definitions: env.definitions,
       declarations: env.declarations,
       indexes,
-      imports: importsAt(site.inScope),
+      imports: visible.imports,
+      importsNamed: visible.named,
       implicitPrelude,
       standardRoot: rootIsStd(site),
     };
