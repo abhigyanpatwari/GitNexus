@@ -1484,6 +1484,30 @@ sugar([User()]); generic([User()]); qualified([User()])
   },
   {
     language: SupportedLanguages.Swift,
+    // Swift 6.4.3 prints guest.marker. The capture's type reaches `xs` only through the
+    // labeled parameter `other zs`, found by its local name `zs`.
+    files: {
+      'main.swift': `struct User { func marker() { print("user.marker") } }
+struct Guest { func marker() { print("guest.marker") } }
+func labeled(source xs: [User], other zs: [Guest]) {
+    let g = { [xs = zs.first!] in xs.marker() }
+    g()
+}
+labeled(source: [User()], other: [Guest()])
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'labeled',
+        member: 'marker',
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
     files: {
       'main.swift': fs.readFileSync(
         new URL('../../fixtures/lang-resolution/swift-lexical-array/main.swift', import.meta.url),
