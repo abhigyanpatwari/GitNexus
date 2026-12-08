@@ -5,6 +5,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import path from 'path';
 import fs from 'node:fs';
 import os from 'node:os';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 import {
   FIXTURES,
   CROSS_FILE_FIXTURES,
@@ -3200,6 +3201,63 @@ def shadowed_typing(x: Union[A, B]): return x.count(2)
     const targets = callsFrom('local_generic_named_union').map((c) => c.rel.targetId);
     expect(targets.filter((id) => id.includes('ServerBase.enrich'))).toEqual([]);
   });
+});
+
+// python3.13: `from typing import Union` followed by any other binding of
+// `Union` at module level leaves the replacement in the name, and an annotation
+// evaluated afterwards (deferred by quotes or `from __future__ import
+// annotations`, or run later from a function) reads it; an annotation evaluated
+// before the rebinding (def time, module level) still reads typing.Union.
+describe('Python union receiver after a module-level rebinding of the constructor', () => {
+  const REBINDINGS: ReadonlyArray<readonly [string, string]> = [
+    ['assignment', 'Union = tuple'],
+    ['def', 'def Union(): pass'],
+    ['class', 'class Union: pass'],
+    ['import as', 'from collections import OrderedDict as Union'],
+    ['del', 'del Union'],
+    ['augmented assignment', 'Union |= tuple'],
+    ['annotated assignment', 'Union: type = tuple'],
+    ['for target', 'for Union in (tuple,): pass'],
+    ['with target', 'with open("f") as Union: pass'],
+    ['except target', 'try:\n    pass\nexcept ValueError as Union:\n    pass'],
+    ['walrus', '(Union := tuple)'],
+  ];
+  const BODY = `class Base:
+    def go(self): return 1
+class A(Base): pass
+class B(Base): pass
+class Decoy:
+    def go(self): return 2
+`;
+  const files: Record<string, string> = {
+    'eager_before.py': `from typing import Union\n${BODY}\ndef probe(x: Union[A, B]): return x.go()\n\nUnion = tuple\n`,
+  };
+  for (const [index, [, source]] of REBINDINGS.entries()) {
+    files[`before_${index}.py`] =
+      `from typing import Union\n${BODY}\n${source}\n\ndef probe(x: Union[A, B]): return x.go()\n`;
+    files[`quoted_${index}.py`] =
+      `from typing import Union\n${BODY}\ndef probe(x: "Union[A, B]"): return x.go()\n\n${source}\n`;
+    files[`nested_${index}.py`] =
+      `from typing import Union\n${BODY}\ndef outer():\n    def probe(x: Union[A, B]): return x.go()\n    return probe\n\n${source}\n`;
+  }
+  const run = useFixture('python-union-rebound', files);
+  const targets = (file: string): string[] =>
+    getRelationships(run(), 'CALLS')
+      .filter((c) => c.source === 'probe' && c.rel.sourceId.includes(file))
+      .map((c) => c.rel.targetId);
+
+  it('keeps the union for an annotation evaluated before the rebinding', () => {
+    expect(targets('eager_before.py')).toEqual(['Method:eager_before.py:Base.go#0']);
+  });
+
+  it.each(REBINDINGS.map(([label], index) => [label, index] as const))(
+    'declines the union after a rebinding by %s (eager, deferred and nested annotations)',
+    (_label, index) => {
+      expect(targets(`before_${index}.py`)).toEqual([]);
+      expect(targets(`quoted_${index}.py`)).toEqual([]);
+      expect(targets(`nested_${index}.py`)).toEqual([]);
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------
