@@ -88,6 +88,8 @@ describe('server-side analyze integration', () => {
   it('git URL name extraction for clone paths', () => {
     expect(extractRepoName('https://github.com/facebook/react.git')).toBe('react');
     expect(extractRepoName('git@github.com:microsoft/vscode.git')).toBe('vscode');
+    // Clones live under the global directory: ~/.gitnexus by default, the
+    // suite's throwaway GITNEXUS_HOME here.
     expect(getCloneDir('react')).toBe(path.resolve(getGlobalDir(), 'repos', 'react'));
   });
 
