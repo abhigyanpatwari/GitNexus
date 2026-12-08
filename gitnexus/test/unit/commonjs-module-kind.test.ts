@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import Parser from 'tree-sitter';
 import JavaScript from 'tree-sitter-javascript';
 import { javascriptProvider } from '../../src/core/ingestion/languages/typescript.js';
+import type { ParsedFile } from 'gitnexus-shared';
+import { vueScopeResolver } from '../../src/core/ingestion/languages/vue/scope-resolver.js';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
 import { isCommonJsModule } from '../../src/core/ingestion/languages/typescript/cjs-export-assignment.js';
 import type { SyntaxNode } from '../../src/core/ingestion/utils/ast-helpers.js';
@@ -42,3 +44,19 @@ describe.each([['JavaScript', javascriptProvider, JavaScript, 'js', 'cjs', 'mjs'
     });
   },
 );
+
+describe('Vue single-file components are never classic scripts', () => {
+  const classicScript = { kind: 'typescript-declarations', classicScript: true };
+  it.each(['Local.vue', 'Local.VUE', 'Local.Vue'])('treats %s as an ES module', (filePath) => {
+    const file = { filePath, captureSideChannel: classicScript } as unknown as ParsedFile;
+    expect(vueScopeResolver.topLevelDeclarationsAreProgramGlobal?.(file)).toBe(false);
+  });
+
+  it('keeps a plain script of the same shape global', () => {
+    const file = {
+      filePath: 'plain.js',
+      captureSideChannel: classicScript,
+    } as unknown as ParsedFile;
+    expect(vueScopeResolver.topLevelDeclarationsAreProgramGlobal?.(file)).toBe(true);
+  });
+});

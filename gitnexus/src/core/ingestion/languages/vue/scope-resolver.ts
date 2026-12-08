@@ -129,7 +129,8 @@ const vueScopeResolver: ScopeResolver = {
   // An SFC `<script>` is always compiled as an ES module; the TS/JS files in
   // this pass keep their own script/module classification.
   topLevelDeclarationsAreProgramGlobal: (file) =>
-    !file.filePath.endsWith('.vue') && topLevelDeclarationsAreProgramGlobal(file),
+    getLanguageFromFilename(file.filePath) !== SupportedLanguages.Vue &&
+    topLevelDeclarationsAreProgramGlobal(file),
 
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
 
