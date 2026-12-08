@@ -890,13 +890,20 @@ function indexBoundedOwner(
 export interface PropertyDispatchOptions extends NamespaceTargetOptions {
   readonly isBuiltInName?: (name: string) => boolean;
   readonly externalReceiverNames?: ReadonlySet<string>;
+  /**
+   * `ScopeResolver.topLevelDeclarationsAreProgramGlobal`. Absent means every
+   * file's top-level declarations count as global.
+   */
+  readonly topLevelDeclarationsAreProgramGlobal?: (file: ParsedFile) => boolean;
 }
 
 /**
  * A member call on a built-in or external global (`Promise.all`) whose name no
  * scope declares: the receiver is the host's object, not a registered owner.
- * A name some file declares at file scope (a script that redefines the global)
- * is not skipped, since that declaration is visible to every file.
+ * A name a script declares at file scope (a script that redefines the global)
+ * is not skipped, since that declaration is visible to every file. A module's
+ * own top-level declaration is local to it, so it never un-skips another
+ * file's call.
  */
 function isUnshadowedGlobalReceiver(
   site: ReferenceSite,
@@ -912,8 +919,11 @@ function isUnshadowedGlobalReceiver(
   if (lookupNameClaim(site.inScope, name, scopes).status !== 'absent') return false;
   let declared = fileScopeDeclared.get(name);
   if (declared === undefined) {
+    const isGlobal = options?.topLevelDeclarationsAreProgramGlobal;
     declared = parsedFiles.some(
-      (file) => lookupNameClaim(file.moduleScope, name, scopes).status !== 'absent',
+      (file) =>
+        (isGlobal?.(file) ?? true) &&
+        lookupNameClaim(file.moduleScope, name, scopes).status !== 'absent',
     );
     fileScopeDeclared.set(name, declared);
   }

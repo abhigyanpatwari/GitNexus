@@ -2202,6 +2202,7 @@ export function runScopeResolution(
           moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
           isBuiltInName: provider.languageProvider.isBuiltInName,
           externalReceiverNames: provider.languageProvider.externalReceiverNames,
+          topLevelDeclarationsAreProgramGlobal: provider.topLevelDeclarationsAreProgramGlobal,
         },
         recordSourceBinding,
         recordHandledPropertyCall,

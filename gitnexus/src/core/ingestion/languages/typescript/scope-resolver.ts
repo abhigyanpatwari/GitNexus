@@ -46,6 +46,7 @@ import {
 } from './module-exports.js';
 import { isCommonJsExportAssignment } from './cjs-export-receiver.js';
 import { loadTsconfigIndex, type TsconfigIndex } from './tsconfig.js';
+import { topLevelDeclarationsAreProgramGlobal } from './module-kind.js';
 import {
   loadNodeWorkspacePackages,
   type NodeWorkspacePackages,
@@ -129,6 +130,7 @@ const typescriptScopeResolver: ScopeResolver = {
     indexTsCallArguments(files, indexes);
   },
   isGlobalNameFallbackPlausible: projectNameFallback,
+  topLevelDeclarationsAreProgramGlobal,
   selectReceiverTypeOwner: representativeUnionOwner,
   interfaceMembersAreTypeOnly: true,
   resolveReceiverMember: resolveTsMemberArguments,

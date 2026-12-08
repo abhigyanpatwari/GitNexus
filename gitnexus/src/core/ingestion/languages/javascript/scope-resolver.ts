@@ -56,6 +56,7 @@ import {
   type WorkspacePackageOptions,
 } from '../typescript/workspace-packages.js';
 import { isJsSelfBoundCallableFallbackPlausible } from './callable-visibility.js';
+import { topLevelDeclarationsAreProgramGlobal } from '../typescript/module-kind.js';
 import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
 
 async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
@@ -148,6 +149,7 @@ const javascriptScopeResolver: ScopeResolver = {
   // recovers these edges.
   allowGlobalFreeCallFallback: true,
   isGlobalNameFallbackPlausible: isJsSelfBoundCallableFallbackPlausible,
+  topLevelDeclarationsAreProgramGlobal,
 
   // Same ECMAScript `export *` exclusivity as TypeScript: a name declared by
   // two wildcard sources is refused, not guessed.

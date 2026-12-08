@@ -55,6 +55,7 @@ import type { ParsedFile } from 'gitnexus-shared';
 import { SupportedLanguages, getLanguageFromFilename } from 'gitnexus-shared';
 import { generateId } from '../../../../lib/utils.js';
 import { typescriptScopeResolver } from '../typescript/scope-resolver.js';
+import { topLevelDeclarationsAreProgramGlobal } from '../typescript/module-kind.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bindings.js';
@@ -117,6 +118,11 @@ const vueScopeResolver: ScopeResolver = {
   arityCompatibility: (callsite, def) => typescriptArityCompatibility(def, callsite),
 
   buildMro: typescriptScopeResolver.buildMro,
+
+  // An SFC `<script>` is always compiled as an ES module; the TS/JS files in
+  // this pass keep their own script/module classification.
+  topLevelDeclarationsAreProgramGlobal: (file) =>
+    !file.filePath.endsWith('.vue') && topLevelDeclarationsAreProgramGlobal(file),
 
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
 

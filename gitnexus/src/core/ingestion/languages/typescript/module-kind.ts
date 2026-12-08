@@ -1,8 +1,8 @@
-import type { CaptureMatch } from 'gitnexus-shared';
+import type { CaptureMatch, ParsedFile } from 'gitnexus-shared';
 import type { LanguageProvider } from '../../language-provider.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { assertCloneable } from '../../workers/clone-safety.js';
-import { isCommonJsModule } from './cjs-export-assignment.js';
+import { fixedNodeModuleFormat, isCommonJsModule } from './cjs-export-assignment.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 import { boundNames } from './local-loaders.js';
 import { hasEsmSyntax, type ConditionalEsmExports } from '../../ts-js-export-marker.js';
@@ -17,6 +17,8 @@ type DeclarationScope = {
   script: boolean;
   globalNames: string[];
   scriptNames?: string[];
+  /** Neither an ES module nor CommonJS: its top-level declarations are program-wide globals. */
+  classicScript?: true;
   containsJsx?: boolean;
   referencePaths?: string[];
   callArguments?: CallEvidence;
@@ -251,7 +253,8 @@ export function recordCommonJsModuleKind(
   callArguments?: CallEvidence,
   enumValues?: EnumValues,
 ): void {
-  pending = { filePath, value: isCommonJsModule(root, filePath) };
+  const commonJs = isCommonJsModule(root, filePath);
+  pending = { filePath, value: commonJs };
   if (callArguments || enumValues) {
     const scope = ensureDeclarationScope(pending);
     if (callArguments) scope.callArguments = callArguments;
@@ -259,6 +262,17 @@ export function recordCommonJsModuleKind(
   }
   const metadata = collectModuleDeclarations(root, filePath, sourceText, captures);
   if (metadata) Object.assign(ensureDeclarationScope(pending), metadata);
+  if (!commonJs && fixedNodeModuleFormat(filePath) !== 'esm' && !hasEsmSyntax(root, sourceText))
+    ensureDeclarationScope(pending).classicScript = true;
+}
+
+/**
+ * `ScopeResolver.topLevelDeclarationsAreProgramGlobal`: only a classic script
+ * shares its top-level declarations with the other files. An ES module or a
+ * CommonJS module keeps them to itself.
+ */
+export function topLevelDeclarationsAreProgramGlobal(file: ParsedFile): boolean {
+  return declarationScope(file.captureSideChannel)?.classicScript === true;
 }
 
 export function collectCommonJsModuleKind(
