@@ -960,8 +960,7 @@ function collectPhpScopeVariables(scope: PhpVariableScope, node: SyntaxNode): vo
     return;
   }
   if (node.type === 'dynamic_variable_name') {
-    if (isPhpInterpolatedPlainVariable(node))
-      scope.referenced.add(`$${node.firstNamedChild!.text}`);
+    if (isPhpInterpolatedPlainVariable(node)) scope.referenced.add(`$${node.firstNamedChild.text}`);
     return;
   }
   if (node.type === 'anonymous_function_use_clause') {
@@ -1027,8 +1026,8 @@ function phpVariableScopes(root: SyntaxNode): PhpVariableScope[] {
   const path = [file];
   for (const node of root.descendantsOfType(PHP_VARIABLE_SCOPE_NODES)) {
     const start = node.startIndex;
-    while (path.length > 1 && path.at(-1)!.end <= start) path.pop();
-    const enclosing = path.at(-1)!;
+    while (path.length > 1 && path.at(-1).end <= start) path.pop();
+    const enclosing = path.at(-1);
     if (callableIds.has(node.id)) {
       const scope = phpVariableScope(node, enclosing);
       path.push(scope);
@@ -1055,7 +1054,7 @@ function phpHiddenOuterVariables(root: SyntaxNode): ReadonlyMap<number, readonly
   pushPhpBindings(file, levels);
   for (const scope of scopes) {
     while (path.at(-1) !== scope.parent) {
-      for (const name of path.pop()!.bound) levels.get(name)!.pop();
+      for (const name of path.pop().bound) levels.get(name).pop();
     }
     recordPhpMasks(scope, levels);
     pushPhpBindings(scope, levels);

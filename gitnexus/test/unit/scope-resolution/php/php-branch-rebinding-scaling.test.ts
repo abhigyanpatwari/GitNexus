@@ -95,8 +95,8 @@ function nestedArrowWork(count: number): number {
   }
   const masks = matches.filter((match) => match['@scope.lexical-names'] !== undefined);
   expect(masks.length).toBe(1);
-  expect(masks[0]!['@scope.function']?.text).toMatch(/^function enclosed\(/);
-  expect(new Set(JSON.parse(masks[0]!['@scope.lexical-names']!.text))).toEqual(new Set(names));
+  expect(masks[0]['@scope.function']?.text).toMatch(/^function enclosed\(/);
+  expect(new Set(JSON.parse(masks[0]['@scope.lexical-names'].text))).toEqual(new Set(names));
   return insertions;
 }
 
