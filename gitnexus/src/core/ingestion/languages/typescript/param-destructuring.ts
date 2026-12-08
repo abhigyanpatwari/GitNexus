@@ -2,7 +2,7 @@
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
-import { recordParamGuards } from './module-kind.js';
+import { recordParamGuards, type ParamAccessGuard } from './module-kind.js';
 import { reducesToContainedType } from './interpret.js';
 
 const MAX_DESTRUCTURE_DEPTH = 6;
@@ -325,43 +325,85 @@ export function recordParamAccessGuards(
   matches: readonly CaptureMatch[],
 ): void {
   if (!matches.some((match) => match['@scope.lexical-names'])) return;
-  const safe: Record<string, true> = {};
+  const safe: Record<string, ParamAccessGuard> = {};
   for (const access of root.descendantsOfType('member_expression')) {
-    if (
+    const optional =
       access.children.some((c) => c?.type === 'optional_chain') ||
-      access.childForFieldName('object')?.type === 'non_null_expression' ||
-      guardedAccess(access)
-    ) {
-      safe[`${access.startPosition.row + 1}:${access.startPosition.column}`] = true;
-    }
+      access.childForFieldName('object')?.type === 'non_null_expression';
+    const guard = optional || guardedAccess(access);
+    if (guard) safe[`${access.startPosition.row + 1}:${access.startPosition.column}`] = guard;
   }
   const defaults = parameterDefaultSteps(root);
   if (Object.keys(safe).length || Object.keys(defaults).length)
     recordParamGuards(filePath, safe, defaults);
 }
 
-function guardedAccess(access: SyntaxNode): boolean {
-  const name = access.childForFieldName('object');
-  if (name?.type !== 'identifier') return false;
-  // Only a direct consequent: a preceding statement could have reassigned the local.
-  let child = access.parent;
-  while (
-    child?.type === 'call_expression' ||
-    child?.type === 'return_statement' ||
-    child?.type === 'expression_statement'
+/** Direct control-flow evidence for the particular local at this access. */
+function nullishGuard(
+  test: SyntaxNode | null,
+  local: string,
+  branch: boolean,
+): ParamAccessGuard | undefined {
+  if (!test) return undefined;
+  if (test.type === 'parenthesized_expression')
+    return nullishGuard(test.firstNamedChild, local, branch);
+  if (test.type === 'unary_expression' && test.firstChild?.type === '!')
+    return nullishGuard(test.childForFieldName('argument'), local, !branch);
+  if (test.type === 'identifier') return branch && test.text === local ? true : undefined;
+  return comparedWithNull(test, local, branch);
+}
+
+function comparedWithNull(
+  test: SyntaxNode,
+  local: string,
+  branch: boolean,
+): ParamAccessGuard | undefined {
+  if (test.type !== 'binary_expression') return undefined;
+  const left = test.childForFieldName('left');
+  const right = test.childForFieldName('right');
+  const other = left?.type === 'null' ? right : left;
+  if (
+    other?.type !== 'identifier' ||
+    other.text !== local ||
+    (left?.type !== 'null' && right?.type !== 'null')
   )
-    child = child.parent;
-  if (child?.type === 'statement_block' && child.namedChildCount === 1) child = child.parent;
-  if (child?.type !== 'if_statement') return false;
-  const branch = child.childForFieldName('consequence');
-  const condition = child.childForFieldName('condition')?.firstNamedChild;
-  return (
-    !!branch &&
-    access.startIndex >= branch.startIndex &&
-    access.endIndex <= branch.endIndex &&
-    condition?.type === 'identifier' &&
-    condition.text === name.text
-  );
+    return undefined;
+  const operator = test.childForFieldName('operator')?.type;
+  if (operator === (branch ? '!=' : '==')) return true;
+  return operator === (branch ? '!==' : '===') ? 'null' : undefined;
+}
+
+function guardClause(statement: SyntaxNode, local: string): ParamAccessGuard | undefined {
+  const guard = statement.previousNamedSibling;
+  if (guard?.type !== 'if_statement' || guard.childForFieldName('alternative')) return undefined;
+  let consequence = guard.childForFieldName('consequence');
+  if (consequence?.type === 'statement_block' && consequence.namedChildCount === 1)
+    consequence = consequence.firstNamedChild;
+  if (consequence?.type !== 'return_statement' && consequence?.type !== 'throw_statement')
+    return undefined;
+  return nullishGuard(guard.childForFieldName('condition'), local, false);
+}
+
+function guardedAccess(access: SyntaxNode): ParamAccessGuard | undefined {
+  const object = access.childForFieldName('object');
+  if (object?.type !== 'identifier') return undefined;
+  const expression = access.parent?.type === 'call_expression' ? access.parent : access;
+  const parent = expression.parent;
+  if (
+    parent?.type === 'binary_expression' &&
+    parent.childForFieldName('operator')?.type === '&&' &&
+    parent.childForFieldName('right')?.id === expression.id
+  )
+    return nullishGuard(parent.childForFieldName('left'), object.text, true);
+  if (parent?.type !== 'return_statement' && parent?.type !== 'expression_statement')
+    return undefined;
+  const block = parent.parent;
+  const branch = block?.type === 'statement_block' && block.namedChildCount === 1 ? block : parent;
+  const guard = branch.parent;
+  if (guard?.type === 'if_statement' && guard.childForFieldName('consequence')?.id === branch.id)
+    return nullishGuard(guard.childForFieldName('condition'), object.text, true);
+  // An intervening assignment invalidates a preceding fact. Only an immediately preceding exit proves this access.
+  return guardClause(parent, object.text);
 }
 
 /** Distances from the leaf keep defaults aligned when an inline member starts a shorter carrier path. */

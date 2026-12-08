@@ -685,3 +685,33 @@ export function namedChoice({item = new ValueLeaf()}: ChoiceBox) { return item.p
     },
   );
 });
+
+describe('narrowed destructured receivers', () => {
+  const result = useFixture('destructured-params', {
+    'guards.ts': `
+export class GuardLeaf { ping() { return 'guard'; } }
+export class GuardBox { item: GuardLeaf | null = new GuardLeaf(); }
+export class BothBox { item: GuardLeaf | null | undefined; }
+export function guardedExit({item}: GuardBox) { if (!item) return; return item.ping(); }
+export function guardedAnd({item}: GuardBox) { return item && item.ping(); }
+export function strictNull({item}: GuardBox) { if (item !== null) return item.ping(); }
+export function looseNull({item}: BothBox) { if (null != item) return item.ping(); }
+export function partialGuard({item}: BothBox) { if (item !== null) return item.ping(); }
+export function afterWrite({item}: GuardBox) { if (!item) return; item = null; return item.ping(); }
+`,
+  });
+
+  it.each(['guardedExit', 'guardedAnd', 'strictNull', 'looseNull'])(
+    'binds the guarded receiver in %s',
+    (caller) => {
+      expect(methodTargets(result(), caller)).toEqual(['Method:guards.ts:GuardLeaf.ping#0']);
+    },
+  );
+  it.each([
+    ['partialGuard', 9],
+    ['afterWrite', 10],
+  ] as const)('reports the remaining unsafe receiver in %s', (caller, line) => {
+    expect(methodTargets(result(), caller)).toEqual([]);
+    expectRefusal(result(), 'guards.ts', line, 'ping', 'receiver-unresolved');
+  });
+});

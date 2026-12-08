@@ -11,6 +11,9 @@ import type { EnumValues } from './enum-arguments.js';
 
 type CaptureEmitter = NonNullable<LanguageProvider['emitScopeCaptures']>;
 
+/** A truthy or optional access excludes both nullish values. A strict null check excludes only null. */
+export type ParamAccessGuard = true | 'null';
+
 type DeclarationScope = {
   kind: 'typescript-declarations';
   commonJs: boolean;
@@ -19,7 +22,7 @@ type DeclarationScope = {
   scriptNames?: string[];
   containsJsx?: boolean;
   referencePaths?: string[];
-  safeParamAccesses?: Record<string, true>;
+  safeParamAccesses?: Record<string, ParamAccessGuard>;
   paramDefaultSteps?: Record<string, number[]>;
   callArguments?: CallEvidence;
   enumValues?: EnumValues;
@@ -59,7 +62,7 @@ function pendingDeclarations(filePath: string): DeclarationScope | undefined {
 
 export function recordParamGuards(
   filePath: string,
-  sites: Record<string, true>,
+  sites: Record<string, ParamAccessGuard>,
   defaults: Record<string, number[]>,
 ): void {
   const scope = pendingDeclarations(filePath);

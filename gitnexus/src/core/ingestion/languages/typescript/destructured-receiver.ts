@@ -4,7 +4,7 @@ import {
   foldReceiverChainPosition,
   resolveCompoundReceiverTyped,
 } from '../../scope-resolution/passes/compound-receiver.js';
-import { declarationScope } from './module-kind.js';
+import { declarationScope, type ParamAccessGuard } from './module-kind.js';
 
 type Lookup = NonNullable<ScopeResolver['suppressReceiverLookup']>;
 type LookupContext = Parameters<Lookup>[1];
@@ -33,15 +33,20 @@ function projectedSpelling(
   return resolved?.declaredSpelling ?? resolved?.def.qualifiedName;
 }
 
-function unsafeDereference(spelling: string, defaulted: boolean): boolean {
+function unsafeDereference(
+  spelling: string,
+  defaulted: boolean,
+  guard: ParamAccessGuard | undefined,
+): boolean {
+  if (guard === true) return false;
   const arms = new Set(spelling.split('|').map((arm) => arm.trim()));
-  return arms.has('null') || (!defaulted && arms.has('undefined'));
+  return (guard !== 'null' && arms.has('null')) || (!defaulted && arms.has('undefined'));
 }
 
 function unsafeProjection(
   binding: TypeRef,
   ctx: LookupContext,
-  guarded: boolean,
+  guard: ParamAccessGuard | undefined,
   defaultSteps: ReadonlySet<number>,
 ): boolean {
   const [base, ...path] = binding.rawName.split('.');
@@ -49,7 +54,7 @@ function unsafeProjection(
     const spelling = projectedSpelling(base, path.slice(0, i + 1), binding, ctx);
     if (!spelling) return true;
     const distance = path.length - 1 - i;
-    if ((distance || !guarded) && unsafeDereference(spelling, defaultSteps.has(distance)))
+    if (unsafeDereference(spelling, defaultSteps.has(distance), distance === 0 ? guard : undefined))
       return true;
   }
   return false;
@@ -61,11 +66,11 @@ export const suppressDestructuredReceiver: Lookup = (binding, ctx) => {
     return false;
   const facts = declarationScope(ctx.parsed.captureSideChannel);
   const range = ctx.site.atRange;
-  const guarded = facts?.safeParamAccesses?.[`${range.startLine}:${range.startCol}`] === true;
+  const guard = facts?.safeParamAccesses?.[`${range.startLine}:${range.startCol}`];
   if (!binding.rawName.startsWith('__destruct_param_:')) {
-    return !guarded && unsafeDereference(binding.declaredSpelling ?? binding.rawName, false);
+    return unsafeDereference(binding.declaredSpelling ?? binding.rawName, false, guard);
   }
   const at = binding.bindingRange;
   const defaults = at && facts?.paramDefaultSteps?.[`${at.startLine}:${at.startCol}`];
-  return unsafeProjection(binding, ctx, guarded, new Set(defaults));
+  return unsafeProjection(binding, ctx, guard, new Set(defaults));
 };
