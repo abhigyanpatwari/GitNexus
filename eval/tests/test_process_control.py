@@ -845,7 +845,12 @@ Path({str(pid_file)!r}).write_text(str(gc.pid))
     while time.monotonic() < deadline:
         try:
             os.kill(gc_pid, 0)
-        except ProcessLookupError:
+            stat = Path(f"/proc/{gc_pid}/stat").read_text()
+        except (ProcessLookupError, FileNotFoundError):
+            break
+        # A killed orphan stays a zombie until its adopter reaps it: it is dead too.
+        parsed = process_control._parse_proc_stat(stat)
+        if parsed is not None and parsed[0] == "Z":
             break
         time.sleep(0.01)
     else:
