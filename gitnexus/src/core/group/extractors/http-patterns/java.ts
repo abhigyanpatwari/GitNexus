@@ -938,7 +938,9 @@ function concatTextParts(operands: ConcatOperand[]): (string | null)[] | null {
   const prefix = operands.slice(0, stringAt);
   if (prefix.some(isInteger)) {
     if (!prefix.every(isInteger)) return null;
-    operands.splice(0, stringAt, prefix.reduce(addJavaIntegers).value.toString());
+    const [first, ...rest] = prefix;
+    const sum = rest.reduce((total, next) => addJavaIntegers(total, next), first);
+    operands.splice(0, stringAt, sum.value.toString());
   }
   return operands.map((op) => (isInteger(op) ? op.value.toString() : op));
 }
