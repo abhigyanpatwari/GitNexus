@@ -35,7 +35,7 @@ const DEFERRED_NAME_RE = new RegExp(PY_NAME, 'gu');
 /** Deferred unions look up their arms and any enclosing typing constructors. */
 function deferredUnionNames(spelling: string): readonly string[] {
   if (!spelling.includes('|') && !spelling.includes(',')) return [];
-  return spelling.match(DEFERRED_NAME_RE) ?? [];
+  return Array.from(spelling.matchAll(DEFERRED_NAME_RE), (found) => found[0]);
 }
 
 interface Environment {
