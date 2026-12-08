@@ -1,4 +1,5 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { phpGuardedLoopReads } from './loop-writes.js';
 import { PhpGotoRanges } from './goto-ranges.js';
 import { PhpClosureWrites, phpClosureResult, type PhpClosureReference } from './closure-writes.js';
 import {
@@ -46,6 +47,7 @@ const EVENTS = [
   'anonymous_function',
   'goto_statement',
   'named_label_statement',
+  'for_statement',
 ];
 
 export interface PhpWrite {
@@ -150,6 +152,7 @@ function bindList(
 /** Writes needed in addition to the grammar's direct constructor and call bindings. */
 export class PhpVariableWrites {
   readonly extra: PhpWrite[] = [];
+  readonly loopReads: PhpWrite[] = [];
   private readonly owners = new Map<number, SyntaxNode>();
   private readonly scopes = new Map<number, LocalFacts>();
   private readonly jumps?: PhpGotoRanges;
@@ -179,6 +182,14 @@ export class PhpVariableWrites {
     }
     while (pending.length) this.observe(pending.pop()!);
     this.bindCapturedReferences();
+    for (const node of nodes) {
+      if (node.type !== 'for_statement') continue;
+      const { params } = this.local(this.scopeOf(node));
+      const reads = phpGuardedLoopReads(node, params, this.valueAt, (name, before, after) =>
+        this.wroteBetween(name, before, after),
+      );
+      for (const read of reads) this.loopReads.push(read);
+    }
   }
 
   private readonly scopeOf = (node: SyntaxNode): SyntaxNode => {

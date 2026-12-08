@@ -504,6 +504,10 @@ export function emitPhpScopeCaptures(
         ...confineBranchRebinding(phpWriteCapture(write), write.anchor, write.name, branchMemo),
       );
   }
+  for (const read of writes.loopReads) {
+    if (!isDeclinedPhpDocParamLocal(read.anchor, read.name, docParamDecisions))
+      out.push(phpWriteCapture(read));
+  }
   out.push(...walked.inheritance);
   out.push(...walked.docProperties);
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, PHP_CALLABLE_CAPTURE_OPTIONS));

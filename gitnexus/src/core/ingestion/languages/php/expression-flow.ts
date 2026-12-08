@@ -110,6 +110,10 @@ function truth(value: PhpValue | undefined): boolean | undefined {
   return Boolean(value.value) && value.value !== '0';
 }
 
+export function phpBooleanValue(node: SyntaxNode, lookup: PhpValueLookup): boolean | undefined {
+  return truth(phpValueOf(node, lookup));
+}
+
 export function phpHolds(
   node: SyntaxNode | null | undefined,
   site: SyntaxNode,

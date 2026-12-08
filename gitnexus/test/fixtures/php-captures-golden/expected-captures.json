@@ -287,6 +287,10 @@
     "captureGroups": 6,
     "digest": "2ffa672fe694cc3fd9a66b1b9456da9fbb92e9cf5a1c43a43116c8cba698f635"
   },
+  "php-loop-carried-receivers/app.php": {
+    "captureGroups": 84,
+    "digest": "cd8a41f322c73f6342822361d165d16c15d92594c94000859558eee8f971dec2"
+  },
   "php-member-calls/app/Models/User.php": {
     "captureGroups": 7,
     "digest": "cec22d127d637784baa722787a0a5e5402970ca2dc23a20f07e644762492d8bd"
