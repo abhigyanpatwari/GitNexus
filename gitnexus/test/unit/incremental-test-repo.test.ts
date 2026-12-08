@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as adapter from '../../src/core/lbug/lbug-adapter.js';
+import { _isTestFixturePathForTest } from '../../src/core/lbug/lbug-config.js';
 import { getStoragePaths } from '../../src/storage/repo-manager.js';
 import { readCallTargets } from '../helpers/incremental-test-repo.js';
 import { createTempDir, type TestDBHandle } from '../helpers/test-db.js';
@@ -10,7 +11,7 @@ describe('readCallTargets', () => {
   let repo: TestDBHandle;
 
   beforeEach(async () => {
-    repo = await createTempDir('gitnexus-call-targets-');
+    repo = await createTempDir('gitnexus-test-call-targets-');
     const { lbugPath } = getStoragePaths(repo.dbPath);
     await fs.mkdir(path.dirname(lbugPath), { recursive: true });
   });
@@ -18,6 +19,10 @@ describe('readCallTargets', () => {
   afterEach(async () => {
     await adapter.closeLbug();
     await repo.cleanup();
+  });
+
+  it('uses a directory prefix the stale-sidecar sweep recognises as a test fixture', () => {
+    expect(_isTestFixturePathForTest(path.join(repo.dbPath, 'lbug'))).toBe(true);
   });
 
   it.each(["Function:it's.ts:main", 'Function:back\\slash.ts:main', 'Function:a.ts:main'])(
