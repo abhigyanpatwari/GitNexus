@@ -288,6 +288,26 @@ export function resolveDefGraphId(
   return resolved;
 }
 
+/** A field may have a variable scope definition and a property graph node. */
+function memberPropertyAtPosition(
+  nodeLookup: GraphNodeLookup,
+  filePath: string,
+  def: GraphDefinition,
+  qualifiedName: string,
+  row: number,
+  name: string,
+): string | undefined {
+  if (def.type !== 'Variable' || !qualifiedName.includes('.')) return undefined;
+  const atLine = nodeLookup.get(positionKey(filePath, 'Property', row, name));
+  if (!atLine) return undefined;
+  const namespace = def.namespacePrefix;
+  const scoped = namespace
+    ? nodeLookup.get(qualifiedKey(filePath, 'Property', `${namespace}.${qualifiedName}`))
+    : undefined;
+  const field = scoped ?? nodeLookup.get(qualifiedKey(filePath, 'Property', qualifiedName));
+  return field === atLine ? field : undefined;
+}
+
 function resolveDefGraphIdUncached(
   filePath: string,
   def: GraphDefinition,
@@ -342,7 +362,9 @@ function resolveDefGraphIdUncached(
           }
         }
       }
-      const posHit = nodeLookup.get(positionKey(filePath, def.type, line - 1, simple));
+      const posHit =
+        nodeLookup.get(positionKey(filePath, def.type, line - 1, simple)) ??
+        memberPropertyAtPosition(nodeLookup, filePath, def, qn, line - 1, simple);
       if (posHit !== undefined && posHit !== AMBIGUOUS_POSITION) return posHit;
       // Retry under the sibling callable label when the def's OWN label
       // registered NOTHING here — see `siblingCallableLabel`. Both keys in this
@@ -509,6 +531,15 @@ function resolveDefGraphIdUncached(
     const qualifiedHit = lookupTagged('');
     if (qualifiedHit !== undefined) return qualifiedHit;
   }
+  return resolveSimpleDefGraphId(nodeLookup, filePath, def, qn);
+}
+
+function resolveSimpleDefGraphId(
+  nodeLookup: GraphNodeLookup,
+  filePath: string,
+  def: GraphDefinition,
+  qn: string,
+): string | undefined {
   const simpleName = def.literalMemberName ?? qn.slice(qn.lastIndexOf('.') + 1);
   // FAIL CLOSED before the label-agnostic simple key when a FUNCTION-LOCAL
   // callable of this name exists in the file. The guards above cover a def
@@ -523,7 +554,11 @@ function resolveDefGraphIdUncached(
       return undefined;
     }
   }
-  return nodeLookup.get(simpleKey(filePath, simpleName));
+  const fallback = nodeLookup.get(simpleKey(filePath, simpleName));
+  // A property from another owner cannot identify an owner-qualified variable.
+  return def.type === 'Variable' && qn.includes('.') && fallback?.startsWith('Property:')
+    ? undefined
+    : fallback;
 }
 
 /** Labels the structure phase registers function-local declarations under. */
