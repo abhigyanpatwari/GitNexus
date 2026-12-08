@@ -420,20 +420,20 @@ describe('goQualifiedTypeLookupSpelling', () => {
     source: 'parameter-annotation',
   });
 
-  it.each<[string, string | undefined]>([
+  it.each<[string, string | null | undefined]>([
     ['models.User', 'models.User'],
     ['*models.User', 'models.User'],
-    ['[]*models.User', 'models.User'],
-    ['map[string]*models.User', 'models.User'],
-    ['chan models.User', 'models.User'],
-    ['func() *models.User', 'models.User'],
+    ['[]*models.User', null],
+    ['map[string]*models.User', null],
+    ['chan models.User', null],
+    ['func() *models.User', null],
     ['models.Box[int]', 'models.Box'],
-    ['[4]models.User', 'models.User'],
+    ['[4]models.User', null],
     ['*User', undefined],
-    ['[]User', undefined],
+    ['[]User', null],
     ['interface{ Save() }', undefined],
     ['a.b.User', undefined],
-  ])('recovers the qualified name written as %s', (written, expected) => {
+  ])('identifies the direct method owner for %s', (written, expected) => {
     expect(goQualifiedTypeLookupSpelling(writtenAs(written))).toBe(expected);
   });
 

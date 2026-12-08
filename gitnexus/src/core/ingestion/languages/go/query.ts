@@ -1,6 +1,9 @@
 import Parser from 'tree-sitter';
 import Go from 'tree-sitter-go';
 
+const GO_DEFINED_VALUE_TYPES = `[(array_type) (slice_type) (map_type) (channel_type) (function_type)
+  (type_identifier) (qualified_type) (generic_type)]`;
+
 const GO_SCOPE_QUERY = `
 ;; Scopes
 (source_file) @scope.module
@@ -64,6 +67,16 @@ const GO_SCOPE_QUERY = `
 (type_declaration
   (type_spec name: (type_identifier) @declaration.name
     type: (interface_type)) @declaration.interface)
+
+;; A defined type has its own method set even when it is built from a primitive,
+;; container or another named type. Ordinary aliases retain the target's methods.
+(type_declaration
+  (type_spec name: (type_identifier) @declaration.name
+    type: ${GO_DEFINED_VALUE_TYPES})
+  @scope.class @declaration.class)
+(type_alias !type_parameters
+  name: (type_identifier) @type-binding.name
+  type: (_) @type-binding.type) @type-binding.type-alias
 
 ;; Declarations — function
 (function_declaration

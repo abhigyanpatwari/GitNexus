@@ -4,7 +4,11 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { getGoParser } from './query.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { goRangeExpressionType, type GoExpressionTypeContext } from './expression-types.js';
+import {
+  bindGoInvokedReceivers,
+  goRangeExpressionType,
+  type GoExpressionTypeContext,
+} from './expression-types.js';
 import { bindGoVarResults } from './var-spec.js';
 import { splitTopLevelGoList } from './generic-type-parameters.js';
 import { goMapTypeParts, normalizeGoTypeName } from './interpret.js';
@@ -59,7 +63,6 @@ export function populateGoRangeBindings(
     if (moduleScope === undefined) continue;
 
     const nodes = tree.rootNode.descendantsOfType(['for_statement', 'var_spec']);
-    if (nodes.length === 0) continue;
     const scopes = new Map(parsed.scopes.map((scope) => [sourceRangeKey(scope.range), scope]));
     const context: GoExpressionTypeContext = {
       indexes,
@@ -72,6 +75,7 @@ export function populateGoRangeBindings(
       if (node.type === 'var_spec') bindGoVarResults(node, context);
       else bindRange(node, scopes, moduleScope, context);
     }
+    bindGoInvokedReceivers(context);
   }
 }
 

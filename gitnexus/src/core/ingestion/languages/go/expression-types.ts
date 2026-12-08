@@ -4,6 +4,7 @@ import {
   type Range,
   type Scope,
   type SymbolDefinition,
+  type TypeBindingTakeover,
   type TypeRef,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -16,7 +17,9 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
-import { computeGoDeclarationArity } from './arity-metadata.js';
+import { computeGoDeclarationArity, type GoArityMetadata } from './arity-metadata.js';
+import { goArityCompatibility } from './arity.js';
+import { splitTopLevelGoList } from './generic-type-parameters.js';
 import {
   canonicalGoTypeSpelling,
   goQualifiedTypeLookupSpelling,
@@ -83,30 +86,37 @@ function callableInitializer(file: ParsedFile, destination: Range): Range | unde
   return facts.get(sourceRangeKey(destination));
 }
 
-const signatures = new WeakMap<Scope, ReadonlyMap<string, string>>();
+const signatures = new WeakMap<Scope, ReadonlyMap<string, GoArityMetadata>>();
+
+function resultAtArity(signature: GoArityMetadata | undefined, arity: number | undefined) {
+  if (!signature) return undefined;
+  if (arity !== undefined && goArityCompatibility(signature, { arity }) === 'incompatible')
+    return undefined;
+  return signature.returnType;
+}
 
 function parameterResult(
   scope: Scope,
   name: string,
   context: GoExpressionTypeContext,
+  arity: number | undefined,
 ): string | undefined {
   if (scope.kind !== 'Function' || scope.filePath !== context.file.filePath) return undefined;
   const cached = signatures.get(scope);
-  if (cached) return cached.get(name);
+  if (cached) return resultAtArity(cached.get(name), arity);
   const fn = nodeAt(context.root, scope.range);
-  const returns = new Map<string, string>();
+  const returns = new Map<string, GoArityMetadata>();
   for (const list of [fn.childForFieldName('parameters'), fn.childForFieldName('result')]) {
     for (const param of list?.namedChildren ?? []) {
       const signature = param.childForFieldName('type');
       if (signature?.type !== 'function_type') continue;
-      const result = computeGoDeclarationArity(signature).returnType;
-      if (result === undefined) continue;
+      const metadata = computeGoDeclarationArity(signature);
       for (const identifier of param.childrenForFieldName('name'))
-        returns.set(identifier.text, result);
+        returns.set(identifier.text, metadata);
     }
   }
   signatures.set(scope, returns);
-  return returns.get(name);
+  return resultAtArity(returns.get(name), arity);
 }
 
 function definitionType(
@@ -205,19 +215,22 @@ function localCallableType(
   def: SymbolDefinition,
   context: GoExpressionTypeContext,
   seen: Set<number>,
+  arity: number | undefined,
 ): TypeRef | undefined {
   if (def.filePath !== context.file.filePath || !def.nameRange) return undefined;
   const identifier = nodeAt(context.root, def.nameRange);
   const writtenType = identifier.parent?.childForFieldName('type');
   if (writtenType?.type === 'function_type') {
     const scope = context.scopeOf(writtenType);
-    return scope && declaredType(computeGoDeclarationArity(writtenType).returnType, scope.id);
+    return (
+      scope && declaredType(resultAtArity(computeGoDeclarationArity(writtenType), arity), scope.id)
+    );
   }
   const source = callableInitializer(context.file, def.nameRange);
   if (!source) return undefined;
   const initializer = nodeAt(context.root, source);
   const scope = context.scopeOf(initializer);
-  const result = scope && callableType(initializer, scope.id, context, seen);
+  const result = scope && callableType(initializer, scope.id, context, seen, arity);
   return result && { ...result, source: 'assignment-inferred' };
 }
 
@@ -226,16 +239,17 @@ function callableType(
   inScope: string,
   context: GoExpressionTypeContext,
   seen: Set<number>,
+  arity: number | undefined,
 ): TypeRef | undefined {
   const fn = unwrapTransparentReceiver(node);
   if (!visitExpression(fn, seen)) return undefined;
   if (fn.type === 'selector_expression') return selectorType(fn, inScope, context, true, seen);
   if (fn.type === 'func_literal' || fn.type === 'function_type')
-    return declaredType(computeGoDeclarationArity(fn).returnType, inScope);
+    return declaredType(resultAtArity(computeGoDeclarationArity(fn), arity), inScope);
   if (fn.type !== 'identifier') return undefined;
   const claim = lookupNameClaim(inScope, fn.text, context.indexes, { position: positionOf(fn) });
   if (!claim.scope) return undefined;
-  const result = parameterResult(claim.scope, fn.text, context);
+  const result = parameterResult(claim.scope, fn.text, context, arity);
   if (result) return declaredType(result, claim.scope.id, 'parameter-annotation');
   // Go methods and package functions occupy separate namespaces. The module
   // may expose both declarations under one spelling.
@@ -243,8 +257,10 @@ function callableType(
     claim.bindings.map((binding) => binding.def).filter((d) => d.type !== 'Method'),
   );
   if (!def) return undefined;
-  if (def.type === 'Function' && def.returnType) return definitionType(def, context, true);
-  return localCallableType(def, context, seen);
+  if (def.type === 'Function' && def.returnType) {
+    return resultAtArity(def, arity) === undefined ? undefined : definitionType(def, context, true);
+  }
+  return localCallableType(def, context, seen, arity);
 }
 
 export function goRangeExpressionType(
@@ -272,5 +288,70 @@ export function goCallResultType(
   seen: Set<number> = new Set(),
 ): TypeRef | undefined {
   const fn = call.childForFieldName('function');
-  return fn === null ? undefined : callableType(fn, inScope, context, seen);
+  if (fn === null) return undefined;
+  const args = call
+    .childForFieldName('arguments')
+    ?.namedChildren.filter((arg) => arg.type !== 'comment');
+  // A single call can supply several positional arguments in Go.
+  const arity =
+    args?.length === 1 && args[0]?.type === 'call_expression' ? undefined : args?.length;
+  return callableType(fn, inScope, context, seen, arity);
+}
+
+/** A selector can use a function value's result after an explicit invocation. */
+function invokedReceiver(node: SyntaxNode): SyntaxNode | undefined {
+  const selector = node.type === 'call_expression' ? node.childForFieldName('function') : node;
+  if (selector?.type !== 'selector_expression') return undefined;
+  const operand = selector.childForFieldName('operand');
+  if (operand === null) return undefined;
+  const expression = unwrapTransparentReceiver(operand);
+  if (expression.type !== 'call_expression') return undefined;
+  const fn = expression.childForFieldName('function');
+  const callee = fn && unwrapTransparentReceiver(fn);
+  return callee?.type === 'identifier' || callee?.type === 'func_literal' ? expression : undefined;
+}
+
+function singleValueResult(call: SyntaxNode, scope: Scope, context: GoExpressionTypeContext) {
+  const result = goCallResultType(call, scope.id, context);
+  if (!result || result.source === 'return-annotation') return undefined;
+  const spelling = result.declaredSpelling ?? result.rawName;
+  if (spelling.startsWith('(') && splitTopLevelGoList(spelling.slice(1, -1)).length > 1)
+    return undefined;
+  return result;
+}
+
+/** Like an indexed expression, an invoked callback can have a type without
+ * a selected target. Constrain that fact to the source occurrence. Another
+ * invocation of the same spelling can see a different declaration. */
+export function bindGoInvokedReceivers(context: GoExpressionTypeContext): void {
+  const occurrences = new Map<Scope, Map<string, TypeBindingTakeover[]>>();
+  const seen = new Set<number>();
+  for (const site of context.file.referenceSites) {
+    const spelling = site.explicitReceiver?.name;
+    if (!spelling?.endsWith(')')) continue;
+    const call = invokedReceiver(nodeAt(context.root, site.atRange));
+    if (!call || seen.has(call.id)) continue;
+    seen.add(call.id);
+    const scope = context.indexes.scopeTree.getScope(site.inScope);
+    if (!scope) continue;
+    const type = singleValueResult(call, scope, context);
+    if (!type) continue;
+    const byName = occurrences.get(scope) ?? new Map<string, TypeBindingTakeover[]>();
+    const locations = byName.get(spelling) ?? [];
+    locations.push({
+      from: site.atRange,
+      until: { startLine: call.endPosition.row + 1, startCol: call.endPosition.column },
+      declaration: site.atRange,
+      type,
+    });
+    byName.set(spelling, locations);
+    occurrences.set(scope, byName);
+  }
+  for (const [scope, expressions] of occurrences) {
+    const writable = scope as { typeBindingTakeovers?: Scope['typeBindingTakeovers'] };
+    writable.typeBindingTakeovers = new Map([
+      ...(scope.typeBindingTakeovers ?? []),
+      ...expressions,
+    ]);
+  }
 }

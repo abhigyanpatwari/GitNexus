@@ -153,7 +153,7 @@ function spaceBeforeGoBracket(
 ): boolean {
   if (endsWithGoKeyword(before, 'chan')) return true;
   if (endsWithGoKeyword(before, 'map')) return false;
-  if (!GO_WORD_CHAR_RE.test(before.charAt(before.length - 1))) return true;
+  if (!GO_WORD_CHAR_RE.test(before.at(-1) ?? '')) return true;
   // In a signature, an element type follows the brackets in `a [N]T` but
   // the type ends at the closing bracket in `a Box[T]`.
   return depth > 0 && !endsWithTypeArguments(at);
@@ -338,19 +338,19 @@ export function normalizeGoReturnType(text: string): string {
  *  (letters per the spec, so Unicode, not just ASCII). */
 const GO_QUALIFIED_TYPE_NAME_RE = /^[\p{L}_][\p{L}\p{Nd}_]*\.[\p{L}_][\p{L}\p{Nd}_]*$/u;
 
-/**
- * Go's `ScopeResolver.qualifiedTypeLookupSpelling`: the `pkg.Type` a binding's
- * written type names, or `undefined` when it names no package.
- *
- * `normalizeGoTypeName` cuts the qualifier at capture (`*models.User` →
- * `User`), so `rawName` cannot tell `models.User` from `api.User`. The written
- * spelling (`TypeRef.declaredSpelling`) still has it, and `normalizeGoReturnType`
- * — the reduction return types already get — strips the same pointer, slice,
- * map, channel and func wrappers while keeping it. A `rawName` that is already
- * qualified (a return type) needs nothing from here.
- */
-export function goQualifiedTypeLookupSpelling(typeRef: TypeRef): string | undefined {
+const GO_UNNAMED_CONTAINER_TYPE = /^(?:\*\s*)*(?:\[|map\[|(?:<-)?chan(?:<-)?\s|func\()/;
+
+/** An unnamed container has no methods. A selector may use the element or
+ * result only after the expression indexes, ranges or calls that container. */
+export function isGoUnnamedContainerType(spelling: string): boolean {
+  return GO_UNNAMED_CONTAINER_TYPE.test(spelling);
+}
+
+/** Refuse an unnamed container as a method owner, or recover the qualified
+ * name that capture normalization removed from a named receiver type. */
+export function goQualifiedTypeLookupSpelling(typeRef: TypeRef): string | null | undefined {
   const written = typeRef.declaredSpelling;
+  if (isGoUnnamedContainerType(written ?? typeRef.rawName)) return null;
   // No `.` in the written type means no qualifier to recover; most bindings
   // take this exit before any wrapper stripping.
   if (written === undefined || !written.includes('.') || typeRef.rawName.includes('.')) {
