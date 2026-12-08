@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
+  collectResolutionConfigReads,
   collectResolutionGroupFiles,
   hasResolutionGroups,
 } from '../../src/core/incremental/resolution-groups.js';
@@ -142,5 +146,103 @@ describe('incremental resolution groups', () => {
     ])('records row digests for a repository with %s', (_label, paths) => {
       expect(hasResolutionGroups(paths)).toBe(true);
     });
+  });
+
+  describe('configuration reached by following references (#4533)', () => {
+    const jsFamily = ['web/app.ts', 'web/legacy.js', 'web/View.vue'];
+    const repo = [...jsFamily, 'tsconfig.json', 'models/Foo.py'];
+    const roots: string[] = [];
+
+    afterEach(async () => {
+      await Promise.all(
+        roots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })),
+      );
+    });
+
+    async function makeRepo(files: Record<string, string | { link: string }>): Promise<string> {
+      const root = await fs.realpath(
+        await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-test-config-reads-')),
+      );
+      roots.push(root);
+      for (const [name, content] of Object.entries(files)) {
+        const target = path.join(root, name);
+        await fs.mkdir(path.dirname(target), { recursive: true });
+        if (typeof content === 'string') await fs.writeFile(target, content);
+        else await fs.symlink(content.link, target, 'dir');
+      }
+      return root;
+    }
+
+    const readsOf = async (root: string, changed: string[]): Promise<ReadonlySet<string>> =>
+      (await collectResolutionConfigReads(root, changed)).get('typescript') ?? new Set();
+
+    it('makes the files of the reading providers candidates when a followed file changes', () => {
+      const reads = new Map(
+        ['typescript', 'javascript', 'vue'].map((id) => [id, new Set(['settings/aliases.json'])]),
+      );
+      expect(collectResolutionGroupFiles(['settings/aliases.json'], repo, reads)).toEqual(
+        new Set(jsFamily),
+      );
+      expect(collectResolutionGroupFiles(['settings/other.json'], repo, reads)).toEqual(new Set());
+      expect(collectResolutionGroupFiles(['settings\\aliases.json'], repo, reads)).toEqual(
+        new Set(jsFamily),
+      );
+    });
+
+    it.each([
+      [
+        'a relative base with any name',
+        { extends: './settings/aliases.cfg' },
+        'settings/aliases.cfg',
+      ],
+      [
+        'a base found by appending .json',
+        { extends: './settings/aliases' },
+        'settings/aliases.json',
+      ],
+      ['a base missing now', { extends: './gone/base' }, 'gone/base.json'],
+      ['a project reference', { references: [{ path: './config/app.json' }] }, 'config/app.json'],
+    ])('lists %s', async (_label, tsconfig, expected) => {
+      const root = await makeRepo({
+        'tsconfig.json': JSON.stringify(tsconfig),
+        'settings/aliases.cfg': '{}',
+        'settings/aliases.json': '{}',
+        'config/app.json': '{}',
+      });
+      const reads = await readsOf(root, ['unrelated.txt']);
+      expect(reads).toContain(expected);
+      expect(reads).toContain('tsconfig.json');
+    });
+
+    it('lists a base reached through a package link under its real path inside the repository', async () => {
+      const root = await makeRepo({
+        'tsconfig.json': JSON.stringify({ extends: '@acme/tsconfig/base.json' }),
+        'packages/tsconfig/base.json': '{}',
+        'node_modules/@acme/tsconfig': { link: '../../packages/tsconfig' },
+      });
+      const reads = await readsOf(root, ['packages/tsconfig/base.json']);
+      expect(reads).toContain('packages/tsconfig/base.json');
+      expect([...reads].filter((file) => file.includes('node_modules'))).toEqual([]);
+    });
+
+    it('never lists a file outside the repository', async () => {
+      const root = await makeRepo({
+        'tsconfig.json': JSON.stringify({ extends: '../outside.json' }),
+      });
+      expect(
+        [...(await readsOf(root, ['unrelated.txt']))].filter((f) => f.startsWith('..')),
+      ).toEqual([]);
+    });
+
+    it.each([['web/app.ts'], ['tsconfig.json'], ['vite.config.ts']])(
+      'reads nothing from the repository when only %s changed: its name already says it',
+      async (changed) => {
+        const root = await makeRepo({
+          'tsconfig.json': '{"extends":"./base.cfg"}',
+          'base.cfg': '{}',
+        });
+        expect((await collectResolutionConfigReads(root, [changed])).size).toBe(0);
+      },
+    );
   });
 });

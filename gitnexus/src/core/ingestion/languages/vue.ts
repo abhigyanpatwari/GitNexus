@@ -47,7 +47,10 @@ import { getTsParser } from './typescript/query.js';
 import { createTypeScriptCfgVisitor } from '../cfg/visitors/typescript.js';
 import { vueRenameProvider } from './vue/rename.js';
 import { extractVueScript } from '../vue-sfc-extractor.js';
-import { isJsResolutionConfigFile } from './typescript/resolution-config-files.js';
+import {
+  isJsResolutionConfigFile,
+  jsResolutionConfigFilesRead,
+} from './typescript/resolution-config-files.js';
 
 const VUE_SPECIFIC_BUILT_INS = [
   'ref',
@@ -91,6 +94,7 @@ export const vueProvider = defineLanguage({
   referenceSourceText: (sourceText) => extractVueScript(sourceText)?.scriptContent,
   extensions: ['.vue'],
   isResolutionConfigFile: isJsResolutionConfigFile,
+  readResolutionConfigFiles: jsResolutionConfigFilesRead,
   entryPointPatterns: [],
   astFrameworkPatterns: [],
   treeSitterQueries: TYPESCRIPT_QUERIES,

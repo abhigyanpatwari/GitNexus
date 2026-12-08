@@ -13,6 +13,38 @@ function providersReadingConfig(filePath: string): string[] {
   return configReaders.filter((reader) => reader.reads(filePath)).map((reader) => reader.id);
 }
 
+/** Files a provider's resolution configuration was built from, by provider id. */
+export type ResolutionConfigReads = ReadonlyMap<string, ReadonlySet<string>>;
+
+/**
+ * Ask each provider which files its resolver followed to build its configuration
+ * when the name alone cannot say (a base reached through `extends`). Only a
+ * changed file that no provider owns and no name explains can be one of them, so
+ * the repository is read only then, and once per distinct reader.
+ */
+export async function collectResolutionConfigReads(
+  repoPath: string,
+  changedFiles: readonly string[],
+): Promise<ResolutionConfigReads> {
+  const unexplained = changedFiles.some(
+    (filePath) => !getProviderForFile(filePath) && providersReadingConfig(filePath).length === 0,
+  );
+  if (!unexplained) return new Map();
+  const shared = new Map<unknown, Promise<ReadonlySet<string>>>();
+  const pending: (readonly [string, Promise<ReadonlySet<string>>])[] = [];
+  for (const provider of Object.values(providers) as LanguageProvider[]) {
+    const read = provider.readResolutionConfigFiles;
+    if (!read) continue;
+    let files = shared.get(read);
+    if (!files) {
+      files = read(repoPath).then((paths) => new Set(paths));
+      shared.set(read, files);
+    }
+    pending.push([provider.id, files]);
+  }
+  return new Map(await Promise.all(pending.map(async ([id, files]) => [id, await files] as const)));
+}
+
 /**
  * Collect current files whose resolution may change with a sibling or with a
  * build configuration file they resolve through. Provider keys are
@@ -22,6 +54,7 @@ function providersReadingConfig(filePath: string): string[] {
 export function collectResolutionGroupFiles(
   changedFiles: readonly string[],
   currentFiles: readonly string[],
+  configReads: ResolutionConfigReads = new Map(),
 ): Set<string> {
   const changedGroups = new Set<string>();
   // A changed config file can re-target any import of the providers reading
@@ -29,6 +62,8 @@ export function collectResolutionGroupFiles(
   const configChanged = new Set<string>();
   for (const filePath of changedFiles) {
     for (const id of providersReadingConfig(filePath)) configChanged.add(id);
+    const posix = filePath.replaceAll('\\', '/');
+    for (const [id, files] of configReads) if (files.has(posix)) configChanged.add(id);
     const provider = getProviderForFile(filePath);
     if (!provider?.incrementalResolutionGroup) continue;
     const group = provider.incrementalResolutionGroup(filePath);

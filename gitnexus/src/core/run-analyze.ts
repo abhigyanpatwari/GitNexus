@@ -4160,7 +4160,7 @@ async function runFullAnalysisInner(
     // Once an index has recorded digests, keep computing them: removing the
     // last group member or resolution config would otherwise compare every
     // candidate against nothing and discard the baseline a later restore needs.
-    const { collectResolutionGroupFiles, hasResolutionGroups } =
+    const { collectResolutionConfigReads, collectResolutionGroupFiles, hasResolutionGroups } =
       await import('./incremental/resolution-groups.js');
     const currentRowDigests =
       hasResolutionGroups(allFilePaths) || existingMeta?.fileRowDigests !== undefined
@@ -4208,9 +4208,12 @@ async function runFullAnalysisInner(
       // a rewrite: the second walk below adds a candidate only when its rows
       // in the new graph differ from the rows recorded for it.
       const rewriteCandidates = new Set<string>();
+      const changedConfigurationFiles = [...hashDiff.toWrite, ...hashDiff.deleted];
+      const configReads = await collectResolutionConfigReads(repoPath, changedConfigurationFiles);
       for (const filePath of collectResolutionGroupFiles(
-        [...hashDiff.toWrite, ...hashDiff.deleted],
+        changedConfigurationFiles,
         allFilePaths,
+        configReads,
       )) {
         if (!writableFiles.has(filePath)) rewriteCandidates.add(filePath);
       }

@@ -341,6 +341,17 @@ interface LanguageProviderConfig {
    */
   readonly isResolutionConfigFile?: (filePath: string) => boolean;
 
+  /**
+   * Repository-relative files this provider's resolution configuration was
+   * built from that {@link isResolutionConfigFile} cannot name from the path
+   * alone, such as a base configuration reached through `extends` under any
+   * file name. Read from the repository as it is now, so it covers what the
+   * resolver would follow on this run, including paths it tried and did not
+   * find. A changed or deleted file in the list counts as a changed
+   * configuration file.
+   */
+  readonly readResolutionConfigFiles?: (repoPath: string) => Promise<readonly string[]>;
+
   /** Entry-point function name patterns specific to this language.
    *  Merged with universal patterns at runtime for process detection scoring.
    *  Default: [] (only universal patterns apply). */

@@ -66,6 +66,55 @@ const CASES: ConfigCase[] = [
     before: ['Function:libA/work.ts:work'],
     after: ['Function:libB/work.ts:work'],
   },
+  {
+    name: 'tsconfig base reached through extends under an arbitrary name',
+    files: {
+      'tsconfig.json': '{"extends":"./settings/aliases.json"}\n',
+      'settings/aliases.json':
+        '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'settings/aliases.json':
+        '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libB/*"]}}}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
+  {
+    name: 'tsconfig base reached through a chain of extends, edited at the far end',
+    files: {
+      'tsconfig.json': '{"extends":"./settings/middle"}\n',
+      'settings/middle.json': '{"extends":"../shared/aliases.cfg"}\n',
+      'shared/aliases.cfg': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'shared/aliases.cfg': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libB/*"]}}}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
+  {
+    name: 'tsconfig base deleted',
+    files: {
+      'tsconfig.json': '{"extends":"./settings/aliases.json"}\n',
+      'settings/aliases.json':
+        '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: { 'settings/aliases.json': null },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: [],
+  },
   ...['vite.config.ts', 'vite.config.mjs', 'vite.config.cts'].map(
     (config): ConfigCase => ({
       name: `${config} library entry`,
