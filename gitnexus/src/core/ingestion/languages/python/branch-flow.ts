@@ -1,6 +1,9 @@
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import type { CaptureMatch } from 'gitnexus-shared';
+import { nodeToCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import type { BranchArm } from './branch-arms.js';
 import { pythonValueBindingsInScope } from './builtin-descriptors.js';
 
+const SEQUENCES = new Set(['tuple', 'list']);
 const SCOPES = new Set(['function_definition', 'lambda', 'class_definition', 'module']);
 const SPLATS = new Set(['list_splat', 'dictionary_splat']);
 
@@ -66,6 +69,207 @@ export function literalTruth(expression: SyntaxNode | null): boolean | undefined
     default:
       return undefined;
   }
+}
+
+function bareWalrus(node: SyntaxNode, name: string): SyntaxNode | undefined {
+  const value = ungroup(node);
+  if (value?.type === 'named_expression' && value.childForFieldName('name')?.text === name)
+    return value;
+  return undefined;
+}
+
+interface OperandArm {
+  readonly taken: boolean | undefined;
+  readonly followed: boolean;
+  readonly alternatives?: readonly SyntaxNode[];
+}
+
+function operandArm(expression: SyntaxNode, child: SyntaxNode): OperandArm | undefined {
+  if (
+    expression.type === 'boolean_operator' &&
+    expression.childForFieldName('right')?.id === child.id
+  ) {
+    const left = literalTruth(expression.childForFieldName('left'));
+    const requires = expression.childForFieldName('operator')?.type === 'and';
+    return { taken: left === undefined ? undefined : left === requires, followed: false };
+  }
+  if (expression.type !== 'conditional_expression') return undefined;
+  const [yes, condition, no] = operands(expression);
+  if (!yes || !condition || !no || condition.id === child.id) return undefined;
+  const test = literalTruth(condition);
+  const first = child.id === yes.id;
+  return {
+    taken: test === undefined ? undefined : test === first,
+    followed: first,
+    alternatives: [yes, no],
+  };
+}
+
+/** A true if/elif condition of the form lhs and rhs reached its right operand. */
+function takenConsequence(expression: SyntaxNode): SyntaxNode | null {
+  if (
+    expression.type !== 'boolean_operator' ||
+    expression.childForFieldName('operator')?.type !== 'and'
+  )
+    return null;
+  let condition = expression;
+  while (condition.parent?.type === 'parenthesized_expression') condition = condition.parent;
+  const statement = condition.parent;
+  if (statement?.type !== 'if_statement' && statement?.type !== 'elif_clause') return null;
+  return statement.childForFieldName('condition')?.id === condition.id
+    ? statement.childForFieldName('consequence')
+    : null;
+}
+
+function preservesParameter(assignment: SyntaxNode, fn: SyntaxNode, name: string): boolean {
+  const bindings = pythonValueBindingsInScope(fn, name);
+  if (bindings.length !== 2 || bindings[1]?.parent?.id !== assignment.id) return false;
+  const parameter = bindings[0]?.parent;
+  if (parameter?.type !== 'typed_parameter' && parameter?.type !== 'typed_default_parameter')
+    return false;
+  const call = assignment.childForFieldName('value');
+  const callee = call?.childForFieldName('function');
+  return (
+    callee?.type === 'identifier' &&
+    parameter.childForFieldName('type')?.text === callee.text &&
+    classEffects(call)?.defaultInit === true
+  );
+}
+
+function settledOperands(
+  options: readonly SyntaxNode[] | undefined,
+  name: string,
+  rebinds: (read: string) => boolean,
+): Pick<BranchArm, 'settledBy' | 'rebinds'> {
+  const writes = options?.map((part) => bareWalrus(part, name));
+  if (!writes?.every((write): write is SyntaxNode => write !== undefined)) return {};
+  return { settledBy: writes, rebinds };
+}
+
+/** Operand guards of a walrus, from innermost to outermost. The left boolean
+ * operand and the condition of a ternary are always evaluated. */
+export function walrusBranches(
+  declaration: SyntaxNode,
+  name: string,
+  fn: SyntaxNode,
+  rebinds: (expression: SyntaxNode, read: string) => boolean,
+): BranchArm[] {
+  let node: SyntaxNode | null = declaration;
+  if (node.type === 'identifier') node = node.parent;
+  if (node?.type !== 'named_expression') return [];
+  const splits: BranchArm[] = [];
+  let preserves: boolean | undefined;
+  let child = node;
+  for (let parent = child.parent; parent !== null; parent = parent.parent) {
+    if (SCOPES.has(parent.type) || parent.type === 'block') break;
+    const arm = operandArm(parent, child);
+    if (arm?.taken === false) return [{ arm: node, join: node, followed: false, skipped: true }];
+    if (arm !== undefined && arm.taken === undefined) {
+      const join = parent;
+      const consequence = takenConsequence(join);
+      preserves ??= preservesParameter(node, fn, name);
+      splits.push({
+        arm: consequence ?? child,
+        join: consequence ?? join,
+        followed: arm.followed,
+        ...(preserves ? { definite: true as const } : {}),
+        ...settledOperands(arm.alternatives, name, (read) => rebinds(join, read)),
+      });
+    }
+    child = parent;
+  }
+  return splits;
+}
+
+/** A capture/wildcard sequence statically matches a list/tuple literal of the
+ * same arity. No user-defined matching or iteration protocol is involved. */
+function sequencePattern(clause: SyntaxNode): readonly SyntaxNode[] | undefined {
+  const pattern = clause.namedChildren.find(
+    (node) => node.type === 'case_pattern',
+  )?.firstNamedChild;
+  if (pattern?.type !== 'list_pattern' && pattern?.type !== 'tuple_pattern') return undefined;
+  // (p) groups a capture, whereas (p,) is a sequence pattern.
+  if (pattern.type === 'tuple_pattern' && !pattern.children.some((part) => part.type === ','))
+    return undefined;
+  return operands(pattern);
+}
+
+function matchedItems(clause: SyntaxNode): Map<number, SyntaxNode> | undefined {
+  const match = clause.parent?.parent;
+  const subject = ungroup(match?.childForFieldName('subject') ?? null);
+  const first = clause.parent?.namedChildren.find((node) => node.type === 'case_clause');
+  if (first?.id !== clause.id || !subject || !SEQUENCES.has(subject.type)) return undefined;
+  const parts = sequencePattern(clause);
+  const items = operands(subject);
+  if (!parts || items.length !== parts.length || items.some((item) => SPLATS.has(item.type)))
+    return undefined;
+  return captureItems(items, parts);
+}
+
+function captureItems(
+  items: readonly SyntaxNode[],
+  parts: readonly SyntaxNode[],
+): Map<number, SyntaxNode> | undefined {
+  const captures = new Map<number, SyntaxNode>();
+  for (const [index, part] of parts.entries()) {
+    if (part.type !== 'case_pattern') return undefined;
+    if (part.text === '_') continue;
+    const dotted = part.firstNamedChild;
+    if (dotted?.type !== 'dotted_name' || dotted.namedChildCount !== 1) return undefined;
+    captures.set(dotted.firstNamedChild!.id, items[index]!);
+  }
+  return captures;
+}
+
+const patternItems = new WeakMap<object, Map<number, Map<number, SyntaxNode> | undefined>>();
+function matchedItem(clause: SyntaxNode, name: SyntaxNode): SyntaxNode | undefined {
+  let clauses = patternItems.get(clause.tree);
+  if (!clauses) {
+    clauses = new Map();
+    patternItems.set(clause.tree, clauses);
+  }
+  if (!clauses.has(clause.id)) clauses.set(clause.id, matchedItems(clause));
+  return clauses.get(clause.id)?.get(name.id);
+}
+
+/** Keep pattern bindings when a guard fails, including in following cases. */
+export function guardedBindingArm(
+  clause: SyntaxNode,
+  declaration: SyntaxNode,
+): BranchArm | undefined {
+  if (clause.type !== 'case_clause') return undefined;
+  const guard = clause.childForFieldName('guard');
+  if (!guard) return undefined;
+  const test = literalTruth(guard.firstNamedChild);
+  if (declaration.startIndex >= guard.endIndex) {
+    return test === false
+      ? { arm: declaration, join: declaration, followed: false, skipped: true }
+      : undefined;
+  }
+  if (test === true) return undefined;
+  return {
+    arm: clause,
+    join: clause,
+    followed: false,
+    ...(matchedItem(clause, declaration) ? { definite: true as const } : {}),
+  };
+}
+
+/** Synthesise a fact for a bare pattern capture, including explicit unknown
+ * ownership when either the incoming sequence or the element type is unknown. */
+export function guardedCapture(clause: SyntaxNode, name: SyntaxNode): CaptureMatch | undefined {
+  if (clause.childForFieldName('guard') === null || name.parent?.type !== 'dotted_name')
+    return undefined;
+  const item = ungroup(matchedItem(clause, name) ?? null);
+  const callee = item?.type === 'call' ? item.childForFieldName('function') : null;
+  const typed = callee?.type === 'identifier' || callee?.type === 'attribute';
+  const tag = typed ? '@type-binding.constructor' : '@type-binding.alias';
+  return {
+    [tag]: nodeToCapture(tag, name),
+    '@type-binding.name': nodeToCapture('@type-binding.name', name),
+    '@type-binding.type': nodeToCapture('@type-binding.type', typed ? callee : name),
+    ...(typed ? {} : { '@type-binding.untyped': nodeToCapture('@type-binding.untyped', name) }),
+  };
 }
 
 /** An unambiguous module class, or the absence of a local override of a builtin. */

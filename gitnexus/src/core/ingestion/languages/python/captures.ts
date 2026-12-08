@@ -486,6 +486,7 @@ function confineBranchRebindings(
       continue;
     }
     const { declaration, splits } = rebinding;
+    if (splits[0]?.skipped) continue;
     out.push({
       ...match,
       '@type-binding.extent': nodeToCapture('@type-binding.extent', splits[0]!.arm),

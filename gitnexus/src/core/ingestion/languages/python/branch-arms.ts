@@ -32,7 +32,7 @@ import {
   pythonValueBindingsInScope,
   pythonWrittenScope,
 } from './builtin-descriptors.js';
-import { managerCompletion } from './branch-flow.js';
+import { guardedBindingArm, managerCompletion, walrusBranches } from './branch-flow.js';
 import { splitImportStatement } from './import-decomposer.js';
 
 /** One branch around a rebinding: the arm holding it, and the node whose end joins the branch. */
@@ -41,6 +41,8 @@ export interface BranchArm {
   readonly join: SyntaxNode;
   /** Later arms follow `arm` that never run after it: from the end of `arm` to the end of `join`. */
   readonly followed: boolean;
+  /** The operand or suite cannot run. It contributes no store. */
+  readonly skipped?: true;
   /** Every path reaching the continuation holds this pattern capture. */
   readonly definite?: true;
   /** When the branch always runs one of its arms and each one that reaches
@@ -285,60 +287,96 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
   // body first: the body may run zero times.
   const ownLoop = loops.get(declaration.id);
   if (ownLoop !== undefined) arms.unshift(ownLoop);
-  if (fn === undefined || arms.length === 0) return [];
+  if (fn === undefined) return [];
   const owner = fn;
   owner.parameterNames ??= new Set(computePythonArityMetadata(owner.node).parameterNames);
   if (!owner.parameterNames.has(name)) return [];
-  // A jump out of an inner arm takes the rebinding past every join up to the
-  // branch it lands in.
-  let escaping: Jump | undefined;
-  // A `suppress` lands a jump only for a raise before it: a `break` or
-  // `continue` that runs still goes on to the loop around it, whatever that
-  // loop's body ends with past the `with`.
-  let carried: Jump | undefined;
-  return arms
-    .filter(({ branch }) => interruptibleArm(branch))
-    .map(({ branch, index }): BranchArm => {
-      let jump = escaping ?? jumpsOf(branch)[index];
-      if (branch.kind === 'loop' && carried !== undefined) {
-        // A body that runs on to its end, or a `continue` (which also reaches
-        // the loop's exit through its condition), already covers both.
-        if (jump !== undefined && jump !== 'continue') jump = carried;
-        carried = undefined;
-      }
-      const landing = jump === undefined ? false : landsIn(branch, jump);
-      const lands = landing === true;
-      escaping = lands ? undefined : landing === 'break' ? 'break' : jump;
-      if (branch.kind === 'suppress' && (jump === 'break' || jump === 'continue'))
-        carried = carried === 'continue' ? carried : jump;
-      const settledBy =
-        jump === undefined && branch.exhaustive
-          ? settlingAssignments(owner, branch, name)
-          : undefined;
-      const loopsAgain =
-        branch.top !== undefined &&
-        (jump === undefined || jump === 'continue') &&
-        !bindsTarget(owner, branch, name);
-      return {
-        arm: branch.arms[index]!,
-        join: branch.join,
-        followed: index < branch.arms.length - 1,
-        ...(branch.firstWrite?.id === declaration.id ? { definite: true as const } : {}),
-        ...(settledBy === undefined
-          ? {}
-          : { settledBy, rebinds: (bound: string) => bindsWithin(owner, branch, bound) }),
-        // Never settled (`settledBy` needs no jump), a `continue` joins untyped.
-        ...(lands
-          ? { landed: true }
-          : jump === undefined || jump === 'continue'
-            ? {}
-            : branch.kind === 'arms' && branch.final !== undefined
-              ? { escapes: true, final: branch.final }
-              : { escapes: true }),
-        ...(branch.kind === 'try' ? { tryBody: tryBodyOf(owner, branch, name, declaration) } : {}),
-        ...(loopsAgain ? { loopsFrom: branch.top } : {}),
-      };
-    });
+  const splits = walrusBranches(
+    declaration,
+    name,
+    owner.node,
+    (expression, read) => lastBindingWithin(valueBindingsOf(owner, read), expression) !== undefined,
+  );
+  if (splits[0]?.skipped) return splits;
+  const state: JumpState = {};
+  for (const held of arms) {
+    if (!interruptibleArm(held.branch)) continue;
+    const guarded = guardedBindingArm(held.branch.arms[held.index]!, declaration);
+    if (guarded?.skipped) return [guarded];
+    splits.push(guarded ?? parameterStatementArm(owner, held, declaration, name, state));
+  }
+  return splits;
+}
+
+interface JumpState {
+  escaping?: Jump;
+  carried?: Jump;
+}
+
+function jumpFromArm({ branch, index }: HeldArm, state: JumpState): Jump | undefined {
+  let jump = state.escaping ?? jumpsOf(branch)[index];
+  if (branch.kind === 'loop' && state.carried !== undefined) {
+    if (jump !== undefined && jump !== 'continue') jump = state.carried;
+    delete state.carried;
+  }
+  return jump;
+}
+
+/** A suppressed exception may precede a break/continue that would otherwise
+ * reach the loop. Retain both ways out of the with-suite. */
+function jumpContinuation(
+  branch: Branch,
+  jump: Jump | undefined,
+  state: JumpState,
+): Partial<BranchArm> {
+  if (jump === undefined) {
+    delete state.escaping;
+    return {};
+  }
+  const landing = landsIn(branch, jump);
+  state.escaping = landing === 'break' ? 'break' : jump;
+  if (
+    branch.kind === 'suppress' &&
+    (jump === 'break' || jump === 'continue') &&
+    state.carried !== 'continue'
+  )
+    state.carried = jump;
+  if (landing === true) {
+    delete state.escaping;
+    return { landed: true };
+  }
+  if (jump === 'continue') return {};
+  if (branch.kind === 'arms' && branch.final) return { escapes: true, final: branch.final };
+  return { escapes: true };
+}
+
+function parameterStatementArm(
+  owner: Region,
+  held: HeldArm,
+  declaration: SyntaxNode,
+  name: string,
+  state: JumpState,
+): BranchArm {
+  const { branch, index } = held;
+  const jump = jumpFromArm(held, state);
+  const settledBy =
+    jump === undefined && branch.exhaustive ? settlingAssignments(owner, branch, name) : undefined;
+  const loopsFrom =
+    branch.top && (jump === undefined || jump === 'continue') && !bindsTarget(owner, branch, name)
+      ? branch.top
+      : undefined;
+  return {
+    arm: branch.arms[index]!,
+    join: branch.join,
+    followed: index < branch.arms.length - 1,
+    ...jumpContinuation(branch, jump, state),
+    ...(branch.firstWrite?.id === declaration.id ? { definite: true as const } : {}),
+    ...(settledBy
+      ? { settledBy, rebinds: (read: string) => bindsWithin(owner, branch, read) }
+      : {}),
+    ...(branch.kind === 'try' ? { tryBody: tryBodyOf(owner, branch, name, declaration) } : {}),
+    ...(loopsFrom ? { loopsFrom } : {}),
+  };
 }
 
 /** Does the target of `branch`'s `for` loop bind `name`? Each iteration starts by binding it. */

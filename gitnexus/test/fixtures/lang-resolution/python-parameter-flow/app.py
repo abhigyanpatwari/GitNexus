@@ -6,6 +6,114 @@ class B:
     def mark(self): return 'B'
 
 
+def skipped_and(p: A):
+    False and (p := B())
+    return p.mark()
+
+
+def taken_and(p: A):
+    True and (p := B())
+    return p.mark()
+
+
+def skipped_or(p: A):
+    True or (p := B())
+    return p.mark()
+
+
+def taken_or(p: A):
+    False or (p := B())
+    return p.mark()
+
+
+def zero_imaginary(p: A):
+    0j and (p := B())
+    return p.mark()
+
+
+def empty_string(p: A):
+    '' and (p := B())
+    return p.mark()
+
+
+def nonempty_string(p: A):
+    'one' and (p := B())
+    return p.mark()
+
+
+class Copy:
+    def __init__(self, value): self.value = value
+
+
+def walrus_rhs(p: A):
+    True and (p := Copy(p.mark()))
+    return p.value
+
+
+def skipped_ternary(p: A):
+    (p := B()) if False else None
+    return p.mark()
+
+
+def taken_else(p: A):
+    None if False else (p := B())
+    return p.mark()
+
+
+def uncertain_and(p: A, flag):
+    flag and (p := B())
+    return p.mark()
+
+
+def uncertain_ternary(p: A, flag):
+    (p := B()) if flag else None
+    return p.mark()
+
+
+def same_conditional(p: A, flag):
+    flag and (p := A())
+    return p.mark()
+
+
+def taken_guard(p: A, flag):
+    if flag and (p := B()):
+        return p.mark()
+    return 'skipped'
+
+
+def settled_ternary(p: A, flag):
+    (p := B()) if flag else (p := B())
+    return p.mark()
+
+
+def guard_captures(p: A):
+    match [B()]:
+        case [p] if False:
+            return 'unreachable'
+    return p.mark()
+
+
+def later_case_guard(p: A):
+    match [B()]:
+        case [p] if False: return 'unreachable'
+        case _ if p.mark() == 'B': return 'B'
+    return 'unreachable'
+
+
+def guard_keeps_parameter(p: A, seq):
+    match seq:
+        case [p] if True:
+            return 'matched'
+    return p.mark()
+
+
+def guard_undecided(p: A, seq, flag):
+    match seq:
+        case [p] if flag:
+            return 'matched'
+    return p.mark()
+
+
 class Ignore:
     def __enter__(self): pass
     def __exit__(self, *exc): return True
@@ -61,6 +169,25 @@ def manager_after_store(p: A, flag):
 
 if __name__ == '__main__':
     cases = (
+        (skipped_and, [()], ['A']),
+        (taken_and, [()], ['B']),
+        (skipped_or, [()], ['A']),
+        (taken_or, [()], ['B']),
+        (zero_imaginary, [()], ['A']),
+        (empty_string, [()], ['A']),
+        (nonempty_string, [()], ['B']),
+        (walrus_rhs, [()], ['A']),
+        (skipped_ternary, [()], ['A']),
+        (taken_else, [()], ['B']),
+        (uncertain_and, [(False,), (True,)], ['A', 'B']),
+        (uncertain_ternary, [(False,), (True,)], ['A', 'B']),
+        (same_conditional, [(False,), (True,)], ['A', 'A']),
+        (taken_guard, [(False,), (True,)], ['skipped', 'B']),
+        (settled_ternary, [(False,), (True,)], ['B', 'B']),
+        (guard_captures, [()], ['B']),
+        (later_case_guard, [()], ['B']),
+        (guard_keeps_parameter, [([],), ([B()],)], ['A', 'matched']),
+        (guard_undecided, [([], True), ([B()], False), ([B()], True)], ['A', 'B', 'matched']),
         (manager, [(False,), (True,)], ['B', 'A']),
         (manager_value, [(Ignore(), False), (Ignore(), True)], ['B', 'A']),
         (manager_propagates, [(False,)], ['B']),

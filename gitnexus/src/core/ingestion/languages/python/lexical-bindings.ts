@@ -13,6 +13,7 @@ import { splitImportStatement } from './import-decomposer.js';
 import { interpretPythonImport, interpretPythonTypeBinding } from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
 import { pythonAnnotationNames, pythonSelfReturnClassName } from './receiver-binding.js';
+import { guardedCapture } from './branch-flow.js';
 import { parameterBranchArms } from './branch-arms.js';
 
 const COMPREHENSIONS = new Set([
@@ -71,6 +72,7 @@ export function applyPythonLexicalBindings(
   // The outermost visited node starting at each position (the walk is pre-order).
   const byStart = new Map<string, SyntaxNode>();
   const events: Event[] = [];
+  const patternFacts: CaptureMatch[] = [];
   const annotationOnly = (node: SyntaxNode): boolean =>
     node.type === 'assignment' &&
     node.childForFieldName('type') !== null &&
@@ -289,7 +291,14 @@ export function applyPythonLexicalBindings(
       for (let i = first; i < events.length; i++) events[i]!.deletion = true;
     }
     if (node.type === 'named_expression')
-      bind(outsideComprehension(env), node.childForFieldName('name'));
+      bind(
+        outsideComprehension(env),
+        node.childForFieldName('name'),
+        'binding',
+        false,
+        conditional,
+        node,
+      );
     if (node.type === 'as_pattern' && node.childForFieldName('alias'))
       bind(env, node.childForFieldName('alias'));
     if (node.type === 'case_clause')
@@ -381,6 +390,10 @@ export function applyPythonLexicalBindings(
       owner.node.type !== 'function_definition'
         ? []
         : parameterBranchArms(event.loop ?? event.node, event.name);
+    if (splits[0]?.skipped) continue;
+    const clause = splits.find((split) => split.arm.type === 'case_clause')?.arm;
+    const capture = clause && guardedCapture(clause, event.node);
+    if (capture) patternFacts.push(capture);
     const end = (node: SyntaxNode) => {
       const nodeRange = mapRange(range(node));
       return { startLine: nodeRange.endLine, startCol: nodeRange.endCol };
@@ -612,7 +625,7 @@ export function applyPythonLexicalBindings(
       JSON.stringify(policyFor(env)),
     ),
   });
-  const out = matches
+  const out = [...matches, ...patternFacts]
     .filter((match) => {
       // Any function may have rebound a `global`-written module variable, so
       // no single assignment proves its value type. Annotations still apply.

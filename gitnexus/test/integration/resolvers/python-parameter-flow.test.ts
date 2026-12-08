@@ -5,10 +5,33 @@ import { FIXTURES, getRelationships, getResolutionOutcomes, useFixture } from '.
 
 const source = readFileSync(path.join(FIXTURES, 'python-parameter-flow', 'app.py'), 'utf8');
 const expected = [
+  ['skipped_and', 'A'],
+  ['taken_and', 'B'],
+  ['skipped_or', 'A'],
+  ['taken_or', 'B'],
+  ['zero_imaginary', 'A'],
+  ['empty_string', 'A'],
+  ['nonempty_string', 'B'],
+  ['walrus_rhs', 'A'],
+  ['skipped_ternary', 'A'],
+  ['taken_else', 'B'],
+  ['settled_ternary', 'B'],
+  ['taken_guard', 'B'],
+  ['same_conditional', 'A'],
+  ['guard_captures', 'B'],
+  ['later_case_guard', 'B'],
+  ['guard_keeps_parameter', 'A'],
   ['manager_propagates', 'B'],
   ['manager_after_store', 'B'],
 ];
-const ambiguous = ['manager', 'manager_value', 'manager_ctor'];
+const ambiguous = [
+  'uncertain_and',
+  'uncertain_ternary',
+  'guard_undecided',
+  'manager',
+  'manager_value',
+  'manager_ctor',
+];
 const unresolvedReceivers = new Set(['manager', 'manager_value']);
 
 describe('Python parameter receivers on reachable paths', () => {
