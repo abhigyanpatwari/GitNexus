@@ -974,6 +974,11 @@ function matchesOrdinaryRoute(
   return false;
 }
 
+/** The method a request under a base is known to use: the base's own reading, else the call's. */
+function underBaseMethod(call: ExtractedFetchCall): string | undefined {
+  return call.urlBase?.method ?? call.httpMethod;
+}
+
 /** The routes a request links: those its mounts allow, and under a base the ones its method reaches. */
 function routeKeysForRequest(
   call: ExtractedFetchCall,
@@ -982,7 +987,7 @@ function routeKeysForRequest(
   mounts?: MountedFetchRoutes,
 ): string[] {
   const keys = requestRouteKeys(call, normalized, routes, mounts);
-  const method = call.underBase && call.urlBase?.method;
+  const method = call.underBase && underBaseMethod(call);
   if (!method) return keys;
   return keys.filter((key) => key.startsWith('/') || key.startsWith(`${method} `));
 }
@@ -995,7 +1000,7 @@ function recordFetchSite(
   const owner = callable?.includes('|') ? undefined : callable;
   if (owner !== undefined) edge.via.add(owner);
   if (call.requestSite) {
-    const method = call.underBase && call.urlBase?.method;
+    const method = call.underBase && underBaseMethod(call);
     const siteOwner = owner || (call.enclosingId === null ? '-' : '');
     edge.requests.add(`${call.requestSite}:${method || ''}:${siteOwner}`);
   }
