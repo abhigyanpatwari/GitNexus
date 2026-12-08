@@ -225,4 +225,46 @@ await import(${JSON.stringify(realWorker.href)});
       await pool.terminate();
     }
   }, 180000);
+
+  it('persists FETCHES edges for generic void/await wrapper calls in ts and tsx and drops void value operands', async () => {
+    const directory = tempDirectory();
+    const repo = path.join(directory, 'repo');
+    writeFixtureRepo(repo, {
+      'tsconfig.json': JSON.stringify({ compilerOptions: { jsx: 'react-jsx' } }),
+      'app/api/void-ts/route.ts': 'export function GET() { return new Response(); }',
+      'app/api/await-ts/route.ts': 'export function GET() { return new Response(); }',
+      'app/api/hidden-ts/route.ts': 'export function GET() { return new Response(); }',
+      'app/api/void-tsx/route.ts': 'export function GET() { return new Response(); }',
+      'app/api/await-tsx/route.ts': 'export function GET() { return new Response(); }',
+      'wrapper.ts': `
+        export async function callApi<T>(url: string): Promise<T> {
+          return fetch(url).then((r) => r.json());
+        }
+      `,
+      'routes.ts': `
+        import { callApi } from './wrapper';
+        export async function runTs() {
+          void callApi<string>('/api/void-ts');
+          await callApi<string>('/api/await-ts');
+          const hidden = void '/api/hidden-ts';
+          callApi(hidden);
+        }
+      `,
+      'view.tsx': `
+        import { callApi } from './wrapper';
+        export async function View() {
+          void callApi<number>('/api/void-tsx');
+          await callApi<number>('/api/await-tsx');
+          return null;
+        }
+      `,
+    });
+    const result = await runPipelineFromRepo(repo, () => {});
+    expect(fetchEdges(result)).toEqual([
+      'routes.ts -> Route:/api/await-ts',
+      'routes.ts -> Route:/api/void-ts',
+      'view.tsx -> Route:/api/await-tsx',
+      'view.tsx -> Route:/api/void-tsx',
+    ]);
+  }, 180000);
 });

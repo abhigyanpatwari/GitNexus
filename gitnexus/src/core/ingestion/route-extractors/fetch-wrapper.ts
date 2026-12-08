@@ -80,9 +80,12 @@ export interface FetchWrapperContext {
 const firstNamed = (node: Node | null | undefined): Node | null =>
   node ? transparentInner(node) : null;
 
+const isVoidUnary = (node: Node | null | undefined): boolean =>
+  node?.type === 'unary_expression' && node.childForFieldName('operator')?.text === 'void';
+
 function calleeName(node: Parser.SyntaxNode | null): string | undefined {
-  // The TS grammar puts `await f<T>(...)` inside the call's function field.
-  while (node?.type === 'await_expression') node = firstNamed(node);
+  // The TS grammar puts `await f<T>(...)` and `void f<T>(...)` inside the call's function field.
+  while (node?.type === 'await_expression' || isVoidUnary(node)) node = firstNamed(node);
   // Unlike constant names, configured wrapper names may start with this/super.
   const parts: string[] = [];
   while (node?.type === 'member_expression') {
@@ -102,6 +105,11 @@ const UNWRAPPED_TYPES: ReadonlySet<string> = new Set([
 ]);
 function unwrap(node: Node | null): Node | null {
   while (node && UNWRAPPED_TYPES.has(node.type)) node = firstNamed(node);
+  return node;
+}
+function unwrapCallee(node: Node | null): Node | null {
+  // Call sites can be wrapped in `await f<T>(...)` or `void f<T>(...)`; value args never unwrap `void`.
+  while (node && (UNWRAPPED_TYPES.has(node.type) || isVoidUnary(node))) node = firstNamed(node);
   return node;
 }
 /** Argument forms that can carry a parameter's value into a call. */
@@ -212,7 +220,7 @@ export function createFetchWrapperContext(
   // `atUse` is false for code that runs after the module body, where a later
   // declaration is already initialized.
   const targetOf = (callee: Node | null, atUse = true): CalleeTarget => {
-    const node = unwrap(callee);
+    const node = unwrapCallee(callee);
     if (!node) return { kind: 'blocked' };
     if (node.type === 'member_expression') return { kind: 'member' };
     if (node.type !== 'identifier') return { kind: 'blocked' };
@@ -966,7 +974,22 @@ export function createFetchWrapperContext(
     calls: () => {
       const calls: FetchWrapperCall[] = [];
       for (const call of allCalls) {
-        const argument = firstNamed(call.childForFieldName('arguments'));
+        let argument = firstNamed(call.childForFieldName('arguments'));
+        const active = new Set<string>();
+        let hops = 0;
+        while (argument?.type === 'identifier') {
+          if (hops++ >= 32) {
+            argument = null;
+            break;
+          }
+          const id = stableBinding(argument, !deferredCalls.has(call));
+          if (!id || invalid.has(id) || active.has(id)) {
+            argument = null;
+            break;
+          }
+          active.add(id);
+          argument = unwrap(bindingValues.get(id) ?? null);
+        }
         if (argument?.type !== 'string' && argument?.type !== 'template_string') continue;
         const fetchURL = argument.text.slice(1, -1);
         if (!stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) continue;
