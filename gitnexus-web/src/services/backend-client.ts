@@ -69,6 +69,8 @@ export interface EnrichedSearchResult {
   score: number;
   rank?: number;
   sources?: string[];
+  matchType?: string;
+  confidence?: 'high' | 'medium' | 'low';
   nodeId?: string;
   name?: string;
   label?: string;

@@ -759,6 +759,52 @@ describe('/api/search search-lane degradation', () => {
     expect(body.results).toHaveLength(1);
     expect(body).not.toHaveProperty('warning');
   });
+
+  it.each([
+    {
+      mode: 'semantic',
+      embedderReady: true,
+      query: 'alpha',
+      expected: { matchType: 'exact_symbol', confidence: 'high' },
+    },
+    {
+      mode: 'semantic',
+      embedderReady: true,
+      query: 'concept lookup',
+      expected: { matchType: 'semantic_vector', confidence: 'high' },
+    },
+    {
+      mode: 'bm25',
+      embedderReady: false,
+      query: 'authentication flow',
+      expected: { matchType: 'bm25_keyword', confidence: 'low' },
+    },
+    {
+      mode: 'hybrid',
+      embedderReady: false,
+      query: 'authentication flow',
+      expected: { matchType: 'bm25_keyword', confidence: 'medium' },
+    },
+  ])(
+    'attaches matchType and confidence in $mode mode (embedderReady=$embedderReady)',
+    async ({ mode, embedderReady, query, expected }) => {
+      mocks.isEmbedderReady.mockReturnValue(embedderReady);
+      if (mode !== 'semantic') {
+        mocks.search.mockResolvedValue({
+          results: [
+            {
+              filePath: 'src/keyword.ts',
+              score: expected.confidence === 'medium' ? 12 : 3,
+              rank: 1,
+            },
+          ],
+          ftsAvailable: true,
+        });
+      }
+      const { body } = await invoke('/api/search', {}, { mode, query });
+      expect(body.results[0]).toMatchObject(expected);
+    },
+  );
 });
 
 describe('GET /api/search FTS warning redaction', () => {
