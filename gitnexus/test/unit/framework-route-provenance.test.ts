@@ -402,6 +402,19 @@ function handler() {} function other() {}`);
     const OPTIONAL = '${route}'; try { app.get(OPTIONAL, handle); } catch {}
     function handle() {}`;
 
+  it.each(['server.ts', 'src/api/server.ts'])(
+    'applies an Express 4 dependency declared only in the root manifest to %s',
+    async (filePath) => {
+      const source = optionalRoute('/items/:id?');
+      expect(
+        await foldedRoutes('{"dependencies":{"express":"^4.21.2"}}', filePath, source),
+      ).toEqual(['/items/:id?']);
+      expect(await foldedRoutes('{"dependencies":{"express":"^5.3.0"}}', filePath, source)).toEqual(
+        [],
+      );
+    },
+  );
+
   // path-to-regexp 0.1.12, the matcher of Express 4, rewrites only `.`, `*` and `/(` in a
   // literal and reads a parameter name as `\w+`, so a non-ASCII literal segment is plain text.
   it.each(['/café/:id?', '/日本/:id?', '/a/ü-é_~/:id?'])(
