@@ -1,4 +1,4 @@
-import type { CaptureMatch, ParsedFile } from 'gitnexus-shared';
+import type { CaptureMatch } from 'gitnexus-shared';
 import type { LanguageProvider } from '../../language-provider.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { assertCloneable } from '../../workers/clone-safety.js';
