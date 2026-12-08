@@ -157,6 +157,7 @@ interface BoundName {
   readonly space: NameSpace;
   /** Absent for a namespace. Multiple declarations may form one partial type. */
   readonly types?: readonly SymbolDefinition[];
+  readonly viaStaticImport?: boolean;
 }
 
 const joinName = (prefix: string, name: string) => (prefix ? prefix + '.' + name : name);
@@ -301,6 +302,8 @@ type Step = { readonly result: BoundName | null | undefined } | undefined;
 /** Lookup is ordered by lexical scope. Once the head binds, a missing member ends lookup. */
 class CsharpConstructorNames {
   private readonly compilations = new Map<Project, Compilation>();
+  /** Paths of nested types by simple name, built on first use. */
+  private readonly nestedPaths = new Map<Compilation, Map<string, string[]>>();
   /** A file whose project membership is unknown may declare any type a lookup misses. */
   private readonly unknownMembership: boolean;
 
@@ -358,6 +361,9 @@ class CsharpConstructorNames {
    * or nothing was found while some file's membership is unknown.
    */
   targets(raw: string, start: NameScope): readonly (readonly SymbolDefinition[])[] | undefined {
+    // A bare name is answered only when a `using static` supplies it; anything else defers.
+    const bare = !/[.:]/u.test(raw);
+    if (bare && !this.seesStaticImport(start)) return undefined;
     const owners = this.ownersOf(start.file);
     if (!owners?.length) return undefined;
     // Inputs the manifests do not show can add or remove a type, so no answer here is certain.
@@ -366,11 +372,45 @@ class CsharpConstructorNames {
     const types = new Map<string, readonly SymbolDefinition[]>();
     for (const owner of owners) {
       const bound = this.lookup(raw, start, owner);
+      if (bare && (!bound?.viaStaticImport || this.nestedElsewhere(raw, bound, owner)))
+        return undefined;
       if (bound === null) return [];
       // One entry per distinct type; compilations that bind the same declarations share it.
       if (bound?.types) types.set(bound.types.map((def) => def.nodeId).join('|'), bound.types);
     }
     return types.size === 0 && this.unknownMembership ? undefined : [...types.values()];
+  }
+
+  private seesStaticImport(start: NameScope): boolean {
+    const isStatic = ({ directive }: DirectiveSite) =>
+      directive.kind === 'namespace' && Boolean(directive.importsMembers);
+    for (let scope: NameScope | undefined = start; scope; scope = scope.parent)
+      if (scope.imports.some(isStatic)) return true;
+    return (this.ownersOf(start.file) ?? []).some((owner) =>
+      this.compilations.get(owner)?.globals.some(isStatic),
+    );
+  }
+
+  /**
+   * Another type nesting the same name may be a base of the caller's class, and an inherited
+   * member outranks a `using static`. Inheritance is not modelled here, so such a name defers.
+   */
+  private nestedElsewhere(name: string, bound: BoundName, owner: Project): boolean {
+    const { local, references } = this.space(owner);
+    return [local, ...references].some((compilation) => {
+      if (!compilation) return false;
+      let nested = this.nestedPaths.get(compilation);
+      if (!nested) {
+        nested = new Map();
+        for (const path of compilation.types.keys()) {
+          if (!compilation.types.has(parentName(path))) continue;
+          const simple = path.slice(path.lastIndexOf('.') + 1);
+          nested.set(simple, [...(nested.get(simple) ?? []), path]);
+        }
+        this.nestedPaths.set(compilation, nested);
+      }
+      return nested.get(canonicalName(name))?.some((path) => path !== bound.path) ?? false;
+    });
   }
 
   private lookup(
@@ -444,7 +484,7 @@ class CsharpConstructorNames {
       if (type === null) return null;
       if (!type?.types) continue;
       if (imported && imported.types !== type.types) return null;
-      imported = type;
+      imported = site.directive.importsMembers ? { ...type, viaStaticImport: true } : type;
     }
     return imported;
   }

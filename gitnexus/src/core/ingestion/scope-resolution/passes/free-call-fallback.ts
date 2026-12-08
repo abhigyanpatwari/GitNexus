@@ -323,12 +323,12 @@ export function emitFreeCallFallback(
           ? options.resolveQualifiedFreeCall(site, parsed, scopes, workspaceIndex, allFilePaths())
           : undefined;
       const constructorTypes =
-        site.callForm === 'constructor' && site.rawQualifiedName !== undefined
+        site.callForm === 'constructor'
           ? options.resolveQualifiedConstructor?.({
               callerParsed: parsed,
               callerScope: site.inScope,
               workspaceParsedFiles: parsedFiles,
-              rawQualifiedName: site.rawQualifiedName,
+              rawQualifiedName: site.rawQualifiedName ?? site.name,
               resolutionConfig: options.resolutionConfig,
             })
           : undefined;
