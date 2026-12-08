@@ -146,7 +146,7 @@ import {
   createFetchWrapperContext,
   type FetchWrapperContext,
 } from '../route-extractors/fetch-wrapper.js';
-import { importsExpressFour } from './typescript/express-route-version.js';
+import { importsExpressFour } from './typescript/workspace-packages.js';
 import { extractFrameworkRouteFacts } from './typescript/framework-constant-paths.js';
 import { resolveProjectFrameworkRouteFacts } from '../route-extractors/framework-route-paths.js';
 import { extractTrpcRoutes, shouldScanForTrpcRoutes } from '../route-extractors/trpc.js';

@@ -1,5 +1,3 @@
-import type { NodeWorkspacePackages } from './workspace-packages.js';
-
 type Version = readonly [number, number, number];
 /** The versions `[lo, hi)`. */
 interface Interval {
@@ -119,17 +117,4 @@ export function declaresExpressFour(manifest: Record<string, unknown>): boolean 
   return (
     versions.length > 0 && versions.every((v) => typeof v === 'string' && rangeIsExpressFour(v))
   );
-}
-
-/** The package of the factory import owns the router, including when a client re-exports it. */
-export function importsExpressFour(file: string, resolutionConfig: unknown): boolean {
-  const config = resolutionConfig as { nodeWorkspacePackages?: NodeWorkspacePackages } | undefined;
-  const packages = config?.nodeWorkspacePackages;
-  if (!packages?.expressFourDirs) return false;
-  let dir = file;
-  for (;;) {
-    const slash = dir.lastIndexOf('/');
-    dir = slash < 0 ? '' : dir.slice(0, slash);
-    if (!dir || packages.packageModules?.has(dir)) return packages.expressFourDirs.has(dir);
-  }
 }

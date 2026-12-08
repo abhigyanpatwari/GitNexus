@@ -19,7 +19,7 @@ import type {
 import { getProviderForFile } from '../../../ingestion/languages/index.js';
 import { extractParsedFile } from '../../../ingestion/scope-extractor-bridge.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
-import { importsExpressFour } from '../../../ingestion/languages/typescript/express-route-version.js';
+import { importsExpressFour } from '../../../ingestion/languages/typescript/workspace-packages.js';
 import { extractFrameworkRouteFacts } from '../../../ingestion/languages/typescript/framework-constant-paths.js';
 import { resolveFrameworkRoutePaths } from '../../../ingestion/route-extractors/framework-route-paths.js';
 import type {

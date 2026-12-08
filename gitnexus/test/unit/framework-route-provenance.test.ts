@@ -14,6 +14,7 @@ import {
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
 import { extractFrameworkRouteFacts } from '../../src/core/ingestion/languages/typescript/framework-constant-paths.js';
 import { resolveFrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-resolver.js';
+import { loadNodeWorkspacePackages } from '../../src/core/ingestion/languages/typescript/workspace-packages.js';
 import {
   declaresExpressFour,
   rangeIsExpressFour,
@@ -469,6 +470,47 @@ function handler() {} function other() {}`);
     ).toBe(false);
     expect(declaresExpressFour({ dependencies: { hono: '^4.0.0' } })).toBe(false);
   });
+
+  const deepDir = Array.from({ length: 25 }, (_, i) => `d${i}`).join('/');
+
+  // Past the 24-level discovery depth the workspace scan is truncated; the manifest nearest to
+  // the file still decides which Express interprets its route paths.
+  it.each([
+    ['a root Express 4 manifest', '^4.21.2', null, ['/items/:id?']],
+    [
+      'a deep Express 4 manifest under a root Express 5',
+      '^5.3.0',
+      '>=4.0.0 <5.0.0',
+      ['/items/:id?'],
+    ],
+    ['a deep Express 5 manifest under a root Express 4', '^4.21.2', '^5.3.0', []],
+  ])(
+    'applies %s to a file beyond the truncated workspace scan',
+    async (_label, rootExpress, deepExpress, expected) => {
+      const root = packages.dir();
+      const filePath = `${deepDir}/server.ts`;
+      mkdirSync(path.join(root, deepDir), { recursive: true });
+      writeFileSync(
+        path.join(root, 'package.json'),
+        JSON.stringify({ dependencies: { express: rootExpress } }),
+      );
+      if (deepExpress) {
+        writeFileSync(
+          path.join(root, deepDir, 'package.json'),
+          JSON.stringify({ dependencies: { express: deepExpress } }),
+        );
+      }
+      const source = optionalRoute('/items/:id?');
+      for (const options of [undefined, { scanFiles: [filePath] }]) {
+        const config = { nodeWorkspacePackages: await loadNodeWorkspacePackages(root, options) };
+        const resolved = typescriptProvider.resolveRouteFacts?.(
+          [{ filePath, facts: facts(source, filePath) }],
+          { resolveImportTargets: () => [], resolutionConfigFor: () => config },
+        );
+        expect(resolved?.map(({ routePath }) => routePath)).toEqual(expected);
+      }
+    },
+  );
 
   // path-to-regexp 0.1.12, the matcher of Express 4, rewrites only `.`, `*` and `/(` in a
   // literal and reads a parameter name as `\w+`, so a non-ASCII literal segment is plain text.
