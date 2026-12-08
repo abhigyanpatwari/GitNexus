@@ -357,6 +357,13 @@ def _finish_with_exited_group(monkeypatch, *, cancel_during_grace, reap_during_g
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux zombie process group")
+def test_unreaped_zombie_group_does_not_need_sigkill():
+    with subprocess.Popen([PYTHON, "-c", "pass"], start_new_session=True) as zombie:
+        os.waitid(os.P_PID, zombie.pid, os.WEXITED | os.WNOWAIT)
+        assert not process_control._kill_remaining_group(zombie.pid, 0.02, None)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux zombie process group")
 def test_exited_parent_with_a_group_awaiting_reaping(monkeypatch):
     result, signals = _finish_with_exited_group(monkeypatch, cancel_during_grace=False, reap_during_grace=True)
     assert result.ok

@@ -239,6 +239,115 @@ def _group_exists(pgid: int) -> bool:
     return True
 
 
+_PROC_ROOT = Path("/proc")
+
+
+def _parse_proc_stat(stat_text: str) -> tuple[str, int] | None:
+    """Return `(state, pgrp)` from a Linux `/proc/<pid>/stat` line, or `None`."""
+    rparen = stat_text.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat_text[rparen + 1 :].split()
+    if len(fields) < 3:
+        return None
+    try:
+        return fields[0], int(fields[2])
+    except ValueError:
+        return None
+
+
+def _read_proc_stat(stat_path: Path) -> tuple[str, int] | None | Literal["missing"]:
+    try:
+        raw = stat_path.read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return "missing"
+    except OSError:
+        return None
+    return _parse_proc_stat(raw)
+
+
+def _task_group_has_non_zombie(proc_entry: Path) -> bool | None | Literal["missing"]:
+    """Inspect `/proc/<pid>/task/*/stat` for any non-zombie thread."""
+    try:
+        task_entries = list(os.scandir(proc_entry / "task"))
+    except (FileNotFoundError, ProcessLookupError):
+        return "missing"
+    except OSError:
+        return None
+
+    saw_zombie_task = False
+    for task_entry in task_entries:
+        if not task_entry.name.isdigit():
+            continue
+        parsed = _read_proc_stat(Path(task_entry.path) / "stat")
+        if parsed == "missing":
+            continue
+        if parsed is None:
+            return None
+        if parsed[0] != "Z":
+            return True
+        saw_zombie_task = True
+    return False if saw_zombie_task else "missing"
+
+
+def _proc_group_member_liveness(entry: Path, pgid: int) -> bool | None | Literal["missing"]:
+    parsed = _read_proc_stat(entry / "stat")
+    if parsed is None or parsed == "missing":
+        return parsed
+    state, pgrp = parsed
+    if pgrp != pgid:
+        return "missing"
+    if state != "Z":
+        return True
+    return _task_group_has_non_zombie(entry)
+
+
+def _scan_proc_group(pgid: int, proc_root: Path) -> frozenset[int] | bool | None:
+    """One pass over `/proc`: ``True`` for any non-zombie member of ``pgid``,
+    the pids of its zombie members when only zombies were seen, ``None`` when
+    the pass is inconclusive (unreadable entries, or no member seen at all).
+    """
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return None
+
+    zombies: set[int] = set()
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        live = _proc_group_member_liveness(Path(entry.path), pgid)
+        if live == "missing":
+            continue
+        if live is not False:
+            return live
+        zombies.add(int(entry.name))
+    return frozenset(zombies) if zombies else None
+
+
+def _classify_proc_group_liveness(pgid: int, *, proc_root: Path = _PROC_ROOT) -> bool | None:
+    """Inspect Linux `/proc` to tell live/stopped members from zombie-only groups.
+
+    Returns ``True`` if any non-zombie process or task in ``pgid`` exists,
+    ``False`` if the group provably holds only zombies (``'Z'``), or ``None``
+    if liveness is uncertain.
+
+    A directory listing is a snapshot: a member forked while it is being read
+    is not in it, and its parent may be a zombie by the time it is read. So a
+    single zombie-only pass proves nothing. Zombies cannot fork, though: when
+    a second listing shows no member beyond the zombies of the first, no live
+    member existed in between. Anything else in the second pass (a live
+    member, a zombie the first pass did not see) is not zombie-only.
+    """
+    first = _scan_proc_group(pgid, proc_root)
+    if not isinstance(first, frozenset):
+        return first
+    second = _scan_proc_group(pgid, proc_root)
+    if not isinstance(second, frozenset):
+        return second
+    return False if second <= first else None
+
+
 def _kill_remaining_group(pgid: int, reap_grace: float, cancel_event: threading.Event | None) -> bool:
     """Return whether the exited leader's process group needed SIGKILL."""
     if sys.platform == "linux":
@@ -254,6 +363,9 @@ def _kill_remaining_group(pgid: int, reap_grace: float, cancel_event: threading.
             if remaining <= 0 or (cancel_event is not None and cancel_event.is_set()):
                 break
             time.sleep(min(0.02, remaining))
+        # An unreaped group can still accept signals after every member exited.
+        if _classify_proc_group_liveness(pgid) is False:
+            return False
     os.killpg(pgid, signal.SIGKILL)
     return True
 
