@@ -41,6 +41,8 @@ export interface BarrierEffects {
   readonly simpleCondition?: true;
   readonly writes?: readonly BarrierWrite[];
   readonly aliases?: readonly BarrierAlias[];
+  /** Escaped string-literal subscript keys in the statement text, each with the name it denotes. */
+  readonly keys?: ReadonlyArray<readonly [literal: string, name: string]>;
 }
 
 export interface StatementValueFacts {

@@ -276,6 +276,28 @@ function collectAliases(
   }
 }
 
+/**
+ * Subscript keys written as a string literal with an escape, paired with the
+ * name they denote. Nested functions are included: a literal's name does not
+ * depend on where it stands.
+ */
+function escapedKeys(statement: SyntaxNode, operands: Operands): [string, string][] {
+  const keys = new Map<string, string>();
+  for (const escape of statement.descendantsOfType('escape_sequence')) {
+    const literal = escape.parent;
+    const subscript = literal?.parent;
+    if (
+      literal?.type !== 'string' ||
+      subscript?.type !== 'subscript_expression' ||
+      subscript.childForFieldName('index')?.id !== literal.id
+    )
+      continue;
+    const name = operands.key(literal);
+    if (name !== undefined) keys.set(literal.text, name);
+  }
+  return [...keys];
+}
+
 /** Collect operand identities while the statement AST and lexical binding table are available. */
 export function readBarrierEffects(
   statement: SyntaxNode,
@@ -337,10 +359,12 @@ export function readBarrierEffects(
   }
   visit(statement);
   const condition = simpleCondition(statement);
-  if (!condition && !aliases.length && !writes.length) return undefined;
+  const keys = escapedKeys(statement, operands);
+  if (!condition && !aliases.length && !writes.length && !keys.length) return undefined;
   return {
     ...(condition ? { simpleCondition: true } : {}),
     ...(aliases.length ? { aliases } : {}),
     ...(writes.length ? { writes } : {}),
+    ...(keys.length ? { keys } : {}),
   };
 }

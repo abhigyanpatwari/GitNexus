@@ -1441,15 +1441,35 @@ export function subjectBindingAssignedOnValidatedPath(
   return false;
 }
 
+/** A lone string-literal key without escapes: its text is the property name. */
+const UNESCAPED_STRING_KEY = String.raw`(?:'[^'\\\]]*'|"[^"\\\]]*")`;
+/** Bounds the pattern. A block with more escaped keys keeps the conservative reading. */
+const MAX_DECODED_KEYS = 32;
+
+/** Escaped literal keys of the block that the provider read as a name other than `prop`. */
+function keysNamingOtherProperties(
+  block: FunctionCfg['blocks'][number],
+  prop: string,
+): readonly string[] {
+  const keys = new Set<string>();
+  for (const statement of block.statements ?? []) {
+    for (const [literal, name] of statement.refinement?.barrier?.keys ?? []) {
+      if (name !== prop) keys.add(literal);
+    }
+  }
+  return keys.size > MAX_DECODED_KEYS ? [] : [...keys];
+}
+
 /**
- * True when a validated member property is assigned on the controller's
- * validated branch *before* the sink (`req.body = …` then `exec(req.body)`).
- * Matches the *receiver binding* plus property (`req.body =`), not a bare
- * `.body =` on a different object. In the sink block, compares assign vs
- * *this* sink-call position in `block.text` (not the first call).
+ * Earliest index of a member assign / update / destructure write in `text`.
+ * `otherKeys` are bracket keys, as written, known to name another property.
  */
-/** Earliest index of a member assign / update / destructure write in `text`. */
-function memberPropertyWriteIndex(text: string, receiver: string, prop: string): number {
+function memberPropertyWriteIndex(
+  text: string,
+  receiver: string,
+  prop: string,
+  otherKeys: readonly string[],
+): number {
   const escapedProp = escapeRegExpLiteral(prop);
   const escapedRecv = escapeRegExpLiteral(receiver);
   // Identifier start boundary — not `\b`, which fails before `$`-prefixed
@@ -1457,8 +1477,10 @@ function memberPropertyWriteIndex(text: string, receiver: string, prop: string):
   // assignments (`+=`, `||=`, …) and updates (`req.body++` / `++req.body`).
   // A computed key other than an unescaped lone string literal (`req[k]`,
   // `req[`body`]`, `req["\x62ody"]`, `req['\u0062ody']`) may name `prop`, so
-  // it counts as a write of it too (under-kill).
-  const computedKey = String.raw`\[(?!\s*(?:'[^'\\\]]*'|"[^"\\\]]*")\s*\])[^\]]*\]`;
+  // it counts as a write of it too (under-kill), unless the provider read the
+  // escaped literal as another name.
+  const literalKey = [UNESCAPED_STRING_KEY, ...otherKeys.map(escapeRegExpLiteral)].join('|');
+  const computedKey = String.raw`\[(?!\s*(?:${literalKey})\s*\])[^\]]*\]`;
   const memberAccess = String.raw`(\.${escapedProp}|\[\s*(?:'${escapedProp}'|"${escapedProp}")\s*\]|${computedKey})`;
   const member = String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*${memberAccess}`;
   const assignRe = new RegExp(String.raw`${member}\s*${ASSIGN_OP}`);
@@ -1480,6 +1502,13 @@ function memberPropertyWriteIndex(text: string, receiver: string, prop: string):
   return idxs.length === 0 ? -1 : Math.min(...idxs);
 }
 
+/**
+ * True when a validated member property is assigned on the controller's
+ * validated branch *before* the sink (`req.body = …` then `exec(req.body)`).
+ * Matches the *receiver binding* plus property (`req.body =`), not a bare
+ * `.body =` on a different object. In the sink block, compares assign vs
+ * *this* sink-call position in `block.text` (not the first call).
+ */
 export function memberPropertyAssignedOnValidatedPath(
   cfg: FunctionCfg,
   index: BarrierGuardIndex,
@@ -1494,7 +1523,12 @@ export function memberPropertyAssignedOnValidatedPath(
   for (const blockIndex of validatedRegionBlocks(index, controller)) {
     const block = cfg.blocks[blockIndex];
     if (!block?.text) continue;
-    const assignIdx = memberPropertyWriteIndex(block.text, receiver, prop);
+    const assignIdx = memberPropertyWriteIndex(
+      block.text,
+      receiver,
+      prop,
+      keysNamingOtherProperties(block, prop),
+    );
     if (assignIdx < 0) continue;
     if (block.index === sinkPoint.blockIndex) {
       // Before/inside the sink call, or after it when the block can re-enter.

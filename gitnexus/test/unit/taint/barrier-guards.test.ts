@@ -89,6 +89,20 @@ const MECH: SourceSinkSanitizerSpec = {
   sanitizers: [],
 };
 
+function withoutBarrierEffects(cfg: FunctionCfg, onlyEscapedKeys: boolean): FunctionCfg {
+  return {
+    ...cfg,
+    blocks: cfg.blocks.map((block) => ({
+      ...block,
+      statements: block.statements?.map((statement) =>
+        statement.refinement && (!onlyEscapedKeys || statement.refinement.barrier?.keys)
+          ? { ...statement, refinement: { ...statement.refinement, barrier: undefined } }
+          : statement,
+      ),
+    })),
+  };
+}
+
 function analyze(
   code: string,
   fnIndex = 0,
@@ -101,6 +115,8 @@ function analyze(
     mech?: SourceSinkSanitizerSpec;
     /** Skip auto-appending a resolved isValidHostName body. */
     omitHostValidator?: boolean;
+    /** Drop the provider's operand facts: from every statement, or only where an escaped key was read. */
+    omitBarrierEffects?: 'all' | 'escaped-keys';
   },
 ) {
   // Mechanics tests that call isValidHostName need a proven alphabet body so
@@ -113,7 +129,10 @@ function analyze(
       ? code
       : `${code}\n${HOST_VALIDATOR}`;
   const cfgs = cfgsOf(source);
-  const cfg = cfgs[fnIndex] ?? cfgOf(source, fnIndex);
+  const evaluated = cfgs[fnIndex] ?? cfgOf(source, fnIndex);
+  const cfg = opts?.omitBarrierEffects
+    ? withoutBarrierEffects(evaluated, opts.omitBarrierEffects === 'escaped-keys')
+    : evaluated;
   expect(hasTaintSafeSites(cfg)).toBe(true);
   const defUse = computeReachingDefs(cfg);
   const imports = importsFor(source);
@@ -822,6 +841,8 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     'req[ "body" ] = req.query;',
     'req["oth\\x65r"] = req.query;\nreq.body = req.query;',
     '({ x: req["\\x62ody"] } = req);',
+    // A nested function is read as text. Its escaped key still names `body`.
+    '[1].forEach(() => { req["\\x62ody"] = req.query; });',
   ])('does not suppress after a computed or matching escaped member write (%s)', (write) => {
     const { flows } = analyze(`
       function f(req: any, k: string) {
@@ -834,6 +855,30 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills).toHaveLength(0);
   });
 
+  describe.each(['all', 'escaped-keys'] as const)('without the %s operand facts', (omitted) => {
+    it.each([
+      ['req["\\x62ody"] = req.query;', 1],
+      ["req['\\u0062ody'] = req.query;", 1],
+      // Only its decoded name proves that this key is another property.
+      ['req["oth\\x65r"] = req.query;', 1],
+      ['[1].forEach(() => { req["oth\\x65r"] = req.query; });', 1],
+      ["req['other'] = req.query;", 0],
+    ])('reads an escaped key as a possible write (%s)', (write, found) => {
+      const { flows } = analyze(
+        `
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        ${write}
+        exec(req.body);
+      }
+    `,
+        0,
+        { omitBarrierEffects: omitted },
+      );
+      expect(flows.findings).toHaveLength(found);
+    });
+  });
+
   it.each([
     "req['other'] = req.query;",
     'req[ "other" ] = req.query;',
@@ -844,6 +889,7 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     'req["oth\\\ner"] = req.query;',
     'req["a]b"] = req.query;',
     '({ x: req["oth\\x65r"] } = req);',
+    '[1].forEach(() => { req["oth\\x65r"] = req.query; });',
   ])('still suppresses after a bracket write to a different constant property (%s)', (write) => {
     const { flows } = analyze(`
       function f(req: any) {

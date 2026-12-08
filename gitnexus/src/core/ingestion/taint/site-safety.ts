@@ -58,7 +58,21 @@ function safeEffects(value: BarrierEffects, count: number, siteCount: number): b
   const validBinding = (b: number) => Number.isInteger(b) && b >= 0 && b < count;
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   if (value.simpleCondition !== undefined && value.simpleCondition !== true) return false;
-  const { aliases, writes, calls } = value;
+  const { aliases, writes, calls, keys } = value;
+  if (
+    keys !== undefined &&
+    !(
+      Array.isArray(keys) &&
+      keys.every(
+        (key) =>
+          Array.isArray(key) &&
+          key.length === 2 &&
+          typeof key[0] === 'string' &&
+          typeof key[1] === 'string',
+      )
+    )
+  )
+    return false;
   if (
     calls !== undefined &&
     !(
