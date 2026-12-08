@@ -163,6 +163,9 @@ ${unboundCallableQuery('declaration.function')}
 ;; \`function*(){}\` as an EXPRESSION. Absent from this list before #2701, so it
 ;; was not a scope at all and \`this\` inside one read as the enclosing method's.
 (generator_function type_parameters: (type_parameters)? @scope.type-parameters) @scope.function @receiver-owner.this
+;; ES2022 class static initialization blocks (§15.7.3.3): isolate \`var\` and
+;; bind their own (class-static) \`this\` without creating a named callable node.
+(class_static_block) @scope.function @receiver-owner.this
 
 ;; Object literals (the { ... } value expression, NOT object_type or
 ;; object_pattern) get their own scope boundary. Without it, a

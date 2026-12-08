@@ -760,6 +760,15 @@ export interface NameClaim {
    * invokes: the language resolves callees in a namespace it is not part of.
    * A lookup made for a callee (`NameLookupOptions.callee`) does not see it. */
   readonly neverCallee?: boolean;
+  /** Set on a `blocked` claim when two or more bindings of the name compete
+   * and the provider declined to pick a winner. Marks a barrier, not a missing
+   * binding: a call it blocks had a real target the index cannot name. */
+  readonly competing?: boolean;
+  /** With `competing`: the source-side names the competing imports bind, when
+   * they differ from the local spelling (`from m import f as g` binds `g` to
+   * `f`). A dropped call is attributed to these as well as to the local name,
+   * so a query on `f` sees the lost caller. */
+  readonly competingTargets?: readonly string[];
   readonly inactive?: 'blocked' | 'outer' | 'module';
   readonly redirect?: 'module' | 'enclosing-function';
 }
@@ -779,6 +788,9 @@ export interface ScopeLookupPolicy {
   readonly skipFromChildren?: boolean;
   /** Child execution is deferred, so source order in parents cannot imply a TDZ. */
   readonly deferParentActivation?: boolean;
+  /** True when this scope owns its receiver as a class-level (static) reference
+   *  to its enclosing class rather than an unbound call-site receiver. */
+  readonly ownsClassStaticReceiver?: boolean;
 }
 
 export interface NameLookupOptions {
