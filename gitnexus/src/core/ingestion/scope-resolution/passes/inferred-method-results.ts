@@ -80,6 +80,7 @@ export function inferredMethodResultsForFile(scopes: ScopeResolutionIndexes, par
     scope: ScopeId,
     range: Range | undefined,
     outerSelector?: Range,
+    onRejected?: () => void,
   ): MethodResultLookup | undefined => {
     if (!range) return undefined;
     return (method, name) => {
@@ -88,7 +89,10 @@ export function inferredMethodResultsForFile(scopes: ScopeResolutionIndexes, par
       let found = false;
       for (const call of byName.get(key(scope, name)) ?? []) {
         if (!isCallInReceiver(call, range, outerSelector)) continue;
-        if (!result.acceptsCall(call, method, parsed.filePath)) return undefined;
+        if (!result.acceptsCall(call, method, parsed.filePath)) {
+          onRejected?.();
+          return undefined;
+        }
         found = true;
       }
       return found ? result.origin : undefined;

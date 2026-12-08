@@ -22,6 +22,7 @@ import {
   walkNamedTree,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import { splitImportStatement } from './import-decomposer.js';
 import { expandPythonScopeMatches, getPythonParser, pythonScopeQueryMatches } from './query.js';
 import {
@@ -31,6 +32,7 @@ import {
   type NotebookLineSegment,
 } from '../../ipynb-extractor.js';
 import {
+  isPythonDelegatedCall,
   synthesizeConstructorFieldTypeBindings,
   synthesizeReceiverTypeBinding,
 } from './receiver-binding.js';
@@ -46,6 +48,7 @@ import { applyPythonLexicalBindings } from './lexical-bindings.js';
 import { isPythonTypeAnnotation, pythonAttributeAccessKinds } from './attribute-references.js';
 import {
   beginPythonSubtypeDispatchCapture,
+  recordPythonChainedArguments,
   recordPythonSimplePositionalCall,
   recordPythonSubtypeMethodShape,
 } from './subtype-dispatch.js';
@@ -150,6 +153,7 @@ export function emitPythonScopeCaptures(
 
   const out: CaptureMatch[] = [];
   const dependsCalleeSites = new Set<string>();
+  const resultCalls = resultProducingMembers(tree.rootNode);
 
   for (const captures of expandPythonScopeMatches(rawMatches)) {
     // Group captures by their tag name. Tree-sitter strips the leading
@@ -187,7 +191,7 @@ export function emitPythonScopeCaptures(
       continue;
     }
 
-    recordPythonSubtypeCallShape(grouped, nodeMap, filePath, subtypeLineMapper);
+    recordPythonSubtypeCallShape(grouped, nodeMap, resultCalls, filePath, subtypeLineMapper);
 
     const assignedNode = nodeMap['@declaration.variable'];
     if (assignedNode !== undefined) {
@@ -429,6 +433,7 @@ function remapCaptureMatch(
 function recordPythonSubtypeCallShape(
   grouped: Record<string, Capture>,
   nodeMap: Readonly<Record<string, SyntaxNode>>,
+  resultCalls: ReadonlySet<number>,
   filePath: string,
   mapLine?: (line: number) => number,
 ): void {
@@ -448,24 +453,45 @@ function recordPythonSubtypeCallShape(
   const args = argumentList.namedChildren.filter(
     (child): child is SyntaxNode => child !== null && child.type !== 'comment',
   );
-  if (
-    args.some(
-      (arg) =>
-        arg.type === 'list_splat' ||
-        arg.type === 'dictionary_splat' ||
-        arg.type === 'keyword_argument',
-    )
-  ) {
-    return;
+  if (args.some((arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat')) return;
+  const selector = callTag === '@reference.call.member' ? nodeMap['@reference.name'] : undefined;
+  const keywords = args.filter((arg) => arg.type === 'keyword_argument');
+  if (selector && resultCalls.has(callNode.id)) {
+    recordPythonChainedArguments(filePath, selector, args.length, keywords, mapLine);
   }
+  if (!keywords.length) {
+    recordPythonSimplePositionalCall(filePath, callNode, args.length, mapLine, selector);
+  }
+}
 
-  recordPythonSimplePositionalCall(
-    filePath,
-    callNode,
-    args.length,
-    mapLine,
-    callTag === '@reference.call.member' ? nodeMap['@reference.name'] : undefined,
-  );
+/** A call receiver, an assigned value, or the expression in a return statement. */
+function resultExpression(context: SyntaxNode): SyntaxNode | null {
+  switch (context.type) {
+    case 'call': {
+      const callee = context.childForFieldName('function');
+      return callee?.type === 'attribute' ? callee.childForFieldName('object') : null;
+    }
+    case 'assignment':
+      return context.childForFieldName('left')?.type === 'identifier'
+        ? context.childForFieldName('right')
+        : null;
+    default:
+      return context.firstNamedChild;
+  }
+}
+
+/** Each `.parent` lookup walks from the root. Collect producer calls from their consumers
+ * once so a chain uses linear time even when it contains thousands of member calls. */
+function resultProducingMembers(root: SyntaxNode): ReadonlySet<number> {
+  const calls = new Set<number>();
+  for (const context of root.descendantsOfType(['call', 'assignment', 'return_statement'])) {
+    const value = resultExpression(context);
+    if (!value) continue;
+    const call = unwrapTransparentReceiver(value);
+    if (call.type !== 'call' || call.childForFieldName('function')?.type !== 'attribute') continue;
+    if (context.type !== 'return_statement' || isPythonDelegatedCall(call)) calls.add(call.id);
+  }
+  return calls;
 }
 
 /**

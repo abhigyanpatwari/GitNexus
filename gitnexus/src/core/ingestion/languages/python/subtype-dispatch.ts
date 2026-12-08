@@ -1,4 +1,16 @@
-import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
+import {
+  makeScopeId,
+  type ParsedFile,
+  type ReferenceSite,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
+import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import {
+  findClassBindingInScope,
+  findReceiverTypeBinding,
+} from '../../scope-resolution/scope/walkers.js';
+import { pythonArityCompatibility } from './arity.js';
+import { lookupOwnedMembersByOwner } from '../../model/owned-members-lookup.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   registerInferredMethodResult,
@@ -21,6 +33,12 @@ type MethodResultTuple =
   | PositionTuple
   | readonly [number, number, Exclude<MethodResultOrigin, 'receiver'>];
 type CallShapeTuple = readonly [line: number, column: number, positionalCount: number];
+type ChainedArguments = readonly [
+  line: number,
+  column: number,
+  count: number,
+  ...keywords: string[],
+];
 type CapacityTuple = readonly [line: number, column: number, capacity: number];
 type LineMapper = (line: number) => number;
 
@@ -33,6 +51,7 @@ export interface PythonSubtypeDispatchSideChannel {
   readonly kind: 'python-subtype-dispatch';
   readonly simplePositionalCalls: readonly CallShapeTuple[];
   readonly memberPositionalCalls?: readonly CallShapeTuple[];
+  readonly chainedArguments?: readonly ChainedArguments[];
   readonly receiverReturnMethods?: readonly MethodResultTuple[];
   readonly positionalCapacities: readonly CapacityTuple[];
 }
@@ -40,6 +59,8 @@ export interface PythonSubtypeDispatchSideChannel {
 const simplePositionalCallsByFile = new Map<string, Map<string, number>>();
 const memberPositionalCallsByFile = new Map<string, Map<string, number>>();
 const receiverReturnMethodsByFile = new Map<string, Map<string, MethodResultOrigin>>();
+const chainedArgumentsByFile = new Map<string, Map<string, ChainedArguments>>();
+const chainedArgumentsBySite = new WeakMap<ReferenceSite, ChainedArguments>();
 const positionalCapacitiesByFile = new Map<string, Map<string, number>>();
 
 /** Shared by every Python capture side channel so capture and replay key
@@ -55,8 +76,28 @@ const nodePosition = (node: SyntaxNode, mapLine?: LineMapper): PositionTuple => 
 export function beginPythonSubtypeDispatchCapture(filePath: string): void {
   simplePositionalCallsByFile.delete(filePath);
   memberPositionalCallsByFile.delete(filePath);
+  chainedArgumentsByFile.delete(filePath);
   receiverReturnMethodsByFile.delete(filePath);
   positionalCapacitiesByFile.delete(filePath);
+}
+
+function storeChainedArguments(filePath: string, fact: ChainedArguments): void {
+  const calls = chainedArgumentsByFile.get(filePath) ?? new Map<string, ChainedArguments>();
+  calls.set(positionKey(fact[0], fact[1]), fact);
+  chainedArgumentsByFile.set(filePath, calls);
+}
+
+/** Fixed argument lists on a chained producer can prove its invocation inapplicable. */
+export function recordPythonChainedArguments(
+  filePath: string,
+  selector: SyntaxNode,
+  count: number,
+  keywords: readonly SyntaxNode[],
+  mapLine?: LineMapper,
+): void {
+  const names = keywords.map((arg) => arg.childForFieldName('name')?.text.normalize('NFKC') ?? '');
+  if (names.some((name) => !name)) return;
+  storeChainedArguments(filePath, [...nodePosition(selector, mapLine), count, ...names]);
 }
 
 /** Record calls whose arguments are all ordinary positional expressions. */
@@ -203,18 +244,26 @@ export function collectPythonSubtypeDispatchSideChannel(
   const callSites = snapshotCounts(simplePositionalCallsByFile);
   const memberCalls = snapshotCounts(memberPositionalCallsByFile);
   const capacities = snapshotCounts(positionalCapacitiesByFile);
+  const chainedArguments = [...(chainedArgumentsByFile.get(filePath)?.values() ?? [])];
   const receiverReturnMethods: MethodResultTuple[] = [];
   for (const [key, origin] of receiverReturnMethodsByFile.get(filePath) ?? []) {
     const position = parsePositionKey(key);
     if (position)
       receiverReturnMethods.push(origin === 'receiver' ? position : [...position, origin]);
   }
-  if (!callSites.length && !capacities.length && !receiverReturnMethods.length) return undefined;
+  if (
+    !callSites.length &&
+    !capacities.length &&
+    !receiverReturnMethods.length &&
+    !chainedArguments.length
+  )
+    return undefined;
   return {
     kind: 'python-subtype-dispatch',
     simplePositionalCalls: callSites,
     ...(receiverReturnMethods.length ? { receiverReturnMethods } : {}),
     ...(memberCalls.length > 0 ? { memberPositionalCalls: memberCalls } : {}),
+    ...(chainedArguments.length ? { chainedArguments } : {}),
     positionalCapacities: capacities,
   };
 }
@@ -248,6 +297,11 @@ export function applyPythonSubtypeDispatchSideChannel(parsed: ParsedFile): void 
   restoreCounts(data.simplePositionalCalls, simplePositionalCallsByFile);
   if (Array.isArray(data.memberPositionalCalls))
     restoreCounts(data.memberPositionalCalls, memberPositionalCallsByFile);
+  if (Array.isArray(data.chainedArguments)) {
+    for (const fact of data.chainedArguments) {
+      if (validChainedArguments(fact)) storeChainedArguments(parsed.filePath, fact);
+    }
+  }
   restoreMethodResults(parsed.filePath, data.receiverReturnMethods);
   restoreCounts(data.positionalCapacities, positionalCapacitiesByFile);
 }
@@ -276,6 +330,15 @@ function validPosition(value: readonly number[]): value is PositionTuple {
   );
 }
 
+function validChainedArguments(value: unknown): value is ChainedArguments {
+  return (
+    Array.isArray(value) &&
+    validCallShape(value.slice(0, 3)) &&
+    value.length <= value[2] + 3 &&
+    value.slice(3).every((name) => typeof name === 'string' && name.length > 0)
+  );
+}
+
 function validCallShape(value: readonly number[]): value is CallShapeTuple {
   return validPosition(value.slice(0, 2)) && Number.isInteger(value[2]) && value[2]! >= 0;
 }
@@ -297,6 +360,18 @@ function pythonMethodResultOrigin(method: SymbolDefinition): MethodResultOrigin 
   return receiverReturnMethodsByFile.get(method.filePath)?.get(positionKey(at.line, at.column));
 }
 
+function indexChainedArguments(file: ParsedFile): void {
+  for (const site of file.referenceSites) {
+    if (site.kind !== 'call' || !site.nameRange) continue;
+    const at = site.nameRange;
+    const fact = chainedArgumentsByFile
+      .get(file.filePath)
+      ?.get(positionKey(at.startLine, at.startCol));
+    if (fact) chainedArgumentsBySite.set(site, fact);
+    else chainedArgumentsBySite.delete(site);
+  }
+}
+
 /** Snapshot call evidence for this resolution run, then register only proven method declarations. */
 export function registerPythonImplicitMethodResults(
   files: readonly ParsedFile[],
@@ -304,6 +379,7 @@ export function registerPythonImplicitMethodResults(
 ): void {
   const calls = new Map<string, Map<string, number>>();
   for (const file of files) {
+    indexChainedArguments(file);
     const sites = memberPositionalCallsByFile.get(file.filePath);
     if (sites) calls.set(file.filePath, sites);
     for (const method of file.localDefs) {
@@ -334,3 +410,84 @@ export function pythonSubtypePositionalCapacity(candidate: SymbolDefinition): nu
     .get(candidate.filePath)
     ?.get(positionKey(position.line, position.column));
 }
+
+/** Restrict rejection to access through an instance: Class.method(instance) has a different signature. */
+function boundProducerReceiver(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const receiver = site.explicitReceiver?.name;
+  if (!receiver) return false;
+  const open = receiver.indexOf('(');
+  if (open !== -1 && receiver.endsWith(')')) {
+    const callee = receiver.slice(0, open).trim();
+    if (callee === 'super') return true;
+    return (
+      findClassBindingInScope(site.inScope, callee, scopes, undefined, {
+        purpose: 'value',
+        position: site.atRange,
+        uniqueQualifiedNameFallback: false,
+      })?.nodeId === owner.nodeId
+    );
+  }
+  const binding = findReceiverTypeBinding(site.inScope, receiver, scopes, {
+    position: site.atRange,
+  });
+  if (!binding || binding.declaredSpelling !== undefined) return false;
+  return INSTANCE_BINDINGS.has(binding.source);
+}
+
+const INSTANCE_BINDINGS = new Set(['constructor-inferred', 'annotation', 'parameter-annotation']);
+
+function chainedArgumentRejection(
+  method: SymbolDefinition,
+  args: ChainedArguments,
+  scopes: ScopeResolutionIndexes,
+): string | undefined {
+  const [, , count, ...keywords] = args;
+  const capacity = pythonSubtypePositionalCapacity(method);
+  if (
+    capacity === undefined ||
+    method.requiredParameterCount === undefined ||
+    method.parameterCount === undefined
+  )
+    return undefined;
+  if (pythonArityCompatibility(method, { arity: count }) === 'incompatible') {
+    return `The bound signature accepts ${method.requiredParameterCount} to ${method.parameterCount} arguments and received ${count}.`;
+  }
+  if (count - keywords.length > capacity)
+    return `The bound signature accepts at most ${capacity} positional arguments.`;
+  if (!method.declarationRange || !keywords.length) return undefined;
+  const scope = scopes.scopeTree.getScope(
+    makeScopeId({ filePath: method.filePath, range: method.declarationRange, kind: 'Function' }),
+  );
+  if (!scope?.lexicalNames) return undefined;
+  const names = new Set([...scope.lexicalNames].map((name) => name.normalize('NFKC')));
+  const unknown = keywords.find((name) => !names.has(name));
+  if (unknown) return `The bound signature has no keyword parameter named ${unknown}.`;
+}
+
+/** An impossible producer cannot contribute a CALLS edge or type the next call. */
+export const resolvePythonChainedMember: ScopeResolver['resolveReceiverMember'] = (
+  owner,
+  name,
+  site,
+  scopes,
+  model,
+  excludeMember,
+) => {
+  const args = chainedArgumentsBySite.get(site);
+  if (!args || !boundProducerReceiver(owner, site, scopes)) return undefined;
+  for (const id of new Set([owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)])) {
+    const members = lookupOwnedMembersByOwner(model, id, name);
+    const [method] = members;
+    if (!method) continue;
+    if (members.length !== 1 || method.type !== 'Method' || excludeMember?.(method))
+      return undefined;
+    if (!method.untypedReturnKind && !/^super\s*\(/u.test(site.explicitReceiver?.name ?? ''))
+      return undefined;
+    const detail = chainedArgumentRejection(method, args, scopes);
+    return detail ? { kind: 'inapplicable', candidateIds: [method.nodeId], detail } : undefined;
+  }
+};

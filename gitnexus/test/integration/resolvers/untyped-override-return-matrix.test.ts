@@ -353,6 +353,28 @@ def use_saved(): return Saved().step().run()
     ]) {
       expectDeclined(result, calls, caller);
     }
+    for (const caller of ['use_invalid_positional', 'use_invalid_keyword']) {
+      expectDeclined(result, calls, caller, 'step', 'overload-inapplicable');
+    }
+    expectCallsClassMethod(result, calls, 'use_invalid_delegation', 'Missing', 'step');
+    const delegated = calls.find(
+      (edge) => edge.source === 'use_invalid_delegation' && edge.target === 'step',
+    );
+    const method = delegated && result.graph.getNode(delegated.rel.targetId);
+    if (!method || method.properties.startLine === undefined)
+      throw new Error('Missing.step was not found');
+    expect(
+      calls.filter((edge) => edge.rel.sourceId === method.id && edge.target === 'step'),
+    ).toEqual([]);
+    expect(result.resolutionOutcomes).toContainEqual(
+      expect.objectContaining({
+        kind: 'suppressed',
+        reason: 'overload-inapplicable',
+        name: 'step',
+        filePath: method.properties.filePath,
+        range: expect.objectContaining({ startLine: method.properties.startLine + 1 }),
+      }),
+    );
   });
 
   it('Python requires a callable initializer for a fresh declaring-class result', async () => {
@@ -383,6 +405,30 @@ def use_fresh_optional(): return Optional(1).step().run()
     expectCallsClassMethod(result, calls, 'use_fresh_optional', 'Optional', 'run');
     expectDeclined(result, calls, 'use_fresh_required');
     expectDeclined(result, calls, 'use_inherited_required');
+  });
+
+  it('Python checks a bound producer before its result is assigned to a local', async () => {
+    const { result, calls } = await runCase({
+      'app.py': `class Base:
+    def step(self): return self
+    def done(self): return "Base.done"
+
+class Child(Base):
+    def done(self): return "Child.done"
+
+def assigned_extra_argument():
+    value = Base().step(42)
+    return value.done()
+
+def assigned_bound():
+    value = Child().step()
+    return value.done()
+`,
+    });
+    expectDeclined(result, calls, 'assigned_extra_argument', 'step', 'overload-inapplicable');
+    expectDeclined(result, calls, 'assigned_extra_argument', 'done');
+    expectCallsClassMethod(result, calls, 'assigned_bound', 'Base', 'step');
+    expectCallsClassMethod(result, calls, 'assigned_bound', 'Child', 'done');
   });
 
   it('TypeScript: stops at untyped/async overrides, preserves this, alias, else-branch, and super.step()', async () => {

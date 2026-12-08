@@ -34,6 +34,7 @@ import {
 } from './index.js';
 import {
   registerPythonImplicitMethodResults,
+  resolvePythonChainedMember,
   pythonSubtypeCallPositionalCount,
   pythonSubtypePositionalCapacity,
 } from './subtype-dispatch.js';
@@ -142,6 +143,9 @@ const pythonScopeResolver: ScopeResolver = {
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
 
   applyCaptureSideChannel: applyPythonCaptureSideChannel,
+
+  resolveReceiverMember: resolvePythonChainedMember,
+  receiverMemberLookupCoversAllCalls: true,
 
   isSuperReceiver: (text) => /^super\s*\(/.test(text),
 

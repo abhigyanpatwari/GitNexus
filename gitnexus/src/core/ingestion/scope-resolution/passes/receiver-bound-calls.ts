@@ -3149,7 +3149,9 @@ function emitReceiverBoundCallsInPass(
         const called = invokedMemberBinding(typeRef);
         const invoked = methodResultForBinding(
           typeRef,
-          methodResultProof?.(typeRef.declaredAtScope, typeRef.bindingRange),
+          methodResultProof?.(typeRef.declaredAtScope, typeRef.bindingRange, undefined, () => {
+            compoundReceiverUnresolved ||= site.kind === 'call';
+          }),
         );
         const bindingOptions = {
           ...fileCompoundOpts,

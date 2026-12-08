@@ -530,6 +530,17 @@ function delegatesToParent(
   );
 }
 
+/** The unannotated override directly invokes the parent implementation of this method. */
+export function isPythonDelegatedCall(call: SyntaxNode): boolean {
+  const fn = call.closest('function_definition');
+  if (!fn || fn.childForFieldName('return_type')) return false;
+  const receiver = classifyPythonBoundReceiver(fn);
+  return (
+    receiver?.kind === 'instance' &&
+    delegatesToParent(fn, receiver, call.childForFieldName('function'))
+  );
+}
+
 function returnOrigin(
   statement: SyntaxNode,
   fn: SyntaxNode,
