@@ -1,5 +1,11 @@
-import { describe, it, expect } from 'vitest';
-import { CSHARP_ROOT_NAMESPACE_RE } from '../../src/core/ingestion/languages/csharp/project-scan.js';
+import { afterEach, describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  CSHARP_ROOT_NAMESPACE_RE,
+  scanCSharpProject,
+} from '../../src/core/ingestion/languages/csharp/project-scan.js';
 
 // The scanner trims the capture, so the observable result is `exec(...)?.[1]?.trim()`. The expected
 // values below are what the previous, backtracking-prone pattern produced for the same inputs.
@@ -50,5 +56,37 @@ describe('CSHARP_ROOT_NAMESPACE_RE', () => {
     const started = performance.now();
     expect(CSHARP_ROOT_NAMESPACE_RE.exec(text)).toBeNull();
     expect(performance.now() - started).toBeLessThan(500);
+  });
+});
+
+describe('scanCSharpProject with a mixed-case source extension', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const scan = async (files: Record<string, string>) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-csharp-scan-'));
+    dirs.push(dir);
+    for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), text);
+    return scanCSharpProject(dir);
+  };
+
+  // A case-insensitive file system compiles `Util.CS`, so its namespaces are unseen: the scan
+  // must not report its declared namespaces as complete.
+  it.each(['Util.CS', 'Util.Cs', 'App.CSPROJ'])(
+    'reports the scan incomplete for %s',
+    async (name) => {
+      const result = await scan({
+        'Program.cs': 'namespace Seen { }',
+        [name]: 'namespace Hidden { }',
+      });
+      expect(result.truncated).toBe(true);
+      expect(result.sources).toBeUndefined();
+    },
+  );
+
+  it('keeps a scan of lowercase extensions complete', async () => {
+    const result = await scan({ 'Program.cs': 'namespace Seen { }', 'App.csproj': '<Project />' });
+    expect(result.truncated).toBe(false);
   });
 });

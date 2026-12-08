@@ -168,14 +168,16 @@ async function scanDirectory(dir: string, depth: number, queue: { dir: string; d
     if (name.endsWith('.csproj')) projects.push(name);
     if (name.endsWith('.cs')) sources.push(path.join(dir, name));
   }
-  const unknownSources =
-    entries.some((entry) => entry.isSymbolicLink()) ||
-    files.some(({ name }) => /\.(?:cs|csproj)$/i.test(name) && !/\.(?:cs|csproj)$/.test(name));
+  // A case-insensitive file system compiles `Util.CS`, which the scan does not read.
+  const mixedCase = files.some(
+    ({ name }) => /\.(?:cs|csproj)$/i.test(name) && !/\.(?:cs|csproj)$/.test(name),
+  );
+  const unknownSources = mixedCase || entries.some((entry) => entry.isSymbolicLink());
   const skippedSources = await skippedLinks(dir, entries);
   return {
     sources,
     projects,
-    incomplete: incomplete || skippedSources,
+    incomplete: incomplete || skippedSources || mixedCase,
     unknownSources,
   };
 }
