@@ -261,7 +261,9 @@ function declaredFieldType(
 
 /** A missing property may take its binding default. An unknown overwrite cannot. */
 function objectLiteralValue(object: SyntaxNode, key: string): SyntaxNode | 'unknown' | null {
-  for (const member of [...object.namedChildren].reverse()) {
+  const members = [...object.namedChildren];
+  members.reverse();
+  for (const member of members) {
     if (!member || member.isExtra) continue;
     if (member.type !== 'pair') return 'unknown';
     const name = propertyKey(member.childForFieldName('key'));
