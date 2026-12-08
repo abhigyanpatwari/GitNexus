@@ -9,6 +9,7 @@ import {
 } from '../../../src/core/group/extractors/http-route-extractor.js';
 import { getPluginForFile } from '../../../src/core/group/extractors/http-patterns/index.js';
 import type { RepoHandle } from '../../../src/core/group/types.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 describe('HttpRouteExtractor', () => {
   let tmpDir: string;
@@ -4187,6 +4188,94 @@ class WidgetController : WidgetApi {
               c.symbolRef.filePath.endsWith('WidgetController.kt'),
           ),
         ).toBeDefined();
+      },
+    );
+
+    // Spring MVC applies a class-level @RequestMapping prefix to an inherited handler, so a
+    // route published without a prefix the collector cannot read is one the application does
+    // not serve. Mirrors the Java rule (`prefixUnreadable`).
+    describe.each([
+      ['a constant', '@RequestMapping(Paths.BASE)'],
+      ['a placeholder', '@RequestMapping("\\${api.base}")'],
+      ['a constant element', '@RequestMapping(["/a", Paths.BASE])'],
+      ['arrayOf with a constant', '@RequestMapping(path = arrayOf(Paths.BASE))'],
+    ])('a Kotlin class prefix that is %s', (_label, mapping) => {
+      const write = async (name: string, iface: string, controller: string) => {
+        const dir = path.join(tmpDir, name);
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Api.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+${iface}
+interface Api {
+    @GetMapping("/items")
+    fun list(): Any
+}
+`,
+        );
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Ctl.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RestController
+${controller}
+class Ctl : Api {
+    override fun list(): Any = TODO()
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        return contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
+      };
+
+      itKotlinConsumer('publishes no inherited route under it on the controller', async () => {
+        expect(await write('kotlin-unreadable-controller-prefix', '', mapping)).toEqual([]);
+      });
+
+      itKotlinConsumer('publishes no inherited route under it on the interface', async () => {
+        expect(await write('kotlin-unreadable-interface-prefix', mapping, '')).toEqual([]);
+      });
+    });
+
+    itKotlinConsumer(
+      'still publishes the inherited route when both Kotlin class prefixes are literal',
+      async () => {
+        const dir = path.join(tmpDir, 'kotlin-readable-prefixes');
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Api.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RequestMapping("/v1")
+interface Api {
+    @GetMapping("/items")
+    fun list(): Any
+}
+`,
+        );
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Ctl.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RestController
+@RequestMapping(["/a", "/b"])
+class Ctl : Api {
+    override fun list(): Any = TODO()
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(
+          contracts
+            .filter((c) => c.role === 'provider')
+            .map((c) => c.contractId)
+            .sort(compareCodeUnits),
+        ).toEqual(['http::GET::/a/v1/items', 'http::GET::/b/v1/items']);
       },
     );
 

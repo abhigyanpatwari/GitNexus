@@ -312,6 +312,31 @@ function classifyPathArgument(expr: Parser.SyntaxNode): PathArgumentPrefix {
 }
 
 /**
+ * Whether every path a class-level mapping writes is a literal the shared type view can carry,
+ * the Kotlin counterpart of the Java collector's `prefix.complete`. A constant, an interpolation,
+ * a property placeholder (`${…}`), a SpEL expression (`#{…}`) or an escape needs the
+ * application's own resolution, and an inherited route published without it is a route the
+ * application does not serve.
+ */
+function kotlinMappingPathsAreLiteral(mapping: Parser.SyntaxNode): boolean {
+  const args = mapping.namedChildren
+    .find((child) => child.type === 'constructor_invocation')
+    ?.namedChildren.find((child) => child.type === 'value_arguments');
+  return (args?.namedChildren ?? []).every((arg) => {
+    const expr = arg.type === 'value_argument' ? kotlinRouteArgumentExpression(arg) : null;
+    if (!expr) return true; // not a path: `method = …`, `produces = …`
+    const elements =
+      expr.type === 'collection_literal'
+        ? expr.namedChildren.filter((child) => child.text.length > 0)
+        : (kotlinArrayOfElements(expr) ?? [expr]);
+    return elements.every((element) => {
+      const path = isPlainStringLiteral(element) ? unquoteLiteral(element.text) : null;
+      return path !== null && !/\$\{|#\{|\\/.test(path);
+    });
+  });
+}
+
+/**
  * Type declarations enclosing `node`, innermost first, by qualified type path.
  *
  * The scope a bare constant in a route annotation is resolved against; passed to
@@ -1312,6 +1337,9 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         name: nameNode.text,
         isController: kind === 'class' ? kotlinClassIsController(typeNode) : false,
         classPrefixes: prefixByClassId.get(typeNode.id) ?? [],
+        ...(!kotlinTypeMappings(typeNode).every(kotlinMappingPathsAreLiteral) && {
+          prefixUnreadable: true,
+        }),
         implementedInterfaces: kind === 'class' ? collectKotlinSupertypes(typeNode) : [],
         methods,
       });
