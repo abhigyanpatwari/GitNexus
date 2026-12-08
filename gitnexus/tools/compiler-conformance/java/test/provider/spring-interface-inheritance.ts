@@ -399,3 +399,66 @@ public class C implements Api {
     assert.deepEqual(groupInheritedKeys(files), new Set(['GET /api/inherited']));
   });
 });
+
+// Fixtures for the collector tests below: one interface route and its controllers.
+const API = {
+  path: 'Api.java',
+  src: `package com.example;
+import org.springframework.web.bind.annotation.*;
+public interface Api { @GetMapping("/items") Object list(); }
+`,
+};
+
+function controller(path: string, header: string, body: string) {
+  return {
+    path,
+    src: `package com.example;
+import org.springframework.web.bind.annotation.*;
+@RestController
+${header}
+{
+${body}
+}
+`,
+  };
+}
+
+function assertBothSides(files: Array<{ path: string; src: string }>, expected: string[]) {
+  assert.deepEqual(ingestionInheritedKeys(files), new Set(expected));
+  assert.deepEqual(groupInheritedKeys(files), new Set(expected));
+}
+
+describe('Spring type collector: implemented interfaces', () => {
+  // java reflection: `implements Handler<Api>` implements Handler only (PRRT_kwDOPXS5wc7BSp6B probe).
+  const GENERIC = [
+    'Handler<Api>',
+    'java.util.function.Supplier<Api>',
+    'Handler<java.util.List<Api>>',
+  ];
+  for (const implemented of GENERIC) {
+    it(`does not inherit from a generic type argument in implements ${implemented}`, () => {
+      const ctl = controller(
+        'Ctl.java',
+        `public class Ctl implements ${implemented}`,
+        'public Object list() { return null; }',
+      );
+      assertBothSides([API, ctl], []);
+    });
+  }
+
+  it('inherits from an interface that is itself generic', () => {
+    const generic = {
+      path: 'Api.java',
+      src: `package com.example;
+import org.springframework.web.bind.annotation.*;
+public interface Api<T> { @GetMapping("/items") Object list(); }
+`,
+    };
+    const ctl = controller(
+      'Ctl.java',
+      'public class Ctl implements Api<String>, Runnable',
+      'public Object list() { return null; }',
+    );
+    assertBothSides([generic, ctl], ['GET /items']);
+  });
+});

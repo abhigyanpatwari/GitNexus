@@ -39,6 +39,8 @@ export function implementedInterfaceNames(typeNode: Parser.SyntaxNode): string[]
   if (!interfacesNode) return [];
   const out: string[] = [];
   const visit = (node: Parser.SyntaxNode): void => {
+    // `Handler<Api>` implements Handler; the type arguments name no implemented interface.
+    if (node.type === 'type_arguments') return;
     if (node.type === 'type_identifier' || node.type === 'scoped_type_identifier') {
       out.push(node.text.split('.').pop() ?? node.text);
       return;
