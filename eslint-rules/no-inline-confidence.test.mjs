@@ -16,6 +16,7 @@ tester.run('no-inline-confidence', rule, {
     'const edge = { confidence: EdgeConfidence.x };',
     'function emit(confidence: number = EdgeConfidence.x) {}',
     'const DEFAULT_CONFIDENCE = EdgeConfidence.x;',
+    'class Edge { get confidence() { return EdgeConfidence.x; } }',
     'const edge = { confidence: computed, weight: 0.85 };',
     'const CONFIDENCE_EPSILON = 0.001;',
     'const edge = { [confidence]: 0.85 };',
@@ -41,6 +42,7 @@ tester.run('no-inline-confidence', rule, {
     { code: "const edge = { ['confidence']: 0.85 };", errors: [error] },
     { code: 'const edge = { [`confidence`]: 0.5 };', errors: [error] },
     { code: 'class Edge { confidence = 0.85; }', errors: [error] },
+    { code: 'class Edge { get confidence() { return 0.85; } }', errors: [error] },
     { code: 'edge.confidence = 0.85;', errors: [error] },
     { code: 'obj[`confidence`] = 0.5;', errors: [error] },
     { code: 'confidence = -0.85;', errors: [error] },
@@ -87,6 +89,7 @@ it('reports each inline confidence once with the ingestion ESLint config', async
     'const { confidence: score = 0.85 } = edge;',
     'const { weight: DEFAULT_CONFIDENCE = 0.85 } = edge;',
     'edge.confidence = (other.confidence = 0.85);',
+    'class Edge { get confidence() { return enabled ? EdgeConfidence.x : 0.85; } }',
   ].join('\n');
   const [result] = await eslint.lintText(code, {
     filePath: 'gitnexus/src/core/ingestion/call-processor.ts',
@@ -94,7 +97,7 @@ it('reports each inline confidence once with the ingestion ESLint config', async
   const lines = result.messages
     .filter(({ ruleId }) => ruleId === 'gitnexus/no-inline-confidence')
     .map(({ line }) => line);
-  assert.deepEqual(lines, [1, 2, 3, 4]);
+  assert.deepEqual(lines, [1, 2, 3, 4, 5]);
 });
 
 it('applies to the language providers, reference emission and DI', async () => {

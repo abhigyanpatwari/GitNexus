@@ -90,7 +90,7 @@ export default {
     }
 
     return {
-      'Property, PropertyDefinition'(node) {
+      'Property, PropertyDefinition, MethodDefinition[kind="get"]'(node) {
         check(propertyName(node.key, node.computed), node.value);
       },
       AssignmentPattern(node) {
