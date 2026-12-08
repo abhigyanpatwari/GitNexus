@@ -6,6 +6,7 @@ import {
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
 import { canonicalName } from './identifiers.js';
+import { dynamicWriteBinding } from './dynamic-write.js';
 
 const FUNCTIONS = new Set([
   'method_declaration',
@@ -103,6 +104,7 @@ function lexicalScope(node: SyntaxNode, names: string[], anchor = node): Capture
 
 /** Facts about declarations are indexed once. A nearer declaration shadows even when its type is unknown. */
 class LocalDeclarations {
+  readonly qualifiedReceivers = new Map<number, SyntaxNode>();
   readonly projectedForeach = new Set<number>();
   private readonly implicitArrayElements = new Map<number, SyntaxNode | null>();
   private readonly tupleMembers = new Map<number, Map<string, SyntaxNode>>();
@@ -529,7 +531,7 @@ function bindingsFor(node: SyntaxNode, facts: LocalDeclarations, filePath: strin
   const left = node.childForFieldName('left');
   const right = node.childForFieldName('right');
   if (left?.type === 'tuple_expression' && right) return tupleBindings(left, right, extent, facts);
-  return [];
+  return dynamicWriteBinding(node, facts.lookup, facts.qualifiedReceivers);
 }
 
 function foreachBinding(loop: SyntaxNode, facts: LocalDeclarations): CaptureMatch[] {

@@ -123,8 +123,10 @@ function groupCsharpCaptures(
     const tag = '@' + name;
     if (tag === '@type-binding.alias' && declarations.projectedForeach.has(node.id))
       return undefined;
-    grouped[tag] = nodeToCapture(tag, node);
-    nodeMap[tag] = node;
+    const source =
+      tag === '@reference.receiver' ? (declarations.qualifiedReceivers.get(node.id) ?? node) : node;
+    grouped[tag] = nodeToCapture(tag, source);
+    nodeMap[tag] = source;
   }
   captureGetterRestriction(grouped, nodeMap['@declaration.property']);
   return captures.length ? { grouped, nodeMap } : undefined;

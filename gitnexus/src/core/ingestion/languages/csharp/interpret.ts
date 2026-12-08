@@ -104,12 +104,13 @@ export function interpretCsharpTypeBinding(captures: CaptureMatch): ParsedTypeBi
   if (nameCap === undefined || typeCap === undefined) return null;
 
   const withoutNullable = stripNullable(typeCap.text.trim());
-  // A scoped local describes the receiver itself, including any array or generic wrapper.
+  // A scoped local or dynamic store describes the receiver itself, including any array or generic wrapper.
   if (captures['@type-binding.extent'])
     return {
       boundName: nameCap.text,
       rawTypeName: withoutNullable,
       source: 'annotation',
+      ...(captures['@csharp.dynamic-store'] ? { declaredSpelling: 'dynamic' } : {}),
     };
   const rawType =
     captures['@type-binding.nullable-field'] !== undefined

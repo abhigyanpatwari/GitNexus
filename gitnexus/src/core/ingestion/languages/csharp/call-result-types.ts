@@ -1,7 +1,10 @@
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { withoutTypeComments } from '../../utils/type-parameters.js';
-import { bindsTypeParameter } from '../../scope-resolution/scope/walkers.js';
+import {
+  bindsTypeParameter,
+  findClassBindingInScope,
+} from '../../scope-resolution/scope/walkers.js';
 import {
   csharpArraySuffix,
   csharpScalarType,
@@ -147,7 +150,7 @@ export const csharpCallResultElementType: NonNullable<ScopeResolver['callResultE
   return { ...returned, rawName: scalar?.name ?? type, declaredSpelling: type };
 };
 
-/** Keep array and open type-parameter receivers distinct from concrete member owners. */
+/** Keep the array receiver intact and resolve the contextual dynamic spelling in its declaring scope. */
 export const csharpProjectedReceiverOwner: NonNullable<ScopeResolver['selectReceiverTypeOwner']> = (
   receiver,
   _site,
@@ -161,5 +164,12 @@ export const csharpProjectedReceiverOwner: NonNullable<ScopeResolver['selectRece
     bindsTypeParameter(receiver.declaredAtScope, canonicalName(receiver.rawName), scopes)
   )
     return null;
-  return undefined;
+  if (receiver.rawName !== 'dynamic' && receiver.declaredSpelling !== 'dynamic') return undefined;
+  // A workspace type named dynamic makes even the unescaped spelling a static type in C#.
+  const owner = findClassBindingInScope(receiver.declaredAtScope, 'dynamic', scopes, undefined, {
+    purpose: 'type',
+    position: receiver.lookupPosition,
+  });
+  if (owner) return owner;
+  return receiver.rawName === 'dynamic' ? null : undefined;
 };
