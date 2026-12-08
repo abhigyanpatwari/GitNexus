@@ -25,6 +25,7 @@ macro_rules! log_value { ($e:expr) => { std::eprintln!("{}", $e) } }
 macro_rules! second { ($a:expr, $b:expr) => { $b } }
 macro_rules! delayed { ($e:expr) => { || $e } }
 macro_rules! maybe_comma { ($e:expr $(,)?) => { $e } }
+// The `ident` fragment accepts the keyword `true`, so rustc selects the first arm.
 macro_rules! by_kind {
     ($i:ident, $e:expr) => { 0 };
     ($x:expr, $e:expr) => { $e };
