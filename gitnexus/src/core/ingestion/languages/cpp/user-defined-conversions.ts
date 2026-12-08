@@ -7,13 +7,14 @@ const userDefinedConversions = new Map<string, CppConversion[]>();
 const pendingUserDefinedConversions: PendingUserDefinedConversion[] = [];
 const classIdentitiesBySimpleName = new Map<string, Set<string>>();
 
-const NON_CONVERSION_SPACE_OPERATORS = new Set([
-  'operator new',
-  'operator new[]',
-  'operator delete',
-  'operator delete[]',
-  'operator co_await',
-]);
+// A conversion function is `operator` followed by a type name. A keyword or an
+// alternative token after `operator` spells an overloaded operator instead, as
+// does any punctuator (`operator +`, `operator ->`, `operator ""`).
+const NON_CONVERSION_KEYWORD_OPERATORS =
+  'and|and_eq|bitand|bitor|compl|not|not_eq|or|or_eq|xor|xor_eq|new|delete|co_await';
+const CONVERSION_OPERATOR_NAME = new RegExp(
+  `^operator\\s+(?!(?:${NON_CONVERSION_KEYWORD_OPERATORS})\\b)(?:::)?[A-Za-z_]`,
+);
 
 interface CppConversion {
   readonly targetTypeClass?: ParameterTypeClass;
@@ -198,13 +199,7 @@ function conversionOperatorTarget(
   def: SymbolDefinition,
   simpleName: string,
 ): { targetType: string; targetTypeClass: ParameterTypeClass } | undefined {
-  if (
-    !simpleName.startsWith('operator ') ||
-    simpleName.startsWith('operator ""') ||
-    NON_CONVERSION_SPACE_OPERATORS.has(simpleName)
-  ) {
-    return undefined;
-  }
+  if (!CONVERSION_OPERATOR_NAME.test(simpleName)) return undefined;
   if (def.parameterCount !== undefined && def.parameterCount !== 0) return undefined;
   const rawReturnType = def.returnType?.trim();
   if (rawReturnType === undefined || rawReturnType === '') return undefined;

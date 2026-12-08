@@ -516,6 +516,52 @@ describe('conversion operator UDC registration (#1893 A3)', () => {
   });
 });
 
+describe('overloaded operators are not conversion functions (g++ -std=c++20)', () => {
+  // g++ -std=c++20 selects the ellipsis overload for each of these classes: only
+  // `operator int` converts. The extractor records no return type for an operator
+  // token today, so the test hands every method one to check the name guard alone.
+  const spellings = [
+    'operator not',
+    'operator compl',
+    'operator and',
+    'operator not_eq',
+    'operator +',
+    'operator !',
+    'operator ->',
+    'operator ()',
+    'operator ""',
+    'operator new',
+    'operator co_await',
+  ];
+  const typedParsed = (members: string) => {
+    const parsed = extractParsedFile(cppProvider, `struct Holder { ${members} };`, 'ops.cpp');
+    if (parsed === undefined) throw new Error('expected parsed file');
+    return {
+      ...parsed,
+      scopes: parsed.scopes.map((scope) => ({
+        ...scope,
+        ownedDefs: scope.ownedDefs.map((def) =>
+          def.type === 'Method' ? { ...def, returnType: 'int' } : def,
+        ),
+      })),
+    };
+  };
+
+  it.each(spellings)('does not register %s as a conversion to its return type', (spelling) => {
+    const parsed = typedParsed(`int ${spelling}() const { return 1; }`);
+    expect(
+      parsed.scopes.flatMap((scope) => scope.ownedDefs).some((def) => def.type === 'Method'),
+    ).toBe(true);
+    populateCppUserDefinedConversions(parsed);
+    expect(hasCppUserDefinedConversion('Holder', 'int', value('int'))).toBe(false);
+  });
+
+  it('still registers a conversion function that is spelled with a type name', () => {
+    populateCppUserDefinedConversions(typedParsed('operator int() const { return 1; }'));
+    expect(hasCppUserDefinedConversion('Holder', 'int', value('int'))).toBe(true);
+  });
+});
+
 describe('C++ qualification conversion through pointer levels ([conv.qual], g++ -std=c++20)', () => {
   const cls = (written: string) => classifyCppParameterType('int', '', `${written} p`);
 
