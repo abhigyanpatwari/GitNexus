@@ -19,10 +19,12 @@ type LineMapper = (line: number) => number;
  */
 export interface PythonSubtypeDispatchSideChannel {
   readonly kind: 'python-subtype-dispatch';
+  readonly ordinaryClasses?: readonly PositionTuple[];
   readonly simplePositionalCalls: readonly CallShapeTuple[];
   readonly positionalCapacities: readonly CapacityTuple[];
 }
 
+const ordinaryClassesByFile = new Map<string, Set<string>>();
 const simplePositionalCallsByFile = new Map<string, Map<string, number>>();
 const positionalCapacitiesByFile = new Map<string, Map<string, number>>();
 
@@ -37,8 +39,41 @@ const nodePosition = (node: SyntaxNode, mapLine?: LineMapper): PositionTuple => 
 
 /** Reset one file before a fresh capture or a worker snapshot restore. */
 export function beginPythonSubtypeDispatchCapture(filePath: string): void {
+  ordinaryClassesByFile.delete(filePath);
   simplePositionalCallsByFile.delete(filePath);
   positionalCapacitiesByFile.delete(filePath);
+}
+
+/** Only simple class declarations supply evidence for the builtin union operator. */
+export function recordPythonUnionClass(
+  filePath: string,
+  node: SyntaxNode,
+  mapLine?: LineMapper,
+): void {
+  if (node.parent?.type === 'decorated_definition') return;
+  const bases = node.childForFieldName('superclasses');
+  if (
+    bases?.namedChildren.some(
+      (base) => base && !['identifier', 'attribute', 'comment'].includes(base.type),
+    )
+  )
+    return;
+  const [line, column] = nodePosition(node, mapLine);
+  let classes = ordinaryClassesByFile.get(filePath);
+  if (!classes) {
+    classes = new Set();
+    ordinaryClassesByFile.set(filePath, classes);
+  }
+  classes.add(positionKey(line, column));
+}
+
+export function pythonOrdinaryUnionClass(def: SymbolDefinition): boolean {
+  const position = definitionIdPosition(def.nodeId, def.filePath);
+  if (!position) return false;
+  return (
+    ordinaryClassesByFile.get(def.filePath)?.has(positionKey(position.line, position.column)) ===
+    true
+  );
 }
 
 /** Record calls whose arguments are all ordinary positional expressions. */
@@ -164,12 +199,31 @@ export function collectPythonSubtypeDispatchSideChannel(
     const position = parsePositionKey(key);
     if (position !== undefined) capacities.push([position[0], position[1], capacity]);
   }
-  if (callSites.length === 0 && capacities.length === 0) return undefined;
+  const ordinaryClasses: PositionTuple[] = [];
+  for (const key of ordinaryClassesByFile.get(filePath) ?? []) {
+    const position = parsePositionKey(key);
+    if (position) ordinaryClasses.push(position);
+  }
+  if (callSites.length === 0 && capacities.length === 0 && ordinaryClasses.length === 0) {
+    return undefined;
+  }
   return {
     kind: 'python-subtype-dispatch',
+    ordinaryClasses,
     simplePositionalCalls: callSites,
     positionalCapacities: capacities,
   };
+}
+
+function restoreOrdinaryUnionClasses(filePath: string, positions: unknown): void {
+  if (!Array.isArray(positions)) return;
+  const classes = new Set<string>();
+  for (const position of positions) {
+    if (Array.isArray(position) && validPosition(position)) {
+      classes.add(positionKey(position[0], position[1]));
+    }
+  }
+  ordinaryClassesByFile.set(filePath, classes);
 }
 
 /** Restore worker/cache facts without reparsing source on the main thread. */
@@ -187,6 +241,7 @@ export function applyPythonSubtypeDispatchSideChannel(parsed: ParsedFile): void 
     return;
   }
 
+  restoreOrdinaryUnionClasses(parsed.filePath, data.ordinaryClasses);
   for (const position of data.simplePositionalCalls) {
     if (!validCallShape(position)) continue;
     let sites = simplePositionalCallsByFile.get(parsed.filePath);

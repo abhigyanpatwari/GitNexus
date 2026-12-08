@@ -48,6 +48,7 @@ import {
   beginPythonSubtypeDispatchCapture,
   recordPythonSimplePositionalCall,
   recordPythonSubtypeMethodShape,
+  recordPythonUnionClass,
 } from './subtype-dispatch.js';
 import {
   beginPythonModuleAccessorCapture,
@@ -230,11 +231,10 @@ export function emitPythonScopeCaptures(
       continue;
     }
 
-    if (grouped['@scope.class'] !== undefined) {
-      out.push(
-        grouped,
-        ...synthesizePythonInstanceFieldCaptures(nodeMap['@scope.class']!, filePath),
-      );
+    const classNode = nodeMap['@scope.class'];
+    if (classNode !== undefined) {
+      recordPythonUnionClass(filePath, classNode, subtypeLineMapper);
+      out.push(grouped, ...synthesizePythonInstanceFieldCaptures(classNode, filePath));
       continue;
     }
 

@@ -30,6 +30,12 @@ const CONDITIONAL = new Set([
 /** A string annotation (PEP 484 forward reference): Python evaluates it later. */
 const isQuoted = (text: string): boolean => /^(["']).*\1$/s.test(text);
 
+/** Deferred unions look up their arms and any enclosing typing constructors. */
+function deferredUnionNames(spelling: string): readonly string[] {
+  if (!spelling.includes('|') && !spelling.includes(',')) return [];
+  return spelling.match(/[\p{L}_][\p{L}\p{N}_]*/gu) ?? [];
+}
+
 interface Environment {
   node: SyntaxNode;
   kind: ScopeKind;
@@ -652,8 +658,13 @@ export function applyPythonLexicalBindings(
         if (lookedUp && (futureAnnotations || isQuoted(written) || isQuoted(lookedUp))) {
           const unquoted = isQuoted(lookedUp) ? lookedUp.slice(1, -1) : lookedUp;
           const [head = ''] = unquoted.split(/[.[]/, 1);
-          if (boundAfter(lookupEnv, head.trim(), mapRange(range(node))))
+          const at = mapRange(range(node));
+          if (
+            boundAfter(lookupEnv, head.trim(), at) ||
+            deferredUnionNames(written).some((name) => boundAfter(lookupEnv, name, at))
+          ) {
             extra['@type.lookup-deferred'] = syntheticCapture('@type.lookup-deferred', node, '');
+          }
         }
       }
       return { ...referenceMatch, ...extra };

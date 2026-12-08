@@ -73,7 +73,11 @@ import { importEdgeFiles, importEdgeNamesFiles } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
-import type { ReceiverMemberResolution, ScopeResolver } from '../contract/scope-resolver.js';
+import type {
+  ReceiverMemberResolution,
+  ScopeResolver,
+  UnionReceiver,
+} from '../contract/scope-resolver.js';
 import { LINKABLE_LABELS, type GraphNodeLookup } from '../graph-bridge/node-lookup.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
 import { createNamespaceTargetCache } from '../scope/namespace-target-cache.js';
@@ -1106,31 +1110,61 @@ function emitReceiverBoundCallsInPass(
   const simpleTypeOwners = stableTypeBindings
     ? new WeakMap<TypeRef, SymbolDefinition | null>()
     : undefined;
-  const unionReceiverSharingMember = (
-    site: ParsedFile['referenceSites'][number],
+  const unionOwnerAt = (
+    ref:
+      | Pick<
+          TypeRef,
+          'rawName' | 'declaredSpelling' | 'declaredAtScope' | 'lookupPosition' | 'lookupPurpose'
+        >
+      | undefined,
+    callerFile: string,
+    site: ReferenceSite,
     memberName: string,
-    foldOptions: NonNullable<Parameters<typeof foldReceiverChainPosition>[4]>,
-  ): { def: SymbolDefinition; declaredSpelling: undefined } | undefined => {
-    if (provider.unionMembersOf === undefined) return undefined;
-    const chain = decodeReceiverChain(site.receiverChain);
-    if (chain === undefined) return undefined;
-    const position = foldReceiverChainPosition(chain, site.inScope, scopes, index, foldOptions);
-    const declaredAtScope = position?.declaredAtScope;
-    if (position?.declaredType === undefined || declaredAtScope === undefined) return undefined;
-    const def = sharedMemberOwnerOfUnion(
-      position.declaredType,
-      provider.unionMembersOf,
-      (arm) =>
+  ): SymbolDefinition | undefined => {
+    if (!ref || site.kind !== 'call' || provider.unionMembersOf === undefined) return undefined;
+    const { declaredAtScope, lookupPosition: position, lookupPurpose: purpose = 'type' } = ref;
+    const union = provider.unionMembersOf(ref.declaredSpelling ?? ref.rawName, {
+      declaredAtScope,
+      position,
+      classOfArm: (arm) =>
         resolveClassBindingForName(declaredAtScope, arm, scopes, undefined, {
-          purpose: 'type',
+          position,
+          purpose,
           onNameFallback,
           qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
         }),
-      (ownerId) =>
-        site.kind === 'call'
-          ? pickFirstNonStaticOnly(ownerId, memberName, site, model, provider)
-          : findOwnedMember(ownerId, memberName, model),
+      callerFile,
+      site,
       scopes,
+      parsedFiles,
+      incompleteBases: options.unresolvedInheritanceByClass,
+    });
+    if (union === undefined) return undefined;
+    return sharedMemberOwnerOfUnion(
+      union,
+      (ownerId) => pickFirstNonStaticOnly(ownerId, memberName, site, model, provider),
+      scopes,
+      options.unresolvedInheritanceByClass,
+    );
+  };
+  const unionReceiverSharingMember = (
+    callerFile: string,
+    site: ReferenceSite,
+    memberName: string,
+    foldOptions: NonNullable<Parameters<typeof foldReceiverChainPosition>[4]>,
+  ): { def: SymbolDefinition; declaredSpelling: undefined } | undefined => {
+    if (site.kind !== 'call' || provider.unionMembersOf === undefined) return undefined;
+    const chain = decodeReceiverChain(site.receiverChain);
+    if (chain === undefined) return undefined;
+    const position = foldReceiverChainPosition(chain, site.inScope, scopes, index, foldOptions);
+    if (position?.declaredType === undefined || position.declaredAtScope === undefined) {
+      return undefined;
+    }
+    const def = unionOwnerAt(
+      { rawName: position.declaredType, declaredAtScope: position.declaredAtScope },
+      callerFile,
+      site,
+      memberName,
     );
     return def === undefined ? undefined : { def, declaredSpelling: undefined };
   };
@@ -2373,27 +2407,16 @@ function emitReceiverBoundCallsInPass(
                   },
                 )
               : (qualifiedElement ?? undefined);
-        const typedReceiver =
-          producer === undefined
-            ? resolveCompoundReceiverTyped(receiverName, site.inScope, scopes, index, {
-                ...fileCompoundOpts,
-                receiverChain: site.receiverChain,
-              })
-            : returnedClass === undefined
-              ? undefined
-              : { def: returnedClass, declaredSpelling: producedSpelling };
-        // The chain folded to a position whose declared type is a union
-        // (`self._server`, a field typed `AsyncServer | SyncServer`). Same rule
-        // as Case 4: no arm is picked, and the receiver is typed as the class
-        // declaring the member only when every arm reaches that declaration.
-        const resolved =
-          typedReceiver ??
-          (producer === undefined
-            ? unionReceiverSharingMember(site, memberName, {
-                ...fileCompoundOpts,
-                receiverChain: site.receiverChain,
-              })
-            : undefined);
+        let resolved: ReturnType<typeof resolveCompoundReceiverTyped>;
+        if (producer === undefined) {
+          const foldOptions = { ...fileCompoundOpts, receiverChain: site.receiverChain };
+          // A stored union such as self._server can reach the same member on every arm.
+          resolved =
+            resolveCompoundReceiverTyped(receiverName, site.inScope, scopes, index, foldOptions) ??
+            unionReceiverSharingMember(parsed.filePath, site, memberName, foldOptions);
+        } else if (returnedClass !== undefined) {
+          resolved = { def: returnedClass, declaredSpelling: producedSpelling };
+        }
         if (producer !== undefined && resolved === undefined) {
           // Defer without claiming the shared start-position key: the inner
           // free call may still need that key during this pass. Finalization
@@ -3031,22 +3054,7 @@ function emitReceiverBoundCallsInPass(
       // as the class declaring it and takes Case 4 from there; a dotted arm
       // (`models.A | models.B`, `typing.Union[A, B]`) must not be read as a
       // namespace chain by Case 3 / 3b first.
-      const unionOwner =
-        typeRef === undefined
-          ? undefined
-          : sharedMemberOwnerOfUnion(
-              typeRef.declaredSpelling ?? typeRef.rawName,
-              provider.unionMembersOf,
-              (arm) =>
-                resolveClassBindingForName(typeRef.declaredAtScope, arm, scopes, undefined, {
-                  position: typeRef.lookupPosition,
-                  purpose: typeRef.lookupPurpose ?? 'type',
-                  onNameFallback,
-                  qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
-                }),
-              (ownerId) => pickFirstNonStaticOnly(ownerId, memberName, site, model, provider),
-              scopes,
-            );
+      const unionOwner = unionOwnerAt(typeRef, parsed.filePath, site, memberName);
       if (typeRef !== undefined && unionOwner === undefined && typeRef.rawName.includes('.')) {
         sourceBindingGrounded = true;
         const [nsName, ...classNameParts] = typeRef.rawName.split('.');
@@ -4401,7 +4409,7 @@ type UnionArmMember =
 /**
  * The class that declares a member for EVERY arm of a union receiver type.
  *
- * Each arm's MRO is walked exactly as Case 4 walks a single owner's. The
+ * An incomplete MRO prefix cannot prove a common declaration. The
  * answer is the owner of the member when all arms stop at one declaration,
  * so the caller's own chain walk then finds that declaration on its first
  * step. `undefined` when an arm names no visible class, when an arm has no
@@ -4409,37 +4417,36 @@ type UnionArmMember =
  * declarations (each overrides it): a union is not a reason to guess.
  */
 function sharedMemberOwnerOfUnion(
-  typeSpelling: string,
-  unionMembersOf: ScopeResolver['unionMembersOf'],
-  classOfArm: (arm: string) => SymbolDefinition | undefined,
+  union: UnionReceiver,
   memberOnOwner: (ownerId: string) => UnionArmMember,
   scopes: ScopeResolutionIndexes,
+  incompleteBases: ReadonlySet<string> | undefined,
 ): SymbolDefinition | undefined {
-  const arms = unionMembersOf?.(typeSpelling, (name) => classOfArm(name) !== undefined);
-  if (arms === undefined || arms.length < 2) return undefined;
-  let shared: { ownerId: string; memberId: string } | undefined;
-  for (const arm of arms) {
-    const armDef = classOfArm(arm);
-    const found =
-      armDef === undefined ? undefined : memberDeclarationOnArm(armDef, memberOnOwner, scopes);
-    if (found === undefined) return undefined;
-    if (shared !== undefined && shared.memberId !== found.memberId) return undefined;
+  if (union.arms.length < 2) return undefined;
+  let shared: { ownerId: string; member: SymbolDefinition } | undefined;
+  for (const arm of union.arms) {
+    const found = memberDeclarationOnArm(arm, memberOnOwner, scopes, incompleteBases);
+    if (found === undefined || (shared && shared.member.nodeId !== found.member.nodeId)) {
+      return undefined;
+    }
     shared = found;
   }
-  return shared === undefined ? undefined : scopes.defs.get(shared.ownerId);
+  if (shared === undefined || !union.acceptsMember(shared.member)) return undefined;
+  return scopes.defs.get(shared.ownerId);
 }
 
-/** The first declaration of the member on one arm's MRO, with its owner. */
+/** An unindexed base can intercept dispatch before the next known owner. */
 function memberDeclarationOnArm(
-  armDef: SymbolDefinition,
+  arm: SymbolDefinition,
   memberOnOwner: (ownerId: string) => UnionArmMember,
   scopes: ScopeResolutionIndexes,
-): { ownerId: string; memberId: string } | undefined {
-  for (const ownerId of [armDef.nodeId, ...scopes.methodDispatch.mroFor(armDef.nodeId)]) {
+  incompleteBases: ReadonlySet<string> | undefined,
+): { ownerId: string; member: SymbolDefinition } | undefined {
+  for (const ownerId of [arm.nodeId, ...scopes.methodDispatch.mroFor(arm.nodeId)]) {
     const picked = memberOnOwner(ownerId);
-    if (picked === OVERLOAD_AMBIGUOUS) return undefined;
-    if (picked === STATIC_ONLY_FILTERED || picked === undefined) continue;
-    return { ownerId, memberId: picked.nodeId };
+    if (picked === OVERLOAD_AMBIGUOUS || picked === STATIC_ONLY_FILTERED) return undefined;
+    if (picked !== undefined) return { ownerId, member: picked };
+    if (incompleteBases?.has(ownerId)) return undefined;
   }
   return undefined;
 }

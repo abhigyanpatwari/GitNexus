@@ -907,9 +907,17 @@
     "captureGroups": 128,
     "digest": "b916031842b9ba9f1b0c8d977ca86829dc3486e6a4573fbc2ee46a89cea5a539"
   },
+  "python-union-receiver/deferred.py": {
+    "captureGroups": 24,
+    "digest": "a720c9464ca0ae6c3f55e76824a30abf3bbcf8628021c44e8053e7ef18d63021"
+  },
   "python-union-receiver/generic_union.py": {
     "captureGroups": 25,
     "digest": "a6a4e274900cb49407dd070d47612af48647bcf1a5f29a94a00719a503c3ee09"
+  },
+  "python-union-receiver/guards.py": {
+    "captureGroups": 348,
+    "digest": "a24c916b3772d7d249fb0f54c501f9c302e3efe31fbf29fe87ea3ce4eef3d48e"
   },
   "python-union-receiver/servers.py": {
     "captureGroups": 31,

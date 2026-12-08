@@ -1,0 +1,164 @@
+import {
+  makeScopeId,
+  nameClaimsFor,
+  rangesOverlap,
+  scopeImportsForName,
+  type ParsedFile,
+  type ParsedImport,
+  type ReferenceSite,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
+import type { UnionReceiverContext } from '../../scope-resolution/contract/scope-resolver.js';
+import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { pythonUnionMembers, type PythonUnionConstructor } from './interpret.js';
+import { pythonOrdinaryUnionClass } from './subtype-dispatch.js';
+
+type ConstructorImport = Extract<ParsedImport, { kind: 'namespace' | 'named' | 'alias' }>;
+interface TypingImports {
+  readonly statements: readonly ConstructorImport[];
+  readonly writes: readonly ReferenceSite[];
+}
+const typingImports = new WeakMap<readonly ParsedFile[], Map<string, TypingImports>>();
+
+function isTypingImport(imp: ParsedImport): imp is ConstructorImport {
+  return (
+    (imp.kind === 'namespace' || imp.kind === 'named' || imp.kind === 'alias') &&
+    imp.targetRaw === 'typing'
+  );
+}
+
+/** Finalized external imports have no target file. Recover their specifier from the parsed statement. */
+function importsOfTyping(files: readonly ParsedFile[]): Map<string, TypingImports> {
+  const cached = typingImports.get(files);
+  if (cached) return cached;
+  const byFile = new Map<string, TypingImports>();
+  for (const file of files) {
+    const statements = file.parsedImports.filter(isTypingImport);
+    if (!statements.length) continue;
+    const modules = new Set(
+      statements.filter((imp) => imp.kind === 'namespace').map((imp) => imp.localName),
+    );
+    const writes = file.referenceSites.filter(
+      (site) =>
+        site.kind === 'write' &&
+        (site.name === 'Union' || site.name === 'Optional') &&
+        site.explicitReceiver &&
+        modules.has(site.explicitReceiver.name),
+    );
+    byFile.set(file.filePath, { statements, writes });
+  }
+  typingImports.set(files, byFile);
+  return byFile;
+}
+
+/** A named import takes a snapshot. A namespace attribute is read when the annotation is evaluated. */
+function constructorWasReplaced(
+  constructor: PythonUnionConstructor,
+  origin: ConstructorImport,
+  writes: readonly ReferenceSite[],
+  context: UnionReceiverContext,
+): boolean {
+  const at = origin.kind === 'namespace' ? context.position : origin.atRange;
+  return writes.some((write) => {
+    if (write.name !== constructor) return false;
+    if (!at || context.scopes.scopeTree.getScope(write.inScope)?.kind === 'Function') return true;
+    return (
+      write.atRange.startLine < at.startLine ||
+      (write.atRange.startLine === at.startLine && write.atRange.startCol <= at.startCol)
+    );
+  });
+}
+
+function typingConstructor(
+  name: string,
+  context: UnionReceiverContext,
+): PythonUnionConstructor | undefined {
+  const [root = '', member] = name.split('.');
+  const binding = lookupNameClaim(context.declaredAtScope, root, context.scopes, {
+    position: context.position,
+    purpose: 'type',
+  });
+  const scope = binding.scope;
+  const [claim, ...others] = binding.claims;
+  if (!scope || !claim || others.length > 0) return undefined;
+  // Reconciliation marks a mixed import/assignment as competing even at an
+  // eager annotation preceding the assignment. Its first store can still prove the import.
+  const firstClaim = nameClaimsFor(scope, root)[0];
+  if (claim.kind !== 'import' && !(claim.competing && firstClaim === claim)) return undefined;
+  const facts = importsOfTyping(context.parsedFiles).get(scope.filePath);
+  if (!facts) return undefined;
+  const origin = facts.statements.find(
+    (imp) =>
+      imp.localName === root &&
+      imp.declaredAtScope === scope.id &&
+      imp.atRange &&
+      rangesOverlap(claim.range, imp.atRange),
+  );
+  if (!origin) return undefined;
+  // The program may supply its own typing.py. Its resolved module is not the standard library.
+  const statements = context.scopes.imports?.statementsAt(scope.id) ?? scope.imports;
+  const edges = scopeImportsForName(statements, root);
+  if (
+    edges.some(
+      (edge) =>
+        edge.targetFile !== null && edge.atRange && rangesOverlap(claim.range, edge.atRange),
+    )
+  )
+    return undefined;
+  if (origin.kind !== 'namespace' && member !== undefined) return undefined;
+  const constructor = origin.kind === 'namespace' ? member : origin.importedName;
+  if (constructor !== 'Union' && constructor !== 'Optional') return undefined;
+  return constructorWasReplaced(constructor, origin, facts.writes, context)
+    ? undefined
+    : constructor;
+}
+
+function ordinaryDispatch(owner: SymbolDefinition, context: UnionReceiverContext): boolean {
+  if (!pythonOrdinaryUnionClass(owner) || !owner.declarationRange) return false;
+  const scope = context.scopes.scopeTree.getScope(
+    makeScopeId({
+      filePath: owner.filePath,
+      kind: 'Class',
+      range: owner.declarationRange,
+    }),
+  );
+  return scope !== undefined && nameClaimsFor(scope, '__getattribute__').length === 0;
+}
+
+function supportsUnionDispatch(
+  arm: SymbolDefinition,
+  context: UnionReceiverContext,
+  infix: boolean,
+): boolean {
+  // Infix syntax runs the metaclass operator. Either operand can inherit a
+  // custom metaclass that constructs an unrelated value. A decorated class
+  // or custom attribute lookup can change dispatch under either syntax.
+  for (const id of [arm.nodeId, ...context.scopes.methodDispatch.mroFor(arm.nodeId)]) {
+    const owner = context.scopes.defs.get(id);
+    if (!owner || !ordinaryDispatch(owner, context)) return false;
+    if (infix && context.incompleteBases?.has(id)) return false;
+  }
+  return true;
+}
+
+export function pythonUnionClasses(
+  spelling: string,
+  context: UnionReceiverContext,
+): SymbolDefinition[] | undefined {
+  const memberName = context.site.name;
+  if (memberName.startsWith('__') && !memberName.endsWith('__')) return undefined;
+  const names = pythonUnionMembers(
+    spelling,
+    (name) => typingConstructor(name, context),
+    memberName,
+  );
+  if (!names) return undefined;
+  const infix = spelling.includes('|');
+  const arms: SymbolDefinition[] = [];
+  for (const name of names) {
+    const arm = context.classOfArm(name);
+    if (!arm || !supportsUnionDispatch(arm, context, infix)) return undefined;
+    arms.push(arm);
+  }
+  return arms;
+}

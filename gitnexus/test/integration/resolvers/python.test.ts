@@ -3093,7 +3093,6 @@ describe('Python union receiver resolution', () => {
     'param_qualified_typing_union',
     'param_nullable_union',
     'param_qualified_arms',
-    'param_quoted_arms',
     'param_quoted_union',
     'field_shared',
     'field_qualified_arms',
@@ -3123,6 +3122,76 @@ describe('Python union receiver resolution', () => {
 
   it('leaves a call on a container of the union unbound', () => {
     expect(callsFrom('container_of_union')).toEqual([]);
+  });
+
+  it.each([
+    'param_quoted_arms',
+    'builtin_base',
+    'library_base',
+    'field_builtin',
+    'bad_arity',
+    'bad_keyword',
+    'nullable_dunder',
+    'abstract_call',
+    'replaced_call',
+    'overloaded_union',
+    'fake_union',
+    'fake_optional',
+    'shadowed_union',
+    'deferred_shadow',
+    'deferred_optional',
+    'private_member',
+    'redirected_member',
+    'replaced_typing',
+  ])('declines %s without a common callable implementation', (source) => {
+    expect(callsFrom(source)).toEqual([]);
+  });
+
+  it.each([
+    ['complete_mro', 'LocalFirst.get'],
+    ['explicit_owner', 'LocalFirst.get'],
+    ['common_static', 'Shared.static'],
+    ['typing_alias', 'Shared.go'],
+    ['module_alias', 'Shared.go'],
+    ['eager_union', 'Shared.go'],
+  ])('preserves %s dispatch to %s', (source, target) => {
+    expect(callsFrom(source).map((call) => call.rel.targetId)).toEqual([
+      expect.stringContaining(target),
+    ]);
+  });
+
+  it.each(['builtin_access', 'field_access', 'property_access', 'method_access'])(
+    'keeps union inference confined to calls in %s',
+    (source) => {
+      const accesses = getRelationships(result, 'ACCESSES').filter(
+        (edge) => edge.source === source,
+      );
+      expect(accesses.map((edge) => edge.rel.targetId)).not.toContainEqual(
+        expect.stringContaining('Shared.'),
+      );
+    },
+  );
+
+  describe('when the workspace provides typing.py', () => {
+    const run = useFixture('python-local-typing', {
+      'typing.py': 'Union = tuple\n',
+      'app.py': `from typing import Union
+
+class Shared:
+    def count(self, value): return 'Shared.count'
+class A(Shared): pass
+class B(Shared): pass
+
+def shadowed_typing(x: Union[A, B]): return x.count(2)
+`,
+    });
+
+    it('declines the project module constructor', () => {
+      const calls = getRelationships(run(), 'CALLS').filter(
+        (edge) => edge.source === 'shadowed_typing',
+      );
+      expect(calls).toEqual([]);
+    });
   });
 
   it('does not read a user generic named Union as typing.Union', () => {

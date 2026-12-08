@@ -152,66 +152,62 @@ export function interpretPythonTypeBinding(captures: CaptureMatch): ParsedTypeBi
   return { boundName: nameCap.text, rawTypeName: rawType, source };
 }
 
-/**
- * The arms of a genuine union annotation: `A | B`, `A | B | None`,
- * `Union[A, B]`, `typing.Union[A, B]`. `None` arms are dropped, since a
- * member call on the value is a call on one of the others.
- *
- * Forward-reference quotes may wrap the whole annotation (`"A | B"`) or each
- * arm (`"A" | "B"`). {@link interpretPythonTypeBinding} strips one outer pair
- * before this is asked, which leaves the per-arm form as `A" | "B`, so quotes
- * are removed arm by arm instead of trusting the ends of the text.
- *
- * Returns `undefined` unless at least two arms remain and every one is a
- * plain or dotted name. A subscripted or otherwise decorated arm is not
- * looked up by this route, so the whole union is declined instead of being
- * answered from the arms that happen to parse. That is also what keeps a
- * container out: `list[A | B]` splits into `list[A` and `B]`, neither a name,
- * so the list is not mistaken for its elements.
- *
- * `Union[...]` and an `Optional[...]` around it are read by spelling, so
- * `namesClass` is asked about the subscripted name first. A class the program
- * itself calls `Union` is a generic of that class, not a union.
- */
+const PY_NAME = String.raw`[\p{L}_][\p{L}\p{N}_]*`;
+const UNION_ARM_NAME_RE = new RegExp(String.raw`^${PY_NAME}(?:\.${PY_NAME})*$`, 'u');
+const SUBSCRIPT_RE = new RegExp(String.raw`^((?:${PY_NAME}\.)?${PY_NAME})\[(.+)\]$`, 'su');
+
+export type PythonUnionConstructor = 'Union' | 'Optional';
+
+type ConstructorLookup = (name: string) => PythonUnionConstructor | undefined;
+
+function canonicalTypingConstructor(name: string): PythonUnionConstructor | undefined {
+  if (name === 'Union' || name === 'typing.Union') return 'Union';
+  if (name === 'Optional' || name === 'typing.Optional') return 'Optional';
+  return undefined;
+}
+
+/** Recognize the wrapper before splitting: a container of a union is still a container. */
+function unionBody(spelling: string, constructorOf: ConstructorLookup) {
+  if (!spelling.includes('|') && !spelling.includes(',')) return undefined;
+  let body = stripForwardRefQuotes(spelling.trim()).trim();
+  let [, constructorName, argumentText] = SUBSCRIPT_RE.exec(body) ?? [];
+  let form = constructorName && constructorOf(constructorName);
+  const nullable = form === 'Optional';
+  if (nullable && argumentText !== undefined) {
+    body = stripForwardRefQuotes(argumentText.trim());
+    [, constructorName, argumentText] = SUBSCRIPT_RE.exec(body) ?? [];
+    form = constructorName && constructorOf(constructorName);
+  }
+  const forwardReferences = argumentText !== undefined;
+  if (forwardReferences && form !== 'Union') return undefined;
+  const separator = forwardReferences ? ',' : '|';
+  body = argumentText ?? body;
+  if (!body.includes(separator)) return undefined;
+  return { nullable, forwardReferences, parts: body.split(separator) };
+}
+
+/** Parse simple class alternatives. Named constructors require import evidence at the annotation. */
 export function pythonUnionMembers(
   typeSpelling: string,
-  namesClass: (name: string) => boolean = () => false,
+  constructorOf: ConstructorLookup = canonicalTypingConstructor,
+  memberName?: string,
 ): readonly string[] | undefined {
-  const text = insideOptional(stripArmQuotes(typeSpelling), namesClass);
-  if (text === undefined) return undefined;
-  const subscripted = UNION_SUBSCRIPT_RE.exec(text);
-  if (subscripted !== null && namesClass(subscripted[1])) return undefined;
-  const separator = subscripted === null ? '|' : ',';
-  const body = subscripted === null ? text : subscripted[2];
-  if (!body.includes(separator)) return undefined;
-  const arms: string[] = [];
-  for (const part of body.split(separator)) {
-    const arm = stripArmQuotes(part);
-    if (arm === 'None') continue;
-    if (!UNION_ARM_NAME_RE.test(arm)) return undefined;
-    if (!arms.includes(arm)) arms.push(arm);
+  const body = unionBody(typeSpelling, constructorOf);
+  if (!body) return undefined;
+  const arms = new Set<string>();
+  let nullable = body.nullable;
+  for (const part of body.parts) {
+    // typing.Union accepts string forward references. An infix operator runs
+    // on the operands themselves, so individually quoted strings cannot prove a union.
+    const arm = body.forwardReferences ? stripForwardRefQuotes(part.trim()) : part.trim();
+    if (arm === 'None') nullable = true;
+    else if (UNION_ARM_NAME_RE.test(arm)) arms.add(arm);
+    else return undefined;
   }
-  return arms.length >= 2 ? arms : undefined;
-}
-
-const PY_NAME = String.raw`[\p{L}_][\p{L}\p{N}_]*`;
-const UNION_SUBSCRIPT_RE = new RegExp(String.raw`^((?:${PY_NAME}\.)?Union)\[(.+)\]$`, 'su');
-const OPTIONAL_SUBSCRIPT_RE = new RegExp(String.raw`^((?:${PY_NAME}\.)?Optional)\[(.+)\]$`, 'su');
-const UNION_ARM_NAME_RE = new RegExp(String.raw`^${PY_NAME}(?:\.${PY_NAME})*$`, 'u');
-
-/** The spelling inside an `Optional[...]`, or the text itself when there is none. */
-function insideOptional(text: string, namesClass: (name: string) => boolean): string | undefined {
-  const optional = OPTIONAL_SUBSCRIPT_RE.exec(text);
-  if (optional === null) return text;
-  return namesClass(optional[1]) ? undefined : stripArmQuotes(optional[2]);
-}
-
-/** Trim whitespace and any forward-reference quote left on either end. */
-function stripArmQuotes(text: string): string {
-  let arm = text.trim();
-  if (arm.startsWith('"') || arm.startsWith("'")) arm = arm.slice(1).trimStart();
-  if (arm.endsWith('"') || arm.endsWith("'")) arm = arm.slice(0, -1).trimEnd();
-  return arm;
+  // None has callable special methods (including __str__ and __eq__). Only
+  // discard this arm for ordinary names, whose lookup on None can only raise.
+  if (nullable && memberName?.startsWith('__') && memberName.endsWith('__')) return undefined;
+  return arms.size >= 2 ? [...arms] : undefined;
 }
 
 function stripForwardRefQuotes(text: string): string {

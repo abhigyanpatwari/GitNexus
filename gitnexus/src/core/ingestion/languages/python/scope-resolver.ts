@@ -23,7 +23,7 @@ import type {
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { pythonProvider } from '../python.js';
 import { expandPythonWildcardNames, pythonModuleExports } from './expand-wildcards.js';
-import { pythonUnionMembers } from './interpret.js';
+import { pythonUnionClasses } from './union-receiver.js';
 import {
   isPythonImportedModule,
   pythonNamespaceReceiverPaths,
@@ -171,7 +171,19 @@ const pythonScopeResolver: ScopeResolver = {
 
   // `server: AsyncServer | SyncServer` names two classes. The receiver pass
   // binds a member call on it only when both arms reach the same declaration.
-  unionMembersOf: pythonUnionMembers,
+  unionMembersOf: (spelling, context) => {
+    const arms = pythonUnionClasses(spelling, context);
+    if (!arms) return undefined;
+    return {
+      arms,
+      acceptsMember: (candidate) =>
+        pythonMissingReceiverSubtypeCandidateCompatibility(
+          context.callerFile,
+          context.site,
+          candidate,
+        ) === 'compatible',
+    };
+  },
 
   // Python is dynamically typed — field-fallback heuristic on, return-
   // type propagation across imports on. Both default to true; listed

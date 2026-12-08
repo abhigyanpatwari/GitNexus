@@ -326,6 +326,22 @@ export type LinearizeStrategy = (
 /** Result of `ScopeResolver.arityCompatibility` — mirrors `RegistryProviders.arityCompatibility`. */
 export type ArityVerdict = 'compatible' | 'unknown' | 'incompatible';
 
+export interface UnionReceiverContext {
+  readonly declaredAtScope: ScopeId;
+  readonly position: TypeRef['lookupPosition'];
+  readonly classOfArm: (name: string) => SymbolDefinition | undefined;
+  readonly scopes: ScopeResolutionIndexes;
+  readonly parsedFiles: readonly ParsedFile[];
+  readonly incompleteBases?: ReadonlySet<string>;
+  readonly callerFile: string;
+  readonly site: ReferenceSite;
+}
+
+export interface UnionReceiver {
+  readonly arms: readonly SymbolDefinition[];
+  readonly acceptsMember: (member: SymbolDefinition) => boolean;
+}
+
 export type ReceiverMemberResolution =
   | { readonly kind: 'resolved'; readonly definition: SymbolDefinition }
   | {
@@ -1063,32 +1079,14 @@ export interface ScopeResolver {
   readonly elementTypeOf?: (containerType: string, via: ElementAccessRoute) => string | undefined;
 
   /**
-   * The arms of a union type spelling (`A | B`, `Union[A, B]`), or `undefined`
-   * when the spelling is not a union this language can take apart.
-   *
-   * A union names no single owner, so the receiver pass does not bind one arm.
-   * It asks a narrower question: does every arm reach the SAME declaration of
-   * the member? When each arm inherits `save` from one base class the call has
-   * exactly one possible target whichever arm the value is, and that target is
-   * bound. Arms that declare or override the member separately stay unbound.
-   *
-   * Handed the receiver's type as it was written (`declaredSpelling ??
-   * rawName`), never the capture layer's reduction alone: a container of a
-   * union reduces to the union's own spelling, and a member call on the
-   * container is not a call on an element. An implementation must therefore
-   * decline a container spelling. Arms must come back as names the class
-   * lookup can use; a provider that cannot reduce an arm declines the whole
-   * union.
-   *
-   * `namesClass` answers whether a name resolves to a class from where the
-   * type was written. A language whose union has a named constructor
-   * (`Union[A, B]`) asks it about that name, so a user class of the same name
-   * is read as the generic it is.
+   * Prove the concrete class alternatives of a union as written at its declaration.
+   * The provider checks constructor identity and call shape. The receiver pass
+   * then requires every arm's known method-order prefix to select one declaration.
    */
   readonly unionMembersOf?: (
-    typeSpelling: string,
-    namesClass: (name: string) => boolean,
-  ) => readonly string[] | undefined;
+    spelling: string,
+    context: UnionReceiverContext,
+  ) => UnionReceiver | undefined;
 
   /**
    * The type of an element reached from a call's result: a call-result
