@@ -48,6 +48,7 @@ import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 import { computePhpArityMetadata } from './arity-metadata.js';
 import { synthesizePhpReceiverBinding } from './receiver-binding.js';
 import { getPhpParser, getPhpScopeQuery } from './query.js';
+import { PhpVariableWrites, type PhpWrite } from './variable-writes.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
@@ -156,6 +157,14 @@ export function emitPhpScopeCaptures(
   // parameter and foreach bindings, and the local-inference drop below.
   const docParamDecisions = createPhpDocParamDecisions();
   // The branch-arm answers shared by every rebinding of a parameter.
+  const capturedAssignments = new Set<number>();
+  for (const match of rawMatches) {
+    const binding = match.captures.find(
+      (entry) => entry.name === 'type-binding.constructor' || entry.name === 'type-binding.alias',
+    );
+    if (binding) capturedAssignments.add(binding.node.id);
+  }
+  const writes = new PhpVariableWrites(tree.rootNode, capturedAssignments);
   const branchMemo = createPhpBranchMemo();
 
   // Pre-scan: collect anchor node IDs of property_declaration nodes already
@@ -483,6 +492,12 @@ export function emitPhpScopeCaptures(
     else out.push(grouped);
   }
 
+  for (const write of writes.extra) {
+    if (!isDeclinedPhpDocParamLocal(write.anchor, write.name, docParamDecisions))
+      out.push(
+        ...confineBranchRebinding(phpWriteCapture(write), write.anchor, write.name, branchMemo),
+      );
+  }
   out.push(...walked.inheritance);
   out.push(...walked.docProperties);
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, PHP_CALLABLE_CAPTURE_OPTIONS));
@@ -1855,7 +1870,12 @@ function confineBranchRebinding(
   // A continuation carries only the binding, never the match's other facts.
   const binding: Record<string, Capture> = {};
   for (const [key, capture] of Object.entries(match))
-    if (key.startsWith('@type-binding.') || key.startsWith('@type.')) binding[key] = capture;
+    if (
+      key !== '@type-binding.resume' &&
+      key !== '@type-binding.extent' &&
+      (key.startsWith('@type-binding.') || key.startsWith('@type.'))
+    )
+      binding[key] = capture;
   const continuation = (
     resume: SyntaxNode,
     typed: boolean,
@@ -2001,6 +2021,20 @@ function phpTailJumpTarget(arm: SyntaxNode): SyntaxNode | null {
     if (PHP_JUMP_TARGETS.has(node.type) && --remaining === 0) return node;
   }
   return null;
+}
+
+function phpWriteCapture({ name, anchor, value, extent }: PhpWrite): CaptureMatch {
+  const type = value?.kind === 'object' ? value.type : undefined;
+  return {
+    '@type-binding.alias': nodeToCapture('@type-binding.alias', anchor),
+    '@type-binding.name': syntheticCapture('@type-binding.name', anchor, name),
+    '@type-binding.type': syntheticCapture('@type-binding.type', anchor, type ?? name),
+    '@type-binding.resume': nodeToCapture('@type-binding.resume', anchor),
+    ...(type
+      ? {}
+      : { '@type-binding.untyped': syntheticCapture('@type-binding.untyped', anchor, '') }),
+    ...(extent ? { '@type-binding.extent': nodeToCapture('@type-binding.extent', extent) } : {}),
+  };
 }
 
 /** A branching statement around a rebinding, seen from the arm that holds it. */

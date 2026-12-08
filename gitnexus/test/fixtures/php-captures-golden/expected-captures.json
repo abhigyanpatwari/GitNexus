@@ -471,6 +471,14 @@
     "captureGroups": 7,
     "digest": "0394adb6e9a478294d4ae6809c7f7669405164547c066a30e37f1e8a4eb0cc56"
   },
+  "php-rebinding-flow/app.php": {
+    "captureGroups": 376,
+    "digest": "b707bc17bbcf735558ddc9b87981ec28ab0af01bc2d96baa9e36ec16f2aa4f03"
+  },
+  "php-rebinding-flow/external.php": {
+    "captureGroups": 6,
+    "digest": "6648994487c1d57b52c17ebdb0150f8441d333e081051e56ec5f67b44a7c2e5d"
+  },
   "php-receiver-resolution/app/Models/Repo.php": {
     "captureGroups": 7,
     "digest": "44921bb2ae5aba27957cd45a7d3e515425f27f8e93af5d6285125b94f5d9ba88"
