@@ -196,6 +196,9 @@ function recordDeclaration(
   const parameters = childOfType(node, 'type_parameters');
   const params =
     parameters?.namedChildren.filter((n): n is SyntaxNode => n?.type === 'type_parameter') ?? [];
+  // `name` is the grammar's field for the type after the colon, `T: Base`, and
+  // is absent on `T`: the parameter's own name is a plain `type_identifier`.
+  // So an unconstrained parameter has a null bound and accepts any argument.
   const bounds = params.map((param) => param.childForFieldName('name')?.text ?? null);
   const constrained =
     params.some((param, i) => param.namedChildCount > (bounds[i] ? 2 : 1)) ||

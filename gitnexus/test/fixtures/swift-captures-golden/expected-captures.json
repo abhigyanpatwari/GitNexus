@@ -303,6 +303,14 @@
     "captureGroups": 17,
     "digest": "99408552d4c2dcea78e3dc59ba4471c3508f783bc0ca40c2c9d7de029e3e042c"
   },
+  "swift-property-wrappers/generic-bounds/Models.swift": {
+    "captureGroups": 37,
+    "digest": "54dd754eac35e4136455cf65e34bcfa453dd6517b0fe3ac6f48c9d086a198850"
+  },
+  "swift-property-wrappers/generic-bounds/Views.swift": {
+    "captureGroups": 63,
+    "digest": "6d17bf03724707223dac82dc73cb5e5a28c38950bfb4749bb1e47b7a048e9025"
+  },
   "swift-property-wrappers/imports/Conditional.swift": {
     "captureGroups": 7,
     "digest": "c12e4a2b2741d0ed04fdb19c1fb556334368aa82b7c3c32b4d1818a9d6d55925"

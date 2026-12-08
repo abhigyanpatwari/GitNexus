@@ -206,4 +206,24 @@ describe.skipIf(!swiftAvailable)('Swift property-wrapper type captures', () => {
     ].join('\n');
     expect(siteStates(source)).toEqual({ a: 'unconditional' });
   });
+
+  it('records a bound only for a parameter written with a constraint', () => {
+    const source = [
+      'final class Box<T> {}',
+      'final class Mixed<T: Base, U> {}',
+      'final class Pair<T, U: Model> {}',
+      'final class Where<T> where T: Base {}',
+      'final class Plain {}',
+    ].join('\n');
+    const root = getSwiftParser().parse(source).rootNode;
+    const facts = collectSwiftWrapperFacts(root, 'Probe.swift', []).declarations;
+    const byName = Object.fromEntries(facts.map((d) => [d.path, d]));
+    expect(byName.Box).toMatchObject({ arity: 1 });
+    expect(byName.Box.bounds).toBeUndefined();
+    expect(byName.Mixed.bounds).toEqual(['Base', null]);
+    expect(byName.Pair.bounds).toEqual([null, 'Model']);
+    expect(byName.Where).toMatchObject({ arity: 1, constrained: true });
+    expect(byName.Where.bounds).toBeUndefined();
+    expect(byName.Plain.bounds).toBeUndefined();
+  });
 });

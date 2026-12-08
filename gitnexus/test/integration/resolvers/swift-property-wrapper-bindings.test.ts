@@ -104,6 +104,25 @@ const programs: Program[] = [
     refusals: [3, 4, 5, 8].map((line) => `Views.swift:${line} query sort key not proven`),
   },
   {
+    // swiftc accepts every operand of the first six rows and rejects `ClassBad`,
+    // `ProtoBad`, `WhereBad` and `TwoBad`. `where` and same-type requirements,
+    // and a conformance through an extension (`CondGood`, `ViaExtension`) are not
+    // modelled, so their valid uses are refused rather than bound; `CondBad`
+    // is rejected by swiftc because `Product` does not conform.
+    name: 'generic-bounds',
+    edges: [
+      'Unconstrained -> Class:Models.swift:Box',
+      'ClassOk -> Class:Models.swift:ClassBound',
+      'ClassSelf -> Class:Models.swift:ClassBound',
+      'ProtoOk -> Class:Models.swift:ProtoBound',
+      'TwoOk -> Class:Models.swift:OneBound',
+      'Nested -> Class:Models.swift:Pair',
+    ],
+    refusals: [5, 7, 8, 9, 10, 12, 14, 15, 16].map(
+      (line) => `Views.swift:${line} generic requirements not proven`,
+    ),
+  },
+  {
     // Only the property outside every `#if` is certain to be compiled.
     name: 'nested-conditions',
     edges: ['InBody -> Class:Service.swift:Service'],
