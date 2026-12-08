@@ -28,6 +28,7 @@ app.get('/api/teams', (req, res) => res.json({ teams: [] }));
 app.get('/api/reports/:id', (req, res) => res.json({ report: null }));
 app.get('/api/v1/users', (req, res) => res.json({ users: [] }));
 app.get('/api/v1/twice', (req, res) => res.json({ ok: true }));
+app.get('/api/deep', (req, res) => res.json({ ok: true }));
 app.get('/api/audit', (req, res) => res.json({ entries: [] }));
 app.post('/api/ext/sync', (req, res) => res.json({ ok: true }));
 app.get('/api/invoices', (req, res) => res.json({ invoices: [] }));
@@ -212,6 +213,11 @@ const SOURCES: Record<string, string> = {
     "import { retrying } from './retry';\nexport const retryLiteral = () => retrying('/api/v1/retried');\n",
   'web/src/retry-base.js':
     "import { retrying } from './retry';\nconst V1 = '/api/v1';\nexport const retryUnderBase = () => retrying(`${V1}/retried`);\n",
+  // Star exports in a chain, ending in a module that exports a base beside other names.
+  'web/src/deep/outer.js': `export * from './inner';\n`,
+  'web/src/deep/inner.js': `export * from '../constants';\nexport const OWN = 1;\n`,
+  'web/src/deep/client.js':
+    "import { API_BASE } from './outer';\nexport const loadDeep = () => fetch(`${API_BASE}/deep`);\n",
   // Two requests to one route: one is read only when the wrapper knows how its
   // URL opens, the other whatever the URL is.
   'web/src/twice.js': [
@@ -319,6 +325,11 @@ describe('a request URL that opens with a base constant', () => {
     },
     { label: 'an imported constant', route: 'GET /api/items', file: 'web/src/imported.ts' },
     { label: 'a constant behind a barrel', route: 'GET /api/tags', file: 'web/src/barrel.js' },
+    {
+      label: 'a constant behind a chain of star exports',
+      route: 'GET /api/deep',
+      file: 'web/src/deep/client.js',
+    },
     { label: 'a constant behind a path alias', route: 'GET /api/teams', file: 'web/src/alias.js' },
     {
       label: 'a base exported as a default value',
