@@ -325,8 +325,13 @@ function namedElement(
   previous: string | undefined,
 ): string | undefined {
   const context = via.declarationContext;
+  // An Array member, such as length or push, is not the element the array holds.
+  const arrayMember =
+    token &&
+    (arrayProperties.has(token) || objectProperties.has(token)) &&
+    builtinArray(container, name, via);
+  if (arrayMember) return via.rejectOperand?.();
   if (token && objectProperties.has(token)) return previous;
-  if (token && arrayProperties.has(token) && builtinArray(container, name, via)) return previous;
   if (
     via.hasDeclaration?.('Object') ||
     allowsImplicitIndex(context.useSite.inScope, context.indexes)

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 import { getRelationships, runPipelineFromRepo, useFixture, writeFixtureRepo } from './helpers.js';
 import {
   emptyParseCache,
@@ -381,6 +382,31 @@ function localNamed(v: Array<User>) { v['missing'].save() }`,
     });
   },
 );
+
+describe.each([true, false])('TypeScript Array members with noImplicitAny=%s', (noImplicitAny) => {
+  const result = useFixture('ts-array-members-' + noImplicitAny, {
+    // The members are not elements: tsc types v['length'] as number and v['push'] as a function.
+    'probe.ts': `export {};
+class User { save() { return 1 } }
+class Other { save() { return 2 } }
+function element(v: User[]) { return v[0].save() }
+function elementByName(v: User[]) { return v['0'].save() }
+function arrayLength(v: User[]) { return v['length'].save() }
+function arrayPush(v: User[]) { return v['push'].save() }
+function objectMember(v: User[]) { return v['toString'].save() }
+function readonlyLength(v: ReadonlyArray<User>) { return v['length'].save() }
+function genericLength(v: Array<User>) { return v['length'].save() }
+function recordMember(v: Record<string, User>) { return v['toString'].save() }`,
+    'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true, noImplicitAny } }),
+  });
+  it('does not type an Array member as the element and keeps real element accesses', () => {
+    const callers = getRelationships(result(), 'CALLS')
+      .filter(({ rel }) => rel.targetId === 'Method:probe.ts:User.save#0')
+      .map(({ source }) => source)
+      .sort(compareCodeUnits);
+    expect(callers).toEqual(['element', 'elementByName', 'recordMember']);
+  });
+});
 
 describe('numeric property names', () => {
   const result = useFixture('ts-numeric-property', {
