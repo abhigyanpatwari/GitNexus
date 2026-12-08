@@ -1455,10 +1455,11 @@ function memberPropertyWriteIndex(text: string, receiver: string, prop: string):
   // Identifier start boundary — not `\b`, which fails before `$`-prefixed
   // names (`$req.body =` has no word boundary before `$`). Include compound
   // assignments (`+=`, `||=`, …) and updates (`req.body++` / `++req.body`).
-  // A computed key other than a lone string literal (`req[k]`, `req[`body`]`)
-  // may name `prop`, so it counts as a write of it too (under-kill).
-  const computedKey = String.raw`\[(?!\s*['"][^'"\]]*['"]\s*\])[^\]]*\]`;
-  const memberAccess = String.raw`(\.${escapedProp}|\[['"]${escapedProp}['"]\]|${computedKey})`;
+  // A computed key other than an unescaped lone string literal (`req[k]`,
+  // `req[`body`]`, `req["\x62ody"]`, `req['\u0062ody']`) may name `prop`, so
+  // it counts as a write of it too (under-kill).
+  const computedKey = String.raw`\[(?!\s*(?:'[^'\\\]]*'|"[^"\\\]]*")\s*\])[^\]]*\]`;
+  const memberAccess = String.raw`(\.${escapedProp}|\[\s*(?:'${escapedProp}'|"${escapedProp}")\s*\]|${computedKey})`;
   const member = String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*${memberAccess}`;
   const assignRe = new RegExp(String.raw`${member}\s*${ASSIGN_OP}`);
   const updateRe = new RegExp(
