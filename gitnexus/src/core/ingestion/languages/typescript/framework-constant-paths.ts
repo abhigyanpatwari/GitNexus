@@ -314,7 +314,7 @@ export function extractFrameworkRouteFacts(
       path
         .slice(1)
         .split('/')
-        .every((segment) => /^(?:[\w~-]+|:\w+\??)$/.test(segment))
+        .every((segment) => /^(?:[\p{L}\p{M}\p{N}_~-]+|:\w+\??)$/u.test(segment))
     )
       return { hono: paths, express: 'optional-parameter' };
     const express = /[\\*{}"]/u.test(path) ? 'unknown' : 'unverified';

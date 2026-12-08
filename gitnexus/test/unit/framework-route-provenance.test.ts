@@ -386,6 +386,37 @@ function handler() {} function other() {}`);
     ]);
   });
 
+  async function foldedRoutes(manifest: string, filePath: string, source: string) {
+    const root = packages.dir();
+    writeFileSync(path.join(root, 'package.json'), manifest);
+    const config = await typescriptScopeResolver.loadResolutionConfig?.(root);
+    return typescriptProvider
+      .resolveRouteFacts?.([{ filePath, facts: facts(source, filePath) }], {
+        resolveImportTargets: () => [],
+        resolutionConfigFor: () => config,
+      })
+      ?.map(({ routePath }) => routePath);
+  }
+
+  const optionalRoute = (route: string) => `import express from 'express'; const app = express();
+    const OPTIONAL = '${route}'; try { app.get(OPTIONAL, handle); } catch {}
+    function handle() {}`;
+
+  // path-to-regexp 0.1.12, the matcher of Express 4, rewrites only `.`, `*` and `/(` in a
+  // literal and reads a parameter name as `\w+`, so a non-ASCII literal segment is plain text.
+  it.each(['/café/:id?', '/日本/:id?', '/a/ü-é_~/:id?'])(
+    'folds the Express 4 optional parameter of %s',
+    async (route) => {
+      const manifest = '{"dependencies":{"express":"~4.21.0"}}';
+      expect(await foldedRoutes(manifest, 'server.ts', optionalRoute(route))).toEqual([route]);
+    },
+  );
+
+  it('keeps a non-ASCII parameter name unresolved on Express 4', async () => {
+    const manifest = '{"dependencies":{"express":"~4.21.0"}}';
+    expect(await foldedRoutes(manifest, 'server.ts', optionalRoute('/items/:índice?'))).toEqual([]);
+  });
+
   it('checks folded paths against the resolved router at registrations, builders, mounts and helper calls', () => {
     const router = Router();
     for (const invalid of ['/items/:id?', '/adjacent/:a:b']) {
