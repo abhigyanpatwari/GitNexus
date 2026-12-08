@@ -11,7 +11,19 @@ export function jsDocArrayElement(type: string): string | undefined {
   return ARRAY_APPLICATION.exec(spelling)?.[2];
 }
 
-const VALUE_LITERALS = new Set(['number', 'string', 'true', 'false', 'null', 'array', 'object']);
+const VALUE_LITERALS = new Set([
+  'number',
+  'string',
+  'true',
+  'false',
+  'null',
+  'undefined',
+  'array',
+  'object',
+  'template_string',
+  'regex',
+  'unary_expression',
+]);
 
 /** Parameters and literal-valued locals do not declare a JSDoc type of that name. */
 function claimsArrayType(root: SyntaxNode, claim: NameClaim): boolean {
