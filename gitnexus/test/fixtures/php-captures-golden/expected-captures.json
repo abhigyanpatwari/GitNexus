@@ -472,8 +472,8 @@
     "digest": "0394adb6e9a478294d4ae6809c7f7669405164547c066a30e37f1e8a4eb0cc56"
   },
   "php-rebinding-flow/app.php": {
-    "captureGroups": 614,
-    "digest": "bcc0453ab0a78565c90231049a5ad210c8369777ea3f4579ab0f03ba802852a9"
+    "captureGroups": 646,
+    "digest": "f1c925fc2cf2be2832370e4426dc51afa862ed9528783e36c28238bd8d52904b"
   },
   "php-rebinding-flow/external.php": {
     "captureGroups": 6,
@@ -496,8 +496,8 @@
     "digest": "fc39dbb91468db99b833e18aa08f2df2fd8760588e184170f76bfaf32a3f0c15"
   },
   "php-response-shapes/api/submit.php": {
-    "captureGroups": 18,
-    "digest": "f10a59dd26b7002bcc406bb04aea7ad068b2cb691b3716cc62e681afa000c2c4"
+    "captureGroups": 19,
+    "digest": "c1084e66b2dbbf7e857eeacea1abbc5dd8c93a9ced1554920ae5f9082666366f"
   },
   "php-response-shapes/includes/auth.php": {
     "captureGroups": 4,

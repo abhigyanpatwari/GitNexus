@@ -1,6 +1,8 @@
 <?php
 class A { public string $tag = 'A'; function m() { return 'A'; } }
 class B { public string $tag = 'B'; function m() { return 'B'; } }
+class E extends Exception { function m() { return 'E'; } }
+class F extends Exception { function m() { return 'F'; } }
 function skippedAnd(A $p) { false && ($p = new B()); return $p->m(); }
 function skippedUnary(A $p) { !true && ($p = new B()); return $p->m(); }
 function skippedArray(A $p) { [] ?? ($p = new B()); return $p->m(); }
@@ -63,13 +65,15 @@ function conditionalExit(A $p, bool $flag) {
     if ($flag) { $p = new B(); if ($flag) { return $p->m(); } }
     return $p->m();
 }
+function caught(A $p) { try { throw new E(); } catch (E $p) { return $p->m(); } }
+function unionCatch(A $p, bool $flag) { try { throw $flag ? new E() : new F(); } catch (E|F $p) { return $p->m(); } }
 function opaqueFactory() { $name = ['B'][0]; return new $name(); }
 function unreadable(A $p) { $p = opaqueFactory(); return $p->m(); }
 
-foreach (['skippedAnd', 'skippedUnary', 'skippedArray', 'takenEmptyArray', 'takenAnd', 'skippedOr', 'takenOr', 'skippedTernary', 'takenTernary', 'skippedMatch', 'takenMatch', 'skippedCoalesce', 'takenCoalesce', 'skippedCoalesceAssign', 'takenCoalesceAssign', 'writeField', 'destructure', 'localFactory', 'escapedFactory', 'importGlobal', 'variableWrite', 'aliasWrite', 'detachedAlias', 'refClosure', 'valueClosure', 'mixedRefClosure', 'unsetCapture', 'nestedInvoke', 'reusedClosure', 'resetClosure', 'jump', 'unreadable'] as $probe) {
+foreach (['skippedAnd', 'skippedUnary', 'skippedArray', 'takenEmptyArray', 'takenAnd', 'skippedOr', 'takenOr', 'skippedTernary', 'takenTernary', 'skippedMatch', 'takenMatch', 'skippedCoalesce', 'takenCoalesce', 'skippedCoalesceAssign', 'takenCoalesceAssign', 'writeField', 'destructure', 'localFactory', 'escapedFactory', 'importGlobal', 'variableWrite', 'aliasWrite', 'detachedAlias', 'refClosure', 'valueClosure', 'mixedRefClosure', 'unsetCapture', 'nestedInvoke', 'reusedClosure', 'resetClosure', 'jump', 'caught', 'unreadable'] as $probe) {
     echo $probe, ' ', $probe(new A()), PHP_EOL;
 }
-foreach (['mixedAnd', 'mixedTernary', 'mixedMatch', 'mixedJump', 'sameJump', 'detachedCapture', 'conditionalReset', 'sameMatch', 'sameJoin', 'sameJoinTwice', 'conditionalExit'] as $probe) {
+foreach (['mixedAnd', 'mixedTernary', 'mixedMatch', 'mixedJump', 'sameJump', 'unionCatch', 'detachedCapture', 'conditionalReset', 'sameMatch', 'sameJoin', 'sameJoinTwice', 'conditionalExit'] as $probe) {
     echo $probe, ' ', $probe(new A(), false), '/', $probe(new A(), true), PHP_EOL;
 }
 echo 'mixedCoalesce ', mixedCoalesce(new A(), 0), '/', mixedCoalesce(new A(), null), PHP_EOL;

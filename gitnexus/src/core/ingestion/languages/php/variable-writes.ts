@@ -37,6 +37,7 @@ const EVENTS = [
   ...STORES,
   'unset_statement',
   'global_declaration',
+  'catch_clause',
   'update_expression',
   'static_variable_declaration',
   'argument',
@@ -460,9 +461,27 @@ export class PhpVariableWrites {
     }
   }
 
+  private caught(node: SyntaxNode): void {
+    const body = node.parent?.childForFieldName('body');
+    if (!body?.namedChildren.some((statement) => statement.type !== 'comment')) return;
+    const name = node.childForFieldName('name');
+    if (!name) return;
+    const types = node.childForFieldName('type')?.namedChildren;
+    const type = types?.length === 1 ? types[0].text : undefined;
+    this.extra.push({
+      anchor: name,
+      name: name.text,
+      value: type ? { kind: 'object', type } : undefined,
+      extent: node,
+    });
+  }
+
   private observe(node: SyntaxNode): void {
     if (this.jumps.size && this.jumpPast(node)?.definite) return;
     switch (node.type) {
+      case 'catch_clause':
+        this.caught(node);
+        break;
       case 'assignment_expression':
       case 'augmented_assignment_expression':
       case 'reference_assignment_expression':

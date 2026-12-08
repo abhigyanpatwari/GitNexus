@@ -46,6 +46,7 @@ const expected = {
     'unsetCapture',
     'valueClosure',
   ],
+  E: ['caught'],
 };
 const unresolved = [
   'mixedAnd',
@@ -57,6 +58,7 @@ const unresolved = [
   'conditionalReset',
   'detachedCapture',
   'nestedInvoke',
+  'unionCatch',
   'escapedFactory',
   'factory',
   'mixedFactory',

@@ -1797,20 +1797,18 @@ const CASES: readonly LanguageCase[] = [
         status: 'resolves',
       },
       {
-        // Wants HErr.save.
+        // The empty try cannot enter its handler.
         name: 'control-catch',
         callerId: `Function:${PHP_FILE}:controlCatch`,
         targets: [],
-        status: 'known-gap',
-        reason: 'catch bindings are untyped even without shadowing',
+        status: 'resolves',
       },
       {
-        // Wants HErr.save; the parameter's type leaks into the catch block.
+        // If after() throws an HErr, its catch variable replaces the parameter.
         name: 'catch-rebinding',
         callerId: `Function:${PHP_FILE}:catchRebind`,
-        targets: [phpM('Address.after'), phpM('Address.before'), phpM('Address.save')],
-        status: 'known-gap',
-        reason: 'catch bindings are untyped, so the parameter still owns the name',
+        targets: [phpM('Address.after'), phpM('Address.before'), phpM('HErr.save')],
+        status: 'resolves',
       },
       {
         // A rebinding in one arm does not reach the sibling arm.
