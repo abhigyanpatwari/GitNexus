@@ -1971,6 +1971,46 @@ interface PoolObservedState {
   metadata?: Awaited<ReturnType<typeof loadMeta>>;
 }
 
+/** The line fields of one symbol position in a `trace` result. */
+interface TraceLines {
+  startLine?: number | null;
+  endLine?: number | null;
+}
+
+/** Where a `trace` result carries symbol positions. */
+interface TraceLineFields {
+  from?: TraceLines;
+  to?: TraceLines;
+  hops?: TraceLines[];
+  furthest?: TraceLines | null;
+  candidates?: TraceLines[];
+}
+
+function withDisplayLines(position: TraceLines): TraceLines {
+  const shown: TraceLines = { ...position };
+  if (typeof shown.startLine === 'number') shown.startLine = toDisplayLine(shown.startLine);
+  if (typeof shown.endLine === 'number') shown.endLine = toDisplayLine(shown.endLine);
+  return shown;
+}
+
+/**
+ * `trace` reads symbol lines from the graph, where they are 0-based. Present
+ * them 1-based like `context`, `query` and `impact` (#2377): both endpoints,
+ * every hop, the furthest symbol of a no_path and the candidates of an
+ * ambiguous endpoint.
+ */
+function traceWithDisplayLines(result: TraceLineFields): TraceLineFields {
+  const shown: TraceLineFields = { ...result };
+  if (shown.from) shown.from = withDisplayLines(shown.from);
+  if (shown.to) shown.to = withDisplayLines(shown.to);
+  if (shown.furthest) shown.furthest = withDisplayLines(shown.furthest);
+  if (shown.hops) shown.hops = shown.hops.map((hop) => withDisplayLines(hop));
+  if (shown.candidates) {
+    shown.candidates = shown.candidates.map((candidate) => withDisplayLines(candidate));
+  }
+  return shown;
+}
+
 /**
  * The text of one Markdown table cell. A literal `|` ends a cell, so one
  * inside a column name or a value (a union type or `||` in a symbol's
@@ -2120,20 +2160,12 @@ export class LocalBackend {
 
   /**
    * Adapt local `trace` to the group port. The assembled group/cross-repo trace
-   * presents 1-based endpoints (via resolveSymbolForGroup), so convert the hop
-   * lines here too — otherwise one response mixes 1-based endpoints with 0-based
-   * hops (#2380). Single-repo `trace` dispatches directly (not through this
-   * port) and stays 0-based (documented full-parity follow-up).
+   * presents 1-based endpoints (via resolveSymbolForGroup), and `trace` presents
+   * its hop lines 1-based too, so one response never mixes the two bases
+   * (#2380). The hops must not be converted a second time here.
    */
   private async traceForGroup(repo: RepoHandle, params: TraceParams): Promise<unknown> {
-    const result = await this.trace(repo, params);
-    const hops = (result as { hops?: Array<{ startLine?: number | null }> }).hops;
-    if (Array.isArray(hops)) {
-      for (const hop of hops) {
-        hop.startLine = toDisplayLine(hop.startLine);
-      }
-    }
-    return result;
+    return this.trace(repo, params);
   }
 
   /**
@@ -7722,7 +7754,7 @@ export class LocalBackend {
 
   private async trace(repo: RepoHandle, params: TraceParams): Promise<any> {
     try {
-      return await this._traceImpl(repo, params);
+      return traceWithDisplayLines(await this._traceImpl(repo, params));
     } catch (err: any) {
       return {
         status: 'error',
