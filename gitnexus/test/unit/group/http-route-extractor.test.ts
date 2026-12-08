@@ -5234,6 +5234,44 @@ async def standalone():
         ]);
       });
 
+      it('falls back to GET for a recorded request whose method no one proves', async () => {
+        // `verb` is not a literal, so the request has no proved method and the scanner
+        // reports no detection for it; the edge still records the site.
+        const source = [
+          'export async function send(API: string, verb: string) {',
+          '  return fetch(`${API}/orders`, { method: verb });',
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-unproved-method',
+            source,
+            [['/api/orders', 'fetch-url-match|via:uid-send|site:1:9::uid-send|base:API=/api']],
+            [['uid-send', 'send', 0, 2]],
+          ),
+        ).toEqual([['http::GET::/api/orders', 'send']]);
+      });
+
+      it('keeps the proved method of a request listed once without it', async () => {
+        // No detection at the site: the request is sent by a wrapper. Its reading as written
+        // proves no method, the one under the base proves POST.
+        const source = 'export async function send() {}\n';
+        expect(
+          await contractsOf(
+            'base-proved-elsewhere',
+            source,
+            [
+              [
+                '/api/orders',
+                'fetch-url-match|via:uid-send|site:9:9::uid-send|site:9:9:POST:uid-send|base:API=/api',
+              ],
+            ],
+            [['uid-send', 'send', 0, 0]],
+          ),
+        ).toEqual([['http::POST::/api/orders', 'send']]);
+      });
+
       it('leaves an edge that names no base to the requests written with its path', async () => {
         // No base path in this file: `CDN` and `HOST` are origins, and the edges
         // come from the requests written in full, as before.

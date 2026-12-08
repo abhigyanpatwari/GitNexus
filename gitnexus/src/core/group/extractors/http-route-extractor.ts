@@ -483,10 +483,12 @@ function requestsForFetchContract(
   }
   const bySite = new Map(consumers.map((d) => [d.requestSite, d]));
   const requests: FetchRequest[] = [];
-  for (const [, site, provedMethod, owner] of sites) {
+  // One request is listed once per reading, and only a reading under a base proves the method.
+  const provedAt = new Map(sites.filter((s) => s[2]).map((s) => [s[1], s[2]]));
+  for (const [, site, , owner] of sites) {
     const detection = bySite.get(site);
-    const method = provedMethod || detection?.method;
-    if (!method) continue;
+    // A request nobody proves a method for keeps the conservative `GET` of a graph consumer.
+    const method = provedAt.get(site) || detection?.method || 'GET';
     requests.push({
       method,
       owner,
