@@ -54,20 +54,29 @@ export function cppCallObject(
     : factsByFile.get(file)?.receivers[sourceRangeKey(site.atRange)];
 }
 
+function cvOf(isConst: boolean, isVolatile: boolean): KnownCv {
+  if (isConst && isVolatile) return 'const volatile';
+  if (isConst) return 'const';
+  return isVolatile ? 'volatile' : 'none';
+}
+
+function refQualifierCategory(text: string): Category | undefined {
+  if (text === '&') return 'lvalue';
+  if (text === '&&') return 'rvalue';
+  return undefined;
+}
+
 export function cppMethodQualifiers(declarator: SyntaxNode): CppImplicitObject {
-  let isConst = false;
-  let isVolatile = false;
+  const qualifiers = new Set<string>();
   let category: Category | undefined;
   for (const child of declarator.namedChildren) {
     if (child?.type === 'type_qualifier') {
-      if (child.text === 'const') isConst = true;
-      if (child.text === 'volatile') isVolatile = true;
+      qualifiers.add(child.text);
     } else if (child?.type === 'ref_qualifier') {
-      if (child.text === '&') category = 'lvalue';
-      if (child.text === '&&') category = 'rvalue';
+      category = refQualifierCategory(child.text) ?? category;
     }
   }
-  const cv = isConst ? (isVolatile ? 'const volatile' : 'const') : isVolatile ? 'volatile' : 'none';
+  const cv = cvOf(qualifiers.has('const'), qualifiers.has('volatile'));
   return { cv, ...(category && { category }) };
 }
 
