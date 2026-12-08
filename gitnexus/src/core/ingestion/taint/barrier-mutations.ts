@@ -145,7 +145,7 @@ function aliasesSubject(
 ): boolean {
   const checked = useKey(subject.controllerBlock, subject.statementIndex, subject.subjectBinding);
   const path = [write.property ?? null, ...(write.tail ?? [])];
-  const slot = path[path.length - 1];
+  const slot = path.at(-1) ?? null;
   const owner = valueOrigins(origins, key, path.slice(0, -1));
   if (
     (slot === null || slot === subject.subjectProperty) &&

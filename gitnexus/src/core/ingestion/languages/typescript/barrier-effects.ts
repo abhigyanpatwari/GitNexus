@@ -39,7 +39,8 @@ function targetOf(node: SyntaxNode | null, operands: Operands): Target | undefin
   }
   if (root?.type !== 'identifier' && root?.type !== 'shorthand_property_identifier')
     return undefined;
-  return { binding: operands.resolve(root), path: path.reverse() };
+  path.reverse();
+  return { binding: operands.resolve(root), path };
 }
 
 function assignedMembers(node: SyntaxNode | null, add: (node: SyntaxNode) => void): void {
