@@ -13,6 +13,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -59,6 +60,26 @@ interface VisibilityProgram {
   indexRoot?: string;
   target?: [name: string, file: string];
 }
+
+const transitiveProgram: VisibilityProgram = {
+  name: 'transitive package Using',
+  caller: 'App/Painter.cs',
+  files: {
+    'App/App.csproj': sdkProject(
+      '<ItemGroup><ProjectReference Include="../Bridge/Bridge.csproj" /></ItemGroup>',
+    ),
+    'Bridge/Bridge.csproj': sdkProject(
+      '<ItemGroup><PackageReference Include="Local.TransitiveUsing" Version="1.0.0" /></ItemGroup>',
+    ),
+    'Bridge/Marker.cs': 'namespace Vendor.Proto { public class Marker {} }',
+    'NuGet.Config':
+      '<configuration><packageSources><clear/><add key="local" value="./feed"/></packageSources></configuration>',
+    'Package/Local.TransitiveUsing.nuspec':
+      '<package><metadata><id>Local.TransitiveUsing</id><version>1.0.0</version><authors>Fixture</authors><description>Compiler fixture</description></metadata><files><file src="buildTransitive/*.props" target="buildTransitive"/></files></package>',
+    'Package/buildTransitive/Local.TransitiveUsing.props': `<Project>${usingGroup}</Project>`,
+  },
+  visible: true,
+};
 
 const visibilityPrograms: VisibilityProgram[] = [
   {
@@ -292,26 +313,6 @@ const visibilityPrograms: VisibilityProgram[] = [
     visible: true,
   },
   {
-    name: 'transitive package Using',
-    caller: 'App/Painter.cs',
-    files: {
-      'App/App.csproj': sdkProject(
-        '<ItemGroup><ProjectReference Include="../Bridge/Bridge.csproj" /></ItemGroup>',
-      ),
-      'Bridge/Bridge.csproj': sdkProject(
-        '<ItemGroup><PackageReference Include="Local.TransitiveUsing" Version="1.0.0" /></ItemGroup>',
-      ),
-      'Bridge/Marker.cs': 'namespace Vendor.Proto { public class Marker {} }',
-      'NuGet.Config':
-        '<configuration><packageSources><clear/><add key="local" value="./feed"/></packageSources></configuration>',
-      // Reproduce the compiler input with `dotnet pack Package/Local.TransitiveUsing.nuspec -o feed`.
-      'Package/Local.TransitiveUsing.nuspec':
-        '<package><metadata><id>Local.TransitiveUsing</id><version>1.0.0</version><authors>Fixture</authors><description>Compiler fixture</description></metadata><files><file src="buildTransitive/*.props" target="buildTransitive"/></files></package>',
-      'Package/buildTransitive/Local.TransitiveUsing.props': `<Project>${usingGroup}</Project>`,
-    },
-    visible: true,
-  },
-  {
     name: 'conditional shadow',
     files: {
       'Other.cs': '#if SHADOW\nnamespace Game.Vendor.Proto { public class Decoy {} }\n#endif\n',
@@ -380,10 +381,12 @@ describe('C# global-name fallback respects namespace visibility', () => {
   const analyze = async (
     files: Record<string, string>,
     indexRoot = '.',
+    prepare?: (dir: string) => void,
   ): Promise<PipelineResult> => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-csharp-fallback-'));
     dirs.push(dir);
     writeFixtureRepo(dir, files);
+    prepare?.(dir);
     return runPipelineFromRepo(path.join(dir, indexRoot), () => {});
   };
 
@@ -399,6 +402,57 @@ describe('C# global-name fallback respects namespace visibility', () => {
     },
     60_000,
   );
+
+  it('resolves a Using supplied by a restored transitive package', async (context) => {
+    const sdks = spawnSync('dotnet', ['--list-sdks'], { encoding: 'utf8' });
+    if (!/^11\./m.test(sdks.stdout ?? '')) context.skip('requires the .NET 11 SDK');
+    const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-nuget-'));
+    dirs.push(cache);
+    const result = await analyze(visibilityFixture(transitiveProgram), '.', (dir) => {
+      const options = {
+        cwd: dir,
+        encoding: 'utf8' as const,
+        timeout: 90_000,
+        env: {
+          ...process.env,
+          NUGET_PACKAGES: path.join(cache, 'packages'),
+          DOTNET_CLI_HOME: cache,
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1',
+          DOTNET_NOLOGO: '1',
+        },
+      };
+      execFileSync(
+        'dotnet',
+        ['pack', 'Package/Local.TransitiveUsing.nuspec', '-o', 'feed'],
+        options,
+      );
+      execFileSync(
+        'dotnet',
+        [
+          'build',
+          'App/App.csproj',
+          '--disable-build-servers',
+          '-m:1',
+          '-p:UseSharedCompilation=false',
+        ],
+        options,
+      );
+      const items = JSON.parse(
+        execFileSync('dotnet', ['msbuild', '-nologo', '-getItem:Using', 'App/App.csproj'], options),
+      );
+      expect(items.Items.Using).toContainEqual(
+        expect.objectContaining({
+          Identity: 'Vendor.Proto',
+          DefiningProjectFullPath: expect.stringMatching(
+            /[/\\]buildTransitive[/\\]Local\.TransitiveUsing\.props$/,
+          ),
+        }),
+      );
+    });
+    expect(callTargetsFrom(result, 'Paint', 'App/Painter.cs')).toEqual([
+      ['Color', 'App/Vendor.cs'],
+    ]);
+  }, 120_000);
 
   let plain: PipelineResult;
   beforeAll(async () => {
