@@ -117,3 +117,14 @@ To use the TypeScript producer with another analyzer, run the following from `gi
 node tools/compiler-conformance/typescript/compiler-report.mjs path/to/project CALLS > compiler.json
 node tools/compiler-conformance/compare.mjs compiler.json analyzer.json
 ```
+
+## Coverage credit and adding a provider
+
+On pull requests, each `compiler-conformance` run records which `src/**/*.ts` lines and branches it executed, and the changed-code coverage gate counts them with the Vitest results. A run writes two files to its `<id>-conformance-coverage` artifact. `lcov.info` is appended to the CLI LCOV that SonarCloud reads. `source-coverage.json` comes from `report-source-coverage.mjs`, which maps the run's V8 counters through the `dist` source maps with the mapper Vitest uses. `.github/scripts/conformance-coverage-evidence.cjs` ORs the lines and uniquely matched branch outcomes of every report into the Vitest baseline. Gate runs with no report, or with a listed report that is missing, fail.
+
+To add a provider, change these places. `gitnexus/test/unit/conformance-providers.test.ts` fails with a message naming any that is missing.
+
+1. `.github/scripts/conformance-providers.cjs`: add `{ id, label }`, where `id` is the provider's directory name under `src/core/ingestion/languages/`. `ci-plan.cjs` derives the `tests / <label> compiler conformance` check name and the test-path pattern from it.
+2. `gitnexus/package.json`: add the script `test:conformance:<id>`.
+3. `.github/workflows/ci-tests.yml`, job `compiler-conformance`: add `{ provider: <id>, label: <label> }` to the matrix.
+4. `.github/workflows/ci-tests.yml`, job `coverage-merge`: add a `Download <label> conformance coverage` step with an `id` (name `<id>-conformance-coverage`, path `${{ runner.temp }}/<id>-conformance-coverage`), add that step's outcome to the condition of `Add compiler conformance to the CLI LCOV report`, and add `<id>` to the `CONFORMANCE_PROVIDERS` value.
