@@ -144,6 +144,7 @@ const isKotlinPlatformModule = (specifier: string): boolean =>
   /^(?:java|kotlin)(?:\.|$)/.test(specifier);
 
 export const kotlinProvider = defineLanguage({
+  overloadsFreeFunctions: true,
   rename: kotlinRenameProvider,
   id: SupportedLanguages.Kotlin,
   extensions: ['.kt', '.kts'],

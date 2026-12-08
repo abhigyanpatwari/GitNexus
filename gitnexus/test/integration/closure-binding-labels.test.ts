@@ -577,7 +577,7 @@ describeIfWorkerBuilt('a closure binding as a call SOURCE (#2699 part B)', () =>
       'fun target(x: Int): Int = x\n\nval handler = { x: Int -> target(x) }\n',
     );
 
-    expect(targets).toEqual(['rel:CALLS:Function:A.kt:handler->Function:A.kt:target']);
+    expect(targets).toEqual(['rel:CALLS:Function:A.kt:handler->Function:A.kt:target#1~Int']);
   });
 
   it('Kotlin: a call at block level is not attributed to a nested named function (#2736)', async () => {
@@ -592,7 +592,7 @@ describeIfWorkerBuilt('a closure binding as a call SOURCE (#2699 part B)', () =>
         '  return 0\n}\n',
     );
 
-    expect(targets).toEqual(['rel:CALLS:Function:Block.kt:outer->Function:Block.kt:target']);
+    expect(targets).toEqual(['rel:CALLS:Function:Block.kt:outer#0->Function:Block.kt:target#0']);
   });
 
   it('PHP: a call inside the closure IS attributed to the binding (#2699 S1)', async () => {
@@ -761,6 +761,6 @@ describeIfWorkerBuilt('a value binding is never aliased onto a same-named callab
       'fun make(): Int = 1\n\nval made = make()\n\nfun caller(): Int {\n    return made\n}\n',
     );
 
-    expect(targets).toEqual(['Function:Made.kt:make']);
+    expect(targets).toEqual(['Function:Made.kt:make#0']);
   });
 });
