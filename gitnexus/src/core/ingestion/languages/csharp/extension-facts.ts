@@ -7,7 +7,8 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
-import type { ArgumentFacts } from './argument-evidence.js';
+import { publicMember, type ArgumentFacts } from './argument-evidence.js';
+import { collectModifierTexts } from '../../field-extractors/configs/helpers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js';
 import { csharpMethodConfig } from '../../method-extractors/configs/csharp.js';
@@ -56,6 +57,7 @@ interface FileFacts {
   valueTypes: Record<string, 'boxable' | 'ref'>;
   restrictedParameters: Record<string, true>;
   privateMethods: Record<string, true>;
+  methodAccess?: Record<string, { isPublic: boolean; isStatic: boolean }>;
 }
 
 function position(range: Pick<Range, 'startLine' | 'startCol'>): string {
@@ -151,6 +153,12 @@ function recordMethod(facts: FileFacts, method: SyntaxNode, name: SyntaxNode): v
   if (canBePrivate && csharpMethodConfig.extractVisibility(method) === 'private') {
     facts.privateMethods[key] = true;
   }
+  facts.methodAccess ??= {};
+  const modifiers = collectModifierTexts(method);
+  facts.methodAccess[key] = {
+    isPublic: publicMember(method, modifiers),
+    isStatic: modifiers.has('static'),
+  };
   const signature = extensionSignature(method);
   if (signature) facts.signatures[key] = signature;
 }
@@ -259,6 +267,11 @@ export function signatureOf(
   return def.nameRange && facts?.signatures[position(def.nameRange)];
 }
 
+export function methodAccessOf(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  const facts = workspaces.get(scopes.scopeTree)?.files.get(def.filePath);
+  return def.nameRange && facts?.methodAccess?.[position(def.nameRange)];
+}
+
 export function isPrivateInstanceCandidate(
   def: SymbolDefinition,
   scopes: ScopeResolutionIndexes,
@@ -306,6 +319,13 @@ export function scalarMemberOf(
   return type ? member : undefined;
 }
 
+export function recordedCallArguments(
+  file: FileFacts | undefined,
+  site: ReferenceSite,
+): readonly ExtensionArgument[] | undefined {
+  return site.nameRange && file?.calls[position(site.nameRange)];
+}
+
 export function extensionArguments(
   scopes: ScopeResolutionIndexes,
   path: string,
@@ -313,7 +333,7 @@ export function extensionArguments(
 ): readonly ExtensionArgument[] | undefined {
   const file = workspaces.get(scopes.scopeTree)?.files.get(path);
   if (!file || !site.nameRange) return undefined;
-  const recorded = file.calls[position(site.nameRange)];
+  const recorded = recordedCallArguments(file, site);
   if (!recorded) return site.argumentTypes?.map((type) => ({ type }));
   return recorded.map((arg, i) => {
     const inferred = site.argumentTypes?.[i];

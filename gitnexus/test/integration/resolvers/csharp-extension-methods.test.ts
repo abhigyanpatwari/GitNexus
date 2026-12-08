@@ -561,9 +561,8 @@ const ROWS: readonly Row[] = [
   // `int?`), so it must not rule out Rate(int?) and leave Rate(object), which
   // the compiler does not pick. Like main, this records no target.
   { source: 'RateNull', member: 'Rate', targets: [] },
-  // Whether an `int` constant fits `byte` depends on its value, so it must not
-  // outrank Pick(object), which the compiler picks for 1000. Like main, no target.
-  { source: 'PickLarge', member: 'Pick', targets: [] },
+  // 1000 exceeds the byte range, so Roslyn calls the object overload.
+  { source: 'PickLarge', member: 'Pick', targets: [`Method:${MODELS_FILE}:Order.Pick#1~object`] },
   // A conversion that holds for every value still outranks `object`.
   {
     source: 'ToneFloat',

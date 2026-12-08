@@ -95,7 +95,7 @@ const MAX_CONSTANT = new Map<string, bigint>([
   ['nuint', 4294967295n],
 ]);
 
-function integerFits(arg: ExtensionArgument, target: string): Fit {
+export function integerFits(arg: ExtensionArgument, target: string): Fit {
   const max = MAX_CONSTANT.get(target);
   if (arg.type === 'long' && target === 'ulong') return arg.integer ? 'yes' : 'unknown';
   if (arg.type !== 'int' || max === undefined) return 'yes';

@@ -528,7 +528,10 @@ function captureCallArguments(
     call,
     JSON.stringify(types),
   );
-  if (nodes['@reference.call.member'] && nodes['@reference.name']) {
+  if (
+    (nodes['@reference.call.member'] || nodes['@reference.call.free']) &&
+    nodes['@reference.name']
+  ) {
     recordExtensionCall(facts, nodes['@reference.name'], args, types, (expr) => {
       const value = inferExpressionType(expr);
       return typeof value === 'string' ? value : '';
@@ -565,14 +568,18 @@ function captureNumericLiteralShapes(
   const changed = args.map((arg, i) => {
     const node = arg.firstNamedChild;
     if (node?.type === 'real_literal') return types[i] !== 'double';
-    if (node?.type === 'object_creation_expression')
+    if (node?.type === 'object_creation_expression' || node?.type === 'identifier')
       return types[i] === 'int' || types[i] === 'long';
     return node?.type === 'integer_literal' && types[i] !== 'int';
   });
   if (!changed.includes(true)) return;
   const shapes = types.map((type, i) => ({
     base: type,
-    cv: args[i].firstNamedChild?.type === 'object_creation_expression' ? 'none' : 'unknown',
+    cv:
+      args[i].firstNamedChild?.type === 'object_creation_expression' ||
+      args[i].firstNamedChild?.type === 'identifier'
+        ? 'none'
+        : 'unknown',
     pointerDepth: 0,
     indirection: changed[i] ? 'value' : 'unknown',
   }));
@@ -717,9 +724,13 @@ function invocationResult(node: SyntaxNode, depth: number): ArgumentValue {
   const args = list.namedChildren.filter((arg): arg is SyntaxNode => arg?.type === 'argument');
   if (args.some((arg) => arg.childForFieldName('name'))) return '';
   // Only a known ordinary argument can prove an inner method applicable.
-  const types = args
-    .map((arg) => inferArgType(arg, depth + 1))
-    .map((v) => (typeof v === 'string' ? v : ''));
+  const types = args.map((arg) => {
+    const value = inferArgType(arg, depth + 1);
+    // This inner-call evidence has no constant-expression sidecar.
+    if (arg.lastNamedChild?.type === 'identifier' && (value === 'int' || value === 'long'))
+      return '';
+    return typeof value === 'string' ? value : '';
+  });
   return memberExpression(callee, depth, types);
 }
 
@@ -742,11 +753,8 @@ function csharpTypeSpelling(typeNode: SyntaxNode): string {
   return extractSimpleTypeName(typeNode) ?? typeNode.text.trim();
 }
 
-/** A variable's declared type as an argument spelling. `int` and `long`
- *  variables stay unknown: the constant conversions `csharpConversionRank`
- *  grants their literals (`5` → `ulong`) do not apply to variables. So do
- *  types the erased spelling would merge with another (`bool?` with `bool`,
- *  `Left.Item` with `Right.Item`, `List<A>` with `List<B>`). */
+/** Local and parameter types used as values. Only simple declarations have
+ * an unambiguous spelling here. Numeric variables carry nonconstant evidence. */
 function variableTypeSpelling(
   typeNode: SyntaxNode | null,
   value: SyntaxNode | null = null,
@@ -760,10 +768,17 @@ function variableTypeSpelling(
   // `var x = new T()` / `var s = "x"`; anything else needs inference.
   else
     spelling = !value || value.type === 'identifier' ? '' : inferExpressionType(value, depth + 1);
+  const declaration = typeNode.parent?.parent;
+  if (
+    (spelling === 'int' || spelling === 'long') &&
+    declaration?.type === 'local_declaration_statement' &&
+    declaration.namedChildren.some((child) => child?.type === 'modifier' && child.text === 'const')
+  )
+    return '';
   return typeof spelling === 'string' && UNTYPED_VARIABLE_SPELLINGS.has(spelling) ? '' : spelling;
 }
 
-const UNTYPED_VARIABLE_SPELLINGS: ReadonlySet<string> = new Set(['int', 'long', 'null', 'dynamic']);
+const UNTYPED_VARIABLE_SPELLINGS: ReadonlySet<string> = new Set(['null', 'dynamic']);
 
 const CALLABLE_SCOPE_TYPES: ReadonlySet<string> = new Set([
   'method_declaration',

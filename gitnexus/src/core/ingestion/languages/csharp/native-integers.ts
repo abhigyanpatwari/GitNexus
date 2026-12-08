@@ -36,7 +36,7 @@ function collectNativeShadows(file: ParsedFile, shadowed: Set<string>): void {
   }
   for (const def of file.localDefs) {
     if (def.qualifiedName && CLASS_KINDS.includes(def.type))
-      record(def.qualifiedName.split('.').at(-1)!);
+      record(def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1));
     for (const t of def.typeParameters ?? []) record(t.name);
   }
 }
@@ -61,23 +61,28 @@ function nativeIdentity(
   files: readonly ParsedFile[],
   config: unknown,
   claims: ReadonlySet<string>,
+  contents: ReadonlyMap<string, string>,
 ): string | undefined {
   if (!claims.has(name)) return RUNTIME_TYPES.get(name);
   if (site.def.typeParameters?.some((t) => canonicalName(t.name) === name)) return undefined;
-  return unclaimedCsharpContextualType(name, site.file, site.scope, files, config)
+  return unclaimedCsharpContextualType(name, site.file, site.scope, files, config, contents)
     ? RUNTIME_TYPES.get(name)
     : undefined;
 }
 
 /** Resolve native integer aliases in the scope that declares each parameter. */
-export function markNativeIntegerParameters(files: readonly ParsedFile[], config: unknown): void {
+export function markNativeIntegerParameters(
+  files: readonly ParsedFile[],
+  config: unknown,
+  contents: ReadonlyMap<string, string>,
+): void {
   const candidates = files.flatMap(nativeSites);
   if (!candidates.length) return;
   const claims = new Set<string>();
   for (const file of files) collectNativeShadows(file, claims);
   for (const site of candidates) {
     const def = site.def;
-    const params = def.declaredParameterTypes ?? def.parameterTypes!;
+    const params = def.declaredParameterTypes ?? def.parameterTypes ?? [];
     def.parameterTypeClasses = params.map((type, i) => {
       const name = nativeParameter(type);
       const shape = def.parameterTypeClasses?.[i] ?? {
@@ -87,7 +92,10 @@ export function markNativeIntegerParameters(files: readonly ParsedFile[], config
         pointerDepth: 0,
       };
       if (!name) return shape;
-      return { ...shape, base: nativeIdentity(name, site, files, config, claims) ?? type };
+      return {
+        ...shape,
+        base: nativeIdentity(name, site, files, config, claims, contents) ?? type,
+      };
     });
   }
 }

@@ -11,13 +11,16 @@ import {
   findEnclosingClassDef,
   findReceiverTypeBinding,
   isClassLike,
+  lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
+import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { csharpArityCompatibility } from './arity.js';
 
 import {
   extensionArguments,
   extensionLookupTiers,
   isPrivateInstanceCandidate,
+  methodAccessOf,
   scalarMemberOf,
   signatureOf,
   valueTypeOf,
@@ -28,6 +31,7 @@ import {
 import {
   actualArguments,
   genericArguments,
+  integerFits,
   literalRulesOut,
   matchExtensionArguments,
   type Fit,
@@ -40,6 +44,8 @@ import {
   isClosedPredefined,
   unorderedConversionTargets,
 } from './conversion-rank.js';
+import { csharpVariadicOverloads } from './variadic-overloads.js';
+import { frameworkListRank, integerToken } from './conversion-shapes.js';
 import { hasBuiltinParameterIdentity, isNativeInteger } from './native-integers.js';
 
 /** Cost of a declared conversion. An unknown user conversion or a constant
@@ -51,6 +57,8 @@ export function csharpConversionRank(
   formal?: ParameterTypeClass,
 ): number | undefined {
   if (argType === 'null') return undefined;
+  const listRank = frameworkListRank(literal, formal, paramType);
+  if (listRank !== undefined) return listRank;
   if (argType === paramType) return 0;
   const target = paramType.replace(/\?$/u, '');
   const lift = target !== paramType && isLiftedValueType(target) ? 0.5 : 0;
@@ -59,9 +67,24 @@ export function csharpConversionRank(
   if (!hasBuiltinParameterIdentity(target, formal)) return undefined;
   if (target === 'object') return 14;
   if (!isClosedPredefined(target)) return undefined;
+  return numericRank(argType, target, lift, literal);
+}
+
+function numericRank(
+  argType: string,
+  target: string,
+  lift: number,
+  literal?: ParameterTypeClass,
+): number | undefined {
+  const rank = TARGET_RANK.get(target);
+  if (rank === undefined) return Infinity;
   const constant = literal?.cv !== 'none';
-  if (canConvertNumeric(argType, target, constant)) return TARGET_RANK.get(target)! + lift;
-  if (constant && argType === 'int' && NARROW_INTEGERS.has(target)) return undefined;
+  if (canConvertNumeric(argType, target, constant)) return rank + lift;
+  if (constant && argType === 'int' && NARROW_INTEGERS.has(target)) {
+    const integer = integerToken(literal);
+    if (!integer) return undefined;
+    return integerFits({ type: argType, integer }, target) === 'yes' ? rank + lift : Infinity;
+  }
   return Infinity;
 }
 
@@ -310,6 +333,146 @@ function parameterTypeAt(parameters: readonly string[], index: number): string |
   if (index < paramsIndex) return parameters[index];
   const arrayType = parameters[paramsIndex];
   return arrayType?.endsWith('[]') === true ? arrayType.slice(0, -2) : undefined;
+}
+
+function hasVariableInteger(site: ReferenceSite): boolean {
+  return (
+    site.argumentTypes?.some(
+      (arg, i) => (arg === 'int' || arg === 'long') && site.argumentTypeClasses?.[i]?.cv === 'none',
+    ) === true
+  );
+}
+
+function rejectsVariableInteger(def: SymbolDefinition, site: ReferenceSite): boolean {
+  const params = def.declaredParameterTypes ?? def.parameterTypes;
+  if (!params) return false;
+  return (
+    site.argumentTypes?.some((arg, i) => {
+      const shape = site.argumentTypeClasses?.[i];
+      if (shape?.cv !== 'none' || (arg !== 'int' && arg !== 'long')) return false;
+      const target = parameterTypeAt(params, i);
+      return (
+        target !== undefined &&
+        csharpConversionRank(arg, target, shape, def.parameterTypeClasses?.[i]) === Infinity
+      );
+    }) === true
+  );
+}
+
+function hasEnclosingInstance(site: ReferenceSite, scopes: ScopeResolutionIndexes): boolean {
+  const tree = scopes.scopeTree;
+  for (const id of [site.inScope, ...tree.getAncestors(site.inScope)]) {
+    const scope = tree.getScope(id);
+    if (scope?.kind === 'Class') return false;
+    if (scope?.kind !== 'Function') continue;
+    const method = scope.ownedDefs.find((def) => def.type === 'Method');
+    return !!method && methodAccessOf(method, scopes)?.isStatic === false;
+  }
+  return false;
+}
+
+function callReceiverForm(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+) {
+  const receiver = site.explicitReceiver?.name;
+  if (!receiver) return hasEnclosingInstance(site, scopes) ? 'either' : 'static';
+  if (receiver === 'this' || receiver === 'base')
+    return hasEnclosingInstance(site, scopes) ? 'instance' : undefined;
+  return isInstanceReceiverCall(owner, site, scopes) ? 'instance' : 'static';
+}
+
+/** Resolve an array parameter in normal or expanded form using only
+ * candidates available with this receiver and argument list. */
+function variadicCall(
+  owner: SymbolDefinition,
+  methods: readonly SymbolDefinition[],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): ReceiverMemberResolution | undefined {
+  const args = site.argumentTypes;
+  if (!args?.length || args.some((arg) => !arg) || methods.length < 2) return undefined;
+  const views = csharpVariadicOverloads(methods, args);
+  if (views === methods) return undefined;
+  const form = callReceiverForm(owner, site, scopes);
+  if (!form) return undefined;
+  const accessible = methods.every((def) => {
+    const access = methodAccessOf(def, scopes);
+    return (
+      def.ownerId === owner.nodeId &&
+      access &&
+      (form === 'either' || access.isStatic === (form === 'static')) &&
+      (access.isPublic || insideOwner(def, site.inScope, scopes) === true)
+    );
+  });
+  if (!accessible) return undefined;
+  const ranked = narrowOverloadCandidates(views, args.length, args, {
+    conversionRankFn: csharpConversionRank,
+    argumentTypeClasses: site.argumentTypeClasses,
+  });
+  if (ranked.length !== 1) return undefined;
+  const pick = ranked[0];
+  const types = pick.declaredParameterTypes ?? pick.parameterTypes;
+  const known =
+    types &&
+    args.every(
+      (arg, i) =>
+        types[i] !== undefined &&
+        Number.isFinite(
+          csharpConversionRank(
+            arg,
+            types[i],
+            site.argumentTypeClasses?.[i],
+            pick.parameterTypeClasses?.[i],
+          ),
+        ),
+    );
+  const definition = known && methods.find((def) => def.nodeId === pick.nodeId);
+  return definition ? { kind: 'resolved', definition } : undefined;
+}
+
+/** A sole arity match still needs a legal conversion. Leave unresolved types,
+ * delegate fields and applicable overloads to ordinary member lookup. */
+function rejectIntegerCall(
+  owner: SymbolDefinition,
+  name: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  if (!site.argumentTypes?.length) return undefined;
+  const direct = model.methods.lookupAllByOwner(owner.nodeId, name);
+  const variable = hasVariableInteger(site);
+  const variadic =
+    direct.length > 1 && direct.some((def) => def.parameterTypes?.at(-1) === 'params');
+  if (!variable && !variadic) return undefined;
+  const owners = [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)];
+  if (owners.some((id) => model.fields.lookupAllByOwner(id, name).length)) return undefined;
+  const ranked = variadic && variadicCall(owner, direct, site, scopes);
+  if (ranked) return ranked;
+  if (!variable) return undefined;
+  const methods = owners.flatMap((id) => model.methods.lookupAllByOwner(id, name));
+  if (!methods.length || !methods.every((def) => rejectsVariableInteger(def, site)))
+    return undefined;
+  return {
+    kind: 'inapplicable',
+    candidateIds: methods.map((def) => def.nodeId),
+    detail: 'incompatible-argument',
+  };
+}
+
+export function rejectCsharpUnqualifiedArguments(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  if (!site.argumentTypes?.length || site.explicitReceiver) return undefined;
+  const owner = findEnclosingClassDef(site.inScope, scopes);
+  const candidate = owner && rejectIntegerCall(owner, site.name, site, scopes, model);
+  if (!candidate) return undefined;
+  const claim = lookupNameClaim(site.inScope, site.name, scopes);
+  return claim.bindings.some((binding) => binding.def.type !== 'Method') ? undefined : candidate;
 }
 
 /** Whether the literals can fill the instance method's parameters. */
@@ -564,14 +727,18 @@ export function resolveCsharpExtensionMember(
   model: SemanticModel,
 ): ReceiverMemberResolution | undefined {
   const receiver = site.explicitReceiver;
-  if (!receiver || !isInstanceReceiverCall(ownerDef, site, scopes)) return undefined;
+  if (!receiver) return undefined;
+  if (!isInstanceReceiverCall(ownerDef, site, scopes))
+    return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
   const candidates = extensionTable(scopes).get(memberName);
-  if (!candidates) return undefined;
+  if (!candidates) return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
   const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
   if (!path) return undefined;
   const args = extensionArguments(scopes, path, site);
-  if (!args || hasApplicableInstanceMember(ownerDef, memberName, site, scopes, model, args))
-    return undefined;
+  if (!args) return undefined;
+  if (hasApplicableInstanceMember(ownerDef, memberName, site, scopes, model, args)) {
+    return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
+  }
   const ref = findReceiverTypeBinding(site.inScope, receiver.name, scopes);
   const spelling = ref?.declaredSpelling ?? ref?.rawName;
   // Some type bindings project a collection to its element for chain lookup.
@@ -599,5 +766,5 @@ export function resolveCsharpExtensionMember(
       .filter((c): c is RankedCandidate => c !== undefined);
     if (matches.length) return pickBetterConversion(matches, call.args);
   }
-  return undefined;
+  return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
 }

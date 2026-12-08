@@ -48,8 +48,13 @@ import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resol
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
 import { populateCsharpArgumentTypes } from './member-arguments.js';
+import { populateCsharpConversionShapes } from './conversion-shapes.js';
 import { markNativeIntegerParameters } from './native-integers.js';
-import { csharpConversionRank, resolveCsharpExtensionMember } from './extension-methods.js';
+import {
+  csharpConversionRank,
+  rejectCsharpUnqualifiedArguments,
+  resolveCsharpExtensionMember,
+} from './extension-methods.js';
 
 const declarationImports = new WeakMap<
   readonly ParsedFile[],
@@ -85,8 +90,9 @@ const csharpScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
   populateWorkspaceReferences: (parsedFiles, context) => {
     canonicalizeWorkspaceBindings(parsedFiles, canonicalName);
-    markNativeIntegerParameters(parsedFiles, context.resolutionConfig);
+    markNativeIntegerParameters(parsedFiles, context.resolutionConfig, context.fileContents);
     populateCsharpArgumentTypes(parsedFiles, context.resolutionConfig);
+    populateCsharpConversionShapes(parsedFiles, context.resolutionConfig);
   },
   // Construction is keyword-prefixed: `new Service(db).doWork()` (#2708).
   constructionSyntax: { keyword: 'new' },
@@ -163,6 +169,7 @@ const csharpScopeResolver: ScopeResolver = {
   // `Order` declares no applicable member of that name. See
   // `extension-methods.ts` for the lookup rules.
   resolveReceiverMember: resolveCsharpExtensionMember,
+  resolveUnqualifiedCall: rejectCsharpUnqualifiedArguments,
   // Also run it for compound receivers (`cart.Current.WithTax(..)`,
   // `cart.Latest().IsLarge()`); the hook declines for `base.` itself.
   receiverMemberLookupCoversAllCalls: true,

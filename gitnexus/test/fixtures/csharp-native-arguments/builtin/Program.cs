@@ -14,6 +14,7 @@ class Host {
     public string cNativeU(Service s) => s.NativeU(1f);
     public string cNativeChar(Service s) => s.Prefer('a');
     static void Main() {
+        Console.WriteLine("cUnrelated " + NativeProof.Proof.cUnrelated(new NativeProof.Innocent()));
         var c = new Host(); var s = new Service();
         Console.WriteLine("cNative "+c.cNative(s));
         Console.WriteLine("cNativeU "+c.cNativeU(s));

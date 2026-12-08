@@ -93,7 +93,7 @@ describe('C# overloads with declared member types', () => {
   });
 });
 
-describe.each([
+const nativeIntegerCases = [
   {
     fixture: 'builtin',
     calls: [
@@ -102,6 +102,7 @@ describe.each([
       ['cNativeChar', 'Service.Prefer#1~nint'],
       ['cAlias', 'AliasReceiver.Alias#1', 'Unrelated.cs'],
       ['cInherited', 'Derived.Nested#1', 'Unrelated.cs'],
+      ['cUnrelated', 'Proof.Check#2', 'Unrelated.cs'],
     ],
   },
   {
@@ -112,17 +113,24 @@ describe.each([
     fixture: 'ambiguous',
     calls: [['cNativeAmbiguous', undefined]],
   },
-])('C# native integers with $fixture names', ({ fixture, calls }) => {
-  let edges: ReturnType<typeof getRelationships>;
-  beforeAll(async () => {
-    const result = await runPipelineFromRepo(
-      path.resolve(FIXTURES, '../csharp-native-arguments', fixture),
-      () => {},
-    );
-    edges = getRelationships(result, 'CALLS');
-  });
-  it.each(calls)('%s calls %s', (caller, target, file = 'Program.cs') => {
-    const targets = edges.filter((edge) => edge.source === caller).map((edge) => edge.rel.targetId);
-    expect(targets).toEqual(target === undefined ? [] : ['Method:' + file + ':' + target]);
-  });
-});
+];
+
+describe.each(nativeIntegerCases)(
+  'C# native integers with $fixture names',
+  ({ fixture, calls }) => {
+    let edges: ReturnType<typeof getRelationships>;
+    beforeAll(async () => {
+      const result = await runPipelineFromRepo(
+        path.resolve(FIXTURES, '../csharp-native-arguments', fixture),
+        () => {},
+      );
+      edges = getRelationships(result, 'CALLS');
+    });
+    it.each(calls)('%s calls %s', (caller, target, file = 'Program.cs') => {
+      const targets = edges
+        .filter((edge) => edge.source === caller)
+        .map((edge) => edge.rel.targetId);
+      expect(targets).toEqual(target === undefined ? [] : ['Method:' + file + ':' + target]);
+    });
+  },
+);

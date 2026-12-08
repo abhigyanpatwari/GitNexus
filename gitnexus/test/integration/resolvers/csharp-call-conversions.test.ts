@@ -16,6 +16,130 @@ function callTargets(result: PipelineResult, caller: string, method: string): st
     .map((edge) => edge.rel.targetId);
 }
 
+const ranks = `using System;
+public class Input {}
+public static class Choice {
+    public static string Mixed(short value) => "short";
+    public static string Mixed(uint value) => "uint";
+    public static string Signed(int? value) => "int?";
+    public static string Signed(uint value) => "uint";
+    public static string Lift(this Input self, int? value) => "int?";
+    public static string Lift(this Input self, uint value) => "uint";
+    public static string Pack(params long[] xs) => "params-long";
+    public static string Pack(object x, object y) => "object-pair";
+    public static string Tied(int x, int y) => "fixed";
+    public static string Tied(params int[] xs) => "expanded-int";
+    public static string Number(byte x) => "byte";
+    public static string Number(long x) => "long";
+}
+public class Program {
+    public static string MixedCall(byte x) => Choice.Mixed(x);
+    public static string SignedCall() => Choice.Signed(1);
+    public static string LiftCall(Input x) => x.Lift(1);
+    public static string Expanded() => Choice.Pack(1, 2);
+    public static string Normal(long[] values) => Choice.Pack(values);
+    public static string FixedForm() => Choice.Tied(1, 2);
+    public static string TypedNumber(int n) => Choice.Number(n);
+    public static string LiteralNumber() => Choice.Number(1);
+    public static void Main() => Console.WriteLine($"mixed={MixedCall(1)} signed={SignedCall()} extension={LiftCall(new Input())} expanded={Expanded()} normal={Normal(new long[]{1})} tie={FixedForm()} typed={TypedNumber(1)} literal={LiteralNumber()}");
+}
+`;
+describeCsharp('ordinary and extension conversion targets', () => {
+  const result = useFixture('csharp-call-conversions', { 'Ranks.cs': ranks });
+  it.each([
+    ['MixedCall', 'Mixed', 'Choice.Mixed#1~short'],
+    ['SignedCall', 'Signed', 'Choice.Signed#1~int?'],
+    ['LiftCall', 'Lift', 'Choice.Lift#2~Input,int?'],
+    ['Expanded', 'Pack', 'Choice.Pack'],
+    ['Normal', 'Pack', 'Choice.Pack'],
+    ['FixedForm', 'Tied', 'Choice.Tied#2'],
+    ['TypedNumber', 'Number', 'Choice.Number#1~long'],
+    ['LiteralNumber', 'Number', 'Choice.Number#1~byte'],
+  ])('%s reaches the compiler target', (caller, method, expected) => {
+    expect(callTargets(result(), caller, method)).toEqual(['Method:Ranks.cs:' + expected]);
+  });
+});
+
+const instanceMethods = `public class InstanceMethods {
+    private string Many(params long[] xs) => "expanded";
+    private string Many(object x, object y) => "boxed";
+    public string Bare() => Many(1, 2);
+    public string Self() => this.Many(1, 2);
+}
+`;
+
+describeCsharp('expanded arguments on the containing instance', () => {
+  const valid = useFixture('csharp-instance-params', { 'Ordinary.cs': instanceMethods });
+  const invalid = useFixture('csharp-static-instance-params', {
+    'Ordinary.cs': instanceMethods.replace(
+      'public string Bare()',
+      'public static string StaticBad()',
+    ),
+  });
+  it.each(['Bare', 'Self'])('%s selects the expanded array overload', (caller) => {
+    expect(callTargets(valid(), caller, 'Many')).toEqual([
+      'Method:Ordinary.cs:InstanceMethods.Many',
+    ]);
+  });
+  it('requires an instance for a bare instance method in a static context', () => {
+    expect(callTargets(invalid(), 'StaticBad', 'Many')).toEqual([]);
+  });
+});
+
+const rejected = {
+  'Rejected.cs': `class Numeric {
+    static void Only(ulong x) {}
+    static void Only(string x) {}
+    static void Sole(ulong x) {}
+    static void BadSingle(int x) => Sole(x);
+    static void Bad(int x) => Only(x);
+    static void BadLong(long x) => Only(x);
+}
+`,
+  'Access.cs': `interface HiddenReader {
+    private string Secret() => "secret";
+}
+class Access {
+    static void Choose(string s) {}
+    static void Choose(object x) {}
+    static void NoAccess(HiddenReader r) => Choose(r.Secret());
+}
+`,
+};
+describeCsharp('compiler-rejected calls', () => {
+  const result = useFixture('csharp-rejected-conversions', rejected);
+  it.each([
+    ['Bad', 'Only'],
+    ['BadLong', 'Only'],
+    ['BadSingle', 'Sole'],
+    ['NoAccess', 'Choose'],
+  ])('%s has no edge to %s', (caller, method) => {
+    expect(callTargets(result(), caller, method)).toEqual([]);
+  });
+});
+
+const lookalike = `namespace Custom;
+public class A {}
+public class B {}
+public class List<T> {
+    public static implicit operator List<B>(List<T> value) => new List<B>();
+}
+public class CustomCalls {
+    public static string Pick(List<B> target) => "converted";
+    public static string Pick(object target) => "object";
+    public static string UserConversion() => Pick(new List<A>());
+    static void Main() => System.Console.WriteLine(UserConversion());
+}
+`;
+describeCsharp('user-defined conversion on a class named List', () => {
+  const result = useFixture('csharp-user-list', { 'Lookalike.cs': lookalike });
+  it('keeps the possible conversion to the other constructed type', () => {
+    expect(callTargets(result(), 'UserConversion', 'Pick')).not.toContain(
+      'Method:Lookalike.cs:CustomCalls.Pick#1~object',
+    );
+  });
+});
+
 const project = (output: string, references = '') =>
   `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework><OutputType>${output}</OutputType></PropertyGroup>${references}</Project>`;
 const reference = '<ItemGroup><ProjectReference Include="../Models/Models.csproj"/></ItemGroup>';

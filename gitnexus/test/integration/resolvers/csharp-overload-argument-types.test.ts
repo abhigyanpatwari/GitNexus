@@ -205,16 +205,15 @@ public static class Callers
     // An int constant does not convert implicitly to char, so only Take(long) applies.
     public static int CallCharCandidate() => Chars.Take(5);
 
-    // An int variable does not convert to ulong (only a constant does), so
-    // the variable stays untyped and the call is not resolved to Take(ulong).
+    // An int variable widens to long. Only a constant can convert to ulong.
     public static int CallIntVariable()
     {
         int n = 5;
         return Narrow.Take(n);
     }
 
-    // \`n\` is an untyped long, which only Take(object, long) accepts. The typed
-    // \`log\` matches Take(LogA, int) exactly, but that must not decide the call.
+    // A nonconstant long rules out the int slot. The remaining object overload
+    // also requires proving that the LogA argument can convert to object.
     public static int CallMixedUnknown(LogA log, long n) => Mixed.Take(log, n);
 
     // Derived converts to Base but not to Other. Without a type hierarchy
@@ -301,7 +300,7 @@ const ROWS: readonly Row[] = [
   { source: 'CallWideLiteral', member: 'Take', targets: ['Method:Targets.cs:Width.Take#1~long'] },
   { source: 'CallBetterTarget', member: 'Take', targets: ['Method:Targets.cs:Better.Take#1~long'] },
   { source: 'CallCharCandidate', member: 'Take', targets: ['Method:Targets.cs:Chars.Take#1~long'] },
-  { source: 'CallIntVariable', member: 'Take', targets: [] },
+  { source: 'CallIntVariable', member: 'Take', targets: ['Method:Targets.cs:Narrow.Take#1~long'] },
   { source: 'CallMixedUnknown', member: 'Take', targets: [] },
   { source: 'CallUnknownConversion', member: 'Take', targets: [] },
   { source: 'CallNamed', member: 'Pick', targets: [] },
@@ -327,7 +326,11 @@ const ROWS: readonly Row[] = [
     member: 'Pick',
     targets: ['Method:Targets.cs:QualifiedOnly.Pick#1~Right.Item'],
   },
-  { source: 'CallGenericMismatch', member: 'Pick', targets: [] },
+  {
+    source: 'CallGenericMismatch',
+    member: 'Pick',
+    targets: ['Method:Targets.cs:Generic.Pick#1~object'],
+  },
   {
     source: 'CallGenericMatch',
     member: 'Pick',

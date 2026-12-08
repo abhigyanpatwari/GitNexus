@@ -23,3 +23,15 @@ namespace Separate {
         public static string cInherited(Derived d) => d.Nested("x");
     }
 }
+
+namespace NativeProof {
+    class EmptyBase { }
+    class Innocent : EmptyBase {
+        public string Check(nint n) => "native";
+    }
+    class Decoy { public class nint { } }
+    static class Proof {
+        public static string Check(this Innocent value, string text) => "extension:string";
+        public static string cUnrelated(Innocent value) => value.Check("x");
+    }
+}
