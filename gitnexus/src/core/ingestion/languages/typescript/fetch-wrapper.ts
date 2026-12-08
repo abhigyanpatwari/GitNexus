@@ -9,7 +9,9 @@ import type {
   FetchWrapperReexport,
   ForwardedCallee,
 } from '../../route-extractors/fetch-wrapper.js';
+import type { FetchMountEvidence } from '../../workers/parse-worker.js';
 import { stripLeadingTemplatePrefix } from '../../route-extractors/route-path.js';
+import { fetchWrapperMethodForFile } from '../fetch-wrapper-syntax.js';
 import {
   readFetchUrlExpression,
   type FetchUrlArgument,
@@ -45,6 +47,7 @@ import type { FetchUrlBase, FetchUrlConstant } from '../../route-extractors/fetc
 type Node = Parser.SyntaxNode;
 export interface FetchWrapperContext {
   bindings: LexicalBindings;
+  requestEvidence(call: Node, argument: Node): FetchMountEvidence;
   facts(definition: Node, nameNode?: Node): FetchWrapperFacts | undefined;
   calls(): FetchWrapperCall[];
   /** Include initialization order when serializing facts for cross-module resolution. */
@@ -364,9 +367,14 @@ export function createFetchWrapperContext(
   tree: Parser.Tree,
   parsedFile: ParsedFile,
   lineOffset = 0,
+  syntax?: {
+    base(template: Node, valueOf: (identifier: Node) => Node | undefined): FetchMountEvidence;
+    method(call: Node): string | undefined;
+  },
 ): FetchWrapperContext {
   const bindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode);
   const filePath = parsedFile.filePath;
+  const requestMethod = syntax?.method ?? fetchWrapperMethodForFile(filePath);
   const { imports, moduleImports } = indexFetchImports(parsedFile);
   const stableBinding = (node: Node, atUse = true): string | undefined => {
     const id = bindings.bindingId(node, node.text, atUse);
@@ -1281,6 +1289,7 @@ export function createFetchWrapperContext(
   const contains = (outer: Node, inner: Node) =>
     outer.startIndex <= inner.startIndex && inner.endIndex <= outer.endIndex;
   interface CallEvidence {
+    call: Node;
     region: Region;
     argument?: Node;
     callee: Node | null;
@@ -1297,7 +1306,7 @@ export function createFetchWrapperContext(
     const alias = callee?.type === 'identifier' ? stableBinding(callee) : undefined;
     const seed = platformFetch(callee) || !!(alias && aliases.has(alias));
     if (seed) directSeeds.add(owner);
-    const evidence = { region: owner, argument, callee, name, seed };
+    const evidence = { region: owner, call, argument, callee, name, seed };
     for (const id of carried(argument)) {
       const bucket = parameterCalls.get(id);
       if (bucket) bucket.push(evidence);
@@ -1432,6 +1441,7 @@ export function createFetchWrapperContext(
   ) => {
     const urlArguments: FetchUrlArgument[] = [];
     const recordUrl = (
+      call: Node,
       callee: Node | null,
       argumentNode: Node | null | undefined,
       fetch: boolean,
@@ -1439,8 +1449,15 @@ export function createFetchWrapperContext(
       const name = calleeName(callee);
       if (!name) return;
       const argument = readUrl(argumentNode);
-      if (argument !== undefined && dependsOnParameter(argument))
-        urlArguments.push({ callee: { callee: name, target: targetOf(callee) }, argument, fetch });
+      if (argument !== undefined && dependsOnParameter(argument)) {
+        const httpMethod = fetch ? requestMethod?.(call) : undefined;
+        urlArguments.push({
+          callee: { callee: name, target: targetOf(callee) },
+          argument,
+          fetch,
+          ...(httpMethod ? { httpMethod } : {}),
+        });
+      }
     };
     for (const call of root.calls) {
       const callee = unwrap(call.childForFieldName('function'));
@@ -1448,11 +1465,11 @@ export function createFetchWrapperContext(
       if (!name) continue;
       const alias = callee?.type === 'identifier' ? stableBinding(callee) : undefined;
       const fetch = platformFetch(callee) || !!(alias && aliases.has(alias));
-      recordUrl(callee, firstNamed(call.childForFieldName('arguments')), fetch);
+      recordUrl(call, callee, firstNamed(call.childForFieldName('arguments')), fetch);
     }
     for (const call of calls)
       if (call.region !== root && reaches(call.region))
-        recordUrl(call.callee, call.argument, call.seed);
+        recordUrl(call.call, call.callee, call.argument, call.seed);
     return urlArguments;
   };
   const wrapperReturnNode = (fn: Node, root: Region) => {
@@ -1903,8 +1920,24 @@ export function createFetchWrapperContext(
     for (const name of opaqueExports) result.push({ filePath, exportedName: name });
     return result;
   };
+  const literalInitializer = (identifier: Node) => {
+    const id = stableBinding(identifier);
+    return id && !invalid.has(id) ? bindingValues.get(id) : undefined;
+  };
+  // The initializer must itself be fetch. A parameter default or a conditional
+  // containing fetch can call a different function with the same arguments.
+  const directFetchAlias = (callee: Node | null): boolean =>
+    callee?.type === 'identifier' && platformFetch(unwrap(literalInitializer(callee) ?? null));
+  const requestEvidence = (call: Node, argument: Node): FetchMountEvidence => {
+    if (!requestMethod) return {};
+    const callee = unwrap(call.childForFieldName('function'));
+    const httpMethod =
+      platformFetch(callee) || directFetchAlias(callee) ? requestMethod(call) : undefined;
+    return { ...syntax?.base(argument, literalInitializer), ...(httpMethod ? { httpMethod } : {}) };
+  };
   return {
     bindings,
+    requestEvidence,
     facts,
     urlBase,
     urlConstants: (withLoadOrder = false) => {
@@ -1959,12 +1992,15 @@ export function createFetchWrapperContext(
         const callee = call.childForFieldName('function');
         const functionName = calleeName(callee);
         if (!functionName) continue;
-        const target = targetOf(callee, !deferredCalls.has(call));
+        const target: CalleeTarget = directFetchAlias(unwrap(callee))
+          ? { kind: 'fetch-alias' }
+          : targetOf(callee, !deferredCalls.has(call));
         const base = urlBase(argument);
         calls.push({
           filePath,
           functionName,
           fetchURL,
+          ...requestEvidence(call, argument),
           lineNumber: call.startPosition.row + lineOffset + 1,
           target,
           callPosition: { row: call.startPosition.row, column: call.startPosition.column },

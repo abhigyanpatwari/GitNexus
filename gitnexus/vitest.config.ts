@@ -155,6 +155,9 @@ export default defineConfig({
     pool: 'forks',
     globals: true,
     setupFiles: ['./test/helpers/java-fixture-ownership.ts'],
+    // Keep the suite out of the developer's ~/.gitnexus (registry, uploads,
+    // auto-sync state, embedding runtime). See the helper for details.
+    globalSetup: ['./test/helpers/isolated-gitnexus-home.ts'],
     // Keep the Vitest 4 mock lifecycle while upgrading the runner to Vitest 5.
     clearMocks: false,
     // Stable test identity across the Linux/macOS/Windows execution receipts.

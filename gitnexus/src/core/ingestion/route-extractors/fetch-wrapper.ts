@@ -7,6 +7,7 @@ export type CalleeTarget =
   | { kind: 'resolved-import'; filePath: string; importedName: string }
   | { kind: 'unresolved' }
   | { kind: 'blocked' }
+  | { kind: 'fetch-alias' }
   | { kind: 'member' };
 
 export interface FetchWrapperCall extends ExtractedFetchCall {
