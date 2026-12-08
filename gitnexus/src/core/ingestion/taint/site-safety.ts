@@ -43,12 +43,31 @@ function validAlias(alias: BarrierAlias, validBinding: (binding: number) => bool
   );
 }
 
-function validWrite(write: BarrierWrite, validBinding: (binding: number) => boolean): boolean {
+/** An absolute `[start, end)` source range of the statement that carries the facts. */
+function validSpan(span: unknown): span is readonly [number, number] {
+  return (
+    Array.isArray(span) &&
+    span.length === 2 &&
+    Number.isSafeInteger(span[0]) &&
+    span[0] >= 0 &&
+    Number.isSafeInteger(span[1]) &&
+    span[1] > span[0]
+  );
+}
+
+/** A write or call ends after its first character and at most at the end of its statement. */
+const endsInSpan = (end: unknown, [start, last]: readonly [number, number]): boolean =>
+  Number.isSafeInteger(end) && (end as number) > start && (end as number) <= last;
+
+function validWrite(
+  write: BarrierWrite,
+  validBinding: (binding: number) => boolean,
+  span: readonly [number, number],
+): boolean {
   return (
     write &&
     validBinding(write.binding) &&
-    Number.isSafeInteger(write.end) &&
-    write.end >= 0 &&
+    endsInSpan(write.end, span) &&
     (write.property === undefined || typeof write.property === 'string') &&
     (write.tail === undefined || validPath(write.tail))
   );
@@ -58,7 +77,11 @@ function safeEffects(value: BarrierEffects, count: number, siteCount: number): b
   const validBinding = (b: number) => Number.isInteger(b) && b >= 0 && b < count;
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   if (value.simpleCondition !== undefined && value.simpleCondition !== true) return false;
-  const { aliases, writes, calls, keys } = value;
+  const { aliases, writes, calls, keys, span } = value;
+  // Offsets are only meaningful against the statement they came from.
+  const hasOffsets = writes !== undefined || calls !== undefined;
+  if (span === undefined ? hasOffsets : !validSpan(span)) return false;
+  const bound: readonly [number, number] = validSpan(span) ? span : [0, 0];
   if (
     keys !== undefined &&
     !(
@@ -84,9 +107,8 @@ function safeEffects(value: BarrierEffects, count: number, siteCount: number): b
           Number.isInteger(c[0]) &&
           c[0] >= 0 &&
           c[0] < siteCount &&
-          // An absolute end offset: a call expression always ends after position 0.
-          Number.isSafeInteger(c[1]) &&
-          c[1] > 0,
+          // An absolute end offset inside the statement's own source range.
+          endsInSpan(c[1], bound),
       )
     )
   )
@@ -98,7 +120,7 @@ function safeEffects(value: BarrierEffects, count: number, siteCount: number): b
     return false;
   return (
     writes === undefined ||
-    (Array.isArray(writes) && writes.every((write) => validWrite(write, validBinding)))
+    (Array.isArray(writes) && writes.every((write) => validWrite(write, validBinding, bound)))
   );
 }
 

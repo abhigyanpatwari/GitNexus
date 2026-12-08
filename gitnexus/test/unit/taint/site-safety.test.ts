@@ -127,6 +127,54 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
     expect(hasTaintSafeSites(cfg)).toBe(false);
   });
 
+  describe('barrier offsets outside the owning statement', () => {
+    const statementText = 'mutate(req.body);';
+    const source = `function f(req) { if (!isValidText(req.body)) return; ${statementText} exec(req.body); }`;
+    const start = source.indexOf(statementText);
+    const end = start + statementText.length;
+    type Barrier = { span?: unknown; writes?: unknown[]; calls?: unknown[] };
+    const harvest = (): { cfg: FunctionCfg; barrier: Barrier } => {
+      const cfg = cfgOf(source);
+      const barrier = cfg.blocks
+        .flatMap((block) => block.statements ?? [])
+        .flatMap((statement) => statement.refinement?.barrier ?? [])
+        .find((effects) => effects.span?.[0] === start);
+      if (!barrier) throw new Error('missing barrier facts');
+      return { cfg, barrier: barrier as Barrier };
+    };
+
+    it('records the span of the statement the offsets belong to, and accepts the harvested facts', () => {
+      const { cfg, barrier } = harvest();
+      expect(barrier.span).toEqual([start, end]);
+      expect(hasTaintSafeSites(cfg)).toBe(true);
+    });
+
+    it.each([
+      ['a write that ends after the statement', end + 1],
+      ['a write that ends at the statement start', start],
+      ['a write that ends far beyond any source', Number.MAX_SAFE_INTEGER],
+    ])('rejects %s', (_label, offset) => {
+      const { cfg, barrier } = harvest();
+      barrier.writes = barrier.writes?.map((write) => ({ ...(write as object), end: offset }));
+      expect(hasTaintSafeSites(cfg)).toBe(false);
+    });
+
+    it('rejects a call that ends after the statement', () => {
+      const { cfg, barrier } = harvest();
+      barrier.calls = [[0, end + 1]];
+      expect(hasTaintSafeSites(cfg)).toBe(false);
+    });
+
+    it.each([[[3, 2]], [[-1, 5]], [[0.5, 5]], ['0,5'], [[1, 2, 3]], [undefined]])(
+      'rejects the malformed span %j next to writes',
+      (span) => {
+        const { cfg, barrier } = harvest();
+        barrier.span = span;
+        expect(hasTaintSafeSites(cfg)).toBe(false);
+      },
+    );
+  });
+
   it('out-of-range receiver', () => {
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.receiver = 999)))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.receiver = -1)))).toBe(false);

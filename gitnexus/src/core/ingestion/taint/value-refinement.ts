@@ -35,6 +35,11 @@ export interface BarrierAliasAccess {
 export type BarrierAlias = readonly [target: number, source: number, access?: BarrierAliasAccess];
 
 export interface BarrierEffects {
+  /**
+   * The owning statement's `[start, end)` source offsets. Every write and call end
+   * lies in `(start, end]`, so a fact outside it is corrupt.
+   */
+  readonly span?: readonly [start: number, end: number];
   /** Pairs of [statement-local call site, end offset] in the same coordinates as writes. */
   readonly calls?: ReadonlyArray<readonly [number, number]>;
   /** The entire condition calls a predicate on a binding or one of its immediate slots. */

@@ -462,13 +462,16 @@ export class TsHarvester {
   private accumulator(node: SyntaxNode): FactAccumulator {
     const line = node.startPosition.row + 1;
     if (!this.hasBarrierCandidate) return new FactAccumulator(line);
-    return new FactAccumulator(line, () =>
-      readBarrierEffects(node, {
-        resolve: (id) => this.resolve(id),
-        key: staticTsKeyName,
-        opaque: (n) => NESTED_FUNCTION_TYPES.has(n.type) || TYPE_CONTEXT_TYPES.has(n.type),
-        external: (id) => this.bindings[this.resolve(id)]?.synthetic === true,
-      }),
+    return new FactAccumulator(
+      line,
+      () =>
+        readBarrierEffects(node, {
+          resolve: (id) => this.resolve(id),
+          key: staticTsKeyName,
+          opaque: (n) => NESTED_FUNCTION_TYPES.has(n.type) || TYPE_CONTEXT_TYPES.has(n.type),
+          external: (id) => this.bindings[this.resolve(id)]?.synthetic === true,
+        }),
+      [node.startIndex, node.endIndex],
     );
   }
 
@@ -1149,6 +1152,8 @@ class FactAccumulator {
   constructor(
     private readonly line: number,
     private readonly readEffects?: () => BarrierEffects | undefined,
+    /** Source offsets of the statement; the bound of every barrier offset it records. */
+    private readonly span?: readonly [number, number],
   ) {}
 
   addDef(idx: number): void {
@@ -1374,7 +1379,11 @@ class FactAccumulator {
   finish(refinement?: StatementValueFacts): StatementFacts {
     const effects = this.readEffects?.();
     if (effects || this.barrierCalls) {
-      const barrier = { ...effects, ...(this.barrierCalls ? { calls: this.barrierCalls } : {}) };
+      const barrier = {
+        ...effects,
+        ...(this.barrierCalls ? { calls: this.barrierCalls } : {}),
+        ...(this.span ? { span: this.span } : {}),
+      };
       refinement = { ...refinement, barrier };
     }
     return {
