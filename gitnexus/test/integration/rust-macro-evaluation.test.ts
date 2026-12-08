@@ -73,6 +73,10 @@ describe('Rust macro argument evaluation', () => {
     expect(edges.get(caller)).toContain('Function:src/main.rs:helper');
   });
 
+  it('indexes the proc-macro crate that the via_proc cases invoke', () => {
+    expect(edges.has('erase')).toBe(true);
+  });
+
   it('evaluates only the fragment selected by the transcriber', () => {
     expect(edges.get('via_second')).toEqual(['Function:src/main.rs:helper']);
     expect(edges.get('before_redefinition')).toEqual(['Function:src/main.rs:helper']);
@@ -143,6 +147,8 @@ describe('Rust macro argument evaluation', () => {
     'via_known_exit',
     'via_short_circuit',
     'via_ident',
+    // `erase` is indexed (app/opaque), yet a proc macro is code that runs at
+    // compile time, not a macro_rules! arm: its arguments are never evaluated.
     'via_proc',
     'via_proc_import',
     'via_glob',
