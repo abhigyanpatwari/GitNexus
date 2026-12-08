@@ -357,6 +357,49 @@ const visibilityPrograms: VisibilityProgram[] = [
     },
     visible: true,
   },
+  // Roslyn rejects the next two with CS0246: project A neither contains nor references project B.
+  {
+    name: 'same namespace in an unreferenced project',
+    caller: 'A/Painter.cs',
+    files: {
+      'A/Painter.cs':
+        'namespace Vendor.Proto { public class Painter { public object Paint() => new Color(); } }',
+      'A/Vendor.cs': 'namespace Vendor.Proto { public class Anchor {} }',
+      'B/B.csproj': sdkProject(),
+      'B/Vendor.cs': testVendor,
+    },
+    visible: false,
+  },
+  {
+    name: 'imported namespace in an unreferenced project',
+    caller: 'A/Painter.cs',
+    files: {
+      'A/Painter.cs': testPainter.replace(
+        'namespace Game {',
+        'namespace Game { using Vendor.Proto;',
+      ),
+      'A/Vendor.cs': 'namespace Vendor.Proto { public class Anchor {} }',
+      'B/B.csproj': sdkProject(),
+      'B/Vendor.cs': testVendor,
+    },
+    visible: false,
+  },
+  {
+    name: 'same namespace in a referenced project',
+    caller: 'A/Painter.cs',
+    files: {
+      'A/App.csproj': sdkProject(
+        '<ItemGroup><ProjectReference Include="../B/B.csproj" /></ItemGroup>',
+      ),
+      'A/Painter.cs':
+        'namespace Vendor.Proto { public class Painter { public object Paint() => new Color(); } }',
+      'A/Vendor.cs': '',
+      'B/B.csproj': sdkProject(),
+      'B/Vendor.cs': testVendor,
+    },
+    visible: true,
+    target: ['Color', 'B/Vendor.cs'],
+  },
   {
     name: 'nearer empty targets',
     caller: 'src/App/Painter.cs',

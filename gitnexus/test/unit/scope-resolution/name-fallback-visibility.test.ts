@@ -1073,16 +1073,26 @@ describe('C#: isGlobalNameFallbackPlausible', () => {
     declaredNamespaces?: string[];
     truncated?: boolean;
     imports?: Readonly<Record<string, readonly BuildUsing[]>>;
+    /** Projects every caller references. The `Lib/` files are one project, each other file its own. */
+    referenced?: readonly string[];
+    /** Overrides project ownership of every file. */
+    owners?: (file: string) => readonly string[] | undefined;
   }) => {
-    const { declaredNamespaces = [], truncated = false, imports } = options ?? {};
+    const {
+      declaredNamespaces = [],
+      truncated = false,
+      imports,
+      referenced = ['Lib'],
+      owners = (file: string) => [file.startsWith('Lib/') ? 'Lib' : file],
+    } = options ?? {};
     return {
       sources: new Map(),
       namespaces: { declaredNamespaces: new Set(declaredNamespaces), truncated },
       constructorProjects: imports && {
-        owners: (file: string) => [file],
+        owners,
         globalUsings: (owner: string) => imports[owner] ?? [],
         inputsUnknown: () => false,
-        references: () => new Set<string>(),
+        references: () => new Set<string>(referenced),
       },
     };
   };
@@ -1148,6 +1158,42 @@ describe('C#: isGlobalNameFallbackPlausible', () => {
     });
     expect(plausible(mkCaller('A/Painter.cs'), color, resolutionConfig)).toBe(true);
     expect(plausible(mkCaller('B/Painter.cs'), color, resolutionConfig)).toBe(false);
+  });
+
+  describe('project reachability of the candidate', () => {
+    const using = { 'App/Painter.cs': [{ target: 'Vendor.Proto', static: false }] };
+    const samespace = (resolutionConfig: unknown) =>
+      plausible(mkCaller('App/Painter.cs'), color, resolutionConfig);
+
+    // Roslyn: CS0246 when the declaring project is neither compiled nor referenced.
+    it('refuses a type of an unreferenced project even when the caller imports its namespace', () => {
+      expect(samespace(config({ imports: using, referenced: [] }))).toBe(false);
+      expect(samespace(config({ imports: using }))).toBe(true);
+    });
+
+    it('allows a type of a project the caller compiles', () => {
+      const own = config({
+        imports: { App: [{ target: 'Vendor.Proto', static: false }] },
+        referenced: [],
+        owners: () => ['App'],
+      });
+      expect(samespace(own)).toBe(true);
+    });
+
+    it('allows what it cannot decide: unknown or no declaring project', () => {
+      expect(samespace(config({ imports: using, referenced: [], owners: () => undefined }))).toBe(
+        true,
+      );
+      expect(
+        samespace(
+          config({
+            imports: using,
+            referenced: [],
+            owners: (file) => (file.startsWith('Lib/') ? [] : [file]),
+          }),
+        ),
+      ).toBe(true);
+    });
   });
 
   it('applies a `Directory.Build.props` using to every file below its directory', () => {

@@ -104,6 +104,20 @@ function visibleInSource(
   return names.globalDirectives(owner).some(exposes);
 }
 
+/** A type declared only by projects that this compilation neither contains nor references cannot
+ * be named from it, whatever namespace or using directive the caller has. Unknown ownership,
+ * or a file no project is known to compile, fails open. */
+function declaredOutsideCompilation(
+  owner: string,
+  projects: NonNullable<CsharpResolutionConfig['constructorProjects']>,
+  file: string,
+): boolean {
+  const declaring = projects.owners(file);
+  if (!declaring?.length) return false;
+  const referenced = projects.references(owner, 'global');
+  return !declaring.some((project) => project === owner || referenced.has(project));
+}
+
 /** Whether one compilation of the caller may see the type; unknown inputs count as seeing it. */
 function compilationSeesType(
   owner: string | undefined,
@@ -111,16 +125,14 @@ function compilationSeesType(
   names: Names,
   start: NameScope,
   type: TypeName,
+  file: string,
 ): boolean {
   if (names.missingSources.has(owner)) return true;
   if (owner !== undefined && projects) {
+    if (projects.inputsUnknown(owner)) return true;
+    if (declaredOutsideCompilation(owner, projects, file)) return false;
     const imports = projects.globalUsings(owner);
-    if (
-      !imports ||
-      projects.inputsUnknown(owner) ||
-      imports.some((item) => targetExposes(item, type))
-    )
-      return true;
+    if (!imports || imports.some((item) => targetExposes(item, type))) return true;
   }
   return visibleInSource(start, names, owner, type);
 }
@@ -154,5 +166,7 @@ export const csharpIsGlobalNameFallbackPlausible: Visibility = (ctx) => {
     path: namespace + '.' + canonicalName(simple),
     written: canonicalName(ctx.site.name),
   };
-  return owners.some((owner) => compilationSeesType(owner, projects, names, start, type));
+  return owners.some((owner) =>
+    compilationSeesType(owner, projects, names, start, type, ctx.candidate.filePath),
+  );
 };
