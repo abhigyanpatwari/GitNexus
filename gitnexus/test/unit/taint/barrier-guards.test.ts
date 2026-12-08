@@ -476,6 +476,14 @@ describe('barrier values observed by the recorder (#4424)', () => {
     },
   );
 
+  it('keeps the warning for observe(req.body) even when this body is a string', () => {
+    // node: a string cannot be changed, so this run records `good`. The analysis
+    // cannot know the member holds a string, and an object body is replaced (rows
+    // above), so a member handed to a call is a possible write. This is the
+    // deliberately conservative result that replaced the old scalar-only row.
+    check(`${guard} observe(req.body); ${sink}`, scalar, { ...safe, finding: true });
+  });
+
   it('a copy of a checked scalar leaves the original binding intact', () => {
     check(
       'const host = req.body; if (!isValidText(host)) return; const copy = host; record(host);',
@@ -1203,6 +1211,31 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     `);
     expect(flows.findings).toHaveLength(0);
     expect(flows.kills.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('reports only the second sink call on a member handed to the first one (#4424)', () => {
+    // Deliberate: the first call hands the member to a callee, which is a possible
+    // write for the call after it, as `exec(req)` already is ("an earlier
+    // same-callee call", above). Only the first sink itself is exempt.
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        exec(req.body);
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings).toHaveLength(1);
+    expect(flows.kills).toHaveLength(1);
+  });
+
+  it('keeps the barrier for a single sink call (#4424)', () => {
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings).toHaveLength(0);
   });
 
   it('does not suppress after a method call on the validated receiver (#4424)', () => {
