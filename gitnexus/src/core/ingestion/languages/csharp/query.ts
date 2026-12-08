@@ -185,7 +185,7 @@ const CSHARP_SCOPE_QUERY = `
 ;;   anonymous-method and lambda parameters have no scope, so their binding
 ;;   would land in the enclosing namespace and leak to same-named receivers.
 ;;
-;; Not covered: \`params\` (a different node shape), qualified and nullable
+;; Not covered: qualified and nullable
 ;; elements, primary-constructor parameters. Jagged and rank arrays bind but
 ;; the peel does not recognize them, so they stay unresolved.
 [
@@ -214,6 +214,20 @@ const CSHARP_SCOPE_QUERY = `
       (parameter
         type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
         name: (identifier) @type-binding.name) @type-binding.parameter))
+]
+
+;; A params array has its type and name directly on the parameter_list.
+;; Restrict it to declarations with callable scopes, as for ordinary arrays.
+[
+  (method_declaration parameters: (parameter_list "params"
+    type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+    name: (identifier) @type-binding.name @type-binding.parameter))
+  (constructor_declaration parameters: (parameter_list "params"
+    type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+    name: (identifier) @type-binding.name @type-binding.parameter))
+  (local_function_statement parameters: (parameter_list "params"
+    type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+    name: (identifier) @type-binding.name @type-binding.parameter))
 ]
 
 ;; Type bindings — local variable annotations: \`User u = new User();\`

@@ -742,8 +742,14 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
 const describeCsharp = describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp));
 
 const CANDIDATES = `namespace Model {
+    public delegate int ReadCallback();
+    public class Marker { }
     public class Parent { }
     public class Ticket : Parent {
+        public string Small(byte n) => "instance-byte";
+        public Marker Caption { get; } = new Marker();
+        public Stamp TicketStamp;
+        public ReadCallback ReadAction = () => 41;
         public string Pack(params int[] xs) => "instance";
         public string Widen(long value) => "long";
         public string Widen(Shift value) => "shift";
@@ -773,6 +779,12 @@ const CANDIDATES = `namespace Model {
 namespace Imported {
     using Model;
     public static class Candidates {
+        public static string Small(this Ticket x, int n) => "extension-int";
+        public static string TinyOnly(this Ticket x, sbyte n) => "sbyte";
+        public static string Fill(this Ticket x, ref int[] values) { values = new[] { 7 }; return "filled"; }
+        public static string Caption(this Ticket x) => "caption";
+        public static int ReadAction(this Ticket x) => 99;
+        public static string TicketStamp(this Ticket x) => "stamp-field";
         public static string Pack(this Ticket x, object v) => "extension";
         public static int Op(this Pointer x) => 811;
         public static string Tier(this Ticket x) => "outer";
@@ -818,6 +830,7 @@ namespace Imported {
 }
 namespace StaticImports {
     using Model;
+    public class ReadCallback { }
     public static class Yes { public static string Visible(this Ticket x) => "yes"; }
     public static class No { public static string Invisible(this Ticket x) => "no"; }
 }
@@ -828,8 +841,15 @@ using Imported;
 using static StaticImports.Yes;
 namespace Client {
     public static class Local { public static string Tier(this Parent x) => "local"; }
-    public class Calls {
+    public static class Calls {
+        public static int StepAgain(this Stamp x) => x.Step();
         static int slot;
+        public static string OutsideByte(Ticket x) => x.Small(1000);
+        public static string InsideByte(Ticket x) => x.Small(255);
+        public static string ParamsStorage(Ticket x, params int[] values) => x.Fill(ref values);
+        public static string TypedProperty(Ticket x) => x.Caption();
+        public static int InvokeDelegate(Ticket x) => x.ReadAction();
+        public static string TypedField(Ticket x) => x.TicketStamp();
         public static string ArrayCall(Ticket x) => x.Pack(null);
         public static unsafe int PointerCall(Pointer x) => x.Op();
         public static string Conversion(Ticket x) => x.Widen(5U);
@@ -868,6 +888,8 @@ using static StaticImports.Yes;
 public class Rejected {
     static int slot;
     static readonly Stamp frozen;
+    public string OutsideSbyte(Ticket x) => x.TinyOnly(1000);
+    public string ClosedMismatch(Box<string> x) => x.ExactOnly();
     public string Ambiguous(Ticket x) => x.Cross(1);
     public string Sibling(Ticket x) => x.Invisible();
     public string Dynamic(Ticket x, dynamic v) => x.Dynamic(v);
@@ -894,6 +916,12 @@ public class Rejected {
 type ExpectedCall = readonly [caller: string, member: string, target: string | undefined];
 
 const COMPILING_ROWS: readonly ExpectedCall[] = [
+  ['OutsideByte', 'Small', 'Method:Candidates.cs:Candidates.Small#2'],
+  ['InsideByte', 'Small', 'Method:Candidates.cs:Ticket.Small#1'],
+  ['ParamsStorage', 'Fill', 'Method:Candidates.cs:Candidates.Fill#2'],
+  ['TypedProperty', 'Caption', 'Method:Candidates.cs:Candidates.Caption#1'],
+  ['InvokeDelegate', 'ReadAction', 'Property:Candidates.cs:Ticket.ReadAction'],
+  ['TypedField', 'TicketStamp', 'Method:Candidates.cs:Candidates.TicketStamp#1'],
   ['ArrayCall', 'Pack', 'Method:Candidates.cs:Ticket.Pack'],
   ['PointerCall', 'Op', 'Property:Candidates.cs:Pointer.Op'],
   ['Conversion', 'Widen', undefined],
@@ -917,6 +945,7 @@ const COMPILING_ROWS: readonly ExpectedCall[] = [
   ['RefStorage', 'Passing', 'Method:Candidates.cs:Candidates.Passing#2'],
   ['WithPrefix', 'Need', 'Method:Candidates.cs:Candidates.Need'],
   ['ExactBox', 'Closed', 'Method:Candidates.cs:Candidates.Closed#1'],
+  ['StepAgain', 'Step', 'Method:Candidates.cs:Candidates.Step#1'],
   ['MutableStamp', 'Step', 'Method:Candidates.cs:Candidates.Step#1'],
   ['OutStorage', 'Write', 'Method:Candidates.cs:Candidates.Write#2'],
   ['MaxFloat', 'Real', 'Method:Candidates.cs:Candidates.Real#2'],
@@ -925,6 +954,8 @@ const COMPILING_ROWS: readonly ExpectedCall[] = [
 ];
 
 const REJECTED_ROWS: readonly ExpectedCall[] = [
+  ['OutsideSbyte', 'TinyOnly', undefined],
+  ['ClosedMismatch', 'ExactOnly', undefined],
   ['Ambiguous', 'Cross', undefined],
   ['Sibling', 'Invisible', undefined],
   ['Dynamic', 'Dynamic', undefined],
@@ -967,8 +998,9 @@ describeCsharp.each([
   });
 
   it.each(rows)('%s calls %s', (caller, member, expected) => {
-    const callerNode = [...result().graph.iterNodes()].find((node) =>
-      node.id.startsWith(`Method:${file}:${owner}.${caller}#`),
+    const id = `Method:${file}:${owner}.${caller}`;
+    const callerNode = [...result().graph.iterNodes()].find(
+      (node) => node.id === id || node.id.startsWith(id + '#'),
     );
     expect(callerNode).toBeDefined();
     const targets = getRelationships(result(), 'CALLS')

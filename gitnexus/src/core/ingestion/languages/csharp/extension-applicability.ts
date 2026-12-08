@@ -7,6 +7,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import {
   scalarMemberOf,
+  writableParameter,
   type ExtensionArgument,
   type ExtensionParameter,
   type ExtensionSignature,
@@ -40,11 +41,15 @@ const PREDEFINED = new Set([
   'nuint',
 ]);
 
-export function literalRulesOut(argument: string, type: string): boolean {
+export function literalRulesOut(argument: ExtensionArgument, type: string): boolean {
   const parameter = type.trim();
-  if (parameter.endsWith('?') && argument === 'null') return false;
+  if (parameter.endsWith('?') && argument.type === 'null') return false;
   const target = parameter.replace(/\?$/u, '');
-  return PREDEFINED.has(target) && LITERAL_TARGETS.get(argument)?.has(target) === false;
+  if (!PREDEFINED.has(target)) return false;
+  return (
+    LITERAL_TARGETS.get(argument.type)?.has(target) === false ||
+    integerFits(argument, target) === 'no'
+  );
 }
 
 export type Fit = 'yes' | 'no' | 'unknown';
@@ -59,6 +64,7 @@ export function actualArguments(
   caller: ScopeId,
   scopes: ScopeResolutionIndexes,
 ): ExtensionArgument[] {
+  const path = scopes.scopeTree.getScope(caller)?.filePath;
   return args.map((arg) => {
     if (!arg.variable) return arg;
     if (arg.mode) {
@@ -69,7 +75,11 @@ export function actualArguments(
       if (storage) return { ...arg, ...storage };
     }
     const binding = findReceiverTypeBinding(caller, arg.variable, scopes);
-    return { ...arg, type: binding?.declaredSpelling ?? binding?.rawName ?? '' };
+    return {
+      ...arg,
+      type: binding?.declaredSpelling ?? binding?.rawName ?? '',
+      writable: !!arg.mode && !!path && writableParameter(binding, path, scopes),
+    };
   });
 }
 
@@ -134,6 +144,11 @@ function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit
   return derivesFrom(target, actual, ctx) ? 'no' : 'unknown';
 }
 
+function knownRefType(type: string): boolean {
+  const element = type.split('[', 1)[0].replace(/\?$/u, '');
+  return PREDEFINED.has(element) || element === 'object';
+}
+
 function argumentFit(
   arg: ExtensionArgument,
   param: ExtensionParameter,
@@ -143,6 +158,8 @@ function argumentFit(
   if (arg.mode || param.mode === 'ref' || param.mode === 'out') {
     if (arg.mode !== param.mode || !arg.variable) return 'no';
     if (!arg.writable) return 'unknown';
+    // Equal simple names need not identify the same type in two files.
+    if (!knownRefType(arg.type) || !knownRefType(type)) return 'unknown';
     return arg.type === type ? 'yes' : 'no';
   }
   return builtinFit(arg, type) ?? nominalFit(arg, type, ctx);
