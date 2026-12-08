@@ -4,7 +4,7 @@
 
 import type { AddressInfo } from 'node:net';
 import { PassThrough } from 'node:stream';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import express from 'express';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -41,33 +41,33 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-describe('MCP initialize instructions', () => {
-  it.each([false, true])(
-    'returns the shared policy over in-memory MCP (readOnly=%s)',
-    async (readOnly) => {
-      vi.stubEnv('GITNEXUS_MCP_READ_ONLY', readOnly ? '1' : '0');
-      const server = createMCPServer(new LocalBackend());
-      const client = new Client({ name: 'instructions-test', version: '1.0.0' });
-      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-      try {
-        await server.connect(serverTransport);
-        await client.connect(clientTransport);
-        const instructions = client.getInstructions();
-        expect(instructions).toBe(mcpServerInstructions(readOnly));
-        expect(instructions).toContain("determine the selected repository's target branch");
-        expect(instructions).not.toContain('fetch target branch "main"');
-        if (readOnly) {
-          expect(instructions).toContain('Rename is preview-only in read-only mode.');
-          expect(instructions).not.toContain('dry_run: false');
-        } else {
-          expect(instructions).toContain('apply with `dry_run: false` and its `plan_token`');
-        }
-      } finally {
-        await client.close();
-        await server.close();
+describe.each([false, true])('MCP initialize instructions (readOnly=%s)', (readOnly) => {
+  beforeEach(() => {
+    vi.stubEnv('GITNEXUS_MCP_READ_ONLY', readOnly ? '1' : '0');
+  });
+
+  it('returns the shared policy over in-memory MCP', async () => {
+    const server = createMCPServer(new LocalBackend());
+    const client = new Client({ name: 'instructions-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      const instructions = client.getInstructions();
+      expect(instructions).toBe(mcpServerInstructions(readOnly));
+      expect(instructions).toContain("determine the selected repository's target branch");
+      expect(instructions).not.toContain('fetch target branch "main"');
+      if (readOnly) {
+        expect(instructions).toContain('Rename is preview-only in read-only mode.');
+        expect(instructions).not.toContain('dry_run: false');
+      } else {
+        expect(instructions).toContain('apply with `dry_run: false` and its `plan_token`');
       }
-    },
-  );
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 
   it('includes the policy in the stdio initialize response', async () => {
     const stdin = new PassThrough();
@@ -91,7 +91,7 @@ describe('MCP initialize instructions', () => {
 
     try {
       const message = JSON.parse(await response) as { result?: { instructions?: string } };
-      expect(instructionsFromRpc(message)).toBe(mcpServerInstructions());
+      expect(instructionsFromRpc(message)).toBe(mcpServerInstructions(readOnly));
     } finally {
       stdin.end();
       await server.close();
@@ -116,7 +116,7 @@ describe('MCP initialize instructions', () => {
       await client.connect(
         new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`)),
       );
-      expect(client.getInstructions()).toBe(mcpServerInstructions());
+      expect(client.getInstructions()).toBe(mcpServerInstructions(readOnly));
     } finally {
       await client.close();
       await cleanup();
