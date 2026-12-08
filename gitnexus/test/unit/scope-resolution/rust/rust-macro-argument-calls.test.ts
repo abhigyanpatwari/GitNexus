@@ -132,6 +132,52 @@ describe('Rust calls in macro arguments', () => {
     expect(calls('let hit = matches!(classify(x), Kind::Leaf(depth));')).toEqual(['classify(x)']);
   });
 
+  // node-tree-sitter reports UTF-16 code-unit indices (the unit of a JavaScript
+  // string), not UTF-8 bytes, so text before the top-level comma cannot shift
+  // the cut. Each case holds an accented identifier, a string, an emoji and CJK.
+  it.each([
+    [
+      'a Unicode string before the comma of matches!',
+      'let hit = matches!(classify_é("é😀日本語"), Kind::Ünï(_));',
+      ['classify_é("é😀日本語")'],
+    ],
+    [
+      'a Unicode-leading pattern after the comma of matches!',
+      'let hit = matches!(classify("日本語"), Ünï(_));',
+      ['classify("日本語")'],
+    ],
+    [
+      'Unicode text on the line before matches!',
+      '// héllo 😀 日本語\nlet hit = matches!(classify("😀"), Kind::Leaf(_));',
+      ['classify("😀")'],
+    ],
+    [
+      'Unicode text between the arguments of an ordinary macro',
+      'println!("é😀 {} 日本語 {}", first(), second());',
+      ['first()', 'second()'],
+    ],
+    [
+      'Unicode text inside an argument of a custom macro',
+      'custom!(first(), classify_é("日本語😀é"));',
+      ['classify_é("日本語😀é")', 'first()'],
+    ],
+  ])('places the calls around %s', (_label, body, expected) => {
+    expect(calls(body)).toEqual(expected);
+  });
+
+  it('records the first comma as a string index, not a byte offset', () => {
+    emitRustScopeCaptures(
+      'fn caller() { matches!(classify_é("é😀日本語"), Kind::Ünï(_)); }',
+      'src/lib.rs',
+    );
+    const [input] = Object.values(collectRustCaptureSideChannel('src/lib.rs')?.invocations ?? {});
+    const comma = input.firstComma ?? -1;
+    const before = input.tokens.slice(0, comma);
+    expect(input.tokens.charAt(comma)).toBe(',');
+    expect(before).toBe('(classify_é("é😀日本語")');
+    expect(Buffer.byteLength(before)).toBeGreaterThan(before.length);
+  });
+
   it('keeps calls around a closure without attributing its body to the caller', () => {
     expect(calls('assert!(rows().iter().all(|row| check(row)));')).toEqual([
       'rows()',
