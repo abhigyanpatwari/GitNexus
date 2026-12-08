@@ -3,7 +3,11 @@
  * only inside its body. In particular it cannot change the parameter seen
  * by a sibling nested function. */
 import type { CaptureMatch } from 'gitnexus-shared';
-import { swiftArraySpelling, mentionsSwiftTypeParameter } from './array-spelling.js';
+import {
+  swiftArraySpelling,
+  swiftOptionalSpelling,
+  mentionsSwiftTypeParameter,
+} from './array-spelling.js';
 import { swiftInitializerType } from './binding-initializer.js';
 import { isSameNameOptionalBinding } from './optional-index.js';
 import type { ParameterInfo } from '../../method-types.js';
@@ -210,6 +214,13 @@ function initializerBinding(
   return patternType(swiftInitializerType(value)?.text ?? '?');
 }
 
+function unwrappedBinding(collection: string): LexicalType {
+  const array = swiftArraySpelling(collection);
+  if (array) return patternType(array.optionalHead ? collection : array.container);
+  const optional = swiftOptionalSpelling(collection);
+  return patternType(optional && !optional.optionalHead ? optional.wrapped : '?');
+}
+
 /** A direct assignment follows its initializer through enclosing scopes. */
 function bindingValue(
   identifier: SyntaxNode,
@@ -217,11 +228,7 @@ function bindingValue(
   parameter: ParameterInfo,
 ): LexicalType {
   const collectionType = parameterCollection(parameter);
-  if (isSameNameOptionalBinding(identifier)) {
-    const array = swiftArraySpelling(collectionType);
-    if (array?.optionalHead) return patternType(collectionType);
-    return patternType(array?.container ?? '?');
-  }
+  if (isSameNameOptionalBinding(identifier)) return unwrappedBinding(collectionType);
   const parent = identifier.parent;
   if (parent?.type === 'lambda_parameter') {
     const annotation = parent.childrenForFieldName('name')[1];
@@ -282,22 +289,37 @@ function addLexicalBinding(
   });
 }
 
+function isIndexedReceiver(identifier: SyntaxNode): boolean {
+  const call = identifier.parent;
+  if (call?.type !== 'call_expression' || call.firstNamedChild?.id !== identifier.id) return false;
+  const argumentsNode = call.lastNamedChild?.firstNamedChild;
+  return argumentsNode?.type === 'value_arguments' && argumentsNode.firstChild?.type === '[';
+}
+
 export function nestedParameterBindings(
   body: SyntaxNode,
   parameters: readonly ParameterInfo[],
   genericNames: ReadonlySet<string>,
 ): CaptureMatch[] {
-  // Program-declared containers also supply indexed members. Each binding
-  // is local to the body or continuation where its name is visible.
+  // Named containers need these lexical bindings at subscripts. Other nominal
+  // parameters keep the ordinary binding supplied by the surrounding scope.
+  const identifiers = body.descendantsOfType('simple_identifier');
+  const indexed = new Set(identifiers.filter(isIndexedReceiver).map((id) => id.text));
   const parametersByName = new Map(
     parameters
-      .filter((p) => p.type && !mentionsSwiftTypeParameter(parameterCollection(p), genericNames))
+      .filter((p) => {
+        const collection = parameterCollection(p);
+        return (
+          (swiftArraySpelling(collection) || indexed.has(p.name)) &&
+          !mentionsSwiftTypeParameter(collection, genericNames)
+        );
+      })
       .map((p) => [p.name, p]),
   );
   if (!parametersByName.size) return [];
   const out: CaptureMatch[] = [];
   const regions = new Set<string>();
-  for (const identifier of body.descendantsOfType('simple_identifier')) {
+  for (const identifier of identifiers) {
     const parameter = parametersByName.get(identifier.text);
     if (!parameter || !declaredName(identifier)) continue;
     const owner = boundRegion(identifier);

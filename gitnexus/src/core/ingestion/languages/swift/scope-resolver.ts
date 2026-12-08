@@ -58,6 +58,12 @@ import {
   type SwiftWrittenOwner,
   type TypePlacement,
 } from './extension-owner-visibility.js';
+import {
+  prepareSwiftArrayExtensionMethods,
+  swiftExternalArrayMember,
+} from './array-extension-members.js';
+import { prepareSwiftNestedTypeOrigins, swiftQualifiedTypeOrigin } from './nested-type-origins.js';
+import { swiftExtensionOwnerReader } from './target-siblings.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import { populateClassOwnedMembers, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
@@ -92,11 +98,7 @@ import {
 } from './subscript-eligibility.js';
 import { groupSwiftFilesByModule } from './target-grouping.js';
 import { swiftIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
-import {
-  qualifySwiftArrayBindings,
-  prepareSwiftArrayOrigins,
-  swiftQualifiedArrayOrigin,
-} from './array-identity.js';
+import { qualifySwiftArrayBindings, prepareSwiftArrayOrigins } from './array-identity.js';
 import { swiftIsCallableVisibleFromCaller } from './callable-visibility.js';
 import { SWIFT_ON_DEMAND_IMPORT_KINDS, swiftOnDemandImportTargets } from './on-demand-imports.js';
 
@@ -114,9 +116,10 @@ const swiftScopeResolver: ScopeResolver = {
   // An index on a type the program declares (its own `Array<T>`) reads that
   // type's `subscript`, never the spelling's type arguments (#4461).
   indexedTypeName: swiftIndexedTypeName,
-  qualifiedTypeLookupSpelling: swiftQualifiedArrayOrigin,
+  qualifiedTypeLookupSpelling: swiftQualifiedTypeOrigin,
   subscriptMemberName: SWIFT_SUBSCRIPT_MEMBER,
   resolveReceiverMember: resolveSwiftSubscriptMember,
+  resolveExternalReceiverMember: swiftExternalArrayMember,
   importEdgeReason: 'swift-scope: import',
 
   // `import X` binds no name per file: it makes every file of module X
@@ -187,6 +190,14 @@ const swiftScopeResolver: ScopeResolver = {
   populateNamespaceSiblings: (parsedFiles, indexes, ctx) => {
     populateSwiftTargetSiblings(parsedFiles, indexes, ctx);
     prepareSwiftArrayOrigins(parsedFiles, indexes);
+    prepareSwiftNestedTypeOrigins(
+      parsedFiles,
+      indexes,
+      ctx.fileContents,
+      typePlacements(parsedFiles, ctx.fileContents),
+      ctx.resolutionConfig,
+    );
+    prepareSwiftArrayExtensionMethods(parsedFiles, indexes, ctx);
     prepareSwiftSubscriptChecks(parsedFiles, indexes, ctx);
   },
 
@@ -314,7 +325,7 @@ function populateSwiftExtensionOwners(
   const writtenOwner = swiftWrittenOwner(
     ctx?.fileContents,
     ctx?.resolutionConfig,
-    typePlacements(parsedFiles),
+    typePlacements(parsedFiles, ctx?.fileContents),
   );
   for (const files of filesByTarget.values()) {
     stampSwiftExtensionOwnersInTarget(files, { writtenOwner });
@@ -379,27 +390,45 @@ function writtenOwnerFilter(
  */
 function typePlacements(
   parsedFiles: readonly ParsedFile[],
+  contents?: ReadonlyMap<string, string>,
 ): (def: SymbolDefinition) => TypePlacement {
   const placements = new Map<string, TypePlacement>();
   for (const parsed of parsedFiles) {
-    const byId = new Map(parsed.scopes.map((scope) => [scope.id, scope]));
-    for (const scope of parsed.scopes) {
-      for (const def of scope.ownedDefs) {
-        if (!isClassLike(def.type)) continue;
-        // A type's own Class scope is not an enclosing one.
-        const opensScope = scope.kind === 'Class' && defDeclaresThisClassScope(scope, def);
-        placements.set(def.nodeId, placementFrom(opensScope ? scope.parent : scope.id, byId));
-      }
-    }
+    const source = contents?.get(parsed.filePath);
+    const extensionOwner = source === undefined ? undefined : swiftExtensionOwnerReader(source);
+    recordTypePlacements(parsed, placements, extensionOwner);
   }
   return (def) => placements.get(def.nodeId) ?? 'top-level';
 }
 
-function placementFrom(start: ScopeId | null, byId: ReadonlyMap<ScopeId, Scope>): TypePlacement {
+function recordTypePlacements(
+  parsed: ParsedFile,
+  placements: Map<string, TypePlacement>,
+  extensionOwner?: (scope: Scope) => string | undefined,
+): void {
+  const byId = new Map(parsed.scopes.map((scope) => [scope.id, scope]));
+  for (const scope of parsed.scopes) {
+    for (const def of scope.ownedDefs) {
+      if (!isClassLike(def.type)) continue;
+      // A type's own Class scope is not an enclosing one.
+      const opensScope = scope.kind === 'Class' && defDeclaresThisClassScope(scope, def);
+      placements.set(
+        def.nodeId,
+        placementFrom(opensScope ? scope.parent : scope.id, byId, extensionOwner),
+      );
+    }
+  }
+}
+
+function placementFrom(
+  start: ScopeId | null,
+  byId: ReadonlyMap<ScopeId, Scope>,
+  extensionOwner?: (scope: Scope) => string | undefined,
+): TypePlacement {
   let placement: TypePlacement = 'top-level';
   for (let scope = start === null ? undefined : byId.get(start); scope !== undefined; ) {
     if (scope.kind === 'Class') {
-      if (isExtensionClassScope(scope)) return 'in-extension';
+      if (isExtensionClassScope(scope)) return { extension: extensionOwner?.(scope) };
       placement = 'nested';
     }
     scope = scope.parent === null ? undefined : byId.get(scope.parent);
@@ -503,7 +532,7 @@ function extensionMembersOf(
 }
 
 /**
- * A type-decl Class owns the type that opened it (same start line). Nested
+ * A type-decl Class owns the type that opened it (the same start line and column). Nested
  * types inside an `extension` are also class-like and live on that Class
  * scope; they are not the extended type, so they must not suppress stamping
  * `func added` onto `Foo`.
@@ -512,13 +541,14 @@ function isExtensionClassScope(scope: Scope): boolean {
   return !scope.ownedDefs.some((d) => isClassLike(d.type) && defDeclaresThisClassScope(scope, d));
 }
 
-function defDeclaresThisClassScope(
-  parent: { readonly range: { readonly startLine: number } },
-  def: SymbolDefinition,
-): boolean {
-  const line = /#(\d+):/.exec(def.nodeId);
-  if (line === null) return true;
-  return Number(line[1]) === parent.range.startLine;
+function defDeclaresThisClassScope(parent: Pick<Scope, 'range'>, def: SymbolDefinition): boolean {
+  const pos = def.declarationRange;
+  if (pos)
+    return pos.startLine === parent.range.startLine && pos.startCol === parent.range.startCol;
+  const at = /#(\d+):(\d+):/.exec(def.nodeId);
+  return (
+    !at || (Number(at[1]) === parent.range.startLine && Number(at[2]) === parent.range.startCol)
+  );
 }
 
 function uniqueOwnerForExtensionPrefix(

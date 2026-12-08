@@ -139,7 +139,16 @@ function moduleKeysCache(resolutionConfig: unknown): (filePath: string) => reado
 }
 
 /** Where a type is declared: under an `extension`, nested in a type, or at the top level. */
-export type TypePlacement = 'in-extension' | 'nested' | 'top-level';
+export type TypePlacement = 'nested' | 'top-level' | { readonly extension?: string };
+
+export function swiftFullTypeName(
+  candidate: SymbolDefinition,
+  placement: TypePlacement,
+): string | undefined {
+  const name = candidate.qualifiedName?.split('.').map(canonicalName).join('.');
+  if (!name || typeof placement === 'string') return name;
+  return placement.extension ? `${placement.extension}.${name}` : undefined;
+}
 
 /**
  * Which candidate owners an extension's written name can mean (#4461).
@@ -151,11 +160,9 @@ export type TypePlacement = 'in-extension' | 'nested' | 'top-level';
  * imported module's), never a nested one; `Foo.Bar` is the type nested in
  * `Foo`; and `Coll.Array` is module `Coll`'s `Array` unless a visible
  * top-level type is named `Coll` (a type shadows a module of the same name).
- * A type declared under an extension has a qualified name without the
- * extended type's path (`Inner`, `Inner.Deep`), so a written name that ends
- * with it may name it, and an unqualified one may not. The written name is
- * read from source with `swiftExtensionOwner`; without it every candidate is
- * kept.
+ * For a declaration nested under an extension, its lexical header supplies
+ * the missing prefix of the qualified name. A known header can then be
+ * matched against the complete path, including any module qualifier.
  */
 export interface SwiftWrittenOwner {
   /** The extended type as written (`Foo.Bar`), or undefined when unknown. */
@@ -194,9 +201,8 @@ export function swiftWrittenOwner(
       return source === undefined ? undefined : swiftExtensionOwner(source, scope);
     },
     names: (candidate, written, visibleTypes) => {
-      const name = candidate.qualifiedName?.split('.').map(canonicalName).join('.');
-      if (name === undefined) return false;
-      if (placementOf(candidate) === 'in-extension') return written.endsWith(`.${name}`);
+      const name = swiftFullTypeName(candidate, placementOf(candidate));
+      if (!name) return false;
       if (name === written) return true;
       const dot = written.indexOf('.');
       return (

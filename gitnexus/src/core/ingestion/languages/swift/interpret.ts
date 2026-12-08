@@ -14,7 +14,7 @@
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
 import { swiftArraySpelling } from './array-spelling.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
-import { SWIFT_TYPE_IDENT } from './identifiers.js';
+import { canonicalName, SWIFT_TYPE_IDENT } from './identifiers.js';
 
 // ─── interpretImport ──────────────────────────────────────────────────────
 
@@ -124,8 +124,9 @@ export function swiftElementType(type: string, via: ElementAccessRoute): string 
 }
 
 /** A possibly qualified type name, optionally followed by generic arguments. */
+const INDEXED_TYPE_SEGMENT = '(?:' + SWIFT_TYPE_IDENT + '|`' + SWIFT_TYPE_IDENT + '`)';
 const INDEXED_TYPE_SPELLING = new RegExp(
-  String.raw`^(${SWIFT_TYPE_IDENT}(?:\.${SWIFT_TYPE_IDENT})*)\s*(?:<[\s\S]*>)?$`,
+  String.raw`^(${INDEXED_TYPE_SEGMENT}(?:\.${INDEXED_TYPE_SEGMENT})*)\s*(?:<[\s\S]*>)?$`,
   'u',
 );
 
@@ -140,7 +141,7 @@ const INDEXED_TYPE_SPELLING = new RegExp(
  */
 export function swiftIndexedTypeName(type: string): string | undefined {
   const container = stripOptional(type.trim());
-  const name = INDEXED_TYPE_SPELLING.exec(container)?.[1];
+  const name = INDEXED_TYPE_SPELLING.exec(container)?.[1]?.split('.').map(canonicalName).join('.');
   if (name === undefined || name.startsWith('Swift.')) return undefined;
   return name;
 }

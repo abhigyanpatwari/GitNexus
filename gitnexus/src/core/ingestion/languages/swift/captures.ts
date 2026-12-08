@@ -200,6 +200,8 @@ function synthesizeSwiftSubscript(
   const operand = operandTypes.size === 1 ? [...operandTypes][0] : undefined;
   const modifiers =
     node.namedChildren.find((child) => child.type === 'modifiers')?.namedChildren ?? [];
+  const extensionResult =
+    swiftDeclarationKind(typeDecl) === 'extension' ? subscriptReturnType(node)?.text : undefined;
   signatures.push({
     line: node.startPosition.row + 1,
     column: node.startPosition.column,
@@ -211,6 +213,7 @@ function synthesizeSwiftSubscript(
         : 'ordinary',
     access: subscriptAccess(node, typeDecl),
     contextual: subscriptNeedsContext(node, typeDecl, modifiers),
+    ...(extensionResult && { extensionResult }),
     overrides: modifiers.some((m) => m.text === 'override'),
   });
   const element = swiftSubscriptElementType(node, typeDecl);
@@ -287,6 +290,18 @@ function swiftDeclarationKind(typeDecl: SyntaxNode): string | undefined {
   return typeDecl.childForFieldName('declaration_kind')?.text;
 }
 
+function extendsNongenericFileType(extension: SyntaxNode): boolean {
+  const name = extension.childForFieldName('name')?.text;
+  if (!name || extension.parent?.type !== 'source_file') return false;
+  const types = extension.parent.namedChildren.filter(
+    (n) =>
+      n.type === 'class_declaration' &&
+      swiftDeclarationKind(n) !== 'extension' &&
+      n.childForFieldName('name')?.text === name,
+  );
+  return types.length === 1 && !types[0].namedChildren.some((c) => c.type === 'type_parameters');
+}
+
 /** Could an isolation, availability, generic or accessor requirement decide this access? */
 function subscriptNeedsContext(
   node: SyntaxNode,
@@ -309,7 +324,13 @@ function subscriptNeedsContext(
     return true;
   for (let cur: SyntaxNode | null = node; cur !== null; cur = cur.parent) {
     if (cur.type === 'function_declaration' || cur.type === 'lambda_literal') return true;
-    if (cur !== node && cur !== typeDecl && swiftDeclarationKind(cur) === 'extension') return true;
+    if (
+      cur !== node &&
+      cur !== typeDecl &&
+      swiftDeclarationKind(cur) === 'extension' &&
+      !extendsNongenericFileType(cur)
+    )
+      return true;
     if (
       cur.namedChildren.some(
         (child) =>

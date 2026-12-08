@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { collectSwiftCaptureSideChannel } from '../../src/core/ingestion/languages/swift/name-facts.js';
 import { emitSwiftScopeCaptures } from '../../src/core/ingestion/languages/swift/captures.js';
@@ -313,6 +314,18 @@ describe('Swift shadowed array parameter bindings', () => {
     ['func f(_ l: [User]) { if let l = l.first { l.save() } }', '[User]'],
   ])('%s resolves parameter type %s', (fnSource, expected) => {
     expect(paramTypeOf(fnSource)).toBe(expected);
+  });
+  it('keeps the enclosing array binding after a map closure reuses its name', () => {
+    const source = readFileSync(
+      new URL('../fixtures/swift-review-arrays/local-type-boundaries.swift', import.meta.url),
+      'utf8',
+    );
+    const outer = emitSwiftScopeCaptures(source, 'main.swift').find(
+      (match) =>
+        match['@type-binding.name']?.text === 'items' &&
+        match['@type-binding.parameter']?.text.includes('let labels = items.map'),
+    );
+    expect(outer && interpretSwiftTypeBinding(outer)?.rawTypeName).toBe('[Item]');
   });
 });
 

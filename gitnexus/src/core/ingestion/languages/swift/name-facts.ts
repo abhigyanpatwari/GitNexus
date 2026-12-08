@@ -130,11 +130,12 @@
  * survive the worker boundary and the parsed-file cache without a re-parse.
  */
 
-import type { ParsedFile } from 'gitnexus-shared';
+import { swiftArrayExtensionMethods } from './array-extension-members.js';
+import type { ParsedFile, Range } from 'gitnexus-shared';
 import { swiftDeclaredAccess } from './declared-access.js';
 import { swiftArrayDeclarations, swiftTestableModules } from './array-identity.js';
 import { compareCodeUnits } from '../../../../lib/utils.js';
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
 /** What a file declares, by how another file reaches it. Sorted, distinct;
  *  an empty category is omitted. */
@@ -234,6 +235,8 @@ export interface SwiftIndexSignature {
   readonly access: 'private' | 'fileprivate' | 'internal' | 'package' | 'public';
   readonly contextual: boolean;
   readonly overrides: boolean;
+  /** Resolved in the written extension after its extended type has been identified. */
+  readonly extensionResult?: string;
 }
 
 export interface SwiftCaptureSideChannel {
@@ -241,8 +244,10 @@ export interface SwiftCaptureSideChannel {
   /** Nominal source coordinates and the access written on each declaration. */
   readonly indexTypeAccess?: readonly (readonly [number, number, string])[];
   readonly indexSignatures?: readonly SwiftIndexSignature[];
+  readonly indexTypeParameters?: readonly (readonly [Range, readonly string[]])[];
   readonly indexAliases?: readonly SwiftAlias[];
   readonly arrayDeclarations?: ReturnType<typeof swiftArrayDeclarations>;
+  readonly arrayExtensionMethods?: ReturnType<typeof swiftArrayExtensionMethods>;
   readonly testableModules?: readonly string[];
   readonly nameFacts: {
     readonly version: typeof SWIFT_NAME_FACTS_VERSION;
@@ -2797,17 +2802,22 @@ function collectIndexFacts(
   indexSignatures: readonly SwiftIndexSignature[],
 ): Omit<SwiftCaptureSideChannel, 'kind' | 'nameFacts'> {
   try {
-    const indexTypeAccess = root
+    const types = root
       .descendantsOfType(['class_declaration', 'protocol_declaration'])
-      .filter((node) => declarationKind(node) !== 'extension')
-      .map(
-        (node) =>
-          [
-            node.startPosition.row + 1,
-            node.startPosition.column,
-            swiftDeclaredAccess(node),
-          ] as const,
-      );
+      .filter((node) => declarationKind(node) !== 'extension');
+    const indexTypeAccess = types.map(
+      (node) =>
+        [node.startPosition.row + 1, node.startPosition.column, swiftDeclaredAccess(node)] as const,
+    );
+    // Record each generic clause once. Walking every nominal's ancestry is
+    // quadratic in nested types, even when the file has no generic parameters.
+    const indexTypeParameters = root.descendantsOfType('type_parameters').flatMap((clause) => {
+      const declaration = clause.parent;
+      if (!declaration) return [];
+      const names = genericParameters(declaration);
+      names.delete('Self');
+      return names.size ? [[syntheticCapture('', declaration, '').range, [...names]] as const] : [];
+    });
     // Even a private or local typealias can redirect an extension on a
     // subscript's owner or the result type visible in its declaration.
     const indexAliases = root.descendantsOfType('typealias_declaration').flatMap((node) => {
@@ -2817,12 +2827,15 @@ function collectIndexFacts(
         : [{ name: identifierText(name.text), of: sortedNames(aliasedNames(right)) }];
     });
     const arrayDeclarations = swiftArrayDeclarations(root);
+    const arrayExtensionMethods = swiftArrayExtensionMethods(root);
     const testableModules = swiftTestableModules(root);
     return {
       ...(indexTypeAccess.length ? { indexTypeAccess } : {}),
+      ...(types.length ? { indexTypeParameters } : {}),
       ...(indexAliases.length ? { indexAliases } : {}),
       ...(indexSignatures.length > 0 ? { indexSignatures } : {}),
       arrayDeclarations,
+      ...(arrayExtensionMethods.length ? { arrayExtensionMethods } : {}),
       ...(testableModules.length ? { testableModules } : {}),
     };
   } catch {

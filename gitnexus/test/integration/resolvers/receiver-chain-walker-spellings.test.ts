@@ -1040,7 +1040,13 @@ print(outer([Item()]).joined(separator: ","), named([Item()], [Guest()]))
         targets: ['Function:main.swift:Item.marker#0'],
         drops: [],
       },
-      { language: 'swift', source: 'container', member: 'marker', targets: [], drops: [] },
+      {
+        language: 'swift',
+        source: 'container',
+        member: 'marker',
+        targets: ['Function:main.swift:Array.marker#0'],
+        drops: [],
+      },
       {
         language: 'swift',
         source: 'nested',
@@ -1482,6 +1488,31 @@ print(use(Table(), [Guest()]).joined(separator: ","))
   swiftArrayFixture('capture-optionals.swift', [
     markerRow('optionalCapture', [], ['main.swift:4']),
     markerRow('optionalLocal', [], ['main.swift:11']),
+  ]),
+  swiftArrayFixture('local-type-boundaries.swift', [
+    markerRow('localTypes', ['Item']),
+    markerRow('closureScopes', ['Guest', 'Item']),
+    markerRow('mapAndOuter', ['Item']),
+    {
+      language: 'swift',
+      source: 'mapAndOuter',
+      member: 'innerMarker',
+      targets: ['Function:main.swift:Item.innerMarker#0'],
+      drops: [],
+    },
+  ]),
+  swiftArrayFixture('extension-requirement.swift', [
+    {
+      language: 'swift',
+      source: 'constraintMismatch',
+      member: 'restricted',
+      targets: [],
+      drops: [],
+    },
+  ]),
+  swiftArrayFixture('extension-receiver-optional.swift', [
+    markerRow('optionalReceiver', []),
+    markerRow('validReceiver', ['Array']),
   ]),
   {
     language: SupportedLanguages.Ruby,

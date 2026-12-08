@@ -326,7 +326,12 @@ export type LinearizeStrategy = (
 export type ArityVerdict = 'compatible' | 'unknown' | 'incompatible';
 
 export type ReceiverMemberResolution =
-  | { readonly kind: 'resolved'; readonly definition: SymbolDefinition }
+  | {
+      readonly kind: 'resolved';
+      readonly definition: SymbolDefinition;
+      /** A selected member's result may be declared outside its receiver's scope. */
+      readonly resultType?: { readonly spelling: string; readonly scope: ScopeId };
+    }
   | {
       readonly kind: 'ambiguous' | 'unknown' | 'inapplicable';
       readonly candidateIds: readonly string[];
@@ -2002,6 +2007,12 @@ export interface ScopeResolver {
     /** When the receiver side is known, exclude members on the opposite side. */
     excludeMember?: (member: SymbolDefinition) => boolean,
   ) => ReceiverMemberResolution | undefined;
+
+  /** A source member added to a receiver type whose declaration lives outside the workspace. */
+  readonly resolveExternalReceiverMember?: (
+    site: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+  ) => SymbolDefinition | undefined;
 
   /** Identify the binary declaration of a call with no workspace receiver
    * target. Its signature is diagnostic evidence; it has no source graph node. */

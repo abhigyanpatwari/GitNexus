@@ -84,6 +84,11 @@ function compilerRejects(source: string, line: number, why: string): Row {
   return { source, targets: [], drops: [`main.swift:${line}`], why };
 }
 
+function reviewFixture(fileName: string, rows: readonly Row[]): FixtureCase {
+  const file = new URL(`../../fixtures/swift-review-subscripts/${fileName}.swift`, import.meta.url);
+  return { name: fileName, files: { 'main.swift': fs.readFileSync(file, 'utf8') }, rows };
+}
+
 const CASES: readonly FixtureCase[] = [
   {
     name: 'subscript result local to another function',
@@ -734,9 +739,9 @@ func dTableGuard(_ t: Table?) {
       },
       {
         source: 'dExtensionSubscript',
-        targets: [],
-        drops: ['Indexers.swift:39'],
-        why: 'an extension subscript records no element type, so the declared type has no known element',
+        targets: ['Function:Models.swift:Cell.save#0'],
+        drops: [],
+        why: 'the selected extension subscript returns Cell',
       },
       {
         source: 'dInheritedOverload',
@@ -746,9 +751,9 @@ func dTableGuard(_ t: Table?) {
       },
       {
         source: 'dExtensionOverload',
-        targets: [],
-        drops: ['Indexers.swift:59'],
-        why: 'the Int subscript m[0] selects is in an extension and records no element, so the type body String subscript must not answer Cell',
+        targets: ['Function:Models.swift:Address.save#0'],
+        drops: [],
+        why: 'an integer literal selects the extension subscript returning Address',
       },
     ],
   },
@@ -1119,8 +1124,8 @@ func dExtension(l: Array<User>) {
     rows: [
       {
         source: 'dExtension',
-        targets: [],
-        drops: ['Sources/App/App.swift:9'],
+        targets: ['Function:Sources/Models/Models.swift:Address.save#0'],
+        drops: [],
         why: 'swiftc 6.4.3 picks the extension subscript for the literal 0 (Address.save); an extension in a dependent target must still count as an overload so the body subscript (User) does not answer',
       },
     ],
@@ -1158,14 +1163,14 @@ func dOnlyImportedEscaped(l: \`Array\`<User>) {
     rows: [
       {
         source: 'dOnlyImported',
-        targets: [],
-        drops: ['Sources/App/App.swift:9'],
+        targets: ['Function:Sources/Models/Models.swift:Address.save#0'],
+        drops: [],
         why: 'swiftc 6.4.3 extends Coll.Array and picks its Int subscript (Address.save); Coll2, which App does not import, must not make the owner ambiguous and let the Int8 body subscript (User) answer',
       },
       {
         source: 'dOnlyImportedEscaped',
-        targets: [],
-        drops: ['Sources/App/App.swift:13'],
+        targets: ['Function:Sources/Models/Models.swift:Address.save#0'],
+        drops: [],
         why: 'swiftc 6.4.3 reads `Array` escaped as the same Coll.Array (Address.save)',
       },
     ],
@@ -1197,8 +1202,8 @@ func dModuleQualified(l: Array<User>) {
     rows: [
       {
         source: 'dModuleQualified',
-        targets: [],
-        drops: ['Sources/App/App.swift:9'],
+        targets: ['Function:Sources/Models/Models.swift:Address.save#0'],
+        drops: [],
         why: "swiftc 6.4.3 extends Coll.Array and picks its Int subscript (Address.save); the module qualifier names Coll's Array",
       },
     ],
@@ -1285,8 +1290,8 @@ func dSameTarget(l: Array<User>) {
     rows: [
       {
         source: 'dSameTarget',
-        targets: [],
-        drops: ['Sources/Coll/Ext.swift:8'],
+        targets: ['Function:Sources/Models/Models.swift:Address.save#0'],
+        drops: [],
         why: "swiftc 6.4.3 picks the same-module extension's Int subscript (Address.save); the extension is an overload of Coll's own Array",
       },
     ],
@@ -1367,8 +1372,8 @@ func dUnrelated(l: Array<User>) {
       },
       {
         source: 'dOtherModule',
-        targets: [],
-        drops: ['Sources/Ext2/Ext.swift:9'],
+        targets: ['Function:Sources/Models/Models.swift:Address.save#0'],
+        drops: [],
         why: "swiftc 6.4.3 picks Ext2's extension subscript on Coll2.Array (Address.save)",
       },
     ],
@@ -1398,14 +1403,14 @@ func dOneLineOtherFile(t: Table<User>) {
     rows: [
       {
         source: 'dOneLineSameFile',
-        targets: [],
-        drops: ['Grid.swift:5'],
+        targets: ['Function:Models.swift:Address.save#0'],
+        drops: [],
         why: "swiftc 6.4.3 picks the one-line extension's Int subscript (Address.save); its nested type must not hide that the subscript overloads Grid's",
       },
       {
         source: 'dOneLineOtherFile',
-        targets: [],
-        drops: ['Table+Ext.swift:4'],
+        targets: ['Function:Models.swift:Address.save#0'],
+        drops: [],
         why: "swiftc 6.4.3 picks the one-line extension's Int subscript (Address.save) from another file",
       },
     ],
@@ -1450,30 +1455,87 @@ func dUnderExtension(d: Holder.Inner.Deep) {
     rows: [
       {
         source: 'dTopLevel',
-        targets: [],
-        drops: ['Top.swift:6'],
+        targets: ['Function:Models.swift:Address.save#0'],
+        drops: [],
         why: 'swiftc 6.4.3 extends the top-level Bar and picks its Int subscript (Address.save); the nested Foo.Bar must not make the owner ambiguous',
       },
       {
         source: 'dNestedUntouched',
-        targets: [],
-        drops: ['Top.swift:10'],
-        why: "BOUNDED: swiftc 6.4.3 reads Foo.Bar's own Int8 subscript (User.save), but a qualified parameter type keeps only its first segment, so the step declines",
+        targets: ['Function:Models.swift:User.save#0'],
+        drops: [],
+        why: 'the nested Foo.Bar keeps its own Int8 subscript returning User',
       },
       {
         source: 'dQualifiedExtension',
-        targets: [],
-        drops: ['Nested.swift:6'],
+        targets: ['Function:Models.swift:Address.save#0'],
+        drops: [],
         why: 'swiftc 6.4.3 extends Qux.Baz and picks its Int subscript (Address.save); the top-level Baz must not make the owner ambiguous',
       },
       {
         source: 'dUnderExtension',
-        targets: [],
-        drops: ['Deep.swift:6'],
-        why: 'swiftc 6.4.3 extends Foo.Inner.Deep, declared under an extension, and picks its Int subscript (Address.save)',
+        targets: ['Function:Models.swift:Address.save#0'],
+        drops: [],
+        why: 'the Int overload on Holder.Inner.Deep returns Address',
       },
     ],
   },
+  {
+    name: 'visibility of a public subscript added by another module',
+    files: {
+      'Package.swift': swiftPackage({
+        Models: [],
+        Coll: ['Models'],
+        Extra: ['Models', 'Coll'],
+        WithExtra: ['Models', 'Coll', 'Extra'],
+        WithoutExtra: ['Models', 'Coll'],
+      }),
+      'Sources/Models/Models.swift': PUBLIC_MODELS,
+      'Sources/Coll/Array.swift': INT8_ARRAY,
+      'Sources/Extra/Extension.swift':
+        'import Models\nimport Coll\nextension Array { public subscript(_ i: Int) -> Address { Address() } }',
+      'Sources/WithExtra/Read.swift':
+        'import Models\nimport Coll\nimport Extra\npublic func withExtension(_ a: Array<User>) { a[0].save() }',
+      'Sources/WithoutExtra/Read.swift':
+        'import Models\nimport Coll\npublic func withoutExtension(_ a: Array<User>) { a[0].save() }',
+    },
+    rows: [
+      {
+        source: 'withExtension',
+        targets: ['Function:Sources/Models/Models.swift:Address.save#0'],
+        drops: [],
+        why: 'the imported extension supplies the preferred Int overload',
+      },
+      {
+        source: 'withoutExtension',
+        targets: ['Function:Sources/Models/Models.swift:User.save#0'],
+        drops: [],
+        why: 'only the type body is visible to this module',
+      },
+    ],
+  },
+  reviewFixture('extension', [
+    ...['oneLine', 'qualifiedInner', 'wideInt', 'wideUInt', 'defaultIndex', 'instanceIndex'].map(
+      (source) => requiredTarget(source, 'Good'),
+    ),
+    requiredTarget('otherInner', 'Bad'),
+  ]),
+  reviewFixture(
+    'escaped',
+    ['escapedType', 'ordinaryType'].map((source) => requiredTarget(source, 'Good')),
+  ),
+  reviewFixture('static-negative', [
+    compilerRejects('classOnInstance', 4, 'Swift rejects a class subscript on an instance'),
+    compilerRejects('staticOnInstance', 5, 'Swift rejects a static subscript on an instance'),
+  ]),
+  reviewFixture('generic-result', [
+    compilerTarget('genericResult', 'Good', 5),
+    requiredTarget('concreteResult', 'Element'),
+  ]),
+  reviewFixture('overflow', [
+    compilerRejects('fixedOverflow', 5, 'the literal overflows Int32'),
+    compilerRejects('nativeOverflow', 6, 'the literal overflows Int64'),
+    compilerRejects('unsignedOverflow', 7, 'the literal overflows UInt64'),
+  ]),
 ];
 
 /** A Package.swift declaring each target with its dependencies. */

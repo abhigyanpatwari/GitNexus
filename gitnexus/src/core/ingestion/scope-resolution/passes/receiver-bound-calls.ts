@@ -249,6 +249,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'stripTypePreservingDecoration'
   | 'qualifiedTypeLookupSpelling'
   | 'resolveQualifiedReceiverMember'
+  | 'resolveExternalReceiverMember'
   | 'namespaceReceiverPaths'
   | 'namespaceBindingIdentity'
   | 'namespaceSkipsEnclosingClasses'
@@ -2795,10 +2796,11 @@ function emitReceiverBoundCallsInPass(
         handledSites.add(siteKey);
         continue;
       }
-      if (declared || provider.resolveQualifiedReceiverMember !== undefined) {
+      const extension = declared ?? provider.resolveExternalReceiverMember?.(site, scopes);
+      if (extension || provider.resolveQualifiedReceiverMember !== undefined) {
         sourceBindingGrounded = true;
         const memberDef =
-          declared ??
+          extension ??
           provider.resolveQualifiedReceiverMember?.(
             receiverName,
             memberName,

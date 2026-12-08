@@ -133,7 +133,7 @@ function importsName(imp: ParsedImport, name: string): boolean {
   );
 }
 
-function contains(range: Range, pos: TypeRef['lookupPosition']): boolean {
+export function contains(range: Range, pos: TypeRef['lookupPosition']): boolean {
   return (
     !!pos &&
     (pos.startLine > range.startLine ||

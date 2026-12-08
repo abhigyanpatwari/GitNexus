@@ -1119,6 +1119,10 @@ function subscriptElement(
           receiverChain: source.receiverChain,
         });
   if (options.resolveIndexedMember !== undefined && selected?.kind !== 'resolved') return undefined;
+  if (selected?.kind === 'resolved' && selected.resultType) {
+    const { spelling, scope } = selected.resultType;
+    return resolveIndexedResult(spelling, scope, scopes, index, options.indexedTypeVisible);
+  }
   const results = members.map((declaration) => {
     const resultSpelling = declaration.returnType;
     const scope =

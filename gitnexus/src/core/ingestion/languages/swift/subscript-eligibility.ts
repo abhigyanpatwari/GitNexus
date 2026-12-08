@@ -1,10 +1,11 @@
-import type { ParsedFile, ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, Range, ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type {
   ReceiverMemberResolution,
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
+import { contains as containsPosition } from './array-identity.js';
 import { swiftTypeVisibility } from './extension-owner-visibility.js';
 import { swiftConditionalLines } from './conditional-directive-preprocess.js';
 import { canonicalName, SWIFT_TYPE_IDENT } from './identifiers.js';
@@ -18,9 +19,21 @@ type SubscriptCheck = (
   members: readonly SymbolDefinition[],
   declaredAt: ScopeId,
   site: ReferenceSite,
-) => SymbolDefinition | undefined;
+) => RankedSubscript | undefined;
+type Access = 'visible' | 'hidden' | 'unknown';
+const LOCAL_SCOPES = new Set(['Function', 'Block', 'Expression', 'Object']);
+const FILE_LOCAL = new Set(['private', 'fileprivate']);
+const FORM_RANK = { ordinary: 0, defaulted: 1, variadic: 2 } as const;
+
 const checks = new WeakMap<ScopeResolutionIndexes, SubscriptCheck>();
 const NOMINAL_RESULT = new RegExp(`^${SWIFT_TYPE_IDENT}(?:\\.${SWIFT_TYPE_IDENT})*$`, 'u');
+
+// Platform-sized integers use the native target when the workspace supplies no target triple.
+const NATIVE_INTEGER_WIDTH = new Set<string>(['ia32', 'arm', 'mips', 'mipsel', 'ppc', 's390']).has(
+  process.arch,
+)
+  ? 32
+  : 64;
 
 /** Actual argument values matter for Int8 etc. The receiver-chain capture
  *  already proved every index step is an integer literal. Require each written
@@ -28,7 +41,7 @@ const NOMINAL_RESULT = new RegExp(`^${SWIFT_TYPE_IDENT}(?:\\.${SWIFT_TYPE_IDENT}
 function integerOperandsFit(type: string, receiver: string): boolean {
   const match = /^(?:Swift\.)?(U?)Int(8|16|32|64|128)?$/.exec(type);
   if (match === null) return false;
-  const bits = Number(match[2] ?? 32) - (match[1] === 'U' ? 0 : 1);
+  const bits = Number(match[2] ?? NATIVE_INTEGER_WIDTH) - (match[1] === 'U' ? 0 : 1);
   const limit = 1n << BigInt(bits);
   const brackets = receiver.split('[').slice(1);
   return (
@@ -83,49 +96,38 @@ export function prepareSwiftSubscriptChecks(
   const memberScopes = new Map<string, ScopeId>();
   const localTypeScopes = new Map<string, ScopeId>();
   const nominalAccess = new Map<string, string>();
+  const typeParameters = new Map<string, Range[]>();
   const signatures = new Map<string, SwiftIndexSignature>();
-  for (const parsed of parsedFiles) {
-    const evidence = parsed.captureSideChannel as Partial<SwiftCaptureSideChannel> | undefined;
-    for (const [line, column, access] of evidence?.indexTypeAccess ?? []) {
-      nominalAccess.set(`${parsed.filePath}:${line}:${column}`, access);
-    }
+  function collectScopes(parsed: ParsedFile): void {
     for (const scope of parsed.scopes) {
       if (scope.kind !== 'Class') continue;
+      const local =
+        scope.parent === parsed.moduleScope
+          ? undefined
+          : indexes.scopeTree
+              .getAncestors(scope.id)
+              .find((id) => LOCAL_SCOPES.has(indexes.scopeTree.getScope(id)?.kind ?? ''));
       for (const def of scope.ownedDefs) {
         if (def.qualifiedName?.endsWith('.subscript')) memberScopes.set(def.nodeId, scope.id);
-        if (isClassLike(def.type) && scope.parent !== parsed.moduleScope) {
-          const local = indexes.scopeTree.getAncestors(scope.id).find((id) => {
-            const kind = indexes.scopeTree.getScope(id)?.kind;
-            return (
-              kind === 'Function' || kind === 'Block' || kind === 'Expression' || kind === 'Object'
-            );
-          });
-          if (local) localTypeScopes.set(def.nodeId, local);
-        }
+        if (local && isClassLike(def.type)) localTypeScopes.set(def.nodeId, local);
       }
     }
-    for (const signature of evidence?.indexSignatures ?? []) {
-      signatures.set(`${parsed.filePath}:${signature.line}:${signature.column}`, signature);
-    }
-    const source = ctx.fileContents.get(parsed.filePath);
+  }
+
+  function collectDeclarations(parsed: ParsedFile, conditional: ReadonlySet<number>): void {
     for (const def of parsed.localDefs) {
-      if (!isClassLike(def.type)) continue;
       const name = canonicalName(def.qualifiedName?.split('.').at(-1) ?? '');
-      if (/^(?:Swift|String|U?Int(?:8|16|32|64|128)?)$/.test(name)) shadowedOperands.add(name);
-    }
-    if (source === undefined) continue;
-    const conditional = swiftConditionalLines(source);
-    if (conditional.size !== 0) {
-      for (const def of parsed.localDefs) {
-        if (!conditional.has(def.declarationRange?.startLine ?? -1)) continue;
-        conditionalDefs.add(def.nodeId);
-        if (isClassLike(def.type) && def.qualifiedName)
-          conditionalTypes.add(
-            canonicalName(def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1)),
-          );
+      if (isClassLike(def.type) && /^(?:Swift|String|U?Int(?:8|16|32|64|128)?)$/.test(name)) {
+        shadowedOperands.add(name);
       }
+      if (!conditional.has(def.declarationRange?.startLine ?? -1)) continue;
+      conditionalDefs.add(def.nodeId);
+      if (isClassLike(def.type) && name) conditionalTypes.add(name);
     }
-    if (!source.includes('extension')) continue;
+  }
+
+  function collectExtensions(parsed: ParsedFile, source: string): void {
+    if (!source.includes('extension')) return;
     const extendedType = swiftExtensionOwnerReader(source);
     const inherits = new Set(
       parsed.referenceSites.filter((r) => r.kind === 'inherits').map((r) => r.inScope),
@@ -141,6 +143,29 @@ export function prepareSwiftSubscriptChecks(
       if (addsConformance || aliases.has(tail)) incompleteOwners.add(tail);
     }
   }
+
+  function collectFile(parsed: ParsedFile): void {
+    const evidence = parsed.captureSideChannel as Partial<SwiftCaptureSideChannel> | undefined;
+    for (const [scope, parameters] of evidence?.indexTypeParameters ?? []) {
+      for (const name of parameters) {
+        const key = `${parsed.filePath}:${name}`;
+        const scopes = typeParameters.get(key) ?? [];
+        scopes.push(scope);
+        typeParameters.set(key, scopes);
+      }
+    }
+    for (const [line, column, access] of evidence?.indexTypeAccess ?? []) {
+      nominalAccess.set(`${parsed.filePath}:${line}:${column}`, access);
+    }
+    for (const signature of evidence?.indexSignatures ?? []) {
+      signatures.set(`${parsed.filePath}:${signature.line}:${signature.column}`, signature);
+    }
+    const source = ctx.fileContents.get(parsed.filePath) ?? '';
+    collectScopes(parsed);
+    collectDeclarations(parsed, swiftConditionalLines(source));
+    collectExtensions(parsed, source);
+  }
+  for (const parsed of parsedFiles) collectFile(parsed);
   // An extension of Alias can add an overload to Table, also through Alias2.
   for (const owner of incompleteOwners) {
     for (const target of aliases.get(owner) ?? []) incompleteOwners.add(target);
@@ -150,6 +175,47 @@ export function prepareSwiftSubscriptChecks(
   const typeVisible = swiftTypeVisibility(parsedFiles, ctx.resolutionConfig, {
     exactImports: true,
   });
+  const extensionVisible = swiftTypeVisibility(parsedFiles, ctx.resolutionConfig);
+  function visibleNominalAccess(
+    type: SymbolDefinition,
+    parsed: ParsedFile,
+    sameModule: boolean,
+    testable: boolean,
+  ): boolean {
+    const at = type.declarationRange;
+    const access = nominalAccess.get(`${type.filePath}:${at?.startLine}:${at?.startCol}`);
+    if (!access || FILE_LOCAL.has(access)) return false;
+    if (sameModule || access === 'public' || access === 'open') return true;
+    if (access === 'internal') return testable;
+    if (access !== 'package') return false;
+    const declaring = swiftPackageDirectory(parsed.filePath, packageRoots);
+    return (
+      declaring !== undefined && declaring === swiftPackageDirectory(type.filePath, packageRoots)
+    );
+  }
+
+  function nominalAccessible(target: SymbolDefinition, parsed: ParsedFile): boolean {
+    if (target.filePath === parsed.filePath) return true;
+    if (!typeVisible(parsed, target)) return false;
+    const targetKeys = swiftModuleKeysOf(target.filePath, ctx.resolutionConfig);
+    const ownKeys = new Set(swiftModuleKeysOf(parsed.filePath, ctx.resolutionConfig));
+    const sameModule = targetKeys.some((key) => ownKeys.has(key));
+    const imports = new Set(
+      (parsed.captureSideChannel as SwiftCaptureSideChannel | undefined)?.testableModules,
+    );
+    const testable = targetKeys.some((key) =>
+      imports.has(swiftModuleSpecOf(key, ctx.resolutionConfig)?.name ?? ''),
+    );
+    for (
+      let type: SymbolDefinition | undefined = target;
+      type;
+      type = type.ownerId ? indexes.defs.get(type.ownerId) : undefined
+    ) {
+      if (!visibleNominalAccess(type, parsed, sameModule, testable)) return false;
+    }
+    return true;
+  }
+
   function returnTypeVisible(declaration: SymbolDefinition, spelling: string): boolean {
     const parsed = files.get(declaration.filePath);
     const scope = memberScopes.get(declaration.nodeId);
@@ -163,54 +229,45 @@ export function prepareSwiftSubscriptChecks(
       : [...indexes.qualifiedNames.get(spelling)]
           .map((id) => indexes.defs.get(id))
           .filter(
-            (def): def is SymbolDefinition =>
-              !!def && isClassLike(def.type) && typeVisible(parsed, def),
+            (d): d is SymbolDefinition => !!d && isClassLike(d.type) && typeVisible(parsed, d),
           );
     if (candidates.length !== 1) return false;
-    const [target] = candidates;
+    const target = candidates[0];
     const local = localTypeScopes.get(target.nodeId);
     if (local && scope !== local && !indexes.scopeTree.getAncestors(scope).includes(local))
       return false;
-    if (target.filePath === declaration.filePath) return true;
-    if (!typeVisible(parsed, target)) return false;
-    const ownKeys = swiftModuleKeysOf(declaration.filePath, ctx.resolutionConfig);
-    const targetKeys = swiftModuleKeysOf(target.filePath, ctx.resolutionConfig);
-    const sameModule = ownKeys.some((key) => targetKeys.includes(key));
-    const testable = (
-      parsed.captureSideChannel as { testableModules?: readonly string[] } | undefined
-    )?.testableModules;
-    for (
-      let type: SymbolDefinition | undefined = target;
-      type;
-      type = type.ownerId ? indexes.defs.get(type.ownerId) : undefined
-    ) {
-      const at = type.declarationRange;
-      const access = nominalAccess.get(`${type.filePath}:${at?.startLine}:${at?.startCol}`);
-      if (access === undefined || access === 'private' || access === 'fileprivate') return false;
-      if (sameModule || access === 'public' || access === 'open') continue;
-      if (access === 'package') {
-        const declaring = swiftPackageDirectory(declaration.filePath, packageRoots);
-        if (
-          declaring !== undefined &&
-          declaring === swiftPackageDirectory(type.filePath, packageRoots)
-        )
-          continue;
-      }
-      if (
-        access !== 'internal' ||
-        !targetKeys.some((key) => {
-          const name = swiftModuleSpecOf(key, ctx.resolutionConfig)?.name;
-          return name !== undefined && testable?.includes(name);
-        })
-      )
-        return false;
-    }
-    return true;
+    return nominalAccessible(target, parsed);
   }
   const resultSpellings = new Map<string, string | undefined>();
-  function resultOf(declaration: SymbolDefinition): string | undefined {
+  function writtenResult(
+    declaration: SymbolDefinition,
+    signature: SwiftIndexSignature,
+  ): string | undefined {
+    if (!signature.extensionResult) return declaration.returnType;
+    const owner = declaration.ownerId ? indexes.defs.get(declaration.ownerId) : undefined;
+    if (!owner?.declarationRange) return undefined;
+    const key = `${owner.filePath}:${owner.declarationRange.startLine}:${owner.declarationRange.startCol}`;
+    const head = signature.extensionResult.split('.')[0];
+    const payload = files.get(owner.filePath)?.captureSideChannel as
+      | SwiftCaptureSideChannel
+      | undefined;
+    if (!payload?.indexTypeParameters) return undefined;
+    const generic = typeParameters.get(`${owner.filePath}:${head}`);
+    if (
+      !nominalAccess.has(key) ||
+      head === 'Self' ||
+      generic?.some((scope) => containsPosition(scope, owner.declarationRange))
+    )
+      return undefined;
+    return signature.extensionResult;
+  }
+
+  function resultOf(
+    declaration: SymbolDefinition,
+    signature: SwiftIndexSignature,
+  ): string | undefined {
     if (!resultSpellings.has(declaration.nodeId)) {
-      const result = declaration.returnType;
+      const result = writtenResult(declaration, signature);
       const resultSpelling =
         result &&
         NOMINAL_RESULT.test(result) &&
@@ -222,17 +279,88 @@ export function prepareSwiftSubscriptChecks(
     }
     return resultSpellings.get(declaration.nodeId);
   }
-  checks.set(indexes, (owner, members, declaredAt, site) => {
-    const fromDeclaration = files.get(indexes.scopeTree.getScope(declaredAt)?.filePath ?? '');
-    const from = indexes.scopeTree.getScope(site.inScope)?.filePath;
-    const receiver = site.explicitReceiver?.name;
+  function privateAccess(declaration: SymbolDefinition, site: ReferenceSite): Access {
+    const classes = [site.inScope, ...indexes.scopeTree.getAncestors(site.inScope)]
+      .map((id) => indexes.scopeTree.getScope(id))
+      .filter((scope) => scope?.kind === 'Class');
+    if (!classes.length) return 'hidden';
+    return classes.some((scope) => scope?.ownedDefs.some((d) => d.nodeId === declaration.ownerId))
+      ? 'visible'
+      : 'unknown';
+  }
+
+  function importedAccess(access: string, from: ParsedFile, declaration: SymbolDefinition): Access {
+    if (access === 'package') {
+      const caller = swiftPackageDirectory(from.filePath, packageRoots);
+      const declared = swiftPackageDirectory(declaration.filePath, packageRoots);
+      if (caller === undefined || declared === undefined) return 'unknown';
+      return caller === declared ? 'visible' : 'hidden';
+    }
+    const testable = (from.captureSideChannel as SwiftCaptureSideChannel | undefined)
+      ?.testableModules;
+    return testable?.length ||
+      from.parsedImports.some((imp) => imp.restrictedVisibility === 'testable')
+      ? 'unknown'
+      : 'hidden';
+  }
+
+  function accessFrom(
+    signature: SwiftIndexSignature,
+    declaration: SymbolDefinition,
+    from: ParsedFile,
+    site: ReferenceSite,
+  ): Access {
+    if (signature.extensionResult && !extensionVisible(from, declaration)) return 'hidden';
+    const sameFile = from.filePath === declaration.filePath;
+    if (FILE_LOCAL.has(signature.access)) {
+      if (!sameFile) return 'hidden';
+      return signature.access === 'fileprivate' ? 'visible' : privateAccess(declaration, site);
+    }
+    if (signature.access === 'public' || sameFile) return 'visible';
+    const ownKeys = new Set(swiftModuleKeysOf(from.filePath, ctx.resolutionConfig));
     if (
-      fromDeclaration === undefined ||
-      from === undefined ||
-      receiver === undefined ||
-      !typeVisible(fromDeclaration, owner)
+      swiftModuleKeysOf(declaration.filePath, ctx.resolutionConfig).some((key) => ownKeys.has(key))
+    )
+      return 'visible';
+    return importedAccess(signature.access, from, declaration);
+  }
+
+  function rank(
+    declaration: SymbolDefinition,
+    from: ParsedFile,
+    receiver: string,
+    site: ReferenceSite,
+  ): RankedSubscript | 'hidden' | undefined {
+    const at = declaration.declarationRange;
+    const signature = signatures.get(`${declaration.filePath}:${at?.startLine}:${at?.startCol}`);
+    if (!signature || conditionalDefs.has(declaration.nodeId)) return undefined;
+    const access = accessFrom(signature, declaration, from, site);
+    if (access === 'hidden') return 'hidden';
+    if (access === 'unknown' || signature.contextual) return undefined;
+    const operand = signature.operand;
+    if (
+      !operand ||
+      operand.split('.').some((part) => aliases.has(part) || shadowedOperands.has(part))
     )
       return undefined;
+    const simpleOperand = operand.replace(/^Swift\./, '');
+    if (simpleOperand === 'String' && !incompleteOwners.has('String')) return 'hidden';
+    if (!integerOperandsFit(operand, receiver)) return undefined;
+    return {
+      declaration,
+      signature,
+      resultSpelling: resultOf(declaration, signature),
+      resultScope: signature.extensionResult ? memberScopes.get(declaration.nodeId) : undefined,
+      literalRank: simpleOperand === 'Int' ? 0 : 1,
+      formRank: FORM_RANK[signature.form],
+    };
+  }
+
+  checks.set(indexes, (owner, members, declaredAt, site) => {
+    const declared = files.get(indexes.scopeTree.getScope(declaredAt)?.filePath ?? '');
+    const from = files.get(indexes.scopeTree.getScope(site.inScope)?.filePath ?? '');
+    const receiver = site.explicitReceiver?.name;
+    if (!declared || !from || !receiver || !typeVisible(declared, owner)) return undefined;
     if (
       [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)].some((id) => {
         const name = indexes.defs.get(id)?.qualifiedName?.split('.').at(-1);
@@ -242,111 +370,50 @@ export function prepareSwiftSubscriptChecks(
       })
     )
       return undefined;
-
     const viable: RankedSubscript[] = [];
     for (const declaration of members) {
-      const at = declaration.declarationRange;
-      const signature = signatures.get(`${declaration.filePath}:${at?.startLine}:${at?.startCol}`);
-      if (signature === undefined || conditionalDefs.has(declaration.nodeId)) return undefined;
-      if (signature.access === 'fileprivate' || signature.access === 'private') {
-        if (from !== declaration.filePath) continue;
-        if (signature.access === 'private') {
-          const ancestors = [site.inScope, ...indexes.scopeTree.getAncestors(site.inScope)];
-          const classes = ancestors
-            .map((id) => indexes.scopeTree.getScope(id))
-            .filter((scope) => scope?.kind === 'Class');
-          if (classes.length === 0) continue;
-          if (
-            !classes.some((scope) =>
-              scope?.ownedDefs.some((def) => def.nodeId === declaration.ownerId),
-            )
-          )
-            return undefined;
-        }
-      } else if (signature.access !== 'public' && from !== declaration.filePath) {
-        const callerModules = swiftModuleKeysOf(from, ctx.resolutionConfig);
-        if (
-          !swiftModuleKeysOf(declaration.filePath, ctx.resolutionConfig).some((key) =>
-            callerModules.includes(key),
-          )
-        ) {
-          if (signature.access === 'package') {
-            const callerPackage = swiftPackageDirectory(from, packageRoots);
-            const declaringPackage = swiftPackageDirectory(declaration.filePath, packageRoots);
-            if (callerPackage === undefined || declaringPackage === undefined) return undefined;
-            if (callerPackage !== declaringPackage) continue;
-          } else {
-            const testable = (
-              files.get(from)?.captureSideChannel as
-                | { testableModules?: readonly string[] }
-                | undefined
-            )?.testableModules;
-            if (
-              testable?.length ||
-              files.get(from)?.parsedImports.some((imp) => imp.restrictedVisibility === 'testable')
-            )
-              return undefined;
-            continue;
-          }
-        }
-      }
-      if (signature.contextual) return undefined;
-      const operand = signature.operand;
-      if (
-        operand === undefined ||
-        operand.split('.').some((part) => aliases.has(part) || shadowedOperands.has(part))
-      )
-        return undefined;
-      const simpleOperand = operand.replace(/^Swift\./, '');
-      // A standard String cannot consume an integer literal unless a program
-      // extension supplies a literal conformance.
-      if (simpleOperand === 'String' && !incompleteOwners.has('String')) continue;
-      if (!integerOperandsFit(operand, receiver)) return undefined;
-      const resultSpelling = resultOf(declaration);
-      viable.push({
-        declaration,
-        resultSpelling,
-        signature,
-        literalRank: simpleOperand === 'Int' ? 0 : 1,
-        formRank: signature.form === 'ordinary' ? 0 : signature.form === 'defaulted' ? 1 : 2,
-      });
+      const candidate = rank(declaration, from, receiver, site);
+      if (!candidate) return undefined;
+      if (candidate !== 'hidden') viable.push(candidate);
     }
-    if (!viable.length) return undefined;
-    const best = viable.filter(
-      (a) =>
-        !viable.some(
-          (b) =>
-            b.literalRank <= a.literalRank &&
-            b.formRank <= a.formRank &&
-            (b.literalRank < a.literalRank || b.formRank < a.formRank),
-        ),
-    );
-    const [first] = best;
-    if (first === undefined || first.resultSpelling === undefined) return undefined;
-    if (best.length === 1) return first.declaration;
-    // Overrides of one signature are one dispatch family. Equal-ranked
-    // unrelated signatures (e.g. Int8 and UInt8) can be ambiguous in Swift.
-    if (
-      best.every(
-        (item) =>
-          item.signature.form === 'ordinary' && item.signature.operand === first.signature.operand,
-      ) &&
-      best.filter((item) => !item.signature.overrides).length === 1 &&
-      new Set(best.map((item) => item.declaration.ownerId)).size === best.length
-    ) {
-      // The candidates follow the receiver's MRO, so the first declaration
-      // is the most-derived override visible at this statically typed use.
-      return best.every((item) => item.resultSpelling !== undefined)
-        ? first.declaration
-        : undefined;
-    }
-    return undefined;
+    return preferredSubscript(viable);
   });
+}
+
+function preferredSubscript(viable: readonly RankedSubscript[]): RankedSubscript | undefined {
+  const best = viable.filter(
+    (a) =>
+      !viable.some(
+        (b) =>
+          b.literalRank <= a.literalRank &&
+          b.formRank <= a.formRank &&
+          (b.literalRank < a.literalRank || b.formRank < a.formRank),
+      ),
+  );
+  const [first] = best;
+  if (first === undefined || first.resultSpelling === undefined) return undefined;
+  if (best.length === 1) return first;
+  // Overrides of one signature are one dispatch family. Equal-ranked
+  // unrelated signatures (e.g. Int8 and UInt8) can be ambiguous in Swift.
+  if (
+    best.every(
+      (item) =>
+        item.signature.form === 'ordinary' && item.signature.operand === first.signature.operand,
+    ) &&
+    best.filter((item) => !item.signature.overrides).length === 1 &&
+    new Set(best.map((item) => item.declaration.ownerId)).size === best.length
+  ) {
+    // The candidates follow the receiver's MRO, so the first declaration
+    // is the most-derived override visible at this statically typed use.
+    return best.every((item) => item.resultSpelling !== undefined) ? first : undefined;
+  }
+  return undefined;
 }
 
 interface RankedSubscript {
   readonly declaration: SymbolDefinition;
   readonly resultSpelling?: string;
+  readonly resultScope?: ScopeId;
   readonly signature: SwiftIndexSignature;
   readonly literalRank: number;
   readonly formRank: number;
@@ -364,7 +431,10 @@ export const resolveSwiftSubscriptMember: NonNullable<ScopeResolver['resolveRece
     ...new Set([owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]),
   ].flatMap((ownerId) => model.methods.lookupAllByOwner(ownerId, name));
   const selected = checks.get(indexes)?.(owner, members, site.lookupScope ?? site.inScope, site);
-  return selected === undefined
-    ? { kind: 'unknown', candidateIds: members.map((member) => member.nodeId) }
-    : { kind: 'resolved', definition: selected };
+  if (!selected) return { kind: 'unknown', candidateIds: members.map((member) => member.nodeId) };
+  const resultType =
+    selected.resultScope && selected.resultSpelling
+      ? { spelling: selected.resultSpelling, scope: selected.resultScope }
+      : undefined;
+  return { kind: 'resolved', definition: selected.declaration, ...(resultType && { resultType }) };
 };
