@@ -3,16 +3,247 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import {
   findClassBindingInScope,
   findReceiverTypeBinding,
+  isClassLike,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import {
-  functionVariableOf,
-  scalarMemberOf,
+  fieldStorageOf,
   writableParameter,
   type ExtensionArgument,
   type ExtensionParameter,
   type ExtensionSignature,
 } from './extension-facts.js';
+
+export interface NominalSegment {
+  readonly name: string;
+  readonly arity: number;
+  readonly args?: readonly string[];
+}
+
+export interface ParsedNominalType {
+  readonly rooted: boolean;
+  readonly segments: readonly NominalSegment[];
+}
+
+export interface WorkspaceTypeIndex {
+  readonly typeDefs: ReadonlyMap<string, readonly SymbolDefinition[]>;
+  readonly partialGroups: ReadonlyMap<string, readonly SymbolDefinition[]>;
+}
+
+const typeIndexes = new WeakMap<ScopeResolutionIndexes, WorkspaceTypeIndex>();
+
+/** Full dotted name of a class-like type: namespace prefix plus (possibly nested) name. */
+export function typeKey(def: SymbolDefinition): string | undefined {
+  const name = def.qualifiedName;
+  if (name === undefined || name.length === 0) return undefined;
+  const namespace = def.namespacePrefix ?? '';
+  return namespace.length > 0 ? `${namespace}.${name}` : name;
+}
+
+export function partialGroupKey(def: SymbolDefinition): string | undefined {
+  const key = typeKey(def);
+  return key === undefined ? undefined : `${key}\`${def.typeParameters?.length ?? 0}`;
+}
+
+export function workspaceTypeIndex(scopes: ScopeResolutionIndexes): WorkspaceTypeIndex {
+  const cached = typeIndexes.get(scopes);
+  if (cached) return cached;
+  const typeDefs = new Map<string, SymbolDefinition[]>();
+  const partialGroups = new Map<string, SymbolDefinition[]>();
+  for (const def of scopes.defs.byId.values()) {
+    if (!isClassLike(def.type)) continue;
+    const key = typeKey(def);
+    if (key !== undefined) {
+      const bucket = typeDefs.get(key);
+      if (bucket === undefined) typeDefs.set(key, [def]);
+      else bucket.push(def);
+    }
+    const gk = partialGroupKey(def);
+    if (gk !== undefined) {
+      const group = partialGroups.get(gk);
+      if (group === undefined) partialGroups.set(gk, [def]);
+      else group.push(def);
+    }
+  }
+  const index = { typeDefs, partialGroups };
+  typeIndexes.set(scopes, index);
+  return index;
+}
+
+export function namespaceOfScope(scopeId: ScopeId, scopes: ScopeResolutionIndexes): string {
+  const parts: string[] = [];
+  const visited = new Set<ScopeId>();
+  let current: ScopeId | null = scopeId;
+  while (current !== null && !visited.has(current)) {
+    visited.add(current);
+    const scope = scopes.scopeTree.getScope(current);
+    if (!scope) break;
+    if (scope.kind === 'Namespace') {
+      const nsDef = scope.ownedDefs.find((d) => d.type === 'Namespace');
+      if (nsDef?.qualifiedName) parts.unshift(nsDef.qualifiedName);
+    }
+    current = scope.parent;
+  }
+  return parts.join('.');
+}
+
+function splitTopLevelCommas(text: string): string[] {
+  const args: string[] = [];
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '<') angle++;
+    else if (ch === '>' && angle > 0) angle--;
+    else if (ch === '(') paren++;
+    else if (ch === ')' && paren > 0) paren--;
+    else if (ch === '[') bracket++;
+    else if (ch === ']' && bracket > 0) bracket--;
+    else if (ch === ',' && angle === 0 && paren === 0 && bracket === 0) {
+      args.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  args.push(text.slice(start));
+  return args;
+}
+
+/** Parse a nominal C# type spelling into dot-separated segments with generic arities
+ *  (e.g. `Bag<int>.Hook` -> `[{ name: 'Bag', arity: 1, args: ['int'] }, { name: 'Hook', arity: 0 }]`). */
+export function parseNominalType(raw: string): ParsedNominalType {
+  const cleaned = raw.replace(/^global\s*::\s*/u, 'global::').replace(/[?\s]/gu, '');
+  const rooted = cleaned.startsWith('global::');
+  const body = rooted ? cleaned.slice('global::'.length) : cleaned;
+  const rawSegments: string[] = [];
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let start = 0;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch === '<') angle++;
+    else if (ch === '>' && angle > 0) angle--;
+    else if (ch === '(') paren++;
+    else if (ch === ')' && paren > 0) paren--;
+    else if (ch === '[') bracket++;
+    else if (ch === ']' && bracket > 0) bracket--;
+    else if (ch === '.' && angle === 0 && paren === 0 && bracket === 0) {
+      rawSegments.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < body.length) rawSegments.push(body.slice(start));
+  const segments: NominalSegment[] = [];
+  for (const seg of rawSegments) {
+    const lt = seg.indexOf('<');
+    if (lt >= 0 && seg.endsWith('>')) {
+      const inner = seg.slice(lt + 1, -1);
+      const args = splitTopLevelCommas(inner);
+      segments.push({ name: seg.slice(0, lt), arity: args.length, args });
+    } else {
+      segments.push({ name: seg, arity: 0 });
+    }
+  }
+  return { rooted, segments };
+}
+
+function matchesSegmentArities(
+  def: SymbolDefinition,
+  segments: readonly NominalSegment[],
+  rooted: boolean,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const nsParts = def.namespacePrefix ? def.namespacePrefix.split('.') : [];
+  const nameParts = (def.qualifiedName ?? '').split('.').filter(Boolean);
+  if (rooted && segments.length !== nsParts.length + nameParts.length) return false;
+  if (!rooted && segments.length > nsParts.length + nameParts.length) return false;
+  const typeSegStart = Math.max(0, segments.length - nameParts.length);
+  for (let i = 0; i < typeSegStart; i++) {
+    if (segments[i].arity !== 0) return false;
+  }
+  let cur: SymbolDefinition | undefined = def;
+  for (let i = segments.length - 1; i >= typeSegStart; i--) {
+    if (!cur || (cur.typeParameters?.length ?? 0) !== segments[i].arity) return false;
+    cur = cur.ownerId ? scopes.defs.get(cur.ownerId) : undefined;
+  }
+  return true;
+}
+
+function matchingTypeDef(
+  key: string,
+  parsed: ParsedNominalType,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceTypeIndex,
+): SymbolDefinition | undefined {
+  const candidates = index.typeDefs.get(key);
+  if (!candidates) return undefined;
+  return candidates.find((def) => matchesSegmentArities(def, parsed.segments, parsed.rooted, scopes));
+}
+
+/** Resolve a nominal type spelling in its declaring scope, preserving nesting and generic arity. */
+export function resolveNominalWorkspaceType(
+  spelling: string,
+  declaringScope: ScopeId,
+  declaringNamespace: string,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceTypeIndex = workspaceTypeIndex(scopes),
+): SymbolDefinition | undefined {
+  const parsed = parseNominalType(spelling);
+  if (parsed.segments.length === 0 || parsed.segments.some((s) => s.name.length === 0)) {
+    return undefined;
+  }
+  const pathKey = parsed.segments.map((s) => s.name).join('.');
+  if (parsed.rooted) {
+    return matchingTypeDef(pathKey, parsed, scopes, index);
+  }
+  if (parsed.segments.length === 1) {
+    const bound = findClassBindingInScope(declaringScope, pathKey, scopes);
+    const boundKey = bound && typeKey(bound);
+    if (boundKey) {
+      const matched = matchingTypeDef(boundKey, parsed, scopes, index);
+      if (matched) return matched;
+    }
+  }
+  // Enclosing class scopes (nested types referenced from sibling/enclosing types)
+  const visited = new Set<ScopeId>();
+  let current: ScopeId | null = declaringScope;
+  while (current !== null && !visited.has(current)) {
+    visited.add(current);
+    const scope = scopes.scopeTree.getScope(current);
+    if (!scope) break;
+    if (scope.kind === 'Class') {
+      for (const owner of scope.ownedDefs) {
+        if (!isClassLike(owner.type)) continue;
+        const ownerKey = typeKey(owner);
+        if (!ownerKey) continue;
+        const hit = matchingTypeDef(`${ownerKey}.${pathKey}`, parsed, scopes, index);
+        if (hit) return hit;
+      }
+    }
+    current = scope.parent;
+  }
+  // Enclosing namespaces (deepest to root)
+  const nsSegments = declaringNamespace.length > 0 ? declaringNamespace.split('.') : [];
+  for (let depth = nsSegments.length; depth >= 0; depth--) {
+    const prefix = nsSegments.slice(0, depth).join('.');
+    const candidate = prefix.length > 0 ? `${prefix}.${pathKey}` : pathKey;
+    const hit = matchingTypeDef(candidate, parsed, scopes, index);
+    if (hit) return hit;
+  }
+  // Head type imported via `using`, followed by nested segments (`Bag<int>.Hook`)
+  if (parsed.segments.length > 1) {
+    const head = findClassBindingInScope(declaringScope, parsed.segments[0].name, scopes);
+    const headKey = head && typeKey(head);
+    if (headKey) {
+      const rest = parsed.segments.slice(1).map((s) => s.name).join('.');
+      const hit = matchingTypeDef(`${headKey}.${rest}`, parsed, scopes, index);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
 
 const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
 const REAL_TARGETS = ['float', 'double', 'decimal'];
@@ -56,6 +287,19 @@ interface CallContext {
   declaration: ScopeId;
 }
 
+function enclosingNonCallableScope(scopeId: ScopeId, scopes: ScopeResolutionIndexes): ScopeId {
+  const visited = new Set<ScopeId>();
+  let current: ScopeId | null = scopeId;
+  while (current !== null && !visited.has(current)) {
+    visited.add(current);
+    const scope = scopes.scopeTree.getScope(current);
+    if (!scope) break;
+    if (scope.kind !== 'Function' && scope.kind !== 'Block') return current;
+    current = scope.parent;
+  }
+  return scopeId;
+}
+
 export function actualArguments(
   args: readonly ExtensionArgument[],
   caller: ScopeId,
@@ -63,20 +307,24 @@ export function actualArguments(
 ): ExtensionArgument[] {
   const callerPath = scopes.scopeTree.getScope(caller)?.filePath;
   return args.map((arg) => {
-    if (!arg.variable) return arg;
+    if (!arg.variable || arg.localShadow) return arg;
+    const lookupScope = enclosingNonCallableScope(caller, scopes);
     if (arg.mode) {
-      const localVar = functionVariableOf(caller, arg.variable, scopes);
-      if (localVar) return { ...arg, ...localVar };
-      const claim = lookupNameClaim(caller, arg.variable, scopes);
+      const claim = lookupNameClaim(lookupScope, arg.variable, scopes);
       const bindings = claim.bindings;
       const field = bindings.length === 1 && bindings[0]?.origin === 'local' && bindings[0].def;
-      const storage = field && scalarMemberOf(field, scopes);
-      if (storage) return { ...arg, ...storage };
+      const storage = field && fieldStorageOf(field, scopes);
+      if (storage) return { ...arg, ...storage, assigned: true };
     }
-    const binding = findReceiverTypeBinding(caller, arg.variable, scopes);
+    const binding = findReceiverTypeBinding(lookupScope, arg.variable, scopes);
     const type = binding?.declaredSpelling ?? binding?.rawName ?? '';
     if (!arg.mode || !callerPath) return { ...arg, type };
-    return { ...arg, type, writable: writableParameter(binding, callerPath, scopes) };
+    return {
+      ...arg,
+      type,
+      writable: writableParameter(binding, callerPath, scopes),
+      assigned: true,
+    };
   });
 }
 
@@ -141,6 +389,93 @@ function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit
   return derivesFrom(target, actual, ctx) ? 'no' : 'unknown';
 }
 
+function splitArrayRanks(type: string): { element: string; ranks: string } {
+  let trimmed = type.trim();
+  const ranks: string[] = [];
+  while (trimmed.endsWith(']')) {
+    const open = trimmed.lastIndexOf('[');
+    if (open < 0) break;
+    ranks.unshift(trimmed.slice(open).replace(/\s+/gu, ''));
+    trimmed = trimmed.slice(0, open).trimEnd();
+  }
+  return { element: trimmed, ranks: ranks.join('') };
+}
+
+function isInScopeTypeParameter(
+  name: string,
+  scopeId: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const visited = new Set<ScopeId>();
+  let current: ScopeId | null = scopeId;
+  while (current !== null && !visited.has(current)) {
+    visited.add(current);
+    const scope = scopes.scopeTree.getScope(current);
+    if (!scope) break;
+    for (const def of scope.ownedDefs) {
+      if (def.typeParameters?.some((tp) => tp.name === name)) return true;
+    }
+    current = scope.parent;
+  }
+  return false;
+}
+
+function refTypesMatch(actualType: string, formalType: string, ctx: CallContext): Fit {
+  if (!actualType || !formalType) return 'unknown';
+  const actualArr = splitArrayRanks(actualType);
+  const formalArr = splitArrayRanks(formalType);
+  if (actualArr.ranks !== formalArr.ranks) return 'no';
+  const aRaw = actualArr.element;
+  const bRaw = formalArr.element;
+  const aNoQ = aRaw.replace(/\?$/u, '').trim();
+  const bNoQ = bRaw.replace(/\?$/u, '').trim();
+  if (PREDEFINED.has(aNoQ) && PREDEFINED.has(bNoQ)) {
+    if (aNoQ !== bNoQ) return 'no';
+    if (aNoQ !== 'string' && aRaw.endsWith('?') !== bRaw.endsWith('?')) return 'no';
+    return 'yes';
+  }
+  if (PREDEFINED.has(aNoQ) || PREDEFINED.has(bNoQ)) return 'no';
+  const typeIndex = workspaceTypeIndex(ctx.scopes);
+  const callerNs = namespaceOfScope(ctx.caller, ctx.scopes);
+  const declNs = namespaceOfScope(ctx.declaration, ctx.scopes);
+  const actualDef = resolveNominalWorkspaceType(aRaw, ctx.caller, callerNs, ctx.scopes, typeIndex);
+  const formalDef = resolveNominalWorkspaceType(
+    bRaw,
+    ctx.declaration,
+    declNs,
+    ctx.scopes,
+    typeIndex,
+  );
+  if (actualDef && formalDef) {
+    if (typeKey(actualDef) !== typeKey(formalDef)) return 'no';
+    const aSegs = parseNominalType(aRaw).segments;
+    const bSegs = parseNominalType(bRaw).segments;
+    const tailPairs = Math.min(aSegs.length, bSegs.length);
+    for (let i = 1; i <= tailPairs; i++) {
+      const aSeg = aSegs[aSegs.length - i];
+      const bSeg = bSegs[bSegs.length - i];
+      if (aSeg.arity !== bSeg.arity) return 'no';
+      if (aSeg.args && bSeg.args) {
+        for (let k = 0; k < aSeg.args.length; k++) {
+          const argFit = refTypesMatch(aSeg.args[k], bSeg.args[k], ctx);
+          if (argFit !== 'yes') return argFit;
+        }
+      }
+    }
+    return 'yes';
+  }
+  if (actualDef || formalDef) {
+    if (
+      (!actualDef && isInScopeTypeParameter(aNoQ, ctx.caller, ctx.scopes)) ||
+      (!formalDef && isInScopeTypeParameter(bNoQ, ctx.declaration, ctx.scopes))
+    ) {
+      return 'unknown';
+    }
+    return 'no';
+  }
+  return aRaw.replace(/\s+/gu, '') === bRaw.replace(/\s+/gu, '') ? 'yes' : 'unknown';
+}
+
 function argumentFit(
   arg: ExtensionArgument,
   param: ExtensionParameter,
@@ -149,8 +484,10 @@ function argumentFit(
 ): Fit {
   if (arg.mode || param.mode === 'ref' || param.mode === 'out') {
     if (arg.mode !== param.mode || !arg.variable) return 'no';
+    if (arg.mode !== 'out' && arg.assigned === false) return 'no';
+    if (arg.writable === false) return 'no';
     if (!arg.writable) return 'unknown';
-    return arg.type === type ? 'yes' : 'no';
+    return refTypesMatch(arg.type, type, ctx);
   }
   return builtinFit(arg, type) ?? nominalFit(arg, type, ctx);
 }

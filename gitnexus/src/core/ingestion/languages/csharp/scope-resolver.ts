@@ -6,7 +6,7 @@
  * canonical shape.
  */
 
-import type { ParsedFile, ScopeId } from 'gitnexus-shared';
+import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
@@ -48,6 +48,7 @@ import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resol
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
 import { csharpConversionRank, resolveCsharpExtensionMember } from './extension-methods.js';
+import { partialGroupKey } from './extension-applicability.js';
 
 const declarationImports = new WeakMap<
   readonly ParsedFile[],
@@ -131,8 +132,45 @@ const csharpScopeResolver: ScopeResolver = {
   specializeNullableHeritageFormal: specializeCsharpNullableFormal,
   normalizeNullableHeritageSignature: normalizeCsharpNullableSignature,
 
-  buildMro: (graph, parsedFiles, nodeLookup) =>
-    buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),
+  buildMro: (graph, parsedFiles, nodeLookup) => {
+    const mroByDefId = buildMro(graph, parsedFiles, nodeLookup, defaultLinearize);
+    const byGroup = new Map<string, SymbolDefinition[]>();
+    const groupOfDef = new Map<string, SymbolDefinition[]>();
+    for (const parsed of parsedFiles) {
+      for (const def of parsed.localDefs) {
+        if (!CLASS_KINDS.includes(def.type)) continue;
+        const gk = partialGroupKey(def);
+        if (!gk) continue;
+        let list = byGroup.get(gk);
+        if (list === undefined) {
+          list = [];
+          byGroup.set(gk, list);
+        }
+        list.push(def);
+        groupOfDef.set(def.nodeId, list);
+      }
+    }
+    for (const parts of byGroup.values()) {
+      if (parts.length < 2) continue;
+      const ancestors: string[] = [];
+      const seen = new Set(parts.map((p) => p.nodeId));
+      for (const p of parts) {
+        for (const a of mroByDefId.get(p.nodeId) ?? []) {
+          for (const ancPart of groupOfDef.get(a) ?? [{ nodeId: a }]) {
+            if (!seen.has(ancPart.nodeId)) {
+              seen.add(ancPart.nodeId);
+              ancestors.push(ancPart.nodeId);
+            }
+          }
+        }
+      }
+      for (const p of parts) {
+        const peers = parts.filter((o) => o.nodeId !== p.nodeId).map((o) => o.nodeId);
+        mroByDefId.set(p.nodeId, [...peers, ...ancestors]);
+      }
+    }
+    return mroByDefId;
+  },
 
   populateOwners: (parsed: ParsedFile) => {
     populateClassOwnedMembers(parsed);

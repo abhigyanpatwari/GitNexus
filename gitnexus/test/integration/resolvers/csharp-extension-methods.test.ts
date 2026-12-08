@@ -1122,3 +1122,244 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
     });
   },
 );
+
+const REVIEW_FIXTURES_MAIN = `
+namespace CrossNsA
+{
+    public class Widget { }
+    public class RefHost { }
+    public static class CrossNsExt
+    {
+        public static void UseWidget(this RefHost h, ref Widget w) { }
+    }
+}
+namespace CrossNsB
+{
+    using CrossNsA;
+    public class Widget { }
+    public class CrossNsCallers
+    {
+        public static CrossNsA.Widget s_same;
+        public static CrossNsB.Widget s_other;
+        public void SameNamespaceWidget(RefHost h)
+        {
+            CrossNsA.Widget w = new CrossNsA.Widget();
+            h.UseWidget(ref w);
+        }
+        public void SameNamespaceStaticWidget(RefHost h) => h.UseWidget(ref s_same);
+    }
+    public class CrossNsRejects
+    {
+        static CrossNsB.Widget s_other;
+        public void OtherNsLocal(RefHost h)
+        {
+            Widget w = new Widget();
+            h.UseWidget(ref w);
+        }
+        public void OtherNsStatic(RefHost h) => h.UseWidget(ref s_other);
+    }
+}
+namespace ReviewFixes
+{
+    public class Bag<T>
+    {
+        public delegate void Hook();
+        public class BoxWidget { }
+    }
+    public delegate void GenericOrPlain();
+    public class GenericOrPlain<T> { }
+    public class Thing7
+    {
+        public Bag<int>.Hook NestedDel { get; set; }
+        public Bag<int>.BoxWidget NestedClass { get; set; }
+        public GenericOrPlain PlainDel { get; set; }
+        public GenericOrPlain<int> GenericClass { get; set; }
+    }
+    public class Host7
+    {
+        public static int constructor;
+        public static int toString;
+        static long shadowedV;
+        public void ProtoConstructor(Host7 h) => h.Scalar(ref constructor);
+        public void ProtoToString(Host7 h) => h.Scalar(ref toString);
+        public void BlockShadowOuter(Host7 h)
+        {
+            { int shadowedV = 1; shadowedV++; }
+            h.Pick(ref shadowedV);
+        }
+        public void BlockShadowInner(Host7 h)
+        {
+            { int shadowedV = 1; h.Pick(ref shadowedV); }
+        }
+        public void LocalFnShadowOuter(Host7 h)
+        {
+            long v = 1;
+            void OuterShadow() { int v = 2; v++; }
+            OuterShadow();
+            h.Pick(ref v);
+        }
+        public void LocalFnShadowInner(Host7 h)
+        {
+            long v = 1;
+            void InnerPicker() { int v = 2; h.Pick(ref v); }
+            InnerPicker();
+        }
+        public void AssignedBeforeRef(Host7 h)
+        {
+            int x;
+            x = 1;
+            h.Scalar(ref x);
+        }
+        public void UnassignedOut(Host7 h)
+        {
+            int x;
+            h.OutScalar(out x);
+        }
+        public void CommaSizeArray(Host7 h)
+        {
+            var ys = new int[System.Math.Max(2, 3)];
+            h.Fill1D(ref ys);
+        }
+        public void MatrixArray(Host7 h)
+        {
+            var ys = new int[System.Math.Max(2, 3), 4];
+            h.Fill2D(ref ys);
+        }
+    }
+    public class Rejects7
+    {
+        public void UnassignedRef(Host7 h)
+        {
+            int x;
+            h.Scalar(ref x);
+        }
+        public void ConditionalRef(Host7 h, bool f)
+        {
+            int x;
+            if (f) { x = 1; }
+            h.Scalar(ref x);
+        }
+        public void ConstOut(Host7 h)
+        {
+            const int x = 1;
+            h.OutScalar(out x);
+        }
+        public void WrongArrayRank(Host7 h)
+        {
+            var ys = new int[System.Math.Max(2, 3), 4];
+            h.Fill1D(ref ys);
+        }
+    }
+    public static class ReviewExt
+    {
+        public static void NestedDel(this Thing7 t) { }
+        public static void NestedClass(this Thing7 t) { }
+        public static void PlainDel(this Thing7 t) { }
+        public static void GenericClass(this Thing7 t) { }
+        public static void Scalar(this Host7 h, ref int x) { }
+        public static void OutScalar(this Host7 h, out int x) { x = 1; }
+        public static void Pick(this Host7 h, ref int x) { }
+        public static void Pick(this Host7 h, ref long x) { }
+        public static void Fill1D(this Host7 h, ref int[] xs) { }
+        public static void Fill2D(this Host7 h, ref int[,] xs) { }
+    }
+    public class ThingCallers
+    {
+        public void CallNestedDel(Thing7 t) => t.NestedDel();
+        public void CallNestedClass(Thing7 t) => t.NestedClass();
+        public void CallPlainDel(Thing7 t) => t.PlainDel();
+        public void CallGenericClass(Thing7 t) => t.GenericClass();
+    }
+}
+`;
+
+const REVIEW_PARTIAL_BASE = `
+namespace PartialHiding
+{
+    public delegate void BaseDelegate();
+    public class BaseControl
+    {
+        public BaseDelegate F { get; set; }
+        public BaseDelegate Keep { get; set; }
+    }
+}
+`;
+
+const REVIEW_PARTIAL_PART1 = `
+namespace PartialHiding
+{
+    public partial class DerivedControl : BaseControl
+    {
+        public void Touch() { }
+    }
+}
+`;
+
+const REVIEW_PARTIAL_PART2 = `
+namespace PartialHiding
+{
+    public partial class DerivedControl
+    {
+        public new string F { get; set; }
+    }
+    public static class PartialExt
+    {
+        public static void F(this DerivedControl d) { }
+        public static void Keep(this DerivedControl d) { }
+    }
+    public class DerivedCallers
+    {
+        public void CallHidden(DerivedControl d) => d.F();
+        public void CallInheritedDelegate(DerivedControl d) => d.Keep();
+    }
+}
+`;
+
+const REVIEW_FIX_CASES: readonly ExpectedCall[] = [
+  ['CallNestedDel', 'NestedDel', 'Property:ReviewFixes.cs:Thing7.NestedDel'],
+  ['CallNestedClass', 'NestedClass', 'Method:ReviewFixes.cs:ReviewExt.NestedClass#1'],
+  ['CallPlainDel', 'PlainDel', 'Property:ReviewFixes.cs:Thing7.PlainDel'],
+  ['CallGenericClass', 'GenericClass', 'Method:ReviewFixes.cs:ReviewExt.GenericClass#1'],
+  ['ProtoConstructor', 'Scalar', 'Method:ReviewFixes.cs:ReviewExt.Scalar#2'],
+  ['ProtoToString', 'Scalar', 'Method:ReviewFixes.cs:ReviewExt.Scalar#2'],
+  ['BlockShadowOuter', 'Pick', 'Method:ReviewFixes.cs:ReviewExt.Pick#2~Host7,long'],
+  ['BlockShadowInner', 'Pick', 'Method:ReviewFixes.cs:ReviewExt.Pick#2~Host7,int'],
+  ['LocalFnShadowOuter', 'Pick', 'Method:ReviewFixes.cs:ReviewExt.Pick#2~Host7,long'],
+  ['InnerPicker', 'Pick', 'Method:ReviewFixes.cs:ReviewExt.Pick#2~Host7,int'],
+  ['AssignedBeforeRef', 'Scalar', 'Method:ReviewFixes.cs:ReviewExt.Scalar#2'],
+  ['UnassignedOut', 'OutScalar', 'Method:ReviewFixes.cs:ReviewExt.OutScalar#2'],
+  ['CommaSizeArray', 'Fill1D', 'Method:ReviewFixes.cs:ReviewExt.Fill1D#2'],
+  ['MatrixArray', 'Fill2D', 'Method:ReviewFixes.cs:ReviewExt.Fill2D#2'],
+  ['UnassignedRef', 'Scalar', undefined],
+  ['ConditionalRef', 'Scalar', undefined],
+  ['ConstOut', 'OutScalar', undefined],
+  ['WrongArrayRank', 'Fill1D', undefined],
+  ['SameNamespaceWidget', 'UseWidget', 'Method:ReviewFixes.cs:CrossNsExt.UseWidget#2'],
+  ['SameNamespaceStaticWidget', 'UseWidget', 'Method:ReviewFixes.cs:CrossNsExt.UseWidget#2'],
+  ['OtherNsLocal', 'UseWidget', undefined],
+  ['OtherNsStatic', 'UseWidget', undefined],
+  ['CallHidden', 'F', 'Method:DerivedPart2.cs:PartialExt.F#1'],
+  ['CallInheritedDelegate', 'Keep', 'Property:BaseControl.cs:BaseControl.Keep'],
+];
+
+describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
+  'C# extension review fixes (#4530)',
+  () => {
+    // Compiler-checked with Roslyn 5.3.0: positive callers compile cleanly;
+    // UnassignedRef/ConditionalRef fail with CS0165, ConstOut fails with CS1510,
+    // OtherNsLocal/OtherNsStatic/WrongArrayRank fail with CS1503.
+    const result = useFixture('csharp-extension-4530-review', {
+      'ReviewFixes.cs': REVIEW_FIXTURES_MAIN,
+      'BaseControl.cs': REVIEW_PARTIAL_BASE,
+      'DerivedPart1.cs': REVIEW_PARTIAL_PART1,
+      'DerivedPart2.cs': REVIEW_PARTIAL_PART2,
+    });
+
+    it.each(REVIEW_FIX_CASES)('%s calls %s -> %s', (caller, member, expected) => {
+      const targets = getRelationships(result(), 'CALLS')
+        .filter((e) => e.source === caller && e.target === member)
+        .map((e) => e.rel.targetId);
+      expect(targets).toEqual(expected ? [expected] : []);
+    });
+  },
+);
