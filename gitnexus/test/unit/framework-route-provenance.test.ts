@@ -14,6 +14,10 @@ import {
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
 import { extractFrameworkRouteFacts } from '../../src/core/ingestion/languages/typescript/framework-constant-paths.js';
 import { resolveFrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-resolver.js';
+import {
+  declaresExpressFour,
+  rangeIsExpressFour,
+} from '../../src/core/ingestion/languages/typescript/express-route-version.js';
 import { composeFrameworkRoutePaths } from '../../src/core/ingestion/route-extractors/framework-route-paths.js';
 import type { FrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-types.js';
 
@@ -418,6 +422,53 @@ function handler() {} function other() {}`);
       );
     },
   );
+
+  // The judge is semver: a range selects Express 4 only when it admits a version and every
+  // version it admits has major 4.
+  it.each([
+    ['^4.21.2', true],
+    ['~4.18', true],
+    ['4.x', true],
+    ['4', true],
+    ['4.17.1', true],
+    ['v4.1.0', true],
+    ['>=4.0.0 <5.0.0', true],
+    ['>= 4.0.0 < 5', true],
+    ['>=4.17 <=4.21.2', true],
+    ['4.0.0 - 4.9.9', true],
+    ['^4.0.0 || ~4.18', true],
+    ['>=4', false],
+    ['>=4.0.0 <6', false],
+    ['*', false],
+    ['', false],
+    ['4 || 5', false],
+    ['^5.3.0', false],
+    ['>=3 <5', false],
+    ['<5', false],
+    ['>4.0.0', false],
+    ['latest', false],
+    ['npm:express@4', false],
+    ['workspace:*', false],
+  ])('classifies the express range %j as Express 4 only: %s', (range, expected) => {
+    expect(rangeIsExpressFour(range)).toBe(expected);
+    expect(declaresExpressFour({ dependencies: { express: range } })).toBe(expected);
+  });
+
+  it('requires every express declaration of a manifest to be Express 4 only', () => {
+    expect(
+      declaresExpressFour({
+        dependencies: { express: '^4.21.2' },
+        devDependencies: { express: '>=4.0.0 <5.0.0' },
+      }),
+    ).toBe(true);
+    expect(
+      declaresExpressFour({
+        dependencies: { express: '^4.21.2' },
+        devDependencies: { express: '>=4' },
+      }),
+    ).toBe(false);
+    expect(declaresExpressFour({ dependencies: { hono: '^4.0.0' } })).toBe(false);
+  });
 
   // path-to-regexp 0.1.12, the matcher of Express 4, rewrites only `.`, `*` and `/(` in a
   // literal and reads a parameter name as `\w+`, so a non-ASCII literal segment is plain text.
