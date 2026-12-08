@@ -22,6 +22,7 @@ import {
 const definitions = parseMacroSource(`
 macro_rules! custom { ($a:expr, $b:expr) => { ($a, $b) }; ($a:expr) => { $a } }
 macro_rules! wrap { ($e:expr) => { $e } }
+macro_rules! awaited { ($e:expr) => { $e.await } }
 macro_rules! g_printerr { ($($t:tt)*) => { std::eprintln!($($t)*) } }
 macro_rules! outer { ($a:expr, $b:expr) => { ($a, $b) } }
 macro_rules! inner { ($a:expr, $b:expr) => { ($a, $b) } }
@@ -81,6 +82,8 @@ describe('Rust calls in macro arguments', () => {
     ["wrap!({ 'done: { break 'done; } helper() });", ['helper()']],
     ["wrap!({ 'a: { if ready() { break 'a; } return 1; } helper() });", ['helper()', 'ready()']],
     ['wrap!({ loop { break; } helper() });', ['helper()']],
+    ['wrap!(helper().await);', ['helper()']],
+    ['awaited!(helper());', ['helper()']],
     ['log::warn!("{}", utils::describe(code));', []],
     ['println!("{}", self.repo.load());', ['self.repo.load()']],
     ['println!("{}", items.drain(..).count());', ['items.drain(..)', 'items.drain(..).count()']],

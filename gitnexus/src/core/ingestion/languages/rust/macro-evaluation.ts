@@ -73,6 +73,7 @@ const EAGER_NODES = new Set([
   'field_expression',
   'index_expression',
   'try_expression',
+  'await_expression',
   'break_expression',
   'struct_expression',
   'field_initializer_list',

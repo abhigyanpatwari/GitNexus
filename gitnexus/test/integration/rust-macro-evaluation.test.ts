@@ -87,6 +87,11 @@ describe('Rust macro argument evaluation', () => {
     expect(callees('/* cfg_drop */')).not.toContain('Function:src/main.rs:helper');
   });
 
+  it('evaluates an awaited call written in a macro argument', () => {
+    expect(edges.get('via_await')).toEqual(['Function:src/main.rs:async_helper']);
+    expect(edges.get('via_transcriber_await')).toEqual(['Function:src/main.rs:async_helper']);
+  });
+
   it('resolves the assertion condition and an ordinary associated function', () => {
     expect(edges.get('via_assert')).toContain('Function:src/main.rs:condition');
     expect(edges.get('direct_local_path')).toEqual(['Function:src/main.rs:MmapChoice.open#1']);
@@ -107,6 +112,7 @@ describe('Rust macro argument evaluation', () => {
     'via_cfg',
     'via_deferred_argument',
     'via_diagnostic',
+    'via_discarded_await',
     'after_break',
     'after_continue',
     'after_labeled_return',

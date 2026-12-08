@@ -2,6 +2,9 @@
 mod macros;
 
 use std::fmt::Write;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use crate::take as imported_forward;
 
 fn helper() -> i32 { 7 }
@@ -36,6 +39,9 @@ fn via_ident() -> i32 { by_kind!(true, helper()) }
 fn via_nonident() -> i32 { by_kind!(1, helper()) }
 fn via_deferred_argument() { let _f = forward!(|| helper()); }
 fn via_diagnostic() { assert!(true, "{}", helper()); assert_eq!(7, 7, "{}", helper()); }
+async fn async_helper() -> i32 { 7 }
+async fn via_await() -> i32 { forward!(async_helper().await) }
+async fn via_discarded_await() -> i32 { discard!(async_helper().await) }
 fn via_break() { loop { forward!({ helper(); break; }); } }
 fn via_continue() { for _ in 0..1 { forward!({ helper(); continue; }); } }
 fn after_break() { loop { forward!({ break; decoy() }); } }
@@ -46,6 +52,8 @@ fn via_inner_loop_break() -> i32 { forward!({ loop { break; } helper() }) }
 fn via_labeled_maybe(take: bool) -> i32 { forward!({ 'a: { if take { break 'a; } return 1; } helper() }) }
 fn after_labeled_return() -> i32 { forward!({ 'done: { return 1; } decoy() }) }
 fn after_labeled_continue() { 'outer: for _ in 0..1 { forward!({ 'a: { continue 'outer; } decoy() }); } }
+macro_rules! awaited { ($e:expr) => { $e.await } }
+async fn via_transcriber_await() -> i32 { awaited!(async_helper()) }
 fn via_branch() -> i32 { forward!(if false { helper() } else { 0 }) }
 macro_rules! give { ($e:expr) => { return $e }; }
 macro_rules! leave { ($e:expr) => {{ return 3; $e }}; }
@@ -128,6 +136,21 @@ fn via_external_path() { let _ = forward!(std::fs::File::open("missing")); }
 fn direct_external_path() { let _ = std::fs::File::open("missing"); }
 fn direct_local_path() -> i32 { MmapChoice::open("x") }
 
+fn noop_waker() -> Waker {
+    fn clone(_: *const ()) -> RawWaker { RawWaker::new(std::ptr::null(), &TABLE) }
+    fn noop(_: *const ()) {}
+    static TABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+    unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &TABLE)) }
+}
+fn block_on<F: Future>(future: F) -> F::Output {
+    let waker = noop_waker();
+    let mut context = Context::from_waker(&waker);
+    let mut future = Box::pin(future);
+    loop {
+        if let Poll::Ready(value) = Pin::as_mut(&mut future).poll(&mut context) { return value; }
+    }
+}
+
 fn main() {
     via_println(); via_print(); via_eprintln(); via_eprint(); via_write(); via_writeln(); via_output();
     via_log_value(); via_delayed(); assert_eq!([via_chain(), via_second(), via_cfg()], [7, 7, 0]);
@@ -141,10 +164,12 @@ fn main() {
     assert_eq!([via_return(), via_early_exit()], [7, 3]);
     assert_eq!([via_known_exit(), via_optional_exit(true), via_optional_exit(false)], [11, 11, 7]);
     assert_eq!([cfg_branches(true), cfg_branches(false)], [7, 19]);
+    assert_eq!([block_on(via_await()), block_on(via_discarded_await())], [7, 19]);
     via_break(); via_continue(); after_break(); after_continue();
     assert_eq!([via_break_value(), via_labeled_break(), via_inner_loop_break()], [7, 7, 7]);
     assert_eq!([via_labeled_maybe(true), via_labeled_maybe(false)], [7, 1]);
     assert_eq!(after_labeled_return(), 1); after_labeled_continue();
+    assert_eq!(block_on(via_transcriber_await()), 7);
     via_assert(); via_assert_eq(); via_assert_ne(); nested_discard();
     assert!(std::panic::catch_unwind(via_panic).is_err());
     assert_eq!(via_format(), "7"); assert_eq!(via_vec(), [7]); assert!(via_matches());
