@@ -391,8 +391,8 @@ const createAnsiPipeTerminal = (stream: NodeJS.WriteStream): CliProgressTerminal
   };
 };
 
-const shouldBridgeRespawnProgressTty = (): boolean =>
-  process.stderr.isTTY === true || process.stdout.isTTY === true;
+// The supervisor forwards the child's progress to its own stderr.
+const shouldBridgeRespawnProgressTty = (): boolean => process.stderr.isTTY === true;
 
 interface RespawnExit {
   prepared?: CliPreparedAnalysisMessage;
