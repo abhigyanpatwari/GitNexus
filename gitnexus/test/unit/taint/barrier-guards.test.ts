@@ -322,6 +322,17 @@ describe('barrier values observed by the recorder (#4424)', () => {
     ['const outer = {...req};', 'outer.body = {host: req.query};', safe],
     ['const outer = {...req, body: {host: "own"}};', 'outer.body.host = req.query;', safe],
     ['const outer = {...req, body: req.body};', 'outer.body.host = req.query;', warning],
+    ['const outer = Object.assign({}, req);', 'outer.body.host = req.query;', warning],
+    [
+      'const outer = Object.assign({}, req, {body: {host: "own"}});',
+      'outer.body.host = req.query;',
+      safe,
+    ],
+    [
+      'const outer = Object.assign({body: {host: "own"}}, req);',
+      'outer.body.host = req.query;',
+      warning,
+    ],
   ] as const)(
     'checks writes through %s %s when data.host is the source',
     (alias, write, result) => {

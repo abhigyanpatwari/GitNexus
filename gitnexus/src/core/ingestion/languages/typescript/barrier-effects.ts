@@ -192,25 +192,73 @@ function literalSlot(entry: SyntaxNode, operands: Operands): string | undefined 
   return name;
 }
 
+/** One entry of a fresh object: an own slot, or a value whose own slots are all copied. */
+interface FreshEntry {
+  node: SyntaxNode;
+  copied: boolean;
+}
+
+function literalEntries(literal: SyntaxNode): FreshEntry[] {
+  return literal.namedChildren.map((entry) =>
+    entry.type === 'spread_element'
+      ? { node: entry.namedChildren.find((child) => !child.isExtra) ?? entry, copied: true }
+      : { node: entry, copied: false },
+  );
+}
+
+/** Whether the call is `Object.assign(...)` on the global object. */
+function isObjectAssign(call: SyntaxNode, operands: Operands): boolean {
+  const callee = unwrap(call.childForFieldName('function'));
+  const receiver = callee && unwrap(callee.childForFieldName('object'));
+  return (
+    callee?.childForFieldName('property')?.text === 'assign' &&
+    receiver?.type === 'identifier' &&
+    receiver.text === 'Object' &&
+    operands.external(receiver)
+  );
+}
+
+/**
+ * The entries a fresh object starts with, in order. `Object.assign({...}, a, {...})`
+ * fills a literal the way `{..., ...a, ...}` does: each later source overrides the slots before it.
+ */
+function freshObjectEntries(
+  right: SyntaxNode | null,
+  operands: Operands,
+): FreshEntry[] | undefined {
+  if (right?.type === 'object') return literalEntries(right);
+  if (right?.type !== 'call_expression' || !isObjectAssign(right, operands)) return undefined;
+  const [target, ...sources] = callArguments(right).map(unwrap);
+  if (target?.type !== 'object') return undefined;
+  const entries = literalEntries(target);
+  for (const source of sources) {
+    // A spread argument list supplies an unknown number of sources.
+    if (!source || source.type === 'spread_element') return undefined;
+    if (source.type === 'object') entries.push(...literalEntries(source));
+    else entries.push({ node: source, copied: true });
+  }
+  return entries;
+}
+
 function collectAliases(
   left: SyntaxNode | null,
   right: SyntaxNode | null,
   operands: Operands,
   aliases: BarrierAlias[],
 ): void {
-  if (left?.type !== 'identifier' || right?.type !== 'object') {
+  const entries = left?.type === 'identifier' ? freshObjectEntries(right, operands) : undefined;
+  if (!left || !entries) {
     const source = targetOf(right, operands);
     if (source) bindPatternAliases(left, source, operands, aliases);
     return;
   }
   const target = operands.resolve(left);
   const overridden = new Set<string>();
-  for (const entry of [...right.namedChildren].reverse()) {
-    if (entry.type === 'spread_element') {
-      const source = targetOf(
-        entry.namedChildren.find((child) => !child.isExtra) ?? null,
-        operands,
-      );
+  // The last writer of a slot wins, so read the entries from the end.
+  entries.reverse();
+  for (const { node, copied } of entries) {
+    if (copied) {
+      const source = targetOf(node, operands);
       if (source)
         aliases.push([
           target,
@@ -219,10 +267,10 @@ function collectAliases(
         ]);
       continue;
     }
-    const name = literalSlot(entry, operands);
+    const name = literalSlot(node, operands);
     if (name === undefined || overridden.has(name)) continue;
     overridden.add(name);
-    const source = targetOf(entry.childForFieldName('value') ?? entry, operands);
+    const source = targetOf(node.childForFieldName('value') ?? node, operands);
     if (source) aliases.push([target, source.binding, { path: source.path, targetProperty: name }]);
   }
 }
