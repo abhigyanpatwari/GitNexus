@@ -743,6 +743,10 @@
     "captureGroups": 40,
     "digest": "6ad070cc3b7b75d92a70da96ee2dfe512b74f063bb6e5ad809344c8974b02986"
   },
+  "python-parameter-delete/app.py": {
+    "captureGroups": 74,
+    "digest": "493112e2ad26663bf424123641ade27b857d358e2038f7fd3e9ce22d836283e2"
+  },
   "python-parameter-flow/app.py": {
     "captureGroups": 464,
     "digest": "1674a7734aea8dba63110f4b898a4d9a0f2b1345f17b6bfd64cd9fba6accb744"
