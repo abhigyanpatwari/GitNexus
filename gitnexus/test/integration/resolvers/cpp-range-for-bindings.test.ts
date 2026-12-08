@@ -693,3 +693,52 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CPlusPlus))(
     });
   },
 );
+
+describe.skipIf(!isLanguageAvailable(SupportedLanguages.CPlusPlus))(
+  'C++ range-for explicit types and structured-binding shadows',
+  () => {
+    const result = useFixture('cpp-range-shadow-types', {
+      'range.cpp': `#include <tuple>
+#include <vector>
+struct User { void save() {} };
+struct Order : User { void save() {} };
+void explicitType(std::vector<Order>& xs) {
+  for (User& item : xs) { item.save(); }
+}
+void autoType(std::vector<Order>& xs) {
+  for (auto& item : xs) { item.save(); }
+}
+void valueBinding(std::vector<User>& xs, std::tuple<std::vector<Order>>& row) {
+  {
+    auto [xs] = row;
+    for (auto& item : xs) { item.save(); }
+  }
+}
+void referenceBinding(std::vector<User>& xs, std::tuple<std::vector<Order>>& row) {
+  {
+    auto& [xs] = row;
+    for (auto& item : xs) { item.save(); }
+  }
+}
+void otherBinding(std::vector<User>& xs, std::tuple<std::vector<Order>>& row) {
+  auto& [other] = row;
+  for (auto& item : xs) { item.save(); }
+}
+`,
+    });
+
+    it.each([
+      ['explicitType', ['Method:range.cpp:User.save#0']],
+      ['autoType', ['Method:range.cpp:Order.save#0']],
+      ['valueBinding', []],
+      ['referenceBinding', []],
+      ['otherBinding', ['Method:range.cpp:User.save#0']],
+    ] as const)('%s resolves only supported save targets', (source, targets) => {
+      const edges = getRelationships(result(), 'CALLS')
+        .filter((edge) => edge.source === source && edge.target === 'save')
+        .map((edge) => edge.rel.targetId)
+        .sort();
+      expect(edges).toEqual(targets);
+    });
+  },
+);
