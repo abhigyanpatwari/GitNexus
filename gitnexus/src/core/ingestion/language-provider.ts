@@ -1048,13 +1048,16 @@ interface LanguageProviderConfig {
    * `System`, `Dictionary` — matched against a bare identifier: a dropped
    * receiver's chain base, or the head of the type a receiver chain ends at.
    *
-   * Read ONLY by `classifyReceiverOrigin`, which labels a call it could not
+   * Read by `classifyReceiverOrigin`, which labels a call it could not
    * resolve `external` (nothing in the program could have been the target)
-   * instead of `unknown`. Kept apart from `builtInNames` on purpose: that set
-   * also filters CALLEE names out of the call graph (`parse-worker.ts`,
-   * `type-env.ts`, the free-call fallback), so `process` there would drop every
-   * call to an in-program function named `process`. Nothing here can change an
-   * edge.
+   * instead of `unknown`, and by `emitPropertyDispatchCalls`, which gives a
+   * member call on one of these names no property-dispatch edge while no scope
+   * declares the name (so entries must be global OBJECTS, not callee names).
+   * Kept apart from `builtInNames` on purpose: that set also filters CALLEE
+   * names out of the call graph (`parse-worker.ts`, `type-env.ts`, the
+   * free-call fallback), so `process` there would drop every call to an
+   * in-program function named `process`, and it lists names that are not
+   * objects at all. A name here changes only those two readings.
    *
    * A name only counts where the program binds nothing by it at the site and
    * declares no type or value by it, so a local `document` parameter or an

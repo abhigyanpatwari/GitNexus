@@ -1236,3 +1236,44 @@ describe('under the disk-backed scope seal, a global script keeps property-dispa
     expect(dispatch.map((c) => `${c.source}->${c.target}`)).toEqual(['useAll->userAll']);
   });
 });
+
+// `isBuiltInName` also lists call-graph noise (`useState`, `memo`, `forEach`):
+// callee names, not global objects. Only a global object is skipped; a member
+// call on any other undeclared name keeps the property-dispatch edge it had.
+describe('a name that is not a global object keeps property-dispatch', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-noise-name-dispatch-'));
+    writeFixtureRepo(repoDir, {
+      'src/hooks.ts': `
+export function foo(): void {}
+export function keysHelper(): void {}
+export const registry = { foo, keys: keysHelper };
+`,
+      'src/use.ts': `
+export function viaUseState(): void { useState.foo(); }
+export function viaMemo(): void { memo.foo(); }
+export function viaForEach(): void { forEach.foo(); }
+export function viaObject(): void { Object.keys({}); }
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {}, {});
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('links useState.foo, memo.foo and forEach.foo, and skips Object.keys', () => {
+    const dispatch = edgesFrom(getRelationships(result, 'CALLS'), 'src/use.ts').filter(
+      (c) => c.rel.reason === DISPATCH_REASON,
+    );
+    expect(dispatch.map((c) => `${c.source}->${c.target}`).sort(compareCodeUnits)).toEqual([
+      'viaForEach->foo',
+      'viaMemo->foo',
+      'viaUseState->foo',
+    ]);
+  });
+});

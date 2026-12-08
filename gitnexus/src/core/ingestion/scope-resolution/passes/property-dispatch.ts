@@ -888,7 +888,7 @@ function indexBoundedOwner(
 }
 
 export interface PropertyDispatchOptions extends NamespaceTargetOptions {
-  readonly isBuiltInName?: (name: string) => boolean;
+  /** `LanguageProvider.externalReceiverNames`: the global objects the host supplies. */
   readonly externalReceiverNames?: ReadonlySet<string>;
   /**
    * `ScopeResolver.topLevelDeclarationsAreProgramGlobal`. Absent means every
@@ -903,12 +903,14 @@ export interface PropertyDispatchOptions extends NamespaceTargetOptions {
 }
 
 /**
- * A member call on a built-in or external global (`Promise.all`) whose name no
- * scope declares: the receiver is the host's object, not a registered owner.
- * A name a global script declares at file scope (a script that redefines the
- * global) is not skipped, since that declaration is visible to every file. A
- * module's own top-level declaration is local to it, so it never un-skips
- * another file's call.
+ * A member call on a global object the host supplies (`Promise.all`, one of the
+ * provider's `externalReceiverNames`) whose name no scope declares: the
+ * receiver is the host's object, not a registered owner. A name a global
+ * script declares at file scope (a script that redefines the global) is not
+ * skipped, since that declaration is visible to every file. A module's own
+ * top-level declaration is local to it, so it never un-skips another file's
+ * call. Any other name (a function such as `useState`) is not a global object
+ * and keeps the property-dispatch fallback.
  */
 function isUnshadowedGlobalReceiver(
   site: ReferenceSite,
@@ -919,8 +921,7 @@ function isUnshadowedGlobalReceiver(
 ): boolean {
   const name = site.explicitReceiver?.name;
   if (name === undefined) return false;
-  if (options?.isBuiltInName?.(name) !== true && options?.externalReceiverNames?.has(name) !== true)
-    return false;
+  if (options?.externalReceiverNames?.has(name) !== true) return false;
   if (lookupNameClaim(site.inScope, name, scopes).status !== 'absent') return false;
   let declared = fileScopeDeclared.get(name);
   if (declared === undefined) {

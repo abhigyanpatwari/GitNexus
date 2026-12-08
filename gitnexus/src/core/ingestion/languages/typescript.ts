@@ -457,18 +457,21 @@ export const BUILT_INS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Host objects a JavaScript runtime supplies as globals, for
+ * Global objects a JavaScript runtime supplies, for
  * `LanguageProvider.externalReceiverNames`: a dropped receiver rooted at one
  * (`document.body.appendChild`, `process.env.API_BASE`,
- * `Buffer.from(raw).toString()`) reached code no index contains.
+ * `Buffer.from(raw).toString()`) reached code no index contains, and a member
+ * call on one (`Promise.all(...)`) is the host's, not a program function
+ * registered under `all`.
  *
  * Separate from `BUILT_INS`, which also filters CALLEE names out of the call
  * graph — `process` there would drop every call to a program function named
- * `process`. Here a name counts only when the program binds nothing by it at
+ * `process`, and holds names that are not objects at all (`useState`, `memo`,
+ * `forEach`). Here a name counts only when the program binds nothing by it at
  * the site and declares nothing by it anywhere, so a `document` parameter or a
  * module-level `function process()` keeps the receiver hedged.
  *
- * Host objects only, and only ones an application does not name its own
+ * Global objects only, and only ones an application does not name its own
  * values after: `location`, `history`, `self` and `crypto` are ordinary local
  * names, and reaching them through `window` is already covered.
  */
@@ -482,9 +485,28 @@ export const EXTERNAL_RECEIVER_NAMES: ReadonlySet<string> = new Set([
   // Node host.
   'process',
   'Buffer',
-  // ECMAScript namespace object. A receiver only: kept out of `BUILT_INS` so a
+  // ECMAScript. `Reflect` is a receiver only: kept out of `BUILT_INS` so a
   // program callable named `Reflect` still gets its call-result type.
   'Reflect',
+  'Object',
+  'Array',
+  'String',
+  'Number',
+  'Boolean',
+  'Symbol',
+  'BigInt',
+  'Map',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'Promise',
+  'Math',
+  'Date',
+  'RegExp',
+  'Error',
+  'JSON',
+  // The console every browser and Node supplies.
+  'console',
 ]);
 
 /**
