@@ -15,6 +15,7 @@
  */
 
 import fs from 'fs/promises';
+import type { FileHandle } from 'fs/promises';
 import { realpathSync } from 'fs';
 import path from 'path';
 import {
@@ -23,7 +24,7 @@ import {
   resolveRepoIdentityRoot,
   stripUrlCredentials,
 } from './git.js';
-import { stripWindowsLongPathPrefix } from '../lib/utils.js';
+import { compareCodeUnits, stripWindowsLongPathPrefix } from '../lib/utils.js';
 import { writeFileAtomic } from './fs-atomic.js';
 import { getGlobalDir } from './global-dir.js';
 import { logger } from '../core/logger.js';
@@ -371,10 +372,11 @@ type ReconcileMetadataRead =
 const readReconcileMetadata = async (
   dir: string,
   filename: typeof INDEX_METADATA_FILE | typeof LEGACY_METADATA_FILE,
+  readText: (file: string) => Promise<string> = (file) => fs.readFile(file, 'utf-8'),
 ): Promise<ReconcileMetadataRead> => {
   let raw: string;
   try {
-    raw = await fs.readFile(path.join(dir, filename), 'utf-8');
+    raw = await readText(path.join(dir, filename));
   } catch (error) {
     return isMissingFilesystemError(error) ? { state: 'absent' } : { state: 'invalid', error };
   }
@@ -988,7 +990,7 @@ const listPinnedBranchDirs = async (root: string): Promise<string[]> => {
     return dirs
       .filter((dir) => dir.isDirectory())
       .map((dir) => dir.name)
-      .sort();
+      .sort(compareCodeUnits);
   } catch (err) {
     if (!isMissingFilesystemError(err)) {
       logger.warn({ dir: root, err }, 'Could not list pinned branches; registering the flat index');
@@ -1015,17 +1017,6 @@ const isOwnedPinnedSlot = async (
   }
 };
 
-const readPinnedMetadata = async (slot: string): Promise<RepoMeta | undefined> => {
-  let receipt = await readReconcileMetadata(slot, INDEX_METADATA_FILE);
-  if (receipt.state === 'absent') {
-    receipt = await readReconcileMetadata(slot, LEGACY_METADATA_FILE);
-  }
-  if (receipt.state === 'invalid') {
-    logger.warn({ dir: slot, err: receipt.error }, 'Skipping unreadable pinned branch metadata');
-  }
-  return receipt.state === 'valid' ? receipt.meta : undefined;
-};
-
 const hasPinnedSummaryFields = (meta: RepoMeta | undefined, name: string): meta is RepoMeta =>
   Boolean(meta) &&
   typeof meta?.branch === 'string' &&
@@ -1046,29 +1037,56 @@ const bindsToStorage = (meta: RepoMeta, repoPath: string, storagePath: string): 
 };
 
 /**
- * Open the database first, then judge the open descriptor: a path swapped after
- * a separate stat can never be accepted. Where `O_NOFOLLOW` is missing (Windows),
- * the path is compared with the descriptor's identity afterwards.
+ * Open a pinned file first, then judge the open descriptor: a path swapped after
+ * a separate stat can never be accepted, and a link or a pipe never blocks the
+ * open. Where `O_NOFOLLOW` is missing (Windows), the path is compared with the
+ * descriptor's identity afterwards. The caller closes the handle.
  */
-const assertPinnedGraphFile = async (graph: string): Promise<void> => {
+const openPinnedRegularFile = async (file: string, what: string): Promise<FileHandle> => {
   const noFollow = fs.constants.O_NOFOLLOW ?? 0;
-  const file = await fs.open(
-    graph,
+  const handle = await fs.open(
+    file,
     fs.constants.O_RDONLY | noFollow | (fs.constants.O_NONBLOCK ?? 0),
   );
   try {
-    const opened = await file.stat({ bigint: true });
-    if (!opened.isFile()) {
-      throw new Error('Pinned branch database must be a regular file in its slot');
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile())
+      throw new Error(`Pinned branch ${what} must be a regular file in its slot`);
+    if (!noFollow) {
+      const entry = await fs.lstat(file, { bigint: true });
+      if (!entry.isFile() || entry.dev !== opened.dev || entry.ino !== opened.ino) {
+        throw new Error(`Pinned branch ${what} changed while opening`);
+      }
     }
-    if (noFollow) return;
-    const entry = await fs.lstat(graph, { bigint: true });
-    if (!entry.isFile() || entry.dev !== opened.dev || entry.ino !== opened.ino) {
-      throw new Error('Pinned branch database changed while opening');
-    }
-  } finally {
-    await file.close();
+    return handle;
+  } catch (err) {
+    await handle.close();
+    throw err;
   }
+};
+
+const assertPinnedGraphFile = async (graph: string): Promise<void> => {
+  await (await openPinnedRegularFile(graph, 'database')).close();
+};
+
+const readPinnedText = async (file: string): Promise<string> => {
+  const handle = await openPinnedRegularFile(file, 'metadata');
+  try {
+    return await handle.readFile('utf-8');
+  } finally {
+    await handle.close();
+  }
+};
+
+const readPinnedMetadata = async (slot: string): Promise<RepoMeta | undefined> => {
+  let receipt = await readReconcileMetadata(slot, INDEX_METADATA_FILE, readPinnedText);
+  if (receipt.state === 'absent') {
+    receipt = await readReconcileMetadata(slot, LEGACY_METADATA_FILE, readPinnedText);
+  }
+  if (receipt.state === 'invalid') {
+    logger.warn({ dir: slot, err: receipt.error }, 'Skipping unreadable pinned branch metadata');
+  }
+  return receipt.state === 'valid' ? receipt.meta : undefined;
 };
 
 const hasPinnedGraph = async (slot: string, meta: RepoMeta): Promise<boolean> => {

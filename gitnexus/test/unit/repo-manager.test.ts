@@ -47,6 +47,7 @@ import {
 } from '../../src/storage/repo-manager.js';
 import { acquireIndexLock } from '../../src/storage/index-lock.js';
 import { parseRepoNameFromUrl, getInferredRepoName } from '../../src/storage/git.js';
+import { compareCodeUnits } from '../../src/lib/utils.js';
 import { execFileSync, execSync } from 'child_process';
 import { createTempDir } from '../helpers/test-db.js';
 
@@ -1407,7 +1408,7 @@ describe('registerRepo branch nesting (#2106)', () => {
     await registerRepo(tmpRepo.dbPath, flat, { storagePath, recoverBranches: true });
     const [entry] = await listRegisteredRepos();
     expect(entry).toMatchObject({ branch: 'main', lastCommit: 'aaa1111' });
-    return entry.branches?.map((b) => b.branch).sort() ?? [];
+    return entry.branches?.map((b) => b.branch).sort(compareCodeUnits) ?? [];
   }
 
   it.each([true, false])(
@@ -1500,11 +1501,65 @@ describe('registerRepo branch nesting (#2106)', () => {
         }
 
         expect(await recover(storage)).toEqual(['ready']);
-        expect((await fs.readdir(outside)).sort()).toEqual(
+        expect((await fs.readdir(outside)).sort(compareCodeUnits)).toEqual(
           escape === 'slot' ? ['lbug', 'slot'] : ['lbug'],
         );
       },
     );
+
+    it.each(['gitnexus.json', 'meta.json'] as const)(
+      'never registers a pin whose %s is a link to metadata elsewhere',
+      async (file) => {
+        const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+        const slot = await writePin(storage, 'victim');
+        await writePin(storage, 'ready');
+        // The target is valid metadata naming this repository and this store.
+        const target = path.join(outside, 'meta-target.json');
+        await fs.copyFile(path.join(slot, file), target);
+        // The legacy mirror is only consulted when the primary file is absent.
+        if (file === 'meta.json') await fs.unlink(path.join(slot, 'gitnexus.json'));
+        await fs.unlink(path.join(slot, file));
+        await fs.symlink(target, path.join(slot, file));
+
+        expect(await recover(storage)).toEqual(['ready']);
+        expect((await fs.readdir(outside)).sort(compareCodeUnits)).toEqual([
+          'lbug',
+          'meta-target.json',
+        ]);
+      },
+    );
+
+    it('rejects metadata swapped for a link after its checks', async () => {
+      const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+      const slot = await writePin(storage, 'swapped-meta');
+      await writePin(storage, 'ready');
+      const metaFile = path.join(slot, 'gitnexus.json');
+      const target = path.join(outside, 'meta-target.json');
+      await fs.copyFile(metaFile, target);
+      const open = fs.open.bind(fs);
+      vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+        if (file === metaFile) {
+          await fs.unlink(metaFile);
+          await fs.symlink(target, metaFile);
+        }
+        return open(file, flags, mode);
+      });
+      try {
+        expect(await recover(storage)).toEqual(['ready']);
+      } finally {
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('skips a named pipe in place of the metadata without blocking', async () => {
+      const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+      const slot = await writePin(storage, 'pipe-meta');
+      await writePin(storage, 'ready');
+      await fs.unlink(path.join(slot, 'gitnexus.json'));
+      execFileSync('mkfifo', [path.join(slot, 'gitnexus.json')]);
+
+      expect(await recover(storage)).toEqual(['ready']);
+    });
 
     it('rejects a database swapped for a link or a pipe after its checks', async () => {
       const storage = path.join(tmpRepo.dbPath, '.gitnexus');
@@ -1581,16 +1636,12 @@ describe('registerRepo branch nesting (#2106)', () => {
       try {
         if (failure === 'directory') {
           vi.spyOn(fs, 'readdir').mockRejectedValueOnce(denied);
-        } else if (failure === 'metadata') {
-          const readFile = fs.readFile.bind(fs);
-          vi.spyOn(fs, 'readFile').mockImplementation((file, opts) => {
-            if (file === path.join(dir, INDEX_METADATA_FILE)) return Promise.reject(denied);
-            return readFile(file, opts);
-          });
         } else {
+          // Pinned metadata and the pinned database are both opened, never followed.
+          const unreadable = path.join(dir, failure === 'metadata' ? INDEX_METADATA_FILE : 'lbug');
           const open = fs.open.bind(fs);
           vi.spyOn(fs, 'open').mockImplementation((file, flags, mode) => {
-            if (file === path.join(dir, 'lbug')) return Promise.reject(denied);
+            if (file === unreadable) return Promise.reject(denied);
             return open(file, flags, mode);
           });
         }
