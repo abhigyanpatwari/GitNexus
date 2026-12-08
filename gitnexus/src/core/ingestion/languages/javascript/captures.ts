@@ -82,6 +82,7 @@ import {
   callableAssignment,
   type PropertyLoopContext,
 } from '../typescript/property-assignment-loop.js';
+import type { ElementIndexEvidence } from '../../utils/call-analysis.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 
 import {
@@ -813,6 +814,7 @@ export function emitJsScopeCaptures(
   filePath: string,
   cachedTree?: unknown,
   sourceMeta?: { scriptLanguage?: string; parseContext?: string },
+  isElementIndex?: ElementIndexEvidence,
 ): readonly CaptureMatch[] {
   const grammarPath = sourceMeta?.scriptLanguage === 'jsx' ? `${filePath}.jsx` : filePath;
   let tree = cachedTree as ReturnType<ReturnType<typeof getJsParser>['parse']> | undefined;
@@ -1121,7 +1123,7 @@ export function emitJsScopeCaptures(
       grouped,
       groupedNodes['@reference.receiver'],
       undefined,
-      jsSubscriptSelectsElement,
+      isElementIndex ?? jsSubscriptSelectsElement,
     );
     // Fresh allocations and receiver evidence must precede loop classification.
     capturePropertyOwner(
