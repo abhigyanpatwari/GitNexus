@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it } from 'vitest';
 import type { PhpFluentArguments } from '../../../src/core/ingestion/languages/php/fluent-arguments.js';
 import { sourceRangeKey } from '../../../src/core/ingestion/utils/ast-helpers.js';
 import { phpProvider } from '../../../src/core/ingestion/languages/php.js';
@@ -16,11 +16,15 @@ const makeReturn = (source: string) => {
 /** A proven invocation result belongs to the method, outside the name-based type bindings. */
 const makeOrigin = (source: string) => {
   const parsed = extractParsedFile(phpProvider, `<?php\n${source}`, 'src/m.php');
-  const method = parsed?.localDefs.find((def) => def.type === 'Method');
+  assert(parsed, 'expected a parsed PHP file');
+  const method = parsed.localDefs.find(
+    (def) => def.type === 'Method' && def.qualifiedName?.split('.').at(-1) === 'make',
+  );
+  assert(method?.nameRange, 'expected the make method and its source range');
   const facts = phpProvider.collectCaptureSideChannel?.('src/m.php') as
     | PhpFluentArguments
     | undefined;
-  return method?.nameRange && facts?.formals[sourceRangeKey(method.nameRange)]?.origin;
+  return facts?.formals[sourceRangeKey(method.nameRange)]?.origin;
 };
 
 /** The scope kind that holds a name-based `make` return binding. */
@@ -44,6 +48,10 @@ describe('PHP `self` / `static` method return types', () => {
     ['self on an enum', 'enum Factory { case A; public function make(): self { return $this; } }'],
   ])('follows the returned receiver for %s', (_label, source) => {
     expect(makeOrigin(source)).toBe('receiver');
+  });
+
+  it('requires the make method before checking an absent origin', () => {
+    expect(() => makeOrigin('class Factory { function other() {} }')).toThrow(/make/);
   });
 
   it('uses the declaring type for a static method constructing new self', () => {
