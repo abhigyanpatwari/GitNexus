@@ -1975,6 +1975,23 @@ function traceWithDisplayLines(result: TraceLineFields): TraceLineFields {
   return shown;
 }
 
+/**
+ * The text of one Markdown table cell. A literal `|` ends a cell, so one
+ * inside a column name or a value (a union type or `||` in a symbol's
+ * `content`) is written `\|`. Backslashes right before it are doubled: left
+ * alone, the last one would escape ours and the pipe would end the cell again.
+ */
+function escapeTablePipes(text: string): string {
+  if (!text.includes('|')) return text;
+  let escaped = '';
+  let backslashes = 0;
+  for (const char of text) {
+    escaped += char === '|' ? '\\'.repeat(backslashes) + String.raw`\|` : char;
+    backslashes = char === '\\' ? backslashes + 1 : 0;
+  }
+  return escaped;
+}
+
 export class LocalBackend {
   // A selected handle belongs to one request. Reuse its metadata across
   // freshness, retention and completeness checks without retaining it forever.
@@ -5154,7 +5171,7 @@ export class LocalBackend {
     const keys = Object.keys(firstRow);
     if (keys.length === 0) return result;
 
-    const header = '| ' + keys.join(' | ') + ' |';
+    const header = '| ' + keys.map((key) => escapeTablePipes(key)).join(' | ') + ' |';
     const separator = '| ' + keys.map(() => '---').join(' | ') + ' |';
     const dataRows = result.map(
       (row: any) =>
@@ -5170,6 +5187,7 @@ export class LocalBackend {
             // CLI's `--limit` line-based slicing (#2310 review).
             return String(v).replace(/\r?\n/g, ' ');
           })
+          .map((text = '') => escapeTablePipes(text))
           .join(' | ') +
         ' |',
     );
