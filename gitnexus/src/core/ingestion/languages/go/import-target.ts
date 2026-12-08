@@ -6,6 +6,7 @@ import {
   type PackageDirIndex,
 } from '../../utils/package-dir-index.js';
 import { perFileSet } from '../../utils/per-file-set.js';
+import { goPackageDir } from './package-clause.js';
 import { isGoWorkspaceConfig, locateGoImport } from './workspace-config.js';
 
 /**
@@ -25,8 +26,9 @@ import { isGoWorkspaceConfig, locateGoImport } from './workspace-config.js';
  *      directory ending in `internal/repository`.
  *   2. The importer is inside a module and nothing owns the path (standard
  *      library, dependencies): unresolved.
- *   3. The importer is outside every module: progressively shorter directory
- *      suffixes, GOPATH style.
+ *   3. Outside every module, a bare import names a package directly under
+ *      GOPATH/src or the importer's vendor tree. Multi-segment imports use
+ *      progressively shorter directory suffixes.
  */
 export function resolveGoImportTarget(
   targetRaw: string,
@@ -36,20 +38,17 @@ export function resolveGoImportTarget(
 ): string | readonly string[] | null {
   if (!targetRaw) return null;
 
-  if (isGoWorkspaceConfig(resolutionConfig)) {
-    const location = locateGoImport(resolutionConfig, targetRaw, fromFile);
+  const config = isGoWorkspaceConfig(resolutionConfig) ? resolutionConfig : undefined;
+  if (config) {
+    const location = locateGoImport(config, targetRaw, fromFile);
     if (location.kind === 'external') return null;
     if (location.kind === 'module') {
-      const index = getGoPackageIndex(allFilePaths);
-      let result: readonly string[] | null = null;
-      for (const dir of location.dirs) {
-        const files = filesInPkgDir(index, dir);
-        if (files.length === 0) continue;
-        if (result !== null) return null;
-        result = files;
-      }
-      return result;
+      return filesInOnePackage(getGoPackageIndex(allFilePaths), location.dirs);
     }
+  }
+
+  if (!targetRaw.includes('/')) {
+    return bareGoPathImport(targetRaw, fromFile, allFilePaths, config?.omittedVendorPackages);
   }
 
   // GOPATH: progressively shorter directory suffixes.
@@ -63,6 +62,114 @@ export function resolveGoImportTarget(
   }
 
   return null;
+}
+
+// Top-level standard-library packages take precedence over a package directly
+// below GOPATH/src. Include the build-tagged arena and the builtin pseudo-package.
+const GO_ROOT_STANDARD_PACKAGES = new Set([
+  'arena',
+  'bufio',
+  'builtin',
+  'bytes',
+  'cmp',
+  'context',
+  'crypto',
+  'embed',
+  'encoding',
+  'errors',
+  'expvar',
+  'flag',
+  'fmt',
+  'hash',
+  'html',
+  'image',
+  'io',
+  'iter',
+  'log',
+  'maps',
+  'math',
+  'mime',
+  'net',
+  'os',
+  'path',
+  'plugin',
+  'reflect',
+  'regexp',
+  'runtime',
+  'slices',
+  'sort',
+  'strconv',
+  'strings',
+  'structs',
+  'sync',
+  'syscall',
+  'testing',
+  'time',
+  'unicode',
+  'unique',
+  'unsafe',
+  'uuid',
+  'weak',
+]);
+
+function bareGoPathImport(
+  name: string,
+  fromFile: string,
+  allFilePaths: ReadonlySet<string>,
+  omitted: readonly string[] | undefined,
+): readonly string[] | null {
+  if (name === 'C') return null;
+  const index = getGoPackageIndex(allFilePaths);
+  if (!index.dirsByLastSegment.has(name)) return null;
+  const vendor = goVendorFiles(index, goPackageDir(fromFile), name, omitted);
+  if (vendor !== undefined) return vendor;
+  if (GO_ROOT_STANDARD_PACKAGES.has(name)) return null;
+
+  // A checkout can begin at GOPATH/src or at GOPATH. Both layouts can fit
+  // an importer under src/. Two different matching packages leave it ambiguous.
+  const dirs = /^src[/\\]/.test(fromFile) ? [name, `src/${name}`] : [name];
+  return filesInOnePackage(index, dirs);
+}
+
+function filesInOnePackage(
+  index: PackageDirIndex,
+  dirs: readonly string[],
+): readonly string[] | null {
+  let result: readonly string[] | null = null;
+  for (const dir of dirs) {
+    const files = filesInPkgDir(index, dir);
+    if (files.length === 0) continue;
+    if (result !== null) return null;
+    result = files;
+  }
+  return result;
+}
+
+const vendorPackageSets = new WeakMap<readonly string[], ReadonlySet<string>>();
+
+function goVendorFiles(
+  index: PackageDirIndex,
+  fromDir: string,
+  name: string,
+  omitted: readonly string[] | undefined,
+): readonly string[] | null | undefined {
+  // Go searches vendor only for importers below a GOPATH src directory.
+  if (!fromDir || fromDir === 'src') return undefined;
+  let hidden = omitted && vendorPackageSets.get(omitted);
+  if (omitted && !hidden) {
+    hidden = new Set(omitted);
+    vendorPackageSets.set(omitted, hidden);
+  }
+  let dir = fromDir;
+  for (;;) {
+    const vendor = dir ? `${dir}/vendor` : 'vendor';
+    const candidate = `${vendor}/${name}`;
+    const files = filesInDir(index, candidate);
+    if (files.length > 0) return files;
+    if (hidden?.has(candidate) || hidden?.has(vendor)) return null;
+    if (!dir || dir === 'src') return undefined;
+    dir = goPackageDir(dir);
+  }
 }
 
 /** Go packages exclude `_test.go` files: they are a separate package. */
