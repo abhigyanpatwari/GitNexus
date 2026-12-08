@@ -428,6 +428,35 @@ function assertBothSides(files: Array<{ path: string; src: string }>, expected: 
   assert.deepEqual(groupInheritedKeys(files), new Set(expected));
 }
 
+describe('Spring type collector: methods of nested and anonymous types', () => {
+  // javac/java reflection: the methods of a nested enum, record or anonymous class
+  // are not methods of the enclosing class (see the PRRT_kwDOPXS5wc7BImoN probe).
+  const NESTED = [
+    ['a nested enum', 'enum Mode { A; Object list() { return null; } }'],
+    ['a nested record', 'record R(int x) { Object list() { return null; } }'],
+    ['an anonymous class', 'Object anon = new Object() { Object list() { return null; } };'],
+  ];
+  for (const [label, nested] of NESTED) {
+    it(`ignores an unmapped method of ${label} when the controller maps list() itself`, () => {
+      const ctl = controller(
+        'Ctl.java',
+        'public class Ctl implements Api',
+        `@GetMapping("/mine") public Object list() { return null; }\n${nested}`,
+      );
+      assertBothSides([API, ctl], []);
+    });
+  }
+
+  it('still inherits when the same-named method is only in a nested type', () => {
+    const ctl = controller(
+      'Ctl.java',
+      'public class Ctl implements Api',
+      `public Object list() { return null; }\nenum Mode { A; Object list() { return null; } }`,
+    );
+    assertBothSides([API, ctl], ['GET /items']);
+  });
+});
+
 describe('Spring type collector: implemented interfaces', () => {
   // java reflection: `implements Handler<Api>` implements Handler only (PRRT_kwDOPXS5wc7BSp6B probe).
   const GENERIC = [

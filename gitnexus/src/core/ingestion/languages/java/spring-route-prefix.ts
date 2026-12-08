@@ -16,11 +16,13 @@ const namedTypes = new Set([
   'annotation_type_declaration',
 ]);
 
+const anonymousBodies = new Set(['object_creation_expression', 'enum_constant']);
+
 /** An anonymous class body owns its methods even though it has no named declaration. */
 export function springMethodOwner(method: Parser.SyntaxNode): Parser.SyntaxNode | null {
   for (let node = method.parent; node; node = node.parent) {
     if (namedTypes.has(node.type)) return node;
-    if (node.type === 'object_creation_expression' || node.type === 'enum_constant') return null;
+    if (anonymousBodies.has(node.type)) return null;
   }
   return null;
 }
@@ -51,7 +53,7 @@ export function implementedInterfaceNames(typeNode: Parser.SyntaxNode): string[]
   return out;
 }
 
-/** Direct `method_declaration` children of a type (not methods of nested types). */
+/** Direct `method_declaration` children of a type (not methods of nested or anonymous types). */
 export function directMethods(typeNode: Parser.SyntaxNode): Parser.SyntaxNode[] {
   const out: Parser.SyntaxNode[] = [];
   const visit = (node: Parser.SyntaxNode): void => {
@@ -60,11 +62,8 @@ export function directMethods(typeNode: Parser.SyntaxNode): Parser.SyntaxNode[] 
         out.push(child);
         continue;
       }
-      // Don't descend into a nested type — its methods aren't this type's.
-      if (
-        child !== typeNode &&
-        (child.type === 'class_declaration' || child.type === 'interface_declaration')
-      ) {
+      // Don't descend into a nested or anonymous type — its methods aren't this type's.
+      if (child !== typeNode && (namedTypes.has(child.type) || anonymousBodies.has(child.type))) {
         continue;
       }
       visit(child);
