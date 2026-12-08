@@ -2,10 +2,14 @@
  * Native LadybugDB integration test: default impact() ACCESSES inclusion for
  * Property and Method targets, plus Go method call edge preservation.
  */
-import { it, expect, beforeAll, vi } from 'vitest';
+import { it, expect, beforeAll, afterAll, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { listRegisteredRepos } from '../../src/storage/repo-manager.js';
 import { withTestLbugDB } from '../helpers/test-indexed-db.js';
+import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './resolvers/helpers.js';
 
 vi.mock('../../src/storage/repo-manager.js', () => ({
   listRegisteredRepos: vi.fn().mockResolvedValue([]),
@@ -113,6 +117,40 @@ withTestLbugDB(
         ['RunHandler', 'CALLS'],
       ]);
     });
+
+    const tempDirs: string[] = [];
+    afterAll(() => {
+      for (const dir of tempDirs.splice(0)) {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
+    });
+
+    it('real Go ingestion emits CALLS and zero phantom ACCESSES on h.dep.Work()', async () => {
+      const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-go-impact-'));
+      tempDirs.push(repo);
+      writeFixtureRepo(repo, {
+        'go.mod': 'module example.com/app\n\ngo 1.22\n',
+        'pkg/app.go': `package pkg
+
+type Dep struct{}
+
+func (d *Dep) Work() {}
+
+type Holder struct {
+	dep *Dep
+}
+
+func RunHandler(h *Holder) {
+	h.dep.Work()
+}
+`,
+      });
+      const result = await runPipelineFromRepo(repo, () => {});
+      const callsToWork = getRelationships(result, 'CALLS').filter((e) => e.target === 'Work');
+      const accessesToWork = getRelationships(result, 'ACCESSES').filter((e) => e.target === 'Work');
+      expect(callsToWork.map((e) => e.source)).toEqual(['RunHandler']);
+      expect(accessesToWork).toEqual([]);
+    }, 60000);
   },
   {
     seed: SEED,
