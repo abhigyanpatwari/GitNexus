@@ -160,7 +160,7 @@ function innerDeclarator(decl: TsNode): TsNode | null {
   if (field !== null || decl.type !== 'reference_declarator') return field;
   for (let i = decl.childCount - 1; i >= 0; i--) {
     const child = decl.child(i);
-    if (child !== null && child.isNamed) return child;
+    if (child?.isNamed) return child;
   }
   return null;
 }
@@ -198,16 +198,18 @@ function explicitLoopVariableType(rangeNode: TsNode): string | null {
  * starts with a template parameter in scope at `at`: one of an enclosing
  * template or a template lambda. A leading `::` names a namespace-scope class.
  */
+/** The template parameter list a template declaration or a template lambda introduces. */
+function templateParameterList(node: TsNode): TsNode | null {
+  if (node.type === 'template_declaration') return node.childForFieldName('parameters');
+  if (node.type !== 'lambda_expression') return null;
+  return namedChildren(node).find((child) => child.type === 'template_parameter_list') ?? null;
+}
+
 function namesTemplateParameter(typeText: string, at: TsNode): boolean {
   const head = /^(?:(?:const|volatile|typename)\s+)*([A-Za-z_]\w*)/.exec(typeText.trim())?.[1];
   if (head === undefined) return false;
   for (let node: TsNode | null = at; node !== null; node = node.parent) {
-    const list =
-      node.type === 'template_declaration'
-        ? node.childForFieldName('parameters')
-        : node.type === 'lambda_expression'
-          ? (namedChildren(node).find((child) => child.type === 'template_parameter_list') ?? null)
-          : null;
+    const list = templateParameterList(node);
     if (list === null) continue;
     const names = namedChildren(list).map((param) =>
       templateParameterSpelling(param)?.replace(/\.\.\.$/, ''),
@@ -396,7 +398,7 @@ function declaredVariableName(declarator: TsNode): string | undefined {
 function enclosingLoopVariableType(loop: TsNode, inner: TsNode, name: string): string | undefined {
   const declarator = loop.childForFieldName('declarator');
   const body = loop.childForFieldName('body');
-  if (declarator === null || body === null || body.startIndex !== inner.startIndex) {
+  if (declarator === null || body?.startIndex !== inner.startIndex) {
     return undefined;
   }
   return extractLoopVarNames(declarator).includes(name) ? '' : undefined;
@@ -416,7 +418,7 @@ function parameterType(fn: TsNode, name: string): string | undefined {
     if (typeNode === null || declNode === null) continue;
     const idents =
       declNode.type === 'identifier' ? [declNode] : declNode.descendantsOfType('identifier');
-    if (idents.length > 0 && idents[idents.length - 1].text === name) return typeNode.text;
+    if (idents.at(-1)?.text === name) return typeNode.text;
   }
   return undefined;
 }
@@ -441,9 +443,11 @@ function outOfLineMemberType(fn: TsNode, name: string): DeclaredType | undefined
   if (qualifier === undefined) return undefined;
   const enclosing = qualifier.global ? [] : scopePath(fn);
   if (enclosing === undefined) return undefined;
+  const owner = qualifier.scopes.at(-1);
+  if (owner === undefined) return undefined;
   let root = fn;
   while (root.parent !== null) root = root.parent;
-  const classes = classesNamed(root, qualifier.scopes[qualifier.scopes.length - 1]);
+  const classes = classesNamed(root, owner);
   for (let depth = enclosing.length; depth >= 0; depth--) {
     const target = [...enclosing.slice(0, depth).map((s) => s.name), ...qualifier.scopes];
     const matches = classes.filter((candidate) => pathMatches(candidate.path, target, 0, 0));
@@ -506,7 +510,7 @@ function classesNamed(root: TsNode, name: string): ClassCandidate[] {
       const body = classNode.childForFieldName('body');
       if (body === null) continue;
       const own = classNamePath(classNode);
-      if (own === undefined || own[own.length - 1].name !== name) continue;
+      if (own?.at(-1)?.name !== name) continue;
       const outer = scopePath(classNode);
       if (outer !== undefined) found.push({ path: [...outer, ...own], body });
     }
@@ -693,7 +697,7 @@ function namedChildren(node: TsNode): TsNode[] {
 
 function lastNamedChild(node: TsNode): TsNode | null {
   const children = namedChildren(node);
-  return children.length > 0 ? children[children.length - 1] : null;
+  return children.at(-1) ?? null;
 }
 
 function compactText(node: TsNode): string {
