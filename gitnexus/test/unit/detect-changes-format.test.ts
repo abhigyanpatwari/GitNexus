@@ -252,6 +252,23 @@ describe('formatDetectChangesResult — zero-symbol honesty (#3131)', () => {
     expect(zhText).toContain('src-0009.ts, … (+2990)');
   });
 
+  it('prints the untracked probe failure when the summary carries a tracked-diff message', () => {
+    const text = formatDetectChangesResult({
+      partial: true,
+      untracked_probe_failed: true,
+      summary: {
+        changed_files: 0,
+        changed_count: 0,
+        affected_count: 0,
+        risk_level: 'unknown',
+        message: 'No tracked changes vs HEAD.',
+      },
+      changed_symbols: [],
+    });
+    expect(text).toContain('Could not list untracked sources (git status failed).');
+    expect(text).toContain('No tracked changes vs HEAD.');
+  });
+
   it('prints untracked probe failure reason on non-empty partial results (#4503)', () => {
     const text = formatDetectChangesResult({
       partial: true,

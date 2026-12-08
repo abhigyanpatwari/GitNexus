@@ -111,9 +111,9 @@ export function formatDetectChangesResult(result: unknown): string {
       ),
     );
   }
-  if (payload.untracked_probe_failed && !summary.message) {
-    notes.push(t('tool.detectChanges.untrackedProbeFailed'));
-  }
+  // Independent of `summary.message`: that text describes the tracked diff and
+  // must not hide that the untracked probe failed.
+  if (payload.untracked_probe_failed) notes.push(t('tool.detectChanges.untrackedProbeFailed'));
   // The plain truncation note reassures that the counts are whole. That is only
   // true when the run did NOT also degrade — `changed_count` sums the batches
   // that succeeded — so the two flags together get a different sentence.
