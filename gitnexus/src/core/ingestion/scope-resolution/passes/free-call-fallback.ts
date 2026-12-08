@@ -322,7 +322,7 @@ export function emitFreeCallFallback(
         site.rawQualifiedName !== undefined
           ? options.resolveQualifiedFreeCall(site, parsed, scopes, workspaceIndex, allFilePaths())
           : undefined;
-      const constructorTypes =
+      const constructorLookup =
         site.callForm === 'constructor'
           ? options.resolveQualifiedConstructor?.({
               callerParsed: parsed,
@@ -334,6 +334,10 @@ export function emitFreeCallFallback(
           : undefined;
       // The first selected type drives the usual construction path below; the others, bound by
       // other compilations of the same file, each get their own edge.
+      const decision =
+        constructorLookup && 'resolution' in constructorLookup ? constructorLookup : undefined;
+      const constructorTypes =
+        constructorLookup && !('resolution' in constructorLookup) ? constructorLookup : undefined;
       const constructorOwners = constructorTypes?.[0];
       if (constructorTypes?.length === 0) {
         options.recordSourceBinding?.(site, {
@@ -344,7 +348,12 @@ export function emitFreeCallFallback(
         handledSites.add(siteKey(parsed.filePath, site));
         continue;
       }
-      if (blocksCall && qualifiedFnDef === undefined && constructorOwners === undefined) {
+      if (
+        blocksCall &&
+        !decision &&
+        qualifiedFnDef === undefined &&
+        constructorOwners === undefined
+      ) {
         options.recordSourceBinding?.(site, {
           status: 'blocked',
           targetDefIds: [],
@@ -406,7 +415,9 @@ export function emitFreeCallFallback(
       // Constructor child — Go refuses any `qualifiedName` containing `.`.
       let globalFallbackVetoTarget: SymbolDefinition | undefined;
       let resolution: UnqualifiedCallResolution | undefined;
-      if (site.callForm === 'constructor') {
+      if (decision) {
+        resolution = decision.resolution;
+      } else if (site.callForm === 'constructor') {
         // `ns.Type{}` names its type through a namespace import: a type the
         // language will not let that qualifier reach is not found, rather than
         // rediscovered below by its simple name (`namespaceMemberVisible`).
@@ -1143,10 +1154,12 @@ export function emitFreeCallFallback(
           ),
         );
       }
-      const extraTargets = (constructorTypes?.slice(1) ?? []).flatMap((group) => {
-        const picked = constructionTargetOf(group, options, site, scopes, model, workspaceIndex);
-        return picked === undefined ? [] : [picked];
-      });
+      const extraTargets =
+        decision?.additionalTargets ??
+        (constructorTypes?.slice(1) ?? []).flatMap((group) => {
+          const picked = constructionTargetOf(group, options, site, scopes, model, workspaceIndex);
+          return picked === undefined ? [] : [picked];
+        });
       for (const target of new Set([fnDef, ...extraTargets])) {
         const tgtGraphId = resolveDefGraphId(target.filePath, target, nodeLookup);
         if (tgtGraphId === undefined || callerGraphId === undefined) continue;

@@ -3,7 +3,10 @@ import { canonicalName, csharpSystemKeyword, isCsharpReservedTypeKeyword } from 
 import type { CsharpConstructorProjects } from './constructor-projects.js';
 import type { CsharpResolutionConfig } from './resolution-config.js';
 import type { CsharpParsedImport } from './interpret.js';
-import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import type {
+  QualifiedConstructorResult,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
 import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 
@@ -360,7 +363,7 @@ class CsharpConstructorNames {
    * has no known project, its project or one it references has inputs the manifests do not show,
    * or nothing was found while some file's membership is unknown.
    */
-  targets(raw: string, start: NameScope): readonly (readonly SymbolDefinition[])[] | undefined {
+  targets(raw: string, start: NameScope): QualifiedConstructorResult | undefined {
     // A bare name is answered only when a `using static` supplies it; anything else defers.
     const bare = !/[.:]/u.test(raw);
     if (bare && !this.seesStaticImport(start)) return undefined;
@@ -372,9 +375,19 @@ class CsharpConstructorNames {
     const types = new Map<string, readonly SymbolDefinition[]>();
     for (const owner of owners) {
       const bound = this.lookup(raw, start, owner);
+      if (bound === null) {
+        if (!bare) return [];
+        return {
+          resolution: {
+            kind: 'ambiguous',
+            candidateIds: [],
+            candidateSetComplete: false,
+            detail: 'ambiguous imported type',
+          },
+        };
+      }
       if (bare && (!bound?.viaStaticImport || this.nestedElsewhere(raw, bound, owner)))
         return undefined;
-      if (bound === null) return [];
       // One entry per distinct type; compilations that bind the same declarations share it.
       if (bound?.types) types.set(bound.types.map((def) => def.nodeId).join('|'), bound.types);
     }

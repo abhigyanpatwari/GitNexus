@@ -53,3 +53,31 @@ describe('C# nested types imported by a using static in another file', () => {
     expect(calls.targetsOf(`Method:Game/Painter.cs:${caller}#0`)).toEqual(targets);
   });
 });
+
+describe('C# imported constructor name ambiguity', () => {
+  const calls = usePersistedMethodCalls({
+    'Types.cs': `namespace Lib {
+  public class First { public class Cup {} }
+  public class Second { public class Cup {} }
+}
+namespace Other { public class Cup {} }`,
+    'Consumer.cs': `namespace Mixed {
+  using static Lib.First;
+  using Other;
+  public class MixedImports { public object Make() => new Cup(); }
+}
+namespace Statics {
+  using static Lib.First;
+  using static Lib.Second;
+  public class TwoStatics { public object Make() => new Cup(); }
+}`,
+  });
+
+  it.each(['MixedImports', 'TwoStatics'])('refuses CS0104 in %s', (type) => {
+    const caller = `Method:Consumer.cs:${type}.Make#0`;
+    expect(calls.targetsOf(caller)).toEqual([]);
+    expect(calls.outcomes).toContainEqual(
+      expect.objectContaining({ callerId: caller, name: 'Cup', reason: 'member-lookup-ambiguous' }),
+    );
+  });
+});

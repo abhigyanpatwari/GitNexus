@@ -76,7 +76,7 @@ function verdict(
     rawQualifiedName,
   });
   if (!targets) throw new Error(`constructor lookup unexpectedly deferred for ${rawQualifiedName}`);
-  return targets.flat().includes(candidate);
+  return !('resolution' in targets) && targets.flat().includes(candidate);
 }
 
 describe('C#: a qualified constructor only binds a type its written path names', () => {

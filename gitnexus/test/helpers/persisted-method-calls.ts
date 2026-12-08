@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { beforeAll } from 'vitest';
+import type { ResolutionOutcome } from '../../src/core/ingestion/scope-resolution/resolution-outcome.js';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
 import {
   closeLbug,
@@ -13,15 +14,17 @@ import { createTempDir } from './test-db.js';
 /** Snapshot both endpoints from the database, including declarations with no calls. */
 export function usePersistedMethodCalls(files: Record<string, string>) {
   const declarations = new Set<string>();
+  const outcomes: ResolutionOutcome[] = [];
   const calls: { caller: string; target: string }[] = [];
   beforeAll(async () => {
     const temp = await createTempDir();
     try {
       writeFixtureRepo(temp.dbPath, files);
-      const { graph } = await runPipelineFromRepo(temp.dbPath, () => {}, {
+      const { graph, resolutionOutcomes } = await runPipelineFromRepo(temp.dbPath, () => {}, {
         workerPoolSize: 1,
         skipGraphPhases: true,
       });
+      if (resolutionOutcomes) outcomes.push(...resolutionOutcomes);
       await initLbug(path.join(temp.dbPath, 'lbug'), { skipFts: true });
       await loadGraphToLbug(graph, temp.dbPath, path.join(temp.dbPath, 'storage'));
       for (const { id } of await executeQuery('MATCH (n) RETURN n.id AS id')) declarations.add(id);
@@ -40,6 +43,7 @@ export function usePersistedMethodCalls(files: Record<string, string>) {
   }, 120_000);
   return {
     declarations,
+    outcomes,
     targetsOf(caller: string) {
       // A caller that was never persisted must not read as a caller with no calls.
       if (!declarations.has(caller)) throw new Error(`No persisted node ${caller}`);
