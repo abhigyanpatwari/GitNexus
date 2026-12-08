@@ -138,6 +138,32 @@ function extractUriComponentsBuilderPath(
   return null;
 }
 
+const NESTED_RETURN_SCOPES = new Set([
+  'lambda_expression',
+  'method_declaration',
+  'constructor_declaration',
+]);
+
+/** Reads every outer return and declines when another statement may change its builder. */
+function lambdaResults(body: Parser.SyntaxNode, parameter: string): Parser.SyntaxNode[] {
+  if (body.type !== 'block') return [body];
+  const values: Parser.SyntaxNode[] = [];
+  const pending = [body];
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    if (node.type === 'return_statement') {
+      values.push(...node.namedChildren.filter((child) => !child.isExtra));
+      continue;
+    }
+    if (node.type === 'identifier' && node.text === parameter) return [];
+    if (NESTED_RETURN_SCOPES.has(node.type)) {
+      if (node.descendantsOfType('identifier').some((child) => child.text === parameter)) return [];
+      continue;
+    }
+    for (const child of node.namedChildren) pending.push(child);
+  }
+  return values;
+}
+
 /**
  * Resolve a WebClient `uriBuilder -> uriBuilder.path("/api/users/{id}")...build(...)`
  * lambda expression to its path.
@@ -163,13 +189,8 @@ export function extractWebClientUriBuilderLambdaPath(
   }
   if (!paramName) return null;
 
-  let body = node.childForFieldName('body');
+  const body = node.childForFieldName('body');
   if (!body) return null;
-  if (body.type === 'block') {
-    const returnStmt = body.namedChildren.find((c) => c.type === 'return_statement');
-    body = returnStmt?.namedChildren[0] ?? null;
-    if (!body) return null;
-  }
 
   const walkBuilder = (expr: Parser.SyntaxNode, depth = 0): string | null => {
     if (depth > MAX_BUILDER_DEPTH) return null;
@@ -185,8 +206,23 @@ export function extractWebClientUriBuilderLambdaPath(
     return null;
   };
 
-  const resolved = walkBuilder(body);
-  return resolved && resolved.length > 0 ? resolved : null;
+  const [first, ...others] = lambdaResults(body, paramName);
+  const resolved = first && walkBuilder(first);
+  return resolved && others.every((value) => walkBuilder(value) === resolved) ? resolved : null;
+}
+
+const HTTP_URL_SEGMENT_METHODS = new Set([
+  'addPathSegment',
+  'addEncodedPathSegment',
+  'addPathSegments',
+  'addEncodedPathSegments',
+]);
+
+/** Keep a replacement only when OkHttp leaves its encoded spelling intact. */
+function unchangedEncodedPath(value: string | null): string | null {
+  if (!value?.startsWith('/') || /[^A-Za-z0-9._~!$&'()*+,;=:@%/-]/u.test(value)) return null;
+  const dotSegment = /^(?:\.|%2e){1,2}$/i;
+  return value.split('/').some((segment) => dotSegment.test(segment)) ? null : value;
 }
 
 /**
@@ -214,15 +250,10 @@ export function extractOkHttpUrlExpression(
     if (!mObj) return null;
     const base = walkHttpUrlBuilder(mObj, depth + 1);
     if (base === null) return null;
-    if (mName === 'addPathSegment' || mName === 'addEncodedPathSegment') {
-      const seg = resolveFirstArg(cur, resolveArg);
-      return seg === null ? null : appendPath(base, seg);
+    if (mName === 'encodedPath') {
+      return unchangedEncodedPath(resolveFirstArg(cur, resolveArg));
     }
-    if (
-      mName === 'addPathSegments' ||
-      mName === 'addEncodedPathSegments' ||
-      mName === 'encodedPath'
-    ) {
+    if (mName && HTTP_URL_SEGMENT_METHODS.has(mName)) {
       const sub = resolveFirstArg(cur, resolveArg);
       if (sub === null) return null;
       return appendPath(base, sub);
