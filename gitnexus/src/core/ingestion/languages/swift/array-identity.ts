@@ -35,12 +35,10 @@ function hasIndexSubscript(node: SyntaxNode): boolean {
   );
 }
 
-function declarationName(
-  node: SyntaxNode,
-  extension: boolean,
-): ArrayDeclaration['name'] | undefined {
+/** `extension Swift.Array` names the standard type: the compiler keeps the standard
+ * subscript for a written `[T]` binding, so only an unqualified name can displace it. */
+function declarationName(node: SyntaxNode): ArrayDeclaration['name'] | undefined {
   const name = canonicalName(node.childForFieldName('name')?.text ?? '');
-  if (extension && name === 'Swift.Array') return 'Array';
   if (name === 'Array' || name === 'Swift' || name === 'Optional') return name;
   return undefined;
 }
@@ -60,7 +58,7 @@ export function swiftArrayDeclarations(root: SyntaxNode): ArrayDeclaration[] {
     'typealias_declaration',
   ])) {
     const extension = node.childForFieldName('declaration_kind')?.type === 'extension';
-    const name = declarationName(node, extension);
+    const name = declarationName(node);
     if (!name || (extension && !hasIndexSubscript(node))) continue;
     const owner = node.parent;
     declarations.push({

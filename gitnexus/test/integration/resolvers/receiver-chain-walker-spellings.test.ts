@@ -1382,6 +1382,28 @@ print(items.count)
   },
   {
     language: SupportedLanguages.Swift,
+    // Swift 6.4.3 prints user.marker three times: an extension of the standard
+    // `Swift.Array` does not change what a written `[User]` parameter subscripts to.
+    files: {
+      'main.swift': `struct User { func marker() { print("user.marker") } }
+struct Guest { func marker() { print("guest.marker") } }
+extension Swift.Array { subscript(i: UInt8) -> Guest { Guest() } }
+func sugar(_ xs: [User]) { xs[0].marker() }
+func generic(_ xs: Array<User>) { xs[0].marker() }
+func qualified(_ xs: Swift.Array<User>) { xs[0].marker() }
+sugar([User()]); generic([User()]); qualified([User()])
+`,
+    },
+    rows: ['sugar', 'generic', 'qualified'].map((source) => ({
+      language: 'swift',
+      source,
+      member: 'marker',
+      targets: ['Function:main.swift:User.marker#0'],
+      drops: [],
+    })),
+  },
+  {
+    language: SupportedLanguages.Swift,
     files: {
       'main.swift': fs.readFileSync(
         new URL('../../fixtures/lang-resolution/swift-lexical-array/main.swift', import.meta.url),
