@@ -594,6 +594,29 @@ function declarationPrograms(
   return { projectOf, membership, standalone };
 }
 
+function arrayDeclarationPositions(file: ParsedFile): Set<string> {
+  const positions = new Set<string>();
+  for (const { qualifiedName, nameRange } of file.localDefs) {
+    if (qualifiedName === 'Array' && nameRange)
+      positions.add(`${nameRange.startLine}:${nameRange.startCol}`);
+  }
+  return positions;
+}
+
+/** Host scripts are modules even when their embedded program has no export.
+ * Context files keep their own compiler module-detection rules. */
+function hostScriptPositions(
+  facts: DeclarationScope,
+  file: ParsedFile,
+  project: GlobalProject,
+  config: Projects | undefined,
+  hostFiles: ReadonlySet<string> | undefined,
+) {
+  return !hostFiles || hostFiles.has(file.filePath)
+    ? facts.globalNames
+    : declarationPositions(facts, file.filePath, project, config?.nodeWorkspacePackages);
+}
+
 function arrayExtensionProjects(
   files: readonly ParsedFile[],
   programs: ReturnType<typeof declarationPrograms>,
@@ -604,24 +627,13 @@ function arrayExtensionProjects(
   for (const file of files) {
     const facts = declarationScope(file.captureSideChannel);
     if (!facts) continue;
-    const arrays = new Set(
-      file.localDefs.flatMap(({ qualifiedName, nameRange }) =>
-        qualifiedName === 'Array' && nameRange
-          ? [`${nameRange.startLine}:${nameRange.startCol}`]
-          : [],
-      ),
-    );
+    const arrays = arrayDeclarationPositions(file);
     if (!arrays.size) continue;
     const members = programs.membership
       ? programs.membership.get(file)
       : [programs.projectOf(file)];
     for (const project of members ?? []) {
-      // Host scripts are modules even when their embedded program has no export.
-      // Context files keep their own compiler module-detection rules.
-      const positions =
-        !hostFiles || hostFiles.has(file.filePath)
-          ? facts.globalNames
-          : declarationPositions(facts, file.filePath, project, config?.nodeWorkspacePackages);
+      const positions = hostScriptPositions(facts, file, project, config, hostFiles);
       if (positions.some((position) => arrays.has(position))) augmented.add(project);
     }
   }
