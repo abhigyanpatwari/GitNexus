@@ -309,6 +309,35 @@ func overflow(_ t: Single) { t[128].save() }
     ],
   },
   {
+    name: 'integer literal that overflows a narrower overload',
+    files: {
+      'main.swift': `struct Bad { func save() -> String { "bad" } }
+struct Good { func save() -> String { "good" } }
+struct Mixed { subscript(_ i: Int) -> Good { Good() }; subscript(_ i: Int8) -> Bad { Bad() } }
+func wide(_ t: Mixed) -> String { t[200].save() }
+func narrow(_ t: Mixed) -> String { t[100].save() }
+struct Pair { subscript(_ i: Int8) -> Bad { Bad() }; subscript(_ i: UInt8) -> Good { Good() } }
+func ambiguous(_ t: Pair) -> String { t[200].save() }
+print(wide(Mixed()), narrow(Mixed()))
+`,
+    },
+    rows: [
+      {
+        source: 'wide',
+        targets: ['Function:main.swift:Good.save#0'],
+        drops: [],
+        why: 'swiftc prints good: 200 does not fit Int8, but the Int overload wins either way',
+      },
+      {
+        source: 'narrow',
+        targets: ['Function:main.swift:Good.save#0'],
+        drops: [],
+        why: 'swiftc prints good: the Int overload outranks Int8 for a literal',
+      },
+      compilerRejects('ambiguous', 7, 'swiftc: ambiguous use of subscript for Int8 and UInt8'),
+    ],
+  },
+  {
     name: 'scoped imports, re-exports and access to a nominal Array',
     files: {
       'Package.swift': swiftPackage({

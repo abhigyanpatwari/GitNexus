@@ -36,27 +36,27 @@ const NATIVE_INTEGER_WIDTH = new Set<string>(['ia32', 'arm', 'mips', 'mipsel', '
   : 64;
 
 /** Actual argument values matter for Int8 etc. The receiver-chain capture
- *  already proved every index step is an integer literal. Require each written
- *  operand to fit the selected type, and decline more complicated spellings. */
-function integerOperandsFit(type: string, receiver: string): boolean {
+ *  already proved every index step is an integer literal. Report whether each
+ *  written operand fits the selected type, and decline more complicated spellings.
+ *  Overload resolution ignores the range: a literal that overflows the chosen
+ *  overload is an error there, not a reason to pick another one. */
+function integerOperandsFit(type: string, receiver: string): 'fits' | 'overflows' | undefined {
   const match = /^(?:Swift\.)?(U?)Int(8|16|32|64|128)?$/.exec(type);
-  if (match === null) return false;
+  if (match === null) return undefined;
   const bits = Number(match[2] ?? NATIVE_INTEGER_WIDTH) - (match[1] === 'U' ? 0 : 1);
   const limit = 1n << BigInt(bits);
   const brackets = receiver.split('[').slice(1);
-  return (
-    brackets.length !== 0 &&
-    brackets.every((suffix) => {
-      const end = suffix.indexOf(']');
-      if (end < 0) return false;
-      const value = suffix.slice(0, end).trim().replaceAll('_', '');
-      return (
-        value.length <= 130 &&
-        /^(?:\d+|0x[0-9a-f]+|0b[01]+|0o[0-7]+)$/i.test(value) &&
-        BigInt(value) < limit
-      );
-    })
-  );
+  if (brackets.length === 0) return undefined;
+  let fits = true;
+  for (const suffix of brackets) {
+    const end = suffix.indexOf(']');
+    if (end < 0) return undefined;
+    const value = suffix.slice(0, end).trim().replaceAll('_', '');
+    if (value.length > 130 || !/^(?:\d+|0x[0-9a-f]+|0b[01]+|0o[0-7]+)$/i.test(value))
+      return undefined;
+    fits &&= BigInt(value) < limit;
+  }
+  return fits ? 'fits' : 'overflows';
 }
 
 /** An alias may be declared in a sibling file. A subscript written in an
@@ -345,8 +345,10 @@ export function prepareSwiftSubscriptChecks(
       return undefined;
     const simpleOperand = operand.replace(/^Swift\./, '');
     if (simpleOperand === 'String' && !incompleteOwners.has('String')) return 'hidden';
-    if (!integerOperandsFit(operand, receiver)) return undefined;
+    const fit = integerOperandsFit(operand, receiver);
+    if (!fit) return undefined;
     return {
+      overflows: fit === 'overflows',
       declaration,
       signature,
       resultSpelling: resultOf(declaration, signature),
@@ -381,7 +383,8 @@ export function prepareSwiftSubscriptChecks(
       if (!candidate) return undefined;
       if (candidate !== 'hidden') viable.push(candidate);
     }
-    return preferredSubscript(viable);
+    const chosen = preferredSubscript(viable);
+    return chosen?.overflows ? undefined : chosen;
   }
   checks.set(indexes, selectSubscript);
 }
@@ -418,6 +421,7 @@ function preferredSubscript(viable: readonly RankedSubscript[]): RankedSubscript
 
 interface RankedSubscript {
   readonly declaration: SymbolDefinition;
+  readonly overflows: boolean;
   readonly resultSpelling?: string;
   readonly resultScope?: ScopeId;
   readonly signature: SwiftIndexSignature;
