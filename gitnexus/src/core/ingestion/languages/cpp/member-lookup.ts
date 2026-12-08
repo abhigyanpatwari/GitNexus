@@ -155,12 +155,8 @@ function anchorQualifiedMember(
   if (!cppImplicitObjectFacts(def.filePath)) return;
   const receiver = cppMethodObject(def);
   const id = lookup.get(key(receiverShapeTag(shape, receiver?.cv.includes('const') === true)));
-  const declaration = id && graph.getNode(id)?.properties;
-  if (
-    declaration &&
-    declaration.startLine !== undefined &&
-    typeof declaration.startColumn === 'number'
-  ) {
+  const declaration = id ? graph.getNode(id)?.properties : undefined;
+  if (declaration?.startLine !== undefined && typeof declaration.startColumn === 'number') {
     def.graphPosition = { startLine: declaration.startLine + 1, startCol: declaration.startColumn };
   }
 }
