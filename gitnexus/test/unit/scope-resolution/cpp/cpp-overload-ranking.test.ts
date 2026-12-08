@@ -643,6 +643,44 @@ describe('C++ qualification conversion through pointer levels ([conv.qual], g++ 
   });
 });
 
+describe('C++ reference to a pointer prefers the least qualified pointer (g++ -std=c++20)', () => {
+  const cls = (written: string) => classifyCppParameterType('int', '', `${written} p`);
+  // g++ picks the first listed overload of every pair below for the given argument.
+  const pick = (
+    arg: string,
+    params: readonly string[],
+    category?: 'lvalue' | 'rvalue',
+    pointerCv?: 'const',
+  ): readonly string[] => {
+    const defs = params.map((written, i) => mkDef(`f:${i}`, ['int'], [cls(written)]));
+    const argClass = {
+      ...cls(arg),
+      ...(category === undefined ? {} : { valueCategory: category }),
+      ...(pointerCv === undefined ? {} : { pointerCv }),
+    };
+    return narrowOverloadCandidates(defs, 1, ['int'], {
+      argumentTypeClasses: [argClass],
+      conversionRankFn: cppConversionRank,
+    }).map((d) => d.nodeId);
+  };
+
+  it('ranks the exact pointer reference ahead of a reference to a const pointer', () => {
+    expect(pick('int*', ['int*&', 'int* const&'], 'lvalue')).toEqual(['f:0']);
+    expect(pick('const int*', ['const int*&', 'const int* const&'], 'lvalue')).toEqual(['f:0']);
+    expect(pick('int*', ['int* const&', 'int* const volatile&'], 'lvalue')).toEqual(['f:0']);
+    expect(pick('int*', ['int*&&', 'int* const&&'], 'rvalue')).toEqual(['f:0']);
+  });
+
+  it('keeps the reference to a const pointer when the argument is a const pointer', () => {
+    // A declared `int* const` variable records the qualifier of the pointer itself.
+    expect(pick('int*', ['int*&', 'int* const&'], 'lvalue', 'const')).toEqual(['f:1']);
+  });
+
+  it('does not guess between the two references when the value category is unknown', () => {
+    expect(pick('int*', ['int*&', 'int* const&'])).toEqual(['f:0', 'f:1']);
+  });
+});
+
 describe('C++ reference binding by value category (g++ -std=c++20)', () => {
   const rvalueRef = (base: string, cv: 'none' | 'const' = 'none'): ParameterTypeClass => ({
     base,

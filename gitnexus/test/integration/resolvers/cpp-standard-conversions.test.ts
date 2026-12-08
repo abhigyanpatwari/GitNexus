@@ -219,6 +219,33 @@ int pick(double) { return 2; }
 int pick(...) { return 3; }
 int promoted(short s) { return pick(s); }`,
   },
+  {
+    name: 'reference to a pointer, exact over const pointer',
+    caller: 'caller',
+    callee: 'pick',
+    line: 1,
+    source: `int pick(int*&) { return 1; }
+int pick(int* const&) { return 2; }
+int caller(int* p) { return pick(p); }`,
+  },
+  {
+    name: 'reference to a pointer to const, exact over const pointer',
+    caller: 'caller',
+    callee: 'pick',
+    line: 1,
+    source: `int pick(const int*&) { return 1; }
+int pick(const int* const&) { return 2; }
+int caller(const int* p) { return pick(p); }`,
+  },
+  {
+    name: 'reference to a const pointer, fewer qualifiers added',
+    caller: 'caller',
+    callee: 'pick',
+    line: 1,
+    source: `int pick(int* const&) { return 1; }
+int pick(int* const volatile&) { return 2; }
+int caller(int* p) { return pick(p); }`,
+  },
 ];
 describe.each(programs)('$name', ({ source, caller, callee, line }) => {
   const fixture = useFixture('cpp-standard-conversion', { 'case.cpp': source });

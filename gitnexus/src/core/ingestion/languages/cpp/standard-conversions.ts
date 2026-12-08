@@ -30,12 +30,22 @@ function pointedCv(shape?: Shape) {
   return shape?.pointerDepth === 1 && shape.cvLevels ? { ...shape, cv: shape.cvLevels[0] } : shape;
 }
 
-/** Whether a pointer argument can initialize a reference to the pointer parameter. */
-function pointerReferenceBinds(arg: Shape, param: Shape, ref: string, cost: number): boolean {
+/** A bare qualified scalar slot, enough for `cvConversionCost` to price the qualifiers of a pointer itself. */
+function qualifierSlot(cv: Cv): Shape {
+  return { base: 'int', cv, indirection: 'lvalue-ref', pointerDepth: 0 };
+}
+
+/**
+ * The cost of binding a pointer argument to a reference to the pointer parameter:
+ * Infinity when it cannot bind, else the pointee cost plus 0.25 per qualifier the
+ * referenced pointer gains. `int* const&` is a worse binding than `int*&`.
+ */
+function pointerReferenceCost(arg: Shape, param: Shape, ref: string, cost: number): number {
   const sourceCv = arg.pointerCv ?? 'none';
   const targetCv = referenceCv(param);
-  if (!cvIncludes(targetCv, sourceCv)) return false;
-  return !(ref === 'lvalue-ref' && targetCv !== 'const' && cost > 0);
+  if (!cvIncludes(targetCv, sourceCv)) return Infinity;
+  if (ref === 'lvalue-ref' && targetCv !== 'const' && cost > 0) return Infinity;
+  return Math.min(cost + cvConversionCost(qualifierSlot(sourceCv), qualifierSlot(targetCv)), 0.75);
 }
 
 function referenceBindingRank(arg: Shape, param: Shape, ref: string, cost: number): number {
@@ -56,10 +66,8 @@ function sameTypeBindingRank(arg?: Shape, param?: Shape): number {
   if (!arg || !param) return cost;
   const ref = referenceKind(param);
   if (ref !== 'rvalue-ref' && ref !== 'lvalue-ref') return cost;
-  if (isCppPointerTypeClass(param) && !pointerReferenceBinds(arg, param, ref, cost)) {
-    return Infinity;
-  }
-  return referenceBindingRank(arg, param, ref, cost);
+  const bound = isCppPointerTypeClass(param) ? pointerReferenceCost(arg, param, ref, cost) : cost;
+  return Number.isFinite(bound) ? referenceBindingRank(arg, param, ref, bound) : Infinity;
 }
 
 function cvIncludes(to: Cv, from: Cv): boolean {
