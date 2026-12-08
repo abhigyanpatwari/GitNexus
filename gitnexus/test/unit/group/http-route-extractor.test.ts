@@ -5272,6 +5272,23 @@ async def standalone():
         ).toEqual([['http::POST::/api/orders', 'send']]);
       });
 
+      it('gives a request written with a fragment the method and function of its route', async () => {
+        const source = [
+          'export async function save(body: string) {',
+          "  return fetch('/api/orders#top', { method: 'POST', body });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'fragment-plain',
+            source,
+            [['/api/orders', 'fetch-url-match|via:uid-save']],
+            [['uid-save', 'save', 0, 2]],
+          ),
+        ).toEqual([['http::POST::/api/orders', 'save']]);
+      });
+
       it('leaves an edge that names no base to the requests written with its path', async () => {
         // No base path in this file: `CDN` and `HOST` are origins, and the edges
         // come from the requests written in full, as before.

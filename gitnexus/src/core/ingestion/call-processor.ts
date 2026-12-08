@@ -23,11 +23,7 @@ import { yieldToEventLoop } from './utils/event-loop.js';
 import type { ExtractedRoute, ExtractedFetchCall } from './workers/parse-worker.js';
 import type { ExtractedDecoratorRoute } from './workers/parse-worker.js';
 import type { LanguageProvider, RouteHookConfig } from './language-provider.js';
-import {
-  normalizeFetchSiteURL,
-  normalizeFetchURL,
-  routeMatches,
-} from './route-extractors/nextjs.js';
+import { normalizeFetchURL, routeMatches } from './route-extractors/nextjs.js';
 import {
   isTestRouteFile,
   normalizeExtractedRoutePath,
@@ -1072,7 +1068,7 @@ export const processNextjsFetchRoutes = (
     routeCountByFile.set(filePath, (routeCountByFile.get(filePath) ?? 0) + requests);
   const sites = new Map<number, { filePath: string; routes: Set<string> }>();
   for (const call of fetchCalls) {
-    const normalized = normalizeFetchSiteURL(call.fetchURL, call.underBase !== undefined);
+    const normalized = normalizeFetchURL(call.fetchURL);
     if (!normalized) continue;
     const keys = routeKeysForRequest(call, normalized, routeUrlToKeys, mounts);
     keysByCall.set(call, keys);

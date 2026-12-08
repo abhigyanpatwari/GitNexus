@@ -249,6 +249,16 @@ describe('FETCHES consumer attribution (#3644)', () => {
     });
   });
 
+  it('links a request written with a fragment to the route it reaches', () => {
+    const graph = createKnowledgeGraph();
+
+    processNextjsFetchRoutes(graph, [site(3, FILE, '/api/repos#top')], REPOS);
+
+    expect([...graph.iterRelationshipsByType('FETCHES')].map((r) => r.targetId)).toEqual([
+      'Route:GET /api/repos',
+    ]);
+  });
+
   it('counts nothing for a request that matches no route', () => {
     for (const unserved of [
       site(8, FILE, '/api/unserved'),

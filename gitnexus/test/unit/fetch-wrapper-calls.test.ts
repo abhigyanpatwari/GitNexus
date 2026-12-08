@@ -18,9 +18,10 @@ const grammars = [
   ['TSX', TypeScript.tsx, typescriptProvider],
 ] as const;
 
-it('preserves written fragments at every index when mapping wrapper URLs', () => {
-  const urls = ['/first#one', '/second#two'];
-  expect(urls.map(normalizeFetchURL)).toEqual(urls);
+// A request never sends its fragment, so `/first#one` reaches the route `/first`, at every index.
+it('drops the written fragment at every index when mapping wrapper URLs', () => {
+  const urls = ['/first#one', '/second#two', '/third?q=1#three'];
+  expect(urls.map(normalizeFetchURL)).toEqual(['/first', '/second', '/third']);
 });
 
 function harness(grammar: (typeof grammars)[number][1], provider: (typeof grammars)[number][2]) {

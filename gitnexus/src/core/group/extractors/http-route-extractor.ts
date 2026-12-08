@@ -407,7 +407,8 @@ function normalizeConsumerPath(url: string): string | null {
       pathOnly = templated.replace(/^https?:\/\/[^/]+/i, '');
     }
   }
-  pathOnly = restoreConsumerParamSentinel(pathOnly);
+  // A request never sends its fragment (the `URL` branch above already drops it).
+  pathOnly = restoreConsumerParamSentinel(pathOnly).split('#', 1)[0];
   const normalized = normalizeHttpPath(pathOnly || '/');
   const segments = normalized
     .split('/')
