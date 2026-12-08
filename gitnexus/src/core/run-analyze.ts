@@ -4160,8 +4160,12 @@ async function runFullAnalysisInner(
     // Once an index has recorded digests, keep computing them: removing the
     // last group member or resolution config would otherwise compare every
     // candidate against nothing and discard the baseline a later restore needs.
-    const { collectResolutionConfigReads, collectResolutionGroupFiles, hasResolutionGroups } =
-      await import('./incremental/resolution-groups.js');
+    const {
+      collectResolutionConfigReadFiles,
+      collectResolutionConfigReads,
+      collectResolutionGroupFiles,
+      hasResolutionGroups,
+    } = await import('./incremental/resolution-groups.js');
     const currentRowDigests =
       hasResolutionGroups(allFilePaths) || existingMeta?.fileRowDigests !== undefined
         ? computeFileRowDigests(pipelineResult.graph)
@@ -4210,11 +4214,10 @@ async function runFullAnalysisInner(
       const rewriteCandidates = new Set<string>();
       const changedConfigurationFiles = [...hashDiff.toWrite, ...hashDiff.deleted];
       const configReads = await collectResolutionConfigReads(repoPath, changedConfigurationFiles);
-      for (const filePath of collectResolutionGroupFiles(
-        changedConfigurationFiles,
-        allFilePaths,
-        configReads,
-      )) {
+      for (const filePath of [
+        ...collectResolutionGroupFiles(changedConfigurationFiles, allFilePaths),
+        ...collectResolutionConfigReadFiles(changedConfigurationFiles, allFilePaths, configReads),
+      ]) {
         if (!writableFiles.has(filePath)) rewriteCandidates.add(filePath);
       }
       const dirtyStartedAt = existingMeta!.incrementalInProgress?.startedAt ?? Date.now();

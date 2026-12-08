@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  collectResolutionConfigReadFiles,
   collectResolutionConfigReads,
   collectResolutionGroupFiles,
   hasResolutionGroups,
@@ -180,13 +181,11 @@ describe('incremental resolution groups', () => {
       const reads = new Map(
         ['typescript', 'javascript', 'vue'].map((id) => [id, new Set(['settings/aliases.json'])]),
       );
-      expect(collectResolutionGroupFiles(['settings/aliases.json'], repo, reads)).toEqual(
-        new Set(jsFamily),
-      );
-      expect(collectResolutionGroupFiles(['settings/other.json'], repo, reads)).toEqual(new Set());
-      expect(collectResolutionGroupFiles(['settings\\aliases.json'], repo, reads)).toEqual(
-        new Set(jsFamily),
-      );
+      const candidates = (changed: string) =>
+        collectResolutionConfigReadFiles([changed], repo, reads);
+      expect(candidates('settings/aliases.json')).toEqual(new Set(jsFamily));
+      expect(candidates('settings/other.json')).toEqual(new Set());
+      expect(candidates('settings\\aliases.json')).toEqual(new Set(jsFamily));
     });
 
     it.each([
