@@ -327,3 +327,36 @@ export function jsFromOmittedFirstJsDoc({ other }, { address }) {
     expect(callTargets('jsFromOmittedFirstJsDoc')).toEqual([]);
   });
 });
+
+describe('destructured carrier identity', () => {
+  const result = useFixture('destructured-params', {
+    'collision.ts': `
+export class RealArg { ping() { return 'real-arg'; } }
+export class CarrierLeaf { ping() { return 'carrier-leaf'; } }
+export class CarrierBox { item = new CarrierLeaf(); ping() { return 'carrier-box'; } }
+export function collision(__destruct_param_0: RealArg, {item}: CarrierBox) { return [__destruct_param_0.ping(),item.ping()]; }
+`,
+    'arrow-collision.js': `
+export class JsReal { ping() { return 'param'; } }
+export class JsChild { ping() { return 'child'; } }
+export class JsBox { item = new JsChild(); ping() { return 'box'; } }
+/**
+ * @param {JsReal} __destruct_param_0
+ * @param {JsBox} box
+ */
+export const arrowCollision = (__destruct_param_0, {item: local}) => [__destruct_param_0.ping(), local.ping()];
+`,
+  });
+
+  it.each([
+    ['collision', 'collision.ts', 'RealArg', 'CarrierLeaf'],
+    ['arrowCollision', 'arrow-collision.js', 'JsReal', 'JsChild'],
+  ])('keeps the explicit parameter and field targets in %s', (caller, file, parameter, field) => {
+    const targets = getRelationships(result(), 'CALLS')
+      .filter((edge) => edge.source === caller && edge.rel.targetId.startsWith('Method:'))
+      .map((edge) => edge.rel.targetId);
+    expect(new Set(targets)).toEqual(
+      new Set([parameter, field].map((owner) => `Method:${file}:${owner}.ping#0`)),
+    );
+  });
+});

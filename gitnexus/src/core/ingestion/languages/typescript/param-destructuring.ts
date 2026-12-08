@@ -16,7 +16,8 @@ import { reducesToContainedType } from './interpret.js';
 
 /** Caps pattern recursion so paths stay within `COMPOUND_RECEIVER_MAX_DEPTH` (8). */
 const MAX_DESTRUCTURE_DEPTH = 6;
-const SYNTHETIC_PARAM_PREFIX = '__destruct_param_';
+// A colon cannot occur in a source identifier, even via a Unicode escape.
+const SYNTHETIC_PARAM_PREFIX = '__destruct_param_:';
 
 const UNINFORMATIVE_DESTRUCTURE_TYPES: ReadonlySet<string> = new Set([
   '',
@@ -216,7 +217,7 @@ export function emitDirectParamBinding(
   });
 }
 
-/** Emit the carrier-head binding (`__destruct_param_<idx> -> carrierType`). */
+/** Emit the carrier-head binding (`__destruct_param_:<idx> -> carrierType`). */
 export function emitCarrierHead(
   paramIndex: number,
   carrierType: string,
@@ -268,7 +269,7 @@ function emitCarrierLeaf(
 }
 
 /**
- * Emit a synthetic parameter carrier (`__destruct_param_<index>`) plus
+ * Emit a synthetic parameter carrier (`__destruct_param_:<index>`) plus
  * `@type-binding.destructured` path bindings for each `field`.
  */
 export function emitCarrierGroup(

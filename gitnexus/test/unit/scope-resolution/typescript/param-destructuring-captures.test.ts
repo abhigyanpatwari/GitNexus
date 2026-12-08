@@ -21,7 +21,7 @@ describe('TS destructured parameter capture synthesis', () => {
     `;
     const bindings = typeBindings(emitTsScopeCaptures(src, 'sample.ts'));
     expect(bindings).toContainEqual({
-      name: '__destruct_param_0',
+      name: '__destruct_param_:0',
       type: 'User',
       parameter: true,
       destructured: false,
@@ -29,13 +29,13 @@ describe('TS destructured parameter capture synthesis', () => {
     });
     expect(bindings).toContainEqual({
       name: 'address',
-      type: '__destruct_param_0.address',
+      type: '__destruct_param_:0.address',
       parameter: true,
       destructured: true,
       constructor: false,
     });
     expect(bindings).toContainEqual({
-      name: '__destruct_param_1',
+      name: '__destruct_param_:1',
       type: 'Outer',
       parameter: true,
       destructured: false,
@@ -43,7 +43,7 @@ describe('TS destructured parameter capture synthesis', () => {
     });
     expect(bindings).toContainEqual({
       name: 'city',
-      type: '__destruct_param_1.profile.city',
+      type: '__destruct_param_:1.profile.city',
       parameter: true,
       destructured: true,
       constructor: false,
@@ -76,14 +76,14 @@ describe('TS destructured parameter capture synthesis', () => {
     expect(bindings.some((b) => ['a', 'b', 'c', 'd'].includes(b.name))).toBe(false);
     expect(bindings.filter((b) => b.name === 'address')).toHaveLength(2);
     expect(bindings).toContainEqual({
-      name: '__destruct_param_0',
+      name: '__destruct_param_:0',
       type: 'User',
       parameter: true,
       destructured: false,
       constructor: false,
     });
     expect(bindings).toContainEqual({
-      name: '__destruct_param_1',
+      name: '__destruct_param_:1',
       type: 'Profile',
       parameter: true,
       destructured: false,
@@ -124,7 +124,7 @@ describe('TS destructured parameter capture synthesis', () => {
       constructor: false,
     });
     expect(bindings).toContainEqual({
-      name: '__destruct_param_0',
+      name: '__destruct_param_:0',
       type: 'Holder',
       parameter: true,
       destructured: false,
@@ -132,7 +132,7 @@ describe('TS destructured parameter capture synthesis', () => {
     });
     expect(bindings).toContainEqual({
       name: 'item',
-      type: '__destruct_param_0.item',
+      type: '__destruct_param_:0.item',
       parameter: true,
       destructured: true,
       constructor: false,
@@ -184,7 +184,7 @@ describe('TS destructured parameter capture synthesis', () => {
       constructor: false,
     });
     expect(bindings).toContainEqual({
-      name: '__destruct_param_0',
+      name: '__destruct_param_:0',
       type: 'OuterCtor',
       parameter: true,
       destructured: false,
@@ -192,7 +192,7 @@ describe('TS destructured parameter capture synthesis', () => {
     });
     expect(bindings).toContainEqual({
       name: 'z',
-      type: '__destruct_param_0.z',
+      type: '__destruct_param_:0.z',
       parameter: true,
       destructured: true,
       constructor: false,
@@ -280,7 +280,7 @@ describe('JS JSDoc & default destructured parameter capture synthesis', () => {
     });
     expect(bindings).toContainEqual({
       name: 'city',
-      type: '__destruct_param_0.city',
+      type: '__destruct_param_:0.city',
       parameter: true,
       destructured: true,
       constructor: false,
