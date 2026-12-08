@@ -579,6 +579,10 @@
     "captureGroups": 34,
     "digest": "474a7bac44ce6026b3cb4489d8d3d8e359959c32f43a10b32e006a1869ff0995"
   },
+  "php-untyped-takeover/app.php": {
+    "captureGroups": 63,
+    "digest": "2803ea14e9e11dcc763c07a5dcbe0ed893f054a940d96b96a732daea516fdd7c"
+  },
   "php-use-function-const/app/Config/constants.php": {
     "captureGroups": 3,
     "digest": "f140ba6989fa70597842fb7f3115563a863c8542adcd4a5dac9ee79d6f0e3afc"

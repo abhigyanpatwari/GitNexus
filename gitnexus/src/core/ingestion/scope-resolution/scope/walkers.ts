@@ -634,32 +634,21 @@ export function findReceiverTypeBinding(
 }
 
 /**
- * The scope that stopped the receiver walk for `receiverName` ONLY because it
- * lists the name in `Scope.lexicalNames` and gives it no type: an untyped
- * parameter, local, catch or pattern variable (DART-11).
- *
- * `findReceiverTypeBinding` already honours that stop. The shared claim walk
- * treats a lexical name as ownership, so it returns `undefined` there instead
- * of climbing to an enclosing scope's binding of the same spelling, and it
- * skips the namespace and workspace fallbacks. What `undefined` cannot say is
- * WHY. This answers it, so a caller can record the decline instead of letting
- * a later, name-only route treat the site as an ordinary miss.
- *
- * Deliberately narrow. Returns `undefined` when the owning scope also carries
- * a type, a value binding or an import for the name (those are answers, not
- * stops), and when explicit name claims decide the name: claims are the
- * provider's own ownership model and govern instead of `lexicalNames`.
- * `scope.bindings` is never read as a binder signal on its own, because it
- * also holds imports, classes and functions.
+ * Identify the lexical binder responsible for an unresolved receiver. The
+ * member pass can also supply a value whose class it already tried to resolve.
+ * Compare that fact to the winning write so earlier or outer bindings cannot
+ * turn an ordinary missing member into an untyped-receiver refusal.
  */
 export function findUntypedReceiverBinder(
   startScope: ScopeId,
   receiverName: string,
   scopes: ScopeResolutionIndexes,
   options?: NameLookupOptions,
+  unresolvedValue?: TypeRef,
 ): Scope | undefined {
   const claim = lookupNameClaim(startScope, receiverName, scopes, options);
   const scope = claim.scope;
+  if (claim.fromTakeover && claim.typeBinding === unresolvedValue) return scope;
   const localCallable =
     claim.bindings.length > 0 &&
     claim.bindings.every(
