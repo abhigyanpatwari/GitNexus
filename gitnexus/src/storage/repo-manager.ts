@@ -15,7 +15,7 @@
  */
 
 import fs from 'fs/promises';
-import type { FileHandle } from 'fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { realpathSync } from 'fs';
 import path from 'path';
 import {
