@@ -1141,14 +1141,13 @@ describe('C#: isGlobalNameFallbackPlausible', () => {
     ).toBe(false);
   });
 
-  it('allows a type path that is not a declared namespace (`using static T;`)', () => {
+  it('never refuses a nested type: no import is needed, since it can also be inherited', () => {
     const nested = mkType('Lib/Outer.cs', 'Nested', 'Vendor', 'Outer');
+    const resolutionConfig = config({ declaredNamespaces: ['Vendor'] });
+    // The outcome does not depend on `using static` or on any import, so it proves neither.
+    expect(plausible(mkCaller('App/Caller.cs'), nested, resolutionConfig)).toBe(true);
     expect(
-      plausible(
-        mkCaller('App/Caller.cs', [nsImport('Vendor.Outer')]),
-        nested,
-        config({ declaredNamespaces: ['Vendor'] }),
-      ),
+      plausible(mkCaller('App/Caller.cs', [nsImport('Vendor.Outer')]), nested, resolutionConfig),
     ).toBe(true);
   });
 
@@ -1237,14 +1236,17 @@ describe('C#: isGlobalNameFallbackPlausible', () => {
     );
   });
 
-  it('lets a `global using static T;` reach types nested under T only', () => {
+  it('does not let a `global using static T;` expose a top-level type of the namespace of T', () => {
+    // Roslyn: a static import exposes the members of T, never a sibling top-level type.
     const resolutionConfig = config({
       imports: { 'App/P.cs': [{ target: 'Vendor.Proto.Outer', static: true }] },
     });
-    const nested = mkType('Lib/Outer.cs', 'Nested', 'Vendor.Proto', 'Outer');
-    expect(plausible(mkCaller('App/P.cs'), nested, resolutionConfig)).toBe(true);
     expect(plausible(mkCaller('App/P.cs'), color, resolutionConfig)).toBe(false);
     const unrelated = mkType('Lib/X.cs', 'X', 'Other');
     expect(plausible(mkCaller('App/P.cs'), unrelated, resolutionConfig)).toBe(false);
+    // A nested type is outside this check, so the static import is not what keeps it.
+    const nested = mkType('Lib/Outer.cs', 'Nested', 'Vendor.Proto', 'Outer');
+    expect(plausible(mkCaller('App/P.cs'), nested, config())).toBe(true);
+    expect(plausible(mkCaller('App/P.cs'), nested, resolutionConfig)).toBe(true);
   });
 });
