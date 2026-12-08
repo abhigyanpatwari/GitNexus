@@ -103,6 +103,9 @@ export const goScopeResolver: ScopeResolver = {
 
   isSuperReceiver: () => false,
 
+  // Go selectors use the declared method set. Once the owner and its
+  // embedded members have been checked, a subtype cannot supply the call.
+  resolveMissingReceiverMembersFromSubtypes: () => 'suppress',
   fieldFallbackOnMethodLookup: false,
   hoistTypeBindingsToModule: true,
   propagatesReturnTypesAcrossImports: true,
