@@ -306,10 +306,11 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
   if (splits[0]?.skipped) return splits;
   const state: JumpState = {};
   for (const held of arms) {
-    if (!interruptibleArm(held.branch)) continue;
-    const guarded = guardedBindingArm(held.branch.arms[held.index]!, declaration);
+    const arm = held.branch.arms[held.index];
+    if (!arm || !interruptibleArm(held.branch)) continue;
+    const guarded = guardedBindingArm(arm, declaration);
     if (guarded?.skipped) return [guarded];
-    splits.push(guarded ?? parameterStatementArm(owner, held, declaration, name, state));
+    splits.push(guarded ?? parameterStatementArm(owner, held, arm, declaration, name, state));
   }
   return splits;
 }
@@ -359,6 +360,7 @@ function jumpContinuation(
 function parameterStatementArm(
   owner: Region,
   held: HeldArm,
+  arm: SyntaxNode,
   declaration: SyntaxNode,
   name: string,
   state: JumpState,
@@ -369,7 +371,7 @@ function parameterStatementArm(
     jump === undefined && branch.exhaustive ? settlingAssignments(owner, branch, name) : undefined;
   const loopsFrom = loopFrom(owner, branch, name, jump);
   return {
-    arm: branch.arms[index]!,
+    arm,
     join: branch.join,
     followed: index < branch.arms.length - 1,
     ...jumpContinuation(branch, jump, state),
@@ -397,7 +399,8 @@ function loopFrom(
   )
     return undefined;
   if (branch.reentry === undefined) {
-    const body = branch.arms[0]!;
+    const body = branch.arms[0];
+    if (!body) return undefined;
     const exits = terminalJumps(body);
     const loop = body.parent;
     const repeats = !exits || exits.has('continue');
@@ -472,8 +475,8 @@ function terminalJumps(block: SyntaxNode | null): ReadonlySet<Jump> | undefined 
 function terminalExits(block: SyntaxNode): ReadonlySet<Jump> | undefined {
   const pending = [block];
   const exits = new Set<Jump>();
-  while (pending.length > 0) {
-    const statements = pending.pop()!.namedChildren.filter((node) => node.type !== 'comment');
+  for (let suite = pending.pop(); suite !== undefined; suite = pending.pop()) {
+    const statements = suite.namedChildren.filter((node) => node.type !== 'comment');
     const last = statements.pop();
     if (!last) return undefined;
     collectEarlierLoopJumps(statements, exits);
@@ -747,7 +750,8 @@ function withArmsOf(node: SyntaxNode, branch: BranchFactory): HeldBranches {
 function interruptibleArm(branch: Branch): boolean {
   if (!branch.manager) return true;
   if (branch.interruptible !== undefined) return branch.interruptible;
-  const body = branch.arms[0]!;
+  const body = branch.arms[0];
+  if (!body) return false;
   if (suppressesExceptions(branch.manager)) {
     branch.interruptible = true;
   } else {
@@ -784,21 +788,19 @@ function tryArmsOf(node: SyntaxNode, branch: BranchFactory): HeldBranches {
   const orElse = node.namedChildren.find((clause) => clause.type === 'else_clause');
   const final = node.namedChildren.find((clause) => clause.type === 'finally_clause');
   const body = node.childForFieldName('body');
-  const held: Array<readonly [SyntaxNode, HeldArm]> =
-    body === null
-      ? []
-      : branch([body], node, false, {
-          kind: 'try',
-          handlers,
-          ...(orElse === undefined ? {} : { orElse }),
-          ...(final === undefined ? {} : { final }),
-        });
   const finalOf = final === undefined ? {} : { final };
+  const options = {
+    kind: 'try' as const,
+    handlers,
+    ...(orElse === undefined ? {} : { orElse }),
+    ...finalOf,
+  };
+  const held = body === null ? [] : branch([body], node, false, options);
   const arms = orElse === undefined ? handlers : [...handlers, orElse];
   const last = handlers.at(-1);
   if (last === undefined) return held;
   if (!handlers.some(isExceptGroupHandler))
-    return [...held, ...branch(arms, arms.at(-1)!, false, finalOf)];
+    return [...held, ...branch(arms, orElse ?? last, false, finalOf)];
   // Every `except*` handler that matches part of an exception group runs,
   // in order: each is a branch of its own, joined at its end. The `else`
   // still never runs after any of them, so together they are one arm.

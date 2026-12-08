@@ -12,7 +12,8 @@ function underManager(uses: number): string {
 }
 
 function wildcardReads(size: number): number {
-  const offset = Object.getOwnPropertyDescriptor(prototype, 'startIndex')!.get!;
+  const offset = Object.getOwnPropertyDescriptor(prototype, 'startIndex')?.get;
+  if (!offset) throw new Error('Missing tree-sitter startIndex getter');
   let reads = 0;
   const spy = vi.spyOn(prototype, 'startIndex', 'get').mockImplementation(function (
     this: Parser.SyntaxNode,

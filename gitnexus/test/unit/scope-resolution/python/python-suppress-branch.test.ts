@@ -368,12 +368,14 @@ def f(l: A, c):
     l.m()
 `;
     const lines = source.split('\n');
-    const headerIndex = lines.indexOf('    while c:');
-    const tailIndex = lines.lastIndexOf(`        ${tail}`);
+    const loopHeader = '    while c:';
+    const headerIndex = lines.indexOf(loopHeader);
+    const tailLine = `        ${tail}`;
+    const tailIndex = lines.lastIndexOf(tailLine);
     // A resumed takeover starts at the end of its captured node. The loop
     // keyword and the body's last statement end at distinct coordinates.
-    const top = `${headerIndex + 1}:${lines[headerIndex]!.indexOf('while') + 'while'.length}`;
-    const join = `${tailIndex + 1}:${lines[tailIndex]!.length}`;
+    const top = `${headerIndex + 1}:${loopHeader.indexOf('while') + 'while'.length}`;
+    const join = `${tailIndex + 1}:${tailLine.length}`;
     const starts = emitPythonScopeCaptures(source, 'jump.py')
       .filter((match) => match['@type-binding.untyped'] !== undefined)
       .flatMap((match) => {

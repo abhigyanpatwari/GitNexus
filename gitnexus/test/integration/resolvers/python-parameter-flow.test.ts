@@ -70,7 +70,7 @@ describe('Python parameter receivers on reachable paths', () => {
         outcome.kind === 'suppressed' &&
         outcome.filePath === 'app.py' &&
         outcome.range.startLine === use + 1 &&
-        outcome.range.startCol === lines[use]!.indexOf('p.mark()') &&
+        outcome.range.startCol === lines[use]?.indexOf('p.mark()') &&
         outcome.name === 'mark' &&
         outcome.siteKind === 'call',
     );

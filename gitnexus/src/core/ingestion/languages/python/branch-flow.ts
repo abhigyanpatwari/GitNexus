@@ -215,8 +215,11 @@ function captureItems(
     if (part.type !== 'case_pattern') return undefined;
     if (part.text === '_') continue;
     const dotted = part.firstNamedChild;
-    if (dotted?.type !== 'dotted_name' || dotted.namedChildCount !== 1) return undefined;
-    captures.set(dotted.firstNamedChild!.id, items[index]!);
+    const name = dotted?.firstNamedChild;
+    const item = items[index];
+    if (!name || !item || dotted?.type !== 'dotted_name' || dotted.namedChildCount !== 1)
+      return undefined;
+    captures.set(name.id, item);
   }
   return captures;
 }
@@ -415,8 +418,8 @@ function literalRange(iterable: SyntaxNode): LiteralRange | undefined {
   )
     return undefined;
   const [start, stop, step = 1] = numbers.length === 1 ? [0, ...numbers] : numbers;
-  if (step === 0 || start! >= stop!) return undefined;
-  return { first: start!, single: start! + step >= stop! };
+  if (start === undefined || stop === undefined || step === 0 || start >= stop) return undefined;
+  return { first: start, single: start + step >= stop };
 }
 
 /** A later iteration cannot enter a leading `if i == first` for the builtin
