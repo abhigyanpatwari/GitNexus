@@ -199,6 +199,26 @@ int main() { return caller(nullptr) != 1; }`,
 int take(...) { return 2; }
 int wide() { return take(2147483648); }`,
   },
+  {
+    name: 'float promotion',
+    caller: 'promoted',
+    callee: 'pick',
+    line: 1,
+    source: `int pick(double) { return 1; }
+int pick(int) { return 2; }
+int pick(...) { return 3; }
+int promoted(float f) { return pick(f); }`,
+  },
+  {
+    name: 'short promotion',
+    caller: 'promoted',
+    callee: 'pick',
+    line: 1,
+    source: `int pick(int) { return 1; }
+int pick(double) { return 2; }
+int pick(...) { return 3; }
+int promoted(short s) { return pick(s); }`,
+  },
 ];
 describe.each(programs)('$name', ({ source, caller, callee, line }) => {
   const fixture = useFixture('cpp-standard-conversion', { 'case.cpp': source });
