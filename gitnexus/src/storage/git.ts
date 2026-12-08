@@ -1206,7 +1206,7 @@ function applyIndexLine(state: DiffParseState, line: string): void {
 function applyPlusPlusPlus(state: DiffParseState, line: string): void {
   const filePath = pathFromPlusPlusPlus(line);
   if (!filePath) return;
-  if (!state.current || state.current.filePath !== filePath) openFileDiff(state, filePath);
+  if (state.current?.filePath !== filePath) openFileDiff(state, filePath);
 }
 
 function applyHunkHeader(state: DiffParseState, line: string): void {
