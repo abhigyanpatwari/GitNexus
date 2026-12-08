@@ -120,7 +120,7 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
   }
   if (truncated)
     logger.warn(
-      `[csharp] namespace scan of ${repoRoot} truncated (dir cap ${CSHARP_SCAN_MAX_DIRS}, depth cap ${CSHARP_SCAN_MAX_DEPTH}, an unreadable directory, or an unreadable .cs file); the #1881 suffix-fallback gate fails open for unmatched usings`,
+      `[csharp] namespace scan of ${repoRoot} truncated (dir cap ${CSHARP_SCAN_MAX_DIRS}, depth cap ${CSHARP_SCAN_MAX_DEPTH}, an unreadable directory, or a skipped or unreadable source); the #1881 suffix-fallback gate fails open for unmatched usings`,
     );
   return {
     configs,
@@ -163,7 +163,25 @@ async function scanDirectory(dir: string, depth: number, queue: { dir: string; d
   const unknownSources =
     entries.some((entry) => entry.isSymbolicLink()) ||
     files.some(({ name }) => /\.(?:cs|csproj)$/i.test(name) && !/\.(?:cs|csproj)$/.test(name));
-  return { sources, projects, incomplete, unknownSources };
+  const links = entries.filter(
+    (entry) => entry.isSymbolicLink() && !CSHARP_SCAN_SKIP_DIRS.has(entry.name),
+  );
+  const skippedSources = await mapConcurrent(
+    links,
+    async ({ name }) => {
+      if (/\.cs$/i.test(name)) return true;
+      // A linked directory can supply SDK compile items through its descendants.
+      const target = await fs.stat(path.join(dir, name)).catch(() => undefined);
+      return !target || target.isDirectory();
+    },
+    { concurrency: CSHARP_SCAN_READ_CONCURRENCY },
+  );
+  return {
+    sources,
+    projects,
+    incomplete: incomplete || skippedSources.some(Boolean),
+    unknownSources,
+  };
 }
 
 // Generous soft budget for locating `<RootNamespace>`: a real .csproj declares
@@ -175,6 +193,31 @@ const CSPROJ_ROOT_SCAN_MAX_BYTES = 4 * 1024 * 1024;
 // chunk boundary is still matched (the tag + a short namespace value fit well
 // within this window).
 const CSPROJ_TAG_OVERLAP = 512;
+
+/** Remove XML comments across stream chunks, retaining only an unfinished delimiter. */
+function projectMarkup() {
+  let inside = false;
+  let pending = '';
+  return (chunk: string) => {
+    const text = pending + chunk;
+    let visible = '';
+    let start = 0;
+    for (;;) {
+      const marker = inside ? '-->' : '<!--';
+      const at = text.indexOf(marker, start);
+      if (at < 0) {
+        let length = Math.min(marker.length - 1, text.length - start);
+        while (length && !text.endsWith(marker.slice(0, length))) length--;
+        const end = text.length - length;
+        pending = text.slice(end);
+        return inside ? visible : visible + text.slice(start, end);
+      }
+      if (!inside) visible += text.slice(start, at);
+      inside = !inside;
+      start = at + marker.length;
+    }
+  };
+}
 
 /**
  * Stream a `.csproj` just far enough to find `<RootNamespace>`, in constant
@@ -188,14 +231,14 @@ async function findCsprojRootNamespace(
   csprojPath: string,
 ): Promise<{ rootNamespace: string | null; capHit: boolean }> {
   const stream = createReadStream(csprojPath, { encoding: 'utf-8' });
+  const markup = projectMarkup();
   let window = '';
   let bytesRead = 0;
   try {
     for await (const chunk of stream) {
       const text = chunk as string;
       bytesRead += text.length;
-      window =
-        (window.length > CSPROJ_TAG_OVERLAP ? window.slice(-CSPROJ_TAG_OVERLAP) : window) + text;
+      window = window.slice(-CSPROJ_TAG_OVERLAP) + markup(text);
       const rootNamespace = window.match(CSHARP_ROOT_NAMESPACE_RE)?.[1];
       if (rootNamespace !== undefined) {
         stream.destroy();
