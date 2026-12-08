@@ -970,11 +970,13 @@ func ifLetTypedGenericIndex(_ l: Array<User>?, _ o: [Address]?) {
         drops: ['main.swift:235'],
       },
       {
+        // Swift 6.4.3 runs this and prints `address.save`: `l` is the `[Address]`
+        // that `o` unwraps to, not the `Array<User>?` parameter it shadows.
         language: 'swift',
         source: 'ifLetOtherInitGenericIndex',
         member: 'save',
-        targets: [],
-        drops: ['main.swift:239'],
+        targets: ['Function:models.swift:Address.save#0'],
+        drops: [],
       },
       {
         language: 'swift',
@@ -1102,6 +1104,44 @@ print(outer([Item()]), capture([], [Guest()]))
   },
   {
     language: SupportedLanguages.Swift,
+    // Swift 6.4.3 compiles and runs this: every call prints `guest.marker`.
+    files: {
+      'main.swift': `struct User { func marker() { print("user.marker") } }
+struct Guest { func marker() { print("guest.marker") } }
+func makeGuest() async -> Guest { Guest() }
+func tryGuest() throws -> Guest { Guest() }
+func awaitInit(_ items: [User]) async {
+    let items = await makeGuest()
+    items.marker()
+}
+func tryInit(_ items: [User]) throws {
+    let items = try tryGuest()
+    items.marker()
+}
+func tryAwaitInit(_ items: [User]) async throws {
+    let items = try await makeGuest()
+    items.marker()
+}
+func optionalTryInit(_ items: [User]) {
+    let items = try? tryGuest()
+    items?.marker()
+}
+func run() async throws {
+    await awaitInit([]); try tryInit([]); try await tryAwaitInit([]); optionalTryInit([])
+}
+try await run()
+`,
+    },
+    rows: ['awaitInit', 'tryInit', 'tryAwaitInit', 'optionalTryInit'].map((source) => ({
+      language: 'swift',
+      source,
+      member: 'marker',
+      targets: ['Function:main.swift:Guest.marker#0'],
+      drops: [],
+    })),
+  },
+  {
+    language: SupportedLanguages.Swift,
     files: {
       'main.swift': `struct Item { func marker() -> String { "Item" } }
 struct Guest: Mark { func marker() -> String { "Guest" } }
@@ -1153,11 +1193,13 @@ print(variadic([Item()]), generic([Guest()]), valid([Item()]), optionalPattern([
         drops: [],
       },
       {
+        // Swift 6.4.3 prints `Guest`: `if case let xs? = other` unwraps the
+        // `Array<Guest>?` that `other` holds.
         language: 'swift',
         source: 'optionalPattern',
         member: 'marker',
-        targets: [],
-        drops: ['main.swift:11'],
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
       },
       {
         language: 'swift',
@@ -1346,6 +1388,128 @@ print(items.count)
     },
     rows: [
       { language: 'swift', source: 'add', member: 'append', targets: [], drops: ['main.swift:6'] },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    // `main.swift` compiles and runs with Swift 6.4.3. `invalid.swift` is rejected
+    // ("value of optional type 'Address?' must be unwrapped"), so its call is no edge.
+    files: {
+      'main.swift': `struct User { func marker() { print("user.marker") } }
+struct Address { func marker() { print("address.marker") } }
+func ifLet(_ xs: [User?], _ other: [Address]?) { if let xs = other { xs[0].marker() } }
+func ifLetGeneric(_ xs: Array<User?>, _ other: Array<Address>?) { if let xs = other { xs[0].marker() } }
+func guardLet(_ xs: [User?], _ other: [Address]?) { guard let xs = other else { return }; xs[0].marker() }
+func ifCase(_ xs: [User?], _ other: [Address]?) { if case let xs? = other { xs[0].marker() } }
+func outerStill(_ xs: [User?], _ other: [Address]?) { if let other = other { xs[0]?.marker(); other[0].marker() } }
+func sameName(_ xs: [User?]?) { if let xs = xs { xs[0]?.marker() } }
+ifLet([nil], [Address()]); ifLetGeneric([nil], [Address()]); guardLet([nil], [Address()]); ifCase([nil], [Address()])
+outerStill([User()], [Address()]); sameName([User()])
+`,
+      'invalid.swift': `func mirrored(_ xs: [User], _ other: [Address?]?) { if let xs = other { xs[0].marker() } }
+`,
+    },
+    rows: [
+      ...['ifLet', 'ifLetGeneric', 'guardLet', 'ifCase'].map((source) => ({
+        language: 'swift',
+        source,
+        member: 'marker',
+        targets: ['Function:main.swift:Address.marker#0'],
+        drops: [],
+      })),
+      {
+        language: 'swift',
+        source: 'sameName',
+        member: 'marker',
+        targets: ['Function:main.swift:User.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'mirrored',
+        member: 'marker',
+        targets: [],
+        drops: ['invalid.swift:1'],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    // Swift 6.4.3 prints guest.marker twice and user.marker twice.
+    files: {
+      'main.swift': `struct User { func marker() { print("user.marker") } }
+struct Guest { func marker() { print("guest.marker") } }
+func guardCopy(_ xs: [Guest]?) {
+    guard let xs = xs else { return }
+    do { let xs = xs; xs[0].marker() }
+}
+func paramCopy(_ xs: [User]) { do { let xs = xs; xs[0].marker() } }
+func paramCopyTop(_ xs: [User]) { let xs = xs; xs[0].marker() }
+func ifCopy(_ xs: [User], _ g: [Guest]?) { if let xs = g { let xs = xs; xs[0].marker() } }
+guardCopy([Guest()]); paramCopy([User()]); paramCopyTop([User()]); ifCopy([], [Guest()])
+`,
+    },
+    rows: [
+      ...['guardCopy', 'ifCopy'].map((source) => ({
+        language: 'swift',
+        source,
+        member: 'marker',
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
+      })),
+      ...['paramCopy', 'paramCopyTop'].map((source) => ({
+        language: 'swift',
+        source,
+        member: 'marker',
+        targets: ['Function:main.swift:User.marker#0'],
+        drops: [],
+      })),
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    // Swift 6.4.3 prints user.marker three times: an extension of the standard
+    // `Swift.Array` does not change what a written `[User]` parameter subscripts to.
+    files: {
+      'main.swift': `struct User { func marker() { print("user.marker") } }
+struct Guest { func marker() { print("guest.marker") } }
+extension Swift.Array { subscript(i: UInt8) -> Guest { Guest() } }
+func sugar(_ xs: [User]) { xs[0].marker() }
+func generic(_ xs: Array<User>) { xs[0].marker() }
+func qualified(_ xs: Swift.Array<User>) { xs[0].marker() }
+sugar([User()]); generic([User()]); qualified([User()])
+`,
+    },
+    rows: ['sugar', 'generic', 'qualified'].map((source) => ({
+      language: 'swift',
+      source,
+      member: 'marker',
+      targets: ['Function:main.swift:User.marker#0'],
+      drops: [],
+    })),
+  },
+  {
+    language: SupportedLanguages.Swift,
+    // Swift 6.4.3 prints guest.marker. The capture's type reaches `xs` only through the
+    // labeled parameter `other zs`, found by its local name `zs`.
+    files: {
+      'main.swift': `struct User { func marker() { print("user.marker") } }
+struct Guest { func marker() { print("guest.marker") } }
+func labeled(source xs: [User], other zs: [Guest]) {
+    let g = { [xs = zs.first!] in xs.marker() }
+    g()
+}
+labeled(source: [User()], other: [Guest()])
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'labeled',
+        member: 'marker',
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
+      },
     ],
   },
   {

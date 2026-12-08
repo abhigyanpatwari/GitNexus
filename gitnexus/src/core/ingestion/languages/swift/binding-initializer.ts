@@ -1,5 +1,10 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { swiftArraySpelling, swiftOptionalSpelling } from './array-spelling.js';
+import {
+  CONDITION_BINDING_NODE_TYPES,
+  binderNamed,
+  conditionBinderOf,
+} from './condition-binders.js';
 
 interface WrittenType {
   text: string;
@@ -33,6 +38,9 @@ function parameterBinding(
 function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
   if (node.parent?.type !== 'statements') return undefined;
   for (let prev = node.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
+    // A successful guard binds through the rest of its block.
+    const guarded = prev.type === 'guard_statement' ? binderNamed(prev, name) : undefined;
+    if (guarded) return { type: conditionBindingType(guarded), scope: node.parent };
     if (prev.type !== 'property_declaration') continue;
     if (prev.childForFieldName('name')?.childForFieldName('bound_identifier')?.text !== name)
       continue;
@@ -45,6 +53,14 @@ function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
     };
   }
   return undefined;
+}
+
+/** A later condition of an `if let` / `while let`, or its successful arm. */
+function conditionBinding(node: SyntaxNode, name: string): Binding | undefined {
+  const bound = conditionBinderOf(node, name);
+  return bound && node.parent
+    ? { type: conditionBindingType(bound), scope: node.parent }
+    : undefined;
 }
 
 function closureBinding(lambda: SyntaxNode, name: string): Binding | undefined {
@@ -80,7 +96,8 @@ function enclosingBinding(node: SyntaxNode, name: string): Binding | undefined {
 export function swiftWrittenBinding(site: SyntaxNode, name: string): Binding | undefined {
   for (let node: SyntaxNode | null = site; node; node = node.parent) {
     if (node.type === 'class_declaration' || node.type === 'protocol_declaration') return undefined;
-    const binding = precedingLocal(node, name) ?? enclosingBinding(node, name);
+    const binding =
+      precedingLocal(node, name) ?? conditionBinding(node, name) ?? enclosingBinding(node, name);
     if (binding) return binding;
   }
   return undefined;
@@ -138,4 +155,36 @@ export function swiftInitializerType(value: SyntaxNode | null): WrittenType | un
     default:
       return undefined;
   }
+}
+
+/** The initializer of `if let x = e`, `guard var x = e`, `while let x = e` and
+ * `if case let x? = e`, and whether the binding removes one optional layer (a plain
+ * `if case let x = e` keeps it). The condition list is flat, so `x` is followed by an
+ * optional `?`, then `=` and the initializer. The shorthand `if let x` reads the `x`
+ * it unwraps. */
+export function conditionInitializer(
+  bound: SyntaxNode,
+): { value: SyntaxNode; unwrap: boolean } | undefined {
+  const pattern = bound.previousSibling;
+  if (!bound.parent || !CONDITION_BINDING_NODE_TYPES.has(bound.parent.type)) return undefined;
+  if (pattern?.type !== 'value_binding_pattern') return undefined;
+  const optionalPattern = bound.nextSibling?.type === '?';
+  const assign = optionalPattern ? bound.nextSibling?.nextSibling : bound.nextSibling;
+  const isCase = pattern.previousSibling?.type === 'case';
+  if (assign?.type === '=' && assign.nextSibling) {
+    return { value: assign.nextSibling, unwrap: optionalPattern || !isCase };
+  }
+  const shorthand = !isCase && [',', '{', 'else'].includes(assign?.type ?? '');
+  return shorthand ? { value: bound, unwrap: true } : undefined;
+}
+
+/** The type a condition binder gives its name: the written type of its initializer
+ * with one optional layer removed when the pattern unwraps. */
+export function conditionBindingType(bound: SyntaxNode): WrittenType | undefined {
+  const initializer = conditionInitializer(bound);
+  const type = swiftInitializerType(initializer?.value ?? null);
+  if (!initializer || !type) return undefined;
+  if (!initializer.unwrap) return type;
+  const optional = swiftOptionalSpelling(type.text);
+  return optional ? { text: optional.wrapped } : undefined;
 }

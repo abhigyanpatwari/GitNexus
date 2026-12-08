@@ -8,8 +8,12 @@ import {
   swiftOptionalSpelling,
   mentionsSwiftTypeParameter,
 } from './array-spelling.js';
-import { swiftInitializerType } from './binding-initializer.js';
-import { isSameNameOptionalBinding } from './optional-index.js';
+import {
+  conditionBindingType,
+  conditionInitializer,
+  swiftInitializerType,
+} from './binding-initializer.js';
+import { isSameNameOptionalBinding } from './condition-binders.js';
 import type { ParameterInfo } from '../../method-types.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
@@ -54,7 +58,9 @@ function visibleRegions(owner: SyntaxNode, identifier: SyntaxNode): BindingRegio
     (child) => child.type === 'else' || child.type === '{' || child.type === ':',
   );
   const end = delimiter?.previousSibling;
-  return end && end.endIndex >= start.endIndex ? [{ start, end }, ...ordinary] : ordinary;
+  if (!end) return ordinary;
+  if (end.endIndex < start.endIndex) return ordinary;
+  return [{ start, end }, ...ordinary];
 }
 
 const BINDERS = new Set([
@@ -139,18 +145,31 @@ function masksParameter(node: SyntaxNode, name: string): boolean {
   );
 }
 
-function seesParameter(owner: SyntaxNode, body: SyntaxNode, name: string): boolean {
+/** A standalone local has its own initializer even after a successful guard. */
+function standaloneLocal(owner: SyntaxNode, name: string): boolean {
   const value = owner.childForFieldName('value');
-  const local =
+  return (
     owner.type === 'property_declaration' &&
     owner.childForFieldName('name')?.childForFieldName('bound_identifier')?.text === name &&
     (value?.type === 'array_literal' ||
       value?.type === 'simple_identifier' ||
-      hasCapturedPropertyType(owner));
-  for (let node: SyntaxNode | null = owner; node && node.id !== body.id; node = node.parent) {
+      hasCapturedPropertyType(owner))
+  );
+}
+
+function seesParameter(
+  owner: SyntaxNode,
+  body: SyntaxNode,
+  name: string,
+  standalone = standaloneLocal(owner, name),
+): boolean {
+  for (
+    let node: SyntaxNode | null = owner;
+    node !== null && node.id !== body.id;
+    node = node.parent
+  ) {
     if (masksParameter(node, name)) return false;
-    // A standalone local has its own initializer even after a successful guard.
-    if (local) continue;
+    if (standalone) continue;
     if (precedingBinding(node, name)) return false;
     if (node.id !== owner.id && BINDERS.has(node.type) && headerBinds(node, name)) return false;
   }
@@ -198,13 +217,8 @@ function elementBinding(
   return patternType('?');
 }
 
-function initializerBinding(
-  identifier: SyntaxNode,
-  value: SyntaxNode,
-  collection: string,
-): LexicalType {
+function initializerBinding(identifier: SyntaxNode, value: SyntaxNode): LexicalType {
   if (value.type === 'simple_identifier') {
-    if (value.text === identifier.text) return patternType(collection);
     return { tag: '@type-binding.alias', type: value.text };
   }
   const callee = value.firstNamedChild;
@@ -221,12 +235,15 @@ function unwrappedBinding(collection: string): LexicalType {
   return patternType(optional && !optional.optionalHead ? optional.wrapped : '?');
 }
 
-/** A direct assignment follows its initializer through enclosing scopes. */
+/** A direct assignment follows its initializer through enclosing scopes. A copy of
+ * the parameter's own name (`let xs = xs`) takes the type of whatever `xs` the
+ * initializer sees; when that is a nearer binding, the copy inherits it. */
 function bindingValue(
   identifier: SyntaxNode,
   owner: SyntaxNode,
   parameter: ParameterInfo,
-): LexicalType {
+  body: SyntaxNode,
+): LexicalType | undefined {
   const collectionType = parameterCollection(parameter);
   if (isSameNameOptionalBinding(identifier)) return unwrappedBinding(collectionType);
   const parent = identifier.parent;
@@ -237,16 +254,38 @@ function bindingValue(
   const capture = parent?.type === 'capture_list_item';
   if (capture || owner.childForFieldName('name')?.id === parent?.id) {
     const value = (capture ? parent : owner).childForFieldName('value');
-    if (value) return initializerBinding(identifier, value, collectionType);
+    if (value?.type === 'simple_identifier' && value.text === identifier.text) {
+      return seesParameter(owner, body, identifier.text, false)
+        ? patternType(collectionType)
+        : undefined;
+    }
+    if (value) return initializerBinding(identifier, value);
+  }
+  if (conditionInitializer(identifier)) {
+    return patternType(conditionBindingType(identifier)?.text ?? '?');
   }
   return elementBinding(identifier, owner, collectionType);
 }
 
+/** `await f()`, `try f()`, `try? await f()` initialize from the call `f()`. */
+function unwrapEffects(value: SyntaxNode | null): SyntaxNode | null {
+  let node = value;
+  while (node?.type === 'await_expression' || node?.type === 'try_expression') {
+    node = node.childForFieldName('expr');
+  }
+  return node;
+}
+
 function hasCapturedPropertyType(owner: SyntaxNode): boolean {
+  if (owner.type !== 'property_declaration') return false;
+  if (owner.namedChildren.some((child) => child.type === 'type_annotation')) return true;
+  const value = owner.childForFieldName('value');
+  // A wrapped call is typed by the query only when it names its callee bare; a
+  // member callee (`try h.make()`) keeps the lexical binding below.
+  const call = unwrapEffects(value);
   return (
-    owner.type === 'property_declaration' &&
-    (owner.namedChildren.some((child) => child.type === 'type_annotation') ||
-      owner.childForFieldName('value')?.type === 'call_expression')
+    value?.type === 'call_expression' ||
+    (call?.type === 'call_expression' && call.firstNamedChild?.type === 'simple_identifier')
   );
 }
 
@@ -257,6 +296,7 @@ function addLexicalBinding(
   identifier: SyntaxNode,
   owner: SyntaxNode,
   parameter: ParameterInfo,
+  body: SyntaxNode,
 ): void {
   const { start, end } = region;
   const position = region.afterStart ? start.endPosition : start.startPosition;
@@ -273,7 +313,9 @@ function addLexicalBinding(
   }
   // Its existing annotation or constructor capture lands in the continuation.
   if (hasCapturedPropertyType(owner)) return;
-  const { tag, type, spelling } = bindingValue(identifier, owner, parameter);
+  const value = bindingValue(identifier, owner, parameter, body);
+  if (!value) return;
+  const { tag, type, spelling } = value;
   const anchor = { ...range, endLine: range.startLine, endCol: range.startCol };
   out.push({
     [tag]: { name: tag, text: '', range: anchor },
@@ -325,7 +367,7 @@ export function nestedParameterBindings(
     const owner = boundRegion(identifier);
     if (!owner || !seesParameter(owner, body, parameter.name)) continue;
     for (const region of visibleRegions(owner, identifier)) {
-      addLexicalBinding(out, regions, region, identifier, owner, parameter);
+      addLexicalBinding(out, regions, region, identifier, owner, parameter, body);
     }
   }
   return out;
