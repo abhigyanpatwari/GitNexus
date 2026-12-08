@@ -1,5 +1,6 @@
 import type { NameClaim, Range } from 'gitnexus-shared';
 import { walkNamedTree, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { goSelectReceiveStatement } from './select-receive.js';
 
 /**
  * The nodes `query.ts` captures as function and block scopes. Kept in step
@@ -40,7 +41,7 @@ function rangeOf(node: SyntaxNode): Range {
 /** The innermost scope node holding `node`, or `null` at package level. */
 function localScopeOf(node: SyntaxNode): SyntaxNode | null {
   for (let current = node.parent; current !== null; current = current.parent) {
-    if (GO_LOCAL_SCOPE_TYPES.has(current.type)) return current;
+    if (GO_LOCAL_SCOPE_TYPES.has(current.type) || goSelectReceiveStatement(current)) return current;
     if (current.type === 'source_file') return null;
   }
   return null;
@@ -127,7 +128,7 @@ export function collectGoLocalNameClaims(
     number,
     {
       seen: Set<string>;
-      loopVariables?: ReadonlySet<string>;
+      headerVariables?: ReadonlySet<string>;
       parameters?: ReadonlySet<string>;
     }
   >();
@@ -142,9 +143,12 @@ export function collectGoLocalNameClaims(
     let claims = byScope.get(scope.id);
     let bindings = bindingsByScope.get(scope.id);
     if (!bindings) {
+      const receive = goSelectReceiveStatement(scope)?.childForFieldName('left');
       bindings = {
         seen: new Set<string>(),
-        loopVariables: rangeVariablesOfBody(scope),
+        headerVariables: receive
+          ? new Set(receive.namedChildren.map((child) => child.text))
+          : rangeVariablesOfBody(scope),
         parameters: parameterNamesOfBody(scope),
       };
       bindingsByScope.set(scope.id, bindings);
@@ -152,7 +156,7 @@ export function collectGoLocalNameClaims(
     for (const nameNode of names) {
       const name = nameNode.text;
       if (nameNode.type !== 'identifier' || name === '_') continue;
-      if (bindings.loopVariables?.has(name) || bindings.seen.has(name)) continue;
+      if (bindings.headerVariables?.has(name) || bindings.seen.has(name)) continue;
       bindings.seen.add(name);
       if (claims === undefined) {
         claims = [];

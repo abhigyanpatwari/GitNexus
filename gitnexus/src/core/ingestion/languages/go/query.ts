@@ -47,6 +47,7 @@ const GO_SCOPE_QUERY = `
 (default_case) @scope.block
 (type_case) @scope.block
 (communication_case) @scope.block
+(communication_case communication: (receive_statement ":=") (statement_list) @scope.block)
 
 ;; Declarations — struct
 ;;

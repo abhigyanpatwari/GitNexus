@@ -10,6 +10,7 @@ import {
   type GoExpressionTypeContext,
 } from './expression-types.js';
 import { bindGoVarResults } from './var-spec.js';
+import { bindGoSelectReceive } from './select-receive.js';
 import { GO_RANGE_INTEGERS, GoNamedRangeTypes } from './named-range-types.js';
 import { splitTopLevelGoList } from './generic-type-parameters.js';
 import { goMapTypeParts, normalizeGoTypeName } from './interpret.js';
@@ -94,8 +95,14 @@ export function populateGoRangeBindings(
   for (const parsed of parsedFiles) {
     const file = rangeFile(parsed, parser, indexes, ctx);
     if (!file) continue;
-    for (const node of file.context.root.descendantsOfType(['for_statement', 'var_spec'])) {
+    for (const node of file.context.root.descendantsOfType([
+      'for_statement',
+      'var_spec',
+      'communication_case',
+    ])) {
       if (node.type === 'var_spec') bindGoVarResults(node, file.context);
+      else if (node.type === 'communication_case')
+        bindGoSelectReceive(node, file.context, namedTypes);
       else bindRange(node, file, namedTypes);
     }
     bindGoInvokedReceivers(file.context);
