@@ -19,7 +19,9 @@ export interface RustMacroInput {
   readonly firstComma?: number;
 }
 
-/** Only resolved source calls inside the argument tokens belong to the enclosing statement. */
+/** Only resolved source calls inside the argument tokens belong to the enclosing statement.
+ * A closure or async block among the tokens is not entered when evaluation builds its value
+ * (`isEvaluatedIn`), so no call inside its body resolves at a position in this range. */
 export function macroArgumentRange(node: SyntaxNode) {
   if (node.type !== 'macro_invocation') return;
   const tokens = node.namedChildren.find((child) => child.type === 'token_tree');

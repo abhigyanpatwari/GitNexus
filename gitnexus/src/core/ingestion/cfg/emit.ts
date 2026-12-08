@@ -384,6 +384,9 @@ export function calleeIdsOfBlock(
 ): string {
   if (fileMap === undefined) return '';
   const ids = new Set<string>();
+  // A range covers a span whose calls become known only after resolution. Its
+  // provider resolves just the calls its evaluation reaches, never one inside
+  // a nested function-like body, so these ids keep the exclusion above.
   for (const range of block.resolvedCallRanges ?? []) appendRange(range, ids);
   for (const stmt of block.statements ?? []) {
     // Mirror calleesOfBlock's cap signal: an over-cap statement dropped sites,

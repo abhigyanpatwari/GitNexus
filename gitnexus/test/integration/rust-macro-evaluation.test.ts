@@ -84,14 +84,28 @@ describe('Rust macro argument evaluation', () => {
     );
   });
 
+  const calleesOfBlockWith = (text: string) => {
+    const matched = blocks.filter((block) => block.text.includes(text));
+    expect(matched.length).toBeGreaterThan(0);
+    return matched.flatMap((block) => block.ids).filter(Boolean);
+  };
+
   it('associates the evaluated call with its own CFG block', () => {
-    const callees = (text: string) => {
-      const matched = blocks.filter((block) => block.text.includes(text));
-      expect(matched.length).toBeGreaterThan(0);
-      return matched.flatMap((block) => block.ids);
-    };
-    expect(callees('/* cfg_keep */')).toContain('Function:src/main.rs:helper');
-    expect(callees('/* cfg_drop */')).not.toContain('Function:src/main.rs:helper');
+    expect(calleesOfBlockWith('/* cfg_keep */')).toContain('Function:src/main.rs:helper');
+    expect(calleesOfBlockWith('/* cfg_drop */')).not.toContain('Function:src/main.rs:helper');
+  });
+
+  // A closure body is not entered when its value is built, so the call inside
+  // it has no resolved reference and the block of the macro call cannot own it,
+  // whether the closure is never called or called by the callee.
+  it('does not give the enclosing block the calls inside a closure argument', () => {
+    expect(calleesOfBlockWith('forward!(|| helper())')).toEqual([]);
+    expect(calleesOfBlockWith('forward!(defer(|| helper()))')).toEqual([
+      'Function:src/main.rs:defer',
+    ]);
+    expect(calleesOfBlockWith('forward!(run_now(|| helper()))')).toEqual([
+      'Function:src/main.rs:run_now',
+    ]);
   });
 
   it('evaluates an awaited call written in a macro argument', () => {

@@ -39,6 +39,10 @@ fn via_comma() -> i32 { maybe_comma!(helper(),) }
 fn via_ident() -> i32 { by_kind!(true, helper()) }
 fn via_nonident() -> i32 { by_kind!(1, helper()) }
 fn via_deferred_argument() { let _f = forward!(|| helper()); }
+fn defer<F: Fn() -> i32>(_f: F) -> i32 { 0 }
+fn run_now<F: Fn() -> i32>(f: F) -> i32 { f() }
+fn via_closure_argument() -> i32 { forward!(defer(|| helper())) }
+fn via_closure_called() -> i32 { forward!(run_now(|| helper())) }
 fn via_diagnostic() {
     assert!(true, "{}", helper()); assert_eq!(7, 7, "{}", helper()); assert_ne!(1, 2, "{}", helper());
 }
@@ -183,6 +187,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 fn main() {
     via_println(); via_print(); via_eprintln(); via_eprint(); via_write(); via_writeln(); via_output();
     via_log_value(); via_delayed(); assert_eq!([via_chain(), via_second(), via_cfg()], [7, 7, 0]);
+    assert_eq!([via_closure_argument(), via_closure_called()], [0, 7]);
     via_deferred_argument(); via_diagnostic(); before_redefinition();
     assert_eq!([via_comma(), via_branch()], [7, 0]); assert!(!via_short_circuit());
     assert_eq!([via_ident(), via_nonident()], [0, 7]);
