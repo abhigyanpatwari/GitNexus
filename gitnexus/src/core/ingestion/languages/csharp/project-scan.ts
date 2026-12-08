@@ -1,8 +1,8 @@
 import fs from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
+import { createReadStream, type Dirent } from 'node:fs';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
-import { mapConcurrent } from '../../../../lib/utils.js';
+import { inSeries, mapConcurrent } from '../../../../lib/utils.js';
 import { logger } from '../../../logger.js';
 import { isDev } from '../../utils/env.js';
 import { repoPath } from './constructor-projects.js';
@@ -67,7 +67,8 @@ const CSHARP_SCAN_MAX_DIRS = 20000;
 // Phase-1 walker's `READ_CONCURRENCY` (see `filesystem-walker.ts`).
 const CSHARP_SCAN_READ_CONCURRENCY = 32;
 const CSHARP_SCAN_SKIP_DIRS = new Set(['node_modules', '.git', 'bin', 'obj']);
-const CSHARP_ROOT_NAMESPACE_RE = /<RootNamespace>\s*([^<]+)\s*<\/RootNamespace>/;
+/** Exported so a unit test can pin it against the previous backtracking-prone form. */
+export const CSHARP_ROOT_NAMESPACE_RE = /<RootNamespace>([^<]+)<\/RootNamespace>/;
 
 /**
  * Single BFS over a repo that collects BOTH .csproj configs and the set of
@@ -89,12 +90,19 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
   const queue = [{ dir: repoRoot, depth: 0 }];
   let truncated = false;
   let unknownSources = false;
-  for (let i = 0; i < queue.length; i++) {
-    if (i >= CSHARP_SCAN_MAX_DIRS) {
-      truncated = true;
-      break;
+  // Directories are visited breadth-first and strictly in order: `configs` and the shared
+  // namespace sets fill in visit order, and each visit appends to `queue`. The generator is
+  // read lazily, so the queue growth is seen; at the cap it stops the walk.
+  function* pending() {
+    for (let i = 0; i < queue.length; i++) {
+      if (i >= CSHARP_SCAN_MAX_DIRS) {
+        truncated = true;
+        return;
+      }
+      yield queue[i];
     }
-    const { dir, depth } = queue[i];
+  }
+  await inSeries(pending(), async ({ dir, depth }) => {
     const listing = await scanDirectory(dir, depth, queue);
     const results = await mapConcurrent(
       listing.projects,
@@ -116,8 +124,8 @@ export async function scanCSharpProject(repoRoot: string): Promise<CSharpProject
       sources.set(repoPath(repoRoot, file), reads[i] ?? 'unknown'),
     );
     unknownSources ||= listing.unknownSources || results.some((value) => !value);
-    truncated ||= listing.incomplete || reads.some((value) => value === undefined);
-  }
+    truncated ||= listing.incomplete || reads.includes(undefined);
+  });
   if (truncated)
     logger.warn(
       `[csharp] namespace scan of ${repoRoot} truncated (dir cap ${CSHARP_SCAN_MAX_DIRS}, depth cap ${CSHARP_SCAN_MAX_DEPTH}, an unreadable directory, or a skipped or unreadable source); the #1881 suffix-fallback gate fails open for unmatched usings`,
@@ -163,10 +171,21 @@ async function scanDirectory(dir: string, depth: number, queue: { dir: string; d
   const unknownSources =
     entries.some((entry) => entry.isSymbolicLink()) ||
     files.some(({ name }) => /\.(?:cs|csproj)$/i.test(name) && !/\.(?:cs|csproj)$/.test(name));
+  const skippedSources = await skippedLinks(dir, entries);
+  return {
+    sources,
+    projects,
+    incomplete: incomplete || skippedSources,
+    unknownSources,
+  };
+}
+
+/** Whether a symbolic link may hide sources: a linked `.cs` file, a directory, or a dangling target. */
+async function skippedLinks(dir: string, entries: readonly Dirent[]): Promise<boolean> {
   const links = entries.filter(
     (entry) => entry.isSymbolicLink() && !CSHARP_SCAN_SKIP_DIRS.has(entry.name),
   );
-  const skippedSources = await mapConcurrent(
+  const skipped = await mapConcurrent(
     links,
     async ({ name }) => {
       if (/\.cs$/i.test(name)) return true;
@@ -176,12 +195,7 @@ async function scanDirectory(dir: string, depth: number, queue: { dir: string; d
     },
     { concurrency: CSHARP_SCAN_READ_CONCURRENCY },
   );
-  return {
-    sources,
-    projects,
-    incomplete: incomplete || skippedSources.some(Boolean),
-    unknownSources,
-  };
+  return skipped.some(Boolean);
 }
 
 // Generous soft budget for locating `<RootNamespace>`: a real .csproj declares
@@ -193,6 +207,13 @@ const CSPROJ_ROOT_SCAN_MAX_BYTES = 4 * 1024 * 1024;
 // chunk boundary is still matched (the tag + a short namespace value fit well
 // within this window).
 const CSPROJ_TAG_OVERLAP = 512;
+
+/** Length of the longest proper prefix of `marker` that ends `text`, searching only from `start`. */
+function partialMarkerLength(text: string, start: number, marker: string): number {
+  let length = Math.min(marker.length - 1, text.length - start);
+  while (length && !text.endsWith(marker.slice(0, length))) length--;
+  return length;
+}
 
 /** Remove XML comments across stream chunks, retaining only an unfinished delimiter. */
 function projectMarkup() {
@@ -206,9 +227,7 @@ function projectMarkup() {
       const marker = inside ? '-->' : '<!--';
       const at = text.indexOf(marker, start);
       if (at < 0) {
-        let length = Math.min(marker.length - 1, text.length - start);
-        while (length && !text.endsWith(marker.slice(0, length))) length--;
-        const end = text.length - length;
+        const end = text.length - partialMarkerLength(text, start, marker);
         pending = text.slice(end);
         return inside ? visible : visible + text.slice(start, end);
       }
@@ -239,7 +258,7 @@ async function findCsprojRootNamespace(
       const text = chunk as string;
       bytesRead += text.length;
       window = window.slice(-CSPROJ_TAG_OVERLAP) + markup(text);
-      const rootNamespace = window.match(CSHARP_ROOT_NAMESPACE_RE)?.[1];
+      const rootNamespace = CSHARP_ROOT_NAMESPACE_RE.exec(window)?.[1];
       if (rootNamespace !== undefined) {
         stream.destroy();
         return { rootNamespace: rootNamespace.trim(), capHit: false };
@@ -270,7 +289,7 @@ async function readCsprojConfig(
   // fall back to the filename on a genuine read-to-EOF absence of the tag.
   if (capHit) return null;
   const rootNamespace = found ?? fileName.replace(/\.csproj$/, '');
-  const projectDir = path.relative(repoRoot, dir).replace(/\\/g, '/');
+  const projectDir = path.relative(repoRoot, dir).replaceAll('\\', '/');
   if (isDev) {
     logger.info(
       `📦 Loaded C# project: ${fileName} (namespace: ${rootNamespace}, dir: ${projectDir})`,
