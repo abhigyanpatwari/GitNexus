@@ -313,18 +313,21 @@ function parameterTypeAt(parameters: readonly string[], index: number): string |
 }
 
 /** Whether the literals can fill the instance method's parameters. */
-function literalsFit(member: SymbolDefinition, site: ReferenceSite): boolean {
+function literalsFit(
+  member: SymbolDefinition,
+  site: ReferenceSite,
+  args: readonly ExtensionArgument[],
+): boolean {
   // `parameterTypes` drops nullability (`int` for `int?`), which decides
   // whether `null` fits; the declared spelling keeps it.
   const parameters = member.declaredParameterTypes ?? member.parameterTypes;
-  const argumentTypes = site.argumentTypes;
-  if (parameters === undefined || argumentTypes === undefined) return true;
-  return !argumentTypes.some((argumentType, index) => {
+  if (!parameters || args.some((arg) => arg.name)) return true;
+  return !args.some((argument, index) => {
     // A single null at the params slot can bind the normal array form.
     if (
-      argumentType === 'null' &&
+      argument.type === 'null' &&
       parameters.at(-1) === 'params' &&
-      argumentTypes.length === parameters.length - 1 &&
+      args.length === parameters.length - 1 &&
       index === parameters.length - 2
     )
       return false;
@@ -333,9 +336,9 @@ function literalsFit(member: SymbolDefinition, site: ReferenceSite): boolean {
     const slot = parameters.at(-1) === 'params' ? Math.min(index, parameters.length - 2) : index;
     const formal = member.parameterTypeClasses?.[slot];
     if (!hasBuiltinParameterIdentity(parameter.replace(/\?$/u, ''), formal)) return false;
-    if (literalRulesOut(argumentType, parameter)) return true;
+    if (literalRulesOut(argument, parameter)) return true;
     return (
-      csharpConversionRank(argumentType, parameter, site.argumentTypeClasses?.[index], formal) ===
+      csharpConversionRank(argument.type, parameter, site.argumentTypeClasses?.[index], formal) ===
       Infinity
     );
   });
@@ -343,13 +346,17 @@ function literalsFit(member: SymbolDefinition, site: ReferenceSite): boolean {
 
 /** Whether `member` accepts the call: arity first, then no argument whose
  *  literal type rules out its parameter. */
-function acceptsInstanceCall(member: SymbolDefinition, site: ReferenceSite): boolean {
+function acceptsInstanceCall(
+  member: SymbolDefinition,
+  site: ReferenceSite,
+  args: readonly ExtensionArgument[],
+): boolean {
   if (
     site.arity !== undefined &&
     csharpArityCompatibility(member, { arity: site.arity }) === 'incompatible'
   )
     return false;
-  return literalsFit(member, site);
+  return literalsFit(member, site, args);
 }
 
 /** Whether `name` is a variable (local, parameter, or a typed field binding)
@@ -395,6 +402,7 @@ function hasApplicableInstanceMember(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   model: SemanticModel,
+  args: readonly ExtensionArgument[],
 ): boolean {
   const chain = [ownerDef.nodeId, ...scopes.methodDispatch.mroFor(ownerDef.nodeId)];
   return chain.some(
@@ -405,7 +413,7 @@ function hasApplicableInstanceMember(
           insideOwner(member, site.inScope, scopes) === false
         )
           return false;
-        return acceptsInstanceCall(member, site);
+        return acceptsInstanceCall(member, site, args);
       }) ||
       model.fields
         .lookupAllByOwner(ownerId, memberName)
@@ -558,12 +566,12 @@ export function resolveCsharpExtensionMember(
   const receiver = site.explicitReceiver;
   if (!receiver || !isInstanceReceiverCall(ownerDef, site, scopes)) return undefined;
   const candidates = extensionTable(scopes).get(memberName);
-  if (!candidates || hasApplicableInstanceMember(ownerDef, memberName, site, scopes, model))
-    return undefined;
+  if (!candidates) return undefined;
   const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
   if (!path) return undefined;
   const args = extensionArguments(scopes, path, site);
-  if (!args) return undefined;
+  if (!args || hasApplicableInstanceMember(ownerDef, memberName, site, scopes, model, args))
+    return undefined;
   const ref = findReceiverTypeBinding(site.inScope, receiver.name, scopes);
   const spelling = ref?.declaredSpelling ?? ref?.rawName;
   // Some type bindings project a collection to its element for chain lookup.

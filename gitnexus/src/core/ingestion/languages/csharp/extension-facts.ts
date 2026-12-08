@@ -1,3 +1,4 @@
+import { makeScopeId } from 'gitnexus-shared';
 import type {
   ParsedFile,
   Range,
@@ -8,6 +9,7 @@ import type {
 } from 'gitnexus-shared';
 import type { ArgumentFacts } from './argument-evidence.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js';
 import { csharpMethodConfig } from '../../method-extractors/configs/csharp.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
@@ -37,6 +39,7 @@ export interface ExtensionSignature {
 }
 
 interface ScalarMember {
+  nominal?: boolean;
   type: string;
   writable: boolean;
 }
@@ -124,18 +127,20 @@ function extensionSignature(method: SyntaxNode): ExtensionSignature | undefined 
   };
 }
 
-// A scalar field or property cannot be invoked. A mutable static field also
+// A non-delegate field or property cannot be invoked. A mutable static field also
 // provides unambiguous storage for a directly named ref/out argument.
 function scalarMember(property: SyntaxNode): ScalarMember | undefined {
   const declaration = property.namedChildren.find((c) => c.type === 'variable_declaration');
   const type = (declaration ?? property).childForFieldName('type');
-  if (type?.type !== 'predefined_type' || type.text === 'dynamic') return undefined;
+  if (!type || type.text === 'dynamic') return undefined;
+  const nominal = type.type === 'identifier';
+  if (!nominal && type.type !== 'predefined_type' && type.type !== 'array_type') return undefined;
   const writable =
     !!declaration &&
     hasModifier(property, 'static') &&
     !hasModifier(property, 'const') &&
     !hasModifier(property, 'readonly');
-  return { type: type.text, writable };
+  return { type: type.text, writable, ...(nominal && { nominal }) };
 }
 
 function recordMethod(facts: FileFacts, method: SyntaxNode, name: SyntaxNode): void {
@@ -150,12 +155,18 @@ function recordMethod(facts: FileFacts, method: SyntaxNode, name: SyntaxNode): v
   if (signature) facts.signatures[key] = signature;
 }
 
+const RESTRICTED_PARAMETER_MODIFIERS = new Set(['in', 'out', 'readonly']);
+
 export function recordExtensionDeclaration(
   facts: FileFacts,
   nodes: Record<string, SyntaxNode>,
 ): void {
   const parameter = nodes['@type-binding.parameter'];
-  if (parameter?.namedChildren.some((c) => c.type === 'modifier' && c.text !== 'ref')) {
+  if (
+    parameter?.namedChildren.some(
+      (c) => c.type === 'modifier' && RESTRICTED_PARAMETER_MODIFIERS.has(c.text),
+    )
+  ) {
     facts.restrictedParameters[nodePosition(parameter)] = true;
   }
   const name = nodes['@declaration.name'];
@@ -271,7 +282,28 @@ export function scalarMemberOf(
   scopes: ScopeResolutionIndexes,
 ): ScalarMember | undefined {
   const facts = workspaces.get(scopes.scopeTree)?.files.get(def.filePath);
-  return def.nameRange && facts?.nonInvocable[position(def.nameRange)];
+  const member = def.nameRange && facts?.nonInvocable[position(def.nameRange)];
+  if (!member?.nominal) return member;
+  const owner = def.ownerId && scopes.defs.get(def.ownerId);
+  if (!owner || !owner.declarationRange) return undefined;
+  const scope = makeScopeId({
+    filePath: owner.filePath,
+    range: owner.declarationRange,
+    kind: 'Class',
+  });
+  // An unresolved name may denote a delegate. Require a type visible where the
+  // field was declared, even if a different namespace contains a unique match.
+  const namespaces = scopes.scopeTree
+    .getAncestors(scope)
+    .map((parent) => scopes.accessibleNamespacesByScope.get(parent))
+    .find((visible) => visible !== undefined);
+  const visible = new Set(namespaces);
+  visible.add(owner.namespacePrefix ?? '');
+  const type = findClassBindingInScope(scope, member.type, scopes, undefined, {
+    uniqueQualifiedNameFallback: false,
+    classCandidateFilter: (candidate) => visible.has(candidate.namespacePrefix ?? ''),
+  });
+  return type ? member : undefined;
 }
 
 export function extensionArguments(
