@@ -640,7 +640,7 @@ export class TsHarvester {
 
   private use(nameNode: SyntaxNode, acc: FactAccumulator): void {
     // Bare identifier in value position — mark for barrier property-path (#4399).
-    acc.addUse(this.resolve(nameNode), true);
+    acc.addUse(this.resolve(nameNode), 'argBare');
   }
 
   /** Value-position walk: collect uses; route def positions to the pattern walk. */
@@ -1004,7 +1004,7 @@ export class TsHarvester {
           // Value capture already resolved a bare identifier against the same
           // completed scopes. Still record its use in the active call frame.
           if (arg.type === 'identifier' && value?.kind === 'binding')
-            acc.addUse(value.binding, true);
+            acc.addUse(value.binding, 'argBare');
           else this.walkValue(arg, acc);
         }
         pos++;
@@ -1056,12 +1056,12 @@ export class TsHarvester {
     }
     let rootIdx: number | undefined;
     let rootSegment: string | undefined;
-    // Dynamic keys (`data[key]`) are unproven properties — mark the root bare
-    // so property-path barriers cannot treat a mixed arg as pure (#4424).
+    // Dynamic keys (`data[key]`) are unproven properties — mark the root so
+    // barriers on the whole binding or on one property cannot vouch for it (#4424).
     const hasDynamicAccess = accesses.some((a) => a.dynamicIndex !== undefined);
     if (cur.type === 'identifier') {
       rootIdx = this.resolve(cur);
-      acc.addUse(rootIdx, hasDynamicAccess);
+      acc.addUse(rootIdx, hasDynamicAccess ? 'argDynamic' : undefined);
       rootSegment = cur.text;
     } else if (cur.type === 'this' || cur.type === 'super') {
       rootSegment = cur.text; // path segment only — `this`/`super` never bind
@@ -1101,6 +1101,8 @@ interface MutableSite {
   args?: SiteArgOccurrence[][];
   /** See {@link SiteRecord.argBare}. */
   argBare?: number[][];
+  /** See {@link SiteRecord.argDynamic}. */
+  argDynamic?: number[][];
   resultDefs?: number[];
   spread?: number;
   template?: boolean;
@@ -1163,16 +1165,17 @@ class FactAccumulator {
   }
 
   /**
-   * @param asBareIdentifier — true when the use is a bare identifier in value
-   *   position (`data` in `exec(data)` / `exec(data.host + data)`), false when
-   *   it is only the object root of a member/subscript chain (`data` in
-   *   `exec(data.host)`). Barrier guards need the distinction (#4399).
+   * @param argUse — `'argBare'` when the use is a bare identifier in value
+   *   position (`data` in `exec(data)` / `exec(data.host + data)`), `'argDynamic'`
+   *   when it is the root of a dynamic subscript (`data[key]`), absent when it is
+   *   only the object root of a static member chain (`data` in `exec(data.host)`).
+   *   Barrier guards need the distinction (#4399).
    */
-  addUse(idx: number, asBareIdentifier = false): void {
+  addUse(idx: number, argUse?: 'argBare' | 'argDynamic'): void {
     // Occurrence fan-out happens BEFORE the statement-level dedup: `exec(x, x)`
     // records x at BOTH arg positions even though `uses` lists it once.
     this.recordOccurrence(idx);
-    if (asBareIdentifier) this.recordBareOccurrence(idx);
+    if (argUse) this.recordArgUse(idx, argUse);
     this.addUseWithoutOccurrence(idx);
   }
 
@@ -1353,15 +1356,15 @@ class FactAccumulator {
     list.push(via === undefined ? bindingIdx : [bindingIdx, via]);
   }
 
-  /** Bare-identifier occurrence in an open argument (#4399 property-path). */
-  private recordBareOccurrence(idx: number): void {
+  /** Bare or dynamic-index occurrence in an open argument (#4399 property-path). */
+  private recordArgUse(idx: number, field: 'argBare' | 'argDynamic'): void {
     for (let i = this.frames.length - 1; i >= 0; i--) {
       const f = this.frames[i];
       if (f.argIdx < 0) continue;
       const site = this.sites[f.siteIdx];
-      const bare = (site.argBare ??= []);
-      while (bare.length <= f.argIdx) bare.push([]);
-      const list = bare[f.argIdx];
+      const positions = (site[field] ??= []);
+      while (positions.length <= f.argIdx) positions.push([]);
+      const list = positions[f.argIdx];
       if (!list.includes(idx)) list.push(idx);
       // Only the innermost arg-active frame — same as a direct identifier use.
       return;
@@ -1715,6 +1718,13 @@ const finalizeSite = (site: MutableSite): SiteRecord => {
     while (end > 0 && bare[end - 1].length === 0) end--;
     // Preserve empty `[]` as the "tracked, no bare uses" sentinel (#4424).
     if (end < bare.length) site.argBare = bare.slice(0, end);
+  }
+  const dynamic = site.argDynamic;
+  if (dynamic !== undefined) {
+    let end = dynamic.length;
+    while (end > 0 && dynamic[end - 1].length === 0) end--;
+    if (end === 0) delete site.argDynamic;
+    else if (end < dynamic.length) site.argDynamic = dynamic.slice(0, end);
   }
   return site as SiteRecord;
 };

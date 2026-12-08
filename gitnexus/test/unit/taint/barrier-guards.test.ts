@@ -302,6 +302,32 @@ describe('barrier values observed by the recorder (#4424)', () => {
     );
   });
 
+  // The body passes the whole-value check through its string form; its `host` slot
+  // is a different value that nothing validated.
+  const slotted = () => ({
+    body: {
+      host: changed,
+      toString() {
+        return 'good';
+      },
+    },
+    query: changed,
+  });
+
+  it.each([
+    ['a dynamic index', 'record(data[key]);', warning],
+    ['a static member', 'record(data.host);', warning],
+    ['a dynamic index beside the whole value', 'record(data + data[key]);', null],
+    ['the whole value', 'record(data);', safe],
+  ])('treats a whole-value check as covering %s only when it reads the value', (_, read, want) => {
+    const expected = want ?? { checked: 'good', recorded: [`good${changed}`], finding: true };
+    check(
+      `const data = req.body; const key = 'host'; if (!isValidText(data)) return; ${read}`,
+      slotted,
+      expected,
+    );
+  });
+
   const memberAliases = [
     ['const {body: a} = req;', 'a.host = req.query;'],
     ['const outer = {...req};', 'outer.body.host = req.query;'],
@@ -956,6 +982,18 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(sinkBarrierArgMatch([{ ...callNoBare, argBare: [] }, member], 0, 0, 0)).toEqual({
       kind: 'property',
       property: 'host',
+    });
+  });
+
+  it('never classifies a dynamic-index read as a plain whole-binding use (#4424)', () => {
+    const call: SiteRecord = { kind: 'call', callee: 'exec', args: [[0]], argBare: [] };
+    expect(sinkBarrierArgMatch([call], 0, 0, 0)).toEqual({ kind: 'plain' });
+    expect(sinkBarrierArgMatch([{ ...call, argDynamic: [[0]] }], 0, 0, 0)).toEqual({
+      kind: 'underKill',
+    });
+    // Another argument's dynamic read does not change this argument.
+    expect(sinkBarrierArgMatch([{ ...call, argDynamic: [[], [0]] }], 0, 0, 0)).toEqual({
+      kind: 'plain',
     });
   });
 

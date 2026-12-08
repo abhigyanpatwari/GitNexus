@@ -178,6 +178,8 @@ const isSafeSiteList = (sites: unknown, bindingCount: number): boolean => {
     if (site.args !== undefined && !safeArgPositions(site.args, occurrenceInRange)) return false;
     // Bare-arg positions are binding-index lists (no via-tags).
     if (site.argBare !== undefined && !safeArgPositions(site.argBare, bindingInRange)) return false;
+    if (site.argDynamic !== undefined && !safeArgPositions(site.argDynamic, bindingInRange))
+      return false;
     if (site.kind === 'member-read') {
       // The matcher dereferences both unconditionally on member reads.
       if (!bindingInRange(site.object) || typeof site.property !== 'string') return false;

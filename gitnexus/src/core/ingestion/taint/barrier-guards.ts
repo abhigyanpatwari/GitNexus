@@ -977,6 +977,19 @@ export function bareBindingsAtArg(
 }
 
 /**
+ * Bindings read through a dynamic index (`data[key]`) in call `siteIndex` arg
+ * `argPos`. The key is unproven, so such a read is never a plain whole-binding
+ * use. Empty when the provider does not populate {@link SiteRecord.argDynamic}.
+ */
+function dynamicBindingsAtArg(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+): readonly number[] {
+  return sites[siteIndex]?.argDynamic?.[argPos] ?? [];
+}
+
+/**
  * How a sink argument should match a barrier controller for binding `b`.
  * Distinguishes plain binding (no member reads) from under-kill cases that
  * must not fall through as `sinkProperty === undefined` (#4424).
@@ -992,8 +1005,8 @@ export type SinkBarrierArgMatch =
  * - `plain` — no member reads (`exec(data)`).
  * - `property` — pure `b.prop` (not deeper, not mixed with bare `b`), only when
  *   the call site tracks {@link SiteRecord.argBare}.
- * - `underKill` — mixed / multi-prop / deeper, or member-read without argBare
- *   metadata from the provider.
+ * - `underKill` — mixed / multi-prop / deeper / dynamic-index, or member-read
+ *   without argBare metadata from the provider.
  */
 export function sinkBarrierArgMatch(
   sites: readonly SiteRecord[],
@@ -1002,6 +1015,8 @@ export function sinkBarrierArgMatch(
   bindingIdx: number,
 ): SinkBarrierArgMatch {
   const props = memberPropertiesAtArg(sites, siteIndex, argPos);
+  if (dynamicBindingsAtArg(sites, siteIndex, argPos).includes(bindingIdx))
+    return { kind: 'underKill' };
   if (props.length === 0) return { kind: 'plain' };
   if (props.length > 1) return { kind: 'underKill' };
   if (argHasDeeperMemberRead(sites, siteIndex, argPos)) return { kind: 'underKill' };
