@@ -882,6 +882,31 @@ const GRAPH_IDLE_TIMEOUT_MS = 120_000;
  * stalled server; this only stops one that trickles bytes indefinitely. */
 const GRAPH_DOWNLOAD_MAX_MS = 30 * 60_000;
 
+/**
+ * The error a failed graph download reports. fetchWithTimeout maps a timeout
+ * before the response arrives; one during the body read arrives as a raw
+ * DOMException. Both are reported the same way; any other error is unchanged.
+ */
+const graphDownloadError = (error: unknown, url: string, stalled: boolean): unknown => {
+  const timedOut =
+    (error instanceof DOMException && error.name === 'TimeoutError') ||
+    (error instanceof BackendError && error.code === 'timeout');
+  if (!timedOut) return error;
+  if (stalled) {
+    return new BackendError(
+      `Graph download from ${url} stalled: no data for ${GRAPH_IDLE_TIMEOUT_MS}ms`,
+      0,
+      'timeout',
+    );
+  }
+  if (error instanceof BackendError) return error;
+  return new BackendError(
+    `Request to ${url} timed out after ${GRAPH_DOWNLOAD_MAX_MS}ms`,
+    0,
+    'timeout',
+  );
+};
+
 /** Fetch the graph (nodes + relationships). Content stripped by default.
  * `maxNodes`/`maxEdges` arm a streaming circuit breaker (#2178): if the streamed
  * count crosses either limit, the download aborts with a GraphTooLargeError
@@ -958,25 +983,7 @@ export const fetchGraph = async (
     }
     return JSON.parse(new TextDecoder().decode(combined));
   } catch (error: unknown) {
-    // fetchWithTimeout maps a timeout before the response arrives; one during
-    // the body read reaches here as a raw DOMException. Report both the same way.
-    const timedOut =
-      (error instanceof DOMException && error.name === 'TimeoutError') ||
-      (error instanceof BackendError && error.code === 'timeout');
-    if (!timedOut) throw error;
-    if (idle.signal.aborted) {
-      throw new BackendError(
-        `Graph download from ${url} stalled: no data for ${GRAPH_IDLE_TIMEOUT_MS}ms`,
-        0,
-        'timeout',
-      );
-    }
-    if (error instanceof BackendError) throw error;
-    throw new BackendError(
-      `Request to ${url} timed out after ${GRAPH_DOWNLOAD_MAX_MS}ms`,
-      0,
-      'timeout',
-    );
+    throw graphDownloadError(error, url, idle.signal.aborted);
   } finally {
     clearTimeout(idleTimer);
   }
