@@ -98,6 +98,23 @@ export function isConstrainedPdgBuild(
   );
 }
 
+function reservedMainHeapMb(
+  request: AnalysisResourceRequest,
+  maximumMainMb: number,
+  totalMb: number,
+  inheritsMainHeap: boolean,
+): number {
+  if (request.mainHeapMb !== undefined) return integer(request.mainHeapMb, 'main heap reservation');
+  const inheritedLimit = inheritsMainHeap
+    ? Math.max(MIN_MAIN_HEAP_MB, Math.floor(totalMb * 0.35))
+    : Infinity;
+  const runtimeLimit =
+    request.mainHeapLimitMb === undefined
+      ? Infinity
+      : Math.max(MIN_MAIN_HEAP_MB, integer(request.mainHeapLimitMb, 'main heap limit'));
+  return Math.min(16_384, maximumMainMb, inheritedLimit, runtimeLimit);
+}
+
 function integer(value: number, label: string, minimum = 1): number {
   if (!Number.isSafeInteger(value) || value < minimum) {
     throw new Error(`${label} must be a safe integer of at least ${minimum}`);
@@ -203,17 +220,7 @@ export function resolveAnalysisResourceBudget(
         ),
       )
     : totalMb - Math.max(embeddingFixedMb, parseFixedMb);
-  const mainHeapMb =
-    request.mainHeapMb === undefined
-      ? Math.min(
-          16_384,
-          maximumMainMb,
-          inheritsMainHeap ? Math.max(MIN_MAIN_HEAP_MB, Math.floor(totalMb * 0.35)) : Infinity,
-          request.mainHeapLimitMb === undefined
-            ? Infinity
-            : Math.max(MIN_MAIN_HEAP_MB, integer(request.mainHeapLimitMb, 'main heap limit')),
-        )
-      : integer(request.mainHeapMb, 'main heap reservation');
+  const mainHeapMb = reservedMainHeapMb(request, maximumMainMb, totalMb, inheritsMainHeap);
   const totalBytes = bytes(totalMb, 'resource budget');
   // --memory-budget has an established 200 MiB minimum. Preserve that explicit
   // choice; the larger floor is only the automatic sizing policy.
@@ -247,19 +254,20 @@ export function resolveAnalysisResourceBudget(
   const chargedWorkerMb = inheritsMainHeap
     ? Math.max(mainHeapMb, explicitWorkerHeapMb ?? MIN_WORKER_HEAP_MB) + WORKER_NATIVE_MB
     : workerReserveMb;
-  const workers = !includeParsing
-    ? 0
-    : request.workers === undefined
-      ? Math.min(desiredWorkers, Math.floor(workerBudgetMb / chargedWorkerMb))
-      : desiredWorkers;
+  let workers = 0;
+  if (includeParsing) {
+    workers =
+      request.workers === undefined
+        ? Math.min(desiredWorkers, Math.floor(workerBudgetMb / chargedWorkerMb))
+        : desiredWorkers;
+  }
   const ownWorkerHeapMb =
     explicitWorkerHeapMb ??
     Math.min(4096, Math.floor(workerBudgetMb / Math.max(1, workers)) - WORKER_NATIVE_MB);
-  const workerHeapMb = !includeParsing
-    ? 0
-    : inheritsMainHeap
-      ? Math.max(mainHeapMb, ownWorkerHeapMb)
-      : ownWorkerHeapMb;
+  const effectiveWorkerHeapMb = inheritsMainHeap
+    ? Math.max(mainHeapMb, ownWorkerHeapMb)
+    : ownWorkerHeapMb;
+  const workerHeapMb = includeParsing ? effectiveWorkerHeapMb : 0;
   const parseReservedMb =
     headroomMb +
     supervisorMb +

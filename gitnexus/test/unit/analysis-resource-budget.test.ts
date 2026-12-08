@@ -25,6 +25,12 @@ describe('analysis resource admission', () => {
       expect(explicit.parse.reservedBytes).toBeLessThanOrEqual(explicit.totalBytes);
     },
   );
+  it('consults the runtime heap limit only for an automatic main reservation', () => {
+    const input = { ...request, mainHeapLimitMb: 0 };
+    expect(() => resolveAnalysisResourceBudget(input)).toThrow('main heap limit');
+    expect(resolveAnalysisResourceBudget({ ...input, mainHeapMb: 512 }).mainHeapMb).toBe(512);
+  });
+
   it('rejects an explicit family budget that cannot fit the 64 KiB COPY floor', () => {
     expect(() =>
       resolveAnalysisResourceBudget({ ...request, totalMb: 2048, graphPoolGranuleRatio: 16 }),
