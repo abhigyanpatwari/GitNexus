@@ -474,5 +474,14 @@ describe('SDK tool registration extraction', () => {
         allowFileFallback: false,
       },
     ]);
+
+    const legacyOnV2 = extract(
+      `
+        import { McpServer } from '@modelcontextprotocol/server';
+        const server = new McpServer({ name: 'example', version: '2' });
+        server.tool('legacy', handler);
+      `,
+    );
+    expect(legacyOnV2).toEqual([]);
   });
 });
