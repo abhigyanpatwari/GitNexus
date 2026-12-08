@@ -48,7 +48,10 @@ rules:
       # revision and the project, pull request and revision are passed on the
       # command line; permissions are contents:read, pull-requests:read and
       # id-token:write; no cache is used; the Sonar token expires after 30
-      # minutes and can only submit an analysis. Header comment documents.
+      # minutes and can only submit an analysis. The scan job's checkout of
+      # refs/pull/N/head sets `allow-unsafe-pr-checkout` for this caller only,
+      # because actions/checkout refuses fork code under workflow_run without
+      # it. Header comment documents.
       - sonarqube-fork.yml
 
       # pull_request_target needed by claude-code-action to access secrets
