@@ -309,7 +309,15 @@ export function extractFrameworkRouteFacts(
     if (portableExpressPath(path)) return paths;
     // Escapes, braces, wildcards and quoted names can have valid router-specific syntax.
     // Withhold their folded paths without treating an unverified mount as a throw.
-    const express = /[\\*{}"]/u.test(path) ? 'unknown' : 'rejected';
+    if (
+      path.includes('?') &&
+      path
+        .slice(1)
+        .split('/')
+        .every((segment) => /^(?:[\w~-]+|:\w+\??)$/.test(segment))
+    )
+      return { hono: paths, express: 'optional-parameter' };
+    const express = /[\\*{}"]/u.test(path) ? 'unknown' : 'unverified';
     return { hono: paths, express };
   };
   return collectFacts(tree, parsed, lineOffset, lexical, constantPaths);

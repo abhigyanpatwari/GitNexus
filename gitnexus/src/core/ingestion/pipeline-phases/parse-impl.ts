@@ -1593,6 +1593,10 @@ export async function runChunkedParseAndResolve(
   for (const [resolve, files] of routeFactGroups) {
     for (const route of resolve(files, {
       resolveImportTargets: resolveRouteModuleTargets,
+      resolutionConfigFor: (file) => {
+        const language = getLanguageFromFilename(file);
+        return language ? routeResolutionConfigs.get(language) : undefined;
+      },
       routeHookConfig,
     })) {
       const routes = resolvedRoutesByFile.get(route.filePath) ?? [];

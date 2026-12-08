@@ -26,6 +26,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import path from 'path';
+import { declaresExpressFour } from './express-route-version.js';
 import { createRequire } from 'node:module';
 import type Parser from 'tree-sitter';
 
@@ -65,6 +66,7 @@ export interface NodeWorkspacePackage {
 }
 
 export interface NodeWorkspacePackages {
+  readonly expressFourDirs?: ReadonlySet<string>;
   /** Package name (`@repo/utils`, `utils`) -> that package. */
   readonly byName: ReadonlyMap<string, NodeWorkspacePackage>;
   /** Nearest package.json controls module format, including unnamed and non-workspace packages. */
@@ -749,12 +751,14 @@ async function loadNodeWorkspacePackagesUncached(
   const scope = await loadWorkspaceScope(repoRoot);
   const byName = new Map<string, NodeWorkspacePackage>();
   const packageModules = new Map<string, boolean>();
+  const expressFourDirs = new Set<string>();
   const unscanned = new Set<string>();
   for await (const entry of workspaceManifests(repoRoot, unscanned)) {
     if (!entry) continue;
     const { dir, manifest } = entry;
     const relDir = repoRelativeDir(repoRoot, dir);
     packageModules.set(relDir, manifest.type === 'module');
+    if (declaresExpressFour(manifest)) expressFourDirs.add(relDir);
     // A manifest outside the declared workspace supplies its format but is not addressable.
     if (!admits(scope, relDir)) continue;
     const pkg = await readManifest(manifest, repoRoot, dir);
@@ -774,6 +778,15 @@ async function loadNodeWorkspacePackagesUncached(
     });
     return packages;
   }
+  return completeWorkspacePackages(byName, packageModules, expressFourDirs);
+}
+
+function completeWorkspacePackages(
+  byName: Map<string, NodeWorkspacePackage>,
+  packageModules: Map<string, boolean>,
+  expressFourDirs: Set<string>,
+): NodeWorkspacePackages | null {
+  if (expressFourDirs.size) return { byName, packageModules, expressFourDirs };
   if ([...packageModules.values()].includes(true)) return { byName, packageModules };
   return byName.size === 0 ? null : { byName };
 }

@@ -4,6 +4,9 @@ import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
 import JavaScript from 'tree-sitter-javascript';
 import path from 'node:path';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { createTempDirPool } from '../helpers/temp-dir-pool.js';
+import { typescriptScopeResolver } from '../../src/core/ingestion/languages/typescript/scope-resolver.js';
 import {
   typescriptProvider,
   javascriptProvider,
@@ -348,6 +351,38 @@ function handler() {} function other() {}`);
       ['/safe-key', 'live'],
       ['/written', 'live'],
       ['/written/read', 'live'],
+    ]);
+  });
+
+  const packages = createTempDirPool('express-route-versions-');
+
+  it('uses the package importing Express to interpret folded optional parameters', async () => {
+    const root = packages.dir();
+    mkdirSync(path.join(root, 'legacy'));
+    writeFileSync(path.join(root, 'package.json'), '{"dependencies":{"express":"^5.3.0"}}');
+    writeFileSync(path.join(root, 'legacy/package.json'), '{"dependencies":{"express":"^4.21.2"}}');
+    const config = await typescriptScopeResolver.loadResolutionConfig?.(root);
+    const files = {
+      'legacy/router.ts': `import express from 'express'; export const router = express.Router();`,
+      'server.ts': `import express from 'express'; import { router } from './legacy/router';
+        const modern = express();
+        const OPTIONAL = '/items/:id?';
+        try { modern.get(OPTIONAL, handle); } catch {}
+        router.get(OPTIONAL, handle);
+        function handle(req, res) { res.end('items'); }`,
+    };
+    const routes = typescriptProvider.resolveRouteFacts?.(
+      Object.entries(files).map(([filePath, source]) => ({
+        filePath,
+        facts: facts(source, filePath),
+      })),
+      {
+        resolveImportTargets: (_, name) => (name === './legacy/router' ? ['legacy/router.ts'] : []),
+        resolutionConfigFor: () => config,
+      },
+    );
+    expect(routes?.map(({ routePath, lineNumber }) => [routePath, lineNumber])).toEqual([
+      ['/items/:id?', 4],
     ]);
   });
 

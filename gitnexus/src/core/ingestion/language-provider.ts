@@ -773,6 +773,7 @@ interface LanguageProviderConfig {
     files: readonly { filePath: string; facts: unknown }[],
     context: {
       readonly routeHookConfig?: RouteHookConfig;
+      readonly resolutionConfigFor?: (filePath: string) => unknown;
       resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[];
     },
   ) => ExtractedDecoratorRoute[];
