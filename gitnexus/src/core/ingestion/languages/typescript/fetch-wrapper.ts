@@ -71,7 +71,8 @@ function calleeName(node: Parser.SyntaxNode | null): string | undefined {
   }
   if (!node || !['identifier', 'this', 'super'].includes(node.type)) return undefined;
   parts.push(node.text);
-  return parts.reverse().join('.');
+  parts.reverse();
+  return parts.join('.');
 }
 
 const UNWRAPPED_TYPES: ReadonlySet<string> = new Set([
@@ -110,7 +111,7 @@ function namespaceOwners(node: Node): string[] {
       name.text.includes('\\')
     )
       return ['*'];
-    names.unshift(name.text.replace(/\s+/g, ''));
+    names.unshift(name.text.replaceAll(/\s+/g, ''));
   }
   const owners: string[] = [];
   let qualified = '';
@@ -538,7 +539,10 @@ export function createFetchWrapperContext(
     const id = stableBinding(local, false);
     if (!id) return;
     let names = exports.get(id);
-    if (!names) exports.set(id, (names = new Set()));
+    if (!names) {
+      names = new Set();
+      exports.set(id, names);
+    }
     names.add(name);
     if (kind === 'declared') {
       declaredExports.add(`${id}\0${name}`);
@@ -630,28 +634,35 @@ export function createFetchWrapperContext(
       ? argument.namedChildren[0].text
       : undefined;
   };
-  const recordLoaderUse = (at: number, eager: boolean) => {
-    if (eager) firstModuleLoad = Math.min(firstModuleLoad, at);
-    else deferredLoad = true;
+  const recordEagerLoad = (at: number) => {
+    firstModuleLoad = Math.min(firstModuleLoad, at);
+  };
+  const recordDeferredLoad = () => {
+    deferredLoad = true;
+  };
+  // Module-level code runs while the module loads; any other region runs later.
+  const recordLoaderUse = (at: number, active: Region) => {
+    if (active === rootRegion) recordEagerLoad(at);
+    else recordDeferredLoad();
   };
   const observeLoaderReference = (
     first: boolean,
     parentType: string,
     at: number,
-    eager: boolean,
+    active: Region,
   ) => {
     // A loader that escapes can be called under another name or by another function.
     if (first && parentType === 'call_expression') return;
     if (first && parentType === 'member_expression') requireMember = true;
-    recordLoaderUse(at, eager);
+    recordLoaderUse(at, active);
   };
-  const observeModuleCall = (call: Node, eager: boolean) => {
-    if (eager) firstModuleCall = Math.min(firstModuleCall, call.startIndex);
+  const observeModuleCall = (call: Node, active: Region) => {
+    if (active === rootRegion) firstModuleCall = Math.min(firstModuleCall, call.startIndex);
     if (
       call.childForFieldName('function')?.text === 'require' &&
       !isBuiltin(moduleSpecifier(call) ?? '')
     ) {
-      recordLoaderUse(call.startIndex, eager);
+      recordLoaderUse(call.startIndex, active);
     }
   };
   const recordNamedWrite = (name: string, key: string | undefined, at: number) => {
@@ -788,8 +799,14 @@ export function createFetchWrapperContext(
   };
   // The binding a callable or class value is stored into. Ancestors that only
   // wrap the value (`(fn)`, `fn as T`, `await fn`) are climbed first.
-  const storedAt = (frames: readonly Frame[], first: boolean, field?: string): Node | null => {
+  const storedAt = (
+    frames: readonly Frame[],
+    firstChild: boolean,
+    valueField?: string,
+  ): Node | null => {
     let i = frames.length - 1;
+    let first = firstChild;
+    let field = valueField;
     while (first && UNWRAPPED_TYPES.has(frames[i].type)) {
       ({ first, field } = frames[i]);
       i--;
@@ -863,7 +880,7 @@ export function createFetchWrapperContext(
     }
     // `require.cache`, `require.main`: looked at when the exports are read.
     else if (text === 'require')
-      observeLoaderReference(first, parent.type, cursor.startIndex, active === rootRegion);
+      observeLoaderReference(first, parent.type, cursor.startIndex, active);
     if (!declarations.has(cursor.startIndex))
       references.push({
         text,
@@ -1054,7 +1071,7 @@ export function createFetchWrapperContext(
   };
   const visitExportSpecifier = (node: Node) => {
     // `export { x } from './y'` declares no local export.
-    if (frames[frames.length - 2]?.node?.childForFieldName('source')) return;
+    if (frames.at(-2)?.node?.childForFieldName('source')) return;
     const name = node.childForFieldName('name');
     const alias = node.childForFieldName('alias');
     // `export type { x }` and `export { type x }` export no value.
@@ -1073,13 +1090,13 @@ export function createFetchWrapperContext(
   const visitReturn = (node: Node, active: Region, parent: Frame) => {
     if (inModule(LEXICAL_FUNCTION_TYPES)) commonJsUnknown = true;
     active.returns.push(node);
-    if (parent.type === 'statement_block' && frames[frames.length - 2]?.children === 'callable')
+    if (parent.type === 'statement_block' && frames.at(-2)?.children === 'callable')
       directReturns.add(node.id);
   };
   const visitCall = (node: Node, frame: Frame) => {
     if (node.hasError) return;
     const { region: active, deferred } = frame;
-    observeModuleCall(node, active === rootRegion);
+    observeModuleCall(node, active);
     if (MEMBER_WRITERS.has(calleeName(node.childForFieldName('function')) ?? ''))
       writtenThrough(firstNamed(node.childForFieldName('arguments')), active === rootRegion, true);
     active.calls.push(node);
@@ -1152,7 +1169,8 @@ export function createFetchWrapperContext(
   const enter = (): Frame | undefined => {
     if (!cursor.nodeIsNamed) return undefined;
     const type = cursor.nodeType;
-    const parent = frames[frames.length - 1];
+    const parent = frames.at(-1);
+    if (!parent) return undefined;
     // `unwrap` skips comments and the type arguments of `<T>value`.
     const counted = type !== 'comment' && type !== 'type_arguments';
     const first = counted && !parent.named;
@@ -1336,8 +1354,7 @@ export function createFetchWrapperContext(
     const cached = summaries.get(start);
     if (cached) return cached;
     const frames = [openSummary(start)];
-    while (frames.length > 0) {
-      const frame = frames[frames.length - 1];
+    for (let frame = frames.at(-1); frame; frame = frames.at(-1)) {
       const nested = nextNestedRegion(frame);
       if (nested) {
         frames.push(openSummary(nested));
@@ -1345,7 +1362,7 @@ export function createFetchWrapperContext(
       }
       summaries.set(frame.root, frame.result);
       frames.pop();
-      const parent = frames[frames.length - 1];
+      const parent = frames.at(-1);
       if (parent) absorb(parent, frame.result);
     }
     return summaries.get(start)!;
@@ -1359,8 +1376,8 @@ export function createFetchWrapperContext(
       if (!reachable) {
         reachable = new Set([root]);
         const queue = [root];
-        for (let i = 0; i < queue.length; i++)
-          for (const next of queue[i].edges) {
+        for (const current of queue)
+          for (const next of current.edges) {
             if (contains(fn, next.node) && !reachable.has(next)) {
               reachable.add(next);
               queue.push(next);
@@ -1622,10 +1639,9 @@ export function createFetchWrapperContext(
           readsEnvironmentOnly(rootNode, baseBinding, (node) => {
             if (declarations.has(node.startIndex)) return undefined;
             const id = stableBinding(node);
-            const target = id && imports.get(id);
+            const target = id ? imports.get(id) : undefined;
             if (
-              !target ||
-              target.kind !== 'import' ||
+              target?.kind !== 'import' ||
               (target.specifier !== 'process' && target.specifier !== 'node:process')
             )
               return undefined;
