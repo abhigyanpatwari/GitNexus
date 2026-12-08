@@ -167,7 +167,8 @@ export function constTagForId(
 }
 
 function parameterShapePart(type: string, typeClass: ParameterTypeClass): string {
-  const shape = `${type}:${typeClass.cv}:${typeClass.indirection}:${typeClass.pointerDepth.toString()}`;
+  const cv = typeClass.indirection === 'value' ? 'none' : typeClass.cv;
+  const shape = `${type}:${cv}:${typeClass.indirection}:${typeClass.pointerDepth.toString()}`;
   // Multi-level pointers that differ only per level (`T* const*` vs `const T**`)
   // share `cv`; a qualified level joins the shape text. Depth 0 and 1, and
   // pointers with no qualifier at any level, keep their existing text.
@@ -215,13 +216,7 @@ export function parameterShapeIdTag(
     const typeClass = parameterTypeClasses[i];
     if (typeClass === undefined) return '';
     if (/^[A-Z]\w*$/.test(type)) hasTemplatePlaceholder = true;
-    if (
-      typeClass.indirection !== 'value' ||
-      typeClass.pointerDepth > 0 ||
-      (typeClass.cv !== 'none' && typeClass.cv !== 'unknown')
-    ) {
-      hasDisambiguatingShape = true;
-    }
+    if (typeClass.indirection !== 'value') hasDisambiguatingShape = true;
     parts.push(parameterShapePart(type, typeClass));
   }
   if (!hasDisambiguatingShape || (!hasTemplatePlaceholder && !includeConcreteShapes)) return '';

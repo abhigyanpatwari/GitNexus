@@ -920,12 +920,21 @@ function attachReferenceFields(shape: ParameterTypeClass, o: Record<string, unkn
 
 /** Copy the template-argument and cv-level lists; false when one is malformed. */
 function attachListFields(shape: ParameterTypeClass, o: Record<string, unknown>): boolean {
-  if (Array.isArray(o.templateArguments)) {
-    if (!o.templateArguments.every((x): x is string => typeof x === 'string')) return false;
+  if (o.templateArguments !== undefined) {
+    if (
+      !Array.isArray(o.templateArguments) ||
+      !o.templateArguments.every((x): x is string => typeof x === 'string')
+    )
+      return false;
     shape.templateArguments = [...o.templateArguments];
   }
-  if (Array.isArray(o.cvLevels)) {
-    if (!o.cvLevels.every(isCvLevel)) return false;
+  if (o.cvLevels !== undefined) {
+    if (
+      !Array.isArray(o.cvLevels) ||
+      o.cvLevels.length !== shape.pointerDepth ||
+      !o.cvLevels.every(isCvLevel)
+    )
+      return false;
     shape.cvLevels = [...o.cvLevels];
   }
   return true;
@@ -941,10 +950,18 @@ function attachOptionalShapeFields(shape: ParameterTypeClass, o: Record<string, 
   ) {
     return false;
   }
-  if (o.valueCategory === 'lvalue' || o.valueCategory === 'rvalue') {
+  if (o.valueCategory !== undefined) {
+    if (o.valueCategory !== 'lvalue' && o.valueCategory !== 'rvalue') return false;
     shape.valueCategory = o.valueCategory;
   }
-  if (o.forwardingReference === true) shape.forwardingReference = true;
+  if (o.nullPointerConstant !== undefined) {
+    if (o.nullPointerConstant !== true) return false;
+    shape.nullPointerConstant = true;
+  }
+  if (o.forwardingReference !== undefined) {
+    if (o.forwardingReference !== true) return false;
+    shape.forwardingReference = true;
+  }
   return true;
 }
 
@@ -978,7 +995,11 @@ function parseJsonParameterTypeClassesCapture(
       ) {
         return undefined;
       }
-      if (typeof o.pointerDepth !== 'number' || !Number.isFinite(o.pointerDepth)) {
+      if (
+        typeof o.pointerDepth !== 'number' ||
+        !Number.isSafeInteger(o.pointerDepth) ||
+        o.pointerDepth < 0
+      ) {
         return undefined;
       }
       const shape: ParameterTypeClass = {

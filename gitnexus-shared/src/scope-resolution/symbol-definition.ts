@@ -21,6 +21,8 @@ export interface ParameterTypeClass {
   indirection: 'value' | 'lvalue-ref' | 'rvalue-ref' | 'pointer' | 'unknown';
   /** Number of pointer markers when indirection is `pointer`; otherwise 0. */
   pointerDepth: number;
+  /** The provider established that this expression can initialize a null pointer. */
+  nullPointerConstant?: true;
   /** More precise type identity when the normalized base combines distinct types. */
   typeIdentity?: string;
   /** Outer reference on a pointer with its depth and pointee shape preserved. */

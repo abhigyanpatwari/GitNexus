@@ -290,6 +290,23 @@ describe('parameterShapeIdTag', () => {
     pointerDepth: 0,
   };
 
+  it('ignores by-value cv even beside a parameter whose shape participates in the signature', () => {
+    const scalar: ParameterTypeClass = { ...refClass, indirection: 'value' };
+    const pointer: ParameterTypeClass = { ...refClass, indirection: 'pointer', pointerDepth: 1 };
+    const tag = (...classes: ParameterTypeClass[]) =>
+      parameterShapeIdTag(
+        classes.map((parameter) => parameter.base),
+        classes,
+        true,
+      );
+    for (const cv of ['const', 'volatile', 'const volatile'] as const) {
+      expect(tag({ ...scalar, cv })).toBe(tag(scalar));
+      expect(tag({ ...scalar, cv }, pointer)).toBe(tag(scalar, pointer));
+      expect(tag({ ...pointer, cv })).not.toBe(tag(pointer));
+      expect(tag({ ...refClass, cv })).not.toBe(tag(refClass));
+    }
+  });
+
   it('keeps concrete non-template shapes empty by default and emits distinct tags when includeConcreteShapes is enabled', () => {
     expect(parameterShapeIdTag(['int'], [refClass])).toBe('');
     expect(parameterShapeIdTag(['int'], [refClass], true)).toBe('~shape:int:none:lvalue-ref:0');
