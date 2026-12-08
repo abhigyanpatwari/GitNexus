@@ -33,6 +33,7 @@ import {
   type PythonResolveContext,
 } from './index.js';
 import {
+  registerPythonImplicitMethodResults,
   pythonSubtypeCallPositionalCount,
   pythonSubtypePositionalCapacity,
 } from './subtype-dispatch.js';
@@ -91,6 +92,7 @@ const pythonScopeResolver: ScopeResolver = {
   ownedMembersBindAtModuleScope: false,
   suppressReceiverLookup: (typeRef) => typeRef.source === 'decorator-unknown',
   languageProvider: pythonProvider,
+  populateNamespaceSiblings: registerPythonImplicitMethodResults,
   importEdgeReason: 'python-scope: import',
 
   resolveImportTarget: (targetRaw, fromFile, allFilePaths, _resolutionConfig, context) => {

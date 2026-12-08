@@ -32,6 +32,7 @@
 import type { Range } from 'gitnexus-shared';
 import { prototypePropertyKey } from '../utils/ecmascript-literals.js';
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
+import type { NestApplicationFacts, NestModuleFacts } from './nest-global-prefix.js';
 import { indexNestStarChains } from './nest-star-chains.js';
 import { normalizeExtractedRoutePath } from './route-path.js';
 
@@ -52,7 +53,10 @@ export interface NestInheritableRoute {
   readonly routePath: string;
 }
 
-/** A top-level class that declares routes or extends another class. */
+/**
+ * A top-level class that declares routes, extends another class, or is a
+ * `@Module()`.
+ */
 export interface NestClassFacts {
   /** Absent for `export default class { … }`, which only its export reaches. */
   readonly name?: string;
@@ -69,6 +73,13 @@ export interface NestClassFacts {
    */
   readonly names: readonly string[] | null;
   readonly routes: readonly NestInheritableRoute[];
+  /**
+   * The one prefix of a `@Controller()` class, as its routes carry it. With
+   * the file, it is what ties a route back to the class that mounts it.
+   */
+  readonly controllerPrefix?: string;
+  /** What a `@Module()` class lists; see `nest-global-prefix.ts`. */
+  readonly module?: NestModuleFacts;
 }
 
 /** A controller whose chain of same-file base classes ends at an import. */
@@ -99,6 +110,8 @@ export interface NestInheritanceFacts {
   readonly starExports: readonly string[];
   /** Local runtime exports that take precedence over this file's star exports. */
   readonly explicitValueExports?: readonly string[];
+  /** The `NestFactory.create()` calls of the file; see `nest-global-prefix.ts`. */
+  readonly applications?: readonly NestApplicationFacts[];
 }
 
 interface ResolvedClass {
@@ -230,7 +243,12 @@ interface NameSearch {
   edge: number;
 }
 
-class ClassLookup {
+/**
+ * Follows a class reference to its one declaration, through imports and
+ * `export … from` barrels. Every pass that joins NestJS facts shares one
+ * instance, so a barrel is indexed once for all of them.
+ */
+export class NestClassLookup {
   private readonly indexes = new Map<string, ReturnType<typeof indexClasses>>();
   private readonly targets = new Map<string, string | undefined>();
   private readonly exports = new Map<string, ExportResult>();
@@ -463,7 +481,7 @@ interface ClassRoot {
 /** Build the reachable inheritance forest, cutting one edge per class cycle. */
 function inheritanceForest(
   files: readonly { readonly filePath: string; readonly facts: NestInheritanceFacts }[],
-  lookup: ClassLookup,
+  lookup: NestClassLookup,
 ) {
   const nodes = new Map<ResolvedClass, ClassNode>();
   const roots: ClassRoot[] = [];
@@ -893,11 +911,11 @@ function mountTree({ root, cycle }: ClassRoot, routes: Map<string, InheritedRout
 export function resolveNestInheritedRoutes(
   files: readonly { readonly filePath: string; readonly facts: NestInheritanceFacts }[],
   resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[],
-): ExtractedDecoratorRoute[] {
-  const lookup = new ClassLookup(
+  lookup = new NestClassLookup(
     new Map(files.map((file) => [file.filePath, file.facts])),
     resolveImportTargets,
-  );
+  ),
+): ExtractedDecoratorRoute[] {
   const routes = new Map<string, InheritedRoute>();
   for (const root of inheritanceForest(files, lookup)) mountTree(root, routes);
   // Keep distinct declarations through route selection, including controllers on

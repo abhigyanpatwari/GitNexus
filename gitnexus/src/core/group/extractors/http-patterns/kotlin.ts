@@ -36,6 +36,7 @@ import {
   EXCHANGE_ANNOTATION_TO_HTTP,
   parseRequestLine,
   pushPrefix,
+  springProviderPath,
   scanSpringInheritanceProject,
   OPENFEIGN_FRAMEWORK,
   HTTP_INTERFACE_FRAMEWORK,
@@ -1614,7 +1615,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             role: 'provider',
             framework: 'spring',
             method: httpMethod,
-            path: joinPath(prefix, rawPath),
+            path: springProviderPath(prefix, rawPath),
             name: nameNode?.text ?? null,
             // Spring providers are named controller methods resolved BY NAME, so
             // `line` is inert — a named provider never falls through to line-span

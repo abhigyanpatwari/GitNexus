@@ -584,20 +584,26 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills).toHaveLength(0);
   });
 
-  it.each(['req[k] = req.query;', 'req[`body`] = req.query;', 'req[k] += req.query;'])(
-    'does not suppress after a computed member write (%s)',
-    (write) => {
-      const { flows } = analyze(`
+  it.each([
+    'req[k] = req.query;',
+    'req[`body`] = req.query;',
+    'req[k] += req.query;',
+    'req["\\x62ody"] = req.query;',
+    "req['\\u0062ody'] = req.query;",
+    'req["\\u{62}ody"] = req.query;',
+    'req["b\\ody"] = req.query;',
+    'req[ "body" ] = req.query;',
+  ])('does not suppress after a computed member write (%s)', (write) => {
+    const { flows } = analyze(`
       function f(req: any, k: string) {
         if (!isValidHostName(req.body)) return;
         ${write}
         exec(req.body);
       }
     `);
-      expect(flows.findings.length).toBeGreaterThanOrEqual(1);
-      expect(flows.kills).toHaveLength(0);
-    },
-  );
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
 
   it('still suppresses after a bracket write to a different literal property', () => {
     const { flows } = analyze(`

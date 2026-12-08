@@ -57,7 +57,11 @@ import type {
   FetchWrapperFacts,
   FetchWrapperReexport,
 } from './route-extractors/fetch-wrapper.js';
-import type { ExtractedDecoratorRoute, ExtractedToolDef } from './workers/parse-worker.js';
+import type {
+  ExtractedDecoratorRoute,
+  ExtractedToolDef,
+  FetchMountEvidence,
+} from './workers/parse-worker.js';
 import type { ElementAccessRoute } from './scope-resolution/contract/scope-resolver.js';
 import type { SemanticModel } from './model/semantic-model.js';
 
@@ -777,6 +781,31 @@ interface LanguageProviderConfig {
     },
   ) => ExtractedDecoratorRoute[];
 
+  /** Say where routes a file already emitted are served, when only all files
+   * together establish it: a prefix the application sets in another file.
+   *
+   * Called after {@link resolveRouteFacts}, with the same `files` array, so a
+   * provider can share between the two what it builds from the facts. Returns
+   * `undefined` when the project re-mounts nothing. Otherwise the returned
+   * function answers, for one decorator route of those files, the routes it
+   * becomes: itself, a copy under another prefix, or one copy per mount. It is
+   * asked about every such route, the resolved ones included, and returns the
+   * routes it does not own unchanged. */
+  readonly resolveRouteMounts?: (
+    files: readonly { filePath: string; facts: unknown }[],
+    context: {
+      resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[];
+    },
+  ) => ((route: ExtractedDecoratorRoute) => readonly ExtractedDecoratorRoute[]) | undefined;
+
+  /** Request-site evidence for matching routes relocated by a provider. */
+  readonly fetchMountEvidence?: (
+    tree: Parser.Tree,
+    parsed: ParsedFile,
+    lineOffset: number,
+    call: Parser.SyntaxNode,
+    argument: Parser.SyntaxNode,
+  ) => FetchMountEvidence;
   /** URL-bearing call candidates from the existing AST, before wrapper names
    * are known across files. Routes selects known wrappers after parsing. */
   readonly extractFetchWrapperCalls?: (
@@ -1170,6 +1199,10 @@ interface LanguageProviderConfig {
    * is how the worker-computed marks survive the worker→main boundary and the
    * disk store WITHOUT a main-thread re-parse. The main thread restores them
    * via the matching `ScopeResolver.applyCaptureSideChannel` hook.
+   *
+   * When extraction fails, `extractParsedFile` calls this hook once and
+   * discards the result, so a provider that consumes its per-file state on
+   * collection releases whatever the failed capture pass recorded.
    *
    * Cloneability contract: MUST return plain data (objects / arrays /
    * primitives — no functions, symbols, or tree-sitter `SyntaxNode`s) so it
