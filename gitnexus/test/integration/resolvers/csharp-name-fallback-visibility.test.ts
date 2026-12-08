@@ -390,6 +390,60 @@ describe('C# global-name fallback respects namespace visibility', () => {
     return runPipelineFromRepo(path.join(dir, indexRoot), () => {});
   };
 
+  let plain: PipelineResult;
+  beforeAll(async () => {
+    plain = await analyze({
+      'Lib/Color.cs': VENDOR_COLOR,
+      'App/Unrelated.cs': `using UnityEngine;
+
+namespace MyGame
+{
+    public class Unrelated
+    {
+        public void Paint() { var c = new Color(1f, 0.5f, 0f); }
+    }
+}
+`,
+      'App/GlobalNs.cs': `using UnityEngine;
+
+public class GlobalNs
+{
+    public void Paint() { var c = new Color(1f, 0.5f, 0f); }
+}
+`,
+      'App/Imported.cs': `using Vendor.Proto;
+
+namespace MyGame
+{
+    public class Imported
+    {
+        public void Paint() { var c = new Color(); }
+    }
+}
+`,
+      'App/Nested.cs': `namespace Vendor.Proto.Tools
+{
+    public class Nested
+    {
+        public void Paint() { var c = new Color(); }
+    }
+}
+`,
+      'App/Qualified.cs': `namespace MyGame
+{
+    public class Qualified
+    {
+        public void Paint() { var c = new Vendor.Proto.Color(); }
+    }
+}
+`,
+    });
+  }, 60_000);
+
+  afterAll(() => {
+    for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it.each(visibilityPrograms)(
     'checks the effective compilation for $name',
     async (program) => {
@@ -453,60 +507,6 @@ describe('C# global-name fallback respects namespace visibility', () => {
       ['Color', 'App/Vendor.cs'],
     ]);
   }, 120_000);
-
-  let plain: PipelineResult;
-  beforeAll(async () => {
-    plain = await analyze({
-      'Lib/Color.cs': VENDOR_COLOR,
-      'App/Unrelated.cs': `using UnityEngine;
-
-namespace MyGame
-{
-    public class Unrelated
-    {
-        public void Paint() { var c = new Color(1f, 0.5f, 0f); }
-    }
-}
-`,
-      'App/GlobalNs.cs': `using UnityEngine;
-
-public class GlobalNs
-{
-    public void Paint() { var c = new Color(1f, 0.5f, 0f); }
-}
-`,
-      'App/Imported.cs': `using Vendor.Proto;
-
-namespace MyGame
-{
-    public class Imported
-    {
-        public void Paint() { var c = new Color(); }
-    }
-}
-`,
-      'App/Nested.cs': `namespace Vendor.Proto.Tools
-{
-    public class Nested
-    {
-        public void Paint() { var c = new Color(); }
-    }
-}
-`,
-      'App/Qualified.cs': `namespace MyGame
-{
-    public class Qualified
-    {
-        public void Paint() { var c = new Vendor.Proto.Color(); }
-    }
-}
-`,
-    });
-  }, 60_000);
-
-  afterAll(() => {
-    for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
-  });
 
   it('refuses a bare type from a namespace the caller never imports', () => {
     expect(callTargetsFrom(plain, 'Paint', 'App/Unrelated.cs')).toEqual([]);
