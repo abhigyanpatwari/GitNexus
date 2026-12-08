@@ -1,3 +1,4 @@
+import { inSeries } from '../../../lib/utils.js';
 import { tarjanScc } from '../cfg/reaching-defs-graph.js';
 
 /**
@@ -157,16 +158,21 @@ export async function reentrantExports(
 ): Promise<Set<string>> {
   const dependencies = new Map<string, Set<string> | undefined>();
   let frontier = files;
-  while (frontier.size > 0) {
-    const parsed = await read(frontier);
+  // Each level is the dependencies the previous one revealed, so levels read one
+  // after another. `inSeries` pulls the next level only after the step ends.
+  function* levels(): Generator<ReadonlySet<string>> {
+    while (frontier.size > 0) yield frontier;
+  }
+  await inSeries(levels(), async (level) => {
+    const parsed = await read(level);
     const next = new Set<string>();
-    for (const path of frontier) {
+    for (const path of level) {
       const deps = moduleLoadTargets(parsed.get(path), (name) => targets(path, name));
       dependencies.set(path, deps);
-      for (const dep of deps ?? []) if (!frontier.has(dep) && !dependencies.has(dep)) next.add(dep);
+      for (const dep of deps ?? []) if (!level.has(dep) && !dependencies.has(dep)) next.add(dep);
     }
     frontier = next;
-  }
+  });
   return unsettledExports(files, dependencies);
 }
 
