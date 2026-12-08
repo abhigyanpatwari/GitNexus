@@ -84,6 +84,9 @@ ${unboundCallableQuery('declaration.function')}
 (generator_function) @scope.function @receiver-owner.this
 (arrow_function) @scope.function
 (method_definition) @scope.function @receiver-owner.this
+;; ES2022 class static initialization blocks (§15.7.3.3): isolate \`var\` and
+;; bind their own (class-static) \`this\` without creating a named callable node.
+(class_static_block) @scope.function @receiver-owner.this
 
 ;; Object literals get their own scope boundary -- see the matching
 ;; comment in typescript/query.ts (#2545/#2551). Prevents a
