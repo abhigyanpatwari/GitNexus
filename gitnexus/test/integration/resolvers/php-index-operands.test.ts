@@ -23,6 +23,7 @@ it('rejects invalid native array offsets while preserving ArrayAccess calls', as
   expect(callers).toEqual([
     'replaceByCall',
     'replaceByConstructor',
+    'replaceByNestedCall',
     'validCustom',
     'validKey',
     'validNested',
@@ -55,6 +56,7 @@ it('retains the native-array refusal across a parse shard, including a literal r
     'badDisplay',
     'badFirst',
     'badInner',
+    'badNested',
     'badObject',
     'badParam',
   ]);

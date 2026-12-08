@@ -69,6 +69,18 @@ function isNativeArray(value: SyntaxNode, statement?: SyntaxNode): boolean {
 
 const SCALAR_LITERALS = new Set(['integer', 'float', 'boolean', 'null', 'string']);
 
+/** A display of literals, however deeply nested, runs no user code. */
+function literalDisplay(node: SyntaxNode): boolean {
+  if (node.type !== 'array_creation_expression') return false;
+  return node.namedChildren.every(
+    (entry) =>
+      entry.type === 'array_element_initializer' &&
+      entry.namedChildren.every(
+        (child) => SCALAR_LITERALS.has(child.type) || literalDisplay(child),
+      ),
+  );
+}
+
 /** Evaluating a key expression can replace the receiver before PHP reads the offset. */
 function invalidNativeKey(key: SyntaxNode, statement?: SyntaxNode): boolean {
   if (key.type === 'variable_name') {
@@ -77,14 +89,7 @@ function invalidNativeKey(key: SyntaxNode, statement?: SyntaxNode): boolean {
   }
   if (key.type === 'object_creation_expression')
     return /^new\s+\\stdClass\s*(?:\(\s*\))?$/i.test(key.text);
-  return (
-    key.type === 'array_creation_expression' &&
-    key.namedChildren.every(
-      (entry) =>
-        entry.type === 'array_element_initializer' &&
-        entry.namedChildren.every((child) => SCALAR_LITERALS.has(child.type)),
-    )
-  );
+  return literalDisplay(key);
 }
 
 export function phpSubscriptSelectsElement(subscript: SyntaxNode): boolean {
