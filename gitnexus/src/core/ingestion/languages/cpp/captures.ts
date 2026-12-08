@@ -1669,27 +1669,44 @@ function splitIntegerLiteral(text: string): { digits: string; suffix: string } |
   return { digits, suffix };
 }
 
-function integerLiteralType(length: string): string {
-  if (length === 'll') return 'long long';
-  if (length === 'l') return 'long';
-  return 'int';
-}
+// [lex.icon]: the first type of the suffix's list that holds the value, with the
+// LP64 widths g++ uses on Linux and macOS (int 32 bits, long and long long 64).
+// On an LLP64 target `long` has 32 bits; the types only differ by name and every
+// integer type converts to the others at the same rank, so only the preference
+// for an exact `long` parameter over a conversion can go missing there.
+const INTEGER_LITERAL_TYPES = [
+  { type: 'int', bits: 32, unsigned: false },
+  { type: 'unsigned int', bits: 32, unsigned: true },
+  { type: 'long', bits: 64, unsigned: false },
+  { type: 'unsigned long', bits: 64, unsigned: true },
+  { type: 'long long', bits: 64, unsigned: false },
+  { type: 'unsigned long long', bits: 64, unsigned: true },
+];
+// Where the list starts for an `l` or `ll` suffix.
+const INTEGER_LITERAL_FIRST_TYPE: Record<string, number> = { '': 0, l: 2, ll: 4 };
 
-/** Whether a literal wider than six digits still fits the first type its suffix allows. */
-function integerLiteralFits(digits: string, type: string, unsigned: boolean): boolean {
-  if (digits.length > 66) return false;
-  const magnitude = BigInt(/^0[0-7]+$/.test(digits) ? `0o${digits.slice(1)}` : digits);
-  const bits = type === 'long long' ? 64 : 32;
-  return magnitude < 1n << BigInt(bits - (unsigned ? 0 : 1));
+function integerLiteralMagnitude(digits: string): bigint | undefined {
+  // Six characters never exceed an int, and a literal beyond 66 characters fits no type.
+  if (digits.length <= 6) return 0n;
+  if (digits.length > 66) return undefined;
+  return BigInt(/^0[0-7]+$/.test(digits) ? `0o${digits.slice(1)}` : digits);
 }
 
 function integerLiteralClass(digits: string, rawSuffix: string): ParameterTypeClass | undefined {
   const suffix = rawSuffix.toLowerCase();
+  const magnitude = integerLiteralMagnitude(digits);
+  if (magnitude === undefined) return undefined;
   const unsigned = suffix.includes('u');
-  const type = integerLiteralType(suffix.replace('u', ''));
-  // Large integer literals can advance to an implementation-dependent type.
-  if (digits.length > 6 && !integerLiteralFits(digits, type, unsigned)) return undefined;
-  return valueTypeClass('int', 'rvalue', unsigned ? `unsigned ${type}` : type);
+  // A decimal literal without `u` takes only signed types; `u` takes only unsigned ones.
+  const signedOnly = !unsigned && /^[1-9]/.test(digits);
+  const first = INTEGER_LITERAL_FIRST_TYPE[suffix.replace('u', '')];
+  const type = INTEGER_LITERAL_TYPES.slice(first).find(
+    (candidate) =>
+      (!unsigned || candidate.unsigned) &&
+      (!signedOnly || !candidate.unsigned) &&
+      magnitude < 1n << BigInt(candidate.bits - (candidate.unsigned ? 0 : 1)),
+  );
+  return type === undefined ? undefined : valueTypeClass('int', 'rvalue', type.type);
 }
 
 /** A hexadecimal floating literal needs a mantissa with at least one digit and a binary exponent. */

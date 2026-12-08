@@ -190,6 +190,15 @@ int pick(char*) { return 2; }
 int caller(int* p) { return pick(p); }
 int main() { return caller(nullptr) != 1; }`,
   },
+  {
+    name: 'literal wider than int',
+    caller: 'wide',
+    callee: 'take',
+    line: 1,
+    source: `int take(int) { return 1; }
+int take(...) { return 2; }
+int wide() { return take(2147483648); }`,
+  },
 ];
 describe.each(programs)('$name', ({ source, caller, callee, line }) => {
   const fixture = useFixture('cpp-standard-conversion', { 'case.cpp': source });

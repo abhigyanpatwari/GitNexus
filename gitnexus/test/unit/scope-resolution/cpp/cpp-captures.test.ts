@@ -948,6 +948,54 @@ describe('C++ argument value categories and multi-level qualifiers (#4418)', () 
     ]);
   });
 
+  it('types an integer literal with the first type of [lex.icon] that holds its value', () => {
+    // Expected types are what g++ -std=c++20 on LP64 reports through decltype for each literal.
+    const literals: Array<[string, string]> = [
+      ['2147483647', 'int'],
+      ['2147483648', 'long'],
+      ['4294967296', 'long'],
+      ['9223372036854775807', 'long'],
+      ['0x7fffffff', 'int'],
+      ['0x80000000', 'unsigned int'],
+      ['0xffffffff', 'unsigned int'],
+      ['0x100000000', 'long'],
+      ['0xffffffffffffffff', 'unsigned long'],
+      ['4294967295u', 'unsigned int'],
+      ['4294967296u', 'unsigned long'],
+      ['3000000000L', 'long'],
+      ['3000000000LL', 'long long'],
+      ['0x8000000000000000LL', 'unsigned long long'],
+      ['18446744073709551615ull', 'unsigned long long'],
+      ["1'000'000'000'000", 'long'],
+    ];
+    const classes = argClasses(
+      `
+        void take(int);
+        void test() {
+          ${literals.map(([text]) => `take(${text});`).join('\n')}
+        }
+      `,
+      'take',
+    ).map((c) => c[0]);
+    expect(classes).toHaveLength(literals.length);
+    classes.forEach((typeClass, i) => {
+      expect(typeClass.base, literals[i][0]).toBe('int');
+      expect(typeClass.typeIdentity ?? 'int', literals[i][0]).toBe(literals[i][1]);
+      expect(typeClass.valueCategory, literals[i][0]).toBe('rvalue');
+    });
+  });
+
+  it('leaves an integer literal that no integer type holds unclassified', () => {
+    const classes = argClasses(
+      `
+        void take(int);
+        void test() { take(18446744073709551616); }
+      `,
+      'take',
+    ).map((c) => c[0].cv);
+    expect(classes).toEqual(['unknown']);
+  });
+
   it('leaves string literals, braced lists and GNU compound literals unclassified', () => {
     const classes = argClasses(
       `
