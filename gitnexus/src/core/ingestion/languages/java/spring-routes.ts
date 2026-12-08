@@ -343,16 +343,6 @@ function annotationRoutePathsOrDefault(ann: Parser.SyntaxNode): string[] {
   return annotationHasRouteMember(ann) ? [] : [''];
 }
 
-/** Class-level `@RequestMapping` prefixes for a type (array-aware; may be []). */
-function typeClassPrefixes(typeNode: Parser.SyntaxNode): string[] {
-  const prefixes: string[] = [];
-  for (const ann of declarationAnnotations(typeNode)) {
-    if (isClassLevelMappingAnnotation(annotationName(ann)))
-      prefixes.push(...annotationRoutePaths(ann));
-  }
-  return prefixes;
-}
-
 /**
  * Build the project-wide `SharedSpringType` view for one Java file: every class
  * and interface with its class prefixes, implemented interfaces, controller
@@ -366,6 +356,7 @@ function typeClassPrefixes(typeNode: Parser.SyntaxNode): string[] {
  */
 export function extractSpringTypes(tree: Parser.Tree, filePath: string): SharedSpringType[] {
   const out: SharedSpringType[] = [];
+  const mappingOf = springTypeMappings(tree.rootNode);
   for (const match of getTypeDeclarationQuery().matches(tree.rootNode)) {
     const typeNode = match.captures.find((c) => c.name === 'type')?.node;
     if (!typeNode) continue;
@@ -377,6 +368,7 @@ export function extractSpringTypes(tree: Parser.Tree, filePath: string): SharedS
     const isController =
       kind === 'class' && (annNames.has('RestController') || annNames.has('Controller'));
     const classMethods = typeRequestMethods(typeNode);
+    const prefix = mappingOf(typeNode).prefix;
 
     const methods = directMethods(typeNode)
       .map((methodNode) => {
@@ -401,7 +393,8 @@ export function extractSpringTypes(tree: Parser.Tree, filePath: string): SharedS
       filePath,
       kind,
       name,
-      classPrefixes: typeClassPrefixes(typeNode),
+      classPrefixes: prefix?.paths ?? [],
+      ...(prefix && !prefix.complete && { prefixUnreadable: true }),
       implementedInterfaces: kind === 'class' ? implementedInterfaceNames(typeNode) : [],
       isController,
       methods,

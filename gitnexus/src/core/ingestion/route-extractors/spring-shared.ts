@@ -337,6 +337,12 @@ export interface SharedSpringType {
   name: string;
   /** Class-level `@RequestMapping` prefixes — one per array element. */
   classPrefixes: string[];
+  /**
+   * The class-level mapping carries a prefix the collector cannot read (a constant,
+   * a placeholder). Inheriting a route under it would drop that prefix, so the type
+   * contributes no inherited routes.
+   */
+  prefixUnreadable?: boolean;
   implementedInterfaces: string[];
   isController: boolean;
   methods: Array<{ name: string; routes: Array<{ method: string; path: string }> }>;
@@ -385,6 +391,10 @@ export function resolveInheritedSpringRoutes(types: SharedSpringType[]): Inherit
       interfaceRoutes.set(type.name, null);
       continue;
     }
+    if (type.prefixUnreadable) {
+      interfaceRoutes.set(type.name, new Map());
+      continue;
+    }
     const prefixes = type.classPrefixes.length ? type.classPrefixes : [''];
     const methodMap = new Map<string, IntermediateRoute[]>();
     for (const method of type.methods) {
@@ -404,7 +414,7 @@ export function resolveInheritedSpringRoutes(types: SharedSpringType[]): Inherit
 
   const out: InheritedSpringRoute[] = [];
   for (const type of types) {
-    if (type.kind !== 'class' || !type.isController) continue;
+    if (type.kind !== 'class' || !type.isController || type.prefixUnreadable) continue;
     // Cross-product the controller's own class prefixes with each inherited
     // route; `['']` keeps the common no-prefix controller emitting the
     // interface path unchanged.

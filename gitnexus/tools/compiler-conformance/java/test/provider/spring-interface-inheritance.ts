@@ -457,6 +457,65 @@ describe('Spring type collector: methods of nested and anonymous types', () => {
   });
 });
 
+describe('Spring type collector: class prefixes it cannot read', () => {
+  // java reflection: `@RequestMapping(Paths.BASE)` is "/base" (PRRT_kwDOPXS5wc7BSp55 probe), so
+  // an inherited route cannot be published without it.
+  const UNREADABLE = [
+    ['a constant on the interface', '@RequestMapping(Paths.BASE)', ''],
+    ['a placeholder on the interface', '@RequestMapping("${api.base}")', ''],
+    ['a constant element on the interface', '@RequestMapping({"/a", Paths.BASE})', ''],
+  ];
+  for (const [label, mapping] of UNREADABLE) {
+    it(`publishes nothing for ${label}`, () => {
+      const iface = {
+        path: 'Api.java',
+        src: `package com.example;
+import org.springframework.web.bind.annotation.*;
+${mapping}
+public interface Api { @GetMapping("/items") Object list(); }
+`,
+      };
+      const ctl = controller(
+        'Ctl.java',
+        'public class Ctl implements Api',
+        'public Object list() { return null; }',
+      );
+      assertBothSides([iface, ctl], []);
+    });
+  }
+
+  it('publishes nothing when the controller prefix is a constant', () => {
+    const ctl = controller(
+      'Ctl.java',
+      '@RequestMapping(Paths.BASE)\npublic class Ctl implements Api',
+      'public Object list() { return null; }',
+    );
+    assertBothSides([API, ctl], []);
+  });
+
+  it('keeps a readable prefix that sits beside an unreadable type', () => {
+    const other = {
+      path: 'Other.java',
+      src: `package com.example;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/v2")
+public interface Other { @GetMapping("/other") Object other(); }
+`,
+    };
+    const ctl = controller(
+      'Ctl.java',
+      '@RequestMapping(Paths.BASE)\npublic class Ctl implements Api',
+      'public Object list() { return null; }',
+    );
+    const ok = controller(
+      'Ok.java',
+      '@RequestMapping("/base")\npublic class Ok implements Other',
+      'public Object other() { return null; }',
+    );
+    assertBothSides([API, other, ctl, ok], ['GET /base/v2/other']);
+  });
+});
+
 describe('Spring type collector: implemented interfaces', () => {
   // java reflection: `implements Handler<Api>` implements Handler only (PRRT_kwDOPXS5wc7BSp6B probe).
   const GENERIC = [

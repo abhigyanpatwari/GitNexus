@@ -742,6 +742,7 @@ function collectSpringTypes(filePath: string, tree: Parser.Tree): SharedSpringTy
     const typeNameNode = match.captures.type_name;
     if (!typeNode || !typeNameNode) continue;
     const kind = typeNode.type === 'interface_declaration' ? 'interface' : 'class';
+    const prefix = mappingFor(typeNode).prefix;
     const methods = collectDirectMethods(typeNode)
       .map((methodNode) => ({
         name: getNodeName(methodNode),
@@ -756,7 +757,8 @@ function collectSpringTypes(filePath: string, tree: Parser.Tree): SharedSpringTy
       filePath,
       kind,
       name: typeNameNode.text,
-      classPrefixes: mappingFor(typeNode).prefix?.paths ?? [],
+      classPrefixes: prefix?.paths ?? [],
+      ...(prefix && !prefix.complete && { prefixUnreadable: true }),
       implementedInterfaces: kind === 'class' ? collectImplementedInterfaces(typeNode) : [],
       isController: kind === 'class' && hasAnnotation(typeNode, ['RestController', 'Controller']),
       methods,
