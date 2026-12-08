@@ -665,6 +665,14 @@ const sanitizeEntries = (entries: RegistryEntry[]): RegistryEntry[] =>
   });
 
 /**
+ * What a registry row needs in the fields that identify a repo: a string that
+ * is not blank. One predicate for both sides of the file, so that a row
+ * {@link registerRepo} writes is always a row the strict reader accepts.
+ */
+const identifies = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim() !== '';
+
+/**
  * A registry row we can actually resolve a repo from.
  *
  * `Array.isArray` is not enough on the strict path: `[{}]` is a JSON array, so
@@ -697,7 +705,6 @@ const sanitizeEntries = (entries: RegistryEntry[]): RegistryEntry[] =>
 const isResolvableEntry = (value: unknown): value is RegistryEntry => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const e = value as Record<string, unknown>;
-  const identifies = (v: unknown): boolean => typeof v === 'string' && v.trim() !== '';
   return identifies(e.name) && identifies(e.storagePath) && typeof e.path === 'string';
 };
 
@@ -964,6 +971,22 @@ const hasCustomAlias = (entry: RegistryEntry, inferredName: string | null): bool
   return true;
 };
 
+/**
+ * The strict reader refuses a row whose name is blank, and the whole registry
+ * with it. Writing one would lock every later analyze, remove and query on this
+ * machine out until registry.json is edited by hand, so the write is refused,
+ * whatever supplied the name: a caller's `opts.name` (`explicit`), or a
+ * repository nothing names (a filesystem root has an empty basename).
+ */
+const assertNameIdentifies = (name: string, repoPath: string, explicit: boolean): void => {
+  if (identifies(name)) return;
+  throw new Error(
+    explicit
+      ? `Refusing to register ${repoPath}: the registry name must not be empty.`
+      : `Refusing to register ${repoPath}: neither its git remote nor its path gives it a registry name. Pass one with --name <alias>.`,
+  );
+};
+
 type RegisterRepoUnlockedResult = {
   name: string;
   rename?: { previousName: string; nextName: string };
@@ -1092,6 +1115,8 @@ const registerRepoUnlocked = async (
       name = inferred ?? path.basename(resolveRepoIdentityRoot(resolved));
     }
   }
+
+  assertNameIdentifies(name, resolved, opts?.name !== undefined);
 
   // Duplicate-name guard: only fire when the user EXPLICITLY asked for
   // this name (via opts.name or a preserved alias). Unqualified basename
@@ -1693,7 +1718,8 @@ const registryMiss = (entries: RegistryEntry[], target: string): RegistryNotFoun
 export const resolveRegistryEntry = (entries: RegistryEntry[], target: string): RegistryEntry => {
   // An empty target names nothing, in either tier. As a path it is the
   // working directory (`path.resolve('')`), and as a name it equals the name
-  // of an entry `analyze --name ""` wrote. `remove ""` would resolve to the
+  // of an entry `analyze --name ""` wrote before that name was refused; a
+  // registry from then can still hold one. `remove ""` would resolve to the
   // repository the caller stands in, or to that entry.
   if (target === '') throw registryMiss(entries, target);
 
