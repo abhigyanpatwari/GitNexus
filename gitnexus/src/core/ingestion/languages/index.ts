@@ -32,6 +32,7 @@ import { vueProvider } from './vue.js';
 import { rProvider } from './r.js';
 import { cobolProvider } from './cobol.js';
 import { zigProvider } from './zig.js';
+import { plsqlProvider } from './plsql.js';
 
 export const providers = {
   [SupportedLanguages.JavaScript]: javascriptProvider,
@@ -53,6 +54,7 @@ export const providers = {
   [SupportedLanguages.R]: rProvider,
   [SupportedLanguages.Cobol]: cobolProvider,
   [SupportedLanguages.Zig]: zigProvider,
+  [SupportedLanguages.PlSql]: plsqlProvider,
 } satisfies Record<SupportedLanguages, LanguageProvider>;
 
 /** Get provider by language enum (always succeeds for SupportedLanguages). */
