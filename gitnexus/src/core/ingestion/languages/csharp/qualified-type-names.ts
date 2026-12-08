@@ -6,6 +6,7 @@ import type { CsharpParsedImport } from './interpret.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
+import { compareCodeUnits } from '../../../../lib/utils.js';
 
 function isTypeDef(def: SymbolDefinition): boolean {
   return isClassLike(def.type) || def.type === 'Enum';
@@ -432,7 +433,7 @@ class CsharpConstructorNames {
     const parts = this.lookup(arg, start, owner)?.types;
     return parts
       ?.map((def) => def.nodeId)
-      .sort()
+      .sort(compareCodeUnits)
       .join('|');
   }
 
@@ -448,7 +449,9 @@ class CsharpConstructorNames {
         .filter((directive) => directive.kind === 'namespace');
       if (owners.length === 1) return globals;
       const key = JSON.stringify(
-        globals.map((d) => JSON.stringify([d.targetRaw, d.importsMembers === true])).sort(),
+        globals
+          .map((d) => JSON.stringify([d.targetRaw, d.importsMembers === true]))
+          .sort(compareCodeUnits),
       );
       if (signature !== undefined && signature !== key) return undefined;
       known = globals;
