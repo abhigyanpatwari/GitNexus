@@ -308,4 +308,5 @@ def test_preflight_failure_names_the_predicate_that_rejected_the_probe(
     with pytest.raises(evaluator.SandboxError, match=expected) as caught:
         evaluator._probe_servers(source, client, tmp_path)
     message = str(caught.value)
-    assert "without GitNexus" in message and "(1/1 successful tool results)" in message
+    assert "without GitNexus" in message
+    assert "(1/1 successful tool results)" in message

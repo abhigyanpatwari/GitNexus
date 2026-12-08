@@ -359,7 +359,8 @@ def _finish_with_exited_group(monkeypatch, *, cancel_during_grace, reap_during_g
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux zombie process group")
 def test_exited_parent_with_a_group_awaiting_reaping(monkeypatch):
     result, signals = _finish_with_exited_group(monkeypatch, cancel_during_grace=False, reap_during_grace=True)
-    assert result.ok and not result.forced_kill
+    assert result.ok
+    assert not result.forced_kill
     assert signals == [signal.SIGSTOP]
 
 
@@ -369,7 +370,8 @@ def test_cancellation_during_exited_group_cleanup(monkeypatch, reap_during_grace
     result, signals = _finish_with_exited_group(
         monkeypatch, cancel_during_grace=True, reap_during_grace=reap_during_grace
     )
-    assert result.state == "cancelled" and not result.ok
+    assert result.state == "cancelled"
+    assert not result.ok
     assert result.forced_kill == (not reap_during_grace)
     assert signals == ([signal.SIGSTOP] if reap_during_grace else [signal.SIGSTOP, signal.SIGKILL])
 
