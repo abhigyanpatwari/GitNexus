@@ -246,7 +246,7 @@ export function createReferenceLookup(
   const methods = buildMethodRegistry(ctx);
   const fields = buildFieldRegistry(ctx);
   const macros = buildMacroRegistry(ctx);
-  return withBoundTypes(input, (site) => {
+  return (site) => {
     if (site.kind === 'type-reference' && site.rawQualifiedName !== undefined) {
       const scope = site.lookupScope ?? site.inScope;
       const qualified = normalizeQualifiedName(site.rawQualifiedName);
@@ -376,7 +376,7 @@ export function createReferenceLookup(
     }
     currentSite = undefined;
     return resolutions;
-  });
+  };
 }
 
 function qualifierOwnsDefinition(
@@ -417,7 +417,7 @@ export function resolveReferenceSites(input: ResolveReferencesInput): ResolveRef
 
 function resolveReferenceSitesInPass(input: ResolveReferencesInput): ResolveReferencesOutput {
   const { scopes } = input;
-  const lookup = createReferenceLookup(input);
+  const lookup = withBoundTypes(input, createReferenceLookup(input));
 
   // bySourceScope is the canonical index; byTargetDef is derived from it.
   const bySourceScope = new Map<ScopeId, Reference[]>();
