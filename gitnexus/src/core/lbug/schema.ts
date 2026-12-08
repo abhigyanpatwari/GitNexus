@@ -14,6 +14,7 @@ import { createHash } from 'crypto';
 import { NODE_TABLES, REL_TABLE_NAME, REL_TYPES, EMBEDDING_TABLE_NAME } from 'gitnexus-shared';
 import type { NodeLabel, NodeTableName } from 'gitnexus-shared';
 import { parseRelationSchemaPairs } from './rel-pair-routing.js';
+import { buildNodeTableSchema } from './node-table-layout.js';
 import { LINKABLE_LABELS } from '../ingestion/scope-resolution/graph-bridge/node-lookup.js';
 import { CALL_TARGET_TYPES } from '../ingestion/model/symbol-table.js';
 // Re-export so downstream consumers keep the same import path
@@ -41,19 +42,7 @@ CREATE NODE TABLE Folder (
   PRIMARY KEY (id)
 )`;
 
-export const FUNCTION_SCHEMA = `
-CREATE NODE TABLE Function (
-  id STRING,
-  name STRING,
-  filePath STRING,
-  startLine INT64,
-  endLine INT64,
-  isExported BOOLEAN,
-  content STRING,
-  description STRING,
-  convexEndpointFactory STRING,
-  PRIMARY KEY (id)
-)`;
+export const FUNCTION_SCHEMA = buildNodeTableSchema('Function');
 
 export const CLASS_SCHEMA = `
 CREATE NODE TABLE Class (
@@ -186,8 +175,8 @@ CREATE NODE TABLE \`${name}\` (
   PRIMARY KEY (id)
 )`;
 
-export const STRUCT_SCHEMA = CODE_ELEMENT_BASE('Struct');
-export const ENUM_SCHEMA = CODE_ELEMENT_BASE('Enum');
+export const STRUCT_SCHEMA = buildNodeTableSchema('Struct');
+export const ENUM_SCHEMA = buildNodeTableSchema('Enum');
 export const MACRO_SCHEMA = CODE_ELEMENT_BASE('Macro');
 export const TYPEDEF_SCHEMA = CODE_ELEMENT_BASE('Typedef');
 export const UNION_SCHEMA = CODE_ELEMENT_BASE('Union');
@@ -195,18 +184,7 @@ export const NAMESPACE_SCHEMA = CODE_ELEMENT_BASE('Namespace');
 export const TRAIT_SCHEMA = CODE_ELEMENT_BASE('Trait');
 export const IMPL_SCHEMA = CODE_ELEMENT_BASE('Impl');
 export const TYPE_ALIAS_SCHEMA = CODE_ELEMENT_BASE('TypeAlias');
-export const CONST_SCHEMA = `
-CREATE NODE TABLE \`Const\` (
-  id STRING,
-  name STRING,
-  filePath STRING,
-  startLine INT64,
-  endLine INT64,
-  content STRING,
-  description STRING,
-  convexEndpointFactory STRING,
-  PRIMARY KEY (id)
-)`;
+export const CONST_SCHEMA = buildNodeTableSchema('Const');
 export const STATIC_SCHEMA = CODE_ELEMENT_BASE('Static');
 export const VARIABLE_SCHEMA = CODE_ELEMENT_BASE('Variable');
 export const PROPERTY_SCHEMA = `
@@ -245,7 +223,7 @@ export const DELEGATE_SCHEMA = CODE_ELEMENT_BASE('Delegate');
 export const ANNOTATION_SCHEMA = CODE_ELEMENT_BASE('Annotation');
 export const CONSTRUCTOR_SCHEMA = CODE_ELEMENT_BASE('Constructor');
 export const TEMPLATE_SCHEMA = CODE_ELEMENT_BASE('Template');
-export const MODULE_SCHEMA = CODE_ELEMENT_BASE('Module');
+export const MODULE_SCHEMA = buildNodeTableSchema('Module');
 // API route endpoints (Next.js, Express, etc.)
 export const ROUTE_SCHEMA = `
 CREATE NODE TABLE Route (
