@@ -18,7 +18,7 @@ function cliAlternative(runner: string | undefined, args: string): string {
  * Direct callers can supply a name that has not passed validateBranchName.
  */
 export function markdownSafeBranch(branch: string): string {
-  return branch.replace(/`/g, '');
+  return branch.replaceAll('`', '');
 }
 
 /** Regression-review sentence inside the detect_changes bullet (#243, #3509). */
