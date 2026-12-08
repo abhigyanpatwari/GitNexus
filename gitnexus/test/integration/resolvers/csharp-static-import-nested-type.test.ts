@@ -199,3 +199,101 @@ public class Crate {
     ]);
   });
 });
+
+describe('C# instance constructors of a statically imported type', () => {
+  const calls = usePersistedMethodCalls({
+    'Types.cs': `namespace Lib;
+public class Crate {
+  public class Shut { private Shut() {} }
+  public class Count { public Count(int n) {} }
+  public class Pick { public Pick(string text) {} private Pick(int n) {} }
+  public class Optional { public Optional(int n = 7) {} }
+  public class Empty { static Empty() {} }
+  public class Numbers {
+    public Numbers(int i) {}
+    public Numbers(long l) {}
+  }
+}`,
+    'Consumer.cs': `using static Lib.Crate;
+namespace App;
+public class Calls {
+  public object PrivateCtor() => new Shut();
+  public object Missing() => new Count();
+  public object WrongType() => new Count("x");
+  public object PrivateOverload() => new Pick(1);
+  public object ValidOverload() => new Pick("ok");
+  public object OptionalArg() => new Optional();
+  public object LongSuffix() => new Numbers(3L);
+  public object Implicit() => new Empty();
+  public object WrongImplicit() => new Empty(1);
+}`,
+  });
+
+  it.each([
+    ['PrivateCtor', 'inaccessible constructor'],
+    ['Missing', 'constructor argument count'],
+    ['WrongType', 'constructor argument types'],
+    ['PrivateOverload', 'inaccessible constructor'],
+    ['WrongImplicit', 'constructor argument count'],
+  ])('refuses %s with its cause', (method, detail) => {
+    const caller = `Method:Consumer.cs:Calls.${method}#0`;
+    expect(calls.targetsOf(caller)).toEqual([]);
+    expect(calls.outcomes).toContainEqual(
+      expect.objectContaining({ callerId: caller, reason: 'overload-inapplicable', detail }),
+    );
+  });
+
+  it.each([
+    ['ValidOverload', 'Constructor:Types.cs:Pick.Pick#1~string'],
+    ['OptionalArg', 'Constructor:Types.cs:Optional.Optional#1'],
+    ['Implicit', 'Class:Types.cs:Empty'],
+    ['LongSuffix', 'Constructor:Types.cs:Numbers.Numbers#1~long'],
+  ])('selects the instance constructor in %s', (method, target) => {
+    expect(calls.targetsOf(`Method:Consumer.cs:Calls.${method}#0`)).toEqual([target]);
+  });
+});
+
+describe('C# statically imported constructors in their declaring file', () => {
+  const calls = usePersistedMethodCalls({
+    'Types.cs': `using static Lib.Holder;
+namespace Lib {
+    public class Holder {
+        public class Primary(int n) { public int Value => n; }
+        public class Count { public Count(int n) {} }
+        public class Many { public Many(int[] values) {} }
+    }
+}
+namespace Client {
+    public class Variables {
+        public object PrimaryParameter(int n) => new Primary(n);
+        public object WrongPrimary() => new Primary("oops");
+        public object TypedParameter(int n) => new Count(n);
+        public object WrongParameter(string text) => new Count(text);
+        public object ArrayMismatch() => new Many(1);
+        public object TypedArray(int[] ns) => new Many(ns);
+        public object WrongArray(string[] text) => new Many(text);
+    }
+}`,
+  });
+  it.each([
+    ['TypedParameter', 'Count'],
+    ['PrimaryParameter', 'Primary'],
+    ['TypedArray', 'Many'],
+  ])('constructs %s', (method, type) => {
+    expect(calls.targetsOf(`Method:Types.cs:Variables.${method}#1`)).toEqual([
+      `Constructor:Types.cs:${type}.${type}#1`,
+    ]);
+  });
+  it.each([
+    ['WrongPrimary', 0],
+    ['WrongParameter', 1],
+    ['ArrayMismatch', 0],
+    ['WrongArray', 1],
+  ])('rejects %s', (method, arity) => {
+    const caller = `Method:Types.cs:Variables.${method}#${arity}`;
+    expect(calls.targetsOf(caller)).toEqual([]);
+    expect(calls.outcomes).toContainEqual(
+      expect.objectContaining({ callerId: caller, detail: 'constructor argument types' }),
+    );
+  });
+});

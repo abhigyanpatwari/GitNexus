@@ -86,7 +86,7 @@ import {
   type SyntaxNode,
 } from '../utils/ast-helpers.js';
 import { climbAncestors } from '../utils/ancestor-climb.js';
-import { isPositionQualifiedLocalLabel } from '../utils/callable-labels.js';
+import { isOverloadableCallable, isPositionQualifiedLocalLabel } from '../utils/callable-labels.js';
 import type { MixedChainStep } from '../utils/call-analysis.js';
 import { buildTypeEnv } from '../type-env.js';
 import type { ConstructorBinding } from '../type-env.js';
@@ -2926,9 +2926,7 @@ const processFileGroupFiles = (
           name: nodeName,
           filePath: file.path,
           startLine,
-          ...(shouldObjectOwnerQualifyCallable(nodeLabel) || nodeLabel === 'Property'
-            ? { startColumn }
-            : {}),
+          ...(isOverloadableCallable(nodeLabel) || nodeLabel === 'Property' ? { startColumn } : {}),
           endLine: definitionNode ? mapRow(definitionNode.endPosition.row) : startLine,
           language: language,
           isExported,

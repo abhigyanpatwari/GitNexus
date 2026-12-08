@@ -16,7 +16,9 @@
  * Pure given the input source text. No I/O, no globals consulted.
  */
 
-import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import { SupportedLanguages, type Capture, type CaptureMatch } from 'gitnexus-shared';
+import { csharpMethodConfig } from '../../method-extractors/configs/csharp.js';
+import type { ParameterInfo } from '../../method-types.js';
 import {
   nodeIfType,
   nodeToCapture,
@@ -24,7 +26,7 @@ import {
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
 import { splitUsingDirective } from './import-decomposer.js';
-import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import { csharpNullableConstraints } from './nullable-heritage.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
@@ -92,6 +94,20 @@ const constructionDeclarations = new Set([
   'enum_declaration',
   'constructor_declaration',
 ]);
+
+function captureConstructorParameterTypes(
+  group: Record<string, Capture>,
+  owner: SyntaxNode,
+  params: readonly ParameterInfo[],
+): void {
+  if (!params.length) return;
+  const types = params.map((p) => {
+    const mode = /^(?:ref|in|out)\s+/u.exec(p.type ?? '')?.[0] ?? '';
+    return mode + (p.rawType ?? p.type ?? '');
+  });
+  const tag = '@declaration.declared-parameter-types';
+  group[tag] = syntheticCapture(tag, owner, JSON.stringify(types));
+}
 
 /** Keep the declaration facts needed at a construction site across worker/cache boundaries. */
 function captureConstructionModifiers(
@@ -247,6 +263,13 @@ export function emitCsharpScopeCaptures(
     // Python's captures.ts pattern — one anchor per match, so we find
     // the first tag that matches.
     captureConstructionModifiers(grouped, nodeMap['@declaration.name']?.parent);
+    const constructor = nodeMap['@declaration.constructor'];
+    if (constructor)
+      captureConstructorParameterTypes(
+        grouped,
+        constructor,
+        csharpMethodConfig.extractParameters?.(constructor) ?? [],
+      );
     const formals = nodeMap['@declaration.type-parameters'];
     if (formals?.parent && !grouped['@declaration.method']) {
       const constraints = csharpNullableConstraints(formals.parent);
@@ -353,7 +376,9 @@ export function emitCsharpScopeCaptures(
         // disambiguation can narrow same-arity candidates by param
         // type. Non-literal arguments emit empty string to indicate
         // "unknown" — consumers treat unknown as any-match.
-        const argTypes = args.map((arg) => inferArgType(arg!));
+        const argumentType =
+          callTag === '@reference.call.constructor' ? constructorArgumentType : inferArgType;
+        const argTypes = args.map((arg) => (arg ? argumentType(arg) : ''));
         grouped['@reference.parameter-types'] = syntheticCapture(
           '@reference.parameter-types',
           callNode,
@@ -387,7 +412,7 @@ export function emitCsharpScopeCaptures(
         'record_declaration',
       );
       if (typeNode !== null) {
-        const synth = synthesizePrimaryConstructor(typeNode);
+        const synth = synthesizePrimaryConstructor(typeNode, _filePath);
         if (synth !== null) out.push(synth);
       }
     }
@@ -612,7 +637,7 @@ function findNamedChild(node: SyntaxNode, type: string): SyntaxNode | null {
  *  @declaration.constructor match so the extractor creates a
  *  Constructor def in memberByOwner — free-call-fallback's
  *  `pickConstructorOrClass` then targets it for `new X(...)` calls. */
-function synthesizePrimaryConstructor(typeNode: SyntaxNode): CaptureMatch | null {
+function synthesizePrimaryConstructor(typeNode: SyntaxNode, filePath: string): CaptureMatch | null {
   // Skip types with an explicit constructor_declaration — that would
   // create duplicate defs.
   const body = typeNode.childForFieldName('body');
@@ -635,9 +660,13 @@ function synthesizePrimaryConstructor(typeNode: SyntaxNode): CaptureMatch | null
   const nameNode = typeNode.childForFieldName('name');
   if (nameNode === null) return null;
 
-  const paramCount = paramList.namedChildren.filter(
-    (c) => c !== null && c.type === 'parameter',
-  ).length;
+  const primary = csharpMethodConfig.extractPrimaryConstructor?.(typeNode, {
+    filePath,
+    language: SupportedLanguages.CSharp,
+  });
+  if (!primary) return null;
+  const params = primary.parameters;
+  const paramCount = params.length;
 
   const m: Record<string, Capture> = {
     '@declaration.constructor': nodeToCapture('@declaration.constructor', paramList),
@@ -650,13 +679,97 @@ function synthesizePrimaryConstructor(typeNode: SyntaxNode): CaptureMatch | null
     '@declaration.required-parameter-count': syntheticCapture(
       '@declaration.required-parameter-count',
       paramList,
-      String(paramCount),
+      String(params.filter((p) => !p.isOptional && !p.isVariadic).length),
     ),
   };
+  captureConstructorParameterTypes(m, paramList, params);
+  const visibility = '@declaration.value-namespace-restrictions';
+  m[visibility] = syntheticCapture(visibility, paramList, JSON.stringify(['public']));
   return m;
 }
 
 type SyntaxNode = ReturnType<ReturnType<typeof getCsharpParser>['parse']>['rootNode'];
+
+/** A real literal's type from its suffix (C# §6.4.5.4): `m` is `decimal`,
+ *  `f` is `float`, and `d` or no suffix is `double`. */
+function realLiteralType(text: string): string {
+  const suffix = text.at(-1)?.toLowerCase();
+  const digits = text.replace(/[fmd]$/iu, '').replaceAll('_', '');
+  if (suffix === 'm') return decimalFits(digits) ? 'decimal' : '';
+  const value = Number(digits);
+  if (suffix === 'f') return Number.isFinite(Math.fround(value)) ? 'float' : '';
+  return Number.isFinite(value) ? 'double' : '';
+}
+
+// Compare decimal magnitudes as decimal digits: a binary double rounds both
+// decimal.MaxValue and its successor to the same value.
+function decimalFits(digits: string): boolean {
+  const [mantissa, exponent = '0'] = digits.toLowerCase().split('e');
+  const [whole, fraction = ''] = mantissa.split('.');
+  const significant = (whole + fraction).replace(/^0+/u, '');
+  if (!significant) return true;
+  const places = significant.length - fraction.length + Number(exponent);
+  const max = '79228162514264337593543950335';
+  if (places !== max.length) return places < max.length;
+  const leading = significant.slice(0, places).padEnd(places, '0');
+  return leading < max || (leading === max && !/[1-9]/u.test(significant.slice(places)));
+}
+
+const INT_MAX = 2_147_483_647n;
+const UINT_MAX = 4_294_967_295n;
+const LONG_MAX = 9_223_372_036_854_775_807n;
+
+/** The value of an integer literal without its suffix (`0x1F`, `0b101`,
+ *  `1_000`), or `undefined` when it cannot be read. */
+function integerLiteralValue(digits: string): bigint | undefined {
+  try {
+    return BigInt(digits.replaceAll('_', ''));
+  } catch {
+    return undefined;
+  }
+}
+
+/** An integer literal's type (C# §6.4.5.3): the first type its suffix allows
+ *  that can hold its value. No suffix allows `int`, `uint`, `long`, `ulong`;
+ *  `u` allows `uint`, `ulong`; `l` allows `long`, `ulong`; `ul` is `ulong`.
+ *  An unreadable or out-of-range token has no usable type. */
+function integerLiteralType(text: string): string {
+  // Hex and binary digits never include `u` or `l`.
+  const suffix = /[ul]{1,2}$/iu.exec(text)?.[0].toLowerCase() ?? '';
+  const isLong = suffix.includes('l');
+  const isUnsigned = suffix.includes('u');
+  const value = integerLiteralValue(text.slice(0, text.length - suffix.length));
+  if (value === undefined || value > 18_446_744_073_709_551_615n) return '';
+  if (isLong && isUnsigned) return 'ulong';
+  if (value > LONG_MAX) return 'ulong';
+  if (isLong) return 'long';
+  if (value > UINT_MAX) return isUnsigned ? 'ulong' : 'long';
+  if (isUnsigned) return 'uint';
+  return value > INT_MAX ? 'uint' : 'int';
+}
+
+/** A parameter supplies its declared type inside its own callable. */
+function constructorParameterType(expr: SyntaxNode): string {
+  const name = canonicalName(expr.text);
+  for (let owner = expr.parent; owner; owner = owner.parent) {
+    if (!CSHARP_CALLABLE_CAPTURE_OPTIONS.functionNodeTypes.has(owner.type)) continue;
+    const params = owner.childForFieldName('parameters')?.namedChildren;
+    const parameter = params?.find(
+      (p) => canonicalName(p.childForFieldName('name')?.text ?? '') === name,
+    );
+    return parameter?.childForFieldName('type')?.text ?? '';
+  }
+  return '';
+}
+
+function constructorArgumentType(arg: SyntaxNode): string {
+  if (arg.childCount !== 1) return '';
+  const expr = arg.firstNamedChild;
+  if (expr?.type === 'identifier') return constructorParameterType(expr);
+  if (expr?.type === 'integer_literal') return integerLiteralType(expr.text);
+  if (expr?.type === 'real_literal') return realLiteralType(expr.text);
+  return inferArgType(arg);
+}
 
 /** Infer a C# argument's static type from literal / constructor
  *  patterns. Returns `''` when the arg has no statically-derivable

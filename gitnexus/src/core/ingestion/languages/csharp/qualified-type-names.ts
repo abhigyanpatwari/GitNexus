@@ -1,3 +1,5 @@
+import { selectImportedConstructor } from './constructor-overload.js';
+import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import { csharpParameterMode, renderCsharpHeritageType } from './heritage-type-shape.js';
 import { canonicalName, csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
 import { extractTemplateArguments } from '../../utils/template-arguments.js';
@@ -534,6 +536,19 @@ class CsharpConstructorNames {
     return undefined;
   }
 
+  private isValueTypeArgument(
+    arg: string,
+    start: NameScope,
+    owner: Project,
+    access: AccessSite,
+  ): boolean | undefined {
+    if (isCsharpReservedTypeKeyword(arg) && arg !== 'void')
+      return arg !== 'object' && arg !== 'string';
+    const type = this.lookup(arg, start, owner);
+    if (!type?.types || !typeAccessible(type, access)) return undefined;
+    return type.types[0].type === 'Struct' || type.types[0].type === 'Enum';
+  }
+
   private typeArgumentFailure(
     raw: string,
     bound: BoundName,
@@ -544,13 +559,8 @@ class CsharpConstructorNames {
     const args = extractTemplateArguments(raw);
     if (!args) return raw.includes('<') ? 'type argument is unresolved' : undefined;
     for (const [index, arg] of args.entries()) {
-      const known = isCsharpReservedTypeKeyword(arg) && arg !== 'void';
-      const type = known ? undefined : this.lookup(arg, start, owner);
-      if (!known && (!type?.types || !typeAccessible(type, access)))
-        return 'type argument is unresolved';
-      const value = known
-        ? arg !== 'object' && arg !== 'string'
-        : type?.types?.[0]?.type === 'Struct' || type?.types?.[0]?.type === 'Enum';
+      const value = this.isValueTypeArgument(arg, start, owner, access);
+      if (value === undefined) return 'type argument is unresolved';
       if (bound.types?.some((part) => violatesTypeConstraint(part, index, value)))
         return 'type argument violates its constraint';
     }
@@ -568,13 +578,12 @@ class CsharpConstructorNames {
     start: NameScope,
     owner: Project,
     call: ConstructorCallSite,
-  ): QualifiedConstructorResult | undefined {
+  ): ReceiverMemberResolution | undefined {
     const { rooted, alias, path } = writtenCsharpTypePath(raw);
     const bare = !rooted && !alias && !path.includes('.');
     const access = this.accessAt(start, owner, call);
     const bound = this.lookup(raw, start, owner, false, access);
-    if (bound === null)
-      return { resolution: constructorRefusal('ambiguous imported type', [], 'ambiguous') };
+    if (bound === null) return constructorRefusal('ambiguous imported type', [], 'ambiguous');
     if (!bound?.types) {
       const detail =
         bare &&
@@ -586,18 +595,17 @@ class CsharpConstructorNames {
           space: this.space(owner),
           insideDirective: false,
         });
-      return detail ? { resolution: constructorRefusal(detail) } : undefined;
+      return detail ? constructorRefusal(detail) : undefined;
     }
     if (bare && !bound.viaStaticImport && !bound.inherited) return undefined;
     const parent = bound.space.local?.types.get(parentName(bound.path));
     if (!parent && !bound.viaStaticImport) return undefined;
-    if (!typeAccessible(bound, access))
-      return { resolution: constructorRefusal('inaccessible type', bound.types) };
+    if (!typeAccessible(bound, access)) return constructorRefusal('inaccessible type', bound.types);
     const detail =
       nonconstructibleType(bound.types) ??
       this.typeArgumentFailure(raw, bound, start, owner, access);
-    if (detail) return { resolution: constructorRefusal(detail, bound.types) };
-    return [bound.types];
+    if (detail) return constructorRefusal(detail, bound.types);
+    return selectImportedConstructor(bound.types, call, accessDomain(bound, access));
   }
 
   private staticConstruction(
@@ -615,15 +623,15 @@ class CsharpConstructorNames {
         ),
       };
     }
-    const types = new Map<string, readonly SymbolDefinition[]>();
+    const targets = new Map<string, SymbolDefinition>();
     for (const owner of owners) {
       const decision = this.staticTarget(raw, start, owner, call);
       if (!decision) return undefined;
-      if ('resolution' in decision) return decision;
-      const declarations = decision[0];
-      types.set(declarations.map((part) => part.nodeId).join('|'), declarations);
+      if (decision.kind !== 'resolved') return { resolution: decision };
+      targets.set(decision.definition.nodeId, decision.definition);
     }
-    return [...types.values()];
+    const [definition, ...additionalTargets] = targets.values();
+    return { resolution: { kind: 'resolved', definition }, additionalTargets };
   }
 
   private lookup(
