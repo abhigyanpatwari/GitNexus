@@ -131,7 +131,7 @@ function importsOf(root: SyntaxNode, branches: ReadonlyMap<number, Condition>) {
   const imports = new Set<string>();
   const reexports: string[] = [];
   for (const node of root.namedChildren) {
-    if (!node || node.type !== 'import_declaration' || !branches.get(node.startIndex)) continue;
+    if (node?.type !== 'import_declaration' || !branches.get(node.startIndex)) continue;
     const entry = importName(node);
     if (!entry) continue;
     imports.add(entry.name);
