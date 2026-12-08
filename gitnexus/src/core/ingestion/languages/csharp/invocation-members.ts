@@ -1,0 +1,283 @@
+import {
+  makeScopeId,
+  type ReferenceSite,
+  type ScopeId,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { SemanticModel } from '../../model/semantic-model.js';
+import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
+import { findEnclosingClassDef } from '../../scope-resolution/scope/walkers.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import {
+  invocationFacts,
+  invocationTypeNames,
+  scalarMemberOf,
+  type ExtensionArgument,
+  type ExtensionParameter,
+} from './extension-facts.js';
+import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
+import { matchExtensionArguments, type Fit } from './extension-applicability.js';
+
+interface Lookup {
+  site: ReferenceSite;
+  scopes: ScopeResolutionIndexes;
+  model: SemanticModel;
+  hierarchy: InvocationHierarchy;
+  onlyEvents: boolean;
+  args: readonly ExtensionArgument[];
+  acceptsMethod: (def: SymbolDefinition) => boolean;
+}
+
+type Decision = ReceiverMemberResolution | 'method-group' | undefined;
+
+function refusal(
+  kind: 'inapplicable' | 'unknown',
+  detail: string,
+  member: SymbolDefinition,
+): ReceiverMemberResolution {
+  return {
+    kind,
+    detail,
+    candidateIds: [member.nodeId],
+    candidateSetComplete: kind === 'inapplicable',
+  };
+}
+
+function declaringScope(owner: SymbolDefinition): ScopeId | undefined {
+  return (
+    owner.declarationRange &&
+    makeScopeId({ filePath: owner.filePath, range: owner.declarationRange, kind: 'Class' })
+  );
+}
+
+function withinOwner(owner: SymbolDefinition, ctx: Lookup): boolean {
+  const parts = invocationTypeNames(ctx.scopes)?.parts(owner);
+  if (!parts) return false;
+  const lexical = new Set([
+    ctx.site.inScope,
+    ...ctx.scopes.scopeTree.getAncestors(ctx.site.inScope),
+  ]);
+  return parts.some((part) => {
+    const id = declaringScope(part);
+    return id !== undefined && lexical.has(id);
+  });
+}
+
+function protectedAccess(owner: SymbolDefinition, ctx: Lookup): boolean {
+  const caller = findEnclosingClassDef(ctx.site.inScope, ctx.scopes);
+  if (!caller) return false;
+  const derived = invocationHierarchy(caller, ctx.scopes);
+  return derived.owners.has(owner.nodeId) && ctx.hierarchy.owners.has(caller.nodeId);
+}
+
+function accessible(
+  member: SymbolDefinition,
+  owner: SymbolDefinition,
+  ctx: Lookup,
+): boolean | undefined {
+  const facts = invocationFacts(member, ctx.scopes);
+  if (facts?.explicitInterface) return false;
+  const visibility = facts?.visibility;
+  return visibleFrom(visibility, owner, ctx);
+}
+
+function visibleFrom(
+  visibility: string | undefined,
+  owner: SymbolDefinition,
+  ctx: Lookup,
+): boolean | undefined {
+  if (!visibility || visibility === 'public') return true;
+  if (withinOwner(owner, ctx)) return true;
+  if (visibility === 'private') return false;
+  const family = visibility.includes('protected') && protectedAccess(owner, ctx);
+  if (visibility === 'protected') return family;
+  const file = ctx.scopes.scopeTree.getScope(ctx.site.inScope)?.filePath;
+  const same = file
+    ? invocationTypeNames(ctx.scopes)?.sameAssembly(owner.filePath, file)
+    : undefined;
+  if (visibility === 'protected internal') return family || same;
+  if (visibility === 'private protected') return family && same;
+  return same;
+}
+
+function systemDelegate(type: string, owner: SymbolDefinition, scopes: ScopeResolutionIndexes) {
+  const name = type
+    .split('<', 1)[0]
+    .replaceAll(/\s+/gu, '')
+    .replace(/^global::System\./u, 'System.');
+  const simple = name.split('.').at(-1);
+  if (simple !== 'Action' && simple !== 'Func') return undefined;
+  if (name !== 'System.' + simple) {
+    if (name !== simple) return undefined;
+    const scope = declaringScope(owner);
+    if (
+      !scope ||
+      !scopes.scopeTree
+        .getAncestors(scope)
+        .some((id) => scopes.accessibleNamespacesByScope.get(id)?.includes('System'))
+    )
+      return undefined;
+  }
+  const args = typeApplicationArguments(type) ?? [];
+  if (simple === 'Func' && !args.length) return undefined;
+  const inputs = simple === 'Func' ? args.slice(0, -1) : args;
+  if (inputs.length > 16) return undefined;
+  const singleName = simple === 'Action' ? 'obj' : 'arg';
+  return inputs.map((type, i) => ({
+    type,
+    name: inputs.length === 1 ? singleName : 'arg' + (i + 1),
+    variadic: false,
+    optional: false,
+  }));
+}
+
+/** False denotes a proven non-invocable type. An absent signature leaves lookup undecided. */
+function memberParameters(
+  field: SymbolDefinition,
+  owner: SymbolDefinition,
+  type: string,
+  scopes: ScopeResolutionIndexes,
+): readonly ExtensionParameter[] | false | undefined {
+  if (isCsharpReservedTypeKeyword(type) || scalarMemberOf(field, scopes)) return false;
+  const declarations = invocationTypeNames(scopes)?.lookup(owner, type);
+  const delegate = declarations?.[0];
+  if (delegate)
+    return delegate.type === 'Delegate' ? invocationFacts(delegate, scopes)?.parameters : false;
+  return systemDelegate(type, owner, scopes);
+}
+
+function fieldInvocation(field: SymbolDefinition, owner: SymbolDefinition, ctx: Lookup): Decision {
+  const facts = invocationFacts(field, ctx.scopes);
+  if (!facts?.type) return refusal('unknown', 'csharp-member-type-unknown', field);
+  const params =
+    facts.pointer ?? memberParameters(field, owner, facts.type.replace(/\?$/u, ''), ctx.scopes);
+  if (params === false) return undefined;
+  if (!params && !facts.event) return refusal('unknown', 'csharp-member-type-unknown', field);
+  if (facts.static) return refusal('inapplicable', 'csharp-static-member-through-instance', field);
+  if (facts.event && (facts.event === 'custom' || !withinOwner(owner, ctx)))
+    return refusal('inapplicable', 'csharp-event-invocation', field);
+  const readable = facts.getter !== null && visibleFrom(facts.getter, owner, ctx);
+  if (!readable)
+    return refusal(
+      readable === false ? 'inapplicable' : 'unknown',
+      'csharp-property-getter',
+      field,
+    );
+  return invokeDelegate(field, owner, ctx, params);
+}
+
+function invokeDelegate(
+  field: SymbolDefinition,
+  owner: SymbolDefinition,
+  ctx: Lookup,
+  params?: readonly ExtensionParameter[],
+): ReceiverMemberResolution {
+  if (!params) return refusal('unknown', 'csharp-delegate-arguments', field);
+  const fit = matchExtensionArguments(ctx.args, params, {
+    caller: ctx.site.inScope,
+    declaration: declaringScope(owner) ?? ctx.site.inScope,
+    scopes: ctx.scopes,
+  }).fit;
+  if (fit !== 'yes')
+    return refusal(fit === 'no' ? 'inapplicable' : 'unknown', 'csharp-delegate-arguments', field);
+  return { kind: 'resolved', definition: field };
+}
+
+function fieldsAtLevel(parts: readonly SymbolDefinition[], ctx: Lookup): Decision {
+  for (const part of parts) {
+    for (const field of ctx.model.fields.lookupAllByOwner(part.nodeId, ctx.site.name)) {
+      const access = accessible(field, part, ctx);
+      if (access === undefined) return refusal('unknown', 'csharp-member-accessibility', field);
+      const decision = access && fieldInvocation(field, part, ctx);
+      if (decision) return decision;
+    }
+  }
+  return undefined;
+}
+
+function methodFit(method: SymbolDefinition, part: SymbolDefinition, ctx: Lookup): Fit {
+  if (!ctx.acceptsMethod(method)) return 'no';
+  const params = invocationFacts(method, ctx.scopes)?.parameters;
+  if (!params) return 'unknown';
+  return matchExtensionArguments(ctx.args, params, {
+    caller: ctx.site.inScope,
+    declaration: declaringScope(part) ?? ctx.site.inScope,
+    scopes: ctx.scopes,
+  }).fit;
+}
+
+function methodsAtLevel(
+  parts: readonly SymbolDefinition[],
+  ctx: Lookup,
+): { decision?: Decision; foundMethods: boolean } {
+  const possible: SymbolDefinition[] = [];
+  let foundMethods = false;
+  let proven = false;
+  for (const part of parts) {
+    for (const method of ctx.model.methods.lookupAllByOwner(part.nodeId, ctx.site.name)) {
+      const access = accessible(method, part, ctx);
+      if (access === undefined)
+        return {
+          decision: refusal('unknown', 'csharp-member-accessibility', method),
+          foundMethods,
+        };
+      if (!access) continue;
+      foundMethods = true;
+      const fit = methodFit(method, part, ctx);
+      if (fit !== 'no') possible.push(method);
+      proven ||= fit === 'yes';
+    }
+  }
+  return { decision: selectMethod(possible, proven, ctx), foundMethods };
+}
+
+function selectMethod(possible: SymbolDefinition[], proven: boolean, ctx: Lookup): Decision {
+  const method = possible[0];
+  if (!method) return undefined;
+  if (!proven)
+    return {
+      kind: 'unknown',
+      candidateIds: possible.map((m) => m.nodeId),
+      detail: 'csharp-instance-method-arguments',
+    };
+  if (possible.length > 1) return 'method-group';
+  if (invocationFacts(method, ctx.scopes)?.static)
+    return refusal('inapplicable', 'csharp-static-member-through-instance', method);
+  return { kind: 'resolved', definition: method };
+}
+
+function hasReceiverEvent(ctx: Lookup): boolean {
+  for (const level of ctx.hierarchy.levels) {
+    for (const part of level) {
+      const fields = ctx.model.fields.lookupAllByOwner(part.nodeId, ctx.site.name);
+      if (fields.some((field) => invocationFacts(field, ctx.scopes)?.event)) return true;
+    }
+  }
+  return false;
+}
+
+/** Invocation lookup removes non-invocable members before applying hiding.
+ * An accessible method group hides fields in base classes, even when none
+ * of its signatures accepts these arguments. */
+export function lookupInvocationMember(ctx: Lookup): Decision {
+  if (ctx.onlyEvents && !hasReceiverEvent(ctx)) return undefined;
+  let hideFields = false;
+  for (const level of ctx.hierarchy.levels) {
+    const field = !hideFields && fieldsAtLevel(level, ctx);
+    if (field) return field;
+    const { decision, foundMethods } = methodsAtLevel(level, ctx);
+    if (decision) return decision;
+    hideFields ||= foundMethods;
+  }
+  if (ctx.hierarchy.incomplete) {
+    return {
+      kind: 'unknown',
+      candidateIds: [],
+      candidateSetComplete: false,
+      detail: 'csharp-incomplete-base-types',
+    };
+  }
+  return undefined;
+}

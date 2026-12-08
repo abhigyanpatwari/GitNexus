@@ -175,8 +175,7 @@ namespace Shop.App
         // Wrong arity: WithTax needs one argument besides the receiver.
         public decimal WrongArity(Order order) => order.WithTax();
 
-        // Implemented interface: \`this IAuditable\` applies to an Invoice
-        // in C#, but is not resolved here (see the row below).
+        // An Invoice converts to its implemented IAuditable interface.
         public void InterfaceReceiver(Invoice invoice) => invoice.Stamp();
 
         // A variable named like its type is still an instance receiver
@@ -487,10 +486,11 @@ const ROWS: readonly Row[] = [
     targets: [`Method:${ORDER_EXT}:EntityExtensions.Label#1`],
   },
   { source: 'BaseOnly', member: 'Key', targets: [`Method:${ORDER_EXT}:EntityExtensions.Key#1`] },
-  // Not modelled: C# interfaces are IMPLEMENTS edges, outside the
-  // method-dispatch chain this lookup walks, so the call stays unresolved
-  // instead of guessing.
-  { source: 'InterfaceReceiver', member: 'Stamp', targets: [] },
+  {
+    source: 'InterfaceReceiver',
+    member: 'Stamp',
+    targets: [`Method:${ORDER_EXT}:EntityExtensions.Stamp#1`],
+  },
   {
     source: 'FromGlobal',
     member: 'IsLarge',

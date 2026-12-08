@@ -34,9 +34,23 @@
  */
 
 import Parser from 'tree-sitter';
+import type { LanguageProvider } from '../../language-provider.js';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
 
+/** An event initializer supplies the initial handler. The event remains the
+ * invocation target even when subscriptions change its invocation list. */
+export const skipEventHandlerDefinition: NonNullable<
+  LanguageProvider['shouldSkipDefinitionCapture']
+> = (captures, label) =>
+  label === 'Function' &&
+  captures['definition.function']?.parent?.parent?.type === 'event_field_declaration';
+
+export const CSHARP_INVOCABLE_FIELD_QUERIES = `
+(field_declaration (variable_declaration (variable_declarator name: (identifier) @name))) @definition.property
+(event_field_declaration (variable_declaration (variable_declarator name: (identifier) @name))) @definition.property
+(event_declaration name: (identifier) @name) @definition.property
+`;
 const CSHARP_SCOPE_QUERY = `
 ;; Scopes
 (compilation_unit) @scope.module
@@ -133,6 +147,13 @@ const CSHARP_SCOPE_QUERY = `
   name: (identifier) @declaration.name) @declaration.property
 
 (indexer_declaration) @declaration.property
+
+(event_field_declaration
+  (variable_declaration
+    (variable_declarator name: (identifier) @declaration.name))) @declaration.property
+(event_declaration name: (identifier) @declaration.name) @declaration.property
+(delegate_declaration name: (identifier) @declaration.name
+  (type_parameter_list)? @declaration.type-parameters) @declaration.delegate
 
 ;; Fields — \`int x;\` at class scope. variable_declarator inside
 ;; field_declaration carries the name. Fields are addressable members, like

@@ -50,6 +50,7 @@ import {
   installExtensionFacts,
   type ExtensionImport,
 } from './extension-facts.js';
+import type { CsharpResolutionConfig } from './resolution-config.js';
 import type { CsharpParsedImport } from './interpret.js';
 import type { SyntaxNode } from 'tree-sitter';
 import type {
@@ -349,6 +350,7 @@ function usingStaticPath(node: SyntaxNode): string | undefined {
  *  parser, was removed), so the providers re-parse. Kept as an extension
  *  point that would let cache hits avoid a second `parser.parse()`. */
 export interface CsharpSiblingInputs {
+  readonly resolutionConfig?: unknown;
   readonly fileContents: ReadonlyMap<string, string>;
   readonly treeCache?: { get(filePath: string): unknown };
 }
@@ -367,7 +369,11 @@ export function populateCsharpNamespaceSiblings(
   indexes: ScopeResolutionIndexes,
   inputs: CsharpSiblingInputs,
 ): void {
-  installExtensionFacts(indexes, parsedFiles);
+  installExtensionFacts(
+    indexes,
+    parsedFiles,
+    inputs.resolutionConfig as CsharpResolutionConfig | undefined,
+  );
   const structures = new Map<string, CsharpFileStructure>();
   const buckets = new Map<string, NamespaceBucket>();
   const fileByPath = new Map<string, ParsedFile>();

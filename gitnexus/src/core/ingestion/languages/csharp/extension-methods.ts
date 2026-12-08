@@ -17,7 +17,7 @@ import { csharpArityCompatibility } from './arity.js';
 import {
   extensionArguments,
   extensionLookupTiers,
-  scalarMemberOf,
+  hasInvocationEvent,
   signatureOf,
   valueTypeOf,
   writableParameter,
@@ -31,6 +31,8 @@ import {
   matchExtensionArguments,
   type Fit,
 } from './extension-applicability.js';
+import { invocationHierarchy, type InvocationHierarchy } from './invocation-hierarchy.js';
+import { lookupInvocationMember } from './invocation-members.js';
 /** After exact overload matching, keep only conversions supported by the
  * previous exact-type evidence. A float literal used to be captured as double.
  * Other newly refined numeric literals cannot recover an applicable int or
@@ -268,14 +270,14 @@ function visibleNamespaces(scopeId: ScopeId, scopes: ScopeResolutionIndexes) {
 /** C# has single class inheritance. The first occurrence is the shortest
  * distance; retaining the full ancestor suffix at each hop would be quadratic. */
 function supertypeKeys(
-  owner: SymbolDefinition,
+  hierarchy: InvocationHierarchy,
   scopes: ScopeResolutionIndexes,
 ): Map<string, number> {
   const ranks = new Map<string, number>();
-  for (const id of [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)]) {
+  for (const [id, depth] of hierarchy.owners) {
     const def = scopes.defs.get(id);
     const key = def && typeKey(def);
-    if (key && !ranks.has(key)) ranks.set(key, ranks.size);
+    if (key && !ranks.has(key)) ranks.set(key, depth);
   }
   ranks.set('object', ranks.size);
   return ranks;
@@ -356,31 +358,6 @@ function isInstanceReceiverCall(
   return receiverName !== ownerName || isValueBinding(receiverName, site.inScope, scopes);
 }
 
-/** C# §12.8.10.3: extension invocation is tried only when ordinary member
- *  lookup finds nothing applicable on the receiver type or its bases. A
- *  method counts as applicable unless its arity or a literal argument type
- *  rules it out (`Tag(string)` for `order.Tag(7)`); a field or property
- *  counts only when it is invocable. */
-function hasApplicableInstanceMember(
-  ownerDef: SymbolDefinition,
-  memberName: string,
-  site: ReferenceSite,
-  scopes: ScopeResolutionIndexes,
-  model: SemanticModel,
-  args: readonly ExtensionArgument[],
-): boolean {
-  const chain = [ownerDef.nodeId, ...scopes.methodDispatch.mroFor(ownerDef.nodeId)];
-  return chain.some(
-    (ownerId) =>
-      model.methods
-        .lookupAllByOwner(ownerId, memberName)
-        .some((member) => acceptsInstanceCall(member, site, args)) ||
-      model.fields
-        .lookupAllByOwner(ownerId, memberName)
-        .some((field) => scalarMemberOf(field, scopes) === undefined),
-  );
-}
-
 interface ReceiverMatch {
   fit: Fit;
   rank: number;
@@ -415,7 +392,8 @@ function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): Recei
     return { fit: candidate.interfaceReceiver ? 'unknown' : 'no', rank: Infinity };
   if (candidate.signature.byRefReceiver && !call.writableReceiver) return { fit: 'unknown', rank };
   const value = valueTypeOf(owner, call.scopes);
-  if (key === 'object' && value === 'ref') return { fit: 'no', rank };
+  if (value === 'ref' && (key === 'object' || candidate.interfaceReceiver))
+    return { fit: 'no', rank };
   if (rank === 0 && value) {
     if (!spelling) return { fit: 'unknown', rank };
     if (candidate.spelling.endsWith('?') !== spelling.endsWith('?')) return { fit: 'no', rank };
@@ -535,12 +513,24 @@ export function resolveCsharpExtensionMember(
   const receiver = site.explicitReceiver;
   if (!receiver || !isInstanceReceiverCall(ownerDef, site, scopes)) return undefined;
   const candidates = extensionTable(scopes).get(memberName);
-  if (!candidates) return undefined;
+  if (!candidates && !hasInvocationEvent(scopes, memberName)) return undefined;
   const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
   if (!path) return undefined;
   const args = extensionArguments(scopes, path, site);
-  if (!args || hasApplicableInstanceMember(ownerDef, memberName, site, scopes, model, args))
-    return undefined;
+  if (!args) return undefined;
+  const hierarchy = invocationHierarchy(ownerDef, scopes);
+  const actual = actualArguments(args, site.inScope, scopes);
+  const ordinary = lookupInvocationMember({
+    site,
+    scopes,
+    model,
+    hierarchy,
+    args: actual,
+    onlyEvents: !candidates,
+    acceptsMethod: (member) => acceptsInstanceCall(member, site, args),
+  });
+  if (ordinary === 'method-group') return undefined;
+  if (ordinary || !candidates) return ordinary;
   const ref = findReceiverTypeBinding(site.inScope, receiver.name, scopes);
   const spelling = ref?.declaredSpelling ?? ref?.rawName;
   // Some type bindings project a collection to its element for chain lookup.
@@ -550,13 +540,13 @@ export function resolveCsharpExtensionMember(
     if (written !== simpleName(ownerDef)) return undefined;
   }
   const call: CallEvidence = {
-    args: actualArguments(args, site.inScope, scopes),
+    args: actual,
     scope: site.inScope,
     path,
     owner: ownerDef,
     spelling,
     writableReceiver: !site.receiverChain && writableParameter(ref, path, scopes),
-    ranks: supertypeKeys(ownerDef, scopes),
+    ranks: supertypeKeys(hierarchy, scopes),
     scopes,
   };
   return lookupExtensionCandidates(candidates, call);

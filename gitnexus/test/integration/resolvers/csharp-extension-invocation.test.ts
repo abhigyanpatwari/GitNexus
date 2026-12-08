@@ -76,3 +76,104 @@ checkInvocations(
   ],
   [['RefStructBox', 'Box', 'overload-inapplicable', 'csharp-extension-method-inapplicable']],
 );
+
+checkInvocations(
+  'members',
+  ['Bases.cs', 'Parts.cs', 'Calls.cs', 'Rejected.cs'],
+  [
+    ['FirstBase', 'Stay', 'Property:Bases.cs:Base.Stay'],
+    ['HiddenProperty', 'Go', 'Property:Bases.cs:Base.Go'],
+    ['HiddenField', 'Go', 'Property:Bases.cs:Base.Go'],
+    ['HiddenConstant', 'Go', 'Property:Bases.cs:Base.Go'],
+    ['HiddenNested', 'Go', 'Property:Bases.cs:Base.Go'],
+    ['InNested', 'Go', 'Property:Bases.cs:Base.Go'],
+    ['StructInterface', 'Mark', 'Method:Parts.cs:Ext.Mark#1'],
+    ['ViaStruct', 'Explicit', 'Method:Parts.cs:Ext.Explicit#1'],
+    ['ViaInterface', 'Explicit', 'Method:Bases.cs:IItem.Explicit#0'],
+    ['GoodMethod', 'Method', 'Method:Bases.cs:Base.Method#1'],
+    ['GoodVariable', 'Method', 'Method:Bases.cs:Base.Method#1'],
+    ['OtherVariable', 'Method', 'Method:Parts.cs:Ext.Method#2'],
+    ['OtherArgs', 'Method', 'Method:Parts.cs:Ext.Method#2'],
+    ['PrivateBase', 'Secret', 'Method:Parts.cs:Ext.Secret#1'],
+    ['ProtectedBase', 'Family', 'Method:Parts.cs:Ext.Family#1'],
+    ['InFamily', 'Family', 'Property:Bases.cs:Base.Family'],
+    ['Raise', 'Signal', 'Property:Bases.cs:Base.Signal'],
+  ],
+  [
+    ['OutsideEvent', 'Signal', 'overload-inapplicable', 'csharp-event-invocation'],
+    ['StaticInstance', 'Shared', 'overload-inapplicable', 'csharp-static-member-through-instance'],
+    ['WrongDelegate', 'Stay', 'overload-inapplicable', 'csharp-delegate-arguments'],
+  ],
+);
+
+for (const fixture of ['external-base', 'missing-base']) {
+  checkInvocations(
+    fixture,
+    ['Program.cs'],
+    [],
+    [['UnknownBase', 'Tag', 'overload-unknown', 'csharp-incomplete-base-types']],
+  );
+}
+
+checkInvocations(
+  'events',
+  ['Program.cs'],
+  [['Run', 'Fire', 'Property:Program.cs:Base.Fire']],
+  [['InCustom', 'Custom', 'overload-inapplicable', 'csharp-event-invocation']],
+);
+
+checkInvocations(
+  'accessors',
+  ['Program.cs'],
+  [['OwnRead', 'Restricted', 'Property:Program.cs:Base.Restricted']],
+  [
+    ['PrivateGetter', 'Restricted', 'overload-inapplicable', 'csharp-property-getter'],
+    ['MissingGetter', 'WriteOnly', 'overload-inapplicable', 'csharp-property-getter'],
+  ],
+);
+
+checkInvocations(
+  'same-file',
+  ['Program.cs'],
+  [
+    ['PartialHides', 'Go', 'Property:Program.cs:Base.Go'],
+    ['BaseDelegateKept', 'Stay', 'Property:Program.cs:Base.Stay'],
+  ],
+);
+
+checkInvocations(
+  'part-forms',
+  ['Program.cs', 'Rejected.cs'],
+  [
+    ['ActionName', 'Put', 'Property:Program.cs:Named.Put'],
+    ['FuncName', 'Get', 'Property:Program.cs:Named.Get'],
+    ['FromGeneric', 'F', 'Property:Program.cs:Base.F'],
+    ['FromNested', 'F', 'Property:Program.cs:Base.F'],
+    ['LateBase', 'F', 'Property:Program.cs:Base.F'],
+    ['RepeatedBase', 'F', 'Property:Program.cs:Base.F'],
+  ],
+  [
+    ['WrongActionName', 'Put', 'overload-inapplicable', 'csharp-delegate-arguments'],
+    ['WrongFuncName', 'Get', 'overload-inapplicable', 'csharp-delegate-arguments'],
+  ],
+);
+
+checkInvocations(
+  'partial-ref-interface',
+  ['Program.cs'],
+  [['ViaIdentity', 'Keep', 'Method:Program.cs:Extensions.Keep#1']],
+  [['ViaInterface', 'Mark', 'overload-inapplicable', 'csharp-extension-method-inapplicable']],
+);
+
+checkInvocations(
+  'enum-receiver',
+  ['Program.cs'],
+  [['EnumReceiver', 'Describe', 'Method:Program.cs:Extensions.Describe#1']],
+);
+
+checkInvocations(
+  'rooted-delegate',
+  ['Program.cs'],
+  [['FrameworkType', 'Known', 'Property:Program.cs:Receiver.Known']],
+  [['MissingType', 'Unbound', 'overload-unknown', 'csharp-member-type-unknown']],
+);

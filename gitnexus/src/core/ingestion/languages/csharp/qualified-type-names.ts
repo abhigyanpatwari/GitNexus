@@ -271,11 +271,15 @@ function descend(
   return base;
 }
 
+function addType(compilation: Compilation, path: string, def: SymbolDefinition): void {
+  const parts = compilation.types.get(path);
+  if (parts) parts.push(def);
+  else compilation.types.set(path, [def]);
+}
+
 function addScope(compilation: Compilation, scope: NameScope): void {
   if (scope.kind === 'Class' && scope.def) {
-    const parts = compilation.types.get(scope.path);
-    if (parts) parts.push(scope.def);
-    else compilation.types.set(scope.path, [scope.def]);
+    addType(compilation, scope.path, scope.def);
   } else if (scope.kind === 'Namespace') {
     for (let ns = scope.path; ns && !compilation.namespaces.has(ns); ns = parentName(ns))
       compilation.namespaces.add(ns);
@@ -307,6 +311,7 @@ class CsharpConstructorNames {
   constructor(
     files: readonly ParsedFile[],
     private readonly projects?: CsharpConstructorProjects,
+    private readonly includeDelegates = false,
   ) {
     this.unknownMembership = projects?.opaque === true;
     for (const file of files) {
@@ -327,7 +332,9 @@ class CsharpConstructorNames {
       compilation = { types: new Map(), namespaces: new Set(), globals: [] };
       this.compilations.set(owner, compilation);
     }
-    for (const scope of new Set(csharpNameScopes(file).values())) addScope(compilation, scope);
+    const scopes = csharpNameScopes(file);
+    for (const scope of new Set(scopes.values())) addScope(compilation, scope);
+    if (this.includeDelegates) addDelegates(compilation, file, scopes);
   }
 
   private space(owner: Project, alias = 'global'): NameSpace {
@@ -458,6 +465,62 @@ function viaEnclosingNamespaces(scope: NameScope, { head, rest, space }: Query):
     if (ancestor !== undefined) return { result: descend(ancestor, rest) };
   }
   return undefined;
+}
+
+function addDelegates(
+  compilation: Compilation,
+  file: ParsedFile,
+  scopes: ReadonlyMap<ScopeId, NameScope>,
+): void {
+  for (const scope of file.scopes) {
+    const lexical = scopes.get(scope.id);
+    if (!lexical) continue;
+    for (const def of scope.ownedDefs) {
+      if (def.type === 'Delegate' && def.qualifiedName) {
+        addType(compilation, joinName(lexical.path, classSegment(def, def.qualifiedName)), def);
+      }
+    }
+  }
+}
+
+/** Resolve every partial declaration and every written base in its own lexical
+ * and assembly context, including generic arity on enclosing types. */
+export function createCsharpInvocationTypeNames(
+  files: readonly ParsedFile[],
+  projects?: CsharpConstructorProjects,
+) {
+  const names = new CsharpConstructorNames(files, projects, true);
+  const owners = new Map<string, NameScope>();
+  const cachedParts = new Map<string, readonly SymbolDefinition[] | undefined>();
+  for (const file of files) {
+    for (const scope of csharpNameScopes(file).values()) {
+      if (scope.kind === 'Class' && scope.def) owners.set(scope.def.nodeId, scope);
+    }
+  }
+  function lookup(owner: SymbolDefinition, spelling: string) {
+    const scope = owners.get(owner.nodeId);
+    const groups = scope && names.targets(spelling, scope);
+    return groups?.length === 1 ? groups[0] : undefined;
+  }
+  return {
+    lookup,
+    parts(owner: SymbolDefinition) {
+      if (!cachedParts.has(owner.nodeId)) {
+        const scope = owners.get(owner.nodeId);
+        cachedParts.set(owner.nodeId, scope && lookup(owner, 'global::' + scope.path));
+      }
+      return cachedParts.get(owner.nodeId);
+    },
+    sameAssembly(declaration: string, caller: string): boolean | undefined {
+      if (!projects || declaration === caller) return true;
+      const declarations = projects.owners(declaration);
+      const callers = projects.owners(caller);
+      if (!declarations?.length || !callers?.length) return undefined;
+      const assemblies = new Set(declarations);
+      if (callers.every((id) => assemblies.has(id))) return true;
+      return callers.some((id) => assemblies.has(id)) ? undefined : false;
+    },
+  };
 }
 
 const constructorNames = new WeakMap<readonly ParsedFile[], CsharpConstructorNames>();
