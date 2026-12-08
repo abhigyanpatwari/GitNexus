@@ -12,6 +12,7 @@
  */
 
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
+import { swiftArraySpelling } from './array-spelling.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { SWIFT_TYPE_IDENT } from './identifiers.js';
 
@@ -56,15 +57,9 @@ export function interpretSwiftTypeBinding(captures: CaptureMatch): ParsedTypeBin
   else if (captures['@type-binding.alias'] !== undefined) source = 'assignment-inferred';
   else if (captures['@type-binding.return'] !== undefined) source = 'return-annotation';
 
-  // Normalize so receiver-typed resolution treats compatible spellings consistently.
-  // Annotated properties/locals (SWIFT-05) and unshadowed array parameters (#4457)
-  // keep their written array spelling (`[User]`) so member calls do not bind to the
-  // element type; only the index step reads the element via `elementTypeOf`.
-  // Parameters shadowed by a same-named local or loop variable (#4483) still unwrap
-  // so the inner call keeps its element binding until displacement lands.
-  const preserveArraySugar =
-    captures['@type-binding.annotation'] !== undefined ||
-    (source === 'parameter-annotation' && captures['@type-binding.shadowed'] === undefined);
+  // A collection stays a collection at its declaration. Pattern variables carry
+  // their own type in the lexical region where the pattern succeeded.
+  const preserveArraySugar = source === 'annotation' || source === 'parameter-annotation';
   const rawType = normalizeSwiftTypeName(typeCap.text, { preserveArraySugar });
 
   // The written spelling (`Array<User>`) when the binding carries one the type
@@ -103,7 +98,8 @@ export function stripSwiftTypePreservingDecoration(typeName: string): string | u
 
 /** `User?` / `User!` → `User`. */
 function stripOptional(text: string): string {
-  if (text.endsWith('?') || text.endsWith('!')) return text.slice(0, -1).trim();
+  if (text.length > 1 && (text.endsWith('?') || text.endsWith('!')))
+    return text.slice(0, -1).trim();
   return text;
 }
 
@@ -124,11 +120,7 @@ function stripArraySugar(text: string): string {
  * (`repos[0..<2]`) never reaches here: the chain walker mints no index step for it.
  */
 export function swiftElementType(type: string, via: ElementAccessRoute): string | undefined {
-  if (via.kind !== 'index') return undefined;
-  const container = stripOptional(type.trim());
-  const element = stripArraySugar(container);
-  if (element !== container) return element;
-  return /^(?:Swift\.)?Array<(.+)>$/.exec(container)?.[1].trim();
+  return via.kind === 'index' ? swiftArraySpelling(type)?.element : undefined;
 }
 
 /** A possibly qualified type name, optionally followed by generic arguments. */

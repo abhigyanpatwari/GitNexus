@@ -23,6 +23,7 @@
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { mentionsSwiftTypeParameter } from './array-spelling.js';
 import { nestedParameterBindings } from './nested-bindings.js';
 import { UNRESOLVED_SWIFT_INDEX } from './array-identity.js';
 import { swiftMethodConfig } from '../../method-extractors/configs/swift.js';
@@ -31,103 +32,6 @@ const NAMED_FUNCTION_NODE_TYPES = new Set([
   'function_declaration',
   'protocol_function_declaration',
 ]);
-
-// Nested declarations open their own scope, so their bindings never shadow the
-// enclosing function's parameters. Closures are NOT a boundary: an untyped closure
-// parameter (`{ l in ... }`) has no binding of its own, so a call on it falls back to
-// the enclosing parameter of the same name.
-const SHADOW_BOUNDARY_NODE_TYPES = new Set([
-  'function_declaration',
-  'protocol_function_declaration',
-  'init_declaration',
-  'deinit_declaration',
-  'class_declaration',
-  'protocol_declaration',
-]);
-
-function pushNamedChildren(node: SyntaxNode, stack: SyntaxNode[]): void {
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
-    if (child !== null) stack.push(child);
-  }
-}
-
-const CONDITION_BINDING_NODE_TYPES = new Set([
-  'if_statement',
-  'guard_statement',
-  'while_statement',
-]);
-
-/**
- * `if let x = x`, `guard var x = x` and the shorthand `if let x` unwrap the same value
- * under the same name, so an array's element type is unchanged. The condition list is
- * flat: `bound_identifier`, then `=` and the initializer, or the next `,` / `{` / `else`;
- * a `: Type` annotation counts as another binding.
- */
-export function isSameNameOptionalBinding(bound: SyntaxNode): boolean {
-  if (bound.parent === null || !CONDITION_BINDING_NODE_TYPES.has(bound.parent.type)) return false;
-  const previous = bound.previousSibling;
-  if (previous?.type !== 'value_binding_pattern' || previous.previousSibling?.type === 'case')
-    return false;
-  const next = bound.nextSibling;
-  if (next?.type === '=') {
-    const initializer = next.nextSibling;
-    return initializer?.type === 'simple_identifier' && initializer.text === bound.text;
-  }
-  // Shorthand: nothing but `,` / `{` / `else` follows. A typed binding may change the type.
-  return next?.type === ',' || next?.type === '{' || next?.type === 'else';
-}
-
-interface BodyBindings {
-  /** Every name the body rebinds. */
-  shadowed: Set<string>;
-  /** Names rebound by something other than a same-name optional binding. */
-  displaced: Set<string>;
-}
-
-/**
- * Names `node` can bind for later references: `let`/`var`, `for`, `if`/`guard`/`while`
- * `let`, `switch`/`catch`/`if case` patterns (`bound_identifier`), tuple patterns
- * (bare identifiers inside a `pattern`), and closure parameters and capture lists.
- * Over-collecting is safe: a name treated as shadowed keeps the unwrapped element
- * binding it had before #4457.
- */
-function recordShadowedNames(node: SyntaxNode, found: BodyBindings): void {
-  const record = (name: string, optionalRebind = false): void => {
-    found.shadowed.add(name);
-    if (!optionalRebind) found.displaced.add(name);
-  };
-  for (const bound of node.childrenForFieldName('bound_identifier')) {
-    record(bound.text, isSameNameOptionalBinding(bound));
-  }
-  if (node.type === 'pattern') {
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
-      if (child?.type === 'simple_identifier') record(child.text);
-    }
-  } else if (node.type === 'lambda_parameter' || node.type === 'capture_list_item') {
-    const name = node.childForFieldName('name');
-    if (name !== null) record(name.text);
-  }
-}
-
-/**
- * Collect names bound inside `bodyNode` (skipping nested functions and types). Used to
- * keep `#4457` array-sugar preservation off parameters that are shadowed by an
- * un-displaced local, loop, pattern or closure variable (#4483).
- */
-function collectBodyLocalNames(bodyNode: SyntaxNode): BodyBindings {
-  const found: BodyBindings = { shadowed: new Set(), displaced: new Set() };
-  const stack: SyntaxNode[] = [];
-  pushNamedChildren(bodyNode, stack);
-  let node: SyntaxNode | undefined;
-  while ((node = stack.pop()) !== undefined) {
-    if (SHADOW_BOUNDARY_NODE_TYPES.has(node.type)) continue;
-    recordShadowedNames(node, found);
-    pushNamedChildren(node, stack);
-  }
-  return found;
-}
 
 export function synthesizeSwiftSignatureBindings(fnNode: SyntaxNode): CaptureMatch[] {
   const returnBinding = synthesizeReturnBinding(fnNode);
@@ -143,29 +47,15 @@ function synthesizeParameterBindings(fnNode: SyntaxNode): CaptureMatch[] {
   if (bodyNode === null) return [];
   const params = swiftMethodConfig.extractParameters?.(fnNode) ?? [];
   if (params.length === 0) return [];
-  const out = nestedParameterBindings(bodyNode, params);
   const genericNames = enclosingTypeParameters(fnNode);
-  // Names rebound in the body keep the unwrapped element binding (`@type-binding.shadowed`).
-  const { shadowed, displaced } = collectBodyLocalNames(bodyNode);
+  const out = nestedParameterBindings(bodyNode, params, genericNames);
   for (const p of params) {
     if (p.type === null || p.name === '') continue;
-    // `p.type` keeps only `Array` of `Array<User>`; the written spelling is what the
-    // index step reads for the element. A rebinding that is not a same-name optional
-    // unwrap may hold another element type, so it leaves the index step nothing to read.
     const raw = p.rawType ?? p.type;
     const type = p.isVariadic ? `[${raw}]` : p.type;
-    const declaredSpelling = parameterIndexSpelling(
-      raw,
-      type,
-      p.isVariadic,
-      displaced.has(p.name),
-      genericNames,
-    );
+    const declaredSpelling = parameterIndexSpelling(raw, type, p.isVariadic, genericNames);
     out.push(
-      buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, type, {
-        declaredSpelling,
-        shadowed: shadowed.has(p.name),
-      }),
+      buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, type, declaredSpelling),
     );
   }
   return out;
@@ -190,15 +80,9 @@ function parameterIndexSpelling(
   raw: string,
   type: string,
   variadic: boolean,
-  displaced: boolean,
   genericNames: Set<string>,
 ): string | undefined {
-  if (displaced) return raw.startsWith('[') ? undefined : UNRESOLVED_SWIFT_INDEX;
-  if (
-    genericNames.size &&
-    raw.split(/[^\p{L}\p{N}_.]+/u).some((part) => genericNames.has(part.split('.')[0]!))
-  )
-    return UNRESOLVED_SWIFT_INDEX;
+  if (mentionsSwiftTypeParameter(raw, genericNames)) return UNRESOLVED_SWIFT_INDEX;
   if (variadic) return undefined;
   return raw === type ? undefined : raw;
 }
@@ -218,15 +102,12 @@ function buildBindingMatch(
   sourceTag: '@type-binding.parameter' | '@type-binding.return',
   name: string,
   typeText: string,
-  { declaredSpelling, shadowed = false }: { declaredSpelling?: string; shadowed?: boolean } = {},
+  declaredSpelling?: string,
 ): CaptureMatch {
   const m: Record<string, Capture> = {
     [sourceTag]: nodeToCapture(sourceTag, anchorNode),
     '@type-binding.name': syntheticCapture('@type-binding.name', anchorNode, name),
     '@type-binding.type': syntheticCapture('@type-binding.type', anchorNode, typeText),
-    ...(shadowed
-      ? { '@type-binding.shadowed': syntheticCapture('@type-binding.shadowed', anchorNode, name) }
-      : {}),
   };
   if (declaredSpelling !== undefined)
     m['@type-binding.declared-spelling'] = syntheticCapture(

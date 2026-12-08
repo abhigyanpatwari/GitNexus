@@ -135,6 +135,10 @@
     "captureGroups": 48,
     "digest": "6e6bfe83084bf189a7789702cfccb5fcc5753986b0de3c0d7f81fc3ae59270b2"
   },
+  "swift-lexical-array/main.swift": {
+    "captureGroups": 164,
+    "digest": "4737f9f09ea07f0e703dfc462a3f1edda54528f9c734434a97a5af59b38e10e3"
+  },
   "swift-member-write-access/App.swift": {
     "captureGroups": 14,
     "digest": "7be68b7e510fefac99c94a4ebab3eb96556a0e587155b6c82b7602705e270987"

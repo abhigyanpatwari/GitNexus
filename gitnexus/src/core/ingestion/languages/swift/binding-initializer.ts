@@ -1,0 +1,141 @@
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { swiftArraySpelling, swiftOptionalSpelling } from './array-spelling.js';
+
+interface WrittenType {
+  text: string;
+  syntax?: SyntaxNode;
+}
+
+interface Binding {
+  type?: WrittenType;
+  scope: SyntaxNode;
+}
+
+function written(syntax: SyntaxNode | null | undefined): WrittenType | undefined {
+  return syntax ? { text: syntax.text, syntax } : undefined;
+}
+
+function parameterBinding(
+  parameters: SyntaxNode[],
+  name: string,
+  scope: SyntaxNode,
+): Binding | undefined {
+  const match = parameters.find((p) => p.childForFieldName('name')?.text === name);
+  if (!match) return undefined;
+  const annotation = match.childrenForFieldName('name')[1];
+  const type = written(annotation);
+  if (type && match.children.some((c) => c.type === '...')) {
+    return { type: { text: `[${type.text}]` }, scope };
+  }
+  return { type, scope };
+}
+
+function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
+  if (node.parent?.type !== 'statements') return undefined;
+  for (let prev = node.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
+    if (prev.type !== 'property_declaration') continue;
+    if (prev.childForFieldName('name')?.childForFieldName('bound_identifier')?.text !== name)
+      continue;
+    const annotation = prev.namedChildren
+      .find((c) => c.type === 'type_annotation')
+      ?.childForFieldName('name');
+    return {
+      type: written(annotation) ?? swiftInitializerType(prev.childForFieldName('value')),
+      scope: node.parent,
+    };
+  }
+  return undefined;
+}
+
+function closureBinding(lambda: SyntaxNode, name: string): Binding | undefined {
+  const parameters = lambda.childForFieldName('type')?.descendantsOfType('lambda_parameter') ?? [];
+  const param = parameterBinding(parameters, name, lambda);
+  if (param) return param;
+  const item = lambda
+    .childForFieldName('captures')
+    ?.namedChildren.find(
+      (c) => c.childForFieldName('name')?.text === name && c.childForFieldName('value'),
+    );
+  return item
+    ? { type: swiftInitializerType(item.childForFieldName('value')), scope: lambda }
+    : undefined;
+}
+
+function enclosingBinding(node: SyntaxNode, name: string): Binding | undefined {
+  if (node.type === 'statements' && node.parent?.type === 'lambda_literal') {
+    return closureBinding(node.parent, name);
+  }
+  if (node.type === 'function_declaration' || node.type === 'init_declaration') {
+    return parameterBinding(
+      node.namedChildren.filter((c) => c.type === 'parameter'),
+      name,
+      node,
+    );
+  }
+  return undefined;
+}
+
+/** Find the binding visible where an initializer or subscript is evaluated.
+ * A capture initializer runs outside its closure's parameter and capture scope. */
+export function swiftWrittenBinding(site: SyntaxNode, name: string): Binding | undefined {
+  for (let node: SyntaxNode | null = site; node; node = node.parent) {
+    if (node.type === 'class_declaration' || node.type === 'protocol_declaration') return undefined;
+    const binding = precedingLocal(node, name) ?? enclosingBinding(node, name);
+    if (binding) return binding;
+  }
+  return undefined;
+}
+
+function memberType(value: SyntaxNode): WrittenType | undefined {
+  const base = swiftInitializerType(value.childForFieldName('target'));
+  const member = value.childForFieldName('suffix')?.childForFieldName('suffix');
+  if (!base || !member) return undefined;
+  if (base.syntax?.type === 'tuple_type') {
+    const items = base.syntax.childrenForFieldName('element');
+    const item =
+      member.type === 'integer_literal'
+        ? items[Number(member.text)]
+        : items.find(
+            (i) =>
+              i.childForFieldName('name')?.text === member.text &&
+              i.childrenForFieldName('name').length > 1,
+          );
+    return written(item?.childrenForFieldName('name').at(-1));
+  }
+  const array = swiftArraySpelling(base.text);
+  if (
+    array &&
+    !array.arrayHead &&
+    !array.optional &&
+    (member.text === 'first' || member.text === 'last')
+  ) {
+    return { text: `${array.element}?` };
+  }
+  return undefined;
+}
+
+export function swiftInitializerType(value: SyntaxNode | null): WrittenType | undefined {
+  if (!value) return undefined;
+  switch (value.type) {
+    case 'simple_identifier':
+      return swiftWrittenBinding(value, value.text)?.type;
+    case 'navigation_expression':
+      return memberType(value);
+    case 'array_literal': {
+      const elements = value
+        .childrenForFieldName('element')
+        .map((e) => swiftInitializerType(e)?.text);
+      const element = elements[0];
+      return element && elements.every((e) => e === element) ? { text: `[${element}]` } : undefined;
+    }
+    case 'postfix_expression': {
+      if (value.childForFieldName('operation')?.type !== 'bang') return undefined;
+      const wrapped = swiftOptionalSpelling(
+        swiftInitializerType(value.childForFieldName('target'))?.text ?? '',
+      );
+      return wrapped ? { text: wrapped.wrapped } : undefined;
+    }
+    default:
+      return undefined;
+  }
+}

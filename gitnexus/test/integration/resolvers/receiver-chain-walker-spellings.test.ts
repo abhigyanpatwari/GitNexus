@@ -153,6 +153,25 @@ class User
 end
 `;
 
+function swiftArrayFixture(fileName: string, rows: readonly Row[]): LanguageCase {
+  const file = new URL(`../../fixtures/swift-review-arrays/${fileName}`, import.meta.url);
+  return {
+    language: SupportedLanguages.Swift,
+    files: { 'main.swift': fs.readFileSync(file, 'utf8') },
+    rows,
+  };
+}
+
+function markerRow(source: string, owners: readonly string[], drops: readonly string[] = []): Row {
+  return {
+    language: 'swift',
+    source,
+    member: 'marker',
+    targets: owners.map((owner) => `Function:main.swift:${owner}.marker#0`),
+    drops,
+  };
+}
+
 const CASES: readonly LanguageCase[] = [
   {
     language: SupportedLanguages.CSharp,
@@ -1026,8 +1045,8 @@ print(outer([Item()]).joined(separator: ","), named([Item()], [Guest()]))
         language: 'swift',
         source: 'nested',
         member: 'marker',
-        targets: [],
-        drops: ['main.swift:23'],
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
       },
     ],
   },
@@ -1070,8 +1089,8 @@ print(outer([Item()]), capture([], [Guest()]))
         language: 'swift',
         source: 'picked',
         member: 'marker',
-        targets: [],
-        drops: ['main.swift:17'],
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
       },
     ],
   },
@@ -1337,9 +1356,7 @@ func use(_ xs: Array<Original>, _ gs: [Guest]) -> String {
 print(use([Original()],[Guest()]))
 `,
     },
-    rows: [
-      { language: 'swift', source: 'use', member: 'marker', targets: [], drops: ['main.swift:7'] },
-    ],
+    rows: [markerRow('use', ['Guest'])],
   },
   {
     language: SupportedLanguages.Swift,
@@ -1368,15 +1385,15 @@ print(use(Table(), [Guest()]).joined(separator: ","))
         language: 'swift',
         source: 'nested',
         member: 'marker',
-        targets: [],
-        drops: ['main.swift:7'],
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
       },
       {
         language: 'swift',
         source: 'captured',
         member: 'marker',
-        targets: [],
-        drops: ['main.swift:11'],
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
       },
       {
         language: 'swift',
@@ -1387,6 +1404,85 @@ print(use(Table(), [Guest()]).joined(separator: ","))
       },
     ],
   },
+  {
+    language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': fs.readFileSync(
+        new URL('../../fixtures/lang-resolution/swift-lexical-array/main.swift', import.meta.url),
+        'utf8',
+      ),
+    },
+    rows: [
+      { language: 'swift', source: 'partial', member: 'append', targets: [], drops: [] },
+      {
+        language: 'swift',
+        source: 'picked',
+        member: 'marker',
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'typedCapture',
+        member: 'marker',
+        targets: ['Function:main.swift:Guest.marker#0', 'Function:main.swift:Item.marker#0'],
+        drops: [],
+      },
+      ...['conditional', 'guarding', 'looping', 'choosing'].map((source) => ({
+        language: 'swift',
+        source,
+        member: 'ready',
+        targets: Array<string>(source === 'guarding' ? 2 : 1).fill(
+          'Function:main.swift:Item.ready#0',
+        ),
+        drops: [],
+      })),
+    ],
+  },
+  swiftArrayFixture('collections.swift', [
+    ...[
+      'genericOptional',
+      'qualifiedOptional',
+      'readElement',
+      'variadicLoop',
+      'optionalAfterGuard',
+    ].map((source) => markerRow(source, ['Item'])),
+    markerRow('conditionalUnwrap', ['Item', 'Item']),
+    markerRow('localPick', ['Guest']),
+    markerRow('captureAlias', ['Guest']),
+  ]),
+  swiftArrayFixture('conditional.swift', [markerRow('throughStandard', ['Item'])]),
+  swiftArrayFixture('custom-sequence.swift', [markerRow('alternate', [])]),
+  swiftArrayFixture('custom-optional.swift', [markerRow('customOptional', [], ['main.swift:3'])]),
+  swiftArrayFixture('invalid-optionals.swift', [
+    markerRow('missingSugar', [], ['main.swift:2']),
+    markerRow('missingSugarElement', [], ['main.swift:3']),
+    markerRow('missingWrapped', [], ['main.swift:4']),
+    markerRow('shadowStillOptional', [], ['main.swift:9']),
+  ]),
+  swiftArrayFixture('immutable-variadic.swift', [
+    {
+      language: 'swift',
+      source: 'immutableVariadic',
+      member: 'append',
+      targets: [],
+      drops: ['main.swift:3'],
+    },
+  ]),
+  swiftArrayFixture('capture-values.swift', [
+    ...[
+      'constructorCapture',
+      'tupleCapture',
+      'literalCapture',
+      'factoryCapture',
+      'nonoptionalReplacement',
+    ].map((source) => markerRow(source, ['Guest'])),
+    markerRow('originalTupleCapture', ['Item']),
+  ]),
+  swiftArrayFixture('capture-optionals.swift', [
+    markerRow('optionalCapture', [], ['main.swift:4']),
+    markerRow('optionalLocal', [], ['main.swift:11']),
+  ]),
   {
     language: SupportedLanguages.Ruby,
     files: {

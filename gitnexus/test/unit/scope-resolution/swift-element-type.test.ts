@@ -25,6 +25,9 @@ describe('Swift elementTypeOf', () => {
     ['[Int: User]', undefined],
     ['Array<User>', 'User'],
     ['Array<User>?', 'User'],
+    ['Optional<Array<User>>', 'User'],
+    ['Swift.Optional<Swift.Array<User>>', 'User'],
+    ['Optional<[User]>', 'User'],
     ['Swift.Array<User>', 'User'],
     ['Array<[User]>', '[User]'],
     ['Dictionary<Int, User>', undefined],
@@ -115,18 +118,13 @@ describe('interpretSwiftTypeBinding', () => {
     });
   });
 
-  it('unwraps shadowed parameter array sugar until #4483 displacement lands', () => {
+  it('keeps the collection layer on a lexical pattern bound to a collection', () => {
     const parsed = interpretSwiftTypeBinding({
       '@type-binding.name': cap('@type-binding.name', 'l'),
       '@type-binding.type': cap('@type-binding.type', '[User]'),
-      '@type-binding.parameter': cap('@type-binding.parameter', 'l'),
-      '@type-binding.shadowed': cap('@type-binding.shadowed', 'l'),
+      '@type-binding.pattern': cap('@type-binding.pattern', 'l'),
     });
-    expect(parsed).toEqual({
-      boundName: 'l',
-      rawTypeName: 'User',
-      source: 'parameter-annotation',
-    });
+    expect(parsed?.rawTypeName).toBe('[User]');
   });
 });
 
@@ -136,6 +134,12 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))('Swift array nam
     ['struct Item {}\nstruct Array<T> {}', 'Array'],
     ['struct Item {}\ntypealias Array<T> = [Int]', '?'],
     ['struct Item {}\n#if false\nstruct Array<T> {}\n#endif', 'Array<Item>'],
+    [
+      'struct Item {}\n#if false /* outer /* nested */ */\nstruct Array<T> {}\n#endif',
+      'Array<Item>',
+    ],
+    ['struct Item {}\n#if false /* comment */ || true\nstruct Array<T> {}\n#endif', '?'],
+    ['struct Item {}\n#if true /* active */\n#else\nstruct Array<T> {}\n#endif', 'Array<Item>'],
     ['struct Item {}\nfunc other() { struct Array<T> {} }', 'Array<Item>'],
   ])('%s gives the parameter spelling %s', (declarations, expected) => {
     const source = declarations + '\nfunc use(_ xs: Array<Item>) { _ = xs }';
@@ -159,6 +163,14 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
     it.each([
       { manifests: ['Package.swift'], expected: 'Array' },
       { manifests: ['Package.swift', 'Dependency/Package.swift'], expected: 'Array<Item>' },
+      {
+        manifests: ['Package.swift', 'Dependency/Package@swift-6.4.swift'],
+        expected: 'Array<Item>',
+      },
+      {
+        manifests: ['Package@swift-6.4.swift', 'Dependency/Package@swift-6.4.swift'],
+        expected: 'Array<Item>',
+      },
       { manifests: [], expected: '?' },
     ])('qualifies the imported Array with manifests $manifests', ({ manifests, expected }) => {
       const resolver = SCOPE_RESOLVERS.get(SupportedLanguages.Swift)!;

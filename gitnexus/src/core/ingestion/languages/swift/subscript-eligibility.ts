@@ -10,7 +10,7 @@ import { swiftConditionalLines } from './conditional-directive-preprocess.js';
 import { canonicalName, SWIFT_TYPE_IDENT } from './identifiers.js';
 import { type SwiftCaptureSideChannel, type SwiftIndexSignature } from './name-facts.js';
 import { swiftExtensionOwnerReader } from './target-siblings.js';
-import { swiftPackageDirectory } from './declared-access.js';
+import { swiftPackageDirectory, swiftPackageRoots } from './declared-access.js';
 import { swiftModuleKeysOf, swiftModuleSpecOf } from './target-grouping.js';
 
 type SubscriptCheck = (
@@ -75,6 +75,7 @@ export function prepareSwiftSubscriptChecks(
   )
     return;
   const aliases = collectAliasTargets(parsedFiles);
+  const packageRoots = swiftPackageRoots(ctx.fileContents.keys());
   const incompleteOwners = new Set<string>();
   const conditionalDefs = new Set<string>();
   const conditionalTypes = new Set<string>();
@@ -188,10 +189,10 @@ export function prepareSwiftSubscriptChecks(
       if (access === undefined || access === 'private' || access === 'fileprivate') return false;
       if (sameModule || access === 'public' || access === 'open') continue;
       if (access === 'package') {
-        const declaring = swiftPackageDirectory(declaration.filePath, ctx.fileContents);
+        const declaring = swiftPackageDirectory(declaration.filePath, packageRoots);
         if (
           declaring !== undefined &&
-          declaring === swiftPackageDirectory(type.filePath, ctx.fileContents)
+          declaring === swiftPackageDirectory(type.filePath, packageRoots)
         )
           continue;
       }
@@ -270,8 +271,8 @@ export function prepareSwiftSubscriptChecks(
           )
         ) {
           if (signature.access === 'package') {
-            const callerPackage = swiftPackageDirectory(from, ctx.fileContents);
-            const declaringPackage = swiftPackageDirectory(declaration.filePath, ctx.fileContents);
+            const callerPackage = swiftPackageDirectory(from, packageRoots);
+            const declaringPackage = swiftPackageDirectory(declaration.filePath, packageRoots);
             if (callerPackage === undefined || declaringPackage === undefined) return undefined;
             if (callerPackage !== declaringPackage) continue;
           } else {

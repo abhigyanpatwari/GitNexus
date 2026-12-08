@@ -299,18 +299,18 @@ describe('Swift shadowed array parameter bindings', () => {
 
   it.each([
     ['func f(_ l: inout [User]) { l.append(User()) }', '[User]'],
-    ['func f(_ l: [User]) { _ = l.map { l in l.save() } }', 'User'],
+    ['func f(_ l: [User]) { _ = l.map { l in l.save() } }', '[User]'],
     [
       'func f(_ l: [User], _ o: User?) { switch o { case .some(let l): l.save(); case .none: break } }',
-      'User',
+      '[User]',
     ],
-    ['func f(_ l: [User], _ t: (User, Int)) { let (l, _) = t; l.save() }', 'User'],
-    ['func f(_ l: [User]) { do { } catch E.x(let l) { l.save() } }', 'User'],
+    ['func f(_ l: [User], _ t: (User, Int)) { let (l, _) = t; l.save() }', '[User]'],
+    ['func f(_ l: [User]) { do { } catch E.x(let l) { l.save() } }', '[User]'],
     ['func f(_ l: [User]) { func inner(_ l: User) { l.save() }; l.count }', '[User]'],
-    ['func f(_ l: [User]) { let l = User(); l.save() }', 'User'],
-    ['func f(_ l: [User]) { for l in l { l.save() } }', 'User'],
-    ['func f(_ l: [Address]) { for l in l { l.save() } }', 'Address'],
-    ['func f(_ l: [User]) { if let l = l.first { l.save() } }', 'User'],
+    ['func f(_ l: [User]) { let l = User(); l.save() }', '[User]'],
+    ['func f(_ l: [User]) { for l in l { l.save() } }', '[User]'],
+    ['func f(_ l: [Address]) { for l in l { l.save() } }', '[Address]'],
+    ['func f(_ l: [User]) { if let l = l.first { l.save() } }', '[User]'],
   ])('%s resolves parameter type %s', (fnSource, expected) => {
     expect(paramTypeOf(fnSource)).toBe(expected);
   });
@@ -337,39 +337,39 @@ describe('Swift parameter binding spellings', () => {
   });
 });
 
-describe('Swift parameter binding that is both shadowed and spelled', () => {
+describe('Swift parameter spelling across lexical rebindings', () => {
   const bindingOf = (body: string) =>
     emitSwiftScopeCaptures(
       `func f(repos: Array<User>?) { ${body} }`,
       'shadowed-generic.swift',
     ).find((capture) => capture['@type-binding.parameter'] !== undefined);
 
-  // A same-name optional unwrap keeps the element; any other rebinding may not.
+  // Each nested declaration has its own scope. The original annotation survives every form.
   it.each([
-    ['guard let repos = repos else { return }', true],
-    ['guard var repos = repos else { return }', true],
-    ['if let repos = repos { _ = repos }', true],
-    ['if var repos = repos { _ = repos }', true],
-    ['if let repos { _ = repos }', true],
-    ['guard let repos else { return }', true],
-    ['if let repos = repos, let first = repos.first { _ = first }', true],
-    ['if let repos = repos { do { let repos = [Address()]; _ = repos } }', false],
-    ['let repos = [Address()]', false],
-    ['if let repos = other { _ = repos }', false],
-    ['if let repos: [Address] = other { _ = repos }', false],
-    ['if let repos = repos.map { $0 } { _ = repos }', false],
-    ['for repos in other { _ = repos }', false],
-    ['if case .some(let repos) = other { _ = repos }', false],
-    ['let (repos, _) = pair', false],
-    ['other.forEach { repos in _ = repos }', false],
-    ['do { try g() } catch E.x(let repos) { _ = repos }', false],
-  ])('%s keeps the written spelling: %s (else an opaque one)', (body, kept) => {
+    'guard let repos = repos else { return }',
+    'guard var repos = repos else { return }',
+    'if let repos = repos { _ = repos }',
+    'if var repos = repos { _ = repos }',
+    'if let repos { _ = repos }',
+    'guard let repos else { return }',
+    'if let repos = repos, let first = repos.first { _ = first }',
+    'if let repos = repos { do { let repos = [Address()]; _ = repos } }',
+    'let repos = [Address()]',
+    'if let repos = other { _ = repos }',
+    'if let repos: [Address] = other { _ = repos }',
+    'if let repos = repos.map { $0 } { _ = repos }',
+    'for repos in other { _ = repos }',
+    'if case .some(let repos) = other { _ = repos }',
+    'let (repos, _) = pair',
+    'other.forEach { repos in _ = repos }',
+    'do { try g() } catch E.x(let repos) { _ = repos }',
+  ])('%s preserves the outer parameter annotation', (body) => {
     const binding = bindingOf(body);
-    expect(binding?.['@type-binding.shadowed']).toBeDefined();
+    expect(binding?.['@type-binding.shadowed']).toBeUndefined();
     expect(binding && interpretSwiftTypeBinding(binding)).toEqual({
       boundName: 'repos',
       rawTypeName: 'Array',
-      declaredSpelling: kept ? 'Array<User>?' : '?',
+      declaredSpelling: 'Array<User>?',
       source: 'parameter-annotation',
     });
   });
@@ -390,12 +390,11 @@ describe('Swift rebound parameter spelling beyond Array<T>', () => {
     return binding?.['@type-binding.declared-spelling']?.text;
   };
 
-  // The reduced name (`Table`) is not what a rebound name holds, so the index
-  // step must not read that type's own subscript off it.
+  // The outer declaration keeps its spelling while lexical bindings handle the local uses.
   it.each([
-    ['t: Table', 'let t = [User]()', '?'],
-    ['t: Table?', 'for t in other { _ = t }', '?'],
-    ['t: Table', 'guard let t = other else { return }', '?'],
+    ['t: Table', 'let t = [User]()', undefined],
+    ['t: Table?', 'for t in other { _ = t }', 'Table?'],
+    ['t: Table', 'guard let t = other else { return }', undefined],
     ['t: Table', '_ = t', undefined],
     ['t: Table?', 'guard let t = t else { return }', 'Table?'],
     // Array sugar is always the standard array, so it keeps its own reading.
@@ -501,6 +500,8 @@ lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
     [20, 23],
     [24, 24],
     [27, 27],
+    [29, 29],
+    [30, 30],
     [34, 34],
   ]);
   expect(patterns).toEqual([

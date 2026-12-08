@@ -3,7 +3,9 @@
  * only inside its body. In particular it cannot change the parameter seen
  * by a sibling nested function. */
 import type { CaptureMatch } from 'gitnexus-shared';
-import { UNRESOLVED_SWIFT_INDEX } from './array-identity.js';
+import { swiftArraySpelling, mentionsSwiftTypeParameter } from './array-spelling.js';
+import { swiftInitializerType } from './binding-initializer.js';
+import { isSameNameOptionalBinding } from './optional-index.js';
 import type { ParameterInfo } from '../../method-types.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
@@ -16,12 +18,39 @@ interface BindingRegion {
 function bindingRegion(node: SyntaxNode): BindingRegion | undefined {
   if (node.type === 'guard_statement' || node.type === 'property_declaration') {
     // Declarations and successful guards bind through the rest of this block.
-    if (node.parent?.type !== 'statements' || node.nextNamedSibling === null) return undefined;
+    if (node.parent?.type !== 'statements') return undefined;
+    if (node.type === 'guard_statement' && node.nextNamedSibling === null) return undefined;
     return { start: node, end: node.parent, afterStart: true };
   }
   const statements = node.namedChildren.find((child) => child.type === 'statements');
+  if (
+    node.type === 'if_statement' &&
+    node.children.find((child) => child.type === '{')?.nextSibling?.id !== statements?.id
+  )
+    return undefined;
   const opener = statements?.previousSibling;
   return opener && statements ? { start: opener, end: statements } : undefined;
+}
+
+const CONDITIONAL_BINDERS = new Set(['if_statement', 'guard_statement', 'while_statement']);
+const WHERE_CLAUSES = new Set(['where_clause', 'where_keyword']);
+
+/** A successful binding is also visible in the remaining conditions or a
+ * `where` clause. A guard's failure body separates these from its continuation. */
+function visibleRegions(owner: SyntaxNode, identifier: SyntaxNode): BindingRegion[] {
+  const body = bindingRegion(owner);
+  const ordinary = body ? [body] : [];
+  const conditional = CONDITIONAL_BINDERS.has(owner.type);
+  const start = conditional
+    ? owner.children.find((child) => child.type === ',' && child.startIndex >= identifier.endIndex)
+    : owner.namedChildren.find((child) => WHERE_CLAUSES.has(child.type));
+  if (!start) return ordinary;
+  if (body && owner.type !== 'guard_statement') return [{ start, end: body.end }];
+  const delimiter = owner.children.find(
+    (child) => child.type === 'else' || child.type === '{' || child.type === ':',
+  );
+  const end = delimiter?.previousSibling;
+  return end && end.endIndex >= start.endIndex ? [{ start, end }, ...ordinary] : ordinary;
 }
 
 const BINDERS = new Set([
@@ -82,95 +111,200 @@ function headerBinds(owner: SyntaxNode, name: string): boolean {
     );
 }
 
-function crossesCapturedFunction(from: SyntaxNode, body: SyntaxNode, name: string): boolean {
-  let nested = false;
-  for (let node: SyntaxNode | null = from; node && node.id !== body.id; node = node.parent) {
-    if (node.type === 'class_declaration' || node.type === 'protocol_declaration') return false;
-    if (node !== from && BINDERS.has(node.type) && headerBinds(node, name)) return false;
-    if (node.parent?.type === 'statements') {
-      for (let prev = node.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
-        if (
-          (prev.type === 'property_declaration' || prev.type === 'guard_statement') &&
-          headerBinds(prev, name)
-        )
-          return false;
-      }
-    }
-    if (node.type === 'lambda_literal') nested = true;
-    if (node.type !== 'function_declaration' && node.type !== 'init_declaration') continue;
+function precedingBinding(node: SyntaxNode, name: string): boolean {
+  if (node.parent?.type !== 'statements') return false;
+  for (let prev = node.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
     if (
-      node.namedChildren.some(
-        (child) =>
-          child.type === 'parameter' &&
-          child
-            .childrenForFieldName('name')
-            .some((n) => n.type === 'simple_identifier' && n.text === name),
-      )
+      (prev.type === 'property_declaration' || prev.type === 'guard_statement') &&
+      headerBinds(prev, name)
     )
-      return false;
-    nested = true;
+      return true;
   }
-  return nested;
+  return false;
+}
+
+function masksParameter(node: SyntaxNode, name: string): boolean {
+  if (node.type === 'class_declaration' || node.type === 'protocol_declaration') return true;
+  if (node.type !== 'function_declaration' && node.type !== 'init_declaration') return false;
+  return node.namedChildren.some(
+    (child) =>
+      child.type === 'parameter' &&
+      child
+        .childrenForFieldName('name')
+        .some((n) => n.type === 'simple_identifier' && n.text === name),
+  );
+}
+
+function seesParameter(owner: SyntaxNode, body: SyntaxNode, name: string): boolean {
+  const value = owner.childForFieldName('value');
+  const local =
+    owner.type === 'property_declaration' &&
+    owner.childForFieldName('name')?.childForFieldName('bound_identifier')?.text === name &&
+    (value?.type === 'array_literal' ||
+      value?.type === 'simple_identifier' ||
+      hasCapturedPropertyType(owner));
+  for (let node: SyntaxNode | null = owner; node && node.id !== body.id; node = node.parent) {
+    if (masksParameter(node, name)) return false;
+    // A standalone local has its own initializer even after a successful guard.
+    if (local) continue;
+    if (precedingBinding(node, name)) return false;
+    if (node.id !== owner.id && BINDERS.has(node.type) && headerBinds(node, name)) return false;
+  }
+  return true;
+}
+
+interface LexicalType {
+  tag: string;
+  type: string;
+  spelling?: string;
+}
+
+function parameterCollection(parameter: ParameterInfo): string {
+  const raw = parameter.rawType ?? parameter.type ?? '?';
+  return parameter.isVariadic ? `[${raw}]` : raw;
+}
+
+function patternType(type: string): LexicalType {
+  const array = swiftArraySpelling(type);
+  const head = array?.optionalHead ?? array?.arrayHead;
+  return head
+    ? { tag: '@type-binding.pattern', type: head, spelling: type }
+    : { tag: '@type-binding.pattern', type };
+}
+
+function elementBinding(
+  identifier: SyntaxNode,
+  owner: SyntaxNode,
+  collection: string,
+): LexicalType {
+  const array = swiftArraySpelling(collection);
+  if (!array) return patternType('?');
+  if (!array.arrayHead) return patternType(array.element);
+  const sequence = owner.childForFieldName('collection');
+  if (
+    owner.type === 'for_statement' &&
+    sequence?.type === 'simple_identifier' &&
+    sequence.text === identifier.text &&
+    !array.optional
+  ) {
+    // The Element associated type is known only after workspace name lookup
+    // distinguishes the standard Array from an imported or locally defined type.
+    return { tag: '@type-binding.pattern', type: '?', spelling: `${array.container}.Element` };
+  }
+  return patternType('?');
+}
+
+function initializerBinding(
+  identifier: SyntaxNode,
+  value: SyntaxNode,
+  collection: string,
+): LexicalType {
+  if (value.type === 'simple_identifier') {
+    if (value.text === identifier.text) return patternType(collection);
+    return { tag: '@type-binding.alias', type: value.text };
+  }
+  const callee = value.firstNamedChild;
+  if (value.type === 'call_expression' && callee?.type === 'simple_identifier') {
+    return { tag: '@type-binding.constructor', type: callee.text };
+  }
+  return patternType(swiftInitializerType(value)?.text ?? '?');
+}
+
+/** A direct assignment follows its initializer through enclosing scopes. */
+function bindingValue(
+  identifier: SyntaxNode,
+  owner: SyntaxNode,
+  parameter: ParameterInfo,
+): LexicalType {
+  const collectionType = parameterCollection(parameter);
+  if (isSameNameOptionalBinding(identifier)) {
+    const array = swiftArraySpelling(collectionType);
+    if (array?.optionalHead) return patternType(collectionType);
+    return patternType(array?.container ?? '?');
+  }
+  const parent = identifier.parent;
+  if (parent?.type === 'lambda_parameter') {
+    const annotation = parent.childrenForFieldName('name')[1];
+    if (annotation) return patternType(annotation.text);
+  }
+  const capture = parent?.type === 'capture_list_item';
+  if (capture || owner.childForFieldName('name')?.id === parent?.id) {
+    const value = (capture ? parent : owner).childForFieldName('value');
+    if (value) return initializerBinding(identifier, value, collectionType);
+  }
+  return elementBinding(identifier, owner, collectionType);
+}
+
+function hasCapturedPropertyType(owner: SyntaxNode): boolean {
+  return (
+    owner.type === 'property_declaration' &&
+    (owner.namedChildren.some((child) => child.type === 'type_annotation') ||
+      owner.childForFieldName('value')?.type === 'call_expression')
+  );
+}
+
+function addLexicalBinding(
+  out: CaptureMatch[],
+  regions: Set<string>,
+  region: BindingRegion,
+  identifier: SyntaxNode,
+  owner: SyntaxNode,
+  parameter: ParameterInfo,
+): void {
+  const { start, end } = region;
+  const position = region.afterStart ? start.endPosition : start.startPosition;
+  const range = {
+    startLine: position.row + 1,
+    startCol: position.column,
+    endLine: end.endPosition.row + 1,
+    endCol: end.endPosition.column,
+  };
+  const key = `${region.afterStart ? start.endIndex : start.startIndex}:${end.endIndex}`;
+  if (!regions.has(key)) {
+    regions.add(key);
+    out.push({ '@scope.block': { name: '@scope.block', text: '', range } });
+  }
+  // Its existing annotation or constructor capture lands in the continuation.
+  if (hasCapturedPropertyType(owner)) return;
+  const { tag, type, spelling } = bindingValue(identifier, owner, parameter);
+  const anchor = { ...range, endLine: range.startLine, endCol: range.startCol };
+  out.push({
+    [tag]: { name: tag, text: '', range: anchor },
+    '@type-binding.name': syntheticCapture('@type-binding.name', identifier, parameter.name),
+    '@type-binding.type': syntheticCapture('@type-binding.type', identifier, type),
+    ...(spelling && {
+      '@type-binding.declared-spelling': {
+        name: '@type-binding.declared-spelling',
+        text: spelling,
+        range: anchor,
+      },
+    }),
+  });
 }
 
 export function nestedParameterBindings(
   body: SyntaxNode,
   parameters: readonly ParameterInfo[],
+  genericNames: ReadonlySet<string>,
 ): CaptureMatch[] {
-  // Named program types can also provide an indexed result. A nested binder
-  // must cut off that lookup while sibling closures still see the parameter.
-  const parametersByName = new Map(parameters.map((p) => [p.name, p]));
-  if (!body.descendantsOfType(['function_declaration', 'lambda_literal']).length) return [];
+  // Program-declared containers also supply indexed members. Each binding
+  // is local to the body or continuation where its name is visible.
+  const parametersByName = new Map(
+    parameters
+      .filter((p) => p.type && !mentionsSwiftTypeParameter(parameterCollection(p), genericNames))
+      .map((p) => [p.name, p]),
+  );
+  if (!parametersByName.size) return [];
   const out: CaptureMatch[] = [];
-  const regions = new Set<number>();
+  const regions = new Set<string>();
   for (const identifier of body.descendantsOfType('simple_identifier')) {
     const parameter = parametersByName.get(identifier.text);
-    if (!parameter?.type || !declaredName(identifier)) continue;
+    if (!parameter || !declaredName(identifier)) continue;
     const owner = boundRegion(identifier);
-    if (!owner || !crossesCapturedFunction(owner, body, parameter.name)) continue;
-    // A typed local or constructor already has its own binding in the nested function.
-    if (
-      owner.type === 'property_declaration' &&
-      (owner.namedChildren.some((c) => c.type === 'type_annotation') ||
-        owner.childForFieldName('value')?.type === 'call_expression')
-    )
-      continue;
-    const region = bindingRegion(owner);
-    if (!region) continue;
-    const { start, end } = region;
-    const position = region.afterStart ? start.endPosition : start.startPosition;
-    const range = {
-      startLine: position.row + 1,
-      startCol: position.column,
-      endLine: end.endPosition.row + 1,
-      endCol: end.endPosition.column,
-    };
-    if (!regions.has(owner.id)) {
-      regions.add(owner.id);
-      out.push({ '@scope.block': { name: '@scope.block', text: '', range } });
+    if (!owner || !seesParameter(owner, body, parameter.name)) continue;
+    for (const region of visibleRegions(owner, identifier)) {
+      addLexicalBinding(out, regions, region, identifier, owner, parameter);
     }
-    const anchor = { ...range, endLine: range.startLine, endCol: range.startCol };
-    // Preserve the existing sugar-rebinding semantics (#4483) in the inner
-    // scope, including the written type used by an index on that binding.
-    out.push({
-      '@type-binding.pattern': { name: '@type-binding.pattern', text: '', range: anchor },
-      '@type-binding.name': syntheticCapture('@type-binding.name', identifier, parameter.name),
-      '@type-binding.type': syntheticCapture('@type-binding.type', identifier, parameter.type),
-      ...(!parameter.type.startsWith('[')
-        ? {
-            '@type-binding.declared-spelling': syntheticCapture(
-              '@type-binding.declared-spelling',
-              identifier,
-              UNRESOLVED_SWIFT_INDEX,
-            ),
-          }
-        : {}),
-      '@type-binding.shadowed': {
-        name: '@type-binding.shadowed',
-        text: parameter.name,
-        range: anchor,
-      },
-    });
   }
   return out;
 }
