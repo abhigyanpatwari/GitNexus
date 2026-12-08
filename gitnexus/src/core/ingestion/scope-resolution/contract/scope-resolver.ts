@@ -1198,16 +1198,22 @@ export interface ScopeResolver {
 
   /**
    * Is a name declared at this file's top level visible to EVERY file of the
-   * program? True for a classic script (`var Promise = {...}` in a browser
-   * script is the global every other script sees); false for an ES module or a
-   * CommonJS module, whose top-level declarations are local to the file.
+   * program? True for a global script (`var Promise = {...}` in a browser
+   * script is the global every other script sees); false for a module, whose
+   * top-level declarations are local to the file. The language decides which
+   * of its files are which, from the file's own facts and from the
+   * `resolutionConfig` the resolver loaded (the same object `loadResolutionConfig`
+   * returned), so the answer does not depend on state kept beside the file.
    *
    * Asked by `emitPropertyDispatchCalls` when it decides whether a member call
-   * on a built-in global (`Promise.all`) reaches the host's object or a
-   * program declaration of that name. Default: undefined, meaning every file
+   * on a global object (`Promise.all`) reaches the host's object or a program
+   * declaration of that name. Default: undefined, meaning every file
    * counts (the pass then treats any file-level declaration as global).
    */
-  readonly topLevelDeclarationsAreProgramGlobal?: (file: ParsedFile) => boolean;
+  readonly topLevelDeclarationsAreProgramGlobal?: (
+    file: ParsedFile,
+    resolutionConfig: unknown,
+  ) => boolean;
 
   /**
    * Veto for a single `allowGlobalFreeCallFallback` guess.

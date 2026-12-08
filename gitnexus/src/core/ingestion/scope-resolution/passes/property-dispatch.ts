@@ -894,16 +894,21 @@ export interface PropertyDispatchOptions extends NamespaceTargetOptions {
    * `ScopeResolver.topLevelDeclarationsAreProgramGlobal`. Absent means every
    * file's top-level declarations count as global.
    */
-  readonly topLevelDeclarationsAreProgramGlobal?: (file: ParsedFile) => boolean;
+  readonly topLevelDeclarationsAreProgramGlobal?: (
+    file: ParsedFile,
+    resolutionConfig: unknown,
+  ) => boolean;
+  /** The resolver's `loadResolutionConfig` result, handed to the hook above. */
+  readonly resolutionConfig?: unknown;
 }
 
 /**
  * A member call on a built-in or external global (`Promise.all`) whose name no
  * scope declares: the receiver is the host's object, not a registered owner.
- * A name a script declares at file scope (a script that redefines the global)
- * is not skipped, since that declaration is visible to every file. A module's
- * own top-level declaration is local to it, so it never un-skips another
- * file's call.
+ * A name a global script declares at file scope (a script that redefines the
+ * global) is not skipped, since that declaration is visible to every file. A
+ * module's own top-level declaration is local to it, so it never un-skips
+ * another file's call.
  */
 function isUnshadowedGlobalReceiver(
   site: ReferenceSite,
@@ -922,8 +927,8 @@ function isUnshadowedGlobalReceiver(
     const isGlobal = options?.topLevelDeclarationsAreProgramGlobal;
     declared = parsedFiles.some(
       (file) =>
-        (isGlobal?.(file) ?? true) &&
-        lookupNameClaim(file.moduleScope, name, scopes).status !== 'absent',
+        lookupNameClaim(file.moduleScope, name, scopes).status !== 'absent' &&
+        (isGlobal?.(file, options?.resolutionConfig) ?? true),
     );
     fileScopeDeclared.set(name, declared);
   }

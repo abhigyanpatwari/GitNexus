@@ -700,3 +700,60 @@ export function jsBad() {
     expect(calls).toHaveLength(0);
   });
 });
+
+// ─── Global receivers: the Vue pass reads the project's tsconfig ─────────────
+
+describe('Vue pass: a global-object receiver and a script that redefines it', () => {
+  const REGISTRY =
+    'export function userAll(): void {}\nexport const registry = { all: userAll };\n';
+  const APP = [
+    '<script setup lang="ts">',
+    "import { registry } from './registry';",
+    "import './local';",
+    'Promise.all([]);',
+    'void registry;',
+    '</script>',
+    '<template><div /></template>',
+    '',
+  ].join('\n');
+  // The declaration is only a statement: no import, export or import.meta.
+  const LOCAL = 'const Promise = class {};\n';
+  const dispatchFromApp = (result: PipelineResult): string[] =>
+    getRelationships(result, 'CALLS')
+      .filter(
+        (edge) => edge.rel.reason === 'property-dispatch' && edge.sourceFilePath === 'App.vue',
+      )
+      .map((edge) => edge.target);
+
+  // tsc 7.0.2: a top-level `const Promise` in a syntaxless `.ts` file is a
+  // redeclaration of the library's (TS2451, a global script) by default and not
+  // under `moduleDetection: force`.
+  const scripted = useFixture('vue-global-script', {
+    'registry.ts': REGISTRY,
+    'local.ts': LOCAL,
+    'App.vue': APP,
+  });
+  const forced = useFixture('vue-force-module', {
+    'tsconfig.json': '{ "compilerOptions": { "moduleDetection": "force" } }\n',
+    'registry.ts': REGISTRY,
+    'local.ts': LOCAL,
+    'App.vue': APP,
+  });
+  const sfc = useFixture('vue-sfc-module', {
+    'registry.ts': REGISTRY,
+    'Local.vue': `<script setup lang="ts">\n${LOCAL}</script>\n<template><div /></template>\n`,
+    'App.vue': APP.replace("'./local'", "'./Local.vue'"),
+  });
+
+  it('keeps the dispatch to the function a global script registered', () => {
+    expect(dispatchFromApp(scripted())).toEqual(['userAll']);
+  });
+
+  it('skips Promise.all when moduleDetection: force makes the declaring file a module', () => {
+    expect(dispatchFromApp(forced())).toEqual([]);
+  });
+
+  it('skips Promise.all when only a single-file component declares Promise', () => {
+    expect(dispatchFromApp(sfc())).toEqual([]);
+  });
+});

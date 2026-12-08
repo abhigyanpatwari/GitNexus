@@ -10,7 +10,7 @@
  * (resolution is MethodRegistry-gated), and promiscuous keys past the
  * fan-out cap are dropped entirely.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import path from 'path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,6 +27,7 @@ import {
 } from '../../../src/core/ingestion/scope-resolution/passes/property-dispatch.js';
 import { _captureLogger, type PinoLogRecord } from '../../../src/core/logger.js';
 import { compareCodeUnits } from '../../../src/lib/utils.js';
+import { TransitionalScopeTree } from '../../../src/storage/scope-index-store.js';
 
 function edgesFrom(edges: RelEdge[], sourceFile: string): RelEdge[] {
   return edges.filter((c) => c.sourceFilePath === sourceFile);
@@ -1031,6 +1032,36 @@ const moduleLocalFixtures = {
     'registry.ts': `${REGISTRY_BODY}\nexport { registry };\n`,
     'caller.ts': `export function run(): void {${CALLER_BODY}}\n`,
   },
+  // tsc 7.0.2: `moduleDetection: force` makes every non-declaration file a
+  // module, so a `const Promise` in a `.ts` or `.js` file with no import or
+  // export is not a redeclaration of the library's `Promise` (no TS2451).
+  'moduleDetection force (.ts without import or export)': {
+    'tsconfig.json': '{ "compilerOptions": { "moduleDetection": "force" } }\n',
+    'local.ts': `${LOCAL_DECLARATIONS}\nfunction useLocal() { return [Promise, Object, Reflect]; }\n`,
+    'registry.ts': `${REGISTRY_BODY}\nexport { registry };\n`,
+    'caller.ts': `export function run(): void {${CALLER_BODY}}\n`,
+  },
+  'moduleDetection force (.js without import or export)': {
+    'tsconfig.json': '{ "compilerOptions": { "allowJs": true, "moduleDetection": "force" } }\n',
+    'local.js': `${LOCAL_DECLARATIONS}\nfunction useLocal() { return [Promise, Object, Reflect]; }\n`,
+    'registry.js': `${REGISTRY_BODY}\nexport { registry };\n`,
+    'caller.js': `export function run() {${CALLER_BODY}}\n`,
+  },
+  // tsc 7.0.2: under `module: nodenext` a `.ts` file of a `"type": "module"`
+  // package is a module.
+  'nodenext package of type module (.ts without import or export)': {
+    'package.json': '{ "name": "esm-pkg", "type": "module" }\n',
+    'tsconfig.json': '{ "compilerOptions": { "module": "nodenext", "moduleDetection": "auto" } }\n',
+    'local.ts': `${LOCAL_DECLARATIONS}\nfunction useLocal() { return [Promise, Object, Reflect]; }\n`,
+    'registry.ts': `${REGISTRY_BODY}\nexport { registry };\n`,
+    'caller.ts': `export function run(): void {${CALLER_BODY}}\n`,
+  },
+  // tsc 7.0.2: under `moduleDetection: auto` a `.mjs` file is a module.
+  'ES module (.mjs without import or export)': {
+    'local.mjs': `${LOCAL_DECLARATIONS}\nfunction useLocal() { return [Promise, Object, Reflect]; }\n`,
+    'registry.mjs': `${REGISTRY_BODY}\nexport { registry };\n`,
+    'caller.mjs': `export function run() {${CALLER_BODY}}\n`,
+  },
 } as const;
 
 describe.each(Object.entries(moduleLocalFixtures))(
@@ -1058,3 +1089,150 @@ describe.each(Object.entries(moduleLocalFixtures))(
     });
   },
 );
+
+// A file with no module syntax is a global script unless the compiler or Node
+// says otherwise, so these keep the dispatch to the function the script registered.
+const SCRIPT_REGISTRY = `
+function userAll() {}
+var Promise = { all: userAll };
+`;
+const SCRIPT_CALLER = 'function useAll() { return Promise.all([]); }\n';
+const globalScriptFixtures = {
+  // tsc 7.0.2 reports TS2451 for a top-level `const Promise` in a syntaxless
+  // `.js` file of a `"type": "commonjs"` package, as it does without a
+  // package.json; Node loads both as CommonJS, so the two cannot differ.
+  'syntaxless .js in a "type": "commonjs" package': {
+    'package.json': '{ "name": "cjs-pkg", "type": "commonjs" }\n',
+    'script-a.js': SCRIPT_REGISTRY,
+    'script-b.js': SCRIPT_CALLER,
+  },
+  // Same under `module: nodenext` with `moduleDetection: auto` (TS2451).
+  'syntaxless .js in a "type": "commonjs" package under nodenext': {
+    'package.json': '{ "name": "cjs-pkg", "type": "commonjs" }\n',
+    'tsconfig.json': '{ "compilerOptions": { "module": "nodenext", "moduleDetection": "auto" } }\n',
+    'script-a.js': SCRIPT_REGISTRY,
+    'script-b.js': SCRIPT_CALLER,
+  },
+  // tsc 7.0.2: TS2451 under `moduleDetection: legacy`, whatever the extension.
+  'syntaxless .ts under moduleDetection legacy': {
+    'tsconfig.json':
+      '{ "compilerOptions": { "module": "nodenext", "moduleDetection": "legacy" } }\n',
+    'script-a.ts': SCRIPT_REGISTRY,
+    'script-b.ts': SCRIPT_CALLER,
+  },
+} as const;
+
+describe.each(Object.entries(globalScriptFixtures))(
+  'a global script keeps property-dispatch on a redefined Promise: %s',
+  (_kind, files) => {
+    let repoDir: string;
+    let result: PipelineResult;
+
+    beforeAll(async () => {
+      repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-global-script-dispatch-'));
+      writeFixtureRepo(repoDir, files);
+      result = await runPipelineFromRepo(repoDir, () => {}, {});
+    }, 120000);
+
+    afterAll(() => {
+      if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+    });
+
+    it('links Promise.all to the function the script registered', () => {
+      const caller = Object.keys(files).find((file) => file.startsWith('script-b.'));
+      const dispatch = edgesFrom(getRelationships(result, 'CALLS'), caller ?? '').filter(
+        (c) => c.rel.reason === DISPATCH_REASON,
+      );
+      expect(dispatch.map((c) => `${c.source}->${c.target}`)).toEqual(['useAll->userAll']);
+    });
+  },
+);
+
+// The pipeline replaces the parsed files by disk-backed copies once the scope
+// tree is sealed (`GITNEXUS_DISK_SCOPE_INDEX`). The classification must give
+// the same answer for the copy.
+type SealedRun = { result: PipelineResult; sealCalls: number; cleanup: () => void };
+
+async function runUnderScopeSeal(files: Record<string, string>): Promise<SealedRun> {
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-sealed-global-dispatch-'));
+  const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-sealed-global-store-'));
+  const cleanup = () => {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(storeDir, { recursive: true, force: true });
+  };
+  writeFixtureRepo(repoDir, files);
+  const previous = process.env.GITNEXUS_DISK_SCOPE_INDEX;
+  const seal = vi.spyOn(TransitionalScopeTree.prototype, 'seal');
+  process.env.GITNEXUS_DISK_SCOPE_INDEX = '1';
+  try {
+    const result = await runPipelineFromRepo(repoDir, () => {}, { parsedFileStorePath: storeDir });
+    return { result, sealCalls: seal.mock.calls.length, cleanup };
+  } finally {
+    seal.mockRestore();
+    if (previous === undefined) delete process.env.GITNEXUS_DISK_SCOPE_INDEX;
+    else process.env.GITNEXUS_DISK_SCOPE_INDEX = previous;
+  }
+}
+
+describe.each([
+  'ES module package (.js without import or export)',
+  'moduleDetection force (.ts without import or export)',
+  'moduleDetection force (.js without import or export)',
+] as const)('under the disk-backed scope seal, %s keeps the filter on', (kind) => {
+  const files = moduleLocalFixtures[kind];
+  let sealed: SealedRun | undefined;
+  const sealedResult = (): PipelineResult => {
+    if (sealed === undefined) throw new Error('pipeline did not run');
+    return sealed.result;
+  };
+
+  beforeAll(async () => {
+    sealed = await runUnderScopeSeal(files);
+  }, 120000);
+
+  afterAll(() => {
+    sealed?.cleanup();
+  });
+
+  it('goes through the sealed scope tree', () => {
+    expect(sealed?.sealCalls).toBeGreaterThan(0);
+  });
+
+  it('gives the built-in receivers in another file no property-dispatch CALLS', () => {
+    const caller = Object.keys(files).find((file) => file.startsWith('caller.'));
+    const dispatch = edgesFrom(getRelationships(sealedResult(), 'CALLS'), caller ?? '').filter(
+      (c) => c.rel.reason === DISPATCH_REASON,
+    );
+    expect(dispatch.map((c) => `${c.source}->${c.target}`)).toEqual([]);
+  });
+});
+
+describe('under the disk-backed scope seal, a global script keeps property-dispatch', () => {
+  let sealed: SealedRun | undefined;
+  const sealedResult = (): PipelineResult => {
+    if (sealed === undefined) throw new Error('pipeline did not run');
+    return sealed.result;
+  };
+
+  beforeAll(async () => {
+    sealed = await runUnderScopeSeal({
+      'script-a.js': SCRIPT_REGISTRY,
+      'script-b.js': SCRIPT_CALLER,
+    });
+  }, 120000);
+
+  afterAll(() => {
+    sealed?.cleanup();
+  });
+
+  it('goes through the sealed scope tree', () => {
+    expect(sealed?.sealCalls).toBeGreaterThan(0);
+  });
+
+  it('links Promise.all to the function the script registered', () => {
+    const dispatch = edgesFrom(getRelationships(sealedResult(), 'CALLS'), 'script-b.js').filter(
+      (c) => c.rel.reason === DISPATCH_REASON,
+    );
+    expect(dispatch.map((c) => `${c.source}->${c.target}`)).toEqual(['useAll->userAll']);
+  });
+});

@@ -238,6 +238,56 @@ export function isCommonJsModule(root: SyntaxNode, filePath?: string): boolean {
   return result;
 }
 
+/** `exports`, `module.exports` or `module['exports']`. */
+function isExportsObject(node: SyntaxNode | null): boolean {
+  if (node === null) return false;
+  if (node.type === 'identifier') return node.text === 'exports';
+  const object =
+    node.type === 'member_expression' || node.type === 'subscript_expression'
+      ? node.childForFieldName('object')
+      : null;
+  if (object?.type !== 'identifier' || object.text !== 'module') return false;
+  const key = node.childForFieldName(node.type === 'member_expression' ? 'property' : 'index');
+  return key?.text === 'exports' || key?.text === `'exports'` || key?.text === '"exports"';
+}
+
+/** Is `node` one of the forms TypeScript's binder reads as CommonJS export or import? */
+function isCompilerCommonJsIndicator(node: SyntaxNode): boolean {
+  if (node.type === 'assignment_expression') {
+    // `exports.x = v`, `exports['x'] = v`, `module.exports = v`, `module.exports.x = v`
+    const left = node.childForFieldName('left');
+    if (left?.type !== 'member_expression' && left?.type !== 'subscript_expression') return false;
+    return isExportsObject(left) || isExportsObject(left.childForFieldName('object'));
+  }
+  if (node.type !== 'call_expression') return false;
+  const callee = node.childForFieldName('function');
+  const args = node.childForFieldName('arguments')?.namedChildren ?? [];
+  // `require(x)` with one argument, and `Object.defineProperty(exports, ...)`.
+  if (callee?.type === 'identifier') return callee.text === 'require' && args.length === 1;
+  return callee?.text === 'Object.defineProperty' && isExportsObject(args[0] ?? null);
+}
+
+/**
+ * Does TypeScript read this `.js`-family program as a CommonJS module? Its
+ * binder marks a JavaScript file as one for a `require(x)` call, an assignment
+ * to `exports.x` or `module.exports`, or `Object.defineProperty(exports, ...)`,
+ * anywhere in the file (a shadowing parameter does not matter). A bare read
+ * (`typeof module`, `const e = exports`, `module.exports.f()`, `require.resolve`)
+ * does not, and neither does an `import`/`export` statement's absence alone.
+ * In a TypeScript file none of these makes it a module.
+ *
+ * Narrower than {@link isCommonJsModule}, which also counts a bare `exports` or
+ * `module` identifier as a hint that top-level `this` is `module.exports`.
+ */
+export function hasCompilerCommonJsIndicator(root: SyntaxNode): boolean {
+  const pending = [root];
+  for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
+    if (isCompilerCommonJsIndicator(node)) return true;
+    for (const child of node.namedChildren) pending.push(child);
+  }
+  return false;
+}
+
 /**
  * True when `assignment` is a `this.X = <function>` at MODULE level — i.e. no
  * `this`-binding function encloses it — inside a CommonJS module, which makes

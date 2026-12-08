@@ -63,7 +63,6 @@ import { vueProvider } from '../vue.js';
 import { loadTsconfigIndex } from '../typescript/tsconfig.js';
 import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
-  bindPackageEsmScripts,
   topLevelDeclarationsAreProgramGlobal,
   typescriptModuleExports,
 } from '../typescript/module-exports.js';
@@ -94,13 +93,7 @@ async function loadResolutionConfig(repoPath: string, fresh = false) {
 }
 
 const vueScopeResolver: ScopeResolver = {
-  populateWorkspaceReferences(files, context) {
-    canonicalizeEcmaWorkspaceBindings(files);
-    const config = context.resolutionConfig as
-      | Awaited<ReturnType<typeof loadResolutionConfig>>
-      | undefined;
-    bindPackageEsmScripts(files, null, config?.nodeWorkspacePackages ?? null);
-  },
+  populateWorkspaceReferences: canonicalizeEcmaWorkspaceBindings,
   // T[] has a built-in number index. A generic name (even Array) can instead
   // declare an index signature whose result is unrelated to its type argument.
   elementTypeOf: (type, via) => (type.endsWith('[]') ? indexOnlyElementType(type, via) : undefined),
@@ -126,11 +119,9 @@ const vueScopeResolver: ScopeResolver = {
 
   buildMro: typescriptScopeResolver.buildMro,
 
-  // An SFC `<script>` is always compiled as an ES module; the TS/JS files in
-  // this pass keep their own script/module classification.
-  topLevelDeclarationsAreProgramGlobal: (file) =>
-    getLanguageFromFilename(file.filePath) !== SupportedLanguages.Vue &&
-    topLevelDeclarationsAreProgramGlobal(file),
+  // The TS/JS files of this pass and an SFC `<script>` (always a module) go
+  // through the same classification, with this pass's tsconfigs and packages.
+  topLevelDeclarationsAreProgramGlobal,
 
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
 

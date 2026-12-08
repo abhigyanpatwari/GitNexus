@@ -2203,6 +2203,7 @@ export function runScopeResolution(
           isBuiltInName: provider.languageProvider.isBuiltInName,
           externalReceiverNames: provider.languageProvider.externalReceiverNames,
           topLevelDeclarationsAreProgramGlobal: provider.topLevelDeclarationsAreProgramGlobal,
+          resolutionConfig,
         },
         recordSourceBinding,
         recordHandledPropertyCall,

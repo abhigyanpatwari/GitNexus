@@ -2,7 +2,7 @@ import type { CaptureMatch } from 'gitnexus-shared';
 import type { LanguageProvider } from '../../language-provider.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { assertCloneable } from '../../workers/clone-safety.js';
-import { fixedNodeModuleFormat, isCommonJsModule } from './cjs-export-assignment.js';
+import { hasCompilerCommonJsIndicator, isCommonJsModule } from './cjs-export-assignment.js';
 import { canonicalTypeScriptName } from './identifiers.js';
 import { boundNames } from './local-loaders.js';
 import { hasEsmSyntax, type ConditionalEsmExports } from '../../ts-js-export-marker.js';
@@ -17,8 +17,15 @@ type DeclarationScope = {
   script: boolean;
   globalNames: string[];
   scriptNames?: string[];
-  /** Neither an ES module nor CommonJS: its top-level declarations are program-wide globals. */
-  classicScript?: true;
+  /**
+   * No `import`, `export` or `import.meta`, and in a `.js`-family file nothing
+   * TypeScript's binder reads as CommonJS (`hasCompilerCommonJsIndicator`):
+   * only the project's configuration (`moduleDetection`, `module`, the
+   * package's `type`, `jsx`) says whether the file is a module or a global
+   * script. Read by `topLevelDeclarationsAreProgramGlobal`; a file without it
+   * is a module.
+   */
+  scriptUnlessConfigured?: true;
   containsJsx?: boolean;
   referencePaths?: string[];
   callArguments?: CallEvidence;
@@ -237,11 +244,6 @@ function collectModuleDeclarations(
     globalNames,
     ...(referencePaths.length && { referencePaths }),
     ...(script && !declarationFile && { scriptNames }),
-    ...(script &&
-      filePath.endsWith('.tsx') &&
-      root.descendantsOfType(['jsx_element', 'jsx_self_closing_element']).length && {
-        containsJsx: true,
-      }),
   };
 }
 
@@ -262,8 +264,19 @@ export function recordCommonJsModuleKind(
   }
   const metadata = collectModuleDeclarations(root, filePath, sourceText, captures);
   if (metadata) Object.assign(ensureDeclarationScope(pending), metadata);
-  if (!commonJs && fixedNodeModuleFormat(filePath) !== 'esm' && !hasEsmSyntax(root, sourceText))
-    ensureDeclarationScope(pending).classicScript = true;
+  // TypeScript reads `require()` and `exports.x = v` as a module only in a `.js`-family file.
+  const jsModule = /\.[cm]?jsx?$/i.test(filePath) && hasCompilerCommonJsIndicator(root);
+  if (!jsModule && !hasEsmSyntax(root, sourceText)) recordScriptCandidate(root, filePath, pending);
+}
+
+function recordScriptCandidate(root: SyntaxNode, filePath: string, entry: PendingDeclarations) {
+  const scope = ensureDeclarationScope(entry);
+  scope.scriptUnlessConfigured = true;
+  if (
+    /\.[jt]sx$/i.test(filePath) &&
+    root.descendantsOfType(['jsx_element', 'jsx_self_closing_element']).length
+  )
+    scope.containsJsx = true;
 }
 
 export function collectCommonJsModuleKind(

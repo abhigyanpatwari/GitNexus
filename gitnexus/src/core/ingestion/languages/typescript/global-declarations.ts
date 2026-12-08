@@ -18,11 +18,8 @@ import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolv
 import { declarationScope } from './module-kind.js';
 import { namespaceExportsForBindings } from '../../scope-resolution/scope/published-namespace-member.js';
 import { tsconfigFor, type TsconfigIndex, type TsconfigScope } from './tsconfig.js';
-import {
-  nodePackageIsEsm,
-  owningPackage,
-  type NodeWorkspacePackages,
-} from './workspace-packages.js';
+import { isProjectModule } from './module-exports.js';
+import { owningPackage, type NodeWorkspacePackages } from './workspace-packages.js';
 
 type Projects = {
   tsconfigs: TsconfigIndex | null;
@@ -180,24 +177,6 @@ export function rememberDeclarationProjects(
   } else {
     projectsByFiles.delete(files);
   }
-}
-
-function isProjectModule(
-  file: string,
-  jsx: boolean,
-  config: TsconfigScope | null,
-  packages?: NodeWorkspacePackages | null,
-) {
-  const nodeModule = /^node(?:16|18|20|next)$/.test(config?.module ?? '');
-  const detection = config?.moduleDetection ?? (nodeModule ? 'force' : 'auto');
-  if (detection === 'force') return true;
-  if (detection === 'legacy') return false;
-  if (/\.[cm]ts$/.test(file)) return true;
-  if (jsx && (config?.jsx === 'react-jsx' || config?.jsx === 'react-jsxdev')) return true;
-  const nodeResolution = config?.moduleResolution
-    ? ['node16', 'nodenext'].includes(config.moduleResolution)
-    : nodeModule;
-  return nodeResolution && nodePackageIsEsm(file, packages);
 }
 
 function fileSelection(scope: TsconfigScope) {

@@ -45,18 +45,18 @@ describe.each([['JavaScript', javascriptProvider, JavaScript, 'js', 'cjs', 'mjs'
   },
 );
 
-describe('Vue single-file components are never classic scripts', () => {
-  const classicScript = { kind: 'typescript-declarations', classicScript: true };
+describe('Vue single-file components are never global scripts', () => {
+  const scriptCandidate = { kind: 'typescript-declarations', scriptUnlessConfigured: true };
   it.each(['Local.vue', 'Local.VUE', 'Local.Vue'])('treats %s as an ES module', (filePath) => {
-    const file = { filePath, captureSideChannel: classicScript } as unknown as ParsedFile;
-    expect(vueScopeResolver.topLevelDeclarationsAreProgramGlobal?.(file)).toBe(false);
+    const file = { filePath, captureSideChannel: scriptCandidate } as unknown as ParsedFile;
+    expect(vueScopeResolver.topLevelDeclarationsAreProgramGlobal?.(file, undefined)).toBe(false);
   });
 
   it('keeps a plain script of the same shape global', () => {
     const file = {
       filePath: 'plain.js',
-      captureSideChannel: classicScript,
+      captureSideChannel: scriptCandidate,
     } as unknown as ParsedFile;
-    expect(vueScopeResolver.topLevelDeclarationsAreProgramGlobal?.(file)).toBe(true);
+    expect(vueScopeResolver.topLevelDeclarationsAreProgramGlobal?.(file, undefined)).toBe(true);
   });
 });
