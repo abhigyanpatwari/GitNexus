@@ -34,4 +34,9 @@ macro_rules! erase_arg { ($e:expr) => { 0 } }
 mod erasing { pub(crate) use crate::erase_arg as pick; }
 use crate::keep_arg as pick;
 fn nearer_glob() -> i32 { use erasing::*; pick!(helper()) }
+// A glob of a crate the program cannot see may export any macro, so nothing is evaluated.
+mod unresolved_glob {
+    use unseen_crate::prelude::*;
+    pub fn via_unresolved_glob() -> String { format!("{}", super::helper()) }
+}
 fn main() {}

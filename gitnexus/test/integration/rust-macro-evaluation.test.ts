@@ -250,6 +250,29 @@ describe('Rust macro argument evaluation', () => {
   ])('%s has no call to an unrelated source function', (caller) => {
     expect(edges.get(caller)).toEqual([]);
   });
+  // rustc: a glob import hides a standard macro only if the module it imports exports a macro of
+  // that name (the `ambiguous` fixture below has those). An unrelated glob, a glob of a std
+  // module and a glob that exports another macro leave `format!` and `std::format!` alone.
+  it.each([
+    'via_unrelated_format',
+    'via_unrelated_std_path',
+    'via_std_glob_format',
+    'via_other_macro_glob',
+  ])(
+    '%s evaluates the source call to helper next to a glob import',
+    async (caller) => {
+      const dir = fileURLToPath(
+        new URL('../fixtures/rust-macro-evaluation/globs/', import.meta.url),
+      );
+      const { graph } = await runPipelineFromRepo(dir, () => {});
+      const callees = [...graph.iterRelationshipsByType('CALLS')]
+        .filter((edge) => graph.getNode(edge.sourceId)?.properties.name === caller)
+        .map((edge) => edge.targetId);
+      expect(callees).toContain('Function:src/main.rs:helper');
+    },
+    60000,
+  );
+
   it.each(['ambiguous', 'generated'])(
     'withholds calls from the compiler-negative %s fixture',
     async (name) => {

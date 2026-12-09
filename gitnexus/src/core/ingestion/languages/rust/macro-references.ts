@@ -77,6 +77,8 @@ interface MacroLookup {
   readonly declarations: ReadonlyMap<string, readonly SymbolDefinition[]>;
   readonly implicitPrelude: boolean;
   readonly standardRoot: boolean;
+  /** Every name the workspace declares or imports: what a glob of an indexed module can export. */
+  readonly workspaceNames: ReadonlySet<string>;
 }
 
 const STD_PATH = /^(?:::)?std::(?:r#)?(\w+)$/u;
@@ -94,8 +96,31 @@ function importedStandard(name: string, context: MacroLookup): MacroEvaluation |
       ? standardFromPath(sources[0].targetRaw, context)
       : undefined;
   }
-  if (context.implicitPrelude && !context.imports.some((imp) => imp.kind === 'wildcard'))
+  if (context.implicitPrelude && !globsMayExport(name, context.imports, context))
     return standardMacro(name);
+}
+
+const STD_GLOB = /^(?:::)?(?:std|core|alloc)::/u;
+
+/**
+ * Whether a glob among `imports` may export an item called `name`, which would shadow the
+ * standard macro (or the `std` crate) of that name or make it ambiguous (rustc E0659). A glob
+ * of a module under `std` exports only standard items. Any other glob is harmless when it
+ * resolved to indexed source and no definition or import in the workspace carries the name,
+ * since an indexed module can export only what the workspace declares or imports. A glob
+ * that did not resolve (an external crate) may export anything.
+ */
+function globsMayExport(
+  name: string,
+  imports: ParsedFile['parsedImports'],
+  context: Pick<MacroLookup, 'indexes' | 'workspaceNames'>,
+): boolean {
+  const named = context.workspaceNames.has(name);
+  return imports.some((imp) => {
+    if (imp.kind !== 'wildcard') return false;
+    if (!context.workspaceNames.has('std') && STD_GLOB.test(imp.targetRaw)) return false;
+    return named || !hasResolvedEdgeAt(imp.declaredAtScope, imp.atRange, context);
+  });
 }
 
 /** Registry name fallbacks do not establish macro visibility. In a textual scope
@@ -168,10 +193,11 @@ function wildcardsKeepNameUnambiguous(name: string, context: MacroLookup): boole
 }
 
 function hasResolvedEdgeAt(
-  scope: ScopeId,
-  at: NonNullable<ParsedImport['atRange']>,
-  context: MacroLookup,
+  scope: ScopeId | undefined,
+  at: ParsedImport['atRange'],
+  context: Pick<MacroLookup, 'indexes'>,
 ): boolean {
+  if (!scope || !at) return false;
   const edges = context.indexes.imports.edgesAt(scope) ?? [];
   return edges.some(
     (edge) =>
@@ -238,6 +264,19 @@ interface ResolutionEnv {
   readonly lookup: MacroLookup['lookup'];
   readonly definitions: ReadonlyMap<string, MacroEvaluation>;
   readonly declarations: ReadonlyMap<string, readonly SymbolDefinition[]>;
+  readonly workspaceNames: MacroLookup['workspaceNames'];
+}
+
+function workspaceNamesOf(files: readonly ParsedFile[]): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const file of files) {
+    for (const def of file.localDefs) {
+      const name = def.qualifiedName?.split('.').at(-1);
+      if (name) names.add(name);
+    }
+    for (const imp of file.parsedImports) if ('localName' in imp) names.add(imp.localName);
+  }
+  return names;
 }
 
 function indexMacros(files: readonly ParsedFile[]) {
@@ -255,6 +294,23 @@ function indexMacros(files: readonly ParsedFile[]) {
       definitions.set(file.filePath + ':' + at, behavior);
   }
   return { definitions, declarations };
+}
+
+/** The `std` a site writes is the standard crate: no name, import or glob export in scope shadows it. */
+function namesStandardCrate(
+  site: ReferenceSite,
+  imports: ParsedFile['parsedImports'],
+  context: Pick<MacroLookup, 'indexes' | 'workspaceNames'>,
+): boolean {
+  const claim = lookupNameClaim(site.inScope, 'std', context.indexes, {
+    position: site.atRange,
+    purpose: 'type',
+  });
+  return (
+    claim.status === 'absent' &&
+    !imports.some((imp) => 'localName' in imp && imp.localName === 'std') &&
+    !globsMayExport('std', imports, context)
+  );
 }
 
 const STD_QUALIFIED_CALL = /^(?:::)?std\s*::/u;
@@ -277,12 +333,7 @@ function resolveFileMacroArguments(
     return visible;
   };
   const rootIsStd = (site: ReferenceSite) =>
-    implicitPrelude &&
-    lookupNameClaim(site.inScope, 'std', indexes, { position: site.atRange, purpose: 'type' })
-      .status === 'absent' &&
-    !importsAt(site.inScope).imports.some(
-      (imp) => imp.kind === 'wildcard' || ('localName' in imp && imp.localName === 'std'),
-    );
+    implicitPrelude && namesStandardCrate(site, importsAt(site.inScope).imports, env);
   const qualified = (site: ReferenceSite) =>
     resolveRustQualifiedFreeCall(site, file, indexes, env.workspace, env.paths);
 
@@ -310,6 +361,7 @@ function resolveFileMacroArguments(
       importsNamed: visible.named,
       implicitPrelude,
       standardRoot: rootIsStd(site),
+      workspaceNames: env.workspaceNames,
     };
     const captures = synthesizeRustMacroArgumentCalls(input, (path) =>
       resolveEvaluation(path, site, file, context),
@@ -363,7 +415,16 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
   const unexpandedCrates = new Set(
     files.filter((file) => rustMacroFactsOf(file).unexpandedItems).map(crateOf),
   );
-  const env: ResolutionEnv = { indexes, workspace, paths, lookup, definitions, declarations };
+  const workspaceNames = workspaceNamesOf(files);
+  const env: ResolutionEnv = {
+    indexes,
+    workspace,
+    paths,
+    lookup,
+    definitions,
+    declarations,
+    workspaceNames,
+  };
 
   for (const file of files) {
     if (
