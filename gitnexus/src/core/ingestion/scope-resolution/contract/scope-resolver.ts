@@ -586,7 +586,7 @@ export interface ScopeResolver {
   readonly reportedUnboundReceiverNames?: ReadonlySet<string>;
 
   /** Report a bare receiver call when lookup reached no binder or source target. */
-  readonly reportUnboundReceiverCall?: (site: ReferenceSite, model: SemanticModel) => boolean;
+  readonly reportUnboundReceiverCalls?: boolean;
 
   /** Filter local and transitive export names for wildcard imports. Opting in
    * applies the filter both to re-export closures and imported bindings. */

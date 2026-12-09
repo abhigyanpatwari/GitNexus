@@ -160,6 +160,45 @@ describe('C# bare receivers without a source declaration', () => {
   });
 });
 
+describe('C# receiver failures with a same-name source method', () => {
+  const valid = useFixture('csharp-framework-homonym', {
+    'Collisions.cs': fixture('FrameworkNames'),
+  });
+  const invalid = useFixture('csharp-missing-homonym', {
+    'Collisions.cs': fixture('FrameworkNamesInvalid'),
+  });
+
+  it.each([
+    ['Reflection', 'CreateInstance', 'FrameworkNames', valid],
+    ['Unknown', 'MissingMethod', 'FrameworkNamesInvalid', invalid],
+  ] as const)(
+    '%s records the unbound receiver at its own invocation',
+    (caller, name, source, get) => {
+      const result = get();
+      expect(getRelationships(result, 'CALLS').filter((edge) => edge.source === caller)).toEqual(
+        [],
+      );
+      const line =
+        fixture(source)
+          .split('\n')
+          .findIndex((text) => text.includes(' ' + caller + '(')) + 1;
+      const matches = result.resolutionOutcomes?.filter(
+        (outcome) => outcome.name === name && outcome.range?.startLine === line,
+      );
+      expect(matches).toEqual([
+        expect.objectContaining({ kind: 'suppressed', reason: 'receiver-unresolved' }),
+      ]);
+    },
+  );
+
+  it('keeps the call on the known receiver with the same method name', () => {
+    const calls = getRelationships(invalid(), 'CALLS').filter((edge) => edge.source === 'Known');
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual([
+      'Method:Collisions.cs:Decoy.MissingMethod#0',
+    ]);
+  });
+});
+
 describe('C# enum arguments from const locals', () => {
   const valid = useFixture('csharp-enum-zero', { 'Calls.cs': fixture('EnumZero') });
   const invalid = useFixture('csharp-enum-invalid', { 'Calls.cs': fixture('EnumInvalid') });

@@ -228,7 +228,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'elementTypeOf'
   | 'hoistTypeBindingsToModule'
   | 'reportedUnboundReceiverNames'
-  | 'reportUnboundReceiverCall'
+  | 'reportUnboundReceiverCalls'
   | 'hoistedTypeBindingsRequireOwner'
   | 'stripReceiverCastExpressions'
   | 'castsAreTypeAssertions'
@@ -804,11 +804,10 @@ function reportsUnboundReceiver(
   provider: ReceiverBoundProviderSubset,
   receiverName: string,
   site: ReferenceSite,
-  model: SemanticModel,
 ): boolean | undefined {
   return (
     provider.reportedUnboundReceiverNames?.has(receiverName) ||
-    (site.kind === 'call' && provider.reportUnboundReceiverCall?.(site, model))
+    (site.kind === 'call' && provider.reportUnboundReceiverCalls)
   );
 }
 
@@ -4115,7 +4114,7 @@ function emitReceiverBoundCallsInPass(
             range: site.atRange,
             siteKind: site.kind,
           });
-        } else if (reportsUnboundReceiver(provider, receiverName, site, model)) {
+        } else if (reportsUnboundReceiver(provider, receiverName, site)) {
           options.recordResolutionOutcome({
             kind: 'suppressed',
             reason: 'receiver-unresolved',

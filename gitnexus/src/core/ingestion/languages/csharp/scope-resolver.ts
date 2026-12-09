@@ -232,16 +232,8 @@ const csharpScopeResolver: ScopeResolver = {
     return false;
   },
 
-  // Static framework calls often have neither a source receiver nor a source
-  // callee. Record the missing owner without guessing whether it is external.
-  reportUnboundReceiverCall: (site, model) => {
-    const name = canonicalName(site.name);
-    return [name, '@' + name].every(
-      (spelling) =>
-        !model.methods.lookupMethodByName(spelling).length &&
-        !model.symbols.lookupCallableByName(spelling).length,
-    );
-  },
+  // A method with the same name elsewhere cannot supply a missing receiver.
+  reportUnboundReceiverCalls: true,
 
   // C# is statically typed — type information is reliable. Field-
   // fallback heuristic stays off (the type-binding layer already
