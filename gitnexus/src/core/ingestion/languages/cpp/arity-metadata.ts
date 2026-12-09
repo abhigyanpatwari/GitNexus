@@ -202,6 +202,21 @@ function cvLevelOf(segment: string): CvLevel {
 }
 
 /**
+ * `source` without its template argument lists, nested ones included. A `>`
+ * that closes nothing is kept; `undefined` when a `<` is never closed.
+ */
+function withoutTemplateArguments(source: string): string | undefined {
+  let depth = 0;
+  let kept = '';
+  for (const char of source) {
+    if (char === '<') depth++;
+    else if (char === '>' && depth > 0) depth--;
+    else if (depth === 0) kept += char;
+  }
+  return depth === 0 ? kept : undefined;
+}
+
+/**
  * Qualifiers of each level of a written multi-level pointer, innermost first
  * (the base type, then the level after each `*` except the last; a qualifier
  * after the last `*` is top-level and not a level). Only plain pointer chains
@@ -214,11 +229,10 @@ function classifyParameterCvLevels(
   pointerDepth: number,
 ): ParameterTypeClass['cvLevels'] {
   if (pointerDepth < 2) return undefined;
-  let text = source.split('=', 1)[0] ?? '';
-  for (let stripped = text.replace(/<[^<>]*>/g, ''); stripped !== text; ) {
-    text = stripped;
-    stripped = text.replace(/<[^<>]*>/g, '');
-  }
+  const withoutTemplates = withoutTemplateArguments(source.split('=', 1)[0] ?? '');
+  // An unclosed `<` is no plain pointer chain.
+  if (withoutTemplates === undefined) return undefined;
+  let text = withoutTemplates;
   // A grouped pointer at the end of the declarator has identical levels.
   // A following parameter list or array suffix gives the parentheses meaning.
   const finalPointerGroup = /\((\s*\*[\w\s*]*)\)(?=[\s)]*$)/;
