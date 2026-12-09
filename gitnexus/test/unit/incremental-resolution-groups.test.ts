@@ -213,49 +213,28 @@ describe('incremental resolution groups', () => {
       expect(reads).toContain('tsconfig.json');
     });
 
-    it('lists a base reached through a package link under its real path inside the repository', async () => {
-      const root = await makeRepo({
-        'tsconfig.json': JSON.stringify({ extends: '@acme/tsconfig/base.json' }),
-        'packages/tsconfig/base.json': '{}',
-        'node_modules/@acme/tsconfig': { link: '../../packages/tsconfig' },
-      });
-      const reads = await readsOf(root, ['packages/tsconfig/base.json']);
-      expect(reads).toContain('packages/tsconfig/base.json');
-      expect([...reads].filter((file) => file.includes('node_modules'))).toEqual([]);
-    });
-
-    it('lists a base missing behind a package link under the path it would have in the repository', async () => {
-      const root = await makeRepo({
-        'tsconfig.json': JSON.stringify({ extends: '@acme/tsconfig/base.json' }),
-        'packages/tsconfig/other.json': '{}',
-        'node_modules/@acme/tsconfig': { link: '../../packages/tsconfig' },
-      });
-      const reads = await readsOf(root, ['packages/tsconfig/base.json']);
-      expect(reads).toContain('packages/tsconfig/base.json');
-      expect([...reads].filter((file) => file.includes('node_modules'))).toEqual([]);
-    });
-
-    it('follows a package link whose target directory is gone to the repository path it names', async () => {
-      const root = await makeRepo({
-        'tsconfig.json': JSON.stringify({ extends: '@acme/tsconfig/base.json' }),
-        'node_modules/@acme/tsconfig': { link: '../../packages/tsconfig' },
-      });
-      const reads = await readsOf(root, ['packages/tsconfig/base.json']);
-      expect(reads).toContain('packages/tsconfig/base.json');
-      expect([...reads].filter((file) => file.includes('node_modules'))).toEqual([]);
-    });
-
-    it('lists a directory standing where a base behind a package link is named', async () => {
-      // The file that was there before is deleted: its path has to be one the read looked at.
-      const root = await makeRepo({
-        'tsconfig.json': JSON.stringify({ extends: '@acme/tsconfig/base.json' }),
-        'packages/tsconfig/base.json/notes.txt': '',
-        'node_modules/@acme/tsconfig': { link: '../../packages/tsconfig' },
-      });
-      const reads = await readsOf(root, ['packages/tsconfig/base.json']);
-      expect(reads).toContain('packages/tsconfig/base.json');
-      expect([...reads].filter((file) => file.includes('node_modules'))).toEqual([]);
-    });
+    // The base is named through a package that `node_modules` links into the repository. Whatever
+    // stands at the linked path, the read lists the repository path of the base and nothing under
+    // `node_modules`: that path is what a change to the base is reported as.
+    it.each([
+      ['a file', { 'packages/tsconfig/base.json': '{}' }],
+      ['missing beside another file', { 'packages/tsconfig/other.json': '{}' }],
+      ['missing with its whole directory', {}],
+      // The file that was there before is deleted when a directory takes its place.
+      ['a directory', { 'packages/tsconfig/base.json/notes.txt': '' }],
+    ])(
+      'lists a base behind a package link under its repository path when it is %s',
+      async (_label, packageFiles) => {
+        const root = await makeRepo({
+          'tsconfig.json': JSON.stringify({ extends: '@acme/tsconfig/base.json' }),
+          ...packageFiles,
+          'node_modules/@acme/tsconfig': { link: '../../packages/tsconfig' },
+        });
+        const reads = await readsOf(root, ['packages/tsconfig/base.json']);
+        expect(reads).toContain('packages/tsconfig/base.json');
+        expect([...reads].filter((file) => file.includes('node_modules'))).toEqual([]);
+      },
+    );
 
     it('stops following package links that point at each other', async () => {
       const root = await makeRepo({
