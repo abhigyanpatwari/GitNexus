@@ -169,6 +169,8 @@ export const listUntrackedPaths = (repoPath: string): string[] | null => {
         '--no-optional-locks',
         'status',
         '--porcelain=v1',
+        // A rename's second NUL-delimited path can itself start with the untracked marker.
+        '--no-renames',
         '-z',
         '--untracked-files=all',
         '--',
