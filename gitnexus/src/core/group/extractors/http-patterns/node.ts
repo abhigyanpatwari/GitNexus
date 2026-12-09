@@ -1,3 +1,4 @@
+import { inSeries } from '../../../../lib/utils.js';
 import Parser from 'tree-sitter';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
@@ -469,10 +470,10 @@ async function buildNodeRepoContext(args: {
 
   if (sawAxios) {
     const releaseTrees = args.releaseTrees ?? createTreeReleaser();
-    for (const { rel, language } of eligible) {
+    await inSeries(eligible, async ({ rel, language }) => {
       try {
         const content = args.readFile(rel);
-        if (content === null) continue;
+        if (content === null) return;
         // Lets the previous iterations' dropped trees be freed.
         await releaseTrees();
         // `parseSource` belongs INSIDE the guard: `safe-parse.ts` throws
@@ -482,7 +483,7 @@ async function buildNodeRepoContext(args: {
         // caches per plugin NAME, made all three JS/TS plugins re-walk it and
         // fail the same way before falling back to literal-only scanning.
         const tree = args.parseSource(parserFor(language), content);
-        if (!tree) continue;
+        if (!tree) return;
         // The context outlives this file; the clone copies the strings sliced
         // from its source, so they do not keep the whole source alive.
         byFile.set(normalizeRel(rel), structuredClone(extractJsModuleFacts(tree)));
@@ -490,7 +491,7 @@ async function buildNodeRepoContext(args: {
         // One malformed file must never abort the pre-pass — it simply stays
         // unresolved, exactly as it is without this pass at all.
       }
-    }
+    });
   }
 
   // Both Node resolvers consume the same tsconfig/jsconfig/workspace inputs;

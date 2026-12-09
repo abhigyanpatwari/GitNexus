@@ -1,3 +1,4 @@
+import { inSeries } from '../../../lib/utils.js';
 import { glob } from 'glob';
 import Parser from 'tree-sitter';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
@@ -82,12 +83,12 @@ export class TopicExtractor implements ContractExtractor {
     const out: ExtractedContract[] = [];
     const releaseTrees = createTreeReleaser();
 
-    for (const rel of files) {
+    await inSeries(files, async (rel) => {
       const provider = getProviderForFile(rel);
-      if (!provider) continue;
+      if (!provider) return;
 
       const content = readSafe(repoPath, rel);
-      if (!content) continue;
+      if (!content) return;
 
       // Lets the previous files' dropped trees be freed (see native-tree-release.ts).
       await releaseTrees();
@@ -99,7 +100,7 @@ export class TopicExtractor implements ContractExtractor {
         if (!topicName) continue;
         out.push(makeContract(topicName, match.meta, rel));
       }
-    }
+    });
 
     return this.dedupe(out);
   }
