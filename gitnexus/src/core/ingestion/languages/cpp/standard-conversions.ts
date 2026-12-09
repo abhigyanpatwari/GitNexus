@@ -1,7 +1,7 @@
 import type { ParameterTypeClass } from 'gitnexus-shared';
 import { cppBaseConversionRank, cppMayDeriveFrom } from './member-lookup.js';
 import { cvConversionCost, isCppPointerTypeClass } from './arity-metadata.js';
-import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
+import { canonicalArrayExtent } from './integer-literal.js';
 
 type Shape = ParameterTypeClass;
 type Cv = Shape['cv'];
@@ -159,17 +159,13 @@ function stringArrayReferenceRank(arg?: Shape, param?: Shape): number | undefine
   return param.cv === 'const' ? 0 : NaN;
 }
 
-function numericArrayBound(bound: string, token: string): string {
-  const literal = splitIntegerLiteral(token.replaceAll("'", ''));
-  const value = literal && integerLiteralValue(literal.digits);
-  return value === undefined ? bound : `[${value}]`;
-}
-
 /** Array extents and the top-level cv of the element, including a pointer element. */
 function namedArrayParts(spelling?: string) {
   const first = spelling?.indexOf('[') ?? -1;
   if (!spelling || first < 1) return undefined;
-  const bounds = spelling.slice(first).replace(/\[([0-9][\w']*)\]/g, numericArrayBound);
+  const bounds = spelling
+    .slice(first)
+    .replace(/\[([0-9][\w']*)\]/g, (_, token: string) => `[${canonicalArrayExtent(token)}]`);
   if (!/^(?:\[(?:0|[1-9]\d*)?\])+$/.test(bounds)) return undefined;
   const element = spelling.slice(0, first);
   const star = element.lastIndexOf('*');

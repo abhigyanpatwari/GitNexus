@@ -1,5 +1,6 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ParameterTypeClass } from 'gitnexus-shared';
+import { canonicalArrayExtent } from './integer-literal.js';
 
 export interface CppArityInfo {
   parameterCount?: number;
@@ -410,7 +411,7 @@ function appendDeclaratorLayers(
       layers.push({
         kind: 'array',
         cv: declaredCv(node),
-        spelling: `[${node.childForFieldName('size')?.text ?? ''}]`,
+        spelling: `[${canonicalArrayExtent(node.childForFieldName('size')?.text ?? '')}]`,
       });
       return true;
     case 'function_declarator':

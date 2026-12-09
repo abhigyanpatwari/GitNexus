@@ -16,7 +16,13 @@ export function splitIntegerLiteral(text: string): { digits: string; suffix: str
 }
 
 export function integerLiteralValue(digits: string): bigint | undefined {
-  // A literal beyond 66 characters fits no supported integer type.
+  // Bound bigint parsing on unusually long input.
   if (digits.length > 66) return undefined;
   return BigInt(/^0[0-7]+$/.test(digits) ? `0o${digits.slice(1)}` : digits);
+}
+
+/** Equivalent literal extents denote one array type in declarations and calls. */
+export function canonicalArrayExtent(text: string): string {
+  const literal = splitIntegerLiteral(text.replaceAll("'", ''));
+  return (literal && integerLiteralValue(literal.digits)?.toString()) ?? text;
 }

@@ -230,3 +230,40 @@ describe.each(calls)('$label', ({ source, caller, callee, line }) => {
     ).toEqual(line === undefined ? [] : [line - 1]);
   });
 });
+
+describe('array extents in function signatures', () => {
+  const source = `int fold(int (&)[02]);
+int fold(int (&value)[2]) { return 1; }
+int distinct(int (&value)[02]) { return 2; }
+int distinct(int (&value)[010]) { return 8; }
+int callFold() { int values[2]{}; return fold(values); }
+int callTwo() { int values[2]{}; return distinct(values); }
+int callEight() { int values[8]{}; return distinct(values); }`;
+  const fixture = useFixture(
+    'cpp-array-extent-identity',
+    { 'signature.cpp': source },
+    { skipGraphPhases: true },
+  );
+
+  it('stores the declaration and definition of the same extent as one function', () => {
+    const nodes = [...fixture().graph.iterNodes()].filter(
+      (node) => node.label === 'Function' && node.properties.name === 'fold',
+    );
+    expect(nodes).toHaveLength(1);
+  });
+
+  it.each([
+    ['callTwo', 'int distinct(int (&value)[02])'],
+    ['callEight', 'int distinct(int (&value)[010])'],
+  ])('anchors %s to the definition for its extent', (caller, declaration) => {
+    const pipeline = fixture();
+    const row = source.split('\n').findIndex((line) => line.startsWith(declaration));
+    expect(row).toBeGreaterThanOrEqual(0);
+    const targets = getRelationships(pipeline, 'CALLS').filter(
+      (edge) => edge.source === caller && edge.target === 'distinct',
+    );
+    expect(
+      targets.map(({ rel }) => pipeline.graph.getNode(rel.targetId)?.properties.startLine),
+    ).toEqual([row]);
+  });
+});
