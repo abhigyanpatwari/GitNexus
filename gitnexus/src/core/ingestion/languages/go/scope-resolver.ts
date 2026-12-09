@@ -80,9 +80,14 @@ function goPointerArrayElement(pointee: string): string | undefined {
     if (ch === '[') depth++;
     if (ch === ']' && --depth === 0) {
       const element = skipGoTypeTrivia(pointee, i + 1);
-      return hasLength && element !== undefined
-        ? pointee.slice(element).trim() || undefined
-        : undefined;
+      if (!hasLength || element === undefined) return undefined;
+      if (pointee[element] === '*') {
+        const pointed = skipGoTypeTrivia(pointee, element + 1);
+        return pointed !== undefined && pointed < pointee.length
+          ? `*${pointee.slice(pointed).trim()}`
+          : undefined;
+      }
+      return pointee.slice(element).trim() || undefined;
     }
     hasLength = true;
   }

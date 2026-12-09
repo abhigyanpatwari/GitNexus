@@ -23,6 +23,7 @@ type User struct{}
 func (User) Save() {}
 func pointer(p *[3]User) { p[2].Save() }
 func commentedPointer(p * /* before */ [3] /* after */ User) { p[1].Save() }
+func commentedElement(p *[3]* /* element */ User) { p[0].Save() }
 func array(a [3]User) { a[1].Save() }
 func pointerSlice(p *[ ]User) { p[0].Save() }
 `,
@@ -78,6 +79,17 @@ func pointerSlice(p *[ ]User) { p[0].Save() }
     expect(
       getRelationships(result, 'CALLS').filter(
         (edge) => edge.source === 'commentedPointer' && edge.target === 'Save',
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('links pointer elements with comments after their pointer marker', () => {
+    expect(goScopeResolver.elementTypeOf?.('*[3]* /* element */ User', { kind: 'index' })).toBe(
+      '*User',
+    );
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'commentedElement' && edge.target === 'Save',
       ),
     ).toHaveLength(1);
   });
