@@ -30,16 +30,24 @@ export interface FetchUrlConstant {
  */
 export const DOT_SEGMENT = /\/(?:\.|%2e){1,2}(?![\w.~@%-])/i;
 /**
+ * Index of the `}` that closes the substitution a URL opens with at `start`, or -1 when it opens
+ * with none or the text does not close it. The substitution is an expression, so
+ * `templateSubstitutionEnd` delimits it by its syntax, never by the first brace: the object literal
+ * of `${make({ a: 1 })}` and a brace in a comment inside the substitution end nothing.
+ */
+function leadingSubstitutionEnd(fetchURL: string, start: number): number {
+  return fetchURL.startsWith('${', start) ? templateSubstitutionEnd(fetchURL, start + 1) : -1;
+}
+
+/**
  * The request URL with its leading `${name}` replaced by the base path, or
  * undefined when the URL does not open with one. Accepts the template with or
  * without its backticks, the two spellings the extractors record.
  */
 export function withUrlBasePath(fetchURL: string, path: string): string | undefined {
   const start = fetchURL.startsWith('`') ? 1 : 0;
-  if (!fetchURL.startsWith('${', start)) return undefined;
-  // Without a closing brace, `end + 1` is the `$` or the backtick the URL opens with.
-  const end = fetchURL.indexOf('}', start);
-  if (fetchURL[end + 1] !== '/') return undefined;
+  const end = leadingSubstitutionEnd(fetchURL, start);
+  if (end < 0 || fetchURL[end + 1] !== '/') return undefined;
   const rest = fetchURL.slice(end + 1);
   // `${API}/../admin` leaves the base: the spliced text is not the path requested. Text whose
   // substitutions cannot be delimited does not say which path it requests either.
@@ -75,8 +83,7 @@ function writtenPath(url: string): string | undefined {
  */
 export function urlBaseLabel(fetchURL: string): string | undefined {
   const start = fetchURL.startsWith('`') ? 1 : 0;
-  if (!fetchURL.startsWith('${', start)) return undefined;
-  const end = fetchURL.indexOf('}', start);
+  const end = leadingSubstitutionEnd(fetchURL, start);
   return end < 0
     ? undefined
     : fetchURL

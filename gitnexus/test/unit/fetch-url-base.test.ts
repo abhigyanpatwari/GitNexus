@@ -2625,6 +2625,46 @@ describe('a substitution that holds a brace of its own', () => {
   });
 });
 
+// The substitution a URL opens with ends where its syntax ends, as any other one does: the first
+// `}` is no delimiter. Node evaluates each template to the base followed by the rest of the path.
+describe('a leading substitution that holds a brace of its own', () => {
+  const LEADING = [
+    ['an object literal', 'make({ x: 1 })'],
+    ['a closing brace in a string', 'make("}")'],
+    ['a block comment', 'API /* } */'],
+    ['a block comment before the name', '/* } */ API'],
+    ['a line comment', 'API // }\n'],
+    ['a nested template', 'make(`${"}"}`)'],
+    ['a regular expression', 'API.replace(/}/, "")'],
+    ['a regular expression after return', '(() => { return /}/.test(API) ? API : API })()'],
+  ] as const;
+  const evaluate = (template: string): string =>
+    new Function('API', 'make', `return ${template};`)('/api', () => '/api') as string;
+  const templateOf = (expression: string): string => `\`\${${expression}}/users?next=}\``;
+
+  it.each(LEADING)('splices the base into a URL that opens with %s', (_label, expression) => {
+    expect(evaluate(templateOf(expression))).toBe('/api/users?next=}');
+    expect(withUrlBasePath(templateOf(expression), '/base')).toBe('`/base/users?next=}`');
+  });
+
+  it.each(LEADING)('names what a URL that opens with %s opens with', (_label, expression) => {
+    expect(urlBaseLabel(templateOf(expression))).toBe(expression.trim());
+  });
+
+  it.each(LEADING)(
+    'strips %s as the base of a request the normalizer reads',
+    (_label, expression) => {
+      expect(normalizeFetchURL(templateOf(expression))).toBe('/users');
+    },
+  );
+
+  it('leaves a leading substitution that never closes alone', () => {
+    expect(withUrlBasePath('`${make({ x: 1 })/users`', '/base')).toBeUndefined();
+    expect(urlBaseLabel('`${make({ x: 1 })/users`')).toBeUndefined();
+    expect(normalizeFetchURL('`${make({ x: 1 })/users`')).toBeNull();
+  });
+});
+
 // A slash after `)`, `]` or `}` is a division in `(a) / b` and the start of a regular expression
 // in `if (a) /b/.test(c)`: the text alone does not tell. Both readings are scanned, and text they
 // delimit differently is declined, never cut at an end only one of them gives.

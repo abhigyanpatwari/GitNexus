@@ -90,15 +90,23 @@ export function isTestRouteFile(filePath: string): boolean {
  *   - remainder starting with `//` — protocol-relative (`${proto}//host/api/x`);
  *     keeping it would later collapse to `/host/api/x`.
  *
- * The `?` in a query string cannot leak into the brace matching: `${...}`
- * spans are matched by braces here (before any `{param}` replacement), and
+ * The `?` in a query string cannot leak into the delimiting: `${...}`
+ * spans are delimited by their syntax here (`templateSubstitutionEnd`, before
+ * any `{param}` replacement), and
  * `normalizeHttpPath` splits on `?` only after the whole `${...}` span —
  * including any `?` inside it — has been collapsed to `{param}`. So
  * `` `${c}/api/x?id=${id}` `` reduces to `/api/x` on both orderings.
  */
 export function stripLeadingTemplatePrefix(url: string): string | null {
   if (!url.startsWith('${')) return url;
-  const rest = url.replace(/^(?:\$\{[^}]*\})+/, '');
+  let at = 0;
+  while (url.startsWith('${', at)) {
+    const end = templateSubstitutionEnd(url, at + 1);
+    // Text that does not close, or that the scanner cannot delimit, names no path.
+    if (end < 0) return null;
+    at = end + 1;
+  }
+  const rest = url.slice(at);
   return rest.startsWith('/') && !rest.startsWith('//') ? rest : null;
 }
 
