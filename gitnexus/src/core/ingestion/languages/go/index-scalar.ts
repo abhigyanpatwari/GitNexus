@@ -6,9 +6,15 @@ import { bindsTypeParameter, lookupNameClaim } from '../../scope-resolution/scop
 import {
   evaluateGoArrayLength,
   goConstantInitializer,
+  goDeclaredStructFields,
   goParameterConstraint,
 } from './index-constant.js';
-import { goStructure, type GoStructure, type GoTypeSite } from './index-structure.js';
+import {
+  goStructure,
+  type GoElementSpelling,
+  type GoStructure,
+  type GoTypeSite,
+} from './index-structure.js';
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 export const GO_INDEX_SCALAR =
@@ -104,9 +110,16 @@ export function selectGoName(
   return 'predeclared';
 }
 
-function goIndexStruct(def: SymbolDefinition, identity?: string): GoIndexType {
+function goIndexStruct(
+  def: SymbolDefinition,
+  scope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+  identity?: string,
+): GoIndexType {
   return {
     kind: 'struct',
+    fields: () => goDeclaredStructFields(def, indexes),
+    site: { scope, position: def.nameRange },
     identity: identity ?? goTypeDeclarationKey(def),
     declaration: identity ? undefined : def,
   };
@@ -126,7 +139,7 @@ function resolveGoIndexType(
       return declaredIndexType(predeclaredIndexType(name, identity), declaration);
     if (selected === undefined) return undefined;
     const { def, scope } = selected;
-    if (def.type === 'Struct') return goIndexStruct(def, identity);
+    if (def.type === 'Struct') return goIndexStruct(def, scope, indexes, identity);
     if (!def.declaredType || !['Typedef', 'TypeAlias', 'Interface'].includes(def.type))
       return undefined;
     const key = goTypeDeclarationKey(def);
@@ -186,7 +199,7 @@ export function goIndexType(
   return resolveGoIndexType(name, site, ctx.indexes);
 }
 
-export function goElementType(shape: GoStructure, via: IndexRoute): GoIndexType | undefined {
+export function goElementType(shape: GoElementSpelling, via: IndexRoute): GoIndexType | undefined {
   if (!shape.element) return undefined;
   if (!shape.site || !via.declarationContext)
     return predeclaredIndexType(shape.element) ?? goStructure(shape.element);

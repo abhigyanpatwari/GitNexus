@@ -3,7 +3,12 @@ import type { GoArityMetadata } from './arity-metadata.js';
 import { splitTopLevelGoList } from './generic-type-parameters.js';
 import { goReceiverMethod, goStructHasNoEmbedding } from './index-constant.js';
 import { goElementType, type GoIndexType } from './index-scalar.js';
-import { compatibleGoTypes, type GoStructure, type GoTypeSite } from './index-structure.js';
+import {
+  compatibleGoTypes,
+  type GoElementSpelling,
+  type GoStructure,
+  type GoTypeSite,
+} from './index-structure.js';
 
 type Route = Extract<ElementAccessRoute, { kind: 'index' }>;
 interface Method {
@@ -79,11 +84,10 @@ function typesDiffer(
   via: Route,
 ): boolean {
   if (left.length !== right.length) return true;
-  const resolve = (shape: GoStructure) => goElementType(shape, via);
+  const resolve = (shape: GoElementSpelling) => goElementType(shape, via);
   return left.some((text, i) => {
-    const a = resolve({ kind: 'array', element: text.replace(/^\.\.\./u, ''), site: actual.site });
+    const a = resolve({ element: text.replace(/^\.\.\./u, ''), site: actual.site });
     const b = resolve({
-      kind: 'array',
       element: right[i].replace(/^\.\.\./u, ''),
       site: required.site,
     });

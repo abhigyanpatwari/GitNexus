@@ -116,6 +116,9 @@ export function normalizeGoTypeName(text: string): string {
     const retMatch = t.match(/^func\([^)]*\)\s*(.*)$/);
     if (retMatch) t = retMatch[1].trim();
   }
+  // The field types and tags of an anonymous struct may contain dots and brackets.
+  // Its complete spelling is the operand type, and has no terminal class name.
+  if (/^struct\s*\{/.test(t)) return t;
   const dot = t.lastIndexOf('.');
   if (dot !== -1) t = t.slice(dot + 1);
   const bracket = t.indexOf('[');

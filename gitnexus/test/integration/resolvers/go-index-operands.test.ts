@@ -324,6 +324,7 @@ it('checks structural map operands and symbolic array bounds on calls and method
     'BadShadowedBound',
     'BadAnyInt',
     'BadQuotedArray',
+    'BadTagDelimiter',
     'BadRuneLength',
   ]) {
     const line = lines.findIndex((source) => source.startsWith(`func ${name}(`)) + 1;
@@ -331,24 +332,44 @@ it('checks structural map operands and symbolic array bounds on calls and method
   }
 });
 
-it('checks the signatures required by a Go map interface key', async () => {
-  const repo = path.join(FIXTURES, 'go-method-map-key');
-  const source = await readFile(path.join(repo, 'main.go'), 'utf8');
+it.each([
+  {
+    title: 'checks the signatures required by a Go map interface key',
+    fixture: 'go-method-map-key',
+    file: 'main.go',
+    expected: [
+      'Accepted',
+      'AcceptedAlias',
+      'AcceptedEmbedded',
+      'AcceptedEquivalent',
+      'AcceptedError',
+      'AcceptedInline',
+      'AcceptedWider',
+    ],
+  },
+  {
+    title: 'checks the ordered fields and tags of a Go struct key',
+    fixture: 'go-struct-map-key',
+    file: 'keys.go',
+    expected: [
+      'GoodByteTag',
+      'GoodEmbedded',
+      'GoodEmptyTag',
+      'GoodGroups',
+      'GoodInterpreted',
+      'GoodNamed',
+      'GoodUnicode',
+    ],
+  },
+])('$title', async ({ fixture, file, expected }) => {
+  const repo = path.join(FIXTURES, fixture);
+  const source = await readFile(path.join(repo, file), 'utf8');
   const graph = await runPipelineFromRepo(repo, () => {}, { skipGraphPhases: true });
   const calls = getRelationships(graph, 'CALLS');
   const reads = getRelationships(graph, 'ACCESSES');
-  const expected = [
-    'Accepted',
-    'AcceptedAlias',
-    'AcceptedEmbedded',
-    'AcceptedEquivalent',
-    'AcceptedError',
-    'AcceptedInline',
-    'AcceptedWider',
-  ];
   for (const edges of [calls, reads]) {
     const actual = edges
-      .filter(({ rel }) => rel.targetId === 'Method:main.go:Item.Store#0')
+      .filter(({ rel }) => rel.targetId === `Method:${file}:Item.Store#0`)
       .map(({ source }) => source)
       .sort(compareCodeUnits);
     expect.soft(actual).toEqual(expected);

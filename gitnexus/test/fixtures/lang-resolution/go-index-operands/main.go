@@ -205,3 +205,4 @@ func GoodAnyFloat(m map[any]Item) { m[18446744073709551616.0].Store(); _ = m[184
 func BadQuotedArray(m map[[']'-'[' ]int]Item, k [3]int) { m[k].Store(); _ = m[k].Store }
 func GoodRuneLength(m [']'-'[' ]Item) { m[1].Store(); _ = m[1].Store }
 func BadRuneLength(m [']'-'[' ]Item) { m[2].Store(); _ = m[2].Store }
+func BadTagDelimiter(m map[struct{ X int `json:"]"` }]Item, k struct{ X int `json:"["` }) { m[k].Store(); _ = m[k].Store }

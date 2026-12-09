@@ -172,8 +172,8 @@
     "digest": "a10c68642a9f4390765ea4679edeb38af54414e0d05d53f54161c3ff74976090"
   },
   "go-index-operands/main.go": {
-    "captureGroups": 1360,
-    "digest": "8701e2a5901fa3a1c49f52789eb4556184b253e9f5bec15c54847756461240e3"
+    "captureGroups": 1376,
+    "digest": "f95258abd83de64d967a6ca96421fdc70315bf8884aaa74284b97ca3e2807d08"
   },
   "go-index-operands/shadow/aliases.go": {
     "captureGroups": 3,
@@ -550,6 +550,10 @@
   "go-struct-literals/user.go": {
     "captureGroups": 10,
     "digest": "c86101a45757cb20669616e7de23a688bd41316c200baab7cd13a394c30647a5"
+  },
+  "go-struct-map-key/keys.go": {
+    "captureGroups": 205,
+    "digest": "6f7f3992795dd18f65ea9f0f72b6e170198e6679cd4e070bccc3f29c5ceda1b8"
   },
   "go-structural-interface-cross-package/api/repository.go": {
     "captureGroups": 12,

@@ -3,6 +3,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { parseSourceSafe, ParseTimeoutError } from '../../../tree-sitter/safe-parse.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
+import { goStructFields, type GoStructField } from './index-struct-fields.js';
 import { getGoParser } from './query.js';
 import { goPackageDir, inferGoPackageName } from './package-clause.js';
 
@@ -14,7 +15,7 @@ interface SourceFiles {
 interface SourceFacts {
   readonly constants: Map<string, string>;
   readonly constraints: Map<string, string>;
-  readonly plainStructs: Set<string>;
+  readonly structs: ReadonlyMap<string, readonly GoStructField[]>;
 }
 interface DeclaredMethod {
   readonly def: SymbolDefinition;
@@ -66,28 +67,23 @@ function goConstraintFacts(tree: GoTree) {
   return constraints;
 }
 
-function goPlainStructFacts(tree: GoTree) {
-  const plainStructs = new Set<string>();
+function goDeclaredStructs(tree: GoTree) {
+  const structs = new Map<string, readonly GoStructField[]>();
   for (const spec of tree.rootNode.descendantsOfType('type_spec')) {
     const name = spec.childForFieldName('name');
     const body = spec.childForFieldName('type');
-    const fields = body?.firstNamedChild?.namedChildren;
-    if (
-      name &&
-      body?.type === 'struct_type' &&
-      fields &&
-      fields.every((field) => field.type !== 'field_declaration' || field.childForFieldName('name'))
-    )
-      plainStructs.add(position(name));
+    if (!name || body?.type !== 'struct_type') continue;
+    const fields = goStructFields(body);
+    if (fields) structs.set(position(name), fields);
   }
-  return plainStructs;
+  return structs;
 }
 
 function collectGoFacts(tree: GoTree): SourceFacts {
   return {
     constants: goConstantFacts(tree),
     constraints: goConstraintFacts(tree),
-    plainStructs: goPlainStructFacts(tree),
+    structs: goDeclaredStructs(tree),
   };
 }
 function goSourceFacts(
@@ -132,11 +128,17 @@ export function goParameterConstraint(
   if (def.type === 'Typedef')
     return goSourceFacts(def, indexes)?.constraints.get(namePosition(def));
 }
+export function goDeclaredStructFields(
+  def: SymbolDefinition,
+  indexes: ScopeResolutionIndexes,
+): readonly GoStructField[] | undefined {
+  return goSourceFacts(def, indexes)?.structs.get(namePosition(def));
+}
 export function goStructHasNoEmbedding(
   def: SymbolDefinition,
   indexes: ScopeResolutionIndexes,
 ): boolean {
-  return goSourceFacts(def, indexes)?.plainStructs.has(namePosition(def)) === true;
+  return goDeclaredStructFields(def, indexes)?.every((field) => !field.embedded) === true;
 }
 
 function packagePrefix(filePath: string, data: SourceFiles): string | undefined {
