@@ -435,6 +435,16 @@ function toScope(patterns: readonly string[]): WorkspaceScope {
   };
 }
 
+/**
+ * Files that declare a workspace besides `package.json` (read by
+ * `readWorkspacePatternsAt`: pnpm in both spellings, lerna).
+ */
+export const WORKSPACE_DECLARATION_FILES = [
+  'pnpm-workspace.yaml',
+  'pnpm-workspace.yml',
+  'lerna.json',
+] as const;
+
 /** The workspace patterns declared at ONE directory, all three spellings merged. */
 async function readWorkspacePatternsAt(root: string): Promise<string[]> {
   const [rootManifest, yamlPkgs, ymlPkgs, lerna] = await Promise.all([
@@ -503,7 +513,7 @@ const NON_MEMBER_ROOT_DIRS = new Set([
  * Vite's `DEFAULT_CONFIG_FILES` order. The first filename that exists is the
  * config Vite loads; leftover siblings are not a second live entry.
  */
-const VITE_CONFIG_FILES = [
+export const VITE_CONFIG_FILES = [
   'vite.config.js',
   'vite.config.mjs',
   'vite.config.ts',
@@ -542,10 +552,7 @@ async function findWorkspaceRoots(repoRoot: string): Promise<string[]> {
     if (entries === null) continue;
     if (dir !== repoRoot) {
       const names = new Set(entries.filter((e) => e.isFile()).map((e) => e.name));
-      let declares =
-        names.has('pnpm-workspace.yaml') ||
-        names.has('pnpm-workspace.yml') ||
-        names.has('lerna.json');
+      let declares = WORKSPACE_DECLARATION_FILES.some((name) => names.has(name));
       if (!declares && names.has('package.json')) {
         const manifest = await readJsonFile(path.join(dir, 'package.json'));
         declares = manifest?.workspaces !== undefined && manifest.workspaces !== null;
