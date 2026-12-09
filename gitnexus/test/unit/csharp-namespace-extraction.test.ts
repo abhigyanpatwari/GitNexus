@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 import { extractCsharpStructureViaScanner } from '../../src/core/ingestion/languages/csharp/namespace-siblings.js';
 
@@ -175,5 +176,16 @@ describe('extractCsharpStructureViaScanner', () => {
     expect(
       extractCsharpStructureViaScanner('var namespaceManager = Get();').incomplete,
     ).toBeFalsy();
+  });
+});
+
+it('keeps namespace and static imports after quoted expressions in interpolated strings', () => {
+  const source = readFileSync(
+    new URL('../fixtures/csharp-extension-invocation/review-scanner/Program.cs', import.meta.url),
+    'utf8',
+  );
+  expect(extractCsharpStructureViaScanner(source)).toEqual({
+    namespaces: ['Before', 'Extensions', 'After'],
+    usingStaticPaths: ['Extensions.Tools'],
   });
 });

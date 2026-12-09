@@ -129,15 +129,19 @@ function looksLikeUncapturedDeclaration(line: string): boolean {
   );
 }
 
-/** Multi-line lexical state carried line-to-line by the scanner. */
-type CsScanState = 'code' | 'block' | 'verbatim' | 'raw';
+/** Interpolation holes contain C# expressions and can contain more strings,
+ * comments and balanced braces. Keep each enclosing literal until its hole closes. */
+type ScanFrame =
+  | { kind: 'block' | 'verbatim' }
+  | { kind: 'raw'; fence: number }
+  | { kind: 'text'; verbatim: boolean }
+  | { kind: 'hole'; depth: number };
 
-/** Exclusive end of a regular quoted string. Backslash escapes the next character. */
-function regularStringEnd(line: string, from: number): number {
+function quotedEnd(line: string, from: number, delimiter: string): number {
   let i = from;
   while (i < line.length) {
     const char = line[i++];
-    if (char === '"') return i;
+    if (char === delimiter) return i;
     if (char === '\\') i++;
   }
   return line.length;
@@ -160,71 +164,78 @@ function rawStringEnd(line: string, from: number, fence: number): number {
   return -1;
 }
 
-function multilineEnd(
+function interpolationText(
   line: string,
   from: number,
-  state: Exclude<CsScanState, 'code'>,
-  fence: number,
+  frames: ScanFrame[],
+  verbatim: boolean,
 ): number {
-  if (state === 'raw') return rawStringEnd(line, from, fence);
-  if (state === 'verbatim') return verbatimStringEnd(line, from);
+  const tokens = verbatim ? /""|\{\{|["{]/gu : /\\.|\{\{|["{]/gu;
+  tokens.lastIndex = from;
+  for (let match = tokens.exec(line); match; match = tokens.exec(line)) {
+    if (match[0].length > 1) continue;
+    if (match[0] === '{') frames.push({ kind: 'hole', depth: 1 });
+    else frames.pop();
+    return tokens.lastIndex;
+  }
+  return line.length;
+}
+
+function codeToken(line: string, from: number, frames: ScanFrame[]): number {
+  const tokens = /\/\/|\/\*|(?:\$@|@\$|@)"|\$?"+|'|[{}]/gu;
+  tokens.lastIndex = from;
+  const token = tokens.exec(line)?.[0];
+  const end = tokens.lastIndex;
+  if (!token || token === '//') return line.length;
+  if (token === "'" || token === '"') return quotedEnd(line, end, token);
+  const frame = frames.at(-1);
+  switch (token) {
+    case '/*':
+      frames.push({ kind: 'block' });
+      break;
+    case '@"':
+      frames.push({ kind: 'verbatim' });
+      break;
+    case '$@"':
+    case '@$"':
+    case '$"':
+      frames.push({ kind: 'text', verbatim: token.length === 3 });
+      break;
+    case '{':
+      if (frame?.kind === 'hole') frame.depth++;
+      break;
+    case '}':
+      if (frame?.kind === 'hole' && --frame.depth === 0) frames.pop();
+      break;
+    default: {
+      const fence = token.startsWith('$') ? token.length - 1 : token.length;
+      if (fence >= 3) frames.push({ kind: 'raw', fence });
+    }
+  }
+  return end;
+}
+
+function multilineEnd(line: string, from: number, frame: ScanFrame): number {
+  if (frame.kind === 'raw') return rawStringEnd(line, from, frame.fence);
+  if (frame.kind === 'verbatim') return verbatimStringEnd(line, from);
   const close = line.indexOf('*/', from);
   return close === -1 ? -1 : close + 2;
 }
 
-interface MultilineStart {
-  next: number;
-  state: Exclude<CsScanState, 'code'>;
-  fence: number;
-}
-
-// In code only these tokens start a comment or a string. Resume after an
-// entire regular string so comment markers inside it remain inert.
-function nextMultilineStart(line: string, from: number): MultilineStart | undefined {
-  const tokens = /\/\/|\/\*|(?:\$@|@\$|@)"|"+/gu;
-  tokens.lastIndex = from;
-  let match: RegExpExecArray | null;
-  while ((match = tokens.exec(line)) !== null) {
-    const token = match[0];
-    const next = tokens.lastIndex;
-    if (token === '//') return undefined;
-    if (token === '/*') return { next, state: 'block', fence: 0 };
-    if (!token.startsWith('"')) return { next, state: 'verbatim', fence: 0 };
-    if (token.length >= 3) return { next, state: 'raw', fence: token.length };
-    if (token.length === 1) tokens.lastIndex = regularStringEnd(line, next);
-  }
-  return undefined;
-}
-
-/** Advance the scanner's lexical state across one line, consuming block
- *  comments (slash-star), line comments (`//`), single-line regular /
- *  interpolated strings, verbatim strings (`@"…"`), and raw string literals
- *  (`"""…"""`, fence length tracked in `rawFence`). Returns the state and
- *  raw-fence length in effect at the START of the next line. Single-line
- *  strings and `//` comments resolve back to `code` before end of line; only
- *  block comments and multi-line strings carry state forward. */
-function advanceCsScanState(
-  line: string,
-  state: CsScanState,
-  rawFence: number,
-): [CsScanState, number] {
-  let i = 0;
-  while (i < line.length) {
-    if (state === 'code') {
-      const start = nextMultilineStart(line, i);
-      if (!start) break;
-      state = start.state;
-      rawFence = start.fence;
-      i = start.next;
-    } else {
-      const end = multilineEnd(line, i, state, rawFence);
-      if (end === -1) break;
-      state = 'code';
-      rawFence = 0;
-      i = end;
+function advanceCsScanState(line: string, frames: ScanFrame[]): void {
+  let offset = 0;
+  while (offset < line.length) {
+    const frame = frames.at(-1);
+    if (!frame || frame.kind === 'hole') offset = codeToken(line, offset, frames);
+    else if (frame.kind === 'text')
+      offset = interpolationText(line, offset, frames, frame.verbatim);
+    else {
+      const end = multilineEnd(line, offset, frame);
+      if (end === -1) return;
+      frames.pop();
+      offset = end;
     }
   }
-  return [state, rawFence];
 }
 
 /** Line-scanner used when no cached tree is available (worker-parsed files
@@ -260,13 +271,12 @@ export function createCsharpStructureScanner(): CsharpStructureLineScanner {
   const namespaces: string[] = [];
   const usingStaticPaths: string[] = [];
   let incomplete = false;
-  let state: CsScanState = 'code';
-  let rawFence = 0;
+  const frames: ScanFrame[] = [];
   return {
     pushLine(line: string): void {
       // Only match when the line START is real code — keywords reached while
       // inside a block comment / multi-line string are skipped.
-      if (state === 'code') {
+      if (!frames.length) {
         const ns = CS_NAMESPACE_RE.exec(line)?.[1];
         if (ns !== undefined) {
           namespaces.push(ns.replaceAll('@', ''));
@@ -281,7 +291,7 @@ export function createCsharpStructureScanner(): CsharpStructureLineScanner {
           }
         }
       }
-      [state, rawFence] = advanceCsScanState(line, state, rawFence);
+      advanceCsScanState(line, frames);
     },
     result(): CsharpFileStructure {
       return incomplete
