@@ -163,11 +163,10 @@ function candidateForm(
 function applicability(
   def: SymbolDefinition,
   args: readonly Argument[],
-  context: ConstructorTypeContext,
   conversions: ConversionContext,
 ): Candidate | undefined {
   const raw = def.declaredParameterTypes ?? def.parameterTypes ?? [];
-  const formals = raw.filter((t) => t !== 'params').map((t) => formalAt(t, context, def));
+  const formals = raw.filter((t) => t !== 'params').map((t) => formalAt(t, conversions, def));
   const normal = candidateForm(def, formals, args, conversions, false);
   if (normal?.match === 'applicable' || !variadic(def)) return normal;
   const expanded = candidateForm(def, formals, args, conversions, true);
@@ -274,6 +273,64 @@ function callArguments(call: ConstructorCallSite, context: ConstructorTypeContex
   });
 }
 
+function declaresCopy(def: SymbolDefinition, type: Operand, context: ConversionContext): boolean {
+  const raw = def.declaredParameterTypes ?? def.parameterTypes;
+  if (raw?.length !== 1 || !type.identity) return false;
+  const formal = formalAt(raw[0], context, def);
+  return !formal.mode && formal.type.identity === type.identity;
+}
+
+/** A record class without a declared copy constructor has a protected copy
+ * constructor. Its source declaration is the record, just as for an implicit default. */
+function recordCopy(
+  record: SymbolDefinition,
+  spelling: string,
+  constructors: readonly SymbolDefinition[],
+  arg: Argument,
+  context: ConversionContext,
+): Candidate | undefined {
+  if (arg.name && canonicalName(arg.name) !== 'original') return undefined;
+  const type = constructorOperand(spelling, context);
+  if (constructors.some((def) => declaresCopy(def, type, context))) return undefined;
+  const parameter: Formal = { type, genericParameter: false };
+  const match = argumentConversion(arg, parameter, context);
+  if (match === 'inapplicable') return undefined;
+  return {
+    definition: record,
+    parameters: [parameter],
+    expanded: false,
+    count: 1,
+    omitted: 0,
+    match,
+  };
+}
+
+function chooseConstructor(
+  candidates: readonly SymbolDefinition[],
+  args: readonly Argument[],
+  conversions: ConversionContext,
+  parts: readonly SymbolDefinition[],
+  access: ConstructorAccess,
+  copy: Candidate | undefined,
+): ReceiverMemberResolution {
+  const viable = candidates.flatMap((def) => applicability(def, args, conversions) ?? []);
+  const accessible = viable.filter((c) =>
+    accessibleDeclaration([c.definition], parts, access, true),
+  );
+  if (copy && parts.some((part) => access.enclosing.has(part.nodeId))) accessible.push(copy);
+  if (accessible.length) {
+    const choice = selectApplicable(accessible, args, conversions);
+    if (choice.kind !== 'ambiguous' || !copy || accessible.includes(copy)) return choice;
+  }
+  if (copy) viable.push(copy);
+  if (viable.length)
+    return constructorRefusal(
+      'inaccessible constructor',
+      viable.map((c) => c.definition),
+    );
+  return constructorRefusal('constructor argument types', candidates);
+}
+
 export function selectImportedConstructor(
   parts: readonly SymbolDefinition[],
   call: ConstructorCallSite,
@@ -290,22 +347,26 @@ export function selectImportedConstructor(
   if (arity === 0 && implicitDefault(parts, instances))
     return { kind: 'resolved', definition: parts[0] };
   const candidates = instances.filter((ctor) => fitsArity(ctor, arity));
-  if (!candidates.length)
+  const record = parts[0];
+  const hasCopyForm =
+    arity === 1 &&
+    record.type === 'Record' &&
+    !record.valueNamespaceRestrictions?.includes('struct');
+  if (!candidates.length && !hasCopyForm)
     return constructorRefusal('constructor argument count', instances.length ? instances : parts);
   const args = callArguments(call, context);
   if (args.length !== arity || args.some((arg) => arg.type.category === 'unknown')) {
     return constructorRefusal('unknown argument type', candidates, 'unknown');
   }
   const conversions = { ...context, scopes: call.scopes };
-  const viable = candidates.flatMap((def) => applicability(def, args, context, conversions) ?? []);
-  const accessible = viable.filter((c) =>
-    accessibleDeclaration([c.definition], parts, access, true),
-  );
-  if (accessible.length) return selectApplicable(accessible, args, conversions);
-  if (viable.length)
-    return constructorRefusal(
-      'inaccessible constructor',
-      viable.map((c) => c.definition),
-    );
-  return constructorRefusal('constructor argument types', candidates);
+  const copy = hasCopyForm
+    ? recordCopy(
+        record,
+        call.site.rawQualifiedName ?? call.site.name,
+        candidates,
+        args[0],
+        conversions,
+      )
+    : undefined;
+  return chooseConstructor(candidates, args, conversions, parts, access, copy);
 }
