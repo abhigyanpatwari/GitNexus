@@ -130,6 +130,7 @@
  * survive the worker boundary and the parsed-file cache without a re-parse.
  */
 
+import type { SwiftWrapperFacts } from './wrapper-facts.js';
 import type { ParsedFile } from 'gitnexus-shared';
 import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -224,6 +225,7 @@ export type SwiftUnknownDeclarations =
 export const SWIFT_NAME_FACTS_VERSION = 22;
 
 export interface SwiftCaptureSideChannel {
+  readonly wrappers?: SwiftWrapperFacts;
   readonly kind: 'swift';
   readonly nameFacts: {
     readonly version: typeof SWIFT_NAME_FACTS_VERSION;
@@ -430,7 +432,7 @@ function assertParsed(node: SyntaxNode): void {
 }
 
 /** A `static` or `class` member declaration. */
-function isStaticMember(decl: SyntaxNode): boolean {
+export function isStaticMember(decl: SyntaxNode): boolean {
   for (const child of decl.children) {
     if (child === null) continue;
     if (child.type === 'static' || child.type === 'class') return true;
@@ -2773,7 +2775,11 @@ function failedDeclarations(root: SyntaxNode): ReturnType<typeof collectDeclarat
 /** Record the name facts of `filePath` from its syntax tree. Gathering never
  *  throws: a failure leaves the declarations unknown or the uses absent, which
  *  keeps every edge the facts would decide. */
-export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
+export function recordSwiftNameFacts(
+  filePath: string,
+  root: SyntaxNode,
+  wrappers?: SwiftWrapperFacts,
+): void {
   let declared: ReturnType<typeof collectDeclarations>;
   let uses: SwiftUsedNames | undefined;
   try {
@@ -2794,6 +2800,7 @@ export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
     filePath,
     facts: {
       kind: 'swift',
+      ...(wrappers && { wrappers }),
       nameFacts: {
         version: SWIFT_NAME_FACTS_VERSION,
         declares: declared.declares,
