@@ -758,15 +758,20 @@ def _run_managed_inner(
                 pgid = owned_pgid
                 os.killpg(pgid, signal.SIGTERM)
                 deadline = time.monotonic() + terminate_grace
-                while time.monotonic() < deadline and _group_exists(pgid):
-                    # Reap an exited group leader while waiting. An unreaped
-                    # zombie keeps killpg(..., 0) true and used to make every
-                    # cooperative SIGTERM look like a forced SIGKILL.
+                while True:
+                    # Reap an exited group leader while waiting and stop polling
+                    # once only zombies remain, so a delayed reaper cannot turn
+                    # a clean exit or cooperative SIGTERM into a forced-kill.
                     process.poll()
-                    if not _group_exists(pgid):
+                    if not _group_has_live_members(pgid):
+                        still_live = False
                         break
-                    time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
-                if _group_exists(pgid):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        still_live = True
+                        break
+                    time.sleep(min(0.02, remaining))
+                if still_live:
                     os.killpg(pgid, signal.SIGKILL)
                     forced_kill = True
                     state = "forced-kill"
@@ -828,7 +833,7 @@ def _run_managed_inner(
     # every inherited pipe. Pipe draining alone cannot reveal that descendant,
     # so explicitly close the owned POSIX process group before returning.
     try:
-        quiet_descendant_exists = state == "exited" and owned_pgid is not None and _group_exists(owned_pgid)
+        quiet_descendant_exists = state == "exited" and owned_pgid is not None and _group_has_live_members(owned_pgid)
     except (KeyboardInterrupt, SystemExit):
         _abort_owned_process(process, job, owned_pgid)
         raise
