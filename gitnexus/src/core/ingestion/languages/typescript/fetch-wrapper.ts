@@ -24,6 +24,7 @@ import {
   memberKey,
   readsEnvironmentOnly,
   readUrlBasePath,
+  plainString,
   urlBaseName,
   type UrlBaseBinding,
   type UrlBaseScope,
@@ -326,8 +327,8 @@ function indexFetchImports(parsedFile: ParsedFile) {
 
 function objectExportName(key: Node | null): string | undefined {
   if (key?.type === 'property_identifier') return key.text;
-  if (key?.type === 'string')
-    return key.namedChildren.find((child) => child.type === 'string_fragment')?.text;
+  // A key written with an escape (`'A\x50I'`) names another text than its own: no name.
+  if (key?.type === 'string') return plainString(key);
   return undefined;
 }
 

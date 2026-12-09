@@ -77,7 +77,7 @@ function transparent(node: Node | null | undefined): Node | null {
 }
 
 /** The text of a string that holds no escape, as a key or a name; undefined otherwise. */
-function plainString(node: Node | null | undefined): string | undefined {
+export function plainString(node: Node | null | undefined): string | undefined {
   if (node?.type !== 'string' || node.namedChildCount > 1) return undefined;
   const fragment = node.namedChildren[0];
   if (!fragment) return '';

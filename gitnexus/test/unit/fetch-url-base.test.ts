@@ -1694,6 +1694,14 @@ for (const [name, grammar, provider, filePath] of grammars) {
           ]);
     });
 
+    it('names no export after a string key written with an escape', () => {
+      // Node reads `'A\x50I'` as the key `API`; its first fragment alone says `A`.
+      const { context: ctx } = context(
+        "const a = './x';\nmodule.exports = { 'A\\x50I': a, B: a };",
+      );
+      expect(ctx.reexports().map((entry) => entry.exportedName)).toEqual(['B']);
+    });
+
     it.each([
       {
         label: 'a name assigned a call later',
