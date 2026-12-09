@@ -8,7 +8,7 @@ import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 
 function isTypeDef(def: SymbolDefinition): boolean {
-  return isClassLike(def.type) || def.type === 'Enum';
+  return isClassLike(def.type) || def.type === 'Delegate';
 }
 
 /** Attach the lexical namespace to each class without changing its qualified-name index key. */

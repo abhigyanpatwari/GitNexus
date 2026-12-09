@@ -55,6 +55,7 @@ const CSHARP_SCOPE_QUERY = `
 (struct_declaration) @scope.class
 (record_declaration) @scope.class
 (enum_declaration) @scope.class
+(delegate_declaration) @scope.class
 
 (method_declaration) @scope.function
 (constructor_declaration) @scope.function
@@ -94,6 +95,10 @@ const CSHARP_SCOPE_QUERY = `
 
 (enum_declaration
   name: (identifier) @declaration.name) @declaration.enum
+
+(delegate_declaration
+  name: (identifier) @declaration.name
+  (type_parameter_list)? @declaration.type-parameters) @declaration.delegate
 
 ;; Declarations — methods / constructors / properties
 ;;

@@ -910,6 +910,7 @@ function isTypeDef(def: SymbolDefinition): boolean {
     def.type === 'Interface' ||
     def.type === 'Struct' ||
     def.type === 'Record' ||
+    def.type === 'Delegate' ||
     def.type === 'Enum'
   );
 }

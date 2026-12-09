@@ -6,6 +6,7 @@
  * canonical shape.
  */
 
+import { resolveCsharpIndexedInvocation } from './indexed-invocations.js';
 import type { ParsedFile, ScopeId } from 'gitnexus-shared';
 import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
@@ -118,6 +119,8 @@ const csharpScopeResolver: ScopeResolver = {
   // Adapter: csharpArityCompatibility uses (def, callsite); the
   // contract is (callsite, def).
   arityCompatibility: (callsite, def) => csharpArityCompatibility(def, callsite),
+  resolveReceiverMember: resolveCsharpIndexedInvocation,
+  receiverMemberLookupCoversAllCalls: true,
 
   qualifiedHeritageTypePattern: csharpQualifiedHeritageTypePattern,
   heritageTypeOperands: csharpTupleTypeOperands,

@@ -55,8 +55,9 @@ function incompatibleCollectionKey(key: string, via: IndexRoute): boolean {
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 const GENERIC_NAMESPACE = 'System.Collections.Generic';
 const FRAMEWORK_SPANS = new Set(['Span', 'ReadOnlySpan']);
+const FRAMEWORK_DELEGATES = new Set(['Func', 'Action']);
 function frameworkNamespace(name: string): string {
-  return FRAMEWORK_SPANS.has(name) ? 'System' : GENERIC_NAMESPACE;
+  return FRAMEWORK_SPANS.has(name) || FRAMEWORK_DELEGATES.has(name) ? 'System' : GENERIC_NAMESPACE;
 }
 const FRAMEWORK_LISTS = new Set(['List', 'IList', 'IReadOnlyList']);
 const FRAMEWORK_DICTIONARIES = new Set(['Dictionary', 'IDictionary', 'IReadOnlyDictionary']);
@@ -141,6 +142,15 @@ function isFrameworkCollection(type: string, names: ReadonlySet<string>, via: In
   const enclosing = absolute ? '' : (namespaceTiers(via)?.[0]?.[0] ?? '');
   if (hasSourceCollection(name, via, enclosing)) return false;
   return absolute || !via.hasDeclaration?.('System', shadowsNamespace);
+}
+
+/** Generic Func and Action have fixed arity. Resolve their namespace at the field declaration. */
+export function csharpFrameworkDelegateArity(type: string, via: IndexRoute): number | undefined {
+  if (!isFrameworkCollection(type, FRAMEWORK_DELEGATES, via)) return;
+  const args = typeApplicationArguments(type);
+  if (!args?.length) return;
+  const name = type.slice(0, type.indexOf('<')).trim();
+  return name.endsWith('Func') ? args.length - 1 : args.length;
 }
 
 /**
