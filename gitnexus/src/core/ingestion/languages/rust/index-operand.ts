@@ -17,6 +17,8 @@ import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { extractTemplateArguments } from '../../utils/template-arguments.js';
 
+import { rustUnboundedIndex, standardRustExpression } from './index-expressions.js';
+
 const INDEX_LITERAL_TYPES: Readonly<Record<string, string>> = {
   string_literal: '&str',
   raw_string_literal: '&str',
@@ -25,7 +27,8 @@ const INDEX_LITERAL_TYPES: Readonly<Record<string, string>> = {
   float_literal: 'f64',
 };
 const INTEGER_SUFFIX = /(?:[iu](?:8|16|32|64|128|size))$/;
-const NON_USIZE = /^(?:[iu](?:8|16|32|64|128)|isize|f32|f64|char|bool|&str|<negative>)$/;
+const NON_USIZE =
+  /^(?:[iu](?:8|16|32|64|128)|isize|f32|f64|char|bool|&str|<negative>|<non-index>)$/;
 const STANDARD_COLLECTION =
   /^(?:(?:::)?(std|alloc)::(?:vec|collections)::)?(Vec|VecDeque|HashMap|BTreeMap)\s*</;
 function rustReferent(written: string): string {
@@ -149,8 +152,11 @@ export function rustIndexOperand(subscript: SyntaxNode): IndexOperand | undefine
   let operand = subscript.lastNamedChild;
   while (operand?.type === 'parenthesized_expression') operand = operand.firstNamedChild;
   if (!operand) return;
-  if (operand.type === 'identifier') return { kind: 'binding', value: operand.text };
-  const value = literalRustIndex(operand, subscript);
+  if (operand.type === 'identifier') {
+    if (rustUnboundedIndex(operand)) return { kind: 'literal', value: '<non-index>' };
+    return { kind: 'binding', value: operand.text };
+  }
+  const value = standardRustExpression(operand) ?? literalRustIndex(operand, subscript);
   if (value) return { kind: 'literal', value };
 }
 
@@ -397,7 +403,7 @@ function rustFunctionKey(name: string, via: IndexRoute, called: boolean): string
     if (
       visible &&
       def.declaredType &&
-      NON_USIZE.test(def.declaredType) &&
+      (def.declaredType === 'usize' || NON_USIZE.test(def.declaredType)) &&
       !via.hasDeclaration?.(def.declaredType)
     )
       return def.declaredType;
@@ -435,9 +441,34 @@ function rustOperandRoute(via: IndexRoute): IndexRoute {
   return value ? { ...untyped.route, operand: { kind: 'literal', value } } : via;
 }
 
+function standardValueVisible(name: string, via: IndexRoute): boolean {
+  const ctx = via.declarationContext;
+  if (!ctx || foreignGlobAt(via, ctx.useSite.inScope)) return false;
+  const { indexes, useSite } = ctx;
+  const claim = lookupNameClaim(useSite.inScope, name, indexes, {
+    purpose: 'value',
+    position: useSite.atRange,
+  });
+  if (claim.imports.length || claim.typeBinding) return false;
+  const ids = new Set(claim.bindings.map(({ def }) => def.nodeId));
+  for (const id of [useSite.inScope, ...indexes.scopeTree.getAncestors(useSite.inScope)]) {
+    if (indexes.scopeTree.getScope(id)?.ownedDefs.some((def) => ids.has(def.nodeId))) return false;
+  }
+  return true;
+}
+
+function rustExpressionType(type: string, via: IndexRoute): string | undefined {
+  if (type.startsWith('<neg>.')) return rustFunctionKey(type.slice(6), via, false);
+  const [, root, member] = type.split('.');
+  if (member === 'ptr') return via.hasDeclaration?.(root) ? undefined : '<non-index>';
+  return standardValueVisible(root, via) ? '<non-index>' : undefined;
+}
+
 function rustKeyType(key: NonNullable<IndexRoute['operand']>, via: IndexRoute): string | undefined {
   const type = key.value.trim();
   if (type.startsWith('<ordinal>.')) return '<integer>';
+  if (type.startsWith('<standard>.') || type.startsWith('<neg>.'))
+    return rustExpressionType(type, via);
   if (type.startsWith('<call>.')) return rustFunctionKey(type.slice('<call>.'.length), via, true);
   if (type.startsWith('<cast>.')) {
     const cast = type.slice('<cast>.'.length);
@@ -474,6 +505,7 @@ function incompatibleRustKey(container: string, via: IndexRoute): boolean {
   // a numeric, character or boolean value does not acquire a borrow here.
   return (
     type.startsWith('<range>') ||
+    type === '<non-index>' ||
     type === '<closure>' ||
     type === '<overflow>' ||
     /^(?:<integer>|<negative>|[iu](?:8|16|32|64|128|size)|f32|f64|char|bool)$/.test(type)
