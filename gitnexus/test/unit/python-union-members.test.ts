@@ -29,6 +29,39 @@ describe('pythonUnionMembers', () => {
     expect(pythonUnionMembers(spelling, (name) => typingImports.get(name))).toEqual(arms);
   });
 
+  // python3.13 evaluates each of these to `typing.Union[A, B]` (a string annotation is compiled
+  // as one line). The line breaks are valid in an annotation because it sits inside the parentheses of a `def`.
+  it.each([
+    'Union [A, B]',
+    'typing.Union  [A, B]',
+    'Union\t[A, B]',
+    'typing . Union [A, B]',
+    'Union\n    [A, B]',
+    'Union\r\n[A, B]',
+    'typing.\n  Union[A, B]',
+    'Union \\\n [A, B]',
+    'Union # a comment\n [A, B]',
+    'Optional [Union [A, B]]',
+    '"Union [A, B]"',
+    "'typing . Union  [A, B]'",
+    '"Optional [Union [A, B]]"',
+  ])('reads the subscription of %j through the whitespace Python allows', (spelling) => {
+    expect(pythonUnionMembers(spelling, (name) => typingImports.get(name))).toEqual(['A', 'B']);
+  });
+
+  // python3.13: a string annotation with a bare line break or a comment before `[` is a SyntaxError.
+  it.each([
+    '"Union\n[A, B]"',
+    '"Union # a comment\n[A, B]"',
+    'Optional["Union\n[A, B]"]',
+    'a.b.Union [A, B]',
+    'Union [A, B] [C]',
+    'Union\n',
+    'Union .',
+  ])('declines %j', (spelling) => {
+    expect(pythonUnionMembers(spelling, (name) => typingImports.get(name))).toBeUndefined();
+  });
+
   it('drops None arms and keeps the union when two classes remain', () => {
     expect(pythonUnionMembers('AsyncServer | SyncServer | None')).toEqual([
       'AsyncServer',

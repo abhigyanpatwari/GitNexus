@@ -3470,6 +3470,51 @@ describe('Python union receiver on a stored field and a rebinding of the constru
   );
 });
 
+// python3.13 evaluates `Union [A, B]`, `typing . Union  [A, B]` and a `Union` separated from its
+// `[` by a line break inside the parentheses of the `def` to the same `typing.Union[A, B]`
+// as the compact spelling, and so does a string annotation of the blank-separated forms.
+describe('Python union receiver and whitespace between the constructor and its bracket', () => {
+  const SPELLINGS: Record<string, string> = {
+    compact: 'Union[A, B]',
+    blank: 'Union [A, B]',
+    tab: 'Union\t[A, B]',
+    qualified_blank: 'typing.Union  [A, B]',
+    qualified_dotted: 'typing . Union [A, B]',
+    line_break: 'Union\n    [A, B]',
+    continuation: 'Union \\\n    [A, B]',
+    comment_break: 'Union  # either\n    [A, B]',
+    nested_optional: 'Optional [Union [A, B]]',
+    quoted: '"Union [A, B]"',
+    quoted_qualified: '"typing.Union  [A, B]"',
+  };
+  const probes = Object.entries(SPELLINGS)
+    .map(([name, spelling]) => `def probe_${name}(x: ${spelling}): return x.step()\n`)
+    .join('');
+  const run = useFixture('python-union-bracket-whitespace', {
+    'servers.py':
+      'class Base:\n    def step(self): return 1\nclass A(Base): pass\nclass B(Base): pass\n',
+    'probes.py': `import typing\nfrom typing import Union, Optional\nfrom servers import A, B\n${probes}`,
+    // A bare line break inside a string annotation is a SyntaxError for python3.13.
+    'declined.py':
+      'from typing import Union\nfrom servers import A, B\ndef probe_list(x: list [A]): return x.step()\n',
+  });
+  const targets = (name: string): string[] =>
+    getRelationships(run(), 'CALLS')
+      .filter((c) => c.source === name)
+      .map((c) => c.rel.targetId);
+
+  it.each(Object.keys(SPELLINGS))(
+    'binds the call on the %s spelling to the shared member',
+    (name) => {
+      expect(targets(`probe_${name}`)).toEqual(['Method:servers.py:Base.step#0']);
+    },
+  );
+
+  it('leaves a call on a container with a blank before its bracket unbound', () => {
+    expect(targets('probe_list')).toEqual([]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Nullable receiver: user: User | None = find_user(); user.save()
 // Python 3.10+ union syntax — stripNullable unwraps `User | None` → `User`
