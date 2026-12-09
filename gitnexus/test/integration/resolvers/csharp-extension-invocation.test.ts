@@ -76,10 +76,38 @@ checkInvocations(
 );
 
 checkInvocations(
+  'review-nullable',
+  ['Types.cs', 'Calls.cs', 'Rejected.cs'],
+  [
+    ['Record', 'Read', 'Method:Types.cs:Methods.Read#2'],
+    ['RecordClass', 'Print', 'Method:Types.cs:Methods.Print#2'],
+    ['NullableStruct', 'Maybe', 'Method:Types.cs:Methods.Maybe#2'],
+    ...['Reference', 'Interface', 'Boxed', 'Root', 'Null'].map(
+      (caller): Binding => [caller, 'Box', 'Method:Types.cs:Methods.Box#2'],
+    ),
+  ],
+  [
+    ['ValueNull', 'Value', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+    ['RefLike', 'Box', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+  ],
+);
+
+checkInvocations(
+  'review-lookup',
+  ['Program.cs'],
+  [
+    ['Outside', 'Go', 'Method:Program.cs:Base.Go#1'],
+    ['Own', 'Go', 'Method:Program.cs:Derived.Go#1'],
+    ['OnlyExtension', 'Mark', 'Method:Program.cs:Extensions.Mark#1'],
+  ],
+);
+
+checkInvocations(
   'members',
   ['Bases.cs', 'Parts.cs', 'Calls.cs', 'Rejected.cs'],
   [
     ['FirstBase', 'Stay', 'Property:Bases.cs:Base.Stay'],
+    // Invocation considers invocable members. A new scalar property or field still leaves Base.Go callable.
     ['HiddenProperty', 'Go', 'Property:Bases.cs:Base.Go'],
     ['HiddenField', 'Go', 'Property:Bases.cs:Base.Go'],
     ['HiddenConstant', 'Go', 'Property:Bases.cs:Base.Go'],
@@ -145,6 +173,7 @@ checkInvocations(
   [
     ['ActionName', 'Put', 'Property:Program.cs:Named.Put'],
     ['FuncName', 'Get', 'Property:Program.cs:Named.Get'],
+    // The nested type, scalar property and fields below all leave the inherited delegate invocable.
     ['FromGeneric', 'F', 'Property:Program.cs:Base.F'],
     ['FromNested', 'F', 'Property:Program.cs:Base.F'],
     ['LateBase', 'F', 'Property:Program.cs:Base.F'],

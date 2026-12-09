@@ -9,6 +9,7 @@ export interface InvocationFacts {
   /** A null input preserves an implicit conversion whose full signature is unknown. */
   implicitNativeInputs?: (string | null)[];
   partial?: boolean;
+  recordKind?: 'class' | 'struct';
   bases?: readonly string[];
   type?: string;
   static?: boolean;
@@ -64,6 +65,11 @@ function typeFacts(decl: SyntaxNode, parametersOf: ParametersOf): InvocationFact
   const inputs = implicitNativeInputs(decl, parametersOf);
   return {
     partial,
+    ...(decl.type === 'record_declaration' && {
+      recordKind: decl.children.some((node) => node.type === 'struct')
+        ? ('struct' as const)
+        : ('class' as const),
+    }),
     implicitNativeInputs: inputs,
     visibility: inputs ? csharpConfig.extractVisibility(decl) : undefined,
     bases: bases?.namedChildren

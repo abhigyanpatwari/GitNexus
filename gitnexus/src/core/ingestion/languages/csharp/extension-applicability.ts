@@ -8,6 +8,7 @@ import {
 import {
   scalarMemberOf,
   valueTypeOf,
+  invocationFacts,
   writableParameter,
   type ExtensionArgument,
   type ExtensionParameter,
@@ -114,7 +115,14 @@ function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
   if (!arg.type) return 'unknown';
   if (arg.type === 'default') return 'yes';
   if (arg.type === 'null' && (nullable || type.endsWith(']'))) return 'yes';
-  if (target === 'object' && (PREDEFINED.has(arg.type) || arg.type === 'null')) return 'yes';
+  if (
+    target === 'object' &&
+    (PREDEFINED.has(arg.type) ||
+      arg.type === 'object' ||
+      arg.type === 'object?' ||
+      arg.type === 'null')
+  )
+    return 'yes';
   if (!PREDEFINED.has(target)) return undefined;
   const conversions = LITERAL_TARGETS.get(arg.type);
   if (!conversions) return 'unknown';
@@ -126,9 +134,12 @@ function derivesFrom(actual: SymbolDefinition, base: SymbolDefinition, ctx: Call
   return ctx.scopes.methodDispatch.mroFor(actual.nodeId).includes(base.nodeId);
 }
 
-function nullFit(target: SymbolDefinition): Fit {
+function nullFit(target: SymbolDefinition, scopes: ScopeResolutionIndexes): Fit {
   if (target.type === 'Class' || target.type === 'Interface') return 'yes';
-  return target.type === 'Record' ? 'unknown' : 'no';
+  if (target.type !== 'Record') return 'no';
+  const kind = invocationFacts(target, scopes)?.recordKind;
+  if (!kind) return 'unknown';
+  return kind === 'class' ? 'yes' : 'no';
 }
 
 function objectFit(actual: SymbolDefinition | undefined, scopes: ScopeResolutionIndexes): Fit {
@@ -147,10 +158,10 @@ function objectFit(actual: SymbolDefinition | undefined, scopes: ScopeResolution
 
 function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit {
   const actual = findClassBindingInScope(ctx.caller, arg.type, ctx.scopes);
-  if (type === 'object') return objectFit(actual, ctx.scopes);
+  if (type === 'object' || type === 'object?') return objectFit(actual, ctx.scopes);
   const target = findClassBindingInScope(ctx.declaration, type.replace(/\?$/u, ''), ctx.scopes);
   if (!target) return 'unknown';
-  if (arg.type === 'null') return nullFit(target);
+  if (arg.type === 'null') return nullFit(target, ctx.scopes);
   if (target.type === 'Enum' && arg.integer && arg.type === 'int') {
     return BigInt(arg.integer.replaceAll('_', '')) === 0n ? 'yes' : 'no';
   }

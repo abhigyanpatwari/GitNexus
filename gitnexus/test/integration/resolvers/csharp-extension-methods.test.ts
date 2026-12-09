@@ -936,8 +936,10 @@ const COMPILING_ROWS: readonly ExpectedCall[] = [
   ['RefCall', 'Passing', 'Method:Candidates.cs:Safe.Passing#2'],
   ['ParamsCall', 'Need', 'Method:Candidates.cs:Safe.Need#1'],
   ['NamedCall', 'Label', 'Method:Candidates.cs:Safe.Label#2'],
+  // Extension receiver conversions include boxing. Lifting Stamp to Stamp? is ineligible here.
   ['Boxed', 'Describe', 'Method:Candidates.cs:Candidates.Describe#1~object'],
   ['Nullable', 'Describe', 'Method:Candidates.cs:Candidates.Describe#1~Stamp?'],
+  // A using static directive contributes the type's extensions to receiver-form lookup.
   ['StaticCall', 'Visible', 'Method:Candidates.cs:Yes.Visible#1'],
   ['PairCall', 'Pair', undefined],
   ['ConstructedFloat', 'RealValue', undefined],
