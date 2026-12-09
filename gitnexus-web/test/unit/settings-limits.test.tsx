@@ -82,6 +82,7 @@ describe('agent limits settings-service helpers', () => {
         apiKey: 'k',
         endpoint: 'https://example.openai.azure.com',
         deploymentName: 'gpt-4o-mini-deploy',
+        model: 'gpt-4o',
       },
     };
     expect(getModelNameForSettings(azureSettings)).toBe('gpt-4o-mini-deploy');

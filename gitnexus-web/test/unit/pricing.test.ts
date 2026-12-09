@@ -91,10 +91,24 @@ describe('pricing utilities', () => {
       }),
     ).toBeNull();
 
-    // Paid cloud model reporting only totalTokens without input/output breakdown cannot be priced as $0
+    // Paid cloud models reporting aggregate-only or partial split usage cannot be priced reliably
     expect(
       estimateCostUsd('openai', 'gpt-4o', {
         inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 500,
+      }),
+    ).toBeNull();
+    expect(
+      estimateCostUsd('openai', 'gpt-4o', {
+        inputTokens: 0,
+        outputTokens: 100,
+        totalTokens: 100,
+      }),
+    ).toBeNull();
+    expect(
+      estimateCostUsd('openai', 'gpt-4o', {
+        inputTokens: 500,
         outputTokens: 0,
         totalTokens: 500,
       }),

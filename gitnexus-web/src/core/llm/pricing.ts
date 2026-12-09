@@ -168,9 +168,10 @@ export const estimateCostUsd = (
     return 0;
   }
 
-  // Paid cloud models with only an aggregate total lack the input/output split
-  // needed for an accurate estimate; return null instead of reporting $0.
-  if (usage.totalTokens > 0 && inputTokens === 0 && outputTokens === 0) {
+  // Paid cloud models require both input and output token counts so partial
+  // records (one token class missing/zero while total > 0) never understate cost.
+  const effectiveTotal = Math.max(usage.totalTokens, inputTokens + outputTokens);
+  if (effectiveTotal > 0 && (inputTokens === 0 || outputTokens === 0)) {
     return null;
   }
 

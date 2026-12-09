@@ -75,7 +75,7 @@ export const getModelNameForSettings = (settings: LLMSettings): string => {
     case 'openai':
       return settings.openai?.model ?? '';
     case 'azure-openai':
-      return settings.azureOpenAI?.model || settings.azureOpenAI?.deploymentName || '';
+      return settings.azureOpenAI?.deploymentName || settings.azureOpenAI?.model || '';
     case 'gemini':
       return settings.gemini?.model ?? '';
     case 'anthropic':
