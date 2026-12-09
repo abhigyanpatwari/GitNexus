@@ -6,7 +6,7 @@
  * canonical shape.
  */
 
-import type { ParsedFile, ScopeId } from 'gitnexus-shared';
+import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
@@ -47,11 +47,38 @@ import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
+import { csharpConversionRank, resolveCsharpExtensionMember } from './extension-methods.js';
+import { partialGroupKey } from './extension-applicability.js';
 
 const declarationImports = new WeakMap<
   readonly ParsedFile[],
   ReadonlyMap<string, readonly string[]>
 >();
+
+function filesByDeclaration(
+  parsedFiles: readonly ParsedFile[],
+): ReadonlyMap<string, readonly string[]> {
+  const cached = declarationImports.get(parsedFiles);
+  if (cached) return cached;
+  const filesByName = new Map<string, Set<string>>();
+  for (const parsed of parsedFiles) {
+    for (const def of parsed.localDefs) {
+      if (!CLASS_KINDS.includes(def.type) && def.type !== 'Namespace') continue;
+      const qualified =
+        def.namespacePrefix && !def.qualifiedName?.startsWith(def.namespacePrefix + '.')
+          ? def.namespacePrefix + '.' + def.qualifiedName
+          : def.qualifiedName;
+      if (!qualified) continue;
+      const key = qualified.replace(/@/g, '');
+      const paths = filesByName.get(key) ?? new Set<string>();
+      paths.add(parsed.filePath);
+      filesByName.set(key, paths);
+    }
+  }
+  const declarations = new Map([...filesByName].map(([name, paths]) => [name, [...paths].sort()]));
+  declarationImports.set(parsedFiles, declarations);
+  return declarations;
+}
 
 const csharpScopeResolver: ScopeResolver = {
   moduleExports: (parsed) => canonicalModuleExports(parsed, canonicalName),
@@ -70,27 +97,7 @@ const csharpScopeResolver: ScopeResolver = {
     // Prefer the already-extracted namespace identity; file suffixes are only
     // the fallback for imports with no source declaration in this workspace.
     const target = targetRaw.replace(/^global::/, '').replace(/@/g, '');
-    let declarations = context && declarationImports.get(context.parsedFiles);
-    if (context && !declarations) {
-      const filesByName = new Map<string, Set<string>>();
-      for (const parsed of context.parsedFiles) {
-        for (const def of parsed.localDefs) {
-          if (!CLASS_KINDS.includes(def.type) && def.type !== 'Namespace') continue;
-          const qualified =
-            def.namespacePrefix && !def.qualifiedName?.startsWith(def.namespacePrefix + '.')
-              ? def.namespacePrefix + '.' + def.qualifiedName
-              : def.qualifiedName;
-          if (!qualified) continue;
-          const key = qualified.replace(/@/g, '');
-          const paths = filesByName.get(key) ?? new Set<string>();
-          paths.add(parsed.filePath);
-          filesByName.set(key, paths);
-        }
-      }
-      declarations = new Map([...filesByName].map(([name, paths]) => [name, [...paths].sort()]));
-      declarationImports.set(context.parsedFiles, declarations);
-    }
-    const exactFiles = declarations?.get(target);
+    const exactFiles = context && filesByDeclaration(context.parsedFiles).get(target);
     if (exactFiles?.length) return exactFiles;
     const config = resolutionConfig as CsharpResolutionConfig | undefined;
     const ws: CsharpResolveContext = {
@@ -125,8 +132,45 @@ const csharpScopeResolver: ScopeResolver = {
   specializeNullableHeritageFormal: specializeCsharpNullableFormal,
   normalizeNullableHeritageSignature: normalizeCsharpNullableSignature,
 
-  buildMro: (graph, parsedFiles, nodeLookup) =>
-    buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),
+  buildMro: (graph, parsedFiles, nodeLookup) => {
+    const mroByDefId = buildMro(graph, parsedFiles, nodeLookup, defaultLinearize);
+    const byGroup = new Map<string, SymbolDefinition[]>();
+    const groupOfDef = new Map<string, SymbolDefinition[]>();
+    for (const parsed of parsedFiles) {
+      for (const def of parsed.localDefs) {
+        if (!CLASS_KINDS.includes(def.type)) continue;
+        const gk = partialGroupKey(def);
+        if (!gk) continue;
+        let list = byGroup.get(gk);
+        if (list === undefined) {
+          list = [];
+          byGroup.set(gk, list);
+        }
+        list.push(def);
+        groupOfDef.set(def.nodeId, list);
+      }
+    }
+    for (const parts of byGroup.values()) {
+      if (parts.length < 2) continue;
+      const ancestors: string[] = [];
+      const seen = new Set(parts.map((p) => p.nodeId));
+      for (const p of parts) {
+        for (const a of mroByDefId.get(p.nodeId) ?? []) {
+          for (const ancPart of groupOfDef.get(a) ?? [{ nodeId: a }]) {
+            if (!seen.has(ancPart.nodeId)) {
+              seen.add(ancPart.nodeId);
+              ancestors.push(ancPart.nodeId);
+            }
+          }
+        }
+      }
+      for (const p of parts) {
+        const peers = parts.filter((o) => o.nodeId !== p.nodeId).map((o) => o.nodeId);
+        mroByDefId.set(p.nodeId, [...peers, ...ancestors]);
+      }
+    }
+    return mroByDefId;
+  },
 
   populateOwners: (parsed: ParsedFile) => {
     populateClassOwnedMembers(parsed);
@@ -146,6 +190,19 @@ const csharpScopeResolver: ScopeResolver = {
   // same namespace, without any `using` directive. See
   // `namespace-siblings.ts` for the implementation.
   populateNamespaceSiblings: populateCsharpNamespaceSiblings,
+
+  // Extension methods: `order.WithTax(rate)` dispatches to a static
+  // `WithTax(this Order order, decimal rate)` in an imported static class when
+  // `Order` declares no applicable member of that name. See
+  // `extension-methods.ts` for the lookup rules.
+  resolveReceiverMember: resolveCsharpExtensionMember,
+  // Also run it for compound receivers (`cart.Current.WithTax(..)`,
+  // `cart.Latest().IsLarge()`); the hook declines for `base.` itself.
+  receiverMemberLookupCoversAllCalls: true,
+
+  // After exact matching, a float literal can recover its earlier double
+  // match. Other unproven conversions leave the overloads tied.
+  conversionRankFn: csharpConversionRank,
 
   // The inheritance pre-pass runs before those siblings exist, so a base
   // declared in another file of the SAME named namespace binds here. Exact

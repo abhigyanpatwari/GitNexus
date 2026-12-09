@@ -1,0 +1,564 @@
+/** Receiver-style extension invocation (C# §12.8.10.3). An applicable
+ * instance member takes precedence. Search namespace declarations and imports
+ * one tier at a time; when eligibility or overload preference is uncertain,
+ * leave the call unresolved. */
+import type { ReferenceSite, ScopeId, SymbolDefinition, ParameterTypeClass } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { SemanticModel } from '../../model/semantic-model.js';
+import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
+import {
+  findEnclosingClassDef,
+  findReceiverTypeBinding,
+} from '../../scope-resolution/scope/walkers.js';
+import { csharpArityCompatibility } from './arity.js';
+
+import {
+  extensionArguments,
+  extensionLookupTiers,
+  memberTypeOf,
+  scalarMemberOf,
+  signatureOf,
+  valueTypeOf,
+  writableParameter,
+  type ExtensionArgument,
+  type ExtensionSignature,
+} from './extension-facts.js';
+import {
+  actualArguments,
+  genericArguments,
+  literalRulesOut,
+  matchExtensionArguments,
+  partialGroupKey,
+  resolveNominalWorkspaceType,
+  typeKey,
+  workspaceTypeIndex,
+  type Fit,
+  type WorkspaceTypeIndex,
+} from './extension-applicability.js';
+/** After exact overload matching, keep only conversions supported by the
+ * previous exact-type evidence. A float literal used to be captured as double.
+ * Other newly refined numeric literals cannot recover an applicable int or
+ * double parameter. In particular a workspace type can define a conversion
+ * that beats a built-in widening. With no proven match the shared pass ties. */
+export function csharpConversionRank(
+  argType: string,
+  paramType: string,
+  literal?: ParameterTypeClass,
+): number {
+  if (literal?.indirection === 'value') {
+    return literal.base === 'float' && paramType === 'double' ? 1 : Infinity;
+  }
+  return argType === paramType ? 0 : Infinity;
+}
+
+const THIS_PARAMETER = /^this\s+/u;
+
+interface ExtensionCandidate {
+  readonly def: SymbolDefinition;
+  readonly signature: ExtensionSignature;
+  readonly scope: ScopeId;
+  readonly spelling: string;
+  readonly receiverTypeKey?: string;
+  readonly interfaceReceiver: boolean;
+  readonly namespace: string;
+  readonly ownerKey: string;
+}
+
+type ExtensionTable = ReadonlyMap<string, readonly ExtensionCandidate[]>;
+
+interface ExtensionWorkspaceIndex {
+  readonly byName: ExtensionTable;
+  readonly types: WorkspaceTypeIndex;
+  readonly declaringScopes: ReadonlyMap<string, ScopeId>;
+}
+
+const tables = new WeakMap<ScopeResolutionIndexes, ExtensionWorkspaceIndex>();
+
+/** Whether a type ends in an array rank (`Order[]`, `Order[,]?`,
+ *  `Box<int>[]`). String checks instead of a regex keep this linear. */
+function isArrayType(type: string): boolean {
+  const trimmed = type.trimEnd();
+  const withoutNullable = trimmed.endsWith('?') ? trimmed.slice(0, -1).trimEnd() : trimmed;
+  return withoutNullable.endsWith(']');
+}
+
+/** Prefix of a type name rooted at the global namespace. */
+const GLOBAL_ALIAS = 'global::';
+
+/** The `this` parameter's type as written, without `this` or nullability,
+ *  preserving qualification and generic arguments for arity-aware lookup. */
+function extensionReceiverTypeWithGenerics(parameterType: string): string | undefined {
+  if (!THIS_PARAMETER.test(parameterType)) return undefined;
+  let type = parameterType.replace(THIS_PARAMETER, '').trim();
+  if (isArrayType(type)) return undefined;
+  type = type.replace(/^global\s*::\s*/u, GLOBAL_ALIAS).replace(/[?\s]/gu, '');
+  return type.length > 0 ? type : undefined;
+}
+
+/** The `this` parameter's type without generic arguments or nullability. */
+function extensionReceiverTypeSpelling(parameterType: string): string | undefined {
+  const full = extensionReceiverTypeWithGenerics(parameterType);
+  if (full === undefined) return undefined;
+  const generic = full.indexOf('<');
+  const trimmed = generic >= 0 ? full.slice(0, generic) : full;
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Last name in a type spelling (`Order` for `global::Shop.Models.Order`). */
+function lastTypeSegment(spelling: string): string | undefined {
+  const unrooted = spelling.startsWith(GLOBAL_ALIAS)
+    ? spelling.slice(GLOBAL_ALIAS.length)
+    : spelling;
+  const simple = unrooted.split('.').at(-1);
+  return simple !== undefined && simple.length > 0 ? simple : undefined;
+}
+
+/** Simple type name of a parameter spelling: drops `this`, qualification,
+ *  generic arguments and nullability. `undefined` for array types. */
+export function extensionReceiverTypeName(parameterType: string): string | undefined {
+  const spelling = extensionReceiverTypeSpelling(parameterType);
+  return spelling === undefined ? undefined : lastTypeSegment(spelling);
+}
+
+function simpleName(def: SymbolDefinition): string | undefined {
+  return def.qualifiedName?.split('.').at(-1);
+}
+
+function namespaceOfClass(owner: SymbolDefinition): string {
+  if (owner.namespacePrefix !== undefined) return owner.namespacePrefix;
+  // Without the sidecar, a qualified name `A.B.Ext` names its namespace `A.B`.
+  const q = owner.qualifiedName ?? '';
+  const dot = q.lastIndexOf('.');
+  return dot > 0 ? q.slice(0, dot) : '';
+}
+
+function partialPartsOf(
+  def: SymbolDefinition,
+  types: WorkspaceTypeIndex,
+): readonly SymbolDefinition[] {
+  const gk = partialGroupKey(def);
+  return (gk !== undefined && types.partialGroups.get(gk)) || [def];
+}
+
+/** Scope that owns each method/property definition, for resolving names where it was declared. */
+function owningScopes(scopes: ScopeResolutionIndexes): ReadonlyMap<string, ScopeId> {
+  const byDef = new Map<string, ScopeId>();
+  for (const scope of scopes.scopeTree.byId.values()) {
+    for (const def of scope.ownedDefs) {
+      if ((def.type === 'Method' || def.type === 'Property') && !byDef.has(def.nodeId)) {
+        byDef.set(def.nodeId, scope.id);
+      }
+    }
+  }
+  return byDef;
+}
+
+/** The table entry for `def` when it is an extension method whose `this`
+ *  type resolves to a workspace class, else `undefined`. */
+function toCandidate(
+  def: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  declaringScopes: ReadonlyMap<string, ScopeId>,
+  types: WorkspaceTypeIndex,
+): { readonly name: string; readonly candidate: ExtensionCandidate } | undefined {
+  if (def.type !== 'Method') return undefined;
+  const signature = signatureOf(def, scopes);
+  const first = def.declaredParameterTypes?.[0] ?? def.parameterTypes?.[0];
+  const spelling = first && extensionReceiverTypeWithGenerics(first);
+  const name = simpleName(def);
+  const owner = def.ownerId && scopes.defs.get(def.ownerId);
+  const scope = declaringScopes.get(def.nodeId);
+  if (!signature || !spelling || !name || !owner || !scope) return undefined;
+  const namespace = namespaceOfClass(owner);
+  const ownerKey = typeKey(owner);
+  if (!ownerKey) return undefined;
+  const resolved =
+    spelling === 'object'
+      ? undefined
+      : resolveNominalWorkspaceType(spelling, scope, namespace, scopes, types);
+  const receiverTypeKey = spelling === 'object' ? 'object' : resolved && typeKey(resolved);
+  return {
+    name,
+    candidate: {
+      def,
+      signature,
+      scope,
+      spelling: signature.parameters[0].type,
+      receiverTypeKey,
+      interfaceReceiver: resolved?.type === 'Interface',
+      namespace,
+      ownerKey,
+    },
+  };
+}
+
+function buildWorkspaceIndex(scopes: ScopeResolutionIndexes): ExtensionWorkspaceIndex {
+  const byName = new Map<string, ExtensionCandidate[]>();
+  const declaringScopes = owningScopes(scopes);
+  const types = workspaceTypeIndex(scopes);
+  for (const def of scopes.defs.byId.values()) {
+    const entry = toCandidate(def, scopes, declaringScopes, types);
+    if (entry === undefined) continue;
+    const bucket = byName.get(entry.name);
+    if (bucket === undefined) byName.set(entry.name, [entry.candidate]);
+    else bucket.push(entry.candidate);
+  }
+  return { byName, types, declaringScopes };
+}
+
+function extensionWorkspace(scopes: ScopeResolutionIndexes): ExtensionWorkspaceIndex {
+  let index = tables.get(scopes);
+  if (index === undefined) {
+    index = buildWorkspaceIndex(scopes);
+    tables.set(scopes, index);
+  }
+  return index;
+}
+
+function visibleNamespaces(scopeId: ScopeId, scopes: ScopeResolutionIndexes) {
+  const tiers = extensionLookupTiers(scopes);
+  const visited = new Set<ScopeId>();
+  let current: ScopeId | null = scopeId;
+  while (current !== null && !visited.has(current)) {
+    visited.add(current);
+    const found = tiers?.get(current);
+    if (found) return found;
+    current = scopes.scopeTree.getScope(current)?.parent ?? null;
+  }
+  return [];
+}
+
+/** C# has single class inheritance. The first occurrence is the shortest
+ * distance; retaining the full ancestor suffix at each hop would be quadratic. */
+function supertypeKeys(
+  owner: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  types: WorkspaceTypeIndex,
+): Map<string, number> {
+  const ranks = new Map<string, number>();
+  for (const part of partialPartsOf(owner, types)) {
+    for (const id of [part.nodeId, ...scopes.methodDispatch.mroFor(part.nodeId)]) {
+      const def = scopes.defs.get(id);
+      const key = def && typeKey(def);
+      if (key && !ranks.has(key)) ranks.set(key, ranks.size);
+    }
+  }
+  ranks.set('object', ranks.size);
+  return ranks;
+}
+
+function parameterTypeAt(parameters: readonly string[], index: number): string | undefined {
+  if (parameters.at(-1) !== 'params') return parameters[index];
+  const paramsIndex = parameters.length - 2;
+  if (index < paramsIndex) return parameters[index];
+  const arrayType = parameters[paramsIndex];
+  return arrayType?.endsWith('[]') === true ? arrayType.slice(0, -2) : undefined;
+}
+
+/** Whether the literals can fill the instance method's parameters. */
+function literalsFit(member: SymbolDefinition, site: ReferenceSite): boolean {
+  // `parameterTypes` drops nullability (`int` for `int?`), which decides
+  // whether `null` fits; the declared spelling keeps it.
+  const parameters = member.declaredParameterTypes ?? member.parameterTypes;
+  const argumentTypes = site.argumentTypes;
+  if (parameters === undefined || argumentTypes === undefined) return true;
+  return !argumentTypes.some((argumentType, index) => {
+    // A single null at the params slot can bind the normal array form.
+    if (
+      argumentType === 'null' &&
+      parameters.at(-1) === 'params' &&
+      argumentTypes.length === parameters.length - 1 &&
+      index === parameters.length - 2
+    )
+      return false;
+    const parameter = parameterTypeAt(parameters, index);
+    return parameter !== undefined && literalRulesOut(argumentType, parameter);
+  });
+}
+
+/** Whether `member` accepts the call: arity first, then no argument whose
+ *  literal type rules out its parameter. */
+function acceptsInstanceCall(member: SymbolDefinition, site: ReferenceSite): boolean {
+  if (
+    site.arity !== undefined &&
+    csharpArityCompatibility(member, { arity: site.arity }) === 'incompatible'
+  )
+    return false;
+  return literalsFit(member, site);
+}
+
+/** Whether `name` is a variable (local, parameter, or a typed field binding)
+ *  visible at `scopeId`, read from the scope chain's type bindings. */
+function isValueBinding(name: string, scopeId: ScopeId, scopes: ScopeResolutionIndexes): boolean {
+  const visited = new Set<ScopeId>();
+  let current: ScopeId | null = scopeId;
+  while (current !== null && !visited.has(current)) {
+    visited.add(current);
+    const scope = scopes.scopeTree.getScope(current);
+    if (scope?.typeBindings.has(name) === true) return true;
+    current = scope?.parent ?? null;
+  }
+  return false;
+}
+
+/** Whether the hook applies to this call site at all: an instance call with
+ *  an explicit receiver other than `base`. A receiver spelled like the type
+ *  (`Order.IsLarge()`) is a static call unless a variable of that name is in
+ *  scope: C# allows `Order Order = …; Order.IsLarge()` (the "Color Color"
+ *  case, §12.8.7.2), where the receiver is an instance. */
+function isInstanceReceiverCall(
+  ownerDef: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  if (site.kind !== 'call' || site.callForm === 'constructor') return false;
+  const receiverName = site.explicitReceiver?.name;
+  if (receiverName === undefined || receiverName === 'base') return false;
+  const ownerName = simpleName(ownerDef);
+  if (ownerName === undefined) return false;
+  return receiverName !== ownerName || isValueBinding(receiverName, site.inScope, scopes);
+}
+
+const NON_DELEGATE_TYPES = new Set(['Class', 'Struct', 'Record', 'Enum', 'Interface']);
+
+function isNonInvocableMember(
+  field: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  index: ExtensionWorkspaceIndex,
+): boolean {
+  if (scalarMemberOf(field, scopes) !== undefined) return true;
+  const spelling = memberTypeOf(field, scopes);
+  if (!spelling) return false;
+  const scope = index.declaringScopes.get(field.nodeId);
+  const owner = field.ownerId && scopes.defs.get(field.ownerId);
+  if (!scope || !owner) return false;
+  const resolved = resolveNominalWorkspaceType(
+    spelling,
+    scope,
+    namespaceOfClass(owner),
+    scopes,
+    index.types,
+  );
+  return resolved !== undefined && NON_DELEGATE_TYPES.has(resolved.type);
+}
+
+/** C# §12.8.10.3: extension invocation is tried only when ordinary member
+ *  lookup finds nothing applicable on the receiver type or its bases. A
+ *  method counts as applicable unless its arity or a literal argument type
+ *  rules it out (`Tag(string)` for `order.Tag(7)`); a field or property
+ *  counts only when it is invocable, and a derived non-invocable member hides
+ *  inherited invocable members of the same name. */
+function hasApplicableInstanceMember(
+  ownerDef: SymbolDefinition,
+  memberName: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  index: ExtensionWorkspaceIndex,
+): boolean {
+  const seenGroups = new Set<string>();
+  const levels: (readonly SymbolDefinition[])[] = [];
+  const pushDef = (def: SymbolDefinition | undefined) => {
+    if (!def) return;
+    const gk = partialGroupKey(def);
+    if (!gk || seenGroups.has(gk)) return;
+    seenGroups.add(gk);
+    levels.push(index.types.partialGroups.get(gk) ?? [def]);
+  };
+  const ownerParts = partialPartsOf(ownerDef, index.types);
+  pushDef(ownerDef);
+  for (const part of ownerParts) {
+    for (const ancestorId of scopes.methodDispatch.mroFor(part.nodeId)) {
+      pushDef(scopes.defs.get(ancestorId));
+    }
+  }
+  let fieldsHidden = false;
+  for (const parts of levels) {
+    let hasField = false;
+    if (!fieldsHidden) {
+      for (const part of parts) {
+        for (const field of model.fields.lookupAllByOwner(part.nodeId, memberName)) {
+          hasField = true;
+          if (!isNonInvocableMember(field, scopes, index)) return true;
+        }
+      }
+    }
+    if (hasField) return false;
+    let hasMethod = false;
+    for (const part of parts) {
+      for (const method of model.methods.lookupAllByOwner(part.nodeId, memberName)) {
+        hasMethod = true;
+        if (acceptsInstanceCall(method, site)) return true;
+      }
+    }
+    if (hasMethod) fieldsHidden = true;
+  }
+  return false;
+}
+
+interface ReceiverMatch {
+  fit: Fit;
+  rank: number;
+}
+interface RankedCandidate {
+  def: SymbolDefinition;
+  receiver: number;
+  types: readonly string[];
+  fit: Fit;
+}
+
+function constructedReceiverFit(formal: string, actual?: string): Fit {
+  if (!formal.includes('<')) return 'yes';
+  if (!actual?.includes('<')) return 'unknown';
+  const args = (type: string) => type.slice(type.indexOf('<')).replace(/\s/gu, '');
+  // Only keywords have scope-independent identity. A substituted generic base
+  // or an alias in either scope needs more evidence.
+  const a = args(actual);
+  const b = args(formal);
+  const builtinArgs =
+    /^<(?:bool|byte|sbyte|short|ushort|int|uint|long|ulong|float|double|decimal|char|string|object)>$/u;
+  if (!builtinArgs.test(a) || !builtinArgs.test(b)) return 'unknown';
+  return a === b ? 'yes' : 'no';
+}
+
+function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): ReceiverMatch {
+  const { ranks, owner, spelling } = call;
+  const key = candidate.receiverTypeKey;
+  if (!key) return { fit: 'unknown', rank: Infinity };
+  const rank = ranks.get(key);
+  if (rank === undefined)
+    return { fit: candidate.interfaceReceiver ? 'unknown' : 'no', rank: Infinity };
+  if (candidate.signature.byRefReceiver && !call.writableReceiver) return { fit: 'unknown', rank };
+  const value = valueTypeOf(owner, call.scopes);
+  if (key === 'object' && value === 'ref') return { fit: 'no', rank };
+  if (rank === 0 && value) {
+    if (!spelling) return { fit: 'unknown', rank };
+    if (candidate.spelling.endsWith('?') !== spelling.endsWith('?')) return { fit: 'no', rank };
+  }
+  const fit = constructedReceiverFit(candidate.spelling, rank === 0 ? spelling : undefined);
+  return { fit, rank };
+}
+
+interface CallEvidence {
+  args: readonly ExtensionArgument[];
+  scope: ScopeId;
+  path: string;
+  owner: SymbolDefinition;
+  spelling?: string;
+  writableReceiver: boolean;
+  ranks: ReadonlyMap<string, number>;
+  scopes: ScopeResolutionIndexes;
+}
+
+function checkCandidate(
+  candidate: ExtensionCandidate,
+  call: CallEvidence,
+): RankedCandidate | undefined {
+  const { signature, def } = candidate;
+  if (signature.fileLocal && def.filePath !== call.path) return undefined;
+  if (signature.privateMember && !insideOwner(def, call)) return undefined;
+  const receiver = receiverMatch(candidate, call);
+  if (receiver.fit === 'no') return undefined;
+  const generic = genericArguments(def, signature, call.args);
+  if (generic.fit === 'no') return undefined;
+  const { fit, types } = matchExtensionArguments(call.args, generic.params, {
+    caller: call.scope,
+    declaration: candidate.scope,
+    scopes: call.scopes,
+  });
+  if (fit === 'no') return undefined;
+  const eligible = receiver.fit === 'yes' && fit === 'yes' && generic.fit === 'yes';
+  return { def, types, receiver: receiver.rank, fit: eligible ? 'yes' : 'unknown' };
+}
+
+function insideOwner(def: SymbolDefinition, call: CallEvidence): boolean {
+  const owner = findEnclosingClassDef(call.scope, call.scopes);
+  const declaringOwner = def.ownerId && call.scopes.defs.get(def.ownerId);
+  const here = owner && typeKey(owner);
+  const there = declaringOwner && typeKey(declaringOwner);
+  return !!here && !!there && (here === there || here.startsWith(there + '.'));
+}
+
+/** A better receiver cannot compensate for a worse argument, or vice versa.
+ * Distinct conversion targets with tied costs have no proven preference. */
+function better(
+  a: RankedCandidate,
+  b: RankedCandidate,
+  args: readonly ExtensionArgument[],
+): boolean {
+  if (a.receiver > b.receiver) return false;
+  let improved = a.receiver < b.receiver;
+  for (const [i, arg] of args.entries()) {
+    const x = a.types[i];
+    const y = b.types[i];
+    if (x === y) continue;
+    if (csharpConversionRank(arg.type, x) >= csharpConversionRank(arg.type, y)) return false;
+    improved = true;
+  }
+  return improved;
+}
+
+function pickBetterConversion(
+  applicable: readonly RankedCandidate[],
+  args: readonly ExtensionArgument[],
+): ReceiverMemberResolution {
+  const winner = applicable.find(
+    (a) =>
+      a.fit === 'yes' &&
+      applicable.every((b) => a === b || (b.fit === 'yes' && better(a, b, args))),
+  );
+  if (winner) return { kind: 'resolved', definition: winner.def };
+  const kind = applicable.some((c) => c.fit === 'unknown') ? 'unknown' : 'ambiguous';
+  return {
+    kind,
+    candidateIds: applicable.map((c) => c.def.nodeId),
+    detail: `csharp-extension-method-${kind}`,
+  };
+}
+
+export function resolveCsharpExtensionMember(
+  ownerDef: SymbolDefinition,
+  memberName: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  const receiver = site.explicitReceiver;
+  if (!receiver || !isInstanceReceiverCall(ownerDef, site, scopes)) return undefined;
+  const index = extensionWorkspace(scopes);
+  const candidates = index.byName.get(memberName);
+  if (!candidates || hasApplicableInstanceMember(ownerDef, memberName, site, scopes, model, index))
+    return undefined;
+  const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  if (!path) return undefined;
+  const args = extensionArguments(scopes, path, site);
+  if (!args) return undefined;
+  const ref = findReceiverTypeBinding(site.inScope, receiver.name, scopes);
+  const spelling = ref?.declaredSpelling ?? ref?.rawName;
+  // Some type bindings project a collection to its element for chain lookup.
+  // That projection cannot supply an extension receiver for the collection itself.
+  if (!site.receiverChain && spelling && ref?.declaredSpelling) {
+    const written = extensionReceiverTypeName('this ' + spelling);
+    if (written !== simpleName(ownerDef)) return undefined;
+  }
+  const call: CallEvidence = {
+    args: actualArguments(args, site.inScope, scopes),
+    scope: site.inScope,
+    path,
+    owner: ownerDef,
+    spelling,
+    writableReceiver: !site.receiverChain && writableParameter(ref, path, scopes),
+    ranks: supertypeKeys(ownerDef, scopes, index.types),
+    scopes,
+  };
+  for (const tier of visibleNamespaces(site.inScope, scopes)) {
+    const matches = candidates
+      .filter((c) =>
+        tier.some((target) => target.path === (target.staticClass ? c.ownerKey : c.namespace)),
+      )
+      .map((c) => checkCandidate(c, call))
+      .filter((c): c is RankedCandidate => c !== undefined);
+    if (matches.length) return pickBetterConversion(matches, call.args);
+  }
+  return undefined;
+}
