@@ -26,6 +26,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import path from 'path';
+import { getLanguageFromFilename, SupportedLanguages } from 'gitnexus-shared';
 import { declaredExpressFour } from './express-route-version.js';
 import { createRequire } from 'node:module';
 import type Parser from 'tree-sitter';
@@ -711,7 +712,10 @@ async function loadWorkspacePackageSnapshot(
   };
   const directories = new Set<string>();
   for (const file of options.filePaths) {
-    if (/\.[jt]sx?$/i.test(file)) directories.add(path.posix.dirname(file));
+    // The extensions language detection gives JavaScript and TypeScript (`.mjs`, `.cts`, ...).
+    const language = getLanguageFromFilename(file);
+    if (language === SupportedLanguages.JavaScript || language === SupportedLanguages.TypeScript)
+      directories.add(path.posix.dirname(file));
   }
   for (const directory of directories) {
     packageBeyondScan(directory, capture);
