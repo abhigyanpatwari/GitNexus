@@ -94,12 +94,11 @@ export function phpSelfReturnType(
   ) {
     return isStaticMethod(method) ? undefined : 'receiver';
   }
-  return phpConstructionOrigin(value, owner, keyword, source);
+  return phpConstructionOrigin(value, keyword, source);
 }
 
 function phpConstructionOrigin(
   value: SyntaxNode,
-  owner: SyntaxNode,
   keyword: string,
   source: string,
 ): MethodResultOrigin | undefined {
@@ -107,13 +106,10 @@ function phpConstructionOrigin(
   const name = value.firstNamedChild;
   if (name?.type !== 'name' || !isPhpKeyword(name, source)) return undefined;
   if (name.text.toLowerCase() === 'static') return 'receiver';
-  // In a trait `new self` constructs the class that directly used the trait.
-  // The lexical owner recorded on the declaration is the trait itself.
-  return keyword === 'self' &&
-    name.text.toLowerCase() === 'self' &&
-    owner.type !== 'trait_declaration'
-    ? 'declaring-type'
-    : undefined;
+  // The class `new self` constructs is the one that declares the method; in a
+  // trait, the class that uses it, which the call's receiver decides
+  // (`phpDeclaringSelf`).
+  return keyword === 'self' && name.text.toLowerCase() === 'self' ? 'declaring-type' : undefined;
 }
 
 /**

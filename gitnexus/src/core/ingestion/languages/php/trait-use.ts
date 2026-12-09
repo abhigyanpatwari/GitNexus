@@ -1,3 +1,5 @@
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+
 /**
  * Collect the transitive closure of traits reachable from the seed set.
  * BFS over `directTraitUse` until fixpoint. The `seen` set guards against
@@ -60,4 +62,23 @@ export function phpTraitUsers(mro: object, traitId: string): readonly string[] {
   byTrait.set(traitId, users);
   traitUsersByMro.set(mro, byTrait);
   return users;
+}
+
+/**
+ * The class `new self` constructs in a method declared by `declaringId` when the
+ * call goes through `receiverId`. A class method names its own class. A trait
+ * method is copied into each class that uses it, and `self` there is that
+ * class: the first one on the receiver's `extends` chain that composes the trait
+ * (a subclass that does not use the trait again gets its parent's copy).
+ * `undefined` when no such class is known, as for a receiver typed as the trait.
+ */
+export function phpDeclaringSelf(
+  declaringId: string,
+  receiverId: string,
+  indexes: ScopeResolutionIndexes,
+): string | undefined {
+  if (indexes.defs.get(declaringId)?.type !== 'Trait') return declaringId;
+  const dispatch = indexes.methodDispatch;
+  const chain = [receiverId, ...(dispatch.extendsOnlyMroFor?.(receiverId) ?? [])];
+  return chain.find((id) => phpComposedTraits(dispatch.mroByOwnerDefId, id)?.includes(declaringId));
 }

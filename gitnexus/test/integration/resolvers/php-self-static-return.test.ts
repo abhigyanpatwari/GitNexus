@@ -500,6 +500,7 @@ function spacedStatic() { $c = new Unicode; return $c->prefix()->tag(); }
     ['selfClone', 'Sub'],
     ['selfThis', 'Sub'],
     ['selfNew', 'Owner'],
+    ['traitSelf', 'Owner'],
     ['typedMatch', 'Arguments'],
     ['unionString', 'Arguments'],
     ['unionInt', 'Arguments'],
@@ -827,6 +828,62 @@ function classConstant(Query $q): string { return $q->where(Query::class)->run()
     'classConstant',
   ])('%s does not establish the chain', (caller) => {
     expect(runTargets(caller)).toEqual([]);
+  });
+});
+
+// php 8.6: `new self` in a trait method constructs the class that uses the
+// trait, whichever subclass the call goes through: `(new Sub)->inst()` is an
+// Owner, `(new Leaf)->inst()` a Mid (the nearest class on the chain that uses
+// the trait; Mid uses it again), and `(new Wrapped)->inst()` a Wrapped (the trait
+// reaches it through `Wrapper`). On the trait's own `$this` no single class is
+// known, so the result is left untyped.
+describe('PHP trait `new self` through the using class', () => {
+  const result = useFixture('php-trait-new-self', {
+    'src/Build.php': `<?php
+namespace App;
+
+trait Build {
+    function inst(): self { return new self(); }
+    function late(): static { return new static(); }
+    function viaThis() { return $this->inst()->tag(); }
+}
+class Owner { use Build; function tag() { return __METHOD__; } }
+class Sub extends Owner { function tag() { return __METHOD__; } }
+class Other { use Build; function tag() { return __METHOD__; } }
+class Mid extends Owner { use Build; function tag() { return __METHOD__; } }
+class Leaf extends Mid { function tag() { return __METHOD__; } }
+trait Wrapper { use Build; }
+class Wrapped { use Wrapper; function tag() { return __METHOD__; } }
+
+function viaOwner() { $c = new Owner; return $c->inst()->tag(); }
+function viaSub() { $c = new Sub; return $c->inst()->tag(); }
+function viaOther() { $c = new Other; return $c->inst()->tag(); }
+function viaMid() { $c = new Mid; return $c->inst()->tag(); }
+function viaLeaf() { $c = new Leaf; return $c->inst()->tag(); }
+function viaWrapped() { $c = new Wrapped; return $c->inst()->tag(); }
+function viaSubLate() { $c = new Sub; return $c->late()->tag(); }
+`,
+  });
+
+  const tagTargets = (caller: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.rel.targetId.includes('.tag#'))
+      .map((c) => c.rel.targetId);
+
+  it.each([
+    ['viaOwner', 'Owner'],
+    ['viaSub', 'Owner'],
+    ['viaOther', 'Other'],
+    ['viaMid', 'Mid'],
+    ['viaLeaf', 'Mid'],
+    ['viaWrapped', 'Wrapped'],
+    ['viaSubLate', 'Sub'],
+  ])('%s dispatches to %s::tag', (caller, owner) => {
+    expect(tagTargets(caller)).toEqual([`Method:src/Build.php:${owner}.tag#0`]);
+  });
+
+  it('declines on the trait itself, which several classes use', () => {
+    expect(tagTargets('viaThis')).toEqual([]);
   });
 });
 

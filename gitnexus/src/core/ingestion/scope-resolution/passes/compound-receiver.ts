@@ -20,7 +20,7 @@
  * either don't trigger the call branch or skip this pass entirely.
  */
 
-import type { MethodResultLookup } from './inferred-method-results.js';
+import { declaringTypeOf, type MethodResultLookup } from './inferred-method-results.js';
 import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
 import type { Range, Scope, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ElementAccessRoute, ScopeResolver } from '../contract/scope-resolver.js';
@@ -851,8 +851,8 @@ function inferredMemberResult(
     if (methods.length !== 1) return undefined;
     const origin = originFor(methods[0].def, memberName);
     if (!origin) return undefined;
-    const def = origin === 'receiver' ? owner : scopes.defs.get(ownerId);
-    return { def, declaredType: def?.qualifiedName };
+    const def = origin === 'receiver' ? owner : declaringTypeOf(scopes, ownerId, owner.nodeId);
+    return def && { def, declaredType: def.qualifiedName };
   }
   return undefined;
 }
@@ -949,7 +949,14 @@ function typeOfMemberOnClass(
       };
     }
   }
-  const def = inferredMethodCallResult(owner, memberName, ownerChain, index, inferredResult);
+  const def = inferredMethodCallResult(
+    owner,
+    memberName,
+    ownerChain,
+    scopes,
+    index,
+    inferredResult,
+  );
   return def && { def, declaredType: undefined, declaredAtScope: undefined };
 }
 
@@ -1748,6 +1755,7 @@ export function resolveCompoundReceiverClass(
         objClass,
         methodName,
         ownerChain,
+        scopes,
         index,
         inferredResultOnValue(objExpr, objIsClassConstant, inScope, scopes, options),
       );
@@ -2094,6 +2102,7 @@ function inferredMethodCallResult(
   receiver: SymbolDefinition,
   methodName: string,
   ownerChain: readonly string[],
+  scopes: ScopeResolutionIndexes,
   index: WorkspaceResolutionIndex,
   lookup: MethodResultLookup | undefined,
 ): SymbolDefinition | undefined {
@@ -2106,9 +2115,7 @@ function inferredMethodCallResult(
     if (member?.type !== 'Method') return undefined;
     const origin = lookup(member, methodName);
     if (origin === 'receiver') return receiver;
-    if (origin === 'declaring-type') {
-      return ownerScope?.ownedDefs.find((def) => def.nodeId === ownerId);
-    }
+    if (origin === 'declaring-type') return declaringTypeOf(scopes, ownerId, receiver.nodeId);
     return undefined;
   }
   return undefined;

@@ -31,6 +31,34 @@ export function registerInferredMethodResult(
   methods.set(methodId, { origin, acceptsCall });
 }
 
+/**
+ * Which class a `declaring-type` result names for a method found on the owner
+ * `declaringId` when the call goes through `receiverId`. A declaring owner that
+ * is only copied into the classes that use it (a trait) names a different
+ * class for each receiver; `undefined` declines the result.
+ */
+export type DeclaringTypeResolver = (declaringId: string, receiverId: string) => string | undefined;
+
+const declaringTypeResolvers = new WeakMap<ScopeResolutionIndexes, DeclaringTypeResolver>();
+
+export function registerDeclaringTypeResolver(
+  scopes: ScopeResolutionIndexes,
+  resolver: DeclaringTypeResolver,
+): void {
+  declaringTypeResolvers.set(scopes, resolver);
+}
+
+/** The class a `declaring-type` result names: the declaring owner itself unless a provider says otherwise. */
+export function declaringTypeOf(
+  scopes: ScopeResolutionIndexes,
+  declaringId: string,
+  receiverId: string,
+): SymbolDefinition | undefined {
+  const resolver = declaringTypeResolvers.get(scopes);
+  const id = resolver ? resolver(declaringId, receiverId) : declaringId;
+  return id === undefined ? undefined : scopes.defs.get(id);
+}
+
 // A provider that read the syntax proves which call produces a receiver whose first token is
 // not the first token of its chain (grouping): `outer call range -> head call range`, per file.
 const headsByWorkspace = new WeakMap<ScopeResolutionIndexes, Map<string, Range>>();

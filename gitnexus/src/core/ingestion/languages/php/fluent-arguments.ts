@@ -2,11 +2,13 @@ import type { ParsedFile, Range, ReferenceSite } from 'gitnexus-shared';
 import type { ParameterInfo } from '../../method-types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
+  registerDeclaringTypeResolver,
   registerInferredMethodResult,
   registerReceiverHead,
   type MethodResultOrigin,
 } from '../../scope-resolution/passes/inferred-method-results.js';
 import { phpMemberIsAccessible } from './member-visibility.js';
+import { phpDeclaringSelf } from './trait-use.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 
 type Formal = Pick<ParameterInfo, 'name' | 'isOptional' | 'isVariadic' | 'rawType'>;
@@ -41,6 +43,9 @@ export function indexPhpFluentArguments(
   indexes: ScopeResolutionIndexes,
 ): void {
   const namedByFile = new Map<string, PhpFluentArguments['named']>();
+  registerDeclaringTypeResolver(indexes, (declaringId, receiverId) =>
+    phpDeclaringSelf(declaringId, receiverId, indexes),
+  );
   for (const file of files) {
     const facts = file.captureSideChannel as PhpFluentArguments | undefined;
     if (!facts) continue;
