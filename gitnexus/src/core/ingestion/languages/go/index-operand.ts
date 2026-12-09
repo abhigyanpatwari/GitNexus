@@ -34,7 +34,8 @@ const FLOAT64_OVERFLOW = (1n << 1024n) - (1n << 970n);
 /** Preserve exact integrality and the overflow thresholds of Go's real and complex key types. */
 function integralFloat(text: string): bigint | undefined {
   const hex = text.startsWith('0x');
-  const [mantissa, exponent = '0'] = (hex ? text.slice(2) : text).split(hex ? 'p' : 'e');
+  const unsignedSpelling = hex ? text.slice(2) : text;
+  const [mantissa, exponent = '0'] = unsignedSpelling.split(hex ? 'p' : 'e');
   const [whole, fraction = ''] = mantissa.split('.');
   const digits = BigInt((hex ? '0x' : '') + whole + fraction);
   if (digits === 0n) return 0n;
@@ -255,7 +256,11 @@ export function boundGoIndex(via: IndexRoute): IndexRoute {
     declaredAtScope: ctx.scope,
     lookupPosition: ctx.position,
   });
-  return { ...rebound, rejectOperand: via.rejectOperand };
+  return {
+    ...rebound,
+    rejectOperand: via.rejectOperand,
+    markMemberlessElement: via.markMemberlessElement,
+  };
 }
 
 function permitsGoMapOperand(

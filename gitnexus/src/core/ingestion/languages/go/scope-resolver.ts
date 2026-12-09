@@ -78,6 +78,7 @@ export const goScopeResolver: ScopeResolver = {
   // element is returned STILL DECORATED (`*User`) — the index step looks it up
   // through `stripTypePreservingDecoration` above, so the pointer resolves.
   elementTypeOf: goContainerElement,
+  indexValidationElementType: goContainerElement,
 
   buildMro: (graph, parsedFiles, nodeLookup) =>
     buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),

@@ -76,7 +76,9 @@ function indexedGoAlias(name: string, via: IndexRoute) {
 function indexedGoScalar(name: string, via: IndexRoute, pointer: boolean): string | undefined {
   const known = goIndexType(name, via, 'key');
   if (!known) return;
-  if (!pointer && known.kind === 'scalar' && known.base === 'string')
-    return permitsGoIndex(via) ? 'uint8' : via.rejectOperand?.();
-  return via.rejectOperand?.();
+  if (pointer || known.kind !== 'scalar' || known.base !== 'string' || !permitsGoIndex(via))
+    return via.rejectOperand?.();
+  // String indexing returns the predeclared byte type, whose method set is empty.
+  if (via.operand) via.markMemberlessElement?.();
+  return 'uint8';
 }

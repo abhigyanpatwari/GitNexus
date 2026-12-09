@@ -1,12 +1,12 @@
-import type {
-  IndexOperand,
-  NameClaimResult,
-  Scope,
-  ScopeId,
-  SourcePosition,
-  TypeRef,
+import {
+  rangesOverlap,
+  type IndexOperand,
+  type NameClaimResult,
+  type Scope,
+  type ScopeId,
+  type SourcePosition,
+  type TypeRef,
 } from 'gitnexus-shared';
-import { rangesOverlap } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   hasRejectedIndexOperand,
@@ -19,6 +19,15 @@ import { bindsTypeParameter, lookupNameClaim, namesAtScope } from '../scope/walk
 /** One receiver attempt owns this flag across all its index steps. */
 export class IndexOperandCheck {
   rejected: boolean;
+  private memberlessElement = false;
+
+  get blocksMemberLookup(): boolean {
+    return this.rejected || this.memberlessElement;
+  }
+
+  markMemberlessElement = (): void => {
+    this.memberlessElement = true;
+  };
 
   private constructor(chain: DecodedReceiverChain) {
     this.rejected = hasRejectedIndexOperand(chain);
@@ -188,6 +197,8 @@ export function indexAccessRoute(
     operand: evidence,
     untypedBinding,
     rejectOperand: check?.rejectOperand,
+    markMemberlessElement:
+      includeUnknownContext && check?.rejectOperand ? check.markMemberlessElement : undefined,
     operandChecked: check && check.rejectOperand === undefined,
     declarationContext: {
       scope: container.declaredAtScope ?? site.inScope,

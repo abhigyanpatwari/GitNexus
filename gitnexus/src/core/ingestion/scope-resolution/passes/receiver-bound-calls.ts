@@ -306,7 +306,7 @@ function resolveSiteReceiver(input: SiteReceiverInput): TypedCompoundReceiver | 
         onNameFallback: undefined,
         validatingIndexOperands: true,
       });
-    if (check.rejected) return undefined;
+    if (check.blocksMemberLookup) return undefined;
     check.finishValidation();
   }
   if (!usesProducer)
@@ -2438,7 +2438,7 @@ function emitReceiverBoundCallsInPass(
           usesProducer: producer !== undefined,
           returned,
         });
-        if (indexOperandCheck?.rejected) {
+        if (indexOperandCheck?.blocksMemberLookup) {
           // Other members and producer calls can start at the same position.
           handledSites.add(rejectedIndexSiteKey(siteKey, site));
           options.recordResolutionOutcome?.(

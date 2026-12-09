@@ -376,6 +376,8 @@ export type ElementAccessRoute =
       readonly kind: 'index';
       /** Record a proven invalid operand so later name lookups skip this reference. */
       readonly rejectOperand?: () => undefined;
+      /** The indexed value has an empty member set. A named lookup on that value cannot bind. */
+      readonly markMemberlessElement?: () => void;
       /** An independent walk already checked the operand using established
        * container types. A candidate from a heuristic cannot reject it again. */
       readonly operandChecked?: boolean;
