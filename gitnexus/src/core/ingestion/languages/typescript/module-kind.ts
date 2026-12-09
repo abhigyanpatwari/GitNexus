@@ -13,6 +13,9 @@ import type { IndexSignatures } from './index-signatures.js';
 
 type CaptureEmitter = NonNullable<LanguageProvider['emitScopeCaptures']>;
 
+/** A truthy or optional access excludes both nullish values. A strict null check excludes only null. */
+export type ParamAccessGuard = true | 'null';
+
 type DeclarationScope = {
   kind: 'typescript-declarations';
   commonJs: boolean;
@@ -21,6 +24,8 @@ type DeclarationScope = {
   scriptNames?: string[];
   containsJsx?: boolean;
   referencePaths?: string[];
+  safeParamAccesses?: Record<string, ParamAccessGuard>;
+  paramDefaultSteps?: Record<string, number[]>;
   callArguments?: CallEvidence;
   enumValues?: EnumValues;
   indexSignatures?: IndexSignatures;
@@ -57,6 +62,18 @@ function ensureDeclarationScope(entry: PendingDeclarations): DeclarationScope {
 
 function pendingDeclarations(filePath: string): DeclarationScope | undefined {
   if (pending?.filePath === filePath) return ensureDeclarationScope(pending);
+}
+
+export function recordParamGuards(
+  filePath: string,
+  sites: Record<string, ParamAccessGuard>,
+  defaults: Record<string, number[]>,
+): void {
+  const scope = pendingDeclarations(filePath);
+  if (scope) {
+    scope.safeParamAccesses = sites;
+    scope.paramDefaultSteps = defaults;
+  }
 }
 
 /** An import-bearing .ts file may emit a Node wrapper under its project's module setting. */

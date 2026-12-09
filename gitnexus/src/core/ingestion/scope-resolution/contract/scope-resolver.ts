@@ -312,6 +312,7 @@ import { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js'
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ConversionRankFn } from '../passes/overload-narrowing.js';
 import type { HeritageTypeArgumentSink } from '../utils/generic-instantiation.js';
+import type { TypeReferenceSuppressionReason } from '../resolution-outcome.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
 
 /** A LinearizeStrategy receives the full ancestor map so C3-style
@@ -326,6 +327,15 @@ export type LinearizeStrategy = (
 
 /** Result of `ScopeResolver.arityCompatibility` — mirrors `RegistryProviders.arityCompatibility`. */
 export type ArityVerdict = 'compatible' | 'unknown' | 'incompatible';
+
+/** Authoritative binding or refusal for a provider-owned type-reference site. */
+export type TypeReferenceBinding =
+  | { readonly definition: SymbolDefinition }
+  | {
+      readonly reason: TypeReferenceSuppressionReason;
+      readonly detail: string;
+      readonly candidateIds?: readonly string[];
+    };
 
 export type ReceiverMemberResolution =
   | { readonly kind: 'resolved'; readonly definition: SymbolDefinition }
@@ -935,6 +945,14 @@ export interface ScopeResolver {
       readonly resolutionConfig?: unknown;
     },
   ) => void;
+
+  /** Bind selected type references after workspace scopes and imports are finalized.
+   * Other sites continue through the ordinary type registry. */
+  readonly bindTypeReferences?: (
+    files: readonly ParsedFile[],
+    scopes: ScopeResolutionIndexes,
+    resolutionConfig: unknown,
+  ) => ReadonlyMap<ReferenceSite, TypeReferenceBinding>;
 
   /**
    * Recognize a `super(...)`-style receiver text. Python returns
@@ -2077,7 +2095,15 @@ export interface ScopeResolver {
   /** Suppress all receiver dispatch when a captured type cannot prove its
    * runtime binding. Runs before compound and simple receiver lookup; the
    * caller records a receiver-unresolved outcome. */
-  readonly suppressReceiverLookup?: (typeRef: TypeRef) => boolean;
+  readonly suppressReceiverLookup?: (
+    typeRef: TypeRef,
+    context: {
+      readonly site: ReferenceSite;
+      readonly parsed: ParsedFile;
+      readonly scopes: ScopeResolutionIndexes;
+      readonly index: WorkspaceResolutionIndex;
+    },
+  ) => boolean;
 
   /**
    * True when a WRITE site is the language's module-export DECLARATION written

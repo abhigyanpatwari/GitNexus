@@ -648,7 +648,8 @@ export function findReceiverTypeBinding(
  * Deliberately narrow. Returns `undefined` when the owning scope also carries
  * a type, a value binding or an import for the name (those are answers, not
  * stops), and when explicit name claims decide the name: claims are the
- * provider's own ownership model and govern instead of `lexicalNames`.
+ * provider's own ownership model. An explicit parameter claim is compatible
+ * with the same untyped lexical binder when it selected no value or type.
  * `scope.bindings` is never read as a binder signal on its own, because it
  * also holds imports, classes and functions.
  */
@@ -669,7 +670,7 @@ export function findUntypedReceiverBinder(
     scope === undefined ||
     (claim.status !== 'blocked' && !localCallable) ||
     claim.typeBinding !== undefined ||
-    claim.claims.length > 0 ||
+    claim.claims.some((entry) => entry.kind !== 'binding' || !entry.isParameter) ||
     (claim.bindings.length > 0 && !localCallable) ||
     claim.imports.length > 0 ||
     scope.lexicalNames?.has(receiverName) !== true
