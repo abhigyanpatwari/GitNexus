@@ -43,9 +43,11 @@ import { isPythonGlobalDeclaration, pythonFunctionDefinitionLabel } from './simp
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { applyPythonLexicalBindings } from './lexical-bindings.js';
+import { pythonCallShapeOf } from './call-binding.js';
 import { isPythonTypeAnnotation, pythonAttributeAccessKinds } from './attribute-references.js';
 import {
   beginPythonSubtypeDispatchCapture,
+  recordPythonKeywordCall,
   recordPythonSimplePositionalCall,
   recordPythonSubtypeMethodShape,
   recordPythonUnionClass,
@@ -441,14 +443,11 @@ function recordPythonSubtypeCallShape(
   const args = argumentList.namedChildren.filter(
     (child): child is SyntaxNode => child !== null && child.type !== 'comment',
   );
-  if (
-    args.some(
-      (arg) =>
-        arg.type === 'list_splat' ||
-        arg.type === 'dictionary_splat' ||
-        arg.type === 'keyword_argument',
-    )
-  ) {
+  if (args.some((arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat')) return;
+  if (args.some((arg) => arg.type === 'keyword_argument')) {
+    // Keywords stay out of the positional-only evidence; only union argument binding reads them.
+    const shape = pythonCallShapeOf(callNode);
+    if (shape !== undefined) recordPythonKeywordCall(filePath, callNode, shape, mapLine);
     return;
   }
 

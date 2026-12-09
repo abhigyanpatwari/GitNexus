@@ -7,6 +7,7 @@ import {
   collectPythonSubtypeDispatchSideChannel,
 } from '../../../../src/core/ingestion/languages/python/subtype-dispatch.js';
 import { pythonMissingReceiverSubtypeCandidateCompatibility } from '../../../../src/core/ingestion/languages/python/scope-resolver.js';
+import { pythonCallBindsToMember } from '../../../../src/core/ingestion/languages/python/subtype-dispatch.js';
 
 const callerSource = [
   'class Caller:',
@@ -124,6 +125,84 @@ describe('Python missing-member subtype argument shapes', () => {
       pythonMissingReceiverSubtypeCandidateCompatibility('caller.py', tooFewSite, candidate(2)),
       pythonMissingReceiverSubtypeCandidateCompatibility('caller.py', tooManySite, candidate(2)),
     ]).toEqual(fresh);
+  });
+
+  it('binds keyword calls to the candidate signature across capture snapshot restore', () => {
+    emitPythonScopeCaptures(callerSource, 'caller.py');
+    emitPythonScopeCaptures(targetSource, 'targets.py');
+    const callerSnapshot = collectPythonSubtypeDispatchSideChannel('caller.py');
+    const targetSnapshot = collectPythonSubtypeDispatchSideChannel('targets.py');
+    expect(callerSnapshot?.keywordCalls).toEqual([[5, 15, 0, ['value']]]);
+    expect(() => structuredClone([callerSnapshot, targetSnapshot])).not.toThrow();
+
+    // Worker, KeywordOnly, PositionalOnly, RequiredKeywordOnly: `target` at lines 2, 5, 8, 11.
+    const verdicts = () =>
+      [
+        [keywordSite, 2],
+        [keywordSite, 5],
+        [keywordSite, 8],
+        [keywordSite, 11],
+        [positionalSite, 2],
+        [positionalSite, 5],
+        [tooFewSite, 2],
+        [tooFewSite, 11],
+      ].map(([site, line]) => pythonCallBindsToMember('caller.py', site as never, candidate(line)));
+    const expected = [
+      'compatible',
+      'compatible',
+      'incompatible',
+      'incompatible',
+      'compatible',
+      'incompatible',
+      'incompatible',
+      'incompatible',
+    ];
+    expect(verdicts()).toEqual(expected);
+
+    beginPythonSubtypeDispatchCapture('caller.py');
+    beginPythonSubtypeDispatchCapture('targets.py');
+    expect(verdicts()).toEqual(Array(8).fill('unknown'));
+    for (const [filePath, captureSideChannel] of [
+      ['caller.py', callerSnapshot],
+      ['targets.py', targetSnapshot],
+    ] as const) {
+      applyPythonSubtypeDispatchSideChannel({ filePath, captureSideChannel } as ParsedFile);
+    }
+    expect(verdicts()).toEqual(expected);
+  });
+
+  it('ignores malformed keyword call and signature entries on restore', () => {
+    beginPythonSubtypeDispatchCapture('caller.py');
+    beginPythonSubtypeDispatchCapture('targets.py');
+    const valid = { params: [['value', 1, 1]], varArgs: false, varKeywords: false };
+    const junk = ['x', null, [5, 15, 'one', ['value']], [5, 15, 0, [1]], [0, 0, 0, []]];
+    const sideChannel = (extra: Record<string, unknown>) =>
+      ({
+        kind: 'python-subtype-dispatch',
+        simplePositionalCalls: [],
+        positionalCapacities: [],
+        ...extra,
+      }) as never;
+    applyPythonSubtypeDispatchSideChannel({
+      filePath: 'caller.py',
+      captureSideChannel: sideChannel({ keywordCalls: junk }),
+    } as ParsedFile);
+    applyPythonSubtypeDispatchSideChannel({
+      filePath: 'targets.py',
+      captureSideChannel: sideChannel({
+        signatures: [
+          [2, 4, { params: 'value', varArgs: false, varKeywords: false }],
+          [2, 4, { params: [['value', 7, 1]], varArgs: false, varKeywords: false }],
+          [2, 4, valid],
+        ],
+      }),
+    } as ParsedFile);
+    expect(pythonCallBindsToMember('caller.py', keywordSite, candidate(2))).toBe('unknown');
+    applyPythonSubtypeDispatchSideChannel({
+      filePath: 'caller.py',
+      captureSideChannel: sideChannel({ keywordCalls: [[5, 15, 0, ['value']]] }),
+    } as ParsedFile);
+    expect(pythonCallBindsToMember('caller.py', keywordSite, candidate(2))).toBe('compatible');
   });
 
   it('records notebook side-channel facts in remapped source coordinates', () => {

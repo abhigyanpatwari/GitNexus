@@ -3114,6 +3114,18 @@ describe('Python union receiver resolution', () => {
     },
   );
 
+  // keywords.py: python3.13 `inspect.signature(member).bind(...)` accepts every
+  // `binds_*` call (positional, keyword, keyword-only, defaults, *args, **kwargs)
+  // and raises TypeError for every `refused_*` call.
+  it('binds keyword and variadic calls the way the interpreter binds them', () => {
+    const linked = (name: string) => callsFrom(name).map((c) => c.rel.targetId);
+    const bound = Array.from({ length: 24 }, (_, i) => linked(`binds_${i}`));
+    expect(bound.filter((targets) => targets.length === 1)).toHaveLength(24);
+    expect(bound.flat().every((id) => id.includes('keywords.py:Base.m'))).toBe(true);
+    const refused = Array.from({ length: 33 }, (_, i) => linked(`refused_${i}`));
+    expect(refused.filter((targets) => targets.length === 0)).toHaveLength(33);
+  });
+
   it('leaves the call unbound when the arms reach different declarations', () => {
     expect(callsFrom('param_different_owners')).toEqual([]);
   });

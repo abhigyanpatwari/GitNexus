@@ -35,6 +35,7 @@ import {
 } from './index.js';
 import {
   registerPythonImplicitMethodResults,
+  pythonCallBindsToMember,
   pythonSubtypeCallPositionalCount,
   pythonSubtypePositionalCapacity,
 } from './subtype-dispatch.js';
@@ -179,11 +180,7 @@ const pythonScopeResolver: ScopeResolver = {
     return {
       arms,
       acceptsMember: (candidate) =>
-        pythonMissingReceiverSubtypeCandidateCompatibility(
-          context.callerFile,
-          context.site,
-          candidate,
-        ) === 'compatible',
+        pythonCallBindsToMember(context.callerFile, context.site, candidate) === 'compatible',
     };
   },
 

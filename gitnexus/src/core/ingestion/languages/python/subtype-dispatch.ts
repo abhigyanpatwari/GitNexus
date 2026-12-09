@@ -9,10 +9,27 @@ import {
   pythonImplicitSelfReturnClassName,
   isPythonStaticLikeMethod,
 } from './receiver-binding.js';
+import {
+  KEYWORD_ONLY,
+  POSITIONAL_ONLY,
+  POSITIONAL_OR_KEYWORD,
+  pythonCallBinds,
+  pythonSignatureOf,
+  type PythonCallShape,
+  type PythonParameterTuple,
+  type PythonSignature,
+} from './call-binding.js';
 
 type PositionTuple = readonly [line: number, column: number];
 type CallShapeTuple = readonly [line: number, column: number, positionalCount: number];
 type CapacityTuple = readonly [line: number, column: number, capacity: number];
+type KeywordCallTuple = readonly [
+  line: number,
+  column: number,
+  positionalCount: number,
+  keywords: readonly string[],
+];
+type SignatureTuple = readonly [line: number, column: number, signature: PythonSignature];
 type LineMapper = (line: number) => number;
 
 /**
@@ -27,6 +44,9 @@ export interface PythonSubtypeDispatchSideChannel {
   readonly memberPositionalCalls?: readonly CallShapeTuple[];
   readonly receiverReturnMethods?: readonly PositionTuple[];
   readonly positionalCapacities: readonly CapacityTuple[];
+  /** Calls that pass keywords. A call that passes none is in `simplePositionalCalls`. */
+  readonly keywordCalls?: readonly KeywordCallTuple[];
+  readonly signatures?: readonly SignatureTuple[];
 }
 
 const ordinaryClassesByFile = new Map<string, Set<string>>();
@@ -34,6 +54,8 @@ const simplePositionalCallsByFile = new Map<string, Map<string, number>>();
 const memberPositionalCallsByFile = new Map<string, Map<string, number>>();
 const receiverReturnMethodsByFile = new Map<string, Set<string>>();
 const positionalCapacitiesByFile = new Map<string, Map<string, number>>();
+const keywordCallsByFile = new Map<string, Map<string, PythonCallShape>>();
+const signaturesByFile = new Map<string, Map<string, PythonSignature>>();
 
 /** Shared by every Python capture side channel so capture and replay key
  * positions identically. */
@@ -51,6 +73,8 @@ export function beginPythonSubtypeDispatchCapture(filePath: string): void {
   memberPositionalCallsByFile.delete(filePath);
   receiverReturnMethodsByFile.delete(filePath);
   positionalCapacitiesByFile.delete(filePath);
+  keywordCallsByFile.delete(filePath);
+  signaturesByFile.delete(filePath);
 }
 
 /** Only simple class declarations supply evidence for the builtin union operator. */
@@ -105,6 +129,26 @@ export function recordPythonSimplePositionalCall(
   record(simplePositionalCallsByFile, callNode);
   // Chained calls can start at the same column. Each selector has its own position.
   if (selector) record(memberPositionalCallsByFile, selector);
+}
+
+function recordFor<T>(files: Map<string, Map<string, T>>, filePath: string, key: string, value: T) {
+  let entries = files.get(filePath);
+  if (entries === undefined) {
+    entries = new Map();
+    files.set(filePath, entries);
+  }
+  entries.set(key, value);
+}
+
+/** Record a call that passes keyword arguments, for the union receiver's argument binding. */
+export function recordPythonKeywordCall(
+  filePath: string,
+  callNode: SyntaxNode,
+  shape: PythonCallShape,
+  mapLine?: LineMapper,
+): void {
+  const [line, column] = nodePosition(callNode, mapLine);
+  recordFor(keywordCallsByFile, filePath, positionKey(line, column), shape);
 }
 
 function parameterBindingNode(parameter: SyntaxNode): SyntaxNode {
@@ -192,6 +236,10 @@ export function recordPythonSubtypeMethodShape(
     }
     methods.add(positionKey(line, column));
   }
+  const signature = pythonSignatureOf(fnNode);
+  if (signature !== undefined) {
+    recordFor(signaturesByFile, filePath, positionKey(line, column), signature);
+  }
   const capacity = positionalCapacity(fnNode);
   if (capacity === undefined) return;
   let capacities = positionalCapacitiesByFile.get(filePath);
@@ -233,11 +281,23 @@ export function collectPythonSubtypeDispatchSideChannel(
     const position = parsePositionKey(key);
     if (position) ordinaryClasses.push(position);
   }
+  const keywordCalls: KeywordCallTuple[] = [];
+  for (const [key, shape] of keywordCallsByFile.get(filePath) ?? []) {
+    const position = parsePositionKey(key);
+    if (position) keywordCalls.push([...position, shape.positional, shape.keywords]);
+  }
+  const signatures: SignatureTuple[] = [];
+  for (const [key, signature] of signaturesByFile.get(filePath) ?? []) {
+    const position = parsePositionKey(key);
+    if (position) signatures.push([...position, signature]);
+  }
   if (
     !callSites.length &&
     !capacities.length &&
     !receiverReturnMethods.length &&
-    !ordinaryClasses.length
+    !ordinaryClasses.length &&
+    !keywordCalls.length &&
+    !signatures.length
   )
     return undefined;
   return {
@@ -247,6 +307,8 @@ export function collectPythonSubtypeDispatchSideChannel(
     ...(receiverReturnMethods.length ? { receiverReturnMethods } : {}),
     ...(memberCalls.length > 0 ? { memberPositionalCalls: memberCalls } : {}),
     positionalCapacities: capacities,
+    ...(keywordCalls.length > 0 ? { keywordCalls } : {}),
+    ...(signatures.length > 0 ? { signatures } : {}),
   };
 }
 
@@ -299,6 +361,59 @@ export function applyPythonSubtypeDispatchSideChannel(parsed: ParsedFile): void 
     if (methods.size) receiverReturnMethodsByFile.set(parsed.filePath, methods);
   }
   restoreCounts(data.positionalCapacities, positionalCapacitiesByFile);
+  restoreBindingFacts(parsed.filePath, data);
+}
+
+const isCount = (value: unknown): value is number =>
+  Number.isInteger(value) && (value as number) >= 0;
+
+function validParameter(value: unknown): value is PythonParameterTuple {
+  return (
+    Array.isArray(value) &&
+    typeof value[0] === 'string' &&
+    [POSITIONAL_ONLY, POSITIONAL_OR_KEYWORD, KEYWORD_ONLY].includes(value[1]) &&
+    (value[2] === 0 || value[2] === 1)
+  );
+}
+
+function validSignature(value: unknown): value is PythonSignature {
+  const signature = value as Partial<PythonSignature> | null;
+  return (
+    typeof signature === 'object' &&
+    signature !== null &&
+    Array.isArray(signature.params) &&
+    signature.params.every(validParameter) &&
+    typeof signature.varArgs === 'boolean' &&
+    typeof signature.varKeywords === 'boolean'
+  );
+}
+
+/** Restore keyword calls and signatures, dropping any entry that is not well formed. */
+function restoreBindingFacts(filePath: string, data: PythonSubtypeDispatchSideChannel): void {
+  for (const entry of Array.isArray(data.keywordCalls) ? data.keywordCalls : []) {
+    const [line, column, positional, keywords]: readonly unknown[] = entry ?? [];
+    if (
+      typeof line === 'number' &&
+      typeof column === 'number' &&
+      validPosition([line, column]) &&
+      isCount(positional) &&
+      Array.isArray(keywords) &&
+      keywords.every((name) => typeof name === 'string')
+    ) {
+      recordFor(keywordCallsByFile, filePath, positionKey(line, column), { positional, keywords });
+    }
+  }
+  for (const entry of Array.isArray(data.signatures) ? data.signatures : []) {
+    const [line, column, signature]: readonly unknown[] = entry ?? [];
+    if (
+      typeof line === 'number' &&
+      typeof column === 'number' &&
+      validPosition([line, column]) &&
+      validSignature(signature)
+    ) {
+      recordFor(signaturesByFile, filePath, positionKey(line, column), signature);
+    }
+  }
 }
 
 function validPosition(value: readonly number[]): value is PositionTuple {
@@ -322,6 +437,30 @@ export function pythonSubtypeCallPositionalCount(
   return simplePositionalCallsByFile
     .get(filePath)
     ?.get(positionKey(range.startLine, range.startCol));
+}
+
+/**
+ * Whether the call's arguments bind to the candidate's parameters the way the
+ * interpreter binds them: positional, keyword, keyword-only, defaults, `*args`
+ * and `**kwargs`. `unknown` when the call or the callee shape was not captured.
+ */
+export function pythonCallBindsToMember(
+  callerFilePath: string,
+  callsite: { readonly atRange: { readonly startLine: number; readonly startCol: number } },
+  candidate: SymbolDefinition,
+): 'compatible' | 'incompatible' | 'unknown' {
+  const key = positionKey(callsite.atRange.startLine, callsite.atRange.startCol);
+  const positional = simplePositionalCallsByFile.get(callerFilePath)?.get(key);
+  const call =
+    keywordCallsByFile.get(callerFilePath)?.get(key) ??
+    (positional === undefined ? undefined : { positional, keywords: [] });
+  const at = definitionIdPosition(candidate.nodeId, candidate.filePath);
+  const signature =
+    at === undefined
+      ? undefined
+      : signaturesByFile.get(candidate.filePath)?.get(positionKey(at.line, at.column));
+  if (call === undefined || signature === undefined) return 'unknown';
+  return pythonCallBinds(signature, call) ? 'compatible' : 'incompatible';
 }
 
 /** Capture-time declaration provenance is independent of attribute or free-name bindings. */
