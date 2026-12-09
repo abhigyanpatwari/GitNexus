@@ -35,7 +35,10 @@ import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
 import { JAVA_HTTP_PLUGIN } from '../../../../../dist/core/group/extractors/http-patterns/java.js';
 import type { HttpDetection } from '../../../../../dist/core/group/extractors/http-patterns/types.js';
-import { extractSpringRoutes } from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
+import {
+  extractSpringRoutes,
+  extractSpringTypes,
+} from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
 import { javaProvider } from '../../../../../dist/core/ingestion/languages/java.js';
 import {
   expandJavaWildcardStaticImports,
@@ -1195,7 +1198,7 @@ class Foreign {
   // scope for its own modifiers, and a private member is not inherited. javac 21 printed the
   // annotation type each row below binds to, with stand-ins for the Spring annotations in
   // `org.springframework.web.bind.annotation`: the type-level `@RequestMapping` was Spring's in the
-  // first three rows and the nested annotation type in the next three; a method-level
+  // rows that expect `GET /api` and the file's own annotation type in the rows that expect none; a method-level
   // `@RequestMapping` inside the controller that declares its own is the nested one. A
   // `@Validated` beside the mapping makes the type possibly composed, so an empty constant path is
   // folded only when the mapping is Spring's. Spring's documented rule for the rows: the folded
@@ -1315,6 +1318,28 @@ class Outer {
       assert.deepEqual(await groupProviders(files), expected);
     });
   }
+
+  // A mapping without a path serves the root of its type. A record can be a controller and an
+  // enum can carry mappings, as the extractor already reads for a written path; an interface's
+  // mapping is published for the class that inherits it, from the type collector.
+  for (const [label, declaration] of [
+    ['a class', 'class Owner { @GetMapping String root() { return ""; } }'],
+    ['a record', 'record Owner(int id) { @GetMapping String root() { return ""; } }'],
+    ['an enum', 'enum Owner { ONE; @GetMapping String root() { return ""; } }'],
+  ] as const) {
+    it(`publishes a mapping without a path on ${label}`, async () => {
+      const files = filesFor(`@RestController ${declaration}`);
+      assert.deepEqual(ingestionRoutes(files), ['GET /']);
+    });
+  }
+
+  it('publishes a mapping without a path on an interface through its implementing class', () => {
+    const tree = parse(`@RestController interface Contract { @GetMapping String root(); }
+@RestController class Impl implements Contract {}`);
+    assert.deepEqual(extractSpringRoutes(tree, 'Contract.java'), []);
+    const contract = extractSpringTypes(tree, 'Contract.java').find((t) => t.name === 'Contract');
+    assert.deepEqual(contract?.methods, [{ name: 'root', routes: [{ method: 'GET', path: '' }] }]);
+  });
 
   it('reads duplicate prefix arrays a bounded number of times per declaration', (t) => {
     const length = 96;

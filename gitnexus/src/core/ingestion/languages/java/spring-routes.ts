@@ -255,9 +255,10 @@ export function extractSpringRoutes(
       );
     }
   };
-  for (const match of getTypeDeclarationQuery().matches(tree.rootNode)) {
-    const owner = match.captures[0].node;
-    if (owner.type === 'class_declaration') directMethods(owner).forEach(methodWithoutPath);
+  // The owner of a method is found as for a method with a written path, so a class, a record and
+  // an enum are read alike; `contextFor` leaves an interface to the type collector.
+  for (const method of tree.rootNode.descendantsOfType('method_declaration')) {
+    methodWithoutPath(method);
   }
   useExistingFileRoot(routes, relativeFileRoots);
   return routes;
