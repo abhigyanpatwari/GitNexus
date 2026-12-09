@@ -133,8 +133,11 @@ import {
   isOverloadAmbiguousAfterNormalization,
   suppressionReasonForOverload,
 } from './overload-narrowing.js';
-import type { ResolutionOutcomeRecorder } from '../resolution-outcome.js';
-import { classifyReceiverShape } from '../resolution-outcome.js';
+import {
+  classifyReceiverShape,
+  type ReceiverOrigin,
+  type ResolutionOutcomeRecorder,
+} from '../resolution-outcome.js';
 import {
   callSuppressionIdentities,
   callResultBindingKey,
@@ -142,7 +145,6 @@ import {
   selectedCallKey,
   type CallOutcomeContext,
 } from './provider-call-outcome.js';
-import type { ReceiverOrigin } from '../resolution-outcome.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { stripTrailingTypeArguments } from '../../utils/qualified-name.js';
 import type { DecodedReceiverChain } from '../../utils/receiver-chain-codec.js';
