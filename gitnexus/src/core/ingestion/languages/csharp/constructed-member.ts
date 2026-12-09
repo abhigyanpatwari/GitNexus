@@ -17,6 +17,7 @@ import {
 } from './extension-facts.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import { declaringScope } from './invocation-members.js';
+import type { ScopedTypeParameter } from './qualified-type-names.js';
 
 interface ConstructedReceiver {
   scope: ScopeId;
@@ -63,11 +64,27 @@ export function constructedMemberReceiver(
 
 interface KnownTypeArgument {
   identity: string;
-  kind: 'reference' | 'value' | 'nullable';
+  kind: 'reference' | 'value' | 'nullable' | 'parameter';
 }
 
 function valueArgument(identity: string, nullable: boolean): KnownTypeArgument {
   return nullable ? { identity: identity + '?', kind: 'nullable' } : { identity, kind: 'value' };
+}
+
+/** An open type parameter still has an identity. Its declaration also decides
+ * whether a reference/value constraint or a null argument can be proved. */
+function parameterArgument(
+  parameter: ScopedTypeParameter,
+  name: string,
+  nullable: boolean,
+  scopes: ScopeResolutionIndexes,
+): KnownTypeArgument | undefined {
+  const clauses = invocationFacts(parameter.owner, scopes)?.constraints;
+  if (clauses?.includes('where' + name + ':struct'))
+    return valueArgument(parameter.identity, nullable);
+  if (clauses?.includes('where' + name + ':class'))
+    return { identity: parameter.identity, kind: 'reference' };
+  return nullable ? undefined : { identity: parameter.identity, kind: 'parameter' };
 }
 
 function knownTypeArgument(
@@ -92,7 +109,8 @@ function sourceTypeArgument(
   const file = scopes.scopeTree.getScope(scope)?.filePath;
   const names = invocationTypeNames(scopes);
   if (!file || !names) return undefined;
-  if (names.typeParameterAt(file, scope, type)) return undefined;
+  const parameter = names.typeParameterAt(file, scope, type);
+  if (parameter) return parameterArgument(parameter, type, nullable, scopes);
   const parts = names.sourcePartsAt(file, scope, type);
   if (parts?.length !== 1) return undefined;
   const def = parts[0];
@@ -120,7 +138,7 @@ function constraintFit(
       (p) => clause === `where${p.name}:class` || clause === `where${p.name}:struct`,
     ) ?? -1;
   const type = args[index];
-  if (!type) return 'unknown';
+  if (!type || type.kind === 'parameter') return 'unknown';
   const requiredKind = clause.endsWith(':class') ? 'reference' : 'value';
   return type.kind === requiredKind ? 'yes' : 'no';
 }
@@ -166,9 +184,11 @@ function nominalInputFit(
   actualScope: ScopeId,
   scopes: ScopeResolutionIndexes,
 ): Fit | undefined {
-  if (formal.mode || input.mode || formal.variadic) return undefined;
   if (input.name && input.name !== formal.name) return 'no';
+  if (input.mode && !formal.mode) return 'no';
+  if (formal.mode || input.mode || formal.variadic) return undefined;
   if (input.type === 'default') return 'yes';
+  if (input.type === 'null' && target.kind === 'parameter') return 'unknown';
   if (input.type === 'null') return target.kind === 'value' ? 'no' : 'yes';
   return knownTypeArgument(input.type, actualScope, scopes)?.identity === target.identity
     ? 'yes'

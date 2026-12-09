@@ -439,3 +439,57 @@ describe('C# members of a receiver with a class constraint', () => {
     expectConstraintRefusal('Extension', 'Ext');
   });
 });
+
+describe('C# caller type parameters on a constructed receiver', () => {
+  const valid = useFixture('csharp-open-parameter', {
+    'Check.cs': fixture('OpenParameter'),
+  });
+  const invalid = useFixture('csharp-open-parameter-negative', {
+    'Check.cs': fixture('OpenParameter'),
+    'Rejected.cs': fixture('OpenParameterRejected'),
+  });
+
+  it.each([
+    'Method',
+    'Named',
+    'FromClass',
+    'Default',
+    'Shadow',
+    'WithClass',
+    'WithStruct',
+    'NullReference',
+  ])('%s binds the parameter in its declaration scope', (caller) => {
+    const calls = getRelationships(valid(), 'CALLS').filter(
+      (edge) => edge.source === caller && edge.target === 'Put',
+    );
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual(['Method:Check.cs:Check.Put#1']);
+  });
+
+  it.each([
+    ['ConstrainedRef', 'RefOnly'],
+    ['ConstrainedValue', 'ValueOnly'],
+  ])('%s satisfies the bound on the receiver declaration', (caller, owner) => {
+    const calls = getRelationships(valid(), 'CALLS').filter(
+      (edge) => edge.source === caller && edge.target === 'Put',
+    );
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual([`Method:Check.cs:${owner}.Put#1`]);
+  });
+
+  it.each(['Different', 'Shadow', 'Name', 'Mode', 'Null', 'Number', 'Unproven', 'NullValue'])(
+    'records a refusal for %s on the rejected receiver call',
+    (caller) => {
+      const result = invalid();
+      const id = 'Method:Rejected.cs:Rejected.' + caller + '#';
+      expect(
+        getRelationships(result, 'CALLS').filter((edge) => edge.rel.sourceId.startsWith(id)),
+      ).toEqual([]);
+      expect(result.resolutionOutcomes).toContainEqual(
+        expect.objectContaining({
+          kind: 'suppressed',
+          name: 'Put',
+          callerId: expect.stringContaining(id),
+        }),
+      );
+    },
+  );
+});

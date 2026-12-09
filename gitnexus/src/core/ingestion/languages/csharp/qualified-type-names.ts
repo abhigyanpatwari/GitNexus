@@ -491,7 +491,7 @@ class CsharpConstructorNames {
   listElement(
     raw: string,
     start: NameScope,
-    parameters?: ReadonlyMap<string, string>,
+    parameters?: ReadonlyMap<string, ScopedTypeParameter>,
   ): string | undefined {
     const arg = /^.+<([^<>,]+)>$/u.exec(raw)?.[1];
     if (!arg || this.unknownMembership) return undefined;
@@ -528,7 +528,7 @@ class CsharpConstructorNames {
     arg: string,
     start: NameScope,
     owner: Project,
-    parameters?: ReadonlyMap<string, string>,
+    parameters?: ReadonlyMap<string, ScopedTypeParameter>,
   ): string | undefined {
     if (owner !== undefined && this.projects?.inputsUnknown(owner)) return undefined;
     if (this.lookup(raw, start, owner, false, frameworkLists)?.types !== listDefinition)
@@ -538,7 +538,7 @@ class CsharpConstructorNames {
       const { alias, path } = writtenCsharpTypePath(arg);
       const head = path.split('.', 1)[0];
       const parameter = !alias && parameters.get(head);
-      if (parameter) return path === head ? parameter : undefined;
+      if (parameter) return path === head ? parameter.identity : undefined;
     }
     const parts = this.lookup(arg, start, owner)?.types;
     return parts
@@ -864,7 +864,7 @@ export function createCsharpInvocationTypeNames(
     },
     typeParameterAt(filePath: string, scope: ScopeId, name: string) {
       const file = parsed.get(filePath);
-      return file !== undefined && listParametersAt(file, scope)?.has(canonicalName(name)) === true;
+      return file && listParametersAt(file, scope)?.get(canonicalName(name));
     },
     predefinedKeyword(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);
@@ -961,9 +961,19 @@ export function compilationGlobalUsings(files: readonly ParsedFile[], config: un
 }
 
 export const OPEN_LIST_ELEMENT = 'type-parameter:';
-const listParameters = new WeakMap<ParsedFile, Map<ScopeId, ReadonlyMap<string, string>>>();
+export interface ScopedTypeParameter {
+  owner: SymbolDefinition;
+  identity: string;
+}
+const listParameters = new WeakMap<
+  ParsedFile,
+  Map<ScopeId, ReadonlyMap<string, ScopedTypeParameter>>
+>();
 
-function listParametersAt(file: ParsedFile, id: ScopeId): ReadonlyMap<string, string> | undefined {
+function listParametersAt(
+  file: ParsedFile,
+  id: ScopeId,
+): ReadonlyMap<string, ScopedTypeParameter> | undefined {
   let scopes = listParameters.get(file);
   if (!scopes) {
     scopes = new Map();
@@ -977,7 +987,10 @@ function listParametersAt(file: ParsedFile, id: ScopeId): ReadonlyMap<string, st
         const parameters = new Map(parent || []);
         for (const param of generic.typeParameters) {
           const name = canonicalName(param.name);
-          parameters.set(name, OPEN_LIST_ELEMENT + generic.nodeId + ':' + name);
+          parameters.set(name, {
+            owner: generic,
+            identity: OPEN_LIST_ELEMENT + generic.nodeId + ':' + name,
+          });
         }
         scopes.set(scope.id, parameters);
       } else if (parent) scopes.set(scope.id, parent);
