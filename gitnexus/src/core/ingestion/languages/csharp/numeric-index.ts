@@ -102,6 +102,7 @@ export function incompatibleNumericKey(
   // A parameter cannot be a constant expression. An indexed local or field
   // can be const even when the scope facts contain only its annotated type.
   if (literalValue === undefined) return parameter;
+  if (literalValue === 'runtime') return true;
   if (!/^-?\d+$/u.test(literalValue)) return false;
   const value = BigInt(literalValue);
   return value < range[0] || value > range[1];

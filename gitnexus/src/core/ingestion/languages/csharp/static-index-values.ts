@@ -147,7 +147,7 @@ export function csharpStaticIndexRoute(via: Route): Route {
   const method = member.startsWith('()');
   if (call && !method) return via;
   let value = member;
-  if (call) value = member.slice(2);
+  if (call) value = `${member.slice(2)}:runtime`;
   else if (method) value = '<method>';
   return { ...route, operand: { kind: 'literal', value } };
 }

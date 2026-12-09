@@ -12,12 +12,19 @@ public class Keys {
  public static int RowMethod(User[] xs) => xs[ReadInt].Save();
  public static int RowCall(Dictionary<bool,User> xs) => xs[ReadInt()].Save();
  public static int RowChar(Dictionary<Mode,User> xs) => xs[Letter].Save();
+ public static int RowEnumResult(Dictionary<Mode,User> xs) => xs[ReturnZero()].Save();
+ public static int RowByteResult(Dictionary<byte,User> xs) => xs[ReturnZero()].Save();
  public static int RowIndex(User[] xs) => xs[ReadInt()].Save();
  public static int RowShadow(User[] xs, int ReadInt) => xs[ReadInt].Save();
  public static int RowDelegate(Dictionary<System.Func<int>,User> xs) => xs[ReadInt].Save();
 }
+public class Store<K,V> { public V this[K k] => default; }
+public class GenericRows<K> {
+ public int RowGenericGroup(Store<K,User> xs) => xs[ReadInt].Save();
+ public int RowGenericKey(Store<K,User> xs,K k) => xs[k].Save();
+}
 `;
-const constants = `namespace Conditional { public static class Constants { public const int Zero=0, One=1; public const char Letter='a'; public static int ReadInt()=>1; } }
+const constants = `namespace Conditional { public static class Constants { public const int Zero=0, One=1; public const char Letter='a'; public static int ReadInt()=>1; public static int ReturnZero()=>0; } }
 `;
 const fixture = useFixture(
   'csharp-static-index-values',
@@ -28,9 +35,17 @@ it('checks imported constants and distinguishes a method group from a returned i
   const graph = fixture();
   const saves = getRelationships(graph, 'CALLS').filter((e) => e.target === 'Save');
   expect(new Set(saves.map((e) => e.source))).toEqual(
-    new Set(['RowZero', 'RowIndex', 'RowShadow', 'RowDelegate']),
+    new Set(['RowZero', 'RowIndex', 'RowShadow', 'RowDelegate', 'RowGenericKey']),
   );
-  for (const name of ['RowOne', 'RowMethod', 'RowCall', 'RowChar']) {
+  for (const name of [
+    'RowOne',
+    'RowMethod',
+    'RowCall',
+    'RowChar',
+    'RowEnumResult',
+    'RowByteResult',
+    'RowGenericGroup',
+  ]) {
     const line = source.split('\n').findIndex((s) => s.includes(' ' + name + '(')) + 1;
     expect(
       graph.resolutionOutcomes?.some(
