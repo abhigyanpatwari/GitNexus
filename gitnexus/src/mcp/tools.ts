@@ -462,7 +462,7 @@ Mixed diffs count Markdown sections separately. incompatible_calls lists call si
         scope: {
           type: 'string',
           description:
-            'What to analyze: "unstaged" (default), "staged", "all" (tracked changes vs HEAD; untracked indexed sources are reported as omitted when that diff is empty), or "compare"',
+            'What to analyze: "unstaged" (default), "staged", "all" (tracked changes vs HEAD), or "compare"',
           enum: [...DETECT_CHANGES_SCOPES],
           default: 'unstaged',
         },
