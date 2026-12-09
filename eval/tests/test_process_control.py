@@ -333,6 +333,56 @@ def test_exited_parent_cannot_leave_a_quiet_descendant(tmp_path: Path) -> None:
     assert not sentinel.exists()
 
 
+def _finish_with_exited_group(monkeypatch, *, cancel_during_grace, reap_during_grace):
+    # Keep an exited group member waitable until the first poll after SIGSTOP.
+    with subprocess.Popen([PYTHON, "-c", "pass"], start_new_session=True) as zombie:
+        os.waitid(os.P_PID, zombie.pid, os.WEXITED | os.WNOWAIT)
+        killpg = os.killpg
+        signals = []
+        cancel = threading.Event()
+
+        def signal_group(_pgid, sig):
+            if sig == 0 and signals:
+                if cancel_during_grace:
+                    cancel.set()
+                if reap_during_grace:
+                    zombie.wait(timeout=2)
+            killpg(zombie.pid, sig)
+            if sig:
+                signals.append(sig)
+
+        monkeypatch.setattr(os, "killpg", signal_group)
+        result = run_managed([PYTHON, "-c", "pass"], timeout=5, terminate_grace=0.1, cancel_event=cancel)
+    return result, signals
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux zombie process group")
+def test_unreaped_zombie_group_does_not_need_sigkill():
+    with subprocess.Popen([PYTHON, "-c", "pass"], start_new_session=True) as zombie:
+        os.waitid(os.P_PID, zombie.pid, os.WEXITED | os.WNOWAIT)
+        assert not process_control._kill_remaining_group(zombie.pid, 0.02, None)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux zombie process group")
+def test_exited_parent_with_a_group_awaiting_reaping(monkeypatch):
+    result, signals = _finish_with_exited_group(monkeypatch, cancel_during_grace=False, reap_during_grace=True)
+    assert result.ok
+    assert not result.forced_kill
+    assert signals == [signal.SIGSTOP]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux zombie process group")
+@pytest.mark.parametrize("reap_during_grace", [True, False], ids=["group-reaped", "group-killed"])
+def test_cancellation_during_exited_group_cleanup(monkeypatch, reap_during_grace):
+    result, signals = _finish_with_exited_group(
+        monkeypatch, cancel_during_grace=True, reap_during_grace=reap_during_grace
+    )
+    assert result.state == "cancelled"
+    assert not result.ok
+    assert result.forced_kill == (not reap_during_grace)
+    assert signals == ([signal.SIGSTOP] if reap_during_grace else [signal.SIGSTOP, signal.SIGKILL])
+
+
 def test_required_pid_namespace_fails_before_plain_command_starts(tmp_path: Path) -> None:
     sentinel = tmp_path / "started"
 

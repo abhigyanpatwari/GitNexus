@@ -4,9 +4,9 @@
  *
  * Storage is 0-based (tree-sitter `startPosition.row`; see
  * `ingestion/utils/line-base.ts`), which matches editors/`sed`/`less -N` only
- * after `+ 1`. The `context`, `query`, and `impact` tools present line numbers a
- * user cross-references against source, so they convert here at the response
- * boundary (#2377).
+ * after `+ 1`. The `context`, `query`, `impact` and `trace` tools present line
+ * numbers a user cross-references against source, so they convert here at the
+ * response boundary (#2377).
  *
  * Apply ONLY to a symbol node's 0-based `startLine`/`endLine`. Do NOT apply to:
  *   - BasicBlock / CFG `functionStartLine` and PDG statement lines — already

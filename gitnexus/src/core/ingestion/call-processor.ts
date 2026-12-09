@@ -405,6 +405,57 @@ export const processRoutesFromExtracted = async (
   onProgress?.(extractedRoutes.length, extractedRoutes.length);
 };
 
+type RouteDeclaration = ExtractedRoute | ExtractedDecoratorRoute;
+
+interface RouteOwner {
+  route: RouteDeclaration;
+  symbolId?: string;
+}
+
+/** A relocated declaration and a pre-existing ordinary declaration on the same endpoint. */
+export interface MountedRouteCollision {
+  alias: string;
+  ordinary: RouteOwner;
+  mounted: RouteOwner;
+}
+
+function unmountedUrl(route: RouteDeclaration): string | undefined {
+  return 'unmountedPrefix' in route && route.unmountedPrefix !== undefined
+    ? normalizeExtractedRoutePath(route.routePath, route.unmountedPrefix)
+    : undefined;
+}
+
+/** Preserve each declaration's first winner at the resolver's existing precedence. */
+function rememberMountedCollision(
+  collisions: Map<string, MountedRouteCollision>,
+  key: string,
+  previous: RouteOwner,
+  next: RouteOwner,
+): void {
+  const previousTest = isTestRouteFile(previous.route.filePath);
+  if (previousTest !== isTestRouteFile(next.route.filePath)) {
+    // A production winner supersedes both previously selected test owners.
+    if (previousTest) collisions.delete(key);
+    return;
+  }
+  if (collisions.has(key)) return;
+  const first = unmountedUrl(previous.route);
+  const second = unmountedUrl(next.route);
+  if (first !== undefined && second === undefined)
+    collisions.set(key, { alias: first, ordinary: next, mounted: previous });
+  if (second !== undefined && first === undefined)
+    collisions.set(key, { alias: second, ordinary: previous, mounted: next });
+}
+
+function mountedCollisionRecorder(
+  routes: readonly ExtractedDecoratorRoute[],
+  collisions?: Map<string, MountedRouteCollision>,
+) {
+  if (!collisions || !routes.some((route) => route.unmountedPrefix !== undefined)) return;
+  return (key: string, previous: RouteOwner, next: RouteOwner) =>
+    rememberMountedCollision(collisions, key, previous, next);
+}
+
 /**
  * Resolve each route's handler to a real symbol UID, keyed by the route's
  * `(method, url)` identity (`routeNodeKey` — the same key the routes phase uses
@@ -441,10 +492,15 @@ export function resolveRouteHandlerSymbols(
   decoratorRoutes: readonly ExtractedDecoratorRoute[],
   routeContext?: RouteHandlerResolutionContext,
   selectedRoutes?: Set<ExtractedRoute | ExtractedDecoratorRoute>,
+  mountedCollisions?: Map<string, MountedRouteCollision>,
 ): Map<string, string> {
   const out = new Map<string, string>();
   const claimed = new Map<string, ExtractedRoute | ExtractedDecoratorRoute>();
   const admittedDecoratorRoutes = reconcileDispatchGuardRoutes(decoratorRoutes);
+  const recordMountedCollision = mountedCollisionRecorder(
+    admittedDecoratorRoutes,
+    mountedCollisions,
+  );
 
   // Resolve a single same-file symbol by name. Exactly one match → its nodeId.
   // Zero or many matches → undefined (fail-open). tRPC same-name handlers
@@ -575,6 +631,12 @@ export function resolveRouteHandlerSymbols(
     const url = normalizeExtractedRoutePath(route.routePath, route.prefix ?? null);
     const key = routeNodeKey(normalizeRouteMethod(route.httpMethod), url);
     const previous = claimed.get(key);
+    if (previous)
+      recordMountedCollision?.(
+        key,
+        { route: previous, symbolId: out.get(key) },
+        { route, symbolId },
+      );
     if (previous && (!isTestRouteFile(previous.filePath) || isTestRouteFile(route.filePath)))
       return;
     if (previous) selectedRoutes?.delete(previous);
@@ -856,18 +918,61 @@ export const matchFetchRouteKeys = (
   return tied ? undefined : best;
 };
 
+export interface MountedFetchRoutes {
+  urls: Map<string, string[]>;
+  methods: Map<string, string | undefined>;
+  ordinary: ReadonlySet<string>;
+}
+
+/** A relocated route needs a compatible request method and, when known, the actual base. */
+export function requestRouteKeys(
+  call: ExtractedFetchCall,
+  normalized: string,
+  served: Map<string, string[]>,
+  mounts?: MountedFetchRoutes,
+): string[] {
+  const servedKeys = matchFetchRouteKeys(normalized, served) ?? [];
+  if (!mounts) return servedKeys;
+  const keys = new Set(
+    servedKeys.filter((key) => !mounts.methods.has(key) || mounts.ordinary.has(key)),
+  );
+  let relocated = servedKeys;
+  if (call.mountedFetchURL !== undefined) {
+    const actual = call.mountedFetchURL && normalizeFetchURL(call.mountedFetchURL);
+    relocated = actual ? (matchFetchRouteKeys(actual, served) ?? []) : [];
+  } else if (call.hasOmittedBase) relocated = matchFetchRouteKeys(normalized, mounts.urls) ?? [];
+  for (const key of relocated) {
+    if (!mounts.methods.has(key)) continue;
+    const method = mounts.methods.get(key);
+    if (call.httpMethod && (!method || method === '*' || method === call.httpMethod)) keys.add(key);
+  }
+  return [...keys];
+}
+
+/** An ambiguous ordinary match still contributes to the file's historical request count. */
+function matchesOrdinaryRoute(
+  normalized: string,
+  served: Map<string, string[]>,
+  mounts?: MountedFetchRoutes,
+): boolean {
+  for (const [url, keys] of served) {
+    if (
+      routeMatches(normalized, url) &&
+      keys.some((key) => !mounts?.methods.has(key) || mounts.ordinary.has(key))
+    )
+      return true;
+  }
+  return false;
+}
+
 /**
  * Create FETCHES edges from extracted fetch() calls to matching Route nodes.
  * When consumerContents is provided, extracts property access patterns from
  * consumer files and encodes them in the edge reason field.
  *
- * Matching stays URL-only (#2289): a verb-less consumer (a `fetch()` call has
- * no statically-known HTTP method) matches a route by URL and connects to
- * **every** Route node sharing that URL — i.e. both the `GET /x` and `POST /x`
- * nodes when a URL carries multiple verbs. `routeUrlToKeys` therefore maps each
- * route URL to the list of `routeNodeKey` identities at that URL; a single-verb
- * (or method-less) URL has a one-element list, keeping edges byte-identical to
- * the pre-#2289 behavior.
+ * Ordinary routes retain URL-only matching (#2289), including every verb at a
+ * shared URL. For relocated routes, the provider supplies the request method
+ * and any known base so a new edge identifies a compatible route.
  *
  * The edge is file-level. Its reason also names the callables that hold the
  * request sites, one `|via:<id>` field each, under the same attribution as the
@@ -882,7 +987,9 @@ export const processNextjsFetchRoutes = (
   fetchCalls: ExtractedFetchCall[],
   routeUrlToKeys: Map<string, string[]>, // routeURL → route node keys at that URL
   consumerContents?: Map<string, string>, // filePath → file content
+  mounts?: MountedFetchRoutes,
 ) => {
+  const keysByCall = new Map<ExtractedFetchCall, string[]>();
   // Pre-count how many route URLs each consumer file matches (for confidence
   // attribution). Counts once per call that matches any URL — independent of how
   // many verbs share that URL — so the multi-fetch heuristic is unchanged.
@@ -890,12 +997,10 @@ export const processNextjsFetchRoutes = (
   for (const call of fetchCalls) {
     const normalized = normalizeFetchURL(call.fetchURL);
     if (!normalized) continue;
-    for (const routeURL of routeUrlToKeys.keys()) {
-      if (routeMatches(normalized, routeURL)) {
-        routeCountByFile.set(call.filePath, (routeCountByFile.get(call.filePath) ?? 0) + 1);
-        break;
-      }
-    }
+    const keys = requestRouteKeys(call, normalized, routeUrlToKeys, mounts);
+    keysByCall.set(call, keys);
+    if (keys.length || matchesOrdinaryRoute(normalized, routeUrlToKeys, mounts))
+      routeCountByFile.set(call.filePath, (routeCountByFile.get(call.filePath) ?? 0) + 1);
   }
 
   const callables = new EnclosingCallableIndex(graph, new Set(fetchCalls.map((c) => c.filePath)));
@@ -908,11 +1013,8 @@ export const processNextjsFetchRoutes = (
     { sourceId: string; targetId: string; filePath: string; via: Set<string> }
   >();
   for (const call of fetchCalls) {
-    const normalized = normalizeFetchURL(call.fetchURL);
-    if (!normalized) continue;
-
-    const routeKeys = matchFetchRouteKeys(normalized, routeUrlToKeys);
-    if (!routeKeys) continue;
+    const routeKeys = keysByCall.get(call);
+    if (!routeKeys?.length) continue;
     const sourceId = generateId('File', call.filePath);
     const callable = callables.of(call);
 
