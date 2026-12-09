@@ -1,6 +1,8 @@
+import path from 'node:path';
 import { describe, it, expect, afterAll } from 'vitest';
 import { JobManager } from '../../src/server/analyze-job.js';
 import { extractRepoName, getCloneDir } from '../../src/server/git-clone.js';
+import { getGlobalDir } from '../../src/storage/global-dir.js';
 
 describe('server-side analyze integration', () => {
   const manager = new JobManager();
@@ -86,10 +88,9 @@ describe('server-side analyze integration', () => {
   it('git URL name extraction for clone paths', () => {
     expect(extractRepoName('https://github.com/facebook/react.git')).toBe('react');
     expect(extractRepoName('git@github.com:microsoft/vscode.git')).toBe('vscode');
-    const dir = getCloneDir('react');
-    expect(dir).toMatch(/\.gitnexus/);
-    expect(dir).toMatch(/repos/);
-    expect(dir).toContain('react');
+    // Clones live under the global directory: ~/.gitnexus by default, the
+    // suite's throwaway GITNEXUS_HOME here.
+    expect(getCloneDir('react')).toBe(path.resolve(getGlobalDir(), 'repos', 'react'));
   });
 
   it('concurrency: blocks second job while first is active', () => {

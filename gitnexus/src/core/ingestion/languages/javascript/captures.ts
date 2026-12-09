@@ -48,12 +48,16 @@ import { splitImportStatement } from '../typescript/import-decomposer.js';
 import { getJsParser, getJsScopeQuery, jsCachedTreeMatchesGrammar } from './query.js';
 import { computeTsArityMetadata } from '../typescript/arity-metadata.js';
 import { synthesizeTsReceiverBinding } from '../typescript/receiver-binding.js';
-import { literalMethodName } from '../typescript/identifiers.js';
+import { literalMethodName, numericLiteralValue } from '../typescript/identifiers.js';
+import { jsDocArrayTypeCaptures } from './jsdoc-arrays.js';
 import { unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
 import {
+  findSelfOrAncestorOfType,
+  findSelfOrAncestorOfTypes,
   isStaticClassFieldBinding,
   synthesizeForOfMapTupleBindings,
+  capturePropertyOwner,
 } from '../typescript/captures.js';
 import { reducesToContainedType } from '../typescript/interpret.js';
 
@@ -74,13 +78,29 @@ import {
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import {
+  callableAssignment,
+  type PropertyLoopContext,
+} from '../typescript/property-assignment-loop.js';
+import type { ElementIndexEvidence } from '../../utils/call-analysis.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+
 import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
   isBlockedPairCallbackRegistration,
   isDefaultExportHocFunctionNode,
 } from '../../ts-js-hoc-utils.js';
+
+/**
+ * Only an integral Number literal below the maximum array length proves an
+ * index. A fraction, an overflowing literal or the length limit is a named property.
+ */
+function jsSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+  const key = subscript.childForFieldName('index');
+  const value = key?.type === 'number' ? numericLiteralValue(key.text) : undefined;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 0xffffffff;
+}
 
 /** JS function-like node types that may carry a synthesized `this` binding.
  *  Kept in sync with the `@scope.function` patterns in `query.ts`. */
@@ -93,6 +113,7 @@ export const FUNCTION_NODE_TYPES = [
   // The EXPRESSION form (`const g = function* () {}`) — see the matching note
   // in `typescript/captures.ts`.
   'generator_function',
+  'class_static_block',
 ] as const;
 
 /** Nodes whose `statement_block` child is their BODY, not a nested block. */
@@ -139,6 +160,7 @@ const JS_CALLABLE_CAPTURE_OPTIONS = {
   parameterNodeTypes: new Set(['identifier', 'rest_pattern', 'assignment_pattern']),
   bindingNodeTypes: new Set(['variable_declarator']),
   assignmentNodeTypes: new Set(['assignment_expression', 'augmented_assignment_expression']),
+  extractAssignment: callableAssignment,
   identifierNodeTypes: new Set([
     'identifier',
     'property_identifier',
@@ -164,34 +186,6 @@ function pickFirstNode(
     if (node !== undefined) return node;
   }
   return undefined;
-}
-
-/** Walks the parent chain from `node` (inclusive), returning the first node
- *  whose type matches, or null. Faster than `findNodeAtRange` when the caller
- *  already holds the anchor node — avoids re-scanning the tree from the root. */
-function findSelfOrAncestorOfType(node: SyntaxNode | undefined, type: string): SyntaxNode | null {
-  if (node === undefined) return null;
-  let current: SyntaxNode | null = node;
-  while (current !== null) {
-    if (current.type === type) return current;
-    current = current.parent;
-  }
-  return null;
-}
-
-/** Walks the parent chain from `node` (inclusive), returning the first node
- *  whose type is in the set, or null. Plural form of {@link findSelfOrAncestorOfType}. */
-function findSelfOrAncestorOfTypes(
-  node: SyntaxNode | undefined,
-  types: readonly string[],
-): SyntaxNode | null {
-  if (node === undefined) return null;
-  let current: SyntaxNode | null = node;
-  while (current !== null) {
-    if (types.includes(current.type)) return current;
-    current = current.parent;
-  }
-  return null;
 }
 
 /** Filter `@reference.read.member` in non-read contexts (same logic as TS). */
@@ -456,6 +450,7 @@ function emitJsDocFieldBinding(
  * has emitted.
  */
 function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
+  const typeCaptures = jsDocArrayTypeCaptures(out);
   const stack: SyntaxNode[] = [root];
   for (;;) {
     const node = stack.pop();
@@ -509,7 +504,7 @@ function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
         for (const p of params) {
           out.push({
             '@type-binding.name': syntheticCapture('@type-binding.name', anchor, p.name),
-            '@type-binding.type': syntheticCapture('@type-binding.type', anchor, p.type),
+            ...typeCaptures(anchor, p.type),
             '@type-binding.parameter': syntheticCapture('@type-binding.parameter', anchor, '1'),
           });
         }
@@ -532,7 +527,7 @@ function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
           if (fnName !== null) {
             out.push({
               '@type-binding.name': syntheticCapture('@type-binding.name', anchor, fnName),
-              '@type-binding.type': syntheticCapture('@type-binding.type', anchor, retType),
+              ...typeCaptures(anchor, retType),
               '@type-binding.return': syntheticCapture('@type-binding.return', anchor, '1'),
             });
           }
@@ -548,7 +543,7 @@ function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
             if (nameNode === null || nameNode.type !== 'identifier') continue;
             out.push({
               '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
-              '@type-binding.type': syntheticCapture('@type-binding.type', nameNode, varType),
+              ...typeCaptures(nameNode, varType),
               '@type-binding.annotation': syntheticCapture(
                 '@type-binding.annotation',
                 nameNode,
@@ -645,6 +640,7 @@ function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]):
  *   2. `new Y()` constructor inference
  */
 function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[]): void {
+  const typeCaptures = jsDocArrayTypeCaptures(out);
   const stack: SyntaxNode[] = [root];
   for (;;) {
     const node = stack.pop();
@@ -708,7 +704,7 @@ function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[
 
       out.push({
         '@type-binding.name': syntheticCapture('@type-binding.name', prop, fieldName),
-        '@type-binding.type': syntheticCapture('@type-binding.type', prop, typeName),
+        ...typeCaptures(prop, typeName),
         // Anchor: positioned inside the constructor body so tsBindingScopeFor
         // can walk up from the Function (constructor) scope to the Class scope.
         '@type-binding.class-field': syntheticCapture('@type-binding.class-field', stmt, '1'),
@@ -818,6 +814,7 @@ export function emitJsScopeCaptures(
   filePath: string,
   cachedTree?: unknown,
   sourceMeta?: { scriptLanguage?: string; parseContext?: string },
+  isElementIndex?: ElementIndexEvidence,
 ): readonly CaptureMatch[] {
   const grammarPath = sourceMeta?.scriptLanguage === 'jsx' ? `${filePath}.jsx` : filePath;
   let tree = cachedTree as ReturnType<ReturnType<typeof getJsParser>['parse']> | undefined;
@@ -842,6 +839,9 @@ export function emitJsScopeCaptures(
     fixedNodeModuleFormat(filePath),
   );
   const out: CaptureMatch[] = [];
+  const propertyLoops = new Map<number, PropertyLoopContext | null>();
+  const previousStatements = new Map<number, SyntaxNode | null>();
+  const definiteBodies = new Map<number, boolean>();
 
   for (const m of rawMatches) {
     const grouped: Record<string, Capture> = {};
@@ -1119,7 +1119,21 @@ export function emitJsScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver']);
+    synthesizeReceiverChainCapture(
+      grouped,
+      groupedNodes['@reference.receiver'],
+      undefined,
+      isElementIndex ?? jsSubscriptSelectsElement,
+    );
+    // Fresh allocations and receiver evidence must precede loop classification.
+    capturePropertyOwner(
+      grouped,
+      groupedNodes,
+      previousStatements,
+      definiteBodies,
+      propertyLoops,
+      out,
+    );
     // `@declaration.is-exported`: a verdict for every declaration the file's
     // export surface can decide (see `ts-js-export-marker.ts`); nothing where
     // it cannot, because absence is the honest answer there.

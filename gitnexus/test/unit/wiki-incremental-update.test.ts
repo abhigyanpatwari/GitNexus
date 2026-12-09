@@ -153,6 +153,44 @@ describe('incremental wiki update of a module with sub-modules', () => {
     expect((await run()).mode).toBe('full');
   });
 
+  it('restores a missing module page without a new commit', async () => {
+    await fs.unlink(path.join(wikiPath, 'billing.md'));
+
+    expect(await run()).toEqual({ pagesGenerated: 3, mode: 'incremental', failedModules: [] });
+    expect(requests.map((request) => request.page)).toEqual(['Billing', 'Commerce', 'overview']);
+    expect(requests[1].prompt).toContain('Billing page, revision 2.');
+    expect(await page('billing')).toContain('Billing page, revision 2.');
+    expect(await page('shipping')).toContain('Shipping page, revision 1.');
+    expect(await page('notes')).toContain('Notes page, revision 1.');
+
+    requests = [];
+    expect((await run()).mode).toBe('up-to-date');
+    expect(requests).toEqual([]);
+  });
+
+  it('restores a missing overview without rewriting module pages', async () => {
+    await fs.unlink(path.join(wikiPath, 'overview.md'));
+
+    expect(await run()).toEqual({ pagesGenerated: 1, mode: 'incremental', failedModules: [] });
+    expect(requests.map((request) => request.page)).toEqual(['overview']);
+    expect(await page('overview')).toContain('Overview page, revision 2.');
+    expect(await page('billing')).toContain('Billing page, revision 1.');
+  });
+
+  it('restores missing pages alongside ordinary changes', async () => {
+    await fs.unlink(path.join(wikiPath, 'shipping.md'));
+    await commitChange('notes.ts');
+
+    expect(await run()).toEqual({ pagesGenerated: 4, mode: 'incremental', failedModules: [] });
+    expect(requests.map((request) => request.page)).toEqual([
+      'Shipping',
+      'Notes',
+      'Commerce',
+      'overview',
+    ]);
+    expect(await page('billing')).toContain('Billing page, revision 1.');
+  });
+
   it('regenerates the sub-module page of a changed file before its parent page', async () => {
     await commitChange('billing.ts');
     // Git discovery during wiki generation must be independent of the checkout and PATH.
@@ -354,18 +392,19 @@ describe('incremental wiki update of a module with sub-modules', () => {
     expect(await page('shop')).toContain('Commerce page, revision 3.');
   });
 
-  it('still finds a renamed module by the page name it kept', async () => {
-    // The catch-all module renamed on --review: new files are still listed as Other.
+  it('resolves an existing file recorded under its module’s old name', async () => {
     await regenerateWith((tree) => {
       tree[1] = { name: 'Misc', slug: 'other', files: ['notes.ts'] };
     });
-    await fs.writeFile(path.join(repoPath, 'todo.ts'), 'export const todo = 1;\n');
-    vi.mocked(getAllFiles).mockResolvedValue(['billing.ts', 'shipping.ts', 'notes.ts', 'todo.ts']);
-    git('add', 'todo.ts');
-    git('-c', 'user.name=Wiki Test', '-c', 'user.email=wiki@example.test', 'commit', '-qm', 'add');
+    const metaPath = path.join(wikiPath, 'meta.json');
+    const meta = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+    meta.moduleFiles.Other = meta.moduleFiles.Misc;
+    delete meta.moduleFiles.Misc;
+    await fs.writeFile(metaPath, JSON.stringify(meta));
+    await commitChange('notes.ts');
 
     expect(await run()).toEqual({ pagesGenerated: 2, mode: 'incremental', failedModules: [] });
-
     expect(requests.map((r) => r.page)).toEqual(['Misc', 'overview']);
+    expect(requests[0].prompt).toContain('--- notes.ts ---');
   });
 });
