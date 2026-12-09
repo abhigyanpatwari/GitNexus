@@ -43,7 +43,7 @@ function requiredVariadicArgumentsPresent(
   const { startLine, startCol } = def.nameRange;
   const facts = file.captureSideChannel as ReturnType<typeof collectExtensionFacts>;
   const signature = facts?.invocations?.[startLine + ':' + startCol]?.parameters;
-  return !!signature && signature.slice(count).every((p) => p.optional || p.variadic);
+  return signature?.slice(count).every((p) => p.optional || p.variadic) === true;
 }
 
 class MemberResults {

@@ -718,8 +718,6 @@ function addDelegates(
   }
 }
 
-/** Resolve every partial declaration and every written base in its own lexical
- * and assembly context, including generic arity on enclosing types. */
 function visibleTypeAlias(scope: NameScope, name: string, globals?: readonly Directive[]): boolean {
   const matches = (directive: Directive) =>
     directive.kind === 'alias' && canonicalName(directive.localName) === name;
@@ -729,6 +727,8 @@ function visibleTypeAlias(scope: NameScope, name: string, globals?: readonly Dir
   return globals?.some(matches) === true;
 }
 
+/** Resolve every partial declaration and every written base in its own lexical
+ * and assembly context, including generic arity on enclosing types. */
 export function createCsharpInvocationTypeNames(
   files: readonly ParsedFile[],
   projects?: CsharpConstructorProjects,

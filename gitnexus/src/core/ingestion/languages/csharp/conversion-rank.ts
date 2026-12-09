@@ -59,8 +59,9 @@ export function canConvertNumeric(arg: string, target: string, constant: boolean
   );
 }
 
-/** C# §12.6.4.7: “T₁ is S₁ or S₁? where S₁ is a signed integral type”.
- * These are the specified signed/unsigned pairs for fixed-width integers. */
+/** C# §12.6.4.7 uses “T₁ is S₁ or S₁?” and “T₂ is S₂ or S₂?”.
+ * After comparing implicit target conversions, prefer the signed S₁ over
+ * the unsigned S₂ for these fixed-width pairs. */
 const SIGNED_PREFERENCE: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['sbyte', new Set(['byte', 'ushort', 'uint', 'ulong'])],
   ['short', new Set(['ushort', 'uint', 'ulong'])],

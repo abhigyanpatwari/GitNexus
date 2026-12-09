@@ -123,21 +123,18 @@ export function integerFits(arg: ExtensionArgument, target: string): Fit {
   return value >= range[0] && value <= range[1] ? 'yes' : 'no';
 }
 
+function hasBuiltinObjectConversion(type: string): boolean {
+  const underlying = type.replace(/\?$/u, '');
+  return PREDEFINED.has(underlying) || underlying === 'object' || type === 'null';
+}
+
 function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
-  const nullable = type.endsWith('?');
-  const target = nullable ? type.slice(0, -1) : type;
+  const target = type.replace(/\?$/u, '');
   if (arg.type === 'dynamic') return 'no';
   if (!arg.type) return 'unknown';
   if (arg.type === 'default') return 'yes';
-  if (arg.type === 'null' && (nullable || type.endsWith(']'))) return 'yes';
-  if (
-    target === 'object' &&
-    (PREDEFINED.has(arg.type.replace(/\?$/u, '')) ||
-      arg.type === 'object' ||
-      arg.type === 'object?' ||
-      arg.type === 'null')
-  )
-    return 'yes';
+  if (arg.type === 'null' && (type.endsWith('?') || type.endsWith(']'))) return 'yes';
+  if (target === 'object' && hasBuiltinObjectConversion(arg.type)) return 'yes';
   if (!PREDEFINED.has(target)) return undefined;
   if (
     !isNativeInteger(arg.type) &&

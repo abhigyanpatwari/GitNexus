@@ -47,6 +47,16 @@ function extractCSharpParameters(node: SyntaxNode): ParameterInfo[] {
   return extractParametersFromList(paramList);
 }
 
+/** Passing mode is part of an overload's graph identity, including for a ref receiver. */
+function rawParameterType(parameter: SyntaxNode, typeNode: SyntaxNode | null): string | null {
+  const raw = typeNode?.text?.trim() ?? null;
+  if (!raw) return raw;
+  const mode = parameter.namedChildren.find(
+    (child) => child.type === 'modifier' && REFERENCE_MODES.has(child.text),
+  );
+  return mode ? `${mode.text} ${raw}` : raw;
+}
+
 /** Extract parameters from a parameter_list node directly. */
 function extractParametersFromList(paramList: SyntaxNode): ParameterInfo[] {
   const params: ParameterInfo[] = [];
@@ -105,13 +115,6 @@ function extractParametersFromList(paramList: SyntaxNode): ParameterInfo[] {
         let typeName: string | null = typeNode
           ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
           : null;
-        const rawType = typeNode?.text?.trim() ?? null;
-        // Same-arity graph IDs use rawType. Passing by reference is
-        // part of an overload's signature, including for a ref receiver.
-        const mode = child.namedChildren.find(
-          (c) => c.type === 'modifier' && REFERENCE_MODES.has(c.text),
-        );
-
         // Detect ref / out modifiers inside the parameter node — prefix the type string
         for (let j = 0; j < child.namedChildCount; j++) {
           const c = child.namedChild(j);
@@ -136,7 +139,7 @@ function extractParametersFromList(paramList: SyntaxNode): ParameterInfo[] {
         params.push({
           name: nameNode.text,
           type: typeName,
-          rawType: mode && rawType ? `${mode.text} ${rawType}` : rawType,
+          rawType: rawParameterType(child, typeNode),
           isOptional,
           isVariadic: false,
         });
