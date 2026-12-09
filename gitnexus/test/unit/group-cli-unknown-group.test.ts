@@ -49,7 +49,7 @@ describe('group list, sync, add and remove when no group is configured under the
       await runGroup(args('team'));
 
       expect(logs.records().map((record) => [record.level, record.msg])).toEqual([
-        [50, 'Group "team" not found. Run group_list to see configured groups.'],
+        [50, 'Group "team" not found. Run `gitnexus group list` to see configured groups.'],
       ]);
       expect(console.log).not.toHaveBeenCalled();
       expect(process.exitCode).toBe(1);

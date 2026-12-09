@@ -36,8 +36,7 @@ function optionalUnitInterval(raw: FlagValue, flag: string): number | undefined 
  * The configuration of the group `name`, or `undefined` once the command has
  * said that no group is configured under it. `loadGroupConfig` throws for such
  * a name, and commander's async actions have no error handler: left alone, the
- * throw ends the command in a stack trace instead of the sentence the other
- * group commands print.
+ * throw ends the command in a stack trace instead of a sentence.
  */
 async function loadConfiguredGroup(groupDir: string, name: string) {
   const { GroupNotFoundError, loadGroupConfig } = await import('../core/group/config-parser.js');
@@ -45,7 +44,9 @@ async function loadConfiguredGroup(groupDir: string, name: string) {
     return await loadGroupConfig(groupDir);
   } catch (error) {
     if (!(error instanceof GroupNotFoundError)) throw error;
-    logger.error(`Group "${name}" not found. Run group_list to see configured groups.`);
+    logger.error(
+      `Group "${name}" not found. Run \`gitnexus group list\` to see configured groups.`,
+    );
     process.exitCode = 1;
     return undefined;
   }
