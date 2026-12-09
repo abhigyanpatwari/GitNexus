@@ -136,6 +136,12 @@ function globsMayExport(
 const isStdGlob = (imp: ParsedImport, names: ReadonlySet<string>): boolean =>
   imp.kind === 'wildcard' && !names.has('std') && STD_GLOB.test(imp.targetRaw);
 
+/** A path that names the standard crate. `std::m!` does so unless a module called `std` shadows it
+ * in scope: then it is a module path like any other, bound under its written spelling (macro-scope.ts). */
+function isStandardPath(path: string, context: MacroLookup): boolean {
+  return path.startsWith('::') || (STD_PATH.test(path) && context.standardRoot);
+}
+
 /** Registry name fallbacks do not establish macro visibility. In a textual scope
  * the last preceding definition wins, including two definitions on one line. */
 function resolveEvaluation(
@@ -144,10 +150,7 @@ function resolveEvaluation(
   file: ParsedFile,
   context: MacroLookup,
 ): MacroEvaluation | undefined {
-  // `std::m!` names the standard crate unless a module called `std` shadows it in scope: then
-  // it is a module path like any other, bound under its written spelling (macro-scope.ts).
-  const standardPath = STD_PATH.test(path) && (context.standardRoot || path.startsWith('::'));
-  if (standardPath || path.startsWith('::')) return standardFromPath(path, context);
+  if (isStandardPath(path, context)) return standardFromPath(path, context);
   // Any other path (`self::take`, `super::take`, `a::take`) is looked up under its written
   // spelling: `bindWrittenPathMacros` (macro-scope.ts) bound each module-qualified invocation
   // under that spelling, in the scope of the invocation, to the macro the path names. A path
@@ -287,31 +290,37 @@ interface ResolutionEnv {
   readonly exportable: ExportableNames;
 }
 
-function exportableNamesOf(
-  files: readonly ParsedFile[],
-  indexes: ScopeResolutionIndexes,
-): ExportableNames {
+function declaredNames(files: readonly ParsedFile[]): Set<string> {
   const names = new Set<string>();
-  let opaqueGlobs = false;
   for (const file of files) {
-    for (const def of file.localDefs) {
-      const name = def.qualifiedName?.split('.').at(-1);
-      if (name) names.add(name);
-    }
-    for (const imp of file.parsedImports) {
-      if ('localName' in imp) names.add(imp.localName);
-    }
+    for (const def of file.localDefs) names.add(def.qualifiedName?.split('.').at(-1) ?? '');
+    for (const imp of file.parsedImports) if ('localName' in imp) names.add(imp.localName);
   }
-  for (const file of files) {
-    opaqueGlobs ||= file.parsedImports.some(
+  return names;
+}
+
+function republishesOpaqueGlob(
+  files: readonly ParsedFile[],
+  names: ReadonlySet<string>,
+  indexes: ScopeResolutionIndexes,
+): boolean {
+  return files.some((file) =>
+    file.parsedImports.some(
       (imp) =>
         imp.kind === 'wildcard' &&
         imp.reexportsName !== false &&
         !isStdGlob(imp, names) &&
         !hasResolvedEdgeAt(imp.declaredAtScope, imp.atRange, { indexes }),
-    );
-  }
-  return { names, opaqueGlobs };
+    ),
+  );
+}
+
+function exportableNamesOf(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+): ExportableNames {
+  const names = declaredNames(files);
+  return { names, opaqueGlobs: republishesOpaqueGlob(files, names, indexes) };
 }
 
 function indexMacros(files: readonly ParsedFile[]) {
