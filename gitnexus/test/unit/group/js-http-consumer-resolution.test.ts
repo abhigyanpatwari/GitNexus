@@ -96,6 +96,27 @@ describe('JS/TS HTTP consumer resolution', () => {
     ).toEqual(['/api/widgets', '/service/users']);
   });
 
+  // In an object literal a non-computed `__proto__` key sets the prototype, whatever its spelling
+  // (`__proto__`, `'__proto__'`, `'\u005f_proto__'`, `"\x5f_proto__"`), and a string value is
+  // ignored: node reports `PATHS.__proto__` as Object.prototype, never the string. Only the other
+  // entries of the table are route paths.
+  it.each([
+    ['an identifier', "{ __proto__: '/fake', ITEMS: '/items' }"],
+    ['a quoted string', "{ '__proto__': '/fake', ITEMS: '/items' }"],
+    ['a unicode-escaped string', String.raw`{ '\u005f_proto__': '/fake', ITEMS: '/items' }`],
+    ['a hex-escaped string', String.raw`{ "\x5f_proto__": '/fake', ITEMS: '/items' }`],
+  ])('does not read a __proto__ key spelled as %s as a table entry', async (_spelling, table) => {
+    const runtime = new Function(`const PATHS = ${table}; return PATHS.__proto__;`)();
+    expect(typeof runtime).toBe('object');
+    const src = [
+      `const PATHS = ${table};`,
+      'axios.get(PATHS.__proto__);',
+      'axios.get(PATHS.ITEMS);',
+    ].join('\n');
+    const detections = await scanRepo({ 'src/client.ts': src }, 'src/client.ts');
+    expect(consumers(detections).map(({ path }) => path)).toEqual(['/items']);
+  });
+
   it('resolves a configured client and a table path imported from other files', async () => {
     const detections = await scanRepo(
       {

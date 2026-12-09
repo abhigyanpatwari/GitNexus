@@ -370,7 +370,9 @@ function flattenObjectLiteral(
     // A key containing `.` ('A.B') would collide with the nested path A → B
     // in the dotted encoding below. Member syntax cannot spell it anyway (only
     // a subscript can), so dropping it keeps every recorded path unambiguous.
-    if (key === null || key.includes('.')) continue;
+    // A non-computed `__proto__` key, in any spelling (`'\u005f_proto__'` decodes to it), sets
+    // the prototype and defines no property, so `T.__proto__` is never the entry's string.
+    if (key === null || key === '__proto__' || key.includes('.')) continue;
     const value = unwrapTsExpression(valueNode);
     const literal = literalStringOf(value);
     if (literal !== null) {
