@@ -1180,7 +1180,10 @@ class CsharpConstructorNames {
   private collectionType(spelling: string, location?: ArgumentLocation) {
     const type = this.conversionType(spelling, location);
     if (!location || !type?.frameworkCollection) return undefined;
-    const application = type.applications?.at(-1);
+    // The modeled framework types are top-level types with at most one generic application.
+    const applications = type.applications ?? [];
+    if (applications.length > 1) return undefined;
+    const [application] = applications;
     const argument = application?.args[0];
     if (!application?.insideDirective || !argument || stableType(argument))
       return { path: type.path, argument };

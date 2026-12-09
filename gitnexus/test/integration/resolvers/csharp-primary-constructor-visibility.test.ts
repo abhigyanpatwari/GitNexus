@@ -65,7 +65,8 @@ public static class Calls {
   ])(
     'captures the primary constructor of %s as %s in both extraction paths',
     (name, visibility) => {
-      const owner = owners.find((node) => node.childForFieldName('name')?.text === name)!;
+      const owner = owners.find((node) => node.childForFieldName('name')?.text === name);
+      if (!owner) throw new Error(`Missing primary constructor owner ${name}`);
       const method = csharpProvider.methodExtractor
         ?.extract(owner, {
           filePath: 'Types.cs',
