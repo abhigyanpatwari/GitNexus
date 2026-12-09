@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { rangesOverlap } from 'gitnexus-shared';
 import { expect, it } from 'vitest';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 import { goProvider } from '../../../src/core/ingestion/languages/go.js';
 import { extractParsedFile } from '../../../src/core/ingestion/scope-extractor-bridge.js';
 import { decodeReceiverChain } from '../../../src/core/ingestion/utils/receiver-chain-codec.js';
@@ -290,20 +291,22 @@ it('checks structural map operands and symbolic array bounds on calls and method
     'GoodComment',
     'GoodAnyFloat',
     'GoodRuneLength',
-  ].sort();
+  ].sort(compareCodeUnits);
   for (const kind of ['CALLS', 'ACCESSES'] as const) {
     const actual = getRelationships(graph, kind)
       .filter(({ rel }) => rel.targetId === 'Method:main.go:Item.Store#0')
       .map(({ source }) => source);
-    expect.soft([...new Set(actual)].sort(), kind).toEqual(accepted);
+    expect.soft([...new Set(actual)].sort(compareCodeUnits), kind).toEqual(accepted);
   }
-  const declined = (graph.resolutionOutcomes ?? []).flatMap((entry) =>
-    entry.kind === 'suppressed' &&
-    entry.reason === 'receiver-unresolved' &&
-    entry.name === 'Store' &&
-    entry.siteKind === 'call'
-      ? [entry.range.startLine]
-      : [],
+  const declined = new Set(
+    (graph.resolutionOutcomes ?? []).flatMap((entry) =>
+      entry.kind === 'suppressed' &&
+      entry.reason === 'receiver-unresolved' &&
+      entry.name === 'Store' &&
+      entry.siteKind === 'call'
+        ? [entry.range.startLine]
+        : [],
+    ),
   );
   const lines = source.split('\n');
   for (const name of [
@@ -324,6 +327,6 @@ it('checks structural map operands and symbolic array bounds on calls and method
     'BadRuneLength',
   ]) {
     const line = lines.findIndex((source) => source.startsWith(`func ${name}(`)) + 1;
-    expect.soft(declined.includes(line), name).toBe(true);
+    expect.soft(declined.has(line), name).toBe(true);
   }
 });

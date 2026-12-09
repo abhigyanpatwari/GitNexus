@@ -236,11 +236,9 @@ export function goIndexParameter(
     return;
   if (terms.length === 1 && (terms[0] === 'any' || terms[0] === 'comparable'))
     return { id: goTypeDeclarationKey(def), terms: [] };
-  if (terms.every((term) => GO_INDEX_SCALAR.test(term)))
-    return {
-      id: goTypeDeclarationKey(def),
-      terms: terms.map((name) => predeclaredScalar(name)!.base),
-    };
+  const scalars = terms.map((term) => predeclaredScalar(term));
+  if (scalars.every((scalar) => scalar !== undefined))
+    return { id: goTypeDeclarationKey(def), terms: scalars.map((scalar) => scalar.base) };
 }
 
 /** Include methods promoted from embedded interfaces in the declaring scope. */

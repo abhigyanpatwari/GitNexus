@@ -51,7 +51,7 @@ describe('Go type binding synthesis — 7 patterns', () => {
     const makeMatch = matches.find((m) => m['@type-binding.make']);
     expect(makeMatch?.['@type-binding.name']?.text).toBe('sl');
     expect(makeMatch?.['@type-binding.type']?.text).toBe('[]User');
-    expect(interpretGoTypeBinding(makeMatch!)?.rawTypeName).toBe('User');
+    expect(interpretGoTypeBinding(makeMatch ?? {})?.rawTypeName).toBe('User');
   });
 
   it('synthesizes make(map[K]V) type binding', () => {
@@ -61,7 +61,7 @@ describe('Go type binding synthesis — 7 patterns', () => {
     const makeMatch = matches.find((m) => m['@type-binding.make']);
     expect(makeMatch?.['@type-binding.name']?.text).toBe('m');
     expect(makeMatch?.['@type-binding.type']?.text).toBe('map[string]User');
-    expect(interpretGoTypeBinding(makeMatch!)?.rawTypeName).toBe('User');
+    expect(interpretGoTypeBinding(makeMatch ?? {})?.rawTypeName).toBe('User');
   });
 
   it('supplements qualified type constructor: pkg.Foo{}', () => {

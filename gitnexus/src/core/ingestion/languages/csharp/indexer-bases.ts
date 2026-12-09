@@ -97,10 +97,10 @@ export function recordIndexerBase(
 }
 
 function publicInstance(member: SyntaxNode): boolean {
-  const modifiers = member.namedChildren.filter((n) => n.type === 'modifier').map((n) => n.text);
-  return (
-    modifiers.includes('public') && !modifiers.includes('static') && !modifiers.includes('explicit')
+  const modifiers = new Set(
+    member.namedChildren.filter((n) => n.type === 'modifier').map((n) => n.text),
   );
+  return modifiers.has('public') && !modifiers.has('static') && !modifiers.has('explicit');
 }
 
 function sliceLengthProperty(node: SyntaxNode): boolean {

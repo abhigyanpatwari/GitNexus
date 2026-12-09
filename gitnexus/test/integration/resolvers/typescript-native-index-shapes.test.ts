@@ -31,14 +31,16 @@ describe('TypeScript native index shapes', () => {
   );
   it('keeps compiler-bound targets and records the rejected reads and calls', () => {
     const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'save');
-    const accepted = ['finite', 'numericTemplate', 'shadow'];
-    expect(calls.map((edge) => edge.source).sort((a, b) => a.localeCompare(b))).toEqual(accepted);
+    const accepted = new Set(['finite', 'numericTemplate', 'shadow']);
+    expect(calls.map((edge) => edge.source).sort((a, b) => a.localeCompare(b))).toEqual([
+      ...accepted,
+    ]);
     expect(new Set(calls.map((edge) => edge.rel.targetId))).toEqual(
       new Set(['Method:app.ts:User.save#0']),
     );
     expect(
       getRelationships(result(), 'ACCESSES').filter(
-        (edge) => edge.target === 'save' && !accepted.includes(edge.source),
+        (edge) => edge.target === 'save' && !accepted.has(edge.source),
       ),
     ).toEqual([]);
     const refusals = result().resolutionOutcomes?.flatMap((outcome) =>

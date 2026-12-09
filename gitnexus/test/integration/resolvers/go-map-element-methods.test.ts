@@ -39,11 +39,14 @@ it('checks the key against the made collection and the method against the select
     [...calls, ...reads].some((edge) => edge.source === 'copied' && edge.target === 'Touch'),
   ).toBe(true);
   expect(reads.some((edge) => edge.source === 'methodValue' && edge.target === 'Touch')).toBe(true);
-  const refused = getResolutionOutcomes(graph).filter(
-    (outcome) =>
+  const refused = new Set(
+    getResolutionOutcomes(graph).flatMap((outcome) =>
       outcome.kind === 'suppressed' &&
       outcome.reason === 'receiver-unresolved' &&
-      outcome.name === 'Touch',
+      outcome.name === 'Touch'
+        ? [outcome.range.startLine]
+        : [],
+    ),
   );
   for (const [index, line] of source.split('\n').entries()) {
     const name = /^func (wrong\w+)\(/.exec(line)?.[1];
@@ -52,9 +55,6 @@ it('checks the key against the made collection and the method against the select
       [...calls, ...reads].some((edge) => edge.source === name && edge.target === 'Touch'),
       name,
     ).toBe(false);
-    expect(
-      refused.some((outcome) => outcome.range.startLine === index + 1),
-      name,
-    ).toBe(true);
+    expect(refused.has(index + 1), name).toBe(true);
   }
 });

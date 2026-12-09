@@ -352,7 +352,7 @@ function checkRangeMember(container: string, via: IndexRoute): void {
   if (arr.startsWith('[') && arr.endsWith(']')) element = rustArrayElement(arr);
   else {
     const standard = STANDARD_COLLECTION.exec(written);
-    if (standard && standard[2] === 'Vec' && isStandardCollection(standard, via))
+    if (standard?.[2] === 'Vec' && isStandardCollection(standard, via))
       element = typeApplicationArguments(written)?.[0];
     else if (!builtinRustText(written, via)) return;
   }

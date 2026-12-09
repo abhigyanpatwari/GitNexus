@@ -98,13 +98,7 @@ function bindGoIndexedCall(
   );
   if (!selected || selected === 'predeclared') return;
   const def = selected.def;
-  if (
-    def.type !== 'Function' ||
-    !def.returnType ||
-    !def.declarationRange ||
-    def.parameterCount !== Number(arity)
-  )
-    return;
+  if (def.type !== 'Function' || !def.returnType || def.parameterCount !== Number(arity)) return;
   const result = goIndexedReturn(def, def.returnType, args, indexes);
   if (!result) return;
   const { type, substituted, declaredScope } = result;
@@ -124,9 +118,10 @@ function goIndexedReturn(
   args: readonly string[],
   indexes: ScopeResolutionIndexes,
 ) {
+  if (!def.declarationRange) return;
   const declaredScope = makeScopeId({
     filePath: def.filePath,
-    range: def.declarationRange!,
+    range: def.declarationRange,
     kind: 'Function',
   });
   const fn = indexes.scopeTree.getScope(declaredScope);
