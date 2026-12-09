@@ -260,50 +260,61 @@ function parsePositionKey(key: string): PositionTuple | undefined {
   return [Number(match[1]), Number(match[2])];
 }
 
+/** One entry per key that is a position, built from the position and the stored value. */
+function positioned<V, T>(
+  entries: Iterable<readonly [string, V]> | undefined,
+  entry: (position: PositionTuple, value: V) => T,
+): T[] {
+  const out: T[] = [];
+  for (const [key, value] of entries ?? []) {
+    const position = parsePositionKey(key);
+    if (position !== undefined) out.push(entry(position, value));
+  }
+  return out;
+}
+
+/** The keys that are positions. */
+function positions(keys: Iterable<string> | undefined): PositionTuple[] {
+  const out: PositionTuple[] = [];
+  for (const key of keys ?? []) {
+    const position = parsePositionKey(key);
+    if (position !== undefined) out.push(position);
+  }
+  return out;
+}
+
 /** Snapshot one worker file into structured-clone-safe plain data. */
 export function collectPythonSubtypeDispatchSideChannel(
   filePath: string,
 ): PythonSubtypeDispatchSideChannel | undefined {
-  const snapshotCounts = (files: Map<string, Map<string, number>>): CallShapeTuple[] => {
-    const entries: CallShapeTuple[] = [];
-    for (const [key, count] of files.get(filePath) ?? []) {
-      const position = parsePositionKey(key);
-      if (position !== undefined) entries.push([position[0], position[1], count]);
-    }
-    return entries;
-  };
-  const callSites = snapshotCounts(simplePositionalCallsByFile);
-  const memberCalls = snapshotCounts(memberPositionalCallsByFile);
-  const capacities = snapshotCounts(positionalCapacitiesByFile);
-  const receiverReturnMethods: PositionTuple[] = [];
-  for (const key of receiverReturnMethodsByFile.get(filePath) ?? []) {
-    const position = parsePositionKey(key);
-    if (position) receiverReturnMethods.push(position);
-  }
-  const ordinaryClasses: PositionTuple[] = [];
-  for (const key of ordinaryClassesByFile.get(filePath) ?? []) {
-    const position = parsePositionKey(key);
-    if (position) ordinaryClasses.push(position);
-  }
-  const keywordCalls: KeywordCallTuple[] = [];
-  for (const [key, shape] of keywordCallsByFile.get(filePath) ?? []) {
-    const position = parsePositionKey(key);
-    if (position) keywordCalls.push([...position, shape.positional, shape.keywords]);
-  }
-  const signatures: SignatureTuple[] = [];
-  for (const [key, signature] of signaturesByFile.get(filePath) ?? []) {
-    const position = parsePositionKey(key);
-    if (position) signatures.push([...position, signature]);
-  }
-  if (
-    !callSites.length &&
-    !capacities.length &&
-    !receiverReturnMethods.length &&
-    !ordinaryClasses.length &&
-    !keywordCalls.length &&
-    !signatures.length
-  )
-    return undefined;
+  const counts = (files: Map<string, Map<string, number>>): CallShapeTuple[] =>
+    positioned(
+      files.get(filePath),
+      ([line, column], count): CallShapeTuple => [line, column, count],
+    );
+  const callSites = counts(simplePositionalCallsByFile);
+  const memberCalls = counts(memberPositionalCallsByFile);
+  const capacities = counts(positionalCapacitiesByFile);
+  const receiverReturnMethods = positions(receiverReturnMethodsByFile.get(filePath));
+  const ordinaryClasses = positions(ordinaryClassesByFile.get(filePath));
+  const keywordCalls = positioned(
+    keywordCallsByFile.get(filePath),
+    (position, shape): KeywordCallTuple => [...position, shape.positional, shape.keywords],
+  );
+  const signatures = positioned(
+    signaturesByFile.get(filePath),
+    (position, signature): SignatureTuple => [...position, signature],
+  );
+  // Member call counts alone do not make a snapshot, as before.
+  const recorded = [
+    callSites,
+    capacities,
+    receiverReturnMethods,
+    ordinaryClasses,
+    keywordCalls,
+    signatures,
+  ];
+  if (recorded.every((list) => list.length === 0)) return undefined;
   return {
     kind: 'python-subtype-dispatch',
     ordinaryClasses,

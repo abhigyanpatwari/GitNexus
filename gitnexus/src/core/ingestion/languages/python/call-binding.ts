@@ -111,27 +111,20 @@ function roleOf(parameter: SyntaxNode): ParameterRole {
   return 'named';
 }
 
-/**
- * The signature a call binds against, or undefined when the parameter list does
- * not prove it: no declared receiver slot on a plain method, or a pattern parameter.
- */
-export function pythonSignatureOf(fnNode: SyntaxNode): PythonSignature | undefined {
-  const parameters = fnNode.childForFieldName('parameters');
-  if (parameters === null) return undefined;
-  const bound = classifyPythonBoundReceiver(fnNode);
-  const receiver = bound?.parameter;
-  if (receiver === undefined && !isPythonStaticLikeMethod(fnNode)) return undefined;
+interface DeclaredParameters {
+  readonly params: PythonParameterTuple[];
+  readonly varArgs: boolean;
+  readonly varKeywords: boolean;
+  readonly positionalOnlyCount: number;
+}
+
+/** The parameters after the receiver, in order; undefined when one is a pattern. */
+function declaredParameters(declared: readonly SyntaxNode[]): DeclaredParameters | undefined {
   const params: PythonParameterTuple[] = [];
   let varArgs = false;
   let varKeywords = false;
   let keywordOnly = false;
   let positionalOnlyCount = 0;
-  const declared = parameters.namedChildren.filter(
-    (parameter): parameter is SyntaxNode =>
-      parameter !== null &&
-      parameter.type !== 'comment' &&
-      !(receiver !== undefined && sameNode(parameter, receiver)),
-  );
   for (const parameter of declared) {
     switch (roleOf(parameter)) {
       case 'positional-separator':
@@ -157,6 +150,28 @@ export function pythonSignatureOf(fnNode: SyntaxNode): PythonSignature | undefin
       }
     }
   }
+  return { params, varArgs, varKeywords, positionalOnlyCount };
+}
+
+/**
+ * The signature a call binds against, or undefined when the parameter list does
+ * not prove it: no declared receiver slot on a plain method, or a pattern parameter.
+ */
+export function pythonSignatureOf(fnNode: SyntaxNode): PythonSignature | undefined {
+  const parameters = fnNode.childForFieldName('parameters');
+  if (parameters === null) return undefined;
+  const bound = classifyPythonBoundReceiver(fnNode);
+  const receiver = bound?.parameter;
+  if (receiver === undefined && !isPythonStaticLikeMethod(fnNode)) return undefined;
+  const declared = parameters.namedChildren.filter(
+    (parameter): parameter is SyntaxNode =>
+      parameter !== null &&
+      parameter.type !== 'comment' &&
+      !(receiver !== undefined && sameNode(parameter, receiver)),
+  );
+  const scanned = declaredParameters(declared);
+  if (scanned === undefined) return undefined;
+  const { params, varArgs, varKeywords, positionalOnlyCount } = scanned;
   const receiverIsPositionalOnly = parameters.namedChildren.some(
     (parameter) => parameter?.type === 'positional_separator',
   );
