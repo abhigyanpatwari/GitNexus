@@ -29,8 +29,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
-import { extractSpringRoutes } from '../../../../../src/core/ingestion/languages/java/spring-routes.js';
-import { JAVA_HTTP_PLUGIN } from '../../../../../src/core/group/extractors/http-patterns/java.js';
+import { extractSpringRoutes } from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
+import { JAVA_HTTP_PLUGIN } from '../../../../../dist/core/group/extractors/http-patterns/java.js';
 
 function parse(src: string): Parser.Tree {
   const p = new Parser();

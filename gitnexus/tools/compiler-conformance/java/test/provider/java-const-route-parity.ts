@@ -33,16 +33,16 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
-import { JAVA_HTTP_PLUGIN } from '../../../../../src/core/group/extractors/http-patterns/java.js';
-import type { HttpDetection } from '../../../../../src/core/group/extractors/http-patterns/types.js';
-import { extractSpringRoutes } from '../../../../../src/core/ingestion/languages/java/spring-routes.js';
-import { javaProvider } from '../../../../../src/core/ingestion/languages/java.js';
+import { JAVA_HTTP_PLUGIN } from '../../../../../dist/core/group/extractors/http-patterns/java.js';
+import type { HttpDetection } from '../../../../../dist/core/group/extractors/http-patterns/types.js';
+import { extractSpringRoutes } from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
+import { javaProvider } from '../../../../../dist/core/ingestion/languages/java.js';
 import {
   expandJavaWildcardStaticImports,
   extractJavaModuleConstants,
   foldJavaOperands,
-} from '../../../../../src/core/ingestion/route-extractors/java-const-resolver.js';
-import { normalizeExtractedRoutePath } from '../../../../../src/core/ingestion/route-extractors/route-path.js';
+} from '../../../../../dist/core/ingestion/route-extractors/java-const-resolver.js';
+import { normalizeExtractedRoutePath } from '../../../../../dist/core/ingestion/route-extractors/route-path.js';
 
 const parser = new Parser();
 const parseSource = (p: Parser, src: string): Parser.Tree => {

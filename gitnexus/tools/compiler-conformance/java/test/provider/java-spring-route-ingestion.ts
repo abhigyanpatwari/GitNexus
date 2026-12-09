@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
-import { extractSpringRoutes } from '../../../../../src/core/ingestion/languages/java/spring-routes.js';
+import { extractSpringRoutes } from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
 
 function parse(code: string): Parser.Tree {
   const parser = new Parser();
@@ -23,7 +23,7 @@ it('compiles Spring queries on first use and reuses them across files', async (t
   const compile = t.mock.method(Parser, 'Query');
   try {
     const spring =
-      await import('../../../../../src/core/ingestion/languages/java/spring-routes.js');
+      await import('../../../../../dist/core/ingestion/languages/java/spring-routes.js');
     assert.equal(compile.mock.callCount(), 0);
 
     const source = '@RestController class C { @GetMapping("/x") String x() { return ""; } }';

@@ -45,23 +45,23 @@ import {
   resolveJavaConstant,
   resolveJavaImport,
   type RepoConstants,
-} from '../../../../../src/core/ingestion/route-extractors/java-const-resolver.js';
-import { javaProvider } from '../../../../../src/core/ingestion/languages/java.js';
-import { unquoteSpringLiteral } from '../../../../../src/core/ingestion/route-extractors/spring-shared.js';
-import { createKnowledgeGraph } from '../../../../../src/core/graph/graph.js';
-import type { KnowledgeGraph } from '../../../../../src/core/graph/types.js';
+} from '../../../../../dist/core/ingestion/route-extractors/java-const-resolver.js';
+import { javaProvider } from '../../../../../dist/core/ingestion/languages/java.js';
+import { unquoteSpringLiteral } from '../../../../../dist/core/ingestion/route-extractors/spring-shared.js';
+import { createKnowledgeGraph } from '../../../../../dist/core/graph/graph.js';
+import type { KnowledgeGraph } from '../../../../../dist/core/graph/types.js';
 import {
   setJavaSpringMessageProducerFacts,
   setJavaSpringNonHttpHandlerFacts,
-} from '../../../../../src/core/ingestion/languages/java/capture-side-channel.js';
+} from '../../../../../dist/core/ingestion/languages/java/capture-side-channel.js';
 import {
   springDestinationsPhase,
   type SpringDestinationsOutput,
-} from '../../../../../src/core/ingestion/pipeline-phases/spring-destinations.js';
+} from '../../../../../dist/core/ingestion/pipeline-phases/spring-destinations.js';
 import type {
   PhaseResult,
   PipelineContext,
-} from '../../../../../src/core/ingestion/pipeline-phases/types.js';
+} from '../../../../../dist/core/ingestion/pipeline-phases/types.js';
 
 const parser = new Parser();
 parser.setLanguage(Java);
@@ -312,7 +312,7 @@ describe('parseJavaConstOperands', () => {
 describe('extractSpringRoutes constant value', () => {
   it('emits routePathExpr + operands for @Mapping(CONSTS.X)', async () => {
     const { extractSpringRoutes } =
-      await import('../../../../../src/core/ingestion/languages/java/spring-routes.js');
+      await import('../../../../../dist/core/ingestion/languages/java/spring-routes.js');
     const tree = parser.parse(`
 package com.winning.opt.demo;
 public class DemoController {
@@ -329,7 +329,7 @@ public class DemoController {
 
   it('keeps literal routes unchanged', async () => {
     const { extractSpringRoutes } =
-      await import('../../../../../src/core/ingestion/languages/java/spring-routes.js');
+      await import('../../../../../dist/core/ingestion/languages/java/spring-routes.js');
     const tree = parser.parse(`
 package com.winning.opt.demo;
 public class DemoController {
