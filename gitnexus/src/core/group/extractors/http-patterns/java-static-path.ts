@@ -97,10 +97,21 @@ function extendBuilderPath(
   let path = base;
   for (const arg of methodInvocationArguments(node)) {
     const segment = resolveArg(arg);
-    if (segment === null) return null;
+    if (segment === null || !segmentKeepsItsShape(segment, false)) return null;
     path = appendPath(path, segment);
   }
   return path;
+}
+
+/**
+ * Whether a path-segment argument contributes exactly the text it is written with. A segment API
+ * keeps a slash inside one segment and encodes `/`, `?`, `#` and `%` (or leaves the builder to
+ * encode them later), and which of the two a builder does is not decided by the source, so such a
+ * segment gives no path rather than a wrong one. A multi-segment method (`addPathSegments`) takes
+ * its slashes as separators, and a backslash is one there too.
+ */
+function segmentKeepsItsShape(segment: string, separatesSegments: boolean): boolean {
+  return !(separatesSegments ? /[?#%\\]/ : /[/?#%\\]/).test(segment);
 }
 
 function uriBuilderSeed(node: Parser.SyntaxNode, resolveArg?: JavaArgResolver): string | null {
@@ -255,7 +266,7 @@ export function extractOkHttpUrlExpression(
     }
     if (mName && HTTP_URL_SEGMENT_METHODS.has(mName)) {
       const sub = resolveFirstArg(cur, resolveArg);
-      if (sub === null) return null;
+      if (sub === null || !segmentKeepsItsShape(sub, mName.endsWith('Segments'))) return null;
       return appendPath(base, sub);
     }
     if (

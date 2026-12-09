@@ -100,3 +100,85 @@ describe('Java URI builder argument resolution', () => {
     );
   });
 });
+
+// A path-segment method keeps a slash inside one segment and encodes `/`, `?`, `#` and `%`
+// (OkHttp `addPathSegment`, Spring `pathSegment` once `encode()` runs), where the multi-segment
+// `addPathSegments` takes its slashes as separators. The source alone does not say whether the
+// encoding happens, so a segment with one of those characters gives no path rather than a wrong
+// one. javac 21 parses every row; no OkHttp or Spring jar exists on the host, so the encodings
+// themselves are documented behaviour of those libraries and were not run.
+const ROOT = 'UriComponentsBuilder.fromPath("/root")';
+const OK = 'new HttpUrl.Builder().scheme("https").host("h")';
+const SEGMENT_ROWS: [
+  name: string,
+  expression: string,
+  resolve: 'spring' | 'okhttp' | 'lambda',
+  expected: string | null,
+][] = [
+  ['a plain Spring segment', `${ROOT}.pathSegment("leaf").build().toUri()`, 'spring', '/root/leaf'],
+  [
+    'several Spring segments',
+    `${ROOT}.pathSegment("a", "b").build().toUri()`,
+    'spring',
+    '/root/a/b',
+  ],
+  ['a Spring path with slashes', `${ROOT}.path("/a/b").build().toUri()`, 'spring', '/root/a/b'],
+  ['a Spring segment with a slash', `${ROOT}.pathSegment("a/b").build().toUri()`, 'spring', null],
+  [
+    'a Spring segment with a question mark',
+    `${ROOT}.pathSegment("a?b").build().toUri()`,
+    'spring',
+    null,
+  ],
+  ['a Spring segment with a hash', `${ROOT}.pathSegment("a#b").build().toUri()`, 'spring', null],
+  [
+    'a Spring segment with a percent',
+    `${ROOT}.pathSegment("a%2Fb").build().toUri()`,
+    'spring',
+    null,
+  ],
+  [
+    'a Spring segment after a plain one',
+    `${ROOT}.pathSegment("ok", "a/b").build().toUri()`,
+    'spring',
+    null,
+  ],
+  ['a lambda segment with a slash', 'u -> u.pathSegment("a/b").build()', 'lambda', null],
+  ['a plain lambda segment', 'u -> u.pathSegment("leaf").build()', 'lambda', '/leaf'],
+  ['a plain OkHttp segment', `${OK}.addPathSegment("leaf").build()`, 'okhttp', '/leaf'],
+  ['an OkHttp segment with a slash', `${OK}.addPathSegment("a/b").build()`, 'okhttp', null],
+  ['an OkHttp segment with a question mark', `${OK}.addPathSegment("a?b").build()`, 'okhttp', null],
+  [
+    'an OkHttp encoded segment with a percent',
+    `${OK}.addEncodedPathSegment("a%2Fb").build()`,
+    'okhttp',
+    null,
+  ],
+  ['OkHttp segments split on slashes', `${OK}.addPathSegments("a/b").build()`, 'okhttp', '/a/b'],
+  ['OkHttp segments with a backslash', `${OK}.addPathSegments("a\\\\b").build()`, 'okhttp', null],
+  ['OkHttp segments with a hash', `${OK}.addPathSegments("a#b").build()`, 'okhttp', null],
+];
+
+const FOLDERS = {
+  spring: (node: Parser.SyntaxNode) => extractStaticPathExpression(node),
+  okhttp: (node: Parser.SyntaxNode) => extractOkHttpUrlExpression(node),
+  lambda: (node: Parser.SyntaxNode) => extractWebClientUriBuilderLambdaPath(node),
+};
+
+describe('Java path-segment arguments keep the shape of the request', () => {
+  const parseExpression = (expression: string): Parser.SyntaxNode => {
+    const tree = parser.parse(`class T { Object x = ${expression}; }`);
+    const value = tree.rootNode
+      .descendantsOfType('variable_declarator')[0]
+      ?.childForFieldName('value');
+    if (!value) throw new Error(`Missing expression ${expression}`);
+    return value;
+  };
+  for (const [name, expression, resolve, expected] of SEGMENT_ROWS) {
+    it(name, () => {
+      const node = parseExpression(expression);
+      const folded = FOLDERS[resolve](node);
+      assert.equal(folded, expected);
+    });
+  }
+});
