@@ -608,6 +608,86 @@ describe('barrier values observed by the recorder (#4424)', () => {
     },
   );
 
+  // A container that holds the validated object itself lets a callee or a write reach it.
+  const holder = 'const data = req.body; const box = { data };';
+  const renamed = 'const data = req.body; const box = { inner: data };';
+  const listed = 'const data = req.body; const box = [data];';
+  it.each([
+    ['an object handed to a call', holder, 'touch(box);', warning],
+    ['an object with a renamed slot handed to a call', renamed, 'touch(box);', warning],
+    ['an object written through', holder, 'box.data.host = req.query;', warning],
+    ['an array handed to a call', listed, 'touch(box);', warning],
+    ['an array written through', listed, 'box[0].host = req.query;', warning],
+    ['a spread of it handed to a call', holder, 'touch({ ...box });', warning],
+    [
+      'an array of spread elements',
+      'const data = req.body; const box = [...[data]];',
+      'touch(box);',
+      warning,
+    ],
+    [
+      'an object built after the check',
+      'const data = req.body;',
+      'const box = { data }; touch(box);',
+      warning,
+    ],
+    [
+      'an object nested in a literal',
+      'const data = req.body; const box = { wrap: { data } };',
+      'touch(box);',
+      warning,
+    ],
+    [
+      'an object chosen by a conditional',
+      'const data = req.body; const box = { d: flag ? data : req.other };',
+      'touch(box);',
+      warning,
+    ],
+    [
+      'an object copied from a literal',
+      'const data = req.body; const box = { ...{ data } };',
+      'touch(box);',
+      warning,
+    ],
+    ['an object never handed on', holder, '', safe],
+    [
+      'an object nested in a literal, never handed on',
+      'const data = req.body; const box = { wrap: { data } };',
+      '',
+      safe,
+    ],
+    [
+      'another member nested in a literal',
+      'const data = req.body; const box = { wrap: { d: req.other } };',
+      'touch(box);',
+      safe,
+    ],
+    [
+      'an object of another member',
+      'const data = req.body; const box = { data: req.other };',
+      'touch(box);',
+      safe,
+    ],
+    [
+      'an object with a primitive copied in',
+      'const data = req.body; const box = { n: data.host };',
+      'touch(box);',
+      safe,
+    ],
+    [
+      'an array of another member',
+      'const data = req.body; const box = [req.other];',
+      'touch(box);',
+      safe,
+    ],
+    ['an unrelated object', 'const data = req.body; const box = { a: 1 };', 'touch(box);', safe],
+  ] as const)(
+    'checks a validated object stored in a fresh container: %s (#4424)',
+    (_label, setup, between, result) => {
+      checkNested(setup, between, result);
+    },
+  );
+
   it.each([
     ['', '[req.body] = [req.query];'],
     ['', 'req[ "body" ] = req.query;'],

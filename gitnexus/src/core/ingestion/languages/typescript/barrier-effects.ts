@@ -205,7 +205,11 @@ function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): voi
     for (const { node: operand, copied } of passedOperands(arg)) {
       // The callee changes a slot of the copy, not of the operand: only what lies below it is shared.
       if (copied) add(operand, [null], true);
-      else add(operand, [null]);
+      else {
+        add(operand, [null]);
+        // It may also reach whatever the operand's own slots hold, such as a validated object.
+        add(operand, [], true);
+      }
     }
   }
 }
@@ -321,11 +325,33 @@ interface FreshEntry {
 }
 
 function literalEntries(literal: SyntaxNode): FreshEntry[] {
-  return literal.namedChildren.map((entry) =>
-    entry.type === 'spread_element'
-      ? { node: entry.namedChildren.find((child) => !child.isExtra) ?? entry, copied: true }
-      : { node: entry, copied: false },
-  );
+  return literal.namedChildren.flatMap((entry): FreshEntry[] => {
+    if (entry.type !== 'spread_element') return [{ node: entry, copied: false }];
+    const inner = unwrap(entry.namedChildren.find((child) => !child.isExtra) ?? null);
+    // Copying a literal copies its own slots, which are the entries it was written with.
+    if (inner?.type === 'object') return literalEntries(inner);
+    return [{ node: inner ?? entry, copied: true }];
+  });
+}
+
+/**
+ * Where the value of one slot comes from. A value that is not itself a path may still
+ * hold paths: `{ wrap: { data } }`, `flag ? a : b`. Each of those can be reached through
+ * the slot, so the slot is recorded as holding every one of them.
+ */
+function slotAliases(
+  target: number,
+  name: string,
+  value: SyntaxNode,
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  const direct = targetOf(value, operands);
+  const sources = direct
+    ? [direct]
+    : passedOperands(value).flatMap((operand) => targetOf(operand.node, operands) ?? []);
+  for (const source of sources)
+    aliases.push([target, source.binding, { path: source.path, targetProperty: name }]);
 }
 
 /** Whether the call is `Object.assign(...)` on the global object. */
@@ -362,12 +388,39 @@ function freshObjectEntries(
   return entries;
 }
 
+/** An array literal holds its elements themselves: `[a]` makes slot 0 the object `a` names. */
+function arrayAliases(
+  target: number,
+  literal: SyntaxNode,
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  const elements = literal.namedChildren.filter((element) => element.type !== 'comment');
+  for (const [index, element] of elements.entries()) {
+    const spread = element.type === 'spread_element';
+    const operand = spread ? unwrap(element.namedChild(0)) : element;
+    if (spread && operand?.type === 'array') {
+      arrayAliases(target, operand, operands, aliases);
+      continue;
+    }
+    // Any index read resolves to every element, so the name only has to be a slot.
+    if (spread) {
+      const source = targetOf(operand, operands);
+      if (source) aliases.push([target, source.binding, { path: source.path, copiedExcept: [] }]);
+    } else slotAliases(target, String(index), element, operands, aliases);
+  }
+}
+
 function collectAliases(
   left: SyntaxNode | null,
   right: SyntaxNode | null,
   operands: Operands,
   aliases: BarrierAlias[],
 ): void {
+  if (left?.type === 'identifier' && right?.type === 'array') {
+    arrayAliases(operands.resolve(left), right, operands, aliases);
+    return;
+  }
   const entries = left?.type === 'identifier' ? freshObjectEntries(right, operands) : undefined;
   if (!left || !entries) {
     const source = targetOf(right, operands);
@@ -392,8 +445,7 @@ function collectAliases(
     const name = literalSlot(node, operands);
     if (name === undefined || overridden.has(name)) continue;
     overridden.add(name);
-    const source = targetOf(node.childForFieldName('value') ?? node, operands);
-    if (source) aliases.push([target, source.binding, { path: source.path, targetProperty: name }]);
+    slotAliases(target, name, node.childForFieldName('value') ?? node, operands, aliases);
   }
 }
 
@@ -432,6 +484,7 @@ export function readBarrierEffects(
       const ref = targetOf(target, operands);
       if (!ref) return;
       const path = [...ref.path, ...slots];
+      if (inside && !path.length) path.push(null);
       const [first, ...tail] = path;
       writes.push({
         binding: ref.binding,
