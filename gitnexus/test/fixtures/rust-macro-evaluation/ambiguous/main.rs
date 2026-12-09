@@ -39,6 +39,12 @@ mod unresolved_glob {
     use unseen_crate::prelude::*;
     pub fn via_unresolved_glob() -> String { format!("{}", super::helper()) }
 }
+// A module that republishes a glob it cannot resolve may export any macro to its own glob importers.
+mod republisher { pub use unseen_crate::prelude::*; }
+mod via_republisher {
+    use crate::republisher::*;
+    pub fn via_republished_glob() -> String { format!("{}", super::helper()) }
+}
 // A module called `std` shadows the standard crate only inside its own parent module.
 mod shadowing {
     pub mod std { macro_rules! fwd { ($e:expr) => { $e } } pub(crate) use fwd; }

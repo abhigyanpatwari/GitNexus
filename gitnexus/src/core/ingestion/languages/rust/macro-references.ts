@@ -77,8 +77,14 @@ interface MacroLookup {
   readonly declarations: ReadonlyMap<string, readonly SymbolDefinition[]>;
   readonly implicitPrelude: boolean;
   readonly standardRoot: boolean;
-  /** Every name the workspace declares or imports: what a glob of an indexed module can export. */
-  readonly workspaceNames: ReadonlySet<string>;
+  readonly exportable: ExportableNames;
+}
+
+/** What a glob of an indexed module can export: the names the workspace declares or imports,
+ * and anything at all when some module republishes a glob (`pub use m::*`) that did not resolve. */
+interface ExportableNames {
+  readonly names: ReadonlySet<string>;
+  readonly opaqueGlobs: boolean;
 }
 
 const STD_PATH = /^(?:::)?std::(?:r#)?(\w+)$/u;
@@ -113,15 +119,22 @@ const STD_GLOB = /^(?:::)?(?:std|core|alloc)::/u;
 function globsMayExport(
   name: string,
   imports: ParsedFile['parsedImports'],
-  context: Pick<MacroLookup, 'indexes' | 'workspaceNames'>,
+  context: Pick<MacroLookup, 'indexes' | 'exportable'>,
 ): boolean {
-  const named = context.workspaceNames.has(name);
+  const { names, opaqueGlobs } = context.exportable;
   return imports.some((imp) => {
     if (imp.kind !== 'wildcard') return false;
-    if (!context.workspaceNames.has('std') && STD_GLOB.test(imp.targetRaw)) return false;
-    return named || !hasResolvedEdgeAt(imp.declaredAtScope, imp.atRange, context);
+    if (isStdGlob(imp, names)) return false;
+    return (
+      opaqueGlobs ||
+      names.has(name) ||
+      !hasResolvedEdgeAt(imp.declaredAtScope, imp.atRange, context)
+    );
   });
 }
+
+const isStdGlob = (imp: ParsedImport, names: ReadonlySet<string>): boolean =>
+  imp.kind === 'wildcard' && !names.has('std') && STD_GLOB.test(imp.targetRaw);
 
 /** Registry name fallbacks do not establish macro visibility. In a textual scope
  * the last preceding definition wins, including two definitions on one line. */
@@ -271,19 +284,34 @@ interface ResolutionEnv {
   readonly lookup: MacroLookup['lookup'];
   readonly definitions: ReadonlyMap<string, MacroEvaluation>;
   readonly declarations: ReadonlyMap<string, readonly SymbolDefinition[]>;
-  readonly workspaceNames: MacroLookup['workspaceNames'];
+  readonly exportable: ExportableNames;
 }
 
-function workspaceNamesOf(files: readonly ParsedFile[]): ReadonlySet<string> {
+function exportableNamesOf(
+  files: readonly ParsedFile[],
+  indexes: ScopeResolutionIndexes,
+): ExportableNames {
   const names = new Set<string>();
+  let opaqueGlobs = false;
   for (const file of files) {
     for (const def of file.localDefs) {
       const name = def.qualifiedName?.split('.').at(-1);
       if (name) names.add(name);
     }
-    for (const imp of file.parsedImports) if ('localName' in imp) names.add(imp.localName);
+    for (const imp of file.parsedImports) {
+      if ('localName' in imp) names.add(imp.localName);
+    }
   }
-  return names;
+  for (const file of files) {
+    opaqueGlobs ||= file.parsedImports.some(
+      (imp) =>
+        imp.kind === 'wildcard' &&
+        imp.reexportsName !== false &&
+        !isStdGlob(imp, names) &&
+        !hasResolvedEdgeAt(imp.declaredAtScope, imp.atRange, { indexes }),
+    );
+  }
+  return { names, opaqueGlobs };
 }
 
 function indexMacros(files: readonly ParsedFile[]) {
@@ -320,7 +348,7 @@ function moduleScopeOf(scope: ScopeId, indexes: ScopeResolutionIndexes): ScopeId
 function namesStandardCrate(
   site: ReferenceSite,
   imports: ParsedFile['parsedImports'],
-  context: Pick<MacroLookup, 'indexes' | 'workspaceNames'>,
+  context: Pick<MacroLookup, 'indexes' | 'exportable'>,
 ): boolean {
   const { indexes } = context;
   const claim = lookupNameClaim(site.inScope, 'std', indexes, {
@@ -387,7 +415,7 @@ function resolveFileMacroArguments(
       importsNamed: visible.named,
       implicitPrelude,
       standardRoot: rootIsStd(site),
-      workspaceNames: env.workspaceNames,
+      exportable: env.exportable,
     };
     const captures = synthesizeRustMacroArgumentCalls(input, (path) =>
       resolveEvaluation(path, site, file, context),
@@ -441,7 +469,7 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
   const unexpandedCrates = new Set(
     files.filter((file) => rustMacroFactsOf(file).unexpandedItems).map(crateOf),
   );
-  const workspaceNames = workspaceNamesOf(files);
+  const exportable = exportableNamesOf(files, indexes);
   const env: ResolutionEnv = {
     indexes,
     workspace,
@@ -449,7 +477,7 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
     lookup,
     definitions,
     declarations,
-    workspaceNames,
+    exportable,
   };
 
   for (const file of files) {
