@@ -11,7 +11,6 @@ import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { decodeReceiverChain, encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { goIndexOperand } from './index-operand.js';
 import { selectGoName } from './index-scalar.js';
-import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 
 const CALL_BASE = '$call:';
 type IndexStep = Extract<MixedChainStep, { kind: 'index' }>;
@@ -41,7 +40,8 @@ function indexedFreeCall(receiver: SyntaxNode): { base: string; steps: IndexStep
   if (arity === undefined || args.some((arg) => !/^[\p{L}_][\p{L}\p{Nd}_]*$/u.test(arg))) return;
   const at = node.startPosition;
   const base = [CALL_BASE + fn.text, at.row, at.column, arity, ...args].join(':');
-  return { base, steps: steps.reverse() };
+  steps.reverse();
+  return { base, steps };
 }
 
 export function captureGoIndexChain(
@@ -65,10 +65,8 @@ export function captureGoIndexChain(
         node,
         chain,
       );
-      return;
     }
   }
-  synthesizeReceiverChainCapture(grouped, node, undefined, goIndexOperand);
 }
 
 /** Scope these expression bindings to their exact source site. A variable or a
