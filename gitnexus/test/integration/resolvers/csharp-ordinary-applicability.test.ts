@@ -199,6 +199,57 @@ describe('C# receiver failures with a same-name source method', () => {
   });
 });
 
+describe('C# typeof argument identity', () => {
+  const valid = useFixture('csharp-typeof-overloads', {
+    'Types.cs': fixture('TypeObjects'),
+    'Other.cs': fixture('TypeObjectDeclarations'),
+  });
+  const invalid = useFixture('csharp-typeof-rejected', {
+    'Types.cs': fixture('TypeObjectsInvalid'),
+    'Other.cs': fixture('TypeObjectDeclarations'),
+  });
+  const collisions = useFixture('csharp-typeof-framework-peer', {
+    'Collisions.cs': fixture('FrameworkNames'),
+  });
+
+  it.each([
+    ['Source', 'Describe'],
+    ['Builtin', 'ViaAlias'],
+    ['Open', 'Global'],
+    ['Boxed', 'Box'],
+    ['ExternalFile', 'Describe'],
+    ['Assembly', 'Global'],
+  ])('%s reaches the parameter that accepts a type object', (caller, target) => {
+    const calls = getRelationships(valid(), 'CALLS').filter((edge) => edge.source === caller);
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual([`Method:Types.cs:Report.${target}#1`]);
+  });
+
+  it('preserves the source CreateInstance overload beside the framework call', () => {
+    const calls = getRelationships(collisions(), 'CALLS').filter(
+      (edge) => edge.source === 'Source',
+    );
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual([
+      'Method:Collisions.cs:Factory.CreateInstance#1',
+    ]);
+  });
+
+  it.each(['Shadow', 'Missing', 'BareGeneric', 'Late', 'NullableReference', 'FileOnly'])(
+    '%s keeps its compiler-negative invocation unresolved',
+    (caller) => {
+      const result = invalid();
+      expect(getRelationships(result, 'CALLS').filter((edge) => edge.source === caller)).toEqual(
+        [],
+      );
+      expect(
+        result.resolutionOutcomes?.filter(
+          (outcome) =>
+            outcome.kind === 'suppressed' && outcome.callerId?.includes('.' + caller + '#'),
+        ),
+      ).toHaveLength(1);
+    },
+  );
+});
+
 describe('C# enum arguments from const locals', () => {
   const valid = useFixture('csharp-enum-zero', { 'Calls.cs': fixture('EnumZero') });
   const invalid = useFixture('csharp-enum-invalid', { 'Calls.cs': fixture('EnumInvalid') });

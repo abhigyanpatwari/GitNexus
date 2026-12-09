@@ -171,6 +171,13 @@ const frameworkSpans: Compilation = {
   globals: [],
 };
 
+const runtimeTypeDefinition: SymbolDefinition[] = [];
+const reflectionTypes: Compilation = {
+  types: new Map([['System.Type', runtimeTypeDefinition]]),
+  namespaces: new Set(['System']),
+  globals: [],
+};
+
 const frameworkPrimitives: Compilation = {
   types: new Map(
     Array.from(CSHARP_PREDEFINED_TYPE_ALIASES.values(), (name): [string, SymbolDefinition[]] => [
@@ -458,19 +465,23 @@ class CsharpConstructorNames {
     return elements.size === 1 ? [...elements][0] : undefined;
   }
 
-  span(raw: string, element: string, start: NameScope): FrameworkSpan | undefined {
+  frameworkBinding(raw: string, start: NameScope, framework: Compilation) {
     const owners = this.ownersOf(start.file);
     if (!owners?.length || this.unknownMembership) return undefined;
     const definitions = new Set(
       owners.map((owner) =>
         owner !== undefined && this.projects?.inputsUnknown(owner)
           ? undefined
-          : this.lookup(raw, start, owner, false, frameworkSpans)?.types,
+          : this.lookup(raw, start, owner, false, framework)?.types,
       ),
     );
-    if (definitions.size !== 1) return undefined;
-    if (definitions.has(spanDefinition)) return { element, readOnly: false };
-    if (definitions.has(readOnlySpanDefinition)) return { element, readOnly: true };
+    return definitions.size === 1 ? [...definitions][0] : undefined;
+  }
+
+  span(raw: string, element: string, start: NameScope): FrameworkSpan | undefined {
+    const definition = this.frameworkBinding(raw, start, frameworkSpans);
+    if (definition === spanDefinition) return { element, readOnly: false };
+    if (definition === readOnlySpanDefinition) return { element, readOnly: true };
     return undefined;
   }
 
@@ -771,6 +782,29 @@ export function createCsharpInvocationTypeNames(
       const groups = names.targets(raw, scope);
       const parts = groups?.length === 1 ? groups[0] : undefined;
       return parts?.length === 1 ? parts[0] : null;
+    },
+    runtimeTypeAt(raw: string, filePath: string, id: ScopeId): boolean {
+      const file = parsed.get(filePath);
+      const scope = file && csharpNameScopes(file).get(id);
+      if (!scope || listParametersAt(file, id)?.has(canonicalName(raw))) return false;
+      return names.frameworkBinding(raw, scope, reflectionTypes) === runtimeTypeDefinition;
+    },
+    typeofOperand(raw: string, filePath: string, id: ScopeId): true | SymbolDefinition | undefined {
+      if (isCsharpReservedTypeKeyword(raw)) return true;
+      const file = parsed.get(filePath);
+      const scope = file && csharpNameScopes(file).get(id);
+      if (!scope) return undefined;
+      if (listParametersAt(file, id)?.has(canonicalName(raw))) return true;
+      const groups = names.targets(raw, scope);
+      if (groups?.length !== 1 || groups[0].length !== 1) return undefined;
+      const definition = groups[0][0];
+      const parent = owners.get(definition.nodeId)?.parent;
+      if (
+        (parent?.kind === 'Module' || parent?.kind === 'Namespace') &&
+        !definition.typeParameters?.length
+      )
+        return definition;
+      return undefined;
     },
     typeParameterAt(filePath: string, scope: ScopeId, name: string) {
       const file = parsed.get(filePath);

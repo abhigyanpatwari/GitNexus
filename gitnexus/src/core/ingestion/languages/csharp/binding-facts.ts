@@ -11,6 +11,7 @@ export interface InvocationFacts {
   partial?: boolean;
   implicitDefaultConstructor?: true;
   recordKind?: 'class' | 'struct';
+  topLevelVisibility?: 'public' | 'internal' | 'file';
   bases?: readonly string[];
   type?: string;
   static?: boolean;
@@ -74,6 +75,15 @@ function hasImplicitDefaultConstructor(decl: SyntaxNode, partial: boolean): bool
   );
 }
 
+function topLevelVisibility(decl: SyntaxNode): InvocationFacts['topLevelVisibility'] {
+  const parent = decl.parent;
+  if (parent?.type !== 'compilation_unit' && parent?.parent?.type !== 'namespace_declaration')
+    return undefined;
+  const modifiers = collectModifierTexts(decl);
+  if (modifiers.has('file')) return 'file';
+  return modifiers.has('public') ? 'public' : 'internal';
+}
+
 function typeFacts(decl: SyntaxNode, parametersOf: ParametersOf): InvocationFacts {
   const bases = decl.namedChildren.find((n) => n.type === 'base_list');
   const partial = decl.children.some(
@@ -82,6 +92,7 @@ function typeFacts(decl: SyntaxNode, parametersOf: ParametersOf): InvocationFact
   const inputs = implicitNativeInputs(decl, parametersOf);
   return {
     partial,
+    topLevelVisibility: topLevelVisibility(decl),
     ...(hasImplicitDefaultConstructor(decl, partial) && { implicitDefaultConstructor: true }),
     ...(decl.type === 'record_declaration' && {
       recordKind: decl.children.some((node) => node.type === 'struct')

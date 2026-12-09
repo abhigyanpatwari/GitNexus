@@ -220,6 +220,39 @@ function referenceArgumentFit(
   return arg.type === type ? 'yes' : 'no';
 }
 
+function visibleTypeOperand(
+  operand: true | SymbolDefinition | undefined,
+  file: string,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  if (!operand) return false;
+  if (operand === true || operand.filePath === file) return true;
+  const visibility = invocationFacts(operand, scopes)?.topLevelVisibility;
+  return (
+    visibility === 'public' ||
+    (visibility === 'internal' &&
+      invocationTypeNames(scopes)?.sameAssembly(operand.filePath, file) === true)
+  );
+}
+
+function typeObjectFit(operand: string, parameter: string, ctx: CallContext): Fit {
+  const names = invocationTypeNames(ctx.scopes);
+  const callerFile = ctx.scopes.scopeTree.getScope(ctx.caller)?.filePath;
+  if (
+    !callerFile ||
+    !visibleTypeOperand(
+      names?.typeofOperand(operand, callerFile, ctx.caller),
+      callerFile,
+      ctx.scopes,
+    )
+  )
+    return 'unknown';
+  const type = parameter.replace(/\?$/u, '');
+  if (type === 'object') return 'yes';
+  const file = ctx.scopes.scopeTree.getScope(ctx.declaration)?.filePath;
+  return file && names?.runtimeTypeAt(type, file, ctx.declaration) ? 'yes' : 'unknown';
+}
+
 function argumentFit(
   arg: ExtensionArgument,
   param: ExtensionParameter,
@@ -228,6 +261,7 @@ function argumentFit(
 ): Fit {
   if (arg.mode || param.mode === 'ref' || param.mode === 'out')
     return referenceArgumentFit(arg, param, type);
+  if (arg.evidence?.typeofOperand) return typeObjectFit(arg.evidence.typeofOperand, type, ctx);
   if (
     arg.type === 'dynamic' &&
     findClassBindingInScope(ctx.caller, arg.type, ctx.scopes, undefined, {

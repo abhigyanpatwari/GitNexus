@@ -7,6 +7,7 @@ export interface ExpressionEvidence {
   enumMember?: string;
   builtinNative?: true;
   defaultConstruction?: true;
+  typeofOperand?: string;
 }
 
 const integralLimits = new Map([
@@ -119,6 +120,12 @@ export function expressionEvidence(expr: SyntaxNode): ExpressionEvidence | undef
         type.text !== 'void' &&
         isCsharpReservedTypeKeyword(type.text)
         ? { type: type.text }
+        : undefined;
+    }
+    case 'typeof_expression': {
+      const operand = expr.childForFieldName('type');
+      return operand?.type === 'identifier' || operand?.type === 'predefined_type'
+        ? { type: '', typeofOperand: operand.text }
         : undefined;
     }
     case 'checked_expression':
