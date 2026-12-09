@@ -825,6 +825,12 @@ function nameFirstTagTakesSlot({item}) { return item.ping(); }
 /** @arg {{item: First}} opts */
 function argSynonym({item}) { return item.ping(); }
 /**
+ * @param {Object[]} opts
+ * @param {Second} opts.item
+ */
+function objectArrayAtPattern({item}) { return item.ping(); }
+
+/**
  * @param x note
  * @param {First} x
  */
@@ -867,6 +873,7 @@ function restPattern(x, ...[item]) { return item.ping(); }
     ['namelessTagTakesSlot', []],
     ['nameFirstTagTakesSlot', []],
     ['argSynonym', ['First']],
+    ['objectArrayAtPattern', []],
     ['untypedTagThenTyped', ['First']],
     ['tagTakenByPattern', []],
     ['sameNameAfterPattern', ['Second']],

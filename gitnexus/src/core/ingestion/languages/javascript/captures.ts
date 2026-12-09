@@ -733,7 +733,15 @@ function collectJsParamSlots(fn: SyntaxNode): JsParamSlot[] {
 
 const PROPERTY_TAG_ROOTS = new Set(['Object', 'object']);
 
-/** TypeScript groups dotted property tags under a documented object parameter. */
+/**
+ * TypeScript groups dotted property tags under a documented object parameter. An
+ * `Object[]` root is an array of records, not a record: tsc types the formal as
+ * `{ item: Second }[]`, so a destructured object pattern finds no `item` on it
+ * ("Property 'item' does not exist on type '{ item: Second; }[]'") and the group
+ * binds nothing. Only `Object` and `object` therefore own property tags here, while
+ * `paramTagsByFormalIndex` still keeps the dotted tags of an `Object[]` root out
+ * of the tag list, as the compiler does.
+ */
 function ownsPropertyTags({ type: spelling }: JsDocMember): boolean {
   return PROPERTY_TAG_ROOTS.has(spelling);
 }
