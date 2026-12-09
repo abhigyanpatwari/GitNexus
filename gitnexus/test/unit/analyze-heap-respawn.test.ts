@@ -125,6 +125,7 @@ const ADMITTED_OLD_SPACE_FLAG = `--max-old-space-size=${ADMITTED_MAIN_MB - 3 * 1
 
 describe('analyzeCommand heap respawn', () => {
   let initialNodeOptions: string | undefined;
+  let initialRespawnProgress: string | undefined;
   let stdoutWriteSpy: ReturnType<typeof vi.spyOn>;
   let stderrWriteSpy: ReturnType<typeof vi.spyOn>;
   let restoreStdoutIsTTY: (() => void) | undefined;
@@ -133,6 +134,7 @@ describe('analyzeCommand heap respawn', () => {
 
   beforeEach(() => {
     initialNodeOptions = process.env.NODE_OPTIONS;
+    initialRespawnProgress = process.env.GITNEXUS_RESPAWN_PROGRESS_TTY;
     delete process.env.GITNEXUS_MEMORY;
     vi.resetModules();
     spawnMock.mockReset();
@@ -160,6 +162,8 @@ describe('analyzeCommand heap respawn', () => {
     stderrWriteSpy.mockRestore();
     if (initialNodeOptions === undefined) delete process.env.NODE_OPTIONS;
     else process.env.NODE_OPTIONS = initialNodeOptions;
+    if (initialRespawnProgress === undefined) delete process.env.GITNEXUS_RESPAWN_PROGRESS_TTY;
+    else process.env.GITNEXUS_RESPAWN_PROGRESS_TTY = initialRespawnProgress;
   });
 
   it.each([
@@ -265,20 +269,25 @@ describe('analyzeCommand heap respawn', () => {
     expect(opts.env.GITNEXUS_RESPAWN_PROGRESS_TTY).toBe('1');
   });
 
-  it('does not force ANSI progress when the parent output is not a TTY', async () => {
-    delete process.env.NODE_OPTIONS;
-    restoreStdoutIsTTY = setStreamIsTTY(process.stdout, false);
-    restoreStderrIsTTY = setStreamIsTTY(process.stderr, false);
-    getHeapStatisticsMock.mockReturnValue({ heap_size_limit: 512 * 1024 * 1024 });
-    mockSpawnExit();
+  it.each([false, true])(
+    'keeps redirected stderr progress plain when parent stdout isTTY is %s',
+    async (stdoutIsTTY) => {
+      delete process.env.NODE_OPTIONS;
+      // An inherited flag must be dropped, not forwarded, when stderr is redirected.
+      process.env.GITNEXUS_RESPAWN_PROGRESS_TTY = '1';
+      restoreStdoutIsTTY = setStreamIsTTY(process.stdout, stdoutIsTTY);
+      restoreStderrIsTTY = setStreamIsTTY(process.stderr, false);
+      getHeapStatisticsMock.mockReturnValue({ heap_size_limit: 512 * 1024 * 1024 });
+      mockSpawnExit();
 
-    const { analyzeCommand } = await import('../../src/cli/analyze.js');
-    await analyzeCommand(undefined, {});
+      const { analyzeCommand } = await import('../../src/cli/analyze.js');
+      await analyzeCommand(undefined, {});
 
-    expect(spawnMock).toHaveBeenCalledTimes(1);
-    const [, , opts] = spawnMock.mock.calls[0];
-    expect(opts.env.GITNEXUS_RESPAWN_PROGRESS_TTY).toBeUndefined();
-  });
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      const [, , opts] = spawnMock.mock.calls[0];
+      expect(opts.env.GITNEXUS_RESPAWN_PROGRESS_TTY).toBeUndefined();
+    },
+  );
 
   it('does not re-exec when NODE_OPTIONS already defines max-old-space-size', async () => {
     process.env.NODE_OPTIONS = '--max-old-space-size=32768';
