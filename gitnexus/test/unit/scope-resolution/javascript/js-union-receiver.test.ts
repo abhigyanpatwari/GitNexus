@@ -50,6 +50,9 @@ describe('jsdoc union receivers — interpretJsTypeBinding', () => {
     expect(interpretType('ns.User | ns.Admin')?.rawTypeName).toBe('User|Admin');
     expect(interpretType('ns.User | Admin')?.rawTypeName).toBe('User|Admin');
     expect(interpretType('(ns.User | other.Admin | null)')?.rawTypeName).toBe('User|Admin');
+    expect(interpretType('User\u200CModel | Admin\u200DUser')?.rawTypeName).toBe(
+      'User\u200CModel|Admin\u200DUser',
+    );
   });
 
   it('leaves array-of-union and non-reference union wrappers untouched', () => {
@@ -64,6 +67,10 @@ describe('jsdoc union receivers — parseJsUnionArms & paren unwrapping', () => 
     expect(parseJsUnionArms('User | User')).toEqual(['User']);
     expect(parseJsUnionArms('(User) | (Admin) | null')).toEqual(['User', 'Admin']);
     expect(parseJsUnionArms('ns.User | Admin')).toEqual(['ns.User', 'Admin']);
+    expect(parseJsUnionArms('User\u200CModel | Admin\u200DUser')).toEqual([
+      'User\u200CModel',
+      'Admin\u200DUser',
+    ]);
   });
 
   it('suppresses malformed, oversized, all-nullish, and non-reference unions', () => {

@@ -7,7 +7,7 @@ import { jsArityCompatibility } from './arity.js';
 const MAX_UNION_SPELLING_LENGTH = 200;
 const NULLISH_ARMS = new Set(['null', 'undefined']);
 export const JS_UNION_ARM_RE =
-  /^(?:[$_\p{ID_Start}][$\p{ID_Continue}]*)(?:\.[$_\p{ID_Start}][$\p{ID_Continue}]*)*$/u;
+  /^(?:[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*)(?:\.[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*)*$/u;
 
 /** Unwrap one balanced outer `(...)` pair when it encloses the whole text. */
 export function stripOuterBalancedParens(text: string): string {
@@ -108,6 +108,9 @@ export function selectJsUnionReceiverOwner(
   model: SemanticModel,
   staticOnly: (member: SymbolDefinition) => boolean,
 ): SymbolDefinition | null | undefined {
+  // Prefer `declaredSpelling` so namespace-qualified unions (`models.User|models.Admin`)
+  // retain their qualifiers here even though `interpretJsTypeBinding` strips qualifiers
+  // from `rawTypeName` to satisfy Case 4's `!rawName.includes('.')` gate.
   const spelling = receiver.declaredSpelling ?? receiver.rawName;
   const arms = parseJsUnionArms(spelling);
   if (!arms) return arms === undefined ? undefined : null;
