@@ -955,10 +955,8 @@ class CsharpConstructorNames {
     for (const [index, arg] of args.entries()) {
       const type = this.isValueTypeArgument(arg, location, depth);
       if (typeof type === 'string') return type;
-      for (const part of parts) {
-        const failure = this.constraintFailure(part, index, type, access.call);
-        if (failure) return failure;
-      }
+      const failure = this.declaredArgumentFailure(parts, index, type, access.call);
+      if (failure) return failure;
       elements?.push(type);
       const name = canonicalName(formals[index].name);
       bindings?.set(name, type);
@@ -970,6 +968,19 @@ class CsharpConstructorNames {
       parts.some((part) => part.valueNamespaceRestrictions?.includes('other generic constraints'))
     )
       return 'generic constraints are unverified';
+    return undefined;
+  }
+
+  private declaredArgumentFailure(
+    parts: readonly SymbolDefinition[],
+    index: number,
+    argument: TypeArgument,
+    call: ConstructorCallSite,
+  ): string | undefined {
+    for (const part of parts) {
+      const failure = this.constraintFailure(part, index, argument, call);
+      if (failure) return failure;
+    }
     return undefined;
   }
 
