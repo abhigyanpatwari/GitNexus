@@ -106,6 +106,10 @@ function exitsExpression(node: SyntaxNode | null): boolean {
       return true;
     case 'block':
       return node.namedChildren.some(exitsExpression) && !breaksOwnLabel(node);
+    case 'loop_expression':
+      // Without a `break` a `loop` never completes (it diverges, or a return leaves
+      // the function), so nothing after it in the sequence runs.
+      return node.descendantsOfType('break_expression').length === 0;
     case 'expression_statement':
     case 'parenthesized_expression':
     case 'else_clause':
@@ -145,6 +149,28 @@ function conditionalChild(parent: SyntaxNode, child: SyntaxNode): boolean {
   );
 }
 
+/**
+ * A `for` evaluates its iterable once and runs its body zero or more times, a
+ * `while` evaluates its condition at least once and runs its body zero or more
+ * times, and a `loop` runs its body at least once. Like a conditional branch, a
+ * body that may run counts: the index does not evaluate iteration counts, so
+ * `for _ in [] as [i32; 0] { f(); }` still links `f`. Only a literal `false`
+ * condition rules the body out, as for `if`. A `for` pattern binds names and
+ * evaluates nothing.
+ */
+function loopChild(parent: SyntaxNode, child: SyntaxNode): boolean {
+  switch (parent.type) {
+    case 'for_expression':
+      return child.id !== parent.childForFieldName('pattern')?.id;
+    case 'while_expression': {
+      const condition = parent.childForFieldName('condition');
+      return child.id === condition?.id || literalBoolean(condition) !== false;
+    }
+    default:
+      return true;
+  }
+}
+
 function selectedMatchArm(block: SyntaxNode, arm: SyntaxNode): boolean {
   if (arm.type !== 'match_arm') return false;
   const value = literalBoolean(block.parent?.childForFieldName('value') ?? null);
@@ -171,6 +197,12 @@ function evaluatesChild(parent: SyntaxNode, child: SyntaxNode): boolean {
       return conditionalChild(parent, child);
     case 'match_expression':
       return true;
+    case 'for_expression':
+    case 'while_expression':
+    case 'loop_expression':
+      return loopChild(parent, child) && reachedInSequence(child);
+    case 'let_condition':
+      return child.id === parent.childForFieldName('value')?.id;
     case 'match_block':
       return selectedMatchArm(parent, child);
     case 'match_arm': {

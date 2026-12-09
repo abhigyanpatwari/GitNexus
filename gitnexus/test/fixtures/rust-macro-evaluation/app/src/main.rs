@@ -4,6 +4,7 @@ mod macros;
 use std::fmt::Write;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use crate::take as imported_forward;
 
@@ -169,6 +170,29 @@ fn via_external_path() { let _ = forward!(std::fs::File::open("missing")); }
 fn direct_external_path() { let _ = std::fs::File::open("missing"); }
 fn direct_local_path() -> i32 { MmapChoice::open("x") }
 
+// A loop body in a macro argument is run by the macro as the loop runs it:
+// `for` and `while` zero or more times, `loop` at least once. Each function
+// below states in a comment how often rustc runs `counted`; main checks it.
+static COUNTED: AtomicUsize = AtomicUsize::new(0);
+fn counted() -> i32 { COUNTED.fetch_add(1, Ordering::SeqCst); 7 }
+fn runs(f: fn()) -> usize { let before = COUNTED.load(Ordering::SeqCst); f(); COUNTED.load(Ordering::SeqCst) - before }
+macro_rules! each { ($it:expr, $body:expr) => { for _ in $it { $body; } } }
+fn loop_for_body() { forward!(for _ in 0..2 { counted(); }) } // 2
+fn loop_for_iterable() { forward!(for _ in [counted()] {}) } // 1
+fn loop_for_empty() { forward!(for _ in [] as [i32; 0] { counted(); }) } // 0, yet linked: iteration counts are not evaluated
+fn loop_while_body() { let mut i = 0; forward!(while i < 2 { counted(); i += 1; }) } // 2
+fn loop_while_condition() { forward!(while counted() < 0 {}) } // 1
+fn loop_while_let() { let mut it = [1, 2].into_iter(); forward!(while let Some(_) = it.next() { counted(); }) } // 2
+fn loop_if_let() { forward!(if let Some(_) = Some(counted()) {}) } // 1
+fn loop_until_break() { forward!(loop { counted(); break; }) } // 1
+fn loop_break_value() { let _ = forward!(loop { break counted(); }); } // 1
+fn loop_labeled() { forward!('outer: loop { loop { counted(); break 'outer; } }) } // 1
+fn loop_in_transcriber() { each!([1, 2], counted()) } // 2
+fn loop_after_break() { forward!(loop { break; counted(); }) } // 0
+fn loop_while_false() { forward!(while false { counted(); }) } // 0
+fn loop_closure_body() { forward!(loop { let _f = || counted(); break; }) } // 0
+fn loop_after_endless() { forward!({ loop { return; } counted(); }) } // 0
+
 fn noop_waker() -> Waker {
     fn clone(_: *const ()) -> RawWaker { RawWaker::new(std::ptr::null(), &TABLE) }
     fn noop(_: *const ()) {}
@@ -220,4 +244,9 @@ fn main() {
     assert_eq!(import_std::via_inner_user(), 0);
     assert_eq!(import_same_scope::via_same_scope_glob(), 7);
     via_external_path(); direct_external_path(); assert_eq!(direct_local_path(), 17);
+    assert_eq!(
+        [runs(loop_for_body), runs(loop_for_iterable), runs(loop_for_empty), runs(loop_while_body), runs(loop_while_condition), runs(loop_while_let), runs(loop_if_let), runs(loop_until_break), runs(loop_break_value), runs(loop_labeled), runs(loop_in_transcriber)],
+        [2, 1, 0, 2, 1, 2, 1, 1, 1, 1, 2]
+    );
+    assert_eq!([runs(loop_after_break), runs(loop_while_false), runs(loop_closure_body), runs(loop_after_endless)], [0; 4]);
 }

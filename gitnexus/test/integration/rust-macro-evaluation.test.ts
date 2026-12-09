@@ -112,6 +112,25 @@ describe('Rust macro argument evaluation', () => {
     ]);
   });
 
+  // rustc runs a loop body as often as main asserts. A body that may run is
+  // linked like a conditional branch; the index does not count iterations, so
+  // an empty `for` is linked too.
+  it.each([
+    'loop_for_body',
+    'loop_for_iterable',
+    'loop_for_empty',
+    'loop_while_body',
+    'loop_while_condition',
+    'loop_while_let',
+    'loop_if_let',
+    'loop_until_break',
+    'loop_break_value',
+    'loop_labeled',
+    'loop_in_transcriber',
+  ])('%s evaluates the source call to counted', (caller) => {
+    expect(edges.get(caller)).toContain('Function:src/main.rs:counted');
+  });
+
   it('evaluates an awaited call written in a macro argument', () => {
     expect(edges.get('via_await')).toEqual(['Function:src/main.rs:async_helper']);
     expect(edges.get('via_transcriber_await')).toEqual(['Function:src/main.rs:async_helper']);
@@ -157,6 +176,12 @@ describe('Rust macro argument evaluation', () => {
     'via_outer_import',
     'via_inner_erase',
     'via_inner_user',
+    // A loop body the macro never reaches: after a break, behind a literal false
+    // condition, inside a closure, after a loop that never ends.
+    'loop_after_break',
+    'loop_while_false',
+    'loop_closure_body',
+    'loop_after_endless',
   ])('%s has no call to an unrelated source function', (caller) => {
     expect(edges.get(caller)).toEqual([]);
   });
