@@ -8,116 +8,304 @@ import {
   constructorRefusal,
   type ConstructorAccess,
 } from './constructor-access.js';
-import { hasImplicitNumericConversion } from './conversion-rank.js';
-import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import {
+  betterTarget,
+  constructorOperand,
+  implicitConversion,
+  type ConstructorTypeContext,
+  type ConversionContext,
+  type Match,
+  type Operand,
+} from './constructor-conversions.js';
+import { csharpArraySuffix, csharpParameterMode } from './heritage-type-shape.js';
+import { canonicalName } from './identifiers.js';
 
-type Match = 'applicable' | 'inapplicable' | 'unknown';
+export type { ConstructorTypeContext } from './constructor-conversions.js';
 
-/** Built-in vector element types have an identity conversion. Only reference
- * elements additionally support array covariance. */
-function vectorConversion(actual: string, formal: string): Match {
-  if (actual === 'null') return 'applicable';
-  if (!actual.endsWith('[]'))
-    return isCsharpReservedTypeKeyword(actual) ? 'inapplicable' : 'unknown';
-  const from = actual.slice(0, -2);
-  const to = formal.slice(0, -2);
-  if (!isCsharpReservedTypeKeyword(from) || !isCsharpReservedTypeKeyword(to)) return 'unknown';
-  return from === to || (from === 'string' && to === 'object') ? 'applicable' : 'inapplicable';
+interface Argument {
+  readonly type: Operand;
+  readonly mode?: string;
+  readonly name?: string;
+  readonly constant?: string | null;
+}
+interface Formal {
+  readonly type: Operand;
+  readonly mode?: string;
+  readonly genericParameter: boolean;
+}
+interface Candidate {
+  readonly definition: SymbolDefinition;
+  /** Formals in call-site argument order, after named binding and expansion. */
+  readonly parameters: readonly Formal[];
+  readonly expanded: boolean;
+  readonly count: number;
+  readonly omitted: number;
+  readonly match: Match;
 }
 
-/** Every array type, whatever its rank or element type, converts to object. */
-function isArrayType(type: string): boolean {
-  return /\[,*\]$/u.test(type);
+function argumentConversion(arg: Argument, formal: Formal, conversions: ConversionContext): Match {
+  if (arg.mode !== undefined || formal.mode === 'ref' || formal.mode === 'out') {
+    const readonlyReference = formal.mode === 'in' && arg.mode === 'ref';
+    if (arg.mode !== formal.mode && !readonlyReference) return 'inapplicable';
+    if (!arg.type.identity || !formal.type.identity) return 'unknown';
+    return arg.type.identity === formal.type.identity ? 'applicable' : 'inapplicable';
+  }
+  return implicitConversion(arg.type, formal.type, conversions, arg.constant);
 }
 
-function conversion(actual: string, formal: string): Match {
-  if (!actual) return 'unknown';
-  if (formal.endsWith('[]')) return vectorConversion(actual, formal);
-  if (!isCsharpReservedTypeKeyword(formal)) return 'unknown';
-  if (actual === 'null')
-    return formal === 'object' || formal === 'string' ? 'applicable' : 'inapplicable';
-  if (formal === 'object' && isArrayType(actual)) return 'applicable';
-  if (!isCsharpReservedTypeKeyword(actual)) return 'unknown';
-  if (actual === formal || formal === 'object' || hasImplicitNumericConversion(actual, formal))
-    return 'applicable';
-  // Several integral conversions depend on the literal value. The site carries its type.
-  if (actual === 'int' && integralConstantTargets.has(formal)) return 'unknown';
-  return 'inapplicable';
-}
-
-const integralConstantTargets = new Set(['sbyte', 'byte', 'short', 'ushort', 'uint', 'ulong']);
-
-function applicability(def: SymbolDefinition, args: readonly string[]): Match {
-  const formals = def.declaredParameterTypes ?? def.parameterTypes ?? [];
-  if (def.parameterCount === undefined) return 'unknown';
-  const conversions = new Set(args.map((arg, i) => conversion(arg, formals[i] ?? '')));
-  if (conversions.has('inapplicable')) return 'inapplicable';
-  return conversions.has('unknown') ? 'unknown' : 'applicable';
+function variadic(def: SymbolDefinition): boolean {
+  return def.parameterTypes?.includes('params') === true;
 }
 
 function fitsArity(def: SymbolDefinition, arity: number): boolean {
-  return arity >= (def.requiredParameterCount ?? 0) && arity <= (def.parameterCount ?? Infinity);
+  if (arity < (def.requiredParameterCount ?? 0)) return false;
+  return variadic(def) || def.parameterCount === undefined || arity <= def.parameterCount;
 }
 
-/** Compare conversions argument by argument. A better conversion for one
- * argument cannot compensate for a worse conversion for another. */
-function better(left: SymbolDefinition, right: SymbolDefinition, args: readonly string[]): boolean {
-  let wins = false;
-  const a = left.declaredParameterTypes ?? left.parameterTypes ?? [];
-  const b = right.declaredParameterTypes ?? right.parameterTypes ?? [];
-  for (const [index, actual] of args.entries()) {
-    if (a[index] === b[index]) continue;
-    if (actual === b[index]) return false;
-    if (actual !== a[index] && conversion(a[index], b[index]) !== 'applicable') return false;
-    wins = true;
+function formalAt(text: string, context: ConstructorTypeContext, def: SymbolDefinition): Formal {
+  const prefix = csharpParameterMode.exec(text)?.[0] ?? '';
+  const spelling = text.slice(prefix.length);
+  return {
+    type: constructorOperand(spelling, context, def),
+    mode: prefix.trim() || undefined,
+    genericParameter: context.substitutions.has(csharpArraySuffix(spelling)?.element ?? spelling),
+  };
+}
+
+function parameterSlot(
+  arg: Argument,
+  index: number,
+  def: SymbolDefinition,
+  count: number,
+  expanded: boolean,
+): number {
+  if (arg.name) return def.parameterNames?.indexOf(canonicalName(arg.name)) ?? -1;
+  return expanded ? Math.min(index, count - 1) : index;
+}
+
+function allRequiredSupplied(
+  def: SymbolDefinition,
+  used: ReadonlySet<number>,
+  count: number,
+  expanded: boolean,
+): boolean {
+  const required = def.requiredParameterCount ?? 0;
+  for (let i = 0; i < required; i++) if (!used.has(i)) return false;
+  return expanded || !variadic(def) || used.has(count - 1);
+}
+
+/** A named argument permits subsequent positional arguments only in declaration order.
+ * An explicitly named params parameter consumes the entire tail. */
+function argumentPositions(
+  args: readonly Argument[],
+  def: SymbolDefinition,
+  count: number,
+  expanded: boolean,
+): number[] | undefined {
+  const used = new Set<number>();
+  const result: number[] = [];
+  let namedOutOfOrder = false;
+  for (const [i, arg] of args.entries()) {
+    if (!arg.name && namedOutOfOrder) return undefined;
+    const slot = parameterSlot(arg, i, def, count, expanded);
+    if (slot < 0 || slot >= count) return undefined;
+    const tail = expanded && slot === count - 1;
+    if (arg.name && tail && i + 1 < args.length) return undefined;
+    if (used.has(slot) && (arg.name || !tail)) return undefined;
+    namedOutOfOrder ||= !!arg.name && slot !== i;
+    used.add(slot);
+    result.push(slot);
   }
-  return wins || (left.parameterCount === args.length && right.parameterCount !== args.length);
+  return allRequiredSupplied(def, used, count, expanded) ? result : undefined;
+}
+
+function candidateForm(
+  def: SymbolDefinition,
+  formals: readonly Formal[],
+  args: readonly Argument[],
+  conversions: ConversionContext,
+  expanded: boolean,
+): Candidate | undefined {
+  const positions = argumentPositions(args, def, formals.length, expanded);
+  if (!positions) return undefined;
+  const last = formals.length - 1;
+  const parameters = positions.map((i) => formals[i]);
+  if (expanded) {
+    const element = formals[last]?.type.element;
+    if (!element || formals[last].type.rank !== '[]') {
+      return {
+        definition: def,
+        parameters,
+        expanded,
+        count: formals.length,
+        omitted: 0,
+        match: 'unknown',
+      };
+    }
+    for (const [i, position] of positions.entries()) {
+      if (position === last) parameters[i] = { ...formals[last], type: element };
+    }
+  }
+  const matches = args.map((arg, i) => argumentConversion(arg, parameters[i], conversions));
+  if (matches.includes('inapplicable')) return undefined;
+  const supplied = new Set(positions);
+  if (expanded) supplied.add(last);
+  return {
+    definition: def,
+    parameters,
+    expanded,
+    count: formals.length,
+    omitted: formals.length - supplied.size,
+    match: matches.includes('unknown') ? 'unknown' : 'applicable',
+  };
+}
+
+function applicability(
+  def: SymbolDefinition,
+  args: readonly Argument[],
+  context: ConstructorTypeContext,
+  conversions: ConversionContext,
+): Candidate | undefined {
+  const raw = def.declaredParameterTypes ?? def.parameterTypes ?? [];
+  const formals = raw.filter((t) => t !== 'params').map((t) => formalAt(t, context, def));
+  const normal = candidateForm(def, formals, args, conversions, false);
+  if (normal?.match === 'applicable' || !variadic(def)) return normal;
+  const expanded = candidateForm(def, formals, args, conversions, true);
+  return normal ?? expanded;
+}
+
+function conversionPreference(
+  actual: Operand,
+  left: Operand,
+  right: Operand,
+  conversions: ConversionContext,
+): number {
+  if (left.identity !== undefined && left.identity === right.identity) return 0;
+  if (actual.identity !== undefined) {
+    if (actual.identity === left.identity) return 1;
+    if (actual.identity === right.identity) return -1;
+  }
+  if (betterTarget(left, right, conversions)) return 1;
+  return betterTarget(right, left, conversions) ? -1 : 0;
+}
+
+function equivalentTie(left: Candidate, right: Candidate, args: readonly Argument[]): boolean {
+  if (left.expanded !== right.expanded) return !left.expanded;
+  if (left.expanded && left.count !== right.count) return left.count > right.count;
+  const moreSpecific = (candidate: Candidate, rival: Candidate) =>
+    candidate.parameters.some(
+      (p, i) => !p.genericParameter && rival.parameters[i].genericParameter,
+    );
+  const specificLeft = moreSpecific(left, right);
+  const specificRight = moreSpecific(right, left);
+  if (specificLeft || specificRight) return specificLeft && !specificRight;
+  if ((left.omitted === 0) !== (right.omitted === 0)) return left.omitted === 0;
+  // With the modifier omitted, passing by value is better than passing by readonly reference.
+  const valueModes = (candidate: Candidate) =>
+    candidate.parameters.every((p, i) => p.mode === args[i].mode);
+  return valueModes(left) && !valueModes(right);
+}
+
+/** One better conversion wins only if no other argument prefers the rival.
+ * Member tie-breakers require equivalent effective parameter type sequences. */
+function better(
+  left: Candidate,
+  right: Candidate,
+  args: readonly Argument[],
+  conversions: ConversionContext,
+): boolean {
+  const preferences = args.map((arg, i) =>
+    conversionPreference(arg.type, left.parameters[i].type, right.parameters[i].type, conversions),
+  );
+  if (preferences.includes(-1)) return false;
+  if (preferences.includes(1)) return true;
+  return (
+    left.parameters.every(
+      (p, i) =>
+        p.type.identity !== undefined && p.type.identity === right.parameters[i].type.identity,
+    ) && equivalentTie(left, right, args)
+  );
 }
 
 function selectApplicable(
-  candidates: readonly SymbolDefinition[],
-  args: readonly string[],
+  viable: readonly Candidate[],
+  args: readonly Argument[],
+  conversions: ConversionContext,
 ): ReceiverMemberResolution {
-  const viable = candidates.filter((def) => applicability(def, args) !== 'inapplicable');
-  if (!viable.length) return constructorRefusal('constructor argument types', candidates);
-  if (viable.some((def) => applicability(def, args) === 'unknown'))
-    return constructorRefusal('constructor conversion is not proven', viable, 'unknown');
-  const selected = viable.find((def) =>
-    viable.every((other) => def === other || better(def, other, args)),
+  const winner = viable.find(
+    (c) =>
+      c.match === 'applicable' &&
+      viable.every((other) => c === other || better(c, other, args, conversions)),
   );
-  if (selected) return { kind: 'resolved', definition: selected };
-  return constructorRefusal('ambiguous constructor overload', viable, 'ambiguous');
+  if (winner) return { kind: 'resolved', definition: winner.definition };
+  const definitions = viable.map((c) => c.definition);
+  if (viable.some((c) => c.match === 'unknown'))
+    return constructorRefusal('constructor conversion is not proven', definitions, 'unknown');
+  return constructorRefusal('ambiguous constructor overload', definitions, 'ambiguous');
+}
+
+function implicitDefault(
+  parts: readonly SymbolDefinition[],
+  instances: readonly SymbolDefinition[],
+): boolean {
+  if (instances.length === 0) return true;
+  const valueType = parts.some(
+    (p) => p.type === 'Struct' || p.valueNamespaceRestrictions?.includes('struct'),
+  );
+  return valueType && !instances.some((ctor) => !variadic(ctor) && ctor.parameterCount === 0);
+}
+
+function callArguments(call: ConstructorCallSite, context: ConstructorTypeContext): Argument[] {
+  return (call.site.argumentTypes ?? []).map((spelling, i) => {
+    const details = call.site.argumentDetails?.[i];
+    const value =
+      !spelling && details?.lookup ? context.argumentValue?.(details.lookup) : undefined;
+    const required = details?.requiredBuiltin;
+    // A contextual cast is evidence only when its target denotes the builtin at this call site.
+    const proven = !required || context.isBuiltinType?.(required);
+    const type = constructorOperand(proven ? (value?.type ?? spelling) : '', context);
+    const constant = details?.constantValue ?? value?.constantValue;
+    return {
+      type,
+      mode: details?.mode,
+      name: details?.name,
+      constant: constant ?? (value?.isConstant ? null : undefined),
+    };
+  });
 }
 
 export function selectImportedConstructor(
   parts: readonly SymbolDefinition[],
   call: ConstructorCallSite,
   access: ConstructorAccess,
+  context: ConstructorTypeContext,
 ): ReceiverMemberResolution {
   const ctors = new Map(parts.flatMap(call.constructorsOf).map((def) => [def.nodeId, def]));
   const instances = [...ctors.values()].filter(
     (ctor) => !ctor.valueNamespaceRestrictions?.includes('static'),
   );
-  const arity = call.site.arity;
+  const { arity } = call.site;
   if (arity === undefined)
     return constructorRefusal('constructor argument count is unknown', instances, 'unknown');
+  if (arity === 0 && implicitDefault(parts, instances))
+    return { kind: 'resolved', definition: parts[0] };
   const candidates = instances.filter((ctor) => fitsArity(ctor, arity));
-  if (!candidates.length) {
-    if (arity === 0 && (!instances.length || parts[0].type === 'Struct'))
-      return { kind: 'resolved', definition: parts[0] };
+  if (!candidates.length)
     return constructorRefusal('constructor argument count', instances.length ? instances : parts);
+  const args = callArguments(call, context);
+  if (args.length !== arity || args.some((arg) => arg.type.category === 'unknown')) {
+    return constructorRefusal('unknown argument type', candidates, 'unknown');
   }
-  const args = call.site.argumentTypes ?? [];
-  if (args.length !== arity)
-    return constructorRefusal('constructor arguments are unknown', candidates, 'unknown');
-  const accessible = candidates.filter((ctor) =>
-    accessibleDeclaration([ctor], parts, access, true),
+  const conversions = { ...context, scopes: call.scopes };
+  const viable = candidates.flatMap((def) => applicability(def, args, context, conversions) ?? []);
+  const accessible = viable.filter((c) =>
+    accessibleDeclaration([c.definition], parts, access, true),
   );
-  const result = selectApplicable(accessible, args);
-  if (result.kind !== 'inapplicable') return result;
-  const visible = new Set(accessible);
-  const hidden = candidates.filter(
-    (ctor) => !visible.has(ctor) && applicability(ctor, args) === 'applicable',
-  );
-  return hidden.length ? constructorRefusal('inaccessible constructor', hidden) : result;
+  if (accessible.length) return selectApplicable(accessible, args, conversions);
+  if (viable.length)
+    return constructorRefusal(
+      'inaccessible constructor',
+      viable.map((c) => c.definition),
+    );
+  return constructorRefusal('constructor argument types', candidates);
 }

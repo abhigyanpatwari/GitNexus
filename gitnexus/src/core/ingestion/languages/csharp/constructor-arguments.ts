@@ -594,20 +594,28 @@ export class CsharpConstructorArguments {
     if (!field && node.endIndex > use.startIndex) return unknown;
     const annotation = declaration.childForFieldName('type');
     const type = spelling(annotation);
-    if (constant || annotation?.type === 'implicit_type') {
-      const value = variableInitializer(node);
-      if (!value) return unknown;
-      const initializer = this.expression(value, depth + 1);
-      const inferred = constant ? declaredConstant(type, initializer) : initializer;
-      if (inferred.type === 'null' || inferred.type === 'default') return unknown;
-      return {
-        type: inferred.type,
-        constantValue: constant ? inferred.constantValue : undefined,
-        requiredBuiltin: initializer.requiredBuiltin,
-        variable: constant ? 'readonly' : 'writable',
-      };
-    }
+    if (constant || annotation?.type === 'implicit_type')
+      return this.initializedVariable(node, type, constant, depth);
     return { type, variable: modifier(statement, 'readonly') ? 'readonly' : 'writable' };
+  }
+
+  private initializedVariable(
+    node: SyntaxNode,
+    type: string,
+    constant: boolean,
+    depth: number,
+  ): ExpressionType {
+    const value = variableInitializer(node);
+    if (!value) return unknown;
+    const initializer = this.expression(value, depth + 1);
+    const inferred = constant ? declaredConstant(type, initializer) : initializer;
+    if (inferred.type === 'null' || inferred.type === 'default') return unknown;
+    return {
+      type: inferred.type,
+      constantValue: constant ? inferred.constantValue : undefined,
+      requiredBuiltin: initializer.requiredBuiltin,
+      variable: constant ? 'readonly' : 'writable',
+    };
   }
 
   private expression(node: SyntaxNode, depth: number): ExpressionType {

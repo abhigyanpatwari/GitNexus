@@ -2092,6 +2092,7 @@ const constructionEvidenceTags = {
   constantValue: '@declaration.constant-value',
   enumMembers: '@declaration.enum-members',
 } as const;
+const constructionSubtags: ReadonlySet<string> = new Set(Object.values(constructionEvidenceTags));
 
 /**
  * Capture names that are never anchors — they are sub-tags nested inside a
@@ -2183,7 +2184,6 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@declaration.is-default-export',
   '@declaration.named-exports',
   '@declaration.type-only-exports',
-  ...Object.values(constructionEvidenceTags),
 ]);
 
 /**
@@ -2202,7 +2202,7 @@ function anchorCaptureFor(
   let bestSpan = -1;
   for (const name of Object.keys(match)) {
     if (!name.startsWith(prefix)) continue;
-    if (KNOWN_SUB_TAGS.has(name)) continue;
+    if (KNOWN_SUB_TAGS.has(name) || constructionSubtags.has(name)) continue;
     const cap = match[name]!;
     const span =
       (cap.range.endLine - cap.range.startLine) * 1_000_000 +

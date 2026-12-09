@@ -1,7 +1,19 @@
 import { selectImportedConstructor } from './constructor-overload.js';
-import { csharpParameterMode, renderCsharpHeritageType } from './heritage-type-shape.js';
+import {
+  declaredValueMembers,
+  declaredValueType,
+  type ConstructorArgumentValue,
+  type ConstructorValueLookup,
+} from './constructor-value-names.js';
+import {
+  csharpArraySuffix,
+  csharpParameterMode,
+  csharpTupleElementTypes,
+  renderCsharpHeritageType,
+} from './heritage-type-shape.js';
 import { canonicalName, csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
-import { extractTemplateArguments } from '../../utils/template-arguments.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 import {
   accessibleDeclaration,
   constructorRefusal,
@@ -17,7 +29,7 @@ import type {
   ReceiverMemberResolution,
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
-import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 
@@ -113,47 +125,56 @@ export function csharpFrameworkTypeNeedsScope(type: string): boolean {
   return false;
 }
 
-interface PathState {
-  path: string;
-  depth: number;
-  arity: number;
+interface WrittenName {
+  readonly alias?: string;
+  readonly rooted: boolean;
+  readonly path: string;
+  readonly argumentsBySegment: ReadonlyMap<number, readonly string[]>;
 }
 
-function advancePath(state: PathState, token: string): void {
-  const { depth } = state;
-  if (token === '<') {
-    state.depth++;
-    if (depth === 0) state.arity = 1;
-  } else if (token === '>' && depth > 0) {
-    state.depth--;
-    if (depth === 1) state.path += '`' + state.arity;
-  } else if (depth === 0) {
-    state.path += token;
-  } else if (token === ',' && depth === 1) {
-    state.arity++;
-  } else if (token === '(' || token === '[') {
-    state.depth++;
-  } else if (token === ')' || token === ']') {
-    state.depth--;
+function writtenSegment(segment: string): { name: string; args?: readonly string[] } {
+  const open = segment.indexOf('<');
+  if (open < 0) return { name: canonicalName(segment) };
+  const list = segment.slice(open);
+  const args = typeApplicationArguments(list) ?? [];
+  // The shared argument splitter omits empty slots. An open or malformed
+  // construction cannot match a declaration of a smaller arity.
+  const complete =
+    args.join(',').replaceAll(/\s/gu, '') === list.slice(1, -1).replaceAll(/\s/gu, '');
+  const name = canonicalName(segment.slice(0, open).trimEnd()) + '`' + (complete ? args.length : 0);
+  return { name, args };
+}
+
+/** Split only on dots outside <...>. Each declaring type has its own arity and arguments. */
+function writtenCsharpTypePath(raw: string): WrittenName {
+  const name = withoutTypeComments(raw).trim();
+  const qualifier = /^(@?[\p{ID_Continue}\\]+)\s*::/u.exec(name);
+  const segments: string[] = [];
+  const argumentsBySegment = new Map<number, readonly string[]>();
+  let start = qualifier?.[0].length ?? 0;
+  let depth = 0;
+  for (let i = start; i <= name.length; i++) {
+    const token = name[i];
+    if (token === '<') depth++;
+    else if (token === '>') depth--;
+    if (i !== name.length && (token !== '.' || depth !== 0)) continue;
+    const segment = writtenSegment(name.slice(start, i).trim());
+    if (segment.args) argumentsBySegment.set(segments.length, segment.args);
+    segments.push(segment.name);
+    start = i + 1;
   }
-}
-
-/** Metadata names preserve the arity of each segment, including enclosing generic types. */
-function writtenCsharpTypePath(raw: string): { alias?: string; rooted: boolean; path: string } {
-  const name = raw.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|\s+/gu, '');
-  const qualifier = /^(@?[\p{ID_Continue}\\]+)::/u.exec(name);
-  const state: PathState = { path: '', depth: 0, arity: 0 };
-  for (const token of name.slice(qualifier?.[0].length ?? 0)) advancePath(state, token);
   return {
     rooted: qualifier?.[1] === 'global',
     alias: qualifier ? canonicalName(qualifier[1]) : undefined,
-    path: state.path.split('.').map(canonicalName).join('.'),
+    path: segments.join('.'),
+    argumentsBySegment,
   };
 }
 
 type Directive = CsharpParsedImport;
 type Project = string | undefined;
 interface Compilation {
+  readonly owner: Project;
   readonly types: Map<string, SymbolDefinition[]>;
   readonly namespaces: Set<string>;
   readonly globals: DirectiveSite[];
@@ -169,10 +190,74 @@ interface NameSpace {
 interface BoundName {
   readonly path: string;
   readonly space: NameSpace;
+  /** An alias to a reserved keyword retains the framework type even beside an escaped source name. */
+  readonly predefinedType?: string;
   /** Absent for a namespace. Multiple declarations may form one partial type. */
   readonly types?: readonly SymbolDefinition[];
   readonly viaStaticImport?: boolean;
-  readonly inherited?: boolean;
+  readonly applications?: readonly TypeApplication[];
+}
+
+interface TypeApplication {
+  readonly parts: readonly SymbolDefinition[];
+  readonly args: readonly string[];
+  readonly scope: NameScope;
+  readonly insideDirective: boolean;
+}
+
+interface ValueMember {
+  readonly target: BoundName;
+  readonly declaration: SymbolDefinition;
+}
+
+interface ValueTypeSite {
+  readonly declaration: NameScope;
+  readonly project: Project;
+  readonly caller: Project;
+  readonly access: AccessSite;
+  readonly substitutions: ReadonlyMap<string, string>;
+}
+
+/** An alias or a static directive can supply the unwritten beginning of the name. */
+function bindTypeArguments(
+  bound: BoundName | null | undefined,
+  written: WrittenName,
+  scope: NameScope,
+  insideDirective: boolean,
+): BoundName | null | undefined {
+  if (!bound?.types || !written.argumentsBySegment.size) return bound;
+  const path = bound.path.split('.');
+  const offset = path.length - written.path.split('.').length;
+  const applications = [...(bound.applications ?? [])];
+  for (const [segment, args] of written.argumentsBySegment) {
+    const prefix = path.slice(0, offset + segment + 1).join('.');
+    const parts = bound.space.local?.types.get(prefix) ?? [];
+    applications.push({ parts, args, scope, insideDirective });
+  }
+  return { ...bound, applications };
+}
+
+/** Importing different constructions of one generic definition introduces distinct nested types. */
+function sameConstruction(
+  left: BoundName,
+  right: BoundName,
+  identityOf: (arg: string, app: TypeApplication) => string | undefined,
+): boolean {
+  if (left.types !== right.types) return false;
+  const a = left.applications ?? [];
+  const b = right.applications ?? [];
+  return (
+    a.length === b.length &&
+    a.every((app, index) => {
+      const other = b[index];
+      if (app.parts !== other.parts || app.args.length !== other.args.length) return false;
+      return app.args.every((arg, i) => {
+        if (arg === other.args[i] && (app.scope === other.scope || stableType(arg))) return true;
+        const identity = identityOf(arg, app);
+        return identity !== undefined && identity === identityOf(other.args[i], other);
+      });
+    })
+  );
 }
 
 const joinName = (prefix: string, name: string) => (prefix ? prefix + '.' + name : name);
@@ -189,6 +274,7 @@ interface NameScope {
 }
 
 const scopeCache = new WeakMap<ParsedFile, ReadonlyMap<ScopeId, NameScope>>();
+const baseNameCache = new WeakMap<ParsedFile, Map<string, (string | undefined)[]>>();
 
 type ParsedScope = ParsedFile['scopes'][number];
 
@@ -260,6 +346,40 @@ function csharpNameScopes(parsed: ParsedFile): ReadonlyMap<ScopeId, NameScope> {
   return scopes;
 }
 
+function writtenBaseName(site: ReferenceSite): string | undefined {
+  if (site.kind !== 'inherits' || site.unresolvedInheritanceBase || site.typeArguments?.length)
+    return undefined;
+  if (site.rawQualifiedName) return site.rawQualifiedName;
+  const { nameRange, atRange } = site;
+  // Older captures retain only the last identifier of a qualified base.
+  if (
+    nameRange?.startLine === atRange.startLine &&
+    nameRange.startCol === atRange.startCol &&
+    nameRange.endLine === atRange.endLine &&
+    nameRange.endCol === atRange.endCol
+  )
+    return site.name;
+  return undefined;
+}
+
+function declaredBaseNames(file: ParsedFile): ReadonlyMap<string, readonly (string | undefined)[]> {
+  const cached = baseNameCache.get(file);
+  if (cached) return cached;
+  const bases = new Map<string, (string | undefined)[]>();
+  const scopes = csharpNameScopes(file);
+  for (const site of file.referenceSites) {
+    if (site.kind !== 'inherits') continue;
+    const scope = scopes.get(site.inScope);
+    if (!scope?.def || scope.kind !== 'Class') continue;
+    const name = writtenBaseName(site);
+    const existing = bases.get(scope.def.nodeId);
+    if (existing) existing.push(name);
+    else bases.set(scope.def.nodeId, [name]);
+  }
+  baseNameCache.set(file, bases);
+  return bases;
+}
+
 function member(space: NameSpace, path: string): BoundName | null | undefined {
   const local = space.local?.types.get(path);
   if (local) return { path, types: local, space: { local: space.local, references: [] } };
@@ -280,11 +400,13 @@ function descend(
   base: BoundName | null | undefined,
   names: readonly string[],
 ): BoundName | null | undefined {
+  if (base?.predefinedType && names.length) return undefined;
+  const applications = base?.applications;
   for (const name of names) {
     if (!base) return base;
     base = member(base.space, joinName(base.path, name));
   }
-  return base;
+  return base && applications ? { ...base, applications } : base;
 }
 
 function addScope(compilation: Compilation, scope: NameScope): void {
@@ -311,6 +433,7 @@ interface Query {
   readonly insideDirective: boolean;
   readonly access?: AccessSite;
 }
+type ValueQuery = Query & { readonly access: AccessSite };
 
 interface AccessSite extends Omit<ConstructorAccess, 'sameAssembly'> {
   readonly compilation?: Compilation;
@@ -318,6 +441,20 @@ interface AccessSite extends Omit<ConstructorAccess, 'sameAssembly'> {
 }
 
 const withoutArity = (path: string) => path.replace(/`\d+$/u, '');
+
+/** Only an unqualified identifier of arity zero can be a lexical type formal. */
+function typeParameterHead(spelling: string): string | undefined {
+  const head = /^\s*(@?[\p{ID_Continue}\\]+)\s*(?=\.|$)/u.exec(spelling);
+  return head ? canonicalName(head[1]) : undefined;
+}
+
+function enclosingTypeParameter(scope: NameScope, spelling: string): boolean {
+  const name = typeParameterHead(spelling);
+  if (!name) return false;
+  for (let enclosing: NameScope | undefined = scope; enclosing; enclosing = enclosing.parent)
+    if (enclosing.def?.typeParameters?.some((p) => canonicalName(p.name) === name)) return true;
+  return false;
+}
 
 function accessDomain(bound: BoundName, access: AccessSite): ConstructorAccess {
   return { ...access, sameAssembly: bound.space.local === access.compilation };
@@ -335,9 +472,12 @@ function typeAccessible(bound: BoundName, access: AccessSite): boolean {
 }
 
 /** A method or type formal hides an imported concrete type with the same spelling. */
-function isTypeParameterCall({ site, scopes }: ConstructorCallSite): boolean {
-  if (site.rawQualifiedName) return false;
-  const name = canonicalName(site.name);
+function isTypeParameterCall(
+  { site, scopes }: ConstructorCallSite,
+  spelling = site.rawQualifiedName ? '' : site.name,
+): boolean {
+  const name = typeParameterHead(spelling);
+  if (!name) return false;
   let scope = scopes.scopeTree.getScope(site.inScope);
   while (scope) {
     const owner =
@@ -350,14 +490,72 @@ function isTypeParameterCall({ site, scopes }: ConstructorCallSite): boolean {
   return false;
 }
 
-function violatesTypeConstraint(part: SymbolDefinition, index: number, value: boolean): boolean {
+interface TypeArgument {
+  readonly identity: string;
+  readonly value: boolean;
+  readonly nullableValue?: boolean;
+  /** A spelling that still identifies this argument from the construction site. */
+  readonly substitution?: string;
+}
+
+interface ArgumentEvidence {
+  readonly substitutions?: Map<string, string>;
+  readonly bindings?: Map<string, TypeArgument>;
+  readonly depth?: number;
+  readonly elements?: TypeArgument[];
+  readonly formal?: FormalArguments;
+}
+
+interface FormalArguments {
+  readonly scope: NameScope;
+  readonly bindings?: ReadonlyMap<string, TypeArgument>;
+}
+
+interface ArgumentLocation {
+  readonly start: NameScope;
+  readonly owner: Project;
+  readonly access: AccessSite;
+  readonly insideDirective: boolean;
+  readonly formal?: FormalArguments;
+}
+
+interface ClosedConstructorType {
+  readonly identity: string;
+  readonly parts: readonly SymbolDefinition[];
+  readonly directBases: readonly SymbolDefinition[];
+}
+
+const unresolvedTypeArgument = 'type argument is unresolved';
+
+function tupleTypeArgument(
+  spelling: string,
+  resolve: (element: string) => TypeArgument | string,
+): TypeArgument | string {
+  const elements = csharpTupleElementTypes(spelling);
+  if (!elements) return unresolvedTypeArgument;
+  const types: TypeArgument[] = [];
+  for (const element of elements) {
+    const type = resolve(element);
+    if (typeof type === 'string') return type;
+    types.push(type);
+  }
+  const identity = '(' + types.map((t) => t.identity.length + ':' + t.identity).join('') + ')';
+  const substitution = types.every((t) => t.substitution)
+    ? '(' + types.map((t) => t.substitution).join(',') + ')'
+    : undefined;
+  return { identity, value: true, substitution };
+}
+
+function violatesTypeConstraint(part: SymbolDefinition, index: number, arg: TypeArgument): boolean {
   const name = part.typeParameters?.[index]?.name;
   if (!name) return false;
   const constraints = part.templateConstraints as
     | { valueParameters?: string[]; referenceParameters?: string[] }
     | undefined;
-  const wrongKind = value ? constraints?.referenceParameters : constraints?.valueParameters;
-  return wrongKind?.includes(name) === true;
+  const formal = canonicalName(name);
+  if (constraints?.valueParameters?.includes(formal))
+    return !arg.value || arg.nullableValue === true;
+  return constraints?.referenceParameters?.includes(formal) === true && arg.value;
 }
 
 /** A lexical scope either ends the lookup with a result or defers to its parent. */
@@ -366,6 +564,7 @@ type Step = { readonly result: BoundName | null | undefined } | undefined;
 /** Lookup is ordered by lexical scope. Once the head binds, a missing member ends lookup. */
 class CsharpConstructorNames {
   private readonly compilations = new Map<Project, Compilation>();
+  private readonly files = new Map<string, ParsedFile>();
   private readonly typeScopes = new Map<string, NameScope>();
   private readonly genericTypeNames = new WeakMap<Compilation, Set<string>>();
   /** A file whose project membership is unknown may declare any type a lookup misses. */
@@ -389,9 +588,10 @@ class CsharpConstructorNames {
   }
 
   private add(owner: Project, file: ParsedFile): void {
+    this.files.set(file.filePath, file);
     let compilation = this.compilations.get(owner);
     if (!compilation) {
-      compilation = { types: new Map(), namespaces: new Set(), globals: [] };
+      compilation = { owner, types: new Map(), namespaces: new Set(), globals: [] };
       this.compilations.set(owner, compilation);
     }
     for (const scope of new Set(csharpNameScopes(file).values())) {
@@ -416,7 +616,10 @@ class CsharpConstructorNames {
     if (directive.kind !== 'alias' && directive.kind !== 'namespace') return undefined;
     if (directive.externalAlias)
       return { path: '', space: this.space(owner, canonicalName(directive.localName)) };
-    return this.lookup(directive.writtenTarget ?? directive.targetRaw, scope, owner, true);
+    const raw = directive.writtenTarget ?? directive.targetRaw;
+    if (directive.kind === 'alias' && isCsharpReservedTypeKeyword(raw))
+      return { path: raw, space: this.space(owner), predefinedType: raw };
+    return this.lookup(raw, scope, owner, true);
   }
 
   /**
@@ -495,7 +698,7 @@ class CsharpConstructorNames {
       const baseScope = this.typeScopes.get(base);
       if (!baseScope) continue;
       const nested = member(query.space, joinName(baseScope.path, query.head));
-      if (nested !== undefined) return nested && { ...nested, inherited: true };
+      if (nested !== undefined) return nested;
     }
     return undefined;
   }
@@ -538,39 +741,515 @@ class CsharpConstructorNames {
 
   private isValueTypeArgument(
     arg: string,
-    start: NameScope,
+    location: ArgumentLocation,
+    depth: number,
+  ): TypeArgument | string {
+    if (depth > 64 || arg === 'void') return unresolvedTypeArgument;
+    if (isCsharpReservedTypeKeyword(arg))
+      return { identity: arg, value: arg !== 'object' && arg !== 'string', substitution: arg };
+    const inner = (spelling: string) => this.isValueTypeArgument(spelling, location, depth + 1);
+    const array = csharpArraySuffix(arg);
+    if (array) {
+      const element = inner(array.element);
+      if (typeof element === 'string') return element;
+      const suffix = array.ranks.join('');
+      return {
+        identity: element.identity + suffix,
+        value: false,
+        substitution: element.substitution && element.substitution + suffix,
+      };
+    }
+    if (arg.endsWith('?')) {
+      const element = inner(arg.slice(0, -1).trimEnd());
+      if (typeof element === 'string' || !element.value) return element;
+      return element.nullableValue
+        ? unresolvedTypeArgument
+        : {
+            identity: element.identity + '?',
+            value: true,
+            nullableValue: true,
+            substitution: element.substitution && element.substitution + '?',
+          };
+    }
+    if (arg.startsWith('(')) return tupleTypeArgument(arg, inner);
+    return this.namedTypeArgument(arg, location, depth);
+  }
+
+  private namedTypeArgument(
+    arg: string,
+    location: ArgumentLocation,
+    depth: number,
+  ): TypeArgument | string {
+    const { start, owner, access, insideDirective, formal } = location;
+    if (formal && enclosingTypeParameter(formal.scope, arg))
+      return formal.bindings?.get(canonicalName(arg)) ?? unresolvedTypeArgument;
+    if (!formal && !insideDirective && isTypeParameterCall(access.call, arg))
+      return unresolvedTypeArgument;
+    const type = this.lookup(arg, start, owner, insideDirective, access);
+    if (type?.predefinedType)
+      return this.isValueTypeArgument(type.predefinedType, location, depth + 1);
+    if (type === undefined && (arg === 'nint' || arg === 'nuint'))
+      return this.nativeArgument(arg, location);
+    if (!type?.types || !typeAccessible(type, access)) return unresolvedTypeArgument;
+    if (
+      type.types.some((part) =>
+        part.valueNamespaceRestrictions?.some(
+          (modifier) => modifier === 'static' || modifier === 'ref',
+        ),
+      )
+    )
+      return unresolvedTypeArgument;
+    return this.nominalArgument(type, type.types, location, depth);
+  }
+
+  /** Source types take precedence over a native integer keyword. An opaque
+   * import could still introduce the same name into this declaration space. */
+  private nativeArgument(
+    name: 'nint' | 'nuint',
+    { start, owner, insideDirective }: ArgumentLocation,
+  ): TypeArgument | string {
+    const space = this.space(owner);
+    const query = { start, owner, head: name, rest: [], space, insideDirective };
+    for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
+      if (
+        this.visibleImports(scope, query).some((site) =>
+          site.directive.kind === 'alias'
+            ? canonicalName(site.directive.localName) === name
+            : site.directive.kind === 'namespace' && !this.directiveTarget(site, owner),
+        )
+      )
+        return unresolvedTypeArgument;
+    }
+    const path = name === 'nint' ? 'System.IntPtr' : 'System.UIntPtr';
+    const substitution =
+      descend({ path: '', space }, path.split('.')) === undefined ? 'global::' + path : undefined;
+    return { identity: name, value: true, substitution };
+  }
+
+  private nominalArgument(
+    type: BoundName,
+    parts: readonly SymbolDefinition[],
+    location: ArgumentLocation,
+    depth: number,
+  ): TypeArgument | string {
+    const segments = type.path.split('.').filter((segment) => /`\d+$/u.test(segment));
+    // Missing enclosing arguments identify an open declaration only. Its erased
+    // definition cannot prove the identity of a particular constructed type.
+    if (segments.length !== (type.applications?.length ?? 0)) return unresolvedTypeArgument;
+    const elements: TypeArgument[] = [];
+    const failure = this.typeArgumentFailure(type, location.owner, location.access, {
+      depth: depth + 1,
+      elements,
+      formal: location.formal,
+    });
+    if (failure) return failure;
+    const definition = parts[0];
+    const identity = [
+      type.space.local?.owner ?? '',
+      definition.nodeId,
+      ...elements.map((t) => t.identity),
+    ]
+      .map((part) => part.length + ':' + part)
+      .join('');
+    const value =
+      definition.type === 'Struct' ||
+      definition.type === 'Enum' ||
+      definition.valueNamespaceRestrictions?.includes('struct') === true;
+    return { identity, value, substitution: this.rootedSpelling(type, location.owner, elements) };
+  }
+
+  /** A directive may name a referenced assembly only through an extern alias.
+   * A rooted substitution is portable only if global lookup reaches the same declarations. */
+  private rootedSpelling(
+    type: BoundName,
     owner: Project,
-    access: AccessSite,
-  ): boolean | undefined {
-    if (isCsharpReservedTypeKeyword(arg) && arg !== 'void')
-      return arg !== 'object' && arg !== 'string';
-    const type = this.lookup(arg, start, owner);
-    if (!type?.types || !typeAccessible(type, access)) return undefined;
-    return type.types[0].type === 'Struct' || type.types[0].type === 'Enum';
+    elements: readonly TypeArgument[] = [],
+  ): string | undefined {
+    if (!type.types || elements.some((element) => !element.substitution)) return undefined;
+    const path = type.path.split('.');
+    const root = descend({ path: '', space: this.space(owner) }, path);
+    if (root?.types !== type.types) return undefined;
+    let at = 0;
+    const names = path.map((segment) => {
+      const arity = /`(\d+)$/u.exec(segment);
+      if (!arity) return segment;
+      const args = elements.slice(at, at + Number(arity[1]));
+      at += Number(arity[1]);
+      return withoutArity(segment) + '<' + args.map((arg) => arg.substitution).join(',') + '>';
+    });
+    return at === elements.length ? 'global::' + names.join('.') : undefined;
   }
 
   private typeArgumentFailure(
-    raw: string,
     bound: BoundName,
-    start: NameScope,
     owner: Project,
     access: AccessSite,
+    evidence: ArgumentEvidence = {},
   ): string | undefined {
-    const args = extractTemplateArguments(raw);
-    if (!args) return raw.includes('<') ? 'type argument is unresolved' : undefined;
+    for (const app of bound.applications ?? []) {
+      const failure = this.checkApplication(app, owner, access, evidence);
+      if (failure) return failure;
+    }
+    return undefined;
+  }
+
+  private checkApplication(
+    { parts, args, scope, insideDirective }: TypeApplication,
+    owner: Project,
+    access: AccessSite,
+    { substitutions, bindings, depth = 0, elements, formal }: ArgumentEvidence,
+  ): string | undefined {
+    const formals = parts[0]?.typeParameters;
+    if (formals?.length !== args.length) return unresolvedTypeArgument;
+    const domain = insideDirective ? this.accessAt(scope, owner, access.call) : access;
+    const location = {
+      start: scope,
+      owner,
+      access: domain,
+      insideDirective,
+      formal: !insideDirective && formal?.scope === scope ? formal : undefined,
+    };
     for (const [index, arg] of args.entries()) {
-      const value = this.isValueTypeArgument(arg, start, owner, access);
-      if (value === undefined) return 'type argument is unresolved';
-      if (bound.types?.some((part) => violatesTypeConstraint(part, index, value)))
+      const type = this.isValueTypeArgument(arg, location, depth);
+      if (typeof type === 'string') return type;
+      if (parts.some((part) => violatesTypeConstraint(part, index, type)))
         return 'type argument violates its constraint';
+      elements?.push(type);
+      const name = canonicalName(formals[index].name);
+      bindings?.set(name, type);
+      // A nested type parameter can hide one declared by an enclosing type.
+      if (type.substitution) substitutions?.set(name, type.substitution);
+      else substitutions?.delete(name);
     }
     if (
-      bound.types?.some((part) =>
-        part.valueNamespaceRestrictions?.includes('other generic constraints'),
-      )
+      parts.some((part) => part.valueNamespaceRestrictions?.includes('other generic constraints'))
     )
       return 'generic constraints are unverified';
     return undefined;
+  }
+
+  /** Source and formal type names can use different aliases, files and projects. */
+  private conversionLocation(
+    spelling: string,
+    call: ArgumentLocation,
+    target: BoundName,
+    bindings: ReadonlyMap<string, TypeArgument>,
+    formalOwner?: SymbolDefinition,
+  ): ArgumentLocation | undefined {
+    if (!formalOwner) return isTypeParameterCall(call.access.call, spelling) ? undefined : call;
+    const scope =
+      this.typeScopes.get(formalOwner.nodeId) ?? this.typeScopes.get(formalOwner.ownerId ?? '');
+    if (!scope || enclosingTypeParameter(scope, spelling)) return undefined;
+    const onTarget = target.types?.some((part) => part.nodeId === scope.def?.nodeId);
+    const owners = onTarget ? [target.space.local?.owner] : this.ownersOf(scope.file);
+    if (owners?.length !== 1) return undefined;
+    return {
+      start: scope,
+      owner: owners[0],
+      access: this.accessAt(scope, owners[0], call.access.call),
+      insideDirective: false,
+      formal: {
+        scope,
+        bindings: formalOwner.type === 'Constructor' && onTarget ? bindings : undefined,
+      },
+    };
+  }
+
+  private conversionType(spelling: string, location?: ArgumentLocation): BoundName | undefined {
+    if (!location) return undefined;
+    const type = this.lookup(spelling, location.start, location.owner, false, location.access);
+    return type?.types && typeAccessible(type, location.access) ? type : undefined;
+  }
+
+  private closedConversionType(
+    spelling: string,
+    location?: ArgumentLocation,
+  ): ClosedConstructorType | undefined {
+    const type = this.conversionType(spelling, location);
+    if (!location || !type?.types || !type.path.includes('`')) return undefined;
+    const actual = this.nominalArgument(type, type.types, location, 0);
+    if (typeof actual === 'string') return undefined;
+    const directBases = type.types.flatMap(
+      (part) => this.partBases(part, type.space.local?.owner, location.access.call).types,
+    );
+    return { identity: actual.identity, parts: type.types, directBases };
+  }
+
+  private directBases(
+    declaration: SymbolDefinition,
+    call: ConstructorCallSite,
+  ): readonly SymbolDefinition[] {
+    const owners = this.ownersOf(declaration.filePath);
+    const scope = this.typeScopes.get(declaration.nodeId);
+    if (!scope) return [];
+    if (owners?.length !== 1 || scope.path.includes('`')) return [];
+    const [owner] = owners;
+    const parts = this.compilations.get(owner)?.types.get(scope.path) ?? [];
+    if (parts.length > 1 && parts.some((part) => part.valueNamespaceRestrictions?.includes('file')))
+      return [];
+    return parts.flatMap((part) => this.partBases(part, owner, call).types);
+  }
+
+  /** A base list binds in the declaring part's enclosing scope. The derived
+   * type's body may introduce a nested type with the same spelling. */
+  private partBases(
+    part: SymbolDefinition,
+    owner: Project,
+    call: ConstructorCallSite,
+  ): { types: SymbolDefinition[]; complete: boolean } {
+    const file = this.files.get(part.filePath);
+    const scope = this.typeScopes.get(part.nodeId);
+    if (!file || !scope?.parent) return { types: [], complete: false };
+    const names = declaredBaseNames(file).get(part.nodeId) ?? [];
+    const access = this.accessAt(scope, owner, call);
+    const bases: SymbolDefinition[] = [];
+    let complete = true;
+    for (const name of names) {
+      const base =
+        name && !enclosingTypeParameter(scope, name)
+          ? this.lookup(name, scope.parent, owner, false, access)
+          : undefined;
+      if (base?.types && !base.path.includes('`') && typeAccessible(base, access))
+        bases.push(...base.types);
+      else complete = false;
+    }
+    return { types: bases, complete };
+  }
+
+  private typeClaimsValue(
+    part: SymbolDefinition,
+    name: string,
+    call: ConstructorCallSite,
+    seen: Set<string>,
+  ): boolean {
+    if (seen.has(part.nodeId)) return false;
+    seen.add(part.nodeId);
+    const file = this.files.get(part.filePath);
+    const owners = this.ownersOf(part.filePath);
+    if (!file || owners?.length !== 1) return true;
+    const members = declaredValueMembers(file, part, name);
+    if (
+      members.some((def) => !isTypeDef(def) && def.type !== 'Constructor') ||
+      part.enumMembers?.includes(name)
+    )
+      return true;
+    const bases = this.partBases(part, owners[0], call);
+    return (
+      !bases.complete || bases.types.some((base) => this.typeClaimsValue(base, name, call, seen))
+    );
+  }
+
+  private valueMember(
+    target: BoundName,
+    lookup: ConstructorValueLookup,
+    access: AccessSite,
+  ): ValueMember | null | undefined {
+    const parts = target.types ?? [];
+    const name = canonicalName(lookup.name);
+    if (parts[0]?.type === 'Enum' && parts[0].enumMembers?.includes(name))
+      return lookup.kind === 'value' ? { target, declaration: parts[0] } : null;
+    const matching = parts.flatMap((part) => {
+      const file = this.files.get(part.filePath);
+      return file ? declaredValueMembers(file, part, name) : [];
+    });
+    const domain = accessDomain(target, access);
+    const visible = matching.filter(
+      (def) =>
+        !isTypeDef(def) &&
+        (def.valueNamespaceRestrictions?.includes('static') ||
+          def.valueNamespaceRestrictions?.includes('const')) &&
+        accessibleDeclaration([def], parts, domain),
+    );
+    if (visible.length > 1) return null;
+    return visible.length ? { target, declaration: visible[0] } : undefined;
+  }
+
+  private directiveValue(
+    site: DirectiveSite,
+    lookup: ConstructorValueLookup,
+    query: ValueQuery,
+  ): ValueMember | null | undefined {
+    const directive = site.directive;
+    if (directive.kind === 'alias' && canonicalName(directive.localName) === query.head)
+      return null;
+    if (!directive.importsMembers) {
+      const type = this.importedType(site, query);
+      return type === null || (type?.types && typeAccessible(type, query.access))
+        ? null
+        : undefined;
+    }
+    const target = this.directiveTarget(site, query.owner);
+    if (
+      !target?.types ||
+      !typeAccessible(target, this.accessAt(site.scope, query.owner, query.access.call))
+    )
+      return null;
+    if (this.typeArgumentFailure(target, query.owner, query.access)) return null;
+    const nested = member(target.space, joinName(target.path, query.head));
+    if (nested === null || (nested?.types && typeAccessible(nested, query.access))) return null;
+    return this.valueMember(target, lookup, query.access);
+  }
+
+  private valueAt(
+    scope: NameScope,
+    lookup: ConstructorValueLookup,
+    query: ValueQuery,
+  ): ValueMember | null | undefined {
+    const { owner, access, head } = query;
+    if (member(query.space, joinName(scope.path, head)) !== undefined) return null;
+    const parts = query.space.local?.types.get(scope.path) ?? [];
+    if (parts.some((part) => this.typeClaimsValue(part, head, access.call, new Set()))) return null;
+    let result: ValueMember | undefined;
+    for (const site of this.visibleImports(scope, query)) {
+      const candidate = this.directiveValue(site, lookup, query);
+      if (candidate === null) return null;
+      if (!candidate) continue;
+      if (
+        result &&
+        (result.declaration !== candidate.declaration ||
+          !this.sameImport(result.target, candidate.target, owner, access))
+      )
+        return null;
+      result = candidate;
+    }
+    return result ?? (viaEnclosingNamespaces(scope, query) ? null : undefined);
+  }
+
+  private memberTypeSpelling(spelling: string, site: ValueTypeSite, depth = 0): string | undefined {
+    const name = spelling.trim();
+    if (depth > 64 || name === 'void') return undefined;
+    const array = csharpArraySuffix(name);
+    if (array) {
+      const element = this.memberTypeSpelling(array.element, site, depth + 1);
+      return element && element + array.ranks.join('');
+    }
+    if (name.endsWith('?')) {
+      const element = this.memberTypeSpelling(name.slice(0, -1), site, depth + 1);
+      return element && element + '?';
+    }
+    if (isCsharpReservedTypeKeyword(name)) return name;
+    const actual = site.substitutions.get(canonicalName(name));
+    if (actual) return actual;
+    if (enclosingTypeParameter(site.declaration, name)) return undefined;
+    const type = this.lookup(name, site.declaration, site.project, false, site.access);
+    return type?.types && typeAccessible(type, site.access)
+      ? this.rootedSpelling(type, site.caller)
+      : undefined;
+  }
+
+  private argumentValue(
+    lookup: ConstructorValueLookup,
+    start: NameScope,
+    owner: Project,
+    access: AccessSite,
+  ): ConstructorArgumentValue | undefined {
+    if (isTypeParameterCall(access.call, lookup.qualifier ?? lookup.name)) return undefined;
+    if (lookup.qualifier) {
+      return this.enumValue(lookup.qualifier, lookup, start, owner, access);
+    }
+    const head = canonicalName(lookup.name);
+    const query = {
+      start,
+      owner,
+      head,
+      rest: [],
+      space: this.space(owner),
+      insideDirective: false,
+      access,
+    };
+    for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
+      const member = this.valueAt(scope, lookup, query);
+      if (member !== undefined)
+        return member && !lookup.fallbackType
+          ? this.readValue(member, lookup.kind, owner, access)
+          : undefined;
+    }
+    return lookup.fallbackType ? { type: lookup.fallbackType } : undefined;
+  }
+
+  private enumValue(
+    qualifier: string,
+    lookup: ConstructorValueLookup,
+    start: NameScope,
+    owner: Project,
+    access: AccessSite,
+  ): ConstructorArgumentValue | undefined {
+    if (lookup.kind !== 'value') return undefined;
+    const name = writtenCsharpTypePath(qualifier);
+    if (!name.alias && this.qualifierValueClaim(name.path.split('.')[0], start, owner, access))
+      return undefined;
+    const type = this.lookup(qualifier, start, owner, false, access);
+    if (
+      type?.types?.[0]?.type !== 'Enum' ||
+      !typeAccessible(type, access) ||
+      !type.types[0].enumMembers?.includes(canonicalName(lookup.name))
+    )
+      return undefined;
+    const spelling = this.rootedSpelling(type, owner);
+    return spelling ? { type: spelling } : undefined;
+  }
+
+  private qualifierValueClaim(
+    head: string,
+    start: NameScope,
+    owner: Project,
+    access: AccessSite,
+  ): boolean {
+    const query = {
+      start,
+      owner,
+      head,
+      rest: [],
+      space: this.space(owner),
+      insideDirective: false,
+      access,
+    };
+    for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
+      const parts = query.space.local?.types.get(scope.path) ?? [];
+      if (parts.some((part) => this.typeClaimsValue(part, head, access.call, new Set())))
+        return true;
+      if (member(query.space, joinName(scope.path, head)) !== undefined) return false;
+      for (const site of this.visibleImports(scope, query)) {
+        if (!site.directive.importsMembers) continue;
+        const target = this.directiveTarget(site, owner);
+        if (
+          !target?.types ||
+          this.valueMember(target, { name: head, kind: 'value' }, access) !== undefined
+        )
+          return true;
+      }
+      if (this.lookupScope(scope, query)) return false;
+    }
+    return false;
+  }
+
+  private readValue(
+    { target, declaration }: ValueMember,
+    kind: ConstructorValueLookup['kind'],
+    owner: Project,
+    access: AccessSite,
+  ): ConstructorArgumentValue | undefined {
+    if (declaration.type === 'Enum') {
+      const spelling = this.rootedSpelling(target, owner);
+      return spelling ? { type: spelling } : undefined;
+    }
+    const spelling = declaredValueType(declaration, kind);
+    const scope = this.typeScopes.get(declaration.ownerId ?? '');
+    if (!spelling || !scope) return undefined;
+    const substitutions = new Map<string, string>();
+    if (this.typeArgumentFailure(target, owner, access, { substitutions })) return undefined;
+    const project = target.space.local?.owner;
+    const type = this.memberTypeSpelling(spelling, {
+      declaration: scope,
+      project,
+      caller: owner,
+      substitutions,
+      access: this.accessAt(scope, project, access.call),
+    });
+    if (!type) return undefined;
+    return declaration.valueNamespaceRestrictions?.includes('const')
+      ? { type, isConstant: true, constantValue: declaration.constantValue }
+      : { type };
   }
 
   private staticTarget(
@@ -597,15 +1276,34 @@ class CsharpConstructorNames {
         });
       return detail ? constructorRefusal(detail) : undefined;
     }
-    if (bare && !bound.viaStaticImport && !bound.inherited) return undefined;
     const parent = bound.space.local?.types.get(parentName(bound.path));
+    // Inside the imported type's own declaration, lexical lookup finds it before the directive.
     if (!parent && !bound.viaStaticImport) return undefined;
     if (!typeAccessible(bound, access)) return constructorRefusal('inaccessible type', bound.types);
+    const substitutions = new Map<string, string>();
+    const bindings = new Map<string, TypeArgument>();
     const detail =
       nonconstructibleType(bound.types) ??
-      this.typeArgumentFailure(raw, bound, start, owner, access);
+      this.typeArgumentFailure(bound, owner, access, { substitutions, bindings });
     if (detail) return constructorRefusal(detail, bound.types);
-    return selectImportedConstructor(bound.types, call, accessDomain(bound, access));
+    const site: ArgumentLocation = { start, owner, access, insideDirective: false };
+    const location = (name: string, formalOwner?: SymbolDefinition) =>
+      this.conversionLocation(name, site, bound, bindings, formalOwner);
+    return selectImportedConstructor(bound.types, call, accessDomain(bound, access), {
+      substitutions,
+      isBuiltinType: (name) => {
+        const type = this.isValueTypeArgument(name, site, 0);
+        return typeof type !== 'string' && type.identity === name;
+      },
+      typeOf: (name, formalOwner) => {
+        const type = this.conversionType(name, location(name, formalOwner));
+        return type && !type.path.includes('`') ? type.types : undefined;
+      },
+      closedTypeOf: (name, formalOwner) =>
+        this.closedConversionType(name, location(name, formalOwner)),
+      directBases: (declaration) => this.directBases(declaration, call),
+      argumentValue: (lookup) => this.argumentValue(lookup, start, owner, access),
+    });
   }
 
   private staticConstruction(
@@ -641,14 +1339,21 @@ class CsharpConstructorNames {
     insideDirective = false,
     access?: AccessSite,
   ): BoundName | null | undefined {
-    const { alias, rooted, path } = writtenCsharpTypePath(raw);
+    const written = writtenCsharpTypePath(raw);
+    const { alias, rooted, path } = written;
     const [head, ...rest] = path.split('.');
     const space = this.space(owner);
-    if (rooted) return descend({ path: '', space }, [head, ...rest]);
+    if (rooted)
+      return bindTypeArguments(
+        descend({ path: '', space }, [head, ...rest]),
+        written,
+        start,
+        insideDirective,
+      );
     const query: Query = { alias, head, rest, space, owner, start, insideDirective, access };
     for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
       const step = this.lookupScope(scope, query);
-      if (step) return step.result;
+      if (step) return bindTypeArguments(step.result, written, start, insideDirective);
     }
     return undefined;
   }
@@ -690,7 +1395,7 @@ class CsharpConstructorNames {
   ): BoundName | null | undefined {
     if (aliases.length !== 1 || direct !== undefined) return null;
     const target = this.directiveTarget(aliases[0], owner);
-    if (alias !== undefined && target?.types) return null;
+    if (alias !== undefined && (target?.types || target?.predefinedType)) return null;
     return descend(target, alias === undefined ? rest : [head, ...rest]);
   }
 
@@ -699,7 +1404,7 @@ class CsharpConstructorNames {
     const target = this.directiveTarget(site, owner);
     if (!target || Boolean(target.types) !== Boolean(site.directive.importsMembers))
       return undefined;
-    const type = member(target.space, joinName(target.path, head));
+    const type = descend(target, [head]);
     if (!type?.types) return type === null ? null : undefined;
     return { ...type, viaStaticImport: site.directive.importsMembers };
   }
@@ -719,11 +1424,24 @@ class CsharpConstructorNames {
         inaccessible ??= type;
         continue;
       }
-      if (imported && imported.types !== type.types) return null;
+      if (imported && !this.sameImport(imported, type, query.owner, query.access)) return null;
       imported = type;
     }
     if (imported && inaccessible?.viaStaticImport) return { ...imported, viaStaticImport: true };
     return imported ?? inaccessible;
+  }
+
+  private sameImport(a: BoundName, b: BoundName, owner: Project, access?: AccessSite): boolean {
+    return sameConstruction(a, b, (arg, app) => {
+      if (!access) return undefined;
+      const domain = this.accessAt(app.scope, owner, access.call);
+      const actual = this.isValueTypeArgument(
+        arg,
+        { start: app.scope, owner, access: domain, insideDirective: app.insideDirective },
+        0,
+      );
+      return typeof actual === 'string' ? undefined : actual.identity;
+    });
   }
 }
 

@@ -1,0 +1,241 @@
+import { describe, expect, it } from 'vitest';
+import { usePersistedMethodCalls } from '../../helpers/persisted-method-calls.js';
+
+describe('C# overload resolution at a nested constructor call', () => {
+  const calls = usePersistedMethodCalls({
+    'Types.cs': `using static Lib.Shelf;
+namespace Lib;
+public static class Shelf {
+    public interface IMark {}
+    public class Base {}
+    public class Derived : Base, IMark {}
+    public record Data(int Value);
+    public struct Number {}
+    public struct Token { public static implicit operator int(Token t) => 4; }
+    public struct Converted { public static implicit operator Converted(int n) => default; }
+    public struct Explicit { public static explicit operator int(Explicit t) => 4; }
+    public class ConvertArg { public ConvertArg(object x) {} public ConvertArg(int x) {} }
+    public class ConvertFormal { public ConvertFormal(Converted x) {} }
+    public class Pair { public Pair((int, string) x) {} public Pair(object x) {} }
+    public class Any { public Any(object x) {} }
+    public class Specific { public Specific(object x) {} public Specific(Base x) {} }
+    public class Implements { public Implements(object x) {} public Implements(IMark x) {} }
+    public class Values { public Values(byte x) {} public Values(object x) {} }
+    public class Signed { public Signed(short x) {} public Signed(ushort x) {} }
+    public class Lifted { public Lifted(int? x) {} public Lifted(object x) {} }
+    public class Variadic { public Variadic(params int[] xs) {} }
+    public class Compete { public Compete(int x) {} public Compete(params int[] xs) {} }
+    public class NullParams { public NullParams(object x) {} public NullParams(params string[] xs) {} }
+    public class Label { public Label(int a, string b = "s") {} public Label(string a, int b = 0) {} }
+    public class Modes { public Modes(in int x) {} public Modes(int x) {} }
+    public class Ties { public Ties(long a, int b = 0) {} public Ties(ulong a) {} }
+    public struct DefaultStruct { public DefaultStruct(int i = 1) {} }
+}`,
+    'Call.cs': `using static Lib.Shelf;
+namespace Client;
+public class Call {
+    public object ClassObject() => new Any(new Derived());
+    public object SourceConversion() => new ConvertArg(new Token());
+    public object TargetConversion() => new ConvertFormal((byte)1);
+    public object ExplicitOnly() => new ConvertArg(new Explicit());
+    public object ValueTuple() => new Pair((1, "s"));
+    public object StructObject() => new Any(new Number());
+    public object RecordObject() => new Any(new Data(1));
+    public object BaseOverObject(Derived v) => new Specific(v);
+    public object InterfaceOverObject(Derived v) => new Implements(v);
+    public object InRange() => new Values(255);
+    public object OutOfRange() => new Values(256);
+    public object Variable(int n) => new Values(n);
+    public object SignedConstant() => new Signed(1);
+    public object LiftNull() => new Lifted(null);
+    public object LiftInt() => new Lifted(1);
+    public object LiftNullable(int? n) => new Lifted(n);
+    public object Zero() => new Variadic();
+    public object One() => new Variadic(1);
+    public object Several() => new Variadic(1,2,3);
+    public object Normal(int[] a) => new Variadic(a);
+    public object Fixed() => new Compete(1);
+    public object NullNormal() => new NullParams(null);
+    public object NamedExpanded() => new Variadic(xs: 1);
+    public object Reorder() => new Label(b: "x", a: 1);
+    public object ByValue(int x) => new Modes(x);
+    public object ByIn(int x) => new Modes(in x);
+    public object OptionalVsSign(uint x) => new Ties(x);
+    public object ImplicitStruct() => new DefaultStruct();
+    private int GetValue() => 1;
+    public object KnownResult() => new Compete(GetValue());
+    public object UnknownResult() => new Compete(System.Math.Abs(-1));
+    public object RefToIn(ref int x) => new Modes(ref x);
+}`,
+    'Bad.cs': `using static Lib.Shelf;
+namespace Client;
+public class Bad {
+    public object WrongElement() => new Variadic("x");
+    public object WrongTail() => new Variadic(1, "x");
+    public object DuplicateName() => new Label(a: 1, a: 2);
+    public object BadPosition() => new Label(b: "x", 1);
+    public object BadMode(ref short n) => new Modes(in n);
+    public object NamedTail() => new Variadic(xs: 1, 2, 3);
+    public object TooMany() => new Any(1,2);
+}`,
+  });
+
+  it.each([
+    ['ClassObject', 0, 'Any.Any#1'],
+    ['SourceConversion', 0, 'ConvertArg.ConvertArg#1~int'],
+    ['TargetConversion', 0, 'ConvertFormal.ConvertFormal#1'],
+    ['ExplicitOnly', 0, 'ConvertArg.ConvertArg#1~object'],
+    ['ValueTuple', 0, 'Pair.Pair#1~(int, string)'],
+    ['StructObject', 0, 'Any.Any#1'],
+    ['RecordObject', 0, 'Any.Any#1'],
+    ['BaseOverObject', 1, 'Specific.Specific#1~Base'],
+    ['InterfaceOverObject', 1, 'Implements.Implements#1~IMark'],
+    ['InRange', 0, 'Values.Values#1~byte'],
+    ['OutOfRange', 0, 'Values.Values#1~object'],
+    ['Variable', 1, 'Values.Values#1~object'],
+    ['SignedConstant', 0, 'Signed.Signed#1~short'],
+    ['LiftNull', 0, 'Lifted.Lifted#1~int?'],
+    ['LiftInt', 0, 'Lifted.Lifted#1~int?'],
+    ['LiftNullable', 1, 'Lifted.Lifted#1~int?'],
+    ['Zero', 0, 'Variadic.Variadic'],
+    ['One', 0, 'Variadic.Variadic'],
+    ['Several', 0, 'Variadic.Variadic'],
+    ['Normal', 1, 'Variadic.Variadic'],
+    ['Fixed', 0, 'Compete.Compete#1'],
+    ['NullNormal', 0, 'NullParams.NullParams'],
+    ['NamedExpanded', 0, 'Variadic.Variadic'],
+    ['Reorder', 0, 'Label.Label#2~int,string'],
+    ['OptionalVsSign', 1, 'Ties.Ties#2'],
+    ['KnownResult', 0, 'Compete.Compete#1'],
+    ['RefToIn', 1, 'Modes.Modes#1~in int'],
+  ] as const)('binds %s to the selected overload', (method, arity, target) => {
+    const targets = calls.targetsOf(`Method:Call.cs:Call.${method}#${arity}`);
+    const owner = target.split('.')[0];
+    expect(targets.filter((id) => id.startsWith(`Constructor:Types.cs:${owner}.`))).toEqual([
+      `Constructor:Types.cs:${target}`,
+    ]);
+  });
+
+  it('uses the implicit parameterless constructor of a struct with an optional constructor', () => {
+    expect(calls.targetsOf('Method:Call.cs:Call.ImplicitStruct#0')).toEqual([
+      'Struct:Types.cs:DefaultStruct',
+    ]);
+  });
+
+  it('records an unknown method-result argument', () => {
+    const callerId = 'Method:Call.cs:Call.UnknownResult#0';
+    expect(calls.targetsOf(callerId)).toEqual([]);
+    expect(calls.outcomes).toContainEqual(
+      expect.objectContaining({ callerId, detail: 'unknown argument type' }),
+    );
+  });
+
+  it.each([
+    ['WrongElement', 0],
+    ['WrongTail', 0],
+    ['DuplicateName', 0],
+    ['BadPosition', 0],
+    ['NamedTail', 0],
+    ['BadMode', 1],
+    ['TooMany', 0],
+  ] as const)('records why %s cannot call any constructor', (method, arity) => {
+    const callerId = `Method:Bad.cs:Bad.${method}#${arity}`;
+    expect(calls.targetsOf(callerId)).toEqual([]);
+    expect(calls.outcomes).toContainEqual(
+      expect.objectContaining({ callerId, reason: 'overload-inapplicable' }),
+    );
+  });
+});
+
+describe('C# numeric zero and closed generic constructor ties', () => {
+  const calls = usePersistedMethodCalls({
+    'Specificity.cs': `using static Lib.Shelf;
+namespace Lib {
+    public static class Shelf {
+        public enum E { Zero, Other }
+        public class EnumValue {
+            public string Tag;
+            public EnumValue(E value) { Tag = "enum"; }
+            public EnumValue(object value) { Tag = "object"; }
+        }
+        public class Generic<T> {
+            public string Tag;
+            public Generic(T x) { Tag = "parameter"; }
+            public Generic(int x) { Tag = "int"; }
+        }
+        public class Multiple<T> {
+            public string Tag;
+            public Multiple(T[] x) { Tag = "parameters"; }
+            public Multiple(int[] x) { Tag = "ints"; }
+        }
+    }
+}
+namespace Client {
+    public class Examples {
+        public string Signed() => new EnumValue(0).Tag;
+        public string Unsigned() => new EnumValue(0U).Tag;
+        public string Long() => new EnumValue(0L).Tag;
+        public string Real() => new EnumValue(0F).Tag;
+        public string Decimal() => new EnumValue(0.0M).Tag;
+        public string Character() => new EnumValue((char)0).Tag;
+        public string Byte() => new EnumValue((byte)0).Tag;
+        public string One() => new EnumValue(1U).Tag;
+        public string Variable(uint x) => new EnumValue(x).Tag;
+        public string GenericClosed() => new Generic<int>(1).Tag;
+        public string GenericOpen() => new Generic<long>(1L).Tag;
+        public string GenericArray(int[] xs) => new Multiple<int>(xs).Tag;
+    }
+}`,
+  });
+
+  it.each([
+    ['Signed', 0, 'EnumValue.EnumValue#1~E'],
+    ['Unsigned', 0, 'EnumValue.EnumValue#1~E'],
+    ['Long', 0, 'EnumValue.EnumValue#1~E'],
+    ['Real', 0, 'EnumValue.EnumValue#1~E'],
+    ['Decimal', 0, 'EnumValue.EnumValue#1~E'],
+    ['Character', 0, 'EnumValue.EnumValue#1~object'],
+    ['Byte', 0, 'EnumValue.EnumValue#1~E'],
+    ['One', 0, 'EnumValue.EnumValue#1~object'],
+    ['Variable', 1, 'EnumValue.EnumValue#1~object'],
+    ['GenericClosed', 0, 'Generic.Generic#1~int'],
+    ['GenericOpen', 0, 'Generic.Generic#1~T'],
+    ['GenericArray', 1, 'Multiple.Multiple#1~int[]'],
+  ] as const)('persists the selected overload for %s', (method, arity, target) => {
+    expect(calls.targetsOf(`Method:Specificity.cs:Examples.${method}#${arity}`)).toEqual([
+      `Constructor:Specificity.cs:${target}`,
+    ]);
+  });
+});
+
+describe('C# lexical type aliases in explicit constructor arguments', () => {
+  const calls = usePersistedMethodCalls({
+    'InvalidNativeCastAlias.cs': `using static Lib.Types;
+namespace Lib { public static class Types {
+    public class Pick { public Pick(string text) {} public Pick(int number) {} }
+    public class Any { public Any(object value) {} }
+} }
+namespace Shadow {
+    using nuint = System.String;
+    public class Call {
+        public Pick Invalid() => new Pick((nuint)3);
+        public Any InvalidBox() => new Any((nuint)3);
+        public Any Control() => new Any((object)"text");
+    }
+}`,
+  });
+
+  it.each(['Invalid', 'InvalidBox'])('refuses the invalid cast in %s', (method) => {
+    const callerId = `Method:InvalidNativeCastAlias.cs:Call.${method}#0`;
+    expect(calls.targetsOf(callerId)).toEqual([]);
+    expect(calls.outcomes).toContainEqual(
+      expect.objectContaining({ callerId, detail: 'unknown argument type' }),
+    );
+  });
+
+  it('retains the valid boxed string in the same scope', () => {
+    expect(calls.targetsOf('Method:InvalidNativeCastAlias.cs:Call.Control#0')).toEqual([
+      'Constructor:InvalidNativeCastAlias.cs:Any.Any#1',
+    ]);
+  });
+});

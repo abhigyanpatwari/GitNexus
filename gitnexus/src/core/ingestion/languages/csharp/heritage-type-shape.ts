@@ -265,3 +265,10 @@ export function renderCsharpHeritageType(
 ): string | undefined {
   return new CsharpTypeRenderer(resolveName, preserveRankBoundaries, tupleElements).render(type);
 }
+
+/** Tuple element labels do not contribute to the constructed type's identity. */
+export function csharpTupleElementTypes(type: string): readonly string[] | undefined {
+  if (!type.startsWith('(') || !type.endsWith(')')) return undefined;
+  const shape = renderCsharpHeritageType(type, undefined, false, { omitLabels: true, visit() {} });
+  return shape ? typeApplicationArguments('<' + shape.slice(1, -1) + '>') : undefined;
+}
