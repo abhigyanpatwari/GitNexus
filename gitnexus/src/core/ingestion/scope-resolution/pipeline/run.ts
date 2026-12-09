@@ -1712,6 +1712,12 @@ export function runScopeResolution(
     scopes: indexes,
     providers: registryProviders,
     qualifiedTypeMemberKind: provider.qualifiedTypeMemberKind,
+    typeReferenceBindings: provider.bindTypeReferences?.(
+      parsedFiles,
+      indexes,
+      input.resolutionConfig,
+    ),
+    recordResolutionOutcome,
     isNamespaceMemberVisible:
       memberVisibleToQualifier === undefined
         ? undefined
@@ -1932,6 +1938,7 @@ export function runScopeResolution(
           language: provider.language,
           isGlobalNameFallbackPlausible: provider.isGlobalNameFallbackPlausible,
           resolveQualifiedConstructor: provider.resolveQualifiedConstructor,
+          isBareConstructorCandidatePlausible: provider.isBareConstructorCandidatePlausible,
           resolutionConfig,
           sourceTextOf:
             provider.isGlobalNameFallbackPlausible !== undefined
