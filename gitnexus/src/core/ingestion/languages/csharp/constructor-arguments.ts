@@ -19,39 +19,89 @@ interface ExpressionType {
 
 const unknown: ExpressionType = { type: '' };
 
-/** A real literal's type from its suffix (C# §6.4.5.4): `m` is `decimal`,
- *  `f` is `float`, and `d` or no suffix is `double`. */
-function realLiteralType(text: string): string {
-  const suffix = text.at(-1)?.toLowerCase();
-  const digits = text.replace(/[fmd]$/iu, '').replaceAll('_', '');
-  if (suffix === 'm') return decimalFits(digits) ? 'decimal' : '';
-  const value = Number(digits);
-  if (suffix === 'f') return Number.isFinite(Math.fround(value)) ? 'float' : '';
-  return Number.isFinite(value) ? 'double' : '';
+interface DecimalMagnitude {
+  /** Decimal places to the left of the point; zero sorts below every nonzero value. */
+  places: number;
+  significant: string;
+}
+
+function decimalMagnitude(text: string): DecimalMagnitude {
+  const [mantissa, exponent = '0'] = text.toLowerCase().split('e');
+  const [whole, fraction = ''] = mantissa.split('.');
+  const digits = (whole + fraction).replace(/^0+/u, '');
+  return {
+    places: digits ? digits.length - fraction.length + Number(exponent) : -Infinity,
+    significant: digits,
+  };
+}
+
+function compareMagnitude(left: DecimalMagnitude, right: DecimalMagnitude): number {
+  if (left.places !== right.places) return left.places - right.places;
+  const length = Math.max(left.significant.length, right.significant.length);
+  const a = left.significant.padEnd(length, '0');
+  const b = right.significant.padEnd(length, '0');
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+// A tie at half the smallest representable value rounds to zero. A tie
+// half a unit above the largest representable value overflows.
+const singleLimits = {
+  type: 'float',
+  zero: decimalMagnitude(`${5n ** 150n}e-150`), // 2^-150
+  overflow: decimalMagnitude(((1n << 128n) - (1n << 103n)).toString()),
+};
+const decimalLimits = {
+  type: 'decimal',
+  zero: decimalMagnitude('5e-29'),
+  overflow: decimalMagnitude('79228162514264337593543950335.5'),
+};
+
+function realConstant(type: string, zero: boolean): ExpressionType {
+  return zero ? { type, constantValue: '0' } : { type };
 }
 
 function realLiteralEvidence(text: string): ExpressionType {
-  const type = realLiteralType(text);
-  if (!type) return unknown;
-  const [mantissa] = text
-    .replace(/[fmd]$/iu, '')
-    .replaceAll('_', '')
-    .split(/[eE]/u);
-  return /^0+$/u.test(mantissa.replace('.', '')) ? { type, constantValue: '0' } : { type };
+  const suffix = text.slice(-1).toLowerCase();
+  const digits = text.replace(/[fmd]$/iu, '').replaceAll('_', '');
+  if (suffix === 'f' || suffix === 'm') {
+    // Parsing through a binary64 first can round a nonzero single to zero at its midpoint.
+    const limits = suffix === 'f' ? singleLimits : decimalLimits;
+    const magnitude = decimalMagnitude(digits);
+    if (compareMagnitude(magnitude, limits.overflow) >= 0) return unknown;
+    return realConstant(limits.type, compareMagnitude(magnitude, limits.zero) <= 0);
+  }
+  const value = Number(digits);
+  return Number.isFinite(value) ? realConstant('double', value === 0) : unknown;
 }
 
-// Compare decimal magnitudes as decimal digits: a binary double rounds both
-// decimal.MaxValue and its successor to the same value.
-function decimalFits(digits: string): boolean {
-  const [mantissa, exponent = '0'] = digits.toLowerCase().split('e');
-  const [whole, fraction = ''] = mantissa.split('.');
-  const significant = (whole + fraction).replace(/^0+/u, '');
-  if (!significant) return true;
-  const places = significant.length - fraction.length + Number(exponent);
-  const max = '79228162514264337593543950335';
-  if (places !== max.length) return places < max.length;
-  const leading = significant.slice(0, places).padEnd(places, '0');
-  return leading < max || (leading === max && !/[1-9]/u.test(significant.slice(places)));
+// A character constant can be widened or explicitly cast to an enum-convertible
+// numeric zero even though a char itself never converts implicitly to an enum.
+const characterEscapes: Readonly<Record<string, number>> = {
+  '0': 0,
+  a: 7,
+  b: 8,
+  e: 27,
+  f: 12,
+  n: 10,
+  r: 13,
+  t: 9,
+  v: 11,
+  "'": 39,
+  '"': 34,
+  '\\': 92,
+};
+
+function characterLiteralEvidence(text: string): ExpressionType {
+  const body = text.slice(1, -1);
+  if (body.length === 1) return { type: 'char', constantValue: body.codePointAt(0)?.toString() };
+  if (!body.startsWith('\\')) return unknown;
+  let code = body.length === 2 ? characterEscapes[body[1]] : undefined;
+  if (code === undefined && /^\\(?:x[\da-fA-F]{1,4}|u[\da-fA-F]{4}|U[\da-fA-F]{8})$/u.test(body))
+    code = Number.parseInt(body.slice(2), 16);
+  return code !== undefined && code <= 0xffff
+    ? { type: 'char', constantValue: code.toString() }
+    : unknown;
 }
 
 const INT_MAX = 2_147_483_647n;
@@ -83,7 +133,7 @@ function integralCast(target: string, value: ExpressionType): ExpressionType {
   const bits = integralBits.get(target);
   if (!bits || !integralBits.has(value.type)) return unknown;
   if (value.constantValue === undefined) {
-    // A character literal without a decoded value may overflow its target.
+    // A character expression without a known value may overflow its target.
     return value.type === 'char' && !value.variable ? unknown : { type: target };
   }
   const integer = BigInt(value.constantValue);
@@ -695,6 +745,8 @@ export class CsharpConstructorArguments {
       case 'raw_string_literal':
       case 'verbatim_string_literal':
         return /u8$/iu.test(node.text) ? unknown : { type: 'string' };
+      case 'character_literal':
+        return characterLiteralEvidence(node.text);
       case 'real_literal':
         return realLiteralEvidence(node.text);
       case 'cast_expression': {
