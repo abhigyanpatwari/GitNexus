@@ -83,6 +83,10 @@ function literalDisplay(node: SyntaxNode): boolean {
 
 /** Evaluating a key expression can replace the receiver before PHP reads the offset. */
 function invalidNativeKey(key: SyntaxNode, statement?: SyntaxNode): boolean {
+  while (key.type === 'parenthesized_expression' && key.namedChildCount === 1)
+    key = key.firstNamedChild;
+  // Constructing a closure does not execute its body or rebind the receiver.
+  if (key.type === 'arrow_function' || key.type === 'anonymous_function') return true;
   if (key.type === 'variable_name') {
     const type = entryParameterType(key.text, statement);
     return type === 'array' || type === 'object';
