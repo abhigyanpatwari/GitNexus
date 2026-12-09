@@ -35,7 +35,7 @@
  */
 
 import type Parser from 'tree-sitter';
-import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
+import { decodeIdentifierEscapes, decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import {
   dirOf,
   MAX_FOLD_LENGTH,
@@ -349,6 +349,11 @@ function staticKeyOf(node: Parser.SyntaxNode): string | null {
   return null;
 }
 
+/** Whether a property name sets the prototype: `__proto__`, however its escapes are spelled. */
+function isPrototypeKey(keyNode: Parser.SyntaxNode, key: string): boolean {
+  return (keyNode.type === 'string' ? key : decodeIdentifierEscapes(key)) === '__proto__';
+}
+
 /**
  * Flatten an object literal into dotted `prefix.KEY` → literal entries.
  * Nested objects recurse (`API.USERS.ME`); a computed key, a spread, or a
@@ -370,9 +375,10 @@ function flattenObjectLiteral(
     // A key containing `.` ('A.B') would collide with the nested path A → B
     // in the dotted encoding below. Member syntax cannot spell it anyway (only
     // a subscript can), so dropping it keeps every recorded path unambiguous.
-    // A non-computed `__proto__` key, in any spelling (`'\u005f_proto__'` decodes to it), sets
-    // the prototype and defines no property, so `T.__proto__` is never the entry's string.
-    if (key === null || key === '__proto__' || key.includes('.')) continue;
+    // A non-computed `__proto__` key, in any spelling (`'\u005f_proto__'` and `\u005f_proto__`
+    // decode to it), sets the prototype and defines no property, so `T.__proto__` is never the
+    // entry's string.
+    if (key === null || key.includes('.') || isPrototypeKey(keyNode, key)) continue;
     const value = unwrapTsExpression(valueNode);
     const literal = literalStringOf(value);
     if (literal !== null) {
