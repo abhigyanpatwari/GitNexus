@@ -119,18 +119,17 @@ function quotedEnd(text: string, open: number): number {
 
 /** Index of the backtick that closes the template opened at `open`, or -1. */
 function templateEnd(text: string, open: number, depth: number): number {
-  for (let i = open + 1; i < text.length; i++) {
-    if (text[i] === '\\') {
-      i++;
-    } else if (text[i] === '`') {
-      return i;
-    } else if (text[i] === '$' && text[i + 1] === '{') {
-      const close = templateSubstitutionEnd(text, i + 1, depth + 1);
-      if (close < 0) return -1;
-      i = close;
+  let at = open + 1;
+  while (at < text.length && text[at] !== '`') {
+    if (text[at] === '\\') {
+      at++;
+    } else if (text[at] === '$' && text[at + 1] === '{') {
+      at = templateSubstitutionEnd(text, at + 1, depth + 1);
+      if (at < 0) return -1;
     }
+    at++;
   }
-  return -1;
+  return at < text.length ? at : -1;
 }
 
 /** Index of the slash that closes the regular expression opened at `open`, or -1. */
@@ -173,6 +172,12 @@ function literalEnd(text: string, at: number, previous: string, depth: number): 
 const isComment = (text: string, at: number, end: number): boolean =>
   end > at && text[at] === '/' && (text[at + 1] === '/' || text[at + 1] === '*');
 
+/** 1 for an opening brace, -1 for a closing one, 0 for any other character. */
+function braceStep(char: string): number {
+  if (char === '{') return 1;
+  return char === '}' ? -1 : 0;
+}
+
 /**
  * Index of the `}` that closes the `${` whose brace is at `open`, or -1 when the text does not
  * close it. The substitution holds an expression, so a brace in a string, a nested template, a
@@ -183,16 +188,17 @@ export function templateSubstitutionEnd(text: string, open: number, nesting = 0)
   if (nesting > MAX_TEMPLATE_DEPTH) return -1;
   let depth = 0;
   let previous = '{';
-  for (let i = open; i < text.length; i++) {
-    const end = literalEnd(text, i, previous, nesting);
+  let at = open;
+  while (at < text.length) {
+    const end = literalEnd(text, at, previous, nesting);
     if (end < 0) return -1;
-    const char = text[i];
-    if (end === i && (char === '{' || char === '}')) {
-      depth += char === '{' ? 1 : -1;
-      if (depth === 0) return i;
-    }
-    if (!/\s/.test(char) && !isComment(text, i, end)) previous = char;
-    i = end;
+    const char = text[at];
+    // A brace is no literal, so `end` is `at` for it.
+    const step = braceStep(char);
+    depth += step;
+    if (step !== 0 && depth === 0) return at;
+    if (!/\s/.test(char) && !isComment(text, at, end)) previous = char;
+    at = end + 1;
   }
   return -1;
 }

@@ -57,18 +57,14 @@ export function withUrlBasePath(fetchURL: string, path: string): string | undefi
  */
 function writtenPath(url: string): string | undefined {
   let out = '';
-  for (let i = 0; i < url.length; i++) {
-    const char = url[i];
-    if (char === '$' && url[i + 1] === '{') {
-      const end = templateSubstitutionEnd(url, i + 1);
-      if (end < 0) return undefined;
-      out += char;
-      i = end;
-    } else if (char === '?' || char === '#') {
-      break;
-    } else {
-      out += char;
+  let at = 0;
+  while (at < url.length && url[at] !== '?' && url[at] !== '#') {
+    out += url[at];
+    if (url[at] === '$' && url[at + 1] === '{') {
+      at = templateSubstitutionEnd(url, at + 1);
+      if (at < 0) return undefined;
     }
+    at++;
   }
   return out;
 }
