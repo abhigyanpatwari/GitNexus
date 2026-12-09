@@ -295,22 +295,33 @@ export function rustCrateMacros(
   });
 }
 
-/** Whether a macro path ends at the root module of the caller's crate, where
- * `#[macro_export]` macros are items (`self::m!` there, `super::m!` from a child). */
-export function rustMacroPathIsCrateRoot(
+/** The modules a macro path names (everything before its last segment). */
+export function rustMacroPathModules(
   file: string,
   read: ParsedImport & { importedName: string },
   context: ImportResolutionWorkspace,
+): readonly RustImportModule[] | undefined {
+  return importModules(
+    read.targetRaw.split('::').slice(0, -1).map(canonicalRustIdent),
+    read,
+    file,
+    context,
+  );
+}
+
+/** Whether the modules a macro path names are the root module of the caller's crate, where
+ * `#[macro_export]` macros are items (`self::m!` there, `super::m!` from a child). */
+export function rustMacroPathIsCrateRoot(
+  file: string,
+  modules: readonly RustImportModule[] | undefined,
+  context: ImportResolutionWorkspace,
 ): boolean {
-  const modules =
-    importModules(
-      read.targetRaw.split('::').slice(0, -1).map(canonicalRustIdent),
-      read,
-      file,
-      context,
-    ) ?? [];
   const roots = macroRootsOf(file, context);
-  return modules.length > 0 && modules.every((at) => at.module === '' && roots.has(at.file));
+  return (
+    modules !== undefined &&
+    modules.length > 0 &&
+    modules.every((at) => at.module === '' && roots.has(at.file))
+  );
 }
 
 /** Visible imports of the requested macro in the module named by its path. */
@@ -318,15 +329,10 @@ export function rustMacroPathImports(
   file: string,
   read: ParsedImport & { importedName: string },
   context: ImportResolutionWorkspace,
+  modules = rustMacroPathModules(file, read, context),
 ): readonly { scope: Scope; source: ParsedImport }[] {
   const workspace = workspaceFor(context);
   const name = canonicalRustIdent(read.importedName);
-  const modules = importModules(
-    read.targetRaw.split('::').slice(0, -1).map(canonicalRustIdent),
-    read,
-    file,
-    context,
-  );
   return (modules ?? []).flatMap((at) => {
     const scope = projections(workspace).modules.get(moduleKey(at.file, at.module));
     if (scope === undefined) return [];

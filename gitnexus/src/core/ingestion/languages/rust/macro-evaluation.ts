@@ -108,8 +108,9 @@ function exitsExpression(node: SyntaxNode | null): boolean {
       return node.namedChildren.some(exitsExpression) && !breaksOwnLabel(node);
     case 'loop_expression':
       // Without a `break` a `loop` never completes (it diverges, or a return leaves
-      // the function), so nothing after it in the sequence runs.
-      return node.descendantsOfType('break_expression').length === 0;
+      // the function), so nothing after it in the sequence runs. A macro call inside
+      // may hide a `break` in its tokens, so it keeps the code after the loop reachable.
+      return node.descendantsOfType(['break_expression', 'macro_invocation']).length === 0;
     case 'expression_statement':
     case 'parenthesized_expression':
     case 'else_clause':

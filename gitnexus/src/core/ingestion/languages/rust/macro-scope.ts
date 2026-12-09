@@ -16,6 +16,7 @@ import {
   rustMacroFactsOf,
   rustMacroPathImports,
   rustMacroPathIsCrateRoot,
+  rustMacroPathModules,
 } from './import-target.js';
 
 import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
@@ -63,10 +64,11 @@ function qualifiedMacros(
   file: ParsedFile,
   indexes: ScopeResolutionIndexes,
   context: ImportResolutionWorkspace,
+  modules = rustMacroPathModules(file.filePath, read, context),
 ): readonly SymbolDefinition[] {
   const name = canonicalRustIdent(read.importedName);
   const defs = new Map<string, SymbolDefinition>();
-  for (const { scope, source } of rustMacroPathImports(file.filePath, read, context)) {
+  for (const { scope, source } of rustMacroPathImports(file.filePath, read, context, modules)) {
     for (const def of importedMacros(source, scope, name, indexes)) defs.set(def.nodeId, def);
   }
   return defs.size === 1 ? [...defs.values()] : [];
@@ -148,8 +150,9 @@ function pathMacros(
 ): readonly SymbolDefinition[] {
   const name = canonicalRustIdent(path.split('::').at(-1) ?? path);
   const read = macroPathRead(site, path, name);
-  const imported = qualifiedMacros(read, file, indexes, context);
-  const exported = rustMacroPathIsCrateRoot(file.filePath, read, context)
+  const modules = rustMacroPathModules(file.filePath, read, context);
+  const imported = qualifiedMacros(read, file, indexes, context, modules);
+  const exported = rustMacroPathIsCrateRoot(file.filePath, modules, context)
     ? rustCrateMacros(file.filePath, name, context)
     : [];
   return imported.length > 0 && exported.length > 0 ? [] : [...imported, ...exported];

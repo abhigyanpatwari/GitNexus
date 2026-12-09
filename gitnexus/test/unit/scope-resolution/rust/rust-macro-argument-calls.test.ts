@@ -94,6 +94,7 @@ describe('Rust calls in macro arguments', () => {
     ["wrap!('outer: loop { loop { helper(); break 'outer; } });", ['helper()']],
     ['wrap!(loop { helper(); break; });', ['helper()']],
     ['wrap!({ loop { helper(); break; } after() });', ['after()', 'helper()']],
+    ['wrap!({ loop { stop!(); } helper() });', ['helper()']],
     ['let v = wrap!(loop { break helper(); });', ['helper()']],
     ['wrap!(for helper() in items() {});', ['items()']],
     ['wrap!(helper().await);', ['helper()']],
