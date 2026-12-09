@@ -263,7 +263,7 @@ describe('FETCHES consumer attribution (#3644)', () => {
     for (const unserved of [
       site(8, FILE, '/api/unserved'),
       // A reading under a base that no route serves, of a request of its own.
-      { ...site(8, FILE, '/api/unserved'), site: 1 },
+      { ...site(8, FILE, '/api/unserved'), site: 1, underBase: 'API=/api' },
     ]) {
       const graph = createKnowledgeGraph();
       processNextjsFetchRoutes(graph, [site(3), unserved], REPOS);
