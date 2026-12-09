@@ -6,7 +6,9 @@
  * paths. The unit suites pin what the extractor returns for it; this file pins
  * what reaches the graph: one `Route` node per served URL, each with the
  * `HANDLES_ROUTE` edge of the method that answers it, including a method the
- * controller inherits from a class in another file.
+ * controller inherits from a class in another file. One application sets a
+ * global prefix, and the controller its root module lists is keyed under the
+ * prefix at each of its paths.
  *
  * Every expectation was checked on a running NestJS 12.5.0 application: the
  * listed URLs answer from the named handler, and the absent ones return 404.
@@ -61,6 +63,32 @@ const SOURCES: Record<string, string> = {
     export class EmptyController {
       @Get('never') never() { return 'empty.never'; }
     }
+  `,
+  // The one application of the repository: its root module lists this
+  // controller and none of the others.
+  'src/pets.controller.ts': `
+    import { Controller, Get } from '@nestjs/common';
+    import { Base } from './shared/base';
+
+    @Controller(['cats', 'dogs'])
+    export class PetsController extends Base {
+      @Get('own') own() { return 'pets.own'; }
+    }
+  `,
+  'src/main.ts': `
+    import { Module } from '@nestjs/common';
+    import { NestFactory } from '@nestjs/core';
+    import { PetsController } from './pets.controller';
+
+    @Module({ controllers: [PetsController] })
+    export class AppModule {}
+
+    async function bootstrap() {
+      const app = await NestFactory.create(AppModule);
+      app.setGlobalPrefix('api');
+      await app.listen(3000);
+    }
+    bootstrap();
   `,
 };
 
@@ -138,6 +166,19 @@ describe('NestJS controllers mounted at several paths', () => {
   it('keeps one Route node when two entries spell the same path', () => {
     expect(routeCount.get('GET /e/x')).toBe(1);
     expect(handledBy.get('GET /e/x')).toEqual(['SpellingsController.x']);
+  });
+
+  it('keys a controller under the global prefix of its application at each path', () => {
+    expect(
+      Object.fromEntries([...handledBy].filter(([key]) => /\/(cats|dogs)\//.test(key)).sort()),
+    ).toEqual({
+      'GET /api/cats/list': ['Base.list'],
+      'GET /api/cats/own': ['PetsController.own'],
+      'GET /api/dogs/list': ['Base.list'],
+      'GET /api/dogs/own': ['PetsController.own'],
+      'POST /api/cats/make': ['Base.make'],
+      'POST /api/dogs/make': ['Base.make'],
+    });
   });
 
   it('mounts nothing for a controller with an empty list of paths', () => {

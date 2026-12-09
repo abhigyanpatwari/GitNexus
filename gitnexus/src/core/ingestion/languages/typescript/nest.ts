@@ -802,18 +802,18 @@ function declaredValueNames(declaration: Parser.SyntaxNode): Parser.SyntaxNode[]
 }
 
 /**
- * What ties a class to an application: the prefix of a controller, the lists
+ * What ties a class to an application: the prefixes of a controller, the lists
  * of a module. `scope` is given when the file may declare modules.
  */
 function mountFacts(
   node: Parser.SyntaxNode,
   scope: NestFileScope | undefined,
-): Pick<NestClassFacts, 'controllerPrefix' | 'module'> {
-  // One prefix, as for the routes: a controller with several mounts none.
+): Pick<NestClassFacts, 'controllerPrefixes' | 'module'> {
+  // One prefix per mount path, as for the routes: an empty list mounts none.
   const prefixes = isControllerClass(node) ? readController(node)?.paths : undefined;
   const module = scope && nestModuleFacts(classDecorators(node), scope);
   return {
-    ...(prefixes?.length === 1 ? { controllerPrefix: prefixes[0] } : {}),
+    ...(prefixes?.length ? { controllerPrefixes: prefixes } : {}),
     ...(module ? { module } : {}),
   };
 }

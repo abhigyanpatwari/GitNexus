@@ -1477,7 +1477,7 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
             name: 'XController',
             exportedAs: ['XController'],
             base: { local: 'Local' },
-            controllerPrefix: 'x',
+            controllerPrefixes: ['x'],
             names: ['own'],
             routes: [
               {
@@ -1554,7 +1554,7 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
           {
             exportedAs: ['default'],
             base: { source: './base', name: 'Base' },
-            controllerPrefix: 'x',
+            controllerPrefixes: ['x'],
             names: ['own'],
             routes: [
               {
