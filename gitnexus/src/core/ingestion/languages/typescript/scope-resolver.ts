@@ -33,6 +33,7 @@ import {
 } from './call-arguments.js';
 import { resolveTsFunctionOverload } from './function-overloads.js';
 import { representativeUnionOwner } from './union-receiver.js';
+import { suppressDestructuredReceiver } from './destructured-receiver.js';
 import { populateTsRangeBindings } from './range-bindings.js';
 import { canonicalizeEcmaWorkspaceBindings } from './canonicalize-bindings.js';
 import { tsQualifiedTypeLookupSpelling } from './interpret.js';
@@ -131,6 +132,7 @@ const typescriptScopeResolver: ScopeResolver = {
   isGlobalNameFallbackPlausible: projectNameFallback,
   selectReceiverTypeOwner: representativeUnionOwner,
   interfaceMembersAreTypeOnly: true,
+  suppressReceiverLookup: suppressDestructuredReceiver,
   resolveReceiverMember: resolveTsMemberArguments,
   receiverMemberLookupCoversAllCalls: true,
   receiverCallSite: tsReceiverCallSite,
