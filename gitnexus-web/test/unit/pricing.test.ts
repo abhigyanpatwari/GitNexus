@@ -5,6 +5,8 @@ import {
   formatCostUsd,
   formatTokenCount,
 } from '../../src/core/llm/pricing';
+import { getAvailableModels } from '../../src/core/llm/settings-service';
+import { DEFAULT_LLM_SETTINGS, type LLMProvider } from '../../src/core/llm/types';
 
 describe('pricing utilities', () => {
   it('resolves known cloud model pricing including versioned and prefixed IDs', () => {
@@ -34,7 +36,35 @@ describe('pricing utilities', () => {
     expect(getModelPricing('gemini', 'gemini-2.0-flash-lite')).toBeNull();
     expect(getModelPricing('openrouter', 'custom-org/gpt-4o')).toBeNull();
     expect(getModelPricing('openrouter', 'anthropic/gpt-4o')).toBeNull();
+    expect(getModelPricing('openai', 'claude-3-opus')).toBeNull();
+    expect(getModelPricing('anthropic', 'gpt-4o')).toBeNull();
+    expect(getModelPricing('gemini', 'deepseek-chat')).toBeNull();
+    expect(getModelPricing('openai', 'openai/gpt-4o')).toBeNull();
     expect(getModelPricing('openai', 'my-custom-finetune')).toBeNull();
+  });
+
+  it('provides pricing for all configured default and selectable cloud models', () => {
+    expect(getModelPricing('gemini', DEFAULT_LLM_SETTINGS.gemini.model)).not.toBeNull();
+    expect(getModelPricing('anthropic', DEFAULT_LLM_SETTINGS.anthropic.model)).not.toBeNull();
+
+    const providers: LLMProvider[] = [
+      'openai',
+      'azure-openai',
+      'gemini',
+      'anthropic',
+      'ollama',
+      'minimax',
+      'glm',
+      'deepseek',
+    ];
+    for (const provider of providers) {
+      for (const model of getAvailableModels(provider)) {
+        expect(
+          getModelPricing(provider, model),
+          `expected pricing for ${provider}:${model}`,
+        ).not.toBeNull();
+      }
+    }
   });
 
   it('estimates USD cost accurately from input and output token counts', () => {

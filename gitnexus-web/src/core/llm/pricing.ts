@@ -34,12 +34,20 @@ const MODEL_PRICING_PREFIXES: ReadonlyArray<readonly [string, ModelPricing]> = [
   ['o1', { inputPerMillion: 15.0, outputPerMillion: 60.0 }],
 
   // Google Gemini
+  ['gemini-3.8-flash', { inputPerMillion: 0.15, outputPerMillion: 0.6 }],
+  ['gemini-3.6-flash', { inputPerMillion: 0.15, outputPerMillion: 0.6 }],
   ['gemini-2.0-flash', { inputPerMillion: 0.1, outputPerMillion: 0.4 }],
   ['gemini-1.5-flash', { inputPerMillion: 0.075, outputPerMillion: 0.3 }],
   ['gemini-1.5-pro', { inputPerMillion: 1.25, outputPerMillion: 5.0 }],
   ['gemini-1.0-pro', { inputPerMillion: 0.5, outputPerMillion: 1.5 }],
 
   // Anthropic Claude
+  ['claude-opus-5-5', { inputPerMillion: 15.0, outputPerMillion: 75.0 }],
+  ['claude-opus-5.5', { inputPerMillion: 15.0, outputPerMillion: 75.0 }],
+  ['claude-sonnet-5-5', { inputPerMillion: 3.0, outputPerMillion: 15.0 }],
+  ['claude-sonnet-5.5', { inputPerMillion: 3.0, outputPerMillion: 15.0 }],
+  ['claude-haiku-4-5', { inputPerMillion: 1.0, outputPerMillion: 5.0 }],
+  ['claude-haiku-4.5', { inputPerMillion: 1.0, outputPerMillion: 5.0 }],
   ['claude-sonnet-4', { inputPerMillion: 3.0, outputPerMillion: 15.0 }],
   ['claude-3-5-sonnet', { inputPerMillion: 3.0, outputPerMillion: 15.0 }],
   ['claude-3.5-sonnet', { inputPerMillion: 3.0, outputPerMillion: 15.0 }],
@@ -75,6 +83,19 @@ const PUBLISHER_MODEL_OWNERS: ReadonlyArray<readonly [string, ReadonlyArray<stri
   ['z-ai', ['glm-']],
 ];
 
+const PROVIDER_ALLOWED_PREFIXES: Record<
+  Exclude<LLMProvider, 'ollama' | 'openrouter'>,
+  ReadonlyArray<string>
+> = {
+  openai: ['gpt-', 'o1', 'o3'],
+  'azure-openai': ['gpt-', 'o1', 'o3'],
+  gemini: ['gemini-'],
+  anthropic: ['claude-'],
+  deepseek: ['deepseek-'],
+  minimax: ['minimax-'],
+  glm: ['glm-'],
+};
+
 const isMatchingModelPrefix = (normalized: string, prefix: string): boolean => {
   if (normalized === prefix) return true;
   if (normalized.startsWith(`${prefix}-`) || normalized.startsWith(`${prefix}:`)) {
@@ -84,10 +105,16 @@ const isMatchingModelPrefix = (normalized: string, prefix: string): boolean => {
   return false;
 };
 
-const normalizeModelName = (model: string): string => {
+const normalizeModelName = (provider: Exclude<LLMProvider, 'ollama'>, model: string): string => {
   const trimmed = model.trim().toLowerCase();
   const slashIdx = trimmed.indexOf('/');
-  if (slashIdx < 0) return trimmed;
+  if (slashIdx < 0) {
+    if (provider === 'openrouter') return trimmed;
+    const allowed = PROVIDER_ALLOWED_PREFIXES[provider];
+    return allowed.some((p) => trimmed.startsWith(p)) ? trimmed : '';
+  }
+
+  if (provider !== 'openrouter') return '';
 
   const publisher = trimmed.slice(0, slashIdx);
   const modelPart = trimmed.slice(slashIdx + 1);
@@ -110,7 +137,7 @@ export const getModelPricing = (provider: LLMProvider, model: string): ModelPric
     return ZERO_PRICING;
   }
 
-  const normalized = normalizeModelName(model);
+  const normalized = normalizeModelName(provider, model);
   if (!normalized) return null;
 
   for (const [prefix, pricing] of MODEL_PRICING_PREFIXES) {
