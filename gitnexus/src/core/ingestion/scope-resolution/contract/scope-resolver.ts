@@ -378,6 +378,8 @@ export type ElementAccessRoute =
       readonly rejectOperand?: () => undefined;
       /** The indexed value cannot bind the selected project member. Suppress its fallback lookup. */
       readonly markMemberlessElement?: () => void;
+      /** Member selected directly on this indexed value, when validating the final subscript. */
+      readonly selectedMember?: string;
       /** An independent walk already checked the operand using established
        * container types. A candidate from a heuristic cannot reject it again. */
       readonly operandChecked?: boolean;

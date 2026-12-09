@@ -232,8 +232,8 @@
     "digest": "9e4c8b37e90b1abeb8a0f8ca615793fc4a77bea5178ebc4875a3a595ec59f03d"
   },
   "go-make-builtin/main.go": {
-    "captureGroups": 18,
-    "digest": "0eb10513f86532cab8b6ec5cd68f7c3c86e176cd7713cf65f8d2267a049ac3d0"
+    "captureGroups": 30,
+    "digest": "a1f060189fafedde685e261bf5e0d8a35c949988c3861d863c6b521dba153800"
   },
   "go-make-builtin/models.go": {
     "captureGroups": 15,

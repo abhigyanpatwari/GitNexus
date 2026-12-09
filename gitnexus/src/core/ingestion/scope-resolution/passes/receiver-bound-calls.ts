@@ -2456,7 +2456,7 @@ function emitReceiverBoundCallsInPass(
             : options.selectedCalls?.get(selectedCallKey(parsed.filePath, producer.range));
         const returned =
           selected == null ? undefined : index.declaredReturnTypeByCallableId.get(selected.nodeId);
-        const indexOperandCheck = IndexOperandCheck.forChain(decodedChain);
+        const indexOperandCheck = IndexOperandCheck.forChain(decodedChain, site.name);
         const resolved = resolveSiteReceiver({
           site,
           chain: decodedChain,

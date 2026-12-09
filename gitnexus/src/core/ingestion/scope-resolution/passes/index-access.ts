@@ -20,6 +20,7 @@ import { bindsTypeParameter, lookupNameClaim, namesAtScope } from '../scope/walk
 export class IndexOperandCheck {
   rejected: boolean;
   private memberlessElement = false;
+  private readonly finalOperand?: IndexOperand;
 
   get blocksMemberLookup(): boolean {
     return this.rejected || this.memberlessElement;
@@ -29,13 +30,27 @@ export class IndexOperandCheck {
     this.memberlessElement = true;
   };
 
-  private constructor(chain: DecodedReceiverChain) {
+  private constructor(
+    chain: DecodedReceiverChain,
+    private readonly memberName?: string,
+  ) {
     this.rejected = hasRejectedIndexOperand(chain);
+    const last = chain.steps.at(-1);
+    if (last?.kind === 'index') this.finalOperand = last.operand;
   }
 
-  static forChain(chain?: DecodedReceiverChain): IndexOperandCheck | undefined {
+  static forChain(
+    chain?: DecodedReceiverChain,
+    memberName?: string,
+  ): IndexOperandCheck | undefined {
     if (chain?.steps.some((step) => step.kind === 'index' && step.operand !== undefined))
-      return new IndexOperandCheck(chain);
+      return new IndexOperandCheck(chain, memberName);
+  }
+
+  /** The validation walk visits the decoded steps in order. Only the final step
+   * supplies the receiver of the selected member, even if two keys spell alike. */
+  memberAfter(operand?: IndexOperand): string | undefined {
+    if (operand && operand === this.finalOperand) return this.memberName;
   }
 
   rejectOperand: (() => undefined) | undefined = () => {
@@ -195,6 +210,7 @@ export function indexAccessRoute(
   return {
     kind: 'index',
     operand: evidence,
+    selectedMember: check?.memberAfter(operand),
     untypedBinding,
     rejectOperand: check?.rejectOperand,
     markMemberlessElement:

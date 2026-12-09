@@ -3,6 +3,7 @@ import { matchingGoDelimiter } from './generic-type-parameters.js';
 import { boundGoIndex, permitsGoIndex } from './index-operand.js';
 import { goIndexType, selectGoName, goTypeDeclarationKey } from './index-scalar.js';
 import { goMapValueType } from './interpret.js';
+import { goReceiverHasMethod } from './index-constant.js';
 const LINE_TERMINATOR_RE = /[\n\r\u2028\u2029]/;
 
 /** Separate the element spelling from a slice or fixed array bound, including nested delimiters. */
@@ -48,8 +49,7 @@ export function goContainerElement(
     }
     const sequence = matchGoSliceElement(name);
     if (sequence) return indexedGoSequence(sequence, via, pointer);
-    if (!pointer && name.startsWith('map['))
-      return goMapValueType(name, (key) => permitsGoIndex(via, key), via.rejectOperand);
+    if (!pointer && name.startsWith('map[')) return indexedGoMap(name, via, route);
     const alias = indexedGoAlias(name, via);
     if (!alias) return indexedGoScalar(name, via, pointer);
     if (seen.has(alias.id)) return;
@@ -57,6 +57,34 @@ export function goContainerElement(
     name = alias.name;
     via = alias.via;
   }
+}
+
+/** A map element is unaddressable. Its value method set excludes methods that
+ * require an implicit address. Explicit pointer elements keep both method sets. */
+function indexedGoMap(
+  container: string,
+  keyRoute: IndexRoute,
+  access: IndexRoute,
+): string | undefined {
+  const value = goMapValueType(
+    container,
+    (key) => permitsGoIndex(keyRoute, key),
+    keyRoute.rejectOperand,
+  );
+  const member = access.selectedMember;
+  const indexes = keyRoute.declarationContext?.indexes;
+  if (value && member && indexes && access.markMemberlessElement) {
+    const type = goIndexType(value, keyRoute, 'key');
+    const owner = type?.declaration;
+    if (
+      owner &&
+      type.kind !== 'pointer' &&
+      goReceiverHasMethod(owner, member, false, indexes) === false &&
+      goReceiverHasMethod(owner, member, true, indexes) === true
+    )
+      access.markMemberlessElement();
+  }
+  return value;
 }
 
 function indexedGoAlias(name: string, via: IndexRoute) {
