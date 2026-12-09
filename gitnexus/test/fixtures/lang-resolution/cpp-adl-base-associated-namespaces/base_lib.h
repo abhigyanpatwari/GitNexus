@@ -14,7 +14,11 @@ namespace middle_lib {
 
 namespace diamond_lib {
   struct DiamondBase {};
-  struct LeftBranch : DiamondBase {};
-  struct RightBranch : DiamondBase {};
+  struct LeftBranch : virtual DiamondBase {};
+  struct RightBranch : virtual DiamondBase {};
   void ping(DiamondBase);
+
+  // Without virtual inheritance the shared base is ambiguous (see ambiguous.cpp).
+  struct SplitLeft : DiamondBase {};
+  struct SplitRight : DiamondBase {};
 }

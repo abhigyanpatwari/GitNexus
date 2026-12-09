@@ -2939,6 +2939,14 @@ describe('C++ ADL — base-class associated namespaces', () => {
     expect(pingCalls[0].rel.targetId).toBe('Function:base_lib.h:ping#1~DiamondBase');
     expect(targetNode?.properties.parameterTypes).toEqual(['DiamondBase']);
   });
+
+  it('emits no ping call for a non-virtual diamond, which g++ rejects as an ambiguous base', () => {
+    const calls = getRelationships(result, 'CALLS');
+    const rejected = calls.filter(
+      (c) => c.source === 'run_ambiguous_diamond' && c.target === 'ping',
+    );
+    expect(rejected).toEqual([]);
+  });
 });
 
 describe('C++ ADL — base-class namespace MRO with simple-name class collisions', () => {
@@ -3062,11 +3070,17 @@ describe('C++ ADL — rvalue reference args participate', () => {
     result = await runPipelineFromRepo(path.join(FIXTURES, 'cpp-adl-rvalue-ref'), () => {});
   }, 60000);
 
-  it('record(rr) where rr is audit::Event&& resolves to audit::record via ADL', () => {
+  it('record(static_cast<audit::Event&&>(e)) resolves to audit::record via ADL', () => {
     const calls = getRelationships(result, 'CALLS');
     const recordCalls = calls.filter((c) => c.source === 'runRvalueRef' && c.target === 'record');
     expect(recordCalls.length).toBe(1);
     expect(recordCalls[0].targetFilePath).toContain('record-rvalue.h');
+  });
+
+  it('record(rr) with a named rvalue reference emits no call: g++ cannot bind an lvalue to Event&&', () => {
+    const calls = getRelationships(result, 'CALLS');
+    const rejected = calls.filter((c) => c.source === 'runNamedRvalueRef' && c.target === 'record');
+    expect(rejected).toEqual([]);
   });
 });
 
