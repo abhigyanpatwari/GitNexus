@@ -226,24 +226,6 @@ export const PYTHON_SCOPE_QUERY = `
   (#eq? @_enum "enumerate")
   (#eq? @_items "items")) @type-binding.alias
 
-;; for i, k, v in enumerate(d.items()) — 3-var flat destructuring of
-;; the (i, (k,v)) tuple emitted by enumerate over items(). Bind v
-;; (last id) to d.
-(for_statement
-  left: (pattern_list
-    (identifier)
-    (identifier)
-    (identifier) @type-binding.name)
-  right: (call
-    function: (identifier) @_enum
-    arguments: (argument_list
-      (call
-        function: (attribute
-          object: (identifier) @type-binding.type
-          attribute: (identifier) @_items))))
-  (#eq? @_enum "enumerate")
-  (#eq? @_items "items")) @type-binding.alias
-
 ;; for u in self.X — heuristic: bind u to X (the attribute name).
 ;; The chain-follow then resolves X via the enclosing method's
 ;; parameter typeBinding, supporting fixtures that reference

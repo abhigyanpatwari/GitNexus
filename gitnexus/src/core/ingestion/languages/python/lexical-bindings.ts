@@ -1,4 +1,5 @@
 /** Compiler binding ownership, kept separate from successful symbol extraction. */
+import { globalAliasActivations } from './global-aliases.js';
 import {
   makeScopeId,
   type Capture,
@@ -333,6 +334,11 @@ export function applyPythonLexicalBindings(
     }
     return env;
   };
+  const installedAliases = globalAliasActivations(
+    root,
+    events,
+    (event) => ownerFor(event.env, event.name) === module,
+  );
   const globalWrites = new Set<string>();
   for (const env of environments) {
     for (const [name, redirect] of env.directives)
@@ -381,7 +387,16 @@ export function applyPythonLexicalBindings(
           }
         : claim;
     if (redirected && !event.declaration && owner === module) globalWrites.add(event.name);
-    owner.claims.push(ownerClaim);
+    const installation = installedAliases.get(event.name);
+    if (installation && redirected && owner === module) {
+      const at = mapRange(range(installation));
+      owner.claims.push({
+        ...claim,
+        availableFrom: { startLine: at.endLine, startCol: at.endCol },
+      });
+    } else {
+      owner.claims.push(ownerClaim);
+    }
     if (event.declaration && !event.conditional) definiteDeclarations.add(ownerClaim);
     if (event.identity) {
       const imports = owner.imports.get(event.name) ?? [];
@@ -508,7 +523,12 @@ export function applyPythonLexicalBindings(
       // no single assignment proves its value type. Annotations still apply.
       const inferred = match['@type-binding.constructor'] ?? match['@type-binding.alias'];
       const typeName = match['@type-binding.name']?.text;
-      if (inferred && typeName !== undefined && globalWrites.has(typeName)) {
+      if (
+        inferred &&
+        typeName !== undefined &&
+        globalWrites.has(typeName) &&
+        !installedAliases.has(typeName)
+      ) {
         const site = byRange.get(key(inferred.range));
         if (site && ownerFor(outsideComprehension(environmentAt(site)), typeName) === module)
           return false;

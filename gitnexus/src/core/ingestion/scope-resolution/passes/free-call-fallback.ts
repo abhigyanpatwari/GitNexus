@@ -1162,7 +1162,25 @@ export function emitFreeCallFallback(
       });
       for (const target of new Set([fnDef, ...extraTargets])) {
         const tgtGraphId = resolveDefGraphId(target.filePath, target, nodeLookup);
-        if (tgtGraphId === undefined || callerGraphId === undefined) continue;
+        if (
+          tgtGraphId === undefined ||
+          callerGraphId === undefined ||
+          (fnDefFromGlobalNameFallback &&
+            (!graph.getNode(callerGraphId) || !graph.getNode(tgtGraphId)))
+        ) {
+          if (fnDefFromGlobalNameFallback) {
+            options.recordResolutionOutcome?.(
+              providerCallOutcome(
+                { kind: 'resolved', definition: target },
+                site,
+                parsed.filePath,
+                'free-call-fallback',
+                outcomeContext,
+              ),
+            );
+          }
+          continue;
+        }
         // Always mark the site as handled — even when the dedup-collapse
         // means we don't add a new edge — so `emit-references` skips its
         // potentially-wrong fallback for the same site.
