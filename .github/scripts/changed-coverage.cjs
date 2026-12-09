@@ -3,7 +3,10 @@ const { createReadStream } = require('node:fs');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
 const { gitExecutable } = require('./git-executable.cjs');
-const { supplementConformanceCoverage } = require('./conformance-coverage-evidence.cjs');
+const {
+  resolveReportPath,
+  supplementConformanceCoverage,
+} = require('./conformance-coverage-evidence.cjs');
 
 // Production sources instrumented by the two vitest.config.ts files, with
 // tests and fixtures excluded as they were in the scanner's coverage scope.
@@ -121,7 +124,10 @@ function finishRecord(record, report) {
 }
 
 async function readReport(report, pkg, files) {
-  const input = createInterface({ input: createReadStream(report), crlfDelay: Infinity });
+  const input = createInterface({
+    input: createReadStream(resolveReportPath(report)),
+    crlfDelay: Infinity,
+  });
   let record;
   let records = 0;
   for await (const text of input) {
