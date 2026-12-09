@@ -2053,7 +2053,10 @@ function emitReceiverBoundCallsInPass(
             : findReceiverTypeBinding(site.inScope, baseName, scopes, {
                 position: site.atRange,
               });
-        if (baseTypeRef !== undefined && provider.suppressReceiverLookup(baseTypeRef)) {
+        if (
+          baseTypeRef !== undefined &&
+          provider.suppressReceiverLookup(baseTypeRef, { site, parsed, scopes, index })
+        ) {
           options.recordResolutionOutcome?.({
             kind: 'suppressed',
             reason: 'receiver-unresolved',
