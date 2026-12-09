@@ -10,7 +10,6 @@ import { parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import { toZeroBasedLine } from '../../ingestion/utils/line-base.js';
 import { logger } from '../../logger.js';
-import { inSeries } from '../../../lib/utils.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../../ingestion/route-extractors/data-route-table.js';
 import { stripLeadingTemplatePrefix } from '../../ingestion/route-extractors/route-path.js';
 import { urlBaseLabel, withUrlBasePath } from '../../ingestion/route-extractors/fetch-url-base.js';
