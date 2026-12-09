@@ -138,6 +138,18 @@ function externalSources(origins: AliasOrigins, version: string): AliasSource[] 
     : [];
 }
 
+/** What a read of `path` from one version of a binding goes on to read through its aliases. */
+function readThrough(
+  origins: AliasOrigins,
+  def: string,
+  path: BarrierPath,
+): { use: string; path: BarrierPath }[] {
+  const sources = origins.sources.get(def) ?? externalSources(origins, def);
+  return sources.flatMap((source) =>
+    copiedValues(source, path).map((next) => ({ use: source.use, path: next })),
+  );
+}
+
 function traceValue(
   origins: AliasOrigins,
   use: string,
@@ -157,9 +169,7 @@ function traceValue(
       const paths = values.get(def) ?? [];
       paths.push(ref.path);
       values.set(def, paths);
-      for (const source of origins.sources.get(def) ?? externalSources(origins, def)) {
-        for (const path of copiedValues(source, ref.path)) stack.push({ use: source.use, path });
-      }
+      for (const next of readThrough(origins, def, ref.path)) stack.push(next);
     }
   }
   return values;
@@ -260,6 +270,26 @@ function reachesHolder(
   return false;
 }
 
+/** Whether one write, made by statement `stmt` of `block`, can change the checked value. */
+function writeChangesSubject(
+  cfg: FunctionCfg,
+  defUse: FunctionDefUse,
+  at: { block: number; stmt: number },
+  subject: CheckedMember,
+  write: BarrierWrite,
+): boolean {
+  const key = useKey(at.block, at.stmt, write.binding);
+  if (write.inside) return reachesHolder(aliasOrigins(cfg, defUse), key, subject, write);
+  if (
+    write.binding === subject.subjectBinding &&
+    (subject.subjectProperty === undefined ||
+      write.property === undefined ||
+      write.property === subject.subjectProperty)
+  )
+    return true;
+  return aliasesSubject(aliasOrigins(cfg, defUse), key, subject, write);
+}
+
 export function blockWritesCheckedMember(
   cfg: FunctionCfg,
   defUse: FunctionDefUse,
@@ -272,33 +302,14 @@ export function blockWritesCheckedMember(
   const statements = cfg.blocks[block]?.statements ?? [];
   const firstPass = block === sink.blockIndex && !reenters;
   const limit = firstPass ? sink.stmtIndex + 1 : statements.length;
-  for (let i = 0; i < limit; i++) {
-    const cutoff = firstPass && i === sink.stmtIndex ? sinkEnd : Infinity;
-    const writes = statements[i]?.refinement?.barrier?.writes;
+  for (let stmt = 0; stmt < limit; stmt++) {
+    const cutoff = firstPass && stmt === sink.stmtIndex ? sinkEnd : Infinity;
+    const writes = statements[stmt]?.refinement?.barrier?.writes;
     if (
-      writes?.some((write) => {
-        if (write.end >= cutoff) return false;
-        if (write.inside)
-          return reachesHolder(
-            aliasOrigins(cfg, defUse),
-            useKey(block, i, write.binding),
-            subject,
-            write,
-          );
-        if (
-          write.binding === subject.subjectBinding &&
-          (subject.subjectProperty === undefined ||
-            write.property === undefined ||
-            write.property === subject.subjectProperty)
-        )
-          return true;
-        return aliasesSubject(
-          aliasOrigins(cfg, defUse),
-          useKey(block, i, write.binding),
-          subject,
-          write,
-        );
-      })
+      writes?.some(
+        (write) =>
+          write.end < cutoff && writeChangesSubject(cfg, defUse, { block, stmt }, subject, write),
+      )
     )
       return true;
   }

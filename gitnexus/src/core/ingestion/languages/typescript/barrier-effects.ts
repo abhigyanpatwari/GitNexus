@@ -311,7 +311,11 @@ function callWrites(
     }
   }
   callStores(handed, operands, aliases);
-  // A callee may mutate any object it is handed, so record every one it may receive.
+  handedWrites(handed, add);
+}
+
+/** A callee may mutate any object it is handed, so record every one it may receive. */
+function handedWrites(handed: SyntaxNode[], add: RecordWrite): void {
   for (const arg of handed) {
     for (const { node: operand, copied } of passedOperands(arg)) {
       // The callee changes a slot of the copy, not of the operand: only what lies below it is shared.
@@ -336,33 +340,34 @@ function assignStores(args: SyntaxNode[], operands: Operands, aliases: BarrierAl
   for (const source of sources.map(unwrap)) {
     const entries =
       source?.type === 'object' ? literalEntries(source) : [{ node: source, copied: true }];
-    for (const { node, copied } of entries) {
-      if (!node) continue;
-      const slot = copied ? undefined : literalSlot(node, operands);
-      if (slot === undefined && !copied) continue;
-      const value = copied ? node : (node.childForFieldName('value') ?? node);
-      for (const held of passedOperands(value)) {
-        const origin = targetOf(held.node, operands);
-        if (!origin) continue;
-        if (copied && !container.path.length && !held.nested && !held.copied)
-          aliases.push([
-            container.binding,
-            origin.binding,
-            { path: origin.path, copiedExcept: [], store: true },
-          ]);
-        else
-          storeAlias(
-            {
-              binding: container.binding,
-              path: slot === undefined ? container.path : [...container.path, slot],
-            },
-            held,
-            !copied,
-            operands,
-            aliases,
-          );
-      }
-    }
+    for (const entry of entries) assignEntryStores(container, entry, operands, aliases);
+  }
+}
+
+function assignEntryStores(
+  container: Target,
+  { node, copied }: { node: SyntaxNode | null; copied: boolean },
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  if (!node) return;
+  const slot = copied ? undefined : literalSlot(node, operands);
+  if (slot === undefined && !copied) return;
+  const value = copied ? node : (node.childForFieldName('value') ?? node);
+  const into: Target = {
+    binding: container.binding,
+    path: slot === undefined ? container.path : [...container.path, slot],
+  };
+  for (const held of passedOperands(value)) {
+    const origin = targetOf(held.node, operands);
+    if (!origin) continue;
+    if (copied && !container.path.length && !held.nested && !held.copied)
+      aliases.push([
+        container.binding,
+        origin.binding,
+        { path: origin.path, copiedExcept: [], store: true },
+      ]);
+    else storeAlias(into, held, !copied, operands, aliases);
   }
 }
 
@@ -735,6 +740,42 @@ function spreadAliases(
   }
 }
 
+/** Where the walk over an array literal stands: the next index, and whether an element is open. */
+interface ArrayCursor {
+  next: NextIndex;
+  pending: boolean;
+}
+
+/** One part of an array literal: a comma, which closes an element or a hole, or an element. */
+function arrayPart(
+  part: SyntaxNode,
+  cursor: ArrayCursor,
+  target: number,
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  if (part.type === ',') {
+    if (!cursor.pending && cursor.next !== undefined) cursor.next++;
+    cursor.pending = false;
+    return;
+  }
+  if (!part.isNamed || part.type === 'comment') return;
+  cursor.pending = true;
+  if (part.type !== 'spread_element') {
+    const name = cursor.next === undefined ? null : String(cursor.next);
+    slotAliases(target, name, part, operands, aliases);
+    if (cursor.next !== undefined) cursor.next++;
+    return;
+  }
+  const spread = unwrap(part.namedChildren.find((child) => !child.isExtra) ?? null);
+  if (spread?.type === 'array') {
+    cursor.next = arrayAliases(target, spread, operands, aliases, cursor.next);
+    return;
+  }
+  spreadAliases(target, spread, cursor.next, operands, aliases);
+  cursor.next = undefined;
+}
+
 /**
  * An array literal holds its elements themselves: `[a]` makes slot 0 the object `a` names.
  * A hole takes an index, a spread of a literal contributes its elements in place, and
@@ -747,32 +788,9 @@ function arrayAliases(
   aliases: BarrierAlias[],
   start: NextIndex = 0,
 ): NextIndex {
-  let next = start;
-  let pending = false;
-  const parts = literal.children;
-  let at = 0;
-  while (at < parts.length) {
-    const element = parts[at++];
-    if (element.type === ',') {
-      if (!pending && next !== undefined) next++;
-      pending = false;
-      continue;
-    }
-    if (!element.isNamed || element.type === 'comment') continue;
-    pending = true;
-    if (element.type !== 'spread_element') {
-      slotAliases(target, next === undefined ? null : String(next), element, operands, aliases);
-      if (next !== undefined) next++;
-      continue;
-    }
-    const spread = unwrap(element.namedChildren.find((child) => !child.isExtra) ?? null);
-    if (spread?.type === 'array') next = arrayAliases(target, spread, operands, aliases, next);
-    else {
-      spreadAliases(target, spread, next, operands, aliases);
-      next = undefined;
-    }
-  }
-  return next;
+  const cursor: ArrayCursor = { next: start, pending: false };
+  for (const part of literal.children) arrayPart(part, cursor, target, operands, aliases);
+  return cursor.next;
 }
 
 function collectAliases(
@@ -791,22 +809,32 @@ function collectAliases(
     bindDefaults(left, operands, aliases);
     return;
   }
-  const target = operands.resolve(left);
+  literalAliases(operands.resolve(left), entries, operands, aliases);
+}
+
+/** The slots a fresh object starts with. The last writer of a slot wins, so read from the end. */
+function literalAliases(
+  target: number,
+  entries: FreshEntry[],
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
   const overridden = new Set<string>();
-  // The last writer of a slot wins, so read the entries from the end.
   entries.reverse();
   for (const { node, copied } of entries) {
-    if (copied) copiedAliases(target, node, [...overridden], operands, aliases);
-    else {
-      const name = literalSlot(node, operands);
-      if (name === undefined) continue;
-      // A computed key may or may not name a slot written later, so it overrides nothing.
-      if (name !== null && overridden.has(name)) continue;
-      if (name !== null) overridden.add(name);
-      if (isPrototypeSetter(node, operands))
-        copiedAliases(target, node.childForFieldName('value'), [...overridden], operands, aliases);
-      slotAliases(target, name, node.childForFieldName('value') ?? node, operands, aliases);
+    if (copied) {
+      copiedAliases(target, node, [...overridden], operands, aliases);
+      continue;
     }
+    const name = literalSlot(node, operands);
+    if (name === undefined) continue;
+    // A computed key may or may not name a slot written later, so it overrides nothing.
+    if (name !== null && overridden.has(name)) continue;
+    if (name !== null) overridden.add(name);
+    const value = node.childForFieldName('value');
+    if (isPrototypeSetter(node, operands))
+      copiedAliases(target, value, [...overridden], operands, aliases);
+    slotAliases(target, name, value ?? node, operands, aliases);
   }
 }
 
@@ -865,82 +893,107 @@ function bindLoopAliases(
   for (const held of passedOperands(right)) bindHeld(left, held, operands, aliases, true);
 }
 
+/** What one statement has recorded so far. */
+interface Recorded {
+  aliases: BarrierAlias[];
+  writes: BarrierWrite[];
+}
+
+/** A recorder of the writes one node makes; every write it records ends where the node does. */
+function writeRecorder(node: SyntaxNode, operands: Operands, writes: BarrierWrite[]): RecordWrite {
+  const add: RecordWrite = (target, slots = [], inside = false) => {
+    const ref = targetOf(target, operands);
+    if (!ref) {
+      // A chain that starts at a call or a literal writes into what that expression holds.
+      for (const held of passedOperands(chainRoot(target))) add(held.node, [], true);
+      return;
+    }
+    const path = [...ref.path, ...slots];
+    if (inside && !path.length) path.push(null);
+    const [first, ...tail] = path;
+    writes.push({
+      binding: ref.binding,
+      ...(typeof first === 'string' && { property: first }),
+      ...(tail.length && { tail }),
+      ...(inside && { inside: true as const }),
+      end: node.endIndex,
+    });
+  };
+  return add;
+}
+
+/** The short-circuit operator of a logical assignment (`a ||= b`), if it is one. */
+function isLogicalAssignment(node: SyntaxNode): boolean {
+  const operator = node.childForFieldName('operator')?.type.replace(/=$/, '') ?? '';
+  return SHORT_CIRCUIT_OPERATORS.has(operator);
+}
+
+/**
+ * Record the effects the node itself has. Returns whether its children are still to be read:
+ * a loop header reads its own parts, because only the header belongs to this CFG statement.
+ */
+function nodeEffects(
+  node: SyntaxNode,
+  operands: Operands,
+  recorded: Recorded,
+  visit: (node: SyntaxNode) => void,
+): boolean {
+  const { aliases, writes } = recorded;
+  const add = writeRecorder(node, operands, writes);
+  const assignment = (left: SyntaxNode | null, right: SyntaxNode | null): void => {
+    const lhs = unwrap(left);
+    collectAliases(lhs, unwrap(right), operands, aliases);
+    assignedMembers(lhs, add);
+  };
+  const left = node.childForFieldName('left');
+  switch (node.type) {
+    case 'variable_declarator':
+      assignment(node.childForFieldName('name'), node.childForFieldName('value'));
+      break;
+    case 'assignment_expression':
+      assignment(left, node.childForFieldName('right'));
+      break;
+    case 'augmented_assignment_expression':
+      // `a ||= b` leaves `a` holding either its old value or `b`.
+      if (isLogicalAssignment(node)) assignment(left, node.childForFieldName('right'));
+      else assignedMembers(left, add);
+      break;
+    case 'update_expression':
+      assignedMembers(node.childForFieldName('argument'), add);
+      break;
+    case 'unary_expression':
+      if (node.childForFieldName('operator')?.type === 'delete')
+        assignedMembers(node.childForFieldName('argument'), add);
+      break;
+    case 'call_expression':
+    case 'new_expression':
+      callWrites(node, operands, add, aliases);
+      break;
+    case 'for_in_statement': {
+      const right = node.childForFieldName('right');
+      assignedMembers(left, add);
+      bindLoopAliases(node, left, right, operands, aliases);
+      if (left) visit(left);
+      if (right) visit(right);
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Collect operand identities while the statement AST and lexical binding table are available. */
 export function readBarrierEffects(
   statement: SyntaxNode,
   operands: Operands,
 ): BarrierEffects | undefined {
-  const aliases: BarrierAlias[] = [];
-  const writes: BarrierWrite[] = [];
+  const recorded: Recorded = { aliases: [], writes: [] };
   function visit(node: SyntaxNode): void {
     if (operands.opaque(node)) return;
-    const add: RecordWrite = (target, slots = [], inside = false) => {
-      const ref = targetOf(target, operands);
-      if (!ref) {
-        // A chain that starts at a call or a literal writes into what that expression holds.
-        for (const held of passedOperands(chainRoot(target))) add(held.node, [], true);
-        return;
-      }
-      const path = [...ref.path, ...slots];
-      if (inside && !path.length) path.push(null);
-      const [first, ...tail] = path;
-      writes.push({
-        binding: ref.binding,
-        ...(typeof first === 'string' && { property: first }),
-        ...(tail.length && { tail }),
-        ...(inside && { inside: true as const }),
-        end: node.endIndex,
-      });
-    };
-    const assignment = (left: SyntaxNode | null, right: SyntaxNode | null): void => {
-      const lhs = unwrap(left);
-      collectAliases(lhs, unwrap(right), operands, aliases);
-      assignedMembers(lhs, add);
-    };
-    switch (node.type) {
-      case 'variable_declarator':
-        assignment(node.childForFieldName('name'), node.childForFieldName('value'));
-        break;
-      case 'assignment_expression':
-        assignment(node.childForFieldName('left'), node.childForFieldName('right'));
-        break;
-      case 'augmented_assignment_expression': {
-        const left = node.childForFieldName('left');
-        // `a ||= b` leaves `a` holding either its old value or `b`.
-        if (
-          SHORT_CIRCUIT_OPERATORS.has(
-            node.childForFieldName('operator')?.type.replace(/=$/, '') ?? '',
-          )
-        )
-          collectAliases(unwrap(left), unwrap(node.childForFieldName('right')), operands, aliases);
-        assignedMembers(left, add);
-        break;
-      }
-      case 'update_expression':
-        assignedMembers(node.childForFieldName('argument'), add);
-        break;
-      case 'unary_expression':
-        if (node.childForFieldName('operator')?.type === 'delete')
-          assignedMembers(node.childForFieldName('argument'), add);
-        break;
-      case 'call_expression':
-      case 'new_expression':
-        callWrites(node, operands, add, aliases);
-        break;
-      case 'for_in_statement': {
-        // Only the header belongs to this CFG statement. Body effects have their own blocks.
-        const left = node.childForFieldName('left');
-        const right = node.childForFieldName('right');
-        assignedMembers(left, add);
-        bindLoopAliases(node, left, right, operands, aliases);
-        if (left) visit(left);
-        if (right) visit(right);
-        return;
-      }
-    }
-    for (const child of node.namedChildren) visit(child);
+    if (nodeEffects(node, operands, recorded, visit))
+      for (const child of node.namedChildren) visit(child);
   }
   visit(statement);
+  const { aliases, writes } = recorded;
   const condition = simpleCondition(statement);
   const keys = escapedKeys(statement, operands);
   if (!condition && !aliases.length && !writes.length && !keys.length) return undefined;

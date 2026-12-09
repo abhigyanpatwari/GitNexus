@@ -20,7 +20,12 @@
  * consumer, and the guard must evolve with the matcher that dereferences
  * these fields.
  */
-import type { BarrierAlias, BarrierEffects, BarrierWrite } from './value-refinement.js';
+import type {
+  BarrierAlias,
+  BarrierAliasAccess,
+  BarrierEffects,
+  BarrierWrite,
+} from './value-refinement.js';
 import type { FunctionCfg, SiteRecord, StatementFacts } from '../cfg/types.js';
 
 const SITE_KINDS = new Set<SiteRecord['kind']>(['call', 'new', 'member-read']);
@@ -38,14 +43,12 @@ function validPath(path: unknown): boolean {
   return Array.isArray(path) && allValid(path, (slot) => slot === null || typeof slot === 'string');
 }
 
-function validAlias(alias: BarrierAlias, validBinding: (binding: number) => boolean): boolean {
-  if (!Array.isArray(alias) || !validBinding(alias[0]) || !validBinding(alias[1])) return false;
-  if (alias.length === 2) return true;
-  const access = alias[2];
-  if (alias.length !== 3 || !access || !validPath(access.path)) return false;
-  if (access.reaches !== undefined && access.reaches !== true) return false;
-  if (access.store !== undefined && access.store !== true) return false;
-  if (access.within !== undefined && access.within !== true) return false;
+/** A flag of an alias access is either absent or `true`. */
+const flagOk = (flag: unknown): boolean => flag === undefined || flag === true;
+
+function validAccess(access: BarrierAliasAccess | undefined): boolean {
+  if (!access || !validPath(access.path)) return false;
+  if (!flagOk(access.reaches) || !flagOk(access.within) || !flagOk(access.store)) return false;
   if (access.targetProperty !== undefined)
     return (
       (access.targetProperty === null || typeof access.targetProperty === 'string') &&
@@ -56,6 +59,11 @@ function validAlias(alias: BarrierAlias, validBinding: (binding: number) => bool
     (Array.isArray(access.copiedExcept) &&
       allValid(access.copiedExcept, (key) => typeof key === 'string'))
   );
+}
+
+function validAlias(alias: BarrierAlias, validBinding: (binding: number) => boolean): boolean {
+  if (!Array.isArray(alias) || !validBinding(alias[0]) || !validBinding(alias[1])) return false;
+  return alias.length === 2 || (alias.length === 3 && validAccess(alias[2]));
 }
 
 /** An absolute `[start, end)` source range of the statement that carries the facts. */
