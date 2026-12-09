@@ -226,6 +226,12 @@ function collectPassed(arg: SyntaxNode | null, context: PassedContext, out: Pass
   }
 }
 
+/** The last of the nodes that is not a comment. */
+function lastOperand(nodes: SyntaxNode[]): SyntaxNode | null {
+  for (let i = nodes.length - 1; i >= 0; i--) if (!nodes[i].isExtra) return nodes[i];
+  return null;
+}
+
 /** Expressions whose value is one of the values they are made of. */
 function collectWrapped(
   value: SyntaxNode | undefined,
@@ -237,7 +243,7 @@ function collectWrapped(
       collectPassed(value.namedChild(0), context, out);
       break;
     case 'sequence_expression':
-      collectPassed(value.namedChildren.filter((c) => !c.isExtra).at(-1) ?? null, context, out);
+      collectPassed(lastOperand(value.namedChildren), context, out);
       break;
     case 'assignment_expression':
       collectPassed(value.childForFieldName('right'), context, out);
@@ -506,7 +512,7 @@ function bindArrayPatternAliases(
   }
 }
 
-const DEFAULT_PATTERNS = ['assignment_pattern', 'object_assignment_pattern'];
+const DEFAULT_PATTERNS = new Set(['assignment_pattern', 'object_assignment_pattern']);
 
 /**
  * The default of `x = value` is what `x` holds when its slot is missing, whatever the
@@ -518,8 +524,8 @@ function bindDefaults(
   aliases: BarrierAlias[],
 ): void {
   if (!pattern) return;
-  const defaults = pattern.descendantsOfType(DEFAULT_PATTERNS);
-  if (DEFAULT_PATTERNS.includes(pattern.type)) defaults.push(pattern);
+  const defaults = pattern.descendantsOfType([...DEFAULT_PATTERNS]);
+  if (DEFAULT_PATTERNS.has(pattern.type)) defaults.push(pattern);
   for (const entry of defaults)
     for (const held of passedOperands(entry.childForFieldName('right')))
       bindHeld(entry.childForFieldName('left'), held, operands, aliases);
@@ -741,29 +747,32 @@ function arrayAliases(
   aliases: BarrierAlias[],
   start: NextIndex = 0,
 ): NextIndex {
-  let index = start;
+  let next = start;
   let pending = false;
-  for (const element of literal.children) {
+  const parts = literal.children;
+  let at = 0;
+  while (at < parts.length) {
+    const element = parts[at++];
     if (element.type === ',') {
-      if (!pending && index !== undefined) index++;
+      if (!pending && next !== undefined) next++;
       pending = false;
       continue;
     }
     if (!element.isNamed || element.type === 'comment') continue;
     pending = true;
     if (element.type !== 'spread_element') {
-      slotAliases(target, index === undefined ? null : String(index), element, operands, aliases);
-      if (index !== undefined) index++;
+      slotAliases(target, next === undefined ? null : String(next), element, operands, aliases);
+      if (next !== undefined) next++;
       continue;
     }
     const spread = unwrap(element.namedChildren.find((child) => !child.isExtra) ?? null);
-    if (spread?.type === 'array') index = arrayAliases(target, spread, operands, aliases, index);
+    if (spread?.type === 'array') next = arrayAliases(target, spread, operands, aliases, next);
     else {
-      spreadAliases(target, spread, index, operands, aliases);
-      index = undefined;
+      spreadAliases(target, spread, next, operands, aliases);
+      next = undefined;
     }
   }
-  return index;
+  return next;
 }
 
 function collectAliases(
