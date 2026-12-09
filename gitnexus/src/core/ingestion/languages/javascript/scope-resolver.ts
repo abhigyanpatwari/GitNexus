@@ -62,6 +62,8 @@ import {
 import { isJsSelfBoundCallableFallbackPlausible } from './callable-visibility.js';
 import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
 
+import { suppressDestructuredReceiver } from '../typescript/destructured-receiver.js';
+
 /**
  * `elementTypeOf` for JavaScript: only an array spelling — JSDoc `{User[]}`,
  * `{Array<User>}` or `{ReadonlyArray<User>}` — yields its element under a
@@ -95,6 +97,7 @@ const javascriptScopeResolver: ScopeResolver = {
   constructionSyntax: { keyword: 'new' },
   language: SupportedLanguages.JavaScript,
   languageProvider: javascriptProvider,
+  suppressReceiverLookup: suppressDestructuredReceiver,
   importEdgeReason: 'javascript-scope: import',
   importsBindAtLexicalScope: true,
   ownedMembersBindAtModuleScope: false,

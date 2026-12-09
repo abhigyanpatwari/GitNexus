@@ -63,12 +63,25 @@ interface GrpcImports {
   names: Set<string>;
 }
 
+function bindGrpcImport(
+  imports: GrpcImports,
+  item: Parser.SyntaxNode,
+  statementType: string,
+  fromGrpcModule: boolean,
+): void {
+  const aliased = item.type === 'aliased_import';
+  const name = aliased ? item.childForFieldName('name') : item;
+  if (!name || (!fromGrpcModule && !hasGrpcPart(name))) return;
+  imports.found = true;
+  // A dotted import binds its first name. A from-import binds the imported name.
+  let local = name;
+  if (aliased) local = item.childForFieldName('alias');
+  else if (statementType === 'import_statement') local = name.namedChild(0);
+  if (local) imports.names.add(local.text);
+}
+
 function readGrpcImports(tree: Parser.Tree): GrpcImports {
   const imports: GrpcImports = { found: false, names: new Set() };
-  const bind = (local: Parser.SyntaxNode | null | undefined) => {
-    imports.found = true;
-    if (local) imports.names.add(local.text);
-  };
   for (const { captures } of runCompiledPatterns(IMPORT_PATTERNS, tree)) {
     const statement = captures.import;
     if (!statement) continue;
@@ -76,12 +89,7 @@ function readGrpcImports(tree: Parser.Tree): GrpcImports {
     const fromGrpcModule = module !== null && hasGrpcPart(module);
     if (fromGrpcModule) imports.found = true;
     for (const item of statement.childrenForFieldName('name')) {
-      const aliased = item.type === 'aliased_import';
-      const name = aliased ? item.childForFieldName('name') : item;
-      if (!name || (!fromGrpcModule && !hasGrpcPart(name))) continue;
-      if (aliased) bind(item.childForFieldName('alias'));
-      // `import a.x_pb2_grpc` binds `a`; `from a import x_pb2_grpc` binds `x_pb2_grpc`.
-      else bind(statement.type === 'import_statement' ? name.namedChild(0) : name);
+      bindGrpcImport(imports, item, statement.type, fromGrpcModule);
     }
   }
   return imports;
@@ -142,14 +150,35 @@ const CALL_PATTERNS = compilePatterns({
   ],
 } satisfies LanguagePatterns<Record<string, never>>);
 
+interface StubFileFacts {
+  imports?: GrpcImports;
+  classes?: Set<string>;
+}
+
+function isGeneratedStubCall(
+  tree: Parser.Tree,
+  fnNode: Parser.SyntaxNode,
+  file: StubFileFacts,
+): boolean {
+  file.imports ??= readGrpcImports(tree);
+  if (!file.imports.found) return false;
+  // A call through a gRPC module reaches the generated stub, regardless of local classes.
+  const receiver = fnNode.parent;
+  if (receiver?.type === 'attribute') {
+    const root = leftmostName(receiver.childForFieldName('object') ?? receiver);
+    if (root !== null && file.imports.names.has(root)) return true;
+  }
+  file.classes ??= localClasses(tree, file.imports.names);
+  return !file.classes.has(fnNode.text);
+}
+
 export const PYTHON_GRPC_PLUGIN: GrpcLanguagePlugin = {
   name: 'python-grpc',
   language: Python,
   scan(tree) {
     const out: GrpcDetection[] = [];
     // Read only once a call is named like a stub.
-    let imports: GrpcImports | undefined;
-    let fileClasses: Set<string> | undefined;
+    const file: StubFileFacts = {};
     for (const match of runCompiledPatterns(CALL_PATTERNS, tree)) {
       const fnNode = match.captures.fn;
       if (!fnNode) continue;
@@ -170,15 +199,7 @@ export const PYTHON_GRPC_PLUGIN: GrpcLanguagePlugin = {
 
       const stubMatch = STUB_RE.exec(fnText);
       if (!stubMatch || STUB_IGNORE.has(stubMatch[1])) continue;
-      imports ??= readGrpcImports(tree);
-      if (!imports.found) continue;
-      // A call through a gRPC module reaches the generated stub, whatever the file defines.
-      const receiver = fnNode.parent?.type === 'attribute' ? fnNode.parent : null;
-      const root = receiver ? leftmostName(receiver.childForFieldName('object') ?? receiver) : null;
-      if (root === null || !imports.names.has(root)) {
-        fileClasses ??= localClasses(tree, imports.names);
-        if (fileClasses.has(fnText)) continue;
-      }
+      if (!isGeneratedStubCall(tree, fnNode, file)) continue;
       out.push({
         role: 'consumer',
         serviceName: stubMatch[1],
