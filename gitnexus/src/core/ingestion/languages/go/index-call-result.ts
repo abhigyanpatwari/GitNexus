@@ -27,12 +27,8 @@ function indexedFreeCall(receiver: SyntaxNode): { base: string; steps: IndexStep
   if (!node || !steps.length) return;
   const generic =
     node.type === 'type_conversion_expression' ? node.childForFieldName('type') : undefined;
-  const fn =
-    node.type === 'call_expression'
-      ? node.childForFieldName('function')
-      : generic?.type === 'generic_type'
-        ? generic.childForFieldName('type')
-        : undefined;
+  let fn = node.childForFieldName('function');
+  if (generic?.type === 'generic_type') fn = generic.childForFieldName('type');
   if (fn?.type !== 'identifier' && fn?.type !== 'type_identifier') return;
   const argumentsNode =
     generic?.childForFieldName('type_arguments') ?? node.childForFieldName('type_arguments');
