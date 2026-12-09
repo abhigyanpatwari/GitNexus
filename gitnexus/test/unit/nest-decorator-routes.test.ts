@@ -311,6 +311,16 @@ describe('NestJS decorator routes', () => {
     expect(routes.map((r) => r.handlerName)).toEqual(['search', 'search']);
   });
 
+  it('skips comments in both the controller options array and the method paths', () => {
+    expect(
+      urls(`@Controller({ path: ['cats' /* controller */] })
+export class Cats {
+  @Get(['first', /* method */ 'second'])
+  both() {}
+}`),
+    ).toEqual(['GET /cats/first', 'GET /cats/second']);
+  });
+
   it('reads a single-element array as that one path', () => {
     expect(
       urls(`
