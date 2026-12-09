@@ -319,6 +319,8 @@ export const selectCsharpExtensionReceiver: NonNullable<
   if (path && names?.typeParameterAt(path, scope, actual)) return null;
   const alias = path ? names?.receiverAlias(path, scope, actual) : undefined;
   if (alias !== undefined) return alias;
+  const constructed = path ? names?.constructedPartsAt(path, scope, actual) : undefined;
+  if (constructed?.length === 0) return null;
   if (actual === 'dynamic') {
     const owner = findEnclosingClassDef(scope, scopes);
     if (owner && names?.predefinedKeyword(owner, actual) === 'dynamic') return null;

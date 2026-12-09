@@ -146,6 +146,7 @@ import {
 } from './provider-call-outcome.js';
 import type { ReceiverOrigin } from '../resolution-outcome.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { stripTrailingTypeArguments } from '../../utils/qualified-name.js';
 import type { DecodedReceiverChain } from '../../utils/receiver-chain-codec.js';
 import {
   sourceBindingForDefinition,
@@ -809,6 +810,14 @@ function reportsUnboundReceiver(
     provider.reportedUnboundReceiverNames?.has(receiverName) ||
     (site.kind === 'call' && provider.reportUnboundReceiverCalls)
   );
+}
+
+/** A dot in a type argument qualifies that argument, not the receiver's outer type. */
+function receiverQualifier(raw: string | undefined): string | undefined {
+  if (!raw?.includes('.')) return undefined;
+  const outer = stripTrailingTypeArguments(raw);
+  const dot = outer.indexOf('.');
+  return dot < 0 ? undefined : outer.slice(0, dot);
 }
 
 function emitReceiverBoundCallsInPass(
@@ -2998,7 +3007,8 @@ function emitReceiverBoundCallsInPass(
       const typeRef = findReceiverTypeBinding(site.inScope, receiverName, scopes, {
         position: site.atRange,
       });
-      if (typeRef !== undefined && typeRef.rawName.includes('.')) {
+      const chainHead = receiverQualifier(typeRef?.rawName);
+      if (typeRef !== undefined && chainHead !== undefined) {
         sourceBindingGrounded = true;
         const [nsName, ...classNameParts] = typeRef.rawName.split('.');
         const className = classNameParts.join('.');
@@ -3123,10 +3133,6 @@ function emitReceiverBoundCallsInPass(
       // Also handles compound member-call rawNames (`city → addr.get_city()`)
       // where the rawName includes both `.` and `()` — Ruby's
       // member-call-return captures produce this shape.
-      const chainHead =
-        typeRef !== undefined && typeRef.rawName.includes('.')
-          ? (typeRef.rawName.split('.', 1)[0] ?? '')
-          : undefined;
       if (typeRef !== undefined && chainHead !== undefined && !namespaceTargets.has(chainHead)) {
         sourceBindingGrounded = true;
         // Try the plain dotted-field walk first — covers property /
@@ -3174,7 +3180,7 @@ function emitReceiverBoundCallsInPass(
       }
 
       // ── Case 4: simple typeBinding (`u: U`) ──────────────────────
-      if (typeRef !== undefined && !typeRef.rawName.includes('.')) {
+      if (typeRef !== undefined && chainHead === undefined) {
         sourceBindingGrounded = true;
         // An awaitable WRAPPER spelling (`Future<User>`, kept whole by the
         // language so the un-awaited value is not typed as its result) names
@@ -3304,6 +3310,12 @@ function emitReceiverBoundCallsInPass(
             kind: 'suppressed',
             reason: 'receiver-unresolved',
             candidateIds: [],
+            callerId: resolveCallerGraphId(
+              site.callerScope ?? site.inScope,
+              scopes,
+              nodeLookup,
+              site.atRange,
+            ),
             phase: 'receiver-bound-calls',
             filePath: parsed.filePath,
             name: site.name,

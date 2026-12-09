@@ -50,7 +50,7 @@ function refusal(
   };
 }
 
-function declaringScope(owner: SymbolDefinition): ScopeId | undefined {
+export function declaringScope(owner: SymbolDefinition): ScopeId | undefined {
   return (
     owner.declarationRange &&
     makeScopeId({ filePath: owner.filePath, range: owner.declarationRange, kind: 'Class' })

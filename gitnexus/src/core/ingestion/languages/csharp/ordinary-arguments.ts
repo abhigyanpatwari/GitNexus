@@ -12,6 +12,7 @@ import {
   findReceiverTypeBinding,
 } from '../../scope-resolution/scope/walkers.js';
 import { isClosedPredefined } from './conversion-rank.js';
+import { constructedMemberReceiver, constructedParameterFit } from './constructed-member.js';
 import { actualArguments, matchExtensionArguments, type Fit } from './extension-applicability.js';
 import {
   extensionArguments,
@@ -121,6 +122,7 @@ function checkedArgumentFit(
   def: SymbolDefinition,
   args: readonly ExtensionArgument[],
   caller: Caller,
+  constructed?: NonNullable<ReturnType<typeof constructedMemberReceiver>>,
 ): Fit | undefined {
   const owner = def.ownerId && caller.scopes.defs.get(def.ownerId);
   const facts = invocationFacts(def, caller.scopes);
@@ -136,6 +138,17 @@ function checkedArgumentFit(
       ? inferredFit(def, args, facts.parameters, facts.constraints, ctx)
       : undefined;
   }
+  const specialized =
+    constructed &&
+    constructedParameterFit(
+      constructed,
+      owner,
+      args,
+      facts.parameters,
+      caller.caller,
+      caller.scopes,
+    );
+  if (specialized) return specialized;
   const parameters = facts.parameters.map((p) =>
     p.type === 'dynamic' &&
     invocationTypeNames(caller.scopes)?.predefinedKeyword(owner, p.type) === 'dynamic'
@@ -204,7 +217,12 @@ export function ordinaryArgumentRefusal(
   const args = actualArguments(inputs, site.inScope, scopes).map((arg) =>
     argumentEvidence(arg, ctx),
   );
-  const verdicts = methods.map((def) => checkedArgumentFit(def, args, ctx));
+  const receiver = constructedMemberReceiver(owner, site, scopes);
+  if (receiver === null)
+    return { kind: 'unknown', detail: 'csharp-constructed-receiver-unresolved', candidateIds: [] };
+  const verdicts = methods.map((def) =>
+    checkedArgumentFit(def, args, ctx, methods.length === 1 ? receiver : undefined),
+  );
   const partial = resolvePartialThis(owner, methods, site, scopes, verdicts);
   if (partial) return partial;
   if (verdicts.includes(undefined) || verdicts.includes('yes')) return undefined;

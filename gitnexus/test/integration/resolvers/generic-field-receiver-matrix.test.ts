@@ -86,8 +86,8 @@
  * cross-file class channel to be absent from). `py-erased-grounding` pins the
  * refusal, including a compound receiver head: an unresolved import of `Mapped`
  * blocks the unrelated workspace class throughout `m.inner.ping()` as well.
- * `py-generic-grounding-mirrors`, `cpp-csharp-index-channel` and the
- * `-crossfile` rows pin the four shapes that would break if it were stricter.
+ * `py-generic-grounding-mirrors` and the `-crossfile` rows pin visible declarations.
+ * `cpp-csharp-index-channel` checks a textual include and C# namespace visibility.
  *
  * ── GAPS THIS FILE ONCE PINNED, NOW CLOSED ───────────────────────────────────
  *
@@ -1809,6 +1809,7 @@ namespace App {
   class User {}
   class Svc {
     public void RunCsNoUsing(User u) { Repo<User> r = null; r.Save(u); }
+    public void RunCsQualified(Data.Repo<User> r, User u) { r.Save(u); }
   }
 }
 `,
@@ -1821,12 +1822,17 @@ namespace App {
       },
       {
         caller: 'RunCsNoUsing',
+        targets: [],
+        note: 'Roslyn reports CS0246 for Repo<User> in App without a namespace import.',
+      },
+      {
+        caller: 'RunCsQualified',
         targets: ['Method:Repo.cs:Repo.Save#1'],
-        note: "MIRROR: C# resolves `Data.Repo<T>` from `App` with no `using` at all, which is how C# actually behaves. Same shape as the C++ row and a second language, so the ground that admits them is not one language's quirk.",
+        note: 'The qualified parameter type binds Data.Repo<User>.Save(User).',
       },
     ],
     unpaired:
-      "one C++ row and one C# row, both generic and both mirrors of the index channel; each language's control/generic pair is its own case",
+      'the C++ include and the two C# namespace spellings exercise visibility of constructed receiver types',
   },
   // ── C++ qualified fields that are not generic at all ──────────────────────
   // The qualified rules were written for `std::vector<Item>`, but the node they

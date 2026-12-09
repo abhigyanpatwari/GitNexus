@@ -93,6 +93,10 @@ function typeFacts(decl: SyntaxNode, parametersOf: ParametersOf): InvocationFact
   return {
     partial,
     topLevelVisibility: topLevelVisibility(decl),
+    ...(decl.namedChildren.some((node) => node.type === 'type_parameter_list') && {
+      constraints: csharpMethodConstraints(decl),
+    }),
+    static: csharpConfig.isStatic(decl),
     ...(hasImplicitDefaultConstructor(decl, partial) && { implicitDefaultConstructor: true }),
     ...(decl.type === 'record_declaration' && {
       recordKind: decl.children.some((node) => node.type === 'struct')

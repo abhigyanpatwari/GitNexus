@@ -757,10 +757,21 @@ export function createCsharpInvocationTypeNames(
     ),
   );
   const cachedParts = new Map<string, readonly SymbolDefinition[] | undefined>();
+  const genericNames = new Set<string>();
   for (const file of files) {
     for (const scope of csharpNameScopes(file).values()) {
-      if (scope.kind === 'Class' && scope.def) owners.set(scope.def.nodeId, scope);
+      if (scope.kind !== 'Class' || !scope.def) continue;
+      owners.set(scope.def.nodeId, scope);
+      if (scope.def.typeParameters?.length && scope.def.qualifiedName)
+        genericNames.add(classSegment(scope.def, scope.def.qualifiedName));
     }
+  }
+  function sourcePartsAt(filePath: string, id: ScopeId, raw: string) {
+    const file = parsed.get(filePath);
+    const scope = file && csharpNameScopes(file).get(id);
+    const groups = scope && names.targets(raw, scope);
+    if (!groups) return undefined;
+    return groups.length === 1 ? groups[0] : [];
   }
   function lookup(owner: SymbolDefinition, spelling: string) {
     const scope = owners.get(owner.nodeId);
@@ -769,6 +780,13 @@ export function createCsharpInvocationTypeNames(
   }
   return {
     lookup,
+    sourcePartsAt,
+    constructedPartsAt(filePath: string, id: ScopeId, raw: string) {
+      if (!raw.includes('<')) return undefined;
+      const path = writtenCsharpTypePath(raw).path;
+      if (!genericNames.has(path.slice(path.lastIndexOf('.') + 1))) return undefined;
+      return sourcePartsAt(filePath, id, raw);
+    },
     span(type: string, filePath: string, scope: ScopeId) {
       const file = parsed.get(filePath);
       return file && spanInScope(type, file, scope, names);

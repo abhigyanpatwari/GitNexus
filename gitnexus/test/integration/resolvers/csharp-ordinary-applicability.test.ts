@@ -320,3 +320,82 @@ describe('C# enum arguments from const locals', () => {
     );
   });
 });
+
+describe('C# members of a constructed receiver', () => {
+  const valid = useFixture('csharp-constructed-member', {
+    'Box.cs': fixture('ConstructedTypes'),
+    'Calls.cs': fixture('ConstructedCalls'),
+  });
+  const invalid = useFixture('csharp-constructed-member-negative', {
+    'Box.cs': fixture('ConstructedTypes'),
+    'Calls.cs': fixture('ConstructedInvalid'),
+  });
+  it.each(['Field', 'Local', 'Parameter', 'Qualified', 'Shadow', 'Ordinary'])(
+    '%s uses the type arguments of the declared receiver',
+    (caller) => {
+      const calls = getRelationships(valid(), 'CALLS').filter((edge) => edge.source === caller);
+      const member = caller === 'Ordinary' ? 'Ordinary' : 'Pick';
+      expect(calls.map((edge) => edge.rel.targetId)).toEqual([`Method:Box.cs:Box.${member}#1`]);
+    },
+  );
+  it.each(['Field', 'Local', 'Parameter', 'Qualified', 'Shadow', 'NoImport'])(
+    '%s records the rejected invocation',
+    (caller) => {
+      const result = invalid();
+      expect(getRelationships(result, 'CALLS').filter((edge) => edge.source === caller)).toEqual(
+        [],
+      );
+      const name = caller === 'NoImport' ? 'Ordinary' : 'Pick';
+      expect(result.resolutionOutcomes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: 'suppressed',
+            name,
+            callerId: expect.stringContaining('.' + caller + '#'),
+          }),
+        ]),
+      );
+    },
+  );
+});
+
+describe('C# lexical type arguments and receiver constraints', () => {
+  const valid = useFixture('csharp-constructed-constraints', {
+    'Types.cs': fixture('ConstructedConstraints'),
+    'Calls.cs': fixture('ConstructedConstraintsValid'),
+  });
+  const invalid = useFixture('csharp-constructed-constraints-negative', {
+    'Types.cs': fixture('ConstructedConstraints'),
+    'Calls.cs': fixture('ConstructedConstraintsInvalid'),
+  });
+  it.each([
+    ['Number', 'Store'],
+    ['Qualified', 'Store'],
+    ['Alias', 'Store'],
+    ['Default', 'Store'],
+    ['Null', 'Store'],
+    ['Reference', 'ReferenceStore'],
+    ['Value', 'ValueStore'],
+  ])('%s binds the applicable constructed declaration', (caller, owner) => {
+    const calls = getRelationships(valid(), 'CALLS').filter((edge) => edge.source === caller);
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual([`Method:Types.cs:${owner}.Put#1`]);
+  });
+  it.each(['Qualified', 'Alias', 'Name', 'Mode', 'Reference', 'Value'])(
+    '%s refuses a different type, invalid argument or unsatisfied receiver constraint',
+    (caller) => {
+      const result = invalid();
+      expect(getRelationships(result, 'CALLS').filter((edge) => edge.source === caller)).toEqual(
+        [],
+      );
+      expect(result.resolutionOutcomes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: 'suppressed',
+            name: 'Put',
+            callerId: expect.stringContaining('.' + caller + '#'),
+          }),
+        ]),
+      );
+    },
+  );
+});
