@@ -47,7 +47,8 @@ import {
 } from '../../src/storage/repo-manager.js';
 import { acquireIndexLock } from '../../src/storage/index-lock.js';
 import { parseRepoNameFromUrl, getInferredRepoName } from '../../src/storage/git.js';
-import { execSync } from 'child_process';
+import { compareCodeUnits } from '../../src/lib/utils.js';
+import { execFileSync, execSync } from 'child_process';
 import { createTempDir } from '../helpers/test-db.js';
 
 // ─── getStoragePath ──────────────────────────────────────────────────
@@ -1390,6 +1391,269 @@ describe('registerRepo branch nesting (#2106)', () => {
     await tmpHome.cleanup();
     await tmpRepo.cleanup();
   });
+
+  async function writePin(storagePath: string, branch: string, bound = true) {
+    const dir = path.join(storagePath, 'branches', branchSlug(branch));
+    await saveMeta(dir, {
+      ...metaFor(branch, 'bbb2222'),
+      repoPath: tmpRepo.dbPath,
+      ...(bound ? { storagePath } : {}),
+    });
+    await fs.writeFile(path.join(dir, 'lbug'), 'graph');
+    return dir;
+  }
+
+  async function recover(storagePath: string) {
+    const flat = { ...metaFor('main', 'aaa1111'), repoPath: tmpRepo.dbPath, storagePath };
+    await registerRepo(tmpRepo.dbPath, flat, { storagePath, recoverBranches: true });
+    const [entry] = await listRegisteredRepos();
+    expect(entry).toMatchObject({ branch: 'main', lastCommit: 'aaa1111' });
+    return entry.branches?.map((b) => b.branch).sort(compareCodeUnits) ?? [];
+  }
+
+  it.each([true, false])(
+    'recovers unbound legacy pins only in local storage (local=%s)',
+    async (local) => {
+      const storage = path.join(tmpRepo.dbPath, local ? '.gitnexus' : 'external');
+      await writePin(storage, 'legacy', false);
+      await writePin(storage, 'bound');
+      expect(await recover(storage)).toEqual(local ? ['bound', 'legacy'] : ['bound']);
+    },
+  );
+
+  it('recovers a pinned branch stored in an owned graph generation', async () => {
+    const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+    const branch = 'feature/generation';
+    const slot = path.join(storage, 'branches', branchSlug(branch));
+    const graphPath = `lbug.generation.${'a'.repeat(32)}`;
+    await saveMeta(slot, {
+      ...metaFor(branch, 'bbb2222'),
+      repoPath: tmpRepo.dbPath,
+      storagePath: storage,
+      graphPath,
+    });
+    await fs.writeFile(path.join(slot, graphPath), 'graph');
+
+    expect(await recover(storage)).toEqual([branch]);
+  });
+
+  it('skips an incomplete pin with a directory in place of its database', async () => {
+    const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+    const slot = await writePin(storage, 'incomplete');
+    const graph = path.join(slot, 'lbug');
+    await fs.unlink(graph);
+    await fs.mkdir(graph);
+    await writePin(storage, 'ready');
+
+    expect(await recover(storage)).toEqual(['ready']);
+  });
+
+  it('recovers pins in slot-name order', async () => {
+    const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+    const branches = ['zeta', 'alpha', 'mid'];
+    for (const branch of branches) await writePin(storage, branch);
+    const flat = { ...metaFor('main', 'aaa1111'), repoPath: tmpRepo.dbPath, storagePath: storage };
+    await registerRepo(tmpRepo.dbPath, flat, { storagePath: storage, recoverBranches: true });
+    const [entry] = await listRegisteredRepos();
+
+    expect(entry.branches?.map((b) => b.branch)).toEqual(
+      [...branches].sort((a, b) => (branchSlug(a) < branchSlug(b) ? -1 : 1)),
+    );
+  });
+
+  describe.skipIf(process.platform === 'win32')('hostile pinned-branch layouts', () => {
+    let outside: string;
+
+    beforeEach(async () => {
+      outside = path.join(tmpRepo.dbPath, 'outside');
+      await fs.mkdir(outside, { recursive: true });
+      await fs.writeFile(path.join(outside, 'lbug'), 'foreign graph');
+    });
+
+    it.each(['slot', 'database', 'generation pointer', 'foreign branch name'] as const)(
+      'never registers a pin whose %s escapes its slot',
+      async (escape) => {
+        const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+        const slot = await writePin(storage, 'victim');
+        await writePin(storage, 'ready');
+        if (escape === 'slot') {
+          await fs.cp(slot, path.join(outside, 'slot'), { recursive: true });
+          await fs.rm(slot, { recursive: true });
+          await fs.symlink(path.join(outside, 'slot'), slot);
+        } else if (escape === 'database') {
+          await fs.unlink(path.join(slot, 'lbug'));
+          await fs.symlink(path.join(outside, 'lbug'), path.join(slot, 'lbug'));
+        } else if (escape === 'generation pointer') {
+          await fs.unlink(path.join(slot, 'lbug'));
+          const graphPath = '../../../outside/lbug';
+          await saveMeta(slot, {
+            ...metaFor('victim', 'bbb2222'),
+            repoPath: tmpRepo.dbPath,
+            storagePath: storage,
+            graphPath,
+          });
+        } else {
+          await saveMeta(slot, {
+            ...metaFor('../../outside', 'bbb2222'),
+            repoPath: tmpRepo.dbPath,
+            storagePath: storage,
+          });
+        }
+
+        expect(await recover(storage)).toEqual(['ready']);
+        expect((await fs.readdir(outside)).sort(compareCodeUnits)).toEqual(
+          escape === 'slot' ? ['lbug', 'slot'] : ['lbug'],
+        );
+      },
+    );
+
+    it.each(['gitnexus.json', 'meta.json'] as const)(
+      'never registers a pin whose %s is a link to metadata elsewhere',
+      async (file) => {
+        const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+        const slot = await writePin(storage, 'victim');
+        await writePin(storage, 'ready');
+        // The target is valid metadata naming this repository and this store.
+        const target = path.join(outside, 'meta-target.json');
+        await fs.copyFile(path.join(slot, file), target);
+        // The legacy mirror is only consulted when the primary file is absent.
+        if (file === 'meta.json') await fs.unlink(path.join(slot, 'gitnexus.json'));
+        await fs.unlink(path.join(slot, file));
+        await fs.symlink(target, path.join(slot, file));
+
+        expect(await recover(storage)).toEqual(['ready']);
+        expect((await fs.readdir(outside)).sort(compareCodeUnits)).toEqual([
+          'lbug',
+          'meta-target.json',
+        ]);
+      },
+    );
+
+    it('rejects metadata swapped for a link after its checks', async () => {
+      const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+      const slot = await writePin(storage, 'swapped-meta');
+      await writePin(storage, 'ready');
+      const metaFile = path.join(slot, 'gitnexus.json');
+      const target = path.join(outside, 'meta-target.json');
+      await fs.copyFile(metaFile, target);
+      const open = fs.open.bind(fs);
+      vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+        if (file === metaFile) {
+          await fs.unlink(metaFile);
+          await fs.symlink(target, metaFile);
+        }
+        return open(file, flags, mode);
+      });
+      try {
+        expect(await recover(storage)).toEqual(['ready']);
+      } finally {
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('skips a named pipe in place of the metadata without blocking', async () => {
+      const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+      const slot = await writePin(storage, 'pipe-meta');
+      await writePin(storage, 'ready');
+      await fs.unlink(path.join(slot, 'gitnexus.json'));
+      execFileSync('mkfifo', [path.join(slot, 'gitnexus.json')]);
+
+      expect(await recover(storage)).toEqual(['ready']);
+    });
+
+    it('rejects a database swapped for a link or a pipe after its checks', async () => {
+      const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+      const slot = await writePin(storage, 'swapped');
+      await writePin(storage, 'ready');
+      const graph = path.join(slot, 'lbug');
+      const open = fs.open.bind(fs);
+      vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+        if (file === graph) {
+          await fs.unlink(graph);
+          await fs.symlink(path.join(outside, 'lbug'), graph);
+        }
+        return open(file, flags, mode);
+      });
+      try {
+        expect(await recover(storage)).toEqual(['ready']);
+      } finally {
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('skips a named pipe in place of the database without blocking', async () => {
+      const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+      const slot = await writePin(storage, 'pipe');
+      await writePin(storage, 'ready');
+      await fs.unlink(path.join(slot, 'lbug'));
+      execFileSync('mkfifo', [path.join(slot, 'lbug')]);
+
+      expect(await recover(storage)).toEqual(['ready']);
+    });
+  });
+
+  it('reads the recorded generation of a pin recovered from its legacy metadata mirror', async () => {
+    const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+    const branch = 'feature/mirror';
+    const slot = await writePin(storage, branch);
+    const graphPath = `lbug.generation.${'b'.repeat(32)}`;
+    const meta = { ...metaFor(branch, 'bbb2222'), repoPath: tmpRepo.dbPath, storagePath: storage };
+    await saveMeta(slot, { ...meta, graphPath });
+    await fs.writeFile(path.join(slot, graphPath), 'current generation');
+    const primary = path.join(slot, INDEX_METADATA_FILE);
+    await fs.writeFile(primary, JSON.stringify(meta));
+    const graph = () => getStoragePaths(tmpRepo.dbPath, branch, storage).lbugPath;
+    expect(await fs.readFile(graph(), 'utf-8')).toBe('graph');
+
+    await fs.unlink(primary);
+    expect(await recover(storage)).toEqual([branch]);
+    expect(await fs.readFile(graph(), 'utf-8')).toBe('current generation');
+
+    await fs.writeFile(primary, '{invalid');
+    expect(await fs.readFile(graph(), 'utf-8')).toBe('graph');
+  });
+
+  it('keeps the flat database when only its metadata mirror names a generation', async () => {
+    const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+    const graphPath = `lbug.generation.${'c'.repeat(32)}`;
+    await saveMeta(storage, { ...metaFor('main', 'aaa1111'), graphPath });
+    await fs.writeFile(path.join(storage, graphPath), 'mirror generation');
+    await fs.unlink(path.join(storage, INDEX_METADATA_FILE));
+
+    expect(getStoragePaths(tmpRepo.dbPath, undefined, storage).lbugPath).toBe(
+      path.join(storage, 'lbug'),
+    );
+  });
+
+  it.each(['directory', 'metadata', 'database'] as const)(
+    'registers the flat index and warns when branch %s is unreadable',
+    async (failure) => {
+      const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+      const dir = await writePin(storage, 'unreadable');
+      await writePin(storage, 'readable');
+      const denied = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      const capture = _captureLogger();
+      try {
+        if (failure === 'directory') {
+          vi.spyOn(fs, 'readdir').mockRejectedValueOnce(denied);
+        } else {
+          // Pinned metadata and the pinned database are both opened, never followed.
+          const unreadable = path.join(dir, failure === 'metadata' ? INDEX_METADATA_FILE : 'lbug');
+          const open = fs.open.bind(fs);
+          vi.spyOn(fs, 'open').mockImplementation((file, flags, mode) => {
+            if (file === unreadable) return Promise.reject(denied);
+            return open(file, flags, mode);
+          });
+        }
+        expect(await recover(storage)).toEqual(failure === 'directory' ? [] : ['readable']);
+        expect(capture.text()).toContain('permission denied');
+        expect(capture.text()).toContain(failure === 'directory' ? path.dirname(dir) : dir);
+      } finally {
+        vi.restoreAllMocks();
+        capture.restore();
+      }
+    },
+  );
 
   it('primary run records branch at top level and no branches[]', async () => {
     await registerRepo(tmpRepo.dbPath, metaFor('main', 'aaa1111'));
