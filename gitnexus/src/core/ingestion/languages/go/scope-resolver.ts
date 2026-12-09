@@ -78,7 +78,12 @@ export const goScopeResolver: ScopeResolver = {
   // through `stripTypePreservingDecoration` above, so the pointer resolves.
   elementTypeOf: (containerType, via) => {
     if (via.kind !== 'index') return undefined;
-    const t = containerType.trim();
+    let t = containerType.trim();
+    // Go permits indexing a pointer to an array, but not a pointer to a slice.
+    if (t.startsWith('*')) {
+      const pointee = t.slice(1).trim();
+      if (/^\[[^\]]+\]/.test(pointee)) t = pointee;
+    }
     // `map[K]V` — a subscript yields V. Literally the same matcher
     // `normalizeGoTypeName` uses, so the two cannot disagree on what a map
     // spelling is.
