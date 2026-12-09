@@ -11,6 +11,15 @@ export interface KotlinIndexFacts {
   readonly ordinaryGetters: string[];
 }
 
+// These platform packages supply no alternative get for the standard receivers below.
+const STANDARD_INDEX_IMPORTS = new Set([
+  'kotlin',
+  'kotlin.collections',
+  'java.lang',
+  'java.time',
+  'java.util',
+]);
+
 export function recordKotlinIndexFact(
   facts: KotlinIndexFacts,
   tag: string,
@@ -18,7 +27,10 @@ export function recordKotlinIndexFact(
 ): void {
   if (
     tag === 'import.statement' &&
-    node.namedChildren.some((child) => child.type === 'wildcard_import')
+    node.namedChildren.some((child) => child.type === 'wildcard_import') &&
+    !STANDARD_INDEX_IMPORTS.has(
+      node.namedChildren.find((child) => child.type === 'identifier')?.text,
+    )
   ) {
     // An external wildcard can make an otherwise unseen extension get available.
     facts.evidence = undefined;
@@ -51,24 +63,53 @@ const NUMERIC_LITERALS = new Set([
 ]);
 
 function kotlinIndexExpression(expression: SyntaxNode): SyntaxNode {
-  const literal = expression.firstNamedChild;
-  if (expression.type !== 'prefix_expression' || !literal || !NUMERIC_LITERALS.has(literal.type))
-    return expression;
-  const sign = expression.firstChild?.text;
-  return sign === '-' || sign === '+' ? literal : expression;
+  while (expression.type === 'parenthesized_expression' && expression.namedChildCount === 1)
+    expression = expression.firstNamedChild;
+  return expression;
+}
+
+const INTEGER_WIDTHS = new Map([
+  ['Byte', 8],
+  ['Short', 16],
+  ['Int', 32],
+  ['Long', 64],
+]);
+function integerKey(node: SyntaxNode, negative: boolean): string | undefined {
+  if (node.type === 'long_literal') return 'Long';
+  const unsigned = node.type === 'unsigned_literal';
+  if (!unsigned && !NUMERIC_LITERALS.has(node.type)) return;
+  if (node.type === 'real_literal') return;
+  if (unsigned && /l$/i.test(node.text)) return 'ULong';
+  const digits = node.text.replaceAll('_', '').replace(/u$/i, '');
+  if (!/^(?:0[xX][\da-fA-F]+|0[bB][01]+|\d+)$/.test(digits)) return;
+  const significant = digits.replace(/^(?:0[xXbB])?0*/, '');
+  if (significant.length > 64) return '<overflow>';
+  const prefix = /^(0[xXbB])/.exec(digits)?.[1] ?? '';
+  const n = BigInt(prefix + (significant || '0')) * (negative ? -1n : 1n);
+  for (const width of INTEGER_WIDTHS.values()) {
+    if ((unsigned ? BigInt.asUintN(width, n) : BigInt.asIntN(width, n)) === n)
+      return (unsigned ? 'unsigned' : 'integer') + width;
+  }
+  return '<overflow>';
 }
 
 export function kotlinIndexOperand(subscript: SyntaxNode): IndexOperand | undefined {
-  const argumentsNode = subscript.lastNamedChild;
-  const operands = argumentsNode?.namedChildren.filter((child) => !child.isExtra);
+  const operands = subscript.lastNamedChild?.namedChildren.filter((child) => !child.isExtra);
   if (operands?.length !== 1) return undefined;
-  const operand = kotlinIndexExpression(operands[0]);
+  let operand = kotlinIndexExpression(operands[0]);
+  let negative = false;
+  if (operand.type === 'prefix_expression' && ['+', '-'].includes(operand.firstChild?.text)) {
+    negative = operand.firstChild.text === '-';
+    operand = kotlinIndexExpression(operand.firstNamedChild);
+    // Unary +/- may promote a narrow value or be overloaded by user code.
+    if (!NUMERIC_LITERALS.has(operand.type)) return undefined;
+  }
   if (operand.type === 'simple_identifier') {
     return { kind: 'binding', value: canonicalName(operand.text) };
   }
-  if (operand.type === 'unsigned_literal') {
-    return { kind: 'literal', value: /l$/i.test(operand.text) ? 'ULong' : 'unsigned' };
-  }
+  const integer = integerKey(operand, negative);
+  if (integer) return { kind: 'literal', value: integer };
+  if (operand.type === 'lambda_literal') return { kind: 'literal', value: '<function>' };
   if (operand.type === 'real_literal') {
     return { kind: 'literal', value: /f$/i.test(operand.text) ? 'Float' : 'Double' };
   }
@@ -103,12 +144,23 @@ function incompatibleMapKey(
   value: string,
   via: Extract<ElementAccessRoute, { kind: 'index' }>,
 ): boolean {
-  const expected = /^(?:kotlin\.)?(\w+)\s*,/.exec(args.trimStart())?.[1];
+  const match = /^(?:kotlin\.)?(\w+)(\?)?\s*,/.exec(args.trimStart());
+  const expected = match?.[1];
   if (!STANDARD_KEYS.has(expected) || via.hasDeclaration?.(expected)) return false;
-  if (value === 'integer') return !LITERAL_INTEGER_TARGETS.has(expected);
-  if (value === 'unsigned') return !UNSIGNED_INTEGER_TARGETS.has(expected);
-  // A key type spelled without `?` does not admit the null literal.
-  return value === 'Nothing?' || (STANDARD_KEYS.has(value) && expected !== value);
+  if (value === 'Nothing?') return !match[2];
+  const literal = /^(integer|unsigned)(\d+)$/.exec(value);
+  if (literal) {
+    const unsigned = expected.startsWith('U');
+    const width = INTEGER_WIDTHS.get(unsigned ? expected.slice(1) : expected);
+    return (
+      width === undefined || unsigned !== (literal[1] === 'unsigned') || Number(literal[2]) > width
+    );
+  }
+  return (
+    value === '<function>' ||
+    value === '<overflow>' ||
+    (STANDARD_KEYS.has(value) && expected !== value)
+  );
 }
 
 function maySupplyExtensionGet(claim: NameClaimResult): boolean {
@@ -139,7 +191,15 @@ function incompatibleKotlinKey(
   if (!match) return false;
   const value = key.value.replace(/^kotlin\./, '');
   if (key.kind === 'type' && via.hasDeclaration?.(value)) return false;
-  if (!match[2].endsWith('Map')) return NON_INT_KEYS.has(value);
+  if (!match[2].endsWith('Map')) {
+    if (value.startsWith('integer')) return value === 'integer64';
+    return (
+      value.startsWith('unsigned') ||
+      value === '<overflow>' ||
+      value === '<function>' ||
+      NON_INT_KEYS.has(value)
+    );
+  }
   return incompatibleMapKey(written.slice(match[0].length), value, via);
 }
 
