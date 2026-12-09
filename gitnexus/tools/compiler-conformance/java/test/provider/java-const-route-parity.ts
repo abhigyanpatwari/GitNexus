@@ -1189,6 +1189,133 @@ class Foreign {
     assert.deepEqual(ingestionRoutes(files), ['GET /outer/real']);
   });
 
+  // The simple name of a type-level annotation is resolved where the annotated type is declared:
+  // in the member types of the enclosing types and their supertypes, then in the top-level types of
+  // the file, then in the imports (JLS 6.4.1, 6.3). The annotated type's own members are not in
+  // scope for its own modifiers, and a private member is not inherited. javac 21 printed the
+  // annotation type each row below binds to, with stand-ins for the Spring annotations in
+  // `org.springframework.web.bind.annotation`: the type-level `@RequestMapping` was Spring's in the
+  // first three rows and the nested annotation type in the next three; a method-level
+  // `@RequestMapping` inside the controller that declares its own is the nested one. A
+  // `@Validated` beside the mapping makes the type possibly composed, so an empty constant path is
+  // folded only when the mapping is Spring's. Spring's documented rule for the rows: the folded
+  // empty path of the handler is the type prefix, and no Spring jar was run here.
+  const LOCAL_MAPPING = '@interface RequestMapping { String[] value() default {}; }';
+  const COMPOSED_CONTROLLER = `@RestController @Validated @RequestMapping("/api") class Ctl {
+  @GetMapping(ApiPaths.EMPTY) public void root() {}
+}`;
+  for (const [label, source, expected] of [
+    [
+      'nested in an unrelated type',
+      `class Other { ${LOCAL_MAPPING} }\n${COMPOSED_CONTROLLER}`,
+      ['GET /api'],
+    ],
+    [
+      'nested in the annotated controller itself',
+      `@RestController @Validated @RequestMapping("/api") class Ctl {
+  ${LOCAL_MAPPING}
+  @GetMapping(ApiPaths.EMPTY) public void root() {}
+}`,
+      ['GET /api'],
+    ],
+    [
+      'a member of a superclass of the annotated controller',
+      `class Base { ${LOCAL_MAPPING} }
+@RestController @Validated @RequestMapping("/api") class Ctl extends Base {
+  @GetMapping(ApiPaths.EMPTY) public void root() {}
+}`,
+      ['GET /api'],
+    ],
+    [
+      'a private member of a superclass of the enclosing type',
+      `class Base { private ${LOCAL_MAPPING} }
+class Outer extends Base {
+  @RestController @Validated @RequestMapping("/api") static class Ctl {
+    @GetMapping(ApiPaths.EMPTY) public void root() {}
+  }
+}`,
+      ['GET /api'],
+    ],
+    ['a top-level type of the file', `${LOCAL_MAPPING}\n${COMPOSED_CONTROLLER}`, []],
+    [
+      'a member of the enclosing type',
+      `class Outer {
+  ${LOCAL_MAPPING}
+  @RestController @Validated @RequestMapping("/api") static class Ctl {
+    @GetMapping(ApiPaths.EMPTY) public void root() {}
+  }
+}`,
+      [],
+    ],
+    [
+      'a member of a superclass of the enclosing type',
+      `class Base { ${LOCAL_MAPPING} }
+class Outer extends Base {
+  @RestController @Validated @RequestMapping("/api") static class Ctl {
+    @GetMapping(ApiPaths.EMPTY) public void root() {}
+  }
+}`,
+      [],
+    ],
+    [
+      'a member of an interface of the enclosing type',
+      `interface Contract { ${LOCAL_MAPPING} }
+class Outer implements Contract {
+  @RestController @Validated @RequestMapping("/api") static class Ctl {
+    @GetMapping(ApiPaths.EMPTY) public void root() {}
+  }
+}`,
+      [],
+    ],
+    [
+      'a member of a superinterface of the enclosing interface',
+      `interface Contract { ${LOCAL_MAPPING} }
+interface Outer extends Contract {
+  @RestController @Validated @RequestMapping("/api") class Ctl {
+    @GetMapping(ApiPaths.EMPTY) public void root() {}
+  }
+}`,
+      [],
+    ],
+    [
+      'a member of an interface of the enclosing record',
+      `interface Contract { ${LOCAL_MAPPING} }
+record Outer(int id) implements Contract {
+  @RestController @Validated @RequestMapping("/api") static class Ctl {
+    @GetMapping(ApiPaths.EMPTY) public void root() {}
+  }
+}`,
+      [],
+    ],
+    [
+      'a member of an interface of the enclosing enum',
+      `interface Contract { ${LOCAL_MAPPING} }
+enum Outer implements Contract {
+  ONE;
+  @RestController @Validated @RequestMapping("/api") static class Ctl {
+    @GetMapping(ApiPaths.EMPTY) public void root() {}
+  }
+}`,
+      [],
+    ],
+    [
+      'a member of a type the enclosing type does not extend',
+      `class Base { ${LOCAL_MAPPING} }
+class Outer {
+  @RestController @Validated @RequestMapping("/api") static class Ctl {
+    @GetMapping(ApiPaths.EMPTY) public void root() {}
+  }
+}`,
+      ['GET /api'],
+    ],
+  ] as const) {
+    it(`reads the type-level RequestMapping by the scope rules when an annotation type of that name is ${label}`, async () => {
+      const files = filesFor(source);
+      assert.deepEqual(ingestionRoutes(files), expected);
+      assert.deepEqual(await groupProviders(files), expected);
+    });
+  }
+
   it('reads duplicate prefix arrays a bounded number of times per declaration', (t) => {
     const length = 96;
     const source = `package r;

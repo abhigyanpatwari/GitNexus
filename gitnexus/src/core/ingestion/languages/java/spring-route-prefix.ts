@@ -143,14 +143,105 @@ function importsRequestMapping(root: Parser.SyntaxNode): boolean {
   return wildcard;
 }
 
-function directMappingNames(root: Parser.SyntaxNode): ReadonlySet<string> {
-  const names = new Set([REQUEST_MAPPING]);
-  if (!importsRequestMapping(root)) return names;
-  const local = root
-    .descendantsOfType('annotation_type_declaration')
-    .some((node) => node.childForFieldName('name')?.text === 'RequestMapping');
-  if (!local) names.add('RequestMapping');
-  return names;
+const TYPE_BODIES = new Set(['class_body', 'interface_body', 'enum_body', 'annotation_type_body']);
+
+const isRequestMappingType = (node: Parser.SyntaxNode): boolean =>
+  node.type === 'annotation_type_declaration' &&
+  node.childForFieldName('name')?.text === 'RequestMapping';
+
+/** The member annotation types of a type body, without a private one when `inherited`. */
+function declaresRequestMapping(body: Parser.SyntaxNode, inherited: boolean): boolean {
+  const members = body.namedChildren.flatMap((child) =>
+    child.type === 'enum_body_declarations' ? child.namedChildren : [child],
+  );
+  return members.some(
+    (member) =>
+      isRequestMappingType(member) &&
+      !(inherited && declarationModifiers(member).some((modifier) => modifier.type === 'private')),
+  );
+}
+
+function declarationModifiers(node: Parser.SyntaxNode): Parser.SyntaxNode[] {
+  return node.namedChildren.find((child) => child.type === 'modifiers')?.children ?? [];
+}
+
+const SUPERTYPE_CLAUSES = new Set(['superclass', 'super_interfaces', 'extends_interfaces']);
+
+/** Simple names of the superclass and superinterfaces a type declares. */
+function supertypeNames(type: Parser.SyntaxNode): string[] {
+  const out: string[] = [];
+  const visit = (node: Parser.SyntaxNode): void => {
+    if (node.type === 'type_arguments') return;
+    if (node.type === 'type_identifier' || node.type === 'scoped_type_identifier') {
+      out.push(node.text.slice(node.text.lastIndexOf('.') + 1));
+      return;
+    }
+    for (const child of node.namedChildren) visit(child);
+  };
+  for (const child of type.namedChildren) {
+    if (SUPERTYPE_CLAUSES.has(child.type)) visit(child);
+  }
+  return out;
+}
+
+/**
+ * Whether the members of a type, declared or inherited from a supertype declared in this file,
+ * include an annotation type named `RequestMapping`. A supertype the file does not declare is not
+ * read: its members are unknown here.
+ */
+function hasRequestMappingMember(
+  type: Parser.SyntaxNode,
+  typesByName: ReadonlyMap<string, Parser.SyntaxNode[]>,
+  seen: Set<number>,
+  inherited = false,
+): boolean {
+  if (seen.has(type.id)) return false;
+  seen.add(type.id);
+  const body = type.childForFieldName('body');
+  if (body && declaresRequestMapping(body, inherited)) return true;
+  return supertypeNames(type).some((name) =>
+    (typesByName.get(name) ?? []).some((declared) =>
+      hasRequestMappingMember(declared, typesByName, seen, true),
+    ),
+  );
+}
+
+/**
+ * Whether the simple name `RequestMapping` on the declaration of `owner` binds to a type of the
+ * file instead of the imported Spring annotation (JLS 6.4.1). The annotations of a declaration are
+ * in the scope that encloses it: the members of its enclosing types, declared or inherited, then
+ * the top-level types of the file. Its own members are not in scope there, so an annotation type
+ * nested in `owner` or inherited by it does not apply to `owner`'s own mapping.
+ */
+function shadowsRequestMapping(
+  owner: Parser.SyntaxNode,
+  typesByName: ReadonlyMap<string, Parser.SyntaxNode[]>,
+): boolean {
+  for (let node = owner.parent; node; node = node.parent) {
+    if (node.type === 'program') return node.namedChildren.some(isRequestMappingType);
+    if (TYPE_BODIES.has(node.type) && bodyHasRequestMapping(node, typesByName)) return true;
+  }
+  return false;
+}
+
+/** The enclosing type's members, inherited ones too; an anonymous class has no supertype to read. */
+function bodyHasRequestMapping(
+  body: Parser.SyntaxNode,
+  typesByName: ReadonlyMap<string, Parser.SyntaxNode[]>,
+): boolean {
+  const type = body.parent;
+  return type && namedTypes.has(type.type)
+    ? hasRequestMappingMember(type, typesByName, new Set())
+    : declaresRequestMapping(body, false);
+}
+
+function typeDeclarationsByName(root: Parser.SyntaxNode): Map<string, Parser.SyntaxNode[]> {
+  const byName = new Map<string, Parser.SyntaxNode[]>();
+  for (const type of root.descendantsOfType([...namedTypes])) {
+    const name = type.childForFieldName('name')?.text;
+    if (name) byName.set(name, [...(byName.get(name) ?? []), type]);
+  }
+  return byName;
 }
 
 function readTypeMapping(
@@ -187,7 +278,16 @@ export type SpringTypeMapping = ReturnType<typeof readTypeMapping>;
 
 /** Syntax node IDs and their inferred prefixes are local to one parsed tree. */
 export function springTypeMappings(root: Parser.SyntaxNode) {
-  const directNames = directMappingNames(root);
+  const importsSpring = importsRequestMapping(root);
+  let typesByName: Map<string, Parser.SyntaxNode[]> | undefined;
+  // The simple name stands for Spring's annotation only where nothing of the file hides it.
+  const directNamesOf = (owner: Parser.SyntaxNode): ReadonlySet<string> => {
+    const names = new Set([REQUEST_MAPPING]);
+    if (!importsSpring) return names;
+    typesByName ??= typeDeclarationsByName(root);
+    if (!shadowsRequestMapping(owner, typesByName)) names.add('RequestMapping');
+    return names;
+  };
   const hasLocalFeign = root.namedChildren.some(
     (node) =>
       node.type === 'annotation_type_declaration' &&
@@ -197,7 +297,7 @@ export function springTypeMappings(root: Parser.SyntaxNode) {
   return (owner: Parser.SyntaxNode): SpringTypeMapping => {
     let mapping = mappings.get(owner.id);
     if (!mapping) {
-      mapping = readTypeMapping(owner, hasLocalFeign, directNames);
+      mapping = readTypeMapping(owner, hasLocalFeign, directNamesOf(owner));
       mappings.set(owner.id, mapping);
     }
     return mapping;
