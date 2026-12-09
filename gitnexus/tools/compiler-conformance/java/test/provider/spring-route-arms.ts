@@ -1,0 +1,414 @@
+/**
+ * Spring route readers: the arms of the class-prefix, path and owner readers that the larger
+ * parity suites do not reach, each asserted on the routes or contracts it yields.
+ *
+ * Expectations follow the Spring MVC mapping rules: a class-level `@RequestMapping` prefix applies
+ * to every handler of the class, `path` and `value` are aliases that must agree, a method mapping
+ * without a path maps the class prefix itself, and a path the source does not settle (a call, a
+ * placeholder, an unreadable prefix) gives no route rather than a guessed one. Both sides run from
+ * the packaged build, as the CLI ships it.
+ */
+import { compareCodeUnits } from '../../../compare.mjs';
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import Parser from 'tree-sitter';
+import Java from 'tree-sitter-java';
+import { JAVA_HTTP_PLUGIN } from '../../../../../dist/core/group/extractors/http-patterns/java.js';
+import {
+  extractSpringRoutes,
+  extractSpringTypes,
+} from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
+
+const parser = new Parser();
+const parseSource = (p: Parser, source: string): Parser.Tree => {
+  p.setLanguage(Java);
+  return p.parse(source);
+};
+const parse = (source: string): Parser.Tree => parseSource(parser, source);
+
+const HEAD = 'import org.springframework.web.bind.annotation.*;\n';
+const CLASS = (mapping: string, body = '@GetMapping("/m") String m() { return ""; }') =>
+  `${HEAD}@RestController ${mapping} class A { ${body} }`;
+
+const ingestion = (source: string) =>
+  extractSpringRoutes(parse(source), 'A.java')
+    .map((route) => `${route.httpMethod} ${route.prefix ?? ''}${route.routePath}`)
+    .sort(compareCodeUnits);
+
+describe('Spring class-prefix reader: ingestion routes and shared types', () => {
+  // [name, source, routes, prefixes the shared type view carries, whether it flags them unreadable]
+  const ROWS: [string, string, string[], string[], boolean][] = [
+    ['one prefix', CLASS('@RequestMapping("/a")'), ['GET /a/m'], ['/a'], false],
+    [
+      'path and value that agree',
+      CLASS('@RequestMapping(path = "/a", value = "/a")'),
+      ['GET /a/m'],
+      ['/a'],
+      false,
+    ],
+    [
+      'path and value that disagree',
+      CLASS('@RequestMapping(path = "/a", value = "/b")'),
+      [],
+      [],
+      true,
+    ],
+    [
+      'path and value, one a constant',
+      CLASS('@RequestMapping(path = "/a", value = P.X)'),
+      [],
+      [],
+      true,
+    ],
+    [
+      'path and value arrays that agree',
+      CLASS('@RequestMapping(path = {"/a", "/a2"}, value = {"/a", "/a2"})'),
+      [],
+      ['/a', '/a2'],
+      false,
+    ],
+    [
+      'a comment among the arguments',
+      CLASS('@RequestMapping(/*note*/ "/a")'),
+      ['GET /a/m'],
+      ['/a'],
+      false,
+    ],
+    ['an empty array', CLASS('@RequestMapping({})'), ['GET /m'], [], false],
+    [
+      'two spellings of one prefix',
+      CLASS('@RequestMapping({"/a", "a"})'),
+      ['GET /a/m'],
+      ['/a', 'a'],
+      false,
+    ],
+    [
+      'a prefix array with the root',
+      CLASS('@RequestMapping({"/a", "/"})'),
+      ['GET /m'],
+      ['/a', '/'],
+      false,
+    ],
+    ['a placeholder prefix', CLASS('@RequestMapping("${api.base}")'), [], [], true],
+    [
+      'a non-route member only',
+      CLASS('@RequestMapping(produces = "text/plain")'),
+      ['GET /m'],
+      [],
+      false,
+    ],
+  ];
+  for (const [name, source, routes, prefixes, unreadable] of ROWS) {
+    it(name, () => {
+      assert.deepEqual(ingestion(source), routes);
+      const [type] = extractSpringTypes(parse(source), 'A.java');
+      assert.deepEqual(type.classPrefixes, prefixes);
+      assert.equal(type.prefixUnreadable === true, unreadable);
+    });
+  }
+});
+
+describe('Spring method-path reader: ingestion routes and shared types', () => {
+  // [name, class body, routes, paths the shared type view records for method `m`]
+  const ROWS: [string, string, string[], string[]][] = [
+    [
+      'a bare mapping maps the class itself',
+      '@GetMapping String m() { return ""; }',
+      ['GET '],
+      ['GET '],
+    ],
+    [
+      'a mapping with only a non-route member',
+      '@GetMapping(produces = "text/plain") String m() { return ""; }',
+      ['GET '],
+      ['GET '],
+    ],
+    [
+      'a request mapping with only a method member',
+      '@RequestMapping(method = RequestMethod.POST) String m() { return ""; }',
+      ['POST '],
+      ['POST '],
+    ],
+    ['a call is no path', '@GetMapping(foo()) String m() { return ""; }', [], []],
+    [
+      'an array keeps its literals and defers its constants',
+      '@GetMapping({"/a", P.B, "/c"}) String m() { return ""; }',
+      ['GET ', 'GET /a', 'GET /c'],
+      ['GET /a', 'GET /c'],
+    ],
+    [
+      'a constant named value defers its path',
+      '@GetMapping(value = P.B) String m() { return ""; }',
+      ['GET '],
+      [],
+    ],
+    [
+      'a named path beside a non-route member',
+      '@GetMapping(produces = "text/plain", path = "/a") String m() { return ""; }',
+      ['GET /a'],
+      ['GET /a'],
+    ],
+    [
+      'path and value arrays name every path',
+      '@GetMapping(value = {"/a", "/b"}, produces = {"x"}) String m() { return ""; }',
+      ['GET /a', 'GET /b'],
+      ['GET /a', 'GET /b'],
+    ],
+  ];
+  for (const [name, body, routes, paths] of ROWS) {
+    it(name, () => {
+      const source = CLASS('', body);
+      assert.deepEqual(ingestion(source), routes);
+      const method = extractSpringTypes(parse(source), 'A.java')[0].methods.find(
+        (m) => m.name === 'm',
+      );
+      assert.deepEqual(
+        method?.routes.map((route) => `${route.method} ${route.path}`),
+        paths,
+      );
+    });
+  }
+
+  it('records the routes of an interface method and skips a method outside any type', () => {
+    const iface = `${HEAD}interface A { @GetMapping("/a") String m(); }`;
+    assert.deepEqual(ingestion(iface), []);
+    assert.deepEqual(
+      extractSpringTypes(parse(iface), 'A.java').map((type) => [
+        type.kind,
+        type.methods[0].routes[0].path,
+      ]),
+      [['interface', '/a']],
+    );
+    assert.deepEqual(ingestion(`${HEAD}@GetMapping("/x") void m() {}`), []);
+  });
+
+  it('keeps a type that has no name out of the shared view', () => {
+    assert.deepEqual(
+      extractSpringTypes(
+        parse(`${HEAD}@RestController class { @GetMapping("/x") void m() {} }`),
+        'A.java',
+      ),
+      [],
+    );
+  });
+});
+
+describe('Spring method owners: enums, records and nested types', () => {
+  it('serves a method of an enum without a prefix, and of a record under its own prefix', () => {
+    assert.deepEqual(
+      ingestion(`${HEAD}enum A { X; @GetMapping("/e") String m() { return ""; } }`),
+      ['GET /e'],
+    );
+    assert.deepEqual(
+      ingestion(
+        `${HEAD}@RequestMapping("/r") record A() { @GetMapping("/e") String m() { return ""; } }`,
+      ),
+      [],
+    );
+  });
+
+  it('gives a nested record no route under an enclosing prefixed controller', () => {
+    const source = `${HEAD}@RestController @RequestMapping("/o") class A { record R() { @GetMapping("/e") String m() { return ""; } } }`;
+    assert.deepEqual(ingestion(source), []);
+  });
+});
+
+describe('Spring relative root of a type-level prefix array', () => {
+  it('attributes the folded empty path of an unrelated composed controller to the file', () => {
+    // `A` serves "" under its prefix array; `B` carries an annotation the reader cannot see
+    // through, so its constant path that folds to "" has no known prefix and falls back to the
+    // relative root `A` established, by file.
+    const source = `${HEAD}
+@RestController @RequestMapping({"/a", "a"}) class A { @GetMapping("") String root() { return ""; } }
+@Composed @RestController class B { @GetMapping(P.E) String n() { return ""; } }`;
+    const routes = extractSpringRoutes(parse(source), 'A.java').map((route) => [
+      route.httpMethod,
+      route.prefix ?? '',
+      route.routePath,
+      route.emptyPathTarget ?? '',
+    ]);
+    assert.deepEqual(routes, [
+      ['GET', '/a', '', ''],
+      ['GET', '', '', 'file'],
+    ]);
+  });
+});
+
+describe('Spring group provider scan: owners, bare mappings and constants', () => {
+  const SRC_A = 'src/main/java/com/example/A.java';
+  const SRC_P = 'src/main/java/com/example/P.java';
+  async function scan(files: Record<string, string>, withContext = true): Promise<string[]> {
+    const context = withContext
+      ? await JAVA_HTTP_PLUGIN.prepareRepo?.({
+          repoPath: '/repo',
+          files: Object.keys(files),
+          parser: new Parser(),
+          readFile: (rel: string) => files[rel] ?? null,
+          parseSource,
+        })
+      : undefined;
+    const out: string[] = [];
+    for (const rel of Object.keys(files)) {
+      for (const d of JAVA_HTTP_PLUGIN.scan(parse(files[rel]), context, rel)) {
+        out.push(`${d.role} ${d.framework} ${d.method} ${d.path}`);
+      }
+    }
+    return out.sort(compareCodeUnits);
+  }
+  const PATHS =
+    'package com.example;\npublic class P { public static final String X = "/x"; public static final String E = ""; }';
+  const CTL = (mapping: string, method: string) =>
+    `package com.example;\nimport com.example.P;\n${HEAD}@RestController ${mapping} class A { ${method} }`;
+
+  it('maps a bare method mapping to the class prefix', async () => {
+    assert.deepEqual(
+      await scan({
+        [SRC_A]: CTL('@RequestMapping("/b")', '@GetMapping String m() { return ""; }'),
+      }),
+      ['provider spring GET /b'],
+    );
+  });
+
+  it('serves an enum and an anonymous class nothing, and a nested record only without a prefix', async () => {
+    const nested = (outer: string) =>
+      `${HEAD}${outer} class A { record R() { @GetMapping("/e") String m() { return ""; } } }`;
+    assert.deepEqual(
+      await scan({ [SRC_A]: `${HEAD}enum A { X; @GetMapping("/e") String m() { return ""; } }` }),
+      [],
+    );
+    assert.deepEqual(
+      await scan({
+        [SRC_A]: `${HEAD}class A { Object o = new Object() { @GetMapping("/e") String m() { return ""; } }; }`,
+      }),
+      [],
+    );
+    assert.deepEqual(await scan({ [SRC_A]: nested('') }), ['provider spring GET /e']);
+    assert.deepEqual(await scan({ [SRC_A]: nested('@RequestMapping("/o")') }), []);
+    assert.deepEqual(
+      await scan({
+        [SRC_A]: `${HEAD}@RequestMapping("/r") record A() { @GetMapping("/e") String m() { return ""; } }`,
+      }),
+      [],
+    );
+  });
+
+  it('folds a constant path only with the repository constants it names', async () => {
+    const files = {
+      [SRC_A]: CTL('', '@GetMapping(P.X) String m() { return ""; }'),
+      [SRC_P]: PATHS,
+    };
+    assert.deepEqual(await scan(files), ['provider spring GET /x']);
+    assert.deepEqual(await scan(files, false), []);
+    assert.deepEqual(
+      await scan({
+        [SRC_A]: CTL('', '@GetMapping(P.Missing) String m() { return ""; }'),
+        [SRC_P]: PATHS,
+      }),
+      [],
+    );
+  });
+
+  it('publishes no route under a constant class prefix, or one that inherits it', async () => {
+    const mapped = CTL('@RequestMapping(P.X)', '@GetMapping("/m") String m() { return ""; }');
+    assert.deepEqual(await scan({ [SRC_A]: mapped, [SRC_P]: PATHS }), []);
+    const inherited = `package com.example;\nimport com.example.P;\n${HEAD}@RequestMapping(P.X) interface Api { @GetMapping("/m") Object m(); }\n@RestController class C implements Api { public Object m() { return null; } }`;
+    assert.deepEqual(await scan({ [SRC_A]: inherited, [SRC_P]: PATHS }), []);
+  });
+});
+
+describe('Spring group consumer scan: Feign clients and HTTP interfaces', () => {
+  const FEIGN = `${HEAD}import org.springframework.cloud.openfeign.FeignClient;\n`;
+  async function consumers(source: string): Promise<string[]> {
+    const files = { 'A.java': source };
+    const context = await JAVA_HTTP_PLUGIN.prepareRepo?.({
+      repoPath: '/repo',
+      files: Object.keys(files),
+      parser: new Parser(),
+      readFile: (rel: string) => files[rel] ?? null,
+      parseSource,
+    });
+    return JAVA_HTTP_PLUGIN.scan(parse(source), context, 'A.java')
+      .filter((d) => d.role === 'consumer')
+      .map((d) => `${d.framework} ${d.method} ${d.path}`)
+      .sort(compareCodeUnits);
+  }
+
+  it('prefixes a Feign method with the client path', async () => {
+    assert.deepEqual(
+      await consumers(
+        `${FEIGN}@FeignClient(name = "x", path = "/c") interface A { @GetMapping("/u") Object u(); }`,
+      ),
+      ['openfeign GET /c/u'],
+    );
+  });
+
+  it('refuses a client that also carries a type-level mapping, and a locally declared FeignClient', async () => {
+    assert.deepEqual(
+      await consumers(
+        `${FEIGN}@FeignClient(name = "x") @RequestMapping("/m") interface A { @GetMapping("/u") Object u(); }`,
+      ),
+      [],
+    );
+    assert.deepEqual(
+      await consumers(
+        `${FEIGN}@interface FeignClient { String name(); }\n@FeignClient(name = "x") interface A { @GetMapping("/u") Object u(); }`,
+      ),
+      [],
+    );
+  });
+
+  it('takes one HTTP method for a Feign method and none when the mapping lists two', async () => {
+    const source = `${FEIGN}@FeignClient(name = "x") interface A {
+      @RequestMapping(value = "/u", method = {RequestMethod.GET, RequestMethod.POST}) Object u();
+      @RequestMapping(value = "/v", method = RequestMethod.PUT) Object v();
+    }`;
+    assert.deepEqual(await consumers(source), ['openfeign PUT /v']);
+  });
+
+  it('reads a native @RequestLine on an interface only', async () => {
+    assert.deepEqual(await consumers('interface A { @RequestLine("GET /u") Object u(); }'), [
+      'openfeign GET /u',
+    ]);
+    assert.deepEqual(
+      await consumers('class A { @RequestLine("GET /u") Object u() { return null; } }'),
+      [],
+    );
+    assert.deepEqual(
+      await consumers(
+        `${FEIGN}@FeignClient(name = "x") @RequestMapping("/m") interface A { @RequestLine("POST /u") Object u(); }`,
+      ),
+      [],
+    );
+  });
+
+  it('prefixes a native @RequestLine with the client path, or the interface mapping', async () => {
+    assert.deepEqual(
+      await consumers(
+        `${FEIGN}@FeignClient(name = "x", path = "/c") interface A { @RequestLine("POST /u") Object u(); }`,
+      ),
+      ['openfeign POST /c/u'],
+    );
+    assert.deepEqual(
+      await consumers(
+        `${FEIGN}@RequestMapping("/m") interface A { @RequestLine("GET /u") Object u(); }`,
+      ),
+      ['openfeign GET /m/u'],
+    );
+  });
+
+  it('reads an HTTP interface prefix from url or value, and ignores other members', async () => {
+    const SVC = 'import org.springframework.web.service.annotation.*;\n';
+    assert.deepEqual(
+      await consumers(
+        `${SVC}@HttpExchange("/h") interface A { @GetExchange("/g") Object g(); @GetExchange(accept = "x") Object n(); }`,
+      ),
+      ['spring-http-interface GET /h/g'],
+    );
+    assert.deepEqual(
+      await consumers(
+        `${SVC}@HttpExchange(accept = "x") interface A { @GetExchange(url = "/g") Object g(); @PostExchange(contentType = "x") Object n(); }`,
+      ),
+      ['spring-http-interface GET /g'],
+    );
+  });
+});
