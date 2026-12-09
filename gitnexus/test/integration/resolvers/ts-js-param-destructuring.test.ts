@@ -829,7 +829,14 @@ function argSynonym({item}) { return item.ping(); }
  * @param {Second} opts.item
  */
 function objectArrayAtPattern({item}) { return item.ping(); }
-
+/**
+ * @param {Object} opts
+ * @param {First} opts.address
+ */
+function partialTagSiblingDefault({address, other = new Second()}) { return [address.ping(), other.ping()]; }
+/** @param {Object} opts */
+function bareTagSiblingDefault({other = new Second()}) { return other.ping(); }
+function untaggedDefault({other = new Second()}) { return other.ping(); }
 /**
  * @param x note
  * @param {First} x
@@ -874,6 +881,9 @@ function restPattern(x, ...[item]) { return item.ping(); }
     ['nameFirstTagTakesSlot', []],
     ['argSynonym', ['First']],
     ['objectArrayAtPattern', []],
+    ['partialTagSiblingDefault', ['First']],
+    ['bareTagSiblingDefault', []],
+    ['untaggedDefault', ['Second']],
     ['untypedTagThenTyped', ['First']],
     ['tagTakenByPattern', []],
     ['sameNameAfterPattern', ['Second']],
