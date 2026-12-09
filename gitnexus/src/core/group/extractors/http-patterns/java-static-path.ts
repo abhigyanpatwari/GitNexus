@@ -782,14 +782,30 @@ const URI_SCOPE_BOUNDARIES = new Set([
   'method_declaration',
   'constructor_declaration',
   'lambda_expression',
+  'static_initializer',
+  'record_declaration',
+  'enum_declaration',
+  'interface_declaration',
 ]);
+
+/** An initializer block is a scope of its own: its locals are not fields of the class around it. */
+function isUriScopeBoundary(node: Parser.SyntaxNode): boolean {
+  return (
+    URI_SCOPE_BOUNDARIES.has(node.type) ||
+    (node.type === 'block' && node.parent?.type === 'class_body')
+  );
+}
 
 /** Where a simple name is declared, innermost first (JLS 6.4.1: the innermost declaration wins). */
 export type NameBinding =
   /** A local or parameter of `scope`, a method or constructor, whose value its variable map holds. */
   | { kind: 'method-local'; scope: Parser.SyntaxNode }
-  /** A lambda, catch, loop, resource or pattern variable, or a local inside a lambda. */
-  | { kind: 'other-local' }
+  /**
+   * A lambda, catch, loop, resource or pattern variable, or a local inside a lambda. A pattern
+   * variable is `flowScoped`: its scope follows the flow of its condition, which the lookup
+   * only bounds by the enclosing method, so it does not prove the name is hidden at a given use.
+   */
+  | { kind: 'other-local'; flowScoped?: true }
   | { kind: 'field'; owner: Parser.SyntaxNode };
 
 const METHOD_SCOPES = new Set(['method_declaration', 'constructor_declaration']);
@@ -816,7 +832,10 @@ function hasPatternBinding(scope: Parser.SyntaxNode, name: string): boolean {
     scope
       .descendantsOfType('instanceof_expression')
       .some((e) => e.childForFieldName('name')?.text === name) ||
-    scope.descendantsOfType('type_pattern').some((p) => p.namedChildren.at(-1)?.text === name)
+    scope.descendantsOfType('type_pattern').some((p) => p.namedChildren.at(-1)?.text === name) ||
+    scope
+      .descendantsOfType('record_pattern_component')
+      .some((c) => c.namedChildren.at(-1)?.text === name)
   );
 }
 
@@ -844,6 +863,7 @@ type ScopeReader = (
 ) => NameBinding | null;
 
 const OTHER_LOCAL: NameBinding = { kind: 'other-local' };
+const PATTERN_LOCAL: NameBinding = { kind: 'other-local', flowScoped: true };
 
 const parametersDeclare = (parent: Parser.SyntaxNode, name: string): boolean =>
   parameterNames(parent.childForFieldName('parameters')).includes(name);
@@ -865,11 +885,13 @@ const blockLocal: ScopeReader = (parent, node, name) => {
 };
 
 const SCOPE_READERS: Record<string, ScopeReader> = {
-  lambda_expression: (parent, _node, name) =>
-    parametersDeclare(parent, name) || hasPatternBinding(parent, name) ? OTHER_LOCAL : null,
+  lambda_expression: (parent, _node, name) => {
+    if (parametersDeclare(parent, name)) return OTHER_LOCAL;
+    return hasPatternBinding(parent, name) ? PATTERN_LOCAL : null;
+  },
   method_declaration: (parent, _node, name) => {
     if (parametersDeclare(parent, name)) return { kind: 'method-local', scope: parent };
-    return hasPatternBinding(parent, name) ? OTHER_LOCAL : null;
+    return hasPatternBinding(parent, name) ? PATTERN_LOCAL : null;
   },
   block: blockLocal,
   constructor_body: blockLocal,
@@ -880,8 +902,12 @@ const SCOPE_READERS: Record<string, ScopeReader> = {
       .some((init) => init.type === 'local_variable_declaration' && declaresName(init, name))
       ? OTHER_LOCAL
       : null,
-  enhanced_for_statement: (parent, _node, name) =>
-    parent.childForFieldName('name')?.text === name ? OTHER_LOCAL : null,
+  // The loop variable is in scope in the body only, not in the iterable expression.
+  enhanced_for_statement: (parent, node, name) =>
+    parent.childForFieldName('name')?.text === name &&
+    node.startIndex >= (parent.childForFieldName('body')?.startIndex ?? Infinity)
+      ? OTHER_LOCAL
+      : null,
   catch_clause: (parent, _node, name) =>
     parent.namedChildren.some(
       (child) =>
@@ -921,6 +947,67 @@ export function bindingOfSimpleName(node: Parser.SyntaxNode): NameBinding | null
       return { kind: 'field', owner: parent };
   }
   return null;
+}
+
+/** Whether `condition` binds `name` when it is true: an `instanceof` pattern, alone or in a `&&`. */
+function bindsWhenTrue(condition: Parser.SyntaxNode | null, name: string): boolean {
+  const expr = unwrapParens(condition);
+  if (expr?.type === 'instanceof_expression')
+    return expr.childForFieldName('name')?.text === name || hasPatternBinding(expr, name);
+  if (expr?.type !== 'binary_expression' || expr.childForFieldName('operator')?.text !== '&&')
+    return false;
+  return (
+    bindsWhenTrue(expr.childForFieldName('left'), name) ||
+    bindsWhenTrue(expr.childForFieldName('right'), name)
+  );
+}
+
+/** The one scope of a pattern variable the lookup can settle: the `then` branch of its `if`. */
+function isInPatternScope(node: Parser.SyntaxNode, name: string): boolean {
+  for (let child = node, parent = node.parent; parent; child = parent, parent = parent.parent) {
+    if (
+      parent.type === 'if_statement' &&
+      parent.childForFieldName('consequence')?.id === child.id &&
+      bindsWhenTrue(parent.childForFieldName('condition'), name)
+    )
+      return true;
+  }
+  return false;
+}
+
+/**
+ * The field of the class with body `classBody` that the assignment target `left` writes, or
+ * undefined. `this.f = x` always writes a field; a simple name writes one only when no local,
+ * parameter or loop variable hides it (JLS 6.4.1), so `f = x` on a local named like a field does
+ * not. A name whose binding the file cannot settle (a pattern variable outside the `then` branch
+ * of its `if`, an inherited field) is taken as the field, because a write that is not seen would
+ * leave a stale path.
+ */
+function assignedClassField(
+  left: Parser.SyntaxNode,
+  classBody: Parser.SyntaxNode,
+): string | undefined {
+  if (left.type !== 'identifier') return thisField(left)?.text;
+  const binding = bindingOfSimpleName(left);
+  if (binding?.kind === 'field') return binding.owner.id === classBody.id ? left.text : undefined;
+  if (binding?.kind === 'other-local' && binding.flowScoped)
+    return isInPatternScope(left, left.text) ? undefined : left.text;
+  return binding ? undefined : left.text;
+}
+
+/** Every field the class `declaration` writes, in its constructors, methods and initializers. */
+function classFieldWrites(declaration: Parser.SyntaxNode): Set<string> {
+  const names = new Set<string>();
+  const body = declaration.childForFieldName('body');
+  const scan = (node: Parser.SyntaxNode): void => {
+    if (node.id !== declaration.id && node.type === 'class_declaration') return;
+    const left = node.type === 'assignment_expression' ? node.childForFieldName('left') : null;
+    const name = left && body ? assignedClassField(left, body) : undefined;
+    if (name) names.add(name);
+    for (const child of node.namedChildren) scan(child);
+  };
+  scan(declaration);
+  return names;
 }
 
 /**
@@ -1019,33 +1106,27 @@ export function collectScopeUriVars(
   }
 
   const visit = (node: Parser.SyntaxNode, inBranch: boolean): void => {
-    if (node.id !== scopeNode.id && URI_SCOPE_BOUNDARIES.has(node.type)) return;
+    if (node.id !== scopeNode.id && isUriScopeBoundary(node)) return;
     const nextInBranch = inBranch || isControlFlowBranch(node);
     if (node.type === 'formal_parameter') poison(node.childForFieldName('name')?.text);
     if (node.type === 'field_declaration' || node.type === 'local_variable_declaration') {
       recordDeclaration(node, nextInBranch);
     }
     if (node.type === 'assignment_expression') {
+      // `this.x = ...` writes a field, not a local of this scope that is named `x`.
       const left = node.childForFieldName('left');
-      if (left) poison(receiverName(left));
+      if (left?.type === 'identifier') poison(left.text);
     }
     for (const child of node.namedChildren) visit(child, nextInBranch);
   };
 
   visit(scopeNode, false);
 
-  // For class scopes, also poison any field assigned via `this.<field> = ...` inside
-  // constructors or methods of the class so runtime-mutated fields are not folded.
+  // For class scopes, also poison every field the class writes, by `this.<field> = ...` or by
+  // a simple name no variable hides, inside its constructors, methods and initializers, so
+  // runtime-mutated fields are not folded.
   if (scopeNode.type === 'class_declaration') {
-    const scanThisAssignments = (node: Parser.SyntaxNode): void => {
-      if (node !== scopeNode && node.type === 'class_declaration') return;
-      if (node.type === 'assignment_expression') {
-        const left = node.childForFieldName('left');
-        poison(left && receiverName(left));
-      }
-      for (const child of node.namedChildren) scanThisAssignments(child);
-    };
-    scanThisAssignments(scopeNode);
+    for (const name of classFieldWrites(scopeNode)) poison(name);
   }
 
   if (fallbackVars) {

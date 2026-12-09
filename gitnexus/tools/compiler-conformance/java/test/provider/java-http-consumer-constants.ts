@@ -208,6 +208,194 @@ interface NameRow {
   sent: string[];
 }
 
+// `endpoint = x;` assigns the field only when no local, parameter, lambda, catch, pattern or loop
+// variable named `endpoint` is in scope at that statement (JLS 6.4.1); `this.endpoint = x;` always
+// assigns the field. javac 21 is the oracle: the same statement on a `final` field is rejected
+// ("cannot assign a value to final variable") exactly in the rows that write the field, and
+// compiles in the rows where a variable hides it. A write to the field makes it no constant.
+const FIELD_MEMBERS = 'static final String BASE = "/api"; String endpoint = BASE + "/field";';
+const READ_FIELD = 'restTemplate.getForObject(this.endpoint, String.class);';
+
+const fieldRow = (
+  name: string,
+  statement: string,
+  expected: string[],
+  sent: string[],
+  params = '',
+): NameRow => ({
+  name,
+  members: FIELD_MEMBERS,
+  params,
+  body: `${statement} ${READ_FIELD}`,
+  expected,
+  sent,
+});
+
+const HIDDEN = ['http::GET::/api/field'];
+const WRITTEN: string[] = [];
+const FIELD_WRITE_ROWS: NameRow[] = [
+  fieldRow(
+    'a write to a local of the field name leaves the field constant',
+    'String endpoint = "/api/a"; endpoint = "/api/b";',
+    HIDDEN,
+    ['/api/field'],
+  ),
+  fieldRow(
+    'a write to a parameter of the field name leaves the field constant',
+    'endpoint = "/api/b";',
+    HIDDEN,
+    ['/api/field'],
+    ', String endpoint',
+  ),
+  fieldRow(
+    'a write to a lambda parameter of the field name leaves the field constant',
+    'java.util.function.Function<String, String> f = endpoint -> { endpoint = "/api/b"; return endpoint; };',
+    HIDDEN,
+    ['/api/field'],
+  ),
+  fieldRow(
+    'a write to a catch parameter of the field name leaves the field constant',
+    'try { throw new RuntimeException(); } catch (RuntimeException endpoint) { endpoint = null; }',
+    HIDDEN,
+    ['/api/field'],
+  ),
+  fieldRow(
+    'a write to a pattern variable of the field name leaves the field constant',
+    'Object o = "x"; if (o instanceof String endpoint) { endpoint = "/api/b"; }',
+    HIDDEN,
+    ['/api/field'],
+  ),
+  fieldRow(
+    'a write to a for variable of the field name leaves the field constant',
+    'for (String endpoint = "/api/a"; endpoint.length() < 7; endpoint = endpoint + "x") { }',
+    HIDDEN,
+    ['/api/field'],
+  ),
+  fieldRow(
+    'a write to an enhanced-for variable of the field name leaves the field constant',
+    'for (String endpoint : java.util.List.of("/api/each")) { endpoint = "/api/b"; }',
+    HIDDEN,
+    ['/api/field'],
+  ),
+  fieldRow(
+    'a write to a local of an inner block leaves the field constant',
+    '{ String endpoint = "/api/a"; endpoint = "/api/b"; }',
+    HIDDEN,
+    ['/api/field'],
+  ),
+  fieldRow(
+    'a write by the simple name with nothing hiding it writes the field',
+    'endpoint = "/api/b";',
+    WRITTEN,
+    ['/api/b'],
+  ),
+  fieldRow('a compound write by the simple name writes the field', 'endpoint += "/b";', WRITTEN, [
+    '/api/field/b',
+  ]),
+  fieldRow(
+    'this.x writes the field although a local hides the simple name',
+    'String endpoint = "/api/a"; this.endpoint = "/api/b";',
+    WRITTEN,
+    ['/api/b'],
+  ),
+  fieldRow(
+    'a pattern variable out of scope does not hide the field',
+    'Object o = "x"; if (o instanceof String endpoint) { } endpoint = "/api/b";',
+    WRITTEN,
+    ['/api/b'],
+  ),
+  fieldRow(
+    'a local declared after the write does not hide the field',
+    'endpoint = "/api/b"; String endpoint = "/api/a";',
+    WRITTEN,
+    ['/api/b'],
+  ),
+  fieldRow(
+    'a local of a closed block does not hide the field',
+    '{ String endpoint = "/api/a"; } endpoint = "/api/b";',
+    WRITTEN,
+    ['/api/b'],
+  ),
+  fieldRow(
+    'a for variable out of scope does not hide the field',
+    'for (String endpoint = "/api/a"; endpoint.isEmpty(); ) { } endpoint = "/api/b";',
+    WRITTEN,
+    ['/api/b'],
+  ),
+  fieldRow(
+    'a catch parameter out of scope does not hide the field',
+    'try { } catch (RuntimeException endpoint) { } endpoint = "/api/b";',
+    WRITTEN,
+    ['/api/b'],
+  ),
+  fieldRow(
+    'a write to a pattern variable in a conjunction leaves the field constant',
+    'Object o = "x"; if (o instanceof String endpoint && endpoint.length() > 0) { endpoint = "/api/b"; }',
+    HIDDEN,
+    ['/api/field'],
+  ),
+  fieldRow(
+    'a pattern variable of a negated condition does not hide the field in the then branch',
+    'Object o = "x"; if (!(o instanceof String endpoint)) { endpoint = "/api/b"; }',
+    WRITTEN,
+    ['/api/field'],
+  ),
+  fieldRow(
+    'a pattern variable of a disjunction does not hide the field in the then branch',
+    'Object o = "x"; if (o instanceof String endpoint || o == null) { endpoint = "/api/b"; }',
+    WRITTEN,
+    ['/api/b'],
+  ),
+  fieldRow(
+    'a loop variable does not hide the field in the iterable expression',
+    'for (String endpoint : java.util.List.of(endpoint = "/api/b")) { }',
+    WRITTEN,
+    ['/api/b'],
+  ),
+  {
+    name: 'a write to a record pattern variable of the field name leaves the field constant',
+    members: `${FIELD_MEMBERS} record P(int a, String b) {}`,
+    body: `Object o = new P(1, "x"); if (o instanceof P(int a, String endpoint)) { endpoint = "/api/b"; } ${READ_FIELD}`,
+    expected: HIDDEN,
+    sent: ['/api/field'],
+  },
+  {
+    name: 'a component of a nested record named like the field leaves the field constant',
+    members: `${FIELD_MEMBERS} record Q(String endpoint) {}`,
+    body: READ_FIELD,
+    expected: HIDDEN,
+    sent: ['/api/field'],
+  },
+  {
+    name: 'a write to a local of an instance initializer leaves the field constant',
+    members: `${FIELD_MEMBERS} { String endpoint = "/api/a"; endpoint = "/api/b"; }`,
+    body: READ_FIELD,
+    expected: HIDDEN,
+    sent: ['/api/field'],
+  },
+  {
+    name: 'a write to a local of a static initializer leaves the field constant',
+    members: `${FIELD_MEMBERS} static { String endpoint = "/api/a"; endpoint = "/api/b"; }`,
+    body: READ_FIELD,
+    expected: HIDDEN,
+    sent: ['/api/field'],
+  },
+  {
+    name: 'a write by the simple name in an instance initializer writes the field',
+    members: `${FIELD_MEMBERS} { endpoint = "/api/b"; }`,
+    body: READ_FIELD,
+    expected: WRITTEN,
+    sent: ['/api/b'],
+  },
+  {
+    name: 'this.x written in a method does not make a local of that name dynamic',
+    members: FIELD_MEMBERS,
+    body: 'String endpoint = BASE + "/local"; this.endpoint = "/api/b"; restTemplate.getForObject(endpoint, String.class); restTemplate.getForObject(this.endpoint, String.class);',
+    expected: ['http::GET::/api/local'],
+    sent: ['/api/local', '/api/b'],
+  },
+];
+
 const NAME_ROWS: NameRow[] = [
   {
     name: 'a final local hides a constant field',
@@ -338,6 +526,7 @@ const NAME_ROWS: NameRow[] = [
     expected: [], // javac sends /api/anon: refused, and never /api/outer
     sent: ['/api/anon'],
   },
+  ...FIELD_WRITE_ROWS,
 ];
 
 describe('Java HTTP consumer names follow the scope rules of the language (#1870)', () => {
