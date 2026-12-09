@@ -578,6 +578,75 @@ describe('barrier values observed by the recorder (#4424)', () => {
     );
   });
 
+  // `arr["1"]` names the slot the runtime stores the element in: the offset of a spread
+  // literal counts, and after a spread of unknown length any slot may hold it.
+  it.each([
+    [
+      'a spread literal after an element',
+      'const arr = [req.query, ...[data]];',
+      'arr["1"]',
+      warning,
+    ],
+    ['an element before the spread', 'const arr = [req.query, ...[data]];', 'arr["0"]', safe],
+    [
+      'a spread literal in a spread literal',
+      'const arr = [req.query, ...[req.query, ...[data]]];',
+      'arr["2"]',
+      warning,
+    ],
+    [
+      'a spread literal in the middle',
+      'const arr = [...[req.query, ...[data]], req.query];',
+      'arr["1"]',
+      warning,
+    ],
+    ['a hole before the spread', 'const arr = [, ...[data]];', 'arr["1"]', warning],
+    ['a hole before an element', 'const arr = [, data];', 'arr["1"]', warning],
+    [
+      'a spread of an array after an element',
+      'const list = [req.query, data]; const arr = [req.query, ...list];',
+      'arr["2"]',
+      warning,
+    ],
+    [
+      'a spread of an array at the start',
+      'const list = [req.query, data]; const arr = [...list];',
+      'arr["1"]',
+      warning,
+    ],
+    [
+      'an element after a spread of unknown length',
+      'const none = []; const arr = [...none, data];',
+      'arr["0"]',
+      warning,
+    ],
+    [
+      'an element after a spread of a conditional',
+      'const none = []; const arr = [...(flag ? [req.query] : none), data];',
+      'arr["0"]',
+      warning,
+    ],
+    [
+      'a conditional spread of the array that holds it',
+      'const list = [data]; const arr = [...(flag ? [] : list)];',
+      'arr["0"]',
+      warning,
+    ],
+    [
+      'a spread literal inside a literal that fills a slot',
+      'const box = { list: [req.query, ...[data]] };',
+      'box.list["1"]',
+      warning,
+    ],
+  ] as const)('reads the slot of an array literal: %s (#4424)', (_label, setup, slot, result) => {
+    check(
+      `const data = req.body; ${setup} if (!isValidText(data.host)) return; ${slot}.host = req.query; record(data.host);`,
+      nestedRequest,
+      result,
+      { mech: dataHostMech },
+    );
+  });
+
   // `{ ...req }` is a new object, but its `body` slot holds the same object as `req.body`.
   it.each([
     ['a spread of the container', 'touch({ ...req });', warning],

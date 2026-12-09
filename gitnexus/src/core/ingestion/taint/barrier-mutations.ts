@@ -15,8 +15,9 @@ interface AliasOrigins {
 interface AliasSource {
   use: string;
   path: BarrierPath;
-  targetProperty?: string;
+  targetProperty?: string | null;
   copiedExcept?: ReadonlySet<string>;
+  reaches?: boolean;
 }
 
 /** Reaching definition → paths to possible values within that object. */
@@ -47,6 +48,7 @@ function aliasOrigins(cfg: FunctionCfg, defUse: FunctionDefUse): AliasOrigins {
           path: access?.path ?? [],
           targetProperty: access?.targetProperty,
           copiedExcept: access?.copiedExcept && new Set(access.copiedExcept),
+          reaches: access?.reaches,
         })),
     );
   }
@@ -54,19 +56,25 @@ function aliasOrigins(cfg: FunctionCfg, defUse: FunctionDefUse): AliasOrigins {
   return origins;
 }
 
-function copiedValue(source: AliasSource, path: BarrierPath): BarrierPath | undefined {
+/** The paths in the source that a read of `path` through this alias may resolve to. */
+function copiedValues(source: AliasSource, path: BarrierPath): BarrierPath[] {
   const slot = path[0];
+  let rest = path;
   if (source.targetProperty !== undefined) {
-    if (slot !== null && slot !== source.targetProperty) return undefined;
-    return [...source.path, ...path.slice(1)];
-  }
-  // The new object owns its slots. Only reading a copied slot reaches a shared value.
-  if (
+    // Reading the target itself is not reading the value one of its slots holds.
+    if (slot === undefined) return [];
+    if (source.targetProperty !== null && slot !== null && slot !== source.targetProperty)
+      return [];
+    rest = path.slice(1);
+  } else if (
+    // The new object owns its slots. Only reading a copied slot reaches a shared value.
     source.copiedExcept &&
     (slot === undefined || (slot !== null && source.copiedExcept.has(slot)))
   )
-    return undefined;
-  return [...source.path, ...path];
+    return [];
+  if (!source.reaches) return [[...source.path, ...rest]];
+  // The value may lie any number of slots down, so any leading part of the read is the walk to it.
+  return Array.from({ length: rest.length + 1 }, (_, i) => [...source.path, ...rest.slice(i)]);
 }
 
 function traceValue(
@@ -89,8 +97,7 @@ function traceValue(
       paths.push(ref.path);
       values.set(def, paths);
       for (const source of origins.sources.get(def) ?? []) {
-        const path = copiedValue(source, ref.path);
-        if (path) stack.push({ use: source.use, path });
+        for (const path of copiedValues(source, ref.path)) stack.push({ use: source.use, path });
       }
     }
   }

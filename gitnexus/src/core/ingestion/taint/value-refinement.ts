@@ -31,8 +31,14 @@ export type BarrierPath = readonly (string | null)[];
 
 export interface BarrierAliasAccess {
   readonly path: BarrierPath;
-  /** A named slot of the target holds this value. */
-  readonly targetProperty?: string;
+  /** A slot of the target holds this value: the named one, or an unknown one when null. */
+  readonly targetProperty?: string | null;
+  /**
+   * The value is not the slot itself but lies at an unknown depth below it, or below the
+   * target when no slot is named: a wrapper literal, a call result. Any leading part of
+   * a read through the target may be the walk down to it.
+   */
+  readonly reaches?: true;
   /** Present for a shallow copy. Later initializers override the listed source slots. */
   readonly copiedExcept?: readonly string[];
 }

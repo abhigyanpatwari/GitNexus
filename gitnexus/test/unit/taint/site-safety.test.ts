@@ -94,6 +94,9 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
     { aliases: [[0, 0, { path: [42] }]] },
     { aliases: [[0, 0, { path: [], copiedExcept: 'host' }]] },
     { aliases: [[0, 0, { path: [], targetProperty: 42 }]] },
+    { aliases: [[0, 0, { path: [], reaches: false }]] },
+    { aliases: [[0, 0, { path: [], reaches: 1 }]] },
+    { aliases: [[0, 0, { path: [], targetProperty: null, copiedExcept: [] }]] },
     { writes: [{ binding: 0, end: -1 }] },
     { writes: [{ binding: 0, end: 1, property: 42 }] },
     { writes: [{ binding: 0, end: 1, property: 'body', tail: [false] }] },
@@ -108,6 +111,19 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
     if (!stmt) throw new Error('missing statement');
     Object.assign(stmt, { refinement: { barrier } });
     expect(hasTaintSafeSites(cfg)).toBe(false);
+  });
+
+  it.each([
+    { path: [], targetProperty: null },
+    { path: ['body'], targetProperty: null, reaches: true },
+    { path: [], targetProperty: 'host', reaches: true },
+    { path: [null], reaches: true },
+  ])('accepts the alias access %j', (access) => {
+    const cfg = cfgOf('function f(req) { const other = req; }');
+    const stmt = cfg.blocks.flatMap((block) => block.statements ?? []).find((s) => !s.sites);
+    if (!stmt) throw new Error('missing statement');
+    Object.assign(stmt, { refinement: { barrier: { aliases: [[0, 0, access]] } } });
+    expect(hasTaintSafeSites(cfg)).toBe(true);
   });
 
   // `Array.prototype.every` skips holes, so a sparse list would pass while its

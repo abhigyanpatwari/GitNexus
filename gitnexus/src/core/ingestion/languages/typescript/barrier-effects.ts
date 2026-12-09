@@ -120,10 +120,14 @@ function assignWrites(args: Generator<SyntaxNode>, operands: Operands, add: Reco
 
 const SHORT_CIRCUIT_OPERATORS = new Set(['||', '&&', '??']);
 
-/** An operand an argument hands to the callee. A copied one reaches the callee as a shallow copy. */
+/**
+ * An operand an argument hands to the callee. A copied one reaches the callee as a shallow
+ * copy. A nested one lies inside a container the argument builds, not at its top.
+ */
 interface PassedOperand {
   node: SyntaxNode;
   copied: boolean;
+  nested: boolean;
 }
 
 /**
@@ -136,20 +140,23 @@ interface PassedOperand {
  */
 function passedOperands(arg: SyntaxNode | null): PassedOperand[] {
   const out: PassedOperand[] = [];
-  collectPassed(arg, false, out);
+  collectPassed(arg, { copied: false, nested: false }, out);
   return out;
 }
 
-function collectPassed(arg: SyntaxNode | null, copied: boolean, out: PassedOperand[]): void {
+type PassedContext = Pick<PassedOperand, 'copied' | 'nested'>;
+
+function collectPassed(arg: SyntaxNode | null, context: PassedContext, out: PassedOperand[]): void {
   const value = unwrap(arg);
   switch (value?.type) {
     case 'identifier':
     case 'member_expression':
     case 'subscript_expression':
-      out.push({ node: value, copied });
+      out.push({ node: value, ...context });
       break;
     case 'spread_element':
-      collectPassed(value.namedChild(0), copied, out);
+      // The elements of a spread operand, not the operand itself, reach the callee.
+      collectPassed(value.namedChild(0), { ...context, nested: true }, out);
       break;
     case 'object':
       for (const entry of value.namedChildren) collectObjectEntry(entry, out);
@@ -158,26 +165,29 @@ function collectPassed(arg: SyntaxNode | null, copied: boolean, out: PassedOpera
       for (const element of value.namedChildren) collectArrayElement(element, out);
       break;
     case 'ternary_expression':
-      collectPassed(value.childForFieldName('consequence'), copied, out);
-      collectPassed(value.childForFieldName('alternative'), copied, out);
+      collectPassed(value.childForFieldName('consequence'), context, out);
+      collectPassed(value.childForFieldName('alternative'), context, out);
       break;
     case 'binary_expression':
       if (SHORT_CIRCUIT_OPERATORS.has(value.childForFieldName('operator')?.type ?? '')) {
-        collectPassed(value.childForFieldName('left'), copied, out);
-        collectPassed(value.childForFieldName('right'), copied, out);
+        collectPassed(value.childForFieldName('left'), context, out);
+        collectPassed(value.childForFieldName('right'), context, out);
       }
   }
 }
 
 function collectArrayElement(element: SyntaxNode, out: PassedOperand[]): void {
-  if (element.type === 'spread_element') collectPassed(element.namedChild(0), true, out);
-  else collectPassed(element, false, out);
+  if (element.type === 'spread_element')
+    collectPassed(element.namedChild(0), { copied: true, nested: true }, out);
+  else collectPassed(element, { copied: false, nested: true }, out);
 }
 
 function collectObjectEntry(entry: SyntaxNode, out: PassedOperand[]): void {
-  if (entry.type === 'pair') collectPassed(entry.childForFieldName('value'), false, out);
-  else if (entry.type === 'shorthand_property_identifier') out.push({ node: entry, copied: false });
-  else if (entry.type === 'spread_element') collectPassed(entry.namedChild(0), true, out);
+  const inside = { copied: false, nested: true };
+  if (entry.type === 'pair') collectPassed(entry.childForFieldName('value'), inside, out);
+  else if (entry.type === 'shorthand_property_identifier') out.push({ node: entry, ...inside });
+  else if (entry.type === 'spread_element')
+    collectPassed(entry.namedChild(0), { copied: true, nested: true }, out);
 }
 
 function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): void {
@@ -334,24 +344,45 @@ function literalEntries(literal: SyntaxNode): FreshEntry[] {
   });
 }
 
+/** Record that `slot` of the target holds the operand, or something that lies below it. */
+function operandAlias(
+  target: number,
+  slot: string | null,
+  operand: PassedOperand,
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  const source = targetOf(operand.node, operands);
+  if (!source) return;
+  // A container or a copy holds the operand at a depth this record cannot name.
+  const exact = !operand.nested && !operand.copied;
+  aliases.push([
+    target,
+    source.binding,
+    { path: source.path, targetProperty: slot, ...(!exact && { reaches: true as const }) },
+  ]);
+}
+
 /**
- * Where the value of one slot comes from. A value that is not itself a path may still
- * hold paths: `{ wrap: { data } }`, `flag ? a : b`. Each of those can be reached through
- * the slot, so the slot is recorded as holding every one of them.
+ * Where the value of one slot comes from; a null name stands for a slot that cannot be
+ * named. A value that is not itself a path may still hold paths: `{ wrap: { data } }`,
+ * `flag ? a : b`. Each of those can be reached through the slot, so the slot is recorded
+ * as holding every one of them.
  */
 function slotAliases(
   target: number,
-  name: string,
+  name: string | null,
   value: SyntaxNode,
   operands: Operands,
   aliases: BarrierAlias[],
 ): void {
   const direct = targetOf(value, operands);
-  const sources = direct
-    ? [direct]
-    : passedOperands(value).flatMap((operand) => targetOf(operand.node, operands) ?? []);
-  for (const source of sources)
-    aliases.push([target, source.binding, { path: source.path, targetProperty: name }]);
+  if (direct) {
+    aliases.push([target, direct.binding, { path: direct.path, targetProperty: name }]);
+    return;
+  }
+  for (const operand of passedOperands(value))
+    operandAlias(target, name, operand, operands, aliases);
 }
 
 /** Whether the call is `Object.assign(...)` on the global object. */
@@ -388,27 +419,76 @@ function freshObjectEntries(
   return entries;
 }
 
-/** An array literal holds its elements themselves: `[a]` makes slot 0 the object `a` names. */
+/** The element after the ones before it: `start` when it is known, undefined once an earlier spread's length is not. */
+type NextIndex = number | undefined;
+
+/**
+ * `...source` in an array literal: element j of the source lands at `start + j` of the
+ * target. At the very start that is the source's own slot, anywhere else the offset is
+ * not worth following and any slot of the target may hold any element.
+ */
+function spreadAliases(
+  target: number,
+  operand: SyntaxNode | null,
+  start: NextIndex,
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  for (const held of passedOperands(operand)) {
+    const source = targetOf(held.node, operands);
+    if (!source) continue;
+    if (held.nested || held.copied)
+      aliases.push([
+        target,
+        source.binding,
+        { path: source.path, targetProperty: null, reaches: true },
+      ]);
+    else
+      aliases.push([
+        target,
+        source.binding,
+        start === 0
+          ? { path: source.path, copiedExcept: [] }
+          : { path: [...source.path, null], targetProperty: null },
+      ]);
+  }
+}
+
+/**
+ * An array literal holds its elements themselves: `[a]` makes slot 0 the object `a` names.
+ * A hole takes an index, a spread of a literal contributes its elements in place, and
+ * after any other spread the index of the next element is unknown.
+ */
 function arrayAliases(
   target: number,
   literal: SyntaxNode,
   operands: Operands,
   aliases: BarrierAlias[],
-): void {
-  const elements = literal.namedChildren.filter((element) => element.type !== 'comment');
-  for (const [index, element] of elements.entries()) {
-    const spread = element.type === 'spread_element';
-    const operand = spread ? unwrap(element.namedChild(0)) : element;
-    if (spread && operand?.type === 'array') {
-      arrayAliases(target, operand, operands, aliases);
+  start: NextIndex = 0,
+): NextIndex {
+  let index = start;
+  let pending = false;
+  for (const element of literal.children) {
+    if (element.type === ',') {
+      if (!pending && index !== undefined) index++;
+      pending = false;
       continue;
     }
-    // Any index read resolves to every element, so the name only has to be a slot.
-    if (spread) {
-      const source = targetOf(operand, operands);
-      if (source) aliases.push([target, source.binding, { path: source.path, copiedExcept: [] }]);
-    } else slotAliases(target, String(index), element, operands, aliases);
+    if (!element.isNamed || element.type === 'comment') continue;
+    pending = true;
+    if (element.type !== 'spread_element') {
+      slotAliases(target, index === undefined ? null : String(index), element, operands, aliases);
+      if (index !== undefined) index++;
+      continue;
+    }
+    const spread = unwrap(element.namedChildren.find((child) => !child.isExtra) ?? null);
+    if (spread?.type === 'array') index = arrayAliases(target, spread, operands, aliases, index);
+    else {
+      spreadAliases(target, spread, index, operands, aliases);
+      index = undefined;
+    }
   }
+  return index;
 }
 
 function collectAliases(
