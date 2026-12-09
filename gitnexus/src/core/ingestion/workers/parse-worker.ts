@@ -1612,6 +1612,7 @@ const processFileGroupFiles = (
 
     // Per-language source-text transform (e.g., UE macro stripping for C++).
     // Length-preserving — see LanguageProvider.preprocessSource contract.
+    const originalContent = parseContent;
     parseContent =
       getProvider(language).preprocessSource?.(parseContent, file.path) ?? parseContent;
 
@@ -1690,7 +1691,11 @@ const processFileGroupFiles = (
         reportWarning(message);
       },
       tree,
-      { sourceKind: scopeSourceKind, parseContext: file.parseContext },
+      {
+        sourceKind: scopeSourceKind,
+        parseContext: file.parseContext,
+        originalText: originalContent,
+      },
       notebookSegments,
       lineOffset,
       scriptLanguage,
