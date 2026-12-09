@@ -902,6 +902,36 @@ export async function ensureHeap(
   );
 }
 
+function applyRespawnExit(
+  childExit: RespawnExit,
+  oomGuidance: string,
+  options: { cleanForwardedTermination?: boolean },
+): void {
+  if (childExit.forwardedSignal !== undefined) {
+    process.exitCode = forwardedSignalExitCode(
+      childExit.forwardedSignal,
+      options.cleanForwardedTermination === true,
+    );
+    return;
+  }
+  if (childExit.status !== 0 || childExit.signal) {
+    if (childProcessLikelyOom(childExit)) {
+      cliError(oomGuidance, { recoveryHint: 'heap-oom-respawn' });
+    } else if (childProcessLikelyNativeAbort(childExit)) {
+      cliError(
+        `  Analysis aborted in a native worker or native binding path.\n` +
+          `  Try one of these recovery paths:\n` +
+          `    npm uninstall -g gitnexus && npm install -g gitnexus@latest (rebuilds native bindings)\n` +
+          `    Use Node 22 LTS if you are on a newer non-LTS runtime.\n`,
+        { recoveryHint: 'native-worker-abort' },
+      );
+    }
+    const status =
+      typeof childExit.status === 'number' && childExit.status !== 0 ? childExit.status : 1;
+    process.exitCode = status;
+  }
+}
+
 /** Run the analyze child with the given heap flags and map its exit onto this process. */
 async function respawnWithHeap(
   heapFlag: string | undefined,
@@ -965,29 +995,7 @@ async function respawnWithHeap(
       { type: 'continue-analysis', writerPid: childExit.writerPid, prepared: childExit.prepared },
     );
   }
-  if (childExit.forwardedSignal !== undefined) {
-    process.exitCode = forwardedSignalExitCode(
-      childExit.forwardedSignal,
-      options.cleanForwardedTermination === true,
-    );
-    return true;
-  }
-  if (childExit.status !== 0 || childExit.signal) {
-    if (childProcessLikelyOom(childExit)) {
-      cliError(oomGuidance, { recoveryHint: 'heap-oom-respawn' });
-    } else if (childProcessLikelyNativeAbort(childExit)) {
-      cliError(
-        `  Analysis aborted in a native worker or native binding path.\n` +
-          `  Try one of these recovery paths:\n` +
-          `    npm uninstall -g gitnexus && npm install -g gitnexus@latest (rebuilds native bindings)\n` +
-          `    Use Node 22 LTS if you are on a newer non-LTS runtime.\n`,
-        { recoveryHint: 'native-worker-abort' },
-      );
-    }
-    const status =
-      typeof childExit.status === 'number' && childExit.status !== 0 ? childExit.status : 1;
-    process.exitCode = status;
-  }
+  applyRespawnExit(childExit, oomGuidance, options);
   return true;
 }
 
