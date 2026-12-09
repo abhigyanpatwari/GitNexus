@@ -20,6 +20,7 @@
  */
 
 import {
+  EdgeConfidence,
   SupportedLanguages,
   type ParsedFile,
   type ReferenceSite,
@@ -379,7 +380,7 @@ function phpEmitUnresolvedReceiverEdges(
         sourceId: callerGraphId,
         targetId: tgtGraphId,
         type: 'CALLS',
-        confidence: 0.6,
+        confidence: EdgeConfidence.uniqueMethodNameFallback,
         reason: 'php-unresolved-receiver-fallback',
       });
       emitted++;

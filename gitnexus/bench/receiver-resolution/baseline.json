@@ -73,7 +73,7 @@
       "nonNullAssert": "N/A",
       "awaitParen": "RESOLVES",
       "explicitTypeArgs": "N/A",
-      "indexElement": "VISIBLE-GAP",
+      "indexElement": "RESOLVES",
       "fieldReceiverCall": "RESOLVES",
       "decoratedReceiverBase": "N/A",
       "decoratedFieldType": "N/A"
@@ -202,38 +202,38 @@
     }
   },
   "countArm": {
-    "callDrops": 252,
-    "totalDropsAllKinds": 343,
+    "callDrops": 279,
+    "totalDropsAllKinds": 404,
     "bySiteKind": {
-      "call": 252,
-      "read": 91
+      "call": 279,
+      "read": 125
     },
     "callDropsByExtension": {
+      ".go": 80,
       ".java": 63,
-      ".go": 61,
       ".py": 25,
       ".ts": 25,
+      ".php": 21,
       ".R": 21,
-      ".php": 19,
       ".zig": 10,
       ".kt": 8,
+      ".js": 7,
       ".tsx": 6,
       ".rs": 6,
       ".cs": 5,
-      ".js": 1,
       ".swift": 1,
       ".dart": 1
     },
     "callDropsByShape": {
-      "chain-unwrap": 71,
+      "chain-unwrap": 98,
       "chain-field": 64,
       "no-chain": 47,
       "<<unclassified>>": 36,
       "chain-call": 34
     },
     "callDropsByOrigin": {
-      "in-program": 121,
-      "unknown": 84,
+      "in-program": 145,
+      "unknown": 87,
       "<<unclassified>>": 25,
       "external": 22
     }

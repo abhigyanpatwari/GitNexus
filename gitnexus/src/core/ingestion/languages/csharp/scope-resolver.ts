@@ -46,6 +46,7 @@ import {
   type CsharpResolveContext,
 } from './index.js';
 import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
+import { csharpIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
 import { unwrapCsharpElementType, validateCsharpIndexElement } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
@@ -152,6 +153,8 @@ const csharpScopeResolver: ScopeResolver = {
     indexCsharpIndexerBases(files, indexes.scopeTree);
     indexCsharpStaticValues(files, indexes.scopeTree);
   },
+
+  isBareConstructorCandidatePlausible: csharpIsGlobalNameFallbackPlausible,
 
   // The inheritance pre-pass runs before those siblings exist, so a base
   // declared in another file of the SAME named namespace binds here. Exact
