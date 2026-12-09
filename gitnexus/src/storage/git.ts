@@ -949,7 +949,6 @@ export interface FileDiff {
   filePath: string;
   /** Decoded pre-rename path; either side can identify a source-file change. */
   oldFilePath?: string;
-  /** Hunks in the new file's line space. */
   hunks: DiffHunk[];
 }
 
