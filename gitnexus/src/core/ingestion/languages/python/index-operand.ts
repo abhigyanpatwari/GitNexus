@@ -1,6 +1,9 @@
 import type { IndexOperand } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
+import { pythonMemberDisplays } from './index-displays.js';
+type MemberDisplay = ReturnType<typeof pythonMemberDisplays>;
+
 const NON_SEQUENCE_KEYS = new Set([
   'none',
   'ellipsis',
@@ -42,17 +45,29 @@ function receiverStatement(subscript: SyntaxNode): SyntaxNode | undefined {
   return undefined;
 }
 
-function precedingAssignment(subscript: SyntaxNode, name: string): SyntaxNode | undefined {
-  // A later assignment or call can replace the value. Only use an assignment
-  // immediately preceding the statement which starts with this subscript.
+function immediateAssignment(subscript: SyntaxNode): SyntaxNode | undefined {
   const previous = receiverStatement(subscript)?.previousNamedSibling;
-  if (previous?.type !== 'expression_statement') return undefined;
+  if (previous?.type !== 'expression_statement') return;
   const assignment = previous.firstNamedChild;
-  if (assignment?.type !== 'assignment') return undefined;
-  const left = assignment.childForFieldName('left');
-  if (left?.type === 'identifier' && left.text === name) {
+  if (assignment?.type === 'assignment') return assignment;
+}
+
+function precedingAssignment(subscript: SyntaxNode, name: string): SyntaxNode | undefined {
+  const assignment = immediateAssignment(subscript);
+  const left = assignment?.childForFieldName('left');
+  if (left?.type === 'identifier' && left.text === name)
     return assignment.childForFieldName('right') ?? undefined;
-  }
+}
+
+function constructedMember(
+  subscript: SyntaxNode,
+  displays?: MemberDisplay,
+): SyntaxNode | undefined {
+  if (!displays) return;
+  const receiver = subscript.childForFieldName('value');
+  if (receiver?.type !== 'attribute' && receiver?.type !== 'call') return;
+  const assignment = immediateAssignment(subscript);
+  if (assignment) return displays(receiver, assignment);
 }
 
 function precedingSequenceDisplay(subscript: SyntaxNode, name: string): SyntaxNode | undefined {
@@ -68,9 +83,9 @@ function unhashableDisplay(key: SyntaxNode): boolean {
   );
 }
 
-function rejectsDictionaryKey(subscript: SyntaxNode): boolean {
+function rejectsDictionaryKey(subscript: SyntaxNode, displays?: MemberDisplay): boolean {
   if (!subscript.childrenForFieldName('subscript').some(unhashableDisplay)) return false;
-  const receiver = subscript.childForFieldName('value');
+  const receiver = constructedMember(subscript, displays) ?? subscript.childForFieldName('value');
   const display =
     receiver?.type === 'identifier' ? precedingAssignment(subscript, receiver.text) : receiver;
   return display?.type === 'dictionary' || display?.type === 'dictionary_comprehension';
@@ -91,8 +106,11 @@ function nestedSequenceDisplay(subscript: SyntaxNode): SyntaxNode | undefined {
 }
 
 /** A concrete list or tuple display cannot override __getitem__. An annotation can. */
-function concreteSequenceReceiver(subscript: SyntaxNode): SyntaxNode | undefined {
-  const receiver = subscript.childForFieldName('value');
+function concreteSequenceReceiver(
+  subscript: SyntaxNode,
+  displays?: MemberDisplay,
+): SyntaxNode | undefined {
+  const receiver = constructedMember(subscript, displays) ?? subscript.childForFieldName('value');
   if (SEQUENCE_DISPLAYS.has(receiver?.type)) return receiver;
   if (receiver?.type === 'identifier') return precedingSequenceDisplay(subscript, receiver.text);
   if (receiver?.type === 'subscript') return nestedSequenceDisplay(receiver);
@@ -111,17 +129,27 @@ function nonIntegralNumber(node: SyntaxNode): boolean {
   return node.type === 'float' || (node.type === 'integer' && /j$/i.test(node.text));
 }
 
-export function pythonSubscriptSelectsElement(subscript: SyntaxNode): boolean | IndexOperand {
+export function pythonSubscriptSelectsElement(
+  subscript: SyntaxNode,
+  displays?: MemberDisplay,
+): boolean | IndexOperand {
   let key = subscript.childForFieldName('subscript');
   while (key?.type === 'parenthesized_expression')
     key = key.namedChildren.find((child) => !child.isExtra) ?? null;
   if (key === null) return true;
   // A comma constructs a tuple key, even with one item. A slice returns a
   // sequence, so a member of its element cannot be attributed to that slice.
-  if (rejectsDictionaryKey(subscript)) return { kind: 'rejected' };
+  if (rejectsDictionaryKey(subscript, displays)) return { kind: 'rejected' };
   const tupleKey = subscript.children.some((child) => child.type === ',');
   if (!tupleKey && !invalidSequenceKey(key)) return true;
-  if (!concreteSequenceReceiver(subscript)) return true;
+  if (!concreteSequenceReceiver(subscript, displays)) return true;
   if (!tupleKey && key.type === 'slice') return false;
   return { kind: 'rejected' };
+}
+
+export function pythonIndexOperandForFile(
+  root: SyntaxNode,
+): (subscript: SyntaxNode) => boolean | IndexOperand {
+  const displays = pythonMemberDisplays(root);
+  return (subscript) => pythonSubscriptSelectsElement(subscript, displays);
 }
