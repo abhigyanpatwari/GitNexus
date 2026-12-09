@@ -216,7 +216,9 @@ function rejectsFrameworkKey(key: string | undefined, via: IndexRoute): boolean 
 function incompatibleArrayKey(operand: string | undefined, via: IndexRoute): boolean {
   if (!operand) return false;
   return (
-    NON_INTEGRAL_ARRAY_INDEX_TYPES.has(operand) ||
+    NON_INTEGRAL_ARRAY_INDEX_TYPES.has(
+      via.operand?.kind === 'literal' ? operand.split(':', 1)[0] : operand,
+    ) ||
     operand === '<lambda>' ||
     operand.endsWith('*') ||
     excludesCsharpPrimitiveConversion(via, (scope) => namespaceTiers(via, scope))

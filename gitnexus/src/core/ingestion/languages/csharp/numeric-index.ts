@@ -51,6 +51,26 @@ function integerOperand(text: string, negative: boolean): string | undefined {
   return `${type}:${negative ? -value : value}`;
 }
 
+/** An underflowed float is also a zero constant. For decimal, a negative
+ * exponent may round to zero under the 28-digit scale; leave it open. */
+function realIndexType(spelling: string): string {
+  const clean = spelling.replaceAll('_', '').toLowerCase();
+  const suffix = clean.at(-1),
+    digits = clean.replace(/[fmd]$/, '');
+  if (suffix === 'm') {
+    const [digitsOnly, exponent] = digits.split('e');
+    if (!/[1-9]/.test(digitsOnly)) return 'decimal:0';
+    if (!exponent && /[1-9]/.test(digitsOnly.replace('.', '').slice(0, 27)))
+      return 'decimal:nonzero';
+    return 'decimal';
+  }
+  const value = Number(digits);
+  const number = suffix === 'f' ? Math.fround(value) : value;
+  const type = suffix === 'f' ? 'float' : 'double';
+  if (Number.isFinite(number)) return type + (number === 0 ? ':0' : ':nonzero');
+  return type;
+}
+
 /** Preserve constant values separately from the types of lexical variables. */
 export function numericIndexOperand(node: SyntaxNode): string | undefined {
   let negative = false;
@@ -61,10 +81,7 @@ export function numericIndexOperand(node: SyntaxNode): string | undefined {
     node = node.lastNamedChild;
   }
   if (node.type === 'integer_literal') return integerOperand(node.text, negative);
-  if (node.type !== 'real_literal') return;
-  const suffix = node.text.at(-1)?.toLowerCase();
-  if (suffix === 'f') return 'float';
-  return suffix === 'm' ? 'decimal' : 'double';
+  if (node.type === 'real_literal') return realIndexType(node.text);
 }
 
 export function incompatibleNumericKey(

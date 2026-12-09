@@ -238,7 +238,9 @@ export function incompatibleCsharpDeclaredKey(
   )
     return false;
   if (
-    ['bool', 'string', 'object', 'null', '<lambda>', '<range>', '<from-end>'].includes(source) ||
+    ['bool', 'char', 'string', 'object', 'null', '<lambda>', '<range>', '<from-end>'].includes(
+      source,
+    ) ||
     source.endsWith('*')
   )
     return true;
@@ -247,6 +249,7 @@ export function incompatibleCsharpDeclaredKey(
   // Numeric constants equal to zero convert to every enum, including 0L and 0.0.
   if (target.type === 'Struct' || ctx.operandBinding?.source === 'parameter-annotation')
     return true;
+  if (literal === 'nonzero') return true;
   return literal !== undefined && /^-?\d+$/u.test(literal) && BigInt(literal) !== 0n;
 }
 
