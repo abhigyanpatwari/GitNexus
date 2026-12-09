@@ -84,8 +84,12 @@ function simpleCondition(statement: SyntaxNode): boolean {
 /** A spread literal supplies its elements in positional order. */
 function* argumentsInOrder(args: SyntaxNode[]): Generator<SyntaxNode> {
   for (const arg of args) {
-    const inner = arg.type === 'spread_element' ? unwrap(arg.namedChild(0)) : null;
-    if (inner?.type === 'array') yield* argumentsInOrder(inner.namedChildren);
+    const inner =
+      arg.type === 'spread_element'
+        ? unwrap(arg.namedChildren.find((child) => !child.isExtra) ?? null)
+        : null;
+    if (inner?.type === 'array')
+      yield* argumentsInOrder(inner.namedChildren.filter((c) => !c.isExtra));
     else yield arg;
   }
 }
@@ -106,10 +110,27 @@ function assignedKeys(source: SyntaxNode, operands: Operands): string[] | undefi
   return keys;
 }
 
-function assignWrites(args: Generator<SyntaxNode>, operands: Operands, add: RecordWrite): void {
-  const target = unwrap(args.next().value ?? null);
-  if (!target) return;
-  for (const source of args) {
+const ASSIGN_TARGET_TYPES = new Set([
+  'identifier',
+  'member_expression',
+  'subscript_expression',
+  'object',
+  'array',
+]);
+
+/**
+ * Whether `Object.assign` writes to a target this record can name: a path, or a new
+ * literal whose own slots are the only ones written. A spread in first place may supply
+ * the target itself, and a conditional or a call result may stand for any of several objects.
+ */
+function assignTargetKnown(args: SyntaxNode[]): boolean {
+  const target = unwrap(args[0] ?? null);
+  return target !== null && ASSIGN_TARGET_TYPES.has(target.type);
+}
+
+function assignWrites(args: SyntaxNode[], operands: Operands, add: RecordWrite): void {
+  const [target, ...sources] = args;
+  for (const source of sources) {
     const keys = assignedKeys(source, operands);
     if (!keys) {
       add(target, [null]);
@@ -196,7 +217,7 @@ function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): voi
     node.childForFieldName('function') ?? node.childForFieldName('constructor'),
   );
   const receiver = callee && unwrap(callee.childForFieldName('object'));
-  const args = argumentsInOrder(callArguments(node));
+  const args = [...argumentsInOrder(callArguments(node))];
   if (
     callee &&
     receiver?.type === 'identifier' &&
@@ -205,7 +226,8 @@ function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): voi
   ) {
     const method = callee.childForFieldName('property')?.text;
     if (method === 'freeze') return;
-    if (method === 'assign') {
+    // Any other target is handled like the callee of an unknown call, below.
+    if (method === 'assign' && assignTargetKnown(args)) {
       assignWrites(args, operands, add);
       return;
     }

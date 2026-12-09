@@ -613,6 +613,66 @@ describe('barrier values observed by the recorder (#4424)', () => {
     },
   );
 
+  // `Object.assign` writes to its first argument. A spread the code cannot read may
+  // supply that argument, or leave the next one in its place.
+  const patch = '{ host: req.query }';
+  it.each([
+    [
+      'a spread of a local array',
+      'const list = [data, ' + patch + '];',
+      'Object.assign(...list);',
+      warning,
+    ],
+    [
+      'a spread then a source',
+      'const list = [data];',
+      `Object.assign(...list, ${patch});`,
+      warning,
+    ],
+    [
+      'a spread in a spread literal',
+      'const list = [data];',
+      `Object.assign(...[...list], ${patch});`,
+      warning,
+    ],
+    [
+      'an empty spread before the target',
+      'const none = [];',
+      `Object.assign(...none, data, ${patch});`,
+      warning,
+    ],
+    [
+      'a spread of a conditional',
+      'const list = [data];',
+      `Object.assign(...(flag ? [] : list), ${patch});`,
+      warning,
+    ],
+    ['a comment in a spread literal', '', `Object.assign(...[/* c */ data, ${patch}]);`, warning],
+    [
+      'a conditional target',
+      'const other = { host: "o" };',
+      `Object.assign(flag ? other : data, ${patch});`,
+      warning,
+    ],
+    [
+      'a call result as target',
+      'const id = (v) => v;',
+      `Object.assign(id(data), ${patch});`,
+      warning,
+    ],
+    ['a computed method name', '', `Object["assign"](data, ${patch});`, warning],
+    ['a spread that is only read', '', `Object.assign({ host: "x" }, ...[data]);`, safe],
+    ['a target that is only written', 'const t = {};', 'Object.assign(t, data);', safe],
+    ['a spread after a fresh target', 'const list = [data];', 'Object.assign({}, ...list);', safe],
+  ] as const)('sees Object.assign write through %s (#4424)', (_label, setup, call, result) => {
+    check(
+      `const data = req.body; ${setup} if (!isValidText(data.host)) return; ${call} record(data.host);`,
+      nestedRequest,
+      result,
+      { mech: dataHostMech },
+    );
+  });
+
   // The same bodies as the rows that report a string member, with an object member.
   it.each([
     ['a spread of the checked object', 'touch({ ...data });'],
