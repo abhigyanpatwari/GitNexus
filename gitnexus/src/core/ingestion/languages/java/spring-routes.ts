@@ -110,10 +110,12 @@ function springMethodContexts(root: Parser.SyntaxNode) {
     const prefix = ingestionPrefix(mapping.prefix);
     if (prefix === null) return null;
     // A folded empty path can only create a new graph edge if its persisted
-    // spelling is one of the patterns the type actually declares.
+    // spelling is one of the patterns the type actually declares. The route
+    // is persisted under its normalized path, so each declared pattern is
+    // compared in that spelling: `"/api/"` and `"api"` both name `/api`.
     const identity = normalizeExtractedRoutePath('', prefix);
     const represented = mapping.prefix?.paths.some(
-      (path) => (path.startsWith('/') ? path : `/${path}`) === identity,
+      (path) => normalizeExtractedRoutePath('', path) === identity,
     );
     return {
       prefix,

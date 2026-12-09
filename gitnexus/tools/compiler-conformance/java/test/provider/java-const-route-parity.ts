@@ -358,6 +358,37 @@ public class RootController {
     assert.deepEqual(ingestionRoutes(constant), ingestionRoutes(literal));
   });
 
+  // Spring combines a class prefix and a method path by their text (`AntPathMatcher.combine`): the
+  // value of a constant is the text its initializer holds (JLS 4.12.4, 13.1), so an annotation
+  // written `@GetMapping(ApiPaths.ROOT)` carries the very value `@GetMapping("")` does. javac 21
+  // reads both values back from the class files (see the run recorded with this change). A prefix
+  // spelled with a trailing slash names the same route node, `/api`, as one without.
+  const PREFIXES: [string, string][] = [
+    ['a prefix', '"/api"'],
+    ['a prefix with a trailing slash', '"/api/"'],
+    ['a prefix without a leading slash', '"api"'],
+    ['a prefix with a doubled slash', '"/api//"'],
+    ['an array of two spellings of one prefix', '{"/api/", "api"}'],
+  ];
+  for (const [label, prefix] of PREFIXES) {
+    it(`links an empty constant like an empty literal under ${label}`, async () => {
+      const controller = (mapping: string): string => `package com.example;
+import com.example.ApiPaths;
+@RequestMapping(${prefix})
+public class RootController {
+  @GetMapping(${mapping})
+  public void root() {}
+}`;
+      const literal = { [CTL]: controller('""') };
+      const constant = { [CONSTS]: ROOT_CONSTS, [CTL]: controller('ApiPaths.ROOT') };
+
+      // Premise: the literal spelling emits the route on each side.
+      assert.deepEqual(ingestionRoutes(literal), ['GET /api']);
+      assert.deepEqual(ingestionRoutes(constant), ingestionRoutes(literal));
+      assert.deepEqual(await groupProviders(constant), await groupProviders(literal));
+    });
+  }
+
   it('emits the same route on both sides', async () => {
     // Both sides give the class prefix itself for an empty method path, as
     // Spring serves it. The group side used to append a `/` here (#4476).
