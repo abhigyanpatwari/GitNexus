@@ -115,6 +115,26 @@ describe('C# ordinary method applicability', () => {
   });
 });
 
+describe.each([
+  ['ExplicitValid', ['Bare', 'Self', 'Base', 'Peer', 'Conditional', 'Qualified']],
+  ['ExplicitInvalid', ['Constraint', 'Arity', 'NonGeneric']],
+] as const)('C# explicit method type arguments in %s', (source, callers) => {
+  const result = useFixture('csharp-' + source, { 'Generic.cs': fixture(source) });
+  it.each([...callers])('%s retains a reason for unproven type arguments', (caller) => {
+    const calls = getRelationships(result(), 'CALLS').filter((edge) => edge.source === caller);
+    expect(calls).toEqual([]);
+    const outcomes = result().resolutionOutcomes?.filter(
+      (outcome) => outcome.kind === 'suppressed' && outcome.callerId?.includes('.' + caller + '#'),
+    );
+    expect(outcomes).toEqual([
+      expect.objectContaining({
+        reason: 'overload-unknown',
+        detail: 'csharp-explicit-type-arguments',
+      }),
+    ]);
+  });
+});
+
 describe('C# enum arguments from const locals', () => {
   const valid = useFixture('csharp-enum-zero', { 'Calls.cs': fixture('EnumZero') });
   const invalid = useFixture('csharp-enum-invalid', { 'Calls.cs': fixture('EnumInvalid') });

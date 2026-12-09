@@ -304,6 +304,7 @@ import type {
   TypeRef,
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
+import type { ResolutionOutcomeRecorder } from '../resolution-outcome.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
 import { LanguageProvider } from '../../language-provider.js';
 import { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -2531,6 +2532,8 @@ export interface ScopeResolver {
       readonly resolutionConfig?: unknown;
       /** Observe the source declaration at the provider's actual decision,
        * before runtime target expansion or graph edge deduplication. */
+      /** Record source calls recognized by the provider but absent from ordinary lookup. */
+      readonly recordResolutionOutcome?: ResolutionOutcomeRecorder;
       readonly recordSourceBinding?: SourceBindingRecorder;
     },
   ) => void;

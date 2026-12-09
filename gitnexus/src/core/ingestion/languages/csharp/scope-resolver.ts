@@ -6,6 +6,7 @@
  * canonical shape.
  */
 
+import { reportExplicitInvocations } from './explicit-invocations.js';
 import { invocationFacts } from './extension-facts.js';
 import type { ParsedFile, ScopeId } from 'gitnexus-shared';
 import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
@@ -262,7 +263,8 @@ const csharpScopeResolver: ScopeResolver = {
   // Razor views stay out of the C# parser. Bind literal ViewComponent names
   // only onto in-repo classes (Spring-style: skip the SDK type, hop to the
   // workspace implementor).
-  emitPostResolutionEdges: (graph, parsedFiles, nodeLookup, _indexes, ctx) => {
+  emitPostResolutionEdges: (graph, parsedFiles, nodeLookup, indexes, ctx) => {
+    reportExplicitInvocations(parsedFiles, indexes, nodeLookup, ctx.recordResolutionOutcome);
     const config = ctx.resolutionConfig as CsharpResolutionConfig | undefined;
     emitRazorViewComponentEdges(
       graph,

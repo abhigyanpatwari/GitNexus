@@ -35,6 +35,7 @@ import {
 } from './extension-facts.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
+import { captureExplicitInvocation, type ExplicitInvocationFacts } from './explicit-invocations.js';
 import { recoverNativeTypeParameters } from './generic-parameter-recovery.js';
 import { getCsharpParser, getCsharpScopeQuery } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
@@ -146,7 +147,7 @@ export function emitCsharpScopeCaptures(
     appendCsharpMatch(out, grouped, nodeMap, extensionFacts);
   }
 
-  out.push(...synthesizeGenericTypeArgumentReferences(tree.rootNode));
+  out.push(...synthesizeGenericTypeArgumentReferences(tree.rootNode, extensionFacts));
   out.push(...synthesizeCsharpInheritanceReferences(tree.rootNode));
   out.push(...synthesizeCsharpConstructorInitializerReferences(tree.rootNode));
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, CSHARP_CALLABLE_CAPTURE_OPTIONS));
@@ -397,12 +398,16 @@ function synthesizeCsharpInheritanceReferences(root: SyntaxNode): CaptureMatch[]
   return out;
 }
 
-function synthesizeGenericTypeArgumentReferences(root: SyntaxNode): CaptureMatch[] {
+function synthesizeGenericTypeArgumentReferences(
+  root: SyntaxNode,
+  facts: ExplicitInvocationFacts,
+): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   // Treat all generic type arguments as static type references, including
   // declaration signatures and call-site generic instantiations.
   walkNamedTree(root, (node) => {
     if (node.type !== 'generic_name') return;
+    captureExplicitInvocation(node, facts);
     const args = findNamedChild(node, 'type_argument_list');
     if (args === null) return;
 

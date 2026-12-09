@@ -2295,6 +2295,7 @@ export function runScopeResolution(
     provider.emitPostResolutionEdges(graph, emitParsedFiles, postHeritageNodeLookup, indexes, {
       fileContents: getFileContents(),
       resolutionConfig,
+      recordResolutionOutcome: callableFlowOnly ? undefined : recordResolutionOutcome,
       recordSourceBinding,
     });
   }

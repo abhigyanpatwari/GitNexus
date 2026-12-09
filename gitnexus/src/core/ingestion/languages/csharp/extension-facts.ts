@@ -7,6 +7,7 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
+import type { ExplicitInvocationFacts } from './explicit-invocations.js';
 import { publicMember, type ArgumentFacts } from './argument-evidence.js';
 import { collectModifierTexts } from '../../field-extractors/configs/helpers.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -64,7 +65,7 @@ export interface ExtensionImport {
   staticClass?: boolean;
 }
 
-interface FileFacts {
+interface FileFacts extends ExplicitInvocationFacts {
   members: ArgumentFacts;
   invocations: Record<string, InvocationFacts>;
   events: string[];
