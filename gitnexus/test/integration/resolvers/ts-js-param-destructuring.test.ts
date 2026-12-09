@@ -855,6 +855,11 @@ function argSynonym({item}) { return item.ping(); }
  */
 function objectArrayAtPattern({item}) { return item.ping(); }
 /**
+ * @param {Object[]} items
+ * @param {First} items[].item
+ */
+function bracketedArrayRoot({item}) { return item.ping(); }
+/**
  * @param {Object} opts
  * @param {First} opts.address
  */
@@ -898,14 +903,21 @@ function restPattern(x, ...[item]) { return item.ping(); }
     ['patternAfterDocumentedIdent', []],
     ['sameNameTwice', ['First', 'Second']],
     ['nestedTagBelongsToParent', ['First', 'Second']],
+    // tsc types an `Object[]` root with a dotted tag as `{ item: Second }[]`, so the pattern of
+    // that formal finds no `item` (TS2339). The `Second` here is the separate `second` tag.
     ['objectArrayParent', ['Second']],
     ['fewerTagsThanFormals', ['First']],
+    // tsc: the standalone `opts.item` tag types the second formal as `Second`, which has no
+    // `item` (TS2339 "Property 'item' does not exist on type 'Second'"), so `again` is `any`.
     ['nestedTagUnderRecord', ['First']],
     ['untypedTagTakesSlot', []],
     ['namelessTagTakesSlot', []],
     ['nameFirstTagTakesSlot', []],
     ['argSynonym', ['First']],
     ['objectArrayAtPattern', []],
+    ['bracketedArrayRoot', []],
+    // tsc: a documented parameter types the undocumented `other` as `any`
+    // (TS2339 "Property 'other' does not exist on type '{ address: First; }'"), not as its default.
     ['partialTagSiblingDefault', ['First']],
     ['bareTagSiblingDefault', []],
     ['untaggedDefault', ['Second']],

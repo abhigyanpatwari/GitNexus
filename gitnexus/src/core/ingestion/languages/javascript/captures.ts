@@ -871,8 +871,10 @@ function emitPatternSlotFromTag(
   emit: EmitParamField,
 ): void {
   if (!group?.[0].type || !slot.fields.length) return;
-  // A documented parameter takes no default as evidence for ANY of its fields, tagged or not (tsc: a
-  // sibling `other = new Other()` of a tagged field is `any`, an undocumented one is `Other`).
+  // A documented parameter takes no default as evidence for ANY of its fields, tagged or not. tsc
+  // types the pattern from the tag only (`{ address: Second }` for `@param {Object} opts` plus
+  // `opts.address`), reports TS2339 "Property 'other' does not exist on type '{ address: Second; }'"
+  // for the sibling `other = new Other()`, and leaves it `any`; an undocumented one is `Other`.
   documented.add(slot.node.id);
   if (group[0].optional && !slot.defaultValue) return;
   const members = documentedPaths(group);
