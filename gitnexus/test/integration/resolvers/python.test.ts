@@ -3231,7 +3231,9 @@ describe('Python union receiver after a module-level rebinding of the constructo
     ['annotated assignment', 'Union: type = tuple'],
     ['for target', 'for Union in (tuple,): pass'],
     ['with target', 'with open("f") as Union: pass'],
-    ['except target', 'try:\n    pass\nexcept ValueError as Union:\n    pass'],
+    // The handler must run for the name to be bound: python3.13 binds `Union` to the
+    // exception and deletes it when the handler ends, so the annotation raises NameError.
+    ['except target', 'try:\n    raise ValueError\nexcept ValueError as Union:\n    pass'],
     ['walrus', '(Union := tuple)'],
   ];
   const BODY = `class Base:
@@ -3270,6 +3272,45 @@ class Decoy:
       expect(targets(`nested_${index}.py`)).toEqual([]);
     },
   );
+});
+
+// python3.13, `from typing import Union`, then `def before(x: Union[A, B])`, then
+// `Union = Replacement` (a class whose `__class_getitem__` returns `Other`), then
+// `def after(x: Union[A, B])`: `before` is annotated `typing.Union[A, B]` and `after`
+// is annotated `Other`, so only `before` reaches the shared `Base.step`.
+describe('Python union receiver across a bare reassignment of the imported name', () => {
+  const run = useFixture('python-union-bare-reassignment', {
+    'app.py': `from typing import Union
+
+class Base:
+    def step(self): return 'Base.step'
+class A(Base): pass
+class B(Base): pass
+class Other:
+    def step(self): return 'Other.step'
+
+def before(x: Union[A, B]): return x.step()
+
+class Replacement:
+    def __class_getitem__(cls, args): return Other
+
+Union = Replacement
+
+def after(x: Union[A, B]): return x.step()
+`,
+  });
+  const calls = (source: string): string[] =>
+    getRelationships(run(), 'CALLS')
+      .filter((c) => c.source === source)
+      .map((c) => c.rel.targetId);
+
+  it('links the annotation evaluated before the reassignment', () => {
+    expect(calls('before')).toEqual(['Method:app.py:Base.step#0']);
+  });
+
+  it('gives the annotation evaluated after the reassignment no edge', () => {
+    expect(calls('after')).toEqual([]);
+  });
 });
 
 // python3.13: `def helper(typing): typing.Union = tuple` mutates its argument, and
