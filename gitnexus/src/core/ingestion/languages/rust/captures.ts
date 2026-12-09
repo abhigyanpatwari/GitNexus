@@ -15,7 +15,7 @@ import { synthesizeRustReceiverBinding } from './receiver-binding.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
-import { rustIndexOperandForFile } from './index-operand.js';
+import { rustIndexOperand } from './index-operand.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import {
   isExcludedRustItem,
@@ -261,7 +261,6 @@ export function emitRustScopeCaptures(
   )
     macroFactsByFile.set(filePath, facts);
   const rawMatches = getRustScopeQuery().matches(tree.rootNode);
-  const indexOperand = rustIndexOperandForFile(tree.rootNode, sourceText);
   const out: CaptureMatch[] = [];
   const nameClaims = collectRustNameClaims(tree.rootNode);
   const lendsMacros = facts.mods.some((mod) => mod.macroUse);
@@ -455,7 +454,7 @@ export function emitRustScopeCaptures(
       grouped,
       nodeMap['@reference.receiver'],
       undefined,
-      indexOperand,
+      rustIndexOperand,
     );
     out.push(grouped);
   }

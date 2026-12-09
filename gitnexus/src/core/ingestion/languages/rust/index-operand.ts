@@ -1,13 +1,17 @@
-import type {
-  DefId,
-  ImportEdge,
-  IndexOperand,
-  NameClaimResult,
-  ParsedFile,
-  Range,
+import {
+  makeScopeId,
+  type DefId,
+  type ImportEdge,
+  type IndexOperand,
+  type NameClaimResult,
+  type ParsedFile,
+  type Range,
+  type ScopeId,
+  type SymbolDefinition,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
+import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -24,7 +28,13 @@ const INTEGER_SUFFIX = /(?:[iu](?:8|16|32|64|128|size))$/;
 const NON_USIZE = /^(?:[iu](?:8|16|32|64|128)|isize|f32|f64|char|bool|&str|<negative>)$/;
 const STANDARD_COLLECTION =
   /^(?:(?:::)?(std|alloc)::(?:vec|collections)::)?(Vec|VecDeque|HashMap|BTreeMap)\s*</;
-const SLICE_REFERENCE = /^&\s*(?:'\w+\s+)?(?:mut\s+)?/;
+function rustReferent(written: string): string {
+  if (!written.startsWith('&')) return written;
+  let rest = written.slice(1).trimStart();
+  const lifetime = /^'\w+/.exec(rest);
+  if (lifetime) rest = rest.slice(lifetime[0].length).trimStart();
+  return rest.replace(/^mut\b/, '').trimStart();
+}
 
 function isNegativeNumber(node: SyntaxNode): boolean {
   if (node.type !== 'unary_expression' || node.firstChild?.type !== '-') return false;
@@ -32,49 +42,121 @@ function isNegativeNumber(node: SyntaxNode): boolean {
   return literal === 'integer_literal' || literal === 'float_literal';
 }
 
-export function rustIndexOperand(subscript: SyntaxNode): IndexOperand | undefined {
-  const operand = subscript.lastNamedChild;
-  if (!operand) return undefined;
-  if (isNegativeNumber(operand)) return { kind: 'literal', value: '<negative>' };
-  if (operand.type === 'identifier') return { kind: 'binding', value: operand.text };
-  if (operand.type === 'reference_expression') {
-    const inner = operand.childForFieldName('value');
-    if (inner?.type === 'identifier') return { kind: 'literal', value: '<borrow>.' + inner.text };
+const LINT_LEVEL = /\b(allow|warn|expect|deny|forbid)\s*\(([^)]*)\)/g;
+const RADIX_DIGITS: Readonly<Record<string, RegExp>> = {
+  '0b': /^[01]+$/,
+  '0o': /^[0-7]+$/,
+  '0x': /^[\da-f]+$/i,
+};
+const MAX_USIZE = 0xffff_ffff_ffff_ffffn;
+
+function lintAllows(attribute: SyntaxNode, lint: string): boolean | undefined {
+  for (const match of attribute.text.matchAll(LINT_LEVEL)) {
+    if (match[2].split(',').some((item) => item.trim() === lint))
+      return match[1] !== 'deny' && match[1] !== 'forbid';
   }
-  if (operand.type === 'range_expression') {
-    const field = subscript.parent?.childForFieldName('field');
-    return { kind: 'literal', value: field ? `<range>.${field.text}` : '<range>' };
-  }
-  if (operand.type === 'integer_literal') {
-    // An unsuffixed integer literal takes its type from the index operation.
-    return { kind: 'literal', value: INTEGER_SUFFIX.exec(operand.text)?.[0] ?? '<integer>' };
-  }
-  const value = INDEX_LITERAL_TYPES[operand.type];
-  return value === undefined ? undefined : { kind: 'literal', value };
 }
 
-const IMPORT_SCOPES = new Set(['source_file', 'declaration_list', 'block']);
-
-/** A glob can shadow the prelude's Vec even when its external crate is absent
- * from the graph. Rust imports apply throughout their declaring block. */
-export function rustIndexOperandForFile(root: SyntaxNode, source: string): typeof rustIndexOperand {
-  if (!source.includes('*')) return rustIndexOperand;
-  const wildcardScopes = new Set<number>();
-  for (const wildcard of root.descendantsOfType('use_wildcard')) {
-    let owner = wildcard.parent;
-    while (owner && !IMPORT_SCOPES.has(owner.type)) owner = owner.parent;
-    if (owner) wildcardScopes.add(owner.id);
+function innerLint(node: SyntaxNode, lint: string): boolean | undefined {
+  if (node.type !== 'source_file' && node.type !== 'block' && node.type !== 'declaration_list')
+    return;
+  let previous: boolean | undefined;
+  for (let child = node.firstNamedChild; child; child = child.nextNamedSibling) {
+    if (child.isExtra) continue;
+    if (child.type !== 'inner_attribute_item') break;
+    previous = lintAllows(child, lint) ?? previous;
   }
-  if (wildcardScopes.size === 0) return rustIndexOperand;
-  return (subscript) => {
-    let scope: SyntaxNode | null = subscript;
-    while (scope) {
-      if (wildcardScopes.has(scope.id)) return undefined;
-      scope = scope.parent;
+  return previous;
+}
+
+function permitsIndexLint(node: SyntaxNode, lint: string): boolean {
+  for (let at: SyntaxNode | null = node; at; at = at.parent) {
+    const inner = innerLint(at, lint);
+    if (inner !== undefined) return inner;
+    for (
+      let prev = at.previousNamedSibling;
+      prev?.type === 'attribute_item' || prev?.isExtra;
+      prev = prev.previousNamedSibling
+    ) {
+      if (prev.type !== 'attribute_item') continue;
+      const level = lintAllows(prev, lint);
+      if (level !== undefined) return level;
     }
-    return rustIndexOperand(subscript);
-  };
+  }
+  return false;
 }
+
+/** Bound conversion even for parser input containing thousands of digits. */
+function unsignedMagnitude(spelling: string): bigint | undefined {
+  const raw = spelling.replace(INTEGER_SUFFIX, '').replaceAll('_', '');
+  const prefix = /^0[box]/.exec(raw)?.[0] ?? '';
+  const digits = raw.slice(prefix.length);
+  const valid = RADIX_DIGITS[prefix] ?? /^\d+$/;
+  if (!valid.test(digits)) return;
+  const significant = digits.replace(/^0+/, '') || '0';
+  if (significant.length > 64) return MAX_USIZE + 1n;
+  return BigInt(prefix + significant);
+}
+
+function integerIndex(node: SyntaxNode): string {
+  const suffix = INTEGER_SUFFIX.exec(node.text)?.[0];
+  if (suffix && suffix !== 'usize') return suffix;
+  const value = unsignedMagnitude(node.text);
+  const inferred = suffix ?? '<integer>';
+  if (value === undefined) return inferred;
+  if (value > MAX_USIZE)
+    return permitsIndexLint(node, 'overflowing_literals') ? inferred : '<overflow>';
+  // With the default unconditional_panic lint an out-of-bounds constant is an error.
+  return permitsIndexLint(node, 'unconditional_panic') ? inferred : '<ordinal>.' + value;
+}
+
+function borrowedOperand(node: SyntaxNode): string | undefined {
+  const inner = node.childForFieldName('value');
+  if (!inner) return;
+  if (inner.type === 'identifier') return '<borrow>.' + inner.text;
+  const literal = INDEX_LITERAL_TYPES[inner.type];
+  if (literal) return '&' + literal;
+  if (inner.type === 'integer_literal')
+    return '&' + (INTEGER_SUFFIX.exec(inner.text)?.[0] ?? '<integer>');
+}
+
+function literalRustIndex(operand: SyntaxNode, subscript: SyntaxNode): string | undefined {
+  switch (operand.type) {
+    case 'call_expression': {
+      const callee = operand.childForFieldName('function');
+      return callee?.type === 'identifier' ? '<call>.' + callee.text : undefined;
+    }
+    case 'closure_expression':
+      return '<closure>';
+    case 'type_cast_expression': {
+      const cast = operand.childForFieldName('type');
+      return cast?.type === 'primitive_type' ? '<cast>.' + cast.text : undefined;
+    }
+    case 'reference_expression':
+      return borrowedOperand(operand);
+    case 'range_expression': {
+      const field = subscript.parent?.childForFieldName('field');
+      return field ? `<range>.${field.text}` : '<range>';
+    }
+    case 'integer_literal':
+      return integerIndex(operand);
+    default:
+      return isNegativeNumber(operand) ? '<negative>' : INDEX_LITERAL_TYPES[operand.type];
+  }
+}
+
+export function rustIndexOperand(subscript: SyntaxNode): IndexOperand | undefined {
+  let operand = subscript.lastNamedChild;
+  while (operand?.type === 'parenthesized_expression') operand = operand.firstNamedChild;
+  if (!operand) return;
+  if (operand.type === 'identifier') return { kind: 'binding', value: operand.text };
+  const value = literalRustIndex(operand, subscript);
+  if (value) return { kind: 'literal', value };
+}
+
+type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
+const wildcardRoots = new WeakMap<ScopeResolutionIndexes['scopeTree'], Map<ScopeId, Set<string>>>();
+const STANDARD_ROOTS = new Set(['std', 'alloc', 'core']);
 
 const standardIndexImports = new WeakMap<ImportEdge, string>();
 const STANDARD_COLLECTION_PATH =
@@ -93,25 +175,96 @@ function standardImportRoots(parsed: ParsedFile): Map<string, string> {
   return standard;
 }
 
-/** An unresolved standard-library import and a foreign shadow have identical
- * finalized names. Match the raw use path to its original statement once. */
+/** Linked globs already publish their actual names. An unresolved glob may
+ * supply a different Vec or a primitive type alias at the declaration site. */
+function unresolvedGlobs(parsed: ParsedFile): Map<string, Set<string>> {
+  const roots = new Map<string, Set<string>>();
+  for (const imp of parsed.parsedImports) {
+    if (imp.kind !== 'wildcard' || !imp.atRange) continue;
+    const key = importPosition('', imp.atRange);
+    const names = roots.get(key) ?? new Set<string>();
+    names.add(imp.targetRaw.replace(/^::/, '').split('::', 1)[0]);
+    roots.set(key, names);
+  }
+  return roots;
+}
+
+function registerRustIndexImport(
+  scope: ScopeId,
+  edge: ImportEdge,
+  standard: Map<string, string>,
+  globs: Map<string, Set<string>>,
+  byScope: Map<ScopeId, Set<string>>,
+): void {
+  if (!edge.atRange || edge.linkStatus !== 'unresolved') return;
+  if (edge.kind !== 'wildcard-expanded') {
+    const root = standard.get(importPosition(edge.localName, edge.atRange));
+    if (root) standardIndexImports.set(edge, root);
+    return;
+  }
+  const roots = globs.get(importPosition('', edge.atRange));
+  if (!roots?.size) return;
+  const visible = byScope.get(scope) ?? new Set<string>();
+  for (const root of roots) visible.add(root);
+  byScope.set(scope, visible);
+}
+
 export function registerRustIndexImports(parsed: ParsedFile, scopes: ScopeResolutionIndexes): void {
   const standard = standardImportRoots(parsed);
-  if (standard.size === 0) return;
+  const globs = unresolvedGlobs(parsed);
+  if (!standard.size && !globs.size) return;
+  const byScope = wildcardRoots.get(scopes.scopeTree) ?? new Map<ScopeId, Set<string>>();
   for (const scope of parsed.scopes) {
-    for (const edge of scopes.imports.statementsAt(scope.id) ?? []) {
-      if (!edge.atRange || edge.linkStatus !== 'unresolved') continue;
-      const root = standard.get(importPosition(edge.localName, edge.atRange));
-      if (root) standardIndexImports.set(edge, root);
+    for (const edge of scopes.imports.statementsAt(scope.id) ?? [])
+      registerRustIndexImport(scope.id, edge, standard, globs, byScope);
+  }
+  if (byScope.size) wildcardRoots.set(scopes.scopeTree, byScope);
+}
+
+function foreignGlobAt(via: IndexRoute, start?: ScopeId): boolean {
+  const context = via.declarationContext;
+  if (!context) return false;
+  const tree = context.indexes.scopeTree;
+  const byScope = wildcardRoots.get(tree);
+  if (!byScope) return false;
+  for (let scope = tree.getScope(start ?? context.scope); scope; scope = tree.getParent(scope.id)) {
+    for (const root of byScope.get(scope.id) ?? []) {
+      if (!STANDARD_ROOTS.has(root) || via.hasDeclaration?.(root)) return true;
+    }
+    if (scope.kind === 'Namespace') break;
+  }
+  return false;
+}
+
+/** Workspace fallback can supply a namesake from a sibling inline module.
+ * Only its declaring lexical scope (or an import) can make it visible here. */
+function visibleRustType(
+  def: SymbolDefinition,
+  via: IndexRoute,
+  kind: 'Block' | 'Class' | 'Function' = def.type === 'TypeAlias' ? 'Block' : 'Class',
+): boolean {
+  const ctx = via.declarationContext;
+  if (!ctx || !def.declarationRange) return true;
+  const tree = ctx.indexes.scopeTree;
+  const own = makeScopeId({ filePath: def.filePath, range: def.declarationRange, kind });
+  const host = tree.getParent(own);
+  if (!host) return true;
+  for (const start of [ctx.scope, ctx.useSite.inScope]) {
+    for (let scope = tree.getScope(start); scope; scope = tree.getParent(scope.id)) {
+      if (scope.id === host.id) return true;
+      if (scope.kind === 'Namespace') break;
     }
   }
+  return false;
 }
 
 function shadowsRustCollection(
   claim: NameClaimResult,
   via: Extract<ElementAccessRoute, { kind: 'index' }>,
 ): boolean {
-  if (claim.bindings.length || !claim.imports.length) return true;
+  if (!claim.imports.length)
+    return !claim.bindings.length || claim.bindings.some(({ def }) => visibleRustType(def, via));
+  if (claim.bindings.length) return true;
   return claim.imports.some((edge) => {
     const root = standardIndexImports.get(edge);
     return root === undefined || via.hasDeclaration?.(root);
@@ -123,7 +276,13 @@ function isStandardCollection(
   via: Extract<ElementAccessRoute, { kind: 'index' }>,
 ): boolean {
   if (match[1]) return !via.hasDeclaration?.(match[1]);
-  return !via.hasDeclaration?.(match[2], (claim) => shadowsRustCollection(claim, via));
+  let explicitlyImported = false;
+  const shadow = via.hasDeclaration?.(match[2], (claim) => {
+    if (shadowsRustCollection(claim, via)) return true;
+    if (claim.imports.length) explicitlyImported = true;
+    return false;
+  });
+  return !shadow && (explicitlyImported || !foreignGlobAt(via));
 }
 
 /** A range selects a slice. A visible trait can supply the same method to
@@ -147,8 +306,11 @@ function borrowsPrimitiveIndex(
     type = '&' + bound.operand.value;
   }
   if (!type.startsWith('&')) return false;
-  const pointee = type.replace(SLICE_REFERENCE, '');
-  return (pointee === 'usize' || NON_USIZE.test(pointee)) && !via.hasDeclaration?.(pointee);
+  const pointee = rustReferent(type);
+  return (
+    (pointee === 'usize' || pointee === '<integer>' || NON_USIZE.test(pointee)) &&
+    !via.hasDeclaration?.(pointee)
+  );
 }
 
 function incompatibleSequenceKey(
@@ -156,7 +318,13 @@ function incompatibleSequenceKey(
   type: string,
   via: Extract<ElementAccessRoute, { kind: 'index' }>,
 ): boolean {
-  if (!type.startsWith('<range>.')) return NON_USIZE.test(type) || borrowsPrimitiveIndex(type, via);
+  if (!type.startsWith('<range>.'))
+    return (
+      type === '<closure>' ||
+      type === '<overflow>' ||
+      NON_USIZE.test(type) ||
+      borrowsPrimitiveIndex(type, via)
+    );
   const indexes = via.declarationContext?.indexes;
   if (!indexes || !via.hasDeclaration) return false;
   const member = type.slice('<range>.'.length);
@@ -172,32 +340,154 @@ function incompatibleSequenceKey(
   });
 }
 
-function incompatibleRustKey(
-  container: string,
-  via: Extract<ElementAccessRoute, { kind: 'index' }>,
-): boolean {
-  const key = via.operand;
-  if (key === undefined) return false;
+/** Primitive keys borrow themselves. String additionally borrows str. An
+ * application-defined key can implement Borrow for any of these types. */
+function incompatibleBorrowedMapKey(key: string, operand: string, via: IndexRoute): boolean {
+  if (!operand.startsWith('&') || via.hasDeclaration?.(key) || foreignGlobAt(via)) return false;
+  if (key !== 'String' && key !== 'usize' && !NON_USIZE.test(key)) return false;
+  const borrowed = operand.slice(1);
+  if (borrowed === '<integer>') return !/^(?:[iu](?:8|16|32|64|128|size))$/.test(key);
+  if (borrowed !== 'str' && borrowed !== 'usize' && !NON_USIZE.test(borrowed)) return false;
+  return key !== borrowed && !((key === 'String' || key === '&str') && borrowed === 'str');
+}
+
+function boxedArray(written: string, via: IndexRoute): string | undefined {
+  const box = /^(?:(?:::)?(std|alloc)::boxed::)?Box\s*</.exec(written);
+  if (!box || via.hasDeclaration?.(box[1] ?? 'Box') || (!box[1] && foreignGlobAt(via))) return;
+  const element = extractTemplateArguments(written)?.[0];
+  if (element?.startsWith('[') && element.endsWith(']')) return element;
+}
+
+function unindexablePrimitiveKey(written: string, key: string, via: IndexRoute): boolean {
+  const pointerOrTuple =
+    written.startsWith('*const ') ||
+    written.startsWith('*mut ') ||
+    (written.startsWith('(') && written.includes(','));
+  const text =
+    written === 'str' ||
+    (written === 'String' && !via.hasDeclaration?.('String') && !foreignGlobAt(via));
+  if (!pointerOrTuple && !text) return false;
+  if (key.startsWith('<range>')) return pointerOrTuple;
+  return (
+    key === '<integer>' ||
+    key === 'usize' ||
+    key === '<overflow>' ||
+    key === '<closure>' ||
+    NON_USIZE.test(key) ||
+    borrowsPrimitiveIndex(key, via)
+  );
+}
+
+/** A function item and the value returned by calling it have different index types. */
+function rustFunctionKey(name: string, via: IndexRoute, called: boolean): string | undefined {
+  const ctx = via.declarationContext;
+  if (!ctx) return;
+  const { indexes, useSite } = ctx;
+  const claim = lookupNameClaim(useSite.inScope, name, indexes, {
+    purpose: 'value',
+    position: useSite.atRange,
+  });
+  if (claim.status !== 'resolved') return;
+  const def = claim.bindings[0]?.def;
+  if (!def || claim.bindings.some((binding) => binding.def.nodeId !== def.nodeId)) return;
+  if (def.type === 'Const' && !called && !claim.imports.length) {
+    const visible = [useSite.inScope, ...indexes.scopeTree.getAncestors(useSite.inScope)].some(
+      (id) => indexes.scopeTree.getScope(id)?.ownedDefs.some((item) => item.nodeId === def.nodeId),
+    );
+    if (
+      visible &&
+      def.declaredType &&
+      NON_USIZE.test(def.declaredType) &&
+      !via.hasDeclaration?.(def.declaredType)
+    )
+      return def.declaredType;
+    return;
+  }
+  if (def.type !== 'Function' || (!claim.imports.length && !visibleRustType(def, via, 'Function')))
+    return;
+  if (!called) return '<closure>';
+  if (claim.imports.length) return;
+  return rustReturnKey(def, name, via, indexes);
+}
+
+function rustReturnKey(
+  def: SymbolDefinition,
+  name: string,
+  via: IndexRoute,
+  indexes: ScopeResolutionIndexes,
+): string | undefined {
+  const fn =
+    def.declarationRange &&
+    indexes.scopeTree.getScope(
+      makeScopeId({ filePath: def.filePath, kind: 'Function', range: def.declarationRange }),
+    );
+  // Function return annotations are hoisted to their declaration's enclosing scope.
+  const binding = fn && indexes.scopeTree.getParent(fn.id)?.typeBindings.get(name);
+  const spelling = def.returnType ?? binding?.declaredSpelling ?? binding?.rawName;
+  if (spelling && NON_USIZE.test(spelling) && !via.hasDeclaration?.(spelling)) return spelling;
+}
+
+function rustOperandRoute(via: IndexRoute): IndexRoute {
+  if (via.operand || !via.untypedBinding) return via;
+  const untyped = via.untypedBinding();
+  if (!untyped) return via;
+  const value = rustFunctionKey(untyped.name, untyped.route, false);
+  return value ? { ...untyped.route, operand: { kind: 'literal', value } } : via;
+}
+
+function rustKeyType(key: NonNullable<IndexRoute['operand']>, via: IndexRoute): string | undefined {
   const type = key.value.trim();
-  if (key.kind === 'type' && via.hasDeclaration?.(type.replace(/^&/, ''))) return false;
+  if (type.startsWith('<ordinal>.')) return '<integer>';
+  if (type.startsWith('<call>.')) return rustFunctionKey(type.slice('<call>.'.length), via, true);
+  if (type.startsWith('<cast>.')) {
+    const cast = type.slice('<cast>.'.length);
+    return via.hasDeclaration?.(cast) ? undefined : cast;
+  }
+  if (
+    key.kind === 'type' &&
+    (via.hasDeclaration?.(type.replace(/^&/, '')) ||
+      foreignGlobAt(via, via.declarationContext?.operandBinding?.declaredAtScope))
+  )
+    return;
+  return type;
+}
+
+function incompatibleRustKey(container: string, via: IndexRoute): boolean {
+  const type = via.operand && rustKeyType(via.operand, via);
+  if (!type) return false;
   // &[T], &mut [T], and a reference with an explicit lifetime still index a slice.
-  const written = container.trim().replace(SLICE_REFERENCE, '');
-  if (written.startsWith('[')) return incompatibleSequenceKey(written, type, via);
+  const written = rustReferent(container.trim());
+  if (unindexablePrimitiveKey(written, type, via)) return true;
+  const sequence = boxedArray(written, via) ?? written;
+  if (sequence.startsWith('['))
+    return (
+      constantOutOfBounds(sequence, via.operand?.value) ||
+      incompatibleSequenceKey(sequence, type, via)
+    );
   const match = STANDARD_COLLECTION.exec(written);
   if (!match || !isStandardCollection(match, via)) return false;
   if (match[2] === 'Vec' || match[2] === 'VecDeque')
     return incompatibleSequenceKey(written, type, via);
+  const declaredKey = extractTemplateArguments(written)?.[0]?.trim();
+  if (declaredKey && incompatibleBorrowedMapKey(declaredKey, type, via)) return true;
   // Standard maps index by a borrowed key. String literals are already &str;
   // a numeric, character or boolean value does not acquire a borrow here.
   return (
     type.startsWith('<range>') ||
+    type === '<closure>' ||
+    type === '<overflow>' ||
     /^(?:<integer>|<negative>|[iu](?:8|16|32|64|128|size)|f32|f64|char|bool)$/.test(type)
   );
 }
 
 export function rustElementType(type: string, via: ElementAccessRoute): string | undefined {
+  if (via.kind === 'index') via = rustOperandRoute(via);
   if (via.kind === 'index' && !via.operandChecked && incompatibleRustKey(type, via)) {
     return via.rejectOperand?.();
+  }
+  if (via.kind === 'index' && selectsSequenceElement(via)) {
+    const array = boxedArray(rustReferent(type.trim()), via);
+    if (array) return rustArrayElement(array);
   }
   return indexOnlyElementType(type, via);
 }
@@ -213,6 +503,37 @@ function rustArrayElement(written: string): string {
   return content;
 }
 
+function arrayLengthSeparator(content: string): number {
+  let depth = 0;
+  let offset = 0;
+  for (const char of content) {
+    if ('([{'.includes(char)) depth++;
+    else if (')]}'.includes(char)) depth--;
+    else if (char === ';' && depth === 0) return offset;
+    offset += char.length;
+  }
+  return -1;
+}
+
+function constantOutOfBounds(array: string, operand: string | undefined): boolean {
+  if (!operand?.startsWith('<ordinal>.') || !array.endsWith(']')) return false;
+  const content = array.slice(1, -1);
+  const at = arrayLengthSeparator(content);
+  if (at < 0) return false;
+  const bound = unsignedMagnitude(content.slice(at + 1).trim());
+  const ordinal = unsignedMagnitude(operand.slice('<ordinal>.'.length));
+  return ordinal !== undefined && bound !== undefined && ordinal >= bound;
+}
+
+function selectsSequenceElement(via: IndexRoute): boolean {
+  const value = via.operand?.value;
+  if (value?.startsWith('<ordinal>.')) return true;
+  return (
+    value === '<integer>' ||
+    ((value === 'usize' || value === '<cast>.usize') && !via.hasDeclaration?.('usize'))
+  );
+}
+
 /** A usize index selects one element. A local Index implementation for
  * another operand can instead select an unrelated type. */
 export function rustIndexValidationElementType(
@@ -220,13 +541,13 @@ export function rustIndexValidationElementType(
   via: ElementAccessRoute,
 ): string | undefined {
   if (via.kind !== 'index') return undefined;
+  via = rustOperandRoute(via);
   if (incompatibleRustKey(type, via)) return via.rejectOperand?.();
-  const key = via.operand;
-  if (!key || (key.value !== '<integer>' && key.value !== 'usize')) return undefined;
-  if (key.kind === 'type' && via.hasDeclaration?.(key.value)) return undefined;
-  const written = type.trim().replace(SLICE_REFERENCE, '');
-  if (written.startsWith('[') && written.endsWith(']')) {
-    return rustArrayElement(written);
+  if (!selectsSequenceElement(via)) return undefined;
+  const written = rustReferent(type.trim());
+  const sequence = boxedArray(written, via) ?? written;
+  if (sequence.startsWith('[') && sequence.endsWith(']')) {
+    return rustArrayElement(sequence);
   }
   const match = STANDARD_COLLECTION.exec(written);
   if (!match || !isStandardCollection(match, via)) return undefined;
