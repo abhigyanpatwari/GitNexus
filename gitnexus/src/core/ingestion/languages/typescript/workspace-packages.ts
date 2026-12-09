@@ -26,7 +26,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import path from 'path';
-import { declaresExpressFour } from './express-route-version.js';
+import { declaredExpressFour } from './express-route-version.js';
 import { createRequire } from 'node:module';
 import type Parser from 'tree-sitter';
 
@@ -66,7 +66,12 @@ export interface NodeWorkspacePackage {
 }
 
 export interface NodeWorkspacePackages {
-  readonly expressFourDirs?: ReadonlySet<string>;
+  /**
+   * Directories whose manifest declares `express`, each with whether that declaration admits
+   * Express 4 only. `require('express')` resolves upward from the importing file, so the
+   * nearest declaring manifest decides, whichever manifests sit between it and the file.
+   */
+  readonly expressDirs?: ReadonlyMap<string, boolean>;
   /** Package name (`@repo/utils`, `utils`) -> that package. */
   readonly byName: ReadonlyMap<string, NodeWorkspacePackage>;
   /** Nearest package.json controls module format, including unnamed and non-workspace packages. */
@@ -87,7 +92,8 @@ interface PackageFormatFrontier {
 /** What the nearest manifest of a directory beyond the scan says about its files. */
 interface UnscannedPackage {
   readonly esm: boolean;
-  readonly expressFour: boolean;
+  /** The manifest's Express declaration, as `declaredExpressFour` reads it. */
+  readonly express: boolean | undefined;
 }
 const formatsBeyondScan = new WeakMap<NodeWorkspacePackages, PackageFormatFrontier>();
 
@@ -108,7 +114,7 @@ function readUnscannedPackage(repoRoot: string, directory: string): UnscannedPac
       if (!entry.isFile() || entry.dev !== opened.dev || entry.ino !== opened.ino) return null;
       const contents = JSON.parse(readFileSync(fd, 'utf8'));
       return contents && typeof contents === 'object'
-        ? { esm: contents.type === 'module', expressFour: declaresExpressFour(contents) }
+        ? { esm: contents.type === 'module', express: declaredExpressFour(contents) }
         : null;
     } finally {
       closeSync(fd);
@@ -118,9 +124,11 @@ function readUnscannedPackage(repoRoot: string, directory: string): UnscannedPac
   }
 }
 
+/** The nearest manifest at or above `directory`, below the scan, that `accept` takes. */
 function packageBeyondScan(
   directory: string,
   frontier: PackageFormatFrontier,
+  accept: (declared: UnscannedPackage) => boolean = () => true,
 ): UnscannedPackage | null {
   if (!directory || path.isAbsolute(directory)) return null;
   const ancestors = [directory];
@@ -149,7 +157,7 @@ function packageBeyondScan(
       }
       frontier.declarations.set(candidate, declared);
     }
-    if (declared !== null) return declared;
+    if (declared !== null && accept(declared)) return declared;
   }
   return null;
 }
@@ -171,19 +179,26 @@ export function nodePackageIsEsm(file: string, packages?: NodeWorkspacePackages 
   }
 }
 
-/** The package of the factory import owns the router, including when a client re-exports it. */
+/**
+ * Whether the Express a file imports is Express 4. `require('express')` resolves upward from the
+ * file, so the nearest manifest that declares `express` (any version) decides, whichever
+ * manifests lie between; none declaring it means not Express 4.
+ */
 export function importsExpressFour(file: string, resolutionConfig: unknown): boolean {
   const config = resolutionConfig as { nodeWorkspacePackages?: NodeWorkspacePackages } | undefined;
   const packages = config?.nodeWorkspacePackages;
-  if (!packages?.expressFourDirs) return false;
+  if (!packages?.expressDirs) return false;
   const frontier = formatsBeyondScan.get(packages);
-  const declared = frontier && packageBeyondScan(path.posix.dirname(file), frontier);
-  if (declared) return declared.expressFour;
+  const declared =
+    frontier &&
+    packageBeyondScan(path.posix.dirname(file), frontier, (found) => found.express !== undefined);
+  if (declared) return declared.express === true;
   let dir = file;
   for (;;) {
     const slash = dir.lastIndexOf('/');
     dir = slash < 0 ? '' : dir.slice(0, slash);
-    if (!dir || packages.packageModules?.has(dir)) return packages.expressFourDirs.has(dir);
+    const four = packages.expressDirs.get(dir);
+    if (four !== undefined || !dir) return four === true;
   }
 }
 
@@ -698,15 +713,19 @@ async function loadWorkspacePackageSnapshot(
   for (const file of options.filePaths) {
     if (/\.[jt]sx?$/i.test(file)) directories.add(path.posix.dirname(file));
   }
-  for (const directory of directories) packageBeyondScan(directory, capture);
+  for (const directory of directories) {
+    packageBeyondScan(directory, capture);
+    // Every manifest above the file up to the scan may be the one that declares Express.
+    packageBeyondScan(directory, capture, () => false);
+  }
   const packageModules = new Map(packages.packageModules);
-  const expressFourDirs = new Set(packages.expressFourDirs);
+  const expressDirs = new Map(packages.expressDirs);
   for (const [directory, declared] of capture.declarations) {
     if (declared === null) continue;
     packageModules.set(directory, declared.esm);
-    if (declared.expressFour) expressFourDirs.add(directory);
+    if (declared.express !== undefined) expressDirs.set(directory, declared.express);
   }
-  return { byName: packages.byName, packageModules, expressFourDirs };
+  return { byName: packages.byName, packageModules, expressDirs };
 }
 
 function cachedWorkspacePackages(repoRoot: string): Promise<NodeWorkspacePackages | null> {
@@ -781,14 +800,15 @@ async function loadNodeWorkspacePackagesUncached(
   const scope = await loadWorkspaceScope(repoRoot);
   const byName = new Map<string, NodeWorkspacePackage>();
   const packageModules = new Map<string, boolean>();
-  const expressFourDirs = new Set<string>();
+  const expressDirs = new Map<string, boolean>();
   const unscanned = new Set<string>();
   for await (const entry of workspaceManifests(repoRoot, unscanned)) {
     if (!entry) continue;
     const { dir, manifest } = entry;
     const relDir = repoRelativeDir(repoRoot, dir);
     packageModules.set(relDir, manifest.type === 'module');
-    if (declaresExpressFour(manifest)) expressFourDirs.add(relDir);
+    const express = declaredExpressFour(manifest);
+    if (express !== undefined) expressDirs.set(relDir, express);
     // A manifest outside the declared workspace supplies its format but is not addressable.
     if (!admits(scope, relDir)) continue;
     const pkg = await readManifest(manifest, repoRoot, dir);
@@ -798,7 +818,7 @@ async function loadNodeWorkspacePackagesUncached(
 
   if (!packageModules.has('') && (await inheritsEsmPackage(repoRoot))) packageModules.set('', true);
   if (unscanned.size > 0) {
-    const packages = { byName, packageModules, expressFourDirs };
+    const packages = { byName, packageModules, expressDirs };
     formatsBeyondScan.set(packages, {
       repoRoot: await fs.realpath(repoRoot),
       roots: unscanned,
@@ -808,15 +828,15 @@ async function loadNodeWorkspacePackagesUncached(
     });
     return packages;
   }
-  return completeWorkspacePackages(byName, packageModules, expressFourDirs);
+  return completeWorkspacePackages(byName, packageModules, expressDirs);
 }
 
 function completeWorkspacePackages(
   byName: Map<string, NodeWorkspacePackage>,
   packageModules: Map<string, boolean>,
-  expressFourDirs: Set<string>,
+  expressDirs: Map<string, boolean>,
 ): NodeWorkspacePackages | null {
-  if (expressFourDirs.size) return { byName, packageModules, expressFourDirs };
+  if (expressDirs.size) return { byName, packageModules, expressDirs };
   if ([...packageModules.values()].includes(true)) return { byName, packageModules };
   return byName.size === 0 ? null : { byName };
 }

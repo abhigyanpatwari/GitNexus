@@ -67,7 +67,9 @@ function comparatorInterval(op: string, p: number[]): Interval {
 function setRangeInterval(set: string): Interval | null {
   const tokens = set
     .trim()
-    .replace(/([<>=~^])\s+/g, '$1')
+    // Whitespace goes only between one whole operator and the version after it: `>= 4` is `>=4`,
+    // `> = 4` stays two tokens and is refused, as npm refuses it.
+    .replace(/(<=|>=|~>|[<>=~^])\s+(?=[v\dxX*])/g, '$1')
     .split(/\s+/);
   const comparators =
     tokens.length === 3 && tokens[1] === '-' ? [`>=${tokens[0]}`, `<=${tokens[2]}`] : tokens;
@@ -103,7 +105,11 @@ export function rangeIsExpressFour(range: string): boolean {
   return admitsFour;
 }
 
-export function declaresExpressFour(manifest: Record<string, unknown>): boolean {
+/**
+ * What a manifest says about Express: `undefined` when it declares none, `true` when every
+ * declaration admits Express 4 only, `false` otherwise (Express 5, a mixed or unreadable range).
+ */
+export function declaredExpressFour(manifest: Record<string, unknown>): boolean | undefined {
   const versions: unknown[] = [];
   for (const section of [
     'dependencies',
@@ -114,7 +120,10 @@ export function declaresExpressFour(manifest: Record<string, unknown>): boolean 
     const deps = manifest[section];
     if (deps && typeof deps === 'object' && 'express' in deps) versions.push(deps.express);
   }
-  return (
-    versions.length > 0 && versions.every((v) => typeof v === 'string' && rangeIsExpressFour(v))
-  );
+  if (versions.length === 0) return undefined;
+  return versions.every((v) => typeof v === 'string' && rangeIsExpressFour(v));
+}
+
+export function declaresExpressFour(manifest: Record<string, unknown>): boolean {
+  return declaredExpressFour(manifest) === true;
 }
