@@ -224,7 +224,7 @@ describe('FETCHES consumer attribution (#3644)', () => {
     processNextjsFetchRoutes(graph, [written, based, other, piped], routes);
 
     // The edge the written URL links names no base; the other names both, sorted.
-    expect(reasons(graph).sort()).toEqual([
+    expect(reasons(graph).sort(compareCodeUnits)).toEqual([
       'fetch-url-match|fetches:4',
       'fetch-url-match|fetches:4|base:ADMIN_API=/api|base:API=/api',
     ]);
