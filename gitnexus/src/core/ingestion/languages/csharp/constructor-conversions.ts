@@ -10,7 +10,6 @@ import {
   isSpanType,
   type CollectionType,
 } from './constructor-collections.js';
-import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { hasImplicitNumericConversion } from './conversion-rank.js';
 import { csharpArraySuffix, csharpTupleElementTypes } from './heritage-type-shape.js';
 import { csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
@@ -20,7 +19,7 @@ export interface ConstructorTypeContext {
   readonly collectionTypeOf?: (
     spelling: string,
     formalOwner?: SymbolDefinition,
-  ) => string | undefined;
+  ) => { readonly path: string; readonly argument?: string } | undefined;
   readonly isBuiltinType?: (spelling: string) => boolean;
   readonly argumentValue?: (lookup: ConstructorValueLookup) => ConstructorArgumentValue | undefined;
   readonly closedTypeOf?: (
@@ -117,12 +116,12 @@ function nominal(name: string, types: ConstructorTypeContext, owner?: SymbolDefi
   const system = csharpSystemKeyword(name.replace(/^global::/u, ''));
   if (system) return builtin(system);
   if (name === 'nint' || name === 'nuint') return builtin(name);
-  const path = types.collectionTypeOf?.(name, owner);
-  if (!path) return { name, category: 'unknown' };
-  const open = name.indexOf('<');
-  const args = open >= 0 ? typeApplicationArguments(name.slice(open)) : undefined;
-  const item = path.endsWith('`1') ? constructorOperand(args?.[0] ?? '', types, owner) : undefined;
-  return collectionOperand(name, { path, item });
+  const collection = types.collectionTypeOf?.(name, owner);
+  if (!collection) return { name, category: 'unknown' };
+  const item = collection.path.endsWith('`1')
+    ? constructorOperand(collection.argument ?? '', types, owner)
+    : undefined;
+  return collectionOperand(name, { path: collection.path, item });
 }
 
 function tupleOperand(

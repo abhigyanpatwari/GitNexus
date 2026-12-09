@@ -229,7 +229,8 @@ function bindTypeArguments(
   scope: NameScope,
   insideDirective: boolean,
 ): BoundName | null | undefined {
-  if (!bound?.types || !written.argumentsBySegment.size) return bound;
+  if ((!bound?.types && !bound?.frameworkCollection) || !written.argumentsBySegment.size)
+    return bound;
   const path = bound.path.split('.');
   const offset = path.length - written.path.split('.').length;
   const applications = [...(bound.applications ?? [])];
@@ -1176,6 +1177,31 @@ class CsharpConstructorNames {
     return type && typeAccessible(type, location.access) ? type : undefined;
   }
 
+  private collectionType(spelling: string, location?: ArgumentLocation) {
+    const type = this.conversionType(spelling, location);
+    if (!location || !type?.frameworkCollection) return undefined;
+    const application = type.applications?.at(-1);
+    const argument = application?.args[0];
+    if (!application?.insideDirective || !argument || stableType(argument))
+      return { path: type.path, argument };
+    // A name in a closed alias binds at its directive. Only a portable spelling
+    // can subsequently describe the element at the argument or parameter site.
+    const element = this.isValueTypeArgument(
+      argument,
+      {
+        start: application.scope,
+        owner: location.owner,
+        insideDirective: true,
+        access: this.accessAt(application.scope, location.owner, location.access.call),
+      },
+      0,
+    );
+    return {
+      path: type.path,
+      argument: typeof element === 'string' ? undefined : element.substitution,
+    };
+  }
+
   private closedConversionType(
     spelling: string,
     location?: ArgumentLocation,
@@ -1603,10 +1629,8 @@ class CsharpConstructorNames {
         const type = this.isValueTypeArgument(name, site, 0);
         return typeof type !== 'string' && type.identity === name;
       },
-      collectionTypeOf: (name, formalOwner) => {
-        const type = this.conversionType(name, location(name, formalOwner));
-        return type?.frameworkCollection ? type.path : undefined;
-      },
+      collectionTypeOf: (name, formalOwner) =>
+        this.collectionType(name, location(name, formalOwner)),
       typeOf: (name, formalOwner) => {
         const type = this.conversionType(name, location(name, formalOwner));
         return type && !type.path.includes('`') ? type.types : undefined;
