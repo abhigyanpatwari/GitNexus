@@ -1,3 +1,4 @@
+import { inSeries } from '../../../lib/utils.js';
 import * as path from 'node:path';
 import { glob } from 'glob';
 import Parser from 'tree-sitter';
@@ -462,6 +463,19 @@ export function normalizeRepoRelPath(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\.\//, '');
 }
 
+function mergeProjectDetections(
+  results: ReturnType<HttpProjectScan['resolve']>,
+  projectDetections: Map<string, HttpDetection[]>,
+  cachedDetections: Map<string, HttpDetection[]>,
+): void {
+  for (const result of results) {
+    const key = normalizeRepoRelPath(result.filePath);
+    const existing = projectDetections.get(key) ?? [];
+    projectDetections.set(key, [...existing, ...result.detections]);
+    cachedDetections.delete(key);
+  }
+}
+
 // ─── Graph row helpers ───────────────────────────────────────────────
 
 function methodFromRouteReason(reason: string): string | null {
@@ -620,7 +634,7 @@ export class HttpRouteExtractor implements ContractExtractor {
         HttpProjectScan,
         { facts: unknown[]; repoContext: unknown; plugins: Set<string> }
       >();
-      for (const rel of files) {
+      await inSeries(files, async (rel) => {
         const plugin = getPluginForFile(rel);
         const projectScan = plugin?.projectScan;
         if (
@@ -629,7 +643,7 @@ export class HttpRouteExtractor implements ContractExtractor {
           completedProjectScans.has(projectScan) ||
           (onlyScan && onlyScan !== projectScan)
         )
-          continue;
+          return;
         const family = byScan.get(projectScan) ?? {
           facts: [],
           repoContext: undefined,
@@ -637,13 +651,13 @@ export class HttpRouteExtractor implements ContractExtractor {
         };
         byScan.set(projectScan, family);
         family.plugins.add(plugin.name);
-        if (ownDetections.has(rel)) continue;
+        if (ownDetections.has(rel)) return;
         const analyzed = await analyzeFile(rel, projectScan);
-        if (!analyzed) continue;
+        if (!analyzed) return;
         // The family resolves against its first parsed file's context.
         if (family.facts.length === 0) family.repoContext = analyzed.repoContext;
         family.facts.push(analyzed.facts);
-      }
+      });
 
       // Shared project-scan identity pools grammar variants without teaching
       // the orchestrator which languages belong to the same project family.
@@ -660,12 +674,7 @@ export class HttpRouteExtractor implements ContractExtractor {
             cause: err,
           });
         }
-        for (const result of results) {
-          const key = normalizeRepoRelPath(result.filePath);
-          const existing = projectDetections.get(key) ?? [];
-          projectDetections.set(key, [...existing, ...result.detections]);
-          cachedDetections.delete(key);
-        }
+        mergeProjectDetections(results, projectDetections, cachedDetections);
       }
     };
 
