@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { assert, expect, it } from 'vitest';
 import { finalizeScopeModel } from '../../../../src/core/ingestion/finalize-orchestrator.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import { goProvider } from '../../../../src/core/ingestion/languages/go.js';
@@ -34,10 +34,10 @@ it('preserves the method sets of multi-line generic receivers used as interface 
   registerGoIndexSources(indexes, { fileContents: new Map([[file, source]]) }, [parsed]);
   const key = parsed.localDefs.find((def) => def.qualifiedName === 'Key');
   const pointer = parsed.localDefs.find((def) => def.qualifiedName === 'PointerKey');
-  expect(key).toBeDefined();
-  expect(pointer).toBeDefined();
-  expect.soft(goReceiverHasMethod(key!, 'M', false, indexes)).toBe(true);
-  expect.soft(goReceiverHasMethod(key!, 'M', true, indexes)).toBe(true);
-  expect.soft(goReceiverHasMethod(pointer!, 'M', false, indexes)).toBe(false);
-  expect.soft(goReceiverHasMethod(pointer!, 'M', true, indexes)).toBe(true);
+  assert.isDefined(key);
+  assert.isDefined(pointer);
+  expect.soft(goReceiverHasMethod(key, 'M', false, indexes)).toBe(true);
+  expect.soft(goReceiverHasMethod(key, 'M', true, indexes)).toBe(true);
+  expect.soft(goReceiverHasMethod(pointer, 'M', false, indexes)).toBe(false);
+  expect.soft(goReceiverHasMethod(pointer, 'M', true, indexes)).toBe(true);
 });

@@ -1,7 +1,6 @@
 import type { ParsedFile, Range, ScopeTree, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { sourceRangeKey } from '../../utils/ast-helpers.js';
+import { sourceRangeKey, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { simpleQualifiedName } from '../../scope-resolution/graph-bridge/ids.js';
 import { declarationScope } from './module-kind.js';
 
@@ -138,7 +137,7 @@ export const resolveIndexedInvocation: NonNullable<ScopeResolver['resolveReceive
 ) => {
   if (!site.receiverChain || owner.type !== 'Class') return;
   const workspace = workspaces.get(indexes.scopeTree);
-  if (!workspace || workspace.merged.has(owner.nodeId)) return;
+  if (workspace?.merged.has(owner.nodeId) !== false) return;
   const file = indexes.scopeTree.getScope(site.inScope)?.filePath;
   const count = file && workspace.facts.get(file)?.calls[sourceRangeKey(site.atRange)];
   if (typeof count !== 'number') return;
