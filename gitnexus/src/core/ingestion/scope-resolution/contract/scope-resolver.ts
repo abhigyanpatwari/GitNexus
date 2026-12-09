@@ -381,6 +381,13 @@ export type ElementAccessRoute =
       readonly operandChecked?: boolean;
       /** Provider-classified literal or the lexical operand's declared type. */
       readonly operand?: { readonly kind: 'literal' | 'type'; readonly value: string };
+      /** A provider can inspect a name whose declaration supplied no written type. */
+      readonly untypedBinding?: () =>
+        | {
+            readonly name: string;
+            readonly route: Extract<ElementAccessRoute, { kind: 'index' }>;
+          }
+        | undefined;
       /** Imports and type parameters are resolved where the respective type was written. */
       readonly declarationContext?: {
         readonly scope: ScopeId;

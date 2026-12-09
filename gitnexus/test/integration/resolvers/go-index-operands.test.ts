@@ -50,7 +50,9 @@ it('captures Go index constants and binding names at each written subscript', as
   expect(chainFor('ArrayRune')).toBe('3|v|il1');
   expect(chainFor('SliceHexFloat')).toBe('3|v|il1');
   expect(chainFor('NestedString')).toBe('3|v|il0|ibk');
-  expect(decodeReceiverChain(chainFor('SliceExpression'))?.steps).toEqual([{ kind: 'index' }]);
+  expect(decodeReceiverChain(chainFor('SliceExpression'))?.steps).toEqual([
+    { kind: 'index', operand: { kind: 'literal', value: 'constant:i%2B1' } },
+  ]);
 });
 
 it('keeps compiler-accepted Go targets with long receivers and operand names', async () => {
@@ -244,3 +246,84 @@ it('preserves the compiler-accepted Go targets through a worker parse and a disk
   expect(warm.parseCacheHitFileCount).toBe(result.reparsedFileCount);
   expect(callSnapshot(warm)).toEqual(callSnapshot(result));
 }, 120_000);
+
+it('owns type parameters inside each generic Go type declaration', async () => {
+  const file = 'main.go';
+  const source = await readFile(path.join(FIXTURES, 'go-index-operands', file), 'utf8');
+  const parsed = extractParsedFile(goProvider, source, file);
+  for (const name of [
+    'VecKey',
+    'MapKey',
+    'ArrayKey',
+    'PointerKey',
+    'ChannelKey',
+    'FunctionKey',
+    'AliasKey',
+  ]) {
+    const owners = parsed.scopes.filter((scope) => scope.bindings.has(name));
+    expect(
+      owners.map((scope) => scope.id),
+      name,
+    ).toHaveLength(1);
+    expect(owners[0].id, name).not.toBe(parsed.moduleScope);
+    expect(owners[0].bindings.get(name)?.[0].def.type, name).toBe('Typedef');
+  }
+});
+
+it('checks structural map operands and symbolic array bounds on calls and method values', async () => {
+  const repo = path.join(FIXTURES, 'go-index-operands');
+  const source = await readFile(path.join(repo, 'main.go'), 'utf8');
+  const graph = await runPipelineFromRepo(repo, () => {}, { skipGraphPhases: true });
+  const accepted = [
+    'GoodMethod',
+    'GoodPointer',
+    'GoodPromoted',
+    'GoodEmbeddedPointer',
+    'GoodNil',
+    'GoodEmpty',
+    'GoodArithmetic',
+    'GoodNamedBound',
+    'GoodShadowedBound',
+    'GoodTag',
+    'GoodQuotedTag',
+    'GoodRuneBound',
+    'GoodComment',
+    'GoodAnyFloat',
+    'GoodRuneLength',
+  ].sort();
+  for (const kind of ['CALLS', 'ACCESSES'] as const) {
+    const actual = getRelationships(graph, kind)
+      .filter(({ rel }) => rel.targetId === 'Method:main.go:Item.Store#0')
+      .map(({ source }) => source);
+    expect.soft([...new Set(actual)].sort(), kind).toEqual(accepted);
+  }
+  const declined = (graph.resolutionOutcomes ?? []).flatMap((entry) =>
+    entry.kind === 'suppressed' &&
+    entry.reason === 'receiver-unresolved' &&
+    entry.name === 'Store' &&
+    entry.siteKind === 'call'
+      ? [entry.range.startLine]
+      : [],
+  );
+  const lines = source.split('\n');
+  for (const name of [
+    'BadPointer',
+    'BadAlias',
+    'BadDoublePointer',
+    'BadPointerToInterface',
+    'BadChannel',
+    'BadArray',
+    'BadFunction',
+    'BadEmpty',
+    'BadArithmetic',
+    'BadNamedBound',
+    'BadConstantIndex',
+    'BadShadowedBound',
+    'BadAnyInt',
+    'BadQuotedArray',
+    'BadRuneLength',
+  ]) {
+    const line = lines.findIndex((source) => source.startsWith(`func ${name}(`)) + 1;
+    expect.soft(declined.includes(line), name).toBe(true);
+  }
+});

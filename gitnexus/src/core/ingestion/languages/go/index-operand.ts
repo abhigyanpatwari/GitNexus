@@ -1,15 +1,26 @@
+import { goInstantiatedFieldKey } from './index-field.js';
 import type { IndexOperand } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 
 import {
+  goArrayLength,
   goElementType,
   goIndexType,
+  goIndexParameter,
+  goMissingRequiredMethod,
   goInterfaceNeedsMethod,
   shadowsGoIndexValue,
   type GoIndexType,
 } from './index-scalar.js';
+import {
+  calledGoOperand,
+  namedGoOperand,
+  signedGoOperand,
+  writtenGoType,
+} from './index-expression.js';
+import { goConstantNode, integerLiteral, runeValue } from './index-constant.js';
 import { compatibleGoTypes } from './index-structure.js';
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
@@ -19,11 +30,6 @@ const MAX_UINT64 = (1n << 64n) - 1n;
 // At this midpoint, rounding to nearest-even overflows the largest finite value.
 const FLOAT32_OVERFLOW = (1n << 128n) - (1n << 103n);
 const FLOAT64_OVERFLOW = (1n << 1024n) - (1n << 970n);
-
-function integerLiteral(text: string): bigint {
-  // The legacy 077 spelling is octal, as is 0o77. BigInt needs an explicit base.
-  return BigInt(text.replace(/^0([0-7]+)$/, '0o$1'));
-}
 
 /** Preserve exact integrality and the overflow thresholds of Go's real and complex key types. */
 function integralFloat(text: string): bigint | undefined {
@@ -70,7 +76,12 @@ function numberOperand(node: SyntaxNode, negative: boolean): string | undefined 
 export function goIndexOperand(subscript: SyntaxNode): IndexOperand | undefined {
   // Recovery can split an unfinished numeric literal into a valid prefix and an error.
   if (subscript.hasError) return undefined;
-  let node = subscript.childForFieldName('index');
+  return captureGoOperand(subscript.childForFieldName('index'));
+}
+
+function signedGoExpression(expression: SyntaxNode | null) {
+  let node = expression;
+  let signed = false;
   let negative = false;
   while (node?.type === 'parenthesized_expression' || node?.type === 'unary_expression') {
     if (node.type === 'parenthesized_expression') {
@@ -78,35 +89,53 @@ export function goIndexOperand(subscript: SyntaxNode): IndexOperand | undefined 
       continue;
     }
     const sign = node.childForFieldName('operator')?.type;
-    if (sign !== '+' && sign !== '-') return undefined;
+    if (sign !== '+' && sign !== '-') return;
+    signed = true;
     if (sign === '-') negative = !negative;
     node = node.childForFieldName('operand');
   }
-  if (node === null) return undefined;
+  return node && { node, signed, negative };
+}
+
+function captureGoOperand(expression: SyntaxNode | null): IndexOperand | undefined {
+  const expressionKey = signedGoExpression(expression);
+  if (!expressionKey) return;
+  const { node, signed, negative } = expressionKey;
+  if (signed && (node.type === 'identifier' || GO_PREDECLARED_VALUES.has(node.type)))
+    return { kind: 'literal', value: 'signed:' + node.text };
   if (node.type === 'identifier') return { kind: 'binding', value: node.text };
-  const value = goLiteralValue(node, negative);
+  let value = goLiteralValue(node, negative) ?? goExpressionTag(node);
+  if (signed && value === 'string') value = 'invalid';
+  // Map interface keys take the default type of an untyped constant (int for integer literals).
+  if (node.type === 'int_literal' && value !== undefined && !assignableInteger(value, 'int'))
+    value = `int:${value}`;
   return value === undefined ? undefined : { kind: 'literal', value };
 }
 
-const GO_RUNE_ESCAPES: Readonly<Record<string, number>> = {
-  a: 7,
-  b: 8,
-  f: 12,
-  n: 10,
-  r: 13,
-  t: 9,
-  v: 11,
-  "'": 39,
-  '\\': 92,
-};
+function goExpressionTag(node: SyntaxNode): string | undefined {
+  if (node.type === 'func_literal') return 'type:func()';
+  if (node.type === 'binary_expression' && node.endIndex - node.startIndex < 128)
+    return 'constant:' + encodeURIComponent(node.text);
+  if (node.type === 'call_expression') {
+    const callee = node.childForFieldName('function');
+    if (callee?.type === 'identifier') return 'call:' + callee.text;
+  }
+  if (node.type === 'composite_literal' || node.type === 'type_conversion_expression') {
+    const type = node.childForFieldName('type');
+    if (type && type.endIndex - type.startIndex < 128)
+      return 'type:' + encodeURIComponent(type.text);
+  }
+}
 
-/** One rune or Go escape sequence, as a Unicode code point. */
-function runeValue(text: string): number | undefined {
-  const rune = text.slice(1, -1);
-  if (!rune.startsWith('\\')) return rune.codePointAt(0);
-  if (/^\\[xuU]/.test(rune)) return Number.parseInt(rune.slice(2), 16);
-  if (/^\\[0-7]{3}$/.test(rune)) return Number.parseInt(rune.slice(1), 8);
-  return GO_RUNE_ESCAPES[rune.slice(1)];
+function initializerOperand(text: string): IndexRoute['operand'] {
+  const value = captureGoOperand(goConstantNode(text));
+  // These names are rebound in declaration scope, so a textual boolean could be shadowed.
+  if (
+    value?.kind === 'literal' &&
+    !GO_PREDECLARED_VALUES.has(value.value) &&
+    !value.value.includes(':')
+  )
+    return { kind: 'literal', value: value.value };
 }
 
 function goLiteralValue(node: SyntaxNode, negative: boolean): string | undefined {
@@ -144,6 +173,7 @@ function assignableInteger(value: string, target: string): boolean {
 }
 
 function assignableLiteral(value: string, target: string): boolean {
+  if (value.startsWith('int:')) value = value.slice(4);
   if (value === 'overflow') return false;
   if (value.startsWith('wide-'))
     return target === 'complex128' || (target === 'float64' && value === 'wide-real');
@@ -155,47 +185,118 @@ function assignableLiteral(value: string, target: string): boolean {
   return assignableInteger(value, target);
 }
 
+/** Unnamed arrays, channels, functions, maps and slices cannot declare or promote methods. */
+function lacksGoMethods(type: GoIndexType, via: IndexRoute): boolean {
+  if (type.kind === 'scalar') return type.identity === type.base;
+  if (type.kind === 'interface') return type.needsMethod === false && !type.embedded?.length;
+  if (type.kind === 'pointer') {
+    if (type.identity) return true; // Methods cannot be declared on a defined pointer type.
+    const pointed = goElementType(type, via);
+    return (
+      !!pointed &&
+      (pointed.kind === 'pointer' || pointed.kind === 'interface' || lacksGoMethods(pointed, via))
+    );
+  }
+  return !type.identity && type.kind !== 'struct';
+}
+
 function permitsMapKey(via: IndexRoute, key: GoIndexType): boolean {
   const operand = via.operand;
   if (operand.kind === 'literal') {
     if (key.kind === 'scalar') return assignableLiteral(operand.value, key.base);
     if (key.kind === 'interface')
-      return !goInterfaceNeedsMethod(key, via) || operand.value === 'nil';
+      return (
+        operand.value === 'nil' ||
+        (!goInterfaceNeedsMethod(key, via) &&
+          operand.value !== 'overflow' &&
+          !operand.value.startsWith('int:'))
+      );
     return operand.value === 'nil' && (key.kind === 'pointer' || key.kind === 'channel');
   }
   const type = goIndexType(operand.value, via, 'operand');
   if (!type) return true;
   if (key.kind === 'interface') {
-    // Predeclared scalars have no methods. A defined scalar may implement the interface.
     return (
-      !goInterfaceNeedsMethod(key, via) || type.kind !== 'scalar' || type.base !== type.identity
+      !goInterfaceNeedsMethod(key, via) ||
+      (!lacksGoMethods(type, via) && !goMissingRequiredMethod(key, type, via))
     );
   }
   return compatibleGoTypes(type, key, (shape) => goElementType(shape, via));
 }
 
-function boundGoIndex(via: IndexRoute): IndexRoute {
-  const operand = via.operand;
-  if (operand?.kind !== 'literal' || !GO_PREDECLARED_VALUES.has(operand.value)) return via;
-  if (!shadowsGoIndexValue(operand.value, via)) return via;
+function constantGoOperand(spelling: string, via: IndexRoute): IndexRoute {
   const ctx = via.declarationContext;
-  if (ctx === undefined) return { kind: 'index' };
-  return indexAccessRoute({ kind: 'binding', value: operand.value }, ctx.useSite, ctx.indexes, {
+  const site = ctx && { scope: ctx.useSite.inScope, position: ctx.useSite.atRange };
+  const number = goArrayLength(decodeURIComponent(spelling), site, ctx?.indexes, true);
+  if (number === undefined) return { ...via, operand: undefined };
+  const text = number.toString();
+  return {
+    ...via,
+    operand: { kind: 'literal', value: assignableInteger(text, 'int') ? text : 'int:' + text },
+  };
+}
+
+export function boundGoIndex(via: IndexRoute): IndexRoute {
+  const operand = via.operand;
+  if (!operand) {
+    const binding = via.untypedBinding?.();
+    return binding ? namedGoOperand(binding.name, binding.route, initializerOperand) : via;
+  }
+  if (operand.kind !== 'literal') return via;
+  const { value } = operand;
+  if (value.startsWith('type:')) return writtenGoType(decodeURIComponent(value.slice(5)), via);
+  if (value.startsWith('call:')) return calledGoOperand(value.slice(5), via);
+  if (value.startsWith('signed:')) return signedGoOperand(value.slice(7), via);
+  if (value.startsWith('constant:')) return constantGoOperand(value.slice(9), via);
+  if (!GO_PREDECLARED_VALUES.has(value) || !shadowsGoIndexValue(value, via)) return via;
+  const ctx = via.declarationContext;
+  if (!ctx) return { kind: 'index' };
+  const rebound = indexAccessRoute({ kind: 'binding', value }, ctx.useSite, ctx.indexes, {
     declaredAtScope: ctx.scope,
     lookupPosition: ctx.position,
   });
+  return { ...rebound, rejectOperand: via.rejectOperand };
+}
+
+function permitsGoMapOperand(
+  keyType: string,
+  via: IndexRoute,
+  operand: NonNullable<IndexRoute['operand']>,
+  parameter: ReturnType<typeof goIndexParameter>,
+): boolean {
+  const field = goInstantiatedFieldKey(keyType, via);
+  if (field) {
+    keyType = field.name;
+    via = field.route;
+  }
+  const target = goIndexParameter(keyType, via, 'key');
+  if (target) {
+    if (operand.kind === 'literal')
+      return (
+        target.terms.length > 0 &&
+        target.terms.every((term) => assignableLiteral(operand.value, term))
+      );
+    return parameter ? target.id === parameter.id : !goIndexType(operand.value, via, 'operand');
+  }
+  const key = goIndexType(keyType, via, 'key');
+  if (parameter && key) return key.kind === 'interface' && !goInterfaceNeedsMethod(key, via);
+  return key === undefined || permitsMapKey(via, key);
 }
 
 /** A subscript either addresses a sequence or requires assignment to a map's declared key type. */
-export function permitsGoIndex(route: IndexRoute, keyType?: string, arrayLength?: string): boolean {
-  const via = boundGoIndex(route);
+export function permitsGoIndex(via: IndexRoute, keyType?: string, arrayLength?: string): boolean {
   const operand = via.operand;
   if (operand === undefined) return true;
-  if (keyType !== undefined) {
-    const key = goIndexType(keyType, via, 'key');
-    return key === undefined || permitsMapKey(via, key);
-  }
-  if (operand.kind === 'literal') return validSequenceConstant(operand.value, arrayLength);
+  if (operand.kind === 'literal' && operand.value === 'invalid') return false;
+  const parameter =
+    operand.kind === 'type' ? goIndexParameter(operand.value, via, 'operand') : undefined;
+  if (keyType !== undefined) return permitsGoMapOperand(keyType, via, operand, parameter);
+  if (parameter)
+    return (
+      parameter.terms.length > 0 &&
+      parameter.terms.every((term) => INTEGER_TYPE.test(term) || term === 'uintptr')
+    );
+  if (operand.kind === 'literal') return validSequenceConstant(operand.value, via, arrayLength);
   const type = goIndexType(operand.value, via, 'operand');
   return (
     type === undefined ||
@@ -203,11 +304,10 @@ export function permitsGoIndex(route: IndexRoute, keyType?: string, arrayLength?
   );
 }
 
-function validSequenceConstant(value: string, arrayLength?: string): boolean {
+function validSequenceConstant(value: string, via: IndexRoute, arrayLength?: string): boolean {
   if (value.startsWith('-') || !assignableInteger(value, 'int')) return false;
-  // A literal array bound is known even without a runtime value. Symbolic dimensions stay open.
-  if (arrayLength && arrayLength.length <= 128 && /^(?:0|[1-9]\d*)$/.test(arrayLength)) {
-    return BigInt(value) < BigInt(arrayLength);
-  }
-  return true;
+  if (!arrayLength) return true;
+  const ctx = via.declarationContext;
+  const size = goArrayLength(arrayLength, ctx, ctx?.indexes);
+  return size === undefined || BigInt(value) < size;
 }

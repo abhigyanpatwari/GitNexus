@@ -31,6 +31,11 @@ const GO_SCOPE_QUERY = `
 (type_declaration
   (type_spec
     type: [(struct_type) (interface_type)]) @scope.class)
+;; Non-aggregate generic declarations also own a lexical scope for their type parameters.
+(type_spec type_parameters: (type_parameter_list)
+  type: [(type_identifier) (qualified_type) (generic_type) (pointer_type) (array_type) (slice_type)
+         (map_type) (channel_type) (function_type) (parenthesized_type)]) @scope.block
+(type_alias type_parameters: (type_parameter_list)) @scope.block
 (function_declaration) @scope.function
 (method_declaration) @scope.function
 (func_literal) @scope.function
@@ -77,6 +82,12 @@ const GO_SCOPE_QUERY = `
 (type_spec type_parameters: (type_parameter_list
   (type_parameter_declaration name: (identifier) @declaration.name) @declaration.typedef)
   type: [(struct_type) (interface_type)])
+(type_spec type_parameters: (type_parameter_list
+  (type_parameter_declaration name: (identifier) @declaration.name) @declaration.typedef)
+  type: [(type_identifier) (qualified_type) (generic_type) (pointer_type) (array_type) (slice_type)
+         (map_type) (channel_type) (function_type) (parenthesized_type)])
+(type_alias type_parameters: (type_parameter_list
+  (type_parameter_declaration name: (identifier) @declaration.name) @declaration.typedef))
 ;; A method's receiver type arguments declare the corresponding type parameters in its signature.
 (method_declaration receiver: (parameter_list (parameter_declaration type: [
   (generic_type type_arguments: (type_arguments (type_elem (type_identifier) @declaration.name) @declaration.typedef))

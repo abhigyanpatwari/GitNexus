@@ -170,10 +170,23 @@ export function indexAccessRoute(
   let evidence: Extract<ElementAccessRoute, { kind: 'index' }>['operand'];
   if (operand?.kind === 'literal') evidence = { kind: 'literal', value: operand.value };
   else if (binding) evidence = { kind: 'type', value: binding.declaredSpelling ?? binding.rawName };
-  if (!evidence && !includeUnknownContext) return { kind: 'index' };
+  const untypedBinding =
+    !evidence && (operand?.kind === 'binding' || operand?.kind === 'binding-digest')
+      ? () => {
+          const name = operandBindingName(operand, site.inScope, scopes);
+          if (name !== undefined)
+            return {
+              name,
+              route: indexAccessRoute(undefined, site, scopes, container, check, true),
+            };
+        }
+      : undefined;
+  if (!evidence && !includeUnknownContext)
+    return untypedBinding ? { kind: 'index', untypedBinding } : { kind: 'index' };
   return {
     kind: 'index',
     operand: evidence,
+    untypedBinding,
     rejectOperand: check?.rejectOperand,
     operandChecked: check && check.rejectOperand === undefined,
     declarationContext: {

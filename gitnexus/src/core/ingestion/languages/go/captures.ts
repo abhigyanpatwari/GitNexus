@@ -14,8 +14,7 @@ import { synthesizeGoTypeBindings, extractSimpleTypeNameText } from './type-bind
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
-import { goIndexOperand } from './index-operand.js';
-import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { captureGoIndexChain } from './index-call-result.js';
 
 /** Range for a capture that marks no source span. */
 const ZERO_RANGE = Object.freeze({ startLine: 0, startCol: 0, endLine: 0, endCol: 0 });
@@ -221,12 +220,7 @@ export function emitGoScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(
-        grouped,
-        nodeMap['@reference.receiver'],
-        undefined,
-        goIndexOperand,
-      );
+      captureGoIndexChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
       continue;
     }
@@ -281,12 +275,7 @@ export function emitGoScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(
-      grouped,
-      nodeMap['@reference.receiver'],
-      undefined,
-      goIndexOperand,
-    );
+    captureGoIndexChain(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
   }
 

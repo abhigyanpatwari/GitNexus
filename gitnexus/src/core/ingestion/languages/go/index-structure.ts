@@ -1,6 +1,7 @@
-import type { ScopeId, SourcePosition } from 'gitnexus-shared';
+import type { ScopeId, SourcePosition, SymbolDefinition } from 'gitnexus-shared';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { getGoParser } from './query.js';
+import { evaluateGoArrayLength } from './index-constant.js';
 import { matchingGoDelimiter } from './generic-type-parameters.js';
 import type { GoIndexType } from './index-scalar.js';
 
@@ -21,6 +22,8 @@ export interface GoStructure {
     | 'function';
   readonly identity?: string;
   readonly site?: GoTypeSite;
+  readonly declaration?: SymbolDefinition;
+  readonly methods?: readonly string[];
   readonly size?: string;
   readonly element?: string;
   readonly direction?: 'send' | 'receive' | 'both';
@@ -34,13 +37,11 @@ function sequenceType(name: string): GoStructure | undefined {
   const bound = name.slice(1, end).trim();
   const element = name.slice(end + 1).trim();
   if (!bound) return { kind: 'slice', element };
-  // Symbolic dimensions can be equal even when they are written differently.
-  const size = /^(?:0|[1-9]\d*)$/.test(bound) ? bound : undefined;
-  return { kind: 'array', size, element };
+  return { kind: 'array', size: bound, element };
 }
 
 function interfaceStructure(name: string): GoStructure {
-  if (/^interface\s*\{\s*\}$/.test(name)) return { kind: 'interface' };
+  if (/^interface\s*\{\s*\}$/.test(name)) return { kind: 'interface', needsMethod: false };
   // Only direct method elements contribute methods. In particular a method inside
   // the signature of an embedded type is not a method on this interface.
   const tree = parseSourceSafe(getGoParser(), 'package p\ntype K ' + name);
@@ -53,6 +54,9 @@ function interfaceStructure(name: string): GoStructure {
   return {
     kind: 'interface',
     needsMethod: members.some((member) => member.type === 'method_elem'),
+    methods: members.flatMap((member) =>
+      member.type === 'method_elem' ? [member.childForFieldName('name')?.text ?? ''] : [],
+    ),
     embedded,
   };
 }
@@ -76,9 +80,12 @@ export function goStructure(
   name: string,
   site?: GoTypeSite,
   identity?: string,
+  sizeOf: (bound: string) => bigint | undefined = evaluateGoArrayLength,
 ): GoStructure | undefined {
   const shape = structure(name);
-  return shape && { ...shape, identity, site };
+  if (!shape) return;
+  if (shape.size) return { ...shape, size: sizeOf(shape.size)?.toString(), identity, site };
+  return { ...shape, identity, site };
 }
 
 type ElementType = (shape: GoStructure) => GoIndexType | undefined;

@@ -96,12 +96,36 @@ function goTypeParameterNames(declaration: string, interfaceName: string): strin
   return names.length === 0 ? undefined : names;
 }
 
+/** Yield only syntax delimiters. Struct tags, rune constants and comments can all contain brackets. */
+function* goDelimiters(text: string, start: number): Generator<number> {
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if ('[]{}(),'.includes(ch)) yield i;
+    else if (ch === '"' || ch === "'" || ch === '`') i = endGoQuote(text, i, ch);
+    else if (text.startsWith('/*', i)) {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? text.length : end + 1;
+    } else if (text.startsWith('//', i)) {
+      const end = text.indexOf('\n', i + 2);
+      i = end < 0 ? text.length : end;
+    }
+  }
+}
+
+function endGoQuote(text: string, start: number, quote: string): number {
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] === quote) return i;
+    if (text[i] === '\\' && quote !== '`') i++;
+  }
+  return text.length;
+}
+
 /** Index of the delimiter closing the one at `open`, or -1 when unbalanced.
  *  Tracks `[]`, `{}` and `()` together so an `interface{ M(a, b int) }`
  *  constraint cannot end the list early. */
 export function matchingGoDelimiter(text: string, open: number): number {
   let depth = 0;
-  for (let i = open; i < text.length; i += 1) {
+  for (const i of goDelimiters(text, open)) {
     const ch = text[i];
     if (ch === '[' || ch === '{' || ch === '(') depth += 1;
     else if (ch === ']' || ch === '}' || ch === ')') {
@@ -117,7 +141,7 @@ export function splitTopLevelGoList(text: string): string[] {
   const parts: string[] = [];
   let depth = 0;
   let start = 0;
-  for (let i = 0; i < text.length; i += 1) {
+  for (const i of goDelimiters(text, 0)) {
     const ch = text[i];
     if (ch === '[' || ch === '{' || ch === '(') depth += 1;
     else if (ch === ']' || ch === '}' || ch === ')') depth -= 1;

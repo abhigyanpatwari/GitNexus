@@ -1,5 +1,6 @@
 import type { ParsedFile, Scope, TypeRef } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { getGoParser } from './query.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe, ParseTimeoutError } from '../../../tree-sitter/safe-parse.js';
@@ -105,8 +106,7 @@ export function populateGoRangeBindings(
       if (elementType !== null && valueVar !== null) {
         // `:=` declares the variable in the scope of its for statement, so its
         // type belongs there. An assignment leaves the declared variable alone.
-        const declared = rangeClause.children.some((c) => c.type === ':=');
-        const targetScope = (declared ? loopScope : undefined) ?? functionScope ?? moduleScope;
+        const targetScope = rangeTargetScope(rangeClause, loopScope, functionScope, moduleScope);
         const mutable = targetScope.typeBindings as Map<string, TypeRef>;
         mutable.set(valueVar, {
           rawName: elementType,
@@ -116,6 +116,16 @@ export function populateGoRangeBindings(
       }
     }
   }
+}
+
+function rangeTargetScope(
+  rangeClause: SyntaxNode,
+  loop: Scope | undefined,
+  fn: Scope | undefined | null,
+  moduleScope: Scope,
+): Scope {
+  if (loop && rangeClause.children.some((c) => c.type === ':=')) return loop;
+  return fn ?? moduleScope;
 }
 
 /** The closest type binding of a name, searching outward from a scope. A loop scope

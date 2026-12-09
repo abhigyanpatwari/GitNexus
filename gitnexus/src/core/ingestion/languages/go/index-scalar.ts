@@ -3,6 +3,13 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { bindsTypeParameter, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 
+import {
+  evaluateGoArrayLength,
+  goConstantInitializer,
+  goParameterConstraint,
+  goStructHasNoEmbedding,
+  goReceiverHasMethod,
+} from './index-constant.js';
 import { goStructure, type GoStructure, type GoTypeSite } from './index-structure.js';
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
@@ -16,6 +23,7 @@ interface GoScalar {
   readonly base: string;
   /** Assignment from a typed operand requires the same defined type. */
   readonly identity: string;
+  readonly declaration?: SymbolDefinition;
 }
 
 export type GoIndexType = GoScalar | GoStructure;
@@ -29,8 +37,9 @@ function predeclaredScalar(name: string, identity?: string): GoScalar | undefine
 }
 
 function predeclaredIndexType(name: string, identity?: string): GoIndexType | undefined {
-  if (name === 'any') return { kind: 'interface', identity };
-  if (name === 'error') return { kind: 'interface', needsMethod: true, identity: identity ?? name };
+  if (name === 'any') return { kind: 'interface', needsMethod: false, identity };
+  if (name === 'error')
+    return { kind: 'interface', needsMethod: true, methods: ['Error'], identity: identity ?? name };
   return predeclaredScalar(name, identity);
 }
 
@@ -70,7 +79,7 @@ function visibleGoDeclaration(
   return host === undefined ? undefined : { def, scope: host };
 }
 
-function selectGoName(
+export function selectGoName(
   name: string,
   site: GoTypeSite,
   indexes: ScopeResolutionIndexes,
@@ -92,6 +101,14 @@ function selectGoName(
   return 'predeclared';
 }
 
+function goIndexStruct(def: SymbolDefinition, identity?: string): GoIndexType {
+  return {
+    kind: 'struct',
+    identity: identity ?? goTypeDeclarationKey(def),
+    declaration: identity ? undefined : def,
+  };
+}
+
 function resolveGoIndexType(
   name: string,
   site: GoTypeSite,
@@ -99,23 +116,56 @@ function resolveGoIndexType(
 ): GoIndexType | undefined {
   const seen = new Set<string>();
   let identity: string | undefined;
+  let declaration: SymbolDefinition | undefined;
   while (GO_TYPE_NAME.test(name)) {
     const selected = selectGoName(name, site, indexes, 'type');
-    if (selected === 'predeclared') return predeclaredIndexType(name, identity);
+    if (selected === 'predeclared')
+      return declaredIndexType(predeclaredIndexType(name, identity), declaration);
     if (selected === undefined) return undefined;
     const { def, scope } = selected;
-    if (def.type === 'Struct')
-      return { kind: 'struct', identity: identity ?? goTypeDeclarationKey(def) };
+    if (def.type === 'Struct') return goIndexStruct(def, identity);
     if (!def.declaredType || !['Typedef', 'TypeAlias', 'Interface'].includes(def.type))
       return undefined;
     const key = goTypeDeclarationKey(def);
     if (seen.has(key)) return undefined;
     seen.add(key);
-    if (def.type === 'Typedef') identity ??= key;
+    if (def.type === 'Typedef') {
+      identity ??= key;
+      declaration ??= def;
+    }
     name = def.declaredType;
     site = { scope, position: def.nameRange };
   }
-  return goStructure(name, site, identity);
+  const type = goStructure(name, site, identity, (bound) => goArrayLength(bound, site, indexes));
+  return declaredIndexType(type, declaration);
+}
+
+function declaredIndexType(
+  type: GoIndexType | undefined,
+  declaration?: SymbolDefinition,
+): GoIndexType | undefined {
+  return type && { ...type, declaration };
+}
+
+/** Bind each constant in the scope where its expression was written. */
+export function goArrayLength(
+  text: string,
+  site?: GoTypeSite,
+  indexes?: ScopeResolutionIndexes,
+  onlyUntyped = false,
+): bigint | undefined {
+  let lookups = 0;
+  const evaluate = (spelling: string, at?: GoTypeSite): bigint | undefined =>
+    evaluateGoArrayLength(spelling, (name) => {
+      if (!at || !indexes || ++lookups > 32) return;
+      const selected = selectGoName(name, at, indexes, 'value');
+      if (!selected || selected === 'predeclared' || (onlyUntyped && selected.def.declaredType))
+        return;
+      const expression = goConstantInitializer(selected.def, indexes);
+      if (expression !== undefined)
+        return evaluate(expression, { scope: selected.scope, position: selected.def.nameRange });
+    });
+  return evaluate(text, site);
 }
 
 export function goIndexType(
@@ -138,6 +188,59 @@ export function goElementType(shape: GoStructure, via: IndexRoute): GoIndexType 
   if (!shape.site || !via.declarationContext)
     return predeclaredIndexType(shape.element) ?? goStructure(shape.element);
   return resolveGoIndexType(shape.element, shape.site, via.declarationContext.indexes);
+}
+
+/** Named types cannot acquire promoted methods unless their struct embeds a type. */
+export function goMissingRequiredMethod(
+  key: GoStructure,
+  operand: GoIndexType,
+  via: IndexRoute,
+): boolean {
+  const indexes = via.declarationContext?.indexes;
+  if (!indexes || !key.methods?.length) return false;
+  const pointer = operand.kind === 'pointer';
+  const base = pointer ? goElementType(operand, via) : operand;
+  if (!base?.declaration) return false;
+  const def = base.declaration;
+  if (
+    base.kind === 'interface' ||
+    (base.kind === 'struct' && !goStructHasNoEmbedding(def, indexes))
+  )
+    return false;
+  return key.methods.some((name) => goReceiverHasMethod(def, name, pointer, indexes) === false);
+}
+
+export interface GoParameter {
+  readonly id: string;
+  /** Empty for the unrestricted or comparable type set. */
+  readonly terms: readonly string[];
+}
+export function goIndexParameter(
+  name: string,
+  via: IndexRoute,
+  role: 'key' | 'operand',
+): GoParameter | undefined {
+  const ctx = via.declarationContext;
+  if (!ctx || !GO_TYPE_NAME.test(name)) return;
+  const binding = role === 'operand' ? ctx.operandBinding : undefined;
+  const scope = binding?.declaredAtScope ?? ctx.scope;
+  const position = binding?.lookupPosition ?? ctx.position;
+  const claim = lookupNameClaim(scope, name, ctx.indexes, { purpose: 'type', position });
+  if (claim.bindings.length !== 1 || claim.scope?.kind === 'Class') return;
+  const def = claim.bindings[0].def;
+  const constraint = goParameterConstraint(def, ctx.indexes);
+  if (!constraint) return;
+  const terms = constraint.split('|').map((term) => term.trim().replace(/^~\s*/, ''));
+  const site = { scope: claim.scope?.id ?? scope, position: def.nameRange };
+  if (!terms.every((term) => selectGoName(term, site, ctx.indexes, 'type') === 'predeclared'))
+    return;
+  if (terms.length === 1 && (terms[0] === 'any' || terms[0] === 'comparable'))
+    return { id: goTypeDeclarationKey(def), terms: [] };
+  if (terms.every((term) => GO_INDEX_SCALAR.test(term)))
+    return {
+      id: goTypeDeclarationKey(def),
+      terms: terms.map((name) => predeclaredScalar(name)!.base),
+    };
 }
 
 /** Include methods promoted from embedded interfaces in the declaring scope. */

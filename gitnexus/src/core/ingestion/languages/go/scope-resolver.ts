@@ -14,35 +14,17 @@ import {
 import { detectGoInterfaceImplementations } from './interface-impls.js';
 import { populateGoRangeBindings } from './range-binding.js';
 import { expandGoWildcardNames } from './expand-wildcards.js';
-import { permitsGoIndex } from './index-operand.js';
-import { goMapValueType, goQualifiedTypeLookupSpelling } from './interpret.js';
+import { bindGoIndexedCalls } from './index-call-result.js';
+import { goContainerElement } from './index-container.js';
+import { registerGoIndexSources } from './index-constant.js';
+import { goQualifiedTypeLookupSpelling } from './interpret.js';
 import { goIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { goIsNamespaceMemberVisible } from './namespace-member-visibility.js';
 import { resolveGoImportBinding } from './import-binding.js';
 import { captureGoWorkspaceConfig, loadGoWorkspaceConfig } from './workspace-config.js';
 import { emitMethodOwnerEdges } from '../../scope-resolution/graph-bridge/ownership.js';
 
-const LINE_TERMINATOR_RE = /[\n\r\u2028\u2029]/;
-
-/**
- * Slice `[]T` and array `[N]T` / `[...]T` → the bracket text and the element
- * spelling. Scanned by hand: the equivalent `^\[([^\]]*)\]\s*(.+)$` regex
- * backtracks quadratically on long whitespace runs. Same strings, same
- * captures: the element is the text after the first `]` and its leading
- * whitespace, or — when only whitespace follows — the last whitespace char.
- */
-export function matchGoSliceElement(
-  type: string,
-): { readonly bracket: string; readonly element: string } | undefined {
-  if (!type.startsWith('[')) return undefined;
-  const close = type.indexOf(']');
-  if (close < 0) return undefined;
-  const rest = type.slice(close + 1);
-  const first = rest.search(/\S/);
-  const element = first < 0 ? rest.slice(-1) : rest.slice(first);
-  if (element === '' || LINE_TERMINATOR_RE.test(element)) return undefined;
-  return { bracket: type.slice(1, close), element };
-}
+export { matchGoSliceElement } from './index-container.js';
 
 export const goScopeResolver: ScopeResolver = {
   language: SupportedLanguages.Go,
@@ -95,17 +77,7 @@ export const goScopeResolver: ScopeResolver = {
   // ambiguity that made an unanswered index step fold onto the container. The
   // element is returned STILL DECORATED (`*User`) — the index step looks it up
   // through `stripTypePreservingDecoration` above, so the pointer resolves.
-  elementTypeOf: (containerType, via) => {
-    if (via.kind !== 'index') return undefined;
-    const t = containerType.trim();
-    if (t.startsWith('map[')) {
-      return goMapValueType(t, (key) => permitsGoIndex(via, key), via.rejectOperand);
-    }
-    const slice = matchGoSliceElement(t);
-    if (slice === undefined) return undefined;
-    if (!permitsGoIndex(via, undefined, slice.bracket)) return via.rejectOperand?.();
-    return slice.element.trim();
-  },
+  elementTypeOf: goContainerElement,
 
   buildMro: (graph, parsedFiles, nodeLookup) =>
     buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),
@@ -123,7 +95,11 @@ export const goScopeResolver: ScopeResolver = {
   isGlobalNameFallbackPlausible: goIsGlobalNameFallbackPlausible,
   isNamespaceMemberVisible: goIsNamespaceMemberVisible,
 
-  populateNamespaceSiblings: populateGoPackageSiblings,
+  populateNamespaceSiblings: (files, indexes, ctx) => {
+    registerGoIndexSources(indexes, ctx, files);
+    populateGoPackageSiblings(files, indexes, ctx);
+    bindGoIndexedCalls(files, indexes);
+  },
   mirrorNamespaceTypeBindings: mirrorGoNamespaceTypeBindings,
   // Go has structural interfaces: implementations are inferred by signature,
   // then fed into generic MRO/interface-dispatch.

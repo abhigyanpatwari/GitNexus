@@ -154,3 +154,54 @@ func BadArrayElement(users map[[2]string]User, k [2]int)          { users[k].Sav
 func BadChannelDirection(users map[chan<- int]User, k <-chan int) { users[k].Save() }
 func GoodReceiveChannel(users map[<-chan int]User, k chan int)    { users[k].Save() }
 func SliceExpression(v []User, i int)                             { v[i+1].Save() }
+
+type Item struct{ Mark int }
+func (Item) Store() {}
+type ValueKey int
+func (ValueKey) M() {}
+type PtrKey int
+func (*PtrKey) M() {}
+type Embedded struct{ ValueKey }
+type Required interface{ M() }
+type Empty interface{}
+type IntPointer = *int
+type TagKey = struct{ X int `json:"]"` }
+const Width = 1 + 1
+type Vec[VecKey any] []VecKey
+type Dict[MapKey comparable] map[MapKey]Item
+type Fixed[ArrayKey any] [2]ArrayKey
+type Ptr[PointerKey any] *PointerKey
+type Pipe[ChannelKey any] chan ChannelKey
+type Fn[FunctionKey any] func(FunctionKey)
+type Alias[AliasKey any] = []AliasKey
+
+func GoodMethod(m map[Required]Item, k ValueKey) { m[k].Store(); _ = m[k].Store }
+func GoodPointer(m map[Required]Item, k *PtrKey) { m[k].Store(); _ = m[k].Store }
+func GoodPromoted(m map[Required]Item, k Embedded) { m[k].Store(); _ = m[k].Store }
+func GoodEmbeddedPointer(m map[Required]Item, k *struct{ ValueKey }) { m[k].Store(); _ = m[k].Store }
+func GoodNil(m map[Required]Item) { m[nil].Store(); _ = m[nil].Store }
+func GoodEmpty(m map[Empty]Item, k *int) { m[k].Store(); _ = m[k].Store }
+func BadPointer(m map[interface{ M() }]Item, k *int) { m[k].Store(); _ = m[k].Store }
+func BadAlias(m map[Required]Item, k IntPointer) { m[k].Store(); _ = m[k].Store }
+func BadDoublePointer(m map[Required]Item, k **PtrKey) { m[k].Store(); _ = m[k].Store }
+func BadPointerToInterface(m map[Required]Item, k *Required) { m[k].Store(); _ = m[k].Store }
+func BadChannel(m map[Required]Item, k chan int) { m[k].Store(); _ = m[k].Store }
+func BadArray(m map[Required]Item, k [2]int) { m[k].Store(); _ = m[k].Store }
+func BadFunction(m map[Required]Item, k func()) { m[k].Store(); _ = m[k].Store }
+func BadEmpty(m map[Required]Item, k any) { m[k].Store(); _ = m[k].Store }
+func GoodArithmetic(m map[[1+1]int]Item, k [2]int) { m[k].Store(); _ = m[k].Store }
+func GoodNamedBound(m map[[Width]int]Item, k [0x2]int) { m[k].Store(); _ = m[k].Store }
+func BadArithmetic(m map[[1+1]int]Item, k [3]int) { m[k].Store(); _ = m[k].Store }
+func BadNamedBound(m map[[Width]int]Item, k [3]int) { m[k].Store(); _ = m[k].Store }
+func BadConstantIndex(m [Width]Item) { m[2].Store(); _ = m[2].Store }
+func GoodShadowedBound(m map[[Width]int]Item) { const Width = 2; var k [Width]int; m[k].Store(); _ = m[k].Store }
+func BadShadowedBound(m map[[Width]int]Item) { const Width = 3; var k [Width]int; m[k].Store(); _ = m[k].Store }
+func GoodTag(m map[struct{ X int `json:"]"` }]Item, k TagKey) { m[k].Store(); _ = m[k].Store }
+func GoodQuotedTag(m map[struct{ X int "json:\"[\"" }]Item, k struct{ X int "json:\"[\"" }) { m[k].Store(); _ = m[k].Store }
+func GoodRuneBound(m map[['['-'Z']int]Item, k [1]int) { m[k].Store(); _ = m[k].Store }
+func GoodComment(m map[struct{ X /* ] */ int }]Item, k struct{ X int }) { m[k].Store(); _ = m[k].Store }
+func BadAnyInt(m map[any]Item) { m[0x10000000000000000].Store(); _ = m[0x10000000000000000].Store }
+func GoodAnyFloat(m map[any]Item) { m[18446744073709551616.0].Store(); _ = m[18446744073709551616.0].Store }
+func BadQuotedArray(m map[[']'-'[' ]int]Item, k [3]int) { m[k].Store(); _ = m[k].Store }
+func GoodRuneLength(m [']'-'[' ]Item) { m[1].Store(); _ = m[1].Store }
+func BadRuneLength(m [']'-'[' ]Item) { m[2].Store(); _ = m[2].Store }
