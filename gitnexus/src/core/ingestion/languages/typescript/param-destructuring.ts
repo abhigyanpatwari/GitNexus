@@ -277,7 +277,17 @@ function declaredFieldType(
   return name ? { name, consumed, anchor: node } : undefined;
 }
 
-/** A missing property may take its binding default. An unknown overwrite cannot. */
+/** `undefined`, `void 0` and parenthesised forms: a value that takes the binding default. */
+function isUndefinedValue(node: SyntaxNode | null): boolean {
+  if (node?.type === 'parenthesized_expression') return isUndefinedValue(node.namedChild(0));
+  if (node?.type === 'undefined') return true;
+  return node?.type === 'unary_expression' && node.childForFieldName('operator')?.type === 'void';
+}
+
+/**
+ * A missing property, or one written as `undefined`, takes its binding default.
+ * An unknown overwrite cannot.
+ */
 function objectLiteralValue(object: SyntaxNode, key: string): SyntaxNode | 'unknown' | null {
   const members = [...object.namedChildren];
   members.reverse();
@@ -286,7 +296,9 @@ function objectLiteralValue(object: SyntaxNode, key: string): SyntaxNode | 'unkn
     if (member.type !== 'pair') return 'unknown';
     const name = propertyKey(member.childForFieldName('key'));
     if (!name) return 'unknown';
-    if (name === key) return member.childForFieldName('value');
+    if (name !== key) continue;
+    const value = member.childForFieldName('value');
+    return isUndefinedValue(value) ? null : value;
   }
   return null;
 }

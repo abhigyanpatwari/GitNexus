@@ -683,6 +683,16 @@ export function spreadField({item = new ValueLeaf()} = {...overwrites}) { return
 export function ownAfterSpread({item} = {...overwrites, item: new ValueLeaf()}) { return item.ping(); }
 export class ChoiceBox { item: ValueLeaf | OtherValue = new ValueLeaf(); }
 export function namedChoice({item = new ValueLeaf()}: ChoiceBox) { return item.ping(); }
+// A property written as undefined takes the binding default, like a missing one (tsc types item as ValueLeaf).
+export function explicitUndefined({item = new ValueLeaf()} = {item: undefined}) { return item.ping(); }
+export function explicitVoid({item = new ValueLeaf()} = {item: void 0}) { return item.ping(); }
+export function parenthesisedUndefined({item = new ValueLeaf()} = {item: (undefined)}) { return item.ping(); }
+export function nestedUndefined({box: {item = new ValueLeaf()} = {}} = {box: {item: undefined}}) { return item.ping(); }
+export function explicitNull({item = new ValueLeaf()} = {item: null}) { return item.ping(); }
+`,
+    'default-values.js': `
+class JsLeaf { ping() { return 'js'; } }
+function jsExplicitUndefined({item = new JsLeaf()} = {item: undefined}) { return item.ping(); }
 `,
   });
 
@@ -696,6 +706,21 @@ export function namedChoice({item = new ValueLeaf()}: ChoiceBox) { return item.p
   it('refuses a member unique to one arm of a named property', () => {
     expect(methodTargets(result(), 'namedChoice')).toEqual([]);
     expectRefusal(result(), 'default-values.ts', 11, 'ping', 'receiver-unresolved');
+  });
+  it.each([
+    ['default-values.ts', 'explicitUndefined', 'ValueLeaf'],
+    ['default-values.ts', 'explicitVoid', 'ValueLeaf'],
+    ['default-values.ts', 'parenthesisedUndefined', 'ValueLeaf'],
+    ['default-values.ts', 'nestedUndefined', 'ValueLeaf'],
+    ['default-values.js', 'jsExplicitUndefined', 'JsLeaf'],
+  ] as const)(
+    'takes the binding default of a property written as undefined in %s %s',
+    (file, caller, owner) => {
+      expect(methodTargets(result(), caller)).toEqual([`Method:${file}:${owner}.ping#0`]);
+    },
+  );
+  it('does not take the binding default of a property written as null', () => {
+    expect(methodTargets(result(), 'explicitNull')).toEqual([]);
   });
   it.each(['objectIntermediate', 'ownAfterSpread'])(
     'retains the definite object value in %s',
