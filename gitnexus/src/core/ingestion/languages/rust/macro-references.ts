@@ -135,6 +135,10 @@ function resolveEvaluation(
   // it is a module path like any other, bound under its written spelling (macro-scope.ts).
   const standardPath = STD_PATH.test(path) && (context.standardRoot || path.startsWith('::'));
   if (standardPath || path.startsWith('::')) return standardFromPath(path, context);
+  // Any other path (`self::take`, `super::take`, `a::take`) is looked up under its written
+  // spelling: `bindWrittenPathMacros` (macro-scope.ts) bound each module-qualified invocation
+  // under that spelling, in the scope of the invocation, to the macro the path names. A path
+  // rustc rejects, or one that names nothing indexed, has no such binding and finds no candidate.
   const name = path.replace(/^r#/u, '');
   const candidates = context
     .lookup({ ...site, kind: 'macro', name })
