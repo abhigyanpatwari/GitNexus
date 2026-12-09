@@ -923,7 +923,23 @@ export interface MountedFetchRoutes {
   ordinary: ReadonlySet<string>;
 }
 
-/** A relocated route needs a compatible request method and, when known, the actual base. */
+function routeKeyMethod(routeKey: string, mounts?: MountedFetchRoutes): string | undefined {
+  if (mounts?.methods.has(routeKey)) return mounts.methods.get(routeKey);
+  const space = routeKey.indexOf(' ');
+  return space > 0 ? normalizeRouteMethod(routeKey.slice(0, space)) : undefined;
+}
+
+function ordinaryRouteMethodMatches(
+  callMethod: string | undefined,
+  routeKey: string,
+  mounts?: MountedFetchRoutes,
+): boolean {
+  if (callMethod === undefined) return true;
+  const routeMethod = routeKeyMethod(routeKey, mounts);
+  return !routeMethod || routeMethod === '*' || routeMethod === callMethod;
+}
+
+/** A route match filters by request method when known, plus any relocated base. */
 export function requestRouteKeys(
   call: ExtractedFetchCall,
   normalized: string,
@@ -931,9 +947,15 @@ export function requestRouteKeys(
   mounts?: MountedFetchRoutes,
 ): string[] {
   const servedKeys = matchFetchRouteKeys(normalized, served) ?? [];
-  if (!mounts) return servedKeys;
+  if (!mounts) {
+    return servedKeys.filter((key) => ordinaryRouteMethodMatches(call.httpMethod, key));
+  }
   const keys = new Set(
-    servedKeys.filter((key) => !mounts.methods.has(key) || mounts.ordinary.has(key)),
+    servedKeys.filter(
+      (key) =>
+        (!mounts.methods.has(key) || mounts.ordinary.has(key)) &&
+        ordinaryRouteMethodMatches(call.httpMethod, key, mounts),
+    ),
   );
   let relocated = servedKeys;
   if (call.mountedFetchURL !== undefined) {
@@ -950,6 +972,7 @@ export function requestRouteKeys(
 
 /** An ambiguous ordinary match still contributes to the file's historical request count. */
 function matchesOrdinaryRoute(
+  callMethod: string | undefined,
   normalized: string,
   served: Map<string, string[]>,
   mounts?: MountedFetchRoutes,
@@ -957,7 +980,11 @@ function matchesOrdinaryRoute(
   for (const [url, keys] of served) {
     if (
       routeMatches(normalized, url) &&
-      keys.some((key) => !mounts?.methods.has(key) || mounts.ordinary.has(key))
+      keys.some(
+        (key) =>
+          (!mounts?.methods.has(key) || mounts.ordinary.has(key)) &&
+          ordinaryRouteMethodMatches(callMethod, key, mounts),
+      )
     )
       return true;
   }
@@ -969,9 +996,11 @@ function matchesOrdinaryRoute(
  * When consumerContents is provided, extracts property access patterns from
  * consumer files and encodes them in the edge reason field.
  *
- * Ordinary routes retain URL-only matching (#2289), including every verb at a
- * shared URL. For relocated routes, the provider supplies the request method
- * and any known base so a new edge identifies a compatible route.
+ * When a call's HTTP method is known (`GET`, `POST`, etc.), only routes with a
+ * compatible verb (or verb-less/`*` routes) match; calls whose method cannot be
+ * read from source keep URL-only matching (#4569). For relocated routes, the
+ * provider supplies the request method and any known base so a new edge
+ * identifies a compatible route.
  *
  * The edge is file-level. Its reason also names the callables that hold the
  * request sites, one `|via:<id>` field each, under the same attribution as the
@@ -998,7 +1027,7 @@ export const processNextjsFetchRoutes = (
     if (!normalized) continue;
     const keys = requestRouteKeys(call, normalized, routeUrlToKeys, mounts);
     keysByCall.set(call, keys);
-    if (keys.length || matchesOrdinaryRoute(normalized, routeUrlToKeys, mounts))
+    if (keys.length || matchesOrdinaryRoute(call.httpMethod, normalized, routeUrlToKeys, mounts))
       routeCountByFile.set(call.filePath, (routeCountByFile.get(call.filePath) ?? 0) + 1);
   }
 

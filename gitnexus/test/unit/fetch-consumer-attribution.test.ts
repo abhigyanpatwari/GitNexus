@@ -185,4 +185,46 @@ describe('FETCHES consumer attribution (#3644)', () => {
 
     expect(reasons(graph)).toEqual(['fetch-url-match']);
   });
+
+  it('filters ordinary route matches by HTTP method when known and keeps all verbs when unknown (#4569)', () => {
+    const cats = new Map([['/api/cats', ['GET /api/cats', 'POST /api/cats']]]);
+
+    const getGraph = createKnowledgeGraph();
+    processNextjsFetchRoutes(
+      getGraph,
+      [{ ...site(3, 'src/get.ts', '/api/cats'), httpMethod: 'GET' }],
+      cats,
+    );
+    expect([...getGraph.iterRelationships()].map((r) => r.targetId)).toEqual([
+      'Route:GET /api/cats',
+    ]);
+
+    const postGraph = createKnowledgeGraph();
+    processNextjsFetchRoutes(
+      postGraph,
+      [{ ...site(3, 'src/post.ts', '/api/cats'), httpMethod: 'POST' }],
+      cats,
+    );
+    expect([...postGraph.iterRelationships()].map((r) => r.targetId)).toEqual([
+      'Route:POST /api/cats',
+    ]);
+
+    const unknownGraph = createKnowledgeGraph();
+    processNextjsFetchRoutes(unknownGraph, [site(3, 'src/dyn.ts', '/api/cats')], cats);
+    expect([...unknownGraph.iterRelationships()].map((r) => r.targetId).sort()).toEqual([
+      'Route:GET /api/cats',
+      'Route:POST /api/cats',
+    ]);
+
+    const wildcard = new Map([['/api/any', ['/api/any']]]);
+    const wildcardGraph = createKnowledgeGraph();
+    processNextjsFetchRoutes(
+      wildcardGraph,
+      [{ ...site(3, 'src/any.ts', '/api/any'), httpMethod: 'DELETE' }],
+      wildcard,
+    );
+    expect([...wildcardGraph.iterRelationships()].map((r) => r.targetId)).toEqual([
+      'Route:/api/any',
+    ]);
+  });
 });

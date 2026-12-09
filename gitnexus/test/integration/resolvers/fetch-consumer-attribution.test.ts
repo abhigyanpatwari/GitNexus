@@ -1,10 +1,13 @@
 import { describe, it, expect, beforeAll } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'path';
 import {
   FIXTURES,
   getNodesByLabelFull,
   getRelationships,
   runPipelineFromRepo,
+  writeFixtureRepo,
   type PipelineResult,
 } from './helpers.js';
 
@@ -59,5 +62,51 @@ describe('FETCHES consumer attribution through the pipeline (#3644)', () => {
       .map((e) => `${e.sourceFilePath}:${e.source}`)
       .sort();
     expect(callers).toEqual(['src/app.ts:loadApp', 'src/header.ts:refreshHeader']);
+  });
+
+  it('links ordinary GET and POST fetch calls only to the matching HTTP verb route (#4569)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-fetch-method-match-'));
+    try {
+      writeFixtureRepo(dir, {
+        'server.js': `const express = require('express');
+const app = express();
+function listCats(req, res) { res.json([]); }
+function addCat(req, res) { res.json({}); }
+app.get('/api/cats', listCats);
+app.post('/api/cats', addCat);
+module.exports = app;
+`,
+        'client-get.js': `export function plainLiteral() {
+  return fetch('/api/cats');
+}
+`,
+        'client-post.js': `export function postLiteral() {
+  return fetch('/api/cats', { method: 'POST' });
+}
+`,
+        'client-dynamic.js': `export function dynamicMethod(m) {
+  return fetch('/api/cats', { method: m });
+}
+export function spreadOptions(opts) {
+  return fetch('/api/cats', { ...opts });
+}
+`,
+      });
+      const methodResult = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
+      const targetsFor = (file: string) =>
+        getRelationships(methodResult, 'FETCHES')
+          .filter((e) => e.sourceFilePath === file)
+          .map((e) => e.rel.targetId)
+          .sort();
+
+      expect(targetsFor('client-get.js')).toEqual(['Route:GET /api/cats']);
+      expect(targetsFor('client-post.js')).toEqual(['Route:POST /api/cats']);
+      expect(targetsFor('client-dynamic.js')).toEqual([
+        'Route:GET /api/cats',
+        'Route:POST /api/cats',
+      ]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

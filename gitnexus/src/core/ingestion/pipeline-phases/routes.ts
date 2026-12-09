@@ -207,7 +207,7 @@ function filesByRouteKey(
           actual: call.mountedFetchURL,
           method: call.httpMethod,
         })
-      : call.fetchURL;
+      : `${call.httpMethod ?? ''}\0${call.fetchURL}`;
     if (!routeKeysByUrl.has(key)) {
       const normalized = normalizeFetchURL(call.fetchURL);
       routeKeysByUrl.set(
