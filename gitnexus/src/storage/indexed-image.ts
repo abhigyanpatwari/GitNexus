@@ -52,7 +52,11 @@ async function hashCheckedOutBlob(
 
 /** Which side of its diff the index holds for each modified, indexed file. */
 export interface IndexedImages {
-  /** Files indexed as their diff's OLD side, with their old-side hunks. */
+  /**
+   * Files indexed as their diff's OLD side, with their old-side hunks. For an
+   * unstaged diff over staged edits whose index holds HEAD, the hunks are
+   * translated into HEAD's line space.
+   */
   preImage: Map<FileDiff, DiffHunk[]>;
   /**
    * Indexed files whose recorded hash matches neither side (a third revision,
@@ -65,7 +69,9 @@ export interface IndexedImages {
 /**
  * Compare each modified file's recorded hash with its diff's new side, then its
  * old side. A post-image match keeps the post-image mapping `detect_changes`
- * has always used, as does a file with no recorded hash. Added and deleted
+ * has always used, as does a file with no recorded hash. For `unstaged`, whose
+ * old side is the staged blob, a HEAD match also counts: the old-side hunks are
+ * carried through the staged diff into HEAD's lines. Added and deleted
  * files are not considered: deleted files already map with their old side.
  *
  * `scope` is the `detect_changes` scope: for `staged` the new side is the
@@ -97,7 +103,7 @@ export async function classifyIndexedImages(
 
   const sides = await mapConcurrent(
     candidates,
-    async ({ file, oldBlob, newBlob }): Promise<'post' | 'pre' | 'neither'> => {
+    async ({ file, hunks, oldBlob, newBlob }): Promise<'post' | 'neither' | DiffHunk[]> => {
       const indexedNew = recorded(file.filePath);
       if (indexedNew !== undefined) {
         const newHash =
@@ -108,23 +114,116 @@ export async function classifyIndexedImages(
       }
       const oldPath = file.oldFilePath ?? file.filePath;
       const indexedOld = recorded(oldPath);
+      if (indexedOld === undefined) return 'neither';
+      if ((await hashCheckedOutBlob(cwd, oldBlob, oldPath)) === indexedOld) return hunks;
+      // Analyze, stage part of the work, keep editing: the unstaged diff's old
+      // side is the staged blob, but the index still holds HEAD. Carry the
+      // ranges back through the staged diff into HEAD's line space.
       if (
-        indexedOld !== undefined &&
-        (await hashCheckedOutBlob(cwd, oldBlob, oldPath)) === indexedOld
+        scope === 'unstaged' &&
+        (await hashCheckedOutBlob(cwd, `HEAD:${oldPath}`, oldPath)) === indexedOld
       ) {
-        return 'pre';
+        const staged = await stagedHunkHeaders(cwd, oldPath);
+        if (staged) return hunks.map((hunk) => stagedRangeToHead(hunk, staged));
       }
       return 'neither';
     },
     { concurrency: HASH_CONCURRENCY },
   );
 
-  candidates.forEach(({ file, hunks }, i) => {
+  candidates.forEach(({ file }, i) => {
     const side = sides[i] ?? 'neither';
-    if (side === 'pre') result.preImage.set(file, hunks);
+    if (Array.isArray(side)) result.preImage.set(file, side);
     else if (side === 'neither') result.neither.push(file);
   });
   return result;
+}
+
+/** Line counts from one `-U0` hunk header, `@@ -oldStart,oldCount +newStart,newCount @@`. */
+export interface HunkHeader {
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+}
+
+const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+/** The `HEAD`-to-index hunks of one file, in order. `null` when git fails. */
+async function stagedHunkHeaders(cwd: string, filePath: string): Promise<HunkHeader[] | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      [
+        // The path is a file name, not a pattern (`:` magic, `*` globs).
+        '--literal-pathspecs',
+        'diff',
+        '--cached',
+        '--no-ext-diff',
+        '--no-renames',
+        '--color=never',
+        '--inter-hunk-context=0',
+        '-U0',
+        '--',
+        filePath,
+      ],
+      { cwd, maxBuffer: 256 * 1024 * 1024, timeout: 30_000, windowsHide: true },
+    );
+    const headers: HunkHeader[] = [];
+    for (const line of stdout.split('\n')) {
+      const m = HUNK_HEADER.exec(line);
+      if (!m) continue;
+      headers.push({
+        oldStart: Number(m[1]),
+        oldCount: m[2] === undefined ? 1 : Number(m[2]),
+        newStart: Number(m[3]),
+        newCount: m[4] === undefined ? 1 : Number(m[4]),
+      });
+    }
+    return headers;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Where staged line `line` sits in HEAD. A line the staged diff added has no
+ * HEAD counterpart, so it takes the HEAD lines that hunk replaced: their first
+ * (`edge: 'start'`) or last (`'end'`) line, or the gap a pure insertion sits in.
+ */
+function stagedLineToHead(
+  line: number,
+  staged: readonly HunkHeader[],
+  edge: 'start' | 'end',
+): number {
+  let shift = 0;
+  for (const h of staged) {
+    // A pure deletion sits after staged line `newStart`; an addition covers
+    // staged lines newStart .. newStart + newCount - 1.
+    const lastStaged = h.newCount === 0 ? h.newStart : h.newStart + h.newCount - 1;
+    if (line > lastStaged) {
+      shift += h.oldCount - h.newCount;
+      continue;
+    }
+    if (h.newCount > 0 && line >= h.newStart) {
+      if (h.oldCount === 0) return edge === 'start' ? h.oldStart + 1 : h.oldStart;
+      return edge === 'start' ? h.oldStart : h.oldStart + h.oldCount - 1;
+    }
+    break;
+  }
+  return line + shift;
+}
+
+/**
+ * Translate a range in the staged file's line space (an unstaged diff's old
+ * side, possibly an empty insertion gap) into HEAD's line space.
+ */
+export function stagedRangeToHead(range: DiffHunk, staged: readonly HunkHeader[]): DiffHunk {
+  const startLine = stagedLineToHead(range.startLine, staged, 'start');
+  const endLine = stagedLineToHead(range.endLine, staged, 'end');
+  // A gap that straddles a staged deletion lands where the deleted HEAD lines were.
+  if (startLine > endLine + 1) return { startLine: endLine + 1, endLine: startLine - 1 };
+  return { startLine, endLine };
 }
 
 /**
