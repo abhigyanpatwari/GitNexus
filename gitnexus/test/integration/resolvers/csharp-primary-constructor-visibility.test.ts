@@ -46,9 +46,9 @@ public static class Calls {
  public static object CaseSameAbstractRecord() => new Shelf.AbstractRecord(1);
 }`,
   });
-  const owners = getCsharpParser().parse(types).rootNode.descendantsOfType([
-    'class_declaration', 'struct_declaration', 'record_declaration',
-  ]);
+  const owners = getCsharpParser()
+    .parse(types)
+    .rootNode.descendantsOfType(['class_declaration', 'struct_declaration', 'record_declaration']);
   const parsed = extractParsedFile(csharpProvider, types, 'Types.cs');
 
   it.each([
@@ -62,21 +62,34 @@ public static class Calls {
     ['HiddenRecordStruct', 'public'],
     ['AbstractClass', 'protected'],
     ['AbstractRecord', 'protected'],
-  ])('captures the primary constructor of %s as %s in both extraction paths', (name, visibility) => {
-    const owner = owners.find((node) => node.childForFieldName('name')?.text === name)!;
-    const method = csharpProvider.methodExtractor?.extract(owner, {
-      filePath: 'Types.cs', language: SupportedLanguages.CSharp,
-    })?.methods.find((candidate) => candidate.name === name);
-    const capture = parsed?.localDefs.find((candidate) => candidate.type === 'Constructor' && candidate.qualifiedName === name);
-    expect([method?.visibility, capture?.valueNamespaceRestrictions]).toEqual([visibility, [visibility]]);
-  });
+  ])(
+    'captures the primary constructor of %s as %s in both extraction paths',
+    (name, visibility) => {
+      const owner = owners.find((node) => node.childForFieldName('name')?.text === name)!;
+      const method = csharpProvider.methodExtractor
+        ?.extract(owner, {
+          filePath: 'Types.cs',
+          language: SupportedLanguages.CSharp,
+        })
+        ?.methods.find((candidate) => candidate.name === name);
+      const capture = parsed?.localDefs.find(
+        (candidate) => candidate.type === 'Constructor' && candidate.qualifiedName === name,
+      );
+      expect([method?.visibility, capture?.valueNamespaceRestrictions]).toEqual([
+        visibility,
+        [visibility],
+      ]);
+    },
+  );
 
   it.each([
     ['Types.cs:Shelf.CaseInsideInternalStruct', 'InternalStruct'],
     ['Types.cs:Shelf.CaseInsideHiddenStruct', 'HiddenStruct'],
     ['Calls.cs:Calls.CaseSameInternalStruct', 'InternalStruct'],
   ])('links %s to its primary constructor', (caller, name) => {
-    expect(calls.targetsOf(`Method:${caller}#0`)).toEqual([`Constructor:Types.cs:${name}.${name}#1`]);
+    expect(calls.targetsOf(`Method:${caller}#0`)).toEqual([
+      `Constructor:Types.cs:${name}.${name}#1`,
+    ]);
   });
 
   it.each([

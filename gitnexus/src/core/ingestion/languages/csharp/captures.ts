@@ -538,7 +538,9 @@ export function emitCsharpScopeCaptures(
 
     // Both extraction paths need a constructor declaration for the type's parameter list.
     const typeNode = nodeIfType(
-      nodeMap['@declaration.class'] ?? nodeMap['@declaration.struct'] ?? nodeMap['@declaration.record'],
+      nodeMap['@declaration.class'] ??
+        nodeMap['@declaration.struct'] ??
+        nodeMap['@declaration.record'],
       'class_declaration',
       'struct_declaration',
       'record_declaration',
@@ -746,7 +748,7 @@ function synthesizeCsharpInheritanceReferences(root: SyntaxNode): CaptureMatch[]
       // including its qualifier, generic arguments and the scope binding them.
       const written =
         base.type === 'primary_constructor_base_type' ? base.childForFieldName('type') : base;
-      if (partial && written && written.id !== nameNode.id)
+      if (partial && written !== null && written.id !== nameNode.id)
         match['@reference.qualified-name'] = nodeToCapture('@reference.qualified-name', written);
       out.push(match);
     }

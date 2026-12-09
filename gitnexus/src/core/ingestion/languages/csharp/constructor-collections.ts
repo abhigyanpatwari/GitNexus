@@ -15,7 +15,13 @@ const mutableList = generic + 'IList`1';
 const readCollection = generic + 'IReadOnlyCollection`1';
 const readList = generic + 'IReadOnlyList`1';
 const concreteList = generic + 'List`1';
-const genericInterfaces = [sequence, mutableCollection, mutableList, readCollection, readList];
+const genericInterfaces = new Set([
+  sequence,
+  mutableCollection,
+  mutableList,
+  readCollection,
+  readList,
+]);
 const nongenericInterfaces = [enumerable, collection, list];
 const collectionTypes = new Set([
   array,
@@ -96,7 +102,7 @@ function arrayInterface(
   convert: Convert,
 ): Match {
   if (target.path === array || implemented.get(array)?.has(target.path)) return 'applicable';
-  if (from.rank !== '[]' || !genericInterfaces.includes(target.path)) return 'inapplicable';
+  if (from.rank !== '[]' || !genericInterfaces.has(target.path)) return 'inapplicable';
   return target.item ? elementConversion(item, target.item, true, convert) : 'unknown';
 }
 

@@ -147,7 +147,9 @@ function candidateForm(
       if (position === last) parameters[i] = { ...formals[last], type: element };
     }
   }
-  const matches = new Set(args.map((arg, i) => argumentConversion(arg, parameters[i], conversions)));
+  const matches = new Set(
+    args.map((arg, i) => argumentConversion(arg, parameters[i], conversions)),
+  );
   if (matches.has('inapplicable')) return undefined;
   const supplied = new Set(positions);
   if (expanded) supplied.add(last);
@@ -218,7 +220,12 @@ function better(
 ): boolean {
   const preferences = new Set(
     args.map((arg, i) =>
-      conversionPreference(arg.type, left.parameters[i].type, right.parameters[i].type, conversions),
+      conversionPreference(
+        arg.type,
+        left.parameters[i].type,
+        right.parameters[i].type,
+        conversions,
+      ),
     ),
   );
   if (preferences.has(-1)) return false;
