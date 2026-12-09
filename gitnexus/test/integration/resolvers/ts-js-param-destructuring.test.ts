@@ -935,3 +935,43 @@ export function mixedParameters(u: User | null, { y }: { y: Other | null }): voi
     expect(targets('mixedParameters')).toEqual(['Method:mixed.ts:User.save#0']);
   });
 });
+
+// tsc: a `...rest` binder is a local like any other destructured name, so it shadows
+// an imported namespace of the same spelling; the call on it is refused, never bound to the import.
+describe('rest binders of destructured parameters', () => {
+  const result = useFixture('destructured-params', {
+    'lib.js': "export function ping() { return 'lib'; }\n",
+    'rest.js': `import * as Rest from './lib.js';
+export function viaNamespace() { return Rest.ping(); }
+export function viaRest({ a, ...Rest }) { return Rest.ping(); }
+export function viaNestedRest({ nested: { ...Rest } }) { return Rest.ping(); }
+`,
+    'rest.ts': `import * as Rest from './lib.js';
+export function viaNamespace() { return Rest.ping(); }
+export function viaRest({ a, ...Rest }: any) { return Rest.ping(); }
+export function viaNestedRest({ nested: { ...Rest } }: any) { return Rest.ping(); }
+`,
+  });
+
+  const pingTargets = (caller: string, file: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((edge) => edge.source === caller && edge.rel.sourceId.includes(file))
+      .map((edge) => edge.rel.targetId);
+
+  it.each(['rest.js', 'rest.ts'])(
+    'still binds the namespace where nothing shadows it in %s',
+    (file) => {
+      expect(pingTargets('viaNamespace', file)).toEqual([`Function:lib.js:ping`]);
+    },
+  );
+
+  it.each([
+    ['rest.js', 'viaRest', 3],
+    ['rest.js', 'viaNestedRest', 4],
+    ['rest.ts', 'viaRest', 3],
+    ['rest.ts', 'viaNestedRest', 4],
+  ] as const)('refuses the call on the rest binder in %s %s', (file, caller, line) => {
+    expect(pingTargets(caller, file)).toEqual([]);
+    expectRefusal(result(), file, line, 'ping', 'receiver-type-unresolved');
+  });
+});

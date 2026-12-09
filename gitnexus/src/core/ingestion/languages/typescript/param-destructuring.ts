@@ -202,7 +202,24 @@ function objectPattern(param: SyntaxNode): SyntaxNode | null {
   return pattern.type === 'object_pattern' ? pattern : null;
 }
 
-/** Preserve the local binder even when no receiver type can be proved. */
+/** Names bound by `...rest` elements of an object pattern, nested object patterns included. */
+function collectRestBinders(pattern: SyntaxNode, depth = 0): string[] {
+  if (depth >= MAX_DESTRUCTURE_DEPTH) return [];
+  const names: string[] = [];
+  for (const child of pattern.namedChildren) {
+    if (child?.type === 'rest_pattern') {
+      const binder = child.firstNamedChild;
+      if (binder && BINDING_IDENTIFIERS.has(binder.type))
+        names.push(canonicalTypeScriptName(binder.text));
+      continue;
+    }
+    const target = child && patternProperty(child)?.target;
+    if (target?.type === 'object_pattern') names.push(...collectRestBinders(target, depth + 1));
+  }
+  return names;
+}
+
+/** Preserve the local binder, a `...rest` binder included, even when no receiver type can be proved. */
 export function captureDestructuredParamNames(
   fn: SyntaxNode,
   match: Record<string, Capture>,
@@ -212,6 +229,7 @@ export function captureDestructuredParamNames(
     const pattern = param && objectPattern(param);
     if (pattern) {
       for (const field of collectObjectPatternFields(pattern)) names.push(field.localName);
+      names.push(...collectRestBinders(pattern));
     }
   }
   if (names.length)
