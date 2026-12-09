@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { getRelationships, useFixture } from '../support/fixtures.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from '../support/ordered.mjs';
 describe('Python implicit `return self` fluent chains', () => {
   const result = useFixture('inline/implicit-self-return', {
     'query.py': `class Query:
@@ -195,17 +195,18 @@ def use_negatives():
   });
 
   const calls = (caller: string): string[] =>
-    getRelationships(result(), 'CALLS')
-      .filter((c) => c.sourceFilePath === 'app.py' && c.source === caller)
-      .map((c) => c.rel.targetId)
-      .sort(compareCodeUnits);
+    ordered(
+      getRelationships(result(), 'CALLS')
+        .filter((c) => c.sourceFilePath === 'app.py' && c.source === caller)
+        .map((c) => c.rel.targetId),
+    );
 
   it('preserves distinct publications for repeated chained calls from one caller', () => {
     const targets = calls('use_chain');
     const countByTarget = new Map<string, number>();
     for (const target of targets) countByTarget.set(target, (countByTarget.get(target) ?? 0) + 1);
     assert.deepEqual(
-      [...countByTarget.values()].sort((a, b) => a - b),
+      ordered([...countByTarget.values()], (a, b) => a - b),
       [1, 1, 1, 2],
     );
   });

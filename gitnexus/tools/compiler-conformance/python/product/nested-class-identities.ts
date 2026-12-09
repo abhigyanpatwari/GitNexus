@@ -6,7 +6,7 @@ import {
   getNodesByLabelFull,
   getRelationships,
 } from '../../../../test/helpers/resolution-graph.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from '../support/ordered.mjs';
 import { FIXTURES, runPipelineFromRepo, type PipelineResult } from '../support/fixtures.js';
 
 describe('Python nested classes with the same simple name', () => {
@@ -23,9 +23,7 @@ describe('Python nested classes with the same simple name', () => {
       (node) => node.properties.qualifiedName,
     );
     assert.deepEqual(
-      classes
-        .filter((name) => name === 'UserForm.Meta' || name === 'PostForm.Meta')
-        .sort(compareCodeUnits),
+      ordered(classes.filter((name) => name === 'UserForm.Meta' || name === 'PostForm.Meta')),
       ['PostForm.Meta', 'UserForm.Meta'],
     );
   });

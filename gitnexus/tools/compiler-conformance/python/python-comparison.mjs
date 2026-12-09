@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { compareReports } from '../compare.mjs';
 
 const siteKey = ({ file, start, end }) => JSON.stringify([file, start, end]);
+const negativeKey = (site) => JSON.stringify([siteKey(site), site.status, site.exception]);
 const factKey = (site) =>
   JSON.stringify([site.file, site.start, site.end, site.owner, site.target]);
 const pairKey = (from, to) => JSON.stringify([from, to]);
@@ -215,7 +216,6 @@ export function verifyDriverCoverage(reference, config) {
   for (const site of reference.calls) {
     assert.ok(accounted.has(siteKey(site)), `Driver did not exercise ${display(site)}`);
   }
-  const negativeKey = (site) => JSON.stringify([siteKey(site), site.status, site.exception]);
   const pinned = new Set((config.negativeSites ?? []).map(negativeKey));
   for (const observation of reference.observations) {
     assert.ok(

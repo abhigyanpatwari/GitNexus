@@ -15,6 +15,8 @@ To run just the reporter and comparison controls, use `PYTHON_BIN=python3.13 nod
 
 The full comparison runs on Linux. Release CI also runs `node tools/compiler-conformance/python/check-products.mjs --platform` on Windows and macOS for the native filesystem import and path-order cases. Other migrated resolver cases execute on Linux. Product checks use the built CLI so V8 counters can be mapped to the original TypeScript files.
 
+The shared fixture-ownership check rejects Vitest access to registered on-disk and inline Python projects in any suite. New inline resolver projects belong to the same command. The Python ownership rule lists seven existing shared resolver suites which own independent programs for generic receiver matrices, library boundaries, framework routes, notebook extraction and parse-cache persistence. References to registered projects are checked in those suites too. Independent parser and scope-unit snippets run in Vitest.
+
 ## What the comparison checks
 
 `python-report.py` uses `sys.monitoring.CALL` to observe the actual callable. An AST inventory maps CPython instruction offsets to full source ranges. A fact identifies the caller file, half-open UTF-16 range, owning declaration and target declaration. The unique caller/target pairs also have to match the published graph. A single expression that dispatches to several targets has one site record per observed target. Repeated executions of the same target at the same site contribute one record.

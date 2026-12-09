@@ -9,7 +9,7 @@ import {
   useFixture,
   useDirectoryFixture,
 } from '../support/fixtures.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from '../support/ordered.mjs';
 
 // ---------------------------------------------------------------------------
 // Phase 14: Cross-file binding propagation
@@ -237,10 +237,9 @@ describe('Python method enrichment', () => {
 
   it('emits HAS_METHOD edges for Animal methods', () => {
     const hasMethod = getRelationships(result(), 'HAS_METHOD');
-    const animalMethods = hasMethod
-      .filter((e) => e.source === 'Animal')
-      .map((e) => e.target)
-      .sort(compareCodeUnits);
+    const animalMethods = ordered(
+      hasMethod.filter((e) => e.source === 'Animal').map((e) => e.target),
+    );
     assert.ok(animalMethods.includes('speak'));
     assert.ok(animalMethods.includes('classify'));
     assert.ok(animalMethods.includes('breathe'));

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { getRelationships, useFixture } from '../support/fixtures.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from '../support/ordered.mjs';
 describe('Python wildcard definitions and lexical namespace visibility', () => {
   const result = useFixture('inline/namespace-semantics', {
     'definitions.py':
@@ -291,9 +291,6 @@ def enclosing():
       (edge) => edge.rel.targetId === 'Function:class_target.py:helper',
     );
     assert.equal(classCalls.length, 2);
-    assert.deepEqual(classCalls.map((edge) => edge.source).sort(compareCodeUnits), [
-      'ClassOnly',
-      'WithModule',
-    ]);
+    assert.deepEqual(ordered(classCalls.map((edge) => edge.source)), ['ClassOnly', 'WithModule']);
   });
 });

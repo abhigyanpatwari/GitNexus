@@ -6,7 +6,7 @@ import {
   getRelationships,
   useFixture,
 } from '../support/fixtures.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from '../support/ordered.mjs';
 describe('Python value-reference edges (#3942, #3943)', () => {
   const result = useFixture('inline/value-references', {
     'config.py': `TIMEOUT = 30
@@ -549,10 +549,11 @@ def annotation_handler(db: Annotated[int, Depends(get_annotated_db)]):
 
   it('preserves Depends calls without adding references from the default', () => {
     assert.deepEqual(
-      getRelationships(result(), 'CALLS')
-        .filter((edge) => edge.target === 'get_db')
-        .map((edge) => edge.source)
-        .sort(compareCodeUnits),
+      ordered(
+        getRelationships(result(), 'CALLS')
+          .filter((edge) => edge.target === 'get_db')
+          .map((edge) => edge.source),
+      ),
       ['handler', 'typed_handler'],
     );
     for (const type of ['USES', 'ACCESSES']) {

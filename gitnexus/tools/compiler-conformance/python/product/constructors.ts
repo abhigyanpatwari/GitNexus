@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { assertUserAndRepoDefinitions } from '../support/model-assertions.js';
 import { describe, it } from 'node:test';
 import {
   assertIncludes,
@@ -7,7 +8,7 @@ import {
   useFixture,
   useDirectoryFixture,
 } from '../support/fixtures.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from '../support/ordered.mjs';
 
 // ---------------------------------------------------------------------------
 // Constructor-inferred type resolution: user = User(); user.save() → User.save
@@ -17,10 +18,7 @@ describe('Python constructor-inferred type resolution', () => {
   const result = useDirectoryFixture('lang-resolution/python-constructor-type-inference');
 
   it('detects User and Repo classes, both with save methods', () => {
-    assert.ok(getNodesByLabel(result(), 'Class').includes('User'));
-    assert.ok(getNodesByLabel(result(), 'Class').includes('Repo'));
-    const saveFns = getNodesByLabel(result(), 'Method').filter((m) => m === 'save');
-    assert.equal(saveFns.length, 2);
+    assertUserAndRepoDefinitions(result());
   });
 });
 
@@ -232,10 +230,11 @@ def make_star_shadowed():
     },
   ] as const) {
     it(`publishes the expected node labels and reasons for ${caller}`, () => {
-      const actual = getRelationships(run(), 'CALLS')
-        .filter((c) => c.source === caller && c.sourceFilePath === file)
-        .map((c) => `${c.targetLabel}:${c.rel.reason}`)
-        .sort(compareCodeUnits);
+      const actual = ordered(
+        getRelationships(run(), 'CALLS')
+          .filter((c) => c.source === caller && c.sourceFilePath === file)
+          .map((c) => `${c.targetLabel}:${c.rel.reason}`),
+      );
       assert.deepEqual(actual, publications);
     });
   }

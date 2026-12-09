@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import {
+  assertUserAndRepoDefinitions,
+  assertUserExtendsBaseModel,
+} from '../support/model-assertions.js';
 import { after, before, describe, it } from 'node:test';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -16,7 +20,13 @@ import {
   writeFixtureRepo,
   useDirectoryFixture,
 } from '../support/fixtures.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from '../support/ordered.mjs';
+
+function callEdges(result: PipelineResult): string[] {
+  return ordered(
+    getRelationships(result, 'CALLS').map((edge) => `${edge.source} -> ${edge.rel.targetId}`),
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Parent class resolution: EXTENDS edge
@@ -29,10 +39,7 @@ describe('Python parent resolution', () => {
   });
 
   it('emits EXTENDS edge: User → BaseModel', () => {
-    const extends_ = getRelationships(result(), 'EXTENDS');
-    assert.equal(extends_.length, 1);
-    assert.equal(extends_[0].source, 'User');
-    assert.equal(extends_[0].target, 'BaseModel');
+    assertUserExtendsBaseModel(result());
   });
 
   it('EXTENDS edge points to real graph node in base.py', () => {
@@ -73,10 +80,7 @@ describe('Python class-level annotation resolution', () => {
   const result = useDirectoryFixture('lang-resolution/python-class-annotations');
 
   it('detects User and Repo classes, both with save methods', () => {
-    assert.ok(getNodesByLabel(result(), 'Class').includes('User'));
-    assert.ok(getNodesByLabel(result(), 'Class').includes('Repo'));
-    const saveFns = getNodesByLabel(result(), 'Method').filter((m) => m === 'save');
-    assert.equal(saveFns.length, 2);
+    assertUserAndRepoDefinitions(result());
   });
 });
 
@@ -135,13 +139,15 @@ describe('Python module-qualified factory result types (#3498)', () => {
   }
 
   it('records the untyped receivers as dropped sites instead of an exact miss', () => {
-    const dropped = getResolutionOutcomes(result())
-      .filter((outcome) => outcome.kind === 'suppressed')
-      .filter(
-        (outcome) => outcome.reason === 'receiver-unresolved' && outcome.filePath === 'callers.py',
-      )
-      .map((outcome) => `${outcome.range.startLine}:${outcome.name}`)
-      .sort(compareCodeUnits);
+    const dropped = ordered(
+      getResolutionOutcomes(result())
+        .filter((outcome) => outcome.kind === 'suppressed')
+        .filter(
+          (outcome) =>
+            outcome.reason === 'receiver-unresolved' && outcome.filePath === 'callers.py',
+        )
+        .map((outcome) => `${outcome.range.startLine}:${outcome.name}`),
+    );
     assert.deepEqual(dropped, ['27:make', '33:m', '37:m', '42:m']);
   });
 });
@@ -227,11 +233,12 @@ def local_order():
   }
 
   it('records the undecided receivers as dropped sites', () => {
-    const dropped = getResolutionOutcomes(result())
-      .filter((outcome) => outcome.kind === 'suppressed')
-      .filter((outcome) => outcome.reason === 'receiver-unresolved')
-      .map((outcome) => `${outcome.filePath}:${outcome.range.startLine}:${outcome.name}`)
-      .sort(compareCodeUnits);
+    const dropped = ordered(
+      getResolutionOutcomes(result())
+        .filter((outcome) => outcome.kind === 'suppressed')
+        .filter((outcome) => outcome.reason === 'receiver-unresolved')
+        .map((outcome) => `${outcome.filePath}:${outcome.range.startLine}:${outcome.name}`),
+    );
     assert.deepEqual(dropped, ['billing/views.py:7:save', 'callers.py:10:m', 'callers.py:6:m']);
   });
 });
@@ -286,11 +293,6 @@ def inline_alias():
     if (storeDir !== undefined) fs.rmSync(storeDir, { recursive: true, force: true });
   });
 
-  const callEdges = (result: PipelineResult): string[] =>
-    getRelationships(result, 'CALLS')
-      .map((edge) => `${edge.source} -> ${edge.rel.targetId}`)
-      .sort(compareCodeUnits);
-
   it('emits the same CALLS edges as the in-memory run', () => {
     assert.deepEqual(callEdges(sealed), callEdges(inMemory));
   });
@@ -339,10 +341,7 @@ describe('Python nullable receiver resolution', () => {
   const result = useDirectoryFixture('lang-resolution/python-nullable-receiver');
 
   it('detects User and Repo classes, both with save methods', () => {
-    assert.ok(getNodesByLabel(result(), 'Class').includes('User'));
-    assert.ok(getNodesByLabel(result(), 'Class').includes('Repo'));
-    const saveFns = getNodesByLabel(result(), 'Method').filter((m) => m === 'save');
-    assert.equal(saveFns.length, 2);
+    assertUserAndRepoDefinitions(result());
   });
 });
 
@@ -353,10 +352,7 @@ describe('Python assignment chain propagation', () => {
   const result = useDirectoryFixture('lang-resolution/python-assignment-chain');
 
   it('detects User and Repo classes each with a save method', () => {
-    assert.ok(getNodesByLabel(result(), 'Class').includes('User'));
-    assert.ok(getNodesByLabel(result(), 'Class').includes('Repo'));
-    const saveFns = getNodesByLabel(result(), 'Method').filter((m) => m === 'save');
-    assert.equal(saveFns.length, 2);
+    assertUserAndRepoDefinitions(result());
   });
 });
 
@@ -370,10 +366,7 @@ describe('Python nullable (User | None) + assignment chain combined', () => {
   const result = useDirectoryFixture('lang-resolution/python-nullable-chain');
 
   it('detects User and Repo classes each with a save method', () => {
-    assert.ok(getNodesByLabel(result(), 'Class').includes('User'));
-    assert.ok(getNodesByLabel(result(), 'Class').includes('Repo'));
-    const saveFns = getNodesByLabel(result(), 'Method').filter((m) => m === 'save');
-    assert.equal(saveFns.length, 2);
+    assertUserAndRepoDefinitions(result());
   });
 });
 
@@ -386,10 +379,7 @@ describe('Python walrus operator (:=) assignment chain', () => {
   const result = useDirectoryFixture('lang-resolution/python-walrus-chain');
 
   it('detects User and Repo classes each with a save method', () => {
-    assert.ok(getNodesByLabel(result(), 'Class').includes('User'));
-    assert.ok(getNodesByLabel(result(), 'Class').includes('Repo'));
-    const saveFns = getNodesByLabel(result(), 'Method').filter((m) => m === 'save');
-    assert.equal(saveFns.length, 2);
+    assertUserAndRepoDefinitions(result());
   });
 });
 
@@ -401,10 +391,7 @@ describe('Python match/case as-pattern type binding', () => {
   const result = useDirectoryFixture('lang-resolution/python-match-case');
 
   it('detects User and Repo classes each with a save method', () => {
-    assert.ok(getNodesByLabel(result(), 'Class').includes('User'));
-    assert.ok(getNodesByLabel(result(), 'Class').includes('Repo'));
-    const saveFns = getNodesByLabel(result(), 'Method').filter((m) => m === 'save');
-    assert.equal(saveFns.length, 2);
+    assertUserAndRepoDefinitions(result());
   });
 });
 

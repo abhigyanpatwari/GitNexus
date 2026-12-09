@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
-import { pythonFixtureUses } from '../check-fixture-ownership.mjs';
+import { fixtureUses } from '../check-fixture-ownership.mjs';
+
+const pythonFixtureUses = (source, filename) => fixtureUses('python', source, filename);
 
 test('finds both direct and aliased readers of a Python resolver project', () => {
   const issues = pythonFixtureUses(`
@@ -37,5 +40,27 @@ test('catches a registered inline ID in any suite and permits an unrelated direc
   assert.deepEqual(
     issues.map((issue) => issue.path),
     ['inline/ctor-field'],
+  );
+});
+
+test('owns new inline resolver projects while independent scope units keep their own programs', () => {
+  const program = 'def lookup(): return 42\nassert lookup() == 42';
+  execFileSync(process.env.PYTHON_BIN ?? 'python3', ['-E', '-S', '-B', '-c', program]);
+  const source = `import { writeFixtureRepo } from './helpers';\nwriteFixtureRepo(dir, { 'service.py': ${JSON.stringify(program)} });`;
+  assert.deepEqual(
+    pythonFixtureUses(source, 'integration/resolvers/new-case.test.ts').map((item) => item.path),
+    ['service.py'],
+  );
+  assert.deepEqual(pythonFixtureUses(source, 'unit/scope-resolution/scope.test.ts'), []);
+  const registered = `import { useFixture } from './helpers'; useFixture('inline/ctor-field', {});`;
+  assert.deepEqual(
+    pythonFixtureUses(registered, 'integration/resolvers/local-import-persistence.test.ts').map(
+      (item) => item.path,
+    ),
+    ['inline/ctor-field'],
+  );
+  assert.deepEqual(
+    pythonFixtureUses(source, 'integration/resolvers/local-import-persistence.test.ts'),
+    [],
   );
 });

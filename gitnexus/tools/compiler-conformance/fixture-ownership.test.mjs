@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { javaFixtureUses } from './check-fixture-ownership.mjs';
+import { fixtureUses } from './check-fixture-ownership.mjs';
+
+const javaFixtureUses = (source, filename) => fixtureUses('java', source, filename);
 
 test('detects Java filesystem reads and writes through imports, path variables, and templates', () => {
   const uses = javaFixtureUses(

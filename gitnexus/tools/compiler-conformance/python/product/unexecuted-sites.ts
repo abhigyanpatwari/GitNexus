@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { it } from 'node:test';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from '../support/ordered.mjs';
 import { staticCallSites } from '../support/static-call-sites.js';
 
 interface ManifestProject {
@@ -20,5 +20,5 @@ it('requires a graph assertion for each unreachable CPython call', () => {
       sites.map(([span]) => `${fixture} ${caller.split(':', 2)[1]} ${span}`),
     ),
   );
-  assert.deepEqual(checked.sort(compareCodeUnits), reviewed.sort(compareCodeUnits));
+  assert.deepEqual(ordered(checked), ordered(reviewed));
 });

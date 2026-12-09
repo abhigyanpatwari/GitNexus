@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { PipelineResult } from '../../../../dist/types/pipeline.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from './ordered.mjs';
 import { staticCallSites } from './static-call-sites.js';
 
 // A resolver can identify a declaration by definition ID while the graph uses
@@ -58,7 +58,7 @@ function publishedAt(result: PipelineResult, callerId: string, span: string): st
     );
     targets.add(id);
   }
-  return [...targets].sort(compareCodeUnits);
+  return ordered([...targets]);
 }
 
 /** Assert the graph's deliberate static decisions when execution stopped earlier in the program. */
@@ -68,7 +68,7 @@ export function assertStaticPublications(fixture: string, result: PipelineResult
     for (const [span, ...expected] of sites) {
       assert.deepEqual(
         publishedAt(result, caller, span),
-        expected.sort(compareCodeUnits),
+        ordered(expected),
         `${fixture} ${caller} ${span}`,
       );
       checked.push(`${fixture} ${result.graph.getNode(caller).properties.filePath} ${span}`);

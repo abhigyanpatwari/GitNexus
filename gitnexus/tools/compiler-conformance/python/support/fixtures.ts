@@ -10,7 +10,7 @@ import {
 import type { PipelineResult } from '../../../../dist/types/pipeline.js';
 import { writeFixtureRepo } from '../../../../test/helpers/resolution-graph.js';
 import { cleanupTempDirSync } from '../../../../test/helpers/test-db.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from './ordered.mjs';
 import { checkInlinePythonProject } from '../check.mjs';
 import { assertStaticPublications } from './static-publications.js';
 
@@ -79,7 +79,7 @@ export function useFixture(
 }
 
 export function edgeSet(edges: Array<{ source: string; target: string }>): string[] {
-  return edges.map(({ source, target }) => `${source} → ${target}`).sort(compareCodeUnits);
+  return ordered(edges.map(({ source, target }) => `${source} → ${target}`));
 }
 
 export function getResolutionOutcomes(result: PipelineResult) {

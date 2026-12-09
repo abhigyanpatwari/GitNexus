@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import {
+  assertUserAndRepoDefinitions,
+  assertUserExtendsBaseModel,
+} from '../support/model-assertions.js';
 import { describe, it } from 'node:test';
 import {
   assertIncludes,
@@ -7,7 +11,7 @@ import {
   getRelationships,
   useDirectoryFixture,
 } from '../support/fixtures.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from '../support/ordered.mjs';
 
 // ---------------------------------------------------------------------------
 // Heritage: relative imports + class inheritance
@@ -27,10 +31,7 @@ describe('Python relative import & heritage resolution', () => {
   });
 
   it('emits exactly 1 EXTENDS edge: User → BaseModel', () => {
-    const extends_ = getRelationships(result(), 'EXTENDS');
-    assert.equal(extends_.length, 1);
-    assert.equal(extends_[0].source, 'User');
-    assert.equal(extends_[0].target, 'BaseModel');
+    assertUserExtendsBaseModel(result());
   });
 
   it('resolves all 3 relative imports', () => {
@@ -181,10 +182,7 @@ describe('Python receiver-constrained resolution', () => {
   const result = useDirectoryFixture('lang-resolution/python-receiver-resolution');
 
   it('detects User and Repo classes, both with save methods', () => {
-    assert.ok(getNodesByLabel(result(), 'Class').includes('User'));
-    assert.ok(getNodesByLabel(result(), 'Class').includes('Repo'));
-    const saveFns = getNodesByLabel(result(), 'Method').filter((m) => m === 'save');
-    assert.equal(saveFns.length, 2);
+    assertUserAndRepoDefinitions(result());
   });
 });
 
@@ -234,10 +232,9 @@ describe('Python plain import alias resolution (import X as Y)', () => {
 
   it('emits IMPORTS edges: app.py → models.py and app.py → auth.py', () => {
     const imports = getRelationships(result(), 'IMPORTS');
-    const importFiles = imports
-      .filter((i) => i.sourceFilePath === 'app.py')
-      .map((i) => i.targetFilePath)
-      .sort(compareCodeUnits);
+    const importFiles = ordered(
+      imports.filter((i) => i.sourceFilePath === 'app.py').map((i) => i.targetFilePath),
+    );
     assert.deepEqual(importFiles, ['auth.py', 'models.py']);
   });
 });

@@ -11,7 +11,7 @@ import {
   writeFixtureRepo,
   useDirectoryFixture,
 } from '../support/fixtures.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from '../support/ordered.mjs';
 
 // ---------------------------------------------------------------------------
 // Mixin self-dispatch: a method supplied only by a concrete subtype
@@ -78,16 +78,17 @@ describe('Python mixin self-dispatch', () => {
   });
 
   it('records only the expected mixin dispatch gaps and partial coverage', () => {
-    const unresolvedSites = getResolutionOutcomes(result())
-      .filter((outcome) => outcome.kind === 'suppressed')
-      .filter(
-        (outcome) => outcome.reason === 'receiver-unresolved' && outcome.filePath === 'mixins.py',
-      )
-      .map((outcome) => `${outcome.range.startLine}:${outcome.name}`)
-      .sort(compareCodeUnits);
+    const unresolvedSites = ordered(
+      getResolutionOutcomes(result())
+        .filter((outcome) => outcome.kind === 'suppressed')
+        .filter(
+          (outcome) => outcome.reason === 'receiver-unresolved' && outcome.filePath === 'mixins.py',
+        )
+        .map((outcome) => `${outcome.range.startLine}:${outcome.name}`),
+    );
     assert.deepEqual(
       unresolvedSites,
-      [
+      ordered([
         '3:helper',
         '6:helper',
         '9:helper',
@@ -99,7 +100,7 @@ describe('Python mixin self-dispatch', () => {
         '94:__private_hook',
         '99:abstract_hook',
         '104:duplicate_hook',
-      ].sort(compareCodeUnits),
+      ]),
     );
   });
 
@@ -151,14 +152,11 @@ describe('Python unproven subtype methods', () => {
         const unresolved = getResolutionOutcomes(result)
           .filter((outcome) => outcome.kind === 'suppressed')
           .filter((outcome) => outcome.name === 'hook' && outcome.reason === 'receiver-unresolved');
-        assert.deepEqual(
-          unresolved.flatMap((outcome) => outcome.candidateIds).sort(compareCodeUnits),
-          [
-            // AbstractWorker.hook (line 10) and Receiverless.hook (line 13).
-            'def:worker.py#10:4:Method:hook',
-            'def:worker.py#13:4:Method:hook',
-          ],
-        );
+        assert.deepEqual(ordered(unresolved.flatMap((outcome) => outcome.candidateIds)), [
+          // AbstractWorker.hook (line 10) and Receiverless.hook (line 13).
+          'def:worker.py#10:4:Method:hook',
+          'def:worker.py#13:4:Method:hook',
+        ]);
       } finally {
         fs.rmSync(repoDir, { recursive: true, force: true });
       }

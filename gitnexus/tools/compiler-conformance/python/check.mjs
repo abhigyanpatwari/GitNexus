@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compareCodeUnits } from '../compare.mjs';
+import { ordered } from './support/ordered.mjs';
 import {
   comparePythonReports,
   pythonProductReport,
@@ -42,7 +43,7 @@ export function fixtureEntries(configs) {
         `${name} needs pinned ${key}`,
       );
   }
-  return entries.sort(([a], [b]) => compareCodeUnits(a, b));
+  return ordered(entries, ([a], [b]) => compareCodeUnits(a, b));
 }
 
 export function runCPythonReport(dir, entry) {
@@ -108,7 +109,7 @@ function checkProductFixtures(entries) {
       GITNEXUS_PYTHON_CONFORMANCE_RECEIPTS: receipts,
     });
     const expected = entries.filter(([name]) => name.startsWith('inline/')).map(([name]) => name);
-    const completed = readdirSync(receipts).map(decodeURIComponent).sort(compareCodeUnits);
+    const completed = ordered(readdirSync(receipts).map(decodeURIComponent));
     assert.deepEqual(completed, expected, 'Every inline Python fixture must run');
     return expected.length;
   } finally {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { getRelationships, useFixture } from '../support/fixtures.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from '../support/ordered.mjs';
 // Issue #3794. Attribute reads and assignments are different operations:
 // https://docs.python.org/3/reference/expressions.html#attribute-references
 // https://docs.python.org/3/reference/simple_stmts.html#assignment-statements
@@ -135,10 +135,10 @@ export function readBox(b: Box): number { return b.size; }
         accesses.map((edge) => edge.rel.targetId),
         [`Property:pkg/model.py:Plain.${field}`, `Property:pkg/model.py:Plain.${field}`],
       );
-      assert.deepEqual(
-        accesses.map((edge) => edge.rel.reason?.split(': ').pop()).sort(compareCodeUnits),
-        ['read', 'write'],
-      );
+      assert.deepEqual(ordered(accesses.map((edge) => edge.rel.reason?.split(': ').pop())), [
+        'read',
+        'write',
+      ]);
       assert.equal(new Set(accesses.map((edge) => edge.rel.id)).size, 2);
     });
   }

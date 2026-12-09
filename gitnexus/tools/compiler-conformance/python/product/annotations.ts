@@ -9,7 +9,7 @@ import {
   useFixture,
   writeFixtureRepo,
 } from '../support/fixtures.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from '../support/ordered.mjs';
 
 // ---------------------------------------------------------------------------
 // Forward-referenced annotations: a parameter or return annotation may name a
@@ -398,13 +398,13 @@ def keeps():
   });
 
   const callsFrom = (source: string): string[] =>
-    [
+    ordered([
       ...new Set(
         getRelationships(result(), 'CALLS')
           .filter((c) => c.source === source && c.rel.targetId.startsWith('Method:'))
           .map((c) => c.rel.targetId),
       ),
-    ].sort(compareCodeUnits);
+    ]);
 
   // A function that binds `Self` anywhere makes it local: unbound at the nested
   // class's `def` (NameError), so the module's typing `Self` is not read.

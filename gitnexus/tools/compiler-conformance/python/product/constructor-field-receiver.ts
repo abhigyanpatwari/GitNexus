@@ -12,7 +12,7 @@ import {
   writeFixtureRepo,
   useDirectoryFixture,
 } from '../support/fixtures.js';
-import { compareCodeUnits } from '../../compare.mjs';
+import { ordered } from '../support/ordered.mjs';
 describe('Python calls through constructor-assigned receiver fields', () => {
   const result = useDirectoryFixture('lang-resolution/python-constructor-field-receiver');
 
@@ -283,13 +283,13 @@ describe('Python constructor-field receiver typing refuses a dotted callee (#280
   );
 
   function callTargets(callerId: string): string[] {
-    return [
+    return ordered([
       ...new Set(
         getRelationships(result, 'CALLS')
           .filter((edge) => edge.rel.sourceId === callerId)
           .map((edge) => edge.rel.targetId),
       ),
-    ].sort(compareCodeUnits);
+    ]);
   }
 
   // Every row's caller must exist before any target assertion means anything:
