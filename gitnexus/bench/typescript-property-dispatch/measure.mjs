@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { inSeries } from '../../src/lib/utils.ts';
 import { runBenchmarkTool } from '../lib/benchmark-tools.mjs';
 import { compareCodeUnits, fingerprintIds, rotatingSamples } from '../lib/identity-guard.mjs';
 
@@ -147,7 +148,6 @@ try {
     });
     return { index, round, output, elapsed: performance.now() - started };
   });
-  const { inSeries } = await import(runtimeUrl('lib/utils.js'));
   await inSeries(samples, async (sample) => {
     const { index, round, output, elapsed } = await sample;
     assert.deepEqual(output.scopeExtractionFailures ?? [], []);
