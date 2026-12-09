@@ -132,7 +132,10 @@ export function constructorOperand(
   const name = spelling.trim();
   const array = csharpArraySuffix(name);
   if (array) {
-    return array.ranks.reduceRight(arrayOf, constructorOperand(array.element, types, owner));
+    return array.ranks.reduceRight(
+      (element, rank) => arrayOf(element, rank),
+      constructorOperand(array.element, types, owner),
+    );
   }
   if (name.endsWith('?')) return nullable(constructorOperand(name.slice(0, -1), types, owner));
   if (name.startsWith('(') && name.endsWith(')')) return tupleOperand(name, types, owner);
