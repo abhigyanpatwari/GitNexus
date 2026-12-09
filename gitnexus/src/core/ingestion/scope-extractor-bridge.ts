@@ -71,10 +71,11 @@ export function extractParsedFile(
         ? (provider.preprocessSource?.(sourceText, filePath) ?? sourceText)
         : sourceText;
     // The emitter reads the text before the rewrite where the rewrite discards
-    // something it needs. A caller that already rewrote it passes that text.
+    // something it needs. A caller that already rewrote it passes that text;
+    // when nothing was rewritten here the emitter's text is already the original.
     const originalText =
       (typeof source === 'string' ? undefined : source.originalText) ??
-      (cachedTree === undefined ? sourceText : undefined);
+      (parseText === sourceText ? undefined : sourceText);
     const captures = provider.emitScopeCaptures(parseText, filePath, cachedTree, {
       ...(typeof source === 'string'
         ? { sourceKind: source }
