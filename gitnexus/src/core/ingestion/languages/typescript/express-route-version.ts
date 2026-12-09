@@ -29,9 +29,9 @@ function parsePartial(text: string, ignoresAfterWildcard: boolean): number[] | n
   const written = match.slice(1).filter((part) => part !== undefined);
   const isNumber = (part: string) => /^\d/.test(part);
   const wildcard = written.findIndex((part) => !isNumber(part));
-  if (wildcard < 0) return written.map((part) => Number(part));
+  if (wildcard < 0) return written.map(Number);
   if (!ignoresAfterWildcard && written.slice(wildcard).some((part) => isNumber(part))) return null;
-  return written.slice(0, wildcard).map((part) => Number(part));
+  return written.slice(0, wildcard).map(Number);
 }
 
 const fill = (p: number[]): Version => [p[0] ?? 0, p[1] ?? 0, p[2] ?? 0];
