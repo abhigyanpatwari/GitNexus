@@ -284,17 +284,12 @@ public class ConsumesOnlyController {
     assert.deepEqual(ingestionProviders(consumesOnly), new Set(['POST /', 'PUT /']));
   });
 
-  it('pins the deliberate class-array divergence: ingestion suppresses, group emits cross-product (#2280)', () => {
-    // A method-level array under a class-level ARRAY-form @RequestMapping. There
-    // is no single class prefix to apply, so ingestion suppresses the route
-    // rather than emit it unprefixed (a wrong signal). The group layer emits the
-    // full cross-product. This is a KNOWN gap (#2280), pinned here so the
-    // suppression can't silently regress into emitting wrong unprefixed routes.
-    // Ingestion suppresses scalar method paths and pathless mappings under such
-    // a class too. A class array whose elements are all constants suppresses
-    // the routes on both sides, a mixed literal-and-constant array keeps its
-    // literal arm on the group side, and an empty `{}` is no prefix at all;
-    // `java-const-route-parity.ts` pins those rows.
+  it('emits the cross-product of a class-level array and a method-level array on both sides (#2280)', () => {
+    // A method-level array under a class-level ARRAY-form @RequestMapping: Spring
+    // registers the handler under every class prefix and every method path. A Route
+    // node is keyed by method and URL, so ingestion publishes one per combination,
+    // as the group layer does. A constant class arm is not readable and is left out
+    // on both sides; `java-const-route-parity.ts` pins those rows.
     const src = `package com.example;
 import org.springframework.web.bind.annotation.*;
 
@@ -317,10 +312,7 @@ public class MultiPrefixController {
         'GET /base/two/alias',
       ]),
     );
-    // ingestion: suppressed — emits NO route for the array method (never a wrong
-    // unprefixed `GET /primary` / `GET /alias`).
-    assert.deepEqual(ingestion, new Set());
-    // And the divergence is asymmetric-by-design: ingestion ⊊ group here.
-    assert.notDeepEqual(ingestion, group);
+    // ingestion: the same four routes, never an unprefixed `GET /primary` / `GET /alias`.
+    assert.deepEqual(ingestion, group);
   });
 });

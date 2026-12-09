@@ -30,14 +30,13 @@ import {
   type SharedSpringType,
 } from '../../route-extractors/spring-shared.js';
 import { parseJavaConstOperands } from '../../route-extractors/java-const-resolver.js';
-import { normalizeExtractedRoutePath } from '../../route-extractors/route-path.js';
 
 import {
   annotationName,
   declarationAnnotations,
   directMethods,
   implementedInterfaceNames,
-  ingestionPrefix,
+  ingestionPrefixes,
   springMethodOwner,
   springTypeMappings,
 } from './spring-route-prefix.js';
@@ -91,7 +90,7 @@ const ROUTE_ANNOTATION_QUERY = `
 let routeAnnotationQuery: Parser.Query | undefined;
 
 type MethodContext = {
-  prefix: string;
+  prefixes: readonly string[];
   methods: readonly string[];
   permitsEmptyFold: boolean;
   prefixedByArray: boolean;
@@ -107,21 +106,13 @@ function springMethodContexts(root: Parser.SyntaxNode) {
       const enclosing = findEnclosingType(owner);
       if (mapping.prefix || (enclosing && mappings(enclosing.node).prefix)) return null;
     }
-    const prefix = ingestionPrefix(mapping.prefix);
-    if (prefix === null) return null;
-    // A folded empty path can only create a new graph edge if its persisted
-    // spelling is one of the patterns the type actually declares. The route
-    // is persisted under its normalized path, so each declared pattern is
-    // compared in that spelling: `"/api/"` and `"api"` both name `/api`.
-    const identity = normalizeExtractedRoutePath('', prefix);
-    const represented = mapping.prefix?.paths.some(
-      (path) => normalizeExtractedRoutePath('', path) === identity,
-    );
+    const prefixes = ingestionPrefixes(mapping.prefix);
+    if (prefixes === null) return null;
     return {
-      prefix,
-      prefixedByArray: !!prefix && mapping.prefix?.fromArray === true,
+      prefixes,
+      prefixedByArray: mapping.prefix?.fromArray === true && prefixes.every(Boolean),
       methods: typeRequestMethods(owner),
-      permitsEmptyFold: mapping.permitsEmptyFold && represented !== false,
+      permitsEmptyFold: mapping.permitsEmptyFold,
     };
   }
   return (method: Parser.SyntaxNode): MethodContext | null => {
@@ -167,15 +158,18 @@ function methodRoutes(
     annotationMethods.set(annotation.id, methods);
   }
   const handlerName = method.childForFieldName('name')?.text;
-  return intersectSpringHttpMethods(context.methods, methods).map((httpMethod) => ({
-    ...path,
-    filePath,
-    httpMethod,
-    decoratorName: name,
-    lineNumber: annotation.startPosition.row + lineOffset,
-    ...(context.prefix && { prefix: context.prefix }),
-    ...(handlerName && { handlerName }),
-  }));
+  const verbs = intersectSpringHttpMethods(context.methods, methods);
+  return context.prefixes.flatMap((prefix) =>
+    verbs.map((httpMethod) => ({
+      ...path,
+      filePath,
+      httpMethod,
+      decoratorName: name,
+      lineNumber: annotation.startPosition.row + lineOffset,
+      ...(prefix && { prefix }),
+      ...(handlerName && { handlerName }),
+    })),
+  );
 }
 
 function rememberRelativeRoot(

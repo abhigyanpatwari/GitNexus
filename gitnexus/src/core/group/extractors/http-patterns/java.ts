@@ -819,8 +819,8 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
   name: 'java-http',
   language: Java,
   // routeCoverage intentionally LEFT at the default 'partial' (#2138 Part 2).
-  // The source scan can emit several known class prefixes. Graph ingestion
-  // represents one prefix, so consumers of this plugin must keep the source scan.
+  // Graph ingestion and the source scan both publish a route per readable class
+  // prefix; consumers of this plugin keep the source scan until the flip.
   // `hasConsumerSignals` below is kept ready for that flip.
   // Consumer signals this plugin's scan() can detect: RestTemplate / WebClient /
   // OkHttp / Java-HttpClient / Apache-HttpClient call sites, OpenFeign

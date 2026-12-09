@@ -63,7 +63,7 @@ describe('Spring class-prefix reader: ingestion routes and shared types', () => 
     [
       'path and value arrays that agree',
       CLASS('@RequestMapping(path = {"/a", "/a2"}, value = {"/a", "/a2"})'),
-      [],
+      ['GET /a/m', 'GET /a2/m'],
       ['/a', '/a2'],
       false,
     ],
@@ -85,9 +85,37 @@ describe('Spring class-prefix reader: ingestion routes and shared types', () => 
     [
       'a prefix array with the root',
       CLASS('@RequestMapping({"/a", "/"})'),
-      ['GET /m'],
+      ['GET /a/m', 'GET /m'],
       ['/a', '/'],
       false,
+    ],
+    [
+      'a prefix array of two literals',
+      CLASS('@RequestMapping({"/a", "/b"})'),
+      ['GET /a/m', 'GET /b/m'],
+      ['/a', '/b'],
+      false,
+    ],
+    [
+      'a prefix array with a constant keeps the readable arm',
+      CLASS('@RequestMapping({"/a", P.X})'),
+      ['GET /a/m'],
+      ['/a'],
+      true,
+    ],
+    [
+      'a prefix array with a constant first keeps the readable arm',
+      CLASS('@RequestMapping({P.X, "/a"})'),
+      ['GET /a/m'],
+      ['/a'],
+      true,
+    ],
+    [
+      'a prefix array of constants publishes nothing',
+      CLASS('@RequestMapping({P.X, P.Y})'),
+      [],
+      [],
+      true,
     ],
     ['a placeholder prefix', CLASS('@RequestMapping("${api.base}")'), [], [], true],
     [

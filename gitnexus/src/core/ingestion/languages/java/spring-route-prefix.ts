@@ -204,14 +204,20 @@ export function springTypeMappings(root: Parser.SyntaxNode) {
   };
 }
 
-/** Ingestion stores one prefix. A known root arm keeps the method-relative route valid. */
-export function ingestionPrefix(prefix: PrefixArms | undefined): string | null {
-  if (!prefix) return '';
-  if (prefix.paths.includes('') || prefix.paths.includes('/')) return '';
-  if (!prefix.complete || !prefix.paths.length) return null;
-  const first = prefix.paths[0];
-  const identity = normalizeExtractedRoutePath('', first);
-  return prefix.paths.every((path) => normalizeExtractedRoutePath('', path) === identity)
-    ? first
-    : null;
+/**
+ * The class prefixes a method route is published under, one per distinct readable arm, as Spring
+ * registers a handler under every path of a class-level mapping. A Route node is keyed by method
+ * and URL, so several prefixes for one handler are several nodes, as for a method path array.
+ * Spellings of one arm (`"/a"`, `"a/"`) are one prefix, and a root arm (`""`, `"/"`) publishes the
+ * method-relative route. An arm the file cannot read (a constant, a placeholder) is left out, never
+ * guessed; with no readable arm the type publishes nothing, since the route would lose its prefix.
+ */
+export function ingestionPrefixes(prefix: PrefixArms | undefined): string[] | null {
+  if (!prefix) return [''];
+  const arms = new Map<string, string>();
+  for (const path of prefix.paths) {
+    const identity = normalizeExtractedRoutePath('', path);
+    if (!arms.has(identity)) arms.set(identity, identity === '/' ? '' : path);
+  }
+  return arms.size ? [...arms.values()] : null;
 }

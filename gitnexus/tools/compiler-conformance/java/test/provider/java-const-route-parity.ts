@@ -643,12 +643,12 @@ public class BooksController {
   public void constItems() {}
 }`;
 
-describe('an array-form class prefix is not a known single prefix', () => {
-  // `@RequestMapping({...})` registers every method under each element. The
-  // group side emits that cross-product for the literal elements; a constant
-  // element is unknown, so its half is missing, and when every element is a
-  // constant nothing is emitted. Ingestion has no cross-product at all, so it
-  // must not emit the methods unprefixed, whatever the method path shape.
+describe('an array-form class prefix publishes a route under each readable arm', () => {
+  // `@RequestMapping({...})` registers every method under each element. Both
+  // sides emit that cross-product for the literal elements; a constant element
+  // is unknown, so its half is missing, and when every element is a constant
+  // nothing is emitted. Neither side emits a method unprefixed, whatever the
+  // method path shape.
 
   it('suppresses every route under an array of constants on both sides', async () => {
     // Premise: the same controller without a prefix emits all five routes.
@@ -669,19 +669,14 @@ describe('an array-form class prefix is not a known single prefix', () => {
     '@RequestMapping({ApiPaths.V2, "/a"})',
     '@RequestMapping(path = {"/a", ApiPaths.V2})',
   ]) {
-    it(`keeps the group literal arm of ${mapping}; ingestion emits nothing`, async () => {
-      // Spring serves every method under `/a`, so the group side keeps that
-      // arm, as `main` does; only the constant's half stays missing. Element
-      // order and the named key must not change the answer.
+    it(`keeps the literal arm of ${mapping} on both sides`, async () => {
+      // Spring serves every method under `/a`, so both sides keep that arm, as
+      // `main` does on the group side; only the constant's half stays missing.
+      // Element order and the named key must not change the answer.
       const files = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController(mapping) };
-      assert.deepEqual(await groupProviders(files), [
-        'DELETE /a/x',
-        'GET /a',
-        'PATCH /a/items',
-        'POST /a',
-        'PUT /a',
-      ]);
-      assert.deepEqual(ingestionRoutes(files), []);
+      const expected = ['DELETE /a/x', 'GET /a', 'PATCH /a/items', 'POST /a', 'PUT /a'];
+      assert.deepEqual(await groupProviders(files), expected);
+      assert.deepEqual(ingestionRoutes(files), expected);
     });
   }
 
@@ -716,12 +711,12 @@ describe('an array-form class prefix is not a known single prefix', () => {
     assert.deepEqual(ingestionRoutes(withConstants), ingestionRoutes(literalOnly));
   });
 
-  it('keeps the group cross-product under an array of literals; ingestion emits nothing', async () => {
+  it('emits the cross-product of an array of literals on both sides', async () => {
     const files = {
       [CONSTS]: SHAPES_CONSTS,
       [CTL]: shapesController('@RequestMapping({"/a", "/b"})'),
     };
-    assert.deepEqual(await groupProviders(files), [
+    const expected = [
       'DELETE /a/x',
       'DELETE /b/x',
       'GET /a',
@@ -732,8 +727,32 @@ describe('an array-form class prefix is not a known single prefix', () => {
       'POST /b',
       'PUT /a',
       'PUT /b',
-    ]);
-    assert.deepEqual(ingestionRoutes(files), []);
+    ];
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
+  });
+
+  it('keeps the method-relative route and the prefixed one of {"/a", "/"} on both sides', async () => {
+    // Spring registers each handler at `/a/x` and at `/x`: a root arm does not
+    // hide the other arm.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController('@RequestMapping({"/a", "/"})'),
+    };
+    const expected = [
+      'DELETE /a/x',
+      'DELETE /x',
+      'GET /',
+      'GET /a',
+      'PATCH /a/items',
+      'PATCH /items',
+      'POST /',
+      'POST /a',
+      'PUT /',
+      'PUT /a',
+    ];
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
   });
 
   for (const mapping of ['@RequestMapping({"", "/"})', '@RequestMapping(value = {"", "/"})']) {
@@ -1112,7 +1131,12 @@ class Foreign {
     assert.deepEqual(ingestionRoutes(files), ['GET /{id}']);
   });
 
-  for (const other of ['"/v2"', 'ApiPaths.BASE']) {
+  // The root arm publishes the method-relative routes; another literal arm publishes its own
+  // prefixed copies, and a constant arm, which ingestion cannot fold, publishes none.
+  for (const [other, expected] of [
+    ['"/v2"', ['DELETE /', 'DELETE /v2', 'GET /health', 'GET /v2/health', 'POST /', 'POST /v2']],
+    ['ApiPaths.BASE', ['DELETE /', 'GET /health', 'POST /']],
+  ] as const) {
     for (const arms of [`"", ${other}`, `${other}, ""`]) {
       it(`retains the root arm of {${arms}} for literal, folded and omitted method paths`, () => {
         const files = filesFor(`@RestController @RequestMapping(path = {${arms}}) class RootArm {
@@ -1120,7 +1144,7 @@ class Foreign {
   @PostMapping(ApiPaths.EMPTY) public void emptyRootArm() {}
   @DeleteMapping public void omitted() {}
 }`);
-        assert.deepEqual(ingestionRoutes(files), ['DELETE /', 'GET /health', 'POST /']);
+        assert.deepEqual(ingestionRoutes(files), expected);
       });
     }
   }
