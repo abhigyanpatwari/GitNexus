@@ -2,7 +2,6 @@ import type { IndexOperand } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 const NON_SEQUENCE_KEYS = new Set([
-  'float',
   'none',
   'ellipsis',
   'list',
@@ -10,9 +9,24 @@ const NON_SEQUENCE_KEYS = new Set([
   'set',
   'tuple',
   'slice',
+  'string',
+  'concatenated_string',
+  'lambda',
+  'list_comprehension',
+  'set_comprehension',
+  'dictionary_comprehension',
+  'generator_expression',
 ]);
 
 const SEQUENCE_DISPLAYS = new Set(['list', 'tuple']);
+const UNHASHABLE_DISPLAYS = new Set([
+  'list',
+  'set',
+  'dictionary',
+  'list_comprehension',
+  'set_comprehension',
+  'dictionary_comprehension',
+]);
 const LEADING_EXPRESSIONS = new Set(['attribute', 'call', 'parenthesized_expression', 'subscript']);
 
 /** Get the statement only if evaluation begins with this receiver expression. */
@@ -28,7 +42,7 @@ function receiverStatement(subscript: SyntaxNode): SyntaxNode | undefined {
   return undefined;
 }
 
-function precedingSequenceDisplay(subscript: SyntaxNode, name: string): SyntaxNode | undefined {
+function precedingAssignment(subscript: SyntaxNode, name: string): SyntaxNode | undefined {
   // A later assignment or call can replace the value. Only use an assignment
   // immediately preceding the statement which starts with this subscript.
   const previous = receiverStatement(subscript)?.previousNamedSibling;
@@ -36,10 +50,30 @@ function precedingSequenceDisplay(subscript: SyntaxNode, name: string): SyntaxNo
   const assignment = previous.firstNamedChild;
   if (assignment?.type !== 'assignment') return undefined;
   const left = assignment.childForFieldName('left');
-  const value = assignment.childForFieldName('right');
-  if (left?.type === 'identifier' && left.text === name && SEQUENCE_DISPLAYS.has(value?.type)) {
-    return value;
+  if (left?.type === 'identifier' && left.text === name) {
+    return assignment.childForFieldName('right') ?? undefined;
   }
+}
+
+function precedingSequenceDisplay(subscript: SyntaxNode, name: string): SyntaxNode | undefined {
+  const value = precedingAssignment(subscript, name);
+  return SEQUENCE_DISPLAYS.has(value?.type) ? value : undefined;
+}
+
+function unhashableDisplay(key: SyntaxNode): boolean {
+  if (UNHASHABLE_DISPLAYS.has(key.type)) return true;
+  return (
+    (key.type === 'tuple' || key.type === 'parenthesized_expression') &&
+    key.namedChildren.some(unhashableDisplay)
+  );
+}
+
+function rejectsDictionaryKey(subscript: SyntaxNode): boolean {
+  if (!subscript.childrenForFieldName('subscript').some(unhashableDisplay)) return false;
+  const receiver = subscript.childForFieldName('value');
+  const display =
+    receiver?.type === 'identifier' ? precedingAssignment(subscript, receiver.text) : receiver;
+  return display?.type === 'dictionary' || display?.type === 'dictionary_comprehension';
 }
 
 /** A literal position in a concrete display can itself hold a concrete list
@@ -64,36 +98,27 @@ function concreteSequenceReceiver(subscript: SyntaxNode): SyntaxNode | undefined
   if (receiver?.type === 'subscript') return nestedSequenceDisplay(receiver);
 }
 
-// A plain literal is an exact built-in value. Formatting it yields a plain str.
-const EXACT_FORMAT_VALUES = new Set(['integer', 'float', 'true', 'false', 'none']);
-
-function plainFormattedString(key: SyntaxNode): boolean {
-  const parts = key.namedChildren.filter(
-    (child) => child.type !== 'string_start' && child.type !== 'string_end',
-  );
-  // CPython can preserve a str subclass returned by __format__ for one field.
-  // Joining it with literal text or another field constructs a plain str.
-  if (parts.length !== 1 || parts[0].type !== 'interpolation') return true;
-  const expression = parts[0].childForFieldName('expression');
-  if (expression?.type === 'string')
-    return !expression.namedChildren.some((child) => child.type === 'interpolation');
-  return EXACT_FORMAT_VALUES.has(expression?.type ?? '');
+function invalidSequenceKey(key: SyntaxNode): boolean {
+  if (key.type === 'unary_operator') {
+    const sign = key.firstChild?.text;
+    const value = key.childForFieldName('argument');
+    return (sign === '-' || sign === '+') && value !== null && nonIntegralNumber(value);
+  }
+  return NON_SEQUENCE_KEYS.has(key.type) || nonIntegralNumber(key);
 }
 
-function invalidSequenceKey(key: SyntaxNode): boolean {
-  if (key.type === 'unary_operator' && key.childForFieldName('argument')?.type === 'float') {
-    const sign = key.firstChild?.text;
-    return sign === '-' || sign === '+';
-  }
-  if (key.type === 'string') return plainFormattedString(key);
-  return NON_SEQUENCE_KEYS.has(key.type);
+function nonIntegralNumber(node: SyntaxNode): boolean {
+  return node.type === 'float' || (node.type === 'integer' && /j$/i.test(node.text));
 }
 
 export function pythonSubscriptSelectsElement(subscript: SyntaxNode): boolean | IndexOperand {
-  const key = subscript.childForFieldName('subscript');
+  let key = subscript.childForFieldName('subscript');
+  while (key?.type === 'parenthesized_expression')
+    key = key.namedChildren.find((child) => !child.isExtra) ?? null;
   if (key === null) return true;
   // A comma constructs a tuple key, even with one item. A slice returns a
   // sequence, so a member of its element cannot be attributed to that slice.
+  if (rejectsDictionaryKey(subscript)) return { kind: 'rejected' };
   const tupleKey = subscript.children.some((child) => child.type === ',');
   if (!tupleKey && !invalidSequenceKey(key)) return true;
   if (!concreteSequenceReceiver(subscript)) return true;

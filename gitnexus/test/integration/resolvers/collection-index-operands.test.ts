@@ -319,9 +319,28 @@ class IndexableText(str):
     def __index__(self): return 0
 class Formatter:
     def __format__(self, spec): return IndexableText("index")
+# CPython accepts this only when __format__ returns a str subclass with __index__.
+# The written types establish a str result for the f-string.
 def interpolated(key):
     xs: list[User] = [User()]
     return xs[f'{key}'].save()
+def lambda_key():
+    xs: list[User] = [User()]
+    return xs[lambda: 0].save()
+def paren_lambda():
+    xs: tuple[User] = (User(),)
+    return xs[(lambda: 0)].save()
+def adjacent_string():
+    xs: list[User] = [User()]
+    return xs['a' 'b'].save()
+def complex_literal():
+    xs: list[User] = [User()]
+    return xs[1j].save()
+def comprehension():
+    xs: list[User] = [User()]
+    return xs[[i for i in ()]].save()
+def direct_display():
+    return [User(), User()][lambda: 0].save()
 def prefixed(key):
     xs: list[User] = [User()]
     return xs[f'key={key}'].save()
@@ -346,11 +365,23 @@ def tuple_key():
 def mapping():
     xs: dict[str, User] = {"s": User()}
     xs["s"].save()
+def unhashable_list():
+    xs: dict[str, User] = {"s": User()}
+    return xs[[]].save()
+def unhashable_comprehension():
+    xs: dict[str, User] = {"s": User()}
+    return xs[{i: i for i in ()}].save()
+def unhashable_tuple():
+    xs: dict[str, User] = {"s": User()}
+    return xs["s", []].save()
+def hashable_tuple():
+    xs: dict[tuple, User] = {("s",): User()}
+    return xs["s",].save()
 def subclass(xs: list[User]):
     xs["s"].save()
 `,
     reads: { field: ['Row.items'], wrong_outer: [] },
-    calls: ['field', 'integer', 'index_protocol', 'interpolated', 'mapping', 'subclass'],
+    calls: ['field', 'hashable_tuple', 'integer', 'index_protocol', 'mapping', 'subclass'],
   },
   {
     language: SupportedLanguages.Kotlin,
@@ -633,6 +664,41 @@ for (const fixture of cases) {
     },
   );
 }
+
+it('captures a rejected key for concrete sequence expressions, including a literal receiver', () => {
+  const { source, file } = cases.find(({ file }) => file === 'Main.py');
+  const parsed = extractParsedFile(pythonScopeResolver.languageProvider, source, file);
+  const rejected = new Set(
+    parsed.referenceSites
+      .filter(
+        (site) =>
+          site.name === 'save' &&
+          site.kind === 'call' &&
+          decodeReceiverChain(site.receiverChain)?.steps.some(
+            (step) => step.kind === 'index' && step.operand?.kind === 'rejected',
+          ),
+      )
+      .map((site) => site.atRange.startLine),
+  );
+  for (const name of [
+    'interpolated',
+    'lambda_key',
+    'paren_lambda',
+    'adjacent_string',
+    'complex_literal',
+    'comprehension',
+    'direct_display',
+    'unhashable_list',
+    'unhashable_comprehension',
+    'unhashable_tuple',
+  ]) {
+    const range = parsed.localDefs.find((def) => def.qualifiedName === name)?.declarationRange;
+    expect(
+      [...rejected].some((line) => range && line >= range.startLine && line <= range.endLine),
+      name,
+    ).toBe(true);
+  }
+});
 
 function foldedIndexOwners(file: ParsedFile, resolver: ScopeResolver, callers: readonly string[]) {
   resolver.applyCaptureSideChannel?.(file);

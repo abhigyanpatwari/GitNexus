@@ -43,8 +43,10 @@ import {
   syntheticCapture,
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
-import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
-import { encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import {
+  refusedLiteralIndex,
+  synthesizeReceiverChainCapture,
+} from '../../utils/receiver-chain-captures.js';
 import { phpSubscriptSelectsElement } from './index-operand.js';
 import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 import { computePhpArityMetadata } from './arity-metadata.js';
@@ -57,12 +59,6 @@ import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captur
 
 type SyntaxNode = ReturnType<ReturnType<typeof getPhpParser>['parse']>['rootNode'];
 
-// A native array display can contain spaces and cannot always be encoded as
-// the chain's base. A refused chain is used only to suppress the name fallback.
-const refusedArrayOffset = encodeReceiverChain('array', [
-  { kind: 'index', operand: { kind: 'rejected' } },
-]);
-
 function capturePhpReceiverChain(grouped: Record<string, Capture>, receiver?: SyntaxNode): void {
   if (!receiver) return;
   let rejected = false;
@@ -73,7 +69,7 @@ function capturePhpReceiverChain(grouped: Record<string, Capture>, receiver?: Sy
   });
   const tag = '@reference.receiver-chain';
   if (rejected && grouped[tag] === undefined)
-    grouped[tag] = syntheticCapture(tag, receiver, refusedArrayOffset);
+    grouped[tag] = syntheticCapture(tag, receiver, refusedLiteralIndex);
 }
 
 const PHP_CALLABLE_CAPTURE_OPTIONS = {

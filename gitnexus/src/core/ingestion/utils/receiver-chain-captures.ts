@@ -22,6 +22,12 @@ import { encodeReceiverChain } from './receiver-chain-codec.js';
  *  excluded by the trailing dot — it marks a callable VALUE, not a call site. */
 const CALL_TAG_PREFIX = '@reference.call.';
 
+// A literal receiver may contain whitespace or exceed the wire limit. This
+// existing sentinel preserves its proven refusal without encoding the literal.
+export const refusedLiteralIndex = encodeReceiverChain('array', [
+  { kind: 'index', operand: { kind: 'rejected' } },
+]);
+
 /** Does this reference kind support compound receiver resolution? */
 function isReceiverMatch(grouped: Record<string, Capture>): boolean {
   for (const tag of Object.keys(grouped)) {
@@ -71,9 +77,15 @@ export function synthesizeReceiverChainCapture(
   if (untypeable) extracted = extractMixedChain(receiverNode, literalIndexName);
   if (extracted === undefined || extracted.baseReceiverName === undefined) return;
 
-  const encoded = encodeReceiverChain(extracted.baseReceiverName, extracted.chain, {
+  let encoded = encodeReceiverChain(extracted.baseReceiverName, extracted.chain, {
     truncated: untypeable,
   });
+  if (
+    encoded === undefined &&
+    extracted.chain.some((step) => step.kind === 'index' && step.operand?.kind === 'rejected')
+  ) {
+    encoded = refusedLiteralIndex;
+  }
   if (encoded === undefined) return;
 
   grouped['@reference.receiver-chain'] = syntheticCapture(
