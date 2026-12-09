@@ -1609,13 +1609,11 @@ const processFileGroupFiles = (
 
     // Per-language source-text transform (e.g., UE macro stripping for C++).
     // Length-preserving — see LanguageProvider.preprocessSource contract.
-    parseContent =
-      getProvider(language).preprocessSource?.(parseContent, file.path) ?? parseContent;
+    const provider = getProvider(language);
+    parseContent = provider.preprocessSource?.(parseContent, file.path) ?? parseContent;
 
     const embeddedGrammar =
-      scriptLanguage !== undefined
-        ? getProvider(language).selectEmbeddedGrammar?.(scriptLanguage)
-        : undefined;
+      scriptLanguage !== undefined ? provider.selectEmbeddedGrammar?.(scriptLanguage) : undefined;
     if (embeddedGrammar && parser.getLanguage() !== embeddedGrammar) {
       parser.setLanguage(embeddedGrammar);
       let queries = compiledQueries.get(embeddedGrammar);
@@ -1641,6 +1639,7 @@ const processFileGroupFiles = (
         },
         file.path,
       );
+      tree = provider.recoverParseTree?.(tree, parseContent) ?? tree;
     } catch (err) {
       reportWarning(
         `Failed to parse file ${file.path}: ${err instanceof Error ? err.message : String(err)}`,
@@ -1661,7 +1660,6 @@ const processFileGroupFiles = (
       );
       continue;
     }
-    const provider = getProvider(language);
 
     // Owner map for provider.synthesizeStructureMembers: type-declaration AST
     // node id → graph node id for classes THIS file's capture loop materialized.

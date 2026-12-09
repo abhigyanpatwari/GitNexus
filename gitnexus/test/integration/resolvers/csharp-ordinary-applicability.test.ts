@@ -61,6 +61,13 @@ describe('C# ordinary method applicability', () => {
     ]);
   });
 
+  it('preserves the invocation inside a method with a native-named type parameter', () => {
+    const calls = getRelationships(valid(), 'CALLS').filter(
+      (edge) => edge.source === 'NativeDeclaration',
+    );
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual(['Method:Targets.cs:Receiver.Select#2']);
+  });
+
   it('uses the declared class named dynamic for a value of that class', () => {
     const calls = getRelationships(valid(), 'CALLS').filter(
       (edge) => edge.source === 'ClaimedDynamic',
@@ -71,6 +78,7 @@ describe('C# ordinary method applicability', () => {
   it.each([
     ['ClaimedDynamic', 'Custom'],
     ['CastShadow', 'Numbers'],
+    ['CastUnescaped', 'Numbers'],
     ['ShadowEnum', 'Structure'],
     ['ShadowStruct', 'Reference'],
     ['BadArrayInitializer', 'Reference'],

@@ -1,0 +1,54 @@
+import type Parser from 'tree-sitter';
+import { getTreeSitterBufferSize } from '../../constants.js';
+import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { getCsharpParser } from './query.js';
+import { isCsharpNativeInteger } from './identifiers.js';
+
+function misparsedParameters(specifier: Parser.SyntaxNode): readonly Parser.SyntaxNode[] {
+  const generic = specifier.firstNamedChild;
+  const error = specifier.namedChildren.find((node) => node.type === 'ERROR');
+  // The grammar can consume a generic method's parameters and expression-body
+  // arrow as an erroneous explicit interface specifier, losing its invocation.
+  if (
+    generic?.type !== 'generic_name' ||
+    !error?.text.trimStart().startsWith('(') ||
+    !error.text.includes('=>')
+  )
+    return [];
+  const args = generic.namedChildren.find((node) => node.type === 'type_argument_list');
+  return (
+    args?.namedChildren.filter(
+      (node) => node.type === 'predefined_type' && isCsharpNativeInteger(node.text),
+    ) ?? []
+  );
+}
+
+/** Reparse an ambiguous declaration only when the grammar confirms that the
+ * contextual tokens belong to type parameters. Source ranges and names stay
+ * anchored to the original input, including for a worker-provided tree. */
+export function recoverNativeTypeParameters(tree: Parser.Tree, source: string): Parser.Tree {
+  if (!tree.rootNode.hasError || (!source.includes('nint') && !source.includes('nuint')))
+    return tree;
+  const parameters = tree.rootNode
+    .descendantsOfType('explicit_interface_specifier')
+    .flatMap(misparsedParameters);
+  if (!parameters.length) return tree;
+  const chunks: string[] = [];
+  let end = 0;
+  for (const token of parameters) {
+    chunks.push(source.slice(end, token.startIndex), 'N');
+    end = token.startIndex + 1;
+  }
+  chunks.push(source.slice(end));
+  const input = chunks.join('');
+  const reparsed = parseSourceSafe(getCsharpParser(), input, undefined, {
+    bufferSize: getTreeSitterBufferSize(input),
+  });
+  const confirmed = parameters.every((token) => {
+    const name = reparsed.rootNode.descendantForIndex(token.startIndex, token.endIndex);
+    return name.type === 'identifier' && name.parent?.type === 'type_parameter';
+  });
+  if (!confirmed) return tree;
+  reparsed.getText = (node) => source.slice(node.startIndex, node.endIndex);
+  return reparsed;
+}

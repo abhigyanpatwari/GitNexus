@@ -35,6 +35,7 @@ import {
 } from './extension-facts.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
+import { recoverNativeTypeParameters } from './generic-parameter-recovery.js';
 import { getCsharpParser, getCsharpScopeQuery } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -115,6 +116,7 @@ export function emitCsharpScopeCaptures(
     recordCacheHit();
   }
 
+  tree = recoverNativeTypeParameters(tree, sourceText);
   const extensionFacts = beginExtensionFacts(filePath);
   const rawMatches = getCsharpScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];

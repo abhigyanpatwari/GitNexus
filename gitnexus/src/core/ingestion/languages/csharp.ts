@@ -16,6 +16,7 @@ import { csharpClassConfig } from '../class-extractors/configs/csharp.js';
 import { defineLanguage } from '../language-provider.js';
 import { typeConfig as csharpConfig } from '../type-extractors/csharp.js';
 import { csharpExportChecker } from '../export-detection.js';
+import { recoverNativeTypeParameters } from './csharp/generic-parameter-recovery.js';
 import { CSHARP_QUERIES } from '../tree-sitter-queries.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
@@ -243,6 +244,7 @@ export const csharpProvider = defineLanguage({
   // C# is the second migration after Python. See ./csharp/index.ts for
   // the full per-hook rationale and the canonical capture vocabulary
   // in ./csharp/query.ts (CSHARP_SCOPE_QUERY constant).
+  recoverParseTree: recoverNativeTypeParameters,
   emitScopeCaptures: emitCsharpScopeCaptures,
   collectCaptureSideChannel: collectExtensionFacts,
   cfgVisitor: createCsharpCfgVisitor(),

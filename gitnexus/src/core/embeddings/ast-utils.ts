@@ -43,6 +43,10 @@ export const ensureAndParse = async (content: string, filePath: string): Promise
   // offsets still index `content` except for `.ipynb`, which is replaced by
   // concatenated code-cell Python (same as the parse worker).
   const provider = getProvider(language);
+  const parse = (text: string) => {
+    const tree = parseSourceSafe(parserInstance, text);
+    return provider.recoverParseTree?.(tree, text) ?? tree;
+  };
   if (isNotebookPath(filePath)) {
     const body = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
     if (body.trimStart().startsWith('{')) {
@@ -50,12 +54,12 @@ export const ensureAndParse = async (content: string, filePath: string): Promise
       if (!extracted) return null;
       const parseContent =
         provider.preprocessSource?.(extracted.pythonSource, filePath) ?? extracted.pythonSource;
-      return parseSourceSafe(parserInstance, parseContent);
+      return parse(parseContent);
     }
   }
 
   const parseContent = provider.preprocessSource?.(content, filePath) ?? content;
-  return parseSourceSafe(parserInstance, parseContent);
+  return parse(parseContent);
 };
 
 const FUNCTION_LIKE_TYPES = new Set([
