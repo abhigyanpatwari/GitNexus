@@ -240,6 +240,10 @@ export const en = {
     'Add missing embeddings to an existing index, checkpointing periodically for safe resume',
   'help.command.index.description':
     'Register an existing .gitnexus/ folder into the global registry (no re-analysis needed)',
+  'help.command.exportIndex.description':
+    'Export a closed index from a pristine checkout into a portable bundle (graph + meta + manifest)',
+  'help.command.importIndex.description':
+    "Validate and atomically promote a portable index bundle into this checkout's storage slot",
   'help.command.serve.description': 'Start local HTTP server for web UI connection',
   'help.command.mcp.description':
     'Start MCP server. Default: stdio. Use --http for a remote HTTP server (Streamable HTTP at POST /mcp + legacy SSE at GET /sse, POST /messages).',
