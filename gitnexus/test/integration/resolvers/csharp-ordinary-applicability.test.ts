@@ -135,6 +135,31 @@ describe.each([
   });
 });
 
+describe('C# bare receivers without a source declaration', () => {
+  const valid = useFixture('csharp-framework-receiver', { 'Factory.cs': fixture('Framework') });
+  const invalid = useFixture('csharp-missing-receiver', {
+    'Factory.cs': fixture('FrameworkInvalid'),
+  });
+  it.each([
+    ['CreateInstance', valid],
+    ['MissingMethod', invalid],
+  ] as const)('%s has a recorded receiver refusal', (name, result) => {
+    expect(getRelationships(result(), 'CALLS').filter((edge) => edge.target === name)).toEqual([]);
+    expect(result().resolutionOutcomes?.filter((outcome) => outcome.name === name)).toEqual([
+      expect.objectContaining({
+        kind: 'suppressed',
+        reason: 'receiver-unresolved',
+        siteKind: 'call',
+        name,
+      }),
+    ]);
+  });
+  it('keeps the call to the indexed factory', () => {
+    const calls = getRelationships(valid(), 'CALLS').filter((edge) => edge.source === 'Local');
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual(['Method:Factory.cs:Factory.Make#0']);
+  });
+});
+
 describe('C# enum arguments from const locals', () => {
   const valid = useFixture('csharp-enum-zero', { 'Calls.cs': fixture('EnumZero') });
   const invalid = useFixture('csharp-enum-invalid', { 'Calls.cs': fixture('EnumInvalid') });

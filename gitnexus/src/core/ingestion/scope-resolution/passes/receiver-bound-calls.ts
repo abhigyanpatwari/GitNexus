@@ -228,6 +228,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'elementTypeOf'
   | 'hoistTypeBindingsToModule'
   | 'reportedUnboundReceiverNames'
+  | 'reportUnboundReceiverCall'
   | 'hoistedTypeBindingsRequireOwner'
   | 'stripReceiverCastExpressions'
   | 'castsAreTypeAssertions'
@@ -796,6 +797,18 @@ function isReceiverSite(site: ReferenceSite): site is ReferenceSite & {
   return (
     site.explicitReceiver !== undefined &&
     (site.kind === 'call' || site.kind === 'read' || site.kind === 'write')
+  );
+}
+
+function reportsUnboundReceiver(
+  provider: ReceiverBoundProviderSubset,
+  receiverName: string,
+  site: ReferenceSite,
+  model: SemanticModel,
+): boolean | undefined {
+  return (
+    provider.reportedUnboundReceiverNames?.has(receiverName) ||
+    (site.kind === 'call' && provider.reportUnboundReceiverCall?.(site, model))
   );
 }
 
@@ -4102,7 +4115,7 @@ function emitReceiverBoundCallsInPass(
             range: site.atRange,
             siteKind: site.kind,
           });
-        } else if (provider.reportedUnboundReceiverNames?.has(receiverName)) {
+        } else if (reportsUnboundReceiver(provider, receiverName, site, model)) {
           options.recordResolutionOutcome({
             kind: 'suppressed',
             reason: 'receiver-unresolved',
