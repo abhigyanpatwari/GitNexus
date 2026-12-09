@@ -474,9 +474,10 @@ describe('Python subtype-dispatch snapshot restore with malformed entries', () =
   it.each(KINDS)('drops malformed %s entries and keeps the well-formed ones', (kind) => {
     restore(wellFormed);
     const expected = observe();
+    const valid = wellFormed[kind] ?? [];
     for (const entries of [
-      [...malformed, ...wellFormed[kind]!],
-      [...wellFormed[kind]!, ...malformed],
+      [...malformed, ...valid],
+      [...valid, ...malformed],
     ]) {
       expect(() => restore({ ...wellFormed, [kind]: entries })).not.toThrow();
       expect(observe()).toEqual(expected);
