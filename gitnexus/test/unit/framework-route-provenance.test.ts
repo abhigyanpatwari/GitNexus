@@ -508,7 +508,8 @@ function handler() {} function other() {}`);
     // ... but refuses a hyphen range whose endpoint writes `=` before a complete version.
     ['=4.1.2 - 4.9', false],
     ['4.0 - =4.1.2', false],
-    // semver: a numeric part at or beyond the largest safe integer is no version.
+    // semver: a number above the largest safe integer is no version, and a partial written at it
+    // is no range (its upper bound needs the next integer); the classifier refuses both.
     ['4.999999999999999', true],
     ['^4.9007199254740992', false],
     ['4.9007199254740991', false],
