@@ -3274,7 +3274,10 @@ class Decoy:
 
 // python3.13: `def helper(typing): typing.Union = tuple` mutates its argument, and
 // a local `Union` or `Optional` is not the module's; only a write that reaches the
-// imported module (also through `global typing`) replaces the constructor.
+// imported module (also through `global typing`) replaces the constructor. The
+// `patch` rows call the helper before the probes are defined: `typing.Union[A, B]`
+// then evaluates to `tuple[A, B]`, while `from typing import Union` keeps its own
+// copy of the attribute and still evaluates to `typing.Union[A, B]`.
 describe('Python union receiver and names that shadow typing inside a scope', () => {
   const HEAD = `import typing
 from typing import Union, Optional
@@ -3292,30 +3295,32 @@ class Box: pass
 def probe_attr(x: typing.Union[A, B]): return x.go()
 def probe_named(x: Union[A, B]): return x.go()
 `;
-  const SHADOWS: ReadonlyArray<readonly [string, string, boolean]> = [
-    ['a parameter named typing', 'def helper(typing): typing.Union = tuple', true],
+  const BOTH = ['probe_attr', 'probe_named'];
+  const NAMED_ONLY = ['probe_named'];
+  const SHADOWS: ReadonlyArray<readonly [string, string, readonly string[]]> = [
+    ['a parameter named typing', 'def helper(typing): typing.Union = tuple', BOTH],
     [
       'a local variable named typing',
       'def helper():\n    typing = Box()\n    typing.Union = tuple',
-      true,
+      BOTH,
     ],
-    ['a class-body name typing', 'class K:\n    typing = Box()\n    typing.Union = tuple', true],
+    ['a class-body name typing', 'class K:\n    typing = Box()\n    typing.Union = tuple', BOTH],
     [
       'a local typing of an enclosing function',
       'def outer():\n    typing = Box()\n    def inner():\n        typing.Union = tuple',
-      true,
+      BOTH,
     ],
-    ['a parameter named Union', 'def helper(Union): return Union', true],
+    ['a parameter named Union', 'def helper(Union): return Union', BOTH],
     [
       'a local variable named Optional',
       'def helper():\n    Optional = list\n    return Optional',
-      true,
+      BOTH,
     ],
-    ['a write through the module', 'def patch(): typing.Union = tuple', false],
+    ['a write through the module', 'def patch(): typing.Union = tuple\npatch()', NAMED_ONLY],
     [
       'a write through global typing',
-      'def patch():\n    global typing\n    typing.Union = tuple',
-      false,
+      'def patch():\n    global typing\n    typing.Union = tuple\npatch()',
+      NAMED_ONLY,
     ],
   ];
   const run = useFixture(
@@ -3330,12 +3335,35 @@ def probe_named(x: Union[A, B]): return x.go()
       .map((c) => c.source)
       .sort(compareCodeUnits);
 
-  it.each(SHADOWS.map(([label, , keeps], index) => [label, index, keeps] as const))(
+  it.each(SHADOWS.map(([label, , expected], index) => [label, index, expected] as const))(
     'with %s in the file',
-    (_label, index, keeps) => {
-      expect(probes(index)).toEqual(keeps ? ['probe_attr', 'probe_named'] : []);
+    (_label, index, expected) => {
+      expect(probes(index)).toEqual(expected);
     },
   );
+});
+
+// python3.13: a write that runs before `from typing import Union` is copied into the
+// name (`tuple[A, B]`), whether it is written at module level or in a helper called first.
+describe('Python union receiver and a typing write above the named import', () => {
+  const TAIL = `class Base:
+    def go(self): return 1
+class A(Base): pass
+class B(Base): pass
+
+def probe_named(x: Union[A, B]): return x.go()
+`;
+  const run = useFixture('python-union-write-above-import', {
+    'module_write.py': `import typing\ntyping.Union = tuple\nfrom typing import Union\n${TAIL}`,
+    'helper_write.py': `import typing\ndef patch(): typing.Union = tuple\npatch()\nfrom typing import Union\n${TAIL}`,
+  });
+
+  it.each(['module_write.py', 'helper_write.py'])('declines the copy taken in %s', (file) => {
+    const probes = getRelationships(run(), 'CALLS').filter(
+      (c) => c.rel.sourceId.includes(file) && c.source === 'probe_named',
+    );
+    expect(probes).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------

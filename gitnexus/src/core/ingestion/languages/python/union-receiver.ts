@@ -92,10 +92,18 @@ function constructorWasReplaced(
   context: UnionReceiverContext,
 ): boolean {
   const at = origin.kind === 'namespace' ? context.position : origin.atRange;
+  const { scopeTree } = context.scopes;
+  // A function body runs when it is called. A module-level `from typing import
+  // Union` copies the attribute once, when that statement runs, and a function
+  // defined after it cannot have run before it: only a write that sits above the
+  // import can reach the copy. An attribute read at the annotation has no such bound.
+  const copiedAtModuleLevel =
+    origin.kind !== 'namespace' && scopeTree.getScope(origin.declaredAtScope)?.kind === 'Module';
   return facts.writes.some((write) => {
     if (write.name !== constructor) return false;
     if (!writesImportedModule(write, facts.statements, context)) return false;
-    if (!at || context.scopes.scopeTree.getScope(write.inScope)?.kind === 'Function') return true;
+    const inFunction = scopeTree.getScope(write.inScope)?.kind === 'Function';
+    if (!at || (inFunction && !copiedAtModuleLevel)) return true;
     return (
       write.atRange.startLine < at.startLine ||
       (write.atRange.startLine === at.startLine && write.atRange.startCol <= at.startCol)
