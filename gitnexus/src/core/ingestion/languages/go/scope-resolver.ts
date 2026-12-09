@@ -25,6 +25,45 @@ import { emitMethodOwnerEdges } from '../../scope-resolution/graph-bridge/owners
  *  a literal inside the hook would mint a fresh RegExp per folded subscript. */
 const GO_SLICE_ELEMENT_RE = /^\[[^\]]*\]\s*(.+)$/;
 
+/** Resolve `*[N]T`, while leaving `*[]T` and incomplete spellings unresolved. */
+function goPointerArrayElement(pointee: string): string | undefined {
+  if (!pointee.startsWith('[')) return undefined;
+  let depth = 1;
+  let hasLength = false;
+  for (let i = 1; i < pointee.length; i++) {
+    const ch = pointee[i]!;
+    if (/\s/.test(ch)) continue;
+    if (ch === '/' && pointee[i + 1] === '*') {
+      const end = pointee.indexOf('*/', i + 2);
+      if (end < 0) return undefined;
+      i = end + 1;
+      continue;
+    }
+    if (ch === '/' && pointee[i + 1] === '/') {
+      const end = pointee.indexOf('\n', i + 2);
+      if (end < 0) return undefined;
+      i = end;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      hasLength = true;
+      const quote = ch;
+      i++;
+      while (i < pointee.length && pointee[i] !== quote) {
+        i += quote !== '`' && pointee[i] === '\\' ? 2 : 1;
+      }
+      if (i >= pointee.length) return undefined;
+      continue;
+    }
+    if (ch === '[') depth++;
+    if (ch === ']' && --depth === 0) {
+      return hasLength ? pointee.slice(i + 1).trim() || undefined : undefined;
+    }
+    hasLength = true;
+  }
+  return undefined;
+}
+
 export const goScopeResolver: ScopeResolver = {
   language: SupportedLanguages.Go,
   languageProvider: goProvider,
@@ -78,11 +117,10 @@ export const goScopeResolver: ScopeResolver = {
   // through `stripTypePreservingDecoration` above, so the pointer resolves.
   elementTypeOf: (containerType, via) => {
     if (via.kind !== 'index') return undefined;
-    let t = containerType.trim();
+    const t = containerType.trim();
     // Go permits indexing a pointer to an array, but not a pointer to a slice.
     if (t.startsWith('*')) {
-      const pointee = t.slice(1).trim();
-      if (/^\[[^\]]+\]/.test(pointee)) t = pointee;
+      return goPointerArrayElement(t.slice(1).trim());
     }
     // `map[K]V` — a subscript yields V. Literally the same matcher
     // `normalizeGoTypeName` uses, so the two cannot disagree on what a map

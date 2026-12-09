@@ -23,6 +23,7 @@ type User struct{}
 func (User) Save() {}
 func pointer(p *[3]User) { p[2].Save() }
 func array(a [3]User) { a[1].Save() }
+func pointerSlice(p *[ ]User) { p[0].Save() }
 `,
     });
     result = await runPipelineFromRepo(repoDir, () => {}, {});
@@ -44,8 +45,26 @@ func array(a [3]User) { a[1].Save() }
     const element = (type: string) => goScopeResolver.elementTypeOf?.(type, { kind: 'index' });
     expect(element('*[3]User')).toBe('User');
     expect(element('*[3][]User')).toBe('[]User');
+    expect(element('*[ /* comment */ 3]User')).toBe('User');
+    expect(element('*[ /* ] */ 3]User')).toBe('User');
+    expect(element('*[len("//")]User')).toBe('User');
+    expect(element('*[len("]")]User')).toBe('User');
+    expect(element('*[len([2]int{})]User')).toBe('User');
+    expect(element('*[3][len("//")]User')).toBe('[len("//")]User');
     expect(element('*[]User')).toBeUndefined();
+    expect(element('*[ ]User')).toBeUndefined();
+    expect(element('*[\t]User')).toBeUndefined();
+    expect(element('*[/* comment */]User')).toBeUndefined();
+    expect(element('*[/* ] */]User')).toBeUndefined();
     expect(element('*map[string]User')).toBeUndefined();
     expect(element('**[3]User')).toBeUndefined();
+  });
+
+  it('does not link an invalid index into a pointer to a slice', () => {
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'pointerSlice' && edge.target === 'Save',
+      ),
+    ).toHaveLength(0);
   });
 });
