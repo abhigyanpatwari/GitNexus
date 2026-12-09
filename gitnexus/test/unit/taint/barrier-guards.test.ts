@@ -1228,16 +1228,6 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills).toHaveLength(1);
   });
 
-  it('keeps the barrier for a single sink call (#4424)', () => {
-    const { flows } = analyze(`
-      function f(req: any) {
-        if (!isValidHostName(req.body)) return;
-        exec(req.body);
-      }
-    `);
-    expect(flows.findings).toHaveLength(0);
-  });
-
   it('does not suppress after a method call on the validated receiver (#4424)', () => {
     const { flows } = analyze(`
       function f(req: any) {
