@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import path from 'path';
 import { execFileSync } from 'node:child_process';
-import { compareCodeUnits } from '../../lib/utils.js';
+import { compareCodeUnits, inSeries } from '../../lib/utils.js';
 
 import {
   initWikiDb,
@@ -708,7 +708,7 @@ export class WikiGenerator {
         this.allocateSlug(moduleName, takenSlugs),
       ]),
     );
-    for (const [moduleName, modulePaths] of Object.entries(grouping)) {
+    await inSeries(Object.entries(grouping), async ([moduleName, modulePaths]) => {
       const slug = moduleSlugs.get(moduleName)!;
       const node: ModuleTreeNode = { name: moduleName, slug, files: modulePaths };
 
@@ -735,7 +735,7 @@ export class WikiGenerator {
       }
 
       tree.push(node);
-    }
+    });
 
     const catchAll = tree.find((node) => node.name === 'Other');
     if (catchAll) catchAll.catchAll = true;
@@ -1406,7 +1406,7 @@ export class WikiGenerator {
     const removePage = (node: ModuleTreeNode): Promise<void> =>
       fs.rm(path.join(this.wikiDir, `${node.slug}.md`), { force: true });
     const affectedNodes: ModuleTreeNode[] = [];
-    for (const mod of affectedArray) {
+    await inSeries(affectedArray, async (mod) => {
       const node = this.findModule(moduleTree, mod);
       if (node) {
         // A parent page is removed just before it is regenerated, below, so a
@@ -1414,7 +1414,7 @@ export class WikiGenerator {
         if (!node.children?.length) await removePage(node);
         affectedNodes.push(node);
       }
-    }
+    });
 
     let incProcessed = 0;
     const regenerateNode = async (node: ModuleTreeNode): Promise<number> => {
@@ -1442,14 +1442,14 @@ export class WikiGenerator {
     const leaves = affectedNodes.filter((node) => !node.children?.length);
     const parents = affectedNodes.filter((node) => node.children?.length);
     pagesGenerated += await this.runParallel(leaves, regenerateNode);
-    for (const node of parents) {
+    await inSeries(parents, async (node) => {
       if (node.children?.some((child) => this.failedModules.includes(child.name))) {
         this.failedModules.push(node.name);
-        continue;
+        return;
       }
       await removePage(node);
       pagesGenerated += await regenerateNode(node);
-    }
+    });
 
     // Refresh the overview when pages changed, or restore it if it was removed.
     if (pagesGenerated > 0 || missingPages?.overview) {
@@ -1490,10 +1490,10 @@ export class WikiGenerator {
    * would leave that page as it is and drop the retry.
    */
   private async removeFailedPages(meta: WikiMeta): Promise<void> {
-    for (const name of meta.failedModules ?? []) {
+    await inSeries(meta.failedModules ?? [], async (name) => {
       const node = this.findModule(meta.moduleTree, name);
       if (node) await fs.rm(path.join(this.wikiDir, `${node.slug}.md`), { force: true });
-    }
+    });
   }
 
   // ─── Helpers ────────────────────────────────────────────────────────
@@ -2155,12 +2155,12 @@ export class WikiGenerator {
   /** Delete the pages of the modules of the trees, apart from the `kept` ones. */
   private async removePagesExcept(kept: string[], ...trees: ModuleTreeNode[][]): Promise<void> {
     const keep = new Set(kept);
-    for (const tree of trees) {
+    await inSeries(trees, async (tree) => {
       const { leaves, parents } = this.flattenModuleTree(tree);
-      for (const { slug } of [...leaves, ...parents]) {
+      await inSeries([...leaves, ...parents], async ({ slug }) => {
         if (!keep.has(slug)) await fs.rm(path.join(this.wikiDir, `${slug}.md`), { force: true });
-      }
-    }
+      });
+    });
   }
 
   /**

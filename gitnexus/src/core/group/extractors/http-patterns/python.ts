@@ -1,3 +1,4 @@
+import { inSeries } from '../../../../lib/utils.js';
 import type Parser from 'tree-sitter';
 import Python from 'tree-sitter-python';
 import {
@@ -1079,14 +1080,14 @@ async function buildPythonRepoContext(
   // declared in one file to a router defined in another. Same-file
   // `APIRouter(prefix=...)` is resolved in scan() from the file's own tree.
   const constantsByFile = new Map<string, ModuleConstants>();
-  for (const [rel, src] of pyContents) {
+  await inSeries(pyContents, async ([rel, src]) => {
     const needsRouter = src.includes('include_router');
-    if (!needsRouter && !hasComposedRoute) continue;
+    if (!needsRouter && !hasComposedRoute) return;
     // Lets the previous iterations' dropped trees be freed.
     await releaseTrees();
     parser.setLanguage(Python);
     const tree = parseSource(parser, src);
-    if (!tree) continue;
+    if (!tree) return;
 
     if (needsRouter) {
       // Local name → (short, long) map for the current file, populated
@@ -1185,7 +1186,7 @@ async function buildPythonRepoContext(
         constantsByFile.set(rel, mc);
       }
     }
-  }
+  });
 
   // The context outlives every file; the clone copies the prefixes, keys and
   // constants sliced from their sources, so they do not keep the sources alive.
