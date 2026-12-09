@@ -28,12 +28,16 @@ function compare(a: Version, b: Version): number {
  * So is a number after a wildcard (`4.x.1`), which npm refuses, unless `ignoresAfterWildcard`:
  * under `^` and `~` and in a hyphen range npm drops everything after the wildcard instead.
  * npm skips `v` and `=` before the version and drops build metadata (`+build`).
+ * A numeric part as large as `Number.MAX_SAFE_INTEGER` is no version for npm either.
  */
 function parsePartial(text: string, ignoresAfterWildcard: boolean): number[] | null {
   const match = PARTIAL.exec((text.trim() || '*').replace(BUILD, ''));
   if (!match) return null;
   const written = match.slice(1).filter((part) => part !== undefined);
   const isNumber = (part: string) => /^\d/.test(part);
+  // npm has no version at or beyond the largest safe integer (the next one cannot be counted).
+  if (written.some((part) => isNumber(part) && Number(part) >= Number.MAX_SAFE_INTEGER))
+    return null;
   const wildcard = written.findIndex((part) => !isNumber(part));
   if (wildcard < 0) return written.map(Number);
   if (!ignoresAfterWildcard && written.slice(wildcard).some((part) => isNumber(part))) return null;

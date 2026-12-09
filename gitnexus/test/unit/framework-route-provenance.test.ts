@@ -486,6 +486,11 @@ function handler() {} function other() {}`);
     // ... but refuses a hyphen range whose endpoint writes `=` before a complete version.
     ['=4.1.2 - 4.9', false],
     ['4.0 - =4.1.2', false],
+    // semver: a numeric part at or beyond the largest safe integer is no version.
+    ['4.999999999999999', true],
+    ['^4.9007199254740992', false],
+    ['4.9007199254740991', false],
+    ['4.0.99999999999999999', false],
     ['^5.3.0', false],
     ['>=3 <5', false],
     ['<5', false],
