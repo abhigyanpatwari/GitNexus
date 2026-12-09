@@ -1,0 +1,16 @@
+#nullable enable
+namespace NullableCalls;
+public static class Calls {
+    public static string Record(Ticket t) => t.Read(null);
+    public static string RecordClass(Ticket t) => t.Print(null);
+    public static string NullableStruct(Ticket t) => t.Maybe(null);
+    public static string Reference(Ticket t, Label value) => t.Box(value);
+    public static string Interface(Ticket t, ILabel value) => t.Box(value);
+    public static string Boxed(Ticket t, Count value) => t.Box(value);
+    public static string Root(Ticket t, object value) => t.Box(value);
+    public static string Null(Ticket t) => t.Box(null);
+    public static void Main() {
+        var t = new Ticket(); var v = new Label();
+        System.Console.WriteLine(string.Join(" ", Record(t), RecordClass(t), NullableStruct(t), Reference(t, v), Interface(t, v), Boxed(t, new Count()), Root(t, v), Null(t)));
+    }
+}

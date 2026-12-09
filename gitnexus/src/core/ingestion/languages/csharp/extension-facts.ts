@@ -129,6 +129,8 @@ function extensionSignature(
     owner.namedChildren.some((c) => c.type === 'type_parameter_list')
   )
     return undefined;
+  // The grammar puts a file-scoped namespace header and its types side by side
+  // under the compilation unit. Block namespaces have a declaration list.
   const container = owner.parent;
   if (container?.type !== 'compilation_unit' && container?.parent?.type !== 'namespace_declaration')
     return undefined;

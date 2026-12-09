@@ -303,6 +303,8 @@ function methodsAtLevel(
           decision: refusal('unknown', 'csharp-member-accessibility', method),
           foundMethods,
         };
+      // Only accessible members participate in invocation lookup at this level.
+      // An inaccessible declaration leaves an accessible base overload in scope.
       if (!access) continue;
       foundMethods = true;
       const fit = methodFit(method, part, ctx);
