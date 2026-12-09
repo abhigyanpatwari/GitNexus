@@ -1198,6 +1198,17 @@ const analyzeCommandImpl = async (
     }
   }
 
+  // A blank `--name` would reach the registry as is, and the registry's strict
+  // reader refuses a row without a name together with the whole file: every
+  // later analyze, remove and query on this machine then fails until
+  // registry.json is edited by hand. `.gitnexusrc` already refuses an empty
+  // `name`; refuse the flag here, before any analysis runs.
+  if (cliOptions?.name?.trim() === '') {
+    cliError('  --name must not be empty.\n');
+    process.exitCode = 1;
+    return;
+  }
+
   // ── Load .gitnexusrc and merge: CLI flags override config (#243) ───
   // Parse/validate before the progress bar so a malformed config produces an
   // actionable error and exits before any expensive analysis starts.
@@ -1265,8 +1276,9 @@ const analyzeCommandImpl = async (
       process.exitCode = 1;
       return;
     }
+    // Keep finite seconds finite in the environment so the pool can apply its timer limit.
     process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS = String(
-      Math.round(workerTimeoutSeconds * 1000),
+      Math.min(Math.round(workerTimeoutSeconds * 1000), Number.MAX_SAFE_INTEGER),
     );
   }
 

@@ -478,6 +478,8 @@ const SUB_BATCH_SIZE = 1500;
 const SUB_BATCH_MAX_BYTES = 8 * 1024 * 1024;
 
 const DEFAULT_SUB_BATCH_IDLE_TIMEOUT_MS = 30_000;
+/** Largest delay `setTimeout` honours; above it Node fires the timer after 1 ms. */
+const MAX_TIMER_DELAY_MS = 0x7fffffff;
 const DEFAULT_TIMEOUT_RETRIES = 1;
 const DEFAULT_TIMEOUT_BACKOFF_FACTOR = 2;
 const DEFAULT_MAX_RESPAWNS_PER_SLOT = 3;
@@ -623,10 +625,12 @@ export function resolveWorkerPoolOptions(
   options: WorkerPoolOptions = {},
   poolSize?: number,
 ): ResolvedWorkerPoolOptions {
-  const subBatchIdleTimeoutMs =
+  const subBatchIdleTimeoutMs = Math.min(
     positiveInteger(options.subBatchIdleTimeoutMs) ??
-    positiveInteger(process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS) ??
-    DEFAULT_SUB_BATCH_IDLE_TIMEOUT_MS;
+      positiveInteger(process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS) ??
+      DEFAULT_SUB_BATCH_IDLE_TIMEOUT_MS,
+    MAX_TIMER_DELAY_MS,
+  );
   return {
     subBatchSize: positiveInteger(options.subBatchSize) ?? SUB_BATCH_SIZE,
     subBatchMaxBytes:
@@ -1924,7 +1928,10 @@ export const createWorkerPool = (
         lastProgress: number,
         inFlightPath: string | undefined,
       ): TimeoutDecision => {
-        const nextTimeout = Math.ceil(job.timeoutMs * poolOptions.timeoutBackoffFactor);
+        const nextTimeout = Math.min(
+          Math.ceil(job.timeoutMs * poolOptions.timeoutBackoffFactor),
+          MAX_TIMER_DELAY_MS,
+        );
         const nextCumulative = job.cumulativeTimeoutMs + nextTimeout;
 
         // Layer 5: respect the per-job cumulative timeout budget. Once
