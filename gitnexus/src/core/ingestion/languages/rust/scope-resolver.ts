@@ -1,3 +1,4 @@
+import { registerRustIndexDeclarations } from './index-implementations.js';
 import type { ParsedFile, Scope, TypeRef } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
@@ -234,6 +235,7 @@ export const rustScopeResolver: ScopeResolver = {
   // The owner was found as a type, so it is read as one: a fn of its name is
   // another namespace.
   populateNamespaceSiblings: (parsedFiles, scopes, { resolutionConfig }) => {
+    registerRustIndexDeclarations(parsedFiles, scopes.scopeTree);
     prepareRustQualifiedCalls(parsedFiles, scopes, resolutionConfig);
     populateRustMacroScopes(parsedFiles, scopes, resolutionConfig);
     for (const parsed of parsedFiles) {

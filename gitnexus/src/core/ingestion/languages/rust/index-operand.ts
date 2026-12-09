@@ -1,4 +1,13 @@
 import {
+  closedRustKey,
+  dynIndexShape,
+  rejectsDeclaredRustIndex,
+  rejectsLocalRustBorrow,
+  rustKeyTypeParameter,
+  rustVariantKey,
+  unitRustKey,
+} from './index-implementations.js';
+import {
   makeScopeId,
   type DefId,
   type ImportEdge,
@@ -153,10 +162,14 @@ export function rustIndexOperand(subscript: SyntaxNode): IndexOperand | undefine
   while (operand?.type === 'parenthesized_expression') operand = operand.firstNamedChild;
   if (!operand) return;
   if (operand.type === 'identifier') {
-    if (rustUnboundedIndex(operand)) return { kind: 'literal', value: '<non-index>' };
+    const parameter = rustUnboundedIndex(operand);
+    if (parameter) return { kind: 'literal', value: '<parameter>.' + parameter };
     return { kind: 'binding', value: operand.text };
   }
-  const value = standardRustExpression(operand) ?? literalRustIndex(operand, subscript);
+  const value =
+    rustVariantKey(operand) ??
+    standardRustExpression(operand) ??
+    literalRustIndex(operand, subscript);
   if (value) return { kind: 'literal', value };
 }
 
@@ -437,7 +450,8 @@ function rustOperandRoute(via: IndexRoute): IndexRoute {
   if (via.operand || !via.untypedBinding) return via;
   const untyped = via.untypedBinding();
   if (!untyped) return via;
-  const value = rustFunctionKey(untyped.name, untyped.route, false);
+  const value =
+    rustFunctionKey(untyped.name, untyped.route, false) ?? unitRustKey(untyped.name, untyped.route);
   return value ? { ...untyped.route, operand: { kind: 'literal', value } } : via;
 }
 
@@ -467,6 +481,8 @@ function rustExpressionType(type: string, via: IndexRoute): string | undefined {
 function rustKeyType(key: NonNullable<IndexRoute['operand']>, via: IndexRoute): string | undefined {
   const type = key.value.trim();
   if (type.startsWith('<ordinal>.')) return '<integer>';
+  if (type.startsWith('<parameter>.') || (key.kind === 'type' && rustKeyTypeParameter(type, via)))
+    return '<non-index>';
   if (type.startsWith('<standard>.') || type.startsWith('<neg>.'))
     return rustExpressionType(type, via);
   if (type.startsWith('<call>.')) return rustFunctionKey(type.slice('<call>.'.length), via, true);
@@ -483,12 +499,29 @@ function rustKeyType(key: NonNullable<IndexRoute['operand']>, via: IndexRoute): 
   return type;
 }
 
+function rejectsNominalSequenceKey(written: string, type: string, via: IndexRoute): boolean {
+  const nominal = type.startsWith('<unit>.') || type.startsWith('<variant>.');
+  const standard = STANDARD_COLLECTION.exec(written);
+  if (
+    nominal &&
+    (written.startsWith('[') ||
+      written.startsWith('(') ||
+      written.startsWith('*') ||
+      written === 'String' ||
+      (standard && isStandardCollection(standard, via)))
+  )
+    return closedRustKey(type, via, standard?.[2] ?? written);
+  return false;
+}
+
 function incompatibleRustKey(container: string, via: IndexRoute): boolean {
   const type = via.operand && rustKeyType(via.operand, via);
   if (!type) return false;
   // &[T], &mut [T], and a reference with an explicit lifetime still index a slice.
   const written = rustReferent(container.trim());
   if (unindexablePrimitiveKey(written, type, via)) return true;
+  if (rejectsDeclaredRustIndex(written, type, via)) return true;
+  if (rejectsNominalSequenceKey(written, type, via)) return true;
   const sequence = boxedArray(written, via) ?? written;
   if (sequence.startsWith('['))
     return (
@@ -499,8 +532,17 @@ function incompatibleRustKey(container: string, via: IndexRoute): boolean {
   if (!match || !isStandardCollection(match, via)) return false;
   if (match[2] === 'Vec' || match[2] === 'VecDeque')
     return incompatibleSequenceKey(written, type, via);
+  return rejectsStandardMapKey(written, type, via);
+}
+
+function rejectsStandardMapKey(written: string, type: string, via: IndexRoute): boolean {
   const declaredKey = extractTemplateArguments(written)?.[0]?.trim();
-  if (declaredKey && incompatibleBorrowedMapKey(declaredKey, type, via)) return true;
+  if (
+    declaredKey &&
+    (incompatibleBorrowedMapKey(declaredKey, type, via) ||
+      rejectsLocalRustBorrow(declaredKey, type, via))
+  )
+    return true;
   // Standard maps index by a borrowed key. String literals are already &str;
   // a numeric, character or boolean value does not acquire a borrow here.
   return (
@@ -512,10 +554,23 @@ function incompatibleRustKey(container: string, via: IndexRoute): boolean {
   );
 }
 
+function dynIndexResult(type: string, via: IndexRoute): string | undefined {
+  const written = rustReferent(type.trim());
+  if (!written.startsWith('dyn ')) return;
+  const shape = dynIndexShape(written, via);
+  if (!shape || !via.operand) return;
+  const value = rustKeyType(via.operand, via);
+  if (value === shape.key || (shape.key === 'usize' && value === '<integer>')) return shape.output;
+}
+
 export function rustElementType(type: string, via: ElementAccessRoute): string | undefined {
   if (via.kind === 'index') via = rustOperandRoute(via);
   if (via.kind === 'index' && !via.operandChecked && incompatibleRustKey(type, via)) {
     return via.rejectOperand?.();
+  }
+  if (via.kind === 'index') {
+    const target = dynIndexResult(type, via);
+    if (target) return target;
   }
   if (via.kind === 'index' && selectsSequenceElement(via)) {
     const array = boxedArray(rustReferent(type.trim()), via);
@@ -575,6 +630,8 @@ export function rustIndexValidationElementType(
   if (via.kind !== 'index') return undefined;
   via = rustOperandRoute(via);
   if (incompatibleRustKey(type, via)) return via.rejectOperand?.();
+  const target = dynIndexResult(type, via);
+  if (target) return target;
   if (!selectsSequenceElement(via)) return undefined;
   const written = rustReferent(type.trim());
   const sequence = boxedArray(written, via) ?? written;

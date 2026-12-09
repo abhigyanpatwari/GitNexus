@@ -7,10 +7,10 @@ function formalType(fn: SyntaxNode, variable: string): string | undefined {
   if (type?.type === 'type_identifier') return type.text;
 }
 
-function unboundedFormal(fn: SyntaxNode, variable: string): boolean {
+function unboundedFormal(fn: SyntaxNode, variable: string): string | undefined {
   const name = formalType(fn, variable);
-  if (!name || fn.namedChildren.some((child) => child.type === 'where_clause')) return false;
-  return (
+  if (!name || fn.namedChildren.some((child) => child.type === 'where_clause')) return;
+  if (
     fn
       .childForFieldName('type_parameters')
       ?.namedChildren.some(
@@ -19,7 +19,8 @@ function unboundedFormal(fn: SyntaxNode, variable: string): boolean {
           p.childForFieldName('name')?.text === name &&
           !p.childForFieldName('bounds'),
       ) === true
-  );
+  )
+    return name;
 }
 
 function safeEarlierStatement(node: SyntaxNode, variable: string): boolean {
@@ -42,7 +43,7 @@ function safeEarlierStatements(child: SyntaxNode, variable: string): boolean {
 
 /** Rust type variables have no operations beyond their bounds. Check only a
  * function parameter that remains unshadowed up to this particular subscript. */
-export function rustUnboundedIndex(node: SyntaxNode): boolean {
+export function rustUnboundedIndex(node: SyntaxNode): string | undefined {
   const variable = node.text;
   for (let child = node, parent = child.parent; parent; child = parent, parent = parent.parent) {
     if (parent.type === 'function_item') return unboundedFormal(parent, variable);
@@ -50,16 +51,16 @@ export function rustUnboundedIndex(node: SyntaxNode): boolean {
       parent.type === 'closure_expression' &&
       parent.childForFieldName('parameters')?.namedChildCount
     )
-      return false;
+      return;
     if (
       parent.type === 'match_arm' ||
       parent.type === 'for_expression' ||
       parent.type === 'if_expression'
     )
-      return false;
-    if (parent.type === 'block' && !safeEarlierStatements(child, variable)) return false;
+      return;
+    if (parent.type === 'block' && !safeEarlierStatements(child, variable)) return;
   }
-  return false;
+  return;
 }
 
 export function standardRustExpression(node: SyntaxNode): string | undefined {

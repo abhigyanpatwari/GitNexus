@@ -1,3 +1,4 @@
+import { rustIndexDeclarations, type RustIndexDeclarations } from './index-implementations.js';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import {
   findAncestorBeforeBoundary,
@@ -167,6 +168,7 @@ function hasAttribute(item: SyntaxNode, name: string): boolean {
  * 1-based, as capture ranges are, so textual order can be compared.
  */
 export interface RustMacroFacts {
+  readonly indexDeclarations?: RustIndexDeclarations;
   readonly moduleDeclarations?: readonly RustModuleDeclaration[];
   readonly macros: readonly {
     readonly name: string;
@@ -201,7 +203,12 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
       });
     }
   }
-  return { macros, mods, moduleDeclarations: rustModuleDeclarations(root) };
+  return {
+    macros,
+    mods,
+    moduleDeclarations: rustModuleDeclarations(root),
+    indexDeclarations: rustIndexDeclarations(root),
+  };
 }
 
 /** `LanguageProvider.collectCaptureSideChannel`: the facts the last capture pass recorded. */
@@ -255,6 +262,7 @@ export function emitRustScopeCaptures(
   macroFactsByFile.delete(filePath);
   const facts = rustMacroFacts(tree.rootNode);
   if (
+    facts.indexDeclarations ||
     facts.macros.length > 0 ||
     facts.mods.length > 0 ||
     (facts.moduleDeclarations?.length ?? 0) > 0
