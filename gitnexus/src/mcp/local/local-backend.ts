@@ -87,6 +87,7 @@ import {
   findGitRootByDotGit,
   getCanonicalRepoRoot,
   getGitRoot,
+  listUntrackedPaths,
 } from '../../storage/git.js';
 import { realpathSync } from 'fs';
 import { parseGrepQuery, GREP_TIME_BUDGET_MS } from '../../server/grep-params.js';
@@ -1506,6 +1507,43 @@ export function resolveWorktreeCwd(repoPath: string, launchCwd: string): string 
  * result.
  */
 const DETECT_CHANGES_MAX_LISTED_SYMBOLS = 1000;
+
+/**
+ * Hard cap on `omitted_untracked_sources` returned by `detect_changes` in MCP
+ * and CLI payloads (mirrors the CLI's 10-path preview). When exceeded, the full
+ * total is still reported in `omitted_untracked_sources_count` so clients can
+ * render `… (+N)` without sending multi-kilobyte path arrays.
+ */
+const DETECT_CHANGES_MAX_OMITTED_UNTRACKED = 10;
+
+interface UntrackedProbeResult {
+  sources?: string[];
+  total?: number;
+  failed: boolean;
+}
+
+/**
+ * Shared untracked-source probe for `detect_changes` (`scope === 'all'`).
+ * Filters to indexed source files, sorts deterministically, and caps the
+ * listed array while preserving the full count. Fails closed (`failed: true`)
+ * when git status could not run.
+ */
+async function probeUntrackedSources(
+  diffCwd: string,
+  isIndexedSourceFile?: (filePath: string) => boolean,
+): Promise<UntrackedProbeResult> {
+  const untracked = listUntrackedPaths(diffCwd);
+  if (untracked === null) return { failed: true };
+  if (untracked.length === 0) return { failed: false };
+  const filterSource = isIndexedSourceFile ?? (await loadQueryProviders()).isIndexedSourceFile;
+  const matched = untracked.filter(filterSource).sort(compareCodeUnits);
+  if (matched.length === 0) return { failed: false };
+  return {
+    failed: false,
+    sources: matched.slice(0, DETECT_CHANGES_MAX_OMITTED_UNTRACKED),
+    total: matched.length,
+  };
+}
 
 /** One row of the `detect_changes` hunk→symbol query (see `detectChanges`). */
 interface ChangedSymbolRow {
@@ -7216,18 +7254,41 @@ export class LocalBackend {
       // and the clean branch below would report it to the pre-commit gate as
       // `risk_level:'none'`, no `partial`, exit 0 — a false all-clear (#2915).
       const parseFailed = diffOutput.trim().length > 0;
+      // Scope `all` is `git diff HEAD`: tracked staged+unstaged only. An
+      // untracked source never appears in that diff, so a clean result used to
+      // read as "nothing to review" while new code sat outside the gate (#4177).
+      // Keep the Git semantics; name the omission when the tracked tree is clean.
+      // Do not set `partial` for a successful probe that found untracked sources
+      // — those paths cannot land in a commit until staged. A failed probe
+      // (`null`) is different: `listUntrackedPaths` forbids treating that as an
+      // empty set, so fail closed rather than printing a bare all-clear.
+      const untracked: UntrackedProbeResult =
+        !parseFailed && selection.scope === 'all'
+          ? await probeUntrackedSources(diffCwd)
+          : { failed: false };
+      let emptyDiffMessage = 'No changes detected.';
+      if (parseFailed) {
+        emptyDiffMessage = 'Could not parse the git diff output — no file headers recognised.';
+      } else if (untracked.failed) {
+        emptyDiffMessage =
+          'No tracked changes vs HEAD. Could not list untracked sources (git status failed).';
+      } else if (untracked.sources?.length) {
+        emptyDiffMessage = 'No tracked changes vs HEAD.';
+      }
       return {
         summary: {
           changed_count: 0,
           affected_count: 0,
-          risk_level: parseFailed ? 'unknown' : 'none',
-          message: parseFailed
-            ? 'Could not parse the git diff output — no file headers recognised.'
-            : 'No changes detected.',
+          risk_level: parseFailed || untracked.failed ? 'unknown' : 'none',
+          message: emptyDiffMessage,
         },
         changed_symbols: [],
         affected_processes: [],
-        ...(parseFailed && { partial: true }),
+        ...(untracked.sources?.length && {
+          omitted_untracked_sources: untracked.sources,
+          omitted_untracked_sources_count: untracked.total,
+        }),
+        ...((parseFailed || untracked.failed) && { partial: true }),
       };
     }
 
@@ -7255,6 +7316,10 @@ export class LocalBackend {
     // The graph may still use the pre-rename path, while the caller check
     // needs the destination in the selected post-image.
     const { getQueryProviderForFile, isIndexedSourceFile } = await loadQueryProviders();
+    const untracked: UntrackedProbeResult =
+      selection.scope === 'all'
+        ? await probeUntrackedSources(diffCwd, isIndexedSourceFile)
+        : { failed: false };
     const checkersByPath = new Map<string, CallCompatibilityProvider>();
     const renamedSourcePaths = new Map<string, string>();
     for (const { filePath, oldFilePath } of fileDiffs) {
@@ -7608,7 +7673,11 @@ export class LocalBackend {
       // An observed incompatible call proves at least high risk even when
       // a new caller was discovered in an as-yet unindexed file.
       if (processRisk !== 'critical') risk = 'high';
-    } else if (queryDegraded || (keywordCheck?.complete === false && processCount <= 5)) {
+    } else if (
+      queryDegraded ||
+      untracked.failed ||
+      (keywordCheck?.complete === false && processCount <= 5)
+    ) {
       risk = 'unknown';
     }
 
@@ -7653,9 +7722,16 @@ export class LocalBackend {
       }),
       affected_processes: Array.from(affectedProcesses.values()),
       ...(unmappedFiles.length > 0 && { unmapped_files: unmappedFiles }),
+      ...(untracked.sources?.length && {
+        omitted_untracked_sources: untracked.sources,
+        omitted_untracked_sources_count: untracked.total,
+      }),
+      ...(untracked.failed && { untracked_probe_failed: true }),
       // Failed queries or unmapped source files leave counts/risk incomplete;
       // the safety gate must not treat that as a clean result (#2283).
-      ...((queryDegraded || keywordCheck?.complete === false) && { partial: true }),
+      ...((queryDegraded || keywordCheck?.complete === false || untracked.failed) && {
+        partial: true,
+      }),
       ...((listedSymbols.length < changedSymbols.size ||
         brokenCalls.length > DETECT_CHANGES_MAX_LISTED_SYMBOLS ||
         (keywordCheck?.skipped.length ?? 0) > DETECT_CHANGES_MAX_LISTED_SYMBOLS) && {

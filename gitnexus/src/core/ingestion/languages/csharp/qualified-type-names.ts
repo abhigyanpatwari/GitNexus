@@ -5,7 +5,7 @@ import {
   csharpSystemKeyword,
   isCsharpReservedTypeKeyword,
 } from './identifiers.js';
-import type { CsharpConstructorProjects } from './constructor-projects.js';
+import { repoPath, type CsharpConstructorProjects } from './constructor-projects.js';
 import type { CsharpResolutionConfig } from './resolution-config.js';
 import type { CsharpParsedImport } from './interpret.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
@@ -189,7 +189,7 @@ const frameworkPrimitives: Compilation = {
   globals: [],
 };
 
-interface DirectiveSite {
+export interface DirectiveSite {
   readonly directive: Directive;
   readonly scope: NameScope;
 }
@@ -208,7 +208,7 @@ interface BoundName {
 const joinName = (prefix: string, name: string) => (prefix ? prefix + '.' + name : name);
 const parentName = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('.')));
 
-interface NameScope {
+export interface NameScope {
   readonly path: string;
   readonly file: string;
   readonly parent?: NameScope;
@@ -259,7 +259,7 @@ function declaredScope(
   };
 }
 
-function csharpNameScopes(parsed: ParsedFile): ReadonlyMap<ScopeId, NameScope> {
+export function csharpNameScopes(parsed: ParsedFile): ReadonlyMap<ScopeId, NameScope> {
   const cached = scopeCache.get(parsed);
   if (cached) return cached;
   const scopes = new Map<ScopeId, NameScope>();
@@ -356,6 +356,10 @@ type Step = { readonly result: BoundName | null | undefined } | undefined;
 
 /** Lookup is ordered by lexical scope. Once the head binds, a missing member ends lookup. */
 class CsharpConstructorNames {
+  /** A nested type can also be inherited; a namespace-only test cannot disprove its visibility. */
+  readonly topLevelTypes = new Set<string>();
+  readonly missingSources = new Set<Project>();
+  readonly sourcesUnknown: boolean;
   private readonly compilations = new Map<Project, Compilation>();
   /** A file whose project membership is unknown may declare any type a lookup misses. */
   private readonly unknownMembership: boolean;
@@ -364,14 +368,45 @@ class CsharpConstructorNames {
   constructor(
     private readonly files: readonly ParsedFile[],
     private readonly projects?: CsharpConstructorProjects,
+    config?: CsharpResolutionConfig,
     private readonly includeDelegates = false,
   ) {
     this.unknownMembership = projects?.opaque === true;
+    this.sourcesUnknown = this.collectMissingSources(files, config);
     for (const file of files) {
+      const scopes = new Set(csharpNameScopes(file).values());
+      for (const scope of scopes) {
+        if (scope.kind === 'Class' && scope.parent?.kind !== 'Class' && scope.def)
+          this.topLevelTypes.add(scope.def.nodeId);
+      }
       const owners = this.ownersOf(file.filePath);
       if (!owners) this.unknownMembership = true;
-      for (const owner of owners ?? []) this.add(owner, file);
+      for (const owner of owners ?? []) this.add(owner, scopes, file);
     }
+    this.sourcesUnknown ||= this.unknownMembership;
+  }
+
+  private collectMissingSources(
+    files: readonly ParsedFile[],
+    config?: CsharpResolutionConfig,
+  ): boolean {
+    const parsed = new Map(files.map((file) => [repoPath('', file.filePath), file]));
+    let unknown = false;
+    for (const [file, evidence] of config?.sources ?? []) {
+      // The parser can omit a blank compile item. It contributes no usings or declarations.
+      if (evidence === 'empty') continue;
+      const source = parsed.get(file);
+      if (
+        source &&
+        (evidence === 'ordinary' ||
+          (evidence === 'global' && source.parsedImports.some((imp) => imp.global)))
+      )
+        continue;
+      const owners = this.ownersOf(file);
+      if (!owners) unknown = true;
+      for (const owner of owners ?? []) this.missingSources.add(owner);
+    }
+    return unknown;
   }
 
   /** A file is part of every compilation that includes it. Without projects there is one. */
@@ -379,15 +414,14 @@ class CsharpConstructorNames {
     return this.projects ? this.projects.owners(file) : [undefined];
   }
 
-  private add(owner: Project, file: ParsedFile): void {
+  private add(owner: Project, scopes: ReadonlySet<NameScope>, file: ParsedFile): void {
     let compilation = this.compilations.get(owner);
     if (!compilation) {
       compilation = { types: new Map(), namespaces: new Set(), globals: [] };
       this.compilations.set(owner, compilation);
     }
-    const scopes = csharpNameScopes(file);
-    for (const scope of new Set(scopes.values())) addScope(compilation, scope);
-    if (this.includeDelegates) addDelegates(compilation, file, scopes);
+    for (const scope of scopes) addScope(compilation, scope);
+    if (this.includeDelegates) addDelegates(compilation, file, csharpNameScopes(file));
   }
 
   private space(owner: Project, alias = 'global', framework?: Compilation): NameSpace {
@@ -406,7 +440,11 @@ class CsharpConstructorNames {
     };
   }
 
-  private directiveTarget(
+  globalDirectives(owner: Project): readonly DirectiveSite[] {
+    return this.compilations.get(owner)?.globals ?? [];
+  }
+
+  directiveTarget(
     site: DirectiveSite,
     owner: Project,
     framework?: Compilation,
@@ -744,7 +782,7 @@ export function createCsharpInvocationTypeNames(
   files: readonly ParsedFile[],
   projects?: CsharpConstructorProjects,
 ) {
-  const names = new CsharpConstructorNames(files, projects, true);
+  const names = new CsharpConstructorNames(files, projects, undefined, true);
   const owners = new Map<string, NameScope>();
   const parsed = new Map(files.map((file) => [file.filePath, file]));
   // A negative prefilter only. The declaring scope and compilation decide
@@ -863,14 +901,17 @@ export function createCsharpInvocationTypeNames(
 
 const constructorNames = new WeakMap<readonly ParsedFile[], CsharpConstructorNames>();
 
-function namesFor(files: readonly ParsedFile[], config: unknown): CsharpConstructorNames {
+export function constructorNamesFor(files: readonly ParsedFile[], config?: CsharpResolutionConfig) {
   let names = constructorNames.get(files);
   if (!names) {
-    const projects = (config as CsharpResolutionConfig | undefined)?.constructorProjects;
-    names = new CsharpConstructorNames(files, projects);
+    names = new CsharpConstructorNames(files, config?.constructorProjects, config);
     constructorNames.set(files, names);
   }
   return names;
+}
+
+function namesFor(files: readonly ParsedFile[], config: unknown): CsharpConstructorNames {
+  return constructorNamesFor(files, config as CsharpResolutionConfig | undefined);
 }
 
 type BaseSite = { scope: NameScope; raw: string | undefined };
@@ -997,10 +1038,8 @@ export const resolveCsharpQualifiedConstructor: NonNullable<
 > = (ctx) => {
   const scope = ctx.callerScope && csharpNameScopes(ctx.callerParsed).get(ctx.callerScope);
   if (!scope) return undefined;
-  return namesFor(ctx.workspaceParsedFiles, ctx.resolutionConfig).targets(
-    ctx.rawQualifiedName,
-    scope,
-  );
+  const config = ctx.resolutionConfig as CsharpResolutionConfig | undefined;
+  return constructorNamesFor(ctx.workspaceParsedFiles, config).targets(ctx.rawQualifiedName, scope);
 };
 
 export function csharpOverrideTypeNeedsScope(type: string): boolean {
