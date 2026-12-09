@@ -106,7 +106,7 @@ function resolveEvaluation(
   file: ParsedFile,
   context: MacroLookup,
 ): MacroEvaluation | undefined {
-  if (path.includes('::') && !path.startsWith('crate::')) return standardFromPath(path, context);
+  if (STD_PATH.test(path) || path.startsWith('::')) return standardFromPath(path, context);
   const name = path.replace(/^r#/u, '');
   const candidates = context
     .lookup({ ...site, kind: 'macro', name })
@@ -152,7 +152,7 @@ function importsPermitMacro(name: string, def: SymbolDefinition, context: MacroL
   if (sources.length && nearerGlobs.length) return false;
   if (!sources.length) {
     // A macro glob and the macro prelude can make an unqualified name ambiguous (E0659).
-    return name.startsWith('crate::') || wildcardsKeepNameUnambiguous(name, context);
+    return name.includes('::') || wildcardsKeepNameUnambiguous(name, context);
   }
   return sources.every((imp) => importBindsMacro(imp, name, def, context));
 }

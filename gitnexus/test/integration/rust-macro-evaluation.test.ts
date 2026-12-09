@@ -69,6 +69,14 @@ describe('Rust macro argument evaluation', () => {
     'via_same_scope_glob',
     'sibling',
     'before_binding',
+    // rustc: the path names a module item that evaluates its argument.
+    'via_self',
+    'via_super_export',
+    'via_super_module',
+    'via_super_super_export',
+    'qualified_module',
+    'qualified_self_export',
+    'qualified_same_name_evaluating',
   ])('%s evaluates the source call to helper', (caller) => {
     expect(edges.get(caller)).toContain('Function:src/main.rs:helper');
   });
@@ -182,6 +190,11 @@ describe('Rust macro argument evaluation', () => {
     'loop_while_false',
     'loop_closure_body',
     'loop_after_endless',
+    // The path names a module item whose arm drops its argument.
+    'via_self_dropped',
+    'via_super_export_dropped',
+    'qualified_module_dropped',
+    'qualified_same_name_discarding',
   ])('%s has no call to an unrelated source function', (caller) => {
     expect(edges.get(caller)).toEqual([]);
   });

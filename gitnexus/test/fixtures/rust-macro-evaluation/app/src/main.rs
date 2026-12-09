@@ -193,6 +193,32 @@ fn loop_while_false() { forward!(while false { counted(); }) } // 0
 fn loop_closure_body() { forward!(loop { let _f = || counted(); break; }) } // 0
 fn loop_after_endless() { forward!({ loop { return; } counted(); }) } // 0
 
+// A path names the macro the written module path reaches, not the last segment.
+// Both `pick` macros below are module items; only one evaluates its argument.
+mod pick_from {
+    pub mod evaluating { macro_rules! pick { ($e:expr) => { $e } } pub(crate) use pick; }
+    pub mod discarding { macro_rules! pick { ($e:expr) => { 0 } } pub(crate) use pick; }
+}
+mod paths {
+    macro_rules! fwd { ($e:expr) => { $e } }
+    pub(crate) use fwd;
+    macro_rules! dropm { ($e:expr) => { 0 } }
+    pub(crate) use dropm;
+    pub fn via_self() -> i32 { self::fwd!(crate::helper()) }
+    pub fn via_self_dropped() -> i32 { self::dropm!(crate::helper()) }
+    pub fn via_super_export() -> i32 { super::take!(crate::helper()) }
+    pub fn via_super_export_dropped() -> i32 { super::erase_local!(crate::helper()) }
+    pub mod inner {
+        pub fn via_super_module() -> i32 { super::fwd!(crate::helper()) }
+        pub fn via_super_super_export() -> i32 { super::super::take!(crate::helper()) }
+    }
+}
+fn qualified_module() -> i32 { paths::fwd!(helper()) }
+fn qualified_module_dropped() -> i32 { paths::dropm!(helper()) }
+fn qualified_self_export() -> i32 { self::take!(helper()) }
+fn qualified_same_name_evaluating() -> i32 { pick_from::evaluating::pick!(helper()) }
+fn qualified_same_name_discarding() -> i32 { pick_from::discarding::pick!(helper()) }
+
 fn noop_waker() -> Waker {
     fn clone(_: *const ()) -> RawWaker { RawWaker::new(std::ptr::null(), &TABLE) }
     fn noop(_: *const ()) {}
@@ -249,4 +275,8 @@ fn main() {
         [2, 1, 0, 2, 1, 2, 1, 1, 1, 1, 2]
     );
     assert_eq!([runs(loop_after_break), runs(loop_while_false), runs(loop_closure_body), runs(loop_after_endless)], [0; 4]);
+    assert_eq!([paths::via_self(), paths::via_super_export(), paths::inner::via_super_module(), paths::inner::via_super_super_export()], [7; 4]);
+    assert_eq!([paths::via_self_dropped(), paths::via_super_export_dropped()], [0; 2]);
+    assert_eq!([qualified_module(), qualified_self_export(), qualified_same_name_evaluating()], [7; 3]);
+    assert_eq!([qualified_module_dropped(), qualified_same_name_discarding()], [0; 2]);
 }

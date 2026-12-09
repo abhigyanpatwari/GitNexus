@@ -295,6 +295,24 @@ export function rustCrateMacros(
   });
 }
 
+/** Whether a macro path ends at the root module of the caller's crate, where
+ * `#[macro_export]` macros are items (`self::m!` there, `super::m!` from a child). */
+export function rustMacroPathIsCrateRoot(
+  file: string,
+  read: ParsedImport & { importedName: string },
+  context: ImportResolutionWorkspace,
+): boolean {
+  const modules =
+    importModules(
+      read.targetRaw.split('::').slice(0, -1).map(canonicalRustIdent),
+      read,
+      file,
+      context,
+    ) ?? [];
+  const roots = macroRootsOf(file, context);
+  return modules.length > 0 && modules.every((at) => at.module === '' && roots.has(at.file));
+}
+
 /** Visible imports of the requested macro in the module named by its path. */
 export function rustMacroPathImports(
   file: string,
