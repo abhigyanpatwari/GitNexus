@@ -26,6 +26,21 @@ import {
 const stores = createTempDirPool('go-index-operands-');
 const worker = new URL('../../../dist/core/ingestion/workers/parse-worker.js', import.meta.url);
 
+function rejectedStoreCallLines(graph: PipelineResult): Set<number> {
+  const lines = new Set<number>();
+  for (const site of graph.resolutionOutcomes ?? []) {
+    if (
+      site.kind === 'suppressed' &&
+      site.reason === 'receiver-unresolved' &&
+      site.name === 'Store' &&
+      site.siteKind === 'call'
+    ) {
+      lines.add(site.range.startLine);
+    }
+  }
+  return lines;
+}
+
 function callSnapshot(result: PipelineResult) {
   return getRelationships(result, 'CALLS')
     .map(({ rel }) => rel)
@@ -298,16 +313,7 @@ it('checks structural map operands and symbolic array bounds on calls and method
       .map(({ source }) => source);
     expect.soft([...new Set(actual)].sort(compareCodeUnits), kind).toEqual(accepted);
   }
-  const declined = new Set(
-    (graph.resolutionOutcomes ?? []).flatMap((entry) =>
-      entry.kind === 'suppressed' &&
-      entry.reason === 'receiver-unresolved' &&
-      entry.name === 'Store' &&
-      entry.siteKind === 'call'
-        ? [entry.range.startLine]
-        : [],
-    ),
-  );
+  const declined = rejectedStoreCallLines(graph);
   const lines = source.split('\n');
   for (const name of [
     'BadPointer',
@@ -387,17 +393,7 @@ it.each([
       .sort(compareCodeUnits);
     expect.soft(actual).toEqual(expected);
   }
-  const rejected = new Set(
-    (graph.resolutionOutcomes ?? [])
-      .filter(
-        (site) =>
-          site.kind === 'suppressed' &&
-          site.reason === 'receiver-unresolved' &&
-          site.name === 'Store' &&
-          site.siteKind === 'call',
-      )
-      .map((site) => site.range.startLine),
-  );
+  const rejected = rejectedStoreCallLines(graph);
   for (const [index, line] of source.split('\n').entries()) {
     if (line.startsWith('func Bad')) expect.soft(rejected.has(index + 1), line).toBe(true);
   }
