@@ -230,6 +230,49 @@ describe('FETCHES consumer attribution (#3644)', () => {
     ]);
   });
 
+  describe('a wrapper that sends one URL twice from one caller location', () => {
+    const SEND = 'Function:src/client.ts:load';
+    const routes = new Map([['/api/repos', ['GET /api/repos']]]);
+    // Each send has a reading as written and one under the base; the two readings share its `site`.
+    const reading = (sendSite: number, under: boolean): ExtractedFetchCall => ({
+      ...site(3, FILE, under ? '`/api/repos`' : '`${API}/repos`'),
+      site: sendSite,
+      requestSite: '3:9',
+      ...(under ? { underBase: 'API=/api' } : {}),
+    });
+
+    it('records one request for each send, the readings of a send being one', () => {
+      const graph = createKnowledgeGraph();
+      addCallable(graph, SEND, 2, 6);
+
+      processNextjsFetchRoutes(
+        graph,
+        [reading(0, false), reading(0, true), reading(1, false), reading(1, true)],
+        routes,
+      );
+
+      const field = `|site:3:9::${SEND}`;
+      expect(reasons(graph)).toEqual([
+        `fetch-url-match|fetches:2|via:${SEND}${field}${field}|base:API=/api`,
+      ]);
+    });
+
+    it('records one request for a send whose two readings reach the route', () => {
+      const graph = createKnowledgeGraph();
+      addCallable(graph, SEND, 2, 6);
+
+      processNextjsFetchRoutes(
+        graph,
+        [reading(0, true), { ...reading(0, true), fetchURL: '/api/repos' }],
+        routes,
+      );
+
+      expect(reasons(graph)).toEqual([
+        `fetch-url-match|via:${SEND}|site:3:9::${SEND}|base:API=/api`,
+      ]);
+    });
+  });
+
   it('counts a request once when the method it is sent with leaves no route to link', () => {
     const graph = createKnowledgeGraph();
     // `${API}/repos` sent with POST: the route under the base serves GET only.

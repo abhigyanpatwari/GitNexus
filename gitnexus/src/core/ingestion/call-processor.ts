@@ -921,7 +921,8 @@ export const matchFetchRouteKeys = (
 interface FetchEdgeEvidence {
   via: Set<string>;
   bases: Set<string>;
-  requests: Set<string>;
+  /** Each request identity, with the sends that made it: the readings of one send are one send. */
+  requests: Map<string, Set<number | ExtractedFetchCall>>;
 }
 
 export interface MountedFetchRoutes {
@@ -1011,14 +1012,22 @@ function recordFetchSite(
   if (call.requestSite) {
     const method = call.underBase && underBaseMethod(call);
     const siteOwner = owner || (call.enclosingId === null ? '-' : '');
-    edge.requests.add(`${call.requestSite}:${method || ''}:${siteOwner}`);
+    const identity = `${call.requestSite}:${method || ''}:${siteOwner}`;
+    // The readings of one send share its `site`; two sends of one URL from one wrapper at one
+    // caller location differ by it, and a call that carries none is a send of its own.
+    const sends = edge.requests.get(identity) ?? new Set<number | ExtractedFetchCall>();
+    sends.add(call.site ?? call);
+    edge.requests.set(identity, sends);
   }
   if (call.underBase !== undefined && !call.underBase.includes('|')) edge.bases.add(call.underBase);
 }
 
 function appendFetchSites(reason: string, edge: FetchEdgeEvidence): string {
   if (edge.bases.size > 0) {
-    for (const request of [...edge.requests].sort(compareCodeUnits)) reason += `|site:${request}`;
+    // One field per send, so the reader of the edge counts two sends of one URL as two requests.
+    for (const request of [...edge.requests.keys()].sort(compareCodeUnits)) {
+      reason += `|site:${request}`.repeat(edge.requests.get(request)?.size ?? 1);
+    }
   }
   for (const base of [...edge.bases].sort(compareCodeUnits)) reason += `|base:${base}`;
   return reason;
@@ -1046,6 +1055,9 @@ function appendFetchSites(reason: string, edge: FetchEdgeEvidence): string {
  * name holds, `|base:API_BASE=/api` for `${API_BASE}/users` linked to
  * `/api/users`. The route's path is then not the path the request is written
  * with, and the field lets a reader of the edge find that request in the file.
+ * Such an edge also lists its sends, one `|site:<row>:<column>:<method>:<owner>`
+ * field each: a wrapper that sends one URL twice from one caller location lists
+ * the field twice, and the readings of one send are one send.
  */
 export const processNextjsFetchRoutes = (
   graph: KnowledgeGraph,
@@ -1122,7 +1134,7 @@ export const processNextjsFetchRoutes = (
           filePath: call.filePath,
           via: new Set<string>(),
           bases: new Set<string>(),
-          requests: new Set<string>(),
+          requests: new Map(),
         };
         edges.set(id, edge);
       }

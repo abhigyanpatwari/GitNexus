@@ -5312,6 +5312,25 @@ async def standalone():
         ]);
       });
 
+      it('gives one consumer to a function that sends one URL twice', async () => {
+        // The edge lists each send. They are one consumer: one function, one request.
+        const source = 'export async function send(API: string) { fetch(`${API}/orders`); }\n';
+        expect(
+          await contractsOf(
+            'base-sends-twice',
+            source,
+            [
+              [
+                '/api/orders',
+                'fetch-url-match|fetches:2|via:uid-send|site:1:9::uid-send|site:1:9::uid-send|base:API=/api',
+              ],
+            ],
+            [['uid-send', 'send', 0, 1]],
+            true,
+          ),
+        ).toEqual([['http::GET::/api/orders', 'send', 'uid-send']]);
+      });
+
       it('falls back to GET for a recorded request whose method no one proves', async () => {
         // `verb` is not a literal, so the request has no proved method and the scanner
         // reports no detection for it; the edge still records the site.
