@@ -421,6 +421,7 @@ export function emitFreeCallFallback(
       let globalFallbackVetoTarget: SymbolDefinition | undefined;
       let resolution: UnqualifiedCallResolution | undefined;
       if (decision) {
+        // The common provider branch assigns the selected constructor to fnDef for CALLS emission.
         resolution = decision.resolution;
       } else if (site.callForm === 'constructor') {
         // `ns.Type{}` names its type through a namespace import: a type the
@@ -1165,7 +1166,8 @@ export function emitFreeCallFallback(
           const picked = constructionTargetOf(group, options, site, scopes, model, workspaceIndex);
           return picked === undefined ? [] : [picked];
         });
-      for (const target of new Set([fnDef, ...extraTargets])) {
+      const selectedCallTargets = new Set([fnDef, ...extraTargets]);
+      for (const target of selectedCallTargets) {
         const tgtGraphId = resolveDefGraphId(target.filePath, target, nodeLookup);
         if (tgtGraphId === undefined || callerGraphId === undefined) continue;
         // Always mark the site as handled — even when the dedup-collapse
