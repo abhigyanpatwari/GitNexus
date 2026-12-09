@@ -22,6 +22,7 @@ describe('Go index depth and pointers to arrays (#4545)', () => {
 type User struct{}
 func (User) Save() {}
 func pointer(p *[3]User) { p[2].Save() }
+func commentedPointer(p * /* before */ [3] /* after */ User) { p[1].Save() }
 func array(a [3]User) { a[1].Save() }
 func pointerSlice(p *[ ]User) { p[0].Save() }
 `,
@@ -44,6 +45,9 @@ func pointerSlice(p *[ ]User) { p[0].Save() }
   it('does not treat pointers to slices or maps as directly indexable', () => {
     const element = (type: string) => goScopeResolver.elementTypeOf?.(type, { kind: 'index' });
     expect(element('*[3]User')).toBe('User');
+    expect(element('* /* before */ [3]User')).toBe('User');
+    expect(element('*[3] /* after */ User')).toBe('User');
+    expect(element('* // before\n[3] // after\nUser')).toBe('User');
     expect(element('*[3][]User')).toBe('[]User');
     expect(element('*[ /* comment */ 3]User')).toBe('User');
     expect(element('*[ /* ] */ 3]User')).toBe('User');
@@ -56,6 +60,8 @@ func pointerSlice(p *[ ]User) { p[0].Save() }
     expect(element('*[\t]User')).toBeUndefined();
     expect(element('*[/* comment */]User')).toBeUndefined();
     expect(element('*[/* ] */]User')).toBeUndefined();
+    expect(element('* /* unfinished')).toBeUndefined();
+    expect(element('*[3] /* no element */')).toBeUndefined();
     expect(element('*map[string]User')).toBeUndefined();
     expect(element('**[3]User')).toBeUndefined();
   });
@@ -66,5 +72,13 @@ func pointerSlice(p *[ ]User) { p[0].Save() }
         (edge) => edge.source === 'pointerSlice' && edge.target === 'Save',
       ),
     ).toHaveLength(0);
+  });
+
+  it('links a pointer to an array with comments around its bound', () => {
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === 'commentedPointer' && edge.target === 'Save',
+      ),
+    ).toHaveLength(1);
   });
 });

@@ -25,12 +25,34 @@ import { emitMethodOwnerEdges } from '../../scope-resolution/graph-bridge/owners
  *  a literal inside the hook would mint a fresh RegExp per folded subscript. */
 const GO_SLICE_ELEMENT_RE = /^\[[^\]]*\]\s*(.+)$/;
 
+/** Skip Go whitespace and comments between tokens in a captured type spelling. */
+function skipGoTypeTrivia(text: string, start: number): number | undefined {
+  let i = start;
+  while (i < text.length) {
+    if (/\s/.test(text[i]!)) {
+      i++;
+    } else if (text.startsWith('/*', i)) {
+      const end = text.indexOf('*/', i + 2);
+      if (end < 0) return undefined;
+      i = end + 2;
+    } else if (text.startsWith('//', i)) {
+      const end = text.indexOf('\n', i + 2);
+      if (end < 0) return undefined;
+      i = end + 1;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
 /** Resolve `*[N]T`, while leaving `*[]T` and incomplete spellings unresolved. */
 function goPointerArrayElement(pointee: string): string | undefined {
-  if (!pointee.startsWith('[')) return undefined;
+  const start = skipGoTypeTrivia(pointee, 0);
+  if (start === undefined || pointee[start] !== '[') return undefined;
   let depth = 1;
   let hasLength = false;
-  for (let i = 1; i < pointee.length; i++) {
+  for (let i = start + 1; i < pointee.length; i++) {
     const ch = pointee[i]!;
     if (/\s/.test(ch)) continue;
     if (ch === '/' && pointee[i + 1] === '*') {
@@ -57,7 +79,10 @@ function goPointerArrayElement(pointee: string): string | undefined {
     }
     if (ch === '[') depth++;
     if (ch === ']' && --depth === 0) {
-      return hasLength ? pointee.slice(i + 1).trim() || undefined : undefined;
+      const element = skipGoTypeTrivia(pointee, i + 1);
+      return hasLength && element !== undefined
+        ? pointee.slice(element).trim() || undefined
+        : undefined;
     }
     hasLength = true;
   }
