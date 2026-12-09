@@ -126,29 +126,30 @@ TypeEnv extraction support alone does not prove reference resolution.
 
 ### Type Inference
 
-| Gap                                   | Description                                          | Impact                          |
-| ------------------------------------- | ---------------------------------------------------- | ------------------------------- |
-| `switch` / `case` pattern binding     | `case let x as Foo:` not tracked                     | Enum pattern matching           |
-| Tuple destructuring                   | `let (a, b) = fn()` not handled                      | Uncommon pattern                |
-| `@Environment` / `@EnvironmentObject` | SwiftUI dependency injection — no AST representation | Would need heuristic resolution |
-| `@Query` (SwiftData)                  | Property wrapper types not inferrable from AST       | SwiftData-specific              |
-| `#if canImport(...)`                  | Conditional compilation not evaluated                | Cross-platform projects         |
+| Gap                                | Description                                                                                 | Impact                  |
+| ---------------------------------- | ------------------------------------------------------------------------------------------- | ----------------------- |
+| `switch` / `case` pattern binding  | `case let x as Foo:` not tracked                                                            | Enum pattern matching   |
+| Tuple destructuring                | `let (a, b) = fn()` not handled                                                             | Uncommon pattern        |
+| `@Query` without a type annotation | `@Query(FetchDescriptor<T>()) var items` names `T` only in the initializer, so no USES edge | SwiftData-specific      |
+| `@Model` / `@Relationship`         | `@Relationship(deleteRule: .cascade) var entries: [T]` gets no edge from the model to `T`   | SwiftData model graph   |
+| `#if canImport(...)`               | Conditional compilation not evaluated                                                       | Cross-platform projects |
 
 ## ✅ Historical extraction fixes
 
 These entries record earlier fixes. They are not proof that every corresponding
 receiver or cross-file form is covered by the current pipeline.
 
-| Gap                               | Resolution                                                                                               | Commit    |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------- | --------- |
-| Cross-chunk implicit imports      | `addSwiftImplicitImports` now uses `allFileList` instead of chunk-only `files`                           | `956dfd0` |
-| `private(set)` false positive     | Regex excludes `private(set)` / `fileprivate(set)` from unexported check                                 | `0a3cdce` |
-| `if let` / `guard let` binding    | `extractIfGuardBinding` handles optional bindings                                                        | `16b1a63` |
-| `await` / `try` unwrapping        | `unwrapSwiftExpression` strips wrappers before RHS analysis                                              | `16b1a63` |
-| For-loop element type extraction  | `extractForLoopBinding` + `extractSwiftElementTypeFromTypeNode` + type_annotation population in type-env | `956dfd0` |
-| `self` / `super` resolution       | `lookupInEnv` handles `self`/`super` via AST walk                                                        | `16b1a63` |
-| Optional chaining `obj?.method()` | Handled via `optional_chaining_expression`                                                               | `16b1a63` |
-| Initial inheritance capture       | First-specifier capture was added; this does not establish complete protocol-list coverage               | `16b1a63` |
+| Gap                                   | Resolution                                                                                                                                                                                                                                       | Commit    |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------- |
+| Cross-chunk implicit imports          | `addSwiftImplicitImports` now uses `allFileList` instead of chunk-only `files`                                                                                                                                                                   | `956dfd0` |
+| `private(set)` false positive         | Regex excludes `private(set)` / `fileprivate(set)` from unexported check                                                                                                                                                                         | `0a3cdce` |
+| `if let` / `guard let` binding        | `extractIfGuardBinding` handles optional bindings                                                                                                                                                                                                | `16b1a63` |
+| `await` / `try` unwrapping            | `unwrapSwiftExpression` strips wrappers before RHS analysis                                                                                                                                                                                      | `16b1a63` |
+| For-loop element type extraction      | `extractForLoopBinding` + `extractSwiftElementTypeFromTypeNode` + type_annotation population in type-env                                                                                                                                         | `956dfd0` |
+| `self` / `super` resolution           | `lookupInEnv` handles `self`/`super` via AST walk                                                                                                                                                                                                | `16b1a63` |
+| Optional chaining `obj?.method()`     | Handled via `optional_chaining_expression`                                                                                                                                                                                                       | `16b1a63` |
+| Initial inheritance capture           | First-specifier capture was added; this does not establish complete protocol-list coverage                                                                                                                                                       | `16b1a63` |
+| SwiftUI / SwiftData property wrappers | Framework `@Environment(T.self)`, annotated object wrappers and array `@Query` refer to the visible model declaration. Resolution preserves owners and generic arguments. Unproven imports, wrapper identity or operands produce a type-reference refusal. | #4561 |
 
 Evidence details: [receiver baseline notes](../../gitnexus/bench/receiver-resolution/BASELINE.md) and
 [current roadmap](../../type-resolution-roadmap.md#current-backlog).

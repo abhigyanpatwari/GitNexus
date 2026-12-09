@@ -1,3 +1,4 @@
+import { inSeries } from '../../../../lib/utils.js';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
@@ -23,6 +24,7 @@ import {
   EXCHANGE_ANNOTATION_TO_HTTP,
   parseRequestLine,
   pushPrefix,
+  springProviderPath,
   scanSpringInheritanceProject,
   OPENFEIGN_FRAMEWORK,
   HTTP_INTERFACE_FRAMEWORK,
@@ -896,8 +898,8 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       import('../../../ingestion/route-extractors/constant-resolver.js').ModuleConstants
     >();
     const releaseTrees = args.releaseTrees ?? createTreeReleaser();
-    for (const rel of args.files) {
-      if (!rel.endsWith('.java')) continue;
+    await inSeries(args.files, async (rel) => {
+      if (!rel.endsWith('.java')) return;
       try {
         const src = args.readFile(rel);
         // Cheap content gate: only constant-DEFINITION candidates get parsed
@@ -914,12 +916,12 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
         // local spelling missed `final static String` and lowercase interface
         // names, and admitted an interface that ingestion's gate rejected.
         if (!src || !isJavaConstantFile(src)) {
-          continue;
+          return;
         }
         // Lets the previous iterations' dropped trees be freed.
         await releaseTrees();
         const tree = args.parseSource(args.parser, src);
-        if (!tree) continue;
+        if (!tree) return;
         // The context outlives this file; the clone copies the strings sliced
         // from its source, so they do not keep the whole source alive.
         const mc = structuredClone(extractJavaModuleConstants(tree));
@@ -935,9 +937,8 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
         // Per-file resilience: one unreadable/oversized/ill-formed file must
         // not forfeit the whole repo's constant map (a missing constants
         // class only degrades refs that pointed at it).
-        continue;
       }
-    }
+    });
     // On-demand static imports (`import static a.b.C.*`) were recorded as
     // pending class FQNs during extraction; materialize their bare-name
     // bindings now that the whole map exists. A wildcard's target is itself
@@ -1045,7 +1046,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
           role: 'provider',
           framework: 'spring',
           method: route.httpMethod,
-          path: joinPath(prefix, route.rawPath),
+          path: springProviderPath(prefix, route.rawPath),
           name: route.methodName,
           // Spring providers are named controller methods resolved BY NAME, so
           // `line` is inert — a named provider never falls through to line-span
