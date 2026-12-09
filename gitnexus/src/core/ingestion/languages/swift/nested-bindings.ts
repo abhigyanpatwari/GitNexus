@@ -172,6 +172,21 @@ function initializerBinding(identifier: SyntaxNode, value: SyntaxNode): LexicalT
   return patternType(swiftInitializerType(value)?.text ?? '?');
 }
 
+/** `if let xs` over the parameter itself: the unwrapped collection. */
+function sameNameOptionalType(collectionType: string): LexicalType {
+  const array = swiftArraySpelling(collectionType);
+  return patternType(array?.optionalHead ? collectionType : (array?.container ?? '?'));
+}
+
+/** The initializer that a capture-list item, or the owner's own pattern, assigns to
+ * `identifier`; undefined when the identifier is bound some other way. */
+function assignedValue(identifier: SyntaxNode, owner: SyntaxNode): SyntaxNode | null | undefined {
+  const parent = identifier.parent;
+  const capture = parent?.type === 'capture_list_item';
+  if (!capture && owner.childForFieldName('name')?.id !== parent?.id) return undefined;
+  return (capture ? parent : owner).childForFieldName('value');
+}
+
 /** A direct assignment follows its initializer through enclosing scopes. A copy of
  * the parameter's own name (`let xs = xs`) takes the type of whatever `xs` the
  * initializer sees; when that is a nearer binding, the copy inherits it. */
@@ -182,26 +197,19 @@ function bindingValue(
   body: SyntaxNode,
 ): LexicalType | undefined {
   const collectionType = parameterCollection(parameter);
-  if (isSameNameOptionalBinding(identifier)) {
-    const array = swiftArraySpelling(collectionType);
-    if (array?.optionalHead) return patternType(collectionType);
-    return patternType(array?.container ?? '?');
-  }
+  if (isSameNameOptionalBinding(identifier)) return sameNameOptionalType(collectionType);
   const parent = identifier.parent;
   if (parent?.type === 'lambda_parameter') {
     const annotation = parent.childrenForFieldName('name')[1];
     if (annotation) return patternType(annotation.text);
   }
-  const capture = parent?.type === 'capture_list_item';
-  if (capture || owner.childForFieldName('name')?.id === parent?.id) {
-    const value = (capture ? parent : owner).childForFieldName('value');
-    if (value?.type === 'simple_identifier' && value.text === identifier.text) {
-      return seesParameter(owner, body, identifier.text, false)
-        ? patternType(collectionType)
-        : undefined;
-    }
-    if (value) return initializerBinding(identifier, value);
+  const value = assignedValue(identifier, owner);
+  if (value?.type === 'simple_identifier' && value.text === identifier.text) {
+    return seesParameter(owner, body, identifier.text, false)
+      ? patternType(collectionType)
+      : undefined;
   }
+  if (value) return initializerBinding(identifier, value);
   if (conditionInitializer(identifier)) {
     return patternType(conditionBindingType(identifier)?.text ?? '?');
   }

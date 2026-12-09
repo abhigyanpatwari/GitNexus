@@ -26,12 +26,20 @@ export function isSameNameOptionalBinding(bound: SyntaxNode): boolean {
   return next?.type === ',' || next?.type === '{' || next?.type === 'else';
 }
 
+/** The last node that passes `test` (the target library has no findLast). */
+function lastWhere(
+  nodes: readonly SyntaxNode[],
+  test: (node: SyntaxNode) => boolean,
+): SyntaxNode | undefined {
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    if (test(nodes[i])) return nodes[i];
+  }
+  return undefined;
+}
+
 /** The last condition binder of `name` in an if/guard/while statement. */
 export function binderNamed(stmt: SyntaxNode, name: string): SyntaxNode | undefined {
-  return stmt
-    .childrenForFieldName('bound_identifier')
-    .filter((id) => id.text === name)
-    .at(-1);
+  return lastWhere(stmt.childrenForFieldName('bound_identifier'), (id) => id.text === name);
 }
 
 /** The condition binder of `name` that `node` sees from its own position: a later
@@ -48,19 +56,17 @@ export function conditionBinderOf(node: SyntaxNode, name: string): SyntaxNode | 
   }
   const end = parent.children.find((child) => child.type === '{' || child.type === 'else');
   if (!end || node.startIndex >= end.startIndex) return undefined;
-  return parent
-    .childrenForFieldName('bound_identifier')
-    .filter(
-      (bound) =>
-        bound.text === name &&
-        parent.children.some(
-          (child) =>
-            child.type === ',' &&
-            child.startIndex >= bound.endIndex &&
-            child.endIndex <= node.startIndex,
-        ),
-    )
-    .at(-1);
+  return lastWhere(
+    parent.childrenForFieldName('bound_identifier'),
+    (bound) =>
+      bound.text === name &&
+      parent.children.some(
+        (child) =>
+          child.type === ',' &&
+          child.startIndex >= bound.endIndex &&
+          child.endIndex <= node.startIndex,
+      ),
+  );
 }
 
 export const BINDERS = new Set([
