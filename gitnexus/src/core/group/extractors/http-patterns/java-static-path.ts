@@ -1047,11 +1047,44 @@ function isFinalDeclaration(declaration: Parser.SyntaxNode): boolean {
   return modifiers?.children.some((child) => child.type === 'final') ?? false;
 }
 
+function identifiersByName(scope: Parser.SyntaxNode): Map<string, Parser.SyntaxNode[]> {
+  const byName = new Map<string, Parser.SyntaxNode[]>();
+  for (const id of scope.descendantsOfType('identifier')) {
+    const sameName = byName.get(id.text) ?? [];
+    sameName.push(id);
+    byName.set(id.text, sameName);
+  }
+  return byName;
+}
+
+/**
+ * Whether every use of a local's name (`occurrences`) lies in the part of its block after the
+ * declarator. A local declared inside a branch or a loop body is then read only where it is in
+ * scope, so a map keyed by name cannot hand its value to a field or another variable of that
+ * name. The declarator's own initializer counts as outside: `this.url` there names a field.
+ */
+function isConfinedToBlock(
+  declaration: Parser.SyntaxNode,
+  declarator: Parser.SyntaxNode,
+  occurrences: readonly Parser.SyntaxNode[],
+): boolean {
+  const parent = declaration.parent;
+  const block = parent?.type === 'switch_block_statement_group' ? parent.parent : parent;
+  const nameNode = declarator.childForFieldName('name');
+  if (!block || !nameNode) return false;
+  return occurrences.every(
+    (id) =>
+      id.id === nameNode.id ||
+      (id.startIndex >= declarator.endIndex && id.endIndex <= block.endIndex),
+  );
+}
+
 /**
  * Collect statically-resolvable `String`, `URI`, `HttpUrl`, and `var` local/field
- * variable values inside a method/constructor/class scope. Reassignments, control-
- * flow declarations, and shadowed parameters/locals are poisoned so dynamic or
- * overridden values never emit stale routes.
+ * variable values inside a method/constructor/class scope. Reassignments, shadowed
+ * parameters/locals, and a name declared inside a branch or loop that is also used
+ * outside that block are poisoned so dynamic or overridden values never emit stale
+ * routes. A request built under a condition still has the URL its declaration gives.
  */
 export function collectScopeUriVars(
   scopeNode: Parser.SyntaxNode,
@@ -1084,6 +1117,20 @@ export function collectScopeUriVars(
     finals.delete(name);
   }
 
+  let identifiers: Map<string, Parser.SyntaxNode[]> | undefined;
+  // A declaration outside every branch is read by name over the whole scope; one inside a branch
+  // only where the name is used nowhere else.
+  const usable = (
+    declaration: Parser.SyntaxNode,
+    declarator: Parser.SyntaxNode,
+    name: string,
+    inBranch: boolean,
+  ): boolean => {
+    if (!inBranch) return true;
+    identifiers ??= identifiersByName(scopeNode);
+    return isConfinedToBlock(declaration, declarator, identifiers.get(name) ?? []);
+  };
+
   function recordDeclaration(declaration: Parser.SyntaxNode, inBranch: boolean): void {
     const type = simpleTypeName(declaration.childForFieldName('type'));
     const isFinal = isFinalDeclaration(declaration);
@@ -1093,10 +1140,10 @@ export function collectScopeUriVars(
       if (!name) continue;
       const value = child.childForFieldName('value');
       const eligible =
-        !inBranch &&
         !poisoned.has(name) &&
         !vars.has(name) &&
-        eligibleUriInitializer(type, value, isFinal);
+        eligibleUriInitializer(type, value, isFinal) &&
+        usable(declaration, child, name, inBranch);
       const resolved = eligible ? resolveInitializer(value, finals) : null;
       if (resolved === null) poison(name);
       else vars.set(name, resolved);

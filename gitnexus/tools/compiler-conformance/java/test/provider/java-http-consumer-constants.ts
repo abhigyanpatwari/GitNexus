@@ -396,6 +396,66 @@ const FIELD_WRITE_ROWS: NameRow[] = [
   },
 ];
 
+// A local declared inside a branch, loop or try block is in scope in that block only, so the
+// URL its declarator gives is the URL wherever the block reads it, whether or not the branch
+// runs: a call made under a condition is linked. A name that is also used outside the block may
+// name a field or another variable there, so the extractor refuses it (never a URL javac does
+// not send). javac 21 ran every row with `restTemplate != null` as the true condition.
+const BRANCH_MEMBERS = 'static final String BASE = "/api"; String url = BASE + "/field";';
+const IN_BRANCH = 'if (restTemplate != null) {';
+
+const BRANCH_LOCAL_ROWS: NameRow[] = [
+  {
+    name: 'a local of an if block gives its URL in the block',
+    members: BRANCH_MEMBERS,
+    body: `${IN_BRANCH} String own = BASE + "/branch"; restTemplate.getForObject(own, String.class); }`,
+    expected: ['http::GET::/api/branch'],
+    sent: ['/api/branch'],
+  },
+  {
+    name: 'a local of a loop body gives its URL in the body',
+    members: BRANCH_MEMBERS,
+    body: 'for (int i = 0; i < 1; i++) { String own = BASE + "/loop"; restTemplate.getForObject(own, String.class); }',
+    expected: ['http::GET::/api/loop'],
+    sent: ['/api/loop'],
+  },
+  {
+    name: 'a local of a try block gives its URL in the block',
+    members: BRANCH_MEMBERS,
+    body: 'try { String own = BASE + "/try"; restTemplate.getForObject(own, String.class); } finally { }',
+    expected: ['http::GET::/api/try'],
+    sent: ['/api/try'],
+  },
+  {
+    name: 'a local of an if block does not give its URL to the field of that name outside it',
+    members: BRANCH_MEMBERS,
+    body: `${IN_BRANCH} String url = BASE + "/branch"; } restTemplate.getForObject(url, String.class);`,
+    expected: [],
+    sent: ['/api/field'],
+  },
+  {
+    name: 'a use before the declaration in the block names the field',
+    members: BRANCH_MEMBERS,
+    body: `${IN_BRANCH} restTemplate.getForObject(url, String.class); String url = BASE + "/branch"; }`,
+    expected: [],
+    sent: ['/api/field'],
+  },
+  {
+    name: 'a name declared in two branches gives no URL',
+    members: BRANCH_MEMBERS,
+    body: `${IN_BRANCH} String own = BASE + "/one"; restTemplate.getForObject(own, String.class); } else { String own = BASE + "/two"; restTemplate.getForObject(own, String.class); }`,
+    expected: [],
+    sent: ['/api/one'],
+  },
+  {
+    name: 'a field read in the declarator of a branch local is not the local',
+    members: BRANCH_MEMBERS,
+    body: `${IN_BRANCH} String url = this.url + "/x"; restTemplate.getForObject(url, String.class); }`,
+    expected: [],
+    sent: ['/api/field/x'],
+  },
+];
+
 const NAME_ROWS: NameRow[] = [
   {
     name: 'a final local hides a constant field',
@@ -527,6 +587,7 @@ const NAME_ROWS: NameRow[] = [
     sent: ['/api/anon'],
   },
   ...FIELD_WRITE_ROWS,
+  ...BRANCH_LOCAL_ROWS,
 ];
 
 describe('Java HTTP consumer names follow the scope rules of the language (#1870)', () => {

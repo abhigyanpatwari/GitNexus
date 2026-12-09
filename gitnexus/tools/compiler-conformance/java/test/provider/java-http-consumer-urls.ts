@@ -103,7 +103,7 @@ public class UrlClients {
     assert.ok(keys.has('apache-http-client:http::POST::/v1/hc-var'));
   });
 
-  it('drops reassigned, conditional, shadowed, or dynamically segmented URI variables rather than emitting stale paths', async () => {
+  it('drops reassigned, shadowed, or dynamically segmented URI variables rather than emitting stale paths and keeps a request built under a condition', async () => {
     const dir = path.join(tmpDir, 'poisoned-vars');
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
     fs.writeFileSync(
@@ -163,7 +163,9 @@ public class Poisoned {
     assert.equal(keys.has('spring-web-client:http::GET::/override-base'), true);
     assert.equal(keys.has('spring-web-client:http::GET::/param-rel'), true);
     assert.equal(keys.has('spring-web-client:http::GET::/v9/v9-item'), true);
-    assert.equal(consumers.length, 3);
+    // `flag` decides whether the request is made, not which URL it has: this one is linked.
+    assert.equal(keys.has('java-http-client:http::GET::/api/conditional'), true);
+    assert.equal(consumers.length, 4);
   });
 
   it('bounds a folded WebClient base and a folded request path before repeated normalization', async () => {
