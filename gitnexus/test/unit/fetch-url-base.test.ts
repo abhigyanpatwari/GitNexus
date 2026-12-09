@@ -1114,6 +1114,23 @@ for (const [name, grammar, provider, filePath] of grammars) {
         declaration:
           "var host = location.origin;\n{ function host() {} }\nconst API = host + '/api';",
       },
+      // Node 22: `undefined + '/api'` is the string 'undefined/api', `new Request('undefined/api/users')`
+      // throws, and `new URL('/x', undefined)` throws: the global is a value, never an origin.
+      { label: 'the global undefined', declaration: "const API = undefined + '/api';" },
+      {
+        label: 'the global undefined in a template',
+        declaration: 'const API = `${undefined}/api`;',
+      },
+      { label: 'the global NaN', declaration: "const API = NaN + '/api';" },
+      { label: 'the global Infinity', declaration: "const API = Infinity + '/api';" },
+      {
+        label: 'the global undefined named by an alias',
+        declaration: "const none = undefined;\nconst API = none + '/api';",
+      },
+      {
+        label: 'the global undefined under a default',
+        declaration: "const API = (flag ? undefined : '') + '/api';",
+      },
     ])('declines $label', ({ declaration }) => {
       expect(baseOf(`${declaration}\n${use}`)).toBeUndefined();
     });

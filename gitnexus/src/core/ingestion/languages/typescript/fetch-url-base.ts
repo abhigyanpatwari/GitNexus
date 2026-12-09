@@ -51,6 +51,11 @@ const DECIMAL = /^(?:0|[1-9]\d{0,14})$/;
 const KEY = /^[\w$.:-]+$/;
 /** The variables Vite gives a value in every build: none is unset, and none is an origin. */
 const VITE_BUILT_INS: ReadonlySet<string> = new Set(['BASE_URL', 'MODE', 'DEV', 'PROD', 'SSR']);
+/**
+ * The global names that hold a value no origin can be: `undefined + '/api'` is the string
+ * 'undefined/api', as `NaN` and `Infinity` print their names, and a request for that is relative.
+ */
+const GLOBAL_VALUES: ReadonlySet<string> = new Set(['undefined', 'NaN', 'Infinity']);
 /** Where the access to a value is a write to it. */
 const WRITE_TYPES: ReadonlySet<string> = new Set([
   'assignment_expression',
@@ -431,7 +436,8 @@ export function readUrlBasePath(
     if (text === 'require' || text === 'eval' || text.includes('\\')) return false;
     if (scope.assignsThrough(text)) return false;
     const bound = scope.binding(node);
-    if (bound === undefined || bound === 'parameter') return true;
+    if (bound === undefined) return !GLOBAL_VALUES.has(text);
+    if (bound === 'parameter') return true;
     return bound !== 'opaque' && inner(bound.value);
   };
   // A member: an environment read by its own rule, else a member of an origin.
