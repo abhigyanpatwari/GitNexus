@@ -122,7 +122,12 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
 
   it('admits a child declared through an in-repository owner symlink', async () => {
     await fs.rename(path.join(repo, 'src/build.rs'), path.join(repo, 'decls.rs'));
-    await fs.symlink(path.join(repo, 'decls.rs'), path.join(repo, 'src/build.rs'));
+    // Canonical target: on macOS os.tmpdir() is under /var, a link to /private/var,
+    // and an owner reached through a directory link is refused by design.
+    await fs.symlink(
+      path.join(await fs.realpath(repo), 'decls.rs'),
+      path.join(repo, 'src/build.rs'),
+    );
     expect((await walkRepositoryPaths(repo)).map((entry) => entry.path)).toContain(child);
     expect((await createWatchIgnorePredicate(repo))(child)).toBe(false);
   });
