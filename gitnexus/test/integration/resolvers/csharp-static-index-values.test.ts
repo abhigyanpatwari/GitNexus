@@ -1,0 +1,42 @@
+import { expect, it } from 'vitest';
+import { getRelationships, useFixture } from './helpers.js';
+const source = `using static Conditional.Constants;
+using System.Collections.Generic;
+namespace Conditional;
+public struct User { public int Save() => 1; }
+public struct Other { public int Save() => 2; }
+public enum Mode { A }
+public class Keys {
+ public static int RowZero(Dictionary<Mode,User> xs) => xs[Zero].Save();
+ public static int RowOne(Dictionary<Mode,User> xs) => xs[One].Save();
+ public static int RowMethod(User[] xs) => xs[ReadInt].Save();
+ public static int RowCall(Dictionary<bool,User> xs) => xs[ReadInt()].Save();
+ public static int RowChar(Dictionary<Mode,User> xs) => xs[Letter].Save();
+ public static int RowIndex(User[] xs) => xs[ReadInt()].Save();
+ public static int RowShadow(User[] xs, int ReadInt) => xs[ReadInt].Save();
+ public static int RowDelegate(Dictionary<System.Func<int>,User> xs) => xs[ReadInt].Save();
+}
+`;
+const constants = `namespace Conditional { public static class Constants { public const int Zero=0, One=1; public const char Letter='a'; public static int ReadInt()=>1; } }
+`;
+const fixture = useFixture(
+  'csharp-static-index-values',
+  { 'Keys.cs': source, 'Constants.cs': constants },
+  { workerPoolSize: 1, skipGraphPhases: true },
+);
+it('checks imported constants and distinguishes a method group from a returned index', () => {
+  const graph = fixture();
+  const saves = getRelationships(graph, 'CALLS').filter((e) => e.target === 'Save');
+  expect(new Set(saves.map((e) => e.source))).toEqual(
+    new Set(['RowZero', 'RowIndex', 'RowShadow', 'RowDelegate']),
+  );
+  for (const name of ['RowOne', 'RowMethod', 'RowCall', 'RowChar']) {
+    const line = source.split('\n').findIndex((s) => s.includes(' ' + name + '(')) + 1;
+    expect(
+      graph.resolutionOutcomes?.some(
+        (o) => o.kind === 'suppressed' && o.name === 'Save' && o.range.startLine === line,
+      ),
+      name,
+    ).toBe(true);
+  }
+});

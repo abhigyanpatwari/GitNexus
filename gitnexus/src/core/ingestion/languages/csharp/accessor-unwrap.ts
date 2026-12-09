@@ -1,3 +1,4 @@
+import { csharpStaticIndexRoute } from './static-index-values.js';
 import type { NameClaimResult, ScopeId } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { extractElementTypeFromString } from '../../type-extractors/shared.js';
@@ -32,7 +33,7 @@ function incompatibleCollectionKey(key: string, via: IndexRoute): boolean {
   if (!isCsharpReservedTypeKeyword(key)) return incompatibleCsharpDeclaredKey(key, via, tiers);
   if (operand.endsWith('*')) return true;
   if (key === 'object') return false;
-  if (operand === '<lambda>') return true;
+  if (operand === '<lambda>' || operand === '<method>') return true;
   if (operand === '<from-end>') return key !== 'int';
   if (operand === 'null') return key !== 'string';
   if (!isCsharpReservedTypeKeyword(operand)) return excludesCsharpPrimitiveConversion(via, tiers);
@@ -220,6 +221,7 @@ function incompatibleArrayKey(operand: string | undefined, via: IndexRoute): boo
       via.operand?.kind === 'literal' ? operand.split(':', 1)[0] : operand,
     ) ||
     operand === '<lambda>' ||
+    operand === '<method>' ||
     operand.endsWith('*') ||
     excludesCsharpPrimitiveConversion(via, (scope) => namespaceTiers(via, scope))
   );
@@ -253,6 +255,7 @@ export function validateCsharpIndexElement(
   via: ElementAccessRoute,
 ): string | undefined {
   if (via.kind !== 'index') return;
+  via = csharpStaticIndexRoute(via);
   if (container.endsWith('[]'))
     return indexedElement(container, via, container.slice(0, -2).trimEnd());
   const declared = declaredElement(container, via);
@@ -274,6 +277,7 @@ export function unwrapCsharpElementType(
   via: ElementAccessRoute,
 ): string | undefined {
   if (via.kind === 'index') {
+    via = csharpStaticIndexRoute(via);
     const declared = declaredElement(containerType, via);
     return declared === undefined ? indexedElement(containerType, via) : (declared ?? undefined);
   }

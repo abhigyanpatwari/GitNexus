@@ -36,6 +36,7 @@ import {
   csharpSystemKeyword,
   CSHARP_PREDEFINED_TYPE_ALIASES,
 } from './identifiers.js';
+import { indexCsharpStaticValues } from './static-index-values.js';
 import { indexCsharpIndexerBases } from './indexer-bases.js';
 import { csharpProvider } from '../csharp.js';
 import {
@@ -149,6 +150,7 @@ const csharpScopeResolver: ScopeResolver = {
   populateNamespaceSiblings: (files, indexes, inputs) => {
     populateCsharpNamespaceSiblings(files, indexes, inputs);
     indexCsharpIndexerBases(files, indexes.scopeTree);
+    indexCsharpStaticValues(files, indexes.scopeTree);
   },
 
   // The inheritance pre-pass runs before those siblings exist, so a base

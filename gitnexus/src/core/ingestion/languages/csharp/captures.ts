@@ -26,6 +26,7 @@ import {
 import { splitUsingDirective } from './import-decomposer.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import { numericIndexOperand } from './numeric-index.js';
+import { recordStaticIndexMembers } from './static-index-values.js';
 import { beginIndexerBases, recordIndexerBase } from './indexer-bases.js';
 import { csharpNullableConstraints } from './nullable-heritage.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
@@ -90,19 +91,25 @@ function captureCsharpIndexer(group: Record<string, Capture>, node: SyntaxNode |
     group['@declaration.field-type'] = nodeToCapture('@declaration.field-type', type);
 }
 
+function indexValueName(node: SyntaxNode | undefined, prefix: string): string | undefined {
+  if (node?.type !== 'identifier') return;
+  const marker = prefix + canonicalName(node.text);
+  if (!indexBindingDigest(marker)) return marker;
+}
+
 function specialIndexType(operand: SyntaxNode): string | undefined {
   if (operand.type === 'lambda_expression' || operand.type === 'anonymous_method_expression')
     return '<lambda>';
   if (operand.type === 'range_expression') return '<range>';
   if (operand.type === 'prefix_unary_expression' && operand.firstChild?.text === '^')
     return '<from-end>';
-  if (operand.type === 'member_access_expression') {
-    const owner = operand.childForFieldName('expression');
-    if (owner?.type === 'identifier') {
-      const marker = '<member>.' + canonicalName(owner.text);
-      if (!indexBindingDigest(marker)) return marker;
-    }
-  }
+  if (operand.type === 'member_access_expression')
+    return indexValueName(operand.childForFieldName('expression'), '<member>.');
+  if (
+    operand.type === 'invocation_expression' &&
+    operand.childForFieldName('arguments')?.namedChildren.every((n) => n.isExtra)
+  )
+    return indexValueName(operand.childForFieldName('function'), '<call>.');
 }
 
 /** Both a[k] and a?[k] carry an argument node. */
@@ -220,6 +227,7 @@ export function emitCsharpScopeCaptures(
     }
     if (Object.keys(grouped).length === 0) continue;
     recordIndexerBase(indexerBases, nodeMap);
+    recordStaticIndexMembers(indexerBases, nodeMap['@declaration.class']);
     captureCsharpIndexer(grouped, nodeMap['@declaration.property']);
     // The grammar ends this node at the semicolon. Its lexical scope includes
     // the declarations and usings that follow it in the compilation unit.

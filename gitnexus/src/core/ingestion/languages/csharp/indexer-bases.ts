@@ -1,11 +1,12 @@
 import type { ParsedFile, Scope, ScopeId, ScopeTree } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalName } from './identifiers.js';
+import type { StaticIndexFacts } from './static-index-values.js';
 import { firstBaseText } from './receiver-binding.js';
 
 /** The first entry in a class base list is the only one that can be a class.
  * A null entry marks a partial declaration; an empty spelling marks a root. */
-interface IndexerFacts {
+interface IndexerFacts extends StaticIndexFacts {
   indexerBases: Record<string, string | null>;
   conversionOwners: Record<string, true>;
   genericParameters: Record<string, [string, boolean][]>;

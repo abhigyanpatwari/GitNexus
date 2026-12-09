@@ -238,9 +238,17 @@ export function incompatibleCsharpDeclaredKey(
   )
     return false;
   if (
-    ['bool', 'char', 'string', 'object', 'null', '<lambda>', '<range>', '<from-end>'].includes(
-      source,
-    ) ||
+    [
+      'bool',
+      'char',
+      'string',
+      'object',
+      'null',
+      '<lambda>',
+      '<method>',
+      '<range>',
+      '<from-end>',
+    ].includes(source) ||
     source.endsWith('*')
   )
     return true;
