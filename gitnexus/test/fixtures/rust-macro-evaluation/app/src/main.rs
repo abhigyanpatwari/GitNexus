@@ -77,6 +77,15 @@ macro_rules! give { ($e:expr) => { return $e }; }
 macro_rules! leave { ($e:expr) => {{ return 3; $e }}; }
 fn via_conditional(take: bool) -> i32 { forward!(if take { helper() } else { decoy() }) }
 fn via_match(take: bool) -> i32 { forward!(match take { true => helper(), false => decoy() }) }
+// A guard is part of its arm's pattern: it runs when the pattern matches, and rustc skips an
+// arm (guard included) that an earlier irrefutable arm already took. `if false` rules a body out.
+fn guard_call() -> i32 { forward!(match 7 { k if k == helper() => 1, _ => 0 }) } // 1
+fn guard_skipped_arm() -> i32 { forward!(match 7 { _ => 0, k if k == helper() => 1 }) } // 0: helper does not run
+fn guard_false_body() -> i32 { forward!(match true { _ if false => decoy(), true => helper(), false => 5 }) } // 7
+fn guard_false_then_wildcard() -> i32 { forward!(match 3 { _ if false => decoy(), _ => helper() }) } // 7
+fn guard_after_wildcard() -> i32 { forward!(match true { _ => helper(), true => decoy() }) } // 7
+fn plain_guard() -> i32 { match 7 { k if k == helper() => 1, _ => 0 } } // 1, the same guard outside a macro
+fn guard_unknown_then_true() -> i32 { forward!(match true { _ if condition() => decoy(), true => helper(), false => 5 }) } // 99
 fn via_return() -> i32 { give!(helper()) }
 fn via_early_exit() -> i32 { leave!(decoy()) }
 fn via_known_exit() -> i32 { forward!({ if true { return 11; } helper() }) }
@@ -266,6 +275,7 @@ fn main() {
     assert_eq!([via_conditional(true), via_conditional(false)], [7, 99]);
     assert_eq!([via_match(true), via_match(false)], [7, 99]);
     assert_eq!([via_return(), via_early_exit()], [7, 3]);
+    assert_eq!([guard_call(), guard_skipped_arm(), guard_false_body(), guard_false_then_wildcard(), guard_after_wildcard(), guard_unknown_then_true(), plain_guard()], [1, 0, 7, 7, 7, 99, 1]);
     assert_eq!([via_known_exit(), via_optional_exit(true), via_optional_exit(false)], [11, 11, 7]);
     assert_eq!([cfg_branches(true), cfg_branches(false)], [7, 19]);
     assert_eq!([block_on(via_await()), block_on(via_discarded_await())], [7, 19]);

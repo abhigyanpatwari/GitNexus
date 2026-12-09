@@ -214,6 +214,8 @@ function selectedMatchArm(block: SyntaxNode, arm: SyntaxNode): boolean {
     previous = previous.previousNamedSibling
   ) {
     const earlier = previous.childForFieldName('pattern');
+    // tree-sitter-rust keeps a guard (`pattern if condition`) in the arm's `match_pattern`, as its
+    // `condition` field. A guarded arm may not match, so it rules out none of the arms after it.
     if (!earlier || earlier.childForFieldName('condition')) continue;
     if (earlier.text === '_' || (bool !== undefined && earlier.text === String(bool))) return false;
   }

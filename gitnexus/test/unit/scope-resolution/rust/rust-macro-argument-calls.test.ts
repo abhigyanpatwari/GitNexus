@@ -95,6 +95,11 @@ describe('Rust calls in macro arguments', () => {
     ['wrap!(loop { helper(); break; });', ['helper()']],
     ['wrap!({ loop { helper(); break; } after() });', ['after()', 'helper()']],
     ['wrap!({ loop { stop!(); } helper() });', ['helper()']],
+    // A guard belongs to the pattern of its arm: it reads names, it binds none.
+    ['wrap!(match x { k if k == helper() => 1, _ => 0 });', ['helper()']],
+    ['wrap!(match x { k if helper(k) => other(k), _ => 0 });', ['helper(k)', 'other(k)']],
+    ['wrap!(match true { _ if false => decoy(), true => helper(), false => 5 });', ['helper()']],
+    ['wrap!(match 3 { _ if false => decoy(), _ => helper() });', ['helper()']],
     // rustc: a labeled break leaves the loop its label names, an unlabeled one the loop around it.
     ["wrap!({ 'outer: loop { loop { break 'outer; } } after() });", ['after()']],
     ["wrap!({ 'a: loop { 'b: loop { break 'a; } } after() });", ['after()']],
@@ -132,6 +137,10 @@ describe('Rust calls in macro arguments', () => {
     ['a call after a break inside a loop body', 'wrap!(loop { break; helper(); });'],
     ['a loop body behind a literal false condition', 'wrap!(while false { helper(); });'],
     ['a call after a loop that has no break', 'wrap!({ loop { return; } helper() });'],
+    [
+      'an arm after an unguarded wildcard, guard included',
+      'wrap!(match x { _ => 0, k if helper(k) => 1 });',
+    ],
     [
       'a call after a loop whose only break leaves a loop nested in it',
       'wrap!({ loop { loop { break; } return; } helper() });',

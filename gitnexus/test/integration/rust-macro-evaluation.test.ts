@@ -77,6 +77,9 @@ describe('Rust macro argument evaluation', () => {
     'qualified_module',
     'qualified_self_export',
     'qualified_same_name_evaluating',
+    // rustc runs the guard when the pattern matches: `helper` is called (main asserts it).
+    'guard_call',
+    'plain_guard',
   ])('%s evaluates the source call to helper', (caller) => {
     expect(edges.get(caller)).toContain('Function:src/main.rs:helper');
   });
@@ -88,6 +91,27 @@ describe('Rust macro argument evaluation', () => {
   it('evaluates only the fragment selected by the transcriber', () => {
     expect(edges.get('via_second')).toEqual(['Function:src/main.rs:helper']);
     expect(edges.get('before_redefinition')).toEqual(['Function:src/main.rs:helper']);
+  });
+
+  // A guard belongs to the pattern of its arm. `_ if false` rules its body out and the
+  // `true` arm after it is still reached; an arm after an unguarded `_` is not.
+  it.each([
+    ['guard_false_body', ['helper']],
+    ['guard_false_then_wildcard', ['helper']],
+    ['guard_after_wildcard', ['helper']],
+    ['guard_skipped_arm', []],
+  ])('%s evaluates only the arms rustc reaches', (caller, expected) => {
+    expect(edges.get(caller)).toEqual(expected.map((name) => `Function:src/main.rs:${name}`));
+  });
+
+  it('evaluates the guard and either arm after a guard that is not a literal', () => {
+    expect(new Set(edges.get('guard_unknown_then_true'))).toEqual(
+      new Set([
+        'Function:src/main.rs:condition',
+        'Function:src/main.rs:decoy',
+        'Function:src/main.rs:helper',
+      ]),
+    );
   });
 
   it.each(['via_conditional', 'via_match'])('%s can evaluate either branch', (caller) => {
