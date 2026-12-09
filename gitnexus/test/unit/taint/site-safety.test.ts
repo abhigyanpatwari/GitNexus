@@ -96,6 +96,8 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
     { aliases: [[0, 0, { path: [], targetProperty: 42 }]] },
     { aliases: [[0, 0, { path: [], reaches: false }]] },
     { aliases: [[0, 0, { path: [], reaches: 1 }]] },
+    { aliases: [[0, 0, { path: [], store: false }]] },
+    { aliases: [[0, 0, { path: [], within: 1 }]] },
     { aliases: [[0, 0, { path: [], targetProperty: null, copiedExcept: [] }]] },
     { writes: [{ binding: 0, end: -1 }] },
     { writes: [{ binding: 0, end: 1, property: 42 }] },
@@ -118,6 +120,7 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
     { path: ['body'], targetProperty: null, reaches: true },
     { path: [], targetProperty: 'host', reaches: true },
     { path: [null], reaches: true },
+    { path: ['body'], targetProperty: 'host', reaches: true, within: true, store: true },
   ])('accepts the alias access %j', (access) => {
     const cfg = cfgOf('function f(req) { const other = req; }');
     const stmt = cfg.blocks.flatMap((block) => block.statements ?? []).find((s) => !s.sites);

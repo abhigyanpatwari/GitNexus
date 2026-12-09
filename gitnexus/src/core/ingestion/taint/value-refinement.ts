@@ -39,6 +39,13 @@ export interface BarrierAliasAccess {
    * a read through the target may be the walk down to it.
    */
   readonly reaches?: true;
+  /** With `reaches`: the value may also lie inside the source, as an element a call picks out of it. */
+  readonly within?: true;
+  /**
+   * Not the initializer of the target but a store into it (`target.k = v`, `target.push(v)`),
+   * which no statement defining the target carries. It counts wherever it stands.
+   */
+  readonly store?: true;
   /** Present for a shallow copy. Later initializers override the listed source slots. */
   readonly copiedExcept?: readonly string[];
 }

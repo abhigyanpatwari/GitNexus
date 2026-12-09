@@ -44,6 +44,8 @@ function validAlias(alias: BarrierAlias, validBinding: (binding: number) => bool
   const access = alias[2];
   if (alias.length !== 3 || !access || !validPath(access.path)) return false;
   if (access.reaches !== undefined && access.reaches !== true) return false;
+  if (access.store !== undefined && access.store !== true) return false;
+  if (access.within !== undefined && access.within !== true) return false;
   if (access.targetProperty !== undefined)
     return (
       (access.targetProperty === null || typeof access.targetProperty === 'string') &&

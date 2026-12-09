@@ -152,6 +152,8 @@ interface PassedOperand {
   copied: boolean;
   nested: boolean;
   elements: boolean;
+  /** A call picked it out of the operand, so it may lie inside it. */
+  within: boolean;
 }
 
 /**
@@ -164,15 +166,16 @@ interface PassedOperand {
  */
 function passedOperands(arg: SyntaxNode | null): PassedOperand[] {
   const out: PassedOperand[] = [];
-  collectPassed(arg, { copied: false, nested: false, elements: false }, out);
+  collectPassed(arg, { copied: false, nested: false, elements: false, within: false }, out);
   return out;
 }
 
-type PassedContext = Pick<PassedOperand, 'copied' | 'nested' | 'elements'>;
+type PassedContext = Pick<PassedOperand, 'copied' | 'nested' | 'elements' | 'within'>;
 
-const INSIDE: PassedContext = { copied: false, nested: true, elements: false };
-const COPIED_ELEMENTS: PassedContext = { copied: true, nested: true, elements: true };
-const COPIED_SLOTS: PassedContext = { copied: true, nested: true, elements: false };
+const INSIDE: PassedContext = { copied: false, nested: true, elements: false, within: false };
+const CALLED: PassedContext = { ...INSIDE, within: true };
+const COPIED_ELEMENTS: PassedContext = { ...INSIDE, copied: true, elements: true };
+const COPIED_SLOTS: PassedContext = { ...INSIDE, copied: true };
 
 /** What a member chain starts from: an identifier, or the expression that is not a member. */
 function chainRoot(node: SyntaxNode): SyntaxNode | null {
@@ -253,9 +256,9 @@ function collectCallResult(call: SyntaxNode, out: PassedOperand[]): void {
   const callee = unwrap(
     call.childForFieldName('function') ?? call.childForFieldName('constructor'),
   );
-  if (callee && isMember(callee)) collectPassed(callee.childForFieldName('object'), INSIDE, out);
-  else collectPassed(callee, INSIDE, out);
-  for (const arg of callArguments(call)) collectPassed(arg, INSIDE, out);
+  if (callee && isMember(callee)) collectPassed(callee.childForFieldName('object'), CALLED, out);
+  else collectPassed(callee, CALLED, out);
+  for (const arg of callArguments(call)) collectPassed(arg, CALLED, out);
 }
 
 function collectArrayElement(element: SyntaxNode, out: PassedOperand[]): void {
@@ -269,12 +272,18 @@ function collectObjectEntry(entry: SyntaxNode, out: PassedOperand[]): void {
   else if (entry.type === 'spread_element') collectPassed(entry.namedChild(0), COPIED_SLOTS, out);
 }
 
-function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): void {
+function callWrites(
+  node: SyntaxNode,
+  operands: Operands,
+  add: RecordWrite,
+  aliases: BarrierAlias[],
+): void {
   const callee = unwrap(
     node.childForFieldName('function') ?? node.childForFieldName('constructor'),
   );
   const receiver = callee && unwrap(callee.childForFieldName('object'));
   const args = [...argumentsInOrder(callArguments(node))];
+  const handed = receiver ? [receiver, ...args] : args;
   if (
     callee &&
     receiver?.type === 'identifier' &&
@@ -286,12 +295,13 @@ function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): voi
     // Any other target is handled like the callee of an unknown call, below.
     if (method === 'assign' && assignTargetKnown(args)) {
       assignWrites(args, operands, add);
+      assignStores(args, operands, aliases);
       return;
     }
   }
-  if (receiver) add(receiver, [null]);
+  callStores(handed, operands, aliases);
   // A callee may mutate any object it is handed, so record every one it may receive.
-  for (const arg of args) {
+  for (const arg of handed) {
     for (const { node: operand, copied } of passedOperands(arg)) {
       // The callee changes a slot of the copy, not of the operand: only what lies below it is shared.
       if (copied) add(operand, [null], true);
@@ -302,6 +312,90 @@ function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): voi
       }
     }
   }
+}
+
+/**
+ * `Object.assign(target, ...sources)` stores the own slots of each source into the target:
+ * the entries of a literal under their names, any other source as a copy of its slots.
+ */
+function assignStores(args: SyntaxNode[], operands: Operands, aliases: BarrierAlias[]): void {
+  const [first, ...sources] = args;
+  const container = targetOf(first ?? null, operands);
+  if (!container) return;
+  for (const source of sources.map(unwrap)) {
+    const entries =
+      source?.type === 'object' ? literalEntries(source) : [{ node: source, copied: true }];
+    for (const { node, copied } of entries) {
+      if (!node) continue;
+      const slot = copied ? undefined : literalSlot(node, operands);
+      if (slot === undefined && !copied) continue;
+      const value = copied ? node : (node.childForFieldName('value') ?? node);
+      for (const held of passedOperands(value)) {
+        const origin = targetOf(held.node, operands);
+        if (!origin) continue;
+        if (copied && !container.path.length && !held.nested && !held.copied)
+          aliases.push([
+            container.binding,
+            origin.binding,
+            { path: origin.path, copiedExcept: [], store: true },
+          ]);
+        else
+          storeAlias(
+            {
+              binding: container.binding,
+              path: slot === undefined ? container.path : [...container.path, slot],
+            },
+            held,
+            !copied,
+            operands,
+            aliases,
+          );
+      }
+    }
+  }
+}
+
+/**
+ * A callee may keep any operand it is handed inside another one (`list.push(x)`,
+ * `map.set(k, x)`, `register(o, x)`), so a later read through that other operand
+ * can return it. The store has no statement of its own that defines the container, so
+ * it counts wherever it stands in the function.
+ */
+function callStores(handed: SyntaxNode[], operands: Operands, aliases: BarrierAlias[]): void {
+  const held = handed.flatMap(passedOperands);
+  for (const container of held) {
+    if (container.nested || container.copied) continue;
+    const target = targetOf(container.node, operands);
+    if (!target) continue;
+    for (const value of held)
+      if (value !== container) storeAlias(target, value, false, operands, aliases);
+  }
+}
+
+/** Record that a slot of the container, or something below it, may hold the operand. */
+function storeAlias(
+  container: Target,
+  held: PassedOperand,
+  exact: boolean,
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  const source = targetOf(held.node, operands);
+  if (!source) return;
+  const direct = exact && container.path.length === 1 && !held.nested && !held.copied;
+  const access = direct ? { path: source.path } : reachAccess(source, held);
+  aliases.push([
+    container.binding,
+    source.binding,
+    { ...access, targetProperty: container.path[0] ?? null, store: true },
+  ]);
+}
+
+/** The members a pattern writes: `a.b = v`, `[a.b] = list`, `({ k: a.b } = o)`. */
+function memberTargets(pattern: SyntaxNode | null): SyntaxNode[] {
+  const members: SyntaxNode[] = [];
+  assignedMembers(pattern, (member) => members.push(member));
+  return members;
 }
 
 /** The identifiers a pattern declares or assigns. A member target names none. */
@@ -338,6 +432,12 @@ function bindHeld(
 ): void {
   const source = targetOf(held.node, operands);
   if (!source) return;
+  // A member target stores the value in a slot of its container.
+  const target = unwrap(pattern);
+  for (const member of memberTargets(target)) {
+    const container = targetOf(member, operands);
+    if (container) storeAlias(container, held, member === target && !element, operands, aliases);
+  }
   if (!held.nested && !held.copied) {
     // A loop binds each element of the value, which is an unknown slot of it.
     const bound = element ? { ...source, path: [...source.path, null] } : source;
@@ -345,11 +445,7 @@ function bindHeld(
     return;
   }
   for (const identifier of patternIdentifiers(pattern))
-    aliases.push([
-      operands.resolve(identifier),
-      source.binding,
-      { path: heldPath(source, held), reaches: true },
-    ]);
+    aliases.push([operands.resolve(identifier), source.binding, reachAccess(source, held)]);
 }
 
 function bindPatternAliases(
@@ -507,6 +603,15 @@ function heldPath(source: Target, held: PassedOperand): BarrierPath {
   return held.elements ? [...source.path, null] : source.path;
 }
 
+/** The alias access of a value that holds the operand at a depth this record cannot name. */
+function reachAccess(source: Target, held: PassedOperand): BarrierAliasAccess {
+  return {
+    path: heldPath(source, held),
+    reaches: true,
+    ...(held.within && { within: true as const }),
+  };
+}
+
 /** Record that `slot` of the target holds the operand, or something that lies below it. */
 function operandAlias(
   target: number,
@@ -522,11 +627,9 @@ function operandAlias(
   aliases.push([
     target,
     source.binding,
-    {
-      path: heldPath(source, operand),
-      targetProperty: slot,
-      ...(!exact && { reaches: true as const }),
-    },
+    exact
+      ? { path: source.path, targetProperty: slot }
+      : { ...reachAccess(source, operand), targetProperty: slot },
   ]);
 }
 
@@ -608,7 +711,7 @@ function spreadAliases(
       aliases.push([
         target,
         source.binding,
-        { path: heldPath(source, held), targetProperty: null, reaches: true },
+        { ...reachAccess(source, held), targetProperty: null },
       ]);
     else
       aliases.push([
@@ -707,7 +810,7 @@ function copiedAliases(
     // A literal inside the spread operand holds the value at a depth this record cannot name.
     const access: BarrierAliasAccess =
       held.nested || held.copied
-        ? { path: heldPath(origin, held), targetProperty: null, reaches: true }
+        ? { ...reachAccess(origin, held), targetProperty: null }
         : { path: origin.path, copiedExcept: replaced };
     aliases.push([target, origin.binding, access]);
   }
@@ -759,7 +862,11 @@ export function readBarrierEffects(
     if (operands.opaque(node)) return;
     const add: RecordWrite = (target, slots = [], inside = false) => {
       const ref = targetOf(target, operands);
-      if (!ref) return;
+      if (!ref) {
+        // A chain that starts at a call or a literal writes into what that expression holds.
+        for (const held of passedOperands(chainRoot(target))) add(held.node, [], true);
+        return;
+      }
       const path = [...ref.path, ...slots];
       if (inside && !path.length) path.push(null);
       const [first, ...tail] = path;
@@ -795,7 +902,7 @@ export function readBarrierEffects(
         break;
       case 'call_expression':
       case 'new_expression':
-        callWrites(node, operands, add);
+        callWrites(node, operands, add, aliases);
         break;
       case 'for_in_statement': {
         // Only the header belongs to this CFG statement. Body effects have their own blocks.

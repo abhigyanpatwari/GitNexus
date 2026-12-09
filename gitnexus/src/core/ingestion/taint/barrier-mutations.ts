@@ -1,6 +1,6 @@
 import type { FunctionDefUse, ProgramPoint } from '../cfg/reaching-defs.js';
 import type { FunctionCfg } from '../cfg/types.js';
-import type { BarrierPath, BarrierWrite } from './value-refinement.js';
+import type { BarrierAliasAccess, BarrierPath, BarrierWrite } from './value-refinement.js';
 
 function useKey(block: number, stmt: number, binding: number): string {
   return `${block}:${stmt}:${binding}`;
@@ -18,6 +18,8 @@ interface AliasSource {
   targetProperty?: string | null;
   copiedExcept?: ReadonlySet<string>;
   reaches?: boolean;
+  within?: boolean;
+  store?: boolean;
 }
 
 /** Reaching definition → paths to possible values within that object. */
@@ -26,9 +28,40 @@ type ValueOrigins = Map<string, BarrierPath[]>;
 const originsByDefUse = new WeakMap<FunctionDefUse, AliasOrigins>();
 
 /** Link a use to the definitions that reach it, and each alias definition to its RHS use. */
+function aliasSource(use: string, access?: BarrierAliasAccess): AliasSource {
+  return {
+    use,
+    path: access?.path ?? [],
+    targetProperty: access?.targetProperty,
+    copiedExcept: access?.copiedExcept && new Set(access.copiedExcept),
+    reaches: access?.reaches,
+    within: access?.within,
+  };
+}
+
+/**
+ * Stores into a binding (`o.k = v`, `o.push(v)`) have no definition of it to hang off, so
+ * they apply to every version of it, wherever in the function they stand.
+ */
+function storedSources(cfg: FunctionCfg): Map<number, AliasSource[]> {
+  const stores = new Map<number, AliasSource[]>();
+  for (const block of cfg.blocks) {
+    for (const [stmt, statement] of (block.statements ?? []).entries()) {
+      for (const [target, source, access] of statement?.refinement?.barrier?.aliases ?? []) {
+        if (!access?.store) continue;
+        const list = stores.get(target) ?? [];
+        list.push(aliasSource(useKey(block.index, stmt, source), access));
+        stores.set(target, list);
+      }
+    }
+  }
+  return stores;
+}
+
 function aliasOrigins(cfg: FunctionCfg, defUse: FunctionDefUse): AliasOrigins {
   const cached = originsByDefUse.get(defUse);
   if (cached) return cached;
+  const stores = storedSources(cfg);
   const origins: AliasOrigins = { definitions: new Map(), sources: new Map(), values: new Map() };
   for (const { bindingIdx, def, use } of defUse.facts) {
     const target = useKey(use.blockIndex, use.stmtIndex, bindingIdx);
@@ -39,18 +72,14 @@ function aliasOrigins(cfg: FunctionCfg, defUse: FunctionDefUse): AliasOrigins {
     if (origins.sources.has(version)) continue;
     const aliases =
       cfg.blocks[def.blockIndex]?.statements?.[def.stmtIndex]?.refinement?.barrier?.aliases ?? [];
-    origins.sources.set(
-      version,
-      aliases
-        .filter(([a]) => a === bindingIdx)
-        .map(([, source, access]) => ({
-          use: useKey(def.blockIndex, def.stmtIndex, source),
-          path: access?.path ?? [],
-          targetProperty: access?.targetProperty,
-          copiedExcept: access?.copiedExcept && new Set(access.copiedExcept),
-          reaches: access?.reaches,
-        })),
-    );
+    origins.sources.set(version, [
+      ...aliases
+        .filter(([a, , access]) => a === bindingIdx && !access?.store)
+        .map(([, source, access]) =>
+          aliasSource(useKey(def.blockIndex, def.stmtIndex, source), access),
+        ),
+      ...(stores.get(bindingIdx) ?? []),
+    ]);
   }
   originsByDefUse.set(defUse, origins);
   return origins;
@@ -73,8 +102,19 @@ function copiedValues(source: AliasSource, path: BarrierPath): BarrierPath[] {
   )
     return [];
   if (!source.reaches) return [[...source.path, ...rest]];
-  // The value may lie any number of slots down, so any leading part of the read is the walk to it.
-  return Array.from({ length: rest.length + 1 }, (_, i) => [...source.path, ...rest.slice(i)]);
+  // The value may hold the source at any depth, so any leading part of the read is the walk
+  // to it. It may also lie inside the source, as an element a call picks out of it.
+  const holding = Array.from({ length: rest.length + 1 }, (_, i) => [
+    ...source.path,
+    ...rest.slice(i),
+  ]);
+  if (!source.within) return holding;
+  const inside = Array.from({ length: INSIDE_DEPTH }, (_, i) => [
+    ...source.path,
+    ...new Array<null>(i + 1).fill(null),
+    ...rest,
+  ]);
+  return [...holding, ...inside];
 }
 
 function traceValue(

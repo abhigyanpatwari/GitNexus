@@ -710,6 +710,86 @@ describe('barrier values observed by the recorder (#4424)', () => {
     );
   });
 
+  // A store has no statement of its own that defines the container, and a callee may keep
+  // an operand in another one.
+  const holderHelpers = `${unreadable} const o = {}; const m = new Map(); const l = [];`;
+  it.each([
+    ['a member assignment', 'o.d = data;', 'o.d', warning],
+    ['a member assignment of another member', 'o.d = req.other;', 'o.d', safe],
+    ['a deep member assignment', 'const deep = { a: {} }; deep.a.d = data;', 'deep.a.d', warning],
+    ['a computed member assignment', 'o[key] = data;', 'o.host', warning],
+    ['a conditional member assignment', 'o.d = flag ? req.other : data;', 'o.d', warning],
+    ['a destructuring assignment to a member', '[o.d] = [data];', 'o.d', warning],
+    ['a push', 'l.push(data);', 'l[0]', warning],
+    ['a push of another member', 'l.push(req.other);', 'l[0]', safe],
+    ['a map entry', 'm.set("k", data);', 'm.get("k")', warning],
+    [
+      'a call that keeps the operand',
+      'const put = (t, v) => { t.d = v; }; put(o, data);',
+      'o.d',
+      warning,
+    ],
+    ['Object.assign of a literal', 'Object.assign(o, { d: data });', 'o.d', warning],
+    ['Object.assign of another member', 'Object.assign(o, { d: req.other });', 'o.d', safe],
+    [
+      'Object.assign of a copied source',
+      'const src = { d: data }; Object.assign(o, src);',
+      'o.d',
+      warning,
+    ],
+    ['Object.assign with a spread', 'Object.assign(o, { ...{ d: data } });', 'o.d', warning],
+  ] as const)(
+    'keeps the operand a callee or a store holds: %s (#4424)',
+    (_label, store, read, result) => {
+      check(
+        `const data = req.body; ${holderHelpers} ${store} if (!isValidText(data.host)) return; ${read}.host = req.query; record(data.host);`,
+        nestedRequest,
+        result,
+        { mech: dataHostMech },
+      );
+    },
+  );
+
+  it('sees a method of a shallow copy change req.body through its receiver (#4424)', () => {
+    check(
+      'const copy = { ...req, run() { touch(this); } }; if (!isValidText(req.body)) return; copy.run(); record(req.body);',
+      () => ({
+        body: {
+          host: 'good',
+          toString() {
+            return this.host;
+          },
+        },
+        query: changed,
+      }),
+      warning,
+    );
+  });
+
+  // Calls that write a slot named by an argument, with arguments the code reads or not.
+  it.each([
+    ['Reflect.set', 'Reflect.set(data, key, req.query);', warning],
+    [
+      'Reflect.set with a spread of a local list',
+      'const a = [data, key, req.query]; Reflect.set(...a);',
+      warning,
+    ],
+    ['Object.defineProperty', 'Object.defineProperty(data, key, { value: req.query });', warning],
+    [
+      'Object.defineProperty with a spread of a local list',
+      'const a = [data, key, { value: req.query }]; Object.defineProperty(...a);',
+      warning,
+    ],
+    ['Reflect.set on another member', 'Reflect.set(req.other, key, req.query);', safe],
+  ] as const)('sees %s change the member (#4424)', (_label, call, result) => {
+    check(
+      `const data = req.body; ${unreadable} if (!isValidText(data.host)) return; ${call} record(data.host);`,
+      nestedRequest,
+      result,
+      { mech: dataHostMech },
+    );
+  });
+
   // The same bodies as the rows that report a string member, with an object member.
   it.each([
     ['a spread of the checked object', 'touch({ ...data });'],
