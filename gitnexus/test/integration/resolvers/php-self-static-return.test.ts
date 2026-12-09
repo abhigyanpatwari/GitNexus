@@ -715,3 +715,118 @@ function cloned(Query $q): string { return (clone $q->where())->run(); }
     },
   );
 });
+
+// php 8.6 under `declare(strict_types=1)`: a literal is accepted for exactly the
+// parameter types listed here, anything else is a TypeError. `true` and `false`
+// are standalone types that take only themselves; an array literal fits `array`
+// and `iterable`; a closure fits `Closure`, `callable` and `object`. A coercive
+// file accepts more scalars, so the index stays with the strict reading.
+describe('PHP literal arguments of a fluent call', () => {
+  const result = useFixture('php-fluent-literal-arguments', {
+    'src/Literals.php': `<?php
+declare(strict_types=1);
+namespace App;
+
+class Query
+{
+    public function flag(true $f): static { return $this; }
+    public function off(false $f): static { return $this; }
+    public function boolean(bool $f): static { return $this; }
+    public function maybe(?bool $f): static { return $this; }
+    public function where(array $filters): static { return $this; }
+    public function each(iterable $items): static { return $this; }
+    public function mixedUp(?array $f, int|array $g): static { return $this; }
+    public function call(callable $c): static { return $this; }
+    public function closure(\\Closure $c): static { return $this; }
+    public function object(object $o): static { return $this; }
+    public function text(string $s): static { return $this; }
+    public function limit(int $n): static { return $this; }
+    public function run(): string { return __METHOD__; }
+}
+
+function trueToTrue(Query $q): string { return $q->flag(true)->run(); }
+function falseToFalse(Query $q): string { return $q->off(false)->run(); }
+function trueToBool(Query $q): string { return $q->boolean(true)->run(); }
+function falseToBool(Query $q): string { return $q->boolean(false)->run(); }
+function falseToNullableBool(Query $q): string { return $q->maybe(false)->run(); }
+function emptyArray(Query $q): string { return $q->where([])->run(); }
+function listArray(Query $q): string { return $q->where([1, 2])->run(); }
+function keyedArray(Query $q): string { return $q->where(['k' => 1])->run(); }
+function longArray(Query $q): string { return $q->where(array(1))->run(); }
+function arrayToIterable(Query $q): string { return $q->each([1])->run(); }
+function nullAndArray(Query $q): string { return $q->mixedUp(null, [1])->run(); }
+function closureToCallable(Query $q): string { return $q->call(function () {})->run(); }
+function arrowToCallable(Query $q): string { return $q->call(fn() => 1)->run(); }
+function arrowToClosure(Query $q): string { return $q->closure(fn() => 1)->run(); }
+function closureToObject(Query $q): string { return $q->object(function () {})->run(); }
+function negativeInt(Query $q): string { return $q->limit(-1)->run(); }
+
+function falseToTrue(Query $q): string { return $q->flag(false)->run(); }
+function trueToFalse(Query $q): string { return $q->off(true)->run(); }
+function intToArray(Query $q): string { return $q->where(1)->run(); }
+function arrayToString(Query $q): string { return $q->text([])->run(); }
+function intToBool(Query $q): string { return $q->boolean(1)->run(); }
+function nullToArray(Query $q): string { return $q->where(null)->run(); }
+function arrayToClosure(Query $q): string { return $q->closure([])->run(); }
+function stringToIterable(Query $q): string { return $q->each('x')->run(); }
+function arrayToObject(Query $q): string { return $q->object([])->run(); }
+function closureToString(Query $q): string { return $q->text(function () {})->run(); }
+function negativeToString(Query $q): string { return $q->text(-1)->run(); }
+function floatToInt(Query $q): string { return $q->limit(1.5)->run(); }
+function unknownName(Query $q): string { return $q->flag(where: 1)->run(); }
+
+function variable(Query $q, array $a): string { return $q->where($a)->run(); }
+function classConstant(Query $q): string { return $q->where(Query::class)->run(); }
+`,
+  });
+
+  const runTargets = (caller: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.rel.targetId.includes('.run#'))
+      .map((c) => c.rel.targetId);
+
+  it.each([
+    'trueToTrue',
+    'falseToFalse',
+    'trueToBool',
+    'falseToBool',
+    'falseToNullableBool',
+    'emptyArray',
+    'listArray',
+    'keyedArray',
+    'longArray',
+    'arrayToIterable',
+    'nullAndArray',
+    'closureToCallable',
+    'arrowToCallable',
+    'arrowToClosure',
+    'closureToObject',
+    'negativeInt',
+  ])('%s: php accepts the literal, so the chain reaches Query.run', (caller) => {
+    expect(runTargets(caller)).toEqual(['Method:src/Literals.php:Query.run#0']);
+  });
+
+  // The first twelve are a TypeError in php; `unknownName` is "Unknown named
+  // parameter $where"; a variable and a class constant have a type this check
+  // does not know (php runs the first and rejects the second: `Query::class` is a string).
+  it.each([
+    'falseToTrue',
+    'trueToFalse',
+    'intToArray',
+    'arrayToString',
+    'intToBool',
+    'nullToArray',
+    'arrayToClosure',
+    'stringToIterable',
+    'arrayToObject',
+    'closureToString',
+    'negativeToString',
+    'floatToInt',
+    'unknownName',
+    'variable',
+    'classConstant',
+  ])('%s does not establish the chain', (caller) => {
+    expect(runTargets(caller)).toEqual([]);
+  });
+});
+

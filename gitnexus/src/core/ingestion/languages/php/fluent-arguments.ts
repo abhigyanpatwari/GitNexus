@@ -13,6 +13,7 @@ type Formal = Pick<ParameterInfo, 'name' | 'isOptional' | 'isVariadic' | 'rawTyp
 type Actual = { labels: readonly (string | null)[]; literalTypes: readonly string[] } | 'unpacked';
 export interface PhpFluentArguments {
   formals: Record<string, { origin: MethodResultOrigin; parameters: Formal[] }>;
+  /** Calls with a labelled argument, or a literal kind `site.argumentTypes` cannot tell apart. */
   named: Record<string, Actual>;
   /** Calls on a parenthesised receiver, each with the range of the call that is the whole receiver. */
   heads?: { call: Range; head: Range }[];
@@ -104,21 +105,40 @@ function bindArgument(
   return true;
 }
 
+/**
+ * The parameter types a literal of each kind satisfies under
+ * `declare(strict_types=1)` (checked with php 8.6), which is also what a file
+ * without it accepts: coercion only ever adds acceptances. The index reads no
+ * `strict_types` declaration, so a scalar that only coercion lets through (`1`
+ * for `string`) stays a miss, never a wrong link.
+ */
+const LITERAL_FITS: Readonly<Record<string, ReadonlySet<string>>> = {
+  int: new Set(['int', 'float']),
+  float: new Set(['float']),
+  string: new Set(['string']),
+  true: new Set(['bool', 'true']),
+  false: new Set(['bool', 'false']),
+  null: new Set(['null']),
+  array: new Set(['array', 'iterable']),
+  // `Closure` is read as the built-in class. A namespaced file that neither imports
+  // it nor writes the backslash names another class: the index does not track that.
+  closure: new Set(['closure', '\\closure', 'callable', 'object']),
+};
+
 function acceptsArgumentType(
   written: string | null | undefined,
   literal: string | undefined,
 ): boolean {
   if (!written) return true;
-  // A matching literal works under strict and coercive typing. An unknown
-  // expression or coercion-dependent match does not establish an invocation.
+  // A known literal is judged by its kind. An expression of unknown type does
+  // not establish an invocation, and neither does a type this check cannot read.
   const members = written.replace(/\/\*[\s\S]*?\*\/|(?:\/\/|#)[^\r\n]*/g, ' ').split('|');
   return members.some((branch) => {
     // PHP permits non-ASCII whitespace code points in identifiers.
-    const member = /^[\t\n\r ]*(\??[a-z]+)[\t\n\r ]*$/i.exec(branch)?.[1]?.toLowerCase();
+    const member = /^[\t\n\r ]*(\??\\?[a-z]+)[\t\n\r ]*$/i.exec(branch)?.[1]?.toLowerCase();
     if (member === 'mixed') return true;
     if (!literal || !member) return false;
     if (member.startsWith('?') && literal === 'null') return true;
-    const type = member.replace(/^\?/, '');
-    return type === literal || (type === 'float' && literal === 'int');
+    return LITERAL_FITS[literal]?.has(member.replace(/^\?/, '')) ?? false;
   });
 }

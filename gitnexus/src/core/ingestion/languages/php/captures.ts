@@ -742,15 +742,50 @@ function recordNamedArguments(
     return;
   }
   const labels = args.map((arg) => arg.childForFieldName('name')?.text ?? null);
-  if (labels.some((name) => name !== null)) {
-    facts.named[key] = {
-      labels,
-      literalTypes: args.map((arg) => inferPhpArgType(arg, arg.lastNamedChild)),
-    };
+  const literalTypes = args.map((arg) => phpLiteralKind(arg));
+  // `site.argumentTypes` stands for every other call; it knows neither a named
+  // argument nor the kinds `phpLiteralKind` adds (`true` and `false` apart, an
+  // array, a closure).
+  const coarse = args.map((arg) => inferPhpArgType(arg));
+  if (labels.some((name) => name !== null) || literalTypes.some((kind, i) => kind !== coarse[i])) {
+    facts.named[key] = { labels, literalTypes };
   }
 }
 
 // ─── PHP argument type inference ─────────────────────────────────────────────
+
+/**
+ * The kind of a literal argument as `declare(strict_types=1)` typing sees it:
+ * what `inferPhpArgType` reports, with `true` and `false` told apart (a
+ * standalone `true` or `false` parameter type takes only its own), and an array
+ * or a closure named. Empty for any other expression.
+ */
+function phpLiteralKind(arg: SyntaxNode): string {
+  const value = arg.lastNamedChild ?? arg;
+  switch (value.type) {
+    case 'boolean':
+    case 'true':
+    case 'false':
+      return value.text.toLowerCase();
+    case 'array_creation_expression':
+      return 'array';
+    case 'anonymous_function':
+    case 'arrow_function':
+      return 'closure';
+    case 'unary_op_expression':
+      return signedNumberKind(arg, value);
+    default:
+      return inferPhpArgType(arg, value);
+  }
+}
+
+/** `-1` and `+2.5` are numeric literals; any other unary expression has no known kind. */
+function signedNumberKind(arg: SyntaxNode, value: SyntaxNode): string {
+  const operand = value.lastNamedChild;
+  const sign = value.firstChild?.type;
+  const numeric = operand?.type === 'integer' || operand?.type === 'float';
+  return numeric && (sign === '-' || sign === '+') ? inferPhpArgType(arg, operand) : '';
+}
 
 /**
  * Infer the PHP type of a call argument from its literal shape.
