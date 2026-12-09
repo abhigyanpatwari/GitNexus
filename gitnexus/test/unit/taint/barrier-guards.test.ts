@@ -16,6 +16,7 @@ import { computeTaintFlows } from '../../../src/core/ingestion/taint/propagate.j
 import { expandCharClassBody } from '../../../src/core/ingestion/taint/barrier-alphabet.js';
 import {
   buildBarrierGuardIndex,
+  compactConditionText,
   discoverBarrierValidators,
   discoverProtoGuardCallees,
   discoverProtoGuardRefs,
@@ -209,6 +210,60 @@ describe('barrier-guards name + polarity helpers', () => {
     expect(
       validatedLabelForCondition('(isValidHostName(hostname) && ready)', 'isValidHostName'),
     ).toBeUndefined();
+  });
+});
+
+// node: each pair below means something else (or is a different token) once the space
+// between its characters is dropped, e.g. `x + +a` is 3 and `x++a` a SyntaxError, `a / /2/.source.length`
+// divides and `a //2/...` starts a comment. `! !a` is the exception: `!!a` is the same two tokens.
+describe('barrier-guards condition compaction', () => {
+  it.each([
+    ['x + +a', 'x+ +a'],
+    ['x - -a', 'x- -a'],
+    ['a / /2/.source.length', 'a/ /2/.source.length'],
+    ['a / * 2', 'a/ *2'],
+    ['a < < 1', 'a< <1'],
+    ['a > > 1', 'a> >1'],
+    ['a & & b', 'a& &b'],
+    ['a | | b', 'a| |b'],
+    ['a ? ? b', 'a? ?b'],
+    ['a * * b', 'a* *b'],
+    ['a = = b', 'a= =b'],
+    ['a ! = b', 'a! =b'],
+    ['a < = b', 'a< =b'],
+    ['a = > b', 'a= >b'],
+    ['a + = b', 'a+ =b'],
+    ['a ? . b', 'a? .b'],
+    ['f(. . .a)', 'f(. . .a)'],
+    ['1 .toString()', '1 .toString()'],
+  ])('keeps only the space between the two characters of %s', (text, expected) => {
+    expect(compactConditionText(text)).toBe(expected);
+  });
+
+  it.each([
+    ['! !isValidText(x)', '!!isValidText(x)'],
+    ['!  !\n isValidText ( x )', '!!isValidText(x)'],
+    ['(! ! isValidText(x))', '!!isValidText(x)'],
+    ['validators . isValidText( req . body )', 'validators.isValidText(req.body)'],
+    ['typeof x', 'typeof x'],
+    ['a  in  b', 'a in b'],
+    ['!isValidText( x )', '!isValidText(x)'],
+  ])('still drops the space in %s', (text, expected) => {
+    expect(compactConditionText(text)).toBe(expected);
+  });
+
+  it.each([
+    ['! !isValidText(x)', 'T'],
+    ['! ! ! isValidText(x)', 'F'],
+    ['!  isValidText(x)', 'F'],
+    ['+ +isValidText(x)', undefined],
+    ['- -isValidText(x)', undefined],
+    ['! + +isValidText(x)', undefined],
+    ['isValidText(a + +b)', undefined],
+    ['isValidText(a - -b)', undefined],
+    ['isValidText(x) / /y/.source.length', undefined],
+  ])('reads the condition %s as %s', (text, label) => {
+    expect(validatedLabelForCondition(text, 'isValidText')).toBe(label);
   });
 });
 

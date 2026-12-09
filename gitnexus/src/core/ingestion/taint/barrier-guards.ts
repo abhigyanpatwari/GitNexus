@@ -841,13 +841,52 @@ function isSimpleValidatorArg(arg: string): boolean {
   return /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?$/.test(arg);
 }
 
-function compactConditionText(blockText: string): string {
-  // Preserve token boundaries inside operands, including a unary operator followed by a name.
+/**
+ * Two-character sequences that are one token, or open a comment, when written
+ * without the space between them. `! !x` is not among them: `!!x` lexes as two `!`.
+ */
+const JOINED_TOKENS = new Set([
+  '++',
+  '--',
+  '**',
+  '&&',
+  '||',
+  '??',
+  '==',
+  '!=',
+  '<=',
+  '>=',
+  '=>',
+  '+=',
+  '-=',
+  '*=',
+  '/=',
+  '%=',
+  '&=',
+  '|=',
+  '^=',
+  '<<',
+  '>>',
+  '?.',
+  '//',
+  '/*',
+  '..',
+]);
+
+/** Whether dropping the space between these characters would lex differently. */
+function spaceSeparatesTokens(before: string, after: string): boolean {
+  if (/[\w$]/.test(before) && /[\w$]/.test(after)) return true;
+  // `1 .x` reads a property of 1; `1.x` is a malformed number.
+  if (/\d/.test(before) && after === '.') return true;
+  return JOINED_TOKENS.has(before + after);
+}
+
+/** Exported for tests: the condition text with every space removed that does not separate two tokens. */
+export function compactConditionText(blockText: string): string {
+  // Preserve token boundaries inside operands: a unary operator followed by a name, `+ +x`, `a - -b`, `/ /re/`.
   return unwrapOuterParens(
     blockText.replace(/\s+/g, (space, at: number) =>
-      /[\w$]/.test(blockText[at - 1] ?? '') && /[\w$]/.test(blockText[at + space.length] ?? '')
-        ? ' '
-        : '',
+      spaceSeparatesTokens(blockText[at - 1] ?? '', blockText[at + space.length] ?? '') ? ' ' : '',
     ),
   );
 }
