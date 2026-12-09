@@ -48,7 +48,7 @@
     "react-dom": "^19.3.1",
     "react-i18next": "^17.1.13",
     "react-markdown": "^10.1.0",
-    "react-syntax-highlighter": "^16.1.1",
+    "react-syntax-highlighter": "^16.1.2",
     "react-zoom-pan-pinch": "^4.2.0",
     "remark-gfm": "^4.0.1",
     "sigma": "^3.0.3",
