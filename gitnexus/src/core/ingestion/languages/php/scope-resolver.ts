@@ -22,8 +22,13 @@
 import { indexPhpFluentArguments } from './fluent-arguments.js';
 import { phpCallerPrivateOwners, phpMemberIsAccessible } from './member-visibility.js';
 import { collectTransitiveTraits, rememberDirectTraitUse } from './trait-use.js';
-import type { ParsedFile, ReferenceSite } from 'gitnexus-shared';
-import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
+import {
+  EdgeConfidence,
+  SupportedLanguages,
+  type ParsedFile,
+  type ReferenceSite,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
   findReceiverTypeBinding,
@@ -44,7 +49,6 @@ import {
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import type { SymbolDefinition } from 'gitnexus-shared';
 import { phpProvider } from '../php.js';
 import { phpArityCompatibility, phpMergeBindings } from './index.js';
 import {
