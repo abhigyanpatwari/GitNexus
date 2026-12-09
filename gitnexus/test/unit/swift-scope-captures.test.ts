@@ -244,3 +244,35 @@ lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
     ['xs', 34],
   ]);
 });
+
+it('shadows outer array parameters for direct and effect-wrapped member-call initializers', () => {
+  const source = `
+struct Item {}
+struct Helper {
+    func make() -> Item { Item() }
+    func tryMake() throws -> Item { Item() }
+}
+func outer(_ xs: [Item], _ helper: Helper) throws {
+    let xs = helper.make()
+    let ys = try helper.tryMake()
+    _ = xs
+    _ = ys
+}
+func outerTry(_ xs: [Item], _ helper: Helper) throws {
+    let xs = try helper.tryMake()
+    _ = xs
+}
+`;
+  const matches = emitSwiftScopeCaptures(source, 'member_init.swift');
+  const shadowed = matches
+    .filter((m) => m['@type-binding.pattern'] !== undefined)
+    .map((m) => [
+      m['@type-binding.name']?.text,
+      m['@type-binding.type']?.text,
+      m['@type-binding.pattern']?.range.startLine,
+    ]);
+  expect(shadowed).toEqual([
+    ['xs', '?', 8],
+    ['xs', '?', 14],
+  ]);
+});

@@ -903,19 +903,44 @@ func optionalTryInit(_ items: [User]) {
     let items = try? tryGuest()
     items?.marker()
 }
+struct UnknownHelper {}
+func memberInit(_ items: [User], _ helper: UnknownHelper) {
+    let items = helper.make()
+    items[0].marker()
+}
+func tryMemberInit(_ items: [User], _ helper: UnknownHelper) throws {
+    let items = try helper.make()
+    items[0].marker()
+}
 func run() async throws {
     await awaitInit([]); try tryInit([]); try await tryAwaitInit([]); optionalTryInit([])
 }
 try await run()
 `,
     },
-    rows: ['awaitInit', 'tryInit', 'tryAwaitInit', 'optionalTryInit'].map((source) => ({
-      language: 'swift',
-      source,
-      member: 'marker',
-      targets: ['Function:main.swift:Guest.marker#0'],
-      drops: [],
-    })),
+    rows: [
+      ...['awaitInit', 'tryInit', 'tryAwaitInit', 'optionalTryInit'].map((source) => ({
+        language: 'swift',
+        source,
+        member: 'marker',
+        targets: ['Function:main.swift:Guest.marker#0'],
+        drops: [],
+      })),
+      {
+        language: 'swift',
+        source: 'memberInit',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:24'],
+      },
+      {
+        language: 'swift',
+        source: 'tryMemberInit',
+        member: 'marker',
+        targets: [],
+        drops: ['main.swift:28'],
+      },
+    ],
   },
   {
     language: SupportedLanguages.Swift,

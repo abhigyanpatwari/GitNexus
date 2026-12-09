@@ -165,10 +165,15 @@ function bindingValue(identifier: SyntaxNode, owner: SyntaxNode, parameter: Para
   const value = declaration.childForFieldName('value');
   const standalone =
     parent?.type === 'capture_list_item' || owner.childForFieldName('name')?.id === parent?.id;
-  if (standalone && value?.type === 'simple_identifier') {
-    if (value.text === identifier.text)
-      return { tag: '@type-binding.pattern', type: collectionType };
-    return { tag: '@type-binding.alias', type: value.text };
+  if (standalone) {
+    if (value?.type === 'simple_identifier') {
+      if (value.text === identifier.text)
+        return { tag: '@type-binding.pattern', type: collectionType };
+      return { tag: '@type-binding.alias', type: value.text };
+    }
+    if (owner.type === 'property_declaration') {
+      return { tag: '@type-binding.pattern', type: '?' };
+    }
   }
   return {
     tag: '@type-binding.pattern',
@@ -188,14 +193,11 @@ function unwrapEffects(value: SyntaxNode | null): SyntaxNode | null {
 function hasCapturedPropertyType(owner: SyntaxNode): boolean {
   if (owner.type !== 'property_declaration') return false;
   if (owner.namedChildren.some((child) => child.type === 'type_annotation')) return true;
-  const value = owner.childForFieldName('value');
-  // A wrapped call is typed by the query only when it names its callee bare; a
-  // member callee (`try h.make()`) keeps the lexical binding below.
-  const call = unwrapEffects(value);
-  return (
-    value?.type === 'call_expression' ||
-    (call?.type === 'call_expression' && call.firstNamedChild?.type === 'simple_identifier')
-  );
+  // A call is typed by the query only when it names its callee bare (`f()`,
+  // `try f()`, `await f()`); a member callee (`h.make()`, `try h.make()`) keeps
+  // the lexical binding below so it cannot inherit the outer parameter type.
+  const call = unwrapEffects(owner.childForFieldName('value'));
+  return call?.type === 'call_expression' && call.firstNamedChild?.type === 'simple_identifier';
 }
 
 function addLexicalBinding(
