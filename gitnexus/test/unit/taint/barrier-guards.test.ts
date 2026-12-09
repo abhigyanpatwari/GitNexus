@@ -560,6 +560,54 @@ describe('barrier values observed by the recorder (#4424)', () => {
     },
   );
 
+  // `const [x] = req.list` makes `x` the object stored in `req.list`, not a copy of it.
+  const first = 'const data = req.list[0];';
+  const second = 'const data = req.list[1];';
+  const nestedElement = 'const data = req.grid[0][0];';
+  it.each([
+    ['an element', 'const [x] = req.list; x.host = req.query;', warning],
+    ['the second element', 'const [, x] = req.list; x.host = req.query;', warning, second],
+    ['an element with a default', 'const [x = {}] = req.list; x.host = req.query;', warning],
+    ['a nested pattern', 'const [[x]] = req.grid; x.host = req.query;', warning, nestedElement],
+    ['an object pattern in it', 'const [{ ...x }] = req.list; x.host = req.query;', safe],
+    ['an assignment', 'let x; [x] = req.list; x.host = req.query;', warning],
+    [
+      'the first of a rest pattern',
+      'const [x, ...others] = req.list; x.host = req.query;',
+      warning,
+    ],
+    [
+      'a rest element',
+      'const [x, ...others] = req.list; others[0].host = req.query;',
+      warning,
+      second,
+    ],
+    [
+      'a rest element that is nested',
+      'const [x, ...[y]] = req.list; y.host = req.query;',
+      warning,
+      second,
+    ],
+    [
+      'a rest element replaced in',
+      'const [x, ...others] = req.list; others[0] = { host: req.query };',
+      safe,
+    ],
+    ['a primitive read out', 'const [{ host: h }] = req.list; let t = h; t = req.query;', safe],
+    ['an array of another member', 'const [x] = req.other.items; x.host = req.query;', safe],
+    ['an element that is a new literal', 'const [x] = [{ host: "n" }]; x.host = req.query;', safe],
+    [
+      'a default that is a new literal',
+      'const [x = { host: "n" }] = []; x.host = req.query;',
+      safe,
+    ],
+  ] as const)(
+    'checks a write through an array pattern binding %s (#4424)',
+    (_label, between, result, setup = first) => {
+      checkNested(setup, between, result);
+    },
+  );
+
   it.each([
     ['', '[req.body] = [req.query];'],
     ['', 'req[ "body" ] = req.query;'],

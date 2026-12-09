@@ -233,6 +233,33 @@ function bindPatternAliases(
       break;
     case 'object_pattern':
       bindObjectPatternAliases(left, source, operands, aliases);
+      break;
+    case 'array_pattern':
+      bindArrayPatternAliases(left, source, operands, aliases);
+  }
+}
+
+/**
+ * Every element is an unknown index of the source array, which an index read also
+ * resolves to. `...rest` is a new array that holds the other elements themselves.
+ */
+function bindArrayPatternAliases(
+  pattern: SyntaxNode,
+  source: Target,
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  const element: Target = { binding: source.binding, path: [...source.path, null] };
+  for (const entry of pattern.namedChildren) {
+    if (entry.type === 'comment') continue;
+    const rest = entry.type === 'rest_pattern' ? unwrap(entry.namedChild(0)) : null;
+    if (rest?.type === 'identifier')
+      aliases.push([
+        operands.resolve(rest),
+        source.binding,
+        { path: source.path, copiedExcept: [] },
+      ]);
+    else bindPatternAliases(rest ?? entry, rest ? source : element, operands, aliases);
   }
 }
 
