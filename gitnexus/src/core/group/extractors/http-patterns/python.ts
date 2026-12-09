@@ -1022,25 +1022,6 @@ interface LocalImport {
   moduleLong: string;
 }
 
-function readPythonContents(files: string[], readFile: (rel: string) => string | null) {
-  // Single read pass (#2393): slurp every `.py` file's content ONCE. This used to
-  // be two passes — the include_router pre-pass below and the #2391 constant cost
-  // gate each re-read every `.py` file. The composed-route cost gate is computed
-  // in the same pass so a literal-only repo still does exactly one read and zero
-  // parses.
-  const pyContents = new Map<string, string>();
-  let hasComposedRoute = false;
-  for (const rel of files) {
-    if (!rel.endsWith('.py')) continue;
-    const src = readFile(rel);
-    if (!src) continue;
-    pyContents.set(rel, src);
-    if (!hasComposedRoute && NONLITERAL_ROUTE_DECORATOR_RE.test(src)) hasComposedRoute = true;
-  }
-
-  return { pyContents, hasComposedRoute };
-}
-
 function resolveRouterIncludes(files: string[], pyContents: Map<string, string>) {
   const routerIncludes: ExtractedRouterInclude[] = [];
   const routerImports: ExtractedRouterImport[] = [];
@@ -1173,7 +1154,20 @@ async function buildPythonRepoContext(
 ): Promise<PythonRepoContext> {
   const prefixesByLongKey = new Map<string, Set<string>>();
   const prefixesByShortKey = new Map<string, Set<string>>();
-  const { pyContents, hasComposedRoute } = readPythonContents(files, readFile);
+  // Single read pass (#2393): slurp every `.py` file's content ONCE. This used to
+  // be two passes — the include_router pre-pass below and the #2391 constant cost
+  // gate each re-read every `.py` file. The composed-route cost gate is computed
+  // in the same pass so a literal-only repo still does exactly one read and zero
+  // parses.
+  const pyContents = new Map<string, string>();
+  let hasComposedRoute = false;
+  for (const rel of files) {
+    if (!rel.endsWith('.py')) continue;
+    const src = readFile(rel);
+    if (!src) continue;
+    pyContents.set(rel, src);
+    if (!hasComposedRoute && NONLITERAL_ROUTE_DECORATOR_RE.test(src)) hasComposedRoute = true;
+  }
   const { prefixesByFile, resolvedIncludeKeys } = resolveRouterIncludes(files, pyContents);
   const target = { prefixesByLongKey, prefixesByShortKey, resolvedIncludeKeys };
 
