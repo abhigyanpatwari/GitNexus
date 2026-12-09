@@ -5,7 +5,11 @@ import type {
   FetchWrapperReexport,
   ForwardedCallee,
 } from './fetch-wrapper.js';
-import { evaluateFetchUrlExpression, type FetchUrlExpression } from './fetch-url-expression.js';
+import {
+  evaluateFetchUrlExpression,
+  type FetchUrlArgument,
+  type FetchUrlExpression,
+} from './fetch-url-expression.js';
 
 interface NameGroup {
   remainingCarriers: number;
@@ -186,6 +190,45 @@ export function buildFetchWrapperIndex(
     for (const entry of path) identityRoots.set(entry, root);
     return root;
   };
+  /** A member call sends the URL when it is a configured client or the last carrier of its name. */
+  const memberSends = (callee: string): boolean => {
+    const group = names.get(callee);
+    return configured.has(callee) || Boolean(group?.hasWrapper && group.remainingCarriers === 0);
+  };
+  /** The readings of a URL one wrapper hands to another definition, each under its own request. */
+  const forwardedReadings = (
+    definition: FetchWrapperDef,
+    position: number,
+    flow: FetchUrlArgument,
+    argument: string,
+    active: Set<number>,
+    budget: { remaining: number },
+  ): WrapperRequestUrl[] => {
+    const own = [{ url: argument, flow: `${position}` }];
+    const target = targetDefinition(definition.filePath, flow.callee.callee, flow.callee.target);
+    if (target === undefined || target === null || !(defs[target].seed || carriers.has(target)))
+      return configured.has(flow.callee.callee) ? own : [];
+    if (flow.callee.target.kind !== 'binding' && flow.callee.target.kind !== 'resolved-import')
+      return own; // Legacy name-only classification cannot prove a transformation.
+    return urlsForDefinition(target, argument, active, budget).map((forwarded) => ({
+      url: forwarded.url,
+      flow: `${position}.${forwarded.flow}`,
+    }));
+  };
+  /** The readings one URL argument of a wrapper yields: the request it sends or the ones it forwards. */
+  const readingsOfFlow = (
+    definition: FetchWrapperDef,
+    position: number,
+    flow: FetchUrlArgument,
+    argument: string,
+    active: Set<number>,
+    budget: { remaining: number },
+  ): WrapperRequestUrl[] => {
+    if (flow.fetch) return [{ url: argument, flow: `${position}` }];
+    if (flow.callee.target.kind === 'member')
+      return memberSends(flow.callee.callee) ? [{ url: argument, flow: `${position}` }] : [];
+    return forwardedReadings(definition, position, flow, argument, active, budget);
+  };
   const urlsForDefinition = (
     index: number,
     input: string,
@@ -205,39 +248,12 @@ export function buildFetchWrapperIndex(
       );
     // One reading per request site: two sends of one URL are two requests, told apart by `flow`.
     const urls = new Map<string, WrapperRequestUrl>();
-    const add = (url: string, flow: string) => urls.set(`${flow}\0${url}`, { url, flow });
     for (const [position, flow] of definition.urlArguments.entries()) {
       if (--budget.remaining < 0) break;
       const argument = evaluate(flow.argument);
       if (argument === undefined) continue;
-      if (flow.fetch) add(argument, `${position}`);
-      else if (flow.callee.target.kind === 'member') {
-        const group = names.get(flow.callee.callee);
-        if (
-          configured.has(flow.callee.callee) ||
-          (group?.hasWrapper && group.remainingCarriers === 0)
-        )
-          add(argument, `${position}`);
-      } else {
-        const target = targetDefinition(
-          definition.filePath,
-          flow.callee.callee,
-          flow.callee.target,
-        );
-        if (
-          target !== undefined &&
-          target !== null &&
-          (defs[target].seed || carriers.has(target))
-        ) {
-          if (
-            flow.callee.target.kind === 'binding' ||
-            flow.callee.target.kind === 'resolved-import'
-          )
-            for (const forwarded of urlsForDefinition(target, argument, active, budget))
-              add(forwarded.url, `${position}.${forwarded.flow}`);
-          else add(argument, `${position}`); // Legacy name-only classification cannot prove a transformation.
-        } else if (configured.has(flow.callee.callee)) add(argument, `${position}`);
-      }
+      for (const reading of readingsOfFlow(definition, position, flow, argument, active, budget))
+        urls.set(`${reading.flow}\0${reading.url}`, reading);
     }
     active.delete(index);
     if (urls.size === 0 && configured.has(definition.functionName))
