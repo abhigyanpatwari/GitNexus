@@ -51,6 +51,11 @@ import { getTsParser, getTsScopeQuery, tsCachedTreeMatchesGrammar } from './quer
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { synthesizeTsReceiverBinding } from './receiver-binding.js';
 import {
+  captureDestructuredParamNames,
+  recordParamAccessGuards,
+  synthesizeTsDestructuredParamBindings,
+} from './param-destructuring.js';
+import {
   canonicalModuleExportName,
   canonicalTypeScriptName,
   literalMethodName,
@@ -81,7 +86,7 @@ import {
   type PropertyLoopContext,
 } from './property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
-import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
+import { unwrapTransparentReceiver, type ElementIndexEvidence } from '../../utils/call-analysis.js';
 import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
@@ -704,6 +709,7 @@ export function emitTsScopeCaptures(
   filePath: string,
   cachedTree?: unknown,
   sourceMeta?: { scriptLanguage?: string },
+  isElementIndex?: ElementIndexEvidence,
 ): readonly CaptureMatch[] {
   const grammarPath = sourceMeta?.scriptLanguage === 'tsx' ? `${filePath}.tsx` : filePath;
   // Reuse a pre-parsed Tree when the caller passes one via `cachedTree`; a
@@ -1203,7 +1209,12 @@ export function emitTsScopeCaptures(
         );
       }
     }
-    synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver'], literalMethodName);
+    synthesizeReceiverChainCapture(
+      grouped,
+      groupedNodes['@reference.receiver'],
+      literalMethodName,
+      isElementIndex,
+    );
     // Fresh allocations and receiver evidence must precede loop classification.
     capturePropertyOwner(
       grouped,
@@ -1229,6 +1240,7 @@ export function emitTsScopeCaptures(
         groupedNodes['@scope.function'],
       );
       if (fnNode !== null) {
+        captureDestructuredParamNames(fnNode, grouped);
         const synth = synthesizeTsReceiverBinding(fnNode);
         if (synth !== null) out.push(synth);
       }
@@ -1244,6 +1256,7 @@ export function emitTsScopeCaptures(
   // compound-receiver resolver's Case 3b then walks that path when the
   // destructured local is used as a receiver (e.g. `address.save()`).
   synthesizeDestructuringBindings(tree.rootNode, out);
+  synthesizeTsDestructuredParamBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeTsInheritanceReferences(tree.rootNode, out);
   const callableFlows = synthesizeCallableFlowCaptures(tree.rootNode, TS_CALLABLE_CAPTURE_OPTIONS);
@@ -1309,6 +1322,7 @@ export function emitTsScopeCaptures(
     );
   }
   recordCommonJsModuleKind(tree.rootNode, filePath, sourceText, out, callArguments, enumValues);
+  recordParamAccessGuards(tree.rootNode, filePath, out);
   synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
