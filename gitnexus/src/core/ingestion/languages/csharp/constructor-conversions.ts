@@ -229,9 +229,11 @@ function tupleConversion(
   context: ConversionContext,
 ): Match {
   if (left.length !== right.length) return 'inapplicable';
-  const matches = left.map((element, index) => standardConversion(element, right[index], context));
-  if (matches.includes('inapplicable')) return 'inapplicable';
-  return matches.includes('unknown') ? 'unknown' : 'applicable';
+  const matches = new Set(
+    left.map((element, index) => standardConversion(element, right[index], context)),
+  );
+  if (matches.has('inapplicable')) return 'inapplicable';
+  return matches.has('unknown') ? 'unknown' : 'applicable';
 }
 
 function valueConversion(
