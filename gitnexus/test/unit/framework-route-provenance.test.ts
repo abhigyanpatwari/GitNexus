@@ -499,6 +499,10 @@ function handler() {} function other() {}`);
     ['>=04 <5', false],
     // semver drops build metadata and skips `v` and `=` written before a version ...
     ['4.17.1+build.5', true],
+    // semver removes every build suffix: `validRange('4.17.1+build+extra')` is `4.17.1`, and
+    // `validRange('4.17.1++a')` is null because a `+` with nothing after it stays.
+    ['4.17.1+build+extra', true],
+    ['4.17.1++a', false],
     ['^4.1+b', true],
     ['4.17.1+', false],
     ['^=4', true],

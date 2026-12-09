@@ -555,12 +555,14 @@ export function resolveFrameworkRouteFacts(
       if (values.some((value) => value === undefined))
         result.mounts.push(...(uncertainMounts.get(call) ?? []));
       const first = values[0];
-      const prefixes =
-        pathsFor(callPaths, receiver.allocation) ??
-        (first?.kind === 'handler' ||
-        (first?.kind === 'instance' && first.allocation.kind !== 'hono')
-          ? ['']
-          : null);
+      // Only a call with no path argument (`app.use(child)`) mounts at the root. A path that is
+      // written but cannot be read for this framework withholds the child's routes.
+      const startsWithMiddleware =
+        first?.kind === 'handler' ||
+        (first?.kind === 'instance' && first.allocation.kind !== 'hono');
+      let prefixes: string[] | null = null;
+      if (callPaths) prefixes = pathsFor(callPaths, receiver.allocation) ?? null;
+      else if (startsWithMiddleware) prefixes = [''];
       for (const child of values)
         if (child?.kind === 'instance' && child.allocation.kind !== 'hono') {
           result.mounts.push({
