@@ -2533,10 +2533,10 @@ export interface ScopeResolver {
     ctx: {
       readonly fileContents: ReadonlyMap<string, string>;
       readonly resolutionConfig?: unknown;
-      /** Observe the source declaration at the provider's actual decision,
-       * before runtime target expansion or graph edge deduplication. */
       /** Record source calls recognized by the provider but absent from ordinary lookup. */
       readonly recordResolutionOutcome?: ResolutionOutcomeRecorder;
+      /** Observe the source declaration at the provider's actual decision,
+       * before runtime target expansion or graph edge deduplication. */
       readonly recordSourceBinding?: SourceBindingRecorder;
     },
   ) => void;

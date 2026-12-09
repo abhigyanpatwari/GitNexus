@@ -183,7 +183,8 @@ describe('C# receiver failures with a same-name source method', () => {
           .split('\n')
           .findIndex((text) => text.includes(' ' + caller + '(')) + 1;
       const matches = result.resolutionOutcomes?.filter(
-        (outcome) => outcome.name === name && outcome.range?.startLine === line,
+        (outcome) =>
+          'range' in outcome && outcome.name === name && outcome.range.startLine === line,
       );
       expect(matches).toEqual([
         expect.objectContaining({ kind: 'suppressed', reason: 'receiver-unresolved' }),
