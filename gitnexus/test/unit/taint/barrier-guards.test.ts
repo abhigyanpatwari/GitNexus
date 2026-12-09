@@ -722,6 +722,7 @@ describe('barrier values observed by the recorder (#4424)', () => {
     ['a deep member assignment', 'const deep = { a: {} }; deep.a.d = data;', 'deep.a.d', warning],
     ['a computed member assignment', 'o[key] = data;', 'o.host', warning],
     ['a conditional member assignment', 'o.d = flag ? req.other : data;', 'o.d', warning],
+    ['a logical assignment to a member', 'o.d ??= data;', 'o.d', warning],
     ['a destructuring assignment to a member', '[o.d] = [data];', 'o.d', warning],
     ['a push', 'l.push(data);', 'l[0]', warning],
     ['a push of another member', 'l.push(req.other);', 'l[0]', safe],
@@ -784,6 +785,7 @@ describe('barrier values observed by the recorder (#4424)', () => {
       warning,
     ],
     ['Reflect.set on another member', 'Reflect.set(req.other, key, req.query);', safe],
+    ['a tagged template', 'const tag = (s, v) => { v.host = req.query; }; tag`${data}`;', warning],
   ] as const)('sees %s change the member (#4424)', (_label, call, result) => {
     check(
       `const data = req.body; ${unreadable} if (!isValidText(data.host)) return; ${call} record(data.host);`,

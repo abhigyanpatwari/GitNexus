@@ -61,9 +61,14 @@ function assignedMembers(node: SyntaxNode | null, add: (node: SyntaxNode) => voi
 }
 
 function callArguments(node: SyntaxNode): SyntaxNode[] {
-  return (
-    node.childForFieldName('arguments')?.namedChildren.filter((c) => c.type !== 'comment') ?? []
-  );
+  const args = node.childForFieldName('arguments');
+  // A tagged template hands the callee the value of each `${...}` substitution.
+  if (args?.type === 'template_string')
+    return args.namedChildren.flatMap((part) => {
+      const value = part.type === 'template_substitution' ? part.namedChild(0) : null;
+      return value ? [value] : [];
+    });
+  return args?.namedChildren.filter((c) => c.type !== 'comment') ?? [];
 }
 
 function simpleCondition(statement: SyntaxNode): boolean {
@@ -890,9 +895,18 @@ export function readBarrierEffects(
       case 'assignment_expression':
         assignment(node.childForFieldName('left'), node.childForFieldName('right'));
         break;
-      case 'augmented_assignment_expression':
-        assignedMembers(node.childForFieldName('left'), add);
+      case 'augmented_assignment_expression': {
+        const left = node.childForFieldName('left');
+        // `a ||= b` leaves `a` holding either its old value or `b`.
+        if (
+          SHORT_CIRCUIT_OPERATORS.has(
+            node.childForFieldName('operator')?.type.replace(/=$/, '') ?? '',
+          )
+        )
+          collectAliases(unwrap(left), unwrap(node.childForFieldName('right')), operands, aliases);
+        assignedMembers(left, add);
         break;
+      }
       case 'update_expression':
         assignedMembers(node.childForFieldName('argument'), add);
         break;
