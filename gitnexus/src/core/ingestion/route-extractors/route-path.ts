@@ -102,29 +102,74 @@ export function stripLeadingTemplatePrefix(url: string): string | null {
   return rest.startsWith('/') && !rest.startsWith('//') ? rest : null;
 }
 
-/** Characters after which a slash starts a regular expression: no operand is there to divide. */
-const BEFORE_REGEX = new Set('(,=:[!&|?{};+-*%<>~^');
+/** Characters after which an operand starts, so a slash is a regular expression, not a division. */
+const BEFORE_REGEX = new Set('(,=:[!&|?{};+-*%<>~^/');
+/** Words after which an expression starts. Any other word ends an operand, so a slash divides. */
+const KEYWORDS_BEFORE_REGEX = new Set([
+  'return',
+  'typeof',
+  'instanceof',
+  'in',
+  'of',
+  'new',
+  'delete',
+  'void',
+  'throw',
+  'case',
+  'do',
+  'else',
+  'yield',
+  'await',
+]);
+const WORD_CHAR = /[\p{ID_Continue}$\u200c\u200d]/u;
 const LINE_END = /[\n\r\u2028\u2029]/;
 /** Templates nested in one another beyond this are read as text that cannot be delimited. */
 const MAX_TEMPLATE_DEPTH = 32;
+/** Slashes whose reading the text does not decide, beyond which the text is not delimited. */
+const MAX_AMBIGUOUS_SLASHES = 16;
+
+/**
+ * What a slash is, by the token before it. After `)`, `]` or `}` the text alone does not tell:
+ * `if (x) /re/.test(y)` starts a regular expression, `(a) / b` divides.
+ */
+type SlashReading = 'regex' | 'division' | 'either';
+
+/** Where a scan of a substitution stands, and what a slash would be there. */
+interface Scan {
+  /** Braces opened since the substitution began and not yet closed. */
+  braces: number;
+  slash: SlashReading;
+  /** The last token is a `.`, so a word after it names a member and is never a keyword. */
+  member: boolean;
+}
+
+/** A token's last character, or -1 when it never ends, and what a slash is after it. */
+interface Token {
+  end: number;
+  slash: SlashReading;
+  member: boolean;
+}
+
+/** Ambiguous slashes the scan may still read both ways. */
+interface Splits {
+  left: number;
+}
 
 /** Index of the quote that closes the string opened at `open`, or -1. */
 function quotedEnd(text: string, open: number): number {
-  for (let i = open + 1; i < text.length; i++) {
-    if (text[i] === '\\') i++;
-    else if (text[i] === text[open]) return i;
-  }
-  return -1;
+  let at = open + 1;
+  while (at < text.length && text[at] !== text[open]) at += text[at] === '\\' ? 2 : 1;
+  return at < text.length ? at : -1;
 }
 
 /** Index of the backtick that closes the template opened at `open`, or -1. */
-function templateEnd(text: string, open: number, depth: number): number {
+function templateEnd(text: string, open: number, nesting: number, splits: Splits): number {
   let at = open + 1;
   while (at < text.length && text[at] !== '`') {
     if (text[at] === '\\') {
       at++;
     } else if (text[at] === '$' && text[at + 1] === '{') {
-      at = templateSubstitutionEnd(text, at + 1, depth + 1);
+      at = substitutionEnd(text, at + 1, nesting + 1, splits);
       if (at < 0) return -1;
     }
     at++;
@@ -135,11 +180,13 @@ function templateEnd(text: string, open: number, depth: number): number {
 /** Index of the slash that closes the regular expression opened at `open`, or -1. */
 function regexEnd(text: string, open: number): number {
   let inClass = false;
-  for (let i = open + 1; i < text.length && !LINE_END.test(text[i]); i++) {
-    if (text[i] === '\\') i++;
-    else if (text[i] === '[') inClass = true;
-    else if (text[i] === ']') inClass = false;
-    else if (text[i] === '/' && !inClass) return i;
+  let at = open + 1;
+  while (at < text.length && !LINE_END.test(text[at])) {
+    if (text[at] === '\\') at++;
+    else if (text[at] === '[') inClass = true;
+    else if (text[at] === ']') inClass = false;
+    else if (text[at] === '/' && !inClass) return at;
+    at++;
   }
   return -1;
 }
@@ -154,23 +201,9 @@ function commentEnd(text: string, open: number): number {
   return lineEnd < 0 ? -1 : open + lineEnd - 1;
 }
 
-/**
- * Index of the last character of the string, template, comment or regular expression that starts
- * at `at`, `at` itself for any other character, -1 for one that never ends. `previous` is the last
- * significant character before `at`, which tells a regular expression from a division.
- */
-function literalEnd(text: string, at: number, previous: string, depth: number): number {
-  const char = text[at];
-  if (char === '"' || char === "'") return quotedEnd(text, at);
-  if (char === '`') return templateEnd(text, at, depth);
-  if (char !== '/') return at;
-  if (text[at + 1] === '/' || text[at + 1] === '*') return commentEnd(text, at);
-  return BEFORE_REGEX.has(previous) ? regexEnd(text, at) : at;
-}
-
-/** Whether the token that starts at `at` and ends at `end` is a comment, not a regular expression. */
-const isComment = (text: string, at: number, end: number): boolean =>
-  end > at && text[at] === '/' && (text[at + 1] === '/' || text[at + 1] === '*');
+/** Whether the slash at `at` opens a comment, which no reading of a slash changes. */
+const opensComment = (text: string, at: number): boolean =>
+  text[at] === '/' && (text[at + 1] === '/' || text[at + 1] === '*');
 
 /** 1 for an opening brace, -1 for a closing one, 0 for any other character. */
 function braceStep(char: string): number {
@@ -178,29 +211,110 @@ function braceStep(char: string): number {
   return char === '}' ? -1 : 0;
 }
 
+/** What a slash is after the punctuation character at `at`. */
+function slashAfter(text: string, at: number): SlashReading {
+  const char = text[at];
+  if (char === ')' || char === ']' || char === '}') return 'either';
+  // `a++ / 2` divides and `x = +/re/.lastIndex` does not: a doubled sign is undecided. So is a
+  // bang: `!/re/.test(x)` negates, the TypeScript `total! / 2` asserts.
+  if (char === '!' || ((char === '+' || char === '-') && text[at - 1] === char)) return 'either';
+  return BEFORE_REGEX.has(char) ? 'regex' : 'division';
+}
+
+/** A string, a template, a regular expression or a name ends an operand: a slash divides after it. */
+const operand = (end: number): Token => ({ end, slash: 'division', member: false });
+
+/** The word, name or number that starts at `at`: a keyword that cannot end an operand lets a slash start one. */
+function wordToken(text: string, at: number, member: boolean): Token {
+  let end = at + 1;
+  while (end < text.length && WORD_CHAR.test(text[end])) end++;
+  const keyword = !member && KEYWORDS_BEFORE_REGEX.has(text.slice(at, end));
+  return { end: end - 1, slash: keyword ? 'regex' : 'division', member: false };
+}
+
+/** The token that starts at `at`. A slash that is not a comment is read as `scan.slash` says. */
+function tokenAt(text: string, at: number, scan: Scan, nesting: number, splits: Splits): Token {
+  const char = text[at];
+  if (opensComment(text, at)) return { ...scan, end: commentEnd(text, at) };
+  if (/\s/.test(char)) return { ...scan, end: at };
+  if (WORD_CHAR.test(char)) return wordToken(text, at, scan.member);
+  if (char === '"' || char === "'") return operand(quotedEnd(text, at));
+  if (char === '`') return operand(templateEnd(text, at, nesting, splits));
+  if (char === '/' && scan.slash === 'regex') return operand(regexEnd(text, at));
+  return { end: at, slash: slashAfter(text, at), member: char === '.' };
+}
+
+/**
+ * The end of the substitution when the slash at `at`, which could close a regular expression on its
+ * line, divides and when it starts one. Text the two readings delimit differently is not delimited.
+ */
+function scanBothReadings(
+  text: string,
+  at: number,
+  scan: Scan,
+  nesting: number,
+  splits: Splits,
+): number {
+  const close = regexEnd(text, at);
+  if (close >= 0 && --splits.left < 0) return -1;
+  const divides = scanFrom(
+    text,
+    at + 1,
+    { ...scan, slash: 'regex', member: false },
+    nesting,
+    splits,
+  );
+  if (close < 0) return divides;
+  const starts = scanFrom(
+    text,
+    close + 1,
+    { ...scan, slash: 'division', member: false },
+    nesting,
+    splits,
+  );
+  return divides === starts ? divides : -1;
+}
+
+/** Index of the `}` that closes the substitution, scanning from `from` in the state `start`. */
+function scanFrom(
+  text: string,
+  from: number,
+  start: Scan,
+  nesting: number,
+  splits: Splits,
+): number {
+  let at = from;
+  let scan = start;
+  while (at < text.length) {
+    if (scan.slash === 'either' && text[at] === '/' && !opensComment(text, at)) {
+      return scanBothReadings(text, at, scan, nesting, splits);
+    }
+    const token = tokenAt(text, at, scan, nesting, splits);
+    if (token.end < 0) return -1;
+    const braces = scan.braces + braceStep(text[at]);
+    // A brace is no literal, so its token ends where it starts.
+    if (braces === 0 && braceStep(text[at]) !== 0) return at;
+    scan = { braces, slash: token.slash, member: token.member };
+    at = token.end + 1;
+  }
+  return -1;
+}
+
+function substitutionEnd(text: string, open: number, nesting: number, splits: Splits): number {
+  if (nesting > MAX_TEMPLATE_DEPTH) return -1;
+  return scanFrom(text, open, { braces: 0, slash: 'regex', member: false }, nesting, splits);
+}
+
 /**
  * Index of the `}` that closes the `${` whose brace is at `open`, or -1 when the text does not
  * close it. The substitution holds an expression, so a brace in a string, a nested template, a
- * comment or a regular expression inside it does not count. The caller reads -1 as text it cannot
- * delimit, never as an empty substitution.
+ * comment or a regular expression inside it does not count. The token before a slash decides
+ * whether it starts a regular expression or divides; where the text alone cannot tell (after `)`,
+ * `]` or `}`), both readings are scanned, and text they delimit differently is not delimited. The
+ * caller reads -1 as text it cannot delimit, never as an empty substitution.
  */
 export function templateSubstitutionEnd(text: string, open: number, nesting = 0): number {
-  if (nesting > MAX_TEMPLATE_DEPTH) return -1;
-  let depth = 0;
-  let previous = '{';
-  let at = open;
-  while (at < text.length) {
-    const end = literalEnd(text, at, previous, nesting);
-    if (end < 0) return -1;
-    const char = text[at];
-    // A brace is no literal, so `end` is `at` for it.
-    const step = braceStep(char);
-    depth += step;
-    if (step !== 0 && depth === 0) return at;
-    if (!/\s/.test(char) && !isComment(text, at, end)) previous = char;
-    at = end + 1;
-  }
-  return -1;
+  return substitutionEnd(text, open, nesting, { left: MAX_AMBIGUOUS_SLASHES });
 }
 
 /**

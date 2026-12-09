@@ -27,6 +27,7 @@ import {
   type FetchUrlConstant,
 } from '../../src/core/ingestion/route-extractors/fetch-url-base.js';
 import { normalizeFetchURL } from '../../src/core/ingestion/route-extractors/nextjs.js';
+import { templateSubstitutionEnd } from '../../src/core/ingestion/route-extractors/route-path.js';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
 import {
   typescriptProvider,
@@ -2545,6 +2546,46 @@ describe('a substitution that holds a brace of its own', () => {
     ['a regular expression with a quote', 'dir.replace(/"{/g, "")'],
     ['a division', '(dir.length / 2) + "{" + (dir.length / 3)'],
     ['an object literal', '({ a: dir }).a'],
+    // A slash after a keyword that cannot end an operand starts a regular expression.
+    ['a regular expression after return', '(() => { return /}/.test(dir) })()'],
+    ['a regular expression after typeof', 'typeof /}/'],
+    [
+      'a regular expression after instanceof',
+      '(() => { try { return dir instanceof /}/ } catch { return 1 } })()',
+    ],
+    ['a regular expression after in', "'lastIndex' in /}/"],
+    [
+      'a regular expression after of',
+      "(() => { for (const found of /}/.exec('}')) return found.length })()",
+    ],
+    ['a regular expression after new', "new /}/.constructor('a').source"],
+    ['a regular expression after delete', 'delete /}/.member'],
+    ['a regular expression after void', 'void /}/'],
+    [
+      'a regular expression after throw',
+      '(() => { try { throw /}/ } catch (error) { return error.flags.length } })()',
+    ],
+    [
+      'a regular expression after case',
+      '(() => { switch (dir) { case /}/.source: return 1 } return 2 })()',
+    ],
+    ['a regular expression after do', '(() => { do /}/.test(dir); while (false); return 1 })()'],
+    [
+      'a regular expression after else',
+      '(() => { if (dir) return 1; else /}/.test(dir); return 2 })()',
+    ],
+    ['a regular expression after yield', '(function* () { yield /}/g })().next().value.flags'],
+    ['a regular expression after await', '(async () => { await /}/ })() instanceof Promise'],
+    // A name that is no keyword, or a member called like one, ends an operand: the slash divides.
+    ['a division after a member called return', '({ return: 4 }).return / 2 + "}"'],
+    [
+      'a division after a name that starts like a keyword',
+      '(() => { const returned = 4; return returned / 2 + "}" })()',
+    ],
+    [
+      'a regular expression after a division',
+      '(() => { const x = 4; return x / /}/.source.length + "}" })()',
+    ],
   ] as const;
 
   const evaluate = (template: string): string =>
@@ -2581,6 +2622,52 @@ describe('a substitution that holds a brace of its own', () => {
 
   it('declines a template whose substitution does not close', () => {
     expect(withUrlBasePath('`${API}/files/${dir + "}"/../admin`', '/api')).toBeUndefined();
+  });
+});
+
+// A slash after `)`, `]` or `}` is a division in `(a) / b` and the start of a regular expression
+// in `if (a) /b/.test(c)`: the text alone does not tell. Both readings are scanned, and text they
+// delimit differently is declined, never cut at an end only one of them gives.
+describe('a slash the text alone cannot read', () => {
+  const evaluate = (template: string): unknown =>
+    new Function('API', 'dir', `return ${template};`)('/api', 'd');
+  const AMBIGUOUS = [
+    [
+      'a regular expression after the condition of an if',
+      '(() => { if (dir) /}/.test(dir); return 1 })()',
+    ],
+    ['a division after a parenthesis', '(dir.length) / 2 + "}"'],
+    ['a division after a bracket', '[dir.length][0] / 2 + "}"'],
+    ['a division after an object literal', '({ a: 1 } / 2 + "}")'],
+    ['a division after a decrement', '(() => { let n = 1; return n-- / 2 + "}" })()'],
+    ['a division after an increment', '(() => { let n = 1; return n++ / 2 + "}" })()'],
+  ] as const;
+
+  it.each(AMBIGUOUS)('declines %s that more text follows', (_label, expression) => {
+    const template = `\`\${API}/files/\${${expression}}/x\``;
+    expect(evaluate(template)).toEqual(expect.stringMatching(/^\/api\/files\/.*\/x$/));
+    expect(withUrlBasePath(template, '/base')).toBeUndefined();
+    expect(templateSubstitutionEnd(template, template.indexOf('${', 3) + 1)).toBe(-1);
+    // The normalizer keeps the substitution as written, which it takes for no path.
+    expect(normalizeFetchURL(template)).toBeNull();
+  });
+
+  it.each([
+    ['a division after a parenthesis', '(dir.length) / 2'],
+    ['a division after a bracket', '[dir.length][0] / 2'],
+  ] as const)('reads %s that no slash follows on its line', (_label, expression) => {
+    // No regular expression can close on the line, so the slash divides.
+    const template = `\`\${API}/files/\${${expression}}?x\``;
+    expect(evaluate(template)).toBe('/api/files/0.5?x');
+    expect(withUrlBasePath(template, '/base')).toBe(`\`/base/files/\${${expression}}?x\``);
+  });
+
+  it('declines a division after a non-null assertion that more text follows', () => {
+    // tsc accepts the template and its output evaluates to `/api/files/4}/x`: `total!` is a
+    // value there, while JavaScript would read `!/re/` as a negation of a regular expression.
+    const template = '`${API}/files/${total! / 2 + "}"}/x`';
+    expect(templateSubstitutionEnd(template, template.indexOf('${total') + 1)).toBe(-1);
+    expect(withUrlBasePath(template, '/base')).toBeUndefined();
   });
 });
 
