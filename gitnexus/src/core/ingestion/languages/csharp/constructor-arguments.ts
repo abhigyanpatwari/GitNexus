@@ -1,7 +1,11 @@
 import type { ReferenceSite } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { withoutTypeComments } from '../../utils/type-parameters.js';
-import { canonicalName, CSHARP_PREDEFINED_TYPE_ALIASES } from './identifiers.js';
+import {
+  canonicalName,
+  CSHARP_PREDEFINED_TYPE_ALIASES,
+  isCsharpReservedTypeKeyword,
+} from './identifiers.js';
 import { hasImplicitNumericConversion } from './conversion-rank.js';
 import { csharpArraySuffix } from './heritage-type-shape.js';
 
@@ -182,13 +186,15 @@ function signedLiteral(node: SyntaxNode): ExpressionType {
   return operand.type === 'integer_literal' ? integerLiteralType(operand.text, sign) : unknown;
 }
 
-function nameOfOperand(node: SyntaxNode): boolean {
+function nameOfOperand(node: SyntaxNode): SyntaxNode | undefined {
   const args = node
     .childForFieldName('arguments')
     ?.namedChildren.filter((c) => c.type === 'argument');
-  if (args?.length !== 1) return false;
+  if (args?.length !== 1) return undefined;
   const parts = args[0].children.filter((child) => child.type !== 'comment');
-  return parts.length === 1 && ['identifier', 'member_access_expression'].includes(parts[0].type);
+  return parts.length === 1 && ['identifier', 'member_access_expression'].includes(parts[0].type)
+    ? parts[0]
+    : undefined;
 }
 
 /** Infer a C# argument's static type from literal / constructor
@@ -570,11 +576,65 @@ export class CsharpConstructorArguments {
           type: spelling(node.childForFieldName('type')),
           variable: node.type === 'foreach_statement' ? 'readonly' : 'writable',
         };
+      case 'tuple_pattern':
+        return binding.staticContext ? unknown : this.tupleBinding(node, use, key, depth);
+      case 'from_clause':
+        return binding.staticContext ? unknown : this.rangeVariable(node, depth);
       case 'variable_declarator':
         return this.variable(node, use, depth, binding.staticContext, memberOnly);
       default:
         return unknown;
     }
+  }
+
+  private tupleBinding(
+    pattern: SyntaxNode,
+    use: SyntaxNode,
+    key: string,
+    depth: number,
+  ): ExpressionType {
+    const declaration = pattern.parent;
+    if (declaration?.type !== 'variable_declarator' || declaration.endIndex > use.startIndex)
+      return unknown;
+    const tuple = variableInitializer(declaration);
+    if (tuple?.type !== 'tuple_expression') return unknown;
+    const names = pattern.namedChildren.filter((node) => node.type !== 'comment');
+    if (!names.every((n) => n.type === 'identifier' || n.type === 'discard')) return unknown;
+    const values = tuple.namedChildren
+      .filter((node) => node.type === 'argument')
+      .map((arg) => {
+        const value = lastExpression(arg);
+        return value ? this.expression(value, depth + 1) : unknown;
+      });
+    if (
+      values.length !== names.length ||
+      values.some((v) => !v.type || v.type === 'null' || v.type === 'default' || v.requiredBuiltin)
+    )
+      return unknown;
+    const selected = values[names.findIndex((n) => canonicalName(n.text) === key)];
+    return selected ? { type: selected.type, variable: 'writable' } : unknown;
+  }
+
+  private rangeVariable(clause: SyntaxNode, depth: number): ExpressionType {
+    const query = clause.parent?.namedChildren.filter((n) => n.type !== 'comment');
+    if (
+      query?.length !== 2 ||
+      query[1].type !== 'select_clause' ||
+      clause.childForFieldName('type')
+    )
+      return unknown;
+    const source = lastExpression(clause);
+    if (!source) return unknown;
+    const input = this.expression(source, depth + 1);
+    const array = csharpArraySuffix(input.type);
+    if (
+      input.requiredBuiltin ||
+      array?.ranks.length !== 1 ||
+      array.ranks[0] !== '[]' ||
+      !isCsharpReservedTypeKeyword(array.element)
+    )
+      return unknown;
+    return { type: '', lookup: { kind: 'sequence', name: 'Select', inputType: input.type } };
   }
 
   private variable(
@@ -662,7 +722,7 @@ export class CsharpConstructorArguments {
       case 'tuple_expression':
         return this.tuple(node, depth);
       case 'invocation_expression':
-        return this.invocation(node);
+        return this.invocation(node, depth);
       case 'member_access_expression':
         return this.member(node, depth);
       default:
@@ -694,14 +754,18 @@ export class CsharpConstructorArguments {
       : unknown;
   }
 
-  private invocation(node: SyntaxNode): ExpressionType {
+  private invocation(node: SyntaxNode, depth: number): ExpressionType {
     // nameof is a contextual keyword. A declared callable of that name wins.
     const fn = node.childForFieldName('function');
     if (fn?.type !== 'identifier') return unknown;
     const name = canonicalName(fn.text);
     const binding = this.lookup(fn, name);
-    if (fn.text === 'nameof' && !binding && nameOfOperand(node)) {
-      return { type: '', lookup: { name, kind: 'call', fallbackType: 'string' } };
+    const operand = fn.text === 'nameof' && !binding ? nameOfOperand(node) : undefined;
+    if (operand) {
+      const value = this.expression(operand, depth + 1);
+      const inputType =
+        !value.requiredBuiltin && isCsharpReservedTypeKeyword(value.type) ? value.type : undefined;
+      return { type: '', lookup: { name, kind: 'call', fallbackType: 'string', inputType } };
     }
     if (node.childForFieldName('arguments')?.namedChildren.some((arg) => arg.type === 'argument'))
       return unknown;

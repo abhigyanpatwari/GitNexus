@@ -565,6 +565,7 @@ type Step = { readonly result: BoundName | null | undefined } | undefined;
 class CsharpConstructorNames {
   private readonly compilations = new Map<Project, Compilation>();
   private readonly files = new Map<string, ParsedFile>();
+  private hasSourceSelect?: boolean;
   private readonly typeScopes = new Map<string, NameScope>();
   private readonly genericTypeNames = new WeakMap<Compilation, Set<string>>();
   /** A file whose project membership is unknown may declare any type a lookup misses. */
@@ -1244,6 +1245,50 @@ class CsharpConstructorNames {
       : undefined;
   }
 
+  private projectionImport(site: DirectiveSite, owner: Project): 'standard' | 'other' | 'unknown' {
+    const directive = site.directive;
+    if (directive.kind !== 'namespace') return 'other';
+    const target = this.directiveTarget(site, owner);
+    if (target === null) return 'unknown';
+    const name = directive.targetRaw.replace(/^global::/u, '');
+    if (!directive.importsMembers && name === 'System.Linq' && (target?.path ?? name) === name)
+      return 'standard';
+    return target || (!directive.importsMembers && name === 'System') ? 'other' : 'unknown';
+  }
+
+  /** A query over an array uses its element type only when the framework
+   * Select is in scope and a custom query operator cannot change the selector. */
+  private arrayProjection(
+    lookup: ConstructorValueLookup,
+    query: Query,
+  ): ConstructorArgumentValue | undefined {
+    const array = csharpArraySuffix(lookup.inputType ?? '');
+    if (
+      lookup.name !== 'Select' ||
+      array?.ranks.length !== 1 ||
+      array.ranks[0] !== '[]' ||
+      this.unknownMembership
+    )
+      return undefined;
+    let standard = false;
+    for (let scope: NameScope | undefined = query.start; scope; scope = scope.parent) {
+      for (const site of this.visibleImports(scope, query)) {
+        const source = this.projectionImport(site, query.owner);
+        if (source === 'unknown') return undefined;
+        standard ||= source === 'standard';
+      }
+    }
+    if (!standard) return undefined;
+    this.hasSourceSelect ??= [...this.files.values()].some((file) =>
+      file.localDefs.some(
+        (def) =>
+          def.type === 'Method' &&
+          canonicalName(def.qualifiedName?.split('.').at(-1) ?? '') === 'Select',
+      ),
+    );
+    return this.hasSourceSelect ? undefined : { type: array.element };
+  }
+
   private argumentValue(
     lookup: ConstructorValueLookup,
     start: NameScope,
@@ -1264,12 +1309,11 @@ class CsharpConstructorNames {
       insideDirective: false,
       access,
     };
+    if (lookup.kind === 'sequence') return this.arrayProjection(lookup, query);
     for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
       const member = this.valueAt(scope, lookup, query);
       if (member !== undefined)
-        return member && !lookup.fallbackType
-          ? this.readValue(member, lookup.kind, owner, access)
-          : undefined;
+        return member ? this.readValue(member, lookup, owner, access) : undefined;
     }
     return lookup.fallbackType ? { type: lookup.fallbackType } : undefined;
   }
@@ -1332,7 +1376,7 @@ class CsharpConstructorNames {
 
   private readValue(
     { target, declaration }: ValueMember,
-    kind: ConstructorValueLookup['kind'],
+    lookup: ConstructorValueLookup,
     owner: Project,
     access: AccessSite,
   ): ConstructorArgumentValue | undefined {
@@ -1340,7 +1384,7 @@ class CsharpConstructorNames {
       const spelling = this.rootedSpelling(target, owner);
       return spelling ? { type: spelling } : undefined;
     }
-    const spelling = declaredValueType(declaration, kind);
+    const spelling = declaredValueType(declaration, lookup);
     const scope = this.typeScopes.get(declaration.ownerId ?? '');
     if (!spelling || !scope) return undefined;
     const substitutions = new Map<string, string>();

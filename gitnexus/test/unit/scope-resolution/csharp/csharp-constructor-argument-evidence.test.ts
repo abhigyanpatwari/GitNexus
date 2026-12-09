@@ -103,7 +103,7 @@ describe('C# constructor call argument evidence', () => {
     ['Field', 'string'],
     ['SourceResult', 'int'],
     ['UnknownResult', ''],
-    ['Deconstruction', ''],
+    ['Deconstruction', 'int'],
     ['Query', ''],
   ])('looks up the argument at its use in %s', (method, type) => {
     expect(construction(method).argumentTypes).toEqual([type]);
@@ -125,7 +125,11 @@ describe('C# constructor call argument evidence', () => {
     });
     expect(construction('ImplicitShadow').argumentDetails?.[0]?.lookup).toBeUndefined();
     expect(construction('Deconstruction').argumentDetails?.[0]?.lookup).toBeUndefined();
-    expect(construction('Query').argumentDetails?.[0]?.lookup).toBeUndefined();
+    expect(construction('Query').argumentDetails?.[0]?.lookup).toEqual({
+      kind: 'sequence',
+      name: 'Select',
+      inputType: 'int[]',
+    });
     expect(construction('UnknownResult').argumentDetails?.[0]?.lookup).toBeUndefined();
     const definition = (name: string) => parsed.localDefs.find((d) => d.qualifiedName === name);
     expect(definition('Caption')).toMatchObject({

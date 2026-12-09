@@ -1765,8 +1765,9 @@ function parseArgumentDetails(
       (item.lookup === undefined ||
         (item.lookup !== null &&
           typeof item.lookup === 'object' &&
-          (item.lookup.kind === 'value' || item.lookup.kind === 'call') &&
+          ['value', 'call', 'sequence'].includes(item.lookup.kind) &&
           typeof item.lookup.name === 'string' &&
+          (item.lookup.inputType === undefined || typeof item.lookup.inputType === 'string') &&
           (item.lookup.qualifier === undefined || typeof item.lookup.qualifier === 'string') &&
           (item.lookup.fallbackType === undefined ||
             typeof item.lookup.fallbackType === 'string'))) &&

@@ -1,12 +1,9 @@
-import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
-import { canonicalName } from './identifiers.js';
+import type { ParsedFile, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 
-export interface ConstructorValueLookup {
-  readonly name: string;
-  readonly kind: 'value' | 'call';
-  readonly qualifier?: string;
-  readonly fallbackType?: string;
-}
+export type ConstructorValueLookup = NonNullable<
+  NonNullable<ReferenceSite['argumentDetails']>[number]['lookup']
+>;
 
 export interface ConstructorArgumentValue {
   readonly type: string;
@@ -38,15 +35,23 @@ export function declaredValueMembers(
   return members.get(owner.nodeId + '\0' + canonicalName(name)) ?? [];
 }
 
-/** Only a readable value or a single parameterless, non-generic method supplies a type. */
+/** Read a source method result only after proving the matching argument list. */
 export function declaredValueType(
   def: SymbolDefinition,
-  kind: ConstructorValueLookup['kind'],
+  lookup: ConstructorValueLookup,
 ): string | undefined {
-  if (kind === 'call')
-    return def.type === 'Method' && def.parameterCount === 0 && !def.typeParameters?.length
+  if (lookup.kind === 'call') {
+    if (def.type !== 'Method' || def.typeParameters?.length) return undefined;
+    if (!lookup.fallbackType) return def.parameterCount === 0 ? def.returnType : undefined;
+    const params = def.declaredParameterTypes ?? def.parameterTypes;
+    const input = lookup.inputType;
+    return input &&
+      isCsharpReservedTypeKeyword(input) &&
+      def.parameterCount === 1 &&
+      params?.[0] === input
       ? def.returnType
       : undefined;
+  }
   if (def.type !== 'Property') return undefined;
   if (def.valueNamespaceRestrictions?.includes('unreadable')) return undefined;
   return def.declaredType;

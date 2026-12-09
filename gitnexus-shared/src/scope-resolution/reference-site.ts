@@ -181,7 +181,9 @@ export interface ReferenceSite {
     /** A simple source operand whose declaration needs workspace lookup. */
     readonly lookup?: {
       readonly name: string;
-      readonly kind: 'value' | 'call';
+      readonly kind: 'value' | 'call' | 'sequence';
+      /** Static operand type for a source-dependent invocation or projection. */
+      readonly inputType?: string;
       readonly qualifier?: string;
       /** The expression's built-in type when no ordinary declaration shadows it. */
       readonly fallbackType?: string;

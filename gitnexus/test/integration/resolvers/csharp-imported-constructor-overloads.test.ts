@@ -284,3 +284,104 @@ public class Reject {
     expect(calls.outcomes).toContainEqual(expect.objectContaining({ callerId, detail }));
   });
 });
+
+describe('C# lexical values that shadow a field or the nameof operator', () => {
+  const ordinary = usePersistedMethodCalls({
+    'ShadowCases.cs': `using System.Linq;
+using static Lib.Types;
+using static Lib.Names;
+namespace Lib {
+    public static class Types {
+        public class Pick {
+            public string Tag;
+            public Pick(int value) { Tag = "int"; }
+            public Pick(string text) { Tag = "string"; }
+        }
+    }
+    public static class Names {
+        public static int @nameof(string arg) => 0;
+    }
+}
+namespace Client {
+    public class Shadows {
+        private string field = "s";
+        public string Deconstruction() { var (field, other) = (1, 2); return new Pick(field).Tag; }
+        public string Query() => (from field in new[] { 1 } select new Pick(field)).Single().Tag;
+        public string NameOf() => new Pick(nameof(field)).Tag;
+    }
+}`,
+  });
+  const custom = usePersistedMethodCalls({
+    'Controls.cs': `using static Lib.Shelf;
+using System.Linq;
+namespace Lib {
+    public static class Shelf {
+        public class Pick { public Pick(int x) { System.Console.WriteLine("int"); } public Pick(string x) { System.Console.WriteLine("string"); } }
+    }
+}
+namespace Custom {
+    public static class Changing {
+        public static R Select<R>(this int[] input, System.Func<string,R> f) => f("x");
+    }
+    public class CustomQuery {
+        public object Query() => from x in new[] { 1 } select new Pick(x);
+    }
+}
+namespace Other {
+    public class TupleCalls {
+        private string field = "text";
+        public object Before() { var (a, b) = (1, "x"); return new Pick(b); }
+        public object Constant() { var (a, b) = (1, 2); return new Pick(a); }
+    }
+}`,
+  });
+  const invalid = usePersistedMethodCalls({
+    'Controls.cs': `using static Lib.Shelf;
+namespace Lib {
+    public static class Shelf {
+        public class Pick { public Pick(int n) {} public Pick(string text) {} }
+        public static int @nameof(string arg) => 1;
+    }
+    public class C {
+        private int field = 1;
+        public object Name() => new Pick(nameof(field));
+        public object MissingSelect() => from x in new[] { 1 } select new Pick(x);
+        public object NoTarget() { var (x, y) = (1, null); return new Pick(y); }
+    }
+}`,
+  });
+
+  it.each(['Deconstruction', 'Query', 'NameOf'])(
+    'retains the integer constructor in %s',
+    (method) => {
+      expect(ordinary.targetsOf(`Method:ShadowCases.cs:Shadows.${method}#0`)).toEqual([
+        'Constructor:ShadowCases.cs:Pick.Pick#1~int',
+      ]);
+    },
+  );
+
+  it.each([
+    ['Before', 'string'],
+    ['Constant', 'int'],
+  ])('uses the selected tuple element in %s', (method, type) => {
+    expect(custom.targetsOf(`Method:Controls.cs:TupleCalls.${method}#0`)).toEqual([
+      `Constructor:Controls.cs:Pick.Pick#1~${type}`,
+    ]);
+  });
+
+  it('refuses to infer the range variable from a custom query operator', () => {
+    const callerId = 'Method:Controls.cs:CustomQuery.Query#0';
+    expect(custom.targetsOf(callerId)).toEqual([]);
+    expect(custom.outcomes).toContainEqual(
+      expect.objectContaining({ callerId, detail: 'unknown argument type' }),
+    );
+  });
+
+  it.each(['Name', 'MissingSelect', 'NoTarget'])('retains a refusal for %s', (method) => {
+    const callerId = `Method:Controls.cs:C.${method}#0`;
+    expect(invalid.targetsOf(callerId)).toEqual([]);
+    expect(invalid.outcomes).toContainEqual(
+      expect.objectContaining({ callerId, detail: 'unknown argument type' }),
+    );
+  });
+});
