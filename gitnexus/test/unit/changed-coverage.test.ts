@@ -213,10 +213,10 @@ it('reads selected reports inside the checkout and runner temp and rejects other
     'vitest.json',
     path.join(runner, 'evidence.json'),
   ];
-  const run = (args: string[], temp = runner) =>
+  const run = (args: string[], temp = runner, selected = 'true') =>
     spawnSync(process.execPath, [script, ...args], {
       cwd: checkout,
-      env: { ...env, CLI: 'true', WEB: 'true', CONFORMANCE: 'true', RUNNER_TEMP: temp },
+      env: { ...env, CLI: selected, WEB: selected, CONFORMANCE: selected, RUNNER_TEMP: temp },
       encoding: 'utf8',
     });
   expect(run(reports)).toMatchObject({ status: 0, stderr: '' });
@@ -229,8 +229,13 @@ it('reads selected reports inside the checkout and runner temp and rejects other
     const args = [...reports];
     args[index] = path.join(outside, file);
     expect(run(args)).toMatchObject({ status: 1, stderr: expect.stringContaining('outside') });
+    expect(run(args, runner, 'false')).toMatchObject({
+      status: 1,
+      stderr: expect.stringContaining('outside'),
+    });
   }
   expect(run(reports, '')).toMatchObject({ status: 1, stderr: expect.stringContaining('outside') });
+  expect(run(['a', 'b', 'c', 'd'], runner, 'false')).toMatchObject({ status: 0, stderr: '' });
   symlinkSync(outside, path.join(checkout, 'linked'), 'junction');
   expect(run(['linked/lcov.info', ...reports.slice(1)])).toMatchObject({
     status: 1,

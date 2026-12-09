@@ -11,7 +11,7 @@ function isInside(root, file) {
   );
 }
 
-function resolveReportPath(argument) {
+function resolveReportPath(argument, required = true) {
   const roots = [process.cwd()];
   if (process.env.RUNNER_TEMP) roots.push(path.resolve(process.env.RUNNER_TEMP));
   const file = path.resolve(argument);
@@ -19,7 +19,14 @@ function resolveReportPath(argument) {
     new Error(`Coverage report outside the checkout or RUNNER_TEMP: ${argument}`);
   if (!roots.some((root) => isInside(root, file))) throw outside();
   // A report or one of its parent directories may be a symlink.
-  const canonical = realpathSync.native(file);
+  let canonical;
+  try {
+    canonical = realpathSync.native(file);
+  } catch (error) {
+    // CI also passes artifact paths for packages that did not run.
+    if (!required && error.code === 'ENOENT') return;
+    throw error;
+  }
   if (!roots.some((root) => isInside(realpathSync.native(root), canonical))) throw outside();
   return canonical;
 }

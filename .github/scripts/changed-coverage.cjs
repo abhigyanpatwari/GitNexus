@@ -149,17 +149,27 @@ async function readReport(report, pkg, files) {
   if (record || !records) throw new Error(`Incomplete LCOV report: ${report}`);
 }
 
+async function readCoverageReports(files, args) {
+  const cli = process.env.CLI === 'true';
+  const web = process.env.WEB === 'true';
+  const conformance = cli && process.env.CONFORMANCE === 'true';
+  const lcovSelected = [cli, web];
+  // Selected reports are validated by their readers. An unused artifact may be absent.
+  for (const [index, argument] of args.entries()) {
+    if (!(lcovSelected[index] ?? conformance)) resolveReportPath(argument, false);
+  }
+  const [cliReport, webReport, baseline, ...evidence] = args;
+  if (cli) await readReport(cliReport, 'gitnexus', files);
+  if (conformance) {
+    if (!evidence.length) throw new Error('Conformance coverage evidence reports are required');
+    supplementConformanceCoverage(files, baseline, evidence);
+  }
+  if (web) await readReport(webReport, 'gitnexus-web', files);
+}
+
 async function main() {
   const files = changedSources();
-  if (process.env.CLI === 'true') {
-    await readReport(process.argv[2], 'gitnexus', files);
-    if (process.env.CONFORMANCE === 'true') {
-      const evidence = process.argv.slice(5);
-      if (!evidence.length) throw new Error('Conformance coverage evidence reports are required');
-      supplementConformanceCoverage(files, process.argv[4], evidence);
-    }
-  }
-  if (process.env.WEB === 'true') await readReport(process.argv[3], 'gitnexus-web', files);
+  await readCoverageReports(files, process.argv.slice(2));
   let changed = 0;
   let covered = 0;
   let coverable = 0;
