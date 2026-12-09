@@ -1,4 +1,5 @@
 import type { NullableConstraints } from './nullable-heritage.js';
+import { frameworkCollectionMember } from './constructor-collections.js';
 import { selectImportedConstructor } from './constructor-overload.js';
 import {
   declaredValueMembers,
@@ -185,6 +186,7 @@ export interface DirectiveSite {
   readonly scope: NameScope;
 }
 interface NameSpace {
+  readonly includeFrameworkCollections?: boolean;
   readonly local?: Compilation;
   readonly references: readonly Compilation[];
 }
@@ -193,6 +195,7 @@ interface BoundName {
   readonly space: NameSpace;
   /** An alias to a reserved keyword retains the framework type even beside an escaped source name. */
   readonly predefinedType?: string;
+  readonly frameworkCollection?: boolean;
   /** Absent for a namespace. Multiple declarations may form one partial type. */
   readonly types?: readonly SymbolDefinition[];
   readonly viaStaticImport?: boolean;
@@ -394,6 +397,8 @@ function member(space: NameSpace, path: string): BoundName | null | undefined {
   if (match) return match;
   if (space.local?.namespaces.has(path) || space.references.some((ref) => ref.namespaces.has(path)))
     return { path, space };
+  const framework = space.includeFrameworkCollections && frameworkCollectionMember(path);
+  if (framework) return { path, space, frameworkCollection: framework === 'type' };
   return undefined;
 }
 
@@ -649,7 +654,11 @@ class CsharpConstructorNames {
     return this.compilations.get(owner)?.globals ?? [];
   }
 
-  directiveTarget(site: DirectiveSite, owner: Project): BoundName | null | undefined {
+  directiveTarget(
+    site: DirectiveSite,
+    owner: Project,
+    space?: NameSpace,
+  ): BoundName | null | undefined {
     const { directive, scope } = site;
     if (directive.kind !== 'alias' && directive.kind !== 'namespace') return undefined;
     if (directive.externalAlias)
@@ -657,7 +666,7 @@ class CsharpConstructorNames {
     const raw = directive.writtenTarget ?? directive.targetRaw;
     if (directive.kind === 'alias' && isCsharpReservedTypeKeyword(raw))
       return { path: raw, space: this.space(owner), predefinedType: raw };
-    return this.lookup(raw, scope, owner, true);
+    return this.lookup(raw, scope, owner, true, undefined, space);
   }
 
   /**
@@ -1113,8 +1122,16 @@ class CsharpConstructorNames {
 
   private conversionType(spelling: string, location?: ArgumentLocation): BoundName | undefined {
     if (!location) return undefined;
-    const type = this.lookup(spelling, location.start, location.owner, false, location.access);
-    return type?.types && typeAccessible(type, location.access) ? type : undefined;
+    const space = { ...this.space(location.owner), includeFrameworkCollections: true };
+    const type = this.lookup(
+      spelling,
+      location.start,
+      location.owner,
+      false,
+      location.access,
+      space,
+    );
+    return type && typeAccessible(type, location.access) ? type : undefined;
   }
 
   private closedConversionType(
@@ -1494,6 +1511,10 @@ class CsharpConstructorNames {
         const type = this.isValueTypeArgument(name, site, 0);
         return typeof type !== 'string' && type.identity === name;
       },
+      collectionTypeOf: (name, formalOwner) => {
+        const type = this.conversionType(name, location(name, formalOwner));
+        return type?.frameworkCollection ? type.path : undefined;
+      },
       typeOf: (name, formalOwner) => {
         const type = this.conversionType(name, location(name, formalOwner));
         return type && !type.path.includes('`') ? type.types : undefined;
@@ -1537,11 +1558,11 @@ class CsharpConstructorNames {
     owner: Project,
     insideDirective = false,
     access?: AccessSite,
+    space = this.space(owner),
   ): BoundName | null | undefined {
     const written = writtenCsharpTypePath(raw);
     const { alias, rooted, path } = written;
     const [head, ...rest] = path.split('.');
-    const space = this.space(owner);
     if (rooted)
       return bindTypeArguments(
         descend({ path: '', space }, [head, ...rest]),
@@ -1590,21 +1611,31 @@ class CsharpConstructorNames {
   private viaAlias(
     aliases: readonly DirectiveSite[],
     direct: BoundName | null | undefined,
-    { alias, head, rest, owner }: Query,
+    { alias, head, rest, owner, space }: Query,
   ): BoundName | null | undefined {
     if (aliases.length !== 1 || direct !== undefined) return null;
-    const target = this.directiveTarget(aliases[0], owner);
-    if (alias !== undefined && (target?.types || target?.predefinedType)) return null;
+    const target = this.directiveTarget(aliases[0], owner, space);
+    if (
+      alias !== undefined &&
+      (target?.types || target?.predefinedType || target?.frameworkCollection)
+    )
+      return null;
     return descend(target, alias === undefined ? rest : [head, ...rest]);
   }
 
-  private importedType(site: DirectiveSite, { head, owner }: Query): BoundName | null | undefined {
+  private importedType(
+    site: DirectiveSite,
+    { head, owner, space }: Query,
+  ): BoundName | null | undefined {
     if (site.directive.kind !== 'namespace') return undefined;
-    const target = this.directiveTarget(site, owner);
-    if (!target || Boolean(target.types) !== Boolean(site.directive.importsMembers))
+    const target = this.directiveTarget(site, owner, space);
+    if (
+      !target ||
+      Boolean(target.types || target.frameworkCollection) !== Boolean(site.directive.importsMembers)
+    )
       return undefined;
     const type = descend(target, [head]);
-    if (!type?.types) return type === null ? null : undefined;
+    if (!type?.types && !type?.frameworkCollection) return type === null ? null : undefined;
     return { ...type, viaStaticImport: site.directive.importsMembers };
   }
 
@@ -1631,6 +1662,8 @@ class CsharpConstructorNames {
   }
 
   private sameImport(a: BoundName, b: BoundName, owner: Project, access?: AccessSite): boolean {
+    if (a.frameworkCollection || b.frameworkCollection)
+      return a.frameworkCollection === b.frameworkCollection && a.path === b.path;
     return sameConstruction(a, b, (arg, app) => {
       if (!access) return undefined;
       const domain = this.accessAt(app.scope, owner, access.call);

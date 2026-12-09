@@ -17,6 +17,7 @@ import {
   type Match,
   type Operand,
 } from './constructor-conversions.js';
+import { spanConversionPreference } from './constructor-collections.js';
 import { csharpArraySuffix, csharpParameterMode } from './heritage-type-shape.js';
 import { canonicalName } from './identifiers.js';
 
@@ -184,6 +185,8 @@ function conversionPreference(
     if (actual.identity === left.identity) return 1;
     if (actual.identity === right.identity) return -1;
   }
+  const spanPreference = spanConversionPreference(actual, left, right);
+  if (spanPreference !== undefined) return spanPreference;
   if (betterTarget(left, right, conversions)) return 1;
   return betterTarget(right, left, conversions) ? -1 : 0;
 }

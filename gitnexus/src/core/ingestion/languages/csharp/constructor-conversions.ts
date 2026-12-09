@@ -4,12 +4,23 @@ import type {
   ConstructorArgumentValue,
   ConstructorValueLookup,
 } from './constructor-value-names.js';
+import {
+  collectionConversion,
+  collectionOperand,
+  isSpanType,
+  type CollectionType,
+} from './constructor-collections.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { hasImplicitNumericConversion } from './conversion-rank.js';
 import { csharpArraySuffix, csharpTupleElementTypes } from './heritage-type-shape.js';
 import { csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
 
 export interface ConstructorTypeContext {
   readonly substitutions: ReadonlyMap<string, string>;
+  readonly collectionTypeOf?: (
+    spelling: string,
+    formalOwner?: SymbolDefinition,
+  ) => string | undefined;
   readonly isBuiltinType?: (spelling: string) => boolean;
   readonly argumentValue?: (lookup: ConstructorValueLookup) => ConstructorArgumentValue | undefined;
   readonly closedTypeOf?: (
@@ -43,6 +54,7 @@ export interface Operand {
   readonly underlying?: Operand;
   readonly element?: Operand;
   readonly rank?: string;
+  readonly collection?: CollectionType;
   readonly tuple?: readonly Operand[];
 }
 
@@ -105,7 +117,12 @@ function nominal(name: string, types: ConstructorTypeContext, owner?: SymbolDefi
   const system = csharpSystemKeyword(name.replace(/^global::/u, ''));
   if (system) return builtin(system);
   if (name === 'nint' || name === 'nuint') return builtin(name);
-  return { name, category: 'unknown' };
+  const path = types.collectionTypeOf?.(name, owner);
+  if (!path) return { name, category: 'unknown' };
+  const open = name.indexOf('<');
+  const args = open >= 0 ? typeApplicationArguments(name.slice(open)) : undefined;
+  const item = path.endsWith('`1') ? constructorOperand(args?.[0] ?? '', types, owner) : undefined;
+  return collectionOperand(name, { path, item });
 }
 
 function tupleOperand(
@@ -271,9 +288,14 @@ export function standardConversion(
   if (from.identity !== undefined && from.identity === to.identity) return 'applicable';
   if (from.name === 'default') return 'applicable';
   if (from.name === 'null')
-    return to.category === 'reference' || to.underlying ? 'applicable' : 'inapplicable';
+    return to.category === 'reference' || to.underlying || isSpanType(to)
+      ? 'applicable'
+      : 'inapplicable';
   if (to.name === 'object') return from.category === 'ref-like' ? 'inapplicable' : 'applicable';
-  return valueConversion(from, to, context, constant);
+  return (
+    collectionConversion(from, to, (a, b) => standardConversion(a, b, context)) ??
+    valueConversion(from, to, context, constant)
+  );
 }
 
 const operatorsByScope = new WeakMap<ScopeResolutionIndexes, Map<string, SymbolDefinition[]>>();
