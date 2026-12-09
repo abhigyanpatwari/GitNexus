@@ -239,3 +239,48 @@ namespace Shadow {
     ]);
   });
 });
+
+describe('C# constructor refusal reasons with inaccessible and variadic candidates', () => {
+  const calls = usePersistedMethodCalls({
+    'Cases.cs': `using static Lib.Shelf;
+namespace Lib;
+public static class Shelf {
+    public class Tie {
+        private Tie(bool value, byte tag = 0) {}
+        private Tie(bool value, short tag = 0) {}
+    }
+    public class Hidden {
+        private Hidden(int value) {}
+        public Hidden(int a, int b, int c, int d) {}
+    }
+    public class ArrayArgs { public ArrayArgs(params int[] values) {} }
+    public record Arrays(params string[] values) {
+        public Arrays(params int[] values) : this(default(string[])) {}
+    }
+    public record Pos(string value, byte tag = 0) {
+        public Pos(string value, short tag = 0) : this(value, (byte)0) {}
+    }
+}
+public class Reject {
+    public object NoVisibleCount() => new Tie(true);
+    public object HiddenWrongType() => new Hidden("text");
+    public object HiddenExact() => new Hidden(1);
+    public object ClosedTail() => new ArrayArgs(values: 1, 2, 3);
+    public object RecordNull() => new Pos(null);
+    public object AmbiguousArrays() => new Arrays(null);
+}`,
+  });
+
+  it.each([
+    ['NoVisibleCount', 'constructor argument count'],
+    ['HiddenWrongType', 'constructor argument count'],
+    ['HiddenExact', 'inaccessible constructor'],
+    ['ClosedTail', 'constructor argument count'],
+    ['RecordNull', 'inaccessible constructor'],
+    ['AmbiguousArrays', 'ambiguous constructor overload'],
+  ])('records the applicable refusal for %s', (method, detail) => {
+    const callerId = `Method:Cases.cs:Reject.${method}#0`;
+    expect(calls.targetsOf(callerId)).toEqual([]);
+    expect(calls.outcomes).toContainEqual(expect.objectContaining({ callerId, detail }));
+  });
+});

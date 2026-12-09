@@ -305,29 +305,61 @@ function recordCopy(
   };
 }
 
+function acceptsArgumentCount(def: SymbolDefinition, args: readonly Argument[]): boolean {
+  const names = def.parameterNames;
+  if (!variadic(def) || !names || args.length <= names.length) return true;
+  const tail = names.at(-1);
+  const named = args.findIndex((arg) => arg.name && canonicalName(arg.name) === tail);
+  return named < 0 || !args.slice(named + 1).some((arg) => !arg.name);
+}
+
+interface CopyConstructor {
+  readonly candidate?: Candidate;
+  readonly accessible: boolean;
+}
+
+function chooseAccessible(
+  candidates: readonly Candidate[],
+  args: readonly Argument[],
+  conversions: ConversionContext,
+  copy?: CopyConstructor,
+): ReceiverMemberResolution {
+  const result = selectApplicable(candidates, args, conversions);
+  // When every visible alternative needs optional arguments, the inaccessible
+  // copy constructor supplies the exact-arity diagnostic on a failed lookup.
+  if (
+    result.kind === 'ambiguous' &&
+    copy?.candidate?.match === 'applicable' &&
+    !copy.accessible &&
+    candidates.every((c) => c.omitted > 0)
+  )
+    return constructorRefusal('inaccessible constructor', [copy.candidate.definition]);
+  return result;
+}
+
 function chooseConstructor(
   candidates: readonly SymbolDefinition[],
   args: readonly Argument[],
   conversions: ConversionContext,
   parts: readonly SymbolDefinition[],
   access: ConstructorAccess,
-  copy: Candidate | undefined,
+  copy?: CopyConstructor,
 ): ReceiverMemberResolution {
-  const viable = candidates.flatMap((def) => applicability(def, args, conversions) ?? []);
-  const accessible = viable.filter((c) =>
-    accessibleDeclaration([c.definition], parts, access, true),
+  const visible = new Set(
+    candidates.filter((def) => accessibleDeclaration([def], parts, access, true)),
   );
-  if (copy && parts.some((part) => access.enclosing.has(part.nodeId))) accessible.push(copy);
-  if (accessible.length) {
-    const choice = selectApplicable(accessible, args, conversions);
-    if (choice.kind !== 'ambiguous' || !copy || accessible.includes(copy)) return choice;
+  const viable = candidates.flatMap((def) => applicability(def, args, conversions) ?? []);
+  const accessible = viable.filter((c) => visible.has(c.definition));
+  if (copy?.candidate) {
+    viable.push(copy.candidate);
+    if (copy.accessible) accessible.push(copy.candidate);
   }
-  if (copy) viable.push(copy);
-  if (viable.length)
-    return constructorRefusal(
-      'inaccessible constructor',
-      viable.map((c) => c.definition),
-    );
+  if (accessible.length) return chooseAccessible(accessible, args, conversions, copy);
+  const hidden = selectApplicable(viable, args, conversions);
+  if (hidden.kind === 'resolved')
+    return constructorRefusal('inaccessible constructor', [hidden.definition]);
+  if (!copy?.accessible && ![...visible].some((def) => acceptsArgumentCount(def, args)))
+    return constructorRefusal('constructor argument count', candidates);
   return constructorRefusal('constructor argument types', candidates);
 }
 
@@ -360,13 +392,16 @@ export function selectImportedConstructor(
   }
   const conversions = { ...context, scopes: call.scopes };
   const copy = hasCopyForm
-    ? recordCopy(
-        record,
-        call.site.rawQualifiedName ?? call.site.name,
-        candidates,
-        args[0],
-        conversions,
-      )
+    ? {
+        candidate: recordCopy(
+          record,
+          call.site.rawQualifiedName ?? call.site.name,
+          candidates,
+          args[0],
+          conversions,
+        ),
+        accessible: parts.some((part) => access.enclosing.has(part.nodeId)),
+      }
     : undefined;
   return chooseConstructor(candidates, args, conversions, parts, access, copy);
 }
