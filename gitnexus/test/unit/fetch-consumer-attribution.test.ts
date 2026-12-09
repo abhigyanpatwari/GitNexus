@@ -128,7 +128,10 @@ describe('FETCHES consumer attribution (#3644)', () => {
 
       processNextjsFetchRoutes(graph, [written, based], routes);
 
-      expect(reasons(graph).every((reason) => reason.includes('|fetches:2'))).toBe(true);
+      // `GET /repos` and `POST /repos` as written, `POST /api/repos` under the base.
+      const edges = reasons(graph);
+      expect(edges).toHaveLength(3);
+      expect(edges.filter((reason) => reason.includes('|fetches:2'))).toHaveLength(3);
     });
   });
 
