@@ -28,7 +28,9 @@ const calls: Record<string, Call[]> = {
       'Interface',
     ].map((caller): Call => [caller, 'Choose', 'Calls.cs:Calls.Choose#1~string']),
     ['Dynamic', 'Choose'],
+    ['Dynamic', 'Read'],
     ['Constrained', 'Choose'],
+    ['Constrained', 'Read'],
     ['Span', 'Choose', 'Calls.cs:Calls.Choose#1~string'],
     ['Span', 'SpanItems', 'Calls.cs:Source.SpanItems'],
     ['Object', 'Objects', 'Calls.cs:Source.Objects'],
@@ -48,6 +50,12 @@ const calls: Record<string, Call[]> = {
       'AliasDistinct',
       'ConstructedDistinct',
     ].map((caller): Call => [caller, 'Pick', 'Catalogue.cs:Api.Pick#1~object']),
+  ],
+  'receiver-scope': [
+    ['NamedDynamic', 'Read', 'Names.cs:dynamic.Read#0'],
+    ['NamedType', 'Read', 'Names.cs:T.Read#0'],
+    ['LateBound', 'Read'],
+    ['Open', 'Read'],
   ],
   extension: ['Expanded', 'Normal', 'Zero', 'NamedArray', 'NamedScalar'].map((caller) => [
     caller,
@@ -103,6 +111,8 @@ const calls: Record<string, Call[]> = {
 describe.each(Object.entries(calls))('C# %s member and list arguments', (fixture, expected) => {
   let edges: ReturnType<typeof getRelationships>;
   let methods: string[];
+  let outcomes: Awaited<ReturnType<typeof runPipelineFromRepo>>['resolutionOutcomes'];
+  let callers: { name: string; path: string; start: number; end: number }[];
   beforeAll(async () => {
     const result = await runPipelineFromRepo(
       path.resolve(FIXTURES, '../csharp-member-params', fixture),
@@ -110,12 +120,38 @@ describe.each(Object.entries(calls))('C# %s member and list arguments', (fixture
     );
     edges = getRelationships(result, 'CALLS');
     methods = getNodesByLabel(result, 'Method');
+    outcomes = result.resolutionOutcomes;
+    callers = [...result.graph.iterNodes()]
+      .filter((node) => node.label === 'Method')
+      .map(({ properties }) => ({
+        name: properties.name,
+        path: properties.filePath,
+        start: properties.startLine! + 1,
+        end: properties.endLine! + 1,
+      }));
   });
   it.each(expected)('%s calls %s', (caller, method, target) => {
     expect(methods).toContain(caller);
     expect(methods).toContain(method);
     const targets = edges.filter((e) => e.source === caller && e.target === method);
     expect(targets.map((e) => e.rel.targetId)).toEqual(target ? ['Method:' + target] : []);
+    if (!target) {
+      const ranges = callers.filter((node) => node.name === caller);
+      expect(
+        outcomes?.some(
+          (outcome) =>
+            outcome.kind === 'suppressed' &&
+            outcome.name === method &&
+            outcome.siteKind === 'call' &&
+            ranges.some(
+              ({ path, start, end }) =>
+                outcome.filePath === path &&
+                outcome.range.startLine >= start &&
+                outcome.range.endLine <= end,
+            ),
+        ),
+      ).toBe(true);
+    }
   });
 });
 

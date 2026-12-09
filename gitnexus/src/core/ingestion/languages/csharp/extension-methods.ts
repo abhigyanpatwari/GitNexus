@@ -308,8 +308,19 @@ function extensionTable(scopes: ScopeResolutionIndexes): ExtensionTable {
 export const selectCsharpExtensionReceiver: NonNullable<
   ScopeResolver['selectReceiverTypeOwner']
 > = (ref, site, scopes) => {
+  if (site.kind !== 'call') return undefined;
   const actual = ref.declaredSpelling ?? ref.rawName;
-  if (site.kind !== 'call' || !isCsharpReservedTypeKeyword(actual)) return undefined;
+  const names = invocationTypeNames(scopes);
+  const scope = ref.declaredAtScope;
+  const path = scopes.scopeTree.getScope(scope)?.filePath;
+  // An open receiver has no concrete owner. A workspace type of the same
+  // name cannot supply the call, even when it is the only name match.
+  if (path && names?.typeParameterAt(path, scope, actual)) return null;
+  if (actual === 'dynamic') {
+    const owner = findEnclosingClassDef(scope, scopes);
+    if (owner && names?.predefinedKeyword(owner, actual) === 'dynamic') return null;
+  }
+  if (!isCsharpReservedTypeKeyword(actual)) return undefined;
   const candidates = extensionTable(scopes).get(site.name);
   const mismatched = candidates?.every(
     ({ spelling }) =>
