@@ -225,10 +225,10 @@ export function ordinaryArgumentRefusal(
   );
   const partial = resolvePartialThis(owner, methods, site, scopes, verdicts);
   if (partial) return partial;
-  if (verdicts.includes(undefined) || verdicts.includes('yes')) return undefined;
-  if (verdicts.filter((fit) => fit === 'unknown').length > 1) return undefined;
-  if (invocationHierarchy(owner, scopes).incomplete) return undefined;
-  const uncertain = verdicts.includes('unknown');
+  if (verdicts.some((fit) => fit === undefined || fit === 'yes')) return undefined;
+  const unknownCount = verdicts.filter((fit) => fit === 'unknown').length;
+  if (unknownCount > 1 || invocationHierarchy(owner, scopes).incomplete) return undefined;
+  const uncertain = unknownCount === 1;
   return {
     kind: uncertain ? 'unknown' : 'inapplicable',
     detail: uncertain ? 'csharp-argument-conversion-unproven' : 'incompatible-argument',

@@ -273,7 +273,8 @@ function narrowByArgumentTypes(
     return true;
   });
   if (!unknownParameterMatches.length) return result;
-  return candidates.filter((d) => result.includes(d) || unknownParameterMatches.includes(d));
+  const viable = new Set([...result, ...unknownParameterMatches]);
+  return candidates.filter((candidate) => viable.has(candidate));
 }
 
 /** Exact spelling wins unless several erased matches need their declared

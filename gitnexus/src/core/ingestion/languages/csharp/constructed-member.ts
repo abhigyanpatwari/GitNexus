@@ -66,6 +66,10 @@ interface KnownTypeArgument {
   kind: 'reference' | 'value' | 'nullable';
 }
 
+function valueArgument(identity: string, nullable: boolean): KnownTypeArgument {
+  return nullable ? { identity: identity + '?', kind: 'nullable' } : { identity, kind: 'value' };
+}
+
 function knownTypeArgument(
   raw: string,
   scope: ScopeId,
@@ -75,8 +79,7 @@ function knownTypeArgument(
   const type = nullable ? raw.slice(0, -1) : raw;
   if (type === 'void') return undefined;
   if (type === 'object' || type === 'string') return { identity: type, kind: 'reference' };
-  if (isCsharpReservedTypeKeyword(type))
-    return { identity: raw, kind: nullable ? 'nullable' : 'value' };
+  if (isCsharpReservedTypeKeyword(type)) return valueArgument(type, nullable);
   return sourceTypeArgument(type, nullable, scope, scopes);
 }
 
@@ -88,7 +91,8 @@ function sourceTypeArgument(
 ): KnownTypeArgument | undefined {
   const file = scopes.scopeTree.getScope(scope)?.filePath;
   const names = invocationTypeNames(scopes);
-  if (!file || !names || names.typeParameterAt(file, scope, type)) return undefined;
+  if (!file || !names) return undefined;
+  if (names.typeParameterAt(file, scope, type)) return undefined;
   const parts = names.sourcePartsAt(file, scope, type);
   if (parts?.length !== 1) return undefined;
   const def = parts[0];
@@ -102,8 +106,7 @@ function sourceTypeArgument(
     return undefined;
   const value = valueTypeOf(def, scopes);
   if (value === 'ref') return undefined;
-  if (value === 'boxable' || def.type === 'Enum')
-    return { identity: def.nodeId + (nullable ? '?' : ''), kind: nullable ? 'nullable' : 'value' };
+  if (value === 'boxable' || def.type === 'Enum') return valueArgument(def.nodeId, nullable);
   return { identity: def.nodeId, kind: 'reference' };
 }
 
@@ -118,7 +121,8 @@ function constraintFit(
     ) ?? -1;
   const type = args[index];
   if (!type) return 'unknown';
-  return type.kind === (clause.endsWith(':class') ? 'reference' : 'value') ? 'yes' : 'no';
+  const requiredKind = clause.endsWith(':class') ? 'reference' : 'value';
+  return type.kind === requiredKind ? 'yes' : 'no';
 }
 
 function receiverConstraints(receiver: ConstructedReceiver, scopes: ScopeResolutionIndexes): Fit {
@@ -128,14 +132,16 @@ function receiverConstraints(receiver: ConstructedReceiver, scopes: ScopeResolut
     if (!type) return 'unknown';
     args.push(type);
   }
-  const fits = receiver.parts.flatMap(
-    (part) =>
-      invocationFacts(part, scopes)?.constraints?.map((c) => constraintFit(c, part, args)) ?? [
-        'unknown' as const,
-      ],
+  const fits = new Set(
+    receiver.parts.flatMap(
+      (part) =>
+        invocationFacts(part, scopes)?.constraints?.map((c) => constraintFit(c, part, args)) ?? [
+          'unknown' as const,
+        ],
+    ),
   );
-  if (fits.includes('no')) return 'no';
-  return fits.includes('unknown') ? 'unknown' : 'yes';
+  if (fits.has('no')) return 'no';
+  return fits.has('unknown') ? 'unknown' : 'yes';
 }
 
 /** A failed type constraint invalidates the receiver before overload, delegate
