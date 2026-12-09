@@ -494,6 +494,47 @@ describe('barrier values observed by the recorder (#4424)', () => {
     },
   );
 
+  // A request whose members hold objects at several depths, for validated `data.host` values.
+  const nestedRequest = () => ({
+    body: { host: 'good' },
+    list: [{ host: 'good' }, { host: 'good' }],
+    grid: [[{ host: 'good' }]],
+    query: changed,
+    other: { host: 'other', items: [{ host: 'other' }] },
+  });
+  const dataHostMech = {
+    ...recorder,
+    sources: [{ ...MECH.sources[0], objects: ['data'], properties: ['host'] }],
+  };
+  function checkNested(setup: string, between: string, result: typeof warning) {
+    check(
+      `${setup} if (!isValidText(data.host)) return; ${between} record(data.host);`,
+      nestedRequest,
+      result,
+      { mech: dataHostMech, flag: true },
+    );
+  }
+
+  // `{ ...req }` is a new object, but its `body` slot holds the same object as `req.body`.
+  it.each([
+    ['a spread of the container', 'touch({ ...req });', warning],
+    ['a spread inside a nested literal', 'touch({ wrap: { ...req } });', warning],
+    ['a spread of a conditional container', 'touch({ ...(flag ? req : req.other) });', warning],
+    ['a spread of the checked object', 'touch({ ...data });', safe],
+    ['a spread of another member', 'touch({ ...req.other });', safe],
+    ['a spread of a fresh literal', 'touch({ ...{ n: 1 } });', safe],
+    [
+      'a copy whose slot is replaced',
+      'const copy = { ...req }; copy.body = { host: req.query };',
+      safe,
+    ],
+  ] as const)(
+    'checks the object a call can reach through %s (#4424)',
+    (_label, between, result) => {
+      checkNested('const data = req.body;', between, result);
+    },
+  );
+
   it.each([
     ['', '[req.body] = [req.query];'],
     ['', 'req[ "body" ] = req.query;'],

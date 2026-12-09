@@ -156,6 +156,34 @@ function aliasesSubject(
   return sharesValue(valueOrigins(origins, checked, [subject.subjectProperty]), owner, true);
 }
 
+/** Slot levels below an `inside` write's object that are followed for objects it can reach. */
+const INSIDE_DEPTH = 2;
+
+/**
+ * Whether a write below an object can change the checked holder: the holder is that
+ * object or lies below it, as reached through the object itself or the values in its
+ * slots. A slot level is not a write to its object's own slot, so a checked member
+ * read straight off the container is not changed by it.
+ */
+function reachesHolder(
+  origins: AliasOrigins,
+  key: string,
+  subject: CheckedMember,
+  write: BarrierWrite,
+): boolean {
+  const holder = valueOrigins(
+    origins,
+    useKey(subject.controllerBlock, subject.statementIndex, subject.subjectBinding),
+    [],
+  );
+  let path: BarrierPath = [write.property ?? null, ...(write.tail ?? [])];
+  for (let depth = 0; depth <= INSIDE_DEPTH; depth++) {
+    if (sharesValue(valueOrigins(origins, key, path), holder, true)) return true;
+    path = [...path, null];
+  }
+  return false;
+}
+
 export function blockWritesCheckedMember(
   cfg: FunctionCfg,
   defUse: FunctionDefUse,
@@ -174,6 +202,13 @@ export function blockWritesCheckedMember(
     if (
       writes?.some((write) => {
         if (write.end >= cutoff) return false;
+        if (write.inside)
+          return reachesHolder(
+            aliasOrigins(cfg, defUse),
+            useKey(block, i, write.binding),
+            subject,
+            write,
+          );
         if (
           write.binding === subject.subjectBinding &&
           (write.property === undefined || write.property === subject.subjectProperty)

@@ -69,7 +69,8 @@ function validWrite(
     validBinding(write.binding) &&
     endsInSpan(write.end, span) &&
     (write.property === undefined || typeof write.property === 'string') &&
-    (write.tail === undefined || validPath(write.tail))
+    (write.tail === undefined || validPath(write.tail)) &&
+    (write.inside === undefined || write.inside === true)
   );
 }
 

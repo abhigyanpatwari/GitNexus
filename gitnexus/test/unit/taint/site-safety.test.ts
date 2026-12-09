@@ -127,6 +127,23 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
     expect(hasTaintSafeSites(cfg)).toBe(false);
   });
 
+  it.each([
+    [true, true],
+    [1, false],
+    ['yes', false],
+  ])('accepts only `true` as the inside flag of a harvested write (%j)', (flag, expected) => {
+    const cfg = cfgOf(
+      'function f(req) { if (!isValidText(req.body)) return; mutate({ ...req }); }',
+    );
+    const writes = cfg.blocks
+      .flatMap((block) => block.statements ?? [])
+      .flatMap((statement) => statement.refinement?.barrier?.writes ?? []);
+    const inside = writes.filter((write) => write.inside);
+    expect(inside.length).toBeGreaterThan(0);
+    for (const write of inside) Object.assign(write, { inside: flag });
+    expect(hasTaintSafeSites(cfg)).toBe(expected);
+  });
+
   describe('barrier offsets outside the owning statement', () => {
     const statementText = 'mutate(req.body);';
     const source = `function f(req) { if (!isValidText(req.body)) return; ${statementText} exec(req.body); }`;

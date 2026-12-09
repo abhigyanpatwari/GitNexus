@@ -89,7 +89,8 @@ function* argumentsInOrder(args: SyntaxNode[]): Generator<SyntaxNode> {
   }
 }
 
-type RecordWrite = (target: SyntaxNode, property?: string | null) => void;
+/** Record a write below `target`: `slots` extend its path; `inside` writes reach anything below it. */
+type RecordWrite = (target: SyntaxNode, slots?: BarrierPath, inside?: boolean) => void;
 
 function assignedKeys(source: SyntaxNode, operands: Operands): string[] | undefined {
   if (source.type !== 'object') return undefined;
@@ -110,54 +111,68 @@ function assignWrites(args: Generator<SyntaxNode>, operands: Operands, add: Reco
   for (const source of args) {
     const keys = assignedKeys(source, operands);
     if (!keys) {
-      add(target, null);
+      add(target, [null]);
       return;
     }
-    for (const property of keys) add(target, property);
+    for (const property of keys) add(target, [property]);
   }
 }
 
 const SHORT_CIRCUIT_OPERATORS = new Set(['||', '&&', '??']);
 
+/** An operand an argument hands to the callee. A copied one reaches the callee as a shallow copy. */
+interface PassedOperand {
+  node: SyntaxNode;
+  copied: boolean;
+}
+
 /**
  * The bindings and member paths an argument hands to the callee BY REFERENCE: the
  * operand itself, a spread operand, and either side of a conditional or
  * short-circuit expression. A fresh container (`{ ...a }`, `{ k: a }`, `[a]`) is a
- * new object, but its slots hold the operands themselves, so each slot value counts;
- * a spread inside an object literal copies slots that may be shared objects and is not
- * followed. A call result hands over a new object, never the operand's own.
+ * new object, but its slots hold the operands themselves, so each slot value counts.
+ * A spread inside a literal copies the operand's slots: the copy is new, the values
+ * in those slots are not. A call result hands over a new object, never the operand's own.
  */
-function passedOperands(arg: SyntaxNode | null): SyntaxNode[] {
+function passedOperands(arg: SyntaxNode | null): PassedOperand[] {
+  const out: PassedOperand[] = [];
+  collectPassed(arg, false, out);
+  return out;
+}
+
+function collectPassed(arg: SyntaxNode | null, copied: boolean, out: PassedOperand[]): void {
   const value = unwrap(arg);
   switch (value?.type) {
     case 'identifier':
     case 'member_expression':
     case 'subscript_expression':
-      return [value];
+      out.push({ node: value, copied });
+      break;
     case 'spread_element':
-      return passedOperands(value.namedChild(0));
+      collectPassed(value.namedChild(0), copied, out);
+      break;
     case 'object':
-      return value.namedChildren.flatMap((entry) => {
-        if (entry.type === 'pair') return passedOperands(entry.childForFieldName('value'));
-        return entry.type === 'shorthand_property_identifier' ? [entry] : [];
-      });
+      for (const entry of value.namedChildren) collectObjectEntry(entry, out);
+      break;
     case 'array':
-      return value.namedChildren.flatMap(passedOperands);
+      for (const element of value.namedChildren) collectPassed(element, false, out);
+      break;
     case 'ternary_expression':
-      return [
-        ...passedOperands(value.childForFieldName('consequence')),
-        ...passedOperands(value.childForFieldName('alternative')),
-      ];
+      collectPassed(value.childForFieldName('consequence'), copied, out);
+      collectPassed(value.childForFieldName('alternative'), copied, out);
+      break;
     case 'binary_expression':
-      return SHORT_CIRCUIT_OPERATORS.has(value.childForFieldName('operator')?.type ?? '')
-        ? [
-            ...passedOperands(value.childForFieldName('left')),
-            ...passedOperands(value.childForFieldName('right')),
-          ]
-        : [];
-    default:
-      return [];
+      if (SHORT_CIRCUIT_OPERATORS.has(value.childForFieldName('operator')?.type ?? '')) {
+        collectPassed(value.childForFieldName('left'), copied, out);
+        collectPassed(value.childForFieldName('right'), copied, out);
+      }
   }
+}
+
+function collectObjectEntry(entry: SyntaxNode, out: PassedOperand[]): void {
+  if (entry.type === 'pair') collectPassed(entry.childForFieldName('value'), false, out);
+  else if (entry.type === 'shorthand_property_identifier') out.push({ node: entry, copied: false });
+  else if (entry.type === 'spread_element') collectPassed(entry.namedChild(0), true, out);
 }
 
 function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): void {
@@ -179,9 +194,15 @@ function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): voi
       return;
     }
   }
-  if (receiver) add(receiver, null);
+  if (receiver) add(receiver, [null]);
   // A callee may mutate any object it is handed, so record every one it may receive.
-  for (const arg of args) for (const operand of passedOperands(arg)) add(operand, null);
+  for (const arg of args) {
+    for (const { node: operand, copied } of passedOperands(arg)) {
+      // The callee changes a slot of the copy, not of the operand: only what lies below it is shared.
+      if (copied) add(operand, [null], true);
+      else add(operand, [null]);
+    }
+  }
 }
 
 function bindPatternAliases(
@@ -375,15 +396,16 @@ export function readBarrierEffects(
   const writes: BarrierWrite[] = [];
   function visit(node: SyntaxNode): void {
     if (operands.opaque(node)) return;
-    const add: RecordWrite = (target, property) => {
+    const add: RecordWrite = (target, slots = [], inside = false) => {
       const ref = targetOf(target, operands);
       if (!ref) return;
-      const path = property === undefined ? ref.path : [...ref.path, property];
+      const path = [...ref.path, ...slots];
       const [first, ...tail] = path;
       writes.push({
         binding: ref.binding,
         ...(typeof first === 'string' && { property: first }),
         ...(tail.length && { tail }),
+        ...(inside && { inside: true as const }),
         end: node.endIndex,
       });
     };

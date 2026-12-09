@@ -18,6 +18,12 @@ export interface BarrierWrite {
   readonly property?: string;
   /** Further slots down to the actual write. A dynamic subscript is null. */
   readonly tail?: BarrierPath;
+  /**
+   * Not a write to the named slot but to anything reachable below the object it
+   * holds, such as a callee mutating through a shallow copy of a container. The
+   * path always names at least one slot.
+   */
+  readonly inside?: true;
   readonly end: number;
 }
 
