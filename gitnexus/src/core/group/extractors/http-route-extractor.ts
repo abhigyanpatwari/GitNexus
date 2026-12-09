@@ -428,7 +428,7 @@ function restoreConsumerParamSentinel(pathOnly: string): string {
 }
 
 /** Canonicalize a consumer URL after `stripLeadingTemplatePrefix`. */
-function normalizeConsumerPath(url: string): string | null {
+export function normalizeConsumerPath(url: string): string | null {
   const stripped = stripLeadingTemplatePrefix(url.trim());
   if (stripped === null) return null;
   const withExpressions = stripped.replace(/\$\{[^}]+\}/g, CONSUMER_PARAM_SENTINEL).trim();

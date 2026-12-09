@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import { compareCodeUnits } from '../../../../../src/lib/utils.js';
+import { normalizeConsumerPath } from '../../../../../dist/core/group/extractors/http-route-extractor.js';
 import { extractHttpContracts } from '../http-consumer-fixture.js';
 
 describe('Java imperative HTTP consumer constant and concat resolution (#1870)', () => {
@@ -216,6 +217,13 @@ const NAME_ROWS: NameRow[] = [
     sent: ['/api/local'],
   },
   {
+    name: 'a final local with a numeric segment gives a parameterised contract',
+    members: 'static final String PATH = "/api/field";',
+    body: 'final String PATH = "/api/final-users/1"; restTemplate.getForObject(PATH, String.class);',
+    expected: ['http::GET::/api/final-users/{param}'],
+    sent: ['/api/final-users/1'],
+  },
+  {
     name: 'a non-final local hides a constant field',
     members: 'static final String PATH = "/api/field";',
     body: 'String PATH = "/api/plain-local"; restTemplate.getForObject(PATH, String.class);',
@@ -366,10 +374,12 @@ class Row {
         .map((c) => c.contractId)
         .sort(compareCodeUnits);
       assert.deepEqual(ids, row.expected);
-      // Never a URL the program does not send.
+      // Never a URL the program does not send: a contract id holds the consumer path the
+      // extractor normalises (a numeric segment is `{param}`), so normalise each sent URL the same way.
+      const sent = row.sent.map((url) => normalizeConsumerPath(url));
       for (const id of ids) {
         assert.ok(
-          row.sent.some((url) => id.endsWith(url)),
+          sent.includes(id.split('::').at(-1) ?? ''),
           `${id} is not among the URLs javac sent: ${row.sent.join(', ')}`,
         );
       }
