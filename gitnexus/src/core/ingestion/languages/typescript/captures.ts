@@ -189,6 +189,10 @@ const BLOCK_BINDING_CHILD_TYPES: ReadonlySet<string> = new Set([
  *  exactly nothing. Only DIRECT children count: a declaration in a nested block
  *  belongs to that block, which gets its own scope by the same rule. */
 const blockDeclaresBinding = (block: SyntaxNode): boolean => {
+  // Module and ambient declaration bodies contribute members to their owning namespace.
+  const owner = block.parent?.type;
+  if (owner === 'module' || owner === 'internal_module' || owner === 'ambient_declaration')
+    return false;
   for (let i = 0; i < block.namedChildCount; i++) {
     const child = block.namedChild(i);
     if (child !== null && BLOCK_BINDING_CHILD_TYPES.has(child.type)) return true;
