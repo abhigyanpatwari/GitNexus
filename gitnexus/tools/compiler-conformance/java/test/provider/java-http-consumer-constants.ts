@@ -213,6 +213,9 @@ interface NameRow {
 // assigns the field. javac 21 is the oracle: the same statement on a `final` field is rejected
 // ("cannot assign a value to final variable") exactly in the rows that write the field, and
 // compiles in the rows where a variable hides it. A write to the field makes it no constant.
+// A pattern variable is not implicitly final (JEP 394, Java 16; JLS 14.30.1), so a write to one
+// compiles (`instanceof final String e` is what javac rejects): javac 21 compiled every row of
+// NAME_ROWS, and the pattern rows print the URL noted in `sent`.
 const FIELD_MEMBERS = 'static final String BASE = "/api"; String endpoint = BASE + "/field";';
 const READ_FIELD = 'restTemplate.getForObject(this.endpoint, String.class);';
 
