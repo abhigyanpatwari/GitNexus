@@ -25,10 +25,10 @@ import type { ParameterTypeClass } from 'gitnexus-shared';
 import type { ConversionRankFn } from '../../scope-resolution/passes/overload-narrowing.js';
 import { normalizeCppParamType } from './arity-metadata.js';
 import {
+  arrayReferenceBindingRank,
   compareCppConversions,
   cppStandardConversionRank,
   isArithmeticType,
-  stringArrayReferenceRank,
 } from './standard-conversions.js';
 import {
   cppUserDefinedConversionRank,
@@ -83,7 +83,7 @@ function knownConversionType(type: ParameterTypeClass): boolean {
 }
 
 function knownMismatch(argument: ParameterTypeClass, parameter: ParameterTypeClass): boolean {
-  const arrayRank = stringArrayReferenceRank(argument, parameter);
+  const arrayRank = arrayReferenceBindingRank(argument, parameter);
   if (arrayRank !== undefined) return arrayRank === Infinity;
   return (
     knownConversionType(argument) &&

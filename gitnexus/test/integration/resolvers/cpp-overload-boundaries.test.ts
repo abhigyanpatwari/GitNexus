@@ -351,3 +351,63 @@ describe('C++ overload conversion boundaries', () => {
     );
   });
 });
+
+describe('named array reference binding', () => {
+  const cases = [
+    ['arrayAddsConst', 'int a[2]{}', ['const int (&)[2]', '...'], 1],
+    ['arrayAddsVolatile', 'int a[2]{}', ['volatile int (&)[2]', '...'], 1],
+    ['arrayAddsBoth', 'int a[2]{}', ['const volatile int (&)[2]', '...'], 1],
+    ['arrayPreservesConst', 'const int a[2]{}', ['const int (&)[2]', '...'], 1],
+    ['arrayDropsConst', 'const int a[2]{}', ['int (&)[2]', '...'], 2],
+    ['arrayDropsVolatile', 'volatile int a[2]{}', ['const int (&)[2]', '...'], 2],
+    ['arrayPrefersMutable', 'int a[2]{}', ['int (&)[2]', 'const int (&)[2]'], 1],
+    ['arrayPrefersConst', 'const int a[2]{}', ['const int (&)[2]', 'const volatile int (&)[2]'], 1],
+    ['arrayEqualQualifiers', 'int a[2]{}', ['const int (&)[2]', 'volatile int (&)[2]'], null],
+    ['arrayWrongExtent', 'int a[2]{}', ['const int (&)[3]', '...'], 2],
+    ['arrayUnknownExtent', 'int a[2]{}', ['const int (&)[]', '...'], 1],
+    ['arrayDifferentType', 'int a[2]{}', ['const double (&)[2]', '...'], 2],
+    ['arrayPointerContest', 'int a[2]{}', ['const int (&)[2]', 'const int*'], 1],
+    ['arrayMutablePointer', 'int a[2]{}', ['const int (&)[2]', 'int*'], null],
+    ['arrayRvalueOnly', 'int a[2]{}', ['const int (&&)[2]', '...'], 2],
+    ['arrayVolatileOnly', 'int a[2]{}', ['volatile int (&)[2]'], 1],
+    ['arrayCompareBounds', 'int a[2]{}', ['int (&)[2]', 'int (&)[]'], 1],
+    ['arrayMultiDimension', 'int a[2][3]{}', ['const int (&)[2][3]', '...'], 1],
+    ['arrayPointerElements', 'int x=0; int *a[2]{&x,&x}', ['int* const (&)[2]', '...'], 1],
+    ['arrayQualifiedElements', 'int x=0; int* a[2]{&x,&x}', ['const int* (&)[2]', '...'], 2],
+    ['arrayImplicitExtent', 'const char a[]="hi"', ['const char (&)[3]', '...'], 1],
+    ['arrayWrongOnly', 'int a[2]{}', ['const int (&)[3]'], null],
+  ] as const;
+  const files = Object.fromEntries(
+    cases.map(([site, declaration, forms]) => {
+      const overloads = forms.map(
+        (form, index) => `int pick_${site}(${form}) { return ${index + 1}; }`,
+      );
+      return [
+        `${site}.cpp`,
+        [...overloads, `int ${site}() { ${declaration}; return pick_${site}(a); }`].join('\n'),
+      ];
+    }),
+  );
+  const fixture = useFixture('cpp-named-array-reference', files, { skipGraphPhases: true });
+
+  it.each(cases)(
+    '%s follows the compiler for named arrays',
+    (site, _declaration, _forms, winner) => {
+      const result = fixture();
+      const name = `pick_${site}`;
+      const calls = getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === site && edge.target === name,
+      );
+      const targetRows = calls.map(
+        ({ rel }) => result.graph.getNode(rel.targetId)?.properties.startLine,
+      );
+      // Each overload occupies one row. The first overload returns 1 and starts at row 0.
+      expect(targetRows).toEqual(winner === null ? [] : [winner - 1]);
+      if (winner === null) {
+        expect(getResolutionOutcomes(result)).toContainEqual(
+          expect.objectContaining({ name, kind: 'suppressed', filePath: `${site}.cpp` }),
+        );
+      }
+    },
+  );
+});

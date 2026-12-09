@@ -1980,6 +1980,17 @@ function lookupDeclaredTypeForIdentifier(identNode: SyntaxNode): string {
     : normalizeCppTypeText(typeNode?.text ?? '');
 }
 
+function completeStringArrayBound(shape: ParameterTypeClass, declarator: SyntaxNode): void {
+  if (!shape.sourceArrayType?.endsWith('[]')) return;
+  const value = declarator.childForFieldName('value');
+  if (!value || inferCppLiteralType(value) !== 'string') return;
+  const literal = stringLiteralShape(value);
+  if (literal.typeIdentity === shape.base && literal.sourceArrayType) {
+    const bound = literal.sourceArrayType.slice(literal.sourceArrayType.lastIndexOf('['));
+    shape.sourceArrayType = shape.sourceArrayType.slice(0, -2) + bound;
+  }
+}
+
 function lookupDeclaredTypeClassForIdentifier(identNode: SyntaxNode): ParameterTypeClass {
   const declarator = lookupCppVariableDeclarator(identNode);
   const declaration = declarator?.parent;
@@ -1991,6 +2002,7 @@ function lookupDeclaredTypeClassForIdentifier(identNode: SyntaxNode): ParameterT
     return unknownTypeClass('unknown');
   }
   const typeClass = classifyCppDeclaredType(declaration, declarator);
+  completeStringArrayBound(typeClass, declarator);
   const kind = visibleEnumKind(declaration, typeClass.base);
   if (!kind) return typeClass;
   const prefix = kind === 'unscoped' ? 'enum:unscoped:' : 'enum:';

@@ -131,7 +131,7 @@ function voidPointerRank(arg: Shape, param: Shape): number {
 }
 
 /** A string literal is an array lvalue when a reference binds directly to it. */
-export function stringArrayReferenceRank(arg?: Shape, param?: Shape): number | undefined {
+function stringArrayReferenceRank(arg?: Shape, param?: Shape): number | undefined {
   if (
     arg?.base !== 'string' ||
     !stringCharacterTypes.has(arg.typeIdentity ?? '') ||
@@ -158,16 +158,61 @@ export function stringArrayReferenceRank(arg?: Shape, param?: Shape): number | u
   return param.cv === 'const' ? 0 : NaN;
 }
 
-/** Binding a named array to a reference to an array of that exact type. */
-function arrayReferenceBindingRank(arg?: Shape, param?: Shape): number | undefined {
-  if (
-    arg?.sourceArrayType &&
-    param?.pointeeKind === 'array' &&
-    param.indirection === 'lvalue-ref'
-  ) {
-    return arg.sourceArrayType === param.typeIdentity ? 0 : Infinity;
+/** Array extents and the top-level cv of the element, including a pointer element. */
+function namedArrayParts(spelling?: string) {
+  const first = spelling?.indexOf('[') ?? -1;
+  if (!spelling || first < 1) return undefined;
+  const bounds = spelling.slice(first);
+  if (!/^(?:\[\d*\])+$/.test(bounds)) return undefined;
+  const element = spelling.slice(0, first);
+  const star = element.lastIndexOf('*');
+  const qualified = element.slice(star + 1).trimStart();
+  const cv = /^(const volatile|const|volatile)(?: |$)/.exec(qualified)?.[1] as Cv | undefined;
+  const type = element.slice(0, star + 1) + qualified.slice(cv?.length ?? 0).trimStart();
+  return { type, cv: cv ?? 'none', bounds };
+}
+
+function arrayBoundRank(source: string, target: string): number {
+  if (source === target) return 0;
+  if (source.startsWith('[]')) return NaN;
+  const unknownOuterBound = '[]' + source.slice(source.indexOf(']') + 1);
+  return target === unknownOuterBound ? 0 : Infinity;
+}
+
+/** Direct array binding preserves inner extents and can add cv to the element. */
+export function arrayReferenceBindingRank(arg?: Shape, param?: Shape): number | undefined {
+  const literalRank = stringArrayReferenceRank(arg, param);
+  if (literalRank !== undefined) return literalRank;
+  if (!arg?.sourceArrayType || param?.pointeeKind !== 'array' || param.pointerDepth !== 0)
+    return undefined;
+  if (param.indirection !== 'lvalue-ref') return Infinity;
+  const source = namedArrayParts(arg.sourceArrayType);
+  const target = namedArrayParts(param.typeIdentity);
+  if (!source || !target) return NaN;
+  if (!cvIncludes(target.cv, source.cv)) return Infinity;
+  if (source.type !== target.type) {
+    if (isArithmeticType(source.type) && isArithmeticType(target.type)) return Infinity;
+    // A reference cannot add cv below an unqualified pointer element.
+    if (source.type.endsWith('*') && target.type.endsWith('*') && !target.cv.includes('const'))
+      return Infinity;
+    return NaN;
   }
-  return undefined;
+  return arrayBoundRank(source.bounds, target.bounds);
+}
+
+/** Between two direct bindings, prefer fewer qualifiers and a known outer bound. */
+function arrayElementReferenceOrder(arg: Shape, left: Shape, right: Shape): number | undefined {
+  if (!arg.sourceArrayType || left.pointeeKind !== 'array' || right.pointeeKind !== 'array')
+    return undefined;
+  if (left.pointerDepth !== 0 || right.pointerDepth !== 0) return undefined;
+  const a = namedArrayParts(left.typeIdentity);
+  const b = namedArrayParts(right.typeIdentity);
+  if (!a || !b || a.type !== b.type) return undefined;
+  const leftKnown = !a.bounds.startsWith('[]');
+  const rightKnown = !b.bounds.startsWith('[]');
+  const leftNoWorse = cvIncludes(b.cv, a.cv) && (leftKnown || !rightKnown);
+  const rightNoWorse = cvIncludes(a.cv, b.cv) && (rightKnown || !leftKnown);
+  return Number(rightNoWorse) - Number(leftNoWorse);
 }
 
 /** A function lvalue decays to a pointer unless binding it to a function reference. */
@@ -255,7 +300,7 @@ export function cppStandardConversionRank(
   param?: Shape,
 ): number {
   if (paramType === '...') return 5;
-  const arrayRank = stringArrayReferenceRank(arg, param) ?? arrayReferenceBindingRank(arg, param);
+  const arrayRank = arrayReferenceBindingRank(arg, param);
   if (arrayRank !== undefined) return arrayRank;
   arg = decayFunctionLvalue(arg, param);
   const from = arg?.typeIdentity ?? argType;
@@ -357,7 +402,9 @@ export function compareCppConversions(
     if (left.base === 'void' && cppMayDeriveFrom(arg.base, right.base)) return 1;
     if (right.base === 'void' && cppMayDeriveFrom(arg.base, left.base)) return -1;
   }
-  const qualification = pointerQualificationOrder(left, right, lp, rp);
+  const directArrayOrder =
+    leftRank === 0 && rightRank === 0 ? arrayElementReferenceOrder(arg, left, right) : undefined;
+  const qualification = directArrayOrder ?? pointerQualificationOrder(left, right, lp, rp);
   if (qualification !== undefined) return qualification;
   const toBool = pointerToBoolOrder(arg, left, right, lp, rp);
   if (toBool !== undefined) return toBool;
