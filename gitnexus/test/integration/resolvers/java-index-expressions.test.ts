@@ -18,6 +18,12 @@ class Keys {
   static int wrongRange(User[] xs) { return xs[0x100000000].save(); }
   static int wrongLambda(User[] xs) { return xs[() -> 0].save(); }
   static int rightBox(User[] xs, Integer k) { return xs[k].save(); }
+  enum Kind { One; final int offset = 0; }
+  static int wrongEnum(User[] xs) { return xs[Kind.One].save(); }
+  static int wrongNestedEnum(User[][] xs) { return xs[0][Kind.One].save(); }
+  static int goodEnumField(User[] xs) { return xs[Kind.One.offset].save(); }
+  static int wrongFormatted(User[][] xs, int n) { return xs[0]["%s".formatted(n)].save(); }
+  static int goodLength(User[] xs) { return xs["s".length()].save(); }
   static int rightNeg(User[] xs) { return xs[-1].save(); }
   static int wrongLong(User[] xs) { return xs[(1L)].save(); }
 }
@@ -31,6 +37,8 @@ const result = useFixture(
 it('requires an int-promotable expression for Java array element calls', () => {
   assertIndexOperands(result(), 'Keys.java', source, [
     'goodCall',
+    'goodEnumField',
+    'goodLength',
     'rightBox',
     'rightNeg',
     'validCast',

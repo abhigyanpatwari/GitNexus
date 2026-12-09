@@ -1,4 +1,11 @@
-import type { IndexOperand, Scope, ScopeId, SourcePosition, TypeParameter } from 'gitnexus-shared';
+import {
+  makeScopeId,
+  type IndexOperand,
+  type Scope,
+  type ScopeId,
+  type SourcePosition,
+  type TypeParameter,
+} from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
@@ -51,6 +58,22 @@ function oversizedInteger(node: SyntaxNode): boolean {
   );
 }
 
+function stringFormatResult(node: SyntaxNode): boolean {
+  return (
+    node.type === 'method_invocation' &&
+    node.childForFieldName('name')?.text === 'formatted' &&
+    node.childForFieldName('object')?.type === 'string_literal'
+  );
+}
+
+function enumFieldToken(node: SyntaxNode): string | undefined {
+  if (node.type !== 'field_access') return;
+  const owner = node.childForFieldName('object');
+  const member = node.childForFieldName('field');
+  if (owner?.type === 'identifier' && member?.type === 'identifier')
+    return 'field.' + owner.text + '.' + member.text;
+}
+
 function incompatibleIndexExpression(node: SyntaxNode): boolean {
   if (NON_INDEX_EXPRESSIONS.has(node.type) || node.type.endsWith('_floating_point_literal'))
     return true;
@@ -76,7 +99,10 @@ export function javaIndexOperand(subscript: SyntaxNode): IndexOperand | undefine
   }
   if (!node) return undefined;
   if (node.type === 'identifier') return { kind: 'binding', value: node.text };
-  if (incompatibleIndexExpression(node)) return { kind: 'literal', value: 'invalid' };
+  const field = enumFieldToken(node);
+  if (field) return { kind: 'literal', value: field };
+  if (stringFormatResult(node) || incompatibleIndexExpression(node))
+    return { kind: 'literal', value: 'invalid' };
 }
 
 function declaredParameters(scope: Scope, name: string): readonly TypeParameter[] {
@@ -156,10 +182,38 @@ function nonIndexReference(
   return !INDEX_BOXES.has(name) || projectBox(name, site, context.indexes);
 }
 
+function enumIndexField(value: string, context: IndexRoute['declarationContext']): boolean {
+  if (!context || !value.startsWith('field.')) return false;
+  const [, owner, member] = value.split('.');
+  const { useSite, indexes } = context;
+  const claim = lookupNameClaim(useSite.inScope, owner, indexes, {
+    purpose: 'value',
+    position: useSite.atRange,
+  });
+  if (claim.typeBinding || claim.bindings.some(({ def }) => def.type !== 'Enum')) return false;
+  const resolved = lookupNameClaim(useSite.inScope, owner, indexes, {
+    purpose: 'type',
+    position: useSite.atRange,
+  });
+  const def = resolved.bindings[0]?.def;
+  if (
+    def?.type !== 'Enum' ||
+    !def.declarationRange ||
+    resolved.bindings.some((b) => b.def.nodeId !== def.nodeId)
+  )
+    return false;
+  const scope = indexes.scopeTree.getScope(
+    makeScopeId({ filePath: def.filePath, kind: 'Class', range: def.declarationRange }),
+  );
+  const type = scope?.typeBindings.get(member)?.rawName;
+  return type === owner || type?.startsWith(owner + '$') === true;
+}
+
 export function invalidJavaIndex(via: IndexRoute): boolean {
   const operand = via.operand;
   if (operand === undefined) return false;
-  if (operand.kind === 'literal') return operand.value === 'invalid';
+  if (operand.kind === 'literal')
+    return operand.value === 'invalid' || enumIndexField(operand.value, via.declarationContext);
   const type = writtenIndexType(operand.value, via.declarationContext);
   if (!type?.name || type.name === 'var' || /[@/]/.test(type.name)) return false;
   const name = type.name.replace(/\s+/g, '');
