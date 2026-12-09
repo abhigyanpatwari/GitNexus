@@ -30,6 +30,10 @@ type Location = { file: ParsedFile; scope: ScopeId };
 type Value = { type: string; location: Location; staticReceiver?: true; integer?: string };
 type Declaration = { def: SymbolDefinition; location: Location; info?: MemberType };
 
+function canonicalSimpleName(qualifiedName: string): string {
+  return canonicalName(qualifiedName.slice(qualifiedName.lastIndexOf('.') + 1));
+}
+
 function factsOf(file: ParsedFile): ArgumentFacts | undefined {
   return (file.captureSideChannel as ReturnType<typeof collectExtensionFacts>)?.members;
 }
@@ -71,7 +75,7 @@ class MemberResults {
     }
     for (const def of file.localDefs) {
       if (!CLASS_KINDS.includes(def.type) || !def.qualifiedName) continue;
-      const name = canonicalName(def.qualifiedName.split('.').at(-1)!);
+      const name = canonicalSimpleName(def.qualifiedName);
       this.typeCounts.set(name, (this.typeCounts.get(name) ?? 0) + 1);
     }
     for (const scope of file.scopes) {
@@ -89,7 +93,7 @@ class MemberResults {
       names = new Map();
       this.members.set(def.ownerId, names);
     }
-    const name = canonicalName(def.qualifiedName.split('.').at(-1)!);
+    const name = canonicalSimpleName(def.qualifiedName);
     const decls = names.get(name) ?? [];
     const info = factsOf(location.file)?.declarations[positionKey(def.nameRange)];
     decls.push({ def, location, info });

@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { assert, beforeAll, describe, expect, it } from 'vitest';
 import type { SymbolDefinition } from 'gitnexus-shared';
 import { runPipelineFromRepo } from '../../../src/core/ingestion/pipeline.js';
 import { csharpVariadicOverloads } from '../../../src/core/ingestion/languages/csharp/variadic-overloads.js';
@@ -133,12 +133,11 @@ describe.each(Object.entries(calls))('C# %s member and list arguments', (fixture
     outcomes = result.resolutionOutcomes;
     callers = [...result.graph.iterNodes()]
       .filter((node) => node.label === 'Method')
-      .map(({ properties }) => ({
-        name: properties.name,
-        path: properties.filePath,
-        start: properties.startLine! + 1,
-        end: properties.endLine! + 1,
-      }));
+      .map(({ properties: { name, filePath, startLine, endLine } }) => {
+        assert.isNumber(startLine, name);
+        assert.isNumber(endLine, name);
+        return { name, path: filePath, start: startLine + 1, end: endLine + 1 };
+      });
   });
   it.each(expected)('%s calls %s', (caller, method, target) => {
     expect(methods).toContain(caller);
