@@ -87,12 +87,21 @@ function sameNode(left: SyntaxNode, right: SyntaxNode): boolean {
   );
 }
 
+type ParameterRole =
+  | 'positional-separator'
+  | 'keyword-separator'
+  | 'var-args'
+  | 'var-keywords'
+  | 'named';
+
 /** Splat parameters sit directly or under a type annotation. */
-function splatKind(parameter: SyntaxNode): string | undefined {
+function roleOf(parameter: SyntaxNode): ParameterRole {
+  if (parameter.type === 'positional_separator') return 'positional-separator';
+  if (parameter.type === 'keyword_separator') return 'keyword-separator';
   const inner = parameter.type === 'typed_parameter' ? parameter.firstNamedChild : parameter;
-  return inner?.type === 'list_splat_pattern' || inner?.type === 'dictionary_splat_pattern'
-    ? inner.type
-    : undefined;
+  if (inner?.type === 'list_splat_pattern') return 'var-args';
+  if (inner?.type === 'dictionary_splat_pattern') return 'var-keywords';
+  return 'named';
 }
 
 /**
@@ -109,30 +118,35 @@ export function pythonSignatureOf(fnNode: SyntaxNode): PythonSignature | undefin
   let varKeywords = false;
   let keywordOnly = false;
   let positionalOnlyCount = 0;
-  for (const parameter of parameters.namedChildren) {
-    if (parameter === null || parameter.type === 'comment') continue;
-    if (receiver !== undefined && sameNode(parameter, receiver)) continue;
-    if (parameter.type === 'positional_separator') {
-      // Everything declared so far, receiver excluded, is positional-only.
-      positionalOnlyCount = params.length;
-      continue;
-    }
-    if (parameter.type === 'keyword_separator') {
-      keywordOnly = true;
-      continue;
-    }
-    const splat = splatKind(parameter);
-    if (splat !== undefined) {
-      if (splat === 'list_splat_pattern') {
+  const declared = parameters.namedChildren.filter(
+    (parameter): parameter is SyntaxNode =>
+      parameter !== null &&
+      parameter.type !== 'comment' &&
+      !(receiver !== undefined && sameNode(parameter, receiver)),
+  );
+  for (const parameter of declared) {
+    switch (roleOf(parameter)) {
+      case 'positional-separator':
+        // Everything declared so far, receiver excluded, is positional-only.
+        positionalOnlyCount = params.length;
+        break;
+      case 'keyword-separator':
+        keywordOnly = true;
+        break;
+      case 'var-args':
         varArgs = true;
         keywordOnly = true;
-      } else varKeywords = true;
-      continue;
+        break;
+      case 'var-keywords':
+        varKeywords = true;
+        break;
+      case 'named': {
+        const name = parameterName(parameter);
+        if (name === undefined) return undefined;
+        const required = parameter.type === 'identifier' || parameter.type === 'typed_parameter';
+        params.push([name, keywordOnly ? KEYWORD_ONLY : POSITIONAL_OR_KEYWORD, required ? 1 : 0]);
+      }
     }
-    const name = parameterName(parameter);
-    if (name === undefined) return undefined;
-    const required = parameter.type === 'identifier' || parameter.type === 'typed_parameter';
-    params.push([name, keywordOnly ? KEYWORD_ONLY : POSITIONAL_OR_KEYWORD, required ? 1 : 0]);
   }
   return {
     params: params.map(

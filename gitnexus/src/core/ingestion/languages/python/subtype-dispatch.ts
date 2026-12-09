@@ -375,7 +375,9 @@ function validParameter(value: unknown): value is PythonParameterTuple {
   return (
     Array.isArray(value) &&
     typeof value[0] === 'string' &&
-    [POSITIONAL_ONLY, POSITIONAL_OR_KEYWORD, KEYWORD_ONLY].includes(value[1]) &&
+    (value[1] === POSITIONAL_ONLY ||
+      value[1] === POSITIONAL_OR_KEYWORD ||
+      value[1] === KEYWORD_ONLY) &&
     (value[2] === 0 || value[2] === 1)
   );
 }
