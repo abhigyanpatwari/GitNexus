@@ -102,6 +102,23 @@ const CASES: ConfigCase[] = [
     after: ['Function:libB/work.ts:work'],
   },
   {
+    // `extends` reads any existing file as JSON, whatever its extension says it is.
+    name: 'tsconfig base reached through extends whose name is a source file',
+    files: {
+      'tsconfig.json': '{"extends":"./settings/base.ts"}\n',
+      'settings/base.ts': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'settings/base.ts': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libB/*"]}}}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
+  {
     name: 'tsconfig base deleted',
     files: {
       'tsconfig.json': '{"extends":"./settings/aliases.json"}\n',

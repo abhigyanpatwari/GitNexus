@@ -18,16 +18,18 @@ export type ResolutionConfigReads = ReadonlyMap<string, ReadonlySet<string>>;
 
 /**
  * Ask each provider which files its resolver followed to build its configuration
- * when the name alone cannot say (a base reached through `extends`). Only a
- * changed file that no provider owns and no name explains can be one of them, so
- * the repository is read only then, and once per distinct reader.
+ * when the name alone cannot say (a base reached through `extends`). Any changed
+ * path can be one of them, whatever language claims it (an `extends` target is
+ * read as JSON under any name, `base.ts` included), so the repository is read
+ * unless every changed path is already a config by its name, and once per
+ * distinct reader.
  */
 export async function collectResolutionConfigReads(
   repoPath: string,
   changedFiles: readonly string[],
 ): Promise<ResolutionConfigReads> {
   const unexplained = changedFiles.some(
-    (filePath) => !getProviderForFile(filePath) && providersReadingConfig(filePath).length === 0,
+    (filePath) => providersReadingConfig(filePath).length === 0,
   );
   if (!unexplained) return new Map();
   const shared = new Map<unknown, Promise<ReadonlySet<string>>>();

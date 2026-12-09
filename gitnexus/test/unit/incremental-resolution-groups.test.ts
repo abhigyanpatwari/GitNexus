@@ -233,7 +233,7 @@ describe('incremental resolution groups', () => {
       ).toEqual([]);
     });
 
-    it.each([['web/app.ts'], ['tsconfig.json'], ['vite.config.ts']])(
+    it.each([['tsconfig.json'], ['vite.config.ts']])(
       'reads nothing from the repository when only %s changed: its name already says it',
       async (changed) => {
         const root = await makeRepo({
@@ -243,5 +243,35 @@ describe('incremental resolution groups', () => {
         expect((await collectResolutionConfigReads(root, [changed])).size).toBe(0);
       },
     );
+
+    it('lists a base whose name is a source file when only that file changed', async () => {
+      // `extends` reads any existing file as JSON: `base.ts` here holds `paths`, not code.
+      const root = await makeRepo({
+        'tsconfig.json': '{"extends":"./settings/base.ts"}',
+        'settings/base.ts': '{"compilerOptions":{"paths":{}}}',
+        'web/app.ts': 'export const x = 1;',
+      });
+      const reads = await collectResolutionConfigReads(root, ['settings/base.ts']);
+      expect(reads.get('typescript')).toContain('settings/base.ts');
+      const candidates = collectResolutionConfigReadFiles(
+        ['settings/base.ts'],
+        ['web/app.ts', 'models/Foo.py'],
+        reads,
+      );
+      expect(candidates).toEqual(new Set(['web/app.ts']));
+    });
+
+    it('does not list an ordinary source file that no config read', async () => {
+      const root = await makeRepo({
+        'tsconfig.json': '{"extends":"./settings/base.ts"}',
+        'settings/base.ts': '{}',
+        'web/app.ts': 'export const x = 1;',
+      });
+      const reads = await collectResolutionConfigReads(root, ['web/app.ts']);
+      expect(reads.get('typescript')).not.toContain('web/app.ts');
+      expect(collectResolutionConfigReadFiles(['web/app.ts'], ['web/app.ts'], reads)).toEqual(
+        new Set(),
+      );
+    });
   });
 });
