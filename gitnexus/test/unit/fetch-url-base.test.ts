@@ -1144,7 +1144,6 @@ for (const [name, grammar, provider, filePath] of grammars) {
       { label: 'a member base', url: '`${config.API}/users`' },
       { label: 'a call base', url: '`${API()}/users`' },
       { label: 'a base inside an expression', url: '`${API + suffix}/users`' },
-      { label: 'a brace inside the substitution', url: '`${/* } */ API}/users`' },
       { label: 'a string URL', url: `'/api/users'` },
       { label: 'a concatenation', url: `API + '/users'` },
       { label: 'a parent segment in the path', url: '`${API}/../admin`' },
@@ -1175,6 +1174,18 @@ for (const [name, grammar, provider, filePath] of grammars) {
         url: '`${API}/users/${id}?next=${next}/../admin`',
       },
     ])('reads the base before $label', ({ url }) => {
+      expect(baseOf(`const API = '/api';\nrequest(${url});`)).toEqual(path('/api'));
+    });
+
+    // `withUrlBasePath` and the node agree where the substitution ends, so a brace in a comment of
+    // it, before or after the name, leaves the base read. Node evaluates each URL to /api/users.
+    it.each([
+      { label: 'a block comment after the name', url: '`${API /* } */}/users`' },
+      { label: 'a block comment before the name', url: '`${/* } */ API}/users`' },
+      { label: 'a line comment after the name', url: '`${API // }\n}/users`' },
+      { label: 'a comment with a slash and a brace', url: '`${API /* } / { */}/users`' },
+    ])('reads the base of a substitution with $label that holds a brace', ({ url }) => {
+      expect(new Function('API', `return ${url};`)('/api')).toBe('/api/users');
       expect(baseOf(`const API = '/api';\nrequest(${url});`)).toEqual(path('/api'));
     });
 
@@ -2414,6 +2425,14 @@ describe('urlBaseName', () => {
   it('names the identifier that opens the template', () => {
     expect(nameOf('`${API}/users`')).toBe('API');
     expect(nameOf('`${(API as string)!}/users/${id}`')).toBe('API');
+  });
+
+  it.each([
+    { label: 'a block comment after the name', url: '`${API /* } */}/users`' },
+    { label: 'a block comment before the name', url: '`${/* } */ API}/users`' },
+    { label: 'a line comment after the name', url: '`${API // }\n}/users`' },
+  ])('names the identifier of a substitution with $label that holds a brace', ({ url }) => {
+    expect(nameOf(url)).toBe('API');
   });
 
   it.each([

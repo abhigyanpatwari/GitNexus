@@ -711,8 +711,7 @@ export function urlBaseName(url: Node | null | undefined): Node | undefined {
   const [first, second] = parts;
   if (first?.type !== 'template_substitution') return undefined;
   if (!second?.text.startsWith('/') || second.text.startsWith('//')) return undefined;
-  // `withUrlBasePath` ends the substitution at its first closing brace.
-  if (first.text.indexOf('}') !== first.text.length - 1) return undefined;
+  // The node is the whole substitution, a brace in a comment or a string of it included.
   if (!writesPlainPath(parts)) return undefined;
   const name = transparent(first.namedChildren.find((child) => child.type !== 'comment'));
   return name?.type === 'identifier' ? name : undefined;
