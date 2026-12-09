@@ -28,14 +28,17 @@ function compare(a: Version, b: Version): number {
  * So is a number after a wildcard (`4.x.1`), which npm refuses, unless `ignoresAfterWildcard`:
  * under `^` and `~` and in a hyphen range npm drops everything after the wildcard instead.
  * npm skips `v` and `=` before the version and drops build metadata (`+build`).
- * A numeric part as large as `Number.MAX_SAFE_INTEGER` is no version for npm either.
+ * A written numeric part as large as `Number.MAX_SAFE_INTEGER` is refused, as npm refuses a range
+ * whose partial needs the next integer for its upper bound (`validRange('4.9007199254740991')` is
+ * null). An exclusive lower bound just below it is read (`>4.9007199254740990 <5` is
+ * `>=4.9007199254740991.0 <5.0.0-0`), because `4.9007199254740991.0` is a version for npm.
  */
 function parsePartial(text: string, ignoresAfterWildcard: boolean): number[] | null {
   const match = PARTIAL.exec((text.trim() || '*').replace(BUILD, ''));
   if (!match) return null;
   const written = match.slice(1).filter((part) => part !== undefined);
   const isNumber = (part: string) => /^\d/.test(part);
-  // npm has no version at or beyond the largest safe integer (the next one cannot be counted).
+  // npm refuses a partial at or beyond the largest safe integer (the next one cannot be counted).
   if (written.some((part) => isNumber(part) && Number(part) >= Number.MAX_SAFE_INTEGER))
     return null;
   const wildcard = written.findIndex((part) => !isNumber(part));
@@ -46,7 +49,11 @@ function parsePartial(text: string, ignoresAfterWildcard: boolean): number[] | n
 
 const fill = (p: number[]): Version => [p[0] ?? 0, p[1] ?? 0, p[2] ?? 0];
 
-/** The first version after everything the partial names: `4` -> 5.0.0, `4.1` -> 4.2.0, `4.1.2` -> 4.1.3. */
+/**
+ * The first version after everything the partial names: `4` -> 5.0.0, `4.1` -> 4.2.0, `4.1.2` -> 4.1.3.
+ * A part just below the safe-integer limit may become the limit itself, which npm accepts as a
+ * version: `>4.9007199254740990 <5` admits `4.9007199254740991.0` (semver 7.8.5 `satisfies`).
+ */
 function after(p: number[]): Version {
   const [major, minor, patch] = fill(p);
   if (p.length === 0) return UNBOUNDED;

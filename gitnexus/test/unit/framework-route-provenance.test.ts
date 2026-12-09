@@ -513,6 +513,15 @@ function handler() {} function other() {}`);
     ['^4.9007199254740992', false],
     ['4.9007199254740991', false],
     ['4.0.99999999999999999', false],
+    // ... but a lower bound just below the limit is a range: semver reads `>4.9007199254740990 <5`
+    // as `>=4.9007199254740991.0 <5.0.0-0`, and `4.9007199254740991.0` is a version it admits
+    // (`valid` and `satisfies` both accept it), so the range selects Express 4 only. With the
+    // minor written at the limit semver finds no range (`validRange('>4.9007199254740991 <5')` is
+    // null).
+    ['>4.9007199254740990 <5', true],
+    ['>4.0.9007199254740990 <4.1', true],
+    ['<=4.9007199254740990 >=4', true],
+    ['>4.9007199254740991 <5', false],
     ['^5.3.0', false],
     ['>=3 <5', false],
     ['<5', false],
