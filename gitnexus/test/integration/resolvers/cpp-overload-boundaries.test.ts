@@ -97,6 +97,28 @@ int floating(double) { return 1; }
 int floating(...) { return 2; }
 int conversionResult(Number n) { return floating(n); }
 
+int pick_exactExtent(const char (&)[5]) { return 1; }
+int pick_exactExtent(...) { return 2; }
+int exactExtent() { return pick_exactExtent("text"); }
+int pick_wrongExtent(const char (&)[4]) { return 1; }
+int pick_wrongExtent(...) { return 2; }
+int wrongExtent() { return pick_wrongExtent("text"); }
+int pick_exactWide(const wchar_t (&)[5]) { return 1; }
+int pick_exactWide(...) { return 2; }
+int exactWide() { return pick_exactWide(L"text"); }
+int pick_pointerLvalue(const char*&) { return 1; }
+int pick_pointerLvalue(...) { return 2; }
+int pointerLvalue() { return pick_pointerLvalue("text"); }
+int pick_pointerRvalue(const char*&&) { return 1; }
+int pick_pointerRvalue(...) { return 2; }
+int pointerRvalue() { return pick_pointerRvalue("text"); }
+int pick_concatenatedExtent(const char (&)[5]) { return 1; }
+int pick_concatenatedExtent(...) { return 2; }
+int concatenatedExtent() { return pick_concatenatedExtent("te" "xt"); }
+int pick_zeroExtent(const char (&)[1]) { return 1; }
+int pick_zeroExtent(...) { return 2; }
+int zeroExtent() { return pick_zeroExtent(""); }
+
 `;
 
 const stringTypes = `#include <string>
@@ -151,7 +173,25 @@ int soleConversion(int) { return 1; }
 int onlyDeletedConversion(D x) { return soleConversion(x); }
 `;
 
+const rejectedStringArrays = `int pick_arrayOrPointer(const char (&)[5]) { return 1; }
+int pick_arrayOrPointer(const char*) { return 2; }
+int arrayOrPointer() { return pick_arrayOrPointer("text"); }
+int pick_badArrayOnly(const char (&)[4]) { return 1; }
+int badArrayOnly() { return pick_badArrayOnly("text"); }
+`;
+
 const selected = [
+  ['exactExtent', 'pick_exactExtent', 'int pick_exactExtent(const char (&)[5])'],
+  ['wrongExtent', 'pick_wrongExtent', 'int pick_wrongExtent(...)'],
+  ['exactWide', 'pick_exactWide', 'int pick_exactWide(const wchar_t (&)[5])'],
+  ['pointerLvalue', 'pick_pointerLvalue', 'int pick_pointerLvalue(...)'],
+  ['pointerRvalue', 'pick_pointerRvalue', 'int pick_pointerRvalue(const char*&&)'],
+  [
+    'concatenatedExtent',
+    'pick_concatenatedExtent',
+    'int pick_concatenatedExtent(const char (&)[5])',
+  ],
+  ['zeroExtent', 'pick_zeroExtent', 'int pick_zeroExtent(const char (&)[1])'],
   ['inheritedConversion', 'takeBase', 'int takeBase(Upper&)'],
   ['inheritedPointer', 'takePointer', 'int takePointer(Upper*)'],
   ['scopedShadow', 'scopedChoice', 'int scopedChoice(...)'],
@@ -190,6 +230,7 @@ describe('C++ overload conversion boundaries', () => {
       'ambiguous.cpp': ambiguous,
       'receivers.cpp': receivers,
       'strings.cpp': stringTypes,
+      'string-array-errors.cpp': rejectedStringArrays,
     },
     { skipGraphPhases: true },
   );
@@ -268,6 +309,22 @@ describe('C++ overload conversion boundaries', () => {
       calls.map((edge) => result.graph.getNode(edge.rel.targetId)?.properties.startLine),
     ).toEqual([row]);
   });
+
+  it.each(['arrayOrPointer', 'badArrayOnly'])(
+    'records the rejected literal binding in %s',
+    (caller) => {
+      const result = fixture();
+      const name = `pick_${caller}`;
+      expect(
+        getRelationships(result, 'CALLS').filter(
+          (edge) => edge.source === caller && edge.target === name,
+        ),
+      ).toEqual([]);
+      expect(getResolutionOutcomes(result)).toContainEqual(
+        expect.objectContaining({ name, kind: 'suppressed', filePath: 'string-array-errors.cpp' }),
+      );
+    },
+  );
 
   it('declines conversion to an unqualified string type with unknown library identity', () => {
     expect(

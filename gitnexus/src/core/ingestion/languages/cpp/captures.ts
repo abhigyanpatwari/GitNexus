@@ -1659,16 +1659,23 @@ function inferCppExpressionTypeClass(node: SyntaxNode): ParameterTypeClass {
   return unknownTypeClass('unknown');
 }
 
-/**
- * Literals are prvalues, except string literals (lvalue arrays) and braced
- * lists (not an expression with a category of their own), which stay unknown.
- */
 const stringElementTypes: Readonly<Record<string, string>> = {
   u8: 'char8_t',
   u: 'char16_t',
   U: 'char32_t',
   L: 'wchar_t',
 };
+
+/** Escapes, raw spellings and non-basic characters can change the number of code units. */
+function plainStringLiteralExtent(tokens: readonly SyntaxNode[]): string {
+  let extent = 1; // The concatenated array has one terminating null.
+  for (const token of tokens) {
+    const contents = /^(?:u8|u|U|L)?"([^"\\]*)"$/.exec(token.text)?.[1];
+    if (contents === undefined || /[^\x20-\x7e]/u.test(contents)) return '';
+    extent += contents.length;
+  }
+  return String(extent);
+}
 
 function stringLiteralShape(node: SyntaxNode): ParameterTypeClass {
   const tokens = node.type === 'concatenated_string' ? node.namedChildren : [node];
@@ -1677,13 +1684,14 @@ function stringLiteralShape(node: SyntaxNode): ParameterTypeClass {
   );
   if (prefixes.size > 1) return unknownTypeClass('string');
   const prefix = [...prefixes][0] ?? '';
+  const element = stringElementTypes[prefix] ?? 'char';
   return {
     base: 'string',
-    typeIdentity: stringElementTypes[prefix] ?? 'char',
+    typeIdentity: element,
     cv: 'const',
     indirection: 'pointer',
     pointerDepth: 1,
-    valueCategory: 'rvalue',
+    sourceArrayType: `const ${element}[${plainStringLiteralExtent(tokens)}]`,
   };
 }
 

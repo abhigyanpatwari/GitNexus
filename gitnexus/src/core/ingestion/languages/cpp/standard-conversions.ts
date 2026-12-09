@@ -13,8 +13,10 @@ const smallIntegers = new Set([
   'short',
   'unsigned short',
 ]);
+const stringCharacterTypes = new Set(['char', 'wchar_t', 'char8_t', 'char16_t', 'char32_t']);
 const arithmetic = new Set([
   ...smallIntegers,
+  ...stringCharacterTypes,
   'int',
   'unsigned int',
   'long',
@@ -24,10 +26,6 @@ const arithmetic = new Set([
   'float',
   'double',
   'long double',
-  'wchar_t',
-  'char8_t',
-  'char16_t',
-  'char32_t',
 ]);
 
 export function isArithmeticType(type: string): boolean {
@@ -132,6 +130,34 @@ function voidPointerRank(arg: Shape, param: Shape): number {
   );
 }
 
+/** A string literal is an array lvalue when a reference binds directly to it. */
+export function stringArrayReferenceRank(arg?: Shape, param?: Shape): number | undefined {
+  if (
+    arg?.base !== 'string' ||
+    !stringCharacterTypes.has(arg.typeIdentity ?? '') ||
+    param?.pointeeKind !== 'array' ||
+    param.pointerDepth !== 0
+  )
+    return undefined;
+  if (param.cv === 'unknown') return NaN;
+  if (
+    param.indirection !== 'lvalue-ref' ||
+    arg.typeIdentity !== param.base ||
+    !param.cv.includes('const')
+  )
+    return Infinity;
+  const bound = /\[(0|[1-9]\d*)\]$/.exec(param.typeIdentity ?? '')?.[1];
+  if (
+    !bound ||
+    !arg.sourceArrayType ||
+    arg.sourceArrayType.endsWith('[]') ||
+    param.typeIdentity !== `${param.cv} ${param.base}[${bound}]`
+  )
+    return NaN;
+  if (arg.sourceArrayType !== `const ${param.base}[${bound}]`) return Infinity;
+  return param.cv === 'const' ? 0 : NaN;
+}
+
 /** Binding a named array to a reference to an array of that exact type. */
 function arrayReferenceBindingRank(arg?: Shape, param?: Shape): number | undefined {
   if (
@@ -229,7 +255,7 @@ export function cppStandardConversionRank(
   param?: Shape,
 ): number {
   if (paramType === '...') return 5;
-  const arrayRank = arrayReferenceBindingRank(arg, param);
+  const arrayRank = stringArrayReferenceRank(arg, param) ?? arrayReferenceBindingRank(arg, param);
   if (arrayRank !== undefined) return arrayRank;
   arg = decayFunctionLvalue(arg, param);
   const from = arg?.typeIdentity ?? argType;
