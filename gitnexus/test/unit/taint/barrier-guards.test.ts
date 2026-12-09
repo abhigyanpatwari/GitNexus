@@ -320,6 +320,12 @@ describe('barrier values observed by the recorder (#4424)', () => {
         writeValue: (obj: Record<string, unknown>, v: unknown) => {
           obj.body = v;
         },
+        // The callee may change a value inside any object it is handed, one level down or more.
+        touch: function touch(value: unknown, depth = 0): void {
+          if (typeof value !== 'object' || value === null || depth > 3) return;
+          if (depth > 0) Object.assign(value, { host: changed });
+          for (const inner of Object.values(value)) touch(inner, depth + 1);
+        },
       },
     );
     expect(checked).toEqual([expected.checked]);
@@ -449,6 +455,31 @@ describe('barrier values observed by the recorder (#4424)', () => {
         () => ({ ...property(), other: { host: 'other' } }),
         result,
         { mech },
+      );
+    },
+  );
+
+  it.each([
+    ['a pair value', 'touch({ body: data });', warning],
+    ['a shorthand member', 'touch({ data });', warning],
+    ['a nested member', 'touch({ wrap: { body: req.body } });', warning],
+    ['an array element', 'touch([req.body]);', warning],
+    ['a conditional value', 'touch({ body: flag ? req.body : req.other });', warning],
+    ['another member', 'touch({ other: req.other });', safe],
+    ['a literal value', 'touch({ body: 1, name: "x" });', safe],
+    ['a copy of the value', 'touch({ body: { ...data } });', safe],
+  ] as const)(
+    'checks a validated object handed to a call as %s of a fresh literal (#4424)',
+    (_label, call, result) => {
+      const mech = {
+        ...recorder,
+        sources: [{ ...MECH.sources[0], objects: ['data'], properties: ['host'] }],
+      };
+      check(
+        `const data = req.body; if (!isValidText(data.host)) return; ${call} record(data.host);`,
+        () => ({ ...property(), other: { host: 'other' } }),
+        result,
+        { mech, flag: true },
       );
     },
   );

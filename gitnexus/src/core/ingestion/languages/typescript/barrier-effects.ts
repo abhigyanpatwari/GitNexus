@@ -122,8 +122,10 @@ const SHORT_CIRCUIT_OPERATORS = new Set(['||', '&&', '??']);
 /**
  * The bindings and member paths an argument hands to the callee BY REFERENCE: the
  * operand itself, a spread operand, and either side of a conditional or
- * short-circuit expression. A fresh container (`{ ...a }`, `[a]`) or a call result
- * hands over a new object, never the operand's own.
+ * short-circuit expression. A fresh container (`{ ...a }`, `{ k: a }`, `[a]`) is a
+ * new object, but its slots hold the operands themselves, so each slot value counts;
+ * a spread inside an object literal copies slots that may be shared objects and is not
+ * followed. A call result hands over a new object, never the operand's own.
  */
 function passedOperands(arg: SyntaxNode | null): SyntaxNode[] {
   const value = unwrap(arg);
@@ -134,6 +136,13 @@ function passedOperands(arg: SyntaxNode | null): SyntaxNode[] {
       return [value];
     case 'spread_element':
       return passedOperands(value.namedChild(0));
+    case 'object':
+      return value.namedChildren.flatMap((entry) => {
+        if (entry.type === 'pair') return passedOperands(entry.childForFieldName('value'));
+        return entry.type === 'shorthand_property_identifier' ? [entry] : [];
+      });
+    case 'array':
+      return value.namedChildren.flatMap(passedOperands);
     case 'ternary_expression':
       return [
         ...passedOperands(value.childForFieldName('consequence')),
