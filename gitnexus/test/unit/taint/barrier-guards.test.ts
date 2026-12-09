@@ -535,6 +535,31 @@ describe('barrier values observed by the recorder (#4424)', () => {
     },
   );
 
+  // `[...req.list]` is a new array whose elements are the objects of `req.list`.
+  it.each([
+    ['a spread of a member array', 'touch([...req.list]);', warning],
+    [
+      'a spread of a conditional array',
+      'touch([...(flag ? req.list : req.other.items)]);',
+      warning,
+    ],
+    ['a spread next to elements', 'touch([1, ...req.list, 2]);', warning],
+    ['a spread inside an object literal', 'touch({ items: [...req.list] });', warning],
+    ['a spread of another array', 'touch([...req.other.items]);', safe],
+    ['a spread of a fresh array', 'touch([...[1, 2]]);', safe],
+    ['elements that are not the checked object', 'touch([1, 2]);', safe],
+    [
+      'a copy whose slot is replaced',
+      'const copy = [...req.list]; copy[0] = { host: req.query };',
+      safe,
+    ],
+  ] as const)(
+    'checks the object a call can reach through %s (#4424)',
+    (_label, between, result) => {
+      checkNested('const data = req.list[0];', between, result);
+    },
+  );
+
   it.each([
     ['', '[req.body] = [req.query];'],
     ['', 'req[ "body" ] = req.query;'],

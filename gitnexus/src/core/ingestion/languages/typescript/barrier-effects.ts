@@ -155,7 +155,7 @@ function collectPassed(arg: SyntaxNode | null, copied: boolean, out: PassedOpera
       for (const entry of value.namedChildren) collectObjectEntry(entry, out);
       break;
     case 'array':
-      for (const element of value.namedChildren) collectPassed(element, false, out);
+      for (const element of value.namedChildren) collectArrayElement(element, out);
       break;
     case 'ternary_expression':
       collectPassed(value.childForFieldName('consequence'), copied, out);
@@ -167,6 +167,11 @@ function collectPassed(arg: SyntaxNode | null, copied: boolean, out: PassedOpera
         collectPassed(value.childForFieldName('right'), copied, out);
       }
   }
+}
+
+function collectArrayElement(element: SyntaxNode, out: PassedOperand[]): void {
+  if (element.type === 'spread_element') collectPassed(element.namedChild(0), true, out);
+  else collectPassed(element, false, out);
 }
 
 function collectObjectEntry(entry: SyntaxNode, out: PassedOperand[]): void {
