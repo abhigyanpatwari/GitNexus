@@ -43,3 +43,21 @@ export function phpComposedTraits(mro: object, classId: string): readonly string
   const direct = directTraitUseByMro.get(mro);
   return direct && collectTransitiveTraits(direct.get(classId) ?? [], direct);
 }
+
+const traitUsersByMro = new WeakMap<object, Map<string, readonly string[]>>();
+
+/**
+ * Every class or trait that composes `traitId`, directly or through another
+ * trait, among those the index knows; empty when the builder's table is unknown.
+ */
+export function phpTraitUsers(mro: object, traitId: string): readonly string[] {
+  const direct = directTraitUseByMro.get(mro);
+  if (!direct) return [];
+  const cached = traitUsersByMro.get(mro)?.get(traitId);
+  if (cached) return cached;
+  const users = [...direct.keys()].filter((id) => phpComposedTraits(mro, id)?.includes(traitId));
+  const byTrait = traitUsersByMro.get(mro) ?? new Map<string, readonly string[]>();
+  byTrait.set(traitId, users);
+  traitUsersByMro.set(mro, byTrait);
+  return users;
+}

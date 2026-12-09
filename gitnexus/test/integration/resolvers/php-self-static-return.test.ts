@@ -830,3 +830,102 @@ function classConstant(Query $q): string { return $q->where(Query::class)->run()
   });
 });
 
+// php 8.6: a trait method runs in the scope of the class that uses it. A private
+// or protected member is reachable from `Peek::peek` because `Owner`, the only
+// class using `Peek`, can reach it; `Shared` is also used by `Bystander`, which
+// cannot ("Call to private method Holder::secret() from scope Bystander"), and
+// a private method of an unrelated class is refused from every user.
+describe('PHP calls written in a trait', () => {
+  const result = useFixture('php-trait-caller-scope', {
+    'src/Peek.php': `<?php
+namespace App;
+
+trait Peek {
+    public function peek(Owner $o): string { return $o->secret(); }
+    public function peekChain(Owner $o): string { return $o->same()->secret(); }
+    public function peekProtected(Owner $o): string { return $o->guarded(); }
+    public function peekStranger(Stranger $s): string { return $s->hidden(); }
+}
+class Owner {
+    use Peek;
+    private function secret(): string { return __METHOD__; }
+    private function same(): static { return $this; }
+    protected function guarded(): string { return __METHOD__; }
+}
+class Stranger { private function hidden(): string { return __METHOD__; } }
+
+trait Shared {
+    public function peekPrivate(Holder $h): string { return $h->secret(); }
+    public function peekGuarded(Holder $h): string { return $h->guarded(); }
+}
+class Holder {
+    use Shared;
+    private function secret(): string { return __METHOD__; }
+    protected function guarded(): string { return __METHOD__; }
+}
+class Bystander { use Shared; }
+`,
+  });
+
+  const targets = (caller: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.rel.targetId.startsWith('Method:'))
+      .map((c) => c.rel.targetId)
+      .sort(compareCodeUnits);
+
+  it.each([
+    ['peek', ['Owner.secret']],
+    ['peekChain', ['Owner.same', 'Owner.secret']],
+    ['peekProtected', ['Owner.guarded']],
+  ])('%s reaches the private or protected member of the only using class', (caller, owners) => {
+    expect(targets(caller)).toEqual(owners.map((name) => `Method:src/Peek.php:${name}#0`));
+  });
+
+  it.each(['peekStranger', 'peekPrivate', 'peekGuarded'])(
+    '%s is refused: a class using the trait cannot reach the member',
+    (caller) => {
+      expect(targets(caller)).toEqual([]);
+    },
+  );
+});
+
+// php 8.6: a call written in a trait reaches the private method of the class that
+// uses the trait, whatever the receiver's own class declares: `(new Base)->call(new
+// Child)` runs `Base::m`. Where two classes use the trait, `(new Base2)->call(new
+// Child2)` runs `Base2::m` and `(new Other2)->call(new Child2)` runs `Child2::m`:
+// the call has no single target.
+describe('PHP private methods named from a trait', () => {
+  const result = useFixture('php-trait-private-owner', {
+    'src/Owners.php': `<?php
+namespace App;
+
+trait Dispatch { public function call(Child $x): string { return $x->m(); } }
+class Base {
+    use Dispatch;
+    private function m(): string { return __METHOD__; }
+}
+class Child extends Base { public function m(): string { return __METHOD__; } }
+
+trait Both { public function callBoth(Child2 $x): string { return $x->m(); } }
+class Base2 {
+    use Both;
+    private function m(): string { return __METHOD__; }
+}
+class Other2 { use Both; }
+class Child2 extends Base2 { public function m(): string { return __METHOD__; } }
+`,
+  });
+
+  const targets = (caller: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.rel.targetId.includes('.m#'))
+      .map((c) => c.rel.targetId);
+
+  it('binds to the private method of the only class using the trait', () => {
+    expect(targets('call')).toEqual(['Method:src/Owners.php:Base.m#0']);
+  });
+
+  it('does not bind when the classes using the trait disagree', () => {
+    expect(targets('callBoth')).toEqual([]);
+  });
+});

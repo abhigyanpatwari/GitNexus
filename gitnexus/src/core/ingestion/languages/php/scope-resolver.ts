@@ -22,7 +22,7 @@
 import { indexPhpFluentArguments } from './fluent-arguments.js';
 import { phpCallerPrivateOwners, phpMemberIsAccessible } from './member-visibility.js';
 import { collectTransitiveTraits, rememberDirectTraitUse } from './trait-use.js';
-import type { ParsedFile } from 'gitnexus-shared';
+import type { ParsedFile, ReferenceSite } from 'gitnexus-shared';
 import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
@@ -360,6 +360,30 @@ function phpEmitUnresolvedReceiverEdges(
   return emitted;
 }
 
+/** The resolution of a member call or access among the `candidates` one owner declares. */
+function resolvePhpMemberAt(
+  candidates: readonly SymbolDefinition[],
+  ownerId: string,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  excludeMember?: (member: SymbolDefinition) => boolean,
+): ReceiverMemberResolution | undefined {
+  if (!candidates.length) return undefined;
+  const permitted = candidates.filter(
+    (candidate) =>
+      !excludeMember?.(candidate) &&
+      phpMemberIsAccessible(candidate, ownerId, site.inScope, indexes),
+  );
+  if (permitted.length === 0) return { kind: 'inapplicable', candidateIds: [] };
+  const compatible =
+    site.kind === 'call'
+      ? narrowOverloadCandidates(permitted, site.arity, site.argumentTypes)
+      : permitted;
+  return compatible.length === 1
+    ? { kind: 'resolved', definition: compatible[0]! }
+    : { kind: 'ambiguous', candidateIds: compatible.map((def) => def.nodeId) };
+}
+
 const phpScopeResolver: ScopeResolver = {
   // PHP has separate method and property namespaces. A same-spelled
   // method must never satisfy `$object->property`, or vice versa.
@@ -367,33 +391,22 @@ const phpScopeResolver: ScopeResolver = {
   resolveReceiverMember(owner, name, site, indexes, model, excludeMember) {
     if (!['call', 'read', 'write'].includes(site.kind)) return undefined;
     const members = site.kind === 'call' ? model.methods : model.fields;
-    const resolveAt = (
-      ownerId: string,
-      privateOnly: boolean,
-    ): ReceiverMemberResolution | undefined => {
-      const candidates = members
-        .lookupAllByOwner(ownerId, name)
-        .filter((candidate) => !privateOnly || candidate.restrictedVisibility === 'private');
-      if (!candidates.length) return undefined;
-      const permitted = candidates.filter(
-        (candidate) =>
-          !excludeMember?.(candidate) &&
-          phpMemberIsAccessible(candidate, ownerId, site.inScope, indexes),
+    const resolveAt = (ownerId: string, privateOnly: boolean) =>
+      resolvePhpMemberAt(
+        members
+          .lookupAllByOwner(ownerId, name)
+          .filter((candidate) => !privateOnly || candidate.restrictedVisibility === 'private'),
+        ownerId,
+        site,
+        indexes,
+        excludeMember,
       );
-      if (permitted.length === 0) return { kind: 'inapplicable', candidateIds: [] };
-      const compatible =
-        site.kind === 'call'
-          ? narrowOverloadCandidates(permitted, site.arity, site.argumentTypes)
-          : permitted;
-      return compatible.length === 1
-        ? { kind: 'resolved', definition: compatible[0]! }
-        : { kind: 'ambiguous', candidateIds: compatible.map((def) => def.nodeId) };
-    };
     // A private method of the class the call is written in outranks the receiver's own.
     const callerOwners = phpCallerPrivateOwners(owner.nodeId, site.inScope, indexes);
-    for (const ownerId of callerOwners) {
+    for (const ownerId of callerOwners.owners) {
       const found = resolveAt(ownerId, true);
-      if (found) return found;
+      // A trait used by classes that disagree binds to a different method in each.
+      if (found) return callerOwners.depends ? { kind: 'ambiguous', candidateIds: [] } : found;
     }
     for (const ownerId of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
       const found = resolveAt(ownerId, false);

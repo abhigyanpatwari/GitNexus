@@ -1,7 +1,7 @@
 import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findEnclosingClassDef } from '../../scope-resolution/scope/walkers.js';
-import { phpComposedTraits } from './trait-use.js';
+import { phpComposedTraits, phpTraitUsers } from './trait-use.js';
 
 /**
  * Whether `callerId` composes the trait `traitId` itself, directly or through
@@ -25,11 +25,29 @@ function composesTrait(
   return parent === undefined || !dispatch.mroFor(parent).includes(traitId);
 }
 
+/** Whether code running in the scope of the class `callerId` may name `member`, which `ownerId` declares. */
+function reachableFrom(
+  callerId: string,
+  member: SymbolDefinition,
+  ownerId: string,
+  indexes: ScopeResolutionIndexes,
+): boolean {
+  if (callerId === ownerId || composesTrait(callerId, ownerId, indexes)) return true;
+  const dispatch = indexes.methodDispatch;
+  return (
+    member.restrictedVisibility === 'protected' &&
+    (dispatch.mroFor(callerId).includes(ownerId) || dispatch.mroFor(ownerId).includes(callerId))
+  );
+}
+
 /**
  * Whether a call written in `inScope` may name `member`, which `ownerId`
  * declares. A private member is reachable from its own class and from a class
  * that composes the trait declaring it; a protected one also from a subclass or
- * a parent.
+ * a parent. A trait's methods run in the scope of the class that uses it, so a
+ * call written in a trait must be reachable from every class the index knows
+ * to use that trait: one that is not would fail at run time, and a receiver
+ * with several possible classes is not linked either.
  */
 export function phpMemberIsAccessible(
   member: SymbolDefinition,
@@ -41,13 +59,19 @@ export function phpMemberIsAccessible(
   const caller = findEnclosingClassDef(inScope, indexes, { stopAtUnnamedClass: true });
   if (!caller) return false;
   if (caller.nodeId === ownerId) return true;
-  if (composesTrait(caller.nodeId, ownerId, indexes)) return true;
-  const dispatch = indexes.methodDispatch;
-  return (
-    member.restrictedVisibility === 'protected' &&
-    (dispatch.mroFor(caller.nodeId).includes(ownerId) ||
-      dispatch.mroFor(ownerId).includes(caller.nodeId))
+  return runScopes(caller, indexes).every((id) => reachableFrom(id, member, ownerId, indexes));
+}
+
+/**
+ * The classes in whose scope code written in `caller` runs: the class itself, or
+ * for a trait every class the index knows to use it (the trait alone when none).
+ */
+function runScopes(caller: SymbolDefinition, indexes: ScopeResolutionIndexes): readonly string[] {
+  if (caller.type !== 'Trait') return [caller.nodeId];
+  const users = phpTraitUsers(indexes.methodDispatch.mroByOwnerDefId, caller.nodeId).filter(
+    (id) => indexes.defs.get(id)?.type !== 'Trait',
   );
+  return users.length > 0 ? users : [caller.nodeId];
 }
 
 /**
@@ -57,19 +81,35 @@ export function phpMemberIsAccessible(
  * call on a `Child` receiver reaches `Parent`'s private method even when `Child`
  * declares one of the same name. That holds when the calling class is an ancestor
  * of the receiver's class; the owners are the calling class and the traits it
- * composes (their members were copied into it).
+ * composes (their members were copied into it). A call written in a trait runs in
+ * each using class: `depends` is set when those classes disagree, and the owners
+ * are then those of all of them.
  */
 export function phpCallerPrivateOwners(
   receiverOwnerId: string,
   inScope: ScopeId,
   indexes: ScopeResolutionIndexes,
-): readonly string[] {
+): { readonly owners: readonly string[]; readonly depends: boolean } {
   const caller = findEnclosingClassDef(inScope, indexes, { stopAtUnnamedClass: true });
+  const perScope = caller
+    ? runScopes(caller, indexes).map((id) => ownersInScope(receiverOwnerId, id, indexes))
+    : [];
+  return {
+    owners: [...new Set(perScope.flat())],
+    depends: perScope.some((owners) => owners.join() !== perScope[0].join()),
+  };
+}
+
+function ownersInScope(
+  receiverOwnerId: string,
+  scopeClassId: string,
+  indexes: ScopeResolutionIndexes,
+): readonly string[] {
   const dispatch = indexes.methodDispatch;
-  if (!caller || caller.nodeId === receiverOwnerId) return [];
-  if (!dispatch.extendsOnlyMroFor?.(receiverOwnerId).includes(caller.nodeId)) return [];
+  if (scopeClassId === receiverOwnerId) return [];
+  if (!dispatch.extendsOnlyMroFor?.(receiverOwnerId).includes(scopeClassId)) return [];
   const traits = dispatch
-    .mroFor(caller.nodeId)
-    .filter((traitId) => composesTrait(caller.nodeId, traitId, indexes));
-  return [caller.nodeId, ...traits];
+    .mroFor(scopeClassId)
+    .filter((traitId) => composesTrait(scopeClassId, traitId, indexes));
+  return [scopeClassId, ...traits];
 }
