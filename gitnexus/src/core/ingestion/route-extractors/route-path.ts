@@ -101,3 +101,98 @@ export function stripLeadingTemplatePrefix(url: string): string | null {
   const rest = url.replace(/^(?:\$\{[^}]*\})+/, '');
   return rest.startsWith('/') && !rest.startsWith('//') ? rest : null;
 }
+
+/** Characters after which a slash starts a regular expression: no operand is there to divide. */
+const BEFORE_REGEX = new Set('(,=:[!&|?{};+-*%<>~^');
+const LINE_END = /[\n\r\u2028\u2029]/;
+/** Templates nested in one another beyond this are read as text that cannot be delimited. */
+const MAX_TEMPLATE_DEPTH = 32;
+
+/** Index of the quote that closes the string opened at `open`, or -1. */
+function quotedEnd(text: string, open: number): number {
+  for (let i = open + 1; i < text.length; i++) {
+    if (text[i] === '\\') i++;
+    else if (text[i] === text[open]) return i;
+  }
+  return -1;
+}
+
+/** Index of the backtick that closes the template opened at `open`, or -1. */
+function templateEnd(text: string, open: number, depth: number): number {
+  for (let i = open + 1; i < text.length; i++) {
+    if (text[i] === '\\') {
+      i++;
+    } else if (text[i] === '`') {
+      return i;
+    } else if (text[i] === '$' && text[i + 1] === '{') {
+      const close = templateSubstitutionEnd(text, i + 1, depth + 1);
+      if (close < 0) return -1;
+      i = close;
+    }
+  }
+  return -1;
+}
+
+/** Index of the slash that closes the regular expression opened at `open`, or -1. */
+function regexEnd(text: string, open: number): number {
+  let inClass = false;
+  for (let i = open + 1; i < text.length && !LINE_END.test(text[i]); i++) {
+    if (text[i] === '\\') i++;
+    else if (text[i] === '[') inClass = true;
+    else if (text[i] === ']') inClass = false;
+    else if (text[i] === '/' && !inClass) return i;
+  }
+  return -1;
+}
+
+/** Index of the last character of the comment opened at `open`, or -1 when it never ends. */
+function commentEnd(text: string, open: number): number {
+  if (text[open + 1] === '*') {
+    const close = text.indexOf('*/', open + 2);
+    return close < 0 ? -1 : close + 1;
+  }
+  const lineEnd = text.slice(open).search(LINE_END);
+  return lineEnd < 0 ? -1 : open + lineEnd - 1;
+}
+
+/**
+ * Index of the last character of the string, template, comment or regular expression that starts
+ * at `at`, `at` itself for any other character, -1 for one that never ends. `previous` is the last
+ * significant character before `at`, which tells a regular expression from a division.
+ */
+function literalEnd(text: string, at: number, previous: string, depth: number): number {
+  const char = text[at];
+  if (char === '"' || char === "'") return quotedEnd(text, at);
+  if (char === '`') return templateEnd(text, at, depth);
+  if (char !== '/') return at;
+  if (text[at + 1] === '/' || text[at + 1] === '*') return commentEnd(text, at);
+  return BEFORE_REGEX.has(previous) ? regexEnd(text, at) : at;
+}
+
+/** Whether the token that starts at `at` and ends at `end` is a comment, not a regular expression. */
+const isComment = (text: string, at: number, end: number): boolean =>
+  end > at && text[at] === '/' && (text[at + 1] === '/' || text[at + 1] === '*');
+
+/**
+ * Index of the `}` that closes the `${` whose brace is at `open`, or -1 when the text does not
+ * close it. The substitution holds an expression, so a brace in a string, a nested template, a
+ * comment or a regular expression inside it does not count. The caller reads -1 as text it cannot
+ * delimit, never as an empty substitution.
+ */
+export function templateSubstitutionEnd(text: string, open: number, nesting = 0): number {
+  if (nesting > MAX_TEMPLATE_DEPTH) return -1;
+  let depth = 0;
+  let previous = '{';
+  for (let i = open; i < text.length; i++) {
+    const end = literalEnd(text, i, previous, nesting);
+    if (end < 0) return -1;
+    const char = text[i];
+    if (end === i && (char === '{' || char === '}')) {
+      depth += char === '{' ? 1 : -1;
+      if (depth === 0) return i;
+    }
+    if (!/\s/.test(char) && !isComment(text, i, end)) previous = char;
+    i = end;
+  }
+  return -1;
+}

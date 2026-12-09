@@ -2527,6 +2527,63 @@ describe('withUrlBasePath', () => {
   });
 });
 
+// A substitution is code: the `}` that ends it is the one the syntax closes, whatever strings,
+// templates, comments or regular expressions inside it hold. Node evaluates each template below
+// to a URL whose `..` segment the request resolves, so a guard that lost the text after a
+// brace inside the substitution would splice the base into a path the request does not take.
+describe('a substitution that holds a brace of its own', () => {
+  const SUBSTITUTIONS = [
+    ['a double-quoted string', 'dir + "{"'],
+    ['a single-quoted string', "dir + '{'"],
+    ['a template string', 'dir + `{`'],
+    ['a closing brace in a string', 'dir + "}"'],
+    ['a string with an escaped quote', String.raw`dir + "\"{"`],
+    ['a nested template with its own substitution', 'dir + `${"{"}-${dir}`'],
+    ['a block comment', 'dir /* { */'],
+    ['a line comment', 'dir // {\n'],
+    ['a regular expression', 'dir.replace(/[{]/g, "")'],
+    ['a regular expression with a quote', 'dir.replace(/"{/g, "")'],
+    ['a division', '(dir.length / 2) + "{" + (dir.length / 3)'],
+    ['an object literal', '({ a: dir }).a'],
+  ] as const;
+
+  const evaluate = (template: string): string =>
+    new Function('API', 'dir', `return ${template};`)('https://host.example/api', 'd') as string;
+
+  it.each(SUBSTITUTIONS)('declines a parent segment after %s', (_label, expression) => {
+    const template = `\`\${API}/files/\${${expression}}/../admin\``;
+    // The request resolves `..` against the segment before it: it reaches /api/files/admin.
+    expect(new URL(evaluate(template)).pathname).toMatch(/^\/api\/files\/(?!.*\.\.)/);
+    expect(withUrlBasePath(template, '/api')).toBeUndefined();
+  });
+
+  it.each(SUBSTITUTIONS)('splices the base into a path that follows %s', (_label, expression) => {
+    const template = `\`\${API}/files/\${${expression}}/x\``;
+    expect(new URL(evaluate(template)).pathname).toMatch(/^\/api\/files\/.*\/x$/);
+    expect(withUrlBasePath(template, '/api')).toBe(`\`/api/files/\${${expression}}/x\``);
+  });
+
+  it.each(SUBSTITUTIONS)('reads %s as one parameter of the route', (_label, expression) => {
+    const template = `\`/files/\${${expression}}/x/\${dir}\``;
+    expect(normalizeFetchURL(template)).toBe('/files/[param]/x/[param]');
+  });
+
+  it('reads templates nested within the bound and declines those beyond it', () => {
+    const nested = (levels: number): string => {
+      let expression = 'dir';
+      for (let level = 0; level < levels; level++) expression = '`${' + expression + '}`';
+      return expression;
+    };
+    const within = '`${API}/f/${' + nested(8) + '}/x`';
+    expect(withUrlBasePath(within, '/api')).toBe('`/api/f/${' + nested(8) + '}/x`');
+    expect(withUrlBasePath('`${API}/f/${' + nested(500) + '}/x`', '/api')).toBeUndefined();
+  });
+
+  it('declines a template whose substitution does not close', () => {
+    expect(withUrlBasePath('`${API}/files/${dir + "}"/../admin`', '/api')).toBeUndefined();
+  });
+});
+
 describe('resolveFetchUrlBases', () => {
   const imported = (specifier: string, importedName = 'API'): FetchUrlBase => ({
     kind: 'import',

@@ -3,7 +3,7 @@
 // Converts file paths to route URLs, extracts HTTP methods from App Router
 // route handlers, normalises fetch URLs, and matches fetch calls to routes.
 
-import { stripLeadingTemplatePrefix } from './route-path.js';
+import { stripLeadingTemplatePrefix, templateSubstitutionEnd } from './route-path.js';
 
 // Convert a Next.js file path to its API route URL.
 // Supports both App Router (app/**/route.ts) and Pages Router
@@ -38,7 +38,7 @@ export function nextjsFileToRouteURL(filePath: string): string | null {
 
 const PARAM = '\uE000';
 
-/** Replace each brace-balanced `${…}` with PARAM, keeping nested templates inside it. */
+/** Replace each `${…}` with PARAM, keeping nested templates, strings and comments inside it. */
 function collapseInterpolations(url: string): string {
   let out = '';
   for (let i = 0; i < url.length; i++) {
@@ -46,13 +46,8 @@ function collapseInterpolations(url: string): string {
       out += url[i];
       continue;
     }
-    let depth = 0;
-    let end = i + 1;
-    for (; end < url.length; end++) {
-      if (url[end] === '{') depth++;
-      else if (url[end] === '}' && --depth === 0) break;
-    }
-    if (end >= url.length) return out + url.slice(i);
+    const end = templateSubstitutionEnd(url, i + 1);
+    if (end < 0) return out + url.slice(i);
     out += PARAM;
     i = end;
   }

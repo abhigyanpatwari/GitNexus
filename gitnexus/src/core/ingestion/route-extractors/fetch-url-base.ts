@@ -1,5 +1,6 @@
 import { inSeries } from '../../../lib/utils.js';
 import { tarjanScc } from '../cfg/reaching-defs-graph.js';
+import { templateSubstitutionEnd } from './route-path.js';
 
 /**
  * What the leading `${name}` of a URL template names. A base declared in the
@@ -40,33 +41,34 @@ export function withUrlBasePath(fetchURL: string, path: string): string | undefi
   const end = fetchURL.indexOf('}', start);
   if (fetchURL[end + 1] !== '/') return undefined;
   const rest = fetchURL.slice(end + 1);
-  // `${API}/../admin` leaves the base: the spliced text is not the path requested.
+  // `${API}/../admin` leaves the base: the spliced text is not the path requested. Text whose
+  // substitutions cannot be delimited does not say which path it requests either.
   const pathname = writtenPath(rest);
-  if (pathname.includes('//') || DOT_SEGMENT.test(pathname)) return undefined;
+  if (pathname === undefined || pathname.includes('//') || DOT_SEGMENT.test(pathname))
+    return undefined;
   return fetchURL.slice(0, start) + path + rest;
 }
 
 /**
  * The path the text of a URL template writes: what precedes its query or
- * fragment, with a `$` for each `${…}`, delimited by counting braces. This is
- * the reading of a caller that holds the text alone; where the tree is at
- * hand, `urlBaseName` decides, and a brace inside a string or a comment of a
- * substitution cannot mislead it.
+ * fragment, with a `$` for each `${…}`, or undefined when a substitution does not close. A
+ * substitution is an expression, so `templateSubstitutionEnd` delimits it by its syntax: a brace
+ * in a string, a nested template, a comment or a regular expression inside it ends nothing.
  */
-function writtenPath(url: string): string {
+function writtenPath(url: string): string | undefined {
   let out = '';
-  let depth = 0;
   for (let i = 0; i < url.length; i++) {
     const char = url[i];
-    if (depth > 0) {
-      if (char === '{') depth++;
-      else if (char === '}') depth--;
-    } else if (char === '$' && url[i + 1] === '{') {
+    if (char === '$' && url[i + 1] === '{') {
+      const end = templateSubstitutionEnd(url, i + 1);
+      if (end < 0) return undefined;
       out += char;
-      depth = 1;
-      i++;
-    } else if (char === '?' || char === '#') break;
-    else out += char;
+      i = end;
+    } else if (char === '?' || char === '#') {
+      break;
+    } else {
+      out += char;
+    }
   }
   return out;
 }
