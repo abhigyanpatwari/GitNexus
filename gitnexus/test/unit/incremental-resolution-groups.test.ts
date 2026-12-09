@@ -255,6 +255,22 @@ describe('incremental resolution groups', () => {
       expect([...(await readsOf(root, ['unrelated.txt']))]).toEqual(['tsconfig.json']);
     });
 
+    it('lists a followed base under its repository path when the checkout is reached through a link', async () => {
+      const root = await makeRepo({
+        'tsconfig.json': JSON.stringify({ extends: '@acme/tsconfig/base.json' }),
+        'packages/tsconfig/base.json': '{}',
+        'node_modules/@acme/tsconfig': { link: '../../packages/tsconfig' },
+      });
+      const linkedRoot = `${root}-link`;
+      await fs.symlink(root, linkedRoot, 'dir');
+      roots.push(linkedRoot);
+      const reads = await readsOf(linkedRoot, ['packages/tsconfig/base.json']);
+      expect(reads).toContain('packages/tsconfig/base.json');
+      expect(
+        [...reads].filter((file) => file.startsWith('..') || file.includes('node_modules')),
+      ).toEqual([]);
+    });
+
     it('never lists a file outside the repository', async () => {
       const root = await makeRepo({
         'tsconfig.json': JSON.stringify({ extends: '../outside.json' }),

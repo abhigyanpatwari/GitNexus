@@ -207,7 +207,7 @@ export async function loadTsconfigIndex(repoRoot: string): Promise<TsconfigIndex
     (entry) => !programs.has(entry.path) && !reads.extended.has(entry.path),
   );
   return {
-    configFiles: repoFiles(repoRoot, [...pathsToRead, ...reads.tried]),
+    configFiles: repoFiles(await rootsOf(repoRoot), [...pathsToRead, ...reads.tried]),
     scopes,
     programs: ranked.filter((entry) => programs.has(entry.path)).map((entry) => entry.scope),
     standalonePrograms: standalone.map((entry) => entry.scope),
@@ -481,17 +481,41 @@ async function danglingLinkTarget(link: string): Promise<string | undefined> {
   }
 }
 
-/** The paths inside the repository that its scan can see: no `node_modules`, nothing outside. */
-function repoFiles(repoRoot: string, absolutePaths: Iterable<string>): string[] {
+/**
+ * The paths inside the repository that its scan can see: no `node_modules`, nothing outside.
+ * `repoRoots` is the root as the caller named it and its real path: a checkout reached
+ * through a link has its followed files under the second.
+ */
+function repoFiles(repoRoots: readonly string[], absolutePaths: Iterable<string>): string[] {
   const inside = new Set<string>();
   for (const absolute of absolutePaths) {
-    const relative = path.relative(repoRoot, absolute);
-    const segments = relative.split(path.sep);
-    if (!relative || path.isAbsolute(relative)) continue;
-    if (segments[0] === '..' || segments.includes('node_modules')) continue;
-    inside.add(segments.join('/'));
+    for (const root of repoRoots) {
+      const relative = repoPathBelow(root, absolute);
+      if (relative === undefined) continue;
+      inside.add(relative);
+      break;
+    }
   }
   return [...inside].sort(compareCodeUnits);
+}
+
+/** `absolute` as a path below `root`, or undefined when it is outside or under `node_modules`. */
+function repoPathBelow(root: string, absolute: string): string | undefined {
+  const relative = path.relative(root, absolute);
+  if (!relative || path.isAbsolute(relative)) return undefined;
+  const segments = relative.split(path.sep);
+  if (segments[0] === '..' || segments.includes('node_modules')) return undefined;
+  return segments.join('/');
+}
+
+/** `repoRoot` and, when it differs, the directory it really is. */
+async function rootsOf(repoRoot: string): Promise<string[]> {
+  try {
+    const real = await fs.realpath(repoRoot);
+    return real === repoRoot ? [repoRoot] : [repoRoot, real];
+  } catch {
+    return [repoRoot];
+  }
 }
 
 async function findTsconfigFiles(repoRoot: string): Promise<string[]> {
