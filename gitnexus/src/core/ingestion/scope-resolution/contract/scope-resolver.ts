@@ -1304,6 +1304,16 @@ export interface ScopeResolver {
    */
   readonly constructorCallTargetsClass?: boolean;
 
+  /** A bare constructor's selected type may come from a file-wide import or local binding.
+   * Return false only when the declaration is provably invisible at this site. */
+  readonly isBareConstructorCandidatePlausible?: (ctx: {
+    readonly callerParsed: ParsedFile;
+    readonly candidate: SymbolDefinition;
+    readonly workspaceParsedFiles: readonly ParsedFile[];
+    readonly site: ReferenceSite;
+    readonly resolutionConfig?: unknown;
+  }) => boolean;
+
   /**
    * Resolve a written constructor path in the caller's lexical scope and compilation.
    * A call written with a bare name passes that name.
