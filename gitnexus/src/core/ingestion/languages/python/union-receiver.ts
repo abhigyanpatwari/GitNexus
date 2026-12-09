@@ -122,6 +122,11 @@ function typingConstructor(
   });
   const scope = binding.scope;
   const [claim, ...others] = binding.claims;
+  // `lookupNameClaim` answers with the claims visible at the annotation's position.
+  // A second one (a bare `Union = Replacement` after the import, or any other binding
+  // form) means the annotation may read another object than typing.Union: decline.
+  // python.test.ts pins it: "Python union receiver after a module-level rebinding
+  // of the constructor" and "... across a bare reassignment of the imported name".
   if (!scope || !claim || others.length > 0) return undefined;
   // Reconciliation marks a mixed import/assignment as competing even at an
   // eager annotation preceding the assignment. Its first store can still prove the import.

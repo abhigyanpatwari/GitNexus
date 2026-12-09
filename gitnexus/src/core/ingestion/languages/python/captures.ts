@@ -418,8 +418,10 @@ function remapCaptureMatch(
 
 /**
  * Record fixed positional argument counts for inferred method results
- * and missing-member subtype dispatch. Ordinary reference arity stays unchanged:
- * count-only metadata cannot model Python keyword binding or definition order.
+ * and missing-member subtype dispatch, and the keywords of a member call for
+ * union argument binding. Ordinary reference arity stays unchanged: count-only
+ * metadata cannot model Python keyword binding or definition order. A call that
+ * unpacks `*` or `**` arguments is recorded for neither.
  */
 function recordPythonSubtypeCallShape(
   grouped: Record<string, Capture>,

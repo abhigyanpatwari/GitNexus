@@ -3226,7 +3226,8 @@ def shadowed_typing(x: Union[A, B]): return x.count(2)
   });
 });
 
-// python3.13: `from typing import Union` followed by any other binding of
+// python3.13 (every row run in all three annotation positions): `from typing import
+// Union` followed by any other binding of
 // `Union` at module level leaves the replacement in the name, and an annotation
 // evaluated afterwards (deferred by quotes or `from __future__ import
 // annotations`, or run later from a function) reads it; an annotation evaluated
@@ -3241,7 +3242,8 @@ describe('Python union receiver after a module-level rebinding of the constructo
     ['augmented assignment', 'Union |= tuple'],
     ['annotated assignment', 'Union: type = tuple'],
     ['for target', 'for Union in (tuple,): pass'],
-    ['with target', 'with open("f") as Union: pass'],
+    // `open("f")` raises before it binds, which leaves typing.Union in place.
+    ['with target', 'import contextlib\nwith contextlib.nullcontext(tuple) as Union: pass'],
     // The handler must run for the name to be bound: python3.13 binds `Union` to the
     // exception and deletes it when the handler ends, so the annotation raises NameError.
     ['except target', 'try:\n    raise ValueError\nexcept ValueError as Union:\n    pass'],
