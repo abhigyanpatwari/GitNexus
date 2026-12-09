@@ -62,6 +62,18 @@ function returnedMapKeys(decl: SyntaxNode): Map<string, number> {
   return keys;
 }
 
+function moduleProperty(decl: SyntaxNode): [string, Value] | undefined {
+  const variable = named(decl, 'variable_declaration');
+  const id = variable && named(variable, 'simple_identifier');
+  if (!id) return;
+  const isConst = /(?:^|\s)const(?:\s|$)/u.test(named(decl, 'modifiers')?.text ?? '');
+  const written = named(variable, 'user_type')?.text;
+  return [
+    id.text,
+    { constant: isConst ? (written ?? simpleValue(decl.lastNamedChild)) : undefined },
+  ];
+}
+
 function moduleDeclaration(decl: SyntaxNode): [string, Value] | undefined {
   if (decl.type === 'class_declaration') {
     const name = named(decl, 'type_identifier')?.text;
@@ -83,16 +95,7 @@ function moduleDeclaration(decl: SyntaxNode): [string, Value] | undefined {
     const result = named(decl, 'user_type')?.text ?? exact;
     return [name, { result }];
   }
-  if (decl.type !== 'property_declaration') return;
-  const variable = named(decl, 'variable_declaration');
-  const id = variable && named(variable, 'simple_identifier');
-  if (!id) return;
-  const isConst = /(?:^|\s)const(?:\s|$)/u.test(named(decl, 'modifiers')?.text ?? '');
-  const written = named(variable, 'user_type')?.text;
-  return [
-    id.text,
-    { constant: isConst ? (written ?? simpleValue(decl.lastNamedChild)) : undefined },
-  ];
+  if (decl.type === 'property_declaration') return moduleProperty(decl);
 }
 
 function straightStatements(child: SyntaxNode, operand: SyntaxNode): boolean {
