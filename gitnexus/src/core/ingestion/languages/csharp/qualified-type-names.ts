@@ -1566,6 +1566,15 @@ class CsharpConstructorNames {
     const bound = this.constructionName(raw, start, owner, access);
     if (bound === null) return constructorRefusal('ambiguous imported type', [], 'ambiguous');
     if (!bound?.types) return this.missingConstructor(raw, start, owner, call);
+    if (
+      call.site.constructorInitializer === 'base' &&
+      bound.types.every((part) => part.type === 'Interface')
+    ) {
+      // An interface-only class base list leaves the direct base as System.Object.
+      return call.site.arity
+        ? constructorRefusal('constructor argument count')
+        : constructorRefusal('implicit base constructor has no source definition', [], 'unknown');
+    }
     const parent = bound.space.local?.types.get(parentName(bound.path));
     // Inside the imported type's own declaration, lexical lookup finds it before the directive.
     if (!call.site.constructorInitializer && !parent && !bound.viaStaticImport) return undefined;
