@@ -75,17 +75,29 @@ describe('agent limits settings-service helpers', () => {
     };
     expect(getModelNameForSettings(openAISettings)).toBe('gpt-4o');
 
-    const azureSettings = {
+    const azureModelNamedDeployment = {
       ...base,
       activeProvider: 'azure-openai' as const,
       azureOpenAI: {
         apiKey: 'k',
         endpoint: 'https://example.openai.azure.com',
-        deploymentName: 'gpt-4o-mini-deploy',
+        deploymentName: 'gpt-4o-mini',
         model: 'gpt-4o',
       },
     };
-    expect(getModelNameForSettings(azureSettings)).toBe('gpt-4o-mini-deploy');
+    expect(getModelNameForSettings(azureModelNamedDeployment)).toBe('gpt-4o-mini');
+
+    const azureAliasDeployment = {
+      ...base,
+      activeProvider: 'azure-openai' as const,
+      azureOpenAI: {
+        apiKey: 'k',
+        endpoint: 'https://example.openai.azure.com',
+        deploymentName: 'production-chat',
+        model: 'gpt-4o',
+      },
+    };
+    expect(getModelNameForSettings(azureAliasDeployment)).toBe('gpt-4o');
 
     const providerCases = [
       ['gemini', { gemini: { apiKey: 'k', model: 'gemini-2.5-flash' } }, 'gemini-2.5-flash'],

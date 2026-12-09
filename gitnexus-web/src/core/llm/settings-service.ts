@@ -5,6 +5,7 @@
  * All API keys are stored locally - never sent to any server except the LLM provider.
  */
 
+import { getModelPricing } from './pricing';
 import {
   LLMSettings,
   DEFAULT_LLM_SETTINGS,
@@ -74,8 +75,14 @@ export const getModelNameForSettings = (settings: LLMSettings): string => {
   switch (settings.activeProvider) {
     case 'openai':
       return settings.openai?.model ?? '';
-    case 'azure-openai':
-      return settings.azureOpenAI?.deploymentName || settings.azureOpenAI?.model || '';
+    case 'azure-openai': {
+      const deploymentName = settings.azureOpenAI?.deploymentName?.trim();
+      const model = settings.azureOpenAI?.model?.trim();
+      if (deploymentName && getModelPricing('azure-openai', deploymentName)) {
+        return deploymentName;
+      }
+      return model || deploymentName || '';
+    }
     case 'gemini':
       return settings.gemini?.model ?? '';
     case 'anthropic':
