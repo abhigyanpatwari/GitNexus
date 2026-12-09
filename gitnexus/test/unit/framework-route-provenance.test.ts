@@ -523,6 +523,96 @@ function handler() {} function other() {}`);
     },
   );
 
+  // `require('express')` resolves upward from the importing file (node: a package without its
+  // own `express` gets the nearest ancestor's), so the nearest manifest that declares express,
+  // in any version, decides; no declaring manifest means not Express 4.
+  const express = (range: string) => JSON.stringify({ dependencies: { express: range } });
+  const bare = JSON.stringify({ name: 'nested' });
+  const deepFive = `${deepDir}/e5`;
+  it.each([
+    [
+      'a nested manifest without express under Express 4',
+      { '': express('^4.21.2'), pkg: bare },
+      'pkg/src',
+      ['/items/:id?'],
+    ],
+    [
+      'two nested manifests without express under Express 4',
+      { '': express('^4.21.2'), pkg: bare, 'pkg/inner': bare },
+      'pkg/inner/src',
+      ['/items/:id?'],
+    ],
+    [
+      'a nested Express 5 under Express 4',
+      { '': express('^4.21.2'), pkg: express('^5.3.0') },
+      'pkg/src',
+      [],
+    ],
+    [
+      'a nested Express 4 under Express 5',
+      { '': express('^5.3.0'), pkg: express('~4.21.0') },
+      'pkg/src',
+      ['/items/:id?'],
+    ],
+    [
+      'a nested Express 5 declared as a dev dependency',
+      { '': express('^4.21.2'), pkg: JSON.stringify({ devDependencies: { express: '^5.3.0' } }) },
+      'pkg/src',
+      [],
+    ],
+    [
+      'a nested manifest that declares Express 4 and a range that admits 5',
+      {
+        '': express('^4.21.2'),
+        pkg: JSON.stringify({
+          dependencies: { express: '^4.21.2' },
+          devDependencies: { express: '>=4' },
+        }),
+      },
+      'pkg/src',
+      [],
+    ],
+    ['no manifest declares express', { '': bare, pkg: bare }, 'pkg/src', []],
+    [
+      'a manifest without express beyond the truncated scan under Express 4',
+      { '': express('^4.21.2'), [`${deepDir}/mid`]: bare, [`${deepDir}/mid/leaf`]: bare },
+      `${deepDir}/mid/leaf/src`,
+      ['/items/:id?'],
+    ],
+    [
+      'a manifest without express under a deep Express 5 under Express 4',
+      { '': express('^4.21.2'), [deepFive]: express('^5.3.0'), [`${deepFive}/x`]: bare },
+      `${deepFive}/x/src`,
+      [],
+    ],
+    [
+      'a manifest without express under a deep Express 4 under Express 5',
+      { '': express('^5.3.0'), [deepFive]: express('^4.21.2'), [`${deepFive}/x`]: bare },
+      `${deepFive}/x/src`,
+      ['/items/:id?'],
+    ],
+  ])(
+    'applies the nearest manifest that declares express: %s',
+    async (_label, manifests, dir, expected) => {
+      const root = packages.dir();
+      for (const [at, manifest] of Object.entries(manifests)) {
+        mkdirSync(path.join(root, at), { recursive: true });
+        writeFileSync(path.join(root, at, 'package.json'), manifest);
+      }
+      mkdirSync(path.join(root, dir), { recursive: true });
+      const filePath = `${dir}/server.ts`;
+      const source = optionalRoute('/items/:id?');
+      for (const options of [undefined, { scanFiles: [filePath] }]) {
+        const config = { nodeWorkspacePackages: await loadNodeWorkspacePackages(root, options) };
+        const resolved = typescriptProvider.resolveRouteFacts?.(
+          [{ filePath, facts: facts(source, filePath) }],
+          { resolveImportTargets: () => [], resolutionConfigFor: () => config },
+        );
+        expect(resolved?.map(({ routePath }) => routePath)).toEqual(expected);
+      }
+    },
+  );
+
   // path-to-regexp 0.1.12, the matcher of Express 4, rewrites only `.`, `*` and `/(` in a
   // literal and reads a parameter name as `\w+`, so a non-ASCII literal segment is plain text.
   it.each(['/café/:id?', '/日本/:id?', '/a/ü-é_~/:id?'])(
