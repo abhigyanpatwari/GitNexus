@@ -416,6 +416,45 @@ describe('getCanonicalRepoRoot', () => {
   });
 });
 
+describe('resolveRepoIdentityRoot', () => {
+  it.each(['ordinary', 'GIT_DIR', 'GIT_COMMON_DIR', 'commondir', 'symlink'] as const)(
+    'preserves Git identity for %s checkouts',
+    async (layout) => {
+      const { getCanonicalRepoRoot, resolveRepoIdentityRoot } =
+        await import('../../src/storage/git.js');
+      const root = fs.realpathSync.native(makeIsolatedTempDir('gitnexus-identity-'));
+      let repo = path.join(root, 'repo');
+      const other = path.join(root, 'other');
+      vi.stubEnv('GIT_DIR', undefined);
+      vi.stubEnv('GIT_COMMON_DIR', undefined);
+      try {
+        for (const directory of [repo, other]) {
+          fs.mkdirSync(directory);
+          execFileSync(gitExecutable, ['init', '-q'], { cwd: directory, stdio: 'pipe' });
+        }
+        if (layout === 'GIT_DIR' || layout === 'GIT_COMMON_DIR')
+          vi.stubEnv(layout, path.join(other, '.git'));
+        else if (layout === 'commondir')
+          fs.writeFileSync(path.join(repo, '.git', 'commondir'), path.join(other, '.git') + '\n');
+        else if (layout === 'symlink') {
+          const link = path.join(root, 'linked-name');
+          fs.symlinkSync(repo, link, 'junction');
+          repo = link;
+        }
+        const canonical = getCanonicalRepoRoot(repo);
+        expect(canonical).not.toBeNull();
+        expect(resolveRepoIdentityRoot(repo)).toBe(canonical);
+        const subdir = path.join(repo, 'subdir');
+        fs.mkdirSync(subdir);
+        expect(resolveRepoIdentityRoot(subdir)).toBe(path.resolve(subdir));
+      } finally {
+        vi.unstubAllEnvs();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
 // ─── selfCommitContextFiles (#2639) ────────────────────────────────────────
 
 describe('selfCommitContextFiles', () => {
@@ -924,6 +963,88 @@ describe('isWorkingTreeDirty', () => {
       expect(isWorkingTreeDirty(repo)).toBe(true);
     } finally {
       process.env.PATH = savedPath;
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('listUntrackedPaths', () => {
+  it('returns only untracked paths and omits GitNexus-managed writes', async () => {
+    const { listUntrackedPaths } = await import('../../src/storage/git.js');
+    const repo = makeIsolatedGitRepo();
+    try {
+      fs.writeFileSync(path.join(repo, 'README.md'), 'hi');
+      execFileSync(gitExecutable, ['add', '--', 'README.md'], { cwd: repo, stdio: 'ignore' });
+      execFileSync(gitExecutable, ['commit', '-q', '-m', 'init'], {
+        cwd: repo,
+        stdio: 'ignore',
+      });
+      fs.writeFileSync(path.join(repo, 'README.md'), 'edited\n');
+      fs.writeFileSync(path.join(repo, 'extra.ts'), 'export const n = 1;\n');
+      fs.mkdirSync(path.join(repo, '.gitnexus'), { recursive: true });
+      fs.writeFileSync(path.join(repo, '.gitnexus', 'meta.json'), '{}');
+
+      expect(listUntrackedPaths(repo)).toEqual(['extra.ts']);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('returns null outside a git repository', async () => {
+    const { listUntrackedPaths } = await import('../../src/storage/git.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gnx-no-git-'));
+    try {
+      expect(listUntrackedPaths(dir)).toBeNull();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('lists root-level untracked paths when called from a nested directory', async () => {
+    const { listUntrackedPaths } = await import('../../src/storage/git.js');
+    const repo = makeIsolatedGitRepo();
+    try {
+      fs.writeFileSync(path.join(repo, 'README.md'), 'hi');
+      execFileSync(gitExecutable, ['add', '--', 'README.md'], { cwd: repo, stdio: 'ignore' });
+      execFileSync(gitExecutable, ['commit', '-q', '-m', 'init'], {
+        cwd: repo,
+        stdio: 'ignore',
+      });
+      const nested = path.join(repo, 'pkg', 'inner');
+      fs.mkdirSync(nested, { recursive: true });
+      fs.writeFileSync(path.join(repo, 'extra.ts'), 'export const n = 1;\n');
+
+      // Status `-- .` from `nested` alone would miss `extra.ts` at the root.
+      expect(listUntrackedPaths(nested)).toEqual(['extra.ts']);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('does not rewrite the index stat cache when probing untracked paths (#4183)', async () => {
+    const { listUntrackedPaths } = await import('../../src/storage/git.js');
+    const repo = makeIsolatedGitRepo();
+    try {
+      fs.writeFileSync(path.join(repo, 'README.md'), 'hi');
+      execFileSync(gitExecutable, ['add', '--', 'README.md'], { cwd: repo, stdio: 'ignore' });
+      execFileSync(gitExecutable, ['commit', '-q', '-m', 'init'], {
+        cwd: repo,
+        stdio: 'ignore',
+      });
+      const nested = path.join(repo, 'pkg', 'inner');
+      fs.mkdirSync(nested, { recursive: true });
+      fs.writeFileSync(path.join(repo, 'extra.ts'), 'export const n = 1;\n');
+
+      const indexPath = path.join(repo, '.git', 'index');
+      // Content-identical mtime bump: plain `git status` would refresh and
+      // rewrite the index even though nothing is staged.
+      const now = new Date();
+      fs.utimesSync(path.join(repo, 'README.md'), now, now);
+
+      const before = fs.readFileSync(indexPath);
+      expect(listUntrackedPaths(nested)).toEqual(['extra.ts']);
+      expect(fs.readFileSync(indexPath)).toEqual(before);
+    } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
   });

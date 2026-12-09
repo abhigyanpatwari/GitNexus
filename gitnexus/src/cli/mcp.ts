@@ -94,6 +94,18 @@ export async function startMcpUpdateNotifier(
   process.once('exit', () => stop?.());
 }
 
+/**
+ * Parse `mcp --http --port`: a digit-only integer from 1 to 65535, default
+ * 3000. `Number()` alone accepted `0x1F90`, `1e3` and `80.0` as valid ports,
+ * unlike `serve --port`. Kept inline: this module's static imports must stay
+ * leaf-only (see the module doc).
+ */
+export function parseMcpHttpPort(raw: string | undefined): number | undefined {
+  const trimmed = (raw ?? '3000').trim();
+  const port = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  return port >= 1 && port <= 65535 ? port : undefined;
+}
+
 export const mcpCommand = async (options?: {
   http?: boolean;
   port?: string;
@@ -118,13 +130,23 @@ export const mcpCommand = async (options?: {
   // stdout at module init, but transitive deps (pino, pino-pretty, the
   // worker-thread transport) could in theory, and the import-closure
   // regression test enforces the leaf invariant.
-  const [{ startMCPServer }, { LocalBackend }, { logger }, { createMcpRepositoryPolicy }] =
-    await Promise.all([
-      import('../mcp/server.js'),
-      import('../mcp/local/local-backend.js'),
-      import('../core/logger.js'),
-      import('../mcp/repository-policy.js'),
-    ]);
+  const [
+    { startMCPServer },
+    { LocalBackend },
+    { logger },
+    { createMcpRepositoryPolicy },
+    { resolveMcpRefreshLimits, resolveMcpRefreshMode },
+  ] = await Promise.all([
+    import('../mcp/server.js'),
+    import('../mcp/local/local-backend.js'),
+    import('../core/logger.js'),
+    import('../mcp/repository-policy.js'),
+    import('../mcp/refresh-policy.js'),
+  ]);
+  // Local servers only: `gitnexus serve` never reads these (#3524). A malformed
+  // value fails startup here, before any repository is opened.
+  const refreshIndex = resolveMcpRefreshMode();
+  if (refreshIndex) resolveMcpRefreshLimits();
 
   // Missing-optional-grammar warnings are intentionally NOT emitted here.
   // `gitnexus analyze` already warns at index time, filtered by the repo's
@@ -158,8 +180,8 @@ export const mcpCommand = async (options?: {
     // Dynamically import the HTTP transport module AFTER the sentinel installs.
     // http-transport.ts pulls in express/cors/MCP SDK HTTP transport; these must
     // not load before installGlobalStdoutSentinel() runs (see module doc above).
-    const port = Number(options.port ?? 3000);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    const port = parseMcpHttpPort(options.port);
+    if (port === undefined) {
       logger.error(
         { port: options.port },
         `Invalid --port value: "${options.port ?? ''}". Must be an integer between 1 and 65535.`,
@@ -174,6 +196,7 @@ export const mcpCommand = async (options?: {
         host: options.host ?? '127.0.0.1',
         authToken: resolveAuthToken(options.authToken, process.env),
         repositoryPolicy,
+        refreshIndex,
       });
     } catch (err) {
       logger.error(
@@ -187,6 +210,6 @@ export const mcpCommand = async (options?: {
   }
 
   // Start MCP server (serves all repos, discovers new ones lazily)
-  await startMCPServer(backend, repositoryPolicy);
+  await startMCPServer(backend, repositoryPolicy, { refreshIndex });
   void startMcpUpdateNotifier(logger).catch(() => {});
 };

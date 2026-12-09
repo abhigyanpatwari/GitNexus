@@ -1,3 +1,5 @@
+import { summarizeUnresolvedOverloads } from '../../src/core/ingestion/scope-resolution/unresolved-overloads.js';
+import { summarizeCompetingBindingDrops } from '../../src/core/ingestion/scope-resolution/competing-binding-drops.js';
 import { runtimeParseIdentity } from '../helpers/runtime-parse-identity.js';
 import fs from 'fs';
 import path from 'path';
@@ -204,6 +206,8 @@ export const javascriptQuery = query({ handler: async () => null });
         lastCommit: 'convex-e2e',
         indexedAt: new Date(0).toISOString(),
         scopeExtractionReceipt: 1,
+        unresolvedOverloads: summarizeUnresolvedOverloads(replay.resolutionOutcomes),
+        competingBindingDrops: summarizeCompetingBindingDrops(replay.resolutionOutcomes),
       } satisfies RepoMeta);
     },
     poolAdapter: true,

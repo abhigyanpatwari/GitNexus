@@ -1,3 +1,4 @@
+import { resolveDetectChangesScope } from '../core/detect-changes-scope.js';
 /**
  * Direct CLI Tool Commands
  *
@@ -17,10 +18,20 @@
 
 import { writeSync } from 'node:fs';
 import { LocalBackend, VALID_NODE_LABELS } from '../mcp/local/local-backend.js';
-import { cliErrorKey, cliWarnKey } from './cli-message.js';
+import { cliError, cliErrorKey, cliWarnKey } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
+import { IntegerOptionError, parseIntegerOption } from './int-option.js';
+import {
+  ImpactBudgetExceededError,
+  shapeImpactForAgent,
+  withImpactAgentDefaults,
+} from '../mcp/impact-agent-output.js';
+import { resolveMcpMaxTokens } from '../mcp/output-budget.js';
 
 let _backend: LocalBackend | null = null;
+
+/** `output()` sleeps on this while stdout is full; nothing notifies it. */
+const PIPE_FULL_SLEEP = new Int32Array(new SharedArrayBuffer(4));
 
 async function getBackend(): Promise<LocalBackend> {
   if (_backend) return _backend;
@@ -41,7 +52,13 @@ async function getBackend(): Promise<LocalBackend> {
  * By using fs.writeSync(1, ...) we bypass the Node.js stream layer
  * and write directly to the real stdout fd (#324).
  *
- * Falls back to stderr if the fd write fails (e.g., broken pipe).
+ * One writeSync is not enough (#3947). When stdout is a pipe or socket, fd 1 is
+ * non-blocking on POSIX, so a write larger than the free buffer space stops
+ * short, and a full buffer throws EAGAIN. Keep writing the remaining bytes,
+ * waiting 1 ms whenever an attempt leaves some unwritten.
+ *
+ * A consumer that closes early (`| head -1`) raises EPIPE: stop writing and keep
+ * the exit code below. Any other write failure falls back to stderr.
  *
  * `render` is for the commands that print prose instead of JSON: they hand over
  * the STRUCTURED result and a formatter, so the payload stays visible to the
@@ -53,17 +70,29 @@ function output<T>(data: T, render?: (data: T) => string): void {
     ? render(data)
     : typeof data === 'string'
       ? data
-      : JSON.stringify(data, null, 2);
+      : // Indent for a terminal only: agents and pipes re-read this output, and
+        // indentation made impact results ~45% larger with no added information.
+        JSON.stringify(data, null, process.stdout.isTTY ? 2 : undefined);
+  const bytes = Buffer.from(text + '\n');
+  let written = 0;
   try {
-    writeSync(1, text + '\n');
-  } catch (err: any) {
-    if (err?.code === 'EPIPE') {
-      // Consumer closed the pipe (e.g., `gitnexus cypher ... | head -1`)
-      // Exit cleanly per Unix convention
-      process.exit(0);
+    while (written < bytes.length) {
+      try {
+        written += writeSync(1, bytes, written);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EAGAIN') throw err;
+      }
+      // ponytail: fixed 1 ms poll — about 1000 wakeups/s while a reader stalls;
+      // switch to a capped backoff if that ever shows up in a profile.
+      if (written < bytes.length) Atomics.wait(PIPE_FULL_SLEEP, 0, 0, 1);
     }
-    // Fallback: stderr (previous behavior, works on all platforms)
-    process.stderr.write(text + '\n');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EPIPE') {
+      // Fallback: stderr (previous behavior, works on all platforms). Part of
+      // the result already on stdout is an incomplete result there: fail.
+      process.stderr.write(text + '\n');
+      if (written > 0) process.exitCode = 1;
+    }
   }
   // Every tool command routes its result through here, so this is the one place
   // that keeps scripted callers honest — `gitnexus impact … && <edit>` and
@@ -142,17 +171,28 @@ export async function queryCommand(
   }
 
   const backend = await getBackend();
-  const result = await backend.callTool('query', {
-    // #2175: canonical param is search_query; the backend still accepts legacy "query".
-    search_query: resolvedQuery,
-    task_context: options?.context,
-    goal: options?.goal,
-    limit: parseLimit(options?.limit),
-    include_content: options?.content ?? false,
-    repo: options?.repo,
-    branch: options?.branch,
-  });
-  output(result);
+  try {
+    const result = await backend.callTool('query', {
+      // #2175: canonical param is search_query; the backend still accepts legacy "query".
+      search_query: resolvedQuery,
+      task_context: options?.context,
+      goal: options?.goal,
+      limit: parseLimit(options?.limit),
+      include_content: options?.content ?? false,
+      repo: options?.repo,
+      branch: options?.branch,
+    });
+    output(result);
+  } finally {
+    // A local embedding query may start the sidecar. Direct CLI commands are
+    // one-shot, so leaving the backend connected keeps that child (and Node's
+    // event loop) alive after the complete result has already been printed.
+    try {
+      await backend.disconnect();
+    } finally {
+      _backend = null;
+    }
+  }
 }
 
 export async function contextCommand(
@@ -207,6 +247,26 @@ export async function contextCommand(
   output(result);
 }
 
+/** Parse a numeric tool flag before loading an index or running a tool. */
+function parsePositiveToolInteger(
+  raw: string | undefined,
+  flag: '--depth' | '--line',
+  usage: 'tool.usage.impact' | 'tool.usage.trace',
+): number | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    // Preserve the CLI's existing acceptance of zero-padded decimal values.
+    const normalized = raw.trim().replace(/^0+(?=\d)/, '');
+    return parseIntegerOption(normalized, flag, { minimum: 1 });
+  } catch (err) {
+    if (!(err instanceof IntegerOptionError)) throw err;
+    // English reason as for analyze's integer flags; the usage line stays localized.
+    cliError(err.message);
+    cliErrorKey(usage);
+    process.exit(1);
+  }
+}
+
 export async function impactCommand(
   target?: string,
   options?: {
@@ -223,6 +283,7 @@ export async function impactCommand(
     limit?: string;
     offset?: string;
     summaryOnly?: boolean;
+    maxTokens?: string;
   },
 ): Promise<void> {
   // A `--`-prefixed uid means Commander swallowed a following flag as the uid
@@ -238,6 +299,8 @@ export async function impactCommand(
     cliErrorKey('tool.usage.impact');
     process.exit(1);
   }
+  const maxDepth = parsePositiveToolInteger(options?.depth, '--depth', 'tool.usage.impact');
+  const line = parsePositiveToolInteger(options?.line, '--line', 'tool.usage.impact');
   // Soft-validate --kind: an unknown kind is a no-op hint (the backend scores
   // it but it matches nothing), so warn and proceed rather than rejecting —
   // parity with the lenient MCP surface and forward-compatible with new labels.
@@ -249,13 +312,8 @@ export async function impactCommand(
     const backend = await getBackend();
     const parsedLimit = parseLimit(options?.limit);
     const parsedOffset = parseOffset(options?.offset);
-    // `--line` is a PDG-only statement anchor (1-based source line). Parse it to
-    // an integer when provided and thread it ONLY when present, so the backend's
-    // line-without-pdg / non-positive-integer validation fires on the real value
-    // rather than on a silently-dropped flag. A non-numeric `--line` parses to
-    // NaN, which the backend rejects as a non-positive integer (loud, not silent).
-    const parsedLine = options?.line !== undefined ? parseInt(options.line, 10) : undefined;
-    const result = await backend.callTool('impact', {
+    const maxTokens = resolveMcpMaxTokens('impact', { maxTokens: options?.maxTokens }, {});
+    const impactArgs = withImpactAgentDefaults({
       target: target || undefined,
       target_uid: options?.uid,
       file_path: options?.file,
@@ -265,8 +323,8 @@ export async function impactCommand(
       // and treats the default 'callgraph' identically to an omitted mode.
       mode: options?.mode,
       // PDG-only statement anchor — forwarded only when --line was given.
-      ...(parsedLine !== undefined ? { line: parsedLine } : {}),
-      maxDepth: options?.depth ? parseInt(options.depth, 10) : undefined,
+      ...(line !== undefined ? { line } : {}),
+      maxDepth,
       includeTests: options?.includeTests ?? false,
       repo: options?.repo,
       branch: options?.branch,
@@ -274,6 +332,7 @@ export async function impactCommand(
       offset: parsedOffset,
       summaryOnly: options?.summaryOnly ?? undefined,
     });
+    const result = await backend.callTool('impact', impactArgs);
     // Client-side cap of the affected-list payload to --limit (parity with the
     // other tool commands). The backend already paginates byDepth per level to
     // the same limit, so byDepth needs no client-side re-slice.
@@ -285,8 +344,15 @@ export async function impactCommand(
       if (Array.isArray(result.affected_routes))
         result.affected_routes = result.affected_routes.slice(0, parsedLimit);
     }
-    output(result);
+    const shaped = shapeImpactForAgent(result, maxTokens);
+    // The budget is measured on compact JSON, even when stdout is a terminal.
+    output(shaped, maxTokens === undefined ? undefined : (data) => JSON.stringify(data));
   } catch (err: unknown) {
+    if (err instanceof ImpactBudgetExceededError) {
+      output(err.toJSONText());
+      process.exitCode = 1;
+      return;
+    }
     // Belt-and-suspenders: catch infrastructure failures (getBackend, callTool transport)
     // The backend's impact() already returns structured errors for graph query failures
     output({
@@ -350,10 +416,15 @@ export async function detectChangesCommand(options?: {
   branch?: string;
   limit?: string;
 }): Promise<void> {
+  const selection = resolveDetectChangesScope(options?.scope, options?.baseRef);
+  if ('error' in selection) {
+    output(selection, formatDetectChangesResult);
+    return;
+  }
   const limit = parseLimit(options?.limit);
   const backend = await getBackend();
   const result = await backend.callTool('detect_changes', {
-    scope: options?.scope || 'unstaged',
+    scope: selection.scope,
     base_ref: options?.baseRef,
     repo: options?.repo,
     branch: options?.branch,
@@ -463,15 +534,7 @@ export async function traceCommand(
     cliErrorKey('tool.usage.trace');
     process.exit(1);
   }
-  // Reject a non-numeric / non-positive --depth up front rather than forwarding
-  // NaN (which the backend would silently treat as the default).
-  if (options?.depth !== undefined) {
-    const parsedDepth = Number(options.depth);
-    if (!Number.isInteger(parsedDepth) || parsedDepth < 1) {
-      cliErrorKey('tool.usage.trace');
-      process.exit(1);
-    }
-  }
+  const maxDepth = parsePositiveToolInteger(options?.depth, '--depth', 'tool.usage.trace');
 
   try {
     const backend = await getBackend();
@@ -483,7 +546,7 @@ export async function traceCommand(
       to: to || undefined,
       to_uid: options?.toUid,
       to_file: options?.toFile,
-      maxDepth: options?.depth ? parseInt(options.depth, 10) : undefined,
+      maxDepth,
       includeTests: options?.includeTests ?? false,
       repo: options?.repo,
       branch: options?.branch,

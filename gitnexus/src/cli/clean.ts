@@ -34,6 +34,7 @@ import {
 } from '../core/lbug/sidecar-recovery.js';
 import { t } from './i18n/index.js';
 import { getGlobalDir } from '../storage/global-dir.js';
+import { BRANCHES_DIR, branchSlug } from '../storage/branch-index.js';
 import { STORES_DIR } from '../storage/shared-store.js';
 import {
   findLegacyLocalIndex,
@@ -262,7 +263,10 @@ export const cleanCommand = async (options?: {
   // --branch <name>: remove a single non-primary branch's index (#2106 R7).
   // Resolve against the RECORDED branches[] summary (never by slugging the
   // user's raw input, which can disagree with the index-time-sanitized label).
-  if (options?.branch) {
+  // An empty name is still a name, one that no index is recorded under: tested
+  // for truthiness, `--branch ""` fell through to the arms below, which take
+  // every indexed repository (`--all`) or the whole index of this one.
+  if (options?.branch !== undefined) {
     const owned = await resolveOwnedCwdStorage('Refusing to clean branch index: ');
     if (!owned) return;
     const { repo, entry, storagePath } = owned;
@@ -271,8 +275,8 @@ export const cleanCommand = async (options?: {
       console.log(t('clean.branchNotIndexed', { branch: options.branch }));
       return;
     }
-    const { lbugPath } = getStoragePaths(repo.repoPath, summary.branch, storagePath);
-    const branchDir = path.dirname(lbugPath);
+    // Cleanup targets the owned slot, even when its graph pointer is damaged.
+    const branchDir = path.join(storagePath, BRANCHES_DIR, branchSlug(summary.branch));
     if (!isContainedBranchDir(storagePath, branchDir)) {
       logger.error(
         `Refusing to clean branch index outside the validated storage slot: ${branchDir}`,

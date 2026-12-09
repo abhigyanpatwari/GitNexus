@@ -1,0 +1,190 @@
+/**
+ * Parity test: the two Spring route extractors must agree.
+ *
+ * The ingestion-layer extractor (`route-extractors/spring.ts`, producing
+ * graph `Route` nodes) and the group-layer extractor
+ * (`group/extractors/http-patterns/java.ts`, producing cross-repo HTTP
+ * contracts) share their low-level primitives via `route-extractors/
+ * spring-shared.ts`. They keep separate output shapes and the group layer
+ * carries extra consumer/inheritance handling the ingestion side doesn't
+ * need — but for plain Spring `@RestController` providers they MUST surface
+ * the same set of (HTTP method, full URL) pairs.
+ *
+ * This test parses one shared fixture through both extractors and asserts
+ * the provider method/path combinations match, so the two implementations
+ * can't drift apart on the semantics they share.
+ */
+import { compareCodeUnits } from '../../../compare.mjs';
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { HttpRouteExtractor } from '../../../../../src/core/group/extractors/http-route-extractor.js';
+import Parser from 'tree-sitter';
+import Java from 'tree-sitter-java';
+import { extractSpringRoutes } from '../../../../../src/core/ingestion/route-extractors/spring.js';
+import { JAVA_HTTP_PLUGIN } from '../../../../../src/core/group/extractors/http-patterns/java.js';
+import { normalizeExtractedRoutePath } from '../../../../../src/core/ingestion/route-extractors/route-path.js';
+
+function parse(code: string): Parser.Tree {
+  const parser = new Parser();
+  parser.setLanguage(Java);
+  return parser.parse(code);
+}
+
+/** Shared fixture: a Spring controller exercising every supported verb,
+ *  positional + named args, and a class-level @RequestMapping prefix. */
+const SPRING_FIXTURE = `
+package com.example.controller;
+
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api/users")
+public class UserController {
+    @GetMapping("/list")
+    public String list() { return "[]"; }
+
+    @PostMapping("/create")
+    public String create() { return "{}"; }
+
+    @PutMapping(value = "/update")
+    public void update() {}
+
+    @DeleteMapping(path = "/delete")
+    public void delete() {}
+
+    @PatchMapping("/patch")
+    public void patch() {}
+}
+`;
+
+/** Normalize an ingestion route (separate routePath + prefix) to a full URL. */
+function ingestionPairs(tree: Parser.Tree): Set<string> {
+  return new Set(
+    extractSpringRoutes(tree, 'UserController.java').map(
+      (r) => `${r.httpMethod} ${normalizeExtractedRoutePath(r.routePath, r.prefix ?? null)}`,
+    ),
+  );
+}
+
+/** Normalize a group provider detection (path already prefix-joined) to a full URL. */
+function groupPairs(tree: Parser.Tree): Set<string> {
+  return new Set(
+    JAVA_HTTP_PLUGIN.scan(tree)
+      .filter((d) => d.role === 'provider')
+      .map((d) => `${d.method} ${normalizeExtractedRoutePath(d.path, null)}`),
+  );
+}
+
+describe('Spring route extractor parity (ingestion vs group)', () => {
+  it('both extractors surface the same provider method/path combinations', () => {
+    const tree = parse(SPRING_FIXTURE);
+
+    const ingestion = ingestionPairs(tree);
+    const group = groupPairs(tree);
+
+    // Both must agree on the full set — no route only one side sees.
+    assert.deepEqual([...ingestion].sort(compareCodeUnits), [...group].sort(compareCodeUnits));
+
+    // Sanity: the expected combinations are actually present (guards against
+    // both extractors silently agreeing on an empty set).
+    assert.deepEqual(
+      ingestion,
+      new Set([
+        'GET /api/users/list',
+        'POST /api/users/create',
+        'PUT /api/users/update',
+        'DELETE /api/users/delete',
+        'PATCH /api/users/patch',
+      ]),
+    );
+  });
+
+  it('uses the class prefix itself for an empty or omitted provider path', () => {
+    const tree = parse(`
+@RestController
+@RequestMapping("/api/users")
+class UserController {
+    @GetMapping("") public String list() { return "[]"; }
+    @PostMapping public void create() {}
+    @DeleteMapping("/item") public void delete() {}
+}
+
+@RestController
+class RootController {
+    @GetMapping public String root() { return "OK"; }
+}
+`);
+    const expected = ['DELETE /api/users/item', 'GET /', 'GET /api/users', 'POST /api/users'];
+    assert.deepEqual([...ingestionPairs(tree)].sort(compareCodeUnits), expected);
+    // Compare the group path verbatim: normalizing it here strips the extra
+    // trailing slash and would hide the very mismatch this test is guarding.
+    assert.deepEqual(
+      JAVA_HTTP_PLUGIN.scan(tree)
+        .filter((d) => d.role === 'provider')
+        .map((d) => `${d.method} ${d.path}`)
+        .sort(compareCodeUnits),
+      expected,
+    );
+  });
+
+  it('preserves the declared prefix in raw endpoints and interior slashes in contract IDs', async (t) => {
+    const source = `package r;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping(path = {"twins", "/twins/", "/in//ternal"})
+public class PrefixPaths {
+    @GetMapping("") public void literal() {}
+    @PostMapping public void omitted() {}
+}`;
+    const paths = JAVA_HTTP_PLUGIN.scan(parse(source))
+      .filter((d) => d.role === 'provider')
+      .map((d) => `${d.method} ${d.path}`)
+      .sort(compareCodeUnits);
+    assert.deepEqual(paths, [
+      'GET /in//ternal',
+      'GET /twins',
+      'GET /twins/',
+      'POST /in//ternal',
+      'POST /twins',
+      'POST /twins/',
+    ]);
+
+    const dir = await mkdtemp(join(tmpdir(), 'spring-prefix-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await writeFile(join(dir, 'PrefixPaths.java'), source);
+    const contracts = await new HttpRouteExtractor().extract(null, dir, {
+      id: 'prefixes',
+      path: dir,
+      repoPath: dir,
+      storagePath: dir,
+    });
+    assert.deepEqual(contracts.map((c) => c.contractId).sort(compareCodeUnits), [
+      'http::GET::/in//ternal',
+      'http::GET::/twins',
+      'http::POST::/in//ternal',
+      'http::POST::/twins',
+    ]);
+  });
+
+  it('agree when there is no class-level prefix', () => {
+    const tree = parse(`
+@RestController
+public class HealthController {
+    @GetMapping("/health")
+    public String health() { return "OK"; }
+
+    @PostMapping("/ping")
+    public String ping() { return "OK"; }
+}
+`);
+
+    assert.deepEqual(
+      [...ingestionPairs(tree)].sort(compareCodeUnits),
+      [...groupPairs(tree)].sort(compareCodeUnits),
+    );
+  });
+});

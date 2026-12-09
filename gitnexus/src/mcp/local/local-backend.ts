@@ -6,12 +6,22 @@
  * LadybugDB connections are opened lazily per repo on first query.
  */
 
+import {
+  resolveDetectChangesScope,
+  type DetectChangesSelection,
+} from '../../core/detect-changes-scope.js';
 import { resolveGraphPath } from '../../storage/shared-store.js';
+import { BRANCHES_DIR, branchSlug } from '../../storage/branch-index.js';
+import { mapPool } from '../../storage/map-pool.js';
+import { DiscoveryMetadataCache } from '../../storage/storage-resolver.js';
+import { MODULE_MEMBERSHIP_REASON } from '../../core/graph/edge-reasons.js';
+import { relationshipIntegrityForCaller } from '../../core/graph/relationship-integrity.js';
 import fs from 'fs/promises';
 import path from 'path';
 import { createHash } from 'crypto';
 import {
   scoreImpactRisk,
+  GLOBAL_NAME_FALLBACK_REASON,
   unusedAxesForImpactWalk,
   getLanguageFromFilename,
   blockedRenameResult,
@@ -30,13 +40,21 @@ import {
   statDbIdentity,
   dbIdentityChanged,
   getLbugDbIdentity,
+  pinRepo,
 } from '../../core/lbug/pool-adapter.js';
+import {
+  parseQueryRepositories,
+  mergeRepositoryQueries,
+  type RepositoryQueryResult,
+} from './multi-repo-query.js';
 import { queryClassBeanMetadata } from './bean-metadata.js';
+import { GUARD_TAINT_LIMITATION } from '../taint-limitations.js';
 import { querySpringAopMetadata } from './aop-metadata.js';
 import {
   SYMBOL_IDENTITY_RECOVERY_SUGGESTION,
   SymbolIdentityError,
   assertSymbolIdentity,
+  assertSymbolFilePath,
   queryRowValue,
   assertIdentityFields,
   assertQueryIdentity,
@@ -50,22 +68,28 @@ import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
 import { pathSuffixOf } from './path-predicate.js';
-import { isCobolFile, isJclFile } from '../../core/ingestion/cobol/file-types.js';
+import type {
+  CallCompatibilityProvider,
+  CallCompatibilityTarget,
+} from '../../core/ingestion/call-compatibility.js';
 import { toOneBasedLine } from '../../core/ingestion/utils/line-base.js';
+import { isIndexedDocumentationPath } from '../../core/ingestion/utils/documentation-path.js';
 import { isTestFilePath } from '../../core/ingestion/utils/test-file-path.js';
-import { isTemplateRouteCandidate } from '../../core/ingestion/utils/template-file.js';
 import { isWalCorruptionError, WAL_RECOVERY_SUGGESTION } from '../../core/lbug/lbug-config.js';
 // Embedding imports are lazy (dynamic import) to avoid loading onnxruntime-node
 // at MCP server startup — crashes on unsupported Node ABI versions (#89)
 // git utilities available if needed
 // import { isGitRepo, getCurrentCommit, getGitRoot } from '../../storage/git.js';
 import {
-  parseDiffHunksResult,
+  parseDiffWithPreImage,
   coalesceHunksByPath,
   hunksOverlapRange,
   findGitRootByDotGit,
   getCanonicalRepoRoot,
   getGitRoot,
+  listUntrackedPaths,
+  type DiffHunk,
+  type FileDiff,
 } from '../../storage/git.js';
 import { realpathSync } from 'fs';
 import { parseGrepQuery, GREP_TIME_BUDGET_MS } from '../../server/grep-params.js';
@@ -77,6 +101,7 @@ import {
   loadMeta,
   RegistryAmbiguousTargetError,
   type RegistryEntry,
+  type DiscoveredRegistryEntry,
   type BranchSummary,
 } from '../../storage/repo-manager.js';
 import {
@@ -114,6 +139,8 @@ import {
   embeddingDimsMismatch,
 } from '../../core/lbug/schema.js';
 import { getExactScanLimit } from '../../core/platform/capabilities.js';
+import { metadataMatchesGraph, selectVectorGeneration } from '../../storage/vector-generation.js';
+import { classifyIndexedImages, loadIndexedFileHashes } from '../../storage/indexed-image.js';
 import { PhaseTimer } from '../../core/search/phase-timer.js';
 import { ftsDegradedWarning, ftsQueryFailedWarning } from '../../core/search/fts-indexes.js';
 import { getFtsDisabledReason, type FtsDisabledReason } from '../../core/search/fts-policy.js';
@@ -130,6 +157,7 @@ import {
   isFullSourceAvailable,
 } from '../../core/content-retention.js';
 import { checkStalenessAsync, checkCwdMatch } from '../../core/git-staleness.js';
+import { MCP_REFRESH_TOOL, resolveMcpRefreshLimits } from '../refresh-policy.js';
 import {
   stalenessPayload,
   type IndexedRef,
@@ -153,6 +181,7 @@ import {
   QUERY_DEFAULT_MAX_SYMBOLS,
   QUERY_MAX_LIMIT,
   QUERY_MAX_MAX_SYMBOLS,
+  QUERY_CONTENT_MAX_CHARS,
   CONTEXT_CHAIN_MAX_DEPTH,
   CHECKOUT_SOURCE_TOOLS,
   READ_FILE_DEFAULT_MAX_LINES,
@@ -162,22 +191,24 @@ import { foldNumericToolArgumentAliases } from '../tool-arguments.js';
 import { findImportCycles, IMPORT_CYCLE_LIMIT } from '../../core/graph/import-cycles.js';
 import { decodeTaintPath } from '../../core/ingestion/taint/path-codec.js';
 import { decodeReachingDefReason } from '../../core/ingestion/cfg/reaching-def-reason-codec.js';
-import { EXTENSIONS } from '../../core/ingestion/import-resolvers/utils.js';
 import { compareCodeUnits } from '../../lib/utils.js';
 import {
   lookupExternalCallCount,
   lookupUnresolvedCallCount,
 } from '../../core/ingestion/scope-resolution/unresolved-receivers.js';
 import type { UnresolvedReceiverSummary } from '../../core/ingestion/scope-resolution/unresolved-receivers.js';
+import {
+  probeCompetingBindingBoundaries,
+  type CompetingBindingBoundary,
+} from '../../core/ingestion/scope-resolution/competing-binding-drops.js';
+import {
+  probeOverloadBoundaries,
+  type OverloadBoundary,
+} from '../../core/ingestion/scope-resolution/unresolved-overloads.js';
 import type { UndecidedSatisfactionSummary } from '../../core/ingestion/scope-resolution/undecided-satisfaction.js';
 import { scopeExtractionFailureTotal } from '../../core/ingestion/scope-resolution/scope-extraction-failures.js';
 import { lookupCount } from '../../core/ingestion/scope-resolution/summary-maps.js';
 import { VALUE_REF_EDGE_REASON } from '../../core/ingestion/scope-resolution/value-ref-edges.js';
-import {
-  DART_PACKAGE_IDENTITY_REASON,
-  DEFERRED_IMPORT_REASON_SUFFIX,
-  TYPE_ONLY_IMPORT_REASON_SUFFIX,
-} from '../../core/ingestion/scope-resolution/graph-bridge/imports-to-edges.js';
 import {
   fnLineOf,
   isPdgDegradedLayerStatus,
@@ -187,6 +218,7 @@ import {
   pdgStampForMode,
   resolvePdgBlockAnchor,
   runImpactPDG,
+  validateImpactDirection,
   validateImpactMode,
   pdgBridgeEvidenceForImpact,
   betterBridgeEvidence,
@@ -200,6 +232,8 @@ import {
   type PdgBridgeEvidenceInfo,
   type PdgLayerStatus,
 } from './pdg-impact.js';
+
+const loadQueryProviders = () => import('../../core/ingestion/languages/query-providers.js');
 
 /**
  * Candidate `type`s that label enrichment newly populates (#2687). Before that,
@@ -215,6 +249,22 @@ const VALUE_CANDIDATE_TYPES: ReadonlySet<string> = new Set(['Const', 'Variable',
  * only truncation signal available when the COUNT leg fails.
  */
 const CANDIDATE_WINDOW = 20;
+
+/**
+ * Most relationship rows `_runImpactBFS` reads per depth level (#3696). Real
+ * hub walks stay in the tens of thousands.
+ */
+export const IMPACT_FRONTIER_ROW_CAP = 100_000;
+
+/** The binder error from an index whose CodeRelation table predates `staticGated`. */
+export function isMissingStaticGatedError(error: unknown): boolean {
+  return error instanceof Error && /Cannot find property staticGated for r\b/i.test(error.message);
+}
+
+/** The impact frontier query with `staticGated` read as NULL, for older indexes. */
+export function withoutStaticGatedColumn(query: string): string {
+  return query.replace('r.staticGated AS staticGated', 'NULL AS staticGated');
+}
 
 /**
  * Concurrent BFS walks when `query()` attaches per-process `chain`. Each walk
@@ -301,21 +351,14 @@ function ambiguityReport(
   };
 }
 
-/** Real source-file extensions (`.ts`, `.py`, …) from the resolver's list,
- *  excluding the empty entry and the `/index.*` forms — used to decide whether
- *  an `explain` target is a file path vs a (possibly dotted) symbol name. */
-const SOURCE_FILE_EXTENSIONS: readonly string[] = EXTENSIONS.filter(
-  (e) => e.startsWith('.') && !e.includes('/'),
-);
 /** Recognize indexed source files and existing import suffixes; a bare dotted
  *  symbol (`UserController.create`) remains a symbol target. */
-function looksLikeFilePath(target: string): boolean {
-  if (/[\\/]/.test(target)) return true;
+async function looksLikeFilePath(target: string): Promise<boolean> {
+  if (/[\\/]/.test(target) || getLanguageFromFilename(target) !== null) return true;
+  // Keep analyze-only language modules out of the MCP startup closure (#2802).
+  const { EXTENSIONS } = await import('../../core/ingestion/languages/import-candidates.js');
   const lower = target.toLowerCase();
-  return (
-    getLanguageFromFilename(target) !== null ||
-    SOURCE_FILE_EXTENSIONS.some((ext) => lower.endsWith(ext))
-  );
+  return EXTENSIONS.some((ext) => ext.startsWith('.') && !ext.includes('/') && lower.endsWith(ext));
 }
 
 /**
@@ -350,6 +393,12 @@ function assertSymbolRowIdentity(row: unknown): void {
     ['type', 2],
     ['filePath', 3],
   ]);
+}
+
+/** A symbol row's name, from its named or positional column. */
+function symbolRowName(row: { name?: unknown; 1?: unknown }): string {
+  const name = row.name ?? row[1];
+  return typeof name === 'string' ? name : '';
 }
 
 function assertContextRefs(rows: unknown[]): void {
@@ -394,6 +443,8 @@ function assertResponseIdentities(value: unknown): void {
   if (Array.isArray(value)) {
     for (const item of value) assertResponseIdentities(item);
   } else if (value !== null && typeof value === 'object') {
+    const row = value as Record<string, unknown>;
+    assertSymbolFilePath(row.id ?? row.uid, row.filePath);
     for (const [key, field] of Object.entries(value)) {
       if (key === 'seedBlocks' || key === 'reachableBlocks' || key === 'intraReachableBlocks') {
         if (!Array.isArray(field)) throw new SymbolIdentityError();
@@ -565,6 +616,42 @@ export const VALID_RELATION_TYPES = new Set([
   'CONSUMES_FROM',
 ]);
 
+/** Relations an impact walk follows when the caller names none. */
+const IMPACT_RELATION_TYPES = [
+  'CALLS',
+  'IMPORTS',
+  'EXTENDS',
+  'IMPLEMENTS',
+  'USES',
+  'METHOD_OVERRIDES',
+  'OVERRIDES',
+  'METHOD_IMPLEMENTS',
+] as const;
+/** The same defaults for an impact walk that starts from a UID, which leaves `USES` out. */
+const UID_IMPACT_RELATION_TYPES = IMPACT_RELATION_TYPES.filter((type) => type !== 'USES');
+
+/**
+ * The relation types an impact walk follows. A list from the caller keeps only
+ * the supported names and may end up empty: an unsupported filter selects
+ * nothing rather than everything. No list, or an empty one, selects the
+ * defaults. The legacy `OVERRIDES` name also selects `METHOD_OVERRIDES`.
+ */
+function selectRelationTypes(
+  requested: readonly string[] | undefined,
+  defaults: readonly string[],
+): { relationTypes: string[]; hasExplicitRelationTypes: boolean } {
+  const mapped = requested?.flatMap((type) =>
+    type === 'OVERRIDES' ? ['OVERRIDES', 'METHOD_OVERRIDES'] : [type],
+  );
+  if (mapped === undefined || mapped.length === 0) {
+    return { relationTypes: [...defaults], hasExplicitRelationTypes: false };
+  }
+  return {
+    relationTypes: mapped.filter((type) => VALID_RELATION_TYPES.has(type)),
+    hasExplicitRelationTypes: true,
+  };
+}
+
 /**
  * Relation types the #1858 epistemic-boundary probe keys on. Kept as
  * module-level `readonly` arrays (not Sets) because computeEpistemicBoundary
@@ -638,6 +725,8 @@ interface ImpactFrontierEdge {
   confidence: unknown;
   /** `n.id` — the frontier node this edge was reached FROM. */
   sourceId: string;
+  /** Indexer evidence, when available. Synthetic type matches are credited separately. */
+  reason?: string;
   /** Edge sits in a branch proven dead at index time (`GraphRelationship.staticGated`). */
   staticGated?: boolean;
 }
@@ -704,6 +793,19 @@ function compareImpactFrontierEdges(a: ImpactFrontierEdge, b: ImpactFrontierEdge
  * `detect_changes` safety gate) MUST set that result-level signal — `warn`
  * alone is not a substitute for an honest result.
  */
+/**
+ * `assertSymbolIdentity` as a predicate, for scans that degrade on a corrupt
+ * identity instead of failing the whole call. Same rule, one definition.
+ */
+function hasSymbolIdentity(id: unknown): id is string {
+  try {
+    assertSymbolIdentity(id);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function logQueryError(context: string, err: unknown): void {
   const msg = err instanceof Error ? err.message : String(err);
   if (isBenignMissingTableError(err)) {
@@ -817,6 +919,19 @@ export interface EpistemicCauses {
    */
   readonly receiverTyping: number;
   /**
+   * Call SITES dropped at index time because the invoked name's bindings
+   * compete (e.g. an import with a `try/except ImportError` fallback) and the
+   * provider declined to pick one. Unit: call sites, taken from the index's
+   * `competingBindingDrops` summary — the same number the prose note quotes.
+   */
+  readonly competingBindings: number;
+  /**
+   * Unique call sites whose overload or implementation targets were unresolved.
+   * Counted once across all queried candidates. A partial/unverified receipt
+   * can report zero with a boundary note; zero alone does not prove completeness.
+   */
+  readonly overloadResolution?: number;
+  /**
    * Symbols on or beyond a dispatch boundary that the traversal could not
    * attribute statically: implementations plus interface-level consumers.
    *
@@ -900,9 +1015,66 @@ export interface EpistemicCauses {
   readonly callableValueReferences: number;
 }
 
+type EpistemicBoundary = {
+  graph_integrity?: ReturnType<typeof relationshipIntegrityForCaller>;
+  epistemic: 'exact' | 'lower-bound';
+  boundaries?: string[];
+  causes?: EpistemicCauses;
+  unresolved?: string;
+  anchorLanguages?: readonly string[];
+};
+
+function mergeOverloadBoundary(
+  existing: EpistemicBoundary,
+  overloads: OverloadBoundary,
+): EpistemicBoundary {
+  if (overloads.notes.length === 0) return existing;
+  return {
+    ...existing,
+    epistemic: 'lower-bound',
+    boundaries: [...(existing.boundaries ?? []), ...overloads.notes],
+    causes: {
+      scopeExtractionFiles: 0,
+      receiverTyping: 0,
+      competingBindings: 0,
+      dispatchBoundary: 0,
+      externalBoundary: 0,
+      undecidedSatisfaction: 0,
+      callableValueReferences: 0,
+      ...existing.causes,
+      overloadResolution: overloads.sites,
+    },
+  };
+}
+
+/** Fold competing-binding drops found along an impact walk into its result. */
+function mergeCompetingBindingBoundary(
+  existing: EpistemicBoundary,
+  drops: CompetingBindingBoundary,
+): EpistemicBoundary {
+  if (drops.notes.length === 0) return existing;
+  const causes: EpistemicCauses = {
+    scopeExtractionFiles: 0,
+    receiverTyping: 0,
+    competingBindings: 0,
+    dispatchBoundary: 0,
+    externalBoundary: 0,
+    undecidedSatisfaction: 0,
+    callableValueReferences: 0,
+    ...existing.causes,
+  };
+  return {
+    ...existing,
+    epistemic: 'lower-bound',
+    boundaries: [...(existing.boundaries ?? []), ...drops.notes],
+    causes: { ...causes, competingBindings: causes.competingBindings + drops.competing },
+  };
+}
+
 function epistemicFrom(dropped: {
   notes: readonly string[];
   sites: number;
+  competing: number;
   external: number;
   undecided: number;
   dispatch: number;
@@ -923,6 +1095,7 @@ function epistemicFrom(dropped: {
           causes: {
             scopeExtractionFiles: dropped.scopeExtraction,
             receiverTyping: 0,
+            competingBindings: 0,
             dispatchBoundary: dropped.dispatch,
             externalBoundary: dropped.external,
             undecidedSatisfaction: 0,
@@ -940,6 +1113,7 @@ function epistemicFrom(dropped: {
         causes: {
           scopeExtractionFiles: dropped.scopeExtraction,
           receiverTyping: dropped.sites,
+          competingBindings: dropped.competing,
           dispatchBoundary: dropped.dispatch,
           externalBoundary: dropped.external,
           undecidedSatisfaction: dropped.undecided,
@@ -1133,45 +1307,12 @@ async function callableValueReferenceBoundaries(
   const referrers = rows.length > 0 ? Number((rows[0] as any).cnt ?? (rows[0] as any)[0] ?? 0) : 0;
   if (!Number.isFinite(referrers) || referrers <= 0) return { notes: [], referrers: 0 };
 
-  // Registrations whose invocation side the analyzer ALREADY synthesized are
-  // not a gap. `emitPropertyDispatchCalls` sweep 2 connects `x.<key>()` member
-  // calls to every function registered under `<key>` and stamps those edges
-  // `property-dispatch`; where that happened, the walk did not "provably miss"
-  // the caller and `lower-bound` would be noise sprayed over an answer the
-  // analyzer actually computed. Zig — the case this was built for — never sets
-  // a property key (no object-literal key to dispatch through), so it is never
-  // excluded here; the exclusion exists to keep TypeScript/JavaScript hook
-  // tables that ARE followed from being downgraded.
-  //
-  // SYMBOL-LEVEL, NOT PER-EDGE, and that is only sound because of an invariant
-  // that lives nowhere near this line. The graph does not record which
-  // registration produced which synthesized call, so if one symbol could carry
-  // both a followed and an unfollowed registration, this would zero the note
-  // over a gap the analyzer provably did not close — #3399 returning through a
-  // side door. Today no symbol can:
-  //
-  //   - sweep 2 synthesizes CALLS only for a registration whose site carried a
-  //     `propertyKey` (sweep 1 skips the index when it is undefined);
-  //   - every JS/TS `@reference.value-ref` rule also captures
-  //     `@reference.property-key` — both are object-literal shapes;
-  //   - no Zig `@reference.value-ref` rule captures one.
-  //
-  // So a dispatchable registration is always a JS/TS one, an undispatchable
-  // registration is always a Zig one, and the two never meet on one symbol.
-  // `test/unit/scope-resolution/value-ref-dispatchability.test.ts` FAILS the day
-  // that stops holding — a JS/TS rule for a bare callback argument
-  // (`register(handler)`), a Zig rule that grows a key. When it does, the
-  // choice to make here is between (a) splitting the edge `reason` into
-  // dispatchable / undispatchable so this probe can count them apart, and
-  // (b) hedging any symbol with an undispatchable registration regardless of
-  // dispatch. (a) is precise and costs a graph-content change; (b) is cheap and
-  // over-hedges. What is NOT acceptable is leaving this as-is, because a signal
-  // that quietly stops firing is the defect this whole feature removes.
-  //
-  // Given the invariant, the residual today is only the coarseness of the
-  // exclusion within JS/TS, and hedging every property-value registration in
-  // every JS/TS codebase is worse: a signal that fires on everything stops
-  // carrying information, and the fan-out cap warning still sits behind it.
+  // A property-dispatch CALLS edge proves the walk followed a registration.
+  // The exclusion is symbol-wide because the graph does not link a synthesized
+  // call to its individual registration. This relies on each provider capturing
+  // all of a symbol's value references with property keys, or all without.
+  // value-ref-dispatchability.test.ts guards that invariant. Mixed registrations
+  // would require per-edge evidence or a conservative lower bound.
   const dispatched = await executeParameterized(
     lbugPath,
     `MATCH (other)-[r:CodeRelation]->(sym)
@@ -1201,6 +1342,62 @@ async function callableValueReferenceBoundaries(
         `from this result — actual impact may be higher.`,
     ],
   };
+}
+
+export function reindexCheckoutKey(value: string): string {
+  const canonical = canonicalizePath(value);
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+type ReindexSortRow = { entry: DiscoveredRegistryEntry; key: Buffer };
+
+function groupReindexPathBytes(rows: ReindexSortRow[], offset: number) {
+  const buckets = new Map<number, ReindexSortRow[]>();
+  for (const row of rows) {
+    const digit = row.key[offset] ?? -1;
+    const bucket = buckets.get(digit);
+    if (bucket) bucket.push(row);
+    else buckets.set(digit, [row]);
+  }
+  return buckets;
+}
+
+// Big-endian UTF-16 bytes preserve JavaScript's path order, including surrogate
+// pairs, without repeatedly comparing whole paths to assign registry IDs.
+function orderReindexRegistrations(entries: DiscoveredRegistryEntry[]): DiscoveredRegistryEntry[] {
+  const keyed = entries.map<ReindexSortRow>((entry) => ({
+    entry,
+    key: Buffer.from(path.resolve(entry.path), 'utf16le').swap16(),
+  }));
+  const ordered: DiscoveredRegistryEntry[] = [];
+  const stack = [{ rows: keyed, byte: 0 }];
+  while (stack.length) {
+    const { rows, byte } = stack.pop()!;
+    if (rows.length < 2 || byte < 0) {
+      for (const row of rows) ordered.push(row.entry);
+      continue;
+    }
+    const buckets = groupReindexPathBytes(rows, byte);
+    // At most 256 byte values and one end marker. Pop the smallest first.
+    for (const digit of [...buckets.keys()].sort((a, b) => b - a)) {
+      stack.push({ rows: buckets.get(digit)!, byte: digit < 0 ? -1 : byte + 1 });
+    }
+  }
+  return ordered;
+}
+
+/** Per-call extras the MCP server hands to {@link LocalBackend.callTool}. */
+export interface McpToolCallContext {
+  /** The validated, request-scoped list used by the eval server to select this checkout. */
+  reindexTargets?: ReadonlyArray<Pick<RepoListing, 'name' | 'path'>>;
+  /** `refresh_index` progress, as the analyze worker reports it (percent 0-100). */
+  onProgress?: (percent: number, message: string) => void;
+}
+
+/** An error's message as one sentence, so further sentences can follow it. */
+function asSentence(err: unknown): string {
+  const message = (err instanceof Error ? err.message : String(err)).trim();
+  return /[.!?]$/u.test(message) ? message : `${message}.`;
 }
 
 interface RepoHandle {
@@ -1314,6 +1511,43 @@ export function resolveWorktreeCwd(repoPath: string, launchCwd: string): string 
  */
 const DETECT_CHANGES_MAX_LISTED_SYMBOLS = 1000;
 
+/**
+ * Hard cap on `omitted_untracked_sources` returned by `detect_changes` in MCP
+ * and CLI payloads (mirrors the CLI's 10-path preview). When exceeded, the full
+ * total is still reported in `omitted_untracked_sources_count` so clients can
+ * render `… (+N)` without sending multi-kilobyte path arrays.
+ */
+const DETECT_CHANGES_MAX_OMITTED_UNTRACKED = 10;
+
+interface UntrackedProbeResult {
+  sources?: string[];
+  total?: number;
+  failed: boolean;
+}
+
+/**
+ * Shared untracked-source probe for `detect_changes` (`scope === 'all'`).
+ * Filters to indexed source files, sorts deterministically, and caps the
+ * listed array while preserving the full count. Fails closed (`failed: true`)
+ * when git status could not run.
+ */
+async function probeUntrackedSources(
+  diffCwd: string,
+  isIndexedSourceFile?: (filePath: string) => boolean,
+): Promise<UntrackedProbeResult> {
+  const untracked = listUntrackedPaths(diffCwd);
+  if (untracked === null) return { failed: true };
+  if (untracked.length === 0) return { failed: false };
+  const filterSource = isIndexedSourceFile ?? (await loadQueryProviders()).isIndexedSourceFile;
+  const matched = untracked.filter(filterSource).sort(compareCodeUnits);
+  if (matched.length === 0) return { failed: false };
+  return {
+    failed: false,
+    sources: matched.slice(0, DETECT_CHANGES_MAX_OMITTED_UNTRACKED),
+    total: matched.length,
+  };
+}
+
 /** One row of the `detect_changes` hunk→symbol query (see `detectChanges`). */
 interface ChangedSymbolRow {
   diffPath: string;
@@ -1343,9 +1577,14 @@ interface ProcessRow {
 }
 
 export function buildDetectChangesDiffArgs(scope: string, baseRef?: string): string[] | null {
+  const selection = resolveDetectChangesScope(scope, baseRef);
+  return 'error' in selection ? null : detectChangesDiffArgs(selection);
+}
+
+function detectChangesDiffArgs(selection: DetectChangesSelection): string[] {
   // The prefix flags pin the `a/` + `b/` forms `parseDiffHunks` matches on.
   // Without them git honours the user's config: `diff.noprefix` emits
-  // `+++ f.py` and `diff.mnemonicPrefix` emits `+++ w/f.py`, either of which
+  // `+++ file` and `diff.mnemonicPrefix` emits `+++ w/file`, either of which
   // parses to ZERO files — the user's git config silently turning the
   // pre-commit gate into "No changes detected." (#2915). Use the src/dst pair,
   // not `--default-prefix`, which needs git >= 2.42. `--no-ext-diff` stops a
@@ -1365,16 +1604,16 @@ export function buildDetectChangesDiffArgs(scope: string, baseRef?: string): str
     '--color=never',
     '--src-prefix=a/',
     '--dst-prefix=b/',
+    '--inter-hunk-context=0',
   ];
-  switch (scope) {
+  switch (selection.scope) {
     case 'staged':
       return [...args, '--staged', '-U0'];
     case 'all':
       return [...args, 'HEAD', '-U0'];
     case 'compare':
-      return baseRef ? [...args, baseRef, '-U0'] : null;
+      return [...args, '-U0', '--end-of-options', selection.baseRef, '--'];
     case 'unstaged':
-    default:
       return [...args, '-U0'];
   }
 }
@@ -1451,6 +1690,13 @@ interface ApiImpactRoute {
   middlewareDetection?: 'partial';
   middlewareNote?: string;
   consumers: Array<{ name: string; file: string; accesses: string[]; attributionNote?: string }>;
+  /**
+   * Callers of the function that sends the request, one level up (#3644).
+   * Present only when a FETCHES edge names that function; an index built before
+   * the attribution has none. Direct consumer files and the handler file are
+   * left out, so an entry is a file the direct count does not already cover.
+   */
+  indirectConsumers?: ApiImpactIndirectConsumer[];
   mismatches?: Array<{
     consumer: string;
     field: string;
@@ -1463,7 +1709,65 @@ interface ApiImpactRoute {
     affectedFlows: number;
     riskLevel: 'LOW' | 'MEDIUM' | 'HIGH';
     warning?: string;
+    epistemic?: 'lower-bound';
+    unverifiedConsumers?: number;
+    boundaries?: string[];
+    /** Distinct files among `indirectConsumers`; not part of `riskLevel`. */
+    indirectConsumers?: number;
   };
+}
+
+interface ApiImpactIndirectConsumer {
+  name: string;
+  file: string;
+  /** Name of the requesting function this caller reaches the route through. */
+  via: string;
+}
+
+/** A CALLS edge into one of the requesting functions a FETCHES reason names. */
+interface RequestFunctionCaller {
+  viaId: string;
+  viaName: string;
+  name: string;
+  filePath: string;
+}
+
+/**
+ * The one-level callers of a route's requesting functions that the direct
+ * consumer list does not already cover. `undefined` when no consumer edge of
+ * the route names a requesting function, so the field stays absent instead of
+ * claiming an empty result the index could not have produced.
+ */
+function indirectConsumersOf(
+  route: {
+    filePath: string;
+    consumers: Array<{ filePath: string; viaSymbolIds?: string[] }>;
+  },
+  callersByVia: ReadonlyMap<string, RequestFunctionCaller[]>,
+): ApiImpactIndirectConsumer[] | undefined {
+  const directFiles = new Set(route.consumers.map((c) => c.filePath));
+  const seen = new Set<string>();
+  const out: ApiImpactIndirectConsumer[] = [];
+  let attributed = false;
+  for (const consumer of route.consumers) {
+    for (const viaId of consumer.viaSymbolIds ?? []) {
+      attributed = true;
+      for (const caller of callersByVia.get(viaId) ?? []) {
+        if (caller.filePath === route.filePath || directFiles.has(caller.filePath)) continue;
+        const key = `${caller.filePath}\u0000${caller.name}\u0000${caller.viaName}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ name: caller.name, file: caller.filePath, via: caller.viaName });
+      }
+    }
+  }
+  if (!attributed) return undefined;
+  return out.sort(
+    (a, b) =>
+      compareCodeUnits(a.file, b.file) ||
+      compareCodeUnits(a.name, b.name) ||
+      compareCodeUnits(a.via, b.via),
+  );
 }
 
 interface RouteRuntimeEvidence {
@@ -1478,10 +1782,11 @@ const routeRuntimeEvidence = (route: RouteRuntimeEvidence) => ({
   ...(route.runtimeStatus === null ? {} : { status: route.runtimeStatus }),
 });
 
-const isMissingRouteRuntimePropertyError = (error: unknown): boolean => {
+/** An index built before a Route column existed lacks it; the query retries without. */
+const isMissingRouteOptionalPropertyError = (error: unknown): boolean => {
   const message = error instanceof Error ? error.message : String(error);
   return (
-    ['runtimeConfirmed', 'runtimeSource', 'runtimeStatus'].some((property) =>
+    ['runtimeConfirmed', 'runtimeSource', 'runtimeStatus', 'unverifiedConsumers'].some((property) =>
       message.includes(property),
     ) &&
     (/cannot find property/i.test(message) ||
@@ -1522,6 +1827,8 @@ export interface RepoListing {
   contentRetention?: 'full' | 'symbol' | 'none';
   sourceAvailable?: boolean;
 }
+
+type DiscoveryHandle = RepoHandle & Pick<RepoListing, 'contentRetention'>;
 
 /** Continuation metadata for the paginated `list_repos` MCP tool (#2119). */
 export interface ListReposPagination {
@@ -1705,6 +2012,63 @@ interface PoolObservedState {
   metadata?: Awaited<ReturnType<typeof loadMeta>>;
 }
 
+/** The line fields of one symbol position in a `trace` result. */
+interface TraceLines {
+  startLine?: number | null;
+  endLine?: number | null;
+}
+
+/** Where a `trace` result carries symbol positions. */
+interface TraceLineFields {
+  from?: TraceLines;
+  to?: TraceLines;
+  hops?: TraceLines[];
+  furthest?: TraceLines | null;
+  candidates?: TraceLines[];
+}
+
+function withDisplayLines(position: TraceLines): TraceLines {
+  const shown: TraceLines = { ...position };
+  if (typeof shown.startLine === 'number') shown.startLine = toDisplayLine(shown.startLine);
+  if (typeof shown.endLine === 'number') shown.endLine = toDisplayLine(shown.endLine);
+  return shown;
+}
+
+/**
+ * `trace` reads symbol lines from the graph, where they are 0-based. Present
+ * them 1-based like `context`, `query` and `impact` (#2377): both endpoints,
+ * every hop, the furthest symbol of a no_path and the candidates of an
+ * ambiguous endpoint.
+ */
+function traceWithDisplayLines(result: TraceLineFields): TraceLineFields {
+  const shown: TraceLineFields = { ...result };
+  if (shown.from) shown.from = withDisplayLines(shown.from);
+  if (shown.to) shown.to = withDisplayLines(shown.to);
+  if (shown.furthest) shown.furthest = withDisplayLines(shown.furthest);
+  if (shown.hops) shown.hops = shown.hops.map((hop) => withDisplayLines(hop));
+  if (shown.candidates) {
+    shown.candidates = shown.candidates.map((candidate) => withDisplayLines(candidate));
+  }
+  return shown;
+}
+
+/**
+ * The text of one Markdown table cell. A literal `|` ends a cell, so one
+ * inside a column name or a value (a union type or `||` in a symbol's
+ * `content`) is written `\|`. Backslashes right before it are doubled: left
+ * alone, the last one would escape ours and the pipe would end the cell again.
+ */
+function escapeTablePipes(text: string): string {
+  if (!text.includes('|')) return text;
+  let escaped = '';
+  let backslashes = 0;
+  for (const char of text) {
+    escaped += char === '|' ? '\\'.repeat(backslashes) + String.raw`\|` : char;
+    backslashes = char === '\\' ? backslashes + 1 : 0;
+  }
+  return escaped;
+}
+
 export class LocalBackend {
   // A selected handle belongs to one request. Reuse its metadata across
   // freshness, retention and completeness checks without retaining it forever.
@@ -1718,13 +2082,26 @@ export class LocalBackend {
     if (!pending) {
       pending = loadOptionalMeta(path.dirname(repo.lbugPath)).then((meta) => {
         if (!meta) return null;
+        if (
+          (meta.graphPath !== undefined || meta.graphGeneration) &&
+          !metadataMatchesGraph(path.dirname(repo.lbugPath), meta, repo.lbugPath)
+        ) {
+          // A newer immutable path was published after this request resolved
+          // its handle. Keep the old reader's metadata, never mix generations.
+          const previous = this.lastObservedPoolState.get(repo.lbugPath);
+          if (previous?.metadata) return previous.metadata;
+          repo.generationUnknown = true;
+          return null;
+        }
         // Readers never use ingestion manifests. Do not keep their per-file
         // hashes/cache keys or pending embedding IDs in an opened snapshot.
         return {
           ...meta,
           fileHashes: undefined,
           cacheKeys: undefined,
-          embeddingCheckpoint: undefined,
+          embeddingCheckpoint: meta.embeddingCheckpoint
+            ? { ...meta.embeddingCheckpoint, pendingNodeIds: undefined, recovery: undefined }
+            : undefined,
         };
       });
       this.toolMetadata.set(repo, pending);
@@ -1734,6 +2111,9 @@ export class LocalBackend {
 
   private static readonly TOOL_STALENESS_TTL_MS = 5000;
   private repos: Map<string, RepoHandle> = new Map();
+  private readonly discoveryMetadata = new DiscoveryMetadataCache();
+  private registryRefreshSequence = 0;
+  private publishedRegistryRefresh = 0;
   private contextCache: Map<string, CodebaseContext> = new Map();
   private initializedRepos: Set<string> = new Set();
   private reinitPromises: Map<string, Promise<void>> = new Map();
@@ -1800,33 +2180,6 @@ export class LocalBackend {
   private warnedNoEmbeddingVectors = false;
 
   /**
-   * Width the semantic lane last produced a QUERY vector at for an index, keyed
-   * by `lbugPath` (like `lastObservedPoolState`, and for the same reason: branch
-   * handles are rebuilt by `applyBranchScope` on every `resolveRepo`, so state
-   * hung off the handle would not survive to the next call).
-   *
-   * Exists so `query()` can raise the vector-column drift warning (#2798) ONLY
-   * where a width actually matters — a call that embedded something. The lane
-   * returns before importing the embedder when the index holds no vectors, and
-   * swallows an unavailable/pruned embedder into `[]`; a width complaint about
-   * either is noise about a comparison that never happened, and every index
-   * analyzed without `--embeddings` would carry it on every query.
-   *
-   * Recorded rather than recomputed at the warning site because the comparand
-   * must be the width the CAST actually binds — `getEmbeddingDims()` (the HTTP
-   * dimensions, else the local model's fixed 384), NOT `schema.ts`'s
-   * env-derived `EMBEDDING_DIMS`. Those two disagree exactly when
-   * `GITNEXUS_EMBEDDING_DIMS` is set on a server embedding LOCALLY, where the
-   * env value is the one the query path ignores — comparing against it would
-   * report drift on a lane that is working fine.
-   *
-   * Written only on definite outcomes (set once a vector exists, deleted where
-   * the lane provably embedded nothing), so concurrent queries against one
-   * index write the same value and an entry never outlives the fact it records.
-   */
-  private lastQueryEmbeddingDims: Map<string, number> = new Map();
-
-  /**
    * Cross-repo group tools (CLI). Shares logic with MCP `group_*` handlers.
    */
   getGroupService(): GroupService {
@@ -1848,20 +2201,12 @@ export class LocalBackend {
 
   /**
    * Adapt local `trace` to the group port. The assembled group/cross-repo trace
-   * presents 1-based endpoints (via resolveSymbolForGroup), so convert the hop
-   * lines here too — otherwise one response mixes 1-based endpoints with 0-based
-   * hops (#2380). Single-repo `trace` dispatches directly (not through this
-   * port) and stays 0-based (documented full-parity follow-up).
+   * presents 1-based endpoints (via resolveSymbolForGroup), and `trace` presents
+   * its hop lines 1-based too, so one response never mixes the two bases
+   * (#2380). The hops must not be converted a second time here.
    */
   private async traceForGroup(repo: RepoHandle, params: TraceParams): Promise<unknown> {
-    const result = await this.trace(repo, params);
-    const hops = (result as { hops?: Array<{ startLine?: number | null }> }).hops;
-    if (Array.isArray(hops)) {
-      for (const hop of hops) {
-        hop.startLine = toDisplayLine(hop.startLine);
-      }
-    }
-    return result;
+    return this.trace(repo, params);
   }
 
   /**
@@ -2034,17 +2379,29 @@ export class LocalBackend {
   /**
    * Re-read the global registry and update the in-memory repo map.
    * New repos are added, existing repos are updated, removed repos are pruned.
-   * LadybugDB connections for removed repos are NOT closed (they idle-timeout naturally).
+   * Return this request's snapshot even if a later refresh has already published.
    */
-  private async refreshRepos(): Promise<void> {
-    const entries = await listRegisteredRepos({ validate: true });
+  private async refreshRepos(
+    discovery?: DiscoveryMetadataCache,
+    reindexOrder = false,
+  ): Promise<Map<string, DiscoveryHandle>> {
+    const sequence = ++this.registryRefreshSequence;
+    const entries: DiscoveredRegistryEntry[] = discovery
+      ? await listRegisteredRepos({ validate: true, discovery })
+      : await listRegisteredRepos({ validate: true });
+    // Transient inspection failures establish neither a graph replacement nor
+    // source availability. A clone's name-derived id can move on refresh.
+    const priorByCheckout =
+      discovery && entries.some((entry) => !entry.discovery)
+        ? new Map(Array.from(this.repos.values(), (handle) => [handle.repoPath, handle]))
+        : undefined;
 
     // Build the next map from scratch and swap it in atomically. Mutating the
     // live map in place let stale entries influence fresh id assignment: a
     // bare-name id, once handed to the first registry entry, stuck to it across
     // refreshes and reorders, and colliding path suffixes silently overwrote
     // each other so sibling clones disappeared from `list_repos` (#2054).
-    const nextRepos = new Map<string, RepoHandle>();
+    const nextRepos = new Map<string, DiscoveryHandle>();
     const nextContext = new Map<string, CodebaseContext>();
     const assigned = new Map<string, string>(); // id -> resolved repo path
 
@@ -2053,11 +2410,13 @@ export class LocalBackend {
     // each path-derived suffix become a pure function of the resolved-path set,
     // not of iteration order, so a memorized id can't drift to a different
     // clone after a registry reorder (#2067 follow-up).
-    const ordered = [...entries].sort((a, b) => {
-      const ra = path.resolve(a.path);
-      const rb = path.resolve(b.path);
-      return ra < rb ? -1 : ra > rb ? 1 : 0;
-    });
+    const ordered = reindexOrder
+      ? orderReindexRegistrations(entries)
+      : [...entries].sort((a, b) => {
+          const ra = path.resolve(a.path);
+          const rb = path.resolve(b.path);
+          return ra < rb ? -1 : ra > rb ? 1 : 0;
+        });
 
     for (const entry of ordered) {
       // path.resolve (not canonicalizePath) matches the pre-#2054 collision
@@ -2069,9 +2428,13 @@ export class LocalBackend {
       const id = this.assignRepoId(entry.name, entry.path, resolved, assigned);
 
       const storagePath = entry.storagePath;
-      const lbugPath = resolveGraphPath(storagePath);
+      const prior = priorByCheckout?.get(entry.path);
+      const inspectedGraph = discovery && entry.discovery?.graphPath;
+      const lbugPath =
+        inspectedGraph ??
+        (prior?.storagePath === storagePath ? prior.lbugPath : resolveGraphPath(storagePath));
 
-      const handle: RepoHandle = {
+      const handle: DiscoveryHandle = {
         id,
         name: entry.name,
         repoPath: entry.path,
@@ -2083,6 +2446,7 @@ export class LocalBackend {
         stats: entry.stats,
         branch: entry.branch,
         branches: entry.branches,
+        ...(discovery && { contentRetention: entry.discovery?.contentRetention ?? 'none' }),
       };
 
       nextRepos.set(id, handle);
@@ -2100,6 +2464,11 @@ export class LocalBackend {
       });
     }
 
+    // A slow, earlier validation may finish after another request published a
+    // newer snapshot. It may still render its own page, but cannot evict a
+    // pool or restore a handle from the superseded registry.
+    if (sequence < this.publishedRegistryRefresh) return nextRepos;
+
     // Prune per-clone pool state for databases that are no longer registered.
     // The LadybugDB pool and the init/staleness/reinit maps are keyed by the
     // immutable lbugPath (see ensureInitialized), so a repo id that merely
@@ -2108,13 +2477,15 @@ export class LocalBackend {
     // the resolve→query wrong-clone window for good (#2067). Only a path that
     // dropped out of the registry must release its pooled connection + state.
     const liveLbugPaths = new Set([...nextRepos.values()].map((h) => h.lbugPath));
-    // Branch pools (opened on demand by applyBranchScope) are NOT in this.repos
-    // — branch handles are minted fresh and discarded — so add every registered
-    // branch's lbugPath to the live set. Pure string work over the already-in-
-    // memory registry snapshot; no disk I/O on this hot path (#2106 R3).
-    for (const entry of entries) {
-      for (const b of entry.branches ?? []) {
-        liveLbugPaths.add(getStoragePaths(entry.path, b.branch, entry.storagePath).lbugPath);
+    // Branch pools live in the pin's own slot, including private generations.
+    // Only an opened slot needs its current graph pointer resolved for eviction.
+    if (this.initializedRepos.size > 0) {
+      const openSlots = new Set(Array.from(this.initializedRepos, (key) => path.dirname(key)));
+      for (const entry of entries) {
+        for (const b of entry.branches ?? []) {
+          const slot = path.join(entry.storagePath, BRANCHES_DIR, branchSlug(b.branch));
+          if (openSlots.has(slot)) liveLbugPaths.add(resolveGraphPath(slot));
+        }
       }
     }
     // initializedRepos is the authoritative set of OPENED pool keys (flat AND
@@ -2136,6 +2507,8 @@ export class LocalBackend {
 
     this.repos = nextRepos;
     this.contextCache = nextContext;
+    this.publishedRegistryRefresh = sequence;
+    return nextRepos;
   }
 
   /**
@@ -2231,7 +2604,11 @@ export class LocalBackend {
   async selectToolRepository(
     repoParam?: string,
     branch?: string,
-    options: { allowCwdDefault?: boolean; refreshRegistry?: boolean } = {},
+    options: {
+      allowCwdDefault?: boolean;
+      refreshRegistry?: boolean;
+      reindexTargets?: McpToolCallContext['reindexTargets'];
+    } = {},
   ): Promise<RepoHandle> {
     const allowCwdDefault = options.allowCwdDefault === true;
     const mayRefresh = options.refreshRegistry !== false;
@@ -2245,9 +2622,14 @@ export class LocalBackend {
       refreshed = true;
     }
 
+    const lookup = options.reindexTargets
+      ? this.reindexLookups.get(options.reindexTargets)
+      : undefined;
     let result: RepoHandle | null;
     try {
-      result = this.resolveRepoFromCache(repoParam, allowCwdDefault);
+      const fromReindex =
+        repoParam && lookup?.snapshot === this.repos ? lookup.resolve(repoParam) : undefined;
+      result = fromReindex ?? this.resolveRepoFromCache(repoParam, allowCwdDefault);
     } catch (err) {
       if (!(err instanceof RegistryAmbiguousTargetError)) throw err;
       if (!mayRefresh || refreshed) throw err;
@@ -2273,7 +2655,10 @@ export class LocalBackend {
       // (repo, cwd) pair on stderr. We do not fail or refuse to
       // serve — the index is still the best answer we have — but
       // the operator/agent has to know the answer may be stale.
-      this.maybeWarnSiblingDrift(result).catch(() => {
+      this.maybeWarnSiblingDrift(
+        result,
+        lookup?.snapshot === this.repos ? lookup.cwdMatches : undefined,
+      ).catch(() => {
         /* best-effort; never throw from resolveRepo */
       });
       const repo = { ...(await this.applyBranchScope(this.followSharedGraph(result), branch)) };
@@ -2737,99 +3122,118 @@ export class LocalBackend {
   }
 
   /**
-   * List all registered repos with their metadata.
-   * Re-reads the global registry so newly indexed repos are discovered
-   * without restarting the MCP server.
-   *
-   * Each entry includes:
-   *   - `staleness`: if the indexed clone's own HEAD has moved past
-   *     the recorded `lastCommit` (option D in the issue's fix list).
-   *   - `siblings`: other registered entries sharing the same
-   *     `remoteUrl` (option B's payoff: callers can see at a glance
-   *     that another clone of the same logical repo is registered).
-   *   - `remoteUrl`: the canonical origin URL recorded at index time.
+   * Full repository listing for resources and startup messages. Preserve its
+   * path order while the paginated tool sorts by name and path.
    */
-  async listRepos(): Promise<RepoListing[]> {
-    await this.refreshRepos();
-    const handles = [...this.repos.values()];
+  async listRepos(visible?: (repoPath: string) => boolean): Promise<RepoListing[]> {
+    return (await this.discoverRepos(visible)).repositories;
+  }
 
-    // Pre-group registered handles by `remoteUrl` so the sibling
-    // lookup is O(1) per handle. We reuse the in-memory `this.repos`
-    // (already populated by `refreshRepos`) instead of doing a fresh
-    // `readRegistry()` per entry — that would be N file reads for N
-    // registered repos.
-    const isWin = process.platform === 'win32';
-    const norm = (p: string) => (isWin ? path.resolve(p).toLowerCase() : path.resolve(p));
-    const byRemote = new Map<string, RepoHandle[]>();
-    for (const h of handles) {
+  // Only arrays issued by this backend can identify a registry snapshot.
+  private readonly reindexLookups = new WeakMap<
+    NonNullable<McpToolCallContext['reindexTargets']>,
+    {
+      snapshot: Map<string, DiscoveryHandle>;
+      resolve: (checkout: string) => RepoHandle | undefined;
+      cwdMatches: Map<string, ReturnType<typeof checkCwdMatch>>;
+    }
+  >();
+
+  /** Refresh routing before selecting a checkout, without formatting display-only sibling lists. */
+  async listReindexTargets(): Promise<Array<Pick<RepoListing, 'name' | 'path'>>> {
+    const snapshot = await this.refreshRepos(this.discoveryMetadata, true);
+    const targets = Array.from(snapshot.values(), ({ name, repoPath }) => ({
+      name,
+      path: repoPath,
+    }));
+    let byPath: Map<string, RepoHandle> | undefined;
+    this.reindexLookups.set(targets, {
+      snapshot,
+      cwdMatches: new Map(),
+      resolve: (checkout) => {
+        if (!path.isAbsolute(checkout)) return undefined;
+        if (!byPath) {
+          byPath = new Map();
+          for (const handle of snapshot.values()) {
+            const key = reindexCheckoutKey(handle.repoPath);
+            if (!byPath.has(key)) byPath.set(key, handle);
+          }
+        }
+        return byPath.get(reindexCheckoutKey(checkout));
+      },
+    });
+    return targets;
+  }
+
+  private async discoverRepos(
+    visible?: (repoPath: string) => boolean,
+    page?: { limit: number; offset: number },
+  ): Promise<{ repositories: RepoListing[]; total: number }> {
+    const snapshot = await this.refreshRepos(this.discoveryMetadata);
+    const handles = [...snapshot.values()];
+    const allowed = visible ? handles.filter((h) => visible(h.repoPath)) : handles;
+
+    // Keep every visible clone available for sibling references, including
+    // those on other pages. Preserve the current path order within each group.
+    const byRemote = new Map<string, DiscoveryHandle[]>();
+    for (const h of allowed) {
       if (!h.remoteUrl) continue;
-      const list = byRemote.get(h.remoteUrl) ?? [];
-      list.push(h);
-      byRemote.set(h.remoteUrl, list);
+      const group = byRemote.get(h.remoteUrl);
+      if (group) group.push(h);
+      else byRemote.set(h.remoteUrl, [h]);
     }
 
-    // Check staleness for all repos in parallel instead of sequentially.
-    // Each check spawns an async `git rev-list` — with 200 repos the sync
-    // variant took ~50 s; parallel async brings it under a second (#1363).
-    const listing = await Promise.all(
-      handles.map(async (h) => {
-        const [stale, meta] = await Promise.all([
-          checkStalenessAsync(h.repoPath, h.lastCommit),
-          loadMeta(h.storagePath).catch(() => null),
-        ]);
-        const contentRetention = contentRetentionFromMeta(meta);
-        const sourceAvailable = isFullSourceAvailable(
-          contentRetention,
-          contentRetention === 'full' ? await checkoutIsDirectory(h.repoPath) : false,
-        );
-        return { h, stale, source: { contentRetention, sourceAvailable } };
-      }),
-    );
+    let selected = allowed;
+    if (page) {
+      allowed.sort(
+        (a, b) =>
+          compareCodeUnits(a.name.toLowerCase(), b.name.toLowerCase()) ||
+          compareCodeUnits(a.repoPath, b.repoPath),
+      );
+      selected = allowed.slice(page.offset, page.offset + page.limit);
+    }
 
-    return listing.map(({ h, stale, source }) => {
-      const selfNorm = norm(h.repoPath);
-      const siblings = h.remoteUrl
-        ? (byRemote.get(h.remoteUrl) ?? []).filter((e) => norm(e.repoPath) !== selfNorm)
-        : [];
-      return {
-        name: h.name,
-        path: h.repoPath,
-        indexedAt: h.indexedAt,
-        lastCommit: h.lastCommit,
-        remoteUrl: h.remoteUrl,
-        stats: h.stats,
-        staleness: stalenessPayload(stale, { includeUnknown: true }),
-        siblings:
-          siblings.length > 0
-            ? siblings.map((s) => ({
-                name: s.name,
-                path: s.repoPath,
-                lastCommit: s.lastCommit,
+    const repositories = await mapPool<DiscoveryHandle, RepoListing>(
+      selected,
+      async (h) => {
+        const contentRetention = h.contentRetention ?? 'none';
+        const siblings = h.remoteUrl
+          ? byRemote.get(h.remoteUrl)?.filter((s) => path.relative(s.repoPath, h.repoPath) !== '')
+          : undefined;
+        const checkoutIsDir =
+          contentRetention === 'full' ? await checkoutIsDirectory(h.repoPath) : false;
+        return {
+          name: h.name,
+          path: h.repoPath,
+          indexedAt: h.indexedAt,
+          lastCommit: h.lastCommit,
+          remoteUrl: h.remoteUrl,
+          stats: h.stats,
+          staleness: { status: 'unknown' },
+          siblings: siblings?.length
+            ? siblings.map((s) => ({ name: s.name, path: s.repoPath, lastCommit: s.lastCommit }))
+            : undefined,
+          branch: h.branch,
+          branches: h.branches?.length
+            ? h.branches.map(({ branch, indexedAt, lastCommit }) => ({
+                branch,
+                indexedAt,
+                lastCommit,
               }))
             : undefined,
-        branch: h.branch,
-        branches:
-          h.branches && h.branches.length > 0
-            ? h.branches.map((b) => ({
-                branch: b.branch,
-                indexedAt: b.indexedAt,
-                lastCommit: b.lastCommit,
-              }))
-            : undefined,
-        storagePath: h.storagePath,
-        contentRetention: source.contentRetention,
-        sourceAvailable: source.sourceAvailable,
-      };
-    });
+          storagePath: h.storagePath,
+          contentRetention,
+          sourceAvailable: isFullSourceAvailable(contentRetention, checkoutIsDir),
+        };
+      },
+      8,
+    );
+    return { repositories, total: allowed.length };
   }
 
   /**
-   * Lightweight registry count for schema-introspection callers that only
-   * need to know "one repo or many?" without paying the full staleness fan-out
-   * cost that listRepos() incurs. Uses the same validated registry
-   * `refreshRepos` / `selectToolRepository` see (`validate: true` prunes
-   * entries whose metadata is provably gone) so tools/list cannot advertise a
-   * multi-repo schema for ENOENT ghosts. No git processes are spawned.
+   * Read validated registry cardinality for schema introspection without
+   * refreshing routing or formatting a repository listing.
    */
   async countRepos(): Promise<number> {
     const entries = await listRegisteredRepos({ validate: true });
@@ -2862,7 +3266,10 @@ export class LocalBackend {
    * Codepoint comparison (not `localeCompare`) keeps page boundaries stable
    * across machines/locales, matching the existing `refreshRepos` ordering.
    */
-  async listReposPage(params?: { limit?: unknown; offset?: unknown } | null): Promise<{
+  async listReposPage(
+    params?: { limit?: unknown; offset?: unknown } | null,
+    visible?: (repoPath: string) => boolean,
+  ): Promise<{
     repositories: RepoListing[];
     pagination: ListReposPagination;
   }> {
@@ -2871,17 +3278,7 @@ export class LocalBackend {
       maxLimit: LIST_REPOS_MAX_LIMIT,
     });
 
-    // One consistent snapshot per call (listRepos refreshes the registry once),
-    // sorted into a stable total order before slicing.
-    const all = await this.listRepos();
-    all.sort(
-      (a, b) =>
-        compareCodeUnits(a.name.toLowerCase(), b.name.toLowerCase()) ||
-        compareCodeUnits(a.path, b.path),
-    );
-
-    const total = all.length;
-    const repositories = all.slice(offset, offset + limit);
+    const { repositories, total } = await this.discoverRepos(visible, { limit, offset });
     const returned = repositories.length;
     const hasMore = offset + returned < total;
 
@@ -2920,7 +3317,10 @@ export class LocalBackend {
    * result is cached so subsequent `resolveRepo()` calls don't
    * re-shell-out to git.
    */
-  private async maybeWarnSiblingDrift(handle: RepoHandle): Promise<void> {
+  private async maybeWarnSiblingDrift(
+    handle: RepoHandle,
+    cwdMatches?: Map<string, ReturnType<typeof checkCwdMatch>>,
+  ): Promise<void> {
     if (!handle.remoteUrl) return;
     let cwd: string;
     try {
@@ -2936,7 +3336,12 @@ export class LocalBackend {
     const cacheKey = `${handle.id}|${cwd}`;
     if (this.warnedSiblingDrift.has(cacheKey)) return;
 
-    const match = await checkCwdMatch(cwd);
+    let pending = cwdMatches?.get(cwd);
+    if (!pending) {
+      pending = checkCwdMatch(cwd);
+      cwdMatches?.set(cwd, pending);
+    }
+    const match = await pending;
     if (
       match.match !== 'sibling-by-remote' ||
       !match.entry ||
@@ -2964,13 +3369,33 @@ export class LocalBackend {
    * error-returning call pays nothing.
    *
    * #3291: the ref comes straight off the already-resolved handle, so naming
-   * the index costs no extra I/O — no git spawn, no metadata read, and the
-   * `stalenessForTool` TTL cache is untouched. `branch` is passed through as-is
+   * the index ref costs no extra I/O. Graph results also read ingestion
+   * metadata below; the `stalenessForTool` TTL cache is untouched. `branch` is passed through as-is
    * and is legitimately absent for a detached HEAD or a legacy index; the
    * always-present `lastCommit` is what identifies the index in that case.
    */
-  private async withToolStaleness(repo: RepoHandle, result: unknown): Promise<unknown> {
+  private async withToolStaleness(
+    repo: RepoHandle,
+    result: unknown,
+    graphResult = false,
+  ): Promise<unknown> {
     if (!canCarryStaleness(result)) return result;
+    // Install the TTL entry before metadata I/O can yield to another call.
+    const stalenessPromise = repo.generationUnknown
+      ? Promise.resolve(undefined)
+      : this.stalenessForTool(repo).catch(() => undefined);
+    // This envelope covers query/cypher too; context/impact also carry it for
+    // direct backend callers. Read failure or a mixed generation is unknown.
+    let integrityMeta: Awaited<ReturnType<typeof loadMeta>> | undefined;
+    let metadataUnreadable = false;
+    try {
+      if (graphResult) {
+        integrityMeta = (await this.readToolMetadata(repo)) ?? undefined;
+        metadataUnreadable = integrityMeta === undefined;
+      }
+    } catch {
+      metadataUnreadable = true;
+    }
     // Defensive: `checkStalenessAsync` self-catches today, but a rejection here
     // must never fail the tool — degrade to no-staleness. Paired with the
     // evict-on-reject in `stalenessForTool`, a transient failure also can't
@@ -2984,7 +3409,12 @@ export class LocalBackend {
       dbIdentityChanged(repo.poolIdentity, getLbugDbIdentity(repo.lbugPath));
     if (repo.generationUnknown || changedDuringTool) {
       return attachToolStaleness(
-        result,
+        graphResult
+          ? {
+              ...result,
+              graph_integrity: relationshipIntegrityForCaller(undefined, 'generation-changed'),
+            }
+          : result,
         { status: 'unknown', isStale: false, commitsBehind: 0 },
         {
           lastCommit: '',
@@ -2992,12 +3422,24 @@ export class LocalBackend {
         },
       );
     }
-    const staleness = await this.stalenessForTool(repo).catch(() => undefined);
-    return attachToolStaleness(result, staleness, {
-      branch: repo.branch,
-      lastCommit: repo.lastCommit,
-      indexedAt: repo.indexedAt,
-    });
+    const staleness = await stalenessPromise;
+    return attachToolStaleness(
+      graphResult
+        ? {
+            ...result,
+            graph_integrity: relationshipIntegrityForCaller(
+              integrityMeta?.relationshipIntegrity,
+              metadataUnreadable ? 'metadata-unreadable' : undefined,
+            ),
+          }
+        : result,
+      staleness,
+      {
+        branch: repo.branch,
+        lastCommit: repo.lastCommit,
+        indexedAt: repo.indexedAt,
+      },
+    );
   }
 
   /**
@@ -3047,7 +3489,10 @@ export class LocalBackend {
     return entry.value;
   }
 
-  async callTool(method: string, params: any): Promise<any> {
+  async callTool(method: string, params: any, context: McpToolCallContext = {}): Promise<any> {
+    if (Array.isArray(params?.repo) && method !== 'query' && method !== 'search') {
+      return { error: 'Repository arrays are supported only by query (and legacy search).' };
+    }
     if (method === 'list_repos') {
       // Paginated tool surface (#2119). `listRepos()` is unchanged for internal
       // callers; the tool wraps it in { repositories, pagination } and forwards
@@ -3062,6 +3507,8 @@ export class LocalBackend {
     const normalized = normalizeToolParams(method, params);
     if ('error' in normalized) return { error: normalized.error };
     const p = normalized.params;
+
+    if (Array.isArray(p.repo)) return this.queryRepositories(p);
 
     // #2175: Claude Code drops a tool-call argument named exactly "query", so the
     // query/cypher tools advertise "search_query"/"statement" while still accepting the
@@ -3098,24 +3545,34 @@ export class LocalBackend {
     const repo = await this.selectToolRepository(
       p.repo as string | undefined,
       p.branch as string | undefined,
-      { allowCwdDefault: method !== 'rename' || p.dry_run === undefined || p.dry_run === true },
+      {
+        reindexTargets: method === MCP_REFRESH_TOOL ? context.reindexTargets : undefined,
+        allowCwdDefault:
+          method === MCP_REFRESH_TOOL
+            ? false
+            : method !== 'rename' || p.dry_run === undefined || p.dry_run === true,
+      },
     );
 
     switch (method) {
       case 'query':
-        return this.withToolStaleness(repo, await this.query(repo, p));
+        return this.withToolStaleness(repo, await this.query(repo, p), true);
       case 'cypher': {
         const raw = await this.cypher(repo, p);
-        return this.withToolStaleness(repo, this.formatCypherAsMarkdown(raw));
+        return this.withToolStaleness(repo, this.formatCypherAsMarkdown(raw), true);
       }
       case 'context':
-        return this.withToolStaleness(repo, await this.context(repo, p));
+        return this.withToolStaleness(repo, await this.context(repo, p), true);
       case 'explain':
         return this.explain(repo, p);
       case 'pdg_query':
         return this.pdgQuery(repo, p);
       case 'impact':
-        return this.withToolStaleness(repo, await this.impact(repo, p as unknown as ImpactParams));
+        return this.withToolStaleness(
+          repo,
+          await this.impact(repo, p as unknown as ImpactParams),
+          true,
+        );
       case 'detect_changes':
         return this.detectChanges(repo, p);
       case 'check':
@@ -3146,9 +3603,158 @@ export class LocalBackend {
         return this.withToolStaleness(repo, await this.readFile(repo, p));
       case 'grep':
         return this.withToolStaleness(repo, await this.grep(repo, p));
+      case MCP_REFRESH_TOOL:
+        // The long-running worker needs only the progress callback, not the selection snapshot.
+        return this.refreshIndex(repo, p, { onProgress: context.onProgress });
       default:
         throw new Error(`Unknown tool: ${method}`);
     }
+  }
+
+  /** Indexes with a `refresh_index` run in flight, keyed by storage slot (#3524). */
+  private readonly refreshesInFlight = new Set<string>();
+
+  /**
+   * `refresh_index` (#3524): rebuild one registered index through the same
+   * forked worker and options auto-sync uses, so nothing in the repository is
+   * written and the analysis runs outside this process. The worker takes the
+   * index lock and publishes the way `analyze` does (atomic swap on POSIX; see
+   * run-analyze). The server only dispatches here when the local operator
+   * enabled the tool; see refresh-policy.ts.
+   */
+  private async refreshIndex(
+    repo: RepoHandle,
+    params: Record<string, unknown>,
+    context: McpToolCallContext,
+  ): Promise<unknown> {
+    if (params.dry_run !== undefined && typeof params.dry_run !== 'boolean') {
+      return { error: 'Parameter "dry_run" must be a boolean.' };
+    }
+    const { maxFiles, timeoutMs } = resolveMcpRefreshLimits();
+    const [{ runAutoSyncAnalysis }, { embeddingsFromGitnexusRc }, { countScanCandidates }] =
+      await Promise.all([
+        import('../../core/auto-sync/analysis-worker-launch.js'),
+        import('../../core/gitnexus-rc-embeddings.js'),
+        import('../../core/ingestion/filesystem-walker.js'),
+      ]);
+    let rcEmbeddings: Awaited<ReturnType<typeof embeddingsFromGitnexusRc>>;
+    // The working tree, not the last index, decides the rebuild's size: a stale
+    // index is exactly the one that may have fallen far behind it. Counting
+    // stops one past the limit, so a huge tree costs no more than a small one.
+    let treeFiles: number | undefined;
+    try {
+      rcEmbeddings = await embeddingsFromGitnexusRc(repo.repoPath);
+      if (maxFiles > 0) treeFiles = await countScanCandidates(repo.repoPath, maxFiles);
+    } catch (err) {
+      return { error: `Cannot refresh ${repo.name}: ${asSentence(err)}` };
+    }
+    const previous = await this.refreshSnapshot(repo);
+    const lastIndexedFiles = repo.stats?.files ?? null;
+    const refusal =
+      treeFiles !== undefined && treeFiles > maxFiles
+        ? `${repo.name} has more than ${maxFiles} files in its working tree${
+            lastIndexedFiles === null ? '' : ` (${lastIndexedFiles} at its last index)`
+          }, over this server's refresh limit of ${maxFiles} (GITNEXUS_MCP_REFRESH_MAX_FILES). Run \`gitnexus analyze\` in the repository instead.`
+        : undefined;
+    const running = this.refreshesInFlight.has(repo.storagePath);
+
+    if (params.dry_run === true) {
+      return {
+        status: 'dry_run',
+        repo: repo.name,
+        ...previous,
+        // Exact up to the limit; past it, only "more than maxFiles" is known.
+        estimatedFiles: treeFiles === undefined || refusal ? null : treeFiles,
+        lastIndexedFiles,
+        maxFiles,
+        // `.gitnexusrc` can ask for embeddings, which the file limit does not bound.
+        embeddings: rcEmbeddings.embeddings === true,
+        wouldRefresh: refusal === undefined && !running,
+        ...(refusal ? { refusal } : {}),
+        ...(running ? { inProgress: true } : {}),
+      };
+    }
+    if (running) {
+      return { error: `A refresh of ${repo.name} is already running; wait for it to finish.` };
+    }
+    if (refusal) return { error: refusal };
+
+    // No abort signal is passed: the worker never interrupts an analysis it has
+    // started (analyze-worker.ts), so a cancelled call would only free this slot
+    // while the rebuild runs on. Holding it keeps "already running" and
+    // `inProgress` true until the worker is done.
+    this.refreshesInFlight.add(repo.storagePath);
+    const startedAt = Date.now();
+    let analysis: Awaited<ReturnType<typeof runAutoSyncAnalysis>>;
+    let workerExited: Promise<void> | undefined;
+    try {
+      analysis = await runAutoSyncAnalysis(
+        repo.repoPath,
+        {
+          skipAgentsMd: true,
+          skipSkills: true,
+          preserveExistingPdg: true,
+          atomicIncremental: true,
+          ...rcEmbeddings,
+        },
+        timeoutMs,
+        undefined,
+        undefined,
+        undefined,
+        context.onProgress,
+      );
+    } catch (err) {
+      const failure = err as {
+        abandonedWorker?: boolean;
+        workerExited?: Promise<void>;
+      } | null;
+      // The request can time out before its worker releases the index lock.
+      if (failure?.abandonedWorker) workerExited = failure.workerExited;
+      const leftRunning =
+        failure?.abandonedWorker === true
+          ? ' Its worker keeps running until the analysis finishes; another refresh is refused until it exits.'
+          : '';
+      return {
+        error: `Refresh of ${repo.name} failed: ${asSentence(err)}${leftRunning} Run \`gitnexus analyze\` in the repository for the full log.`,
+      };
+    } finally {
+      const releaseSlot = () => this.refreshesInFlight.delete(repo.storagePath);
+      if (workerExited) void workerExited.then(releaseSlot);
+      else releaseSlot();
+    }
+
+    await this.refreshRepos();
+    // Same verdict as `gitnexus analyze` and `serve`: most edges are missing,
+    // so this is a failure, not a refresh.
+    if (analysis.graphWriteCollapsed) {
+      const { expected, persisted } = analysis.graphWriteCollapsed;
+      return {
+        error: `${repo.name} was indexed INCOMPLETELY: only ${persisted} of ${expected} expected relationships are readable, so queries will answer with missing edges. Run \`gitnexus analyze --force\` in the repository; if it recurs, check disk space and run \`gitnexus doctor\`.`,
+      };
+    }
+    const refreshed = this.resolveRepoFromCache(repo.repoPath) ?? repo;
+    return {
+      status: 'refreshed',
+      repo: refreshed.name,
+      previous,
+      ...(await this.refreshSnapshot(refreshed)),
+      stats: refreshed.stats ?? {},
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  private async refreshSnapshot(repo: RepoHandle) {
+    const info = await checkStalenessAsync(repo.repoPath, repo.lastCommit).catch(() => undefined);
+    return {
+      indexedAt: repo.indexedAt,
+      lastCommit: repo.lastCommit,
+      // `stalenessPayload` omits `current`; this result always states it, and a
+      // check that could not run is `unknown`, never `current`.
+      staleness:
+        info === undefined
+          ? { status: 'unknown' }
+          : (stalenessPayload(info, { includeUnknown: true }) ?? { status: 'current' }),
+    };
   }
 
   // ─── Tool Implementations ────────────────────────────────────────
@@ -3160,37 +3766,8 @@ export class LocalBackend {
     }
     await this.ensureInitialized(repo);
     const rowLimit = 100_001;
-    // determinism: probe — overflow guard, not a window. The one-past cap is compared for exact equality below
-    // and the whole result is REPLACED by an error, so a truncated page never reaches a caller.
-    const rows = await executeParameterized(
-      repo.lbugPath,
-      // A cycle here means "these modules cannot be initialized in any order".
-      // Only edges that force initialization count, so five kinds are excluded:
-      // Swift implicit module visibility and markdown links (never code
-      // dependencies at all); Dart package-identity edges, which point at
-      // pubspec.yaml so a manifest edit invalidates importers and cannot
-      // form an init cycle; imports reachable only through `import()` or a
-      // function body, which are deferred by construction — deferring is the
-      // standard idiom for BREAKING an init cycle, so counting it reports the
-      // fix as the bug; and imports reachable only through TypeScript
-      // `import type`, which `tsc` erases outright, so no module load exists
-      // to order. `imports-to-edges.ts` tags the last two with
-      // DEFERRED_IMPORT_REASON_SUFFIX / TYPE_ONLY_IMPORT_REASON_SUFFIX.
-      // The Dart exclusion has to sit in this filter, before LIMIT, or the
-      // identity edges consume the 100000-row admission cap on a cycle-free graph.
-      `MATCH (source:File)-[r:CodeRelation]->(target:File)
-       WHERE r.type = 'IMPORTS'
-         AND (r.reason IS NULL OR (
-           r.reason <> 'swift-scope: implicit module visibility'
-           AND r.reason <> 'markdown-link'
-           AND r.reason <> '${DART_PACKAGE_IDENTITY_REASON}'
-           AND NOT r.reason ENDS WITH '${DEFERRED_IMPORT_REASON_SUFFIX}'
-           AND NOT r.reason ENDS WITH '${TYPE_ONLY_IMPORT_REASON_SUFFIX}'
-         ))
-       RETURN source.filePath AS source, target.filePath AS target
-       LIMIT ${rowLimit}`,
-      {},
-    );
+    const { readInitializationImports } = await import('../../core/lbug/initialization-imports.js');
+    const rows = await readInitializationImports(repo.lbugPath, rowLimit);
     if (rows.length === rowLimit) {
       return {
         error: `Import graph exceeds the ${rowLimit - 1} edge safety limit.`,
@@ -3256,6 +3833,85 @@ export class LocalBackend {
     };
   }
 
+  /** Resolve the whole selection before opening a database, then lease only active members. */
+  private async queryRepositories(params: Record<string, unknown>) {
+    let specifiers: string[];
+    try {
+      specifiers = parseQueryRepositories(params.repo);
+    } catch (error) {
+      return { error: (error as Error).message };
+    }
+    const rawQuery = resolveAliasString(params.search_query, params.query);
+    if (!rawQuery?.trim()) {
+      return { error: 'search_query (or legacy query) parameter is required and cannot be empty.' };
+    }
+    const limit = parseQueryPageBound(params.limit, 'limit', QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT);
+    if (limit.ok === false) return { error: limit.error };
+    const maxSymbols = parseQueryPageBound(
+      params.max_symbols,
+      'max_symbols',
+      QUERY_DEFAULT_MAX_SYMBOLS,
+      QUERY_MAX_MAX_SYMBOLS,
+    );
+    if (maxSymbols.ok === false) return { error: maxSymbols.error };
+    const chainDepth = parseChainDepth(params.chain_depth);
+    if (chainDepth.ok === false) return { error: chainDepth.error };
+
+    const selected = new Map<string, RepoHandle>();
+    for (const specifier of specifiers) {
+      const repo = await this.selectToolRepository(specifier, params.branch as string | undefined);
+      const repoPath = canonicalizePath(repo.repoPath);
+      const key = process.platform === 'win32' ? repoPath.toLowerCase() : repoPath;
+      // Shared databases can serve distinct checkouts; deduplicate checkout identity only.
+      if (!selected.has(key)) selected.set(key, { ...repo, repoPath });
+    }
+    const repos = [...selected.values()];
+    const results = await mapConcurrent(
+      repos,
+      async (repo): Promise<RepositoryQueryResult> => {
+        const release = pinRepo(repo.lbugPath);
+        try {
+          const result = (await this.withToolStaleness(
+            repo,
+            await this.query(repo, params),
+          )) as RepositoryQueryResult['result'];
+          return { repo: repo.repoPath, name: repo.name, result };
+        } catch (error) {
+          return {
+            repo: repo.repoPath,
+            name: repo.name,
+            result:
+              error instanceof SymbolIdentityError
+                ? { error: error.message, recoverySuggestion: SYMBOL_IDENTITY_RECOVERY_SUGGESTION }
+                : {
+                    error:
+                      'Repository search failed; retry this repository individually for details.',
+                  },
+          };
+        } finally {
+          release();
+        }
+      },
+      { concurrency: 4 },
+    );
+    // mapConcurrent retains a slot for a rejected callback; never misreport one as empty success.
+    return mergeRepositoryQueries(
+      results.map(
+        (result, i) =>
+          result ?? {
+            repo: repos[i].repoPath,
+            name: repos[i].name,
+            result: { error: 'Repository search did not complete.' },
+          },
+      ),
+      {
+        limit: limit.value,
+        maxSymbols: maxSymbols.value,
+        includeContent: params.include_content === true,
+      },
+    );
+  }
+
   /**
    * Query tool — process-grouped search.
    *
@@ -3277,6 +3933,7 @@ export class LocalBackend {
       chain_depth?: number;
     },
   ): Promise<any> {
+    const release = pinRepo(repo.lbugPath);
     try {
       const result = await this._queryImpl(repo, params);
       if (!result.error) assertResponseIdentities(result);
@@ -3286,6 +3943,8 @@ export class LocalBackend {
         return { error: err.message, recoverySuggestion: SYMBOL_IDENTITY_RECOVERY_SUGGESTION };
       }
       throw err;
+    } finally {
+      release();
     }
   }
 
@@ -3357,11 +4016,20 @@ export class LocalBackend {
     // over a single `current` phase slot.
     const searchLimit = processLimit * maxSymbolsPerProcess; // fetch enough raw results
     const ftsDisabledReason = getFtsDisabledReason(meta?.capabilities?.fts);
-    const vectorDegraded = { reason: undefined as string | undefined };
-    const [bm25SearchResult, semanticResults] = await Promise.all([
+    const vectorDegraded: { reason?: string; embeddingDims?: number } = {};
+    const [bm25Outcome, semanticOutcome] = await Promise.allSettled([
       timer.time('bm25', this.bm25Search(repo, searchQuery, searchLimit, ftsDisabledReason)),
       timer.time('vector', this.semanticSearch(repo, searchQuery, searchLimit, vectorDegraded)),
     ]);
+    // A rejected lane must not let the other lane outlive query(). In particular,
+    // semantic search may still be importing the embedder and can start its
+    // sidecar after a one-shot CLI has already run disconnect() in `finally`.
+    // Settle both lanes first, then preserve Promise.all's left-to-right error
+    // precedence for callers.
+    if (bm25Outcome.status === 'rejected') throw bm25Outcome.reason;
+    if (semanticOutcome.status === 'rejected') throw semanticOutcome.reason;
+    const bm25SearchResult = bm25Outcome.value;
+    const semanticResults = semanticOutcome.value;
 
     // Guard against undefined results (#1489) — when FTS is entirely
     // unavailable the search helper may return an unexpected shape.
@@ -3448,21 +4116,10 @@ export class LocalBackend {
     >();
     const definitions: any[] = []; // standalone symbols not in any process
 
-    // Batch-fetch process participation, cohesion, and (optionally) content for
-    // ALL matched symbols in 2-3 graph queries instead of 2-3 *per symbol*. The
-    // previous per-symbol loop issued up to 3N sequential pool round-trips
-    // (searchLimit symbols × {STEP_IN_PROCESS, MEMBER_OF, content}); on a warm
-    // repo the IPC + query-setup overhead of those round-trips dominated query
-    // latency. Collapsing to `WHERE n.id IN $nodeIds` preserves identical output
-    // (the aggregation loop below is unchanged) while cutting the round-trips.
-    // Array params bind through the pool exactly as bm25Search's
-    // `WHERE n.id IN $nodeIds` already does. (Ported from gitnexus-enterprise
-    // PR #222 — N+1 → 2-3 batched queries.)
     const nodeIds = merged.map(([, m]) => m.data?.nodeId).filter((id): id is string => !!id);
 
     const processRowsByNode = new Map<string, any[]>();
     const cohesionByNode = new Map<string, { cohesion: number; module?: string }>();
-    const contentByNode = new Map<string, string>();
     // Set when a batched enrichment query throws a REAL failure (timeout, lock,
     // native fault) — NOT the benign "no Process/Community table" case, which is
     // a normal config (a repo analyzed without processes/communities) and must
@@ -3543,30 +4200,6 @@ export class LocalBackend {
         logQueryError('query:cluster-info', e);
         if (!isBenignMissingTableError(e)) enrichmentDegraded = true;
       }
-
-      // Optionally fetch content for every matched symbol.
-      if (includeContent) {
-        try {
-          const rows = await executeParameterized(
-            repo.lbugPath,
-            `
-            MATCH (n)
-            WHERE n.id IN $nodeIds
-            RETURN n.id AS nodeId, n.content AS content
-          `,
-            { nodeIds: ids },
-          );
-          for (const row of rows) {
-            assertQueryIdentity(row, 'nodeId', 0);
-            const nid = row.nodeId ?? row[0];
-            contentByNode.set(nid, row.content ?? row[1]);
-          }
-        } catch (e) {
-          rethrowSymbolIdentityError(e);
-          logQueryError('query:content-fetch', e);
-          if (!isBenignMissingTableError(e)) enrichmentDegraded = true;
-        }
-      }
     }
 
     // Aggregation is unchanged from the per-symbol version — it now reads the
@@ -3589,7 +4222,6 @@ export class LocalBackend {
       const coh = cohesionByNode.get(sym.nodeId);
       const cohesion = coh?.cohesion ?? 0;
       const module = coh?.module;
-      const content = includeContent ? contentByNode.get(sym.nodeId) : undefined;
 
       const symbolEntry = {
         id: sym.nodeId,
@@ -3599,7 +4231,6 @@ export class LocalBackend {
         startLine: toDisplayLine(sym.startLine),
         endLine: toDisplayLine(sym.endLine),
         ...(module ? { module } : {}),
-        ...(includeContent && content ? { content } : {}),
       };
 
       if (processRows.length === 0) {
@@ -3873,7 +4504,44 @@ export class LocalBackend {
       maxSymbolsPerProcess,
       chainByProcessId,
     });
+    const returnedDefinitions = definitions.slice(0, 20);
     timer.stop(); // formatting
+
+    if (includeContent) {
+      timer.start('content');
+      const targets = new Map<
+        string,
+        { id: string; content?: string; content_truncated?: boolean }
+      >();
+      for (const symbol of [...process_symbols, ...returnedDefinitions]) {
+        if (symbol.id && !targets.has(symbol.id)) targets.set(symbol.id, symbol);
+      }
+      const previewChars = Math.floor(QUERY_CONTENT_MAX_CHARS / Math.max(1, targets.size));
+      for (const ids of chunk([...targets.keys()], LBUG_QUERY_BATCH_SIZE)) {
+        try {
+          const rows = await executeParameterized(
+            repo.lbugPath,
+            `MATCH (n) WHERE n.id IN $nodeIds
+             RETURN n.id AS nodeId, substring(n.content, 1, $previewChars) AS content,
+                    size(n.content) > $previewChars AS contentTruncated`,
+            { nodeIds: ids, previewChars },
+          );
+          for (const row of rows) {
+            assertQueryIdentity(row, 'nodeId', 0);
+            const target = targets.get(row.nodeId ?? row[0]);
+            if (!target) continue;
+            const content = row.content ?? row[1];
+            if (content) target.content = content;
+            if (row.contentTruncated ?? row[2]) target.content_truncated = true;
+          }
+        } catch (e) {
+          rethrowSymbolIdentityError(e);
+          logQueryError('query:content-fetch', e);
+          if (!isBenignMissingTableError(e)) enrichmentDegraded = true;
+        }
+      }
+      timer.stop();
+    }
 
     // End-to-end wall time — deliberately a separate mark so callers can
     // compare sum(phases) vs wall to see how much Promise.all concurrency
@@ -4018,14 +4686,7 @@ export class LocalBackend {
     // minus its semantic lane beats no answer at all. Same shape as the CJK
     // drift check above — composed into `warnings`, recomputed per query rather
     // than latched, and carrying the fix rather than just the symptom.
-    //
-    // Gated on a width this call actually embedded at (see
-    // `lastQueryEmbeddingDims`) so the tools that never embed — every other
-    // method on this backend — and every index analyzed without `--embeddings`
-    // stay quiet. ABSENT `embeddingDims` is NOT a mismatch: that is
-    // `embeddingDimsMismatch`'s own rule, reused rather than restated so the
-    // two sides of the guard cannot drift apart.
-    const queryEmbeddingDims = this.lastQueryEmbeddingDims.get(repo.lbugPath);
+    const queryEmbeddingDims = vectorDegraded.embeddingDims;
     if (
       queryEmbeddingDims !== undefined &&
       meta &&
@@ -4066,7 +4727,7 @@ export class LocalBackend {
     return {
       processes,
       process_symbols,
-      definitions: definitions.slice(0, 20), // cap standalone definitions
+      definitions: returnedDefinitions,
       timing,
       ...(contentAvailability ? { contentAvailability } : {}),
       ...(warnings.length > 0 && { warning: warnings.join(' ') }),
@@ -4274,62 +4935,112 @@ export class LocalBackend {
     repo: RepoHandle,
     query: string,
     limit: number,
-    degraded?: { reason?: string },
+    degraded?: { reason?: string; embeddingDims?: number },
   ): Promise<any[]> {
-    // Whether THIS call produced a query vector — see `lastQueryEmbeddingDims`.
-    // A local flag, not a re-read of the map: the map may still hold an earlier
-    // call's width, and the catch below must only clear an entry it did not set.
-    let embeddedDims: number | undefined;
     try {
-      // Check if embedding table exists before loading the model (avoids heavy model init when embeddings are off)
-      // determinism: probe — aggregate singleton. COUNT(*) with no grouping key returns exactly one row, and only
-      // the count is read, to decide whether to load the embedding model at all.
-      const tableCheck = await executeQuery(
-        repo.lbugPath,
-        `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN COUNT(*) AS cnt LIMIT 1`,
-      );
-      if (!tableCheck.length || (tableCheck[0].cnt ?? tableCheck[0][0]) === 0) {
-        this.lastQueryEmbeddingDims.delete(repo.lbugPath);
-        this.logKeywordOnlyEmbeddings();
+      if (repo.generationUnknown) {
+        if (degraded)
+          degraded.reason =
+            'Semantic search is unavailable because the graph generation is unverified. Run gitnexus analyze; graph and keyword search remain available.';
         return [];
       }
-
-      const { embedQuery, getEmbeddingDims } = await import('../core/embedder.js');
-      const queryVec = await embedQuery(query);
-      const dims = getEmbeddingDims();
-      // #2798: the width this query vector really was produced at — the same
-      // value the CAST below binds against the index's `FLOAT[N]` column, and
-      // therefore the only honest comparand for query()'s drift warning.
-      embeddedDims = dims;
-      this.lastQueryEmbeddingDims.set(repo.lbugPath, dims);
-      const queryVecStr = `[${queryVec.join(',')}]`;
-      const maxDistance = getVectorMaxDistance(DEFAULT_MCP_VECTOR_MAX_DISTANCE);
-      let vectorReady = false;
-      try {
-        vectorReady = await ensureVectorExtension(repo.lbugPath);
-      } catch (err) {
-        rethrowSymbolIdentityError(err);
-        if (!this.warnedVectorLoadFailed) {
-          this.warnedVectorLoadFailed = true;
-          logger.warn(
-            { err },
-            'GitNexus [query:vector]: vector extension load failed; using exact scan fallback',
-          );
-        }
+      const metadata = await this.readToolMetadata(repo);
+      if (repo.generationUnknown) {
+        if (degraded)
+          degraded.reason =
+            'Semantic search is unavailable because the graph generation is unverified. Run gitnexus analyze; graph and keyword search remain available.';
+        return [];
       }
-
+      const selection = selectVectorGeneration(
+        path.dirname(repo.lbugPath),
+        metadata,
+        repo.lbugPath,
+        getExactScanLimit(),
+      );
+      if (selection.kind === 'unavailable') {
+        if (degraded && selection.reason === 'embedding-pending')
+          degraded.reason =
+            'Semantic search is unavailable while embeddings are pending. Run gitnexus analyze to resume; graph and keyword search remain available.';
+        else if (degraded && selection.reason !== 'embeddings-unavailable')
+          degraded.reason = `Semantic search is unavailable (${selection.reason}). Run gitnexus analyze; graph and keyword search remain available.`;
+        return [];
+      }
       let bestChunks = new Map<
         string,
         { distance: number; chunkIndex: number; startLine: number; endLine: number }
       >();
-      // Try the vector lane only after its lazy load succeeds. An unavailable
-      // extension is already reported by ExtensionManager; an index/query
-      // failure below gets its own once-per-backend diagnostic before the exact
-      // scan fallback.
-      if (vectorReady) {
+      if (selection.kind === 'ready') {
+        const { searchVectorGeneration } =
+          await import('../../core/embeddings/vector-generation-search.js');
+        const chunks = await searchVectorGeneration(
+          { metadataDirectory: path.dirname(repo.lbugPath), metadata, graphPath: repo.lbugPath },
+          async () => {
+            const { embedQuery, getEmbeddingDims } = await import('../core/embedder.js');
+            const queryVec = await embedQuery(query);
+            if (degraded) degraded.embeddingDims = getEmbeddingDims();
+            return queryVec;
+          },
+          limit,
+          getVectorMaxDistance(DEFAULT_MCP_VECTOR_MAX_DISTANCE),
+        );
+        bestChunks = new Map((chunks ?? []).map(({ nodeId, ...chunk }) => [nodeId, chunk]));
+      } else {
+        // Check if embedding table exists before loading the model (avoids heavy model init when embeddings are off)
+        // determinism: probe — aggregate singleton. COUNT(*) with no grouping key returns exactly one row, and only
+        // the count is read, to decide whether to load the embedding model at all.
+        const tableCheck = await executeQuery(
+          repo.lbugPath,
+          `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN COUNT(*) AS cnt LIMIT 1`,
+        );
+        if (!tableCheck.length || (tableCheck[0].cnt ?? tableCheck[0][0]) === 0) {
+          this.logKeywordOnlyEmbeddings();
+          return [];
+        }
+        // Only now are there legacy vectors to refuse: a never-embedded index
+        // keeps the keyword-only notice above. Still before any model load.
+        const { resolveEmbeddingIdentity } =
+          await import('../../core/embeddings/embedding-identity.js');
+        const { legacyVectorsServable } =
+          await import('../../core/embeddings/embedding-job-identity.js');
+        if (!legacyVectorsServable(resolveEmbeddingIdentity())) {
+          if (degraded)
+            degraded.reason =
+              'Semantic search is unavailable because local embedding validation changed. Run gitnexus analyze --embeddings to rebuild; existing vectors are retained.';
+          return [];
+        }
+
+        const { embedQuery, getEmbeddingDims } = await import('../core/embedder.js');
+        const queryVec = await embedQuery(query);
+        const dims = getEmbeddingDims();
+        // #2798: the width this query vector really was produced at — the same
+        // value the CAST below binds against the index's `FLOAT[N]` column, and
+        // therefore the only honest comparand for query()'s drift warning.
+        if (degraded) degraded.embeddingDims = dims;
+        const queryVecStr = `[${queryVec.join(',')}]`;
+        const maxDistance = getVectorMaxDistance(DEFAULT_MCP_VECTOR_MAX_DISTANCE);
+        let vectorReady = false;
         try {
-          bestChunks = await collectBestChunks(limit, async (fetchLimit) => {
-            const vectorQuery = `
+          vectorReady = await ensureVectorExtension(repo.lbugPath);
+        } catch (err) {
+          rethrowSymbolIdentityError(err);
+          if (!this.warnedVectorLoadFailed) {
+            this.warnedVectorLoadFailed = true;
+            logger.warn(
+              { err },
+              'GitNexus [query:vector]: vector extension load failed; using exact scan fallback',
+            );
+          }
+        }
+
+        // Try the vector lane only after its lazy load succeeds. An unavailable
+        // extension is already reported by ExtensionManager; an index/query
+        // failure below gets its own once-per-backend diagnostic before the exact
+        // scan fallback.
+        let vectorLaneRan = false;
+        if (vectorReady) {
+          try {
+            bestChunks = await collectBestChunks(limit, async (fetchLimit) => {
+              const vectorQuery = `
             CALL QUERY_VECTOR_INDEX('${EMBEDDING_TABLE_NAME}', '${EMBEDDING_INDEX_NAME}',
               CAST(${queryVecStr} AS FLOAT[${dims}]), ${fetchLimit})
             YIELD node AS emb, distance
@@ -4340,66 +5051,78 @@ export class LocalBackend {
             ORDER BY distance
           `;
 
-            const embResults = await executeQuery(repo.lbugPath, vectorQuery);
-            for (const row of embResults) assertQueryIdentity(row, 'nodeId', 0);
-            return embResults.map((row) => ({
-              nodeId: row.nodeId ?? row[0],
-              chunkIndex: row.chunkIndex ?? row[1] ?? 0,
-              startLine: row.startLine ?? row[2] ?? 0,
-              endLine: row.endLine ?? row[3] ?? 0,
-              distance: row.distance ?? row[4],
-            }));
-          });
-        } catch (err) {
-          rethrowSymbolIdentityError(err);
-          bestChunks = new Map();
-          if (!this.warnedVectorQueryFailed) {
-            // Rare diagnostic: surface why semantic search fell back to the
-            // exact scan. Emitted once per `LocalBackend` instance lifetime to
-            // avoid noisy stderr on hot semantic-search paths (DoD §2.8).
-            this.warnedVectorQueryFailed = true;
-            logger.warn(
-              { err },
-              'GitNexus [query:vector]: vector index query failed; using exact scan fallback',
-            );
+              const embResults = await executeQuery(repo.lbugPath, vectorQuery);
+              for (const row of embResults) assertQueryIdentity(row, 'nodeId', 0);
+              return embResults.map((row) => ({
+                nodeId: row.nodeId ?? row[0],
+                chunkIndex: row.chunkIndex ?? row[1] ?? 0,
+                startLine: row.startLine ?? row[2] ?? 0,
+                endLine: row.endLine ?? row[3] ?? 0,
+                distance: row.distance ?? row[4],
+              }));
+            });
+            vectorLaneRan = true;
+          } catch (err) {
+            rethrowSymbolIdentityError(err);
+            bestChunks = new Map();
+            if (!this.warnedVectorQueryFailed) {
+              // Rare diagnostic: surface why semantic search fell back to the
+              // exact scan. Emitted once per `LocalBackend` instance lifetime to
+              // avoid noisy stderr on hot semantic-search paths (DoD §2.8).
+              this.warnedVectorQueryFailed = true;
+              logger.warn(
+                { err },
+                'GitNexus [query:vector]: vector index query failed; using exact scan fallback',
+              );
+            }
           }
         }
-      }
 
-      if (bestChunks.size === 0) {
-        const embeddingCount = Number(tableCheck[0].cnt ?? tableCheck[0][0] ?? 0);
-        const exactLimit = getExactScanLimit();
-        if (embeddingCount > exactLimit) return [];
+        if (bestChunks.size === 0) {
+          const embeddingCount = Number(tableCheck[0].cnt ?? tableCheck[0][0] ?? 0);
+          const exactLimit = getExactScanLimit();
+          if (embeddingCount > exactLimit) {
+            // #3014: an empty vector answer is a real "no matches". When the
+            // vector lane could not run, the empty result only means the exact
+            // scan was skipped, so say so instead of looking like no matches.
+            if (degraded && !vectorLaneRan) {
+              degraded.reason =
+                `Semantic search is unavailable (the vector index could not be used, and ${embeddingCount} ` +
+                `embeddings exceed the exact-scan limit of ${exactLimit}). Raise ` +
+                'GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT to allow the slower exact scan.';
+            }
+            return [];
+          }
 
-        const rows = await executeQuery(
-          repo.lbugPath,
-          `
+          const rows = await executeQuery(
+            repo.lbugPath,
+            `
           MATCH (e:${EMBEDDING_TABLE_NAME})
           RETURN e.nodeId AS nodeId, e.chunkIndex AS chunkIndex,
                  e.startLine AS startLine, e.endLine AS endLine, e.embedding AS embedding
         `,
-        );
-        for (const row of rows) assertQueryIdentity(row, 'nodeId', 0);
-        const exactRows: ExactEmbeddingRow[] = rows.map((row) => ({
-          nodeId: row.nodeId ?? row[0],
-          chunkIndex: row.chunkIndex ?? row[1] ?? 0,
-          startLine: row.startLine ?? row[2] ?? 0,
-          endLine: row.endLine ?? row[3] ?? 0,
-          embedding: row.embedding ?? row[4] ?? [],
-        }));
-        bestChunks = new Map(
-          rankExactEmbeddingRows(exactRows, queryVec, limit, maxDistance).map((row) => [
-            row.nodeId,
-            {
-              distance: row.distance,
-              chunkIndex: row.chunkIndex,
-              startLine: row.startLine,
-              endLine: row.endLine,
-            },
-          ]),
-        );
+          );
+          for (const row of rows) assertQueryIdentity(row, 'nodeId', 0);
+          const exactRows: ExactEmbeddingRow[] = rows.map((row) => ({
+            nodeId: row.nodeId ?? row[0],
+            chunkIndex: row.chunkIndex ?? row[1] ?? 0,
+            startLine: row.startLine ?? row[2] ?? 0,
+            endLine: row.endLine ?? row[3] ?? 0,
+            embedding: row.embedding ?? row[4] ?? [],
+          }));
+          bestChunks = new Map(
+            rankExactEmbeddingRows(exactRows, queryVec, limit, maxDistance).map((row) => [
+              row.nodeId,
+              {
+                distance: row.distance,
+                chunkIndex: row.chunkIndex,
+                startLine: row.startLine,
+                endLine: row.endLine,
+              },
+            ]),
+          );
+        }
       }
-
       if (bestChunks.size === 0) return [];
 
       const results: any[] = [];
@@ -4446,11 +5169,6 @@ export class LocalBackend {
       return results;
     } catch (err) {
       rethrowSymbolIdentityError(err);
-      // Nothing was embedded on this path unless the throw happened after the
-      // vector existed (a failed lookup downstream of a good embedding, where
-      // the width IS still the live one). Clearing only in the former case
-      // keeps the recorded width a fact rather than a leftover (#2798).
-      if (embeddedDims === undefined) this.lastQueryEmbeddingDims.delete(repo.lbugPath);
       // Embeddings disabled is the common, silent case. But a missing or
       // Node-unloadable local stack (#2370/#2372) also lands here — surface it
       // once so semantic search doesn't silently degrade to BM25 with no hint
@@ -4534,7 +5252,8 @@ export class LocalBackend {
    * Falls back to raw result if rows aren't tabular objects.
    */
   private formatCypherAsMarkdown(result: any): any {
-    if (!Array.isArray(result) || result.length === 0) return result;
+    if (!Array.isArray(result)) return result;
+    if (result.length === 0) return { markdown: '', row_count: 0 };
 
     const firstRow = result[0];
     if (typeof firstRow !== 'object' || firstRow === null) return result;
@@ -4542,7 +5261,7 @@ export class LocalBackend {
     const keys = Object.keys(firstRow);
     if (keys.length === 0) return result;
 
-    const header = '| ' + keys.join(' | ') + ' |';
+    const header = '| ' + keys.map((key) => escapeTablePipes(key)).join(' | ') + ' |';
     const separator = '| ' + keys.map(() => '---').join(' | ') + ' |';
     const dataRows = result.map(
       (row: any) =>
@@ -4558,6 +5277,7 @@ export class LocalBackend {
             // CLI's `--limit` line-based slicing (#2310 review).
             return String(v).replace(/\r?\n/g, ' ');
           })
+          .map((text = '') => escapeTablePipes(text))
           .join(' | ') +
         ' |',
     );
@@ -5246,8 +5966,18 @@ export class LocalBackend {
     const sym = outcome.symbol;
     const resolvedLabel = outcome.resolvedLabel;
     const symId = sym.id;
+    // A known label lets LadybugDB anchor the traversal on one primary-key
+    // index instead of scanning every node table. Labels can be absent on
+    // legacy indexes, so retain the unlabeled query in that case.
+    const referenceLabel = resolvedLabel || sym.type;
+    const referenceAnchor = VALID_NODE_LABELS.has(referenceLabel)
+      ? `(n:\`${referenceLabel}\` {id: $symId})`
+      : '(n {id: $symId})';
 
     // Categorized incoming refs.
+    // Collapse repeated call sites in each query before LIMIT: the response
+    // lists symbol references, and duplicates must not crowd out other symbols.
+    // Keep relType in the projection so CALLS and ACCESSES remain distinct.
     //
     // ORDER BY uid, relType — the CATEGORY column must NOT lead (#2787 review
     // F1). With `relType` first the 30-row window fills in alphabetical
@@ -5263,10 +5993,10 @@ export class LocalBackend {
       executeParameterized(
         repo.lbugPath,
         `
-      MATCH (caller)-[r:CodeRelation]->(n {id: $symId})
+      MATCH (caller)-[r:CodeRelation]->${referenceAnchor}
       WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'MEMBER_OF', 'USES', 'DECLARES', 'HAS_METHOD', 'HAS_PROPERTY', 'METHOD_OVERRIDES', 'OVERRIDES', 'METHOD_IMPLEMENTS', 'ACCESSES']
         AND (r.type <> 'MEMBER_OF' OR labels(n) <> 'Community')
-      RETURN r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+      RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
       ORDER BY uid, relType
       LIMIT 30
     `,
@@ -5281,8 +6011,8 @@ export class LocalBackend {
       executeParameterized(
         repo.lbugPath,
         `
-      MATCH (caller)-[r:CodeRelation {type: 'ADVISED_BY'}]->(n {id: $symId})
-      RETURN r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+      MATCH (caller)-[r:CodeRelation {type: 'ADVISED_BY'}]->${referenceAnchor}
+      RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
       ORDER BY uid
       LIMIT 30
     `,
@@ -5334,11 +6064,11 @@ export class LocalBackend {
             executeParameterized(
               repo.lbugPath,
               `
-            MATCH (n)-[hm:CodeRelation]->(ctor:Constructor)
-            WHERE n.id = $symId AND hm.type = 'HAS_METHOD'
+            MATCH ${referenceAnchor}-[hm:CodeRelation]->(ctor:Constructor)
+            WHERE hm.type = 'HAS_METHOD'
             MATCH (caller)-[r:CodeRelation]->(ctor)
             WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'USES', 'ACCESSES']
-            RETURN r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
             LIMIT 30
           `,
@@ -5347,11 +6077,11 @@ export class LocalBackend {
             executeParameterized(
               repo.lbugPath,
               `
-            MATCH (f:File)-[rel:CodeRelation]->(n)
-            WHERE n.id = $symId AND rel.type = 'DEFINES'
+            MATCH (f:File)-[rel:CodeRelation]->${referenceAnchor}
+            WHERE rel.type = 'DEFINES'
             MATCH (caller)-[r:CodeRelation]->(f)
             WHERE r.type IN ['CALLS', 'IMPORTS']
-            RETURN r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
             LIMIT 30
           `,
@@ -5366,7 +6096,7 @@ export class LocalBackend {
                OR p.declaredType CONTAINS $genericArg
             MATCH (caller)-[r:CodeRelation]->(p)
             WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'USES', 'ACCESSES']
-            RETURN r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
             LIMIT 30
           `,
@@ -5383,7 +6113,7 @@ export class LocalBackend {
             WHERE p.declaredType = $name
                OR p.declaredType STARTS WITH $genericPrefix
                OR p.declaredType CONTAINS $genericArg
-            RETURN p.id AS uid, p.name AS name, p.filePath AS filePath, labels(p)[0] AS kind,
+            RETURN p.id AS uid, p.name AS name, p.filePath AS filePath, labels(p) AS kind,
                    p.declaredType AS declaredType
             ORDER BY uid
             LIMIT 30
@@ -5432,10 +6162,10 @@ export class LocalBackend {
       executeParameterized(
         repo.lbugPath,
         `
-      MATCH (n {id: $symId})-[r:CodeRelation]->(target)
+      MATCH ${referenceAnchor}-[r:CodeRelation]->(target)
       WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'MEMBER_OF', 'USES', 'DECLARES', 'HAS_METHOD', 'HAS_PROPERTY', 'METHOD_OVERRIDES', 'OVERRIDES', 'METHOD_IMPLEMENTS', 'ACCESSES']
         AND (r.type <> 'MEMBER_OF' OR labels(target) <> 'Community')
-      RETURN r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target)[0] AS kind
+      RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target) AS kind
       ORDER BY uid, relType
       LIMIT 30
     `,
@@ -5444,8 +6174,8 @@ export class LocalBackend {
       executeParameterized(
         repo.lbugPath,
         `
-      MATCH (n {id: $symId})-[r:CodeRelation {type: 'ADVISED_BY'}]->(target)
-      RETURN r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target)[0] AS kind
+      MATCH ${referenceAnchor}-[r:CodeRelation {type: 'ADVISED_BY'}]->(target)
+      RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target) AS kind
       ORDER BY uid
       LIMIT 30
     `,
@@ -5584,46 +6314,6 @@ export class LocalBackend {
     const aopMetadataPromise = querySpringAopMetadata(repo.lbugPath, symId, epistemicSymType);
     void aopMetadataPromise.catch(() => undefined);
 
-    // R3-1. A `Property` whose name the analyzer declined to link — because
-    // every definition of it lives in another language — otherwise returns an
-    // incoming list byte-identical to a genuinely unread field. Those demand
-    // opposite actions ("look in the other language / grep" vs "delete it"), so
-    // the difference has to travel with the answer.
-    //
-    // The graph cannot answer this: the unlinked reads mint no edge and no
-    // node, so the only record is the analyze pass that declined them. Hence the
-    // meta read — bounded to Property lookups, since `ensureInitialized`
-    // deliberately avoids a per-call `loadMeta` on the hot path.
-    let crossLanguageAnchor: {
-      unresolved?: string;
-      anchorLanguages?: readonly string[];
-    } = {};
-    {
-      try {
-        // Keyed on the NAME, not on the resolved label. Gating on
-        // `=== 'Property'` was tried and is wrong: the label is not always
-        // populated on this path (it reads `''` for a plain Property node), so
-        // the gate silently suppressed the whole feature. The meta list only
-        // ever contains property names, so matching the name IS the type check.
-        const hit = (await this.crossLanguagePropertiesFor(repo)).get(
-          (sym.name || sym[1]) as string,
-        );
-        if (hit) {
-          crossLanguageAnchor = {
-            unresolved:
-              `property reads of this name were NOT linked: every definition of it is ` +
-              `${hit.join('/')}, and name inference does not cross languages. ` +
-              `An empty or short incoming list here is not evidence the field is unused — ` +
-              `confirm with a text search, or give it an anchor in the reading language.`,
-            anchorLanguages: hit,
-          };
-        }
-      } catch {
-        // A missing or unreadable meta is not worth failing a context lookup
-        // over; the answer is merely less explained, which is the status quo.
-      }
-    }
-
     let methodMetadata: Record<string, unknown> | undefined;
     if (isMethodLike) {
       try {
@@ -5698,7 +6388,6 @@ export class LocalBackend {
         ...(aopMetadata ? { aop: aopMetadata } : {}),
       },
       ...epistemic,
-      ...crossLanguageAnchor,
       incoming: categorize(incomingRows),
       outgoing: categorize(outgoingRows),
       ...(chain ? { chain } : {}),
@@ -5907,7 +6596,7 @@ export class LocalBackend {
     anchor: { file: string; symbol?: string; startLine?: number; endLine?: number };
     early?: Record<string, unknown>;
   }> {
-    if (looksLikeFilePath(target)) {
+    if (await looksLikeFilePath(target)) {
       return {
         anchorClause:
           '(a.id STARTS WITH $idPrefix OR a.filePath = $targetPath OR a.filePath ENDS WITH $targetSuffix)',
@@ -6139,15 +6828,27 @@ export class LocalBackend {
       const total = Number((ipCountRows[0] as any)?.total ?? (ipCountRows[0] as any)?.[0] ?? 0);
       const findings = ipRows.map((r: any) => {
         const decoded = decodeTaintPath(r.reason ?? r[5]);
+        // Cross-function lines are the endpoints' and hops' 0-based symbol
+        // `startLine` (the Function node property, and what interproc-emit
+        // encodes into the path codec), unlike the intra-procedural rows
+        // above, whose PDG statement lines are already 1-based. Convert at
+        // the response boundary like `context`/`query`/`impact` (#2377), so
+        // both layers of one response agree with the editor (#3491).
         const hops = decoded.ok
-          ? decoded.hops.map((h) => ({ function: h.variable, line: h.line }))
+          ? decoded.hops.map((h) => ({ function: h.variable, line: toDisplayLine(h.line) }))
           : [];
         return {
           interprocedural: true,
           file: String(r.file ?? r[0] ?? ''),
           sinkKind: decoded.ok ? (decoded.kind ?? 'unknown') : 'unknown',
-          source: { function: String(r.sourceFn ?? r[1] ?? ''), line: r.sourceLine ?? r[2] },
-          sink: { function: String(r.sinkFn ?? r[3] ?? ''), line: r.sinkLine ?? r[4] },
+          source: {
+            function: String(r.sourceFn ?? r[1] ?? ''),
+            line: toDisplayLine(r.sourceLine ?? r[2]),
+          },
+          sink: {
+            function: String(r.sinkFn ?? r[3] ?? ''),
+            line: toDisplayLine(r.sinkLine ?? r[4]),
+          },
           hops,
           ...(decoded.ok && decoded.truncated ? { pathIncomplete: true } : {}),
         };
@@ -6262,7 +6963,10 @@ export class LocalBackend {
       findings: pageFindings,
       totalFindings: totalFindings + interprocTotal,
       ...(truncated ? { truncated: true } : {}),
-      note: 'Intra-procedural (TAINTED, statement hops) AND cross-function (TAINT_PATH, function hops, `interprocedural: true`) flows are modeled, including sources read inside inline callbacks and returned handlers. Captured closure-variable, property/field, and implicit flows are NOT modeled; absence of a finding is not proof of safety. Cross-function findings are context-insensitive and may over-attribute among same-named callees. SANITIZES (kill) edges are queryable via cypher.',
+      note:
+        'Intra-procedural (TAINTED, statement hops) AND cross-function (TAINT_PATH, function hops, `interprocedural: true`) flows are modeled, including sources read inside inline callbacks and returned handlers. Captured closure-variable, property/field, and implicit flows are NOT modeled; absence of a finding is not proof of safety. ' +
+        GUARD_TAINT_LIMITATION +
+        ' Cross-function findings are context-insensitive and may over-attribute among same-named callees. All line numbers are 1-based; for cross-function findings, `source.line`, `sink.line` and `hops[].line` are the declaration lines of the functions, not statement lines. SANITIZES (kill) edges are queryable via cypher.',
     };
   }
 
@@ -6467,124 +7171,6 @@ export class LocalBackend {
   }
 
   /**
-   * Legacy explore — kept for backwards compatibility with resources.ts.
-   * Routes cluster/process types to direct graph queries.
-   */
-  private async explore(
-    repo: RepoHandle,
-    params: { name: string; type: 'symbol' | 'cluster' | 'process' },
-  ): Promise<any> {
-    await this.ensureInitialized(repo);
-    const { name, type } = params;
-
-    if (type === 'symbol') {
-      return this.context(repo, { name });
-    }
-
-    if (type === 'cluster') {
-      const clusters = await executeParameterized(
-        repo.lbugPath,
-        `
-        MATCH (c:Community)
-        WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
-        RETURN c.id AS id, c.label AS label, c.heuristicLabel AS heuristicLabel, c.cohesion AS cohesion, c.symbolCount AS symbolCount
-      `,
-        { clusterName: name },
-      );
-      if (clusters.length === 0) return { error: `Cluster '${name}' not found` };
-
-      const rawClusters = clusters.map((c: any) => ({
-        id: c.id || c[0],
-        label: c.label || c[1],
-        heuristicLabel: c.heuristicLabel || c[2],
-        cohesion: c.cohesion || c[3],
-        symbolCount: c.symbolCount || c[4],
-      }));
-
-      let totalSymbols = 0,
-        weightedCohesion = 0;
-      for (const c of rawClusters) {
-        const s = c.symbolCount || 0;
-        totalSymbols += s;
-        weightedCohesion += (c.cohesion || 0) * s;
-      }
-
-      const members = await executeParameterized(
-        repo.lbugPath,
-        `
-        MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
-        WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
-        RETURN DISTINCT n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
-        ORDER BY filePath, name, type
-        LIMIT 30
-      `,
-        { clusterName: name },
-      );
-
-      return {
-        cluster: {
-          id: rawClusters[0].id,
-          label: rawClusters[0].heuristicLabel || rawClusters[0].label,
-          heuristicLabel: rawClusters[0].heuristicLabel || rawClusters[0].label,
-          cohesion: totalSymbols > 0 ? weightedCohesion / totalSymbols : 0,
-          symbolCount: totalSymbols,
-          subCommunities: rawClusters.length,
-        },
-        members: members.map((m: any) => ({
-          name: m.name || m[0],
-          type: m.type || m[1],
-          filePath: m.filePath || m[2],
-        })),
-      };
-    }
-
-    if (type === 'process') {
-      const processes = await executeParameterized(
-        repo.lbugPath,
-        `
-        MATCH (p:Process)
-        WHERE p.label = $processName OR p.heuristicLabel = $processName
-        RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount
-        ORDER BY id
-        LIMIT 1
-      `,
-        { processName: name },
-      );
-      if (processes.length === 0) return { error: `Process '${name}' not found` };
-
-      const proc = processes[0];
-      const procId = proc.id || proc[0];
-      const steps = await executeParameterized(
-        repo.lbugPath,
-        `
-        MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p {id: $procId})
-        RETURN n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, r.step AS step
-        ORDER BY r.step
-      `,
-        { procId },
-      );
-
-      return {
-        process: {
-          id: procId,
-          label: proc.label || proc[1],
-          heuristicLabel: proc.heuristicLabel || proc[2],
-          processType: proc.processType || proc[3],
-          stepCount: proc.stepCount || proc[4],
-        },
-        steps: steps.map((s: any) => ({
-          step: s.step || s[3],
-          name: s.name || s[0],
-          type: s.type || s[1],
-          filePath: s.filePath || s[2],
-        })),
-      };
-    }
-
-    return { error: 'Invalid type. Use: symbol, cluster, or process' };
-  }
-
-  /**
    * Detect changes — git-diff based impact analysis.
    * Maps changed lines to indexed symbols, then finds affected processes.
    */
@@ -6596,17 +7182,16 @@ export class LocalBackend {
       worktree?: string;
     },
   ): Promise<any> {
+    const selection = resolveDetectChangesScope(params.scope, params.base_ref);
+    if ('error' in selection) return selection;
     await this.ensureInitialized(repo);
 
-    const scope = params.scope || 'unstaged';
     const { execFileSync } = await import('child_process');
-
-    // Ignore CR-only EOL differences, while preserving meaningful whitespace changes.
-    // execFileSync receives an argv array, so refs never pass through a shell.
-    const diffArgs = buildDetectChangesDiffArgs(scope, params.base_ref);
-    if (!diffArgs) return { error: 'base_ref is required for "compare" scope' };
+    // Ignore CR-only EOL differences without involving a shell.
+    const diffArgs = detectChangesDiffArgs(selection);
 
     let diffOutput: string;
+    let diffCwd: string;
     try {
       // Resolve the cwd for git diff.
       //
@@ -6625,7 +7210,7 @@ export class LocalBackend {
       //
       // Start with the auto-detected value; override with the validated
       // explicit param when provided. This avoids a dead initial assignment.
-      let diffCwd = resolveWorktreeCwd(repo.repoPath, process.cwd());
+      diffCwd = resolveWorktreeCwd(repo.repoPath, process.cwd());
       if (params.worktree) {
         if (!path.isAbsolute(params.worktree)) {
           return {
@@ -6655,13 +7240,16 @@ export class LocalBackend {
         cwd: diffCwd,
         encoding: 'utf-8',
         maxBuffer: 256 * 1024 * 1024,
+        timeout: 120_000,
         windowsHide: true,
+        // Keep Git warnings out of CLI/MCP stderr; failures retain stderr in err.message.
+        stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (err: any) {
       return { error: `Git diff failed: ${err.message}` };
     }
 
-    const { files: fileDiffs, unparsedGitHeaders } = parseDiffHunksResult(diffOutput);
+    const { files: fileDiffs, unparsedGitHeaders, preImages } = parseDiffWithPreImage(diffOutput);
 
     if (fileDiffs.length === 0) {
       // Git printed a diff but none of it parsed: no `diff --git` / `+++`
@@ -6669,18 +7257,41 @@ export class LocalBackend {
       // and the clean branch below would report it to the pre-commit gate as
       // `risk_level:'none'`, no `partial`, exit 0 — a false all-clear (#2915).
       const parseFailed = diffOutput.trim().length > 0;
+      // Scope `all` is `git diff HEAD`: tracked staged+unstaged only. An
+      // untracked source never appears in that diff, so a clean result used to
+      // read as "nothing to review" while new code sat outside the gate (#4177).
+      // Keep the Git semantics; name the omission when the tracked tree is clean.
+      // Do not set `partial` for a successful probe that found untracked sources
+      // — those paths cannot land in a commit until staged. A failed probe
+      // (`null`) is different: `listUntrackedPaths` forbids treating that as an
+      // empty set, so fail closed rather than printing a bare all-clear.
+      const untracked: UntrackedProbeResult =
+        !parseFailed && selection.scope === 'all'
+          ? await probeUntrackedSources(diffCwd)
+          : { failed: false };
+      let emptyDiffMessage = 'No changes detected.';
+      if (parseFailed) {
+        emptyDiffMessage = 'Could not parse the git diff output — no file headers recognised.';
+      } else if (untracked.failed) {
+        emptyDiffMessage =
+          'No tracked changes vs HEAD. Could not list untracked sources (git status failed).';
+      } else if (untracked.sources?.length) {
+        emptyDiffMessage = 'No tracked changes vs HEAD.';
+      }
       return {
         summary: {
           changed_count: 0,
           affected_count: 0,
-          risk_level: parseFailed ? 'unknown' : 'none',
-          message: parseFailed
-            ? 'Could not parse the git diff output — no file headers recognised.'
-            : 'No changes detected.',
+          risk_level: parseFailed || untracked.failed ? 'unknown' : 'none',
+          message: emptyDiffMessage,
         },
         changed_symbols: [],
         affected_processes: [],
-        ...(parseFailed && { partial: true }),
+        ...(untracked.sources?.length && {
+          omitted_untracked_sources: untracked.sources,
+          omitted_untracked_sources_count: untracked.total,
+        }),
+        ...((parseFailed || untracked.failed) && { partial: true }),
       };
     }
 
@@ -6702,9 +7313,47 @@ export class LocalBackend {
     // the gate look complete.
     let queryDegraded = unparsedGitHeaders > 0;
 
+    // Map each file with the side of the diff the index holds (#4136). After
+    // analyze-then-edit that is the OLD side: the post-image ranges would land
+    // every hunk below an inserted or removed line on the wrong symbol.
+    const fileHashes = await loadIndexedFileHashes(repo.lbugPath);
+    const indexedImages = fileHashes
+      ? await classifyIndexedImages(diffCwd, selection.scope, fileHashes, fileDiffs, preImages)
+      : { preImage: new Map<FileDiff, DiffHunk[]>(), neither: [] };
+    // An index that holds neither side (analyzed at a third revision) fits no
+    // ranges: either side's lines would name a wrong, real symbol. Leave such a
+    // file out of range mapping and withhold the verdict; other files still map.
+    const unmatched = new Set(indexedImages.neither);
+    if (unmatched.size > 0) queryDegraded = true;
+    const rangeDiffs = fileDiffs
+      .filter((fileDiff) => !unmatched.has(fileDiff))
+      .map((fileDiff) => {
+        const hunks = indexedImages.preImage.get(fileDiff);
+        return hunks ? { ...fileDiff, hunks } : fileDiff;
+      });
+
     // Hunks arrive grouped per path and already in the graph's 0-based line
     // space, so every comparison below is base-neutral (#2377).
-    const hunksByPath = coalesceHunksByPath(fileDiffs);
+    const hunksByPath = coalesceHunksByPath(rangeDiffs);
+    // The graph may still use the pre-rename path, while the caller check
+    // needs the destination in the selected post-image.
+    const { getQueryProviderForFile, isIndexedSourceFile } = await loadQueryProviders();
+    const untracked: UntrackedProbeResult =
+      selection.scope === 'all'
+        ? await probeUntrackedSources(diffCwd, isIndexedSourceFile)
+        : { failed: false };
+    const checkersByPath = new Map<string, CallCompatibilityProvider>();
+    const renamedSourcePaths = new Map<string, string>();
+    for (const { filePath, oldFilePath } of fileDiffs) {
+      const provider = getQueryProviderForFile(filePath);
+      if (provider?.callCompatibility) checkersByPath.set(filePath, provider.callCompatibility);
+      const hunks = hunksByPath.get(filePath);
+      if (hunks && oldFilePath) {
+        if (!provider || provider !== getQueryProviderForFile(oldFilePath)) continue;
+        renamedSourcePaths.set(oldFilePath, filePath);
+        if (!hunksByPath.has(oldFilePath)) hunksByPath.set(oldFilePath, hunks);
+      }
+    }
 
     // One row per changed file: the anchored forms of its path, and the [lo, hi]
     // span of its whole touched region (coalesced ranges are sorted and
@@ -6758,15 +7407,17 @@ export class LocalBackend {
     // `labels(n)`, not `labels(n)[0]`: it returns the label as a scalar STRING,
     // and subscripting a string is 1-based over its characters, so `[0]` was
     // always "" and `changed_symbols[].type` never carried a type at all.
-    const symbolQuery = `
+    const declarationRowLimit = 16384;
+    const symbolQuery = (includeDeclarations: boolean) => `
         UNWIND $bounds AS b
         MATCH (n) WHERE (n.filePath IN $paths OR ANY(s IN $suffixes WHERE n.filePath ENDS WITH s))
           AND (n.filePath = b.path OR n.filePath ENDS WITH b.suffix)
           AND NOT n.id STARTS WITH 'BasicBlock:'
           AND n.startLine IS NOT NULL AND n.endLine IS NOT NULL
-          AND n.startLine <= b.hi AND n.endLine >= b.lo
+          AND (${includeDeclarations ? 'b.path IN $declarationPaths OR ' : ''}(n.startLine <= b.hi AND n.endLine >= b.lo))
         RETURN b.path AS diffPath, n.id AS id, n.name AS name, labels(n) AS type,
                n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+        ${includeDeclarations ? `ORDER BY b.path, (n.filePath = b.path) DESC, n.id LIMIT ${declarationRowLimit + 1}` : ''}
       `;
 
     // Batches run concurrently: each `executeParameterized` holds one connection
@@ -6774,16 +7425,34 @@ export class LocalBackend {
     // the safety rule documented on `mapConcurrent` itself (`lib/utils.ts`; why
     // the list needs a ceiling at all is in core/lbug/query-batch.ts) — not the
     // single-query sequential rule the arm64 macOS module loop below follows.
+    let declarationScanIncomplete = false;
     const batchResults = await mapConcurrent(
       chunk(bounds, LBUG_QUERY_BATCH_SIZE),
-      (batch) =>
-        executeParameterized(repo.lbugPath, symbolQuery, {
-          bounds: batch,
-          // Both halves of the redundant conjunct, derived from the batch in
-          // hand so the prefilter sees exactly the files this query asks about.
-          paths: batch.map((bound) => bound.path),
-          suffixes: batch.map((bound) => bound.suffix),
-        }),
+      async (batch) => {
+        // Hunk coordinates belong to the post-image. A declaration can move beyond
+        // its indexed span, so the provider compares declarations across both images.
+        const declarationPaths = batch
+          .map(({ path }) => path)
+          .filter((p) => checkersByPath.has(renamedSourcePaths.get(p) ?? p));
+        const rows = await executeParameterized(
+          repo.lbugPath,
+          symbolQuery(declarationPaths.length > 0),
+          {
+            bounds: batch,
+            ...(declarationPaths.length && { declarationPaths }),
+            // Both halves of the redundant conjunct, derived from the batch in
+            // hand so the prefilter sees exactly the files this query asks about.
+            paths: batch.map((bound) => bound.path),
+            suffixes: batch.map((bound) => bound.suffix),
+          },
+        );
+        if (declarationPaths.length && rows.length > declarationRowLimit) {
+          queryDegraded = true;
+          declarationScanIncomplete = true;
+          return rows.slice(0, declarationRowLimit);
+        }
+        return rows;
+      },
       { onError: (error) => logQueryError('detect-changes:file-symbols', error) },
     );
     // A batch whose query failed comes back `undefined`: those symbols are
@@ -6828,19 +7497,55 @@ export class LocalBackend {
     // rows 71.3ms → 26.6ms).
     const exactlyMatchedPaths = new Set<string>();
     const mappedPaths = new Set<string>();
+    // A row whose id is not a usable identity cannot be named in any downstream
+    // graph lookup: passing '' to the process query joins it to every corrupt
+    // STEP_IN_PROCESS endpoint whose id is also empty, turning one edit into a
+    // repo-wide critical-risk fan-out (#3931). Treat it like a failed graph
+    // read: omit the row and withhold a ranked verdict.
+    //
+    // Decided HERE and not in the query, on purpose. A predicate in Cypher
+    // drops the row before anything can count it, so a file with one valid
+    // symbol beside a corrupt one came back ranked `low` with no `partial` —
+    // the gate silently lost the edited symbol.
+    //
+    // The row still records its exact-path match first: a corrupt row for
+    // an exact path is proof the index knows that file, so it must keep the
+    // suffix fallback closed (below) even for an unusable identity. It does
+    // not reach `mappedPaths`, so a file with no usable row stays unmapped.
+    const unusableRows = new Set<ChangedSymbolRow>();
     for (const row of symbolRows) {
       if (row.filePath === row.diffPath) exactlyMatchedPaths.add(row.diffPath);
+      if (!hasSymbolIdentity(row.id)) unusableRows.add(row);
+    }
+    if (unusableRows.size > 0) {
+      queryDegraded = true;
+      // Logged once per run, with the rebuild hint the other tools raise for
+      // the same condition; this scan degrades instead of failing.
+      logQueryError('detect-changes:symbol-identity', new SymbolIdentityError());
     }
 
+    const targetsByChecker = new Map<CallCompatibilityProvider, CallCompatibilityTarget[]>();
+    for (const checker of checkersByPath.values()) targetsByChecker.set(checker, []);
+    const indexedTargets = new Map<string, CallCompatibilityTarget>();
     for (const sym of symbolRows) {
+      if (unusableRows.has(sym)) continue;
       const diffPath = sym.diffPath;
       if (sym.filePath !== sym.diffPath && exactlyMatchedPaths.has(diffPath)) continue;
-      const hunks = hunksByPath.get(diffPath) ?? [];
-      if (!hunksOverlapRange(hunks, sym.startLine, sym.endLine)) continue;
       // A suffix fallback is a hint, not proof that this is the changed file.
-      if (sym.filePath === diffPath) mappedPaths.add(diffPath);
+      const renamedTo = renamedSourcePaths.get(diffPath);
+      if (renamedTo && exactlyMatchedPaths.has(renamedTo)) continue;
+      const filePath = renamedTo ?? sym.filePath;
+      const checker = checkersByPath.get(filePath);
+      if (checker && !indexedTargets.has(sym.id)) {
+        const target = { id: sym.id, name: sym.name, type: sym.type, filePath };
+        if (checker.acceptsTarget(target)) {
+          targetsByChecker.get(checker)!.push(target);
+          indexedTargets.set(sym.id, target);
+        }
+      }
+      if (!hunksOverlapRange(hunksByPath.get(diffPath) ?? [], sym.startLine, sym.endLine)) continue;
+      if (sym.filePath === diffPath) mappedPaths.add(renamedTo ?? diffPath);
       if (changedSymbols.has(sym.id)) continue;
-
       changedSymbols.set(sym.id, {
         id: sym.id,
         name: sym.name,
@@ -6850,26 +7555,78 @@ export class LocalBackend {
       });
     }
 
+    let keywordCheck:
+      | import('../../core/analysis/call-compatibility.js').CallCompatibilityReport
+      | undefined;
+    if (targetsByChecker.size) {
+      try {
+        const unavailable = await this.fullSourceUnavailable(repo);
+        const { checkCallCompatibility } =
+          await import('../../core/analysis/call-compatibility.js');
+        keywordCheck = await checkCallCompatibility(
+          repo.lbugPath,
+          { directory: diffCwd, scope: selection.scope, base: params.base_ref, files: fileDiffs },
+          targetsByChecker,
+          logQueryError,
+          unavailable?.reason,
+        );
+        if (declarationScanIncomplete || batchResults.includes(undefined)) {
+          keywordCheck.complete = false;
+          keywordCheck.skipped.push({ reason: 'incomplete-declaration-scan' });
+        }
+      } catch (error) {
+        logQueryError('detect-changes:call-compatibility', error);
+        keywordCheck = {
+          findings: [],
+          complete: false,
+          skipped: [{ reason: 'signature-check-failed' }],
+        };
+      }
+    }
+    const brokenCalls = keywordCheck?.findings ?? [];
+    // A declaration comparison identifies the edited symbol even when the diff
+    // and the index use different lines. Include it in process lookup and counts.
+    for (const call of brokenCalls) {
+      const target = indexedTargets.get(call.target);
+      if (target && !changedSymbols.has(target.id)) {
+        mappedPaths.add(target.filePath);
+        changedSymbols.set(target.id, { ...target, change_type: 'touched' });
+      }
+    }
+
     // An empty successful query cannot prove a source diff is safe: its rows
     // may be missing, outside indexed spans, or not yet indexed. Keep ordinary
     // docs/config diffs measurable, but withhold a ranked source-risk verdict.
-    const isSourceFile = (file: string): boolean =>
-      getLanguageFromFilename(file) !== null ||
-      isCobolFile(file) ||
-      isJclFile(file) ||
-      isTemplateRouteCandidate(file);
     const unmappedFiles = [
       ...new Set(
         fileDiffs
           .filter(
             ({ filePath, oldFilePath }) =>
               !mappedPaths.has(filePath) &&
-              (isSourceFile(filePath) || (oldFilePath !== undefined && isSourceFile(oldFilePath))),
+              (isIndexedSourceFile(filePath) ||
+                (oldFilePath !== undefined && isIndexedSourceFile(oldFilePath))),
           )
           .map(({ filePath }) => filePath),
       ),
     ];
     if (unmappedFiles.length > 0) queryDegraded = true;
+
+    // Keep docs-only reviews useful. In mixed diffs report their volume once;
+    // section headings should not displace changed code or inflate its count.
+    let documentationSections = 0;
+    const docsOnly = fileDiffs.every(
+      ({ filePath, oldFilePath }) =>
+        isIndexedDocumentationPath(filePath) &&
+        (!oldFilePath || isIndexedDocumentationPath(oldFilePath)),
+    );
+    if (!docsOnly) {
+      for (const [id, symbol] of changedSymbols) {
+        if (symbol.type === 'Section' && isIndexedDocumentationPath(symbol.filePath)) {
+          changedSymbols.delete(id);
+          documentationSections++;
+        }
+      }
+    }
 
     // Find affected processes -- batched queries instead of N+1
     const affectedProcesses = new Map<string, any>();
@@ -6925,21 +7682,26 @@ export class LocalBackend {
     }
 
     const processCount = affectedProcesses.size;
-    // A degraded run cannot rank risk. The ladder below reads `processCount` and
-    // nothing else, and a swallowed failure leaves that count short — usually
-    // zero — so a broken run scored `low` next to its own `partial:true`: a
-    // false all-clear from a pre-commit gate. `unknown` is what the CLI
-    // formatter already prints when a run has no risk level at all
-    // (`tool.detectChanges.unknownRisk`), so no consumer needs a new value.
-    const risk = queryDegraded
-      ? 'unknown'
-      : processCount === 0
-        ? 'low'
-        : processCount <= 5
-          ? 'medium'
-          : processCount <= 15
-            ? 'high'
-            : 'critical';
+    const processRisk =
+      processCount > 15
+        ? 'critical'
+        : processCount > 5
+          ? 'high'
+          : processCount > 0
+            ? 'medium'
+            : 'low';
+    let risk = processRisk;
+    if (brokenCalls.length) {
+      // An observed incompatible call proves at least high risk even when
+      // a new caller was discovered in an as-yet unindexed file.
+      if (processRisk !== 'critical') risk = 'high';
+    } else if (
+      queryDegraded ||
+      untracked.failed ||
+      (keywordCheck?.complete === false && processCount <= 5)
+    ) {
+      risk = 'unknown';
+    }
 
     // A repo-wide diff can touch thousands of symbols, and the whole array goes
     // into one MCP payload (the CLI slices with --limit; an MCP client has no
@@ -6968,14 +7730,35 @@ export class LocalBackend {
         // path. A repo that tracks `.patch` fixtures hits this.
         changed_files: new Set(fileDiffs.map((fileDiff) => fileDiff.filePath)).size,
         risk_level: risk,
+        ...(docsOnly && { documentation_basis: 'indexed_headings' }),
+        ...(documentationSections > 0 && { documentation_sections: documentationSections }),
+        ...(brokenCalls.length > 0 && { incompatible_call_count: brokenCalls.length }),
+        ...(keywordCheck && { incompatible_calls_checked: keywordCheck.complete }),
       },
       changed_symbols: listedSymbols,
+      ...(keywordCheck?.skipped.length && {
+        incompatible_call_skips: keywordCheck.skipped.slice(0, DETECT_CHANGES_MAX_LISTED_SYMBOLS),
+      }),
+      ...(brokenCalls.length > 0 && {
+        incompatible_calls: brokenCalls.slice(0, DETECT_CHANGES_MAX_LISTED_SYMBOLS),
+      }),
       affected_processes: Array.from(affectedProcesses.values()),
       ...(unmappedFiles.length > 0 && { unmapped_files: unmappedFiles }),
+      ...(untracked.sources?.length && {
+        omitted_untracked_sources: untracked.sources,
+        omitted_untracked_sources_count: untracked.total,
+      }),
+      ...(untracked.failed && { untracked_probe_failed: true }),
       // Failed queries or unmapped source files leave counts/risk incomplete;
       // the safety gate must not treat that as a clean result (#2283).
-      ...(queryDegraded && { partial: true }),
-      ...(listedSymbols.length < changedSymbols.size && { truncated: true }),
+      ...((queryDegraded || keywordCheck?.complete === false || untracked.failed) && {
+        partial: true,
+      }),
+      ...((listedSymbols.length < changedSymbols.size ||
+        brokenCalls.length > DETECT_CHANGES_MAX_LISTED_SYMBOLS ||
+        (keywordCheck?.skipped.length ?? 0) > DETECT_CHANGES_MAX_LISTED_SYMBOLS) && {
+        truncated: true,
+      }),
     };
   }
 
@@ -7032,7 +7815,8 @@ export class LocalBackend {
       `MATCH (n) WHERE n.filePath IS NOT NULL AND n.filePath <> ''
          AND labels(n) <> 'BasicBlock'
        RETURN n.id AS id, n.name AS name, n.filePath AS filePath,
-              n.startLine AS startLine, n.endLine AS endLine`,
+              n.startLine AS startLine, n.endLine AS endLine,
+              n.isExported AS isExported`,
     );
     const graphNodes: GraphNode[] = rows.map((row: any) => ({
       id: row.id,
@@ -7043,6 +7827,9 @@ export class LocalBackend {
         filePath: row.filePath,
         startLine: row.startLine ?? undefined,
         endLine: row.endLine ?? undefined,
+        // The indexed export verdict, read by providers whose refinement lives outside the
+        // indexed sources (R rename's second privacy check). Absent on tables without the column.
+        ...(typeof row.isExported === 'boolean' ? { isExported: row.isExported } : {}),
       },
     }));
     const referenceRows = await executeParameterized(
@@ -7065,7 +7852,7 @@ export class LocalBackend {
 
   private async trace(repo: RepoHandle, params: TraceParams): Promise<any> {
     try {
-      return await this._traceImpl(repo, params);
+      return traceWithDisplayLines(await this._traceImpl(repo, params));
     } catch (err: any) {
       return {
         status: 'error',
@@ -7250,7 +8037,7 @@ export class LocalBackend {
         repo.lbugPath,
         `MATCH (n)-[r:CodeRelation]->(m)
          WHERE n.id IN $frontierIds AND r.type IN $edgeTypes
-         RETURN n.id AS sourceId, m.id AS id, m.name AS name, labels(m)[0] AS type,
+         RETURN n.id AS sourceId, m.id AS id, m.name AS name, labels(m) AS type,
                 m.filePath AS filePath, m.startLine AS startLine,
                 r.type AS edgeType, r.confidence AS confidence
          ORDER BY sourceId, id, edgeType
@@ -7334,19 +8121,31 @@ export class LocalBackend {
       };
     }
 
+    const depthLimited = frontier.length > 0 && reachedDepth === maxDepth;
+    let suggestion: string;
+    if (truncated) {
+      suggestion =
+        'Search was truncated at a traversal cap before exhausting the graph — a path ' +
+        'may still exist. Narrow the search (a lower --depth, or trace from a more ' +
+        'specific symbol), or use gitnexus context <symbol> to inspect connections.';
+    } else if (depthLimited) {
+      suggestion =
+        `No path found within the depth limit of ${maxDepth}. Longer paths were not searched. ` +
+        'Use gitnexus context on the furthest symbol to inspect its connections.';
+    } else {
+      suggestion =
+        'No directed path found. The call chain likely breaks at dynamic dispatch, ' +
+        'reflection, or an external API boundary. Try gitnexus context <symbol> to see ' +
+        "both symbols' connections, or check if an interface/abstraction bridges them.";
+    }
+
     return {
       status: 'no_path',
       from: { name: fromSym.name, filePath: fromSym.filePath, startLine: fromSym.startLine },
       to: { name: toSym.name, filePath: toSym.filePath, startLine: toSym.startLine },
       furthest: lastReached ? { ...lastReached, depth: reachedDepth } : null,
-      ...(truncated ? { truncated: true } : {}),
-      suggestion: truncated
-        ? 'Search was truncated at a traversal cap before exhausting the graph — a path ' +
-          'may still exist. Narrow the search (a lower --depth, or trace from a more ' +
-          'specific symbol), or use gitnexus context <symbol> to inspect connections.'
-        : 'No directed path found. The call chain likely breaks at dynamic dispatch, ' +
-          'reflection, or an external API boundary. Try gitnexus context <symbol> to see ' +
-          "both symbols' connections, or check if an interface/abstraction bridges them.",
+      ...(truncated || depthLimited ? { truncated: true } : {}),
+      suggestion,
     };
   }
 
@@ -7419,6 +8218,18 @@ export class LocalBackend {
       };
     }
     const mode = modeResult.mode;
+    // A typo'd direction must not quietly run a partial walk (see
+    // validateImpactDirection): fail before any traversal, like mode.
+    const directionResult = validateImpactDirection(direction);
+    if ('error' in directionResult) {
+      return {
+        error: directionResult.error,
+        target: { name: target },
+        direction,
+        impactedCount: 0,
+        risk: 'UNKNOWN',
+      };
+    }
 
     // #2279: some MCP client/agent adapters serialize an *omitted* optional
     // numeric field as `0` rather than dropping it, so callgraph calls arrive
@@ -7492,37 +8303,10 @@ export class LocalBackend {
     }
 
     const maxDepth = params.maxDepth || 3;
-    // Map legacy relation type names before filtering (backward compat for OVERRIDES → METHOD_OVERRIDES)
-    const mappedRelTypes = params.relationTypes?.flatMap((t: string) =>
-      t === 'OVERRIDES' ? ['OVERRIDES', 'METHOD_OVERRIDES'] : [t],
+    const { relationTypes, hasExplicitRelationTypes } = selectRelationTypes(
+      params.relationTypes,
+      IMPACT_RELATION_TYPES,
     );
-    const hasExplicitRelationTypes = mappedRelTypes !== undefined && mappedRelTypes.length > 0;
-    const rawRelTypes =
-      mappedRelTypes && mappedRelTypes.length > 0
-        ? mappedRelTypes.filter((t: string) => VALID_RELATION_TYPES.has(t))
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'USES',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
-    const relationTypes =
-      rawRelTypes.length > 0
-        ? rawRelTypes
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'USES',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
     const includeTests = params.includeTests ?? false;
     const minConfidence = params.minConfidence ?? 0;
 
@@ -8057,51 +8841,17 @@ export class LocalBackend {
    * `IMPACT_RELATION_CONFIDENCE` floor — "statically verifiable, but the
    * concrete binding past it is not".
    *
-   * Never throws: on query error it returns 'exact', so it can only add signal,
-   * never suppress a result.
+   * Known omissions survive a failed heritage probe. Symbol-identity errors
+   * still propagate rather than returning a misleading completeness claim.
    */
-  /**
-   * Fields the analyzer declined to link because every definition of the name
-   * lives in another language (R3-1), keyed by name.
-   *
-   * Cached per index version. The fresh stamp bound by `ensureInitialized`
-   * invalidates this derived map exactly when a re-analyze could have changed it.
-   */
-  private readonly crossLanguagePropertyCache = new Map<
-    string,
-    { indexedAt: string | undefined; byName: ReadonlyMap<string, readonly string[]> }
-  >();
-
-  private async crossLanguagePropertiesFor(
-    repo: RepoHandle,
-  ): Promise<ReadonlyMap<string, readonly string[]>> {
-    const cached = this.crossLanguagePropertyCache.get(repo.lbugPath);
-    if (cached !== undefined && cached.indexedAt === repo.indexedAt) return cached.byName;
-    const byName = new Map<string, readonly string[]>();
-    try {
-      const meta = await this.readToolMetadata(repo);
-      for (const entry of meta?.crossLanguageProperties ?? []) {
-        byName.set(entry.name, entry.languages);
-      }
-    } catch {
-      // A missing or unreadable meta is not worth failing a lookup over; the
-      // answer is merely less explained, which is the status quo.
-    }
-    this.crossLanguagePropertyCache.set(repo.lbugPath, { indexedAt: repo.indexedAt, byName });
-    return byName;
-  }
-
   private async computeEpistemicBoundary(
     repo: RepoHandle,
     symId: string,
     symType: string,
     symName: string,
     direction?: 'upstream' | 'downstream',
-  ): Promise<{
-    epistemic: 'exact' | 'lower-bound';
-    boundaries?: string[];
-    causes?: EpistemicCauses;
-  }> {
+    includeTraversalProbes = true,
+  ): Promise<EpistemicBoundary> {
     const HERITAGE_TYPES = EPISTEMIC_HERITAGE_RELATION_TYPES;
     const CONSUMER_TYPES = EPISTEMIC_CONSUMER_RELATION_TYPES;
     // #2744 — call sites dropped for want of a receiver type. Checked BEFORE
@@ -8122,6 +8872,39 @@ export class LocalBackend {
       meta = undefined;
     }
     const receiverDrops = unresolvedReceiverBoundaries(meta?.unresolvedReceiverMembers, symName);
+    // Free calls a competing-binding barrier dropped. Upstream only, like the
+    // value-reference probe below: a lost CALLER of this name says nothing
+    // about what this symbol itself reaches. Impact defers this probe, like the
+    // overload probe below, until it knows every node whose callers it
+    // expanded: a drop at an intermediate caller shortens the walk too.
+    // `context()` lists test callers as well, so it reads every drop.
+    const competingDrops: CompetingBindingBoundary =
+      direction === 'downstream' || !includeTraversalProbes
+        ? { notes: [], competing: 0 }
+        : probeCompetingBindingBoundaries(meta?.competingBindingDrops, [symName]);
+    // Declined property references affect incoming completeness in BOTH tools.
+    // The stable id covers older DBs whose label probe returns an empty string;
+    // a same-named callable must not inherit a property's warning.
+    const crossLanguageProperty =
+      direction !== 'downstream' && (symType === 'Property' || symId.startsWith('Property:'))
+        ? meta?.crossLanguageProperties?.find((entry) => entry.name === symName)
+        : undefined;
+    const crossLanguageAnchor =
+      crossLanguageProperty === undefined
+        ? {}
+        : {
+            unresolved:
+              `property reads of this name were NOT linked: every definition of it is ` +
+              `${crossLanguageProperty.languages.join('/')}, and name inference does not cross languages. ` +
+              `An empty or short incoming list here is not evidence the field is unused — ` +
+              `confirm with a text search, or give it an anchor in the reading language.`,
+            anchorLanguages: crossLanguageProperty.languages,
+          };
+    // Context has both incoming and outgoing references. Impact defers this
+    // probe until its expanded frontier is known, avoiding root double-counts.
+    const overloadDrops = includeTraversalProbes
+      ? probeOverloadBoundaries(meta?.unresolvedOverloads, new Set([symId]), direction ?? 'both')
+      : { notes: [], sites: 0 };
     const scopeExtractionDrops = scopeExtractionBoundaries(
       meta?.scopeExtractionFailures,
       meta?.scopeExtractionReceipt,
@@ -8156,7 +8939,7 @@ export class LocalBackend {
       repo.lbugPath,
       `MATCH (x)-[r:CodeRelation]->(iface)
        WHERE x.id = $symId AND r.type IN $heritage
-       RETURN DISTINCT iface.id AS id, iface.name AS name, labels(iface)[0] AS label
+       RETURN DISTINCT iface.id AS id, iface.name AS name, labels(iface) AS label
        ORDER BY id
        LIMIT 25`,
       { symId, heritage: HERITAGE_TYPES },
@@ -8180,11 +8963,14 @@ export class LocalBackend {
       ...receiverDrops,
       notes: [
         ...receiverDrops.notes,
+        ...competingDrops.notes,
         ...scopeExtractionDrops.notes,
         ...undecidedDrops.notes,
         ...valueRefDrops.notes,
+        ...(crossLanguageAnchor.unresolved ? [crossLanguageAnchor.unresolved] : []),
         ...(convexDispatch === undefined ? [] : [convexDispatch.boundary]),
       ],
+      competing: competingDrops.competing,
       undecided: undecidedDrops.undecided,
       // Endpoint/probe evidence proves incompleteness but does not expose a
       // count of omitted symbols. Keep the magnitude at zero rather than
@@ -8192,6 +8978,11 @@ export class LocalBackend {
       dispatch: 0,
       scopeExtraction: scopeExtractionDrops.files,
       callableValueReferences: valueRefDrops.referrers,
+    };
+    const baseEpistemic = {
+      ...epistemicFrom(droppedBoundaries),
+      ...crossLanguageAnchor,
+      graph_integrity: relationshipIntegrityForCaller(meta?.relationshipIntegrity),
     };
     try {
       // Discover the interface / abstract supertypes on the target's boundary.
@@ -8214,7 +9005,9 @@ export class LocalBackend {
           });
         }
       }
-      if (boundary.size === 0) return epistemicFrom(droppedBoundaries);
+      if (boundary.size === 0) {
+        return mergeOverloadBoundary(baseEpistemic, overloadDrops);
+      }
 
       const ifaceIds = Array.from(boundary.keys());
       // Count per interface id with scalar equality. A parameterized
@@ -8280,24 +9073,31 @@ export class LocalBackend {
           );
         }
       }
-      if (boundaries.length === 0) return epistemicFrom(droppedBoundaries);
-      return {
-        epistemic: 'lower-bound',
-        boundaries: [...droppedBoundaries.notes, ...boundaries],
-        causes: {
-          scopeExtractionFiles: droppedBoundaries.scopeExtraction,
-          receiverTyping: droppedBoundaries.sites,
-          dispatchBoundary: droppedBoundaries.dispatch + dispatchBoundarySymbols,
-          externalBoundary: droppedBoundaries.external,
-          undecidedSatisfaction: droppedBoundaries.undecided,
-          callableValueReferences: droppedBoundaries.callableValueReferences,
+      if (boundaries.length === 0) {
+        return mergeOverloadBoundary(baseEpistemic, overloadDrops);
+      }
+      return mergeOverloadBoundary(
+        {
+          ...baseEpistemic,
+          epistemic: 'lower-bound',
+          boundaries: [...droppedBoundaries.notes, ...boundaries],
+          causes: {
+            scopeExtractionFiles: droppedBoundaries.scopeExtraction,
+            receiverTyping: droppedBoundaries.sites,
+            competingBindings: droppedBoundaries.competing,
+            dispatchBoundary: droppedBoundaries.dispatch + dispatchBoundarySymbols,
+            externalBoundary: droppedBoundaries.external,
+            undecidedSatisfaction: droppedBoundaries.undecided,
+            callableValueReferences: droppedBoundaries.callableValueReferences,
+          },
         },
-      };
+        overloadDrops,
+      );
     } catch (error) {
       rethrowSymbolIdentityError(error);
       // Never let the heritage probe's failure suppress a drop we already know
       // about — the whole point is that silence must not read as certainty.
-      return epistemicFrom(droppedBoundaries);
+      return mergeOverloadBoundary(baseEpistemic, overloadDrops);
     }
   }
 
@@ -8401,11 +9201,7 @@ export class LocalBackend {
     // spread below is what publishes these fields, and a narrower annotation
     // erases `causes` at the type level while still shipping it at runtime —
     // so every consumer would be reading a field the compiler says is absent.
-    const epistemicPromise: Promise<{
-      epistemic?: 'exact' | 'lower-bound';
-      boundaries?: string[];
-      causes?: EpistemicCauses;
-    }> = opts.skipEpistemic
+    const epistemicPromise: Promise<Partial<EpistemicBoundary>> = opts.skipEpistemic
       ? Promise.resolve({})
       : this.computeEpistemicBoundary(
           repo,
@@ -8413,7 +9209,19 @@ export class LocalBackend {
           symType,
           (sym.name || sym[1]) as string,
           direction,
+          false,
         );
+    const checkOverloads = !opts.skipEpistemic && relationTypes.includes('CALLS');
+    // Dropped callers matter only to an upstream walk, and only through CALLS.
+    const checkCompetingBindings = checkOverloads && direction === 'upstream';
+    // readToolMetadata is request-cached: this shares the existing probe's
+    // metadata read and needs no graph queries for individual frontier nodes.
+    const traversalMetadataPromise = checkOverloads
+      ? Promise.resolve()
+          .then(() => this.readToolMetadata(repo))
+          .catch(() => undefined)
+      : Promise.resolve(undefined);
+    const expandedOverloadIds = new Set<string>();
     const beanMetadataPromise =
       opts.skipEpistemic || summaryOnly
         ? Promise.resolve(undefined)
@@ -8425,31 +9233,48 @@ export class LocalBackend {
     void aopMetadataPromise.catch(() => undefined);
     const impacted: any[] = [];
     const visited = new Set<string>([symId]);
+    // The display edge is chosen separately. Keep the first depth with evidence
+    // stronger than a generic module import so direct and total risk stay distinct.
+    const symbolEvidenceDepth = new Map<string, number>();
+    const importTarget = direction === 'upstream' && symType !== 'File' ? symId : undefined;
     const pdgBridgeEvidenceById = new Map<string, PdgBridgeEvidenceInfo>();
     let frontier = [symId];
+    // Structural seeds (constructors, the owning file, typed properties) join
+    // the frontier without entering `impacted`; keep their names so the
+    // competing-binding probe can match drops at them too.
+    const seedNames = new Map<string, string>();
+    const typeImportEdges: ImpactFrontierEdge[] = [];
+    let typeImportsIncomplete = false;
     const objectCallableFrontier: string[] = [];
     let traversalComplete = true;
+    let traversalCappedAtDepth: number | undefined;
+    let staticGatedAvailable = true;
     // Fetch one sentinel row beyond the cap so generated object bindings
     // degrade visibly instead of allocating an unbounded seed frontier.
     const OBJECT_CALLABLE_MEMBER_CAP = 5000;
 
-    // Fix #480: For Java (and other JVM) Class/Interface nodes, CALLS edges
-    // point to Constructor nodes and IMPORTS edges point to File nodes — not
-    // the Class/Interface itself. Seed the frontier with the Constructor(s)
-    // and owning File so the BFS traversal finds those edges naturally.
-    // The owning File is kept only as an internal seed (frontier/visited) and
-    // is NOT added to impacted — it is the definition container, not an
-    // upstream dependent. The BFS will discover IMPORTS edges on it naturally.
+    // #480: Some graphs target the Constructor with CALLS and the owning
+    // File with IMPORTS. Seed both so the traversal can reach those edges.
+    // The owning File serves only as a seed and is excluded from dependants.
+    //
+    // #3602: On upstream walks, skip the file seed when its provider confirms
+    // a type is private to that file. Otherwise use the provider's attributed
+    // importers when available, or all file importers when visibility is uncertain.
+    // Downstream walks still need the file's dependencies for private types.
     if (symType === 'Class' || symType === 'Interface') {
       try {
         // Run both seed queries in parallel — they are independent.
+        // The label is literal: only these two tables reach this branch, and
+        // not every node table carries `isExported` (Protocol/Category do
+        // not), so an untyped `n.isExported` is not a safe projection.
+        const typeLabel = symType === 'Class' ? 'Class' : 'Interface';
         const [ctorRows, fileRows] = await Promise.all([
           executeParameterized(
             repo.lbugPath,
             `
             MATCH (n)-[hm:CodeRelation]->(c:Constructor)
             WHERE n.id = $symId AND hm.type = 'HAS_METHOD'
-            RETURN c.id AS id, c.name AS name, labels(c)[0] AS type, c.filePath AS filePath
+            RETURN c.id AS id, c.name AS name, labels(c) AS type, c.filePath AS filePath
           `,
             { symId },
           ),
@@ -8458,9 +9283,10 @@ export class LocalBackend {
           executeParameterized(
             repo.lbugPath,
             `
-            MATCH (f:File)-[rel:CodeRelation]->(n)
+            MATCH (f:File)-[rel:CodeRelation]->(n:${typeLabel})
             WHERE n.id = $symId AND rel.type = 'DEFINES'
-            RETURN f.id AS id, f.name AS name, labels(f)[0] AS type, f.filePath AS filePath
+            RETURN f.id AS id, f.name AS name, labels(f) AS type, f.filePath AS filePath, n.isExported AS isExported,
+                   CASE WHEN n.isExported = false THEN f.content ELSE NULL END AS content
           `,
             { symId },
           ),
@@ -8472,14 +9298,63 @@ export class LocalBackend {
           if (rid && !visited.has(rid)) {
             visited.add(rid);
             frontier.push(rid);
+            seedNames.set(String(rid), symbolRowName(r));
           }
         }
+        const queryProviders =
+          direction === 'upstream' && fileRows.length > 0 ? await loadQueryProviders() : undefined;
         for (const r of fileRows) {
           assertSymbolRowIdentity(r);
+          const exported = r.isExported ?? r[4];
+          const ownerPath = String(r.filePath ?? r[3]);
+          if (queryProviders) {
+            const provider = queryProviders.getQueryProviderForFile(ownerPath);
+            const filePrivate = provider?.notExportedIsFilePrivate;
+            if (
+              exported === false &&
+              (filePrivate === true ||
+                (typeof filePrivate === 'function' &&
+                  (await filePrivate(ownerPath, String(r.content ?? r[5] ?? '')))))
+            )
+              continue;
+            const attribution = provider?.typeImportAttribution;
+            if (attribution?.supportsFile(ownerPath)) {
+              if (relationTypes.includes('IMPORTS')) {
+                const { findTypeImporters } = await import('../../core/analysis/type-importers.js');
+                const { matches, complete } = await findTypeImporters(
+                  repo,
+                  attribution,
+                  r.id ?? r[0],
+                  ownerPath,
+                  sym.name ?? sym[1],
+                  includeTests,
+                  safeMinConfidence,
+                );
+                for (const row of matches) {
+                  symbolEvidenceDepth.set(row.id, 1);
+                  typeImportEdges.push({
+                    id: row.id,
+                    name: row.name,
+                    filePath: row.filePath,
+                    type: 'File',
+                    sourceId: symId,
+                    relType: 'IMPORTS',
+                    confidence: row.confidence,
+                  });
+                }
+                if (!complete) {
+                  typeImportsIncomplete = true;
+                  traversalComplete = false;
+                }
+              }
+              continue;
+            }
+          }
           const rid = r.id || r[0];
           if (rid && !visited.has(rid)) {
             visited.add(rid);
             frontier.push(rid);
+            seedNames.set(String(rid), symbolRowName(r));
           }
         }
 
@@ -8490,7 +9365,7 @@ export class LocalBackend {
           WHERE p.declaredType = $name
              OR p.declaredType STARTS WITH $genericPrefix
              OR p.declaredType CONTAINS $genericArg
-          RETURN p.id AS id, p.name AS name, labels(p)[0] AS type, p.filePath AS filePath
+          RETURN p.id AS id, p.name AS name, labels(p) AS type, p.filePath AS filePath
         `,
           {
             name: sym.name,
@@ -8505,6 +9380,7 @@ export class LocalBackend {
           if (rid && !visited.has(rid)) {
             visited.add(rid);
             frontier.push(rid);
+            seedNames.set(String(rid), symbolRowName(r));
           }
         }
       } catch (e) {
@@ -8555,6 +9431,7 @@ export class LocalBackend {
           const memberId = row.id || row[0];
           if (memberId && !visited.has(memberId)) {
             visited.add(memberId);
+            symbolEvidenceDepth.set(memberId, 1);
             objectCallableFrontier.push(memberId);
             impacted.push({
               depth: 1,
@@ -8574,8 +9451,12 @@ export class LocalBackend {
       }
     }
 
+    let omittedNameOnlyCalls = 0;
     for (let depth = 1; depth <= maxDepth && frontier.length > 0; depth++) {
       const nextFrontier: string[] = [];
+      if (checkOverloads) {
+        for (const id of frontier) expandedOverloadIds.add(id);
+      }
 
       // Batch frontier nodes into a single Cypher query per depth level.
       // ids/types/confidence are bound parameters (see above) — no interpolation.
@@ -8614,17 +9495,49 @@ export class LocalBackend {
       // strongest edge makes the stamped pair fully determined by the key AND
       // retains the strongest evidence, the safer default for a blast-radius
       // tool. `sourceId` closes the order for edges that tie on both.
+      //
+      // `LIMIT` bounds one level's rows (#3696); the sentinel row past the cap
+      // marks the level as cut. A cut level is an arbitrary subset, so the
+      // walk stops there and reports partial.
       const query =
         direction === 'upstream'
-          ? `MATCH (caller)-[r:CodeRelation]->(n) WHERE n.id IN $frontierIds AND r.type IN $relTypes${confidenceFilter} RETURN n.id AS sourceId, caller.id AS id, caller.name AS name, labels(caller)[0] AS type, caller.filePath AS filePath, r.type AS relType, r.confidence AS confidence, r.staticGated AS staticGated`
-          : `MATCH (n)-[r:CodeRelation]->(callee) WHERE n.id IN $frontierIds AND r.type IN $relTypes${confidenceFilter} RETURN n.id AS sourceId, callee.id AS id, callee.name AS name, labels(callee)[0] AS type, callee.filePath AS filePath, r.type AS relType, r.confidence AS confidence, r.staticGated AS staticGated`;
+          ? // determinism: probe — safety ceiling, not a page; rows vary only past the cap, which marks the walk partial.
+            `MATCH (caller)-[r:CodeRelation]->(n) WHERE n.id IN $frontierIds AND r.type IN $relTypes${confidenceFilter} RETURN n.id AS sourceId, caller.id AS id, caller.name AS name, labels(caller) AS type, caller.filePath AS filePath, r.type AS relType, r.confidence AS confidence, r.staticGated AS staticGated, r.reason AS reason LIMIT ${IMPACT_FRONTIER_ROW_CAP + 1}`
+          : // determinism: probe — safety ceiling, not a page; rows vary only past the cap, which marks the walk partial.
+            `MATCH (n)-[r:CodeRelation]->(callee) WHERE n.id IN $frontierIds AND r.type IN $relTypes${confidenceFilter} RETURN n.id AS sourceId, callee.id AS id, callee.name AS name, labels(callee) AS type, callee.filePath AS filePath, r.type AS relType, r.confidence AS confidence, r.staticGated AS staticGated, r.reason AS reason LIMIT ${IMPACT_FRONTIER_ROW_CAP + 1}`;
 
       try {
-        const related = await executeParameterized(repo.lbugPath, query, {
+        const queryParams = {
           frontierIds: frontier,
           relTypes: relationTypes,
           ...(safeMinConfidence > 0 ? { minConfidence: safeMinConfidence } : {}),
-        });
+        };
+        let fetched: any[];
+        try {
+          fetched = await executeParameterized(
+            repo.lbugPath,
+            staticGatedAvailable ? query : withoutStaticGatedColumn(query),
+            queryParams,
+          );
+        } catch (e) {
+          // An index built before edges carried `staticGated` has no such
+          // property, so the binder rejects every level and the walk would
+          // report no dependants at all. A missing column only means "not
+          // proven dead"; retry without it.
+          if (!staticGatedAvailable || !isMissingStaticGatedError(e)) throw e;
+          staticGatedAvailable = false;
+          fetched = await executeParameterized(
+            repo.lbugPath,
+            withoutStaticGatedColumn(query),
+            queryParams,
+          );
+        }
+        const levelCapped = fetched.length > IMPACT_FRONTIER_ROW_CAP;
+        const related = levelCapped ? fetched.slice(0, IMPACT_FRONTIER_ROW_CAP) : fetched;
+        if (levelCapped) {
+          traversalComplete = false;
+          traversalCappedAtDepth = depth;
+        }
         // Validate before filtering/deduplication; a discarded corrupt edge is
         // still evidence that this result's counts cannot be trusted.
         for (const row of related) {
@@ -8637,18 +9550,32 @@ export class LocalBackend {
           assertSymbolIdentity(queryRowValue(row, 'relType', 5));
         }
 
-        const edges: ImpactFrontierEdge[] = related.map((rel) => ({
-          id: rel.id || rel[1],
-          name: rel.name || rel[2],
-          type: rel.type || rel[3],
-          filePath: rel.filePath || rel[4] || '',
-          relType: rel.relType || rel[5],
-          confidence: rel.confidence ?? rel[6],
-          sourceId: String(rel.sourceId ?? rel[0] ?? ''),
-          // Set only by languages that compute static gating (Zig); null/undefined
-          // from older indexes or other languages reads as live.
-          ...((rel.staticGated ?? rel[7]) === true ? { staticGated: true } : {}),
-        }));
+        const edges: ImpactFrontierEdge[] = [];
+        for (const rel of related) {
+          if (
+            (rel.relType ?? rel[5]) === 'CALLS' &&
+            (rel.reason ?? rel[8]) === GLOBAL_NAME_FALLBACK_REASON
+          ) {
+            if (includeTests || !isTestFilePath(rel.filePath ?? rel[4] ?? ''))
+              omittedNameOnlyCalls++;
+            continue;
+          }
+          edges.push({
+            id: rel.id || rel[1],
+            name: rel.name || rel[2],
+            type: rel.type || rel[3],
+            filePath: rel.filePath || rel[4] || '',
+            relType: rel.relType || rel[5],
+            confidence: rel.confidence ?? rel[6],
+            sourceId: String(rel.sourceId ?? rel[0] ?? ''),
+            reason: rel.reason ?? rel[8],
+            // Set only by languages that compute static gating (Zig); null/undefined
+            // from older indexes or other languages reads as live.
+            ...((rel.staticGated ?? rel[7]) === true ? { staticGated: true } : {}),
+          });
+        }
+
+        if (depth === 1) edges.push(...typeImportEdges);
 
         // The pdg bridge is the ONE consumer here that accumulates sequentially
         // rather than per-node: at depth ≥ 2 an edge inherits
@@ -8669,6 +9596,15 @@ export class LocalBackend {
 
         for (const edge of edges) {
           if (!includeTests && isTestFilePath(edge.filePath)) continue;
+          // An explicit import of the target itself is a dependency. The declaring
+          // file seed and the synthetic module-membership hub do not identify a use.
+          const namedImport =
+            edge.sourceId === importTarget &&
+            edge.reason &&
+            edge.reason !== MODULE_MEMBERSHIP_REASON;
+          if ((edge.relType !== 'IMPORTS' || namedImport) && !symbolEvidenceDepth.has(edge.id)) {
+            symbolEvidenceDepth.set(edge.id, depth);
+          }
 
           // Bridge evidence is computed for EVERY edge (not just the first to
           // reach a node) and the strongest verdict across all parents is kept
@@ -8743,11 +9679,14 @@ export class LocalBackend {
         break;
       }
 
+      if (traversalCappedAtDepth !== undefined) break;
+
       frontier =
         depth === 1 && objectCallableFrontier.length > 0
           ? [...new Set([...nextFrontier, ...objectCallableFrontier])]
           : nextFrontier;
     }
+    const incompleteWalk = !traversalComplete || omittedNameOnlyCalls > 0;
 
     // Stamp the finalized, order-independent bridge evidence (strongest across
     // all parents) onto each impacted item. Deferred from the BFS loop so a
@@ -8770,6 +9709,31 @@ export class LocalBackend {
 
     // ── Enrichment: affected processes, modules, risk ──────────────
     const directCount = (grouped[1] || []).length;
+
+    // #3602: exclude generic file imports from each risk axis. A later use
+    // counts towards total reach without promoting an importer to a direct use.
+    const importsOnlyCount = impacted.reduce(
+      (count: number, item: { id: string }) => count + Number(!symbolEvidenceDepth.has(item.id)),
+      0,
+    );
+    const importsOnlyDirectCount = (grouped[1] || []).reduce(
+      (count: number, item: { id: string }) =>
+        count + Number(symbolEvidenceDepth.get(item.id) !== 1),
+      0,
+    );
+    const isFileTarget = symType === 'File' || String(symId).startsWith('File:');
+    // Traverse and report every reached group. Only groups with symbol evidence can
+    // raise downstream risk. An all-import walk needs no extra work from the DB.
+    const riskGroups =
+      direction === 'downstream' && !isFileTarget && importsOnlyCount > 0
+        ? { processes: new Set<string>(), modules: new Set<string>() }
+        : undefined;
+    const mixedMembership = riskGroups !== undefined && importsOnlyCount < impacted.length;
+    const membershipParams = (ids: string[]) => {
+      if (!mixedMembership) return { ids };
+      const riskIds = ids.filter((id) => symbolEvidenceDepth.has(id));
+      return riskIds.length ? { ids, riskIds } : { ids };
+    };
     let affectedProcesses: any[] = [];
     let affectedModules: any[] = [];
     // Per-symbol process membership: maps impacted symbol id -> list of processes
@@ -8844,6 +9808,7 @@ export class LocalBackend {
         if (chunksProcessed >= MAX_CHUNKS) break;
         chunksProcessed++;
         const ids = batch.map((item) => String(item.id ?? ''));
+        const params = membershipParams(ids);
 
         try {
           // Use parameterized list to avoid building long query strings
@@ -8853,13 +9818,15 @@ export class LocalBackend {
             MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
             WHERE s.id IN $ids
             WITH p, COUNT(DISTINCT s.id) AS hits, MIN(r.step) AS minStep
+                 ${params.riskIds ? ', MAX(CASE WHEN s.id IN $riskIds THEN 1 ELSE 0 END) AS riskHit' : ''}
             OPTIONAL MATCH (ep {id: p.entryPointId})
             RETURN p.id AS pId, p.heuristicLabel AS name, p.processType AS processType,
                    p.entryPointId AS entryPointId, hits, minStep, p.stepCount AS stepCount,
-                   ep.name AS epName, labels(ep)[0] AS epType, ep.filePath AS epFilePath
+                   ep.name AS epName, labels(ep) AS epType, ep.filePath AS epFilePath
+                   ${params.riskIds ? ', riskHit' : ''}
             ORDER BY pId
           `,
-            { ids },
+            params,
           ).catch((err) => {
             rethrowSymbolIdentityError(err);
             processQueryFailed = true;
@@ -8879,6 +9846,7 @@ export class LocalBackend {
             ]);
             const pId = row.pId ?? row[0];
             const epId = row.entryPointId ?? row[3] ?? row.pId ?? row[0];
+            if (mixedMembership && (row.riskHit ?? row[10])) riskGroups.processes.add(epId);
             // Track mapping from process -> entryPoint so we can backfill missing minStep
             if (pId) processToEntryPoint.set(String(pId), String(epId));
 
@@ -8973,10 +9941,8 @@ export class LocalBackend {
         }
       }
 
-      // If we capped chunks, mark traversal incomplete so caller knows results are partial
-      if (chunksProcessed * CHUNK_SIZE < impacted.length) {
-        traversalComplete = false;
-      }
+      // The walk can finish even when the enrichment budget covers only part of it.
+      if (chunksProcessed * CHUNK_SIZE < impacted.length) enrichmentDegraded = true;
 
       // (total_hits, filePath, name) is NOT unique across distinct entry points —
       // two of them collide on all three in this repo alone (`step`, same file,
@@ -9015,9 +9981,21 @@ export class LocalBackend {
       const moduleHitsMap = new Map<string, number>();
       const directModuleSet = new Set<string>();
 
+      // Rank the scoring population separately so a popular import-only community
+      // cannot crowd out a real one. Both selections share the original round trip
+      // and the 20-group cap, above every downstream risk threshold.
+      const riskModuleQuery = mixedMembership
+        ? `UNION ALL
+           MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
+           WHERE s.id IN $riskIds
+           RETURN DISTINCT c.heuristicLabel AS name, 0 AS hits, true AS forRisk
+           ORDER BY name
+           LIMIT 20`
+        : '';
       // Helper to run a single module chunk and accumulate hits by name
       const runModuleChunk = async (idsChunk: string[]) => {
         if (!idsChunk || idsChunk.length === 0) return;
+        const params = membershipParams(idsChunk);
         try {
           const rows = await executeParameterized(
             repo.lbugPath,
@@ -9025,10 +10003,12 @@ export class LocalBackend {
             MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
             WHERE s.id IN $ids
             RETURN c.heuristicLabel AS name, COUNT(DISTINCT s.id) AS hits
+                   ${params.riskIds ? ', false AS forRisk' : ''}
             ORDER BY hits DESC, name
             LIMIT 20
+            ${params.riskIds ? riskModuleQuery : ''}
           `,
-            { ids: idsChunk },
+            params,
           ).catch((err) => {
             rethrowSymbolIdentityError(err);
             moduleQueryFailed = true;
@@ -9042,7 +10022,8 @@ export class LocalBackend {
             const name = r.name ?? r[0] ?? null;
             const hits = (r.hits ?? r[1]) || 0;
             if (!name) continue;
-            moduleHitsMap.set(name, (moduleHitsMap.get(name) || 0) + hits);
+            if (mixedMembership && (r.forRisk ?? r[2])) riskGroups.modules.add(name);
+            else moduleHitsMap.set(name, (moduleHitsMap.get(name) || 0) + hits);
           }
         } catch (e) {
           rethrowSymbolIdentityError(e);
@@ -9093,8 +10074,14 @@ export class LocalBackend {
         }
       };
 
-      for (const chunkIds of chunk(d1IdsArr, CHUNK_SIZE)) {
-        await runDirectModuleChunk(chunkIds);
+      // When the whole mixed walk is at depth one, every reported module is direct.
+      // The aggregation has already answered that question for every displayed group.
+      if (mixedMembership && directCount === impacted.length && !moduleQueryFailed) {
+        for (const name of moduleHitsMap.keys()) directModuleSet.add(name);
+      } else {
+        for (const chunkIds of chunk(d1IdsArr, CHUNK_SIZE)) {
+          await runDirectModuleChunk(chunkIds);
+        }
       }
 
       // Build final moduleRows array from aggregated hits map, sorted & limited
@@ -9176,7 +10163,6 @@ export class LocalBackend {
     // Risk scoring
     const processCount = affectedProcesses.length;
     const moduleCount = affectedModules.length;
-    const isFileTarget = symType === 'File' || String(symId).startsWith('File:');
     const unusedAxes = unusedAxesForImpactWalk({
       isFileTarget,
       skipEnrichment,
@@ -9187,14 +10173,20 @@ export class LocalBackend {
       enrichmentTruncated:
         !skipEnrichment && MAX_CHUNKS > 0 && impacted.length > MAX_CHUNKS * CHUNK_SIZE,
     });
+    // #3602: exclude IMPORTS-only nodes from risk tier for symbol targets.
+    // File targets legitimately answer "who imports this file?" via IMPORTS edges.
+    const tierImportsOnlyCount = isFileTarget ? 0 : importsOnlyCount;
+    const tierImportsOnlyDirectCount = isFileTarget ? 0 : importsOnlyDirectCount;
     const { risk, riskSharedAxes, riskScale } = scoreImpactRisk({
       direction,
-      directCount,
-      processCount,
-      moduleCount,
-      impactedCount: impacted.length,
+      directCount: directCount - tierImportsOnlyDirectCount,
+      processCount: riskGroups?.processes.size ?? processCount,
+      moduleCount: riskGroups?.modules.size ?? moduleCount,
+      impactedCount: impacted.length - tierImportsOnlyCount,
+      incompleteWalk,
       unusedAxes,
     });
+    const traversalCapped = traversalCappedAtDepth !== undefined;
 
     // Build per-depth counts (always included, even in summaryOnly mode)
     const byDepthCounts: Record<number, number> = {};
@@ -9204,11 +10196,101 @@ export class LocalBackend {
 
     // #1858 — await the epistemic boundary probe kicked off alongside the BFS
     // above. Additive: leaves impactedCount and every existing field untouched.
-    const [epistemic, beanMetadata, aopMetadata] = await Promise.all([
+    const [targetEpistemic, beanMetadata, aopMetadata, traversalMetadata] = await Promise.all([
       epistemicPromise,
       beanMetadataPromise,
       aopMetadataPromise,
+      traversalMetadataPromise,
     ]);
+    // Every node whose callers this walk asked for: the target, then each
+    // node it expanded. A barrier that dropped a call to any of them hid
+    // callers this result would otherwise contain.
+    const expandedNames = new Set<string>();
+    if (checkCompetingBindings) {
+      const nameById = new Map<string, string>([
+        ...seedNames,
+        [symId, String(sym.name || sym[1] || '')],
+      ]);
+      for (const item of impacted) {
+        const id = String(item.id);
+        if (!nameById.has(id)) nameById.set(id, String(item.name ?? ''));
+      }
+      for (const id of expandedOverloadIds) {
+        const name = nameById.get(id);
+        if (name) expandedNames.add(name);
+      }
+    }
+    const withCompetingBindings =
+      checkCompetingBindings && targetEpistemic.epistemic !== undefined
+        ? mergeCompetingBindingBoundary(
+            { ...targetEpistemic, epistemic: targetEpistemic.epistemic },
+            probeCompetingBindingBoundaries(
+              traversalMetadata?.competingBindingDrops,
+              expandedNames,
+              {
+                traversalComplete,
+                includeTests,
+              },
+            ),
+          )
+        : targetEpistemic;
+    const epistemic =
+      checkOverloads && withCompetingBindings.epistemic !== undefined
+        ? mergeOverloadBoundary(
+            { ...withCompetingBindings, epistemic: withCompetingBindings.epistemic },
+            probeOverloadBoundaries(
+              traversalMetadata?.unresolvedOverloads,
+              expandedOverloadIds,
+              direction,
+              (site) => direction !== 'upstream' || includeTests || !isTestFilePath(site.filePath),
+              traversalComplete,
+            ),
+          )
+        : withCompetingBindings;
+
+    function unresolvedRiskNote(): string {
+      if (typeImportsIncomplete)
+        return 'Some module imports could not be attributed to the target type from indexed source within the inspection limits. The observed callers are a lower bound.';
+      if (traversalCapped)
+        return (
+          `Risk is unresolved because depth ${traversalCappedAtDepth} returned more than ` +
+          `${IMPACT_FRONTIER_ROW_CAP} relationships and the walk stopped there. Observed ` +
+          'counts are lower bounds; narrow the walk (relationTypes, maxDepth, minConfidence) ' +
+          'before treating the change as safe.'
+        );
+      if (incompleteWalk)
+        return 'Impact traversal was incomplete. The observed caller count is a lower bound. Retry impact before treating the change as safe.';
+      if (processQueryFailed || moduleQueryFailed)
+        return (
+          'Risk is unresolved because process/module enrichment failed. Observed counts ' +
+          'are lower bounds; retry impact before treating the change as safe.'
+        );
+      if (unusedAxes.some((axis) => axis.reason === 'enrichment-truncated'))
+        return (
+          'Risk is unresolved because process/module enrichment was truncated. Observed ' +
+          'counts are lower bounds; retry with a higher IMPACT_MAX_CHUNKS before ' +
+          'treating the change as safe.'
+        );
+      return (
+        'No callers resolved. Absence of edges is not evidence the symbol is unused: ' +
+        'a caller reaching it through a reference class this index does not record — ' +
+        'plain-object property access, a bare-identifier read of a module-scope const — ' +
+        'produces no edge to find. Confirm with a text search before treating the ' +
+        'change as safe.'
+      );
+    }
+
+    let riskNote: string | undefined;
+    if (omittedNameOnlyCalls > 0) {
+      riskNote = 'Calls resolved by name alone were omitted. The observed impact is a lower bound.';
+    } else if (risk === 'UNKNOWN') {
+      riskNote = unresolvedRiskNote();
+    } else if (tierImportsOnlyCount > 0 || tierImportsOnlyDirectCount > 0) {
+      riskNote =
+        `Risk scoring excludes generic file-level imports (IMPORTS) for ${tierImportsOnlyDirectCount} of ${directCount} ` +
+        `direct nodes and ${tierImportsOnlyCount} of ${impacted.length} nodes across all depths. ` +
+        'Imports attributed to the target symbol count toward risk.';
+    }
 
     const base = {
       target: {
@@ -9224,29 +10306,26 @@ export class LocalBackend {
       risk,
       riskSharedAxes,
       riskScale,
-      ...(risk === 'UNKNOWN'
-        ? {
-            riskNote:
-              processQueryFailed || moduleQueryFailed
-                ? 'Risk is unresolved because process/module enrichment failed. Observed counts ' +
-                  'are lower bounds; retry impact before treating the change as safe.'
-                : unusedAxes.some((axis) => axis.reason === 'enrichment-truncated')
-                  ? 'Risk is unresolved because process/module enrichment was truncated. Observed ' +
-                    'counts are lower bounds; retry with a higher IMPACT_MAX_CHUNKS before ' +
-                    'treating the change as safe.'
-                  : 'No callers resolved. Absence of edges is not evidence the symbol is unused: ' +
-                    'a caller reaching it through a reference class this index does not record — ' +
-                    'plain-object property access, a bare-identifier read of a module-scope const — ' +
-                    'produces no edge to find. Confirm with a text search before treating the ' +
-                    'change as safe.',
-          }
-        : {}),
+      ...(riskNote && { riskNote }),
       ...epistemic,
-      ...((!traversalComplete || enrichmentDegraded) && { partial: true }),
+      ...((typeImportsIncomplete || omittedNameOnlyCalls > 0) &&
+        !opts.skipEpistemic && {
+          epistemic: 'lower-bound',
+          boundaries: [
+            ...(epistemic.boundaries ?? []),
+            ...(typeImportsIncomplete
+              ? ['Indexed module imports could not all be attributed to the target type.']
+              : []),
+            ...(omittedNameOnlyCalls ? ['Calls resolved by name alone were omitted.'] : []),
+          ],
+        }),
+      ...(omittedNameOnlyCalls > 0 && { omittedNameOnlyCalls }),
+      ...((incompleteWalk || enrichmentDegraded) && { partial: true }),
       summary: {
         direct: directCount,
         processes_affected: processCount,
         modules_affected: moduleCount,
+        ...(importsOnlyCount > 0 ? { imports_only: importsOnlyCount } : {}),
       },
       byDepthCounts,
       affected_processes: affectedProcesses,
@@ -9408,7 +10487,7 @@ export class LocalBackend {
       rows = await executeParameterized(
         repo.lbugPath, // pool keyed by the resolved clone's path, not the id
         `MATCH (n) WHERE n.id = $uid
-         RETURN n.id AS id, n.name AS name, n.filePath AS filePath, labels(n)[0] AS type
+         RETURN n.id AS id, n.name AS name, n.filePath AS filePath, labels(n) AS type
          LIMIT 1`,
         { uid },
       );
@@ -9422,34 +10501,7 @@ export class LocalBackend {
     const symType =
       typeof labelRaw === 'string' && labelRaw.trim().length > 0 ? labelRaw.trim() : '';
 
-    // Map legacy relation type names (backward compat for OVERRIDES → METHOD_OVERRIDES)
-    const mappedRelTypes = opts.relationTypes?.flatMap((t: string) =>
-      t === 'OVERRIDES' ? ['OVERRIDES', 'METHOD_OVERRIDES'] : [t],
-    );
-    const rawRelTypes =
-      mappedRelTypes && mappedRelTypes.length > 0
-        ? mappedRelTypes.filter((t: string) => VALID_RELATION_TYPES.has(t))
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
-    const relationTypes =
-      rawRelTypes.length > 0
-        ? rawRelTypes
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
+    const { relationTypes } = selectRelationTypes(opts.relationTypes, UID_IMPACT_RELATION_TYPES);
 
     try {
       assertSymbolIdentity(sym.id ?? sym[0], uid);
@@ -9712,15 +10764,17 @@ export class LocalBackend {
       runtimeConfirmed: boolean;
       runtimeSource: string | null;
       runtimeStatus: string | null;
+      unverifiedConsumers: number;
       consumers: Array<{
         name: string;
         filePath: string;
         accessedKeys?: string[];
         fetchCount?: number;
+        viaSymbolIds?: string[];
       }>;
     }>
   > {
-    const routeQuery = (includeRuntimeEvidence: boolean) => `
+    const routeQuery = (optionalColumns: string) => `
       MATCH (n:Route)
       WHERE n.id STARTS WITH 'Route:' ${routeFilter}
       OPTIONAL MATCH (consumer)-[r:CodeRelation]->(n)
@@ -9728,18 +10782,27 @@ export class LocalBackend {
       RETURN n.id AS routeId, n.name AS routeName, n.filePath AS handlerFile,
              n.responseKeys AS responseKeys, n.errorKeys AS errorKeys, n.middleware AS middleware,
              consumer.name AS consumerName, consumer.filePath AS consumerFile,
-             r.reason AS fetchReason, n.method AS method${
-               includeRuntimeEvidence
-                 ? ', n.runtimeConfirmed AS runtimeConfirmed, n.runtimeSource AS runtimeSource, n.runtimeStatus AS runtimeStatus'
-                 : ''
-             }
+             r.reason AS fetchReason, n.method AS method${optionalColumns}
     `;
+    const runtimeColumns =
+      ', n.runtimeConfirmed AS runtimeConfirmed, n.runtimeSource AS runtimeSource, n.runtimeStatus AS runtimeStatus';
+    // Newest columns first: an older index lacks `unverifiedConsumers`, an
+    // older one still the runtime evidence.
+    const queries = [
+      `${runtimeColumns}, n.unverifiedConsumers AS unverifiedConsumers`,
+      runtimeColumns,
+      '',
+    ].map(routeQuery);
     let rows;
-    try {
-      rows = await executeParameterized(repoId, routeQuery(true), params);
-    } catch (error) {
-      if (!isMissingRouteRuntimePropertyError(error)) throw error;
-      rows = await executeParameterized(repoId, routeQuery(false), params);
+    for (const [attempt, query] of queries.entries()) {
+      try {
+        rows = await executeParameterized(repoId, query, params);
+        break;
+      } catch (error) {
+        if (attempt === queries.length - 1 || !isMissingRouteOptionalPropertyError(error)) {
+          throw error;
+        }
+      }
     }
 
     // Strip wrapping quotes from DB array elements — CSV COPY stores ['key'] which
@@ -9760,11 +10823,13 @@ export class LocalBackend {
         runtimeConfirmed: boolean;
         runtimeSource: string | null;
         runtimeStatus: string | null;
+        unverifiedConsumers: number;
         consumers: Array<{
           name: string;
           filePath: string;
           accessedKeys?: string[];
           fetchCount?: number;
+          viaSymbolIds?: string[];
         }>;
       }
     >();
@@ -9786,6 +10851,7 @@ export class LocalBackend {
       const runtimeConfirmed = (row.runtimeConfirmed ?? row[10]) === true;
       const runtimeSource: string | null = row.runtimeSource ?? row[11] ?? null;
       const runtimeStatus: string | null = row.runtimeStatus ?? row[12] ?? null;
+      const unverifiedConsumers = Number(row.unverifiedConsumers ?? row[13] ?? 0);
 
       if (!routeMap.has(id)) {
         routeMap.set(id, {
@@ -9799,13 +10865,16 @@ export class LocalBackend {
           runtimeConfirmed,
           runtimeSource,
           runtimeStatus,
+          unverifiedConsumers,
           consumers: [],
         });
       }
       if (consumerName && consumerFile) {
-        // Parse accessed keys from reason field: "fetch-url-match|keys:data,pagination|fetches:3"
+        // Parse accessed keys from reason field:
+        // "fetch-url-match|keys:data,pagination|fetches:3|via:Function:src/api.ts:getGrants"
         let accessedKeys: string[] | undefined;
         let fetchCount: number | undefined;
+        let viaSymbolIds: string[] | undefined;
         if (fetchReason) {
           const keysMatch = fetchReason.match(/\|keys:([^|]+)/);
           if (keysMatch) {
@@ -9815,12 +10884,17 @@ export class LocalBackend {
           if (fetchesMatch) {
             fetchCount = parseInt(fetchesMatch[1], 10);
           }
+          // One field per requesting function (#3644); an id may hold any
+          // character but the separator.
+          const via = [...fetchReason.matchAll(/\|via:([^|]+)/g)].map((m) => m[1]);
+          if (via.length > 0) viaSymbolIds = via;
         }
         routeMap.get(id)!.consumers.push({
           name: consumerName,
           filePath: consumerFile,
           ...(accessedKeys ? { accessedKeys } : {}),
           ...(fetchCount && fetchCount > 1 ? { fetchCount } : {}),
+          ...(viaSymbolIds ? { viaSymbolIds } : {}),
         });
       }
     }
@@ -9863,6 +10937,49 @@ export class LocalBackend {
       }
     } catch {
       /* no ENTRY_POINT_OF edges yet */
+    }
+    return result;
+  }
+
+  /**
+   * Callers of the requesting functions a route's FETCHES reasons name, one
+   * CALLS hop up, keyed by the requesting function's id (#3644). One query for
+   * every route in the report. `undefined` when the query fails, so the caller
+   * leaves the field out rather than reporting an empty list it did not verify.
+   */
+  private async fetchRequestFunctionCallers(
+    repoId: string,
+    viaIds: string[],
+  ): Promise<Map<string, RequestFunctionCaller[]> | undefined> {
+    const result = new Map<string, RequestFunctionCaller[]>();
+    if (viaIds.length === 0) return result;
+    try {
+      const rows = await executeParameterized(
+        repoId,
+        `
+        MATCH (caller)-[r:CodeRelation]->(via)
+        WHERE r.type = 'CALLS' AND list_contains($viaIds, via.id)
+        RETURN DISTINCT via.id AS viaId, via.name AS viaName,
+               caller.name AS callerName, caller.filePath AS callerFile
+      `,
+        { viaIds },
+      );
+      for (const row of rows) {
+        const viaId = row.viaId ?? row[0];
+        const viaName = row.viaName ?? row[1];
+        const name = row.callerName ?? row[2];
+        const filePath = row.callerFile ?? row[3];
+        if (!viaId || !viaName || !name || !filePath) continue;
+        let list = result.get(viaId);
+        if (!list) {
+          list = [];
+          result.set(viaId, list);
+        }
+        list.push({ viaId, viaName, name, filePath });
+      }
+    } catch (e) {
+      logQueryError('api_impact:indirect-consumers', e);
+      return undefined;
     }
     return result;
   }
@@ -10273,6 +11390,15 @@ export class LocalBackend {
       routes.map((r) => r.id),
     );
 
+    // The FETCHES edge names the function that holds each request site; its
+    // callers, one level up, are consumers the file-level edge cannot see
+    // (#3644). Nothing to look up on an index built before that attribution.
+    const viaIds = new Set<string>();
+    for (const r of routes) {
+      for (const c of r.consumers) for (const id of c.viaSymbolIds ?? []) viaIds.add(id);
+    }
+    const callersByVia = await this.fetchRequestFunctionCallers(repo.lbugPath, [...viaIds]);
+
     // Count verbs per handler from the FULL match (before the method filter) so a
     // method-scoped query still flags a multi-verb handler's partial middleware.
     const routeCountByHandler = new Map<string, number>();
@@ -10326,6 +11452,9 @@ export class LocalBackend {
 
       const flows = flowMap.get(r.id) || [];
       const consumerCount = r.consumers.length;
+      const indirectConsumers =
+        callersByVia === undefined ? undefined : indirectConsumersOf(r, callersByVia);
+      const indirectFileCount = new Set(indirectConsumers?.map((c) => c.file)).size;
 
       // Risk level heuristic
       let riskLevel: 'LOW' | 'MEDIUM' | 'HIGH';
@@ -10371,13 +11500,25 @@ export class LocalBackend {
             }
           : {}),
         consumers,
+        ...(indirectConsumers ? { indirectConsumers } : {}),
         ...(mismatches.length > 0 ? { mismatches } : {}),
         executionFlows: flows,
         impactSummary: {
           directConsumers: consumerCount,
+          ...(indirectConsumers ? { indirectConsumers: indirectFileCount } : {}),
           affectedFlows: flows.length,
           riskLevel,
           ...(warning ? { warning } : {}),
+          // No `exact` verdict: URLs the analyzer could not resolve are unseen.
+          ...(r.unverifiedConsumers > 0
+            ? {
+                epistemic: 'lower-bound' as const,
+                unverifiedConsumers: r.unverifiedConsumers,
+                boundaries: [
+                  `${r.unverifiedConsumers} more file${r.unverifiedConsumers === 1 ? '' : 's'} pass this route's URL to a function not proven to send HTTP requests; directConsumers is a lower bound.`,
+                ],
+              }
+            : {}),
         },
       };
     });
@@ -10496,7 +11637,7 @@ export class LocalBackend {
       `
       MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
       WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
-      RETURN DISTINCT n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
+      RETURN DISTINCT n.name AS name, labels(n) AS type, n.filePath AS filePath
       ORDER BY filePath, name, type
       LIMIT 30
     `,
@@ -10547,7 +11688,7 @@ export class LocalBackend {
       repo.lbugPath,
       `
       MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p {id: $procId})
-      RETURN n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, r.step AS step
+      RETURN n.name AS name, labels(n) AS type, n.filePath AS filePath, r.step AS step
       ORDER BY r.step
     `,
       { procId },

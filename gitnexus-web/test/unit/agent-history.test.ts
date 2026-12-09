@@ -241,16 +241,19 @@ describe('createChatModel', () => {
     expect(model.temperature).toBeUndefined();
   });
 
-  it('forces adaptive thinking for Flash even when disabled was saved', () => {
-    const model = createChatModel({
-      provider: 'minimax',
-      apiKey: 'minimax-test-key',
-      model: 'MiniMax-M3.1-Flash',
-      thinkingMode: 'disabled',
-    }) as any;
-    expect(model.invocationParams({}).thinking).toEqual({ type: 'adaptive' });
-    expect(model.temperature).toBeUndefined();
-  });
+  it.each(['MiniMax-M3.1-Flash', 'MiniMax-M4'])(
+    'uses adaptive thinking for %s when disabled was saved',
+    (id) => {
+      const model = createChatModel({
+        provider: 'minimax',
+        apiKey: 'minimax-test-key',
+        model: id,
+        thinkingMode: 'disabled',
+      }) as any;
+      expect(model.invocationParams({}).thinking).toEqual({ type: 'adaptive' });
+      expect(model.temperature).toBeUndefined();
+    },
+  );
 
   it('supports disabled thinking for MiniMax-M3', () => {
     const model = createChatModel({

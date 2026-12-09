@@ -6,6 +6,7 @@
  */
 
 import path from 'path';
+import { realpathSync, statSync } from 'node:fs';
 import readline from 'readline';
 import { execSync, execFileSync } from 'child_process';
 import cliProgress from 'cli-progress';
@@ -13,14 +14,20 @@ import { getGitRoot, isGitRepo } from '../storage/git.js';
 import { getStoragePaths, loadCLIConfig, saveCLIConfig } from '../storage/repo-manager.js';
 import {
   requireStoragePath,
+  resolveStoragePath,
   STATUS_STORAGE_REQUIREMENTS,
   StorageRequirementError,
+  isTransientStorageInspection,
   isUnusableIndexInspection,
+  type StorageInspection,
 } from '../storage/storage-resolver.js';
 import { WikiGenerator, type WikiOptions } from '../core/wiki/generator.js';
 import {
+  ANTHROPIC_BASE_URL,
+  ANTHROPIC_DEFAULT_MODEL,
   MINIMAX_MODEL_IDS,
   MINIMAX_OPENAI_BASE_URLS,
+  OPENAI_WIKI_DEFAULT_MODEL,
   parseLLMAllowedInsecureHttpHosts,
   resolveLLMConfig,
   type LLMProvider,
@@ -47,6 +54,8 @@ export interface WikiCommandOptions {
   retries?: string;
   lang?: string;
   allowInsecureConnection?: string;
+  maxCompletionTokens?: string;
+  contextWindow?: string;
 }
 
 function isLocalProvider(
@@ -139,6 +148,61 @@ export const wikiCommand = async (inputPath?: string, options?: WikiCommandOptio
   }
 };
 
+/** Whether `folder` is `root` or inside it, once symlinks are resolved. */
+const isWithin = (root: string, folder: string): boolean => {
+  try {
+    const relative = path.relative(realpathSync(root), realpathSync(folder));
+    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Whether the folder's lookup found no index of its own: none was written
+ * there, or the storage it resolved to is the repository's own, as with
+ * `GITNEXUS_STORAGE_PATH`. A slot that could not be read is not taken as
+ * missing.
+ */
+const hasNoIndexOfItsOwn = (inspection: StorageInspection, root: string): boolean => {
+  if (isUnusableIndexInspection(inspection)) return !isTransientStorageInspection(inspection);
+  try {
+    return path.resolve(inspection.storagePath) === path.resolve(resolveStoragePath(root));
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The index of `repoPath`, or else of the repository that contains it. A
+ * folder inside a repository has an index of its own only when it was
+ * analyzed on its own.
+ */
+const findIndex = async (repoPath: string): Promise<{ repoPath: string; storagePath: string }> => {
+  try {
+    return {
+      repoPath,
+      storagePath: await requireStoragePath(repoPath, STATUS_STORAGE_REQUIREMENTS),
+    };
+  } catch (error) {
+    if (!(error instanceof StorageRequirementError)) throw error;
+    const root = getGitRoot(repoPath);
+    // Git follows GIT_DIR and GIT_WORK_TREE, which can name another checkout.
+    if (
+      !root ||
+      root === repoPath ||
+      !isWithin(root, repoPath) ||
+      !hasNoIndexOfItsOwn(error.inspection, root)
+    ) {
+      throw error;
+    }
+    return {
+      repoPath: root,
+      storagePath: await requireStoragePath(root, STATUS_STORAGE_REQUIREMENTS),
+    };
+  }
+};
+
 const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions): Promise<void> => {
   // Set verbose mode globally for cursor-client to pick up
   if (options?.verbose) {
@@ -150,7 +214,15 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
   // ── Resolve repo path ───────────────────────────────────────────────
   let repoPath: string;
   if (inputPath) {
-    repoPath = path.resolve(inputPath);
+    const target = path.resolve(inputPath);
+    // A file stands for the folder that holds it.
+    let isFile = false;
+    try {
+      isFile = statSync(target, { throwIfNoEntry: false })?.isFile() ?? false;
+    } catch {
+      // An unreadable path is reported by the git check below.
+    }
+    repoPath = isFile ? path.dirname(target) : target;
   } else {
     const gitRoot = getGitRoot(process.cwd());
     if (!gitRoot) {
@@ -170,12 +242,18 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
   // ── Check for existing index ────────────────────────────────────────
   let storagePath: string;
   try {
-    storagePath = await requireStoragePath(repoPath, STATUS_STORAGE_REQUIREMENTS);
+    const found = await findIndex(repoPath);
+    if (found.repoPath !== repoPath) console.log(`  Using the index of ${found.repoPath}\n`);
+    ({ repoPath, storagePath } = found);
   } catch (error) {
     if (!(error instanceof StorageRequirementError)) throw error;
     const inspection = error.inspection;
     if (!isUnusableIndexInspection(inspection)) {
-      console.log(`  Error: ${error.message}\n`);
+      console.log(`  Error: ${error.message}`);
+      if (inspection.repoPath !== repoPath) {
+        console.log(`  It is the index of ${inspection.repoPath}, which contains ${repoPath}.`);
+      }
+      console.log('');
       process.exitCode = 1;
       return;
     }
@@ -186,10 +264,17 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
   }
   const { lbugPath } = getStoragePaths(repoPath, undefined, storagePath);
 
+  let concurrency: number | undefined;
   let timeoutSeconds: number | undefined;
   let retries: number | undefined;
   let allowedInsecureHttpHosts: string[] | undefined;
+  let maxCompletionTokens: number | undefined;
+  let contextWindow: number | undefined;
   try {
+    concurrency =
+      options?.concurrency === undefined
+        ? undefined
+        : parseIntegerOption(options.concurrency, '--concurrency', { minimum: 1 });
     timeoutSeconds =
       options?.timeout === undefined
         ? undefined
@@ -202,6 +287,16 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
       options?.allowInsecureConnection === undefined
         ? undefined
         : parseLLMAllowedInsecureHttpHosts(options.allowInsecureConnection);
+    maxCompletionTokens =
+      options?.maxCompletionTokens === undefined
+        ? undefined
+        : parseIntegerOption(options.maxCompletionTokens, '--max-completion-tokens', {
+            minimum: 1,
+          });
+    contextWindow =
+      options?.contextWindow === undefined
+        ? undefined
+        : parseIntegerOption(options.contextWindow, '--context-window', { minimum: 1 });
   } catch (error) {
     console.log(`  Error: ${(error as Error).message}\n`);
     process.exitCode = 1;
@@ -244,6 +339,14 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
         updates.model = MINIMAX_MODEL_IDS[0];
       }
     }
+    if (options.provider === 'anthropic') {
+      if (!options.baseUrl && (providerChanged || !existing.baseUrl)) {
+        updates.baseUrl = ANTHROPIC_BASE_URL;
+      }
+      if (!options.model && (providerChanged || !existing.model)) {
+        updates.model = ANTHROPIC_DEFAULT_MODEL;
+      }
+    }
     // Save model to appropriate field based on provider.
     if (options.model) {
       const targetProvider = options.provider ?? existing.provider;
@@ -271,15 +374,24 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
     options?.reasoningModel !== undefined
   );
 
-  let llmConfig = await resolveLLMConfig({
-    model: options?.model,
-    baseUrl: options?.baseUrl,
-    apiKey: options?.apiKey,
-    provider: options?.provider,
-    apiVersion: options?.apiVersion,
-    isReasoningModel: options?.reasoningModel,
-    allowedInsecureHttpHosts,
-  });
+  let llmConfig;
+  try {
+    llmConfig = await resolveLLMConfig({
+      model: options?.model,
+      baseUrl: options?.baseUrl,
+      apiKey: options?.apiKey,
+      provider: options?.provider,
+      apiVersion: options?.apiVersion,
+      isReasoningModel: options?.reasoningModel,
+      allowedInsecureHttpHosts,
+      maxTokens: maxCompletionTokens,
+      contextWindow,
+    });
+  } catch (error) {
+    console.log(`  Error: ${(error as Error).message}\n`);
+    process.exitCode = 1;
+    return;
+  }
 
   // Run interactive setup if no saved config and no CLI flags provided
   // (even if env vars exist — let user explicitly choose their provider)
@@ -288,7 +400,9 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
       // Non-interactive mode — need either API key or Cursor CLI
       if (!llmConfig.apiKey && !isLocalProvider(llmConfig.provider)) {
         console.log('  Error: No LLM API key found.');
-        console.log('  Set MINIMAX_API_KEY, GITNEXUS_API_KEY, or OPENAI_API_KEY,');
+        console.log(
+          '  Set MINIMAX_API_KEY, ANTHROPIC_API_KEY, GITNEXUS_API_KEY, or OPENAI_API_KEY,',
+        );
         console.log(
           '  or pass --api-key <key>, or use --provider cursor|claude|codex|opencode|grok.\n',
         );
@@ -298,7 +412,7 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
       // Non-interactive with env var or cursor — just use it
     } else {
       console.log("  No LLM configured. Let's set it up.\n");
-      console.log('  Supports MiniMax, OpenAI-compatible APIs, and local agent CLIs.\n');
+      console.log('  Supports MiniMax, Anthropic, OpenAI-compatible APIs, and local agent CLIs.\n');
 
       // Check if local agent CLIs are available.
       const hasCursor = detectCursorCLI();
@@ -318,7 +432,8 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
       console.log('  [4] Custom endpoint');
       console.log('  [5] MiniMax Global (api.minimax.io)');
       console.log('  [6] MiniMax China (api.minimaxi.com)');
-      let nextChoice = 7;
+      console.log('  [7] Anthropic (api.anthropic.com)');
+      let nextChoice = 8;
       if (hasCursor) {
         const choice = String(nextChoice++);
         localChoices.push({
@@ -466,9 +581,13 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
             choice === '6' ? MINIMAX_OPENAI_BASE_URLS.cn_zh : MINIMAX_OPENAI_BASE_URLS.global_en;
           defaultModel = MINIMAX_MODEL_IDS[0];
           provider = 'minimax';
+        } else if (choice === '7') {
+          baseUrl = ANTHROPIC_BASE_URL;
+          defaultModel = ANTHROPIC_DEFAULT_MODEL;
+          provider = 'anthropic';
         } else {
           baseUrl = 'https://api.openai.com/v1';
-          defaultModel = 'gpt-4o-mini';
+          defaultModel = OPENAI_WIKI_DEFAULT_MODEL;
           provider = 'openai';
         }
 
@@ -486,8 +605,9 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
         // API key — pre-fill hint if env var exists
         const envKey =
           (provider === 'minimax' ? process.env.MINIMAX_API_KEY : undefined) ||
+          (provider === 'anthropic' ? process.env.ANTHROPIC_API_KEY : undefined) ||
           process.env.GITNEXUS_API_KEY ||
-          process.env.OPENAI_API_KEY ||
+          (provider === 'anthropic' ? undefined : process.env.OPENAI_API_KEY) ||
           '';
         if (envKey) {
           const masked = envKey.slice(0, 6) + '...' + envKey.slice(-4);
@@ -566,7 +686,7 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
   // ── Run generator ───────────────────────────────────────────────────
   const wikiOptions: WikiOptions = {
     force: options?.force,
-    concurrency: options?.concurrency ? parseInt(options.concurrency, 10) : undefined,
+    concurrency,
     reviewOnly: options?.review,
     lang: options?.lang,
   };
@@ -659,10 +779,11 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
       console.log('\n  Continuing with wiki generation...\n');
       bar.start(100, 30, { phase: 'Generating pages...' });
 
-      // Re-run generator without reviewOnly flag
+      // Re-run generator without reviewOnly flag, from the tree the user approved
       const continueOptions: WikiOptions = {
         ...wikiOptions,
         reviewOnly: false,
+        useSavedTree: true,
       };
 
       const continueGenerator = new WikiGenerator(
@@ -687,7 +808,10 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
       bar.stop();
 
       const totalElapsed = ((Date.now() - t0) / 1000).toFixed(1);
-      console.log(`\n  Wiki generated successfully (${totalElapsed}s)\n`);
+      const incomplete = !!continueResult.failedModules?.length;
+      console.log(
+        `\n  ${incomplete ? 'Wiki generation incomplete' : 'Wiki generated successfully'} (${totalElapsed}s)\n`,
+      );
       console.log(`  Mode: ${continueResult.mode}`);
       console.log(`  Pages: ${continueResult.pagesGenerated}`);
       console.log(`  Output: ${wikiDir}`);
@@ -698,6 +822,9 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
         for (const mod of continueResult.failedModules) {
           console.log(`    - ${mod}`);
         }
+        console.log('  Re-run to retry failed modules (pages will be regenerated).\n');
+        process.exitCode = 1;
+        return;
       }
 
       console.log('');
@@ -714,7 +841,10 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
       return;
     }
 
-    console.log(`\n  Wiki generated successfully (${elapsed}s)\n`);
+    const incomplete = !!result.failedModules?.length;
+    console.log(
+      `\n  ${incomplete ? 'Wiki generation incomplete' : 'Wiki generated successfully'} (${elapsed}s)\n`,
+    );
     console.log(`  Mode: ${result.mode}`);
     console.log(`  Pages: ${result.pagesGenerated}`);
     console.log(`  Output: ${wikiDir}`);
@@ -726,6 +856,9 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
         console.log(`    - ${mod}`);
       }
       console.log('  Re-run to retry failed modules (pages will be regenerated).');
+      console.log('');
+      process.exitCode = 1;
+      return;
     }
 
     console.log('');

@@ -156,6 +156,8 @@ withTestLbugDB(
         expect(vuln.pathIncomplete).toBeUndefined();
         // The intra-procedural contract caveat reaches the consumer.
         expect(result.note).toMatch(/intra-procedural/i);
+        expect(result.note).toContain('Imported and wrapper validators');
+        expect(result.note).toContain('not runtime validation');
       });
 
       it('anchorless enumerate is deterministic across calls', async () => {
@@ -530,6 +532,16 @@ withTestLbugDB(
         expect(hr!.sinkKind).toBe('command-injection');
         expect(Array.isArray(hr!.hops)).toBe(true);
         expect((hr!.hops as unknown[]).length).toBeGreaterThan(0);
+        // Lines are 1-based declaration lines, as in the editor: `handle` is
+        // declared on line 7 of source.ts and `runIt` on line 6 of sink.ts
+        // (#3491 — the graph stores 0-based startLine; before the fix these
+        // read 6 and 5, one above every intra-procedural line in the same
+        // response).
+        expect(hr!.source).toEqual({ function: 'handle', line: 7 });
+        expect(hr!.sink).toEqual({ function: 'runIt', line: 6 });
+        const hops = hr!.hops as Array<{ function: string; line: number }>;
+        expect(hops[0]).toEqual({ function: 'handle', line: 7 });
+        expect(hops.at(-1)).toEqual({ function: 'runIt', line: 6 });
       });
 
       it('symbol-anchored on the sink function surfaces the cross-function finding', async () => {
@@ -627,6 +639,65 @@ withTestLbugDB(
       const backend = new LocalBackend();
       await backend.init();
       (handle as any)._backend = backend;
+    },
+  },
+);
+
+withTestLbugDB(
+  'taint-explain-adonis',
+  (handle) => {
+    it('explain reports persisted AdonisJS input reaching rawQuery (#2982)', async () => {
+      const backend = (handle as typeof handle & { _backend: LocalBackend })._backend;
+      const unsafe = await backend.callTool('explain', { target: 'unsafeQuery' });
+      expect(unsafe).not.toHaveProperty('error');
+      expect(unsafe.totalFindings).toBe(1);
+      expect(unsafe.findings).toEqual([
+        expect.objectContaining({ sinkKind: 'sql-injection', file: 'controller.ts' }),
+      ]);
+      const safe = await backend.callTool('explain', { target: 'boundQuery' });
+      expect(safe).not.toHaveProperty('error');
+      expect(safe.totalFindings).toBe(0);
+    });
+  },
+  {
+    poolAdapter: true,
+    beforeFTS: async (dbPath) => {
+      const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-adonis-explain-'));
+      try {
+        fs.writeFileSync(
+          path.join(repoDir, 'controller.ts'),
+          `import db from '@adonisjs/lucid/services/db';
+export function unsafeQuery(ctx) {
+  const name = ctx.request.input('name');
+  return db.rawQuery('select * from users where name = ' + name);
+}
+export function boundQuery({ request }) {
+  const name = request.input('name');
+  return db.rawQuery('select * from users where name = ?', [name]);
+}
+`,
+        );
+        const result = await runPipelineFromRepo(repoDir, () => {}, { pdg: true });
+        const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+        await adapter.loadGraphToLbug(result.graph, repoDir, path.dirname(dbPath));
+      } finally {
+        fs.rmSync(repoDir, { recursive: true, force: true });
+      }
+    },
+    afterSetup: async (handle) => {
+      vi.mocked(listRegisteredRepos).mockResolvedValue([
+        {
+          name: 'adonis-taint-repo',
+          path: '/adonis-taint/repo',
+          storagePath: handle.tmpHandle.dbPath,
+          indexedAt: new Date().toISOString(),
+          lastCommit: 'adonis001',
+          stats: { files: 1, nodes: 1, communities: 0, processes: 0 },
+        },
+      ]);
+      const backend = new LocalBackend();
+      await backend.init();
+      (handle as typeof handle & { _backend: LocalBackend })._backend = backend;
     },
   },
 );

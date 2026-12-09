@@ -11,6 +11,7 @@ import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-brid
 import { extractFrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-facts.js';
 import { resolveFrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-resolver.js';
 import { composeFrameworkRoutePaths } from '../../src/core/ingestion/route-extractors/framework-route-paths.js';
+import type { FrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-types.js';
 
 function facts(source: string, filePath = 'server.ts') {
   const parser = new Parser();
@@ -242,6 +243,70 @@ function handler() {} function other() {}`);
       direct(express(), '/direct');
     `),
     ).toEqual(['POST /direct']);
+  });
+
+  it('invalidates a module binding written by a constructor assignment in a closure', () => {
+    expect(
+      urls(`import express from 'express';
+      let app = express(); function replace() { app = new Map(); }
+      app.get('/let-closure', handler);`),
+    ).toEqual([]);
+  });
+
+  it.each([
+    ['a default expression', '[target = app] = values;', ['GET /retained']],
+    ['a computed key', '({ [app]: target } = values);', ['GET /retained']],
+    ['a destructured property write', '({ get: app.get } = values);', []],
+  ])('invalidates only assignment targets in %s', (_shape, write, expected) => {
+    expect(
+      urls(`import express from 'express'; const app = express(); let target;
+      ${write} app.get('/retained', handler);`),
+    ).toEqual(expected);
+  });
+
+  it.each([
+    ['parenthesized', '(app) = new Map();'],
+    ['asserted', '(app as unknown) = new Map();'],
+    ['angle-bracket asserted', '(<any>app) = new Map();'],
+    ['non-null asserted', 'app! = new Map();'],
+  ])('invalidates a wrapped assignment target: %s', (_shape, write) => {
+    expect(
+      urls(`import express from 'express'; let app = express();
+      ${write} app.get('/not-http', handler);`),
+    ).toEqual([]);
+  });
+
+  it.each([
+    ['initialized var', 'app', 'var app = storage;', []],
+    ['initialized var with another default', 'app, other = 1', 'var app = storage;', []],
+    ['uninitialized var', 'app', 'var app;', ['GET /forwarded']],
+    [
+      'nested parameter write',
+      'app',
+      'function inner(app) { app = new Map(); }',
+      ['GET /forwarded'],
+    ],
+    // A parameter expression gives the body its own variable environment, which
+    // the scope model collapses, so inference declines a parameter that a body
+    // `var` redeclares (the documented boundary); runtime would keep its value.
+    ['nested destructuring default', 'app, { value = 1 }', 'var app;', []],
+    ['computed pattern key', 'app, { [key]: value }', 'var app;', []],
+    ['rest parameter alone', 'app, ...rest', 'var app;', ['GET /forwarded']],
+    ['loop var over the parameter', 'app', 'for (var app of values) {}', []],
+    ['body function overwrites parameter', 'app', 'function app() {}', []],
+    ['body function with default', 'app, other = 1', 'function app() {}', []],
+    [
+      'nested body declaration',
+      'app, other = 1',
+      'function inner() { var app = storage; }',
+      ['GET /forwarded'],
+    ],
+  ])('uses binding identity for helper forwarding: %s', (_shape, parameters, body, expected) => {
+    expect(
+      urls(`import express from 'express';
+      function mount(${parameters}) { ${body} app.get('/forwarded', handler); }
+      mount(express());`),
+    ).toEqual(expected);
   });
 
   it.each([
@@ -567,7 +632,8 @@ function handler() {} function other() {}`);
 
   it('bounds repeated star-barrel exploration while preserving unrelated routes', () => {
     const sources: Record<string, string> = {
-      'base.ts': `export const other = 1;`,
+      // Every level publishes `missing`, so only the step budget stops the 2^25 walk.
+      'base.ts': `import {Router} from 'express'; export const missing = Router();`,
       'server.ts': `import {missing} from './a24'; import express from 'express'; missing.get('/unknown', h); const app = express(); app.get('/safe', h);`,
     };
     for (let level = 0; level < 25; level++) {
@@ -581,6 +647,65 @@ function handler() {} function other() {}`);
     expect(
       resolve(sources).registrations.map((registration) => registration.route.routePath),
     ).toEqual(['/safe']);
+  });
+
+  // #3956 follow-up: star-export lookups use a per-file index, so a barrel's unrelated
+  // sources no longer spend the lookup budget or recurse without bound.
+  const emptyFacts = (filePath: string, starExports: string[] = []): FrameworkRouteFacts => ({
+    filePath,
+    bindings: [],
+    exports: [],
+    starExports,
+    invalidBindings: [],
+    mutations: [],
+    calls: [],
+    invocations: [],
+  });
+  const resolveFacts = (files: FrameworkRouteFacts[]) => {
+    const known = new Set(files.map((file) => file.filePath));
+    return resolveFrameworkRouteFacts(files, (from, specifier) => {
+      const target = `${path.posix.join(path.posix.dirname(from), specifier)}.ts`;
+      return known.has(target) ? [target] : [];
+    });
+  };
+
+  it('resolves a router behind a star barrel wider than the lookup step budget', () => {
+    const leaves = Array.from({ length: 10_500 }, (_, index) => emptyFacts(`leaf${index}.ts`));
+    const result = resolveFacts([
+      facts(
+        `import {Router} from 'express'; export const api = Router(); api.get('/items', h);`,
+        'router.ts',
+      ),
+      facts(
+        [
+          ...leaves.map(({ filePath }) => `export * from './${filePath.slice(0, -3)}';`),
+          `export * from './router';`,
+        ].join('\n'),
+        'barrel.ts',
+      ),
+      facts(
+        `import express from 'express'; import {api} from './barrel'; const app = express(); app.use('/v1', api);`,
+        'server.ts',
+      ),
+      ...leaves,
+    ]);
+    expect(composeFrameworkRoutePaths(result).map((route) => route.routePath)).toEqual([
+      '/v1/items',
+    ]);
+  });
+
+  it('keeps an export-* chain deeper than the resolver explores on the bounded walk', () => {
+    const chain = Array.from({ length: 5_000 }, (_, index) =>
+      emptyFacts(`c${index}.ts`, index + 1 < 5_000 ? [`./c${index + 1}`] : []),
+    );
+    const result = resolveFacts([
+      facts(
+        `import express from 'express'; import {api} from './c0'; const app = express(); app.use('/v1', api); app.get('/safe', h);`,
+        'server.ts',
+      ),
+      ...chain,
+    ]);
+    expect(composeFrameworkRoutePaths(result).map((route) => route.routePath)).toEqual(['/safe']);
   });
 
   it('round-trips compact facts through JSON with identical resolved output', () => {

@@ -3,13 +3,14 @@ import { createReadStream, createWriteStream, existsSync, constants as fsConstan
 import { createInterface } from 'readline';
 import { once } from 'events';
 import { finished } from 'stream/promises';
+import { setImmediate as yieldQueryRows } from 'node:timers/promises';
 import path from 'path';
 import lbug from '@ladybugdb/core';
 import { closeQueryResults } from './query-result-utils.js';
 import { chunk } from '../../lib/utils.js';
-import { warnIfQueryTextUnbounded } from './query-batch.js';
-import { escapeCypherString } from './cypher-escape.js';
-import { MODULE_MEMBERSHIP_REASON } from '../graph/edge-reasons.js';
+import { LBUG_QUERY_BATCH_SIZE, warnIfQueryTextUnbounded } from './query-batch.js';
+import { escapeCypherString } from 'gitnexus-shared';
+import { GLOBAL_NAME_FALLBACK_REASON, MODULE_MEMBERSHIP_REASON } from '../graph/edge-reasons.js';
 import { withConnLock } from './conn-lock.js';
 import { isWalDriverActive } from './wal-driver-state.js';
 import { KnowledgeGraph } from '../graph/types.js';
@@ -32,6 +33,7 @@ import {
 // measured figures live in #2802; they were environment-bound, this is not.
 import { streamAllCSVsToDisk, type StreamedCSVResult } from './csv-generator.js';
 import type { GraphEmitManifest } from './graph-emit-sink.js';
+import { getNodeTableColumnNames } from './node-table-layout.js';
 import type { PdgEmitManifest } from './pdg-emit-sink.js';
 import { PDG_EDGE_TYPES } from './pdg-emit-sink.js';
 import { getNodeLabel as deriveNodeLabel, type WriteStreamFactory } from './rel-pair-routing.js';
@@ -58,6 +60,7 @@ import { resolveFtsVersionPair } from './vendored-extension-path.js';
 import {
   classifyDeleteAllError,
   closeLbugConnection,
+  drainLbugResourceReleases,
   HANDLE_RELEASE_PROBE_ATTEMPTS,
   HANDLE_RELEASE_PROBE_DELAY_MS,
   isDbBusyError,
@@ -66,6 +69,8 @@ import {
   isWalCorruptionError,
   throwIfStorageVersionMismatch,
   bufferPoolExhaustionRemedy,
+  withReadBufferPoolRemedy,
+  withWritableRecoveryPoolContext,
   openLbugConnection,
   sleep,
   toNativeSafePath,
@@ -577,6 +582,7 @@ const refuseLargeWalQuarantine = async (
 const reopenReadOnlyAfterMissingShadow = async (
   dbPath: string,
   err: unknown,
+  resources: Pick<LbugInitOptions, 'bufferPoolBytes' | 'threads'> = {},
 ): Promise<LbugConnectionHandle> => {
   await refuseLargeWalQuarantine(dbPath, 'read-only', err);
   try {
@@ -589,7 +595,7 @@ const reopenReadOnlyAfterMissingShadow = async (
     throw new Error(renameFailureMessage(dbPath, renameErr));
   }
 
-  const reopened = await openLbugConnection(lbug, dbPath, { readOnly: true });
+  const reopened = await openLbugConnection(lbug, dbPath, { ...resources, readOnly: true });
   try {
     await queryAndDrain(reopened.conn, READ_ONLY_SHADOW_REPLAY_PROBE);
     return reopened;
@@ -623,6 +629,7 @@ const writableFtsCrashWalEvidence = async (
 const reopenWritableAfterMissingShadow = async (
   dbPath: string,
   err: unknown,
+  options: LbugInitOptions = {},
 ): Promise<LbugConnectionHandle> => {
   // Analyze writers may park a leftover in-place FTS abort WAL. Serve/embed
   // refuse first via assertReadOnlyFtsCrashSafe and must not pass this
@@ -643,12 +650,18 @@ const reopenWritableAfterMissingShadow = async (
     throw new Error(renameFailureMessage(dbPath, renameErr));
   }
 
-  return await openLbugConnection(lbug, dbPath);
+  return options.bufferPoolBytes !== undefined || options.threads !== undefined
+    ? await openLbugConnection(lbug, dbPath, {
+        bufferPoolBytes: options.bufferPoolBytes,
+        threads: options.threads,
+      })
+    : await openLbugConnection(lbug, dbPath);
 };
 
 const ensureReadOnlyConnectionUsable = async (
   dbPath: string,
   handle: LbugConnectionHandle,
+  resources: Pick<LbugInitOptions, 'bufferPoolBytes' | 'threads'> = {},
 ): Promise<LbugConnectionHandle> => {
   let shadowReplayErr: unknown;
   try {
@@ -657,7 +670,7 @@ const ensureReadOnlyConnectionUsable = async (
   } catch (err) {
     if (isMissingShadowSidecarError(err)) {
       await closeLbugConnection(handle);
-      return await reopenReadOnlyAfterMissingShadow(dbPath, err);
+      return await reopenReadOnlyAfterMissingShadow(dbPath, err, resources);
     }
     if (!isReadOnlyShadowReplayError(err) && !isReadOnlyCheckpointInProgressError(err)) {
       await closeLbugConnection(handle);
@@ -667,7 +680,7 @@ const ensureReadOnlyConnectionUsable = async (
   }
 
   await closeLbugConnection(handle);
-  return await recoverReadOnlyViaWritableOpen(dbPath, shadowReplayErr);
+  return await recoverReadOnlyViaWritableOpen(dbPath, shadowReplayErr, resources);
 };
 
 /**
@@ -687,10 +700,14 @@ const ensureReadOnlyConnectionUsable = async (
 const recoverReadOnlyViaWritableOpen = async (
   dbPath: string,
   triggeringErr: unknown,
+  resources: Pick<LbugInitOptions, 'bufferPoolBytes' | 'threads'> = {},
 ): Promise<LbugConnectionHandle> => {
   let writable: LbugConnectionHandle;
   try {
-    writable = await openLbugConnection(lbug, dbPath);
+    writable =
+      resources.bufferPoolBytes !== undefined || resources.threads !== undefined
+        ? await openLbugConnection(lbug, dbPath, resources)
+        : await openLbugConnection(lbug, dbPath);
   } catch (openErr) {
     const code = extractErrnoCode(openErr);
     if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') {
@@ -700,7 +717,7 @@ const recoverReadOnlyViaWritableOpen = async (
           ' or re-run `gitnexus analyze` on a writable filesystem to rebuild the index.',
       );
     }
-    throw openErr;
+    throw withWritableRecoveryPoolContext(openErr);
   }
   let missingShadowError: unknown;
   let probeSucceeded = false;
@@ -719,16 +736,16 @@ const recoverReadOnlyViaWritableOpen = async (
     if (!probeSucceeded && isMissingShadowSidecarError(err)) {
       missingShadowError = err;
     } else {
-      throw err;
+      throw withWritableRecoveryPoolContext(err);
     }
   } finally {
     await closeLbugConnection(writable);
   }
   if (missingShadowError) {
-    return await reopenReadOnlyAfterMissingShadow(dbPath, missingShadowError);
+    return await reopenReadOnlyAfterMissingShadow(dbPath, missingShadowError, resources);
   }
 
-  const reopened = await openLbugConnection(lbug, dbPath, { readOnly: true });
+  const reopened = await openLbugConnection(lbug, dbPath, { ...resources, readOnly: true });
   try {
     await queryAndDrain(reopened.conn, READ_ONLY_SHADOW_REPLAY_PROBE);
     return reopened;
@@ -801,8 +818,20 @@ const runSchemaCreationQueries = async (dbPath: string): Promise<unknown | null>
   return null;
 };
 
-export const initLbug = async (dbPath: string, options: { skipFts?: boolean } = {}) => {
-  return runWithSessionLock(() => ensureLbugInitialized(dbPath, options));
+export interface LbugInitOptions {
+  /** Open existing rows read-only; interrupted WAL recovery may reopen writable. */
+  readOnly?: boolean;
+  skipFts?: boolean;
+  bufferPoolBytes?: number;
+  threads?: number;
+}
+
+export const initLbug = async (dbPath: string, options: LbugInitOptions = {}) => {
+  return runWithSessionLock(async () => {
+    if (options.bufferPoolBytes !== undefined || options.threads !== undefined)
+      await drainLbugResourceReleases();
+    return ensureLbugInitialized(dbPath, options);
+  });
 };
 
 /**
@@ -833,7 +862,10 @@ export const withLbugDb = async <T>(
       // reopen cycle would only add 4-5s of tail latency without changing
       // the outcome (both layers consult the same isDbBusyError matcher).
       if (!isDbBusyError(err) || isOpenRetryExhausted(err) || attempt === DB_LOCK_RETRY_ATTEMPTS) {
-        throw err;
+        // Read-only opens here are hintless. Exhaustion in writable recovery
+        // or a separately reserved vector pool comes back marked so the
+        // reader-pool remedy is not attached.
+        throw readOnly ? withReadBufferPoolRemedy(err) : err;
       }
       // Close stale connection inside the session lock to prevent race conditions
       // with concurrent operations that might acquire the lock between cleanup steps
@@ -855,34 +887,54 @@ export const withLbugDb = async <T>(
 };
 
 let currentDbSkipFts = false;
+let currentDbBufferPoolBytes: number | undefined;
+let currentDbThreads: number | undefined;
+let nativeCloseUnverified = false;
 
 const ensureLbugInitialized = async (
   dbPath: string,
-  options: { readOnly?: boolean; skipFts?: boolean } = {},
+  options: LbugInitOptions & { readOnly?: boolean } = {},
 ) => {
   const readOnly = options.readOnly === true;
   const skipFts = options.skipFts === true;
   if (
+    options.bufferPoolBytes !== undefined &&
+    (!Number.isSafeInteger(options.bufferPoolBytes) ||
+      (options.bufferPoolBytes !== 0 && options.bufferPoolBytes < 8 * 1024 * 1024))
+  )
+    throw new Error(
+      'Explicit LadybugDB buffer pool must be zero (native default) or at least 8 MiB',
+    );
+  if (
+    options.threads !== undefined &&
+    (!Number.isSafeInteger(options.threads) || options.threads < 1)
+  )
+    throw new Error('Explicit LadybugDB thread allocation must be a positive integer');
+  if (
     conn &&
+    !nativeCloseUnverified &&
     currentDbPath === dbPath &&
     currentDbReadOnly === readOnly &&
-    currentDbSkipFts === skipFts
+    currentDbSkipFts === skipFts &&
+    currentDbBufferPoolBytes === options.bufferPoolBytes &&
+    currentDbThreads === options.threads
   ) {
     return { db, conn };
   }
-  await doInitLbug(dbPath, { readOnly, skipFts });
+  await doInitLbug(dbPath, { ...options, readOnly, skipFts });
   return { db, conn };
 };
 
 const doInitLbug = async (
   dbPath: string,
-  options: { readOnly?: boolean; skipFts?: boolean } = {},
+  options: LbugInitOptions & { readOnly?: boolean } = {},
 ) => {
   const readOnly = options.readOnly === true;
   const skipFts = options.skipFts === true;
   // Different database requested — close the old one first
-  if (conn || db) {
-    await safeClose();
+  const resourceBound = options.bufferPoolBytes !== undefined || options.threads !== undefined;
+  if (conn || db || nativeCloseUnverified || (resourceBound && currentDbPath)) {
+    await safeClose({ strict: resourceBound });
     currentDbPath = null;
     ftsLoaded = false;
     vectorExtensionLoaded = false;
@@ -898,6 +950,9 @@ const doInitLbug = async (
   // create databases and don't need the lock.
   // ---------------------------------------------------------------------------
   if (readOnly) {
+    const resources = resourceBound
+      ? { bufferPoolBytes: options.bufferPoolBytes, threads: options.threads }
+      : {};
     await assertReadOnlyFtsCrashSafe(dbPath);
     await preflightLbugSidecars(dbPath, {
       mode: 'read-only',
@@ -907,12 +962,15 @@ const doInitLbug = async (
 
     let usable: Awaited<ReturnType<typeof ensureReadOnlyConnectionUsable>>;
     try {
-      const opened = await openLbugConnection(lbug, dbPath, { readOnly: true });
+      const opened = await openLbugConnection(lbug, dbPath, {
+        readOnly: true,
+        ...resources,
+      });
       // The storage-version check isn't necessarily enforced by the native
       // engine until the first real query runs (ensureReadOnlyConnectionUsable's
       // own probe query) — openLbugConnection alone can succeed on a
       // mismatched file. Wrap both.
-      usable = await ensureReadOnlyConnectionUsable(dbPath, opened);
+      usable = await ensureReadOnlyConnectionUsable(dbPath, opened, resources);
     } catch (err) {
       // An interrupted checkpoint can make the OPEN itself refuse read-only
       // ("Cannot open database in read-only mode while checkpoint is in
@@ -920,7 +978,7 @@ const doInitLbug = async (
       // then reopen read-only — the same self-heal the probe path applies.
       // Skip already-wrapped failures so we do not re-enter writable recovery.
       if (isReadOnlyCheckpointInProgressError(err) && !isReadOnlyRecoveryFailure(err)) {
-        usable = await recoverReadOnlyViaWritableOpen(dbPath, err);
+        usable = await recoverReadOnlyViaWritableOpen(dbPath, err, resources);
       } else {
         // Not retryable: the on-disk file's storage version doesn't change on
         // its own, so withLbugDb's retry loop (which only handles
@@ -1044,10 +1102,19 @@ const doInitLbug = async (
       });
 
       try {
-        const opened = await openLbugConnection(lbug, dbPath);
+        const opened = resourceBound
+          ? await openLbugConnection(lbug, dbPath, {
+              bufferPoolBytes: options.bufferPoolBytes,
+              threads: options.threads,
+            })
+          : await openLbugConnection(lbug, dbPath);
         db = opened.db;
         conn = opened.conn;
         currentDbReadOnly = false;
+        // Record the live allocation before schema work, so an initialization
+        // failure must also prove release before another native open.
+        currentDbBufferPoolBytes = options.bufferPoolBytes;
+        currentDbThreads = options.threads;
       } catch (err) {
         // Incremental analyze can hit a storage-version mismatch on construct
         // or (more often) on the first schema query below. Fail immediately
@@ -1065,7 +1132,7 @@ const doInitLbug = async (
     if (missingShadowError) {
       await safeClose();
       resetOpenConnectionState();
-      const reopened = await reopenWritableAfterMissingShadow(dbPath, missingShadowError);
+      const reopened = await reopenWritableAfterMissingShadow(dbPath, missingShadowError, options);
       db = reopened.db;
       conn = reopened.conn;
       currentDbReadOnly = false;
@@ -1093,6 +1160,8 @@ const doInitLbug = async (
   }
 
   currentDbSkipFts = skipFts;
+  currentDbBufferPoolBytes = options.bufferPoolBytes;
+  currentDbThreads = options.threads;
   currentDbPath = dbPath;
   return { db, conn };
 };
@@ -1105,10 +1174,42 @@ const throwIfBufferPoolExhausted = (error: unknown, context?: string): void => {
   if (remedy) throw new Error(`${context ?? message} ${remedy}`, { cause: error });
 };
 
+const FTS_INCONSISTENCY_SIGNATURE = /^Runtime exception: FTS index '[^']+' is inconsistent:/;
+
+const throwIfFtsIndexInconsistent = (error: unknown, context?: string): void => {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!FTS_INCONSISTENCY_SIGNATURE.test(message)) return;
+  throw new Error(
+    `${context ?? message} Run \`gitnexus analyze --force\` to rebuild the graph and FTS indexes. ` +
+      'FTS-only repair cannot restore rows from an interrupted graph write.',
+    { cause: error },
+  );
+};
+
+// LadybugDB 0.22 can deadlock while bulk-building a string primary-key index
+// for node COPY or the FTS term dictionary (LadybugDB/ladybug#1669). The caller
+// owns the connection lock until the operation drains and the setting is restored.
+const withSingleExecutionThread = async (
+  c: lbug.Connection,
+  operation: () => Promise<void>,
+): Promise<void> => {
+  const [setting] = await readQueryRows(await c.query("CALL CURRENT_SETTING('threads') RETURN *"));
+  const previousThreads = Number(setting?.threads);
+  if (!Number.isSafeInteger(previousThreads) || previousThreads < 1) {
+    throw new Error('Cannot read the LadybugDB thread count before building a string index.');
+  }
+  c.setMaxNumThreadForExec(1);
+  try {
+    await operation();
+  } finally {
+    c.setMaxNumThreadForExec(previousThreads);
+  }
+};
+
 /**
  * Run a COPY, retrying once with IGNORE_ERRORS=true (which skips row-level
- * errors) on a non-resource first failure. Buffer exhaustion is fatal, including
- * retained retry warnings, and bypasses the recoverable-error callback. Log the
+ * errors) on a recoverable first failure. Buffer exhaustion and FTS inconsistency
+ * are fatal, including retained retry warnings, and bypass the row-error callback. Log the
  * original failure and native COPY/warning receipts even when the retry succeeds.
  * Node COPY requires every row; a skipped-node receipt is a failure. Call sites
  * retain their own message limits and relationship fallback policy.
@@ -1117,12 +1218,20 @@ const copyCsvWithRetry = async (
   targetConn: lbug.Connection,
   copyQuery: string,
   onError: (retryErr: unknown) => void,
-  expectedRows?: number,
+  nodeImport?: { expectedRows: number },
 ): Promise<void> => {
+  const expectedRows = nodeImport?.expectedRows;
+  const runAttempt = (operation: () => Promise<void>) => {
+    const run = nodeImport ? () => withSingleExecutionThread(targetConn, operation) : operation;
+    return isSharedSingletonConn(targetConn) ? withConnLock(run) : run();
+  };
   try {
-    await queryAndDrain(targetConn, copyQuery);
+    await runAttempt(async () => drainQueryResult(await targetConn.query(copyQuery)));
   } catch (firstError) {
     throwIfBufferPoolExhausted(firstError);
+    // FTS consistency failures describe the index, not a malformed CSV row.
+    // Skipping rows cannot repair it and can mask the native cause (#3958).
+    throwIfFtsIndexInconsistent(firstError);
     logger.warn(
       { err: firstError, copyQuery },
       'First COPY failure; retrying with IGNORE_ERRORS=true',
@@ -1172,6 +1281,10 @@ const copyCsvWithRetry = async (
           bufferPoolExhaustionRemedy(String(warning.message ?? '')),
         );
         if (resourceWarning) throw new Error(String(resourceWarning.message));
+        const ftsWarning = warnings.find((warning) =>
+          FTS_INCONSISTENCY_SIGNATURE.test(String(warning.message)),
+        );
+        if (ftsWarning) throw new Error(String(ftsWarning.message));
         if (expectedRows !== undefined && (copiedRows !== expectedRows || warnings.length > 0)) {
           throw new Error(
             `COPY retry skipped rows or could not verify a complete node load ` +
@@ -1179,12 +1292,13 @@ const copyCsvWithRetry = async (
           );
         }
       };
-      await (isSharedSingletonConn(targetConn) ? withConnLock(retry) : retry());
+      await runAttempt(retry);
     } catch (retryErr) {
       const firstMessage = firstError instanceof Error ? firstError.message : String(firstError);
       const retryMessage = retryErr instanceof Error ? retryErr.message : String(retryErr);
       const message = `COPY retry failed: ${retryMessage}; first failure: ${firstMessage}`;
       throwIfBufferPoolExhausted(retryErr, message);
+      throwIfFtsIndexInconsistent(retryErr, message);
       onError(
         new Error(message, {
           cause: retryErr,
@@ -1266,7 +1380,7 @@ const copyNodeCSVs = async (
         const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
         throw new Error(`COPY failed for ${table}: ${retryMsg.slice(0, 200)}`);
       },
-      rows,
+      { expectedRows: rows },
     );
   }
 };
@@ -1492,7 +1606,7 @@ export const loadGraphToLbug = async (
       // COPY, matching the node COPY above — one captured reference for the whole
       // bulk load (#2264 review P3). Same object during analyze (`conn` is only
       // reassigned at open/close under the session lock, never mid-load), so the
-      // queryAndDrain `targetConn === conn` lock gate still engages.
+      // COPY takes the singleton connection lock.
       await copyCsvWithRetry(writeConn, copyQuery, (retryErr) => {
         const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
         warnings.push(`${fromLabel}->${toLabel} (${rows} edges): ${retryMsg.slice(0, 80)}`);
@@ -1712,6 +1826,10 @@ const TABLES_WITH_EXPORTED = new Set<string>([
 
 export const getCopyQuery = (table: NodeTableName, filePath: string): string => {
   const t = escapeTableName(table);
+  const layoutColumns = getNodeTableColumnNames(table);
+  if (layoutColumns) {
+    return `COPY ${t}(${layoutColumns.join(', ')}) FROM "${filePath}" ${COPY_CSV_OPTS}`;
+  }
   if (table === 'File') {
     return `COPY ${t}(id, name, filePath, content) FROM "${filePath}" ${COPY_CSV_OPTS}`;
   }
@@ -1728,7 +1846,7 @@ export const getCopyQuery = (table: NodeTableName, filePath: string): string => 
     return `COPY ${t}(id, name, filePath, startLine, endLine, level, content, description) FROM "${filePath}" ${COPY_CSV_OPTS}`;
   }
   if (table === 'Route') {
-    return `COPY ${t}(id, name, filePath, responseKeys, errorKeys, middleware, method, handlerSymbolId, runtimeConfirmed, runtimeSource, runtimeStatus) FROM "${filePath}" ${COPY_CSV_OPTS}`;
+    return `COPY ${t}(id, name, filePath, responseKeys, errorKeys, middleware, method, handlerSymbolId, runtimeConfirmed, runtimeSource, runtimeStatus, unverifiedConsumers) FROM "${filePath}" ${COPY_CSV_OPTS}`;
   }
   if (table === 'Tool') {
     return `COPY ${t}(id, name, filePath, description) FROM "${filePath}" ${COPY_CSV_OPTS}`;
@@ -1748,14 +1866,8 @@ export const getCopyQuery = (table: NodeTableName, filePath: string): string => 
   if (table === 'Method') {
     return `COPY ${t}(id, name, filePath, startLine, endLine, isExported, content, description, parameterCount, returnType) FROM "${filePath}" ${COPY_CSV_OPTS}`;
   }
-  if (table === 'Function') {
-    return `COPY ${t}(id, name, filePath, startLine, endLine, isExported, content, description, convexEndpointFactory) FROM "${filePath}" ${COPY_CSV_OPTS}`;
-  }
   if (table === 'Property') {
     return `COPY ${t}(id, name, filePath, startLine, endLine, content, description, declaredType, isDetail) FROM "${filePath}" ${COPY_CSV_OPTS}`;
-  }
-  if (table === 'Const') {
-    return `COPY ${t}(id, name, filePath, startLine, endLine, content, description, convexEndpointFactory) FROM "${filePath}" ${COPY_CSV_OPTS}`;
   }
   // TypeScript/JS code element tables have isExported; multi-language tables do not
   if (TABLES_WITH_EXPORTED.has(table)) {
@@ -1954,6 +2066,57 @@ export const batchInsertNodesToLbug = async (
 // double-report the same query text (#2915).
 export const executeQuery = async (cypher: string): Promise<any[]> => {
   return await executePrepared(cypher, {});
+};
+
+/**
+ * Visit a single trusted, parameter-free query without retaining a JS row array.
+ * The visitor must be synchronous and must not issue another connection query.
+ * Keep the connection locked through yields and cursor close so a checkpoint
+ * cannot interleave with reading. Use direct execution: repeated prepared reads
+ * exhausted the native pool in the normal-GC identity scaling probe.
+ */
+export const forEachQueryRow = async (
+  cypher: string,
+  onRow: (row: any) => undefined,
+): Promise<void> => {
+  warnIfQueryTextUnbounded(cypher, 'forEachQueryRow', (message) => logger.warn(message));
+  const c = conn;
+  if (!c) throw new Error('LadybugDB not initialized. Call initLbug first.');
+
+  await withConnLock(async () => {
+    const queryResult = await c.query(cypher);
+    const results = Array.isArray(queryResult) ? queryResult : [queryResult];
+    let failed = false;
+    let failure: unknown;
+    try {
+      if (results.length !== 1 || !results[0]) {
+        throw new Error('forEachQueryRow requires exactly one query result');
+      }
+      const result = results[0];
+      let rows = 0;
+      while (result.hasNext()) {
+        const row = result.getNextSync();
+        if (row === null) throw new Error('Query cursor ended before its advertised next row');
+        onRow(row);
+        if (++rows % 1024 === 0) await yieldQueryRows();
+      }
+    } catch (error) {
+      failed = true;
+      failure = error;
+    } finally {
+      for (const result of results) {
+        try {
+          result?.close();
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            failure = error;
+          }
+        }
+      }
+    }
+    if (failed) throw failure;
+  });
 };
 
 export const streamQuery = async (
@@ -2221,7 +2384,10 @@ export const loadCachedEmbeddings = async (
           `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN e.nodeId AS nodeId, e.chunkIndex AS chunkIndex LIMIT 1`,
         );
         await readQueryRows(check);
-      } catch {
+      } catch (err) {
+        if (!isMissingColumnOrTableError(err instanceof Error ? err.message : String(err))) {
+          throw err;
+        }
         abortCachedEmbeddingsBuilder(builder);
         return emptyCachedEmbeddingsSnapshot();
       }
@@ -2347,7 +2513,9 @@ export const fetchExistingEmbeddingHashes = async (
  */
 export const flushWAL = async (): Promise<void> => {
   const c = conn;
-  if (!c) return;
+  // CHECKPOINT on a read-only connection can leave LadybugDB's checkpoint
+  // marker set even though the write is rejected, poisoning the next reader.
+  if (!c || currentDbReadOnly) return;
   try {
     await withConnLock(async () => {
       const checkpointResult = await c.query('CHECKPOINT');
@@ -2376,7 +2544,7 @@ export const flushWAL = async (): Promise<void> => {
  */
 export const tryFlushWAL = async (): Promise<boolean> => {
   const c = conn;
-  if (!c) return false;
+  if (!c || currentDbReadOnly) return false;
   // Runs on the periodic WAL-checkpoint driver. The lock makes this CHECKPOINT
   // wait for any in-flight COPY / writeback on the singleton connection instead
   // of executing concurrently with it (the `analyze --pdg` heap-corruption bug).
@@ -2397,7 +2565,13 @@ export const tryFlushWAL = async (): Promise<boolean> => {
  * @see flushWAL — CHECKPOINT-only (connection stays open)
  * @see closeLbug — safeClose + module state reset (full teardown)
  */
-export const safeClose = async (): Promise<void> => {
+export const safeClose = async (options: { strict?: boolean } = {}): Promise<void> => {
+  const strict =
+    options.strict === true ||
+    nativeCloseUnverified ||
+    currentDbBufferPoolBytes !== undefined ||
+    currentDbThreads !== undefined;
+  if (strict) nativeCloseUnverified = true;
   await flushWAL();
   // Capture before close — currentDbPath stays set so the Windows post-close
   // probe below knows which file to wait on.
@@ -2406,7 +2580,8 @@ export const safeClose = async (): Promise<void> => {
     try {
       // eslint-disable-next-line no-restricted-syntax -- sole authorised close site
       await conn.close();
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       /* best-effort */
     }
     conn = null;
@@ -2415,7 +2590,8 @@ export const safeClose = async (): Promise<void> => {
     try {
       // eslint-disable-next-line no-restricted-syntax -- sole authorised close site
       await db.close();
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       /* best-effort */
     }
     db = null;
@@ -2428,6 +2604,7 @@ export const safeClose = async (): Promise<void> => {
   if (process.platform === 'win32' && closingDbPath) {
     const released = await waitForWindowsHandleRelease(closingDbPath);
     if (!released) {
+      if (strict) throw new Error('LadybugDB native resource reservation has not been released');
       // Probe exhausted with a lock code still in flight. The next
       // openLbugConnection will absorb whatever residual lag remains, but
       // a chronic warning helps operators spot AV interference (Windows
@@ -2441,6 +2618,7 @@ export const safeClose = async (): Promise<void> => {
   if (closingDbPath) {
     await finalizeLbugSidecarsAfterClose(closingDbPath, { logger });
   }
+  nativeCloseUnverified = false;
 };
 
 /**
@@ -2476,13 +2654,24 @@ export const closeLbugBeforeExit = async (): Promise<void> => {
   // double-free.
 };
 
-export const closeLbug = async (): Promise<void> => {
-  await safeClose();
+export const closeLbug = async (options: { strict?: boolean } = {}): Promise<void> => {
+  await safeClose(options);
   currentDbPath = null;
+  currentDbBufferPoolBytes = undefined;
+  currentDbThreads = undefined;
   ftsLoaded = false;
   vectorExtensionLoaded = false;
   vectorIndexEnsured = false;
   ensuredFTSIndexes.clear();
+};
+
+/** A new analysis phase may reuse the prior phase's reservation only after its
+ * native handles are gone. Wait for session work; never close an active query. */
+export const drainAnalysisNativeResources = async (): Promise<void> => {
+  await runWithSessionLock(async () => {
+    if (conn || db || nativeCloseUnverified) await closeLbug({ strict: true });
+    await drainLbugResourceReleases();
+  });
 };
 
 /**
@@ -3239,20 +3428,31 @@ const deleteAllRelationshipsOfType = async (
   duplicateNoun: string,
   exactReasons?: readonly string[],
 ): Promise<{ edgesDeleted: number }> => {
+  const reasonFilter =
+    exactReasons === undefined || exactReasons.length === 0
+      ? ''
+      : ` AND (${exactReasons
+          .map((reason) => `r.reason = '${escapeCypherString(reason)}'`)
+          .join(' OR ')})`;
+  return deleteRelationshipsWhere(
+    `r.type = '${escapeCypherString(relType)}'${reasonFilter}`,
+    relType,
+    logTag,
+    duplicateNoun,
+  );
+};
+
+const deleteRelationshipsWhere = async (
+  predicate: string,
+  edgeDescription: string,
+  logTag: string,
+  duplicateNoun: string,
+): Promise<{ edgesDeleted: number }> => {
   const c = conn;
-  if (!c) {
-    throw new Error('LadybugDB not initialized. Call initLbug first.');
-  }
+  if (!c) throw new Error('LadybugDB not initialized. Call initLbug first.');
   return withConnLock(async () => {
     let edgesDeleted = 0;
     let countResult: lbug.QueryResult | lbug.QueryResult[] | undefined;
-    const reasonFilter =
-      exactReasons === undefined || exactReasons.length === 0
-        ? ''
-        : ` AND (${exactReasons
-            .map((reason) => `r.reason = '${escapeCypherString(reason)}'`)
-            .join(' OR ')})`;
-    const predicate = `r.type = '${escapeCypherString(relType)}'${reasonFilter}`;
     try {
       countResult = await c.query(
         `MATCH ()-[r:CodeRelation]->() WHERE ${predicate} RETURN count(r) AS cnt`,
@@ -3283,7 +3483,7 @@ const deleteAllRelationshipsOfType = async (
       }
       if (countResult) await closeQueryResults(countResult);
       throw new Error(
-        `[${logTag}] failed to clear existing ${relType} edges before incremental ` +
+        `[${logTag}] failed to clear existing ${edgeDescription} edges before incremental ` +
           `re-write (${msg}) — aborting to avoid ${duplicateNoun}; ` +
           `the next run will full-rebuild`,
       );
@@ -3464,6 +3664,39 @@ export const deleteSpringAutoConfigurationDeclarations = async (): Promise<{
     SPRING_AUTO_CONFIGURATION_REASONS,
   );
 
+type RouteConsumerCount = { id: string; count: number };
+
+async function updateRouteConsumerCountBatch(batch: readonly RouteConsumerCount[]): Promise<void> {
+  const [updated] = await executePrepared(
+    'UNWIND range(1, size($ids)) AS i WITH $ids[i] AS id, $counts[i] AS value ' +
+      'MATCH (r:Route {id: id}) SET r.unverifiedConsumers = value RETURN count(r) AS n',
+    { ids: batch.map((row) => row.id), counts: batch.map((row) => row.count) },
+  );
+  if (Number(updated?.n) !== batch.length) {
+    throw new Error('A stored Route disappeared while updating its consumer count');
+  }
+}
+
+/** A route count can change while all the other rows owned by its file stay current. */
+export async function updateRouteConsumerCounts(
+  changes: readonly RouteConsumerCount[],
+): Promise<void> {
+  let completed = Promise.resolve();
+  for (const batch of chunk(changes, LBUG_QUERY_BATCH_SIZE)) {
+    completed = completed.then(() => updateRouteConsumerCountBatch(batch));
+  }
+  await completed;
+}
+
+/** These edge sets are always recomputed together. Scan CodeRelation once. */
+export const deleteGlobalResolutionEdges = () =>
+  deleteRelationshipsWhere(
+    `r.type IN ['INJECTS', 'ADVISED_BY', 'FETCHES'] OR (r.type = 'CALLS' AND r.reason = '${GLOBAL_NAME_FALLBACK_REASON}')`,
+    'global resolution',
+    'incremental',
+    'duplicate resolution edges',
+  );
+
 /**
  * Drop synthetic source-unavailable auto-configuration Class nodes before
  * incremental writeback. The fresh full graph re-emits every still-needed
@@ -3597,7 +3830,8 @@ export const createFTSIndex = async (
   properties: string[],
   stemmer: string = DEFAULT_FTS_STEMMER,
 ): Promise<void> => {
-  if (!conn) {
+  const c = conn;
+  if (!c) {
     throw new Error('LadybugDB not initialized. Call initLbug first.');
   }
 
@@ -3615,7 +3849,9 @@ export const createFTSIndex = async (
   const query = `CALL CREATE_FTS_INDEX('${tableName}', '${indexName}', [${propList}], stemmer := '${stemmer}')`;
 
   try {
-    await queryAndDrain(conn, query);
+    await withConnLock(() =>
+      withSingleExecutionThread(c, async () => drainQueryResult(await c.query(query))),
+    );
     ensuredFTSIndexes.add(key);
   } catch (e: any) {
     if (e.message?.includes('already exists')) {
@@ -4104,7 +4340,7 @@ export const queryFTS = async (
  * lookup miss), so this returns false for it. Anchored to the START of the
  * message (not a bare substring search): every probed LadybugDB error leads
  * with its exception class, and anchoring means a future message that merely
- * mentions "Binder exception" or "Catalog exception" further in in the body
+ * mentions "Binder exception" or "Catalog exception" further in the body
  * of an otherwise-genuine failure can't be misclassified as benign. Pure
  * string logic so it is unit-testable without a native LadybugDB connection.
  */

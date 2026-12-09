@@ -23,6 +23,12 @@ const MUTATING_TOOLS = new Set(['rename', 'group_sync']);
 const OPEN_WORLD_READ_ONLY_TOOLS = new Set(['query']);
 
 describe('GITNEXUS_TOOLS', () => {
+  it('keeps the complete tool catalog below 70 KB of recurring agent context', () => {
+    // Every exposed tool is sent before the agent chooses one. This is a byte
+    // budget, not a tokenizer estimate or a claim about end-to-end dollar cost.
+    expect(Buffer.byteLength(JSON.stringify(GITNEXUS_TOOLS), 'utf8')).toBeLessThanOrEqual(70_000);
+  });
+
   it('exports all tools (8 base + 1 explain + 1 pdg_query + 3 route/tool/shape + 1 api_impact + 1 trace + 2 group + read_file + grep)', () => {
     expect(GITNEXUS_TOOLS).toHaveLength(19);
   });
@@ -165,9 +171,10 @@ describe('GITNEXUS_TOOLS', () => {
     const queryTool = GITNEXUS_TOOLS.find((t) => t.name === 'query')!;
     const description = queryTool.inputSchema.properties.include_content.description;
     expect(description).toContain('Include source text retained for matching symbols');
-    expect(description).toContain(
-      'Content is sent once per symbol id, on its first process_symbols row; context({uid: "<id>", include_content: true}) returns it for any row.',
-    );
+    expect(description).toContain('once per (repository, symbol id), on its first surviving row');
+    expect(description).toContain('context({uid: "<id>", include_content: true})');
+    expect(description).toContain('in array mode add repo: "<row._repo>"');
+    expect(description).toContain('across the whole response');
   });
 
   it('query tool requires "search_query" parameter (renamed from "query" for #2175)', () => {
@@ -286,6 +293,13 @@ describe('GITNEXUS_TOOLS', () => {
     expect(renameTool.inputSchema.required).toContain('new_name');
   });
 
+  it('trace advertises how to interpret an incomplete single-repo search', () => {
+    const description = GITNEXUS_TOOLS.find((t) => t.name === 'trace')?.description;
+    expect(description).toMatch(/single-repo[^.]*no_path[^.]*furthest[^.]*null/i);
+    expect(description).toMatch(/truncated[^.]*maxDepth[^.]*traversal cap/i);
+    expect(description).not.toMatch(/where the chain breaks/i);
+  });
+
   it('trace tool advertises cross-repo @group support plus pdg/crossDepth flags (U3)', () => {
     const traceTool = GITNEXUS_TOOLS.find((t) => t.name === 'trace')!;
     const props = traceTool.inputSchema.properties as Record<
@@ -345,7 +359,16 @@ describe('GITNEXUS_TOOLS', () => {
       if (tool.name === 'list_repos') continue;
       if (GROUP_TOOLS.has(tool.name)) continue;
       expect(tool.inputSchema.properties.repo).toBeDefined();
-      expect(tool.inputSchema.properties.repo.type).toBe('string');
+      if (tool.name === 'query') {
+        expect(tool.inputSchema.properties.repo).toMatchObject({
+          type: ['string', 'array'],
+          items: { type: 'string', minLength: 1 },
+          minItems: 1,
+          maxItems: 10,
+        });
+      } else {
+        expect(tool.inputSchema.properties.repo.type).toBe('string');
+      }
       expect(tool.inputSchema.required).not.toContain('repo');
     }
   });
@@ -489,7 +512,14 @@ describe('GITNEXUS_TOOLS', () => {
       'sources read inside inline callbacks and returned handlers can flow through helper functions',
     );
     expect(d.toLowerCase()).toContain('property/field');
-    expect(d.toLowerCase()).toContain('guard-style');
+    expect(d.toLowerCase()).toContain(
+      'modeled guards can refine unchanged primitive-string values',
+    );
+    expect(d.toLowerCase()).toContain('imported and wrapper validators');
+    expect(d.toLowerCase()).toContain(
+      'unsupported predicates or sink uses remain conservative findings',
+    );
+    expect(d.toLowerCase()).toContain('declared string types are analysis assumptions');
     expect(d.toLowerCase()).toContain('cross-function');
     expect(d.toLowerCase()).toContain('commonjs');
     expect(d.toLowerCase()).toContain('exception');

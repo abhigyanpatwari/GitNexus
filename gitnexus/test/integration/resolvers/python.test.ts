@@ -5,6 +5,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import path from 'path';
 import fs from 'node:fs';
 import os from 'node:os';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 import {
   FIXTURES,
   CROSS_FILE_FIXTURES,
@@ -14,6 +15,7 @@ import {
   getNodesByLabelFull,
   edgeSet,
   runPipelineFromRepo,
+  useFixture,
   writeFixtureRepo,
   type PipelineResult,
 } from './helpers.js';
@@ -173,7 +175,11 @@ describe('Python global nested declarations bind at module scope (#3502)', () =>
     );
     expect(
       calls.map((edge) => `${edge.targetFilePath}:${edge.targetLabel}:${edge.target}`).sort(),
-    ).toEqual(['main.py:Function:class_target', 'main.py:Method:class_ping']);
+    ).toEqual([
+      'main.py:Class:ClassTarget',
+      'main.py:Function:class_target',
+      'main.py:Method:class_ping',
+    ]);
     expect(getNodesByLabel(result, 'Method')).not.toContain('class_target');
     const definition = getNodesByLabelFull(result, 'Function').find(
       (node) => node.name === 'class_target',
@@ -705,6 +711,70 @@ def boot():
       (c) => c.target === 'path' && c.targetFilePath === 'vendor/django/urls.py',
     );
     expect(stray).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// src layout (#3949): `tests/` and `scripts/` import the package that lives
+// under `src/`, as pytest and setuptools put `src/` on the import path.
+// ---------------------------------------------------------------------------
+
+describe('Python src layout: dotted imports from tests/ and scripts/ resolve into src/', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-src-layout-'));
+    writeFixtureRepo(repoDir, {
+      'src/mypkg/__init__.py': '',
+      'src/mypkg/core.py': `def compute(x):
+    return x * 2
+`,
+      'src/mypkg/inside.py': `from mypkg.core import compute
+
+def use_inside():
+    return compute(1)
+`,
+      'tests/test_core.py': `from mypkg.core import compute
+
+def test_compute():
+    assert compute(2) == 4
+`,
+      'scripts/run.py': `import sys
+sys.path.insert(0, "src")
+from mypkg.core import compute
+
+def main():
+    print(compute(3))
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it.each([
+    { importer: 'src/mypkg/inside.py' },
+    { importer: 'tests/test_core.py' },
+    { importer: 'scripts/run.py' },
+  ])('emits IMPORTS $importer → src/mypkg/core.py', ({ importer }) => {
+    const edge = getRelationships(result, 'IMPORTS').find(
+      (i) => i.sourceFilePath === importer && i.targetFilePath === 'src/mypkg/core.py',
+    );
+    expect(edge).toBeDefined();
+  });
+
+  it.each([
+    { caller: 'use_inside', file: 'src/mypkg/inside.py' },
+    { caller: 'test_compute', file: 'tests/test_core.py' },
+    { caller: 'main', file: 'scripts/run.py' },
+  ])('emits CALLS $caller → compute in src/mypkg/core.py', ({ caller, file }) => {
+    const targets = getRelationships(result, 'CALLS')
+      .filter((c) => c.source === caller && c.sourceFilePath === file && c.target === 'compute')
+      .map((c) => c.targetFilePath);
+    expect(targets).toEqual(['src/mypkg/core.py']);
   });
 });
 
@@ -1428,6 +1498,195 @@ describe('Python constructor-call resolution', () => {
     expect(saveCall).toBeDefined();
     expect(saveCall!.source).toBe('process');
     expect(saveCall!.targetFilePath).toBe('models.py');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #3950: a bare call naming exactly one class (`Plain(1)`) constructs it and
+// links to the Class node. A callable of the same name still wins; a name
+// with no class binding or two class bindings emits nothing new.
+// ---------------------------------------------------------------------------
+
+describe('Python bare class call links to the Class (#3950)', () => {
+  const run = useFixture('python-bare-class-call', {
+    'models.py': `from dataclasses import dataclass
+
+
+class Plain:
+    def __init__(self, x):
+        self.x = x
+
+
+@dataclass
+class Point:
+    x: int
+
+
+class Base:
+    def __init__(self, x):
+        self.x = x
+
+
+class Child(Base):
+    pass
+
+
+def build_local():
+    return Plain(2)
+`,
+    'core.py': `from models import Plain, Point
+
+
+def helper():
+    return 1
+
+
+def use_helper():
+    return helper()
+
+
+def make_plain():
+    return Plain(1)
+
+
+def make_point():
+    return Point(1)
+`,
+    'aliased.py': `from models import Plain as P
+
+
+def make_aliased():
+    return P(1)
+`,
+    'inherit.py': `from models import Child
+
+
+def make_child():
+    return Child(1)
+`,
+    'later.py': `def make_later():
+    return Later()
+
+
+class Later:
+    pass
+
+
+def make_nested():
+    class Inner:
+        pass
+
+    return Inner()
+`,
+    'errors.py': `class MyError(Exception):
+    pass
+
+
+def fail_local():
+    raise MyError()
+
+
+def fail_builtin():
+    raise ValueError()
+
+
+class Factory:
+    @classmethod
+    def create(cls):
+        return cls()
+`,
+    'shadow.py': `from models import Plain
+
+
+def Plain(x):
+    return x
+
+
+def make_shadowed():
+    return Plain(1)
+`,
+    'fast.py': `class Codec:
+    pass
+`,
+    'slow.py': `class Codec:
+    pass
+`,
+    'conditional.py': `try:
+    from fast import Codec
+except ImportError:
+    from slow import Codec
+
+
+def make_codec():
+    return Codec()
+`,
+    'qualified.py': `import models
+
+
+def make_qualified():
+    return models.Plain(4)
+`,
+    'module_level.py': `from models import Plain
+
+INSTANCE = Plain(5)
+`,
+    'star_classes.py': `class Shadowed:
+    pass
+`,
+    'star_values.py': `Shadowed = 1
+`,
+    'star_shadow.py': `from star_classes import *
+from star_values import *
+
+
+def make_star_shadowed():
+    return Shadowed(1)
+`,
+  });
+
+  it.each([
+    { caller: 'build_local', file: 'models.py', targets: ['Class:models.py:Plain:local-call'] },
+    { caller: 'make_plain', file: 'core.py', targets: ['Class:models.py:Plain:import-resolved'] },
+    { caller: 'make_point', file: 'core.py', targets: ['Class:models.py:Point:import-resolved'] },
+    { caller: 'use_helper', file: 'core.py', targets: ['Function:core.py:helper:local-call'] },
+    {
+      caller: 'make_aliased',
+      file: 'aliased.py',
+      targets: ['Class:models.py:Plain:import-resolved'],
+    },
+    {
+      caller: 'make_child',
+      file: 'inherit.py',
+      targets: ['Class:models.py:Child:import-resolved'],
+    },
+    { caller: 'make_later', file: 'later.py', targets: ['Class:later.py:Later:local-call'] },
+    { caller: 'make_nested', file: 'later.py', targets: ['Class:later.py:Inner:local-call'] },
+    { caller: 'fail_local', file: 'errors.py', targets: ['Class:errors.py:MyError:local-call'] },
+    { caller: 'fail_builtin', file: 'errors.py', targets: [] },
+    { caller: 'create', file: 'errors.py', targets: [] },
+    {
+      caller: 'make_shadowed',
+      file: 'shadow.py',
+      targets: ['Function:shadow.py:Plain:local-call'],
+    },
+    { caller: 'make_codec', file: 'conditional.py', targets: [] },
+    { caller: 'make_star_shadowed', file: 'star_shadow.py', targets: [] },
+    {
+      caller: 'make_qualified',
+      file: 'qualified.py',
+      targets: ['Class:models.py:Plain:import-resolved'],
+    },
+    {
+      caller: 'module_level.py',
+      file: 'module_level.py',
+      targets: ['Class:models.py:Plain:import-resolved'],
+    },
+  ])('links $caller only to its expected call targets', ({ caller, file, targets }) => {
+    const actual = getRelationships(run(), 'CALLS')
+      .filter((c) => c.source === caller && c.sourceFilePath === file)
+      .map((c) => `${c.targetLabel}:${c.targetFilePath}:${c.target}:${c.rel.reason}`)
+      .sort();
+    expect(actual).toEqual(targets);
   });
 });
 
@@ -2537,6 +2796,209 @@ describe('Python nullable assignment result types (#3498)', () => {
   );
 });
 
+describe('Python module-qualified factory result types (#3498)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'python-module-factory-return'),
+      () => {},
+    );
+  }, 60000);
+
+  const methodCalls = (source: string) =>
+    getRelationships(result, 'CALLS')
+      .filter((edge) => edge.source === source && edge.target === 'm')
+      .map((edge) => edge.rel.targetId);
+
+  it.each(['alias_call', 'module_call', 'inline_alias', 'class_through_alias'])(
+    'resolves %s to C.m',
+    (source) => {
+      expect(methodCalls(source)).toEqual(['Method:mod.py:C.m#0']);
+    },
+  );
+
+  it.each(['shadowed_namespace', 'untyped_alias', 'untyped_inline', 'untyped_named'])(
+    'does not guess a receiver type for %s',
+    (source) => {
+      expect(methodCalls(source)).toEqual([]);
+    },
+  );
+
+  it('records the untyped receivers as dropped sites instead of an exact miss', () => {
+    const dropped = getResolutionOutcomes(result)
+      .filter((outcome) => outcome.kind === 'suppressed')
+      .filter(
+        (outcome) => outcome.reason === 'receiver-unresolved' && outcome.filePath === 'callers.py',
+      )
+      .map((outcome) => `${outcome.range.startLine}:${outcome.name}`)
+      .sort();
+    expect(dropped).toEqual(['27:make', '33:m', '37:m', '42:m']);
+  });
+});
+
+// #3498: two shapes where the namespace's module is not the module that owns
+// the return annotation. `import pkg.b` binds `pkg` but targets `pkg/b.py`, and
+// `-> models.Order` is spelled against the producer's own `models` import, not
+// the caller's. Both fail closed (no edge, a recorded drop) instead of
+// borrowing the wrong class.
+describe('Python namespace factory results that name another module (#3498)', () => {
+  let result: PipelineResult;
+  let repoDir: string;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-namespace-factory-'));
+    writeFixtureRepo(repoDir, {
+      'pkg/__init__.py': `class C1:
+    def m(self):
+        return 1
+
+
+def make() -> C1:
+    return C1()
+`,
+      'pkg/b.py': `class C2:
+    def m(self):
+        return 2
+
+
+def make() -> C2:
+    return C2()
+`,
+      'callers.py': `import pkg.b
+
+
+def submodule_import():
+    x = pkg.make()
+    return x.m()
+
+
+def submodule_import_inline():
+    return pkg.make().m()
+`,
+      'shop/__init__.py': '',
+      'shop/models.py': `class Order:
+    def save(self):
+        return 1
+`,
+      'shop/service.py': `from . import models
+
+
+def get_order() -> models.Order:
+    return models.Order()
+`,
+      'billing/__init__.py': '',
+      'billing/models.py': `class Order:
+    def save(self):
+        return 2
+`,
+      'billing/views.py': `from . import models
+import shop.service as svc
+
+
+def producer_spelled_return():
+    order = svc.get_order()
+    return order.save()
+
+
+def local_order():
+    order = models.Order()
+    return order.save()
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it.each([
+    { source: 'submodule_import', member: 'm', targets: [] },
+    { source: 'submodule_import_inline', member: 'm', targets: [] },
+    { source: 'producer_spelled_return', member: 'save', targets: [] },
+    {
+      source: 'local_order',
+      member: 'save',
+      targets: ['Method:billing/models.py:Order.save#0'],
+    },
+  ])('resolves $member called from $source to $targets', ({ source, member, targets }) => {
+    expect(
+      getRelationships(result, 'CALLS')
+        .filter((edge) => edge.source === source && edge.target === member)
+        .map((edge) => edge.rel.targetId),
+    ).toEqual(targets);
+  });
+
+  it('records the undecided receivers as dropped sites', () => {
+    const dropped = getResolutionOutcomes(result)
+      .filter((outcome) => outcome.kind === 'suppressed')
+      .filter((outcome) => outcome.reason === 'receiver-unresolved')
+      .map((outcome) => `${outcome.filePath}:${outcome.range.startLine}:${outcome.name}`)
+      .sort();
+    expect(dropped).toEqual(['billing/views.py:7:save', 'callers.py:10:m', 'callers.py:6:m']);
+  });
+});
+
+// #3498: the namespace lookup also runs in Phase 4, after the out-of-core seal
+// has made `scopeTree.byId` throw. A partition whose namespace calls are all
+// inline warms nothing before the seal, so the lookup must never need that walk.
+// The seal is a memory optimization: the edges must match an in-memory run.
+describe('Python inline namespace factory under the out-of-core scope seal (#3498)', () => {
+  let inMemory: PipelineResult;
+  let sealed: PipelineResult;
+  let repoDir: string;
+  let storeDir: string;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-sealed-factory-'));
+    storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-sealed-store-'));
+    writeFixtureRepo(repoDir, {
+      'mod.py': `class C:
+    def m(self):
+        return 1
+
+
+def make() -> C:
+    return C()
+`,
+      'callers.py': `import mod as rp
+
+
+def inline_alias():
+    return rp.make().m()
+`,
+    });
+    inMemory = await runPipelineFromRepo(repoDir, () => {});
+    const prev = process.env.GITNEXUS_DISK_SCOPE_INDEX;
+    process.env.GITNEXUS_DISK_SCOPE_INDEX = '1';
+    try {
+      sealed = await runPipelineFromRepo(repoDir, () => {}, { parsedFileStorePath: storeDir });
+    } finally {
+      if (prev === undefined) delete process.env.GITNEXUS_DISK_SCOPE_INDEX;
+      else process.env.GITNEXUS_DISK_SCOPE_INDEX = prev;
+    }
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+    if (storeDir !== undefined) fs.rmSync(storeDir, { recursive: true, force: true });
+  });
+
+  const callEdges = (result: PipelineResult): string[] =>
+    getRelationships(result, 'CALLS')
+      .map((edge) => `${edge.source} -> ${edge.rel.targetId}`)
+      .sort();
+
+  it('resolves the inline call under the seal', () => {
+    expect(callEdges(sealed)).toContain('inline_alias -> Method:mod.py:C.m#0');
+  });
+
+  it('emits the same CALLS edges as the in-memory run', () => {
+    expect(callEdges(sealed)).toEqual(callEdges(inMemory));
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Issue #289: static/classmethod classes must have HAS_METHOD edges
 // ---------------------------------------------------------------------------
@@ -2611,6 +3073,449 @@ describe('Python static/classmethod class resolution (issue #289)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Union receiver: server: AsyncServer | SyncServer; server.enrich()
+// A union names no single class. The call binds only when every arm reaches
+// the same declaration of the member (both inherit ServerBase.enrich).
+// ---------------------------------------------------------------------------
+
+describe('Python union receiver resolution', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'python-union-receiver'), () => {});
+  }, 60000);
+
+  const callsFrom = (source: string) =>
+    getRelationships(result, 'CALLS').filter((c) => c.source === source);
+
+  it.each([
+    'param_shared',
+    'param_typing_union',
+    'param_qualified_typing_union',
+    'param_nullable_union',
+    'param_qualified_arms',
+    'param_quoted_union',
+    'field_shared',
+    'field_qualified_arms',
+    'param_optional_union',
+    'param_combining_mark',
+  ])('binds %s to the one declaration both arms inherit', (source) => {
+    const calls = callsFrom(source);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].target).toBe('enrich');
+    expect(calls[0].targetFilePath).toBe('servers.py');
+    expect(calls[0].rel.targetId).toContain('ServerBase.enrich');
+  });
+
+  it.each(['param_overridden', 'field_overridden'])(
+    'leaves %s unbound when each arm declares the member itself',
+    (source) => {
+      expect(callsFrom(source)).toEqual([]);
+    },
+  );
+
+  // keywords.py: python3.13 runs every
+  // `binds_*` call (positional, keyword, keyword-only, defaults, *args, **kwargs)
+  // and raises TypeError for every `refused_*` call.
+  it('binds keyword and variadic calls the way the interpreter binds them', () => {
+    const linked = (name: string) => callsFrom(name).map((c) => c.rel.targetId);
+    const bound = Array.from({ length: 27 }, (_, i) => linked(`binds_${i}`));
+    expect(bound.filter((targets) => targets.length === 1)).toHaveLength(27);
+    expect(bound.flat().every((id) => id.includes('keywords.py:Base.m'))).toBe(true);
+    const refused = Array.from({ length: 36 }, (_, i) => linked(`refused_${i}`));
+    expect(refused.filter((targets) => targets.length === 0)).toHaveLength(36);
+  });
+
+  // python3.13: `x.first(k=1)` binds and `x.first(z=1)` raises TypeError, whatever
+  // the call chained after it passes.
+  it('keeps the keywords of each call in a chain apart', () => {
+    const first = (name: string) =>
+      callsFrom(name)
+        .map((c) => c.rel.targetId)
+        .filter((id) => id.includes('Chain.first'));
+    expect(first('binds_chain')).toHaveLength(1);
+    expect(first('refused_chain')).toEqual([]);
+  });
+
+  it('leaves the call unbound when the arms reach different declarations', () => {
+    expect(callsFrom('param_different_owners')).toEqual([]);
+  });
+
+  it('leaves the call unbound when an arm names no class in the program', () => {
+    expect(callsFrom('param_unknown_arm')).toEqual([]);
+  });
+
+  it('leaves a call on a container of the union unbound', () => {
+    expect(callsFrom('container_of_union')).toEqual([]);
+  });
+
+  it.each([
+    'param_quoted_arms',
+    'builtin_base',
+    'library_base',
+    'field_builtin',
+    'bad_arity',
+    'bad_keyword',
+    'nullable_dunder',
+    'abstract_call',
+    'replaced_call',
+    'overloaded_union',
+    'fake_union',
+    'fake_optional',
+    'shadowed_union',
+    'deferred_shadow',
+    'deferred_optional',
+    'private_member',
+    'redirected_member',
+    'replaced_typing',
+    'global_rebound_union',
+  ])('declines %s without a common callable implementation', (source) => {
+    expect(callsFrom(source)).toEqual([]);
+  });
+
+  it.each([
+    ['complete_mro', 'LocalFirst.get'],
+    ['explicit_owner', 'LocalFirst.get'],
+    ['common_static', 'Shared.static'],
+    ['typing_alias', 'Shared.go'],
+    ['module_alias', 'Shared.go'],
+    ['eager_union', 'Shared.go'],
+  ])('preserves %s dispatch to %s', (source, target) => {
+    expect(callsFrom(source).map((call) => call.rel.targetId)).toEqual([
+      expect.stringContaining(target),
+    ]);
+  });
+
+  it.each(['builtin_access', 'field_access', 'property_access', 'method_access'])(
+    'keeps union inference confined to calls in %s',
+    (source) => {
+      const accesses = getRelationships(result, 'ACCESSES').filter(
+        (edge) => edge.source === source,
+      );
+      expect(accesses.map((edge) => edge.rel.targetId)).not.toContainEqual(
+        expect.stringContaining('Shared.'),
+      );
+    },
+  );
+
+  describe('when the workspace provides typing.py', () => {
+    const run = useFixture('python-local-typing', {
+      'typing.py': 'Union = tuple\n',
+      'app.py': `from typing import Union
+
+class Shared:
+    def count(self, value): return 'Shared.count'
+class A(Shared): pass
+class B(Shared): pass
+
+def shadowed_typing(x: Union[A, B]): return x.count(2)
+`,
+    });
+
+    it('declines the project module constructor', () => {
+      const calls = getRelationships(run(), 'CALLS').filter(
+        (edge) => edge.source === 'shadowed_typing',
+      );
+      expect(calls).toEqual([]);
+    });
+  });
+
+  it('does not read a user generic named Union as typing.Union', () => {
+    const targets = callsFrom('local_generic_named_union').map((c) => c.rel.targetId);
+    expect(targets.filter((id) => id.includes('ServerBase.enrich'))).toEqual([]);
+  });
+});
+
+// python3.13 (every row run in all three annotation positions): `from typing import
+// Union` followed by any other binding of
+// `Union` at module level leaves the replacement in the name, and an annotation
+// evaluated afterwards (deferred by quotes or `from __future__ import
+// annotations`, or run later from a function) reads it; an annotation evaluated
+// before the rebinding (def time, module level) still reads typing.Union.
+describe('Python union receiver after a module-level rebinding of the constructor', () => {
+  const REBINDINGS: ReadonlyArray<readonly [string, string]> = [
+    ['assignment', 'Union = tuple'],
+    ['def', 'def Union(): pass'],
+    ['class', 'class Union: pass'],
+    ['import as', 'from collections import OrderedDict as Union'],
+    ['del', 'del Union'],
+    ['augmented assignment', 'Union |= tuple'],
+    ['annotated assignment', 'Union: type = tuple'],
+    ['for target', 'for Union in (tuple,): pass'],
+    // `open("f")` raises before it binds, which leaves typing.Union in place.
+    ['with target', 'import contextlib\nwith contextlib.nullcontext(tuple) as Union: pass'],
+    // The handler must run for the name to be bound: python3.13 binds `Union` to the
+    // exception and deletes it when the handler ends, so the annotation raises NameError.
+    ['except target', 'try:\n    raise ValueError\nexcept ValueError as Union:\n    pass'],
+    ['walrus', '(Union := tuple)'],
+  ];
+  const BODY = `class Base:
+    def go(self): return 1
+class A(Base): pass
+class B(Base): pass
+class Decoy:
+    def go(self): return 2
+`;
+  const files: Record<string, string> = {
+    'eager_before.py': `from typing import Union\n${BODY}\ndef probe(x: Union[A, B]): return x.go()\n\nUnion = tuple\n`,
+  };
+  for (const [index, [, source]] of REBINDINGS.entries()) {
+    files[`before_${index}.py`] =
+      `from typing import Union\n${BODY}\n${source}\n\ndef probe(x: Union[A, B]): return x.go()\n`;
+    files[`quoted_${index}.py`] =
+      `from typing import Union\n${BODY}\ndef probe(x: "Union[A, B]"): return x.go()\n\n${source}\n`;
+    files[`nested_${index}.py`] =
+      `from typing import Union\n${BODY}\ndef outer():\n    def probe(x: Union[A, B]): return x.go()\n    return probe\n\n${source}\n`;
+  }
+  const run = useFixture('python-union-rebound', files);
+  const targets = (file: string): string[] =>
+    getRelationships(run(), 'CALLS')
+      .filter((c) => c.source === 'probe' && c.rel.sourceId.includes(file))
+      .map((c) => c.rel.targetId);
+
+  it('keeps the union for an annotation evaluated before the rebinding', () => {
+    expect(targets('eager_before.py')).toEqual(['Method:eager_before.py:Base.go#0']);
+  });
+
+  it.each(REBINDINGS.map(([label], index) => [label, index] as const))(
+    'declines the union after a rebinding by %s (eager, deferred and nested annotations)',
+    (_label, index) => {
+      expect(targets(`before_${index}.py`)).toEqual([]);
+      expect(targets(`quoted_${index}.py`)).toEqual([]);
+      expect(targets(`nested_${index}.py`)).toEqual([]);
+    },
+  );
+});
+
+// python3.13, `from typing import Union`, then `def before(x: Union[A, B])`, then
+// `Union = Replacement` (a class whose `__class_getitem__` returns `Other`), then
+// `def after(x: Union[A, B])`: `before` is annotated `typing.Union[A, B]` and `after`
+// is annotated `Other`, so only `before` reaches the shared `Base.step`.
+describe('Python union receiver across a bare reassignment of the imported name', () => {
+  const run = useFixture('python-union-bare-reassignment', {
+    'app.py': `from typing import Union
+
+class Base:
+    def step(self): return 'Base.step'
+class A(Base): pass
+class B(Base): pass
+class Other:
+    def step(self): return 'Other.step'
+
+def before(x: Union[A, B]): return x.step()
+
+class Replacement:
+    def __class_getitem__(cls, args): return Other
+
+Union = Replacement
+
+def after(x: Union[A, B]): return x.step()
+`,
+  });
+  const calls = (source: string): string[] =>
+    getRelationships(run(), 'CALLS')
+      .filter((c) => c.source === source)
+      .map((c) => c.rel.targetId);
+
+  it('links the annotation evaluated before the reassignment', () => {
+    expect(calls('before')).toEqual(['Method:app.py:Base.step#0']);
+  });
+
+  it('gives the annotation evaluated after the reassignment no edge', () => {
+    expect(calls('after')).toEqual([]);
+  });
+});
+
+// python3.13: `def helper(typing): typing.Union = tuple` mutates its argument, and
+// a local `Union` or `Optional` is not the module's; only a write that reaches the
+// imported module (also through `global typing`) replaces the constructor. The
+// `patch` rows call the helper before the probes are defined: `typing.Union[A, B]`
+// then evaluates to `tuple[A, B]`, while `from typing import Union` keeps its own
+// copy of the attribute and still evaluates to `typing.Union[A, B]`.
+describe('Python union receiver and names that shadow typing inside a scope', () => {
+  const HEAD = `import typing
+from typing import Union, Optional
+
+class Base:
+    def go(self): return 1
+class A(Base): pass
+class B(Base): pass
+class Decoy:
+    def go(self): return 2
+class Box: pass
+
+`;
+  const TAIL = `
+def probe_attr(x: typing.Union[A, B]): return x.go()
+def probe_named(x: Union[A, B]): return x.go()
+`;
+  const BOTH = ['probe_attr', 'probe_named'];
+  const NAMED_ONLY = ['probe_named'];
+  const SHADOWS: ReadonlyArray<readonly [string, string, readonly string[]]> = [
+    ['a parameter named typing', 'def helper(typing): typing.Union = tuple', BOTH],
+    [
+      'a local variable named typing',
+      'def helper():\n    typing = Box()\n    typing.Union = tuple',
+      BOTH,
+    ],
+    ['a class-body name typing', 'class K:\n    typing = Box()\n    typing.Union = tuple', BOTH],
+    [
+      'a local typing of an enclosing function',
+      'def outer():\n    typing = Box()\n    def inner():\n        typing.Union = tuple',
+      BOTH,
+    ],
+    ['a parameter named Union', 'def helper(Union): return Union', BOTH],
+    [
+      'a local variable named Optional',
+      'def helper():\n    Optional = list\n    return Optional',
+      BOTH,
+    ],
+    ['a write through the module', 'def patch(): typing.Union = tuple\npatch()', NAMED_ONLY],
+    [
+      'a write through global typing',
+      'def patch():\n    global typing\n    typing.Union = tuple\npatch()',
+      NAMED_ONLY,
+    ],
+  ];
+  const run = useFixture(
+    'python-union-shadows',
+    Object.fromEntries(
+      SHADOWS.map(([, source], index) => [`case_${index}.py`, HEAD + source + '\n' + TAIL]),
+    ),
+  );
+  const probes = (index: number): string[] =>
+    getRelationships(run(), 'CALLS')
+      .filter((c) => c.rel.sourceId.includes(`case_${index}.py`) && c.source.startsWith('probe_'))
+      .map((c) => c.source)
+      .sort(compareCodeUnits);
+
+  it.each(SHADOWS.map(([label, , expected], index) => [label, index, expected] as const))(
+    'with %s in the file',
+    (_label, index, expected) => {
+      expect(probes(index)).toEqual(expected);
+    },
+  );
+});
+
+// python3.13: a write that runs before `from typing import Union` is copied into the
+// name (`tuple[A, B]`), whether it is written at module level or in a helper called first.
+describe('Python union receiver and a typing write above the named import', () => {
+  const TAIL = `class Base:
+    def go(self): return 1
+class A(Base): pass
+class B(Base): pass
+
+def probe_named(x: Union[A, B]): return x.go()
+`;
+  const run = useFixture('python-union-write-above-import', {
+    'module_write.py': `import typing\ntyping.Union = tuple\nfrom typing import Union\n${TAIL}`,
+    'helper_write.py': `import typing\ndef patch(): typing.Union = tuple\npatch()\nfrom typing import Union\n${TAIL}`,
+  });
+
+  it.each(['module_write.py', 'helper_write.py'])('declines the copy taken in %s', (file) => {
+    const probes = getRelationships(run(), 'CALLS').filter(
+      (c) => c.rel.sourceId.includes(file) && c.source === 'probe_named',
+    );
+    expect(probes).toEqual([]);
+  });
+});
+
+// python3.13: `self.s.step()` runs whatever object `s` holds, but the union is read from
+// the annotation of the stored field, and that annotation is evaluated where it is written.
+// `typing.Union[A, B]` written before a `typing.Union = tuple` write evaluates to
+// `typing.Union[A, B]`; written after it, to `tuple[A, B]`. A stored field carries the
+// position of its annotation, as a parameter does. Covers the three places a field
+// annotation sits: a constructor parameter, a class body, and a named import of the constructor.
+describe('Python union receiver on a stored field and a rebinding of the constructor', () => {
+  const HEAD = `import typing\nfrom typing import Union\nfrom servers import A, B\n`;
+  const PARAM = `class Holder:
+    def __init__(self, s: typing.Union[A, B]): self.s = s
+    def go(self): return self.s.step()
+`;
+  const BODY = `class Holder:
+    s: typing.Union[A, B]
+    def __init__(self, s): self.s = s
+    def go(self): return self.s.step()
+`;
+  const NAMED = `class Holder:
+    def __init__(self, s: Union[A, B]): self.s = s
+    def go(self): return self.s.step()
+`;
+  const run = useFixture('python-union-stored-field-position', {
+    'servers.py': `class Base:\n    def step(self): return 1\nclass A(Base): pass\nclass B(Base): pass\n`,
+    'param_after.py': `${HEAD}${PARAM}\ntyping.Union = tuple\n`,
+    'param_before.py': `${HEAD}typing.Union = tuple\n\n${PARAM}`,
+    'body_after.py': `${HEAD}${BODY}\ntyping.Union = tuple\n`,
+    'body_before.py': `${HEAD}typing.Union = tuple\n\n${BODY}`,
+    'named_after.py': `${HEAD}${NAMED}\nUnion = tuple\n`,
+    'named_before.py': `${HEAD}Union = tuple\n\n${NAMED}`,
+  });
+  const targets = (file: string): string[] =>
+    getRelationships(run(), 'CALLS')
+      .filter((c) => c.source === 'go' && c.rel.sourceId.includes(file))
+      .map((c) => c.rel.targetId);
+
+  it.each(['param_after.py', 'body_after.py', 'named_after.py'])(
+    'keeps the union of a field annotated before the rebinding in %s',
+    (file) => {
+      expect(targets(file)).toEqual(['Method:servers.py:Base.step#0']);
+    },
+  );
+
+  it.each(['param_before.py', 'body_before.py', 'named_before.py'])(
+    'declines the union of a field annotated after the rebinding in %s',
+    (file) => {
+      expect(targets(file)).toEqual([]);
+    },
+  );
+});
+
+// python3.13 evaluates `Union [A, B]`, `typing . Union  [A, B]` and a `Union` separated from its
+// `[` by a line break inside the parentheses of the `def` to the same `typing.Union[A, B]`
+// as the compact spelling, and so does a string annotation of the blank-separated forms.
+describe('Python union receiver and whitespace between the constructor and its bracket', () => {
+  const SPELLINGS: Record<string, string> = {
+    compact: 'Union[A, B]',
+    blank: 'Union [A, B]',
+    tab: 'Union\t[A, B]',
+    qualified_blank: 'typing.Union  [A, B]',
+    qualified_dotted: 'typing . Union [A, B]',
+    line_break: 'Union\n    [A, B]',
+    continuation: 'Union \\\n    [A, B]',
+    comment_break: 'Union  # either\n    [A, B]',
+    nested_optional: 'Optional [Union [A, B]]',
+    quoted: '"Union [A, B]"',
+    quoted_qualified: '"typing.Union  [A, B]"',
+  };
+  const probes = Object.entries(SPELLINGS)
+    .map(([name, spelling]) => `def probe_${name}(x: ${spelling}): return x.step()\n`)
+    .join('');
+  const run = useFixture('python-union-bracket-whitespace', {
+    'servers.py':
+      'class Base:\n    def step(self): return 1\nclass A(Base): pass\nclass B(Base): pass\n',
+    'probes.py': `import typing\nfrom typing import Union, Optional\nfrom servers import A, B\n${probes}`,
+    // A bare line break inside a string annotation is a SyntaxError for python3.13.
+    'declined.py':
+      'from typing import Union\nfrom servers import A, B\ndef probe_list(x: list [A]): return x.step()\n',
+  });
+  const targets = (name: string): string[] =>
+    getRelationships(run(), 'CALLS')
+      .filter((c) => c.source === name)
+      .map((c) => c.rel.targetId);
+
+  it.each(Object.keys(SPELLINGS))(
+    'binds the call on the %s spelling to the shared member',
+    (name) => {
+      expect(targets(`probe_${name}`)).toEqual(['Method:servers.py:Base.step#0']);
+    },
+  );
+
+  it('leaves a call on a container with a blank before its bracket unbound', () => {
+    expect(targets('probe_list')).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Nullable receiver: user: User | None = find_user(); user.save()
 // Python 3.10+ union syntax — stripNullable unwraps `User | None` → `User`
 // ---------------------------------------------------------------------------
@@ -2679,15 +3584,6 @@ describe('Python assignment chain propagation', () => {
     expect(saveFns.length).toBe(2);
   });
 
-  it('resolves alias.save() to User#save via assignment chain', () => {
-    const calls = getRelationships(result, 'CALLS');
-    // Positive: alias.save() must resolve to User#save
-    const userSave = calls.find(
-      (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath.includes('user.py'),
-    );
-    expect(userSave).toBeDefined();
-  });
-
   it('alias.save() does NOT resolve to Repo#save', () => {
     const calls = getRelationships(result, 'CALLS');
     // Negative: only one save call from process to User#save
@@ -2695,15 +3591,6 @@ describe('Python assignment chain propagation', () => {
       (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath.includes('user.py'),
     );
     expect(wrongCall.length).toBe(1);
-  });
-
-  it('resolves r_alias.save() to Repo#save via assignment chain', () => {
-    const calls = getRelationships(result, 'CALLS');
-    // Positive: r_alias.save() must resolve to Repo#save
-    const repoSave = calls.find(
-      (c) => c.target === 'save' && c.source === 'process' && c.targetFilePath.includes('repo.py'),
-    );
-    expect(repoSave).toBeDefined();
   });
 
   it('each alias resolves to its own class, not the other', () => {
@@ -3613,7 +4500,7 @@ describe('Python from-import module alias resolution', () => {
       (edge) => edge.sourceFilePath === 'pkg/app.py',
     );
 
-    expect(calls.filter((edge) => edge.target === 'User')).toHaveLength(2);
+    expect(calls.filter((edge) => edge.target === 'User')).toHaveLength(3);
     expect(calls.filter((edge) => edge.target === 'save')).toHaveLength(3);
     expect(calls.every((edge) => edge.targetFilePath === 'pkg/models.py')).toBe(true);
   });
@@ -4615,6 +5502,604 @@ def uses_root():
       'uses_leaf->leaf_fn@a/b/c.py',
       'uses_mid->mid_fn@a/b/__init__.py',
       'uses_root->helper@a/__init__.py',
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Forward-referenced annotations: a parameter or return annotation may name a
+// class bound LATER in the file, including the class the method belongs to
+// (`def from_config(cls) -> "UserService"`). Python never evaluates a quoted
+// (or `from __future__ import annotations`) annotation at the `def`; for call
+// graph inference the annotated value is used at call time, after the module
+// has executed, so the class must be found even though it is bound later.
+// ---------------------------------------------------------------------------
+
+describe('Python forward-referenced parameter and return annotations', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-forward-annotations-'));
+    writeFixtureRepo(repoDir, {
+      'service.py': `class UserService:
+    @classmethod
+    def from_config(cls, config: dict) -> "UserService":
+        return cls()
+
+    def with_name(self, name: str) -> "UserService":
+        return self
+
+    @staticmethod
+    def report() -> "Report":
+        return Report()
+
+    def merge(self, other: "UserService") -> bool:
+        return other.run()
+
+    def run(self) -> bool:
+        return True
+
+
+def export(target: "Report") -> bool:
+    return target.store()
+
+
+def make_report() -> "Report":
+    return Report()
+
+
+class Report:
+    def store(self) -> bool:
+        return True
+`,
+      'rebound.py': `class Config:
+    def first(self) -> bool:
+        return True
+
+
+def read_first(config: Config) -> bool:
+    return config.first()
+
+
+class Config:
+    def second(self) -> bool:
+        return True
+
+
+def read_second(config: Config) -> bool:
+    return config.second()
+`,
+      'app.py': `from service import UserService, make_report
+
+
+def from_factory():
+    svc = UserService.from_config({})
+    svc.run()
+
+
+def from_fluent():
+    svc = UserService().with_name("x")
+    svc.run()
+
+
+def from_later_class():
+    rep = UserService.report()
+    rep.store()
+
+
+def from_free_function():
+    rep = make_report()
+    rep.store()
+`,
+      'unicode.py': `def use_before(x: "Étoile") -> bool:
+    return x.finish()
+
+
+class Étoile:
+    def finish(self) -> bool:
+        return True
+
+
+def use_after(x: "Étoile") -> bool:
+    return x.finish()
+`,
+      'settings.py': `class Config:
+    def load(self) -> bool:
+        return True
+`,
+      'eager.py': `from settings import Config
+
+
+class Service:
+    def configure(self, cfg: Config) -> bool:
+        return cfg.load()
+
+    class Config:
+        def load(self) -> bool:
+            return False
+`,
+      // The name is bound before the def and rebound after it. A deferred
+      // annotation reads the module-end binding, as typing.get_type_hints does.
+      'postponed.py': `from __future__ import annotations
+
+from settings import Config
+
+
+def read_postponed(cfg: Config) -> bool:
+    return cfg.load()
+
+
+class Config:
+    def load(self) -> bool:
+        return False
+`,
+      'quoted.py': `from settings import Config
+
+
+def read_quoted(cfg: "Config") -> bool:
+    return cfg.load()
+
+
+class Config:
+    def load(self) -> bool:
+        return False
+`,
+      'redefined.py': `class Config:
+    def first(self) -> bool:
+        return True
+
+
+def read_deferred(config: "Config") -> bool:
+    return config.second()
+
+
+class Config:
+    def second(self) -> bool:
+        return True
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  const callsFrom = (source: string): string[] =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.source === source)
+      .map((c) => `${c.target}@${c.targetFilePath}`)
+      .sort();
+
+  it('types a classmethod factory that returns its own class', () => {
+    expect(callsFrom('from_factory')).toEqual(['from_config@service.py', 'run@service.py']);
+  });
+
+  it('types an instance method that returns its own class', () => {
+    expect(callsFrom('from_fluent')).toContain('run@service.py');
+  });
+
+  it('types a method returning a class defined later in the file', () => {
+    expect(callsFrom('from_later_class')).toEqual(['report@service.py', 'store@service.py']);
+  });
+
+  it('types a free function returning a class defined later in the file', () => {
+    expect(callsFrom('from_free_function')).toEqual(['make_report@service.py', 'store@service.py']);
+  });
+
+  it('types a parameter annotated with the enclosing class', () => {
+    expect(callsFrom('merge')).toEqual(['run@service.py']);
+  });
+
+  it('types a parameter annotated with a class defined later in the file', () => {
+    expect(callsFrom('export')).toEqual(['store@service.py']);
+  });
+
+  it('keeps the position for an eager annotation already bound at the def, so a later rebinding does not hide it', () => {
+    expect(callsFrom('read_first')).toEqual(['first@rebound.py']);
+    expect(callsFrom('read_second')).toEqual(['second@rebound.py']);
+  });
+
+  it('types a quoted Unicode class name before and after its declaration', () => {
+    expect(callsFrom('use_before')).toEqual(['finish@unicode.py']);
+    expect(callsFrom('use_after')).toEqual(['finish@unicode.py']);
+  });
+
+  it('reads an unquoted annotation where the def runs, not from a later class-local name', () => {
+    expect(callsFrom('configure')).toEqual(['load@settings.py']);
+  });
+
+  const callEdgesIn = (file: string): string[] =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.sourceFilePath === file)
+      .map((c) => `${c.rel.sourceId} -> ${c.rel.targetId} @ ${c.targetFilePath}`)
+      .sort();
+
+  it('reads a future-deferred annotation as of module end when its import is rebound after the def', () => {
+    expect(callEdgesIn('postponed.py')).toEqual([
+      'Function:postponed.py:read_postponed -> Method:postponed.py:Config.load#0 @ postponed.py',
+    ]);
+  });
+
+  it('reads a quoted annotation as of module end when its import is rebound after the def', () => {
+    expect(callEdgesIn('quoted.py')).toEqual([
+      'Function:quoted.py:read_quoted -> Method:quoted.py:Config.load#0 @ quoted.py',
+    ]);
+  });
+
+  it('reads a quoted annotation as of module end when its class is redefined after the def', () => {
+    expect(callEdgesIn('redefined.py')).toEqual([
+      'Function:redefined.py:read_deferred -> Method:redefined.py:Config.second#0 @ redefined.py',
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PEP 673 `-> Self`: the result of a method annotated `Self` is typed as the
+// class the method is defined in, so calls on it get a CALLS edge.
+// ---------------------------------------------------------------------------
+
+describe('Python `-> Self` return annotations', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'python-self-return-type'), () => {});
+  }, 60000);
+
+  const buildCallers = (): string[] =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.sourceFilePath === 'app.py' && c.target === 'build')
+      .map((c) => `${c.source}->${c.rel.targetId}`)
+      .sort();
+
+  it('types the result of `Self`, `typing.Self`, quoted `"Self"`, classmethod and chained calls', () => {
+    expect(buildCallers()).toEqual([
+      'use_chain->Method:builder.py:Builder.build#0',
+      'use_classmethod->Method:builder.py:Builder.build#0',
+      'use_instance->Method:builder.py:Builder.build#0',
+      'use_qualified->Method:builder.py:Builder.build#0',
+      'use_quoted->Method:builder.py:Builder.build#0',
+    ]);
+  });
+
+  it('does not bind `Self` outside a class', () => {
+    expect(buildCallers().some((edge) => edge.startsWith('use_outside_class->'))).toBe(false);
+  });
+});
+
+// `Self` is PEP 673's only when it is typing's (or typing_extensions'): a
+// project class named `Self` keeps its own identity. And it is relative to the
+// receiver: a subclass instance calling an inherited `-> Self` method stays
+// that subclass.
+describe('Python `-> Self` provenance and receiver-relative results', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-self-provenance-'));
+    writeFixtureRepo(repoDir, {
+      'collision.py': `class Self:
+    def done(self) -> bool:
+        return True
+
+
+class Factory:
+    def make(self) -> Self:
+        return Self()
+
+    def done(self) -> bool:
+        return False
+
+
+def use_collision():
+    Factory().make().done()
+`,
+      'shapes.py': `class Self:
+    def done(self) -> bool:
+        return True
+`,
+      'shadow.py': `from shapes import Self
+
+
+class Maker:
+    def make(self) -> Self:
+        return Self()
+
+    def done(self) -> bool:
+        return False
+
+
+def use_shadowed():
+    Maker().make().done()
+`,
+      'aliased.py': `import typing as t
+from typing import Self as S
+
+
+class Base:
+    def copy(self) -> t.Self:
+        return self
+
+    def clone(self) -> S:
+        return self
+
+    def marker(self) -> bool:
+        return True
+
+
+class Child(Base):
+    def marker(self) -> bool:
+        return False
+
+
+def use_aliased_module():
+    Child().copy().marker()
+
+
+def use_aliased_name():
+    Child().clone().marker()
+`,
+      'aliased_control.py': `import shapes as t
+
+
+class Factory:
+    def make(self) -> t.Self:
+        return t.Self()
+
+    def done(self) -> bool:
+        return False
+
+
+def use_aliased_control():
+    Factory().make().done()
+`,
+      'self_rebound.py': `from typing import Self
+
+
+class Other:
+    def marker(self) -> bool:
+        return True
+
+
+class Base:
+    def copy(self) -> Self:
+        return self
+
+    def marker(self) -> bool:
+        return True
+
+
+class Child(Base):
+    def marker(self) -> bool:
+        return False
+
+
+def use_eager_rebound():
+    Child().copy().marker()
+
+
+Self = Other
+`,
+      'inherit.py': `from typing import Self
+
+
+class Base:
+    def copy(self) -> Self:
+        return self
+
+    def marker(self) -> bool:
+        return True
+
+
+class Child(Base):
+    def marker(self) -> bool:
+        return False
+
+    def child_only(self) -> bool:
+        return True
+
+
+def use_inherited():
+    Child().copy().marker()
+    Child().copy().child_only()
+
+
+def use_inherited_assigned():
+    copied = Child().copy()
+    copied.marker()
+
+
+def use_base():
+    Base().copy().marker()
+`,
+      'spaced.py': `import typing
+import typing as t
+
+
+class Base:
+    def copy(self) -> typing . Self:
+        return self
+
+    def clone(self) -> t .Self:
+        return self
+
+    def marker(self) -> bool:
+        return True
+
+
+class Child(Base):
+    def marker(self) -> bool:
+        return False
+
+
+def use_spaced_module():
+    Child().copy().marker()
+
+
+def use_spaced_alias():
+    Child().clone().marker()
+`,
+      'spaced_control.py': `import shapes as t
+
+
+class Factory:
+    def make(self) -> t . Self:
+        return t.Self()
+
+    def done(self) -> bool:
+        return False
+
+
+def use_spaced_control():
+    Factory().make().done()
+`,
+      'nested.py': `from typing import Self
+
+
+class Other:
+    def marker(self) -> bool:
+        return True
+
+
+def rebinds():
+    class RBase:
+        def copy(self) -> Self:
+            return self
+
+        def marker(self) -> bool:
+            return True
+
+    class RChild(RBase):
+        def marker(self) -> bool:
+            return False
+
+    def use_nested_rebound():
+        RChild().copy().marker()
+
+    Self = Other
+    return use_nested_rebound
+
+
+def keeps():
+    class KBase:
+        def copy(self) -> Self:
+            return self
+
+        def marker(self) -> bool:
+            return True
+
+    class KChild(KBase):
+        def marker(self) -> bool:
+            return False
+
+    def use_nested():
+        KChild().copy().marker()
+
+    return use_nested
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  const callsFrom = (source: string): string[] =>
+    [
+      ...new Set(
+        getRelationships(result, 'CALLS')
+          .filter((c) => c.source === source && c.rel.targetId.startsWith('Method:'))
+          .map((c) => c.rel.targetId),
+      ),
+    ].sort();
+
+  it('keeps a project class named `Self` declared in the same module', () => {
+    expect(callsFrom('use_collision')).toEqual([
+      'Method:collision.py:Factory.make#0',
+      'Method:collision.py:Self.done#0',
+    ]);
+  });
+
+  it('keeps a project class named `Self` imported over the typing name', () => {
+    expect(callsFrom('use_shadowed')).toEqual([
+      'Method:shadow.py:Maker.make#0',
+      'Method:shapes.py:Self.done#0',
+    ]);
+  });
+
+  it('types an inherited `-> Self` call as the subclass receiver', () => {
+    expect(callsFrom('use_inherited')).toEqual([
+      'Method:inherit.py:Base.copy#0',
+      'Method:inherit.py:Child.child_only#0',
+      'Method:inherit.py:Child.marker#0',
+    ]);
+    expect(callsFrom('use_inherited_assigned')).toEqual([
+      'Method:inherit.py:Base.copy#0',
+      'Method:inherit.py:Child.marker#0',
+    ]);
+  });
+
+  it('still types the declaring class when it is the receiver', () => {
+    expect(callsFrom('use_base')).toEqual([
+      'Method:inherit.py:Base.copy#0',
+      'Method:inherit.py:Base.marker#0',
+    ]);
+  });
+
+  it('types an aliased typing `Self` as the subclass receiver', () => {
+    expect(callsFrom('use_aliased_module')).toEqual([
+      'Method:aliased.py:Base.copy#0',
+      'Method:aliased.py:Child.marker#0',
+    ]);
+    expect(callsFrom('use_aliased_name')).toEqual([
+      'Method:aliased.py:Base.clone#0',
+      'Method:aliased.py:Child.marker#0',
+    ]);
+  });
+
+  it('reads an eager `-> Self` at the def, before a later module-level `Self = Other`', () => {
+    expect(callsFrom('use_eager_rebound')).toEqual([
+      'Method:self_rebound.py:Base.copy#0',
+      'Method:self_rebound.py:Child.marker#0',
+    ]);
+  });
+
+  it('keeps `t.Self` from a project module aliased `t` as that class', () => {
+    expect(callsFrom('use_aliased_control')).toEqual([
+      'Method:aliased_control.py:Factory.make#0',
+      'Method:shapes.py:Self.done#0',
+    ]);
+  });
+
+  it('types a typing `Self` with white space around the dot as the subclass receiver', () => {
+    expect(callsFrom('use_spaced_module')).toEqual([
+      'Method:spaced.py:Base.copy#0',
+      'Method:spaced.py:Child.marker#0',
+    ]);
+    expect(callsFrom('use_spaced_alias')).toEqual([
+      'Method:spaced.py:Base.clone#0',
+      'Method:spaced.py:Child.marker#0',
+    ]);
+  });
+
+  it('does not take a spaced `t . Self` from a project module aliased `t` for typing', () => {
+    const calls = callsFrom('use_spaced_control');
+    expect(calls).toContain('Method:spaced_control.py:Factory.make#0');
+    expect(calls).not.toContain('Method:spaced_control.py:Factory.done#0');
+  });
+
+  // A function that binds `Self` anywhere makes it local: unbound at the nested
+  // class's `def` (NameError), so the module's typing `Self` is not read.
+  it('does not read typing `Self` past a function that binds `Self` after a nested class', () => {
+    expect(callsFrom('use_nested_rebound')).toEqual(['Method:nested.py:RBase.copy#0']);
+  });
+
+  it('types `-> Self` in a class nested in a function that does not bind `Self`', () => {
+    expect(callsFrom('use_nested')).toEqual([
+      'Method:nested.py:KBase.copy#0',
+      'Method:nested.py:KChild.marker#0',
     ]);
   });
 });

@@ -23,7 +23,7 @@ import {
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
 import { splitImportStatement } from './import-decomposer.js';
-import { getPythonParser, getPythonScopeQuery } from './query.js';
+import { expandPythonScopeMatches, getPythonParser, pythonScopeQueryMatches } from './query.js';
 import {
   extractNotebookPython,
   isNotebookPath,
@@ -43,16 +43,22 @@ import { isPythonGlobalDeclaration, pythonFunctionDefinitionLabel } from './simp
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { applyPythonLexicalBindings } from './lexical-bindings.js';
+import { pythonCallShapeOf } from './call-binding.js';
+import { isPythonTypeAnnotation, pythonAttributeAccessKinds } from './attribute-references.js';
 import {
   beginPythonSubtypeDispatchCapture,
+  recordPythonKeywordCall,
   recordPythonSimplePositionalCall,
   recordPythonSubtypeMethodShape,
+  recordPythonUnionClass,
 } from './subtype-dispatch.js';
 import {
   beginPythonModuleAccessorCapture,
+  recordPythonLiteralAll,
   recordPythonModuleAccessor,
   synthesizePythonCallResultAssignment,
 } from './module-accessors.js';
+import { synthesizePythonInstanceFieldCaptures } from './instance-fields.js';
 
 const PYTHON_CALLABLE_CAPTURE_OPTIONS = {
   functionNodeTypes: new Set(['function_definition', 'lambda']),
@@ -129,17 +135,19 @@ export function emitPythonScopeCaptures(
   } else {
     recordCacheHit();
   }
+  if (parseText.includes('__all__')) recordPythonLiteralAll(filePath, tree.rootNode);
 
-  let rawMatches: ReturnType<ReturnType<typeof getPythonScopeQuery>['matches']>;
+  let rawMatches: ReturnType<typeof pythonScopeQueryMatches>;
   try {
-    rawMatches = getPythonScopeQuery().matches(tree.rootNode);
+    rawMatches = pythonScopeQueryMatches(tree.rootNode);
   } catch (err) {
     throw scopeExtractionError('scope query', filePath, err);
   }
 
   const out: CaptureMatch[] = [];
+  const dependsCalleeSites = new Set<string>();
 
-  for (const m of rawMatches) {
+  for (const captures of expandPythonScopeMatches(rawMatches)) {
     // Group captures by their tag name. Tree-sitter strips the leading
     // `@`; we put it back so the central extractor's prefix lookups
     // (`@scope.`, `@declaration.`, …) work.
@@ -151,12 +159,29 @@ export function emitPythonScopeCaptures(
     // children on every match -> O(matches x rootChildren). That was the #1848
     // hotpath in Go (fixed in eaf0a305); the same shape lived here in Python.
     const nodeMap: Record<string, SyntaxNode> = {};
-    for (const c of m.captures) {
+    for (const c of captures) {
       const tag = '@' + c.name;
       grouped[tag] = nodeToCapture(tag, c.node);
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
+
+    const bareRead = nodeMap['@reference.read.identifier'];
+    if (bareRead !== undefined && isPythonTypeAnnotation(bareRead)) continue;
+
+    const attribute = nodeMap['@reference.read.member'];
+    if (attribute !== undefined) {
+      const kinds = pythonAttributeAccessKinds(attribute);
+      for (const kind of kinds) {
+        const reference = { ...grouped };
+        delete reference['@reference.read.member'];
+        const tag = `@reference.${kind}.member`;
+        reference[tag] = nodeToCapture(tag, attribute);
+        synthesizeReceiverChainCapture(reference, nodeMap['@reference.receiver']);
+        out.push(reference);
+      }
+      continue;
+    }
 
     recordPythonSubtypeCallShape(grouped, nodeMap, filePath, subtypeLineMapper);
 
@@ -208,6 +233,13 @@ export function emitPythonScopeCaptures(
       continue;
     }
 
+    const classNode = nodeMap['@scope.class'];
+    if (classNode !== undefined) {
+      recordPythonUnionClass(filePath, classNode, subtypeLineMapper);
+      out.push(grouped, ...synthesizePythonInstanceFieldCaptures(classNode, filePath));
+      continue;
+    }
+
     if (grouped['@scope.function'] !== undefined) {
       // Structural receiver chain for a call whose receiver is itself an
       // expression, so resolution can type it by folding over structure
@@ -234,7 +266,13 @@ export function emitPythonScopeCaptures(
         const synth = synthesizeReceiverTypeBinding(fnNode);
         if (synth !== null) out.push(synth);
         out.push(...synthesizeConstructorFieldTypeBindings(fnNode));
-        for (const depRef of synthesizeDependsReferences(fnNode)) out.push(depRef);
+        for (const depRef of synthesizeDependsReferences(fnNode)) {
+          out.push(depRef);
+          const callee = depRef['@reference.call.free'];
+          if (callee) {
+            dependsCalleeSites.add(`${callee.range.startLine}:${callee.range.startCol}`);
+          }
+        }
       }
       continue;
     }
@@ -304,8 +342,18 @@ export function emitPythonScopeCaptures(
   out.push(...synthesizePythonInheritanceReferences(tree.rootNode));
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, PYTHON_CALLABLE_CAPTURE_OPTIONS));
 
+  const references =
+    dependsCalleeSites.size === 0
+      ? out
+      : out.filter((match) => {
+          const value = match['@reference.read.identifier'] ?? match['@reference.value-ref'];
+          return (
+            value === undefined ||
+            !dependsCalleeSites.has(`${value.range.startLine}:${value.range.startCol}`)
+          );
+        });
   const lexicalCaptures = applyPythonLexicalBindings(
-    out,
+    references,
     tree.rootNode,
     filePath,
     notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
@@ -369,9 +417,11 @@ function remapCaptureMatch(
 }
 
 /**
- * Record fixed positional argument counts only for Python's conservative
- * missing-member subtype fallback. Ordinary reference arity stays unchanged:
- * count-only metadata cannot model Python keyword binding or definition order.
+ * Record fixed positional argument counts for inferred method results
+ * and missing-member subtype dispatch, and the keywords of a member call for
+ * union argument binding. Ordinary reference arity stays unchanged: count-only
+ * metadata cannot model Python keyword binding or definition order. A call that
+ * unpacks `*` or `**` arguments is recorded for neither.
  */
 function recordPythonSubtypeCallShape(
   grouped: Record<string, Capture>,
@@ -395,18 +445,25 @@ function recordPythonSubtypeCallShape(
   const args = argumentList.namedChildren.filter(
     (child): child is SyntaxNode => child !== null && child.type !== 'comment',
   );
-  if (
-    args.some(
-      (arg) =>
-        arg.type === 'list_splat' ||
-        arg.type === 'dictionary_splat' ||
-        arg.type === 'keyword_argument',
-    )
-  ) {
+  if (args.some((arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat')) return;
+  if (args.some((arg) => arg.type === 'keyword_argument')) {
+    // Keywords stay out of the positional-only evidence; only union argument binding
+    // reads them, and only for a member call.
+    const selector = nodeMap['@reference.name'];
+    const shape = pythonCallShapeOf(callNode);
+    if (callTag === '@reference.call.member' && selector !== undefined && shape !== undefined) {
+      recordPythonKeywordCall(filePath, selector, shape, mapLine);
+    }
     return;
   }
 
-  recordPythonSimplePositionalCall(filePath, callNode, args.length, mapLine);
+  recordPythonSimplePositionalCall(
+    filePath,
+    callNode,
+    args.length,
+    mapLine,
+    callTag === '@reference.call.member' ? nodeMap['@reference.name'] : undefined,
+  );
 }
 
 /**

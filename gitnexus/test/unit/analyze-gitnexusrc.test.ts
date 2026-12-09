@@ -1,3 +1,4 @@
+import '../helpers/mock-analysis-host.js';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'fs/promises';
 import path from 'path';
@@ -17,6 +18,7 @@ const {
   runFullAnalysisMock,
   generateAIContextFilesMock,
   refreshBaseRefLineMock,
+  refreshStatsLineMock,
   generateSkillFilesMock,
   cliErrorMock,
   getDefaultBranchMock,
@@ -28,6 +30,7 @@ const {
   refreshBaseRefLineMock: vi.fn<typeof import('../../src/cli/ai-context.js').refreshBaseRefLine>(
     async () => ({ files: [] as string[] }),
   ),
+  refreshStatsLineMock: vi.fn(async () => ({ files: [] as string[] })),
   generateSkillFilesMock: vi.fn(async () => ({
     skills: [{ name: 'c', label: 'Community', symbolCount: 1, fileCount: 1 }],
     outputPath: '/repo/.claude/skills',
@@ -40,6 +43,7 @@ vi.mock('../../src/core/run-analyze.js', () => ({ runFullAnalysis: runFullAnalys
 vi.mock('../../src/cli/ai-context.js', () => ({
   generateAIContextFiles: generateAIContextFilesMock,
   refreshBaseRefLine: refreshBaseRefLineMock,
+  refreshStatsLine: refreshStatsLineMock,
 }));
 vi.mock('../../src/cli/skill-gen.js', () => ({ generateSkillFiles: generateSkillFilesMock }));
 vi.mock('../../src/cli/cli-message.js', () => ({ cliError: cliErrorMock }));
@@ -50,9 +54,11 @@ vi.mock('../../src/core/lbug/lbug-adapter.js', () => ({
 }));
 
 vi.mock('../../src/storage/repo-manager.js', () => ({
+  loadMeta: vi.fn(async () => null),
   getStoragePaths: vi.fn((repoPath: string) => ({
     storagePath: path.join(repoPath, '.gitnexus'),
     lbugPath: path.join(repoPath, '.gitnexus', 'lbug'),
+    metaPath: path.join(repoPath, '.gitnexus', 'gitnexus.json'),
   })),
   getGlobalRegistryPath: vi.fn(() => 'registry.json'),
   RegistryNameCollisionError: class RegistryNameCollisionError extends Error {},
@@ -89,6 +95,8 @@ describe('analyzeCommand .gitnexusrc wiring (#243)', () => {
     generateAIContextFilesMock.mockResolvedValue({ files: [] });
     refreshBaseRefLineMock.mockReset();
     refreshBaseRefLineMock.mockResolvedValue({ files: [] });
+    refreshStatsLineMock.mockReset();
+    refreshStatsLineMock.mockResolvedValue({ files: [] });
     generateSkillFilesMock.mockReset();
     generateSkillFilesMock.mockResolvedValue({
       skills: [{ name: 'c', label: 'Community', symbolCount: 1, fileCount: 1 }],
@@ -218,6 +226,45 @@ describe('analyzeCommand .gitnexusrc wiring (#243)', () => {
       expect.stringMatching(/--default-branch/),
       expect.objectContaining({ recoveryHint: 'default-branch-invalid' }),
     );
+  });
+
+  // ── a blank --name ─────────────────────────────────────────────────
+  //
+  // The flag reached the registry as is. A blank name there makes the strict
+  // reader refuse the whole registry, so the next analyze of any repo fails.
+
+  it.each(['', ' ', '\t', ' \r\n '])('rejects a blank --name %j before analysis', async (name) => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+
+    await analyzeCommand(dir, { name });
+
+    expect(process.exitCode).toBe(1);
+    expect(runFullAnalysisMock).not.toHaveBeenCalled();
+    expect(cliErrorMock).toHaveBeenCalledTimes(1);
+    expect(cliErrorMock).toHaveBeenCalledWith('  --name must not be empty.\n');
+  });
+
+  it('rejects a blank --name even when .gitnexusrc holds a usable name', async () => {
+    // The flag wins over the config, so the config's name is not what would be written.
+    await writeRc({ name: 'from-config' });
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+
+    await analyzeCommand(dir, { name: '' });
+
+    expect(process.exitCode).toBe(1);
+    expect(runFullAnalysisMock).not.toHaveBeenCalled();
+    expect(cliErrorMock).toHaveBeenCalledWith('  --name must not be empty.\n');
+  });
+
+  it('hands a usable --name to the analysis as it was typed', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+
+    await analyzeCommand(dir, { name: 'api' });
+
+    expect(process.exitCode).not.toBe(1);
+    expect(cliErrorMock).not.toHaveBeenCalled();
+    expect(runFullAnalysisMock).toHaveBeenCalledTimes(1);
+    expect(runFullAnalysisMock.mock.calls[0]?.[1]).toMatchObject({ registryName: 'api' });
   });
 
   it('does not auto-detect the branch when config skips context generation (#1996)', async () => {

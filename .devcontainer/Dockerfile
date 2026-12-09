@@ -14,21 +14,21 @@
 # `@devcontainers/cli` / the VS Code Dev Containers resolver. That resolver's
 # image-name parser rejects the combined `name:tag@sha256:...` form.
 #
-# The digest below is for `5.2.3-22-bookworm` (Node 22.23.3). Workspace
+# The digest below is for `5.2.3-22-trixie` (Node 22.23.3). Workspace
 # dependencies require at least Node 22.22.2 on the Node 22 line. It is the
 # multi-arch manifest-list digest, so it still picks the right platform.
+# Debian 13's libstdc++ supplies GLIBCXX_3.4.31, required by the packaged
+# tree-sitter runtime. Debian 12's runtime is too old even with g++ installed.
 # To refresh it when bumping the readable tag, run:
 #   docker buildx imagetools inspect \
-#     mcr.microsoft.com/devcontainers/typescript-node:5.2.3-22-bookworm \
+#     mcr.microsoft.com/devcontainers/typescript-node:5.2.3-22-trixie \
 #     --format '{{json .Manifest.Digest}}'
-FROM mcr.microsoft.com/devcontainers/typescript-node@sha256:0cb6b4bfcb0458a6c1d2345934fb9de35da7b9d32343f47e49d9bd66feeac780
+FROM mcr.microsoft.com/devcontainers/typescript-node@sha256:e17cfac65d32af8e488fb00ee7b51b1e508b21958c05c8b652224a1f739deb08
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# Bun is installed via the official remote script (bun.sh/install), pinned by
-# version. Claude Code, Codex, and Cursor also use official install scripts.
-# To harden Bun: switch to a pinned tarball + per-arch sha256
-# (release artifacts at github.com/oven-sh/bun/releases).
+# Bun's release version is pinned. The four official installer scripts are
+# pinned by SHA-256 below.
 ARG BUN_VERSION
 ARG TZ=UTC
 ARG USERNAME=node
@@ -48,20 +48,24 @@ ENV BUN_VERSION=${BUN_VERSION} \
 # Native build toolchain that gitnexus/postinstall needs. It compiles
 # tree-sitter native bindings, the vendored Dart/Proto/Swift grammars, and the
 # @ladybugdb/core N-API addon (a native Node add-on). python3, make, and g++ are
-# required. util-linux supplies findmnt/mount for the 9p helper; the remaining
-# diagnostic tools support investigating process, memory and filesystem delays.
+# required; libstdc++6 provides the C++ runtime for shipped native prebuilds.
+# util-linux supplies findmnt/mount for the 9p helper; the remaining diagnostic
+# tools support investigating process, memory and filesystem delays.
 # This mirrors the apt block in the existing Dockerfile.cli /
 # gitnexus/Dockerfile.test images.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        python3 make g++ git curl ca-certificates bash unzip util-linux procps lsof strace time jq ripgrep \
+        python3 make g++ libstdc++6 git curl ca-certificates bash unzip util-linux procps lsof strace time jq ripgrep \
     && rm -rf /var/lib/apt/lists/*
 
 # UI profile: install OS dependencies at image-build time as root. Runtime
 # browser downloads use the project's locked Playwright and a persistent volume.
+COPY build-ca.sh /usr/local/share/gitnexus-devcontainer/build-ca.sh
 RUN --mount=type=cache,target=/root/.npm \
+    --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
     if [ "${INSTALL_BROWSER_DEPS}" = true ]; then \
-        test -n "${PLAYWRIGHT_VERSION}" \
+        source /usr/local/share/gitnexus-devcontainer/build-ca.sh \
+        && test -n "${PLAYWRIGHT_VERSION}" \
         && npm exec --yes --package="@playwright/test@${PLAYWRIGHT_VERSION}" -- playwright install-deps chromium \
         && rm -rf /var/lib/apt/lists/*; \
     fi
@@ -86,35 +90,35 @@ USER ${USERNAME}
 # Native CLI installers use this directory for their launchers.
 ENV PATH=/home/${USERNAME}/.local/bin:${BUN_INSTALL}/bin:${PATH}
 
-# Install Claude Code via the official native installer. Downloads the latest
-# self-contained binary for the running platform and places it at
-# ~/.local/bin/claude — no Node.js runtime dependency, no version to pin.
-RUN curl -fsSL --retry 3 --max-time 120 https://claude.ai/install.sh | bash \
-    && /home/${USERNAME}/.local/bin/claude --version
-
-# Install standalone Codex without npm or interactive onboarding. Keep a seed
-# outside ~/.codex: its runtime config volume can hide image-installed packages
-# on rebuild. post-create.sh restores the seed only if Codex cannot run.
-RUN curl -fsSL --retry 3 --max-time 120 https://chatgpt.com/codex/install.sh -o /tmp/install-codex.sh \
-    && CODEX_NON_INTERACTIVE=1 sh /tmp/install-codex.sh \
-    && /home/${USERNAME}/.local/bin/codex --version \
-    && mkdir -p /home/${USERNAME}/.local/share \
-    && mv /home/${USERNAME}/.codex/packages/standalone /home/${USERNAME}/.local/share/codex-standalone \
-    && rm /tmp/install-codex.sh
-
-# Install the Cursor agent CLI via the official install script. Downloads the
-# latest agent-cli-package for the running platform and places `cursor-agent`
-# and `agent` into ~/.local/bin — no version or hash to pin.
-RUN curl -fsSL --retry 3 --max-time 120 https://cursor.com/install | bash \
-    && /home/${USERNAME}/.local/bin/cursor-agent --version
-
-# Install Bun via the official remote installer, pinned by version. The first
-# positional arg to `bash` is the release tag (`bun-vX.Y.Z`), so a specific
-# version is fetched even though the install script itself is downloaded fresh
-# on every build. The installer script itself is not pinned. `BUN_INSTALL` is
-# set in ENV above so the binary lands at a known path regardless of rc-file edits
-# the installer makes (which we ignore — we own the shell rc files).
-RUN set -eux; \
-    curl -fsSL --retry 3 --max-time 120 https://bun.sh/install \
-        | bash -s "bun-v${BUN_VERSION}"; \
-    test -x "${BUN_INSTALL}/bin/bun"
+# Verify the official installers before executing them. Claude Code, Codex,
+# and Cursor select the current native release. Bun receives its release tag.
+# Keep the standalone Codex package seed outside ~/.codex so post-create.sh
+# can restore it when the runtime config volume hides the image's package.
+RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
+    source /usr/local/share/gitnexus-devcontainer/build-ca.sh \
+    && installer_dir=$(mktemp -d) \
+    && cd "$installer_dir" \
+    && curl --proto '=https' --proto-redir '=https' --fail-early -fsSL --retry 3 --max-time 120 \
+        https://claude.ai/install.sh -o claude.sh \
+        https://chatgpt.com/codex/install.sh -o codex.sh \
+        https://cursor.com/install -o cursor.sh \
+        https://bun.sh/install -o bun.sh \
+    && printf '%s\n' \
+        '2c5506d110560bf618bbe88f678f2c2a0047c86a9c6585fc84976120b1de0b44  claude.sh' \
+        '58a00f6540fe1abc76766e329ae799172836af75c1766e30e9dcc6c22f20ba99  codex.sh' \
+        '76a32feb3d12a70eef73507e696c648e8bb0c8b7264495f81c42fcaf71738f3f  cursor.sh' \
+        '04882bf41679d49d9af108657a1e5515bf04fdf2940d12c0d0b1e5d79dc53be8  bun.sh' \
+        | sha256sum --check --strict \
+    && bash ./claude.sh \
+    && "/home/${USERNAME}/.local/bin/claude" --version \
+    && CODEX_NON_INTERACTIVE=1 sh ./codex.sh \
+    && "/home/${USERNAME}/.local/bin/codex" --version \
+    && mkdir -p "/home/${USERNAME}/.local/share" \
+    && mv "/home/${USERNAME}/.codex/packages/standalone" "/home/${USERNAME}/.local/share/codex-standalone" \
+    && bash ./cursor.sh \
+    && "/home/${USERNAME}/.local/bin/cursor-agent" --version \
+    && bash ./bun.sh "bun-v${BUN_VERSION}" \
+    && [[ -x "${BUN_INSTALL}/bin/bun" ]] \
+    && rm claude.sh codex.sh cursor.sh bun.sh \
+    && cd / \
+    && rmdir "$installer_dir"

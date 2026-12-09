@@ -1,3 +1,5 @@
+import type { StatementValueFacts } from '../taint/value-refinement.js';
+
 /**
  * CFG data model — plain, JSON-serializable types (issue #2081, M1).
  *
@@ -141,6 +143,12 @@ export interface SiteRecord {
    */
   readonly property?: string;
   /**
+   * Member read that continues past `property` (`req.body.cmd`, `req.body[k]`):
+   * the value read is part of `object.property`, not the property itself.
+   * Omit-when-absent; a harvester that does not track chain depth leaves it unset.
+   */
+  readonly deeper?: true;
+  /**
    * Call-site anchor source position `[line (1-based), column (0-based)]` for
    * call/new sites only — member-read sites omit it (the resolved-id join only
    * consumes call/new). Recorded by the harvester at the call/new node where it
@@ -199,6 +207,8 @@ export interface StatementFacts {
   readonly uses: readonly number[];
   readonly mayDefs?: readonly number[];
   readonly sites?: readonly SiteRecord[];
+  /** Optional normalized value/predicate structure; absent on legacy channels. */
+  readonly refinement?: StatementValueFacts;
 }
 
 /** A basic block: a maximal straight-line run of statements between leaders. */
@@ -257,6 +267,18 @@ export interface FunctionCfg {
   /** Exact graph owner for executable regions that are not ordinary functions.
    * Supplied by the provider; omission retains the source-anchor function join. */
   readonly ownerId?: string;
+  /**
+   * Optional source-level function/method name (#3913 proto-guard discovery).
+   * Omit-when-absent — pre-upgrade channels and hand-built CFGs stay valid.
+   */
+  readonly functionName?: string;
+  /**
+   * Sorted unique characters that `param0` is proven to lie in (#3913), when
+   * the body is `return /^[class]+(?![\s\S])/i.test(param0)` (or an
+   * expression-bodied equivalent) with a refused-form-free class. `$` end
+   * anchors are refused (JS trailing-newline hole). Omit-when-absent.
+   */
+  readonly barrierAlphabet?: string;
   /** Source span of the owning function — anchors the BasicBlock node ids. */
   readonly functionStartLine: number;
   readonly functionEndLine: number;
@@ -278,6 +300,10 @@ export interface FunctionCfg {
    * {@link BasicBlockData.statements}. Present iff statement facts are.
    */
   readonly bindings?: readonly BindingEntry[];
+  /** Provider checked unsupported effects, including invisible closure writes. */
+  readonly refinementSafe?: boolean;
+  /** Exact primitive-string declaration contracts, never assertion-derived. */
+  readonly primitiveBindings?: readonly number[];
 }
 
 /**
@@ -287,6 +313,8 @@ export interface FunctionCfg {
  * `undefined` when the node is not a CFG-bearing function (the caller skips it).
  */
 export interface CfgVisitor<TNode = unknown> {
+  /** File-bound worker context, released after collection. Existing providers need no hook. */
+  forFile?(root: TNode, filePath: string): CfgVisitor<TNode>;
   buildFunctionCfg(fnNode: TNode, filePath: string): FunctionCfg | undefined;
 
   /**

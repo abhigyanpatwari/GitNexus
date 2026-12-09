@@ -39,6 +39,7 @@ def rows():
             "task_base_sha": "d" * 40,
             "oracle_digest": "e" * 64,
             "sandbox_backend": "bwrap",
+            "runtime_exposure": "none" if arm == "baseline_nomcp" else "stdio-only",
             "sandbox_dependency_content_digest": "9" * 64,
             "ok": True,
             "resolved": arm == "baseline_nomcp" or run != 1,
@@ -121,6 +122,44 @@ def test_evidence_is_bound_to_revision_task_set_repetitions_and_age(change):
 def test_gate_recomputes_measurements_instead_of_trusting_totals():
     report = build_report(rows(), metadata(), now=NOW)
     report["arms"]["baseline"]["solved"] = 3
+    with pytest.raises(ValueError, match="summary"):
+        validate_report(report, runtime_sha=SHA, task_set_digest=DIGEST, now=NOW)
+
+
+def test_proposal_reports_bind_usage_source_toolset_image_and_token_counts():
+    meta = {**metadata(), "executor": release_report.PROPOSAL_EXECUTOR, "usage_source": "fixture"}
+    measured = [dict(row, sandbox_backend="docker", executor=meta["executor"], usage_source="fixture",
+                     claude_version=release_report.PROPOSAL_CLIENT, worker_image=release_report.WORKER_IMAGE,
+                     runtime_sha=SHA, harness_sha=meta["harness_sha"], proposal_applied=True,
+                     input_tokens=11, output_tokens=7, cache_creation_input_tokens=0, cache_read_input_tokens=0)
+                for row in rows()]
+    report = build_report(measured, meta, now=NOW)
+    check = dict(runtime_sha=SHA, task_set_digest=DIGEST, now=NOW, expected_schema=release_report.PROPOSAL_SCHEMA)
+    validate_report(report, **check, expected_usage_source="fixture")
+    with pytest.raises(ValueError, match="usage source"):
+        validate_report(report, **check)
+    for changed in ({"usage_source": "anthropic"}, {"executor": None}, {"worker_image": "node:latest"},
+                    {"claude_version": "different"}, {"input_tokens": None}):
+        assert not build_report([{**measured[0], **changed}, *measured[1:]], meta, now=NOW)["complete"]
+    invalid = build_report([{**measured[0], "worker_image": [float("nan")]}, *measured[1:]], meta, now=NOW)
+    assert not invalid["complete"]
+    assert json.loads(json.dumps(invalid, allow_nan=False))["per_run"][0]["worker_image"] == [None]
+
+
+@pytest.mark.parametrize("exposure", [None, "readable", "none"])
+def test_mcp_measurements_require_host_recorded_socket_isolation(exposure):
+    measured = rows()
+    for row in measured:
+        row["runtime_exposure"] = "none" if row["arm"] == "baseline_nomcp" else "stdio-only"
+    measured[1]["runtime_exposure"] = exposure
+    assert build_report(measured, metadata(), now=NOW)["complete"] is False
+
+
+def test_historical_renderer_does_not_claim_socket_isolation():
+    report = build_report(rows(), metadata(), now=NOW)
+    for row in report["per_run"]:
+        row.pop("runtime_exposure", None)
+    assert "readable compiled runtime" in render_markdown(report)
     with pytest.raises(ValueError, match="summary"):
         validate_report(report, runtime_sha=SHA, task_set_digest=DIGEST, now=NOW)
 

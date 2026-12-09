@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { emitKotlinScopeCaptures } from '../../src/core/ingestion/languages/kotlin/captures.js';
+import { interpretKotlinTypeBinding } from '../../src/core/ingestion/languages/kotlin/interpret.js';
+import { kotlinNominalType } from '../../src/core/ingestion/languages/kotlin/nullable-heritage.js';
 
 function captureTexts(source: string): Array<Record<string, string>> {
   return emitKotlinScopeCaptures(source, 'fixture.kt').map((match) =>
@@ -138,4 +140,82 @@ describe('Kotlin scope captures', () => {
 
     expect(spuriousSelfBinding).toBeUndefined();
   });
+
+  it('retains the receiver of an extension function as this', () => {
+    const captures = captureTexts('fun Ctx.run() { work() }');
+    expect(
+      captures.some(
+        (match) =>
+          match['@type-binding.self'] !== undefined &&
+          match['@type-binding.name'] === 'this' &&
+          match['@type-binding.type'] === 'Ctx',
+      ),
+    ).toBe(true);
+  });
+});
+
+describe('Kotlin package-qualified call bindings (#3498 follow-up)', () => {
+  /** Every interpreted type binding for `x`, as `rawTypeName/source`. */
+  function bindingsOfX(source: string): string[] {
+    return emitKotlinScopeCaptures(source, 'fixture.kt')
+      .filter((match) => match['@type-binding.name']?.text === 'x')
+      .map((match) => interpretKotlinTypeBinding(match))
+      .filter((binding) => binding !== null)
+      .map((binding) => `${binding.rawTypeName}/${binding.source}`)
+      .sort();
+  }
+
+  it.each([
+    ['fun f() { val x = kqfmod.make() }', 'kqfmod.make'],
+    ['fun f() { val x = com.acme.mod.make() }', 'com.acme.mod.make'],
+    ['fun f() { val x = com.acme\n  .mod.make(1) }', 'com.acme.mod.make'],
+  ])('keeps the whole package path of %j', (source, path) => {
+    expect(bindingsOfX(source)).toEqual([`${path}()/constructor-inferred`]);
+  });
+
+  it.each([
+    ['a parameter', 'fun f(kqfmod: Shadow) { val x = kqfmod.make() }', 'kqfmod.make'],
+    ['an untyped local', 'fun f() { val kqfmod = load(); val x = kqfmod.make() }', 'kqfmod.make'],
+    [
+      'a property',
+      'class P(val kqfmod: Shadow) { fun f() { val x = kqfmod.make() } }',
+      'kqfmod.make',
+    ],
+    ['an import', 'import other.kqfmod\nfun f() { val x = kqfmod.make() }', 'kqfmod.make'],
+    [
+      'an import alias',
+      'import other.Thing as kqfmod\nfun f() { val x = kqfmod.make() }',
+      'kqfmod.make',
+    ],
+    ['a lambda parameter', 'fun f() { run { kqfmod -> val x = kqfmod.make() } }', 'kqfmod.make'],
+    ['the implicit lambda parameter', 'fun f() { run { val x = it.make() } }', 'it.make'],
+  ])('defers a shadowable %s to semantic lookup', (_label, source, callee) => {
+    expect(bindingsOfX(source)).toEqual([`${callee}()/constructor-inferred`]);
+  });
+
+  it.each([
+    ['a class name', 'fun f() { val x = Holder.create() }'],
+    ['a safe call', 'fun f() { val x = kqfmod?.make() }'],
+    ['a call in the chain', 'fun f() { val x = kqfmod.make().next() }'],
+    ['this', 'fun f() { val x = this.make() }'],
+  ])('binds nothing when the head is %s', (_label, source) => {
+    expect(bindingsOfX(source)).toEqual([]);
+  });
+});
+
+describe('Kotlin nominal projections', () => {
+  it('preserves keyword boundaries, soft names and escaped names', () => {
+    expect(kotlinNominalType('Map < *, Slot < in  `out String` > > ?')).toBe(
+      'Map<*,Slot<in `out String`>>?',
+    );
+    expect(kotlinNominalType('Slot<out>')).toBe('Slot<out>');
+    expect(kotlinNominalType('Slot<out.Payload>')).toBe('Slot<out.Payload>');
+    expect(kotlinNominalType('Slot<out Payload>')).toBe('Slot<out Payload>');
+    expect(kotlinNominalType('Slot<outPayload>')).toBe('Slot<outPayload>');
+  });
+
+  it.each(['*', 'Slot<in>', 'Slot<in *>', 'Slot<*?>', 'Slot<*,>', 'Slot<out in X>'])(
+    'declines malformed projection %s',
+    (type) => expect(kotlinNominalType(type)).toBeNull(),
+  );
 });

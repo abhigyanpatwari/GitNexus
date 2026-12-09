@@ -714,6 +714,7 @@ def _check_c_provenance_mutants(candidate: Path, base: Path, task: dict[str, obj
         ("inv-feature-c-include-provenance", "inv-feature-c-include-provenance-flag"),
         ("inv-feature-c-include-provenance", "inv-feature-c-include-provenance-delimiter"),
         ("inv-feature-list-repos-filter", "inv-feature-list-repos-filter"),
+        ("inv-feature-list-repos-filter", "inv-feature-list-repos-filter-policy"),
         ("cross-module-parse-retry", "cross-module-parse-retry"),
         ("cross-module-parse-retry", "cross-module-parse-retry-pool"),
     ],
@@ -736,6 +737,29 @@ def test_shipped_oracles_reject_task_base_and_accept_reference_fixes(
     subprocess.run(["git", "apply", str(patches / f"{reference}.patch")], cwd=candidate, check=True)
     positive = _verify_shipped_oracle(candidate, tasks[task_id])
     assert positive.returncode == 0, positive.stdout + positive.stderr
+    if task_id == "inv-feature-list-repos-filter":
+        typed = subprocess.run(
+            ["./node_modules/.bin/tsc", "--noEmit"],
+            cwd=candidate / "gitnexus",
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=180,
+        )
+        assert typed.returncode == 0, typed.stdout + typed.stderr
+        # Advertising the parameter alone must not satisfy the public oracle.
+        # Restore only the implementation, leaving the advertised schema intact.
+        implementation = Path(
+            "gitnexus/src/mcp/repository-policy.ts" if reference.endswith("-policy")
+            else "gitnexus/src/mcp/local/local-backend.ts"
+        )
+        path = candidate / implementation
+        original = path.read_bytes()
+        path.write_bytes((base / implementation).read_bytes())
+        try:
+            _assert_behavioral_rejection(_verify_shipped_oracle(candidate, tasks[task_id]), "total")
+        finally:
+            path.write_bytes(original)
     if task_id == "inv-feature-c-include-provenance":
         # A reference passing transpile-only Vitest is not enough: use the same
         # typed, authored verification that an evaluated repair must satisfy.
@@ -781,6 +805,26 @@ def test_in_flight_retry_oracle_rejects_startup_only_repairs(
     assert "AssertionError" in output
     assert "recovers the same file after two transient" in output
     assert "stops after two retries" in output
+
+
+@pytest.mark.skipif(os.name == "nt", reason="oracle controls use POSIX dependency symlinks and shell commands")
+def test_list_repos_oracle_rejects_a_filter_on_the_repository_path(
+    tmp_path: Path,
+    scenario_control_base: tuple[Path, dict[str, dict[str, object]]],
+) -> None:
+    # The task asks for a match on the repo name. Every other fixture path contains
+    # its repo's name, so without a path-only match the oracle could not tell them apart.
+    base, tasks = scenario_control_base
+    candidate = _oracle_control_candidate(base, tmp_path / "candidate")
+    patches = Path(__file__).resolve().parents[1] / "workflow_bench/oracles/reference"
+    subprocess.run(
+        ["git", "apply", str(patches / "inv-feature-list-repos-filter-path.patch")], cwd=candidate, check=True
+    )
+
+    _assert_behavioral_rejection(
+        _verify_shipped_oracle(candidate, tasks["inv-feature-list-repos-filter"]),
+        "filters case-insensitively before pagination",
+    )
 
 
 def test_weakened_authored_tests_cannot_produce_a_promotion_decision() -> None:

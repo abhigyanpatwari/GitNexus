@@ -1,6 +1,6 @@
-dd9744a196fa560f1ec1c30110e3d023722c606dcb7cd4f4e07a2da68dc481e9  ./darwin-arm64/tree-sitter-proto.node
-82bf2b335e7f8197be98a126a0c982a71ffb4c25c6780cc41463d57986a4727e  ./darwin-x64/tree-sitter-proto.node
-ba65d25de1fd881def2cf85f473094d90a45612bfa763f4f97d2841b3d7d715e  ./linux-arm64/tree-sitter-proto.node
-dea80ed2fb48a6d19866468f652ec48eab5435306c6477b213eafe51cbbbf2ee  ./linux-x64/tree-sitter-proto.node
-f057563de539abd6ada73aa9097e5bd1849bd6c31d721e34c791bf0388bfa237  ./win32-arm64/tree-sitter-proto.node
-4269e6e073f22ed777400b6f4b553f51974c5d641c56374046bf5c0692f4c841  ./win32-x64/tree-sitter-proto.node
+f62abdadce9515f88cfb40d69190e8f1fe64769a79f3ef63f35053cdfdb07a2c  ./darwin-arm64/tree-sitter-proto.node
+7e16911c3328b65fb3ceaff7bdca5cf25cb4165067ffd90579b6e3faa41ce173  ./darwin-x64/tree-sitter-proto.node
+964c4ef52e8c034bdba15a20f48122495fab2d4f871f90baa08a694d88ce8fa7  ./linux-arm64/tree-sitter-proto.node
+9be3deb965e5c41c46874634f3423ddba1a37ddc71b5ef1f66dba98a7e4de039  ./linux-x64/tree-sitter-proto.node
+5bd3291d0702e800d6af7b2fb3eecc3383f07650318cb763540ef075babeff3a  ./win32-arm64/tree-sitter-proto.node
+5e78d2e8bd1bec78b2df8602daa43d8a641ffee223c86e7d2c0d001f3d63f3c5  ./win32-x64/tree-sitter-proto.node

@@ -41,29 +41,6 @@ export const tsExportChecker: ExportChecker = (node, _name) => {
 /** Python: public if no leading underscore (convention). */
 export const pythonExportChecker: ExportChecker = (_node, name) => !name.startsWith('_');
 
-/** Java: check for 'public' modifier — modifiers are siblings of the name node, not parents. */
-export const javaExportChecker: ExportChecker = (node, _name) => {
-  let current: SyntaxNode | null = node;
-  while (current) {
-    if (current.parent) {
-      const parent = current.parent;
-      for (let i = 0; i < parent.childCount; i++) {
-        const child = parent.child(i);
-        if (child?.type === 'modifiers' && child.text?.includes('public')) {
-          return true;
-        }
-      }
-      if (parent.type === 'method_declaration' || parent.type === 'constructor_declaration') {
-        if (parent.text?.trimStart().startsWith('public')) {
-          return true;
-        }
-      }
-    }
-    current = current.parent;
-  }
-  return false;
-};
-
 /** C# declaration node types for sibling modifier scanning. */
 const CSHARP_DECL_TYPES = new Set([
   'method_declaration',

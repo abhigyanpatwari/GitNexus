@@ -1,11 +1,16 @@
 import { runtimeParseIdentity } from '../../helpers/runtime-parse-identity.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { providers } from '../../../src/core/ingestion/languages/index.js';
-import { getRelationships, runPipelineFromRepo, type PipelineOptions } from './helpers.js';
+import * as definitionIds from '../../../src/core/ingestion/scope-resolution/utils/definition-id.js';
+import {
+  getRelationships,
+  runPipelineFromRepo,
+  type PipelineOptions,
+} from '../../integration/resolvers/helpers.js';
 import {
   loadParseCache,
   saveParseCache,
@@ -24,7 +29,7 @@ const CALLABLE_FLOW_PROVIDER_COVERAGE = {
   [SupportedLanguages.JavaScript]: 'matrix',
   [SupportedLanguages.TypeScript]: 'dedicated',
   [SupportedLanguages.Python]: 'matrix',
-  [SupportedLanguages.Java]: 'matrix',
+  [SupportedLanguages.Java]: 'dedicated',
   [SupportedLanguages.C]: 'dedicated',
   [SupportedLanguages.CPlusPlus]: 'dedicated',
   [SupportedLanguages.CSharp]: 'matrix',
@@ -41,6 +46,9 @@ const CALLABLE_FLOW_PROVIDER_COVERAGE = {
   // Objective-C message sends are resolved by its ScopeResolver. The provider
   // does not emit callable-value-flow captures in this MVP.
   [SupportedLanguages.ObjectiveC]: 'not-applicable',
+  // R calls are resolved by its ScopeResolver. The provider does not emit
+  // callable-value-flow captures (no synthesizeCallableFlowCaptures use).
+  [SupportedLanguages.R]: 'not-applicable',
 } as const satisfies Record<SupportedLanguages, CallableFlowCoverage>;
 
 const PROVIDER_FLOW_CASES = [
@@ -72,23 +80,7 @@ second = first
 invoke(second)
 `,
   },
-  {
-    language: SupportedLanguages.Java,
-    extension: 'java',
-    caller: 'invoke',
-    target: 'target',
-    source: `
-class Demo {
-  static void target() {}
-  static void invoke(Runnable callback) { callback.run(); }
-  static void main(String[] args) {
-    Runnable first = Demo::target;
-    Runnable second = first;
-    invoke(second);
-  }
-}
-`,
-  },
+
   {
     language: SupportedLanguages.Kotlin,
     extension: 'kt',
@@ -306,7 +298,13 @@ function callableCallSiteLines(
         edge.target === target &&
         edge.rel.reason === 'callable-value-flow',
     )
-    .map((edge) => Number(edge.rel.id.match(/:(\d+):(\d+)$/)?.[1]))
+    .map((edge) =>
+      Number(
+        edge.rel.id
+          .slice(edge.rel.id.lastIndexOf(edge.rel.targetId) + edge.rel.targetId.length)
+          .match(/^:(\d+):\d+(?::\d+:\d+)?$/)?.[1],
+      ),
+    )
     .sort((left, right) => left - right);
 }
 
@@ -372,6 +370,25 @@ describe('callable value flow', () => {
     },
     90_000,
   );
+
+  it('keeps template-first Vue source coordinates unverified', async () => {
+    const fixture = PROVIDER_FLOW_CASES.find(({ extension }) => extension === 'vue')!;
+    const result = await runSource(
+      'vue',
+      '<template><div>Example</div></template>\n' + fixture.source,
+    );
+    expect(result.relationshipIntegrity?.unverifiedEdges).toBeGreaterThan(0);
+    expect(result.relationshipIntegrity?.checkedSites).toBe(0);
+  }, 90_000);
+
+  it('verifies complete Python call spans in original source coordinates', async () => {
+    const result = await runSource(
+      'py',
+      'class Service:\n    def ping(self):\n        pass\n\ndef caller(service: Service):\n    service.ping()\n',
+    );
+    expect(result.relationshipIntegrity?.checkedSites).toBeGreaterThan(0);
+    expect(result.relationshipIntegrity?.unverifiedEdges).toBe(0);
+  }, 90_000);
 
   it('resolves C function pointers, pointer copies, pointer-to-pointer loads, and two wrappers', async () => {
     const result = await runSource(
@@ -999,6 +1016,45 @@ fn main() {
     ).toEqual([]);
   }, 60_000);
 
+  it('indexes Go method formals by position when receivers share a method name', async () => {
+    const applyDeclarations = Array.from(
+      { length: 64 },
+      (_, index) => `func (Receiver${index}) Apply(callback func()) { callback() }`,
+    );
+    const sourceLines = [
+      'package main',
+      ...applyDeclarations.flatMap((declaration, index) => [
+        `type Receiver${index} struct{}`,
+        declaration,
+        `func target${index}() {}`,
+        `func run${index}() { var receiver Receiver${index}; receiver.Apply(target${index}) }`,
+      ]),
+    ];
+    const positions = vi.spyOn(definitionIds, 'definitionIdPosition');
+    try {
+      const result = await runSource('go', sourceLines.join('\n'));
+      const edges = getRelationships(result, 'CALLS')
+        .filter((edge) => edge.source === 'Apply' && edge.rel.reason === 'callable-value-flow')
+        .map((edge) => {
+          // Go method nodes store zero-based source rows.
+          const startRow = result.graph.getNode(edge.rel.sourceId)?.properties.startLine;
+          const declaration = startRow === undefined ? undefined : sourceLines[startRow];
+          return `${declaration} -> ${edge.target}`;
+        })
+        .sort();
+      expect(edges).toEqual(
+        applyDeclarations.map((declaration, index) => `${declaration} -> target${index}`).sort(),
+      );
+
+      const ownerPositionLookups = positions.mock.calls.filter(([id]) => id?.endsWith(':Apply'));
+      // The lookup is shared by several resolver stages. Allow a constant number of
+      // lookups per method while catching a full scan of the name bucket per formal.
+      expect(ownerPositionLookups.length).toBeLessThanOrEqual(applyDeclarations.length * 16);
+    } finally {
+      positions.mockRestore();
+    }
+  });
+
   it('pairs Go multi-value := positionally instead of cross-wiring (#2522 review)', async () => {
     const result = await runSource(
       'go',
@@ -1343,30 +1399,6 @@ second();
     );
 
     expect(callableTargetIds(result, 'main.js')).toEqual([]);
-  }, 60_000);
-
-  it('does not steal an ordinary Java method whose name matches a callable protocol', async () => {
-    const result = await runSource(
-      'java',
-      `
-class Worker {
-  void run() {}
-}
-class Demo {
-  static void entry() {
-    Worker worker = new Worker();
-    worker.run();
-  }
-}
-`,
-    );
-
-    expect(callsFrom(result, 'entry')).toContainEqual(expect.objectContaining({ target: 'run' }));
-    expect(
-      callsFrom(result, 'entry').some(
-        (edge) => edge.target === 'Worker' && edge.reason === 'callable-value-flow',
-      ),
-    ).toBe(false);
   }, 60_000);
 
   it('does not treat a callable invocation result as the callable itself', async () => {

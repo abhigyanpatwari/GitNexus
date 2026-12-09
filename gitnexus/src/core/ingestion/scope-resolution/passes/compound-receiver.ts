@@ -20,7 +20,9 @@
  * either don't trigger the call branch or skip this pass entirely.
  */
 
-import type { ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
+import type { MethodResultLookup } from './inferred-method-results.js';
+import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
+import type { Range, Scope, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ElementAccessRoute, ScopeResolver } from '../contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
@@ -31,19 +33,27 @@ import {
 } from '../../utils/template-arguments.js';
 import type { DecodedReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
-import type { DecorationStripper } from '../scope/walkers.js';
+import {
+  namespaceCallReturnType,
+  producerTypeRef,
+  qualifiedCalleeReturnType,
+} from './imported-return-types.js';
+import type { ClassBindingLookup, DecorationStripper } from '../scope/walkers.js';
 import {
   findClassBindingInScope,
   lookupNameClaim,
   hasExplicitNameClaim,
   resolveClassBindingForName,
+  resolveQualifiedClassSpelling,
   findEnclosingClassDef,
   findExportedDef,
+  namespaceImportAllowsMember,
   findExportedDefByName,
   findExportedDefIncludingImportedNames,
   findReceiverTypeBinding,
   isClassLike,
   isNamespaceNameShadowed,
+  moduleScopeIdOf,
 } from '../scope/walkers.js';
 
 /** Max depth for compound-receiver chain resolution (`a().b().c().d()`).
@@ -56,10 +66,15 @@ import {
  *  pathological recursion. */
 const COMPOUND_RECEIVER_MAX_DEPTH = 8;
 
-const MAP_TUPLE_SENTINEL_RE = /^__MAP_TUPLE_(\d+)__:(.+)$/;
+const MAP_TUPLE_SENTINEL_RE = /^__(ASYNC_)?MAP_TUPLE_(\d+)__:(.+)$/;
 
 /** Cast type the resolver can look up directly: a simple identifier. */
 const SIMPLE_CAST_TYPE_RE = /^[a-zA-Z_]\w*$/;
+
+/** A first paren group followed by `(`: under `castsAreTypeAssertions` the provider
+ *  never parenthesizes a cast operand, so this is a call on a grouped callee,
+ *  `(Factory)()`, or a cast of one, and not a cast to resolve. */
+const GROUPED_CALL_RE = /^\([^()]*\)\s*\(/;
 
 /** Classification-only shape for a cast type that is recognizable but
  *  NOT resolvable here: dotted qualifier (`com.example.Foo`), generic
@@ -74,12 +89,14 @@ const SIMPLE_CAST_TYPE_RE = /^[a-zA-Z_]\w*$/;
 const UNPARSEABLE_CAST_TYPE_RE =
   /^[a-zA-Z_]\w*(?:\s*\.\s*[a-zA-Z_]\w*)*(?:\s*<[^()]*>)?(?:\s*\[\s*\])*$/;
 
-function parseMapTupleSentinel(text: string): { tupleIdx: number; rhs: string } | null {
+export function parseMapTupleSentinel(
+  text: string,
+): { tupleIdx: number; rhs: string; asynchronous: boolean } | null {
   const match = MAP_TUPLE_SENTINEL_RE.exec(text);
   if (match === null) return null;
-  const [, idxStr, rhs] = match;
+  const [, asyncPrefix, idxStr, rhs] = match;
   if (idxStr === undefined || rhs === undefined) return null;
-  return { tupleIdx: Number(idxStr), rhs };
+  return { tupleIdx: Number(idxStr), rhs, asynchronous: asyncPrefix !== undefined };
 }
 
 /**
@@ -90,6 +107,9 @@ function parseMapTupleSentinel(text: string): { tupleIdx: number; rhs: string } 
 type ReceiverTypeRecorder = (spelling: string, defId: string) => void;
 
 interface ResolveCompoundReceiverOptions {
+  /** Read method result evidence only in an expression known to invoke the method. */
+  readonly inferBoundMethodResults?: MethodResultLookup;
+  readonly receiverBindingIsInstance?: (binding: TypeRef) => boolean;
   readonly onNameFallback?: () => void;
   readonly lookupPosition?: TypeRef['lookupPosition'];
   readonly namespaceTargetsAt?: (
@@ -104,6 +124,9 @@ interface ResolveCompoundReceiverOptions {
    * matches the returned class and reads the arguments off that spelling.
    */
   readonly recordReceiverType?: ReceiverTypeRecorder;
+  /** Owners of declaration-anchored types under this provider's lookup hooks.
+   *  A receiver pass may share this map while its scope bindings are immutable. */
+  readonly declaredReceiverOwners?: WeakMap<TypeRef, SymbolDefinition | null>;
   /** When true (default), if method lookup fails on the receiver's
    *  class, walk its fields and try the lookup on each field's class.
    *  Phase-9C "unified fixpoint" — Python-shaped heuristic. */
@@ -120,6 +143,15 @@ interface ResolveCompoundReceiverOptions {
    *  languages that hoist return-type bindings to Module scope (C#);
    *  otherwise we risk picking up unrelated module-level bindings. */
   readonly hoistTypeBindingsToModule?: boolean;
+  /** `ScopeResolver.hoistedTypeBindingsRequireOwner`: a binding found by that
+   *  walk counts only when a member of the class being asked about declared
+   *  it — see `hoistedMemberBinding`. */
+  readonly hoistedTypeBindingsRequireOwner?: boolean;
+  /** Authoritative method declarations from SemanticModel; no parallel symbol index. */
+  readonly lookupOwnedMethods?: (
+    ownerId: string,
+    memberName: string,
+  ) => readonly SymbolDefinition[];
   /** `ScopeResolver.resolveThisViaEnclosingClass` — the language declares that
    *  `this` IS the enclosing class rather than a per-function-scope binding.
    *  Read only by the `this` head seed below. */
@@ -130,11 +162,26 @@ interface ResolveCompoundReceiverOptions {
    *  `ScopeResolver` contract toggle of the same name for the
    *  classifier grammar and per-language opt-in rules. */
   readonly stripReceiverCastExpressions?: boolean;
+  /**
+   * With `stripReceiverCastExpressions`: the cast is a static type assertion (TypeScript
+   * `x as T`), which changes the type the checker sees and never the runtime object.
+   * So the target is looked up in the type namespace (`import type` counts), a receiver
+   * already known to be constructed as `A` stays `A`, and a target that names no class
+   * resolves nothing rather than guessing from the operand's declared type. A field or
+   * call-chain operand whose own class differs from the target also resolves nothing,
+   * because how its value was built is not recorded. The
+   * classifier handles recognized but unsupported outer targets separately.
+   * Default `false`.
+   */
+  readonly castsAreTypeAssertions?: boolean;
   /** Surface syntax this language uses to construct a value, so an
    *  inline constructor receiver can be typed. Derived from the contract
    *  rather than re-declared, so a future sub-field cannot be added there
    *  and silently ignored here (#2708). */
   readonly constructionSyntax?: ScopeResolver['constructionSyntax'];
+  /** `ScopeResolver.isTypeApplicationCall`: a call whose callee names a type
+   *  constructor yields that TYPE, typed like a bare construction. */
+  readonly isTypeApplicationCall?: ScopeResolver['isTypeApplicationCall'];
   /** Verified namespace handles visible in the current file. */
   readonly namespaceTargets?: ReadonlyMap<string, readonly string[]>;
   /** A namespace member may be a name the target module imported and
@@ -181,7 +228,36 @@ interface ResolveCompoundReceiverOptions {
    *  by the shared lookup's other callers — see the contract's own note on why
    *  this is opt-in rather than global. */
   readonly stripTypePreservingDecoration?: DecorationStripper;
+  /** `ScopeResolver.resolveQualifiedTypeSpellings`: a qualified declared or
+   *  return type (`rp::C`) that binds nothing is resolved through the precise
+   *  qualified route. Absent ⇒ both lookups are exactly as before. */
+  readonly qualifiedTypeSpellings?: boolean;
+  /** The definition a QUALIFIED callee (`rp::make`) names, through
+   *  `ScopeResolver.splitQualifiedCallee` + `resolveQualifiedReceiverMember`
+   *  — the same answer the qualified call itself got. Consulted for a
+   *  free-call head whose name binds no callable; absent ⇒ such a head types
+   *  nothing, exactly as before. */
+  readonly resolveQualifiedCallee?: (
+    callee: string,
+    inScope: ScopeId,
+    position?: TypeRef['lookupPosition'],
+    argumentsText?: string,
+  ) => SymbolDefinition | undefined;
+  /** `ScopeResolver.qualifiedTypeLookupSpelling`, tried before `rawName` by
+   *  declared and returned receiver types (member, head and fold lookups).
+   *  Absent ⇒ `rawName` alone, exactly as before. */
+  readonly qualifiedTypeLookupSpelling?: ScopeResolver['qualifiedTypeLookupSpelling'];
 }
+
+/** The options the two declared-type lookups below read. */
+type TypeLookupOptions = Pick<
+  ResolveCompoundReceiverOptions,
+  | 'recordReceiverType'
+  | 'onNameFallback'
+  | 'qualifiedTypeSpellings'
+  | 'qualifiedTypeLookupSpelling'
+  | 'namespaceMemberVisible'
+>;
 
 /** Is this hop the language's construction selector applied to the class
  *  itself — `Factory.new` — rather than an ordinary member named `new` on a
@@ -218,10 +294,14 @@ function escapeForRegExp(literal: string): string {
  * `isConstructionSelectorHop` (the `Class.new` spelling), this is where the
  * rule "constructing a class yields an instance of it" lives; the
  * per-language surface syntax arrives via `constructionSyntax` (#2708).
+ * A type application (`Stack(u8)`, `isTypeApplicationCall`) names
+ * its class the same way a bare construction does: the expression is the
+ * TYPE rather than an instance, which receiver typing does not distinguish.
  *
- * Returns undefined when the language declares no construction syntax,
- * when the callee names no class-like symbol reachable from `inScope`,
- * or when the keyword is required but absent — never a guess.
+ * Returns undefined when the language declares no construction syntax and
+ * the call is no type application, when the callee names no class-like
+ * symbol reachable from `inScope`, or when the keyword is required but
+ * absent — never a guess.
  */
 function resolveConstructionExpressionClass(
   fnExpr: string,
@@ -231,7 +311,8 @@ function resolveConstructionExpressionClass(
   options: ResolveCompoundReceiverOptions,
 ): SymbolDefinition | undefined {
   const syntax = options.constructionSyntax;
-  if (syntax === undefined) return undefined;
+  const typeApplication = options.isTypeApplicationCall?.(fnExpr) === true;
+  if (syntax === undefined && !typeApplication) return undefined;
 
   let calleeName: string | undefined;
   // The keyword is separated from the type by whatever trivia the source
@@ -240,12 +321,12 @@ function resolveConstructionExpressionClass(
   // rather than by exactly one space (#2708). `newService()` keeps failing
   // the match, which is the point: it is an ordinary call.
   const keywordMatch =
-    syntax.keyword === undefined
+    syntax?.keyword === undefined
       ? null
       : new RegExp(`^${escapeForRegExp(syntax.keyword)}\\s+`).exec(fnExpr);
   if (keywordMatch !== null) {
     calleeName = fnExpr.slice(keywordMatch[0].length).trim();
-  } else if (syntax.bare === true) {
+  } else if (syntax?.bare === true || typeApplication) {
     calleeName = fnExpr;
   }
   // A `new`-keyword language reaching here without the keyword is an
@@ -278,6 +359,16 @@ function resolveConstructionExpressionClass(
       )
         return undefined;
       const namespaceMatches = namespaceFiles
+        .filter((targetFile) =>
+          namespaceImportAllowsMember(
+            inScope,
+            namespaceName,
+            exportedName,
+            scopes,
+            options.lookupPosition,
+            targetFile,
+          ),
+        )
         .map((targetFile) =>
           options.namespaceExportsIncludeImportedNames === true
             ? findExportedDefIncludingImportedNames(
@@ -292,12 +383,24 @@ function resolveConstructionExpressionClass(
         .filter((def): def is SymbolDefinition => def !== undefined && isClassLike(def.type));
       return namespaceMatches.length === 1 ? namespaceMatches[0] : undefined;
     }
+    const published = declaredNamespaceValue(
+      namespaceName,
+      exportedName,
+      inScope,
+      scopes,
+      options.lookupPosition,
+    );
+    if (published !== undefined) {
+      const def = published?.size === 1 ? published.values().next().value?.def : undefined;
+      return def && isClassLike(def.type) ? def : undefined;
+    }
   }
 
   const direct = findClassBindingInScope(inScope, calleeName, scopes, undefined, {
     onNameFallback: options.onNameFallback,
     position: options.lookupPosition,
     purpose: 'value',
+    uniqueQualifiedNameFallback: typeApplication ? false : undefined,
   });
   if (direct !== undefined && isClassLike(direct.type)) return direct;
 
@@ -306,6 +409,7 @@ function resolveConstructionExpressionClass(
       onNameFallback: options.onNameFallback,
       position: options.lookupPosition,
       purpose: 'value',
+      uniqueQualifiedNameFallback: typeApplication ? false : undefined,
     });
     if (viaBaseName !== undefined && isClassLike(viaBaseName.type)) return viaBaseName;
   }
@@ -313,7 +417,8 @@ function resolveConstructionExpressionClass(
   // Qualified callee — `new ns.Service()` / `new Outer.Inner()`. Prefer an
   // unambiguous qualified-name match, then fall back to the trailing simple
   // name the way receiver resolution does elsewhere (#2708).
-  if (lastDot === -1) return undefined;
+  // Type-application syntax alone cannot justify a workspace-name guess.
+  if (lastDot === -1 || typeApplication) return undefined;
   const root = baseName.slice(0, baseName.indexOf('.'));
   const claim = lookupNameClaim(inScope, root, scopes, {
     position: options.lookupPosition,
@@ -431,27 +536,118 @@ interface FoldState {
  * resolves through the identical `findClassBindingInScope` call it did before
  * (`resolveClassBindingForName` tries that first, and a name with no `<`
  * returns immediately after it).
+ *
  */
 function classOfDeclaredType(
   typeRef: TypeRef,
   scopes: ScopeResolutionIndexes,
+  options: ResolveCompoundReceiverOptions,
   stripDecoration?: DecorationStripper,
-  recordReceiverType?: ReceiverTypeRecorder,
-  onNameFallback?: () => void,
 ): SymbolDefinition | undefined {
   // `declaredAtScope`, never a scope the caller chose: all five sites passed
   // exactly this `TypeRef`'s own anchor, and taking it as a parameter is what
   // would let a sixth quietly not — which is the hole this helper exists to
   // close, one level up.
+  // The report keeps the spelling it always had, whichever lookup answers: it
+  // is read only for type ARGUMENTS (#2912), and the qualified spelling has none.
   const spelling = erasedTypeApplication(typeRef) ?? typeRef.rawName;
-  const def = resolveClassBindingForName(
-    typeRef.declaredAtScope,
-    spelling,
+  // The cascade can omit the provider's stripper. Its answer may differ from
+  // the folded lookup of the same declaration. Fallback observers also need
+  // the actual lookup at each site to record whether its binding was grounded.
+  const owners =
+    stripDecoration === options.stripTypePreservingDecoration &&
+    options.onNameFallback === undefined
+      ? options.declaredReceiverOwners
+      : undefined;
+  const cached = owners?.get(typeRef);
+  if (cached !== undefined) {
+    return noteReceiverType(options.recordReceiverType, spelling, cached ?? undefined);
+  }
+  // An awaitable WRAPPER never names an owner. A spelling the language can
+  // unwrap under `await` (`Future<User>`, carried whole by a provider that
+  // keeps the wrapper so a member of the un-awaited value is not typed as a
+  // member of the result) is container evidence about what the position
+  // YIELDS, not a class the position IS. Erasing its arguments and binding the
+  // head name would let a workspace class that happens to share the wrapper's
+  // name — an SDK stub, a mock — capture every such receiver, and the
+  // unique-name fallback would then hand `(await f).save()` the stub's `save`.
+  // The position keeps its declared spelling, so an `await` step still
+  // advances it; a member folded directly off it declines. A language that
+  // strips the wrapper at capture time answers no await route and is unchanged.
+  if (options.elementTypeOf?.(spelling, { kind: 'await' }) !== undefined) {
+    owners?.set(typeRef, null);
+    return undefined;
+  }
+  const lookup: ClassBindingLookup = {
+    position: typeRef.lookupPosition,
+    purpose: typeRef.lookupPurpose ?? 'type',
+    onNameFallback: options.onNameFallback,
+    qualifiedTypeSpellings: options.qualifiedTypeSpellings,
+  };
+  const qualified = classOfQualifiedTypeSpelling(
+    typeRef,
     scopes,
-    stripDecoration,
-    { position: typeRef.lookupPosition, purpose: typeRef.lookupPurpose ?? 'type', onNameFallback },
+    options.qualifiedTypeLookupSpelling,
+    lookup,
+    options.namespaceMemberVisible,
   );
-  return noteReceiverType(recordReceiverType, spelling, def);
+  const def =
+    qualified === undefined
+      ? resolveClassBindingForName(
+          typeRef.declaredAtScope,
+          spelling,
+          scopes,
+          stripDecoration,
+          lookup,
+        )
+      : (qualified ?? undefined);
+  owners?.set(typeRef, def ?? null);
+  return noteReceiverType(options.recordReceiverType, spelling, def);
+}
+
+/**
+ * The class a declared type's QUALIFIED spelling names (`models.User`), or
+ * `null` when that spelling cannot resolve. `undefined` means the provider
+ * supplied no qualified spelling, so the caller may try the bare name.
+ *
+ * NAMESPACE-GROUNDED ONLY. The workspace-wide unique-name fallback is off for
+ * this attempt, so a hit came from the qualifier's import (its target files,
+ * filtered by `namespaceMemberVisible`), never from a name that happens to be
+ * unique. A qualified miss is authoritative: the bare `rawName` cannot name
+ * a different package's declaration just because it is unique in the repo.
+ *
+ * Use the scope selected by the provider for lexical imports. For a plain
+ * spelling, start at the module so a parameter named after its file-level
+ * import (`vault *vault.Vault`) does not hide the qualifier.
+ *
+ * Exported for the simple-typeBinding case in `receiver-bound-calls`, so a
+ * receiver typed through a field and one typed through a parameter cannot
+ * disagree on which package `models.User` means.
+ */
+export function classOfQualifiedTypeSpelling(
+  typeRef: TypeRef,
+  scopes: ScopeResolutionIndexes,
+  qualifiedTypeLookupSpelling: ScopeResolver['qualifiedTypeLookupSpelling'],
+  lookup: ClassBindingLookup,
+  namespaceMemberVisible: ClassBindingLookup['namespaceMemberVisible'],
+): SymbolDefinition | null | undefined {
+  // Runs for every declared-type lookup in every language, so nothing is
+  // allocated until the provider has actually returned a qualified spelling.
+  const qualified = qualifiedTypeLookupSpelling?.(typeRef, scopes);
+  if (qualified === null) return null;
+  if (qualified === undefined || qualified === typeRef.rawName) return undefined;
+  const spelling = typeof qualified === 'string' ? qualified : qualified.spelling;
+  const importScope =
+    typeof qualified === 'string'
+      ? (moduleScopeIdOf(typeRef.declaredAtScope, scopes) ?? typeRef.declaredAtScope)
+      : qualified.scope;
+  return (
+    resolveClassBindingForName(importScope, spelling, scopes, undefined, {
+      ...lookup,
+      namespaceMemberVisible,
+      uniqueQualifiedNameFallback: false,
+    }) ?? null
+  );
 }
 
 /**
@@ -488,20 +684,150 @@ function noteReceiverType(
  * arguments intact. The spelling is built only once the lookup has actually
  * found a class, because it is discarded otherwise — and every fold hop
  * through a call reaches this, generic or not.
+ *
+ * A qualified return type (`rp::C make();`) binds nothing through the bare
+ * lookup for the same reason a qualified declared type does not, so it takes
+ * the same opt-in qualified route as a last resort (see
+ * `ScopeResolver.resolveQualifiedTypeSpellings`).
  */
 function classOfReturnType(
   retType: TypeRef,
   scopes: ScopeResolutionIndexes,
-  record: ReceiverTypeRecorder | undefined,
-  onNameFallback?: () => void,
+  options: TypeLookupOptions,
 ): SymbolDefinition | undefined {
-  const def = findClassBindingInScope(retType.declaredAtScope, retType.rawName, scopes, undefined, {
-    position: retType.lookupPosition,
-    purpose: retType.lookupPurpose ?? 'type',
-    onNameFallback,
-  });
+  const qualified = classOfQualifiedTypeSpelling(
+    retType,
+    scopes,
+    options.qualifiedTypeLookupSpelling,
+    {
+      position: retType.lookupPosition,
+      purpose: retType.lookupPurpose ?? 'type',
+      onNameFallback: options.onNameFallback,
+      qualifiedTypeSpellings: options.qualifiedTypeSpellings,
+    },
+    options.namespaceMemberVisible,
+  );
+  const def =
+    qualified === undefined
+      ? (findClassBindingInScope(retType.declaredAtScope, retType.rawName, scopes, undefined, {
+          position: retType.lookupPosition,
+          purpose: retType.lookupPurpose ?? 'type',
+          onNameFallback: options.onNameFallback,
+        }) ??
+        (options.qualifiedTypeSpellings === true
+          ? resolveQualifiedClassSpelling(retType.declaredAtScope, retType.rawName, scopes)
+          : undefined))
+      : (qualified ?? undefined);
+  const record = options.recordReceiverType;
   if (def === undefined || record === undefined) return def;
   return noteReceiverType(record, erasedTypeApplication(retType) ?? retType.rawName, def);
+}
+
+/** Does `inner` lie entirely inside `outer`? Positions compare line-first. */
+function rangeWithin(inner: Range, outer: Range): boolean {
+  return (
+    (inner.startLine > outer.startLine ||
+      (inner.startLine === outer.startLine && inner.startCol >= outer.startCol)) &&
+    (inner.endLine < outer.endLine ||
+      (inner.endLine === outer.endLine && inner.endCol <= outer.endCol))
+  );
+}
+
+/**
+ * A member's type binding that the language hoisted out of `classScope` onto
+ * an ancestor (Module) scope.
+ *
+ * The hoisted bindings are keyed by the bare member NAME on the Module scope,
+ * so the name alone cannot say whose they are: `class A { getUser(): User }`
+ * and `class B { getUser(): Admin }` in one file leave a single `getUser`
+ * entry (the later one), an imported top-level function of the same name lands
+ * in the same map, and a class with no such member at all still finds it.
+ * Accepting by name types `a.getUser().save()` as `Admin.save`.
+ *
+ * With `hoistedTypeBindingsRequireOwner`, a unique owned declaration first
+ * supplies its exact recorded return type. Multiple declarations refuse the
+ * lookup, even when same-arity overloads share a graph ID. A declared member
+ * whose binding cannot be recovered returns null, stopping ancestor fallback;
+ * undefined means this owner declares no usable member. Without the toggle,
+ * the first ancestor binding is taken as before.
+ */
+function hoistedMemberBinding(
+  classScope: Scope,
+  ownerId: string,
+  memberName: string,
+  scopes: ScopeResolutionIndexes,
+  options: ResolveCompoundReceiverOptions,
+  index: WorkspaceResolutionIndex,
+  invoked = true,
+): TypeRef | null | undefined {
+  let declaration: SymbolDefinition | undefined;
+  if (options.hoistedTypeBindingsRequireOwner === true) {
+    const lookup = options.lookupOwnedMethods;
+    if (lookup === undefined) return null;
+    const owned = [
+      ...new Map(lookup(ownerId, memberName).map((def) => [def.nodeId, def])).values(),
+    ];
+    if (owned.length === 0) return undefined;
+    // A member reference is a callable value, not its invocation's return type.
+    if (!invoked || owned.length > 1) return null;
+    const member = owned[0]!;
+    for (const ancestor of scopes.methodDispatch.mroFor(ownerId)) {
+      if (ancestor === ownerId) continue;
+      for (const inherited of lookup(ancestor, memberName)) {
+        // Without argument labels or arity for this intermediate hop, only
+        // zero-argument overrides have an unambiguous inherited signature.
+        if (member.parameterCount !== 0 || inherited.parameterCount !== 0) return null;
+      }
+    }
+    const exact = index.declaredReturnTypeByCallableId.get(member.nodeId);
+    if (exact !== undefined) return exact;
+    declaration = member;
+  }
+  let curId: ScopeId | null = classScope.parent;
+  while (curId !== null) {
+    const curScope = scopes.scopeTree.getScope(curId);
+    if (curScope === undefined) return undefined;
+    const hoisted = curScope.typeBindings.get(memberName);
+    if (
+      hoisted !== undefined &&
+      (options.hoistedTypeBindingsRequireOwner !== true ||
+        (declaration?.declarationRange !== undefined &&
+          hoisted.bindingRange !== undefined &&
+          rangeWithin(declaration.declarationRange, hoisted.bindingRange)))
+    )
+      return hoisted;
+    curId = curScope.parent;
+  }
+  return declaration === undefined ? undefined : null;
+}
+
+/**
+ * The return type a free-call callee declares for ITSELF — read by definition
+ * identity (`producerTypeRef`), the way the chain follow types the bound form
+ * `auto x = make(); x.m()` — for when the name read finds no return binding
+ * under the callee's name. That happens whenever the callee arrived by a
+ * channel nothing mirrors a return binding through (a namespace directive), so
+ * `make().m()` dropped while the bound form beside it resolved.
+ *
+ * Only for a callee the name actually BINDS at the call. `findExportedDefByName`
+ * falls back to the first workspace callable of that name, and reading a
+ * return type off that guess typed a receiver from an unrelated module's
+ * same-named factory — a confident wrong edge where the name read declined.
+ */
+function boundCalleeReturnType(
+  fnDef: SymbolDefinition,
+  name: string,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  position: TypeRef['lookupPosition'],
+  index: WorkspaceResolutionIndex,
+): TypeRef | undefined {
+  const claim = lookupNameClaim(inScope, name, scopes, { position, purpose: 'value' });
+  const identities = new Set(claim.bindings.map((binding) => binding.def.nodeId));
+  return identities.size === 1 && identities.has(fnDef.nodeId)
+    ? (producerTypeRef(fnDef.nodeId, scopes) ??
+        index.declaredReturnTypeByCallableId.get(fnDef.nodeId))
+    : undefined;
 }
 
 function typeOfMemberOnClass(
@@ -510,6 +836,8 @@ function typeOfMemberOnClass(
   scopes: ScopeResolutionIndexes,
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions,
+  invoked = true,
+  inferredResult?: MethodResultLookup,
 ): FoldState | undefined {
   const classScopeByDefId = index.classScopeByDefId;
   const ownerChain = [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)];
@@ -517,13 +845,12 @@ function typeOfMemberOnClass(
     const classScope = classScopeByDefId.get(ownerId);
     const memberType = classScope?.typeBindings.get(memberName);
     if (memberType !== undefined) {
-      const def = classOfDeclaredType(
-        memberType,
-        scopes,
-        options.stripTypePreservingDecoration,
-        options.recordReceiverType,
-        options.onNameFallback,
-      );
+      // A receiver-relative result is the class the member was called on,
+      // which may be a subclass of the class that declares it.
+      const def =
+        invoked && memberType.receiverRelative === true
+          ? owner
+          : classOfDeclaredType(memberType, scopes, options, options.stripTypePreservingDecoration);
       // The declared type is reported even when it resolved to no class:
       // `Promise<User>` and `[]Repo` name nothing in the workspace, and an
       // await or index step unwrapping them is exactly how they become
@@ -543,41 +870,39 @@ function typeOfMemberOnClass(
     // without this walk the fold cannot type a single step in the first
     // language it ships for. Gated on the same contract flag
     // `resolveCompoundReceiverClass` uses, so a language that does not hoist
-    // cannot pick up an unrelated module-level binding of the same name.
-    if (classScope !== undefined && options.hoistTypeBindingsToModule === true) {
-      let curId: ScopeId | null = classScope.parent;
-      while (curId !== null) {
-        const curScope = scopes.scopeTree.getScope(curId);
-        if (curScope === undefined) break;
-        const hoisted = curScope.typeBindings.get(memberName);
-        if (hoisted !== undefined) {
-          // Same stripper the primary branch above passes. Omitting it here
-          // meant a decorated declared type (`*Host`) resolved on one branch and
-          // not the other, for the same member of the same class.
-          const def = classOfDeclaredType(
-            hoisted,
-            scopes,
-            options.stripTypePreservingDecoration,
-            options.recordReceiverType,
-            options.onNameFallback,
-          );
-          // Identical to the primary branch: a declared type that named no
-          // class is still a usable position when the next step unwraps it.
-          // Returning `undefined` here made `svc.getMap()['k'].run()` decline
-          // while byte-identical `byId['k'].run()` resolved, purely because ten
-          // languages route return-type bindings through this hoisted branch
-          // and the other through the class scope.
-          return {
-            def,
-            declaredType: hoisted.declaredSpelling ?? hoisted.rawName,
-            declaredAtScope: hoisted.declaredAtScope,
-          };
-        }
-        curId = curScope.parent;
-      }
+    // cannot pick up an unrelated module-level binding of the same name. A
+    // language that also sets `hoistedTypeBindingsRequireOwner` additionally
+    // refuses a same-named member of another class (see `hoistedMemberBinding`).
+    const hoisted =
+      classScope !== undefined && options.hoistTypeBindingsToModule === true
+        ? hoistedMemberBinding(classScope, ownerId, memberName, scopes, options, index, invoked)
+        : undefined;
+    if (hoisted === null) return undefined;
+    if (hoisted !== undefined) {
+      // Same stripper the primary branch above passes. Omitting it here
+      // meant a decorated declared type (`*Host`) resolved on one branch and
+      // not the other, for the same member of the same class.
+      const def = classOfDeclaredType(
+        hoisted,
+        scopes,
+        options,
+        options.stripTypePreservingDecoration,
+      );
+      // Identical to the primary branch: a declared type that named no
+      // class is still a usable position when the next step unwraps it.
+      // Returning `undefined` here made `svc.getMap()['k'].run()` decline
+      // while byte-identical `byId['k'].run()` resolved, purely because ten
+      // languages route return-type bindings through this hoisted branch
+      // and the other through the class scope.
+      return {
+        def,
+        declaredType: hoisted.declaredSpelling ?? hoisted.rawName,
+        declaredAtScope: hoisted.declaredAtScope,
+      };
     }
   }
-  return undefined;
+  const def = inferredMethodCallResult(owner, memberName, ownerChain, index, inferredResult);
+  return def && { def, declaredType: undefined, declaredAtScope: undefined };
 }
 
 /**
@@ -604,6 +929,77 @@ export function foldReceiverChain(
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions = {},
 ): SymbolDefinition | undefined {
+  const current = foldReceiverChainState(chain, inScope, scopes, index, options);
+  if (current === undefined) return undefined;
+  // A chain that ended without a class returns undefined naturally — no
+  // separate guard, because `def` IS the signal.
+  //
+  // The receiver-type report is made HERE, from the final `FoldState`, because
+  // that record pairs the class with the spelling that produced it BY
+  // CONSTRUCTION — same step, same lookup. The individual `classOfDeclaredType`
+  // calls inside the fold also report, including from steps that were later
+  // folded past, so the last of those is not reliably about the class the fold
+  // returns. Reporting the final state last makes it the one that stands.
+  if (current.def !== undefined && current.declaredType !== undefined) {
+    options.recordReceiverType?.(current.declaredType, current.def.nodeId);
+  }
+  return current.def;
+}
+
+/** Where a fully folded receiver chain landed — see {@link foldReceiverChainPosition}. */
+export interface FoldedReceiverPosition {
+  /** The class the final position resolved to; absent when its declared type
+   *  named no class in the program (`Dictionary<string, User>`, `String`). */
+  readonly def: SymbolDefinition | undefined;
+  /** That position's declared type AS WRITTEN, when a declaration typed it. */
+  readonly declaredType: string | undefined;
+  /** The scope the declared type was written in — its lookup anchor. */
+  readonly declaredAtScope: ScopeId | undefined;
+  /** Where that declared type was written, for lookups that depend on source order. */
+  readonly lookupPosition: TypeRef['lookupPosition'];
+}
+
+/**
+ * The position {@link foldReceiverChain} reaches, including a final position
+ * whose declared type named no class.
+ *
+ * `foldReceiverChain` answers "which class", so a chain ending at a member
+ * declared as `Dictionary<string, User>` reads as a miss there. That miss is
+ * itself informative: every step was typed by a declaration in the program, and
+ * the last one names a type the program does not contain. Exposed for the
+ * receiver-origin classifier, which needs exactly that to tell a library-typed
+ * receiver from an untypable one. Same fold, same declines — nothing is typed
+ * here that `foldReceiverChain` would not type — and it reports nothing to
+ * `recordReceiverType`.
+ */
+export function foldReceiverChainPosition(
+  chain: DecodedReceiverChain,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: ResolveCompoundReceiverOptions = {},
+): FoldedReceiverPosition | undefined {
+  const current = foldReceiverChainState(chain, inScope, scopes, index, {
+    ...options,
+    recordReceiverType: undefined,
+  });
+  if (current === undefined) return undefined;
+  return {
+    def: current.def,
+    declaredType: current.declaredType,
+    declaredAtScope: current.declaredAtScope,
+    lookupPosition: current.lookupPosition,
+  };
+}
+
+/** The fold behind {@link foldReceiverChain} and {@link foldReceiverChainPosition}. */
+function foldReceiverChainState(
+  chain: DecodedReceiverChain,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: ResolveCompoundReceiverOptions,
+): FoldState | undefined {
   // A truncated chain is missing the head that decides the final type. The
   // producer refuses to mint one, so this is defence in depth against a
   // future producer that does.
@@ -649,18 +1045,53 @@ export function foldReceiverChain(
     declaredAtScope: baseBinding?.declaredAtScope,
     lookupPosition: baseBinding?.lookupPosition ?? options.lookupPosition,
   };
+  const callsOnValue = inferredResultForCallChain(chain, options.inferBoundMethodResults);
 
   for (const step of chain.steps) {
     // A position whose declared type named no class can only be advanced by an
     // unwrapping step. Folding an ordinary member off it would look the member
     // up on the PREVIOUS class — a wrong owner, silently.
     //
-    // `await` IS identity, and soundly so: every language whose capture layer
-    // reduces the wrapper has ALREADY done it by the time a binding reaches the
-    // fold (TypeScript strips `Promise<X>`, C# strips `Task<X>`), and awaiting a
-    // value that is NOT a thenable yields that same value — so both regimes land
-    // on the identical answer and there is nothing to distinguish.
-    if (step.kind === 'await') continue;
+    // The language is asked FIRST whether the position's declared spelling is
+    // an awaitable it can unwrap (`elementTypeOf`, route `await`). A language
+    // that keeps the wrapper WHOLE in the binding (so that a member called on
+    // the un-awaited value cannot be typed as a member of the result) answers,
+    // and the step advances to what the wrapper yields, exactly as the index
+    // step does below — whether or not a class was found for the position: a
+    // class found for an awaitable spelling can only be a workspace class that
+    // shares the wrapper's name, never the value the await produces.
+    //
+    // When the language declines, `await` IS identity, and soundly so: every
+    // language whose capture layer reduces the wrapper has ALREADY done it by
+    // the time a binding reaches the fold (TypeScript strips `Promise<X>`, C#
+    // strips `Task<X>`), and awaiting a value that is NOT a thenable yields
+    // that same value — so both regimes land on the identical answer and there
+    // is nothing to distinguish. A provider without the route answers
+    // `undefined` and the step stays identity.
+    if (step.kind === 'await') {
+      const declared = current.declaredType;
+      const awaited =
+        declared === undefined ? undefined : options.elementTypeOf?.(declared, { kind: 'await' });
+      if (awaited === undefined) continue;
+      const scopeForLookup = current.declaredAtScope ?? inScope;
+      current = {
+        def: findClassBindingInScope(
+          scopeForLookup,
+          awaited,
+          scopes,
+          options.stripTypePreservingDecoration,
+          {
+            onNameFallback: options.onNameFallback,
+            position: current.lookupPosition,
+            purpose: 'type',
+          },
+        ),
+        declaredType: awaited,
+        declaredAtScope: scopeForLookup,
+        lookupPosition: current.lookupPosition,
+      };
+      continue;
+    }
     if (step.kind === 'index') {
       // An index step is NOT identity, and that asymmetry with `await` above is
       // the whole point. `await` on a non-promise is a no-op; a subscript on a
@@ -688,17 +1119,46 @@ export function foldReceiverChain(
         declared === undefined ? undefined : options.elementTypeOf?.(declared, { kind: 'index' });
       if (element === undefined) return undefined;
       const scopeForLookup = current.declaredAtScope ?? inScope;
-      const elementClass = findClassBindingInScope(
-        scopeForLookup,
-        element,
-        scopes,
-        options.stripTypePreservingDecoration,
-        {
-          onNameFallback: options.onNameFallback,
-          position: current.lookupPosition,
-          purpose: 'type',
-        },
-      );
+      // A dotted element (`Outer.Inner[]` → `Outer.Inner`) is a qualified
+      // spelling written where the container was declared, so it takes the
+      // provider's qualified route exactly as a declared type of that spelling
+      // would, and that route's refusal (`null`) is final. Without the hook, or
+      // when it supplies no qualified spelling, the lookup is unchanged.
+      const qualifiedElement = element.includes('.')
+        ? classOfQualifiedTypeSpelling(
+            {
+              rawName: element,
+              declaredSpelling: element,
+              declaredAtScope: scopeForLookup,
+              lookupPosition: current.lookupPosition,
+              lookupPurpose: 'type',
+              source: 'annotation',
+            },
+            scopes,
+            options.qualifiedTypeLookupSpelling,
+            {
+              position: current.lookupPosition,
+              purpose: 'type',
+              onNameFallback: options.onNameFallback,
+              qualifiedTypeSpellings: options.qualifiedTypeSpellings,
+            },
+            options.namespaceMemberVisible,
+          )
+        : undefined;
+      const elementClass =
+        qualifiedElement === undefined
+          ? findClassBindingInScope(
+              scopeForLookup,
+              element,
+              scopes,
+              options.stripTypePreservingDecoration,
+              {
+                onNameFallback: options.onNameFallback,
+                position: current.lookupPosition,
+                purpose: 'type',
+              },
+            )
+          : (qualifiedElement ?? undefined);
       if (elementClass === undefined) return undefined;
       current = {
         def: elementClass,
@@ -728,23 +1188,19 @@ export function foldReceiverChain(
     // get here.
     if (options.constructionSyntax?.selector === step.name) return undefined;
     if (current.def === undefined) return undefined;
-    const next = typeOfMemberOnClass(current.def, step.name, scopes, index, options);
+    const next = typeOfMemberOnClass(
+      current.def,
+      step.name,
+      scopes,
+      index,
+      options,
+      step.kind === 'call',
+      callsOnValue,
+    );
     if (next === undefined) return undefined;
     current = next;
   }
-  // A chain that ended without a class returns undefined naturally — no
-  // separate guard, because `def` IS the signal.
-  //
-  // The receiver-type report is made HERE, from the final `FoldState`, because
-  // that record pairs the class with the spelling that produced it BY
-  // CONSTRUCTION — same step, same lookup. The individual `classOfDeclaredType`
-  // calls inside the fold also report, including from steps that were later
-  // folded past, so the last of those is not reliably about the class the fold
-  // returns. Reporting the final state last makes it the one that stands.
-  if (current.def !== undefined && current.declaredType !== undefined) {
-    options.recordReceiverType?.(current.declaredType, current.def.nodeId);
-  }
-  return current.def;
+  return current;
 }
 
 /** A resolved compound receiver, together with the declared spelling that typed
@@ -846,7 +1302,11 @@ export function resolveCompoundReceiverClass(
   // cast logic runs.
   let workingText = text;
   if (options.stripReceiverCastExpressions === true && text.startsWith('(')) {
-    const stripped = stripCastWrappers(text);
+    const assertionCasts = options.castsAreTypeAssertions === true;
+    const stripped =
+      assertionCasts && GROUPED_CALL_RE.test(text)
+        ? { workingText: text, castType: undefined, unresolvableCast: false }
+        : stripCastWrappers(text);
     // A recognized cast whose target type cannot be looked up here:
     // the only safe outcome is to resolve nothing — falling through
     // to the pre-cast expression's own declared type would emit a
@@ -856,13 +1316,60 @@ export function resolveCompoundReceiverClass(
     // A captured cast type names the exact receiver type for method
     // resolution — the cast narrows the receiver's declared type, so
     // resolve to the CAST type, not the underlying expression's type.
-    if (stripped.castType !== undefined) {
+    // Under `castsAreTypeAssertions` construction evidence wins instead:
+    // an inline or bound construction keeps its class, and a field or
+    // call-chain operand whose own class differs resolves nothing.
+    // An inline construction (`new Repo() as unknown as Other`) is certain evidence of
+    // the runtime class, so the assertion never overrides it.
+    const keyword = options.constructionSyntax?.keyword;
+    if (
+      assertionCasts &&
+      stripped.castType !== undefined &&
+      keyword !== undefined &&
+      new RegExp(String.raw`^${escapeForRegExp(keyword)}\s+`).test(workingText)
+    ) {
+      const built = resolveCompoundReceiverClass(
+        workingText,
+        inScope,
+        scopes,
+        index,
+        options,
+        depth + 1,
+      );
+      if (built !== undefined) return built;
+    }
+    // A type assertion cannot change what a value was constructed as. Keep the
+    // construction evidence and ignore the conflicting assertion.
+    const constructedAs =
+      assertionCasts && stripped.castType !== undefined && SIMPLE_CAST_TYPE_RE.test(workingText)
+        ? findReceiverTypeBinding(inScope, workingText, scopes, {
+            position: options.lookupPosition,
+          })
+        : undefined;
+    if (stripped.castType !== undefined && constructedAs?.source !== 'constructor-inferred') {
       const cls = findClassBindingInScope(inScope, stripped.castType, scopes, undefined, {
         onNameFallback: options.onNameFallback,
         position: options.lookupPosition,
-        purpose: 'value',
+        purpose: assertionCasts ? 'type' : 'value',
       });
-      if (cls !== undefined) return cls;
+      if (cls !== undefined) {
+        // A field or call-chain operand carries no record of how its value was built,
+        // so a constructed `A` asserted as `B` would otherwise resolve to `B`. When the
+        // operand's own class is known and differs, the evidence conflicts: resolve nothing.
+        if (assertionCasts && (workingText.includes('.') || workingText.includes('('))) {
+          const operandClass = resolveCompoundReceiverClass(
+            workingText,
+            inScope,
+            scopes,
+            index,
+            options,
+            depth + 1,
+          );
+          if (operandClass !== undefined && operandClass.nodeId !== cls.nodeId) return undefined;
+        }
+        return cls;
+      }
+      if (assertionCasts) return undefined;
     }
   }
 
@@ -924,14 +1431,12 @@ export function resolveCompoundReceiverClass(
         });
       }
 
-      const viaTb = classOfDeclaredType(
-        tb,
-        scopes,
-        options.stripTypePreservingDecoration,
-        options.recordReceiverType,
-        options.onNameFallback,
-      );
+      const viaTb = classOfDeclaredType(tb, scopes, options, options.stripTypePreservingDecoration);
       if (viaTb !== undefined) return viaTb;
+
+      // A written type that names no class is not a callable alias. Appending
+      // () would turn an unresolved annotation into an invented invocation.
+      if (tb.lookupPurpose === 'type') return undefined;
 
       // Member-alias / call-result shapes store the RHS path on rawName
       // (`user.address`, `addr.getCity`) — resolve as a compound chain.
@@ -950,7 +1455,12 @@ export function resolveCompoundReceiverClass(
           tb.declaredAtScope,
           scopes,
           index,
-          { ...options, lookupPosition: tb.lookupPosition, receiverChain: undefined },
+          {
+            ...options,
+            lookupPosition: tb.lookupPosition,
+            receiverChain: undefined,
+            inferBoundMethodResults: methodResultForBinding(tb, options.inferBoundMethodResults),
+          },
           depth + 1,
         );
         if (dottedCall !== undefined) return dottedCall;
@@ -1026,25 +1536,38 @@ export function resolveCompoundReceiverClass(
         purpose: 'value',
       });
       if (fnDef !== undefined) {
-        const retType = findReceiverTypeBinding(inScope, fnExpr, scopes, {
-          position: options.lookupPosition,
-        });
+        const retType =
+          findReceiverTypeBinding(inScope, fnExpr, scopes, {
+            position: options.lookupPosition,
+          }) ??
+          boundCalleeReturnType(fnDef, fnExpr, inScope, scopes, options.lookupPosition, index);
         const viaReturn =
-          retType === undefined
-            ? undefined
-            : classOfReturnType(
-                retType,
-                scopes,
-                options.recordReceiverType,
-                options.onNameFallback,
-              );
+          retType === undefined ? undefined : classOfReturnType(retType, scopes, options);
+        if (viaReturn !== undefined) return viaReturn;
+      } else {
+        // A qualified callee (`rp::make`, from `rp::make().m()` or the binding
+        // `auto x = rp::make()`) binds no name; its definition comes from the
+        // language's qualified-member lookup — the qualifier is the evidence —
+        // and its return type from that definition's own declaration.
+        const qualifiedDef = options.resolveQualifiedCallee?.(
+          fnExpr,
+          inScope,
+          options.lookupPosition,
+          workingText.slice(openIdx + 1, -1),
+        );
+        const retType =
+          qualifiedDef === undefined ? undefined : producerTypeRef(qualifiedDef.nodeId, scopes);
+        const viaReturn =
+          retType === undefined ? undefined : classOfReturnType(retType, scopes, options);
         if (viaReturn !== undefined) return viaReturn;
       }
       // Inline construction — `Service(db).m()` / `new Service(db).m()`.
       // The constructed value IS the receiver, so there is no binding to
       // read a type off; the return-type path above cannot help either,
       // because a class has no return-type binding. Type it from the
-      // class the callee names (#2708).
+      // class the callee names (#2708). A type application (`Stack(u8)
+      // .init()`) reaches here too: its callee returns `type`, which binds
+      // nothing.
       return resolveConstructionExpressionClass(fnExpr, inScope, scopes, index, options);
     }
 
@@ -1065,9 +1588,24 @@ export function resolveCompoundReceiverClass(
       // indistinguishable from an untyped member call here. Only the namespace
       // map makes the constructor interpretation safe.
       if (options.namespaceTargets?.has(objExpr) === true) {
+        // A namespace function with a return annotation types the call like a
+        // named import of that function (#3498).
+        const returned = namespaceCallReturnType(fnExpr, inScope, scopes, options.lookupPosition);
+        const viaReturn =
+          returned === undefined ? undefined : classOfReturnType(returned, scopes, options);
+        if (viaReturn !== undefined) return viaReturn;
         return resolveConstructionExpressionClass(fnExpr, inScope, scopes, index, options);
       }
-      return undefined;
+      // A dotted callee path only the provider can read (`com.acme.mod.make()`,
+      // #3498): `objExpr` resolved to no class because it names no value.
+      const returned = qualifiedCalleeReturnType(
+        fnExpr,
+        inScope,
+        scopes,
+        options.resolveQualifiedCallee,
+        workingText.slice(openIdx + 1, -1),
+      );
+      return returned === undefined ? undefined : classOfReturnType(returned, scopes, options);
     }
 
     // Does `objExpr` name the CLASS ITSELF (`Factory.new`) rather than a
@@ -1096,6 +1634,8 @@ export function resolveCompoundReceiverClass(
     }
 
     let retType: TypeRef | undefined;
+    // The class the method is called on, for a receiver-relative return type.
+    let receiverClass = objClass;
     const ownerChain = [objClass.nodeId, ...scopes.methodDispatch.mroFor(objClass.nodeId)];
     for (const ownerId of ownerChain) {
       const cs = classScopeByDefId.get(ownerId);
@@ -1111,19 +1651,12 @@ export function resolveCompoundReceiverClass(
       // enabling it unconditionally would let other languages pick up
       // unrelated module-level bindings. See contract doc for the
       // invariant and `propagateImportedReturnTypes` for how the
-      // hoisted bindings originate.
+      // hoisted bindings originate. `hoistedMemberBinding` also applies the
+      // owner join when the language asks for it.
       if (cs !== undefined && options.hoistTypeBindingsToModule === true) {
-        let curId: ScopeId | null = cs.parent;
-        while (curId !== null) {
-          const curScope = scopes.scopeTree.getScope(curId);
-          if (curScope === undefined) break;
-          const cand = curScope.typeBindings.get(methodName);
-          if (cand !== undefined) {
-            retType = cand;
-            break;
-          }
-          curId = curScope.parent;
-        }
+        const hoisted = hoistedMemberBinding(cs, ownerId, methodName, scopes, options, index);
+        if (hoisted === null) return undefined;
+        retType = hoisted;
         if (retType !== undefined) break;
       }
     }
@@ -1144,6 +1677,7 @@ export function resolveCompoundReceiverClass(
           const candidate = fcs?.typeBindings.get(methodName);
           if (candidate !== undefined) {
             retType = candidate;
+            receiverClass = fieldClass;
             break;
           }
         }
@@ -1164,8 +1698,17 @@ export function resolveCompoundReceiverClass(
       }
     }
 
-    if (retType === undefined) return undefined;
-    return classOfReturnType(retType, scopes, options.recordReceiverType, options.onNameFallback);
+    if (retType === undefined) {
+      return inferredMethodCallResult(
+        objClass,
+        methodName,
+        ownerChain,
+        index,
+        inferredResultOnValue(objExpr, objIsClassConstant, inScope, scopes, options),
+      );
+    }
+    if (retType.receiverRelative === true) return receiverClass;
+    return classOfReturnType(retType, scopes, options);
   }
 
   // Mixed dotted + call chain: `obj.field.method().field.method()…`.
@@ -1255,13 +1798,7 @@ export function resolveCompoundReceiverClass(
   // two had a fixture. See `classOfDeclaredType` for why this cannot change a
   // `TypeRef` that was never reduced.
   let currentClass: SymbolDefinition | undefined = headType
-    ? classOfDeclaredType(
-        headType,
-        scopes,
-        undefined,
-        options.recordReceiverType,
-        options.onNameFallback,
-      )
+    ? classOfDeclaredType(headType, scopes, options)
     : findClassBindingInScope(inScope, headMemberName, scopes, undefined, {
         onNameFallback: options.onNameFallback,
         position: options.lookupPosition,
@@ -1381,17 +1918,17 @@ export function resolveCompoundReceiverClass(
       options.hoistTypeBindingsToModule === true &&
       cs !== undefined
     ) {
-      let curId: ScopeId | null = cs.parent;
-      while (curId !== null) {
-        const curScope = scopes.scopeTree.getScope(curId);
-        if (curScope === undefined) break;
-        const cand = curScope.typeBindings.get(memberName);
-        if (cand !== undefined) {
-          memberType = cand;
-          break;
-        }
-        curId = curScope.parent;
-      }
+      const hoisted = hoistedMemberBinding(
+        cs,
+        currentClass.nodeId,
+        memberName,
+        scopes,
+        options,
+        index,
+        segment.includes('('),
+      );
+      if (hoisted === null) return undefined;
+      memberType = hoisted;
     }
     if (memberType === undefined) {
       // Trailing segment may be a method name without `()` — e.g.
@@ -1404,7 +1941,7 @@ export function resolveCompoundReceiverClass(
           inScope,
           scopes,
           index,
-          options,
+          { ...options, inferBoundMethodResults: undefined },
           depth + 1,
         );
         if (asCall !== undefined) return asCall;
@@ -1417,13 +1954,7 @@ export function resolveCompoundReceiverClass(
     // grounds fell through here — a declined fold is documented as "no answer",
     // never a veto — and this walk re-minted `other.py:Mapped` from the
     // workspace index. Same rule, same lookup, so the two routes now agree.
-    let nextClass = classOfDeclaredType(
-      memberType,
-      scopes,
-      undefined,
-      options.recordReceiverType,
-      options.onNameFallback,
-    );
+    let nextClass = classOfDeclaredType(memberType, scopes, options);
     if (nextClass === undefined) {
       const fromMap = unwrapMapValueToClass(memberType, scopes, options.onNameFallback);
       if (fromMap !== undefined) nextClass = fromMap;
@@ -1470,6 +2001,72 @@ function stripCallParens(segment: string): string {
   const open = segment.indexOf('(');
   if (open === -1) return segment;
   return segment.slice(0, open);
+}
+
+/** A constructor-inferred binding records a callee, including one with a compound receiver. */
+export function methodResultForBinding(
+  binding: TypeRef,
+  lookup: MethodResultLookup | undefined,
+): MethodResultLookup | undefined {
+  return binding.source === 'constructor-inferred' ? lookup : undefined;
+}
+
+/** A grouped construction such as (Factory()) can be the base of a structural call chain. */
+function inferredResultForCallChain(
+  chain: DecodedReceiverChain,
+  lookup: MethodResultLookup | undefined,
+): MethodResultLookup | undefined {
+  if (!lookup || !chain.baseReceiverName.endsWith(')')) return undefined;
+  return chain.steps.every((step) => step.kind === 'call') ? lookup : undefined;
+}
+
+/** Fetching a method through a class leaves its receiver unbound. Determine whether this expression supplies one. */
+function inferredResultOnValue(
+  expression: string,
+  isClassConstant: boolean,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  options: ResolveCompoundReceiverOptions,
+): MethodResultLookup | undefined {
+  const lookup = options.inferBoundMethodResults;
+  if (!lookup || isClassConstant) return undefined;
+  if (expression.endsWith(')')) return lookup;
+  const binding = findReceiverTypeBinding(scope, expression, scopes, {
+    position: options.lookupPosition,
+  });
+  if (!binding || binding.declaredSpelling !== undefined) return undefined;
+  if (binding.source === 'self')
+    return options.receiverBindingIsInstance?.(binding) ? lookup : undefined;
+  return binding.source === 'parameter-annotation' ||
+    binding.source === 'annotation' ||
+    binding.source === 'constructor-inferred'
+    ? lookup
+    : undefined;
+}
+
+/** Only the first owner declaring the method can supply its result. */
+function inferredMethodCallResult(
+  receiver: SymbolDefinition,
+  methodName: string,
+  ownerChain: readonly string[],
+  index: WorkspaceResolutionIndex,
+  lookup: MethodResultLookup | undefined,
+): SymbolDefinition | undefined {
+  if (!lookup) return undefined;
+  for (const ownerId of ownerChain) {
+    const ownerScope = index.classScopeByDefId.get(ownerId);
+    const members = ownerScope?.bindings.get(methodName);
+    if (!members?.length) continue;
+    const member = members.length === 1 ? members[0]?.def : undefined;
+    if (member?.type !== 'Method') return undefined;
+    const origin = lookup(member, methodName);
+    if (origin === 'receiver') return receiver;
+    if (origin === 'declaring-type') {
+      return ownerScope?.ownedDefs.find((def) => def.nodeId === ownerId);
+    }
+    return undefined;
+  }
+  return undefined;
 }
 
 /** True when `startScope` sits under a Class scope with no Function
@@ -1697,17 +2294,17 @@ function resolveMapValueTypeNameFromPrefix(
     if (cs === undefined) return undefined;
     let memberType = cs.typeBindings.get(memberName);
     if (memberType === undefined && options.hoistTypeBindingsToModule === true) {
-      let curId: ScopeId | null = cs.parent;
-      while (curId !== null) {
-        const curScope = scopes.scopeTree.getScope(curId);
-        if (curScope === undefined) break;
-        const cand = curScope.typeBindings.get(memberName);
-        if (cand !== undefined) {
-          memberType = cand;
-          break;
-        }
-        curId = curScope.parent;
-      }
+      const hoisted = hoistedMemberBinding(
+        cs,
+        currentClass.nodeId,
+        memberName,
+        scopes,
+        options,
+        index,
+        segment.includes('('),
+      );
+      if (hoisted === null) return undefined;
+      memberType = hoisted;
     }
     if (memberType === undefined) return undefined;
     lastMemberType = memberType;

@@ -192,6 +192,39 @@ describe('emitCppScopeCaptures — function declarations', () => {
     expect(m).toBeDefined();
     expect(m!['@declaration.name'].text).toBe('foo');
   });
+
+  it.each([
+    ['lvalue ref definition', 'int& slot() { return g; }', 'slot'],
+    ['const ref definition', 'const int& peek() { return g; }', 'peek'],
+    ['rvalue ref definition', 'int&& take() { return 1; }', 'take'],
+    ['lvalue ref prototype', 'int& slot();', 'slot'],
+    ['deleted ref declaration', 'int& gone() = delete;', 'gone'],
+    ['pointer ref definition', 'int*& cell() { return p; }', 'cell'],
+    ['pointer ref prototype', 'int*& cell();', 'cell'],
+  ])(
+    'captures free function with reference return (%s) as @declaration.function',
+    (_label, src, name) => {
+      const m = findMatch(src, (t) => t.includes('@declaration.function'));
+      expect(m).toBeDefined();
+      expect(m!['@declaration.name'].text).toBe(name);
+    },
+  );
+
+  it.each([
+    ['free ref definition', 'User& getUser() { static User u; return u; }', 'getUser'],
+    ['free const ref definition', 'const User& getUser() { static User u; return u; }', 'getUser'],
+    ['free ref prototype', 'User& getUser();', 'getUser'],
+    ['inline method ref definition', 'class Foo { User& getUser() { return u; } };', 'getUser'],
+    ['inline method ref prototype', 'class Foo { User& getUser(); };', 'getUser'],
+  ])('captures %s return type binding', (_label, src, name) => {
+    const m = findMatch(
+      src,
+      (t) => t.includes('@type-binding.return') && t.includes('@type-binding.name'),
+    );
+    expect(m).toBeDefined();
+    expect(m!['@type-binding.name'].text).toBe(name);
+    expect(m!['@type-binding.type'].text).toBe('User');
+  });
 });
 
 // ── Declarations — fields ───────────────────────────────────────────────────
@@ -612,6 +645,42 @@ describe('C++ pointer parameter — declared spelling', () => {
     // `User**` matches no type-binding pattern at all, so there is no binding to
     // carry evidence — the same safe outcome by a different route.
     expect(bindings).not.toHaveProperty('grid');
+  });
+});
+
+/**
+ * Which name a declaration binds, and to what type — for the shapes where the
+ * written declaration names no type directly (`auto`) or names it in a way only
+ * one syntactic position may claim (a function prototype).
+ */
+describe('C++ deduced and prototype type bindings', () => {
+  function rawTypeOf(src: string, name: string): string | undefined {
+    const parsed = extractParsedFile(cppProvider, src, 'test.cpp');
+    const refs = (parsed?.scopes ?? []).flatMap((scope) => {
+      const ref = scope.typeBindings.get(name);
+      return ref === undefined ? [] : [ref.rawName];
+    });
+    return refs[0];
+  }
+
+  it.each<[string, string, string | undefined]>([
+    // `auto` names no type; a leftover placeholder binds nothing.
+    ['void f() { auto n = 5; }', 'n', undefined],
+    ['auto g = [](auto v) { return v; };', 'v', undefined],
+    // A qualified callee is bound as written, like a bare one.
+    ['void f() { auto x = make(); }', 'x', 'make'],
+    ['void f() { auto x = rp::make(); }', 'x', 'rp::make'],
+    ['void f() { auto x = a::b::make(); }', 'x', 'a::b::make'],
+    // A template factory keeps its dedicated rule (the template argument).
+    ['void f() { auto x = std::make_shared<Dog>(); }', 'x', 'Dog'],
+    // A prototype records its return type at namespace scope, through an
+    // include guard, and never in a function body (the most vexing parse).
+    ['D makeD();', 'makeD', 'D'],
+    ['D* makeP();', 'makeP', 'D'],
+    ['#ifndef G\n#define G\nnamespace rp { C make(); }\n#endif\n', 'make', 'C'],
+    ['void f() { E y(); }', 'y', undefined],
+  ])('%s binds %s to %s', (src, name, expected) => {
+    expect(rawTypeOf(src, name)).toBe(expected);
   });
 });
 

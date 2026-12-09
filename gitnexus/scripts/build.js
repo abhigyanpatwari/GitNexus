@@ -10,6 +10,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runWebBuild } from './build-web.js';
@@ -52,6 +53,22 @@ if (!fs.existsSync(SHARED_ROOT)) {
   process.exit(1);
 }
 
+const HOOK_LAUNCHER_SOURCE = path.resolve(
+  ROOT,
+  '..',
+  'gitnexus-claude-plugin',
+  'hooks',
+  'gitnexus-hook.js',
+);
+if (!fs.existsSync(HOOK_LAUNCHER_SOURCE)) {
+  console.error(
+    `[build] Claude hook launcher source not found at ${HOOK_LAUNCHER_SOURCE}.\n` +
+      'Build from the full monorepo checkout, or include ' +
+      'gitnexus-claude-plugin/hooks/gitnexus-hook.js in the build context before running npm ci or npm run build.',
+  );
+  process.exit(1);
+}
+
 // Launch tsc as `node typescript/lib/tsc.js` on every OS. The `.bin/tsc` /
 // `tsc.cmd` shims are Windows-only wrappers; `execFileSync` cannot spawn a
 // `.cmd` without a shell, and a separate `npm ci` in gitnexus-shared would
@@ -75,6 +92,10 @@ runTsc(SHARED_ROOT);
 // ── 2. Build gitnexus ──────────────────────────────────────────────
 console.log('[build] compiling gitnexus…');
 runTsc(ROOT);
+
+// Package the thin launcher from its single authored source. It contains no
+// hook behavior; setup installs it to recover if an npm execution cache moves.
+fs.copyFileSync(HOOK_LAUNCHER_SOURCE, path.join(DIST, 'cli', 'claude-hook-launcher.cjs'));
 
 // ── 3. Copy shared dist ────────────────────────────────────────────
 console.log('[build] copying shared module into dist/_shared…');
@@ -114,6 +135,64 @@ function walk(dir, extensions, cb) {
 }
 
 walk(DIST, ['.js', '.d.ts'], rewriteFile);
+
+// ── 4b. Bundle worker entries ───────────────────────────────────────
+// Node worker threads share no ESM module cache: every worker isolate
+// re-loads the whole unbundled module graph (measured ~2.0s per worker).
+// Bundle the worker's internal module graph to reduce startup time.
+console.log('[build] bundling worker entries…');
+const parseWorkerIn = path.join(DIST, 'core', 'ingestion', 'workers', 'parse-worker.js');
+const parseWorkerOut = path.join(DIST, 'core', 'ingestion', 'workers', 'parse-worker.bundled.js');
+if (fs.existsSync(parseWorkerIn)) {
+  const { build } = await import('esbuild');
+  const { workerBundleInputs } = await import('./worker-bundle-inputs.js');
+  const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const inputs = new Map();
+  const { outputFiles, metafile } = await build({
+    write: false,
+    metafile: true,
+    plugins: [
+      {
+        name: 'record-worker-inputs',
+        setup(context) {
+          context.onLoad({ filter: /.*/, namespace: 'file' }, ({ path: input }) => {
+            const contents = fs.readFileSync(input);
+            const relative = path.relative(DIST, input).split(path.sep).join('/');
+            inputs.set(relative, digest(contents));
+            return { contents, loader: 'default', resolveDir: path.dirname(input) };
+          });
+        },
+      },
+    ],
+    absWorkingDir: ROOT,
+    entryPoints: [parseWorkerIn],
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    outfile: parseWorkerOut,
+    // Keep package resolution in the installed runtime. The parent and its workers
+    // share query definitions, and each dynamic loader resolves from its own module.
+    packages: 'external',
+    external: [
+      path.join(DIST, 'core', 'ingestion', 'tree-sitter-queries.js'),
+      path.join(DIST, 'core', 'logger.js'),
+      path.join(DIST, 'core', 'tree-sitter', 'grammar-sources.js'),
+    ],
+    banner: {
+      js: "import{createRequire as __createRequire}from'node:module';const require=__createRequire(import.meta.url);",
+    },
+    logLevel: 'error',
+  });
+  const contents = outputFiles[0].contents;
+  const receipt = {
+    bundle: digest(contents),
+    inputs: workerBundleInputs(metafile.inputs, inputs, ROOT, DIST),
+  };
+  fs.writeFileSync(parseWorkerOut, contents);
+  fs.appendFileSync(parseWorkerOut, '// gitnexus-worker-receipt ' + JSON.stringify(receipt) + '\n');
+} else {
+  console.warn('[build] parse-worker.js missing — skipping worker bundle');
+}
 
 // ── 5. Make CLI entry executable ────────────────────────────────────
 const cliEntry = path.join(DIST, 'cli', 'index.js');

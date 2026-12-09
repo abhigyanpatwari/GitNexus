@@ -164,6 +164,31 @@ def test_runner_requires_a_named_model_and_supports_expensive_opt_in():
         normalized_model_identifier("   ")
 
 
+def test_default_sweep_includes_no_gitnexus_comparison_and_repeated_measurements():
+    args = build_parser().parse_args(["--tasks", "tasks.yaml", "--model", "pinned-model"])
+    assert args.runs == 3
+    assert args.arms == ["workflow", "workflow_direct", "baseline", "baseline_nomcp"]
+    assert args.include_expensive is False
+
+
+def test_explicit_smoke_sweep_can_limit_the_model_budget():
+    args = build_parser().parse_args(
+        [
+            "--tasks",
+            "tasks.yaml",
+            "--model",
+            "pinned-model",
+            "--runs",
+            "1",
+            "--arms",
+            "baseline_nomcp",
+            "baseline",
+        ]
+    )
+    assert args.runs == 1
+    assert args.arms == ["baseline_nomcp", "baseline"]
+
+
 @pytest.mark.parametrize(
     "alias",
     ["Auto", "AUTO", "latest", "provider/latest", "provider:Latest", "provider@LATEST"],
@@ -180,28 +205,28 @@ def test_eval_ci_uses_locked_uv_and_blocking_native_containment_jobs():
     workflow = (repo_root / ".github" / "workflows" / "ci-tests.yml").read_text()
     workflow_document = yaml.safe_load(workflow)
     containment = workflow_document["jobs"]["eval-containment-linux"]
+    assert containment["strategy"] == {
+        "fail-fast": False, "matrix": {"os": ["ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04"]},
+    }
+    assert containment["runs-on"] == "${{ matrix.os }}"
     containment_steps = {step.get("name"): step for step in containment["steps"] if "name" in step}
     containment_node_setup = next(
         step for step in containment["steps"] if str(step.get("uses", "")).startswith("actions/setup-node@")
     )
     claude_lock = json.loads((repo_root / ".github" / "claude-canary-runtime" / "package-lock.json").read_text())
-    setup_uv = "astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7"
+    setup_uv = "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d"
     assert workflow.count(setup_uv) >= 3
     assert workflow.count("version: '0.11.23'") >= 3
     assert workflow.count("uv run --locked --extra dev python -m pytest") >= 3
     assert "eval-containment-linux:" in workflow
-    assert "GITNEXUS_REQUIRE_BWRAP_CANARY: '1'" in workflow
-    assert "GITNEXUS_REQUIRE_CLAUDE_CANARY: '1'" in workflow
-    assert containment["env"] == {
-        "GITNEXUS_REQUIRE_BWRAP_CANARY": "1",
-        "GITNEXUS_REQUIRE_CLAUDE_CANARY": "1",
-        # This job is the only place with bubblewrap, the pinned runtime and a
-        # built GitNexus together, so it is where the offline sweep runs with
-        # nothing provisioning-stubbed. Pinned here so the gate cannot be
-        # dropped and leave the sweep silently running the stubbed path.
-        "GITNEXUS_REQUIRE_FULL_SWEEP": "1",
-    }
-    assert containment["timeout-minutes"] == 20
+    assert containment["env"]["GITNEXUS_REQUIRE_PROPOSAL_CANARY"] == "1"
+    probe = containment_steps["Probe the host's native sandbox capabilities"]["run"]
+    assert 'if image == "ubuntu-22.04" and not bash:' in probe
+    assert 'if image == "ubuntu-26.04" and not outer:' in probe
+    assert "GITNEXUS_REQUIRE_CLAUDE_CANARY={int(bash)}" in probe
+    assert "GITNEXUS_REQUIRE_BWRAP_CANARY={int(outer)}" in probe
+    assert "GITNEXUS_REQUIRE_FULL_SWEEP={int(outer)}" in probe
+    assert containment["timeout-minutes"] == 40
     assert containment_node_setup["with"] == {
         "node-version": "22.18.0",
         "cache": "npm",
@@ -230,7 +255,12 @@ def test_eval_ci_uses_locked_uv_and_blocking_native_containment_jobs():
         "npm ci",
         "npm run build",
     ]
-    selected_containment_tests = containment_steps["Prove process-tree and sandbox containment"]["run"].split()
+    task_build = containment_steps["Build the pinned task toolchain that grades release evaluation"]["run"]
+    assert "python -m workflow_bench.release_build" in task_build
+    assert '--repo "${RUNNER_TEMP}/tasks-base"' in task_build
+    prove_containment = containment_steps["Prove process-tree and sandbox containment"]
+    assert prove_containment["env"]["JUNIT_REPORT"] == "pytest-${{ matrix.os }}.xml"
+    selected_containment_tests = prove_containment["run"].split()
     assert selected_containment_tests == [
         "uv",
         "run",
@@ -242,6 +272,8 @@ def test_eval_ci_uses_locked_uv_and_blocking_native_containment_jobs():
         "pytest",
         "tests/test_process_control.py",
         "tests/test_proposer_sandbox.py",
+        # Real-Bubblewrap baseline_cli shim canary; skipped everywhere else.
+        "tests/test_cli_shim.py",
         "tests/test_workflow_bench_sessions.py",
         "tests/test_ce_plugin_runtime.py",
         # The offline sweep, run here with nothing stubbed: this job is the only
@@ -250,16 +282,20 @@ def test_eval_ci_uses_locked_uv_and_blocking_native_containment_jobs():
         # Carries the real-CLI identity probe, which needs CLAUDE_CANARY_BIN -
         # set only on this job. Omitted from this list it skipped everywhere.
         "tests/test_mock_provider.py",
+        "tests/test_mcp_tool_loading.py",
         # Paired prepare/session/oracle/report composition uses that same native
         # CLI and containment; it must execute here rather than skip everywhere.
         "tests/test_release_evaluation_smoke.py",
+        "tests/test_proposal_evaluation.py",
+        "tests/test_release_controls.py",
         # These also need runtime dependencies absent from the locked pytest job.
         "tests/test_evolve.py::test_outer_runner_pid_namespace_kills_setsid_descendant",
         "tests/test_oracle_assets.py::test_hidden_vitest_config_executes_sibling_oracle_against_candidate_checkout",
         "tests/test_oracle_assets.py::test_shipped_oracles_reject_task_base_and_accept_reference_fixes",
         "tests/test_oracle_assets.py::test_in_flight_retry_oracle_rejects_startup_only_repairs",
+        "tests/test_oracle_assets.py::test_list_repos_oracle_rejects_a_filter_on_the_repository_path",
         "-q",
-        "--junitxml=pytest-ubuntu.xml",
+        '--junitxml="$JUNIT_REPORT"',
     ]
     bwrap_canary_marker = re.compile(
         r'@pytest\.mark\.skipif\(\s*os\.environ\.get\("GITNEXUS_REQUIRE_BWRAP_CANARY"\)',
@@ -270,7 +306,8 @@ def test_eval_ci_uses_locked_uv_and_blocking_native_containment_jobs():
         for path in (repo_root / "eval" / "tests").glob("test_*.py")
         if bwrap_canary_marker.search(path.read_text())
     )
-    assert bwrap_canary_files == ["test_proposer_sandbox.py", "test_workflow_bench_sessions.py"]
+    assert bwrap_canary_files == ["test_cli_shim.py", "test_proposer_sandbox.py", "test_release_controls.py",
+                                 "test_workflow_bench_sessions.py"]
     assert all(f"tests/{name}" in selected_containment_tests for name in bwrap_canary_files)
     assert "eval-containment-windows:" in workflow
 
@@ -280,6 +317,22 @@ def ci_test_jobs():
     repo_root = Path(__file__).resolve().parents[2]
     workflow = yaml.safe_load((repo_root / ".github" / "workflows" / "ci-tests.yml").read_text())
     return workflow["jobs"]
+
+
+def test_eval_preflight_collects_evidence_after_pytest_failure(ci_test_jobs):
+    steps = ci_test_jobs["eval-tests"]["steps"]
+    uv = next(step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@"))
+    pytest_step = next(step for step in steps if "python -m pytest" in step.get("run", ""))
+    setup = next(step for step in steps if step.get("uses") == "./.github/actions/setup-gitnexus")
+    preflight = next(step for step in steps if step.get("name") == "Exercise real workflow evidence preflight")
+    upload = next(step for step in steps if step.get("with", {}).get("name") == "execution-preflight")
+
+    assert steps.index(pytest_step) < steps.index(setup) < steps.index(preflight) < steps.index(upload)
+    assert not pytest_step.get("continue-on-error", False)
+    assert setup["if"] == "${{ !cancelled() && steps." + uv["id"] + ".outcome == 'success' }}"
+    assert preflight["if"] == "${{ !cancelled() && steps." + setup["id"] + ".outcome == 'success' }}"
+    outcome = f"steps.{preflight['id']}.outcome"
+    assert upload["if"] == "${{ !cancelled() && (" + outcome + " == 'success' || " + outcome + " == 'failure') }}"
 
 
 def test_platform_ci_preserves_required_check_names_with_complete_execution_gates(ci_test_jobs):
@@ -293,10 +346,10 @@ def test_platform_ci_preserves_required_check_names_with_complete_execution_gate
     }
     assert names == {
         f"tests / {platform} (platform-sensitive) {check}/3"
-        for platform in ("windows-latest", "macos-latest")
+        for platform in ("windows-latest", "macos-26")
         for check in (1, 2, 3)
     }
-    plan = jobs["shard-plan"]["steps"][0]["run"]
+    plan = next(step["run"] for step in jobs["shard-plan"]["steps"] if step.get("id") == "gen")
     total = int(re.search(r"^TOTAL=(\d+)\b", plan, re.MULTILINE)[1])
     native_names = {
         "tests / "
@@ -308,11 +361,12 @@ def test_platform_ci_preserves_required_check_names_with_complete_execution_gate
         for shard in range(1, total + 1)
     }
     assert names.isdisjoint(native_names)
-    assert set(gate["needs"]) == {"cross-platform", "test-completeness"}
-    assert gate["if"] == "always()"
+    assert set(gate["needs"]) == {"cross-platform", "test-completeness", "scope-resolution-benchmark"}
+    assert gate["if"] == "always() && fromJSON(inputs.plan).release"
     assert not gate.get("continue-on-error", False)
     assert not jobs["cross-platform"].get("continue-on-error", False)
     assert not jobs["test-completeness"].get("continue-on-error", False)
+    assert not jobs["scope-resolution-benchmark"].get("continue-on-error", False)
     assert gate["permissions"] == {}
     assert len(gate["steps"]) == 1
     step = gate["steps"][0]
@@ -322,22 +376,228 @@ def test_platform_ci_preserves_required_check_names_with_complete_execution_gate
     assert step["env"] == {
         "NATIVE_RESULT": "${{ needs.cross-platform.result }}",
         "EXECUTION_RESULT": "${{ needs.test-completeness.result }}",
+        "SCOPE_BENCH_RESULT": "${{ needs.scope-resolution-benchmark.result }}",
     }
 
 
-@pytest.mark.parametrize("native_result", ["success", "failure", "cancelled", "skipped", ""])
-@pytest.mark.parametrize("execution_result", ["success", "failure", "cancelled", "skipped", ""])
-def test_required_platform_check_fails_unless_every_dependency_passed(ci_test_jobs, native_result, execution_result):
-    step = ci_test_jobs["protected-platform-checks"]["steps"][0]
+def test_test_artifact_retries_cannot_hide_missing_evidence(ci_test_jobs):
+    repo_root = Path(__file__).resolve().parents[2]
+    action_path = ".github/actions/upload-test-artifact/action.yml"
+    action = yaml.safe_load((repo_root / action_path).read_text())
+    uploads = [step for step in action["runs"]["steps"] if "uses" in step]
+    assert len(uploads) == 3
+    first, second, final = uploads
+    assert first["if"] == "${{ always() }}"
+    assert second["if"] == "${{ !cancelled() && steps.first.outcome == 'failure' }}"
+    assert final["if"] == "${{ !cancelled() && steps.second.outcome == 'failure' }}"
+    assert first["id"] == "first" and second["id"] == "second"
+    assert first["continue-on-error"] is True
+    assert second["continue-on-error"] is True
+    assert not final.get("continue-on-error", False)
+    assert not first["with"].get("overwrite", False)
+    assert second["with"]["overwrite"] is True
+    assert final["with"]["overwrite"] is True
+    for step in uploads:
+        assert re.fullmatch(r"actions/upload-artifact@[a-f0-9]{40}", step["uses"])
+        assert step["with"]["if-no-files-found"] == "error"
+        for key in ("name", "path", "retention-days", "include-hidden-files"):
+            assert step["with"][key] == "${{ inputs." + key + " }}"
+
+    evidence_jobs = {
+        "tests", "coverage-merge", "cross-platform", "benchmarks",
+        "scope-resolution-benchmark", "eval-tests", "test-completeness",
+        "eval-containment-windows", "eval-containment-linux", "tool-accuracy",
+    }
+    for name in evidence_jobs:
+        job = ci_test_jobs[name]
+        reports = [
+            step for step in job["steps"]
+            if step.get("uses") == "./.github/actions/upload-test-artifact"
+        ]
+        assert reports, f"{name} must publish execution evidence"
+        assert not job.get("continue-on-error", False)
+        for step in reports:
+            assert not step.get("continue-on-error", False)
+            assert step["with"]["name"] and step["with"]["path"]
+
+    artifact_names = set()
+    for job in ci_test_jobs.values():
+        for step in job.get("steps", []):
+            uses = step.get("uses", "")
+            assert not uses.startswith("actions/upload-artifact@"), "Use the evidence uploader"
+            if uses != "./.github/actions/upload-test-artifact":
+                continue
+            name = step["with"]["name"]
+            assert name not in artifact_names, f"Retry could overwrite another job: {name}"
+            artifact_names.add(name)
+            for axis in job.get("strategy", {}).get("matrix", {}):
+                if axis not in {"include", "exclude"}:
+                    assert "${{ matrix." + axis + " }}" in name, (
+                        f"Artifact {name} must distinguish matrix axis {axis}"
+                    )
+
+
+def test_test_artifact_download_retries_require_a_verified_artifact():
+    repo_root = Path(__file__).resolve().parents[2]
+    action = yaml.safe_load((repo_root / ".github/actions/download-test-artifact/action.yml").read_text())
+    assert action["runs"]["using"] == "composite"
+    assert action["inputs"]["name"]["required"] is True
+    assert action["inputs"]["path"]["required"] is True
+    first, wait, second, final_wait, final = action["runs"]["steps"]
+    assert "if" not in first
+    assert first["id"] == "first" and second["id"] == "second"
+    assert first["continue-on-error"] is True
+    assert second["continue-on-error"] is True
+    assert not final.get("continue-on-error", False)
+
+    # Use raw outcomes: continue-on-error turns a failed attempt's conclusion
+    # into success. Stop retrying after recovery or cancellation.
+    for pause, attempt, previous, delay in (
+        (wait, second, "first", 10),
+        (final_wait, final, "second", 30),
+    ):
+        assert pause["if"] == attempt["if"] == "${{ !cancelled() && steps." + previous + ".outcome == 'failure' }}"
+        assert pause["shell"] == "bash"
+        assert pause["run"] == f"sleep {delay}"
+
+    assert len({step["uses"] for step in (first, second, final)}) == 1
+    for step in (first, second, final):
+        assert re.fullmatch(r"actions/download-artifact@[a-f0-9]{40}", step["uses"])
+        # Every attempt must verify the same named artifact in the same source run.
+        assert step["with"] == {
+            "name": "${{ inputs.name }}",
+            "path": "${{ inputs.path }}",
+            "run-id": "${{ inputs.run-id || github.run_id }}",
+            "github-token": "${{ inputs.run-id && github.token || '' }}",
+            "digest-mismatch": "error",
+        }
+
+
+@pytest.mark.parametrize(("job", "name"), [
+    ("coverage-merge", "coverage-reports"),
+    ("test-completeness", "execution-pytest-locked"),
+    ("test-completeness", "execution-preflight"),
+])
+def test_reused_artifacts_retry_the_verified_pr_run(ci_test_jobs, job, name):
+    steps = [step for step in ci_test_jobs[job]["steps"]
+             if step.get("with", {}).get("name") == name and "Download verified PR" in step.get("name", "")]
+    assert len(steps) == 1
+    assert steps[0]["uses"] == "./.github/actions/download-test-artifact"
+    assert steps[0]["with"]["run-id"] == "${{ fromJSON(inputs.plan).source }}"
+
+
+@pytest.mark.parametrize("job_name", ["tests", "coverage-merge", "shard-plan", "cross-platform", "native-timings"])
+def test_frozen_timing_consumers_retry_required_downloads(ci_test_jobs, job_name):
+    job = ci_test_jobs[job_name]
+    downloads = [
+        step for step in job["steps"]
+        if step.get("with", {}).get("name") == "shard-timing-input"
+        and step.get("uses") != "./.github/actions/upload-test-artifact"
+    ]
+    assert len(downloads) == 1
+    download = downloads[0]
+    assert download["uses"] == "./.github/actions/download-test-artifact"
+    assert not download.get("continue-on-error", False)
+    assert not job.get("continue-on-error", False)
+    expected_path = ".vitest/timings" if job_name == "shard-plan" else "gitnexus/.vitest/timings"
+    assert download["with"] == {"name": "shard-timing-input", "path": expected_path}
+    assert any(
+        step.get("uses", "").startswith("actions/checkout@")
+        for step in job["steps"][:job["steps"].index(download)]
+    )
+
+
+def test_shard_plan_retry_cannot_replace_frozen_timing_input(ci_test_jobs):
+    steps = ci_test_jobs["shard-plan"]["steps"]
+    restore = next(step for step in steps if step.get("id") == "previous-input")
+    assert restore["if"] == "steps.execution.outputs.initialize != 'true'"
+    assert not restore.get("continue-on-error", False)
+    assert restore["with"]["name"] == "shard-timing-input"
+
+    # A failed restore must never fall through to newer history, including
+    # upload retries that may overwrite an artifact left by a previous attempt.
+    for name in (
+        "Restore last trusted timing history",
+        "Prepare timing snapshot",
+        "Freeze timing input for every shard and retry",
+    ):
+        step = next(step for step in steps if step.get("name") == name)
+        assert step["if"] == "steps.execution.outputs.initialize == 'true'", name
+
+
+@pytest.mark.parametrize(
+    "attempt,conclusion,jobs,api_status,expected",
+    [
+        (1, "", 0, 1, "true"),
+        (2, "action_required", 0, 0, "true"),
+        (2, "action_required", 1, 0, "false"),
+        (2, "success", 0, 0, "false"),
+        (2, "failure", 0, 0, "false"),
+        (2, "cancelled", 0, 0, "false"),
+        (3, "action_required", 0, 1, "false"),
+        (2, "", 0, 1, None),
+    ],
+)
+def test_shard_plan_initializes_only_before_any_execution(
+    ci_test_jobs, tmp_path, attempt, conclusion, jobs, api_status, expected
+):
+    step = next(step for step in ci_test_jobs["shard-plan"]["steps"] if step.get("id") == "execution")
+    output = tmp_path / "output"
+    stub = """
+    gh() {
+      if [[ "$API_STATUS" != 0 ]]; then return "$API_STATUS"; fi
+      case "$2" in
+        */jobs) printf '%s\\n' "$INITIAL_JOBS" ;;
+        *) printf '%s\\n' "$INITIAL_CONCLUSION" ;;
+      esac
+    }
+    """
     result = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
-        env={**os.environ, "NATIVE_RESULT": native_result, "EXECUTION_RESULT": execution_result},
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", stub + step["run"]],
+        env={
+            **os.environ,
+            "GITHUB_OUTPUT": str(output),
+            "CI_REPOSITORY": "owner/repo",
+            "CI_RUN_ID": "123",
+            "CI_RUN_ATTEMPT": str(attempt),
+            "INITIAL_CONCLUSION": conclusion,
+            "INITIAL_JOBS": str(jobs),
+            "API_STATUS": str(api_status),
+        },
         capture_output=True,
         text=True,
         timeout=10,
         check=False,
     )
-    expected = 0 if native_result == execution_result == "success" else 1
+    if expected is None:
+        assert result.returncode != 0
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert output.read_text() == f"initialize={expected}\n"
+
+
+@pytest.mark.parametrize("native_result", ["success", "failure", "cancelled", "skipped", ""])
+@pytest.mark.parametrize("execution_result", ["success", "failure", "cancelled", "skipped", ""])
+@pytest.mark.parametrize("scope_bench_result", ["success", "failure", "cancelled", "skipped", ""])
+def test_required_platform_check_fails_unless_every_dependency_passed(
+    ci_test_jobs, native_result, execution_result, scope_bench_result
+):
+    step = ci_test_jobs["protected-platform-checks"]["steps"][0]
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
+        env={
+            **os.environ,
+            "NATIVE_RESULT": native_result,
+            "EXECUTION_RESULT": execution_result,
+            "SCOPE_BENCH_RESULT": scope_bench_result,
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    expected = 0 if native_result == execution_result == scope_bench_result == "success" else 1
     assert result.returncode == expected, result.stdout + result.stderr
 
 

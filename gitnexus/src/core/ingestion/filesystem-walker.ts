@@ -1,9 +1,16 @@
 import { isVerboseIngestionEnabled } from './utils/verbose.js';
 import { DEFAULT_MAX_FILE_SIZE_BYTES, getMaxFileSizeBytes } from './utils/max-file-size.js';
+import {
+  getIncludeDotDirs,
+  indexableGlobPatterns,
+  normalizeIncludeDotDirs,
+  dotDirectoryIgnoreFilter,
+  filterDotDirectorySymlinks,
+} from './utils/include-dot-dirs.js';
 import fs from 'fs/promises';
 import { readdir } from 'node:fs';
 import path from 'path';
-import { glob } from 'glob';
+import { glob, globIterate } from 'glob';
 import { createIgnoreFilter } from '../../config/ignore-service.js';
 import { mapConcurrent } from '../../lib/utils.js';
 
@@ -61,6 +68,10 @@ const warnLargeFileSkip = (message: string): void => {
 export interface WalkRepositoryOptions {
   /** Capture required metadata before stat/size filtering can omit its inputs. */
   onPathsDiscovered?: (paths: readonly string[]) => Promise<void>;
+  /** Reject incomplete directory enumeration instead of treating it as empty. */
+  failOnEnumerationError?: boolean;
+  /** Reject failed stats for these previously indexed paths, except verified dangling links. */
+  failStatForPaths?: ReadonlySet<string>;
   /**
    * Suppress the operator-facing large-file notice. Set by read-only callers
    * such as `status`, which reuse this scan purely to learn which files the
@@ -73,6 +84,14 @@ export interface WalkRepositoryOptions {
    * silently drop a file that the index actually covers.
    */
   maxFileSizeBytes?: number;
+  /**
+   * Dot directories to index besides the default non-hidden file set, e.g.
+   * `['.scallywag']`. Defaults to `GITNEXUS_INCLUDE_DOT_DIRS`. `status` replays
+   * the list recorded at analyze time, for the same reason as
+   * `maxFileSizeBytes`. Hidden files and other dot directories inside a listed
+   * directory stay excluded, and ignore rules still apply.
+   */
+  includeDotDirs?: readonly string[];
 }
 
 /**
@@ -95,6 +114,18 @@ const assertWalkRootIsDirectory = async (repoPath: string): Promise<void> => {
   }
 };
 
+// ENOENT from stat alone cannot establish why a discovered entry vanished.
+// A successful lstat confirms the link still exists but stat could not resolve
+// its target. Other errors (or failure to confirm the link) remain incomplete.
+const isDanglingSymlink = async (filePath: string, error: unknown): Promise<boolean> => {
+  if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') return false;
+  try {
+    return (await fs.lstat(filePath)).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+
 export const walkRepositoryPaths = async (
   repoPath: string,
   onProgress?: (current: number, total: number, filePath: string) => void,
@@ -103,30 +134,44 @@ export const walkRepositoryPaths = async (
   await assertWalkRootIsDirectory(repoPath);
   const ignoreFilter = await createIgnoreFilter(repoPath);
   const maxFileSizeBytes = options.maxFileSizeBytes ?? getMaxFileSizeBytes();
+  const includeDotDirs = normalizeIncludeDotDirs(options.includeDotDirs ?? getIncludeDotDirs());
+  const requireCompleteEnumeration =
+    options.failOnEnumerationError === true || options.onPathsDiscovered !== undefined;
   let enumerationError: NodeJS.ErrnoException | undefined;
 
-  const filtered = (
-    await glob('**/*', {
+  const patterns = indexableGlobPatterns(includeDotDirs);
+  // A listed dot directory may be absent from this repo; glob still reads its
+  // root-level pattern, and that ENOENT means "no files", not lost metadata.
+  const optionalRoots = new Set(includeDotDirs.map((dir) => path.resolve(repoPath, dir)));
+  const isAbsentListedRoot = (directory: unknown, error: NodeJS.ErrnoException): boolean =>
+    (error.code === 'ENOENT' && optionalRoots.has(path.resolve(repoPath, String(directory)))) ||
+    // A dotfile can share a listed directory's name. Glob probes it as a
+    // directory; ENOTDIR means no matching subtree, not an unreadable one.
+    (error.code === 'ENOTDIR' && includeDotDirs.includes(path.basename(String(directory))));
+
+  const candidates = (
+    await glob(patterns, {
       cwd: repoPath,
       nodir: true,
       dot: false,
-      ignore: ignoreFilter,
-      // glob treats unreadable directories as empty. Required metadata must
-      // not silently lose declarations, so retain the first enumeration error.
-      fs:
-        options.onPathsDiscovered === undefined
-          ? undefined
-          : {
-              readdir(directory, readOptions, callback) {
-                readdir(directory, readOptions, (error, entries) => {
-                  if (error) enumerationError ??= error;
-                  callback(error, entries);
-                });
-              },
+      ignore: includeDotDirs.length > 0 ? dotDirectoryIgnoreFilter(ignoreFilter) : ignoreFilter,
+      // glob treats unreadable directories as empty. Callers that need complete
+      // enumeration must see the error instead of interpreting omitted paths.
+      fs: !requireCompleteEnumeration
+        ? undefined
+        : {
+            readdir(directory, readOptions, callback) {
+              readdir(directory, readOptions, (error, entries) => {
+                if (error && !isAbsentListedRoot(directory, error)) enumerationError ??= error;
+                callback(error, entries);
+              });
             },
+          },
     })
   ).map((filePath) => filePath.replace(/\\/g, '/'));
   if (enumerationError !== undefined) throw enumerationError;
+  const filtered =
+    includeDotDirs.length > 0 ? await filterDotDirectorySymlinks(repoPath, candidates) : candidates;
   await options.onPathsDiscovered?.(filtered);
   const entries: ScannedFile[] = [];
   let processed = 0;
@@ -140,7 +185,16 @@ export const walkRepositoryPaths = async (
     const results = await Promise.allSettled(
       batch.map(async (relativePath) => {
         const fullPath = path.join(repoPath, relativePath);
-        const stat = await fs.stat(fullPath);
+        const stat = await fs.stat(fullPath).catch(async (error: unknown) => {
+          if (
+            options.failStatForPaths?.has(relativePath) &&
+            (await isDanglingSymlink(fullPath, error))
+          ) {
+            return null;
+          }
+          throw error;
+        });
+        if (stat === null) return null;
         // glob's nodir still returns symlinks to directories. Follow the same
         // target that hashing reads, retaining file symlinks but no directories
         // or special files that cannot belong to the indexed coverage set.
@@ -158,13 +212,17 @@ export const walkRepositoryPaths = async (
       }),
     );
 
-    for (const result of results) {
+    for (const [index, result] of results.entries()) {
+      if (result.status === 'rejected' && options.failStatForPaths?.has(batch[index])) {
+        // A failed stat is not evidence that an unverified path left coverage.
+        throw result.reason;
+      }
       processed++;
       if (result.status === 'fulfilled' && result.value !== null) {
         entries.push(result.value);
         onProgress?.(processed, filtered.length, result.value.path);
       } else {
-        onProgress?.(processed, filtered.length, batch[results.indexOf(result)]);
+        onProgress?.(processed, filtered.length, batch[index]);
       }
     }
   }
@@ -224,6 +282,33 @@ export const walkRepositoryPaths = async (
   }
 
   return deduplicatedEntries;
+};
+
+/**
+ * Count the paths `walkRepositoryPaths` would scan, with the same patterns and
+ * ignore rules, and stop as soon as the count passes `limit`. Nothing is
+ * stat-ed, so large files, non-regular entries and declaration siblings are
+ * not subtracted: the result is an upper bound on what analyze indexes. Used
+ * to refuse an expensive rebuild before it starts (#3524).
+ */
+export const countScanCandidates = async (
+  repoPath: string,
+  limit: number,
+  options: Pick<WalkRepositoryOptions, 'includeDotDirs'> = {},
+): Promise<number> => {
+  await assertWalkRootIsDirectory(repoPath);
+  const ignoreFilter = await createIgnoreFilter(repoPath);
+  const includeDotDirs = normalizeIncludeDotDirs(options.includeDotDirs ?? getIncludeDotDirs());
+  let count = 0;
+  for await (const _ of globIterate(indexableGlobPatterns(includeDotDirs), {
+    cwd: repoPath,
+    nodir: true,
+    dot: false,
+    ignore: includeDotDirs.length > 0 ? dotDirectoryIgnoreFilter(ignoreFilter) : ignoreFilter,
+  })) {
+    if (++count > limit) break;
+  }
+  return count;
 };
 
 /**

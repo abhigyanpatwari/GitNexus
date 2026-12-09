@@ -30,7 +30,7 @@ export const MINIMAX_DOCS_ROOTS = {
   cn_zh: 'https://platform.minimaxi.com/docs',
 } as const;
 
-export const MINIMAX_MODEL_IDS = ['MiniMax-M3.1-Flash', 'MiniMax-M3'] as const;
+export const MINIMAX_MODEL_IDS = ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3'] as const;
 
 export type MiniMaxModelId = (typeof MINIMAX_MODEL_IDS)[number];
 export type MiniMaxThinkingMode = 'adaptive' | 'disabled' | 'always_on';
@@ -44,6 +44,11 @@ export interface MiniMaxModelCapabilities {
 
 export const MINIMAX_MODEL_CAPABILITIES: Record<MiniMaxModelId, MiniMaxModelCapabilities> = {
   'MiniMax-M3.1-Flash': {
+    contextWindow: 1_000_000,
+    inputModalities: ['text', 'image', 'video'],
+    thinkingModes: ['adaptive'],
+  },
+  'MiniMax-M4': {
     contextWindow: 1_000_000,
     inputModalities: ['text', 'image', 'video'],
     thinkingModes: ['adaptive'],
@@ -131,7 +136,7 @@ export interface AzureOpenAIConfig extends BaseProviderConfig {
 export interface GeminiConfig extends BaseProviderConfig {
   provider: 'gemini';
   apiKey: string;
-  model: string; // e.g., 'gemini-2.0-flash', 'gemini-1.5-pro'
+  model: string; // e.g., 'gemini-3.6-flash', 'gemini-3.8-flash'
 }
 
 /**
@@ -140,7 +145,7 @@ export interface GeminiConfig extends BaseProviderConfig {
 export interface AnthropicConfig extends BaseProviderConfig {
   provider: 'anthropic';
   apiKey: string;
-  model: string; // e.g., 'claude-sonnet-4-20250514', 'claude-3-5-sonnet-20241022'
+  model: string; // e.g., 'claude-sonnet-5-5', 'claude-haiku-4-5'
 }
 
 /**
@@ -247,7 +252,7 @@ export const DEFAULT_LLM_SETTINGS: LLMSettings = {
   },
   gemini: {
     apiKey: '',
-    model: 'gemini-2.0-flash',
+    model: 'gemini-3.6-flash',
     temperature: 0.1,
   },
   azureOpenAI: {
@@ -260,7 +265,7 @@ export const DEFAULT_LLM_SETTINGS: LLMSettings = {
   },
   anthropic: {
     apiKey: '',
-    model: 'claude-sonnet-4-20250514',
+    model: 'claude-sonnet-5-5',
     temperature: 0.1,
   },
   ollama: {

@@ -1,3 +1,9 @@
+import {
+  findCppFunctionDeclarator,
+  findCppQualifiedDeclarator,
+  resolveCppDetachedOwnerName,
+  unwrapCppQualifiedNameNode,
+} from './detached-member-owner.js';
 import type { Capture, CaptureMatch, ParameterTypeClass } from 'gitnexus-shared';
 import {
   nodeIfType,
@@ -7,7 +13,7 @@ import {
 } from '../../utils/ast-helpers.js';
 import { getCppParser, getCppScopeQuery } from './query.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
-import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { stripUeMacros } from '../../cpp-ue-preprocessor.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
 import { splitCppInclude, splitCppUsingDecl } from './import-decomposer.js';
@@ -158,6 +164,74 @@ function cppCaptureBudgetMs(): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : CPP_CAPTURE_BUDGET_DEFAULT_MS;
 }
 
+function recoveryClosingAngle(recovery: SyntaxNode): SyntaxNode | null {
+  const closer = recovery.lastChild;
+  if (closer?.type === '>') return closer;
+  // A trailing formal may be parsed as the function's return type, with
+  // the closing angle in a separate error immediately after that type.
+  const next = recovery.nextNamedSibling;
+  const error = next?.type === 'function_definition' ? next.child(1) : null;
+  return error?.type === 'ERROR' && error.childCount === 1 ? error.firstChild : null;
+}
+
+function validRecoveredHeader(header: string, node: SyntaxNode, recovery: SyntaxNode): boolean {
+  // >= and <= have the same precedence and length. Change only confirmed
+  // operator tokens, then ask the grammar to verify the complete parameter list.
+  const chars = header.split('');
+  chars[node.endIndex - node.startIndex - 1] = '<';
+  for (const comparison of recovery.descendantsOfType('>=')) {
+    chars[comparison.startIndex - node.startIndex] = '<';
+  }
+  const checked = chars.join('');
+  const probe = 'template' + checked + ' struct Probe {};';
+  try {
+    const root = parseSourceSafe(getCppParser(), probe, undefined, {
+      bufferSize: getTreeSitterBufferSize(probe),
+    }).rootNode;
+    return (
+      !root.hasError && root.firstNamedChild?.childForFieldName('parameters')?.text === checked
+    );
+  } catch (error) {
+    if (error instanceof ParseTimeoutError) return false;
+    throw error;
+  }
+}
+
+/** The grammar can split >= across its closing angle and an adjacent ERROR. */
+function cppTypeParameterCapture(node: SyntaxNode, source: string, existing?: Capture): Capture {
+  const capture = existing ?? nodeToCapture('@declaration.type-parameters', node);
+  const recovery = node.nextSibling;
+  if (
+    recovery?.type !== 'ERROR' ||
+    recovery.startIndex !== node.endIndex ||
+    recovery.firstChild?.type !== '='
+  )
+    return capture;
+  const last = node.lastNamedChild;
+  if (last?.type !== 'optional_parameter_declaration') return capture;
+  const equals = last.children.find((child) => child.type === '=');
+  if (!equals) return capture;
+
+  const closer = recoveryClosingAngle(recovery);
+  if (node.lastChild?.type === '>' && closer?.type === '>') {
+    const header = source.slice(node.startIndex, closer.endIndex);
+    if (header.startsWith(capture.text + '=') && validRecoveredHeader(header, node, recovery)) {
+      return {
+        ...capture,
+        text: header,
+        range: {
+          ...capture.range,
+          endLine: closer.endPosition.row + 1,
+          endCol: closer.endPosition.column,
+        },
+      };
+    }
+  }
+  // The grammar could not verify the remaining text. Keep all complete
+  // preceding formals and the last name without assigning it a partial default.
+  return { ...capture, text: capture.text.slice(0, equals.startIndex - node.startIndex) + '>' };
+}
+
 export function emitCppScopeCaptures(
   sourceText: string,
   filePath: string,
@@ -219,10 +293,37 @@ export function emitCppScopeCaptures(
     for (const c of m.captures) {
       const tag = '@' + c.name;
       if (tag.startsWith('@_')) continue;
-      grouped[tag] = nodeToCapture(tag, c.node);
       nodeMap[tag] = c.node;
+      if (tag !== '@declaration.qualified-candidate') grouped[tag] = nodeToCapture(tag, c.node);
     }
+    const candidate = nodeMap['@declaration.qualified-candidate'];
+    if (candidate) {
+      // A::B::f has nested qualified_identifier nodes. Capture its terminal
+      // name at any depth and keep the entire definition as the owning scope.
+      const owner = resolveCppDetachedOwnerName(candidate);
+      if (!owner) continue;
+      const funcDeclarator = findCppFunctionDeclarator(candidate);
+      const qualified = funcDeclarator ? findCppQualifiedDeclarator(funcDeclarator) : null;
+      if (!qualified) continue;
+      const name = unwrapCppQualifiedNameNode(qualified);
+      if (!name) continue;
+      nodeMap['@declaration.method'] = candidate;
+      nodeMap['@declaration.name'] = name;
+      grouped['@declaration.method'] = nodeToCapture('@declaration.method', candidate);
+      grouped['@declaration.name'] = nodeToCapture('@declaration.name', name);
+      grouped['@declaration.qualified_name'] = syntheticCapture(
+        '@declaration.qualified_name',
+        qualified,
+        owner + '.' + name.text,
+      );
+    }
+
     if (Object.keys(grouped).length === 0) continue;
+
+    if (grouped['@import.namespace-alias'] !== undefined) {
+      recordCppUsingDeclaration(filePath, grouped);
+      continue;
+    }
 
     // ── Handle #include statements ──────────────────────────────────
     // `@import.statement` is captured directly on the `preproc_include` node.
@@ -235,6 +336,22 @@ export function emitCppScopeCaptures(
           continue;
         }
       }
+    }
+
+    const callable = nodeIfType(
+      nodeMap['@declaration.function'] ?? nodeMap['@declaration.method'],
+      'function_definition',
+    );
+    const parameters =
+      callable?.parent?.type === 'template_declaration'
+        ? callable.parent.childForFieldName('parameters')
+        : nodeMap['@declaration.type-parameters'];
+    if (parameters) {
+      grouped['@declaration.type-parameters'] = cppTypeParameterCapture(
+        parameters,
+        sourceText,
+        grouped['@declaration.type-parameters'],
+      );
     }
 
     // ── Handle using declarations (using namespace / using name) ────
@@ -606,12 +723,34 @@ export function emitCppScopeCaptures(
                   grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', fieldNode);
                   delete grouped['@type-binding.assignment'];
                 }
+              } else if (fnNode !== null && isCppQualifiedCallee(fnNode)) {
+                // auto x = rp::make() / auto x = rp::C() → bind the QUALIFIED
+                // callee, as `auto x = make()` binds `make` (the constructor rule
+                // in query.ts matches only a bare identifier callee). Left alone,
+                // the match bound `x` to the literal type `auto`. The resolver
+                // types `x` from the class the spelling names, or from the
+                // return type the callee's definition declares
+                // (ScopeResolver.splitQualifiedCallee).
+                grouped['@type-binding.constructor'] = anchor;
+                grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', fnNode);
+                delete grouped['@type-binding.assignment'];
               }
             }
           }
         }
       }
     }
+
+    // A prototype's return type (`D makeD();`) is a module-level fact only at
+    // namespace scope. In a function body the same syntax declares a
+    // block-scope function — the most vexing parse, `D x();` — and its binding
+    // would be hoisted to the module and type every undeclared `x` in the file.
+    // Only the prototype rules anchor `@type-binding.return` on a `declaration`
+    // (definitions anchor on `function_definition`, in-class prototypes on
+    // `field_declaration`), and the match carries nothing else, so it is dropped
+    // whole.
+    const prototypeReturn = nodeIfType(nodeMap['@type-binding.return'], 'declaration');
+    if (prototypeReturn !== null && !isCppNamespaceScopeDeclaration(prototypeReturn)) continue;
 
     const parameterNode = nodeMap['@type-binding.parameter'];
     const parameterCapture = grouped['@type-binding.parameter'];
@@ -653,6 +792,48 @@ export function emitCppScopeCaptures(
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, CPP_CALLABLE_CAPTURE_OPTIONS));
   attachCppUsingClaims(out, filePath);
   return out;
+}
+
+/**
+ * A `qualified_identifier` callee naming a plain function or class — `rp::make`,
+ * `a::b::make`, `rp::C` — as opposed to a template call (`std::make_shared<T>`,
+ * typed by its own rule in query.ts), an operator or a destructor.
+ */
+function isCppQualifiedCallee(node: SyntaxNode): boolean {
+  if (node.type !== 'qualified_identifier') return false;
+  let name = node.childForFieldName('name');
+  while (name !== null && name.type === 'qualified_identifier') {
+    name = name.childForFieldName('name');
+  }
+  return name !== null && name.type === 'identifier';
+}
+
+/** Nodes a namespace-scope declaration may sit inside without leaving namespace
+ *  scope: preprocessor conditionals (include guards nest every declaration of a
+ *  guarded header in one), single-declaration `extern "C"`, and a `template`
+ *  prefix. */
+const CPP_NAMESPACE_SCOPE_WRAPPERS: ReadonlySet<string> = new Set([
+  'preproc_if',
+  'preproc_ifdef',
+  'preproc_else',
+  'preproc_elif',
+  'preproc_elifdef',
+  'linkage_specification',
+  'template_declaration',
+]);
+
+/**
+ * Is `node` declared at namespace scope — directly in the translation unit or in
+ * a namespace / `extern "C" {}` body (`declaration_list`), through any number of
+ * {@link CPP_NAMESPACE_SCOPE_WRAPPERS}? A function body, class body, friend
+ * declaration or anything else on the way up answers no.
+ */
+function isCppNamespaceScopeDeclaration(node: SyntaxNode): boolean {
+  for (let parent = node.parent; parent !== null; parent = parent.parent) {
+    if (parent.type === 'translation_unit' || parent.type === 'declaration_list') return true;
+    if (!CPP_NAMESPACE_SCOPE_WRAPPERS.has(parent.type)) return false;
+  }
+  return false;
 }
 
 /** Prototype and nested function-pointer parameter names do not bind the body. */

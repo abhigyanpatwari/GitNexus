@@ -26,6 +26,7 @@ const appendAll = <T>(target: T[], src: T[]): void => {
  * add the file count.
  */
 export const mergeResult = (target: ParseWorkerResult, src: ParseWorkerResult): void => {
+  if (src.fileResults) appendAll((target.fileResults ??= []), src.fileResults);
   appendAll(target.nodes, src.nodes);
   appendAll(target.relationships, src.relationships);
   appendAll(target.symbols, src.symbols);
@@ -35,6 +36,8 @@ export const mergeResult = (target: ParseWorkerResult, src: ParseWorkerResult): 
   appendAll(target.fetchCalls, src.fetchCalls);
   appendAll(target.fetchWrapperDefs, src.fetchWrapperDefs);
   if (src.fetchWrapperCalls) appendAll((target.fetchWrapperCalls ??= []), src.fetchWrapperCalls);
+  if (src.fetchWrapperReexports)
+    appendAll((target.fetchWrapperReexports ??= []), src.fetchWrapperReexports);
   for (const file of src.routeFacts ?? [])
     (target.routeFacts ??= []).push({
       ...file,

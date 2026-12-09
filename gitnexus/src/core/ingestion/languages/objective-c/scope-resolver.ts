@@ -1,4 +1,5 @@
 import {
+  EdgeConfidence,
   SupportedLanguages,
   type ParsedFile,
   type SymbolDefinition,
@@ -175,52 +176,76 @@ export const objectiveCScopeResolver: ScopeResolver = {
   },
 };
 
+/** @internal Join overlapping rename families, moving only members of the smaller set. */
+export function joinObjectiveCSymbolFamily(
+  families: Map<string, Set<string>>,
+  name: string,
+  related: readonly { readonly qualifiedName: string }[],
+): void {
+  let family = families.get(name);
+  if (!family) {
+    family = new Set([name]);
+    families.set(name, family);
+  }
+  for (const { qualifiedName } of related) {
+    const other = families.get(qualifiedName);
+    if (other === family) continue;
+    if (!other) {
+      family.add(qualifiedName);
+      families.set(qualifiedName, family);
+      continue;
+    }
+    const smaller = family.size < other.size ? family : other;
+    const larger = smaller === family ? other : family;
+    for (const member of smaller) {
+      larger.add(member);
+      families.set(member, larger);
+    }
+    family = larger;
+  }
+}
+
 /** Override, protocol, and category declarations share a source selector contract. */
 function objectiveCSymbolFamilies(
   workspace: ObjCWorkspaceFacts,
 ): ReadonlyMap<string, ReadonlySet<string>> {
   const families = new Map<string, Set<string>>();
-  const join = (methods: readonly { readonly qualifiedName: string }[]) => {
-    const merged = new Set(
-      methods.flatMap((method) => [
-        ...(families.get(method.qualifiedName) ?? [method.qualifiedName]),
-      ]),
-    );
-    for (const name of merged) families.set(name, merged);
-  };
   const all = [...workspace.methodsByExactOwner.values()].flat();
   for (const method of all) {
-    join([method]);
     if (method.ownerKind === 'protocol') {
       for (const parent of protocolHierarchy(workspace, method.ownerName)) {
-        join([
-          method,
-          ...findExactOwnerMethods(
+        joinObjectiveCSymbolFamily(
+          families,
+          method.qualifiedName,
+          findExactOwnerMethods(
             workspace,
             objcProtocolQualifiedName(parent),
             method.methodKind,
             method.selector,
           ),
-        ]);
+        );
       }
       for (const className of workspace.classesByProtocol.get(method.ownerName) ?? []) {
-        join([
-          method,
-          ...findDispatchMethods(workspace, className, method.methodKind, method.selector).methods,
-        ]);
+        joinObjectiveCSymbolFamily(
+          families,
+          method.qualifiedName,
+          findDispatchMethods(workspace, className, method.methodKind, method.selector).methods,
+        );
       }
     } else {
       const className = method.hostClass ?? method.ownerName;
-      join([
-        method,
-        ...findDispatchMethods(workspace, className, method.methodKind, method.selector).methods,
-      ]);
+      joinObjectiveCSymbolFamily(
+        families,
+        method.qualifiedName,
+        findDispatchMethods(workspace, className, method.methodKind, method.selector).methods,
+      );
       const parent = workspace.superclassByClass.get(className);
       if (parent)
-        join([
-          method,
-          ...findDispatchMethods(workspace, parent, method.methodKind, method.selector).methods,
-        ]);
+        joinObjectiveCSymbolFamily(
+          families,
+          method.qualifiedName,
+          findDispatchMethods(workspace, parent, method.methodKind, method.selector).methods,
+        );
     }
   }
   for (const members of workspace.membersByOwner.values())
@@ -245,38 +270,41 @@ function objectiveCSymbolFamilies(
       const properties = (workspace.membersByOwner.get(owner) ?? []).filter(
         (member) => member.kind === 'property' && member.name === property.name,
       );
-      join([property, ...properties, ...related, ...ivars]);
+      joinObjectiveCSymbolFamily(families, property.qualifiedName, [
+        ...properties,
+        ...related,
+        ...ivars,
+      ]);
       const matches = (member: ObjCMemberFact) =>
         member.kind === 'property' && member.name === property.name;
       const methodKind = property.accessors?.methodKind ?? '-';
       if (property.ownerKind === 'protocol') {
         for (const parent of workspace.protocolParents.get(property.ownerName) ?? []) {
-          join([
-            property,
-            ...findMembersOnReceiver(
+          joinObjectiveCSymbolFamily(
+            families,
+            property.qualifiedName,
+            findMembersOnReceiver(
               { kind: 'protocol', name: parent, methodKind },
               workspace,
               matches,
             ),
-          ]);
+          );
         }
         for (const name of workspace.classesByProtocol.get(property.ownerName) ?? []) {
-          join([
-            property,
-            ...findMembersOnReceiver({ kind: 'class', name, methodKind }, workspace, matches),
-          ]);
+          joinObjectiveCSymbolFamily(
+            families,
+            property.qualifiedName,
+            findMembersOnReceiver({ kind: 'class', name, methodKind }, workspace, matches),
+          );
         }
       } else {
         const parent = workspace.superclassByClass.get(property.hostClass ?? property.ownerName);
         if (parent)
-          join([
-            property,
-            ...findMembersOnReceiver(
-              { kind: 'class', name: parent, methodKind },
-              workspace,
-              matches,
-            ),
-          ]);
+          joinObjectiveCSymbolFamily(
+            families,
+            property.qualifiedName,
+            findMembersOnReceiver({ kind: 'class', name: parent, methodKind }, workspace, matches),
+          );
       }
     }
   return families;
@@ -402,7 +430,7 @@ function addRelationship(
   sourceId: string,
   targetId: string,
   reason: string,
-  confidence = 0.9,
+  confidence: number = EdgeConfidence.declaredHeritage,
 ): void {
   graph.addRelationship({
     id: relationshipId(type, sourceId, targetId, reason),
@@ -664,7 +692,7 @@ function emitObjectiveCUnresolvedMessageEvidence(
       unresolved.sourceMethodId,
       evidenceId,
       `objc-message: unresolved: ${unresolved.reason}`,
-      0.5,
+      EdgeConfidence.unresolvedMessageEvidence,
     );
   }
 }
@@ -742,9 +770,16 @@ function emitImplementationEvidence(
     graphNodeId('File', filePath),
     nodeId,
     'objc: implementation evidence',
-    1,
+    EdgeConfidence.fileDefinition,
   );
-  addRelationship(graph, 'DECLARES', nodeId, targetId, 'objc: implementation of merged symbol', 1);
+  addRelationship(
+    graph,
+    'DECLARES',
+    nodeId,
+    targetId,
+    'objc: implementation of merged symbol',
+    EdgeConfidence.declaredStructure,
+  );
 }
 
 function emitObjectiveCMessageEdges(
@@ -818,7 +853,9 @@ function emitObjectiveCMessageEdges(
         targets.kind === 'protocol'
           ? 'objc-message: protocol receiver'
           : `objc-message: ${message.receiverKind} receiver`,
-        targets.kind === 'protocol' ? 0.8 : 0.9,
+        targets.kind === 'protocol'
+          ? EdgeConfidence.protocolMessageTarget
+          : EdgeConfidence.messageReceiverTarget,
       );
     }
   }
@@ -1130,7 +1167,7 @@ function emitCategoryDispatchEvidence(
     graphNodeId('File', facts.filePath),
     nodeId,
     `objc: category dispatch candidate evidence: ${message.selector}`,
-    1,
+    EdgeConfidence.fileDefinition,
   );
   addRelationship(
     graph,
@@ -1138,7 +1175,7 @@ function emitCategoryDispatchEvidence(
     message.sourceMethodId,
     nodeId,
     `objc-message: category dispatch candidates: ${message.selector}`,
-    0.7,
+    EdgeConfidence.dispatchCandidateSet,
   );
   for (const candidate of candidates) {
     if (graph.getNode(candidate.nodeId) === undefined) continue;
@@ -1148,7 +1185,7 @@ function emitCategoryDispatchEvidence(
       nodeId,
       candidate.nodeId,
       `objc-category-dispatch-candidate: ${message.selector}`,
-      0.5,
+      EdgeConfidence.dispatchCandidate,
     );
   }
 }
@@ -1190,7 +1227,7 @@ function emitProtocolMessageEvidence(
       graphNodeId('File', evidenceFilePath),
       nodeId,
       `objc: protocol receiver candidate evidence: ${protocolName} ${message.selector}`,
-      1,
+      EdgeConfidence.fileDefinition,
     );
     for (const candidate of candidates) {
       if (graph.getNode(candidate.nodeId) === undefined) continue;
@@ -1200,7 +1237,7 @@ function emitProtocolMessageEvidence(
         nodeId,
         candidate.nodeId,
         `objc-protocol-candidate: ${protocolName} ${message.selector}`,
-        0.5,
+        EdgeConfidence.dispatchCandidate,
       );
     }
   }
@@ -1211,6 +1248,6 @@ function emitProtocolMessageEvidence(
     message.sourceMethodId,
     nodeId,
     `objc-message: protocol receiver candidates: ${protocolName} ${message.selector}`,
-    0.7,
+    EdgeConfidence.dispatchCandidateSet,
   );
 }

@@ -11,7 +11,7 @@ const ENUM_VARIANT_NAMES = new Set(['Some', 'None', 'Ok', 'Err']);
 // the principal trait name. Reference/pointer sigils are stripped by the
 // caller first; wrapper unwrapping (Box<T> etc.) runs before this so the
 // unwrapped inner text still gets the same treatment.
-function stripDynBound(t: string): string {
+export function stripDynBound(t: string): string {
   if (!DYN_PREFIX_RE.test(t)) return t;
   t = t.replace(DYN_PREFIX_RE, '');
   const plus = t.indexOf('+');
@@ -28,38 +28,34 @@ export function interpretRustImport(captures: CaptureMatch): ParsedImport | null
   const alias = captures['@import.alias']?.text;
   if (kind === undefined || source === undefined) return null;
 
-  if (kind === 'wildcard') return { kind: 'wildcard', targetRaw: source };
-  if (kind === 'namespace') {
-    if (name === undefined) return null;
-    return { kind: 'namespace', localName: name, importedName: name, targetRaw: source };
+  // The parser marks a module-level use with the boundary it can publish to.
+  // Function-local imports bind locally and do not enter a module's export closure.
+  const restriction = captures['@import.restricted-visibility']?.text;
+  if (kind === 'wildcard') {
+    if (captures['@import.reexport'] !== undefined) return { kind: 'wildcard', targetRaw: source };
+    if (restriction !== undefined)
+      return { kind: 'wildcard', targetRaw: source, restrictedVisibility: restriction };
+    return { kind: 'wildcard', targetRaw: source, reexportsName: false };
   }
-  if (kind === 'reexport') {
-    if (name === undefined) return null;
-    const originalName = captures['@import.original-name']?.text;
-    return {
-      kind: 'reexport',
-      localName: alias ?? name,
-      importedName: originalName ?? name,
-      targetRaw: source,
-    };
-  }
-  // kind === 'named'
   if (name === undefined) return null;
-  const originalName = captures['@import.original-name']?.text;
-  if (alias !== undefined)
+  const visibility =
+    restriction === undefined ? {} : { restrictedVisibility: restriction, reexportsName: true };
+  if (kind === 'namespace')
     return {
-      kind: 'alias',
-      localName: alias,
-      importedName: originalName ?? name,
-      alias,
+      kind: 'namespace',
+      localName: name,
+      importedName: name,
       targetRaw: source,
+      ...visibility,
     };
-  return {
-    kind: 'named',
-    localName: name,
-    importedName: originalName ?? name,
+  const base = {
+    localName: alias ?? name,
+    importedName: captures['@import.original-name']?.text ?? name,
     targetRaw: source,
+    ...visibility,
   };
+  if (kind === 'reexport') return { ...base, kind: 'reexport' };
+  return alias === undefined ? { ...base, kind: 'named' } : { ...base, kind: 'alias', alias };
 }
 
 // ─── interpretTypeBinding ─────────────────────────────────────────────────
@@ -76,8 +72,14 @@ export function interpretRustTypeBinding(captures: CaptureMatch): ParsedTypeBind
     source = 'self';
     normalizedType = normalizeRustTypeName(type);
   } else if (captures['@type-binding.constructor'] !== undefined) {
-    source = 'constructor-inferred';
-    normalizedType = normalizeRustTypeName(type);
+    // A struct literal names its struct by a TYPE path; a fn of that name is
+    // another namespace and must not type the binding.
+    return {
+      boundName: name,
+      rawTypeName: normalizeRustTypeName(type),
+      source: 'constructor-inferred',
+      lookupPurpose: 'type',
+    };
   } else if (captures['@type-binding.call-return'] !== undefined) {
     if (ENUM_VARIANT_NAMES.has(type)) return null;
     source = 'constructor-inferred';
@@ -158,8 +160,16 @@ function findTopLevelComma(text: string): number {
   return -1;
 }
 
+// Preserve possible module-function paths until finalized type bindings can
+// distinguish module factories from associated functions. Casing is a lint.
+const RUST_MODULE_FN_PATH_RE =
+  /^(?:(?:r#)?[_\p{XID_Start}][\p{XID_Continue}]*::)+(?:r#)?[_\p{XID_Start}][\p{XID_Continue}]*$/u;
+
 function normalizeRustCallReturnType(text: string): string {
-  let t = text.trim();
+  let t = text.trim().replace(/\s*::\s*/g, '::');
+  // Kept whole so `resolveQualifiedCallee` can read the function's return
+  // annotation; the head alone would name the module, not a type (#3498).
+  if (!t.startsWith('Self::') && RUST_MODULE_FN_PATH_RE.test(t)) return t;
   // For scoped calls like `Foo::new()`, extract the type part before `::`
   const scopeIdx = t.indexOf('::');
   if (scopeIdx !== -1) {

@@ -93,6 +93,18 @@ describe('parsing', () => {
       });
     });
 
+    describe('java', () => {
+      it.each(['method_declaration', 'constructor_declaration'])(
+        'preserves the %s text fallback',
+        (type) => {
+          const name = mockNode('identifier', 'C');
+          mockNode(type, '  public C() {}', undefined, [name]);
+          expect(isNodeExported(name, 'C', 'java')).toBe(true);
+          expect(isNodeExported(name, 'C', 'java')).toBe(true);
+        },
+      );
+    });
+
     // Go
     describe('go', () => {
       it('uppercase first letter is exported', () => {
@@ -878,11 +890,11 @@ describe('parsing', () => {
       'simple.swift',
       'simple.php',
       'simple.rs',
-      'simple.java',
       'simple.c',
       'simple.cpp',
       'simple.cs',
       'simple.zig',
+      'simple.r',
     ];
 
     for (const fixture of fixtures) {

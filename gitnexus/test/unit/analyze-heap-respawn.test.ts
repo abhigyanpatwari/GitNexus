@@ -1,8 +1,34 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 
+const allocatorCases = [
+  { limited: true, libc: '2.41', arena: undefined, tunables: undefined, expected: '2' },
+  { limited: false, libc: '2.41', arena: undefined, tunables: undefined, expected: undefined },
+  { limited: true, libc: null, arena: undefined, tunables: undefined, expected: undefined },
+  { limited: true, libc: '2.41', arena: '0', tunables: undefined, expected: '0' },
+  {
+    limited: true,
+    libc: '2.41',
+    arena: undefined,
+    tunables: 'glibc.malloc.arena_max=3',
+    expected: undefined,
+  },
+  {
+    limited: true,
+    libc: '2.41',
+    arena: undefined,
+    tunables: 'glibc.malloc.trim_threshold=65536',
+    expected: '2',
+  },
+];
+
 const spawnMock = vi.fn();
 const getHeapStatisticsMock = vi.fn();
+const npmWarningMock = vi.hoisted(() => vi.fn());
+
+vi.mock('../../src/cli/resolve-invocation.js', () => ({
+  warnIfNpm11NpxRisk: npmWarningMock,
+}));
 
 vi.mock('child_process', async () => {
   const actual = await vi.importActual<typeof import('child_process')>('child_process');
@@ -23,6 +49,21 @@ vi.mock('os', async () => {
   const mocked = { ...actual, totalmem: () => 16 * 1024 * 1024 * 1024 };
   return { ...mocked, default: mocked };
 });
+
+vi.mock('../../src/core/analysis-host-resources.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/analysis-host-resources.js')>()),
+  analysisSupervisorReservation: () => 192 * 1024 ** 2,
+  // Ignore the checkout's own index: a pending embedding job there would charge
+  // the embedding reservations and change every admitted heap below.
+  analysisMayEmbed: async (_repoPath: string, options: { embeddings?: boolean }) =>
+    Boolean(options.embeddings),
+}));
+
+// The admission expectations below describe a host with 4 KiB pages.
+vi.mock('../../src/core/lbug/lbug-config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/lbug/lbug-config.js')>()),
+  granuleRatio: () => 1,
+}));
 
 vi.mock('../../src/core/lbug/lbug-adapter.js', () => ({
   closeLbug: vi.fn(async () => undefined),
@@ -66,8 +107,25 @@ const setStreamIsTTY = (stream: NodeJS.WriteStream, value: boolean): (() => void
   };
 };
 
+// Admission on the mocked 16 GiB host (constrainedMemory 0) with the
+// supervisor reservation pinned to 192 MiB. The
+// family ceiling is 75% of RAM. These runs cannot embed, so no vector pool,
+// model or queue is charged, and the main heap takes what one parser worker
+// (512 MiB heap plus 128 MiB native) leaves.
+const ADMITTED_TOTAL_MB = Math.floor(16384 * 0.75); // 12288
+const ADMITTED_MAIN_MB =
+  ADMITTED_TOTAL_MB -
+  (Math.ceil(ADMITTED_TOTAL_MB * 0.12) + // headroom 1475
+    192 + // supervisor floor
+    Math.floor(ADMITTED_TOTAL_MB * 0.15) + // graph pool 1843
+    512 + // parser worker heap
+    128); // parser worker native -> 8138
+// The respawn gives that heap as old space plus three 128 MiB semi-spaces.
+const ADMITTED_OLD_SPACE_FLAG = `--max-old-space-size=${ADMITTED_MAIN_MB - 3 * 128}`;
+
 describe('analyzeCommand heap respawn', () => {
   let initialNodeOptions: string | undefined;
+  let initialRespawnProgress: string | undefined;
   let stdoutWriteSpy: ReturnType<typeof vi.spyOn>;
   let stderrWriteSpy: ReturnType<typeof vi.spyOn>;
   let restoreStdoutIsTTY: (() => void) | undefined;
@@ -76,6 +134,7 @@ describe('analyzeCommand heap respawn', () => {
 
   beforeEach(() => {
     initialNodeOptions = process.env.NODE_OPTIONS;
+    initialRespawnProgress = process.env.GITNEXUS_RESPAWN_PROGRESS_TTY;
     delete process.env.GITNEXUS_MEMORY;
     vi.resetModules();
     spawnMock.mockReset();
@@ -103,9 +162,95 @@ describe('analyzeCommand heap respawn', () => {
     stderrWriteSpy.mockRestore();
     if (initialNodeOptions === undefined) delete process.env.NODE_OPTIONS;
     else process.env.NODE_OPTIONS = initialNodeOptions;
+    if (initialRespawnProgress === undefined) delete process.env.GITNEXUS_RESPAWN_PROGRESS_TTY;
+    else process.env.GITNEXUS_RESPAWN_PROGRESS_TTY = initialRespawnProgress;
   });
 
-  it('re-execs analyze with the auto-sized heap cap (16GB-clamped) + larger semi-space and bridges progress redraw when parent is a TTY', async () => {
+  it.each([
+    // Admission fits several parser workers here; they parse under the guard too.
+    [undefined, undefined, '2'],
+    ['1', undefined, '2'],
+    // An operator's arena policy always wins.
+    [undefined, '8', '8'],
+  ] as const)(
+    'keeps two allocator arenas for the constrained PDG build with --workers %s and MALLOC_ARENA_MAX %s',
+    async (workers, operatorArenas, expected) => {
+      const os = (await import('node:os')).default;
+      const cpus = vi.spyOn(os, 'availableParallelism').mockReturnValue(4);
+      const native = await import('../../src/core/lbug/native-check.js');
+      const libc = vi.spyOn(native, 'hostGlibcVersion').mockReturnValue('2.41');
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform') ?? {};
+      vi.stubEnv('MALLOC_ARENA_MAX', operatorArenas);
+      vi.stubEnv('GLIBC_TUNABLES', undefined);
+      vi.stubEnv('GITNEXUS_WORKER_POOL_SIZE', undefined);
+      vi.stubEnv('GITNEXUS_ANALYSIS_SUPERVISOR_BYTES', undefined);
+      // No heap flag is set here, so V8's default limit is the live one.
+      getHeapStatisticsMock.mockReturnValue({ heap_size_limit: 4144 * 1024 ** 2 });
+      try {
+        if (workers === undefined) {
+          const { resolveHostAnalysisResources } =
+            await import('../../src/core/analysis-host-resources.js');
+          const admitted = resolveHostAnalysisResources({
+            totalMb: 6144,
+            mainHeapMb: 1600,
+            includeEmbeddings: false,
+            supervisorBytes: 192 * 1024 ** 2,
+          });
+          expect(admitted.parse.workers).toBeGreaterThan(1);
+        }
+        mockSpawnExit();
+        const { analyzeCommand } = await import('../../src/cli/analyze.js');
+        // glibc arenas exist only on Linux; take that branch on every host.
+        Object.defineProperty(process, 'platform', { value: 'linux' });
+        await analyzeCommand(undefined, {
+          pdg: true,
+          resourceBudget: '6144',
+          memoryBudget: '1600',
+          workers,
+        });
+        expect(spawnMock).toHaveBeenCalledOnce();
+        const child = spawnMock.mock.calls[0][2].env;
+        expect(child.MALLOC_ARENA_MAX).toBe(expected);
+      } finally {
+        Object.defineProperty(process, 'platform', platform);
+        cpus.mockRestore();
+        libc.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it('defers npm subprocess probes until the admitted working process', async () => {
+    delete process.env.NODE_OPTIONS;
+    getHeapStatisticsMock.mockReturnValue({ heap_size_limit: 512 * 1024 * 1024 });
+    mockSpawnExit();
+    npmWarningMock.mockClear();
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    await analyzeCommand(undefined, {});
+    expect(spawnMock).toHaveBeenCalledOnce();
+    expect(npmWarningMock).not.toHaveBeenCalled();
+  });
+
+  it('leaves the analysis pipeline unloaded in the heap supervisor', async () => {
+    delete process.env.NODE_OPTIONS;
+    getHeapStatisticsMock.mockReturnValue({ heap_size_limit: 512 * 1024 * 1024 });
+    mockSpawnExit();
+    const load = vi.fn(() => ({
+      runFullAnalysis: vi.fn(),
+      continuePreparedAnalysis: vi.fn(),
+    }));
+    vi.doMock('../../src/core/run-analyze.js', load);
+    try {
+      const { analyzeCommand } = await import('../../src/cli/analyze.js');
+      await analyzeCommand(undefined, {});
+      expect(spawnMock).toHaveBeenCalledOnce();
+      expect(load).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('../../src/core/run-analyze.js');
+    }
+  });
+
+  it('re-execs with the admitted main heap and bridges progress redraw when parent is a TTY', async () => {
     delete process.env.NODE_OPTIONS;
     restoreStderrIsTTY = setStreamIsTTY(process.stderr, true);
     getHeapStatisticsMock.mockReturnValue({ heap_size_limit: 512 * 1024 * 1024 });
@@ -116,27 +261,33 @@ describe('analyzeCommand heap respawn', () => {
 
     expect(spawnMock).toHaveBeenCalledTimes(1);
     const [, args, opts] = spawnMock.mock.calls[0];
-    expect(args).toContain('--max-old-space-size=13107');
+    expect(args).toContain(ADMITTED_OLD_SPACE_FLAG);
     expect(args).toContain('--max-semi-space-size=128');
-    expect(opts.env.NODE_OPTIONS).toContain('--max-old-space-size=13107');
+    expect(opts.env.NODE_OPTIONS).toContain(ADMITTED_OLD_SPACE_FLAG);
+    expect(opts.env.GITNEXUS_ANALYSIS_MAIN_HEAP_MB).toBe(String(ADMITTED_MAIN_MB));
     expect(opts.env.NODE_OPTIONS).toContain('--max-semi-space-size=128');
     expect(opts.env.GITNEXUS_RESPAWN_PROGRESS_TTY).toBe('1');
   });
 
-  it('does not force ANSI progress when the parent output is not a TTY', async () => {
-    delete process.env.NODE_OPTIONS;
-    restoreStdoutIsTTY = setStreamIsTTY(process.stdout, false);
-    restoreStderrIsTTY = setStreamIsTTY(process.stderr, false);
-    getHeapStatisticsMock.mockReturnValue({ heap_size_limit: 512 * 1024 * 1024 });
-    mockSpawnExit();
+  it.each([false, true])(
+    'keeps redirected stderr progress plain when parent stdout isTTY is %s',
+    async (stdoutIsTTY) => {
+      delete process.env.NODE_OPTIONS;
+      // An inherited flag must be dropped, not forwarded, when stderr is redirected.
+      process.env.GITNEXUS_RESPAWN_PROGRESS_TTY = '1';
+      restoreStdoutIsTTY = setStreamIsTTY(process.stdout, stdoutIsTTY);
+      restoreStderrIsTTY = setStreamIsTTY(process.stderr, false);
+      getHeapStatisticsMock.mockReturnValue({ heap_size_limit: 512 * 1024 * 1024 });
+      mockSpawnExit();
 
-    const { analyzeCommand } = await import('../../src/cli/analyze.js');
-    await analyzeCommand(undefined, {});
+      const { analyzeCommand } = await import('../../src/cli/analyze.js');
+      await analyzeCommand(undefined, {});
 
-    expect(spawnMock).toHaveBeenCalledTimes(1);
-    const [, , opts] = spawnMock.mock.calls[0];
-    expect(opts.env.GITNEXUS_RESPAWN_PROGRESS_TTY).toBeUndefined();
-  });
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      const [, , opts] = spawnMock.mock.calls[0];
+      expect(opts.env.GITNEXUS_RESPAWN_PROGRESS_TTY).toBeUndefined();
+    },
+  );
 
   it('does not re-exec when NODE_OPTIONS already defines max-old-space-size', async () => {
     process.env.NODE_OPTIONS = '--max-old-space-size=32768';
@@ -150,7 +301,8 @@ describe('analyzeCommand heap respawn', () => {
 
   it('re-execs with the auto cap when ambient NODE_OPTIONS pins a smaller heap (#2649)', async () => {
     process.env.NODE_OPTIONS = '--max-old-space-size=4096';
-    getHeapStatisticsMock.mockReturnValue({ heap_size_limit: 4096 * 1024 * 1024 });
+    // What V8 gives that pin: its old space plus a 48 MiB young generation.
+    getHeapStatisticsMock.mockReturnValue({ heap_size_limit: (4096 + 48) * 1024 * 1024 });
     mockSpawnExit();
 
     const { _captureLogger } = await import('../../src/core/logger.js');
@@ -161,14 +313,16 @@ describe('analyzeCommand heap respawn', () => {
 
     expect(spawnMock).toHaveBeenCalledTimes(1);
     const [, args, opts] = spawnMock.mock.calls[0];
-    expect(args).toContain('--max-old-space-size=13107');
+    expect(args).toContain(ADMITTED_OLD_SPACE_FLAG);
     // The auto flag is appended after the ambient value, so V8's
-    // later-flag-wins semantics resolve to the larger cap.
-    expect(opts.env.NODE_OPTIONS.indexOf('--max-old-space-size=13107')).toBeGreaterThan(
+    // later-flag-wins semantics resolve to the admitted whole-heap cap.
+    expect(opts.env.NODE_OPTIONS.indexOf(ADMITTED_OLD_SPACE_FLAG)).toBeGreaterThan(
       opts.env.NODE_OPTIONS.indexOf('--max-old-space-size=4096'),
     );
     const warn = cap.records().find((r) => r.msg.includes('pins the heap to 4096MB'));
-    expect(warn?.msg).toContain('Re-running analyze with the larger auto-sized cap');
+    expect(warn?.msg).toContain(
+      `Re-running analyze with the admitted ${ADMITTED_MAIN_MB}MB main heap`,
+    );
   });
 
   it('honors GITNEXUS_MEMORY=off: keeps the small ambient heap, silently (#2649)', async () => {
@@ -212,6 +366,9 @@ describe('analyzeCommand heap respawn', () => {
     expect(parseMaxOldSpaceMb('--max-semi-space-size=128')).toBeNull();
     expect(parseMaxOldSpaceMb('')).toBeNull();
     expect(parseMaxOldSpaceMb('--max-old-space-size=0')).toBeNull();
+    expect(parseMaxOldSpaceMb('--max-old-space-size="1536"')).toBe(1536);
+    expect(parseMaxOldSpaceMb('--require "module --max-old-space-size=800"')).toBeNull();
+    expect(parseMaxOldSpaceMb(['--eval', '--max-old-space-size=800'])).toBeNull();
     // V8 treats - and _ interchangeably in flag names, and Node accepts a
     // space-separated value in NODE_OPTIONS; every spelling of the pin must
     // be honored instead of silently overridden.
@@ -228,6 +385,47 @@ describe('analyzeCommand heap respawn', () => {
     expect(forwardedSignalExitCode('SIGTERM', true)).toBe(0);
     expect(forwardedSignalExitCode('SIGABRT', false)).toBe(1);
   });
+
+  it.each(['analysis-ready', 'analysis-watch-ready'])(
+    'resends startup cancellation on %s and waits for child exit',
+    async (ready) => {
+      delete process.env.NODE_OPTIONS;
+      const child = Object.assign(new EventEmitter(), {
+        connected: true,
+        exitCode: null,
+        signalCode: null,
+        kill: vi.fn(),
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        send: vi.fn((_message, callback) => callback(null)),
+      });
+      spawnMock.mockReturnValueOnce(child);
+      const { ensureHeap } = await import('../../src/cli/analyze.js');
+      let settled = false;
+      const pending = ensureHeap({ memoryBudget: '2048' }).then(() => {
+        settled = true;
+      });
+      try {
+        await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledOnce());
+        process.emit('SIGTERM');
+        expect(child.send).toHaveBeenCalledExactlyOnceWith(
+          { type: 'cancel' },
+          expect.any(Function),
+        );
+        process.emit('SIGTERM');
+        expect(process.listenerCount('SIGTERM')).toBeGreaterThan(0);
+        expect(child.kill).not.toHaveBeenCalled();
+        child.emit('message', { type: ready });
+        await Promise.resolve();
+        expect(child.send).toHaveBeenCalledTimes(3);
+        expect(settled).toBe(false);
+      } finally {
+        child.emit('close', 0, null);
+        await pending;
+      }
+      expect(process.exitCode).toBe(143);
+    },
+  );
 
   it('GITNEXUS_MEMORY=off also disables the default (unpinned) respawn (#2649 review)', async () => {
     delete process.env.NODE_OPTIONS;
@@ -298,9 +496,9 @@ describe('analyzeCommand heap respawn', () => {
       .find((r) => r.msg.includes('Analysis likely ran out of memory'));
     expect(oomGuidance).toBeDefined();
     const msg = oomGuidance?.msg ?? '';
-    expect(msg).toContain('auto-sized to 13107MB');
-    expect(msg).toContain('NODE_OPTIONS="--max-old-space-size=<MB>"');
-    expect(msg).toContain('[your-args]');
+    expect(msg).toContain('admitted main heap');
+    expect(msg).toContain('--resource-budget');
+    expect(msg).toContain('reduce the analysis scope');
     expect(msg).toContain('native crash unrelated to heap size');
     cap.restore();
   });
@@ -537,25 +735,18 @@ describe('ensureHeap --memory-budget (#3137)', () => {
     }).toEqual({ old: true, semi: true, recordCount: 1, namesPin: true, namesAutoCap: false });
   });
 
-  it('a 12000MB budget above a 6000MB auto cap respawns at 12000 with a swap-risk warning', async () => {
-    // 7500MB cgroup limit -> auto cap floor(0.8 × 7500) = 6000MB.
+  it('rejects a heap-only budget that exceeds the cgroup family allowance before respawning', async () => {
     constrainTo(7500);
-    mockSpawnExit();
     const { _captureLogger } = await import('../../src/core/logger.js');
     const cap = _captureLogger();
     const { analyzeCommand } = await import('../../src/cli/analyze.js');
     await analyzeCommand(undefined, { memoryBudget: '12000' });
     cap.restore();
-
-    expect(spawnMock).toHaveBeenCalledTimes(1);
-    const [, args] = spawnMock.mock.calls[0];
-    const records = cap.records();
-    expect({
-      old: args.includes('--max-old-space-size=11616'),
-      recordCount: records.length,
-      namesAutoCap: records[0]?.msg.includes('6000MB'),
-      warnsSwap: /swap/i.test(records[0]?.msg ?? ''),
-    }).toEqual({ old: true, recordCount: 1, namesAutoCap: true, warnsSwap: true });
+    expect(spawnMock).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+    expect(
+      cap.records().some((record) => record.msg.includes('Resource budget 5625 MiB cannot admit')),
+    ).toBe(true);
   });
 
   it('a budget-respawned child (8192 pin, then the budget flags) proceeds silently', async () => {
@@ -704,7 +895,7 @@ describe('ensureHeap --memory-budget (#3137)', () => {
     expect({ args, source: opts.env.GITNEXUS_HEAP_LIMIT_SOURCE, records: cap.records() }).toEqual({
       args: [
         ...preserved,
-        '--max-old-space-size=13107',
+        ADMITTED_OLD_SPACE_FLAG,
         '--max-semi-space-size=128',
         '--stack-size=4096',
         ...process.argv.slice(1),
@@ -723,6 +914,42 @@ describe('ensureHeap --memory-budget (#3137)', () => {
       respawned: false,
       source: 'auto',
     });
+  });
+
+  it.each(allocatorCases)(
+    'selects the child allocator without changing the parent: %j',
+    async function checkAllocatorInheritance({ limited, libc, arena, tunables, expected }) {
+      const native = await import('../../src/core/lbug/native-check.js');
+      const host = vi.spyOn(native, 'hostGlibcVersion').mockReturnValue(libc);
+      vi.stubEnv('MALLOC_ARENA_MAX', arena);
+      vi.stubEnv('GLIBC_TUNABLES', tunables);
+      try {
+        mockSpawnExit();
+        const { ensureHeap } = await import('../../src/cli/analyze.js');
+        await ensureHeap({ admittedHeapMb: 2000, limitMallocArenas: limited });
+        const child = spawnMock.mock.calls[0][2].env;
+        expect(child.MALLOC_ARENA_MAX).toBe(process.platform === 'linux' ? expected : arena);
+        expect(child.GLIBC_TUNABLES).toBe(tunables);
+        expect(process.env.MALLOC_ARENA_MAX).toBe(arena);
+      } finally {
+        host.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it('the admitted automatic-heap OOM message names both heap and family overrides', async () => {
+    mockSpawnExit({ status: null, signal: 'SIGABRT' });
+    const { _captureLogger } = await import('../../src/core/logger.js');
+    const cap = _captureLogger();
+    const { ensureHeap } = await import('../../src/cli/analyze.js');
+    await ensureHeap({ admittedHeapMb: 4300 });
+    cap.restore();
+
+    const oom = cap.records().find((r) => r.recoveryHint === 'heap-oom-respawn');
+    expect(oom?.msg).toContain('--memory-budget');
+    expect(oom?.msg).toContain('--resource-budget');
+    expect(oom?.msg).toContain('within available RAM');
   });
 
   it('the respawn OOM message names the budget and --memory-budget instead of NODE_OPTIONS', async () => {

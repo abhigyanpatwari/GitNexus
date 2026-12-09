@@ -24,7 +24,6 @@ describe('Query compilation smoke tests', () => {
     [SupportedLanguages.TypeScript]: 'test.ts',
     [SupportedLanguages.JavaScript]: 'test.js',
     [SupportedLanguages.Python]: 'test.py',
-    [SupportedLanguages.Java]: 'Test.java',
     [SupportedLanguages.C]: 'test.c',
     [SupportedLanguages.CPlusPlus]: 'test.cpp',
     [SupportedLanguages.CSharp]: 'Test.cs',
@@ -34,6 +33,7 @@ describe('Query compilation smoke tests', () => {
     [SupportedLanguages.Kotlin]: 'Test.kt',
     [SupportedLanguages.Swift]: 'test.swift',
     [SupportedLanguages.Dart]: 'test.dart',
+    [SupportedLanguages.R]: 'test.R',
   };
 
   // Known query compilation failures — remove from this set as PRs fix them

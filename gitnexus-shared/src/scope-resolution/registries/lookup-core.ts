@@ -243,9 +243,15 @@ function walkLexicalChain(
       visited.add(id);
       const scope = ctx.scopes.getScope(id);
       if (scope === undefined) return true;
-      const bindings = (scope.bindings.get(name) ?? []).filter((binding) =>
+      // The scope's own declarations first; then what its imports bring in.
+      let bindings = (scope.bindings.get(name) ?? []).filter((binding) =>
         acceptedKinds.has(binding.def.type),
       );
+      if (bindings.length === 0) {
+        bindings = (ctx.bindingsAt?.(id, name) ?? []).filter((binding) =>
+          acceptedKinds.has(binding.def.type),
+        );
+      }
       if (bindings.length > 0) {
         for (const binding of bindings) recordLexicalHit(perCandidate, binding, depth);
         return true;
@@ -259,6 +265,10 @@ function walkLexicalChain(
   const claim = lookupName(ctx, startScope, name, options);
   ctx.onLexicalClaim?.(name, claim);
   if (claim.status !== 'absent') {
+    // Ownership without a candidate still blocks global fallback. There is no
+    // ranking evidence to attach, so measuring its ancestor distance is wasted
+    // work (and quadratic for references in a chain of nested closures).
+    if (!claim.bindings.some((binding) => acceptedKinds.has(binding.def.type))) return true;
     let depth = 0;
     let owner = ctx.scopes.getScope(startScope);
     const visited = new Set<ScopeId>();
@@ -339,6 +349,9 @@ function resolveReceiverOwner(
   if (params.explicitReceiver !== undefined) {
     return lookupReceiverType(startScope, params.explicitReceiver.name, ctx, params);
   }
+
+  if (ctx.scopes.getScope(startScope)?.lookupPolicy?.allowImplicitReceiver === false)
+    return undefined;
 
   // Implicit `self` / `this` — the scope's typeBindings should carry it.
   for (const implicitName of IMPLICIT_RECEIVERS) {

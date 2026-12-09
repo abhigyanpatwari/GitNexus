@@ -83,7 +83,7 @@ Shared execution flows: {{CROSS_PROCESSES}}
 
 ---
 
-Write a concise overview of this module group. Explain its purpose, how the sub-modules fit together, and the key workflows that span them. Link to sub-module pages (e.g. \`[Sub-module Name](sub-module-slug.md)\`) rather than repeating their content. Use whatever structure fits best.`;
+Write a concise overview of this module group. Explain its purpose, how the sub-modules fit together, and the key workflows that span them. Link to sub-module pages using the exact file names given (e.g. \`[Sub-module Name](sub-module-slug.md)\`) rather than repeating their content. Use whatever structure fits best.`;
 
 // ─── Overview Prompt ──────────────────────────────────────────────────
 
@@ -115,19 +115,19 @@ Key system flows: {{TOP_PROCESSES}}
 
 ---
 
-Write a clear overview of this project: what it does, how it's architected, and the key end-to-end flows. Include a simple Mermaid architecture diagram (max 10 nodes, big-picture only). Link to module pages (e.g. \`[Module Name](module-slug.md)\`) naturally in the text rather than listing them in a table. If project config was provided, include brief setup instructions. Structure the page however reads best.`;
+Write a clear overview of this project: what it does, how it's architected, and the key end-to-end flows. Include a simple Mermaid architecture diagram (max 10 nodes, big-picture only). Link to module pages naturally in the text using the exact file names given (e.g. \`[Module Name](module-slug.md)\`) rather than listing them in a table. If project config was provided, include brief setup instructions. Structure the page however reads best.`;
 
 // ─── Template Substitution Helper ─────────────────────────────────────
 
 /**
- * Replace {{PLACEHOLDER}} tokens in a template string.
+ * Replace {{PLACEHOLDER}} tokens in a template string. Only the template's own
+ * placeholders are replaced, each once: a value that happens to contain
+ * `{{NAME}}` (a README, a module summary) is inserted as written.
  */
 export function fillTemplate(template: string, vars: Record<string, string>): string {
-  let result = template;
-  for (const [key, value] of Object.entries(vars)) {
-    result = result.replaceAll(`{{${key}}}`, value);
-  }
-  return result;
+  return template.replaceAll(/\{\{(\w+)\}\}/g, (match, key: string) =>
+    Object.hasOwn(vars, key) ? vars[key] : match,
+  );
 }
 
 // ─── Formatting Helpers ───────────────────────────────────────────────

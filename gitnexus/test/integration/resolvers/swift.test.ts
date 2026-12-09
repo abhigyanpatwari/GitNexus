@@ -6,7 +6,9 @@
  * NOTE: Swift is installed as an optional dependency. These tests skip gracefully
  * if a consumer installs without optional dependencies.
  */
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'path';
 import {
   FIXTURES,
@@ -15,11 +17,18 @@ import {
   getNodesByLabelFull,
   edgeSet,
   runPipelineFromRepo,
+  writeFixtureRepo,
   type PipelineResult,
 } from './helpers.js';
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 import { MODULE_MEMBERSHIP_REASON } from '../../../src/core/graph/edge-reasons.js';
+import { swiftScopeResolver } from '../../../src/core/ingestion/languages/swift/scope-resolver.js';
+import { loadSwiftWorkspaceConfig } from '../../../src/core/ingestion/languages/swift/workspace-config.js';
+import { runScopeResolution } from '../../../src/core/ingestion/scope-resolution/pipeline/run.js';
+import { createKnowledgeGraph } from '../../../src/core/graph/graph.js';
+import { createSemanticModel } from '../../../src/core/ingestion/model/semantic-model.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 
@@ -1198,17 +1207,73 @@ describe.skipIf(!swiftAvailable)('Swift nested packages (no root Package.swift)'
     }
   });
 
-  it('resolves `import Net` by module name, not by a folder that happens to be named Net', () => {
-    const imported = getRelationships(result, 'IMPORTS')
-      .filter((c) => c.sourceFilePath === `${login}/Connect.swift` && c.targetLabel === 'File')
-      .map((c) => c.targetFilePath)
-      .sort();
-    expect(imported).toEqual([
+  it('resolves `import Net` by module name, not by a folder that happens to be named Net', async () => {
+    const fixtureRoot = path.join(FIXTURES, 'swift-nested-packages');
+    const allFilePaths = new Set(
+      (fs.readdirSync(fixtureRoot, { recursive: true }) as string[])
+        .map((file) => file.split(path.sep).join('/'))
+        .filter((file) => file.endsWith('.swift')),
+    );
+    const resolved = swiftScopeResolver.resolveImportTarget(
+      'Net',
+      `${login}/Connect.swift`,
+      allFilePaths,
+      await loadSwiftWorkspaceConfig(fixtureRoot),
+      { parsedFiles: [] },
+    );
+    expect([resolved ?? []].flat().sort(compareCodeUnits)).toEqual([
       `${coreNet}/Client.swift`,
       `${coreNet}/Session.swift`,
       `${otherNet}/Config.swift`,
       `${otherNet}/Use.swift`,
     ]);
+  });
+
+  it('keeps both Net modules in the finalized import of Connect.swift', async () => {
+    const fixtureRoot = path.join(FIXTURES, 'swift-nested-packages');
+    const files = (fs.readdirSync(fixtureRoot, { recursive: true }) as string[])
+      .map((file) => file.split(path.sep).join('/'))
+      .filter((file) => file.endsWith('.swift'))
+      .map((file) => ({
+        path: file,
+        content: fs.readFileSync(path.join(fixtureRoot, file), 'utf8'),
+      }));
+    let reached: string[] = [];
+    runScopeResolution(
+      {
+        graph: createKnowledgeGraph(),
+        files,
+        model: createSemanticModel(),
+        resolutionConfig: await loadSwiftWorkspaceConfig(fixtureRoot),
+        onResolved: (resolved) => {
+          const connect = resolved.parsedFiles.find(
+            (parsed) => parsed.filePath === `${login}/Connect.swift`,
+          )!;
+          resolved.indexes.imports.forEachTarget(connect.moduleScope, (target) =>
+            reached.push(target),
+          );
+        },
+      },
+      swiftScopeResolver,
+    );
+    reached = [...new Set(reached)].sort(compareCodeUnits);
+    expect(reached).toEqual([
+      `${coreNet}/Client.swift`,
+      `${coreNet}/Session.swift`,
+      `${otherNet}/Config.swift`,
+      `${otherNet}/Use.swift`,
+    ]);
+  });
+
+  it('persists `import Net` only to the files Connect.swift reaches', () => {
+    // The finalized import keeps both Net modules (above); the persisted edge
+    // narrows to the file declaring `Client`. The folder named Net stays out.
+    const imported = getRelationships(result, 'IMPORTS')
+      .filter((c) => c.sourceFilePath === `${login}/Connect.swift` && c.targetLabel === 'File')
+      .map((c) => c.targetFilePath)
+      .sort(compareCodeUnits);
+    expect(imported).toEqual([`${coreNet}/Client.swift`]);
+    expect(imported).not.toContain('Docs/Net/Snippet.swift');
   });
 
   it("resolves Config() to the caller's own package", () => {
@@ -1482,7 +1547,7 @@ describe.skipIf(!swiftAvailable)('Swift nested-type extension (extension Foo.Bar
     const calls = getRelationships(result, 'CALLS');
     const baseCall = calls.find((c) => c.target === 'base' && c.source === 'added');
     expect(baseCall).toBeDefined();
-    expect(baseCall!.rel.targetId).toBe('Function:Types.swift:Bar.base#0');
+    expect(baseCall!.rel.targetId).toBe('Function:Types.swift:Foo.Bar.base#0');
   });
 });
 
@@ -1508,7 +1573,9 @@ describe.skipIf(!swiftAvailable)(
         (call) => call.source === 'makeEntry' && call.target === 'Entry',
       );
 
-      expect(entryCalls.map((call) => call.rel.targetId)).toEqual(['Struct:Types.swift:Entry']);
+      expect(entryCalls.map((call) => call.rel.targetId)).toEqual([
+        'Struct:Types.swift:Outer.Container.Entry',
+      ]);
       expect(entryCalls.some((call) => call.rel.targetId === 'Struct:Standalone.swift:Entry')).toBe(
         false,
       );
@@ -1622,3 +1689,212 @@ describe.skipIf(!swiftAvailable)('Swift enum members (F79)', () => {
     expect(headingEdges).toHaveLength(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// #3498 RC2: `swiftBindingScopeFor` hoists every method's return-type binding
+// onto the Module scope, so `svc.getUser().save()` types its receiver only if
+// the receiver fold walks up there (`hoistTypeBindingsToModule`). The hoisted
+// entries are keyed by bare method name, so the walk must also refuse a
+// same-named method of ANOTHER class — the second describe pins that.
+// ---------------------------------------------------------------------------
+
+/** Every CALLS target id emitted by `source` in `filePath`, sorted. */
+function swiftCallTargets(result: PipelineResult, filePath: string, source: string): string[] {
+  return getRelationships(result, 'CALLS')
+    .filter((edge) => edge.source === source && edge.sourceFilePath === filePath)
+    .map((edge) => edge.rel.targetId)
+    .sort();
+}
+
+describe.skipIf(!swiftAvailable)(
+  'Swift chained receivers through hoisted return types (#3498)',
+  () => {
+    let root: string;
+    let result: PipelineResult;
+
+    beforeAll(async () => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-swift-hoisted-return-'));
+      writeFixtureRepo(root, {
+        'Models.swift': `class Address {
+    func save() {}
+}
+
+class User {
+    var address: Address = Address()
+    var optionalAddress: Address? = Address()
+    func save() {}
+}
+
+class Service {
+    func getUser() -> User { return User() }
+}
+
+class ChildService: Service {}
+
+extension Service {
+    func getProfile() -> User { return User() }
+}
+`,
+        'Callers.swift': `func plainChain(svc: Service) {
+    svc.getUser().save()
+}
+
+func plainDeepChain(svc: Service) {
+    svc.getUser().address.save()
+}
+
+func optionalChain(svc: Service) {
+    svc.getUser().optionalAddress?.save()
+}
+
+func nonNullAssert(svc: Service) {
+    svc.getUser().optionalAddress!.save()
+}
+
+func inheritedChain(child: ChildService) {
+    child.getUser().save()
+}
+
+func extensionChain(svc: Service) {
+    svc.getProfile().save()
+}
+`,
+      });
+      result = await runPipelineFromRepo(root, () => {});
+    }, 60000);
+
+    afterAll(() => {
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    it.each([
+      {
+        source: 'plainChain',
+        targets: ['Function:Models.swift:Service.getUser#0', 'Function:Models.swift:User.save#0'],
+      },
+      {
+        source: 'plainDeepChain',
+        targets: [
+          'Function:Models.swift:Address.save#0',
+          'Function:Models.swift:Service.getUser#0',
+        ],
+      },
+      {
+        source: 'optionalChain',
+        targets: [
+          'Function:Models.swift:Address.save#0',
+          'Function:Models.swift:Service.getUser#0',
+        ],
+      },
+      {
+        source: 'nonNullAssert',
+        targets: [
+          'Function:Models.swift:Address.save#0',
+          'Function:Models.swift:Service.getUser#0',
+        ],
+      },
+      {
+        // The owner itself declares nothing; the walk refuses the binding for
+        // `ChildService` and accepts it for the `Service` it inherits from.
+        source: 'inheritedChain',
+        targets: ['Function:Models.swift:Service.getUser#0', 'Function:Models.swift:User.save#0'],
+      },
+      {
+        // An extension member is owned by the extended type, and its binding is
+        // hoisted to the same Module scope.
+        source: 'extensionChain',
+        targets: [
+          'Function:Models.swift:Service.getProfile#0',
+          'Function:Models.swift:User.save#0',
+        ],
+      },
+    ])('resolves every call in $source to $targets', ({ source, targets }) => {
+      expect(swiftCallTargets(result, 'Callers.swift', source)).toEqual(targets);
+    });
+  },
+);
+
+describe.skipIf(!swiftAvailable)(
+  'Swift same-named methods on two classes do not share a hoisted return type (#3498)',
+  () => {
+    let root: string;
+    let result: PipelineResult;
+
+    beforeAll(async () => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-swift-hoisted-collision-'));
+      // One Module-scope entry per method NAME: in each file the later class's
+      // `getUser` overwrites the earlier one's. Both orders are covered so the
+      // test does not depend on which one happens to win.
+      writeFixtureRepo(root, {
+        'Accounts.swift': `class User {
+    func save() {}
+}
+
+class Admin {
+    func save() {}
+}
+
+class A {
+    func getUser() -> User { return User() }
+}
+
+class B {
+    func getUser() -> Admin { return Admin() }
+}
+`,
+        'Reversed.swift': `class C {
+    func getUser() -> Admin { return Admin() }
+}
+
+class D {
+    func getUser() -> User { return User() }
+}
+`,
+        'Callers.swift': `func viaA(a: A) {
+    a.getUser().save()
+}
+
+func viaB(b: B) {
+    b.getUser().save()
+}
+
+func viaC(c: C) {
+    c.getUser().save()
+}
+
+func viaD(d: D) {
+    d.getUser().save()
+}
+`,
+      });
+      result = await runPipelineFromRepo(root, () => {});
+    }, 60000);
+
+    afterAll(() => {
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    // The module's bare-name return bindings are overwritten in both orders.
+    // Exact declaration return types must recover each class's own target.
+    it.each([
+      {
+        source: 'viaA',
+        targets: ['Function:Accounts.swift:A.getUser#0', 'Function:Accounts.swift:User.save#0'],
+      },
+      {
+        source: 'viaB',
+        targets: ['Function:Accounts.swift:Admin.save#0', 'Function:Accounts.swift:B.getUser#0'],
+      },
+      {
+        source: 'viaC',
+        targets: ['Function:Accounts.swift:Admin.save#0', 'Function:Reversed.swift:C.getUser#0'],
+      },
+      {
+        source: 'viaD',
+        targets: ['Function:Accounts.swift:User.save#0', 'Function:Reversed.swift:D.getUser#0'],
+      },
+    ])('resolves every call in $source to $targets', ({ source, targets }) => {
+      expect(swiftCallTargets(result, 'Callers.swift', source)).toEqual(targets);
+    });
+  },
+);
