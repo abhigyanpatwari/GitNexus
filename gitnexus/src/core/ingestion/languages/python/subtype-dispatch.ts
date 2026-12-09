@@ -387,6 +387,7 @@ function validSignature(value: unknown): value is PythonSignature {
   return (
     typeof signature === 'object' &&
     signature !== null &&
+    (signature.receiver === undefined || typeof signature.receiver === 'string') &&
     Array.isArray(signature.params) &&
     signature.params.every(validParameter) &&
     typeof signature.varArgs === 'boolean' &&

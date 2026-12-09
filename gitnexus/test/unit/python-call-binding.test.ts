@@ -12,6 +12,7 @@ parser.setLanguage(Python);
 
 const CALLS = [
   '',
+  'self=1',
   '1',
   '1, 2',
   '1, 2, 3',
@@ -38,16 +39,15 @@ const CALLS = [
   '1, k=2',
 ];
 
-// The calls that python3.13 `inspect.signature(m).bind(...)` accepts for
-// `def m(self, <signature>)`, with `self` removed. Every other call in CALLS
-// raises TypeError there.
+// The calls that run without a TypeError in python3.13 for `def m(self, <signature>)`
+// called on an instance (ground truth by running the call, not by `inspect`).
+// Every other call in CALLS raises TypeError.
 const BINDS: Record<string, readonly string[]> = {
   '': [''],
   a: ['1', 'a=1'],
   'a, b=1': ['1', '1, 2', 'a=1', '1, b=2', 'a=1, b=2', 'b=2, a=1'],
   'a, /, b=1': ['1', '1, 2', '1, b=2'],
   'a, /': ['1'],
-  'a, /, **kw': ['1', '1, a=2', '1, b=2', '1, flag=2', '1, key=2', '1, k=2'],
   '*args': ['', '1', '1, 2', '1, 2, 3'],
   '**kw': [
     '',
@@ -65,6 +65,24 @@ const BINDS: Record<string, readonly string[]> = {
     'c=1, d=2, e=3, x=4',
     'k=1',
   ],
+  '/, **kw': [
+    '',
+    'self=1',
+    'a=1',
+    'b=2',
+    'mode=1',
+    'flag=1',
+    'a=1, b=2',
+    'b=2, a=1',
+    'x=1',
+    'a=1, flag=2',
+    'a=1, mode=2',
+    'c=3, d=4',
+    'key=1',
+    'c=1, d=2, e=3, x=4',
+    'k=1',
+  ],
+  'a, /, **kw': ['1', '1, a=2', '1, b=2', '1, flag=2', '1, key=2', '1, k=2'],
   '*, mode': ['mode=1'],
   '*, mode=0': ['', 'mode=1'],
   'a, *args, flag, **kw': ['1, flag=2', '1, 2, 3, flag=1, z=2', 'a=1, flag=2'],
@@ -103,9 +121,9 @@ const BINDS: Record<string, readonly string[]> = {
   'a: int = 1, /, *, k: int = 2': ['', '1', 'k=1', '1, k=2'],
 };
 
-function binds(parameters: string, args: string): boolean | undefined {
+function binds(definition: string, args: string): boolean | undefined {
   const root = parser.parse(
-    `class C:\n    def m(${parameters ? 'self, ' + parameters : 'self'}): pass\ndef caller(x): return x.m(${args})\n`,
+    `class C:\n    ${definition}: pass\ndef caller(x): return x.m(${args})\n`,
   ).rootNode;
   const [method] = root.descendantsOfType('function_definition');
   const [callNode] = root.descendantsOfType('call');
@@ -121,12 +139,25 @@ describe('pythonCallBinds', () => {
   );
 
   it.each(rows)('def m(self, %s) called as m(%s) binds: %s', (parameters, args, expected) => {
-    expect(binds(parameters, args)).toBe(expected);
+    expect(binds(`def m(${parameters ? 'self, ' + parameters : 'self'})`, args)).toBe(expected);
+  });
+
+  // python3.13 passes the receiver by keyword: `m(self=1)` is a second value for it,
+  // even with `**kw`, unless the receiver is positional-only or the method is static.
+  it.each([
+    ['def m(self, **kw)', 'self=1', false],
+    ['def m(self, /, **kw)', 'self=1', true],
+    ['def m(self, a, **kw)', '1, self=2', false],
+    ['@classmethod\n    def m(cls, **kw)', 'cls=1', false],
+    ['@classmethod\n    def m(cls, /, **kw)', 'cls=1', true],
+    ['@staticmethod\n    def m(self, **kw)', 'self=2', true],
+  ])('%s called as m(%s) binds: %s', (definition, args, expected) => {
+    expect(binds(definition, args)).toBe(expected);
   });
 
   it('does not decide a call that unpacks its arguments', () => {
-    expect(binds('a', '*items')).toBeUndefined();
-    expect(binds('a', '**options')).toBeUndefined();
+    expect(binds('def m(self, a)', '*items')).toBeUndefined();
+    expect(binds('def m(self, a)', '**options')).toBeUndefined();
   });
 
   it('proves nothing for a plain method with no receiver slot', () => {

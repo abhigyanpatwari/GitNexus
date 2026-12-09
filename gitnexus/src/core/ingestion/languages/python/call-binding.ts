@@ -21,6 +21,12 @@ export type PythonParameterTuple = readonly [
 
 /** Parameters after the descriptor-bound receiver is removed. */
 export interface PythonSignature {
+  /**
+   * The bound receiver's name unless it is positional-only. The interpreter passes
+   * it by keyword, so a call keyword of that name is a second value for it, even
+   * when `**kwargs` would otherwise absorb the name.
+   */
+  readonly receiver?: string;
   readonly params: readonly PythonParameterTuple[];
   readonly varArgs: boolean;
   readonly varKeywords: boolean;
@@ -33,6 +39,7 @@ export interface PythonCallShape {
 }
 
 export function pythonCallBinds(signature: PythonSignature, call: PythonCallShape): boolean {
+  if (signature.receiver !== undefined && call.keywords.includes(signature.receiver)) return false;
   const positional = signature.params.filter(([, kind]) => kind !== KEYWORD_ONLY);
   if (call.positional > positional.length && !signature.varArgs) return false;
   const supplied = new Set(positional.slice(0, call.positional).map(([name]) => name));
@@ -111,7 +118,8 @@ function roleOf(parameter: SyntaxNode): ParameterRole {
 export function pythonSignatureOf(fnNode: SyntaxNode): PythonSignature | undefined {
   const parameters = fnNode.childForFieldName('parameters');
   if (parameters === null) return undefined;
-  const receiver = classifyPythonBoundReceiver(fnNode)?.parameter;
+  const bound = classifyPythonBoundReceiver(fnNode);
+  const receiver = bound?.parameter;
   if (receiver === undefined && !isPythonStaticLikeMethod(fnNode)) return undefined;
   const params: PythonParameterTuple[] = [];
   let varArgs = false;
@@ -149,7 +157,11 @@ export function pythonSignatureOf(fnNode: SyntaxNode): PythonSignature | undefin
       }
     }
   }
+  const receiverIsPositionalOnly = parameters.namedChildren.some(
+    (parameter) => parameter?.type === 'positional_separator',
+  );
   return {
+    ...(bound !== null && !receiverIsPositionalOnly && { receiver: bound.name }),
     params: params.map(
       ([name, kind, required], index): PythonParameterTuple => [
         name,
