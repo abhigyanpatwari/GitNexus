@@ -2011,6 +2011,25 @@ for (const [name, grammar, provider, filePath] of grammars) {
       );
     });
 
+    it('records an `export *` as a forward that is shown, never a loose one', () => {
+      // A star forward names no binding the module could assign again, so no later statement
+      // leaves it loose: the walk of a constant never meets a loose star candidate beside a
+      // shown one, and the loose forwards it skips are named exports (`exports.API = API`).
+      const star = { filePath, exportedName: '*', from: { specifier: './a', importedName: '*' } };
+      for (const rest of [
+        '',
+        'module.exports = {};',
+        'if (flag) exports.API = API;',
+        "const { API } = require('./b');\nif (flag) exports.API = API;",
+        'register(module);',
+        'eval(code);',
+        'function late() { exports.API = 1; }',
+      ]) {
+        const records = context(`export * from './a';\n${rest}`).context.reexports();
+        expect(records.filter((record) => record.exportedName === '*')).toEqual([star]);
+      }
+    });
+
     it('marks loose the forward of a binding the file may give another value', () => {
       const forward = {
         filePath,
