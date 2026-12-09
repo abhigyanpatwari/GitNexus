@@ -5,9 +5,9 @@ import {
   applyPythonSubtypeDispatchSideChannel,
   beginPythonSubtypeDispatchCapture,
   collectPythonSubtypeDispatchSideChannel,
+  pythonCallBindsToMember,
 } from '../../../../src/core/ingestion/languages/python/subtype-dispatch.js';
 import { pythonMissingReceiverSubtypeCandidateCompatibility } from '../../../../src/core/ingestion/languages/python/scope-resolver.js';
-import { pythonCallBindsToMember } from '../../../../src/core/ingestion/languages/python/subtype-dispatch.js';
 
 const callerSource = [
   'class Caller:',

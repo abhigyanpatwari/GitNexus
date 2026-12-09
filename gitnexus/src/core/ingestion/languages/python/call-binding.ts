@@ -144,7 +144,8 @@ export function pythonSignatureOf(fnNode: SyntaxNode): PythonSignature | undefin
         const name = parameterName(parameter);
         if (name === undefined) return undefined;
         const required = parameter.type === 'identifier' || parameter.type === 'typed_parameter';
-        params.push([name, keywordOnly ? KEYWORD_ONLY : POSITIONAL_OR_KEYWORD, required ? 1 : 0]);
+        const kind = keywordOnly ? KEYWORD_ONLY : POSITIONAL_OR_KEYWORD;
+        params.push([name, kind, required ? 1 : 0]);
       }
     }
   }
