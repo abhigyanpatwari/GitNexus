@@ -25,6 +25,11 @@ function unboundedFormal(fn: SyntaxNode, variable: string): string | undefined {
 
 function safeEarlierStatement(node: SyntaxNode, variable: string): boolean {
   if (node.isExtra || node.type === 'attribute_item') return true;
+  if (
+    node.type === 'use_declaration' &&
+    node.childForFieldName('argument')?.type === 'use_wildcard'
+  )
+    return true;
   const lhs = node.childForFieldName('pattern');
   return (
     node.type === 'let_declaration' &&

@@ -16,9 +16,11 @@ interface Implementation {
   readonly owner: string;
   readonly trait: string;
   readonly key?: Key;
+  readonly concreteOwner?: boolean;
 }
 export interface RustIndexDeclarations {
   readonly functionParams?: readonly (readonly [string, string[]])[];
+  readonly methods?: readonly (readonly [string, string])[];
   readonly types: Nominal[];
   readonly impls: Implementation[];
   readonly opaque: boolean;
@@ -30,6 +32,8 @@ interface FileFacts {
 }
 interface Workspace {
   readonly files: Map<string, FileFacts>;
+  readonly methods: Map<string, Set<string>>;
+  readonly nominalTraits: Map<string, boolean>;
   readonly impls: Map<string, Implementation[]>;
   opaque: boolean;
 }
@@ -160,6 +164,43 @@ function unboundedRustParameters(root: SyntaxNode): [string, string[]][] {
   return result;
 }
 
+function indexMethodOwners(root: SyntaxNode): [string, string][] {
+  const out: [string, string][] = [];
+  for (const item of root.descendantsOfType(['impl_item', 'trait_item'])) {
+    const owner = item.childForFieldName('type');
+    const trait =
+      item.type === 'trait_item' ? item.childForFieldName('name') : item.childForFieldName('trait');
+    const name = baseTypeName(owner, trait);
+    for (const child of item.childForFieldName('body')?.namedChildren ?? []) {
+      if (child.type !== 'function_item' && child.type !== 'function_signature_item') continue;
+      const member = child.childForFieldName('name')?.text;
+      if (member) out.push([member, name]);
+    }
+  }
+  return out;
+}
+
+function baseTypeName(owner: SyntaxNode | undefined, trait: SyntaxNode | undefined): string {
+  if (!trait) return (owner && baseType(owner)) ?? '<unknown>';
+  if (owner?.text === 'str') return '<override>.str';
+  if (owner?.type === 'array_type' && !owner.childForFieldName('length'))
+    return '<override>.' + owner.text;
+  return '<trait>.' + (baseType(trait) ?? trait.text);
+}
+
+function isConcreteOwner(
+  item: SyntaxNode,
+  fact: Implementation,
+  names: ReadonlySet<string>,
+): boolean {
+  return (
+    item.parent?.type === 'source_file' &&
+    item.childForFieldName('type')?.type === 'type_identifier' &&
+    !item.childForFieldName('type_parameters') &&
+    names.has(fact.owner)
+  );
+}
+
 export function rustIndexDeclarations(root: SyntaxNode): RustIndexDeclarations | undefined {
   const types: Nominal[] = [],
     impls: Implementation[] = [];
@@ -167,15 +208,17 @@ export function rustIndexDeclarations(root: SyntaxNode): RustIndexDeclarations |
     const type = nominalType(item);
     if (type) types.push(type);
   }
+  const names = new Set(types.map((t) => t.name));
   let opaque = root.namedChildren.some(opaqueRustItem);
   for (const item of root.descendantsOfType('impl_item')) {
     const fact = implementation(item);
-    if (fact) impls.push(fact);
+    if (fact) impls.push({ ...fact, concreteOwner: isConcreteOwner(item, fact, names) });
     else if (item.childForFieldName('trait')) opaque = true;
   }
   const functionParams = unboundedRustParameters(root);
-  if (types.length || impls.length || opaque || functionParams.length)
-    return { types, impls, opaque, functionParams };
+  const methods = indexMethodOwners(root);
+  if (types.length || impls.length || opaque || functionParams.length || methods.length)
+    return { types, impls, opaque, functionParams, methods };
 }
 
 function addFile(parsed: ParsedFile, data: Workspace): void {
@@ -192,17 +235,54 @@ function addFile(parsed: ParsedFile, data: Workspace): void {
   });
   if (!facts) return;
   data.opaque ||= facts.opaque;
+  for (const [member, owner] of facts.methods ?? []) {
+    const owners = data.methods.get(member) ?? new Set<string>();
+    owners.add(owner);
+    data.methods.set(member, owners);
+  }
   for (const impl of facts.impls) {
     const group = data.impls.get(impl.owner) ?? [];
+    data.nominalTraits.set(
+      impl.trait,
+      impl.concreteOwner === true && data.nominalTraits.get(impl.trait) !== false,
+    );
     group.push(impl);
     data.impls.set(impl.owner, group);
   }
 }
 
 export function registerRustIndexDeclarations(files: readonly ParsedFile[], tree: ScopeTree): void {
-  const data: Workspace = { files: new Map(), impls: new Map(), opaque: false };
+  const data: Workspace = {
+    files: new Map(),
+    impls: new Map(),
+    methods: new Map(),
+    nominalTraits: new Map(),
+    opaque: false,
+  };
   for (const file of files) addFile(file, data);
   registered.set(tree, data);
+}
+
+/** Standard range indexing returns a slice or str. An inherent method defined on the
+ * element cannot be its target, even when a trait overrides the same name on the slice. */
+export function rangeMemberIsUnrelated(
+  member: string,
+  element: string | undefined,
+  via: Route,
+): boolean {
+  const ctx = via.declarationContext;
+  const data = ctx && registered.get(ctx.indexes.scopeTree);
+  const owners = data?.methods.get(member);
+  if (!owners || owners.has('<unknown>')) return false;
+  const override = element ? '<override>.[' + element + ']' : '<override>.str';
+  if (owners.has(override))
+    return element ? owners.has(element) : [...owners].some((name) => !name.startsWith('<'));
+  for (const name of owners) {
+    if (name.startsWith('<override>.')) return false;
+    if (name.startsWith('<trait>.') && (data.opaque || !data.nominalTraits.get(name.slice(8))))
+      return false;
+  }
+  return owners.size > 0;
 }
 
 function visibleNominal(name: string, via: Route): Nominal | undefined {
@@ -295,7 +375,15 @@ export function rustKeyTypeParameter(name: string, via: Route): boolean {
   ) {
     if (at.kind !== 'Function') continue;
     const data = registered.get(ctx.indexes.scopeTree)?.files.get(at.filePath);
-    return data?.params.get(`${at.range.startLine}:${at.range.startCol}`)?.includes(name) === true;
+    const formals = data?.params.get(`${at.range.startLine}:${at.range.startCol}`);
+    if (formals) return formals.includes(name);
+    const named = at.ownedDefs.some(
+      (def) =>
+        (def.type === 'Function' || def.type === 'Method') &&
+        def.declarationRange?.startLine === at.range.startLine &&
+        def.declarationRange.startCol === at.range.startCol,
+    );
+    if (named) return false; // A nested function item cannot capture an enclosing type parameter.
   }
   return false;
 }
@@ -320,6 +408,7 @@ function soleIndexKey(written: string, via: Route): string | undefined {
 export function rejectsDeclaredRustIndex(written: string, actual: string, via: Route): boolean {
   const key = dynIndexShape(written, via)?.key ?? soleIndexKey(written, via);
   if (!key || key === actual) return false;
+  if (via.operand?.kind === 'type' && via.operand.value.trim() === key) return false;
   const formal = via.operand?.value;
   if (formal?.startsWith('<parameter>.') && formal.slice(12) === key) return false;
   if (!['usize', 'bool'].includes(key) && !rustKeyTypeParameter(key, via)) return false;

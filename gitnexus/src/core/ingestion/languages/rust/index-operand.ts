@@ -3,13 +3,13 @@ import {
   dynIndexShape,
   rejectsDeclaredRustIndex,
   rejectsLocalRustBorrow,
+  rangeMemberIsUnrelated,
   rustKeyTypeParameter,
   rustVariantKey,
   unitRustKey,
 } from './index-implementations.js';
 import {
   makeScopeId,
-  type DefId,
   type ImportEdge,
   type IndexOperand,
   type NameClaimResult,
@@ -23,8 +23,12 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import { syntaxOffsets } from '../../utils/type-parameters.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { extractTemplateArguments } from '../../utils/template-arguments.js';
+import {
+  extractTemplateArguments,
+  typeApplicationArguments,
+} from '../../utils/template-arguments.js';
 
 import { rustUnboundedIndex, standardRustExpression } from './index-expressions.js';
 
@@ -304,8 +308,6 @@ function isStandardCollection(
   return !shadow && (explicitlyImported || !foreignGlobAt(via));
 }
 
-/** A range selects a slice. A visible trait can supply the same method to
- * the element and the slice, including one shared default implementation. */
 function borrowsPrimitiveIndex(
   type: string,
   via: Extract<ElementAccessRoute, { kind: 'index' }>,
@@ -332,31 +334,36 @@ function borrowsPrimitiveIndex(
   );
 }
 
-function incompatibleSequenceKey(
-  container: string,
-  type: string,
-  via: Extract<ElementAccessRoute, { kind: 'index' }>,
-): boolean {
-  if (!type.startsWith('<range>.'))
-    return (
-      type === '<closure>' ||
-      type === '<overflow>' ||
-      NON_USIZE.test(type) ||
-      borrowsPrimitiveIndex(type, via)
-    );
-  const indexes = via.declarationContext?.indexes;
-  if (!indexes || !via.hasDeclaration) return false;
-  const member = type.slice('<range>.'.length);
-  const element = indexOnlyElementType(container, via);
-  if (!element) return false;
-  return via.hasDeclaration(member, (claim) => {
-    if (claim.status !== 'resolved') return false;
-    const owners = claim.bindings.map(({ def }) =>
-      def.ownerId === undefined ? undefined : indexes.defs.get(def.ownerId as DefId),
-    );
-    if (owners.some((owner) => owner?.type === 'Trait')) return false;
-    return owners.some((owner) => owner?.qualifiedName === element);
-  });
+function incompatibleSequenceKey(type: string, via: IndexRoute): boolean {
+  return (
+    type === '<closure>' ||
+    type === '<overflow>' ||
+    NON_USIZE.test(type) ||
+    borrowsPrimitiveIndex(type, via)
+  );
+}
+
+function checkRangeMember(container: string, via: IndexRoute): void {
+  const value = via.operand?.value;
+  if (!value?.startsWith('<range>.')) return;
+  const written = rustReferent(container.trim());
+  const arr = boxedArray(written, via) ?? written;
+  let element: string | undefined;
+  if (arr.startsWith('[') && arr.endsWith(']')) element = rustArrayElement(arr);
+  else {
+    const standard = STANDARD_COLLECTION.exec(written);
+    if (standard && standard[2] === 'Vec' && isStandardCollection(standard, via))
+      element = typeApplicationArguments(written)?.[0];
+    else if (!builtinRustText(written, via)) return;
+  }
+  if (rangeMemberIsUnrelated(value.slice(8), element, via)) via.markMemberlessElement?.();
+}
+
+function builtinRustText(written: string, via: IndexRoute): boolean {
+  return (
+    written === 'str' ||
+    (written === 'String' && !via.hasDeclaration?.('String') && !foreignGlobAt(via))
+  );
 }
 
 /** Primitive keys borrow themselves. String additionally borrows str. An
@@ -382,9 +389,7 @@ function unindexablePrimitiveKey(written: string, key: string, via: IndexRoute):
     written.startsWith('*const ') ||
     written.startsWith('*mut ') ||
     (written.startsWith('(') && written.includes(','));
-  const text =
-    written === 'str' ||
-    (written === 'String' && !via.hasDeclaration?.('String') && !foreignGlobAt(via));
+  const text = builtinRustText(written, via);
   if (!pointerOrTuple && !text) return false;
   if (key.startsWith('<range>')) return pointerOrTuple;
   return (
@@ -501,14 +506,15 @@ function rustKeyType(key: NonNullable<IndexRoute['operand']>, via: IndexRoute): 
 
 function rejectsNominalSequenceKey(written: string, type: string, via: IndexRoute): boolean {
   const nominal = type.startsWith('<unit>.') || type.startsWith('<variant>.');
+  if (!nominal) return false;
+  if (boxedArray(written, via)) return closedRustKey(type, via, 'Box');
   const standard = STANDARD_COLLECTION.exec(written);
   if (
-    nominal &&
-    (written.startsWith('[') ||
-      written.startsWith('(') ||
-      written.startsWith('*') ||
-      written === 'String' ||
-      (standard && isStandardCollection(standard, via)))
+    written.startsWith('[') ||
+    written.startsWith('(') ||
+    written.startsWith('*') ||
+    written === 'String' ||
+    (standard && isStandardCollection(standard, via))
   )
     return closedRustKey(type, via, standard?.[2] ?? written);
   return false;
@@ -524,19 +530,16 @@ function incompatibleRustKey(container: string, via: IndexRoute): boolean {
   if (rejectsNominalSequenceKey(written, type, via)) return true;
   const sequence = boxedArray(written, via) ?? written;
   if (sequence.startsWith('['))
-    return (
-      constantOutOfBounds(sequence, via.operand?.value) ||
-      incompatibleSequenceKey(sequence, type, via)
-    );
+    return constantOutOfBounds(sequence, via.operand?.value) || incompatibleSequenceKey(type, via);
   const match = STANDARD_COLLECTION.exec(written);
   if (!match || !isStandardCollection(match, via)) return false;
-  if (match[2] === 'Vec' || match[2] === 'VecDeque')
-    return incompatibleSequenceKey(written, type, via);
+  if (match[2] === 'VecDeque' && type.startsWith('<range>')) return true;
+  if (match[2] === 'Vec' || match[2] === 'VecDeque') return incompatibleSequenceKey(type, via);
   return rejectsStandardMapKey(written, type, via);
 }
 
 function rejectsStandardMapKey(written: string, type: string, via: IndexRoute): boolean {
-  const declaredKey = extractTemplateArguments(written)?.[0]?.trim();
+  const declaredKey = typeApplicationArguments(written)?.[0];
   if (
     declaredKey &&
     (incompatibleBorrowedMapKey(declaredKey, type, via) ||
@@ -572,32 +575,26 @@ export function rustElementType(type: string, via: ElementAccessRoute): string |
     const target = dynIndexResult(type, via);
     if (target) return target;
   }
-  if (via.kind === 'index' && selectsSequenceElement(via)) {
-    const array = boxedArray(rustReferent(type.trim()), via);
-    if (array) return rustArrayElement(array);
+  if (via.kind === 'index') {
+    const element = rustSequenceProjection(type, via);
+    if (element) return element;
   }
   return indexOnlyElementType(type, via);
 }
 
 function rustArrayElement(written: string): string {
   const content = written.slice(1, -1).trim();
-  let depth = 0;
-  for (let i = 0; i < content.length; i++) {
-    if (content[i] === '[') depth++;
-    if (content[i] === ']') depth--;
-    if (content[i] === ';' && depth === 0) return content.slice(0, i).trim();
-  }
-  return content;
+  const at = arrayLengthSeparator(content);
+  return at < 0 ? content : content.slice(0, at).trim();
 }
 
 function arrayLengthSeparator(content: string): number {
   let depth = 0;
-  let offset = 0;
-  for (const char of content) {
+  for (const offset of syntaxOffsets(content)) {
+    const char = content[offset];
     if ('([{'.includes(char)) depth++;
     else if (')]}'.includes(char)) depth--;
     else if (char === ';' && depth === 0) return offset;
-    offset += char.length;
   }
   return -1;
 }
@@ -621,6 +618,16 @@ function selectsSequenceElement(via: IndexRoute): boolean {
   );
 }
 
+function rustSequenceProjection(type: string, via: IndexRoute): string | undefined {
+  const range = via.operand?.value === '<range>';
+  if (!range && !selectsSequenceElement(via)) return;
+  const written = rustReferent(type.trim());
+  const sequence = boxedArray(written, via) ?? written;
+  if (!sequence.startsWith('[') || !sequence.endsWith(']')) return;
+  const element = rustArrayElement(sequence);
+  return range ? '[' + element + ']' : element;
+}
+
 /** A usize index selects one element. A local Index implementation for
  * another operand can instead select an unrelated type. */
 export function rustIndexValidationElementType(
@@ -629,15 +636,14 @@ export function rustIndexValidationElementType(
 ): string | undefined {
   if (via.kind !== 'index') return undefined;
   via = rustOperandRoute(via);
+  checkRangeMember(type, via);
   if (incompatibleRustKey(type, via)) return via.rejectOperand?.();
   const target = dynIndexResult(type, via);
   if (target) return target;
+  const element = rustSequenceProjection(type, via);
+  if (element) return element;
   if (!selectsSequenceElement(via)) return undefined;
   const written = rustReferent(type.trim());
-  const sequence = boxedArray(written, via) ?? written;
-  if (sequence.startsWith('[') && sequence.endsWith(']')) {
-    return rustArrayElement(sequence);
-  }
   const match = STANDARD_COLLECTION.exec(written);
   if (!match || !isStandardCollection(match, via)) return undefined;
   if (match[2] !== 'Vec' && match[2] !== 'VecDeque') return undefined;
