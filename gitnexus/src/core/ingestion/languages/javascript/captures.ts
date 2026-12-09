@@ -427,24 +427,40 @@ function stepRecordDelimiters(ch: string, counts: DelimCounts): boolean {
   return true;
 }
 
+/** The index after a quoted literal that opens at `i`; `i` itself when no literal
+ * opens there; null when the literal never closes. */
+function skipQuotedLiteral(inner: string, i: number): number | null {
+  if (!isQuoteChar(inner[i])) return i;
+  const endQuote = scanQuotedLiteralEnd(inner, i);
+  return endQuote === null ? null : endQuote + 1;
+}
+
+/** One unquoted character of a record value: the index where the value ends, null
+ * for a delimiter that does not match, undefined to go on. The `>` of `=>` is skipped. */
+function recordValueStep(
+  inner: string,
+  i: number,
+  start: number,
+  counts: DelimCounts,
+): number | null | undefined {
+  const ch = inner[i];
+  if (ch === '>' && i > start && inner[i - 1] === '=') return undefined;
+  if (isAtTopDelim(counts) && (ch === ',' || ch === ';')) return i;
+  return stepRecordDelimiters(ch, counts) ? undefined : null;
+}
+
 /** Scan a single balanced inline JSDoc record value up to top-level `,` or `;`. */
 function scanRecordValueEnd(inner: string, start: number): number | null {
   const counts: DelimCounts = { brace: 0, angle: 0, paren: 0, bracket: 0 };
   let i = start;
   while (i < inner.length) {
-    const ch = inner[i];
-    if (isQuoteChar(ch)) {
-      const endQuote = scanQuotedLiteralEnd(inner, i);
-      if (endQuote === null) return null;
-      i = endQuote + 1;
-      continue;
+    const afterLiteral = skipQuotedLiteral(inner, i);
+    if (afterLiteral === null) return null;
+    if (afterLiteral === i) {
+      const end = recordValueStep(inner, i, start, counts);
+      if (end !== undefined) return end;
     }
-    const arrow = ch === '>' && i > start && inner[i - 1] === '=';
-    if (!arrow) {
-      if (isAtTopDelim(counts) && (ch === ',' || ch === ';')) return i;
-      if (!stepRecordDelimiters(ch, counts)) return null;
-    }
-    i++;
+    i = Math.max(afterLiteral, i + 1);
   }
   return isAtTopDelim(counts) ? inner.length : null;
 }
