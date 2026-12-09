@@ -1,5 +1,12 @@
 import { execFileSync, execSync, spawnSync } from 'child_process';
-import { statSync, existsSync, lstatSync, realpathSync } from 'fs';
+import {
+  accessSync,
+  constants as fsConstants,
+  statSync,
+  existsSync,
+  lstatSync,
+  realpathSync,
+} from 'node:fs';
 import path from 'path';
 import os from 'os';
 import { logger } from '../core/logger.js';
@@ -85,6 +92,80 @@ const listHiddenIndexPaths = (repoPath: string): string[] => {
     if (tag === 'S' || (tag >= 'a' && tag <= 'z')) paths.push(record.slice(2));
   }
   return paths;
+};
+
+/**
+ * Absolute `git` path for the untracked probe: Sonar flags spawning a bare PATH
+ * name (typescript:S4036). PATH is scanned in-process rather than asking
+ * `which` / `where.exe`, which some hosts lack (NixOS and Guix have no
+ * `/usr/bin/which`); there the probe failed closed and a clean tree exited 1.
+ * Relative PATH entries are skipped. `null` means no git on PATH and callers
+ * must fail closed.
+ */
+const gitExecutableAbsolute = (): string | null => {
+  const name = process.platform === 'win32' ? 'git.exe' : 'git';
+  for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
+    const dir = entry.replace(/^"(.*)"$/, '$1');
+    if (!path.isAbsolute(dir)) continue;
+    const candidate = path.join(dir, name);
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      // Not in this directory, or not executable: try the next entry.
+    }
+  }
+  return null;
+};
+
+/**
+ * Repo-relative paths that are untracked (and not ignored), using the same
+ * managed-path excludes as {@link isWorkingTreeDirty}. `null` means the status
+ * query failed — callers must not treat that as an empty untracked set.
+ *
+ * Porcelain `??` only: modified/staged tracked paths are out of scope. Used by
+ * `detect_changes` scope `all` so a tracked-vs-HEAD clean result can still name
+ * untracked sources that Git's `diff HEAD` never sees (#4177).
+ *
+ * `repoPath` may be any directory inside the checkout (including a nested path
+ * accepted as `detect_changes.worktree`). Status `-- .` is cwd-relative, so
+ * this always runs from the worktree toplevel from {@link getGitRoot}; otherwise
+ * a root-level untracked source would be invisible from a nested cwd (#4183).
+ *
+ * `--no-optional-locks` keeps this probe read-only: a plain `git status` can
+ * rewrite the index stat cache after a content-identical `touch`, even when
+ * nothing is staged (#4183 review).
+ */
+export const listUntrackedPaths = (repoPath: string): string[] | null => {
+  try {
+    const root = getGitRoot(repoPath);
+    const gitBin = gitExecutableAbsolute();
+    if (!root || !gitBin) return null;
+    const out = execFileSync(
+      gitBin,
+      [
+        '--no-optional-locks',
+        'status',
+        '--porcelain=v1',
+        '-z',
+        '--untracked-files=all',
+        '--',
+        '.',
+        ...GITNEXUS_MANAGED_PATH_EXCLUDES,
+      ],
+      { cwd: root, windowsHide: true, ...gitPathListExec },
+    );
+    const paths = new Set<string>();
+    for (const record of out.split('\0')) {
+      if (record.length < 4 || record.slice(0, 2) !== '??') continue;
+      const rel = record.slice(3);
+      if (!isGitNexusManagedPath(rel)) paths.add(rel);
+    }
+    return [...paths];
+  } catch {
+    return null;
+  }
 };
 
 /**

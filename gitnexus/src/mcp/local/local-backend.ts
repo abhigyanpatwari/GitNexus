@@ -87,6 +87,7 @@ import {
   findGitRootByDotGit,
   getCanonicalRepoRoot,
   getGitRoot,
+  listUntrackedPaths,
 } from '../../storage/git.js';
 import { realpathSync } from 'fs';
 import { parseGrepQuery, GREP_TIME_BUDGET_MS } from '../../server/grep-params.js';
@@ -611,6 +612,42 @@ export const VALID_RELATION_TYPES = new Set([
   'PUBLISHES_TO',
   'CONSUMES_FROM',
 ]);
+
+/** Relations an impact walk follows when the caller names none. */
+const IMPACT_RELATION_TYPES = [
+  'CALLS',
+  'IMPORTS',
+  'EXTENDS',
+  'IMPLEMENTS',
+  'USES',
+  'METHOD_OVERRIDES',
+  'OVERRIDES',
+  'METHOD_IMPLEMENTS',
+] as const;
+/** The same defaults for an impact walk that starts from a UID, which leaves `USES` out. */
+const UID_IMPACT_RELATION_TYPES = IMPACT_RELATION_TYPES.filter((type) => type !== 'USES');
+
+/**
+ * The relation types an impact walk follows. A list from the caller keeps only
+ * the supported names and may end up empty: an unsupported filter selects
+ * nothing rather than everything. No list, or an empty one, selects the
+ * defaults. The legacy `OVERRIDES` name also selects `METHOD_OVERRIDES`.
+ */
+function selectRelationTypes(
+  requested: readonly string[] | undefined,
+  defaults: readonly string[],
+): { relationTypes: string[]; hasExplicitRelationTypes: boolean } {
+  const mapped = requested?.flatMap((type) =>
+    type === 'OVERRIDES' ? ['OVERRIDES', 'METHOD_OVERRIDES'] : [type],
+  );
+  if (mapped === undefined || mapped.length === 0) {
+    return { relationTypes: [...defaults], hasExplicitRelationTypes: false };
+  }
+  return {
+    relationTypes: mapped.filter((type) => VALID_RELATION_TYPES.has(type)),
+    hasExplicitRelationTypes: true,
+  };
+}
 
 /**
  * Relation types the #1858 epistemic-boundary probe keys on. Kept as
@@ -1935,6 +1972,46 @@ interface PoolObservedState {
   metadata?: Awaited<ReturnType<typeof loadMeta>>;
 }
 
+/** The line fields of one symbol position in a `trace` result. */
+interface TraceLines {
+  startLine?: number | null;
+  endLine?: number | null;
+}
+
+/** Where a `trace` result carries symbol positions. */
+interface TraceLineFields {
+  from?: TraceLines;
+  to?: TraceLines;
+  hops?: TraceLines[];
+  furthest?: TraceLines | null;
+  candidates?: TraceLines[];
+}
+
+function withDisplayLines(position: TraceLines): TraceLines {
+  const shown: TraceLines = { ...position };
+  if (typeof shown.startLine === 'number') shown.startLine = toDisplayLine(shown.startLine);
+  if (typeof shown.endLine === 'number') shown.endLine = toDisplayLine(shown.endLine);
+  return shown;
+}
+
+/**
+ * `trace` reads symbol lines from the graph, where they are 0-based. Present
+ * them 1-based like `context`, `query` and `impact` (#2377): both endpoints,
+ * every hop, the furthest symbol of a no_path and the candidates of an
+ * ambiguous endpoint.
+ */
+function traceWithDisplayLines(result: TraceLineFields): TraceLineFields {
+  const shown: TraceLineFields = { ...result };
+  if (shown.from) shown.from = withDisplayLines(shown.from);
+  if (shown.to) shown.to = withDisplayLines(shown.to);
+  if (shown.furthest) shown.furthest = withDisplayLines(shown.furthest);
+  if (shown.hops) shown.hops = shown.hops.map((hop) => withDisplayLines(hop));
+  if (shown.candidates) {
+    shown.candidates = shown.candidates.map((candidate) => withDisplayLines(candidate));
+  }
+  return shown;
+}
+
 /**
  * The text of one Markdown table cell. A literal `|` ends a cell, so one
  * inside a column name or a value (a union type or `||` in a symbol's
@@ -2084,20 +2161,12 @@ export class LocalBackend {
 
   /**
    * Adapt local `trace` to the group port. The assembled group/cross-repo trace
-   * presents 1-based endpoints (via resolveSymbolForGroup), so convert the hop
-   * lines here too — otherwise one response mixes 1-based endpoints with 0-based
-   * hops (#2380). Single-repo `trace` dispatches directly (not through this
-   * port) and stays 0-based (documented full-parity follow-up).
+   * presents 1-based endpoints (via resolveSymbolForGroup), and `trace` presents
+   * its hop lines 1-based too, so one response never mixes the two bases
+   * (#2380). The hops must not be converted a second time here.
    */
   private async traceForGroup(repo: RepoHandle, params: TraceParams): Promise<unknown> {
-    const result = await this.trace(repo, params);
-    const hops = (result as { hops?: Array<{ startLine?: number | null }> }).hops;
-    if (Array.isArray(hops)) {
-      for (const hop of hops) {
-        hop.startLine = toDisplayLine(hop.startLine);
-      }
-    }
-    return result;
+    return this.trace(repo, params);
   }
 
   /**
@@ -4927,6 +4996,7 @@ export class LocalBackend {
         // extension is already reported by ExtensionManager; an index/query
         // failure below gets its own once-per-backend diagnostic before the exact
         // scan fallback.
+        let vectorLaneRan = false;
         if (vectorReady) {
           try {
             bestChunks = await collectBestChunks(limit, async (fetchLimit) => {
@@ -4951,6 +5021,7 @@ export class LocalBackend {
                 distance: row.distance ?? row[4],
               }));
             });
+            vectorLaneRan = true;
           } catch (err) {
             rethrowSymbolIdentityError(err);
             bestChunks = new Map();
@@ -4970,7 +5041,18 @@ export class LocalBackend {
         if (bestChunks.size === 0) {
           const embeddingCount = Number(tableCheck[0].cnt ?? tableCheck[0][0] ?? 0);
           const exactLimit = getExactScanLimit();
-          if (embeddingCount > exactLimit) return [];
+          if (embeddingCount > exactLimit) {
+            // #3014: an empty vector answer is a real "no matches". When the
+            // vector lane could not run, the empty result only means the exact
+            // scan was skipped, so say so instead of looking like no matches.
+            if (degraded && !vectorLaneRan) {
+              degraded.reason =
+                `Semantic search is unavailable (the vector index could not be used, and ${embeddingCount} ` +
+                `embeddings exceed the exact-scan limit of ${exactLimit}). Raise ` +
+                'GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT to allow the slower exact scan.';
+            }
+            return [];
+          }
 
           const rows = await executeQuery(
             repo.lbugPath,
@@ -7135,18 +7217,48 @@ export class LocalBackend {
       // and the clean branch below would report it to the pre-commit gate as
       // `risk_level:'none'`, no `partial`, exit 0 — a false all-clear (#2915).
       const parseFailed = diffOutput.trim().length > 0;
+      // Scope `all` is `git diff HEAD`: tracked staged+unstaged only. An
+      // untracked source never appears in that diff, so a clean result used to
+      // read as "nothing to review" while new code sat outside the gate (#4177).
+      // Keep the Git semantics; name the omission when the tracked tree is clean.
+      // Do not set `partial` for a successful probe that found untracked sources
+      // — those paths cannot land in a commit until staged. A failed probe
+      // (`null`) is different: `listUntrackedPaths` forbids treating that as an
+      // empty set, so fail closed rather than printing a bare all-clear.
+      let omittedUntrackedSources: string[] | undefined;
+      let untrackedProbeFailed = false;
+      if (!parseFailed && selection.scope === 'all') {
+        const untracked = listUntrackedPaths(diffCwd);
+        if (untracked === null) {
+          untrackedProbeFailed = true;
+        } else if (untracked.length > 0) {
+          const { isIndexedSourceFile } = await loadQueryProviders();
+          const sources = untracked.filter(isIndexedSourceFile).sort((a, b) => a.localeCompare(b));
+          if (sources.length > 0) omittedUntrackedSources = sources;
+        }
+      }
+      let emptyDiffMessage = 'No changes detected.';
+      if (parseFailed) {
+        emptyDiffMessage = 'Could not parse the git diff output — no file headers recognised.';
+      } else if (untrackedProbeFailed) {
+        emptyDiffMessage =
+          'No tracked changes vs HEAD. Could not list untracked sources (git status failed).';
+      } else if (omittedUntrackedSources) {
+        emptyDiffMessage = 'No tracked changes vs HEAD.';
+      }
       return {
         summary: {
           changed_count: 0,
           affected_count: 0,
-          risk_level: parseFailed ? 'unknown' : 'none',
-          message: parseFailed
-            ? 'Could not parse the git diff output — no file headers recognised.'
-            : 'No changes detected.',
+          risk_level: parseFailed || untrackedProbeFailed ? 'unknown' : 'none',
+          message: emptyDiffMessage,
         },
         changed_symbols: [],
         affected_processes: [],
-        ...(parseFailed && { partial: true }),
+        ...(omittedUntrackedSources && {
+          omitted_untracked_sources: omittedUntrackedSources,
+        }),
+        ...((parseFailed || untrackedProbeFailed) && { partial: true }),
       };
     }
 
@@ -7673,7 +7785,7 @@ export class LocalBackend {
 
   private async trace(repo: RepoHandle, params: TraceParams): Promise<any> {
     try {
-      return await this._traceImpl(repo, params);
+      return traceWithDisplayLines(await this._traceImpl(repo, params));
     } catch (err: any) {
       return {
         status: 'error',
@@ -8124,37 +8236,10 @@ export class LocalBackend {
     }
 
     const maxDepth = params.maxDepth || 3;
-    // Map legacy relation type names before filtering (backward compat for OVERRIDES → METHOD_OVERRIDES)
-    const mappedRelTypes = params.relationTypes?.flatMap((t: string) =>
-      t === 'OVERRIDES' ? ['OVERRIDES', 'METHOD_OVERRIDES'] : [t],
+    const { relationTypes, hasExplicitRelationTypes } = selectRelationTypes(
+      params.relationTypes,
+      IMPACT_RELATION_TYPES,
     );
-    const hasExplicitRelationTypes = mappedRelTypes !== undefined && mappedRelTypes.length > 0;
-    const rawRelTypes =
-      mappedRelTypes && mappedRelTypes.length > 0
-        ? mappedRelTypes.filter((t: string) => VALID_RELATION_TYPES.has(t))
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'USES',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
-    const relationTypes =
-      rawRelTypes.length > 0
-        ? rawRelTypes
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'USES',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
     const includeTests = params.includeTests ?? false;
     const minConfidence = params.minConfidence ?? 0;
 
@@ -10349,34 +10434,7 @@ export class LocalBackend {
     const symType =
       typeof labelRaw === 'string' && labelRaw.trim().length > 0 ? labelRaw.trim() : '';
 
-    // Map legacy relation type names (backward compat for OVERRIDES → METHOD_OVERRIDES)
-    const mappedRelTypes = opts.relationTypes?.flatMap((t: string) =>
-      t === 'OVERRIDES' ? ['OVERRIDES', 'METHOD_OVERRIDES'] : [t],
-    );
-    const rawRelTypes =
-      mappedRelTypes && mappedRelTypes.length > 0
-        ? mappedRelTypes.filter((t: string) => VALID_RELATION_TYPES.has(t))
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
-    const relationTypes =
-      rawRelTypes.length > 0
-        ? rawRelTypes
-        : [
-            'CALLS',
-            'IMPORTS',
-            'EXTENDS',
-            'IMPLEMENTS',
-            'METHOD_OVERRIDES',
-            'OVERRIDES',
-            'METHOD_IMPLEMENTS',
-          ];
+    const { relationTypes } = selectRelationTypes(opts.relationTypes, UID_IMPACT_RELATION_TYPES);
 
     try {
       assertSymbolIdentity(sym.id ?? sym[0], uid);
