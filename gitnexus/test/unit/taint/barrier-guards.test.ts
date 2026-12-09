@@ -559,6 +559,60 @@ describe('barrier values observed by the recorder (#4424)', () => {
     );
   }
 
+  // A key the code cannot read may name any slot: the literal still stores the value
+  // somewhere, and the object read back under the runtime key reaches it.
+  const unreadable = 'const key = String("host");';
+  it.each([
+    ['a computed key', '{ [key]: data }', 'wrapper.host', warning],
+    ['a computed key beside a named one', '{ other: 1, [key]: data }', 'wrapper.host', warning],
+    ['a computed key read with the same key', '{ [key]: data }', 'wrapper[key]', warning],
+    ['a computed key in a nested literal', '{ w: { [key]: data } }', 'wrapper.w.host', warning],
+    ['a computed key holding an array', '{ [key]: [data] }', 'wrapper.host[0]', warning],
+    ['a computed key in a spread literal', '{ ...{ [key]: data } }', 'wrapper.host', warning],
+    [
+      'a computed key in Object.assign',
+      'Object.assign({}, { [key]: data })',
+      'wrapper.host',
+      warning,
+    ],
+    ['a computed key after a named slot', '{ d: data, [key]: req.other }', 'wrapper.d', warning],
+    ['a computed key before a named slot', '{ [key]: req.other, d: data }', 'wrapper.d', warning],
+    ['a template key', '{ [`h${key}`]: data }', 'wrapper.hhost', warning],
+    ['a numeric key', '{ 0: data }', 'wrapper[0]', warning],
+    [
+      'a spread of a conditional literal',
+      '{ ...(flag ? { d: req.other } : { d: data }) }',
+      'wrapper.d',
+      warning,
+    ],
+    ['a computed key for another member', '{ [key]: req.other }', 'wrapper.host', safe],
+    ['a named slot beside a computed key', '{ [key]: req.other, d: req.other }', 'wrapper.d', safe],
+    // The key names `host`, which the later entry replaces: lost precision.
+    [
+      'a computed key whose slot is replaced',
+      '{ d: req.other, [key]: data }',
+      'wrapper.d',
+      overReported,
+    ],
+    ['a prototype setter', '{ __proto__: data }', 'wrapper.__proto__', warning],
+    [
+      'a value read through the prototype',
+      '{ __proto__: { inner: data } }',
+      'wrapper.inner',
+      warning,
+    ],
+  ] as const)(
+    'stores a value in an object literal with %s (#4424)',
+    (_label, literal, slot, result) => {
+      check(
+        `const data = req.body; ${unreadable} const wrapper = ${literal}; if (!isValidText(data.host)) return; ${slot}.host = req.query; record(data.host);`,
+        nestedRequest,
+        result,
+        { mech: dataHostMech },
+      );
+    },
+  );
+
   // The same bodies as the rows that report a string member, with an object member.
   it.each([
     ['a spread of the checked object', 'touch({ ...data });'],

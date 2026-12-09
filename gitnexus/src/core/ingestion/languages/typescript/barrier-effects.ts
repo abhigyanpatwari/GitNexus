@@ -1,5 +1,6 @@
 import type {
   BarrierAlias,
+  BarrierAliasAccess,
   BarrierEffects,
   BarrierPath,
   BarrierWrite,
@@ -317,15 +318,26 @@ function bindObjectPatternAliases(
   ]);
 }
 
-function literalSlot(entry: SyntaxNode, operands: Operands): string | undefined {
+/**
+ * The slot an object literal entry defines: its name, null when the name cannot be read
+ * (a computed key such as `[key]`), undefined when it defines none (a comment).
+ */
+function literalSlot(entry: SyntaxNode, operands: Operands): string | null | undefined {
   if (entry.type === 'shorthand_property_identifier') return entry.text;
+  if (entry.type === 'comment') return undefined;
   const key = entry.childForFieldName('key') ?? entry.childForFieldName('name');
-  if (!key) return undefined;
-  const name = operands.key(key);
-  // An uncomputed prototype setter in a literal does not define an own slot.
-  if (entry.type === 'pair' && key.type !== 'computed_property_name' && name === '__proto__')
-    return undefined;
-  return name;
+  return (key && operands.key(key)) ?? null;
+}
+
+/** An uncomputed `__proto__: value` sets the prototype: reads fall through to its slots. */
+function isPrototypeSetter(entry: SyntaxNode, operands: Operands): boolean {
+  const key = entry.childForFieldName('key');
+  return (
+    entry.type === 'pair' &&
+    key !== null &&
+    key.type !== 'computed_property_name' &&
+    operands.key(key) === '__proto__'
+  );
 }
 
 /** One entry of a fresh object: an own slot, or a value whose own slots are all copied. */
@@ -512,20 +524,37 @@ function collectAliases(
   // The last writer of a slot wins, so read the entries from the end.
   entries.reverse();
   for (const { node, copied } of entries) {
-    if (copied) {
-      const source = targetOf(node, operands);
-      if (source)
-        aliases.push([
-          target,
-          source.binding,
-          { path: source.path, copiedExcept: [...overridden] },
-        ]);
-      continue;
+    if (copied) copiedAliases(target, node, [...overridden], operands, aliases);
+    else {
+      const name = literalSlot(node, operands);
+      if (name === undefined) continue;
+      // A computed key may or may not name a slot written later, so it overrides nothing.
+      if (name !== null && overridden.has(name)) continue;
+      if (name !== null) overridden.add(name);
+      if (isPrototypeSetter(node, operands))
+        copiedAliases(target, node.childForFieldName('value'), [...overridden], operands, aliases);
+      slotAliases(target, name, node.childForFieldName('value') ?? node, operands, aliases);
     }
-    const name = literalSlot(node, operands);
-    if (name === undefined || overridden.has(name)) continue;
-    overridden.add(name);
-    slotAliases(target, name, node.childForFieldName('value') ?? node, operands, aliases);
+  }
+}
+
+/** The slots of `source` that a literal copies, except those a later entry replaces. */
+function copiedAliases(
+  target: number,
+  source: SyntaxNode | null,
+  replaced: string[],
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  for (const held of passedOperands(source)) {
+    const origin = targetOf(held.node, operands);
+    if (!origin) continue;
+    // A literal inside the spread operand holds the value at a depth this record cannot name.
+    const access: BarrierAliasAccess =
+      held.nested || held.copied
+        ? { path: origin.path, targetProperty: null, reaches: true }
+        : { path: origin.path, copiedExcept: replaced };
+    aliases.push([target, origin.binding, access]);
   }
 }
 
