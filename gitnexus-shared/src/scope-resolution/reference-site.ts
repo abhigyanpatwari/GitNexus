@@ -169,6 +169,24 @@ export interface ReferenceSite {
    * (C#: `42` → `'int'`, `"alice"` → `'string'`).
    */
   readonly argumentTypes?: readonly string[];
+  /** Source facts aligned with argumentTypes when a call names an argument, uses
+   * an explicit passing mode, or supplies a known integral constant. */
+  readonly argumentDetails?: readonly {
+    readonly name?: string;
+    readonly mode?: string;
+    /** Signed base-ten integer, kept as text across the parse cache. */
+    readonly constantValue?: string;
+    /** A contextual type name that must denote a builtin for the captured conversion to hold. */
+    readonly requiredBuiltin?: string;
+    /** A simple source operand whose declaration needs workspace lookup. */
+    readonly lookup?: {
+      readonly name: string;
+      readonly kind: 'value' | 'call';
+      readonly qualifier?: string;
+      /** The expression's built-in type when no ordinary declaration shadows it. */
+      readonly fallbackType?: string;
+    };
+  }[];
   /**
    * Optional per-argument type-shape sidecar for languages that need
    * cv/ref/pointer distinctions during constraint filtering. This is

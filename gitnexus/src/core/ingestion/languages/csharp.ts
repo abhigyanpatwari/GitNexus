@@ -8,6 +8,7 @@
 
 import { SupportedLanguages } from 'gitnexus-shared';
 import { csharpTupleOverride } from './csharp/tuple-overrides.js';
+import { withCsharpConstructorIds } from './csharp/constructor-signatures.js';
 import { csharpRenameProvider } from './csharp/rename.js';
 import { createCollisionQualifiedClassExtractor } from '../class-extractors/collision-qualified.js';
 import { csharpClassConfig } from '../class-extractors/configs/csharp.js';
@@ -232,7 +233,7 @@ export const csharpProvider = defineLanguage({
   mroStrategy: 'implements-split',
   callExtractor: createCallExtractor(csharpCallConfig),
   fieldExtractor: createFieldExtractor(csharpFieldConfig),
-  methodExtractor: createMethodExtractor(csharpMethodConfig),
+  methodExtractor: withCsharpConstructorIds(createMethodExtractor(csharpMethodConfig)),
   variableExtractor: createVariableExtractor(csharpVariableConfig),
   classExtractor: csharpClassIdentity.classExtractor,
   resolveContainerTypeOwner: csharpClassIdentity.resolveContainerTypeOwner,

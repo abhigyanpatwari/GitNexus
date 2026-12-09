@@ -776,6 +776,9 @@ function buildDefFromDeclarationMatch(
   const parameterCount = parseIntCapture(match['@declaration.parameter-count']);
   const requiredParameterCount = parseIntCapture(match['@declaration.required-parameter-count']);
   const parameterTypes = parseJsonStringArrayCapture(match['@declaration.parameter-types']);
+  const parameterNames = parseJsonStringArrayCapture(
+    match[constructionEvidenceTags.parameterNames],
+  );
   const isOverloadSignature = match['@declaration.overload-signature'] !== undefined;
   // A signature can share the coarse types unless its provider normalized an
   // annotation or inserted a marker (such as a trailing variadic sentinel).
@@ -786,6 +789,8 @@ function buildDefFromDeclarationMatch(
     match['@declaration.parameter-type-classes'],
   );
   const declaredType = match['@declaration.field-type']?.text;
+  const constantValue = match[constructionEvidenceTags.constantValue]?.text;
+  const enumMembers = parseJsonStringArrayCapture(match[constructionEvidenceTags.enumMembers]);
   const returnType = match['@declaration.return-type']?.text;
   const templateConstraints = parseJsonCapture(match['@declaration.template-constraints']);
   // The DECLARED parameters, a different axis from `templateArguments` above:
@@ -827,9 +832,12 @@ function buildDefFromDeclarationMatch(
     ...(parameterCount !== undefined ? { parameterCount } : {}),
     ...(requiredParameterCount !== undefined ? { requiredParameterCount } : {}),
     ...(parameterTypes !== undefined ? { parameterTypes } : {}),
+    ...(parameterNames !== undefined ? { parameterNames } : {}),
     ...(declaredParameterTypes !== undefined ? { declaredParameterTypes } : {}),
     ...(parameterTypeClasses !== undefined ? { parameterTypeClasses } : {}),
     ...(declaredType !== undefined ? { declaredType } : {}),
+    ...(constantValue !== undefined && /^-?\d+$/u.test(constantValue) ? { constantValue } : {}),
+    ...(enumMembers !== undefined ? { enumMembers } : {}),
     ...(returnType !== undefined ? { returnType } : {}),
     ...(templateArguments !== undefined ? { templateArguments } : {}),
     ...(typeParameters !== undefined ? { typeParameters } : {}),
@@ -1484,6 +1492,10 @@ function pass5CollectReferences(
     const explicitReceiver = extractExplicitReceiver(match);
     const arity = extractArity(match);
     const argumentTypes = extractArgumentTypes(match);
+    const argumentDetails = parseArgumentDetails(
+      match[constructionEvidenceTags.argumentDetails],
+      argumentTypes?.length,
+    );
     const argumentTypeClasses = parseJsonParameterTypeClassesCapture(
       match['@reference.parameter-type-classes'],
     );
@@ -1573,6 +1585,7 @@ function pass5CollectReferences(
       ...(explicitReceiver !== undefined ? { explicitReceiver } : {}),
       ...(arity !== undefined ? { arity } : {}),
       ...(argumentTypes !== undefined ? { argumentTypes } : {}),
+      ...(argumentDetails !== undefined ? { argumentDetails } : {}),
       ...(argumentTypeClasses !== undefined ? { argumentTypeClasses } : {}),
       ...(receiverChain !== undefined ? { receiverChain } : {}),
       ...(inCalleePosition ? { inCalleePosition: true } : {}),
@@ -1733,6 +1746,35 @@ function extractArgumentTypes(match: CaptureMatch): readonly string[] | undefine
     /* malformed — fall through */
   }
   return undefined;
+}
+
+function parseArgumentDetails(
+  cap: Capture | undefined,
+  count: number | undefined,
+): ReferenceSite['argumentDetails'] {
+  const items = parseJsonCapture(cap);
+  if (!Array.isArray(items) || items.length !== count) return undefined;
+  return items.every(
+    (item) =>
+      item !== null &&
+      typeof item === 'object' &&
+      !Array.isArray(item) &&
+      (item.name === undefined || typeof item.name === 'string') &&
+      (item.mode === undefined || typeof item.mode === 'string') &&
+      (item.requiredBuiltin === undefined || typeof item.requiredBuiltin === 'string') &&
+      (item.lookup === undefined ||
+        (item.lookup !== null &&
+          typeof item.lookup === 'object' &&
+          (item.lookup.kind === 'value' || item.lookup.kind === 'call') &&
+          typeof item.lookup.name === 'string' &&
+          (item.lookup.qualifier === undefined || typeof item.lookup.qualifier === 'string') &&
+          (item.lookup.fallbackType === undefined ||
+            typeof item.lookup.fallbackType === 'string'))) &&
+      (item.constantValue === undefined ||
+        (typeof item.constantValue === 'string' && /^-?\d+$/u.test(item.constantValue))),
+  )
+    ? items
+    : undefined;
 }
 
 // ─── Pass 6: collect callable-value-flow facts ─────────────────────────────
@@ -2044,6 +2086,13 @@ function rangesEqual(a: Range, b: Range): boolean {
   );
 }
 
+const constructionEvidenceTags = {
+  argumentDetails: '@reference.argument-details',
+  parameterNames: '@declaration.parameter-names',
+  constantValue: '@declaration.constant-value',
+  enumMembers: '@declaration.enum-members',
+} as const;
+
 /**
  * Capture names that are never anchors — they are sub-tags nested inside a
  * larger anchor (e.g., the receiver expression inside a `@reference.call`
@@ -2134,6 +2183,7 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@declaration.is-default-export',
   '@declaration.named-exports',
   '@declaration.type-only-exports',
+  ...Object.values(constructionEvidenceTags),
 ]);
 
 /**

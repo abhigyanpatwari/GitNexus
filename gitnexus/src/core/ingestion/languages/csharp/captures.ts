@@ -18,7 +18,9 @@
 
 import { SupportedLanguages, type Capture, type CaptureMatch } from 'gitnexus-shared';
 import { csharpMethodConfig } from '../../method-extractors/configs/csharp.js';
+import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
 import type { ParameterInfo } from '../../method-types.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 import {
   nodeIfType,
   nodeToCapture,
@@ -29,6 +31,11 @@ import { splitUsingDirective } from './import-decomposer.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import { csharpNullableConstraints } from './nullable-heritage.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
+import {
+  CsharpConstructorArguments,
+  inferArgType,
+  namedTupleConstruction,
+} from './constructor-arguments.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
 import { getCsharpParser, getCsharpScopeQuery } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
@@ -93,6 +100,7 @@ const constructionDeclarations = new Set([
   'record_declaration',
   'enum_declaration',
   'constructor_declaration',
+  'conversion_operator_declaration',
 ]);
 
 function captureConstructorParameterTypes(
@@ -100,13 +108,35 @@ function captureConstructorParameterTypes(
   owner: SyntaxNode,
   params: readonly ParameterInfo[],
 ): void {
-  if (!params.length) return;
+  const variadic = params.some((p) => p.isVariadic);
+  const count = '@declaration.parameter-count';
+  const required = '@declaration.required-parameter-count';
+  if (!variadic) group[count] = syntheticCapture(count, owner, String(params.length));
+  group[required] = syntheticCapture(
+    required,
+    owner,
+    String(params.filter((p) => !p.isOptional && !p.isVariadic).length),
+  );
+  if (params.length === 0) return;
   const types = params.map((p) => {
     const mode = /^(?:ref|in|out)\s+/u.exec(p.type ?? '')?.[0] ?? '';
-    return mode + (p.rawType ?? p.type ?? '');
+    return mode + withoutTypeComments(p.rawType ?? p.type ?? '').trim();
   });
   const tag = '@declaration.declared-parameter-types';
   group[tag] = syntheticCapture(tag, owner, JSON.stringify(types));
+  const names = '@declaration.parameter-names';
+  group[names] = syntheticCapture(
+    names,
+    owner,
+    JSON.stringify(params.map((p) => canonicalName(p.name))),
+  );
+  const coarse = declarationParameterTypes(params);
+  const coarseTag = '@declaration.parameter-types';
+  group[coarseTag] = syntheticCapture(
+    coarseTag,
+    owner,
+    JSON.stringify(variadic ? [...coarse, 'params'] : coarse),
+  );
 }
 
 /** Keep the declaration facts needed at a construction site across worker/cache boundaries. */
@@ -118,6 +148,41 @@ function captureConstructionModifiers(
   const modifiers = owner.namedChildren
     .filter((child) => child.type === 'modifier' && constructionModifiers.has(child.text))
     .map((child) => child.text);
+  if (owner.type === 'enum_declaration') {
+    const names = owner
+      .childForFieldName('body')
+      ?.namedChildren.filter((member) => member.type === 'enum_member_declaration')
+      .map((member) => canonicalName(member.childForFieldName('name')?.text ?? ''));
+    if (names) {
+      const tag = '@declaration.enum-members';
+      grouped[tag] = syntheticCapture(tag, owner, JSON.stringify(names));
+    }
+  }
+  if (owner.type === 'conversion_operator_declaration') {
+    const operation = owner.children.find(
+      (child) => child.type === 'implicit' || child.type === 'explicit',
+    );
+    const target = owner.childForFieldName('type');
+    if (operation && target) {
+      modifiers.push(operation.type + ' conversion');
+      const returns = '@declaration.return-type';
+      grouped[returns] = syntheticCapture(returns, target, withoutTypeComments(target.text).trim());
+      const source = csharpMethodConfig.extractParameters(owner);
+      const types = '@declaration.declared-parameter-types';
+      grouped[types] = syntheticCapture(
+        types,
+        owner,
+        JSON.stringify(source.map((p) => withoutTypeComments(p.rawType ?? p.type ?? '').trim())),
+      );
+    }
+  }
+  if (
+    owner.type === 'struct_declaration' &&
+    owner.children.some((c) => c.type === 'ref' || (c.type === 'modifier' && c.text === 'ref'))
+  )
+    modifiers.push('ref');
+  if (owner.type === 'record_declaration' && owner.children.some((c) => c.type === 'struct'))
+    modifiers.push('struct');
   if (
     owner.namedChildren.some(
       (clause) =>
@@ -133,6 +198,60 @@ function captureConstructionModifiers(
   if (modifiers.length) {
     const tag = '@declaration.value-namespace-restrictions';
     grouped[tag] = syntheticCapture(tag, owner, JSON.stringify(modifiers));
+  }
+}
+
+function unreadableStaticProperty(owner: SyntaxNode): boolean {
+  const accessors = owner.childForFieldName('accessors');
+  if (!accessors) return false;
+  const getter = accessors.namedChildren.find((c) => c.childForFieldName('name')?.text === 'get');
+  return getter?.namedChildren.every((c) => c.type !== 'modifier') !== true;
+}
+
+function captureConstantValue(
+  group: Record<string, Capture>,
+  owner: SyntaxNode,
+  argumentsOf: CsharpConstructorArguments,
+): void {
+  const value = argumentsOf.fieldConstant(owner);
+  if (value === undefined) return;
+  const tag = '@declaration.constant-value';
+  group[tag] = syntheticCapture(tag, owner, value);
+}
+
+/** An imported static operand must name a readable declaration on its owner. */
+function captureStaticArgumentSource(
+  group: Record<string, Capture>,
+  owner: SyntaxNode,
+  argumentsOf: CsharpConstructorArguments,
+): void {
+  const variables = owner.type === 'variable_declarator' ? owner.parent : null;
+  const outer = variables?.parent;
+  const field = outer?.type === 'field_declaration';
+  const method = owner.type === 'method_declaration';
+  if (!field && !method && owner.type !== 'property_declaration') return;
+  const declaration = field ? outer : owner;
+  const modifiers = declaration.namedChildren
+    .filter(
+      (child) =>
+        child.type === 'modifier' &&
+        (constructionModifiers.has(child.text) || child.text === 'const'),
+    )
+    .map((child) => child.text);
+  if (!modifiers.includes('static') && !modifiers.includes('const')) return;
+  if (modifiers.includes('const')) {
+    modifiers.push('static');
+    captureConstantValue(group, owner, argumentsOf);
+  }
+  if (owner.type === 'property_declaration' && unreadableStaticProperty(owner))
+    modifiers.push('unreadable');
+  const visibility = '@declaration.value-namespace-restrictions';
+  group[visibility] = syntheticCapture(visibility, owner, JSON.stringify(modifiers));
+  const typeOwner = variables ?? owner;
+  const type = typeOwner.childForFieldName(method ? 'returns' : 'type');
+  if (type) {
+    const tag = method ? '@declaration.return-type' : '@declaration.field-type';
+    group[tag] = syntheticCapture(tag, type, withoutTypeComments(type.text).trim());
   }
 }
 
@@ -172,6 +291,9 @@ export function emitCsharpScopeCaptures(
 
   const rawMatches = getCsharpScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
+  const constructorArguments = new CsharpConstructorArguments(
+    CSHARP_CALLABLE_CAPTURE_OPTIONS.functionNodeTypes,
+  );
 
   for (const m of rawMatches) {
     // Group captures by their tag name. Tree-sitter strips the leading
@@ -262,7 +384,9 @@ export function emitCsharpScopeCaptures(
     // registry can narrow overloads (C# relies heavily on this). Mirrors
     // Python's captures.ts pattern — one anchor per match, so we find
     // the first tag that matches.
-    captureConstructionModifiers(grouped, nodeMap['@declaration.name']?.parent);
+    const declaration = nodeMap['@declaration.name']?.parent;
+    captureConstructionModifiers(grouped, declaration);
+    if (declaration) captureStaticArgumentSource(grouped, declaration, constructorArguments);
     const constructor = nodeMap['@declaration.constructor'];
     if (constructor)
       captureConstructorParameterTypes(
@@ -285,7 +409,7 @@ export function emitCsharpScopeCaptures(
     const declTag = FUNCTION_DECL_TAGS.find((t) => grouped[t] !== undefined);
     if (declTag !== undefined) {
       const fnNode = nodeIfType(nodeMap[declTag], ...FUNCTION_NODE_TYPES);
-      if (fnNode !== null) {
+      if (fnNode !== null && !constructor) {
         const arity = computeCsharpArityMetadata(fnNode);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
@@ -361,11 +485,21 @@ export function emitCsharpScopeCaptures(
         'object_creation_expression',
       );
       if (callNode !== null) {
+        const recovered =
+          callTag === '@reference.call.constructor' ? namedTupleConstruction(callNode) : undefined;
+        if (recovered) {
+          grouped[callTag] = nodeToCapture(callTag, recovered.whole);
+          grouped['@reference.qualified-name'] = syntheticCapture(
+            '@reference.qualified-name',
+            callNode,
+            recovered.type,
+          );
+        }
         const argList = callNode.childForFieldName('arguments');
         const args =
-          argList === null
-            ? []
-            : argList.namedChildren.filter((c) => c !== null && c.type === 'argument');
+          recovered?.args ??
+          argList?.namedChildren.filter((child) => child.type === 'argument') ??
+          [];
         grouped['@reference.arity'] = syntheticCapture(
           '@reference.arity',
           callNode,
@@ -376,9 +510,18 @@ export function emitCsharpScopeCaptures(
         // disambiguation can narrow same-arity candidates by param
         // type. Non-literal arguments emit empty string to indicate
         // "unknown" — consumers treat unknown as any-match.
-        const argumentType =
-          callTag === '@reference.call.constructor' ? constructorArgumentType : inferArgType;
-        const argTypes = args.map((arg) => (arg ? argumentType(arg) : ''));
+        let argTypes: string[];
+        if (callTag === '@reference.call.constructor') {
+          const evidence = args.map((arg) => constructorArguments.argument(arg));
+          argTypes = evidence.map((item) => item.type);
+          const details = evidence.map((item) => item.details);
+          if (details.some((item) => Object.keys(item).length > 0)) {
+            const tag = '@reference.argument-details';
+            grouped[tag] = syntheticCapture(tag, callNode, JSON.stringify(details));
+          }
+        } else {
+          argTypes = args.map(inferArgType);
+        }
         grouped['@reference.parameter-types'] = syntheticCapture(
           '@reference.parameter-types',
           callNode,
@@ -638,15 +781,6 @@ function findNamedChild(node: SyntaxNode, type: string): SyntaxNode | null {
  *  Constructor def in memberByOwner — free-call-fallback's
  *  `pickConstructorOrClass` then targets it for `new X(...)` calls. */
 function synthesizePrimaryConstructor(typeNode: SyntaxNode, filePath: string): CaptureMatch | null {
-  // Skip types with an explicit constructor_declaration — that would
-  // create duplicate defs.
-  const body = typeNode.childForFieldName('body');
-  if (body !== null) {
-    for (let i = 0; i < body.namedChildCount; i++) {
-      const child = body.namedChild(i);
-      if (child !== null && child.type === 'constructor_declaration') return null;
-    }
-  }
   let paramList: SyntaxNode | null = null;
   for (let i = 0; i < typeNode.namedChildCount; i++) {
     const child = typeNode.namedChild(i);
@@ -666,21 +800,10 @@ function synthesizePrimaryConstructor(typeNode: SyntaxNode, filePath: string): C
   });
   if (!primary) return null;
   const params = primary.parameters;
-  const paramCount = params.length;
 
   const m: Record<string, Capture> = {
     '@declaration.constructor': nodeToCapture('@declaration.constructor', paramList),
     '@declaration.name': syntheticCapture('@declaration.name', nameNode, nameNode.text),
-    '@declaration.parameter-count': syntheticCapture(
-      '@declaration.parameter-count',
-      paramList,
-      String(paramCount),
-    ),
-    '@declaration.required-parameter-count': syntheticCapture(
-      '@declaration.required-parameter-count',
-      paramList,
-      String(params.filter((p) => !p.isOptional && !p.isVariadic).length),
-    ),
   };
   captureConstructorParameterTypes(m, paramList, params);
   const visibility = '@declaration.value-namespace-restrictions';
@@ -689,116 +812,3 @@ function synthesizePrimaryConstructor(typeNode: SyntaxNode, filePath: string): C
 }
 
 type SyntaxNode = ReturnType<ReturnType<typeof getCsharpParser>['parse']>['rootNode'];
-
-/** A real literal's type from its suffix (C# §6.4.5.4): `m` is `decimal`,
- *  `f` is `float`, and `d` or no suffix is `double`. */
-function realLiteralType(text: string): string {
-  const suffix = text.at(-1)?.toLowerCase();
-  const digits = text.replace(/[fmd]$/iu, '').replaceAll('_', '');
-  if (suffix === 'm') return decimalFits(digits) ? 'decimal' : '';
-  const value = Number(digits);
-  if (suffix === 'f') return Number.isFinite(Math.fround(value)) ? 'float' : '';
-  return Number.isFinite(value) ? 'double' : '';
-}
-
-// Compare decimal magnitudes as decimal digits: a binary double rounds both
-// decimal.MaxValue and its successor to the same value.
-function decimalFits(digits: string): boolean {
-  const [mantissa, exponent = '0'] = digits.toLowerCase().split('e');
-  const [whole, fraction = ''] = mantissa.split('.');
-  const significant = (whole + fraction).replace(/^0+/u, '');
-  if (!significant) return true;
-  const places = significant.length - fraction.length + Number(exponent);
-  const max = '79228162514264337593543950335';
-  if (places !== max.length) return places < max.length;
-  const leading = significant.slice(0, places).padEnd(places, '0');
-  return leading < max || (leading === max && !/[1-9]/u.test(significant.slice(places)));
-}
-
-const INT_MAX = 2_147_483_647n;
-const UINT_MAX = 4_294_967_295n;
-const LONG_MAX = 9_223_372_036_854_775_807n;
-
-/** The value of an integer literal without its suffix (`0x1F`, `0b101`,
- *  `1_000`), or `undefined` when it cannot be read. */
-function integerLiteralValue(digits: string): bigint | undefined {
-  try {
-    return BigInt(digits.replaceAll('_', ''));
-  } catch {
-    return undefined;
-  }
-}
-
-/** An integer literal's type (C# §6.4.5.3): the first type its suffix allows
- *  that can hold its value. No suffix allows `int`, `uint`, `long`, `ulong`;
- *  `u` allows `uint`, `ulong`; `l` allows `long`, `ulong`; `ul` is `ulong`.
- *  An unreadable or out-of-range token has no usable type. */
-function integerLiteralType(text: string): string {
-  // Hex and binary digits never include `u` or `l`.
-  const suffix = /[ul]{1,2}$/iu.exec(text)?.[0].toLowerCase() ?? '';
-  const isLong = suffix.includes('l');
-  const isUnsigned = suffix.includes('u');
-  const value = integerLiteralValue(text.slice(0, text.length - suffix.length));
-  if (value === undefined || value > 18_446_744_073_709_551_615n) return '';
-  if (isLong && isUnsigned) return 'ulong';
-  if (value > LONG_MAX) return 'ulong';
-  if (isLong) return 'long';
-  if (value > UINT_MAX) return isUnsigned ? 'ulong' : 'long';
-  if (isUnsigned) return 'uint';
-  return value > INT_MAX ? 'uint' : 'int';
-}
-
-/** A parameter supplies its declared type inside its own callable. */
-function constructorParameterType(expr: SyntaxNode): string {
-  const name = canonicalName(expr.text);
-  for (let owner = expr.parent; owner; owner = owner.parent) {
-    if (!CSHARP_CALLABLE_CAPTURE_OPTIONS.functionNodeTypes.has(owner.type)) continue;
-    const params = owner.childForFieldName('parameters')?.namedChildren;
-    const parameter = params?.find(
-      (p) => canonicalName(p.childForFieldName('name')?.text ?? '') === name,
-    );
-    return parameter?.childForFieldName('type')?.text ?? '';
-  }
-  return '';
-}
-
-function constructorArgumentType(arg: SyntaxNode): string {
-  if (arg.childCount !== 1) return '';
-  const expr = arg.firstNamedChild;
-  if (expr?.type === 'identifier') return constructorParameterType(expr);
-  if (expr?.type === 'integer_literal') return integerLiteralType(expr.text);
-  if (expr?.type === 'real_literal') return realLiteralType(expr.text);
-  return inferArgType(arg);
-}
-
-/** Infer a C# argument's static type from literal / constructor
- *  patterns. Returns `''` when the arg has no statically-derivable
- *  type (e.g. identifier — would require full type inference). */
-function inferArgType(argNode: SyntaxNode): string {
-  // `argument > expression` — tree-sitter-c-sharp wraps the value.
-  const expr = argNode.namedChild(0);
-  if (expr === null) return '';
-  switch (expr.type) {
-    case 'integer_literal':
-      return 'int';
-    case 'real_literal':
-      return 'double';
-    case 'string_literal':
-    case 'verbatim_string_literal':
-    case 'interpolated_string_expression':
-    case 'raw_string_literal':
-      return 'string';
-    case 'character_literal':
-      return 'char';
-    case 'boolean_literal':
-      return 'bool';
-    case 'null_literal':
-      return 'null';
-    case 'object_creation_expression': {
-      const typeNode = expr.childForFieldName('type');
-      return typeNode?.text ?? '';
-    }
-    default:
-      return '';
-  }
-}
