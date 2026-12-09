@@ -1917,6 +1917,7 @@ export function runScopeResolution(
           language: provider.language,
           isGlobalNameFallbackPlausible: provider.isGlobalNameFallbackPlausible,
           resolveQualifiedConstructor: provider.resolveQualifiedConstructor,
+          isBareConstructorCandidatePlausible: provider.isBareConstructorCandidatePlausible,
           resolutionConfig,
           sourceTextOf:
             provider.isGlobalNameFallbackPlausible !== undefined
