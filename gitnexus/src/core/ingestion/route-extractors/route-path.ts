@@ -196,3 +196,24 @@ export function templateSubstitutionEnd(text: string, open: number, nesting = 0)
   }
   return -1;
 }
+
+/**
+ * `text` with each `${…}` replaced, the substitutions delimited by their syntax. A substitution
+ * that does not close, and everything after it, is kept as written.
+ */
+export function replaceTemplateSubstitutions(text: string, replacement: string): string {
+  let out = '';
+  let at = 0;
+  while (at < text.length) {
+    if (text[at] !== '$' || text[at + 1] !== '{') {
+      out += text[at];
+      at++;
+      continue;
+    }
+    const end = templateSubstitutionEnd(text, at + 1);
+    if (end < 0) return out + text.slice(at);
+    out += replacement;
+    at = end + 1;
+  }
+  return out;
+}

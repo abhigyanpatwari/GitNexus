@@ -1917,6 +1917,31 @@ export const deleteUser = (id: string) => axios.delete(\`/api/users/\${id}\`);
       ).toBeDefined();
     });
 
+    // The substitution ends at the `}` its syntax closes. Node evaluates each template: a brace in
+    // an index or a comment is not part of the URL, one added to the value is.
+    it.each([
+      ['an index', 'sizes["}"]', '/files/d/x', 'http::GET::/files/{param}/x'],
+      ['a comment', 'dir /* } */', '/files/d/x', 'http::GET::/files/{param}/x'],
+      ['a string added to the value', 'dir + "}"', '/files/d}/x', 'http::GET::/files/{param}}/x'],
+      ['a nested template', 'dir + `${"}"}`', '/files/d}/x', 'http::GET::/files/{param}}/x'],
+    ])('reads a substitution with a closing brace in %s', async (label, expression, url, id) => {
+      const evaluated = new Function('dir', 'sizes', `return \`/files/\${${expression}}/x\`;`)(
+        'd',
+        {
+          '}': 'd',
+        },
+      );
+      expect(evaluated).toBe(url);
+      const dir = path.join(tmpDir, `axios-substitution-${label.replaceAll(' ', '-')}`);
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/api.ts'),
+        `import axios from 'axios';\nexport const get = (dir: string) => axios.get(\`/files/\${${expression}}/x\`);\n`,
+      );
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      expect(contracts.filter((c) => c.role === 'consumer').map((c) => c.contractId)).toEqual([id]);
+    });
+
     it('extracts jQuery $.get and $.post shorthand', async () => {
       const dir = path.join(tmpDir, 'jquery-shorthand');
       fs.mkdirSync(path.join(dir, 'public/js'), { recursive: true });

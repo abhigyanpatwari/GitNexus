@@ -11,7 +11,10 @@ import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import { toZeroBasedLine } from '../../ingestion/utils/line-base.js';
 import { logger } from '../../logger.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../../ingestion/route-extractors/data-route-table.js';
-import { stripLeadingTemplatePrefix } from '../../ingestion/route-extractors/route-path.js';
+import {
+  replaceTemplateSubstitutions,
+  stripLeadingTemplatePrefix,
+} from '../../ingestion/route-extractors/route-path.js';
 import { urlBaseLabel, withUrlBasePath } from '../../ingestion/route-extractors/fetch-url-base.js';
 import {
   getPluginForFile,
@@ -393,7 +396,7 @@ function restoreConsumerParamSentinel(pathOnly: string): string {
 function normalizeConsumerPath(url: string): string | null {
   const stripped = stripLeadingTemplatePrefix(url.trim());
   if (stripped === null) return null;
-  const withExpressions = stripped.replace(/\$\{[^}]+\}/g, CONSUMER_PARAM_SENTINEL).trim();
+  const withExpressions = replaceTemplateSubstitutions(stripped, CONSUMER_PARAM_SENTINEL).trim();
   // Path variables only. A sentinel in the host makes `new URL` throw.
   const authority = /^https?:\/\/[^/]*/i.exec(withExpressions)?.[0] ?? '';
   const templated =

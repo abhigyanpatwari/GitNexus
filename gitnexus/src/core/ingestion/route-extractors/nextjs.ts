@@ -3,7 +3,7 @@
 // Converts file paths to route URLs, extracts HTTP methods from App Router
 // route handlers, normalises fetch URLs, and matches fetch calls to routes.
 
-import { stripLeadingTemplatePrefix, templateSubstitutionEnd } from './route-path.js';
+import { replaceTemplateSubstitutions, stripLeadingTemplatePrefix } from './route-path.js';
 
 // Convert a Next.js file path to its API route URL.
 // Supports both App Router (app/**/route.ts) and Pages Router
@@ -38,22 +38,6 @@ export function nextjsFileToRouteURL(filePath: string): string | null {
 
 const PARAM = '\uE000';
 
-/** Replace each `${…}` with PARAM, keeping nested templates, strings and comments inside it. */
-function collapseInterpolations(url: string): string {
-  let out = '';
-  for (let i = 0; i < url.length; i++) {
-    if (url[i] !== '$' || url[i + 1] !== '{') {
-      out += url[i];
-      continue;
-    }
-    const end = templateSubstitutionEnd(url, i + 1);
-    if (end < 0) return out + url.slice(i);
-    out += PARAM;
-    i = end;
-  }
-  return out;
-}
-
 // Normalise a fetch URL so it can be matched against route patterns.
 // - Strips a leading base-URL binding (`${backendUrl}/api/x` → `/api/x`, #3488)
 // - Strips query strings (?page=1), including one built inside an interpolation,
@@ -68,7 +52,7 @@ export function normalizeFetchURL(rawURL: string): string | null {
   // Collapse interpolations before splitting, so the `?` of
   // `${repo ? `?repo=${repo}` : ''}` does not end the path; one glued to the
   // end of the last static segment is a query or suffix, not a segment.
-  let url = collapseInterpolations(unbound).split(/[?#]/, 1)[0];
+  let url = replaceTemplateSubstitutions(unbound, PARAM).split(/[?#]/, 1)[0];
   url = url.replace(/([^/\uE000])\uE000+$/, '$1').replace(/\uE000/g, '[param]');
   // Strip file extensions from URLs (PHP projects use /api/upload.php but routes are /api/upload)
   url = url.replace(/\.(php|asp|aspx|jsp|cgi)$/, '');
