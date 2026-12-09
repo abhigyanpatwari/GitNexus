@@ -696,6 +696,32 @@ function handler() {} function other() {}`);
     },
   );
 
+  // path-to-regexp 8.4.0 (Express 5) matches `/items/42` against `/items/:índice` with the
+  // parameter `índice`; the Express 4 name grammar `\\w+` finds no parameter there, so the same
+  // text is a literal path. A name the two versions read differently is withheld under every
+  // manifest, and one they read alike is published.
+  it.each(
+    ['~4.21.0', '^5.3.0', undefined].flatMap((range) =>
+      (
+        [
+          ['/items/:id', ['/items/:id']],
+          ['/items/:item_2', ['/items/:item_2']],
+          ['/items/:índice', []],
+          ['/items/:idé', []],
+          ['/items/:$id', []],
+        ] as const
+      ).map(([route, expected]) => [range ?? 'not declared', route, expected, range] as const),
+    ),
+  )(
+    'with express %s, reads the parameter name of %j as %j',
+    async (_label, route, expected, range) => {
+      const manifest = JSON.stringify(range ? { dependencies: { express: range } } : {});
+      expect(await foldedRoutes(manifest, 'server.ts', optionalRoute(route))).toEqual([
+        ...expected,
+      ]);
+    },
+  );
+
   it('keeps a non-ASCII parameter name unresolved on Express 4', async () => {
     const manifest = '{"dependencies":{"express":"~4.21.0"}}';
     expect(await foldedRoutes(manifest, 'server.ts', optionalRoute('/items/:índice?'))).toEqual([]);

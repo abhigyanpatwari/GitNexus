@@ -280,10 +280,20 @@ function portableExpressPath(path: string): boolean {
   if (groups > 8 || /[?+*()[\]{}!\\]/u.test(text)) return false;
   let previousEnd = -1;
   for (const parameter of text.matchAll(/:([$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*)?/gu)) {
-    if (!parameter[1] || parameter.index === previousEnd) return false;
+    if (!portableParameterName(parameter[1]) || parameter.index === previousEnd) return false;
     previousEnd = parameter.index + parameter[0].length;
   }
   return true;
+}
+
+/**
+ * Express 4 reads a parameter name as `\w+`, Express 5 as an identifier. A name is portable only
+ * when both read it alike: `:índice` and `:$id` are parameters for Express 5 and plain text for
+ * Express 4. Such a path is withheld for either version; no arm of the resolver accepts it for
+ * Express 5 alone.
+ */
+function portableParameterName(name: string | undefined): boolean {
+  return name !== undefined && /^[A-Za-z_]\w*$/.test(name);
 }
 
 export function extractFrameworkRouteFacts(
