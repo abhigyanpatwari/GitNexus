@@ -278,6 +278,10 @@ test('an oversized inherited type leaves other signatures resolvable', () => {
   assert.deepEqual(specialize('Base', 'second', ['Array<U>']), ['Array<string>']);
 });
 
+// The module-kind evidence is a boolean, or a declarations record that carries it as `commonJs`.
+const commonJsEvidence = (channel) =>
+  typeof channel === 'object' && channel !== null ? channel.commonJs : channel;
+
 test('TypeScript module-kind evidence survives serialization and is consumed once', () => {
   const parser = new Parser();
   parser.setLanguage(TypeScript.typescript);
@@ -300,10 +304,10 @@ test('TypeScript module-kind evidence survives serialization and is consumed onc
     );
     assert.ok(parsed);
     const captureSideChannel = typescriptProvider.collectCaptureSideChannel(file);
-    assert.equal(captureSideChannel, commonJs);
-    assert.equal(
+    assert.equal(commonJsEvidence(captureSideChannel), commonJs);
+    assert.deepEqual(
       JSON.parse(JSON.stringify({ ...parsed, captureSideChannel })).captureSideChannel,
-      commonJs,
+      captureSideChannel,
     );
     assert.equal(typescriptProvider.collectCaptureSideChannel(file), undefined);
   }

@@ -73,6 +73,10 @@ const cases = [
   },
 ];
 
+// The module-kind evidence is a boolean, or a declarations record that carries it as `commonJs`.
+const commonJsEvidence = (channel) =>
+  typeof channel === 'object' && channel !== null ? channel.commonJs : channel;
+
 test('CommonJS export writes agree between main-thread and worker parsing', async () => {
   const pool = createWorkerPool(
     new URL('../../../dist/core/ingestion/workers/parse-worker.js', import.meta.url),
@@ -99,7 +103,7 @@ test('CommonJS export writes agree between main-thread and worker parsing', asyn
                 (site) => site.kind === 'write' && site.name === 'value',
               );
               assert.equal(writes.length, 1, path);
-              assert.equal(parsed.captureSideChannel, expected, path);
+              assert.equal(commonJsEvidence(parsed.captureSideChannel), expected, path);
               assert.equal(isCommonJsExportAssignment(writes[0], indexes, parsed), expected, path);
               observed = true;
             },
