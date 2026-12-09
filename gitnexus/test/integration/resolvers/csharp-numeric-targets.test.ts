@@ -1,8 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import path from 'node:path';
+import { assert, describe, expect, it, vi } from 'vitest';
+import { runPipelineFromRepo } from '../../../src/core/ingestion/pipeline.js';
+import { csharpScopeResolver } from '../../../src/core/ingestion/languages/csharp/scope-resolver.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { csharpConversionRank } from '../../../src/core/ingestion/languages/csharp/extension-methods.js';
-import { getRelationships, useFixture } from './helpers.js';
+import { FIXTURES, getRelationships, useFixture } from './helpers.js';
 
 const describeCsharp = describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp));
 
@@ -133,4 +136,87 @@ public static class Extensions {
     const edges = getRelationships(result(), 'CALLS');
     expect(edges.filter((e) => e.source === 'Ambiguous' && e.target === 'Pick')).toEqual([]);
   });
+});
+
+describeCsharp('C# overloads with incomplete parameter evidence', () => {
+  const cases = [
+    ['Single', 'Pick', 'Program.Pick#1~'],
+    ['Two', 'Pair', 'Program.Pair#2~string,'],
+    ['Member', 'Choose', 'Receiver.Choose#1~'],
+  ] as const;
+
+  it.each(['complete', 'absent', 'truncated'] as const)(
+    'checks %s parameter types',
+    async (mode) => {
+      const populate = csharpScopeResolver.populateWorkspaceReferences;
+      assert.isDefined(populate);
+      const hook = vi.spyOn(csharpScopeResolver, 'populateWorkspaceReferences');
+      try {
+        if (mode !== 'complete') {
+          hook.mockImplementation((files, context) => {
+            populate(files, context);
+            for (const file of files) {
+              const definitions = new Set([
+                ...file.localDefs,
+                ...file.scopes.flatMap((scope) => scope.ownedDefs),
+              ]);
+              for (const def of definitions) {
+                const types = def.declaredParameterTypes ?? def.parameterTypes;
+                if (
+                  !types ||
+                  types[0] === 'int' ||
+                  types.at(-1) !== (mode === 'absent' ? 'short' : 'long')
+                )
+                  continue;
+                const retained = mode === 'absent' ? undefined : types.slice(0, -1);
+                Object.assign(def, {
+                  parameterTypes: retained,
+                  declaredParameterTypes: retained,
+                  parameterTypeClasses: undefined,
+                });
+              }
+            }
+          });
+        }
+        const result = await runPipelineFromRepo(
+          path.resolve(FIXTURES, '../csharp-overload-parameter-evidence'),
+          () => {},
+        );
+        const edges = getRelationships(result, 'CALLS');
+        for (const [caller, name, signature] of cases) {
+          const targets = edges
+            .filter((e) => e.source === caller && e.target === name)
+            .map((e) => e.rel.targetId);
+          const prefix = 'Method:Program.cs:' + signature;
+          // Roslyn prints short, string-short and member-short for the complete program.
+          expect(targets).toEqual(mode === 'complete' ? [prefix + 'short'] : []);
+          if (mode !== 'complete') {
+            const outcome = result.resolutionOutcomes?.find(
+              (event) =>
+                event.kind === 'suppressed' &&
+                event.filePath === 'Program.cs' &&
+                event.name === name,
+            );
+            expect(outcome).toMatchObject({
+              reason: 'overload-unknown',
+              candidateGraphIds: [prefix + 'short', prefix + 'long'],
+            });
+          }
+        }
+        expect(edges.filter((edge) => edge.source === 'Reject' && edge.target === 'Pair')).toEqual(
+          [],
+        );
+        expect(result.resolutionOutcomes).toContainEqual(
+          expect.objectContaining({
+            kind: 'suppressed',
+            filePath: 'Rejected.cs',
+            name: 'Pair',
+            reason: 'overload-inapplicable',
+          }),
+        );
+      } finally {
+        hook.mockRestore();
+      }
+    },
+  );
 });

@@ -131,11 +131,9 @@ import { withCachedNameLookups } from '../scope/name-lookup-cache.js';
 import {
   narrowOverloadCandidates,
   isOverloadAmbiguousAfterNormalization,
+  suppressionReasonForOverload,
 } from './overload-narrowing.js';
-import type {
-  ResolutionOutcomeRecorder,
-  ResolutionSuppressionReason,
-} from '../resolution-outcome.js';
+import type { ResolutionOutcomeRecorder } from '../resolution-outcome.js';
 import { classifyReceiverShape } from '../resolution-outcome.js';
 import {
   callSuppressionIdentities,
@@ -4467,14 +4465,10 @@ function recordReceiverOverloadSuppression(
     conversionOnlyArgTypePrefixes: provider.conversionOnlyArgTypePrefixes,
     constraintCompatibility: provider.constraintCompatibility,
   });
-  const reason: ResolutionSuppressionReason = isOverloadAmbiguousAfterNormalization(
-    candidates,
-    site.arity,
-  )
-    ? 'overload-ambiguous-normalization'
-    : hasConversionRankingSignal(site, provider)
-      ? 'conversion-rank-tied'
-      : 'overload-ambiguous';
+  const reason = suppressionReasonForOverload(candidates, site.arity, {
+    conversionRankFn: provider.conversionRankFn,
+    argumentTypes: site.argumentTypes,
+  });
   recordSourceBinding?.(site, {
     status: 'ambiguous',
     targetDefIds: candidates.map((candidate) => candidate.nodeId),
@@ -4496,15 +4490,4 @@ function recordReceiverOverloadSuppression(
       candidates,
     ),
   });
-}
-
-function hasConversionRankingSignal(
-  site: ParsedFile['referenceSites'][number],
-  provider: ReceiverBoundProviderSubset,
-): boolean {
-  return (
-    provider.conversionRankFn !== undefined &&
-    site.argumentTypes !== undefined &&
-    site.argumentTypes.length > 0
-  );
 }

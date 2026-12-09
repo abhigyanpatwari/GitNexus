@@ -66,6 +66,7 @@ import {
 import {
   isOverloadAmbiguousAfterNormalization,
   narrowOverloadCandidates,
+  suppressionReasonForOverload,
   type ConversionRankFn,
 } from './overload-narrowing.js';
 
@@ -1290,27 +1291,6 @@ function siteKey(
   },
 ): string {
   return `${filePath}:${site.atRange.startLine}:${site.atRange.startCol}`;
-}
-
-function suppressionReasonForOverload(
-  candidates: readonly SymbolDefinition[],
-  arity: number | undefined,
-  ctx: {
-    readonly conversionRankFn?: ConversionRankFn;
-    readonly argumentTypes?: readonly string[];
-  },
-): ResolutionSuppressionReason {
-  if (isOverloadAmbiguousAfterNormalization(candidates, arity)) {
-    return 'overload-ambiguous-normalization';
-  }
-  if (
-    ctx.conversionRankFn !== undefined &&
-    ctx.argumentTypes !== undefined &&
-    ctx.argumentTypes.length > 0
-  ) {
-    return 'conversion-rank-tied';
-  }
-  return 'overload-ambiguous';
 }
 
 function recordSuppressedOutcome(

@@ -52,6 +52,7 @@ import type {
   ParameterTypeClass,
   SymbolDefinition,
 } from 'gitnexus-shared';
+import type { ResolutionSuppressionReason } from '../resolution-outcome.js';
 
 /**
  * Per-slot conversion-rank function. Returns a numeric cost for
@@ -320,13 +321,25 @@ function allConversionSlotsKnown(
   );
 }
 
-/** An unknown argument whose slot candidates declare differently. */
+function hasMissingParameterSlot(
+  candidates: readonly SymbolDefinition[],
+  args: readonly string[],
+  rank: ConversionRankFn,
+): boolean {
+  return candidates.some((def) => {
+    const params = rankedParameterTypes(def, rank);
+    return !params || args.some((_, index) => !parameterTypeAt(params, index, rank));
+  });
+}
+
+/** A missing formal, or an unknown argument with competing parameter types. */
 function hasDivergentUnknownSlot(
   candidates: readonly SymbolDefinition[],
   argTypes: readonly string[],
   rankFn: ConversionRankFn,
 ): boolean {
   if (candidates.length < 2) return false;
+  if (hasMissingParameterSlot(candidates, argTypes, rankFn)) return true;
   return argTypes.some((argType, index) => {
     if (argType !== '') return false;
     const slots = new Set(
@@ -335,7 +348,7 @@ function hasDivergentUnknownSlot(
         return params === undefined ? undefined : parameterTypeAt(params, index, rankFn);
       }),
     );
-    return slots.size > 1 || slots.has(undefined);
+    return slots.size > 1;
   });
 }
 
@@ -351,8 +364,7 @@ function excludeIncompatible(
     if (params === undefined) return true;
     return argTypes.every((argType, index) => {
       const paramType = parameterTypeAt(params, index, rankFn);
-      if (paramType === undefined) return false;
-      if (argType === '') return true;
+      if (!paramType || argType === '') return true;
       const rank = rankFn(
         argType,
         paramType,
@@ -526,12 +538,11 @@ function compareRankedSlot(
   if (left === undefined) return undefined;
   if (right === undefined) return left === 0 ? -1 : undefined;
   if (left === 0 || right === 0) return left - right;
-  return (
-    rankFn.compareConversionTargets?.(
-      parameterTypeAt(a.params, i, rankFn)!,
-      parameterTypeAt(b.params, i, rankFn)!,
-    ) ?? left - right
-  );
+  if (!rankFn.compareConversionTargets) return left - right;
+  const leftType = parameterTypeAt(a.params, i, rankFn);
+  const rightType = parameterTypeAt(b.params, i, rankFn);
+  if (leftType === undefined || rightType === undefined) return undefined;
+  return rankFn.compareConversionTargets(leftType, rightType) ?? left - right;
 }
 
 function rankedParameterTypes(
@@ -744,4 +755,26 @@ export function isOverloadAmbiguousAfterNormalization(
     if (argCount === undefined && p.length !== first.length) return false;
   }
   return true;
+}
+
+export function suppressionReasonForOverload(
+  candidates: readonly SymbolDefinition[],
+  arity: number | undefined,
+  ctx: {
+    readonly conversionRankFn?: ConversionRankFn;
+    readonly argumentTypes?: readonly string[];
+  },
+): ResolutionSuppressionReason {
+  const { conversionRankFn, argumentTypes } = ctx;
+  if (
+    conversionRankFn?.unknownArgumentsAreOpaque &&
+    argumentTypes?.length &&
+    hasMissingParameterSlot(candidates, argumentTypes, conversionRankFn)
+  ) {
+    return 'overload-unknown';
+  }
+  if (isOverloadAmbiguousAfterNormalization(candidates, arity)) {
+    return 'overload-ambiguous-normalization';
+  }
+  return conversionRankFn && argumentTypes?.length ? 'conversion-rank-tied' : 'overload-ambiguous';
 }
