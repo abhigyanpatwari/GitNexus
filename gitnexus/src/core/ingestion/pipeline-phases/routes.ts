@@ -283,26 +283,27 @@ function readingUnderBase(
  * reading under the base gives carries `base`, as the reading of a direct
  * request does.
  */
-function requestsOfWrapperCall(
+export function requestsOfWrapperCall(
   written: readonly WrapperRequestUrl[],
   underBase: readonly WrapperRequestUrl[],
   nextSite: () => number,
   base: string,
 ): { fetchURL: string; site?: number; underBase?: string }[] {
   if (underBase.length === 0) return written.map(({ url }) => ({ fetchURL: url }));
-  const writtenUrls = new Set(written.map(({ url }) => url));
-  // The reading under the base names it, as for a direct request.
-  const reading = (fetchURL: string, site: number) =>
-    writtenUrls.has(fetchURL) ? { fetchURL, site } : { fetchURL, site, underBase: base };
+  // The reading under the base names it, as for a direct request. A send whose two readings
+  // agree is a plain request below, so no reading under the base needs a check against the URLs
+  // other sends write.
+  const asWritten = (fetchURL: string, site: number) => ({ fetchURL, site });
+  const underTheBase = (fetchURL: string, site: number) => ({ fetchURL, site, underBase: base });
   const counterpart = new Map(underBase.map(({ flow, url }) => [flow, url]));
   const requests = written.flatMap(({ flow, url }) => {
     const other = counterpart.get(flow);
     counterpart.delete(flow);
     if (other === undefined || other === url) return [{ fetchURL: url }];
     const site = nextSite();
-    return [reading(url, site), reading(other, site)];
+    return [asWritten(url, site), underTheBase(other, site)];
   });
-  for (const url of counterpart.values()) requests.push(reading(url, nextSite()));
+  for (const url of counterpart.values()) requests.push(underTheBase(url, nextSite()));
   return requests;
 }
 
