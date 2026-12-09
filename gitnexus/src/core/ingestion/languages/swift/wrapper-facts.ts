@@ -100,7 +100,10 @@ function advanceBranch(stack: Branch[], text: string) {
   }
   const branch = stack.at(-1);
   if (!branch) return;
-  const condition = directive === 'else' || literals.get(match[2].replace(/\/\/.*$/u, '').trim());
+  // The condition ends where a trailing line comment starts.
+  const comment = match[2].indexOf('//');
+  const written = comment < 0 ? match[2] : match[2].slice(0, comment);
+  const condition = directive === 'else' || literals.get(written.trim());
   branch.active = conjunction(branch.remaining, condition);
   branch.remaining = conjunction(
     branch.remaining,

@@ -207,6 +207,30 @@ describe.skipIf(!swiftAvailable)('Swift property-wrapper type captures', () => {
     expect(siteStates(source)).toEqual({ a: 'unconditional' });
   });
 
+  it('reads a literal condition up to a trailing line comment', () => {
+    const source = [
+      'struct S {',
+      '  #if false // never compiled',
+      '  @Environment(Svc.self) var dropped',
+      '  #else // the compiled branch',
+      '  @Environment(Svc.self) var kept',
+      '  #endif',
+      '  #if true // always compiled',
+      '  @Environment(Svc.self) var alsoKept',
+      '  #endif',
+      '  #if DEBUG // a flag',
+      '  @Environment(Svc.self) var flagged',
+      '  #endif',
+      '}',
+      '',
+    ].join('\n');
+    expect(siteStates(source)).toEqual({
+      kept: 'unconditional',
+      alsoKept: 'unconditional',
+      flagged: 'conditional',
+    });
+  });
+
   it('records a bound only for a parameter written with a constraint', () => {
     const source = [
       'final class Box<T> {}',
