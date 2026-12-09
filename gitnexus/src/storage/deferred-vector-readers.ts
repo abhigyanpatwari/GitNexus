@@ -108,21 +108,24 @@ export async function pinDeferredVector(
 export async function activeDeferredReaders(
   slot: string,
 ): Promise<{ graph: string; artifact: string }[]> {
-  let dir;
+  let dir: string;
+  let names: string[];
   try {
     dir = await embeddingJobDirectory(path.join(slot, READERS));
+    names = await fs.readdir(dir);
   } catch (error) {
     if (isMissingFilesystemError(error)) return [];
     throw error;
   }
   const readers = [];
-  for (const name of await fs.readdir(dir)) {
+  for (const name of names) {
     const match = PIN.exec(name);
     if (!match) continue;
     try {
-      const release = await acquireFileLock(path.join(dir, name));
+      const release = await acquireFileLock(path.join(dir, name), { createParent: false });
       await release();
     } catch (error) {
+      if (isMissingFilesystemError(error)) continue;
       if (!(error instanceof FileLockBusyError)) throw error;
       readers.push({ graph: match[1], artifact: match[2] });
     }

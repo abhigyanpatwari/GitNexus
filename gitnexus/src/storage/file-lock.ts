@@ -104,6 +104,8 @@ async function reclaimStaleLock(
   let releaseReclaimGuard: () => Promise<void>;
   try {
     releaseReclaimGuard = await acquireFileLock(reclaimGuardPath, {
+      // An existing lock is being probed; its parent may have been retired.
+      createParent: false,
       pid: guardOwner.pid,
       processStartTime: guardOwner.processStartTime,
       hostname: guardOwner.hostname,

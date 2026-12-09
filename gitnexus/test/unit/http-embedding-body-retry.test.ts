@@ -96,6 +96,32 @@ describe('issue #2790: an unusable 2xx body retries like a 5xx', () => {
     expect(calls).toBe(MAX_ATTEMPTS);
   });
 
+  it('spaces fetch starts when a concurrent batch waits for admission', async () => {
+    configureEndpoint('paced.example');
+    process.env.GITNEXUS_EMBEDDING_MIN_INTERVAL_MS = '1000';
+    const { httpEmbed } = await import('../../src/core/embeddings/http-client.js');
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(0);
+      const starts: number[] = [];
+      vi.stubGlobal('fetch', async () => {
+        starts.push(Date.now());
+        return new Response(embeddingsBody(1));
+      });
+      const first = httpEmbed(['first'], {
+        beforeProviderBatch: () => new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const second = httpEmbed(['second']);
+      await vi.advanceTimersByTimeAsync(2500);
+      await Promise.all([first, second]);
+      expect(starts).toHaveLength(2);
+      expect(starts[1] - starts[0]).toBeGreaterThanOrEqual(1000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('propagates a refused retry as cancellation to the batch runner', async () => {
     configureEndpoint('superseded.example');
     const fetch = vi.fn(async () => new Response('', { status: 503 }));

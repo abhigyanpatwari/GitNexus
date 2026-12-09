@@ -330,7 +330,7 @@ type SlotRootClass =
   | { kind: 'missing' }
   | { kind: 'escape' }
   | { kind: 'file' }
-  | { kind: 'dir'; realSlot: string };
+  | { kind: 'dir'; realSlot: string; dev: number | bigint; ino: number | bigint };
 
 type ContainedBranchesGate =
   | { kind: 'gone' }
@@ -360,7 +360,9 @@ const classifySlotRoot = async (dir: string, realBranches: string): Promise<Slot
   if (!isSameNormalizedPath(realSlot, expectedRealSlotPath(realBranches, dir))) {
     return { kind: 'escape' };
   }
-  return stat.isDirectory() ? { kind: 'dir', realSlot } : { kind: 'file' };
+  return stat.isDirectory()
+    ? { kind: 'dir', realSlot, dev: stat.dev, ino: stat.ino }
+    : { kind: 'file' };
 };
 
 /**
@@ -454,7 +456,7 @@ const removeValidatedSlotDir = async (
       if (preRmSlot.kind === 'missing') return null;
       if (preRmSlot.kind === 'dir') {
         const { removeIdleBranchDirectory } = await import('./deferred-embedding-snapshot.js');
-        await removeIdleBranchDirectory(dir);
+        await removeIdleBranchDirectory(dir, lastSlot);
       } else {
         await fs.unlink(dir);
       }

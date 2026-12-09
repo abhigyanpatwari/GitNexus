@@ -201,13 +201,20 @@ export async function reclaimDeferredSnapshots(slot: string, keep: string | unde
 
 /** Before removing an entire branch slot, exclude new worker admissions and
  * check existing snapshot users, whose computation outlives the slot lock. */
-export async function removeIdleBranchDirectory(directory: string): Promise<void> {
+export async function removeIdleBranchDirectory(
+  directory: string,
+  validated?: { realSlot: string; dev: number | bigint; ino: number | bigint },
+): Promise<void> {
+  let expected = validated;
   try {
     const stat = await fs.lstat(directory);
+    if (expected && (!stat.isDirectory() || stat.dev !== expected.dev || stat.ino !== expected.ino))
+      throw new Error(`Branch index directory changed during cleanup: ${directory}`);
     if (!stat.isDirectory()) {
       await fs.rm(directory, { force: true });
       return;
     }
+    expected ??= { realSlot: await fs.realpath(directory), dev: stat.dev, ino: stat.ino };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
@@ -222,6 +229,17 @@ export async function removeIdleBranchDirectory(directory: string): Promise<void
         (await activeDeferredReaders(directory)).length
       )
         throw new Error('Deferred embedding snapshot is in use; retry branch cleanup later');
+      // The locks protect cooperating workers. Recheck the validated path and
+      // directory identity after the last reader scan and before removal.
+      const realSlot = await fs.realpath(directory);
+      const current = await fs.lstat(directory);
+      if (
+        path.relative(expected.realSlot, realSlot) !== '' ||
+        !current.isDirectory() ||
+        current.dev !== expected.dev ||
+        current.ino !== expected.ino
+      )
+        throw new Error(`Branch index directory changed during cleanup: ${directory}`);
       await fs.rm(directory, { recursive: true, force: true });
     } finally {
       await finishRetirement();

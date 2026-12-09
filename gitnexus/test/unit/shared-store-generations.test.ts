@@ -232,6 +232,36 @@ describe('shared-store logical generations', () => {
     },
   );
 
+  it('keeps a retired branch absent while probing a previously listed pin', async () => {
+    const branch = path.join(slot, 'branches', 'retired');
+    const dir = path.join(branch, 'embedding-readers');
+    await fs.mkdir(dir, { recursive: true });
+    const pin = `shared-${'b'.repeat(64)}-${'a'.repeat(36)}`;
+    await fs.writeFile(path.join(dir, pin), '');
+    const locks = await import('../../src/storage/file-lock.js');
+    const acquire = locks.acquireFileLock;
+    vi.spyOn(locks, 'acquireFileLock').mockImplementationOnce(async (file, options) => {
+      expect(path.basename(file)).toBe(pin);
+      await fs.rm(branch, { recursive: true });
+      return acquire(file, options);
+    });
+    const { activeDeferredReaders } = await import('../../src/storage/deferred-vector-readers.js');
+    await expect(activeDeferredReaders(branch)).resolves.toEqual([]);
+    await expect(fs.stat(branch)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('retains the branch when final path validation disagrees after reader inspection', async () => {
+    const branch = path.join(slot, 'branches', 'feature');
+    await fs.mkdir(branch, { recursive: true });
+    const readers = await import('../../src/storage/deferred-vector-readers.js');
+    vi.spyOn(readers, 'activeDeferredReaders').mockImplementationOnce(async () => {
+      vi.spyOn(fs, 'realpath').mockResolvedValueOnce(path.join(root, 'different-directory'));
+      return [];
+    });
+    await expect(removeIdleBranchDirectory(branch)).rejects.toThrow(/directory changed/i);
+    expect((await fs.stat(branch)).isDirectory()).toBe(true);
+  });
+
   it('declines a new reader after branch cleanup finishes scanning pins', async () => {
     const branch = path.join(slot, 'branches', 'feature');
     await fs.mkdir(branch, { recursive: true });

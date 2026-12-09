@@ -163,9 +163,15 @@ const abortableSleep = (ms: number, signal?: AbortSignal): Promise<void> => {
   });
 };
 
-const paceHttpRequest = async (minIntervalMs: number, signal?: AbortSignal): Promise<void> => {
+const paceHttpRequest = async (
+  minIntervalMs: number,
+  { signal, beforeProviderBatch }: EmbeddingRequestOptions,
+): Promise<void> => {
   throwIfAborted(signal);
-  if (minIntervalMs <= 0) return;
+  if (minIntervalMs <= 0) {
+    if (beforeProviderBatch) await admitEmbeddingBatch(beforeProviderBatch);
+    return;
+  }
   const waitTurn = httpPaceQueue.then(async () => {
     throwIfAborted(signal);
     const waitMs =
@@ -173,6 +179,9 @@ const paceHttpRequest = async (minIntervalMs: number, signal?: AbortSignal): Pro
         ? 0
         : Math.max(0, lastHttpRequestStartedAt + minIntervalMs - Date.now());
     await abortableSleep(waitMs, signal);
+    throwIfAborted(signal);
+    // Check the generation after waiting, and hold this turn until admission finishes.
+    if (beforeProviderBatch) await admitEmbeddingBatch(beforeProviderBatch);
     throwIfAborted(signal);
     lastHttpRequestStartedAt = Date.now();
   });
@@ -554,10 +563,8 @@ const httpEmbedBatch = async (
       },
       {
         fetchImpl: async (input, init) => {
-          await paceHttpRequest(minIntervalMs, requestOptions.signal);
+          await paceHttpRequest(minIntervalMs, requestOptions);
           throwIfAborted(requestOptions.signal);
-          if (requestOptions.beforeProviderBatch)
-            await admitEmbeddingBatch(requestOptions.beforeProviderBatch);
           const timeoutSignal = AbortSignal.timeout(timeoutMs);
           const signal = requestOptions.signal
             ? AbortSignal.any([requestOptions.signal, timeoutSignal])
