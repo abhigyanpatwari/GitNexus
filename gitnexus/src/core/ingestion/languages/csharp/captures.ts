@@ -735,12 +735,15 @@ function invocationResult(node: SyntaxNode, depth: number): ArgumentValue {
   // Only a known ordinary argument can prove an inner method applicable.
   const types = args.map((arg) => {
     const value = inferArgType(arg, depth + 1);
-    // This inner-call evidence has no constant-expression sidecar.
-    if (arg.lastNamedChild?.type === 'identifier' && (value === 'int' || value === 'long'))
-      return '';
     return typeof value === 'string' ? value : '';
   });
-  return memberExpression(callee, depth, types);
+  const member = memberExpression(callee, depth, types);
+  if (typeof member === 'string') return member;
+  const integers = args.map((arg) => {
+    const value = arg.firstNamedChild;
+    return value?.type === 'integer_literal' ? value.text : null;
+  });
+  return integers.some(Boolean) ? { ...member, integers } : member;
 }
 
 function memberExpression(node: SyntaxNode, depth: number, args?: string[]): ArgumentValue {
@@ -773,10 +776,16 @@ function variableTypeSpelling(
   let spelling: ArgumentValue;
   if (typeNode.type === 'identifier' || typeNode.type === 'predefined_type') {
     spelling = csharpTypeSpelling(typeNode);
+  } else if (
+    typeNode.type === 'array_type' ||
+    (typeNode.type === 'nullable_type' && typeNode.firstNamedChild?.type === 'array_type') ||
+    (SPELLED_TYPE_NAMES.has(typeNode.type) &&
+      /\b(?:List|ReadOnlySpan|Span)\s*</u.test(typeNode.text))
+  ) {
+    spelling = renderCsharpHeritageType(typeNode.text) ?? '';
   } else if (typeNode.type !== 'implicit_type') return '';
   // `var x = new T()` / `var s = "x"`; anything else needs inference.
-  else
-    spelling = !value || value.type === 'identifier' ? '' : inferExpressionType(value, depth + 1);
+  else spelling = value && value.type !== 'identifier' ? inferExpressionType(value, depth + 1) : '';
   const declaration = typeNode.parent?.parent;
   if (
     (spelling === 'int' || spelling === 'long') &&

@@ -7,6 +7,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import {
   scalarMemberOf,
+  invocationTypeNames,
   valueTypeOf,
   invocationFacts,
   bindingStorage,
@@ -16,6 +17,7 @@ import {
 } from './extension-facts.js';
 
 import { arrayConversion } from './array-conversions.js';
+import { normalSpanArgument, paramsArrayElement } from './variadic-overloads.js';
 
 const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
 const REAL_TARGETS = ['float', 'double', 'decimal'];
@@ -202,6 +204,13 @@ function argumentFit(
     if (!knownRefType(arg.type) || !knownRefType(type)) return 'unknown';
     return arg.type === type ? 'yes' : 'no';
   }
+  if (param.variadic && type === param.type && type.includes('Span')) {
+    const span = spanTypeAt(type, ctx.declaration, ctx.scopes);
+    if (span)
+      return normalSpanArgument(arg.type, span, (t) => spanTypeAt(t, ctx.caller, ctx.scopes))
+        ? 'yes'
+        : 'unknown';
+  }
   return (
     arrayConversion(arg.type, type, ctx) ?? builtinFit(arg, type) ?? nominalFit(arg, type, ctx)
   );
@@ -227,8 +236,15 @@ function slotType(
   normalArity: boolean,
   ctx: CallContext,
 ): string {
-  if (!p.variadic || arg.name) return p.type;
-  if (normalArity) {
+  if (!p.variadic) return p.type;
+  const span = p.type.includes('Span')
+    ? spanTypeAt(p.type, ctx.declaration, ctx.scopes)
+    : undefined;
+  if (normalArity || arg.name) {
+    if (span)
+      return normalSpanArgument(arg.type, span, (t) => spanTypeAt(t, ctx.caller, ctx.scopes))
+        ? p.type
+        : span.element;
     const conversion = arrayConversion(arg.type, p.type, ctx);
     if (
       arg.type === 'null' ||
@@ -239,11 +255,16 @@ function slotType(
     )
       return p.type;
   }
-  return p.type.replace(/\[\]$/u, '');
+  return span?.element ?? paramsArrayElement(p.type) ?? p.type;
+}
+
+function spanTypeAt(type: string, scope: ScopeId, scopes: ScopeResolutionIndexes) {
+  const path = scopes.scopeTree.getScope(scope)?.filePath;
+  return path ? invocationTypeNames(scopes)?.span(type, path, scope) : undefined;
 }
 
 // Map written arguments before testing conversions. Multiple positional arguments
-// may consume the expanded params element. A named argument consumes its array.
+// may consume the expanded params element. A named argument fills the slot once.
 function argumentSlots(
   args: readonly ExtensionArgument[],
   params: readonly ExtensionParameter[],

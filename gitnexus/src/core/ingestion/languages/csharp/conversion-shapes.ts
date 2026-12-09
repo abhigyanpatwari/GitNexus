@@ -6,7 +6,7 @@ import type {
   SymbolDefinition,
 } from 'gitnexus-shared';
 import { recordedCallArguments, type collectExtensionFacts } from './extension-facts.js';
-import { frameworkListElement } from './qualified-type-names.js';
+import { frameworkListElement, OPEN_LIST_ELEMENT } from './qualified-type-names.js';
 
 const FRAMEWORK_LIST = 'System.Collections.Generic.List`1';
 
@@ -20,11 +20,14 @@ export function frameworkListRank(
   source: ParameterTypeClass | undefined,
   formal: ParameterTypeClass | undefined,
   target: string,
-): number | undefined {
+): number | null | undefined {
   if (source?.base !== FRAMEWORK_LIST) return undefined;
   if (target === 'object' || target === 'object?') return 14;
   if (formal?.base !== FRAMEWORK_LIST) return undefined;
-  return source.templateArguments?.[0] === formal.templateArguments?.[0] ? 0 : Infinity;
+  const element = formal.templateArguments?.[0];
+  if (source.templateArguments?.[0] === element) return 0;
+  // An open formal can depend on method inference or the receiver's type arguments.
+  return element?.startsWith(OPEN_LIST_ELEMENT) ? null : Infinity;
 }
 
 type ElementLookup = (type: string, scope: ScopeId) => string | undefined;

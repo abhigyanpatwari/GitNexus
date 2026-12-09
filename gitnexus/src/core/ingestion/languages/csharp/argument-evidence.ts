@@ -10,9 +10,10 @@ export type MemberExpression = {
   typeReceiver?: true;
   // Absent for a field or property read.
   args?: string[];
+  integers?: (string | null)[];
 };
 
-export type MemberType = { type: string; isStatic: boolean; isPublic: boolean };
+export type MemberType = { type: string; isStatic: boolean; isPublic: boolean; integer?: string };
 export type ArgumentFacts = {
   calls: Record<string, (MemberExpression | null)[]>;
   declarations: Record<string, MemberType>;
@@ -32,6 +33,26 @@ export function publicMember(node: SyntaxNode, modifiers: ReadonlySet<string>): 
   );
 }
 
+function constantInteger(field: SyntaxNode, name: Range, type: string): string | undefined {
+  const declaration = field.namedChildren.find((child) => child.type === 'variable_declaration');
+  const variable = declaration?.namedChildren.find((child) => {
+    const position = child.childForFieldName('name')?.startPosition;
+    return position?.row === name.startLine - 1 && position.column === name.startCol;
+  });
+  const value = variable?.lastNamedChild;
+  if (value?.type !== 'integer_literal') return undefined;
+  const suffix = /[ul]+$/iu.exec(value.text)?.[0] ?? '';
+  if (type === 'int' ? suffix.length > 0 : /u/i.test(suffix) && /l/i.test(suffix)) return undefined;
+  const token = value.text.slice(0, value.text.length - suffix.length).replaceAll('_', '');
+  const limit = type === 'int' ? 2147483647n : 9223372036854775807n;
+  try {
+    const integer = BigInt(token);
+    return integer <= limit ? integer.toString() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Keep member-result evidence private to overload arguments. The ordinary
  * receiver pipeline has independent rules for return-type propagation. */
 export function captureMemberType(facts: ArgumentFacts, name: Range, node: SyntaxNode): void {
@@ -46,11 +67,16 @@ export function captureMemberType(facts: ArgumentFacts, name: Range, node: Synta
   if (!type || (type.type !== 'predefined_type' && type.type !== 'identifier')) return;
   if (type.text === 'dynamic' || type.text === 'void') return;
   const modifiers = collectModifierTexts(node);
-  // A const field could receive value-dependent constant conversions.
-  if (modifiers.has('const') && (type.text === 'int' || type.text === 'long')) return;
+  const constant = modifiers.has('const');
+  let integer: string | undefined;
+  if (constant && (type.text === 'int' || type.text === 'long')) {
+    integer = constantInteger(node, name, type.text);
+    if (integer === undefined) return;
+  }
   facts.declarations[positionKey(name)] = {
     type: type.text,
-    isStatic: modifiers.has('static'),
+    isStatic: constant || modifiers.has('static'),
     isPublic: publicMember(node, modifiers),
+    ...(integer !== undefined && { integer }),
   };
 }

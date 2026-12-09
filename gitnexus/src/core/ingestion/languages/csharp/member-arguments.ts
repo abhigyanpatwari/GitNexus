@@ -1,11 +1,11 @@
-import type {
-  ParameterTypeClass,
-  ParsedFile,
-  ReferenceSite,
-  ScopeId,
-  SymbolDefinition,
+import {
+  CLASS_KINDS,
+  type ParameterTypeClass,
+  type ParsedFile,
+  type ReferenceSite,
+  type ScopeId,
+  type SymbolDefinition,
 } from 'gitnexus-shared';
-import { CLASS_KINDS } from 'gitnexus-shared';
 import {
   positionKey,
   type ArgumentFacts,
@@ -14,20 +14,36 @@ import {
   type MemberType,
 } from './argument-evidence.js';
 import { csharpArityCompatibility } from './arity.js';
+import { csharpArraySuffix } from './heritage-type-shape.js';
+import { arrayConversion } from './array-conversions.js';
+import { normalSpanArgument, paramsArrayElement } from './variadic-overloads.js';
 import { csharpConversionRank } from './extension-methods.js';
 import type { collectExtensionFacts } from './extension-facts.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import {
   enclosingCsharpTypePath,
+  frameworkSpanType,
   resolveCsharpQualifiedConstructor,
 } from './qualified-type-names.js';
 
 type Location = { file: ParsedFile; scope: ScopeId };
-type Value = { type: string; location: Location; staticReceiver?: true };
+type Value = { type: string; location: Location; staticReceiver?: true; integer?: string };
 type Declaration = { def: SymbolDefinition; location: Location; info?: MemberType };
 
 function factsOf(file: ParsedFile): ArgumentFacts | undefined {
   return (file.captureSideChannel as ReturnType<typeof collectExtensionFacts>)?.members;
+}
+
+function requiredVariadicArgumentsPresent(
+  def: SymbolDefinition,
+  file: ParsedFile,
+  count: number,
+): boolean {
+  if (!def.nameRange) return false;
+  const { startLine, startCol } = def.nameRange;
+  const facts = file.captureSideChannel as ReturnType<typeof collectExtensionFacts>;
+  const signature = facts?.invocations?.[startLine + ':' + startCol]?.parameters;
+  return !!signature && signature.slice(count).every((p) => p.optional || p.variadic);
 }
 
 class MemberResults {
@@ -110,7 +126,7 @@ class MemberResults {
     if (!decls.length && expr.typeReceiver && !this.typesWithBases.has(owner))
       return { type: expr.name, location: at, staticReceiver: true };
     const sameOwner = this.parts(owner, at)?.some((p) => p.nodeId === parts[0].nodeId);
-    return this.commonResult(expr, decls, receiver.staticReceiver, sameOwner);
+    return this.commonResult(expr, decls, receiver.staticReceiver, sameOwner, at);
   }
 
   private commonResult(
@@ -118,6 +134,7 @@ class MemberResults {
     decls: readonly Declaration[],
     staticReceiver: boolean | undefined,
     sameOwner: boolean | undefined,
+    at: Location,
   ): Value | undefined {
     const first = decls[0];
     const type = first?.info?.type;
@@ -135,30 +152,83 @@ class MemberResults {
       ({ info, def, location }) =>
         (sameOwner || info?.isPublic) &&
         (expr.receiver === undefined || info?.isStatic === Boolean(staticReceiver)) &&
-        this.applicable(def, location, expr.args),
+        this.applicable(def, location, expr, at),
     );
     return visible && this.stableType(type, first.location)
-      ? { type, location: first.location }
+      ? { type, location: first.location, integer: first.info?.integer }
       : undefined;
   }
 
-  private applicable(def: SymbolDefinition, location: Location, args?: string[]): boolean {
+  private applicable(
+    def: SymbolDefinition,
+    location: Location,
+    expr: MemberExpression,
+    at: Location,
+  ): boolean {
+    const args = expr.args;
     // Both properties and field declarators are captured as Property.
     if (!args) return def.type === 'Property';
-    if (
-      def.type !== 'Method' ||
-      csharpArityCompatibility(def, { arity: args.length }) !== 'compatible'
-    )
-      return false;
+    if (def.type !== 'Method') return false;
     const params = def.declaredParameterTypes ?? def.parameterTypes;
-    // Prove ordinary applicability: an extension may win if the method
-    // cannot take these arguments, even if it is the only method by this name.
+    const tail = params?.at(-1) === 'params' ? params.length - 2 : -1;
+    const collection = tail >= 0 ? params?.[tail] : undefined;
+    const span =
+      collection && collection.includes('Span') ? this.spanType(collection, location) : undefined;
+    const element = collection && (span?.element ?? paramsArrayElement(collection));
+    if (tail >= 0) {
+      if (!element || !requiredVariadicArgumentsPresent(def, location.file, args.length))
+        return false;
+    } else if (csharpArityCompatibility(def, { arity: args.length }) !== 'compatible') {
+      return false;
+    }
+    // A method must be applicable before its result can be used. An extension
+    // with a different return type can be selected when the instance method fails.
     return args.every((arg, i) => {
-      const param = params?.[i];
-      if (!param || !this.stableType(arg, location)) return false;
-      const rank = csharpConversionRank(arg, param, undefined, def.parameterTypeClasses?.[i]);
-      return rank !== undefined && Number.isFinite(rank);
+      const index = element && i >= tail ? tail : i;
+      const param = params?.[index];
+      if (!param || !arg) return false;
+      const fits = (to: string) =>
+        this.argumentFits(arg, to, at, expr.integers?.[i], def.parameterTypeClasses?.[index]);
+      if (element && i >= tail) {
+        const normal =
+          args.length === tail + 1 &&
+          (span ? normalSpanArgument(arg, span, (t) => this.spanType(t, at)) : fits(param));
+        return normal || fits(element);
+      }
+      return fits(param);
     });
+  }
+
+  private spanType(type: string, at: Location) {
+    return frameworkSpanType(type, at.file, at.scope, this.files, this.config);
+  }
+
+  private argumentFits(
+    arg: string,
+    to: string,
+    location: Location,
+    integer?: string | null,
+    formal?: ParameterTypeClass,
+  ): boolean {
+    if (arg === 'null') {
+      return (
+        to === 'object' ||
+        to === 'string' ||
+        !!csharpArraySuffix(to) ||
+        (to.endsWith('?') && isCsharpReservedTypeKeyword(to.slice(0, -1)))
+      );
+    }
+    const array = arrayConversion(arg, to);
+    if (array !== undefined) return array === 'yes';
+    if (!this.stableType(arg, location)) return false;
+    const shape = {
+      base: arg,
+      cv: integer ? 'const' : 'none',
+      indirection: 'value',
+      pointerDepth: 0,
+      integer,
+    } as const;
+    return Number.isFinite(csharpConversionRank(arg, to, shape, formal));
   }
 
   private stableType(type: string, location: Location): boolean {
@@ -169,9 +239,9 @@ class MemberResults {
     return this.parts(type, location)?.length === this.typeCounts.get(type);
   }
 
-  argumentType(expr: MemberExpression, at: Location): string | undefined {
+  argumentType(expr: MemberExpression, at: Location): Value | undefined {
     const value = this.resolve(expr, at);
-    return value?.staticReceiver ? undefined : value?.type;
+    return value?.staticReceiver ? undefined : value;
   }
 }
 
@@ -184,10 +254,8 @@ function enrichSite(
   const paths = facts.calls[positionKey(site.atRange)];
   if (site.kind !== 'call' || !paths || !site.argumentTypes) return site;
   const at = { file, scope: site.inScope };
-  const types = site.argumentTypes.map((type, i) => {
-    const path = paths[i];
-    return path ? (members.argumentType(path, at) ?? type) : type;
-  });
+  const resolved = paths.map((path) => path && members.argumentType(path, at));
+  const types = site.argumentTypes.map((type, i) => resolved[i]?.type ?? type);
   const fromMember = (i: number) => types[i] !== site.argumentTypes?.[i];
   if (!types.some((_, i) => fromMember(i))) return site;
   if (!types.some((t, i) => fromMember(i) && (t === 'int' || t === 'long'))) {
@@ -195,7 +263,14 @@ function enrichSite(
   }
   const shapes = types.map((base, i): ParameterTypeClass => {
     if (!fromMember(i) && site.argumentTypeClasses?.[i]) return site.argumentTypeClasses[i];
-    return { base, cv: fromMember(i) ? 'none' : 'unknown', indirection: 'value', pointerDepth: 0 };
+    const integer = resolved[i]?.integer;
+    return {
+      base,
+      cv: integer ? 'const' : fromMember(i) ? 'none' : 'unknown',
+      indirection: 'value',
+      pointerDepth: 0,
+      ...(integer && { integer }),
+    };
   });
   return { ...site, argumentTypes: types, argumentTypeClasses: shapes };
 }

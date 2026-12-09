@@ -64,7 +64,7 @@ export function csharpConversionRank(
 ): number | undefined {
   if (argType === 'null') return undefined;
   const listRank = frameworkListRank(literal, formal, paramType);
-  if (listRank !== undefined) return listRank;
+  if (listRank !== undefined) return listRank ?? undefined;
   if (argType === paramType) return 0;
   const target = paramType.replace(/\?$/u, '');
   const lift = target !== paramType && isLiftedValueType(target) ? 0.5 : 0;

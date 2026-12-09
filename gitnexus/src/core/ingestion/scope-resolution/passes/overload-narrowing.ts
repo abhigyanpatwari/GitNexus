@@ -233,6 +233,7 @@ function narrowByArgumentTypes(
           params[i],
           hookCtx?.argumentTypeClasses?.[i],
           d.parameterTypeClasses?.[i],
+          rankFn,
         )
       ) {
         return false;
@@ -255,6 +256,7 @@ function narrowByArgumentTypes(
           params[i],
           hookCtx?.argumentTypeClasses?.[i],
           candidate.parameterTypeClasses?.[i],
+          rankFn,
         )
       )
         continue;
@@ -374,8 +376,15 @@ function exactTypeSlotMatches(
   paramType: string,
   argTypeClass?: ParameterTypeClass,
   paramTypeClass?: ParameterTypeClass,
+  rank?: ConversionRankFn,
 ): boolean {
   if (argType !== paramType) return false;
+  // The same declared spelling can bind different types in two lexical scopes.
+  if (
+    rank?.ranksDeclaredParameterTypes &&
+    rank(argType, paramType, argTypeClass, paramTypeClass) !== 0
+  )
+    return false;
   // C++ normalizes away pointer markers (`int*` -> `int`). When both sides
   // provide shape sidecars, do not let that collapse make `int` exactly match
   // `int*`. Unknown sidecar evidence preserves the previous string-only path.

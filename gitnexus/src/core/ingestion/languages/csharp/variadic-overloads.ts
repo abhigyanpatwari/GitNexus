@@ -1,6 +1,35 @@
 import type { ParameterTypeClass, SymbolDefinition } from 'gitnexus-shared';
 import { isClosedPredefined } from './conversion-rank.js';
 import { hasBuiltinParameterIdentity } from './native-integers.js';
+import { csharpArraySuffix } from './heritage-type-shape.js';
+import { arrayConversion } from './array-conversions.js';
+
+/** C# expands only a single-dimensional, zero-based outer array. Nullable
+ * reference annotations on array ranks do not change the element type. */
+export function paramsArrayElement(type: string): string | undefined {
+  const array = csharpArraySuffix(type);
+  return array?.ranks[0] === '[]' ? array.element + array.ranks.slice(1).join('') : undefined;
+}
+
+export interface FrameworkSpan {
+  element: string;
+  readOnly: boolean;
+}
+
+/** Positional scalars use the expanded element. Arrays, spans and the
+ * default value can instead supply the single declared collection. */
+export function normalSpanArgument(
+  type: string,
+  target: FrameworkSpan,
+  lookup: (type: string) => FrameworkSpan | undefined,
+): boolean {
+  if (type === 'default' || type === 'null') return true;
+  const array = csharpArraySuffix(type);
+  if (array)
+    return array.ranks.length === 1 && array.ranks[0] === '[]' && array.element === target.element;
+  const actual = lookup(type);
+  return actual?.element === target.element && (target.readOnly || !actual.readOnly);
+}
 
 function builtinSignature(def: SymbolDefinition, arity: number): string | undefined {
   const params = def.declaredParameterTypes ?? def.parameterTypes;
@@ -16,7 +45,8 @@ function builtinSignature(def: SymbolDefinition, arity: number): string | undefi
 }
 
 function elementShape(shape: ParameterTypeClass): ParameterTypeClass {
-  return shape.base.endsWith('[]') ? { ...shape, base: shape.base.slice(0, -2) } : shape;
+  const element = paramsArrayElement(shape.base);
+  return element ? { ...shape, base: element } : shape;
 }
 
 function formalView(
@@ -28,23 +58,26 @@ function formalView(
   if (params?.at(-1) !== 'params') return def;
   const index = params.length - 2;
   const array = params[index];
-  if (!array?.endsWith('[]') || args.length < index) return def;
+  const element = array && paramsArrayElement(array);
+  if (!element || args.length < index) return def;
   const last = args[index];
+  const conversion = last && arrayConversion(last, array);
   if (
     args.length === index + 1 &&
-    (!last || last === 'null' || last.replace(/\?$/u, '').endsWith(']'))
+    (!last || last === 'null' || conversion === 'yes' || conversion === 'unknown')
   ) {
+    const types = [...params.slice(0, index), array.replace(/\?$/u, '')];
     return {
       ...def,
-      declaredParameterTypes: params.slice(0, -1),
-      parameterTypes: params.slice(0, -1),
+      declaredParameterTypes: types,
+      parameterTypes: types,
     };
   }
   const tail = args.slice(index);
-  const types = [...params.slice(0, index), ...tail.map(() => array.slice(0, -2))];
+  const types = [...params.slice(0, index), ...tail.map(() => element)];
   const shapes = def.parameterTypeClasses?.slice(0, index);
-  const element = def.parameterTypeClasses?.[index];
-  if (shapes && element) shapes.push(...tail.map(() => elementShape(element)));
+  const shape = def.parameterTypeClasses?.[index];
+  if (shapes && shape) shapes.push(...tail.map(() => elementShape(shape)));
   const view = {
     ...def,
     declaredParameterTypes: types,

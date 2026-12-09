@@ -22,11 +22,16 @@ function referenceElement(def: SymbolDefinition, scopes: ScopeResolutionIndexes)
 
 /** Array covariance uses reference conversion between elements. Boxing and
  * user-defined element conversions do not convert the enclosing array. */
-function elementFit(from: string, to: string, ctx: TypeContext): Fit {
-  if (isCsharpReservedTypeKeyword(from)) {
+function elementFit(from: string, to: string, ctx?: TypeContext): Fit {
+  // Nullable reference annotations are erased; a nullable value element is
+  // a distinct type and still cannot be boxed through array covariance.
+  if (from === 'object?' || from === 'string?') from = from.slice(0, -1);
+  if (to === 'object?' || to === 'string?') to = to.slice(0, -1);
+  if (isCsharpReservedTypeKeyword(from.replace(/\?$/u, ''))) {
     if (from === to || (from === 'string' && to === 'object')) return 'yes';
-    return isCsharpReservedTypeKeyword(to) ? 'no' : 'unknown';
+    return isCsharpReservedTypeKeyword(to.replace(/\?$/u, '')) ? 'no' : 'unknown';
   }
+  if (!ctx) return 'unknown';
   const opts = { uniqueQualifiedNameFallback: false };
   const actual = findClassBindingInScope(ctx.caller, from, ctx.scopes, undefined, opts);
   if (!actual) return 'unknown';
@@ -40,7 +45,7 @@ function elementFit(from: string, to: string, ctx: TypeContext): Fit {
     : 'unknown';
 }
 
-export function arrayConversion(from: string, to: string, ctx: TypeContext): Fit | undefined {
+export function arrayConversion(from: string, to: string, ctx?: TypeContext): Fit | undefined {
   const actual = csharpArraySuffix(from);
   if (!actual) return undefined;
   if (to === 'object' || to === 'object?') return 'yes';

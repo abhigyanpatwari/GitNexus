@@ -12,6 +12,7 @@ import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolv
 import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { compareCodeUnits } from '../../../../lib/utils.js';
+import type { FrameworkSpan } from './variadic-overloads.js';
 
 function isTypeDef(def: SymbolDefinition): boolean {
   return isClassLike(def.type) || def.type === 'Enum';
@@ -156,6 +157,17 @@ const listDefinition: SymbolDefinition[] = [];
 const frameworkLists: Compilation = {
   types: new Map([['System.Collections.Generic.List`1', listDefinition]]),
   namespaces: new Set(['System', 'System.Collections', 'System.Collections.Generic']),
+  globals: [],
+};
+
+const readOnlySpanDefinition: SymbolDefinition[] = [];
+const spanDefinition: SymbolDefinition[] = [];
+const frameworkSpans: Compilation = {
+  types: new Map([
+    ['System.ReadOnlySpan`1', readOnlySpanDefinition],
+    ['System.Span`1', spanDefinition],
+  ]),
+  namespaces: new Set(['System']),
   globals: [],
 };
 
@@ -431,13 +443,35 @@ class CsharpConstructorNames {
 
   /** A constructed list is invariant. Give its argument a declaration identity
    * only when every compilation binds the framework class and the same element. */
-  listElement(raw: string, start: NameScope): string | undefined {
+  listElement(
+    raw: string,
+    start: NameScope,
+    parameters?: ReadonlyMap<string, string>,
+  ): string | undefined {
     const arg = /^.+<([^<>,]+)>$/u.exec(raw)?.[1];
     if (!arg || this.unknownMembership) return undefined;
     const owners = this.ownersOf(start.file);
     if (!owners?.length) return undefined;
-    const elements = new Set(owners.map((owner) => this.listElementIn(raw, arg, start, owner)));
+    const elements = new Set(
+      owners.map((owner) => this.listElementIn(raw, arg, start, owner, parameters)),
+    );
     return elements.size === 1 ? [...elements][0] : undefined;
+  }
+
+  span(raw: string, element: string, start: NameScope): FrameworkSpan | undefined {
+    const owners = this.ownersOf(start.file);
+    if (!owners?.length || this.unknownMembership) return undefined;
+    const definitions = new Set(
+      owners.map((owner) =>
+        owner !== undefined && this.projects?.inputsUnknown(owner)
+          ? undefined
+          : this.lookup(raw, start, owner, false, frameworkSpans)?.types,
+      ),
+    );
+    if (definitions.size !== 1) return undefined;
+    if (definitions.has(spanDefinition)) return { element, readOnly: false };
+    if (definitions.has(readOnlySpanDefinition)) return { element, readOnly: true };
+    return undefined;
   }
 
   private listElementIn(
@@ -445,13 +479,17 @@ class CsharpConstructorNames {
     arg: string,
     start: NameScope,
     owner: Project,
+    parameters?: ReadonlyMap<string, string>,
   ): string | undefined {
     if (owner !== undefined && this.projects?.inputsUnknown(owner)) return undefined;
     if (this.lookup(raw, start, owner, false, frameworkLists)?.types !== listDefinition)
       return undefined;
     if (isCsharpReservedTypeKeyword(arg)) return arg;
-    for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
-      if (scope.def?.typeParameters?.some((t) => canonicalName(t.name) === arg)) return undefined;
+    if (parameters) {
+      const { alias, path } = writtenCsharpTypePath(arg);
+      const head = path.split('.', 1)[0];
+      const parameter = !alias && parameters.get(head);
+      if (parameter) return path === head ? parameter : undefined;
     }
     const parts = this.lookup(arg, start, owner)?.types;
     return parts
@@ -688,6 +726,7 @@ export function createCsharpInvocationTypeNames(
 ) {
   const names = new CsharpConstructorNames(files, projects, true);
   const owners = new Map<string, NameScope>();
+  const parsed = new Map(files.map((file) => [file.filePath, file]));
   const cachedParts = new Map<string, readonly SymbolDefinition[] | undefined>();
   for (const file of files) {
     for (const scope of csharpNameScopes(file).values()) {
@@ -701,6 +740,10 @@ export function createCsharpInvocationTypeNames(
   }
   return {
     lookup,
+    span(type: string, filePath: string, scope: ScopeId) {
+      const file = parsed.get(filePath);
+      return file && spanInScope(type, file, scope, names);
+    },
     predefinedKeyword(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);
       return scope && names.predefinedKeyword(name, scope);
@@ -792,19 +835,28 @@ export function compilationGlobalUsings(files: readonly ParsedFile[], config: un
   return (path: string) => names.globalUsings(path);
 }
 
-const fileTypeParameters = new WeakMap<ParsedFile, ReadonlySet<string>>();
+export const OPEN_LIST_ELEMENT = 'type-parameter:';
+const listParameters = new WeakMap<ParsedFile, Map<ScopeId, ReadonlyMap<string, string>>>();
 
-function hasOpenListElement(raw: string, file: ParsedFile): boolean {
-  const element = /<(@?[\p{ID_Start}_][\p{ID_Continue}]*)[.>]/u.exec(raw)?.[1];
-  if (!element) return false;
-  let names = fileTypeParameters.get(file);
-  if (!names) {
-    names = new Set(
-      file.localDefs.flatMap((def) => (def.typeParameters ?? []).map((p) => canonicalName(p.name))),
-    );
-    fileTypeParameters.set(file, names);
+function listParametersAt(file: ParsedFile, id: ScopeId): ReadonlyMap<string, string> | undefined {
+  let scopes = listParameters.get(file);
+  if (!scopes) {
+    scopes = new Map();
+    for (const scope of file.scopes) {
+      const parent = scope.parent && scopes.get(scope.parent);
+      const generic = scope.ownedDefs.find((def) => def.typeParameters?.length);
+      if (generic?.typeParameters) {
+        const parameters = new Map(parent || []);
+        for (const param of generic.typeParameters) {
+          const name = canonicalName(param.name);
+          parameters.set(name, OPEN_LIST_ELEMENT + generic.nodeId + ':' + name);
+        }
+        scopes.set(scope.id, parameters);
+      } else if (parent) scopes.set(scope.id, parent);
+    }
+    listParameters.set(file, scopes);
   }
-  return names.has(canonicalName(element));
+  return scopes.get(id);
 }
 
 export function frameworkListElement(
@@ -814,9 +866,31 @@ export function frameworkListElement(
   files: readonly ParsedFile[],
   config: unknown,
 ): string | undefined {
-  if (!/(?:^|[.:])@?List</u.test(raw) || hasOpenListElement(raw, file)) return undefined;
+  if (!/(?:^|[.:])@?List</u.test(raw)) return undefined;
   const scope = csharpNameScopes(file).get(id);
-  return scope && namesFor(files, config).listElement(raw, scope);
+  return scope && namesFor(files, config).listElement(raw, scope, listParametersAt(file, id));
+}
+
+function spanInScope(
+  raw: string,
+  file: ParsedFile,
+  id: ScopeId,
+  names: CsharpConstructorNames,
+): FrameworkSpan | undefined {
+  const match = /(?:^|[.:])@?(?:ReadOnly)?Span\s*<\s*(\w+)\s*>$/u.exec(raw);
+  if (!match || !isCsharpReservedTypeKeyword(match[1]) || match[1] === 'void') return undefined;
+  const scope = csharpNameScopes(file).get(id);
+  return scope && names.span(raw, match[1], scope);
+}
+
+export function frameworkSpanType(
+  raw: string,
+  file: ParsedFile,
+  id: ScopeId,
+  files: readonly ParsedFile[],
+  config: unknown,
+): FrameworkSpan | undefined {
+  return spanInScope(raw, file, id, namesFor(files, config));
 }
 
 export function unclaimedCsharpContextualType(
