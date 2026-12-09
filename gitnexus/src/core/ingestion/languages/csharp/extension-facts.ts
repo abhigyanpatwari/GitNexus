@@ -418,6 +418,18 @@ export function signatureOf(
   return def.nameRange && facts?.signatures[position(def.nameRange)];
 }
 
+export function hasEnclosingInstance(site: ReferenceSite, scopes: ScopeResolutionIndexes): boolean {
+  const tree = scopes.scopeTree;
+  for (const id of [site.inScope, ...tree.getAncestors(site.inScope)]) {
+    const scope = tree.getScope(id);
+    if (scope?.kind === 'Class') return false;
+    if (scope?.kind !== 'Function') continue;
+    const method = scope.ownedDefs.find((def) => def.type === 'Method');
+    return !!method && methodAccessOf(method, scopes)?.isStatic === false;
+  }
+  return false;
+}
+
 export function methodAccessOf(def: SymbolDefinition, scopes: ScopeResolutionIndexes) {
   const facts = workspaces.get(scopes.scopeTree)?.files.get(def.filePath);
   return def.nameRange && facts?.methodAccess?.[position(def.nameRange)];

@@ -250,6 +250,55 @@ describe('C# typeof argument identity', () => {
   );
 });
 
+describe('C# unqualified calls across partial declarations', () => {
+  const members = fixture('PartialMembers');
+  const valid = useFixture('csharp-partial-free-calls', {
+    'Definition.cs': members,
+    'Calls.cs': fixture('PartialFree'),
+  });
+  const invalid = useFixture('csharp-partial-free-rejected', {
+    'Definition.cs': members,
+    'Calls.cs': fixture('PartialFreeInvalid'),
+  });
+
+  it.each(['Nested', 'Explicit'])(
+    '%s reaches the method on the other partial declaration',
+    (caller) => {
+      const calls = getRelationships(valid(), 'CALLS').filter(
+        (edge) => edge.source === caller && edge.target === 'Part',
+      );
+      expect(calls.map((edge) => edge.rel.targetId)).toEqual([
+        'Method:Definition.cs:PartialHost.Part#0',
+      ]);
+    },
+  );
+  it('keeps the lexically nearer local function', () => {
+    const calls = getRelationships(valid(), 'CALLS').filter(
+      (edge) => edge.source === 'Local' && edge.target === 'Part',
+    );
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual([
+      expect.stringMatching(/^Function:Calls[.]cs:PartialHost[.]Local[.]Part@/u),
+    ]);
+  });
+  it.each(['NoInstance', 'BadThis', 'Missing'])('%s refuses the invalid partial call', (caller) => {
+    const result = invalid();
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === caller && edge.target === 'Part',
+      ),
+    ).toEqual([]);
+    const line =
+      fixture('PartialFreeInvalid')
+        .split('\n')
+        .findIndex((text) => text.includes(' ' + caller + '(')) + 1;
+    const failures = result.resolutionOutcomes?.filter(
+      (item) =>
+        item.kind === 'suppressed' && item.name === 'Part' && item.range?.startLine === line,
+    );
+    expect(failures).toHaveLength(1);
+  });
+});
+
 describe('C# enum arguments from const locals', () => {
   const valid = useFixture('csharp-enum-zero', { 'Calls.cs': fixture('EnumZero') });
   const invalid = useFixture('csharp-enum-invalid', { 'Calls.cs': fixture('EnumInvalid') });

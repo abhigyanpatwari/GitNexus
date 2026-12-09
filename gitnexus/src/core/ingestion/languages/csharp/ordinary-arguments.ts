@@ -15,6 +15,7 @@ import { isClosedPredefined } from './conversion-rank.js';
 import { actualArguments, matchExtensionArguments, type Fit } from './extension-applicability.js';
 import {
   extensionArguments,
+  hasEnclosingInstance,
   invocationFacts,
   invocationTypeNames,
   valueTypeOf,
@@ -144,6 +145,17 @@ function checkedArgumentFit(
   return matchExtensionArguments(args, parameters, ctx).fit;
 }
 
+function partialReceiverFits(
+  method: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const facts = invocationFacts(method, scopes);
+  if (!facts || facts.explicitInterface) return false;
+  if (facts.static) return site.explicitReceiver === undefined;
+  return facts.static === false && hasEnclosingInstance(site, scopes);
+}
+
 function resolvePartialThis(
   owner: SymbolDefinition,
   methods: readonly SymbolDefinition[],
@@ -151,7 +163,11 @@ function resolvePartialThis(
   scopes: ScopeResolutionIndexes,
   verdicts: readonly (Fit | undefined)[],
 ): ReceiverMemberResolution | undefined {
-  if (site.explicitReceiver?.name !== 'this' || methods.some((def) => def.ownerId === owner.nodeId))
+  const receiver = site.explicitReceiver?.name;
+  if (
+    (receiver !== undefined && receiver !== 'this') ||
+    methods.some((def) => def.ownerId === owner.nodeId)
+  )
     return undefined;
   const parts = invocationTypeNames(scopes)?.parts(owner);
   if (!parts || parts.length < 2) return undefined;
@@ -161,12 +177,10 @@ function resolvePartialThis(
   if (
     only &&
     parts.some((part) => part.nodeId === only.ownerId) &&
-    verdicts[methods.indexOf(only)] === 'yes'
-  ) {
-    const facts = invocationFacts(only, scopes);
-    if (facts?.static === false && !facts.explicitInterface)
-      return { kind: 'resolved', definition: only };
-  }
+    verdicts[methods.indexOf(only)] === 'yes' &&
+    partialReceiverFits(only, site, scopes)
+  )
+    return { kind: 'resolved', definition: only };
   return {
     kind: 'unknown',
     detail: 'csharp-partial-method-overload',

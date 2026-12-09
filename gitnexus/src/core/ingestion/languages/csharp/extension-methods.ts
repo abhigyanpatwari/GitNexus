@@ -24,6 +24,7 @@ import {
   bindingStorage,
   extensionArguments,
   extensionLookupTiers,
+  hasEnclosingInstance,
   methodAccessOf,
   hasInvocationEvent,
   invocationTypeNames,
@@ -390,18 +391,6 @@ function rejectsVariableInteger(def: SymbolDefinition, site: ReferenceSite): boo
       );
     }) === true
   );
-}
-
-function hasEnclosingInstance(site: ReferenceSite, scopes: ScopeResolutionIndexes): boolean {
-  const tree = scopes.scopeTree;
-  for (const id of [site.inScope, ...tree.getAncestors(site.inScope)]) {
-    const scope = tree.getScope(id);
-    if (scope?.kind === 'Class') return false;
-    if (scope?.kind !== 'Function') continue;
-    const method = scope.ownedDefs.find((def) => def.type === 'Method');
-    return !!method && methodAccessOf(method, scopes)?.isStatic === false;
-  }
-  return false;
 }
 
 function callReceiverForm(
