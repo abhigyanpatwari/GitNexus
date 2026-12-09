@@ -301,6 +301,9 @@ export function emitRustScopeCaptures(
     recordRustCacheHit();
   }
 
+  // A previous pass for this path may have ended before its facts were
+  // drained; never let a fact-free source inherit them.
+  macroFactsByFile.delete(filePath);
   const facts = rustMacroFacts(tree.rootNode);
   const invocations: Record<string, RustMacroInput> = {};
   const definitions: Record<string, MacroEvaluation> = {};

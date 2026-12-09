@@ -69,7 +69,7 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
-import { importEdgeFiles, importEdgeNamesFiles } from 'gitnexus-shared';
+import { EdgeConfidence, importEdgeFiles, importEdgeNamesFiles } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
@@ -111,6 +111,7 @@ import {
   classOfQualifiedTypeSpelling,
   resolveCompoundReceiverClass,
   resolveCompoundReceiverTyped,
+  methodResultForBinding,
   type FoldedReceiverPosition,
 } from '../passes/compound-receiver.js';
 import {
@@ -124,6 +125,7 @@ import {
   type GroundedTypeArgument,
   type HeritageTypeArguments,
 } from '../utils/generic-instantiation.js';
+import { inferredMethodResultsForFile } from './inferred-method-results.js';
 import { resolveCallerGraphId, resolveDefGraphId } from '../graph-bridge/ids.js';
 import { withCachedNameLookups } from '../scope/name-lookup-cache.js';
 import {
@@ -149,6 +151,12 @@ import {
   sourceBindingForDefinition,
   type SourceBindingRecorder,
 } from '../source-binding-resolution.js';
+
+/** Reads and writes of a resolved member are receiver accesses; other kinds keep the baseline. */
+const receiverAccessConfidence = (kind: ReferenceSite['kind']): number =>
+  kind === 'write' || kind === 'read'
+    ? EdgeConfidence.resolvedReceiverMemberAccess
+    : EdgeConfidence.resolvedReference;
 
 /** Subset of `ScopeResolver` consumed by this pass. Accepting the
  *  subset rather than the full provider keeps tests and partial
@@ -1122,7 +1130,12 @@ function emitReceiverBoundCallsInPass(
     simpleTypeOwners?.set(ref, owner ?? null);
     return owner;
   };
+  const receiverBindingIsStatic = (binding: TypeRef): boolean | undefined => {
+    const id = resolveCallerGraphId(binding.declaredAtScope, scopes, nodeLookup);
+    return id === undefined ? undefined : graph.getNode(id)?.properties.isStatic;
+  };
   const compoundOpts = {
+    receiverBindingIsInstance: (binding: TypeRef) => receiverBindingIsStatic(binding) === false,
     fieldFallback,
     declaredReceiverOwners: stableTypeBindings
       ? new WeakMap<TypeRef, SymbolDefinition | null>()
@@ -1326,18 +1339,9 @@ function emitReceiverBoundCallsInPass(
     );
     const callerIsStatic =
       callerGraphId === undefined ? undefined : graph.getNode(callerGraphId)?.properties.isStatic;
-    const receiverBindingGraphId = resolveCallerGraphId(
-      typeRef.declaredAtScope,
-      scopes,
-      nodeLookup,
-    );
-    const receiverBindingIsStatic =
-      receiverBindingGraphId === undefined
-        ? undefined
-        : graph.getNode(receiverBindingGraphId)?.properties.isStatic;
     return predicate(typeRef, {
       callerIsStatic,
-      receiverBindingIsStatic,
+      receiverBindingIsStatic: receiverBindingIsStatic(typeRef),
       memberName: site.name,
       callArity: site.arity,
     });
@@ -1772,6 +1776,9 @@ function emitReceiverBoundCallsInPass(
       };
     };
     const fileNamespaces = namespaceContext();
+    const methodResultProof = inferredMethodResultsForFile(scopes, parsed);
+    const resultForReceiver = (site: ReferenceSite) =>
+      site.nameRange && methodResultProof?.(site.inScope, site.atRange, site.nameRange);
     // Per-file resolved-callee-id capture context (#2227 U2). Built once per
     // file; `undefined` when the sink is absent (pdg off) so the `tryEmitEdge`
     // capture is a no-op and emission stays byte-identical (R4).
@@ -1859,6 +1866,36 @@ function emitReceiverBoundCallsInPass(
         );
       };
 
+      // Cases 0.5, 2, 4 and 6 emit a resolved member the same way. For read/write
+      // ACCESSES, mirror the legacy DAG's reason convention so consumers asserting
+      // `reason === 'write'` keep working. Returns the edge's confidence so
+      // interface dispatch fans out at the same value. Case 5 keeps its own
+      // emission because it targets an explicit node id.
+      const emitResolvedMember = (memberDef: SymbolDefinition): number => {
+        const reason =
+          site.kind === 'write' || site.kind === 'read'
+            ? site.kind
+            : memberDef.filePath !== parsed.filePath
+              ? 'import-resolved'
+              : 'global';
+        const confidence = receiverAccessConfidence(site.kind);
+        recordMember(memberDef);
+        const ok = tryEmitEdge(
+          graph,
+          scopes,
+          nodeLookup,
+          site,
+          memberDef,
+          reason,
+          seen,
+          confidence,
+          collapse,
+          calleeCapture,
+        );
+        if (ok) emitted++;
+        return confidence;
+      };
+
       const namespaces = namespaceCache.requiresLexicalLookup
         ? namespaceContext(site.inScope, site.atRange)
         : fileNamespaces;
@@ -1923,7 +1960,7 @@ function emitReceiverBoundCallsInPass(
               member,
               member.filePath === parsed.filePath ? 'global' : 'import-resolved',
               seen,
-              0.85,
+              EdgeConfidence.resolvedReference,
               collapse,
               calleeCapture,
             )
@@ -1934,7 +1971,7 @@ function emitReceiverBoundCallsInPass(
             memberName,
             member,
             site,
-            0.85,
+            EdgeConfidence.resolvedReference,
             calleeCapture,
             spelling,
             parsed.filePath,
@@ -2117,7 +2154,7 @@ function emitReceiverBoundCallsInPass(
         ) {
           providerSelectedMember = result.providerSelected;
           const reason = edgeReasonForMember(site.kind, result.memberDef.filePath, parsed.filePath);
-          const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
+          const confidence = receiverAccessConfidence(site.kind);
           recordMember(result.memberDef);
           const ok = tryEmitEdge(
             graph,
@@ -2239,7 +2276,7 @@ function emitReceiverBoundCallsInPass(
               memberDef,
               'global',
               seen,
-              0.85,
+              EdgeConfidence.resolvedReference,
               collapse,
               calleeCapture,
             );
@@ -2349,6 +2386,7 @@ function emitReceiverBoundCallsInPass(
             ? resolveCompoundReceiverTyped(receiverName, site.inScope, scopes, index, {
                 ...fileCompoundOpts,
                 receiverChain: site.receiverChain,
+                inferBoundMethodResults: resultForReceiver(site),
               })
             : returnedClass === undefined
               ? undefined
@@ -2442,27 +2480,7 @@ function emitReceiverBoundCallsInPass(
               handledSites.add(siteKey);
               continue;
             }
-            const reason =
-              site.kind === 'write' || site.kind === 'read'
-                ? site.kind
-                : memberDef.filePath !== parsed.filePath
-                  ? 'import-resolved'
-                  : 'global';
-            const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
-            recordMember(memberDef);
-            const ok = tryEmitEdge(
-              graph,
-              scopes,
-              nodeLookup,
-              site,
-              memberDef,
-              reason,
-              seen,
-              confidence,
-              collapse,
-              calleeCapture,
-            );
-            if (ok) emitted++;
+            emitResolvedMember(memberDef);
             handledSites.add(siteKey);
             continue;
           }
@@ -2551,27 +2569,7 @@ function emitReceiverBoundCallsInPass(
               handledSites.add(siteKey);
               continue;
             }
-            const reason =
-              site.kind === 'write' || site.kind === 'read'
-                ? site.kind
-                : memberDef.filePath !== parsed.filePath
-                  ? 'import-resolved'
-                  : 'global';
-            const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
-            recordMember(memberDef);
-            const ok = tryEmitEdge(
-              graph,
-              scopes,
-              nodeLookup,
-              site,
-              memberDef,
-              reason,
-              seen,
-              confidence,
-              collapse,
-              calleeCapture,
-            );
-            if (ok) emitted++;
+            emitResolvedMember(memberDef);
             handledSites.add(siteKey);
             continue;
           }
@@ -2694,7 +2692,7 @@ function emitReceiverBoundCallsInPass(
                 provider.markConstructionSites,
               ),
               seen,
-              0.85,
+              EdgeConfidence.resolvedReference,
               collapse,
               calleeCapture,
             );
@@ -2794,7 +2792,7 @@ function emitReceiverBoundCallsInPass(
             memberDef,
             memberDef.filePath !== parsed.filePath ? 'import-resolved' : 'global',
             seen,
-            0.85,
+            EdgeConfidence.resolvedReference,
             collapse,
             calleeCapture,
           );
@@ -2932,7 +2930,7 @@ function emitReceiverBoundCallsInPass(
                 provider.markConstructionSites,
               ),
               seen,
-              0.85,
+              EdgeConfidence.resolvedReference,
               collapse,
               calleeCapture,
             );
@@ -2954,27 +2952,7 @@ function emitReceiverBoundCallsInPass(
             handledSites.add(siteKey);
             continue;
           }
-          const reason =
-            site.kind === 'write' || site.kind === 'read'
-              ? site.kind
-              : memberDef.filePath !== parsed.filePath
-                ? 'import-resolved'
-                : 'global';
-          const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
-          recordMember(memberDef);
-          const ok = tryEmitEdge(
-            graph,
-            scopes,
-            nodeLookup,
-            site,
-            memberDef,
-            reason,
-            seen,
-            confidence,
-            collapse,
-            calleeCapture,
-          );
-          if (ok) emitted++;
+          emitResolvedMember(memberDef);
           handledSites.add(siteKey);
           continue;
         }
@@ -3088,7 +3066,7 @@ function emitReceiverBoundCallsInPass(
                   seen,
                   // Explicit defaults so the trailing capture ctx (#2227 U2) can
                   // be threaded without changing dedup/confidence behavior.
-                  0.85,
+                  EdgeConfidence.resolvedReference,
                   false,
                   calleeCapture,
                 );
@@ -3132,13 +3110,21 @@ function emitReceiverBoundCallsInPass(
           index,
           { ...fileCompoundOpts, lookupPosition: typeRef.lookupPosition },
         );
-        if (resolved === undefined && !typeRef.rawName.includes('(')) {
+        const invoked = methodResultForBinding(
+          typeRef,
+          methodResultProof?.(typeRef.declaredAtScope, typeRef.bindingRange),
+        );
+        if (resolved === undefined && (!typeRef.rawName.includes('(') || invoked)) {
           resolved = resolveCompoundReceiverTyped(
             typeRef.rawName + '()',
             typeRef.declaredAtScope,
             scopes,
             index,
-            { ...fileCompoundOpts, lookupPosition: typeRef.lookupPosition },
+            {
+              ...fileCompoundOpts,
+              lookupPosition: typeRef.lookupPosition,
+              inferBoundMethodResults: invoked,
+            },
           );
         }
         const ownerDef = resolved?.def;
@@ -3404,30 +3390,7 @@ function emitReceiverBoundCallsInPass(
               handledSites.add(siteKey);
               continue;
             }
-            // For read/write ACCESSES, mirror the legacy DAG's reason
-            // convention so consumers asserting `reason === 'write'`
-            // keep working.
-            const reason =
-              site.kind === 'write' || site.kind === 'read'
-                ? site.kind
-                : memberDef.filePath !== parsed.filePath
-                  ? 'import-resolved'
-                  : 'global';
-            const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
-            recordMember(memberDef);
-            const ok = tryEmitEdge(
-              graph,
-              scopes,
-              nodeLookup,
-              site,
-              memberDef,
-              reason,
-              seen,
-              confidence,
-              collapse,
-              calleeCapture,
-            );
-            if (ok) emitted++;
+            const confidence = emitResolvedMember(memberDef);
             // Interface dispatch: when the primary owner is an
             // Interface, emit secondary CALLS edges to every
             // implementing class's same-named method.
@@ -3652,7 +3615,7 @@ function emitReceiverBoundCallsInPass(
                 target,
                 'interface-dispatch',
                 seen,
-                0.85,
+                EdgeConfidence.subtypeDispatch,
                 collapse,
                 calleeCapture,
               );
@@ -3754,7 +3717,7 @@ function emitReceiverBoundCallsInPass(
               : picked.filePath !== parsed.filePath
                 ? 'import-resolved'
                 : 'global';
-          const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
+          const confidence = receiverAccessConfidence(site.kind);
           recordMember(picked);
           const ok = tryEmitEdgeWithExplicitTargetId(
             graph,
@@ -3946,27 +3909,7 @@ function emitReceiverBoundCallsInPass(
                 handledSites.add(siteKey);
                 continue;
               }
-              const reason =
-                site.kind === 'write' || site.kind === 'read'
-                  ? site.kind
-                  : memberDef.filePath !== parsed.filePath
-                    ? 'import-resolved'
-                    : 'global';
-              const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
-              recordMember(memberDef);
-              const ok = tryEmitEdge(
-                graph,
-                scopes,
-                nodeLookup,
-                site,
-                memberDef,
-                reason,
-                seen,
-                confidence,
-                collapse,
-                calleeCapture,
-              );
-              if (ok) emitted++;
+              const confidence = emitResolvedMember(memberDef);
               // The receiver's declared type can be an Interface exactly as
               // in Cases 0/3b/4 — an interface-typed static field is the
               // canonical service-locator shape — so it fans out the same
