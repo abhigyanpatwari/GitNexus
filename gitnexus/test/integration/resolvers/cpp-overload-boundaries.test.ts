@@ -376,6 +376,12 @@ describe('named array reference binding', () => {
     ['arrayQualifiedElements', 'int x=0; int* a[2]{&x,&x}', ['const int* (&)[2]', '...'], 2],
     ['arrayImplicitExtent', 'const char a[]="hi"', ['const char (&)[3]', '...'], 1],
     ['arrayWrongOnly', 'int a[2]{}', ['const int (&)[3]'], null],
+    ['arrayOctalExtent', 'int a[02]{}', ['const int (&)[2]', '...'], 1],
+    ['arrayOctalDifferent', 'int a[010]{}', ['const int (&)[10]', '...'], 2],
+    ['arrayHexExtent', 'int a[0x2]{}', ['int (&)[2]', '...'], 1],
+    ['arrayBinaryExtent', 'int a[0b10]{}', ['const int (&)[2]', '...'], 1],
+    ['arraySuffixExtent', 'int a[2uL]{}', ['const int (&)[2]', '...'], 1],
+    ['arraySeparatorExtent', "int a[1'0]{}", ['const int (&)[10]', '...'], 1],
   ] as const;
   const files = Object.fromEntries(
     cases.map(([site, declaration, forms]) => {

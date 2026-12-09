@@ -1,4 +1,5 @@
 import { cppMethodConfig } from '../../method-extractors/configs/c-cpp.js';
+import { integerLiteralValue, splitIntegerLiteral } from './integer-literal.js';
 import { isArithmeticType } from './standard-conversions.js';
 import {
   findCppOutOfLineQualifiedDeclarator,
@@ -1760,25 +1761,9 @@ function inferCppLiteralType(node: SyntaxNode): string {
   }
 }
 
-const INTEGER_DIGIT_FORMS = [/^0x[0-9a-f]+$/i, /^0b[01]+$/i, /^0[0-7]*$/, /^[1-9]\d*$/];
-const INTEGER_SUFFIX = /^(?:u(?:ll?)?|ll?u?)?$/i;
 const DECIMAL_FLOAT_FORMS = [/^(?:\d+\.\d*|\.\d+)(?:e[+-]?\d+)?$/i, /^\d+e[+-]?\d+$/i];
 const HEX_FLOAT = /^0x([a-f\d.]+)p[+-]?\d+$/i;
 const HEX_FLOAT_MANTISSAS = [/^[a-f\d]+(?:\.[a-f\d]*)?$/i, /^\.[a-f\d]+$/i];
-
-/**
- * Split an integer literal into its digits and `u`/`l` suffix. No digit form
- * contains `u` or `l`, so the suffix starts at the first one.
- */
-function splitIntegerLiteral(text: string): { digits: string; suffix: string } | undefined {
-  const cut = text.search(/[ul]/i);
-  const digits = cut === -1 ? text : text.slice(0, cut);
-  const suffix = cut === -1 ? '' : text.slice(cut);
-  if (!INTEGER_DIGIT_FORMS.some((form) => form.test(digits)) || !INTEGER_SUFFIX.test(suffix)) {
-    return undefined;
-  }
-  return { digits, suffix };
-}
 
 // [lex.icon]: the first type of the suffix's list that holds the value, with the
 // LP64 widths g++ uses on Linux and macOS (int 32 bits, long and long long 64).
@@ -1797,10 +1782,8 @@ const INTEGER_LITERAL_TYPES = [
 const INTEGER_LITERAL_FIRST_TYPE: Record<string, number> = { '': 0, l: 2, ll: 4 };
 
 function integerLiteralMagnitude(digits: string): bigint | undefined {
-  // Six characters never exceed an int, and a literal beyond 66 characters fits no type.
-  if (digits.length <= 6) return 0n;
-  if (digits.length > 66) return undefined;
-  return BigInt(/^0[0-7]+$/.test(digits) ? `0o${digits.slice(1)}` : digits);
+  // A literal of up to six characters always fits an int.
+  return digits.length <= 6 ? 0n : integerLiteralValue(digits);
 }
 
 function integerLiteralClass(digits: string, rawSuffix: string): ParameterTypeClass | undefined {
