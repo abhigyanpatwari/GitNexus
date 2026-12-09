@@ -22,10 +22,8 @@ import Java from 'tree-sitter-java';
 import type { ExtractedDecoratorRoute } from '../../workers/parse-worker.js';
 import {
   intersectSpringHttpMethods,
-  springAnnotationHttpMethods,
   isRouteMemberKey,
   findEnclosingType,
-  isClassLevelMappingAnnotation,
   unquoteSpringLiteral,
   type SharedSpringType,
 } from '../../route-extractors/spring-shared.js';
@@ -33,13 +31,18 @@ import { parseJavaConstOperands } from '../../route-extractors/java-const-resolv
 
 import {
   annotationName,
+  CONTROLLER_ANNOTATIONS,
   declarationAnnotations,
   directMethods,
+  hasSpringAnnotation,
   implementedInterfaceNames,
   ingestionPrefixes,
+  mappingHttpMethods,
   springMethodOwner,
   springTypeMappings,
+  typeRequestMethods,
 } from './spring-route-prefix.js';
+import { springAnnotationBinder, type AnnotationBinder } from './spring-annotation-scope.js';
 
 // One capture per method path. Read type-level prefix arrays once per owning declaration.
 const ROUTE_ANNOTATION_QUERY = `
@@ -96,8 +99,8 @@ type MethodContext = {
   prefixedByArray: boolean;
 };
 
-function springMethodContexts(root: Parser.SyntaxNode) {
-  const mappings = springTypeMappings(root);
+function springMethodContexts(bind: AnnotationBinder) {
+  const mappings = springTypeMappings(bind);
   const contexts = new Map<number, MethodContext | null>();
   function contextFor(owner: Parser.SyntaxNode): MethodContext | null {
     if (owner.type === 'interface_declaration') return null;
@@ -111,7 +114,7 @@ function springMethodContexts(root: Parser.SyntaxNode) {
     return {
       prefixes,
       prefixedByArray: mapping.prefix?.fromArray === true && prefixes.every(Boolean),
-      methods: typeRequestMethods(owner),
+      methods: typeRequestMethods(owner, bind),
       permitsEmptyFold: mapping.permitsEmptyFold,
     };
   }
@@ -149,14 +152,10 @@ function methodRoutes(
     ExtractedDecoratorRoute,
     'routePath' | 'routePathExpr' | 'routePathOperands' | 'emptyPathTarget'
   >,
-  annotationMethods: Map<number, readonly string[]>,
+  httpMethodsOf: (annotation: Parser.SyntaxNode) => readonly string[],
 ): ExtractedDecoratorRoute[] {
   const name = annotationName(annotation);
-  let methods = annotationMethods.get(annotation.id);
-  if (!methods) {
-    methods = springAnnotationHttpMethods(name, annotation.text);
-    annotationMethods.set(annotation.id, methods);
-  }
+  const methods = httpMethodsOf(annotation);
   const handlerName = method.childForFieldName('name')?.text;
   const verbs = intersectSpringHttpMethods(context.methods, methods);
   return context.prefixes.flatMap((prefix) =>
@@ -211,8 +210,17 @@ export function extractSpringRoutes(
   lineOffset = 0,
 ): ExtractedDecoratorRoute[] {
   routeAnnotationQuery ??= new Parser.Query(Java, ROUTE_ANNOTATION_QUERY);
-  const contextFor = springMethodContexts(tree.rootNode);
+  const bind = springAnnotationBinder(tree.rootNode);
+  const contextFor = springMethodContexts(bind);
   const annotationMethods = new Map<number, readonly string[]>();
+  const httpMethodsOf = (annotation: Parser.SyntaxNode): readonly string[] => {
+    let methods = annotationMethods.get(annotation.id);
+    if (!methods) {
+      methods = mappingHttpMethods(annotation, bind);
+      annotationMethods.set(annotation.id, methods);
+    }
+    return methods;
+  };
   const routes: ExtractedDecoratorRoute[] = [];
   const relativeFileRoots = new Set<string>();
 
@@ -231,7 +239,7 @@ export function extractSpringRoutes(
       filePath,
       lineOffset,
       path,
-      annotationMethods,
+      httpMethodsOf,
     );
     routes.push(...matched);
     rememberRelativeRoot(relativeFileRoots, context, caps.value, path.routePath, matched);
@@ -250,7 +258,7 @@ export function extractSpringRoutes(
           filePath,
           lineOffset,
           { routePath: '' },
-          annotationMethods,
+          httpMethodsOf,
         ),
       );
     }
@@ -322,18 +330,6 @@ function annotationHasRouteMember(ann: Parser.SyntaxNode): boolean {
   return false;
 }
 
-/** Static class/interface-level RequestMapping method constraint, or wildcard by default. */
-function typeRequestMethods(typeNode: Parser.SyntaxNode): readonly string[] {
-  const mappings = declarationAnnotations(typeNode).filter((ann) =>
-    isClassLevelMappingAnnotation(annotationName(ann)),
-  );
-  if (mappings.length === 0) return ['*'];
-  if (mappings.length !== 1) return [];
-  const mappingName = annotationName(mappings[0]);
-  if (!mappingName) return [];
-  return springAnnotationHttpMethods(mappingName, mappings[0].text);
-}
-
 function annotationRoutePathsOrDefault(ann: Parser.SyntaxNode): string[] {
   const paths = annotationRoutePaths(ann);
   if (paths.length > 0) return paths;
@@ -353,7 +349,8 @@ function annotationRoutePathsOrDefault(ann: Parser.SyntaxNode): string[] {
  */
 export function extractSpringTypes(tree: Parser.Tree, filePath: string): SharedSpringType[] {
   const out: SharedSpringType[] = [];
-  const mappingOf = springTypeMappings(tree.rootNode);
+  const bind = springAnnotationBinder(tree.rootNode);
+  const mappingOf = springTypeMappings(bind);
   for (const match of getTypeDeclarationQuery().matches(tree.rootNode)) {
     const typeNode = match.captures.find((c) => c.name === 'type')?.node;
     if (!typeNode) continue;
@@ -361,10 +358,9 @@ export function extractSpringTypes(tree: Parser.Tree, filePath: string): SharedS
     if (!name) continue;
     const kind = typeNode.type === 'interface_declaration' ? 'interface' : 'class';
 
-    const annNames = new Set(declarationAnnotations(typeNode).map(annotationName));
     const isController =
-      kind === 'class' && (annNames.has('RestController') || annNames.has('Controller'));
-    const classMethods = typeRequestMethods(typeNode);
+      kind === 'class' && hasSpringAnnotation(typeNode, CONTROLLER_ANNOTATIONS, bind);
+    const classMethods = typeRequestMethods(typeNode, bind);
     const prefix = mappingOf(typeNode).prefix;
 
     const methods = directMethods(typeNode)
@@ -373,7 +369,7 @@ export function extractSpringTypes(tree: Parser.Tree, filePath: string): SharedS
         if (!methodName) return null;
         const routes: Array<{ method: string; path: string }> = [];
         for (const ann of declarationAnnotations(methodNode)) {
-          const methodMethods = springAnnotationHttpMethods(annotationName(ann), ann.text);
+          const methodMethods = mappingHttpMethods(ann, bind);
           const verbs = intersectSpringHttpMethods(classMethods, methodMethods);
           for (const verb of verbs) {
             for (const path of annotationRoutePathsOrDefault(ann))

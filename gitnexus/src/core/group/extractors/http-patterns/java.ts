@@ -10,11 +10,9 @@ import {
   type LanguagePatterns,
 } from '../tree-sitter-scanner.js';
 import {
-  springAnnotationHttpMethods,
   intersectSpringHttpMethods,
   isRouteMemberKey,
   findEnclosingClass,
-  isClassLevelMappingAnnotation,
   joinPath,
   type SharedSpringType,
 } from '../../../ingestion/route-extractors/spring-shared.js';
@@ -55,11 +53,17 @@ import type { HttpDetection, HttpLanguagePlugin, HttpProjectScan } from './types
 
 const {
   language: Java,
+  annotationName,
+  controllerAnnotations,
   declarationAnnotations,
   directMethods: collectDirectMethods,
+  hasSpringAnnotation,
   implementedInterfaceNames: collectImplementedInterfaces,
+  mappingHttpMethods,
+  springAnnotationBinder,
   springMethodOwner,
   springTypeMappings,
+  typeRequestMethods,
 } = springRouteSyntax;
 
 /**
@@ -128,13 +132,11 @@ const {
 //
 // FULLY-QUALIFIED route annotations ARE matched. `@ann` binds either an
 // `identifier` (simple name) or a `scoped_identifier` (a FQN annotation such as
-// `@org.springframework…GetMapping("/x")`); the for-loop normalizes the name to
-// its trailing segment via `simpleName` before discriminating. This is a node-
-// type widening only — the query stays predicate-free, so it does NOT reintroduce
-// the bucket hazard above, and a simple name maps to itself so existing Java
-// contracts are unchanged (only previously-unmatched FQN annotations gain
-// routes). This brings Java to parity with the Kotlin plugin, whose grammar
-// already matches FQN route annotations.
+// `@org.springframework…GetMapping("/x")`); the for-loop discriminates on the trailing
+// segment and reads the annotation only where `springAnnotationBinder` says the name
+// is not another type's (a qualified name is the framework's only when its qualifier is
+// the framework's package). This is a node-type widening only — the query stays
+// predicate-free, so it does NOT reintroduce the bucket hazard above.
 const JAVA_ROUTE_ANNOTATION_PATTERNS = compilePatterns({
   name: 'java-route-annotation',
   language: Java,
@@ -457,18 +459,6 @@ function getNodeName(node: Parser.SyntaxNode): string | null {
   return node.childForFieldName('name')?.text ?? null;
 }
 
-/**
- * Trailing segment of a possibly fully-qualified annotation name
- * (`org.springframework.web.bind.annotation.GetMapping` → `GetMapping`). The
- * route query binds `@ann` to either an `identifier` (simple) or a
- * `scoped_identifier` (FQN); normalizing here lets the one for-loop discriminate
- * on the simple name in both cases. A simple name maps to itself, so this never
- * changes how a non-FQN annotation is classified.
- */
-function simpleName(text: string): string {
-  return text.split('.').pop() ?? text;
-}
-
 function annotationHasRouteMember(annotation: Parser.SyntaxNode): boolean {
   const args = annotation.childForFieldName('arguments');
   if (!args) return false;
@@ -476,37 +466,6 @@ function annotationHasRouteMember(annotation: Parser.SyntaxNode): boolean {
     if (child.type !== 'element_value_pair') return true;
     const key = child.childForFieldName('key');
     if (isRouteMemberKey(key ?? undefined)) return true;
-  }
-  return false;
-}
-
-function typeRequestMethods(typeNode: Parser.SyntaxNode): readonly string[] {
-  const mappings = declarationAnnotations(typeNode).filter((annotation) =>
-    isClassLevelMappingAnnotation(simpleName(annotation.childForFieldName('name')?.text ?? '')),
-  );
-  if (mappings.length === 0) return ['*'];
-  if (mappings.length !== 1) return [];
-  return springAnnotationHttpMethods(
-    simpleName(mappings[0].childForFieldName('name')?.text ?? 'RequestMapping'),
-    mappings[0].text,
-  );
-}
-
-function hasAnnotation(node: Parser.SyntaxNode, names: string | readonly string[]): boolean {
-  const modifiers = node.namedChildren.find((child) => child.type === 'modifiers');
-  if (!modifiers) return false;
-  const allowed = new Set(typeof names === 'string' ? [names] : names);
-  const stack = [...modifiers.namedChildren];
-  while (stack.length > 0) {
-    const cur = stack.pop()!;
-    const annotationName = cur.childForFieldName('name')?.text ?? '';
-    if (
-      (cur.type === 'annotation' || cur.type === 'marker_annotation') &&
-      (allowed.has(annotationName) || allowed.has(simpleName(annotationName)))
-    ) {
-      return true;
-    }
-    stack.push(...cur.namedChildren);
   }
   return false;
 }
@@ -540,6 +499,8 @@ interface RequestLineAnnotation {
 interface RouteAnnotationScan {
   httpExchangePrefixByTypeId: Map<number, string[]>;
   mappingFor: ReturnType<typeof springTypeMappings>;
+  /** Whether an annotation name binds to the framework's type (`springAnnotationBinder`). */
+  bind: ReturnType<typeof springAnnotationBinder>;
   /** Resolved Spring shortcut/`@RequestMapping` routes — paths × verbs yield one entry each. */
   methodRoutes: MethodRouteAnnotation[];
   /** One entry per OpenFeign `@RequestLine` whose value parses to a verb + path. */
@@ -566,7 +527,8 @@ function feignMethod(methods: readonly string[]): string | null {
 function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
   const matches = runCompiledPatterns(JAVA_ROUTE_ANNOTATION_PATTERNS, tree);
 
-  const mappingFor = springTypeMappings(tree.rootNode);
+  const bind = springAnnotationBinder(tree.rootNode);
+  const mappingFor = springTypeMappings(bind);
   const httpExchangePrefixByTypeId = new Map<number, string[]>();
   const methodRoutes: MethodRouteAnnotation[] = [];
   const requestLines: RequestLineAnnotation[] = [];
@@ -580,22 +542,18 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
     // as @value_expr instead of @value — one of the two must be present.
     const valueExprNode = captures.value_expr;
     if (!annNode || !node || (!valueNode && !valueExprNode)) continue;
-    // Discrimination is on the trailing segment only (`simpleName`), so a
-    // non-Spring annotation whose last segment collides with a route annotation
-    // (e.g. `@com.evil.GetMapping("/x")`) is treated as a route. This is the
-    // same accepted trailing-segment trade-off `hasAnnotation` already makes and
-    // the intended parity with the Kotlin plugin — package-origin gating would
-    // break that parity and is deliberately not done.
-    const ann = simpleName(annNode.text);
+    // An annotation of another type that shares a route annotation's name (`@Other.GetMapping`, a
+    // `GetMapping` the file declares or imports from elsewhere) is not a route.
+    const annotationNode = annNode.parent;
+    if (!annotationNode || bind(annotationNode) === 'foreign') continue;
+    const ann = annotationName(annotationNode);
     const keyNode = captures.key; // undefined for the positional shape
 
     if (node.type === 'method_declaration') {
       // Method-level: a Spring shortcut/`@RequestMapping` route, or native `@RequestLine`.
-      const annotationNode = annNode.parent;
-      if (!annotationNode) continue;
       let httpMethods = httpMethodsByAnnotationId.get(annotationNode.id);
       if (!httpMethods) {
-        httpMethods = springAnnotationHttpMethods(ann, annotationNode.text);
+        httpMethods = mappingHttpMethods(annotationNode, bind);
         httpMethodsByAnnotationId.set(annotationNode.id, httpMethods);
       }
       if (httpMethods.length > 0) {
@@ -679,13 +637,12 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
   for (const match of runCompiledPatterns(SPRING_TYPE_DECLARATION_PATTERNS, tree)) {
     const typeNode = match.captures.type;
     if (!typeNode) continue;
-    const classMethods = typeRequestMethods(typeNode);
+    const classMethods = typeRequestMethods(typeNode, bind);
     classHttpMethodsByTypeId.set(typeNode.id, classMethods);
     for (const methodNode of collectDirectMethods(typeNode)) {
       for (const annotationNode of declarationAnnotations(methodNode)) {
         if (annotationHasRouteMember(annotationNode)) continue;
-        const ann = simpleName(annotationNode.childForFieldName('name')?.text ?? '');
-        const httpMethods = springAnnotationHttpMethods(ann, annotationNode.text);
+        const httpMethods = mappingHttpMethods(annotationNode, bind);
         if (httpMethods.length === 0) continue;
         const feignHttpMethod = feignMethod(httpMethods);
         for (const httpMethod of httpMethods) {
@@ -712,6 +669,7 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
 
   return {
     mappingFor,
+    bind,
     httpExchangePrefixByTypeId,
     methodRoutes: constrainedMethodRoutes,
     requestLines,
@@ -720,7 +678,7 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
 }
 
 function collectSpringTypes(filePath: string, tree: Parser.Tree): SharedSpringType[] {
-  const { mappingFor, methodRoutes } = scanRouteAnnotations(tree);
+  const { bind, mappingFor, methodRoutes } = scanRouteAnnotations(tree);
   const routesByMethodId = new Map<number, Array<{ method: string; path: string }>>();
   for (const route of methodRoutes) {
     // The inheritance pass cannot fold a class prefix against repository constants.
@@ -761,7 +719,7 @@ function collectSpringTypes(filePath: string, tree: Parser.Tree): SharedSpringTy
       classPrefixes: prefix?.paths ?? [],
       ...(prefix && !prefix.complete && { prefixUnreadable: true }),
       implementedInterfaces: kind === 'class' ? collectImplementedInterfaces(typeNode) : [],
-      isController: kind === 'class' && hasAnnotation(typeNode, ['RestController', 'Controller']),
+      isController: kind === 'class' && hasSpringAnnotation(typeNode, controllerAnnotations, bind),
       methods,
     });
   }
@@ -787,8 +745,7 @@ function directSpringDetections(
   const mapping = mappingFor(owner);
   if (route.pathOperands && path === '' && !mapping.permitsEmptyFold) return [];
   if (owner.type === 'interface_declaration') {
-    if (!mapping.isFeign || mapping.localFeign || mapping.rejectedClient || !route.feignHttpMethod)
-      return [];
+    if (!mapping.isFeign || mapping.rejectedClient || !route.feignHttpMethod) return [];
     const method = route.feignHttpMethod;
     return (mapping.clientPrefix?.paths ?? ['']).map((prefix) => ({
       role: 'consumer',

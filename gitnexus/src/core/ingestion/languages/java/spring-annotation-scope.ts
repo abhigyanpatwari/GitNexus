@@ -1,0 +1,283 @@
+import type Parser from 'tree-sitter';
+import { resolveSpringAnnotationAlias } from '../../route-extractors/spring-shared.js';
+
+export const namedTypes = new Set([
+  'class_declaration',
+  'interface_declaration',
+  'record_declaration',
+  'enum_declaration',
+  'annotation_type_declaration',
+]);
+
+/** Adds the simple names of the types written at or below `node` to `out`. */
+export function collectTypeNames(node: Parser.SyntaxNode, out: string[]): void {
+  // `Handler<Api>` implements Handler; the type arguments name no implemented interface.
+  if (node.type === 'type_arguments') return;
+  if (node.type === 'type_identifier' || node.type === 'scoped_type_identifier') {
+    out.push(node.text.slice(node.text.lastIndexOf('.') + 1));
+    return;
+  }
+  for (const child of node.namedChildren) collectTypeNames(child, out);
+}
+
+/**
+ * What the name of an annotation binds to (JLS 6.4.1, 6.5.5):
+ * - `spring`: the framework's own annotation type, proven by an import or the written-out package;
+ * - `foreign`: another type, so the annotation says nothing about Spring;
+ * - `unproven`: nothing in the file binds the name (the file may name the type through its
+ *   package, or omit an import), so a reader that wants proof refuses it and one that only wants
+ *   to exclude other types reads it as the framework's.
+ */
+export type AnnotationBinding = 'spring' | 'foreign' | 'unproven';
+
+export type AnnotationBinder = (annotation: Parser.SyntaxNode) => AnnotationBinding;
+
+const WEB = 'org.springframework.web.bind.annotation';
+const SERVICE = 'org.springframework.web.service.annotation';
+const FEIGN_CLIENT = [
+  'org.springframework.cloud.openfeign',
+  'org.springframework.cloud.netflix.feign',
+];
+
+/** The packages that declare each annotation the route extractors recognise by name. */
+const HOMES = new Map<string, readonly string[]>([
+  ...[
+    'RequestMapping',
+    'GetMapping',
+    'PostMapping',
+    'PutMapping',
+    'DeleteMapping',
+    'PatchMapping',
+    'RestController',
+  ].map((name): [string, readonly string[]] => [name, [WEB]]),
+  ['Controller', ['org.springframework.stereotype']],
+  ['FeignClient', FEIGN_CLIENT],
+  ['RequestLine', ['feign']],
+  ...[
+    'HttpExchange',
+    'GetExchange',
+    'PostExchange',
+    'PutExchange',
+    'DeleteExchange',
+    'PatchExchange',
+  ].map((name): [string, readonly string[]] => [name, [SERVICE]]),
+]);
+
+const TYPE_BODIES = new Set(['class_body', 'interface_body', 'enum_body', 'annotation_type_body']);
+const SUPERTYPE_CLAUSES = new Set(['superclass', 'super_interfaces', 'extends_interfaces']);
+
+interface Imports {
+  /** Simple name to qualified name, for single-type imports. */
+  single: Map<string, string>;
+  /** Simple names of single static imports, which import member types as well as members. */
+  staticNames: Set<string>;
+  /** Packages and types imported on demand, without `.*`. */
+  onDemand: Set<string>;
+}
+
+function readImports(root: Parser.SyntaxNode): Imports {
+  const imports: Imports = { single: new Map(), staticNames: new Set(), onDemand: new Set() };
+  for (const node of root.namedChildren) {
+    if (node.type !== 'import_declaration') continue;
+    const target = node.namedChildren.find(
+      (child) => child.type === 'scoped_identifier' || child.type === 'identifier',
+    )?.text;
+    if (!target) continue;
+    const simple = target.slice(target.lastIndexOf('.') + 1);
+    if (node.namedChildren.some((child) => child.type === 'asterisk')) {
+      if (!node.children.some((child) => child.type === 'static')) imports.onDemand.add(target);
+    } else if (node.children.some((child) => child.type === 'static')) {
+      imports.staticNames.add(simple);
+    } else {
+      imports.single.set(simple, target);
+    }
+  }
+  return imports;
+}
+
+/** What a name in scope can stand for: an annotation type, or a type of any kind. */
+type Declares = (member: Parser.SyntaxNode, name: string) => boolean;
+
+const declaresAnnotationType: Declares = (member, name) =>
+  member.type === 'annotation_type_declaration' && member.childForFieldName('name')?.text === name;
+
+const declaresType: Declares = (member, name) =>
+  namedTypes.has(member.type) && member.childForFieldName('name')?.text === name;
+
+interface Lookup {
+  key: string;
+  declares: Declares;
+}
+
+const ANNOTATION_TYPE: Lookup = { key: 'annotation', declares: declaresAnnotationType };
+const ANY_TYPE: Lookup = { key: 'type', declares: declaresType };
+
+const isPrivate = (member: Parser.SyntaxNode): boolean =>
+  (member.namedChildren.find((child) => child.type === 'modifiers')?.children ?? []).some(
+    (modifier) => modifier.type === 'private',
+  );
+
+/** The member types of a type body that `declares` accepts, without a private one when `inherited`. */
+function bodyDeclares(
+  body: Parser.SyntaxNode,
+  name: string,
+  inherited: boolean,
+  declares: Declares,
+): boolean {
+  const members = body.namedChildren.flatMap((child) =>
+    child.type === 'enum_body_declarations' ? child.namedChildren : [child],
+  );
+  return members.some((member) => declares(member, name) && !(inherited && isPrivate(member)));
+}
+
+function typeDeclarationsByName(root: Parser.SyntaxNode): Map<string, Parser.SyntaxNode[]> {
+  const byName = new Map<string, Parser.SyntaxNode[]>();
+  for (const type of root.descendantsOfType([...namedTypes])) {
+    const name = type.childForFieldName('name')?.text;
+    if (name) byName.set(name, [...(byName.get(name) ?? []), type]);
+  }
+  return byName;
+}
+
+/** Simple names of the superclass and superinterfaces a type declares. */
+function supertypeNames(type: Parser.SyntaxNode): string[] {
+  const out: string[] = [];
+  for (const child of type.namedChildren) {
+    if (SUPERTYPE_CLAUSES.has(child.type)) collectTypeNames(child, out);
+  }
+  return out;
+}
+
+/**
+ * One resolver for the question every Spring route recogniser asks: does this annotation name
+ * denote the framework's annotation here? The name binds as javac binds it: a qualified name
+ * denotes the framework's type only when its qualifier is the framework's package written out
+ * (a type of the file, or any other package, names another type; Spring declares no nested
+ * annotation, so a type as qualifier never reaches it); a simple name binds to the innermost type
+ * in scope at the annotated declaration, which is a member type of an enclosing type, declared or
+ * inherited from a supertype declared in the file, then a top-level type of the file, then a
+ * single-type import (a single static import of that name too), then the types of an on-demand
+ * import. A supertype that the file does not declare has members unknown here, and so has a type
+ * of the same package in another file: that name stays `unproven`.
+ *
+ * The members of the annotated type itself are not in scope for its own annotations (the scope of
+ * a member is the body of the class), but they are for the annotations of its members.
+ */
+export function springAnnotationBinder(root: Parser.SyntaxNode): AnnotationBinder {
+  const scope = new AnnotationScope(root);
+  return (annotation) => scope.bind(annotation);
+}
+
+class AnnotationScope {
+  private imports: Imports | undefined;
+  private typesByName: Map<string, Parser.SyntaxNode[]> | undefined;
+  private readonly bound = new Map<number, AnnotationBinding>();
+  private readonly inBody = new Map<string, boolean>();
+  private readonly topLevel = new Map<string, Set<string>>();
+
+  constructor(private readonly root: Parser.SyntaxNode) {}
+
+  bind(annotation: Parser.SyntaxNode): AnnotationBinding {
+    let binding = this.bound.get(annotation.id);
+    if (binding === undefined) {
+      const written = annotation.childForFieldName('name')?.text ?? '';
+      const dot = written.lastIndexOf('.');
+      const name = written.slice(dot + 1);
+      // An annotation the route extractors never recognise by name (`@Override`) is not asked about.
+      if (!HOMES.has(name) && resolveSpringAnnotationAlias(name) === undefined) return 'unproven';
+      binding =
+        dot < 0
+          ? this.bindSimple(annotation, name)
+          : this.bindQualified(annotation, written.slice(0, dot), name);
+      this.bound.set(annotation.id, binding);
+    }
+    return binding;
+  }
+
+  private bindSimple(annotation: Parser.SyntaxNode, name: string): AnnotationBinding {
+    if (this.declaredInScope(annotation, name, ANNOTATION_TYPE)) return 'foreign';
+    this.imports ??= readImports(this.root);
+    const imports = this.imports;
+    const homes = HOMES.get(name);
+    const single = imports.single.get(name);
+    if (single !== undefined) {
+      if (!homes) return 'unproven';
+      return homes.includes(single.slice(0, single.lastIndexOf('.'))) ? 'spring' : 'foreign';
+    }
+    if (imports.staticNames.has(name)) return homes ? 'foreign' : 'unproven';
+    return homes?.some((home) => imports.onDemand.has(home)) ? 'spring' : 'unproven';
+  }
+
+  private bindQualified(
+    annotation: Parser.SyntaxNode,
+    qualifier: string,
+    name: string,
+  ): AnnotationBinding {
+    const homes = HOMES.get(name);
+    if (homes) return homes.includes(qualifier) ? 'spring' : 'foreign';
+    // A vendor alias lives in a package of its own; a qualifier that is a type of the file is not it.
+    const first = qualifier.split('.')[0];
+    return this.declaredInScope(annotation, first, ANY_TYPE) ? 'foreign' : 'unproven';
+  }
+
+  /** Whether a type of the file that `lookup` accepts, named `name`, is in scope for `annotation`. */
+  private declaredInScope(annotation: Parser.SyntaxNode, name: string, lookup: Lookup): boolean {
+    for (let node = annotation.parent; node; node = node.parent) {
+      if (node.type === 'program') return this.topLevelNames(lookup).has(name);
+      if (TYPE_BODIES.has(node.type) && this.bodyHas(node, name, lookup)) return true;
+    }
+    return false;
+  }
+
+  /** The names the file declares at its top level that `lookup` accepts, read once. */
+  private topLevelNames(lookup: Lookup): Set<string> {
+    let names = this.topLevel.get(lookup.key);
+    if (!names) {
+      names = new Set();
+      for (const child of this.root.namedChildren) {
+        const name = child.childForFieldName('name')?.text;
+        if (name && lookup.declares(child, name)) names.add(name);
+      }
+      this.topLevel.set(lookup.key, names);
+    }
+    return names;
+  }
+
+  private bodyHas(body: Parser.SyntaxNode, name: string, lookup: Lookup): boolean {
+    const key = `${lookup.key}:${body.id}:${name}`;
+    let found = this.inBody.get(key);
+    if (found === undefined) {
+      // An anonymous class body has no supertype of the file to read.
+      const type = body.parent;
+      found =
+        type && namedTypes.has(type.type)
+          ? this.hasMember(type, name, new Set(), lookup, false)
+          : bodyDeclares(body, name, false, lookup.declares);
+      this.inBody.set(key, found);
+    }
+    return found;
+  }
+
+  /** Whether the members of a type, declared or inherited from a supertype of the file, include `name`. */
+  private hasMember(
+    type: Parser.SyntaxNode,
+    name: string,
+    seen: Set<number>,
+    lookup: Lookup,
+    inherited: boolean,
+  ): boolean {
+    if (seen.has(type.id)) return false;
+    seen.add(type.id);
+    const body = type.childForFieldName('body');
+    if (body && bodyDeclares(body, name, inherited, lookup.declares)) return true;
+    const supertypes = supertypeNames(type);
+    if (supertypes.length === 0) return false;
+    this.typesByName ??= typeDeclarationsByName(this.root);
+    const byName = this.typesByName;
+    return supertypes.some((supertype) =>
+      (byName.get(supertype) ?? []).some((declared) =>
+        this.hasMember(declared, name, seen, lookup, true),
+      ),
+    );
+  }
+}

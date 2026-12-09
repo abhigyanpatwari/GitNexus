@@ -1052,6 +1052,21 @@ class Foreign {
     assert.deepEqual(ingestionRoutes(filesFor(foreign)), []);
   });
 
+  // `Other.RequestMapping` names the annotation type nested in `Other`, which javac binds it to,
+  // and not Spring's: it supplies no class prefix to a method path that is written out.
+  it('does not read an annotation qualified by another type as the class prefix', async () => {
+    const files = filesFor(`class Other {
+  @Target(ElementType.TYPE) @Retention(RetentionPolicy.RUNTIME)
+  @interface RequestMapping { String value(); }
+}
+@RestController @Other.RequestMapping("/foreign")
+class Foreign {
+  @GetMapping("/literal") public void literal() {}
+}`);
+    assert.deepEqual(ingestionRoutes(files), ['GET /literal']);
+    assert.deepEqual(await groupProviders(files), ['GET /literal']);
+  });
+
   it('folds every positional and named mapping array element', () => {
     assert.deepEqual(
       ingestionRoutes(filesFor(annotated)).filter((route) => route !== 'GET /api'),
@@ -1179,6 +1194,17 @@ class Foreign {
   interface Client { @GetMapping("/books") String books(); }
 }`);
     assert.deepEqual(await groupConsumers(files), []);
+  });
+
+  it('declines Spring MVC consumers for a FeignClient annotation nested in another type', async () => {
+    const files = filesFor(`class Other {
+  @Target(ElementType.TYPE) @Retention(RetentionPolicy.RUNTIME)
+  @interface FeignClient { String name(); String path(); }
+}
+@Other.FeignClient(name = "local", path = "/client")
+interface Client { @GetMapping("/books") String books(); }`);
+    assert.deepEqual(await groupConsumers(files), []);
+    assert.deepEqual(await groupProviders(files), []);
   });
 
   it('keeps an anonymous object’s method out of the controller', async () => {

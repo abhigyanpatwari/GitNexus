@@ -1,0 +1,430 @@
+/**
+ * Which declaration an annotation name binds to decides whether the Spring route extractors read
+ * it. One resolver answers that question for every annotation they recognise: the class-level and
+ * method-level mapping annotations, `@RestController`, `@Controller` and `@FeignClient`, and the
+ * check that a type may carry a composed mapping.
+ *
+ * javac 21 is the judge of the binding: every row below was compiled with stand-in annotation
+ * types in the packages the Spring annotations live in (and in a package named `foreign`), and the
+ * annotations of the declaration read by reflection. A row marked `spring` bound the annotation to
+ * the stand-in of the Spring package; a row marked `other` bound it to another type. What a
+ * mapping then serves rests on Spring's documented rules (a class-level mapping is the prefix of
+ * its handlers, a `@FeignClient` interface is a client and not a controller, a controller
+ * inherits the mappings of its interfaces); no Spring jar was run here.
+ */
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import Parser from 'tree-sitter';
+import Java from 'tree-sitter-java';
+import { compareCodeUnits } from '../../../compare.mjs';
+import { JAVA_HTTP_PLUGIN } from '../../../../../dist/core/group/extractors/http-patterns/java.js';
+import type { HttpDetection } from '../../../../../dist/core/group/extractors/http-patterns/types.js';
+import {
+  extractSpringRoutes,
+  extractSpringTypes,
+} from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
+import {
+  expandJavaWildcardStaticImports,
+  extractJavaModuleConstants,
+  foldJavaOperands,
+} from '../../../../../dist/core/ingestion/route-extractors/java-const-resolver.js';
+import { normalizeExtractedRoutePath } from '../../../../../dist/core/ingestion/route-extractors/route-path.js';
+import { resolveInheritedSpringRoutes } from '../../../../../dist/core/ingestion/route-extractors/spring-shared.js';
+import { runProjectScan } from '../../../../../test/helpers/run-project-scan.js';
+
+// rows:begin
+const WEB = 'org.springframework.web.bind.annotation';
+const SERVICE = 'org.springframework.web.service.annotation';
+const GET = `@${WEB}.GetMapping("/x")`;
+
+/** A stand-in annotation type that accepts every argument the rows pass. */
+const localType = (name: string): string =>
+  `@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) @interface ${name} { String[] value() default {}; String name() default ""; String path() default ""; org.springframework.web.bind.annotation.RequestMethod[] method() default {}; }`;
+
+interface Kind {
+  /** What the row exercises; the simple name of the annotation is `name`. */
+  title: string;
+  name: string;
+  pkg: string;
+  /** The annotation spelled with its arguments. */
+  args: string;
+  /** The class the probe reads, and where the annotation under test sits in it. */
+  declare: (annotation: string, members: string) => string;
+  /** Declarations the row needs beside the annotated one. */
+  support?: string;
+  /** Whether a member type of the annotated class itself is in scope for the annotation. */
+  ownMembersInScope: boolean;
+  expectSpring: string[];
+  expectOther: string[];
+  inheritance?: boolean;
+  role?: 'provider' | 'consumer';
+  /** The package of the annotation is unknown to the extractor, which cannot tell another one. */
+  aliasOfUnknownPackage?: boolean;
+}
+
+const CONTRACT = `interface Contract { ${GET} Object m(); }`;
+const IMPL_BODY = 'public Object m() { return null; }';
+
+/** A method-level mapping annotation on a handler of a controller. */
+const methodMapping = (name: string, args: string, expectSpring: string[]): Kind => ({
+  title: `${name} on a method`,
+  name,
+  pkg: WEB,
+  args,
+  declare: (annotation, members) =>
+    `@${WEB}.RestController class Ctl { ${members} ${annotation} void m() {} }`,
+  ownMembersInScope: true,
+  expectSpring,
+  expectOther: [],
+});
+
+const METHOD_MAPPINGS: Kind[] = [
+  methodMapping('GetMapping', '("/x")', ['GET /x']),
+  methodMapping('PostMapping', '("/x")', ['POST /x']),
+  methodMapping('PutMapping', '("/x")', ['PUT /x']),
+  methodMapping('DeleteMapping', '("/x")', ['DELETE /x']),
+  methodMapping('PatchMapping', '("/x")', ['PATCH /x']),
+  methodMapping('RequestMapping', `(value = "/x", method = ${WEB}.RequestMethod.GET)`, ['GET /x']),
+];
+
+const KINDS: Kind[] = [
+  {
+    title: 'RequestMapping',
+    name: 'RequestMapping',
+    pkg: WEB,
+    args: '("/api")',
+    declare: (annotation, members) =>
+      `@${WEB}.RestController ${annotation} class Ctl { ${members} ${GET} void m() {} }`,
+    ownMembersInScope: false,
+    expectSpring: ['GET /api/x'],
+    expectOther: ['GET /x'],
+  },
+  ...METHOD_MAPPINGS,
+  {
+    title: 'RestController',
+    name: 'RestController',
+    pkg: WEB,
+    args: '',
+    declare: (annotation, members) =>
+      `${annotation} class Impl implements Contract { ${members} ${IMPL_BODY} }`,
+    support: CONTRACT,
+    ownMembersInScope: false,
+    expectSpring: ['GET /x'],
+    expectOther: [],
+    inheritance: true,
+  },
+  {
+    title: 'Controller',
+    name: 'Controller',
+    pkg: 'org.springframework.stereotype',
+    args: '',
+    declare: (annotation, members) =>
+      `${annotation} class Impl implements Contract { ${members} ${IMPL_BODY} }`,
+    support: CONTRACT,
+    ownMembersInScope: false,
+    expectSpring: ['GET /x'],
+    expectOther: [],
+    inheritance: true,
+  },
+  {
+    title: 'FeignClient',
+    name: 'FeignClient',
+    pkg: 'org.springframework.cloud.openfeign',
+    args: '(name = "n", path = "/c")',
+    declare: (annotation, members) =>
+      `${annotation} interface Ctl { ${members} @${WEB}.GetMapping("/books") String books(); }`,
+    ownMembersInScope: false,
+    expectSpring: ['GET /c/books'],
+    expectOther: [],
+    role: 'consumer',
+  },
+  {
+    title: 'RequestLine',
+    name: 'RequestLine',
+    pkg: 'feign',
+    args: '("POST /u")',
+    declare: (annotation, members) => `interface Ctl { ${members} ${annotation} Object u(); }`,
+    ownMembersInScope: true,
+    expectSpring: ['POST /u'],
+    expectOther: [],
+    role: 'consumer',
+  },
+  {
+    title: 'GetExchange',
+    name: 'GetExchange',
+    pkg: SERVICE,
+    args: '("/u")',
+    declare: (annotation, members) => `interface Ctl { ${members} ${annotation} Object u(); }`,
+    ownMembersInScope: true,
+    expectSpring: ['GET /u'],
+    expectOther: [],
+    role: 'consumer',
+  },
+  {
+    title: 'HttpExchange',
+    name: 'HttpExchange',
+    pkg: SERVICE,
+    args: '("/p")',
+    declare: (annotation, members) =>
+      `${annotation} interface Ctl { ${members} @${SERVICE}.GetExchange("/u") Object u(); }`,
+    ownMembersInScope: false,
+    expectSpring: ['GET /p/u'],
+    expectOther: ['GET /u'],
+    role: 'consumer',
+  },
+  {
+    // A vendor alias of RequestMapping is not provably Spring's, so an empty constant path is
+    // folded only while every other annotation of the type is known not to compose a mapping.
+    title: 'RestController beside a vendor mapping',
+    name: 'RestController',
+    pkg: WEB,
+    args: '',
+    declare: (annotation, members) =>
+      `@com.win.WinRequestMapping("/api") ${annotation} class Ctl { ${members} static final String EMPTY = ""; @${WEB}.GetMapping(EMPTY) void m() {} }`,
+    ownMembersInScope: false,
+    expectSpring: ['GET /api'],
+    expectOther: [],
+  },
+  {
+    // A registered vendor alias is not declared in the file: only a type the file declares, or a
+    // qualifier that is one, shows that the name is another type. Another package cannot be told.
+    title: 'WinRequestMapping (vendor alias)',
+    name: 'WinRequestMapping',
+    pkg: 'com.win',
+    args: '("/api")',
+    declare: (annotation, members) =>
+      `@${WEB}.RestController ${annotation} class Ctl { ${members} ${GET} void m() {} }`,
+    ownMembersInScope: false,
+    expectSpring: ['GET /api/x'],
+    expectOther: ['GET /x'],
+    aliasOfUnknownPackage: true,
+  },
+];
+
+interface Spelling {
+  label: string;
+  imports: (kind: Kind) => string;
+  /** Top-level declarations before the annotated one. */
+  before: (kind: Kind) => string;
+  /** How the annotation name is written. */
+  spell: (kind: Kind) => string;
+  /** A wrapper around the annotated declaration, and the prefix of its binary name. */
+  wrap?: { open: string; probe: string };
+  /** A member type declared in the annotated class itself. */
+  own?: (kind: Kind) => string;
+  /** The name binds to a type of another package, which only a known package can rule out. */
+  otherPackage?: boolean;
+  /** Which declaration javac binds the name to. */
+  binds: (kind: Kind) => 'spring' | 'other';
+}
+
+const none = (): string => '';
+const single = (kind: Kind): string => `import ${kind.pkg}.${kind.name};`;
+
+const SPELLINGS: Spelling[] = [
+  {
+    label: 'an unqualified name with the single-type import',
+    imports: single,
+    before: none,
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+  },
+  {
+    label: 'an unqualified name with the on-demand import',
+    imports: (kind) => `import ${kind.pkg}.*;`,
+    before: none,
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a fully qualified name',
+    imports: none,
+    before: none,
+    spell: (kind) => `${kind.pkg}.${kind.name}`,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a single-type import beside an on-demand import of another package',
+    imports: (kind) => `import foreign.*; ${single(kind)}`,
+    before: none,
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a type nested in the enclosing type, beside the Spring import',
+    imports: single,
+    before: none,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer { MEMBER', probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
+    label: 'a type nested in the annotated class itself',
+    imports: single,
+    before: none,
+    spell: (kind) => kind.name,
+    own: (kind) => localType(kind.name),
+    binds: (kind) => (kind.ownMembersInScope ? 'other' : 'spring'),
+  },
+  {
+    label: 'a type inherited by the enclosing type',
+    imports: single,
+    before: (kind) => `class Base { ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer extends Base {', probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
+    label: 'a top-level type of the file beside the on-demand import',
+    imports: (kind) => `import ${kind.pkg}.*;`,
+    before: (kind) => localType(kind.name),
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    label: 'a name qualified by a type of the file',
+    imports: single,
+    before: (kind) => `class Holder { ${localType(kind.name)} }`,
+    spell: (kind) => `Holder.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    label: 'a name qualified by another package',
+    otherPackage: true,
+    imports: none,
+    before: none,
+    spell: (kind) => `foreign.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    label: 'a single-type import of a type of another package',
+    otherPackage: true,
+    imports: (kind) => `import foreign.${kind.name};`,
+    before: none,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    label: 'a static import of a member type',
+    otherPackage: true,
+    imports: (kind) => `import static foreign.Holder.${kind.name};`,
+    before: none,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+];
+
+interface Row {
+  label: string;
+  kind: Kind;
+  source: string;
+  /** The binary name of the class the probe reads. */
+  probe: string;
+  binds: 'spring' | 'other';
+}
+
+const probeClass = (kind: Kind): string => (kind.inheritance ? 'Impl' : 'Ctl');
+
+function buildRow(kind: Kind, spelling: Spelling): Row {
+  const annotation = `@${spelling.spell(kind)}${kind.args}`;
+  const declared = kind.declare(annotation, spelling.own?.(kind) ?? '');
+  const wrapped = spelling.wrap
+    ? `${spelling.wrap.open.replace('MEMBER', localType(kind.name))} ${declared} }`
+    : declared;
+  const source = [spelling.imports(kind), spelling.before(kind), wrapped, kind.support ?? '']
+    .filter(Boolean)
+    .join('\n');
+  return {
+    label: `${kind.title}: ${spelling.label}`,
+    kind,
+    source,
+    probe: `${spelling.wrap?.probe ?? ''}${probeClass(kind)}`,
+    binds: spelling.binds(kind),
+  };
+}
+
+const ROWS: Row[] = KINDS.flatMap((kind) =>
+  SPELLINGS.filter((spelling) => !(kind.aliasOfUnknownPackage && spelling.otherPackage)).map(
+    (spelling) => buildRow(kind, spelling),
+  ),
+);
+// rows:end
+
+function parse(source: string): Parser.Tree {
+  const parser = new Parser();
+  parser.setLanguage(Java);
+  return parser.parse(source);
+}
+
+const sorted = (items: string[]): string[] => [...items].sort(compareCodeUnits);
+
+/** The routes the ingestion extractor publishes, with an operand folded against the file's constants. */
+function ingestionProviders(source: string): string[] {
+  const tree = parse(source);
+  const repo = new Map([['Row.java', extractJavaModuleConstants(tree)]]);
+  for (const [rel, constants] of repo) expandJavaWildcardStaticImports(constants, rel, repo);
+  const routes: string[] = [];
+  for (const route of extractSpringRoutes(tree, 'Row.java')) {
+    const path = route.routePathOperands
+      ? foldJavaOperands('Row.java', route.routePathOperands, repo)
+      : route.routePath;
+    if (path === null || (path === '' && route.emptyPathTarget === 'unresolved')) continue;
+    routes.push(`${route.httpMethod} ${normalizeExtractedRoutePath(path, route.prefix ?? null)}`);
+  }
+  return sorted(routes);
+}
+
+async function groupDetections(source: string, role: HttpDetection['role']): Promise<string[]> {
+  const files = { 'Row.java': source };
+  const context = await JAVA_HTTP_PLUGIN.prepareRepo?.({
+    repoPath: '/repo',
+    files: Object.keys(files),
+    parser: new Parser(),
+    readFile: (rel: string) => files[rel as keyof typeof files] ?? null,
+    parseSource: (p: Parser, text: string) => {
+      p.setLanguage(Java);
+      return p.parse(text);
+    },
+  });
+  return sorted(
+    JAVA_HTTP_PLUGIN.scan(parse(source), context, 'Row.java')
+      .filter((detection) => detection.role === role)
+      .map((detection) => `${detection.method} ${detection.path}`),
+  );
+}
+
+function ingestionInherited(source: string): string[] {
+  const types = extractSpringTypes(parse(source), 'Row.java');
+  return sorted(
+    resolveInheritedSpringRoutes(types).map((route) => `${route.method} ${route.path}`),
+  );
+}
+
+function groupInherited(source: string): string[] {
+  const detections = runProjectScan(JAVA_HTTP_PLUGIN, [
+    { filePath: 'Row.java', tree: parse(source) },
+  ]).flatMap((file) => file.detections);
+  return sorted(
+    detections
+      .filter((detection) => detection.role === 'provider')
+      .map((detection) => `${detection.method} ${detection.path}`),
+  );
+}
+
+describe('Spring annotations are read only where the name binds to the framework type', () => {
+  for (const row of ROWS) {
+    const expected = row.binds === 'spring' ? row.kind.expectSpring : row.kind.expectOther;
+    it(`${row.label} (javac: ${row.binds})`, async () => {
+      if (row.kind.inheritance) {
+        assert.deepEqual(ingestionInherited(row.source), expected);
+        assert.deepEqual(groupInherited(row.source), expected);
+      } else if (row.kind.role === 'consumer') {
+        assert.deepEqual(await groupDetections(row.source, 'consumer'), expected);
+        assert.deepEqual(await groupDetections(row.source, 'provider'), []);
+      } else {
+        assert.deepEqual(ingestionProviders(row.source), expected);
+        assert.deepEqual(await groupDetections(row.source, 'provider'), expected);
+      }
+    });
+  }
+});

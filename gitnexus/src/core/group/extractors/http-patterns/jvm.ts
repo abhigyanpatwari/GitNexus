@@ -1,18 +1,30 @@
 import Java from 'tree-sitter-java';
 import {
+  annotationName,
+  CONTROLLER_ANNOTATIONS,
   declarationAnnotations,
   directMethods,
+  hasSpringAnnotation,
   implementedInterfaceNames,
+  mappingHttpMethods,
   springMethodOwner,
   springTypeMappings,
+  typeRequestMethods,
 } from '../../../ingestion/languages/java/spring-route-prefix.js';
+import { springAnnotationBinder } from '../../../ingestion/languages/java/spring-annotation-scope.js';
 
 /** Pair the HTTP scanner's grammar with the provider that reads its declaration nodes. */
 export const springRouteSyntax = {
   language: Java,
+  annotationName,
+  controllerAnnotations: CONTROLLER_ANNOTATIONS,
   declarationAnnotations,
   directMethods,
+  hasSpringAnnotation,
   implementedInterfaceNames,
+  mappingHttpMethods,
+  springAnnotationBinder,
   springMethodOwner,
   springTypeMappings,
+  typeRequestMethods,
 };
