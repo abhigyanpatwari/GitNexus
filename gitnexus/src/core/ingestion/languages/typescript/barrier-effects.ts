@@ -206,20 +206,48 @@ function bindPatternAliases(
       bindPatternAliases(left.childForFieldName('left'), source, operands, aliases);
       break;
     case 'object_pattern':
-      for (const entry of left.namedChildren) {
-        if (entry.type === 'rest_pattern' || entry.type === 'comment') continue;
-        const key = entry.childForFieldName('key');
-        const binding = entry.childForFieldName('value') ?? entry;
-        const shorthand = entry.childForFieldName('left') ?? entry;
-        const property = key ? operands.key(key) : shorthand.text;
-        bindPatternAliases(
-          binding,
-          { binding: source.binding, path: [...source.path, property ?? null] },
-          operands,
-          aliases,
-        );
-      }
+      bindObjectPatternAliases(left, source, operands, aliases);
   }
+}
+
+/** The slot an object pattern entry reads, or null when its name is not a known string. */
+function patternSlot(entry: SyntaxNode, operands: Operands): string | null {
+  const key = entry.childForFieldName('key');
+  const shorthand = entry.childForFieldName('left') ?? entry;
+  return (key ? operands.key(key) : shorthand.text) ?? null;
+}
+
+function bindObjectPatternAliases(
+  pattern: SyntaxNode,
+  source: Target,
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  const entries = pattern.namedChildren.filter((entry) => entry.type !== 'comment');
+  const named = entries.filter((entry) => entry.type !== 'rest_pattern');
+  for (const entry of named) {
+    bindPatternAliases(
+      entry.childForFieldName('value') ?? entry,
+      { binding: source.binding, path: [...source.path, patternSlot(entry, operands)] },
+      operands,
+      aliases,
+    );
+  }
+  // `...rest` is a new object that holds the other slots' values themselves. A slot that
+  // cannot be named stays out of the excluded list, which only widens what is shared.
+  const rest = unwrap(
+    entries.find((entry) => entry.type === 'rest_pattern')?.namedChild(0) ?? null,
+  );
+  if (rest?.type !== 'identifier') return;
+  const copiedExcept = named.map((entry) => patternSlot(entry, operands));
+  aliases.push([
+    operands.resolve(rest),
+    source.binding,
+    {
+      path: source.path,
+      copiedExcept: copiedExcept.filter((slot): slot is string => slot !== null),
+    },
+  ]);
 }
 
 function literalSlot(entry: SyntaxNode, operands: Operands): string | undefined {

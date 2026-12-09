@@ -443,6 +443,16 @@ describe('barrier values observed by the recorder (#4424)', () => {
       'outer.body.host = req.query;',
       warning,
     ],
+    ['const {other, ...rest} = req;', 'rest.body.host = req.query;', warning],
+    ['const {...copy} = req;', 'copy.body.host = req.query;', warning],
+    ['const {body: {...inner}} = req;', 'inner.host = req.query;', safe],
+    ['const {body, ...rest} = req;', 'rest.other.host = req.query;', safe],
+    ['const {other, ...rest} = req;', 'rest.body = {host: req.query};', safe],
+    [
+      'const key = "other"; const {[key]: dynamic, ...rest} = req;',
+      'rest.body.host = req.query;',
+      warning,
+    ],
   ] as const)(
     'checks writes through %s %s when data.host is the source',
     (alias, write, result) => {
