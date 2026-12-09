@@ -373,3 +373,46 @@ public class Reject {
     );
   });
 });
+
+describe('C# public parameterless constructor constraints', () => {
+  const calls = usePersistedMethodCalls({
+    'Cases.cs': `using static Lib.Shelf;
+namespace Lib;
+public static class Shelf {
+    public class Constraint<T> where T : new() { public class Nested {} }
+    public class Choose { public Choose(Constraint<Implicit> x) {} public Choose(object x) {} }
+}
+public class Implicit {}
+public class Defined { public Defined() {} }
+public class Closed { private Closed() {} }
+public class Optional { public Optional(int x = 1) {} }
+public abstract class Abstract {}
+public class Required { public required string Name { get; set; } }
+public class Calls {
+    public object Known(Constraint<Implicit> value) => new Choose(value);
+    public object DefinedBound() => new Constraint<Defined>.Nested();
+    public object PrivateBound() => new Constraint<Closed>.Nested();
+    public object OptionalBound() => new Constraint<Optional>.Nested();
+    public object AbstractBound() => new Constraint<Abstract>.Nested();
+    public object RequiredBound() => new Constraint<Required>.Nested();
+}`,
+  });
+
+  it.each([
+    ['Known#1', 'Constructor:Cases.cs:Choose.Choose#1~Constraint<Implicit>'],
+    ['DefinedBound#0', 'Class:Cases.cs:Nested'],
+  ])('retains the constrained constructor in %s', (method, target) => {
+    expect(calls.targetsOf(`Method:Cases.cs:Calls.${method}`)).toEqual([target]);
+  });
+
+  it.each([
+    ['PrivateBound', 'type argument violates its constraint'],
+    ['OptionalBound', 'type argument violates its constraint'],
+    ['AbstractBound', 'type argument violates its constraint'],
+    ['RequiredBound', 'generic constraints are unverified'],
+  ])('records why the constraint cannot bind in %s', (method, detail) => {
+    const callerId = `Method:Cases.cs:Calls.${method}#0`;
+    expect(calls.targetsOf(callerId)).toEqual([]);
+    expect(calls.outcomes).toContainEqual(expect.objectContaining({ callerId, detail }));
+  });
+});

@@ -26,6 +26,7 @@ export { csharpParameterMode } from './heritage-type-shape.js';
 
 export interface NullableConstraints {
   nominalBounds?: { parameter: string; type: string }[];
+  constructorParameters?: string[];
   valueParameters?: string[];
   referenceParameters?: string[];
   partial?: true;
@@ -70,9 +71,22 @@ function readConstraintClause(
       constraints.referenceParameters ??= [];
       constraints.referenceParameters.push(canonicalName(name.text));
     } else if (includeBounds) {
-      recordNominalBound(constraints, name.text, constraint);
+      recordConstructionBound(constraints, name.text, constraint);
     }
   }
+}
+
+function recordConstructionBound(
+  constraints: NullableConstraints,
+  name: string,
+  constraint: SyntaxNode,
+): void {
+  if (constraint.firstChild?.type !== 'constructor_constraint') {
+    recordNominalBound(constraints, name, constraint);
+    return;
+  }
+  constraints.constructorParameters ??= [];
+  constraints.constructorParameters.push(canonicalName(name));
 }
 
 /** Only a value constraint turns the declaration's T? into System.Nullable<T>. */

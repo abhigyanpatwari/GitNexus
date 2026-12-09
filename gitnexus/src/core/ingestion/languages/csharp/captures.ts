@@ -83,7 +83,7 @@ const CSHARP_CALLABLE_CAPTURE_OPTIONS = {
   },
 } as const;
 
-const simpleTypeConstraints = new Set(['class', 'struct']);
+const simpleTypeConstraints = new Set(['class', 'struct', 'constructor_constraint']);
 const constructionModifiers = new Set([
   'public',
   'private',
@@ -139,6 +139,20 @@ function captureConstructorParameterTypes(
   );
 }
 
+function hasRequiredMember(owner: SyntaxNode): boolean {
+  return (
+    owner
+      .childForFieldName('body')
+      ?.namedChildren.some(
+        (member) =>
+          (member.type === 'field_declaration' || member.type === 'property_declaration') &&
+          member.namedChildren.some(
+            (child) => child.type === 'modifier' && child.text === 'required',
+          ),
+      ) === true
+  );
+}
+
 /** Keep the declaration facts needed at a construction site across worker/cache boundaries. */
 function captureConstructionModifiers(
   grouped: Record<string, Capture>,
@@ -148,6 +162,7 @@ function captureConstructionModifiers(
   const modifiers = owner.namedChildren
     .filter((child) => child.type === 'modifier' && constructionModifiers.has(child.text))
     .map((child) => child.text);
+  if (hasRequiredMember(owner)) modifiers.push('required members');
   if (owner.type === 'enum_declaration') {
     const names = owner
       .childForFieldName('body')

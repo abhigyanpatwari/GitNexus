@@ -943,10 +943,13 @@ class CsharpConstructorNames {
   ): string | undefined {
     if (violatesTypeConstraint(part, index, argument))
       return 'type argument violates its constraint';
-    const bounds = (part.templateConstraints as NullableConstraints | undefined)?.nominalBounds;
-    if (!bounds) return undefined;
+    const constraints = part.templateConstraints as NullableConstraints | undefined;
     const parameter = canonicalName(part.typeParameters?.[index]?.name ?? '');
-    for (const bound of bounds) {
+    if (constraints?.constructorParameters?.includes(parameter)) {
+      const failure = this.defaultConstructorFailure(argument, call);
+      if (failure) return failure;
+    }
+    for (const bound of constraints?.nominalBounds ?? []) {
       if (bound.parameter !== parameter) continue;
       const target = this.constraintTarget(part, bound.type, call);
       const satisfies =
@@ -955,6 +958,39 @@ class CsharpConstructorNames {
       if (!satisfies) return 'type argument violates its constraint';
     }
     return undefined;
+  }
+
+  private defaultConstructorFailure(
+    argument: TypeArgument,
+    call: ConstructorCallSite,
+  ): string | undefined {
+    const parts = argument.declarations;
+    if (!parts) return argument.value ? undefined : 'generic constraints are unverified';
+    if (nonconstructibleType(parts)) return 'type argument violates its constraint';
+    // An inherited required member or a SetsRequiredMembers attribute needs
+    // additional evidence before the public constructor can satisfy new().
+    if (parts.some((part) => this.mayHaveRequiredMembers(part, call)))
+      return 'generic constraints are unverified';
+    if (argument.value) return undefined;
+    const instances = parts
+      .flatMap(call.constructorsOf)
+      .filter((ctor) => !ctor.valueNamespaceRestrictions?.includes('static'));
+    if (
+      !instances.length ||
+      instances.some(
+        (ctor) => ctor.parameterCount === 0 && ctor.valueNamespaceRestrictions?.includes('public'),
+      )
+    )
+      return undefined;
+    return 'type argument violates its constraint';
+  }
+
+  private mayHaveRequiredMembers(part: SymbolDefinition, call: ConstructorCallSite): boolean {
+    if (part.valueNamespaceRestrictions?.includes('required members')) return true;
+    const owners = this.ownersOf(part.filePath);
+    if (owners?.length !== 1) return true;
+    const bases = this.partBases(part, owners[0], call);
+    return !bases.complete || bases.types.some((base) => base.type !== 'Interface');
   }
 
   private constraintTarget(
