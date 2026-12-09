@@ -493,3 +493,93 @@ describe('C# caller type parameters on a constructed receiver', () => {
     },
   );
 });
+
+describe('C# constructed receivers reached through members', () => {
+  const valid = useFixture('csharp-folded-receivers', {
+    'Chain.cs': fixture('FoldedReceiver'),
+    'Paths.cs': fixture('FoldedPaths'),
+  });
+  const negativeSource = fixture('FoldedReceiverRejected');
+  const negativePaths = fixture('FoldedPathsRejected');
+  const invalid = useFixture('csharp-folded-receivers-negative', {
+    'Chain.cs': fixture('FoldedReceiver'),
+    'Paths.cs': fixture('FoldedPaths'),
+    'Rejected.cs': negativeSource,
+    'PathRejected.cs': negativePaths,
+  });
+
+  it.each([
+    ['Chain.cs', 'Self'],
+    ['Chain.cs', 'Parameter'],
+    ['Chain.cs', 'Deep'],
+    ['Chain.cs', 'Qualified'],
+    ['Chain.cs', 'Shadow'],
+    ['Paths.cs', 'Open'],
+    ['Paths.cs', 'Closed'],
+    ['Paths.cs', 'Inherited'],
+    ['Paths.cs', 'Method'],
+    ['Paths.cs', 'Mixed'],
+    ['Paths.cs', 'Argument'],
+  ])('%s %s binds the last member in its declaration scope', (file, caller) => {
+    const calls = getRelationships(valid(), 'CALLS').filter(
+      (edge) =>
+        edge.rel.sourceId.startsWith('Method:' + file + ':Calls.' + caller + '#') &&
+        edge.target === 'Put',
+    );
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual(['Method:' + file + ':Check.Put#1']);
+  });
+
+  it('uses the static property when the value and its type have the same simple name', () => {
+    const calls = getRelationships(invalid(), 'CALLS').filter(
+      (edge) =>
+        edge.rel.sourceId.startsWith('Method:Rejected.cs:Rejected.Shadow#') &&
+        edge.target === 'Put',
+    );
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual(['Method:Chain.cs:Check.Put#1']);
+  });
+
+  it.each([
+    ['Rejected.cs', 'Wrong'],
+    ['Rejected.cs', 'Name'],
+    ['Rejected.cs', 'Mode'],
+    ['Rejected.cs', 'Hidden'],
+    ['Rejected.cs', 'Static'],
+    ['Rejected.cs', 'InstanceMember'],
+    ['Rejected.cs', 'StaticThis'],
+    ['Rejected.cs', 'DifferentShadow'],
+    ['Rejected.cs', 'BadRoot'],
+    ['Rejected.cs', 'Missing'],
+    ['PathRejected.cs', 'Wrong'],
+    ['PathRejected.cs', 'Different'],
+    ['PathRejected.cs', 'Inherited'],
+    ['PathRejected.cs', 'MissingArg'],
+    ['PathRejected.cs', 'BadFactory'],
+  ])('%s %s records a refusal at the outer invocation', (file, caller) => {
+    const result = invalid();
+    const source = file === 'Rejected.cs' ? negativeSource : negativePaths;
+    const startLine =
+      source
+        .split('\n')
+        .findIndex(
+          (line) => line.includes(' ' + caller + '(') || line.includes(' ' + caller + '<'),
+        ) + 1;
+    expect(startLine).toBeGreaterThan(0);
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) =>
+          edge.rel.sourceId.startsWith('Method:' + file + ':Rejected.' + caller + '#') &&
+          edge.target === 'Put',
+      ),
+    ).toEqual([]);
+    expect(result.resolutionOutcomes).toContainEqual(
+      expect.objectContaining({
+        kind: 'suppressed',
+        siteKind: 'call',
+        filePath: file,
+        name: 'Put',
+        reason: expect.any(String),
+        range: expect.objectContaining({ startLine }),
+      }),
+    );
+  });
+});

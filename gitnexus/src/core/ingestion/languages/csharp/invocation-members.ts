@@ -35,6 +35,8 @@ interface Lookup {
   acceptsMethod: (def: SymbolDefinition) => boolean;
 }
 
+type AccessContext = Pick<Lookup, 'site' | 'scopes' | 'hierarchy'>;
+
 type Decision = ReceiverMemberResolution | 'method-group' | undefined;
 
 function refusal(
@@ -57,7 +59,7 @@ export function declaringScope(owner: SymbolDefinition): ScopeId | undefined {
   );
 }
 
-function withinOwner(owner: SymbolDefinition, ctx: Lookup): boolean {
+function withinOwner(owner: SymbolDefinition, ctx: AccessContext): boolean {
   const parts = invocationTypeNames(ctx.scopes)?.parts(owner);
   if (!parts) return false;
   const lexical = new Set([
@@ -70,7 +72,7 @@ function withinOwner(owner: SymbolDefinition, ctx: Lookup): boolean {
   });
 }
 
-function protectedAccess(owner: SymbolDefinition, ctx: Lookup): boolean {
+function protectedAccess(owner: SymbolDefinition, ctx: AccessContext): boolean {
   const caller = findEnclosingClassDef(ctx.site.inScope, ctx.scopes);
   if (!caller) return false;
   const derived = invocationHierarchy(caller, ctx.scopes);
@@ -88,10 +90,10 @@ function accessible(
   return visibleFrom(visibility, owner, ctx);
 }
 
-function visibleFrom(
+export function visibleFrom(
   visibility: string | undefined,
   owner: SymbolDefinition,
-  ctx: Lookup,
+  ctx: AccessContext,
 ): boolean | undefined {
   if (!visibility || visibility === 'public') return true;
   if (withinOwner(owner, ctx)) return true;

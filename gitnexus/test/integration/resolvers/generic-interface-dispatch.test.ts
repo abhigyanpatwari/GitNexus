@@ -189,9 +189,8 @@ describe('C# generic dispatch through a FOLDED receiver (#2912)', () => {
   it("filters a two-hop chain by the LAST hop's instantiation", () => {
     // `this._holder.Validator` — the fold walks two members, and it is the
     // second one's declared spelling that types the receiver.
-    const targets = dispatchTargetFiles(result, 'RunChain', 'Check');
-    expect(targets).toContain('IntValidator.cs');
-    expect(targets).not.toContain('UserValidator.cs');
+    expect(calledFiles(result, 'RunChain', 'Check')).toEqual(['IValidator.cs', 'IntValidator.cs']);
+    expect(dispatchTargetFiles(result, 'RunChain', 'Check')).toEqual(['IntValidator.cs']);
   });
 });
 

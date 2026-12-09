@@ -1,12 +1,8 @@
 import type { ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
-import {
-  findEnclosingClassDef,
-  findReceiverTypeBinding,
-} from '../../scope-resolution/scope/walkers.js';
-import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
-import { typeApplicationArguments } from '../../utils/template-arguments.js';
+import { findReceiverTypeBinding } from '../../scope-resolution/scope/walkers.js';
+import { constructedReceiverAt, type ConstructedReceiver } from './constructed-receiver.js';
 import { matchExtensionArguments, type Fit } from './extension-applicability.js';
 import {
   invocationFacts,
@@ -19,47 +15,20 @@ import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import { declaringScope } from './invocation-members.js';
 import type { ScopedTypeParameter } from './qualified-type-names.js';
 
-interface ConstructedReceiver {
-  scope: ScopeId;
-  arguments: readonly string[];
-  parts: readonly SymbolDefinition[];
-}
-
-function receiverBinding(site: ReferenceSite, scopes: ScopeResolutionIndexes) {
-  const name = site.explicitReceiver?.name;
-  if (!name) return undefined;
-  if (!site.receiverChain) return findReceiverTypeBinding(site.inScope, name, scopes);
-  const chain = decodeReceiverChain(site.receiverChain);
-  if (chain?.baseReceiverName !== 'this' || chain.truncated || chain.steps.length !== 1)
-    return undefined;
-  const field = chain.steps[0];
-  const self = findEnclosingClassDef(site.inScope, scopes);
-  const scope = self && declaringScope(self);
-  return scope && field.kind === 'field'
-    ? findReceiverTypeBinding(scope, field.name, scopes)
-    : undefined;
-}
-
 export function constructedMemberReceiver(
   owner: SymbolDefinition,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ): ConstructedReceiver | null | undefined {
   if (!owner.typeParameters?.length) return undefined;
-  const binding = receiverBinding(site, scopes);
-  if (!binding) return undefined;
-  const raw = binding.declaredSpelling ?? binding.rawName;
-  const args = typeApplicationArguments(raw);
-  if (!args) return undefined;
-  const scope = binding.declaredAtScope;
-  const file = scopes.scopeTree.getScope(scope)?.filePath;
-  const parts = file
-    ? invocationTypeNames(scopes)?.constructedPartsAt(file, scope, raw)
-    : undefined;
-  if (!parts) return undefined;
-  return parts.some((part) => part.nodeId === owner.nodeId)
-    ? { scope, arguments: args, parts }
-    : null;
+  const receiver = constructedReceiverAt(
+    { site, scopes },
+    (parent) =>
+      !parent.parts.some((part) => invocationFacts(part, scopes)?.constraints?.length) ||
+      receiverConstraints(parent, scopes) === 'yes',
+  );
+  if (!receiver) return receiver;
+  return receiver.parts.some((part) => part.nodeId === owner.nodeId) ? receiver : null;
 }
 
 interface KnownTypeArgument {
@@ -145,8 +114,8 @@ function constraintFit(
 
 function receiverConstraints(receiver: ConstructedReceiver, scopes: ScopeResolutionIndexes): Fit {
   const args: KnownTypeArgument[] = [];
-  for (const raw of receiver.arguments) {
-    const type = knownTypeArgument(raw, receiver.scope, scopes);
+  for (const arg of receiver.arguments) {
+    const type = knownTypeArgument(arg.type, arg.scope, scopes);
     if (!type) return 'unknown';
     args.push(type);
   }
@@ -217,10 +186,10 @@ export function constructedParameterFit(
     -1;
   const constraints = receiverConstraints(receiver, scopes);
   if (constraints !== 'yes') return constraints;
-  const type = index < 0 ? formal.type : receiver.arguments[index];
-  const declaration = index < 0 ? declaringScope(owner) : receiver.scope;
+  const type = index < 0 ? formal.type : receiver.arguments[index]?.type;
+  const declaration = index < 0 ? declaringScope(owner) : receiver.arguments[index]?.scope;
   const target = type && declaration ? knownTypeArgument(type, declaration, scopes) : undefined;
-  if (!target || !declaration) return index < 0 ? undefined : 'unknown';
+  if (!type || !target || !declaration) return index < 0 ? undefined : 'unknown';
   const input = args[0];
   const source = input.variable && findReceiverTypeBinding(caller, input.variable, scopes);
   const actualScope = source ? source.declaredAtScope : caller;
