@@ -174,8 +174,12 @@ describe('incremental resolution groups', () => {
       return root;
     }
 
-    const readsOf = async (root: string, changed: string[]): Promise<ReadonlySet<string>> =>
-      (await collectResolutionConfigReads(root, changed)).get('typescript') ?? new Set();
+    // As an array, so `toContain` is a plain list membership check.
+    const listed = (reads: Awaited<ReturnType<typeof collectResolutionConfigReads>>): string[] => [
+      ...(reads.get('typescript') ?? []),
+    ];
+    const readsOf = async (root: string, changed: string[]): Promise<string[]> =>
+      listed(await collectResolutionConfigReads(root, changed));
 
     it('makes the files of the reading providers candidates when a followed file changes', () => {
       const reads = new Map(
@@ -232,7 +236,7 @@ describe('incremental resolution groups', () => {
         });
         const reads = await readsOf(root, ['packages/tsconfig/base.json']);
         expect(reads).toContain('packages/tsconfig/base.json');
-        expect([...reads].filter((file) => file.includes('node_modules'))).toEqual([]);
+        expect(reads.filter((file) => file.includes('node_modules'))).toEqual([]);
       },
     );
 
@@ -243,7 +247,7 @@ describe('incremental resolution groups', () => {
         'node_modules/other': { link: './@acme/tsconfig' },
       });
       // The walk ends, and nothing under node_modules is listed.
-      expect([...(await readsOf(root, ['unrelated.txt']))]).toEqual(['tsconfig.json']);
+      expect(await readsOf(root, ['unrelated.txt'])).toEqual(['tsconfig.json']);
     });
 
     it('lists a followed base under its repository path when the checkout is reached through a link', async () => {
@@ -290,7 +294,7 @@ describe('incremental resolution groups', () => {
         'web/app.ts': 'export const x = 1;',
       });
       const reads = await collectResolutionConfigReads(root, ['settings/base.ts']);
-      expect(reads.get('typescript')).toContain('settings/base.ts');
+      expect(listed(reads)).toContain('settings/base.ts');
       const candidates = collectResolutionConfigReadFiles(
         ['settings/base.ts'],
         ['web/app.ts', 'models/Foo.py'],
@@ -307,7 +311,7 @@ describe('incremental resolution groups', () => {
         'web/app.ts': 'export const x = 1;',
       });
       const reads = await collectResolutionConfigReads(root, ['settings/go.mod']);
-      expect(reads.get('typescript')).toContain('settings/go.mod');
+      expect(listed(reads)).toContain('settings/go.mod');
       const candidates = collectResolutionConfigReadFiles(
         ['settings/go.mod'],
         ['web/app.ts', 'cmd/main.go'],
@@ -323,7 +327,7 @@ describe('incremental resolution groups', () => {
         'web/app.ts': 'export const x = 1;',
       });
       const reads = await collectResolutionConfigReads(root, ['web/app.ts']);
-      expect(reads.get('typescript')).not.toContain('web/app.ts');
+      expect(listed(reads)).not.toContain('web/app.ts');
       expect(collectResolutionConfigReadFiles(['web/app.ts'], ['web/app.ts'], reads)).toEqual(
         new Set(),
       );
