@@ -755,14 +755,14 @@ const NAME_ROWS: NameRow[] = [
   {
     name: 'a lambda parameter hides a constant field',
     members: 'static final String PATH = "/api/field";',
-    body: 'java.util.function.Consumer<String> c = PATH -> restTemplate.getForObject(PATH, String.class);',
+    body: 'java.util.function.Consumer<String> c = PATH -> restTemplate.getForObject(PATH, String.class); c.accept("<argument>");',
     expected: [],
     sent: ['<argument>'],
   },
   {
     name: 'a final local inside a lambda hides a constant field',
     members: 'static final String PATH = "/api/field";',
-    body: 'Runnable r = () -> { final String PATH = "/api/lambda-local"; restTemplate.getForObject(PATH, String.class); };',
+    body: 'Runnable r = () -> { final String PATH = "/api/lambda-local"; restTemplate.getForObject(PATH, String.class); }; r.run();',
     expected: [], // javac sends /api/lambda-local: refused, not guessed
     sent: ['/api/lambda-local'],
   },
@@ -805,7 +805,7 @@ const NAME_ROWS: NameRow[] = [
   {
     name: 'this.x names a final field inside a lambda',
     members: 'final String fieldUrl = "/api/this-field";',
-    body: 'Runnable r = () -> restTemplate.getForObject(this.fieldUrl, String.class);',
+    body: 'Runnable r = () -> restTemplate.getForObject(this.fieldUrl, String.class); r.run();',
     expected: ['http::GET::/api/this-field'],
     sent: ['/api/this-field'],
   },
