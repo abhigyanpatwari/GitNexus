@@ -716,6 +716,9 @@ describe('barrier values observed by the recorder (#4424)', () => {
   it.each([
     ['a member assignment', 'o.d = data;', 'o.d', warning],
     ['a member assignment of another member', 'o.d = req.other;', 'o.d', safe],
+    // `writeValue` is a global of the function: nothing in it defines the binding.
+    ['a store into a global', 'writeValue.d = data;', 'writeValue.d', warning],
+    ['a store of another member into a global', 'writeValue.d = req.other;', 'writeValue.d', safe],
     ['a deep member assignment', 'const deep = { a: {} }; deep.a.d = data;', 'deep.a.d', warning],
     ['a computed member assignment', 'o[key] = data;', 'o.host', warning],
     ['a conditional member assignment', 'o.d = flag ? req.other : data;', 'o.d', warning],

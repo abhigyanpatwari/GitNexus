@@ -9,6 +9,8 @@ function useKey(block: number, stmt: number, binding: number): string {
 interface AliasOrigins {
   definitions: Map<string, Set<string>>;
   sources: Map<string, AliasSource[]>;
+  /** Stores into each binding, which also apply to a binding that nothing in the function defines. */
+  stores: Map<number, AliasSource[]>;
   values: Map<string, ValueOrigins | undefined>;
 }
 
@@ -62,7 +64,12 @@ function aliasOrigins(cfg: FunctionCfg, defUse: FunctionDefUse): AliasOrigins {
   const cached = originsByDefUse.get(defUse);
   if (cached) return cached;
   const stores = storedSources(cfg);
-  const origins: AliasOrigins = { definitions: new Map(), sources: new Map(), values: new Map() };
+  const origins: AliasOrigins = {
+    definitions: new Map(),
+    sources: new Map(),
+    stores,
+    values: new Map(),
+  };
   for (const { bindingIdx, def, use } of defUse.facts) {
     const target = useKey(use.blockIndex, use.stmtIndex, bindingIdx);
     const version = useKey(def.blockIndex, def.stmtIndex, bindingIdx);
@@ -117,6 +124,20 @@ function copiedValues(source: AliasSource, path: BarrierPath): BarrierPath[] {
   return [...holding, ...inside];
 }
 
+/**
+ * A binding that nothing in the function defines (a global, an import, a captured
+ * variable) has one value for all its uses.
+ */
+function externalVersion(use: string): string {
+  return `external:${use.slice(use.lastIndexOf(':') + 1)}`;
+}
+
+function externalSources(origins: AliasOrigins, version: string): AliasSource[] {
+  return version.startsWith('external:')
+    ? (origins.stores.get(Number(version.slice('external:'.length))) ?? [])
+    : [];
+}
+
 function traceValue(
   origins: AliasOrigins,
   use: string,
@@ -132,11 +153,11 @@ function traceValue(
     // prevents suppression when such a walk exceeds the per-value budget.
     if (ref.path.length > 64 || seen.size >= 1024) return undefined;
     seen.add(key);
-    for (const def of origins.definitions.get(ref.use) ?? []) {
+    for (const def of origins.definitions.get(ref.use) ?? [externalVersion(ref.use)]) {
       const paths = values.get(def) ?? [];
       paths.push(ref.path);
       values.set(def, paths);
-      for (const source of origins.sources.get(def) ?? []) {
+      for (const source of origins.sources.get(def) ?? externalSources(origins, def)) {
         for (const path of copiedValues(source, ref.path)) stack.push({ use: source.use, path });
       }
     }
