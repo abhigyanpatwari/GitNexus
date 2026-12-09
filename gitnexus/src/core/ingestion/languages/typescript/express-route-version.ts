@@ -67,7 +67,7 @@ function comparatorInterval(op: string, p: number[]): Interval {
 function setRangeInterval(set: string): Interval | null {
   const tokens = set
     .trim()
-    .replace(/([<>=~^]+)\s+/g, '$1')
+    .replace(/([<>=~^])\s+/g, '$1')
     .split(/\s+/);
   const comparators =
     tokens.length === 3 && tokens[1] === '-' ? [`>=${tokens[0]}`, `<=${tokens[2]}`] : tokens;
