@@ -52,6 +52,7 @@ import {
   type WorkspacePackageOptions,
 } from './workspace-packages.js';
 import { tsElementType, validateTsIndexElement } from './index-operand.js';
+import { resolveIndexedInvocation } from './indexed-invocations.js';
 import { indexTsSignatures } from './index-signatures.js';
 import { typescriptArityCompatibility, typescriptMergeBindings, resolveTsTarget } from './index.js';
 import {
@@ -133,7 +134,8 @@ const typescriptScopeResolver: ScopeResolver = {
   isGlobalNameFallbackPlausible: projectNameFallback,
   selectReceiverTypeOwner: representativeUnionOwner,
   interfaceMembersAreTypeOnly: true,
-  resolveReceiverMember: resolveTsMemberArguments,
+  resolveReceiverMember: (...args) =>
+    resolveIndexedInvocation(...args) ?? resolveTsMemberArguments?.(...args),
   receiverMemberLookupCoversAllCalls: true,
   receiverCallSite: tsReceiverCallSite,
   callResultAssignmentApplies: tsCallResultAssignmentApplies,

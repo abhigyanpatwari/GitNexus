@@ -26,7 +26,11 @@
  * immediate side-channel collection. Performs no I/O.
  */
 
-import { recordCommonJsModuleKind, recordConditionalEsmExports } from './module-kind.js';
+import {
+  recordCommonJsModuleKind,
+  recordConditionalEsmExports,
+  recordIndexedInvocationFacts,
+} from './module-kind.js';
 import { enumConstants, type EnumValues } from './enum-arguments.js';
 import {
   recordEnumIndexKeys,
@@ -64,6 +68,11 @@ import {
 } from './identifiers.js';
 import { defaultFactoryResult } from './default-factory.js';
 import { unboundCallableName } from './unbound-callables.js';
+import {
+  recordIndexedInvocation,
+  recordIndexedInvocationMember,
+  type IndexedInvocations,
+} from './indexed-invocations.js';
 import { computeTsArityMetadata } from './arity-metadata.js';
 import { isArrayMethodCallbackArrow } from './array-callback.js';
 import {
@@ -768,6 +777,7 @@ export function emitTsScopeCaptures(
   let callArguments: CallEvidence | undefined;
   let enumValues: EnumValues | undefined;
   let indexSignatures: IndexSignatures | undefined;
+  const indexedInvocations: IndexedInvocations = { calls: {}, members: {} };
   const indexOperand = createTsIndexOperandClassifier(sourceMeta?.scriptLanguage);
   // The operand classified here is the stronger evidence: it is checked against the
   // container later. Where it says nothing, a provider that embeds this grammar may
@@ -788,6 +798,7 @@ export function emitTsScopeCaptures(
     }
     if (Object.keys(grouped).length === 0 || !classifyMemberAccess(grouped, groupedNodes)) continue;
     indexSignatures = recordIndexSignature(groupedNodes, indexSignatures);
+    recordIndexedInvocationMember(indexedInvocations, groupedNodes);
     const enumeration = groupedNodes['@declaration.enum'];
     if (enumeration) {
       const values = enumConstants(enumeration);
@@ -1142,6 +1153,7 @@ export function emitTsScopeCaptures(
           String(args.length),
         );
 
+        recordIndexedInvocation(indexedInvocations, callNode, grouped[callAnchor.name].range, args);
         const argTypes = args.map((arg) => inferArgType(arg));
         if (args.length && callNode.type === 'call_expression') {
           const evidence = args.map((arg) => argumentEvidence(arg, inferArgType));
@@ -1344,6 +1356,7 @@ export function emitTsScopeCaptures(
     enumValues,
     indexSignatures,
   );
+  recordIndexedInvocationFacts(filePath, indexedInvocations);
   synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);

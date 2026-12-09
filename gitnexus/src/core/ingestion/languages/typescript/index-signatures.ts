@@ -6,6 +6,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
 import { resolveTsTarget } from './import-target.js';
+import { indexedInvocationFiles, registerIndexedInvocations } from './indexed-invocations.js';
 import { declarationScope } from './module-kind.js';
 
 export type IndexKeyType = 'number' | 'string' | 'symbol';
@@ -316,11 +317,11 @@ export function indexTsSignatures(
   indexes: ScopeResolutionIndexes,
 ): void {
   const signatures = files.flatMap(declaredSignatures);
-  if (!signatures.length) return;
-  const merged = countDeclarations(
-    files,
-    new Set(signatures.flatMap(({ def }) => simpleName(def) ?? [])),
-  );
+  const names = new Set(signatures.flatMap(({ def }) => simpleName(def) ?? []));
+  const invocations = indexedInvocationFiles(files, names);
+  if (!names.size) return;
+  const merged = countDeclarations(files, names);
+  if (invocations) registerIndexedInvocations(indexes.scopeTree, invocations, merged);
   const byId = new Map<string, DeclaredSignature>();
   for (const signature of signatures) {
     if (!merged.has(signature.def.nodeId)) byId.set(signature.def.nodeId, signature);
