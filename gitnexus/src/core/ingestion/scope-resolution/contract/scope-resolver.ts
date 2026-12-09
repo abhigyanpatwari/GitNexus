@@ -311,6 +311,7 @@ import { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js'
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ConversionRankFn } from '../passes/overload-narrowing.js';
 import type { HeritageTypeArgumentSink } from '../utils/generic-instantiation.js';
+import type { TypeReferenceSuppressionReason } from '../resolution-outcome.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
 
 /** A LinearizeStrategy receives the full ancestor map so C3-style
@@ -341,6 +342,15 @@ export interface UnionReceiver {
   readonly arms: readonly SymbolDefinition[];
   readonly acceptsMember: (member: SymbolDefinition) => boolean;
 }
+
+/** Authoritative binding or refusal for a provider-owned type-reference site. */
+export type TypeReferenceBinding =
+  | { readonly definition: SymbolDefinition }
+  | {
+      readonly reason: TypeReferenceSuppressionReason;
+      readonly detail: string;
+      readonly candidateIds?: readonly string[];
+    };
 
 export type ReceiverMemberResolution =
   | { readonly kind: 'resolved'; readonly definition: SymbolDefinition }
@@ -917,6 +927,14 @@ export interface ScopeResolver {
     },
   ) => void;
 
+  /** Bind selected type references after workspace scopes and imports are finalized.
+   * Other sites continue through the ordinary type registry. */
+  readonly bindTypeReferences?: (
+    files: readonly ParsedFile[],
+    scopes: ScopeResolutionIndexes,
+    resolutionConfig: unknown,
+  ) => ReadonlyMap<ReferenceSite, TypeReferenceBinding>;
+
   /**
    * Recognize a `super(...)`-style receiver text. Python returns
    * `/^super\s*\(/.test(t)`. Java returns `t === 'super'`. C++ may
@@ -1316,6 +1334,16 @@ export interface ScopeResolver {
    * Swift — opt in.
    */
   readonly constructorCallTargetsClass?: boolean;
+
+  /** A bare constructor's selected type may come from a file-wide import or local binding.
+   * Return false only when the declaration is provably invisible at this site. */
+  readonly isBareConstructorCandidatePlausible?: (ctx: {
+    readonly callerParsed: ParsedFile;
+    readonly candidate: SymbolDefinition;
+    readonly workspaceParsedFiles: readonly ParsedFile[];
+    readonly site: ReferenceSite;
+    readonly resolutionConfig?: unknown;
+  }) => boolean;
 
   /**
    * Resolve a written constructor path in the caller's lexical scope and compilation.
