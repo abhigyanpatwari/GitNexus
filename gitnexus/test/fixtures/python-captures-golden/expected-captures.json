@@ -928,8 +928,8 @@
     "digest": "a24c916b3772d7d249fb0f54c501f9c302e3efe31fbf29fe87ea3ce4eef3d48e"
   },
   "python-union-receiver/keywords.py": {
-    "captureGroups": 358,
-    "digest": "7f94c06bafa8df4925b80bb512a80967d7aff5c67aac57491ccfe1ed9040da9c"
+    "captureGroups": 390,
+    "digest": "d5308c1b301475c6076d7c4b717190c597c0b91628a11dd88115f11f0c00e53f"
   },
   "python-union-receiver/servers.py": {
     "captureGroups": 31,

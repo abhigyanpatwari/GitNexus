@@ -73,3 +73,13 @@ def binds_23(x: A | B): return x.m10(1, key=2)
 def refused_30(x: A | B): return x.m10()
 def refused_31(x: A | B): return x.m10(1)
 def refused_32(x: A | B): return x.m10(1, 2)
+
+
+# Chained calls start at the same position; each member keeps its own arguments.
+class Chain:
+    def first(self, *, k): return self
+    def second(self, *, z): return self
+class ChainA(Chain): pass
+class ChainB(Chain): pass
+def binds_chain(x: ChainA | ChainB): return x.first(k=1).second(z=2)
+def refused_chain(x: ChainA | ChainB): return x.first(z=1).second(k=2)

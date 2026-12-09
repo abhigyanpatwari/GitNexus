@@ -34,6 +34,8 @@ const CALLS = [
   '1, key=2',
   'c=1, d=2, e=3, x=4',
   '1, 2, d=4',
+  'k=1',
+  '1, k=2',
 ];
 
 // The calls that python3.13 `inspect.signature(m).bind(...)` accepts for
@@ -45,6 +47,7 @@ const BINDS: Record<string, readonly string[]> = {
   'a, b=1': ['1', '1, 2', 'a=1', '1, b=2', 'a=1, b=2', 'b=2, a=1'],
   'a, /, b=1': ['1', '1, 2', '1, b=2'],
   'a, /': ['1'],
+  'a, /, **kw': ['1', '1, a=2', '1, b=2', '1, flag=2', '1, key=2', '1, k=2'],
   '*args': ['', '1', '1, 2', '1, 2, 3'],
   '**kw': [
     '',
@@ -60,6 +63,7 @@ const BINDS: Record<string, readonly string[]> = {
     'c=3, d=4',
     'key=1',
     'c=1, d=2, e=3, x=4',
+    'k=1',
   ],
   '*, mode': ['mode=1'],
   '*, mode=0': ['', 'mode=1'],
@@ -67,6 +71,36 @@ const BINDS: Record<string, readonly string[]> = {
   'a, b, /, c, *, d, e=1': ['1, 2, c=3, d=4'],
   '*args, key': ['key=1', '1, key=2'],
   'a=1, /, b=2': ['', '1', '1, 2', 'b=2', '1, b=2'],
+  'a: int, b: str = "x"': ['1', '1, 2', 'a=1', '1, b=2', 'a=1, b=2', 'b=2, a=1'],
+  '*args: int, **kw: str': [
+    '',
+    '1',
+    '1, 2',
+    '1, 2, 3',
+    'a=1',
+    'b=2',
+    'mode=1',
+    'flag=1',
+    '1, a=2',
+    '1, b=2',
+    'a=1, b=2',
+    'b=2, a=1',
+    'x=1',
+    '1, flag=2',
+    '1, 2, 3, flag=1, z=2',
+    'a=1, flag=2',
+    'a=1, mode=2',
+    '1, 2, c=3, d=4',
+    'c=3, d=4',
+    'key=1',
+    '1, key=2',
+    'c=1, d=2, e=3, x=4',
+    '1, 2, d=4',
+    'k=1',
+    '1, k=2',
+  ],
+  '*, k: int': ['k=1'],
+  'a: int = 1, /, *, k: int = 2': ['', '1', 'k=1', '1, k=2'],
 };
 
 function binds(parameters: string, args: string): boolean | undefined {

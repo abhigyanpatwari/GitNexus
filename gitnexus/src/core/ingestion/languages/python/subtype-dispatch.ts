@@ -1,4 +1,4 @@
-import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { registerInferredMethodResult } from '../../scope-resolution/passes/inferred-method-results.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -140,14 +140,18 @@ function recordFor<T>(files: Map<string, Map<string, T>>, filePath: string, key:
   entries.set(key, value);
 }
 
-/** Record a call that passes keyword arguments, for the union receiver's argument binding. */
+/**
+ * Record a member call that passes keyword arguments, for the union receiver's
+ * argument binding. It is keyed by the member name, not by the call: chained
+ * calls such as `x.a(k=1).b(z=2)` start at the same position.
+ */
 export function recordPythonKeywordCall(
   filePath: string,
-  callNode: SyntaxNode,
+  selector: SyntaxNode,
   shape: PythonCallShape,
   mapLine?: LineMapper,
 ): void {
-  const [line, column] = nodePosition(callNode, mapLine);
+  const [line, column] = nodePosition(selector, mapLine);
   recordFor(keywordCallsByFile, filePath, positionKey(line, column), shape);
 }
 
@@ -446,19 +450,20 @@ export function pythonSubtypeCallPositionalCount(
  */
 export function pythonCallBindsToMember(
   callerFilePath: string,
-  callsite: { readonly atRange: { readonly startLine: number; readonly startCol: number } },
+  site: Pick<ReferenceSite, 'nameRange'>,
   candidate: SymbolDefinition,
 ): 'compatible' | 'incompatible' | 'unknown' {
-  const key = positionKey(callsite.atRange.startLine, callsite.atRange.startCol);
-  const positional = simplePositionalCallsByFile.get(callerFilePath)?.get(key);
+  const at = site.nameRange;
+  const declaredAt = definitionIdPosition(candidate.nodeId, candidate.filePath);
+  if (at === undefined || declaredAt === undefined) return 'unknown';
+  const key = positionKey(at.startLine, at.startCol);
+  const positional = memberPositionalCallsByFile.get(callerFilePath)?.get(key);
   const call =
     keywordCallsByFile.get(callerFilePath)?.get(key) ??
     (positional === undefined ? undefined : { positional, keywords: [] });
-  const at = definitionIdPosition(candidate.nodeId, candidate.filePath);
-  const signature =
-    at === undefined
-      ? undefined
-      : signaturesByFile.get(candidate.filePath)?.get(positionKey(at.line, at.column));
+  const signature = signaturesByFile
+    .get(candidate.filePath)
+    ?.get(positionKey(declaredAt.line, declaredAt.column));
   if (call === undefined || signature === undefined) return 'unknown';
   return pythonCallBinds(signature, call) ? 'compatible' : 'incompatible';
 }

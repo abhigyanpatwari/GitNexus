@@ -3126,6 +3126,17 @@ describe('Python union receiver resolution', () => {
     expect(refused.filter((targets) => targets.length === 0)).toHaveLength(33);
   });
 
+  // python3.13: `x.first(k=1)` binds and `x.first(z=1)` raises TypeError, whatever
+  // the call chained after it passes.
+  it('keeps the keywords of each call in a chain apart', () => {
+    const first = (name: string) =>
+      callsFrom(name)
+        .map((c) => c.rel.targetId)
+        .filter((id) => id.includes('Chain.first'));
+    expect(first('binds_chain')).toHaveLength(1);
+    expect(first('refused_chain')).toEqual([]);
+  });
+
   it('leaves the call unbound when the arms reach different declarations', () => {
     expect(callsFrom('param_different_owners')).toEqual([]);
   });

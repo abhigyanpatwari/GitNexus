@@ -59,6 +59,11 @@ const tooManySite = {
   atRange: { startLine: 9, startCol: 15, endLine: 9, endCol: 40 },
 };
 
+/** The member name `target` sits at column 20 of a caller line. */
+const nameSite = (line: number) => ({
+  nameRange: { startLine: line, startCol: 20, endLine: line, endCol: 26 },
+});
+
 describe('Python missing-member subtype argument shapes', () => {
   it('preserves simple positional compatibility across capture snapshot restore', () => {
     const captures = emitPythonScopeCaptures(callerSource, 'caller.py');
@@ -132,21 +137,24 @@ describe('Python missing-member subtype argument shapes', () => {
     emitPythonScopeCaptures(targetSource, 'targets.py');
     const callerSnapshot = collectPythonSubtypeDispatchSideChannel('caller.py');
     const targetSnapshot = collectPythonSubtypeDispatchSideChannel('targets.py');
-    expect(callerSnapshot?.keywordCalls).toEqual([[5, 15, 0, ['value']]]);
+    expect(callerSnapshot?.keywordCalls).toEqual([[5, 20, 0, ['value']]]);
     expect(() => structuredClone([callerSnapshot, targetSnapshot])).not.toThrow();
 
     // Worker, KeywordOnly, PositionalOnly, RequiredKeywordOnly: `target` at lines 2, 5, 8, 11.
+    const cases: ReadonlyArray<readonly [callerLine: number, targetLine: number]> = [
+      [5, 2],
+      [5, 5],
+      [5, 8],
+      [5, 11],
+      [3, 2],
+      [3, 5],
+      [7, 2],
+      [7, 11],
+    ];
     const verdicts = () =>
-      [
-        [keywordSite, 2],
-        [keywordSite, 5],
-        [keywordSite, 8],
-        [keywordSite, 11],
-        [positionalSite, 2],
-        [positionalSite, 5],
-        [tooFewSite, 2],
-        [tooFewSite, 11],
-      ].map(([site, line]) => pythonCallBindsToMember('caller.py', site as never, candidate(line)));
+      cases.map(([callerLine, targetLine]) =>
+        pythonCallBindsToMember('caller.py', nameSite(callerLine), candidate(targetLine)),
+      );
     const expected = [
       'compatible',
       'compatible',
@@ -175,7 +183,7 @@ describe('Python missing-member subtype argument shapes', () => {
     beginPythonSubtypeDispatchCapture('caller.py');
     beginPythonSubtypeDispatchCapture('targets.py');
     const valid = { params: [['value', 1, 1]], varArgs: false, varKeywords: false };
-    const junk = ['x', null, [5, 15, 'one', ['value']], [5, 15, 0, [1]], [0, 0, 0, []]];
+    const junk = ['x', null, [5, 20, 'one', ['value']], [5, 20, 0, [1]], [0, 0, 0, []]];
     const sideChannel = (extra: Record<string, unknown>) =>
       ({
         kind: 'python-subtype-dispatch',
@@ -197,12 +205,12 @@ describe('Python missing-member subtype argument shapes', () => {
         ],
       }),
     } as ParsedFile);
-    expect(pythonCallBindsToMember('caller.py', keywordSite, candidate(2))).toBe('unknown');
+    expect(pythonCallBindsToMember('caller.py', nameSite(5), candidate(2))).toBe('unknown');
     applyPythonSubtypeDispatchSideChannel({
       filePath: 'caller.py',
-      captureSideChannel: sideChannel({ keywordCalls: [[5, 15, 0, ['value']]] }),
+      captureSideChannel: sideChannel({ keywordCalls: [[5, 20, 0, ['value']]] }),
     } as ParsedFile);
-    expect(pythonCallBindsToMember('caller.py', keywordSite, candidate(2))).toBe('compatible');
+    expect(pythonCallBindsToMember('caller.py', nameSite(5), candidate(2))).toBe('compatible');
   });
 
   it('records notebook side-channel facts in remapped source coordinates', () => {

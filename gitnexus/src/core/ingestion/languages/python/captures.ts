@@ -445,9 +445,13 @@ function recordPythonSubtypeCallShape(
   );
   if (args.some((arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat')) return;
   if (args.some((arg) => arg.type === 'keyword_argument')) {
-    // Keywords stay out of the positional-only evidence; only union argument binding reads them.
+    // Keywords stay out of the positional-only evidence; only union argument binding
+    // reads them, and only for a member call.
+    const selector = nodeMap['@reference.name'];
     const shape = pythonCallShapeOf(callNode);
-    if (shape !== undefined) recordPythonKeywordCall(filePath, callNode, shape, mapLine);
+    if (callTag === '@reference.call.member' && selector !== undefined && shape !== undefined) {
+      recordPythonKeywordCall(filePath, selector, shape, mapLine);
+    }
     return;
   }
 
