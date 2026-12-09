@@ -18,25 +18,30 @@ export type ResolutionConfigReads = ReadonlyMap<string, ReadonlySet<string>>;
 
 /**
  * Ask each provider which files its resolver followed to build its configuration
- * when the name alone cannot say (a base reached through `extends`). Any changed
- * path can be one of them, whatever language claims it (an `extends` target is
- * read as JSON under any name, `base.ts` included), so the repository is read
- * unless every changed path is already a config by its name, and once per
- * distinct reader.
+ * when the name alone cannot say (a base reached through `extends`). A provider's
+ * own name predicate settles only the paths it claims: any other changed path
+ * can be one of the files it followed, whatever language claims it (an `extends`
+ * target is read as JSON under any name, `go.mod` or `base.ts` included). So a
+ * provider's reader runs unless that provider claims every changed path, and
+ * once per distinct reader.
  */
 export async function collectResolutionConfigReads(
   repoPath: string,
   changedFiles: readonly string[],
 ): Promise<ResolutionConfigReads> {
-  const unexplained = changedFiles.some(
-    (filePath) => providersReadingConfig(filePath).length === 0,
+  const readers = Object.values(providers) as LanguageProvider[];
+  const needed = new Set(
+    readers
+      .filter((provider) =>
+        changedFiles.some((filePath) => !provider.isResolutionConfigFile?.(filePath)),
+      )
+      .map((provider) => provider.readResolutionConfigFiles),
   );
-  if (!unexplained) return new Map();
   const shared = new Map<unknown, Promise<ReadonlySet<string>>>();
   const pending: (readonly [string, Promise<ReadonlySet<string>>])[] = [];
-  for (const provider of Object.values(providers) as LanguageProvider[]) {
+  for (const provider of readers) {
     const read = provider.readResolutionConfigFiles;
-    if (!read) continue;
+    if (!read || !needed.has(read)) continue;
     let files = shared.get(read);
     if (!files) {
       files = read(repoPath).then((paths) => new Set(paths));

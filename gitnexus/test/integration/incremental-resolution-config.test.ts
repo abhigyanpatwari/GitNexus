@@ -119,6 +119,23 @@ const CASES: ConfigCase[] = [
     after: ['Function:libB/work.ts:work'],
   },
   {
+    // `go.mod` is a configuration file by name, but only to the Go provider.
+    name: 'tsconfig base reached through extends whose name is another language manifest',
+    files: {
+      'tsconfig.json': '{"extends":"./settings/go.mod"}\n',
+      'settings/go.mod': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libA/*"]}}}\n',
+      'libA/work.ts': 'export function work() { return 1; }\n',
+      'libB/work.ts': 'export function work() { return 2; }\n',
+      'app.ts': "import { work } from '@lib/work';\nexport function main() { return work(); }\n",
+    },
+    edit: {
+      'settings/go.mod': '{"compilerOptions":{"baseUrl":"..","paths":{"@lib/*":["libB/*"]}}}\n',
+    },
+    caller: 'Function:app.ts:main',
+    before: ['Function:libA/work.ts:work'],
+    after: ['Function:libB/work.ts:work'],
+  },
+  {
     name: 'tsconfig base deleted',
     files: {
       'tsconfig.json': '{"extends":"./settings/aliases.json"}\n',

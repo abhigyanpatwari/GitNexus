@@ -261,6 +261,23 @@ describe('incremental resolution groups', () => {
       expect(candidates).toEqual(new Set(['web/app.ts']));
     });
 
+    it('asks the TypeScript reader about a base another provider claims by name', async () => {
+      // `go.mod` is Go configuration by name; here it is a tsconfig base too.
+      const root = await makeRepo({
+        'tsconfig.json': '{"extends":"./settings/go.mod"}',
+        'settings/go.mod': '{"compilerOptions":{"paths":{}}}',
+        'web/app.ts': 'export const x = 1;',
+      });
+      const reads = await collectResolutionConfigReads(root, ['settings/go.mod']);
+      expect(reads.get('typescript')).toContain('settings/go.mod');
+      const candidates = collectResolutionConfigReadFiles(
+        ['settings/go.mod'],
+        ['web/app.ts', 'cmd/main.go'],
+        reads,
+      );
+      expect(candidates).toEqual(new Set(['web/app.ts']));
+    });
+
     it('does not list an ordinary source file that no config read', async () => {
       const root = await makeRepo({
         'tsconfig.json': '{"extends":"./settings/base.ts"}',
