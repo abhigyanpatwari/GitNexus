@@ -105,12 +105,14 @@ describe('JS/TS HTTP consumer resolution', () => {
     ['a quoted string', "{ '__proto__': '/fake', ITEMS: '/items' }"],
     ['a unicode-escaped string', String.raw`{ '\u005f_proto__': '/fake', ITEMS: '/items' }`],
     ['a hex-escaped string', String.raw`{ "\x5f_proto__": '/fake', ITEMS: '/items' }`],
+    ['an escaped identifier', String.raw`{ \u005f_proto__: '/fake', ITEMS: '/items' }`],
   ])('does not read a __proto__ key spelled as %s as a table entry', async (_spelling, table) => {
     const runtime = new Function(`const PATHS = ${table}; return PATHS.__proto__;`)();
     expect(typeof runtime).toBe('object');
     const src = [
       `const PATHS = ${table};`,
       'axios.get(PATHS.__proto__);',
+      String.raw`axios.get(PATHS.\u005f_proto__);`,
       'axios.get(PATHS.ITEMS);',
     ].join('\n');
     const detections = await scanRepo({ 'src/client.ts': src }, 'src/client.ts');
