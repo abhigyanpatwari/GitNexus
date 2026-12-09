@@ -171,6 +171,8 @@ const FUNCTION_BODY_OWNER_TYPES: ReadonlySet<string> = new Set(FUNCTION_NODE_TYP
  *  block to the function, so a block containing only `var` binds nothing. */
 const BLOCK_BINDING_CHILD_TYPES: ReadonlySet<string> = new Set([
   'lexical_declaration',
+  'interface_declaration',
+  'type_alias_declaration',
   'class_declaration',
   'function_declaration',
   'generator_function_declaration',

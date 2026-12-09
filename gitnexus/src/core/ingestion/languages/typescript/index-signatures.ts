@@ -5,6 +5,7 @@ import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
+import { resolveTsTarget } from './import-target.js';
 import { declarationScope } from './module-kind.js';
 
 export type IndexKeyType = 'number' | 'string' | 'symbol';
@@ -16,6 +17,8 @@ export interface IndexSignature {
   key?: IndexKeyType;
   value?: string;
   namedProperties?: IndexProperty[];
+  /** Declarations in separately written module or namespace bodies may merge. */
+  mergeRegion?: string;
 }
 export type IndexSignatures = Record<string, IndexSignature>;
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
@@ -89,6 +92,25 @@ function signatureFromMembers(body: SyntaxNode): IndexSignature | undefined {
   return fact;
 }
 
+function enclosingMergeRegion(declaration: SyntaxNode): string | undefined {
+  let statement = declaration;
+  while (
+    statement.parent &&
+    ['export_statement', 'expression_statement', 'ambient_declaration'].includes(
+      statement.parent.type,
+    )
+  ) {
+    statement = statement.parent;
+  }
+  if (statement.parent?.type !== 'statement_block') return;
+  const owner = statement.parent.parent;
+  if (owner?.type === 'ambient_declaration') return 'global';
+  if (owner?.type !== 'internal_module' && owner?.type !== 'module') return;
+  const name = owner.childForFieldName('name');
+  if (name?.type === 'string') return 'external:' + (literalMethodName(name) ?? '');
+  if (name) return `${enclosingMergeRegion(owner) ?? ''}.${canonicalTypeScriptName(name.text)}`;
+}
+
 export function recordIndexSignature(
   nodes: Readonly<Record<string, SyntaxNode>>,
   facts: IndexSignatures | undefined,
@@ -99,9 +121,13 @@ export function recordIndexSignature(
     nodes['@declaration.class'];
   if (!declaration) return facts;
   const signature = soleIndexSignature(declaration);
-  if (!signature) return facts;
+  const mergeRegion = enclosingMergeRegion(declaration);
+  if (!signature && !mergeRegion) return facts;
   facts ??= {};
-  facts[`${declaration.startPosition.row + 1}:${declaration.startPosition.column}`] = signature;
+  facts[`${declaration.startPosition.row + 1}:${declaration.startPosition.column}`] = {
+    ...signature,
+    ...(mergeRegion && { mergeRegion }),
+  };
   return facts;
 }
 
@@ -116,94 +142,119 @@ function declaredSignatures(file: ParsedFile): DeclaredSignature[] {
       const at = def.declarationRange;
       if (!at || !signatureDeclarations.has(def.type)) continue;
       const fact = facts[`${at.startLine}:${at.startCol}`];
-      if (fact) declarations.push({ ...fact, def, scope: scope.id });
+      if (fact && (fact.key || fact.namedProperties))
+        declarations.push({ ...fact, def, scope: scope.id });
     }
   }
   return declarations;
 }
 
-const simpleName = (def: SymbolDefinition) => def.qualifiedName?.split('.').at(-1);
+const simpleName = (def: SymbolDefinition) =>
+  def.qualifiedName?.slice(def.qualifiedName.lastIndexOf('.') + 1);
 
-/** The top level of a module file is a scope of its own. A script file shares the
- * global scope, and a namespace, an ambient module block or `declare global` can
- * augment a declaration elsewhere. */
-function isOpenScope(file: ParsedFile, scope: Scope, scopes: ReadonlyMap<ScopeId, Scope>): boolean {
-  if (declarationScope(file.captureSideChannel)?.script === true) return true;
-  // A class or interface owns the scope of its own body: its declaration sits in the parent.
-  const host = scope.kind === 'Class' && scope.parent ? scopes.get(scope.parent) : scope;
-  return host?.parent !== null;
+interface MergeSpace {
+  id: string;
+  externalModule?: boolean;
+  augmentation?: string;
 }
 
-interface NameDeclarations {
-  total: number;
-  open: number;
-  /** Declarations at the top level of each module file. */
-  perFile: Map<string, number>;
+function declarationSpace(file: ParsedFile, host: Scope, def: SymbolDefinition): MergeSpace {
+  const facts = declarationScope(file.captureSideChannel);
+  const at = def.declarationRange;
+  const region = at && facts?.indexSignatures?.[`${at.startLine}:${at.startCol}`]?.mergeRegion;
+  if (region?.startsWith('external:'))
+    return { id: host.id, augmentation: region.slice('external:'.length) };
+  if (region?.startsWith('global')) return { id: region };
+  if (region) return { id: `${facts?.script ? 'global' : file.filePath}${region}` };
+  if (host.kind !== 'Module') return { id: host.id };
+  return facts?.script ? { id: 'global' } : { id: host.id, externalModule: true };
 }
 
 interface DeclarationCounts {
-  readonly counts: Map<string, NameDeclarations>;
-  /** Node ids of the open declarations. */
-  readonly open: Set<string>;
+  seen: Map<string, string>;
+  merged: Set<string>;
+  filePaths: ReadonlySet<string>;
+  external: Map<string, SymbolDefinition[]>;
+  augmentations: Map<string, Set<string | null>>;
 }
 
 function countDeclaration(
   tally: DeclarationCounts,
-  file: ParsedFile,
   def: SymbolDefinition,
   name: string,
-  isOpen: boolean,
+  space: MergeSpace,
 ): void {
-  const known = tally.counts.get(name) ?? { total: 0, open: 0, perFile: new Map() };
-  known.total++;
-  if (isOpen) {
-    known.open++;
-    tally.open.add(def.nodeId);
-  } else known.perFile.set(file.filePath, (known.perFile.get(file.filePath) ?? 0) + 1);
-  tally.counts.set(name, known);
+  const key = `${space.id}\0${name}`;
+  const previous = tally.seen.get(key);
+  if (previous) {
+    tally.merged.add(previous);
+    tally.merged.add(def.nodeId);
+  } else tally.seen.set(key, def.nodeId);
+  if (space.augmentation !== undefined) {
+    const targets = tally.augmentations.get(name) ?? new Set<string | null>();
+    targets.add(
+      resolveTsTarget(space.augmentation, {
+        fromFile: def.filePath,
+        allFilePaths: tally.filePaths,
+      }),
+    );
+    tally.augmentations.set(name, targets);
+    tally.merged.add(def.nodeId);
+  } else if (space.externalModule && def.isExported !== false) {
+    const candidates = tally.external.get(name) ?? [];
+    candidates.push(def);
+    tally.external.set(name, candidates);
+  }
 }
 
-function countDeclarations(
-  files: readonly ParsedFile[],
+function countFileDeclarations(
+  file: ParsedFile,
   names: ReadonlySet<string>,
-): DeclarationCounts {
-  const tally: DeclarationCounts = { counts: new Map(), open: new Set() };
-  for (const file of files) {
-    const scopes = new Map(file.scopes.map((scope) => [scope.id, scope]));
-    for (const scope of file.scopes) {
-      const isOpen = isOpenScope(file, scope, scopes);
-      for (const def of scope.ownedDefs) {
-        const name = simpleName(def);
-        if (name !== undefined && names.has(name) && signatureDeclarations.has(def.type))
-          countDeclaration(tally, file, def, name, isOpen);
-      }
+  tally: DeclarationCounts,
+): void {
+  const scopes = new Map(file.scopes.map((scope) => [scope.id, scope]));
+  for (const scope of file.scopes) {
+    const host = (scope.kind === 'Class' && scope.parent && scopes.get(scope.parent)) || scope;
+    for (const def of scope.ownedDefs) {
+      const name = simpleName(def);
+      if (name && names.has(name) && signatureDeclarations.has(def.type))
+        countDeclaration(tally, def, name, declarationSpace(file, host, def));
     }
   }
-  return tally;
 }
 
-/** Declarations merge in a shared scope: one module, or any open declaration. A
- * same-named type in another module is unrelated and lexical lookup tells them apart. */
-function mayMerge(known: NameDeclarations, def: SymbolDefinition, open: ReadonlySet<string>) {
-  if (open.has(def.nodeId)) return known.total > 1;
-  return known.open > 0 || (known.perFile.get(def.filePath) ?? 0) > 1;
+/** A function or ordinary block owns its declarations, including inside a script file.
+ * An external module augmentation can add members to an exported interface in another file. */
+function countDeclarations(files: readonly ParsedFile[], names: ReadonlySet<string>): Set<string> {
+  const tally: DeclarationCounts = {
+    seen: new Map(),
+    merged: new Set(),
+    external: new Map(),
+    augmentations: new Map(),
+    filePaths: new Set(files.map((file) => file.filePath)),
+  };
+  for (const file of files) countFileDeclarations(file, names, tally);
+  for (const [name, targets] of tally.augmentations) {
+    for (const def of tally.external.get(name) ?? []) {
+      if (targets.has(null) || targets.has(def.filePath)) tally.merged.add(def.nodeId);
+    }
+  }
+  return tally.merged;
 }
 
-/** Merging can contribute named properties in another file or a module augmentation. */
 export function indexTsSignatures(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
 ): void {
   const signatures = files.flatMap(declaredSignatures);
   if (!signatures.length) return;
-  const { counts, open } = countDeclarations(
+  const merged = countDeclarations(
     files,
     new Set(signatures.flatMap(({ def }) => simpleName(def) ?? [])),
   );
   const byId = new Map<string, DeclaredSignature>();
   for (const signature of signatures) {
-    const known = counts.get(simpleName(signature.def) ?? '');
-    if (known && !mayMerge(known, signature.def, open)) byId.set(signature.def.nodeId, signature);
+    if (!merged.has(signature.def.nodeId)) byId.set(signature.def.nodeId, signature);
   }
   signaturesByTree.set(indexes.scopeTree, byId);
 }

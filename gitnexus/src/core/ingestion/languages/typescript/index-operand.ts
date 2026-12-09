@@ -11,6 +11,7 @@ import {
   numericLiteralValue,
   signedNumericLiteral,
 } from './identifiers.js';
+import { tsDeclaredIndexValue, type TsIndexValueFacts } from './index-values.js';
 import { allowsImplicitIndex, projectAugmentsArray } from './global-declarations.js';
 import {
   boundIndexSignature,
@@ -22,7 +23,7 @@ import {
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 type StatementEvidence = Map<string, Map<number, boolean>>;
-interface BindingEvidence {
+interface BindingEvidence extends TsIndexValueFacts {
   parameters: StatementEvidence;
   bindings: StatementEvidence;
 }
@@ -198,6 +199,7 @@ function propertyToken(name: string): string {
   return 'h:' + createHash('sha256').update(name, 'utf16le').digest('hex');
 }
 
+const mapProperties = new Set(Object.getOwnPropertyNames(Map.prototype).map(propertyToken));
 const objectProperties = new Set(Object.getOwnPropertyNames(Object.prototype).map(propertyToken));
 const arrayProperties = new Set(Object.getOwnPropertyNames(Array.prototype).map(propertyToken));
 
@@ -207,6 +209,20 @@ function literalStringKey(name: string | undefined): string | undefined {
   return stringKey(name) === 'numeric-string' ? 'n:' + token : token;
 }
 
+/** A fixed nonnumeric prefix remains nonnumeric for every interpolation. A
+ * purely interpolated template can have the type `${number}`. */
+function templateIndex(node: SyntaxNode): string | undefined {
+  const exact = literalStringKey(literalMethodName(node));
+  if (exact) return exact;
+  const first = node.firstNamedChild;
+  if (
+    first?.type === 'string_fragment' &&
+    /^[a-z_$]/iu.test(first.text) &&
+    !/^[in]/iu.test(first.text)
+  )
+    return 'string';
+}
+
 function literalIndexType(node: SyntaxNode): string | undefined {
   switch (node.type) {
     case 'true':
@@ -214,9 +230,16 @@ function literalIndexType(node: SyntaxNode): string | undefined {
       return 'boolean';
     case 'null':
       return 'null';
+    case 'arrow_function':
+    case 'function_expression':
+    case 'generator_function':
+    case 'object':
+    case 'array':
+      return 'object';
     case 'string':
-    case 'template_string':
       return literalStringKey(literalMethodName(node));
+    case 'template_string':
+      return templateIndex(node);
     case 'number':
     case 'unary_expression': {
       const spelling =
@@ -248,12 +271,13 @@ function tsIndexOperand(
     node = node.namedChildren.find((child) => child.type !== 'comment') ?? null;
   }
   if (!node) return;
+  if (node.type === 'undefined') return { kind: 'literal', value: '<global>.undefined' };
   if (node.type === 'identifier') {
     const name = canonicalTypeScriptName(node.text);
     if (isDeclaredIndexType(subscript, name, evidence)) return { kind: 'binding', value: name };
-    return;
+    if (name === 'undefined') return { kind: 'literal', value: '<global>.undefined' };
   }
-  const value = literalIndexType(node);
+  const value = literalIndexType(node) ?? tsDeclaredIndexValue(node, subscript, evidence);
   if (value) return { kind: 'literal', value };
 }
 
@@ -270,16 +294,45 @@ function builtinArray(type: string, name: string, via: IndexRoute): boolean {
   return (name === 'Array' || name === 'ReadonlyArray') && !via.hasDeclaration?.(name);
 }
 
-type OperandType = IndexKeyType | 'numeric-string' | 'invalid';
+type OperandType = IndexKeyType | 'numeric-string' | 'property-key' | 'invalid';
 
 function operandType(spelling: string): OperandType | undefined {
-  if (['boolean', 'true', 'false', 'bigint', 'null', 'undefined'].includes(spelling))
+  if (['boolean', 'true', 'false', 'bigint', 'null', 'undefined', 'object'].includes(spelling))
     return 'invalid';
   if (spelling === 'numeric-string' || spelling.startsWith('n:')) return 'numeric-string';
   if (spelling.startsWith('p:') || spelling.startsWith('h:')) return 'string';
   const named = indexKeyType(spelling);
   if (named) return named;
   return stringKey(decodeStringLiteral(spelling) ?? undefined);
+}
+
+/** An unchanged generic operand can only use indices admitted by its declared bound. */
+function parameterIndexType(via: IndexRoute): OperandType | undefined {
+  const ctx = via.declarationContext;
+  if (!ctx || via.operand?.kind !== 'type') return;
+  const key = via.operand.value;
+  const tree = ctx.indexes.scopeTree;
+  for (
+    let scope = tree.getScope(ctx.operandBinding?.declaredAtScope ?? ctx.useSite.inScope);
+    scope;
+    scope = tree.getParent(scope.id)
+  ) {
+    const { range } = scope;
+    const owner = scope.ownedDefs.find(
+      (def) =>
+        def.declarationRange?.startLine === range.startLine &&
+        def.declarationRange.startCol === range.startCol,
+    );
+    const parameter = (scope.typeParameters ?? owner?.typeParameters)?.find((p) => p.name === key);
+    if (!parameter) continue;
+    if (
+      !parameter.bound ||
+      parameter.bound === 'keyof any' ||
+      (parameter.bound === 'PropertyKey' && !via.hasDeclaration?.('PropertyKey'))
+    )
+      return 'property-key';
+    return indexKeyType(parameter.bound);
+  }
 }
 
 function builtinKey(container: string, name: string, via: IndexRoute): IndexKeyType | undefined {
@@ -332,12 +385,19 @@ function namedElement(
     builtinArray(container, name, via);
   if (arrayMember) return via.rejectOperand?.();
   if (token && objectProperties.has(token)) return previous;
+  if (token && (name === 'Map' || name === 'ReadonlyMap') && mapProperties.has(token))
+    return previous;
   if (
     via.hasDeclaration?.('Object') ||
-    allowsImplicitIndex(context.useSite.inScope, context.indexes)
+    (context && allowsImplicitIndex(context.useSite.inScope, context.indexes))
   )
     return previous;
   return via.rejectOperand?.();
+}
+
+function tsOperandType(value: string, via: IndexRoute): OperandType | undefined {
+  if (value === '<global>.symbol') return via.hasDeclaration?.('Symbol') ? undefined : 'symbol';
+  return operandType(value) ?? parameterIndexType(via);
 }
 
 function checkedTsElement(
@@ -346,10 +406,23 @@ function checkedTsElement(
   previous: string | undefined,
 ): string | undefined {
   if (via.kind !== 'index' || !via.operand) return previous;
-  const operand = operandType(via.operand.value);
+  if (via.operand.value === '<global>.undefined')
+    return via.hasDeclaration?.('undefined') ? previous : via.rejectOperand?.();
+  const operand = tsOperandType(via.operand.value, via);
   if (operand === 'invalid') return via.rejectOperand?.();
   const context = via.declarationContext;
   if (!operand || !context) return previous;
+  return selectedTsElement(container, via, previous, context, operand);
+}
+
+function selectedTsElement(
+  container: string,
+  via: IndexRoute,
+  previous: string | undefined,
+  context: NonNullable<IndexRoute['declarationContext']>,
+  operand: OperandType,
+): string | undefined {
+  if (!via.operand) return previous;
   const name = container.split('<', 1)[0].trim();
   const signature = boundIndexSignature(name, context);
   const key = signature?.key ?? builtinKey(container, name, via);
@@ -357,7 +430,11 @@ function checkedTsElement(
   const member = mayNameProperty(signature?.namedProperties, via.operand, token);
   if (member === 'unknown') return previous;
   if (member && signature) return signatureElement(signature, container, context, member.value);
-  if (!key) return previous;
+  if (!key) {
+    const nativeMap = (name === 'Map' || name === 'ReadonlyMap') && !via.hasDeclaration?.(name);
+    if (!nativeMap && !signature) return previous;
+    return namedElement(container, name, via, token, previous);
+  }
   if (matchesIndex(key, operand)) {
     return signature?.value
       ? signatureElement(signature, container, context, signature.value)
