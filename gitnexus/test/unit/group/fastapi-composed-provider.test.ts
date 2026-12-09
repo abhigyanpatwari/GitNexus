@@ -81,7 +81,7 @@ app.include_router(installed, prefix='/installed')
 `,
       'present.py': 'from fastapi import APIRouter\nrouter = APIRouter()',
     };
-    const context = await PYTHON_HTTP_PLUGIN.prepareRepo!({
+    const context = await PYTHON_HTTP_PLUGIN.prepareRepo?.({
       repoPath: '/repo',
       files: Object.keys(files),
       parser,
@@ -105,7 +105,7 @@ app.include_router(installed, prefix='/installed')
     const parsed: string[] = [];
     const files = ['first.py', 'second.py', 'third.py'];
     const failure = new Error('release failed');
-    const prepare = PYTHON_HTTP_PLUGIN.prepareRepo!({
+    const prepare = PYTHON_HTTP_PLUGIN.prepareRepo?.({
       repoPath: '/repo',
       files,
       parser,

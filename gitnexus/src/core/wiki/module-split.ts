@@ -61,7 +61,7 @@ const byName = (a: Directory, b: Directory): number => compareCodeUnits(a.name, 
 /** `a`, `a, b`, or `a … z` for directories sharing a page, in name order. */
 function sharedPageName(directories: readonly Directory[]): string {
   const first = directories[0].name;
-  const last = directories.at(-1)!.name;
+  const last = directories.at(-1).name;
   if (directories.length === 1) return first;
   return directories.length === 2 ? `${first}, ${last}` : `${first} … ${last}`;
 }
