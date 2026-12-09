@@ -282,7 +282,7 @@ export async function preflightAnalyzeStorage(
 ): Promise<void> {
   const { storagePath, metaDir } = await resolveAnalyzePreflightDirs(repoPath, slot);
   const existingMeta = await loadMeta(metaDir).catch(() => null);
-  const currentCommit = slot.repoHasGit ? getCurrentCommit(slot.sourceWorktree ?? repoPath) : '';
+  const currentCommit = slot.repoHasGit ? getCurrentCommit(slot.sourceWorktree || repoPath) : '';
   const verdict = evaluateAnalyzeWriteNeed({
     ...writeNeed,
     currentCommit,

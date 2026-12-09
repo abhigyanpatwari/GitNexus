@@ -710,17 +710,20 @@ it('serves an over-limit graph with an explicit skipped pure-vector result', asy
         expect(await post('search', { query: 'AmberAccount', mode: 'hybrid' })).toMatchObject({
           vectorStatus: 'pending',
         });
-        for (const generation of ['old', graph.graphGeneration.id]) {
-          await fs.writeFile(
-            marker,
-            JSON.stringify({ generation, model, reason: 'provider unavailable' }),
-          );
+        for (const [generation, reason] of [
+          ['old', 'provider unavailable'],
+          [graph.graphGeneration.id, 'provider unavailable'],
+          [graph.graphGeneration.id, ''],
+        ]) {
+          await fs.writeFile(marker, JSON.stringify({ generation, model, reason }));
           const expected = generation === 'old' ? 'pending' : 'failed';
           for (const mode of ['semantic', 'hybrid']) {
             const answer = await post('search', { query: 'AmberAccount', mode, enrich: false });
             expect(answer).toMatchObject({ vectorStatus: expected });
             if (expected === 'failed')
-              expect(answer).toMatchObject({ vectorError: 'provider unavailable' });
+              expect(answer).toMatchObject({
+                vectorError: reason || 'Embedding generation failed.',
+              });
             if (mode === 'semantic') expect(answer).toMatchObject({ results: [] });
             else expect(JSON.stringify(answer)).toContain('AmberAccount');
           }

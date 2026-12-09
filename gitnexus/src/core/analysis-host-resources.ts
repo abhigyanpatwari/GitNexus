@@ -94,15 +94,10 @@ export async function analysisMayEmbed(
   const placement = await resolveBranchPlacement(repoPath, options.branch ?? null);
   const directory = path.dirname(getStoragePaths(repoPath, placement.branch).metaPath);
   const meta = await loadMeta(directory);
-  // Migrating in-graph vectors requires an admitted export pool even when the
-  // subsequent provider work runs separately. Fresh graphs need no such pool.
-  if (options.deferEmbeddings) {
-    return Boolean(
-      meta &&
-      !meta.graphGeneration &&
-      ((meta.stats?.embeddings ?? 0) > 0 || meta.embeddingCheckpoint || meta.embeddingJob),
-    );
-  }
+  // A forced or compacting legacy rebuild can rescue in-graph vectors even
+  // if the recorded count is missing or zero. Admit their export pool before
+  // opening the graph; only a fresh or separate-generation graph can skip it.
+  if (options.deferEmbeddings) return Boolean(meta && !meta.graphGeneration);
   return Boolean(
     meta?.embeddingJob ||
     meta?.embeddingCheckpoint ||

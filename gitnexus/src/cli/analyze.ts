@@ -1218,17 +1218,27 @@ const analyzeCommandImpl = async (
     return;
   }
 
+  if (cliOptions?.sourceWorktree !== undefined) {
+    try {
+      if (cliOptions.sourceWorktree === '') throw new Error('--source-worktree must not be empty');
+      if (!cliOptions.branch || !cliOptions.indexOnly)
+        throw new Error('--source-worktree requires --branch and --index-only');
+      cliOptions.sourceWorktree = linkedAnalysisSource(repoPath, cliOptions.sourceWorktree);
+    } catch (err) {
+      cliError(
+        `  Invalid --source-worktree: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+  }
+
   // ── Load .gitnexusrc and merge: CLI flags override config (#243) ───
   // Parse/validate before the progress bar so a malformed config produces an
   // actionable error and exits before any expensive analysis starts.
   let options: AnalyzeOptions;
   let resolvedDefaultBranch: string;
   try {
-    if (cliOptions?.sourceWorktree) {
-      if (!cliOptions.branch || !cliOptions.indexOnly)
-        throw new Error('--source-worktree requires --branch and --index-only');
-      cliOptions.sourceWorktree = linkedAnalysisSource(repoPath, cliOptions.sourceWorktree);
-    }
     const fileConfig = loadAnalyzeConfig(cliOptions?.sourceWorktree ?? repoPath);
     options = mergeAnalyzeOptions(cliOptions ?? {}, fileConfig);
 

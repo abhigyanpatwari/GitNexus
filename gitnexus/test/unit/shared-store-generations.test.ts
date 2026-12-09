@@ -370,6 +370,47 @@ describe('shared-store logical generations', () => {
     }
   });
 
+  it.each(['flat', 'branch'])(
+    'keeps deferred reader admission closed during orphan member retirement (%s)',
+    async (kind) => {
+      const directory = kind === 'flat' ? slot : path.join(slot, 'branches', 'feature');
+      await fs.mkdir(directory, { recursive: true });
+      const meta = { ...readyVectors(), repoPath: path.join(root, 'removed-checkout') };
+      await saveMeta(slot, kind === 'flat' ? meta : metadata({ repoPath: meta.repoPath }));
+      if (kind === 'branch') await saveMeta(directory, meta);
+
+      const open = vi.fn(async () => {});
+      const release = await pinDeferredVector(directory, meta, open);
+      expect(release).toBeDefined();
+      try {
+        expect((await reclaimSharedStore(layout.root, { gc: true })).droppedMembers).toEqual([]);
+      } finally {
+        await release?.();
+      }
+      open.mockClear();
+
+      const rm = fs.rm.bind(fs);
+      let checked = false;
+      const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+        if (target === slot) {
+          checked = true;
+          const reader = await pinDeferredVector(directory, meta, open);
+          await reader?.();
+        }
+        return rm(target, options);
+      });
+      try {
+        expect((await reclaimSharedStore(layout.root, { gc: true })).droppedMembers).toEqual([
+          slot,
+        ]);
+        expect(checked).toBe(true);
+        expect(open).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
   it('does not collect an orphan member while a branch writer owns its lock', async () => {
     await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
     const branch = path.join(slot, 'branches', 'feature');

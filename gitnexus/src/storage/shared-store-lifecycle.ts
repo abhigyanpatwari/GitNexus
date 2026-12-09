@@ -14,6 +14,8 @@ import fs from 'fs/promises';
 import path from 'path';
 import { acquireIndexLock, requireExclusiveIndexLock, type IndexLockHandle } from './index-lock.js';
 import { sharedMemberGatePath } from './analysis-slot-lock.js';
+import { acquireFileLock } from './file-lock.js';
+import { vectorRetirementLock } from './deferred-vector-readers.js';
 import {
   canonicalizePath,
   findRegistryEntryByRepoPath,
@@ -246,12 +248,14 @@ export const reclaimSharedStoreLocked = async (
           continue;
         }
         const branchLocks: IndexLockHandle[] = [];
+        const readerGates: (() => Promise<void>)[] = [];
         let dropped = false;
         let deleting = false;
         try {
           let busy = lock.lockFree;
+          const directories = busy ? [] : await memberMetadataDirectories(slot);
           if (!busy) {
-            for (const branch of (await memberMetadataDirectories(slot)).slice(1)) {
+            for (const branch of directories.slice(1)) {
               try {
                 const branchLock = await acquireIndexLock(branch, { timeoutMs: 1, sweep: false });
                 branchLocks.push(branchLock);
@@ -259,6 +263,20 @@ export const reclaimSharedStoreLocked = async (
                   busy = true;
                   break;
                 }
+              } catch {
+                busy = true;
+                break;
+              }
+            }
+          }
+          // Close reader admission for the flat slot and every branch before
+          // checking retained work again. Keep these gates through member removal.
+          if (!busy) {
+            for (const directory of directories) {
+              try {
+                readerGates.push(
+                  await acquireFileLock(vectorRetirementLock(directory), { createParent: false }),
+                );
               } catch {
                 busy = true;
                 break;
@@ -285,12 +303,16 @@ export const reclaimSharedStoreLocked = async (
           result.droppedMembers.push(slot);
           dropped = true;
         } finally {
-          for (const branchLock of branchLocks) branchLock.release();
-          lock.release();
-          // A deleted member must not be recreated until all graph and store
-          // deletion finishes. This gate is outside the recursively removed tree.
-          if (dropped || deleting) heldMemberGates.push(gate);
-          else gate.release();
+          try {
+            await Promise.all(readerGates.map((release) => release()));
+          } finally {
+            for (const branchLock of branchLocks) branchLock.release();
+            lock.release();
+            // A deleted member must not be recreated until all graph and store
+            // deletion finishes. This gate is outside the recursively removed tree.
+            if (dropped || deleting) heldMemberGates.push(gate);
+            else gate.release();
+          }
         }
       }
       slots = slots.filter((slot) => !orphans.has(slot));

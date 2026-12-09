@@ -192,6 +192,32 @@ describe('analyzeCommand .gitnexusrc wiring (#243)', () => {
     );
   });
 
+  it.each([{}, { indexOnly: true, branch: 'feature' }])(
+    'rejects an explicitly empty source worktree (%o)',
+    async (options) => {
+      const { analyzeCommand } = await import('../../src/cli/analyze.js');
+      const { preflightAnalyzeStorage } = await import('../../src/core/analyze-write-preflight.js');
+      vi.mocked(preflightAnalyzeStorage).mockClear();
+      await analyzeCommand(dir, { ...options, sourceWorktree: '' });
+      expect(process.exitCode).toBe(1);
+      expect(cliErrorMock).toHaveBeenCalledWith(expect.stringMatching(/--source-worktree.*empty/));
+      expect(preflightAnalyzeStorage).not.toHaveBeenCalled();
+      expect(runFullAnalysisMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reports an invalid source worktree as a flag error', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    const { linkedAnalysisSource } = await import('../../src/storage/git.js');
+    vi.mocked(linkedAnalysisSource).mockImplementationOnce(() => {
+      throw new Error('Expected a linked source worktree of the destination repository');
+    });
+    await analyzeCommand(dir, { indexOnly: true, branch: 'feature', sourceWorktree: 'unrelated' });
+    expect(process.exitCode).toBe(1);
+    expect(cliErrorMock).toHaveBeenCalledWith(expect.stringMatching(/Invalid --source-worktree/));
+    expect(runFullAnalysisMock).not.toHaveBeenCalled();
+  });
+
   it('auto-detects the default branch when neither CLI nor config set it', async () => {
     // No .gitnexusrc on disk.
     getDefaultBranchMock.mockReturnValue('trunk');

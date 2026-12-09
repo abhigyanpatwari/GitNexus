@@ -156,3 +156,16 @@ it('keeps plain preservation free of model work and lets explicit drop abandon r
   expect(await analysisMayEmbed('/repo', { dropEmbeddings: true })).toBe(false);
   expect(await analysisMayEmbed('/repo', { dropEmbeddings: true, embeddings: true })).toBe(true);
 });
+
+it.each([{}, { stats: { embeddings: 0 } }])(
+  'admits the vector export pool for a deferred legacy rebuild with unverified counts: %o',
+  async (meta) => {
+    mocks.loadMeta.mockResolvedValue(meta);
+    expect(await analysisMayEmbed('/repo', { force: true, deferEmbeddings: true })).toBe(true);
+    expect(await analysisMayEmbed('/repo', { deferEmbeddings: true })).toBe(true);
+    mocks.loadMeta.mockResolvedValue({ ...meta, graphGeneration: { id: 'a'.repeat(32) } });
+    expect(await analysisMayEmbed('/repo', { force: true, deferEmbeddings: true })).toBe(false);
+    mocks.loadMeta.mockResolvedValue(null);
+    expect(await analysisMayEmbed('/repo', { force: true, deferEmbeddings: true })).toBe(false);
+  },
+);

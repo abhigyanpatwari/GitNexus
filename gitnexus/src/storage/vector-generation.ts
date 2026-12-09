@@ -174,5 +174,5 @@ export async function deferredFailure(
     value.model === metadata.deferredVectorIdentity &&
     typeof value.reason === 'string'
   )
-    return value.reason;
+    return value.reason || 'Embedding generation failed.';
 }
