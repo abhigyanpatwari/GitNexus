@@ -77,6 +77,11 @@ describe('Rust macro argument evaluation', () => {
     'qualified_module',
     'qualified_self_export',
     'qualified_same_name_evaluating',
+    // rustc: a module called `std` shadows the standard crate in its parent module only.
+    'via_local_std',
+    'via_self_std',
+    'via_super_std',
+    'via_child_real_std',
     // rustc runs the guard when the pattern matches: `helper` is called (main asserts it).
     'guard_call',
     'plain_guard',
@@ -247,9 +252,21 @@ describe('Rust macro argument evaluation', () => {
     'via_super_export_dropped',
     'qualified_module_dropped',
     'qualified_same_name_discarding',
+    // The local `std` module's macro drops its argument.
+    'via_local_std_dropped',
   ])('%s has no call to an unrelated source function', (caller) => {
     expect(edges.get(caller)).toEqual([]);
   });
+  const calleesIn = async (fixtureName: string, caller: string): Promise<string[]> => {
+    const dir = fileURLToPath(
+      new URL(`../fixtures/rust-macro-evaluation/${fixtureName}/`, import.meta.url),
+    );
+    const { graph } = await runPipelineFromRepo(dir, () => {});
+    return [...graph.iterRelationshipsByType('CALLS')]
+      .filter((edge) => graph.getNode(edge.sourceId)?.properties.name === caller)
+      .map((edge) => edge.targetId);
+  };
+
   // rustc: a glob import hides a standard macro only if the module it imports exports a macro of
   // that name (the `ambiguous` fixture below has those). An unrelated glob, a glob of a std
   // module and a glob that exports another macro leave `format!` and `std::format!` alone.
@@ -261,14 +278,33 @@ describe('Rust macro argument evaluation', () => {
   ])(
     '%s evaluates the source call to helper next to a glob import',
     async (caller) => {
-      const dir = fileURLToPath(
-        new URL('../fixtures/rust-macro-evaluation/globs/', import.meta.url),
-      );
-      const { graph } = await runPipelineFromRepo(dir, () => {});
-      const callees = [...graph.iterRelationshipsByType('CALLS')]
-        .filter((edge) => graph.getNode(edge.sourceId)?.properties.name === caller)
-        .map((edge) => edge.targetId);
-      expect(callees).toContain('Function:src/main.rs:helper');
+      expect(await calleesIn('globs', caller)).toContain('Function:src/main.rs:helper');
+    },
+    60000,
+  );
+
+  // rustc: a module called `std` at the crate root shadows the standard crate in the root module
+  // (`std::m!`, `self::std::m!`) and is named by `crate::std::m!` and `super::std::m!` anywhere;
+  // a child module that declares no `std` of its own still means the crate.
+  it.each([
+    'via_bare_root',
+    'via_self_root',
+    'via_crate_root',
+    'via_crate_from_child',
+    'via_super_from_child',
+    'via_child_real_std',
+  ])(
+    '%s evaluates the source call to helper next to a module called std',
+    async (caller) => {
+      expect(await calleesIn('local-std', caller)).toContain('Function:src/main.rs:helper');
+    },
+    60000,
+  );
+
+  it.each(['via_bare_root_dropped', 'via_crate_dropped'])(
+    '%s drops its argument with the module called std',
+    async (caller) => {
+      expect(await calleesIn('local-std', caller)).toEqual([]);
     },
     60000,
   );

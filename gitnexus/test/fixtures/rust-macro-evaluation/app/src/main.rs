@@ -246,6 +246,25 @@ fn qualified_self_export() -> i32 { self::take!(helper()) }
 fn qualified_same_name_evaluating() -> i32 { pick_from::evaluating::pick!(helper()) }
 fn qualified_same_name_discarding() -> i32 { pick_from::discarding::pick!(helper()) }
 
+// A module called `std` shadows the standard crate where it is in scope: `std::m!` and
+// `self::std::m!` in its parent module name the module's macro, as does `super::std::m!` from a
+// child, while a child module that declares no `std` of its own reaches the standard crate with `std::`.
+mod local_std {
+    mod std {
+        macro_rules! fwd { ($e:expr) => { $e } }
+        pub(crate) use fwd;
+        macro_rules! dropm { ($e:expr) => { 0 } }
+        pub(crate) use dropm;
+    }
+    pub fn via_local_std() -> i32 { std::fwd!(super::helper()) }
+    pub fn via_local_std_dropped() -> i32 { std::dropm!(super::helper()) }
+    pub fn via_self_std() -> i32 { self::std::fwd!(super::helper()) }
+    pub mod child {
+        pub fn via_super_std() -> i32 { super::std::fwd!(crate::helper()) }
+        pub fn via_child_real_std() { std::println!("{}", crate::helper()); }
+    }
+}
+
 fn noop_waker() -> Waker {
     fn clone(_: *const ()) -> RawWaker { RawWaker::new(std::ptr::null(), &TABLE) }
     fn noop(_: *const ()) {}
@@ -314,4 +333,7 @@ fn main() {
     assert_eq!([paths::via_self_dropped(), paths::via_super_export_dropped()], [0; 2]);
     assert_eq!([qualified_module(), qualified_self_export(), qualified_same_name_evaluating()], [7; 3]);
     assert_eq!([qualified_module_dropped(), qualified_same_name_discarding()], [0; 2]);
+    assert_eq!([local_std::via_local_std(), local_std::via_self_std(), local_std::child::via_super_std()], [7; 3]);
+    assert_eq!(local_std::via_local_std_dropped(), 0);
+    local_std::child::via_child_real_std();
 }

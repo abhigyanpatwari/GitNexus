@@ -131,7 +131,10 @@ function resolveEvaluation(
   file: ParsedFile,
   context: MacroLookup,
 ): MacroEvaluation | undefined {
-  if (STD_PATH.test(path) || path.startsWith('::')) return standardFromPath(path, context);
+  // `std::m!` names the standard crate unless a module called `std` shadows it in scope: then
+  // it is a module path like any other, bound under its written spelling (macro-scope.ts).
+  const standardPath = STD_PATH.test(path) && (context.standardRoot || path.startsWith('::'));
+  if (standardPath || path.startsWith('::')) return standardFromPath(path, context);
   const name = path.replace(/^r#/u, '');
   const candidates = context
     .lookup({ ...site, kind: 'macro', name })
@@ -296,18 +299,37 @@ function indexMacros(files: readonly ParsedFile[]) {
   return { definitions, declarations };
 }
 
-/** The `std` a site writes is the standard crate: no name, import or glob export in scope shadows it. */
+/** The nearest module scope: the items of an enclosing module are not names in a child module. */
+function moduleScopeOf(scope: ScopeId, indexes: ScopeResolutionIndexes): ScopeId {
+  for (const id of [scope, ...indexes.scopeTree.getAncestors(scope)]) {
+    const kind = indexes.scopeTree.getScope(id)?.kind;
+    if (kind === 'Namespace' || kind === 'Module') return id;
+  }
+  return scope;
+}
+
+/**
+ * The `std` a site writes is the standard crate: no `mod std`, import or glob export in the
+ * site's own module shadows it. A `std` declared in a parent module is no name here, so a
+ * child module's `std::println!` still means the standard crate.
+ */
 function namesStandardCrate(
   site: ReferenceSite,
   imports: ParsedFile['parsedImports'],
   context: Pick<MacroLookup, 'indexes' | 'workspaceNames'>,
 ): boolean {
-  const claim = lookupNameClaim(site.inScope, 'std', context.indexes, {
+  const { indexes } = context;
+  const claim = lookupNameClaim(site.inScope, 'std', indexes, {
     position: site.atRange,
     purpose: 'type',
   });
+  const own = moduleScopeOf(site.inScope, indexes);
+  const shadowed =
+    claim.status !== 'absent' &&
+    claim.scope !== undefined &&
+    moduleScopeOf(claim.scope.id, indexes) === own;
   return (
-    claim.status === 'absent' &&
+    !shadowed &&
     !imports.some((imp) => 'localName' in imp && imp.localName === 'std') &&
     !globsMayExport('std', imports, context)
   );

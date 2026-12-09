@@ -311,9 +311,13 @@ function bindWrittenPathMacros(
   for (const def of pathMacros(site, path, file, indexes, context)) bind(site.inScope, path, def);
 }
 
-/** A written macro path that names a module item. `std::...` and `::...` are not modules of this crate. */
+/**
+ * A written macro path that names a module item. A leading `::` names a crate, not a module.
+ * `std::m!` names a module only where the crate declares or imports one called `std` (which
+ * shadows the standard crate in scope); `pathMacros` finds none otherwise.
+ */
 function isModuleMacroPath(path: string): boolean {
-  return path.includes('::') && !path.startsWith('::') && !/^std\s*::/u.test(path);
+  return path.includes('::') && !path.startsWith('::');
 }
 
 /** The module name a file module answers to (`a.rs`, `a/mod.rs` → `a`). */

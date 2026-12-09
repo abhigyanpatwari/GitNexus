@@ -39,4 +39,14 @@ mod unresolved_glob {
     use unseen_crate::prelude::*;
     pub fn via_unresolved_glob() -> String { format!("{}", super::helper()) }
 }
+// A module called `std` shadows the standard crate only inside its own parent module.
+mod shadowing {
+    pub mod std { macro_rules! fwd { ($e:expr) => { $e } } pub(crate) use fwd; }
+    // E0433: the local `std` has no `println`.
+    pub fn lacks_println() { std::println!("{}", super::helper()); }
+    pub mod child {
+        // E0433: the child declares no `std`, so `std` is the standard crate, which has no `fwd`.
+        pub fn bare_in_child() -> i32 { std::fwd!(crate::helper()) }
+    }
+}
 fn main() {}
