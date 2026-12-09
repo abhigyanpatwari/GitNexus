@@ -19,7 +19,7 @@ const named = (node: SyntaxNode, kind: string) =>
 function keyParameter(node: SyntaxNode): string | undefined {
   if (node.childForFieldName('receiver')) return;
   const modifiers = named(node, 'modifiers');
-  if (!modifiers?.text.split(/\s+/).includes('operator')) return;
+  if (!/(?:^|\s)operator(?:\s|$)/u.test(modifiers?.text ?? '')) return;
   if (named(node, 'type_parameters')) return;
   const params = named(node, 'function_value_parameters')?.namedChildren.filter((n) => !n.isExtra);
   if (

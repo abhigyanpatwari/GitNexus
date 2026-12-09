@@ -13,6 +13,7 @@ import {
   type GoIndexType,
 } from './index-scalar.js';
 import {
+  GO_PREDECLARED_VALUES,
   calledGoOperand,
   namedGoOperand,
   signedGoOperand,
@@ -23,7 +24,7 @@ import { goInterfaceNeedsMethod, goMissingRequiredMethod } from './index-methods
 import { compatibleGoTypes } from './index-structure.js';
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
-export const GO_PREDECLARED_VALUES = new Set(['true', 'false', 'nil']);
+export { GO_PREDECLARED_VALUES };
 const INTEGER_TYPE = /^(u?)int(8|16|32|64)?$/;
 const MAX_UINT64 = (1n << 64n) - 1n;
 // At this midpoint, rounding to nearest-even overflows the largest finite value.

@@ -98,24 +98,27 @@ function goTypeParameterNames(declaration: string, interfaceName: string): strin
 
 /** Yield only syntax delimiters. Struct tags, rune constants and comments can all contain brackets. */
 function* goDelimiters(text: string, start: number): Generator<number> {
-  for (let i = start; i < text.length; i++) {
-    const ch = text[i];
-    if ('[]{}(),'.includes(ch)) yield i;
-    else if (ch === '"' || ch === "'" || ch === '`') i = endGoQuote(text, i, ch);
-    else if (text.startsWith('/*', i)) {
-      const end = text.indexOf('*/', i + 2);
-      i = end < 0 ? text.length : end + 1;
-    } else if (text.startsWith('//', i)) {
-      const end = text.indexOf('\n', i + 2);
-      i = end < 0 ? text.length : end;
+  let pos = start;
+  while (pos < text.length) {
+    const ch = text[pos];
+    if ('[]{}(),'.includes(ch)) yield pos;
+    else if (ch === '"' || ch === "'" || ch === '`') pos = endGoQuote(text, pos, ch);
+    else if (text.startsWith('/*', pos)) {
+      const end = text.indexOf('*/', pos + 2);
+      pos = end < 0 ? text.length : end + 1;
+    } else if (text.startsWith('//', pos)) {
+      const end = text.indexOf('\n', pos + 2);
+      pos = end < 0 ? text.length : end;
     }
+    pos++;
   }
 }
 
 function endGoQuote(text: string, start: number, quote: string): number {
-  for (let i = start + 1; i < text.length; i++) {
-    if (text[i] === quote) return i;
-    if (text[i] === '\\' && quote !== '`') i++;
+  let pos = start + 1;
+  while (pos < text.length) {
+    if (text[pos] === quote) return pos;
+    pos += text[pos] === '\\' && quote !== '`' ? 2 : 1;
   }
   return text.length;
 }

@@ -22,6 +22,14 @@ import {
   resetCppIndexDeclarations,
 } from './index-declarations.js';
 
+const NON_ARITHMETIC_EXPRESSIONS = new Set([
+  '<capturing-lambda>',
+  '<lambda>',
+  '<function>',
+  '<std-string>',
+]);
+const NON_CLASS_KEY_EXPRESSIONS = new Set(['<zero>', ...NON_ARITHMETIC_EXPRESSIONS]);
+
 const STRING_NODES = new Set(['string_literal', 'raw_string_literal']);
 
 const RECEIVER_EXPRESSIONS = new Set([
@@ -345,7 +353,7 @@ function incompatiblePointerKey(key: string, value: string, via: CppIndexRoute):
   if (value.endsWith('*')) return incompatiblePointers(key, value, via);
   return (
     fundamentalIdentity(value) !== undefined ||
-    ['<capturing-lambda>', '<lambda>', '<function>', '<std-string>'].includes(value) ||
+    NON_ARITHMETIC_EXPRESSIONS.has(value) ||
     incompatibleClassPointerSource(cppIndexDeclaration(value, via))
   );
 }
@@ -400,7 +408,7 @@ function incompatibleMapOperand(
   if (
     nonConvertingClassOrEnum(cppIndexDeclaration(key, via)) &&
     (incompatibleClassPointerSource(sourceFact) ||
-      ['<zero>', '<function>', '<capturing-lambda>', '<lambda>', '<std-string>'].includes(value) ||
+      NON_CLASS_KEY_EXPRESSIONS.has(value) ||
       nullPointer ||
       value.endsWith('*') ||
       fundamentalIdentity(value) !== undefined)
@@ -459,7 +467,7 @@ function cppRejectsTypedOperand(
     const fact = cppIndexDeclaration(type, via);
     return (
       pointer ||
-      ['<capturing-lambda>', '<lambda>', '<std-string>', '<function>'].includes(type) ||
+      NON_ARITHMETIC_EXPRESSIONS.has(type) ||
       fact?.plain === true ||
       fact?.kind === 'scoped-enum' ||
       (written.endsWith('*') && FLOATING.test(stripCppSpecifiers(type)))

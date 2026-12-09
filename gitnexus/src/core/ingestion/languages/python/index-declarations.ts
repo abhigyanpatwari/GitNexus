@@ -4,6 +4,8 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 
+const LITERAL_MEMBER_VALUES = new Set(['integer', 'string', 'true', 'false']);
+
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 type Context = NonNullable<IndexRoute['declarationContext']>;
 type Use = Context['useSite'];
@@ -28,7 +30,7 @@ function enumMember(statement: SyntaxNode): string | undefined {
   if (
     lhs?.type === 'identifier' &&
     !lhs.text.startsWith('_') &&
-    ['integer', 'string', 'true', 'false'].includes(rhs?.type)
+    LITERAL_MEMBER_VALUES.has(rhs?.type)
   )
     return lhs.text;
 }

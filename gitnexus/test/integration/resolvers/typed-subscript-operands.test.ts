@@ -90,7 +90,7 @@ describe('TypeScript index operands', () => {
     const callers = getRelationships(result(), 'CALLS')
       .filter((edge) => edge.rel.targetId === 'Method:main.ts:User.save#0')
       .map((edge) => edge.source)
-      .sort();
+      .sort(compareCodeUnits);
     const addresses = getRelationships(result(), 'CALLS')
       .filter((edge) => edge.rel.targetId === 'Method:main.ts:Address.save#0')
       .map((edge) => edge.source);
@@ -123,7 +123,11 @@ function named(values: Box<User>) { return values['tag']?.save(); }`,
   });
   it('distinguishes numeric indices from the named property of the same interface', () => {
     const calls = getRelationships(tagged(), 'CALLS').filter((edge) => edge.target === 'save');
-    expect(calls.map(({ source, rel }) => [source, rel.targetId]).sort()).toEqual([
+    expect(
+      calls
+        .map(({ source, rel }) => [source, rel.targetId])
+        .sort((left, right) => compareCodeUnits(left.join(), right.join())),
+    ).toEqual([
       ['custom', 'Method:models.ts:Address.save#0'],
       ['named', 'Method:models.ts:User.save#0'],
     ]);
@@ -228,7 +232,7 @@ function looseBoolean(v: T[]) { v[true].save() } // invalid
     const callers = getRelationships(result(), 'CALLS')
       .filter((edge) => edge.rel.targetId === 'Method:main.ts:T.save#0')
       .map((edge) => edge.source)
-      .sort();
+      .sort(compareCodeUnits);
     expect(callers).toEqual([
       'looseLiteral',
       'looseNamed',
@@ -245,7 +249,7 @@ describe('C# index operands', () => {
     const callers = getRelationships(result(), 'CALLS')
       .filter((edge) => edge.rel.targetId === 'Method:App.cs:User.Save#0')
       .map((edge) => edge.source)
-      .sort();
+      .sort(compareCodeUnits);
     expect(callers).toEqual([
       'BoolKey',
       'Custom',
@@ -282,7 +286,7 @@ class App {
     const callers = getRelationships(result(), 'CALLS')
       .filter((edge) => edge.rel.targetId === 'Method:App.cs:User.Save#0')
       .map((edge) => edge.source)
-      .sort();
+      .sort(compareCodeUnits);
     expect(callers).toEqual(['GoodConstant', 'GoodFloat', 'GoodLiteral', 'GoodWiden']);
   });
 });
@@ -338,7 +342,7 @@ namespace Local {
     const callers = getRelationships(result(), 'CALLS')
       .filter((edge) => edge.rel.targetId === 'Method:App.cs:User.Save#0')
       .map((edge) => edge.source)
-      .sort();
+      .sort(compareCodeUnits);
     expect(callers).toEqual(expected);
   });
 });
@@ -363,7 +367,7 @@ function anyReceiver(v: any) { v[true].save() }`,
     const callers = getRelationships(result(), 'CALLS')
       .filter((edge) => edge.rel.targetId === 'Method:probe.ts:User.save#0')
       .map((edge) => edge.source)
-      .sort();
+      .sort(compareCodeUnits);
     expect(callers).toEqual(['anyKey', 'arrayNumber', 'genericNamed', 'narrow', 'neverKey']);
   });
 });
@@ -406,8 +410,8 @@ function localNamed(v: Array<User>) { v['missing'].save() }`,
         calls
           .filter(({ rel }) => rel.targetId === 'Method:probe.ts:User.save#0')
           .map(({ source }) => source)
-          .sort(),
-      ).toEqual(users.sort());
+          .sort(compareCodeUnits),
+      ).toEqual(users.sort(compareCodeUnits));
       expect(
         calls
           .filter(({ rel }) => rel.targetId === 'Method:probe.ts:Address.save#0')
@@ -458,7 +462,11 @@ function other(xs: Numeric<Element>) { return xs['1'].save() }`,
   });
   it('uses the exact property before the index signature', () => {
     const calls = getRelationships(result(), 'CALLS').filter(({ target }) => target === 'save');
-    expect(calls.map(({ source, rel }) => [source, rel.targetId]).sort()).toEqual([
+    expect(
+      calls
+        .map(({ source, rel }) => [source, rel.targetId])
+        .sort((left, right) => compareCodeUnits(left.join(), right.join())),
+    ).toEqual([
       ['byNumber', 'Method:numeric.ts:Special.save#0'],
       ['numeric', 'Method:numeric.ts:Special.save#0'],
       ['only', 'Method:numeric.ts:Special.save#0'],
@@ -526,7 +534,7 @@ function delimiter(v: Table<User>) { v['left|~ right'].save() }`,
     const callers = getRelationships(result(), 'CALLS')
       .filter(({ rel }) => rel.targetId === 'Method:probe.ts:User.save#0')
       .map(({ source }) => source)
-      .sort();
+      .sort(compareCodeUnits);
     expect(callers).toEqual(['delimiter', 'escaped', 'longProperty']);
   });
 });
@@ -586,13 +594,13 @@ function methodNumeric(v: Methods<User>) { return v[0].save() }`,
         calls
           .filter(({ rel }) => rel.targetId === 'Method:probe.ts:User.save#0')
           .map(({ source }) => source)
-          .sort(),
-      ).toEqual(users.sort());
+          .sort(compareCodeUnits),
+      ).toEqual(users.sort(compareCodeUnits));
       expect(
         calls
           .filter(({ rel }) => rel.targetId === 'Method:probe.ts:Address.save#0')
           .map(({ source }) => source)
-          .sort(),
+          .sort(compareCodeUnits),
       ).toEqual(['methodNumeric', 'namedOwner', 'numeric', 'quotedNumeric']);
     });
   },
@@ -737,7 +745,11 @@ class App {
       ...getRelationships(result(), 'ACCESSES'),
       ...getRelationships(result(), 'CALLS'),
     ].filter(({ source }) => source.startsWith(prefix));
-    expect(edges.map(({ source, rel }) => [source, rel.type, rel.targetId]).sort()).toEqual(
+    expect(
+      edges
+        .map(({ source, rel }) => [source, rel.type, rel.targetId])
+        .sort((left, right) => compareCodeUnits(left.join(), right.join())),
+    ).toEqual(
       accepted
         ? [
             ['ValidNested', 'ACCESSES', 'Property:App.cs:User.Marker'],
@@ -820,7 +832,7 @@ class App {
     const calls = getRelationships(result(), 'CALLS').filter(
       ({ rel }) => rel.targetId === 'Method:Models.cs:User.Save#0',
     );
-    expect(calls.map(({ source }) => source).sort()).toEqual([
+    expect(calls.map(({ source }) => source).sort(compareCodeUnits)).toEqual([
       'Array',
       'Imported',
       'Inherited',

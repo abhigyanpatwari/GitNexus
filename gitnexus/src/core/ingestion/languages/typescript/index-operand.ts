@@ -27,6 +27,17 @@ import {
   type IndexProperty,
 } from './index-signatures.js';
 
+const SIMPLE_PROPERTY_KEYS = new Set(['identifier', 'number', 'string']);
+const INVALID_INDEX_TYPE_NAMES = new Set([
+  'boolean',
+  'true',
+  'false',
+  'bigint',
+  'null',
+  'undefined',
+  'object',
+]);
+
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 type StatementEvidence = Map<string, Map<number, boolean>>;
 interface BindingEvidence extends TsIndexValueFacts {
@@ -49,7 +60,7 @@ function simpleReceiver(node: SyntaxNode | null): boolean {
     }
     if (node.type === 'subscript_expression') {
       const key = node.childForFieldName('index');
-      if (!key || !['identifier', 'number', 'string'].includes(key.type)) return false;
+      if (!key || !SIMPLE_PROPERTY_KEYS.has(key.type)) return false;
     } else if (node.type !== 'member_expression') return false;
     node = node.childForFieldName('object');
   }
@@ -309,8 +320,7 @@ function builtinArray(type: string, name: string, via: IndexRoute): boolean {
 type OperandType = IndexKeyType | 'numeric-string' | 'property-key' | 'invalid';
 
 function operandType(spelling: string): OperandType | undefined {
-  if (['boolean', 'true', 'false', 'bigint', 'null', 'undefined', 'object'].includes(spelling))
-    return 'invalid';
+  if (INVALID_INDEX_TYPE_NAMES.has(spelling)) return 'invalid';
   if (spelling === 'numeric-string' || spelling.startsWith('n:')) return 'numeric-string';
   if (spelling.startsWith('p:') || spelling.startsWith('h:')) return 'string';
   const named = indexKeyType(spelling);

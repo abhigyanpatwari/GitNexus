@@ -612,7 +612,7 @@ function hostScriptPositions(
   config: Projects | undefined,
   hostFiles: ReadonlySet<string> | undefined,
 ) {
-  return !hostFiles || hostFiles.has(file.filePath)
+  return (hostFiles?.has(file.filePath) ?? true)
     ? facts.globalNames
     : declarationPositions(facts, file.filePath, project, config?.nodeWorkspacePackages);
 }

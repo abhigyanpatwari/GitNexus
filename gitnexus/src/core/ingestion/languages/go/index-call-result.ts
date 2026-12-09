@@ -88,7 +88,7 @@ function bindGoIndexedCall(
   const base = decodeReceiverChain(site.receiverChain)?.baseReceiverName;
   if (!base?.startsWith(CALL_BASE)) return;
   const scope = indexes.scopeTree.getScope(site.inScope);
-  if (!scope || scope.typeBindings.has(base)) return;
+  if (scope?.typeBindings.has(base) !== false) return;
   const [name, , , arity, ...args] = base.slice(CALL_BASE.length).split(':');
   const selected = selectGoName(
     name,

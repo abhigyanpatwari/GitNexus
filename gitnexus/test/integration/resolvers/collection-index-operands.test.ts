@@ -1,3 +1,4 @@
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -637,26 +638,30 @@ for (const fixture of cases) {
       );
       it('reaches the element method only for supported or indeterminate keys', () => {
         const edges = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'save');
-        expect(edges.map((edge) => [edge.source, edge.rel.targetId]).sort()).toEqual(
+        expect(
+          edges
+            .map((edge) => [edge.source, edge.rel.targetId])
+            .sort((left, right) => compareCodeUnits(left.join(), right.join())),
+        ).toEqual(
           fixture.calls
             .map((caller) => [
               caller,
               `${fixture.language === SupportedLanguages.Rust ? 'Function' : 'Method'}:${fixture.file}:${fixture.owner ?? 'User'}.save#0`,
             ])
-            .sort(),
+            .sort((left, right) => compareCodeUnits(left.join(), right.join())),
         );
       });
       const reads = fixture.reads;
       if (reads) {
         it('preserves valid member reads and removes those beyond a rejected index', () => {
           const accesses = getRelationships(result(), 'ACCESSES').filter(
-            (edge) => !fixture.readMembers || fixture.readMembers.includes(edge.target),
+            (edge) => fixture.readMembers?.includes(edge.target) ?? true,
           );
           for (const [caller, expected] of Object.entries(reads)) {
             const targets = accesses
               .filter((edge) => edge.source === caller)
               .map((edge) => edge.rel.targetId.split(':').at(-1)?.split('#')[0])
-              .sort();
+              .sort(compareCodeUnits);
             expect(targets, caller).toEqual(expected);
           }
         });

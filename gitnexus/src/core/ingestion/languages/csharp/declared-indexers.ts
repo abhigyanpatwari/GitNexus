@@ -17,11 +17,24 @@ import {
   isUnconstrainedCsharpParameter,
 } from './indexer-bases.js';
 
+const INDEXER_OWNER_TYPES = new Set(['Class', 'Struct', 'Record', 'Interface']);
+const RANGE_PATTERN_MEMBERS = new Set(['Slice', 'Length', 'Count']);
+const SPECIAL_INDEX_OPERANDS = new Set(['<lambda>', '<method>', '<range>', '<from-end>']);
+const NON_NUMERIC_KEY_OPERANDS = new Set([
+  'bool',
+  'char',
+  'string',
+  'object',
+  'null',
+  ...SPECIAL_INDEX_OPERANDS,
+]);
+const NON_CONSTANT_ZERO = new Set(['nonzero', 'runtime']);
+
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 type Context = NonNullable<IndexRoute['declarationContext']>;
 
 const soleByScope = new WeakMap<Scope, SymbolDefinition | null | undefined>();
-const typeDeclarations = new Set(['Class', 'Struct', 'Record', 'Interface', 'Enum']);
+const typeDeclarations = new Set([...INDEXER_OWNER_TYPES, 'Enum']);
 const valueDeclarations = new Set(['Method', 'Property', 'Field', 'Function', 'Variable']);
 
 /** Undefined means this level has no indexers. Null stops lookup at an opaque overload set. */
@@ -51,7 +64,8 @@ function typeAt(
   if (name.includes('.')) return resolveQualifiedClassSpelling(scope, name, context.indexes);
   if (bindsTypeParameter(scope, name, context.indexes)) return;
   const options = { purpose: 'type' as const, position };
-  for (let at = scope; at; ) {
+  let at = scope;
+  while (at) {
     const claim = lookupNameClaim(at, name, context.indexes, options);
     const types = claim.bindings
       .map((ref) => ref.def)
@@ -116,7 +130,7 @@ function lookupIndexerOwner(
   if (!owner?.declarationRange || !visibleOwner(owner, spelling, tiers(scope))) return;
   // A class cannot inherit an indexer from the interfaces it implements.
   if (parent && owner.type === 'Interface') return null;
-  if (!['Class', 'Struct', 'Record', 'Interface'].includes(owner.type)) return;
+  if (!INDEXER_OWNER_TYPES.has(owner.type)) return;
   const args = typeApplicationArguments(written);
   if ((owner.typeParameters?.length ?? 0) !== (args?.length ?? 0)) return;
   const id = makeScopeId({
@@ -183,7 +197,7 @@ export function mayUseCsharpRangePattern(
     if (!level) return false;
     if (
       level.scope.ownedDefs.some((def) =>
-        ['Slice', 'Length', 'Count'].includes(def.qualifiedName?.split('.').at(-1)),
+        RANGE_PATTERN_MEMBERS.has(def.qualifiedName?.split('.').at(-1)),
       )
     )
       return true;
@@ -268,7 +282,7 @@ export function incompatibleCsharpDeclaredKey(
     return (
       isCsharpReservedTypeKeyword(source) ||
       source === 'null' ||
-      ['<lambda>', '<method>', '<range>', '<from-end>'].includes(source) ||
+      SPECIAL_INDEX_OPERANDS.has(source) ||
       source.endsWith('*') ||
       excludesCsharpPrimitiveConversion(via, tiers, undefined, [])
     );
@@ -280,27 +294,13 @@ export function incompatibleCsharpDeclaredKey(
       !(target.type === 'Struct' && closedConversionOwner(key, ctx, tiers)))
   )
     return false;
-  if (
-    [
-      'bool',
-      'char',
-      'string',
-      'object',
-      'null',
-      '<lambda>',
-      '<method>',
-      '<range>',
-      '<from-end>',
-    ].includes(source) ||
-    source.endsWith('*')
-  )
-    return true;
+  if (NON_NUMERIC_KEY_OPERANDS.has(source) || source.endsWith('*')) return true;
   if (!isCsharpReservedTypeKeyword(source))
     return excludesCsharpPrimitiveConversion(via, tiers, target);
   // Numeric constants equal to zero convert to every enum, including 0L and 0.0.
   if (target.type === 'Struct' || ctx.operandBinding?.source === 'parameter-annotation')
     return true;
-  if (['nonzero', 'runtime'].includes(literal)) return true;
+  if (NON_CONSTANT_ZERO.has(literal)) return true;
   return literal !== undefined && /^-?\d+$/u.test(literal) && BigInt(literal) !== 0n;
 }
 

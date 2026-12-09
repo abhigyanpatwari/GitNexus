@@ -62,7 +62,7 @@ export function recordStaticIndexMembers(
 ): void {
   if (!owner || !modifier(owner, 'static') || modifier(owner, 'partial')) return;
   const body = owner.childForFieldName('body');
-  if (!body || body.namedChildren.some((m) => m.type.startsWith('preproc_'))) return;
+  if (body?.namedChildren.some((m) => m.type.startsWith('preproc_')) ?? true) return;
   const values = body.namedChildren.flatMap(staticMember);
   if (values.length)
     (facts.staticIndexMembers ??= {})[
@@ -118,7 +118,7 @@ function importedMember(name: string, via: Route): string | undefined {
   if (claim.bindings.some((ref) => ref.def.type !== 'Method')) return;
   const tree = indexes.scopeTree,
     data = fileValues.get(tree);
-  if (!data || data.ambiguousGlobals) return;
+  if (data?.ambiguousGlobals !== false) return;
   const imports: string[] = [];
   for (let at = tree.getScope(useSite.inScope); at; at = tree.getParent(at.id)) {
     if (

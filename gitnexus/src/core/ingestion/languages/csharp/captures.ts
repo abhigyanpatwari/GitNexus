@@ -39,6 +39,8 @@ import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captur
 import { indexBindingDigest } from '../../utils/receiver-chain-codec.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 
+const RESTRICTED_ACCESS = new Set(['private', 'protected', 'internal']);
+
 /** Declaration anchors that carry function-like arity metadata. */
 const FUNCTION_DECL_TAGS = [
   '@declaration.method',
@@ -56,8 +58,7 @@ function publicGetter(node: SyntaxNode): boolean {
     !hasModifier(node, 'public') &&
     (!interfaceMember ||
       node.namedChildren.some(
-        (child) =>
-          child.type === 'modifier' && ['private', 'protected', 'internal'].includes(child.text),
+        (child) => child.type === 'modifier' && RESTRICTED_ACCESS.has(child.text),
       ))
   )
     return false;

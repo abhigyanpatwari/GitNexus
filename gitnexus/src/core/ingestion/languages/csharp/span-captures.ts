@@ -1,5 +1,11 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
+const NESTED_FUNCTIONS = new Set([
+  'lambda_expression',
+  'anonymous_method_expression',
+  'local_function_statement',
+]);
+
 export interface SpanCaptureFacts {
   capturedSpanSites?: Record<string, true>;
 }
@@ -41,12 +47,7 @@ function capturesParameter(access: SyntaxNode, method: SyntaxNode, name: string)
     child = at, at = at.parent
   ) {
     if (at.type === 'block' && earlierDeclaration(child, name)) return false;
-    if (
-      !['lambda_expression', 'anonymous_method_expression', 'local_function_statement'].includes(
-        at.type,
-      )
-    )
-      continue;
+    if (!NESTED_FUNCTIONS.has(at.type)) continue;
     if (shadowsParameter(at, name)) return false;
     captured = true;
   }

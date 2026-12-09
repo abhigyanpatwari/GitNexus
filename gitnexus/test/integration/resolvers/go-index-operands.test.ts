@@ -97,7 +97,7 @@ it('keeps compiler-accepted Go targets with long receivers and operand names', a
   const callers = getRelationships(graph, 'CALLS')
     .filter(({ rel }) => rel.targetId === 'Method:case.go:User.Save#0')
     .map(({ source }) => source)
-    .sort();
+    .sort(compareCodeUnits);
   expect(callers).toEqual(['GoodLongBinding', 'GoodLongReceiver', 'StableName']);
 });
 
@@ -119,7 +119,7 @@ func RejectedVar(v []User) { var _, key string = "", "x"; v[key].Save() }
   const callers = getRelationships(result, 'CALLS')
     .filter(({ rel }) => rel.targetId === 'Method:main.go:User.Save#0')
     .map(({ source }) => source)
-    .sort();
+    .sort(compareCodeUnits);
   expect(callers).toEqual(['AcceptedConst', 'AcceptedVar']);
 });
 
@@ -188,7 +188,7 @@ it('preserves the compiler-accepted Go targets through a worker parse and a disk
     calls
       .filter((edge) => edge.rel.targetId === target)
       .map((edge) => edge.source)
-      .sort();
+      .sort(compareCodeUnits);
   const main = callers('Method:main.go:User.Save#0');
   const siblings = callers('Method:shadow/users.go:ShadowUser.Save#0');
   expect(main).toEqual([

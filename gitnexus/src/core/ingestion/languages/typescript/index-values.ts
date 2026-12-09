@@ -1,6 +1,10 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalTypeScriptName, numericLiteralValue } from './identifiers.js';
 
+const PRIMITIVE_RESULTS = new Set(['boolean', 'number', 'symbol', 'bigint', 'object']);
+const DECLARATION_NAMES = new Set(['identifier', 'type_identifier']);
+const SIGNS = new Set(['+', '-']);
+
 interface ValueFact {
   readonly value?: string;
   readonly result?: string;
@@ -32,10 +36,7 @@ function constantValue(node: SyntaxNode | null): string | undefined {
 
 function functionResult(decl: SyntaxNode): string | undefined {
   const annotation = decl.childForFieldName('return_type')?.lastNamedChild?.text;
-  if (annotation)
-    return ['boolean', 'number', 'symbol', 'bigint', 'object'].includes(annotation)
-      ? annotation
-      : undefined;
+  if (annotation) return PRIMITIVE_RESULTS.has(annotation) ? annotation : undefined;
   if (decl.children.some((node) => node.type === 'async')) return;
   const statements = decl.childForFieldName('body')?.namedChildren.filter((node) => !node.isExtra);
   if (statements?.length === 1 && statements[0].type === 'return_statement')
@@ -47,7 +48,7 @@ function addDeclaration(
   id: SyntaxNode | null,
   fact?: ValueFact,
 ): void {
-  if (!id || !['identifier', 'type_identifier'].includes(id.type)) return;
+  if (!id || !DECLARATION_NAMES.has(id.type)) return;
   const name = canonicalTypeScriptName(id.text);
   out.set(name, out.has(name) ? undefined : fact);
 }
@@ -180,7 +181,7 @@ function moduleValue(
 }
 
 function valueAccess(node: SyntaxNode) {
-  const unary = node.type === 'unary_expression' && ['+', '-'].includes(node.firstChild?.type);
+  const unary = node.type === 'unary_expression' && SIGNS.has(node.firstChild?.type);
   const negative = unary && node.firstChild?.type === '-';
   if (unary) node = node.childForFieldName('argument') ?? node;
   const invoked = node.type === 'call_expression';

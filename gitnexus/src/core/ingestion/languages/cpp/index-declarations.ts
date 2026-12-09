@@ -4,6 +4,12 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 
+const INDEXABLE_MEMBER_DECLARATIONS = new Set([
+  'field_declaration',
+  'function_definition',
+  'declaration',
+]);
+
 type Route = Extract<ElementAccessRoute, { kind: 'index' }>;
 
 export interface CppIndexDeclaration {
@@ -72,7 +78,7 @@ function indexableMembers(members: SyntaxNode, plain: boolean) {
   const conversions: SyntaxNode[] = [];
   for (const member of members.namedChildren) {
     if (member.isExtra || member.type === 'access_specifier') continue;
-    if (!['field_declaration', 'function_definition', 'declaration'].includes(member.type)) return;
+    if (!INDEXABLE_MEMBER_DECLARATIONS.has(member.type)) return;
     const cast = member.descendantsOfType('operator_cast');
     conversions.push(...cast);
     if (!member.childForFieldName('type') || cast.length) plain = false;

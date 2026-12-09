@@ -1,3 +1,4 @@
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { rangesOverlap } from 'gitnexus-shared';
@@ -19,7 +20,7 @@ it('rejects invalid native array offsets while preserving ArrayAccess calls', as
   const callers = getRelationships(result, 'CALLS')
     .filter((edge) => edge.rel.targetId === 'Method:main.php:User.save#0')
     .map((edge) => edge.source)
-    .sort();
+    .sort(compareCodeUnits);
   expect(callers).toEqual([
     'replaceByCall',
     'replaceByConstructor',
@@ -50,7 +51,7 @@ it('retains the native-array refusal across a parse shard, including a literal r
       def.type === 'Function' && range && refused.some((site) => rangesOverlap(range, site.atRange))
     );
   });
-  expect(callers.map((def) => def.qualifiedName).sort()).toEqual([
+  expect(callers.map((def) => def.qualifiedName).sort(compareCodeUnits)).toEqual([
     'badArray',
     'badDirect',
     'badDisplay',

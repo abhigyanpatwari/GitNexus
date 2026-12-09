@@ -13,6 +13,9 @@ import {
 import { isKotlinOrdinaryGetter } from './capture-side-channel.js';
 import { canonicalName } from './identifiers.js';
 
+const SIGNS = new Set(['+', '-']);
+const NON_NOMINAL_KEYS = new Set(['Nothing?', 'IntRange', '<function>']);
+
 export interface KotlinIndexFacts {
   evidence?: typeof kotlinIndexOperand;
   readonly ordinaryGetters: string[];
@@ -112,7 +115,7 @@ export function kotlinIndexOperand(
   if (operands?.length !== 1) return undefined;
   let operand = kotlinIndexExpression(operands[0]);
   let negative = false;
-  if (operand.type === 'prefix_expression' && ['+', '-'].includes(operand.firstChild?.text)) {
+  if (operand.type === 'prefix_expression' && SIGNS.has(operand.firstChild?.text)) {
     negative = operand.firstChild.text === '-';
     operand = kotlinIndexExpression(operand.firstNamedChild);
     // Unary +/- may promote a narrow value or be overloaded by user code.
@@ -180,7 +183,7 @@ function incompatibleNominalKey(
       /^(integer|unsigned)\d+$/.test(value) ||
       value.startsWith('<class>.') ||
       value.startsWith('<enum>.') ||
-      ['Nothing?', 'IntRange', '<function>'].includes(value)
+      NON_NOMINAL_KEYS.has(value)
     );
   const owner = kotlinIndexClass(expected, via);
   if (!owner) return false;

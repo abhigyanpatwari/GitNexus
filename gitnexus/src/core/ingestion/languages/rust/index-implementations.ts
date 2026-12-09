@@ -4,6 +4,20 @@ import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 
+const BUILTIN_ATTRIBUTES = new Set([
+  'allow',
+  'warn',
+  'deny',
+  'forbid',
+  'repr',
+  'inline',
+  'test',
+  'must_use',
+  'deprecated',
+  'doc',
+]);
+const CONCRETE_INDEX_KEYS = new Set(['usize', 'bool']);
+
 type Route = Extract<ElementAccessRoute, { kind: 'index' }>;
 type Key = { readonly name: string; readonly parameter?: number };
 interface Nominal {
@@ -131,21 +145,7 @@ function opaqueRustItem(node: SyntaxNode): boolean {
         .every((arg) => !arg.trim() || builtins.has(arg.trim()))
     );
   }
-  return (
-    name !== undefined &&
-    ![
-      'allow',
-      'warn',
-      'deny',
-      'forbid',
-      'repr',
-      'inline',
-      'test',
-      'must_use',
-      'deprecated',
-      'doc',
-    ].includes(name)
-  );
+  return name !== undefined && !BUILTIN_ATTRIBUTES.has(name);
 }
 
 function unboundedRustParameters(root: SyntaxNode): [string, string[]][] {
@@ -273,7 +273,7 @@ export function rangeMemberIsUnrelated(
   const ctx = via.declarationContext;
   const data = ctx && registered.get(ctx.indexes.scopeTree);
   const owners = data?.methods.get(member);
-  if (!owners || owners.has('<unknown>')) return false;
+  if (owners?.has('<unknown>') !== false) return false;
   const override = element ? '<override>.[' + element + ']' : '<override>.str';
   if (owners.has(override))
     return element ? owners.has(element) : [...owners].some((name) => !name.startsWith('<'));
@@ -333,7 +333,7 @@ export function rustVariantKey(node: SyntaxNode): string | undefined {
 export function closedRustKey(value: string, via: Route, container: string): boolean {
   const ctx = via.declarationContext;
   const data = ctx && registered.get(ctx.indexes.scopeTree);
-  if (!data || data.opaque || data.impls.get(container)?.some((i) => i.trait === 'Index'))
+  if (data?.opaque !== false || data.impls.get(container)?.some((i) => i.trait === 'Index'))
     return false;
   const [kind, name, variant] = value.split('.');
   if (kind === '<unit>') return visibleNominal(name, via)?.unit === true;
@@ -393,7 +393,7 @@ function soleIndexKey(written: string, via: Route): string | undefined {
     name = /^(\w+)\s*(?:<|$)/.exec(written)?.[1];
   if (!name || !ctx) return;
   const data = registered.get(ctx.indexes.scopeTree);
-  if (!data || data.opaque || !data.impls.has(name)) return;
+  if (data?.opaque !== false || !data.impls.has(name)) return;
   if (!visibleNominal(name, via) || !importedRustIndex(via)) return;
   const implementations = data.impls.get(name) ?? [];
   if (implementations.some((i) => i.trait !== 'Index')) return;
@@ -411,7 +411,7 @@ export function rejectsDeclaredRustIndex(written: string, actual: string, via: R
   if (via.operand?.kind === 'type' && via.operand.value.trim() === key) return false;
   const formal = via.operand?.value;
   if (formal?.startsWith('<parameter>.') && formal.slice(12) === key) return false;
-  if (!['usize', 'bool'].includes(key) && !rustKeyTypeParameter(key, via)) return false;
+  if (!CONCRETE_INDEX_KEYS.has(key) && !rustKeyTypeParameter(key, via)) return false;
   if (actual === '<integer>') return !integer.test(key);
   if (actual === '<negative>') return !/^i(?:8|16|32|64|128|size)$/.test(key);
   return primitive.test(actual) || actual.startsWith('&') || actual.startsWith('<');
@@ -420,7 +420,7 @@ export function rejectsDeclaredRustIndex(written: string, actual: string, via: R
 export function rejectsLocalRustBorrow(key: string, actual: string, via: Route): boolean {
   const ctx = via.declarationContext,
     data = ctx && registered.get(ctx.indexes.scopeTree);
-  if (!data || data.opaque || !actual.startsWith('&')) return false;
+  if (data?.opaque !== false || !actual.startsWith('&')) return false;
   const name = actual.slice(1);
   if (name !== 'str' && !primitive.test(name) && name !== '<integer>') return false;
   if (key.startsWith('*const ') || key.startsWith('*mut ')) return true;

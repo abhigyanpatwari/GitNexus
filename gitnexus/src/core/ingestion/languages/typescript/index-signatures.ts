@@ -9,6 +9,13 @@ import { resolveTsTarget } from './import-target.js';
 import { indexedInvocationFiles, registerIndexedInvocations } from './indexed-invocations.js';
 import { declarationScope } from './module-kind.js';
 
+const INDEX_SIGNATURE_BODIES = new Set(['interface_body', 'object_type', 'class_body']);
+const DECLARATION_WRAPPERS = new Set([
+  'export_statement',
+  'expression_statement',
+  'ambient_declaration',
+]);
+
 export type IndexKeyType = 'number' | 'string' | 'symbol';
 export interface IndexProperty {
   name: string;
@@ -43,7 +50,7 @@ export function indexKeyType(spelling: string | undefined): IndexKeyType | undef
 /** Inherited members or a second call/index signature may change the result. */
 function soleIndexSignature(declaration: SyntaxNode): IndexSignature | undefined {
   const body = declaration.childForFieldName('body') ?? declaration.childForFieldName('value');
-  if (!body || !['interface_body', 'object_type', 'class_body'].includes(body.type)) return;
+  if (!body || !INDEX_SIGNATURE_BODIES.has(body.type)) return;
   const heritage = declaration.namedChildren.find(
     (n) => n.type === 'extends_type_clause' || n.type === 'class_heritage',
   );
@@ -146,12 +153,7 @@ function signatureFromMembers(body: SyntaxNode): IndexSignature | undefined {
 
 function enclosingMergeRegion(declaration: SyntaxNode): string | undefined {
   let statement = declaration;
-  while (
-    statement.parent &&
-    ['export_statement', 'expression_statement', 'ambient_declaration'].includes(
-      statement.parent.type,
-    )
-  ) {
+  while (statement.parent && DECLARATION_WRAPPERS.has(statement.parent.type)) {
     statement = statement.parent;
   }
   if (statement.parent?.type !== 'statement_block') return;

@@ -3,6 +3,8 @@ import type { KotlinIndexDeclarations } from './index-operators.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { canonicalName } from './identifiers.js';
 
+const EXPRESSION_SCOPES = new Set(['anonymous_function', 'if_expression', 'when_expression']);
+
 interface Value {
   result?: string;
   constant?: string;
@@ -85,7 +87,7 @@ function moduleDeclaration(decl: SyntaxNode): [string, Value] | undefined {
   const variable = named(decl, 'variable_declaration');
   const id = variable && named(variable, 'simple_identifier');
   if (!id) return;
-  const isConst = named(decl, 'modifiers')?.text.split(/\s+/).includes('const');
+  const isConst = /(?:^|\s)const(?:\s|$)/u.test(named(decl, 'modifiers')?.text ?? '');
   const written = named(variable, 'user_type')?.text;
   return [
     id.text,
@@ -140,8 +142,7 @@ function expressionFunction(node: SyntaxNode): { fn: SyntaxNode; inRun: boolean 
       if (!isPlainRun(at)) return;
       inRun = true;
     }
-    if (['anonymous_function', 'block', 'if_expression', 'when_expression'].includes(at.type))
-      return;
+    if (EXPRESSION_SCOPES.has(at.type)) return;
     if (at.type !== 'function_body') continue;
     const fn = topLevelExpressionBody(at);
     return fn && { fn, inRun };

@@ -4,6 +4,9 @@ import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js'
 import { goConstantInitializer } from './index-constant.js';
 import { goIndexType, selectGoName } from './index-scalar.js';
 
+const TYPE_DECLARATIONS = new Set(['Typedef', 'TypeAlias', 'Struct', 'Interface']);
+export const GO_PREDECLARED_VALUES = new Set(['true', 'false', 'nil']);
+
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 type Context = NonNullable<IndexRoute['declarationContext']>;
 type Site = { scope: ScopeId; position?: SourcePosition };
@@ -43,8 +46,7 @@ export function calledGoOperand(name: string, route: IndexRoute): IndexRoute {
   if (selected === 'predeclared') return typedRoute(name, site, route);
   if (!selected) return { ...route, operand: undefined };
   const { def } = selected;
-  if (['Typedef', 'TypeAlias', 'Struct', 'Interface'].includes(def.type))
-    return typedRoute(name, site, route);
+  if (TYPE_DECLARATIONS.has(def.type)) return typedRoute(name, site, route);
   if (def.type !== 'Function' || !def.returnType || !def.declarationRange)
     return { ...route, operand: undefined };
   return typedRoute(
@@ -82,7 +84,7 @@ export function signedGoOperand(name: string, route: IndexRoute): IndexRoute {
   const ctx = route.declarationContext;
   if (!ctx) return { ...route, operand: undefined };
   if (
-    ['true', 'false', 'nil'].includes(name) &&
+    GO_PREDECLARED_VALUES.has(name) &&
     selectGoName(name, useSite(ctx), ctx.indexes, 'value') === 'predeclared'
   )
     return { ...route, operand: { kind: 'literal', value: 'invalid' } };

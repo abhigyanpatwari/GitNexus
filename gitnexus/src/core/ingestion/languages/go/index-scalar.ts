@@ -16,6 +16,8 @@ import {
   type GoTypeSite,
 } from './index-structure.js';
 
+const UNDERLYING_TYPE_DECLARATIONS = new Set(['Typedef', 'TypeAlias', 'Interface']);
+
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 export const GO_INDEX_SCALAR =
   /^(?:bool|string|byte|rune|u?int(?:8|16|32|64)?|uintptr|float(?:32|64)|complex(?:64|128))$/;
@@ -140,8 +142,7 @@ function resolveGoIndexType(
     if (selected === undefined) return undefined;
     const { def, scope } = selected;
     if (def.type === 'Struct') return goIndexStruct(def, scope, indexes, identity);
-    if (!def.declaredType || !['Typedef', 'TypeAlias', 'Interface'].includes(def.type))
-      return undefined;
+    if (!def.declaredType || !UNDERLYING_TYPE_DECLARATIONS.has(def.type)) return undefined;
     const key = goTypeDeclarationKey(def);
     if (seen.has(key)) return undefined;
     seen.add(key);

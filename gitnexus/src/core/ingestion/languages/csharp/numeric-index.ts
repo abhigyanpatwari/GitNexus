@@ -1,24 +1,27 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 // Standard implicit numeric conversions between the reserved C# primitive types.
-const conversions = new Map<string, readonly string[]>([
-  ['sbyte', ['short', 'int', 'long', 'float', 'double', 'decimal']],
-  ['byte', ['short', 'ushort', 'int', 'uint', 'long', 'ulong', 'float', 'double', 'decimal']],
-  ['short', ['int', 'long', 'float', 'double', 'decimal']],
-  ['ushort', ['int', 'uint', 'long', 'ulong', 'float', 'double', 'decimal']],
-  ['int', ['long', 'float', 'double', 'decimal']],
-  ['uint', ['long', 'ulong', 'float', 'double', 'decimal']],
-  ['long', ['float', 'double', 'decimal']],
-  ['ulong', ['float', 'double', 'decimal']],
-  ['char', ['ushort', 'int', 'uint', 'long', 'ulong', 'float', 'double', 'decimal']],
-  ['float', ['double']],
-  ['double', []],
-  ['decimal', []],
+const conversions = new Map<string, ReadonlySet<string>>([
+  ['sbyte', new Set(['short', 'int', 'long', 'float', 'double', 'decimal'])],
+  [
+    'byte',
+    new Set(['short', 'ushort', 'int', 'uint', 'long', 'ulong', 'float', 'double', 'decimal']),
+  ],
+  ['short', new Set(['int', 'long', 'float', 'double', 'decimal'])],
+  ['ushort', new Set(['int', 'uint', 'long', 'ulong', 'float', 'double', 'decimal'])],
+  ['int', new Set(['long', 'float', 'double', 'decimal'])],
+  ['uint', new Set(['long', 'ulong', 'float', 'double', 'decimal'])],
+  ['long', new Set(['float', 'double', 'decimal'])],
+  ['ulong', new Set(['float', 'double', 'decimal'])],
+  ['char', new Set(['ushort', 'int', 'uint', 'long', 'ulong', 'float', 'double', 'decimal'])],
+  ['float', new Set(['double'])],
+  ['double', new Set([])],
+  ['decimal', new Set([])],
 ]);
 
 /** Only a standard conversion can follow a user-defined conversion. */
 export function convertsCsharpResult(from: string, to: string): boolean {
-  return from === to || to === 'object' || conversions.get(from)?.includes(to) === true;
+  return from === to || to === 'object' || conversions.get(from)?.has(to) === true;
 }
 
 const constantRanges = new Map<string, readonly [bigint, bigint]>([
@@ -96,7 +99,7 @@ export function incompatibleNumericKey(
   parameter: boolean,
 ): boolean {
   const targets = conversions.get(source);
-  if (!targets || !conversions.has(key) || key === source || targets.includes(key)) return false;
+  if (!targets || !conversions.has(key) || key === source || targets.has(key)) return false;
   const range = constantRanges.get(key);
   if (!range || (source !== 'int' && !(source === 'long' && key === 'ulong'))) return true;
   // A parameter cannot be a constant expression. An indexed local or field

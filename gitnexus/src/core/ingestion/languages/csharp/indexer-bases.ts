@@ -6,6 +6,8 @@ import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import type { StaticIndexFacts } from './static-index-values.js';
 import { firstBaseText } from './receiver-binding.js';
 
+const LENGTH_PROPERTIES = new Set(['Length', 'Count']);
+
 /** The first entry in a class base list is the only one that can be a class.
  * A null entry marks a partial declaration; an empty spelling marks a root. */
 interface IndexerFacts extends StaticIndexFacts, SpanCaptureFacts {
@@ -124,9 +126,7 @@ function sliceLengthProperty(node: SyntaxNode): boolean {
 /** A public, unique instance Slice(int,int) on a closed root is a known range result. */
 function rootSliceResult(members: readonly SyntaxNode[]): string | undefined {
   if (members.some((m) => m.type.startsWith('preproc_'))) return;
-  const length = members.filter((m) =>
-    ['Length', 'Count'].includes(m.childForFieldName('name')?.text),
-  );
+  const length = members.filter((m) => LENGTH_PROPERTIES.has(m.childForFieldName('name')?.text));
   if (length.length !== 1 || !sliceLengthProperty(length[0])) return;
   const slices = members.filter((m) => m.childForFieldName('name')?.text === 'Slice');
   if (slices.length !== 1) return;

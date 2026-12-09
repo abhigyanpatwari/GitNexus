@@ -3,6 +3,9 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 import { namedPythonSequenceKey, sequenceSliceOperand } from './index-declarations.js';
 import { pythonMemberDisplays } from './index-displays.js';
+
+const SIGNS = new Set(['-', '+']);
+
 type MemberDisplay = ReturnType<typeof pythonMemberDisplays>;
 
 const NON_SEQUENCE_KEYS = new Set([
@@ -147,7 +150,7 @@ function slicePart(node: SyntaxNode): SyntaxNode {
 
 function zeroStep(node: SyntaxNode): boolean {
   if (node.type === 'false') return true;
-  if (node.type === 'unary_operator' && ['-', '+'].includes(node.firstChild?.text ?? '')) {
+  if (node.type === 'unary_operator' && SIGNS.has(node.firstChild?.text ?? '')) {
     const argument = node.childForFieldName('argument');
     return argument !== null && zeroStep(slicePart(argument));
   }
