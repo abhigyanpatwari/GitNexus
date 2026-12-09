@@ -12,7 +12,10 @@ import { writeFixtureRepo } from './resolution-graph.js';
 import { createTempDir } from './test-db.js';
 
 /** Snapshot both endpoints from the database, including declarations with no calls. */
-export function usePersistedMethodCalls(files: Record<string, string>) {
+export function usePersistedMethodCalls(
+  files: Record<string, string>,
+  callerLabels: readonly ('Method' | 'Constructor')[] = ['Method'],
+) {
   const declarations = new Set<string>();
   const outcomes: ResolutionOutcome[] = [];
   const calls: { caller: string; target: string }[] = [];
@@ -28,10 +31,12 @@ export function usePersistedMethodCalls(files: Record<string, string>) {
       await initLbug(path.join(temp.dbPath, 'lbug'), { skipFts: true });
       await loadGraphToLbug(graph, temp.dbPath, path.join(temp.dbPath, 'storage'));
       for (const { id } of await executeQuery('MATCH (n) RETURN n.id AS id')) declarations.add(id);
-      const rows = await executeQuery(
-        "MATCH (s:Method)-[r:CodeRelation]->(t) WHERE r.type = 'CALLS' RETURN s.id AS caller, t.id AS target",
-      );
-      for (const { caller, target } of rows) calls.push({ caller, target });
+      for (const label of callerLabels) {
+        const rows = await executeQuery(
+          `MATCH (s:${label})-[r:CodeRelation]->(t) WHERE r.type = 'CALLS' RETURN s.id AS caller, t.id AS target`,
+        );
+        for (const { caller, target } of rows) calls.push({ caller, target });
+      }
     } finally {
       // Remove the fixture directory even when closing the database rejects.
       try {

@@ -128,6 +128,8 @@ export interface ReferenceSite {
   readonly kind: ReferenceKind;
   /** Set when `kind === 'call'`. */
   readonly callForm?: CallForm;
+  /** A constructor delegates to its own type or initializes its declared base. */
+  readonly constructorInitializer?: 'self' | 'base';
   /**
    * Explicit receiver for dotted calls (`user.save()` → `{ name: 'user' }`).
    * Passed through to `Registry.lookup.explicitReceiver`.
@@ -174,6 +176,8 @@ export interface ReferenceSite {
   readonly argumentDetails?: readonly {
     readonly name?: string;
     readonly mode?: string;
+    /** The source expression is invalid in its evaluation context. */
+    readonly invalidReason?: string;
     /** Signed base-ten integer, kept as text across the parse cache. */
     readonly constantValue?: string;
     /** A contextual type name that must denote a builtin for the captured conversion to hold. */

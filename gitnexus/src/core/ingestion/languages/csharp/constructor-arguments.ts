@@ -12,6 +12,7 @@ import { csharpArraySuffix } from './heritage-type-shape.js';
 interface ExpressionType {
   type: string;
   constantValue?: string;
+  invalidReason?: string;
   requiredBuiltin?: string;
   variable?: 'writable' | 'readonly';
   lookup?: NonNullable<ReferenceSite['argumentDetails']>[number]['lookup'];
@@ -462,6 +463,21 @@ function visibleAt(declaration: SyntaxNode | null, use: SyntaxNode): boolean {
   );
 }
 
+function unavailableInitializerMember(declaration: SyntaxNode, use: SyntaxNode): boolean {
+  const member =
+    declaration.type === 'property_declaration' ? declaration : declaration.parent?.parent;
+  if (member?.type !== 'field_declaration' && member?.type !== 'property_declaration') return false;
+  if (modifier(member, 'static') || modifier(member, 'const')) return false;
+  for (
+    let ancestor = use.parent;
+    ancestor && !typeScopes.has(ancestor.type);
+    ancestor = ancestor.parent
+  ) {
+    if (ancestor.type === 'constructor_initializer' || ancestor.type === 'base_list') return true;
+  }
+  return false;
+}
+
 function parameterEvidence(node: SyntaxNode, binding: Lookup, memberOnly: boolean): ExpressionType {
   if (memberOnly || binding.staticContext) return unknown;
   const byRef = ['ref', 'out', 'in'].some((mode) => modifier(node, mode));
@@ -548,6 +564,7 @@ export class CsharpConstructorArguments {
         ...(evidence.constantValue !== undefined && { constantValue: evidence.constantValue }),
         ...(evidence.lookup && !mode && { lookup: evidence.lookup }),
         ...(evidence.requiredBuiltin && { requiredBuiltin: evidence.requiredBuiltin }),
+        ...(evidence.invalidReason && { invalidReason: evidence.invalidReason }),
       },
     };
   }
@@ -612,6 +629,8 @@ export class CsharpConstructorArguments {
     if (!binding) return memberOnly ? unknown : { type: '', lookup: { name: key, kind: 'value' } };
     const node = binding.declaration;
     if (!node) return unknown;
+    if (unavailableInitializerMember(node, use))
+      return { type: '', invalidReason: 'instance member unavailable in constructor initializer' };
     switch (node.type) {
       case 'parameter':
       case 'parameter_list':

@@ -391,6 +391,8 @@ export function selectImportedConstructor(
     !record.valueNamespaceRestrictions?.includes('struct');
   if (!candidates.length && !hasCopyForm)
     return constructorRefusal('constructor argument count', instances.length ? instances : parts);
+  const invalid = call.site.argumentDetails?.find((item) => item.invalidReason)?.invalidReason;
+  if (invalid) return constructorRefusal(invalid, candidates);
   const args = callArguments(call, context);
   if (args.length !== arity || args.some((arg) => arg.type.category === 'unknown')) {
     return constructorRefusal('unknown argument type', candidates, 'unknown');
@@ -405,7 +407,8 @@ export function selectImportedConstructor(
           args[0],
           conversions,
         ),
-        accessible: parts.some((part) => access.enclosing.has(part.nodeId)),
+        accessible:
+          access.baseInitializer || parts.some((part) => access.enclosing.has(part.nodeId)),
       }
     : undefined;
   return chooseConstructor(candidates, args, conversions, parts, access, copy);

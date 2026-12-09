@@ -1583,6 +1583,7 @@ function pass5CollectReferences(
         : {}),
       ...(callForm !== undefined ? { callForm } : {}),
       ...(explicitReceiver !== undefined ? { explicitReceiver } : {}),
+      ...constructorInitializerEvidence(match),
       ...(arity !== undefined ? { arity } : {}),
       ...(argumentTypes !== undefined ? { argumentTypes } : {}),
       ...(argumentDetails !== undefined ? { argumentDetails } : {}),
@@ -1729,6 +1730,13 @@ function extractReceiverChain(match: CaptureMatch): string | undefined {
   return isValidReceiverChain(cap.text) ? cap.text : undefined;
 }
 
+function constructorInitializerEvidence(
+  match: CaptureMatch,
+): Pick<ReferenceSite, 'constructorInitializer'> {
+  const form = match[constructionEvidenceTags.initializer]?.text;
+  return form === 'base' || form === 'self' ? { constructorInitializer: form } : {};
+}
+
 function extractArity(match: CaptureMatch): number | undefined {
   const cap = match['@reference.arity'];
   if (cap === undefined) return undefined;
@@ -1761,6 +1769,7 @@ function parseArgumentDetails(
       !Array.isArray(item) &&
       (item.name === undefined || typeof item.name === 'string') &&
       (item.mode === undefined || typeof item.mode === 'string') &&
+      (item.invalidReason === undefined || typeof item.invalidReason === 'string') &&
       (item.requiredBuiltin === undefined || typeof item.requiredBuiltin === 'string') &&
       (item.lookup === undefined ||
         (item.lookup !== null &&
@@ -2089,6 +2098,7 @@ function rangesEqual(a: Range, b: Range): boolean {
 
 const constructionEvidenceTags = {
   argumentDetails: '@reference.argument-details',
+  initializer: '@reference.constructor-initializer',
   parameterNames: '@declaration.parameter-names',
   constantValue: '@declaration.constant-value',
   enumMembers: '@declaration.enum-members',

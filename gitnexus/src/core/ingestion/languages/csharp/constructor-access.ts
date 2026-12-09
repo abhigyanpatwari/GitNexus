@@ -6,6 +6,7 @@ export interface ConstructorAccess {
   readonly enclosing: ReadonlySet<string>;
   readonly bases: ReadonlySet<string>;
   readonly sameAssembly: boolean;
+  readonly baseInitializer: boolean;
   readonly file: string;
 }
 
@@ -36,7 +37,9 @@ export function accessibleDeclaration(
   if (declaringType.some((part) => access.enclosing.has(part.nodeId))) return true;
   if (modifiers.has('internal') && access.sameAssembly) return true;
   if (modifiers.has('protected')) {
-    if (instanceConstructor || (modifiers.has('private') && !access.sameAssembly)) return false;
+    if (modifiers.has('private') && !access.sameAssembly) return false;
+    // The initializer target was bound in the direct base list's declaration scope.
+    if (instanceConstructor) return access.baseInitializer;
     return declaringType.some((part) => access.bases.has(part.nodeId));
   }
   if (modifiers.has('private') || modifiers.has('internal')) return false;
@@ -44,10 +47,13 @@ export function accessibleDeclaration(
   return !instanceConstructor && declaringType.some((part) => part.type === 'Interface');
 }
 
-export function nonconstructibleType(parts: readonly SymbolDefinition[]): string | undefined {
+export function nonconstructibleType(
+  parts: readonly SymbolDefinition[],
+  initializer = false,
+): string | undefined {
   if (parts.some((part) => part.type === 'Interface')) return 'interface';
   const modifiers = new Set(parts.flatMap((part) => part.valueNamespaceRestrictions ?? []));
   if (modifiers.has('static')) return 'static type';
-  if (modifiers.has('abstract')) return 'abstract type';
+  if (!initializer && modifiers.has('abstract')) return 'abstract type';
   return undefined;
 }

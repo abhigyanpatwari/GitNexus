@@ -519,31 +519,11 @@ export function emitCsharpScopeCaptures(
           recovered?.args ??
           argList?.namedChildren.filter((child) => child.type === 'argument') ??
           [];
-        grouped['@reference.arity'] = syntheticCapture(
-          '@reference.arity',
+        captureCallArguments(
+          grouped,
           callNode,
-          String(args.length),
-        );
-
-        // Infer argument types from literal nodes so overload
-        // disambiguation can narrow same-arity candidates by param
-        // type. Constructor selection records a refusal for an unknown argument.
-        let argTypes: string[];
-        if (callTag === '@reference.call.constructor') {
-          const evidence = args.map((arg) => constructorArguments.argument(arg));
-          argTypes = evidence.map((item) => item.type);
-          const details = evidence.map((item) => item.details);
-          if (details.some((item) => Object.keys(item).length > 0)) {
-            const tag = '@reference.argument-details';
-            grouped[tag] = syntheticCapture(tag, callNode, JSON.stringify(details));
-          }
-        } else {
-          argTypes = args.map(inferArgType);
-        }
-        grouped['@reference.parameter-types'] = syntheticCapture(
-          '@reference.parameter-types',
-          callNode,
-          JSON.stringify(argTypes),
+          args,
+          callTag === '@reference.call.constructor' ? constructorArguments : undefined,
         );
       }
     }
@@ -571,81 +551,130 @@ export function emitCsharpScopeCaptures(
 
   out.push(...synthesizeGenericTypeArgumentReferences(tree.rootNode));
   out.push(...synthesizeCsharpInheritanceReferences(tree.rootNode));
-  out.push(...synthesizeCsharpConstructorInitializerReferences(tree.rootNode));
+  out.push(
+    ...synthesizeCsharpConstructorInitializerReferences(tree.rootNode, constructorArguments),
+  );
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, CSHARP_CALLABLE_CAPTURE_OPTIONS));
 
   return out;
 }
 
-/**
- * Synthesize `@reference.call.constructor` captures for C# constructor
- * initializers — `: base(...)` and `: this(...)` (F38 analog of Java #1928).
- * tree-sitter-c-sharp models these as `constructor_initializer` nodes the scope
- * query never matched, so the chained-constructor CALLS edges (derived ctor →
- * base ctor; ctor → sibling overload) were silently dropped.
- *
- * The initializer carries no constructor name (the `base`/`this` child is a bare
- * keyword token), so the target is resolved structurally:
- *   - `this(...)` → the enclosing type's own simple name.
- *   - `base(...)` → the enclosing class/record's base type, reduced to its bare
- *     simple name via `terminalTypeNameNode`. C# requires the base class first in
- *     a mixed list (`class C : Base, IFoo`); interface-only lists (`class C : IFoo`)
- *     imply implicit `System.Object` — no `@reference` is emitted when the first
- *     non-builtin base would be an interface-only target (resolution also drops
- *     Interface-typed constructor targets in `free-call-fallback`).
- * Arity is attached for overload disambiguation, mirroring `new X(...)`.
- */
-function synthesizeCsharpConstructorInitializerReferences(root: SyntaxNode): CaptureMatch[] {
+function captureCallArguments(
+  match: Record<string, Capture>,
+  node: SyntaxNode,
+  args: readonly SyntaxNode[],
+  constructors?: CsharpConstructorArguments,
+): void {
+  match['@reference.arity'] = syntheticCapture('@reference.arity', node, String(args.length));
+  const evidence = constructors && args.map((arg) => constructors.argument(arg));
+  const types = evidence?.map((item) => item.type) ?? args.map(inferArgType);
+  match['@reference.parameter-types'] = syntheticCapture(
+    '@reference.parameter-types',
+    node,
+    JSON.stringify(types),
+  );
+  const details = evidence?.map((item) => item.details);
+  if (details?.some((item) => Object.keys(item).length > 0)) {
+    const tag = '@reference.argument-details';
+    match[tag] = syntheticCapture(tag, node, JSON.stringify(details));
+  }
+}
+
+/** A base initializer uses the type written on the declaration, including any
+ * qualifier or type arguments. Only the first base-list entry can be a class. */
+function firstBaseType(baseList?: SyntaxNode | null): SyntaxNode | null {
+  const base = baseList?.namedChildren.find((child) => child.type !== 'comment');
+  return base?.type === 'primary_constructor_base_type'
+    ? base.childForFieldName('type')
+    : (base ?? null);
+}
+
+function initializerReference(
+  node: SyntaxNode,
+  target: SyntaxNode | null,
+  form: 'base' | 'self',
+  argList: SyntaxNode,
+  constructors: CsharpConstructorArguments,
+): CaptureMatch | undefined {
+  const name = target?.type === 'base' ? target : target && terminalTypeNameNode(target);
+  if (!target || !name || isCsharpReservedTypeKeyword(name.text)) return undefined;
+  const match: Record<string, Capture> = {
+    '@reference.call.constructor': nodeToCapture('@reference.call.constructor', node),
+    '@reference.name': nodeToCapture('@reference.name', name),
+    '@reference.constructor-initializer': syntheticCapture(
+      '@reference.constructor-initializer',
+      node,
+      form,
+    ),
+  };
+  if (target.id !== name.id)
+    match['@reference.qualified-name'] = nodeToCapture('@reference.qualified-name', target);
+  captureCallArguments(
+    match,
+    node,
+    argList.namedChildren.filter((child) => child.type === 'argument'),
+    constructors,
+  );
+  return match;
+}
+
+function explicitInitializer(
+  node: SyntaxNode,
+  constructors: CsharpConstructorArguments,
+): CaptureMatch | undefined {
+  const type = findEnclosingTypeDeclaration(node);
+  const argList = findNamedChild(node, 'argument_list');
+  const keyword = node.children.find((child) => child.type === 'this' || child.type === 'base');
+  if (!type || !argList || !keyword) return undefined;
+  const self = keyword.type === 'this';
+  // Another part may declare the base of a partial type.
+  const target = self
+    ? type.childForFieldName('name')
+    : (firstBaseType(findNamedChild(type, 'base_list')) ?? keyword);
+  return initializerReference(node, target, self ? 'self' : 'base', argList, constructors);
+}
+
+function primaryBaseInitializer(
+  baseList: SyntaxNode,
+  constructors: CsharpConstructorArguments,
+): CaptureMatch[] {
+  const primary = baseList.parent && findNamedChild(baseList.parent, 'parameter_list');
+  if (!primary) return [];
+  // The grammar puts the arguments directly on a class base list and inside
+  // a primary_constructor_base_type on a record base list.
+  const entry = findNamedChild(baseList, 'primary_constructor_base_type') ?? baseList;
+  const args = findNamedChild(entry, 'argument_list');
+  if (!args) return [];
+  const reference = initializerReference(args, firstBaseType(baseList), 'base', args, constructors);
+  if (!reference) return [];
+  // A primary constructor executes the base arguments. Its callable scope
+  // starts at its parameter declaration and ends before the type body.
+  const scope = nodeToCapture('@scope.function', primary);
+  return [
+    {
+      '@scope.function': {
+        ...scope,
+        range: {
+          ...scope.range,
+          endLine: args.endPosition.row + 1,
+          endCol: args.endPosition.column,
+        },
+      },
+    },
+    reference,
+  ];
+}
+
+function synthesizeCsharpConstructorInitializerReferences(
+  root: SyntaxNode,
+  constructors: CsharpConstructorArguments,
+): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   walkNamedTree(root, (node) => {
+    if (node.type === 'base_list') out.push(...primaryBaseInitializer(node, constructors));
     if (node.type !== 'constructor_initializer') return;
-
-    let kind: 'base' | 'this' | null = null;
-    for (let i = 0; i < node.childCount; i++) {
-      const t = node.child(i)?.type;
-      if (t === 'base' || t === 'this') {
-        kind = t;
-        break;
-      }
-    }
-    if (kind === null) return;
-
-    const enclosingType = findEnclosingTypeDeclaration(node);
-    if (enclosingType === null) return;
-
-    let targetNameNode: SyntaxNode | null = null;
-    if (kind === 'this') {
-      targetNameNode = enclosingType.childForFieldName('name');
-    } else {
-      const baseList = findNamedChild(enclosingType, 'base_list');
-      if (baseList === null) return;
-      // Prefer the first non-builtin entry (idiomatically the base class). When
-      // the list is interface-only (`class C : IFoo`), do not synthesize a
-      // `base(...)` ref — valid C# chains to implicit Object, not IFoo (#2046).
-      let sawNonBuiltin = false;
-      for (const base of baseList.namedChildren) {
-        if (base === null) continue;
-        const n = terminalTypeNameNode(base);
-        if (n === null || isCsharpReservedTypeKeyword(n.text)) continue;
-        sawNonBuiltin = true;
-        targetNameNode = n;
-        break;
-      }
-      if (!sawNonBuiltin) return;
-    }
-    if (targetNameNode === null) return;
-
-    const argList = findNamedChild(node, 'argument_list');
-    const arity =
-      argList === null
-        ? 0
-        : argList.namedChildren.filter((c) => c !== null && c.type === 'argument').length;
-
-    out.push({
-      '@reference.call.constructor': nodeToCapture('@reference.call.constructor', node),
-      '@reference.name': nodeToCapture('@reference.name', targetNameNode),
-      '@reference.arity': syntheticCapture('@reference.arity', node, String(arity)),
-    });
+    const match = explicitInitializer(node, constructors);
+    if (match) out.push(match);
   });
   return out;
 }
@@ -701,15 +730,25 @@ function synthesizeCsharpInheritanceReferences(root: SyntaxNode): CaptureMatch[]
     }
     const baseList = findNamedChild(node, 'base_list');
     if (baseList === null) return;
+    const partial = node.namedChildren.some(
+      (child) => child.type === 'modifier' && child.text === 'partial',
+    );
     for (const base of baseList.namedChildren) {
       if (base === null) continue;
       const nameNode = terminalTypeNameNode(base);
       if (nameNode === null) continue;
       if (isCsharpReservedTypeKeyword(nameNode.text)) continue;
-      out.push({
+      const match: Record<string, Capture> = {
         '@reference.inherits': nodeToCapture('@reference.inherits', base),
         '@reference.name': nodeToCapture('@reference.name', nameNode),
-      });
+      };
+      // A constructor in a different part must recover this written type,
+      // including its qualifier, generic arguments and the scope binding them.
+      const written =
+        base.type === 'primary_constructor_base_type' ? base.childForFieldName('type') : base;
+      if (partial && written && written.id !== nameNode.id)
+        match['@reference.qualified-name'] = nodeToCapture('@reference.qualified-name', written);
+      out.push(match);
     }
   });
   return out;

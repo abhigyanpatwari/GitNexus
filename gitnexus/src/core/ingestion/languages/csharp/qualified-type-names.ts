@@ -350,10 +350,37 @@ export function csharpNameScopes(parsed: ParsedFile): ReadonlyMap<ScopeId, NameS
   return scopes;
 }
 
+function constructorAtSite(
+  site: ReferenceSite,
+  call: ConstructorCallSite,
+): SymbolDefinition | undefined {
+  return call.scopes.scopeTree
+    .getScope(site.inScope)
+    ?.ownedDefs.find((def) => def.type === 'Constructor');
+}
+
+const delegationsByFile = new WeakMap<ParsedFile, ReadonlyMap<string, ReferenceSite>>();
+
+function thisDelegations(
+  file: ParsedFile,
+  call: ConstructorCallSite,
+): ReadonlyMap<string, ReferenceSite> {
+  const cached = delegationsByFile.get(file);
+  if (cached) return cached;
+  const sites = new Map<string, ReferenceSite>();
+  for (const site of file.referenceSites) {
+    if (site.constructorInitializer !== 'self') continue;
+    const from = constructorAtSite(site, call);
+    if (from) sites.set(from.nodeId, site);
+  }
+  delegationsByFile.set(file, sites);
+  return sites;
+}
+
 function writtenBaseName(site: ReferenceSite): string | undefined {
-  if (site.kind !== 'inherits' || site.unresolvedInheritanceBase || site.typeArguments?.length)
-    return undefined;
+  if (site.kind !== 'inherits' || site.unresolvedInheritanceBase) return undefined;
   if (site.rawQualifiedName) return site.rawQualifiedName;
+  if (site.typeArguments?.length) return undefined;
   const { nameRange, atRange } = site;
   // Older captures retain only the last identifier of a qualified base.
   if (
@@ -441,7 +468,7 @@ interface Query {
 }
 type ValueQuery = Query & { readonly access: AccessSite };
 
-interface AccessSite extends Omit<ConstructorAccess, 'sameAssembly'> {
+interface AccessSite extends Omit<ConstructorAccess, 'sameAssembly' | 'baseInitializer'> {
   readonly compilation?: Compilation;
   readonly call: ConstructorCallSite;
 }
@@ -463,7 +490,11 @@ function enclosingTypeParameter(scope: NameScope, spelling: string): boolean {
 }
 
 function accessDomain(bound: BoundName, access: AccessSite): ConstructorAccess {
-  return { ...access, sameAssembly: bound.space.local === access.compilation };
+  return {
+    ...access,
+    sameAssembly: bound.space.local === access.compilation,
+    baseInitializer: access.call.site.constructorInitializer === 'base',
+  };
 }
 
 function typeAccessible(bound: BoundName, access: AccessSite): boolean {
@@ -576,6 +607,7 @@ class CsharpConstructorNames {
   private readonly files = new Map<string, ParsedFile>();
   private hasSourceSelect?: boolean;
   private readonly typeScopes = new Map<string, NameScope>();
+  private readonly delegationCycles = new Map<Project, Map<string, boolean>>();
   private readonly genericTypeNames = new WeakMap<Compilation, Set<string>>();
   /** A file whose project membership is unknown may declare any type a lookup misses. */
   private readonly unknownMembership: boolean;
@@ -684,15 +716,16 @@ class CsharpConstructorNames {
   ): QualifiedConstructorResult | undefined {
     const written = writtenCsharpTypePath(raw);
     const bare = !written.alias && !written.rooted && !written.path.includes('.');
-    const staticImports = this.seesStaticImport(start);
-    if (bare && !staticImports) return undefined;
+    const selectConstructor =
+      call?.site.constructorInitializer !== undefined || this.seesStaticImport(start);
+    if (bare && !selectConstructor) return undefined;
     const owners = this.ownersOf(start.file);
     if (
       !owners?.length ||
       owners.some((owner) => owner !== undefined && this.projects?.inputsUnknown(owner))
     )
       return undefined;
-    if (staticImports && call) {
+    if (selectConstructor && call) {
       const construction = this.staticConstruction(raw, start, owners, call);
       if (construction || bare) return construction;
     }
@@ -1163,30 +1196,36 @@ class CsharpConstructorNames {
     return parts.flatMap((part) => this.partBases(part, owner, call).types);
   }
 
-  /** A base list binds in the declaring part's enclosing scope. The derived
-   * type's body may introduce a nested type with the same spelling. */
+  /** Keep each written base's construction and declaring scope. A member of the
+   * derived class can shadow the name used in its own header. */
+  private baseBindings(
+    part: SymbolDefinition,
+    owner: Project,
+    call: ConstructorCallSite,
+  ): readonly (BoundName | undefined)[] {
+    const file = this.files.get(part.filePath);
+    const scope = this.typeScopes.get(part.nodeId);
+    if (!file || !scope?.parent) return [undefined];
+    const start = scope.parent;
+    const access = this.accessAt(scope, owner, call);
+    return (declaredBaseNames(file).get(part.nodeId) ?? []).map((name) => {
+      if (!name || enclosingTypeParameter(scope, name)) return undefined;
+      const base = this.lookup(name, start, owner, false, access);
+      return base?.types && typeAccessible(base, access) ? base : undefined;
+    });
+  }
+
   private partBases(
     part: SymbolDefinition,
     owner: Project,
     call: ConstructorCallSite,
   ): { types: SymbolDefinition[]; complete: boolean } {
-    const file = this.files.get(part.filePath);
-    const scope = this.typeScopes.get(part.nodeId);
-    if (!file || !scope?.parent) return { types: [], complete: false };
-    const names = declaredBaseNames(file).get(part.nodeId) ?? [];
-    const access = this.accessAt(scope, owner, call);
-    const bases: SymbolDefinition[] = [];
-    let complete = true;
-    for (const name of names) {
-      const base =
-        name && !enclosingTypeParameter(scope, name)
-          ? this.lookup(name, scope.parent, owner, false, access)
-          : undefined;
-      if (base?.types && !base.path.includes('`') && typeAccessible(base, access))
-        bases.push(...base.types);
-      else complete = false;
-    }
-    return { types: bases, complete };
+    const bases = this.baseBindings(part, owner, call);
+    const plain = bases.filter((base) => base && !base.path.includes('`'));
+    return {
+      types: plain.flatMap((base) => base?.types ?? []),
+      complete: plain.length === bases.length,
+    };
   }
 
   private typeClaimsValue(
@@ -1468,38 +1507,73 @@ class CsharpConstructorNames {
       : { type };
   }
 
+  /** Each part binds its own base list in its enclosing declaration scope.
+   * An interface in the constructor's part does not displace a class base in another part. */
+  private partialBase(
+    parts: readonly SymbolDefinition[],
+    owner: Project,
+    access: AccessSite,
+  ): BoundName | undefined {
+    const bases = parts.flatMap((part) => this.baseBindings(part, owner, access.call));
+    if (bases.some((base) => !base)) return undefined;
+    const classes = bases.filter((base) =>
+      base?.types?.some((part) => part.type === 'Class' || part.type === 'Record'),
+    );
+    const [first, ...rest] = classes;
+    return first && rest.every((other) => other && this.sameImport(first, other, owner, access))
+      ? first
+      : undefined;
+  }
+
+  private constructionName(raw: string, start: NameScope, owner: Project, access: AccessSite) {
+    const form = access.call.site.constructorInitializer;
+    if (form === 'self') return member(this.space(owner), start.path);
+    if (form !== 'base') return this.lookup(raw, start, owner, false, access);
+    const parts = access.compilation?.types.get(start.path) ?? [];
+    if (parts.length > 1) return this.partialBase(parts, owner, access);
+    // A type in the class body can shadow the name used in its own base list.
+    return this.lookup(raw, start.parent ?? start, owner, false, access);
+  }
+
+  private missingConstructor(
+    raw: string,
+    start: NameScope,
+    owner: Project,
+    call: ConstructorCallSite,
+  ) {
+    if (call.site.constructorInitializer)
+      return constructorRefusal('constructor initializer target is unavailable', [], 'unknown');
+    const { rooted, alias, path } = writtenCsharpTypePath(raw);
+    if (rooted || alias || path.includes('.')) return undefined;
+    const detail = this.staticMiss({
+      start,
+      owner,
+      head: path,
+      rest: [],
+      space: this.space(owner),
+      insideDirective: false,
+    });
+    return detail ? constructorRefusal(detail) : undefined;
+  }
+
   private staticTarget(
     raw: string,
     start: NameScope,
     owner: Project,
     call: ConstructorCallSite,
   ): ReceiverMemberResolution | undefined {
-    const { rooted, alias, path } = writtenCsharpTypePath(raw);
-    const bare = !rooted && !alias && !path.includes('.');
     const access = this.accessAt(start, owner, call);
-    const bound = this.lookup(raw, start, owner, false, access);
+    const bound = this.constructionName(raw, start, owner, access);
     if (bound === null) return constructorRefusal('ambiguous imported type', [], 'ambiguous');
-    if (!bound?.types) {
-      const detail =
-        bare &&
-        this.staticMiss({
-          start,
-          owner,
-          head: path,
-          rest: [],
-          space: this.space(owner),
-          insideDirective: false,
-        });
-      return detail ? constructorRefusal(detail) : undefined;
-    }
+    if (!bound?.types) return this.missingConstructor(raw, start, owner, call);
     const parent = bound.space.local?.types.get(parentName(bound.path));
     // Inside the imported type's own declaration, lexical lookup finds it before the directive.
-    if (!parent && !bound.viaStaticImport) return undefined;
+    if (!call.site.constructorInitializer && !parent && !bound.viaStaticImport) return undefined;
     if (!typeAccessible(bound, access)) return constructorRefusal('inaccessible type', bound.types);
     const substitutions = new Map<string, string>();
     const bindings = new Map<string, TypeArgument>();
     const detail =
-      nonconstructibleType(bound.types) ??
+      nonconstructibleType(bound.types, call.site.constructorInitializer !== undefined) ??
       this.typeArgumentFailure(bound, owner, access, { substitutions, bindings });
     if (detail) return constructorRefusal(detail, bound.types);
     const site: ArgumentLocation = { start, owner, access, insideDirective: false };
@@ -1526,6 +1600,50 @@ class CsharpConstructorNames {
     });
   }
 
+  /** Only a delegation cycle containing this caller invalidates its initializer.
+   * Other constructors can still bind to a declaration in an invalid program. */
+  private recursiveDelegation(
+    target: SymbolDefinition,
+    owner: Project,
+    call: ConstructorCallSite,
+  ): boolean {
+    const source = constructorAtSite(call.site, call);
+    if (!source) return false;
+    let checked = this.delegationCycles.get(owner);
+    if (!checked) {
+      checked = new Map();
+      this.delegationCycles.set(owner, checked);
+    }
+    const cached = checked.get(source.nodeId);
+    if (cached !== undefined) return cached;
+    const visited = new Set([source.nodeId]);
+    let next: SymbolDefinition | undefined = target;
+    while (next && !visited.has(next.nodeId) && !checked.has(next.nodeId)) {
+      visited.add(next.nodeId);
+      next = this.delegatedConstructor(next, owner, call);
+    }
+    let inCycle = false;
+    for (const id of visited) {
+      inCycle ||= id === next?.nodeId;
+      checked.set(id, inCycle);
+    }
+    return checked.get(source.nodeId) === true;
+  }
+
+  private delegatedConstructor(
+    from: SymbolDefinition,
+    owner: Project,
+    call: ConstructorCallSite,
+  ): SymbolDefinition | undefined {
+    const file = this.files.get(from.filePath);
+    if (!file) return undefined;
+    const site = thisDelegations(file, call).get(from.nodeId);
+    const scope = site && csharpNameScopes(file).get(site.inScope);
+    if (!site || !scope) return undefined;
+    const result = this.staticTarget(site.name, scope, owner, { ...call, site });
+    return result?.kind === 'resolved' ? result.definition : undefined;
+  }
+
   private staticConstruction(
     raw: string,
     start: NameScope,
@@ -1546,6 +1664,15 @@ class CsharpConstructorNames {
       const decision = this.staticTarget(raw, start, owner, call);
       if (!decision) return undefined;
       if (decision.kind !== 'resolved') return { resolution: decision };
+      if (
+        call.site.constructorInitializer === 'self' &&
+        this.recursiveDelegation(decision.definition, owner, call)
+      )
+        return {
+          resolution: constructorRefusal('recursive constructor initializer', [
+            decision.definition,
+          ]),
+        };
       targets.set(decision.definition.nodeId, decision.definition);
     }
     const [definition, ...additionalTargets] = targets.values();
