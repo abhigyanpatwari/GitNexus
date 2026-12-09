@@ -7,6 +7,7 @@
 import { describe, it, expect } from 'vitest';
 import type { NodeLabel } from 'gitnexus-shared';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
+import { compareCodeUnits } from '../../src/lib/utils.js';
 import type { KnowledgeGraph } from '../../src/core/graph/types.js';
 import { processNextjsFetchRoutes } from '../../src/core/ingestion/call-processor.js';
 import type { ExtractedFetchCall } from '../../src/core/ingestion/workers/parse-worker.js';
@@ -81,6 +82,54 @@ describe('FETCHES consumer attribution (#3644)', () => {
 
     // One edge, and no `fetches:` field: the file sent one request.
     expect(reasons(graph)).toEqual(['fetch-url-match']);
+  });
+
+  describe('a URL that two verbs share', () => {
+    // GET and POST at one URL are two route keys of one URL: a request is counted by the URLs
+    // its readings link, never by the verb-specific key one reading happens to list first.
+    it.each([
+      { label: 'one URL', routes: new Map([['/api/x', ['GET /api/x', 'POST /api/x']]]) },
+      {
+        label: 'one catch-all URL',
+        routes: new Map([['/[...path]', ['GET /[...path]', 'POST /[...path]']]]),
+      },
+    ])('counts a request sent with POST once, for $label', ({ routes }) => {
+      const graph = createKnowledgeGraph();
+      // As written the request reaches every verb at the URL; under its base only POST.
+      const written: ExtractedFetchCall = { ...site(3, FILE, '/api/x'), site: 0 };
+      const based: ExtractedFetchCall = {
+        ...written,
+        underBase: 'API=/api',
+        urlBase: { kind: 'path', path: '/api', method: 'POST' },
+      };
+
+      processNextjsFetchRoutes(graph, [written, based], routes);
+
+      // One edge per verb, and no `fetches:` field: the file sent one request.
+      expect(reasons(graph).sort(compareCodeUnits)).toEqual([
+        'fetch-url-match',
+        'fetch-url-match|base:API=/api',
+      ]);
+    });
+
+    it('counts a request whose readings reach two URLs as two, as before', () => {
+      const graph = createKnowledgeGraph();
+      const written: ExtractedFetchCall = { ...site(3, FILE, '`${API}/repos`'), site: 0 };
+      const based: ExtractedFetchCall = {
+        ...written,
+        fetchURL: '`/api/repos`',
+        underBase: 'API=/api',
+        urlBase: { kind: 'path', path: '/api', method: 'POST' },
+      };
+      const routes = new Map([
+        ['/api/repos', ['GET /api/repos', 'POST /api/repos']],
+        ['/repos', ['GET /repos', 'POST /repos']],
+      ]);
+
+      processNextjsFetchRoutes(graph, [written, based], routes);
+
+      expect(reasons(graph).every((reason) => reason.includes('|fetches:2'))).toBe(true);
+    });
   });
 
   it('counts one call for each of the two routes its readings reach', () => {

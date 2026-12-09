@@ -983,6 +983,11 @@ function underBaseMethod(call: ExtractedFetchCall): string | undefined {
   return call.urlBase?.method ?? call.httpMethod;
 }
 
+/** The URL a route key names: `GET /x` and `POST /x` are two keys of the URL `/x`. */
+function routeKeyUrl(key: string): string {
+  return key.startsWith('/') ? key : key.slice(key.indexOf(' ') + 1);
+}
+
 /** The routes a request links: those its mounts allow, and under a base the ones its method reaches. */
 function routeKeysForRequest(
   call: ExtractedFetchCall,
@@ -1055,10 +1060,11 @@ export const processNextjsFetchRoutes = (
   // independent of how many verbs share that URL — so the multi-fetch heuristic
   // is unchanged.
   //
-  // The readings of one request share a `site`, and count by the routes they
-  // link, the ones the edges below are drawn to: once when they link one
-  // route, twice when they link two, which leaves the accessed keys with two
-  // candidate routes as two requests would. Readings that match routes and
+  // The readings of one request share a `site`, and count by the URLs of the
+  // routes they link, the ones the edges below are drawn to: once when they
+  // link one URL (every verb served there is one), twice when they link two,
+  // which leaves the accessed keys with two candidate routes as two requests
+  // would. Readings that match routes and
   // link none, a tie or a method no route there serves, count once as a call
   // without a site does; readings that match no route count for nothing. A
   // reading under a base matches a route of any kind; any other reading
@@ -1083,8 +1089,9 @@ export const processNextjsFetchRoutes = (
       site = { filePath: call.filePath, routes: new Set() };
       sites.set(call.site, site);
     }
-    // The keys of one URL, one per verb: the first names the URL.
-    if (keys.length) site.routes.add(keys[0]);
+    // The keys of one URL, one per verb: the first names the URL. A request counts by the
+    // URLs its readings link, not by a verb's key: two verbs at one URL are one route to count.
+    if (keys.length) site.routes.add(routeKeyUrl(keys[0]));
   }
   for (const { filePath, routes } of sites.values()) count(filePath, Math.max(routes.size, 1));
 
