@@ -556,26 +556,16 @@ export function emitCsharpScopeCaptures(
     synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
 
-    // Synthesize primary-constructor declarations on class/record
-    // declarations that carry a `parameter_list` child (C# 12 syntax
-    // `public class User(string name, int age) { ... }` or
-    // `public record Person(string FirstName, string LastName)`).
-    // Legacy `csharpMethodConfig.extractPrimaryConstructor` runs via
-    // the parse phase; the scope-resolution path needs its own emit so
-    // `new User(...)` resolves to a Constructor def in memberByOwner.
-    if (
-      grouped['@declaration.class'] !== undefined ||
-      grouped['@declaration.record'] !== undefined
-    ) {
-      const typeNode = nodeIfType(
-        nodeMap['@declaration.class'] ?? nodeMap['@declaration.record'],
-        'class_declaration',
-        'record_declaration',
-      );
-      if (typeNode !== null) {
-        const synth = synthesizePrimaryConstructor(typeNode, _filePath);
-        if (synth !== null) out.push(synth);
-      }
+    // Both extraction paths need a constructor declaration for the type's parameter list.
+    const typeNode = nodeIfType(
+      nodeMap['@declaration.class'] ?? nodeMap['@declaration.struct'] ?? nodeMap['@declaration.record'],
+      'class_declaration',
+      'struct_declaration',
+      'record_declaration',
+    );
+    if (typeNode) {
+      const constructor = synthesizePrimaryConstructor(typeNode, _filePath);
+      if (constructor) out.push(constructor);
     }
   }
 
@@ -799,14 +789,7 @@ function findNamedChild(node: SyntaxNode, type: string): SyntaxNode | null {
  *  Constructor def in memberByOwner — free-call-fallback's
  *  `pickConstructorOrClass` then targets it for `new X(...)` calls. */
 function synthesizePrimaryConstructor(typeNode: SyntaxNode, filePath: string): CaptureMatch | null {
-  let paramList: SyntaxNode | null = null;
-  for (let i = 0; i < typeNode.namedChildCount; i++) {
-    const child = typeNode.namedChild(i);
-    if (child !== null && child.type === 'parameter_list') {
-      paramList = child;
-      break;
-    }
-  }
+  const paramList = findNamedChild(typeNode, 'parameter_list');
   if (paramList === null) return null;
 
   const nameNode = typeNode.childForFieldName('name');
@@ -825,7 +808,7 @@ function synthesizePrimaryConstructor(typeNode: SyntaxNode, filePath: string): C
   };
   captureConstructorParameterTypes(m, paramList, params);
   const visibility = '@declaration.value-namespace-restrictions';
-  m[visibility] = syntheticCapture(visibility, paramList, JSON.stringify(['public']));
+  m[visibility] = syntheticCapture(visibility, paramList, JSON.stringify([primary.visibility]));
   return m;
 }
 

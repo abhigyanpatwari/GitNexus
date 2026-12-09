@@ -287,7 +287,7 @@ export const csharpMethodConfig: MethodExtractionConfig = {
     context: MethodExtractorContext,
   ): MethodInfo | null {
     // C# 12 primary constructors: class Point(int x, int y) { }
-    // The parameter_list is a direct named child of class_declaration/record_declaration
+    // The parameter_list is a direct named child of the class, struct or record
     // but has NO field name — it must be found by iterating named children.
     let paramList: SyntaxNode | null = null;
     for (let i = 0; i < ownerNode.namedChildCount; i++) {
@@ -309,8 +309,8 @@ export const csharpMethodConfig: MethodExtractionConfig = {
       receiverType: null,
       returnType: null,
       parameters,
-      // Reuse the config's extractVisibility on the owner declaration node
-      visibility: csharpMethodConfig.extractVisibility(ownerNode),
+      // The member is public even on a private nested type. An abstract type's primary constructor is protected.
+      visibility: hasModifier(ownerNode, 'modifier', 'abstract') ? 'protected' : 'public',
       isStatic: false,
       isAbstract: false,
       isFinal: false,
