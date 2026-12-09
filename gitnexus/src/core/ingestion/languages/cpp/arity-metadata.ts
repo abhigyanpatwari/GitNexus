@@ -302,6 +302,11 @@ function typeSpelling(rawType: string): string {
 
 function scalarIdentity(rawType: string, base: string): string | undefined {
   const spelling = typeSpelling(rawType);
+  if (base === 'std::vector') {
+    const element = /^std::vector\s*<\s*([\w ]+?)\s*>$/.exec(spelling)?.[1];
+    if (element) return `std::vector<${typeSpelling(element)}>`;
+  }
+  if (base === 'string' && spelling.startsWith('std::')) return spelling;
   // Only add an identity where overload normalization combines different scalars.
   return spelling !== base &&
     /^(?:float|(?:(?:long|short|unsigned|signed|int)\s*)+)$/.test(spelling)

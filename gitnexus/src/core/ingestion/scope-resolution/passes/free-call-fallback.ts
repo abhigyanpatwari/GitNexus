@@ -793,81 +793,32 @@ export function emitFreeCallFallback(
             handledSites.add(key);
             continue;
           }
-          if (adl === undefined || adl.length === 0) {
-            // No ADL contribution. Default behavior: `ordinary[0]` —
-            // scope-chain walk preserves local-shadows-import precedence.
-            //
-            // Narrowing kicks in when either disambiguation signal is
-            // present: any candidate carries `templateConstraints`
-            // (SFINAE / `requires`-clause guarded templates, #1579), OR
-            // a conversion-rank function is provided (#1606 / #1578).
-            // Both hooks are threaded into `narrowOverloadCandidates`
-            // via the unified `OverloadNarrowingHookCtx`.
-            const hasConstraints = ordinary.some((d) => d.templateConstraints !== undefined);
-            const canNarrow = hasConstraints || options.conversionRankFn !== undefined;
-            if (ordinary.length === 0 || !canNarrow) {
-              fnDef = ordinary[0];
-              sourceCandidates = ordinary;
-            } else {
-              const narrowed = narrowOverloadCandidates(ordinary, site.arity, site.argumentTypes, {
-                argumentTypeClasses: site.argumentTypeClasses,
-                conversionRankFn: options.conversionRankFn,
-                incompatibleConversionsAreFinal: blockScopeDeclFound,
-                conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
-                constraintCompatibility: options.constraintCompatibility,
-              });
-              if (narrowed.length === 1) {
-                fnDef = narrowed[0];
-                sourceCandidates = narrowed;
-              } else if (narrowed.length === 0) {
-                handledSites.add(key);
-                continue;
-              } else {
-                // These candidates share the selected lexical tier. Different
-                // files do not establish precedence between imported overloads.
-                recordSuppressed({
-                  recordSourceBinding: options.recordSourceBinding,
-                  site,
-                  phase: 'free-call-fallback',
-                  filePath: parsed.filePath,
-                  name: site.name,
-                  range: site.atRange,
-                  reason: suppressionReasonForOverload(narrowed, site.arity, {
-                    conversionRankFn: options.conversionRankFn,
-                    argumentTypes: site.argumentTypes,
-                  }),
-                  candidates: narrowed,
-                });
-                handledSites.add(key);
-                continue;
-              }
-            }
+          const hasAdl = adl !== undefined && adl.length > 0;
+          let lookup = ordinary;
+          if (hasAdl) {
+            const seenIds = new Set<string>();
+            lookup = [...ordinary, ...adl].filter((def) => {
+              if (seenIds.has(def.nodeId)) return false;
+              seenIds.add(def.nodeId);
+              return true;
+            });
+          }
+          const canNarrow =
+            hasAdl ||
+            options.conversionRankFn !== undefined ||
+            ordinary.some((def) => def.templateConstraints !== undefined);
+          if (!canNarrow || lookup.length === 0) {
+            fnDef = ordinary[0];
+            sourceCandidates = ordinary;
           } else {
-            const merged: SymbolDefinition[] = [];
-            const seenMerge = new Set<string>();
-            const push = (defs: readonly SymbolDefinition[]): void => {
-              for (const d of defs) {
-                if (seenMerge.has(d.nodeId)) continue;
-                seenMerge.add(d.nodeId);
-                merged.push(d);
-              }
-            };
-            push(ordinary);
-            push(adl);
-
-            const narrowed = narrowOverloadCandidates(merged, site.arity, site.argumentTypes, {
+            const narrowed = narrowOverloadCandidates(lookup, site.arity, site.argumentTypes, {
               argumentTypeClasses: site.argumentTypeClasses,
               conversionRankFn: options.conversionRankFn,
+              incompatibleConversionsAreFinal: !hasAdl && blockScopeDeclFound,
               conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
               constraintCompatibility: options.constraintCompatibility,
             });
-            if (narrowed.length === 1) {
-              fnDef = narrowed[0];
-              sourceCandidates = narrowed;
-            } else if (narrowed.length === 0) {
-              handledSites.add(key);
-              continue;
-            } else if (narrowed.length > 1) {
+            if (narrowed.length !== 1) {
               recordSuppressed({
                 recordSourceBinding: options.recordSourceBinding,
                 site,
@@ -875,21 +826,19 @@ export function emitFreeCallFallback(
                 filePath: parsed.filePath,
                 name: site.name,
                 range: site.atRange,
-                reason: suppressionReasonForOverload(narrowed, site.arity, {
-                  conversionRankFn: options.conversionRankFn,
-                  argumentTypes: site.argumentTypes,
-                }),
-                candidates: narrowed,
+                reason: narrowed.length
+                  ? suppressionReasonForOverload(narrowed, site.arity, {
+                      conversionRankFn: options.conversionRankFn,
+                      argumentTypes: site.argumentTypes,
+                    })
+                  : 'overload-inapplicable',
+                candidates: narrowed.length ? narrowed : lookup,
               });
-              if (isOverloadAmbiguousAfterNormalization(narrowed, site.arity)) {
-                handledSites.add(key);
-                continue;
-              }
-              // Multiple survivors remain after conversion-rank scoring;
-              // suppress instead of picking arbitrarily.
               handledSites.add(key);
               continue;
             }
+            fnDef = narrowed[0];
+            sourceCandidates = narrowed;
           }
         }
       }

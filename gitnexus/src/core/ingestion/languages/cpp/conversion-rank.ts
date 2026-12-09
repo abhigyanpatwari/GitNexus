@@ -12,7 +12,7 @@
  *   - rank 1: integral promotion (char -> int, bool -> int)
  *   - rank 2 (+cv): standard conversion (arithmetic, nullptr -> T*, T* -> bool,
  *             T* -> void*)
- *   - rank 3: nullptr -> bool (kept worse than nullptr -> T*)
+ *   - NaN: applicability depends on unresolved type information
  *   - rank 4: user-defined conversion (one-step, conservative)
  *   - rank 5: ellipsis conversion (worst viable)
  *   - Infinity: mismatch (cv loss, string -> int, user types, unsupported shapes)
@@ -24,8 +24,15 @@
 import type { ParameterTypeClass } from 'gitnexus-shared';
 import type { ConversionRankFn } from '../../scope-resolution/passes/overload-narrowing.js';
 import { normalizeCppParamType } from './arity-metadata.js';
-import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
-import { hasCppUserDefinedConversion } from './user-defined-conversions.js';
+import {
+  compareCppConversions,
+  cppStandardConversionRank,
+  isArithmeticType,
+} from './standard-conversions.js';
+import {
+  cppUserDefinedConversionRank,
+  hasUniqueCppConversionClass,
+} from './user-defined-conversions.js';
 
 export const CPP_BRACED_INIT_TYPE_PREFIX = 'braced-init:';
 export const CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES = [CPP_BRACED_INIT_TYPE_PREFIX] as const;
@@ -54,11 +61,51 @@ interface BracedInitArgType {
  * Return the conversion rank from `argType` to `paramType`.
  *
  * @returns 0 for exact match, (0, 1) for added cv-qualification, 1 for
- *          integral promotion, 2 (+cv) for standard conversion, 3 for nullptr -> bool,
+ *          integral promotion, 2 (+cv) for standard conversion,
  *          4 for user-defined conversion, 5 for ellipsis, Infinity for mismatch.
  */
 export const cppConversionRank: ConversionRankFn & { compare: typeof compareCppConversions } =
-  Object.assign(rankConversion, { compare: compareCppConversions });
+  Object.assign(rankConversion, { compare: compareConversions, rejects: knownMismatch });
+
+function knownConversionType(type: ParameterTypeClass): boolean {
+  if (type.indirection === 'unknown') return false;
+  return (
+    isArithmeticType(type.typeIdentity ?? type.base) ||
+    // The size constructor is explicit and numeric element specializations do not interconvert.
+    (type.base === 'std::vector' && type.templateArguments?.every(isArithmeticType) === true) ||
+    type.base === 'null' ||
+    type.base === 'void' ||
+    type.base.startsWith('enum:') ||
+    type.pointeeKind === 'function' ||
+    hasUniqueCppConversionClass(type.base)
+  );
+}
+
+function knownMismatch(argument: ParameterTypeClass, parameter: ParameterTypeClass): boolean {
+  return (
+    knownConversionType(argument) &&
+    knownConversionType(parameter) &&
+    rankConversion(argument.base, parameter.base, argument, parameter) === Infinity
+  );
+}
+
+/** Even an ambiguous or deleted user-defined sequence ranks below a standard conversion. */
+function compareConversions(
+  leftRank: number,
+  rightRank: number,
+  argument?: ParameterTypeClass,
+  left?: ParameterTypeClass,
+  right?: ParameterTypeClass,
+): number {
+  const unresolvedUserConversion = (rank: number, param?: ParameterTypeClass) =>
+    Number.isNaN(rank) &&
+    argument &&
+    param &&
+    Number.isNaN(cppUserDefinedConversionRank(argument.base, param.base, argument, param));
+  if (rightRank < 4 && unresolvedUserConversion(leftRank, left)) return 1;
+  if (leftRank < 4 && unresolvedUserConversion(rightRank, right)) return -1;
+  return compareCppConversions(leftRank, rightRank, argument, left, right);
+}
 
 function rankConversion(
   argType: string,
@@ -80,11 +127,10 @@ function rankConversion(
     }
     return bracedInitConversionRank(paramType, bracedInitType, paramTypeClass);
   }
+  if (paramTypeClass?.forwardingReference && argType !== paramType) return NaN;
   const standard = cppStandardConversionRank(argType, paramType, argTypeClass, paramTypeClass);
-  if (Number.isFinite(standard)) return standard;
-  return hasCppUserDefinedConversion(argType, paramType, paramTypeClass, argTypeClass)
-    ? 4
-    : Infinity;
+  if (standard !== Infinity) return standard;
+  return cppUserDefinedConversionRank(argType, paramType, argTypeClass, paramTypeClass);
 }
 
 function parseBracedInitArgType(argType: string): BracedInitArgType | undefined {

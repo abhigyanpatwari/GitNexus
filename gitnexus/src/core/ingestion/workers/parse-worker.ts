@@ -2665,6 +2665,10 @@ const processFileGroupFiles = (
         nodeLabel === 'Function' &&
         enclosingClassId === null &&
         provider.overloadsFreeFunctions === true;
+      const receiverQualifier =
+        nodeLabel === 'Method' && definitionNode
+          ? provider.receiverQualifier?.(definitionNode)
+          : undefined;
       // When same-arity collisions exist, append ~type1,type2 for further disambiguation.
       const needsAritySuffix =
         nodeLabel === 'Method' ||
@@ -2672,7 +2676,7 @@ const processFileGroupFiles = (
         (nodeLabel === 'Function' && enclosingClassId !== null) ||
         freeFunctionOverloads;
       let arityTag = needsAritySuffix && arityForId !== undefined ? `#${arityForId}` : '';
-      if (freeFunctionOverloads) {
+      if (freeFunctionOverloads || receiverQualifier) {
         const parameterTypes = methodProps.parameterTypes as string[] | undefined;
         if (parameterTypes?.length) arityTag += `~${parameterTypes.join(',')}`;
       } else if (arityTag && defMethodMap && defMethodInfo) {
@@ -2688,6 +2692,10 @@ const processFileGroupFiles = (
         arityTag += constTagForId(defMethodMap, nodeName, arityForId, defMethodInfo, groups);
       }
       if (defMethodInfo?.graphIdSuffix !== undefined) arityTag = defMethodInfo.graphIdSuffix;
+      if (receiverQualifier) {
+        arityTag += `~receiver:${receiverQualifier}`;
+        methodProps.receiverQualifier = receiverQualifier;
+      }
       const parameterShapeTag =
         nodeLabel === 'Function' || nodeLabel === 'Method'
           ? parameterShapeIdTag(

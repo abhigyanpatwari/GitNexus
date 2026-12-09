@@ -69,6 +69,13 @@ const sameArguments = `struct SameArguments {
 int sameArguments(SameArguments& object, int x) { return object.use(x); }
 `;
 
+// GraphNode.startLine is the zero-based Tree-sitter row of the declaration.
+function declarationRow(sourceText: string, signature: string): number {
+  const row = sourceText.split('\n').findIndex((line) => line.trim().startsWith(signature));
+  expect(row).toBeGreaterThanOrEqual(0);
+  return row;
+}
+
 const targets = [
   ['mutableObject', 'take', 'int take(int&) {'],
   ['immutableObject', 'take', 'int take(int&) const {'],
@@ -104,16 +111,12 @@ describe('C++ overloads with qualified receivers and conversion results', () => 
     expect(edges).toEqual([]);
   });
 
-  it('only links ref-qualified members when the graph represents the selected declaration', () => {
+  it('links the lvalue receiver to its lvalue-qualified overload', () => {
     const pipeline = result();
-    const expected = sameArguments.split('\n').findIndex((line) => line.includes('use(int&) & {'));
-    const incorrect = getRelationships(pipeline, 'CALLS').filter(
-      ({ source, target, rel }) =>
-        source === 'sameArguments' &&
-        target === 'use' &&
-        pipeline.graph.getNode(rel.targetId)?.properties.startLine !== expected,
-    );
-    expect(incorrect).toEqual([]);
+    const rows = getRelationships(pipeline, 'CALLS')
+      .filter(({ source, target }) => source === 'sameArguments' && target === 'use')
+      .map(({ rel }) => pipeline.graph.getNode(rel.targetId)?.properties.startLine);
+    expect(rows).toEqual([declarationRow(sameArguments, 'int use(int&) & {')]);
   });
 
   it.each(targets)(
@@ -126,9 +129,7 @@ describe('C++ overloads with qualified receivers and conversion results', () => 
       const sourceLines = edges.map(
         ({ rel }) => pipeline.graph.getNode(rel.targetId)?.properties.startLine,
       );
-      expect(sourceLines).toEqual([
-        source.split('\n').findIndex((line) => line.trim().startsWith(signature)),
-      ]);
+      expect(sourceLines).toEqual([declarationRow(source, signature)]);
     },
   );
 });

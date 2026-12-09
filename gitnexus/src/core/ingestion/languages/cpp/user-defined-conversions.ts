@@ -1,24 +1,18 @@
 import type { ParameterTypeClass, ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { classifyCppParameterType, normalizeCppParamType } from './arity-metadata.js';
 import { cppMethodObject, cppObjectCanBind, type CppImplicitObject } from './implicit-object.js';
+import { cppConversionBaseNames } from './member-lookup.js';
 import { cppStandardConversionRank } from './standard-conversions.js';
 
 const userDefinedConversions = new Map<string, CppConversion[]>();
 const pendingUserDefinedConversions: PendingUserDefinedConversion[] = [];
 const classIdentitiesBySimpleName = new Map<string, Set<string>>();
 
-// A conversion function is `operator` followed by a type name. A keyword or an
-// alternative token after `operator` spells an overloaded operator instead, as
-// does any punctuator (`operator +`, `operator ->`, `operator ""`).
-const NON_CONVERSION_KEYWORD_OPERATORS =
-  'and|and_eq|bitand|bitor|compl|not|not_eq|or|or_eq|xor|xor_eq|new|delete|co_await';
-const CONVERSION_OPERATOR_NAME = new RegExp(
-  `^operator\\s+(?!(?:${NON_CONVERSION_KEYWORD_OPERATORS})\\b)(?:::)?[A-Za-z_]`,
-);
-
 interface CppConversion {
   readonly targetTypeClass?: ParameterTypeClass;
   readonly receiver?: CppImplicitObject;
+  readonly requiresSelection?: boolean;
   readonly constructorParameter?: ParameterTypeClass;
 }
 
@@ -69,7 +63,8 @@ function conversionTargetMatchesParam(
       return false;
   }
   const result = conversion.targetTypeClass;
-  if (!result || !paramTypeClass || paramTypeClass.indirection === 'unknown') return true;
+  if (!result || !paramTypeClass) return true;
+  if (paramTypeClass.indirection === 'unknown') return true;
   // The destination binds the conversion's result expression, not its source object.
   const reference = result.referenceKind ?? result.indirection;
   const valueCategory = reference === 'lvalue-ref' ? 'lvalue' : 'rvalue';
@@ -90,10 +85,55 @@ export function hasCppUserDefinedConversion(
   argTypeClass?: ParameterTypeClass,
 ): boolean {
   return (
-    lookupConversionTargets(argType, paramType)?.some((conversion) =>
-      conversionTargetMatchesParam(conversion, argTypeClass, paramTypeClass),
+    lookupConversionTargets(argType, paramType)?.some(
+      (conversion) =>
+        !conversion.requiresSelection &&
+        conversionTargetMatchesParam(conversion, argTypeClass, paramTypeClass),
     ) ?? false
   );
+}
+
+/** Inherited members may be hidden, inaccessible, or reached through multiple subobjects. */
+function inheritedConversionMayApply(
+  argType: string,
+  paramType: string,
+  arg?: ParameterTypeClass,
+  param?: ParameterTypeClass,
+): boolean {
+  for (const base of cppConversionBaseNames(argType) ?? []) {
+    const operators = lookupConversionTargets(base, '*');
+    if (operators?.some((op) => conversionTargetMatchesParam(op, arg, param))) return true;
+  }
+  for (const base of cppConversionBaseNames(paramType, true) ?? []) {
+    const constructors = lookupConversionTargets('*', base);
+    if (constructors?.some((ctor) => conversionTargetMatchesParam(ctor, arg))) return true;
+  }
+  return false;
+}
+
+/** The standard sequence before a constructor or after a conversion function is part of the same conversion. */
+export function cppUserDefinedConversionRank(
+  argType: string,
+  paramType: string,
+  arg?: ParameterTypeClass,
+  param?: ParameterTypeClass,
+): number {
+  const candidates = new Set(lookupConversionTargets(argType, paramType));
+  if (arg && param) {
+    for (const candidate of lookupConversionTargets('*', paramType) ?? [])
+      candidates.add(candidate);
+    for (const candidate of lookupConversionTargets(argType, '*') ?? []) candidates.add(candidate);
+  }
+  let match: CppConversion | undefined;
+  for (const candidate of candidates) {
+    if (!conversionTargetMatchesParam(candidate, arg, param)) continue;
+    // A deleted conversion participates in overload resolution. Multiple viable
+    // conversion functions or constructors require selection within that set.
+    if (candidate.requiresSelection || match) return NaN;
+    match = candidate;
+  }
+  if (inheritedConversionMayApply(argType, paramType, arg, param)) return NaN;
+  return match ? 4 : Infinity;
 }
 
 export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
@@ -113,22 +153,31 @@ export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
     const className = normalizedSimpleName(classDef);
     if (className === '') continue;
 
-    const methodDefs = collectClassMethodDefs(classScope.id, parsed, scopesById);
+    const methodDefs = collectClassMethodDefs(classScope.id, parsed, scopesById, className);
     for (const def of methodDefs) {
-      if (def.isExplicit === true || def.isDeleted === true) continue;
+      if (def.isExplicit === true) continue;
+      const object = cppMethodObject(def);
+      const requiresSelection =
+        def.isDeleted || object?.conditionalExplicit || object?.restrictedAccess;
       const simpleName = simpleNameOf(def);
-      if (simpleName === className && def.parameterTypes?.length === 1) {
+      if (
+        simpleName === className &&
+        def.parameterTypes?.[0] &&
+        (def.requiredParameterCount ?? def.parameterTypes.length) <= 1
+      ) {
         registerPendingCppUserDefinedConversion(def.parameterTypes[0], className, className, {
           targetTypeClass: classifyCppParameterType(className),
           constructorParameter: def.parameterTypeClasses?.[0],
+          requiresSelection,
         });
         continue;
       }
-      const convTarget = conversionOperatorTarget(def, simpleName);
+      const convTarget = conversionOperatorTarget(def);
       if (convTarget !== undefined) {
         registerPendingCppUserDefinedConversion(className, convTarget.targetType, className, {
           targetTypeClass: convTarget.targetTypeClass,
-          receiver: cppMethodObject(def),
+          receiver: object,
+          requiresSelection,
         });
       }
     }
@@ -151,22 +200,24 @@ function collectClassMethodDefs(
   classScopeId: ScopeId,
   parsed: ParsedFile,
   scopesById: ReadonlyMap<ScopeId, (typeof parsed.scopes)[number]>,
+  className: string,
 ): SymbolDefinition[] {
-  const methods: SymbolDefinition[] = [];
+  const methods = new Map<string, SymbolDefinition>();
   const classScope = scopesById.get(classScopeId);
-  if (classScope === undefined) return methods;
-
-  for (const def of classScope.ownedDefs) {
-    if (isCallableMember(def)) methods.push(def);
-  }
+  if (classScope === undefined) return [];
+  // The method and function queries can capture the same constructor declaration.
+  const collect = (def: SymbolDefinition) => {
+    if (!isCallableMember(def, className)) return;
+    const key = def.declarationRange ? sourceRangeKey(def.declarationRange) : def.nodeId;
+    if (!methods.has(key) || def.type !== 'Function') methods.set(key, def);
+  };
+  classScope.ownedDefs.forEach(collect);
   for (const scope of parsed.scopes) {
     if (scope.parent !== classScopeId) continue;
     if (scope.kind === 'Class') continue;
-    for (const def of scope.ownedDefs) {
-      if (isCallableMember(def)) methods.push(def);
-    }
+    scope.ownedDefs.forEach(collect);
   }
-  return methods;
+  return [...methods.values()];
 }
 
 function conversionKey(argType: string, paramType: string): string {
@@ -197,9 +248,8 @@ function addUserDefinedConversionEntry(
 
 function conversionOperatorTarget(
   def: SymbolDefinition,
-  simpleName: string,
 ): { targetType: string; targetTypeClass: ParameterTypeClass } | undefined {
-  if (!CONVERSION_OPERATOR_NAME.test(simpleName)) return undefined;
+  if (!cppMethodObject(def)?.isConversionFunction) return undefined;
   if (def.parameterCount !== undefined && def.parameterCount !== 0) return undefined;
   const rawReturnType = def.returnType?.trim();
   if (rawReturnType === undefined || rawReturnType === '') return undefined;
@@ -216,6 +266,9 @@ function rebuildCppUserDefinedConversions(): void {
   for (const conversion of pendingUserDefinedConversions) {
     if (isAmbiguousClassName(conversion.ownerClassName)) continue;
     addUserDefinedConversionEntry(conversion.argType, conversion.paramType, conversion);
+    if (conversion.constructorParameter)
+      addUserDefinedConversionEntry('*', conversion.paramType, conversion);
+    if (conversion.receiver) addUserDefinedConversionEntry(conversion.argType, '*', conversion);
   }
 }
 
@@ -229,6 +282,11 @@ function recordClassIdentity(def: SymbolDefinition): void {
 
 function isAmbiguousClassName(simpleName: string): boolean {
   return (classIdentitiesBySimpleName.get(simpleName)?.size ?? 0) > 1;
+}
+
+export function hasUniqueCppConversionClass(type: string): boolean {
+  const name = type.split('::').at(-1) ?? '';
+  return classIdentitiesBySimpleName.get(name)?.size === 1;
 }
 
 function normalizedQualifiedClassName(def: SymbolDefinition): string {
@@ -252,6 +310,11 @@ function isClassLike(def: SymbolDefinition): boolean {
   return def.type === 'Class' || def.type === 'Struct' || def.type === 'Interface';
 }
 
-function isCallableMember(def: SymbolDefinition): boolean {
-  return def.type === 'Method' || def.type === 'Constructor';
+function isCallableMember(def: SymbolDefinition, className: string): boolean {
+  // The grammar captures an inline constructor definition as a function without a return type.
+  return (
+    def.type === 'Method' ||
+    def.type === 'Constructor' ||
+    (def.type === 'Function' && !def.returnType && simpleNameOf(def) === className)
+  );
 }

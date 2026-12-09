@@ -275,11 +275,13 @@ int testConst(int* p) { return constRef(p); }`,
     const calls = getRelationships(result, 'CALLS').filter((edge) =>
       edge.source.startsWith('test'),
     );
-    const targets = calls.map((edge) => [
-      edge.source,
-      result.graph.getNode(edge.rel.targetId)!.properties.startLine! + 1,
-    ]);
-    expect(targets.sort()).toEqual([
+    const targets = calls
+      .sort((left, right) => left.source.localeCompare(right.source))
+      .map((edge) => [
+        edge.source,
+        result.graph.getNode(edge.rel.targetId)!.properties.startLine! + 1,
+      ]);
+    expect(targets).toEqual([
       ['testConst', 5],
       ['testMutable', 2],
       ['testRvalue', 4],

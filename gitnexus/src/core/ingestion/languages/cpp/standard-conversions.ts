@@ -1,10 +1,38 @@
 import type { ParameterTypeClass } from 'gitnexus-shared';
+import { cppBaseConversionRank, cppMayDeriveFrom } from './member-lookup.js';
 import { cvConversionCost, isCppPointerTypeClass } from './arity-metadata.js';
 
 type Shape = ParameterTypeClass;
 type Cv = Shape['cv'];
 
-const arithmetic = new Set(['bool', 'char', 'int', 'double']);
+const smallIntegers = new Set([
+  'bool',
+  'char',
+  'signed char',
+  'unsigned char',
+  'short',
+  'unsigned short',
+]);
+const arithmetic = new Set([
+  ...smallIntegers,
+  'int',
+  'unsigned int',
+  'long',
+  'unsigned long',
+  'long long',
+  'unsigned long long',
+  'float',
+  'double',
+  'long double',
+  'wchar_t',
+  'char8_t',
+  'char16_t',
+  'char32_t',
+]);
+
+export function isArithmeticType(type: string): boolean {
+  return arithmetic.has(type);
+}
 
 function referenceKind(shape?: Shape) {
   return shape?.referenceKind ?? shape?.indirection;
@@ -136,6 +164,16 @@ function pointerToPointerRank(from: string, to: string, arg: Shape, param: Shape
   ) {
     return sameTypeBindingRank(arg, param);
   }
+  if (
+    arg.pointerDepth === 1 &&
+    param.pointerDepth === 1 &&
+    !arg.pointeeKind &&
+    !param.pointeeKind &&
+    cppMayDeriveFrom(from, to) &&
+    acceptsTemporary(param) &&
+    Number.isFinite(sameTypeBindingRank(arg, param))
+  )
+    return cppBaseConversionRank(from, to);
   return to === 'void' ? voidPointerRank(arg, param) : Infinity;
 }
 
@@ -149,25 +187,37 @@ function pointerConversionRank(
 ): number {
   const argPointer = isCppPointerTypeClass(arg);
   const paramPointer = isCppPointerTypeClass(param);
-  if (arg && param && argPointer && paramPointer) return pointerToPointerRank(from, to, arg, param);
-  if (argType === 'null' && paramPointer && acceptsTemporary(param)) return 2;
+  if (arg && param && argPointer && paramPointer) {
+    // g++ diagnoses its deprecated mutable-char pointer binding even with an ellipsis alternative.
+    if (
+      argType === 'string' &&
+      arg.typeIdentity &&
+      from === to &&
+      param.pointerDepth === 1 &&
+      param.cv === 'none'
+    )
+      return NaN;
+    return pointerToPointerRank(from, to, arg, param);
+  }
+  if (argType === 'string' && !paramPointer && acceptsTemporary(param)) {
+    if (to === 'std::wstring') return from === 'wchar_t' ? 4 : Infinity;
+    if (to === 'std::string' || to === 'std::string_view') return from === 'char' ? 4 : Infinity;
+    // The unqualified name can denote a local class or a standard-library using declaration.
+    if (to === 'string') return NaN;
+  }
+  if ((argType === 'null' || arg?.nullPointerConstant) && paramPointer && acceptsTemporary(param))
+    return 2;
   if (argPointer && !paramPointer && to === 'bool' && acceptsTemporary(param)) return 2;
   return Infinity;
 }
 
-/** Ranks a conversion between the arithmetic types and the null-to-bool conversion. */
-function arithmeticConversionRank(
-  argType: string,
-  paramType: string,
-  from: string,
-  to: string,
-  arg?: Shape,
-  param?: Shape,
-): number {
-  if (argType === 'null' && to === 'bool') return 3;
-  if (!arithmetic.has(arg?.base ?? argType) || !arithmetic.has(param?.base ?? paramType))
-    return Infinity;
-  if (to === 'int' && (from === 'bool' || from === 'char' || from === 'short')) return 1;
+/** Ranks a conversion between arithmetic types. */
+function arithmeticConversionRank(from: string, to: string, arg?: Shape): number {
+  // The underlying enum type can affect promotion preference between arithmetic
+  // destinations. Tie those destinations while preserving an exact enum overload.
+  if (arg?.base.startsWith('enum:unscoped:') && arithmetic.has(to)) return 2;
+  if (!arithmetic.has(from) || !arithmetic.has(to)) return Infinity;
+  if (to === 'int' && smallIntegers.has(from)) return 1;
   return from === 'float' && to === 'double' ? 1 : 2;
 }
 
@@ -188,8 +238,11 @@ export function cppStandardConversionRank(
     return pointerConversionRank(argType, from, to, arg, param);
   }
   if (from === to) return sameTypeBindingRank(arg, param);
+  if (cppMayDeriveFrom(from, to) && Number.isFinite(sameTypeBindingRank(arg, param))) {
+    return cppBaseConversionRank(from, to);
+  }
   if (!acceptsTemporary(param)) return Infinity;
-  return arithmeticConversionRank(argType, paramType, from, to, arg, param);
+  return arithmeticConversionRank(from, to, arg);
 }
 
 /** The order of two pointer parameters whose cv sets cross, when they do. */
@@ -237,6 +290,23 @@ export function compareCppConversions(
   left?: Shape,
   right?: Shape,
 ): number {
+  // An inaccessible or ambiguous base can block a call, but an identity conversion always beats it.
+  if (
+    Number.isNaN(leftRank) &&
+    rightRank < 1 &&
+    arg &&
+    left &&
+    cppMayDeriveFrom(arg.base, left.base)
+  )
+    return 1;
+  if (
+    Number.isNaN(rightRank) &&
+    leftRank < 1 &&
+    arg &&
+    right &&
+    cppMayDeriveFrom(arg.base, right.base)
+  )
+    return -1;
   if (
     !arg ||
     arg.base === 'null' ||
@@ -257,6 +327,10 @@ export function compareCppConversions(
     return 0;
   const lp = isCppPointerTypeClass(left);
   const rp = isCppPointerTypeClass(right);
+  if (lp && rp && Number.isFinite(leftRank) && Number.isFinite(rightRank)) {
+    if (left.base === 'void' && cppMayDeriveFrom(arg.base, right.base)) return 1;
+    if (right.base === 'void' && cppMayDeriveFrom(arg.base, left.base)) return -1;
+  }
   const qualification = pointerQualificationOrder(left, right, lp, rp);
   if (qualification !== undefined) return qualification;
   const toBool = pointerToBoolOrder(arg, left, right, lp, rp);

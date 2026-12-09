@@ -1,0 +1,296 @@
+import { describe, expect, it } from 'vitest';
+import { getRelationships, getResolutionOutcomes, useFixture } from './helpers.js';
+
+const source = `const int globalNumber = 1;
+int globalPick(int&) { return 1; }
+int globalPick(const int&) { return 2; }
+int globalSite() { return globalPick(globalNumber); }
+int localSite() { int globalNumber = 2; return globalPick(globalNumber); }
+
+int numeric(int) { return 1; }
+int numeric(...) { return 2; }
+int smallInteger(signed char value) { return numeric(value); }
+int wideNumber(long double value) { return numeric(value); }
+int truth(bool) { return 1; }
+int truth(...) { return 2; }
+int nullSite() { return truth(nullptr); }
+
+int address(int*) { return 1; }
+int address(...) { return 2; }
+int zeroLiteral() { return address(0); }
+int valueInitialized() { return address(int{}); }
+int text(const char*) { return 1; }
+int text(...) { return 2; }
+int literalSite() { return text("text"); }
+
+struct Box { Box(int, int = 0) {} };
+int convert(Box) { return 1; }
+int convert(...) { return 2; }
+int constructorSite() { return convert(1); }
+struct Switch { explicit(false) operator int() const { return 1; } };
+int operatorSite() { return numeric(Switch{}); }
+struct ZeroExplicit { explicit(0) ZeroExplicit(int) {} };
+int convertZero(ZeroExplicit) { return 1; }
+int convertZero(...) { return 2; }
+int explicitZero() { return convertZero(2); }
+constexpr bool condition = false;
+struct Conditional { explicit(condition) operator int() const { return 1; } };
+int conditionalOperator() { return numeric(Conditional{}); }
+
+enum Plain { One };
+enum class Scoped { One };
+int enumSite(Plain x) { return numeric(x); }
+int scopedSite(Scoped x) { return numeric(x); }
+int exactEnum(Plain) { return 1; }
+int exactEnum(int) { return 2; }
+int enumIdentity(Plain x) { return exactEnum(x); }
+
+namespace Other { enum Which { one }; }
+namespace Own {
+  enum class Which { one };
+  int scopedChoice(int) { return 1; }
+  int scopedChoice(...) { return 2; }
+  int scopedShadow(Which x) { return scopedChoice(x); }
+}
+
+int declared(long) { return 1; }
+namespace outer {
+  int beforeDeclaration() { return declared(1); }
+  int declared(int) { return 2; }
+}
+
+int fallback(...) { return 2; }
+template<class U> int fallback(U&&) { return 1; }
+int dependentConversion(int x) { return fallback(x); }
+struct Upper {};
+struct Lower : Upper {};
+int takeBase(Upper&) { return 1; }
+int takeBase(...) { return 2; }
+int inheritedConversion(Lower& x) { return takeBase(x); }
+int takePointer(Upper*) { return 1; }
+int takePointer(...) { return 2; }
+int inheritedPointer(Lower* x) { return takePointer(x); }
+int encoded(wchar_t) { return 1; }
+int encoded(int) { return 2; }
+int wideChar() { return encoded(L'x'); }
+int utf8(char8_t) { return 1; }
+int utf8(int) { return 2; }
+int utf8Char() { return utf8(u8'x'); }
+int utf16(char16_t) { return 1; }
+int utf16(int) { return 2; }
+int utf16Char() { return utf16(u'x'); }
+int utf32(char32_t) { return 1; }
+int utf32(int) { return 2; }
+int utf32Char() { return utf32(U'x'); }
+int multichar(int) { return 1; }
+int multichar(char) { return 2; }
+int multicharLiteral() { return multichar('xy'); }
+int best(Upper&) { return 1; }
+int best(const Lower&) { return 2; }
+int derivedIdentity(Lower& x) { return best(x); }
+int erase(Upper*) { return 1; }
+int erase(void*) { return 2; }
+int addressOfScalar() { int x=1; return erase(&x); }
+int conversionSequence() { return convert(1.5); }
+struct Number { operator int() const { return 1; } };
+int floating(double) { return 1; }
+int floating(...) { return 2; }
+int conversionResult(Number n) { return floating(n); }
+
+`;
+
+const stringTypes = `#include <string>
+struct string {};
+int shadow(string) { return 1; }
+int shadow(...) { return 2; }
+int customString() { return shadow("text"); }
+int narrow(std::string) { return 1; }
+int narrow(...) { return 2; }
+int ordinaryString() { return narrow("text"); }
+int wide(std::wstring) { return 1; }
+int wide(...) { return 2; }
+int narrowToWide() { return wide("text"); }
+int wideToWide() { return wide(L"text"); }
+`;
+
+const receivers = `int leftBody() { return 1; }
+int rightBody() { return 2; }
+struct Visit {
+  int which() &;
+  int which() &&;
+};
+int Visit::which() & { return leftBody(); }
+int Visit::which() && { return rightBody(); }
+int named(Visit& v) { return v.which(); }
+int braced() { return Visit{}.which(); }
+int parens() { return Visit().which(); }
+`;
+
+const rejected = `struct Object {
+  int only() const volatile & { return 1; }
+};
+int callTemporary() { return Object{}.only(); }
+`;
+
+const ambiguous = `struct B;
+struct A { operator B() const; };
+struct B { B(A) {} };
+A::operator B() const { return B(*this); }
+int compete(B) { return 1; }
+int compete(...) { return 2; }
+int constructorOrFunction(A a) { return compete(a); }
+struct C { C(long) {} C(double) {} };
+int convertTwice(C) { return 1; }
+int convertTwice(...) { return 2; }
+int competingConstructors() { return convertTwice(1); }
+struct D { operator int() const = delete; };
+int rejectedConversion(int) { return 1; }
+int rejectedConversion(...) { return 2; }
+int deletedConversion(D x) { return rejectedConversion(x); }
+int soleConversion(int) { return 1; }
+int onlyDeletedConversion(D x) { return soleConversion(x); }
+`;
+
+const selected = [
+  ['inheritedConversion', 'takeBase', 'int takeBase(Upper&)'],
+  ['inheritedPointer', 'takePointer', 'int takePointer(Upper*)'],
+  ['scopedShadow', 'scopedChoice', 'int scopedChoice(...)'],
+  ['derivedIdentity', 'best', 'int best(const Lower&)'],
+  ['addressOfScalar', 'erase', 'int erase(void*)'],
+  ['wideChar', 'encoded', 'int encoded(wchar_t)'],
+  ['utf8Char', 'utf8', 'int utf8(char8_t)'],
+  ['utf16Char', 'utf16', 'int utf16(char16_t)'],
+  ['utf32Char', 'utf32', 'int utf32(char32_t)'],
+  ['multicharLiteral', 'multichar', 'int multichar(int)'],
+  ['conversionSequence', 'convert', 'int convert(Box)'],
+  ['conversionResult', 'floating', 'int floating(double)'],
+  ['globalSite', 'globalPick', 'int globalPick(const int&)'],
+  ['localSite', 'globalPick', 'int globalPick(int&)'],
+  ['smallInteger', 'numeric', 'int numeric(int)'],
+  ['wideNumber', 'numeric', 'int numeric(int)'],
+  ['nullSite', 'truth', 'int truth(...)'],
+  ['zeroLiteral', 'address', 'int address(int*)'],
+  ['valueInitialized', 'address', 'int address(int*)'],
+  ['literalSite', 'text', 'int text(const char*)'],
+  ['constructorSite', 'convert', 'int convert(Box)'],
+  ['operatorSite', 'numeric', 'int numeric(int)'],
+  ['explicitZero', 'convertZero', 'int convertZero(ZeroExplicit)'],
+  ['enumSite', 'numeric', 'int numeric(int)'],
+  ['scopedSite', 'numeric', 'int numeric(...)'],
+  ['enumIdentity', 'exactEnum', 'int exactEnum(Plain)'],
+  ['beforeDeclaration', 'declared', 'int declared(long)'],
+] as const;
+
+describe('C++ overload conversion boundaries', () => {
+  const fixture = useFixture(
+    'cpp-overload-boundaries',
+    {
+      'calls.cpp': source,
+      'rejected.cpp': rejected,
+      'ambiguous.cpp': ambiguous,
+      'receivers.cpp': receivers,
+      'strings.cpp': stringTypes,
+    },
+    { skipGraphPhases: true },
+  );
+
+  it.each(selected)(
+    '%s calls the declaration %s selected by the compiler',
+    (caller, name, signature) => {
+      const result = fixture();
+      const row = source.split('\n').findIndex((line) => line.trim().startsWith(signature));
+      expect(row).toBeGreaterThanOrEqual(0);
+      const calls = getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === caller && edge.target === name,
+      );
+      expect(
+        calls.map(({ rel }) => result.graph.getNode(rel.targetId)?.properties.startLine),
+      ).toEqual([row]);
+    },
+  );
+
+  it.each([
+    ['dependentConversion', 'fallback'],
+    ['conditionalOperator', 'numeric'],
+  ])('declines %s when applicability is unresolved', (caller, name) => {
+    expect(
+      getRelationships(fixture(), 'CALLS').filter(
+        (edge) => edge.source === caller && edge.target === name,
+      ),
+    ).toEqual([]);
+  });
+
+  it.each([
+    ['constructorOrFunction', 'compete'],
+    ['competingConstructors', 'convertTwice'],
+    ['deletedConversion', 'rejectedConversion'],
+    ['onlyDeletedConversion', 'soleConversion'],
+  ])('records a refusal for the rejected conversion in %s', (caller, name) => {
+    const result = fixture();
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === caller && edge.target === name,
+      ),
+    ).toEqual([]);
+    expect(getResolutionOutcomes(result)).toContainEqual(
+      expect.objectContaining({ name, kind: 'suppressed', filePath: 'ambiguous.cpp' }),
+    );
+  });
+
+  it.each([
+    ['named', '&'],
+    ['braced', '&&'],
+    ['parens', '&&'],
+  ])('anchors the zero-argument overload called by %s', (caller, qualifier) => {
+    const result = fixture();
+    const calls = getRelationships(result, 'CALLS').filter(
+      (edge) => edge.source === caller && edge.target === 'which',
+    );
+    expect(calls).toHaveLength(1);
+    const row = result.graph.getNode(calls[0].rel.targetId)?.properties.startLine;
+    expect(receivers.split('\n')[row ?? -1]?.trim()).toMatch(
+      new RegExp(String.raw`which\(\) ${qualifier}(?:;| \{)`),
+    );
+  });
+
+  it.each([
+    ['ordinaryString', 'narrow', 'int narrow(std::string)'],
+    ['narrowToWide', 'wide', 'int wide(...)'],
+    ['wideToWide', 'wide', 'int wide(std::wstring)'],
+  ])('checks the character type for %s', (caller, name, signature) => {
+    const result = fixture();
+    const calls = getRelationships(result, 'CALLS').filter(
+      (edge) => edge.source === caller && edge.target === name,
+    );
+    const row = stringTypes.split('\n').findIndex((line) => line.startsWith(signature));
+    expect(row).toBeGreaterThanOrEqual(0);
+    expect(
+      calls.map((edge) => result.graph.getNode(edge.rel.targetId)?.properties.startLine),
+    ).toEqual([row]);
+  });
+
+  it('declines conversion to an unqualified string type with unknown library identity', () => {
+    expect(
+      getRelationships(fixture(), 'CALLS').filter(
+        (edge) => edge.source === 'customString' && edge.target === 'shadow',
+      ),
+    ).toEqual([]);
+  });
+
+  it('records why a temporary cannot call a const volatile lvalue-qualified member', () => {
+    const result = fixture();
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (e) => e.source === 'callTemporary' && e.target === 'only',
+      ),
+    ).toEqual([]);
+    expect(getResolutionOutcomes(result)).toContainEqual(
+      expect.objectContaining({
+        name: 'only',
+        kind: 'suppressed',
+        siteKind: 'call',
+        filePath: 'rejected.cpp',
+      }),
+    );
+  });
+});

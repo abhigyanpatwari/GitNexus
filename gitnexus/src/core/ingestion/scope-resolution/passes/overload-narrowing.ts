@@ -79,6 +79,8 @@ export interface ConversionRankFn {
     leftParameter?: ParameterTypeClass,
     rightParameter?: ParameterTypeClass,
   ) => number;
+  /** A known mismatch can rule out a sole candidate even when arity matches. */
+  rejects?: (argument: ParameterTypeClass, parameter: ParameterTypeClass) => boolean;
 }
 
 /**
@@ -194,9 +196,12 @@ export function narrowOverloadCandidates(
         hookCtx.conversionRankFn,
         hookCtx.argumentTypeClasses,
       );
+      // A sole winner whose conversion is unresolved cannot authorize an edge.
+      if (ranked === undefined) return [];
       if (ranked.length > 0) result = ranked;
       else if (
-        hookCtx.incompatibleConversionsAreFinal === true &&
+        (hookCtx.incompatibleConversionsAreFinal === true ||
+          singleCandidateHasTypeEvidence(candidates, argTypes, hookCtx)) &&
         argTypes.every((type) => type !== '') &&
         candidates.every((candidate) => {
           const params = candidate.parameterTypes;
@@ -235,13 +240,20 @@ export function narrowOverloadCandidates(
         )
           continue;
         if (typed.length > 0) return false;
-        const rank = hookCtx?.conversionRankFn?.(
-          argTypes[i],
-          params[i],
-          hookCtx.argumentTypeClasses?.[i],
-          candidate.parameterTypeClasses?.[i],
-        );
-        if (rank === undefined || !Number.isFinite(rank)) return false;
+        const rank = hookCtx?.conversionRankFn;
+        if (
+          !rank ||
+          !Number.isFinite(
+            conversionSlotRank(
+              rank,
+              argTypes[i],
+              params[i],
+              hookCtx.argumentTypeClasses?.[i],
+              candidate.parameterTypeClasses?.[i],
+            ),
+          )
+        )
+          return false;
       }
       return true;
     });
@@ -303,6 +315,21 @@ function hasConversionOnlyArgType(
   return argTypes.some((type) => prefixes.some((prefix) => type.startsWith(prefix)));
 }
 
+function singleCandidateHasTypeEvidence(
+  candidates: readonly SymbolDefinition[],
+  argumentsBySlot: readonly string[],
+  hooks: OverloadNarrowingHookCtx,
+): boolean {
+  const rejects = hooks.conversionRankFn?.rejects;
+  if (candidates.length !== 1 || !rejects) return false;
+  const parameters = candidates[0].parameterTypeClasses;
+  return argumentsBySlot.some((_, index) => {
+    const argument = hooks.argumentTypeClasses?.[index];
+    const parameter = parameterTypeClassAt(parameters, index);
+    return argument && parameter && rejects(argument, parameter);
+  });
+}
+
 function hasConcreteShape(type?: ParameterTypeClass): boolean {
   return type !== undefined && type.indirection !== 'unknown';
 }
@@ -353,7 +380,7 @@ function rankByConversion(
   argTypes: readonly string[],
   rankFn: ConversionRankFn,
   argTypeClasses?: readonly ParameterTypeClass[],
-): readonly SymbolDefinition[] {
+): readonly SymbolDefinition[] | undefined {
   // Step 1: compute per-slot ranks and exclude non-viable candidates.
   const viable: Array<{ def: SymbolDefinition; ranks: number[] }> = [];
   for (const d of candidates) {
@@ -378,7 +405,7 @@ function rankByConversion(
         argTypeClasses?.[i],
         parameterTypeClassAt(d.parameterTypeClasses, i),
       );
-      if (!isFinite(r)) {
+      if (r === Infinity) {
         ok = false;
         break;
       }
@@ -387,7 +414,6 @@ function rankByConversion(
     if (!ok) continue;
     viable.push({ def: d, ranks });
   }
-  if (viable.length <= 1) return viable.map((v) => v.def);
 
   // Step 2: pairwise dominance — remove candidates dominated by any other.
   const dominated = new Set<number>();
@@ -401,7 +427,9 @@ function rankByConversion(
       else if (cmp > 0) dominated.add(i); // j dominates i
     }
   }
-  return viable.filter((_, idx) => !dominated.has(idx)).map((v) => v.def);
+  const winners = viable.filter((_, index) => !dominated.has(index));
+  if (winners.length === 1 && winners[0].ranks.some(Number.isNaN)) return undefined;
+  return winners.map((winner) => winner.def);
 }
 
 function parameterTypeAt(params: readonly string[], argIndex: number): string | undefined {
@@ -432,15 +460,16 @@ function pairwiseCompare(
 ): -1 | 0 | 1 {
   let aBetter = false;
   let bBetter = false;
-  for (let i = 0; i < a.ranks.length; i++) {
+  for (const [i, leftRank] of a.ranks.entries()) {
     const order =
       rank.compare?.(
-        a.ranks[i],
+        leftRank,
         b.ranks[i],
         argumentsBySlot?.[i],
         parameterTypeClassAt(a.def.parameterTypeClasses, i),
         parameterTypeClassAt(b.def.parameterTypeClasses, i),
-      ) ?? a.ranks[i] - b.ranks[i];
+      ) ?? leftRank - b.ranks[i];
+    if (Number.isNaN(order)) return 0;
     if (order < 0) aBetter = true;
     else if (order > 0) bBetter = true;
     if (aBetter && bBetter) return 0; // incomparable — early exit

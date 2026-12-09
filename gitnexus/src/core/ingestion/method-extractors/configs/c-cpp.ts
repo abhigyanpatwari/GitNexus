@@ -136,53 +136,20 @@ function extractCppParameters(node: SyntaxNode): ParameterInfo[] {
     if (!param) continue;
 
     switch (param.type) {
-      case 'parameter_declaration': {
-        const typeNode = param.childForFieldName('type');
-        const declNode = param.childForFieldName('declarator');
-        // Extract name — may be wrapped in pointer_declarator or reference_declarator
-        const name = extractParamName(declNode);
-        params.push({
-          name: name ?? typeNode?.text?.trim() ?? '?',
-          type: typeNode
-            ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
-            : null,
-          rawType: typeNode?.text?.trim() ?? null,
-          typeClass: classifyCppParameterDeclaration(param, typeNode?.text?.trim() ?? 'unknown'),
-          isOptional: false,
-          isVariadic: false,
-        });
-        break;
-      }
-      case 'optional_parameter_declaration': {
-        const typeNode = param.childForFieldName('type');
-        const declNode = param.childForFieldName('declarator');
-        const name = extractParamName(declNode);
-        params.push({
-          name: name ?? typeNode?.text?.trim() ?? '?',
-          type: typeNode
-            ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
-            : null,
-          rawType: typeNode?.text?.trim() ?? null,
-          typeClass: classifyCppParameterDeclaration(param, typeNode?.text?.trim() ?? 'unknown'),
-          isOptional: true,
-          isVariadic: false,
-        });
-        break;
-      }
+      case 'parameter_declaration':
+      case 'optional_parameter_declaration':
       case 'variadic_parameter_declaration': {
-        // C-style `...` or typed variadic `T... args`
         const typeNode = param.childForFieldName('type');
-        const declNode = param.childForFieldName('declarator');
-        const name = extractParamName(declNode);
+        const rawType = typeNode?.text?.trim() ?? null;
+        const name = extractParamName(param.childForFieldName('declarator'));
+        const isVariadic = param.type === 'variadic_parameter_declaration';
         params.push({
-          name: name ?? '...',
-          type: typeNode
-            ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
-            : null,
-          rawType: typeNode?.text?.trim() ?? null,
-          typeClass: classifyCppParameterDeclaration(param, typeNode?.text?.trim() ?? 'unknown'),
-          isOptional: false,
-          isVariadic: true,
+          name: name ?? (isVariadic ? '...' : (rawType ?? '?')),
+          type: typeNode ? (extractSimpleTypeName(typeNode) ?? rawType) : null,
+          rawType,
+          typeClass: classifyCppParameterDeclaration(param, rawType ?? 'unknown'),
+          isOptional: param.type === 'optional_parameter_declaration',
+          isVariadic,
         });
         break;
       }

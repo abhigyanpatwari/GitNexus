@@ -570,6 +570,8 @@ interface LanguageProviderConfig {
 
   /** Free functions have distinct graph identities for each callable signature. */
   readonly overloadsFreeFunctions?: boolean;
+  /** Additional receiver qualification that distinguishes member overloads with the same explicit signature. */
+  readonly receiverQualifier?: (declaration: SyntaxNode) => string | undefined;
 
   // ── Template constraint extraction (SFINAE / `requires`) ────────────
   /**

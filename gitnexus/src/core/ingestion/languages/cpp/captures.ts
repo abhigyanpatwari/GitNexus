@@ -1,3 +1,5 @@
+import { cppMethodConfig } from '../../method-extractors/configs/c-cpp.js';
+import { isArithmeticType } from './standard-conversions.js';
 import {
   findCppOutOfLineQualifiedDeclarator,
   resolveCppDetachedOwnerName,
@@ -37,6 +39,7 @@ import {
   setCppImplicitObjects,
   type CppImplicitObject,
   type CppImplicitObjectFacts,
+  type CppMethodObject,
 } from './implicit-object.js';
 import { CPP_BRACED_INIT_TYPE_PREFIX } from './conversion-rank.js';
 import {
@@ -409,11 +412,8 @@ export function emitCppScopeCaptures(
         'field_declaration',
       );
       if (fnNode !== null) {
-        const method = grouped['@declaration.method'];
-        if (method) {
-          const object = declaredCppMethodObject(fnNode);
-          if (object) objectFacts.methods[sourceRangeKey(method.range)] = object;
-        }
+        const explicit = hasExplicitSpecifier(fnNode);
+        recordCppMethodObject(fnNode, explicit, grouped, objectFacts);
         const arity = computeCppDeclarationArity(fnNode);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
@@ -451,7 +451,7 @@ export function emitCppScopeCaptures(
             returnType,
           );
         }
-        if (hasExplicitSpecifier(fnNode)) {
+        if (explicit === true) {
           grouped['@declaration.is-explicit'] = syntheticCapture(
             '@declaration.is-explicit',
             fnNode,
@@ -534,6 +534,8 @@ export function emitCppScopeCaptures(
     const receiver = nodeMap['@reference.receiver'];
     if (memberCall && receiver) {
       const object = inferCppMemberObject(receiver);
+      const owner = temporaryReceiverName(receiver);
+      if (owner) grouped['@reference.receiver'] = nodeToCapture('@reference.receiver', owner);
       if (object) objectFacts.receivers[sourceRangeKey(memberCall.range)] = object;
     }
     const operatorAnchor = grouped['@reference.operator'];
@@ -816,7 +818,35 @@ export function emitCppScopeCaptures(
   return out;
 }
 
-function declaredCppMethodObject(node: SyntaxNode): CppImplicitObject | undefined {
+function recordCppMethodObject(
+  fnNode: SyntaxNode,
+  explicit: boolean | undefined,
+  captures: Readonly<Record<string, Capture>>,
+  objects: CppImplicitObjectFacts,
+): void {
+  const container = fnNode.parent?.type === 'template_declaration' ? fnNode.parent : fnNode;
+  const restricted =
+    container.parent?.type === 'field_declaration_list' &&
+    cppMethodConfig.extractVisibility(fnNode) !== 'public';
+  const method =
+    captures['@declaration.method'] ??
+    (explicit === undefined || restricted ? captures['@declaration.function'] : undefined);
+  if (method) {
+    const object = declaredCppMethodObject(fnNode);
+    if (explicit === undefined || restricted) {
+      objects.methods[sourceRangeKey(method.range)] = {
+        cv: 'none',
+        ...object,
+        ...(explicit === undefined && { conditionalExplicit: true }),
+        ...(restricted && { restrictedAccess: true }),
+      };
+    } else if (object) {
+      objects.methods[sourceRangeKey(method.range)] = object;
+    }
+  }
+}
+
+export function declaredCppMethodObject(node: SyntaxNode): CppMethodObject | undefined {
   if (hasStaticStorageClass(node)) return undefined;
   const cast = findCppOperatorCast(node);
   const declarator = cast
@@ -824,12 +854,24 @@ function declaredCppMethodObject(node: SyntaxNode): CppImplicitObject | undefine
     : findFunctionDeclarator(node);
   if (!declarator) return undefined;
   const qualifiers = cppMethodQualifiers(declarator);
+  if (cast) return { ...qualifiers, isConversionFunction: true };
   // An unqualified out-of-class definition may implement a static declaration.
   let owner = node.parent;
   while (owner?.type === 'template_declaration') owner = owner.parent;
   return owner?.type === 'field_declaration_list' || qualifiers.category || qualifiers.cv !== 'none'
     ? qualifiers
     : undefined;
+}
+
+function temporaryReceiverName(receiver: SyntaxNode): SyntaxNode | undefined {
+  if (receiver.type === 'compound_literal_expression') {
+    const type = receiver.childForFieldName('type');
+    return type?.type === 'type_identifier' ? type : undefined;
+  }
+  if (receiver.type === 'call_expression' && inferCppCallTemporaryType(receiver)) {
+    return receiver.childForFieldName('function') ?? undefined;
+  }
+  return undefined;
 }
 
 function inferCppMemberObject(receiver: SyntaxNode): CppImplicitObject | undefined {
@@ -1559,7 +1601,30 @@ function inferCppTemporaryConstructedType(node: SyntaxNode): string {
   return '';
 }
 
+/** Address-taking for a declared built-in scalar cannot invoke an overloaded operator. */
+function builtinAddressType(node: SyntaxNode): ParameterTypeClass | undefined {
+  if (node.childForFieldName('operator')?.text !== '&') return undefined;
+  const operand = node.childForFieldName('argument');
+  if (operand?.type !== 'identifier') return undefined;
+  const shape = lookupDeclaredTypeClassForIdentifier(operand);
+  if (
+    shape.pointerDepth ||
+    shape.cv === 'unknown' ||
+    !isArithmeticType(shape.typeIdentity ?? shape.base)
+  )
+    return undefined;
+  return {
+    base: shape.base,
+    typeIdentity: shape.typeIdentity,
+    cv: shape.cv,
+    indirection: 'pointer',
+    pointerDepth: 1,
+    valueCategory: 'rvalue',
+  };
+}
+
 function inferCppExpressionType(node: SyntaxNode): string {
+  if (node.type === 'pointer_expression') return builtinAddressType(node)?.base ?? '';
   const litType = inferCppLiteralType(node);
   if (litType !== '') return litType;
   if (node.type === 'identifier') return lookupDeclaredTypeForIdentifier(node);
@@ -1567,10 +1632,13 @@ function inferCppExpressionType(node: SyntaxNode): string {
 }
 
 function inferCppExpressionTypeClass(node: SyntaxNode): ParameterTypeClass {
+  if (node.type === 'pointer_expression')
+    return builtinAddressType(node) ?? unknownTypeClass('unknown');
   if (node.type === 'number_literal') {
     return cppNumberLiteralClass(node.text) ?? unknownTypeClass('unknown');
   }
   const litType = inferCppLiteralType(node);
+  if (litType === 'string') return stringLiteralShape(node);
   if (litType !== '') return valueTypeClass(litType, literalValueCategory(node));
   if (node.type === 'identifier') {
     const declared = lookupDeclaredTypeClassForIdentifier(node);
@@ -1578,7 +1646,16 @@ function inferCppExpressionTypeClass(node: SyntaxNode): ParameterTypeClass {
     return declared.cv === 'unknown' ? declared : { ...declared, valueCategory: 'lvalue' };
   }
   const tempType = inferCppTemporaryConstructedType(node);
-  if (tempType !== '') return valueTypeClass(tempType, temporaryValueCategory(node));
+  if (tempType !== '') {
+    const shape = valueTypeClass(tempType, temporaryValueCategory(node));
+    // g++ also accepts value-initialization of int as a null pointer constant.
+    if (
+      node.childForFieldName('type')?.text === 'int' &&
+      node.childForFieldName('value')?.namedChildCount === 0
+    )
+      shape.nullPointerConstant = true;
+    return shape;
+  }
   return unknownTypeClass('unknown');
 }
 
@@ -1586,6 +1663,30 @@ function inferCppExpressionTypeClass(node: SyntaxNode): ParameterTypeClass {
  * Literals are prvalues, except string literals (lvalue arrays) and braced
  * lists (not an expression with a category of their own), which stay unknown.
  */
+const stringElementTypes: Readonly<Record<string, string>> = {
+  u8: 'char8_t',
+  u: 'char16_t',
+  U: 'char32_t',
+  L: 'wchar_t',
+};
+
+function stringLiteralShape(node: SyntaxNode): ParameterTypeClass {
+  const tokens = node.type === 'concatenated_string' ? node.namedChildren : [node];
+  const prefixes = new Set(
+    tokens.map((token) => /^(u8|u|U|L)/.exec(token.text)?.[1]).filter(Boolean),
+  );
+  if (prefixes.size > 1) return unknownTypeClass('string');
+  const prefix = [...prefixes][0] ?? '';
+  return {
+    base: 'string',
+    typeIdentity: stringElementTypes[prefix] ?? 'char',
+    cv: 'const',
+    indirection: 'pointer',
+    pointerDepth: 1,
+    valueCategory: 'rvalue',
+  };
+}
+
 function literalValueCategory(node: SyntaxNode): ParameterTypeClass['valueCategory'] {
   switch (node.type) {
     case 'initializer_list':
@@ -1636,8 +1737,10 @@ function inferCppLiteralType(node: SyntaxNode): string {
     case 'raw_string_literal':
     case 'concatenated_string':
       return 'string';
-    case 'char_literal':
-      return 'char';
+    case 'char_literal': {
+      const prefix = node.text.slice(0, node.text.indexOf("'"));
+      return stringElementTypes[prefix] ?? (node.namedChildCount === 1 ? 'char' : 'int');
+    }
     case 'true':
     case 'false':
       return 'bool';
@@ -1735,7 +1838,12 @@ function floatingLiteralClass(text: string): ParameterTypeClass | undefined {
 function cppNumberLiteralClass(raw: string): ParameterTypeClass | undefined {
   const text = raw.replace(/^[+-]/, '').replaceAll("'", '');
   const integer = splitIntegerLiteral(text);
-  if (integer !== undefined) return integerLiteralClass(integer.digits, integer.suffix);
+  if (integer !== undefined) {
+    const shape = integerLiteralClass(integer.digits, integer.suffix);
+    return shape && !/^[+-]/.test(raw) && /^0(?:[bx])?0*$/i.test(integer.digits)
+      ? { ...shape, nullPointerConstant: true }
+      : shape;
+  }
   return floatingLiteralClass(text);
 }
 
@@ -1800,7 +1908,13 @@ function scopeDeclarationsFor(scope: SyntaxNode): Map<string, SyntaxNode> {
   if (cached !== undefined) return cached;
   const decls = new Map<string, SyntaxNode>();
   for (const statement of scope.namedChildren) {
-    if (statement?.type !== 'declaration') continue;
+    if (statement?.type === 'using_declaration') {
+      const use = splitCppUsingDecl(statement);
+      const name = use?.['@import.name']?.text ?? '*';
+      if (!decls.has(name)) decls.set(name, statement);
+      continue;
+    }
+    if (statement?.type !== 'declaration' && statement?.type !== 'function_definition') continue;
     for (const declarator of statement.childrenForFieldName('declarator')) {
       if (!declarator) continue;
       const name = extractDeclaratorLeafName(declarator);
@@ -1813,17 +1927,28 @@ function scopeDeclarationsFor(scope: SyntaxNode): Map<string, SyntaxNode> {
 
 function lookupCppVariableDeclarator(identifier: SyntaxNode): SyntaxNode | undefined {
   for (let scope = identifier.parent; scope !== null; scope = scope.parent) {
+    if (scope.type === 'field_declaration_list') return undefined;
     if (
       scope.type === 'compound_statement' ||
       scope.type === 'translation_unit' ||
+      scope.type === 'declaration_list' ||
       scope.type === 'for_statement'
     ) {
-      const declarator = scopeDeclarationsFor(scope).get(identifier.text);
+      const declarations = scopeDeclarationsFor(scope);
+      const declarator = declarations.get(identifier.text);
+      const wildcard = declarations.get('*');
       const nameAndType =
         declarator?.type === 'init_declarator'
           ? declarator.childForFieldName('declarator')
           : declarator;
-      if (nameAndType && nameAndType.endIndex <= identifier.startIndex) return declarator;
+      if ((nameAndType?.endIndex ?? Infinity) <= identifier.startIndex) {
+        // A block-scope function declaration may redeclare an outer name.
+        // Its linkage must be established before treating it as a function value.
+        if (scope.type === 'compound_statement' && nameAndType?.type === 'function_declarator')
+          return undefined;
+        return declarator;
+      }
+      if ((wildcard?.endIndex ?? Infinity) <= identifier.startIndex) return undefined;
     }
     if (
       scope.type === 'function_definition' ||
@@ -1831,9 +1956,10 @@ function lookupCppVariableDeclarator(identifier: SyntaxNode): SyntaxNode | undef
       scope.type === 'lambda_expression'
     ) {
       const parameter = enclosingFunctionParametersFor(scope)?.get(identifier.text);
-      if (parameter || scope.type !== 'lambda_expression') {
-        return parameter?.childForFieldName('declarator') ?? undefined;
-      }
+      if (parameter) return parameter.childForFieldName('declarator') ?? undefined;
+      // A detached member can see class members outside this syntax subtree.
+      if (scope.type === 'function_definition' && findCppOutOfLineQualifiedDeclarator(scope))
+        return undefined;
     }
   }
   return undefined;
@@ -1841,9 +1967,9 @@ function lookupCppVariableDeclarator(identifier: SyntaxNode): SyntaxNode | undef
 
 function lookupDeclaredTypeForIdentifier(identNode: SyntaxNode): string {
   const typeNode = lookupCppVariableDeclarator(identNode)?.parent?.childForFieldName('type');
-  return typeNode && typeNode.type !== 'placeholder_type_specifier'
-    ? normalizeCppTypeText(typeNode.text)
-    : '';
+  return typeNode?.type === 'placeholder_type_specifier'
+    ? ''
+    : normalizeCppTypeText(typeNode?.text ?? '');
 }
 
 function lookupDeclaredTypeClassForIdentifier(identNode: SyntaxNode): ParameterTypeClass {
@@ -1857,9 +1983,10 @@ function lookupDeclaredTypeClassForIdentifier(identNode: SyntaxNode): ParameterT
     return unknownTypeClass('unknown');
   }
   const typeClass = classifyCppDeclaredType(declaration, declarator);
-  return isKnownEnumName(identNode, typeClass.base)
-    ? { ...typeClass, base: `enum:${typeClass.base}` }
-    : typeClass;
+  const kind = visibleEnumKind(declaration, typeClass.base);
+  if (!kind) return typeClass;
+  const prefix = kind === 'unscoped' ? 'enum:unscoped:' : 'enum:';
+  return { ...typeClass, base: prefix + typeClass.base };
 }
 
 function functionDeclaratorOf(fnNode: SyntaxNode): SyntaxNode | null {
@@ -1911,6 +2038,7 @@ function normalizeCppTypeText(text: string): string {
 
 interface CppTypeNames {
   enumNames: Set<string>;
+  enums: Map<string, { at: number; kind: 'scoped' | 'unscoped' }>;
   classNames: Set<string>;
   classes: Map<string, number>;
   ordinaryNames: Map<string, number>;
@@ -1976,7 +2104,16 @@ function recordFirstDeclaration(index: Map<string, number>, key: string, at: num
 
 function collectNodeTypeNames(node: SyntaxNode, scope: string, names: CppTypeNames): void {
   const nameNode = node.childForFieldName('name');
-  if (node.type === 'enum_specifier' && nameNode) names.enumNames.add(nameNode.text);
+  if (node.type === 'enum_specifier' && nameNode) {
+    names.enumNames.add(nameNode.text);
+    const key = scope + nameNode.text;
+    if (!names.enums.has(key)) {
+      const scoped = node.children.some(
+        (child) => child?.type === 'class' || child?.type === 'struct',
+      );
+      names.enums.set(key, { at: nameNode.startIndex, kind: scoped ? 'scoped' : 'unscoped' });
+    }
+  }
   if (classSpecifiers.has(node.type) && nameNode) {
     const name = normalizeCppParamType(nameNode.text);
     names.classNames.add(name.split('::').pop() ?? name);
@@ -2007,6 +2144,7 @@ function ensureTypeNamesIndexed(node: SyntaxNode): CppTypeNames {
   if (fileLookupIndex.typeNames) return fileLookupIndex.typeNames;
   const names: CppTypeNames = {
     enumNames: new Set(),
+    enums: new Map(),
     classNames: new Set(),
     classes: new Map(),
     ordinaryNames: new Map(),
@@ -2034,6 +2172,24 @@ function isKnownEnumName(node: SyntaxNode, typeName: string): boolean {
   return ensureTypeNamesIndexed(node).enumNames.has(typeName);
 }
 
+/** Resolve an enum at the declaration of the argument, including a nearer class hiding an enum. */
+function visibleEnumKind(node: SyntaxNode, type: string): 'scoped' | 'unscoped' | undefined {
+  const leaf = type.split('::').at(-1) ?? '';
+  if (!isKnownEnumName(node, leaf)) return undefined;
+  const names = ensureTypeNamesIndexed(node);
+  const scopes = [...cppScopeVisibility(node)];
+  scopes.reverse();
+  for (const [prefix, at] of scopes) {
+    if (type.startsWith('::') && prefix) continue;
+    const key = prefix + type.replace(/^::/, '');
+    if ((names.classes.get(key) ?? Infinity) <= at) return undefined;
+    const found = names.enums.get(key);
+    if (!found) continue;
+    if (found.at <= at) return found.kind;
+  }
+  return undefined;
+}
+
 function classAtScope(names: CppTypeNames, key: string, at: number): boolean | undefined {
   if ((names.ordinaryNames.get(key) ?? Infinity) <= at) return false;
   if ((names.classes.get(key) ?? Infinity) <= at) return true;
@@ -2047,7 +2203,8 @@ function isKnownQualifiedClassName(node: SyntaxNode, qualifiedName: string): boo
   const positions = cppScopeVisibility(node);
   const absolute = qualifiedName.startsWith('::');
   const name = absolute ? qualifiedName.slice(2) : qualifiedName;
-  const prefixes = absolute ? [''] : Array.from(positions.keys()).reverse();
+  const prefixes = absolute ? [''] : Array.from(positions.keys());
+  prefixes.reverse();
   for (const prefix of prefixes) {
     const key = prefix + name;
     const owner = key.slice(0, -leaf.length);
@@ -2529,18 +2686,18 @@ function extractDeclaratorLeafName(node: SyntaxNode, includeFieldName = false): 
   return null;
 }
 
-/**
- * Check if a C++ declaration has an `explicit` specifier. Tree-sitter-cpp
- * exposes `explicit` as a direct keyword child on constructor declarations in
- * current grammar builds; the bounded text prefix keeps this resilient across
- * small grammar shape differences without scanning whole function bodies.
- */
-function hasExplicitSpecifier(node: SyntaxNode): boolean {
-  for (let i = 0; i < node.childCount; i++) {
-    const child = node.child(i);
-    if (child !== null && child.text === 'explicit') return true;
-  }
-  return /\bexplicit\b/.test(node.text.slice(0, 128));
+// A dependent explicit-specifier stays conservative until its value is known.
+function hasExplicitSpecifier(node: SyntaxNode): boolean | undefined {
+  const specifier = node.namedChildren.find(
+    (child) => child.type === 'explicit_function_specifier',
+  );
+  if (!specifier) return false;
+  const condition = specifier.namedChildren.find((child) => child.type !== 'comment');
+  if (!condition) return true;
+  if (condition.type === 'true' || condition.text === '1') return true;
+  if (condition.type === 'false' || condition.text === '0') return false;
+  // Evaluating a general constant expression requires the declaration's compilation context.
+  return undefined;
 }
 
 function hasDeletedMethodClause(node: SyntaxNode, callableName: string | undefined): boolean {

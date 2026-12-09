@@ -1,3 +1,5 @@
+import { declaredCppMethodObject } from './cpp/captures.js';
+import { cppReceiverQualifier } from './cpp/implicit-object.js';
 import {
   findCppFunctionDeclarator,
   resolveCppDetachedOwnerName,
@@ -400,6 +402,7 @@ export const cProvider = defineLanguage({
 
 export const cppProvider = defineLanguage({
   overloadsFreeFunctions: true,
+  receiverQualifier: (node) => cppReceiverQualifier(declaredCppMethodObject(node)),
   rename: cppRenameProvider,
   id: SupportedLanguages.CPlusPlus,
   // CUDA files route through tree-sitter-cpp as a conservative C++-subset parser:

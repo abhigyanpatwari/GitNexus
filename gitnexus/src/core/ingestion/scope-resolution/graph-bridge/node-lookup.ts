@@ -49,7 +49,7 @@ function parseQualifiedFromId(id: string, label: NodeLabel, filePath: string): s
 }
 
 function stripCallableDisambiguatorTags(qualifiedName: string): string {
-  return qualifiedName.replace(/~shape:.*$/, '').replace(/~c:[a-z0-9]+$/, '');
+  return qualifiedName.replace(/~(?:shape|receiver):.*$/, '').replace(/~c:[a-z0-9]+$/, '');
 }
 
 /**
@@ -139,8 +139,14 @@ function registerShapeKey(lookup: Map<string, string>, key: string, id: string):
   lookup.set(key, prior === undefined || prior === id ? id : AMBIGUOUS_POSITION);
 }
 
-export function receiverShapeTag(shape: string, isConst: boolean): string {
-  return `${shape}|receiver:${isConst ? 'const' : 'mutable'}`;
+export function receiverShapeTag(
+  shape: string,
+  isConst: boolean,
+  qualifier?: string,
+  types: readonly string[] = [],
+): string {
+  const parameters = shape || `~parameters:${JSON.stringify(types)}`;
+  return `${parameters}|receiver:${qualifier ?? (isConst ? 'const' : 'mutable')}`;
 }
 
 function registerParameterShape(
@@ -152,20 +158,20 @@ function registerParameterShape(
   if (!isOverloadableCallable(node.label)) return;
   const classes = node.properties.parameterTypeClasses as readonly ParameterTypeClass[] | undefined;
   const shape = parameterShapeIdTag(types, classes, true);
-  if (!shape) return;
   const key = (tag: string) => qualifiedKey(node.properties.filePath, node.label, name + tag);
-  const shapeKey = key(shape);
-  if (node.label !== 'Method') {
-    if (!lookup.has(shapeKey)) lookup.set(shapeKey, node.id);
-    return;
-  }
-  registerShapeKey(lookup, shapeKey, node.id);
+  if (shape) registerShapeKey(lookup, key(shape), node.id);
+  if (node.label !== 'Method') return;
+  const qualifier = node.properties.receiverQualifier;
+  const receiver = typeof qualifier === 'string' ? qualifier : undefined;
   // A detached body can carry parameter metadata even when its graph ID omits
   // the overload signature. Only a signature-bearing node can anchor a sibling.
-  if (node.id.includes(shape)) {
+  if (
+    (shape && node.id.includes(shape)) ||
+    (receiver && node.id.includes(`~receiver:${receiver}`))
+  ) {
     registerShapeKey(
       lookup,
-      key(receiverShapeTag(shape, node.properties.isConst === true)),
+      key(receiverShapeTag(shape, node.properties.isConst === true, receiver, types)),
       node.id,
     );
   }

@@ -26,6 +26,7 @@ import {
   cppMethodObject,
   cppObjectCanBind,
   cppObjectNoWorse,
+  cppReceiverQualifier,
   type CppImplicitObject,
 } from './implicit-object.js';
 import { CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES, cppConversionRank } from './conversion-rank.js';
@@ -36,6 +37,7 @@ interface CapturedBaseEdge {
   readonly baseName: string;
   readonly baseQualifiedName?: string;
   readonly isVirtual: boolean;
+  readonly isPublic?: boolean;
 }
 
 interface CapturedMemberUsing {
@@ -60,6 +62,71 @@ let memberUsingsByDefId = new Map<
   readonly { readonly baseDefId: string; readonly memberName: string }[]
 >();
 let inheritedLookupCache = new Map<string, CachedInheritedLookup>();
+const possibleBaseNames = new Map<string, Set<string>>();
+const conversionClassIds = new Map<string, string>();
+const conversionParents = new Map<
+  string,
+  { id?: string; isVirtual: boolean; isPublic: boolean }[]
+>();
+const accessibleBaseCache = new Map<string, boolean>();
+
+const inheritedConstructorOwners = new Set<string>();
+
+export function cppConversionBaseNames(
+  type: string,
+  constructors = false,
+): ReadonlySet<string> | undefined {
+  const name = type.split('::').at(-1) ?? type;
+  if (constructors && !inheritedConstructorOwners.has(name)) return undefined;
+  return possibleBaseNames.get(name);
+}
+
+export function cppMayDeriveFrom(derived: string, base: string): boolean {
+  const child = conversionClassIds.get(derived);
+  const parent = conversionClassIds.get(base);
+  if (child && parent) return isAncestor(parent, child);
+  return cppConversionBaseNames(derived)?.has(base.split('::').at(-1) ?? base) === true;
+}
+
+/** Every path must name the same base subobject, and at least one path must be public. */
+function hasPublicBase(derived: string, target: string): boolean {
+  const pending = [{ id: derived, subobject: derived, accessible: true }];
+  const subobjects = new Set<string>();
+  let accessible = false;
+  let visits = 0;
+  while (pending.length && visits++ < MAX_INHERITANCE_VISITS) {
+    const current = pending.pop()!;
+    if (current.id === target) {
+      subobjects.add(current.subobject);
+      accessible ||= current.accessible;
+      continue;
+    }
+    // An unresolved base on a sibling path can introduce another target subobject.
+    for (const parent of conversionParents.get(current.id) ?? []) {
+      if (!parent.id) return false;
+      pending.push({
+        id: parent.id,
+        subobject: parent.isVirtual ? parent.id : `${current.subobject}\0${parent.id}`,
+        accessible: current.accessible && parent.isPublic,
+      });
+    }
+  }
+  return !pending.length && subobjects.size === 1 && accessible;
+}
+
+export function cppBaseConversionRank(derived: string, base: string): number {
+  const source = conversionClassIds.get(derived);
+  const target = conversionClassIds.get(base);
+  if (!source || !target) return NaN;
+  const key = `${source}\0${target}`;
+  let accessible = accessibleBaseCache.get(key);
+  if (accessible === undefined) {
+    accessible = hasPublicBase(source, target);
+    accessibleBaseCache.set(key, accessible);
+  }
+  return accessible ? 2 : NaN;
+}
+
 const unaddressableMemberDefs = new Set<string>();
 
 const MAX_INHERITANCE_VISITS = 4096;
@@ -75,6 +142,11 @@ export function clearCppMemberLookupState(): void {
   directParentsByDefId = new Map();
   virtualEdges = new Set();
   ancestorsByDefId = new Map();
+  inheritedConstructorOwners.clear();
+  possibleBaseNames.clear();
+  conversionClassIds.clear();
+  conversionParents.clear();
+  accessibleBaseCache.clear();
   memberUsingsByDefId = new Map();
   inheritedLookupCache = new Map();
   unaddressableMemberDefs.clear();
@@ -123,19 +195,37 @@ export function collectCppMemberLookupSideChannel(filePath: string): CppMemberLo
   return capturedByFile.get(filePath) ?? { baseEdges: [], memberUsings: [] };
 }
 
+function hasBaseNames(entry: Partial<CapturedBaseEdge> | undefined): boolean {
+  return (
+    typeof entry?.childName === 'string' &&
+    typeof entry.baseName === 'string' &&
+    (entry.childQualifiedName === undefined || typeof entry.childQualifiedName === 'string') &&
+    (entry.baseQualifiedName === undefined || typeof entry.baseQualifiedName === 'string')
+  );
+}
+
 export function applyCppMemberLookupSideChannel(
   filePath: string,
-  data: CppMemberLookupSideChannel,
+  data: CppMemberLookupSideChannel | undefined,
 ): void {
-  if (!Array.isArray(data.baseEdges) || !Array.isArray(data.memberUsings)) return;
-  if (data.baseEdges.length === 0 && data.memberUsings.length === 0) {
+  const edges = data?.baseEdges;
+  const usings = data?.memberUsings;
+  const validEdges =
+    Array.isArray(edges) &&
+    edges.every(
+      (edge) =>
+        hasBaseNames(edge) &&
+        typeof edge.isVirtual === 'boolean' &&
+        (edge.isPublic === undefined || typeof edge.isPublic === 'boolean'),
+    );
+  const validUsings =
+    Array.isArray(usings) &&
+    usings.every((item) => hasBaseNames(item) && typeof item.memberName === 'string');
+  if (!validEdges || !validUsings || (edges.length === 0 && usings.length === 0)) {
     capturedByFile.delete(filePath);
     return;
   }
-  capturedByFile.set(filePath, {
-    baseEdges: data.baseEdges.slice(),
-    memberUsings: data.memberUsings.slice(),
-  });
+  capturedByFile.set(filePath, { baseEdges: edges.slice(), memberUsings: usings.slice() });
 }
 
 /** Join detached bodies to their declaration when explicit parameter shapes coincide. */
@@ -146,15 +236,25 @@ function anchorQualifiedMember(
 ): void {
   if (def.type !== 'Method' || !def.qualifiedName?.includes('.')) return;
   const shape = parameterShapeIdTag(def.parameterTypes, def.parameterTypeClasses, true);
-  if (!shape) return;
+  const receiver = cppMethodObject(def);
+  const qualifier = cppReceiverQualifier(receiver);
+  if (!shape && !qualifier) return;
   const name = definitionQualifiedName(def);
   const key = (tag: string) => qualifiedKey(def.filePath, 'Method', name + tag);
-  if (lookup.get(key(shape)) !== AMBIGUOUS_POSITION) return;
+  if (shape && lookup.get(key(shape)) !== AMBIGUOUS_POSITION) return;
   // An unqualified detached definition has no implicit-object record. Use that
   // convention only when the file's provider facts were actually collected.
   if (!cppImplicitObjectFacts(def.filePath)) return;
-  const receiver = cppMethodObject(def);
-  const id = lookup.get(key(receiverShapeTag(shape, receiver?.cv.includes('const') === true)));
+  const id = lookup.get(
+    key(
+      receiverShapeTag(
+        shape,
+        receiver?.cv.includes('const') === true,
+        qualifier,
+        def.parameterTypes,
+      ),
+    ),
+  );
   const declaration = id ? graph.getNode(id)?.properties : undefined;
   if (declaration?.startLine !== undefined && typeof declaration.startColumn === 'number') {
     def.graphPosition = { startLine: declaration.startLine + 1, startCol: declaration.startColumn };
@@ -185,25 +285,9 @@ export function resolveCppReceiverMember(
   const introduced = introducedDefinitions(ownerDef.nodeId, memberName, model);
   const receiver = cppCallObject(scopes.scopeTree.getScope(callsite.inScope)?.filePath, callsite);
 
-  if (introduced.length > 0) {
+  // The declarations in this class and its using-declarations form one overload set.
+  if (ownMethods.length || introduced.length) {
     return chooseOverload(uniqueDefinitions([...ownMethods, ...introduced]), callsite, receiver);
-  }
-
-  // Direct declarations hide the bases. Use the ordinary path when the
-  // implicit object has no effect on eligibility or overload preference.
-  if (ownMethods.length > 0) {
-    if (!receiver) {
-      return differentObjectRequirements(ownMethods)
-        ? chooseOverload(ownMethods, callsite, receiver)
-        : undefined;
-    }
-    const affectsLookup = ownMethods.some((method) => {
-      const object = cppMethodObject(method);
-      return (
-        object && (object.category || object.cv !== 'none' || !cppObjectCanBind(object, receiver))
-      );
-    });
-    return affectsLookup ? chooseOverload(ownMethods, callsite, receiver) : undefined;
   }
 
   const lookup = inheritedLookupSet(ownerDef.nodeId, memberName, model);
@@ -375,7 +459,7 @@ function explicitArgumentsNoWorse(
   site: ReferenceSite,
 ): boolean {
   if (site.arity === 0) return true;
-  if (!site.argumentTypes || site.argumentTypes.length !== site.arity) return false;
+  if (site.arity === undefined || site.argumentTypes?.length !== site.arity) return false;
   return site.argumentTypes.every((type, index) => {
     const argument = site.argumentTypeClasses?.[index];
     const left = preferred.parameterTypeClasses?.[index];
@@ -483,7 +567,7 @@ function chooseOverload(
     const selected = narrowed[0]!;
     return confirmSelectedMember(selected, eligible, receiver, acceptsArguments);
   }
-  if (receiverFiltered && narrowed.length === 0)
+  if (narrowed.length === 0)
     return { kind: 'inapplicable', candidateIds: eligible.map((candidate) => candidate.nodeId) };
   if (narrowed.length > 1 || isOverloadAmbiguousAfterNormalization(narrowed, callsite.arity)) {
     return {
@@ -492,6 +576,21 @@ function chooseOverload(
     };
   }
   return undefined;
+}
+
+function indexConversionClasses(definitions: Iterable<SymbolDefinition>): void {
+  conversionClassIds.clear();
+  conversionParents.clear();
+  accessibleBaseCache.clear();
+  for (const def of definitions) {
+    for (const name of new Set([
+      simpleName(def),
+      definitionQualifiedName(def).replaceAll('.', '::'),
+    ])) {
+      const prior = conversionClassIds.get(name);
+      conversionClassIds.set(name, prior === undefined || prior === def.nodeId ? def.nodeId : '');
+    }
+  }
 }
 
 function populateResolvedHierarchy(
@@ -534,6 +633,15 @@ function populateResolvedHierarchy(
   }
   directParentsByDefId = parents;
   ancestorsByDefId = buildAncestorClosure(parents);
+  indexConversionClasses(defById.values());
+  inheritedConstructorOwners.clear();
+  possibleBaseNames.clear();
+  for (const [id, ancestors] of ancestorsByDefId) {
+    const name = simpleName(defById.get(id)!);
+    const bases = possibleBaseNames.get(name) ?? new Set<string>();
+    for (const ancestor of ancestors) bases.add(simpleName(defById.get(ancestor)!));
+    possibleBaseNames.set(name, bases);
+  }
   inheritedLookupCache = new Map();
 
   const nextVirtualEdges = new Set<string>();
@@ -545,7 +653,6 @@ function populateResolvedHierarchy(
     const captured = capturedByFile.get(parsed.filePath);
     if (captured === undefined) continue;
     for (const edge of captured.baseEdges) {
-      if (!edge.isVirtual) continue;
       for (const child of matchingChildren(
         parsed.filePath,
         edge.childName,
@@ -558,7 +665,15 @@ function populateResolvedHierarchy(
           edge.baseQualifiedName,
           defById,
         );
-        if (parent !== undefined) nextVirtualEdges.add(`${child.nodeId}\0${parent.nodeId}`);
+        const links = conversionParents.get(child.nodeId) ?? [];
+        links.push({
+          id: parent?.nodeId,
+          isVirtual: edge.isVirtual === true,
+          isPublic: edge.isPublic === true,
+        });
+        conversionParents.set(child.nodeId, links);
+        if (parent && edge.isVirtual === true)
+          nextVirtualEdges.add(`${child.nodeId}\0${parent.nodeId}`);
       }
     }
     for (const using of captured.memberUsings) {
@@ -577,6 +692,7 @@ function populateResolvedHierarchy(
         );
         if (baseDef === undefined) continue;
         const bucket = nextUsings.get(child.nodeId);
+        if (using.memberName === using.baseName) inheritedConstructorOwners.add(simpleName(child));
         const entry = { baseDefId: baseDef.nodeId, memberName: using.memberName };
         if (bucket === undefined) nextUsings.set(child.nodeId, [entry]);
         else bucket.push(entry);
@@ -671,9 +787,11 @@ function captureBaseEdges(
       continue;
     }
     let isVirtual = false;
+    let isPublic = baseClause.parent?.type === 'struct_specifier';
     for (let j = segmentStart; j < i; j++) {
       const modifier = baseClause.child(j);
       if (modifier?.text === 'virtual') isVirtual = true;
+      if (modifier?.type === 'access_specifier') isPublic = modifier.text === 'public';
     }
     const baseQualifiedName = qualifiedTypeName(child.text);
     const baseName = baseQualifiedName.split('.').at(-1) ?? '';
@@ -684,6 +802,7 @@ function captureBaseEdges(
         baseName,
         ...(baseQualifiedName !== baseName ? { baseQualifiedName } : {}),
         isVirtual,
+        isPublic,
       });
     }
   }

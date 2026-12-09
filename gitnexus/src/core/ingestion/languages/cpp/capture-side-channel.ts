@@ -139,7 +139,5 @@ export function applyCppCaptureSideChannel(parsed: ParsedFile): void {
   }
   if (data.fileLocal !== undefined) applyCppFileLocalSideChannel(parsed.filePath, data.fileLocal);
   if (data.twoPhase !== undefined) applyCppTwoPhaseSideChannel(parsed.filePath, data.twoPhase);
-  if (data.memberLookup !== undefined) {
-    applyCppMemberLookupSideChannel(parsed.filePath, data.memberLookup);
-  }
+  applyCppMemberLookupSideChannel(parsed.filePath, data.memberLookup);
 }

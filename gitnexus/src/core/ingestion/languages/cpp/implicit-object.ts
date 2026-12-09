@@ -10,9 +10,15 @@ export interface CppImplicitObject {
   readonly category?: Category;
 }
 
+export interface CppMethodObject extends CppImplicitObject {
+  readonly isConversionFunction?: true;
+  readonly conditionalExplicit?: true;
+  readonly restrictedAccess?: true;
+}
+
 /** Per-file capture ranges survive worker transfer without retaining syntax trees. */
 export interface CppImplicitObjectFacts {
-  readonly methods: Record<string, CppImplicitObject>;
+  readonly methods: Record<string, CppMethodObject>;
   readonly receivers: Record<string, CppImplicitObject>;
 }
 
@@ -22,10 +28,26 @@ export function clearCppImplicitObjects(): void {
   factsByFile.clear();
 }
 
+function isObjectTable(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.values(value).every(
+    (object) =>
+      object &&
+      ['none', 'const', 'volatile', 'const volatile'].includes(object.cv) &&
+      (object.category === undefined ||
+        object.category === 'rvalue' ||
+        object.category === 'lvalue') &&
+      (object.isConversionFunction === undefined || object.isConversionFunction === true) &&
+      (object.conditionalExplicit === undefined || object.conditionalExplicit === true) &&
+      (object.restrictedAccess === undefined || object.restrictedAccess === true),
+  );
+}
+
 export function setCppImplicitObjects(file: string, facts?: CppImplicitObjectFacts): void {
   if (
-    facts?.methods &&
-    facts.receivers &&
+    facts &&
+    isObjectTable(facts.methods) &&
+    isObjectTable(facts.receivers) &&
     (Object.keys(facts.methods).length || Object.keys(facts.receivers).length)
   ) {
     factsByFile.set(file, facts);
@@ -38,7 +60,7 @@ export function cppImplicitObjectFacts(file: string): CppImplicitObjectFacts | u
   return factsByFile.get(file);
 }
 
-export function cppMethodObject(def: SymbolDefinition): CppImplicitObject | undefined {
+export function cppMethodObject(def: SymbolDefinition): CppMethodObject | undefined {
   return (
     def.declarationRange &&
     factsByFile.get(def.filePath)?.methods[sourceRangeKey(def.declarationRange)]
@@ -78,6 +100,12 @@ export function cppMethodQualifiers(declarator: SyntaxNode): CppImplicitObject {
   }
   const cv = cvOf(qualifiers.has('const'), qualifiers.has('volatile'));
   return { cv, ...(category && { category }) };
+}
+
+/** An ordinary or const-only method already has a graph discriminator. */
+export function cppReceiverQualifier(object?: CppImplicitObject): string | undefined {
+  if (!object || (!object.category && !object.cv.includes('volatile'))) return undefined;
+  return [object.cv, object.category].filter(Boolean).join('-');
 }
 
 function includesCv(target: KnownCv, source: KnownCv): boolean {

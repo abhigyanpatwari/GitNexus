@@ -3,6 +3,7 @@ import { parse } from '@babel/parser';
 import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 import type { ParameterTypeClass, SymbolDefinition } from 'gitnexus-shared';
 import { classifyCppParameterType } from '../../../../src/core/ingestion/languages/cpp/arity-metadata.js';
+import { cppMethodObject } from '../../../../src/core/ingestion/languages/cpp/implicit-object.js';
 import {
   CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES,
   cppConversionRank,
@@ -108,9 +109,15 @@ it('declares the exported callable type and its comparator', () => {
 });
 
 describe('cppConversionRank pointer/nullptr/ellipsis ranks (#1637)', () => {
-  it('ranks nullptr -> T* ahead of nullptr -> bool', () => {
+  it('ranks promotions using the arithmetic spelling when shape metadata is absent', () => {
+    expect(cppConversionRank('short', 'int')).toBe(1);
+    expect(cppConversionRank('float', 'double')).toBe(1);
+    expect(cppConversionRank('int', 'short')).toBe(2);
+  });
+
+  it('allows pointer initialization and rejects implicit bool initialization from nullptr', () => {
     expect(cppConversionRank('null', 'int', value('null'), pointer('int'))).toBe(2);
-    expect(cppConversionRank('null', 'bool', value('null'), value('bool'))).toBe(3);
+    expect(cppConversionRank('null', 'bool', value('null'), value('bool'))).toBe(Infinity);
   });
 
   it('ranks pointer -> bool and pointer -> void* as standard conversions', () => {
@@ -266,6 +273,31 @@ int withPointer(int* p) { return narrow(p); }`;
       expect(winners).toEqual(candidates);
       expect(
         narrowOverloadCandidates(candidates, 1, ['int'], { conversionRankFn: cppConversionRank }),
+      ).toEqual(candidates);
+    }
+  });
+
+  it('keeps a possible pointer overload when a different parameter slot lost its type', () => {
+    const parsed = extractParsedFile(
+      cppProvider,
+      `int partial(int*, int) {return 1;}
+int partial(bool, double) {return 2;}
+int partialCall(int* p) {return partial(p, 1);}`,
+      'partial.cpp',
+    );
+    const [exact, converted] = (parsed?.localDefs ?? []).filter(
+      (def) => def.qualifiedName === 'partial',
+    );
+    const incomplete = { ...exact, parameterTypes: ['int', ''], parameterTypeClasses: undefined };
+    for (const candidates of [
+      [incomplete, converted],
+      [converted, incomplete],
+    ]) {
+      expect(
+        narrowOverloadCandidates(candidates, 2, ['int', 'int'], {
+          argumentTypeClasses: exact.parameterTypeClasses,
+          conversionRankFn: cppConversionRank,
+        }),
       ).toEqual(candidates);
     }
   });
@@ -582,6 +614,53 @@ describe('overloaded operators are not conversion functions (g++ -std=c++20)', (
   it('still registers a conversion function that is spelled with a type name', () => {
     populateCppUserDefinedConversions(typedParsed('operator int() const { return 1; }'));
     expect(hasCppUserDefinedConversion('Holder', 'int', value('int'))).toBe(true);
+  });
+});
+
+describe('conversion-function type-ids', () => {
+  const members = [
+    ...'+ - * & ~ ! ++ -- co_await not compl bitand'
+      .split(' ')
+      .map((op) => `int operator ${op}() const;`),
+    ...'+ - * / % ^ & | = < > += -= *= /= %= ^= &= |= << >> >>= <<= == != <= >= <=> && || , ->* and and_eq bitor not_eq or or_eq xor xor_eq'
+      .split(' ')
+      .map((op) => `int operator ${op}(int);`),
+    'int* operator ->();',
+    'int operator ()();',
+    'int operator [](int);',
+    'void* operator new(__SIZE_TYPE__);',
+    'void operator delete(void*);',
+    'void* operator new[](__SIZE_TYPE__);',
+    'void operator delete[](void*);',
+  ];
+  it.each(members)('excludes the operator declaration %s', (member) => {
+    const source = `struct Tokens { ${member} };
+int pick(int) { return 1; }
+int pick(...) { return 2; }
+int probe() { return pick(Tokens{}); }`;
+    const parsed = extractParsedFile(cppProvider, source, 'tokens.cpp')!;
+    populateCppUserDefinedConversions(parsed);
+    expect(hasCppUserDefinedConversion('Tokens', 'int')).toBe(false);
+    expect(hasCppUserDefinedConversion('Tokens', 'void')).toBe(false);
+  });
+
+  it('keeps a literal operator outside conversion-function registration', () => {
+    const source = `constexpr int operator""_x(unsigned long long) { return 7; }
+int probe() { return 1_x; }`;
+    const parsed = extractParsedFile(cppProvider, source, 'literal.cpp')!;
+    const literal = parsed.localDefs.find((def) => def.qualifiedName?.includes('operator'));
+    expect(literal).toBeDefined();
+    expect(cppMethodObject(literal!)?.isConversionFunction).toBeUndefined();
+  });
+
+  it('accepts a qualified conversion-type-id without whitespace after operator', () => {
+    const source = `struct T {};
+struct Casts { operator bool() const; operator const char*() const; operator::T&() const; };`;
+    const parsed = extractParsedFile(cppProvider, source, 'casts.cpp')!;
+    populateCppUserDefinedConversions(parsed);
+    expect(hasCppUserDefinedConversion('Casts', 'bool', value('bool'))).toBe(true);
+    expect(hasCppUserDefinedConversion('Casts', 'char', constPointer('char'))).toBe(true);
+    expect(hasCppUserDefinedConversion('Casts', '::T', lvalueRef('::T'))).toBe(true);
   });
 });
 
