@@ -4279,6 +4279,103 @@ class Ctl : Api {
       },
     );
 
+    // Every spelling of a literal class-level path still publishes the inherited route under it:
+    // `value =` and `path =` are aliases, a collection or `arrayOf` lists paths, and a non-path
+    // argument such as `method =` is not part of the prefix.
+    describe.each([
+      ['value = a collection', '@RequestMapping(value = ["/a"])', ['http::GET::/a/items']],
+      ['path = arrayOf', '@RequestMapping(path = arrayOf("/a"))', ['http::GET::/a/items']],
+      [
+        'a path with a method member',
+        '@RequestMapping("/a", method = [RequestMethod.GET])',
+        ['http::GET::/a/items'],
+      ],
+      [
+        'two literal paths',
+        '@RequestMapping(["/a", "/b"])',
+        ['http::GET::/a/items', 'http::GET::/b/items'],
+      ],
+      ['no argument at all', '@RequestMapping', ['http::GET::/items']],
+    ])('a Kotlin class prefix written as %s', (_label, mapping, expected) => {
+      itKotlinConsumer('publishes the inherited route under every path', async () => {
+        const dir = path.join(
+          tmpDir,
+          `kotlin-prefix-spelling-${expected.length}-${mapping.length}`,
+        );
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Api.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+interface Api {
+    @GetMapping("/items")
+    fun list(): Any
+}
+`,
+        );
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Ctl.kt'),
+          `package com.example
+import org.springframework.web.bind.annotation.*
+
+@RestController
+${mapping}
+class Ctl : Api {
+    override fun list(): Any = TODO()
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(
+          contracts
+            .filter((c) => c.role === 'provider')
+            .map((c) => c.contractId)
+            .sort(compareCodeUnits),
+        ).toEqual(expected);
+      });
+    });
+
+    itKotlinConsumer(
+      'gives a Kotlin Feign client with a type-level mapping no consumer, and one without a path the bare route',
+      async () => {
+        const dir = path.join(tmpDir, 'kotlin-feign-blocked-and-bare');
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src', 'Clients.kt'),
+          `package com.example
+import org.springframework.cloud.openfeign.FeignClient
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.RequestMapping
+import feign.RequestLine
+
+@FeignClient(name = "mapped")
+@RequestMapping("/m")
+interface MappedClient {
+    @GetMapping("/blocked")
+    fun blocked(): String
+
+    @RequestLine("GET /blocked-line")
+    fun blockedLine(): String
+}
+
+@FeignClient(name = "bare")
+interface BareClient {
+    @GetMapping("/bare")
+    fun bare(): String
+}
+`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(
+          contracts
+            .filter((c) => c.role === 'consumer')
+            .map((c) => c.contractId)
+            .sort(compareCodeUnits),
+        ).toEqual(['http::GET::/bare']);
+      },
+    );
+
     itKotlinConsumer(
       'does not double a shared prefix when a Kotlin controller repeats the interface prefix',
       async () => {
