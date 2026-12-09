@@ -620,6 +620,11 @@ export class RustHarvester {
   private walkValue(node: SyntaxNode, acc: FactAccumulator): void {
     const t = node.type;
     if (NESTED_FUNCTION_TYPES.has(t) && node.id !== this.fnId) return; // opaque
+    // The range spans the whole token tree of a macro invocation, closures
+    // included, but it only collects calls that resolve at a position inside it.
+    // Those positions come from the arguments the macro evaluates, and a closure,
+    // async block or nested fn among them is not entered when its value is
+    // built, so a call in its body never joins this block.
     const range = this.callRangeOf?.(node);
     if (range) {
       this.hasCallRanges = true;

@@ -44,6 +44,12 @@ fn defer<F: Fn() -> i32>(_f: F) -> i32 { 0 }
 fn run_now<F: Fn() -> i32>(f: F) -> i32 { f() }
 fn via_closure_argument() -> i32 { forward!(defer(|| helper())) }
 fn via_closure_called() -> i32 { forward!(run_now(|| helper())) }
+fn spawn_unused<F: Future>(_f: F) -> i32 { 0 }
+fn via_async_argument() -> i32 { forward!(spawn_unused(async { helper() })) }
+fn via_nested_item_argument() -> i32 { forward!({ fn inner() -> i32 { helper() } 0 }) }
+fn via_closure_in_block_argument() -> i32 { forward!({ let _f = || helper(); 0 }) }
+fn via_nested_macro_in_closure() -> i32 { forward!(defer(|| forward!(helper()))) }
+fn via_move_closure_argument() -> i32 { forward!(defer(move || { decoy(); helper() })) }
 fn via_diagnostic() {
     assert!(true, "{}", helper()); assert_eq!(7, 7, "{}", helper()); assert_ne!(1, 2, "{}", helper());
 }
@@ -238,6 +244,8 @@ fn main() {
     via_println(); via_print(); via_eprintln(); via_eprint(); via_write(); via_writeln(); via_output();
     via_log_value(); via_delayed(); assert_eq!([via_chain(), via_second(), via_cfg()], [7, 7, 0]);
     assert_eq!([via_closure_argument(), via_closure_called()], [0, 7]);
+    assert_eq!([via_async_argument(), via_nested_item_argument(), via_closure_in_block_argument()], [0; 3]);
+    assert_eq!([via_nested_macro_in_closure(), via_move_closure_argument()], [0; 2]);
     via_deferred_argument(); via_diagnostic(); before_redefinition();
     assert_eq!([via_comma(), via_branch()], [7, 0]); assert!(!via_short_circuit());
     assert_eq!([via_ident(), via_nonident()], [0, 7]);

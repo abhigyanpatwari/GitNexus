@@ -120,6 +120,20 @@ describe('Rust macro argument evaluation', () => {
     ]);
   });
 
+  // The same property for every construct that holds a body without running it:
+  // an async block, a nested fn item, a closure in a block, a closure holding a
+  // macro call and a move closure. rustc runs none of them (main asserts 0), and
+  // no call inside lands on the block of the macro statement.
+  it.each([
+    ['forward!(spawn_unused(async { helper() }))', ['Function:src/main.rs:spawn_unused']],
+    ['forward!({ fn inner() -> i32 { helper() } 0 })', []],
+    ['forward!({ let _f = || helper(); 0 })', []],
+    ['forward!(defer(|| forward!(helper())))', ['Function:src/main.rs:defer']],
+    ['forward!(defer(move || { decoy(); helper() }))', ['Function:src/main.rs:defer']],
+  ])('keeps the body held by %s out of the enclosing block', (text, expected) => {
+    expect(calleesOfBlockWith(text)).toEqual(expected);
+  });
+
   // rustc runs a loop body as often as main asserts. A body that may run is
   // linked like a conditional branch; the index does not count iterations, so
   // an empty `for` is linked too.
