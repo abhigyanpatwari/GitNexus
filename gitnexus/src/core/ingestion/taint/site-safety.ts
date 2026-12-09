@@ -25,8 +25,17 @@ import type { FunctionCfg, SiteRecord, StatementFacts } from '../cfg/types.js';
 
 const SITE_KINDS = new Set<SiteRecord['kind']>(['call', 'new', 'member-read']);
 
+/**
+ * Every index of the list passes. Unlike `Array.prototype.every`, a hole is read as
+ * `undefined` and judged, because the consumers iterate with `for...of`.
+ */
+function allValid<T>(items: readonly T[], valid: (item: T) => boolean): boolean {
+  for (const item of items) if (!valid(item)) return false;
+  return true;
+}
+
 function validPath(path: unknown): boolean {
-  return Array.isArray(path) && path.every((slot) => slot === null || typeof slot === 'string');
+  return Array.isArray(path) && allValid(path, (slot) => slot === null || typeof slot === 'string');
 }
 
 function validAlias(alias: BarrierAlias, validBinding: (binding: number) => boolean): boolean {
@@ -39,7 +48,7 @@ function validAlias(alias: BarrierAlias, validBinding: (binding: number) => bool
   return (
     access.copiedExcept === undefined ||
     (Array.isArray(access.copiedExcept) &&
-      access.copiedExcept.every((key) => typeof key === 'string'))
+      allValid(access.copiedExcept, (key) => typeof key === 'string'))
   );
 }
 
@@ -78,7 +87,8 @@ function validWrite(
 function validKeys(keys: unknown): boolean {
   return (
     Array.isArray(keys) &&
-    keys.every(
+    allValid(
+      keys,
       (key) =>
         Array.isArray(key) &&
         key.length === 2 &&
@@ -92,7 +102,8 @@ function validKeys(keys: unknown): boolean {
 function validCalls(calls: unknown, siteCount: number, bound: readonly [number, number]): boolean {
   return (
     Array.isArray(calls) &&
-    calls.every(
+    allValid(
+      calls,
       (c) =>
         Array.isArray(c) &&
         c.length === 2 &&
@@ -123,12 +134,12 @@ function safeEffects(value: BarrierEffects, count: number, siteCount: number): b
   if (calls !== undefined && !validCalls(calls, siteCount, bound)) return false;
   if (
     aliases !== undefined &&
-    !(Array.isArray(aliases) && aliases.every((alias) => validAlias(alias, validBinding)))
+    !(Array.isArray(aliases) && allValid(aliases, (alias) => validAlias(alias, validBinding)))
   )
     return false;
   return (
     writes === undefined ||
-    (Array.isArray(writes) && writes.every((write) => validWrite(write, validBinding, bound)))
+    (Array.isArray(writes) && allValid(writes, (write) => validWrite(write, validBinding, bound)))
   );
 }
 
@@ -203,7 +214,8 @@ const isSafeSiteList = (sites: unknown, bindingCount: number): boolean => {
       if (!Number.isInteger(p[1]) || (p[1] as number) < 0) return false;
     }
     if (site.resultDefs !== undefined) {
-      if (!Array.isArray(site.resultDefs) || !site.resultDefs.every(bindingInRange)) return false;
+      if (!Array.isArray(site.resultDefs) || !allValid(site.resultDefs, bindingInRange))
+        return false;
     }
     if (site.args !== undefined && !safeArgPositions(site.args, occurrenceInRange)) return false;
     // Bare-arg positions are binding-index lists (no via-tags).

@@ -110,6 +110,34 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
     expect(hasTaintSafeSites(cfg)).toBe(false);
   });
 
+  // `Array.prototype.every` skips holes, so a sparse list would pass while its
+  // consumers (`for...of` plus destructuring) read `undefined` out of it.
+  const sparse = (...present: unknown[]): unknown[] => {
+    const list: unknown[] = new Array(present.length + 1);
+    present.forEach((item, i) => (list[i + 1] = item));
+    return list;
+  };
+
+  it.each([
+    ['keys', { keys: new Array(1) }],
+    ['keys after a valid pair', { keys: sparse(['"oth\\x65r"', 'other']) }],
+    ['aliases', { aliases: new Array(1) }],
+    ['alias path', { aliases: [[0, 0, { path: new Array(1) }]] }],
+    ['alias copiedExcept', { aliases: [[0, 0, { path: [], copiedExcept: new Array(1) }]] }],
+    ['writes', { span: [0, 10], writes: new Array(1) }],
+    [
+      'write tail',
+      { span: [0, 10], writes: [{ binding: 0, end: 1, property: 'body', tail: new Array(1) }] },
+    ],
+    ['calls', { span: [0, 10], calls: new Array(1) }],
+  ])('rejects a sparse list of %s', (_label, barrier) => {
+    const cfg = cfgOf('function f(req) { const other = req; }');
+    const stmt = cfg.blocks.flatMap((block) => block.statements ?? []).find((s) => !s.sites);
+    if (!stmt) throw new Error('missing statement');
+    Object.assign(stmt, { refinement: { barrier } });
+    expect(hasTaintSafeSites(cfg)).toBe(false);
+  });
+
   it('rejects a call end offset of zero, which no call expression can have', () => {
     const cfg = cfgOf('function f(req) { if (!isValidText(req.body)) return; exec(req.body); }');
     expect(hasTaintSafeSites(cfg)).toBe(true);
@@ -235,6 +263,7 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
 
   it('out-of-range resultDefs / parent / spread / kind / callee', () => {
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.resultDefs = [999])))).toBe(false);
+    expect(hasTaintSafeSites(mutateFirstSite((s) => (s.resultDefs = new Array(1))))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.parent = [999, 0])))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.parent = [0, -1])))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.parent = [0])))).toBe(false);
