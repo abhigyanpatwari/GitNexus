@@ -348,6 +348,19 @@ it.each([
     ],
   },
   {
+    title: 'checks composite type identity inside a Go map key or required method',
+    fixture: 'go-composite-map-key',
+    file: 'keys.go',
+    expected: [
+      'GoodEmbeddedInterface',
+      'GoodFunc',
+      'GoodInterface',
+      'GoodLiteralInterface',
+      'GoodMap',
+      'GoodMethod',
+    ],
+  },
+  {
     title: 'checks the ordered fields and tags of a Go struct key',
     fixture: 'go-struct-map-key',
     file: 'keys.go',

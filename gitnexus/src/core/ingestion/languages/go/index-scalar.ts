@@ -145,7 +145,7 @@ function resolveGoIndexType(
     const key = goTypeDeclarationKey(def);
     if (seen.has(key)) return undefined;
     seen.add(key);
-    if (def.type === 'Typedef') {
+    if (def.type !== 'TypeAlias') {
       identity ??= key;
       declaration ??= def;
     }

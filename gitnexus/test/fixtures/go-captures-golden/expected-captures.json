@@ -83,6 +83,10 @@
     "captureGroups": 7,
     "digest": "78fcfc3f827e0531593208f5b76fe0d14edc56473a46a2149a04105d00d6cf4b"
   },
+  "go-composite-map-key/keys.go": {
+    "captureGroups": 211,
+    "digest": "39b3a1a32d9a275c04b7df2a0bcac7c9bff41ccd7dc7dba33ceaa621b8a40be5"
+  },
   "go-constructor-type-inference/cmd/main.go": {
     "captureGroups": 19,
     "digest": "8dff73176d5890d7ede1d8b9cd9f8555518a1dcc11fbf02190beb474c0f9e47e"

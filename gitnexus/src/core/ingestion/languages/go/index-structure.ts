@@ -2,6 +2,7 @@ import type { ScopeId, SourcePosition, SymbolDefinition, TypeRef } from 'gitnexu
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { computeGoDeclarationArity, type GoArityMetadata } from './arity-metadata.js';
+import { differentGoInterfaces, differentGoSignatures } from './index-signatures.js';
 import { goStructFields, type GoStructField } from './index-struct-fields.js';
 import { getGoParser } from './query.js';
 import { evaluateGoArrayLength } from './index-constant.js';
@@ -34,6 +35,8 @@ export interface GoStructure {
   readonly size?: string;
   readonly fields?: () => readonly GoStructField[] | undefined;
   readonly element?: string;
+  readonly mapKey?: string;
+  readonly signature?: GoArityMetadata;
   readonly direction?: 'send' | 'receive' | 'both';
   readonly needsMethod?: boolean;
   readonly embedded?: readonly string[];
@@ -48,13 +51,18 @@ function sequenceType(name: string): GoStructure | undefined {
   return { kind: 'array', size: bound, element };
 }
 
+function writtenGoType(name: string, kind: string) {
+  const tree = parseSourceSafe(getGoParser(), 'package p\ntype K ' + name);
+  const node = tree.rootNode.lastNamedChild?.firstNamedChild?.childForFieldName('type');
+  if (node?.type === kind && !node.hasError) return node;
+}
+
 function interfaceStructure(name: string): GoStructure {
   if (/^interface\s*\{\s*\}$/.test(name)) return { kind: 'interface', needsMethod: false };
   // Only direct method elements contribute methods. In particular a method inside
   // the signature of an embedded type is not a method on this interface.
-  const tree = parseSourceSafe(getGoParser(), 'package p\ntype K ' + name);
-  const node = tree.rootNode.lastNamedChild?.firstNamedChild?.childForFieldName('type');
-  if (node?.type !== 'interface_type' || node.hasError) return { kind: 'interface' };
+  const node = writtenGoType(name, 'interface_type');
+  if (!node) return { kind: 'interface' };
   const members = node.namedChildren;
   const embedded = members
     .filter((member) => member.type === 'type_elem')
@@ -71,9 +79,8 @@ function interfaceStructure(name: string): GoStructure {
 }
 
 function anonymousStructFields(name: string): readonly GoStructField[] | undefined {
-  const tree = parseSourceSafe(getGoParser(), 'package p\ntype K ' + name);
-  const type = tree.rootNode.lastNamedChild?.firstNamedChild?.childForFieldName('type');
-  if (type?.type === 'struct_type') return goStructFields(type);
+  const type = writtenGoType(name, 'struct_type');
+  if (type) return goStructFields(type);
 }
 
 const receiverFields = new WeakMap<TypeRef, readonly GoStructField[] | undefined>();
@@ -99,8 +106,18 @@ function structure(name: string): GoStructure | undefined {
   if (name.startsWith('*')) return { kind: 'pointer', element: name.slice(1).trim() };
   if (/^struct\s*\{/.test(name))
     return { kind: 'struct', fields: () => anonymousStructFields(name) };
-  if (/^map\s*\[/.test(name)) return { kind: 'map' };
-  if (/^func\s*\(/.test(name)) return { kind: 'function' };
+  if (/^map\s*\[/.test(name)) {
+    const node = writtenGoType(name, 'map_type');
+    return {
+      kind: 'map',
+      mapKey: node?.childForFieldName('key')?.text,
+      element: node?.childForFieldName('value')?.text,
+    };
+  }
+  if (/^func\s*\(/.test(name)) {
+    const node = writtenGoType(name, 'function_type');
+    return { kind: 'function', signature: node && computeGoDeclarationArity(node) };
+  }
   if (/^interface\s*\{/.test(name)) return interfaceStructure(name);
   const channel = /^(<-\s*)?chan\b\s*(<-)?\s*/.exec(name);
   if (!channel) return undefined;
@@ -139,6 +156,17 @@ export function compatibleGoTypes(
   return compatibleGoElements(source, target, elementType, depth);
 }
 
+export function knownGoTypesDiffer(
+  left: GoElementSpelling,
+  right: GoElementSpelling,
+  resolve: ElementType,
+  depth: number,
+): boolean {
+  const a = resolve(left),
+    b = resolve(right);
+  return a !== undefined && b !== undefined && !compatibleGoTypes(a, b, resolve, depth);
+}
+
 function compatibleStructFields(
   source: GoStructure,
   target: GoStructure,
@@ -153,10 +181,38 @@ function compatibleStructFields(
     const other = right[i];
     if (field.name !== other.name || field.embedded !== other.embedded) return false;
     if (field.tag !== undefined && other.tag !== undefined && field.tag !== other.tag) return false;
-    const a = elementType({ site: source.site, element: field.type });
-    const b = elementType({ site: target.site, element: other.type });
-    return !a || !b || compatibleGoTypes(a, b, elementType, depth + 1);
+    return !knownGoTypesDiffer(
+      { site: source.site, element: field.type },
+      { site: target.site, element: other.type },
+      elementType,
+      depth + 1,
+    );
   });
+}
+
+function compatibleCompositeTypes(
+  source: GoStructure,
+  target: GoStructure,
+  elementType: ElementType,
+  depth: number,
+): boolean {
+  const different = (left: GoElementSpelling, right: GoElementSpelling) =>
+    knownGoTypesDiffer(left, right, elementType, depth + 1);
+  if (source.kind === 'struct') return compatibleStructFields(source, target, elementType, depth);
+  if (source.kind === 'interface')
+    return !differentGoInterfaces(source, target, elementType, different);
+  if (source.kind === 'map')
+    return !different(
+      { site: source.site, element: source.mapKey },
+      { site: target.site, element: target.mapKey },
+    );
+  if (source.signature && target.signature)
+    return !differentGoSignatures(
+      { signature: source.signature, site: source.site },
+      { signature: target.signature, site: target.site },
+      different,
+    );
+  return true;
 }
 
 function compatibleGoElements(
@@ -165,14 +221,11 @@ function compatibleGoElements(
   elementType: ElementType,
   depth: number,
 ): boolean {
-  if (source.kind === 'struct' && depth < 8)
-    return compatibleStructFields(source, target, elementType, depth);
+  if (depth < 8 && !compatibleCompositeTypes(source, target, elementType, depth)) return false;
   if (source.size && target.size && source.size !== target.size) return false;
   // A bidirectional channel can narrow direction on assignment when one side is unnamed.
   if (source.direction !== target.direction && (depth > 0 || source.direction !== 'both'))
     return false;
   if (!source.element || !target.element || depth >= 8) return true;
-  const left = elementType(source);
-  const right = elementType(target);
-  return !left || !right || compatibleGoTypes(left, right, elementType, depth + 1);
+  return !knownGoTypesDiffer(source, target, elementType, depth + 1);
 }
