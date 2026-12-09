@@ -1,7 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
-import type { CSharpProjectConfig } from '../../language-config.js';
+import type { CSharpProjectConfig } from './project-scan.js';
+import { readBuildUsings, type BuildUsing, type BuildUsings } from './msbuild-usings.js';
 import { mapConcurrent } from '../../../../lib/utils.js';
 
 export interface CsharpConstructorProjects {
@@ -21,6 +22,8 @@ export interface CsharpConstructorProjects {
    * compilation can then gain or lose a type, so nothing looked up from it is certain.
    */
   inputsUnknown(owner: string): boolean;
+  /** SDK imports, or undefined when MSBuild or unscanned sources may supply others. */
+  globalUsings(owner: string): BuildUsings;
 }
 
 type XmlItem = Record<string, unknown>;
@@ -35,6 +38,8 @@ interface ProjectManifest {
   defaults?: boolean;
   /** Literal `Compile Remove` patterns that apply to default membership. */
   removed: RegExp[];
+  /** Undefined for unmodelled SDK inputs, item operations or generated sources. */
+  usings: BuildUsings;
   /** Literal Compile-item edits, in MSBuild declaration order. */
   files: Map<string, boolean | undefined>;
   references: ProjectReference[];
@@ -70,6 +75,7 @@ function emptyManifest(): ProjectManifest {
   return {
     files: new Map(),
     removed: [],
+    usings: undefined,
     references: [],
     opaque: false,
     transitive: false,
@@ -358,6 +364,7 @@ function importsWithoutSdk(project: XmlItem): boolean {
 }
 
 function fillManifest(root: string, project: string, manifest: ProjectManifest, parsed: XmlItem) {
+  manifest.usings = readBuildUsings(parsed, true);
   const groups = items(parsed.ItemGroup);
   const properties = items(parsed.PropertyGroup);
   manifest.defaults = usesSdk(parsed) ? defaultCompileItems(properties) : false;
@@ -434,18 +441,50 @@ async function projectsIn(
   }
 }
 
-const propsFiles = ['Directory.Build.props', 'Directory.Build.targets'];
+// Automatic NuGet imports and MSBuild command-line properties can also change the compilation.
+// Neither file's usings are modelled. A response file is not XML: its properties can import any file.
+const unmodelledUsingFiles = new Set(['Directory.Packages.props', 'Directory.Build.rsp']);
+const responseFile = 'Directory.Build.rsp';
+const propsFiles = ['Directory.Build.props', 'Directory.Build.targets', ...unmodelledUsingFiles];
 // `ProjectReference` also matches DisableTransitiveProjectReferences and item-definition metadata.
 const importedCompileInputs = /Compile|EnableDefault|ProjectReference|<Import\b/;
 
-/** Whether an imported props/targets file may add Compile items or references; true when it cannot be read. */
-async function propsMayCompile(root: string, file: string): Promise<boolean> {
+interface DirectoryBuildFile {
+  readonly mayCompile: boolean;
+  readonly usings: BuildUsings;
+}
+
+function directoryBuildUsings(text: string): BuildUsings {
   try {
-    const text = await readManifestText(path.join(root, file));
-    return text === undefined || importedCompileInputs.test(text);
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+    // eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads MSBuild XML.
+    const project = xml.parse(text, true).Project;
+    return project === undefined ? undefined : readBuildUsings(project, false);
+  } catch {
+    return undefined;
   }
+}
+
+/** Missing files allow the upward search to continue. An unreadable file can hide any inputs. */
+async function readDirectoryBuildFile(
+  root: string,
+  file: string,
+): Promise<DirectoryBuildFile | undefined> {
+  const absolute = path.join(root, file);
+  const name = path.posix.basename(file);
+  try {
+    if (name === responseFile) {
+      await fs.access(absolute);
+      return { mayCompile: true, usings: undefined };
+    }
+    const text = await readManifestText(absolute);
+    if (text !== undefined) {
+      const usings = unmodelledUsingFiles.has(name) ? undefined : directoryBuildUsings(text);
+      return { mayCompile: importedCompileInputs.test(text), usings };
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+  }
+  return { mayCompile: true, usings: undefined };
 }
 
 /** The Directory.Build files that apply to a project: its directory and every ancestor. */
@@ -457,18 +496,57 @@ function propsFilesFor(project: string): string[] {
   }
 }
 
+/** The SDK walks beyond the indexed root. An outside file is an unknown import; never read it. */
+async function hasOutsideBuildFile(root: string, name: string): Promise<boolean> {
+  let dir = path.resolve(root);
+  while (path.dirname(dir) !== dir) {
+    dir = path.dirname(dir);
+    try {
+      await fs.stat(path.join(dir, name));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return true;
+    }
+  }
+  return false;
+}
+
+/** Props and targets have independent nearest-file searches. */
+function directoryImports(
+  ancestors: readonly string[],
+  found: ReadonlyMap<string, DirectoryBuildFile | undefined>,
+  outside: ReadonlySet<string>,
+): BuildUsings {
+  const imports: BuildUsing[] = [];
+  for (const name of propsFiles) {
+    const file = ancestors.find((file) => path.posix.basename(file) === name && found.get(file));
+    if (file) {
+      const usings = found.get(file)?.usings;
+      if (!usings) return undefined;
+      imports.push(...usings);
+    } else if (outside.has(name)) return undefined;
+  }
+  return imports;
+}
+
 /** Mark projects opaque when an applicable Directory.Build file may change their Compile items or references. */
 async function markImportedCompileInputs(
   root: string,
   manifests: Map<string, ProjectManifest>,
 ): Promise<void> {
   const files = [...new Set([...manifests.keys()].flatMap(propsFilesFor))];
-  const mayCompile = await mapConcurrent(files, (file) => propsMayCompile(root, file), {
+  const results = await mapConcurrent(files, (file) => readDirectoryBuildFile(root, file), {
     concurrency: READ_CONCURRENCY,
   });
-  const risky = new Set(files.filter((_file, index) => mayCompile[index] !== false));
+  const found = new Map(files.map((file, i) => [file, results[i]]));
+  const hasOutside = await Promise.all(propsFiles.map((name) => hasOutsideBuildFile(root, name)));
+  const outside = new Set(propsFiles.filter((_, i) => hasOutside[i]));
   for (const [project, manifest] of manifests) {
-    if (propsFilesFor(project).some((file) => risky.has(file))) markImportedInputs(manifest);
+    const ancestors = propsFilesFor(project);
+    // Keep the existing conservative membership evidence for qualified constructor resolution.
+    if (ancestors.some((file) => found.get(file)?.mayCompile)) markImportedInputs(manifest);
+    const imports = directoryImports(ancestors, found, outside);
+    manifest.usings = manifest.usings && imports && [...manifest.usings, ...imports];
   }
 }
 
@@ -558,11 +636,17 @@ function compilingProjects(
 }
 
 /** Whether the project, or any project it reaches through references, has inputs its manifest does not show. */
-function hasUnknownInputs(manifests: Map<string, ProjectManifest>, owner: string): boolean {
+function hasUnknownInputs(
+  manifests: Map<string, ProjectManifest>,
+  owner: string,
+  includeBuildImports = false,
+): boolean {
   const reached = new Set([owner]);
   for (const project of reached) {
     const manifest = manifests.get(project);
     if (!manifest || manifest.opaque || manifest.defaults === undefined) return true;
+    // NuGet buildTransitive assets can contribute Using items to a referencing compilation.
+    if (includeBuildImports && !manifest.usings) return true;
     for (const ref of manifest.references) reached.add(ref.target);
   }
   return false;
@@ -588,6 +672,17 @@ function transitiveTargets(
   return found;
 }
 
+/** A literal Compile Include can reach outside the indexed root or into skipped generated output. */
+function dropUsingsOutsideScan(
+  manifests: ReadonlyMap<string, ProjectManifest>,
+  scanned: Pick<ReadonlySet<string>, 'has'>,
+): void {
+  for (const manifest of manifests.values()) {
+    if ([...manifest.files].some(([file, included]) => included !== false && !scanned.has(file)))
+      manifest.usings = undefined;
+  }
+}
+
 /**
  * `scanTruncated` is the shared scan's own flag: a directory it could not read or a subtree it
  * pruned may hold projects it never saw, so the result is reported opaque.
@@ -596,6 +691,7 @@ export async function loadCsharpConstructorProjects(
   root: string,
   configs: readonly CSharpProjectConfig[],
   scanTruncated = false,
+  scannedSources?: Pick<ReadonlySet<string>, 'has'>,
 ): Promise<CsharpConstructorProjects | undefined> {
   if (configs.length === 0 && !scanTruncated) return undefined;
   const { directories, manifests, complete } = await readProjects(root, configs);
@@ -605,10 +701,19 @@ export async function loadCsharpConstructorProjects(
     referencesUnscannedProject(manifests) ||
     [...manifests.values()].some((manifest) => manifest.opaque || manifest.defaults === undefined);
   const linked = linkFiles(manifests);
+  if (scannedSources) dropUsingsOutsideScan(manifests, scannedSources);
   const owned = new Map<string, readonly string[] | undefined>();
   const unknownInputs = new Map<string, boolean>();
+  const usings = new Map<string, BuildUsings>();
   return {
     opaque,
+    globalUsings(owner) {
+      if (!usings.has(owner)) {
+        const unknown = hasUnknownInputs(manifests, owner, true);
+        usings.set(owner, unknown ? undefined : manifests.get(owner)?.usings);
+      }
+      return usings.get(owner);
+    },
     inputsUnknown(owner) {
       if (!unknownInputs.has(owner)) unknownInputs.set(owner, hasUnknownInputs(manifests, owner));
       return unknownInputs.get(owner) === true;
