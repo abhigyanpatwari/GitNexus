@@ -146,8 +146,8 @@ function candidateForm(
       if (position === last) parameters[i] = { ...formals[last], type: element };
     }
   }
-  const matches = args.map((arg, i) => argumentConversion(arg, parameters[i], conversions));
-  if (matches.includes('inapplicable')) return undefined;
+  const matches = new Set(args.map((arg, i) => argumentConversion(arg, parameters[i], conversions)));
+  if (matches.has('inapplicable')) return undefined;
   const supplied = new Set(positions);
   if (expanded) supplied.add(last);
   return {
@@ -156,7 +156,7 @@ function candidateForm(
     expanded,
     count: formals.length,
     omitted: formals.length - supplied.size,
-    match: matches.includes('unknown') ? 'unknown' : 'applicable',
+    match: matches.has('unknown') ? 'unknown' : 'applicable',
   };
 }
 
