@@ -1,3 +1,4 @@
+import { isCapturedSpanUse } from './indexer-bases.js';
 import { csharpStaticIndexRoute } from './static-index-values.js';
 import type { NameClaimResult, ScopeId } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
@@ -286,7 +287,9 @@ export function validateCsharpIndexElement(
   if (declared !== undefined) return declared ?? undefined;
   const type = container.replace(/^global::/u, '');
   const args = extractDictionaryArgs(type);
-  if (!frameworkName(container, via)) return;
+  const framework = frameworkName(container, via);
+  if (!framework) return;
+  if (framework.endsWith('Span') && isCapturedSpanUse(via)) via.markMemberlessElement?.();
   return indexedElement(container, via, args?.value ?? typeApplicationArguments(type)?.[0]);
 }
 

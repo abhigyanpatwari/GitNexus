@@ -1,3 +1,5 @@
+import { recordSpanCaptures, type SpanCaptureFacts } from './span-captures.js';
+import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import type { ParsedFile, Scope, ScopeId, ScopeTree } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
@@ -6,7 +8,7 @@ import { firstBaseText } from './receiver-binding.js';
 
 /** The first entry in a class base list is the only one that can be a class.
  * A null entry marks a partial declaration; an empty spelling marks a root. */
-interface IndexerFacts extends StaticIndexFacts {
+interface IndexerFacts extends StaticIndexFacts, SpanCaptureFacts {
   indexerBases: Record<string, string | null>;
   conversionOwners: Record<string, true>;
   rootSlices?: Record<string, string>;
@@ -58,6 +60,7 @@ export function recordIndexerBase(
   nodes: Readonly<Record<string, SyntaxNode>>,
 ): void {
   const local = nodes['@scope.function'];
+  recordSpanCaptures(facts, local);
   const formals =
     nodes['@declaration.type-parameters'] ??
     (local?.type === 'local_function_statement'
@@ -228,4 +231,19 @@ export function isUnconstrainedCsharpParameter(
     if (parameter) return parameter[1];
   }
   return false;
+}
+
+export function isCapturedSpanUse(via: Extract<ElementAccessRoute, { kind: 'index' }>): boolean {
+  const ctx = via.declarationContext;
+  if (!ctx) return false;
+  const tree = ctx.indexes.scopeTree,
+    site = ctx.useSite;
+  const file = tree.getScope(site.inScope)?.filePath,
+    pos = site.atRange;
+  return (
+    !!file &&
+    !!pos &&
+    basesByTree.get(tree)?.get(file)?.capturedSpanSites?.[`${pos.startLine}:${pos.startCol}`] ===
+      true
+  );
 }
