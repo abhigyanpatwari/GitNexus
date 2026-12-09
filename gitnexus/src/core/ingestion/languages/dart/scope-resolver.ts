@@ -28,7 +28,7 @@
 
 import { dartNominalType } from './nullable-heritage.js';
 import type { ParsedFile } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import { populateClassOwnedMembers, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
@@ -150,7 +150,7 @@ function emitDartHeritageEdges(
         sourceId: childId,
         targetId: baseId,
         type: 'IMPLEMENTS',
-        confidence: 0.9,
+        confidence: EdgeConfidence.declaredHeritage,
         reason: kind!,
       });
     }
