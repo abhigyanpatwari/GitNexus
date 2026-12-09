@@ -147,7 +147,9 @@ try {
     });
     return { index, round, output, elapsed: performance.now() - started };
   });
-  for await (const { index, round, output, elapsed } of samples) {
+  const { inSeries } = await import(runtimeUrl('lib/utils.js'));
+  await inSeries(samples, async (sample) => {
+    const { index, round, output, elapsed } = await sample;
     assert.deepEqual(output.scopeExtractionFailures ?? [], []);
     assert.equal(output.usedWorkerPool, true);
     assert.equal(output.reparsedFileCount, 3);
@@ -157,7 +159,7 @@ try {
       assert.deepEqual(graph, reports[index].graph);
       reports[index].samplesMs.push(elapsed);
     }
-  }
+  });
   const contract = {
     cap,
     shapes: Object.fromEntries(

@@ -14,7 +14,8 @@ import fs from 'fs/promises';
 import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import path from 'path';
-import { execFileSync } from 'child_process';
+import { execFileSync } from 'node:child_process';
+import { compareCodeUnits } from '../../lib/utils.js';
 
 import {
   initWikiDb,
@@ -93,9 +94,14 @@ function resolveWikiGit(): string | undefined {
   const candidates =
     process.platform === 'win32'
       ? [
-          path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'cmd', 'git.exe'),
           path.join(
-            process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)',
+            process.env.ProgramFiles ?? String.raw`C:\Program Files`,
+            'Git',
+            'cmd',
+            'git.exe',
+          ),
+          path.join(
+            process.env['ProgramFiles(x86)'] ?? String.raw`C:\Program Files (x86)`,
             'Git',
             'cmd',
             'git.exe',
@@ -200,7 +206,7 @@ interface PageMove {
 const keyOrderFreeJson = (value: unknown): string =>
   JSON.stringify(value, (_key, item: unknown) =>
     item && typeof item === 'object' && !Array.isArray(item)
-      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => compareCodeUnits(a, b)))
       : item,
   );
 
@@ -1951,8 +1957,10 @@ export class WikiGenerator {
    */
   private uniqueModuleName(moduleName: string, label: string, taken: Set<string>): string {
     let name = `${moduleName} — ${label}`;
-    for (let n = 2; taken.has(this.slugify(name)); n++) {
+    let n = 2;
+    while (taken.has(this.slugify(name))) {
       name = this.numberedPageName(moduleName, label, n);
+      n++;
     }
     taken.add(this.slugify(name));
     return name;
@@ -1962,10 +1970,10 @@ export class WikiGenerator {
     const fits = (name: string): boolean => this.slugify(name).length < MAX_SLUG_LENGTH;
     const words = moduleName.split(/\s+/).filter(Boolean);
     for (let count = words.length; count > 0; count--) {
-      const head = words
-        .slice(0, count)
-        .join(' ')
-        .replace(/[\s,;:.—–-]+$/, '');
+      const candidate = words.slice(0, count).join(' ');
+      let end = candidate.length;
+      while (end > 0 && /[\s,;:.—–-]/.test(candidate[end - 1])) end--;
+      const head = candidate.slice(0, end);
       if (head && fits(`${head} — ${label} ${n}`)) return `${head} — ${label} ${n}`;
     }
     if (fits(`${label} ${n}`)) return `${label} ${n}`;
@@ -2128,8 +2136,7 @@ export class WikiGenerator {
     const unchanged = (node: ModuleTreeNode): boolean => {
       const old = before.get(node.slug);
       return (
-        old !== undefined &&
-        old.name === node.name &&
+        old?.name === node.name &&
         sameSet(old.files, node.files) &&
         sameSet(childSlugs(old), childSlugs(node)) &&
         !(node.files ?? []).some((file) => changed.has(file))

@@ -281,7 +281,9 @@ try {
     const pipeline = await runPipelineFromRepo(root, () => {}, pipelineOptions);
     return { index, round, pipeline, elapsed: performance.now() - started };
   });
-  for await (const { index, round, pipeline, elapsed } of samples) {
+  const { inSeries } = await import(runtimeUrl('lib/utils.js'));
+  await inSeries(samples, async (sample) => {
+    const { index, round, pipeline, elapsed } = await sample;
     const { inputs, expected, families } = fixtures[index];
     assert.equal(pipeline.reparsedFileCount, inputs.length);
     assert.equal(pipeline.usedWorkerPool, true);
@@ -291,7 +293,7 @@ try {
       results[index].quality = quality;
       results[index].graphFingerprint = graphFingerprint(pipeline.graph);
     } else assert.deepEqual(quality, results[index].quality, 'repeated pipeline target drift');
-  }
+  });
 
   const storage = path.join(temporary, 'cache');
   fs.mkdirSync(storage);
