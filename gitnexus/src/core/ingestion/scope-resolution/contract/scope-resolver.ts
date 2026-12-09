@@ -16,6 +16,7 @@
  *        - fieldFallbackOnMethodLookup (default true — turn OFF for
  *          statically-typed languages; the heuristic over-connects)
  *        - elementTypeOf — container element type, by subscript or accessor
+ *        - unionMembersOf — arms of a union type, for a member every arm shares
  *        - collapseMemberCallsByCallerTarget — one edge per caller/target
  *        - populateNamespaceSiblings — cross-file implicit visibility
  *        - populateImportNamespaces — a whole-namespace import published once
@@ -327,6 +328,22 @@ export type LinearizeStrategy = (
 
 /** Result of `ScopeResolver.arityCompatibility` — mirrors `RegistryProviders.arityCompatibility`. */
 export type ArityVerdict = 'compatible' | 'unknown' | 'incompatible';
+
+export interface UnionReceiverContext {
+  readonly declaredAtScope: ScopeId;
+  readonly position: TypeRef['lookupPosition'];
+  readonly classOfArm: (name: string) => SymbolDefinition | undefined;
+  readonly scopes: ScopeResolutionIndexes;
+  readonly parsedFiles: readonly ParsedFile[];
+  readonly incompleteBases?: ReadonlySet<string>;
+  readonly callerFile: string;
+  readonly site: ReferenceSite;
+}
+
+export interface UnionReceiver {
+  readonly arms: readonly SymbolDefinition[];
+  readonly acceptsMember: (member: SymbolDefinition) => boolean;
+}
 
 /** Authoritative binding or refusal for a provider-owned type-reference site. */
 export type TypeReferenceBinding =
@@ -1117,6 +1134,16 @@ export interface ScopeResolver {
   /** Element spellings for validating a chain when the provider does not publish
    * indexed receiver owners. Only a proven operand rejection affects resolution. */
   readonly indexValidationElementType?: ScopeResolver['elementTypeOf'];
+
+  /**
+   * Prove the concrete class alternatives of a union as written at its declaration.
+   * The provider checks constructor identity and call shape. The receiver pass
+   * then requires every arm's known method-order prefix to select one declaration.
+   */
+  readonly unionMembersOf?: (
+    spelling: string,
+    context: UnionReceiverContext,
+  ) => UnionReceiver | undefined;
 
   /**
    * The type of an element reached from a call's result: a call-result
