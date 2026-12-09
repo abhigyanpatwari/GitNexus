@@ -1,3 +1,4 @@
+import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { createHash } from 'node:crypto';
 import type { IndexOperand } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
@@ -12,7 +13,11 @@ import {
   signedNumericLiteral,
 } from './identifiers.js';
 import { enumArgument } from './enum-arguments.js';
-import { tsDeclaredIndexValue, type TsIndexValueFacts } from './index-values.js';
+import {
+  outerTsIndexParameter,
+  tsDeclaredIndexValue,
+  type TsIndexValueFacts,
+} from './index-values.js';
 import { allowsImplicitIndex, projectAugmentsArray } from './global-declarations.js';
 import {
   boundIndexSignature,
@@ -275,10 +280,16 @@ function tsIndexOperand(
   if (node.type === 'undefined') return { kind: 'literal', value: '<global>.undefined' };
   if (node.type === 'identifier') {
     const name = canonicalTypeScriptName(node.text);
-    if (isDeclaredIndexType(subscript, name, evidence)) return { kind: 'binding', value: name };
+    if (
+      isDeclaredIndexType(subscript, name, evidence) ||
+      (simpleReceiver(subscript.childForFieldName('object')) &&
+        outerTsIndexParameter(subscript, name))
+    )
+      return { kind: 'binding', value: name };
     if (name === 'undefined') return { kind: 'literal', value: '<global>.undefined' };
   }
-  const value = literalIndexType(node) ?? tsDeclaredIndexValue(node, subscript, evidence);
+  const value =
+    literalIndexType(node) ?? tsDeclaredIndexValue(node, subscript, evidence, literalStringKey);
   if (value) return { kind: 'literal', value };
 }
 
@@ -423,6 +434,7 @@ function rejectsEnumRecordKey(
   if (!keys) return false;
   if (token?.startsWith('p:') || token?.startsWith('h:'))
     return !keys.some((key) => propertyToken(key) === token);
+  if (operand === 'string' && keys.every((k) => stringKey(k) === 'numeric-string')) return true;
   return operand === 'symbol' || operand === 'property-key';
 }
 
@@ -447,6 +459,52 @@ function checkedTsElement(
   return selectedTsElement(container, resolved, previous, context, operand);
 }
 
+function broadTypeParameter(
+  name: string,
+  context: NonNullable<IndexRoute['declarationContext']>,
+): boolean {
+  const tree = context.indexes.scopeTree;
+  for (let at = tree.getScope(context.scope); at; at = tree.getParent(at.id)) {
+    const owner = at.ownedDefs.find(
+      (d) =>
+        d.declarationRange?.startLine === at.range.startLine &&
+        d.declarationRange.startCol === at.range.startCol,
+    );
+    const parameter = (at.typeParameters ?? owner?.typeParameters)?.find((p) => p.name === name);
+    if (parameter)
+      return (
+        !parameter.bound ||
+        parameter.bound === 'keyof any' ||
+        (parameter.bound === 'PropertyKey' &&
+          !lookupNameClaim(at.id, 'PropertyKey', context.indexes, {
+            purpose: 'type',
+            position: context.position,
+          }).bindings.length)
+      );
+  }
+  return false;
+}
+
+function unresolvedIndexDomain(
+  container: string,
+  via: IndexRoute,
+  previous: string | undefined,
+  signature: ReturnType<typeof boundIndexSignature>,
+  mapped: string | undefined,
+  token: string | undefined,
+): string | undefined {
+  const name = container.split('<', 1)[0].trim();
+  if (signature?.mappedKey) {
+    const context = via.declarationContext;
+    if (!context || !mapped || !broadTypeParameter(mapped, context)) return previous;
+    if (via.operand?.value === mapped)
+      return signatureElement(signature, container, context, signature.value);
+  }
+  const nativeMap = (name === 'Map' || name === 'ReadonlyMap') && !via.hasDeclaration?.(name);
+  if (!signature && !nativeMap) return previous;
+  return namedElement(container, name, via, token, previous);
+}
+
 function selectedTsElement(
   container: string,
   via: IndexRoute,
@@ -457,18 +515,16 @@ function selectedTsElement(
   if (!via.operand) return previous;
   const name = container.split('<', 1)[0].trim();
   const signature = boundIndexSignature(name, context);
-  const key = signature?.key ?? builtinKey(container, name, via);
+  const mapped =
+    signature?.mappedKey && signatureElement(signature, container, context, signature.mappedKey);
+  const key = signature?.key ?? indexKeyType(mapped) ?? builtinKey(container, name, via);
   const token = exactProperty(via.operand);
   if (rejectsEnumRecordKey(container, via, token, operand))
     return namedElement(container, name, via, token, previous);
   const member = mayNameProperty(signature?.namedProperties, via.operand, token);
   if (member === 'unknown') return previous;
   if (member && signature) return signatureElement(signature, container, context, member.value);
-  if (!key) {
-    const nativeMap = (name === 'Map' || name === 'ReadonlyMap') && !via.hasDeclaration?.(name);
-    if (!nativeMap && !signature) return previous;
-    return namedElement(container, name, via, token, previous);
-  }
+  if (!key) return unresolvedIndexDomain(container, via, previous, signature, mapped, token);
   if (matchesIndex(key, operand)) {
     return signature?.value
       ? signatureElement(signature, container, context, signature.value)

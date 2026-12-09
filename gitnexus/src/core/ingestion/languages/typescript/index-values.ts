@@ -1,10 +1,11 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { canonicalTypeScriptName } from './identifiers.js';
+import { canonicalTypeScriptName, numericLiteralValue } from './identifiers.js';
 
 interface ValueFact {
   readonly value?: string;
   readonly result?: string;
   readonly instance?: string;
+  readonly numeric?: number;
 }
 export interface TsIndexValueFacts {
   declarations?: Map<string, ValueFact | undefined>;
@@ -51,6 +52,19 @@ function addDeclaration(
   out.set(name, out.has(name) ? undefined : fact);
 }
 
+function addLexicalValues(decl: SyntaxNode, out: Map<string, ValueFact | undefined>): void {
+  const immutable = decl.firstChild?.type === 'const';
+  for (const item of decl.namedChildren) {
+    const literal = item.childForFieldName('value');
+    const value = immutable ? constantValue(literal) : undefined;
+    const numeric = value === 'number' && literal ? numericLiteralValue(literal.text) : undefined;
+    addDeclaration(out, item.childForFieldName('name'), {
+      value,
+      numeric: typeof numeric === 'number' ? numeric : undefined,
+    });
+  }
+}
+
 function topLevelValues(root: SyntaxNode): Map<string, ValueFact | undefined> {
   const out = new Map<string, ValueFact | undefined>();
   for (const statement of root.namedChildren) {
@@ -64,13 +78,7 @@ function topLevelValues(root: SyntaxNode): Map<string, ValueFact | undefined> {
         addDeclaration(out, id, { value: 'object', result: functionResult(decl) });
         break;
       case 'lexical_declaration':
-        for (const item of decl.namedChildren) {
-          const value =
-            decl.firstChild?.type === 'const'
-              ? constantValue(item.childForFieldName('value'))
-              : undefined;
-          addDeclaration(out, item.childForFieldName('name'), { value });
-        }
+        addLexicalValues(decl, out);
         break;
       case 'function_signature':
       case 'ambient_declaration':
@@ -129,18 +137,23 @@ function outerAccess(child: SyntaxNode, parent: SyntaxNode, name: string): boole
 
 /** An immutable module value remains visible through an immediately invoked closure
  * or a block of simple declarations unless a parameter or a local shadows it. */
-function directFunctionModule(subscript: SyntaxNode, name: string): SyntaxNode | undefined {
+function outerTsFunction(subscript: SyntaxNode, name: string): SyntaxNode | undefined {
   for (
     let child = subscript, parent = child.parent;
     parent;
     child = parent, parent = parent.parent
   ) {
-    if (parent.type === 'function_declaration' && !hasParameter(parent, name)) {
+    if (parent.type === 'function_declaration') {
       const statement = parent.parent?.type === 'export_statement' ? parent.parent : parent;
-      if (statement.parent?.type === 'program') return statement.parent;
+      if (statement.parent?.type === 'program') return parent;
     }
     if (!outerAccess(child, parent, name)) return;
   }
+}
+
+export function outerTsIndexParameter(subscript: SyntaxNode, name: string): boolean {
+  const fn = outerTsFunction(subscript, name);
+  return !!fn && hasParameter(fn, name);
 }
 
 function enumMemberToken(node: SyntaxNode): string | undefined {
@@ -152,23 +165,45 @@ function enumMemberToken(node: SyntaxNode): string | undefined {
   if (names.every((n) => /^[$a-zA-Z_][$\w]{0,62}$/.test(n))) return '<enum>.' + names.join('.');
 }
 
-export function tsDeclaredIndexValue(
-  node: SyntaxNode,
+function moduleValue(
   subscript: SyntaxNode,
+  name: string,
   facts: TsIndexValueFacts,
-): string | undefined {
-  if (node.type === 'member_expression') return enumMemberToken(node);
+): ValueFact | undefined {
+  const fn = outerTsFunction(subscript, name);
+  if (!fn || hasParameter(fn, name)) return;
+  const statement = fn.parent?.type === 'export_statement' ? fn.parent : fn;
+  const root = statement.parent;
+  if (!root) return;
+  facts.declarations ??= topLevelValues(root);
+  return facts.declarations.get(name);
+}
+
+function valueAccess(node: SyntaxNode) {
   const unary = node.type === 'unary_expression' && ['+', '-'].includes(node.firstChild?.type);
+  const negative = unary && node.firstChild?.type === '-';
   if (unary) node = node.childForFieldName('argument') ?? node;
   const invoked = node.type === 'call_expression';
   const constructed = node.type === 'new_expression';
   const id = node.childForFieldName('function') ?? node.childForFieldName('constructor') ?? node;
   if (id.type !== 'identifier' || (!invoked && !constructed && id.id !== node.id)) return;
   const name = canonicalTypeScriptName(id.text);
-  const root = directFunctionModule(subscript, name);
-  if (!root) return;
-  facts.declarations ??= topLevelValues(root);
-  const fact = facts.declarations.get(name);
+  return { name, unary, negative, invoked, constructed };
+}
+
+export function tsDeclaredIndexValue(
+  node: SyntaxNode,
+  subscript: SyntaxNode,
+  facts: TsIndexValueFacts,
+  numericKey: (value: string) => string | undefined,
+): string | undefined {
+  if (node.type === 'member_expression') return enumMemberToken(node);
+  const access = valueAccess(node);
+  if (!access) return;
+  const { name, unary, negative, invoked, constructed } = access;
+  const fact = moduleValue(subscript, name, facts);
+  if (fact?.numeric !== undefined && !invoked && !constructed)
+    return numericKey(String(negative ? -fact.numeric : fact.numeric));
   if (unary) return fact?.value === 'number' ? 'number' : undefined;
   if (constructed) return fact?.instance;
   if (invoked) return fact?.result;

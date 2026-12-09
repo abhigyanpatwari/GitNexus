@@ -16,6 +16,8 @@ export interface IndexProperty {
 export interface IndexSignature {
   key?: IndexKeyType;
   enumKeys?: readonly string[];
+  mappedKey?: string;
+  base?: string;
   value?: string;
   namedProperties?: IndexProperty[];
   /** Declarations in separately written module or namespace bodies may merge. */
@@ -39,15 +41,63 @@ export function indexKeyType(spelling: string | undefined): IndexKeyType | undef
 
 /** Inherited members or a second call/index signature may change the result. */
 function soleIndexSignature(declaration: SyntaxNode): IndexSignature | undefined {
-  if (
-    declaration.namedChildren.some(
-      (child) => child.type === 'extends_type_clause' || child.type === 'class_heritage',
-    )
-  )
-    return;
   const body = declaration.childForFieldName('body') ?? declaration.childForFieldName('value');
   if (!body || !['interface_body', 'object_type', 'class_body'].includes(body.type)) return;
+  const heritage = declaration.namedChildren.find(
+    (n) => n.type === 'extends_type_clause' || n.type === 'class_heritage',
+  );
+  if (heritage) return inheritedIndexSignature(declaration, heritage, body);
+  const mapped = mappedIndexSignature(body);
+  if (mapped) return mapped;
   return signatureFromMembers(body);
+}
+
+/** Forward unchanged type parameters through a single, empty interface extension. */
+function inheritedIndexSignature(
+  declaration: SyntaxNode,
+  heritage: SyntaxNode,
+  body: SyntaxNode,
+): IndexSignature | undefined {
+  if (declaration.type !== 'interface_declaration' || body.namedChildren.some((n) => !n.isExtra))
+    return;
+  const parents = heritage.namedChildren.filter((n) => !n.isExtra);
+  if (parents.length !== 1) return;
+  const base = parents[0];
+  const parameters =
+    declaration.childForFieldName('type_parameters')?.namedChildren.filter((n) => !n.isExtra) ?? [];
+  if (base.type === 'type_identifier' && !parameters.length)
+    return { base: canonicalTypeScriptName(base.text) };
+  const name = base.childForFieldName('name'),
+    args = base.childForFieldName('type_arguments')?.namedChildren.filter((n) => !n.isExtra);
+  if (
+    base.type !== 'generic_type' ||
+    name?.type !== 'type_identifier' ||
+    args?.length !== parameters.length
+  )
+    return;
+  if (
+    args.every(
+      (a, i) =>
+        a.type === 'type_identifier' && a.text === parameters[i].childForFieldName('name')?.text,
+    )
+  )
+    return { base: canonicalTypeScriptName(name.text) };
+}
+
+function mappedIndexSignature(body: SyntaxNode): IndexSignature | undefined {
+  const members = body.namedChildren.filter((n) => !n.isExtra);
+  if (members.length !== 1 || members[0].type !== 'index_signature') return;
+  const item = members[0],
+    clause = item.namedChildren.find((n) => n.type === 'mapped_type_clause');
+  const domain = clause?.childForFieldName('type');
+  if (
+    domain?.type !== 'type_identifier' ||
+    clause.childForFieldName('alias') ||
+    item.childForFieldName('type')?.type !== 'type_annotation'
+  )
+    return;
+  const value = resultSpelling(item);
+  if (value) return { mappedKey: canonicalTypeScriptName(domain.text), value };
 }
 
 function memberName(node: SyntaxNode): string | undefined {
@@ -158,7 +208,10 @@ function declaredSignatures(file: ParsedFile): DeclaredSignature[] {
       const at = def.declarationRange;
       if (!at || !signatureDeclarations.has(def.type)) continue;
       const fact = facts[`${at.startLine}:${at.startCol}`];
-      if (fact && (fact.key || fact.namedProperties || fact.enumKeys))
+      if (
+        fact &&
+        (fact.key || fact.namedProperties || fact.enumKeys || fact.mappedKey || fact.base)
+      )
         declarations.push({ ...fact, def, scope: scope.id });
     }
   }
@@ -285,8 +338,20 @@ function uniqueDeclaration(name: string, context: Context): SymbolDefinition | u
 export function boundIndexSignature(name: string, context: Context): DeclaredSignature | undefined {
   const signatures = signaturesByTree.get(context.indexes.scopeTree);
   if (!signatures?.size) return;
-  const declaration = uniqueDeclaration(name, context);
-  if (declaration) return signatures.get(declaration.nodeId);
+  let declaration = uniqueDeclaration(name, context);
+  const seen = new Set<string>();
+  while (declaration && !seen.has(declaration.nodeId)) {
+    seen.add(declaration.nodeId);
+    const signature = signatures.get(declaration.nodeId);
+    if (!signature?.base) return signature;
+    const base = uniqueDeclaration(signature.base, {
+      ...context,
+      scope: signature.scope,
+      position: signature.def.declarationRange,
+    });
+    if ((base?.typeParameters?.length ?? 0) !== (signature.def.typeParameters?.length ?? 0)) return;
+    declaration = base;
+  }
 }
 
 export function signatureElement(
