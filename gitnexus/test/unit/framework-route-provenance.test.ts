@@ -527,6 +527,19 @@ function handler() {} function other() {}`);
     ['>4.0.9007199254740990 <4.1', true],
     ['<=4.9007199254740990 >=4', true],
     ['>4.9007199254740991 <5', false],
+    // A part written AT the limit is a version (`4.9007199254740991.0`). A comparator that writes
+    // it is a range unless npm would have to raise that very part to form its bound.
+    ['>=4.9007199254740991 <5', true],
+    ['^4.9007199254740991', true],
+    ['=4.9007199254740991.0', true],
+    ['<=4.9007199254740991.9007199254740991 >=4', true],
+    ['~4.9007199254740991', false],
+    ['<=4.9007199254740991 >=4', false],
+    // No version lies between the last one of major 4 and 5.0.0: semver reads the range and it
+    // admits nothing.
+    ['>4.9007199254740991.9007199254740991 <5', false],
+    // Under a caret or tilde npm drops what follows a wildcard unread, whatever its size.
+    ['^4.x.9007199254740992', true],
     ['^5.3.0', false],
     ['>=3 <5', false],
     ['<5', false],
