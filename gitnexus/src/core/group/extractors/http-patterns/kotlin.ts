@@ -312,6 +312,9 @@ function classifyPathArgument(expr: Parser.SyntaxNode): PathArgumentPrefix {
   return 'unresolvable';
 }
 
+/** A property placeholder (`${…}`), a SpEL expression (`#{…}`) or an escape in a path literal. */
+const NEEDS_RESOLUTION = /\$\{|#\{|\\/;
+
 /**
  * Whether every path a class-level mapping writes is a literal the shared type view can carry,
  * the Kotlin counterpart of the Java collector's `prefix.complete`. A constant, an interpolation,
@@ -332,7 +335,7 @@ function kotlinMappingPathsAreLiteral(mapping: Parser.SyntaxNode): boolean {
         : (kotlinArrayOfElements(expr) ?? [expr]);
     return elements.every((element) => {
       const path = isPlainStringLiteral(element) ? unquoteLiteral(element.text) : null;
-      return path !== null && !/\$\{|#\{|\\/.test(path);
+      return path !== null && !NEEDS_RESOLUTION.test(path);
     });
   });
 }
@@ -1281,8 +1284,11 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       // analysis below mark such a class (it skips classes with a resolved
       // prefix), so the two stay one decision rather than two.
       if (!isPlainStringLiteral(prefixNode)) continue;
+      // A placeholder or SpEL arm is not a readable prefix (`prefixUnreadable` flags it below):
+      // the shared view carries the readable arms only.
       const prefix = unquoteLiteral(prefixNode.text);
-      if (prefix !== null) pushPrefix(prefixByClassId, classNode.id, prefix);
+      if (prefix !== null && !NEEDS_RESOLUTION.test(prefix))
+        pushPrefix(prefixByClassId, classNode.id, prefix);
     }
     // Method @(Get|...)Mapping routes keyed by the function_declaration node id.
     //

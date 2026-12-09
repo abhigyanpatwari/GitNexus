@@ -338,9 +338,10 @@ export interface SharedSpringType {
   /** Class-level `@RequestMapping` prefixes — one per array element. */
   classPrefixes: string[];
   /**
-   * The class-level mapping carries a prefix the collector cannot read (a constant,
-   * a placeholder). Inheriting a route under it would drop that prefix, so the type
-   * contributes no inherited routes.
+   * The class-level mapping carries an arm the collector cannot read (a constant, a
+   * placeholder). `classPrefixes` holds the readable arms only: the type publishes
+   * inherited routes under those, and none when no arm is readable, since a route
+   * published without its prefix is one the application does not serve.
    */
   prefixUnreadable?: boolean;
   implementedInterfaces: string[];
@@ -368,6 +369,11 @@ interface IntermediateRoute {
   ownerPrefix: string;
 }
 
+/** A prefix the collector could not read at all: every arm of it is unreadable. */
+function noReadablePrefix(type: SharedSpringType): boolean {
+  return type.prefixUnreadable === true && type.classPrefixes.length === 0;
+}
+
 /**
  * Resolve interface-based-controller provider routes (#1743): a concrete
  * `@RestController`/`@Controller` class inherits the `@(Get|...)Mapping` routes
@@ -391,7 +397,7 @@ export function resolveInheritedSpringRoutes(types: SharedSpringType[]): Inherit
       interfaceRoutes.set(type.name, null);
       continue;
     }
-    if (type.prefixUnreadable) {
+    if (noReadablePrefix(type)) {
       interfaceRoutes.set(type.name, new Map());
       continue;
     }
@@ -414,7 +420,7 @@ export function resolveInheritedSpringRoutes(types: SharedSpringType[]): Inherit
 
   const out: InheritedSpringRoute[] = [];
   for (const type of types) {
-    if (type.kind !== 'class' || !type.isController || type.prefixUnreadable) continue;
+    if (type.kind !== 'class' || !type.isController || noReadablePrefix(type)) continue;
     // Cross-product the controller's own class prefixes with each inherited
     // route; `['']` keeps the common no-prefix controller emitting the
     // interface path unchanged.

@@ -463,7 +463,6 @@ describe('Spring type collector: class prefixes it cannot read', () => {
   const UNREADABLE = [
     ['a constant on the interface', '@RequestMapping(Paths.BASE)', ''],
     ['a placeholder on the interface', '@RequestMapping("${api.base}")', ''],
-    ['a constant element on the interface', '@RequestMapping({"/a", Paths.BASE})', ''],
   ];
   for (const [label, mapping] of UNREADABLE) {
     it(`publishes nothing for ${label}`, () => {
@@ -481,6 +480,39 @@ public interface Api { @GetMapping("/items") Object list(); }
         'public Object list() { return null; }',
       );
       assertBothSides([iface, ctl], []);
+    });
+  }
+
+  // java reflection: the annotation value of `{"/a", Paths.BASE}` is the array ["/a", "/base"], and
+  // Spring MVC registers a handler under every path of a class-level mapping. The collector reads
+  // "/a" and cannot read the constant, so the route is published under the readable arm only and
+  // never without its prefix. A prefix with no readable arm stays refused (rows above).
+  const MIXED = ['{"/a", Paths.BASE}', '{Paths.BASE, "/a"}', 'path = {"/a", Paths.BASE}'];
+  for (const arms of MIXED) {
+    it(`keeps the readable arm of @RequestMapping(${arms}) on the interface`, () => {
+      const iface = {
+        path: 'Api.java',
+        src: `package com.example;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping(${arms})
+public interface Api { @GetMapping("/items") Object list(); }
+`,
+      };
+      const ctl = controller(
+        'Ctl.java',
+        'public class Ctl implements Api',
+        'public Object list() { return null; }',
+      );
+      assertBothSides([iface, ctl], ['GET /a/items']);
+    });
+
+    it(`keeps the readable arm of @RequestMapping(${arms}) on the controller`, () => {
+      const ctl = controller(
+        'Ctl.java',
+        `@RequestMapping(${arms})\npublic class Ctl implements Api`,
+        'public Object list() { return null; }',
+      );
+      assertBothSides([API, ctl], ['GET /a/items']);
     });
   }
 

@@ -4193,13 +4193,20 @@ class WidgetController : WidgetApi {
 
     // Spring MVC applies a class-level @RequestMapping prefix to an inherited handler, so a
     // route published without a prefix the collector cannot read is one the application does
-    // not serve. Mirrors the Java rule (`prefixUnreadable`).
+    // not serve. Mirrors the Java rule (`prefixUnreadable`): a prefix with no readable arm
+    // publishes nothing, and one with a readable arm publishes under that arm only (Spring
+    // registers the handler under `/a` as well as under the constant's value).
     describe.each([
-      ['a constant', '@RequestMapping(Paths.BASE)'],
-      ['a placeholder', String.raw`@RequestMapping("\${api.base}")`],
-      ['a constant element', '@RequestMapping(["/a", Paths.BASE])'],
-      ['arrayOf with a constant', '@RequestMapping(path = arrayOf(Paths.BASE))'],
-    ])('a Kotlin class prefix that is %s', (_label, mapping) => {
+      ['a constant', '@RequestMapping(Paths.BASE)', []],
+      ['a placeholder', String.raw`@RequestMapping("\${api.base}")`, []],
+      ['a constant element', '@RequestMapping(["/a", Paths.BASE])', ['http::GET::/a/items']],
+      [
+        'a placeholder element',
+        String.raw`@RequestMapping(["/a", "\${api.base}"])`,
+        ['http::GET::/a/items'],
+      ],
+      ['arrayOf with a constant', '@RequestMapping(path = arrayOf(Paths.BASE))', []],
+    ])('a Kotlin class prefix that is %s', (_label, mapping, published) => {
       const write = async (name: string, iface: string, controller: string) => {
         const dir = path.join(tmpDir, name);
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
@@ -4231,12 +4238,12 @@ class Ctl : Api {
         return contracts.filter((c) => c.role === 'provider').map((c) => c.contractId);
       };
 
-      itKotlinConsumer('publishes no inherited route under it on the controller', async () => {
-        expect(await write('kotlin-unreadable-controller-prefix', '', mapping)).toEqual([]);
+      itKotlinConsumer('publishes only its readable arms on the controller', async () => {
+        expect(await write('kotlin-unreadable-controller-prefix', '', mapping)).toEqual(published);
       });
 
-      itKotlinConsumer('publishes no inherited route under it on the interface', async () => {
-        expect(await write('kotlin-unreadable-interface-prefix', mapping, '')).toEqual([]);
+      itKotlinConsumer('publishes only its readable arms on the interface', async () => {
+        expect(await write('kotlin-unreadable-interface-prefix', mapping, '')).toEqual(published);
       });
     });
 
