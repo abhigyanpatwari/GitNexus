@@ -406,10 +406,14 @@ function validSignature(value: unknown): value is PythonSignature {
   );
 }
 
+/** A restored entry is untrusted: only an array of the tuple's length has fields to read. */
+const fieldsOf = (entry: unknown, length: number): readonly unknown[] =>
+  Array.isArray(entry) && entry.length === length ? entry : [];
+
 /** Restore keyword calls and signatures, dropping any entry that is not well formed. */
 function restoreBindingFacts(filePath: string, data: PythonSubtypeDispatchSideChannel): void {
   for (const entry of Array.isArray(data.keywordCalls) ? data.keywordCalls : []) {
-    const [line, column, positional, keywords]: readonly unknown[] = entry ?? [];
+    const [line, column, positional, keywords] = fieldsOf(entry, 4);
     if (
       typeof line === 'number' &&
       typeof column === 'number' &&
@@ -422,7 +426,7 @@ function restoreBindingFacts(filePath: string, data: PythonSubtypeDispatchSideCh
     }
   }
   for (const entry of Array.isArray(data.signatures) ? data.signatures : []) {
-    const [line, column, signature]: readonly unknown[] = entry ?? [];
+    const [line, column, signature] = fieldsOf(entry, 3);
     if (
       typeof line === 'number' &&
       typeof column === 'number' &&
@@ -445,7 +449,12 @@ function validPosition(value: readonly number[]): value is PositionTuple {
 }
 
 function validCallShape(value: readonly number[]): value is CallShapeTuple {
-  return validPosition(value.slice(0, 2)) && Number.isInteger(value[2]) && value[2]! >= 0;
+  return (
+    value.length === 3 &&
+    validPosition(value.slice(0, 2)) &&
+    Number.isInteger(value[2]) &&
+    value[2]! >= 0
+  );
 }
 
 export function pythonSubtypeCallPositionalCount(
