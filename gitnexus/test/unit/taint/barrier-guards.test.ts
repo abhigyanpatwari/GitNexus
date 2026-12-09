@@ -790,6 +790,36 @@ describe('barrier values observed by the recorder (#4424)', () => {
     );
   });
 
+  // The value `data` holds is what was checked, through its string form, so a change to
+  // any slot of it, or of an alias of it, changes what the recorder reads.
+  it.each([
+    ['a member write', 'data.host = req.query;', warning],
+    ['a computed member write', `${unreadable} data[key] = req.query;`, warning],
+    ['a write through an alias', 'const t = data; t.host = req.query;', warning],
+    ['a write through a stored alias', 'const o = {}; o.d = data; o.d.host = req.query;', warning],
+    ['Object.assign', 'Object.assign(data, { host: req.query });', warning],
+    ['a write to another member', 'req.other.host = req.query;', safe],
+    ['a write to a copy', 'const c = { ...data }; c.host = req.query;', safe],
+  ] as const)(
+    'sees %s change a value that was checked whole (#4424)',
+    (_label, between, result) => {
+      check(
+        `const data = req.body; if (!isValidText(data)) return; ${between} record(data);`,
+        () => ({
+          body: {
+            host: 'good',
+            toString() {
+              return this.host;
+            },
+          },
+          query: changed,
+          other: {},
+        }),
+        result,
+      );
+    },
+  );
+
   // The same bodies as the rows that report a string member, with an object member.
   it.each([
     ['a spread of the checked object', 'touch({ ...data });'],

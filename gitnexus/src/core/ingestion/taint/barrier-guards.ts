@@ -1605,16 +1605,14 @@ export function subjectMutatedThroughOtherChannels(
   siteIndex: number,
   defUse: FunctionDefUse,
 ): boolean {
-  const prop = controller.subjectProperty;
-  if (prop === undefined) return false;
   const effects = cfg.blocks[sink.blockIndex]?.statements?.[sink.stmtIndex]?.refinement?.barrier;
   const end = effects?.calls?.find(([site]) => site === siteIndex)?.[1];
+  // A provider that records no operand facts has nothing to read here.
   if (end === undefined) return false;
-  const subject = { ...controller, subjectProperty: prop };
   for (const block of validatedRegionBlocks(index, controller)) {
     const reaches = blockReaches(cfg, block, sink.blockIndex);
     if (block !== sink.blockIndex && !reaches) continue;
-    if (blockWritesCheckedMember(cfg, defUse, block, subject, sink, end, reaches)) return true;
+    if (blockWritesCheckedMember(cfg, defUse, block, controller, sink, end, reaches)) return true;
   }
   return false;
 }

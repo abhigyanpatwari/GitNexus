@@ -181,7 +181,13 @@ interface CheckedMember {
   controllerBlock: number;
   statementIndex: number;
   subjectBinding: number;
-  subjectProperty: string;
+  /** The validated member; absent when the binding's own value was validated. */
+  subjectProperty?: string;
+}
+
+/** Where the checked value lies below its binding: the validated member, or the binding itself. */
+function valuePath(subject: CheckedMember): BarrierPath {
+  return subject.subjectProperty === undefined ? [] : [subject.subjectProperty];
 }
 
 function aliasesSubject(
@@ -194,13 +200,15 @@ function aliasesSubject(
   const path = [write.property ?? null, ...(write.tail ?? [])];
   const slot = path.at(-1) ?? null;
   const owner = valueOrigins(origins, key, path.slice(0, -1));
+  // Replacing the member changes what is read; the binding's own value has no slot to replace.
   if (
+    subject.subjectProperty !== undefined &&
     (slot === null || slot === subject.subjectProperty) &&
     sharesValue(valueOrigins(origins, checked, []), owner)
   )
     return true;
   // A mutation inside the checked value can also change the next observed value.
-  return sharesValue(valueOrigins(origins, checked, [subject.subjectProperty]), owner, true);
+  return sharesValue(valueOrigins(origins, checked, valuePath(subject)), owner, true);
 }
 
 /** Slot levels below an `inside` write's object that are followed for objects it can reach. */
@@ -221,7 +229,7 @@ function reachesHolder(
   const holder = valueOrigins(
     origins,
     useKey(subject.controllerBlock, subject.statementIndex, subject.subjectBinding),
-    [subject.subjectProperty],
+    valuePath(subject),
   );
   let path: BarrierPath = [write.property ?? null, ...(write.tail ?? [])];
   for (let depth = 0; depth <= INSIDE_DEPTH; depth++) {
@@ -258,7 +266,9 @@ export function blockWritesCheckedMember(
           );
         if (
           write.binding === subject.subjectBinding &&
-          (write.property === undefined || write.property === subject.subjectProperty)
+          (subject.subjectProperty === undefined ||
+            write.property === undefined ||
+            write.property === subject.subjectProperty)
         )
           return true;
         return aliasesSubject(
