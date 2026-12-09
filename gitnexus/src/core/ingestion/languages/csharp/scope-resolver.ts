@@ -36,6 +36,7 @@ import {
   csharpSystemKeyword,
   CSHARP_PREDEFINED_TYPE_ALIASES,
 } from './identifiers.js';
+import { indexCsharpIndexerBases } from './indexer-bases.js';
 import { csharpProvider } from '../csharp.js';
 import {
   csharpArityCompatibility,
@@ -145,7 +146,10 @@ const csharpScopeResolver: ScopeResolver = {
   // declared in `namespace X` visible to other files declaring the
   // same namespace, without any `using` directive. See
   // `namespace-siblings.ts` for the implementation.
-  populateNamespaceSiblings: populateCsharpNamespaceSiblings,
+  populateNamespaceSiblings: (files, indexes, inputs) => {
+    populateCsharpNamespaceSiblings(files, indexes, inputs);
+    indexCsharpIndexerBases(files, indexes.scopeTree);
+  },
 
   // The inheritance pre-pass runs before those siblings exist, so a base
   // declared in another file of the SAME named namespace binds here. Exact

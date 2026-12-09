@@ -26,6 +26,7 @@ import {
 import { splitUsingDirective } from './import-decomposer.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import { numericIndexOperand } from './numeric-index.js';
+import { beginIndexerBases, recordIndexerBase } from './indexer-bases.js';
 import { csharpNullableConstraints } from './nullable-heritage.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
@@ -34,6 +35,7 @@ import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { indexBindingDigest } from '../../utils/receiver-chain-codec.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 
 /** Declaration anchors that carry function-like arity metadata. */
@@ -48,7 +50,16 @@ function hasModifier(node: SyntaxNode, name: string): boolean {
 }
 
 function publicGetter(node: SyntaxNode): boolean {
-  if (!hasModifier(node, 'public')) return false;
+  const interfaceMember = node.parent?.parent?.type === 'interface_declaration';
+  if (
+    !hasModifier(node, 'public') &&
+    (!interfaceMember ||
+      node.namedChildren.some(
+        (child) =>
+          child.type === 'modifier' && ['private', 'protected', 'internal'].includes(child.text),
+      ))
+  )
+    return false;
   if (node.childForFieldName('value')) return true;
   return !!node
     .childForFieldName('accessors')
@@ -62,7 +73,10 @@ function publicGetter(node: SyntaxNode): boolean {
 /** Every indexer participates in ambiguity checks, including unreadable or multi-key overloads. */
 function captureCsharpIndexer(group: Record<string, Capture>, node: SyntaxNode | undefined): void {
   if (node?.type !== 'indexer_declaration') return;
-  const parameters = node.childForFieldName('parameters')?.namedChildren ?? [];
+  const parameters =
+    node
+      .childForFieldName('parameters')
+      ?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
   const keys = parameters.map((p) => p.childForFieldName('type')?.text ?? '');
   group['@declaration.parameter-types'] = syntheticCapture(
     '@declaration.parameter-types',
@@ -70,15 +84,25 @@ function captureCsharpIndexer(group: Record<string, Capture>, node: SyntaxNode |
     JSON.stringify(keys),
   );
   const owner = node.parent?.parent;
-  if (
-    !owner ||
-    hasModifier(owner, 'partial') ||
-    owner.namedChildren.some((child) => child.type === 'base_list')
-  )
-    return;
+  if (!owner || hasModifier(owner, 'partial')) return;
   const type = node.childForFieldName('type');
   if (type && publicGetter(node))
     group['@declaration.field-type'] = nodeToCapture('@declaration.field-type', type);
+}
+
+function specialIndexType(operand: SyntaxNode): string | undefined {
+  if (operand.type === 'lambda_expression' || operand.type === 'anonymous_method_expression')
+    return '<lambda>';
+  if (operand.type === 'range_expression') return '<range>';
+  if (operand.type === 'prefix_unary_expression' && operand.firstChild?.text === '^')
+    return '<from-end>';
+  if (operand.type === 'member_access_expression') {
+    const owner = operand.childForFieldName('expression');
+    if (owner?.type === 'identifier') {
+      const marker = '<member>.' + canonicalName(owner.text);
+      if (!indexBindingDigest(marker)) return marker;
+    }
+  }
 }
 
 /** Both a[k] and a?[k] carry an argument node. */
@@ -99,7 +123,8 @@ function csharpIndexOperand(subscript: SyntaxNode): IndexOperand | undefined {
   if (operand?.type === 'identifier')
     return { kind: 'binding', value: canonicalName(operand.text) };
   if (!operand || operand.type === 'object_creation_expression') return undefined;
-  const type = numericIndexOperand(operand) ?? csharpExpressionType(operand);
+  const type =
+    specialIndexType(operand) ?? numericIndexOperand(operand) ?? csharpExpressionType(operand);
   return type ? { kind: 'literal', value: type } : undefined;
 }
 
@@ -155,7 +180,7 @@ function shouldEmitReadMember(memberNode: SyntaxNode): boolean {
 
 export function emitCsharpScopeCaptures(
   sourceText: string,
-  _filePath: string,
+  filePath: string,
   cachedTree?: unknown,
 ): readonly CaptureMatch[] {
   // Reuse a pre-parsed Tree when the caller passes one via `cachedTree`; a
@@ -173,6 +198,7 @@ export function emitCsharpScopeCaptures(
     recordCacheHit();
   }
 
+  const indexerBases = beginIndexerBases(filePath);
   const rawMatches = getCsharpScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
 
@@ -193,6 +219,7 @@ export function emitCsharpScopeCaptures(
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
+    recordIndexerBase(indexerBases, nodeMap);
     captureCsharpIndexer(grouped, nodeMap['@declaration.property']);
     // The grammar ends this node at the semicolon. Its lexical scope includes
     // the declarations and usings that follow it in the compilation unit.

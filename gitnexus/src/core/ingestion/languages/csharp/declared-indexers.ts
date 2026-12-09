@@ -8,21 +8,33 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { isCsharpReservedTypeKeyword } from './identifiers.js';
+import {
+  csharpIndexerBase,
+  hasCsharpConversion,
+  isUnconstrainedCsharpParameter,
+} from './indexer-bases.js';
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 type Context = NonNullable<IndexRoute['declarationContext']>;
 
-const soleByScope = new WeakMap<Scope, SymbolDefinition | null>();
+const soleByScope = new WeakMap<Scope, SymbolDefinition | null | undefined>();
 const typeDeclarations = new Set(['Class', 'Struct', 'Record', 'Interface', 'Enum']);
 const valueDeclarations = new Set(['Method', 'Property', 'Field', 'Function', 'Variable']);
 
-function soleIndexer(scope: Scope): SymbolDefinition | null {
-  const known = soleByScope.get(scope);
-  if (known !== undefined) return known;
+/** Undefined means this level has no indexers. Null stops lookup at an opaque overload set. */
+function soleIndexer(scope: Scope): SymbolDefinition | null | undefined {
+  if (soleByScope.has(scope)) return soleByScope.get(scope);
   const members = scope.ownedDefs.filter(
     (member) => member.type === 'Property' && member.parameterTypes !== undefined,
   );
-  const only = members.length === 1 && members[0].parameterTypes.length === 1 ? members[0] : null;
+  let only: SymbolDefinition | null | undefined;
+  if (members.length) {
+    const member = members[0];
+    only =
+      members.length === 1 && member.parameterTypes.length === 1 && member.declaredType
+        ? member
+        : null;
+  }
   soleByScope.set(scope, only);
   return only;
 }
@@ -54,12 +66,17 @@ function typeAt(
   }
 }
 
-interface Indexer {
+interface IndexOwner {
   owner: SymbolDefinition;
-  scope: ScopeId;
-  member: SymbolDefinition;
-  actuals?: readonly string[];
+  scope: Scope;
+  actuals?: readonly (string | undefined)[];
 }
+
+interface Indexer extends IndexOwner {
+  member: SymbolDefinition;
+}
+
+type NamespaceTiers = (scope: ScopeId) => readonly (readonly string[])[] | undefined;
 
 function visibleOwner(
   owner: SymbolDefinition,
@@ -79,37 +96,166 @@ function visibleOwner(
   return enclosing === prefix || !!enclosing?.startsWith(`${prefix}.`);
 }
 
-export function declaredCsharpIndexer(
-  container: string,
-  via: IndexRoute,
-  tiers: readonly (readonly string[])[] | undefined,
-): Indexer | undefined {
-  const ctx = via.declarationContext;
-  if (!ctx) return;
-  const spelling = container.split('<', 1)[0].trim();
-  const name = spelling.replace(/^global::/u, '');
-  const owner = typeAt(name, ctx.scope, ctx);
-  if (!owner?.declarationRange || !['Class', 'Struct', 'Record'].includes(owner.type)) return;
-  if (!visibleOwner(owner, spelling, tiers)) return;
-  const actuals = typeApplicationArguments(container);
-  if ((owner.typeParameters?.length ?? 0) !== (actuals?.length ?? 0)) return;
+function lookupIndexerOwner(
+  written: string,
+  ctx: Context,
+  tiers: NamespaceTiers,
+  parent?: IndexOwner,
+): IndexOwner | null | undefined {
+  const scope = parent?.scope.id ?? ctx.scope;
+  const spelling = written.split('<', 1)[0].trim();
+  const owner = typeAt(
+    spelling.replace(/^global::/u, ''),
+    scope,
+    ctx,
+    parent?.owner.declarationRange,
+  );
+  if (!owner?.declarationRange || !visibleOwner(owner, spelling, tiers(scope))) return;
+  // A class cannot inherit an indexer from the interfaces it implements.
+  if (parent && owner.type === 'Interface') return null;
+  if (!['Class', 'Struct', 'Record', 'Interface'].includes(owner.type)) return;
+  const args = typeApplicationArguments(written);
+  if ((owner.typeParameters?.length ?? 0) !== (args?.length ?? 0)) return;
   const id = makeScopeId({
     filePath: owner.filePath,
     range: owner.declarationRange,
     kind: 'Class',
   });
-  const scope = ctx.indexes.scopeTree.getScope(id);
-  const member = scope && soleIndexer(scope);
-  if (member?.declaredType) return { scope: id, owner, member, actuals };
+  const body = ctx.indexes.scopeTree.getScope(id);
+  if (!body) return;
+  if (owner.type === 'Interface' && csharpIndexerBase(body, ctx.indexes.scopeTree) !== '') return;
+  const actuals = parent ? args?.map((arg) => atomAtUse(arg, parent, ctx)) : args;
+  return { scope: body, owner, actuals };
 }
 
-function atomAtUse(name: string, indexer: Indexer, ctx: Context): string | undefined {
+function* indexerOwners(
+  container: string,
+  ctx: Context,
+  tiers: NamespaceTiers,
+): Generator<IndexOwner | null> {
+  let level = lookupIndexerOwner(container, ctx, tiers);
+  const seen = new Set<Scope>();
+  while (level && !seen.has(level.scope)) {
+    seen.add(level.scope);
+    const base = csharpIndexerBase(level.scope, ctx.indexes.scopeTree);
+    if (base === null) return; // A partial declaration can supply other candidates.
+    yield level;
+    if (base === undefined) return; // Capture metadata unavailable.
+    level = base ? lookupIndexerOwner(base, ctx, tiers, level) : null;
+  }
+  if (level === null) yield null;
+}
+
+/** A level only hides base indexers when it supplies an applicable candidate.
+ * The terminal null is yielded only after exhausting a known class chain. */
+export function* declaredCsharpIndexer(
+  container: string,
+  via: IndexRoute,
+  tiers: NamespaceTiers,
+): Generator<Indexer | null> {
+  const ctx = via.declarationContext;
+  if (!ctx) return;
+  let hadIndexer = false;
+  for (const level of indexerOwners(container, ctx, tiers)) {
+    if (!level) {
+      if (hadIndexer) yield null;
+      return;
+    }
+    const member = soleIndexer(level.scope);
+    if (member === null) return;
+    if (member) {
+      hadIndexer = true;
+      yield { ...level, member };
+    }
+  }
+}
+
+function closedConversionOwner(name: string, ctx: Context, tiers: NamespaceTiers): boolean {
+  for (const level of indexerOwners(name, ctx, tiers)) {
+    if (!level) return true;
+    if (hasCsharpConversion(level.scope, ctx.indexes.scopeTree)) return false;
+  }
+  return false;
+}
+
+function nominalOperand(operand: NonNullable<IndexRoute['operand']>) {
+  const member = operand.kind === 'literal' && operand.value.startsWith('<member>.');
+  if (operand.kind !== 'type' && !member) return;
+  const name = member ? operand.value.slice('<member>.'.length) : operand.value;
+  if (!isCsharpReservedTypeKeyword(name)) return { name, member };
+}
+
+/** A nominal source can supply a conversion operator, including through a base class. */
+export function excludesCsharpPrimitiveConversion(
+  via: IndexRoute,
+  tiers: NamespaceTiers,
+  target?: SymbolDefinition,
+): boolean {
+  const ctx = via.declarationContext;
+  const operand = via.operand;
+  if (!ctx || !operand) return false;
+  const nominal = nominalOperand(operand);
+  if (!nominal) return false;
+  const { name, member } = nominal;
+  const binding = ctx.operandBinding;
+  const scope = binding?.declaredAtScope ?? ctx.useSite.inScope;
+  const position = binding?.lookupPosition ?? ctx.useSite.atRange;
+  const anchor = { ...ctx, scope, position };
+  if (!member && isUnconstrainedCsharpParameter(name, scope, ctx.indexes.scopeTree)) return true;
+  const declared = typeAt(name, scope, anchor);
+  if (!declared || declared.nodeId === target?.nodeId) return false;
+  if (declared.type === 'Enum') {
+    if (!member) return true;
+    const value = lookupNameClaim(scope, name, ctx.indexes, { purpose: 'value', position });
+    return !value.typeBinding && value.bindings.every(({ def }) => def.nodeId === declared.nodeId);
+  }
+  return !member && declared.type !== 'Interface' && closedConversionOwner(name, anchor, tiers);
+}
+
+/** Only enums and complete nonnullable structs exclude ordinary reference conversions. */
+export function incompatibleCsharpDeclaredKey(
+  key: string,
+  via: IndexRoute,
+  tiers: NamespaceTiers,
+): boolean {
+  const ctx = via.declarationContext;
+  if (!ctx || !via.operand) return false;
+  const [source, literal] = via.operand.value.split(':');
+  if (isUnconstrainedCsharpParameter(key, ctx.scope, ctx.indexes.scopeTree)) {
+    return (
+      isCsharpReservedTypeKeyword(source) ||
+      source === 'null' ||
+      ['<lambda>', '<range>', '<from-end>'].includes(source) ||
+      source.endsWith('*') ||
+      excludesCsharpPrimitiveConversion(via, tiers)
+    );
+  }
+  const target = typeAt(key, ctx.scope, ctx);
+  if (
+    !target ||
+    (target.type !== 'Enum' &&
+      !(target.type === 'Struct' && closedConversionOwner(key, ctx, tiers)))
+  )
+    return false;
+  if (
+    ['bool', 'string', 'object', 'null', '<lambda>', '<range>', '<from-end>'].includes(source) ||
+    source.endsWith('*')
+  )
+    return true;
+  if (!isCsharpReservedTypeKeyword(source))
+    return excludesCsharpPrimitiveConversion(via, tiers, target);
+  // Numeric constants equal to zero convert to every enum, including 0L and 0.0.
+  if (target.type === 'Struct' || ctx.operandBinding?.source === 'parameter-annotation')
+    return true;
+  return literal !== undefined && /^-?\d+$/u.test(literal) && BigInt(literal) !== 0n;
+}
+
+function atomAtUse(name: string, indexer: IndexOwner, ctx: Context): string | undefined {
   const parameter = indexer.owner.typeParameters?.findIndex((p) => p.name === name) ?? -1;
   if (parameter >= 0) return indexer.actuals?.[parameter];
   if (isCsharpReservedTypeKeyword(name)) return name;
-  // The next fold uses the container declaration's imports. Only reuse a concrete
-  // name there when it identifies the same type as in the indexer's signature.
-  const declared = typeAt(name, indexer.scope, ctx, indexer.member.declarationRange);
+  // A concrete type must denote the same symbol at the declaring class and the use.
+  const declared = typeAt(name, indexer.scope.id, ctx, indexer.owner.declarationRange);
   if (declared && declared.nodeId === typeAt(name, ctx.scope, ctx)?.nodeId) return name;
 }
 
@@ -130,7 +276,7 @@ export function declaredIndexerResult(
     return inner && `${inner}[]`;
   }
   const position = indexer.member.declarationRange;
-  const scope = indexer.scope;
+  const scope = indexer.scope.id;
   const anchored = indexAccessRoute(
     undefined,
     { inScope: scope, atRange: position },

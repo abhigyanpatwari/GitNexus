@@ -1,4 +1,4 @@
-import type { NameClaimResult } from 'gitnexus-shared';
+import type { NameClaimResult, ScopeId } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { extractElementTypeFromString } from '../../type-extractors/shared.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
@@ -8,6 +8,8 @@ import {
   declaredCsharpIndexer,
   declaredIndexerKey,
   declaredIndexerResult,
+  excludesCsharpPrimitiveConversion,
+  incompatibleCsharpDeclaredKey,
 } from './declared-indexers.js';
 
 // Other named types can define an implicit conversion to an array index.
@@ -25,9 +27,15 @@ function incompatibleCollectionKey(key: string, via: IndexRoute): boolean {
   if (!via.operand) return false;
   const [operand, literalValue] =
     via.operand.kind === 'literal' ? via.operand.value.split(':') : [via.operand.value];
-  if (!isCsharpReservedTypeKeyword(key) || key === 'object' || key === operand) return false;
+  if (key === operand) return false;
+  const tiers = (scope: ScopeId) => namespaceTiers(via, scope);
+  if (!isCsharpReservedTypeKeyword(key)) return incompatibleCsharpDeclaredKey(key, via, tiers);
+  if (operand.endsWith('*')) return true;
+  if (key === 'object') return false;
+  if (operand === '<lambda>') return true;
+  if (operand === '<from-end>') return key !== 'int';
   if (operand === 'null') return key !== 'string';
-  if (!isCsharpReservedTypeKeyword(operand)) return false;
+  if (!isCsharpReservedTypeKeyword(operand)) return excludesCsharpPrimitiveConversion(via, tiers);
   const parameter = via.declarationContext?.operandBinding?.source === 'parameter-annotation';
   return (
     key === 'bool' ||
@@ -41,6 +49,10 @@ function incompatibleCollectionKey(key: string, via: IndexRoute): boolean {
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
 const GENERIC_NAMESPACE = 'System.Collections.Generic';
+const FRAMEWORK_SPANS = new Set(['Span', 'ReadOnlySpan']);
+function frameworkNamespace(name: string): string {
+  return FRAMEWORK_SPANS.has(name) ? 'System' : GENERIC_NAMESPACE;
+}
 const FRAMEWORK_LISTS = new Set(['List', 'IList', 'IReadOnlyList']);
 const FRAMEWORK_DICTIONARIES = new Set(['Dictionary', 'IDictionary', 'IReadOnlyDictionary']);
 
@@ -63,10 +75,10 @@ function localCollection(claim: NameClaimResult): boolean {
   );
 }
 
-function namespaceTiers(via: IndexRoute) {
+function namespaceTiers(via: IndexRoute, scope = via.declarationContext?.scope) {
   const context = via.declarationContext;
-  if (!context) return;
-  const { scope, indexes } = context;
+  if (!context || !scope) return;
+  const { indexes } = context;
   const lookup = indexes.namespaceLookupTiersByScope;
   const owner = [scope, ...indexes.scopeTree.getAncestors(scope)].find((id) => lookup?.has(id));
   if (owner) return lookup?.get(owner);
@@ -76,6 +88,7 @@ function namespaceTiers(via: IndexRoute) {
  * A nearer namespace import may supply its own collection, even from an
  * unindexed assembly. A same-named type from a sibling namespace is invisible. */
 function importsFrameworkCollection(name: string, via: IndexRoute): boolean {
+  const namespace = frameworkNamespace(name);
   const context = via.declarationContext;
   if (!context || via.hasDeclaration?.(name, localCollection)) return false;
   const { indexes } = context;
@@ -84,7 +97,7 @@ function importsFrameworkCollection(name: string, via: IndexRoute): boolean {
   const enclosing = tiers[0]?.[0] ?? '';
   for (const tier of tiers) {
     if (tier.some((ns) => indexes.namespaceFqnBindings.get(ns)?.has(name))) return false;
-    if (tier.includes(GENERIC_NAMESPACE)) return !hasSourceCollection(name, via, enclosing);
+    if (tier.includes(namespace)) return !hasSourceCollection(name, via, enclosing);
     if (tier.some((ns) => ns !== '' && ns !== enclosing && !enclosing.startsWith(ns + '.')))
       return false;
   }
@@ -92,10 +105,11 @@ function importsFrameworkCollection(name: string, via: IndexRoute): boolean {
 }
 
 function hasSourceCollection(name: string, via: IndexRoute, enclosing: string): boolean {
-  const namespaces = new Set([GENERIC_NAMESPACE]);
+  const namespace = frameworkNamespace(name);
+  const namespaces = new Set([namespace]);
   const parts = enclosing.split('.').filter(Boolean);
   while (parts.length) {
-    namespaces.add(`${parts.join('.')}.${GENERIC_NAMESPACE}`);
+    namespaces.add(`${parts.join('.')}.${namespace}`);
     parts.pop();
   }
   const bindings = via.declarationContext?.indexes.namespaceFqnBindings;
@@ -118,7 +132,7 @@ function isFrameworkCollection(type: string, names: ReadonlySet<string>, via: In
   const name = spelling.split('.').at(-1);
   if (!names.has(name)) return false;
   if (spelling === name) return !absolute && importsFrameworkCollection(name, via);
-  if (spelling !== GENERIC_NAMESPACE + '.' + name) return false;
+  if (spelling !== frameworkNamespace(name) + '.' + name) return false;
   const enclosing = absolute ? '' : (namespaceTiers(via)?.[0]?.[0] ?? '');
   if (hasSourceCollection(name, via, enclosing)) return false;
   return absolute || !via.hasDeclaration?.('System', shadowsNamespace);
@@ -144,25 +158,14 @@ function isFrameworkCollection(type: string, names: ReadonlySet<string>, via: In
  *  Returns undefined if the type name doesn't match or the argument
  *  list isn't exactly two top-level args. */
 function extractDictionaryArgs(rawName: string): { key: string; value: string } | undefined {
-  const match = rawName.match(
-    /^(?:[A-Za-z_][A-Za-z0-9_.]*\.)?(?:Dictionary|IDictionary|IReadOnlyDictionary|SortedDictionary|ConcurrentDictionary|ImmutableDictionary)<(.+)>$/,
-  );
-  if (match === null) return undefined;
-  const inner = match[1]!;
-  // Split on the top-level comma (tolerate nested `<...>`).
-  let depth = 0;
-  let commaIdx = -1;
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i];
-    if (ch === '<') depth++;
-    else if (ch === '>') depth--;
-    else if (ch === ',' && depth === 0) {
-      commaIdx = i;
-      break;
-    }
-  }
-  if (commaIdx === -1) return undefined;
-  return { key: inner.slice(0, commaIdx).trim(), value: inner.slice(commaIdx + 1).trim() };
+  if (
+    !/^(?:[A-Za-z_][A-Za-z0-9_.]*\.)?(?:Dictionary|IDictionary|IReadOnlyDictionary|SortedDictionary|ConcurrentDictionary|ImmutableDictionary)</u.test(
+      rawName,
+    )
+  )
+    return;
+  const args = typeApplicationArguments(rawName);
+  if (args?.length === 2) return { key: args[0], value: args[1] };
 }
 
 function frameworkName(spelling: string, via: IndexRoute): string | undefined {
@@ -171,6 +174,10 @@ function frameworkName(spelling: string, via: IndexRoute): string | undefined {
     .replace(/^global::/u, '')
     .split('.')
     .at(-1);
+  if (FRAMEWORK_SPANS.has(name))
+    return isFrameworkCollection(spelling, FRAMEWORK_SPANS, via)
+      ? `global::System.${name}`
+      : undefined;
   const family = FRAMEWORK_LISTS.has(name) ? FRAMEWORK_LISTS : FRAMEWORK_DICTIONARIES;
   if (isFrameworkCollection(spelling, family, via)) return `global::${GENERIC_NAMESPACE}.${name}`;
 }
@@ -178,16 +185,42 @@ function frameworkName(spelling: string, via: IndexRoute): string | undefined {
 function declaredElement(container: string, via: IndexRoute): string | null | undefined {
   if (!via.operand || !via.declarationContext || container.endsWith('[]')) return;
   if (frameworkName(container, via)) return;
-  const indexer = declaredCsharpIndexer(container, via, namespaceTiers(via));
-  if (!indexer) return;
-  const key = declaredIndexerKey(indexer, via.declarationContext);
-  if (!key) return;
-  if (incompatibleCollectionKey(key, via)) {
-    via.rejectOperand?.();
-    return null;
+  for (const indexer of declaredCsharpIndexer(container, via, (scope) =>
+    namespaceTiers(via, scope),
+  )) {
+    if (!indexer) {
+      via.rejectOperand?.();
+      return null;
+    }
+    const key = declaredIndexerKey(indexer, via.declarationContext);
+    if (!key) return;
+    if (via.operand.value.split(':', 1)[0] === key)
+      return declaredIndexerResult(indexer, via.declarationContext, frameworkName);
+    if (!incompatibleCollectionKey(key, via)) return;
   }
-  if (via.operand.value.split(':', 1)[0] === key)
-    return declaredIndexerResult(indexer, via.declarationContext, frameworkName);
+}
+
+function rejectsFrameworkKey(key: string | undefined, via: IndexRoute): boolean {
+  const operand = via.operand?.value;
+  // Unlike the sequence pattern, a dictionary takes its declared key for ^ and ranges.
+  if (
+    key &&
+    (operand === '<range>' || operand === '<from-end>') &&
+    key !== 'object' &&
+    isCsharpReservedTypeKeyword(key)
+  )
+    return true;
+  return incompatibleCollectionKey(key ?? 'int', via);
+}
+
+function incompatibleArrayKey(operand: string | undefined, via: IndexRoute): boolean {
+  if (!operand) return false;
+  return (
+    NON_INTEGRAL_ARRAY_INDEX_TYPES.has(operand) ||
+    operand === '<lambda>' ||
+    operand.endsWith('*') ||
+    excludesCsharpPrimitiveConversion(via, (scope) => namespaceTiers(via, scope))
+  );
 }
 
 function indexedElement(
@@ -197,16 +230,18 @@ function indexedElement(
 ): string | undefined {
   const type = container.replace(/^global::/u, '');
   const args = extractDictionaryArgs(type);
-  const collections = args ? FRAMEWORK_DICTIONARIES : FRAMEWORK_LISTS;
-  if (
-    incompatibleCollectionKey(args?.key ?? 'int', via) &&
-    isFrameworkCollection(container, collections, via)
-  )
-    return via.rejectOperand?.();
-  if (args) return args.value;
+  const framework = frameworkName(container, via);
   const operand = via.operand?.value;
-  if (operand && type.endsWith('[]') && NON_INTEGRAL_ARRAY_INDEX_TYPES.has(operand))
-    return via.rejectOperand?.();
+  if (framework && !args && operand === '<range>') {
+    // List<T> and the framework spans return a slice; the list interfaces have no Slice.
+    return framework.endsWith('.List') || framework.endsWith('Span')
+      ? container
+      : via.rejectOperand?.();
+  }
+  if (framework && rejectsFrameworkKey(args?.key, via)) return via.rejectOperand?.();
+  if (args) return args.value;
+  if (operand === '<range>' && type.endsWith('[]')) return container;
+  if (type.endsWith('[]') && incompatibleArrayKey(operand, via)) return via.rejectOperand?.();
   return nestedArray ?? extractElementTypeFromString(container);
 }
 
@@ -222,8 +257,7 @@ export function validateCsharpIndexElement(
   if (declared !== undefined) return declared ?? undefined;
   const type = container.replace(/^global::/u, '');
   const args = extractDictionaryArgs(type);
-  if (!isFrameworkCollection(container, args ? FRAMEWORK_DICTIONARIES : FRAMEWORK_LISTS, via))
-    return;
+  if (!frameworkName(container, via)) return;
   return indexedElement(container, via, args?.value ?? typeApplicationArguments(type)?.[0]);
 }
 
