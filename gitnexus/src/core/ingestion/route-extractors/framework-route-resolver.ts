@@ -8,7 +8,7 @@ import type {
   ResolvedFrameworkRoutes,
 } from './framework-route-types.js';
 
-const VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'all']);
+const VERBS = new Set(['get', 'head', 'post', 'put', 'delete', 'patch', 'all']);
 const MAX_RESOLUTION_DEPTH = 128;
 const MAX_RESOLUTION_STEPS = 10_000;
 type Value =

@@ -35,7 +35,7 @@ const FUNCTION_TYPES = [
   'generator_function',
   'generator_function_declaration',
 ];
-const METHODS = new Set(['get', 'post', 'put', 'delete', 'patch', 'all', 'route', 'use']);
+const METHODS = new Set(['get', 'head', 'post', 'put', 'delete', 'patch', 'all', 'route', 'use']);
 const children = (node: Node | null | undefined): Node[] =>
   node?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
 const args = (node: Node): Node[] => children(node.childForFieldName('arguments'));

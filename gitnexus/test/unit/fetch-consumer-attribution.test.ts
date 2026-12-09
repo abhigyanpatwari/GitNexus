@@ -227,4 +227,57 @@ describe('FETCHES consumer attribution (#3644)', () => {
       'Route:/api/any',
     ]);
   });
+
+  it('preserves Express HEAD->GET fallback unless an explicit HEAD route exists (#4576)', () => {
+    const routes = new Map([
+      ['/headable', ['GET /headable']],
+      ['/explicit', ['GET /explicit', 'HEAD /explicit']],
+      ['/non-express', ['GET /non-express']],
+    ]);
+    const headFallback = new Set(['GET /headable', 'GET /explicit']);
+
+    const graph = createKnowledgeGraph();
+    processNextjsFetchRoutes(
+      graph,
+      [
+        { ...site(3, 'src/h1.ts', '/headable'), httpMethod: 'HEAD' },
+        { ...site(3, 'src/h2.ts', '/explicit'), httpMethod: 'HEAD' },
+        { ...site(3, 'src/h3.ts', '/non-express'), httpMethod: 'HEAD' },
+      ],
+      routes,
+      undefined,
+      undefined,
+      headFallback,
+    );
+
+    const byFile = (file: string) =>
+      [...graph.iterRelationships()]
+        .filter((r) => r.sourceId === `File:${file}`)
+        .map((r) => r.targetId);
+
+    expect(byFile('src/h1.ts')).toEqual(['Route:GET /headable']);
+    expect(byFile('src/h2.ts')).toEqual(['Route:HEAD /explicit']);
+    expect(byFile('src/h3.ts')).toEqual([]);
+  });
+
+  it('filters by HTTP method before URL specificity ranking when verb is known (#4576)', () => {
+    const items = new Map([
+      ['/items/old', ['GET /items/old']],
+      ['/items/new', ['POST /items/new']],
+    ]);
+
+    const getGraph = createKnowledgeGraph();
+    processNextjsFetchRoutes(
+      getGraph,
+      [{ ...site(3, 'src/get-item.ts', '/items/[param]'), httpMethod: 'GET' }],
+      items,
+    );
+    expect([...getGraph.iterRelationships()].map((r) => r.targetId)).toEqual([
+      'Route:GET /items/old',
+    ]);
+
+    const unknownGraph = createKnowledgeGraph();
+    processNextjsFetchRoutes(unknownGraph, [site(3, 'src/dyn-item.ts', '/items/[param]')], items);
+    expect([...unknownGraph.iterRelationships()]).toEqual([]);
+  });
 });

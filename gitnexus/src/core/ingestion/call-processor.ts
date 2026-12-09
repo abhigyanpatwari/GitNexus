@@ -904,15 +904,18 @@ const matchSpecificity = (fetchURL: string, routeURL: string): number => {
 export const matchFetchRouteKeys = (
   normalized: string,
   routeUrlToKeys: Map<string, string[]>,
+  selectKeys?: (routeKeys: string[]) => string[],
 ): string[] | undefined => {
   let best: string[] | undefined;
   let bestScore = -1;
   let tied = false;
   for (const [routeURL, routeKeys] of routeUrlToKeys) {
     if (!routeMatches(normalized, routeURL)) continue;
+    const selected = selectKeys ? selectKeys(routeKeys) : routeKeys;
+    if (selected.length === 0) continue;
     const score = matchSpecificity(normalized, routeURL);
     tied = score === bestScore || (tied && score < bestScore);
-    if (score > bestScore) [best, bestScore] = [routeKeys, score];
+    if (score > bestScore) [best, bestScore] = [selected, score];
   }
   return tied ? undefined : best;
 };
@@ -929,14 +932,31 @@ function routeKeyMethod(routeKey: string, mounts?: MountedFetchRoutes): string |
   return space > 0 ? normalizeRouteMethod(routeKey.slice(0, space)) : undefined;
 }
 
-function ordinaryRouteMethodMatches(
+function ordinaryKeys(keys: string[], mounts?: MountedFetchRoutes): string[] {
+  return mounts ? keys.filter((key) => !mounts.methods.has(key) || mounts.ordinary.has(key)) : keys;
+}
+
+/**
+ * Filter candidate route keys at one URL by `callMethod`.
+ * When `callMethod` is `HEAD`, preserves framework GET fallback (keys in
+ * `headFallbackKeys`) unless an explicit `HEAD` route is present at that URL.
+ */
+function compatibleRouteKeys(
   callMethod: string | undefined,
-  routeKey: string,
+  candidateKeys: string[],
   mounts?: MountedFetchRoutes,
-): boolean {
-  if (callMethod === undefined) return true;
-  const routeMethod = routeKeyMethod(routeKey, mounts);
-  return !routeMethod || routeMethod === '*' || routeMethod === callMethod;
+  headFallbackKeys?: ReadonlySet<string>,
+): string[] {
+  if (callMethod === undefined) return candidateKeys;
+  const allowGetFallback =
+    callMethod === 'HEAD' &&
+    Boolean(headFallbackKeys?.size) &&
+    !candidateKeys.some((key) => routeKeyMethod(key, mounts) === 'HEAD');
+  return candidateKeys.filter((key) => {
+    const routeMethod = routeKeyMethod(key, mounts);
+    if (!routeMethod || routeMethod === '*' || routeMethod === callMethod) return true;
+    return allowGetFallback && routeMethod === 'GET' && Boolean(headFallbackKeys?.has(key));
+  });
 }
 
 /** A route match filters by request method when known, plus any relocated base. */
@@ -945,28 +965,42 @@ export function requestRouteKeys(
   normalized: string,
   served: Map<string, string[]>,
   mounts?: MountedFetchRoutes,
+  headFallbackKeys?: ReadonlySet<string>,
 ): string[] {
-  const servedKeys = matchFetchRouteKeys(normalized, served) ?? [];
-  if (!mounts) {
-    return servedKeys.filter((key) => ordinaryRouteMethodMatches(call.httpMethod, key));
-  }
-  const keys = new Set(
-    servedKeys.filter(
-      (key) =>
-        (!mounts.methods.has(key) || mounts.ordinary.has(key)) &&
-        ordinaryRouteMethodMatches(call.httpMethod, key, mounts),
-    ),
-  );
-  let relocated = servedKeys;
+  const servedKeys =
+    matchFetchRouteKeys(normalized, served, (keys) =>
+      compatibleRouteKeys(call.httpMethod, ordinaryKeys(keys, mounts), mounts, headFallbackKeys),
+    ) ?? [];
+  if (!mounts) return servedKeys;
+  const keys = new Set(servedKeys);
+  if (!call.httpMethod) return [...keys];
+
+  const selectMounted = (routeKeys: string[]) =>
+    compatibleRouteKeys(
+      call.httpMethod,
+      routeKeys.filter((key) => mounts.methods.has(key)),
+      mounts,
+      headFallbackKeys,
+    );
+  let relocated: string[];
   if (call.mountedFetchURL !== undefined) {
     const actual = call.mountedFetchURL && normalizeFetchURL(call.mountedFetchURL);
-    relocated = actual ? (matchFetchRouteKeys(actual, served) ?? []) : [];
-  } else if (call.hasOmittedBase) relocated = matchFetchRouteKeys(normalized, mounts.urls) ?? [];
-  for (const key of relocated) {
-    if (!mounts.methods.has(key)) continue;
-    const method = mounts.methods.get(key);
-    if (call.httpMethod && (!method || method === '*' || method === call.httpMethod)) keys.add(key);
+    relocated = actual ? (matchFetchRouteKeys(actual, served, selectMounted) ?? []) : [];
+  } else if (call.hasOmittedBase) {
+    relocated = matchFetchRouteKeys(normalized, mounts.urls, selectMounted) ?? [];
+  } else {
+    relocated = selectMounted(
+      matchFetchRouteKeys(normalized, served, (routeKeys) =>
+        compatibleRouteKeys(
+          call.httpMethod,
+          routeKeys.filter((key) => mounts.methods.has(key)),
+          mounts,
+          headFallbackKeys,
+        ),
+      ) ?? [],
+    );
   }
+  for (const key of relocated) keys.add(key);
   return [...keys];
 }
 
@@ -976,17 +1010,16 @@ function matchesOrdinaryRoute(
   normalized: string,
   served: Map<string, string[]>,
   mounts?: MountedFetchRoutes,
+  headFallbackKeys?: ReadonlySet<string>,
 ): boolean {
   for (const [url, keys] of served) {
+    if (!routeMatches(normalized, url)) continue;
     if (
-      routeMatches(normalized, url) &&
-      keys.some(
-        (key) =>
-          (!mounts?.methods.has(key) || mounts.ordinary.has(key)) &&
-          ordinaryRouteMethodMatches(callMethod, key, mounts),
-      )
-    )
+      compatibleRouteKeys(callMethod, ordinaryKeys(keys, mounts), mounts, headFallbackKeys).length >
+      0
+    ) {
       return true;
+    }
   }
   return false;
 }
@@ -997,10 +1030,11 @@ function matchesOrdinaryRoute(
  * consumer files and encodes them in the edge reason field.
  *
  * When a call's HTTP method is known (`GET`, `POST`, etc.), only routes with a
- * compatible verb (or verb-less/`*` routes) match; calls whose method cannot be
- * read from source keep URL-only matching (#4569). For relocated routes, the
- * provider supplies the request method and any known base so a new edge
- * identifies a compatible route.
+ * compatible verb (or verb-less/`*` routes, plus Express `GET` fallback for
+ * `HEAD` when no explicit `HEAD` handler exists) match; calls whose method
+ * cannot be read from source keep URL-only matching (#4569). For relocated
+ * routes, the provider supplies the request method and any known base so a new
+ * edge identifies a compatible route.
  *
  * The edge is file-level. Its reason also names the callables that hold the
  * request sites, one `|via:<id>` field each, under the same attribution as the
@@ -1016,6 +1050,7 @@ export const processNextjsFetchRoutes = (
   routeUrlToKeys: Map<string, string[]>, // routeURL → route node keys at that URL
   consumerContents?: Map<string, string>, // filePath → file content
   mounts?: MountedFetchRoutes,
+  headFallbackKeys?: ReadonlySet<string>,
 ) => {
   const keysByCall = new Map<ExtractedFetchCall, string[]>();
   // Pre-count how many route URLs each consumer file matches (for confidence
@@ -1025,9 +1060,12 @@ export const processNextjsFetchRoutes = (
   for (const call of fetchCalls) {
     const normalized = normalizeFetchURL(call.fetchURL);
     if (!normalized) continue;
-    const keys = requestRouteKeys(call, normalized, routeUrlToKeys, mounts);
+    const keys = requestRouteKeys(call, normalized, routeUrlToKeys, mounts, headFallbackKeys);
     keysByCall.set(call, keys);
-    if (keys.length || matchesOrdinaryRoute(call.httpMethod, normalized, routeUrlToKeys, mounts))
+    if (
+      keys.length ||
+      matchesOrdinaryRoute(call.httpMethod, normalized, routeUrlToKeys, mounts, headFallbackKeys)
+    )
       routeCountByFile.set(call.filePath, (routeCountByFile.get(call.filePath) ?? 0) + 1);
   }
 

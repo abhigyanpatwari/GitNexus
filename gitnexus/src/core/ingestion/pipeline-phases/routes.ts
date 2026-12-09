@@ -190,11 +190,15 @@ function linkOtherMountOwners(
   }
 }
 
+/** Express GET handlers implicitly serve HEAD unless an explicit HEAD handler exists. */
+const EXPRESS_GET_ROUTE_SOURCES = new Set(['decorator-express.get', 'decorator-router.get']);
+
 /** Route node key → files whose calls pass a URL that links to that route. */
 function filesByRouteKey(
   calls: readonly ExtractedFetchCall[],
   routeUrlToKeys: Map<string, string[]>,
   mounts?: MountedFetchRoutes,
+  headFallbackKeys?: ReadonlySet<string>,
 ): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>();
   // Cache identical request evidence across call sites.
@@ -212,7 +216,9 @@ function filesByRouteKey(
       const normalized = normalizeFetchURL(call.fetchURL);
       routeKeysByUrl.set(
         key,
-        normalized ? requestRouteKeys(call, normalized, routeUrlToKeys, mounts) : undefined,
+        normalized
+          ? requestRouteKeys(call, normalized, routeUrlToKeys, mounts, headFallbackKeys)
+          : undefined,
       );
     }
     for (const routeKey of routeKeysByUrl.get(key) ?? []) {
@@ -235,10 +241,11 @@ function markUnverifiedConsumers(
   provenCalls: readonly ExtractedFetchCall[],
   unprovenCalls: readonly ExtractedFetchCall[],
   mounts?: MountedFetchRoutes,
+  headFallbackKeys?: ReadonlySet<string>,
 ): void {
-  const unproven = filesByRouteKey(unprovenCalls, routeUrlToKeys, mounts);
+  const unproven = filesByRouteKey(unprovenCalls, routeUrlToKeys, mounts, headFallbackKeys);
   if (unproven.size === 0) return;
-  const proven = filesByRouteKey(provenCalls, routeUrlToKeys, mounts);
+  const proven = filesByRouteKey(provenCalls, routeUrlToKeys, mounts, headFallbackKeys);
   for (const [routeKey, files] of unproven) {
     const route = graph.getNode(generateId('Route', routeKey));
     if (!route) continue;
@@ -743,10 +750,14 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
     // url → [route node keys at that url] (one per verb). A verb-less fetch()
     // consumer uses the ordinary URL-only behavior unless a route was relocated.
     const routeUrlToKeys = new Map<string, string[]>();
+    const headFallbackKeys = new Set<string>();
     for (const [routeKey, entry] of routeRegistry) {
       const existing = routeUrlToKeys.get(entry.url);
       if (existing) existing.push(routeKey);
       else routeUrlToKeys.set(entry.url, [routeKey]);
+      if (entry.method === 'GET' && EXPRESS_GET_ROUTE_SOURCES.has(entry.source)) {
+        headFallbackKeys.add(routeKey);
+      }
     }
     const mounts = mountedFetchRoutes(
       routeRegistry,
@@ -755,14 +766,28 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
       mountedRouteCollisions,
     );
     if (unprovenCalls.length > 0) {
-      markUnverifiedConsumers(ctx.graph, routeUrlToKeys, allFetchCalls, unprovenCalls, mounts);
+      markUnverifiedConsumers(
+        ctx.graph,
+        routeUrlToKeys,
+        allFetchCalls,
+        unprovenCalls,
+        mounts,
+        headFallbackKeys,
+      );
     }
 
     if (routeRegistry.size > 0 && allFetchCalls.length > 0) {
       const consumerPaths = [...new Set(allFetchCalls.map((c) => c.filePath))];
       const consumerContents = await readFileContents(ctx.repoPath, consumerPaths);
 
-      processNextjsFetchRoutes(ctx.graph, allFetchCalls, routeUrlToKeys, consumerContents, mounts);
+      processNextjsFetchRoutes(
+        ctx.graph,
+        allFetchCalls,
+        routeUrlToKeys,
+        consumerContents,
+        mounts,
+        headFallbackKeys,
+      );
       if (isDev) {
         logger.info(
           `🔗 Processed ${allFetchCalls.length} fetch() calls against ${routeRegistry.size} routes`,
