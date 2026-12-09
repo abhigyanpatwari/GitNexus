@@ -15,6 +15,7 @@ export interface IndexProperty {
 }
 export interface IndexSignature {
   key?: IndexKeyType;
+  enumKeys?: readonly string[];
   value?: string;
   namedProperties?: IndexProperty[];
   /** Declarations in separately written module or namespace bodies may merge. */
@@ -131,7 +132,22 @@ export function recordIndexSignature(
   return facts;
 }
 
-const signatureDeclarations = new Set(['TypeAlias', 'Interface', 'Class']);
+export function recordEnumIndexKeys(
+  node: SyntaxNode,
+  values: readonly [string, string | number][],
+  facts?: IndexSignatures,
+): IndexSignatures | undefined {
+  const members = node.childForFieldName('body')?.namedChildren.filter((child) => !child.isExtra);
+  if (!members?.length || members.length !== values.length) return facts;
+  facts ??= {};
+  facts[`${node.startPosition.row + 1}:${node.startPosition.column}`] = {
+    enumKeys: values.map(([, value]) => String(value)),
+    mergeRegion: enclosingMergeRegion(node),
+  };
+  return facts;
+}
+
+const signatureDeclarations = new Set(['TypeAlias', 'Interface', 'Class', 'Enum']);
 
 function declaredSignatures(file: ParsedFile): DeclaredSignature[] {
   const facts = declarationScope(file.captureSideChannel)?.indexSignatures;
@@ -142,7 +158,7 @@ function declaredSignatures(file: ParsedFile): DeclaredSignature[] {
       const at = def.declarationRange;
       if (!at || !signatureDeclarations.has(def.type)) continue;
       const fact = facts[`${at.startLine}:${at.startCol}`];
-      if (fact && (fact.key || fact.namedProperties))
+      if (fact && (fact.key || fact.namedProperties || fact.enumKeys))
         declarations.push({ ...fact, def, scope: scope.id });
     }
   }

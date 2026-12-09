@@ -80,40 +80,76 @@ function topLevelValues(root: SyntaxNode): Map<string, ValueFact | undefined> {
   return out;
 }
 
-/** A straight return in a module-level function can use an immutable outer value.
- * Any local declaration, destructured parameter or conditional keeps the use open. */
-function directFunctionModule(subscript: SyntaxNode, name: string): SyntaxNode | undefined {
-  let access = subscript;
-  while (
-    [
-      'member_expression',
-      'call_expression',
-      'subscript_expression',
-      'parenthesized_expression',
-    ].includes(access.parent?.type ?? '')
-  ) {
-    if (access.parent.firstNamedChild?.id !== access.id) return;
-    access = access.parent;
-  }
-  const ret = access.parent;
-  const body = ret?.parent;
-  const fn = body?.parent;
-  if (
-    ret?.type !== 'return_statement' ||
-    body?.type !== 'statement_block' ||
-    fn?.type !== 'function_declaration'
-  )
-    return;
-  if (body.namedChildren.some((statement) => !statement.isExtra && statement.id !== ret.id)) return;
+const LEADING_PATH = new Set([
+  'member_expression',
+  'call_expression',
+  'subscript_expression',
+  'parenthesized_expression',
+  'return_statement',
+]);
+
+function safeSibling(statement: SyntaxNode, name: string): boolean {
+  if (statement.isExtra) return true;
+  if (statement.type !== 'lexical_declaration' || statement.firstChild?.type !== 'const')
+    return false;
+  return statement.namedChildren.every((decl) => {
+    const id = decl.childForFieldName('name'),
+      value = decl.childForFieldName('value');
+    return (
+      id?.type === 'identifier' &&
+      canonicalTypeScriptName(id.text) !== name &&
+      (value?.type === 'identifier' || constantValue(value) !== undefined)
+    );
+  });
+}
+
+function hasParameter(fn: SyntaxNode, name: string): boolean {
+  const single = fn.childForFieldName('parameter');
+  if (single?.type === 'identifier' && canonicalTypeScriptName(single.text) === name) return true;
   const parameters = fn.childForFieldName('parameters');
-  if (
+  return (
     parameters
       ?.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern'])
-      .some((id) => canonicalTypeScriptName(id.text) === name)
-  )
-    return;
-  const statement = fn.parent?.type === 'export_statement' ? fn.parent : fn;
-  return statement.parent?.type === 'program' ? statement.parent : undefined;
+      .some((id) => canonicalTypeScriptName(id.text) === name) === true
+  );
+}
+
+function outerAccess(child: SyntaxNode, parent: SyntaxNode, name: string): boolean {
+  if (LEADING_PATH.has(parent.type)) return parent.firstNamedChild?.id === child.id;
+  if (parent.type === 'statement_block')
+    return parent.namedChildren.every(
+      (statement) => statement.id === child.id || safeSibling(statement, name),
+    );
+  return (
+    parent.type === 'arrow_function' &&
+    parent.childForFieldName('body')?.id === child.id &&
+    !hasParameter(parent, name)
+  );
+}
+
+/** An immutable module value remains visible through an immediately invoked closure
+ * or a block of simple declarations unless a parameter or a local shadows it. */
+function directFunctionModule(subscript: SyntaxNode, name: string): SyntaxNode | undefined {
+  for (
+    let child = subscript, parent = child.parent;
+    parent;
+    child = parent, parent = parent.parent
+  ) {
+    if (parent.type === 'function_declaration' && !hasParameter(parent, name)) {
+      const statement = parent.parent?.type === 'export_statement' ? parent.parent : parent;
+      if (statement.parent?.type === 'program') return statement.parent;
+    }
+    if (!outerAccess(child, parent, name)) return;
+  }
+}
+
+function enumMemberToken(node: SyntaxNode): string | undefined {
+  if (node.type !== 'member_expression') return;
+  const owner = node.childForFieldName('object'),
+    member = node.childForFieldName('property');
+  if (owner?.type !== 'identifier' || member?.type !== 'property_identifier') return;
+  const names = [owner, member].map((id) => canonicalTypeScriptName(id.text));
+  if (names.every((n) => /^[$a-zA-Z_][$\w]{0,62}$/.test(n))) return '<enum>.' + names.join('.');
 }
 
 export function tsDeclaredIndexValue(
@@ -121,6 +157,9 @@ export function tsDeclaredIndexValue(
   subscript: SyntaxNode,
   facts: TsIndexValueFacts,
 ): string | undefined {
+  if (node.type === 'member_expression') return enumMemberToken(node);
+  const unary = node.type === 'unary_expression' && ['+', '-'].includes(node.firstChild?.type);
+  if (unary) node = node.childForFieldName('argument') ?? node;
   const invoked = node.type === 'call_expression';
   const constructed = node.type === 'new_expression';
   const id = node.childForFieldName('function') ?? node.childForFieldName('constructor') ?? node;
@@ -130,6 +169,7 @@ export function tsDeclaredIndexValue(
   if (!root) return;
   facts.declarations ??= topLevelValues(root);
   const fact = facts.declarations.get(name);
+  if (unary) return fact?.value === 'number' ? 'number' : undefined;
   if (constructed) return fact?.instance;
   if (invoked) return fact?.result;
   return fact?.value;

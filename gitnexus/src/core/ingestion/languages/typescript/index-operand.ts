@@ -11,6 +11,7 @@ import {
   numericLiteralValue,
   signedNumericLiteral,
 } from './identifiers.js';
+import { enumArgument } from './enum-arguments.js';
 import { tsDeclaredIndexValue, type TsIndexValueFacts } from './index-values.js';
 import { allowsImplicitIndex, projectAugmentsArray } from './global-declarations.js';
 import {
@@ -395,6 +396,36 @@ function namedElement(
   return via.rejectOperand?.();
 }
 
+function resolveEnumOperand(via: IndexRoute): IndexRoute {
+  const key = via.operand?.value;
+  const ctx = via.declarationContext;
+  if (!key?.startsWith('<enum>.') || !ctx) return via;
+  const member = enumArgument(key.slice(7), ctx.useSite.inScope, ctx.indexes, ctx.useSite.atRange);
+  if (!member) return via;
+  const value = literalStringKey(String(member.value));
+  return value ? { ...via, operand: { kind: 'literal', value } } : via;
+}
+
+function enumRecordKeys(container: string, via: IndexRoute): readonly string[] | undefined {
+  if (!via.declarationContext || !container.startsWith('Record<') || via.hasDeclaration?.('Record'))
+    return;
+  const key = typeApplicationArguments(container)?.[0];
+  return key ? boundIndexSignature(key, via.declarationContext)?.enumKeys : undefined;
+}
+
+function rejectsEnumRecordKey(
+  container: string,
+  via: IndexRoute,
+  token: string | undefined,
+  operand: OperandType,
+): boolean {
+  const keys = enumRecordKeys(container, via);
+  if (!keys) return false;
+  if (token?.startsWith('p:') || token?.startsWith('h:'))
+    return !keys.some((key) => propertyToken(key) === token);
+  return operand === 'symbol' || operand === 'property-key';
+}
+
 function tsOperandType(value: string, via: IndexRoute): OperandType | undefined {
   if (value === '<global>.symbol') return via.hasDeclaration?.('Symbol') ? undefined : 'symbol';
   return operandType(value) ?? parameterIndexType(via);
@@ -408,11 +439,12 @@ function checkedTsElement(
   if (via.kind !== 'index' || !via.operand) return previous;
   if (via.operand.value === '<global>.undefined')
     return via.hasDeclaration?.('undefined') ? previous : via.rejectOperand?.();
-  const operand = tsOperandType(via.operand.value, via);
+  const resolved = resolveEnumOperand(via);
+  const operand = tsOperandType(resolved.operand?.value ?? via.operand.value, resolved);
   if (operand === 'invalid') return via.rejectOperand?.();
   const context = via.declarationContext;
   if (!operand || !context) return previous;
-  return selectedTsElement(container, via, previous, context, operand);
+  return selectedTsElement(container, resolved, previous, context, operand);
 }
 
 function selectedTsElement(
@@ -427,6 +459,8 @@ function selectedTsElement(
   const signature = boundIndexSignature(name, context);
   const key = signature?.key ?? builtinKey(container, name, via);
   const token = exactProperty(via.operand);
+  if (rejectsEnumRecordKey(container, via, token, operand))
+    return namedElement(container, name, via, token, previous);
   const member = mayNameProperty(signature?.namedProperties, via.operand, token);
   if (member === 'unknown') return previous;
   if (member && signature) return signatureElement(signature, container, context, member.value);

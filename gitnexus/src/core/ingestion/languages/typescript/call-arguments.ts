@@ -283,10 +283,10 @@ export function indexTsCallArguments(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
 ): void {
+  for (const file of files) indexEnumArguments(file, indexes);
   const families = indexOverloadFamilies(files, indexes);
   if (!families.methodOwners.size && !families.functionNames.size) return;
   for (const file of files) {
-    indexEnumArguments(file, indexes);
     const argumentFacts = declarationScope(file.captureSideChannel)?.callArguments;
     const assignments = file.callResultAssignmentSites ?? [];
     if (!file.callableFlowSites?.length && !assignments.length && !argumentFacts) continue;

@@ -28,7 +28,11 @@
 
 import { recordCommonJsModuleKind, recordConditionalEsmExports } from './module-kind.js';
 import { enumConstants, type EnumValues } from './enum-arguments.js';
-import { recordIndexSignature, type IndexSignatures } from './index-signatures.js';
+import {
+  recordEnumIndexKeys,
+  recordIndexSignature,
+  type IndexSignatures,
+} from './index-signatures.js';
 import { createTsIndexOperandClassifier } from './index-operand.js';
 import { argumentEvidence, callRangeKey, type CallEvidence } from './argument-evidence.js';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
@@ -783,6 +787,7 @@ export function emitTsScopeCaptures(
     const enumeration = groupedNodes['@declaration.enum'];
     if (enumeration) {
       const values = enumConstants(enumeration);
+      indexSignatures = recordEnumIndexKeys(enumeration, values, indexSignatures);
       if (values.length) {
         enumValues ??= {};
         enumValues[`${enumeration.startPosition.row + 1}:${enumeration.startPosition.column}`] =
