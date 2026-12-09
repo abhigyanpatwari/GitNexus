@@ -218,6 +218,33 @@ describe('analyzeCommand .gitnexusrc wiring (#243)', () => {
     expect(runFullAnalysisMock).not.toHaveBeenCalled();
   });
 
+  it('passes the deferred legacy vector-only budget to core analysis', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    const host = await import('../../src/core/analysis-host-resources.js');
+    const mayEmbed = vi.spyOn(host, 'analysisMayEmbed').mockResolvedValueOnce(true);
+    try {
+      await analyzeCommand(dir, { indexOnly: true, deferEmbeddings: true, force: true });
+      expect(runFullAnalysisMock).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          resources: expect.objectContaining({
+            embedding: expect.objectContaining({
+              vectorPoolBytes: expect.any(Number),
+              modelBytes: 0,
+              queueBytes: 0,
+            }),
+          }),
+        }),
+        expect.any(Object),
+      );
+      expect(
+        runFullAnalysisMock.mock.calls[0][1].resources.embedding.vectorPoolBytes,
+      ).toBeGreaterThan(0);
+    } finally {
+      mayEmbed.mockRestore();
+    }
+  });
+
   it('auto-detects the default branch when neither CLI nor config set it', async () => {
     // No .gitnexusrc on disk.
     getDefaultBranchMock.mockReturnValue('trunk');

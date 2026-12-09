@@ -1594,6 +1594,7 @@ const analyzeCommandImpl = async (
         dropEmbeddings: options.dropEmbeddings,
         branch: cliOptions?.branch,
       }),
+      deferEmbeddings: options.deferEmbeddings,
       supervisorBytes,
     });
     // The two child phases retain the same frontend and heap reservation.

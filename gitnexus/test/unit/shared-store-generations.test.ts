@@ -292,6 +292,17 @@ describe('shared-store logical generations', () => {
     }
   });
 
+  it('declines a previously selected vector after the live graph records a node-limit skip', async () => {
+    const meta = readyVectors();
+    await saveMeta(slot, {
+      ...meta,
+      embeddingSkipped: { reason: 'node-limit', nodeCount: 42, nodeLimit: 1 },
+    });
+    const open = vi.fn(async () => {});
+    await expect(pinDeferredVector(slot, meta, open)).resolves.toBeUndefined();
+    expect(open).not.toHaveBeenCalled();
+  });
+
   it('rechecks the artifact on a read-only mount when the graph stays the same', async () => {
     const meta = readyVectors();
     await saveMeta(slot, meta);

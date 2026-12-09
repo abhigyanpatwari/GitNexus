@@ -24,10 +24,10 @@ export interface AnalysisResourceRequest {
   preferredWorkers?: number;
   /** Resume/sync can admit embeddings without reserving parser workers. */
   includeParsing?: boolean;
-  /** False when this invocation will not embed anything: the vector pool,
-   * model and embedding queues are not charged, and the embedding phase
-   * reports no reservation. Defaults to true. */
+  /** Whether this invocation may generate embeddings. Defaults to true. */
   includeEmbeddings?: boolean;
+  /** Legacy vector export needs native pools without a model or input queue. */
+  includeVectorExport?: boolean;
   /** False when the parser pool cannot enforce a worker's own heap cap (V8's
    * flags are frozen, or the heap flags read do not explain the main heap);
    * every worker then inherits the main heap and is charged for it. Defaults
@@ -150,10 +150,10 @@ export function resolveAnalysisResourceBudget(
       : integer(request.graphPoolBytes, 'graph pool bytes', MIN_GRAPH_POOL_BYTES);
   // Zero is the native engine's unbounded override, never a bounded allocation.
   const graphPoolMb = Math.ceil(graphPoolBytes / MIB);
-  // A run without embeddings never opens the vector pool, loads a model or
-  // queues embedding input, so charging those reservations would reject an
-  // explicit budget that fits the phases this invocation actually runs.
+  // Legacy export needs the same native vector pool but never loads the
+  // model or queues embedding inputs.
   const includeEmbeddings = request.includeEmbeddings !== false;
+  const includeVectorPool = includeEmbeddings || request.includeVectorExport === true;
   // Automatic sizing must stay unchanged: the 4096 MiB ceiling keeps the
   // default pool fixed on large hosts and preserves the existing admission
   // decision. Only an explicit --resource-budget lets the HNSW buffer pool
@@ -161,7 +161,7 @@ export function resolveAnalysisResourceBudget(
   // more embedding capacity.
   const scaledVectorPoolMb = Math.floor(totalMb / 8);
   const sizedVectorPoolMb = automatic ? Math.min(4096, scaledVectorPoolMb) : scaledVectorPoolMb;
-  const vectorPoolMb = includeEmbeddings ? Math.max(VECTOR_POOL_MB, sizedVectorPoolMb) : 0;
+  const vectorPoolMb = includeVectorPool ? Math.max(VECTOR_POOL_MB, sizedVectorPoolMb) : 0;
   const modelMb = includeEmbeddings ? integer(request.modelMemoryMb, 'model reservation', 0) : 0;
   if (modelMb > 0 && modelMb < 512)
     throw new Error(
@@ -275,9 +275,8 @@ export function resolveAnalysisResourceBudget(
       `Parser workers do not fit resource budget ${totalMb} MiB; reduce workers or explicit heap reservations`,
     );
   }
-  // The embedding phase shares the main heap but only runs when this
-  // invocation may embed; otherwise it reserves nothing.
-  const embeddingReservedMb = includeEmbeddings ? mainHeapMb + embeddingFixedMb : 0;
+  // Both embedding generation and legacy export share the main heap.
+  const embeddingReservedMb = includeVectorPool ? mainHeapMb + embeddingFixedMb : 0;
   return Object.freeze({
     totalBytes,
     automatic,

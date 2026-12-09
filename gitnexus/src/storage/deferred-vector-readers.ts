@@ -58,6 +58,7 @@ export async function vectorReadIsCurrent(slot: string, meta: RepoMeta): Promise
     (live.vectorGeneration.artifactIdentity ?? live.vectorGeneration.identity) ===
       (meta.vectorGeneration.artifactIdentity ?? meta.vectorGeneration.identity) &&
     !live.embeddingDeferred &&
+    !live.embeddingSkipped &&
     !live.incrementalInProgress &&
     !(await branchIsRetiring(slot)),
   );

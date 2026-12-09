@@ -55,6 +55,23 @@ it('reserves local model capacity only for invocations that may embed', () => {
   expect(resolveHostAnalysisResources({ includeEmbeddings: true }).embedding.modelBytes).toBe(0);
 });
 
+it('reserves native export capacity without model or queue for a deferred legacy graph', async () => {
+  mocks.loadMeta.mockResolvedValue({ stats: { embeddings: 0 } });
+  const includeEmbeddings = await analysisMayEmbed('/repo', { deferEmbeddings: true, force: true });
+  const budget = resolveHostAnalysisResources({ includeEmbeddings, deferEmbeddings: true });
+  expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(0);
+  expect(budget.embedding.modelBytes).toBe(0);
+  expect(budget.embedding.queueBytes).toBe(0);
+  expect(budget.embedding.reservedBytes).toBeGreaterThan(0);
+  mocks.loadMeta.mockResolvedValue(null);
+  const fresh = resolveHostAnalysisResources({
+    includeEmbeddings: await analysisMayEmbed('/repo', { deferEmbeddings: true }),
+    deferEmbeddings: true,
+  });
+  expect(fresh.embedding.vectorPoolBytes).toBe(0);
+  expect(fresh.embedding.reservedBytes).toBe(0);
+});
+
 it("charges each worker the main heap when this process's flags leave its cap unenforced", () => {
   const request = { includeEmbeddings: false, mainHeapMb: 4096 };
   const capped = resolveHostAnalysisResources(request);
