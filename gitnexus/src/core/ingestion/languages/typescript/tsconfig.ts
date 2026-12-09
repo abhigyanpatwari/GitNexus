@@ -412,8 +412,9 @@ function* nodeModulesChain(fromDir: string): Generator<string> {
 
 /**
  * The first spelling of `base` that is a readable file. Every spelling looked at
- * is recorded in `tried`, and so is the real path of the file found: a package
- * linked from `node_modules` is a file of this repository under another name.
+ * is recorded in `tried`, and so is the real path of the file found, or the one
+ * a missing spelling would have: a package linked from `node_modules` is a file
+ * of this repository under another name.
  */
 async function firstReadableConfig(base: string, tried: Set<string>): Promise<string | null> {
   for (const candidate of [base, `${base}.json`, path.join(base, 'tsconfig.json')]) {
@@ -424,10 +425,23 @@ async function firstReadableConfig(base: string, tried: Set<string>): Promise<st
       tried.add(await fs.realpath(candidate));
       return candidate;
     } catch {
-      // try the next spelling
+      // Not there (yet, or any more): the file a link would lead to is the
+      // repository file whose creation or deletion changes this resolution.
+      tried.add(await realPathBelowMissingTail(candidate));
     }
   }
   return null;
+}
+
+/** `target` with its existing part resolved through links and the missing tail appended. */
+async function realPathBelowMissingTail(target: string): Promise<string> {
+  try {
+    return await fs.realpath(target);
+  } catch {
+    const parent = path.dirname(target);
+    if (parent === target) return target;
+    return path.join(await realPathBelowMissingTail(parent), path.basename(target));
+  }
 }
 
 /** The paths inside the repository that its scan can see: no `node_modules`, nothing outside. */
