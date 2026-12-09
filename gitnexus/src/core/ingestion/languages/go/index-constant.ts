@@ -1,4 +1,4 @@
-import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { parseSourceSafe, ParseTimeoutError } from '../../../tree-sitter/safe-parse.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -16,10 +16,15 @@ interface SourceFacts {
   readonly constraints: Map<string, string>;
   readonly plainStructs: Set<string>;
 }
+interface DeclaredMethod {
+  readonly def: SymbolDefinition;
+  readonly scope: ScopeId;
+}
+type PackageMethods = Map<string, Map<string, DeclaredMethod>>;
 interface SourceConstants extends SourceFiles {
   byFile: Map<string, SourceFacts | undefined>;
   parsedFiles: readonly ParsedFile[];
-  methods?: ReadonlyMap<string, ReadonlySet<string>>;
+  methods?: PackageMethods;
 }
 const sources = new WeakMap<ScopeResolutionIndexes['scopeTree'], SourceConstants>();
 type GoTree = ReturnType<ReturnType<typeof getGoParser>['parse']>;
@@ -140,26 +145,27 @@ function packagePrefix(filePath: string, data: SourceFiles): string | undefined 
   if (pkg) return goPackageDir(filePath) + '/' + pkg + ':';
 }
 /** Methods on defined scalars and arrays have lexical self bindings, just like struct methods. */
-function addGoFileMethods(file: ParsedFile, prefix: string, all: Map<string, Set<string>>): void {
+function addGoFileMethods(file: ParsedFile, prefix: string, all: PackageMethods): void {
   for (const scope of file.scopes) {
     if (scope.kind !== 'Function') continue;
     const method = scope.ownedDefs.find((def) => def.type === 'Method');
-    const name = method?.qualifiedName?.split('.').pop();
-    if (!name) continue;
+    const name = method?.qualifiedName?.split('.').at(-1);
+    if (!method || !name) continue;
     const receiver = Array.from(scope.typeBindings.values()).find(
       (ref) => ref.source === 'self',
     )?.rawName;
     if (!receiver) continue;
     const key = prefix + receiver.replace(/^\*/, '').split('[', 1)[0].trim();
-    const names = all.get(key) ?? new Set<string>();
-    names.add('*' + name);
-    if (!receiver.startsWith('*')) names.add(name);
-    all.set(key, names);
+    const methods = all.get(key) ?? new Map<string, DeclaredMethod>();
+    const binding = { def: method, scope: scope.id };
+    methods.set('*' + name, binding);
+    if (!receiver.startsWith('*')) methods.set(name, binding);
+    all.set(key, methods);
   }
 }
 
-function declaredGoMethods(data: SourceConstants): ReadonlyMap<string, ReadonlySet<string>> {
-  const all = new Map<string, Set<string>>();
+function declaredGoMethods(data: SourceConstants): PackageMethods {
+  const all: PackageMethods = new Map();
   for (const file of data.parsedFiles) {
     const prefix = packagePrefix(file.filePath, data);
     if (!prefix) continue;
@@ -168,18 +174,28 @@ function declaredGoMethods(data: SourceConstants): ReadonlyMap<string, ReadonlyS
   return all;
 }
 
+export function goReceiverMethod(
+  def: SymbolDefinition,
+  name: string,
+  pointer: boolean,
+  indexes: ScopeResolutionIndexes,
+): DeclaredMethod | false | undefined {
+  const data = sources.get(indexes.scopeTree);
+  if (!data || !def.qualifiedName) return;
+  const prefix = packagePrefix(def.filePath, data);
+  if (!prefix) return;
+  data.methods ??= declaredGoMethods(data);
+  return data.methods.get(prefix + def.qualifiedName)?.get((pointer ? '*' : '') + name) ?? false;
+}
+
 export function goReceiverHasMethod(
   def: SymbolDefinition,
   name: string,
   pointer: boolean,
   indexes: ScopeResolutionIndexes,
 ): boolean | undefined {
-  const data = sources.get(indexes.scopeTree);
-  if (!data || !def.qualifiedName) return;
-  const prefix = packagePrefix(def.filePath, data);
-  if (!prefix) return;
-  data.methods ??= declaredGoMethods(data);
-  return data.methods.get(prefix + def.qualifiedName)?.has((pointer ? '*' : '') + name) ?? false;
+  const method = goReceiverMethod(def, name, pointer, indexes);
+  return method === undefined ? undefined : !!method;
 }
 
 export function integerLiteral(text: string): bigint {

@@ -9,8 +9,6 @@ import {
   goElementType,
   goIndexType,
   goIndexParameter,
-  goMissingRequiredMethod,
-  goInterfaceNeedsMethod,
   shadowsGoIndexValue,
   type GoIndexType,
 } from './index-scalar.js';
@@ -21,6 +19,7 @@ import {
   writtenGoType,
 } from './index-expression.js';
 import { goConstantNode, integerLiteral, runeValue } from './index-constant.js';
+import { goInterfaceNeedsMethod, goMissingRequiredMethod } from './index-methods.js';
 import { compatibleGoTypes } from './index-structure.js';
 
 type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;

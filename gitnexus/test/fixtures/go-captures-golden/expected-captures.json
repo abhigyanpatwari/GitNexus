@@ -275,6 +275,10 @@
     "captureGroups": 16,
     "digest": "b2ab0936ab28e22d0333119838c929ec6e3d460cc0be8d27aa4d178b9f6452d3"
   },
+  "go-method-map-key/main.go": {
+    "captureGroups": 268,
+    "digest": "939005eff6343d20ad896dea542e6a52c1f1088186731dbe861ec18b35ef1400"
+  },
   "go-mixed-chain/cmd/main.go": {
     "captureGroups": 22,
     "digest": "0fdbc2fc96771670b1d96c73194701d6a8e6f78516e90f00598a5bc291e45a07"

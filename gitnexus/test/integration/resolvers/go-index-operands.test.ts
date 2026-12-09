@@ -330,3 +330,41 @@ it('checks structural map operands and symbolic array bounds on calls and method
     expect.soft(declined.has(line), name).toBe(true);
   }
 });
+
+it('checks the signatures required by a Go map interface key', async () => {
+  const repo = path.join(FIXTURES, 'go-method-map-key');
+  const source = await readFile(path.join(repo, 'main.go'), 'utf8');
+  const graph = await runPipelineFromRepo(repo, () => {}, { skipGraphPhases: true });
+  const calls = getRelationships(graph, 'CALLS');
+  const reads = getRelationships(graph, 'ACCESSES');
+  const expected = [
+    'Accepted',
+    'AcceptedAlias',
+    'AcceptedEmbedded',
+    'AcceptedEquivalent',
+    'AcceptedError',
+    'AcceptedInline',
+    'AcceptedWider',
+  ];
+  for (const edges of [calls, reads]) {
+    const actual = edges
+      .filter(({ rel }) => rel.targetId === 'Method:main.go:Item.Store#0')
+      .map(({ source }) => source)
+      .sort(compareCodeUnits);
+    expect.soft(actual).toEqual(expected);
+  }
+  const rejected = new Set(
+    (graph.resolutionOutcomes ?? [])
+      .filter(
+        (site) =>
+          site.kind === 'suppressed' &&
+          site.reason === 'receiver-unresolved' &&
+          site.name === 'Store' &&
+          site.siteKind === 'call',
+      )
+      .map((site) => site.range.startLine),
+  );
+  for (const [index, line] of source.split('\n').entries()) {
+    if (line.startsWith('func Bad')) expect.soft(rejected.has(index + 1), line).toBe(true);
+  }
+});

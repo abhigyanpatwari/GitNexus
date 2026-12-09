@@ -7,8 +7,6 @@ import {
   evaluateGoArrayLength,
   goConstantInitializer,
   goParameterConstraint,
-  goStructHasNoEmbedding,
-  goReceiverHasMethod,
 } from './index-constant.js';
 import { goStructure, type GoStructure, type GoTypeSite } from './index-structure.js';
 
@@ -39,7 +37,12 @@ function predeclaredScalar(name: string, identity?: string): GoScalar | undefine
 function predeclaredIndexType(name: string, identity?: string): GoIndexType | undefined {
   if (name === 'any') return { kind: 'interface', needsMethod: false, identity };
   if (name === 'error')
-    return { kind: 'interface', needsMethod: true, methods: ['Error'], identity: identity ?? name };
+    return {
+      kind: 'interface',
+      needsMethod: true,
+      methods: [{ name: 'Error', parameterCount: 0, returnType: 'string' }],
+      identity: identity ?? name,
+    };
   return predeclaredScalar(name, identity);
 }
 
@@ -190,26 +193,6 @@ export function goElementType(shape: GoStructure, via: IndexRoute): GoIndexType 
   return resolveGoIndexType(shape.element, shape.site, via.declarationContext.indexes);
 }
 
-/** Named types cannot acquire promoted methods unless their struct embeds a type. */
-export function goMissingRequiredMethod(
-  key: GoStructure,
-  operand: GoIndexType,
-  via: IndexRoute,
-): boolean {
-  const indexes = via.declarationContext?.indexes;
-  if (!indexes || !key.methods?.length) return false;
-  const pointer = operand.kind === 'pointer';
-  const base = pointer ? goElementType(operand, via) : operand;
-  if (!base?.declaration) return false;
-  const def = base.declaration;
-  if (
-    base.kind === 'interface' ||
-    (base.kind === 'struct' && !goStructHasNoEmbedding(def, indexes))
-  )
-    return false;
-  return key.methods.some((name) => goReceiverHasMethod(def, name, pointer, indexes) === false);
-}
-
 export interface GoParameter {
   readonly id: string;
   /** Empty for the unrestricted or comparable type set. */
@@ -239,24 +222,6 @@ export function goIndexParameter(
   const scalars = terms.map((term) => predeclaredScalar(term));
   if (scalars.every((scalar) => scalar !== undefined))
     return { id: goTypeDeclarationKey(def), terms: scalars.map((scalar) => scalar.base) };
-}
-
-/** Include methods promoted from embedded interfaces in the declaring scope. */
-export function goInterfaceNeedsMethod(key: GoStructure, via: IndexRoute): boolean {
-  const pending = [key];
-  const seen = new Set<string>();
-  // The list grows while it is read: an embedded interface is visited after the ones before it.
-  for (const next of pending) {
-    if (next.needsMethod) return true;
-    for (const element of next.embedded ?? []) {
-      const marker = `${next.site?.scope}:${next.site?.position?.startLine}:${next.site?.position?.startCol}:${element}`;
-      if (seen.has(marker)) continue;
-      seen.add(marker);
-      const base = goElementType({ ...next, element }, via);
-      if (base?.kind === 'interface') pending.push(base);
-    }
-  }
-  return false;
 }
 
 /** true, false and nil can be redeclared; only a name visible at the subscript changes the literal. */

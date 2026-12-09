@@ -1,5 +1,6 @@
 import type { ScopeId, SourcePosition, SymbolDefinition } from 'gitnexus-shared';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { computeGoDeclarationArity, type GoArityMetadata } from './arity-metadata.js';
 import { getGoParser } from './query.js';
 import { evaluateGoArrayLength } from './index-constant.js';
 import { matchingGoDelimiter } from './generic-type-parameters.js';
@@ -8,6 +9,10 @@ import type { GoIndexType } from './index-scalar.js';
 export interface GoTypeSite {
   readonly scope: ScopeId;
   readonly position?: SourcePosition;
+}
+
+export interface GoInterfaceMethod extends GoArityMetadata {
+  readonly name: string;
 }
 
 export interface GoStructure {
@@ -23,7 +28,7 @@ export interface GoStructure {
   readonly identity?: string;
   readonly site?: GoTypeSite;
   readonly declaration?: SymbolDefinition;
-  readonly methods?: readonly string[];
+  readonly methods?: readonly GoInterfaceMethod[];
   readonly size?: string;
   readonly element?: string;
   readonly direction?: 'send' | 'receive' | 'both';
@@ -54,9 +59,10 @@ function interfaceStructure(name: string): GoStructure {
   return {
     kind: 'interface',
     needsMethod: members.some((member) => member.type === 'method_elem'),
-    methods: members.flatMap((member) =>
-      member.type === 'method_elem' ? [member.childForFieldName('name')?.text ?? ''] : [],
-    ),
+    methods: members.flatMap((member) => {
+      const method = member.type === 'method_elem' && member.childForFieldName('name');
+      return method ? [{ name: method.text, ...computeGoDeclarationArity(member) }] : [];
+    }),
     embedded,
   };
 }
