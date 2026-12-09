@@ -991,3 +991,64 @@ class Child2 extends Base2 { public function m(): string { return __METHOD__; } 
     expect(targets('callBoth')).toEqual([]);
   });
 });
+
+// php 8.6: `$this->name()` in a trait method runs in the class that uses the trait,
+// so it reaches that class's private and protected methods: `(new C)->go()` runs
+// `C::secret`. With several users the call goes where each user's class sends it:
+// `(new Lacks)->goLacking()` is "Call to undefined method Lacks::secretOnce()",
+// `A3::goBoth` and `B3::goBoth` run different `name` methods, and `X4` and `Y4`
+// both inherit `Parent4::inherited`.
+describe('PHP `$this` calls written in a trait', () => {
+  const result = useFixture('php-trait-this-calls', {
+    'src/This.php': `<?php
+namespace App;
+
+trait Go {
+    public function go(): string { return $this->secret(); }
+    public function goProtected(): string { return $this->guarded(); }
+    public function goPublic(): string { return $this->shown(); }
+}
+class C {
+    use Go;
+    private function secret(): string { return __METHOD__; }
+    protected function guarded(): string { return __METHOD__; }
+    public function shown(): string { return __METHOD__; }
+}
+
+trait Lacking { public function goLacking(): string { return $this->secretOnce(); } }
+class Has { use Lacking; private function secretOnce(): string { return __METHOD__; } }
+class Lacks { use Lacking; }
+
+trait Both { public function goBoth(): string { return $this->name(); } }
+class A3 { use Both; public function name(): string { return __METHOD__; } }
+class B3 { use Both; public function name(): string { return __METHOD__; } }
+
+class Parent4 { public function inherited(): string { return __METHOD__; } }
+trait Same { public function goSame(): string { return $this->inherited(); } }
+class X4 extends Parent4 { use Same; }
+class Y4 extends Parent4 { use Same; }
+
+class Unrelated { private function hidden(): string { return __METHOD__; } }
+trait Foreign { public function goForeign(): string { return $this->hidden(); } }
+class Plain { use Foreign; }
+`,
+  });
+
+  const targets = (caller: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.rel.targetId.startsWith('Method:'))
+      .map((c) => c.rel.targetId);
+
+  it.each([
+    ['go', 'C.secret'],
+    ['goProtected', 'C.guarded'],
+    ['goPublic', 'C.shown'],
+    ['goSame', 'Parent4.inherited'],
+  ])('%s reaches %s', (caller, target) => {
+    expect(targets(caller)).toEqual([`Method:src/This.php:${target}#0`]);
+  });
+
+  it.each(['goLacking', 'goBoth', 'goForeign'])('%s has no single target, as in php', (caller) => {
+    expect(targets(caller)).toEqual([]);
+  });
+});

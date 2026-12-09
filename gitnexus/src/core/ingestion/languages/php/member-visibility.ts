@@ -47,31 +47,41 @@ function reachableFrom(
  * a parent. A trait's methods run in the scope of the class that uses it, so a
  * call written in a trait must be reachable from every class the index knows
  * to use that trait: one that is not would fail at run time, and a receiver
- * with several possible classes is not linked either.
+ * with several possible classes is not linked either. `scopeClassId` names the
+ * class the call runs in when the caller already picked one of those.
  */
 export function phpMemberIsAccessible(
   member: SymbolDefinition,
   ownerId: string,
   inScope: ScopeId,
   indexes: ScopeResolutionIndexes,
+  scopeClassId?: string,
 ): boolean {
   if (!member.restrictedVisibility) return true;
-  const caller = findEnclosingClassDef(inScope, indexes, { stopAtUnnamedClass: true });
-  if (!caller) return false;
-  if (caller.nodeId === ownerId) return true;
-  return runScopes(caller, indexes).every((id) => reachableFrom(id, member, ownerId, indexes));
+  const scopes = scopeClassId === undefined ? callScopes(inScope, indexes) : [scopeClassId];
+  return scopes.length > 0 && scopes.every((id) => reachableFrom(id, member, ownerId, indexes));
+}
+
+/** The classes known to use `traitId`, directly or through other traits. */
+export function phpUsingClasses(
+  traitId: string,
+  indexes: ScopeResolutionIndexes,
+): readonly SymbolDefinition[] {
+  return phpTraitUsers(indexes.methodDispatch.mroByOwnerDefId, traitId)
+    .map((id) => indexes.defs.get(id))
+    .filter((def): def is SymbolDefinition => def !== undefined && def.type !== 'Trait');
 }
 
 /**
- * The classes in whose scope code written in `caller` runs: the class itself, or
- * for a trait every class the index knows to use it (the trait alone when none).
+ * The classes in whose scope code written in `inScope` runs: the enclosing
+ * class, or for a trait every class the index knows to use it (the trait alone
+ * when none). Empty outside any class.
  */
-function runScopes(caller: SymbolDefinition, indexes: ScopeResolutionIndexes): readonly string[] {
-  if (caller.type !== 'Trait') return [caller.nodeId];
-  const users = phpTraitUsers(indexes.methodDispatch.mroByOwnerDefId, caller.nodeId).filter(
-    (id) => indexes.defs.get(id)?.type !== 'Trait',
-  );
-  return users.length > 0 ? users : [caller.nodeId];
+function callScopes(inScope: ScopeId, indexes: ScopeResolutionIndexes): readonly string[] {
+  const caller = findEnclosingClassDef(inScope, indexes, { stopAtUnnamedClass: true });
+  if (!caller) return [];
+  const users = caller.type === 'Trait' ? phpUsingClasses(caller.nodeId, indexes) : [];
+  return users.length > 0 ? users.map((user) => user.nodeId) : [caller.nodeId];
 }
 
 /**
@@ -89,11 +99,10 @@ export function phpCallerPrivateOwners(
   receiverOwnerId: string,
   inScope: ScopeId,
   indexes: ScopeResolutionIndexes,
+  scopeClassId?: string,
 ): { readonly owners: readonly string[]; readonly depends: boolean } {
-  const caller = findEnclosingClassDef(inScope, indexes, { stopAtUnnamedClass: true });
-  const perScope = caller
-    ? runScopes(caller, indexes).map((id) => ownersInScope(receiverOwnerId, id, indexes))
-    : [];
+  const scopes = scopeClassId === undefined ? callScopes(inScope, indexes) : [scopeClassId];
+  const perScope = scopes.map((id) => ownersInScope(receiverOwnerId, id, indexes));
   return {
     owners: [...new Set(perScope.flat())],
     depends: perScope.some((owners) => owners.join() !== perScope[0].join()),

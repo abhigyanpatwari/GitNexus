@@ -20,7 +20,11 @@
  */
 
 import { indexPhpFluentArguments } from './fluent-arguments.js';
-import { phpCallerPrivateOwners, phpMemberIsAccessible } from './member-visibility.js';
+import {
+  phpCallerPrivateOwners,
+  phpMemberIsAccessible,
+  phpUsingClasses,
+} from './member-visibility.js';
 import { collectTransitiveTraits, rememberDirectTraitUse } from './trait-use.js';
 import {
   EdgeConfidence,
@@ -371,12 +375,13 @@ function resolvePhpMemberAt(
   site: ReferenceSite,
   indexes: ScopeResolutionIndexes,
   excludeMember?: (member: SymbolDefinition) => boolean,
+  scopeClassId?: string,
 ): ReceiverMemberResolution | undefined {
   if (!candidates.length) return undefined;
   const permitted = candidates.filter(
     (candidate) =>
       !excludeMember?.(candidate) &&
-      phpMemberIsAccessible(candidate, ownerId, site.inScope, indexes),
+      phpMemberIsAccessible(candidate, ownerId, site.inScope, indexes, scopeClassId),
   );
   if (permitted.length === 0) return { kind: 'inapplicable', candidateIds: [] };
   const compatible =
@@ -388,36 +393,86 @@ function resolvePhpMemberAt(
     : { kind: 'ambiguous', candidateIds: compatible.map((def) => def.nodeId) };
 }
 
+type ResolveAt = (ownerId: string, privateOnly: boolean) => ReceiverMemberResolution | undefined;
+
+/** A private method of the class the call is written in outranks the receiver's own. */
+function resolveCallerPrivate(
+  callerOwners: ReturnType<typeof phpCallerPrivateOwners>,
+  resolveAt: ResolveAt,
+): ReceiverMemberResolution | undefined {
+  for (const ownerId of callerOwners.owners) {
+    const found = resolveAt(ownerId, true);
+    // A trait used by classes that disagree binds to a different method in each.
+    if (found) return callerOwners.depends ? { kind: 'ambiguous', candidateIds: [] } : found;
+  }
+  return undefined;
+}
+
+function resolvePhpReceiverMember(
+  owner: SymbolDefinition,
+  name: string,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  excludeMember?: (member: SymbolDefinition) => boolean,
+  scopeClassId?: string,
+): ReceiverMemberResolution | undefined {
+  if (!['call', 'read', 'write'].includes(site.kind)) return undefined;
+  const members = site.kind === 'call' ? model.methods : model.fields;
+  const resolveAt: ResolveAt = (ownerId, privateOnly) =>
+    resolvePhpMemberAt(
+      members
+        .lookupAllByOwner(ownerId, name)
+        .filter((candidate) => !privateOnly || candidate.restrictedVisibility === 'private'),
+      ownerId,
+      site,
+      indexes,
+      excludeMember,
+      scopeClassId,
+    );
+  const callerOwners = phpCallerPrivateOwners(owner.nodeId, site.inScope, indexes, scopeClassId);
+  const privateFirst = resolveCallerPrivate(callerOwners, resolveAt);
+  if (privateFirst) return privateFirst;
+  for (const ownerId of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
+    const found = resolveAt(ownerId, false);
+    if (found) return found;
+  }
+  return owner.type === 'Trait'
+    ? resolveOnTraitUsers(owner, name, site, indexes, model, excludeMember)
+    : { kind: 'ambiguous', candidateIds: [] };
+}
+
+/**
+ * A member a trait names on `$this` without declaring it belongs to the classes
+ * that use the trait, each running the call in its own scope. The call resolves
+ * when every class the index knows to use the trait resolves it to the same
+ * definition; a class that lacks the member (php fails there at run time) or a
+ * different one leaves it ambiguous, as for any receiver with several classes.
+ */
+function resolveOnTraitUsers(
+  trait: SymbolDefinition,
+  name: string,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  excludeMember?: (member: SymbolDefinition) => boolean,
+): ReceiverMemberResolution {
+  const found = phpUsingClasses(trait.nodeId, indexes).map((user) =>
+    resolvePhpReceiverMember(user, name, site, indexes, model, excludeMember, user.nodeId),
+  );
+  const first = found[0];
+  if (first?.kind !== 'resolved') return { kind: 'ambiguous', candidateIds: [] };
+  const agree = found.every(
+    (result) => result?.kind === 'resolved' && result.definition.nodeId === first.definition.nodeId,
+  );
+  return agree ? first : { kind: 'ambiguous', candidateIds: [] };
+}
+
 const phpScopeResolver: ScopeResolver = {
   // PHP has separate method and property namespaces. A same-spelled
   // method must never satisfy `$object->property`, or vice versa.
   receiverMemberLookupCoversAllCalls: true,
-  resolveReceiverMember(owner, name, site, indexes, model, excludeMember) {
-    if (!['call', 'read', 'write'].includes(site.kind)) return undefined;
-    const members = site.kind === 'call' ? model.methods : model.fields;
-    const resolveAt = (ownerId: string, privateOnly: boolean) =>
-      resolvePhpMemberAt(
-        members
-          .lookupAllByOwner(ownerId, name)
-          .filter((candidate) => !privateOnly || candidate.restrictedVisibility === 'private'),
-        ownerId,
-        site,
-        indexes,
-        excludeMember,
-      );
-    // A private method of the class the call is written in outranks the receiver's own.
-    const callerOwners = phpCallerPrivateOwners(owner.nodeId, site.inScope, indexes);
-    for (const ownerId of callerOwners.owners) {
-      const found = resolveAt(ownerId, true);
-      // A trait used by classes that disagree binds to a different method in each.
-      if (found) return callerOwners.depends ? { kind: 'ambiguous', candidateIds: [] } : found;
-    }
-    for (const ownerId of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
-      const found = resolveAt(ownerId, false);
-      if (found) return found;
-    }
-    return { kind: 'ambiguous', candidateIds: [] };
-  },
+  resolveReceiverMember: resolvePhpReceiverMember,
   language: SupportedLanguages.PHP,
   languageProvider: phpProvider,
   importEdgeReason: 'php-scope: use',
