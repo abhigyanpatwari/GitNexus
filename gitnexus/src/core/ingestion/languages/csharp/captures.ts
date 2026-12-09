@@ -16,7 +16,12 @@ import {
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
 import { splitUsingDirective } from './import-decomposer.js';
-import { captureMemberType, positionKey, type ArgumentValue } from './argument-evidence.js';
+import {
+  captureMemberType,
+  constantIntegerValue,
+  positionKey,
+  type ArgumentValue,
+} from './argument-evidence.js';
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
 import { renderCsharpHeritageType } from './heritage-type-shape.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
@@ -928,41 +933,42 @@ interface ScopeLocal {
   readonly value: SyntaxNode | null;
 }
 
+type LocalReference = Pick<ExtensionArgument, 'type' | 'storage' | 'integer'>;
+const UNKNOWN_LOCAL: LocalReference = { type: '', storage: 'unknown' };
+
+function localStorageEvidence(local: ScopeLocal, position: number): LocalReference {
+  if (!local.type || local.end > position) return UNKNOWN_LOCAL;
+  const type = local.type.type === 'ref_type' ? local.type.childForFieldName('type') : local.type;
+  const spelling =
+    type?.type === 'implicit_type' && local.value ? inferExpressionType(local.value) : type?.text;
+  const declared = typeof spelling === 'string' ? spelling : '';
+  const storage = local.value ? localStorage(local.type) : 'out-only';
+  const integer = storage === 'invalid' ? constantIntegerValue(declared, local.value) : undefined;
+  return { type: declared, storage, integer };
+}
+
+function callableStorageBoundary(node: SyntaxNode, name: string) {
+  if (parameterTypeOf(node.childForFieldName('parameters'), name) !== undefined) return 'stop';
+  if (shadowNames(node).has(name)) return 'shadowed';
+  return CAPTURING_SCOPE_TYPES.has(node.type) ? 'continue' : 'stop';
+}
+
 /** A local shadows an enclosing field even when its type or assignment state is unknown. */
-function localReferenceArgument(
-  identifier: SyntaxNode,
-): Pick<ExtensionArgument, 'type' | 'storage' | 'integer'> | undefined {
+function localReferenceArgument(identifier: SyntaxNode): LocalReference | undefined {
   const name = canonicalName(identifier.text);
   let child = identifier;
   for (let node = identifier.parent; node; child = node, node = node.parent) {
     if (node.type === 'block' || node.type === 'switch_section') {
       const local = scopeLocals(node).get(name);
-      if (!local) continue;
-      if (!local.type || local.end > identifier.startIndex) return { type: '', storage: 'unknown' };
-      const type =
-        local.type.type === 'ref_type' ? local.type.childForFieldName('type') : local.type;
-      const spelling =
-        type?.type === 'implicit_type' && local.value
-          ? inferExpressionType(local.value)
-          : type?.text;
-      const storage = local.value ? localStorage(local.type) : 'out-only';
-      return {
-        integer:
-          storage === 'invalid' && local.value?.type === 'integer_literal'
-            ? local.value.text
-            : undefined,
-        type: typeof spelling === 'string' ? spelling : '',
-        storage,
-      };
+      if (local) return localStorageEvidence(local, identifier.startIndex);
+      continue;
     }
     if (CALLABLE_SCOPE_TYPES.has(node.type)) {
-      if (parameterTypeOf(node.childForFieldName('parameters'), name) !== undefined) break;
-      if (shadowNames(node).has(name)) return { type: '', storage: 'unknown' };
-      if (!CAPTURING_SCOPE_TYPES.has(node.type)) break;
+      const boundary = callableStorageBoundary(node, name);
+      if (boundary === 'shadowed') return UNKNOWN_LOCAL;
+      if (boundary !== 'continue') break;
     } else if (statementVariableType(node, child, name, identifier.startIndex, 0) !== undefined) {
-      // Other lexical declarations (iteration variables, catch bindings, etc.)
-      // cannot borrow storage from a same-named field.
-      return { type: '', storage: 'unknown' };
+      return UNKNOWN_LOCAL;
     }
   }
   return undefined;
@@ -1017,9 +1023,9 @@ function declarationTypeOf(
   name: string,
   depth: number,
 ): ArgumentValue | undefined {
-  if (declaration === null || declaration.type !== 'variable_declaration') return undefined;
+  if (declaration?.type !== 'variable_declaration') return undefined;
   for (const declarator of declaration.namedChildren) {
-    if (declarator === null || declarator.type !== 'variable_declarator') continue;
+    if (declarator?.type !== 'variable_declarator') continue;
     const declared = declarator.childForFieldName('name');
     if (declared === null || canonicalName(declared.text) !== name) continue;
     const value = declarator.lastNamedChild;

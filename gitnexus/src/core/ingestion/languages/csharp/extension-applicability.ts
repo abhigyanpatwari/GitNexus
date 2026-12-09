@@ -6,20 +6,22 @@ import {
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import {
+  bindingStorage,
   scalarMemberOf,
   invocationTypeNames,
   valueTypeOf,
   invocationFacts,
-  bindingStorage,
   type ExtensionArgument,
   type ExtensionParameter,
   type ExtensionSignature,
 } from './extension-facts.js';
 
+import { invocationHierarchy } from './invocation-hierarchy.js';
+import { integerConstantValue } from './argument-evidence.js';
 import { arrayConversion } from './array-conversions.js';
-import { normalSpanArgument, paramsArrayElement } from './variadic-overloads.js';
 import { canConvertNumeric, isClosedPredefined } from './conversion-rank.js';
 import { hasBuiltinParameterIdentity, isNativeInteger } from './native-integers.js';
+import { normalSpanArgument, paramsArrayElement } from './variadic-overloads.js';
 
 const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
 const REAL_TARGETS = ['float', 'double', 'decimal'];
@@ -116,12 +118,9 @@ export function integerFits(arg: ExtensionArgument, target: string): Fit {
   const range = CONSTANT_RANGE.get(target);
   if (!range || (arg.type !== 'int' && !(arg.type === 'long' && target === 'ulong'))) return 'yes';
   if (!arg.integer) return 'unknown';
-  try {
-    const n = BigInt(arg.integer.replace(/[ul]+$/iu, '').replaceAll('_', ''));
-    return n >= range[0] && n <= range[1] ? 'yes' : 'no';
-  } catch {
-    return 'unknown';
-  }
+  const value = integerConstantValue(arg.integer);
+  if (value === undefined) return 'unknown';
+  return value >= range[0] && value <= range[1] ? 'yes' : 'no';
 }
 
 function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
@@ -133,7 +132,7 @@ function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
   if (arg.type === 'null' && (nullable || type.endsWith(']'))) return 'yes';
   if (
     target === 'object' &&
-    (PREDEFINED.has(arg.type) ||
+    (PREDEFINED.has(arg.type.replace(/\?$/u, '')) ||
       arg.type === 'object' ||
       arg.type === 'object?' ||
       arg.type === 'null')
@@ -153,6 +152,12 @@ function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
 }
 
 function derivesFrom(actual: SymbolDefinition, base: SymbolDefinition, ctx: CallContext): boolean {
+  if (base.type === 'Interface') {
+    return (
+      valueTypeOf(actual, ctx.scopes) !== 'ref' &&
+      invocationHierarchy(actual, ctx.scopes).owners.has(base.nodeId)
+    );
+  }
   return ctx.scopes.methodDispatch.mroFor(actual.nodeId).includes(base.nodeId);
 }
 
@@ -185,7 +190,9 @@ function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit
   if (!target) return 'unknown';
   if (arg.type === 'null') return nullFit(target, ctx.scopes);
   if (target.type === 'Enum' && arg.integer && arg.type === 'int') {
-    return BigInt(arg.integer.replaceAll('_', '')) === 0n ? 'yes' : 'no';
+    const value = integerConstantValue(arg.integer);
+    if (value === undefined) return 'unknown';
+    return value === 0n ? 'yes' : 'no';
   }
   if (!actual) return 'unknown'; // A user-defined conversion may exist.
   if (actual.nodeId === target.nodeId || derivesFrom(actual, target, ctx)) return 'yes';
@@ -198,25 +205,48 @@ function knownRefType(type: string): boolean {
   return PREDEFINED.has(element) || element === 'object';
 }
 
+function referenceArgumentFit(
+  arg: ExtensionArgument,
+  param: ExtensionParameter,
+  type: string,
+): Fit {
+  if (arg.mode !== param.mode || !arg.variable) return 'no';
+  if (arg.storage === 'invalid' || (arg.storage === 'readonly' && arg.mode !== 'in')) return 'no';
+  if (
+    !arg.storage ||
+    arg.storage === 'unknown' ||
+    (arg.storage === 'out-only' && arg.mode !== 'out')
+  )
+    return 'unknown';
+  // Equal simple names need not identify the same type in two files.
+  if (!knownRefType(arg.type) || !knownRefType(type)) return 'unknown';
+  return arg.type === type ? 'yes' : 'no';
+}
+
 function argumentFit(
   arg: ExtensionArgument,
   param: ExtensionParameter,
   type: string,
   ctx: CallContext,
 ): Fit {
-  if (arg.mode || param.mode === 'ref' || param.mode === 'out') {
-    if (arg.mode !== param.mode || !arg.variable) return 'no';
-    if (arg.storage === 'invalid' || (arg.storage === 'readonly' && arg.mode !== 'in')) return 'no';
-    if (
-      !arg.storage ||
-      arg.storage === 'unknown' ||
-      (arg.storage === 'out-only' && arg.mode !== 'out')
-    )
-      return 'unknown';
-    // Equal simple names need not identify the same type in two files.
-    if (!knownRefType(arg.type) || !knownRefType(type)) return 'unknown';
-    return arg.type === type ? 'yes' : 'no';
+  if (arg.mode || param.mode === 'ref' || param.mode === 'out')
+    return referenceArgumentFit(arg, param, type);
+  if (
+    arg.type === 'dynamic' &&
+    findClassBindingInScope(ctx.caller, arg.type, ctx.scopes, undefined, {
+      uniqueQualifiedNameFallback: false,
+    })
+  ) {
+    return nominalFit(arg, type, ctx);
   }
+  // Ordinary expression evidence proves that a contextual native cast denoted the builtin.
+  const target = type.replace(/\?$/u, '');
+  if (
+    arg.evidence?.builtinNative &&
+    canConvertNumeric(arg.type, target, false) &&
+    !isNativeInteger(target)
+  )
+    return 'yes';
   if (param.variadic && type === param.type && type.includes('Span')) {
     const span = spanTypeAt(type, ctx.declaration, ctx.scopes);
     if (span)

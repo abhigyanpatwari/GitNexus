@@ -21,14 +21,14 @@ import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload
 import { csharpArityCompatibility } from './arity.js';
 
 import {
+  bindingStorage,
   extensionArguments,
   extensionLookupTiers,
   methodAccessOf,
   hasInvocationEvent,
+  invocationTypeNames,
   signatureOf,
   valueTypeOf,
-  bindingStorage,
-  invocationTypeNames,
   type ExtensionArgument,
   type ExtensionSignature,
 } from './extension-facts.js';
@@ -48,6 +48,7 @@ import {
   isLiftedValueType,
   isClosedPredefined,
 } from './conversion-rank.js';
+import { ordinaryArgumentRefusal } from './ordinary-arguments.js';
 import { csharpVariadicOverloads } from './variadic-overloads.js';
 import { frameworkListRank, integerToken } from './conversion-shapes.js';
 import { hasBuiltinParameterIdentity, isNativeInteger } from './native-integers.js';
@@ -481,6 +482,30 @@ function rejectIntegerCall(
   };
 }
 
+function ordinaryMemberCall(
+  owner: SymbolDefinition,
+  name: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  const hierarchy = invocationHierarchy(owner, scopes);
+  const owners = hierarchy.levels.flat();
+  if (owners.some((part) => model.fields.lookupAllByOwner(part.nodeId, name).length))
+    return undefined;
+  const methods = owners.flatMap((part) => [
+    ...model.methods.lookupAllByOwner(part.nodeId, name),
+    ...model.methods.lookupAllByOwner(
+      part.nodeId,
+      name.startsWith('@') ? name.slice(1) : '@' + name,
+    ),
+  ]);
+  return (
+    ordinaryArgumentRefusal(owner, methods, site, scopes) ??
+    rejectIntegerCall(owner, name, site, scopes, model)
+  );
+}
+
 export function rejectCsharpUnqualifiedArguments(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
@@ -490,11 +515,47 @@ export function rejectCsharpUnqualifiedArguments(
   const owner = findEnclosingClassDef(site.inScope, scopes);
   const imported = owner && unqualifiedExtensionImport(owner, site, scopes, model);
   if (imported) return imported;
-  if (!site.argumentTypes?.length) return undefined;
-  const candidate = owner && rejectIntegerCall(owner, site.name, site, scopes, model);
+  const candidate = owner && ordinaryMemberCall(owner, site.name, site, scopes, model);
   if (!candidate) return undefined;
   const claim = lookupNameClaim(site.inScope, site.name, scopes);
   return claim.bindings.some((binding) => binding.def.type !== 'Method') ? undefined : candidate;
+}
+
+function staticMethodsOf(
+  part: SymbolDefinition,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+) {
+  if (model.fields.lookupAllByOwner(part.nodeId, name).length) return undefined;
+  const methods: SymbolDefinition[] = [];
+  for (const method of model.methods.lookupAllByOwner(part.nodeId, name)) {
+    const access = methodAccessOf(method, scopes);
+    if (!access?.isPublic) return undefined;
+    if (access.isStatic) methods.push(method);
+  }
+  return methods;
+}
+
+function importedStaticMethods(
+  imports: ReadonlySet<string>,
+  owner: SymbolDefinition,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+) {
+  const names = invocationTypeNames(scopes);
+  const methods: SymbolDefinition[] = [];
+  for (const path of imports) {
+    const parts = names?.lookup(owner, path);
+    if (!parts) return undefined;
+    for (const part of parts) {
+      const members = staticMethodsOf(part, name, scopes, model);
+      if (!members) return undefined;
+      methods.push(...members);
+    }
+  }
+  return methods;
 }
 
 /** A using static directive contributes extensions to receiver lookup only.
@@ -513,21 +574,8 @@ function unqualifiedExtensionImport(
   );
   if (!imports.size || lookupNameClaim(site.inScope, site.name, scopes).status !== 'absent')
     return undefined;
-  const names = invocationTypeNames(scopes);
-  const methods: SymbolDefinition[] = [];
-  for (const path of imports) {
-    const parts = names?.lookup(owner, path);
-    if (!parts) return undefined;
-    for (const part of parts) {
-      if (model.fields.lookupAllByOwner(part.nodeId, site.name).length) return undefined;
-      for (const method of model.methods.lookupAllByOwner(part.nodeId, site.name)) {
-        const access = methodAccessOf(method, scopes);
-        if (!access || !access.isPublic) return undefined;
-        if (access.isStatic) methods.push(method);
-      }
-    }
-  }
-  if (!methods.length) return undefined;
+  const methods = importedStaticMethods(imports, owner, site.name, scopes, model);
+  if (!methods?.length) return undefined;
   const hierarchy = invocationHierarchy(owner, scopes);
   if (hierarchy.incomplete) return undefined;
   for (const id of hierarchy.owners.keys()) {
@@ -683,8 +731,8 @@ function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): Recei
 }
 
 interface CallEvidence {
-  argumentShapes: ReferenceSite['argumentTypeClasses'];
   args: readonly ExtensionArgument[];
+  argumentShapes: ReferenceSite['argumentTypeClasses'];
   scope: ScopeId;
   path: string;
   owner: SymbolDefinition;
@@ -820,10 +868,10 @@ export function resolveCsharpExtensionMember(
   const receiver = site.explicitReceiver;
   if (!receiver) return undefined;
   if (!isInstanceReceiverCall(ownerDef, site, scopes))
-    return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
+    return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
   const candidates = extensionTable(scopes).get(memberName);
   if (!candidates && !hasInvocationEvent(scopes, memberName))
-    return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
+    return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
   const path = scopes.scopeTree.getScope(site.inScope)?.filePath;
   if (!path) return undefined;
   const args = extensionArguments(scopes, path, site);
@@ -840,9 +888,9 @@ export function resolveCsharpExtensionMember(
     acceptsMethod: (member) => acceptsInstanceCall(member, site, args),
   });
   if (ordinary === 'method-group')
-    return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
+    return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
   if (ordinary) return ordinary;
-  if (!candidates) return rejectIntegerCall(ownerDef, memberName, site, scopes, model);
+  if (!candidates) return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
   const ref = findReceiverTypeBinding(site.inScope, receiver.name, scopes);
   const spelling = ref?.declaredSpelling ?? ref?.rawName;
   // Some type bindings project a collection to its element for chain lookup.
@@ -852,8 +900,8 @@ export function resolveCsharpExtensionMember(
     if (written !== simpleName(ownerDef)) return undefined;
   }
   const call: CallEvidence = {
-    argumentShapes: site.argumentTypeClasses,
     args: actual,
+    argumentShapes: site.argumentTypeClasses,
     scope: site.inScope,
     path,
     owner: ownerDef,
@@ -866,6 +914,6 @@ export function resolveCsharpExtensionMember(
   };
   const extension = lookupExtensionCandidates(candidates, call);
   if (extension.kind === 'inapplicable')
-    return rejectIntegerCall(ownerDef, memberName, site, scopes, model) ?? extension;
+    return ordinaryMemberCall(ownerDef, memberName, site, scopes, model) ?? extension;
   return extension;
 }

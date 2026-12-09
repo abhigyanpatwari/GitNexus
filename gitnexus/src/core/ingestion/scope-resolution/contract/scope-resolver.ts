@@ -2002,7 +2002,7 @@ export interface ScopeResolver {
     model: SemanticModel,
   ) => UnqualifiedCallResolution | undefined;
 
-  /** Select among explicit constructors once the written type has been resolved.
+  /** Check construction once the written type has been resolved. An empty list permits a provider to check an implicit constructor.
    * A rejection is authoritative. Undefined keeps the shared arity-based lookup. */
   readonly resolveConstructorCall?: (
     owner: SymbolDefinition,

@@ -506,14 +506,13 @@ export function emitFreeCallFallback(
                     explicitConstructors(owner, workspaceIndex, scopes),
                   )
                 : explicitConstructors(classDef, workspaceIndex, scopes);
-            if (constructors.length > 0)
-              resolution = options.resolveConstructorCall?.(
-                classDef,
-                constructors,
-                site,
-                scopes,
-                model,
-              );
+            resolution = options.resolveConstructorCall?.(
+              classDef,
+              constructors,
+              site,
+              scopes,
+              model,
+            );
             if (!resolution) fnDef = pickConstructorOrClass(classDef, constructors, site.arity);
           }
         }
@@ -1601,10 +1600,7 @@ function constructionTargetOf(
   const constructors = group.flatMap((owner) =>
     explicitConstructors(owner, workspaceIndex, scopes),
   );
-  const resolution =
-    constructors.length > 0
-      ? options.resolveConstructorCall?.(classDef, constructors, site, scopes, model)
-      : undefined;
+  const resolution = options.resolveConstructorCall?.(classDef, constructors, site, scopes, model);
   if (resolution === undefined) return pickConstructorOrClass(classDef, constructors, site.arity);
   return resolution.kind === 'resolved' ? resolution.definition : undefined;
 }

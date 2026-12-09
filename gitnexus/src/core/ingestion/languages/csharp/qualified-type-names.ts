@@ -744,6 +744,10 @@ export function createCsharpInvocationTypeNames(
       const file = parsed.get(filePath);
       return file && spanInScope(type, file, scope, names);
     },
+    typeParameterAt(filePath: string, scope: ScopeId, name: string) {
+      const file = parsed.get(filePath);
+      return file !== undefined && listParametersAt(file, scope)?.has(canonicalName(name)) === true;
+    },
     predefinedKeyword(owner: SymbolDefinition, name: string) {
       const scope = owners.get(owner.nodeId);
       return scope && names.predefinedKeyword(name, scope);
@@ -844,7 +848,10 @@ function listParametersAt(file: ParsedFile, id: ScopeId): ReadonlyMap<string, st
     scopes = new Map();
     for (const scope of file.scopes) {
       const parent = scope.parent && scopes.get(scope.parent);
-      const generic = scope.ownedDefs.find((def) => def.typeParameters?.length);
+      const generic =
+        scope.kind === 'Function'
+          ? scope.ownedDefs.find((def) => def.type === 'Method' || def.type === 'Function')
+          : declaredName(scope);
       if (generic?.typeParameters) {
         const parameters = new Map(parent || []);
         for (const param of generic.typeParameters) {

@@ -14,11 +14,18 @@ import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js
 import { csharpMethodConfig } from '../../method-extractors/configs/csharp.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
-import { captureInvocationFacts, type InvocationFacts } from './binding-facts.js';
+import {
+  captureInvocationFacts,
+  csharpMethodConstraints,
+  type InvocationFacts,
+} from './binding-facts.js';
 import { createCsharpInvocationTypeNames } from './qualified-type-names.js';
 import type { CsharpResolutionConfig } from './resolution-config.js';
 
+import { expressionEvidence, type ExpressionEvidence } from './expression-evidence.js';
+
 export interface ExtensionArgument {
+  evidence?: ExpressionEvidence;
   type: string;
   name?: string;
   mode?: string;
@@ -144,9 +151,7 @@ function extensionSignature(
     privateMember: !hasModifier(method, 'public') && !hasModifier(method, 'internal'),
     fileLocal: hasModifier(owner, 'file'),
     byRefReceiver: hasModifier(receiver, 'ref'),
-    constraints: method.namedChildren
-      .filter((c) => c.type === 'type_parameter_constraints_clause')
-      .map((c) => c.text.replace(/\s+/gu, '')),
+    constraints: csharpMethodConstraints(method),
     parameters,
   };
 }
@@ -185,10 +190,7 @@ function recordMethod(facts: FileFacts, method: SyntaxNode, name: SyntaxNode): v
   if (signature) facts.signatures[key] = signature;
 }
 
-export function recordExtensionDeclaration(
-  facts: FileFacts,
-  nodes: Record<string, SyntaxNode>,
-): void {
+function recordBindingStorage(facts: FileFacts, nodes: Record<string, SyntaxNode>): void {
   const parameter = nodes['@type-binding.parameter'];
   if (parameter) {
     if (hasModifier(parameter, 'out'))
@@ -203,11 +205,19 @@ export function recordExtensionDeclaration(
   const localName = nodes['@type-binding.name'];
   if (local?.type === 'local_declaration_statement' && localName) {
     const type = localName.parent?.parent?.childForFieldName('type');
-    const initialized = localName.parent?.lastNamedChild?.id !== localName.id;
-    if (initialized && type && localStorage(type) === 'writable') {
-      (facts.writableLocals ??= {})[nodePosition(local) + ':' + localName.text] = true;
+    const last = localName.parent?.lastNamedChild;
+    if (last && last.id !== localName.id && type && localStorage(type) === 'writable') {
+      facts.writableLocals ??= {};
+      facts.writableLocals[nodePosition(local) + ':' + localName.text] = true;
     }
   }
+}
+
+export function recordExtensionDeclaration(
+  facts: FileFacts,
+  nodes: Record<string, SyntaxNode>,
+): void {
+  recordBindingStorage(facts, nodes);
   const name = nodes['@declaration.name'];
   if (!name) return;
   const invocation = captureInvocationFacts(nodes, signatureParameters);
@@ -245,41 +255,58 @@ export function localStorage(type: SyntaxNode): ReferenceStorage {
   return 'writable';
 }
 
+type LocalArgumentLookup = (
+  expr: SyntaxNode,
+) => Pick<ExtensionArgument, 'type' | 'storage' | 'integer'> | undefined;
+
+function applyLocalArgument(
+  value: ExtensionArgument,
+  expr: SyntaxNode,
+  lookup: LocalArgumentLookup,
+): void {
+  value.variable = expr.text;
+  if (!value.mode && value.type && value.type !== 'int' && value.type !== 'long') return;
+  const local = lookup(expr);
+  if (value.mode) {
+    Object.assign(value, local);
+    return;
+  }
+  if (!local?.type || (local.storage !== 'invalid' && local.storage !== 'readonly')) return;
+  value.evidence = { type: local.type, integer: local.integer };
+  if (local.integer) {
+    value.type = local.type;
+    value.integer = local.integer;
+  }
+}
+
 export function recordExtensionCall(
   facts: FileFacts,
   name: SyntaxNode,
   args: readonly SyntaxNode[],
   types: readonly string[],
   typeOf: (expr: SyntaxNode) => string,
-  localReference: (
-    expr: SyntaxNode,
-  ) => Pick<ExtensionArgument, 'type' | 'storage' | 'integer'> | undefined,
+  localReference: LocalArgumentLookup,
 ): void {
   if (!args.length) return;
+  const named = args.some((arg) => arg.childForFieldName('name'));
   const values = args.map((arg, i) => {
     const expr = arg.lastNamedChild;
     const label = arg.childForFieldName('name');
-    const value: ExtensionArgument = { type: label && expr ? typeOf(expr) : types[i] };
+    const value: ExtensionArgument = { type: named && expr ? typeOf(expr) : types[i] };
+    if (!value.type && expr) value.evidence = expressionEvidence(expr);
     if (label) value.name = label.text;
     const mode = arg.children.find((child) => ['ref', 'out', 'in'].includes(child.type));
     if (mode) value.mode = mode.type;
-    if (expr?.type === 'identifier') value.variable = expr.text;
-    if (
-      expr?.type === 'identifier' &&
-      (mode || !value.type || value.type === 'int' || value.type === 'long')
-    ) {
-      const local = localReference(expr);
-      if (mode) Object.assign(value, local);
-      else if (local?.integer) {
-        value.type = local.type;
-        value.integer = local.integer;
-      }
-    }
+    if (expr?.type === 'identifier') applyLocalArgument(value, expr, localReference);
     if (expr?.type === 'integer_literal') value.integer = expr.text;
     if (expr?.type === 'default_expression' && expr.text === 'default') value.type = 'default';
     return value;
   });
-  if (values.some((v) => v.name || v.mode || v.variable || v.integer || v.type === 'default')) {
+  if (
+    values.some(
+      (v) => v.evidence || v.name || v.mode || v.variable || v.integer || v.type === 'default',
+    )
+  ) {
     facts.calls[nodePosition(name)] = values;
   }
 }

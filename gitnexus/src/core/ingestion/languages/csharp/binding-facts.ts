@@ -9,6 +9,7 @@ export interface InvocationFacts {
   /** A null input preserves an implicit conversion whose full signature is unknown. */
   implicitNativeInputs?: (string | null)[];
   partial?: boolean;
+  implicitDefaultConstructor?: true;
   recordKind?: 'class' | 'struct';
   bases?: readonly string[];
   type?: string;
@@ -18,6 +19,8 @@ export interface InvocationFacts {
   getter?: string | null;
   pointer?: readonly ExtensionParameter[];
   parameters?: ExtensionParameter[];
+  constraints?: string[];
+  enumMembers?: string[];
   explicitInterface?: boolean;
 }
 
@@ -57,6 +60,20 @@ function implicitNativeInputs(
     .map((op) => nativeConversionInput(op, name, parametersOf));
 }
 
+/** A complete, non-abstract class without a primary or declared constructor
+ * has exactly its parameterless constructor. Missing cached facts stay undecided. */
+function hasImplicitDefaultConstructor(decl: SyntaxNode, partial: boolean): boolean {
+  if (decl.type !== 'class_declaration' || partial) return false;
+  const modifiers = collectModifierTexts(decl);
+  if (modifiers.has('abstract') || modifiers.has('static')) return false;
+  const body = decl.childForFieldName('body');
+  return (
+    !!body &&
+    !decl.namedChildren.some((node) => node.type === 'parameter_list') &&
+    !body.namedChildren.some((node) => node.type === 'constructor_declaration')
+  );
+}
+
 function typeFacts(decl: SyntaxNode, parametersOf: ParametersOf): InvocationFacts {
   const bases = decl.namedChildren.find((n) => n.type === 'base_list');
   const partial = decl.children.some(
@@ -65,6 +82,7 @@ function typeFacts(decl: SyntaxNode, parametersOf: ParametersOf): InvocationFact
   const inputs = implicitNativeInputs(decl, parametersOf);
   return {
     partial,
+    ...(hasImplicitDefaultConstructor(decl, partial) && { implicitDefaultConstructor: true }),
     ...(decl.type === 'record_declaration' && {
       recordKind: decl.children.some((node) => node.type === 'struct')
         ? ('struct' as const)
@@ -88,12 +106,24 @@ function getterVisibility(property: SyntaxNode): string | null | undefined {
   return collectModifierTexts(getter).size ? csharpConfig.extractVisibility(getter) : undefined;
 }
 
+export function csharpMethodConstraints(method: SyntaxNode): string[] {
+  return method.namedChildren
+    .filter((child) => child.type === 'type_parameter_constraints_clause')
+    .map((child) => child.text.replace(/\s+/gu, ''));
+}
+
 export function captureInvocationFacts(
   nodes: Record<string, SyntaxNode>,
   parametersOf: ParametersOf,
 ): InvocationFacts | undefined {
   // An enum's underlying integer type is not an inherited member scope.
-  if (nodes['@declaration.enum']) return {};
+  const enumeration = nodes['@declaration.enum'];
+  if (enumeration)
+    return {
+      enumMembers: enumeration
+        .childForFieldName('body')
+        ?.namedChildren.flatMap((member) => member.childForFieldName('name')?.text ?? []),
+    };
   const owner =
     nodes['@declaration.class'] ??
     nodes['@declaration.struct'] ??
@@ -112,7 +142,11 @@ export function captureInvocationFacts(
     type: type?.text,
     getter: getterVisibility(decl),
   };
-  if (decl.type === 'method_declaration') facts.parameters = parametersOf(decl);
+  if (decl.type === 'method_declaration') {
+    facts.parameters = parametersOf(decl);
+    if (decl.childForFieldName('type_parameters'))
+      facts.constraints = csharpMethodConstraints(decl);
+  }
   if (
     decl.parent?.parent?.type === 'interface_declaration' &&
     ![...collectModifierTexts(decl)].some((m) => ACCESS_MODIFIERS.has(m))

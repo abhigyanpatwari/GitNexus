@@ -172,8 +172,7 @@ class MemberResults {
     const params = def.declaredParameterTypes ?? def.parameterTypes;
     const tail = params?.at(-1) === 'params' ? params.length - 2 : -1;
     const collection = tail >= 0 ? params?.[tail] : undefined;
-    const span =
-      collection && collection.includes('Span') ? this.spanType(collection, location) : undefined;
+    const span = collection?.includes('Span') ? this.spanType(collection, location) : undefined;
     const element = collection && (span?.element ?? paramsArrayElement(collection));
     if (tail >= 0) {
       if (!element || !requiredVariadicArgumentsPresent(def, location.file, args.length))
@@ -264,9 +263,10 @@ function enrichSite(
   const shapes = types.map((base, i): ParameterTypeClass => {
     if (!fromMember(i) && site.argumentTypeClasses?.[i]) return site.argumentTypeClasses[i];
     const integer = resolved[i]?.integer;
+    const classification = fromMember(i) ? 'none' : 'unknown';
     return {
       base,
-      cv: integer ? 'const' : fromMember(i) ? 'none' : 'unknown',
+      cv: integer ? 'const' : classification,
       indirection: 'value',
       pointerDepth: 0,
       ...(integer && { integer }),

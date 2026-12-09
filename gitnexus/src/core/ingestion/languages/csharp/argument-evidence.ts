@@ -39,15 +39,27 @@ function constantInteger(field: SyntaxNode, name: Range, type: string): string |
     const position = child.childForFieldName('name')?.startPosition;
     return position?.row === name.startLine - 1 && position.column === name.startCol;
   });
-  const value = variable?.lastNamedChild;
-  if (value?.type !== 'integer_literal') return undefined;
+  return constantIntegerValue(type, variable?.lastNamedChild);
+}
+
+/** An int or long initializer must have an implicit conversion to its declared type. */
+export function constantIntegerValue(
+  type: string,
+  value: SyntaxNode | null | undefined,
+): string | undefined {
+  if (value?.type !== 'integer_literal' || (type !== 'int' && type !== 'long')) return undefined;
   const suffix = /[ul]+$/iu.exec(value.text)?.[0] ?? '';
   if (type === 'int' ? suffix.length > 0 : /u/i.test(suffix) && /l/i.test(suffix)) return undefined;
-  const token = value.text.slice(0, value.text.length - suffix.length).replaceAll('_', '');
+  const integer = integerConstantValue(value.text);
   const limit = type === 'int' ? 2147483647n : 9223372036854775807n;
+  return integer !== undefined && integer <= limit ? integer.toString() : undefined;
+}
+
+export function integerConstantValue(token: string): bigint | undefined {
+  const digits = token.replace(/[ul]+$/iu, '').replaceAll('_', '');
+  if (!digits) return undefined;
   try {
-    const integer = BigInt(token);
-    return integer <= limit ? integer.toString() : undefined;
+    return BigInt(digits);
   } catch {
     return undefined;
   }

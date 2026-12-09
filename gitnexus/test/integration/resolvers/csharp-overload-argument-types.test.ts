@@ -10,6 +10,7 @@
  * Calls whose winner cannot be proven stay unresolved instead of guessing.
  */
 import { describe, it, expect } from 'vitest';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 import { getRelationships, useFixture } from './helpers.js';
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
@@ -359,7 +360,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
       const reached = getRelationships(result(), 'CALLS')
         .filter((edge) => edge.source === source && edge.target === member)
         .map((edge) => edge.rel.targetId)
-        .sort();
+        .sort(compareCodeUnits);
       expect(reached).toEqual(targets);
     });
   },

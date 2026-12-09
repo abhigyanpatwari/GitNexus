@@ -1,0 +1,129 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { FIXTURES, getRelationships, useFixture } from './helpers.js';
+
+const directory = path.resolve(FIXTURES, '../csharp-ordinary-applicability');
+const fixture = (name: string) => fs.readFileSync(path.join(directory, name + '.cs'), 'utf8');
+
+describe('C# ordinary method applicability', () => {
+  const valid = useFixture('csharp-ordinary-positive', {
+    'Targets.cs': fixture('Targets'),
+    'Valid.cs': fixture('Valid'),
+    'Lookups.cs': fixture('LookupValid'),
+  });
+  const invalid = useFixture('csharp-ordinary-negative', {
+    'Targets.cs': fixture('Targets'),
+    'Invalid.cs': fixture('Invalid'),
+    'Lookups.cs': fixture('LookupInvalid'),
+  });
+
+  it.each([
+    ['GoodBox', 'Any#1'],
+    ['GoodName', 'Any#1'],
+    ['GoodInferred', 'Inferred#1'],
+    ['GoodReference', 'Reference#1'],
+    ['GoodStructure', 'Structure#1'],
+    ['GoodBase', 'BaseOnly#1'],
+    ['GoodInterface', 'Tag#1'],
+    ['GoodString', 'Select#1'],
+    ['GoodPair', 'Select#2'],
+    ['GoodArray', 'Consume'],
+    ['GoodEmpty', 'Consume'],
+    ['GoodPrefix', 'Required'],
+    ['Cast', 'BaseOnly#1'],
+    ['NarrowCast', 'Structure#1'],
+    ['ConstLocal', 'Structure#1'],
+    ['EnumMember', 'Structure#1'],
+    ['Array', 'Reference#1'],
+    ['GoodNullable', 'Inferred#1'],
+    ['NativeCast', 'Numbers'],
+    ['NullableBox', 'Any#1'],
+    ['CheckedCast', 'Structure#1'],
+    ['DefaultInt', 'Structure#1'],
+    ['DefaultObject', 'Reference#1'],
+    ['Minus', 'Structure#1'],
+    ['MixedNamed', 'Select#2'],
+  ])('%s reaches the applicable declaration', (caller, target) => {
+    const calls = getRelationships(valid(), 'CALLS').filter((edge) => edge.source === caller);
+    const expected = ['Method:Targets.cs:Receiver.' + target];
+    if (caller === 'Cast') expected.push('Class:Targets.cs:Derived');
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual(expect.arrayContaining(expected));
+    expect(calls).toHaveLength(expected.length);
+  });
+
+  it('binds an applicable private instance method on another partial declaration', () => {
+    const calls = getRelationships(valid(), 'CALLS').filter(
+      (edge) => edge.source === 'GoodPartial',
+    );
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual([
+      'Method:Targets.cs:PartialCalls.Across#1',
+    ]);
+  });
+
+  it('uses the declared class named dynamic for a value of that class', () => {
+    const calls = getRelationships(valid(), 'CALLS').filter(
+      (edge) => edge.source === 'ClaimedDynamic',
+    );
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual(['Method:Lookups.cs:Decl.Custom#1']);
+  });
+
+  it.each([
+    ['ClaimedDynamic', 'Custom'],
+    ['CastShadow', 'Numbers'],
+    ['ShadowEnum', 'Structure'],
+    ['ShadowStruct', 'Reference'],
+    ['BadArrayInitializer', 'Reference'],
+    ['BadConstructor', 'BaseOnly'],
+    ['BadConstructor', 'Derived'],
+    ['BadNullable', 'Structure'],
+    ['Overflow', 'Structure'],
+    ['ObjectConstraint', 'Structure'],
+    ['BadRef', 'Any'],
+    ['BadName', 'Any'],
+    ['BadBox', 'Any'],
+    ['BadInferred', 'Inferred'],
+    ['NoInference', 'Inferred'],
+    ['BadReference', 'Reference'],
+    ['BadStructure', 'Structure'],
+    ['BadBase', 'BaseOnly'],
+    ['BadInterface', 'Tag'],
+    ['BadNumber', 'Select'],
+    ['BadArity', 'Select'],
+    ['BadElement', 'Consume'],
+    ['BadArray', 'Consume'],
+    ['MissingPrefix', 'Required'],
+    ['BadPartial', 'Across'],
+  ])('%s records a refusal for the rejected call', (caller, name) => {
+    const result = invalid();
+    const calls = getRelationships(result, 'CALLS').filter(
+      (edge) => edge.source === caller && edge.target === name,
+    );
+    expect(calls).toEqual([]);
+    const outcomes = result.resolutionOutcomes?.filter(
+      (o) => o.kind === 'suppressed' && o.name === name && o.callerId?.includes('.' + caller + '#'),
+    );
+    expect(outcomes).toEqual([expect.objectContaining({ reason: expect.any(String) })]);
+  });
+});
+
+describe('C# enum arguments from const locals', () => {
+  const valid = useFixture('csharp-enum-zero', { 'Calls.cs': fixture('EnumZero') });
+  const invalid = useFixture('csharp-enum-invalid', { 'Calls.cs': fixture('EnumInvalid') });
+
+  it('accepts a zero-valued int constant', () => {
+    const calls = getRelationships(valid(), 'CALLS').filter((edge) => edge.source === 'Valid');
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual(['Method:Calls.cs:EnumCalls.Pick#1']);
+  });
+
+  it('refuses an invalid initializer without aborting indexing', () => {
+    const result = invalid();
+    const calls = getRelationships(result, 'CALLS').filter((edge) => edge.source === 'Invalid');
+    expect(calls).toEqual([]);
+    expect(result.resolutionOutcomes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: 'suppressed', name: 'Pick', reason: expect.any(String) }),
+      ]),
+    );
+  });
+});

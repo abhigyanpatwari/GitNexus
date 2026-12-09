@@ -248,7 +248,7 @@ function narrowByArgumentTypes(
   // match and bypass conversion ranking for other viable overloads.
   const unknownParameterMatches = candidates.filter((candidate) => {
     const params = candidate.parameterTypes;
-    if (params === undefined || !params.slice(0, argTypes.length).includes('')) return false;
+    if (!params?.slice(0, argTypes.length).includes('')) return false;
     for (let i = 0; i < argTypes.length && i < params.length; i++) {
       if (argTypes[i] === '' || params[i] === '') continue;
       if (
@@ -506,26 +506,31 @@ function dominatesWithUnranked(
   rankFn: ConversionRankFn,
 ): boolean {
   let better = false;
-  for (const [i, left] of a.ranks.entries()) {
-    const right = b.ranks[i];
-    if (left === undefined) return false;
-    if (right === undefined) {
-      if (left !== 0) return false;
-      better = true;
-    } else {
-      const order =
-        left !== 0 && right !== 0
-          ? rankFn.compareConversionTargets?.(
-              parameterTypeAt(a.params, i, rankFn)!,
-              parameterTypeAt(b.params, i, rankFn)!,
-            )
-          : undefined;
-      const comparison = order ?? left - right;
-      if (comparison > 0) return false;
-      if (comparison < 0) better = true;
-    }
+  for (const i of a.ranks.keys()) {
+    const order = compareRankedSlot(a, b, i, rankFn);
+    if (order === undefined || order > 0) return false;
+    if (order < 0) better = true;
   }
   return better;
+}
+
+function compareRankedSlot(
+  a: RankedOverload,
+  b: RankedOverload,
+  i: number,
+  rankFn: ConversionRankFn,
+): number | undefined {
+  const left = a.ranks[i];
+  const right = b.ranks[i];
+  if (left === undefined) return undefined;
+  if (right === undefined) return left === 0 ? -1 : undefined;
+  if (left === 0 || right === 0) return left - right;
+  return (
+    rankFn.compareConversionTargets?.(
+      parameterTypeAt(a.params, i, rankFn)!,
+      parameterTypeAt(b.params, i, rankFn)!,
+    ) ?? left - right
+  );
 }
 
 function rankedParameterTypes(

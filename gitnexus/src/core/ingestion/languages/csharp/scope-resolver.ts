@@ -6,6 +6,7 @@
  * canonical shape.
  */
 
+import { invocationFacts } from './extension-facts.js';
 import type { ParsedFile, ScopeId } from 'gitnexus-shared';
 import { CLASS_KINDS, SupportedLanguages } from 'gitnexus-shared';
 import { compareCodeUnits } from '../../../../lib/utils.js';
@@ -140,6 +141,19 @@ const csharpScopeResolver: ScopeResolver = {
   qualifiedHeritageTypePattern: csharpQualifiedHeritageTypePattern,
   heritageTypeOperands: csharpTupleTypeOperands,
   resolveQualifiedConstructor: resolveCsharpQualifiedConstructor,
+  resolveConstructorCall: (owner, constructors, site, scopes) => {
+    if (
+      constructors.length ||
+      !site.arity ||
+      !invocationFacts(owner, scopes)?.implicitDefaultConstructor
+    )
+      return undefined;
+    return {
+      kind: 'inapplicable',
+      detail: 'csharp-implicit-constructor-arity',
+      candidateIds: [owner.nodeId],
+    };
+  },
   needsScopedOverrideType: csharpOverrideTypeNeedsScope,
   needsHeritageTypeNormalization: (type) =>
     type.includes('[') || type.includes('(') || csharpFrameworkTypeNeedsScope(type),

@@ -21,9 +21,9 @@ export function frameworkListRank(
   formal: ParameterTypeClass | undefined,
   target: string,
 ): number | null | undefined {
-  if (source?.base !== FRAMEWORK_LIST) return undefined;
+  if (source?.base !== FRAMEWORK_LIST) return formal?.base === FRAMEWORK_LIST ? null : undefined;
   if (target === 'object' || target === 'object?') return 14;
-  if (formal?.base !== FRAMEWORK_LIST) return undefined;
+  if (formal?.base !== FRAMEWORK_LIST) return /(?:^|[.:])@?List</u.test(target) ? null : undefined;
   const element = formal.templateArguments?.[0];
   if (source.templateArguments?.[0] === element) return 0;
   // An open formal can depend on method inference or the receiver's type arguments.
