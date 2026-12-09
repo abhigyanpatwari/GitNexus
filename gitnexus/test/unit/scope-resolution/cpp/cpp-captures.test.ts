@@ -630,17 +630,14 @@ describe('C++ pointer parameter — declared spelling', () => {
     });
   });
 
-  it('reconstructs NOTHING for shapes the exact match rejects', () => {
-    // Each of these is a real pointer-ish declaration whose element type is NOT
-    // the captured type: a reference is not a container at all, and `const T*`
-    // is not the shape being matched. A loose match would claim container
-    // evidence and re-mint the wrong edge.
+  it('preserves pointee constness and keeps references and indirect declarators distinct', () => {
+    // The pointer map uses the same qualification that g++ reports for decltype(ro).
     const bindings = bindingsFor(
       'struct User {};\nvoid f(User** grid, User& one, const User* ro, User (*fn)(int)) {}\n',
     );
     expect(bindings).toMatchObject({
       one: { spelling: undefined },
-      ro: { spelling: undefined },
+      ro: { raw: 'User', spelling: 'const User*' },
     });
     // `User**` matches no type-binding pattern at all, so there is no binding to
     // carry evidence — the same safe outcome by a different route.
