@@ -222,9 +222,10 @@ const fieldRow = (
   expected: string[],
   sent: string[],
   params = '',
+  nested = '',
 ): NameRow => ({
   name,
-  members: FIELD_MEMBERS,
+  members: `${FIELD_MEMBERS} ${nested}`,
   params,
   body: `${statement} ${READ_FIELD}`,
   expected,
@@ -456,6 +457,152 @@ const BRANCH_LOCAL_ROWS: NameRow[] = [
   },
 ];
 
+// `this` names the instance of the innermost enclosing class body (JLS 15.8.3): an anonymous class,
+// a local or member class, record or enum, and an enum constant body each have their own, while a
+// lambda body and the arguments of an anonymous class creation have the enclosing one. `Row.this.x`
+// names the field of Row explicitly (JLS 15.8.4), and a simple name reaches the outer field from a
+// nested class (JLS 6.4.1) when nothing nearer declares it. javac 21 ran every row twice: with the
+// field `final`, it rejects ("cannot assign a value to final variable") exactly the rows that write
+// the outer field; the rows that leave it constant compile and send /api/field.
+const NESTED_WRITE_ROWS: NameRow[] = [
+  fieldRow(
+    'an anonymous class initializer writing its own field leaves the outer field constant',
+    'new Object() { String endpoint; { this.endpoint = "/api/b"; } };',
+    HIDDEN,
+    ['/api/field'],
+    '',
+    '',
+  ),
+  fieldRow(
+    'an anonymous class method writing its own field leaves the outer field constant',
+    'new Object() { String endpoint; void set() { this.endpoint = "/api/b"; } }.set();',
+    HIDDEN,
+    ['/api/field'],
+    '',
+    '',
+  ),
+  fieldRow(
+    'a local class writing its own field leaves the outer field constant',
+    'class Local { String endpoint; void set() { this.endpoint = "/api/b"; } } new Local().set();',
+    HIDDEN,
+    ['/api/field'],
+    '',
+    '',
+  ),
+  fieldRow(
+    'a lambda in an anonymous class writing the anonymous class field leaves the outer field constant',
+    'new Object() { String endpoint; void set() { Runnable r = () -> { this.endpoint = "/api/b"; }; r.run(); } }.set();',
+    HIDDEN,
+    ['/api/field'],
+    '',
+    '',
+  ),
+  fieldRow(
+    'an enum constant body writing its own field leaves the outer field constant',
+    'Mode.ON.set();',
+    HIDDEN,
+    ['/api/field'],
+    '',
+    'enum Mode { ON { String endpoint; void set() { this.endpoint = "/api/b"; } }; void set() { } }',
+  ),
+  fieldRow(
+    'a local record constructor writing its own field leaves the outer field constant',
+    'record Pair(String endpoint) { Pair(String endpoint) { this.endpoint = endpoint; } } new Pair("/api/b");',
+    HIDDEN,
+    ['/api/field'],
+    '',
+    '',
+  ),
+  fieldRow(
+    'a member class writing its own field leaves the outer field constant',
+    'new Inner().set();',
+    HIDDEN,
+    ['/api/field'],
+    '',
+    'class Inner { String endpoint; void set() { this.endpoint = "/api/b"; } }',
+  ),
+  fieldRow(
+    'a member record constructor writing its own field leaves the outer field constant',
+    'new Pair("/api/b");',
+    HIDDEN,
+    ['/api/field'],
+    '',
+    'record Pair(String endpoint) { Pair(String endpoint) { this.endpoint = endpoint; } }',
+  ),
+  fieldRow(
+    'a member enum writing its own field leaves the outer field constant',
+    'Mode.ON.set();',
+    HIDDEN,
+    ['/api/field'],
+    '',
+    'enum Mode { ON; String endpoint; void set() { this.endpoint = "/api/b"; } }',
+  ),
+  fieldRow(
+    'a member class naming itself with Inner.this leaves the outer field constant',
+    'new Inner().set();',
+    HIDDEN,
+    ['/api/field'],
+    '',
+    'class Inner { String endpoint; void set() { Inner.this.endpoint = "/api/b"; } }',
+  ),
+  fieldRow(
+    'a lambda body, where this is the enclosing instance, writes the outer field',
+    'Runnable r = () -> { this.endpoint = "/api/b"; }; r.run();',
+    WRITTEN,
+    ['/api/b'],
+    '',
+    '',
+  ),
+  fieldRow(
+    'an anonymous class writing Row.this.x writes the outer field',
+    'new Object() { void set() { Row.this.endpoint = "/api/b"; } }.set();',
+    WRITTEN,
+    ['/api/b'],
+    '',
+    '',
+  ),
+  fieldRow(
+    'an anonymous class creation argument, which is evaluated in the enclosing instance, writes the outer field',
+    'new java.io.File(this.endpoint = "/api/b") { };',
+    WRITTEN,
+    ['/api/b'],
+    '',
+    '',
+  ),
+  fieldRow(
+    'a member class writing Row.this.x writes the outer field',
+    'new Inner().set();',
+    WRITTEN,
+    ['/api/b'],
+    '',
+    'class Inner { void set() { Row.this.endpoint = "/api/b"; } }',
+  ),
+  fieldRow(
+    'a member class writing the outer field by its simple name writes the outer field',
+    'new Inner().set();',
+    WRITTEN,
+    ['/api/b'],
+    '',
+    'class Inner { void set() { endpoint = "/api/b"; } }',
+  ),
+  fieldRow(
+    'a local class writing Row.this.x writes the outer field',
+    'class Local { void set() { Row.this.endpoint = "/api/b"; } } new Local().set();',
+    WRITTEN,
+    ['/api/b'],
+    '',
+    '',
+  ),
+  fieldRow(
+    'an anonymous class writing the outer field by its simple name writes the outer field',
+    'new Object() { void set() { endpoint = "/api/b"; } }.set();',
+    WRITTEN,
+    ['/api/b'],
+    '',
+    '',
+  ),
+];
+
 const NAME_ROWS: NameRow[] = [
   {
     name: 'a final local hides a constant field',
@@ -587,6 +734,7 @@ const NAME_ROWS: NameRow[] = [
     sent: ['/api/anon'],
   },
   ...FIELD_WRITE_ROWS,
+  ...NESTED_WRITE_ROWS,
   ...BRANCH_LOCAL_ROWS,
 ];
 

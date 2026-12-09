@@ -976,18 +976,51 @@ function isInPatternScope(node: Parser.SyntaxNode, name: string): boolean {
 }
 
 /**
+ * The body of the class that `this` names at `node`: the innermost enclosing class, interface or
+ * enum body, since only a class body introduces an instance (JLS 15.8.3), so a lambda body and the
+ * arguments of an anonymous class creation keep the enclosing one. With a `qualifier` (`Row.this`,
+ * JLS 15.8.4) it is the body of the enclosing class of that name.
+ */
+function thisInstanceBody(node: Parser.SyntaxNode, qualifier?: string): Parser.SyntaxNode | null {
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (!TYPE_BODIES.has(parent.type)) continue;
+    if (!qualifier || parent.parent?.childForFieldName('name')?.text === qualifier) return parent;
+  }
+  return null;
+}
+
+/** The field `this.f` or `Row.this.f` names, with the body of the class whose instance it is. */
+function thisFieldTarget(
+  target: Parser.SyntaxNode,
+): { name: string; body: Parser.SyntaxNode | null } | null {
+  const object = target.childForFieldName('object');
+  const field = target.childForFieldName('field');
+  if (target.type !== 'field_access' || !object || !field) return null;
+  if (object.type === 'this') return { name: field.text, body: thisInstanceBody(target) };
+  if (object.type !== 'field_access' || object.childForFieldName('field')?.type !== 'this')
+    return null;
+  const qualifier = object.childForFieldName('object')?.text.split('.').at(-1);
+  return { name: field.text, body: thisInstanceBody(target, qualifier) };
+}
+
+/**
  * The field of the class with body `classBody` that the assignment target `left` writes, or
- * undefined. `this.f = x` always writes a field; a simple name writes one only when no local,
- * parameter or loop variable hides it (JLS 6.4.1), so `f = x` on a local named like a field does
- * not. A name whose binding the file cannot settle (a pattern variable outside the `then` branch
- * of its `if`, an inherited field) is taken as the field, because a write that is not seen would
- * leave a stale path.
+ * undefined. `this.f = x` writes a field of the class whose instance `this` is (an anonymous,
+ * local or member class, record or enum, or an enum constant body, has its own; `Row.this.f`
+ * names Row's), so a write inside such a body is not attributed to the class around it. A simple
+ * name writes a field only when no local, parameter or loop variable hides it (JLS 6.4.1), so
+ * `f = x` on a local named like a field does not. A name whose binding the file cannot settle (a
+ * pattern variable outside the `then` branch of its `if`, an inherited field) is taken as the
+ * field, because a write that is not seen would leave a stale path.
  */
 function assignedClassField(
   left: Parser.SyntaxNode,
   classBody: Parser.SyntaxNode,
 ): string | undefined {
-  if (left.type !== 'identifier') return thisField(left)?.text;
+  if (left.type !== 'identifier') {
+    const written = thisFieldTarget(left);
+    return written?.body?.id === classBody.id ? written.name : undefined;
+  }
   const binding = bindingOfSimpleName(left);
   if (binding?.kind === 'field') return binding.owner.id === classBody.id ? left.text : undefined;
   if (binding?.kind === 'other-local' && binding.flowScoped)
@@ -995,12 +1028,14 @@ function assignedClassField(
   return binding ? undefined : left.text;
 }
 
-/** Every field the class `declaration` writes, in its constructors, methods and initializers. */
+/**
+ * Every field the class `declaration` writes, in its constructors, methods and initializers, and
+ * in the classes nested in it that reach its fields by `Row.this.f` or by a simple name.
+ */
 function classFieldWrites(declaration: Parser.SyntaxNode): Set<string> {
   const names = new Set<string>();
   const body = declaration.childForFieldName('body');
   const scan = (node: Parser.SyntaxNode): void => {
-    if (node.id !== declaration.id && node.type === 'class_declaration') return;
     const left = node.type === 'assignment_expression' ? node.childForFieldName('left') : null;
     const name = left && body ? assignedClassField(left, body) : undefined;
     if (name) names.add(name);
