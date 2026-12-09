@@ -8,6 +8,8 @@ import { incompatibleNumericKey } from './numeric-index.js';
 import {
   declaredCsharpIndexer,
   declaredIndexerKey,
+  mayUseCsharpRangePattern,
+  declaredRootSliceResult,
   declaredIndexerResult,
   excludesCsharpPrimitiveConversion,
   incompatibleCsharpDeclaredKey,
@@ -36,7 +38,8 @@ function incompatibleCollectionKey(key: string, via: IndexRoute): boolean {
   if (operand === '<lambda>' || operand === '<method>') return true;
   if (operand === '<from-end>') return key !== 'int';
   if (operand === 'null') return key !== 'string';
-  if (!isCsharpReservedTypeKeyword(operand)) return excludesCsharpPrimitiveConversion(via, tiers);
+  if (!isCsharpReservedTypeKeyword(operand))
+    return excludesCsharpPrimitiveConversion(via, tiers, undefined, [key]);
   const parameter = via.declarationContext?.operandBinding?.source === 'parameter-annotation';
   return (
     key === 'bool' ||
@@ -183,6 +186,20 @@ function frameworkName(spelling: string, via: IndexRoute): string | undefined {
   if (isFrameworkCollection(spelling, family, via)) return `global::${GENERIC_NAMESPACE}.${name}`;
 }
 
+function rangeWithoutPrimitiveIndexer(key: string, via: IndexRoute): boolean {
+  return via.operand?.value === '<range>' && key !== 'object' && isCsharpReservedTypeKeyword(key);
+}
+
+function usesRangePattern(container: string, key: string, via: IndexRoute): boolean {
+  return (
+    !!via.declarationContext &&
+    rangeWithoutPrimitiveIndexer(key, via) &&
+    mayUseCsharpRangePattern(container, via.declarationContext, (scope) =>
+      namespaceTiers(via, scope),
+    )
+  );
+}
+
 function declaredElement(container: string, via: IndexRoute): string | null | undefined {
   if (!via.operand || !via.declarationContext || container.endsWith('[]')) return;
   if (frameworkName(container, via)) return;
@@ -197,7 +214,9 @@ function declaredElement(container: string, via: IndexRoute): string | null | un
     if (!key) return;
     if (via.operand.value.split(':', 1)[0] === key)
       return declaredIndexerResult(indexer, via.declarationContext, frameworkName);
-    if (!incompatibleCollectionKey(key, via)) return;
+    if (usesRangePattern(container, key, via))
+      return declaredRootSliceResult(indexer, via.declarationContext);
+    if (!rangeWithoutPrimitiveIndexer(key, via) && !incompatibleCollectionKey(key, via)) return;
   }
 }
 
@@ -223,7 +242,12 @@ function incompatibleArrayKey(operand: string | undefined, via: IndexRoute): boo
     operand === '<lambda>' ||
     operand === '<method>' ||
     operand.endsWith('*') ||
-    excludesCsharpPrimitiveConversion(via, (scope) => namespaceTiers(via, scope))
+    excludesCsharpPrimitiveConversion(via, (scope) => namespaceTiers(via, scope), undefined, [
+      'int',
+      'uint',
+      'long',
+      'ulong',
+    ])
   );
 }
 

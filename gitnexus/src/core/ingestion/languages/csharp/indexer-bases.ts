@@ -1,6 +1,6 @@
 import type { ParsedFile, Scope, ScopeId, ScopeTree } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { canonicalName } from './identifiers.js';
+import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import type { StaticIndexFacts } from './static-index-values.js';
 import { firstBaseText } from './receiver-binding.js';
 
@@ -9,6 +9,8 @@ import { firstBaseText } from './receiver-binding.js';
 interface IndexerFacts extends StaticIndexFacts {
   indexerBases: Record<string, string | null>;
   conversionOwners: Record<string, true>;
+  rootSlices?: Record<string, string>;
+  implicitResults?: Record<string, string[]>;
   genericParameters: Record<string, [string, boolean][]>;
 }
 const basesByTree = new WeakMap<ScopeTree, Map<string, IndexerFacts>>();
@@ -84,8 +86,102 @@ export function recordIndexerBase(
     )
   )
     facts.indexerBases[key] = null;
-  if (members?.some((member) => containsMember(member, 'conversion_operator_declaration')))
-    facts.conversionOwners[key] = true;
+  recordConversions(facts, key, members);
+  if (facts.indexerBases[key] === '' && members) {
+    const result = rootSliceResult(members);
+    if (result) (facts.rootSlices ??= {})[key] = result;
+  }
+}
+
+function publicInstance(member: SyntaxNode): boolean {
+  const modifiers = member.namedChildren.filter((n) => n.type === 'modifier').map((n) => n.text);
+  return (
+    modifiers.includes('public') && !modifiers.includes('static') && !modifiers.includes('explicit')
+  );
+}
+
+function sliceLengthProperty(node: SyntaxNode): boolean {
+  if (
+    node.type !== 'property_declaration' ||
+    node.childForFieldName('type')?.text !== 'int' ||
+    !publicInstance(node)
+  )
+    return false;
+  if (node.namedChildren.some((n) => n.type === 'arrow_expression_clause')) return true;
+  const accessors = node.childForFieldName('accessors');
+  return (
+    accessors?.namedChildren.some(
+      (a) =>
+        a.children.some((c) => c.type === 'get') &&
+        !a.namedChildren.some((c) => c.type === 'modifier'),
+    ) === true
+  );
+}
+
+/** A public, unique instance Slice(int,int) on a closed root is a known range result. */
+function rootSliceResult(members: readonly SyntaxNode[]): string | undefined {
+  if (members.some((m) => m.type.startsWith('preproc_'))) return;
+  const length = members.filter((m) =>
+    ['Length', 'Count'].includes(m.childForFieldName('name')?.text),
+  );
+  if (length.length !== 1 || !sliceLengthProperty(length[0])) return;
+  const slices = members.filter((m) => m.childForFieldName('name')?.text === 'Slice');
+  if (slices.length !== 1) return;
+  const slice = slices[0];
+  if (
+    slice.type !== 'method_declaration' ||
+    !publicInstance(slice) ||
+    slice.childForFieldName('type_parameters')
+  )
+    return;
+  const args = slice.childForFieldName('parameters')?.namedChildren;
+  if (
+    args?.length !== 2 ||
+    !args.every(
+      (p) =>
+        p.type === 'parameter' &&
+        p.childForFieldName('type')?.text === 'int' &&
+        !p.namedChildren.some((n) => n.type === 'modifier'),
+    )
+  )
+    return;
+  return slice.childForFieldName('returns')?.text;
+}
+
+export function csharpRootSliceResult(scope: Scope, tree: ScopeTree): string | undefined {
+  return basesByTree.get(tree)?.get(scope.filePath)?.rootSlices?.[
+    `${scope.range.startLine}:${scope.range.startCol}`
+  ];
+}
+
+function recordConversions(
+  facts: IndexerFacts,
+  owner: string,
+  members: readonly SyntaxNode[] | undefined,
+): void {
+  const relevant = members?.filter((node) =>
+    containsMember(node, 'conversion_operator_declaration'),
+  );
+  if (!relevant?.length) return;
+  facts.conversionOwners[owner] = true;
+  const results: string[] = [];
+  for (const node of relevant) {
+    if (node.type !== 'conversion_operator_declaration') return;
+    if (!node.children.some((child) => child.type === 'implicit')) continue;
+    const target = node.childForFieldName('type')?.text;
+    if (!target || !isCsharpReservedTypeKeyword(target)) return;
+    results.push(target);
+  }
+  (facts.implicitResults ??= {})[owner] = results;
+}
+
+export function csharpImplicitIndexResults(
+  scope: Scope,
+  tree: ScopeTree,
+): readonly string[] | undefined {
+  return basesByTree.get(tree)?.get(scope.filePath)?.implicitResults?.[
+    `${scope.range.startLine}:${scope.range.startCol}`
+  ];
 }
 
 export function collectCsharpIndexerBases(filePath: string): IndexerFacts | undefined {

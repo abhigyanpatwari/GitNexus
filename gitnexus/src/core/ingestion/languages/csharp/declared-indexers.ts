@@ -1,3 +1,4 @@
+import { convertsCsharpResult } from './numeric-index.js';
 import { makeScopeId, type Scope, type ScopeId, type SymbolDefinition } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
@@ -10,6 +11,8 @@ import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { isCsharpReservedTypeKeyword } from './identifiers.js';
 import {
   csharpIndexerBase,
+  csharpRootSliceResult,
+  csharpImplicitIndexResults,
   hasCsharpConversion,
   isUnconstrainedCsharpParameter,
 } from './indexer-bases.js';
@@ -170,10 +173,45 @@ export function* declaredCsharpIndexer(
   }
 }
 
-function closedConversionOwner(name: string, ctx: Context, tiers: NamespaceTiers): boolean {
+/** Count/Length and Slice can bind ranges even without a range-typed indexer. */
+export function mayUseCsharpRangePattern(
+  container: string,
+  ctx: Context,
+  tiers: NamespaceTiers,
+): boolean {
+  for (const level of indexerOwners(container, ctx, tiers)) {
+    if (!level) return false;
+    if (
+      level.scope.ownedDefs.some((def) =>
+        ['Slice', 'Length', 'Count'].includes(def.qualifiedName?.split('.').at(-1)),
+      )
+    )
+      return true;
+  }
+  return true;
+}
+
+export function declaredRootSliceResult(indexer: Indexer, ctx: Context): string | undefined {
+  const type = csharpRootSliceResult(indexer.scope, ctx.indexes.scopeTree);
+  return type && atomAtUse(type, indexer, ctx);
+}
+
+function closedConversionOwner(
+  name: string,
+  ctx: Context,
+  tiers: NamespaceTiers,
+  targets?: readonly string[],
+): boolean {
   for (const level of indexerOwners(name, ctx, tiers)) {
     if (!level) return true;
-    if (hasCsharpConversion(level.scope, ctx.indexes.scopeTree)) return false;
+    if (!hasCsharpConversion(level.scope, ctx.indexes.scopeTree)) continue;
+    const results = csharpImplicitIndexResults(level.scope, ctx.indexes.scopeTree);
+    if (
+      !targets ||
+      !results ||
+      results.some((from) => targets.some((to) => convertsCsharpResult(from, to)))
+    )
+      return false;
   }
   return false;
 }
@@ -190,6 +228,7 @@ export function excludesCsharpPrimitiveConversion(
   via: IndexRoute,
   tiers: NamespaceTiers,
   target?: SymbolDefinition,
+  allowed?: readonly string[],
 ): boolean {
   const ctx = via.declarationContext;
   const operand = via.operand;
@@ -209,7 +248,11 @@ export function excludesCsharpPrimitiveConversion(
     const value = lookupNameClaim(scope, name, ctx.indexes, { purpose: 'value', position });
     return !value.typeBinding && value.bindings.every(({ def }) => def.nodeId === declared.nodeId);
   }
-  return !member && declared.type !== 'Interface' && closedConversionOwner(name, anchor, tiers);
+  return (
+    !member &&
+    declared.type !== 'Interface' &&
+    closedConversionOwner(name, anchor, tiers, target ? [] : allowed)
+  );
 }
 
 /** Only enums and complete nonnullable structs exclude ordinary reference conversions. */
@@ -227,7 +270,7 @@ export function incompatibleCsharpDeclaredKey(
       source === 'null' ||
       ['<lambda>', '<range>', '<from-end>'].includes(source) ||
       source.endsWith('*') ||
-      excludesCsharpPrimitiveConversion(via, tiers)
+      excludesCsharpPrimitiveConversion(via, tiers, undefined, [])
     );
   }
   const target = typeAt(key, ctx.scope, ctx);

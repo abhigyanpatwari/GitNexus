@@ -16,6 +16,11 @@ const conversions = new Map<string, readonly string[]>([
   ['decimal', []],
 ]);
 
+/** Only a standard conversion can follow a user-defined conversion. */
+export function convertsCsharpResult(from: string, to: string): boolean {
+  return from === to || to === 'object' || conversions.get(from)?.includes(to) === true;
+}
+
 const constantRanges = new Map<string, readonly [bigint, bigint]>([
   ['sbyte', [-128n, 127n]],
   ['byte', [0n, 255n]],
