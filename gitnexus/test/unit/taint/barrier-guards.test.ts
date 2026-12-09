@@ -350,6 +350,10 @@ describe('barrier values observed by the recorder (#4424)', () => {
   const sink = 'record(req.body);';
   const warning = { checked: 'good', recorded: [changed], finding: true };
   const safe = { checked: 'good', recorded: ['good'], finding: false };
+  // The member is a string here, so nothing a callee does to a copy changes it. The
+  // analysis cannot know that: an object member is changed (see the rows with an
+  // object member), so it reports the call and the finding is lost precision.
+  const overReported = { checked: 'good', recorded: ['good'], finding: true };
 
   it.each([false, true])('keeps the warning for a second accessor read (frozen %s)', (frozen) => {
     check(
@@ -477,7 +481,7 @@ describe('barrier values observed by the recorder (#4424)', () => {
     ['a conditional value', 'touch({ body: flag ? req.body : req.other });', warning],
     ['another member', 'touch({ other: req.other });', safe],
     ['a literal value', 'touch({ body: 1, name: "x" });', safe],
-    ['a copy of the value', 'touch({ body: { ...data } });', safe],
+    ['a copy of the value', 'touch({ body: { ...data } });', overReported],
   ] as const)(
     'checks a validated object handed to a call as %s of a fresh literal (#4424)',
     (_label, call, result) => {
@@ -491,6 +495,46 @@ describe('barrier values observed by the recorder (#4424)', () => {
         result,
         { mech, flag: true },
       );
+    },
+  );
+
+  // The callee may change the validated member itself: `req.body` is the object
+  // the shallow copy holds in its `body` slot.
+  it.each([
+    ['a spread of the container', 'touch({ ...req });', warning],
+    ['a spread inside a nested literal', 'touch({ wrap: { ...req } });', warning],
+    ['a spread inside an array', 'touch([{ ...req }]);', warning],
+    ['a spread of an array holding the container', 'touch([...[req]]);', warning],
+    ['a copy made before the check', 'touch(copy);', warning, 'const copy = { ...req };'],
+    ['a copy of a copy', 'touch({ ...copy });', warning, 'const copy = { ...req };'],
+    [
+      'a spread one level down',
+      'touch({ ...outer.inner });',
+      warning,
+      'const outer = { inner: req };',
+    ],
+    [
+      'a spread at the outer level',
+      'touch({ ...outer });',
+      warning,
+      'const outer = { inner: req };',
+    ],
+    ['a spread of another member', 'touch({ ...req.other });', safe],
+    ['a spread of a fresh literal', 'touch({ ...{ n: 1 } });', safe],
+  ] as const)(
+    'sees a callee change req.body through %s (#4424)',
+    (_label, call, result, before = '') => {
+      const request = () => ({
+        body: {
+          host: 'good',
+          toString() {
+            return this.host;
+          },
+        },
+        query: changed,
+        other: {},
+      });
+      check(`${before} ${guard} ${call} ${sink}`, request, result);
     },
   );
 
@@ -515,12 +559,31 @@ describe('barrier values observed by the recorder (#4424)', () => {
     );
   }
 
+  // The same bodies as the rows that report a string member, with an object member.
+  it.each([
+    ['a spread of the checked object', 'touch({ ...data });'],
+    ['an object with the member copied in', 'const box = { n: data.host }; touch(box);'],
+  ])('sees a callee change an object member through %s (#4424)', (_label, between) => {
+    const member = () => ({
+      host: 'good',
+      toString() {
+        return this.host;
+      },
+    });
+    check(
+      `const data = req.body; ${guard.replace('req.body', 'data.host')} ${between} record(data.host);`,
+      () => ({ body: { host: member() }, query: changed }),
+      warning,
+      { mech: dataHostMech },
+    );
+  });
+
   // `{ ...req }` is a new object, but its `body` slot holds the same object as `req.body`.
   it.each([
     ['a spread of the container', 'touch({ ...req });', warning],
     ['a spread inside a nested literal', 'touch({ wrap: { ...req } });', warning],
     ['a spread of a conditional container', 'touch({ ...(flag ? req : req.other) });', warning],
-    ['a spread of the checked object', 'touch({ ...data });', safe],
+    ['a spread of the checked object', 'touch({ ...data });', overReported],
     ['a spread of another member', 'touch({ ...req.other });', safe],
     ['a spread of a fresh literal', 'touch({ ...{ n: 1 } });', safe],
     [
@@ -691,7 +754,7 @@ describe('barrier values observed by the recorder (#4424)', () => {
       'an object with a primitive copied in',
       'const data = req.body; const box = { n: data.host };',
       'touch(box);',
-      safe,
+      overReported,
     ],
     [
       'an array of another member',
@@ -764,7 +827,6 @@ describe('barrier values observed by the recorder (#4424)', () => {
     'const a = req.other; a.body = req.query;',
     'Object.assign(req.other, {body: req.query});',
     'observe(req.other);',
-    'observe({...req});',
     'Object.freeze(req);',
     'Object.assign(req, {other: req.query});',
     'Object.assign(req, { "": req.query });',
@@ -772,6 +834,12 @@ describe('barrier values observed by the recorder (#4424)', () => {
     'let a = req; a = {}; a.body = req.query;',
   ])('keeps the checked source property through %s', (between) => {
     check(`${guard} ${between} ${sink}`, scalar, safe);
+  });
+
+  // A callee handed a copy of the container holds the checked member in a slot of it,
+  // so it can change an object member. This body is a string: lost precision.
+  it('reports observe({...req}) although a string body cannot change', () => {
+    check(`${guard} observe({...req}); ${sink}`, scalar, overReported);
   });
 
   it.each(['observe(req.body);', "observe(req['body']);", 'observe(flag ? req.body : req.other);'])(

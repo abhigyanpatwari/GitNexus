@@ -174,7 +174,7 @@ function reachesHolder(
   const holder = valueOrigins(
     origins,
     useKey(subject.controllerBlock, subject.statementIndex, subject.subjectBinding),
-    [],
+    [subject.subjectProperty],
   );
   let path: BarrierPath = [write.property ?? null, ...(write.tail ?? [])];
   for (let depth = 0; depth <= INSIDE_DEPTH; depth++) {
