@@ -2083,7 +2083,15 @@ export interface ScopeResolver {
   /** Suppress all receiver dispatch when a captured type cannot prove its
    * runtime binding. Runs before compound and simple receiver lookup; the
    * caller records a receiver-unresolved outcome. */
-  readonly suppressReceiverLookup?: (typeRef: TypeRef) => boolean;
+  readonly suppressReceiverLookup?: (
+    typeRef: TypeRef,
+    context: {
+      readonly site: ReferenceSite;
+      readonly parsed: ParsedFile;
+      readonly scopes: ScopeResolutionIndexes;
+      readonly index: WorkspaceResolutionIndex;
+    },
+  ) => boolean;
 
   /**
    * True when a WRITE site is the language's module-export DECLARATION written
