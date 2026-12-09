@@ -716,20 +716,29 @@ class CsharpConstructorNames {
   ): QualifiedConstructorResult | undefined {
     const written = writtenCsharpTypePath(raw);
     const bare = !written.alias && !written.rooted && !written.path.includes('.');
-    const selectConstructor =
-      call?.site.constructorInitializer !== undefined || this.seesStaticImport(start);
-    if (bare && !selectConstructor) return undefined;
     const owners = this.ownersOf(start.file);
     if (
       !owners?.length ||
       owners.some((owner) => owner !== undefined && this.projects?.inputsUnknown(owner))
     )
       return undefined;
+    const selectConstructor =
+      call?.site.constructorInitializer !== undefined ||
+      this.seesStaticImport(start) ||
+      (call !== undefined && bare && this.declaresNestedType(start, written.path, owners));
+    if (bare && !selectConstructor) return undefined;
     if (selectConstructor && call) {
       const construction = this.staticConstruction(raw, start, owners, call);
       if (construction || bare) return construction;
     }
     return this.declaredTargets(raw, start, owners, bare);
+  }
+
+  /** A direct member of the containing type is in scope across all its partial declarations. */
+  private declaresNestedType(scope: NameScope, name: string, owners: readonly Project[]): boolean {
+    if (scope.kind !== 'Class') return false;
+    const path = joinName(scope.path, name);
+    return owners.every((owner) => this.compilations.get(owner)?.types.has(path));
   }
 
   private declaredTargets(
