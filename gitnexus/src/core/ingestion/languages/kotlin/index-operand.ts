@@ -6,6 +6,8 @@ import { extractTemplateArguments } from '../../utils/template-arguments.js';
 import {
   declaredKotlinIndexKey,
   kotlinIndexClass,
+  kotlinIndexEnum,
+  returnedKotlinParameter,
   unboundedKotlinParameter,
 } from './index-operators.js';
 import { isKotlinOrdinaryGetter } from './capture-side-channel.js';
@@ -172,7 +174,7 @@ function incompatibleNominalKey(
 ): boolean {
   const ctx = via.declarationContext;
   if (!ctx) return false;
-  if (unboundedKotlinParameter(expected, ctx.scope, via))
+  if (unboundedKotlinParameter(expected, ctx.scope, via) || returnedKotlinParameter(expected, via))
     return (
       STANDARD_KEYS.has(value) ||
       /^(integer|unsigned)\d+$/.test(value) ||
@@ -187,7 +189,7 @@ function incompatibleNominalKey(
   if (value.startsWith('<class>.')) {
     const name = value.slice(8);
     if (name === expected) return false;
-    return owner.type === 'Enum' || kotlinIndexClass(name, via)?.type === 'Enum';
+    return kotlinIndexEnum(owner) || kotlinIndexEnum(kotlinIndexClass(name, via));
   }
   return (
     STANDARD_KEYS.has(value) ||
@@ -244,6 +246,10 @@ function kotlinKeyValue(
   key: string,
   via: Extract<ElementAccessRoute, { kind: 'index' }>,
 ): string | undefined {
+  if (key.startsWith('<run>.')) {
+    if (via.hasDeclaration?.('run')) return;
+    key = key.slice(6);
+  }
   if (!key.startsWith('<conversion>.')) return key.replace(/^kotlin\./, '');
   const [, source, target] = key.split('.');
   if (!via.hasDeclaration?.(source) && !via.hasDeclaration?.(target)) return target;

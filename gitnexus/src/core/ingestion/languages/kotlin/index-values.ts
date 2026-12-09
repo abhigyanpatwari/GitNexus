@@ -1,10 +1,13 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import type { KotlinIndexDeclarations } from './index-operators.js';
+import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { canonicalName } from './identifiers.js';
 
 interface Value {
   result?: string;
   constant?: string;
   entries?: Set<string>;
+  returnedKeys?: Map<string, number>;
 }
 
 const NUMERIC = new Set(['Byte', 'Short', 'Int', 'Long', 'Float', 'Double']);
@@ -37,6 +40,26 @@ function safeInteger(token: string): bigint {
   return BigInt(clean);
 }
 
+/** Key position for an explicitly returned map on a local generic class. */
+function returnedMapKeys(decl: SyntaxNode): Map<string, number> {
+  const parameters = named(decl, 'type_parameters')?.namedChildren.map(
+    (p) => named(p, 'type_identifier')?.text,
+  );
+  const keys = new Map<string, number>();
+  if (!parameters) return keys;
+  for (const method of named(decl, 'class_body')?.namedChildren ?? []) {
+    if (method.type !== 'function_declaration' || named(method, 'type_parameters')) continue;
+    const name = named(method, 'simple_identifier')?.text,
+      written = named(method, 'user_type')?.text;
+    if (!name || !written || !/^(?:kotlin\.collections\.)?(?:Map|MutableMap)\s*</.test(written))
+      continue;
+    const key = typeApplicationArguments(written)?.[0];
+    const index = key ? parameters.indexOf(key) : -1;
+    keys.set(name, keys.has(name) ? -1 : index);
+  }
+  return keys;
+}
+
 function moduleDeclaration(decl: SyntaxNode): [string, Value] | undefined {
   if (decl.type === 'class_declaration') {
     const name = named(decl, 'type_identifier')?.text;
@@ -45,7 +68,10 @@ function moduleDeclaration(decl: SyntaxNode): [string, Value] | undefined {
       ?.namedChildren.filter((n) => n.type === 'enum_entry')
       .map((n) => named(n, 'simple_identifier')?.text)
       .filter((n): n is string => !!n);
-    return [name, { result: '<class>.' + name, entries: new Set(entries) }];
+    return [
+      name,
+      { result: '<class>.' + name, entries: new Set(entries), returnedKeys: returnedMapKeys(decl) },
+    ];
   }
   if (decl.type === 'function_declaration') {
     const name = named(decl, 'simple_identifier')?.text;
@@ -67,28 +93,58 @@ function moduleDeclaration(decl: SyntaxNode): [string, Value] | undefined {
   ];
 }
 
-function expressionFunction(node: SyntaxNode): SyntaxNode | undefined {
-  for (let at = node.parent; at; at = at.parent) {
-    if (
-      [
-        'lambda_literal',
-        'anonymous_function',
-        'statements',
-        'block',
-        'if_expression',
-        'when_expression',
-      ].includes(at.type)
-    )
+function straightStatements(child: SyntaxNode, operand: SyntaxNode): boolean {
+  const names = new Set(
+    [operand, ...operand.descendantsOfType('simple_identifier')].map((n) => n.text),
+  );
+  for (let prior = child.previousNamedSibling; prior; prior = prior.previousNamedSibling) {
+    if (prior.isExtra) continue;
+    if (prior.type !== 'property_declaration' || prior.firstChild?.text !== 'val') return false;
+    const decl = named(prior, 'variable_declaration'),
+      name = decl && named(decl, 'simple_identifier')?.text;
+    if (!name || names.has(name) || prior.lastNamedChild?.type !== 'simple_identifier')
+      return false;
+  }
+  return true;
+}
+
+function isPlainRun(lambda: SyntaxNode): boolean {
+  if (named(lambda, 'lambda_parameters')) return false;
+  const suffix = lambda.parent?.parent,
+    call = suffix?.parent;
+  return (
+    suffix?.type === 'call_suffix' &&
+    suffix.namedChildCount === 1 &&
+    call?.type === 'call_expression' &&
+    call.firstNamedChild?.type === 'simple_identifier' &&
+    call.firstNamedChild.text === 'run'
+  );
+}
+
+function topLevelExpressionBody(body: SyntaxNode): SyntaxNode | undefined {
+  const fn = body.parent;
+  if (
+    body.firstChild?.type === '=' &&
+    fn?.type === 'function_declaration' &&
+    fn.parent?.type === 'source_file' &&
+    !fn.children.some((c) => c.type === '.')
+  )
+    return fn;
+}
+
+function expressionFunction(node: SyntaxNode): { fn: SyntaxNode; inRun: boolean } | undefined {
+  let inRun = false;
+  for (let child = node, at = child.parent; at; child = at, at = at.parent) {
+    if (at.type === 'statements' && !straightStatements(child, node)) return;
+    if (at.type === 'lambda_literal') {
+      if (!isPlainRun(at)) return;
+      inRun = true;
+    }
+    if (['anonymous_function', 'block', 'if_expression', 'when_expression'].includes(at.type))
       return;
     if (at.type !== 'function_body') continue;
-    const fn = at.parent;
-    if (
-      at.firstChild?.type === '=' &&
-      fn?.type === 'function_declaration' &&
-      fn.parent?.type === 'source_file'
-    )
-      return fn;
-    return;
+    const fn = topLevelExpressionBody(at);
+    return fn && { fn, inRun };
   }
 }
 
@@ -154,9 +210,37 @@ function declaredExpression(
     return '<enum>.' + owner.text;
 }
 
+function rememberReturnedKey(
+  node: SyntaxNode,
+  values: Map<string, Value>,
+  params: Map<string, string | undefined>,
+  facts: KotlinIndexDeclarations,
+): void {
+  let suffix: SyntaxNode | null = node;
+  while (suffix && suffix.type !== 'indexing_suffix') suffix = suffix.parent;
+  const access = suffix?.parent;
+  const call = access?.firstNamedChild;
+  const navigation = call?.firstNamedChild;
+  if (call?.type !== 'call_expression' || navigation?.type !== 'navigation_expression') return;
+  const receiver = navigation.firstNamedChild,
+    member = navigation.lastNamedChild?.lastNamedChild;
+  if (receiver?.type !== 'simple_identifier' || member?.type !== 'simple_identifier') return;
+  const type = params.get(receiver.text),
+    owner = type && /^(\w+)\s*</.exec(type)?.[1];
+  if (!owner) return;
+  const index = values.get(owner)?.returnedKeys?.get(member.text);
+  if (index === undefined || index < 0) return;
+  const key = typeApplicationArguments(type)?.[index];
+  if (key)
+    facts.returnedKeys[`${access.startPosition.row + 1}:${access.startPosition.column}`] = key;
+}
+
 /** Collect immutable top-level facts once, using them only in an expression
- * body with no intervening block, flow narrowing or shadowing parameter. */
-export function kotlinIndexValues(root: SyntaxNode): (node: SyntaxNode) => string | undefined {
+ * body, including unshadowed lexical names in ordinary run blocks. */
+export function kotlinIndexValues(
+  root: SyntaxNode,
+  facts: KotlinIndexDeclarations,
+): (node: SyntaxNode) => string | undefined {
   const values = new Map<string, Value>();
   for (const decl of root.namedChildren) {
     const fact = moduleDeclaration(decl);
@@ -164,10 +248,13 @@ export function kotlinIndexValues(root: SyntaxNode): (node: SyntaxNode) => strin
   }
   const byFunction = new Map<number, Map<string, string | undefined>>();
   return (node) => {
-    const fn = expressionFunction(node);
-    if (!fn) return;
+    const site = expressionFunction(node);
+    if (!site) return;
+    const { fn, inRun } = site;
     const params = byFunction.get(fn.id) ?? parameters(fn);
     byFunction.set(fn.id, params);
-    return declaredExpression(node, values, params);
+    rememberReturnedKey(node, values, params, facts);
+    const value = declaredExpression(node, values, params);
+    return value && inRun ? '<run>.' + value : value;
   };
 }

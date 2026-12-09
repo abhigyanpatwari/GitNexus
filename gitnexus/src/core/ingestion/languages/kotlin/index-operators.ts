@@ -9,6 +9,8 @@ type Route = Extract<ElementAccessRoute, { kind: 'index' }>;
 export interface KotlinIndexDeclarations {
   readonly operators: Record<string, string>;
   readonly parameters: Record<string, readonly string[]>;
+  readonly enums: Record<string, true>;
+  readonly returnedKeys: Record<string, string>;
 }
 const declarations = new Map<string, KotlinIndexDeclarations>();
 const named = (node: SyntaxNode, kind: string) =>
@@ -57,12 +59,13 @@ export function recordKotlinIndexDeclaration(
   const parameters = indexParameters(decl);
   if (parameters.length) facts.parameters[site] = parameters;
   if (decl.type !== 'class_declaration') return;
+  if (named(decl, 'enum_class_body')) facts.enums[site] = true;
   const key = soleOperator(decl);
   if (key) facts.operators[site] = key;
 }
 
 export function setKotlinIndexDeclarations(file: string, facts?: KotlinIndexDeclarations): void {
-  if (facts && (Object.keys(facts.operators).length || Object.keys(facts.parameters).length))
+  if (facts && Object.values(facts).some((records) => Object.keys(records).length))
     declarations.set(file, facts);
   else declarations.delete(file);
 }
@@ -97,6 +100,28 @@ export function kotlinIndexClass(name: string, via: Route) {
     (first.type === 'Class' || first.type === 'Enum')
   )
     return first;
+}
+
+export function kotlinIndexEnum(def: ReturnType<typeof kotlinIndexClass>): boolean {
+  const pos = def?.declarationRange;
+  return (
+    def?.type === 'Enum' ||
+    (!!pos && declarations.get(def.filePath)?.enums?.[`${pos.startLine}:${pos.startCol}`] === true)
+  );
+}
+
+export function returnedKotlinParameter(name: string, via: Route): boolean {
+  const ctx = via.declarationContext,
+    site = ctx?.useSite;
+  const file = site && ctx.indexes.scopeTree.getScope(site.inScope)?.filePath;
+  const pos = site?.atRange;
+  if (
+    !file ||
+    !pos ||
+    declarations.get(file)?.returnedKeys?.[`${pos.startLine}:${pos.startCol}`] !== name
+  )
+    return false;
+  return unboundedKotlinParameter(name, site.inScope, via);
 }
 
 export function declaredKotlinIndexKey(container: string, via: Route): string | undefined {

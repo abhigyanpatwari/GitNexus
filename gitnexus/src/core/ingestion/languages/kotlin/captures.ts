@@ -184,8 +184,13 @@ export function emitKotlinScopeCaptures(
 
   const matches = getKotlinScopeQuery().matches(tree.rootNode);
   const scopeNodes = new Set<number>();
-  const indexValues = kotlinIndexValues(tree.rootNode);
-  const indexDeclarations: KotlinIndexDeclarations = { operators: {}, parameters: {} };
+  const indexDeclarations: KotlinIndexDeclarations = {
+    operators: {},
+    parameters: {},
+    enums: {},
+    returnedKeys: {},
+  };
+  const indexValues = kotlinIndexValues(tree.rootNode, indexDeclarations);
   const indexFacts: KotlinIndexFacts = {
     evidence: (node) => kotlinIndexOperand(node, indexValues),
     ordinaryGetters: [],
