@@ -1,7 +1,13 @@
 import type { Range, ReferenceKind } from 'gitnexus-shared';
 import type { DecodedReceiverChain } from '../utils/receiver-chain-codec.js';
 
+export type TypeReferenceSuppressionReason =
+  | 'type-reference-unresolved'
+  | 'type-reference-inapplicable'
+  | 'type-reference-ambiguous';
+
 export type ResolutionSuppressionReason =
+  | TypeReferenceSuppressionReason
   | 'external-call-target'
   | 'adl-ordinary-lookup-blocked'
   | 'conversion-rank-tied'
