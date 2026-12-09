@@ -37,7 +37,7 @@ function singleIndexParameter(member: SyntaxNode): string | undefined {
     decl = decl.childForFieldName('declarator') ?? decl.firstNamedChild;
   if (decl?.type !== 'function_declarator') return;
   const name = decl.childForFieldName('declarator');
-  if (name?.type !== 'operator_name' || name.text.replace(/\s/g, '') !== 'operator[]') return;
+  if (name?.type !== 'operator_name' || name.text.replaceAll(/\s/g, '') !== 'operator[]') return;
   const params = decl.childForFieldName('parameters')?.namedChildren.filter((p) => !p.isExtra);
   if (params?.length !== 1) return '';
   const key = params[0].childForFieldName('type')?.text;
@@ -229,5 +229,5 @@ export function cppExpressionOperand(node: SyntaxNode): string | undefined {
   const cast = /^(?:static_cast|const_cast|reinterpret_cast)<([\w *]+)>$/
     .exec(spelling ?? '')?.[1]
     .trim();
-  if (cast) return '<cast>.' + cast.replace(/\s+/g, '.');
+  if (cast) return '<cast>.' + cast.replaceAll(/\s+/g, '.');
 }

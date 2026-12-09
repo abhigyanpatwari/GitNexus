@@ -20,7 +20,7 @@ function leadingStatement(node: SyntaxNode): SyntaxNode | undefined {
 
 function entryParameterType(name: string, statement?: SyntaxNode): string | undefined {
   const block = statement?.parent;
-  if (!block || block.firstNamedChild?.id !== statement.id) return undefined;
+  if (!statement || block?.firstNamedChild?.id !== statement.id) return undefined;
   const fn = block.parent;
   if (fn?.childForFieldName('body')?.id !== block.id) return undefined;
   const param = fn

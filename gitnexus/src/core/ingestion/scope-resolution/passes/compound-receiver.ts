@@ -38,9 +38,12 @@ import {
   matchingOpenParen,
   stripTemplateArguments,
 } from '../../utils/template-arguments.js';
-import type { DecodedReceiverChain } from '../../utils/receiver-chain-codec.js';
 import { indexAccessRoute, IndexOperandCheck } from './index-access.js';
-import { decodeReceiverChain, hasRejectedIndexOperand } from '../../utils/receiver-chain-codec.js';
+import {
+  decodeReceiverChain,
+  hasRejectedIndexOperand,
+  type DecodedReceiverChain,
+} from '../../utils/receiver-chain-codec.js';
 import {
   namespaceCallReturnType,
   producerTypeRef,

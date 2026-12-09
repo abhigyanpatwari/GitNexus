@@ -19,8 +19,12 @@
  * read (lazily, at resolution time), `phpProvider` is fully initialized.
  */
 
-import type { ParsedFile, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import {
+  SupportedLanguages,
+  type ParsedFile,
+  type ReferenceSite,
+  type SymbolDefinition,
+} from 'gitnexus-shared';
 import { decodeReceiverChain, hasRejectedIndexOperand } from '../../utils/receiver-chain-codec.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
