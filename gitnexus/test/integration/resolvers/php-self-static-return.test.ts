@@ -739,6 +739,7 @@ class Query
     public function mixedUp(?array $f, int|array $g): static { return $this; }
     public function call(callable $c): static { return $this; }
     public function closure(\\Closure $c): static { return $this; }
+    public function bareClosure(Closure $c): static { return $this; }
     public function object(object $o): static { return $this; }
     public function text(string $s): static { return $this; }
     public function limit(int $n): static { return $this; }
@@ -769,6 +770,7 @@ function arrayToString(Query $q): string { return $q->text([])->run(); }
 function intToBool(Query $q): string { return $q->boolean(1)->run(); }
 function nullToArray(Query $q): string { return $q->where(null)->run(); }
 function arrayToClosure(Query $q): string { return $q->closure([])->run(); }
+function arrowToBareClosure(Query $q): string { return $q->bareClosure(fn() => 1)->run(); }
 function stringToIterable(Query $q): string { return $q->each('x')->run(); }
 function arrayToObject(Query $q): string { return $q->object([])->run(); }
 function closureToString(Query $q): string { return $q->text(function () {})->run(); }
@@ -807,9 +809,11 @@ function classConstant(Query $q): string { return $q->where(Query::class)->run()
     expect(runTargets(caller)).toEqual(['Method:src/Literals.php:Query.run#0']);
   });
 
-  // The first twelve are a TypeError in php; `unknownName` is "Unknown named
-  // parameter $where"; a variable and a class constant have a type this check
-  // does not know (php runs the first and rejects the second: `Query::class` is a string).
+  // The first thirteen are a TypeError in php (`arrowToBareClosure`: in `namespace App` a
+  // bare `Closure` is `App\Closure`, "must be of type App\Closure, Closure given").
+  // `unknownName` is "Unknown named parameter $where"; a variable and a class
+  // constant have a type this check does not know (php runs the first and rejects
+  // the second: `Query::class` is a string).
   it.each([
     'falseToTrue',
     'trueToFalse',
@@ -818,6 +822,7 @@ function classConstant(Query $q): string { return $q->where(Query::class)->run()
     'intToBool',
     'nullToArray',
     'arrayToClosure',
+    'arrowToBareClosure',
     'stringToIterable',
     'arrayToObject',
     'closureToString',

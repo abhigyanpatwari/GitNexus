@@ -125,9 +125,9 @@ const LITERAL_FITS: Readonly<Record<string, ReadonlySet<string>>> = {
   false: new Set(['bool', 'false']),
   null: new Set(['null']),
   array: new Set(['array', 'iterable']),
-  // `Closure` is read as the built-in class. A namespaced file that neither imports
-  // it nor writes the backslash names another class: the index does not track that.
-  closure: new Set(['closure', '\\closure', 'callable', 'object']),
+  // Only the written-out global name: in a namespaced file a bare `Closure` is
+  // `App\Closure` unless imported, and php rejects a closure for it.
+  closure: new Set(['\\closure', 'callable', 'object']),
 };
 
 function acceptsArgumentType(
