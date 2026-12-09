@@ -76,6 +76,13 @@ export function extractParsedFile(
     });
     return extractScope(captures, filePath, provider);
   } catch (err) {
+    // Callers drain the capture side channel only for a produced ParsedFile,
+    // so discard whatever the capture pass recorded before the failure.
+    try {
+      provider.collectCaptureSideChannel?.(filePath);
+    } catch {
+      // The extraction failure below is the one to report.
+    }
     const message = `scope extraction failed for ${filePath}: ${
       err instanceof Error ? err.message : String(err)
     }`;

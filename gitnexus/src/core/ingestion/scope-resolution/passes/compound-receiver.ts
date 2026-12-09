@@ -107,6 +107,9 @@ export function parseMapTupleSentinel(
 type ReceiverTypeRecorder = (spelling: string, defId: string) => void;
 
 interface ResolveCompoundReceiverOptions {
+  /** Read method result evidence only in an expression known to invoke the method. */
+  readonly inferBoundMethodResults?: MethodResultLookup;
+  readonly receiverBindingIsInstance?: (binding: TypeRef) => boolean;
   readonly onNameFallback?: () => void;
   readonly lookupPosition?: TypeRef['lookupPosition'];
   readonly namespaceTargetsAt?: (
@@ -861,6 +864,7 @@ function typeOfMemberOnClass(
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions,
   invoked = true,
+  inferredResult?: MethodResultLookup,
 ): FoldState | undefined {
   const classScopeByDefId = index.classScopeByDefId;
   const ownerChain = [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)];
@@ -934,7 +938,8 @@ function typeOfMemberOnClass(
       };
     }
   }
-  return undefined;
+  const def = inferredMethodCallResult(owner, memberName, ownerChain, index, inferredResult);
+  return def && { def, declaredType: undefined, declaredAtScope: undefined };
 }
 
 /**
@@ -1074,6 +1079,7 @@ function foldReceiverChainState(
     declaredAtScope: baseBinding?.declaredAtScope,
     lookupPosition: baseBinding?.lookupPosition ?? options.lookupPosition,
   };
+  const callsOnValue = inferredResultForCallChain(chain, options.inferBoundMethodResults);
 
   for (const step of chain.steps) {
     // A position whose declared type named no class can only be advanced by an
@@ -1223,6 +1229,7 @@ function foldReceiverChainState(
       index,
       options,
       step.kind === 'call',
+      callsOnValue,
     );
     if (next === undefined) return undefined;
     current = next;
@@ -1482,7 +1489,12 @@ export function resolveCompoundReceiverClass(
           tb.declaredAtScope,
           scopes,
           index,
-          { ...options, lookupPosition: tb.lookupPosition, receiverChain: undefined },
+          {
+            ...options,
+            lookupPosition: tb.lookupPosition,
+            receiverChain: undefined,
+            inferBoundMethodResults: methodResultForBinding(tb, options.inferBoundMethodResults),
+          },
           depth + 1,
         );
         if (dottedCall !== undefined) return dottedCall;
@@ -1720,7 +1732,15 @@ export function resolveCompoundReceiverClass(
       }
     }
 
-    if (retType === undefined) return undefined;
+    if (retType === undefined) {
+      return inferredMethodCallResult(
+        objClass,
+        methodName,
+        ownerChain,
+        index,
+        inferredResultOnValue(objExpr, objIsClassConstant, inScope, scopes, options),
+      );
+    }
     if (retType.receiverRelative === true) return receiverClass;
     return classOfReturnType(retType, scopes, options);
   }
@@ -1955,7 +1975,7 @@ export function resolveCompoundReceiverClass(
           inScope,
           scopes,
           index,
-          options,
+          { ...options, inferBoundMethodResults: undefined },
           depth + 1,
         );
         if (asCall !== undefined) return asCall;
@@ -2015,6 +2035,72 @@ function stripCallParens(segment: string): string {
   const open = segment.indexOf('(');
   if (open === -1) return segment;
   return segment.slice(0, open);
+}
+
+/** A constructor-inferred binding records a callee, including one with a compound receiver. */
+export function methodResultForBinding(
+  binding: TypeRef,
+  lookup: MethodResultLookup | undefined,
+): MethodResultLookup | undefined {
+  return binding.source === 'constructor-inferred' ? lookup : undefined;
+}
+
+/** A grouped construction such as (Factory()) can be the base of a structural call chain. */
+function inferredResultForCallChain(
+  chain: DecodedReceiverChain,
+  lookup: MethodResultLookup | undefined,
+): MethodResultLookup | undefined {
+  if (!lookup || !chain.baseReceiverName.endsWith(')')) return undefined;
+  return chain.steps.every((step) => step.kind === 'call') ? lookup : undefined;
+}
+
+/** Fetching a method through a class leaves its receiver unbound. Determine whether this expression supplies one. */
+function inferredResultOnValue(
+  expression: string,
+  isClassConstant: boolean,
+  scope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  options: ResolveCompoundReceiverOptions,
+): MethodResultLookup | undefined {
+  const lookup = options.inferBoundMethodResults;
+  if (!lookup || isClassConstant) return undefined;
+  if (expression.endsWith(')')) return lookup;
+  const binding = findReceiverTypeBinding(scope, expression, scopes, {
+    position: options.lookupPosition,
+  });
+  if (!binding || binding.declaredSpelling !== undefined) return undefined;
+  if (binding.source === 'self')
+    return options.receiverBindingIsInstance?.(binding) ? lookup : undefined;
+  return binding.source === 'parameter-annotation' ||
+    binding.source === 'annotation' ||
+    binding.source === 'constructor-inferred'
+    ? lookup
+    : undefined;
+}
+
+/** Only the first owner declaring the method can supply its result. */
+function inferredMethodCallResult(
+  receiver: SymbolDefinition,
+  methodName: string,
+  ownerChain: readonly string[],
+  index: WorkspaceResolutionIndex,
+  lookup: MethodResultLookup | undefined,
+): SymbolDefinition | undefined {
+  if (!lookup) return undefined;
+  for (const ownerId of ownerChain) {
+    const ownerScope = index.classScopeByDefId.get(ownerId);
+    const members = ownerScope?.bindings.get(methodName);
+    if (!members?.length) continue;
+    const member = members.length === 1 ? members[0]?.def : undefined;
+    if (member?.type !== 'Method') return undefined;
+    const origin = lookup(member, methodName);
+    if (origin === 'receiver') return receiver;
+    if (origin === 'declaring-type') {
+      return ownerScope?.ownedDefs.find((def) => def.nodeId === ownerId);
+    }
+    return undefined;
+  }
+  return undefined;
 }
 
 /** True when `startScope` sits under a Class scope with no Function

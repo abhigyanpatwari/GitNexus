@@ -23,7 +23,7 @@ import { indexPhpFluentArguments } from './fluent-arguments.js';
 import { phpCallerPrivateOwners, phpMemberIsAccessible } from './member-visibility.js';
 import { collectTransitiveTraits, rememberDirectTraitUse } from './trait-use.js';
 import type { ParsedFile } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import {
   findReceiverTypeBinding,
@@ -351,7 +351,7 @@ function phpEmitUnresolvedReceiverEdges(
         sourceId: callerGraphId,
         targetId: tgtGraphId,
         type: 'CALLS',
-        confidence: 0.6,
+        confidence: EdgeConfidence.uniqueMethodNameFallback,
         reason: 'php-unresolved-receiver-fallback',
       });
       emitted++;
