@@ -38,6 +38,42 @@ it('compiles Spring queries on first use and reuses them across files', async (t
   }
 });
 
+describe('extractSpringRoutes: array-valued paths', () => {
+  // Every listed path is served (Spring MVC), under the class prefix when there is one. The query
+  // matches once per array element, so each element is its own match and none is dropped.
+  const SOURCE = `
+@RestController
+@RequestMapping("/p")
+class C {
+  @GetMapping({"/a", "/b"}) String arr() { return ""; }
+  @GetMapping(path = {"/c", "/d"}) String named() { return ""; }
+  @PostMapping(value = {"/e", "/f"}) String value() { return ""; }
+  @GetMapping("/g") String one() { return ""; }
+}
+@RestController
+class Plain {
+  @RequestMapping(path = {"/x", "/y"}, method = RequestMethod.PUT) String put() { return ""; }
+}
+`;
+
+  it('emits one route per listed path, in every spelling', () => {
+    const routes = extractSpringRoutes(parse(SOURCE), 'C.java')
+      .map((route) => `${route.httpMethod} ${route.prefix ?? ''}${route.routePath}`)
+      .sort(compareCodeUnits);
+    assert.deepEqual(routes, [
+      'GET /p/a',
+      'GET /p/b',
+      'GET /p/c',
+      'GET /p/d',
+      'GET /p/g',
+      'POST /p/e',
+      'POST /p/f',
+      'PUT /x',
+      'PUT /y',
+    ]);
+  });
+});
+
 describe('extractSpringRoutes', () => {
   it('extracts method-level routes with class-level @RequestMapping prefix', () => {
     const tree = parse(`
