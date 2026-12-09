@@ -36,20 +36,22 @@ export function declarationAnnotations(node: Parser.SyntaxNode): Parser.SyntaxNo
   );
 }
 
+/** Adds the simple names of the types written at or below `node` to `out`. */
+function collectTypeNames(node: Parser.SyntaxNode, out: string[]): void {
+  // `Handler<Api>` implements Handler; the type arguments name no implemented interface.
+  if (node.type === 'type_arguments') return;
+  if (node.type === 'type_identifier' || node.type === 'scoped_type_identifier') {
+    out.push(node.text.slice(node.text.lastIndexOf('.') + 1));
+    return;
+  }
+  for (const child of node.namedChildren) collectTypeNames(child, out);
+}
+
 export function implementedInterfaceNames(typeNode: Parser.SyntaxNode): string[] {
   const interfacesNode = typeNode.childForFieldName('interfaces');
   if (!interfacesNode) return [];
   const out: string[] = [];
-  const visit = (node: Parser.SyntaxNode): void => {
-    // `Handler<Api>` implements Handler; the type arguments name no implemented interface.
-    if (node.type === 'type_arguments') return;
-    if (node.type === 'type_identifier' || node.type === 'scoped_type_identifier') {
-      out.push(node.text.slice(node.text.lastIndexOf('.') + 1));
-      return;
-    }
-    for (const child of node.namedChildren) visit(child);
-  };
-  visit(interfacesNode);
+  collectTypeNames(interfacesNode, out);
   return out;
 }
 
@@ -170,16 +172,8 @@ const SUPERTYPE_CLAUSES = new Set(['superclass', 'super_interfaces', 'extends_in
 /** Simple names of the superclass and superinterfaces a type declares. */
 function supertypeNames(type: Parser.SyntaxNode): string[] {
   const out: string[] = [];
-  const visit = (node: Parser.SyntaxNode): void => {
-    if (node.type === 'type_arguments') return;
-    if (node.type === 'type_identifier' || node.type === 'scoped_type_identifier') {
-      out.push(node.text.slice(node.text.lastIndexOf('.') + 1));
-      return;
-    }
-    for (const child of node.namedChildren) visit(child);
-  };
   for (const child of type.namedChildren) {
-    if (SUPERTYPE_CLAUSES.has(child.type)) visit(child);
+    if (SUPERTYPE_CLAUSES.has(child.type)) collectTypeNames(child, out);
   }
   return out;
 }
