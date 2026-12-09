@@ -540,9 +540,12 @@ function handler() {} function other() {}`);
 
   it('checks folded paths against the resolved router at registrations, builders, mounts and helper calls', () => {
     const router = Router();
-    for (const invalid of ['/items/:id?', '/adjacent/:a:b']) {
-      expect(() => router.get(invalid, () => undefined)).toThrow(TypeError);
-    }
+    // Express 5 (path-to-regexp 8) rejects both: `?` is no longer an operator, and two
+    // parameters need text between them, so `/adjacent/:a:b` throws rather than reading `:a` and `:b`.
+    expect(() => router.get('/items/:id?', () => undefined)).toThrow(/Unexpected \? at index/);
+    expect(() => router.get('/adjacent/:a:b', () => undefined)).toThrow(
+      /Missing text before "b" param/,
+    );
     expect(() => router.use('/docs{/v2}', () => undefined)).not.toThrow();
     const result = resolve({
       'routes.ts': `
