@@ -207,6 +207,46 @@ describe('watch path selection', () => {
     }
   });
 
+  it.each(['', '   ', '\t'])(
+    'rejects a blank --name %j before it changes the environment',
+    async (name) => {
+      const names = [
+        'GITNEXUS_MAX_FILE_SIZE',
+        'GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS',
+        'GITNEXUS_VERBOSE',
+      ] as const;
+      for (const variable of names) vi.stubEnv(variable, process.env[variable]);
+      const baseline = { maxFileSize: undefined, workerTimeout: undefined, verbose: undefined };
+      try {
+        const before = names.map((variable) => process.env[variable]);
+
+        await expect(
+          resolveWatchOptions(repoPath, { name, maxFileSize: '2048' }, baseline),
+        ).rejects.toThrow('--name must not be empty.');
+
+        expect(names.map((variable) => process.env[variable])).toEqual(before);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it('keeps a usable --name for the registry', async () => {
+    const names = [
+      'GITNEXUS_MAX_FILE_SIZE',
+      'GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS',
+      'GITNEXUS_VERBOSE',
+    ] as const;
+    for (const variable of names) vi.stubEnv(variable, process.env[variable]);
+    const baseline = { maxFileSize: undefined, workerTimeout: undefined, verbose: undefined };
+    try {
+      const resolved = await resolveWatchOptions(repoPath, { name: 'api' }, baseline);
+      expect(resolved.registryName).toBe('api');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('ignores unsupported repository defaults but rejects explicit unsupported CLI flags', async () => {
     await fs.writeFile(
       path.join(repoPath, '.gitnexusrc'),

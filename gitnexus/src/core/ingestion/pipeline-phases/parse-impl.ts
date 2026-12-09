@@ -52,6 +52,7 @@ import {
   resolveRouteHandlerSymbols,
   buildExportedTypeMapFromGraph,
   type ExportedTypeMap,
+  type MountedRouteCollision,
 } from '../call-processor.js';
 import { createSemanticModel, type MutableSemanticModel } from '../model/index.js';
 import {
@@ -462,6 +463,7 @@ export async function runChunkedParseAndResolve(
   allExtractedRoutes: ExtractedRoute[];
   allDecoratorRoutes: ExtractedDecoratorRoute[];
   selectedRoutes: ReadonlySet<ExtractedRoute | ExtractedDecoratorRoute>;
+  mountedRouteCollisions: ReadonlyMap<string, MountedRouteCollision>;
   allToolDefs: ExtractedToolDef[];
   allORMQueries: ExtractedORMQuery[];
   bindingAccumulator: BindingAccumulator;
@@ -1590,6 +1592,11 @@ export async function runChunkedParseAndResolve(
     routeFactGroups.set(resolve, group);
   }
   const resolvedRoutesByFile = new Map<string, ExtractedDecoratorRoute[]>();
+  // Keyed like the fact family, by its resolver: a route asks the one of its own file.
+  const remounts = new Map<
+    NonNullable<LanguageProvider['resolveRouteFacts']>,
+    (route: ExtractedDecoratorRoute) => readonly ExtractedDecoratorRoute[]
+  >();
   for (const [resolve, files] of routeFactGroups) {
     for (const route of resolve(files, {
       resolveImportTargets: resolveRouteModuleTargets,
@@ -1599,6 +1606,10 @@ export async function runChunkedParseAndResolve(
       routes.push(route);
       resolvedRoutesByFile.set(route.filePath, routes);
     }
+    const remount = getProviderForFile(files[0].filePath)?.resolveRouteMounts?.(files, {
+      resolveImportTargets: resolveRouteModuleTargets,
+    });
+    if (remount) remounts.set(resolve, remount);
   }
   // Preserve the capture slot across sub-batch, chunk and cache boundaries.
   // Insert before path expansion can change the decorator array's positions.
@@ -1617,7 +1628,17 @@ export async function runChunkedParseAndResolve(
     if (index < allDecoratorRoutes.length) withResolvedRoutes.push(allDecoratorRoutes[index]);
   }
   allDecoratorRoutes.length = 0;
-  for (const route of withResolvedRoutes) allDecoratorRoutes.push(route);
+  // A mount another file declares re-homes routes a file already emitted. Each
+  // route goes to the resolver of its own fact family, once the capture slots
+  // above are settled.
+  for (const route of withResolvedRoutes) {
+    const resolve = remounts.size
+      ? getProviderForFile(route.filePath)?.resolveRouteFacts
+      : undefined;
+    const remount = resolve && remounts.get(resolve);
+    if (!remount) allDecoratorRoutes.push(route);
+    else for (const mounted of remount(route)) allDecoratorRoutes.push(mounted);
+  }
 
   // FastAPI router-prefix resolution (cross-file).
   //
@@ -1973,6 +1994,7 @@ export async function runChunkedParseAndResolve(
     };
   });
   const selectedRoutes = new Set<ExtractedRoute | ExtractedDecoratorRoute>();
+  const mountedRouteCollisions = new Map<string, MountedRouteCollision>();
   const routeHandlerSymbols = resolveRouteHandlerSymbols(
     model,
     allExtractedRoutes,
@@ -1996,6 +2018,7 @@ export async function runChunkedParseAndResolve(
       },
     },
     selectedRoutes,
+    mountedRouteCollisions,
   );
   return {
     exportedTypeMap,
@@ -2005,6 +2028,7 @@ export async function runChunkedParseAndResolve(
     allExtractedRoutes,
     allDecoratorRoutes,
     selectedRoutes,
+    mountedRouteCollisions,
     allToolDefs,
     allORMQueries,
     bindingAccumulator,
