@@ -673,6 +673,43 @@ describe('barrier values observed by the recorder (#4424)', () => {
     );
   });
 
+  // A value that an expression hands over may be one of the values it is made of: a call
+  // result, a conditional, a sequence, a default, an element of a loop.
+  const helpers =
+    'const id = (v) => v; const pick = (v) => [v]; const other = { host: "o" }; function Box(v) { this.v = v; }';
+  const write = 'y.host = req.query;';
+  const loop = (header: string) => `${header} { ${write} }`;
+  it.each([
+    ['a call result', 'const y = id(data);', write, warning],
+    ['a method call result', 'const y = [data].map((v) => v)[0];', write, warning],
+    ['a constructed object', 'const y = new Box(data);', 'y.v.host = req.query;', warning],
+    ['a call result of another member', 'const y = id(req.other);', write, safe],
+    ['a sequence', 'const y = (0, data);', write, warning],
+    ['a conditional', 'const y = flag ? other : data;', write, warning],
+    ['a chained assignment', 'let z; const y = (z = data);', write, warning],
+    ['an array pattern over a literal', 'const [y] = [flag ? other : data];', write, warning],
+    ['an object pattern over a call result', 'const { x: y } = { x: id(data) };', write, warning],
+    ['a default of an object pattern', 'const { d: y = data } = {};', write, warning],
+    ['a default of an array pattern', 'const [y = data] = [];', write, warning],
+    ['a default in an assignment', 'let y; ({ y = data } = {});', write, warning],
+    ['a nested default', 'const { a: { y = data } = {} } = {};', write, warning],
+    ['a loop over a literal', '', loop('for (const y of [data])'), warning],
+    ['a loop over a call result', '', loop('for (const y of pick(data))'), warning],
+    ['a loop over a conditional', '', loop('for (const y of flag ? [] : [data])'), warning],
+    ['a loop over a spread literal', 'const l = [data];', loop('for (const y of [...l])'), warning],
+    ['a default in a loop pattern', '', loop('for (const [y = data] of [[]])'), warning],
+    ['a loop over another member', '', loop('for (const y of pick(req.other))'), safe],
+    // `other || data` is `other`, a truthy object: lost precision.
+    ['a logical expression', 'const y = other || data;', write, overReported],
+  ] as const)('follows a value that comes out of %s (#4424)', (_label, before, after, result) => {
+    check(
+      `const data = req.body; ${helpers} ${before} if (!isValidText(data.host)) return; ${after} record(data.host);`,
+      nestedRequest,
+      result,
+      { mech: dataHostMech },
+    );
+  });
+
   // The same bodies as the rows that report a string member, with an object member.
   it.each([
     ['a spread of the checked object', 'touch({ ...data });'],

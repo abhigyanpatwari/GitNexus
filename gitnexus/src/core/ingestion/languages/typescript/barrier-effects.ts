@@ -144,12 +144,14 @@ const SHORT_CIRCUIT_OPERATORS = new Set(['||', '&&', '??']);
 
 /**
  * An operand an argument hands to the callee. A copied one reaches the callee as a shallow
- * copy. A nested one lies inside a container the argument builds, not at its top.
+ * copy. A nested one lies inside a container the argument builds, or comes out of a call;
+ * `elements` marks one whose elements, not itself, are what lies there (a spread).
  */
 interface PassedOperand {
   node: SyntaxNode;
   copied: boolean;
   nested: boolean;
+  elements: boolean;
 }
 
 /**
@@ -158,27 +160,44 @@ interface PassedOperand {
  * short-circuit expression. A fresh container (`{ ...a }`, `{ k: a }`, `[a]`) is a
  * new object, but its slots hold the operands themselves, so each slot value counts.
  * A spread inside a literal copies the operand's slots: the copy is new, the values
- * in those slots are not. A call result hands over a new object, never the operand's own.
+ * in those slots are not. A call result may be, or hold, any operand the call was given.
  */
 function passedOperands(arg: SyntaxNode | null): PassedOperand[] {
   const out: PassedOperand[] = [];
-  collectPassed(arg, { copied: false, nested: false }, out);
+  collectPassed(arg, { copied: false, nested: false, elements: false }, out);
   return out;
 }
 
-type PassedContext = Pick<PassedOperand, 'copied' | 'nested'>;
+type PassedContext = Pick<PassedOperand, 'copied' | 'nested' | 'elements'>;
+
+const INSIDE: PassedContext = { copied: false, nested: true, elements: false };
+const COPIED_ELEMENTS: PassedContext = { copied: true, nested: true, elements: true };
+const COPIED_SLOTS: PassedContext = { copied: true, nested: true, elements: false };
+
+/** What a member chain starts from: an identifier, or the expression that is not a member. */
+function chainRoot(node: SyntaxNode): SyntaxNode | null {
+  let current = unwrap(node);
+  while (current && isMember(current)) current = unwrap(current.childForFieldName('object'));
+  return current;
+}
 
 function collectPassed(arg: SyntaxNode | null, context: PassedContext, out: PassedOperand[]): void {
   const value = unwrap(arg);
   switch (value?.type) {
     case 'identifier':
-    case 'member_expression':
-    case 'subscript_expression':
       out.push({ node: value, ...context });
       break;
+    case 'member_expression':
+    case 'subscript_expression': {
+      // A chain that starts at a call or a literal holds what that expression holds.
+      const root = chainRoot(value);
+      if (root?.type === 'identifier') out.push({ node: value, ...context });
+      else collectPassed(root, { ...context, nested: true }, out);
+      break;
+    }
     case 'spread_element':
       // The elements of a spread operand, not the operand itself, reach the callee.
-      collectPassed(value.namedChild(0), { ...context, nested: true }, out);
+      collectPassed(value.namedChild(0), { ...context, nested: true, elements: true }, out);
       break;
     case 'object':
       for (const entry of value.namedChildren) collectObjectEntry(entry, out);
@@ -190,26 +209,64 @@ function collectPassed(arg: SyntaxNode | null, context: PassedContext, out: Pass
       collectPassed(value.childForFieldName('consequence'), context, out);
       collectPassed(value.childForFieldName('alternative'), context, out);
       break;
+    case 'call_expression':
+    case 'new_expression':
+      collectCallResult(value, out);
+      break;
+    default:
+      collectWrapped(value, context, out);
+  }
+}
+
+/** Expressions whose value is one of the values they are made of. */
+function collectWrapped(
+  value: SyntaxNode | undefined,
+  context: PassedContext,
+  out: PassedOperand[],
+) {
+  switch (value?.type) {
+    case 'await_expression':
+      collectPassed(value.namedChild(0), context, out);
+      break;
+    case 'sequence_expression':
+      collectPassed(value.namedChildren.filter((c) => !c.isExtra).at(-1) ?? null, context, out);
+      break;
+    case 'assignment_expression':
+      collectPassed(value.childForFieldName('right'), context, out);
+      break;
     case 'binary_expression':
-      if (SHORT_CIRCUIT_OPERATORS.has(value.childForFieldName('operator')?.type ?? '')) {
+    case 'augmented_assignment_expression':
+      // Only a short-circuit operator can hand over an operand: `a || b`, `a ??= b`.
+      if (
+        SHORT_CIRCUIT_OPERATORS.has(
+          value.childForFieldName('operator')?.type.replace(/=$/, '') ?? '',
+        )
+      ) {
         collectPassed(value.childForFieldName('left'), context, out);
         collectPassed(value.childForFieldName('right'), context, out);
       }
   }
 }
 
+/** What a call returns may be or hold anything it was given: the receiver, the callee, the arguments. */
+function collectCallResult(call: SyntaxNode, out: PassedOperand[]): void {
+  const callee = unwrap(
+    call.childForFieldName('function') ?? call.childForFieldName('constructor'),
+  );
+  if (callee && isMember(callee)) collectPassed(callee.childForFieldName('object'), INSIDE, out);
+  else collectPassed(callee, INSIDE, out);
+  for (const arg of callArguments(call)) collectPassed(arg, INSIDE, out);
+}
+
 function collectArrayElement(element: SyntaxNode, out: PassedOperand[]): void {
-  if (element.type === 'spread_element')
-    collectPassed(element.namedChild(0), { copied: true, nested: true }, out);
-  else collectPassed(element, { copied: false, nested: true }, out);
+  if (element.type === 'spread_element') collectPassed(element.namedChild(0), COPIED_ELEMENTS, out);
+  else collectPassed(element, INSIDE, out);
 }
 
 function collectObjectEntry(entry: SyntaxNode, out: PassedOperand[]): void {
-  const inside = { copied: false, nested: true };
-  if (entry.type === 'pair') collectPassed(entry.childForFieldName('value'), inside, out);
-  else if (entry.type === 'shorthand_property_identifier') out.push({ node: entry, ...inside });
-  else if (entry.type === 'spread_element')
-    collectPassed(entry.namedChild(0), { copied: true, nested: true }, out);
+  if (entry.type === 'pair') collectPassed(entry.childForFieldName('value'), INSIDE, out);
+  else if (entry.type === 'shorthand_property_identifier') out.push({ node: entry, ...INSIDE });
+  else if (entry.type === 'spread_element') collectPassed(entry.namedChild(0), COPIED_SLOTS, out);
 }
 
 function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): void {
@@ -245,6 +302,54 @@ function callWrites(node: SyntaxNode, operands: Operands, add: RecordWrite): voi
       }
     }
   }
+}
+
+/** The identifiers a pattern declares or assigns. A member target names none. */
+function patternIdentifiers(pattern: SyntaxNode | null): SyntaxNode[] {
+  switch (pattern?.type) {
+    case 'identifier':
+    case 'shorthand_property_identifier_pattern':
+      return [pattern];
+    case 'assignment_pattern':
+    case 'object_assignment_pattern':
+      return patternIdentifiers(pattern.childForFieldName('left'));
+    case 'pair_pattern':
+      return patternIdentifiers(pattern.childForFieldName('value'));
+    case 'object_pattern':
+    case 'array_pattern':
+    case 'rest_pattern':
+      return pattern.namedChildren.flatMap(patternIdentifiers);
+    default:
+      return [];
+  }
+}
+
+/**
+ * The pattern receives an operand that an expression hands over. One that is the value itself
+ * is bound the way a path is; one held inside a container or a call result may sit at any
+ * depth of it, so every identifier of the pattern may reach it.
+ */
+function bindHeld(
+  pattern: SyntaxNode | null,
+  held: PassedOperand,
+  operands: Operands,
+  aliases: BarrierAlias[],
+  element = false,
+): void {
+  const source = targetOf(held.node, operands);
+  if (!source) return;
+  if (!held.nested && !held.copied) {
+    // A loop binds each element of the value, which is an unknown slot of it.
+    const bound = element ? { ...source, path: [...source.path, null] } : source;
+    bindPatternAliases(pattern, bound, operands, aliases);
+    return;
+  }
+  for (const identifier of patternIdentifiers(pattern))
+    aliases.push([
+      operands.resolve(identifier),
+      source.binding,
+      { path: heldPath(source, held), reaches: true },
+    ]);
 }
 
 function bindPatternAliases(
@@ -298,6 +403,25 @@ function bindArrayPatternAliases(
       ]);
     else bindPatternAliases(rest ?? entry, rest ? source : element, operands, aliases);
   }
+}
+
+const DEFAULT_PATTERNS = ['assignment_pattern', 'object_assignment_pattern'];
+
+/**
+ * The default of `x = value` is what `x` holds when its slot is missing, whatever the
+ * source of the pattern is, so it is read for every default in the pattern.
+ */
+function bindDefaults(
+  pattern: SyntaxNode | null,
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  if (!pattern) return;
+  const defaults = pattern.descendantsOfType(DEFAULT_PATTERNS);
+  if (DEFAULT_PATTERNS.includes(pattern.type)) defaults.push(pattern);
+  for (const entry of defaults)
+    for (const held of passedOperands(entry.childForFieldName('right')))
+      bindHeld(entry.childForFieldName('left'), held, operands, aliases);
 }
 
 /** The slot an object pattern entry reads, or null when its name is not a known string. */
@@ -378,6 +502,11 @@ function literalEntries(literal: SyntaxNode): FreshEntry[] {
   });
 }
 
+/** Where the value lies in the source: a spread hands over the elements of its operand. */
+function heldPath(source: Target, held: PassedOperand): BarrierPath {
+  return held.elements ? [...source.path, null] : source.path;
+}
+
 /** Record that `slot` of the target holds the operand, or something that lies below it. */
 function operandAlias(
   target: number,
@@ -393,7 +522,11 @@ function operandAlias(
   aliases.push([
     target,
     source.binding,
-    { path: source.path, targetProperty: slot, ...(!exact && { reaches: true as const }) },
+    {
+      path: heldPath(source, operand),
+      targetProperty: slot,
+      ...(!exact && { reaches: true as const }),
+    },
   ]);
 }
 
@@ -475,7 +608,7 @@ function spreadAliases(
       aliases.push([
         target,
         source.binding,
-        { path: source.path, targetProperty: null, reaches: true },
+        { path: heldPath(source, held), targetProperty: null, reaches: true },
       ]);
     else
       aliases.push([
@@ -537,8 +670,8 @@ function collectAliases(
   }
   const entries = left?.type === 'identifier' ? freshObjectEntries(right, operands) : undefined;
   if (!left || !entries) {
-    const source = targetOf(right, operands);
-    if (source) bindPatternAliases(left, source, operands, aliases);
+    for (const held of passedOperands(right)) bindHeld(left, held, operands, aliases);
+    bindDefaults(left, operands, aliases);
     return;
   }
   const target = operands.resolve(left);
@@ -574,7 +707,7 @@ function copiedAliases(
     // A literal inside the spread operand holds the value at a depth this record cannot name.
     const access: BarrierAliasAccess =
       held.nested || held.copied
-        ? { path: origin.path, targetProperty: null, reaches: true }
+        ? { path: heldPath(origin, held), targetProperty: null, reaches: true }
         : { path: origin.path, copiedExcept: replaced };
     aliases.push([target, origin.binding, access]);
   }
@@ -611,14 +744,8 @@ function bindLoopAliases(
   aliases: BarrierAlias[],
 ): void {
   if (loop.childForFieldName('operator')?.type !== 'of') return;
-  const source = targetOf(right, operands);
-  if (source)
-    bindPatternAliases(
-      left,
-      { binding: source.binding, path: [...source.path, null] },
-      operands,
-      aliases,
-    );
+  bindDefaults(left, operands, aliases);
+  for (const held of passedOperands(right)) bindHeld(left, held, operands, aliases, true);
 }
 
 /** Collect operand identities while the statement AST and lexical binding table are available. */
