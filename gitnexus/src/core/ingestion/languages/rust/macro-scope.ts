@@ -267,18 +267,11 @@ export function populateRustMacroScopes(
 
   const bindPathMacros = (file: ParsedFile): void => {
     const invoked = new Set<string>();
-    const inputs = rustMacroFactsOf(file).invocations;
     for (const site of file.referenceSites) {
       if (site.kind !== 'macro') continue;
       invoked.add(site.name);
       if (!site.name.startsWith('crate::')) {
-        // The reference name of any other scoped invocation is its tail. The
-        // written path is bound under its own name for macro-argument evaluation.
-        const path = inputs?.[`${site.atRange.startLine}:${site.atRange.startCol}`]?.path;
-        if (path !== undefined && isModuleMacroPath(path)) {
-          for (const def of pathMacros(site, path, file, indexes, context))
-            bind(site.inScope, path, def);
-        }
+        bindWrittenPathMacros(site, file, indexes, context, bind);
         continue;
       }
       const tail = site.name.slice('crate::'.length);
@@ -295,6 +288,24 @@ export function populateRustMacroScopes(
     bindTextualMacros(file);
     bindPathMacros(file);
   }
+}
+
+/**
+ * The reference name of a scoped invocation other than `crate::...` is its tail.
+ * Bind the written path under its own name so that macro-argument evaluation,
+ * which looks a macro up by the path as written, finds the macro that path names.
+ */
+function bindWrittenPathMacros(
+  site: ReferenceSite,
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+  context: ImportResolutionWorkspace,
+  bind: (scopeId: string, name: string, def: SymbolDefinition) => void,
+): void {
+  const at = site.atRange;
+  const path = rustMacroFactsOf(file).invocations?.[`${at.startLine}:${at.startCol}`]?.path;
+  if (path === undefined || !isModuleMacroPath(path)) return;
+  for (const def of pathMacros(site, path, file, indexes, context)) bind(site.inScope, path, def);
 }
 
 /** A written macro path that names a module item. `std::...` and `::...` are not modules of this crate. */
