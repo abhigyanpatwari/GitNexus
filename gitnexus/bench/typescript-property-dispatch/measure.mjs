@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { inSeries } from '../../src/lib/utils.ts';
 import { runBenchmarkTool } from '../lib/benchmark-tools.mjs';
 import { compareCodeUnits, fingerprintIds, rotatingSamples } from '../lib/identity-guard.mjs';
 
@@ -147,7 +148,8 @@ try {
     });
     return { index, round, output, elapsed: performance.now() - started };
   });
-  for await (const { index, round, output, elapsed } of samples) {
+  await inSeries(samples, async (sample) => {
+    const { index, round, output, elapsed } = await sample;
     assert.deepEqual(output.scopeExtractionFailures ?? [], []);
     assert.equal(output.usedWorkerPool, true);
     assert.equal(output.reparsedFileCount, 3);
@@ -157,7 +159,7 @@ try {
       assert.deepEqual(graph, reports[index].graph);
       reports[index].samplesMs.push(elapsed);
     }
-  }
+  });
   const contract = {
     cap,
     shapes: Object.fromEntries(

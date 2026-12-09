@@ -1196,6 +1196,13 @@ interface LanguageProviderConfig {
     sourceMeta?: {
       readonly sourceKind?: 'full-file' | 'pre-extracted-script';
       readonly parseContext?: string;
+      /**
+       * The file text before `preprocessSource` rewrote it, when the rewrite
+       * discards something a provider reads back (it is as long as
+       * `sourceText`, so indices agree). Absent when `sourceText` is already
+       * that text.
+       */
+      readonly originalText?: string;
       /** Explicit language of an embedded script, interpreted by its provider. */
       readonly scriptLanguage?: string;
       /** Row offset from an embedded parse buffer to graph-source positions. */
