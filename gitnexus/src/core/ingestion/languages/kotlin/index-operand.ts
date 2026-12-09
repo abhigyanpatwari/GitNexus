@@ -80,7 +80,11 @@ function integerKey(node: SyntaxNode, negative: boolean): string | undefined {
   if (!unsigned && !NUMERIC_LITERALS.has(node.type)) return;
   if (node.type === 'real_literal') return;
   if (unsigned && /l$/i.test(node.text)) return 'ULong';
-  const digits = node.text.replaceAll('_', '').replace(/u$/i, '');
+  return integerWidth(node.text, negative, unsigned);
+}
+
+function integerWidth(spelling: string, negative: boolean, unsigned: boolean): string | undefined {
+  const digits = spelling.replaceAll('_', '').replace(/u$/i, '');
   if (!/^(?:0[xX][\da-fA-F]+|0[bB][01]+|\d+)$/.test(digits)) return;
   const significant = digits.replace(/^(?:0[xXbB])?0*/, '');
   if (significant.length > 64) return '<overflow>';
@@ -93,7 +97,10 @@ function integerKey(node: SyntaxNode, negative: boolean): string | undefined {
   return '<overflow>';
 }
 
-export function kotlinIndexOperand(subscript: SyntaxNode): IndexOperand | undefined {
+export function kotlinIndexOperand(
+  subscript: SyntaxNode,
+  declaredValue?: (node: SyntaxNode) => string | undefined,
+): IndexOperand | undefined {
   const operands = subscript.lastNamedChild?.namedChildren.filter((child) => !child.isExtra);
   if (operands?.length !== 1) return undefined;
   let operand = kotlinIndexExpression(operands[0]);
@@ -104,12 +111,23 @@ export function kotlinIndexOperand(subscript: SyntaxNode): IndexOperand | undefi
     // Unary +/- may promote a narrow value or be overloaded by user code.
     if (!NUMERIC_LITERALS.has(operand.type)) return undefined;
   }
+  return kotlinOperandValue(operand, negative, declaredValue);
+}
+
+function kotlinOperandValue(
+  operand: SyntaxNode,
+  negative: boolean,
+  declaredValue?: (node: SyntaxNode) => string | undefined,
+): IndexOperand | undefined {
+  const declared = declaredValue?.(operand);
+  if (declared) return { kind: 'literal', value: declared };
   if (operand.type === 'simple_identifier') {
     return { kind: 'binding', value: canonicalName(operand.text) };
   }
   const integer = integerKey(operand, negative);
   if (integer) return { kind: 'literal', value: integer };
-  if (operand.type === 'lambda_literal') return { kind: 'literal', value: '<function>' };
+  if (operand.type === 'lambda_literal' || operand.type === 'callable_reference')
+    return { kind: 'literal', value: '<function>' };
   if (operand.type === 'real_literal') {
     return { kind: 'literal', value: /f$/i.test(operand.text) ? 'Float' : 'Double' };
   }
@@ -137,7 +155,7 @@ const STANDARD_KEYS = new Set([
 const NON_INT_KEYS = new Set([...STANDARD_KEYS, 'Nothing?', 'IntRange', 'unsigned']);
 NON_INT_KEYS.delete('Int');
 const KOTLIN_CONTAINER =
-  /^(kotlin(?:\.collections)?\.)?(Array|List|MutableList|ArrayList|Map|MutableMap|HashMap|LinkedHashMap)\s*</;
+  /^(kotlin(?:\.collections)?\.)?(Array|List|MutableList|ArrayList|Map|MutableMap|HashMap|LinkedHashMap|Pair|Triple)\s*</;
 
 function incompatibleMapKey(
   args: string,
@@ -146,7 +164,21 @@ function incompatibleMapKey(
 ): boolean {
   const match = /^(?:kotlin\.)?(\w+)(\?)?\s*,/.exec(args.trimStart());
   const expected = match?.[1];
-  if (!STANDARD_KEYS.has(expected) || via.hasDeclaration?.(expected)) return false;
+  if (!expected) return false;
+  if (!STANDARD_KEYS.has(expected)) {
+    let nominal = false;
+    via.hasDeclaration?.(expected, (claim) => {
+      nominal =
+        claim.bindings.length > 0 &&
+        claim.bindings.every(({ def }) => def.type === 'Class' || def.type === 'Enum');
+      return nominal;
+    });
+    return (
+      nominal &&
+      (STANDARD_KEYS.has(value) || /^(integer|unsigned)\d+$/.test(value) || value === '<function>')
+    );
+  }
+  if (via.hasDeclaration?.(expected)) return false;
   if (value === 'Nothing?') return !match[2];
   const literal = /^(integer|unsigned)(\d+)$/.exec(value);
   if (literal) {
@@ -158,6 +190,8 @@ function incompatibleMapKey(
   }
   return (
     value === '<function>' ||
+    value.startsWith('<class>.') ||
+    value === 'IntRange' ||
     value === '<overflow>' ||
     (STANDARD_KEYS.has(value) && expected !== value)
   );
@@ -179,6 +213,15 @@ function standardKotlinContainer(
   return match;
 }
 
+function kotlinKeyValue(
+  key: string,
+  via: Extract<ElementAccessRoute, { kind: 'index' }>,
+): string | undefined {
+  if (!key.startsWith('<conversion>.')) return key.replace(/^kotlin\./, '');
+  const [, source, target] = key.split('.');
+  if (!via.hasDeclaration?.(source) && !via.hasDeclaration?.(target)) return target;
+}
+
 function incompatibleKotlinKey(
   container: string,
   via: Extract<ElementAccessRoute, { kind: 'index' }>,
@@ -189,12 +232,15 @@ function incompatibleKotlinKey(
   const written = container.trim();
   const match = standardKotlinContainer(written, via);
   if (!match) return false;
-  const value = key.value.replace(/^kotlin\./, '');
+  if (match[2] === 'Pair' || match[2] === 'Triple') return true;
+  const value = kotlinKeyValue(key.value, via);
+  if (!value) return false;
   if (key.kind === 'type' && via.hasDeclaration?.(value)) return false;
   if (!match[2].endsWith('Map')) {
     if (value.startsWith('integer')) return value === 'integer64';
     return (
       value.startsWith('unsigned') ||
+      value.startsWith('<class>.') ||
       value === '<overflow>' ||
       value === '<function>' ||
       NON_INT_KEYS.has(value)
