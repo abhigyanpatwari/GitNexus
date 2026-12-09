@@ -754,6 +754,34 @@ describe('/api/search search-lane degradation', () => {
     expect(healthy.body).toEqual({ results: [] });
   });
 
+  it.each([true, false])(
+    'identifies keyword-only matches when hybrid search skips the embedder (enrich: %s)',
+    async (enrich) => {
+      mocks.isEmbedderReady.mockReturnValue(false);
+      const match = { filePath: 'keyword.ts', score: 2, rank: 1 };
+      mocks.search.mockResolvedValue({ results: [match], ftsAvailable: true });
+
+      const { body } = await invoke('/api/search', {}, { mode: 'hybrid', enrich });
+      expect(body.results).toEqual([expect.objectContaining({ ...match, sources: ['bm25'] })]);
+      expect(body.warning).toMatch(/embedder is not ready/i);
+      expect(mocks.semanticSearch).not.toHaveBeenCalled();
+
+      const keyword = await invoke('/api/search', {}, { mode: 'bm25', enrich });
+      expect(keyword.body.results).toEqual(body.results);
+      expect(keyword.body).not.toHaveProperty('warning');
+    },
+  );
+
+  it('reports both unavailable search lanes on an empty hybrid response', async () => {
+    mocks.isEmbedderReady.mockReturnValue(false);
+    mocks.search.mockResolvedValue({ results: [], ftsAvailable: false });
+
+    const { body } = await invoke('/api/search', {}, { mode: 'hybrid' });
+    expect(body.results).toEqual([]);
+    expect(body.warning).toMatch(/embedder is not ready/i);
+    expect(body.warning).toMatch(/keyword search degraded/i);
+  });
+
   it('does not warn on healthy hybrid search when keyword search has no matches', async () => {
     const { body } = await invoke('/api/search', {}, { mode: 'hybrid' });
     expect(body.results).toHaveLength(1);
