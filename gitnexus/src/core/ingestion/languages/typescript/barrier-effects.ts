@@ -471,6 +471,25 @@ function escapedKeys(statement: SyntaxNode, operands: Operands): [string, string
   return [...keys];
 }
 
+/** `for (const x of src)` binds `x` to each element of `src` itself. Keys of `for…in` are strings. */
+function bindLoopAliases(
+  loop: SyntaxNode,
+  left: SyntaxNode | null,
+  right: SyntaxNode | null,
+  operands: Operands,
+  aliases: BarrierAlias[],
+): void {
+  if (loop.childForFieldName('operator')?.type !== 'of') return;
+  const source = targetOf(right, operands);
+  if (source)
+    bindPatternAliases(
+      left,
+      { binding: source.binding, path: [...source.path, null] },
+      operands,
+      aliases,
+    );
+}
+
 /** Collect operand identities while the statement AST and lexical binding table are available. */
 export function readBarrierEffects(
   statement: SyntaxNode,
@@ -525,6 +544,7 @@ export function readBarrierEffects(
         const left = node.childForFieldName('left');
         const right = node.childForFieldName('right');
         assignedMembers(left, add);
+        bindLoopAliases(node, left, right, operands, aliases);
         if (left) visit(left);
         if (right) visit(right);
         return;

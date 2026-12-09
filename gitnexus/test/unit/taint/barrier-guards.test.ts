@@ -608,6 +608,25 @@ describe('barrier values observed by the recorder (#4424)', () => {
     },
   );
 
+  // `for (const x of req.list)` binds `x` to each object stored in `req.list`.
+  it.each([
+    ['an element', 'for (const x of req.list) { x.host = req.query; }', warning],
+    ['an element pattern', 'for (const [x] of req.grid) { x.host = req.query; }', warning],
+    ['an object pattern element', 'for (const { ...x } of req.list) { x.host = req.query; }', safe],
+    [
+      'a primitive read out',
+      'for (const { host: h } of req.list) { let t = h; t = req.query; }',
+      safe,
+    ],
+    ['a key of for-in', 'for (const k in req.list) { let t = k; t = req.query; }', safe],
+    ['another member', 'for (const x of req.other.items) { x.host = req.query; }', safe],
+  ] as const)(
+    'checks a write through the variable of a for-of loop over %s (#4424)',
+    (_label, between, result) => {
+      checkNested(between.includes('[x]') ? nestedElement : first, between, result);
+    },
+  );
+
   // A container that holds the validated object itself lets a callee or a write reach it.
   const holder = 'const data = req.body; const box = { data };';
   const renamed = 'const data = req.body; const box = { inner: data };';
