@@ -1356,7 +1356,9 @@ export class HttpRouteExtractor implements ContractExtractor {
     const seen = new Set<string>();
     const out: ExtractedContract[] = [];
     for (const c of items) {
-      const k = `${c.contractId}|${c.symbolRef.filePath}|${c.symbolRef.name}`;
+      // Two functions of one name in one file (a method in each of two classes) are two symbols:
+      // the uid, where the contract has one, tells them apart.
+      const k = `${c.contractId}|${c.symbolRef.filePath}|${c.symbolRef.name}|${c.symbolUid}`;
       if (seen.has(k)) continue;
       seen.add(k);
       out.push(c);

@@ -5137,6 +5137,7 @@ async def standalone():
         source: string,
         edges: [routePath: string, reason?: string][],
         symbols: [uid: string, symbolName: string, startLine: number, endLine: number][],
+        withUid = false,
       ) => {
         const dir = path.join(tmpDir, name);
         fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
@@ -5165,7 +5166,9 @@ async def standalone():
         const contracts = await extractor.extract(mockDbExecutor, dir, makeRepo(dir));
         return contracts
           .filter((c) => c.role === 'consumer' && c.meta.extractionStrategy === 'graph_assisted')
-          .map((c) => [c.contractId, c.symbolName])
+          .map((c) =>
+            withUid ? [c.contractId, c.symbolName, c.symbolUid] : [c.contractId, c.symbolName],
+          )
           .sort();
       };
 
@@ -5273,6 +5276,39 @@ async def standalone():
         ).toEqual([
           ['http::GET::/api/items', 'fetch'],
           ['http::GET::/api/orders', 'fetch'],
+        ]);
+      });
+
+      it('keeps two functions of one name in one file as two consumers of one route', async () => {
+        // A method in each of two classes: one name, one file, two symbols.
+        const source = [
+          'class Orders {',
+          '  load(API: string) { return fetch(`${API}/orders`); }',
+          '}',
+          'class Archive {',
+          '  load(API: string) { return fetch(`${API}/orders`); }',
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-same-name',
+            source,
+            [
+              [
+                '/api/orders',
+                'fetch-url-match|fetches:2|via:uid-orders|via:uid-archive|site:2:30::uid-orders|site:5:30::uid-archive|base:API=/api',
+              ],
+            ],
+            [
+              ['uid-orders', 'load', 1, 3],
+              ['uid-archive', 'load', 4, 6],
+            ],
+            true,
+          ),
+        ).toEqual([
+          ['http::GET::/api/orders', 'load', 'uid-archive'],
+          ['http::GET::/api/orders', 'load', 'uid-orders'],
         ]);
       });
 
