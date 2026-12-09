@@ -71,6 +71,7 @@ vi.mock('../../src/storage/git.js', () => ({
   getGitRoot: vi.fn((p: string) => p),
   hasGitDir: vi.fn(() => true),
   getDefaultBranch: getDefaultBranchMock,
+  linkedAnalysisSource: vi.fn((_repo: string, source: string) => source),
 }));
 
 vi.mock('../../src/core/ingestion/utils/max-file-size.js', () => ({
@@ -160,6 +161,35 @@ describe('analyzeCommand .gitnexusrc wiring (#243)', () => {
 
     const opts = runFullAnalysisMock.mock.calls[0][1];
     expect(opts.defaultBranch).toBe('cli-branch');
+  });
+
+  it('passes the normalized explicit default branch to the primary slot reservation', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    await analyzeCommand(dir, { indexOnly: true, defaultBranch: ' main ' });
+
+    expect(runFullAnalysisMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ defaultBranch: 'main', primaryWorktreeBranch: 'main' }),
+      expect.any(Object),
+    );
+  });
+
+  it('uses the linked source worktree for both preflight and analysis', async () => {
+    const sourceWorktree = path.join(dir, 'worktree');
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    const { preflightAnalyzeStorage } = await import('../../src/core/analyze-write-preflight.js');
+    await analyzeCommand(dir, { indexOnly: true, branch: 'feature', sourceWorktree });
+
+    expect(preflightAnalyzeStorage).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ branch: 'feature', sourceWorktree }),
+      expect.any(Object),
+    );
+    expect(runFullAnalysisMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ sourceWorktree }),
+      expect.any(Object),
+    );
   });
 
   it('auto-detects the default branch when neither CLI nor config set it', async () => {

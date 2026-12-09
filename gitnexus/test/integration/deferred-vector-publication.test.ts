@@ -848,6 +848,36 @@ it('recovers an enrolled legacy over-limit generation without rebuilding the gra
   );
 }, 100000);
 
+it('shares a clean primary graph immediately after deferred embeddings finish', async () => {
+  await fixture(
+    async ({ repo, cli, analyze, release }) => {
+      execFileSync(
+        'git',
+        ['worktree', 'add', '--detach', path.join(path.dirname(repo), 'sibling'), 'HEAD'],
+        { cwd: repo },
+      );
+      await analyze();
+      const status = JSON.parse((await cli('status', '--repo', repo, '--json')).stdout);
+      const slot = status.storagePath;
+      const pending = await publishedGraph(slot);
+      expect(pending.embeddingDeferred).toBe(true);
+      expect(path.isAbsolute(pending.graphPath)).toBe(false);
+
+      release();
+      await cli('embeddings', 'sync', repo, '--generation', pending.graphGeneration.id);
+      const ready = await publishedGraph(slot);
+      expect(ready.graphGeneration.id).toBe(pending.graphGeneration.id);
+      expect(ready.embeddingDeferred).toBeUndefined();
+      expect(path.isAbsolute(ready.graphPath)).toBe(true);
+      expect(ready.graphPath.split(path.sep)).toContain('commits');
+      const shared = await loadMeta(path.dirname(ready.graphPath));
+      expect(shared?.vectorGeneration?.identity).toBe(ready.vectorGeneration?.identity);
+      expect(shared?.stats?.embeddings).toBeGreaterThan(0);
+    },
+    { providerEnv: { GITNEXUS_SHARED_STORE: 'auto' } },
+  );
+}, 100000);
+
 it.each(['off', 'shared'])(
   'publishes a newer linked worktree graph while the older branch vector worker waits (%s)',
   async (mode) => {

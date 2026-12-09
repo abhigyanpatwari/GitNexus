@@ -1,7 +1,11 @@
 import { lstat } from 'node:fs/promises';
 import { getHeapStatistics } from 'node:v8';
-import { ensurePrivateSharedGraph } from '../core/shared-store-analyze.js';
-import { resolveGraphPath } from '../storage/shared-store.js';
+import { ensurePrivateSharedGraph, publishSharedGraph } from '../core/shared-store-analyze.js';
+import {
+  resolveGraphPath,
+  sharedStoreLayout,
+  storeRootOfCheckoutSlot,
+} from '../storage/shared-store.js';
 import { resolveHostAnalysisResources } from '../core/analysis-host-resources.js';
 import { readPreparedAnalysis, syncPublishedMetadata } from '../core/analysis-publication.js';
 import path from 'node:path';
@@ -9,7 +13,7 @@ import { deferredEmbeddingSkip } from '../core/embedding-mode.js';
 import { reclaimAnalysisArtifacts } from '../storage/analysis-artifact-cleanup.js';
 import { parseIntegerOption } from './int-option.js';
 import { cliInfo } from './cli-message.js';
-import { getGitRoot } from '../storage/git.js';
+import { getCurrentCommit, getGitRoot } from '../storage/git.js';
 import { requireExclusiveIndexLock, sweepStagingArtifacts } from '../storage/index-lock.js';
 import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
 import {
@@ -232,10 +236,33 @@ export const embeddingsSyncCommand = async (
         },
       });
     };
-    const completed =
-      meta.graphGeneration && meta.embeddingDeferred
-        ? await syncDeferredVectors(metaDir, meta, lbugPath, lock, compute)
-        : await compute(metaDir, lbugPath);
+    const deferred = Boolean(meta.graphGeneration && meta.embeddingDeferred);
+    const completed = deferred
+      ? await syncDeferredVectors(metaDir, meta, lbugPath, lock, compute)
+      : await compute(metaDir, lbugPath);
+    // Deferred computation releases the online lock. Only publish from the
+    // flat shared checkout slot, after rechecking its current generation.
+    const storeRoot = storeRootOfCheckoutSlot(metaDir);
+    if (deferred && storeRoot) {
+      const layout = sharedStoreLayout(path.basename(storeRoot), repoPath);
+      if (path.relative(layout.checkoutSlot, metaDir) === '') {
+        const publication = await acquireAnalysisSlotLock(metaDir, { sweep: false });
+        try {
+          requireExclusiveIndexLock(publication, 'Cannot lock completed graph for sharing');
+          const current = await loadMeta(metaDir);
+          if (
+            current &&
+            current.graphGeneration?.id === meta.graphGeneration?.id &&
+            !current.embeddingDeferred &&
+            !(await readPreparedAnalysis(metaDir))
+          ) {
+            await publishSharedGraph(layout, repoPath, getCurrentCommit(repoPath), cliInfo);
+          }
+        } finally {
+          publication.release();
+        }
+      }
+    }
     cliInfo(`Embeddings ready: ${completed.stats?.embeddings ?? 0}`);
   } finally {
     lock.release();

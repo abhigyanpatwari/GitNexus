@@ -1182,7 +1182,7 @@ const analyzeCommandImpl = async (
   // `.gitnexusrc`, which the user may not even have (#1996 tri-review).
   if (cliOptions?.defaultBranch !== undefined) {
     try {
-      validateBranchName(cliOptions.defaultBranch, '--default-branch');
+      cliOptions.defaultBranch = validateBranchName(cliOptions.defaultBranch, '--default-branch');
     } catch (err) {
       cliError(`  ${err instanceof Error ? err.message : String(err)}\n`, {
         recoveryHint: 'default-branch-invalid',
