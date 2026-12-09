@@ -245,6 +245,18 @@ describe('incremental resolution groups', () => {
       expect([...reads].filter((file) => file.includes('node_modules'))).toEqual([]);
     });
 
+    it('lists a directory standing where a base behind a package link is named', async () => {
+      // The file that was there before is deleted: its path has to be one the read looked at.
+      const root = await makeRepo({
+        'tsconfig.json': JSON.stringify({ extends: '@acme/tsconfig/base.json' }),
+        'packages/tsconfig/base.json/notes.txt': '',
+        'node_modules/@acme/tsconfig': { link: '../../packages/tsconfig' },
+      });
+      const reads = await readsOf(root, ['packages/tsconfig/base.json']);
+      expect(reads).toContain('packages/tsconfig/base.json');
+      expect([...reads].filter((file) => file.includes('node_modules'))).toEqual([]);
+    });
+
     it('stops following package links that point at each other', async () => {
       const root = await makeRepo({
         'tsconfig.json': JSON.stringify({ extends: '@acme/tsconfig/base.json' }),

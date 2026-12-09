@@ -390,10 +390,11 @@ async function resolveExtendsTarget(
   tried: Set<string>,
 ): Promise<string | null> {
   if (spec.startsWith('.') || path.isAbsolute(spec)) {
-    return firstReadableConfig(path.resolve(fromDir, spec), tried);
+    const base = path.resolve(fromDir, spec);
+    return firstReadableConfig([base, ...impliedSpellings(base)], tried);
   }
   for (const modulesDir of nodeModulesChain(fromDir)) {
-    const found = await firstReadableConfig(path.join(modulesDir, spec), tried);
+    const found = await firstReadableConfig(packageSpellings(path.join(modulesDir, spec)), tried);
     if (found !== null) return found;
   }
   return null;
@@ -410,19 +411,31 @@ function* nodeModulesChain(fromDir: string): Generator<string> {
   }
 }
 
+const impliedSpellings = (base: string): string[] => [
+  `${base}.json`,
+  path.join(base, 'tsconfig.json'),
+];
+
 /**
- * The first spelling of `base` that is a readable file. Every spelling looked at
- * is recorded in `tried`, and so is the real path of the file found, or the one
- * a missing spelling would have: a package linked from `node_modules` is a file
- * of this repository under another name.
+ * The spellings tsc looks at for a base named through a package. The name as written is one
+ * only when it ends in `.json`: `"extends": "pkg/cfg"` beside a file `pkg/cfg` is TS6053.
  */
-async function firstReadableConfig(base: string, tried: Set<string>): Promise<string | null> {
+function packageSpellings(base: string): string[] {
+  return base.endsWith('.json') ? [base, ...impliedSpellings(base)] : impliedSpellings(base);
+}
+
+/**
+ * The first of `spellings` that is a readable file. Every spelling looked at
+ * is recorded in `tried`, and so is the real path of what is there (the file
+ * found, or a directory in its place), or the one a missing spelling would have:
+ * a package linked from `node_modules` is a file of this repository under another name.
+ */
+async function firstReadableConfig(
+  spellings: readonly string[],
+  tried: Set<string>,
+): Promise<string | null> {
   const missing: string[] = [];
-  const found = await firstFileAmong(
-    [base, `${base}.json`, path.join(base, 'tsconfig.json')],
-    tried,
-    missing,
-  );
+  const found = await firstFileAmong(spellings, tried, missing);
   // The file a link would lead to is the repository file whose creation or
   // deletion changes this resolution, also when a later spelling was found.
   const wouldBe = await Promise.all(
@@ -442,9 +455,9 @@ async function firstFileAmong(
     tried.add(candidate);
     try {
       const stat = await fs.stat(candidate);
-      if (!stat.isFile()) continue;
+      // A directory counts as looked at too: a file that was there before is one this read lost.
       tried.add(await fs.realpath(candidate));
-      return candidate;
+      if (stat.isFile()) return candidate;
     } catch {
       missing.push(candidate); // not there (yet, or any more)
     }
