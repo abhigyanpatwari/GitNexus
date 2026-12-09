@@ -23,9 +23,11 @@ export interface ExtensionArgument {
   name?: string;
   mode?: string;
   variable?: string;
-  writable?: boolean;
+  storage?: ReferenceStorage;
   integer?: string;
 }
+
+export type ReferenceStorage = 'writable' | 'readonly' | 'out-only' | 'invalid' | 'unknown';
 
 export interface ExtensionParameter {
   type: string;
@@ -46,7 +48,9 @@ export interface ExtensionSignature {
 interface ScalarMember {
   nominal?: boolean;
   type: string;
-  writable: boolean;
+  storage?: ReferenceStorage;
+  /** Older cached files proved only mutable static fields. */
+  writable?: boolean;
 }
 export interface ExtensionImport {
   path: string;
@@ -61,7 +65,8 @@ interface FileFacts {
   signatures: Record<string, ExtensionSignature>;
   nonInvocable: Record<string, ScalarMember>;
   valueTypes: Record<string, 'boxable' | 'ref'>;
-  restrictedParameters: Record<string, true>;
+  restrictedParameters: Record<string, 'readonly' | 'out-only' | true>;
+  writableLocals?: Record<string, true>;
   privateMethods: Record<string, true>;
   methodAccess?: Record<string, { isPublic: boolean; isStatic: boolean }>;
 }
@@ -108,7 +113,7 @@ function hasModifier(node: SyntaxNode, text: string): boolean {
 function signatureParameters(method: SyntaxNode): ExtensionParameter[] {
   const params = csharpMethodConfig.extractParameters?.(method) ?? [];
   return params.map((p) => ({
-    type: p.rawType ?? '',
+    type: p.rawType?.replace(/^(?:ref|in|out)\s+/u, '') ?? '',
     name: p.name,
     mode: /^(ref|out|in)\s/u.exec(p.type ?? '')?.[1],
     optional: p.isOptional === true,
@@ -154,12 +159,12 @@ function scalarMember(property: SyntaxNode): ScalarMember | undefined {
   if (!type || type.text === 'dynamic') return undefined;
   const nominal = type.type === 'identifier';
   if (!nominal && type.type !== 'predefined_type' && type.type !== 'array_type') return undefined;
-  const writable =
-    !!declaration &&
-    hasModifier(property, 'static') &&
-    !hasModifier(property, 'const') &&
-    !hasModifier(property, 'readonly');
-  return { type: type.text, writable, ...(nominal && { nominal }) };
+  let storage: ReferenceStorage | undefined;
+  if (!declaration || hasModifier(property, 'const')) storage = 'invalid';
+  else if (hasModifier(property, 'static')) {
+    storage = hasModifier(property, 'readonly') ? 'readonly' : 'writable';
+  }
+  return { type: type.text, storage, ...(nominal && { nominal }) };
 }
 
 function recordMethod(facts: FileFacts, method: SyntaxNode, name: SyntaxNode): void {
@@ -180,19 +185,28 @@ function recordMethod(facts: FileFacts, method: SyntaxNode, name: SyntaxNode): v
   if (signature) facts.signatures[key] = signature;
 }
 
-const RESTRICTED_PARAMETER_MODIFIERS = new Set(['in', 'out', 'readonly']);
-
 export function recordExtensionDeclaration(
   facts: FileFacts,
   nodes: Record<string, SyntaxNode>,
 ): void {
   const parameter = nodes['@type-binding.parameter'];
-  if (
-    parameter?.namedChildren.some(
-      (c) => c.type === 'modifier' && RESTRICTED_PARAMETER_MODIFIERS.has(c.text),
-    )
-  ) {
-    facts.restrictedParameters[nodePosition(parameter)] = true;
+  if (parameter) {
+    if (hasModifier(parameter, 'out'))
+      facts.restrictedParameters[nodePosition(parameter)] = 'out-only';
+    else if (hasModifier(parameter, 'in') || hasModifier(parameter, 'readonly'))
+      facts.restrictedParameters[nodePosition(parameter)] = 'readonly';
+  }
+  const local =
+    nodes['@type-binding.annotation'] ??
+    nodes['@type-binding.constructor'] ??
+    nodes['@type-binding.alias'];
+  const localName = nodes['@type-binding.name'];
+  if (local?.type === 'local_declaration_statement' && localName) {
+    const type = localName.parent?.parent?.childForFieldName('type');
+    const initialized = localName.parent?.lastNamedChild?.id !== localName.id;
+    if (initialized && type && localStorage(type) === 'writable') {
+      (facts.writableLocals ??= {})[nodePosition(local) + ':' + localName.text] = true;
+    }
   }
   const name = nodes['@declaration.name'];
   if (!name) return;
@@ -218,12 +232,26 @@ export function recordExtensionDeclaration(
   if (scalar !== undefined) facts.nonInvocable[nodePosition(name)] = scalar;
 }
 
+/** A using declaration or ref readonly alias permits an explicit in argument. */
+export function localStorage(type: SyntaxNode): ReferenceStorage {
+  const declaration = type.parent?.parent;
+  if (!declaration) return 'unknown';
+  if (hasModifier(declaration, 'const')) return 'invalid';
+  if (
+    declaration.children.some((c) => c.type === 'using') ||
+    (type.type === 'ref_type' && type.children.some((c) => c.type === 'readonly'))
+  )
+    return 'readonly';
+  return 'writable';
+}
+
 export function recordExtensionCall(
   facts: FileFacts,
   name: SyntaxNode,
   args: readonly SyntaxNode[],
   types: readonly string[],
   typeOf: (expr: SyntaxNode) => string,
+  localReference: (expr: SyntaxNode) => Pick<ExtensionArgument, 'type' | 'storage'> | undefined,
 ): void {
   if (!args.length) return;
   const values = args.map((arg, i) => {
@@ -234,6 +262,7 @@ export function recordExtensionCall(
     const mode = arg.children.find((child) => ['ref', 'out', 'in'].includes(child.type));
     if (mode) value.mode = mode.type;
     if (expr?.type === 'identifier') value.variable = expr.text;
+    if (mode && expr?.type === 'identifier') Object.assign(value, localReference(expr));
     if (expr?.type === 'integer_literal') value.integer = expr.text;
     if (expr?.type === 'default_expression' && expr.text === 'default') value.type = 'default';
     return value;
@@ -314,6 +343,31 @@ export function writableParameter(
   if (scopes.scopeTree.getScope(ref.declaredAtScope)?.filePath !== path) return false;
   const restricted = workspaces.get(scopes.scopeTree)?.files.get(path)?.restrictedParameters;
   return !!restricted && !restricted[position(ref.bindingRange)];
+}
+
+export function bindingStorage(
+  ref: TypeRef | undefined,
+  name: string,
+  path: string,
+  scopes: ScopeResolutionIndexes,
+  at?: Range,
+): ReferenceStorage | undefined {
+  if (writableParameter(ref, path, scopes)) return 'writable';
+  if (!ref?.bindingRange || scopes.scopeTree.getScope(ref.declaredAtScope)?.filePath !== path)
+    return undefined;
+  const facts = workspaces.get(scopes.scopeTree)?.files.get(path);
+  const key = position(ref.bindingRange);
+  if (ref.source === 'parameter-annotation') {
+    const restricted = facts?.restrictedParameters?.[key];
+    return restricted === true ? undefined : restricted;
+  }
+  if (
+    !at ||
+    at.startLine < ref.bindingRange.endLine ||
+    (at.startLine === ref.bindingRange.endLine && at.startCol < ref.bindingRange.endCol)
+  )
+    return undefined;
+  return facts?.writableLocals?.[key + ':' + name] ? 'writable' : undefined;
 }
 
 export function signatureOf(

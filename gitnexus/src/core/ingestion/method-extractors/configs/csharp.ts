@@ -24,6 +24,7 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 // ---------------------------------------------------------------------------
 
 const CSHARP_VIS = new Set<MethodVisibility>(['public', 'private', 'protected', 'internal']);
+const REFERENCE_MODES = new Set(['ref', 'out', 'in']);
 
 /**
  * Walk the parameter_list of a method or constructor and return typed ParameterInfo
@@ -104,6 +105,12 @@ function extractParametersFromList(paramList: SyntaxNode): ParameterInfo[] {
         let typeName: string | null = typeNode
           ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
           : null;
+        const rawType = typeNode?.text?.trim() ?? null;
+        // Same-arity graph IDs use rawType. Passing by reference is
+        // part of an overload's signature, including for a ref receiver.
+        const mode = child.namedChildren.find(
+          (c) => c.type === 'modifier' && REFERENCE_MODES.has(c.text),
+        );
 
         // Detect ref / out modifiers inside the parameter node — prefix the type string
         for (let j = 0; j < child.namedChildCount; j++) {
@@ -129,7 +136,7 @@ function extractParametersFromList(paramList: SyntaxNode): ParameterInfo[] {
         params.push({
           name: nameNode.text,
           type: typeName,
-          rawType: typeNode?.text?.trim() ?? null,
+          rawType: mode && rawType ? `${mode.text} ${rawType}` : rawType,
           isOptional,
           isVariadic: false,
         });

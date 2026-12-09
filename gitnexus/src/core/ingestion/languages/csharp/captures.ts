@@ -23,8 +23,10 @@ import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
 import { csharpNullableConstraints } from './nullable-heritage.js';
 import {
   beginExtensionFacts,
+  localStorage,
   recordExtensionCall,
   recordExtensionDeclaration,
+  type ExtensionArgument,
 } from './extension-facts.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
@@ -532,10 +534,17 @@ function captureCallArguments(
     (nodes['@reference.call.member'] || nodes['@reference.call.free']) &&
     nodes['@reference.name']
   ) {
-    recordExtensionCall(facts, nodes['@reference.name'], args, types, (expr) => {
-      const value = inferExpressionType(expr);
-      return typeof value === 'string' ? value : '';
-    });
+    recordExtensionCall(
+      facts,
+      nodes['@reference.name'],
+      args,
+      types,
+      (expr) => {
+        const value = inferExpressionType(expr);
+        return typeof value === 'string' ? value : '';
+      },
+      localReferenceArgument,
+    );
   }
   captureNumericLiteralShapes(grouped, call, args, types);
 }
@@ -910,6 +919,41 @@ interface ScopeLocal {
   readonly value: SyntaxNode | null;
 }
 
+/** A local shadows an enclosing field even when its type or assignment state is unknown. */
+function localReferenceArgument(
+  identifier: SyntaxNode,
+): Pick<ExtensionArgument, 'type' | 'storage'> | undefined {
+  const name = canonicalName(identifier.text);
+  let child = identifier;
+  for (let node = identifier.parent; node; child = node, node = node.parent) {
+    if (node.type === 'block' || node.type === 'switch_section') {
+      const local = scopeLocals(node).get(name);
+      if (!local) continue;
+      if (!local.type || local.end > identifier.startIndex) return { type: '', storage: 'unknown' };
+      const type =
+        local.type.type === 'ref_type' ? local.type.childForFieldName('type') : local.type;
+      const spelling =
+        type?.type === 'implicit_type' && local.value
+          ? inferExpressionType(local.value)
+          : type?.text;
+      return {
+        type: typeof spelling === 'string' ? spelling : '',
+        storage: local.value ? localStorage(local.type) : 'out-only',
+      };
+    }
+    if (CALLABLE_SCOPE_TYPES.has(node.type)) {
+      if (parameterTypeOf(node.childForFieldName('parameters'), name) !== undefined) break;
+      if (shadowNames(node).has(name)) return { type: '', storage: 'unknown' };
+      if (!CAPTURING_SCOPE_TYPES.has(node.type)) break;
+    } else if (statementVariableType(node, child, name, identifier.startIndex, 0) !== undefined) {
+      // Other lexical declarations (iteration variables, catch bindings, etc.)
+      // cannot borrow storage from a same-named field.
+      return { type: '', storage: 'unknown' };
+    }
+  }
+  return undefined;
+}
+
 /** Locals per block, built once per block so each argument lookup is a map
  *  read rather than a scan of the statements before it. */
 const scopeLocalsByTree = new WeakMap<object, Map<number, ReadonlyMap<string, ScopeLocal>>>();
@@ -941,14 +985,15 @@ function collectScopeLocals(scope: SyntaxNode): ReadonlyMap<string, ScopeLocal> 
 function addDeclaredLocals(declaration: SyntaxNode, locals: Map<string, ScopeLocal>): void {
   for (const declarator of declaration.namedChildren) {
     if (declarator?.type !== 'variable_declarator') continue;
-    const spelling = declarator.childForFieldName('name')?.text;
+    const identifier = declarator.childForFieldName('name');
+    const spelling = identifier?.text;
     const name = spelling && canonicalName(spelling);
     // C# forbids redeclaring a local in one block (CS0128): first wins.
     if (name === undefined || locals.has(name)) continue;
     locals.set(name, {
       end: declarator.endIndex,
       type: declaration.childForFieldName('type'),
-      value: declarator.lastNamedChild,
+      value: declarator.lastNamedChild?.id === identifier?.id ? null : declarator.lastNamedChild,
     });
   }
 }

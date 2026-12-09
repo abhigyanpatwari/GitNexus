@@ -4,7 +4,7 @@ import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { getRelationships, useFixture } from './helpers.js';
 
-type Binding = readonly [caller: string, member: string, target: string];
+type Binding = readonly [caller: string, member: string, target: string, declaration?: string];
 type Refusal = readonly [caller: string, member: string, reason: string, detail?: string];
 
 function checkInvocations(
@@ -30,9 +30,20 @@ function checkInvocations(
         .filter((edge) => edge.source === caller && edge.target === member)
         .map((edge) => edge.rel.targetId);
     }
-    it.each(bindings)('%s calls %s on its declaring type', (caller, member, target) => {
-      expect(targets(caller, member)).toEqual([target]);
-    });
+    it.each(bindings)(
+      '%s calls %s on its declaring type',
+      (caller, member, target, declaration) => {
+        expect(targets(caller, member)).toEqual([target]);
+        if (declaration) {
+          const node = result().graph.getNode(target)?.properties;
+          const line =
+            node?.filePath && node.startLine !== undefined
+              ? files[node.filePath]?.split('\n')[node.startLine]
+              : undefined;
+          expect(line).toContain(declaration);
+        }
+      },
+    );
     it.each(refusals)('%s refuses %s', (caller, member, reason, detail) => {
       const outcome = result().resolutionOutcomes?.find((entry) => {
         if (entry.kind !== 'suppressed' || entry.siteKind !== 'call' || entry.name !== member)
@@ -243,4 +254,73 @@ checkInvocations(
   [['NoConversion', 'Native', 'Method:Program.cs:Extensions.Native#2']],
   [],
   'csharp-native-arguments',
+);
+
+checkInvocations(
+  'review-imports',
+  ['Candidates.cs', 'Calls.cs', 'Rejected.cs'],
+  [
+    ['StaticCall', 'Visible', 'Method:Candidates.cs:Yes.Visible#1'],
+    ['LocalOrdinary', 'Visible', 'Method:Calls.cs:LocalCalls.Visible#1'],
+    ['Alongside', 'Choice', 'Method:Candidates.cs:More.Choice#2'],
+    ['StaticChoice', 'Choice', 'Method:Candidates.cs:Yes.Choice#2'],
+  ],
+  [
+    ['BareExtension', 'Visible', 'overload-inapplicable', 'csharp-extension-requires-receiver'],
+    ['StaticOrdinary', 'Ordinary', 'overload-unknown', 'csharp-static-import-overload-unproven'],
+    ['Sibling', 'Hidden', 'overload-inapplicable', 'csharp-extension-method-out-of-scope'],
+    ['Ambiguous', 'Tie', 'member-lookup-ambiguous', 'csharp-extension-method-ambiguous'],
+  ],
+);
+
+checkInvocations(
+  'review-namespaces',
+  ['File.cs', 'Nested.cs', 'Calls.cs'],
+  [
+    ['FileScope', 'Mark', 'Method:File.cs:FileExtensions.Mark#1'],
+    ['NestedScope', 'NestedMark', 'Method:Nested.cs:NestedExtensions.NestedMark#1'],
+    ['GenericReceiver', 'Label', 'Method:File.cs:FileExtensions.Label#1'],
+    ['InterfaceReceiver', 'Inspect', 'Method:File.cs:FileExtensions.Inspect#1'],
+    ['FromThis', 'Mark', 'Method:File.cs:FileExtensions.Mark#1'],
+  ],
+);
+
+const refPassing = 'Method:Extensions.cs:StoreExtensions.Passing#2~Ticket,ref int';
+const badStorage = 'csharp-extension-method-inapplicable';
+checkInvocations(
+  'review-storage',
+  ['Extensions.cs', 'Calls.cs', 'Rejected.cs'],
+  [
+    ['Typed', 'Passing', refPassing, 'Passing(this Ticket x, ref int v)'],
+    ['Inferred', 'Passing', refPassing],
+    ['Copied', 'Passing', refPassing],
+    ['RefAlias', 'Passing', refPassing],
+    ['OutLocal', 'Write', 'Method:Extensions.cs:StoreExtensions.Write#2'],
+    ['InLocal', 'Read', 'Method:Extensions.cs:StoreExtensions.Read#2'],
+    ['InReadonly', 'Read', 'Method:Extensions.cs:StoreExtensions.Read#2'],
+    ['InReadonlyField', 'Read', 'Method:Extensions.cs:StoreExtensions.Read#2'],
+    ['InReadonlyAlias', 'Read', 'Method:Extensions.cs:StoreExtensions.Read#2'],
+    [
+      'ByValue',
+      'Passing',
+      'Method:Extensions.cs:StoreExtensions.Passing#2~Ticket,int',
+      'Passing(this Ticket x, int v)',
+    ],
+    ['RefField', 'Passing', refPassing],
+    ['RefParameter', 'Passing', refPassing],
+    ['OutParameter', 'Write', 'Method:Extensions.cs:StoreExtensions.Write#2'],
+    ['ValueParameter', 'Passing', refPassing],
+    ['ShadowReadonlyField', 'Passing', refPassing],
+    ['LocalReceiver', 'Step', 'Method:Extensions.cs:StoreExtensions.Step#1'],
+  ],
+  [
+    ['Constant', 'Passing', 'overload-inapplicable', badStorage],
+    ['ReadonlyAlias', 'Passing', 'overload-inapplicable', badStorage],
+    ['RefReadonlyField', 'Passing', 'overload-inapplicable', badStorage],
+    ['RefReadonlyParameter', 'Passing', 'overload-inapplicable', badStorage],
+    ['ShadowField', 'Passing', 'overload-inapplicable', badStorage],
+    ['ShadowParameter', 'Passing', 'overload-inapplicable', badStorage],
+    ['WrongType', 'Passing', 'overload-inapplicable', badStorage],
+    ['Unassigned', 'Passing', 'overload-unknown', 'csharp-extension-method-unknown'],
+  ],
 );

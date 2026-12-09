@@ -9,7 +9,7 @@ import {
   scalarMemberOf,
   valueTypeOf,
   invocationFacts,
-  writableParameter,
+  bindingStorage,
   type ExtensionArgument,
   type ExtensionParameter,
   type ExtensionSignature,
@@ -71,18 +71,25 @@ export function actualArguments(
   const path = scopes.scopeTree.getScope(caller)?.filePath;
   return args.map((arg) => {
     if (!arg.variable) return arg;
+    // The declaration seen from this argument takes precedence over outer fields.
+    if (arg.mode && arg.storage) return arg;
     if (arg.mode) {
       const claim = lookupNameClaim(caller, arg.variable, scopes);
       const bindings = claim.bindings;
       const field = bindings.length === 1 && bindings[0]?.origin === 'local' && bindings[0].def;
       const storage = field && scalarMemberOf(field, scopes);
-      if (storage) return { ...arg, ...storage };
+      if (storage)
+        return {
+          ...arg,
+          type: storage.type,
+          storage: storage.storage ?? (storage.writable ? 'writable' : undefined),
+        };
     }
     const binding = findReceiverTypeBinding(caller, arg.variable, scopes);
     return {
       ...arg,
       type: binding?.declaredSpelling ?? binding?.rawName ?? arg.type,
-      writable: !!arg.mode && !!path && writableParameter(binding, path, scopes),
+      storage: arg.mode && path ? bindingStorage(binding, arg.variable, path, scopes) : undefined,
     };
   });
 }
@@ -184,7 +191,13 @@ function argumentFit(
 ): Fit {
   if (arg.mode || param.mode === 'ref' || param.mode === 'out') {
     if (arg.mode !== param.mode || !arg.variable) return 'no';
-    if (!arg.writable) return 'unknown';
+    if (arg.storage === 'invalid' || (arg.storage === 'readonly' && arg.mode !== 'in')) return 'no';
+    if (
+      !arg.storage ||
+      arg.storage === 'unknown' ||
+      (arg.storage === 'out-only' && arg.mode !== 'out')
+    )
+      return 'unknown';
     // Equal simple names need not identify the same type in two files.
     if (!knownRefType(arg.type) || !knownRefType(type)) return 'unknown';
     return arg.type === type ? 'yes' : 'no';

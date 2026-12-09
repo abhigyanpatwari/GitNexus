@@ -37,7 +37,7 @@ function declaredParameterSpelling(
   rawType: string | null | undefined,
 ): string | undefined {
   if (!rawType || !/[<.?:]/u.test(rawType)) return undefined;
-  const raw = withoutTypeComments(rawType);
+  const raw = withoutTypeComments(rawType).replace(/^(?:ref|in|out)\s+/u, '');
   const scalar = csharpScalarType(raw);
   let spelling: string | undefined;
   if (scalar) spelling = scalar.name + (scalar.nullable ? '?' : '');

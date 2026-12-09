@@ -865,6 +865,7 @@ namespace Client {
         public static string NamedCall(Ticket x) => x.Label(value: 4);
         public static string Boxed(Stamp x) => x.Describe();
         public static string Nullable(Stamp? x) => x.Describe();
+        // Roslyn binds receiver syntax to Yes.Visible via using static. A bare Visible(x) gives CS0103.
         public static string StaticCall(Ticket x) => x.Visible();
         public static string PairCall(Ticket x) => x.Pair(5U, 7);
         public static string ConstructedFloat(Ticket x) => x.RealValue(new float());

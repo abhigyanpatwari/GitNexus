@@ -27,7 +27,8 @@ import {
   hasInvocationEvent,
   signatureOf,
   valueTypeOf,
-  writableParameter,
+  bindingStorage,
+  invocationTypeNames,
   type ExtensionArgument,
   type ExtensionSignature,
 } from './extension-facts.js';
@@ -489,12 +490,71 @@ export function rejectCsharpUnqualifiedArguments(
   scopes: ScopeResolutionIndexes,
   model: SemanticModel,
 ): ReceiverMemberResolution | undefined {
-  if (!site.argumentTypes?.length || site.explicitReceiver) return undefined;
+  if (site.explicitReceiver) return undefined;
   const owner = findEnclosingClassDef(site.inScope, scopes);
+  const imported = owner && unqualifiedExtensionImport(owner, site, scopes, model);
+  if (imported) return imported;
+  if (!site.argumentTypes?.length) return undefined;
   const candidate = owner && rejectIntegerCall(owner, site.name, site, scopes, model);
   if (!candidate) return undefined;
   const claim = lookupNameClaim(site.inScope, site.name, scopes);
   return claim.bindings.some((binding) => binding.def.type !== 'Method') ? undefined : candidate;
+}
+
+/** A using static directive contributes extensions to receiver lookup only.
+ * A local callable or an inherited member still owns its unqualified name. */
+function unqualifiedExtensionImport(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): ReceiverMemberResolution | undefined {
+  const imports = new Set(
+    visibleNamespaces(site.inScope, scopes)
+      .flat()
+      .filter((target) => target.staticClass)
+      .map((target) => target.path),
+  );
+  if (!imports.size || lookupNameClaim(site.inScope, site.name, scopes).status !== 'absent')
+    return undefined;
+  const names = invocationTypeNames(scopes);
+  const methods: SymbolDefinition[] = [];
+  for (const path of imports) {
+    const parts = names?.lookup(owner, path);
+    if (!parts) return undefined;
+    for (const part of parts) {
+      if (model.fields.lookupAllByOwner(part.nodeId, site.name).length) return undefined;
+      for (const method of model.methods.lookupAllByOwner(part.nodeId, site.name)) {
+        const access = methodAccessOf(method, scopes);
+        if (!access || !access.isPublic) return undefined;
+        if (access.isStatic) methods.push(method);
+      }
+    }
+  }
+  if (!methods.length) return undefined;
+  const hierarchy = invocationHierarchy(owner, scopes);
+  if (hierarchy.incomplete) return undefined;
+  for (const id of hierarchy.owners.keys()) {
+    if (
+      model.fields.lookupAllByOwner(id, site.name).length ||
+      model.methods.lookupAllByOwner(id, site.name).length
+    )
+      return undefined;
+  }
+  const ordinary = methods.filter((method) => !signatureOf(method, scopes));
+  // Ordinary imported static overloads need their own applicability check.
+  // Keep the candidate identities when the free-call resolver cannot prove it.
+  if (ordinary.length)
+    return {
+      kind: 'unknown',
+      candidateIds: ordinary.map((method) => method.nodeId),
+      detail: 'csharp-static-import-overload-unproven',
+    };
+  return {
+    kind: 'inapplicable',
+    candidateIds: methods.map((method) => method.nodeId),
+    detail: 'csharp-extension-requires-receiver',
+  };
 }
 
 /** Whether the literals can fill the instance method's parameters. */
@@ -789,7 +849,9 @@ export function resolveCsharpExtensionMember(
     path,
     owner: ownerDef,
     spelling,
-    writableReceiver: !site.receiverChain && writableParameter(ref, path, scopes),
+    writableReceiver:
+      !site.receiverChain &&
+      bindingStorage(ref, receiver.name, path, scopes, site.nameRange) === 'writable',
     ranks: supertypeKeys(hierarchy, scopes),
     scopes,
   };
