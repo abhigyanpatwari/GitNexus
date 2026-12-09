@@ -1,6 +1,7 @@
 import type { IndexOperand } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
+import { namedPythonSequenceKey } from './index-declarations.js';
 import { pythonMemberDisplays } from './index-displays.js';
 type MemberDisplay = ReturnType<typeof pythonMemberDisplays>;
 
@@ -141,7 +142,10 @@ export function pythonSubscriptSelectsElement(
   // sequence, so a member of its element cannot be attributed to that slice.
   if (rejectsDictionaryKey(subscript, displays)) return { kind: 'rejected' };
   const tupleKey = subscript.children.some((child) => child.type === ',');
-  if (!tupleKey && !invalidSequenceKey(key)) return true;
+  if (!tupleKey && !invalidSequenceKey(key)) {
+    const named = namedPythonSequenceKey(key);
+    return named && concreteSequenceReceiver(subscript, displays) ? named : true;
+  }
   if (!concreteSequenceReceiver(subscript, displays)) return true;
   if (!tupleKey && key.type === 'slice') return false;
   return { kind: 'rejected' };

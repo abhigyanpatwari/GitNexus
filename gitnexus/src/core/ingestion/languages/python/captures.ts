@@ -41,6 +41,7 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { isPythonGlobalDeclaration, pythonFunctionDefinitionLabel } from './simple-hooks.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { capturePythonKeyDefinitions } from './index-declarations.js';
 import { pythonIndexOperandForFile } from './index-operand.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { applyPythonLexicalBindings } from './lexical-bindings.js';
@@ -133,6 +134,7 @@ export function emitPythonScopeCaptures(
   } else {
     recordCacheHit();
   }
+  capturePythonKeyDefinitions(filePath, tree.rootNode, parseText.includes('__index__'));
   if (parseText.includes('__all__')) recordPythonLiteralAll(filePath, tree.rootNode);
 
   let rawMatches: ReturnType<typeof pythonScopeQueryMatches>;

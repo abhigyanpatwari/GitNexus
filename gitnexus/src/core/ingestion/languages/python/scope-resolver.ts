@@ -20,6 +20,7 @@ import type {
   ArityVerdict,
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
+import { registerPythonKeyDefinitions, pythonNamedIndexValidation } from './index-declarations.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { pythonProvider } from '../python.js';
 import { expandPythonWildcardNames, pythonModuleExports } from './expand-wildcards.js';
@@ -92,7 +93,10 @@ const pythonScopeResolver: ScopeResolver = {
   ownedMembersBindAtModuleScope: false,
   suppressReceiverLookup: (typeRef) => typeRef.source === 'decorator-unknown',
   languageProvider: pythonProvider,
-  populateNamespaceSiblings: registerPythonImplicitMethodResults,
+  populateNamespaceSiblings: (files, scopes) => {
+    registerPythonImplicitMethodResults(files, scopes);
+    registerPythonKeyDefinitions(files, scopes.scopeTree);
+  },
   importEdgeReason: 'python-scope: import',
 
   resolveImportTarget: (targetRaw, fromFile, allFilePaths, _resolutionConfig, context) => {
@@ -169,6 +173,7 @@ const pythonScopeResolver: ScopeResolver = {
   // class itself. Answering the route at all is what keeps `repos[0].save()`
   // resolving.
   elementTypeOf: indexOnlyElementType,
+  indexValidationElementType: pythonNamedIndexValidation,
 
   // Python is dynamically typed — field-fallback heuristic on, return-
   // type propagation across imports on. Both default to true; listed
