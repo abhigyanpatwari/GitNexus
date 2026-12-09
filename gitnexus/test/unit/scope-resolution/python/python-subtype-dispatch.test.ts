@@ -184,32 +184,26 @@ describe('Python missing-member subtype argument shapes', () => {
     beginPythonSubtypeDispatchCapture('targets.py');
     const valid = { params: [['value', 1, 1]], varArgs: false, varKeywords: false };
     const junk = ['x', null, [5, 20, 'one', ['value']], [5, 20, 0, [1]], [0, 0, 0, []]];
-    const sideChannel = (extra: Record<string, unknown>) =>
-      ({
-        kind: 'python-subtype-dispatch',
-        simplePositionalCalls: [],
-        positionalCapacities: [],
-        ...extra,
-      }) as never;
-    applyPythonSubtypeDispatchSideChannel({
-      filePath: 'caller.py',
-      captureSideChannel: sideChannel({ keywordCalls: junk }),
-    } as ParsedFile);
-    applyPythonSubtypeDispatchSideChannel({
-      filePath: 'targets.py',
-      captureSideChannel: sideChannel({
-        signatures: [
-          [2, 4, { params: 'value', varArgs: false, varKeywords: false }],
-          [2, 4, { params: [['value', 7, 1]], varArgs: false, varKeywords: false }],
-          [2, 4, valid],
-        ],
-      }),
-    } as ParsedFile);
+    const restore = (filePath: string, extra: Record<string, unknown>) =>
+      applyPythonSubtypeDispatchSideChannel({
+        filePath,
+        captureSideChannel: {
+          kind: 'python-subtype-dispatch',
+          simplePositionalCalls: [],
+          positionalCapacities: [],
+          ...extra,
+        },
+      } as unknown as ParsedFile);
+    restore('caller.py', { keywordCalls: junk });
+    restore('targets.py', {
+      signatures: [
+        [2, 4, { params: 'value', varArgs: false, varKeywords: false }],
+        [2, 4, { params: [['value', 7, 1]], varArgs: false, varKeywords: false }],
+        [2, 4, valid],
+      ],
+    });
     expect(pythonCallBindsToMember('caller.py', nameSite(5), candidate(2))).toBe('unknown');
-    applyPythonSubtypeDispatchSideChannel({
-      filePath: 'caller.py',
-      captureSideChannel: sideChannel({ keywordCalls: [[5, 20, 0, ['value']]] }),
-    } as ParsedFile);
+    restore('caller.py', { keywordCalls: [[5, 20, 0, ['value']]] });
     expect(pythonCallBindsToMember('caller.py', nameSite(5), candidate(2))).toBe('compatible');
   });
 
