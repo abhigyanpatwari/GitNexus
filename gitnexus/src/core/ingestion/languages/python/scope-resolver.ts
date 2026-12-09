@@ -12,6 +12,7 @@
  * the 2 booleans, and register in `scope-resolution/pipeline/registry.ts`.
  */
 
+import { emitPythonLifetimes, pythonLifetimeBindingSites } from './resource-lifetime-resolution.js';
 import type { ParsedFile, ReferenceSite, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, c3LinearizeStrategy } from '../../scope-resolution/passes/mro.js';
@@ -78,6 +79,8 @@ export function pythonMissingReceiverSubtypeCandidateCompatibility(
 }
 
 const pythonScopeResolver: ScopeResolver = {
+  postResolutionBindingSites: pythonLifetimeBindingSites,
+  emitPostResolutionEdges: emitPythonLifetimes,
   // A free call naming a class constructs it: `Service(db).do_work()` (#2708).
   constructionSyntax: { bare: true },
   language: SupportedLanguages.Python,

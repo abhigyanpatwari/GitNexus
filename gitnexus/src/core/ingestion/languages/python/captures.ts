@@ -34,6 +34,7 @@ import {
   synthesizeConstructorFieldTypeBindings,
   synthesizeReceiverTypeBinding,
 } from './receiver-binding.js';
+import { pythonResourceLifetime } from './resource-lifetime.js';
 import { synthesizeDependsReferences } from './depends-references.js';
 import { computePythonArityMetadata } from './arity-metadata.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
@@ -53,6 +54,9 @@ import {
   beginPythonModuleAccessorCapture,
   recordPythonLiteralAll,
   recordPythonModuleAccessor,
+  recordPythonCleanupDeclaration,
+  recordPythonCleanupWrites,
+  recordPythonResourceLifetime,
   synthesizePythonCallResultAssignment,
 } from './module-accessors.js';
 import { synthesizePythonInstanceFieldCaptures } from './instance-fields.js';
@@ -133,6 +137,12 @@ export function emitPythonScopeCaptures(
     recordCacheHit();
   }
   if (parseText.includes('__all__')) recordPythonLiteralAll(filePath, tree.rootNode);
+  if (/close|setattr|delattr|\.\s*__/.test(parseText))
+    recordPythonCleanupWrites(
+      filePath,
+      tree.rootNode,
+      notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
+    );
 
   let rawMatches: ReturnType<typeof pythonScopeQueryMatches>;
   try {
@@ -142,6 +152,7 @@ export function emitPythonScopeCaptures(
   }
 
   const out: CaptureMatch[] = [];
+  const captureLifetimes = notebookSegments === undefined && parseText.includes('yield');
   const dependsCalleeSites = new Set<string>();
 
   for (const captures of expandPythonScopeMatches(rawMatches)) {
@@ -231,6 +242,8 @@ export function emitPythonScopeCaptures(
     }
 
     if (grouped['@scope.class'] !== undefined) {
+      if (notebookSegments === undefined)
+        recordPythonCleanupDeclaration(filePath, nodeMap['@scope.class']!);
       out.push(
         grouped,
         ...synthesizePythonInstanceFieldCaptures(nodeMap['@scope.class']!, filePath),
@@ -253,6 +266,11 @@ export function emitPythonScopeCaptures(
       const fnNode = scopeNode.type === 'function_definition' ? scopeNode : null;
       if (fnNode !== null) {
         recordPythonModuleAccessor(filePath, fnNode, subtypeLineMapper);
+        if (notebookSegments === undefined) recordPythonCleanupDeclaration(filePath, fnNode);
+        if (captureLifetimes) {
+          const lifetime = pythonResourceLifetime(fnNode);
+          if (lifetime) recordPythonResourceLifetime(filePath, lifetime);
+        }
         const parameterNames = computePythonArityMetadata(fnNode).parameterNames;
         if (parameterNames.length > 0) {
           grouped['@scope.lexical-names'] = syntheticCapture(
