@@ -316,84 +316,86 @@ function decoratorLiteralPaths(decorator: Parser.SyntaxNode): readonly string[] 
  * laxer set of rules that has drifted from this one.
  */
 function literalPaths(node: Parser.SyntaxNode): readonly string[] | null {
-  // `@Controller({ path: 'cats', version: '1' })` is the documented form for
-  // URI/header versioning, and its path is a plain literal sitting right there.
-  // Worth reading rather than dropping, because the asymmetry is severe: an
-  // unreadable METHOD path costs one route, an unreadable PREFIX costs every
-  // route on the class.
-  if (node.type === 'object') {
-    // But a `path` pair only PROVES the mount when nothing else in the object
-    // can replace it, and the first match proves nothing on its own:
-    // `{ path: 'cats', ...options }` mounts wherever `options.path` says, and
-    // `{ path: 'cats', path: 'dogs' }` mounts at `dogs` — last write wins in
-    // both. Either one publishes `/cats`, a URL the app never serves, and it
-    // looks exactly like a correct one, which is the wrong-answer-dressed-as-
-    // fact this module refuses. So the object is read only when EVERY member is
-    // a named, non-repeated pair. That whole-entry fail-closed walk is the
-    // shape `routeFromObject` uses in `data-route-table.ts`.
-    const values = new Map<string, Parser.SyntaxNode>();
-    for (const child of node.namedChildren) {
-      // Skipped FIRST. A comment between two pairs is ordinary formatting; run
-      // through the not-a-pair test below it would refuse the object and cost
-      // the class every route it has, over a comment.
-      if (child.type === 'comment') continue;
-      // `spread_element` (`{ ...options }`), `shorthand_property_identifier`
-      // (`{ path }`) and `method_definition` (`{ getFoo() {} }`) all land here
-      // — probed and identical across the three grammars this extractor runs
-      // under. None offers a key/value this file can read, and the first can
-      // introduce or overwrite `path` from a value declared elsewhere.
-      if (child.type !== 'pair') return null;
-      const key = child.childForFieldName('key');
-      const value = child.childForFieldName('value');
-      if (key === null || value === null) return null;
-      // Compared through `propertyName`, the same judge used to READ the key —
-      // so `{ path: … }` and `{ 'path': … }` are one key and collide as
-      // duplicates. Comparing raw key text instead makes them two distinct
-      // keys, and `{ path: 'cats', 'path': 'dogs' }` silently mounts the loser.
-      const name = propertyName(key);
-      // No readable name means a computed key (`{ [dynamicKey]: 'b' }`), which
-      // could evaluate to `path` and take the mount with it — refused, not
-      // ignored. A repeated key is refused wherever it appears, not only on
-      // `path`: a duplicate anywhere is evidence the object is not the fixed
-      // literal it reads as, and cost is one controller against a wrong URL.
-      if (name === null || values.has(name)) return null;
-      values.set(name, value);
-    }
-
-    // Deliberately NOT `containsExecutingExpression` (data-route-table.ts): that
-    // guards whole-entry declarativeness for a static route table, a different
-    // invariant. Here only `path` has to be provable, so a non-literal value on
-    // an unrelated key — `{ path: 'a', scope: Scope.REQUEST }`, ordinary Nest —
-    // stays benign and keeps its controller.
-    const path = values.get('path');
-    // A missing `path` keeps the existing drop and must never read as `''`:
-    // `@Controller({ version: '1' })` mounts at a prefix this decorator does
-    // not state, and `''` would publish every one of its methods at the root.
-    return path === undefined ? null : literalPaths(path);
-  }
-
-  // `array` is the node type in all three grammars this extractor runs under —
-  // tree-sitter-typescript's `typescript` and `tsx`, and tree-sitter-javascript
-  // — probed rather than assumed, because a name that differs in one of them
-  // would silently restore the old drop for that grammar alone.
-  if (node.type === 'array') {
-    const paths: string[] = [];
-    for (const element of node.namedChildren) {
-      if (element.type === 'comment') continue;
-      const value = plainString(element);
-      // One unreadable element poisons the whole array. Emitting the readable
-      // ones would present a partial mapping as a complete one — the endpoint
-      // behind `ROUTES.ADMIN` would be missing from a controller that otherwise
-      // looks fully covered, which is the same wrong-answer-dressed-as-fact this
-      // module refuses above, only harder to notice.
-      if (value === null) return null;
-      paths.push(value);
-    }
-    return paths;
-  }
-
+  if (node.type === 'object') return objectLiteralPaths(node);
+  if (node.type === 'array') return arrayLiteralPaths(node);
   const value = plainString(node);
   return value === null ? null : [value];
+}
+
+// `@Controller({ path: 'cats', version: '1' })` is the documented form for
+// URI/header versioning, and its path is a plain literal sitting right there.
+// Worth reading rather than dropping, because the asymmetry is severe: an
+// unreadable METHOD path costs one route, an unreadable PREFIX costs every
+// route on the class.
+function objectLiteralPaths(node: Parser.SyntaxNode): readonly string[] | null {
+  // But a `path` pair only PROVES the mount when nothing else in the object
+  // can replace it, and the first match proves nothing on its own:
+  // `{ path: 'cats', ...options }` mounts wherever `options.path` says, and
+  // `{ path: 'cats', path: 'dogs' }` mounts at `dogs` — last write wins in
+  // both. Either one publishes `/cats`, a URL the app never serves, and it
+  // looks exactly like a correct one, which is the wrong-answer-dressed-as-
+  // fact this module refuses. So the object is read only when EVERY member is
+  // a named, non-repeated pair. That whole-entry fail-closed walk is the
+  // shape `routeFromObject` uses in `data-route-table.ts`.
+  const values = new Map<string, Parser.SyntaxNode>();
+  for (const child of node.namedChildren) {
+    // Skipped FIRST. A comment between two pairs is ordinary formatting; run
+    // through the not-a-pair test below it would refuse the object and cost
+    // the class every route it has, over a comment.
+    if (child.type === 'comment') continue;
+    // `spread_element` (`{ ...options }`), `shorthand_property_identifier`
+    // (`{ path }`) and `method_definition` (`{ getFoo() {} }`) all land here
+    // — probed and identical across the three grammars this extractor runs
+    // under. None offers a key/value this file can read, and the first can
+    // introduce or overwrite `path` from a value declared elsewhere.
+    if (child.type !== 'pair') return null;
+    const key = child.childForFieldName('key');
+    const value = child.childForFieldName('value');
+    if (key === null || value === null) return null;
+    // Compared through `propertyName`, the same judge used to READ the key —
+    // so `{ path: … }` and `{ 'path': … }` are one key and collide as
+    // duplicates. Comparing raw key text instead makes them two distinct
+    // keys, and `{ path: 'cats', 'path': 'dogs' }` silently mounts the loser.
+    const name = propertyName(key);
+    // No readable name means a computed key (`{ [dynamicKey]: 'b' }`), which
+    // could evaluate to `path` and take the mount with it — refused, not
+    // ignored. A repeated key is refused wherever it appears, not only on
+    // `path`: a duplicate anywhere is evidence the object is not the fixed
+    // literal it reads as, and cost is one controller against a wrong URL.
+    if (name === null || values.has(name)) return null;
+    values.set(name, value);
+  }
+
+  // Deliberately NOT `containsExecutingExpression` (data-route-table.ts): that
+  // guards whole-entry declarativeness for a static route table, a different
+  // invariant. Here only `path` has to be provable, so a non-literal value on
+  // an unrelated key — `{ path: 'a', scope: Scope.REQUEST }`, ordinary Nest —
+  // stays benign and keeps its controller.
+  const path = values.get('path');
+  // A missing `path` keeps the existing drop and must never read as `''`:
+  // `@Controller({ version: '1' })` mounts at a prefix this decorator does
+  // not state, and `''` would publish every one of its methods at the root.
+  return path === undefined ? null : literalPaths(path);
+}
+
+// `array` is the node type in all three grammars this extractor runs under —
+// tree-sitter-typescript's `typescript` and `tsx`, and tree-sitter-javascript
+// — probed rather than assumed, because a name that differs in one of them
+// would silently restore the old drop for that grammar alone.
+function arrayLiteralPaths(node: Parser.SyntaxNode): readonly string[] | null {
+  const paths: string[] = [];
+  for (const element of node.namedChildren) {
+    if (element.type === 'comment') continue;
+    const value = plainString(element);
+    // One unreadable element poisons the whole array. Emitting the readable
+    // ones would present a partial mapping as a complete one — the endpoint
+    // behind `ROUTES.ADMIN` would be missing from a controller that otherwise
+    // looks fully covered, which is the same wrong-answer-dressed-as-fact this
+    // module refuses above, only harder to notice.
+    if (value === null) return null;
+    paths.push(value);
+  }
+  return paths;
 }
 
 /**
