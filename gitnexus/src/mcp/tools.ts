@@ -450,7 +450,7 @@ ${HOT_READ_STALENESS_NOTE}`,
     name: 'detect_changes',
     description: `Map git diff hunks to indexed symbols and affected processes before committing or reviewing a PR. Inspect high-risk symbols with context() and full traces at gitnexus://repo/{name}/process/{name}.
 
-GIT WORKTREE SUPPORT: The server automatically detects its linked git worktree. Pass worktree to review changes in a different checkout.
+GIT WORKTREE SUPPORT: The server automatically detects its linked git worktree. Pass worktree to review another checkout.
 
 Mixed diffs count Markdown sections separately. incompatible_calls lists call sites whose language provider verified a removed keyword. summary.incompatible_call_count includes sites beyond the 1000-row limit. When checked, summary.incompatible_calls_checked records coverage. False means partial: incompatible_call_skips explains why and proven high/critical risk is retained. Providers report unresolved argument expansions as coverage limits.
 - partial: true — symbol mapping, process lookup, or keyword checking was incomplete. Failed symbol queries and unparseable diffs can affect both counts and risk. A failed process lookup alone leaves changed_count intact but can undercount affected processes and affect risk. unmapped_files lists supported source files with no mapped symbols, including source renames without hunks. Rebuild the index and inspect the diff. A zero count with partial:true is inconclusive.
@@ -462,7 +462,7 @@ Mixed diffs count Markdown sections separately. incompatible_calls lists call si
         scope: {
           type: 'string',
           description:
-            'What to analyze: "unstaged" (default), "staged", "all" (tracked changes vs HEAD; untracked indexed sources are reported as omitted when that diff is empty), or "compare"',
+            'What to analyze: "unstaged" (default), "staged", "all" (tracked changes vs HEAD; untracked sources only named), or "compare"',
           enum: [...DETECT_CHANGES_SCOPES],
           default: 'unstaged',
         },
