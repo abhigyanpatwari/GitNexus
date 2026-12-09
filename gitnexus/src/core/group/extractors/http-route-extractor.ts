@@ -463,6 +463,19 @@ export function normalizeRepoRelPath(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\.\//, '');
 }
 
+function mergeProjectDetections(
+  results: ReturnType<HttpProjectScan['resolve']>,
+  projectDetections: Map<string, HttpDetection[]>,
+  cachedDetections: Map<string, HttpDetection[]>,
+): void {
+  for (const result of results) {
+    const key = normalizeRepoRelPath(result.filePath);
+    const existing = projectDetections.get(key) ?? [];
+    projectDetections.set(key, [...existing, ...result.detections]);
+    cachedDetections.delete(key);
+  }
+}
+
 // ─── Graph row helpers ───────────────────────────────────────────────
 
 function methodFromRouteReason(reason: string): string | null {
@@ -661,12 +674,7 @@ export class HttpRouteExtractor implements ContractExtractor {
             cause: err,
           });
         }
-        for (const result of results) {
-          const key = normalizeRepoRelPath(result.filePath);
-          const existing = projectDetections.get(key) ?? [];
-          projectDetections.set(key, [...existing, ...result.detections]);
-          cachedDetections.delete(key);
-        }
+        mergeProjectDetections(results, projectDetections, cachedDetections);
       }
     };
 

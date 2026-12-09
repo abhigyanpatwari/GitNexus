@@ -104,6 +104,29 @@ function isYoungGeneration(bytes: number): boolean {
   return Number.isInteger(pages) && pages >= 1 && Number.isInteger(Math.log2(pages));
 }
 
+const isSet = (mb: number | undefined): mb is number => mb !== undefined && mb !== 0;
+
+function inheritedYoungBytes(
+  semiMb: number | undefined,
+  oldMb: number | undefined,
+  heapLimitBytes: number,
+): number | undefined {
+  if (isSet(semiMb)) return 3 * 2 ** Math.ceil(Math.log2(semiMb)) * MIB;
+  if (isSet(oldMb)) return heapLimitBytes - oldMb * MIB;
+  return undefined;
+}
+
+function matchesHeapLimit(
+  youngBytes: number | undefined,
+  oldMb: number | undefined,
+  heapMb: number | undefined,
+  heapLimitBytes: number,
+): boolean {
+  if (youngBytes !== undefined && !isYoungGeneration(youngBytes)) return false;
+  if (isSet(oldMb)) return heapLimitBytes - (youngBytes ?? 0) === oldMb * MIB;
+  return !isSet(heapMb) || heapLimitBytes === heapMb * MIB;
+}
+
 /**
  * Read the V8 heap flags this process runs under and check them against the
  * main isolate's live `heap_size_limit`, which V8 makes old space plus a
@@ -142,7 +165,6 @@ export function inheritedHeap(
   const semiMb = processNodeSizeFlag('max-semi-space-size', execArgv, nodeOptions);
   const heapMb = processNodeSizeFlag('max-heap-size', execArgv, nodeOptions);
   // Undefined and an explicit 0 both leave V8's default in place.
-  const isSet = (mb: number | undefined): mb is number => mb !== undefined && mb !== 0;
   if (!isSet(oldMb) && !isSet(semiMb) && !isSet(heapMb)) {
     return { flags: [], limits: undefined, consistent: true };
   }
@@ -150,12 +172,8 @@ export function inheritedHeap(
   // A size too large to read exactly (NaN) has an unknown effect.
   if ([oldMb, semiMb, heapMb].some((mb) => Number.isNaN(mb))) return unknown;
 
-  let youngBytes: number | undefined;
-  if (isSet(semiMb)) youngBytes = 3 * 2 ** Math.ceil(Math.log2(semiMb)) * MIB;
-  else if (isSet(oldMb)) youngBytes = heapLimitBytes - oldMb * MIB;
-  if (youngBytes !== undefined && !isYoungGeneration(youngBytes)) return unknown;
-  if (isSet(oldMb) && heapLimitBytes - (youngBytes ?? 0) !== oldMb * MIB) return unknown;
-  if (!isSet(oldMb) && isSet(heapMb) && heapLimitBytes !== heapMb * MIB) return unknown;
+  const youngBytes = inheritedYoungBytes(semiMb, oldMb, heapLimitBytes);
+  if (!matchesHeapLimit(youngBytes, oldMb, heapMb, heapLimitBytes)) return unknown;
 
   const flags: string[] = [];
   if (isSet(oldMb)) flags.push(`--max-old-space-size=${oldMb}`);
