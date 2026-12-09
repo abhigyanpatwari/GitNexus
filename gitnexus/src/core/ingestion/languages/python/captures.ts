@@ -36,6 +36,7 @@ import {
 } from './receiver-binding.js';
 import { synthesizeDependsReferences } from './depends-references.js';
 import { computePythonArityMetadata } from './arity-metadata.js';
+import { recordInvocationArguments, recordInvocationDeclaration } from './invocation.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
@@ -287,7 +288,9 @@ export function emitPythonScopeCaptures(
       const anchorNode = nodeMap['@declaration.function']!;
       const fnNode = anchorNode.type === 'function_definition' ? anchorNode : null;
       if (fnNode !== null) {
-        if (pythonFunctionDefinitionLabel(fnNode, 'Function') === 'Method') {
+        const method = pythonFunctionDefinitionLabel(fnNode, 'Function') === 'Method';
+        recordInvocationDeclaration(filePath, fnNode, method, subtypeLineMapper);
+        if (method) {
           delete grouped['@declaration.function'];
           grouped['@declaration.method'] = { ...anchorCap, name: '@declaration.method' };
           recordPythonSubtypeMethodShape(filePath, fnNode, subtypeLineMapper);
@@ -441,6 +444,7 @@ function recordPythonSubtypeCallShape(
   const args = argumentList.namedChildren.filter(
     (child): child is SyntaxNode => child !== null && child.type !== 'comment',
   );
+  recordInvocationArguments(filePath, callNode, nodeMap['@reference.name'], args, mapLine);
   if (
     args.some(
       (arg) =>

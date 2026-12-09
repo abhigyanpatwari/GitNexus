@@ -26,7 +26,13 @@ const conformanceInputs = new RegExp(
 function cliLanes(file) {
   const selected = ['quality', 'cli'];
   const install = /^package(?:-lock)?\.json$/.test(file);
-  if (install || conformanceInputs.test(file)) selected.push('conformance');
+  if (
+    install ||
+    conformanceInputs.test(file) ||
+    file.startsWith('test/fixtures/cross-file-binding/py-cross-file/')
+  ) {
+    selected.push('conformance');
+  }
   if (
     install ||
     /^(vendor\/|scripts\/|src\/core\/tree-sitter|.*(?:parser-loader|grpc-extractor))/.test(file)

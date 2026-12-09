@@ -64,8 +64,8 @@
  *      site where the enclosing class can't be statically determined
  *      is left unresolved.
  *
- * The Python conformance product tests cover these limitations in the
- * standard CI test workflow.
+ * Run `npm run test:conformance:python` to check these cases against
+ * CPython and the product graph.
  */
 
 export { emitPythonScopeCaptures } from './captures.js';

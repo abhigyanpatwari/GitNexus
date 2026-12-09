@@ -38,6 +38,8 @@ import type { ScopeResolver, UnqualifiedCallResolution } from '../contract/scope
 import {
   callSuppressionIdentities,
   providerCallOutcome,
+  recordCallSuppression,
+  selectedInvocationRejection,
   selectedCallKey,
   type CallOutcomeContext,
 } from './provider-call-outcome.js';
@@ -109,6 +111,7 @@ export function emitFreeCallFallback(
     /** Whether a type named through a written qualifier (`ns.Type{}`) is
      *  nameable from outside its namespace — `ScopeResolver.isNamespaceMemberVisible`. */
     readonly isNamespaceMemberVisible?: ScopeResolver['isNamespaceMemberVisible'];
+    readonly invocationRejection?: ScopeResolver['invocationRejection'];
     readonly resolveOrdinaryCallables?: ScopeResolver['resolveOrdinaryCallables'];
     readonly resolveAdlCandidates?: (
       site: {
@@ -568,30 +571,13 @@ export function emitFreeCallFallback(
         fnDef = resolution.definition;
         fnDefFromProvider = true;
       } else if (resolution !== undefined) {
-        const key = selectedCallKey(parsed.filePath, site.atRange);
-        options.selectedCalls?.set(key, null);
-        options.onSelectedCall?.(key, null);
-        options.recordSourceBinding?.(site, {
-          status:
-            resolution.kind === 'ambiguous'
-              ? 'ambiguous'
-              : resolution.kind === 'inapplicable'
-                ? 'blocked'
-                : 'unresolved',
-          targetDefIds: resolution.candidateIds,
-          basis:
-            resolution.kind === 'ambiguous'
-              ? 'member-lookup-ambiguous'
-              : `overload-${resolution.kind}`,
-        });
-        options.recordResolutionOutcome?.(
-          providerCallOutcome(
-            resolution,
-            site,
-            parsed.filePath,
-            'free-call-fallback',
-            outcomeContext,
-          ),
+        recordCallSuppression(
+          resolution,
+          site,
+          parsed.filePath,
+          'free-call-fallback',
+          outcomeContext,
+          options,
         );
         handledSites.add(siteKey(parsed.filePath, site));
         continue;
@@ -1073,6 +1059,25 @@ export function emitFreeCallFallback(
           targetDefIds: [fnDef.nodeId],
           basis: 'callable-visibility',
         });
+        handledSites.add(siteKey(parsed.filePath, site));
+        continue;
+      }
+      const rejection = selectedInvocationRejection(
+        options.invocationRejection,
+        fnDef,
+        site,
+        parsed.filePath,
+        scopes,
+      );
+      if (rejection !== undefined) {
+        recordCallSuppression(
+          rejection,
+          site,
+          parsed.filePath,
+          'free-call-fallback',
+          outcomeContext,
+          options,
+        );
         handledSites.add(siteKey(parsed.filePath, site));
         continue;
       }

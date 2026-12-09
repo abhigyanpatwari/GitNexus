@@ -1921,6 +1921,7 @@ export function runScopeResolution(
         {
           allowGlobalFallback: provider.allowGlobalFreeCallFallback === true,
           language: provider.language,
+          invocationRejection: provider.invocationRejection,
           isGlobalNameFallbackPlausible: provider.isGlobalNameFallbackPlausible,
           resolveQualifiedConstructor: provider.resolveQualifiedConstructor,
           isBareConstructorCandidatePlausible: provider.isBareConstructorCandidatePlausible,
@@ -2146,7 +2147,8 @@ export function runScopeResolution(
         answeredAfterReceiverPass,
       );
 
-  const nameFallbackDisabled = provider.fieldFallbackOnMethodLookup === false;
+  const nameFallbackDisabled =
+    (provider.uniqueNamePropertyFallback ?? provider.fieldFallbackOnMethodLookup) === false;
   const uniqueNameProperties = callableFlowOnly
     ? {
         emitted: 0,

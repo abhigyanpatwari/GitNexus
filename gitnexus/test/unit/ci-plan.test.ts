@@ -84,6 +84,10 @@ it.each([
   [['gitnexus/test/fixtures/javascript/example.js'], ['quality', 'cli']],
   [['gitnexus/test/fixtures/java/Example.java'], ['quality', 'cli', 'conformance']],
   [
+    ['gitnexus/test/fixtures/cross-file-binding/py-cross-file/src/app.py'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
     ['gitnexus/tools/compiler-conformance/typescript/compare.mjs'],
     ['quality', 'cli', 'conformance'],
   ],

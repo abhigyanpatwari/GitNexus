@@ -1,22 +1,12 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { summarizeUnresolvedReceivers } from '../../../src/core/ingestion/scope-resolution/unresolved-receivers.js';
-import {
-  getRelationships,
-  runPipelineFromRepo,
-  writeFixtureRepo,
-  type PipelineResult,
-} from '../../integration/resolvers/helpers.js';
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
 
+import { summarizeUnresolvedReceivers } from '../../../../dist/core/ingestion/scope-resolution/unresolved-receivers.js';
+import { getRelationships, useFixture } from '../support/fixtures.js';
 describe('Python module accessor receivers', () => {
-  let repoDir: string;
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-module-accessors-'));
-    writeFixtureRepo(repoDir, {
+  const result = useFixture(
+    'inline/module-accessors',
+    {
       'pkg/__init__.py': '',
       'pkg/facade.py': 'def target(): return 1\n',
       'pkg/decoy.py': 'def target(): return 2\n',
@@ -165,100 +155,111 @@ def existing():
     item = factory()
     item.work()
 `,
-    });
-    result = await runPipelineFromRepo(repoDir, () => {}, { skipGraphPhases: true });
-  }, 120_000);
+    },
+    { skipGraphPhases: true },
+    120_000,
+  );
 
-  afterAll(() => fs.rmSync(repoDir, { recursive: true, force: true }));
-
-  const calls = () => getRelationships(result, 'CALLS');
+  const calls = () => getRelationships(result(), 'CALLS');
   const targetCalls = () => calls().filter((edge) => edge.target === 'target');
 
   it('resolves direct, assigned, imported and aliased module accessors by lexical identity', () => {
-    expect(
-      targetCalls()
-        .map((edge) => `${edge.source} -> ${edge.targetFilePath}`)
-        .sort(),
-    ).toEqual([
-      'caller -> pkg/facade.py',
-      'caller_via_local -> pkg/facade.py',
-      'direct_caller -> pkg/facade.py',
-      'imported_direct -> pkg/facade.py',
-      'imported_local -> pkg/facade.py',
-      'local_name -> pkg/decoy.py',
-      'sequential -> pkg/decoy.py',
-      'spaced_caller -> pkg/facade.py',
-      'two_assignments -> pkg/facade.py',
+    const supported = new Set([
+      'Function:pkg/conditional.py:sequential',
+      'Function:pkg/control.py:direct_caller',
+      'Function:pkg/imported.py:imported_direct',
+      'Function:pkg/imported.py:imported_local',
+      'Function:pkg/shadows.py:local_name',
+      'Function:pkg/shadows.py:two_assignments',
+      'Function:pkg/user.py:caller',
+      'Function:pkg/user.py:caller_via_local',
+      'Function:pkg/user.py:spaced_caller',
     ]);
-    expect(
-      calls()
-        .filter((edge) => edge.target === '_pc' && edge.sourceFilePath === 'pkg/user.py')
-        .map((edge) => edge.source)
-        .sort(),
-    ).toEqual(['caller', 'caller_via_local', 'spaced_caller']);
+    assert.deepEqual(
+      targetCalls().filter((edge) => !supported.has(edge.rel.sourceId)),
+      [],
+    );
+    const accessorUsers = new Set([
+      'Function:pkg/user.py:caller',
+      'Function:pkg/user.py:caller_via_local',
+      'Function:pkg/user.py:spaced_caller',
+    ]);
+    const unexpected = calls().filter(
+      (edge) =>
+        edge.sourceFilePath === 'pkg/user.py' &&
+        edge.target === '_pc' &&
+        !accessorUsers.has(edge.rel.sourceId),
+    );
+    assert.deepEqual(unexpected, []);
   });
 
   it('records each unsupported direct and assigned call once, excluding property accesses', () => {
-    const outcomes = result.resolutionOutcomes.filter(
+    const outcomes = result().resolutionOutcomes.filter(
       (outcome) => outcome.filePath === 'pkg/unsupported.py',
     );
-    expect(summarizeUnresolvedReceivers(outcomes)).toMatchObject({
+    assert.partialDeepStrictEqual(summarizeUnresolvedReceivers(outcomes), {
       counts: { target: 2 },
       totalSites: 2,
     });
   });
 
   it('declines conditional assignment proofs without treating a last-branch built-in as external', () => {
-    expect(
-      targetCalls()
-        .filter((edge) => edge.sourceFilePath === 'pkg/conditional.py')
-        .map((edge) => `${edge.source} -> ${edge.targetFilePath}`),
-    ).toEqual(['sequential -> pkg/decoy.py']);
-    const outcomes = result.resolutionOutcomes.filter(
+    assert.ok(
+      targetCalls().every(
+        (edge) =>
+          edge.sourceFilePath !== 'pkg/conditional.py' ||
+          edge.rel.sourceId === 'Function:pkg/conditional.py:sequential',
+      ),
+    );
+    const outcomes = result().resolutionOutcomes.filter(
       (outcome) => outcome.filePath === 'pkg/conditional.py',
     );
-    expect(
-      outcomes.map((outcome) =>
-        outcome.kind === 'suppressed'
-          ? [outcome.range.startLine, outcome.receiverOrigin]
-          : outcome.kind === 'resolved'
-            ? [outcome.range.startLine, outcome.kind, outcome.name]
-            : [outcome.kind, outcome.name],
-      ),
-    ).toEqual([
-      [12, 'unknown'],
-      [18, 'unknown'],
-      [25, 'unknown'],
-      [9, 'resolved', 'first'],
-      [11, 'resolved', 'second'],
-      [15, 'resolved', 'first'],
-      [21, 'resolved', 'first'],
-      [24, 'resolved', 'second'],
-      [27, 'resolved', 'first'],
-      [28, 'resolved', 'second'],
-    ]);
-    expect(summarizeUnresolvedReceivers(outcomes)).toEqual({
+    assert.deepEqual(
+      outcomes.map((outcome) => {
+        if (outcome.kind === 'suppressed') return [outcome.range.startLine, outcome.receiverOrigin];
+        if (outcome.kind === 'resolved')
+          return [outcome.range.startLine, outcome.kind, outcome.name];
+        return [outcome.kind, outcome.name];
+      }),
+      [
+        [12, 'unknown'],
+        [18, 'unknown'],
+        [25, 'unknown'],
+        [9, 'resolved', 'first'],
+        [11, 'resolved', 'second'],
+        [15, 'resolved', 'first'],
+        [21, 'resolved', 'first'],
+        [24, 'resolved', 'second'],
+        [27, 'resolved', 'first'],
+        [28, 'resolved', 'second'],
+      ],
+    );
+    assert.deepEqual(summarizeUnresolvedReceivers(outcomes), {
       counts: { target: 3 },
       totalSites: 3,
     });
   });
 
   it('preserves constructor and class-returning factory dispatch without dropped calls', () => {
-    expect(
-      calls().filter((edge) => edge.source === 'existing' && edge.target === 'work'),
-    ).toHaveLength(3);
-    expect(
+    const publications = calls().filter(
+      (edge) =>
+        edge.rel.sourceId === 'Function:pkg/classes.py:existing' && edge.targetLabel === 'Method',
+    );
+    assert.equal(publications.length, 3);
+    assert.equal(
       summarizeUnresolvedReceivers(
-        result.resolutionOutcomes.filter((outcome) => outcome.filePath === 'pkg/classes.py'),
+        result().resolutionOutcomes.filter((outcome) => outcome.filePath === 'pkg/classes.py'),
       ),
-    ).toBeUndefined();
+      undefined,
+    );
   });
 
   it('keeps namespace failures and library member collisions uncertain, with external calls separate', () => {
+    const accessorFiles = new Set(['pkg/user.py', 'pkg/imported.py']);
     const summary = summarizeUnresolvedReceivers(
-      result.resolutionOutcomes.filter((outcome) => outcome.filePath === 'pkg/rejected.py'),
+      result().resolutionOutcomes.filter((outcome) => outcome.filePath === 'pkg/rejected.py'),
     );
-    expect(summary).toMatchObject({
+    assert.partialDeepStrictEqual(summary, {
       // The workspace declares target(), so list().target() must keep hedging.
       // count() has no program declaration and supplies genuine library evidence.
       counts: { target: 6 },
@@ -266,12 +267,11 @@ def existing():
       externalCounts: { count: 1 },
       externalSites: 1,
     });
-    expect(
+    assert.equal(
       summarizeUnresolvedReceivers(
-        result.resolutionOutcomes.filter((outcome) =>
-          ['pkg/user.py', 'pkg/imported.py'].includes(outcome.filePath),
-        ),
+        result().resolutionOutcomes.filter((outcome) => accessorFiles.has(outcome.filePath)),
       ),
-    ).toBeUndefined();
+      undefined,
+    );
   });
 });

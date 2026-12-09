@@ -1,267 +1,219 @@
 #!/usr/bin/env python3
-"""CPython runtime + AST call-resolution reporter for compiler conformance.
+"""Report the actual callable selected at each explicit CPython fixture call."""
 
-Executes a fixture's configured Python entrypoint under `sys.setprofile`,
-maps selected in-fixture calls via PEP 657 bytecode positions
-and AST spans to UTF-16 source coordinates, and emits a conformance JSON report
-compatible with `tools/compiler-conformance/compare.mjs`.
-"""
-
-from __future__ import annotations
-
-import ast
 import contextlib
-import dis
-import inspect
 import io
 import json
-import os
 import sys
-import tokenize
-from functools import cache
+from dataclasses import dataclass
+from functools import cache, partial
 from pathlib import Path
-from types import CodeType, FrameType
-from typing import Any
+from types import FunctionType, MethodType, SimpleNamespace
 
 sys.dont_write_bytecode = True
-SUSPENDED_CODE_FLAGS = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
-
-
-def utf8_col_to_utf16(line_text: str, utf8_byte_col: int) -> int:
-    """Convert a 0-based UTF-8 byte offset on a line into a UTF-16 code-unit offset."""
-    prefix = line_text.encode("utf-8")[:utf8_byte_col].decode("utf-8", errors="replace")
-    return len(prefix.encode("utf-16-le")) // 2
+from python_source import FixtureIndex, Site
 
 
 @cache
-def call_positions(code: CodeType) -> dict[int, dis.Positions]:
-    """Find the positions of explicit call instructions and their inline caches."""
-    instructions = list(dis.get_instructions(code))
-    positions: dict[int, dis.Positions] = {}
-    for instruction, following in zip(instructions, instructions[1:]):
-        if instruction.opname in {"CALL", "CALL_KW", "CALL_FUNCTION_EX"}:
-            # CPython 3.11 can leave f_lasti on a CALL's last inline-cache slot.
-            for offset in range(instruction.offset, following.offset, 2):
-                positions[offset] = instruction.positions
-    return positions
+def bytecode_positions(code):
+    # RAISE may point at an inline cache, including on rejected argument binding.
+    return list(code.co_positions())
 
 
-def _index_call(
-    node: ast.Call, lines: list[str], file_calls: dict[dis.Positions, tuple[str, str, str]]
-) -> None:
-    if node.end_lineno is None or node.end_col_offset is None:
-        return
-    if isinstance(node.func, ast.Name):
-        name = node.func.id
-    elif isinstance(node.func, ast.Attribute):
-        name = node.func.attr
-    else:
-        return
-
-    start = utf8_col_to_utf16(lines[node.lineno - 1], node.col_offset)
-    end = utf8_col_to_utf16(lines[node.end_lineno - 1], node.end_col_offset)
-    position = dis.Positions(
-        node.lineno, node.end_lineno, node.col_offset, node.end_col_offset
-    )
-    call = (name, f"{node.lineno}:{start}", f"{node.end_lineno}:{end}")
-    file_calls[position] = call
-
-    method = node.func
-    if (
-        isinstance(method, ast.Attribute)
-        and method.end_lineno is not None
-        and method.end_lineno != node.lineno
-        and method.end_col_offset is not None
-    ):
-        # CPython can shift an optimized method CALL to the attribute line.
-        # It subtracts the attribute's Unicode length from the AST byte offset.
-        method_start = method.end_col_offset - len(name)
-        shifted = dis.Positions(
-            method.end_lineno, node.end_lineno, method_start, node.end_col_offset
-        )
-        file_calls[shifted] = call
+def function_code(value):
+    if isinstance(value, (MethodType, staticmethod, classmethod)):
+        value = value.__func__
+    return value.__code__ if isinstance(value, FunctionType) else None
 
 
-class FixtureIndex:
-    """AST-derived declarations and call spans for all .py files in a fixture."""
+def slot_code(cls, name):
+    for base in type.__getattribute__(cls, '__mro__'):
+        namespace = type.__getattribute__(base, '__dict__')
+        if name in namespace:
+            return function_code(namespace[name])
+    return None
 
-    def __init__(self, fixture_dir: Path) -> None:
-        self.fixture_dir = fixture_dir.resolve()
-        self.decls: dict[tuple[str, int, str], str] = {}
-        self.calls: dict[str, dict[dis.Positions, tuple[str, str, str]]] = {}
-        self._index_all()
 
-    def _rel(self, abs_path: Path) -> str:
-        return abs_path.relative_to(self.fixture_dir).as_posix()
+@cache
+def thread_guard():
+    # Monitoring is interpreter-wide. An empty Context can still start a
+    # thread while the fixture is running.
+    active = SimpleNamespace(trace=None)
 
-    def _index_all(self) -> None:
-        for py_file in sorted(self.fixture_dir.rglob("*.py")):
-            abs_resolved = py_file.resolve()
-            rel = self._rel(abs_resolved)
-            with tokenize.open(abs_resolved) as source_file:
-                source = source_file.read()
-            # Universal newline handling normalizes CRLF/CR. Unicode separators
-            # inside strings do not start a new physical Python source line.
-            lines = source.split("\n")
-            tree = ast.parse(source, filename=str(abs_resolved))
+    def audit(event, _args):
+        # These events fire even when a partial or an alias invokes the C entry point.
+        if event in {'_thread.start_new_thread', '_thread.start_joinable_thread'}:
+            trace = active.trace
+            if trace is not None:
+                trace.thread_attempted = True
+                raise RuntimeError('Fixture-created threads are unsupported')
 
-            file_calls: dict[dis.Positions, tuple[str, str, str]] = {}
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    col_u16 = utf8_col_to_utf16(lines[node.lineno - 1], node.col_offset)
-                    decl = f"{rel}#{node.lineno}:{col_u16}"
-                    first_line = (
-                        node.decorator_list[0].lineno if node.decorator_list else node.lineno
-                    )
-                    self.decls[(str(abs_resolved), first_line, node.name)] = decl
-                elif isinstance(node, ast.Call):
-                    _index_call(node, lines, file_calls)
-            self.calls[str(abs_resolved)] = file_calls
+    sys.addaudithook(audit)
+    return active
 
-    def in_fixture(self, filename: str) -> str | None:
-        if filename.startswith("<"):
-            return None
-        try:
-            resolved = str(Path(filename).resolve())
-        except OSError:
-            return None
-        root_str = str(self.fixture_dir)
-        if resolved == root_str or resolved.startswith(root_str + os.sep):
-            return resolved
-        return None
 
-    def find_call_span(
-        self, abs_file: str, frame: FrameType, callee_name: str
-    ) -> tuple[str, str] | None:
-        position = call_positions(frame.f_code).get(frame.f_lasti)
-        if position is not None:
-            call = self.calls.get(abs_file, {}).get(position)
-            if call is not None and call[0] == callee_name:
-                return call[1], call[2]
-        return None
+@dataclass(frozen=True)
+class Pending:
+    site: Site
+    target: str | None
+    entry_codes: tuple
 
 
 class FixtureTrace:
-    """Collect the declarations and sites observed while running one fixture."""
-
-    def __init__(self, index: FixtureIndex, names: set[str]) -> None:
+    def __init__(self, index):
         self.index = index
-        self.names = names
-        self.sites_seen: set[tuple[str, str, str, str]] = set()
-        self.edges_seen: set[tuple[str, str]] = set()
-        self.sites: list[dict[str, str]] = []
-        self.edges: list[dict[str, str]] = []
-        self.errors: set[str] = set()
-        self.observed_names: set[str] = set()
+        self.sites = {}
+        self.edges = {}
+        self.observations = {}
+        self.pending = {}
+        self.instrumented = {}
+        self.errors = set()
+        self.tool_id = sys.monitoring.PROFILER_ID
+        self.thread_attempted = False
 
-    def profile(self, frame: FrameType, event: str, arg: Any) -> None:
-        if event == "call":
-            self._record_call(frame)
-        elif event == "c_call" and arg.__module__ == "_thread" and arg.__name__ in {
-            "start_new", "start_new_thread", "start_joinable_thread",
-        }:
-            self.errors.add("Fixture-created threads are unsupported")
+    def called_object(self, obj, site):
+        if type(obj) is partial:
+            return self.called_object(obj.func, site)
+        if isinstance(obj, type):
+            module = sys.modules.get(type.__getattribute__(obj, '__module__'))
+            file = getattr(module, '__file__', None)
+            line = type.__getattribute__(obj, '__dict__').get('__firstlineno__')
+            name = type.__getattribute__(obj, '__name__')
+            target = self.index.declaration(file, line, name)
+            entries = (slot_code(obj, '__new__'), slot_code(obj, '__init__'),
+                       slot_code(type(obj), '__call__'))
+            return Pending(site, target, entries)
+        code = function_code(obj) or slot_code(type(obj), '__call__')
+        target = self.index.function_declaration(code) if code else None
+        return Pending(site, target, (code,))
 
-    def _record_call(self, frame: FrameType) -> None:
-        callee_code = frame.f_code
-        callee_name = callee_code.co_name
-        if callee_name.startswith("<") or (self.names and callee_name not in self.names):
+    def on_call(self, code, offset, obj, _arg):
+        source = self.index.files.get(code.co_filename)
+        if source is None:
             return
-        callee_file = self.index.in_fixture(callee_code.co_filename)
-        caller_frame = frame.f_back
-        if callee_file is None or caller_frame is None:
-            return
-        caller_code = caller_frame.f_code
-        caller_file = self.index.in_fixture(caller_code.co_filename)
-        if caller_file is None:
-            return
+        try:
+            sites = source.calls_by_offset(code)
+            if offset not in sites:
+                pos = bytecode_positions(code)[offset // 2]
+                raise ValueError(f'Unmapped call instruction in {source.file} {code.co_name}: {pos}')
+            site = sites[offset]
+            if site is not None:
+                self.pending[sys._getframe(1)] = self.called_object(obj, site)
+        except ValueError as error:
+            self.errors.add(str(error))
+            raise
 
-        rel_caller = self.index._rel(Path(caller_file))
-        location = f"{rel_caller}:{caller_frame.f_lineno}"
-        if callee_code.co_flags & SUSPENDED_CODE_FLAGS:
-            self.errors.add(f"{location}: Unsupported selected generator or coroutine {callee_name!r}")
-            return
-        callee_decl = self.index.decls.get((callee_file, callee_code.co_firstlineno, callee_name))
-        if callee_decl is None:
-            self.errors.add(f"{location}: No source declaration for selected callee {callee_name!r}")
-            return
-        caller_decl = rel_caller if caller_code.co_name == "<module>" else self.index.decls.get(
-            (caller_file, caller_code.co_firstlineno, caller_code.co_name)
-        )
-        if caller_decl is None:
-            self.errors.add(f"{location}: Unsupported caller {caller_code.co_name} for {callee_name!r}")
-            return
-        span = self.index.find_call_span(caller_file, caller_frame, callee_name)
-        if span is None:
-            self.errors.add(f"{location}: No explicit call site for {callee_name!r}")
-            return
+    def on_start(self, code, _offset):
+        frame = sys._getframe(1)
+        parent = frame.f_back
+        pending = self.pending.get(parent)
+        if pending is not None and any(code is entry for entry in pending.entry_codes):
+            # Entering the callable proves binding even when its body then raises.
+            self.finish(parent)
+        if code.co_filename in self.index.files and id(code) not in self.instrumented:
+            self.instrumented[id(code)] = code
+            sys.monitoring.set_local_events(self.tool_id, code, sys.monitoring.events.INSTRUCTION)
 
-        self.observed_names.add(callee_name)
-        edge_key = (caller_decl, callee_decl)
-        if edge_key not in self.edges_seen:
-            self.edges_seen.add(edge_key)
-            self.edges.append({"from": caller_decl, "to": callee_decl})
+    def on_instruction(self, _code, _offset):
+        # A generator/coroutine call returns an object before its first PY_START.
+        # The next instruction in its caller proves creation, independent of resumption.
+        self.finish(sys._getframe(1))
 
-        start, end = span
-        site_key = (rel_caller, start, end, callee_decl)
-        if site_key not in self.sites_seen:
-            self.sites_seen.add(site_key)
-            self.sites.append(
-                {
-                    "file": rel_caller,
-                    "start": start,
-                    "end": end,
-                    "status": "resolved",
-                    "target": callee_decl,
-                }
-            )
+    def finish(self, frame):
+        pending = self.pending.pop(frame, None)
+        if pending is None:
+            return
+        site, target = pending.site, pending.target
+        if target is None:
+            self.observe(site, 'external')
+        else:
+            self.sites[site, target] = {**site.record(), 'status': 'resolved', 'target': target}
+            self.edges[site.owner, target] = {'from': site.owner, 'to': target}
 
-    def report(self) -> dict[str, Any]:
-        missing = self.names - self.observed_names
-        if missing:
-            self.errors.add(f"No in-fixture call sites for selected names: {', '.join(sorted(missing))}")
+    def observe(self, site, status, exception=None):
+        record = {**site.record(), 'status': status}
+        if exception is not None:
+            record['exception'] = exception
+        self.observations[site, status, exception] = record
+
+    def on_raise(self, code, offset, exc):
+        source = self.index.files.get(code.co_filename)
+        if source is None:
+            return
+        frame = sys._getframe(1)
+        pending = self.pending.pop(frame, None)
+        pos = bytecode_positions(code)[offset // 2]
+        if pending is None and pos in source.context_expressions:
+            # BEFORE_WITH and __exit__ can raise at the manager's position
+            # after that expression was successfully evaluated.
+            if source.calls_by_offset(code).get(frame.f_lasti) is None:
+                return
+        site = pending.site if pending else source.calls.get(pos) or source.lookups.get(pos)
+        if site is not None:
+            self.observe(site, 'raises', type(exc).__name__)
+
+    def run(self, compiled):
+        monitor = sys.monitoring
+        monitor.use_tool_id(self.tool_id, 'GitNexus CPython conformance')
+        events = monitor.events
+        callbacks = {events.CALL: self.on_call, events.RAISE: self.on_raise,
+                     events.PY_START: self.on_start, events.INSTRUCTION: self.on_instruction}
+        guard = thread_guard()
+        previous, guard.trace = guard.trace, self
+        try:
+            for event, callback in callbacks.items():
+                monitor.register_callback(self.tool_id, event, callback)
+            monitor.set_events(self.tool_id, events.CALL | events.RAISE | events.PY_START)
+            with contextlib.redirect_stdout(io.StringIO()):
+                exec(compiled, {'__name__': '__main__'})
+        finally:
+            guard.trace = previous
+            monitor.set_events(self.tool_id, 0)
+            for code in self.instrumented.values():
+                monitor.set_local_events(self.tool_id, code, 0)
+            for event in callbacks:
+                monitor.register_callback(self.tool_id, event, None)
+            monitor.free_tool_id(self.tool_id)
+
+    def report(self):
+        if self.thread_attempted:
+            raise RuntimeError('Fixture-created threads are unsupported')
         if self.errors:
-            raise RuntimeError("\n".join(sorted(self.errors)))
-        if not self.sites:
-            raise RuntimeError("No in-fixture call sites found")
+            raise RuntimeError('\n'.join(sorted(self.errors)))
+        sources = self.index.files.values()
+        return {
+            'producer': 'CPython',
+            'sites': list(self.sites.values()),
+            'edges': list(self.edges.values()),
+            'observations': list(self.observations.values()),
+            'operands': [item for source in sources for item in source.operands],
+            'calls': [
+                site.record() for source in sources
+                for site in (*source.sites.values(), *source.applications)
+            ],
+            'declarations': [decl for source in sources for decl in source.declarations],
+        }
 
-        return {"producer": "CPython", "sites": self.sites, "edges": self.edges}
 
-
-def run_report(fixture_dir: Path, entry_code: str, names: set[str]) -> dict[str, Any]:
+def run_report(fixture_dir, entry_code):
     index = FixtureIndex(fixture_dir)
-    trace = FixtureTrace(index, names)
+    trace = FixtureTrace(index)
+    old_path = sys.path.copy()
     sys.path.insert(0, str(index.fixture_dir))
-    ns: dict[str, Any] = {}
-    compiled = compile(entry_code, "<conformance-entry>", "exec")
-    old_profiler = sys.getprofile()
-    sys.setprofile(trace.profile)
     try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            exec(compiled, ns)
+        trace.run(compile(entry_code, '<conformance-entry>', 'exec'))
     finally:
-        sys.setprofile(old_profiler)
-        if sys.path and sys.path[0] == str(index.fixture_dir):
-            sys.path.pop(0)
-
+        sys.path[:] = old_path
     return trace.report()
 
 
-def main() -> None:
-    if len(sys.argv) < 3:
-        print(
-            "Usage: python-report.py <fixture_dir> <entry_code> [names...]",
-            file=sys.stderr,
-        )
-        sys.exit(2)
-    if sys.implementation.name != "cpython" or sys.version_info < (3, 11):
-        sys.exit("Python conformance requires CPython 3.11 or newer")
-    fixture_dir = Path(sys.argv[1])
-    entry_code = sys.argv[2]
-    names = set(sys.argv[3:])
-    report = run_report(fixture_dir, entry_code, names)
-    print(json.dumps(report, indent=2))
+def main():
+    if len(sys.argv) != 3:
+        sys.exit('Usage: python-report.py <fixture_dir> <entry_code>')
+    if sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 13):
+        sys.exit('Python conformance requires CPython 3.13')
+    print(json.dumps(run_report(Path(sys.argv[1]), sys.argv[2]), indent=2))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

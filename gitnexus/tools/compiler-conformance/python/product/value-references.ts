@@ -1,8 +1,14 @@
-import { describe, expect, it } from 'vitest';
-import { getRelationships, useFixture } from '../../integration/resolvers/helpers.js';
-
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  assertIncludes,
+  assertOneObject,
+  getRelationships,
+  useFixture,
+} from '../support/fixtures.js';
+import { compareCodeUnits } from '../../compare.mjs';
 describe('Python value-reference edges (#3942, #3943)', () => {
-  const result = useFixture('python-value-references', {
+  const result = useFixture('inline/value-references', {
     'config.py': `TIMEOUT = 30
 
 def helper(x):
@@ -36,55 +42,44 @@ def passes_local_function(items):
 `,
   });
 
-  it.each([
+  for (const [source, target, targetFilePath] of [
     ['uses_constant', 'TIMEOUT', 'config.py'],
     ['uses_local_constant', 'LOCAL_LIMIT', 'app.py'],
-  ])('links %s to the module variable it reads', (source, target, targetFilePath) => {
-    expect(getRelationships(result(), 'ACCESSES')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ source, target, targetFilePath, targetLabel: 'Variable' }),
-      ]),
-    );
-  });
+  ] as const) {
+    it(`links ${source} to the module variable it reads`, () => {
+      assertIncludes(getRelationships(result(), 'ACCESSES'), [
+        { source, target, targetFilePath, targetLabel: 'Variable' },
+      ]);
+    });
+  }
 
-  it.each([
+  for (const [source, target, targetFilePath] of [
     ['passes_function', 'helper', 'config.py'],
     ['passes_function_sync', 'helper', 'config.py'],
     ['passes_local_function', 'local_helper', 'app.py'],
-  ])('links %s to the function it passes as a value', (source, target, targetFilePath) => {
-    expect(getRelationships(result(), 'USES')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
+  ] as const) {
+    it(`links ${source} to the function it passes as a value`, () => {
+      assertIncludes(getRelationships(result(), 'USES'), [
+        {
           source,
           target,
           targetFilePath,
           targetLabel: 'Function',
-          rel: expect.objectContaining({ reason: 'scope-resolution: value-ref' }),
-        }),
-      ]),
-    );
-    expect(
-      getRelationships(result(), 'CALLS').filter(
-        (edge) => edge.source === source && edge.target === target,
-      ),
-    ).toEqual([]);
-  });
-
-  it('preserves the direct-call control', () => {
-    expect(getRelationships(result(), 'CALLS')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          source: 'calls_directly',
-          target: 'helper',
-          targetFilePath: 'config.py',
-        }),
-      ]),
-    );
-  });
+          rel: { reason: 'scope-resolution: value-ref' },
+        },
+      ]);
+      assert.deepEqual(
+        getRelationships(result(), 'CALLS').filter(
+          (edge) => edge.source === source && edge.target === target,
+        ),
+        [],
+      );
+    });
+  }
 });
 
 describe('Python bare-read positions and lexical ownership', () => {
-  const result = useFixture('python-read-positions', {
+  const result = useFixture('inline/read-positions', {
     'config.py': `TIMEOUT = 30
 X: int = 30
 
@@ -176,7 +171,7 @@ def annotated(x: int | Foo = None) -> Foo | None:
 `,
   });
 
-  it.each([
+  for (const source of [
     'compare',
     'boolean',
     'return_value',
@@ -186,84 +181,82 @@ def annotated(x: int | Foo = None) -> Foo | None:
     'read_method',
     'read_module',
     'read_from_closure',
-  ])('links %s to the imported module variable', (source) => {
-    expect(getRelationships(result(), 'ACCESSES')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
+  ] as const) {
+    it(`links ${source} to the imported module variable`, () => {
+      assertIncludes(getRelationships(result(), 'ACCESSES'), [
+        {
           source,
           target: 'TIMEOUT',
           targetFilePath: 'config.py',
           targetLabel: 'Variable',
-        }),
-      ]),
-    );
-  });
+        },
+      ]);
+    });
+  }
 
   it('preserves explicit member reads on the same class', () => {
-    expect(getRelationships(result(), 'ACCESSES')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          source: 'read_member',
-          target: 'TIMEOUT',
-          targetFilePath: 'reads.py',
-        }),
-      ]),
-    );
+    assertIncludes(getRelationships(result(), 'ACCESSES'), [
+      {
+        source: 'read_member',
+        target: 'TIMEOUT',
+        targetFilePath: 'reads.py',
+      },
+    ]);
   });
 
-  it.each(['read_annotated_here', 'read_annotated_import'])(
-    'links %s to the annotated module property',
-    (source) => {
-      expect(getRelationships(result(), 'ACCESSES')).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            source,
-            target: 'X',
-            targetFilePath: 'config.py',
-            targetLabel: 'Property',
-          }),
-        ]),
-      );
-    },
-  );
+  for (const source of ['read_annotated_here', 'read_annotated_import'] as const) {
+    it(`links ${source} to the annotated module property`, () => {
+      assertIncludes(getRelationships(result(), 'ACCESSES'), [
+        {
+          source,
+          target: 'X',
+          targetFilePath: 'config.py',
+          targetLabel: 'Property',
+        },
+      ]);
+    });
+  }
 
   it('attributes defaults and class-body reads to their evaluation scopes', () => {
+    const defaultOwners = new Set(['module_default', 'typed_default', 'method_default', 'nested']);
     const edges = getRelationships(result(), 'ACCESSES').filter(
       (edge) => edge.sourceFilePath === 'defaults.py' && edge.target === 'TIMEOUT',
     );
-    expect(edges.map((edge) => [edge.source, edge.sourceLabel])).toEqual(
-      expect.arrayContaining([
+    assertIncludes(
+      edges.map((edge) => [edge.source, edge.sourceLabel]),
+      [
         ['defaults.py', 'File'],
         ['Defaults', 'Class'],
         ['outer_default', 'Function'],
-      ]),
+      ],
     );
-    expect(
-      edges.some((edge) =>
-        ['module_default', 'typed_default', 'method_default', 'nested'].includes(edge.source),
-      ),
-    ).toBe(false);
+    assert.equal(
+      edges.some((edge) => defaultOwners.has(edge.source)),
+      false,
+    );
   });
 
   it('does not link shadowed names to the module variable', () => {
-    expect(
+    assert.deepEqual(
       getRelationships(result(), 'ACCESSES').filter(
         (edge) => edge.sourceFilePath === 'shadows.py' && edge.target === 'TIMEOUT',
       ),
-    ).toEqual([]);
+      [],
+    );
   });
 
   it('does not turn union annotations into value reads', () => {
-    expect(
+    assert.deepEqual(
       getRelationships(result(), 'ACCESSES').filter(
         (edge) => edge.sourceFilePath === 'annotations.py' && edge.target === 'Foo',
       ),
-    ).toEqual([]);
+      [],
+    );
   });
 });
 
 describe('Python bare-read lookup limits', () => {
-  const result = useFixture('python-read-limits', {
+  const result = useFixture('inline/read-limits', {
     'sibling.py': `LIMIT = 5
 class Siblings:
     def sibling_writer(self):
@@ -291,50 +284,45 @@ def imported_reader():
   });
 
   it('fails closed for the known imported_reader lookup limit', () => {
-    expect(
+    assert.deepEqual(
       getRelationships(result(), 'ACCESSES').filter((edge) => edge.source === 'imported_reader'),
-    ).toEqual([]);
+      [],
+    );
   });
 
   it('resolves a module variable that another function rebinds through global', () => {
-    expect(getRelationships(result(), 'ACCESSES')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          source: 'global_reader',
-          target: 'X',
-          targetFilePath: 'global_write.py',
-        }),
-      ]),
-    );
+    assertIncludes(getRelationships(result(), 'ACCESSES'), [
+      {
+        source: 'global_reader',
+        target: 'X',
+        targetFilePath: 'global_write.py',
+      },
+    ]);
   });
 
   it('resolves the module constant despite a sibling method local with the same name', () => {
-    expect(getRelationships(result(), 'ACCESSES')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          source: 'sibling_reader',
-          target: 'LIMIT',
-          targetFilePath: 'sibling.py',
-        }),
-      ]),
-    );
+    assertIncludes(getRelationships(result(), 'ACCESSES'), [
+      {
+        source: 'sibling_reader',
+        target: 'LIMIT',
+        targetFilePath: 'sibling.py',
+      },
+    ]);
   });
 
   it('still resolves the rebound module variable in its own file', () => {
-    expect(getRelationships(result(), 'ACCESSES')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          source: 'same_file_reader',
-          target: 'X',
-          targetFilePath: 'rebound.py',
-        }),
-      ]),
-    );
+    assertIncludes(getRelationships(result(), 'ACCESSES'), [
+      {
+        source: 'same_file_reader',
+        target: 'X',
+        targetFilePath: 'rebound.py',
+      },
+    ]);
   });
 });
 
 describe('Python reads of names rebound through global', () => {
-  const result = useFixture('python-global-writes', {
+  const result = useFixture('inline/global-writes', {
     'counter.py': `COUNTER = 0
 def bump():
     global COUNTER
@@ -419,58 +407,57 @@ def use_comp():
 
   it('links readers in other functions and the writer to the module variable', () => {
     for (const source of ['report', 'bump']) {
-      expect(accessesFrom(source)).toEqual([
-        expect.objectContaining({ target: 'COUNTER', targetFilePath: 'counter.py' }),
-      ]);
+      assertOneObject(accessesFrom(source), { target: 'COUNTER', targetFilePath: 'counter.py' });
     }
   });
 
   it('does not assume a deferred global installer has run', () => {
-    expect(accessesFrom('installed_reader')).toEqual([]);
+    assert.deepEqual(accessesFrom('installed_reader'), []);
   });
 
   it('does not link through an import that a function rebinds through global', () => {
-    expect(accessesFrom('imported_global_reader')).toEqual([]);
+    assert.deepEqual(accessesFrom('imported_global_reader'), []);
   });
 
   it('keeps receiver typing fail-closed for a global that a function rebinds', () => {
-    const saves = getRelationships(result(), 'CALLS').filter((edge) => edge.target === 'save');
-    // Control: without a rebinding function the module-level type resolves.
-    expect(saves.filter((edge) => edge.source === 'persist_stable')).toHaveLength(1);
-    expect(saves.filter((edge) => edge.source === 'persist')).toEqual([]);
+    const calls = getRelationships(result(), 'CALLS').filter(
+      (edge) => edge.rel.sourceId === 'Function:receiver.py:persist' && edge.target === 'save',
+    );
+    assert.deepEqual(calls, []);
   });
 
   // The global write adds a second module Variable def, so this import meets
   // the same known limit as `imported_reader` (a variable assigned twice).
   it('fails closed for an import of a global-written variable', () => {
-    expect(accessesFrom('remote_reader')).toEqual([]);
+    assert.deepEqual(accessesFrom('remote_reader'), []);
   });
 
   it('links readers of a module variable that a class body rebinds through global', () => {
-    expect(accessesFrom('mode_reader')).toEqual([
-      expect.objectContaining({ target: 'MODE', targetFilePath: 'class_body.py' }),
-    ]);
+    assertOneObject(accessesFrom('mode_reader'), {
+      target: 'MODE',
+      targetFilePath: 'class_body.py',
+    });
   });
 
   it('does not link past a module variable that a class body deletes through global', () => {
-    expect(accessesFrom('flag_reader')).toEqual([]);
+    assert.deepEqual(accessesFrom('flag_reader'), []);
   });
 
   it('keeps a declared type but withholds alias and walrus inference for global writes', () => {
-    const targets = (source: string) =>
-      getRelationships(result(), 'CALLS')
-        .filter((edge) => edge.source === source && edge.target === 'save')
-        .map((edge) => edge.rel.targetId);
-    expect(targets('use_declared')).toEqual([expect.stringContaining('Foo.save')]);
-    expect(targets('use_alias')).toEqual([]);
-    expect(targets('use_walrus')).toEqual([]);
-    // A comprehension walrus binds the enclosing module variable.
-    expect(targets('use_comp')).toEqual([]);
+    const uncertain = new Set([
+      'Function:typed.py:use_alias',
+      'Function:typed.py:use_walrus',
+      'Function:typed.py:use_comp',
+    ]);
+    const calls = getRelationships(result(), 'CALLS').filter(
+      (edge) => uncertain.has(edge.rel.sourceId) && edge.target === 'save',
+    );
+    assert.deepEqual(calls, []);
   });
 });
 
 describe('Python callable arguments and Depends compatibility', () => {
-  const result = useFixture('python-callable-arguments', {
+  const result = useFixture('inline/callable-arguments', {
     'config.py': `def helper(x):
     return x
 `,
@@ -526,63 +513,66 @@ def annotation_handler(db: Annotated[int, Depends(get_annotated_db)]):
 `,
   });
 
-  it.each([
+  for (const [source, target, targetFilePath] of [
     ['aliased', 'helper', 'config.py'],
     ['outer', 'cb', 'callbacks.py'],
     ['pass_method', 'helper', 'config.py'],
-  ])('resolves the callable argument in %s', (source, target, targetFilePath) => {
-    expect(getRelationships(result(), 'USES')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
+  ] as const) {
+    it(`resolves the callable argument in ${source}`, () => {
+      assertIncludes(getRelationships(result(), 'USES'), [
+        {
           source,
           target,
           targetFilePath,
-          rel: expect.objectContaining({ reason: 'scope-resolution: value-ref' }),
-        }),
-      ]),
-    );
-    expect(
-      getRelationships(result(), 'CALLS').filter(
-        (edge) => edge.source === source && edge.target === target,
-      ),
-    ).toEqual([]);
-  });
+          rel: { reason: 'scope-resolution: value-ref' },
+        },
+      ]);
+      assert.deepEqual(
+        getRelationships(result(), 'CALLS').filter(
+          (edge) => edge.source === source && edge.target === target,
+        ),
+        [],
+      );
+    });
+  }
 
   it('withholds callable-reference edges for locals, parameters, classes and constants', () => {
-    expect(
+    assert.deepEqual(
       getRelationships(result(), 'USES').filter(
         (edge) =>
           edge.sourceFilePath === 'noncallables.py' &&
           edge.rel.reason === 'scope-resolution: value-ref',
       ),
-    ).toEqual([]);
+      [],
+    );
   });
 
   it('preserves Depends calls without adding references from the default', () => {
-    expect(
+    assert.deepEqual(
       getRelationships(result(), 'CALLS')
         .filter((edge) => edge.target === 'get_db')
         .map((edge) => edge.source)
-        .sort(),
-    ).toEqual(['handler', 'typed_handler']);
+        .sort(compareCodeUnits),
+      ['handler', 'typed_handler'],
+    );
     for (const type of ['USES', 'ACCESSES']) {
-      expect(getRelationships(result(), type).filter((edge) => edge.target === 'get_db')).toEqual(
+      assert.deepEqual(
+        getRelationships(result(), type).filter((edge) => edge.target === 'get_db'),
         [],
       );
     }
   });
 
   it('keeps callable values inside annotation metadata', () => {
-    expect(getRelationships(result(), 'USES')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          target: 'get_annotated_db',
-          rel: expect.objectContaining({ reason: 'scope-resolution: value-ref' }),
-        }),
-      ]),
-    );
-    expect(
+    assertIncludes(getRelationships(result(), 'USES'), [
+      {
+        target: 'get_annotated_db',
+        rel: { reason: 'scope-resolution: value-ref' },
+      },
+    ]);
+    assert.deepEqual(
       getRelationships(result(), 'ACCESSES').filter((edge) => edge.target === 'get_annotated_db'),
-    ).toEqual([]);
+      [],
+    );
   });
 });

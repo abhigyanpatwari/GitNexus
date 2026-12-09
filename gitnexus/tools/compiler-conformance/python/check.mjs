@@ -1,101 +1,142 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { globSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compareCodeUnits, compareReports } from '../compare.mjs';
-import { gitNexusCallReport } from '../gitnexus-report.mjs';
+import { compareCodeUnits } from '../compare.mjs';
+import {
+  comparePythonReports,
+  pythonProductReport,
+  verifyDriverCoverage,
+} from './python-comparison.mjs';
 
 const packageRoot = fileURLToPath(new URL('../../../', import.meta.url));
-const fixturesRoot = fileURLToPath(new URL('../../../test/fixtures/', import.meta.url));
-const pythonReportScript = fileURLToPath(new URL('./python-report.py', import.meta.url));
-const pythonReportTestScript = fileURLToPath(new URL('./python-report.test.mjs', import.meta.url));
-const vitestEntrypoint = path.join(packageRoot, 'node_modules', 'vitest', 'vitest.mjs');
+const fixturesRoot = path.join(packageRoot, 'test', 'fixtures');
+const script = (name) => fileURLToPath(new URL(name, import.meta.url));
+const text = (value) => typeof value === 'string' && value.trim().length > 0;
+const manifest = () => JSON.parse(readFileSync(script('./fixtures.json'), 'utf8'));
 
-export function fixtureEntries(manifest) {
+export function fixtureEntries(configs) {
   assert.ok(
-    manifest && typeof manifest === 'object' && !Array.isArray(manifest),
-    'Expected a Python conformance manifest object',
+    configs && typeof configs === 'object' && !Array.isArray(configs),
+    'Expected a Python conformance manifest',
   );
-  const entries = Object.entries(manifest);
+  const entries = Object.entries(configs);
   assert.ok(entries.length > 0, 'Python conformance manifest must contain at least one fixture');
   for (const [name, config] of entries) {
-    assert.ok(typeof config?.entry === 'string' && config.entry.trim(), `${name} needs an entry`);
-    assert.ok(
-      Array.isArray(config.names) &&
-        config.names.length > 0 &&
-        config.names.every((selector) => typeof selector === 'string' && selector.trim()),
-      `${name} needs at least one selected name and no empty selectors`,
-    );
+    assert.ok(!Object.hasOwn(config, 'names'), `${name}: name selectors omit calls`);
+    if (text(config.compilerExclusion)) {
+      assert.ok(
+        text(config.product) && !config.entry && !config.driver,
+        `${name} needs a product check for its exclusion`,
+      );
+      continue;
+    }
+    assert.ok(text(config.entry) !== text(config.driver), `${name} needs one entry or driver`);
+    if (config.driver)
+      assert.match(config.driver, /^[\w-]+\.py$/u, `${name} needs a driver basename`);
+    for (const key of ['sites', 'edges'])
+      assert.ok(
+        Number.isSafeInteger(config[key]) && config[key] >= 0,
+        `${name} needs pinned ${key}`,
+      );
   }
   return entries.sort(([a], [b]) => compareCodeUnits(a, b));
 }
 
-function runCPythonReport(dir, entry, names) {
+export function runCPythonReport(dir, entry) {
   const stdout = execFileSync(
     process.env.PYTHON_BIN ?? 'python3',
-    ['-B', pythonReportScript, dir, entry, ...names],
-    { encoding: 'utf8', windowsHide: true },
+    ['-E', '-S', '-B', script('./python-report.py'), dir, entry],
+    {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 30000,
+      maxBuffer: 8 * 1024 * 1024,
+    },
   );
   return JSON.parse(stdout);
 }
 
-async function checkFixture(name, config, runPipelineFromRepo) {
+export function checkPythonProject(dir, config, pipeline) {
+  const entry =
+    config.entry ?? readFileSync(path.join(script('./drivers/'), config.driver), 'utf8');
+  const reference = runCPythonReport(dir, entry);
+  assert.equal(reference.sites.length, config.sites, 'CPython site/target count');
+  assert.equal(reference.edges.length, config.edges, 'CPython caller/target count');
+  verifyDriverCoverage(reference, config);
+  comparePythonReports(reference, pythonProductReport(reference, pipeline, config), config);
+  return reference.sites.length;
+}
+
+export function checkInlinePythonProject(id, dir, pipeline) {
+  const config = manifest()[id];
+  assert.ok(id.startsWith('inline/') && config, `Missing inline Python conformance fixture ${id}`);
+  if (!config.compilerExclusion) checkPythonProject(dir, config, pipeline);
+  const receipts = process.env.GITNEXUS_PYTHON_CONFORMANCE_RECEIPTS;
+  if (receipts)
+    writeFileSync(path.join(receipts, encodeURIComponent(id)), String(config.sites ?? 0));
+}
+
+function runNode(args, env = process.env) {
+  execFileSync(process.execPath, args, { cwd: packageRoot, stdio: 'inherit', env });
+}
+
+async function checkFixture([name, config], runPipelineFromRepo) {
   const dir = path.join(fixturesRoot, name);
   try {
-    const expected = runCPythonReport(dir, config.entry, config.names);
-    const pipeline = await runPipelineFromRepo(dir, () => {});
-    const actual = gitNexusCallReport(pipeline, { names: config.names });
-    compareReports(expected, actual);
-    console.log(`PASS ${name} (${expected.sites.length} sites, ${expected.edges.length} edges)`);
-    return expected.sites.length;
+    const pipeline = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
+    const count = checkPythonProject(dir, config, pipeline);
+    console.log(`PASS ${name} (${count} sites, ${config.edges} edges)`);
+    return count;
   } catch (error) {
-    console.error(`FAIL ${name}\n${error instanceof Error ? error.message : String(error)}`);
+    console.error(`FAIL ${name}`, error);
     return null;
   }
 }
 
 async function* checkFixtures(entries, runPipelineFromRepo) {
-  // Start the next pipeline only after the current fixture has been checked.
-  for (const [name, config] of entries) {
-    yield checkFixture(name, config, runPipelineFromRepo);
+  for (const entry of entries) yield checkFixture(entry, runPipelineFromRepo);
+}
+
+function checkProductFixtures(entries) {
+  const receipts = mkdtempSync(path.join(tmpdir(), 'gitnexus-python-receipts-'));
+  try {
+    runNode([script('./check-products.mjs')], {
+      ...process.env,
+      GITNEXUS_PYTHON_CONFORMANCE_RECEIPTS: receipts,
+    });
+    const expected = entries.filter(([name]) => name.startsWith('inline/')).map(([name]) => name);
+    const completed = readdirSync(receipts).map(decodeURIComponent).sort(compareCodeUnits);
+    assert.deepEqual(completed, expected, 'Every inline Python fixture must run');
+    return expected.length;
+  } finally {
+    rmSync(receipts, { recursive: true, force: true });
   }
 }
 
 async function main() {
-  execFileSync(process.execPath, ['--test', pythonReportTestScript], {
-    cwd: packageRoot,
-    stdio: 'inherit',
-  });
-
-  const manifest = JSON.parse(readFileSync(new URL('./fixtures.json', import.meta.url), 'utf8'));
-  const entries = fixtureEntries(manifest);
+  runNode(['--test', script('./python-report.test.mjs'), script('./fixture-ownership.test.mjs')]);
+  runNode([script('../check-fixture-ownership.mjs'), 'python']);
+  const entries = fixtureEntries(manifest());
+  const names = new Set(entries.map(([name]) => name));
+  for (const dir of globSync('lang-resolution/python-*', { cwd: fixturesRoot })) {
+    assert.ok(names.has(dir.replaceAll('\\', '/')), `Missing Python fixture ${dir}`);
+  }
   const { runPipelineFromRepo } = await import('../../../dist/core/ingestion/pipeline.js');
-  let failures = 0;
-  let totalSites = 0;
-
-  for await (const siteCount of checkFixtures(entries, runPipelineFromRepo)) {
-    if (siteCount === null) {
-      failures += 1;
-    } else {
-      totalSites += siteCount;
-    }
-  }
-
-  console.log(
-    `\nPython conformance: ${entries.length - failures}/${entries.length} fixtures passed (${totalSites} sites).`,
+  const fixed = entries.filter(
+    ([name, config]) => !name.startsWith('inline/') && !config.compilerExclusion,
   );
-
-  execFileSync(process.execPath, [vitestEntrypoint, 'run', 'test/conformance/python'], {
-    cwd: packageRoot,
-    stdio: 'inherit',
-  });
-
-  if (failures > 0) {
-    process.exitCode = 1;
+  let failures = 0;
+  for await (const count of checkFixtures(fixed, runPipelineFromRepo)) {
+    if (count === null) failures++;
   }
+  const inlineCount = checkProductFixtures(entries);
+  console.log(
+    `Python conformance: ${fixed.length - failures}/${fixed.length} fixed projects, ${inlineCount} inline projects.`,
+  );
+  if (failures) process.exitCode = 1;
 }
 
-if (import.meta.main) {
-  await main();
-}
+if (import.meta.main) await main();

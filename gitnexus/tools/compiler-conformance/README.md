@@ -95,6 +95,10 @@ The standalone comparator reads `sites` and `edges`. The Java report also expose
 
 Each `methodAccess` entry identifies a source method by file, line, and column. Its `isPublic` field includes methods that Java makes implicitly public. Projects that compare method declarations check this flag against the graph's `isExported` property.
 
+## Python fixtures
+
+From a built `gitnexus/` checkout, run `npm run test:conformance:python` with CPython 3.13. The runner compares observed calls with the published graph and then checks product-specific results such as imports, value references, parser captures, and MCP tools. Drivers, trace counts, and interpreter requirements are documented in the [Python conformance guide](python/README.md).
+
 ## TypeScript fixtures
 
 After `npm run build`, run `node tools/compiler-conformance/typescript/check.mjs` from `gitnexus/`. It runs the native controls, then compares every registered project. Pass a project directory to run the controls and compare just that project. CI invokes the same command through `npm run test:conformance:typescript`. Add new source projects under `test/fixtures/compiler-conformance/typescript-<case>/`. The runner also compares existing projects listed in `typescript/projects.json`.

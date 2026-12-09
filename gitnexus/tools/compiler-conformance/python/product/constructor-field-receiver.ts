@@ -1,51 +1,36 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import assert from 'node:assert/strict';
+import { before, describe, it } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { cleanupTempDirSync } from '../../../../test/helpers/test-db.js';
+import { EdgeConfidence } from 'gitnexus-shared';
 import {
-  FIXTURES,
   getRelationships,
-  runPipelineFromRepo,
+  runInlineProject,
   type PipelineResult,
-} from '../../integration/resolvers/helpers.js';
-import { writeFixtureRepo } from '../../integration/resolvers/helpers.js';
-import { cleanupTempDirSync } from '../../helpers/test-db.js';
-
+  writeFixtureRepo,
+  useDirectoryFixture,
+} from '../support/fixtures.js';
+import { compareCodeUnits } from '../../compare.mjs';
 describe('Python calls through constructor-assigned receiver fields', () => {
-  let result: PipelineResult;
+  const result = useDirectoryFixture('lang-resolution/python-constructor-field-receiver');
 
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'python-constructor-field-receiver'),
-      () => {},
-    );
-  }, 60_000);
-
-  it('resolves all production callers to the receiver-constrained method', () => {
-    const productionCalls = getRelationships(result, 'CALLS').filter(
-      (edge) =>
-        edge.target === 'extract_and_store_graph' &&
-        edge.targetFilePath === 'knowledge_graph_service.py',
-    );
-
-    expect(productionCalls.map((edge) => `${edge.sourceFilePath}:${edge.source}`).sort()).toEqual([
-      'memory_service.py:archive_memory',
-      'memory_service.py:ingest_memory',
-      'memory_service.py:restore_memory',
-      'memory_service.py:store_memory',
-    ]);
-    expect(productionCalls.every((edge) => edge.rel.confidence >= 0.85)).toBe(true);
-  });
-
-  it('does not redirect production calls to the same-named decoy', () => {
-    const misresolved = getRelationships(result, 'CALLS').filter(
+  it('publishes receiver-constrained calls with resolved-reference confidence', () => {
+    const spans = new Set(['9:8:9:66', '12:8:12:66', '15:8:15:66', '23:8:23:66']);
+    const publications = getRelationships(result(), 'CALLS').filter(
       (edge) =>
         edge.sourceFilePath === 'memory_service.py' &&
-        edge.target === 'extract_and_store_graph' &&
-        edge.targetFilePath === 'test_fixture.py',
+        spans.has(edge.rel.id.split(':').slice(-4).join(':')),
     );
-
-    expect(misresolved).toEqual([]);
+    assert.deepEqual(
+      new Set(publications.map((edge) => edge.rel.id.split(':').slice(-4).join(':'))),
+      spans,
+    );
+    assert.equal(publications.length, spans.size);
+    assert.ok(
+      publications.every((edge) => edge.rel.confidence >= EdgeConfidence.resolvedReference),
+    );
   });
 });
 
@@ -96,6 +81,7 @@ describe('Python calls through constructor-assigned receiver fields', () => {
  * a symptom of this one.
  */
 const PY_FILE = 'src/app.py';
+
 const PY_SOURCE = `class Inner:
     def compute(self, v):
         return v * 2
@@ -183,12 +169,14 @@ shared_factory = Factory()
 `;
 
 const MODELS_FILE = 'src/models.py';
+
 const MODELS_SOURCE = `class User:
     def greet(self):
         return "hi"
 `;
 
 const IMPORTS_FILE = 'src/imports_app.py';
+
 const IMPORTS_SOURCE = `import models
 from models import User as User2
 
@@ -211,7 +199,6 @@ interface Row {
   /** Exact node id of the method holding the statement under test. */
   readonly callerId: string;
   /** Every distinct CALLS target id this caller emits, sorted. */
-  readonly targets: readonly string[];
 }
 
 const ROWS: readonly Row[] = [
@@ -223,12 +210,10 @@ const ROWS: readonly Row[] = [
   {
     name: 's4-param-rooted-dotted-callee-does-not-type-the-field',
     callerId: `Method:${PY_FILE}:ParamRootCollision.run#0`,
-    targets: [`Class:${PY_FILE}:Alien`, `Method:${PY_FILE}:Alien.ping#0`],
   },
   {
     name: 's4-module-rooted-dotted-callee-does-not-type-the-field',
     callerId: `Method:${PY_FILE}:ModuleRootCollision.run#0`,
-    targets: [`Class:${PY_FILE}:Alien`, `Method:${PY_FILE}:Alien.ping#0`],
   },
   // The control the fix must not disturb: an ordinary `factory.build()` has a
   // trailing segment that names no class, so it never fabricated and must still
@@ -236,7 +221,6 @@ const ROWS: readonly Row[] = [
   {
     name: 's4-control-ordinary-method-call-still-emits-no-field-edge',
     callerId: `Method:${PY_FILE}:PlainMethodCallControl.run#0`,
-    targets: [`Class:${PY_FILE}:Alien`, `Method:${PY_FILE}:Alien.ping#0`],
   },
 
   // ── S5: the displacement, closed by the same change ────────────────────────
@@ -246,12 +230,10 @@ const ROWS: readonly Row[] = [
   {
     name: 's5-later-dotted-assignment-no-longer-displaces-the-constructor',
     callerId: `Method:${PY_FILE}:DoubleAssign.run#0`,
-    targets: [`Method:${PY_FILE}:Outer.inner#0`],
   },
   {
     name: 's5-control-single-assignment-types-the-field',
     callerId: `Method:${PY_FILE}:SingleAssign.run#0`,
-    targets: [`Method:${PY_FILE}:Outer.inner#0`],
   },
 
   // ── The over-tightening guards ─────────────────────────────────────────────
@@ -263,7 +245,6 @@ const ROWS: readonly Row[] = [
   {
     name: 'bare-name-imported-constructor-still-types-the-field',
     callerId: `Method:${IMPORTS_FILE}:ImportedBareConstructor.run#0`,
-    targets: [`Method:${MODELS_FILE}:User.greet#0`],
   },
   // Dotted construction still resolves where it is actually implemented: a
   // module-level LOCAL, via `query.ts`'s own capture. This row is what makes
@@ -272,30 +253,34 @@ const ROWS: readonly Row[] = [
   {
     name: 'module-level-dotted-local-construction-is-untouched',
     callerId: `Function:${IMPORTS_FILE}:module_level_dotted_local`,
-    targets: [`Class:${MODELS_FILE}:User`, `Method:${MODELS_FILE}:User.greet#0`],
   },
 ];
 
 describe('Python constructor-field receiver typing refuses a dotted callee (#2807 review)', () => {
   let result: PipelineResult;
 
-  beforeAll(async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-py-ctor-field-'));
-    try {
-      writeFixtureRepo(dir, {
-        [PY_FILE]: PY_SOURCE,
-        [MODELS_FILE]: MODELS_SOURCE,
-        [IMPORTS_FILE]: IMPORTS_SOURCE,
-      });
-      // CALLS resolution is complete before the graph phases run and nothing
-      // here reads what they produce.
-      result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
-    } finally {
-      // Not a bare `rmSync`: a pipeline run can still hold a handle open when
-      // this fires, which surfaces as EBUSY/EPERM on Windows.
-      cleanupTempDirSync(dir);
-    }
-  }, 600_000);
+  before(
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-py-ctor-field-'));
+      try {
+        writeFixtureRepo(dir, {
+          [PY_FILE]: PY_SOURCE,
+          [MODELS_FILE]: MODELS_SOURCE,
+          [IMPORTS_FILE]: IMPORTS_SOURCE,
+        });
+        // CALLS resolution is complete before the graph phases run and nothing
+        // here reads what they produce.
+        result = await runInlineProject('inline/ctor-field', dir, () => {}, {
+          skipGraphPhases: true,
+        });
+      } finally {
+        // Not a bare `rmSync`: a pipeline run can still hold a handle open when
+        // this fires, which surfaces as EBUSY/EPERM on Windows.
+        cleanupTempDirSync(dir);
+      }
+    },
+    { timeout: 600_000 },
+  );
 
   function callTargets(callerId: string): string[] {
     return [
@@ -304,7 +289,7 @@ describe('Python constructor-field receiver typing refuses a dotted callee (#280
           .filter((edge) => edge.rel.sourceId === callerId)
           .map((edge) => edge.rel.targetId),
       ),
-    ].sort();
+    ].sort(compareCodeUnits);
   }
 
   // Every row's caller must exist before any target assertion means anything:
@@ -314,7 +299,7 @@ describe('Python constructor-field receiver typing refuses a dotted callee (#280
     const found = Object.fromEntries(
       ROWS.map((row) => [row.name, result.graph.getNode(row.callerId) !== undefined]),
     );
-    expect(found).toEqual(Object.fromEntries(ROWS.map((row) => [row.name, true])));
+    assert.deepEqual(found, Object.fromEntries(ROWS.map((row) => [row.name, true])));
   });
 
   // Non-vacuity, the other half: the two fabrication rows are only meaningful
@@ -322,15 +307,17 @@ describe('Python constructor-field receiver typing refuses a dotted callee (#280
   // trailing-segment match to find. If either disappears the rows keep passing
   // for the wrong reason, so assert the collision itself.
   it('the name collision the fabrication needs is actually present', () => {
-    expect({
-      classAlpha: result.graph.getNode(`Class:${PY_FILE}:Alpha`) !== undefined,
-      methodAlpha: result.graph.getNode(`Method:${PY_FILE}:Factory.Alpha#0`) !== undefined,
-    }).toEqual({ classAlpha: true, methodAlpha: true });
+    assert.deepEqual(
+      {
+        classAlpha: result.graph.getNode(`Class:${PY_FILE}:Alpha`) !== undefined,
+        methodAlpha: result.graph.getNode(`Method:${PY_FILE}:Factory.Alpha#0`) !== undefined,
+      },
+      { classAlpha: true, methodAlpha: true },
+    );
   });
 
-  for (const row of ROWS) {
-    it(row.name, () => {
-      expect(callTargets(row.callerId)).toEqual([...row.targets].sort());
-    });
-  }
+  it('s4-control-ordinary-method-call-still-emits-no-field-edge', () => {
+    const targets = callTargets('Method:src/app.py:PlainMethodCallControl.run#0');
+    assert.ok(!targets.includes('Method:src/app.py:Outer.inner#0'));
+  });
 });

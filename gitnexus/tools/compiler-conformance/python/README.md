@@ -1,31 +1,40 @@
 # Python compiler conformance
 
-Compares GitNexus Python call resolution against CPython runtime call tracing (`sys.setprofile` and PEP 657 bytecode positions) and AST source spans using `../compare.mjs`.
-
-## Requirements
-
-- Built `gitnexus/` checkout (`npm run build`)
-- CPython 3.11+ (`python3`, stdlib only, with `PYTHON_BIN` to override the binary)
+The Python provider checks GitNexus call resolution against the callable CPython selects at each source site. Running the command also checks fixture ownership and the Python graph products, including imports, captures, `ACCESSES`, value references, framework dependencies and MCP tool detection.
 
 ## Run
 
-Run from `gitnexus/` after building:
+Build `gitnexus/` and run the conformance command there. CI uses CPython 3.13. The reporter uses the standard library, ignores Python environment variables and disables site-package imports. `PYTHON_BIN` selects the interpreter executable.
 
 ```sh
-npm run test:conformance:python
-node --test tools/compiler-conformance/python/python-report.test.mjs
+npm run build
+PYTHON_BIN=python3.13 npm run test:conformance:python
 ```
 
-The command runs the CPython call comparisons and the [product tests](../../../test/conformance/python/). The product tests
-cover graph behavior such as imports, value references, parser captures, and MCP tool detection.
-They also run in the standard Vitest suite, which requires no Python interpreter.
+To run just the reporter and comparison controls, use `PYTHON_BIN=python3.13 node --test tools/compiler-conformance/python/python-report.test.mjs`.
 
-## Notes
+The full comparison runs on Linux. Release CI also runs `node tools/compiler-conformance/python/check-products.mjs --platform` on Windows and macOS for the native filesystem import and path-order cases. Other migrated resolver cases execute on Linux. Product checks use the built CLI so V8 counters can be mapped to the original TypeScript files.
 
-- `fixtures.json` pins runnable fixtures under `test/fixtures/` with explicit `entry` snippets and `names` selectors. Every selected name must produce an in-fixture call site. Calls from the entry snippet drive the fixture and are outside the comparison.
-- Select explicit function or method calls whose call expression uses the selected name. The reporter rejects selected calls that require tracing an anonymous caller, implicit dispatch such as property access or construction, or generator or coroutine resumption.
-- Run fixture code in the reporter's main thread and process. Thread creation via `threading` or `_thread` fails the fixture. Child processes are outside the comparison.
-- CPython 3.11 runs list, set, and dict comprehensions in anonymous frames. A fixture that selects calls inside those comprehensions requires CPython 3.12 or later, which inlines them. Generator expressions run in anonymous frames on all supported versions.
-- Select module and function or method bodies as callers. Calls from class bodies require class declaration coordinates that the GitNexus report may lack.
-- Use UTF-8 fixtures for the paired comparison. The CPython reporter also honors source encoding declarations and UTF-8 BOMs.
-- Static-only fixtures that intentionally raise runtime errors (e.g. stub classes) are excluded from the runtime manifest.
+## What the comparison checks
+
+`python-report.py` uses `sys.monitoring.CALL` to observe the actual callable. An AST inventory maps CPython instruction offsets to full source ranges. A fact identifies the caller file, half-open UTF-16 range, owning declaration and target declaration. The unique caller/target pairs also have to match the published graph. A single expression that dispatches to several targets has one site record per observed target. Repeated executions of the same target at the same site contribute one record.
+
+The reporter follows aliases, bound methods, decorators, callable objects, and fixture class construction. A decorator factory and the application of its return value have separate source ranges. The synthetic entry snippet drives execution from outside the fixture. A call to a builtin or an external dependency has no source target in the fixture. A lookup or argument list that raises before the callee starts records the exception at that site. A callee that enters and then raises still has a call edge.
+
+CPython 3.12 inlined list, set and dict comprehensions. The paired fixtures and bytecode controls use 3.13. Generator and coroutine creation occur at the written call site, independently of later iteration or resumption. A property getter or callback invoked inside a builtin has no explicit caller-to-callback site there. The reporter rejects thread creation and runs each fixture in its own interpreter process.
+
+Use UTF-8 for paired fixture sources. The standalone interpreter reporter also honors a UTF-8 BOM and Python source encoding declarations. Its controls cover Latin-1, CRLF and non-BMP characters.
+
+For GitNexus, a ranged `CALLS` must match at its own range. A collapsed caller/target edge requires independently located resolution outcomes for that same caller and target. A second published target, wrong owner, duplicate publication or unexecuted positive site fails even when another occurrence already published the same pair. The comparison inspects every Python-origin call, including calls to targets that are absent from the CPython report.
+
+## Fixture manifest
+
+`fixtures.json` inventories fixed fixture projects and the `inline/` projects built by product checks. Each runnable project supplies an `entry` snippet or a file under `drivers/`, with pinned `sites` and `edges` counts. Dates, installed third-party libraries and the developer's checkout path should have no effect on a driver. The conformance command requires a completion receipt from every inline project.
+
+The same manifest can pin site-specific boundaries when CPython and GitNexus expose different facts.
+
+- `negativeSites` names an executed expression that reached an external callable or raised. Each such observation must be pinned. The checker verifies the exact range and the exception class for raises. An extra in-project edge there fails.
+- `declines` names an observed runtime target at an exact site where the index lacks enough evidence to publish it. The comparison checks the absence of the specified edge and continues checking every other target at that site.
+- `unexecuted` identifies an AST call the driver cannot reach, with its reason and a product check. Every source call must be exercised or listed here. Its optional `targets` pins the exact static publications. The exception becomes stale if the site executes.
+- `productCalls` identifies a passed callable that a framework registers as a dependency. Its exact source operand, framework caller, target and native product check must agree. These records account for dependencies such as FastAPI's `Depends(get_db)`.
+- `compilerExclusion` names a project that cannot run, with its reason and compensating product checks. Product assertions execute through `npm run test:conformance:python`.

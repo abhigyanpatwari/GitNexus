@@ -50,7 +50,7 @@ function globalInstaller(store: Store): SyntaxNode | undefined {
     return undefined;
   const body = fn.childForFieldName('body');
   const statement = aliasStatement(store.node);
-  if (!statement || statement.parent?.id !== body?.id || !body) return undefined;
+  if (!body || statement?.parent?.id !== body.id) return undefined;
   if (body.descendantsOfType('yield').length) return undefined;
   for (const preceding of body.namedChildren) {
     if (preceding.id === statement.id) return fn;
@@ -62,8 +62,9 @@ function globalInstaller(store: Store): SyntaxNode | undefined {
 function directCalls(root: SyntaxNode): Map<string, SyntaxNode[]> {
   const calls = new Map<string, SyntaxNode[]>();
   for (const statement of root.namedChildren) {
-    const call = statement.type === 'expression_statement' && statement.firstNamedChild;
-    if (!call || call.type !== 'call') continue;
+    if (statement.type !== 'expression_statement') continue;
+    const call = statement.firstNamedChild;
+    if (call?.type !== 'call') continue;
     const target = call.childForFieldName('function');
     if (target?.type !== 'identifier') continue;
     const prior = calls.get(target.text) ?? [];
@@ -71,6 +72,86 @@ function directCalls(root: SyntaxNode): Map<string, SyntaxNode[]> {
     calls.set(target.text, prior);
   }
   return calls;
+}
+
+function unescapedModuleCalls(root: SyntaxNode): Map<string, SyntaxNode[]> {
+  const calls = directCalls(root);
+  const knownUses = new Set<number>();
+  for (const sites of calls.values()) {
+    for (const site of sites) {
+      const target = site.childForFieldName('function');
+      if (target) knownUses.add(target.id);
+    }
+  }
+  for (const identifier of root.descendantsOfType('identifier')) {
+    if (!calls.has(identifier.text) || knownUses.has(identifier.id)) continue;
+    const owner = identifier.parent;
+    if (
+      owner?.type !== 'function_definition' ||
+      owner.childForFieldName('name')?.id !== identifier.id
+    ) {
+      // An indirect reference can call the installer with another value.
+      calls.delete(identifier.text);
+    }
+  }
+  return calls;
+}
+
+const fixedParameters = new Set([
+  'identifier',
+  'typed_parameter',
+  'default_parameter',
+  'typed_default_parameter',
+]);
+
+function parameterName(node: SyntaxNode): string | undefined {
+  if (node.type === 'identifier') return node.text;
+  return (node.childForFieldName('name') ?? node.firstNamedChild)?.text;
+}
+
+function suppliedArgument(
+  call: SyntaxNode,
+  index: number,
+  name: string,
+  defaultValue: SyntaxNode | null,
+): SyntaxNode | undefined {
+  const args =
+    call.childForFieldName('arguments')?.namedChildren.filter((arg) => arg.type !== 'comment') ??
+    [];
+  if (args.some((arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat'))
+    return undefined;
+  const named = args.find(
+    (arg) => arg.type === 'keyword_argument' && arg.childForFieldName('name')?.text === name,
+  );
+  if (named) return named.childForFieldName('value') ?? undefined;
+  const positional = args.filter((arg) => arg.type !== 'keyword_argument');
+  return positional[index] ?? defaultValue ?? undefined;
+}
+
+/** An annotation does not check the supplied value. Only a visibly matching
+ * construction can transfer an annotated parameter's type to a new global. */
+function argumentsSupportAlias(
+  store: Store,
+  fn: SyntaxNode,
+  calls: readonly SyntaxNode[],
+): boolean {
+  const assignment = store.node.type === 'identifier' ? store.node.parent : store.node;
+  const rhs = assignment?.childForFieldName('right') ?? assignment?.childForFieldName('value');
+  if (rhs?.type !== 'identifier') return false;
+  const parameters =
+    fn.childForFieldName('parameters')?.namedChildren.filter((param) => param.type !== 'comment') ??
+    [];
+  const index = parameters.findIndex((parameter) => parameterName(parameter) === rhs.text);
+  if (index < 0) return true;
+  if (!parameters.every((param) => fixedParameters.has(param.type))) return false;
+  const parameter = parameters[index];
+  if (!parameter) return false;
+  const annotation = parameter.childForFieldName('type')?.text;
+  if (!annotation) return false;
+  return calls.every((call) => {
+    const argument = suppliedArgument(call, index, rhs.text, parameter.childForFieldName('value'));
+    return argument?.type === 'call' && argument.childForFieldName('function')?.text === annotation;
+  });
 }
 
 export function globalAliasActivations<T extends Store>(
@@ -86,14 +167,17 @@ export function globalAliasActivations<T extends Store>(
       unique.set(event.name, unique.has(event.name) ? undefined : event);
     }
   }
-  const calls = directCalls(root);
+  const calls = unescapedModuleCalls(root);
   for (const store of unique.values()) {
-    if (!store || store.env.directives.get(store.name) !== 'module') continue;
+    if (store?.env.directives.get(store.name) !== 'module') continue;
     const fn = globalInstaller(store);
     const name = fn?.childForFieldName('name')?.text;
     if (!fn || !name || unique.get(name)?.node.id !== fn.id) continue;
-    const call = calls.get(name)?.find((site) => site.startIndex > fn.endIndex);
-    if (call) result.set(store.name, call);
+    const installations = (calls.get(name) ?? []).filter((site) => site.startIndex > fn.endIndex);
+    const [first] = installations;
+    if (first && argumentsSupportAlias(store, fn, installations)) {
+      result.set(store.name, first);
+    }
   }
   return result;
 }

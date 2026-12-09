@@ -42,7 +42,7 @@ function classDefinitionName(classNode: SyntaxNode): string | null {
 /** Accept a local `@property` accessor chain, skipping only plain unrelated
  * methods. Other intervening class-suite statements may rebind the descriptor,
  * including tuple assignment or control flow. */
-function isLocalPropertyAccessor(fnNode: SyntaxNode, expression: string): boolean {
+export function isLocalPropertyAccessor(fnNode: SyntaxNode, expression: string): boolean {
   const methodName = fnNode.childForFieldName('name')?.text;
   if (
     methodName === undefined ||

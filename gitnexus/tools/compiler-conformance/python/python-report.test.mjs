@@ -1,340 +1,478 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { compareReports } from '../compare.mjs';
-import { fixtureEntries } from './check.mjs';
+import { fixtureEntries, runCPythonReport } from './check.mjs';
+import {
+  comparePythonReports,
+  pythonProductReport,
+  verifyDriverCoverage,
+} from './python-comparison.mjs';
 
 const pythonReportScript = fileURLToPath(new URL('./python-report.py', import.meta.url));
 const pythonBin = process.env.PYTHON_BIN ?? 'python3';
+const fixtureFile = 'sample.py';
+const dirs = [];
 
-function runReport(dir, entry, names) {
-  const stdout = execFileSync(pythonBin, ['-B', pythonReportScript, dir, entry, ...names], {
-    encoding: 'utf8',
-    windowsHide: true,
-  });
-  return JSON.parse(stdout);
+test('a project driver accounts for all source calls and its external or raising observations', () => {
+  const report = runReport('def run():\n    len([])\n\ndef hidden():\n    len([])\n');
+  const gap = report.calls.find((site) => site.start === '5:4');
+  assert.throws(() => verifyDriverCoverage(report, {}), /did not exercise sample.py:5:4\.\.5:11/);
+  assert.throws(
+    () => verifyDriverCoverage(report, { unexecuted: [gap] }),
+    /Unpinned CPython external at sample.py:2:4\.\.2:11/,
+  );
+  verifyDriverCoverage(report, { unexecuted: [gap], negativeSites: report.observations });
+});
+
+function writeFixture(source, encoding = 'utf8') {
+  const dir = mkdtempSync(path.join(tmpdir(), 'gitnexus-py-conformance-'));
+  dirs.push(dir);
+  writeFileSync(path.join(dir, fixtureFile), source, encoding);
+  return dir;
+}
+after(() => {
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+});
+
+function runReport(source, entry = 'from sample import run; run()', encoding) {
+  return runCPythonReport(writeFixture(source, encoding), entry);
 }
 
-test('python-report handles stdout prints, decorators, and UTF-16 column offsets', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'gitnexus-py-conformance-'));
-  try {
-    writeFileSync(
-      path.join(dir, 'sample.py'),
-      [
-        'class Greeter:',
-        '    @staticmethod',
-        '    def greet(msg):',
-        '        print("noisy stdout", msg)',
-        '        return msg',
-        '',
-        '    def entry(self):',
-        '        _ = "🚀"; return self.greet("ok")',
-        '',
-      ].join('\n'),
-      'utf8',
-    );
-
-    const report = runReport(dir, 'from sample import Greeter; Greeter().entry()', ['greet']);
-    assert.equal(report.producer, 'CPython');
-    assert.equal(report.edges.length, 1);
-    assert.deepEqual(report.edges[0], {
-      from: 'sample.py#7:4',
-      to: 'sample.py#3:4',
+// Model the product's actual edge IDs; aggregate pairs need independent
+// per-site resolution outcomes, including the second occurrence of one pair.
+function pipelineFor(reference, sites, outcomes = []) {
+  const nodes = new Map();
+  for (const d of reference.declarations) {
+    const col = Number(d.target.slice(d.target.lastIndexOf(':') + 1));
+    nodes.set(d.target, {
+      id: d.target,
+      label: 'Function',
+      properties: {
+        filePath: d.file,
+        startLine: d.line - 1,
+        startColumn: col,
+        name: d.name,
+      },
     });
-    assert.equal(report.sites.length, 1);
-    // "🚀" is 4 UTF-8 bytes but 2 UTF-16 code units, so `self.greet("ok")` starts at col 25.
-    assert.deepEqual(report.sites[0], {
-      file: 'sample.py',
-      start: '8:25',
-      end: '8:41',
-      status: 'resolved',
-      target: 'sample.py#3:4',
-    });
+    nodes.set(d.file, { id: d.file, label: 'File', properties: { filePath: d.file } });
+  }
+  const edges = sites.map(({ owner, target, start, end }) => ({
+    sourceId: owner,
+    targetId: target,
+    id: `rel:CALLS:${owner}->${target}` + (start ? `:${start}:${end}` : ''),
+  }));
+  return {
+    resolutionOutcomes: outcomes,
+    graph: { getNode: (id) => nodes.get(id), iterRelationshipsByType: () => edges },
+  };
+}
 
-    // Negative check: mismatching target must be rejected by compareReports.
-    assert.throws(() =>
-      compareReports(report, {
-        ...report,
-        sites: [{ ...report.sites[0], target: 'sample.py#99:0' }],
-      }),
+const program = `class Base:
+    def ping(self): return 1
+class Child(Base):
+    def ping(self): return super().ping()
+def decorate(fn):
+    def wrapped(): return fn()
+    return wrapped
+@decorate
+def decorated(): return 2
+def target(): return 3
+def run(flag):
+    alias = target
+    _ = '🚀'; alias(); [target() for _ in range(2)]
+    decorated(); Child().ping()
+    if flag: target()`;
+let reference;
+before(() => {
+  reference = runReport(program, 'from sample import run; run(False)');
+});
+
+function checkEdges(ref, rows, outcomes = [], config = {}) {
+  comparePythonReports(ref, pythonProductReport(ref, pipelineFor(ref, rows, outcomes)), config);
+}
+
+for (const [description, start, end, target] of [
+  ['alias', '13:14', '13:21', '10:0'],
+  ['inlined comprehension', '13:24', '13:32', '10:0'],
+  ['decorated call', '14:4', '14:15', '6:4'],
+  ['wrapped call', '6:26', '6:30', '9:0'],
+  ['super method', '4:27', '4:41', '2:4'],
+]) {
+  test(`${description} rejects a different declaration at its exact UTF-16 range`, () => {
+    const correct = reference.sites.find((site) => site.start === start && site.end === end);
+    assert.equal(correct?.target, `sample.py#${target}`);
+    checkEdges(reference, reference.sites);
+    const wrong = reference.sites.map((site) =>
+      site === correct ? { ...site, target: 'sample.py#5:0' } : site,
     );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+    assert.throws(
+      () => checkEdges(reference, wrong),
+      new RegExp(`sample\\.py:${start}\\.\\.${end}`),
+    );
+  });
+}
+
+test('a missing call site fails while another occurrence still publishes the same pair', () => {
+  assert.throws(
+    () =>
+      checkEdges(
+        reference,
+        reference.sites.filter((site) => site.start !== '13:24'),
+      ),
+    /Missing from GitNexus: sample\.py:13:24\.\.13:32/,
+  );
+});
+
+test('an extra edge at an unexecuted site fails even if the caller and target already matched', () => {
+  const dead = reference.calls.find((site) => site.start === '15:13');
+  assert.ok(dead);
+  const extra = { ...dead, target: 'sample.py#10:0' };
+  assert.throws(
+    () => checkEdges(reference, [...reference.sites, extra]),
+    /Unexpected in GitNexus: sample\.py:15:13\.\.15:21/,
+  );
+});
+
+test('an extra owner at an executed site is not covered by a correct edge', () => {
+  const extra = {
+    ...reference.sites.find((site) => site.start === '13:14'),
+    owner: 'sample.py#6:4',
+  };
+  assert.throws(
+    () => checkEdges(reference, [...reference.sites, extra]),
+    /Unexpected in GitNexus: sample\.py:13:14\.\.13:21/,
+  );
+});
+
+test('collapsed edges require site evidence and still reject an extra unexecuted resolution', () => {
+  const target = 'sample.py#10:0';
+  const same = reference.sites.filter((site) => site.target === target);
+  const rows = [
+    ...reference.sites.filter((site) => site.target !== target),
+    { owner: same[0].owner, target },
+  ];
+  function outcome(site) {
+    const [startLine, startCol] = site.start.split(':').map(Number);
+    const [endLine, endCol] = site.end.split(':').map(Number);
+    return {
+      kind: 'resolved',
+      targetId: target,
+      filePath: site.file,
+      name: 'alias',
+      range: { startLine, startCol, endLine, endCol },
+    };
+  }
+  const claims = same.map(outcome);
+  checkEdges(reference, rows, claims);
+  assert.throws(() => checkEdges(reference, rows, claims.slice(1)), /13:14\.\.13:21/);
+  const dead = reference.calls.find((site) => site.start === '15:13');
+  assert.throws(() => checkEdges(reference, rows, [...claims, outcome(dead)]), /15:13\.\.15:21/);
+});
+
+test('both targets at a polymorphic site are mandatory and an extra dispatch target fails', () => {
+  const ref = runReport(
+    'def one(): pass\ndef two(): pass\ndef run(fn): fn()',
+    'from sample import *; run(one); run(two)',
+  );
+  assert.deepEqual(
+    ref.sites.map((s) => [s.start, s.end, s.target]),
+    [
+      ['3:13', '3:17', 'sample.py#1:0'],
+      ['3:13', '3:17', 'sample.py#2:0'],
+    ],
+  );
+  assert.throws(() => checkEdges(ref, ref.sites.slice(1)), /3:13\.\.3:17/);
+  assert.throws(
+    () => checkEdges(ref, [...ref.sites, { ...ref.sites[0], target: 'sample.py#3:0' }]),
+    /3:13\.\.3:17/,
+  );
+});
+
+test('raised lookups, argument rejection and external calls cannot acquire a fixture edge', () => {
+  const ref = runReport(`def required(arg): pass
+def run():
+    for _ in range(1):
+        try: missing()
+        except NameError: pass
+    try: required()
+    except TypeError: pass
+    try: object().unknown()
+    except AttributeError: pass
+    print('fixture output')`);
+  const negatives = [
+    ['4:13', '4:22', 'NameError'],
+    ['6:9', '6:19', 'TypeError'],
+    ['8:9', '8:27', 'AttributeError'],
+    ['10:4', '10:27'],
+  ];
+  assert.equal(ref.sites.length, 0);
+  for (const [start, end, exception] of negatives) {
+    const status = exception ? 'raises' : 'external';
+    const config = { negativeSites: [{ file: fixtureFile, start, end, status, exception }] };
+    checkEdges(ref, [], [], config);
+    const call = ref.calls.find((s) => s.start === start && s.end === end);
+    assert.throws(
+      () => checkEdges(ref, [{ ...call, target: 'sample.py#1:0' }], [], config),
+      new RegExp(`${start}\\.\\.${end}`),
+    );
   }
 });
 
-function writeFixture(t, source, encoding = 'utf8') {
-  const dir = mkdtempSync(path.join(tmpdir(), 'gitnexus-py-conformance-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(path.join(dir, 'sample.py'), source, encoding);
-  return dir;
-}
-
-function assertReportFailure(dir, entry, names, message) {
-  const result = spawnSync(pythonBin, ['-B', pythonReportScript, dir, entry, ...names], {
-    encoding: 'utf8',
-    windowsHide: true,
-  });
-  assert.ifError(result.error);
-  assert.equal(result.status, 1, result.stderr || result.stdout);
-  assert.equal(result.stdout, '');
-  assert.match(result.stderr, message);
-}
-
-test('module code on line one and recursion have distinct callers', (t) => {
-  const dir = writeFixture(
-    t,
-    ['def target(depth):', '    if depth:', '        target(depth=0)', 'target(*(1,))'].join('\n'),
+test('a rejected argument does not execute its outer call; entering a raising body proves its target', () => {
+  const ref = runReport(
+    'def bad(x): raise ValueError(x)\ndef outer(x): pass\ndef run():\n    try: outer(bad(1))\n    except ValueError: pass',
   );
-  const report = runReport(dir, 'import sample', ['target']);
-  assert.deepEqual(report.edges, [
-    { from: 'sample.py', to: 'sample.py#1:0' },
-    { from: 'sample.py#1:0', to: 'sample.py#1:0' },
-  ]);
   assert.deepEqual(
-    report.sites.map(({ start, end }) => [start, end]),
+    ref.sites.map((s) => [s.start, s.end, s.target]),
+    [['4:15', '4:21', 'sample.py#1:0']],
+  );
+});
+
+test('implicit property and builtin callbacks have no explicit call edge to the callback body', () => {
+  const ref = runReport(`class Model:
+    @property
+    def value(self): return 1
+def outer(v): return v
+def run():
+    return outer(Model().value), list(map(outer, [0]))`);
+  assert.deepEqual(
+    ref.sites.map((s) => [s.start, s.end, s.target]),
     [
-      ['4:0', '4:13'],
-      ['3:8', '3:23'],
+      ['6:17', '6:24', 'sample.py#1:0'],
+      ['6:11', '6:31', 'sample.py#4:0'],
     ],
   );
 });
 
-test('a selected call from a lambda requires a supported caller', (t) => {
-  const dir = writeFixture(
-    t,
-    [
-      'def target():',
-      '    pass',
-      'def entry():',
-      '    target()',
-      '    callback = lambda: target()',
-      '    callback()',
-    ].join('\n'),
+test('generator creation and calls inside it are located independently of next() and list()', () => {
+  const ref = runReport(
+    'def target(): return 1\ndef gen():\n    yield target()\ndef run():\n    it = gen()\n    return list(it)',
   );
-  assertReportFailure(dir, 'from sample import entry; entry()', ['target'], /caller <lambda>/);
+  assert.deepEqual(
+    ref.sites.map((s) => [s.start, s.end, s.target]),
+    [
+      ['5:9', '5:14', 'sample.py#2:0'],
+      ['3:10', '3:18', 'sample.py#1:0'],
+    ],
+  );
 });
 
-test('a property callback cannot inherit an enclosing call span', (t) => {
-  const dir = writeFixture(
-    t,
-    [
-      'class Model:',
-      '    @property',
-      '    def value(self):',
-      '        return 1',
-      'def outer(value):',
-      '    return value',
-      'def entry():',
-      '    return outer(Model().value)',
-    ].join('\n'),
+test('module recursion, starred arguments and synthetic entry have distinct owners', () => {
+  const ref = runReport(
+    'def target(d):\n    if d: target(d=0)\ntarget(*(1,))',
+    'from sample import target; target(0)',
   );
-  const entry = 'from sample import entry; entry()';
-  assertReportFailure(dir, entry, ['value', 'outer'], /explicit call site for 'value'/);
-  assert.deepEqual(runReport(dir, entry, ['outer']).sites, [
-    { file: 'sample.py', start: '8:11', end: '8:31', status: 'resolved', target: 'sample.py#5:0' },
+  assert.deepEqual(ref.edges, [
+    { from: 'sample.py', to: 'sample.py#1:0' },
+    { from: 'sample.py#1:0', to: 'sample.py#1:0' },
   ]);
 });
 
-test('a callback invoked by a builtin call is not its explicit target', (t) => {
-  const dir = writeFixture(
-    t,
-    [
-      'def target(value):',
-      '    return value',
-      'def entry():',
-      '    return list(map(target, [1]))',
-    ].join('\n'),
+test('same-line lambdas have distinct declarations and act as callers', () => {
+  const ref = runReport(
+    'def target(): pass\ndef run():\n    a, b = lambda: target(), lambda: 2\n    a(); b()',
   );
-  assertReportFailure(
-    dir,
-    'from sample import entry; entry()',
-    ['target'],
-    /explicit call site for 'target'/,
+  assert.deepEqual(
+    ref.sites.map((s) => s.target),
+    ['sample.py#3:11', 'sample.py#1:0', 'sample.py#3:29'],
   );
+  assert.equal(ref.sites[1].owner, 'sample.py#3:11');
 });
 
-test('resuming a selected generator cannot inherit the consumer call span', (t) => {
-  const dir = writeFixture(
-    t,
-    [
-      'def selected():',
-      '    yield 1',
-      'def entry():',
-      '    generator = selected()',
-      '    return list(generator)',
-    ].join('\n'),
-  );
-  assertReportFailure(
-    dir,
-    'from sample import entry; entry()',
-    ['selected'],
-    /generator or coroutine 'selected'/,
-  );
-});
-
-test('source positions count physical lines and UTF-16 code units', (t) => {
-  const callLine = '    _ = "🚀"; return target()';
-  const dir = writeFixture(
-    t,
-    ['def target():', '    pass', 'def entry():', '    _ = "before\u2028after"', callLine].join(
-      '\r\n',
-    ),
-  );
-  const report = runReport(dir, 'from sample import entry; entry()', ['target']);
-  assert.deepEqual(report.sites, [
-    {
-      file: 'sample.py',
-      start: `5:${callLine.indexOf('target')}`,
-      end: `5:${callLine.length}`,
-      status: 'resolved',
-      target: 'sample.py#1:0',
-    },
-  ]);
-});
-
-test('source encoding honors a UTF-8 BOM and a Python encoding cookie', (t) => {
-  const bom = writeFixture(t, '\uFEFFdef target():\n    pass\ntarget()');
-  const latin1 = writeFixture(
-    t,
-    '# coding: latin-1\ndef target():\n    pass\n_ = "café"; target()',
+test('PEP 263, BOM, physical newlines and astral text preserve UTF-16 coordinates', () => {
+  const latin1 = runReport(
+    '# coding: latin-1\ndef target(): pass\n_="café"; target()',
+    'import sample',
     'latin1',
   );
-  const bomReport = runReport(bom, 'import sample', ['target']);
-  const latin1Report = runReport(latin1, 'import sample', ['target']);
-  assert.deepEqual(bomReport.sites, [
-    { file: 'sample.py', start: '3:0', end: '3:8', status: 'resolved', target: 'sample.py#1:0' },
-  ]);
-  assert.deepEqual(latin1Report.sites, [
-    { file: 'sample.py', start: '4:12', end: '4:20', status: 'resolved', target: 'sample.py#2:0' },
-  ]);
+  const unicode = runReport(
+    '\uFEFFdef target(): pass\r\ndef run():\r\n    _="a\u2028b"\r\n    _="🚀"; target()',
+  );
+  assert.deepEqual([latin1.sites[0].start, latin1.sites[0].end], ['3:10', '3:18']);
+  assert.deepEqual([unicode.sites[0].start, unicode.sites[0].end], ['4:12', '4:20']);
 });
 
-test('every selected name requires a recorded in-fixture call site', (t) => {
-  const dir = writeFixture(
-    t,
+test('multiline method instructions map to full AST ranges, including nested constructor calls', () => {
+  const ref = runReport(
+    'class User:\n    def sávé(self): pass\nclass Repo:\n    def get_user(self): return User()\ndef run():\n    return (Repo()\n            .get_user()\n            .sávé())',
+  );
+  assert.deepEqual(
+    ref.sites.filter((s) => s.start === '6:12').map((s) => s.end),
+    ['6:18', '7:23', '8:19'],
+  );
+});
+
+test('decorator factory and application get separate ranges despite sharing bytecode positions', () => {
+  const ref = runReport(
+    'def factory():\n    def apply(fn): return fn\n    return apply\n@factory()\ndef run(): pass',
+  );
+  assert.deepEqual(
+    ref.sites.map((s) => [s.start, s.end, s.target]),
     [
-      'def target():',
-      '    pass',
-      'def missing():',
-      '    pass',
-      'def entry():',
-      '    target()',
-    ].join('\n'),
-  );
-  assertReportFailure(
-    dir,
-    'from sample import entry, missing; entry(); missing()',
-    ['target', 'missing'],
-    /No in-fixture call sites for selected names: missing/,
+      ['4:1', '4:10', 'sample.py#1:0'],
+      ['4:0', '4:10', 'sample.py#2:4'],
+    ],
   );
 });
 
-test('the manifest requires fixtures with nonempty name selectors', () => {
-  assert.throws(() => fixtureEntries({}), /at least one fixture/);
-  for (const names of [[], ['target', '']]) {
-    assert.throws(
-      () => fixtureEntries({ sample: { entry: 'import sample', names } }),
-      /selected name/,
+for (const launch of [
+  'from threading import Thread; Thread(target=lambda: None).start()',
+  'from _thread import start_new; start_new(lambda: None, ())',
+  'from functools import partial; from _thread import start_new; partial(start_new, lambda: None, ())()',
+  'from contextvars import Context; from threading import Thread; Context().run(Thread(target=lambda: None).start)',
+]) {
+  test(`thread launch through ${launch.split(';')[0]} fails even when fixture code catches the exception`, () => {
+    const dir = writeFixture(
+      `def target(): pass\ndef run():\n    target()\n    try: ${launch}\n    except RuntimeError: pass`,
     );
+    const result = spawnSync(
+      pythonBin,
+      ['-E', '-S', '-B', pythonReportScript, dir, 'from sample import run; run()'],
+      { encoding: 'utf8', timeout: 5000 },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stdout);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /Fixture-created threads are unsupported/);
+  });
+}
+
+test('the manifest requires pinned counts, an entry or named product exclusion, and rejects name selectors', () => {
+  assert.throws(() => fixtureEntries({}), /at least one fixture/);
+  for (const config of [
+    { entry: 'pass' },
+    { compilerExclusion: 'unimportable' },
+    { entry: 'pass', names: [] },
+  ]) {
+    assert.throws(() => fixtureEntries({ fixture: config }));
   }
-});
-
-test('a joined fixture-created thread fails even after an observed call', (t) => {
-  const dir = writeFixture(
-    t,
-    [
-      'from threading import Thread',
-      'def target():',
-      '    pass',
-      'def worker():',
-      '    target()',
-      'def entry():',
-      '    target()',
-      '    thread = Thread(target=worker)',
-      '    thread.start()',
-      '    thread.join()',
-    ].join('\n'),
-  );
-  assertReportFailure(
-    dir,
-    'from sample import entry; entry()',
-    ['target'],
-    /Fixture-created threads are unsupported/,
+  assert.equal(
+    fixtureEntries({ fixture: { entry: 'import empty', sites: 0, edges: 0 } }).length,
+    1,
   );
 });
 
-test('multiline method instructions report the full AST call ranges', (t) => {
-  const dir = writeFixture(
-    t,
-    [
-      'class User:',
-      '    def sávé(self):',
-      '        return True',
-      'class Repo:',
-      '    def get_user(self):',
-      '        return User()',
-      '',
-      'def entry():',
-      '    return (Repo()',
-      '            .get_user()',
-      '            .sávé())',
-    ].join('\n'),
+test('publishing a ranged edge and a collapsed edge for the same site is a duplicate', () => {
+  const site = reference.sites.find((s) => s.start === '13:14');
+  const duplicate = { owner: site.owner, target: site.target };
+  const outcome = {
+    kind: 'resolved',
+    targetId: site.target,
+    name: 'alias',
+    filePath: site.file,
+    range: { startLine: 13, startCol: 14, endLine: 13, endCol: 21 },
+  };
+  assert.throws(
+    () => checkEdges(reference, [...reference.sites, duplicate], [outcome]),
+    /Duplicate CALLS publication at sample\.py:13:14\.\.13:21/,
   );
-  const report = runReport(dir, 'from sample import entry; entry()', ['get_user', 'sávé']);
-  assert.deepEqual(report.sites, [
-    { file: 'sample.py', start: '9:12', end: '10:23', status: 'resolved', target: 'sample.py#5:4' },
-    { file: 'sample.py', start: '9:12', end: '11:19', status: 'resolved', target: 'sample.py#2:4' },
-  ]);
 });
 
-test('the synthetic entry remains outside the fixture when it is the working directory', (t) => {
-  const dir = writeFixture(t, 'def target():\n    pass\n\ndef entry():\n    target()');
-  const entry = 'from sample import target, entry; target(); entry()';
-  const result = spawnSync(pythonBin, ['-B', pythonReportScript, dir, entry, 'target'], {
+test('a documented decline affects only the exact target observed by the interpreter', () => {
+  const declined = reference.sites.find((s) => s.start === '13:14');
+  const rows = reference.sites.filter((s) => s !== declined);
+  const config = {
+    declines: [{ ...declined, reason: 'Unannotated alias', product: 'alias control' }],
+  };
+  checkEdges(reference, rows, [], config);
+  assert.throws(() => checkEdges(reference, reference.sites, [], config), /13:14\.\.13:21/);
+  assert.throws(
+    () =>
+      checkEdges(reference, rows, [], {
+        declines: [
+          {
+            ...declined,
+            target: 'sample.py#5:0',
+            reason: 'Unannotated alias',
+            product: 'alias control',
+          },
+        ],
+      }),
+    /not observed by CPython/,
+  );
+});
+
+test('an unexecuted exception pins the source span, positive products and continued absence of execution', () => {
+  const gap = reference.calls.find((s) => s.start === '15:13');
+  const config = {
+    unexecuted: [
+      {
+        ...gap,
+        reason: 'Arm disabled by this driver',
+        product: 'branch control',
+        targets: ['sample.py#10:0'],
+      },
+    ],
+  };
+  const all = [...reference.sites, { ...gap, target: 'sample.py#10:0' }];
+  checkEdges(reference, all, [], config);
+  assert.throws(() => checkEdges(reference, reference.sites, [], config), /15:13\.\.15:21/);
+  const ran = runReport(program, 'from sample import run; run(True)');
+  assert.throws(() => checkEdges(ran, all, [], config), /Unexecuted exception is now covered/);
+});
+
+test('callable instances, functools.partial and wrapped callables are resolved from the object', () => {
+  const ref = runReport(`from functools import partial, wraps
+class Action:
+    def __call__(self, value=1): return value
+def target(): return 1
+@wraps(target)
+def wrapper(): return target()
+def run():
+    obj = Action(); obj(); partial(obj, 2)(); wrapper()`);
+  assert.deepEqual(
+    ref.sites.filter((s) => s.start.startsWith('8:')).map((s) => s.target),
+    ['sample.py#2:0', 'sample.py#3:4', 'sample.py#3:4', 'sample.py#6:0'],
+  );
+});
+
+test('implicit context cleanup is excluded; calls from the with body retain their own sites', () => {
+  const ref = runReport(
+    'from contextlib import nullcontext\ndef target(): pass\ndef run():\n    with nullcontext() as value:\n        target()',
+  );
+  assert.deepEqual(
+    ref.sites.map((s) => [s.start, s.end, s.target]),
+    [['5:8', '5:16', 'sample.py#2:0']],
+  );
+});
+
+test('with cleanup cannot masquerade as another invocation of the manager constructor', () => {
+  const ref = runReport(
+    "class Manager:\n    def __enter__(self): pass\n    def __exit__(self, *exc): raise ValueError('cleanup')\ndef run():\n    try:\n        with Manager(): pass\n    except ValueError: pass",
+  );
+  assert.deepEqual(
+    ref.sites.map((s) => [s.start, s.end, s.target]),
+    [['6:13', '6:22', 'sample.py#1:0']],
+  );
+  assert.ok(!ref.observations.some((site) => site.start === '6:13'));
+});
+
+test('monitoring callbacks, local events and the thread guard are released after a report', () => {
+  const dir = writeFixture('def target(): pass\ndef run(): target()');
+  const exercise = `import runpy, sys, threading
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+reporter = runpy.run_path(sys.argv[1])
+report = reporter['run_report'](Path.cwd(), 'from sample import run, target; target(); run()')
+assert report['edges'] == [{'from': 'sample.py#2:0', 'to': 'sample.py#1:0'}]
+from sample import run
+m = sys.monitoring
+m.use_tool_id(m.PROFILER_ID, 'next-user')
+assert m.get_local_events(m.PROFILER_ID, run.__code__) == 0
+assert m.register_callback(m.PROFILER_ID, m.events.CALL, None) is None
+m.free_tool_id(m.PROFILER_ID)
+thread = threading.Thread(target=lambda: None)
+thread.start(); thread.join(2)
+assert not thread.is_alive()`;
+  const result = spawnSync(pythonBin, ['-E', '-S', '-B', '-c', exercise, pythonReportScript], {
     cwd: dir,
     encoding: 'utf8',
-    windowsHide: true,
+    timeout: 5000,
   });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout).edges, [
-    { from: 'sample.py#4:0', to: 'sample.py#1:0' },
-  ]);
-});
-
-test('the low-level thread launch alias also fails the report', (t) => {
-  const dir = writeFixture(
-    t,
-    [
-      'from _thread import start_new',
-      'from threading import Event',
-      'done = Event()',
-      'def target():',
-      '    pass',
-      'def worker():',
-      '    target()',
-      '    done.set()',
-      'def entry():',
-      '    target()',
-      '    start_new(worker, ())',
-      '    if not done.wait(2):',
-      '        raise RuntimeError("worker did not finish")',
-    ].join('\n'),
-  );
-  assertReportFailure(
-    dir,
-    'from sample import entry; entry()',
-    ['target'],
-    /Fixture-created threads are unsupported/,
-  );
-});
-
-test('an unfiltered reporter run also requires a site', (t) => {
-  const dir = writeFixture(t, 'def target():\n    pass');
-  assertReportFailure(dir, 'import sample', [], /No in-fixture call sites found/);
 });

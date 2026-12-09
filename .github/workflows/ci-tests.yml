@@ -909,6 +909,10 @@ jobs:
       - uses: ./.github/actions/setup-gitnexus
         with:
           build: 'true'
+      - name: Check Python import paths on the native filesystem
+        if: matrix.shard == 1
+        working-directory: gitnexus
+        run: node tools/compiler-conformance/python/check-products.mjs --platform
       # Warm-cache the installed LadybugDB FTS + VECTOR extensions
       # (~/.lbdb/extension) per OS + lockfile so a warm run skips the network
       # install entirely, and the parallel shards share one download across
