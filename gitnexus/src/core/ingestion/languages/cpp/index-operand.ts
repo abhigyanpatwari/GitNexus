@@ -1,10 +1,26 @@
 import type { IndexOperand, NameClaimResult, ParsedFile } from 'gitnexus-shared';
+import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { extractTemplateArguments } from '../../utils/template-arguments.js';
-import { CPP_STANDARD_INDEX_CONTAINER, stripCppSpecifiers } from './interpret.js';
+import {
+  extractTemplateArguments,
+  typeApplicationArguments,
+} from '../../utils/template-arguments.js';
+import {
+  CPP_FUNDAMENTAL_POINTEE,
+  CPP_STANDARD_INDEX_CONTAINER,
+  stripCppSpecifiers,
+} from './interpret.js';
 import type { CppCaptureSideChannel } from './capture-side-channel.js';
+import {
+  cppDeclaredIndexKey,
+  cppExpressionOperand,
+  cppIndexDeclaration,
+  cppLexicalOperand,
+  registerCppIndexDeclarations,
+  resetCppIndexDeclarations,
+} from './index-declarations.js';
 
 const STRING_NODES = new Set(['string_literal', 'raw_string_literal']);
 
@@ -68,37 +84,81 @@ function cppLiteralIndex(subscript: SyntaxNode, value: string): IndexOperand {
   return { kind: 'literal', value };
 }
 
+const stringCharacters: Readonly<Record<string, string>> = {
+  L: 'wchar_t',
+  u8: 'char8_t',
+  u: 'char16_t',
+  U: 'char32_t',
+};
+
+function stringPointer(node: SyntaxNode): string | undefined {
+  const parts =
+    node.type === 'concatenated_string'
+      ? node.namedChildren.filter((child) => !child.isExtra)
+      : [node];
+  if (!parts.every((part) => STRING_NODES.has(part.type))) return;
+  // Adjacent ordinary literals take the encoding of the prefixed literal.
+  const prefixed = parts.map((part) => /^(u8|u|U|L)/.exec(part.text)?.[1]).find(Boolean);
+  return `<string>.${stringCharacters[prefixed ?? ''] ?? 'char'}`;
+}
+
+function cppNumberIndex(subscript: SyntaxNode, text: string): IndexOperand {
+  // Hex digits include e/E/f/F. A hex floating-point exponent starts with p/P.
+  const floating =
+    text.includes('.') || (/^[+-]?0[xX]/.test(text) ? /[pP]/.test(text) : /[eE]/.test(text));
+  if (floating) return cppLiteralIndex(subscript, 'double');
+  // Only an integer literal of value zero is a null pointer constant. In
+  // particular, a variable equal to zero and the expression -0 are not.
+  return { kind: 'literal', value: /^0(?:[xXbB])?[0']*[uUlLzZ]*$/.test(text) ? '<zero>' : 'int' };
+}
+
+function capturesCppLambda(node: SyntaxNode): boolean {
+  const captures = node.childForFieldName('captures');
+  return (
+    captures?.children.some(
+      (child) => !child.isExtra && child.type !== '[' && child.type !== ']',
+    ) === true
+  );
+}
+
 export function cppIndexOperand(subscript: SyntaxNode): IndexOperand | undefined {
-  const args = subscript.childForFieldName('indices');
-  const operands = args?.namedChildren.filter((child) => !child.isExtra);
+  const operands = subscript
+    .childForFieldName('indices')
+    ?.namedChildren.filter((child) => !child.isExtra);
   if (operands?.length !== 1) return undefined;
   let operand = operands[0];
-  while (operand.type === 'parenthesized_expression' && operand.namedChildCount === 1) {
+  // Two consecutive left brackets cannot introduce a lambda inside a subscript.
+  if (operand.type === 'lambda_expression') return { kind: 'rejected' };
+  while (operand.type === 'parenthesized_expression' && operand.namedChildCount === 1)
     operand = operand.firstNamedChild;
+  switch (operand.type) {
+    case 'identifier':
+      return { kind: 'binding', value: operand.text };
+    case 'number_literal':
+      return cppNumberIndex(subscript, operand.text);
+    case 'null':
+    case 'nullptr':
+      return cppLiteralIndex(subscript, 'nullptr');
+    case 'true':
+    case 'false':
+      return { kind: 'literal', value: 'bool' };
+    case 'char_literal':
+      return { kind: 'literal', value: 'char' };
+    case 'lambda_expression':
+      return {
+        kind: 'literal',
+        value: capturesCppLambda(operand) ? '<capturing-lambda>' : '<lambda>',
+      };
+    default: {
+      const pointer = stringPointer(operand);
+      if (pointer !== undefined) return cppLiteralIndex(subscript, pointer);
+      const value = cppExpressionOperand(operand);
+      return value === undefined ? undefined : { kind: 'literal', value };
+    }
   }
-  if (operand.type === 'identifier') return { kind: 'binding', value: operand.text };
-  if (operand.type === 'number_literal') {
-    // Hex integers may contain e/E/f/F. Only p/P marks their exponent.
-    const floating =
-      operand.text.includes('.') ||
-      (/^[+-]?0[xX]/.test(operand.text) ? /[pP]/.test(operand.text) : /[eE]/.test(operand.text));
-    return floating ? cppLiteralIndex(subscript, 'double') : undefined;
-  }
-  if (
-    STRING_NODES.has(operand.type) ||
-    (operand.type === 'concatenated_string' &&
-      operand.namedChildren.every((child) => STRING_NODES.has(child.type)))
-  ) {
-    return cppLiteralIndex(subscript, 'char*');
-  }
-  if (operand.type === 'null' || operand.type === 'nullptr')
-    return cppLiteralIndex(subscript, 'nullptr');
-  return undefined;
 }
 
 const FLOATING = /^(?:(?:long\s+)?double|float)$/;
-const ARITHMETIC_MAP_KEY =
-  /^(?:(?:signed|unsigned|long|short|int|char|float|double|wchar_t|char8_t|char16_t|char32_t)\b\s*)+,/;
 
 export interface CppIndexSpecialization {
   readonly collection: string;
@@ -117,6 +177,7 @@ function firstTypeName(written: string): string | undefined {
 }
 
 export function resetCppIndexSpecializations(filePath: string): void {
+  resetCppIndexDeclarations(filePath);
   fileSpecializations.delete(filePath);
 }
 
@@ -151,6 +212,8 @@ export function registerCppIndexSpecializations(
   indexes: ScopeResolutionIndexes,
 ): void {
   const data = parsed.captureSideChannel as CppCaptureSideChannel | undefined;
+  if (data?.indexDeclarations)
+    registerCppIndexDeclarations(indexes, parsed.filePath, data.indexDeclarations);
   if (!data?.indexSpecializations) return;
   const names =
     workspaceSpecializations.get(indexes) ?? new Map<string, CppIndexSpecialization[]>();
@@ -230,22 +293,199 @@ export function stripCppReferences(type: string): string {
   return end === type.length ? type : type.slice(0, end).trimEnd();
 }
 
+/** Qualifiers of a template argument participate in key and pointee identity. */
+function indexContainer(spelling: string): string {
+  const open = spelling.indexOf('<');
+  return open < 0
+    ? stripCppSpecifiers(spelling)
+    : stripCppSpecifiers(spelling.slice(0, open)) + spelling.slice(open);
+}
+
+function fundamentalIdentity(type: string): string | undefined {
+  if (!CPP_FUNDAMENTAL_POINTEE.test(type)) return;
+  // Integer specifiers may be reordered and int is implicit with short/long/signed/unsigned.
+  if (!/\b(?:short|long|signed|unsigned)\b/.test(type)) return type;
+  const words = type
+    .split(/\s+/)
+    .filter((word) => word !== 'int' && (word !== 'signed' || type.includes('char')));
+  return words.sort(compareCodeUnits).join(' ') || 'int';
+}
+
+type CppIndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
+
+function incompatiblePointers(key: string, value: string, via: CppIndexRoute): boolean {
+  const from = value.slice(0, -1).trimEnd();
+  const to = key.slice(0, -1).trimEnd();
+  if (from.includes('*') || to.includes('*')) return false;
+  const lhs = stripCppSpecifiers(from);
+  const rhs = stripCppSpecifiers(to);
+  const target = fundamentalIdentity(rhs);
+  // A typedef can carry cv-qualification even when the key spells none.
+  if (target === undefined && !namesConcreteClass(rhs, via)) return false;
+  if (/\bconst\b/.test(from) && !/\bconst\b/.test(to)) return true;
+  if (/\bvolatile\b/.test(from) && !/\bvolatile\b/.test(to)) return true;
+  if (rhs === 'void') return false;
+  const source = fundamentalIdentity(lhs);
+  if (target === undefined)
+    return source !== undefined || (lhs !== rhs && cppIndexDeclaration(lhs, via)?.kind === 'class');
+  if (source !== undefined) return source !== target;
+  // A pointer to a class cannot convert to a pointer to a fundamental type other than void.
+  return namesConcreteClass(lhs, via);
+}
+
+const STANDARD_STRING_ELEMENT: Readonly<Record<string, string>> = {
+  string: 'char',
+  wstring: 'wchar_t',
+  u8string: 'char8_t',
+  u16string: 'char16_t',
+  u32string: 'char32_t',
+};
+
+function incompatiblePointerKey(key: string, value: string, via: CppIndexRoute): boolean {
+  if (value.endsWith('*')) return incompatiblePointers(key, value, via);
+  return (
+    fundamentalIdentity(value) !== undefined ||
+    ['<capturing-lambda>', '<lambda>', '<function>', '<std-string>'].includes(value) ||
+    incompatibleClassPointerSource(cppIndexDeclaration(value, via))
+  );
+}
+
+type KeyFact = ReturnType<typeof cppIndexDeclaration>;
+function incompatibleClassPointerSource(fact: KeyFact): boolean {
+  return nonConvertingClassOrEnum(fact) || fact?.arithmeticConversion === true;
+}
+
+function nonConvertingClassOrEnum(fact: KeyFact): boolean {
+  return fact?.plain === true || fact?.kind === 'enum' || fact?.kind === 'scoped-enum';
+}
+
+function incompatibleStringKey(
+  codeUnit: string,
+  value: string,
+  source: KeyFact,
+  via: CppIndexRoute,
+): boolean {
+  if (value.endsWith('*')) return incompatiblePointers(`const ${codeUnit}*`, value, via);
+  return (
+    fundamentalIdentity(value) !== undefined ||
+    value === '<lambda>' ||
+    value === '<capturing-lambda>' ||
+    value === '<function>' ||
+    incompatibleClassPointerSource(source)
+  );
+}
+
+function incompatibleArithmeticKey(
+  builtin: string,
+  value: string,
+  sourceFact: KeyFact,
+  nullPointer: boolean,
+): boolean {
+  if (value === '<capturing-lambda>') return true;
+  if (value === '<lambda>' || value === '<function>') return builtin !== 'bool';
+  if (value === '<std-string>' || sourceFact?.plain || sourceFact?.kind === 'scoped-enum')
+    return true;
+  return nullPointer || (value.endsWith('*') && builtin !== 'bool');
+}
+
+function incompatibleMapOperand(
+  key: string,
+  value: string,
+  nullPointer: boolean,
+  via: CppIndexRoute,
+): boolean {
+  if (key.endsWith('*')) return incompatiblePointerKey(key, value, via);
+  if (key === value) return false;
+  const sourceFact = cppIndexDeclaration(value, via);
+  if (
+    nonConvertingClassOrEnum(cppIndexDeclaration(key, via)) &&
+    (incompatibleClassPointerSource(sourceFact) ||
+      ['<zero>', '<function>', '<capturing-lambda>', '<lambda>', '<std-string>'].includes(value) ||
+      nullPointer ||
+      value.endsWith('*') ||
+      fundamentalIdentity(value) !== undefined)
+  )
+    return true;
+  const stringKey = /^(?:::)?std::(string|wstring|u8string|u16string|u32string)$/.exec(key);
+  if (stringKey)
+    return incompatibleStringKey(STANDARD_STRING_ELEMENT[stringKey[1]], value, sourceFact, via);
+  const builtin = fundamentalIdentity(stripCppSpecifiers(key));
+  if (builtin) return incompatibleArithmeticKey(builtin, value, sourceFact, nullPointer);
+  if (
+    via.hasDeclaration?.(
+      key,
+      (claim) =>
+        claim.bindings.length > 0 && claim.bindings.every(({ def }) => def.type === 'Enum'),
+    )
+  ) {
+    // Enumerators can convert to integers; the reverse conversion is explicit.
+    return (
+      value === '<zero>' ||
+      value === '<lambda>' ||
+      value === '<capturing-lambda>' ||
+      nullPointer ||
+      value.endsWith('*') ||
+      fundamentalIdentity(value) !== undefined
+    );
+  }
+  return false;
+}
+
+function cppOperandType(raw: string, via: CppIndexRoute): string | undefined {
+  if (raw.startsWith('<cast>.')) return raw.slice(7).replaceAll('.', ' ');
+  if (raw.startsWith('<call>.')) return cppLexicalOperand(raw.slice(7), via, true);
+  if (raw.startsWith('<member>.')) {
+    const name = raw.slice(9);
+    const kind = cppIndexDeclaration(name, via)?.kind;
+    return kind === 'enum' || kind === 'scoped-enum' ? name : undefined;
+  }
+  if (raw === '<std-string>' && hasCppStdShadow(via)) return;
+  return raw.startsWith('<string>.') ? `const ${raw.slice('<string>.'.length)}*` : raw;
+}
+
+function cppRejectsTypedOperand(
+  written: string,
+  standard: string | undefined,
+  type: string,
+  via: CppIndexRoute,
+): boolean {
+  const nullPointer = type === 'nullptr' || (type === 'std::nullptr_t' && !hasCppStdShadow(via));
+  const pointer = type.endsWith('*') || nullPointer;
+  if (standard?.endsWith('map')) {
+    const key = typeApplicationArguments(written)?.[0];
+    return key !== undefined && incompatibleMapOperand(key, type, nullPointer, via);
+  }
+  if (written.endsWith('*') || standard) {
+    const fact = cppIndexDeclaration(type, via);
+    return (
+      pointer ||
+      ['<capturing-lambda>', '<lambda>', '<std-string>', '<function>'].includes(type) ||
+      fact?.plain === true ||
+      fact?.kind === 'scoped-enum' ||
+      (written.endsWith('*') && FLOATING.test(stripCppSpecifiers(type)))
+    );
+  }
+  const key = cppDeclaredIndexKey(written, via);
+  return key !== undefined && incompatibleMapOperand(key, type, nullPointer, via);
+}
+
 export function incompatibleCppKey(
   container: string,
   via: Extract<ElementAccessRoute, { kind: 'index' }>,
 ): boolean {
-  if (via.operand === undefined) return false;
-  const type = stripCppReferences(stripCppSpecifiers(via.operand.value)).trim();
-  const nullType = type === 'std::nullptr_t' && !hasCppStdShadow(via);
-  const pointer = type.endsWith('*') || type === 'nullptr' || nullType;
-  if (container.endsWith('*')) return pointer || FLOATING.test(type);
-  // A standard container's size_type parameter accepts floating-point
-  // conversions. Built-in pointer indexing instead requires an integral key.
-  const standard = CPP_STANDARD_INDEX_CONTAINER.exec(container);
-  if (!pointer || !standard || mayUseCustomOperator(standard[1], container, via)) return false;
-  if (!standard[1].endsWith('map')) return true;
-  // A bool key accepts an implicit pointer-to-bool conversion.
-  return ARITHMETIC_MAP_KEY.test(container.slice(standard[0].length).trimStart());
+  const written = indexContainer(container);
+  const standard = CPP_STANDARD_INDEX_CONTAINER.exec(written)?.[1];
+  if (standard && mayUseCustomOperator(standard, written, via)) return false;
+  if (standard === 'tuple') return true;
+  const binding = via.operand ? undefined : via.untypedBinding?.();
+  const route = binding?.route ?? via;
+  const raw = via.operand?.value ?? (binding && cppLexicalOperand(binding.name, route, false));
+  if (!raw) return false;
+  const type = cppOperandType(stripCppReferences(raw.trim()), route);
+  if (!type) return false;
+  const incompatible = cppRejectsTypedOperand(written, standard, type, route);
+  if (incompatible && binding) route.rejectOperand?.();
+  return incompatible;
 }
 
 /** Validation can follow a nested standard collection whose inner spelling
@@ -255,11 +495,11 @@ export function cppIndexValidationElementType(
   via: ElementAccessRoute,
 ): string | undefined {
   if (via.kind !== 'index') return undefined;
-  const written = stripCppSpecifiers(type);
+  const written = indexContainer(type);
   if (incompatibleCppKey(written, via)) return via.rejectOperand?.();
   if (written.endsWith('*')) return written.slice(0, -1).trim();
   const collection = CPP_STANDARD_INDEX_CONTAINER.exec(written)?.[1];
   if (!collection || mayUseCustomOperator(collection, written, via)) return undefined;
-  const elements = extractTemplateArguments(written);
+  const elements = typeApplicationArguments(written);
   return elements?.[collection.endsWith('map') ? 1 : 0];
 }

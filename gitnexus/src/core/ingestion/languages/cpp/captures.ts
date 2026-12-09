@@ -36,6 +36,7 @@ import {
   resetCppUsingDeclarations,
 } from './using-bindings.js';
 import { logger } from '../../../logger.js';
+import { recordCppIndexDeclaration } from './index-declarations.js';
 import {
   cppIndexOperand,
   recordCppIndexSpecialization,
@@ -302,6 +303,7 @@ export function emitCppScopeCaptures(
       nodeMap[tag] = c.node;
       if (tag !== '@declaration.qualified-candidate') grouped[tag] = nodeToCapture(tag, c.node);
     }
+    recordCppIndexDeclaration(nodeMap, filePath);
     recordCppIndexSpecialization(nodeMap['@scope.class'], filePath);
     const candidate = nodeMap['@declaration.qualified-candidate'];
     if (candidate) {

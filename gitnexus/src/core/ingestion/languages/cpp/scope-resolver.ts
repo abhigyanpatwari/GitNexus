@@ -329,7 +329,7 @@ export const cppScopeResolver: ScopeResolver = {
   elementTypeOf: (containerType, via) => {
     if (via.kind !== 'index') return undefined;
     const t = stripCppSpecifiers(containerType);
-    if (!via.operandChecked && incompatibleCppKey(t, via)) return via.rejectOperand?.();
+    if (!via.operandChecked && incompatibleCppKey(containerType, via)) return via.rejectOperand?.();
     if (t.endsWith('*')) {
       const pointee = t.slice(0, -1).trim();
       return CPP_SIMPLE_POINTEE_RE.test(pointee) ? pointee : undefined;

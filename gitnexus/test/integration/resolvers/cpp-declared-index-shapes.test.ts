@@ -1,0 +1,79 @@
+import { it } from 'vitest';
+import { assertIndexOperands } from './assert-index-operands.js';
+import { useFixture } from './helpers.js';
+
+const source = `#include <map>
+#include <string>
+#include <tuple>
+#include <vector>
+struct User { int save() const { return 7; } };
+struct Key { bool operator<(const Key&) const; };
+struct Converts { operator int() const { return 0; } };
+struct AcceptsInt { AcceptsInt(int); bool operator<(const AcceptsInt&) const; };
+struct ConvertsToKey { operator Key() const; };
+enum class Mode { first };
+enum Legacy { first };
+template<class T> struct Bag { T& operator[](const Key&); };
+template<class K,class V> struct Generic { V& operator[](const K&); };
+int indexValue() { return 1; }
+constexpr int K = 1;
+int tupleOffset(std::tuple<User, User> xs, int n) { return xs[n].save(); }
+int wrongFormatted(std::vector<User> xs, int n) { return xs[std::to_string(n)].save(); }
+int rightFormatted(std::map<std::string,User> xs, int n) { return xs[std::to_string(n)].save(); }
+int wrongCast(std::map<int*,User> xs) { return xs[static_cast<short>(2)].save(); }
+int rightCast(std::vector<User> xs) { return xs[static_cast<short>(2)].save(); }
+int wrongCall(std::map<int*,User> xs) { return xs[indexValue()].save(); }
+int wrongFunction(std::vector<User> xs) { return xs[indexValue].save(); }
+int rightFunction(std::map<bool,User> xs) { return xs[indexValue].save(); }
+int wrongClassPointer(std::map<User*,User> xs, Key* p) { return xs[p].save(); }
+int rightClassPointer(std::map<Key*,User> xs, Key* p) { return xs[p].save(); }
+int wrongCapturing(std::map<bool,User> xs, int n) { return xs[([n] { return n; })].save(); }
+int rightCaptureless(std::map<bool,User> xs) { return xs[([] { return 0; })].save(); }
+int rightSignedByte(std::vector<User> xs) { return xs[static_cast<signed char>(1)].save(); }
+int wrongSignedByte(std::map<int*,User> xs) { return xs[static_cast<signed char>(1)].save(); }
+int wrongConvertedPtr(std::map<int*,User> xs) { return xs[Converts{}].save(); }
+int wrongConvertedString(std::map<std::string,User> xs) { return xs[Converts{}].save(); }
+int wrongConvertedKey(std::map<Key,User> xs) { return xs[Converts{}].save(); }
+int wrongEnumPointer(std::map<int*,User> xs) { return xs[Mode::first].save(); }
+int rightConvertedBool(std::map<bool,User> xs) { return xs[Converts{}].save(); }
+int rightKeyConversion(std::map<Key,User> xs) { return xs[ConvertsToKey{}].save(); }
+int wrongConstant(std::map<int*,User> xs) { return xs[K].save(); }
+int wrongEnum(std::vector<User> xs) { return xs[Mode::first].save(); }
+int rightEnum(std::vector<User> xs) { return xs[Legacy::first].save(); }
+int wrongClass(std::vector<User> xs, Key key) { return xs[key].save(); }
+int rightConverted(std::vector<User> xs, Converts key) { return xs[key].save(); }
+int wrongKeyClass(std::map<Key,User> xs) { return xs[24].save(); }
+int rightConstruct(std::map<AcceptsInt,User> xs) { return xs[24].save(); }
+int rightConversion(std::map<Key,User> xs, ConvertsToKey k) { return xs[k].save(); }
+int wrongOperator(Bag<User> xs) { return xs[1].save(); }
+int rightOperator(Bag<User> xs, Key key) { return xs[key].save(); }
+int wrongGeneric(Generic<Key,User> xs) { return xs[0].save(); }
+int rightGeneric(Generic<Key,User> xs, Key key) { return xs[key].save(); }
+`;
+const result = useFixture(
+  'cpp-declared-index-shapes',
+  { 'Shapes.cpp': source },
+  {
+    workerPoolSize: 1,
+    skipGraphPhases: true,
+  },
+);
+
+it('checks native and declared C++ subscript shapes without dropping implicit conversions', () => {
+  assertIndexOperands(result(), 'Shapes.cpp', source, [
+    'rightCaptureless',
+    'rightCast',
+    'rightClassPointer',
+    'rightConstruct',
+    'rightConversion',
+    'rightConverted',
+    'rightConvertedBool',
+    'rightEnum',
+    'rightFormatted',
+    'rightFunction',
+    'rightGeneric',
+    'rightKeyConversion',
+    'rightOperator',
+    'rightSignedByte',
+  ]);
+});

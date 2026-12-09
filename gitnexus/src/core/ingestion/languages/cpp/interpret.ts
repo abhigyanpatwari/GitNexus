@@ -39,7 +39,7 @@ export function interpretCppImport(captures: CaptureMatch): ParsedImport | null 
 const CPP_PLACEHOLDER_TYPES: ReadonlySet<string> = new Set(['auto', 'decltype(auto)']);
 
 export const CPP_STANDARD_INDEX_CONTAINER =
-  /^(?:::)?std::(vector|deque|array|span|map|unordered_map)\s*</;
+  /^(?:::)?std::(vector|deque|array|span|map|unordered_map|tuple)\s*</;
 
 function cppFieldSpelling(type: string, effectiveType: string): string | undefined {
   if (type === effectiveType) return undefined;
@@ -182,7 +182,7 @@ const CPP_WHOLE_DECLARATION_ANCHORS = [
   '@type-binding.assignment',
 ] as const;
 
-const CPP_FUNDAMENTAL_POINTEE =
+export const CPP_FUNDAMENTAL_POINTEE =
   /^(?:(?:signed|unsigned|short|long|char|wchar_t|char8_t|char16_t|char32_t|int|bool|float|double|void)(?:\s+|$))+$/;
 
 const squeezeWhitespace = (text: string): string => text.replace(/\s+/g, '');
@@ -220,17 +220,18 @@ function cppPointerSpelling(
     const text = captures[anchor]?.text;
     if (text === undefined || !text.includes('*')) continue;
     if (target === undefined) {
-      const type = squeezeWhitespace(typeText);
+      const type = squeezeWhitespace(typeText.replace(/\b(?:const|volatile)\b/g, ''));
       const name = squeezeWhitespace(nameText);
       if (type.length === 0 || name.length === 0) return undefined;
       target = `${type}*${name}`;
     }
-    // A cv-qualified primitive pointer is also index-operand evidence: a
+    // Keep the cv-qualification of the pointee as operand evidence. A
     // const char* key cannot act as an offset into another built-in pointer.
-    const declaration = CPP_FUNDAMENTAL_POINTEE.test(typeText.trim())
-      ? text.replace(/\b(?:const|volatile)\b/g, '')
-      : text;
-    if (squeezeWhitespace(declaration) === target) return `${typeText.trim()}*`;
+    const declaration = text.replace(/\b(?:const|volatile)\b/g, '');
+    if (squeezeWhitespace(declaration) === target) {
+      // Only qualifiers before the star qualify the pointee.
+      return `${text.slice(0, text.indexOf('*')).trim()}*`;
+    }
   }
   return undefined;
 }
