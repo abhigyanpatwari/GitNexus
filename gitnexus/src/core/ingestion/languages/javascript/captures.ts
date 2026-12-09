@@ -56,12 +56,16 @@ import {
   recordParamAccessGuards,
   providesObjectDefault,
   type EmitParamField,
-  emitDirectParamBinding,
   normalizeDestructureParamType,
   synthesizeJsDestructuredParamDefaults,
   type DestructuredParamField,
 } from '../typescript/param-destructuring.js';
-import { canonicalTypeScriptName, literalMethodName } from '../typescript/identifiers.js';
+import {
+  canonicalTypeScriptName,
+  literalMethodName,
+  numericLiteralValue,
+} from '../typescript/identifiers.js';
+import { jsDocArrayTypeCaptures } from './jsdoc-arrays.js';
 import { unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
 import {
@@ -96,12 +100,23 @@ import {
 } from '../typescript/property-assignment-loop.js';
 import type { ElementIndexEvidence } from '../../utils/call-analysis.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+
 import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
   isBlockedPairCallbackRegistration,
   isDefaultExportHocFunctionNode,
 } from '../../ts-js-hoc-utils.js';
+
+/**
+ * Only an integral Number literal below the maximum array length proves an
+ * index. A fraction, an overflowing literal or the length limit is a named property.
+ */
+function jsSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+  const key = subscript.childForFieldName('index');
+  const value = key?.type === 'number' ? numericLiteralValue(key.text) : undefined;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 0xffffffff;
+}
 
 /** JS function-like node types that may carry a synthesized `this` binding.
  *  Kept in sync with the `@scope.function` patterns in `query.ts`. */
@@ -864,12 +879,28 @@ function emitPatternSlotFromTag(
   for (const field of slot.fields) bindJsDocField(field, members, slot, emit);
 }
 
+/** A formal named by an identifier, typed from its tag; the array hook keeps the lexical ownership of `Array`. */
+function emitJsDocDirectParam(
+  name: string,
+  type: string,
+  anchor: SyntaxNode,
+  out: CaptureMatch[],
+  typeCaptures: TypeCaptures,
+): void {
+  out.push({
+    '@type-binding.name': syntheticCapture('@type-binding.name', anchor, name),
+    ...typeCaptures(anchor, type),
+    '@type-binding.parameter': syntheticCapture('@type-binding.parameter', anchor, '1'),
+  });
+}
+
 function emitJsDocParamsForFunction(
   params: readonly JsDocParam[],
   fn: SyntaxNode | null,
   out: CaptureMatch[],
   documented: Set<number>,
   emit: EmitParamField,
+  typeCaptures: TypeCaptures,
 ): void {
   if (!params.length || !fn) return;
   const tagAtFormalIndex = paramTagsByFormalIndex(params);
@@ -879,7 +910,7 @@ function emitJsDocParamsForFunction(
     if (slot.plainName !== undefined) {
       const tag = directParamTag(params, slot.plainName, taken);
       if (tag && !tag.type.startsWith('{'))
-        emitDirectParamBinding(slot.plainName, tag.type, fn, out);
+        emitJsDocDirectParam(slot.plainName, tag.type, fn, out, typeCaptures);
       continue;
     }
     emitPatternSlotFromTag(tagAtFormalIndex[index], slot, documented, emit);
@@ -923,7 +954,14 @@ function documentedReturnName(node: SyntaxNode): string | undefined {
   return name?.text;
 }
 
-function emitJsDocVariableTypes(node: SyntaxNode, text: string, out: CaptureMatch[]): void {
+type TypeCaptures = ReturnType<typeof jsDocArrayTypeCaptures>;
+
+function emitJsDocVariableTypes(
+  node: SyntaxNode,
+  text: string,
+  out: CaptureMatch[],
+  typeCaptures: TypeCaptures,
+): void {
   if (!DOC_VARIABLE_DECLARATIONS.has(node.type)) return;
   const type = parseJsDocType(text);
   if (!type) return;
@@ -933,7 +971,7 @@ function emitJsDocVariableTypes(node: SyntaxNode, text: string, out: CaptureMatc
     if (name?.type === 'identifier')
       out.push({
         '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
-        '@type-binding.type': syntheticCapture('@type-binding.type', name, type),
+        ...typeCaptures(name, type),
         '@type-binding.annotation': syntheticCapture('@type-binding.annotation', name, '1'),
       });
   }
@@ -945,6 +983,7 @@ function synthesizeJsDocBindings(
   emit: EmitParamField,
 ): Set<number> {
   const documented = new Set<number>();
+  const typeCaptures = jsDocArrayTypeCaptures(out);
   for (const node of root.descendantsOfType(DOC_DECLARATIONS)) {
     const text = precedingJsDoc(node);
     if (!text) continue;
@@ -959,16 +998,17 @@ function synthesizeJsDocBindings(
       out,
       documented,
       emit,
+      typeCaptures,
     );
     const returnType = parseJsDocReturn(text);
     const name = returnType && documentedReturnName(node);
     if (name && returnType)
       out.push({
         '@type-binding.name': syntheticCapture('@type-binding.name', node, name),
-        '@type-binding.type': syntheticCapture('@type-binding.type', node, returnType),
+        ...typeCaptures(node, returnType),
         '@type-binding.return': syntheticCapture('@type-binding.return', node, '1'),
       });
-    emitJsDocVariableTypes(node, text, out);
+    emitJsDocVariableTypes(node, text, out, typeCaptures);
   }
   return documented;
 }
@@ -1053,6 +1093,7 @@ function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]):
  *   2. `new Y()` constructor inference
  */
 function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[]): void {
+  const typeCaptures = jsDocArrayTypeCaptures(out);
   const stack: SyntaxNode[] = [root];
   for (;;) {
     const node = stack.pop();
@@ -1116,7 +1157,7 @@ function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[
 
       out.push({
         '@type-binding.name': syntheticCapture('@type-binding.name', prop, fieldName),
-        '@type-binding.type': syntheticCapture('@type-binding.type', prop, typeName),
+        ...typeCaptures(prop, typeName),
         // Anchor: positioned inside the constructor body so tsBindingScopeFor
         // can walk up from the Function (constructor) scope to the Class scope.
         '@type-binding.class-field': syntheticCapture('@type-binding.class-field', stmt, '1'),
@@ -1535,7 +1576,7 @@ export function emitJsScopeCaptures(
       grouped,
       groupedNodes['@reference.receiver'],
       undefined,
-      isElementIndex,
+      isElementIndex ?? jsSubscriptSelectsElement,
     );
     // Fresh allocations and receiver evidence must precede loop classification.
     capturePropertyOwner(
