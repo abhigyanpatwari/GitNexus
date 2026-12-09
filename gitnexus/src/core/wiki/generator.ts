@@ -190,6 +190,12 @@ interface Regrouping {
   changedFiles: string[];
 }
 
+/** A saved page to move to the slug its module was given. */
+interface PageMove {
+  oldPath: string;
+  targetSlug: string;
+}
+
 /** `value` as JSON with every object's keys in name order; arrays keep theirs. */
 const keyOrderFreeJson = (value: unknown): string =>
   JSON.stringify(value, (_key, item: unknown) =>
@@ -648,7 +654,7 @@ export class WikiGenerator {
     const edited = groupAgain ? null : await this.readSavedTree('module_tree.json');
     if (edited) {
       this.onProgress('grouping', 25, 'Using edited module tree');
-      return edited;
+      return this.repairSavedTreeSlugs(edited, 'module_tree.json');
     }
 
     // Check for existing immutable snapshot (resumability)
@@ -656,7 +662,7 @@ export class WikiGenerator {
     const snapshot = groupAgain ? null : await this.readSavedTree('first_module_tree.json');
     if (snapshot) {
       this.onProgress('grouping', 25, 'Using existing module tree (resuming)');
-      return snapshot;
+      return this.repairSavedTreeSlugs(snapshot, 'first_module_tree.json');
     }
 
     this.onProgress('grouping', 15, 'Grouping files into modules (LLM)...');
@@ -1800,6 +1806,140 @@ export class WikiGenerator {
     }
     taken.add(slug);
     return slug;
+  }
+
+  /** Fix missing or duplicate slugs in a loaded tree and move any already-written pages. */
+  private async repairSavedTreeSlugs(
+    tree: ModuleTreeNode[],
+    sourceFile: string,
+  ): Promise<ModuleTreeNode[]> {
+    const nodes: ModuleTreeNode[] = [];
+    const collect = (items: ModuleTreeNode[]) => {
+      for (const node of items) {
+        nodes.push(node);
+        if (node.children?.length) collect(node.children);
+      }
+    };
+    collect(tree);
+
+    const taken = new Set<string>(['overview']);
+    const needsSlug: ModuleTreeNode[] = [];
+    const oldSlugs = new Map<ModuleTreeNode, string>();
+
+    for (const node of nodes) {
+      const raw = typeof node.slug === 'string' ? node.slug : '';
+      oldSlugs.set(node, raw);
+      const key = raw.trim().toLowerCase();
+      if (!key || taken.has(key)) {
+        needsSlug.push(node);
+      } else {
+        taken.add(key);
+      }
+    }
+
+    if (needsSlug.length === 0) return tree;
+
+    const unavailable = new Set([...taken, ...(await this.existingPageSlugs())]);
+    for (const node of needsSlug) {
+      node.slug = this.allocateSlug(node.name, unavailable);
+    }
+
+    await this.renameReallocatedPages(nodes, oldSlugs);
+    await fs.writeFile(path.join(this.wikiDir, sourceFile), JSON.stringify(tree, null, 2), 'utf-8');
+    return tree;
+  }
+
+  private async renameReallocatedPages(
+    nodes: ModuleTreeNode[],
+    oldSlugs: Map<ModuleTreeNode, string>,
+  ): Promise<void> {
+    const byOldSlugKey = new Map<string, ModuleTreeNode[]>();
+    for (const node of nodes) {
+      const key = (oldSlugs.get(node) ?? '').trim().toLowerCase();
+      const group = byOldSlugKey.get(key) ?? [];
+      group.push(node);
+      byOldSlugKey.set(key, group);
+    }
+
+    const groupsToRename = Array.from(byOldSlugKey.entries()).filter(([, claimants]) =>
+      claimants.some((node) => node.slug !== oldSlugs.get(node)),
+    );
+    // Read every page before moving any: an unreadable page must stop the
+    // repair while the tree on disk and every page are still as they were.
+    const plans = await Promise.all(
+      groupsToRename.map(([oldSlugKey, claimants]) =>
+        this.planClaimantGroup(oldSlugKey, claimants, oldSlugs),
+      ),
+    );
+    await plans
+      .flat()
+      .reduce(
+        (chain, move) => chain.then(() => this.movePageIfFree(move.oldPath, move.targetSlug)),
+        Promise.resolve(),
+      );
+  }
+
+  private async planClaimantGroup(
+    oldSlugKey: string,
+    claimants: ModuleTreeNode[],
+    oldSlugs: Map<ModuleTreeNode, string>,
+  ): Promise<PageMove[]> {
+    const rawOldSlugs = [...new Set(claimants.map((node) => oldSlugs.get(node) ?? ''))];
+    const moves = await Promise.all(
+      rawOldSlugs.map((rawOldSlug) => this.planClaimantMove(rawOldSlug, oldSlugKey, claimants)),
+    );
+    return moves.filter((move): move is PageMove => move !== null);
+  }
+
+  private async planClaimantMove(
+    rawOldSlug: string,
+    oldSlugKey: string,
+    claimants: ModuleTreeNode[],
+  ): Promise<PageMove | null> {
+    const oldPath = path.join(this.wikiDir, `${rawOldSlug}.md`);
+    const firstLine = await this.readFirstLine(oldPath);
+    if (firstLine === null) return null;
+
+    const targetSlug = this.resolveMovedPageSlug(firstLine, oldSlugKey, claimants);
+    return targetSlug ? { oldPath, targetSlug } : null;
+  }
+
+  private resolveMovedPageSlug(
+    firstLine: string,
+    oldSlugKey: string,
+    claimants: ModuleTreeNode[],
+  ): string | null {
+    if (oldSlugKey === 'overview') return null;
+    const owner = claimants.find((node) => firstLine === `# ${node.name}`);
+    if (!owner) return null;
+    return owner.slug.toLowerCase() === oldSlugKey ? null : owner.slug;
+  }
+
+  /** The first line of a page, or null when there is no such page. Any other failure propagates. */
+  private async readFirstLine(filePath: string): Promise<string | null> {
+    try {
+      const content = await fs.readFile(filePath, 'utf-8');
+      return content.split(/\r?\n/, 1)[0];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+
+  private async existingPageSlugs(): Promise<string[]> {
+    const entries = await fs.readdir(this.wikiDir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    return entries
+      .filter((name) => name.toLowerCase().endsWith('.md'))
+      .map((name) => name.slice(0, -3).toLowerCase());
+  }
+
+  private async movePageIfFree(oldPath: string, newSlug: string): Promise<void> {
+    const newPath = path.join(this.wikiDir, `${newSlug}.md`);
+    if (await this.fileExists(newPath)) return;
+    await fs.rename(oldPath, newPath);
   }
 
   /**
