@@ -1920,16 +1920,33 @@ export const deleteUser = (id: string) => axios.delete(\`/api/users/\${id}\`);
     // The substitution ends at the `}` its syntax closes. Node evaluates each template: a brace in
     // an index or a comment is not part of the URL, one added to the value is.
     it.each([
-      ['an index', 'sizes["}"]', '/files/d/x', 'http::GET::/files/{param}/x'],
-      ['a comment', 'dir /* } */', '/files/d/x', 'http::GET::/files/{param}/x'],
-      ['a string added to the value', 'dir + "}"', '/files/d}/x', 'http::GET::/files/{param}}/x'],
-      ['a nested template', 'dir + `${"}"}`', '/files/d}/x', 'http::GET::/files/{param}}/x'],
-    ])('reads a substitution with a closing brace in %s', async (label, expression, url, id) => {
-      const evaluated = new Function('dir', 'sizes', `return \`/files/\${${expression}}/x\`;`)(
+      ['a closing brace in an index', 'sizes["}"]', '/files/d/x', 'http::GET::/files/{param}/x'],
+      ['a closing brace in a comment', 'dir /* } */', '/files/d/x', 'http::GET::/files/{param}/x'],
+      [
+        'a closing brace added to the value',
+        'dir + "}"',
+        '/files/d}/x',
+        'http::GET::/files/{param}}/x',
+      ],
+      [
+        'a closing brace added by a nested template',
+        'dir + `${"}"}`',
+        '/files/d}/x',
+        'http::GET::/files/{param}}/x',
+      ],
+      // The scanner takes the slash after `++` for a regular expression and cannot close the
+      // substitution; it then ends at the first brace, as before.
+      [
+        'text the scanner cannot read',
+        "n++ / 2 + 'x'",
+        '/files/0.5x/x',
+        'http::GET::/files/{param}/x',
+      ],
+    ])('reads a substitution with %s as one parameter', async (label, expression, url, id) => {
+      const evaluated = new Function('dir', 'sizes', 'n', `return \`/files/\${${expression}}/x\`;`)(
         'd',
-        {
-          '}': 'd',
-        },
+        { '}': 'd' },
+        1,
       );
       expect(evaluated).toBe(url);
       const dir = path.join(tmpDir, `axios-substitution-${label.replaceAll(' ', '-')}`);
