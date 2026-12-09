@@ -37,6 +37,12 @@
  * foreign-shaped snapshot.
  */
 
+import {
+  clearKotlinIndexDeclarations,
+  kotlinIndexDeclarations,
+  setKotlinIndexDeclarations,
+  type KotlinIndexDeclarations,
+} from './index-operators.js';
 import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import {
   createClassAnnotationFactStore,
@@ -83,6 +89,7 @@ export interface KotlinCaptureSideChannel {
   readonly companionScopes: readonly ScopeId[];
   /** Name positions of get functions declared without an extension receiver. */
   readonly ordinaryGetters?: readonly string[];
+  readonly indexDeclarations?: KotlinIndexDeclarations;
   /** Absent in older carriers, which cannot prove companion header visibility. */
   readonly companionScopesWithoutSupertypes?: readonly ScopeId[];
   /** Package visibility captured from the existing Kotlin AST. */
@@ -107,6 +114,7 @@ export interface KotlinCaptureSideChannel {
 
 export function clearKotlinClassAnnotationFacts(): void {
   ordinaryGetters.clear();
+  clearKotlinIndexDeclarations();
   classAnnotations.clear();
   springAopFacts.clear();
   springConditionalFacts.clear();
@@ -122,9 +130,14 @@ export function setKotlinOrdinaryGetters(filePath: string, names: readonly strin
   else ordinaryGetters.set(filePath, new Set(names));
 }
 
-function kotlinGetterFacts(filePath: string): Pick<KotlinCaptureSideChannel, 'ordinaryGetters'> {
+function kotlinGetterFacts(
+  filePath: string,
+): Pick<KotlinCaptureSideChannel, 'ordinaryGetters' | 'indexDeclarations'> {
   const getters = ordinaryGetters.get(filePath);
-  return getters === undefined ? {} : { ordinaryGetters: [...getters] };
+  return {
+    ...(getters && { ordinaryGetters: [...getters] }),
+    indexDeclarations: kotlinIndexDeclarations(filePath),
+  };
 }
 
 export function isKotlinOrdinaryGetter(def: SymbolDefinition): boolean {
@@ -261,6 +274,7 @@ export function collectKotlinCaptureSideChannel(
   if (
     companionScopes.length === 0 &&
     getterFacts.ordinaryGetters === undefined &&
+    getterFacts.indexDeclarations === undefined &&
     annotationFacts.length === 0 &&
     aopFacts.length === 0 &&
     conditionFacts.length === 0 &&
@@ -313,6 +327,7 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
     !Array.isArray(data.classAnnotations)
   ) {
     setKotlinOrdinaryGetters(parsed.filePath, []);
+    setKotlinIndexDeclarations(parsed.filePath);
     classAnnotations.set(parsed.filePath, []);
     setKotlinSpringAopFacts(parsed.filePath, []);
     setKotlinSpringConditionalFacts(parsed.filePath, []);
@@ -329,6 +344,7 @@ export function applyKotlinCaptureSideChannel(parsed: ParsedFile): void {
       ? data.companionScopesWithoutSupertypes
       : [],
   );
+  setKotlinIndexDeclarations(parsed.filePath, data.indexDeclarations);
   setKotlinOrdinaryGetters(
     parsed.filePath,
     Array.isArray(data.ordinaryGetters) ? data.ordinaryGetters : [],

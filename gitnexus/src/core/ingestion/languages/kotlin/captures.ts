@@ -1,3 +1,8 @@
+import {
+  recordKotlinIndexDeclaration,
+  setKotlinIndexDeclarations,
+  type KotlinIndexDeclarations,
+} from './index-operators.js';
 import { kotlinIndexValues } from './index-values.js';
 import { makeScopeId, type Capture, type CaptureMatch, type ScopeId } from 'gitnexus-shared';
 import {
@@ -180,13 +185,17 @@ export function emitKotlinScopeCaptures(
   const matches = getKotlinScopeQuery().matches(tree.rootNode);
   const scopeNodes = new Set<number>();
   const indexValues = kotlinIndexValues(tree.rootNode);
+  const indexDeclarations: KotlinIndexDeclarations = { operators: {}, parameters: {} };
   const indexFacts: KotlinIndexFacts = {
     evidence: (node) => kotlinIndexOperand(node, indexValues),
     ordinaryGetters: [],
   };
   for (const match of matches) {
     for (const capture of match.captures) {
-      if (capture.name.startsWith('scope.')) scopeNodes.add(capture.node.id);
+      if (capture.name.startsWith('scope.')) {
+        scopeNodes.add(capture.node.id);
+        recordKotlinIndexDeclaration(indexDeclarations, capture.node);
+      }
       recordKotlinIndexFact(indexFacts, capture.name, capture.node);
     }
   }
@@ -542,6 +551,7 @@ export function emitKotlinScopeCaptures(
     if (extensionFallback !== null) out.push(extensionFallback);
   }
 
+  setKotlinIndexDeclarations(filePath, indexDeclarations);
   setKotlinOrdinaryGetters(filePath, indexFacts.ordinaryGetters);
   setKotlinClassAnnotationFacts(filePath, materializeClassAnnotationFacts(classAnnotations));
   setKotlinSpringAopFacts(filePath, springAopFacts);

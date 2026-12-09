@@ -3,6 +3,11 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { extractTemplateArguments } from '../../utils/template-arguments.js';
+import {
+  declaredKotlinIndexKey,
+  kotlinIndexClass,
+  unboundedKotlinParameter,
+} from './index-operators.js';
 import { isKotlinOrdinaryGetter } from './capture-side-channel.js';
 import { canonicalName } from './identifiers.js';
 
@@ -157,27 +162,47 @@ NON_INT_KEYS.delete('Int');
 const KOTLIN_CONTAINER =
   /^(kotlin(?:\.collections)?\.)?(Array|List|MutableList|ArrayList|Map|MutableMap|HashMap|LinkedHashMap|Pair|Triple)\s*</;
 
-function incompatibleMapKey(
-  args: string,
+type IndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;
+
+function incompatibleNominalKey(
+  expected: string,
+  nullable: boolean,
   value: string,
-  via: Extract<ElementAccessRoute, { kind: 'index' }>,
+  via: IndexRoute,
 ): boolean {
-  const match = /^(?:kotlin\.)?(\w+)(\?)?\s*,/.exec(args.trimStart());
+  const ctx = via.declarationContext;
+  if (!ctx) return false;
+  if (unboundedKotlinParameter(expected, ctx.scope, via))
+    return (
+      STANDARD_KEYS.has(value) ||
+      /^(integer|unsigned)\d+$/.test(value) ||
+      value.startsWith('<class>.') ||
+      value.startsWith('<enum>.') ||
+      ['Nothing?', 'IntRange', '<function>'].includes(value)
+    );
+  const owner = kotlinIndexClass(expected, via);
+  if (!owner) return false;
+  if (value === 'Nothing?') return !nullable;
+  if (value.startsWith('<enum>.')) return value.slice(7) !== expected;
+  if (value.startsWith('<class>.')) {
+    const name = value.slice(8);
+    if (name === expected) return false;
+    return owner.type === 'Enum' || kotlinIndexClass(name, via)?.type === 'Enum';
+  }
+  return (
+    STANDARD_KEYS.has(value) ||
+    /^(integer|unsigned)\d+$/.test(value) ||
+    value === '<function>' ||
+    value === 'IntRange' ||
+    value.startsWith('<parameter>.')
+  );
+}
+
+function incompatibleMapKey(spelling: string, value: string, via: IndexRoute): boolean {
+  const match = /^(?:kotlin\.)?(\w+)(\?)?$/.exec(spelling.trim());
   const expected = match?.[1];
   if (!expected) return false;
-  if (!STANDARD_KEYS.has(expected)) {
-    let nominal = false;
-    via.hasDeclaration?.(expected, (claim) => {
-      nominal =
-        claim.bindings.length > 0 &&
-        claim.bindings.every(({ def }) => def.type === 'Class' || def.type === 'Enum');
-      return nominal;
-    });
-    return (
-      nominal &&
-      (STANDARD_KEYS.has(value) || /^(integer|unsigned)\d+$/.test(value) || value === '<function>')
-    );
-  }
+  if (!STANDARD_KEYS.has(expected)) return incompatibleNominalKey(expected, !!match[2], value, via);
   if (via.hasDeclaration?.(expected)) return false;
   if (value === 'Nothing?') return !match[2];
   const literal = /^(integer|unsigned)(\d+)$/.exec(value);
@@ -190,7 +215,9 @@ function incompatibleMapKey(
   }
   return (
     value === '<function>' ||
+    value.startsWith('<parameter>.') ||
     value.startsWith('<class>.') ||
+    value.startsWith('<enum>.') ||
     value === 'IntRange' ||
     value === '<overflow>' ||
     (STANDARD_KEYS.has(value) && expected !== value)
@@ -231,7 +258,12 @@ function incompatibleKotlinKey(
   // A matching extension operator get can add a key type even to kotlin.Array.
   const written = container.trim();
   const match = standardKotlinContainer(written, via);
-  if (!match) return false;
+  if (!match) {
+    if (via.hasDeclaration?.('get', maySupplyExtensionGet)) return false;
+    const parameter = declaredKotlinIndexKey(written, via);
+    const value = kotlinKeyValue(key.value, via);
+    return !!parameter && value !== undefined && incompatibleMapKey(parameter, value, via);
+  }
   if (match[2] === 'Pair' || match[2] === 'Triple') return true;
   const value = kotlinKeyValue(key.value, via);
   if (!value) return false;
@@ -240,13 +272,16 @@ function incompatibleKotlinKey(
     if (value.startsWith('integer')) return value === 'integer64';
     return (
       value.startsWith('unsigned') ||
+      value.startsWith('<parameter>.') ||
       value.startsWith('<class>.') ||
+      value.startsWith('<enum>.') ||
       value === '<overflow>' ||
       value === '<function>' ||
       NON_INT_KEYS.has(value)
     );
   }
-  return incompatibleMapKey(written.slice(match[0].length), value, via);
+  const expected = extractTemplateArguments(written)?.[0];
+  return expected !== undefined && incompatibleMapKey(expected, value, via);
 }
 
 export function kotlinElementType(type: string, via: ElementAccessRoute): string | undefined {

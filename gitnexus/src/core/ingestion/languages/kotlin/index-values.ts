@@ -92,11 +92,24 @@ function expressionFunction(node: SyntaxNode): SyntaxNode | undefined {
   }
 }
 
+function unboundedNames(fn: SyntaxNode): ReadonlySet<string> {
+  const names = new Set<string>();
+  if (named(fn, 'type_constraints')) return names;
+  for (const p of named(fn, 'type_parameters')?.namedChildren ?? []) {
+    const type = named(p, 'type_identifier');
+    if (type && !p.children.some((c) => c.type === ':')) names.add(type.text);
+  }
+  return names;
+}
+
 function parameters(fn: SyntaxNode): Map<string, string | undefined> {
   const out = new Map<string, string | undefined>();
+  const unbounded = unboundedNames(fn);
   for (const p of named(fn, 'function_value_parameters')?.namedChildren ?? []) {
     const id = named(p, 'simple_identifier');
-    if (id) out.set(canonicalName(id.text), named(p, 'user_type')?.text);
+    const type = named(p, 'user_type')?.text;
+    if (id)
+      out.set(canonicalName(id.text), type && unbounded.has(type) ? '<parameter>.' + type : type);
   }
   return out;
 }
@@ -107,6 +120,21 @@ function conversionResult(receiver: string | undefined, member: string): string 
   if (NUMERIC.has(target)) return '<conversion>.' + receiver + '.' + target;
 }
 
+function identifierValue(
+  identifier: string,
+  invocation: boolean,
+  values: Map<string, Value>,
+  params: Map<string, string | undefined>,
+): string | undefined {
+  const name = canonicalName(identifier);
+  if (params.has(name)) {
+    const type = params.get(name);
+    return !invocation && type?.startsWith('<parameter>.') ? type : undefined;
+  }
+  const fact = values.get(name);
+  return invocation ? fact?.result : fact?.constant;
+}
+
 function declaredExpression(
   node: SyntaxNode,
   values: Map<string, Value>,
@@ -115,10 +143,7 @@ function declaredExpression(
   const invocation = node.type === 'call_expression';
   const expr = invocation ? node.firstNamedChild : node;
   if (expr?.type === 'simple_identifier') {
-    const name = canonicalName(expr.text);
-    if (params.has(name)) return;
-    const fact = values.get(name);
-    return invocation ? fact?.result : fact?.constant;
+    return identifierValue(expr.text, invocation, values, params);
   }
   if (expr?.type !== 'navigation_expression') return;
   const owner = expr.firstNamedChild,
@@ -126,7 +151,7 @@ function declaredExpression(
   if (owner?.type !== 'simple_identifier' || name?.type !== 'simple_identifier') return;
   if (invocation) return conversionResult(params.get(owner.text), name.text);
   if (!params.has(owner.text) && values.get(owner.text)?.entries?.has(name.text))
-    return '<class>.' + owner.text;
+    return '<enum>.' + owner.text;
 }
 
 /** Collect immutable top-level facts once, using them only in an expression
