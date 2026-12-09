@@ -150,7 +150,7 @@ function addGoFileMethods(file: ParsedFile, prefix: string, all: Map<string, Set
       (ref) => ref.source === 'self',
     )?.rawName;
     if (!receiver) continue;
-    const key = prefix + receiver.replace(/^\*/, '').replace(/\[.*$/, '').trim();
+    const key = prefix + receiver.replace(/^\*/, '').split('[', 1)[0].trim();
     const names = all.get(key) ?? new Set<string>();
     names.add('*' + name);
     if (!receiver.startsWith('*')) names.add(name);
