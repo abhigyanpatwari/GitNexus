@@ -72,5 +72,12 @@ describe.skipIf(process.platform === 'win32')('listUntrackedPaths git resolution
     chmodSync(path.join(decoy, 'git'), 0o644);
     process.env.PATH = [decoy, ''].join(path.delimiter);
     expect(listUntrackedPaths(repo)).toBeNull();
+
+    const bin = tempDirs.dir();
+    symlinkSync(realGit(), path.join(bin, 'git'));
+    // Decoy first: null alone could mean exec of the decoy failed. A later
+    // valid entry must still resolve, which only happens if the decoy is skipped.
+    process.env.PATH = [decoy, '', bin].join(path.delimiter);
+    expect(listUntrackedPaths(repo)).toEqual(['extra.ts']);
   });
 });
