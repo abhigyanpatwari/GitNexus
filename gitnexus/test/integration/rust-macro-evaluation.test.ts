@@ -149,6 +149,11 @@ describe('Rust macro argument evaluation', () => {
     'loop_break_value',
     'loop_labeled',
     'loop_in_transcriber',
+    // rustc runs `counted` once: the inner break leaves the inner loop, a labeled
+    // break leaves the loop its label names.
+    'loop_inner_break_then_call',
+    'loop_labeled_break_leaves_outer',
+    'loop_labeled_break_inside_labeled',
   ])('%s evaluates the source call to counted', (caller) => {
     expect(edges.get(caller)).toContain('Function:src/main.rs:counted');
   });
@@ -204,6 +209,15 @@ describe('Rust macro argument evaluation', () => {
     'loop_while_false',
     'loop_closure_body',
     'loop_after_endless',
+    // The break belongs to a loop nested in the outer one, to a closure's or a nested
+    // fn's own loop, or to an async block's: the outer loop never completes (main asserts 0).
+    'loop_inner_break_stays_inside',
+    'loop_inner_labeled_break_stays_inside',
+    'loop_inner_while_break_stays_inside',
+    'loop_inner_for_break_stays_inside',
+    'loop_closure_break_stays_inside',
+    'loop_nested_fn_break_stays_inside',
+    'loop_async_break_stays_inside',
     // The path names a module item whose arm drops its argument.
     'via_self_dropped',
     'via_super_export_dropped',

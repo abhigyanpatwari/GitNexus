@@ -96,6 +96,36 @@ function breaksOwnLabel(block: SyntaxNode): boolean {
     .some((jump) => jump.namedChildren.some((child) => child.text === label.text));
 }
 
+// A `break` below one of these belongs to a loop of its own (a closure, a nested fn or an async
+// block is its own body), so it cannot leave a loop that surrounds them.
+const BREAK_BARRIERS = new Set([
+  'closure_expression',
+  'function_item',
+  'async_block',
+  'const_block',
+]);
+const LOOPS = new Set(['loop_expression', 'while_expression', 'for_expression']);
+
+const labelOf = (node: SyntaxNode): string | undefined =>
+  node.namedChildren.find((child) => child.type === 'label')?.text;
+
+/**
+ * Whether a `break` can leave the loop whose label is `label`: an unlabeled `break` leaves the
+ * innermost loop around it (`nested` once a loop of its own sits between), a labeled one the
+ * loop that carries the label. A macro call may hide a `break` in its tokens.
+ */
+function breaksOutOf(node: SyntaxNode, label: string | undefined, nested: boolean): boolean {
+  return node.namedChildren.some((child) => {
+    if (child.type === 'macro_invocation') return true;
+    if (BREAK_BARRIERS.has(child.type)) return false;
+    if (child.type === 'break_expression') {
+      const target = labelOf(child);
+      if (target === undefined ? !nested : target === label) return true;
+    }
+    return breaksOutOf(child, label, nested || LOOPS.has(child.type));
+  });
+}
+
 /** An unconditional return, break or continue prevents evaluation of later expressions in the same sequence. */
 function exitsExpression(node: SyntaxNode | null): boolean {
   if (!node) return false;
@@ -107,10 +137,10 @@ function exitsExpression(node: SyntaxNode | null): boolean {
     case 'block':
       return node.namedChildren.some(exitsExpression) && !breaksOwnLabel(node);
     case 'loop_expression':
-      // Without a `break` a `loop` never completes (it diverges, or a return leaves
-      // the function), so nothing after it in the sequence runs. A macro call inside
-      // may hide a `break` in its tokens, so it keeps the code after the loop reachable.
-      return node.descendantsOfType(['break_expression', 'macro_invocation']).length === 0;
+      // Without a `break` that leaves it a `loop` never completes (it diverges, or a
+      // return leaves the function), so nothing after it in the sequence runs. A
+      // `break` in a loop nested in it, or labeled for another loop, leaves that one.
+      return !breaksOutOf(node, labelOf(node), false);
     case 'expression_statement':
     case 'parenthesized_expression':
     case 'else_clause':

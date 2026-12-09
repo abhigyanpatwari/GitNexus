@@ -95,6 +95,10 @@ describe('Rust calls in macro arguments', () => {
     ['wrap!(loop { helper(); break; });', ['helper()']],
     ['wrap!({ loop { helper(); break; } after() });', ['after()', 'helper()']],
     ['wrap!({ loop { stop!(); } helper() });', ['helper()']],
+    // rustc: a labeled break leaves the loop its label names, an unlabeled one the loop around it.
+    ["wrap!({ 'outer: loop { loop { break 'outer; } } after() });", ['after()']],
+    ["wrap!({ 'a: loop { 'b: loop { break 'a; } } after() });", ['after()']],
+    ['wrap!({ loop { loop { break; } helper(); break; } });', ['helper()']],
     ['let v = wrap!(loop { break helper(); });', ['helper()']],
     ['wrap!(for helper() in items() {});', ['items()']],
     ['wrap!(helper().await);', ['helper()']],
@@ -128,6 +132,34 @@ describe('Rust calls in macro arguments', () => {
     ['a call after a break inside a loop body', 'wrap!(loop { break; helper(); });'],
     ['a loop body behind a literal false condition', 'wrap!(while false { helper(); });'],
     ['a call after a loop that has no break', 'wrap!({ loop { return; } helper() });'],
+    [
+      'a call after a loop whose only break leaves a loop nested in it',
+      'wrap!({ loop { loop { break; } return; } helper() });',
+    ],
+    [
+      'a call after a loop whose only break is labeled for a nested loop',
+      "wrap!({ 'a: loop { 'b: loop { break 'b; } return; } helper() });",
+    ],
+    [
+      'a call after a loop whose only break leaves a while nested in it',
+      'wrap!({ loop { while true { break; } return; } helper() });',
+    ],
+    [
+      'a call after a loop whose only break leaves a for nested in it',
+      'wrap!({ loop { for _ in 0..2 { break; } return; } helper() });',
+    ],
+    [
+      'a call after a loop whose only break sits in a closure body',
+      'wrap!({ loop { let f = || { loop { break; } }; return; } helper() });',
+    ],
+    [
+      'a call after a loop whose only break sits in a nested fn body',
+      'wrap!({ loop { fn inner() { loop { break; } } return; } helper() });',
+    ],
+    [
+      'a call after a loop whose only break sits in an async block',
+      'wrap!({ loop { let f = async { loop { break; } }; return; } helper() });',
+    ],
     ['a closure created in a loop body', 'wrap!(loop { let f = || helper(); break; });'],
     ['a call after continue', 'loop { wrap!({ continue; helper() }); }'],
     ['a macro_rules body', 'macro_rules! m { () => { helper() }; }'],

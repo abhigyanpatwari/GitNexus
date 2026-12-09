@@ -198,6 +198,18 @@ fn loop_after_break() { forward!(loop { break; counted(); }) } // 0
 fn loop_while_false() { forward!(while false { counted(); }) } // 0
 fn loop_closure_body() { forward!(loop { let _f = || counted(); break; }) } // 0
 fn loop_after_endless() { forward!({ loop { return; } counted(); }) } // 0
+// A `break` leaves the innermost loop it sits in, or the loop its label names. A closure or a
+// nested fn is not part of the loop around it: a `break` there would belong to a loop of its own.
+fn loop_inner_break_then_call() { forward!(loop { loop { break; } counted(); break; }) } // 1
+fn loop_labeled_break_leaves_outer() { forward!({ 'outer: loop { loop { break 'outer; } } counted(); }) } // 1
+fn loop_labeled_break_inside_labeled() { forward!({ 'a: loop { 'b: loop { break 'a; } } counted(); }) } // 1
+fn loop_inner_break_stays_inside() { forward!({ loop { loop { break; } return; } counted(); }) } // 0
+fn loop_inner_labeled_break_stays_inside() { forward!({ 'a: loop { 'b: loop { break 'b; } return; } counted(); }) } // 0
+fn loop_inner_while_break_stays_inside() { forward!({ loop { while true { break; } return; } counted(); }) } // 0
+fn loop_inner_for_break_stays_inside() { forward!({ loop { for _ in 0..2 { break; } return; } counted(); }) } // 0
+fn loop_closure_break_stays_inside() { forward!({ loop { let _f = || { loop { break; } }; return; } counted(); }) } // 0
+fn loop_nested_fn_break_stays_inside() { forward!({ loop { fn inner() { loop { break; } } inner(); return; } counted(); }) } // 0
+fn loop_async_break_stays_inside() { forward!({ loop { let _f = async { loop { break; } }; return; } counted(); }) } // 0
 
 // A path names the macro the written module path reaches, not the last segment.
 // Both `pick` macros below are module items; only one evaluates its argument.
@@ -283,6 +295,11 @@ fn main() {
         [2, 1, 0, 2, 1, 2, 1, 1, 1, 1, 2]
     );
     assert_eq!([runs(loop_after_break), runs(loop_while_false), runs(loop_closure_body), runs(loop_after_endless)], [0; 4]);
+    assert_eq!([runs(loop_inner_break_then_call), runs(loop_labeled_break_leaves_outer), runs(loop_labeled_break_inside_labeled)], [1; 3]);
+    assert_eq!(
+        [runs(loop_inner_break_stays_inside), runs(loop_inner_labeled_break_stays_inside), runs(loop_inner_while_break_stays_inside), runs(loop_inner_for_break_stays_inside), runs(loop_closure_break_stays_inside), runs(loop_nested_fn_break_stays_inside), runs(loop_async_break_stays_inside)],
+        [0; 7]
+    );
     assert_eq!([paths::via_self(), paths::via_super_export(), paths::inner::via_super_module(), paths::inner::via_super_super_export()], [7; 4]);
     assert_eq!([paths::via_self_dropped(), paths::via_super_export_dropped()], [0; 2]);
     assert_eq!([qualified_module(), qualified_self_export(), qualified_same_name_evaluating()], [7; 3]);
