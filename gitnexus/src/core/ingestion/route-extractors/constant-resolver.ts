@@ -92,7 +92,7 @@ export function normalizePosix(path: string): string {
   for (const seg of path.split('/')) {
     if (seg === '' || seg === '.') continue;
     if (seg === '..') {
-      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
+      if (out.length > 0 && out.at(-1) !== '..') out.pop();
       else out.push('..');
     } else {
       out.push(seg);
