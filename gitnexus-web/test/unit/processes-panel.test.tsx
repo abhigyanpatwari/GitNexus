@@ -104,4 +104,26 @@ describe('ProcessesPanel Cypher queries', () => {
       expect(query).toContain("AND to.id IN ['Function:src/auth.ts:verify']");
     }
   });
+
+  it('clears cached process steps and focus when graph changes', async () => {
+    const originalGraph = appState.graph;
+    try {
+      const { rerender } = render(<ProcessesPanel />);
+
+      fireEvent.click(screen.getByTestId('process-highlight-button'));
+      await waitFor(() => {
+        expect(runQuery).toHaveBeenCalledTimes(1);
+      });
+
+      appState.graph = { ...originalGraph, nodes: [...originalGraph.nodes] };
+      rerender(<ProcessesPanel />);
+
+      fireEvent.click(screen.getByTestId('process-highlight-button'));
+      await waitFor(() => {
+        expect(runQuery).toHaveBeenCalledTimes(2);
+      });
+    } finally {
+      appState.graph = originalGraph;
+    }
+  });
 });

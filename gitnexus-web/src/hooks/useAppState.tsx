@@ -194,6 +194,7 @@ interface AppState {
   setAvailableRepos: (repos: BackendRepo[]) => void;
   switchRepo: (repoName: string) => Promise<void>;
   setCurrentRepo: (repoName: string | undefined) => void;
+  resetRepoState: () => void;
   /** Download the full graph for the current repo after a chat-only connect (#2178). */
   loadGraphAnyway: () => Promise<void>;
 
@@ -1248,6 +1249,41 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     setIsChatLoading(false);
   }, []);
 
+  const clearGraphSessionState = useCallback(() => {
+    setHighlightedNodeIds(new Set());
+    clearAIToolHighlights();
+    clearAICitationHighlights();
+    clearBlastRadius();
+    clearAnimations();
+    setSelectedNode(null);
+    setQueryResult(null);
+    setCodeReferences([]);
+    setCodePanelOpen(false);
+    setCodeReferenceFocus(null);
+    setGraphMode('full');
+    setChatOnlyNodeCount(null);
+  }, [
+    setHighlightedNodeIds,
+    clearAIToolHighlights,
+    clearAICitationHighlights,
+    clearBlastRadius,
+    clearAnimations,
+    setSelectedNode,
+    setQueryResult,
+    setCodeReferences,
+    setCodePanelOpen,
+    setCodeReferenceFocus,
+    setGraphMode,
+    setChatOnlyNodeCount,
+  ]);
+
+  const resetRepoState = useCallback(() => {
+    clearGraphSessionState();
+    clearChat();
+    agentRef.current = null;
+    setIsAgentReady(false);
+  }, [clearGraphSessionState, clearChat]);
+
   // Switch to a different repo on the connected server
   const switchRepo = useCallback(
     async (repoName: string) => {
@@ -1265,22 +1301,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       setViewMode('loading');
       setIsAgentReady(false);
 
-      // Clear stale graph state from previous repo (highlights, selections, blast radius)
-      // Without this, sigma reducers dim ALL nodes/edges because old node IDs don't match
-      setHighlightedNodeIds(new Set());
-      clearAIToolHighlights();
-      clearAICitationHighlights();
-      clearBlastRadius();
-      setSelectedNode(null);
-      setQueryResult(null);
-      setCodeReferences([]);
-      setCodePanelOpen(false);
-      setCodeReferenceFocus(null);
-      // Reset graph-load mode up front so a FAILED switch can't leave the
-      // previous repo's stale chat-only overlay showing (#2178). The success
-      // path re-derives the mode from the connect result below.
-      setGraphMode('full');
-      setChatOnlyNodeCount(null);
+      // Clear stale graph state before switching so sigma does not dim all nodes
+      clearGraphSessionState();
 
       let connectedRepo: BackendRepo | undefined;
       // Bare declarations: both are always assigned on the success path before
@@ -1385,7 +1407,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       // Reset the agent and clear chat history so the AI starts fresh for the new repo
       agentRef.current = null;
       setIsAgentReady(false);
-      setChatMessages([]);
+      clearChat();
 
       // Re-initialize agent with the new repo's graph context
       try {
@@ -1415,16 +1437,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       setChatOnlyNodeCount,
       initializeAgent,
       startEmbeddingsWithFallback,
-      setHighlightedNodeIds,
-      clearAIToolHighlights,
-      clearAICitationHighlights,
-      clearBlastRadius,
-      setSelectedNode,
-      setQueryResult,
-      setCodeReferences,
-      setCodePanelOpen,
-      setCodeReferenceFocus,
-      setChatMessages,
+      clearGraphSessionState,
+      clearChat,
       setCurrentRepo,
     ],
   );
@@ -1624,6 +1638,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     setAvailableRepos,
     switchRepo,
     setCurrentRepo,
+    resetRepoState,
     loadGraphAnyway,
     runQuery,
     isDatabaseReady,
