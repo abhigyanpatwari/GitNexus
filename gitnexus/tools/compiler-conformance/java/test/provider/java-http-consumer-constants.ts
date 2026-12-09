@@ -457,6 +457,114 @@ const BRANCH_LOCAL_ROWS: NameRow[] = [
   },
 ];
 
+// A local declared in any block is in scope from its declarator to the end of that block (JLS
+// 6.4), whatever form the block takes: a bare block, a labeled block, a `synchronized` block, a
+// `switch` rule block or group, an anonymous class body. A use after the block names the field,
+// and a lambda body is a block of its own. The rows below put the block local and the field under
+// one name; javac 21 ran each form with a `RestTemplate.getForObject` that prints its argument:
+// the use inside the block printed the local's URL, the use after it the field's URL. The
+// extractor keeps one value per name for a method, so a name read outside its block is refused
+// (never the local's URL for the field); a name read in its block only is linked.
+interface BlockForm {
+  name: string;
+  open: string;
+  close: string;
+  /** A lambda body keeps its locals out of the method's map: the field is read after it. */
+  isLambdaBody: boolean;
+}
+
+const BLOCK_FORMS: BlockForm[] = [
+  { name: 'a bare block', open: '{', close: '}', isLambdaBody: false },
+  { name: 'a labeled block', open: 'lbl: {', close: '}', isLambdaBody: false },
+  { name: 'a synchronized block', open: 'synchronized (this) {', close: '}', isLambdaBody: false },
+  {
+    name: 'a switch rule block',
+    open: 'switch (1) { default -> {',
+    close: '} }',
+    isLambdaBody: false,
+  },
+  {
+    name: 'a switch group block',
+    open: 'switch (1) { case 1: {',
+    close: '} }',
+    isLambdaBody: false,
+  },
+  { name: 'a lambda body', open: 'Runnable r = () -> {', close: '}; r.run();', isLambdaBody: true },
+];
+
+const FIELD_ID = 'http::GET::/api/field';
+const readUrl = (name: string): string => `restTemplate.getForObject(${name}, String.class);`;
+
+const BLOCK_LOCAL_ROWS: NameRow[] = BLOCK_FORMS.flatMap((form): NameRow[] => [
+  {
+    name: `a local of ${form.name} gives its URL in the block`,
+    members: BRANCH_MEMBERS,
+    body: `${form.open} String own = BASE + "/block"; ${readUrl('own')} ${form.close}`,
+    expected: form.isLambdaBody ? [] : ['http::GET::/api/block'],
+    sent: ['/api/block'],
+  },
+  {
+    name: `a local of ${form.name} does not give its URL to the field of that name after it`,
+    members: BRANCH_MEMBERS,
+    body: `${form.open} String url = BASE + "/block"; ${form.close} ${readUrl('url')}`,
+    expected: form.isLambdaBody ? [FIELD_ID] : [],
+    sent: ['/api/field'],
+  },
+  {
+    name: `a name read in ${form.name} and after it gives no URL`,
+    members: BRANCH_MEMBERS,
+    body: `${form.open} String url = BASE + "/block"; ${readUrl('url')} ${form.close} ${readUrl('url')}`,
+    expected: form.isLambdaBody ? [FIELD_ID] : [],
+    sent: ['/api/block', '/api/field'],
+  },
+]);
+
+const BLOCK_NAME_ROWS: NameRow[] = [
+  ...BLOCK_LOCAL_ROWS,
+  {
+    name: 'a URI local of a bare block does not give its URL to the URI field after it',
+    members: 'static final String BASE = "/api"; URI url = URI.create(BASE + "/field");',
+    body: `{ URI url = URI.create(BASE + "/block"); } ${readUrl('url')}`,
+    expected: [],
+    sent: ['/api/field'],
+  },
+  {
+    name: 'a name declared again in a second block gives no URL',
+    members: BRANCH_MEMBERS,
+    body: `{ String url = BASE + "/one"; ${readUrl('url')} } { String url = BASE + "/two"; ${readUrl('url')} } ${readUrl('url')}`,
+    expected: [],
+    sent: ['/api/one', '/api/two', '/api/field'],
+  },
+  {
+    name: 'a local of a block in a constructor does not give its URL to the field of that name after it',
+    members: `${BRANCH_MEMBERS} Row(RestTemplate restTemplate) { { String url = BASE + "/block"; } ${readUrl('url')} }`,
+    body: '',
+    expected: [],
+    sent: ['/api/field'],
+  },
+  {
+    name: 'a try-with-resources variable out of scope does not hide the field',
+    members: BRANCH_MEMBERS,
+    body: `try (java.io.StringReader url = new java.io.StringReader("x")) { } ${readUrl('url')}`,
+    expected: [FIELD_ID],
+    sent: ['/api/field'],
+  },
+  {
+    name: 'a catch parameter out of scope does not hide the field',
+    members: BRANCH_MEMBERS,
+    body: `try { } catch (RuntimeException url) { } ${readUrl('url')}`,
+    expected: [FIELD_ID],
+    sent: ['/api/field'],
+  },
+  {
+    name: 'a field of an anonymous class does not give its URL to the field of that name after it',
+    members: BRANCH_MEMBERS,
+    body: `new Object() { String url = BASE + "/anon"; }; ${readUrl('url')}`,
+    expected: [],
+    sent: ['/api/field'],
+  },
+];
+
 // `this` names the instance of the innermost enclosing class body (JLS 15.8.3): an anonymous class,
 // a local or member class, record or enum, and an enum constant body each have their own, while a
 // lambda body and the arguments of an anonymous class creation have the enclosing one. `Row.this.x`
@@ -736,6 +844,7 @@ const NAME_ROWS: NameRow[] = [
   ...FIELD_WRITE_ROWS,
   ...NESTED_WRITE_ROWS,
   ...BRANCH_LOCAL_ROWS,
+  ...BLOCK_NAME_ROWS,
 ];
 
 describe('Java HTTP consumer names follow the scope rules of the language (#1870)', () => {
@@ -755,7 +864,8 @@ describe('Java HTTP consumer names follow the scope rules of the language (#1870
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
       fs.writeFileSync(
         path.join(dir, 'src/Row.java'),
-        `import org.springframework.web.client.RestTemplate;
+        `import java.net.URI;
+import org.springframework.web.client.RestTemplate;
 
 class Row {
   ${row.members ?? ''}

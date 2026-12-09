@@ -1117,8 +1117,8 @@ function isConfinedToBlock(
 /**
  * Collect statically-resolvable `String`, `URI`, `HttpUrl`, and `var` local/field
  * variable values inside a method/constructor/class scope. Reassignments, shadowed
- * parameters/locals, and a name declared inside a branch or loop that is also used
- * outside that block are poisoned so dynamic or overridden values never emit stale
+ * parameters/locals, and a name declared inside a branch, loop or other nested block that is
+ * also used outside that block are poisoned so dynamic or overridden values never emit stale
  * routes. A request built under a condition still has the URL its declaration gives.
  */
 export function collectScopeUriVars(
@@ -1145,6 +1145,12 @@ export function collectScopeUriVars(
     n.type === 'try_statement' ||
     n.type === 'catch_clause';
 
+  // Any other block of the scope, a bare, labeled or `synchronized` block or an anonymous class
+  // body, ends the scope of what it declares (JLS 6.4) just as a branch does.
+  const isNestedBody = (n: Parser.SyntaxNode): boolean =>
+    (n.type === 'block' || n.type === 'constructor_body' || n.type === 'class_body') &&
+    n.parent?.id !== scopeNode.id;
+
   function poison(name: string | undefined): void {
     if (!name) return;
     poisoned.add(name);
@@ -1153,8 +1159,8 @@ export function collectScopeUriVars(
   }
 
   let identifiers: Map<string, Parser.SyntaxNode[]> | undefined;
-  // A declaration outside every branch is read by name over the whole scope; one inside a branch
-  // only where the name is used nowhere else.
+  // A declaration outside every branch or nested block is read by name over the whole scope; one
+  // inside only where the name is used nowhere else.
   const usable = (
     declaration: Parser.SyntaxNode,
     declarator: Parser.SyntaxNode,
@@ -1189,7 +1195,7 @@ export function collectScopeUriVars(
 
   const visit = (node: Parser.SyntaxNode, inBranch: boolean): void => {
     if (node.id !== scopeNode.id && isUriScopeBoundary(node)) return;
-    const nextInBranch = inBranch || isControlFlowBranch(node);
+    const nextInBranch = inBranch || isControlFlowBranch(node) || isNestedBody(node);
     if (node.type === 'formal_parameter') poison(node.childForFieldName('name')?.text);
     if (node.type === 'field_declaration' || node.type === 'local_variable_declaration') {
       recordDeclaration(node, nextInBranch);
