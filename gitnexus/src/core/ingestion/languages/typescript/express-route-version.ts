@@ -20,16 +20,18 @@ function compare(a: Version, b: Version): number {
 /**
  * The leading numeric parts of a partial version: `4` -> [4], `4.x` -> [4], `*` -> [].
  * A prerelease or build tag, a dist-tag, a URL or any other spelling is `null` (not understood).
+ * So is a number after a wildcard (`4.x.1`), which npm refuses, unless `ignoresAfterWildcard`:
+ * under `^` and `~` and in a hyphen range npm drops everything after the wildcard instead.
  */
-function parsePartial(text: string): number[] | null {
+function parsePartial(text: string, ignoresAfterWildcard: boolean): number[] | null {
   const match = PARTIAL.exec(text.trim() || '*');
   if (!match) return null;
-  const parts: number[] = [];
-  for (const part of match.slice(1)) {
-    if (part === undefined || !/^\d/.test(part)) break;
-    parts.push(Number(part));
-  }
-  return parts;
+  const written = match.slice(1).filter((part) => part !== undefined);
+  const isNumber = (part: string) => /^\d/.test(part);
+  const wildcard = written.findIndex((part) => !isNumber(part));
+  if (wildcard < 0) return written.map((part) => Number(part));
+  if (!ignoresAfterWildcard && written.slice(wildcard).some((part) => isNumber(part))) return null;
+  return written.slice(0, wildcard).map((part) => Number(part));
 }
 
 const fill = (p: number[]): Version => [p[0] ?? 0, p[1] ?? 0, p[2] ?? 0];
@@ -71,12 +73,12 @@ function setRangeInterval(set: string): Interval | null {
     // `> = 4` stays two tokens and is refused, as npm refuses it.
     .replace(/(<=|>=|~>|[<>=~^])\s+(?=[v\dxX*])/g, '$1')
     .split(/\s+/);
-  const comparators =
-    tokens.length === 3 && tokens[1] === '-' ? [`>=${tokens[0]}`, `<=${tokens[2]}`] : tokens;
+  const hyphen = tokens.length === 3 && tokens[1] === '-';
+  const comparators = hyphen ? [`>=${tokens[0]}`, `<=${tokens[2]}`] : tokens;
   let range: Interval = { lo: ZERO, hi: UNBOUNDED };
   for (const comparator of comparators) {
     const [, op = '', version = ''] = COMPARATOR.exec(comparator) ?? [];
-    const parts = op && !version.trim() ? null : parsePartial(version);
+    const parts = op && !version.trim() ? null : parsePartial(version, hyphen || /^[~^]/.test(op));
     if (!parts) return null;
     const next = comparatorInterval(op, parts);
     range = {
