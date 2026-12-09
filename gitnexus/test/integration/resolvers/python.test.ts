@@ -3420,6 +3420,56 @@ def probe_named(x: Union[A, B]): return x.go()
   });
 });
 
+// python3.13: `self.s.step()` runs whatever object `s` holds, but the union is read from
+// the annotation of the stored field, and that annotation is evaluated where it is written.
+// `typing.Union[A, B]` written before a `typing.Union = tuple` write evaluates to
+// `typing.Union[A, B]`; written after it, to `tuple[A, B]`. A stored field carries the
+// position of its annotation, as a parameter does. Covers the three places a field
+// annotation sits: a constructor parameter, a class body, and a named import of the constructor.
+describe('Python union receiver on a stored field and a rebinding of the constructor', () => {
+  const HEAD = `import typing\nfrom typing import Union\nfrom servers import A, B\n`;
+  const PARAM = `class Holder:
+    def __init__(self, s: typing.Union[A, B]): self.s = s
+    def go(self): return self.s.step()
+`;
+  const BODY = `class Holder:
+    s: typing.Union[A, B]
+    def __init__(self, s): self.s = s
+    def go(self): return self.s.step()
+`;
+  const NAMED = `class Holder:
+    def __init__(self, s: Union[A, B]): self.s = s
+    def go(self): return self.s.step()
+`;
+  const run = useFixture('python-union-stored-field-position', {
+    'servers.py': `class Base:\n    def step(self): return 1\nclass A(Base): pass\nclass B(Base): pass\n`,
+    'param_after.py': `${HEAD}${PARAM}\ntyping.Union = tuple\n`,
+    'param_before.py': `${HEAD}typing.Union = tuple\n\n${PARAM}`,
+    'body_after.py': `${HEAD}${BODY}\ntyping.Union = tuple\n`,
+    'body_before.py': `${HEAD}typing.Union = tuple\n\n${BODY}`,
+    'named_after.py': `${HEAD}${NAMED}\nUnion = tuple\n`,
+    'named_before.py': `${HEAD}Union = tuple\n\n${NAMED}`,
+  });
+  const targets = (file: string): string[] =>
+    getRelationships(run(), 'CALLS')
+      .filter((c) => c.source === 'go' && c.rel.sourceId.includes(file))
+      .map((c) => c.rel.targetId);
+
+  it.each(['param_after.py', 'body_after.py', 'named_after.py'])(
+    'keeps the union of a field annotated before the rebinding in %s',
+    (file) => {
+      expect(targets(file)).toEqual(['Method:servers.py:Base.step#0']);
+    },
+  );
+
+  it.each(['param_before.py', 'body_before.py', 'named_before.py'])(
+    'declines the union of a field annotated after the rebinding in %s',
+    (file) => {
+      expect(targets(file)).toEqual([]);
+    },
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Nullable receiver: user: User | None = find_user(); user.save()
 // Python 3.10+ union syntax — stripNullable unwraps `User | None` → `User`

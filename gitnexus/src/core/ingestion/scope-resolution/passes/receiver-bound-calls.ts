@@ -1169,7 +1169,11 @@ function emitReceiverBoundCallsInPass(
       return undefined;
     }
     const def = unionOwnerAt(
-      { rawName: position.declaredType, declaredAtScope: position.declaredAtScope },
+      {
+        rawName: position.declaredType,
+        declaredAtScope: position.declaredAtScope,
+        lookupPosition: position.lookupPosition,
+      },
       callerFile,
       site,
       memberName,
