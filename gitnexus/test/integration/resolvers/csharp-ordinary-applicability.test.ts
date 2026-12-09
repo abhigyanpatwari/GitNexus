@@ -399,3 +399,43 @@ describe('C# lexical type arguments and receiver constraints', () => {
     },
   );
 });
+
+describe('C# members of a receiver with a class constraint', () => {
+  const valid = useFixture('csharp-valid-receiver-constraint', {
+    'Types.cs': fixture('ReceiverConstraint'),
+    'Calls.cs': fixture('ReceiverConstraintAccepted'),
+  });
+  const invalid = useFixture('csharp-invalid-receiver-constraint', {
+    'Types.cs': fixture('ReceiverConstraint'),
+    'Calls.cs': fixture('ReceiverConstraintRejected'),
+  });
+  function expectConstraintRefusal(caller: string, name: string) {
+    const result = invalid();
+    expect(getRelationships(result, 'CALLS').filter((edge) => edge.source === caller)).toEqual([]);
+    expect(result.resolutionOutcomes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'suppressed',
+          name,
+          detail: 'csharp-constructed-type-constraint',
+          callerId: expect.stringContaining('.' + caller + '#'),
+        }),
+      ]),
+    );
+  }
+  it.each([
+    ['Zero', 'Zero', 'Method:Types.cs:Store.Zero#0'],
+    ['Pair', 'Pair', 'Method:Types.cs:Store.Pair#2'],
+    ['Infer', 'Infer', 'Method:Types.cs:Store.Infer#1'],
+    ['Select', 'Select', 'Method:Types.cs:Store.Select#1~int'],
+    ['Field', 'Field', 'Property:Types.cs:Store.Field'],
+    ['OwnField', 'Zero', 'Method:Types.cs:Store.Zero#0'],
+  ])('%s checks the receiver before member selection', (caller, name, target) => {
+    const calls = getRelationships(valid(), 'CALLS').filter((edge) => edge.source === caller);
+    expect(calls.map((edge) => edge.rel.targetId)).toEqual([target]);
+    expectConstraintRefusal(caller, name);
+  });
+  it('rejects an extension invocation on the invalid receiver', () => {
+    expectConstraintRefusal('Extension', 'Ext');
+  });
+});

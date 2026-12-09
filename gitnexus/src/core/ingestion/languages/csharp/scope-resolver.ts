@@ -51,6 +51,7 @@ import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resol
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
 import { populateCsharpArgumentTypes } from './member-arguments.js';
+import { rejectConstructedTypeConstraint } from './constructed-member.js';
 import { populateCsharpConversionShapes } from './conversion-shapes.js';
 import { markNativeIntegerParameters } from './native-integers.js';
 import {
@@ -187,7 +188,9 @@ const csharpScopeResolver: ScopeResolver = {
   // `WithTax(this Order order, decimal rate)` in an imported static class when
   // `Order` declares no applicable member of that name. See
   // `extension-methods.ts` for the lookup rules.
-  resolveReceiverMember: resolveCsharpExtensionMember,
+  resolveReceiverMember: (owner, name, site, scopes, model) =>
+    rejectConstructedTypeConstraint(owner, site, scopes) ??
+    resolveCsharpExtensionMember(owner, name, site, scopes, model),
   resolveUnqualifiedCall: rejectCsharpUnqualifiedArguments,
   selectReceiverTypeOwner: selectCsharpExtensionReceiver,
   // Also run it for compound receivers (`cart.Current.WithTax(..)`,

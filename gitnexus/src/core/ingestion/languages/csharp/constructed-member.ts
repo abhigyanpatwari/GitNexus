@@ -1,5 +1,6 @@
 import type { ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import {
   findEnclosingClassDef,
   findReceiverTypeBinding,
@@ -135,6 +136,21 @@ function receiverConstraints(receiver: ConstructedReceiver, scopes: ScopeResolut
   );
   if (fits.includes('no')) return 'no';
   return fits.includes('unknown') ? 'unknown' : 'yes';
+}
+
+/** A failed type constraint invalidates the receiver before overload, delegate
+ * or extension lookup, including calls with no arguments. */
+export function rejectConstructedTypeConstraint(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): ReceiverMemberResolution | undefined {
+  const receiver = constructedMemberReceiver(owner, site, scopes);
+  if (!receiver?.parts.some((part) => invocationFacts(part, scopes)?.constraints?.length))
+    return undefined;
+  return receiverConstraints(receiver, scopes) === 'no'
+    ? { kind: 'inapplicable', detail: 'csharp-constructed-type-constraint', candidateIds: [] }
+    : undefined;
 }
 
 function nominalInputFit(
