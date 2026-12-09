@@ -183,6 +183,15 @@ function unwrappedBinding(collection: string): LexicalType {
   return patternType(optional && !optional.optionalHead ? optional.wrapped : '?');
 }
 
+/** The initializer that a capture-list item, or the owner's own pattern, assigns to
+ * `identifier`; undefined when the identifier is bound some other way. */
+function assignedValue(identifier: SyntaxNode, owner: SyntaxNode): SyntaxNode | null | undefined {
+  const parent = identifier.parent;
+  const capture = parent?.type === 'capture_list_item';
+  if (!capture && owner.childForFieldName('name')?.id !== parent?.id) return undefined;
+  return (capture ? parent : owner).childForFieldName('value');
+}
+
 /** A direct assignment follows its initializer through enclosing scopes. A copy of
  * the parameter's own name (`let xs = xs`) takes the type of whatever `xs` the
  * initializer sees; when that is a nearer binding, the copy inherits it. */
@@ -199,16 +208,13 @@ function bindingValue(
     const annotation = parent.childrenForFieldName('name')[1];
     if (annotation) return patternType(annotation.text);
   }
-  const capture = parent?.type === 'capture_list_item';
-  if (capture || owner.childForFieldName('name')?.id === parent?.id) {
-    const value = (capture ? parent : owner).childForFieldName('value');
-    if (value?.type === 'simple_identifier' && value.text === identifier.text) {
-      return seesParameter(owner, body, identifier.text, false)
-        ? patternType(collectionType)
-        : undefined;
-    }
-    if (value) return initializerBinding(identifier, value);
+  const value = assignedValue(identifier, owner);
+  if (value?.type === 'simple_identifier' && value.text === identifier.text) {
+    return seesParameter(owner, body, identifier.text, false)
+      ? patternType(collectionType)
+      : undefined;
   }
+  if (value) return initializerBinding(identifier, value);
   if (conditionInitializer(identifier)) {
     return patternType(conditionBindingType(identifier)?.text ?? '?');
   }
