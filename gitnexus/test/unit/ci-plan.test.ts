@@ -299,6 +299,23 @@ describe('release reuse', () => {
     );
   });
 
+  it('reuses the ABI lane when PR jobs use the pinned macos-26 check name (#2483)', async () => {
+    mkdirSync(path.join(cwd, 'gitnexus', 'src', 'core', 'tree-sitter'), { recursive: true });
+    writeFileSync(path.join(cwd, 'gitnexus', 'src', 'core', 'tree-sitter', 'loader.ts'), '');
+    git('add', 'gitnexus');
+    git('commit', '-qm', 'touch tree-sitter', '--no-gpg-sign');
+    const api = fixture();
+    const abiJobs = jobsFor('ci-tests')['abi-assert'].strategy!.matrix!.os!.map(
+      (os) => `tests / tree-sitter ABI (${os})`,
+    );
+    expect(abiJobs).toContain('tests / tree-sitter ABI (macos-26)');
+    expect(abiJobs).not.toContain('tests / tree-sitter ABI (macos-latest)');
+    api.jobs.push(...abiJobs.map((name) => ({ name, conclusion: 'success' as const })));
+    const result = await api.select();
+    expect(result.reused).toContain('abi');
+    expect(result.run.abi).toBe(false);
+  });
+
   type Fixture = ReturnType<typeof fixture>;
 
   it('reruns after a newer failure on the same tested merge', async () => {

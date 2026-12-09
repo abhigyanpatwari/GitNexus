@@ -840,7 +840,7 @@ describe('wikiCommand --retries validation', () => {
   );
 });
 
-describe('wikiCommand --timeout mapping', () => {
+describe('wikiCommand option mapping and validation', () => {
   const originalExitCode = process.exitCode;
 
   beforeEach(() => {
@@ -861,6 +861,7 @@ describe('wikiCommand --timeout mapping', () => {
 
   async function loadWikiCommandHarness() {
     let capturedConfig: Record<string, unknown> | undefined;
+    let capturedOptions: Record<string, unknown> | undefined;
     const resolveLLMConfig = vi.fn().mockImplementation((overrides = {}) =>
       Promise.resolve({
         apiKey: 'sk-test',
@@ -874,8 +875,9 @@ describe('wikiCommand --timeout mapping', () => {
     );
     const generatorCtor = vi
       .fn()
-      .mockImplementation(function (_repoPath, _storagePath, _lbugPath, config) {
+      .mockImplementation(function (_repoPath, _storagePath, _lbugPath, config, options) {
         capturedConfig = config;
+        capturedOptions = options;
         return {
           run: vi.fn().mockResolvedValue({ mode: 'up-to-date', pagesGenerated: 0 }),
         };
@@ -929,6 +931,7 @@ describe('wikiCommand --timeout mapping', () => {
       generatorCtor,
       consoleSpy,
       getCapturedConfig: () => capturedConfig,
+      getCapturedOptions: () => capturedOptions,
       resolveLLMConfig,
     };
   }
@@ -960,6 +963,31 @@ describe('wikiCommand --timeout mapping', () => {
     expect(harness.getCapturedConfig()?.maxAttempts).toBe(5);
   });
 
+  it.each(['0', '-1', 'abc', '2x', '1.5'])(
+    'rejects invalid --concurrency value %s before starting generation',
+    async (concurrency) => {
+      const harness = await loadWikiCommandHarness();
+
+      await harness.wikiCommand('/tmp/repo', { concurrency });
+
+      expect(process.exitCode).toBe(1);
+      expect(harness.generatorCtor).not.toHaveBeenCalled();
+      expect(harness.resolveLLMConfig).not.toHaveBeenCalled();
+      expect(harness.consoleSpy).toHaveBeenCalledWith(
+        '  Error: --concurrency must be a positive integer\n',
+      );
+    },
+  );
+
+  it('maps --concurrency to WikiGenerator options', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { concurrency: '3' });
+
+    expect(harness.generatorCtor).toHaveBeenCalledTimes(1);
+    expect(harness.getCapturedOptions()?.concurrency).toBe(3);
+  });
+
   it('passes --max-completion-tokens through to the LLM config', async () => {
     const harness = await loadWikiCommandHarness();
 
@@ -970,6 +998,25 @@ describe('wikiCommand --timeout mapping', () => {
     );
     expect(harness.generatorCtor).toHaveBeenCalledTimes(1);
     expect(harness.getCapturedConfig()?.maxTokens).toBe(131072);
+  });
+
+  it('passes --context-window through to the LLM config', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { contextWindow: '131072' });
+
+    expect(harness.resolveLLMConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ contextWindow: 131072 }),
+    );
+  });
+
+  it('rejects a non-integer --context-window value before starting generation', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { contextWindow: 'abc' });
+
+    expect(harness.generatorCtor).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
   });
 
   it.each([false, true])(
@@ -1544,6 +1591,7 @@ describe('local agent CLI calls', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     delete process.env.OPENCODE;
     delete process.env.OPENCODE_PID;
     delete process.env.OPENCODE_PROCESS_ROLE;
@@ -1592,7 +1640,9 @@ describe('local agent CLI calls', () => {
     await expect(callOpenCodeLLM('hello', {})).rejects.toThrow('OpenCode CLI not found');
   });
 
-  it('spawns OpenCode run, strips only credential env vars, and parses JSON text events', async () => {
+  it('runs OpenCode from the selected repository and parses JSON text events', async () => {
+    const workingDirectory = path.join(process.cwd(), 'selected repository');
+    vi.stubEnv('PWD', process.cwd());
     process.env.OPENCODE = '1';
     process.env.OPENCODE_PID = '4242';
     process.env.OPENCODE_PROCESS_ROLE = 'worker';
@@ -1622,7 +1672,7 @@ describe('local agent CLI calls', () => {
 
     const spawnSpy = vi.fn<typeof import('node:child_process').spawn>(() => child);
     vi.doMock('child_process', () => ({
-      execFileSync: vi.fn().mockReturnValue('opencode 1.15.13'),
+      execFileSync: vi.fn().mockReturnValue('opencode v2.4.3'),
       spawn: spawnSpy,
     }));
 
@@ -1630,7 +1680,7 @@ describe('local agent CLI calls', () => {
 
     const response = await callOpenCodeLLM(
       'hello',
-      { model: 'openai/gpt-5.4-mini', workingDirectory: process.cwd() },
+      { model: 'openai/gpt-5.4-mini', workingDirectory },
       'system prompt',
     );
 
@@ -1641,12 +1691,14 @@ describe('local agent CLI calls', () => {
     expect(args).toContain('run');
     expect(args).toContain('--format');
     expect(args).toContain('json');
-    expect(args).toContain('--dir');
-    expect(args).toContain(process.cwd());
+    expect(args).not.toContain('--dir');
     expect(args).toContain('--model');
     expect(args).toContain('openai/gpt-5.4-mini');
 
-    const spawnOptions = spawnSpy.mock.calls[0][2] as { env: Record<string, string | undefined> };
+    const spawnOptions = spawnSpy.mock.calls[0][2] as { cwd: string; env: NodeJS.ProcessEnv };
+    expect(spawnOptions.cwd).toBe(workingDirectory);
+    expect(spawnOptions.env.PWD).toBe(workingDirectory);
+    expect(process.env.PWD).toBe(process.cwd());
     expect(spawnOptions.env.OPENCODE).toBe('1');
     expect(spawnOptions.env.OPENCODE_PID).toBe('4242');
     expect(spawnOptions.env.OPENCODE_PROCESS_ROLE).toBe('worker');
@@ -2079,6 +2131,7 @@ describe('WikiGenerator lang-mismatch cache guard', () => {
   async function seedMeta(wikiDir: string, meta: object) {
     await fs.mkdir(wikiDir, { recursive: true });
     await fs.writeFile(path.join(wikiDir, 'meta.json'), JSON.stringify(meta));
+    await fs.writeFile(path.join(wikiDir, 'overview.md'), '# Existing overview\n');
   }
 
   it('throws an actionable error when commit matches but lang differs', async () => {

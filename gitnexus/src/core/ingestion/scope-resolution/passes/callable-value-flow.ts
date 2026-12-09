@@ -16,6 +16,7 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
+import { EdgeConfidence } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -91,6 +92,9 @@ export interface EmitCallableValueFlowInput {
   readonly onWarn?: (warning: CallableValueFlowWarning) => void;
   /** When set, skip a second `collectDeferredIndirectSites` walk. */
   readonly deferredIndirectSites?: ReadonlySet<string>;
+  /** Member invokes whose direct registrations are owned by property dispatch.
+   * If the fan-out cap allows emission, calleeIds already carries those targets into actual→formal flow. */
+  readonly handledPropertyCalls?: ReadonlySet<string>;
   /** When set, skip a second `referenceSites` signature walk. */
   readonly callSignaturesBySite?: ReadonlyMap<string, CallableFlowExpectedSignature>;
   /** `ScopeResolver.qualifiedTypeLookupSpelling` and its visibility filter, so a
@@ -225,6 +229,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     for (const site of parsed.callableFlowSites ?? []) {
       if (site.kind === 'invoke') {
         const key = callableFlowSiteKey(parsed.filePath, site.callSite);
+        if (input.handledPropertyCalls?.has(key)) continue;
         if (canonicalInvokeKeys.has(key)) invokes.push({ filePath: parsed.filePath, site });
         else unmatchedInvokes++;
       } else {
@@ -800,7 +805,10 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     const targets = dynamicCallees.get(key);
     if (targets === undefined || targets.size === 0) continue;
     resolvedInvokes++;
-    const confidence = targets.size === 1 ? 0.8 : 0.7;
+    const confidence =
+      targets.size === 1
+        ? EdgeConfidence.singleCallableValueTarget
+        : EdgeConfidence.multipleCallableValueTargets;
     for (const target of targets.values()) {
       if (
         tryEmitEdgeWithExplicitTargetId(
