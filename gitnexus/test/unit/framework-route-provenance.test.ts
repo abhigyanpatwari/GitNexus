@@ -411,6 +411,28 @@ function handler() {} function other() {}`);
     const OPTIONAL = '${route}'; try { app.get(OPTIONAL, handle); } catch {}
     function handle() {}`;
 
+  // A child router under a constant mount path that Express cannot be shown to accept is
+  // withheld, never served at the root: Express 5.3.0 throws on `/files/*` and `/x(y)` and
+  // answers 404 for `/users` under `/v{1}`.
+  it.each(
+    ['^4.21.2', '^5.3.0'].flatMap((range) =>
+      [
+        ['/api', ['/api/users']],
+        ['/files/*', []],
+        ['/v{1}', []],
+        ['/x(y)', []],
+      ].map(([mountPath, expected]) => [range, mountPath, expected] as const),
+    ),
+  )(
+    'with express %s, mounts a child router under the constant path %j as %j',
+    async (range, mountPath, expected) => {
+      const source = `import express from 'express'; const app = express(); const child = express.Router();
+      const MOUNT = '${mountPath}'; child.get('/users', handle); app.use(MOUNT, child); function handle() {}`;
+      const manifest = JSON.stringify({ dependencies: { express: range } });
+      expect(await foldedRoutes(manifest, 'server.ts', source)).toEqual(expected);
+    },
+  );
+
   it.each(['server.ts', 'src/api/server.ts'])(
     'applies an Express 4 dependency declared only in the root manifest to %s',
     async (filePath) => {
