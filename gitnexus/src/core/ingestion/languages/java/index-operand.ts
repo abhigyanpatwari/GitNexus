@@ -19,6 +19,50 @@ interface TypeSite {
   readonly position?: SourcePosition;
 }
 
+const NON_INDEX_EXPRESSIONS = new Set([
+  'true',
+  'false',
+  'null_literal',
+  'string_literal',
+  'class_literal',
+  'array_creation_expression',
+  'lambda_expression',
+  'method_reference',
+  'instanceof_expression',
+]);
+
+function oversizedInteger(node: SyntaxNode): boolean {
+  const token = node.text.replaceAll('_', '');
+  if (/[lL]$/.test(token)) return true;
+  const decimal = node.type === 'decimal_integer_literal';
+  let digits = token;
+  if (node.type === 'octal_integer_literal') digits = '0o' + token.slice(1);
+  // Very long inputs can contain leading zeroes; compare the significant width first.
+  const significant = digits.replace(/^(?:0[xXbBoO])?0*/, '');
+  if (significant.length > 32) return true;
+  if (!significant) return false;
+  const prefix = /^(0[xXbBoO])/.exec(digits)?.[1] ?? '';
+  const bound = decimal ? 2147483647n : 0xffffffffn;
+  const value = BigInt(prefix + significant);
+  // Decimal 2147483648 is permitted only as the direct operand of unary minus.
+  return (
+    value > bound &&
+    !(decimal && value === bound + 1n && node.parent?.childForFieldName('operator')?.type === '-')
+  );
+}
+
+function incompatibleIndexExpression(node: SyntaxNode): boolean {
+  if (NON_INDEX_EXPRESSIONS.has(node.type) || node.type.endsWith('_floating_point_literal'))
+    return true;
+  if (node.type.endsWith('_integer_literal')) return oversizedInteger(node);
+  const type = node.childForFieldName('type');
+  if (node.type === 'cast_expression')
+    return type?.type === 'array_type' || NON_INDEX_PRIMITIVES.has(type?.text);
+  if (node.type !== 'object_creation_expression' || !type) return false;
+  // None of the four unboxable, final wrapper classes can have a subclass.
+  return !INDEX_BOXES.has(type.text.replace(/^java\.lang\./, ''));
+}
+
 /** JLS 15.10.3 applies unary numeric promotion to each array index. */
 export function javaIndexOperand(subscript: SyntaxNode): IndexOperand | undefined {
   let node = subscript.childForFieldName('index');
@@ -30,15 +74,9 @@ export function javaIndexOperand(subscript: SyntaxNode): IndexOperand | undefine
       node.namedChildren.find((child) => !child.isExtra) ??
       null;
   }
-  if (node === null) return undefined;
+  if (!node) return undefined;
   if (node.type === 'identifier') return { kind: 'binding', value: node.text };
-  if (
-    ['true', 'false', 'null_literal', 'string_literal'].includes(node.type) ||
-    node.type.endsWith('_floating_point_literal') ||
-    (node.type.endsWith('_integer_literal') && /[lL]$/.test(node.text))
-  )
-    return { kind: 'literal', value: 'invalid' };
-  return undefined;
+  if (incompatibleIndexExpression(node)) return { kind: 'literal', value: 'invalid' };
 }
 
 function declaredParameters(scope: Scope, name: string): readonly TypeParameter[] {
