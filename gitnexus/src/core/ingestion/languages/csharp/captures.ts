@@ -29,7 +29,7 @@ import {
 } from '../../utils/ast-helpers.js';
 import { splitUsingDirective } from './import-decomposer.js';
 import { canonicalName, isCsharpReservedTypeKeyword } from './identifiers.js';
-import { csharpNullableConstraints } from './nullable-heritage.js';
+import { csharpNominalConstraint, csharpNullableConstraints } from './nullable-heritage.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
 import {
   CsharpConstructorArguments,
@@ -190,7 +190,8 @@ function captureConstructionModifiers(
         clause.namedChildren.some(
           (constraint) =>
             constraint.type === 'type_parameter_constraint' &&
-            !simpleTypeConstraints.has(constraint.firstChild?.type ?? ''),
+            !simpleTypeConstraints.has(constraint.firstChild?.type ?? '') &&
+            !csharpNominalConstraint(constraint),
         ),
     )
   )
@@ -396,7 +397,10 @@ export function emitCsharpScopeCaptures(
       );
     const formals = nodeMap['@declaration.type-parameters'];
     if (formals?.parent && !grouped['@declaration.method']) {
-      const constraints = csharpNullableConstraints(formals.parent);
+      const constraints = csharpNullableConstraints(
+        formals.parent,
+        constructionDeclarations.has(formals.parent.type),
+      );
       if (constraints) {
         grouped['@declaration.template-constraints'] = syntheticCapture(
           '@declaration.template-constraints',
@@ -508,8 +512,7 @@ export function emitCsharpScopeCaptures(
 
         // Infer argument types from literal nodes so overload
         // disambiguation can narrow same-arity candidates by param
-        // type. Non-literal arguments emit empty string to indicate
-        // "unknown" — consumers treat unknown as any-match.
+        // type. Constructor selection records a refusal for an unknown argument.
         let argTypes: string[];
         if (callTag === '@reference.call.constructor') {
           const evidence = args.map((arg) => constructorArguments.argument(arg));

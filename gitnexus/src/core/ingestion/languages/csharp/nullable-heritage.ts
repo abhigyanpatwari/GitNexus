@@ -8,6 +8,7 @@ import {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { specializeNamedNullableOperand } from '../../heritage-substitutions.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { canonicalName, csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
 
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
@@ -23,13 +24,39 @@ import {
 
 export { csharpParameterMode } from './heritage-type-shape.js';
 
-interface NullableConstraints {
+export interface NullableConstraints {
+  nominalBounds?: { parameter: string; type: string }[];
   valueParameters?: string[];
   referenceParameters?: string[];
   partial?: true;
 }
 
-function readConstraintClause(clause: SyntaxNode, constraints: NullableConstraints): void {
+/** A qualified source type can be resolved in the constraint's declaration scope. */
+export function csharpNominalConstraint(constraint: SyntaxNode): string | undefined {
+  const type = constraint.childForFieldName('type');
+  if (!type || !['identifier', 'qualified_name', 'alias_qualified_name'].includes(type.type))
+    return undefined;
+  const name = withoutTypeComments(type.text).trim();
+  if (name.includes('<') || name === 'notnull' || name === 'unmanaged') return undefined;
+  return name;
+}
+
+function recordNominalBound(
+  constraints: NullableConstraints,
+  name: string,
+  constraint: SyntaxNode,
+): void {
+  const type = csharpNominalConstraint(constraint);
+  if (!type) return;
+  constraints.nominalBounds ??= [];
+  constraints.nominalBounds.push({ parameter: canonicalName(name), type });
+}
+
+function readConstraintClause(
+  clause: SyntaxNode,
+  constraints: NullableConstraints,
+  includeBounds: boolean,
+): void {
   const children = clause.namedChildren;
   const name = children.find((node) => node.type === 'identifier');
   if (!name) return;
@@ -42,17 +69,22 @@ function readConstraintClause(clause: SyntaxNode, constraints: NullableConstrain
     } else if (keyword === 'class') {
       constraints.referenceParameters ??= [];
       constraints.referenceParameters.push(canonicalName(name.text));
+    } else if (includeBounds) {
+      recordNominalBound(constraints, name.text, constraint);
     }
   }
 }
 
 /** Only a value constraint turns the declaration's T? into System.Nullable<T>. */
-export function csharpNullableConstraints(owner: SyntaxNode): NullableConstraints | undefined {
+export function csharpNullableConstraints(
+  owner: SyntaxNode,
+  includeBounds = false,
+): NullableConstraints | undefined {
   const constraints: NullableConstraints = {};
   for (const child of owner.namedChildren) {
     if (child.type === 'modifier' && child.text === 'partial') constraints.partial = true;
     if (child.type === 'type_parameter_constraints_clause')
-      readConstraintClause(child, constraints);
+      readConstraintClause(child, constraints, includeBounds);
   }
   return Object.keys(constraints).length ? constraints : undefined;
 }

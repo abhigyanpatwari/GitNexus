@@ -1,3 +1,4 @@
+import type { NullableConstraints } from './nullable-heritage.js';
 import { selectImportedConstructor } from './constructor-overload.js';
 import {
   declaredValueMembers,
@@ -494,6 +495,7 @@ interface TypeArgument {
   readonly identity: string;
   readonly value: boolean;
   readonly nullableValue?: boolean;
+  readonly declarations?: readonly SymbolDefinition[];
   /** A spelling that still identifies this argument from the construction site. */
   readonly substitution?: string;
 }
@@ -549,9 +551,7 @@ function tupleTypeArgument(
 function violatesTypeConstraint(part: SymbolDefinition, index: number, arg: TypeArgument): boolean {
   const name = part.typeParameters?.[index]?.name;
   if (!name) return false;
-  const constraints = part.templateConstraints as
-    | { valueParameters?: string[]; referenceParameters?: string[] }
-    | undefined;
+  const constraints = part.templateConstraints as NullableConstraints | undefined;
   const formal = canonicalName(name);
   if (constraints?.valueParameters?.includes(formal))
     return !arg.value || arg.nullableValue === true;
@@ -855,7 +855,12 @@ class CsharpConstructorNames {
       definition.type === 'Struct' ||
       definition.type === 'Enum' ||
       definition.valueNamespaceRestrictions?.includes('struct') === true;
-    return { identity, value, substitution: this.rootedSpelling(type, location.owner, elements) };
+    return {
+      identity,
+      value,
+      declarations: parts,
+      substitution: this.rootedSpelling(type, location.owner, elements),
+    };
   }
 
   /** A directive may name a referenced assembly only through an extern alias.
@@ -912,8 +917,10 @@ class CsharpConstructorNames {
     for (const [index, arg] of args.entries()) {
       const type = this.isValueTypeArgument(arg, location, depth);
       if (typeof type === 'string') return type;
-      if (parts.some((part) => violatesTypeConstraint(part, index, type)))
-        return 'type argument violates its constraint';
+      for (const part of parts) {
+        const failure = this.constraintFailure(part, index, type, access.call);
+        if (failure) return failure;
+      }
       elements?.push(type);
       const name = canonicalName(formals[index].name);
       bindings?.set(name, type);
@@ -926,6 +933,70 @@ class CsharpConstructorNames {
     )
       return 'generic constraints are unverified';
     return undefined;
+  }
+
+  private constraintFailure(
+    part: SymbolDefinition,
+    index: number,
+    argument: TypeArgument,
+    call: ConstructorCallSite,
+  ): string | undefined {
+    if (violatesTypeConstraint(part, index, argument))
+      return 'type argument violates its constraint';
+    const bounds = (part.templateConstraints as NullableConstraints | undefined)?.nominalBounds;
+    if (!bounds) return undefined;
+    const parameter = canonicalName(part.typeParameters?.[index]?.name ?? '');
+    for (const bound of bounds) {
+      if (bound.parameter !== parameter) continue;
+      const target = this.constraintTarget(part, bound.type, call);
+      const satisfies =
+        target && argument.declarations && this.derivesFrom(argument.declarations, target, call);
+      if (satisfies === undefined) return 'generic constraints are unverified';
+      if (!satisfies) return 'type argument violates its constraint';
+    }
+    return undefined;
+  }
+
+  private constraintTarget(
+    part: SymbolDefinition,
+    name: string,
+    call: ConstructorCallSite,
+  ): readonly SymbolDefinition[] | undefined {
+    const owners = this.ownersOf(part.filePath);
+    const scope = this.typeScopes.get(part.nodeId);
+    if (!scope || owners?.length !== 1 || enclosingTypeParameter(scope, name)) return undefined;
+    const access = this.accessAt(scope, owners[0], call);
+    const bound = this.lookup(name, scope, owners[0], false, access);
+    return bound?.types && !bound.path.includes('`') && typeAccessible(bound, access)
+      ? bound.types
+      : undefined;
+  }
+
+  /** Source identity and declared heritage prove a nominal constraint. An
+   * unresolved external base makes a negative ancestry result inconclusive. */
+  private derivesFrom(
+    parts: readonly SymbolDefinition[],
+    target: readonly SymbolDefinition[],
+    call: ConstructorCallSite,
+  ): boolean | undefined {
+    const wanted = new Set(target.map((d) => d.nodeId));
+    const seen = new Set<string>();
+    const pending = [...parts];
+    let complete = true;
+    for (const declaration of pending) {
+      if (wanted.has(declaration.nodeId)) return true;
+      if (seen.has(declaration.nodeId)) continue;
+      seen.add(declaration.nodeId);
+      const projects = this.ownersOf(declaration.filePath);
+      if (projects?.length !== 1) {
+        complete = false;
+        continue;
+      }
+      const bases = this.partBases(declaration, projects[0], call);
+      pending.push(...bases.types);
+      complete &&= bases.complete;
+    }
+    return complete ? false : undefined;
   }
 
   /** Source and formal type names can use different aliases, files and projects. */
