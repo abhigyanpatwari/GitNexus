@@ -80,6 +80,36 @@ describe('formatDetectChangesResult — zero-symbol honesty (#3131)', () => {
     expect(text).toBe('No changes detected.');
   });
 
+  it('names omitted untracked sources instead of a bare clean-tree sentence (#4177)', () => {
+    const text = formatDetectChangesResult({
+      omitted_untracked_sources: ['extra.ts', 'lib/new.ts'],
+      summary: {
+        changed_count: 0,
+        affected_count: 0,
+        changed_files: 0,
+        risk_level: 'none',
+        message: 'No tracked changes vs HEAD.',
+      },
+    });
+    expect(text).toContain('extra.ts');
+    expect(text).toContain('lib/new.ts');
+    expect(text).toMatch(/tracked paths only|untracked source/i);
+    expect(text).not.toContain('No changes detected.');
+    expect(text).not.toContain('PARTIAL RESULT');
+  });
+
+  it('localizes the untracked-omission note when the CLI language is set to zh-CN', () => {
+    setCliLanguage('zh-CN');
+    const text = formatDetectChangesResult({
+      omitted_untracked_sources: ['extra.ts'],
+      summary: { changed_count: 0, affected_count: 0, risk_level: 'none' },
+    });
+    expect(text).toContain('extra.ts');
+    expect(text).toContain('未跟踪');
+    expect(text).not.toContain('未检测到变更。');
+    expect(text).not.toContain('No changes detected.');
+  });
+
   it('explains the indexed snapshot even when a new Markdown heading has no matching symbol', () => {
     const text = formatDetectChangesResult({
       summary: { changed_files: 1, changed_count: 0, documentation_basis: 'indexed_headings' },
@@ -174,5 +204,79 @@ describe('formatDetectChangesResult — zero-symbol honesty (#3131)', () => {
     expect(text).toContain('diff 触及 1 个文件');
     expect(text).not.toContain('未检测到变更。');
     expect(text).not.toContain('No changes detected.');
+  });
+
+  it('prints non-empty untracked note without clean-tree header (#4503)', () => {
+    const text = formatDetectChangesResult({
+      omitted_untracked_sources: ['extra.ts'],
+      omitted_untracked_sources_count: 1,
+      summary: { changed_files: 1, changed_count: 1, affected_count: 0, risk_level: 'low' },
+      changed_symbols: [{ type: 'Function', name: 'answer', filePath: 'app.ts' }],
+    });
+    expect(text).toContain('extra.ts');
+    expect(text).toContain('Scope "all" covers tracked paths only');
+    expect(text).not.toContain('No tracked changes vs HEAD');
+    expect(text).toContain('Changes: 1 files, 1 symbols');
+  });
+
+  it('uses non-empty wording when files changed without symbol overlap (#4503)', () => {
+    const text = formatDetectChangesResult({
+      omitted_untracked_sources: ['extra.ts'],
+      omitted_untracked_sources_count: 1,
+      summary: { changed_files: 1, changed_count: 0, affected_count: 0, risk_level: 'low' },
+    });
+    expect(text).toContain('Scope "all" covers tracked paths only');
+    expect(text).not.toContain('No tracked changes vs HEAD');
+    expect(text).toContain('Diff touched 1 file(s) but no indexed symbols overlap');
+  });
+
+  it('computes untracked overflow from omitted_untracked_sources_count (#4503)', () => {
+    const listed = Array.from({ length: 10 }, (_, i) => `src-${String(i).padStart(4, '0')}.ts`);
+    const enText = formatDetectChangesResult({
+      omitted_untracked_sources: listed,
+      omitted_untracked_sources_count: 3000,
+      summary: { changed_files: 1, changed_count: 1, affected_count: 0, risk_level: 'low' },
+      changed_symbols: [{ type: 'Function', name: 'answer', filePath: 'app.ts' }],
+    });
+    expect(enText).toContain('src-0009.ts, … (+2990)');
+
+    setCliLanguage('zh-CN');
+    const zhText = formatDetectChangesResult({
+      omitted_untracked_sources: listed,
+      omitted_untracked_sources_count: 3000,
+      summary: { changed_files: 1, changed_count: 1, affected_count: 0, risk_level: '低' },
+      changed_symbols: [{ type: 'Function', name: 'answer', filePath: 'app.ts' }],
+    });
+    expect(zhText).toContain('scope "all" 只覆盖已跟踪路径');
+    expect(zhText).not.toContain('相对 HEAD 无已跟踪变更');
+    expect(zhText).toContain('src-0009.ts, … (+2990)');
+  });
+
+  it('prints the untracked probe failure when the summary carries a tracked-diff message', () => {
+    const text = formatDetectChangesResult({
+      partial: true,
+      untracked_probe_failed: true,
+      summary: {
+        changed_files: 0,
+        changed_count: 0,
+        affected_count: 0,
+        risk_level: 'unknown',
+        message: 'No tracked changes vs HEAD.',
+      },
+      changed_symbols: [],
+    });
+    expect(text).toContain('Could not list untracked sources (git status failed).');
+    expect(text).toContain('No tracked changes vs HEAD.');
+  });
+
+  it('prints untracked probe failure reason on non-empty partial results (#4503)', () => {
+    const text = formatDetectChangesResult({
+      partial: true,
+      untracked_probe_failed: true,
+      summary: { changed_files: 1, changed_count: 1, affected_count: 0, risk_level: 'unknown' },
+      changed_symbols: [{ type: 'Function', name: 'answer', filePath: 'app.ts' }],
+    });
+    expect(text).toContain('PARTIAL RESULT');
+    expect(text).toContain('Could not list untracked sources (git status failed).');
   });
 });
