@@ -51,6 +51,16 @@ const calls: Record<string, Call[]> = {
       'ConstructedDistinct',
     ].map((caller): Call => [caller, 'Pick', 'Catalogue.cs:Api.Pick#1~object']),
   ],
+  'receiver-aliases': [
+    ['DynamicAlias', 'Read', 'Names.cs:T.Read#0'],
+    ['EscapedAlias', 'Read', 'Names.cs:T.Read#0'],
+    ['OtherAlias', 'Read', 'Names.cs:dynamic.Read#0'],
+    ['PlainAlias', 'Read', 'Names.cs:T.Read#0'],
+    ['Qualified', 'Read', 'Names.cs:dynamic.Read#0'],
+    ['Unaliased', 'Read', 'Names.cs:T.Read#0'],
+    ['Neighbor', 'Read', 'Names.cs:T.Read#0'],
+  ],
+  'invalid-receiver-alias': [['Wrong', 'Read']],
   'receiver-scope': [
     ['NamedDynamic', 'Read', 'Names.cs:dynamic.Read#0'],
     ['NamedType', 'Read', 'Names.cs:T.Read#0'],

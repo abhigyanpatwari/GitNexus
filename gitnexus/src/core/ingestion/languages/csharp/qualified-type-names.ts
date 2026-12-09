@@ -720,6 +720,15 @@ function addDelegates(
 
 /** Resolve every partial declaration and every written base in its own lexical
  * and assembly context, including generic arity on enclosing types. */
+function visibleTypeAlias(scope: NameScope, name: string, globals?: readonly Directive[]): boolean {
+  const matches = (directive: Directive) =>
+    directive.kind === 'alias' && canonicalName(directive.localName) === name;
+  for (let at: NameScope | undefined = scope; at; at = at.parent) {
+    if (at.imports.some(({ directive }) => !directive.global && matches(directive))) return true;
+  }
+  return globals?.some(matches) === true;
+}
+
 export function createCsharpInvocationTypeNames(
   files: readonly ParsedFile[],
   projects?: CsharpConstructorProjects,
@@ -727,6 +736,15 @@ export function createCsharpInvocationTypeNames(
   const names = new CsharpConstructorNames(files, projects, true);
   const owners = new Map<string, NameScope>();
   const parsed = new Map(files.map((file) => [file.filePath, file]));
+  // A negative prefilter only. The declaring scope and compilation decide
+  // whether an alias actually owns this receiver spelling.
+  const aliasNames = new Set(
+    files.flatMap((file) =>
+      file.parsedImports
+        .filter((imp) => imp.kind === 'alias')
+        .map((imp) => canonicalName(imp.localName)),
+    ),
+  );
   const cachedParts = new Map<string, readonly SymbolDefinition[] | undefined>();
   for (const file of files) {
     for (const scope of csharpNameScopes(file).values()) {
@@ -743,6 +761,16 @@ export function createCsharpInvocationTypeNames(
     span(type: string, filePath: string, scope: ScopeId) {
       const file = parsed.get(filePath);
       return file && spanInScope(type, file, scope, names);
+    },
+    receiverAlias(filePath: string, id: ScopeId, raw: string) {
+      const name = canonicalName(raw);
+      if (!aliasNames.has(name)) return undefined;
+      const file = parsed.get(filePath);
+      const scope = file && csharpNameScopes(file).get(id);
+      if (!scope || !visibleTypeAlias(scope, name, names.globalUsings(filePath))) return undefined;
+      const groups = names.targets(raw, scope);
+      const parts = groups?.length === 1 ? groups[0] : undefined;
+      return parts?.length === 1 ? parts[0] : null;
     },
     typeParameterAt(filePath: string, scope: ScopeId, name: string) {
       const file = parsed.get(filePath);

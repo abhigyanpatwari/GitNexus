@@ -316,6 +316,8 @@ export const selectCsharpExtensionReceiver: NonNullable<
   // An open receiver has no concrete owner. A workspace type of the same
   // name cannot supply the call, even when it is the only name match.
   if (path && names?.typeParameterAt(path, scope, actual)) return null;
+  const alias = path ? names?.receiverAlias(path, scope, actual) : undefined;
+  if (alias !== undefined) return alias;
   if (actual === 'dynamic') {
     const owner = findEnclosingClassDef(scope, scopes);
     if (owner && names?.predefinedKeyword(owner, actual) === 'dynamic') return null;
