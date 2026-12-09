@@ -722,7 +722,9 @@ export function urlBaseName(url: Node | null | undefined): Node | undefined {
  * to the query or the fragment, no escape, which is decoded when the template
  * is evaluated, no tab or line break, which a URL drops, and no `.` or `..`
  * segment, which it resolves. A substitution stands for part of a segment,
- * whatever its own text holds.
+ * whatever its own text holds. The grammar parts an escape (`\u002f`, `\x2e`,
+ * `\/`, a backslash before a line break) off as an `escape_sequence` node, so
+ * a `string_fragment` holds no backslash and any other part declines.
  */
 function writesPlainPath(parts: readonly Node[]): boolean {
   let path = '';
