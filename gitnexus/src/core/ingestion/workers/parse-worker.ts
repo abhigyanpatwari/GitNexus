@@ -19,6 +19,7 @@ import {
 import Parser from 'tree-sitter';
 import { getLanguageGrammar, isLanguageAvailable } from '../../tree-sitter/parser-loader.js';
 import {
+  EdgeConfidence,
   buildPositionIndex,
   getLanguageFromFilename,
   SupportedLanguages,
@@ -296,7 +297,14 @@ export interface ExtractedAssignment {
   line?: number;
 }
 
-export interface ExtractedFetchCall {
+export interface FetchMountEvidence {
+  hasOmittedBase?: true;
+  /** Concrete request path for a literal base, or null when it cannot identify a mounted path. */
+  mountedFetchURL?: string | null;
+  httpMethod?: string;
+}
+
+export interface ExtractedFetchCall extends FetchMountEvidence {
   filePath: string;
   fetchURL: string;
   lineNumber: number;
@@ -354,6 +362,14 @@ export interface ExtractedDecoratorRoute {
    * absent ⇒ no prefix applies.
    */
   prefix?: string | null;
+  /**
+   * The value `prefix` had before a mount declared in another file was joined
+   * to it: a NestJS controller prefix before `app.setGlobalPrefix()`. Present
+   * only on a route such a mount moved. The route is served under `prefix`;
+   * this one records the URL a client reaches it by when its base URL already
+   * holds the mount, so the routes phase can keep matching those clients.
+   */
+  unmountedPrefix?: string | null;
   /**
    * Name of the handler the route decorator sits on (the decorated
    * method/function — e.g. `create` for `@PostMapping("/orders") Order create()`).
@@ -1886,6 +1902,14 @@ const processFileGroupFiles = (
         );
       httpFailed = true;
     };
+    const fetchMountEvidence = (call: SyntaxNode, argument?: SyntaxNode) => {
+      if (!parsedFile || !argument || httpFailed) return;
+      try {
+        return provider.fetchMountEvidence?.(tree, parsedFile, lineOffset, call, argument);
+      } catch (err) {
+        httpFailure(err);
+      }
+    };
 
     for (const match of matches) {
       const captureMap: Record<string, SyntaxNode> = {};
@@ -1991,9 +2015,11 @@ const processFileGroupFiles = (
         // variable, so the sink signal was absent from 94% of them and
         // sink-terminated flows could effectively never fire.
         const fetchEnclosingId = requestEnclosingId(captureMap['route.fetch']);
+        const fetchURL = urlNode?.text ?? '';
         result.fetchCalls.push({
           filePath: file.path,
-          fetchURL: urlNode ? urlNode.text : '',
+          fetchURL,
+          ...fetchMountEvidence(captureMap['route.fetch'], urlNode),
           lineNumber: captureMap['route.fetch'].startPosition.row + lineOffset,
           enclosingId: fetchEnclosingId,
         });
@@ -2127,7 +2153,7 @@ const processFileGroupFiles = (
               sourceId: fileId,
               targetId: nodeId,
               type: 'DEFINES',
-              confidence: 1.0,
+              confidence: EdgeConfidence.fileDefinition,
               reason: '',
             });
           }
@@ -2138,7 +2164,7 @@ const processFileGroupFiles = (
               sourceId: propEnclosingClassId,
               targetId: nodeId,
               type: 'HAS_PROPERTY',
-              confidence: 1.0,
+              confidence: EdgeConfidence.memberOwnership,
               reason: '',
             });
           }
@@ -3027,7 +3053,7 @@ const processFileGroupFiles = (
           sourceId: fileId,
           targetId: nodeId,
           type: 'DEFINES',
-          confidence: 1.0,
+          confidence: EdgeConfidence.fileDefinition,
           reason: '',
         });
       }
@@ -3041,7 +3067,7 @@ const processFileGroupFiles = (
           sourceId: ownerId,
           targetId: nodeId,
           type: memberEdgeType,
-          confidence: 1.0,
+          confidence: EdgeConfidence.memberOwnership,
           reason: objectLiteralOwnerInfo
             ? 'object literal member belongs to exported object binding'
             : '',
