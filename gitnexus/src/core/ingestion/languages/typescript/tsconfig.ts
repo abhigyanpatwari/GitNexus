@@ -417,7 +417,28 @@ function* nodeModulesChain(fromDir: string): Generator<string> {
  * of this repository under another name.
  */
 async function firstReadableConfig(base: string, tried: Set<string>): Promise<string | null> {
-  for (const candidate of [base, `${base}.json`, path.join(base, 'tsconfig.json')]) {
+  const missing: string[] = [];
+  const found = await firstFileAmong(
+    [base, `${base}.json`, path.join(base, 'tsconfig.json')],
+    tried,
+    missing,
+  );
+  // The file a link would lead to is the repository file whose creation or
+  // deletion changes this resolution, also when a later spelling was found.
+  const wouldBe = await Promise.all(
+    missing.map((candidate) => realPathBelowMissingTail(candidate)),
+  );
+  for (const target of wouldBe) tried.add(target);
+  return found;
+}
+
+/** The first candidate that is a file; spellings that are not there go to `missing`. */
+async function firstFileAmong(
+  candidates: readonly string[],
+  tried: Set<string>,
+  missing: string[],
+): Promise<string | null> {
+  for (const candidate of candidates) {
     tried.add(candidate);
     try {
       const stat = await fs.stat(candidate);
@@ -425,22 +446,38 @@ async function firstReadableConfig(base: string, tried: Set<string>): Promise<st
       tried.add(await fs.realpath(candidate));
       return candidate;
     } catch {
-      // Not there (yet, or any more): the file a link would lead to is the
-      // repository file whose creation or deletion changes this resolution.
-      tried.add(await realPathBelowMissingTail(candidate));
+      missing.push(candidate); // not there (yet, or any more)
     }
   }
   return null;
 }
 
-/** `target` with its existing part resolved through links and the missing tail appended. */
-async function realPathBelowMissingTail(target: string): Promise<string> {
+// A chain of links longer than this is treated as a loop.
+const MAX_LINK_HOPS = 16;
+
+/**
+ * `target` with its existing part resolved through links and the missing tail
+ * appended. A link that is itself there while what it points to is gone (a
+ * workspace package that was deleted) is followed by its text.
+ */
+async function realPathBelowMissingTail(target: string, hops = 0): Promise<string> {
   try {
     return await fs.realpath(target);
   } catch {
+    const linked = hops < MAX_LINK_HOPS ? await danglingLinkTarget(target) : undefined;
+    if (linked !== undefined) return realPathBelowMissingTail(linked, hops + 1);
     const parent = path.dirname(target);
     if (parent === target) return target;
-    return path.join(await realPathBelowMissingTail(parent), path.basename(target));
+    return path.join(await realPathBelowMissingTail(parent, hops), path.basename(target));
+  }
+}
+
+/** Where a symbolic link points; undefined when `link` is not a link or is not there. */
+async function danglingLinkTarget(link: string): Promise<string | undefined> {
+  try {
+    return path.resolve(path.dirname(link), await fs.readlink(link));
+  } catch {
+    return undefined;
   }
 }
 
