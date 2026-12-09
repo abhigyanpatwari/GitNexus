@@ -470,6 +470,22 @@ function handler() {} function other() {}`);
     ['4.0 - 4.x.1', true],
     ['4.x.x', true],
     ['4.x.*', true],
+    // semver: a numeric part with a leading zero is no version (`validRange('04')` is null).
+    ['04', false],
+    ['4.01', false],
+    ['^04.1.0', false],
+    ['>=04 <5', false],
+    // semver drops build metadata and skips `v` and `=` written before a version ...
+    ['4.17.1+build.5', true],
+    ['^4.1+b', true],
+    ['4.17.1+', false],
+    ['^=4', true],
+    ['==4', true],
+    ['>= =4 <5', true],
+    ['=4 - 4.9', true],
+    // ... but refuses a hyphen range whose endpoint writes `=` before a complete version.
+    ['=4.1.2 - 4.9', false],
+    ['4.0 - =4.1.2', false],
     ['^5.3.0', false],
     ['>=3 <5', false],
     ['<5', false],

@@ -10,8 +10,13 @@ const FOUR: Version = [4, 0, 0];
 const FIVE: Version = [5, 0, 0];
 const UNBOUNDED: Version = [Infinity, 0, 0];
 
-const PARTIAL = /^v?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?$/;
+// One component: a number without a leading zero (npm refuses `04`), or a wildcard.
+const PART = String.raw`(0|[1-9]\d*|[xX*])`;
+const PARTIAL = new RegExp(String.raw`^[v=]*${PART}(?:\.${PART})?(?:\.${PART})?$`);
+const BUILD = /\+[\dA-Za-z-]+(?:\.[\dA-Za-z-]+)*/g;
 const COMPARATOR = /^(<=|>=|<|>|=|~>?|\^)?(.*)$/;
+// npm refuses a hyphen range whose endpoint writes `=` before a complete version (`=4.1.2 - 4.9`).
+const EQUALS_COMPLETE_VERSION = /^v*=[v=]*\d+\.\d+\.\d+/;
 
 function compare(a: Version, b: Version): number {
   return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
@@ -19,12 +24,13 @@ function compare(a: Version, b: Version): number {
 
 /**
  * The leading numeric parts of a partial version: `4` -> [4], `4.x` -> [4], `*` -> [].
- * A prerelease or build tag, a dist-tag, a URL or any other spelling is `null` (not understood).
+ * A prerelease tag, a dist-tag, a URL or any other spelling is `null` (not understood).
  * So is a number after a wildcard (`4.x.1`), which npm refuses, unless `ignoresAfterWildcard`:
  * under `^` and `~` and in a hyphen range npm drops everything after the wildcard instead.
+ * npm skips `v` and `=` before the version and drops build metadata (`+build`).
  */
 function parsePartial(text: string, ignoresAfterWildcard: boolean): number[] | null {
-  const match = PARTIAL.exec(text.trim() || '*');
+  const match = PARTIAL.exec((text.trim() || '*').replace(BUILD, ''));
   if (!match) return null;
   const written = match.slice(1).filter((part) => part !== undefined);
   const isNumber = (part: string) => /^\d/.test(part);
@@ -70,10 +76,17 @@ function setRangeInterval(set: string): Interval | null {
   const tokens = set
     .trim()
     // Whitespace goes only between one whole operator and the version after it: `>= 4` is `>=4`,
-    // `> = 4` stays two tokens and is refused, as npm refuses it.
-    .replace(/(<=|>=|~>|[<>=~^])\s+(?=[v\dxX*])/g, '$1')
+    // `> = 4` stays two tokens and is refused, as npm refuses it. After a caret or tilde npm
+    // drops the whitespace whatever follows (`^ =4` is `^=4`).
+    .replace(/(<=|>=|[<>=])\s+(?=[v=]*[\dxX*])/g, '$1')
+    .replace(/(~>|[~^])\s+/g, '$1')
     .split(/\s+/);
   const hyphen = tokens.length === 3 && tokens[1] === '-';
+  if (
+    hyphen &&
+    (EQUALS_COMPLETE_VERSION.test(tokens[0]) || EQUALS_COMPLETE_VERSION.test(tokens[2]))
+  )
+    return null;
   const comparators = hyphen ? [`>=${tokens[0]}`, `<=${tokens[2]}`] : tokens;
   let range: Interval = { lo: ZERO, hi: UNBOUNDED };
   for (const comparator of comparators) {
