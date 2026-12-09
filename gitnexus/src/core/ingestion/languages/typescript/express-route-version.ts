@@ -67,7 +67,9 @@ function comparatorInterval(op: string, p: number[]): Interval {
 function setRangeInterval(set: string): Interval | null {
   const tokens = set
     .trim()
-    .replace(/([<>=~^])\s+/g, '$1')
+    // Whitespace goes only between one whole operator and the version after it: `>= 4` is `>=4`,
+    // `> = 4` stays two tokens and is refused, as npm refuses it.
+    .replace(/(<=|>=|~>|[<>=~^])\s+(?=[v\dxX*])/g, '$1')
     .split(/\s+/);
   const comparators =
     tokens.length === 3 && tokens[1] === '-' ? [`>=${tokens[0]}`, `<=${tokens[2]}`] : tokens;

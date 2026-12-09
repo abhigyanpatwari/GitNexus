@@ -443,6 +443,17 @@ function handler() {} function other() {}`);
     ['*', false],
     ['', false],
     ['4 || 5', false],
+    // semver: whitespace may follow a whole operator (`>= 4`, `~> 4.1`, `^ 4.17`, `= 4`) ...
+    ['>= 4 <5', true],
+    ['>=4 < 5', true],
+    ['^ 4.17', true],
+    ['~> 4.1', true],
+    ['= 4', true],
+    // ... but not split it: validRange('> = 4 < 5') is null, so it is no range at all.
+    ['> = 4 < 5', false],
+    ['>=4 < = 5', false],
+    ['>=v 4', false],
+    ['4 -5', false],
     ['^5.3.0', false],
     ['>=3 <5', false],
     ['<5', false],
