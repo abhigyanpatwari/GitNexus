@@ -14,7 +14,7 @@
 
 import { indexPublishedNamespaceRoots } from '../../scope-resolution/scope/published-namespace-member.js';
 import type { NodeLabel, ParsedFile, ScopeId } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import {
   bindGlobalDeclarations,
   projectNameFallback,
@@ -343,7 +343,7 @@ const typescriptScopeResolver: ScopeResolver = {
               sourceId: fileId,
               targetId: targetFileId,
               type: 'IMPORTS',
-              confidence: 0.75,
+              confidence: EdgeConfidence.frameworkAutoImport,
               reason: 'nuxt-auto-import-file',
             });
           }
@@ -367,7 +367,7 @@ const typescriptScopeResolver: ScopeResolver = {
           sourceId: fileId,
           targetId: targetNodeId,
           type: 'CALLS',
-          confidence: 0.75,
+          confidence: EdgeConfidence.frameworkAutoImport,
           reason: 'nuxt-auto-import',
         });
       }
