@@ -39,8 +39,7 @@ function conversionShapes(
   scope: ScopeId,
   recorded?: readonly { integer?: string }[],
 ): ParameterTypeClass[] | undefined {
-  if (!types?.some((type, i) => type.includes('<') || (type === 'int' && recorded?.[i]?.integer)))
-    return undefined;
+  if (!types?.some((type, i) => type.includes('<') || recorded?.[i]?.integer)) return undefined;
   let updated = false;
   const shapes = types.map((type, i): ConversionShape => {
     const shape: ParameterTypeClass = current?.[i] ?? {
@@ -50,9 +49,9 @@ function conversionShapes(
       pointerDepth: 0,
     };
     const integer = recorded?.[i]?.integer;
-    if (type === 'int' && integer) {
+    if ((type === 'int' || type === 'long') && integer) {
       updated = true;
-      return { ...shape, integer };
+      return { ...shape, cv: 'const', integer };
     }
     const element = type.includes('<') && lookup(type, scope);
     if (!element) return shape;

@@ -1,4 +1,4 @@
-import type { ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   findClassBindingInScope,
@@ -18,6 +18,8 @@ import {
 
 import { arrayConversion } from './array-conversions.js';
 import { normalSpanArgument, paramsArrayElement } from './variadic-overloads.js';
+import { canConvertNumeric, isClosedPredefined } from './conversion-rank.js';
+import { hasBuiltinParameterIdentity, isNativeInteger } from './native-integers.js';
 
 const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
 const REAL_TARGETS = ['float', 'double', 'decimal'];
@@ -63,6 +65,8 @@ interface CallContext {
   scopes: ScopeResolutionIndexes;
   caller: ScopeId;
   declaration: ScopeId;
+  extensionMethod?: SymbolDefinition;
+  argumentShapes?: ReferenceSite['argumentTypeClasses'];
 }
 
 export function actualArguments(
@@ -96,25 +100,28 @@ export function actualArguments(
   });
 }
 
-// The only implicit int-constant conversions which depend on its magnitude.
-// A literal token is nonnegative; negative expressions have no captured value.
-const MAX_CONSTANT = new Map<string, bigint>([
-  ['sbyte', 127n],
-  ['byte', 255n],
-  ['short', 32767n],
-  ['ushort', 65535n],
-  ['uint', 4294967295n],
-  ['ulong', 18446744073709551615n],
-  ['nuint', 4294967295n],
+// Bounds for implicit integer constant conversions, including native uint's
+// portable range. A captured constant may carry its normalized signed value.
+const CONSTANT_RANGE = new Map<string, readonly [bigint, bigint]>([
+  ['sbyte', [-128n, 127n]],
+  ['byte', [0n, 255n]],
+  ['short', [-32768n, 32767n]],
+  ['ushort', [0n, 65535n]],
+  ['uint', [0n, 4294967295n]],
+  ['ulong', [0n, 18446744073709551615n]],
+  ['nuint', [0n, 4294967295n]],
 ]);
 
 export function integerFits(arg: ExtensionArgument, target: string): Fit {
-  const max = MAX_CONSTANT.get(target);
-  if (arg.type === 'long' && target === 'ulong') return arg.integer ? 'yes' : 'unknown';
-  if (arg.type !== 'int' || max === undefined) return 'yes';
+  const range = CONSTANT_RANGE.get(target);
+  if (!range || (arg.type !== 'int' && !(arg.type === 'long' && target === 'ulong'))) return 'yes';
   if (!arg.integer) return 'unknown';
-  const n = BigInt(arg.integer.replaceAll('_', ''));
-  return n <= max ? 'yes' : 'no';
+  try {
+    const n = BigInt(arg.integer.replace(/[ul]+$/iu, '').replaceAll('_', ''));
+    return n >= range[0] && n <= range[1] ? 'yes' : 'no';
+  } catch {
+    return 'unknown';
+  }
 }
 
 function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
@@ -133,8 +140,14 @@ function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
   )
     return 'yes';
   if (!PREDEFINED.has(target)) return undefined;
+  if (
+    !isNativeInteger(arg.type) &&
+    (arg.type === target || canConvertNumeric(arg.type, target, false))
+  )
+    return 'yes';
   const conversions = LITERAL_TARGETS.get(arg.type);
-  if (!conversions) return 'unknown';
+  if (!conversions)
+    return isClosedPredefined(arg.type) && !isNativeInteger(arg.type) ? 'no' : 'unknown';
   if (!conversions.has(target)) return 'no';
   return integerFits(arg, target);
 }
@@ -334,7 +347,25 @@ export function matchExtensionArguments(
 ): ArgumentMatch {
   const slots = argumentSlots(args, params, ctx);
   if (!slots) return { fit: 'no', types: [] };
-  const fits = new Set(slots.map((s, i) => argumentFit(args[i], s.parameter, s.type, ctx)));
+  const fits = new Set(
+    slots.map((s, i) => {
+      const target = s.type.replace(/\?$/u, '');
+      if (ctx.extensionMethod && isNativeInteger(target)) {
+        // The declaration retains its receiver at slot zero.
+        const formal = ctx.extensionMethod.parameterTypeClasses?.[params.indexOf(s.parameter) + 1];
+        if (!hasBuiltinParameterIdentity(target, formal)) return 'unknown';
+      }
+      const arg = args[i];
+      if (
+        !arg.integer &&
+        ctx.argumentShapes?.[i]?.cv === 'none' &&
+        canConvertNumeric(arg.type, target, true) &&
+        !canConvertNumeric(arg.type, target, false)
+      )
+        return 'no';
+      return argumentFit(arg, s.parameter, s.type, ctx);
+    }),
+  );
   let fit: Fit = 'yes';
   if (fits.has('unknown')) fit = 'unknown';
   if (fits.has('no')) fit = 'no';

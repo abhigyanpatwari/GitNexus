@@ -37,41 +37,16 @@ const IMPLICIT_NUMERIC: ReadonlyMap<string, ReadonlySet<string>> = new Map(
   ).map(([from, to]) => [from, new Set<string>(to)]),
 );
 
-/** Conversions every non-negative constant of the source type satisfies. */
+/** Additional implicit conversions of an integer constant that fits the target. */
 const LITERAL_CONSTANT: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  ['int', new Set(['uint', 'nuint', 'ulong'])],
+  ['int', new Set(['sbyte', 'byte', 'short', 'ushort', 'uint', 'nuint', 'ulong'])],
   ['long', new Set(['ulong'])],
-]);
-
-/**
- * Numeric targets in an order consistent with C#'s better-conversion-target
- * rule: T1 precedes T2 when T1 converts implicitly to T2 and not back, or when
- * T1 is the signed and T2 the unsigned integral type of a listed pair.
- * Integral targets precede decimal; its order against float/double is
- * explicitly excluded from the per-argument dominance comparison.
- */
-export const TARGET_RANK: ReadonlyMap<string, number> = new Map([
-  ['sbyte', 1],
-  ['byte', 2],
-  ['short', 3],
-  ['ushort', 4],
-  ['int', 5],
-  ['nint', 6],
-  ['uint', 7],
-  ['long', 8],
-  ['nuint', 9],
-  ['ulong', 10],
-  ['float', 11],
-  ['double', 12],
-  ['decimal', 13],
 ]);
 
 /** Closed predefined types: no user-defined conversion can involve them. */
 export function isClosedPredefined(type: string): boolean {
   return IMPLICIT_NUMERIC.has(type) || type === 'bool' || type === 'string';
 }
-
-export const NARROW_INTEGERS = new Set(['sbyte', 'byte', 'short', 'ushort']);
 
 export function isLiftedValueType(type: string): boolean {
   return IMPLICIT_NUMERIC.has(type) || type === 'bool';
@@ -84,34 +59,59 @@ export function canConvertNumeric(arg: string, target: string, constant: boolean
   );
 }
 
-const SIGNED = new Set(['sbyte', 'short', 'int', 'nint', 'long']);
-const UNSIGNED = new Set(['byte', 'ushort', 'uint', 'nuint', 'ulong']);
+/** C# §12.6.4.7: “T₁ is S₁ or S₁? where S₁ is a signed integral type”.
+ * These are the specified signed/unsigned pairs for fixed-width integers. */
+const SIGNED_PREFERENCE: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['sbyte', new Set(['byte', 'ushort', 'uint', 'ulong'])],
+  ['short', new Set(['ushort', 'uint', 'ulong'])],
+  ['int', new Set(['uint', 'ulong'])],
+  ['long', new Set(['ulong'])],
+]);
 
-/** Better conversion target (§12.6.4.7). A nullable value type cannot
- * implicitly convert to a non-nullable numeric target. The signed target
- * preference applies to both the plain and nullable integral spellings. */
-/** Whether `candidate` is the better conversion target than `other`; each comes with its non-nullable spelling. */
+/** The native integer rules add these pairs to the fixed-width table. */
+const NATIVE_SIGNED_PREFERENCE: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['sbyte', new Set(['nuint'])],
+  ['short', new Set(['nuint'])],
+  ['int', new Set(['nuint'])],
+  ['nint', new Set(['nuint', 'ulong'])],
+  ['long', new Set(['nuint'])],
+]);
+
+/** Roslyn's BetterConversionTargetCore also prefers signed targets in these
+ * otherwise unordered pairs. For example, byte? cannot widen to short, and
+ * uint does not widen to nint. These entries keep their actual nullability. */
+const ROSLYN_SIGNED_PREFERENCE: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['short', new Set(['byte?'])],
+  ['int', new Set(['byte?', 'ushort?'])],
+  ['nint', new Set(['byte?', 'ushort?', 'uint', 'uint?'])],
+  ['nint?', new Set(['uint', 'uint?'])],
+  ['long', new Set(['byte?', 'ushort?', 'uint?'])],
+]);
+
 function betterNumericTarget(
   candidate: string,
   other: string,
   candidateType: string,
   otherType: string,
 ): boolean {
-  if (
-    SIGNED.has(candidateType) &&
-    UNSIGNED.has(otherType) &&
-    TARGET_RANK.get(candidateType)! < TARGET_RANK.get(otherType)!
-  )
-    return true;
   return (
-    (!candidate.endsWith('?') || other.endsWith('?')) &&
-    IMPLICIT_NUMERIC.get(candidateType)!.has(otherType)
+    SIGNED_PREFERENCE.get(candidateType)?.has(otherType) === true ||
+    NATIVE_SIGNED_PREFERENCE.get(candidateType)?.has(otherType) === true ||
+    ROSLYN_SIGNED_PREFERENCE.get(candidate)?.has(other) === true
   );
 }
 
-export function unorderedConversionTargets(left: string, right: string): boolean {
+export function compareNumericTargets(left: string, right: string): number | undefined {
   const a = left.replace(/\?$/u, '');
   const b = right.replace(/\?$/u, '');
-  if (a === b || !IMPLICIT_NUMERIC.has(a) || !IMPLICIT_NUMERIC.has(b)) return false;
-  return !betterNumericTarget(left, right, a, b) && !betterNumericTarget(right, left, b, a);
+  const fromA = IMPLICIT_NUMERIC.get(a);
+  const fromB = IMPLICIT_NUMERIC.get(b);
+  if (!fromA || !fromB) return undefined;
+  // First compare implicit conversions between the complete (possibly nullable) targets.
+  const leftToRight = (!left.endsWith('?') || right.endsWith('?')) && (a === b || fromA.has(b));
+  const rightToLeft = (!right.endsWith('?') || left.endsWith('?')) && (a === b || fromB.has(a));
+  if (leftToRight !== rightToLeft) return leftToRight ? -1 : 1;
+  if (betterNumericTarget(left, right, a, b)) return -1;
+  if (betterNumericTarget(right, left, b, a)) return 1;
+  return 0;
 }

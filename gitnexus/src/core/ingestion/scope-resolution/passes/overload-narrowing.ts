@@ -92,9 +92,10 @@ export type ConversionRankFn = ((
   readonly ranksDeclaredParameterTypes?: boolean;
   /** Provider spelling of a trailing marker that repeats for expanded arguments. */
   readonly variadicParameterMarker?: string;
-  /** Two viable non-identity conversions can have unordered targets. Neither
-   * wins this slot, so a different argument may still decide the call. */
-  readonly unorderedConversionTargets?: (left: string, right: string) => boolean;
+  /** Order two viable non-identity targets when their preference depends on
+   * the pair. Negative favors left, positive favors right, zero ties, and
+   * undefined delegates to the individual conversion ranks. */
+  readonly compareConversionTargets?: (left: string, right: string) => number | undefined;
 };
 
 /**
@@ -436,7 +437,15 @@ function rankByConversion(
   )
     return candidates;
   if (viable.length <= 1) return viable.map((v) => v.def);
-  if (rankFn.unorderedConversionTargets || viable.some((v) => v.ranks.includes(undefined))) {
+  if (rankFn.compareConversionTargets) {
+    // A pairwise preference need not be transitive. A single undominated
+    // candidate can still tie a competitor that a third candidate beats.
+    const winner = viable.find((a) =>
+      viable.every((b) => a === b || dominatesWithUnranked(a, b, rankFn)),
+    );
+    return winner ? [winner.def] : viable.map((v) => v.def);
+  }
+  if (viable.some((v) => v.ranks.includes(undefined))) {
     return viable
       .filter((b) => !viable.some((a) => a !== b && dominatesWithUnranked(a, b, rankFn)))
       .map((v) => v.def);
@@ -503,14 +512,17 @@ function dominatesWithUnranked(
     if (right === undefined) {
       if (left !== 0) return false;
       better = true;
-    } else if (
-      !rankFn.unorderedConversionTargets?.(
-        parameterTypeAt(a.params, i, rankFn)!,
-        parameterTypeAt(b.params, i, rankFn)!,
-      )
-    ) {
-      if (left > right) return false;
-      if (left < right) better = true;
+    } else {
+      const order =
+        left !== 0 && right !== 0
+          ? rankFn.compareConversionTargets?.(
+              parameterTypeAt(a.params, i, rankFn)!,
+              parameterTypeAt(b.params, i, rankFn)!,
+            )
+          : undefined;
+      const comparison = order ?? left - right;
+      if (comparison > 0) return false;
+      if (comparison < 0) better = true;
     }
   }
   return better;

@@ -251,7 +251,9 @@ export function recordExtensionCall(
   args: readonly SyntaxNode[],
   types: readonly string[],
   typeOf: (expr: SyntaxNode) => string,
-  localReference: (expr: SyntaxNode) => Pick<ExtensionArgument, 'type' | 'storage'> | undefined,
+  localReference: (
+    expr: SyntaxNode,
+  ) => Pick<ExtensionArgument, 'type' | 'storage' | 'integer'> | undefined,
 ): void {
   if (!args.length) return;
   const values = args.map((arg, i) => {
@@ -262,7 +264,17 @@ export function recordExtensionCall(
     const mode = arg.children.find((child) => ['ref', 'out', 'in'].includes(child.type));
     if (mode) value.mode = mode.type;
     if (expr?.type === 'identifier') value.variable = expr.text;
-    if (mode && expr?.type === 'identifier') Object.assign(value, localReference(expr));
+    if (
+      expr?.type === 'identifier' &&
+      (mode || !value.type || value.type === 'int' || value.type === 'long')
+    ) {
+      const local = localReference(expr);
+      if (mode) Object.assign(value, local);
+      else if (local?.integer) {
+        value.type = local.type;
+        value.integer = local.integer;
+      }
+    }
     if (expr?.type === 'integer_literal') value.integer = expr.text;
     if (expr?.type === 'default_expression' && expr.text === 'default') value.type = 'default';
     return value;

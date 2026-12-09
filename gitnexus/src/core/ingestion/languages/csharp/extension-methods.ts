@@ -44,11 +44,9 @@ import { invocationHierarchy, type InvocationHierarchy } from './invocation-hier
 import { lookupInvocationMember } from './invocation-members.js';
 import {
   canConvertNumeric,
+  compareNumericTargets,
   isLiftedValueType,
-  NARROW_INTEGERS,
-  TARGET_RANK,
   isClosedPredefined,
-  unorderedConversionTargets,
 } from './conversion-rank.js';
 import { csharpVariadicOverloads } from './variadic-overloads.js';
 import { frameworkListRank, integerToken } from './conversion-shapes.js';
@@ -73,31 +71,29 @@ export function csharpConversionRank(
   if (!hasBuiltinParameterIdentity(target, formal)) return undefined;
   if (target === 'object') return 14;
   if (!isClosedPredefined(target)) return undefined;
-  return numericRank(argType, target, lift, literal);
+  return numericRank(argType, target, literal);
 }
 
 function numericRank(
   argType: string,
   target: string,
-  lift: number,
   literal?: ParameterTypeClass,
 ): number | undefined {
-  const rank = TARGET_RANK.get(target);
-  if (rank === undefined) return Infinity;
-  const constant = literal?.cv !== 'none';
-  if (canConvertNumeric(argType, target, constant)) return rank + lift;
-  if (constant && argType === 'int' && NARROW_INTEGERS.has(target)) {
-    const integer = integerToken(literal);
-    if (!integer) return undefined;
-    return integerFits({ type: argType, integer }, target) === 'yes' ? rank + lift : Infinity;
-  }
-  return Infinity;
+  // All proven numeric conversions precede boxing. Competing numeric
+  // targets use compareNumericTargets after exact expression matches.
+  if (canConvertNumeric(argType, target, false)) return 1;
+  if (!canConvertNumeric(argType, target, true) || literal?.cv === 'none') return Infinity;
+  const integer = literal?.cv === 'const' && integerToken(literal);
+  if (!integer) return undefined;
+  const fit = integerFits({ type: argType, integer }, target);
+  if (fit === 'unknown') return undefined;
+  return fit === 'yes' ? 1 : Infinity;
 }
 
 csharpConversionRank.unknownArgumentsAreOpaque = true;
 csharpConversionRank.ranksDeclaredParameterTypes = true;
 csharpConversionRank.variadicParameterMarker = 'params';
-csharpConversionRank.unorderedConversionTargets = unorderedConversionTargets;
+csharpConversionRank.compareConversionTargets = compareNumericTargets;
 
 const THIS_PARAMETER = /^this\s+/u;
 
@@ -687,6 +683,7 @@ function receiverMatch(candidate: ExtensionCandidate, call: CallEvidence): Recei
 }
 
 interface CallEvidence {
+  argumentShapes: ReferenceSite['argumentTypeClasses'];
   args: readonly ExtensionArgument[];
   scope: ScopeId;
   path: string;
@@ -712,6 +709,8 @@ function checkCandidate(
     caller: call.scope,
     declaration: candidate.scope,
     scopes: call.scopes,
+    extensionMethod: def,
+    argumentShapes: call.argumentShapes,
   });
   if (fit === 'no') return undefined;
   const eligible = receiver.fit === 'yes' && fit === 'yes' && generic.fit === 'yes';
@@ -732,12 +731,21 @@ function insideOwner(
 }
 
 function betterArgument(arg: ExtensionArgument, a: string, b: string): boolean {
-  const shape: ParameterTypeClass | undefined = arg.integer
-    ? undefined
-    : { base: arg.type, cv: 'none', indirection: 'value', pointerDepth: 0 };
+  // Both candidates have already proved applicability. Exact expression
+  // matches precede the pairwise comparison of their conversion targets.
+  if (arg.type === a || arg.type === b) return arg.type === a && a !== b;
+  const preference = compareNumericTargets(a, b);
+  if (preference !== undefined) return preference < 0;
+  const shape = {
+    base: arg.type,
+    cv: arg.integer ? 'const' : 'none',
+    indirection: 'value',
+    pointerDepth: 0,
+    integer: arg.integer,
+  } as const;
   const left = csharpConversionRank(arg.type, a, shape);
   const right = csharpConversionRank(arg.type, b, shape);
-  if (left === undefined || unorderedConversionTargets(a, b)) return false;
+  if (left === undefined) return false;
   return right === undefined ? left === 0 : left < right;
 }
 
@@ -844,6 +852,7 @@ export function resolveCsharpExtensionMember(
     if (written !== simpleName(ownerDef)) return undefined;
   }
   const call: CallEvidence = {
+    argumentShapes: site.argumentTypeClasses,
     args: actual,
     scope: site.inScope,
     path,

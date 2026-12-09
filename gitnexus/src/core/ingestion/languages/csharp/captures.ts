@@ -931,7 +931,7 @@ interface ScopeLocal {
 /** A local shadows an enclosing field even when its type or assignment state is unknown. */
 function localReferenceArgument(
   identifier: SyntaxNode,
-): Pick<ExtensionArgument, 'type' | 'storage'> | undefined {
+): Pick<ExtensionArgument, 'type' | 'storage' | 'integer'> | undefined {
   const name = canonicalName(identifier.text);
   let child = identifier;
   for (let node = identifier.parent; node; child = node, node = node.parent) {
@@ -945,9 +945,14 @@ function localReferenceArgument(
         type?.type === 'implicit_type' && local.value
           ? inferExpressionType(local.value)
           : type?.text;
+      const storage = local.value ? localStorage(local.type) : 'out-only';
       return {
+        integer:
+          storage === 'invalid' && local.value?.type === 'integer_literal'
+            ? local.value.text
+            : undefined,
         type: typeof spelling === 'string' ? spelling : '',
-        storage: local.value ? localStorage(local.type) : 'out-only',
+        storage,
       };
     }
     if (CALLABLE_SCOPE_TYPES.has(node.type)) {
