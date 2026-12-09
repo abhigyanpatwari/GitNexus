@@ -857,6 +857,34 @@ function inferredMemberResult(
   return undefined;
 }
 
+/** The fold position of a member typed by a binding in its class scope. */
+function declaredMemberState(
+  owner: SymbolDefinition,
+  memberType: TypeRef,
+  scopes: ScopeResolutionIndexes,
+  options: ResolveCompoundReceiverOptions,
+  invoked: boolean,
+): FoldState {
+  // A receiver-relative result is the class the member was called on,
+  // which may be a subclass of the class that declares it.
+  const def =
+    invoked && memberType.receiverRelative === true
+      ? owner
+      : classOfDeclaredType(memberType, scopes, options, options.stripTypePreservingDecoration);
+  // The declared type is reported even when it resolved to no class:
+  // `Promise<User>` and `[]Repo` name nothing in the workspace, and an
+  // await or index step unwrapping them is exactly how they become
+  // resolvable. Returning `undefined` here would strand those shapes. A
+  // `def` that stayed absent is reported as absent, NOT as the previous
+  // owner, so nothing may fold an ordinary member off this position.
+  return {
+    def,
+    declaredType: memberType.declaredSpelling ?? memberType.rawName,
+    declaredAtScope: memberType.declaredAtScope,
+    lookupPosition: memberType.lookupPosition,
+  };
+}
+
 function typeOfMemberOnClass(
   owner: SymbolDefinition,
   memberName: string,
@@ -882,24 +910,7 @@ function typeOfMemberOnClass(
     const classScope = classScopeByDefId.get(ownerId);
     const memberType = classScope?.typeBindings.get(memberName);
     if (memberType !== undefined) {
-      // A receiver-relative result is the class the member was called on,
-      // which may be a subclass of the class that declares it.
-      const def =
-        invoked && memberType.receiverRelative === true
-          ? owner
-          : classOfDeclaredType(memberType, scopes, options, options.stripTypePreservingDecoration);
-      // The declared type is reported even when it resolved to no class:
-      // `Promise<User>` and `[]Repo` name nothing in the workspace, and an
-      // await or index step unwrapping them is exactly how they become
-      // resolvable. Returning `undefined` here would strand those shapes. A
-      // `def` that stayed absent is reported as absent, NOT as the previous
-      // owner, so nothing may fold an ordinary member off this position.
-      return {
-        def,
-        declaredType: memberType.declaredSpelling ?? memberType.rawName,
-        declaredAtScope: memberType.declaredAtScope,
-        lookupPosition: memberType.lookupPosition,
-      };
+      return declaredMemberState(owner, memberType, scopes, options, invoked);
     }
     // Languages whose binding-scope hook hoists a method's return-type binding
     // out of the class body and onto an ancestor (Module) scope keep NOTHING in
