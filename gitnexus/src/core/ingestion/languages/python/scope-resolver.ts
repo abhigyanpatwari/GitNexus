@@ -20,8 +20,11 @@ import type {
   ArityVerdict,
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
-import { registerPythonKeyDefinitions, pythonNamedIndexValidation } from './index-declarations.js';
-import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import {
+  registerPythonKeyDefinitions,
+  pythonIndexedElement,
+  pythonNamedIndexValidation,
+} from './index-declarations.js';
 import { pythonProvider } from '../python.js';
 import { expandPythonWildcardNames, pythonModuleExports } from './expand-wildcards.js';
 import {
@@ -172,7 +175,7 @@ const pythonScopeResolver: ScopeResolver = {
   // `cfg['k'].run()` on a `__getitem__`-bearing class from folding onto the
   // class itself. Answering the route at all is what keeps `repos[0].save()`
   // resolving.
-  elementTypeOf: indexOnlyElementType,
+  elementTypeOf: pythonIndexedElement,
   indexValidationElementType: pythonNamedIndexValidation,
 
   // Python is dynamically typed — field-fallback heuristic on, return-

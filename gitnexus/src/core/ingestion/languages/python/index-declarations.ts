@@ -197,6 +197,20 @@ function namesNonIndexable(value: string, ctx: Context): boolean {
   );
   return declaredFact(constructor, ctx)?.kind === 'plain';
 }
+export const sequenceSliceOperand = '<sequence-slice>';
+
+/** A concrete list or tuple slice keeps its container type for the next index. */
+export function pythonIndexedElement(
+  container: string,
+  via: ElementAccessRoute,
+): string | undefined {
+  if (via.kind === 'index' && via.operand?.value === sequenceSliceOperand) {
+    if (via.selectedMember) via.markMemberlessElement?.();
+    return container;
+  }
+  return indexOnlyElementType(container, via);
+}
+
 export function pythonNamedIndexValidation(
   container: string,
   via: ElementAccessRoute,
@@ -208,7 +222,7 @@ export function pythonNamedIndexValidation(
     namesNonIndexable(via.operand.value, via.declarationContext)
   )
     return via.rejectOperand?.();
-  return indexOnlyElementType(container, via);
+  return pythonIndexedElement(container, via);
 }
 export function namedPythonSequenceKey(key: SyntaxNode): IndexOperand | undefined {
   if (key.type === 'identifier') return { kind: 'literal', value: `<sequence>.value.${key.text}` };
