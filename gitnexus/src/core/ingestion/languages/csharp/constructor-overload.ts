@@ -213,11 +213,13 @@ function better(
   args: readonly Argument[],
   conversions: ConversionContext,
 ): boolean {
-  const preferences = args.map((arg, i) =>
-    conversionPreference(arg.type, left.parameters[i].type, right.parameters[i].type, conversions),
+  const preferences = new Set(
+    args.map((arg, i) =>
+      conversionPreference(arg.type, left.parameters[i].type, right.parameters[i].type, conversions),
+    ),
   );
-  if (preferences.includes(-1)) return false;
-  if (preferences.includes(1)) return true;
+  if (preferences.has(-1)) return false;
+  if (preferences.has(1)) return true;
   return (
     left.parameters.every(
       (p, i) =>
