@@ -55,7 +55,7 @@ import type {
   ScopeId,
   SymbolDefinition,
 } from 'gitnexus-shared';
-import { isSelectableImport } from 'gitnexus-shared';
+import { EdgeConfidence, isSelectableImport } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../graph/types.js';
 import type { ScopeResolutionIndexes } from './model/scope-resolution-indexes.js';
 import { toZeroBasedLine } from './utils/line-base.js';
@@ -156,7 +156,7 @@ export function emitScopeGraph(input: {
         sourceId: scope.parent,
         targetId: scope.id,
         type: 'CONTAINS',
-        confidence: 1,
+        confidence: EdgeConfidence.scopeContainment,
         reason: 'scope-tree parent/child',
       });
       scopeEdgesEmitted++;
@@ -168,7 +168,7 @@ export function emitScopeGraph(input: {
         sourceId: scope.id,
         targetId: def.nodeId,
         type: 'DEFINES',
-        confidence: 1,
+        confidence: EdgeConfidence.scopeDefinition,
         reason: 'scope.ownedDefs',
       });
       scopeEdgesEmitted++;
@@ -177,11 +177,14 @@ export function emitScopeGraph(input: {
 
   for (const scopeId of scopes.imports.scopes()) {
     scopes.imports.forEachTarget(scopeId, (targetFile, edge) => {
-      // A group's metadata describes the statement; resolve each target's
-      // module through the shared index without retaining per-file edges.
+      // A group's metadata describes the statement (a nameless wildcard, or a
+      // module import's statement edge with `targetFile: null`); resolve each
+      // target's module through the shared index without retaining per-file
+      // edges.
       const targetModuleScope =
         edge.targetModuleScope ??
-        (!isSelectableImport(edge) && edge.linkStatus !== 'unresolved'
+        ((!isSelectableImport(edge) || edge.groupsFiles === true) &&
+        edge.linkStatus !== 'unresolved'
           ? scopes.moduleScopes.get(targetFile)
           : undefined);
       if (targetModuleScope === undefined) return;
@@ -190,7 +193,10 @@ export function emitScopeGraph(input: {
         sourceId: scopeId,
         targetId: targetModuleScope,
         type: 'IMPORTS',
-        confidence: edge.linkStatus === 'unresolved' ? 0.5 : 1,
+        confidence:
+          edge.linkStatus === 'unresolved'
+            ? EdgeConfidence.unresolvedImport
+            : EdgeConfidence.resolvedImport,
         reason: `import ${edge.kind} ${edge.localName}`,
       });
       scopeEdgesEmitted++;

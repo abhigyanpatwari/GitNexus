@@ -73,6 +73,7 @@ import {
   bindsTypeParameter,
   findClassBindingInScope,
   findEnclosingClassDef,
+  lookupBindingsAt,
   lookupNameClaim,
   resolveQualifiedInheritanceBase,
 } from './scope-resolution/scope/walkers.js';
@@ -187,6 +188,7 @@ export function createReferenceLookup(
             if (name === currentSite?.name) lexicalClaim = claim;
           },
     scopes: scopes.scopeTree,
+    bindingsAt: (scope, name) => lookupBindingsAt(scope, name, scopes),
     defs: scopes.defs,
     qualifiedNames: scopes.qualifiedNames,
     moduleScopes: scopes.moduleScopes,

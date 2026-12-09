@@ -1,3 +1,4 @@
+import { inSeries } from '../../../../lib/utils.js';
 import type Parser from 'tree-sitter';
 import { requireVendoredGrammar } from '../../../tree-sitter/vendored-grammars.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
@@ -36,6 +37,7 @@ import {
   EXCHANGE_ANNOTATION_TO_HTTP,
   parseRequestLine,
   pushPrefix,
+  springProviderPath,
   scanSpringInheritanceProject,
   OPENFEIGN_FRAMEWORK,
   HTTP_INTERFACE_FRAMEWORK,
@@ -1351,8 +1353,8 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       }
       const constants = new Map<string, ModuleConstants>();
       const releaseTrees = args.releaseTrees ?? createTreeReleaser();
-      for (const rel of args.files) {
-        if (!rel.endsWith('.kt') && !rel.endsWith('.kts')) continue;
+      await inSeries(args.files, async (rel) => {
+        if (!rel.endsWith('.kt') && !rel.endsWith('.kts')) return;
         try {
           const src = args.readFile(rel);
           // Cheap content gate: only constant-DEFINITION candidates are parsed
@@ -1361,11 +1363,11 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
           // import table from the tree it already holds, on demand, for the
           // rare file that actually references a constant. A gate that also
           // matched `import …` would parse the entire repository here.
-          if (!src || !isKotlinConstantFile(src)) continue;
+          if (!src || !isKotlinConstantFile(src)) return;
           // Lets the previous iterations' dropped trees be freed.
           await releaseTrees();
           const tree = args.parseSource(args.parser, src);
-          if (!tree) continue;
+          if (!tree) return;
           // The context outlives this file; the clone copies the strings sliced
           // from its source, so they do not keep the whole source alive.
           const mc = structuredClone(extractKotlinModuleConstants(tree));
@@ -1382,9 +1384,8 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         } catch {
           // Per-file resilience: one unreadable/oversized/ill-formed file must
           // not forfeit the whole repo's constant map.
-          continue;
         }
-      }
+      });
       return { constants, index: buildKotlinConstantIndex(constants) };
     },
     scan(tree, repoContext, fileRel) {
@@ -1614,7 +1615,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             role: 'provider',
             framework: 'spring',
             method: httpMethod,
-            path: joinPath(prefix, rawPath),
+            path: springProviderPath(prefix, rawPath),
             name: nameNode?.text ?? null,
             // Spring providers are named controller methods resolved BY NAME, so
             // `line` is inert — a named provider never falls through to line-span

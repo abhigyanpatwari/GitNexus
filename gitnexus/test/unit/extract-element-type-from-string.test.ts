@@ -180,7 +180,7 @@ describe('extractElementTypeFromString', () => {
     const element = 'A'.repeat(2041);
     const input = `Array<${element}>`;
 
-    expect(input.length).toBe(2048);
+    expect(input).toHaveLength(2048);
     expect(extractElementTypeFromString(input)).toBe(element);
   });
 
@@ -188,7 +188,7 @@ describe('extractElementTypeFromString', () => {
     const element = 'A'.repeat(2042);
     const input = `Array<${element}>`;
 
-    expect(input.length).toBe(2049);
+    expect(input).toHaveLength(2049);
     expect(extractElementTypeFromString(input)).toBeUndefined();
   });
 

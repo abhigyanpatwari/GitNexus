@@ -187,6 +187,10 @@ export async function resolveWatchOptions(
   );
   const branch =
     merged.branch === undefined ? undefined : validateBranchName(merged.branch, '--branch');
+  // Same refusal as a one-shot analyze: a blank name must not reach the registry.
+  if (merged.name?.trim() === '') {
+    throw new Error('--name must not be empty.');
+  }
   const workerPoolSize = positiveInteger(merged.workers, '--workers');
   const workerTimeoutSeconds = positiveInteger(merged.workerTimeout, 'workerTimeout');
   const maxFileSize = positiveInteger(merged.maxFileSize, 'maxFileSize', MAX_FILE_SIZE_KB);
@@ -334,7 +338,11 @@ export async function startWatchFileLoop(
   let closed = false;
   const queue = new WatchRefreshQueue(
     async (paths) => {
-      if (paths.some(isIgnoreControl) || !ignoreControlValid) {
+      if (
+        paths.some(isIgnoreControl) ||
+        paths.some(ignorePath.declarationCoverageChanged) ||
+        !ignoreControlValid
+      ) {
         const retryingInvalidControls = !ignoreControlValid;
         try {
           ignorePath = await createWatchIgnorePredicate(repoPath, { noGitignore });

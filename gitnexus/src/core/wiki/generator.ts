@@ -11,9 +11,11 @@
  */
 
 import fs from 'fs/promises';
+import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import path from 'path';
-import { execFileSync } from 'child_process';
+import { execFileSync } from 'node:child_process';
+import { compareCodeUnits, inSeries } from '../../lib/utils.js';
 
 import {
   initWikiDb,
@@ -92,9 +94,14 @@ function resolveWikiGit(): string | undefined {
   const candidates =
     process.platform === 'win32'
       ? [
-          path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'cmd', 'git.exe'),
           path.join(
-            process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)',
+            process.env.ProgramFiles ?? String.raw`C:\Program Files`,
+            'Git',
+            'cmd',
+            'git.exe',
+          ),
+          path.join(
+            process.env['ProgramFiles(x86)'] ?? String.raw`C:\Program Files (x86)`,
             'Git',
             'cmd',
             'git.exe',
@@ -170,6 +177,11 @@ export interface ModuleTreeNode {
 
 export type ProgressCallback = (phase: string, percent: number, detail?: string) => void;
 
+interface MissingWikiPages {
+  modules: Set<string>;
+  overview: boolean;
+}
+
 export interface WikiRunResult {
   pagesGenerated: number;
   mode: 'full' | 'incremental' | 'up-to-date';
@@ -184,11 +196,17 @@ interface Regrouping {
   changedFiles: string[];
 }
 
+/** A saved page to move to the slug its module was given. */
+interface PageMove {
+  oldPath: string;
+  targetSlug: string;
+}
+
 /** `value` as JSON with every object's keys in name order; arrays keep theirs. */
 const keyOrderFreeJson = (value: unknown): string =>
   JSON.stringify(value, (_key, item: unknown) =>
     item && typeof item === 'object' && !Array.isArray(item)
-      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => compareCodeUnits(a, b)))
       : item,
   );
 
@@ -389,16 +407,7 @@ export class WikiGenerator {
     const existingMeta = await this.loadWikiMeta();
     const currentCommit = this.getCurrentCommit();
     const forceMode = this.options.force;
-
-    // Up-to-date check (skip if --force)
-    if (
-      !forceMode &&
-      currentCommit &&
-      existingMeta &&
-      existingMeta.fromCommit === currentCommit &&
-      !existingMeta.failedModules?.length &&
-      !existingMeta.regrouping
-    ) {
+    if (!forceMode && existingMeta?.fromCommit) {
       const currentLang = this.effectiveLang();
       const metaLang = existingMeta.lang ?? '';
       if (currentLang !== metaLang) {
@@ -408,6 +417,31 @@ export class WikiGenerator {
           `Wiki was generated in ${prevDisplay}; use --force to regenerate in ${nextDisplay}.`,
         );
       }
+    }
+
+    // Review and interrupted regrouping own their output plans; repair only a
+    // previously published wiki during normal generation.
+    const missingPages =
+      !forceMode &&
+      !this.options.reviewOnly &&
+      !this.options.useSavedTree &&
+      existingMeta?.fromCommit &&
+      !existingMeta.regrouping &&
+      Array.isArray(existingMeta.moduleTree)
+        ? await this.findMissingPages(existingMeta.moduleTree)
+        : undefined;
+
+    // Up-to-date check (skip if --force)
+    if (
+      !forceMode &&
+      currentCommit &&
+      existingMeta &&
+      existingMeta.fromCommit === currentCommit &&
+      !existingMeta.failedModules?.length &&
+      !existingMeta.regrouping &&
+      !missingPages?.modules.size &&
+      !missingPages?.overview
+    ) {
       // Still regenerate the HTML viewer in case it's missing
       await this.ensureHTMLViewer();
       return { pagesGenerated: 0, mode: 'up-to-date', failedModules: [] };
@@ -419,8 +453,19 @@ export class WikiGenerator {
       // A failure must not leave the previous wiki marked complete at this commit.
       await fs.rm(path.join(this.wikiDir, 'meta.json'), { force: true });
       await this.discardSavedGrouping(existingMeta);
+
       // Delete existing module pages so they get regenerated
-      const existingFiles = await fs.readdir(this.wikiDir).catch(() => [] as string[]);
+      let existingFiles: string[];
+      try {
+        existingFiles = await fs.readdir(this.wikiDir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          existingFiles = [];
+        } else {
+          throw error;
+        }
+      }
+
       for (const f of existingFiles) {
         if (f.endsWith('.md')) {
           try {
@@ -438,16 +483,7 @@ export class WikiGenerator {
     let result: WikiRunResult;
     try {
       if (!forceMode && existingMeta && existingMeta.fromCommit) {
-        const currentLang = this.effectiveLang();
-        const metaLang = existingMeta.lang ?? '';
-        if (currentLang !== metaLang) {
-          const prevDisplay = metaLang || 'english (default)';
-          const nextDisplay = currentLang || 'english (default)';
-          throw new Error(
-            `Wiki was generated in ${prevDisplay}; use --force to regenerate in ${nextDisplay}.`,
-          );
-        }
-        result = await this.incrementalUpdate(existingMeta, currentCommit);
+        result = await this.incrementalUpdate(existingMeta, currentCommit, missingPages);
       } else {
         result = await this.fullGeneration(currentCommit);
       }
@@ -467,7 +503,10 @@ export class WikiGenerator {
 
   private async ensureHTMLViewer(): Promise<void> {
     // Only generate if there are markdown pages to bundle
-    const dirEntries = await fs.readdir(this.wikiDir).catch(() => [] as string[]);
+    const dirEntries = await fs.readdir(this.wikiDir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
     const hasMd = dirEntries.some((f) => f.endsWith('.md'));
     if (!hasMd) return;
 
@@ -621,7 +660,7 @@ export class WikiGenerator {
     const edited = groupAgain ? null : await this.readSavedTree('module_tree.json');
     if (edited) {
       this.onProgress('grouping', 25, 'Using edited module tree');
-      return edited;
+      return this.repairSavedTreeSlugs(edited, 'module_tree.json');
     }
 
     // Check for existing immutable snapshot (resumability)
@@ -629,7 +668,7 @@ export class WikiGenerator {
     const snapshot = groupAgain ? null : await this.readSavedTree('first_module_tree.json');
     if (snapshot) {
       this.onProgress('grouping', 25, 'Using existing module tree (resuming)');
-      return snapshot;
+      return this.repairSavedTreeSlugs(snapshot, 'first_module_tree.json');
     }
 
     this.onProgress('grouping', 15, 'Grouping files into modules (LLM)...');
@@ -660,15 +699,17 @@ export class WikiGenerator {
 
     // Convert to tree nodes
     const tree: ModuleTreeNode[] = [];
-    // Pages of a split module get names whose slugs no other page uses, the
-    // overview's included. A page's slug is empty only when its module's is,
-    // and the module's slug is in the set.
-    const takenSlugs = new Set([
-      'overview',
-      ...Object.keys(grouping).map((name) => this.slugify(name)),
-    ]);
-    for (const [moduleName, modulePaths] of Object.entries(grouping)) {
-      const slug = this.slugify(moduleName);
+    // Every module, not only split children, gets a unique nonempty slug so
+    // later pages are not written to the same .md file as an earlier one.
+    const takenSlugs = new Set(['overview']);
+    const moduleSlugs = new Map(
+      Object.keys(grouping).map((moduleName) => [
+        moduleName,
+        this.allocateSlug(moduleName, takenSlugs),
+      ]),
+    );
+    await inSeries(Object.entries(grouping), async ([moduleName, modulePaths]) => {
+      const slug = moduleSlugs.get(moduleName)!;
       const node: ModuleTreeNode = { name: moduleName, slug, files: modulePaths };
 
       // Token budget check — split if too large
@@ -694,7 +735,7 @@ export class WikiGenerator {
       }
 
       tree.push(node);
-    }
+    });
 
     const catchAll = tree.find((node) => node.name === 'Other');
     if (catchAll) catchAll.catchAll = true;
@@ -1137,9 +1178,26 @@ export class WikiGenerator {
 
   // ─── Incremental Updates ────────────────────────────────────────────
 
+  private async findMissingPages(tree: ModuleTreeNode[]): Promise<MissingWikiPages> {
+    const files = new Set(await fs.readdir(this.wikiDir));
+    const modules = new Set<string>();
+    for (const node of tree) {
+      let needsParent = !files.has(`${node.slug}.md`);
+      for (const child of node.children ?? []) {
+        if (!files.has(`${child.slug}.md`)) {
+          modules.add(child.name);
+          needsParent = true;
+        }
+      }
+      if (needsParent) modules.add(node.name);
+    }
+    return { modules, overview: !files.has('overview.md') };
+  }
+
   private async incrementalUpdate(
     existingMeta: WikiMeta,
     currentCommit: string,
+    missingPages?: MissingWikiPages,
   ): Promise<WikiRunResult> {
     this.onProgress('incremental', 5, 'Detecting changes...');
 
@@ -1169,7 +1227,12 @@ export class WikiGenerator {
       return { ...fullResult, mode: 'incremental' };
     }
 
-    if (changedFiles.length === 0 && !existingMeta.failedModules?.length) {
+    if (
+      changedFiles.length === 0 &&
+      !existingMeta.failedModules?.length &&
+      !missingPages?.modules.size &&
+      !missingPages?.overview
+    ) {
       // No file changes but commit differs (e.g. merge commit)
       await this.saveWikiMeta({
         ...existingMeta,
@@ -1184,6 +1247,7 @@ export class WikiGenerator {
 
     // Determine affected modules
     const affectedModules = new Set(existingMeta.failedModules ?? []);
+    for (const name of missingPages?.modules ?? []) affectedModules.add(name);
     const newFiles: string[] = [];
     // A file no module lists is new when the graph indexes it and its path did
     // not exist at the last generation. An edit to a file a reviewed tree left
@@ -1250,11 +1314,40 @@ export class WikiGenerator {
           (legacyOther ? nodes.find(isLegacyOther) : undefined)
         );
       };
+      /** The number of leading directories two file paths have in common. */
+      const sharedDirs = (a: string, b: string): number => {
+        const left = a.split('/').slice(0, -1);
+        const right = b.split('/').slice(0, -1);
+        let shared = 0;
+        while (shared < left.length && shared < right.length && left[shared] === right[shared]) {
+          shared++;
+        }
+        return shared;
+      };
+      /**
+       * The sub-module of a split catch-all that a new file belongs with: the
+       * one holding a file in the deepest directory it shares with the new
+       * file. With no directory in common, the last sub-module, as before.
+       */
+      const closestChild = (children: ModuleTreeNode[], file: string): ModuleTreeNode => {
+        let best = children.at(-1) ?? children[0];
+        let bestShared = 0;
+        for (const child of children) {
+          for (const existing of child.files) {
+            const shared = sharedDirs(existing, file);
+            if (shared > bestShared) {
+              best = child;
+              bestShared = shared;
+            }
+          }
+        }
+        return best;
+      };
       const addFiles = (
         tree: ModuleTreeNode[],
         files: string[],
         other: ModuleTreeNode | undefined,
-      ): ModuleTreeNode => {
+      ): ModuleTreeNode[] => {
         if (!other) {
           let slug = 'other';
           let suffix = 2;
@@ -1269,17 +1362,30 @@ export class WikiGenerator {
           tree.push(other);
         }
         other.catchAll = true;
-        const leaf = other.children?.at(-1) ?? other;
-        leaf.files.push(...files);
-        return leaf;
+        // A parent page is built from its sub-module pages, so a new file of a
+        // split catch-all goes to the sub-module it is closest to.
+        const children = other.children?.length ? other.children : undefined;
+        if (!children) {
+          other.files.push(...files);
+          return [other];
+        }
+        const leaves = new Set<ModuleTreeNode>();
+        for (const file of files) {
+          const leaf = closestChild(children, file);
+          leaf.files.push(file);
+          leaves.add(leaf);
+        }
+        return [...leaves];
       };
 
       const hadOther = findCatchAll(moduleTree);
-      const leaf = addFiles(moduleTree, newFiles, hadOther);
-      if (!hadOther) newOtherPage = path.join(this.wikiDir, `${leaf.slug}.md`);
-      affectedModules.add(leaf.name);
-      for (const parent of moduleTree) {
-        if (parent.children?.includes(leaf)) affectedModules.add(parent.name);
+      const filled = addFiles(moduleTree, newFiles, hadOther);
+      if (!hadOther) newOtherPage = path.join(this.wikiDir, `${filled[0].slug}.md`);
+      for (const leaf of filled) {
+        affectedModules.add(leaf.name);
+        for (const parent of moduleTree) {
+          if (parent.children?.includes(leaf)) affectedModules.add(parent.name);
+        }
       }
       existingMeta.moduleFiles = this.extractModuleFiles(moduleTree);
 
@@ -1300,7 +1406,7 @@ export class WikiGenerator {
     const removePage = (node: ModuleTreeNode): Promise<void> =>
       fs.rm(path.join(this.wikiDir, `${node.slug}.md`), { force: true });
     const affectedNodes: ModuleTreeNode[] = [];
-    for (const mod of affectedArray) {
+    await inSeries(affectedArray, async (mod) => {
       const node = this.findModule(moduleTree, mod);
       if (node) {
         // A parent page is removed just before it is regenerated, below, so a
@@ -1308,7 +1414,7 @@ export class WikiGenerator {
         if (!node.children?.length) await removePage(node);
         affectedNodes.push(node);
       }
-    }
+    });
 
     let incProcessed = 0;
     const regenerateNode = async (node: ModuleTreeNode): Promise<number> => {
@@ -1336,17 +1442,17 @@ export class WikiGenerator {
     const leaves = affectedNodes.filter((node) => !node.children?.length);
     const parents = affectedNodes.filter((node) => node.children?.length);
     pagesGenerated += await this.runParallel(leaves, regenerateNode);
-    for (const node of parents) {
+    await inSeries(parents, async (node) => {
       if (node.children?.some((child) => this.failedModules.includes(child.name))) {
         this.failedModules.push(node.name);
-        continue;
+        return;
       }
       await removePage(node);
       pagesGenerated += await regenerateNode(node);
-    }
+    });
 
-    // Regenerate overview if any pages changed
-    if (pagesGenerated > 0) {
+    // Refresh the overview when pages changed, or restore it if it was removed.
+    if (pagesGenerated > 0 || missingPages?.overview) {
       this.onProgress('incremental', 85, 'Updating overview...');
       try {
         await this.generateOverview(moduleTree);
@@ -1384,10 +1490,10 @@ export class WikiGenerator {
    * would leave that page as it is and drop the retry.
    */
   private async removeFailedPages(meta: WikiMeta): Promise<void> {
-    for (const name of meta.failedModules ?? []) {
+    await inSeries(meta.failedModules ?? [], async (name) => {
       const node = this.findModule(meta.moduleTree, name);
       if (node) await fs.rm(path.join(this.wikiDir, `${node.slug}.md`), { force: true });
-    }
+    });
   }
 
   // ─── Helpers ────────────────────────────────────────────────────────
@@ -1678,11 +1784,168 @@ export class WikiGenerator {
   }
 
   private slugify(name: string): string {
-    return name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, MAX_SLUG_LENGTH);
+    const slug = Array.from(
+      name
+        .normalize('NFC')
+        .toLowerCase()
+        .split(/[^\p{L}\p{N}]/gu)
+        .filter(Boolean)
+        .join('-'),
+    )
+      .slice(0, MAX_SLUG_LENGTH)
+      .join('');
+    if (slug) return slug;
+    return `mod-${createHash('sha1').update(name).digest('hex').slice(0, 8)}`;
+  }
+
+  /**
+   * A unique filesystem-safe slug for `name`. Adds the result to `taken`.
+   */
+  private allocateSlug(name: string, taken: Set<string>): string {
+    const base = this.slugify(name);
+    let slug = base;
+    let n = 2;
+    while (taken.has(slug)) {
+      const suffix = `-${n}`;
+      slug = `${base.slice(0, Math.max(1, MAX_SLUG_LENGTH - suffix.length))}${suffix}`;
+      n += 1;
+    }
+    taken.add(slug);
+    return slug;
+  }
+
+  /** Fix missing or duplicate slugs in a loaded tree and move any already-written pages. */
+  private async repairSavedTreeSlugs(
+    tree: ModuleTreeNode[],
+    sourceFile: string,
+  ): Promise<ModuleTreeNode[]> {
+    const nodes: ModuleTreeNode[] = [];
+    const collect = (items: ModuleTreeNode[]) => {
+      for (const node of items) {
+        nodes.push(node);
+        if (node.children?.length) collect(node.children);
+      }
+    };
+    collect(tree);
+
+    const taken = new Set<string>(['overview']);
+    const needsSlug: ModuleTreeNode[] = [];
+    const oldSlugs = new Map<ModuleTreeNode, string>();
+
+    for (const node of nodes) {
+      const raw = typeof node.slug === 'string' ? node.slug : '';
+      oldSlugs.set(node, raw);
+      const key = raw.trim().toLowerCase();
+      if (!key || taken.has(key)) {
+        needsSlug.push(node);
+      } else {
+        taken.add(key);
+      }
+    }
+
+    if (needsSlug.length === 0) return tree;
+
+    const unavailable = new Set([...taken, ...(await this.existingPageSlugs())]);
+    for (const node of needsSlug) {
+      node.slug = this.allocateSlug(node.name, unavailable);
+    }
+
+    await this.renameReallocatedPages(nodes, oldSlugs);
+    await fs.writeFile(path.join(this.wikiDir, sourceFile), JSON.stringify(tree, null, 2), 'utf-8');
+    return tree;
+  }
+
+  private async renameReallocatedPages(
+    nodes: ModuleTreeNode[],
+    oldSlugs: Map<ModuleTreeNode, string>,
+  ): Promise<void> {
+    const byOldSlugKey = new Map<string, ModuleTreeNode[]>();
+    for (const node of nodes) {
+      const key = (oldSlugs.get(node) ?? '').trim().toLowerCase();
+      const group = byOldSlugKey.get(key) ?? [];
+      group.push(node);
+      byOldSlugKey.set(key, group);
+    }
+
+    const groupsToRename = Array.from(byOldSlugKey.entries()).filter(([, claimants]) =>
+      claimants.some((node) => node.slug !== oldSlugs.get(node)),
+    );
+    // Read every page before moving any: an unreadable page must stop the
+    // repair while the tree on disk and every page are still as they were.
+    const plans = await Promise.all(
+      groupsToRename.map(([oldSlugKey, claimants]) =>
+        this.planClaimantGroup(oldSlugKey, claimants, oldSlugs),
+      ),
+    );
+    await plans
+      .flat()
+      .reduce(
+        (chain, move) => chain.then(() => this.movePageIfFree(move.oldPath, move.targetSlug)),
+        Promise.resolve(),
+      );
+  }
+
+  private async planClaimantGroup(
+    oldSlugKey: string,
+    claimants: ModuleTreeNode[],
+    oldSlugs: Map<ModuleTreeNode, string>,
+  ): Promise<PageMove[]> {
+    const rawOldSlugs = [...new Set(claimants.map((node) => oldSlugs.get(node) ?? ''))];
+    const moves = await Promise.all(
+      rawOldSlugs.map((rawOldSlug) => this.planClaimantMove(rawOldSlug, oldSlugKey, claimants)),
+    );
+    return moves.filter((move): move is PageMove => move !== null);
+  }
+
+  private async planClaimantMove(
+    rawOldSlug: string,
+    oldSlugKey: string,
+    claimants: ModuleTreeNode[],
+  ): Promise<PageMove | null> {
+    const oldPath = path.join(this.wikiDir, `${rawOldSlug}.md`);
+    const firstLine = await this.readFirstLine(oldPath);
+    if (firstLine === null) return null;
+
+    const targetSlug = this.resolveMovedPageSlug(firstLine, oldSlugKey, claimants);
+    return targetSlug ? { oldPath, targetSlug } : null;
+  }
+
+  private resolveMovedPageSlug(
+    firstLine: string,
+    oldSlugKey: string,
+    claimants: ModuleTreeNode[],
+  ): string | null {
+    if (oldSlugKey === 'overview') return null;
+    const owner = claimants.find((node) => firstLine === `# ${node.name}`);
+    if (!owner) return null;
+    return owner.slug.toLowerCase() === oldSlugKey ? null : owner.slug;
+  }
+
+  /** The first line of a page, or null when there is no such page. Any other failure propagates. */
+  private async readFirstLine(filePath: string): Promise<string | null> {
+    try {
+      const content = await fs.readFile(filePath, 'utf-8');
+      return content.split(/\r?\n/, 1)[0];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+
+  private async existingPageSlugs(): Promise<string[]> {
+    const entries = await fs.readdir(this.wikiDir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    return entries
+      .filter((name) => name.toLowerCase().endsWith('.md'))
+      .map((name) => name.slice(0, -3).toLowerCase());
+  }
+
+  private async movePageIfFree(oldPath: string, newSlug: string): Promise<void> {
+    const newPath = path.join(this.wikiDir, `${newSlug}.md`);
+    if (await this.fileExists(newPath)) return;
+    await fs.rename(oldPath, newPath);
   }
 
   /**
@@ -1694,8 +1957,10 @@ export class WikiGenerator {
    */
   private uniqueModuleName(moduleName: string, label: string, taken: Set<string>): string {
     let name = `${moduleName} — ${label}`;
-    for (let n = 2; taken.has(this.slugify(name)); n++) {
+    let n = 2;
+    while (taken.has(this.slugify(name))) {
       name = this.numberedPageName(moduleName, label, n);
+      n++;
     }
     taken.add(this.slugify(name));
     return name;
@@ -1705,10 +1970,10 @@ export class WikiGenerator {
     const fits = (name: string): boolean => this.slugify(name).length < MAX_SLUG_LENGTH;
     const words = moduleName.split(/\s+/).filter(Boolean);
     for (let count = words.length; count > 0; count--) {
-      const head = words
-        .slice(0, count)
-        .join(' ')
-        .replace(/[\s,;:.—–-]+$/, '');
+      const candidate = words.slice(0, count).join(' ');
+      let end = candidate.length;
+      while (end > 0 && /[\s,;:.—–-]/.test(candidate[end - 1])) end--;
+      const head = candidate.slice(0, end);
       if (head && fits(`${head} — ${label} ${n}`)) return `${head} — ${label} ${n}`;
     }
     if (fits(`${label} ${n}`)) return `${label} ${n}`;
@@ -1871,8 +2136,7 @@ export class WikiGenerator {
     const unchanged = (node: ModuleTreeNode): boolean => {
       const old = before.get(node.slug);
       return (
-        old !== undefined &&
-        old.name === node.name &&
+        old?.name === node.name &&
         sameSet(old.files, node.files) &&
         sameSet(childSlugs(old), childSlugs(node)) &&
         !(node.files ?? []).some((file) => changed.has(file))
@@ -1891,12 +2155,12 @@ export class WikiGenerator {
   /** Delete the pages of the modules of the trees, apart from the `kept` ones. */
   private async removePagesExcept(kept: string[], ...trees: ModuleTreeNode[][]): Promise<void> {
     const keep = new Set(kept);
-    for (const tree of trees) {
+    await inSeries(trees, async (tree) => {
       const { leaves, parents } = this.flattenModuleTree(tree);
-      for (const { slug } of [...leaves, ...parents]) {
+      await inSeries([...leaves, ...parents], async ({ slug }) => {
         if (!keep.has(slug)) await fs.rm(path.join(this.wikiDir, `${slug}.md`), { force: true });
-      }
-    }
+      });
+    });
   }
 
   /**

@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -49,14 +50,19 @@ function lcov(file: string, lines: number[], branches: string[] = []) {
     '',
   ].join('\n');
 }
-function check(cliSelected = true, webSelected = false, javaConformance = false) {
-  return spawnSync(process.execPath, [script, cliReport, webReport, 'vitest.json', 'java.json'], {
+function check(
+  cliSelected = true,
+  webSelected = false,
+  conformance = false,
+  evidence: string[] = ['conformance.json'],
+) {
+  return spawnSync(process.execPath, [script, cliReport, webReport, 'vitest.json', ...evidence], {
     cwd,
     env: {
       ...env,
       CLI: String(cliSelected),
       WEB: String(webSelected),
-      JAVA_CONFORMANCE: String(javaConformance),
+      CONFORMANCE: String(conformance),
     },
     encoding: 'utf8',
   });
@@ -74,10 +80,11 @@ function writeCoverageEvidence(
   vitest: { branchMap: object; b: object },
   conformance: { branchMap: object; b: object },
   lines: number[] = [],
+  report = 'conformance.json',
 ) {
   write('vitest.json', JSON.stringify({ [path.join(realpathSync(cwd), cli)]: vitest }));
   write(
-    'java.json',
+    report,
     JSON.stringify({
       [cli.slice('gitnexus/'.length)]: {
         ...conformance,
@@ -97,7 +104,7 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(cwd, { force: true, recursive: true }));
 
-it('omits Java coverage for compiled files whose imports were rewritten after source mapping', () => {
+it('omits conformance coverage for compiled files whose imports were rewritten after source mapping', () => {
   write(cli, source(20));
   commit('change CLI sources');
   const compiled = 'gitnexus/dist/lib/a file.js';
@@ -108,8 +115,11 @@ it('omits Java coverage for compiled files whose imports were rewritten after so
       result: [{ url: pathToFileURL(path.join(realpathSync(cwd), compiled)).href, functions: [] }],
     }),
   );
-  const producer = path.join(root, 'gitnexus/tools/compiler-conformance/report-java-coverage.mjs');
-  const result = spawnSync(process.execPath, [producer, 'raw', 'java.json'], {
+  const producer = path.join(
+    root,
+    'gitnexus/tools/compiler-conformance/report-source-coverage.mjs',
+  );
+  const result = spawnSync(process.execPath, [producer, 'raw', 'source-coverage.json'], {
     cwd: path.join(cwd, 'gitnexus'),
     // The producer runs the runner's system Git, not one found through PATH.
     env: { ...env, PATH: '' },
@@ -117,10 +127,10 @@ it('omits Java coverage for compiled files whose imports were rewritten after so
   });
   expect(result.stderr).toBe('');
   expect(result.status).toBe(0);
-  expect(readFileSync(path.join(cwd, 'gitnexus/java.json'), 'utf8')).toBe('{}\n');
+  expect(readFileSync(path.join(cwd, 'gitnexus/source-coverage.json'), 'utf8')).toBe('{}\n');
 });
 
-it('credits Java coverage only for lines and uniquely matched Vitest branch outcomes', () => {
+it('credits conformance coverage only for lines and uniquely matched Vitest branch outcomes', () => {
   write(cli, source(20));
   commit('change CLI sources');
   write(
@@ -156,6 +166,99 @@ it('credits Java coverage only for lines and uniquely matched Vitest branch outc
   });
 });
 
+it('credits every conformance report once, even when each hits a different branch of a file', () => {
+  write(cli, source(20));
+  commit('change CLI sources');
+  write(
+    cliReport,
+    lcov(
+      cli,
+      Array.from({ length: 20 }, (_, i) => Number(i < 15)),
+      ['2,0,0,0', '2,1,0,0'],
+    ),
+  );
+  const vitest = {
+    branchMap: { 0: branchEvidence('if', 2), 1: branchEvidence('if', 6) },
+    b: { 0: [0], 1: [0] },
+  };
+  const only = (id: number, column: number) => ({
+    branchMap: { [id]: branchEvidence('if', column) },
+    b: { [id]: [1] },
+  });
+  writeCoverageEvidence(vitest, only(5, 2), [], 'first.json');
+  writeCoverageEvidence(vitest, only(6, 6), [], 'second.json');
+  expect(check(true, false, true, ['first.json', 'second.json'])).toMatchObject({
+    status: 1,
+    stderr: '',
+    stdout: expect.stringContaining('17/22 (77.27%)'),
+  });
+  expect(check(true, false, true, ['second.json', 'first.json']).stdout).toContain('17/22');
+  expect(check(true, false, true, ['first.json']).stdout).toContain('16/22');
+});
+
+it('reads selected reports inside the checkout and runner temp and rejects other files', () => {
+  commit('coverage run');
+  const checkout = path.join(cwd, 'checkout');
+  const runner = path.join(cwd, 'reports');
+  const outside = path.join(cwd, 'reports-extra');
+  write('checkout/lcov.info', lcov(cli, []));
+  write('reports/lcov.info', lcov(web, []));
+  write('checkout/vitest.json', '{}');
+  write('reports/evidence.json', '{}');
+  write('reports-extra/lcov.info', lcov(cli, []));
+  write('reports-extra/evidence.json', '{}');
+  const reports = [
+    'lcov.info',
+    path.join(runner, 'lcov.info'),
+    'vitest.json',
+    path.join(runner, 'evidence.json'),
+  ];
+  const run = (args: string[], temp = runner, selected = 'true') =>
+    spawnSync(process.execPath, [script, ...args], {
+      cwd: checkout,
+      env: { ...env, CLI: selected, WEB: selected, CONFORMANCE: selected, RUNNER_TEMP: temp },
+      encoding: 'utf8',
+    });
+  expect(run(reports)).toMatchObject({ status: 0, stderr: '' });
+  for (const [index, file] of [
+    'lcov.info',
+    'lcov.info',
+    'evidence.json',
+    'evidence.json',
+  ].entries()) {
+    const args = [...reports];
+    args[index] = path.join(outside, file);
+    expect(run(args)).toMatchObject({ status: 1, stderr: expect.stringContaining('outside') });
+    expect(run(args, runner, 'false')).toMatchObject({
+      status: 1,
+      stderr: expect.stringContaining('outside'),
+    });
+  }
+  expect(run(reports, '')).toMatchObject({ status: 1, stderr: expect.stringContaining('outside') });
+  expect(run(['a', 'b', 'c', 'd'], runner, 'false')).toMatchObject({ status: 0, stderr: '' });
+  symlinkSync(outside, path.join(checkout, 'linked'), 'junction');
+  expect(run(['linked/lcov.info', ...reports.slice(1)])).toMatchObject({
+    status: 1,
+    stderr: expect.stringContaining('outside'),
+  });
+});
+
+it('fails closed without conformance evidence or with a missing report', () => {
+  write(cli, source(20));
+  commit('change CLI sources');
+  write(cliReport, lcov(cli, Array<number>(20).fill(1)));
+  const branchMap = { 0: branchEvidence('if', 2) };
+  writeCoverageEvidence({ branchMap, b: { 0: [0] } }, { branchMap, b: { 0: [1] } });
+  expect(check(true, false, true, [])).toMatchObject({
+    status: 1,
+    stderr: expect.stringContaining('evidence reports are required'),
+  });
+  expect(check(true, false, true, ['conformance.json', 'absent.json'])).toMatchObject({
+    status: 1,
+    stderr: expect.stringContaining('absent.json'),
+  });
+});
+
 it.each(['vitest', 'conformance'] as const)('ignores ambiguous source positions in %s', (side) => {
   write(cli, source(20));
   commit('change CLI sources');
@@ -182,7 +285,7 @@ it.each(['vitest', 'conformance'] as const)('ignores ambiguous source positions 
   });
 });
 
-it('requires the companion reports when Java conformance is selected', () => {
+it('requires the companion reports when conformance is selected', () => {
   write(cli, source(20));
   commit('change CLI sources');
   write(cliReport, lcov(cli, Array<number>(20).fill(1)));
@@ -355,10 +458,12 @@ it.skipIf(process.platform !== 'linux').each([
             with?: { name?: string; path?: string };
             env?: Record<string, string>;
           }[];
+          env?: Record<string, string>;
         }
       >;
     };
-    const { steps } = contract.jobs['coverage-merge'];
+    const { steps, env: jobEnv } = contract.jobs['coverage-merge'];
+    const providers = (jobEnv?.CONFORMANCE_PROVIDERS ?? '').split(' ');
     const snapshot = steps.findIndex(
       (s) => s.name === 'Preserve Vitest CLI LCOV for changed-code coverage',
     );
@@ -378,12 +483,12 @@ it.skipIf(process.platform !== 'linux').each([
     expect(steps[gate].env?.CLI_REPORT).toBe(
       "${{ fromJSON(inputs.plan).run.conformance && 'vitest-lcov.info' || 'lcov.info' }}",
     );
-    expect(steps[gate].env?.JAVA_CONFORMANCE).toBe('${{ fromJSON(inputs.plan).run.conformance }}');
+    expect(steps[gate].env?.CONFORMANCE).toBe('${{ fromJSON(inputs.plan).run.conformance }}');
     const producer = contract.jobs['compiler-conformance'].steps.find((step) =>
-      step.run?.includes('report-java-coverage.mjs'),
+      step.run?.includes('report-source-coverage.mjs'),
     );
-    expect(producer?.if).toContain("matrix.provider == 'java'");
-    expect(producer?.run).toContain('java-source-coverage.json');
+    expect(producer?.if).toBe("github.event_name == 'pull_request'");
+    expect(producer?.run).toContain('coverage/conformance/source-coverage.json');
     const temp = path.join(cwd, 'runner');
     write(file, source(20) + '// comment\n'.repeat(25));
     commit('uncovered change');
@@ -395,7 +500,7 @@ it.skipIf(process.platform !== 'linux').each([
       'copy-ci-reports.sh',
       'changed-coverage.cjs',
       'git-executable.cjs',
-      'java-coverage-evidence.cjs',
+      'conformance-coverage-evidence.cjs',
     ])
       copyFileSync(path.join(root, scripts, name), path.join(cwd, scripts, name));
     const shell = (step: number, dir = cwd, overrides = {}) => {
@@ -403,7 +508,14 @@ it.skipIf(process.platform !== 'linux').each([
       if (!command) throw new Error(`Missing workflow command at step ${step}`);
       return spawnSync('bash', ['-ec', command], {
         cwd: dir,
-        env: { ...env, CLI: 'true', WEB: 'true', RUNNER_TEMP: temp, ...overrides },
+        env: {
+          ...env,
+          CLI: 'true',
+          WEB: 'true',
+          RUNNER_TEMP: temp,
+          CONFORMANCE_PROVIDERS: providers.join(' '),
+          ...overrides,
+        },
         encoding: 'utf8',
       });
     };
@@ -412,10 +524,11 @@ it.skipIf(process.platform !== 'linux').each([
       // c8 marks the comment lines as executed and reports differently
       // numbered branches. Retain this data for download, outside the gate.
       const conformance = lcov(file, Array<number>(45).fill(1), ['1,19,0,1']);
-      for (const provider of ['java', 'typescript'])
+      for (const provider of providers)
         write(`runner/${provider}-conformance-coverage/lcov.info`, conformance);
       write('gitnexus/coverage/coverage-final.json', '{}');
-      write('runner/java-conformance-coverage/java-source-coverage.json', '{}');
+      for (const provider of providers)
+        write(`runner/${provider}-conformance-coverage/source-coverage.json`, '{}');
       expect(shell(merge, path.join(cwd, 'gitnexus')).status).toBe(0);
     }
     // Both packages are selected, but only one emitted a report. Simulate the
@@ -427,7 +540,7 @@ it.skipIf(process.platform !== 'linux').each([
       CLI: String(hasCli),
       WEB: String(hasWeb),
       CLI_REPORT: hasCli ? 'vitest-lcov.info' : 'lcov.info',
-      JAVA_CONFORMANCE: String(hasCli),
+      CONFORMANCE: String(hasCli),
     };
     expect(shell(gate, cwd, gateEnv)).toMatchObject({
       status: 1,
