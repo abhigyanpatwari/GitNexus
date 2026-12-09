@@ -23,6 +23,7 @@ import path from 'node:path';
 import type { GraphNode, GraphRelationship } from 'gitnexus-shared';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
 import type { PipelineResult } from '../../src/types/pipeline.js';
+import { useFixture } from './resolvers/helpers.js';
 
 const FIXTURE = path.resolve(__dirname, '..', 'fixtures', 'nest-route-app');
 
@@ -718,5 +719,46 @@ describe('NestJS routes inherited from a base file written on one line', () => {
       first: { handledBy: ['TwoBase.first'], responseKeys: ['firstKey'] },
       second: { handledBy: ['TwoBase.second'], responseKeys: ['secondKey'] },
     });
+  });
+});
+
+describe('NestJS controllers in one file with a handler of the same name', () => {
+  // #4540: each decorator sits on one method of one class, so the owner is
+  // known without a name lookup. Before, `x` matched two methods in the file
+  // and neither route kept its method edge.
+  const SOURCES: Record<string, string> = {
+    'src/pair.controller.ts': [
+      "import { Controller, Get, Res } from '@nestjs/common';",
+      '',
+      "@Controller('one')",
+      'export class OneController {',
+      "  @Get('x')",
+      '  x(@Res() res: any) {',
+      '    res.json({ oneKey: 1 });',
+      '  }',
+      '}',
+      '',
+      "@Controller('two')",
+      'export class TwoController {',
+      "  @Get('x')",
+      '  x(@Res() res: any) {',
+      '    res.json({ twoKey: 2 });',
+      '  }',
+      '}',
+      '',
+    ].join('\n'),
+  };
+  const result = useFixture('nest-same-name', SOURCES, {}, 120_000);
+  const responseKeys = (url: string) =>
+    result().graph.getNode(`Route:GET ${url}`)?.properties.responseKeys;
+
+  it('links each route to the method of its own controller', () => {
+    expect(handlingMethods(result(), '/one/x')).toEqual(['OneController.x']);
+    expect(handlingMethods(result(), '/two/x')).toEqual(['TwoController.x']);
+  });
+
+  it('reads each response shape from its own method', () => {
+    expect(responseKeys('/one/x')).toEqual(['oneKey']);
+    expect(responseKeys('/two/x')).toEqual(['twoKey']);
   });
 });
