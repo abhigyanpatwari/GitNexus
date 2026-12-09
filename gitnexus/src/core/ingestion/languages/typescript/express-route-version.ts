@@ -10,8 +10,13 @@ const FOUR: Version = [4, 0, 0];
 const FIVE: Version = [5, 0, 0];
 const UNBOUNDED: Version = [Infinity, 0, 0];
 
-const PARTIAL = /^v?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?$/;
+// One component: a number without a leading zero (npm refuses `04`), or a wildcard.
+const PART = String.raw`(0|[1-9]\d*|[xX*])`;
+const PARTIAL = new RegExp(String.raw`^[v=]*${PART}(?:\.${PART})?(?:\.${PART})?$`);
+const BUILD = /\+[\dA-Za-z-]+(?:\.[\dA-Za-z-]+)*/g;
 const COMPARATOR = /^(<=|>=|<|>|=|~>?|\^)?(.*)$/;
+// npm refuses a hyphen range whose endpoint writes `=` before a complete version (`=4.1.2 - 4.9`).
+const EQUALS_COMPLETE_VERSION = /^v*=[v=]*\d+\.\d+\.\d+/;
 
 function compare(a: Version, b: Version): number {
   return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
@@ -19,22 +24,36 @@ function compare(a: Version, b: Version): number {
 
 /**
  * The leading numeric parts of a partial version: `4` -> [4], `4.x` -> [4], `*` -> [].
- * A prerelease or build tag, a dist-tag, a URL or any other spelling is `null` (not understood).
+ * A prerelease tag, a dist-tag, a URL or any other spelling is `null` (not understood).
+ * So is a number after a wildcard (`4.x.1`), which npm refuses, unless `ignoresAfterWildcard`:
+ * under `^` and `~` and in a hyphen range npm drops everything after the wildcard instead.
+ * npm skips `v` and `=` before the version and drops build metadata (`+build`).
+ * A written numeric part as large as `Number.MAX_SAFE_INTEGER` is refused, as npm refuses a range
+ * whose partial needs the next integer for its upper bound (`validRange('4.9007199254740991')` is
+ * null). An exclusive lower bound just below it is read (`>4.9007199254740990 <5` is
+ * `>=4.9007199254740991.0 <5.0.0-0`), because `4.9007199254740991.0` is a version for npm.
  */
-function parsePartial(text: string): number[] | null {
-  const match = PARTIAL.exec(text.trim() || '*');
+function parsePartial(text: string, ignoresAfterWildcard: boolean): number[] | null {
+  const match = PARTIAL.exec((text.trim() || '*').replace(BUILD, ''));
   if (!match) return null;
-  const parts: number[] = [];
-  for (const part of match.slice(1)) {
-    if (part === undefined || !/^\d/.test(part)) break;
-    parts.push(Number(part));
-  }
-  return parts;
+  const written = match.slice(1).filter((part) => part !== undefined);
+  const isNumber = (part: string) => /^\d/.test(part);
+  // npm refuses a partial at or beyond the largest safe integer (the next one cannot be counted).
+  if (written.some((part) => isNumber(part) && Number(part) >= Number.MAX_SAFE_INTEGER))
+    return null;
+  const wildcard = written.findIndex((part) => !isNumber(part));
+  if (wildcard < 0) return written.map(Number);
+  if (!ignoresAfterWildcard && written.slice(wildcard).some((part) => isNumber(part))) return null;
+  return written.slice(0, wildcard).map(Number);
 }
 
 const fill = (p: number[]): Version => [p[0] ?? 0, p[1] ?? 0, p[2] ?? 0];
 
-/** The first version after everything the partial names: `4` -> 5.0.0, `4.1` -> 4.2.0, `4.1.2` -> 4.1.3. */
+/**
+ * The first version after everything the partial names: `4` -> 5.0.0, `4.1` -> 4.2.0, `4.1.2` -> 4.1.3.
+ * A part just below the safe-integer limit may become the limit itself, which npm accepts as a
+ * version: `>4.9007199254740990 <5` admits `4.9007199254740991.0` (semver 7.8.5 `satisfies`).
+ */
 function after(p: number[]): Version {
   const [major, minor, patch] = fill(p);
   if (p.length === 0) return UNBOUNDED;
@@ -68,15 +87,22 @@ function setRangeInterval(set: string): Interval | null {
   const tokens = set
     .trim()
     // Whitespace goes only between one whole operator and the version after it: `>= 4` is `>=4`,
-    // `> = 4` stays two tokens and is refused, as npm refuses it.
-    .replace(/(<=|>=|~>|[<>=~^])\s+(?=[v\dxX*])/g, '$1')
+    // `> = 4` stays two tokens and is refused, as npm refuses it. After a caret or tilde npm
+    // drops the whitespace whatever follows (`^ =4` is `^=4`).
+    .replace(/(<=|>=|[<>=])\s+(?=[v=]*[\dxX*])/g, '$1')
+    .replace(/(~>|[~^])\s+/g, '$1')
     .split(/\s+/);
-  const comparators =
-    tokens.length === 3 && tokens[1] === '-' ? [`>=${tokens[0]}`, `<=${tokens[2]}`] : tokens;
+  const hyphen = tokens.length === 3 && tokens[1] === '-';
+  if (
+    hyphen &&
+    (EQUALS_COMPLETE_VERSION.test(tokens[0]) || EQUALS_COMPLETE_VERSION.test(tokens[2]))
+  )
+    return null;
+  const comparators = hyphen ? [`>=${tokens[0]}`, `<=${tokens[2]}`] : tokens;
   let range: Interval = { lo: ZERO, hi: UNBOUNDED };
   for (const comparator of comparators) {
     const [, op = '', version = ''] = COMPARATOR.exec(comparator) ?? [];
-    const parts = op && !version.trim() ? null : parsePartial(version);
+    const parts = op && !version.trim() ? null : parsePartial(version, hyphen || /^[~^]/.test(op));
     if (!parts) return null;
     const next = comparatorInterval(op, parts);
     range = {

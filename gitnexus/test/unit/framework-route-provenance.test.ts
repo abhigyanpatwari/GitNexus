@@ -411,6 +411,28 @@ function handler() {} function other() {}`);
     const OPTIONAL = '${route}'; try { app.get(OPTIONAL, handle); } catch {}
     function handle() {}`;
 
+  // A child router under a constant mount path that Express cannot be shown to accept is
+  // withheld, never served at the root: Express 5.3.0 throws on `/files/*` and `/x(y)` and
+  // answers 404 for `/users` under `/v{1}`.
+  it.each(
+    ['^4.21.2', '^5.3.0'].flatMap((range) =>
+      [
+        ['/api', ['/api/users']],
+        ['/files/*', []],
+        ['/v{1}', []],
+        ['/x(y)', []],
+      ].map(([mountPath, expected]) => [range, mountPath, expected] as const),
+    ),
+  )(
+    'with express %s, mounts a child router under the constant path %j as %j',
+    async (range, mountPath, expected) => {
+      const source = `import express from 'express'; const app = express(); const child = express.Router();
+      const MOUNT = '${mountPath}'; child.get('/users', handle); app.use(MOUNT, child); function handle() {}`;
+      const manifest = JSON.stringify({ dependencies: { express: range } });
+      expect(await foldedRoutes(manifest, 'server.ts', source)).toEqual(expected);
+    },
+  );
+
   it.each(['server.ts', 'src/api/server.ts'])(
     'applies an Express 4 dependency declared only in the root manifest to %s',
     async (filePath) => {
@@ -454,6 +476,52 @@ function handler() {} function other() {}`);
     ['>=4 < = 5', false],
     ['>=v 4', false],
     ['4 -5', false],
+    // semver: a number after a wildcard is no range (`validRange('4.x.1')` is null) ...
+    ['4.x.1', false],
+    ['4.*.2', false],
+    ['x.1', false],
+    ['=4.x.1', false],
+    ['>=4.x.1 <5', false],
+    ['>=4 <5.x.1', false],
+    ['4.x.1 || 4', false],
+    // ... except under a caret or tilde and in a hyphen range, where semver drops it.
+    ['^4.x.1', true],
+    ['~4.x.1', true],
+    ['~> 4.x.1', true],
+    ['4.x.1 - 4.9', true],
+    ['4.0 - 4.x.1', true],
+    ['4.x.x', true],
+    ['4.x.*', true],
+    // semver: a numeric part with a leading zero is no version (`validRange('04')` is null).
+    ['04', false],
+    ['4.01', false],
+    ['^04.1.0', false],
+    ['>=04 <5', false],
+    // semver drops build metadata and skips `v` and `=` written before a version ...
+    ['4.17.1+build.5', true],
+    ['^4.1+b', true],
+    ['4.17.1+', false],
+    ['^=4', true],
+    ['==4', true],
+    ['>= =4 <5', true],
+    ['=4 - 4.9', true],
+    // ... but refuses a hyphen range whose endpoint writes `=` before a complete version.
+    ['=4.1.2 - 4.9', false],
+    ['4.0 - =4.1.2', false],
+    // semver: a numeric part at or beyond the largest safe integer is no version.
+    ['4.999999999999999', true],
+    ['^4.9007199254740992', false],
+    ['4.9007199254740991', false],
+    ['4.0.99999999999999999', false],
+    // ... but a lower bound just below the limit is a range: semver reads `>4.9007199254740990 <5`
+    // as `>=4.9007199254740991.0 <5.0.0-0`, and `4.9007199254740991.0` is a version it admits
+    // (`valid` and `satisfies` both accept it), so the range selects Express 4 only. With the
+    // minor written at the limit semver finds no range (`validRange('>4.9007199254740991 <5')` is
+    // null).
+    ['>4.9007199254740990 <5', true],
+    ['>4.0.9007199254740990 <4.1', true],
+    ['<=4.9007199254740990 >=4', true],
+    ['>4.9007199254740991 <5', false],
     ['^5.3.0', false],
     ['>=3 <5', false],
     ['<5', false],

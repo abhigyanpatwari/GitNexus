@@ -37,7 +37,9 @@
 import type Parser from 'tree-sitter';
 import { decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import {
+  dirOf,
   MAX_FOLD_LENGTH,
+  normalizePosix,
   resolveConstant as foldConstant,
   type ImportResolver,
   type ModuleConstants,
@@ -173,26 +175,6 @@ export function buildJsRepoFacts(byFile: ReadonlyMap<string, JsModuleFacts>): Js
     return resolved;
   };
   return { byFile, constants, keys, resolveImport };
-}
-
-function dirOf(fileKey: string): string {
-  const slash = fileKey.lastIndexOf('/');
-  return slash >= 0 ? fileKey.slice(0, slash) : '';
-}
-
-/** Collapse `a/b/../c` and `./` segments in a POSIX-ish path. */
-function normalizePosix(path: string): string {
-  const out: string[] = [];
-  for (const seg of path.split('/')) {
-    if (seg === '' || seg === '.') continue;
-    if (seg === '..') {
-      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
-      else out.push('..');
-    } else {
-      out.push(seg);
-    }
-  }
-  return out.join('/');
 }
 
 /**
@@ -388,7 +370,9 @@ function flattenObjectLiteral(
     // A key containing `.` ('A.B') would collide with the nested path A → B
     // in the dotted encoding below. Member syntax cannot spell it anyway (only
     // a subscript can), so dropping it keeps every recorded path unambiguous.
-    if (key === null || key.includes('.')) continue;
+    // A non-computed `__proto__` key, in any spelling (`'\u005f_proto__'` decodes to it), sets
+    // the prototype and defines no property, so `T.__proto__` is never the entry's string.
+    if (key === null || key === '__proto__' || key.includes('.')) continue;
     const value = unwrapTsExpression(valueNode);
     const literal = literalStringOf(value);
     if (literal !== null) {

@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  importsExpressFour,
   loadNodeWorkspacePackages,
   nodePackageIsEsm,
 } from '../../src/core/ingestion/languages/typescript/workspace-packages.js';
@@ -111,6 +112,26 @@ describe('workspace boundary', () => {
     expect(await loadNodeWorkspacePackages(root, { scanFiles: filePaths })).toBe(captured);
     const nextScan = await loadNodeWorkspacePackages(root, { scanFiles: [...filePaths] });
     expect(nodePackageIsEsm(used, nextScan)).toBe(false);
+  });
+
+  // The extensions are the ones language detection gives the JavaScript and TypeScript providers.
+  it.each(['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'])(
+    'captures the Express declaration above a %s file beyond the discovery depth',
+    async (extension) => {
+      const deep = Array.from({ length: 25 }, () => 'level').join('/');
+      const root = repo({ [`${deep}/app/package.json`]: '{"dependencies":{"express":"^4.21.2"}}' });
+      const file = `${deep}/app/src/routes${extension}`;
+      const packages = await loadNodeWorkspacePackages(root, { scanFiles: [file] });
+      expect(importsExpressFour(file, { nodeWorkspacePackages: packages })).toBe(true);
+    },
+  );
+
+  it('does not capture a manifest for a file that is neither JavaScript nor TypeScript', async () => {
+    const deep = Array.from({ length: 25 }, () => 'level').join('/');
+    const root = repo({ [`${deep}/app/package.json`]: '{"dependencies":{"express":"^4.21.2"}}' });
+    const file = `${deep}/app/src/routes.svg`;
+    const packages = await loadNodeWorkspacePackages(root, { scanFiles: [file] });
+    expect(packages?.expressDirs?.has(`${deep}/app`)).toBe(false);
   });
 
   it('inherits the nearest parent module format without admitting packages outside the checkout', async () => {
