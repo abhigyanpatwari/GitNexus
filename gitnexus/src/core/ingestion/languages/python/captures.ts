@@ -134,9 +134,6 @@ export function emitPythonScopeCaptures(
   } else {
     recordCacheHit();
   }
-  capturePythonKeyDefinitions(filePath, tree.rootNode, parseText.includes('__index__'));
-  if (parseText.includes('__all__')) recordPythonLiteralAll(filePath, tree.rootNode);
-
   let rawMatches: ReturnType<typeof pythonScopeQueryMatches>;
   try {
     rawMatches = pythonScopeQueryMatches(tree.rootNode);
@@ -144,6 +141,8 @@ export function emitPythonScopeCaptures(
     throw scopeExtractionError('scope query', filePath, err);
   }
 
+  capturePythonKeyDefinitions(filePath, tree.rootNode, parseText.includes('__index__'));
+  if (parseText.includes('__all__')) recordPythonLiteralAll(filePath, tree.rootNode);
   const pythonSubscriptSelectsElement = pythonIndexOperandForFile(tree.rootNode);
   const out: CaptureMatch[] = [];
   const dependsCalleeSites = new Set<string>();
