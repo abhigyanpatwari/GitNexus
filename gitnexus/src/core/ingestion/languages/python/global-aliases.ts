@@ -163,9 +163,8 @@ export function globalAliasActivations<T extends Store>(
   if (!events.some((event) => event.env.directives.get(event.name) === 'module')) return result;
   const unique = new Map<string, T | undefined>();
   for (const event of events) {
-    if (!event.annotationOnly && writesModule(event)) {
-      unique.set(event.name, unique.has(event.name) ? undefined : event);
-    }
+    if (event.annotationOnly || !writesModule(event)) continue;
+    unique.set(event.name, unique.has(event.name) ? undefined : event);
   }
   const calls = unescapedModuleCalls(root);
   for (const store of unique.values()) {

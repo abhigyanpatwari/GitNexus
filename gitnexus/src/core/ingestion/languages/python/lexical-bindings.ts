@@ -339,6 +339,17 @@ export function applyPythonLexicalBindings(
     events,
     (event) => ownerFor(event.env, event.name) === module,
   );
+  const activatedGlobalClaim = (
+    claim: NameClaim,
+    fallback: NameClaim,
+    owner: Environment,
+    redirected: boolean,
+  ): NameClaim => {
+    const installation = installedAliases.get(claim.name);
+    if (!installation || !redirected || owner !== module) return fallback;
+    const at = mapRange(range(installation));
+    return { ...claim, availableFrom: { startLine: at.endLine, startCol: at.endCol } };
+  };
   const globalWrites = new Set<string>();
   for (const env of environments) {
     for (const [name, redirect] of env.directives)
@@ -387,16 +398,7 @@ export function applyPythonLexicalBindings(
           }
         : claim;
     if (redirected && !event.declaration && owner === module) globalWrites.add(event.name);
-    const installation = installedAliases.get(event.name);
-    if (installation && redirected && owner === module) {
-      const at = mapRange(range(installation));
-      owner.claims.push({
-        ...claim,
-        availableFrom: { startLine: at.endLine, startCol: at.endCol },
-      });
-    } else {
-      owner.claims.push(ownerClaim);
-    }
+    owner.claims.push(activatedGlobalClaim(claim, ownerClaim, owner, redirected));
     if (event.declaration && !event.conditional) definiteDeclarations.add(ownerClaim);
     if (event.identity) {
       const imports = owner.imports.get(event.name) ?? [];
