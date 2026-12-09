@@ -25,6 +25,7 @@ import { WikiGenerator, type WikiOptions } from '../core/wiki/generator.js';
 import {
   ANTHROPIC_BASE_URL,
   ANTHROPIC_DEFAULT_MODEL,
+  LLM_PROVIDERS,
   MINIMAX_MODEL_IDS,
   MINIMAX_OPENAI_BASE_URLS,
   OPENAI_WIKI_DEFAULT_MODEL,
@@ -271,6 +272,16 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
   let maxCompletionTokens: number | undefined;
   let contextWindow: number | undefined;
   try {
+    // Checked before anything is saved: a misspelled provider would otherwise
+    // be persisted and, as a provider switch, clear the saved key and model.
+    if (
+      options?.provider !== undefined &&
+      !(LLM_PROVIDERS as readonly string[]).includes(options.provider)
+    ) {
+      throw new Error(
+        `--provider must be one of ${LLM_PROVIDERS.join(', ')} (got ${JSON.stringify(options.provider)})`,
+      );
+    }
     concurrency =
       options?.concurrency === undefined
         ? undefined

@@ -11,18 +11,21 @@ import { CircuitOpenError, ResilientFetchExhaustedError, resilientFetch } from '
  * Config priority: CLI flags > env vars > defaults
  */
 
-export type LLMProvider =
-  | 'openai'
-  | 'openrouter'
-  | 'azure'
-  | 'custom'
-  | 'cursor'
-  | 'claude'
-  | 'codex'
-  | 'opencode'
-  | 'grok'
-  | 'minimax'
-  | 'anthropic';
+export const LLM_PROVIDERS = [
+  'openai',
+  'openrouter',
+  'azure',
+  'custom',
+  'cursor',
+  'claude',
+  'codex',
+  'opencode',
+  'grok',
+  'minimax',
+  'anthropic',
+] as const;
+
+export type LLMProvider = (typeof LLM_PROVIDERS)[number];
 
 export const MINIMAX_OPENAI_BASE_URLS = {
   global_en: 'https://api.minimax.io/v1',

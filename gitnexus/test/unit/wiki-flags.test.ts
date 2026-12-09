@@ -545,6 +545,22 @@ describe('wikiCommand provider switch persistence', () => {
     expect(saved.grokModel).toBe('grok-build');
     expect(saved.model).toBeUndefined();
   });
+
+  it.each(['antropic', 'OpenAI', 'gemini'])(
+    'rejects unknown --provider %s without touching the saved config',
+    async (provider) => {
+      const saveCLIConfig = await saveProviderSwitch(
+        { provider: 'anthropic', apiKey: 'saved-key', model: 'claude-x' },
+        { provider },
+      );
+
+      expect(saveCLIConfig).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+      expect(console.log).toHaveBeenCalledWith(
+        expect.stringMatching(/^ {2}Error: --provider must be one of openai, .*anthropic \(got "/),
+      );
+    },
+  );
 });
 
 // ─── --verbose flag ──────────────────────────────────────────────────
