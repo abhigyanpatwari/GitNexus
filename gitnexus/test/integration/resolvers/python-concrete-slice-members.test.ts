@@ -59,9 +59,9 @@ it('keeps element members off a concrete list slice until another subscript sele
   expect
     .soft(calls.some((edge) => edge.source === 'invalid_after_slice' && edge.target === 'save'))
     .toBe(false);
-  const refused = graph.resolutionOutcomes
-    ?.filter((outcome) => outcome.kind === 'suppressed' && outcome.name === 'save')
-    .map((outcome) => outcome.range.startLine);
+  const refused = graph.resolutionOutcomes?.flatMap((outcome) =>
+    outcome.kind === 'suppressed' && outcome.name === 'save' ? [outcome.range.startLine] : [],
+  );
   expect.soft(refused).toEqual(expect.arrayContaining([23, 26, 29]));
   for (const name of ['bad_stride', 'bad_bound'])
     expect.soft(calls.some((edge) => edge.source === name && edge.target === 'save')).toBe(false);
