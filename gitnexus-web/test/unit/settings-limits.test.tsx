@@ -85,6 +85,30 @@ describe('agent limits settings-service helpers', () => {
       },
     };
     expect(getModelNameForSettings(azureSettings)).toBe('gpt-4o-mini-deploy');
+
+    const providerCases = [
+      ['gemini', { gemini: { apiKey: 'k', model: 'gemini-2.5-flash' } }, 'gemini-2.5-flash'],
+      [
+        'anthropic',
+        { anthropic: { apiKey: 'k', model: 'claude-sonnet-4-6' } },
+        'claude-sonnet-4-6',
+      ],
+      ['ollama', { ollama: { baseUrl: 'http://localhost:11434', model: 'qwen2.5' } }, 'qwen2.5'],
+      ['openrouter', { openrouter: { apiKey: 'k', model: 'openai/gpt-4o' } }, 'openai/gpt-4o'],
+      ['minimax', { minimax: { apiKey: 'k', model: 'MiniMax-M2' } }, 'MiniMax-M2'],
+      ['glm', { glm: { apiKey: 'k', model: 'glm-4' } }, 'glm-4'],
+      ['deepseek', { deepseek: { apiKey: 'k', model: 'deepseek-chat' } }, 'deepseek-chat'],
+    ] as const;
+
+    for (const [activeProvider, override, expectedModel] of providerCases) {
+      expect(
+        getModelNameForSettings({
+          ...base,
+          activeProvider,
+          ...override,
+        }),
+      ).toBe(expectedModel);
+    }
   });
 });
 

@@ -258,4 +258,60 @@ describe('useAppState token budget visibility', () => {
     expect(result.current.chatMessages).toEqual([]);
     expect(result.current.isChatLoading).toBe(false);
   });
+
+  it('marks running tool calls as stopped and records partial usage when token budget stops mid-turn', async () => {
+    saveSettings({
+      ...loadSettings(),
+      activeProvider: 'openai',
+      openai: { apiKey: 'test-key', model: 'gpt-4o' },
+      agent: { maxIterations: 8, tokenBudget: 50 },
+    });
+
+    const { result } = renderHook(() => useAppState(), { wrapper: AppStateProvider });
+
+    act(() => {
+      result.current.refreshLLMSettings();
+    });
+
+    mockStream.mockImplementation(async () => {
+      return (async function* () {
+        yield [
+          'messages',
+          [
+            {
+              _getType: () => 'ai',
+              id: 'ai-budget-tool',
+              content: '',
+              tool_calls: [{ id: 'tc-budget-1', name: 'search_code', args: { query: 'x' } }],
+              usage_metadata: { input_tokens: 30, output_tokens: 20, total_tokens: 50 },
+            },
+            {},
+          ],
+        ];
+      })();
+    });
+
+    await act(async () => {
+      await result.current.sendChatMessage('trigger budget stop');
+    });
+
+    const assistantMsg = result.current.chatMessages.find((m) => m.role === 'assistant');
+    expect(assistantMsg).toBeDefined();
+    expect(assistantMsg?.tokenUsage).toEqual({
+      inputTokens: 30,
+      outputTokens: 20,
+      totalTokens: 50,
+    });
+    expect(assistantMsg?.usageIncomplete).toBe(true);
+    expect(assistantMsg?.steps?.find((s) => s.type === 'tool_call')?.toolCall?.status).toBe(
+      'stopped',
+    );
+    expect(
+      assistantMsg?.steps?.some(
+        (s) =>
+          s.type === 'reasoning' &&
+          s.content.includes('Stopped: token budget limit (50 tokens) exceeded.'),
+      ),
+    ).toBe(true);
+  });
 });

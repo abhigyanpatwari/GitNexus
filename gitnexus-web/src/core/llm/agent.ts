@@ -703,6 +703,50 @@ export async function* streamAgentResponse(
     // transcript for the next user turn.
     let lastStepMessages: any[] | null = null;
 
+    const triggerBudgetExceeded = (): AgentStreamChunk => {
+      budgetExceeded = true;
+      budgetAbortController?.abort();
+      budgetExceededYielded = true;
+      return {
+        type: 'budget_exceeded',
+        reason: 'token_budget',
+        limit: tokenBudget,
+        usage: cumulativeUsage,
+      };
+    };
+
+    function* emitToolResult(msg: any): Generator<AgentStreamChunk, boolean> {
+      const toolCallId = msg.tool_call_id || '';
+      if (!toolCallId || yieldedToolResults.has(toolCallId)) return false;
+
+      yieldedToolResults.add(toolCallId);
+      const result = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
+
+      const atBudgetLimit = tokenBudget > 0 && cumulativeUsage.totalTokens >= tokenBudget;
+      if (atBudgetLimit) {
+        budgetExceeded = true;
+        budgetAbortController?.abort();
+      }
+
+      yield {
+        type: 'tool_result',
+        toolCall: {
+          id: toolCallId,
+          name: msg.name || 'tool',
+          args: {},
+          result,
+          status: 'completed',
+        },
+      };
+      // After tool result, decrement pending count
+      pendingToolCalls = Math.max(0, pendingToolCalls - 1);
+      if (atBudgetLimit) {
+        yield triggerBudgetExceeded();
+        return true;
+      }
+      return false;
+    }
+
     for await (const event of stream) {
       if (options.signal?.aborted) {
         break;
@@ -754,15 +798,7 @@ export async function* streamAgentResponse(
             hasSeenToolCallThisTurn &&
             pendingToolCalls === 0
           ) {
-            budgetExceeded = true;
-            budgetAbortController?.abort();
-            budgetExceededYielded = true;
-            yield {
-              type: 'budget_exceeded',
-              reason: 'token_budget',
-              limit: tokenBudget,
-              usage: cumulativeUsage,
-            };
+            yield triggerBudgetExceeded();
             return;
           }
 
@@ -774,15 +810,7 @@ export async function* streamAgentResponse(
           if (recordUsageForMessage(msgKey, rawUsageObj, msgUsage, { isDelta: isDeltaProvider })) {
             yield { type: 'usage', usage: cumulativeUsage };
             if (tokenBudget > 0 && cumulativeUsage.totalTokens > tokenBudget) {
-              budgetExceeded = true;
-              budgetAbortController?.abort();
-              budgetExceededYielded = true;
-              yield {
-                type: 'budget_exceeded',
-                reason: 'token_budget',
-                limit: tokenBudget,
-                usage: cumulativeUsage,
-              };
+              yield triggerBudgetExceeded();
               return;
             }
           }
@@ -864,55 +892,15 @@ export async function* streamAgentResponse(
               }
             }
             if (exhaustsBudgetBeforeToolCall) {
-              budgetExceededYielded = true;
-              yield {
-                type: 'budget_exceeded',
-                reason: 'token_budget',
-                limit: tokenBudget,
-                usage: cumulativeUsage,
-              };
+              yield triggerBudgetExceeded();
               return;
             }
           }
         }
 
         // ToolMessage in messages mode
-        if (msgType === 'tool' || msgType === 'ToolMessage') {
-          const toolCallId = msg.tool_call_id || '';
-          if (toolCallId && !yieldedToolResults.has(toolCallId)) {
-            yieldedToolResults.add(toolCallId);
-            const result =
-              typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
-
-            const atBudgetLimit = tokenBudget > 0 && cumulativeUsage.totalTokens >= tokenBudget;
-            if (atBudgetLimit) {
-              budgetExceeded = true;
-              budgetAbortController?.abort();
-            }
-
-            yield {
-              type: 'tool_result',
-              toolCall: {
-                id: toolCallId,
-                name: msg.name || 'tool',
-                args: {},
-                result: result,
-                status: 'completed',
-              },
-            };
-            // After tool result, decrement pending count
-            pendingToolCalls = Math.max(0, pendingToolCalls - 1);
-            if (atBudgetLimit) {
-              budgetExceededYielded = true;
-              yield {
-                type: 'budget_exceeded',
-                reason: 'token_budget',
-                limit: tokenBudget,
-                usage: cumulativeUsage,
-              };
-              return;
-            }
-          }
+        if ((msgType === 'tool' || msgType === 'ToolMessage') && (yield* emitToolResult(msg))) {
+          return;
         }
       }
 
@@ -936,15 +924,7 @@ export async function* streamAgentResponse(
             if (recordUsageForMessage(msgKey, rawUsageObj, msgUsage, { isSnapshot: true })) {
               yield { type: 'usage', usage: cumulativeUsage };
               if (tokenBudget > 0 && cumulativeUsage.totalTokens > tokenBudget) {
-                budgetExceeded = true;
-                budgetAbortController?.abort();
-                budgetExceededYielded = true;
-                yield {
-                  type: 'budget_exceeded',
-                  reason: 'token_budget',
-                  limit: tokenBudget,
-                  usage: cumulativeUsage,
-                };
+                yield triggerBudgetExceeded();
                 return;
               }
             }
@@ -958,19 +938,11 @@ export async function* streamAgentResponse(
               tokenBudget > 0 &&
               cumulativeUsage.totalTokens >= tokenBudget
             ) {
-              budgetExceeded = true;
-              budgetAbortController?.abort();
-              budgetExceededYielded = true;
-              yield {
-                type: 'budget_exceeded',
-                reason: 'token_budget',
-                limit: tokenBudget,
-                usage: cumulativeUsage,
-              };
+              yield triggerBudgetExceeded();
               return;
             }
             for (const tc of toolCalls) {
-              const toolId = tc.id || `tool-${Date.now()}`;
+              const toolId = tc.id || `tool-${crypto.randomUUID()}`;
               if (!yieldedToolCalls.has(toolId)) {
                 pendingToolCalls++;
                 yieldedToolCalls.add(toolId);
@@ -988,41 +960,8 @@ export async function* streamAgentResponse(
           }
 
           // Catch tool results from values mode (backup)
-          if (msgType === 'tool' || msgType === 'ToolMessage') {
-            const toolCallId = msg.tool_call_id || '';
-            if (toolCallId && !yieldedToolResults.has(toolCallId)) {
-              yieldedToolResults.add(toolCallId);
-              const result =
-                typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
-
-              const atBudgetLimit = tokenBudget > 0 && cumulativeUsage.totalTokens >= tokenBudget;
-              if (atBudgetLimit) {
-                budgetExceeded = true;
-                budgetAbortController?.abort();
-              }
-
-              yield {
-                type: 'tool_result',
-                toolCall: {
-                  id: toolCallId,
-                  name: msg.name || 'tool',
-                  args: {},
-                  result: result,
-                  status: 'completed',
-                },
-              };
-              pendingToolCalls = Math.max(0, pendingToolCalls - 1);
-              if (atBudgetLimit) {
-                budgetExceededYielded = true;
-                yield {
-                  type: 'budget_exceeded',
-                  reason: 'token_budget',
-                  limit: tokenBudget,
-                  usage: cumulativeUsage,
-                };
-                return;
-              }
-            }
+          if ((msgType === 'tool' || msgType === 'ToolMessage') && (yield* emitToolResult(msg))) {
+            return;
           }
         }
 
