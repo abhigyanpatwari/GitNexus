@@ -22,6 +22,7 @@
  */
 
 import type { ParameterTypeClass } from 'gitnexus-shared';
+import type { ConversionRankFn } from '../../scope-resolution/passes/overload-narrowing.js';
 import { normalizeCppParamType } from './arity-metadata.js';
 import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
 import { hasCppUserDefinedConversion } from './user-defined-conversions.js';
@@ -56,7 +57,10 @@ interface BracedInitArgType {
  *          integral promotion, 2 (+cv) for standard conversion, 3 for nullptr -> bool,
  *          4 for user-defined conversion, 5 for ellipsis, Infinity for mismatch.
  */
-export function cppConversionRank(
+export const cppConversionRank: ConversionRankFn & { compare: typeof compareCppConversions } =
+  Object.assign(rankConversion, { compare: compareCppConversions });
+
+function rankConversion(
   argType: string,
   paramType: string,
   argTypeClass?: ParameterTypeClass,
@@ -82,8 +86,6 @@ export function cppConversionRank(
     ? 4
     : Infinity;
 }
-
-cppConversionRank.compare = compareCppConversions;
 
 function parseBracedInitArgType(argType: string): BracedInitArgType | undefined {
   if (!argType.startsWith(CPP_BRACED_INIT_TYPE_PREFIX)) return undefined;

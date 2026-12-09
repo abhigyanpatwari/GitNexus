@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { parse } from '@babel/parser';
+import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 import type { ParameterTypeClass, SymbolDefinition } from 'gitnexus-shared';
 import { classifyCppParameterType } from '../../../../src/core/ingestion/languages/cpp/arity-metadata.js';
 import {
@@ -82,6 +84,27 @@ const mkDef = (
 
 afterEach(() => {
   clearCppUserDefinedConversions();
+});
+
+it('declares the exported callable type and its comparator', () => {
+  const source = readFileSync(
+    new URL('../../../../src/core/ingestion/languages/cpp/conversion-rank.ts', import.meta.url),
+    'utf8',
+  );
+  const exports = parse(source, { sourceType: 'module', plugins: ['typescript'] }).program.body;
+  const bindings = exports.flatMap((statement) =>
+    statement.type === 'ExportNamedDeclaration' &&
+    statement.declaration?.type === 'VariableDeclaration'
+      ? statement.declaration.declarations
+      : [],
+  );
+  expect(bindings.map((binding) => binding.id)).toContainEqual(
+    expect.objectContaining({
+      name: 'cppConversionRank',
+      typeAnnotation: expect.objectContaining({ type: 'TSTypeAnnotation' }),
+    }),
+  );
+  expectTypeOf(cppConversionRank.compare).returns.toBeNumber();
 });
 
 describe('cppConversionRank pointer/nullptr/ellipsis ranks (#1637)', () => {
