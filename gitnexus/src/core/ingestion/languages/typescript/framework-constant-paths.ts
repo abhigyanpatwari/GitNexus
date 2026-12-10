@@ -198,6 +198,41 @@ function declarationOf(
   return !exported && readTable(value, canonical, leaves) ? { id, name, value, leaves } : null;
 }
 
+/**
+ * The string members of an enum, keyed `E.X`. A member with another value, or one that reads a
+ * name (`Y = X`), is no leaf; a duplicate or a member of another shape declines the enum.
+ */
+function readEnum(body: Node, prefix: string, leaves: Map<string, string>): boolean {
+  const keys = new Set<string>();
+  return body.namedChildren.every((member) => {
+    if (member.type === 'comment') return true;
+    const assignment = member.type === 'enum_assignment';
+    const key = tableKey(assignment ? member.childForFieldName('name') : member);
+    if (key === null || keys.has(key) || (!assignment && member.type !== 'property_identifier'))
+      return false;
+    keys.add(key);
+    const literal = assignment ? plainString(unwrap(member.childForFieldName('value'))) : null;
+    if (literal !== null && !key.includes('.')) leaves.set(`${prefix}.${key}`, literal);
+    return true;
+  });
+}
+
+function enumDeclarationOf(
+  declaration: Node,
+  spellings: ReadonlyMap<string, string | null>,
+  lexical: LexicalBindings,
+): Declaration | null {
+  const name = declaration.childForFieldName('name');
+  const body = declaration.childForFieldName('body');
+  if (name?.type !== 'identifier' || !body || declaration.hasError) return null;
+  const canonical = decodeIdentifierEscapes(name.text);
+  if (spellings.get(canonical) === null) return null;
+  const id = lexical.bindingId(name);
+  if (!id || lexical.ambiguous(id)) return null;
+  const leaves = new Map<string, string>();
+  return readEnum(body, canonical, leaves) ? { id, name, value: body, leaves } : null;
+}
+
 /** Parsed scopes retain the written spelling. Conflicting spellings can hide a shadow. */
 function bindingSpellings(parsed: ParsedFile): Map<string, string | null> {
   const names = new Map<string, string | null>();
@@ -222,6 +257,12 @@ function moduleDeclarations(
   for (const statement of root.namedChildren) {
     const exported = statement.type === 'export_statement';
     const declaration = exported ? statement.childForFieldName('declaration') : statement;
+    if (declaration?.type === 'enum_declaration') {
+      // An exported enum can be changed by the modules that import it, like an exported table.
+      const entry = exported ? null : enumDeclarationOf(declaration, spellings, lexical);
+      if (entry) declarations.push(entry);
+      continue;
+    }
     if (declaration?.type !== 'lexical_declaration' || declaration.child(0)?.type !== 'const')
       continue;
     for (const declarator of declaration.namedChildren) {

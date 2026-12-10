@@ -1715,6 +1715,81 @@ function handler() {} function other() {}`);
       expect(urls(`${header} ${body}`)).toEqual(expected);
     });
 
+    // Each row below was compiled with the repository's TypeScript (`tsc --ignoreConfig`, default
+    // options, and again with `--isolatedModules` and `--preserveConstEnums`) and run in Node 22
+    // against Express 5.3.0. A regular `enum` and a `namespace` compile to a `var` and a function
+    // that fills it, so a member read earlier throws a TypeError (all three settings) and the
+    // registration never happens. A `const enum` is inlined by default and with
+    // `--preserveConstEnums`, so the read runs; under `--isolatedModules` it throws a TypeError.
+    // A `declare` emits nothing: the read throws a ReferenceError unless the runtime supplies the
+    // name. The tool reads no compiler options, so a const enum or a declared name read earlier
+    // gives no path and keeps the chain.
+    it.each([
+      ['enum', `app.get(E.X, h).get('/chain', h); enum E { X = '/x' }`, []],
+      ['exported enum', `app.get(E.X, h).get('/chain', h); export enum E { X = '/x' }`, []],
+      ['namespace', `app.get(N.X, h).get('/chain', h); namespace N { export const X = '/x'; }`, []],
+      ['class static member', `app.get(C.X, h).get('/chain', h); class C { static X = '/x'; }`, []],
+      ['const enum', `app.get(E.X, h).get('/chain', h); const enum E { X = '/x' }`, ['GET /chain']],
+      [
+        'exported const enum',
+        `app.get(E.X, h).get('/chain', h); export const enum E { X = '/x' }`,
+        ['GET /chain'],
+      ],
+      [
+        'const enum with a computed member',
+        `app.get(E.Y, h).get('/chain', h); const enum E { X = '/x', Y = X }`,
+        ['GET /chain'],
+      ],
+      [
+        'declared enum',
+        `app.get(E.X, h).get('/chain', h); declare enum E { X = '/x' }`,
+        ['GET /chain'],
+      ],
+      [
+        'declared const enum',
+        `app.get(E.X, h).get('/chain', h); declare const enum E { X = '/x' }`,
+        ['GET /chain'],
+      ],
+      [
+        'declared namespace',
+        `app.get(N.X, h).get('/chain', h); declare namespace N { const X = '/x'; }`,
+        ['GET /chain'],
+      ],
+      // Declared first, every setting runs the read: the member folds.
+      [
+        'enum declared first',
+        `enum E { X = '/x' } app.get(E.X, h).get('/chain', h);`,
+        ['GET /chain', 'GET /x'],
+      ],
+      [
+        'const enum declared first',
+        `const enum E { X = '/x' } app.get(E.X, h).get('/chain', h);`,
+        ['GET /chain', 'GET /x'],
+      ],
+      [
+        'enum member beside a numeric one',
+        `enum E { N = 1, X = '/x' } app.get(E.X, h).get('/chain', h);`,
+        ['GET /chain', 'GET /x'],
+      ],
+      [
+        'enum read as a whole',
+        `enum E { X = '/x' } app.get(E.X, h).get('/chain', h); use(E);`,
+        ['GET /chain'],
+      ],
+      [
+        'enum member written',
+        `enum E { X = '/x' } E.X = '/y'; app.get(E.X, h).get('/chain', h);`,
+        ['GET /chain'],
+      ],
+      [
+        'enum member that is not a string',
+        `enum E { N = 1 } app.get(E.N, h).get('/chain', h);`,
+        ['GET /chain'],
+      ],
+    ])('%s', (_kind, body, expected) => {
+      expect(urls(`${header} ${body}`)).toEqual(expected);
+    });
+
     it.each(['^4.21.2', '^5.3.0'])(
       'ends the chain under the Express declaration %s too',
       async (range) => {
