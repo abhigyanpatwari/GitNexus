@@ -5,11 +5,11 @@ import {
   getNodesByLabel,
   getNodesByLabelFull,
   getRelationships,
+  type PipelineResult,
   useFixture,
   useDirectoryFixture,
 } from '../support/fixtures.js';
 import { describeInheritanceFixture } from '../support/model-assertions.js';
-import type { PipelineResult } from '../support/fixtures.js';
 
 type FixtureResult = () => PipelineResult;
 
