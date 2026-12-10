@@ -151,16 +151,10 @@ function operandOf(group: SyntaxNode[], origin: number): [number, number][] {
   else return [];
   const arrow = rest.findIndex((child) => child.type === '=>');
   const parts = arrow < 0 ? [rest] : [rest.slice(0, arrow), rest.slice(arrow + 1)];
-  return parts.flatMap((part) =>
-    part.length === 0
-      ? []
-      : [
-          [part[0].startIndex - origin, part[part.length - 1].endIndex - origin] as [
-            number,
-            number,
-          ],
-        ],
-  );
+  return parts.flatMap((part): [number, number][] => {
+    const last = part.at(-1);
+    return last ? [[part[0].startIndex - origin, last.endIndex - origin]] : [];
+  });
 }
 
 /** The expressions of an asm-like macro, in the place they are written: everything else is blanks
