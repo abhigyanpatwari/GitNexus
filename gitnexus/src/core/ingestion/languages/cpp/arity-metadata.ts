@@ -384,9 +384,10 @@ function spellType(base: string, cv: CvLevel, layers: readonly DeclaratorLayer[]
 /** One parameter of a function type, with the top-level cv of a by-value parameter dropped. */
 function parameterTypeSpelling(param: SyntaxNode): string {
   const layers = declaratorLayers(param.childForFieldName('declarator'));
-  const last = layers.at(-1);
   // Top-level cv disappears on by-value function parameters.
-  if (last?.kind === 'pointer') last.cv = 'none';
+  for (const outermost of layers.slice(-1)) {
+    if (outermost.kind === 'pointer') outermost.cv = 'none';
+  }
   const cv = layers.length === 0 ? 'none' : declaredCv(param);
   return spellType(typeSpelling(param.childForFieldName('type')?.text ?? '?'), cv, layers);
 }
