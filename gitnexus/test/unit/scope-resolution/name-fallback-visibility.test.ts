@@ -12,13 +12,17 @@
  * Pure functions over synthetic stubs — no pipeline, no fixtures.
  */
 
-import { describe, it, expect } from 'vitest';
+import { assert, describe, it, expect } from 'vitest';
 import type { ParsedFile, ParsedImport, SymbolDefinition } from 'gitnexus-shared';
 import { goIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/go/name-fallback-visibility.js';
 import { dartIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/dart/name-fallback-visibility.js';
 import { rustIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/rust/name-fallback-visibility.js';
 import { swiftIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/swift/name-fallback-visibility.js';
 import { rubyIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/ruby/name-fallback-visibility.js';
+import { csharpProvider } from '../../../src/core/ingestion/languages/csharp.js';
+import { populateCsharpNamespacePrefixes } from '../../../src/core/ingestion/languages/csharp/qualified-type-names.js';
+import type { BuildUsing } from '../../../src/core/ingestion/languages/csharp/msbuild-usings.js';
+import { csharpIsGlobalNameFallbackPlausible } from '../../../src/core/ingestion/languages/csharp/name-fallback-visibility.js';
 import { isJsSelfBoundCallableFallbackPlausible } from '../../../src/core/ingestion/languages/javascript/callable-visibility.js';
 import { javascriptProvider } from '../../../src/core/ingestion/languages/typescript.js';
 import { extractParsedFile } from '../../../src/core/ingestion/scope-extractor-bridge.js';
@@ -1044,5 +1048,205 @@ describe('Ruby: isGlobalNameFallbackPlausible', () => {
         parsedFileOf: ownerFile('def:anon', 'Class'),
       }),
     ).toBe(true);
+  });
+});
+
+describe('C#: isGlobalNameFallbackPlausible', () => {
+  const nsImport = (targetRaw: string): ParsedImport => ({
+    kind: 'namespace',
+    localName: targetRaw.slice(targetRaw.lastIndexOf('.') + 1),
+    importedName: targetRaw,
+    targetRaw,
+  });
+  const mkType = (filePath: string, name: string, namespace?: string, enclosingType?: string) => {
+    const declaration = `public class ${name} {}`;
+    const type = enclosingType ? `public class ${enclosingType} { ${declaration} }` : declaration;
+    const source = namespace ? `namespace ${namespace} { ${type} }` : type;
+    const parsed = extractParsedFile(csharpProvider, source, filePath);
+    assert.isOk(parsed);
+    populateCsharpNamespacePrefixes(parsed);
+    const def = parsed.localDefs.find((def) => def.type === 'Class' && def.qualifiedName === name);
+    assert.isDefined(def);
+    return { def, parsed };
+  };
+  const config = (options?: {
+    declaredNamespaces?: string[];
+    truncated?: boolean;
+    imports?: Readonly<Record<string, readonly BuildUsing[]>>;
+    /** Projects every caller references. The `Lib/` files are one project, each other file its own. */
+    referenced?: readonly string[];
+    /** Overrides project ownership of every file. */
+    owners?: (file: string) => readonly string[] | undefined;
+  }) => {
+    const {
+      declaredNamespaces = [],
+      truncated = false,
+      imports,
+      referenced = ['Lib'],
+      owners = (file: string) => [file.startsWith('Lib/') ? 'Lib' : file],
+    } = options ?? {};
+    return {
+      sources: new Map(),
+      namespaces: { declaredNamespaces: new Set(declaredNamespaces), truncated },
+      constructorProjects: imports && {
+        owners,
+        globalUsings: (owner: string) => imports[owner] ?? [],
+        inputsUnknown: () => false,
+        references: () => new Set<string>(referenced),
+      },
+    };
+  };
+  const plausible = (
+    caller: ParsedFile,
+    type: ReturnType<typeof mkType>,
+    resolutionConfig: unknown = config(),
+    site?: { rawQualifiedName?: string },
+  ) => {
+    const parsed = extractParsedFile(
+      csharpProvider,
+      `class Painter { object Paint() => new ${type.def.qualifiedName}(); }`,
+      caller.filePath,
+    );
+    assert.isOk(parsed);
+    const callerParsed = { ...parsed, parsedImports: caller.parsedImports };
+    const callsite = parsed.referenceSites.find((ref) => ref.callForm === 'constructor');
+    assert.isDefined(callsite);
+    return csharpIsGlobalNameFallbackPlausible({
+      callerParsed,
+      candidate: type.def,
+      resolutionConfig,
+      workspaceParsedFiles: [callerParsed, type.parsed],
+      site: { ...callsite, ...site },
+    });
+  };
+
+  const color = mkType('Lib/Color.cs', 'Color', 'Vendor.Proto');
+
+  it('REFUSES a type whose namespace the caller never imports', () => {
+    expect(plausible(mkCaller('App/Painter.cs', [nsImport('UnityEngine')]), color)).toBe(false);
+  });
+
+  it('allows the type when its namespace is imported', () => {
+    expect(plausible(mkCaller('App/Painter.cs', [nsImport('Vendor.Proto')]), color)).toBe(true);
+  });
+
+  it('REFUSES a parent-namespace type through a child namespace import', () => {
+    const widget = mkType('Lib/Widget.cs', 'Widget', 'Vendor');
+    expect(
+      plausible(
+        mkCaller('App/Caller.cs', [nsImport('Vendor.Tools')]),
+        widget,
+        config({ declaredNamespaces: ['Vendor', 'Vendor.Tools'] }),
+      ),
+    ).toBe(false);
+  });
+
+  it('never refuses a nested type: no import is needed, since it can also be inherited', () => {
+    const nested = mkType('Lib/Outer.cs', 'Nested', 'Vendor', 'Outer');
+    const resolutionConfig = config({ declaredNamespaces: ['Vendor'] });
+    // The outcome does not depend on `using static` or on any import, so it proves neither.
+    expect(plausible(mkCaller('App/Caller.cs'), nested, resolutionConfig)).toBe(true);
+    expect(
+      plausible(mkCaller('App/Caller.cs', [nsImport('Vendor.Outer')]), nested, resolutionConfig),
+    ).toBe(true);
+  });
+
+  it('scopes a project `global using` to that project', () => {
+    const resolutionConfig = config({
+      imports: { 'A/Painter.cs': [{ target: 'Vendor.Proto', static: false }] },
+    });
+    expect(plausible(mkCaller('A/Painter.cs'), color, resolutionConfig)).toBe(true);
+    expect(plausible(mkCaller('B/Painter.cs'), color, resolutionConfig)).toBe(false);
+  });
+
+  describe('project reachability of the candidate', () => {
+    const using = { 'App/Painter.cs': [{ target: 'Vendor.Proto', static: false }] };
+    const samespace = (resolutionConfig: unknown) =>
+      plausible(mkCaller('App/Painter.cs'), color, resolutionConfig);
+
+    // Roslyn: CS0246 when the declaring project is neither compiled nor referenced.
+    it('refuses a type of an unreferenced project even when the caller imports its namespace', () => {
+      expect(samespace(config({ imports: using, referenced: [] }))).toBe(false);
+      expect(samespace(config({ imports: using }))).toBe(true);
+    });
+
+    it('allows a type of a project the caller compiles', () => {
+      const own = config({
+        imports: { App: [{ target: 'Vendor.Proto', static: false }] },
+        referenced: [],
+        owners: () => ['App'],
+      });
+      expect(samespace(own)).toBe(true);
+    });
+
+    it('allows what it cannot decide: unknown or no declaring project', () => {
+      expect(samespace(config({ imports: using, referenced: [], owners: () => undefined }))).toBe(
+        true,
+      );
+      expect(
+        samespace(
+          config({
+            imports: using,
+            referenced: [],
+            owners: (file) => (file.startsWith('Lib/') ? [] : [file]),
+          }),
+        ),
+      ).toBe(true);
+    });
+  });
+
+  it('applies a `Directory.Build.props` using to every file below its directory', () => {
+    const resolutionConfig = config({
+      imports: { 'src/B/Painter.cs': [{ target: 'Vendor.Proto', static: false }] },
+    });
+    expect(plausible(mkCaller('src/B/Painter.cs'), color, resolutionConfig)).toBe(true);
+    expect(plausible(mkCaller('other/Painter.cs'), color, resolutionConfig)).toBe(false);
+  });
+
+  it('allows what it cannot decide: qualified calls, no namespace, truncated scans, implicit usings', () => {
+    const caller = mkCaller('App/Painter.cs');
+    expect(plausible(caller, color, config(), { rawQualifiedName: 'Vendor.Proto.Color' })).toBe(
+      true,
+    );
+    expect(plausible(caller, mkType('Lib/G.cs', 'Global'))).toBe(true);
+    expect(plausible(caller, color, config({ truncated: true }))).toBe(true);
+    expect(plausible(caller, color, { csharpConfigs: [] })).toBe(true);
+    expect(plausible(caller, mkType('Lib/Linq.cs', 'Helper', 'System.Linq'))).toBe(true);
+  });
+
+  it('allows only the SDK implicit-using namespaces, not every System/Microsoft descendant', () => {
+    const caller = mkCaller('App/Painter.cs');
+    expect(plausible(caller, mkType('Lib/Plugin.cs', 'Plugin', 'System.Fake.Plugin'))).toBe(false);
+    expect(plausible(caller, mkType('Lib/Thing.cs', 'Thing', 'Microsoft.Vendor'))).toBe(false);
+  });
+
+  it('honors an alias only when it points at the candidate type itself', () => {
+    const alias = (localName: string, targetRaw: string): ParsedImport => ({
+      kind: 'alias',
+      localName,
+      importedName: targetRaw.slice(targetRaw.lastIndexOf('.') + 1),
+      alias: localName,
+      targetRaw,
+    });
+    expect(plausible(mkCaller('App/P.cs', [alias('Color', 'Vendor.Proto.Color')]), color)).toBe(
+      true,
+    );
+    expect(plausible(mkCaller('App/P.cs', [alias('Color', 'Vendor.Proto.Other')]), color)).toBe(
+      false,
+    );
+  });
+
+  it('does not let a `global using static T;` expose a top-level type of the namespace of T', () => {
+    // Roslyn: a static import exposes the members of T, never a sibling top-level type.
+    const resolutionConfig = config({
+      imports: { 'App/P.cs': [{ target: 'Vendor.Proto.Outer', static: true }] },
+    });
+    expect(plausible(mkCaller('App/P.cs'), color, resolutionConfig)).toBe(false);
+    const unrelated = mkType('Lib/X.cs', 'X', 'Other');
+    expect(plausible(mkCaller('App/P.cs'), unrelated, resolutionConfig)).toBe(false);
+    // A nested type is outside this check, so the static import is not what keeps it.
+    const nested = mkType('Lib/Outer.cs', 'Nested', 'Vendor.Proto', 'Outer');
+    expect(plausible(mkCaller('App/P.cs'), nested, config())).toBe(true);
+    expect(plausible(mkCaller('App/P.cs'), nested, resolutionConfig)).toBe(true);
   });
 });
