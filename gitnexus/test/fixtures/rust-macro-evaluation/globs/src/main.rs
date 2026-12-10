@@ -28,9 +28,55 @@ mod other_macro_glob {
     pub fn via_other_macro_glob() -> String { format!("{}", crate::helper()) } // "7"
 }
 
+// `globs_ext` lies outside the indexed tree, so a glob of it does not resolve in the index and may
+// export any macro. Such a glob keeps the standard macros opaque only next to the globs that can
+// reach it: the importer's own, or a glob that a module it imports republishes (`pub use`),
+// however many hops away. Rustc finds no macro in `globs_ext`, so every row below prints "7".
+mod elsewhere { pub use globs_ext::*; }
+mod republisher { pub use globs_ext::*; }
+mod via_republisher {
+    use crate::republisher::*;
+    pub fn via_republished_format() -> String { format!("{}", crate::helper()) } // "7", not linked
+}
+mod hop_a { pub use crate::hop_b::*; }
+mod hop_b { pub use globs_ext::*; }
+mod via_two_hops {
+    use crate::hop_a::*;
+    pub fn via_two_hops_format() -> String { format!("{}", crate::helper()) } // "7", not linked
+}
+// A glob that is not `pub` is no export: the importer of its module does not see it.
+mod hidden { use globs_ext::*; pub fn hidden_item() {} }
+mod via_hidden {
+    use crate::hidden::*;
+    pub fn via_hidden_format() -> String { format!("{}", crate::helper()) } // "7"
+}
+// A cycle of re-exports is read once; with no unresolved glob in it, it is closed.
+mod cycle_a { pub use crate::cycle_b::*; }
+mod cycle_b { pub use crate::cycle_a::*; pub fn cycle_item() {} }
+mod via_cycle {
+    use crate::cycle_a::*;
+    pub fn via_cycle_format() -> String { format!("{}", crate::helper()) } // "7"
+}
+mod open_a { pub use crate::open_b::*; }
+mod open_b { pub use crate::open_a::*; pub use globs_ext::*; }
+mod via_open_cycle {
+    use crate::open_a::*;
+    pub fn via_open_cycle_format() -> String { format!("{}", crate::helper()) } // "7", not linked
+}
+
 fn main() {
     assert_eq!(unrelated_glob::via_unrelated_format(), "7");
     assert_eq!(unrelated_glob::via_unrelated_std_path(), "7");
     assert_eq!(std_glob::via_std_glob_format(), "7");
     assert_eq!(other_macro_glob::via_other_macro_glob(), "7");
+    assert_eq!(
+        [
+            via_republisher::via_republished_format(),
+            via_two_hops::via_two_hops_format(),
+            via_hidden::via_hidden_format(),
+            via_cycle::via_cycle_format(),
+            via_open_cycle::via_open_cycle_format(),
+        ],
+        ["7"; 5]
+    );
 }

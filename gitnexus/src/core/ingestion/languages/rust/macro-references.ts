@@ -7,7 +7,10 @@ import {
 } from 'gitnexus-shared';
 import { createReferenceLookup } from '../../resolve-references.js';
 import { referenceSitesInScope } from '../../scope-extractor.js';
-import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import type {
+  ImportResolutionWorkspace,
+  ScopeResolver,
+} from '../../scope-resolution/contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   findAllCallableBindingsInScope,
@@ -16,8 +19,13 @@ import {
 import { rustProvider } from '../rust.js';
 import { synthesizeRustMacroArgumentCalls } from './captures.js';
 import { standardMacro, type MacroEvaluation } from './macro-evaluation.js';
-import { rustLayoutCrateRootOf, rustMacroFactsOf } from './import-target.js';
-import { resolveRustQualifiedFreeCall } from './qualified-call.js';
+import {
+  rustGlobIsOpaque,
+  rustLayoutCrateRootOf,
+  rustMacroFactsOf,
+  type RustGlobExports,
+} from './import-target.js';
+import { resolveRustQualifiedFreeCall, rustImportWorkspaceOf } from './qualified-call.js';
 
 type ParsedImport = ParsedFile['parsedImports'][number];
 
@@ -81,10 +89,11 @@ interface MacroLookup {
 }
 
 /** What a glob of an indexed module can export: the names the workspace declares or imports,
- * and anything at all when some module republishes a glob (`pub use m::*`) that did not resolve. */
+ * and anything at all when the glob, or a module it republishes by glob (`pub use m::*`, as far
+ * as the import can see), has a glob that did not resolve. */
 interface ExportableNames {
   readonly names: ReadonlySet<string>;
-  readonly opaqueGlobs: boolean;
+  readonly opaque: (glob: ParsedImport) => boolean;
 }
 
 const STD_PATH = /^(?:::)?std::(?:r#)?(\w+)$/u;
@@ -114,22 +123,20 @@ const STD_GLOB = /^(?:::)?(?:std|core|alloc)::/u;
  * of a module under `std` exports only standard items. Any other glob is harmless when it
  * resolved to indexed source and no definition or import in the workspace carries the name,
  * since an indexed module can export only what the workspace declares or imports. A glob
- * that did not resolve (an external crate) may export anything.
+ * that did not resolve (an external crate) may export anything, and so may a glob of a module
+ * that republishes one by glob: that is a property of this glob (`ExportableNames.opaque`), so
+ * an unresolved glob elsewhere in the workspace does not make the others opaque.
  */
 function globsMayExport(
   name: string,
   imports: ParsedFile['parsedImports'],
-  context: Pick<MacroLookup, 'indexes' | 'exportable'>,
+  context: Pick<MacroLookup, 'exportable'>,
 ): boolean {
-  const { names, opaqueGlobs } = context.exportable;
+  const { names, opaque } = context.exportable;
   return imports.some((imp) => {
     if (imp.kind !== 'wildcard') return false;
     if (isStdGlob(imp, names)) return false;
-    return (
-      opaqueGlobs ||
-      names.has(name) ||
-      !hasResolvedEdgeAt(imp.declaredAtScope, imp.atRange, context)
-    );
+    return names.has(name) || opaque(imp);
   });
 }
 
@@ -299,28 +306,32 @@ function declaredNames(files: readonly ParsedFile[]): Set<string> {
   return names;
 }
 
-function republishesOpaqueGlob(
-  files: readonly ParsedFile[],
-  names: ReadonlySet<string>,
-  indexes: ScopeResolutionIndexes,
-): boolean {
-  return files.some((file) =>
-    file.parsedImports.some(
-      (imp) =>
-        imp.kind === 'wildcard' &&
-        imp.reexportsName !== false &&
-        !isStdGlob(imp, names) &&
-        !hasResolvedEdgeAt(imp.declaredAtScope, imp.atRange, { indexes }),
-    ),
-  );
-}
-
+/** A glob that did not resolve exports anything. One that did exports what its module declares
+ * and what the globs it republishes export, so `opaque` follows those (and reads a cycle once). */
 function exportableNamesOf(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
+  context: ImportResolutionWorkspace,
 ): ExportableNames {
   const names = declaredNames(files);
-  return { names, opaqueGlobs: republishesOpaqueGlob(files, names, indexes) };
+  const hosts = new Map<ParsedImport, string>();
+  for (const file of files)
+    for (const imp of file.parsedImports)
+      if (imp.kind === 'wildcard') hosts.set(imp, file.filePath);
+  const classify = (glob: ParsedImport): RustGlobExports => {
+    if (isStdGlob(glob, names)) return 'closed';
+    return hasResolvedEdgeAt(glob.declaredAtScope, glob.atRange, { indexes }) ? 'walk' : 'opaque';
+  };
+  const known = new Map<ParsedImport, boolean>();
+  const opaque = (glob: ParsedImport): boolean => {
+    let result = known.get(glob);
+    if (result === undefined) {
+      result = rustGlobIsOpaque(glob, hosts.get(glob) ?? '', context, classify);
+      known.set(glob, result);
+    }
+    return result;
+  };
+  return { names, opaque };
 }
 
 function indexMacros(files: readonly ParsedFile[]) {
@@ -478,7 +489,15 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
   const unexpandedCrates = new Set(
     files.filter((file) => rustMacroFactsOf(file).unexpandedItems).map(crateOf),
   );
-  const exportable = exportableNamesOf(files, indexes);
+  const exportable = exportableNamesOf(
+    files,
+    indexes,
+    rustImportWorkspaceOf(indexes) ?? {
+      parsedFiles: files,
+      allFilePaths: paths,
+      resolutionConfig: undefined,
+    },
+  );
   const env: ResolutionEnv = {
     indexes,
     workspace,

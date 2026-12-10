@@ -749,6 +749,51 @@ function publishesOpaqueModule(
   return false;
 }
 
+/** What a glob in the walk of `rustGlobIsOpaque` can export. */
+export type RustGlobExports = 'closed' | 'opaque' | 'walk';
+
+/**
+ * Whether the glob `source`, written in `from`, can export names this index does not declare:
+ * `classify` calls it opaque, or the module it names republishes (`pub use m::*`, transitively,
+ * as far as `source` can see them) a glob that is opaque. A glob `classify` calls closed exports
+ * nothing foreign; one it asks to walk is followed into the module it names, and a module the
+ * index cannot find is opaque. A glob reached twice (a cycle of re-exports) is read once.
+ */
+export function rustGlobIsOpaque(
+  source: ParsedImport,
+  from: string,
+  context: ImportResolutionWorkspace,
+  classify: (glob: ParsedImport) => RustGlobExports,
+): boolean {
+  const workspace = workspaceFor(context);
+  const stack = [{ glob: source, from }];
+  const seen = new Set<ParsedImport>();
+  for (let next = stack.pop(); next; next = stack.pop()) {
+    if (seen.has(next.glob)) continue;
+    seen.add(next.glob);
+    const exports = classify(next.glob);
+    if (exports === 'closed') continue;
+    if (exports === 'opaque') return true;
+    const path = next.glob.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
+    const modules = importModules(path, next.glob, next.from, context);
+    if (!modules?.length) return true;
+    for (const module of modules) {
+      for (const published of moduleGlobs(module, workspace)) {
+        const admitted = rustRestrictionAdmits(
+          published.restrictedVisibility,
+          module.file,
+          from,
+          context,
+          source.declaredAtScope,
+          source,
+        );
+        if (admitted) stack.push({ glob: published, from: module.file });
+      }
+    }
+  }
+  return false;
+}
+
 function uniqueTargets(targets: readonly string[]): RustImportTarget {
   const unique = [...new Set(targets)];
   if (unique.length > 1) return unique;

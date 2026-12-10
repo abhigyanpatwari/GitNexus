@@ -312,16 +312,30 @@ describe('Rust macro argument evaluation', () => {
 
   // rustc: a glob import hides a standard macro only if the module it imports exports a macro of
   // that name (the `ambiguous` fixture below has those). An unrelated glob, a glob of a std
-  // module and a glob that exports another macro leave `format!` and `std::format!` alone.
+  // module and a glob that exports another macro leave `format!` and `std::format!` alone. So does
+  // a glob of a module whose own glob is private, and a cycle of re-exports with no foreign glob;
+  // a glob of the crate outside the index in another module (`elsewhere`) does not matter here.
   it.each([
     'via_unrelated_format',
     'via_unrelated_std_path',
     'via_std_glob_format',
     'via_other_macro_glob',
+    'via_hidden_format',
+    'via_cycle_format',
   ])(
     '%s evaluates the source call to helper next to a glob import',
     async (caller) => {
       expect(await calleesIn('globs', caller)).toContain('Function:src/main.rs:helper');
+    },
+    60000,
+  );
+
+  // The glob can reach a glob that did not resolve, by what its module republishes: the index cannot
+  // tell that rustc, which sees `globs_ext` export no macro, still runs the call, so it is left out.
+  it.each(['via_republished_format', 'via_two_hops_format', 'via_open_cycle_format'])(
+    '%s leaves the call out next to a glob that reaches an unresolved glob',
+    async (caller) => {
+      expect(await calleesIn('globs', caller)).toEqual([]);
     },
     60000,
   );

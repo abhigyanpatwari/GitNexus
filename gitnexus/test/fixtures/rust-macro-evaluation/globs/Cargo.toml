@@ -2,3 +2,6 @@
 name = "globs"
 version = "0.1.0"
 edition = "2021"
+
+[dependencies]
+globs_ext = { path = "../globs-ext" }
