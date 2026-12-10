@@ -35,7 +35,8 @@
  * exclusion is matched against the path without the version, and an excluded
  * route keeps its version: `/v1/health`, not `/api/v1/health`. A version this
  * module cannot read, or one whose segment doubles a slash, leaves the route
- * where it is, as an unreadable prefix does.
+ * where it is, as an unreadable prefix does. An empty list of versions, which
+ * Nest serves nowhere, drops it.
  */
 
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
@@ -67,8 +68,9 @@ export type NestVersion = string | null;
 
 /**
  * What a `@Version()`, a controller's `version` option or a `defaultVersion`
- * declares: one entry per version, or `false` when the value is there but is
- * not a literal this module can read.
+ * declares: one entry per version, none for an empty list, which Nest serves
+ * nowhere, or `false` when the value is there but this module cannot read it:
+ * not a literal, or a list that holds an empty string.
  */
 export type NestVersions = readonly NestVersion[] | false;
 
@@ -349,10 +351,11 @@ function mountsByController(
 
 /**
  * The version segments a route takes under one application: `['']` when it
- * takes none, `/v1` and the like for each version it declares or inherits, and
- * `undefined` when the version that applies cannot be read or written as a
- * plain path. Nest takes the handler's version, else the controller's, else
- * the application's default.
+ * takes none, `/v1` and the like for each version it declares or inherits,
+ * none at all for an empty list, which Nest serves nowhere, and `undefined`
+ * when the version that applies cannot be read or written as a plain path.
+ * Nest takes the handler's version, else the controller's, else the
+ * application's default.
  */
 function versionSegments(
   route: ExtractedDecoratorRoute,

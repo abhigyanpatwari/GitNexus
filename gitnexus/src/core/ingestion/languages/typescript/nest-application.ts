@@ -267,13 +267,14 @@ function exclusion(
 /**
  * The versions a version value declares, read the way Nest reads `@Version()`,
  * a controller's `version` and `defaultVersion`: a string, `VERSION_NEUTRAL`
- * (`isNeutral` recognizes it), or an array of them. Anything else is `false`.
- * So is an empty string or an empty array, which Nest reads by place: an
- * empty handler version gives way to the controller's, an empty controller
- * version keeps the default out, and an empty list serves nothing. Telling
- * those apart is not worth a rule.
+ * (`isNeutral` recognizes it), or an array of them. An empty string adds no
+ * segment, as `VERSION_NEUTRAL` does, and an empty array serves nothing.
+ * Anything else is `false`, an empty string inside an array included. On a
+ * handler an empty string gives way to the controller's version instead; the
+ * caller reads that case.
  */
 export function literalVersions(node: Node, isNeutral: (node: Node) => boolean): NestVersions {
+  if (plainString(node) === '') return [null];
   const one = (value: Node): NestVersion | undefined => {
     const text = plainString(value);
     if (text !== null) return text === '' ? undefined : text;
@@ -281,7 +282,7 @@ export function literalVersions(node: Node, isNeutral: (node: Node) => boolean):
   };
   const values = node.type === 'array' ? parts(node) : [node];
   const versions = values.map((value) => one(value));
-  return versions.length && versions.every((v) => v !== undefined) ? versions : false;
+  return versions.every((v) => v !== undefined) ? versions : false;
 }
 
 /** The kinds of `VersioningType`; only `URI` changes a URL. */
@@ -386,6 +387,8 @@ interface ApplicationUse {
   readonly versioningCalls: Node[];
   /** `init()` or `listen()` was called: Nest has built its routes. */
   started: boolean;
+  /** A jump after the declaration can skip the statements that follow it. */
+  exited: boolean;
   /** Specifiers of the imported callees the binding was passed to. */
   readonly handedTo: Set<string>;
   /** A use that can change the prefix, or the version segment, out of this file's sight. */
@@ -533,6 +536,42 @@ function visibilityRoot(node: Node): Node {
   return node.tree.rootNode;
 }
 
+const LOOP_TYPES: ReadonlySet<string> = new Set([
+  'for_statement',
+  'for_in_statement',
+  'while_statement',
+  'do_statement',
+]);
+
+/** Whether `outer` is the statement a `break` or `continue` with `label` leaves. */
+function jumpsOut(jump: Node, outer: Node, label: string | undefined): boolean {
+  if (label !== undefined)
+    return (
+      outer.type === 'labeled_statement' &&
+      canonicalTypeScriptName(outer.childForFieldName('label')?.text ?? '') === label
+    );
+  return (
+    LOOP_TYPES.has(outer.type) ||
+    (jump.type === 'break_statement' && outer.type === 'switch_statement')
+  );
+}
+
+/**
+ * Whether an exit can skip the statements that follow it in the block that
+ * declares the application. A `break` or `continue` that leaves a loop, a
+ * `switch` or a label inside that block resumes in it.
+ */
+function skipsRest(exit: Node, use: ApplicationUse): boolean {
+  if (exit.type === 'return_statement' || exit.type === 'throw_statement') return true;
+  const block = use.declarator.parent?.parent;
+  const labelNode = exit.childForFieldName('label');
+  const label = labelNode ? canonicalTypeScriptName(labelNode.text) : undefined;
+  for (let outer = exit.parent; outer && outer.id !== block?.id; outer = outer.parent) {
+    if (jumpsOut(exit, outer, label)) return false;
+  }
+  return true;
+}
+
 /** Whether a call is a statement of the block that declares the application, after it. */
 function unconditional(call: Node, use: ApplicationUse): boolean {
   const statement = call.parent;
@@ -570,6 +609,24 @@ function boundMount(
   };
 }
 
+/** The applications declared in each function, by the id of its body. */
+function usesByFunction(uses: Map<string, ApplicationUse>): Map<number, ApplicationUse[]> {
+  const byFunction = new Map<number, ApplicationUse[]>();
+  for (const use of uses.values()) {
+    const sharing = byFunction.get(use.functionId);
+    if (sharing) sharing.push(use);
+    else byFunction.set(use.functionId, [use]);
+  }
+  return byFunction;
+}
+
+/** Mark the applications declared before an exit whose later statements it can skip. */
+function recordExit(exit: Node, byFunction: Map<number, ApplicationUse[]>): void {
+  for (const use of byFunction.get(visibilityRoot(exit).id) ?? []) {
+    if (exit.startIndex > use.declarator.endIndex && skipsRest(exit, use)) use.exited = true;
+  }
+}
+
 /** Gather all application uses in source order. Each identifier is visited once per file. */
 function collectUses(
   root: Node,
@@ -580,7 +637,7 @@ function collectUses(
 ): void {
   if (!uses.size) return;
   const names = new Set([...uses.values()].map((use) => use.name.text));
-  const lastExit = new Map<number, number>();
+  const byFunction = usesByFunction(uses);
   for (const reference of root.descendantsOfType([
     'identifier',
     'shorthand_property_identifier',
@@ -590,7 +647,7 @@ function collectUses(
     'continue_statement',
   ])) {
     if (reference.type.endsWith('_statement')) {
-      lastExit.set(visibilityRoot(reference).id, reference.startIndex);
+      recordExit(reference, byFunction);
       continue;
     }
     const name = canonicalTypeScriptName(reference.text);
@@ -598,12 +655,11 @@ function collectUses(
     const binding = bindings.bindingId(reference, name);
     const use = binding === undefined ? undefined : uses.get(binding);
     if (!use || use.opaque || reference.id === use.name.id) continue;
-    const exited = (lastExit.get(use.functionId) ?? -1) > use.declarator.endIndex;
-    if (!use.prefixCalls.length && !use.versioningCalls.length && exited) {
+    if (!use.prefixCalls.length && !use.versioningCalls.length && use.exited) {
       use.opaque = true;
       continue;
     }
-    recordUse(reference, use, scope, atModule, exited);
+    recordUse(reference, use, scope, atModule, use.exited);
   }
 }
 
@@ -654,6 +710,7 @@ function trackApplication(
     prefixCalls: [],
     versioningCalls: [],
     started: false,
+    exited: false,
     handedTo: new Set(),
     opaque: false,
   };

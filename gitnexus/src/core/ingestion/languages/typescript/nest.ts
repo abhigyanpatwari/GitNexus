@@ -439,9 +439,9 @@ function mayBeVersion(call: Parser.SyntaxNode): boolean {
 /**
  * The `@Version()` of a handler: the first in source, which legacy decorators
  * apply last. `undefined` when it declares none, `null` for `@Version()`
- * without a value, which clears it and leaves the controller's version in
- * force. A decorator that may be Nest's without proof makes the version
- * unreadable.
+ * without a value or with an empty string, which clears it and leaves the
+ * controller's version in force. A decorator that may be Nest's without proof
+ * makes the version unreadable.
  */
 function methodVersions(decorators: readonly Parser.SyntaxNode[]): NestVersions | null | undefined {
   for (const decorator of decorators) {
@@ -454,7 +454,7 @@ function methodVersions(decorators: readonly Parser.SyntaxNode[]): NestVersions 
     const first = call
       .childForFieldName('arguments')
       ?.namedChildren.find((child) => isArgument(child));
-    return first ? literalVersions(first, isVersionNeutral) : null;
+    return first && plainString(first) !== '' ? literalVersions(first, isVersionNeutral) : null;
   }
   return undefined;
 }

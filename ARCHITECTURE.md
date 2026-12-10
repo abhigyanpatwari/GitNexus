@@ -230,9 +230,10 @@ rules: URI versioning puts `/v<version>` (the `prefix` option replaces the `v`)
 between the prefix and the controller path, taking the handler's `@Version()`,
 else the controller's `version`, else the `defaultVersion`; an excluded route
 keeps its version and loses the prefix; `VERSION_NEUTRAL` adds no segment.
-Other versioning types leave URLs unchanged. An unreadable version, a version
-segment with a doubled slash, `RouterModule` paths and prefixes with repeated
-slashes retain the controller-relative URL. A private array literal used only
+Other versioning types leave URLs unchanged. An empty version list, which Nest
+serves nowhere, drops the route. An unreadable version, a version segment with a
+doubled slash, `RouterModule` paths and prefixes with repeated slashes retain
+the controller-relative URL. A private array literal used only
 in spreads can enumerate module members.
 If another application's membership is incomplete, a known mounted controller
 also keeps its relative URL. A request template with an omitted leading base can

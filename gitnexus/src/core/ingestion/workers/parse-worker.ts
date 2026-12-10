@@ -374,9 +374,11 @@ export interface ExtractedDecoratorRoute {
   unmountedPrefix?: string | null;
   /**
    * The versions a NestJS `@Version()` declares on the handler: one entry per
-   * version, `null` for `VERSION_NEUTRAL`, or `false` when its argument is not
-   * a literal. Absent when the handler declares none, so that the version of
-   * its controller applies. Only URI versioning turns it into a URL segment.
+   * version (none for an empty list, which Nest serves nowhere), `null` for
+   * `VERSION_NEUTRAL`, or `false` when its argument is not a value this module
+   * can read. Absent when the handler declares none or an empty string, so
+   * that the version of its controller applies. Only URI versioning turns it
+   * into a URL segment.
    */
   nestVersions?: readonly (string | null)[] | false;
   /**
