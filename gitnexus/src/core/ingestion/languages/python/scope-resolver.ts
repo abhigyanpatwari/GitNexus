@@ -29,6 +29,7 @@ import type {
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { pythonProvider } from '../python.js';
 import { expandPythonWildcardNames, pythonModuleExports } from './expand-wildcards.js';
+import { pythonUnionClasses } from './union-receiver.js';
 import {
   isPythonImportedModule,
   pythonNamespaceReceiverPaths,
@@ -40,6 +41,7 @@ import {
 } from './index.js';
 import {
   registerPythonImplicitMethodResults,
+  pythonCallBindsToMember,
   pythonSubtypeCallPositionalCount,
   pythonSubtypePositionalCapacity,
 } from './subtype-dispatch.js';
@@ -188,6 +190,18 @@ const pythonScopeResolver: ScopeResolver = {
   // class itself. Answering the route at all is what keeps `repos[0].save()`
   // resolving.
   elementTypeOf: indexOnlyElementType,
+
+  // `server: AsyncServer | SyncServer` names two classes. The receiver pass
+  // binds a member call on it only when both arms reach the same declaration.
+  unionMembersOf: (spelling, context) => {
+    const arms = pythonUnionClasses(spelling, context);
+    if (!arms) return undefined;
+    return {
+      arms,
+      acceptsMember: (candidate) =>
+        pythonCallBindsToMember(context.callerFile, context.site, candidate) === 'compatible',
+    };
+  },
 
   // An attribute's methods are reachable only when the expression traverses it.
   fieldFallbackOnMethodLookup: false,
