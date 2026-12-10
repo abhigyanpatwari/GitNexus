@@ -735,6 +735,34 @@ function handler() {} function other() {}`);
     },
   );
 
+  // `app.use(P, router).get('/health', h)`: `use` returns the application unless it throws.
+  // Express 5.3.0 throws on `/ab+cd`, `/x(y)` and `/:a:b`; the documented Express 4 grammar
+  // (path-to-regexp 0.1.x, not run here) accepts them. So the chained route is published when the
+  // manifest shows Express 4 and withheld otherwise, and the mount never serves `/child` at the root.
+  it.each(
+    ['/ab+cd', '/x(y)', '/:a:b', '/:índice'].flatMap((mount) =>
+      (
+        [
+          ['~4.21.0', true],
+          ['^5.3.0', false],
+          [undefined, false],
+        ] as const
+      ).map(([range, continues]) => [range ?? 'not declared', mount, continues, range] as const),
+    ),
+  )(
+    'with express %s, a route chained after the constant mount %j is published: %j',
+    async (_label, mount, continues, range) => {
+      const manifest = JSON.stringify(range ? { dependencies: { express: range } } : {});
+      const source = `import express from 'express'; const app = express();
+        const router = express.Router(); router.get('/child', handle);
+        const MOUNT = '${mount}'; app.use(MOUNT, router).get('/health', handle);
+        function handle() {}`;
+      const published = (await foldedRoutes(manifest, 'server.ts', source)) ?? [];
+      expect(published.includes('/health')).toBe(continues);
+      expect(published).not.toContain('/child');
+    },
+  );
+
   it('keeps a non-ASCII parameter name unresolved on Express 4', async () => {
     const manifest = '{"dependencies":{"express":"~4.21.0"}}';
     expect(await foldedRoutes(manifest, 'server.ts', optionalRoute('/items/:índice?'))).toEqual([]);
@@ -799,8 +827,6 @@ function handler() {} function other() {}`);
       ['absent', 'process.env.PREFIX', '/runtime'],
       ['unknown', "'/v{1}'", '/v{1}'],
       ['unknown', "'/files/*name'", '/files/*name'],
-      ['unverified', "'/:índice'", '/:índice'],
-      ['unverified', "'/:$id'", '/:$id'],
     ] as const;
     const SETUP = `import express from 'express'; const app = express();`;
     const published = (source: string) =>
@@ -831,21 +857,29 @@ function handler() {} function other() {}`);
     });
 
     // Express 5.3.0 throws on all three. The documented Express 4 grammar (path-to-regexp 0.1.x,
-    // not run here) reads `+` and `(` as regular-expression operators and `?` as optional, so a
-    // program on Express 4 runs on. An optional parameter is the one version-gated case: its
-    // chain continues only with Express 4 evidence, and never for a caught Express 5 throw.
-    it.each(
-      ['/ab+cd', '/x(y)', '/:a:b'].flatMap((accepted) =>
-        ['literal', 'constant'].map((form) => [accepted, form] as const),
-      ),
-    )('continues after app.use with the mount path %s written as a %s', (accepted, form) => {
-      expect(() => createApp().use(accepted, Router())).toThrow();
-      const mount = form === 'literal' ? `'${accepted}'` : 'P';
-      expect(
-        published(`${SETUP} const router = express.Router(); router.get('/child', h);
-          const P = '${accepted}'; app.use(${mount}, router).get('/health', h);`),
-      ).toContain('GET /health');
-    });
+    // not run here) reads `+` and `(` as regular-expression operators, so a program on Express 4
+    // runs on. Written as a literal the mount is taken as written and the chain goes on; through
+    // a constant the path is version-sensitive and the chain needs Express 4 evidence (below).
+    it.each(['/ab+cd', '/x(y)', '/:a:b'])(
+      'continues after app.use with the literal mount path %s',
+      (accepted) => {
+        expect(() => createApp().use(accepted, Router())).toThrow();
+        expect(
+          published(`${SETUP} const router = express.Router(); router.get('/child', h);
+            app.use('${accepted}', router).get('/health', h);`),
+        ).toContain('GET /health');
+      },
+    );
+
+    it.each(['/ab+cd', '/x(y)', '/:a:b', '/:índice'])(
+      'ends the chain after app.use with the constant mount path %s when no manifest shows Express 4',
+      (versionSensitive) => {
+        expect(
+          published(`${SETUP} const router = express.Router(); router.get('/child', h);
+            const P = '${versionSensitive}'; app.use(P, router).get('/health', h);`),
+        ).not.toContain('GET /health');
+      },
+    );
 
     it('ends the chain after an optional parameter without Express 4 evidence, as Express 5.3.0 throws on it', () => {
       expect(() => createApp().get('/items/:id?', () => undefined)).toThrow(/Unexpected \?/);
