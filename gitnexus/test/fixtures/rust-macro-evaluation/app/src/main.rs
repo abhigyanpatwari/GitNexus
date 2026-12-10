@@ -123,6 +123,18 @@ fn via_matches_turbofish() -> bool { matches!(pair::<u8, u16>(helper()), Some(7)
 fn via_matches_qualified() -> bool { matches!(<() as Pair<u8, u16>>::make(helper()), Some(7)) }
 // `..` is the full range, a valid argument: a call that takes it is a call (a rest is a pattern
 // only in the target of an assignment).
+// The guard of matches! calls what its pattern does not bind: a path segment, a field renamed in the
+// pattern; a shorthand field, a binding and an `@` binding are values the guard calls (main asserts).
+enum GuardShape { Circle(i32) }
+impl GuardShape { fn check() -> bool { counted() > 0 } }
+struct GuardPoint { gx: fn() -> bool }
+fn gx() -> bool { counted() > 0 }
+fn guard_name() -> bool { counted() > 0 }
+fn guard_path_segment() { let _ = matches!(GuardShape::Circle(1), GuardShape::Circle(r) if r > 0 && GuardShape::check()); } // 1
+fn guard_field_renamed() { let p = GuardPoint { gx: || false }; let _ = matches!(p, GuardPoint { gx: other } if gx()); } // 1
+fn guard_field_shorthand() { let p = GuardPoint { gx: || false }; let _ = matches!(p, GuardPoint { gx } if gx()); } // 0
+fn guard_binding() { let _ = matches!(Some(|| false), Some(guard_name) if guard_name()); } // 0
+fn guard_at_binding() { let _ = matches!(|| false, guard_name @ _ if guard_name()); } // 0
 fn consume_range<T>(_: T) -> i32 { 1 }
 fn via_matches_range() -> bool { matches!(consume_range(..), 1) }
 fn via_assert_range() { assert!(consume_range(..) == 1); }
@@ -231,6 +243,18 @@ fn loop_inner_break_stays_inside() { forward!({ loop { loop { break; } return; }
 fn loop_inner_labeled_break_stays_inside() { forward!({ 'a: loop { 'b: loop { break 'b; } return; } counted(); }) } // 0
 fn loop_inner_while_break_stays_inside() { forward!({ loop { while true { break; } return; } counted(); }) } // 0
 fn loop_inner_for_break_stays_inside() { forward!({ loop { for _ in 0..2 { break; } return; } counted(); }) } // 0
+// A label that a nearer construct declares again is that construct's: the `break` inside it does not
+// leave the outer one (rustc warns about the shadowing; main asserts the counts). A break inside a
+// closure cannot name a label outside it (E0767), so no row has one.
+fn label_shadow_loop() { forward!({ 'a: loop { 'a: loop { break 'a; } return; } counted(); }) } // 0
+fn label_shadow_block() { forward!({ 'a: { return; 'a: { break 'a; } } counted(); }) } // 0
+fn label_shadow_loop_block() { forward!({ 'a: loop { 'a: { break 'a; } return; } counted(); }) } // 0
+fn label_shadow_unlabeled() { forward!({ 'a: loop { 'a: loop { break; } return; } counted(); }) } // 0
+fn label_outer_from_inner() { forward!({ 'a: loop { 'b: loop { break 'a; } } counted(); }) } // 1
+fn label_outer_block_from_inner() { forward!({ 'a: { 'b: { break 'a; } } counted(); }) } // 1
+fn label_endless_loop() { forward!({ 'a: loop { 'a: loop { break 'a; } } counted(); }) } // never ends
+fn label_endless_continue() { forward!({ 'a: loop { 'a: loop { continue 'a; } } counted(); }) } // never ends
+fn label_endless_block() { forward!({ 'a: loop { 'a: { break 'a; } } counted(); }) } // never ends
 fn loop_closure_break_stays_inside() { forward!({ loop { let _f = || { loop { break; } }; return; } counted(); }) } // 0
 fn loop_nested_fn_break_stays_inside() { forward!({ loop { fn inner() { loop { break; } } inner(); return; } counted(); }) } // 0
 fn loop_async_break_stays_inside() { forward!({ loop { let _f = async { loop { break; } }; return; } counted(); }) } // 0
@@ -480,6 +504,10 @@ fn main() {
     assert_eq!([shadowed_panic::via_shadowed(), imported_panic::via_imported(), via_block_panic()], [8; 3]);
     assert_eq!([block_item_before(), block_item_after(), block_item_nested(), block_item_braces()], [100; 4]);
     assert_eq!([block_item_inner(), block_item_other(), block_nested_closure(), block_nested_block(), block_nested_if(), block_nested_loop()], [7; 6]);
+    assert_eq!([runs(label_shadow_loop), runs(label_shadow_block), runs(label_shadow_loop_block), runs(label_shadow_unlabeled)], [0; 4]);
+    assert_eq!([runs(label_outer_from_inner), runs(label_outer_block_from_inner)], [1; 2]);
+    assert_eq!([runs(guard_path_segment), runs(guard_field_renamed)], [1; 2]);
+    assert_eq!([runs(guard_field_shorthand), runs(guard_binding), runs(guard_at_binding)], [0; 3]);
     assert!(via_matches_range()); via_assert_range(); assert_eq!(via_vec_range(), [1]);
     assert_eq!([block_stmt_println(), block_stmt_assert(), block_stmt_debug_assert(), block_stmt_dbg(), block_stmt_vec(), block_stmt_unresolved()], [42; 6]);
     assert_eq!([runs(transcriber_or_break), runs(transcriber_continue), runs(transcriber_loop_break)], [1, 2, 1]);

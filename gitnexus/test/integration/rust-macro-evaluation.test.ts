@@ -118,6 +118,20 @@ describe('Rust macro argument evaluation', () => {
     },
   );
 
+  // The guard of matches! calls what its pattern does not bind: a path segment, a renamed field.
+  it.each([
+    ['guard_path_segment', 'GuardShape.check#0'],
+    ['guard_field_renamed', 'gx'],
+  ])('%s evaluates the guard call to %s', (caller, callee) => {
+    expect(edges.get(caller)).toContain(`Function:src/main.rs:${callee}`);
+  });
+
+  // The struct expression of the fixture is the one call of this function: its guard calls the field
+  // value the pattern binds, not the module's function of that name.
+  it('does not link the module function a shorthand field of the pattern binds', () => {
+    expect(edges.get('guard_field_shorthand')).toEqual(['Struct:src/main.rs:GuardPoint']);
+  });
+
   it('indexes the proc-macro crate that the via_proc cases invoke', () => {
     expect(edges.has('erase')).toBe(true);
   });
@@ -224,6 +238,9 @@ describe('Rust macro argument evaluation', () => {
     'loop_macro_proc_break',
     // A `let ... else` or an `if` with one diverging branch does not end the sequence (main asserts 1).
     'let_else_keeps',
+    // A break below a label that a nearer construct declares again leaves that one (main asserts).
+    'label_outer_from_inner',
+    'label_outer_block_from_inner',
     'let_if_keeps',
   ])('%s evaluates the source call to counted', (caller) => {
     expect(edges.get(caller)).toContain('Function:src/main.rs:counted');
@@ -337,6 +354,18 @@ describe('Rust macro argument evaluation', () => {
     'after_unreachable',
     // A statement whose value diverges ends the sequence (main asserts 0): a `let` initializer, an
     // argument of a call, an element of a tuple.
+    // The label is the nearer construct's, so the outer loop or block does not end (main asserts 0),
+    // or it never ends.
+    'label_shadow_loop',
+    'label_shadow_block',
+    'label_shadow_loop_block',
+    'label_shadow_unlabeled',
+    'label_endless_loop',
+    'label_endless_continue',
+    'label_endless_block',
+    // The guard of matches! calls the value the pattern binds, a field or the binding itself.
+    'guard_binding',
+    'guard_at_binding',
     'after_let_return',
     'after_let_panic',
     'after_call_argument_return',
@@ -536,6 +565,24 @@ describe('Rust macro argument evaluation', () => {
     60000,
   );
 
+  // rustc: an import is visible in the module that writes it and its blocks only: not in a child
+  // module (file or inline), nor in the parent of the module that writes it.
+  it.each(['via_body_other', 'via_inline_child', 'via_file_child', 'via_parent_of_import'])(
+    '%s evaluates the source call to helper where no import replaces the macro',
+    async (caller) => {
+      expect(await calleesIn('module-imports', caller)).toContain('Function:src/main.rs:helper');
+    },
+    60000,
+  );
+
+  it.each(['via_root', 'via_body_import', 'via_inline_import'])(
+    '%s links no call: the import in scope replaces the macro',
+    async (caller) => {
+      expect(await calleesIn('module-imports', caller)).toEqual([]);
+    },
+    60000,
+  );
+
   // rustc: a `std` that another module declares or imports is no name in a module that writes a glob
   // of the standard crate, so its `format!` is the standard macro (the crate runs every row).
   it.each(['via_std_star_format', 'via_prelude_star_format', 'via_collections_star_format'])(
@@ -549,19 +596,27 @@ describe('Rust macro argument evaluation', () => {
   // The table is the specification: what it says rustc runs is what the fixture's comment says (its
   // `main` asserts the counts), and a row where the index differs from rustc says why.
   const allCases = [...STANDARD_MACRO_ROWS.flatMap((row) => row.cases), ...STANDARD_PATH_CASES];
-  const standardSource = readFileSync(
+  const standardLines = readFileSync(
     fileURLToPath(
       new URL('../fixtures/rust-macro-evaluation/std-macros/src/main.rs', import.meta.url),
     ),
     'utf8',
-  );
+  ).split('\n');
+  // The run count a fixture function states: the digit of the `// N` comment closing its line.
+  const statedRuns = (fn: string): string | undefined => {
+    const line = standardLines.find((text) => text.startsWith(`fn ${fn}(`));
+    const comment = line?.lastIndexOf('// ');
+    return line === undefined || comment === undefined || comment < 0
+      ? undefined
+      : line.charAt(comment + 3);
+  };
 
   it.each(allCases.map((row) => [row.fn, row] as const))(
     '%s: the table agrees with the fixture on what rustc runs',
     (fn, row) => {
-      const counted = new RegExp(String.raw`^fn ${fn}\b.*// (\d)`, 'mu').exec(standardSource);
-      expect(counted).not.toBeNull();
-      expect(counted?.[1] !== '0').toBe(row.runs);
+      const stated = statedRuns(fn);
+      expect(stated).toMatch(/^\d$/u);
+      expect(stated !== '0').toBe(row.runs);
       expect(row.runs === row.linked || (row.why ?? '').length > 0).toBe(true);
     },
   );

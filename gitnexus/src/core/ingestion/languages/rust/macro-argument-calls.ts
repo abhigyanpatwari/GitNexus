@@ -118,6 +118,33 @@ export function rustArgumentList(
 
 const blank = (text: string): string => text.replaceAll(/[^\n]/g, ' ');
 
+/** Whether an identifier of a pattern binds a value: not a segment of a path, and not the name of a
+ * tuple struct or struct it matches. A lone identifier may be a constant or a unit struct as well;
+ * the syntax cannot tell, so it counts as a binding (the guard's calls to that name are left out). */
+function bindsValue(identifier: SyntaxNode): boolean {
+  const parent = identifier.parent;
+  if (parent === null || parent.type === 'scoped_identifier') return false;
+  if (parent.type === 'macro_invocation')
+    return parent.childForFieldName('macro')?.id !== identifier.id;
+  return parent.childForFieldName('type')?.id !== identifier.id;
+}
+
+const BINDING_NODES = ['identifier', 'shorthand_field_identifier'];
+
+/** The names a pattern binds, read from the pattern's own syntax tree; undefined when the text is no
+ * pattern. */
+function patternBindings(pattern: string): ReadonlySet<string> | undefined {
+  const root = parseMacroSource('fn f() { match () { ' + pattern + ' => () } }');
+  const matched = root.hasError ? undefined : root.descendantsOfType('match_pattern')[0];
+  if (!matched) return undefined;
+  return new Set(
+    matched
+      .descendantsOfType(BINDING_NODES)
+      .filter(bindsValue)
+      .map((identifier) => identifier.text),
+  );
+}
+
 /** The guard of a `matches!` (`pattern if guard`) as an expression whose text keeps its place in the
  * tokens, and the names the pattern binds, which the guard may call. */
 export function rustMatchesGuard(
@@ -126,18 +153,18 @@ export function rustMatchesGuard(
   const first = firstExpression(input);
   const at = input.guards?.find((guard) => guard > (first?.comma ?? Infinity));
   if (!first || at === undefined) return;
-  const guard = input.tokens.slice(at + 2, -1).replace(/,\s*$/u, '');
+  // A trailing comma is a direct comma after the guard's first token, and no part of the guard.
+  const trailing = Math.max(-1, ...(input.commas ?? []));
+  const end = trailing > at ? trailing : -1;
+  const guard = input.tokens.slice(at + 2, end);
   // The text before the guard becomes blanks, so the guard stays where it was written.
   const root = parseMacroSource(blank(input.tokens.slice(0, at + 1)) + '(' + guard + ');');
   const expression = root.hasError
     ? undefined
     : root.firstNamedChild?.firstNamedChild?.firstNamedChild;
-  if (!expression) return;
-  const pattern = input.tokens.slice(first.comma + 1, at);
-  return {
-    expression,
-    bindings: new Set(pattern.match(/[\p{XID_Start}_][\p{XID_Continue}]*/gu) ?? []),
-  };
+  const bindings = patternBindings(input.tokens.slice(first.comma + 1, at));
+  if (!expression || !bindings) return;
+  return { expression, bindings };
 }
 
 /** Names active at one point in a separately parsed argument. */

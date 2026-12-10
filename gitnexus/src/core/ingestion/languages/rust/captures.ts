@@ -304,6 +304,8 @@ function rebindsStandard(root: SyntaxNode, text: string): boolean {
   );
 }
 
+const PRELUDE_ATTRIBUTES = new Set(['no_std', 'no_implicit_prelude', 'macro_use']);
+
 /** External imports and prelude attributes can change the standard bindings. */
 function hasOpaqueMacroPrelude(root: SyntaxNode, text: string): boolean {
   if (!/no_std|no_implicit_prelude|macro_use|extern\s+crate/u.test(text)) return false;
@@ -311,7 +313,8 @@ function hasOpaqueMacroPrelude(root: SyntaxNode, text: string): boolean {
     .descendantsOfType(['inner_attribute_item', 'attribute_item', 'extern_crate_declaration'])
     .some((node) => {
       if (node.type === 'extern_crate_declaration') return rebindsStandardCrate(node);
-      return /\b(?:no_std|no_implicit_prelude|macro_use)\b/u.test(node.text);
+      // The attribute's own identifiers: a string literal that spells the name is no attribute.
+      return node.descendantsOfType('identifier').some((name) => PRELUDE_ATTRIBUTES.has(name.text));
     });
 }
 

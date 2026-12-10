@@ -169,6 +169,8 @@ describe('Rust calls in macro arguments', () => {
     ["wrap!({ 'outer: loop { loop { break 'outer; } } after() });", ['after()']],
     ["wrap!({ 'a: loop { 'b: loop { break 'a; } } after() });", ['after()']],
     ['wrap!({ loop { loop { break; } helper(); break; } });', ['helper()']],
+    ["wrap!({ 'a: loop { 'b: loop { break 'a; } } helper() });", ['helper()']],
+    ["wrap!({ 'a: { 'b: { break 'a; } } helper() });", ['helper()']],
     ['let v = wrap!(loop { break helper(); });', ['helper()']],
     ['wrap!(for helper() in items() {});', ['items()']],
     ['wrap!(helper().await);', ['helper()']],
@@ -245,6 +247,21 @@ describe('Rust calls in macro arguments', () => {
     ['let hit = matches!(first(), Some(v) if second(v));', ['first()', 'second(v)']],
     ['let hit = matches!(first(), Some(v) if v > limit());', ['first()', 'limit()']],
     ['let hit = matches!(x, f if f());', []],
+    // A path segment, a constant, the name of a tuple struct or a struct bind nothing; a field
+    // renamed in the pattern is not the name the guard calls (rustc runs the module's function).
+    ['let hit = matches!(value, Kind::Variant(x) if Kind::check());', ['Kind::check()']],
+    ['let hit = matches!(x, Wrapper(w) if Wrapper(1));', ['Wrapper(1)']],
+    ['let hit = matches!(x, Point { x: a, .. } if x());', ['x()']],
+    ['let hit = matches!(x, Shape::Circle(r) if Shape::new(r));', ['Shape::new(r)']],
+    // A lone identifier may be a constant or a binding, which the syntax cannot tell: it counts as
+    // a binding, for that name only; the other calls of the guard stay.
+    ['let hit = matches!(x, LIMIT | None if limit() && LIMIT());', ['limit()']],
+    // A binding of any form is a value the guard calls.
+    ['let hit = matches!(x, Point { x, .. } if x());', []],
+    ['let hit = matches!(x, n @ Some(_) if n());', []],
+    ['let hit = matches!(x, ref mut r if r());', []],
+    ['let hit = matches!(x, [first, .., last] if first() && last());', []],
+    ['let hit = matches!(x, &(a, b) if a() && b() && other());', ['other()']],
     ['let hit = matches!(x, Some(f) | Other(f) if f(1) && check());', ['check()']],
     ['let hit = matches!(classify("é😀"), Ünï(_) if limit(),);', ['classify("é😀")', 'limit()']],
     [
@@ -337,6 +354,32 @@ describe('Rust calls in macro arguments', () => {
       'wrap!({ loop { loop { halt!(); } return; } helper() });',
     ],
     ['a call after panic!', 'wrap!({ panic!("x"); helper() });'],
+    // A label that a nearer construct declares again is that construct's (rustc warns, and the outer
+    // loop or block is not left); a loop that never ends reaches nothing after it.
+    [
+      'a call after a loop whose inner loop shadows its label',
+      "wrap!({ 'a: loop { 'a: loop { break 'a; } return; } helper() });",
+    ],
+    [
+      'a call after a block that returns before a shadowing block',
+      "wrap!({ 'a: { return; 'a: { break 'a; } } helper() });",
+    ],
+    [
+      'a call after a loop whose inner block shadows its label',
+      "wrap!({ 'a: loop { 'a: { break 'a; } return; } helper() });",
+    ],
+    [
+      'a call after a shadowing loop with an unlabeled break',
+      "wrap!({ 'a: loop { 'a: loop { break; } return; } helper() });",
+    ],
+    [
+      'a call after a loop that never ends through a shadowed label',
+      "wrap!({ 'a: loop { 'a: loop { break 'a; } } helper() });",
+    ],
+    [
+      'a call after a loop that continues a shadowed label',
+      "wrap!({ 'a: loop { 'a: loop { continue 'a; } } helper() });",
+    ],
     // A statement whose value diverges ends the sequence, whatever form the value takes.
     ['a call after a let whose initializer returns', 'wrap!({ let _ = { return; }; helper() });'],
     [
@@ -501,6 +544,9 @@ describe('Rust calls in macro arguments', () => {
     ['extern crate std;', false, false],
     ['#![no_implicit_prelude]', false, true],
     ['#[macro_use] mod m {}', false, true],
+    ['#[cfg_attr(unix, macro_use)] mod m {}', false, true],
+    ['#[doc = "macro_use"] struct S;', false, false],
+    ['// no_std and macro_use in a comment', false, false],
   ])('reads %s as rebinding std: %s, opaque prelude: %s', (source, rebinds, opaque) => {
     emitRustScopeCaptures(source + '\nfn f() { println!("{}", g()); }', 'src/lib.rs');
     const facts = collectRustCaptureSideChannel('src/lib.rs');

@@ -180,6 +180,28 @@ function isStandardPath(path: string, context: MacroLookup): boolean {
   );
 }
 
+/** The macro is named here only by an import of another module. The registry walks the scope chain
+ * across modules, but what a module imports is not a name of its child modules (rustc: the
+ * invocation falls back to the macro prelude). */
+function onlyThroughHiddenImport(
+  name: string,
+  def: SymbolDefinition,
+  file: ParsedFile,
+  context: MacroLookup,
+): boolean {
+  const { sources } = context.importsNamed(name);
+  if (sources.length > 0) return false;
+  const hidden = file.parsedImports.filter((imp) =>
+    'localName' in imp ? imp.localName === name : false,
+  );
+  return (
+    hidden.length > 0 &&
+    hidden.every((imp) =>
+      importBindsMacro(imp, name, def, context, imp.declaredAtScope ?? file.moduleScope),
+    )
+  );
+}
+
 /** Registry name fallbacks do not establish macro visibility. In a textual scope
  * the last preceding definition wins, including two definitions on one line. */
 function resolveEvaluation(
@@ -198,7 +220,8 @@ function resolveEvaluation(
     .lookup({ ...site, kind: 'macro', name })
     .filter((candidate) =>
       candidate.evidence.some(({ kind }) => kind === 'local' || kind === 'import'),
-    );
+    )
+    .filter((candidate) => !onlyThroughHiddenImport(name, candidate.def, file, context));
   if (!candidates.length) return importedStandard(name, context);
   const def = selectedMacro(candidates, file, name, site);
   if (!def?.declarationRange) {
@@ -283,9 +306,10 @@ function importBindsMacro(
   name: string,
   def: SymbolDefinition,
   context: MacroLookup,
+  scope = imp.declaredAtScope,
 ): boolean {
-  if (!imp.declaredAtScope) return false;
-  const bindings = context.indexes.bindings.get(imp.declaredAtScope)?.get(name);
+  if (!scope) return false;
+  const bindings = context.indexes.bindings.get(scope)?.get(name);
   return (
     bindings?.some(
       (binding) =>

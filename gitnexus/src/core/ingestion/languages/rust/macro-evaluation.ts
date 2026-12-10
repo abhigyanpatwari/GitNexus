@@ -213,15 +213,6 @@ const EAGER_NODES = new Set([
 const literalBoolean = (node: SyntaxNode | null) =>
   node?.type === 'boolean_literal' ? node.text === 'true' : undefined;
 
-/** `break 'label` leaves only the labeled block it names, so execution continues after that block. */
-function breaksOwnLabel(block: SyntaxNode): boolean {
-  const label = block.firstNamedChild;
-  if (label?.type !== 'label') return false;
-  return block
-    .descendantsOfType('break_expression')
-    .some((jump) => jump.namedChildren.some((child) => child.text === label.text));
-}
-
 // A `break` below one of these belongs to a loop of its own (a closure, a nested fn or an async
 // block is its own body), so it cannot leave a loop that surrounds them.
 const BREAK_BARRIERS = new Set([
@@ -234,6 +225,26 @@ const LOOPS = new Set(['loop_expression', 'while_expression', 'for_expression'])
 
 const labelOf = (node: SyntaxNode): string | undefined =>
   node.namedChildren.find((child) => child.type === 'label')?.text;
+
+/** A loop or a block that declares the label `label`: a `break 'label` below it names this one. */
+const declaresLabel = (node: SyntaxNode, label: string): boolean =>
+  (LOOPS.has(node.type) || node.type === 'block') && labelOf(node) === label;
+
+/** `break 'label` leaves only the labeled block it names, so execution continues after that block.
+ * A nearer construct that declares the same label is the target of the breaks inside it, and a
+ * closure, async block or nested fn is a body a `break` cannot cross. */
+function breaksOwnLabel(block: SyntaxNode): boolean {
+  const label = labelOf(block);
+  return label !== undefined && breaksToLabel(block, label);
+}
+
+function breaksToLabel(node: SyntaxNode, label: string): boolean {
+  return node.namedChildren.some((child) => {
+    if (BREAK_BARRIERS.has(child.type) || declaresLabel(child, label)) return false;
+    if (child.type === 'break_expression' && labelOf(child) === label) return true;
+    return breaksToLabel(child, label);
+  });
+}
 
 /** Whether an invocation met on the way can leave the loop (`label`, `nested` as for `breaksOutOf`). */
 type MacroBreaks = (invocation: SyntaxNode, label: string | undefined, nested: boolean) => boolean;
@@ -264,7 +275,9 @@ function breaksAt(
     const target = labelOf(child);
     if (target === undefined ? !nested : target === label) return true;
   }
-  return breaksOutOf(child, label, nested || LOOPS.has(child.type), macros);
+  // The breaks below a construct that declares the same label name that one, not this loop.
+  const named = label !== undefined && declaresLabel(child, label) ? undefined : label;
+  return breaksOutOf(child, named, nested || LOOPS.has(child.type), macros);
 }
 
 interface BreakContext {
