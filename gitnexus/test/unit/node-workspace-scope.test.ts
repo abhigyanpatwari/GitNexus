@@ -151,6 +151,72 @@ describe('workspace boundary', () => {
     expect(nodePackageIsEsm('src/index.ts', dependency)).toBe(false);
   });
 
+  // `require('express')` resolves upward from the checkout as the module format does, so a
+  // checkout inside a package that declares Express is read like one inside a package that
+  // declares `"type": "module"`.
+  const express = (range: string): string => JSON.stringify({ dependencies: { express: range } });
+  it.each([
+    ['a parent declares Express 4 and the checkout has no manifest', {}, true],
+    [
+      'the checkout declares Express 5 under a parent that declares 4',
+      { 'app/repo': '^5.3.0' },
+      false,
+    ],
+    [
+      'the checkout declares Express 4 under a parent that declares 5',
+      { 'app/repo': '^4.21.2' },
+      true,
+    ],
+    ['the checkout manifest does not declare express', { 'app/repo': null }, true],
+    ['an intermediate manifest does not declare express', { app: null }, true],
+    [
+      'the nearest declaring ancestor is Express 5 and a farther one is 4',
+      { app: '^5.3.0' },
+      false,
+    ],
+  ] as const)('reads the parent Express declaration: %s', async (_label, manifests, expected) => {
+    const parent = repo({
+      'package.json': express('~4.21.0'),
+      'app/repo/src/server.ts': '',
+    });
+    for (const [dir, range] of Object.entries(manifests)) {
+      fs.writeFileSync(
+        path.join(parent, dir, 'package.json'),
+        range === null ? JSON.stringify({ name: 'no-express' }) : express(range),
+      );
+    }
+    const packages = await loadNodeWorkspacePackages(path.join(parent, 'app/repo'));
+    expect(importsExpressFour('src/server.ts', { nodeWorkspacePackages: packages })).toBe(expected);
+  });
+
+  it.each([
+    ['the checkout is a node_modules directory', 'node_modules/dep'],
+    [
+      'a node_modules directory lies between the checkout and the declaring manifest',
+      'node_modules/dep/repo',
+    ],
+  ])(
+    'does not read an Express declaration beyond a node_modules boundary: %s',
+    async (_label, at) => {
+      const parent = repo({
+        'package.json': express('~4.21.0'),
+        [`${at}/src/server.ts`]: '',
+      });
+      const packages = await loadNodeWorkspacePackages(path.join(parent, at));
+      expect(importsExpressFour('src/server.ts', { nodeWorkspacePackages: packages })).toBe(false);
+    },
+  );
+
+  it('stops at an unreadable parent manifest, as the module format does', async () => {
+    const parent = repo({
+      'package.json': express('~4.21.0'),
+      'app/package.json': '{ not json',
+      'app/repo/src/server.ts': '',
+    });
+    const packages = await loadNodeWorkspacePackages(path.join(parent, 'app/repo'));
+    expect(importsExpressFour('src/server.ts', { nodeWorkspacePackages: packages })).toBe(false);
+  });
+
   it('captures fresh rename configuration without replacing the indexing memo', async () => {
     const root = repo({ 'package.json': pkg('original') });
     const indexed = await loadNodeWorkspacePackages(root);

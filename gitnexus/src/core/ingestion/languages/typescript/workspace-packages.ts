@@ -638,6 +638,32 @@ async function inheritsEsmPackage(repoRoot: string): Promise<boolean> {
   return parent !== directory && inheritsEsmPackage(parent);
 }
 
+/**
+ * The Express declaration `require('express')` finds above the checkout, as a checkout inside a
+ * package reads its module format: the nearest manifest above the root that declares `express`
+ * decides. A node_modules directory or a manifest that cannot be read ends the walk.
+ */
+async function inheritedExpressFour(repoRoot: string): Promise<boolean | undefined> {
+  let directory = path.resolve(repoRoot);
+  for (;;) {
+    if (path.basename(directory) === 'node_modules') return undefined;
+    const parent = path.dirname(directory);
+    if (parent === directory) return undefined;
+    directory = parent;
+    if (path.basename(directory) === 'node_modules') return undefined;
+    let manifest: unknown;
+    try {
+      manifest = JSON.parse(await fs.readFile(path.join(directory, 'package.json'), 'utf8'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      return undefined;
+    }
+    if (!manifest || typeof manifest !== 'object') return undefined;
+    const declared = declaredExpressFour(manifest as Record<string, unknown>);
+    if (declared !== undefined) return declared;
+  }
+}
+
 async function readYamlPackages(filePath: string): Promise<string[]> {
   let raw: string;
   try {
@@ -828,6 +854,10 @@ async function loadNodeWorkspacePackagesUncached(
   }
 
   if (!packageModules.has('') && (await inheritsEsmPackage(repoRoot))) packageModules.set('', true);
+  if (!expressDirs.has('')) {
+    const inherited = await inheritedExpressFour(repoRoot);
+    if (inherited !== undefined) expressDirs.set('', inherited);
+  }
   if (unscanned.size > 0) {
     const packages = { byName, packageModules, expressDirs };
     formatsBeyondScan.set(packages, {
