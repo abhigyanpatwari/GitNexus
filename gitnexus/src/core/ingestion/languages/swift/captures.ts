@@ -60,6 +60,7 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { collectSwiftWrapperFacts } from './wrapper-facts.js';
 import { recordSwiftNameFacts } from './name-facts.js';
 
 const SWIFT_INTEGER_LITERALS = new Set([
@@ -182,6 +183,7 @@ export function emitSwiftScopeCaptures(
   sourceText: string,
   filePath: string,
   cachedTree?: unknown,
+  sourceMeta?: { readonly originalText?: string },
 ): readonly CaptureMatch[] {
   // Reuse the parse phase's cached Tree when available; otherwise parse.
   // `extractParsedFile` already applies `preprocessSource` on this path, but
@@ -492,11 +494,17 @@ export function emitSwiftScopeCaptures(
   // legacy heritage-capture leg (removed in #942), which the worker pipeline
   // drops for registry-primary languages (issue #1951).
   out.push(...synthesizeSwiftInheritanceReferences(tree.rootNode));
+  const wrappers = collectSwiftWrapperFacts(
+    tree.rootNode,
+    filePath,
+    out,
+    sourceMeta?.originalText ?? sourceText,
+  );
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, SWIFT_CALLABLE_CAPTURE_OPTIONS));
   // What this file declares and uses, for narrowing persisted `import` edges.
   // A side effect read back by `collectSwiftCaptureSideChannel`; captures
   // unchanged.
-  recordSwiftNameFacts(filePath, tree.rootNode);
+  recordSwiftNameFacts(filePath, tree.rootNode, wrappers);
 
   return out;
 }

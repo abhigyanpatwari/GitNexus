@@ -51,6 +51,11 @@ import { getTsParser, getTsScopeQuery, tsCachedTreeMatchesGrammar } from './quer
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { synthesizeTsReceiverBinding } from './receiver-binding.js';
 import {
+  captureDestructuredParamNames,
+  recordParamAccessGuards,
+  synthesizeTsDestructuredParamBindings,
+} from './param-destructuring.js';
+import {
   canonicalModuleExportName,
   canonicalTypeScriptName,
   literalMethodName,
@@ -1235,6 +1240,7 @@ export function emitTsScopeCaptures(
         groupedNodes['@scope.function'],
       );
       if (fnNode !== null) {
+        captureDestructuredParamNames(fnNode, grouped);
         const synth = synthesizeTsReceiverBinding(fnNode);
         if (synth !== null) out.push(synth);
       }
@@ -1250,6 +1256,7 @@ export function emitTsScopeCaptures(
   // compound-receiver resolver's Case 3b then walks that path when the
   // destructured local is used as a receiver (e.g. `address.save()`).
   synthesizeDestructuringBindings(tree.rootNode, out);
+  synthesizeTsDestructuredParamBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeTsInheritanceReferences(tree.rootNode, out);
   const callableFlows = synthesizeCallableFlowCaptures(tree.rootNode, TS_CALLABLE_CAPTURE_OPTIONS);
@@ -1315,6 +1322,7 @@ export function emitTsScopeCaptures(
     );
   }
   recordCommonJsModuleKind(tree.rootNode, filePath, sourceText, out, callArguments, enumValues);
+  recordParamAccessGuards(tree.rootNode, filePath, out);
   synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
