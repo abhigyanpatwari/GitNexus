@@ -22,7 +22,6 @@ import Java from 'tree-sitter-java';
 import type { ExtractedDecoratorRoute } from '../../workers/parse-worker.js';
 import {
   intersectSpringHttpMethods,
-  isRouteMemberKey,
   findEnclosingType,
   unquoteSpringLiteral,
   type SharedSpringType,
@@ -37,6 +36,7 @@ import {
   hasSpringAnnotation,
   implementedInterfaceNames,
   ingestionPrefixes,
+  isRouteMemberKey,
   mappingHttpMethods,
   nonClassOwnerServes,
   springMethodOwner,

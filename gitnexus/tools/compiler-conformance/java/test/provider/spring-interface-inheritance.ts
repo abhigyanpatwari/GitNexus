@@ -640,6 +640,34 @@ ${outer} class Outer {
   });
 });
 
+describe('Spring type collector: annotation names written with unicode escapes', () => {
+  // javac translates unicode escapes before lexing (JLS 3.3): `@\u0052estController` is
+  // `@RestController`, so the class is a controller and inherits the interface route.
+  const ROWS: Array<[string, string, string]> = [
+    [
+      'a controller annotation',
+      '@\\u0052estController public class Ctl implements Api',
+      'public Object list() { return null; }',
+    ],
+  ];
+  for (const [label, header, body] of ROWS) {
+    it(`joins ${label}`, () => {
+      const ctl = {
+        path: 'Ctl.java',
+        src: `package com.example;
+import org.springframework.web.bind.annotation.*;
+${header.startsWith('@') ? '' : '@RestController'}
+${header}
+{
+${body}
+}
+`,
+      };
+      assertBothSides([API, ctl], ['GET /items']);
+    });
+  }
+});
+
 describe('Spring type collector: implemented interfaces', () => {
   // java reflection: `implements Handler<Api>` implements Handler only (PRRT_kwDOPXS5wc7BSp6B probe).
   const GENERIC = [

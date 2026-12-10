@@ -12,6 +12,49 @@ export const namedTypes = new Set([
   'annotation_type_declaration',
 ]);
 
+/**
+ * The name an identifier spells. javac translates a unicode escape before it lexes (JLS 3.3), so
+ * `@\u0047etMapping` is `@GetMapping`.
+ */
+export function javaIdentifier(text: string): string {
+  return text.replace(/\\u+([0-9a-fA-F]{4})/g, (_escape, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  );
+}
+
+/**
+ * The name an annotation is written with, unicode escapes translated. The Java grammar does not
+ * lex an escape inside an identifier: it leaves an `ERROR` node and an identifier that holds the
+ * rest of the name, so the name is read from the source text between the `@` and the arguments.
+ */
+export function annotationWrittenName(annotation: Parser.SyntaxNode): string {
+  const nameNode = annotation.childForFieldName('name');
+  const name = nameNode?.text ?? '';
+  const hasError =
+    annotation.children.some((child) => child.type === 'ERROR') ||
+    (nameNode?.descendantsOfType('ERROR').length ?? 0) > 0;
+  if (!hasError) return name;
+  const end = annotation.childForFieldName('arguments')?.startIndex ?? annotation.endIndex;
+  return javaIdentifier(annotation.text.slice(1, end - annotation.startIndex).trim());
+}
+
+/**
+ * The name of an annotation member (`path`, `value`), unicode escapes translated. An escape in the
+ * key leaves an `ERROR` node inside the pair or just before it, so the key is read from the source
+ * text between the start of that node and the value.
+ */
+export function memberKeyName(key: Parser.SyntaxNode): string {
+  const pair = key.parent;
+  const value = pair?.childForFieldName('value');
+  if (!pair || !value) return key.text;
+  const before = pair.previousSibling;
+  const escaped = before?.type === 'ERROR' && before.endIndex === pair.startIndex ? before : null;
+  if (!escaped && !pair.children.some((child) => child.type === 'ERROR')) return key.text;
+  const start = escaped?.startIndex ?? pair.startIndex;
+  const text = pair.tree.rootNode.text.slice(start, value.startIndex);
+  return javaIdentifier(text.replace(/=\s*$/, '').trim());
+}
+
 /** The segments a type is written with: `a.Outer<X>.Inner` is `['a', 'Outer', 'Inner']`. */
 function typePath(node: Parser.SyntaxNode): string[] {
   if (node.type === 'type_identifier') return [node.text];
@@ -184,7 +227,7 @@ class AnnotationScope {
   bind(annotation: Parser.SyntaxNode): AnnotationBinding {
     let binding = this.bound.get(annotation.id);
     if (binding === undefined) {
-      const written = annotation.childForFieldName('name')?.text ?? '';
+      const written = annotationWrittenName(annotation);
       const dot = written.lastIndexOf('.');
       const name = written.slice(dot + 1);
       // An annotation the route extractors never recognise by name (`@Override`) is not asked about.

@@ -333,6 +333,43 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
     });
   }
 
+  // javac translates unicode escapes before lexing (JLS 3.3), so `@\\u0052equestMapping("/api")` is
+  // `@RequestMapping("/api")`: a name or a member key written with an escape is read as the plain one.
+  for (const [label, mapping, method, routes] of [
+    ['an escaped class mapping', '@\\u0052equestMapping("/api")', '@GetMapping("/x")', ['/api/x']],
+    [
+      'an escaped member key',
+      '@RequestMapping(pa\\u0074h = "/api")',
+      '@GetMapping("/x")',
+      ['/api/x'],
+    ],
+    ['an escaped method mapping', '@RequestMapping("/api")', '@\\u0047etMapping("/x")', ['/api/x']],
+    [
+      'an escaped method path key',
+      '@RequestMapping("/api")',
+      '@GetMapping(\\u0076alue = "/x")',
+      ['/api/x'],
+    ],
+    [
+      'a qualified name with an escape',
+      '@RequestMapping("/api")',
+      '@org.springframework.web.bind.annotation.\\u0047etMapping("/x")',
+      ['/api/x'],
+    ],
+  ] as const) {
+    it(`reads ${label} as the plain spelling`, async () => {
+      const source = `${HEAD}@RestController ${mapping} class A { ${method} String m() { return ""; } }`;
+      assert.deepEqual(
+        ingestion(source),
+        routes.map((route) => `GET ${route}`),
+      );
+      assert.deepEqual(
+        await scan({ [SRC_A]: source }),
+        routes.map((route) => `provider spring GET ${route}`),
+      );
+    });
+  }
+
   it('maps a bare method mapping to the class prefix', async () => {
     assert.deepEqual(
       await scan({

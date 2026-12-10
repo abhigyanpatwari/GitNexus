@@ -11,7 +11,6 @@ import {
 } from '../tree-sitter-scanner.js';
 import {
   intersectSpringHttpMethods,
-  isRouteMemberKey,
   findEnclosingClass,
   joinPath,
   type SharedSpringType,
@@ -69,6 +68,7 @@ const {
   directMethods: collectDirectMethods,
   hasSpringAnnotation,
   implementedInterfaceNames: collectImplementedInterfaces,
+  isRouteMemberKey,
   mappingHttpMethods,
   nonClassOwnerServes,
   springAnnotationBinder,

@@ -2,11 +2,17 @@ import type Parser from 'tree-sitter';
 import { normalizeExtractedRoutePath } from '../../route-extractors/route-path.js';
 import {
   isClassLevelMappingAnnotation,
-  isRouteMemberKey,
   springAnnotationHttpMethods,
   unquoteSpringLiteral,
 } from '../../route-extractors/spring-shared.js';
-import { collectTypeNames, namedTypes, type AnnotationBinder } from './spring-annotation-scope.js';
+import {
+  annotationWrittenName,
+  collectTypeNames,
+  javaIdentifier,
+  memberKeyName,
+  namedTypes,
+  type AnnotationBinder,
+} from './spring-annotation-scope.js';
 
 export const CONTROLLER_ANNOTATIONS: ReadonlySet<string> = new Set([
   'RestController',
@@ -82,8 +88,19 @@ export function directMethods(typeNode: Parser.SyntaxNode): Parser.SyntaxNode[] 
   return out;
 }
 
+/**
+ * A named annotation argument contributes a route only when its member key is `path` or `value`; a
+ * positional argument (no key node) always qualifies. Drops Spring's non-route string attributes
+ * (`produces`, `consumes`, `headers`, `name`, `params`) that would otherwise be mis-read as routes.
+ */
+export function isRouteMemberKey(keyNode: Parser.SyntaxNode | undefined): boolean {
+  if (!keyNode) return true;
+  const key = memberKeyName(keyNode);
+  return key === 'path' || key === 'value';
+}
+
 export function annotationName(node: Parser.SyntaxNode): string {
-  return node.childForFieldName('name')?.text.split('.').pop() ?? '';
+  return annotationWrittenName(node).split('.').pop() ?? '';
 }
 
 interface PrefixArms {
@@ -118,7 +135,7 @@ function readMemberPrefixes(annotation: Parser.SyntaxNode, feign: boolean): Pref
   for (const child of args?.namedChildren ?? []) {
     if (child.isExtra) continue;
     const key = child.childForFieldName('key') ?? undefined;
-    if (feign ? key?.text !== 'path' : !isRouteMemberKey(key)) continue;
+    if (feign ? !key || memberKeyName(key) !== 'path' : !isRouteMemberKey(key)) continue;
     const arms = readPrefixArms(child.childForFieldName('value') ?? child);
     if (!arms) continue;
     if (result && !sameAliasValue(result, arms)) return unread;
@@ -155,7 +172,7 @@ export function typeRequestMethods(
   if (mappings.length !== 1) return [];
   const mappingName = annotationName(mappings[0]);
   if (!mappingName) return [];
-  return springAnnotationHttpMethods(mappingName, mappings[0].text);
+  return springAnnotationHttpMethods(mappingName, javaIdentifier(mappings[0].text));
 }
 
 /** The HTTP verbs of a method-level mapping annotation: none when its name binds to another type. */
@@ -163,7 +180,10 @@ export function mappingHttpMethods(
   annotation: Parser.SyntaxNode,
   bind: AnnotationBinder,
 ): readonly string[] {
-  const methods = springAnnotationHttpMethods(annotationName(annotation), annotation.text);
+  const methods = springAnnotationHttpMethods(
+    annotationName(annotation),
+    javaIdentifier(annotation.text),
+  );
   // Ask the binder only about a name the extractors recognise.
   return methods.length > 0 && bind(annotation) === 'foreign' ? [] : methods;
 }

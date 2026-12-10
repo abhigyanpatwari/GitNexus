@@ -9,7 +9,7 @@
  * polyglot repo emits byte-identical contract IDs from `.java` and `.kt`.
  *
  * The provider-side annotation→verb map (`METHOD_ANNOTATION_TO_HTTP`),
- * `isRouteMemberKey`, and `findEnclosingClass` live in the lower
+ * and `findEnclosingClass` live in the lower
  * `ingestion/route-extractors/spring-shared.ts` (shared with the ingestion
  * route extractor). This module is the consumer-side counterpart and lives in
  * the group layer beside the plugins that use it.

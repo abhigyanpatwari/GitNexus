@@ -233,17 +233,6 @@ export function intersectSpringHttpMethods(
 }
 
 /**
- * A named annotation argument contributes a route only when its member key is
- * `path` or `value`; a positional argument (no key node) always qualifies.
- * Drops Spring's non-route string attributes (`produces`, `consumes`,
- * `headers`, `name`, `params`) that would otherwise be mis-read as routes.
- */
-export function isRouteMemberKey(keyNode: Parser.SyntaxNode | undefined): boolean {
-  if (!keyNode) return true;
-  return keyNode.text === 'path' || keyNode.text === 'value';
-}
-
-/**
  * Find the nearest enclosing `class_declaration` ancestor for a node, or null
  * if the node is top-level. Tree-sitter's `SyntaxNode.parent` walks one level
  * at a time.

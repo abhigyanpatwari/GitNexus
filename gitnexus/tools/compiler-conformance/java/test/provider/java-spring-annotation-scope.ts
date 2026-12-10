@@ -228,6 +228,9 @@ interface Spelling {
 }
 
 const none = (): string => '';
+/** A name with its first letter written as a unicode escape: javac translates it before lexing (JLS 3.3). */
+const escaped = (name: string): string =>
+  `\\u${(name.codePointAt(0) ?? 0).toString(16).padStart(4, '0')}${name.slice(1)}`;
 const single = (kind: Kind): string => `import ${kind.pkg}.${kind.name};`;
 
 const SPELLINGS: Spelling[] = [
@@ -574,6 +577,28 @@ const SPELLINGS: Spelling[] = [
     spell: (kind) => `row.Sibling.${kind.name}`,
     binds: () => 'other',
     unprovable: true,
+  },
+  {
+    label: 'a name written with a unicode escape, with the single-type import',
+    imports: single,
+    before: none,
+    spell: (kind) => escaped(kind.name),
+    binds: () => 'spring',
+  },
+  {
+    label: 'a name written with a unicode escape, with a single-type import of another type',
+    imports: (kind) => `import foreign.${kind.name};`,
+    before: none,
+    spell: (kind) => escaped(kind.name),
+    otherPackage: true,
+    binds: () => 'other',
+  },
+  {
+    label: 'a name qualified by a type of the file written with a unicode escape',
+    imports: single,
+    before: (kind) => `class Holder { ${localType(kind.name)} }`,
+    spell: (kind) => `${escaped('Holder')}.${kind.name}`,
+    binds: () => 'other',
   },
 ];
 
