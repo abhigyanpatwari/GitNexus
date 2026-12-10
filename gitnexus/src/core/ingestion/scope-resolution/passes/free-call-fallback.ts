@@ -51,6 +51,7 @@ import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import {
   sourceBindingForDefinition,
   type SourceBindingRecorder,
+  type SourceBindingResolution,
 } from '../source-binding-resolution.js';
 import {
   lookupNameClaim,
@@ -1101,6 +1102,13 @@ export function emitFreeCallFallback(
           targetDefIds: resolution.candidateIds,
           basis: 'overload-unknown',
         });
+      } else if (constructorLookup && options.recordSourceBinding) {
+        // The name denotes the constructed type in each compilation. CALLS keeps the executable targets.
+        const definitions = constructorTypes?.flatMap((parts) => parts.slice(0, 1)) ?? [
+          fnDef,
+          ...(decision?.additionalTargets ?? []),
+        ];
+        options.recordSourceBinding(site, constructionBinding(definitions, scopes, nameClaim));
       } else if (options.recordSourceBinding !== undefined) {
         const sourceDef = writtenDefinition ?? fnDef;
         const candidateIds = [
@@ -1286,6 +1294,23 @@ export function constructionSiteReason(
   return markConstructionSites === true && site.callForm === 'constructor'
     ? `${base} (constructor)`
     : base;
+}
+
+function constructionBinding(
+  targets: readonly SymbolDefinition[],
+  scopes: ScopeResolutionIndexes,
+  claim: NameClaimResult,
+): SourceBindingResolution {
+  const types = new Map<string, SymbolDefinition>();
+  for (const target of targets) {
+    const type = target.type === 'Constructor' ? scopes.defs.get(target.ownerId ?? '') : target;
+    if (!type) return { status: 'unresolved', targetDefIds: [], basis: 'construction' };
+    types.set(type.nodeId, type);
+  }
+  const [type] = types.values();
+  if (types.size === 1)
+    return sourceBindingForDefinition(type, 'construction', claim.bindings, claim.scope?.id);
+  return { status: 'ambiguous', targetDefIds: [...types.keys()], basis: 'construction' };
 }
 
 /** The distinct class-like definitions among a name claim's bindings. */
