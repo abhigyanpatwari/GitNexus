@@ -540,6 +540,14 @@ function handler() {} function other() {}`);
     ['>4.9007199254740991.9007199254740991 <5', false],
     // Under a caret or tilde npm drops what follows a wildcard unread, whatever its size.
     ['^4.x.9007199254740992', true],
+    // A caret keeps its leftmost part that is not zero: `^0.0` ends before 0.1.0 and `^0.0.3`
+    // before 0.0.4, so `^0.0 >=0.5` admits nothing and the rest of the range decides.
+    ['^0.0 >=0.5 || ^4.17', true],
+    ['^0.1 >=0.5 || 4.x', true],
+    ['^0.0.3 >=0.0.4 || ^4', true],
+    ['^0 >=1 || ^4.17', true],
+    ['^0.1.2 <=0.1.2 || ^4.17', false],
+    ['^0.1 || ^4', false],
     ['^5.3.0', false],
     ['>=3 <5', false],
     ['<5', false],
