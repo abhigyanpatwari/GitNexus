@@ -72,6 +72,18 @@ function sourceMetadata() {
     `src/${frameworkProvider}`,
     'src/core/ingestion/route-extractors/lexical-bindings.ts',
     'src/core/ingestion/pipeline-phases/routes.ts',
+    // What the measured modules import for their path, constant and binding semantics.
+    'src/core/ingestion/languages/fetch-wrapper-syntax.ts',
+    'src/core/ingestion/languages/typescript/captures.ts',
+    'src/core/ingestion/languages/typescript/js-const-resolver.ts',
+    'src/core/ingestion/languages/typescript/unbound-callables.ts',
+    'src/core/ingestion/route-extractors/constant-resolver.ts',
+    'src/core/ingestion/route-extractors/data-route-table.ts',
+    'src/core/ingestion/route-extractors/fetch-url-base.ts',
+    'src/core/ingestion/route-extractors/fetch-url-expression.ts',
+    'src/core/ingestion/route-extractors/framework-route-resolver.ts',
+    'src/core/ingestion/route-extractors/route-path.ts',
+    'src/core/ingestion/utils/ecmascript-literals.ts',
   ];
   return {
     revision,

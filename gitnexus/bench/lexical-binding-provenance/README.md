@@ -93,6 +93,9 @@ as `known-baseline-failure`; those rows are not semantically equivalent to the
 candidate and cannot pass `--check`. Other workload fingerprints must agree.
 Reports record the adapter, revision, dirty flag, source hashes, and harness
 fingerprint so a dirty candidate is never presented as a clean commit result.
+The hashed files are the modules the arms call and the modules those import for
+path, constant, and binding semantics (`sourceMetadata` in `measure.cjs`); the
+provider barrel and graph plumbing they load are not hashed.
 
 ## Exact call graph comparison
 
