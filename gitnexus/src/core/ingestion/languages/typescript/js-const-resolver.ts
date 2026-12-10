@@ -35,21 +35,24 @@
  */
 
 import type Parser from 'tree-sitter';
+import { decodeIdentifierEscapes, decodeStringLiteral } from '../../utils/ecmascript-literals.js';
 import {
+  dirOf,
   MAX_FOLD_LENGTH,
+  normalizePosix,
   resolveConstant as foldConstant,
   type ImportResolver,
   type ModuleConstants,
   type Operand,
   type RepoConstants,
-} from './constant-resolver.js';
+} from '../../route-extractors/constant-resolver.js';
 
 export type {
   ImportBinding,
   ModuleConstants,
   Operand,
   RepoConstants,
-} from './constant-resolver.js';
+} from '../../route-extractors/constant-resolver.js';
 
 /** Extensions an extensionless JS/TS import may resolve to, in resolution order. */
 const JS_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts'] as const;
@@ -172,26 +175,6 @@ export function buildJsRepoFacts(byFile: ReadonlyMap<string, JsModuleFacts>): Js
     return resolved;
   };
   return { byFile, constants, keys, resolveImport };
-}
-
-function dirOf(fileKey: string): string {
-  const slash = fileKey.lastIndexOf('/');
-  return slash >= 0 ? fileKey.slice(0, slash) : '';
-}
-
-/** Collapse `a/b/../c` and `./` segments in a POSIX-ish path. */
-function normalizePosix(path: string): string {
-  const out: string[] = [];
-  for (const seg of path.split('/')) {
-    if (seg === '' || seg === '.') continue;
-    if (seg === '..') {
-      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
-      else out.push('..');
-    } else {
-      out.push(seg);
-    }
-  }
-  return out.join('/');
 }
 
 /**
@@ -330,19 +313,32 @@ function unwrapTsExpression(node: Parser.SyntaxNode): Parser.SyntaxNode {
  * The literal string a node denotes, or `null` when it is not a plain literal.
  * A template string counts only when it has no `${…}` substitution — an
  * interpolated one is an expression, handled by {@link parseJsConstOperands}.
+ *
+ * The value is the DECODED literal (`'/a\u002Fb'` → `/a/b`), the same reading
+ * `plainString` gives a literal route path: tree-sitter splits a literal
+ * around every `escape_sequence`, so joining only its `string_fragment`
+ * children silently dropped each escape. An escape that cannot be decoded
+ * makes the literal unreadable (`null`), never a guess.
  */
 function literalStringOf(node: Parser.SyntaxNode): string | null {
   const n = unwrapTsExpression(node);
-  if (n.type === 'string') {
-    const fragments = n.namedChildren.filter((c) => c.type === 'string_fragment');
-    if (fragments.length === 0) return n.namedChildren.length === 0 ? '' : null;
-    return fragments.map((f) => f.text).join('');
-  }
+  if (n.type === 'string') return decodeStringLiteral(n.text);
   if (n.type === 'template_string') {
     if (n.namedChildren.some((c) => c.type === 'template_substitution')) return null;
-    const fragments = n.namedChildren.filter((c) => c.type === 'string_fragment');
-    return fragments.map((f) => f.text).join('');
+    return decodeStringLiteral(n.text);
   }
+  return null;
+}
+
+/**
+ * The decoded text of one static piece of an interpolated template: a
+ * `string_fragment` as written, an `escape_sequence` decoded, or `null` for
+ * anything else (a substitution, or an escape that cannot be decoded).
+ */
+function templatePieceText(node: Parser.SyntaxNode): string | null {
+  // A template's cooked value normalizes CRLF and CR line terminators to LF.
+  if (node.type === 'string_fragment') return node.text.replace(/\r\n?/g, '\n');
+  if (node.type === 'escape_sequence') return decodeStringLiteral(`\`${node.text}\``);
   return null;
 }
 
@@ -351,6 +347,11 @@ function staticKeyOf(node: Parser.SyntaxNode): string | null {
   if (node.type === 'property_identifier' || node.type === 'identifier') return node.text;
   if (node.type === 'string') return literalStringOf(node);
   return null;
+}
+
+/** Whether a property name sets the prototype: `__proto__`, however its escapes are spelled. */
+function isPrototypeKey(keyNode: Parser.SyntaxNode, key: string): boolean {
+  return (keyNode.type === 'string' ? key : decodeIdentifierEscapes(key)) === '__proto__';
 }
 
 /**
@@ -371,7 +372,13 @@ function flattenObjectLiteral(
     const valueNode = pair.childForFieldName('value');
     if (!keyNode || !valueNode) continue;
     const key = staticKeyOf(keyNode);
-    if (key === null) continue;
+    // A key containing `.` ('A.B') would collide with the nested path A → B
+    // in the dotted encoding below. Member syntax cannot spell it anyway (only
+    // a subscript can), so dropping it keeps every recorded path unambiguous.
+    // A non-computed `__proto__` key, in any spelling (`'\u005f_proto__'` and `\u005f_proto__`
+    // decode to it), sets the prototype and defines no property, so `T.__proto__` is never the
+    // entry's string.
+    if (key === null || key.includes('.') || isPrototypeKey(keyNode, key)) continue;
     const value = unwrapTsExpression(valueNode);
     const literal = literalStringOf(value);
     if (literal !== null) {
@@ -419,23 +426,27 @@ export function parseJsConstOperands(node: Parser.SyntaxNode, depth = 0): Operan
     return l === null || r === null ? null : [...l, ...r];
   }
 
-  if (n.type === 'template_string') {
-    const out: Operand[] = [];
-    for (const child of n.namedChildren) {
-      if (child.type === 'string_fragment') {
-        out.push({ kind: 'literal', value: child.text });
-      } else if (child.type === 'template_substitution') {
-        const inner = child.namedChild(0);
-        if (!inner) return null;
-        const parsed = parseJsConstOperands(inner, depth + 1);
-        if (parsed === null) return null;
-        out.push(...parsed);
-      }
-    }
-    return out;
-  }
+  if (n.type === 'template_string') return parseTemplateOperands(n, depth);
 
   return null;
+}
+
+function parseTemplateOperands(node: Parser.SyntaxNode, depth: number): Operand[] | null {
+  const out: Operand[] = [];
+  for (const child of node.namedChildren) {
+    if (child.type === 'string_fragment' || child.type === 'escape_sequence') {
+      const value = templatePieceText(child);
+      if (value === null) return null;
+      out.push({ kind: 'literal', value });
+    } else if (child.type === 'template_substitution') {
+      const inner = child.namedChild(0);
+      if (!inner) return null;
+      const parsed = parseJsConstOperands(inner, depth + 1);
+      if (parsed === null) return null;
+      out.push(...parsed);
+    }
+  }
+  return out;
 }
 
 /**
@@ -1067,6 +1078,19 @@ function flattenConcat(node: Parser.SyntaxNode, depth: number): Parser.SyntaxNod
   return out;
 }
 
+function foldPathTerm(
+  fileKey: string,
+  term: Parser.SyntaxNode,
+  facts: JsRepoFacts,
+  depth: number,
+): FoldedTerm | null {
+  if (term.type !== 'string_fragment' && term.type !== 'escape_sequence') {
+    return foldTermOrPlaceholder(fileKey, term, facts, depth);
+  }
+  const text = templatePieceText(term);
+  return text === null ? null : { text, concrete: true };
+}
+
 /**
  * The fold behind {@link resolveJsPathExpression}, carrying the recursion depth
  * and reporting whether the result is anchored.
@@ -1100,7 +1124,7 @@ function foldPathExpression(
   const terms: Parser.SyntaxNode[] = [];
   if (n.type === 'template_string') {
     for (const child of n.namedChildren) {
-      if (child.type === 'string_fragment') {
+      if (child.type === 'string_fragment' || child.type === 'escape_sequence') {
         terms.push(child);
       } else if (child.type === 'template_substitution') {
         const inner = child.namedChild(0);
@@ -1119,10 +1143,7 @@ function foldPathExpression(
   let out = '';
   let anchored: boolean | null = null;
   for (const term of terms) {
-    const folded =
-      term.type === 'string_fragment'
-        ? { text: term.text, concrete: true }
-        : foldTermOrPlaceholder(fileKey, term, facts, depth + 1);
+    const folded = foldPathTerm(fileKey, term, facts, depth + 1);
     if (folded === null) return null;
     if (anchored === null) anchored = folded.concrete;
     out += folded.text;
