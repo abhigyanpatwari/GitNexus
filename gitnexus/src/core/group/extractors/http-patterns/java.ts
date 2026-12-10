@@ -254,6 +254,7 @@ const SPRING_TYPE_DECLARATION_PATTERNS = compilePatterns({
         [
           (class_declaration name: (identifier) @type_name) @type
           (interface_declaration name: (identifier) @type_name) @type
+          (record_declaration name: (identifier) @type_name) @type
         ]
       `,
     },
@@ -722,7 +723,10 @@ function collectSpringTypes(filePath: string, tree: Parser.Tree): SharedSpringTy
       classPrefixes: prefix?.paths ?? [],
       ...(prefix && !prefix.complete && { prefixUnreadable: true }),
       implementedInterfaces: kind === 'class' ? collectImplementedInterfaces(typeNode) : [],
-      isController: kind === 'class' && hasSpringAnnotation(typeNode, controllerAnnotations, bind),
+      isController:
+        kind === 'class' &&
+        hasSpringAnnotation(typeNode, controllerAnnotations, bind) &&
+        ownerServes(typeNode, mappingFor),
       methods,
     });
   }
@@ -737,6 +741,17 @@ const JAVA_PROJECT_SCAN: HttpProjectScan<SharedSpringType[]> = {
   collect: ({ filePath, tree }) => collectSpringTypes(filePath, tree),
   resolve: (facts) => scanSpringInheritanceProject(facts.flat()),
 };
+
+/** Whether the type `owner` can be a handler: a class always, a record and an enum by `nonClassOwnerServes`. */
+function ownerServes(
+  owner: Parser.SyntaxNode,
+  mappingFor: ReturnType<typeof springTypeMappings>,
+): boolean {
+  if (owner.type === 'class_declaration') return true;
+  const enclosing = findEnclosingClass(owner);
+  const enclosingHasPrefix = enclosing !== null && mappingFor(enclosing).prefix !== undefined;
+  return nonClassOwnerServes(owner, mappingFor(owner).prefix !== undefined, enclosingHasPrefix);
+}
 
 function directSpringDetections(
   route: MethodRouteAnnotation,
@@ -760,13 +775,7 @@ function directSpringDetections(
       confidence: FEIGN_CONFIDENCE,
     }));
   }
-  if (owner.type !== 'class_declaration') {
-    const enclosing = findEnclosingClass(owner);
-    const enclosingHasPrefix = enclosing !== null && mappingFor(enclosing).prefix !== undefined;
-    const served = nonClassOwnerServes(owner, mapping.prefix !== undefined, enclosingHasPrefix);
-    // A record is read as a class is; an enum serves nothing (`nonClassOwnerServes`).
-    if (!served) return [];
-  }
+  if (!ownerServes(owner, mappingFor)) return [];
   return (mapping.prefix?.paths ?? ['']).map((prefix) => ({
     role: 'provider',
     framework: 'spring',

@@ -866,12 +866,7 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
       'PUT /api/v1',
     ];
     assert.deepEqual(ingestionRoutes(files), expected);
-    // The group collector reads a mapping without a path on a class or an interface only, so
-    // `@PutMapping` on a record is left out there.
-    assert.deepEqual(
-      await groupProviders(files),
-      expected.filter((route) => !route.startsWith('PUT')),
-    );
+    assert.deepEqual(await groupProviders(files), expected);
   });
 
   it('keeps a record controller without a mapping, the empty constant as the literal', async () => {
@@ -885,8 +880,14 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
     const ingestion = ingestionRoutes(files);
     assert.ok(ingestion.includes('GET /'), `ingestion: ${ingestion.join(', ')}`);
     assert.equal(ingestion.includes('POST /'), ingestion.includes('GET /'));
-    // The group side reads a top-level record as it reads a class, except a mapping without a path.
-    assert.deepEqual(await groupProviders(files), ['DELETE /x', 'GET /', 'PATCH /items', 'POST /']);
+    // The group side reads a top-level record as it reads a class, a mapping without a path too.
+    assert.deepEqual(await groupProviders(files), [
+      'DELETE /x',
+      'GET /',
+      'PATCH /items',
+      'POST /',
+      'PUT /',
+    ]);
   });
 
   it('keeps a record whose mapping has no path member, as one without a mapping', async () => {
@@ -906,7 +907,13 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
     assert.ok(ingestionRoutes(bare).length > 0);
     assert.deepEqual(ingestionRoutes(files), ingestionRoutes(bare));
     assert.deepEqual(await groupProviders(files), await groupProviders(bare));
-    assert.deepEqual(await groupProviders(files), ['DELETE /x', 'GET /', 'PATCH /items', 'POST /']);
+    assert.deepEqual(await groupProviders(files), [
+      'DELETE /x',
+      'GET /',
+      'PATCH /items',
+      'POST /',
+      'PUT /',
+    ]);
   });
 
   it('keeps a nested record when neither type has a prefix member', async () => {

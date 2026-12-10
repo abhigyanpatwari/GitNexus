@@ -99,5 +99,17 @@
         "confidence": 0.8
       }
     ]
+  },
+  {
+    "name": "a record and a data class controller inherit the route of a mapped interface",
+    "project": "record-controller-inherits-interface-route",
+    "expected": [
+      {
+        "role": "provider",
+        "contractId": "http::GET::/api/v1/items",
+        "framework": "spring",
+        "confidence": 0.8
+      }
+    ]
   }
 ]

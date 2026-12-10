@@ -100,19 +100,21 @@ type MethodContext = {
   prefixedByArray: boolean;
 };
 
+/** Whether the type `owner` can be a handler: a class always, a record and an enum by `nonClassOwnerServes`. */
+function ownerServes(owner: Parser.SyntaxNode, mappings: ReturnType<typeof springTypeMappings>) {
+  if (owner.type === 'class_declaration') return true;
+  const enclosing = findEnclosingType(owner);
+  const enclosingHasPrefix = enclosing !== null && mappings(enclosing.node).prefix !== undefined;
+  return nonClassOwnerServes(owner, mappings(owner).prefix !== undefined, enclosingHasPrefix);
+}
+
 function springMethodContexts(bind: AnnotationBinder) {
   const mappings = springTypeMappings(bind);
   const contexts = new Map<number, MethodContext | null>();
   function contextFor(owner: Parser.SyntaxNode): MethodContext | null {
     if (owner.type === 'interface_declaration') return null;
     const mapping = mappings(owner);
-    if (owner.type !== 'class_declaration') {
-      const enclosing = findEnclosingType(owner);
-      const enclosingHasPrefix =
-        enclosing !== null && mappings(enclosing.node).prefix !== undefined;
-      if (!nonClassOwnerServes(owner, mapping.prefix !== undefined, enclosingHasPrefix))
-        return null;
-    }
+    if (!ownerServes(owner, mappings)) return null;
     const prefixes = ingestionPrefixes(mapping.prefix);
     if (prefixes === null) return null;
     return {
@@ -281,7 +283,7 @@ export function extractSpringRoutes(
  * used by `extractSpringTypes` to build the project-wide `SharedSpringType`
  * view the cross-file interface-inheritance pass consumes (#2288).
  */
-const TYPE_DECLARATION_QUERY = `[(class_declaration) @type (interface_declaration) @type]`;
+const TYPE_DECLARATION_QUERY = `[(class_declaration) @type (interface_declaration) @type (record_declaration) @type]`;
 let typeDeclarationQuery: Parser.Query | undefined;
 
 function getTypeDeclarationQuery(): Parser.Query {
@@ -341,8 +343,8 @@ function annotationRoutePathsOrDefault(ann: Parser.SyntaxNode): string[] {
 }
 
 /**
- * Build the project-wide `SharedSpringType` view for one Java file: every class
- * and interface with its class prefixes, implemented interfaces, controller
+ * Build the project-wide `SharedSpringType` view for one Java file: every class,
+ * record and interface with its class prefixes, implemented interfaces, controller
  * flag, and per-method route annotations. The cross-file inheritance pass
  * (#2288) feeds these into the shared `resolveInheritedSpringRoutes` so a
  * concrete controller inherits the `@*Mapping`s declared on its interfaces.
@@ -362,8 +364,11 @@ export function extractSpringTypes(tree: Parser.Tree, filePath: string): SharedS
     if (!name) continue;
     const kind = typeNode.type === 'interface_declaration' ? 'interface' : 'class';
 
+    // A record is a class that may implement interfaces; the shared resolver reads it as one.
     const isController =
-      kind === 'class' && hasSpringAnnotation(typeNode, CONTROLLER_ANNOTATIONS, bind);
+      kind === 'class' &&
+      hasSpringAnnotation(typeNode, CONTROLLER_ANNOTATIONS, bind) &&
+      ownerServes(typeNode, mappingOf);
     const classMethods = typeRequestMethods(typeNode, bind);
     const prefix = mappingOf(typeNode).prefix;
 

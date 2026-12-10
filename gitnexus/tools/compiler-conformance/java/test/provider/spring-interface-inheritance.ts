@@ -548,6 +548,98 @@ public interface Other { @GetMapping("/other") Object other(); }
   });
 });
 
+describe('Spring type collector: records and enums that implement a mapped interface', () => {
+  // A record is a class (JLS 8.10) that may implement interfaces, so it inherits the mappings of
+  // an interface as a class does; an enum serves nothing, as for its own mappings.
+  const PREFIXED_API = {
+    path: 'Api.java',
+    src: `package com.example;
+import org.springframework.web.bind.annotation.*;
+@RequestMapping("/v1")
+public interface Api { @GetMapping("/items") Object list(); }
+`,
+  };
+  const LIST = 'public Object list() { return null; }';
+  const REPEATED = '@GetMapping("/own") public Object list() { return null; }';
+  const nested = (outer: string, inner: string) => ({
+    path: 'Outer.java',
+    src: `package com.example;
+import org.springframework.web.bind.annotation.*;
+${outer} class Outer {
+  ${inner}
+}
+`,
+  });
+
+  // [row, interface, implementing type, the inherited routes]. The class rows are the oracle: a
+  // record implementing the interface gives what the same class gives.
+  const ROWS: Array<[string, (typeof API)[], string, string, string[]]> = [
+    ['a record', [API], 'public record R(int id) implements Api', LIST, ['GET /items']],
+    ['a class', [API], 'public class R implements Api', LIST, ['GET /items']],
+    [
+      'a record under a prefixed interface',
+      [PREFIXED_API],
+      'public record R(int id) implements Api',
+      LIST,
+      ['GET /v1/items'],
+    ],
+    [
+      'a record with a prefix under a prefixed interface',
+      [PREFIXED_API],
+      '@RequestMapping("/r") public record R(int id) implements Api',
+      LIST,
+      ['GET /r/v1/items'],
+    ],
+    [
+      'a class with a prefix under a prefixed interface',
+      [PREFIXED_API],
+      '@RequestMapping("/r") public class R implements Api',
+      LIST,
+      ['GET /r/v1/items'],
+    ],
+    [
+      'a record with a prefix under an unprefixed interface',
+      [API],
+      '@RequestMapping("/r") public record R(int id) implements Api',
+      LIST,
+      ['GET /r/items'],
+    ],
+    [
+      'a record that repeats the mapping when overriding',
+      [API],
+      'public record R(int id) implements Api',
+      REPEATED,
+      [],
+    ],
+    ['an enum', [API], 'public enum R implements Api', `ONE;\n${LIST}`, []],
+  ];
+  for (const [label, interfaces, header, body, expected] of ROWS) {
+    it(`${label} inherits ${expected.length ? expected.join(', ') : 'nothing'}`, () => {
+      assertBothSides([...interfaces, controller('R.java', header, body)], expected);
+    });
+  }
+
+  it('inherits into a record nested in an unprefixed class, and into one with its own prefix', () => {
+    const inner = `@RestController record R(int id) implements Api { ${LIST} }`;
+    assertBothSides([API, nested('', inner)], ['GET /items']);
+    const prefixed = `@RestController @RequestMapping("/r") record R(int id) implements Api { ${LIST} }`;
+    assertBothSides(
+      [API, nested('@RestController @RequestMapping("/o")', prefixed)],
+      ['GET /r/items'],
+    );
+  });
+
+  it('inherits nothing into a record without a prefix nested in a prefixed class, as for its own mappings', () => {
+    const inner = `@RestController record R(int id) implements Api { ${LIST} }`;
+    assertBothSides([API, nested('@RestController @RequestMapping("/o")', inner)], []);
+  });
+
+  it('inherits nothing into an enum nested in a class', () => {
+    const inner = `@RestController enum E implements Api { ONE; ${LIST} }`;
+    assertBothSides([API, nested('', inner)], []);
+  });
+});
+
 describe('Spring type collector: implemented interfaces', () => {
   // java reflection: `implements Handler<Api>` implements Handler only (PRRT_kwDOPXS5wc7BSp6B probe).
   const GENERIC = [
