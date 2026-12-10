@@ -140,7 +140,7 @@ function rankConversion(
     }
     return bracedInitConversionRank(paramType, bracedInitType, paramTypeClass);
   }
-  if (paramTypeClass?.forwardingReference && argType !== paramType) return NaN;
+  if (paramTypeClass?.forwardingReference && argType !== paramType) return Number.NaN;
   const standard = cppStandardConversionRank(argType, paramType, argTypeClass, paramTypeClass);
   if (standard !== Infinity) return standard;
   return cppUserDefinedConversionRank(argType, paramType, argTypeClass, paramTypeClass);

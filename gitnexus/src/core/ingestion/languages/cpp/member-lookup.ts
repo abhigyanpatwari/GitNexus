@@ -117,14 +117,14 @@ function hasPublicBase(derived: string, target: string): boolean {
 export function cppBaseConversionRank(derived: string, base: string): number {
   const source = conversionClassIds.get(derived);
   const target = conversionClassIds.get(base);
-  if (!source || !target) return NaN;
+  if (!source || !target) return Number.NaN;
   const key = `${source}\0${target}`;
   let accessible = accessibleBaseCache.get(key);
   if (accessible === undefined) {
     accessible = hasPublicBase(source, target);
     accessibleBaseCache.set(key, accessible);
   }
-  return accessible ? 2 : NaN;
+  return accessible ? 2 : Number.NaN;
 }
 
 const unaddressableMemberDefs = new Set<string>();

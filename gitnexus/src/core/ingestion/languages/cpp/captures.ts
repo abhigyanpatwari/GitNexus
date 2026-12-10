@@ -1893,6 +1893,22 @@ function resetCppFileLookupIndex(): void {
   };
 }
 
+/** Record a using-declaration under the name it introduces, or `*` for a using-directive. */
+function recordUsingDeclaration(decls: Map<string, SyntaxNode>, statement: SyntaxNode): void {
+  const use = splitCppUsingDecl(statement);
+  const name = use?.['@import.name']?.text ?? '*';
+  if (!decls.has(name)) decls.set(name, statement);
+}
+
+/** Record every declarator of a declaration, including siblings in `int *p, x`. */
+function recordDeclarators(decls: Map<string, SyntaxNode>, statement: SyntaxNode): void {
+  for (const declarator of statement.childrenForFieldName('declarator')) {
+    if (!declarator) continue;
+    const name = extractDeclaratorLeafName(declarator);
+    if (name && !decls.has(name)) decls.set(name, declarator);
+  }
+}
+
 /** Index the declarator of each local, including siblings in `int *p, x`. */
 function scopeDeclarationsFor(scope: SyntaxNode): Map<string, SyntaxNode> {
   const cached = fileLookupIndex.scopeDecls.get(scope.id);
@@ -1900,58 +1916,75 @@ function scopeDeclarationsFor(scope: SyntaxNode): Map<string, SyntaxNode> {
   const decls = new Map<string, SyntaxNode>();
   for (const statement of scope.namedChildren) {
     if (statement?.type === 'using_declaration') {
-      const use = splitCppUsingDecl(statement);
-      const name = use?.['@import.name']?.text ?? '*';
-      if (!decls.has(name)) decls.set(name, statement);
-      continue;
-    }
-    if (statement?.type !== 'declaration' && statement?.type !== 'function_definition') continue;
-    for (const declarator of statement.childrenForFieldName('declarator')) {
-      if (!declarator) continue;
-      const name = extractDeclaratorLeafName(declarator);
-      if (name && !decls.has(name)) decls.set(name, declarator);
+      recordUsingDeclaration(decls, statement);
+    } else if (statement?.type === 'declaration' || statement?.type === 'function_definition') {
+      recordDeclarators(decls, statement);
     }
   }
   fileLookupIndex.scopeDecls.set(scope.id, decls);
   return decls;
 }
 
+const BLOCK_SCOPE_TYPES = new Set([
+  'compound_statement',
+  'translation_unit',
+  'declaration_list',
+  'for_statement',
+]);
+const FUNCTION_SCOPE_TYPES = new Set([
+  'function_definition',
+  'function_declarator',
+  'lambda_expression',
+]);
+
+/** The outcome of looking a name up in one scope: the declarator found, possibly none. */
+interface ScopeVerdict {
+  readonly declarator: SyntaxNode | undefined;
+}
+
+/** A block scope decides when it declares the name before the use, or a using-directive precedes it. */
+function lookupInBlockScope(scope: SyntaxNode, identifier: SyntaxNode): ScopeVerdict | undefined {
+  const declarations = scopeDeclarationsFor(scope);
+  const declarator = declarations.get(identifier.text);
+  const wildcard = declarations.get('*');
+  const nameAndType =
+    declarator?.type === 'init_declarator'
+      ? declarator.childForFieldName('declarator')
+      : declarator;
+  if ((nameAndType?.endIndex ?? Infinity) <= identifier.startIndex) {
+    // A block-scope function declaration may redeclare an outer name.
+    // Its linkage must be established before treating it as a function value.
+    if (scope.type === 'compound_statement' && nameAndType?.type === 'function_declarator') {
+      return { declarator: undefined };
+    }
+    return { declarator };
+  }
+  if ((wildcard?.endIndex ?? Infinity) <= identifier.startIndex) return { declarator: undefined };
+  return undefined;
+}
+
+/** A function, declarator or lambda scope decides for its parameters and for a detached member. */
+function lookupInFunctionScope(
+  scope: SyntaxNode,
+  identifier: SyntaxNode,
+): ScopeVerdict | undefined {
+  const parameter = enclosingFunctionParametersFor(scope)?.get(identifier.text);
+  if (parameter) return { declarator: parameter.childForFieldName('declarator') ?? undefined };
+  // A detached member can see class members outside this syntax subtree.
+  if (scope.type === 'function_definition' && findCppOutOfLineQualifiedDeclarator(scope)) {
+    return { declarator: undefined };
+  }
+  return undefined;
+}
+
 function lookupCppVariableDeclarator(identifier: SyntaxNode): SyntaxNode | undefined {
   for (let scope = identifier.parent; scope !== null; scope = scope.parent) {
     if (scope.type === 'field_declaration_list') return undefined;
-    if (
-      scope.type === 'compound_statement' ||
-      scope.type === 'translation_unit' ||
-      scope.type === 'declaration_list' ||
-      scope.type === 'for_statement'
-    ) {
-      const declarations = scopeDeclarationsFor(scope);
-      const declarator = declarations.get(identifier.text);
-      const wildcard = declarations.get('*');
-      const nameAndType =
-        declarator?.type === 'init_declarator'
-          ? declarator.childForFieldName('declarator')
-          : declarator;
-      if ((nameAndType?.endIndex ?? Infinity) <= identifier.startIndex) {
-        // A block-scope function declaration may redeclare an outer name.
-        // Its linkage must be established before treating it as a function value.
-        if (scope.type === 'compound_statement' && nameAndType?.type === 'function_declarator')
-          return undefined;
-        return declarator;
-      }
-      if ((wildcard?.endIndex ?? Infinity) <= identifier.startIndex) return undefined;
-    }
-    if (
-      scope.type === 'function_definition' ||
-      scope.type === 'function_declarator' ||
-      scope.type === 'lambda_expression'
-    ) {
-      const parameter = enclosingFunctionParametersFor(scope)?.get(identifier.text);
-      if (parameter) return parameter.childForFieldName('declarator') ?? undefined;
-      // A detached member can see class members outside this syntax subtree.
-      if (scope.type === 'function_definition' && findCppOutOfLineQualifiedDeclarator(scope))
-        return undefined;
-    }
+    let verdict: ScopeVerdict | undefined;
+    if (BLOCK_SCOPE_TYPES.has(scope.type)) verdict = lookupInBlockScope(scope, identifier);
+    else if (FUNCTION_SCOPE_TYPES.has(scope.type))
+      verdict = lookupInFunctionScope(scope, identifier);
+    if (verdict) return verdict.declarator;
   }
   return undefined;
 }
@@ -2105,24 +2138,20 @@ function recordFirstDeclaration(index: Map<string, number>, key: string, at: num
   index.set(key, Math.min(at, index.get(key) ?? Infinity));
 }
 
-function collectNodeTypeNames(node: SyntaxNode, scope: string, names: CppTypeNames): void {
-  const nameNode = node.childForFieldName('name');
-  if (node.type === 'enum_specifier' && nameNode) {
-    names.enumNames.add(nameNode.text);
-    const key = scope + nameNode.text;
-    if (!names.enums.has(key)) {
-      const scoped = node.children.some(
-        (child) => child?.type === 'class' || child?.type === 'struct',
-      );
-      names.enums.set(key, { at: nameNode.startIndex, kind: scoped ? 'scoped' : 'unscoped' });
-    }
-  }
-  if (classSpecifiers.has(node.type) && nameNode) {
-    const name = normalizeCppParamType(nameNode.text);
-    names.classNames.add(name.split('::').pop() ?? name);
-    recordFirstDeclaration(names.classes, scope + name, nameNode.startIndex);
-  }
-  if (!ordinaryDeclarations.has(node.type)) return;
+function recordEnumName(
+  node: SyntaxNode,
+  nameNode: SyntaxNode,
+  scope: string,
+  names: CppTypeNames,
+) {
+  names.enumNames.add(nameNode.text);
+  const key = scope + nameNode.text;
+  if (names.enums.has(key)) return;
+  const scoped = node.children.some((child) => child?.type === 'class' || child?.type === 'struct');
+  names.enums.set(key, { at: nameNode.startIndex, kind: scoped ? 'scoped' : 'unscoped' });
+}
+
+function recordOrdinaryDeclarators(node: SyntaxNode, scope: string, names: CppTypeNames): void {
   for (const declarator of node.childrenForFieldName('declarator')) {
     if (!declarator) continue;
     const name = extractDeclaratorLeafName(declarator, true);
@@ -2130,6 +2159,17 @@ function collectNodeTypeNames(node: SyntaxNode, scope: string, names: CppTypeNam
     if (!name || scope.endsWith(`::${name}::`) || scope === name + '::') continue;
     recordFirstDeclaration(names.ordinaryNames, scope + name, declarator.startIndex);
   }
+}
+
+function collectNodeTypeNames(node: SyntaxNode, scope: string, names: CppTypeNames): void {
+  const nameNode = node.childForFieldName('name');
+  if (node.type === 'enum_specifier' && nameNode) recordEnumName(node, nameNode, scope, names);
+  if (classSpecifiers.has(node.type) && nameNode) {
+    const name = normalizeCppParamType(nameNode.text);
+    names.classNames.add(name.split('::').pop() ?? name);
+    recordFirstDeclaration(names.classes, scope + name, nameNode.startIndex);
+  }
+  if (ordinaryDeclarations.has(node.type)) recordOrdinaryDeclarators(node, scope, names);
 }
 
 const ordinaryDeclarations = new Set(['declaration', 'field_declaration', 'function_definition']);

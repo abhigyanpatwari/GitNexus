@@ -142,23 +142,23 @@ function stringArrayReferenceRank(arg?: Shape, param?: Shape): number | undefine
     param.pointerDepth !== 0
   )
     return undefined;
-  if (param.cv === 'unknown') return NaN;
+  if (param.cv === 'unknown') return Number.NaN;
   if (
     param.indirection !== 'lvalue-ref' ||
     arg.typeIdentity !== param.base ||
     !param.cv.includes('const')
   )
     return Infinity;
-  const bound = /\[(0|[1-9]\d*)\]$/.exec(param.typeIdentity ?? '')?.[1];
+  const bound = /\[(0|[1-9][0-9]*)\]$/.exec(param.typeIdentity ?? '')?.[1];
   if (
     !bound ||
     !arg.sourceArrayType ||
     arg.sourceArrayType.endsWith('[]') ||
     param.typeIdentity !== `${param.cv} ${param.base}[${bound}]`
   )
-    return NaN;
+    return Number.NaN;
   if (arg.sourceArrayType !== `const ${param.base}[${bound}]`) return Infinity;
-  return param.cv === 'const' ? 0 : NaN;
+  return param.cv === 'const' ? 0 : Number.NaN;
 }
 
 /** Array extents and the top-level cv of the element, including a pointer element. */
@@ -168,7 +168,7 @@ function namedArrayParts(spelling?: string) {
   const bounds = spelling
     .slice(first)
     .replace(/\[([0-9][\w']*)\]/g, (_, token: string) => `[${canonicalArrayExtent(token)}]`);
-  if (!/^(?:\[(?:0|[1-9]\d*)?\])+$/.test(bounds)) return undefined;
+  if (!/^(?:\[(?:0|[1-9][0-9]*)?\])+$/.test(bounds)) return undefined;
   const element = spelling.slice(0, first);
   const star = element.lastIndexOf('*');
   const qualified = element.slice(star + 1).trimStart();
@@ -179,7 +179,7 @@ function namedArrayParts(spelling?: string) {
 
 function arrayBoundRank(source: string, target: string): number {
   if (source === target) return 0;
-  if (source.startsWith('[]')) return NaN;
+  if (source.startsWith('[]')) return Number.NaN;
   const unknownOuterBound = '[]' + source.slice(source.indexOf(']') + 1);
   return target === unknownOuterBound ? 0 : Infinity;
 }
@@ -193,14 +193,14 @@ export function arrayReferenceBindingRank(arg?: Shape, param?: Shape): number | 
   if (param.indirection !== 'lvalue-ref') return Infinity;
   const source = namedArrayParts(arg.sourceArrayType);
   const target = namedArrayParts(param.typeIdentity);
-  if (!source || !target) return NaN;
+  if (!source || !target) return Number.NaN;
   if (!cvIncludes(target.cv, source.cv)) return Infinity;
   if (source.type !== target.type) {
     if (isArithmeticType(source.type) && isArithmeticType(target.type)) return Infinity;
     // A reference cannot add cv below an unqualified pointer element.
     if (source.type.endsWith('*') && target.type.endsWith('*') && !target.cv.includes('const'))
       return Infinity;
-    return NaN;
+    return Number.NaN;
   }
   return arrayBoundRank(source.bounds, target.bounds);
 }
@@ -212,7 +212,8 @@ function arrayElementReferenceOrder(arg: Shape, left: Shape, right: Shape): numb
   if (left.pointerDepth !== 0 || right.pointerDepth !== 0) return undefined;
   const a = namedArrayParts(left.typeIdentity);
   const b = namedArrayParts(right.typeIdentity);
-  if (!a || !b || a.type !== b.type) return undefined;
+  if (!a || !b) return undefined;
+  if (a.type !== b.type) return undefined;
   const leftKnown = !a.bounds.startsWith('[]');
   const rightKnown = !b.bounds.startsWith('[]');
   const leftNoWorse = cvIncludes(b.cv, a.cv) && (leftKnown || !rightKnown);
@@ -253,6 +254,34 @@ function pointerToPointerRank(from: string, to: string, arg: Shape, param: Shape
   return to === 'void' ? voidPointerRank(arg, param) : Infinity;
 }
 
+/** Two pointers: the deprecated mutable-char binding of a string literal, else the pointee conversion. */
+function pointerPairRank(
+  argType: string,
+  from: string,
+  to: string,
+  arg: Shape,
+  param: Shape,
+): number {
+  // g++ diagnoses its deprecated mutable-char pointer binding even with an ellipsis alternative.
+  if (
+    argType === 'string' &&
+    arg.typeIdentity &&
+    from === to &&
+    param.pointerDepth === 1 &&
+    param.cv === 'none'
+  )
+    return Number.NaN;
+  return pointerToPointerRank(from, to, arg, param);
+}
+
+/** A string literal converting to a library string class, when the target names one. */
+function stringLiteralClassRank(from: string, to: string): number | undefined {
+  if (to === 'std::wstring') return from === 'wchar_t' ? 4 : Infinity;
+  if (to === 'std::string' || to === 'std::string_view') return from === 'char' ? 4 : Infinity;
+  // The unqualified name can denote a local class or a standard-library using declaration.
+  return to === 'string' ? Number.NaN : undefined;
+}
+
 /** Ranks a conversion in which the argument, the parameter or both are pointers. */
 function pointerConversionRank(
   argType: string,
@@ -264,27 +293,15 @@ function pointerConversionRank(
   const argPointer = isCppPointerTypeClass(arg);
   const paramPointer = isCppPointerTypeClass(param);
   if (arg && param && argPointer && paramPointer) {
-    // g++ diagnoses its deprecated mutable-char pointer binding even with an ellipsis alternative.
-    if (
-      argType === 'string' &&
-      arg.typeIdentity &&
-      from === to &&
-      param.pointerDepth === 1 &&
-      param.cv === 'none'
-    )
-      return NaN;
-    return pointerToPointerRank(from, to, arg, param);
+    return pointerPairRank(argType, from, to, arg, param);
   }
-  if (argType === 'string' && !paramPointer && acceptsTemporary(param)) {
-    if (to === 'std::wstring') return from === 'wchar_t' ? 4 : Infinity;
-    if (to === 'std::string' || to === 'std::string_view') return from === 'char' ? 4 : Infinity;
-    // The unqualified name can denote a local class or a standard-library using declaration.
-    if (to === 'string') return NaN;
+  if (!acceptsTemporary(param)) return Infinity;
+  if (argType === 'string' && !paramPointer) {
+    const literalRank = stringLiteralClassRank(from, to);
+    if (literalRank !== undefined) return literalRank;
   }
-  if ((argType === 'null' || arg?.nullPointerConstant) && paramPointer && acceptsTemporary(param))
-    return 2;
-  if (argPointer && !paramPointer && to === 'bool' && acceptsTemporary(param)) return 2;
-  return Infinity;
+  if ((argType === 'null' || arg?.nullPointerConstant) && paramPointer) return 2;
+  return argPointer && !paramPointer && to === 'bool' ? 2 : Infinity;
 }
 
 /** Ranks a conversion between arithmetic types. */
@@ -358,6 +375,69 @@ function pointerToBoolOrder(
   return undefined;
 }
 
+/** An identity conversion beats an inaccessible or ambiguous base, which can only block the call. */
+function identityOverBlockedBase(
+  leftRank: number,
+  rightRank: number,
+  arg?: Shape,
+  left?: Shape,
+  right?: Shape,
+): number | undefined {
+  if (!arg) return undefined;
+  if (Number.isNaN(leftRank) && rightRank < 1 && left && cppMayDeriveFrom(arg.base, left.base)) {
+    return 1;
+  }
+  if (Number.isNaN(rightRank) && leftRank < 1 && right && cppMayDeriveFrom(arg.base, right.base)) {
+    return -1;
+  }
+  return undefined;
+}
+
+/** Two object pointers: a conversion to a base beats one to `void*`. */
+function voidPointerOrder(
+  leftRank: number,
+  rightRank: number,
+  arg: Shape,
+  left: Shape,
+  right: Shape,
+): number | undefined {
+  if (!isCppPointerTypeClass(left) || !isCppPointerTypeClass(right)) return undefined;
+  if (!Number.isFinite(leftRank) || !Number.isFinite(rightRank)) return undefined;
+  if (left.base === 'void' && cppMayDeriveFrom(arg.base, right.base)) return 1;
+  if (right.base === 'void' && cppMayDeriveFrom(arg.base, left.base)) return -1;
+  return undefined;
+}
+
+/** Order from the shapes and qualifiers of two viable parameters, when they decide it. */
+function compareParameterShapes(
+  leftRank: number,
+  rightRank: number,
+  arg: Shape,
+  left: Shape,
+  right: Shape,
+): number | undefined {
+  // Overloads differing only in a normalized by-value scalar still share a symbol key.
+  if (
+    left.indirection === 'value' &&
+    right.indirection === 'value' &&
+    left.base === right.base &&
+    left.typeIdentity !== right.typeIdentity
+  )
+    return 0;
+  const voidOrder = voidPointerOrder(leftRank, rightRank, arg, left, right);
+  if (voidOrder !== undefined) return voidOrder;
+  const lp = isCppPointerTypeClass(left);
+  const rp = isCppPointerTypeClass(right);
+  const directArrayOrder =
+    leftRank === 0 && rightRank === 0 ? arrayElementReferenceOrder(arg, left, right) : undefined;
+  const qualification = directArrayOrder ?? pointerQualificationOrder(left, right, lp, rp);
+  if (qualification !== undefined) return qualification;
+  const toBool = pointerToBoolOrder(arg, left, right, lp, rp);
+  if (toBool !== undefined) return toBool;
+  const hasValueParameter = referenceKind(left) === 'value' || referenceKind(right) === 'value';
+  return leftRank < 1 && rightRank < 1 && hasValueParameter ? 0 : undefined;
+}
+
 /** Qualification adjustments form a partial order: neither destination wins if their cv sets cross. */
 export function compareCppConversions(
   leftRank: number,
@@ -366,23 +446,8 @@ export function compareCppConversions(
   left?: Shape,
   right?: Shape,
 ): number {
-  // An inaccessible or ambiguous base can block a call, but an identity conversion always beats it.
-  if (
-    Number.isNaN(leftRank) &&
-    rightRank < 1 &&
-    arg &&
-    left &&
-    cppMayDeriveFrom(arg.base, left.base)
-  )
-    return 1;
-  if (
-    Number.isNaN(rightRank) &&
-    leftRank < 1 &&
-    arg &&
-    right &&
-    cppMayDeriveFrom(arg.base, right.base)
-  )
-    return -1;
+  const identity = identityOverBlockedBase(leftRank, rightRank, arg, left, right);
+  if (identity !== undefined) return identity;
   if (
     !arg ||
     arg.base === 'null' ||
@@ -393,31 +458,5 @@ export function compareCppConversions(
     rightRank >= 4
   )
     return leftRank - rightRank;
-  // Overloads differing only in a normalized by-value scalar still share a symbol key.
-  if (
-    left.indirection === 'value' &&
-    right.indirection === 'value' &&
-    left.base === right.base &&
-    left.typeIdentity !== right.typeIdentity
-  )
-    return 0;
-  const lp = isCppPointerTypeClass(left);
-  const rp = isCppPointerTypeClass(right);
-  if (lp && rp && Number.isFinite(leftRank) && Number.isFinite(rightRank)) {
-    if (left.base === 'void' && cppMayDeriveFrom(arg.base, right.base)) return 1;
-    if (right.base === 'void' && cppMayDeriveFrom(arg.base, left.base)) return -1;
-  }
-  const directArrayOrder =
-    leftRank === 0 && rightRank === 0 ? arrayElementReferenceOrder(arg, left, right) : undefined;
-  const qualification = directArrayOrder ?? pointerQualificationOrder(left, right, lp, rp);
-  if (qualification !== undefined) return qualification;
-  const toBool = pointerToBoolOrder(arg, left, right, lp, rp);
-  if (toBool !== undefined) return toBool;
-  if (
-    leftRank < 1 &&
-    rightRank < 1 &&
-    (referenceKind(left) === 'value' || referenceKind(right) === 'value')
-  )
-    return 0;
-  return leftRank - rightRank;
+  return compareParameterShapes(leftRank, rightRank, arg, left, right) ?? leftRank - rightRank;
 }

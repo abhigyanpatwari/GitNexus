@@ -315,10 +315,26 @@ function typeSpelling(rawType: string): string {
   return words.includes('unsigned') ? `unsigned ${width}` : width;
 }
 
+/**
+ * The element of `std::vector<element>` when it is a plain word list. Spaces
+ * alone count as an element, the empty list does not. A linear scan: the
+ * equivalent pattern with a lazy group before `\s*>` backtracks quadratically.
+ */
+function vectorElement(spelling: string): string | undefined {
+  const prefix = 'std::vector';
+  if (!spelling.startsWith(prefix) || !spelling.endsWith('>')) return undefined;
+  const opening = spelling.slice(prefix.length, -1).trimStart();
+  if (!opening.startsWith('<')) return undefined;
+  const inner = opening.slice(1);
+  const trimmed = inner.trim();
+  const element = trimmed === '' ? inner.slice(0, 1) : trimmed;
+  return /^[\w ]+$/.test(element) ? element : undefined;
+}
+
 function scalarIdentity(rawType: string, base: string): string | undefined {
   const spelling = typeSpelling(rawType);
   if (base === 'std::vector') {
-    const element = /^std::vector\s*<\s*([\w ]+?)\s*>$/.exec(spelling)?.[1];
+    const element = vectorElement(spelling);
     if (element) return `std::vector<${typeSpelling(element)}>`;
   }
   if (base === 'string' && spelling.startsWith('std::')) return spelling;
@@ -365,6 +381,16 @@ function spellType(base: string, cv: CvLevel, layers: readonly DeclaratorLayer[]
   return text + dimensions;
 }
 
+/** One parameter of a function type, with the top-level cv of a by-value parameter dropped. */
+function parameterTypeSpelling(param: SyntaxNode): string {
+  const layers = declaratorLayers(param.childForFieldName('declarator'));
+  const last = layers.at(-1);
+  // Top-level cv disappears on by-value function parameters.
+  if (last?.kind === 'pointer') last.cv = 'none';
+  const cv = layers.length === 0 ? 'none' : declaredCv(param);
+  return spellType(typeSpelling(param.childForFieldName('type')?.text ?? '?'), cv, layers);
+}
+
 function functionTypeSpelling(node: SyntaxNode): string {
   const parameters = node.childForFieldName('parameters');
   if (parameters === null) return '()';
@@ -373,16 +399,8 @@ function functionTypeSpelling(node: SyntaxNode): string {
     if (param === null) continue;
     // An ellipsis is an anonymous `...` token in one grammar and a named node
     // in the other; its text is the same in both.
-    if (param.text === '...') {
-      types.push('...');
-    } else if (param.type.endsWith('parameter_declaration')) {
-      const layers = declaratorLayers(param.childForFieldName('declarator'));
-      const last = layers.at(-1);
-      // Top-level cv disappears on by-value function parameters.
-      if (last?.kind === 'pointer') last.cv = 'none';
-      const cv = layers.length === 0 ? 'none' : declaredCv(param);
-      types.push(spellType(typeSpelling(param.childForFieldName('type')?.text ?? '?'), cv, layers));
-    }
+    if (param.text === '...') types.push('...');
+    else if (param.type.endsWith('parameter_declaration')) types.push(parameterTypeSpelling(param));
   }
   if (types.length === 1 && types[0] === 'void') types.length = 0;
   const suffix = node.namedChildren

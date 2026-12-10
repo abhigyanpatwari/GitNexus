@@ -109,6 +109,19 @@ function inheritedConversionMayApply(
   return false;
 }
 
+/** The conversions registered for the pair, and with both shapes known, those for a wildcard side. */
+function conversionCandidates(
+  argType: string,
+  paramType: string,
+  shapesKnown: boolean,
+): Set<CppConversion> {
+  const candidates = new Set(lookupConversionTargets(argType, paramType));
+  if (!shapesKnown) return candidates;
+  for (const candidate of lookupConversionTargets('*', paramType) ?? []) candidates.add(candidate);
+  for (const candidate of lookupConversionTargets(argType, '*') ?? []) candidates.add(candidate);
+  return candidates;
+}
+
 /**
  * The one conversion that carries `argType` to `paramType`: undefined when none
  * applies, `'unresolved'` when several do, or one needs selection (a deleted,
@@ -120,14 +133,12 @@ function soleConversion(
   arg?: ParameterTypeClass,
   param?: ParameterTypeClass,
 ): CppConversion | undefined | 'unresolved' {
-  const candidates = new Set(lookupConversionTargets(argType, paramType));
-  if (arg && param) {
-    for (const candidate of lookupConversionTargets('*', paramType) ?? [])
-      candidates.add(candidate);
-    for (const candidate of lookupConversionTargets(argType, '*') ?? []) candidates.add(candidate);
-  }
   let match: CppConversion | undefined;
-  for (const candidate of candidates) {
+  for (const candidate of conversionCandidates(
+    argType,
+    paramType,
+    arg !== undefined && param !== undefined,
+  )) {
     if (!conversionTargetMatchesParam(candidate, arg, param)) continue;
     // A deleted conversion participates in overload resolution. Multiple viable
     // conversion functions or constructors require selection within that set.
