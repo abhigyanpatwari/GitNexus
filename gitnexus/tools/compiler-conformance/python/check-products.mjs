@@ -9,7 +9,7 @@ const directory = import.meta.dirname;
 const platform = process.argv.includes('--platform');
 const checks = platform
   ? ['product/import-paths.ts']
-  : globSync(['product/*.ts', 'test/provider/*.ts'], { cwd: directory });
+  : globSync(['product/*.ts', 'test/provider/*.ts', 'test/support/*.ts'], { cwd: directory });
 const files = ordered(checks).map((name) => path.join(directory, name));
 assert.ok(files.length, 'No Python product conformance checks found');
 

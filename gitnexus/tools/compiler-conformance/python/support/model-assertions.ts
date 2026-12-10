@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import type { PipelineResult } from '../../../../dist/types/pipeline.js';
 import { describe, it } from 'node:test';
+import { ordered } from './ordered.mjs';
 import {
   assertIncludes,
   edgeSet,
@@ -14,6 +15,11 @@ export function assertUserAndRepoDefinitions(result: PipelineResult): void {
   assert.ok(classes.has('User'));
   assert.ok(classes.has('Repo'));
   assert.equal(getNodesByLabel(result, 'Method').filter((name) => name === 'save').length, 2);
+  // Each class owns exactly one of them: two methods on one class would leave the other without one.
+  const owners = getRelationships(result, 'HAS_METHOD')
+    .filter((edge) => edge.sourceLabel === 'Class' && edge.target === 'save')
+    .map((edge) => edge.source);
+  assert.deepEqual(ordered(owners), ['Repo', 'User']);
 }
 
 export function assertUserExtendsBaseModel(result: PipelineResult): void {
