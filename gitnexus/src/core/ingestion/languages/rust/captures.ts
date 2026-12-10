@@ -30,6 +30,7 @@ import {
   isRustPatternCall,
   rustMacroInput,
   rustMacroPath,
+  rustStatementBlock,
   type RustMacroInput,
   offsetRustCapture,
   rustReceiverRoot,
@@ -685,14 +686,11 @@ function attachRustReferenceFacts(
 const macroPosition = (node: SyntaxNode) =>
   node.startPosition.row + 1 + ':' + node.startPosition.column;
 
-/** An invocation written as a statement of a block (`m!(..);`, `m! { .. }`) can expand to items,
- * which are in scope in the whole block. A trailing expression, a `let` initializer or an
- * argument is an expression position, where rustc accepts no item. */
+/** The facts of an invocation written as a statement of a block (`rustStatementBlock`). */
 function blockStatementMacro(invocation: SyntaxNode): RustBlockMacro | undefined {
-  const statement = invocation.parent;
-  const block = statement?.type === 'expression_statement' ? statement.parent : null;
+  const block = rustStatementBlock(invocation);
   const path = rustMacroPath(invocation);
-  if (block?.type !== 'block' || path === undefined) return;
+  if (!block || path === undefined) return;
   const { startPosition: start, endPosition: end } = block;
   return { path, block: [start.row + 1, start.column, end.row + 1, end.column] };
 }
@@ -778,8 +776,7 @@ function definesBlockItems(
   invocation: SyntaxNode,
   resolve: (path: string) => MacroEvaluation | undefined,
 ): boolean {
-  if (invocation.parent?.type !== 'expression_statement') return false;
-  if (invocation.parent.parent?.type !== 'block') return false;
+  if (!rustStatementBlock(invocation)) return false;
   const path = rustMacroPath(invocation);
   const evaluation = path === undefined ? undefined : resolve(path);
   return macroItems(evaluation, resolve) === 'writes';

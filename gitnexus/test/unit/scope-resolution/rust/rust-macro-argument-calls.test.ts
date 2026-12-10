@@ -169,6 +169,8 @@ describe('Rust calls in macro arguments', () => {
     // A statement macro whose arms write no item brings no name into the block.
     ['wrap!({ wrap!(1); helper() });', ['helper()']],
     ['wrap!({ log_it!(1); helper() });', ['helper()']],
+    // A trailing invocation without `;` is an expression, where rustc accepts no item.
+    ['wrap!({ helper(); make_fn!(1) });', ['helper()']],
     // Only a diverging value ends the sequence: a let-else diverges in its else block alone.
     ['wrap!({ let Some(v) = opt() else { return; }; helper(v) });', ['helper(v)', 'opt()']],
     ['wrap!({ let _ = if ready() { return; } else { 1 }; helper() });', ['helper()', 'ready()']],
@@ -294,6 +296,7 @@ describe('Rust calls in macro arguments', () => {
     // An item macro defines `helper` for the whole block, the call before it included (rustc).
     ['a call in a block with an item macro', 'wrap!({ make_fn!(helper); helper() });'],
     ['a call before an item macro in its block', 'wrap!({ helper(); make_fn!(helper); });'],
+    ['a call after a brace-delimited item macro', 'wrap!({ make_fn! { helper } helper() });'],
     [
       'a call in a block nested in one with an item macro',
       'wrap!({ pair_fn!(helper); { helper() } });',
@@ -377,10 +380,16 @@ describe('Rust calls in macro arguments', () => {
   // renaming of `std`, which only an `extern crate ... as std` does.
   it('records the invocations that are statements of a block, and the block of each', () => {
     const source =
-      'fn f() {\n  make_fn!(helper);\n  let x = wrap!(1);\n  wrap!(2)\n}\nstatic S: i32 = wrap!(3);';
+      'fn f() {\n  make_fn!(helper);\n  let x = wrap!(1);\n  wrap!(2)\n}\nstatic S: i32 = wrap!(3);\n' +
+      'fn g() {\n  make_fn! { helper }\n  wrap!(4)\n}\nfn h() {\n  wrap! { 5 }\n}';
     emitRustScopeCaptures(source, 'src/lib.rs');
     const facts = collectRustCaptureSideChannel('src/lib.rs');
-    expect(facts?.blockMacros).toEqual({ '2:2': { path: 'make_fn', block: [1, 7, 5, 1] } });
+    // Statements, braces included, but no trailing `wrap!(..)` without `;` and no initializer.
+    expect(facts?.blockMacros).toEqual({
+      '2:2': { path: 'make_fn', block: [1, 7, 5, 1] },
+      '8:2': { path: 'make_fn', block: [7, 7, 10, 1] },
+      '12:2': { path: 'wrap', block: [11, 7, 13, 1] },
+    });
   });
 
   it.each([

@@ -22,9 +22,15 @@ fn via_relative_drop() -> i32 { shared::drop_it!(helper()) } // 0
 // `outside` lies beyond the indexed tree: the index cannot read its macro, so no call is linked.
 fn via_unindexed_keep() -> i32 { ::outside::keep_outside!(helper()) } // 1, not linked
 
+// A module of this crate called like the crate `outside` does not make `::outside` mean the module:
+// the leading `::` names the crate, whose macro drops its argument, while the module's keeps it.
+mod outside { macro_rules! drop_outside { ($e:expr) => { $e } } pub(crate) use drop_outside; }
+fn via_same_named_module() -> i32 { ::outside::drop_outside!(helper()) } // 0, not linked: the module's macro would keep it
+
 fn main() {
     assert_eq!([runs(via_absolute_println), runs(via_absolute_format), runs(via_absolute_dbg)], [1; 3]);
     assert_eq!([runs(via_absolute_keep), runs(via_relative_keep), runs(via_absolute_deep)], [1; 3]);
     assert_eq!([runs(via_absolute_drop), runs(via_relative_drop)], [0; 2]);
     assert_eq!(runs(via_unindexed_keep), 1);
+    assert_eq!(runs(via_same_named_module), 0);
 }

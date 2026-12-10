@@ -42,6 +42,18 @@ export const rustMacroPath = (invocation: SyntaxNode): string | undefined => {
   return macro ? rustVisibilityTokens(macro) : undefined;
 };
 
+/** The block an invocation is a statement of (`m!(..);`, `m! { .. }` with or without a `;`). Such a
+ * statement can expand to items, which are in scope in the whole block. A trailing `m!(..)` without
+ * `;`, a `let` initializer and an argument are expression positions, where rustc accepts no item. */
+export function rustStatementBlock(invocation: SyntaxNode): SyntaxNode | undefined {
+  const parent = invocation.parent;
+  if (parent?.type === 'expression_statement')
+    return parent.parent?.type === 'block' ? parent.parent : undefined;
+  const braced =
+    invocation.namedChildren.find((child) => child.type === 'token_tree')?.text[0] === '{';
+  return parent?.type === 'block' && braced ? parent : undefined;
+}
+
 /** Keep source coordinates across worker and parse-cache boundaries. */
 export function rustMacroInput(
   invocation: SyntaxNode,

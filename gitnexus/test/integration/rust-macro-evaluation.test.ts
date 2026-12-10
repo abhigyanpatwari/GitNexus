@@ -333,6 +333,9 @@ describe('Rust macro argument evaluation', () => {
     'block_item_before',
     'block_item_after',
     'block_item_nested',
+    'block_item_braces',
+    // A statement macro the index cannot resolve may define items too: refused, not guessed.
+    'block_unknown_statement',
     // The path names a module item whose arm drops its argument.
     'via_self_dropped',
     'via_super_export_dropped',
@@ -438,7 +441,12 @@ describe('Rust macro argument evaluation', () => {
     60000,
   );
 
-  it.each(['via_absolute_drop', 'via_relative_drop', 'via_unindexed_keep'])(
+  it.each([
+    'via_absolute_drop',
+    'via_relative_drop',
+    'via_unindexed_keep',
+    'via_same_named_module',
+  ])(
     '%s links no call: the macro drops its argument or lies outside the index',
     async (caller) => {
       expect(await calleesIn('abs-paths', caller)).toEqual([]);
