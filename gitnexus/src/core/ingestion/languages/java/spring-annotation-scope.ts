@@ -178,17 +178,27 @@ interface ImportDeclaration {
   onDemand: boolean;
 }
 
+/** The text of a `keyword ... ;` declaration between its keyword and its first semicolon. */
+function textAfterKeyword(text: string, keyword: string): string | undefined {
+  const start = text.indexOf(keyword);
+  if (start < 0) return undefined;
+  const end = text.indexOf(';', start);
+  return text.slice(start + keyword.length, end < 0 ? undefined : end);
+}
+
 /**
  * What an import declaration imports. A name written with an escape leaves `ERROR` nodes in the
  * declaration, so it is read from the source text, unicode escapes translated.
  */
 function readImportDeclaration(node: Parser.SyntaxNode): ImportDeclaration | undefined {
   if (node.hasError) {
-    const written = /^import\s+(static\s+)?([^;]*?)\s*;?\s*$/s.exec(javaIdentifier(node.text));
-    if (!written) return undefined;
-    const target = written[2].replaceAll(/\s+/g, '');
+    const body = textAfterKeyword(javaIdentifier(node.text), 'import');
+    if (body === undefined) return undefined;
+    const [first = '', ...rest] = body.trim().split(/\s+/);
+    const isStatic = first === 'static' && rest.length > 0;
+    const target = (isStatic ? rest : [first, ...rest]).join('');
     const onDemand = target.endsWith('.*');
-    return { target: onDemand ? target.slice(0, -2) : target, isStatic: !!written[1], onDemand };
+    return { target: onDemand ? target.slice(0, -2) : target, isStatic, onDemand };
   }
   const target = node.namedChildren.find(
     (child) => child.type === 'scoped_identifier' || child.type === 'identifier',
@@ -383,23 +393,33 @@ class AnnotationScope {
     qualifier: string,
     name: string,
   ): AnnotationBinding {
+    // A type in scope named like the first segment obscures a package of that name (JLS 6.4.2): the
+    // name is then a member of that type, which is never the framework's, and a program that
+    // writes the framework's package behind such a type does not compile.
+    if (this.namesTypeInScope(annotation, qualifier.split('.')[0])) return 'foreign';
     if (springAnnotationHomes(name)?.includes(qualifier)) return 'spring';
     // The file's own package names the types the file declares at its top level, and through them
     // their member types: `@row.Outer.GetMapping` in package `row` names a member of `Outer`.
     const afterPackage = this.afterOwnPackage([...qualifier.split('.'), name]);
-    if (afterPackage && this.topLevelNames(ANY_TYPE).has(afterPackage[0])) return 'foreign';
-    // A qualifier that is a type of the file, or a type the file imports, names a member of that
-    // type. Any other qualifier is a package the file cannot look into: javac would bind the name
-    // there, but the file alone does not show that the package exists, so the name stays unproven.
-    const first = qualifier.split('.')[0];
+    return afterPackage && this.topLevelNames(ANY_TYPE).has(afterPackage[0])
+      ? 'foreign'
+      : 'unproven';
+  }
+
+  /**
+   * Whether `name`, the first segment of a qualified name, is a type of the file in scope or a type
+   * the file imports. Any other qualifier is a package the file cannot look into: javac would bind
+   * the name there, but the file alone does not show that the package exists.
+   */
+  private namesTypeInScope(annotation: Parser.SyntaxNode, name: string): boolean {
     this.imports ??= readImports(this.root);
     const imports = this.imports;
-    const namesType =
-      this.declaredInScope(annotation, first, ANY_TYPE) ||
-      imports.single.has(first) ||
-      imports.staticNames.has(first) ||
-      this.onDemandDeclares(first, imports, ANY_TYPE);
-    return namesType ? 'foreign' : 'unproven';
+    return (
+      this.declaredInScope(annotation, name, ANY_TYPE) ||
+      imports.single.has(name) ||
+      imports.staticNames.has(name) ||
+      this.onDemandDeclares(name, imports, ANY_TYPE)
+    );
   }
 
   /** Whether a type of the file that `lookup` accepts, named `name`, is in scope for `annotation`. */
@@ -547,9 +567,7 @@ class AnnotationScope {
         (child) => child.type === 'package_declaration',
       );
       this.packageText = declaration?.hasError
-        ? /package\s+([^;]*?)\s*;?\s*$/s
-            .exec(javaIdentifier(declaration.text))?.[1]
-            .replaceAll(/\s+/g, '')
+        ? textAfterKeyword(javaIdentifier(declaration.text), 'package')?.split(/\s+/).join('')
         : declaration?.namedChildren.find(
             (child) => child.type === 'scoped_identifier' || child.type === 'identifier',
           )?.text;

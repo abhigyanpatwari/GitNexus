@@ -386,6 +386,37 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
     });
   }
 
+  // JLS 6.4.2: a type named like the first segment of a written-out package obscures the package,
+  // so javac rejects `@org.springframework...GetMapping` there ("cannot find symbol"), whether the
+  // type is declared at the top level, nested in an enclosing type or inherited. A field or a
+  // method of that name obscures nothing in a type context and the name binds to the framework.
+  // A file javac rejects gives no route on either side.
+  const QUALIFIED =
+    '@org.springframework.web.bind.annotation.GetMapping("/x") String m() { return ""; }';
+  for (const [label, source, routes] of [
+    ['a top-level type', `class org {}\nclass A { ${QUALIFIED} }`, []],
+    ['a type nested in the enclosing type', `class A { static class org {} ${QUALIFIED} }`, []],
+    [
+      'a type inherited by the enclosing type',
+      `class Base { static class org {} }\nclass A extends Base { ${QUALIFIED} }`,
+      [],
+    ],
+    ['a field', `class A { String org; ${QUALIFIED} }`, ['GET /x']],
+    ['a method', `class A { void org() {} ${QUALIFIED} }`, ['GET /x']],
+  ] as const) {
+    it(`reads a written-out framework name beside ${label} named like its first segment as javac does`, async () => {
+      const full = `${HEAD}${source}`;
+      assert.deepEqual(
+        ingestion(full),
+        routes.map((route) => `GET ${route.slice(4)}`),
+      );
+      assert.deepEqual(
+        await scan({ [SRC_A]: full }),
+        routes.map((route) => `provider spring ${route}`),
+      );
+    });
+  }
+
   it('maps a bare method mapping to the class prefix', async () => {
     assert.deepEqual(
       await scan({

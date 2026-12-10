@@ -509,6 +509,24 @@ const SPELLINGS: Spelling[] = [
     binds: () => 'other',
     unprovable: true,
   },
+  // kotlinc falls back to the package when a class named like the first segment has no such
+  // member, so the written-out name still binds to the framework.
+  {
+    label: 'a written-out name beside a class of the file named like its first segment',
+    imports: none,
+    before: () => 'class org',
+    spell: (kind) => `${WEB}.${kind.name}`,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a written-out name beside a nested class named like its first segment',
+    imports: none,
+    before: none,
+    spell: (kind) => `${WEB}.${kind.name}`,
+    wrap: { open: 'class Outer {\nMEMBER', probe: 'Outer$' },
+    member: () => 'class org',
+    binds: () => 'spring',
+  },
 ];
 
 interface Row {

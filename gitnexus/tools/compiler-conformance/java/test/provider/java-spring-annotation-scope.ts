@@ -212,6 +212,8 @@ interface Spelling {
   spell: (kind: Kind) => string;
   /** A wrapper around the annotated declaration, and the prefix of its binary name. */
   wrap?: { open: string; probe: string; close?: string };
+  /** Kinds the spelling does not apply to: a field named like a package obscures it in an argument expression. */
+  appliesTo?: (kind: Kind) => boolean;
   /** What replaces `MEMBER` in the wrapper: a type of the annotation's name unless given. */
   member?: (kind: Kind) => string;
   /** A member type declared in the annotated class itself. */
@@ -705,6 +707,30 @@ const SPELLINGS: Spelling[] = [
     otherPackage: true,
     unreadable: true,
   },
+  // JLS 6.4.2: only a type obscures a package in a type context, so a field or a method named like
+  // the first segment of a written-out package leaves the name bound to the framework. (A type
+  // of that name makes javac reject the file; `spring-route-arms.ts` pins that no route comes
+  // from such a file.)
+  {
+    label: 'a written-out name beside a field named like its first segment',
+    appliesTo: (kind) => !kind.args.includes(kind.pkg.split('.')[0] + '.'),
+    imports: none,
+    before: none,
+    spell: (kind) => `${kind.pkg}.${kind.name}`,
+    wrap: { open: 'class Outer { MEMBER', probe: 'Outer$' },
+    member: (kind) => `static String ${kind.pkg.split('.')[0]};`,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a written-out name beside a method named like its first segment',
+    appliesTo: (kind) => !kind.args.includes(kind.pkg.split('.')[0] + '.'),
+    imports: none,
+    before: none,
+    spell: (kind) => `${kind.pkg}.${kind.name}`,
+    wrap: { open: 'class Outer { MEMBER', probe: 'Outer$' },
+    member: (kind) => `static void ${kind.pkg.split('.')[0]}() {}`,
+    binds: () => 'spring',
+  },
 ];
 
 interface Row {
@@ -754,9 +780,11 @@ function buildRow(kind: Kind, spelling: Spelling): Row {
 }
 
 const ROWS: Row[] = KINDS.flatMap((kind) =>
-  SPELLINGS.filter((spelling) => !(kind.aliasOfUnknownPackage && spelling.otherPackage)).map(
-    (spelling) => buildRow(kind, spelling),
-  ),
+  SPELLINGS.filter(
+    (spelling) =>
+      !(kind.aliasOfUnknownPackage && spelling.otherPackage) &&
+      (spelling.appliesTo?.(kind) ?? true),
+  ).map((spelling) => buildRow(kind, spelling)),
 );
 // rows:end
 
