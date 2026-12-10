@@ -55,6 +55,70 @@ export function memberKeyName(key: Parser.SyntaxNode): string {
   return javaIdentifier(text.replace(/=\s*$/, '').trim());
 }
 
+const DECLARATION_KEYWORDS = new Set(['class', 'interface', '@interface', 'enum', 'record']);
+
+/**
+ * Whether the header of a declaration (its name, type parameters and supertypes, not its modifiers
+ * or body) holds a node the grammar could not lex: it does not lex a unicode escape inside an
+ * identifier, so such a name is split into an `ERROR` node and the rest of the identifier.
+ */
+export function headerHasError(declaration: Parser.SyntaxNode): boolean {
+  const body = declaration.childForFieldName('body');
+  return declaration.children.some(
+    (child) => child.type !== 'modifiers' && child.id !== body?.id && child.hasError,
+  );
+}
+
+/** The source text of a declaration between its keyword and its body, unicode escapes translated. */
+function headerText(declaration: Parser.SyntaxNode): string {
+  const keyword = declaration.children.find((child) => DECLARATION_KEYWORDS.has(child.type));
+  const body = declaration.childForFieldName('body');
+  if (!keyword || !body) return '';
+  const start = keyword.endIndex - declaration.startIndex;
+  return javaIdentifier(declaration.text.slice(start, body.startIndex - declaration.startIndex));
+}
+
+/** The name a declaration is written with, unicode escapes translated. */
+export function declaredName(declaration: Parser.SyntaxNode): string | undefined {
+  if (!headerHasError(declaration)) return declaration.childForFieldName('name')?.text;
+  return /^\s*([\p{L}\p{N}_$]+)/u.exec(headerText(declaration))?.[1];
+}
+
+/** `text` without the `open ... close` groups, nested ones too. */
+function withoutGroups(text: string, open: string, close: string): string {
+  let depth = 0;
+  let out = '';
+  for (const char of text) {
+    if (char === open) depth += 1;
+    else if (char === close) depth = Math.max(0, depth - 1);
+    else if (depth === 0) out += char;
+  }
+  return out;
+}
+
+/**
+ * The supertypes a declaration names, read from its header text: the types after `extends`
+ * (a superclass, or the superinterfaces of an interface) and after `implements`.
+ */
+export function headerSupertypes(declaration: Parser.SyntaxNode): {
+  extended: string[][];
+  implemented: string[][];
+} {
+  const named = headerText(declaration).replace(/^\s*[\p{L}\p{N}_$]+/u, '');
+  const header = withoutGroups(withoutGroups(named, '<', '>'), '(', ')');
+  const parts = header.split(/\b(extends|implements|permits)\b/);
+  const out = { extended: [] as string[][], implemented: [] as string[][] };
+  for (let i = 1; i + 1 < parts.length; i += 2) {
+    const target = parts[i] === 'extends' ? out.extended : out.implemented;
+    if (parts[i] === 'permits') continue;
+    for (const type of parts[i + 1].split(',')) {
+      const path = type.split('.').map((segment) => segment.trim());
+      if (path.every(Boolean)) target.push(path);
+    }
+  }
+  return out;
+}
+
 /** The segments a type is written with: `a.Outer<X>.Inner` is `['a', 'Outer', 'Inner']`. */
 function typePath(node: Parser.SyntaxNode): string[] {
   if (node.type === 'type_identifier') return [node.text];
@@ -106,6 +170,35 @@ interface Imports {
   staticOnDemand: Set<string>;
 }
 
+interface ImportDeclaration {
+  target: string;
+  isStatic: boolean;
+  onDemand: boolean;
+}
+
+/**
+ * What an import declaration imports. A name written with an escape leaves `ERROR` nodes in the
+ * declaration, so it is read from the source text, unicode escapes translated.
+ */
+function readImportDeclaration(node: Parser.SyntaxNode): ImportDeclaration | undefined {
+  if (node.hasError) {
+    const written = /^import\s+(static\s+)?([^;]*?)\s*;?\s*$/s.exec(javaIdentifier(node.text));
+    if (!written) return undefined;
+    const target = written[2].replaceAll(/\s+/g, '');
+    const onDemand = target.endsWith('.*');
+    return { target: onDemand ? target.slice(0, -2) : target, isStatic: !!written[1], onDemand };
+  }
+  const target = node.namedChildren.find(
+    (child) => child.type === 'scoped_identifier' || child.type === 'identifier',
+  )?.text;
+  if (!target) return undefined;
+  return {
+    target,
+    isStatic: node.children.some((child) => child.type === 'static'),
+    onDemand: node.namedChildren.some((child) => child.type === 'asterisk'),
+  };
+}
+
 function readImports(root: Parser.SyntaxNode): Imports {
   const imports: Imports = {
     single: new Map(),
@@ -115,13 +208,11 @@ function readImports(root: Parser.SyntaxNode): Imports {
   };
   for (const node of root.namedChildren) {
     if (node.type !== 'import_declaration') continue;
-    const target = node.namedChildren.find(
-      (child) => child.type === 'scoped_identifier' || child.type === 'identifier',
-    )?.text;
-    if (!target) continue;
+    const read = readImportDeclaration(node);
+    if (!read) continue;
+    const { target, isStatic, onDemand } = read;
     const simple = target.slice(target.lastIndexOf('.') + 1);
-    const isStatic = node.children.some((child) => child.type === 'static');
-    if (node.namedChildren.some((child) => child.type === 'asterisk')) {
+    if (onDemand) {
       (isStatic ? imports.staticOnDemand : imports.onDemand).add(target);
     } else if (isStatic) {
       imports.staticNames.set(simple, [...(imports.staticNames.get(simple) ?? []), target]);
@@ -136,10 +227,10 @@ function readImports(root: Parser.SyntaxNode): Imports {
 type Declares = (member: Parser.SyntaxNode, name: string) => boolean;
 
 const declaresAnnotationType: Declares = (member, name) =>
-  member.type === 'annotation_type_declaration' && member.childForFieldName('name')?.text === name;
+  member.type === 'annotation_type_declaration' && declaredName(member) === name;
 
 const declaresType: Declares = (member, name) =>
-  namedTypes.has(member.type) && member.childForFieldName('name')?.text === name;
+  namedTypes.has(member.type) && declaredName(member) === name;
 
 interface Lookup {
   key: string;
@@ -174,7 +265,7 @@ function bodyDeclares(
 function typeDeclarationsByName(root: Parser.SyntaxNode): Map<string, Parser.SyntaxNode[]> {
   const byName = new Map<string, Parser.SyntaxNode[]>();
   for (const type of root.descendantsOfType([...namedTypes])) {
-    const name = type.childForFieldName('name')?.text;
+    const name = declaredName(type);
     if (name) byName.set(name, [...(byName.get(name) ?? []), type]);
   }
   return byName;
@@ -182,6 +273,10 @@ function typeDeclarationsByName(root: Parser.SyntaxNode): Map<string, Parser.Syn
 
 /** The written paths of the superclass and superinterfaces a type declares. */
 function supertypePaths(type: Parser.SyntaxNode): string[][] {
+  if (headerHasError(type)) {
+    const { extended, implemented } = headerSupertypes(type);
+    return [...extended, ...implemented];
+  }
   const out: string[][] = [];
   for (const child of type.namedChildren) {
     if (SUPERTYPE_CLAUSES.has(child.type)) collectTypePaths(child, out);
@@ -216,6 +311,7 @@ export function springAnnotationBinder(root: Parser.SyntaxNode): AnnotationBinde
 class AnnotationScope {
   private imports: Imports | undefined;
   private packageRead = false;
+  private unreadable: boolean | undefined;
   private packageText: string | undefined;
   private typesByName: Map<string, Parser.SyntaxNode[]> | undefined;
   private readonly bound = new Map<number, AnnotationBinding>();
@@ -236,6 +332,9 @@ class AnnotationScope {
         resolveSpringAnnotationAlias(name) === undefined
       )
         return 'unproven';
+      // A region the grammar could not parse because of an escape may hold the declaration, the
+      // import or the qualifier that decides the binding: no name of the file is read as the framework's.
+      if (this.hasUnreadableEscape()) return 'foreign';
       binding =
         dot < 0
           ? this.bindSimple(annotation, name)
@@ -243,6 +342,20 @@ class AnnotationScope {
       this.bound.set(annotation.id, binding);
     }
     return binding;
+  }
+
+  /** Whether an escape sits in a region of the file that the grammar could not parse at all. */
+  private hasUnreadableEscape(): boolean {
+    this.unreadable ??=
+      this.root.hasError &&
+      this.root
+        .descendantsOfType('ERROR')
+        .some(
+          (error) =>
+            (error.parent?.type === 'program' || TYPE_BODIES.has(error.parent?.type ?? '')) &&
+            /\\u+[0-9a-fA-F]{4}/.test(error.text),
+        );
+    return this.unreadable;
   }
 
   private bindSimple(annotation: Parser.SyntaxNode, name: string): AnnotationBinding {
@@ -302,7 +415,7 @@ class AnnotationScope {
     if (!names) {
       names = new Set();
       for (const child of this.root.namedChildren) {
-        const name = child.childForFieldName('name')?.text;
+        const name = namedTypes.has(child.type) ? declaredName(child) : undefined;
         if (name && lookup.declares(child, name)) names.add(name);
       }
       this.topLevel.set(lookup.key, names);
@@ -428,11 +541,16 @@ class AnnotationScope {
   private packageName(): string | undefined {
     if (!this.packageRead) {
       this.packageRead = true;
-      this.packageText = this.root.namedChildren
-        .find((child) => child.type === 'package_declaration')
-        ?.namedChildren.find(
-          (child) => child.type === 'scoped_identifier' || child.type === 'identifier',
-        )?.text;
+      const declaration = this.root.namedChildren.find(
+        (child) => child.type === 'package_declaration',
+      );
+      this.packageText = declaration?.hasError
+        ? /package\s+([^;]*?)\s*;?\s*$/s
+            .exec(javaIdentifier(declaration.text))?.[1]
+            .replaceAll(/\s+/g, '')
+        : declaration?.namedChildren.find(
+            (child) => child.type === 'scoped_identifier' || child.type === 'identifier',
+          )?.text;
     }
     return this.packageText;
   }

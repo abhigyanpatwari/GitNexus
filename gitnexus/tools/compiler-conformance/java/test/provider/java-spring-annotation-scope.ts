@@ -212,10 +212,14 @@ interface Spelling {
   spell: (kind: Kind) => string;
   /** A wrapper around the annotated declaration, and the prefix of its binary name. */
   wrap?: { open: string; probe: string; close?: string };
+  /** What replaces `MEMBER` in the wrapper: a type of the annotation's name unless given. */
+  member?: (kind: Kind) => string;
   /** A member type declared in the annotated class itself. */
   own?: (kind: Kind) => string;
   /** The package the file declares, which an import of one of its own types needs. */
   inPackage?: string;
+  /** How the `package` line spells `inPackage`, when it is not written plainly. */
+  packageSpelling?: string;
   /** The name binds to a type of another package, which only a known package can rule out. */
   otherPackage?: boolean;
   /** Which declaration javac binds the name to. */
@@ -226,12 +230,19 @@ interface Spelling {
    * Spring product check `fqn-openfeign-consumers-two-segment-fqn-with` pins that reading.
    */
   unprovable?: boolean;
+  /**
+   * Set when the grammar loses the annotation itself (an escape inside a qualifier it cannot lex):
+   * the file is then read as one whose annotations name nothing, so no route is published from it
+   * (a route is dropped, never a wrong one).
+   */
+  unreadable?: boolean;
 }
 
 const none = (): string => '';
 /** A name with its first letter written as a unicode escape: javac translates it before lexing (JLS 3.3). */
-const escaped = (name: string): string =>
-  `\\u${(name.codePointAt(0) ?? 0).toString(16).padStart(4, '0')}${name.slice(1)}`;
+const escapedAt = (name: string, index: number): string =>
+  `${name.slice(0, index)}\\u${(name.codePointAt(index) ?? 0).toString(16).padStart(4, '0')}${name.slice(index + 1)}`;
+const escaped = (name: string): string => escapedAt(name, 0);
 const single = (kind: Kind): string => `import ${kind.pkg}.${kind.name};`;
 
 const SPELLINGS: Spelling[] = [
@@ -601,6 +612,99 @@ const SPELLINGS: Spelling[] = [
     spell: (kind) => `${escaped('Holder')}.${kind.name}`,
     binds: () => 'other',
   },
+  // javac translates unicode escapes before it binds (JLS 3.3): a declaration, an import, a package
+  // and a supertype written with an escape are the plain spelling.
+  {
+    label:
+      'a type of the file declared with an escape inside its name, beside the on-demand import',
+    imports: (kind) => `import ${kind.pkg}.*;`,
+    before: (kind) => localType(escapedAt(kind.name, 2)),
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    label:
+      'a type of the file declared with an escape as its first letter, beside the on-demand import',
+    imports: (kind) => `import ${kind.pkg}.*;`,
+    before: (kind) => localType(escaped(kind.name)),
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    label: 'a type nested in the enclosing type, declared with an escape, beside the Spring import',
+    imports: single,
+    before: none,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer { MEMBER', probe: 'Outer$' },
+    member: (kind) => localType(escapedAt(kind.name, 2)),
+    binds: () => 'other',
+  },
+  {
+    label: 'a single-type import written with an escape, of the framework type',
+    imports: (kind) => `import ${escapedAt(kind.pkg, 3)}.${kind.name};`,
+    before: none,
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a single-type import written with an escape, of another type',
+    imports: (kind) => `import foreign.${escapedAt(kind.name, 2)};`,
+    before: none,
+    spell: (kind) => kind.name,
+    otherPackage: true,
+    binds: () => 'other',
+  },
+  {
+    label:
+      'an on-demand import written with an escape, of a type of the file that declares the name',
+    inPackage: 'row',
+    imports: () => `import row.${escapedAt('Holder', 2)}.*;`,
+    before: (kind) => `class Holder { ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    label: 'a type inherited through a superclass written with an escape inside its name',
+    imports: single,
+    before: (kind) => `class Base { ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    wrap: { open: `class Outer extends ${escapedAt('Base', 2)} {`, probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
+    label: 'a type inherited through a superclass written with an escape as its first letter',
+    imports: single,
+    before: (kind) => `class Base { ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    wrap: { open: `class Outer extends ${escaped('Base')} {`, probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
+    label: 'a type of the file named like a superclass of another package written with an escape',
+    imports: single,
+    before: (kind) => `class Base { ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    wrap: { open: `class Outer extends other.${escapedAt('Base', 2)} {`, probe: 'Outer$' },
+    binds: () => 'spring',
+  },
+  {
+    label: 'a name qualified by the package of the file, which is written with an escape',
+    inPackage: 'row',
+    packageSpelling: `r\\u006fw`,
+    imports: single,
+    before: (kind) => `class Outer { ${localType(kind.name)} }`,
+    spell: (kind) => `row.Outer.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    label: 'a name qualified by a package that is written with an escape',
+    imports: single,
+    before: none,
+    spell: (kind) => `${escapedAt('foreign', 3)}.${kind.name}`,
+    binds: () => 'other',
+    otherPackage: true,
+    unreadable: true,
+  },
 ];
 
 interface Row {
@@ -611,18 +715,25 @@ interface Row {
   probe: string;
   binds: 'spring' | 'other';
   /** What the extractors read: javac's binding, or the framework's where the file cannot show it. */
-  reads: 'spring' | 'other';
+  reads: 'spring' | 'other' | 'nothing';
 }
 
 const probeClass = (kind: Kind): string => (kind.inheritance ? 'Impl' : 'Ctl');
+
+const readOf = (spelling: Spelling, kind: Kind): Row['reads'] => {
+  if (spelling.unreadable) return 'nothing';
+  return spelling.unprovable ? 'spring' : spelling.binds(kind);
+};
 
 function buildRow(kind: Kind, spelling: Spelling): Row {
   const annotation = `@${spelling.spell(kind)}${kind.args}`;
   const declared = kind.declare(annotation, spelling.own?.(kind) ?? '');
   const wrapped = spelling.wrap
-    ? `${spelling.wrap.open.replace('MEMBER', localType(kind.name))} ${declared}${spelling.wrap.close ?? ' }'}`
+    ? `${spelling.wrap.open.replace('MEMBER', spelling.member?.(kind) ?? localType(kind.name))} ${declared}${spelling.wrap.close ?? ' }'}`
     : declared;
-  const header = spelling.inPackage ? `package ${spelling.inPackage};` : '';
+  const header = spelling.inPackage
+    ? `package ${spelling.packageSpelling ?? spelling.inPackage};`
+    : '';
   const source = [
     header,
     spelling.imports(kind),
@@ -638,7 +749,7 @@ function buildRow(kind: Kind, spelling: Spelling): Row {
     source,
     probe: `${spelling.inPackage ? `${spelling.inPackage}.` : ''}${spelling.wrap?.probe ?? ''}${probeClass(kind)}`,
     binds: spelling.binds(kind),
-    reads: spelling.unprovable ? 'spring' : spelling.binds(kind),
+    reads: readOf(spelling, kind),
   };
 }
 
@@ -712,8 +823,12 @@ function groupInherited(source: string): string[] {
 
 describe('Spring annotations are read only where the name binds to the framework type', () => {
   for (const row of ROWS) {
-    const expected = row.reads === 'spring' ? row.kind.expectSpring : row.kind.expectOther;
-    const note = row.reads === row.binds ? '' : ', read as the framework type';
+    const expected = {
+      spring: row.kind.expectSpring,
+      other: row.kind.expectOther,
+      nothing: [],
+    }[row.reads];
+    const note = row.reads === row.binds ? '' : `, read as ${row.reads}`;
     it(`${row.label} (javac: ${row.binds}${note})`, async () => {
       if (row.kind.inheritance) {
         assert.deepEqual(ingestionInherited(row.source), expected);

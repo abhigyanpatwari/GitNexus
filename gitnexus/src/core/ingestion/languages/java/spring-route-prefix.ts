@@ -8,6 +8,8 @@ import {
 import {
   annotationWrittenName,
   collectTypeNames,
+  headerHasError,
+  headerSupertypes,
   javaIdentifier,
   memberKeyName,
   namedTypes,
@@ -61,6 +63,9 @@ export function declarationAnnotations(node: Parser.SyntaxNode): Parser.SyntaxNo
 }
 
 export function implementedInterfaceNames(typeNode: Parser.SyntaxNode): string[] {
+  if (headerHasError(typeNode)) {
+    return headerSupertypes(typeNode).implemented.map((path) => path.at(-1) ?? '');
+  }
   const interfacesNode = typeNode.childForFieldName('interfaces');
   if (!interfacesNode) return [];
   const out: string[] = [];

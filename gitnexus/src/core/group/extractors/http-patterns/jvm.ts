@@ -13,7 +13,10 @@ import {
   springTypeMappings,
   typeRequestMethods,
 } from '../../../ingestion/languages/java/spring-route-prefix.js';
-import { springAnnotationBinder } from '../../../ingestion/languages/java/spring-annotation-scope.js';
+import {
+  declaredName,
+  springAnnotationBinder,
+} from '../../../ingestion/languages/java/spring-annotation-scope.js';
 import { kotlinAnnotationBinder } from '../../../ingestion/languages/kotlin/spring-annotation-scope.js';
 
 /** Pair the HTTP scanner's grammar with the provider that reads its declaration nodes. */
@@ -22,6 +25,7 @@ export const springRouteSyntax = {
   annotationName,
   controllerAnnotations: CONTROLLER_ANNOTATIONS,
   declarationAnnotations,
+  declaredName,
   directMethods,
   hasSpringAnnotation,
   implementedInterfaceNames,

@@ -65,6 +65,7 @@ const {
   annotationName,
   controllerAnnotations,
   declarationAnnotations,
+  declaredName,
   directMethods: collectDirectMethods,
   hasSpringAnnotation,
   implementedInterfaceNames: collectImplementedInterfaces,
@@ -719,7 +720,7 @@ function collectSpringTypes(filePath: string, tree: Parser.Tree): SharedSpringTy
     out.push({
       filePath,
       kind,
-      name: typeNameNode.text,
+      name: declaredName(typeNode) ?? typeNameNode.text,
       classPrefixes: prefix?.paths ?? [],
       ...(prefix && !prefix.complete && { prefixUnreadable: true }),
       implementedInterfaces: kind === 'class' ? collectImplementedInterfaces(typeNode) : [],

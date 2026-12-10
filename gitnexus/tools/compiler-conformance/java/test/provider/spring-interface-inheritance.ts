@@ -645,11 +645,34 @@ describe('Spring type collector: annotation names written with unicode escapes',
   // `@RestController`, so the class is a controller and inherits the interface route.
   const ROWS: Array<[string, string, string]> = [
     [
+      'an implemented interface',
+      'public class Ctl implements \\u0041pi',
+      'public Object list() { return null; }',
+    ],
+    [
+      'an implemented interface with an escape inside its name and a second interface',
+      'public class Ctl implements Runnable, A\\u0070i',
+      'public Object list() { return null; }',
+    ],
+    [
       'a controller annotation',
       '@\\u0052estController public class Ctl implements Api',
       'public Object list() { return null; }',
     ],
   ];
+  it('joins an interface declared with an escape in its name', () => {
+    const escapedApi = {
+      path: 'Api.java',
+      src: API.src.replace('interface Api', 'interface A\\u0070i'),
+    };
+    const ctl = controller(
+      'Ctl.java',
+      'public class Ctl implements Api',
+      'public Object list() { return null; }',
+    );
+    assertBothSides([escapedApi, ctl], ['GET /items']);
+  });
+
   for (const [label, header, body] of ROWS) {
     it(`joins ${label}`, () => {
       const ctl = {

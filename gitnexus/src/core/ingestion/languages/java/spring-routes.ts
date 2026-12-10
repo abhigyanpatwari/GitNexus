@@ -43,7 +43,11 @@ import {
   springTypeMappings,
   typeRequestMethods,
 } from './spring-route-prefix.js';
-import { springAnnotationBinder, type AnnotationBinder } from './spring-annotation-scope.js';
+import {
+  declaredName,
+  springAnnotationBinder,
+  type AnnotationBinder,
+} from './spring-annotation-scope.js';
 
 // One capture per method path. Read type-level prefix arrays once per owning declaration.
 const ROUTE_ANNOTATION_QUERY = `
@@ -360,7 +364,7 @@ export function extractSpringTypes(tree: Parser.Tree, filePath: string): SharedS
   for (const match of getTypeDeclarationQuery().matches(tree.rootNode)) {
     const typeNode = match.captures.find((c) => c.name === 'type')?.node;
     if (!typeNode) continue;
-    const name = typeNode.childForFieldName('name')?.text;
+    const name = declaredName(typeNode);
     if (!name) continue;
     const kind = typeNode.type === 'interface_declaration' ? 'interface' : 'class';
 
