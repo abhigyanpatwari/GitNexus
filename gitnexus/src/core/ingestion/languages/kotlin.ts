@@ -252,7 +252,7 @@ export const kotlinProvider = defineLanguage({
 
   // ── Spring decorator routes + composed path constants (#3130) ──
   extractDecoratorRoutes: (tree, filePath, lineOffset) =>
-    extractKotlinSpringRoutes(tree, filePath, lineOffset, kotlinAnnotationBinder(tree.rootNode)),
+    extractKotlinSpringRoutes(tree, filePath, kotlinAnnotationBinder(tree.rootNode), lineOffset),
   extractModuleConstants: extractKotlinModuleConstants,
   foldRoutePathOperands: foldKotlinOperands,
 

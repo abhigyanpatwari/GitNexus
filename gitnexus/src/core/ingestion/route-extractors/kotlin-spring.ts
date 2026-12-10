@@ -261,8 +261,8 @@ function classMapping(
 export function extractKotlinSpringRoutes(
   tree: Parser.Tree,
   filePath: string,
-  lineOffset = 0,
   bind: KotlinAnnotationBinder,
+  lineOffset = 0,
 ): ExtractedDecoratorRoute[] {
   const routes: ExtractedDecoratorRoute[] = [];
   let moduleConstants: KotlinModuleConstants | undefined;
