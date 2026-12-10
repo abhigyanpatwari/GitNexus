@@ -26,6 +26,21 @@ export function springMethodOwner(method: Parser.SyntaxNode): Parser.SyntaxNode 
   return null;
 }
 
+/**
+ * Whether the routes of a method whose owner is not a class are read. A record is a class (JLS
+ * 8.10) and a handler type of its own, so its own type-level prefix applies as a class's does. An
+ * enum has no prefix that Spring serves, and a type without a prefix of its own under an enclosing
+ * type that carries one is not known to be served under it: both give no route.
+ */
+export function nonClassOwnerServes(
+  owner: Parser.SyntaxNode,
+  hasOwnPrefix: boolean,
+  enclosingHasPrefix: boolean,
+): boolean {
+  if (hasOwnPrefix) return owner.type === 'record_declaration';
+  return !enclosingHasPrefix;
+}
+
 export function declarationAnnotations(node: Parser.SyntaxNode): Parser.SyntaxNode[] {
   const modifiers = node.namedChildren.find((child) => child.type === 'modifiers');
   return (

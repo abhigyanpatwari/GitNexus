@@ -835,7 +835,6 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
   // mapping from the AST and skips when that prefix exists but was not read.
 
   for (const [name, annotations] of [
-    ['a literal prefix', '@RestController\n@RequestMapping("/api/v1")'],
     ['a constant prefix', '@RestController\n@RequestMapping(ApiPaths.V1)'],
     ['an array of constants', '@RestController\n@RequestMapping({ApiPaths.V1, ApiPaths.V2})'],
   ]) {
@@ -845,11 +844,35 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
         [CTL]: shapesType(annotations, 'record BooksController(int x)'),
       };
       assert.deepEqual(ingestionRoutes(files), []);
-      // The group side emits nothing for a top-level record today, whatever its
-      // mapping: `findEnclosingClass` skips records, so there is no owner.
       assert.deepEqual(await groupProviders(files), []);
     });
   }
+
+  it('serves a record controller under its literal prefix, as a class controller', async () => {
+    // A record is a class (JLS 8.10): the type-level prefix applies to every handler, so the
+    // five shapes sit under `/api/v1`, the empty constant where the empty literal does.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesType(
+        '@RestController\n@RequestMapping("/api/v1")',
+        'record BooksController(int x)',
+      ),
+    };
+    const expected = [
+      'DELETE /api/v1/x',
+      'GET /api/v1',
+      'PATCH /api/v1/items',
+      'POST /api/v1',
+      'PUT /api/v1',
+    ];
+    assert.deepEqual(ingestionRoutes(files), expected);
+    // The group collector reads a mapping without a path on a class or an interface only, so
+    // `@PutMapping` on a record is left out there.
+    assert.deepEqual(
+      await groupProviders(files),
+      expected.filter((route) => !route.startsWith('PUT')),
+    );
+  });
 
   it('keeps a record controller without a mapping, the empty constant as the literal', async () => {
     // No type-level prefix: nothing is unknown, so the gate keeps whatever
@@ -862,9 +885,8 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
     const ingestion = ingestionRoutes(files);
     assert.ok(ingestion.includes('GET /'), `ingestion: ${ingestion.join(', ')}`);
     assert.equal(ingestion.includes('POST /'), ingestion.includes('GET /'));
-    // The group side emits nothing for a top-level record today, whatever its
-    // mapping: `findEnclosingClass` skips records, so there is no owner.
-    assert.deepEqual(await groupProviders(files), []);
+    // The group side reads a top-level record as it reads a class, except a mapping without a path.
+    assert.deepEqual(await groupProviders(files), ['DELETE /x', 'GET /', 'PATCH /items', 'POST /']);
   });
 
   it('keeps a record whose mapping has no path member, as one without a mapping', async () => {
@@ -883,9 +905,8 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
     };
     assert.ok(ingestionRoutes(bare).length > 0);
     assert.deepEqual(ingestionRoutes(files), ingestionRoutes(bare));
-    // The group side emits nothing for a top-level record today, whatever its
-    // mapping: `findEnclosingClass` skips records, so there is no owner.
-    assert.deepEqual(await groupProviders(files), []);
+    assert.deepEqual(await groupProviders(files), await groupProviders(bare));
+    assert.deepEqual(await groupProviders(files), ['DELETE /x', 'GET /', 'PATCH /items', 'POST /']);
   });
 
   it('keeps a nested record when neither type has a prefix member', async () => {

@@ -38,6 +38,7 @@ import {
   implementedInterfaceNames,
   ingestionPrefixes,
   mappingHttpMethods,
+  nonClassOwnerServes,
   springMethodOwner,
   springTypeMappings,
   typeRequestMethods,
@@ -107,7 +108,10 @@ function springMethodContexts(bind: AnnotationBinder) {
     const mapping = mappings(owner);
     if (owner.type !== 'class_declaration') {
       const enclosing = findEnclosingType(owner);
-      if (mapping.prefix || (enclosing && mappings(enclosing.node).prefix)) return null;
+      const enclosingHasPrefix =
+        enclosing !== null && mappings(enclosing.node).prefix !== undefined;
+      if (!nonClassOwnerServes(owner, mapping.prefix !== undefined, enclosingHasPrefix))
+        return null;
     }
     const prefixes = ingestionPrefixes(mapping.prefix);
     if (prefixes === null) return null;

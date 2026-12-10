@@ -70,6 +70,7 @@ const {
   hasSpringAnnotation,
   implementedInterfaceNames: collectImplementedInterfaces,
   mappingHttpMethods,
+  nonClassOwnerServes,
   springAnnotationBinder,
   springMethodOwner,
   springTypeMappings,
@@ -761,7 +762,10 @@ function directSpringDetections(
   }
   if (owner.type !== 'class_declaration') {
     const enclosing = findEnclosingClass(owner);
-    if (!enclosing || mapping.prefix || mappingFor(enclosing).prefix) return [];
+    const enclosingHasPrefix = enclosing !== null && mappingFor(enclosing).prefix !== undefined;
+    const served = nonClassOwnerServes(owner, mapping.prefix !== undefined, enclosingHasPrefix);
+    // An enum outside any class is not a handler type here; a record is read as a class is.
+    if (!served || (!enclosing && owner.type !== 'record_declaration')) return [];
   }
   return (mapping.prefix?.paths ?? ['']).map((prefix) => ({
     role: 'provider',

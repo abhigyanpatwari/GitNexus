@@ -223,6 +223,8 @@ describe('Spring method-path reader: ingestion routes and shared types', () => {
 
 describe('Spring method owners: enums, records and nested types', () => {
   it('serves a method of an enum without a prefix, and of a record under its own prefix', () => {
+    // A type-level `@RequestMapping("/r")` and a method-level `@GetMapping("/e")` combine to
+    // `/r/e` on a record as on a class (javac and reflection: the record carries both annotations).
     assert.deepEqual(
       ingestion(`${HEAD}enum A { X; @GetMapping("/e") String m() { return ""; } }`),
       ['GET /e'],
@@ -230,6 +232,23 @@ describe('Spring method owners: enums, records and nested types', () => {
     assert.deepEqual(
       ingestion(
         `${HEAD}@RequestMapping("/r") record A() { @GetMapping("/e") String m() { return ""; } }`,
+      ),
+      ['GET /r/e'],
+    );
+  });
+
+  it('serves a record under its own prefix also inside a prefixed controller, and an enum under none', () => {
+    const inside = (type: string) =>
+      `${HEAD}@RestController @RequestMapping("/o") class A { ${type} }`;
+    assert.deepEqual(
+      ingestion(
+        inside('@RequestMapping("/r") record R() { @GetMapping("/e") String m() { return ""; } }'),
+      ),
+      ['GET /r/e'],
+    );
+    assert.deepEqual(
+      ingestion(
+        `${HEAD}@RequestMapping("/r") enum A { X; @GetMapping("/e") String m() { return ""; } }`,
       ),
       [],
     );
@@ -297,7 +316,7 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
     );
   });
 
-  it('serves an enum and an anonymous class nothing, and a nested record only without a prefix', async () => {
+  it('serves an enum and an anonymous class nothing, and a nested record only under its own prefix or none', async () => {
     const nested = (outer: string) =>
       `${HEAD}${outer} class A { record R() { @GetMapping("/e") String m() { return ""; } } }`;
     assert.deepEqual(
@@ -312,11 +331,18 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
     );
     assert.deepEqual(await scan({ [SRC_A]: nested('') }), ['provider spring GET /e']);
     assert.deepEqual(await scan({ [SRC_A]: nested('@RequestMapping("/o")') }), []);
+    // A record serves under its own prefix, as a class does.
     assert.deepEqual(
       await scan({
         [SRC_A]: `${HEAD}@RequestMapping("/r") record A() { @GetMapping("/e") String m() { return ""; } }`,
       }),
-      [],
+      ['provider spring GET /r/e'],
+    );
+    assert.deepEqual(
+      await scan({
+        [SRC_A]: `${HEAD}record A() { @GetMapping("/e") String m() { return ""; } }`,
+      }),
+      ['provider spring GET /e'],
     );
   });
 
