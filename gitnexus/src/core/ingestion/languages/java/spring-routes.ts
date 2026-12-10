@@ -22,7 +22,6 @@ import Java from 'tree-sitter-java';
 import type { ExtractedDecoratorRoute } from '../../workers/parse-worker.js';
 import {
   intersectSpringHttpMethods,
-  findEnclosingType,
   unquoteSpringLiteral,
   type SharedSpringType,
 } from '../../route-extractors/spring-shared.js';
@@ -39,6 +38,7 @@ import {
   isRouteMemberKey,
   mappingHttpMethods,
   nonClassOwnerServes,
+  annotationHasRouteMember,
   springMethodOwner,
   springTypeMappings,
   typeRequestMethods,
@@ -106,10 +106,7 @@ type MethodContext = {
 
 /** Whether the type `owner` can be a handler: a class always, a record and an enum by `nonClassOwnerServes`. */
 function ownerServes(owner: Parser.SyntaxNode, mappings: ReturnType<typeof springTypeMappings>) {
-  if (owner.type === 'class_declaration') return true;
-  const enclosing = findEnclosingType(owner);
-  const enclosingHasPrefix = enclosing !== null && mappings(enclosing.node).prefix !== undefined;
-  return nonClassOwnerServes(owner, mappings(owner).prefix !== undefined, enclosingHasPrefix);
+  return owner.type === 'class_declaration' || nonClassOwnerServes(owner, mappings(owner));
 }
 
 function springMethodContexts(bind: AnnotationBinder) {
@@ -326,18 +323,6 @@ function annotationRoutePaths(ann: Parser.SyntaxNode): string[] {
     }
   }
   return out;
-}
-
-/** Whether an annotation explicitly supplies a positional or path/value member. */
-function annotationHasRouteMember(ann: Parser.SyntaxNode): boolean {
-  const args = ann.childForFieldName('arguments');
-  if (!args) return false;
-  for (const child of args.namedChildren) {
-    if (child.type !== 'element_value_pair') return true;
-    const key = child.childForFieldName('key');
-    if (isRouteMemberKey(key ?? undefined)) return true;
-  }
-  return false;
 }
 
 function annotationRoutePathsOrDefault(ann: Parser.SyntaxNode): string[] {

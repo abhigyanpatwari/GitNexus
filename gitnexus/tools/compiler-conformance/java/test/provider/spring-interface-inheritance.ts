@@ -629,9 +629,11 @@ ${outer} class Outer {
     );
   });
 
-  it('inherits nothing into a record without a prefix nested in a prefixed class, as for its own mappings', () => {
-    const inner = `@RestController record R(int id) implements Api { ${LIST} }`;
-    assertBothSides([API, nested('@RestController @RequestMapping("/o")', inner)], []);
+  it('uses the nested record’s own controller stereotype and the interface method’s path', () => {
+    const outer = '@RestController @RequestMapping("/o")';
+    const record = `record R(int id) implements Api { ${LIST} }`;
+    assertBothSides([API, nested(outer, record)], []);
+    assertBothSides([API, nested(outer, '@RestController ' + record)], ['GET /items']);
   });
 
   it('inherits nothing into an enum nested in a class', () => {

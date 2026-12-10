@@ -161,11 +161,12 @@ export function kotlinAnnotationFacts(root: Parser.SyntaxNode): AnnotationFileFa
         ? lookupGroups(aliasTarget(child), imports, packageName)
         : undefined;
     if (targets) for (const target of targets.flat()) requests.add(target);
-    definitions.push(
-      targets && !isPrivate(child)
-        ? { name: qualified, kind: 'alias', targets }
-        : { name: qualified, kind: 'type' },
-    );
+    definitions.push({
+      name: qualified,
+      kind: targets ? 'alias' : 'type',
+      ...(targets && { targets }),
+      ...(isPrivate(child) && { filePrivate: true }),
+    });
   }
   for (const annotation of root.descendantsOfType('annotation')) {
     const path = annotationPath(annotation);

@@ -916,7 +916,7 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
     ]);
   });
 
-  it('keeps a nested record when neither type has a prefix member', async () => {
+  it('maps only the nested record that declares its own controller stereotype', async () => {
     const files = {
       [CONSTS]: SHAPES_CONSTS,
       [CTL]: `package com.example;
@@ -927,6 +927,10 @@ public class BooksController {
   @GetMapping("/outer")
   public void outer() {}
   public record Inner(int x) {
+    @GetMapping("/plain")
+    public void inner() {}
+  }
+  @RestController public record Handler(int x) {
     @GetMapping("/inner")
     public void inner() {}
   }

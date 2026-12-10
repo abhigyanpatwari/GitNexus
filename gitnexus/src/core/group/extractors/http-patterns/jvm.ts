@@ -1,5 +1,6 @@
 import Java from 'tree-sitter-java';
 import {
+  annotationHasRouteMember,
   annotationName,
   CONTROLLER_ANNOTATIONS,
   declarationAnnotations,
@@ -29,6 +30,7 @@ import {
 /** Pair the HTTP scanner's grammar with the provider that reads its declaration nodes. */
 export const springRouteSyntax = {
   language: Java,
+  annotationHasRouteMember,
   annotationName,
   controllerAnnotations: CONTROLLER_ANNOTATIONS,
   declarationAnnotations,

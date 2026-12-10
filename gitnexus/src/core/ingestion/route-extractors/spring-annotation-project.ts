@@ -10,6 +10,7 @@ export interface AnnotationDefinition {
   kind: 'value' | 'type' | 'alias';
   // Alias target candidates, in groups of equal precedence in the declaring file.
   targets?: string[][];
+  filePrivate?: boolean;
 }
 
 export interface AnnotationFileFacts {
@@ -38,7 +39,19 @@ export class SpringAnnotationProject {
     if (!facts.definitions.length) return;
     const root = sourceRoot(file, facts.packageName);
     const names = this.roots.get(root) ?? new Map<string, AnnotationDefinition | null>();
-    for (const def of facts.definitions) names.set(def.name, names.has(def.name) ? null : def);
+    // A public alias can use a private alias from its own file. Other files see only
+    // the public name, even when they share the package or declare private homonyms.
+    const privateNames = new Set(facts.definitions.filter((d) => d.filePrivate).map((d) => d.name));
+    const localKey = (name: string) => (privateNames.has(name) ? file + '\0' + name : name);
+    for (const def of facts.definitions) {
+      const key = localKey(def.name);
+      const targets =
+        privateNames.size && def.targets
+          ? def.targets.map((group) => group.map(localKey))
+          : undefined;
+      const identified = targets ? { ...def, targets } : def;
+      names.set(key, names.has(key) ? null : identified);
+    }
     this.roots.set(root, names);
   }
 

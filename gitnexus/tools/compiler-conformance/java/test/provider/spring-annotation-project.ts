@@ -36,9 +36,18 @@ import ${web}.RestController;
 @RestController class Implementor implements Contract { public String inherited() { return ""; } }`,
   [kt + 'shared/Aliases.kt']: `package shared
 import origin.Route as Declared
-typealias GetMapping = Declared`,
+private typealias LocalRoute = Declared
+typealias GetMapping = LocalRoute`,
   [kt + 'origin/Route.kt']: `package origin
 typealias Route = ${web}.GetMapping`,
+  [kt + 'visibility/Hidden.kt']:
+    'package visibility\nprivate annotation class GetMapping(val value: String)\nclass Hidden { @GetMapping("/hidden") fun hidden() {} }',
+  [kt + 'visibility/Public.kt']: `package visibility
+import ${web}.*
+@RestController class Public { @GetMapping("/visible") fun route() {} }`,
+  [java + 'app/Shadow.java']: `package app;
+import ${web}.*;
+@RestController class Shadow { class GetMapping {} @GetMapping("/invalid") void route() {} }`,
   [kt + 'standin/Fake.kt']: 'package standin\nannotation class Fake(val value: String)',
   [kt + 'foreign/Foreign.kt']: 'package foreign\ntypealias GetMapping = standin.Fake',
   [kt + 'app/KotlinApi.kt']: `package app
@@ -98,7 +107,11 @@ it('binds static value imports for direct and inherited group routes, and exclud
 
 if (KOTLIN_HTTP_PLUGIN)
   it('binds imported alias chains in their declaring package and source set', async () => {
-    assert.deepEqual(await groupRoutes(KOTLIN_HTTP_PLUGIN!, '.kt'), ['/alias', '/wildcard']);
+    assert.deepEqual(await groupRoutes(KOTLIN_HTTP_PLUGIN!, '.kt'), [
+      '/alias',
+      '/visible',
+      '/wildcard',
+    ]);
   });
 
 it('emits the same routes on the worker-backed ingestion path', { timeout: 120000 }, async () => {
@@ -115,7 +128,11 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       ['/inherited', java + 'app/Implementor.java'],
     ];
     if (KOTLIN_HTTP_PLUGIN)
-      expected.push(['/alias', kt + 'app/KotlinApi.kt'], ['/wildcard', kt + 'app/Wildcard.kt']);
+      expected.push(
+        ['/alias', kt + 'app/KotlinApi.kt'],
+        ['/wildcard', kt + 'app/Wildcard.kt'],
+        ['/visible', kt + 'visibility/Public.kt'],
+      );
     assert.deepEqual(routes, expected.sort());
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

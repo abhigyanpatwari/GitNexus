@@ -76,6 +76,20 @@ describe('Spring class-prefix reader: ingestion routes and shared types', () => 
     ],
     ['an empty array', CLASS('@RequestMapping({})'), ['GET /m'], [], false],
     [
+      'matching partial aliases keep readable arms',
+      CLASS('@RequestMapping(path={"/a", P.X}, value={"/a", P.X})'),
+      ['GET /a/m'],
+      ['/a'],
+      true,
+    ],
+    [
+      'different constants in partial aliases cannot establish agreement',
+      CLASS('@RequestMapping(path={"/a", P.X}, value={"/a", P.Y})'),
+      [],
+      [],
+      true,
+    ],
+    [
       'two spellings of one prefix',
       CLASS('@RequestMapping({"/a", "a"})'),
       ['GET /a/m'],
@@ -142,6 +156,18 @@ describe('Spring method-path reader: ingestion routes and shared types', () => {
     [
       'a bare mapping maps the class itself',
       '@GetMapping String m() { return ""; }',
+      ['GET '],
+      ['GET '],
+    ],
+    [
+      'an empty positional array maps the class root',
+      '@GetMapping({/*empty*/}) String m() { return ""; }',
+      ['GET '],
+      ['GET '],
+    ],
+    [
+      'an empty named array maps the class root',
+      '@GetMapping(path = {}) String m() { return ""; }',
       ['GET '],
       ['GET '],
     ],
@@ -239,7 +265,7 @@ describe('Spring method owners: enums, records and nested types', () => {
     );
     assert.deepEqual(
       ingestion(
-        `${HEAD}@RequestMapping("/r") record A() { @GetMapping("/e") String m() { return ""; } }`,
+        `${HEAD}@RestController @RequestMapping("/r") record A() { @GetMapping("/e") String m() { return ""; } }`,
       ),
       ['GET /r/e'],
     );
@@ -250,7 +276,9 @@ describe('Spring method owners: enums, records and nested types', () => {
       `${HEAD}@RestController @RequestMapping("/o") class A { ${type} }`;
     assert.deepEqual(
       ingestion(
-        inside('@RequestMapping("/r") record R() { @GetMapping("/e") String m() { return ""; } }'),
+        inside(
+          '@RestController @RequestMapping("/r") record R() { @GetMapping("/e") String m() { return ""; } }',
+        ),
       ),
       ['GET /r/e'],
     );
@@ -426,7 +454,7 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
     );
   });
 
-  it('serves an enum and an anonymous class nothing, and a nested record only under its own prefix or none', async () => {
+  it('requires a controller stereotype on the record that declares the method', async () => {
     const nested = (outer: string) =>
       `${HEAD}${outer} class A { record R() { @GetMapping("/e") String m() { return ""; } } }`;
     assert.deepEqual(
@@ -445,18 +473,26 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
       }),
       [],
     );
-    assert.deepEqual(await scan({ [SRC_A]: nested('') }), ['provider spring GET /e']);
+    assert.deepEqual(await scan({ [SRC_A]: nested('') }), []);
     assert.deepEqual(await scan({ [SRC_A]: nested('@RequestMapping("/o")') }), []);
+    assert.deepEqual(
+      await scan({
+        [SRC_A]: `${HEAD}@RestController @RequestMapping("/outer") class A {
+      @RestController record R() { @GetMapping("/e") String m() { return ""; } }
+    }`,
+      }),
+      ['provider spring GET /e'],
+    );
     // A record serves under its own prefix, as a class does.
     assert.deepEqual(
       await scan({
-        [SRC_A]: `${HEAD}@RequestMapping("/r") record A() { @GetMapping("/e") String m() { return ""; } }`,
+        [SRC_A]: `${HEAD}@RestController @RequestMapping("/r") record A() { @GetMapping("/e") String m() { return ""; } }`,
       }),
       ['provider spring GET /r/e'],
     );
     assert.deepEqual(
       await scan({
-        [SRC_A]: `${HEAD}record A() { @GetMapping("/e") String m() { return ""; } }`,
+        [SRC_A]: `${HEAD}@RestController record A() { @GetMapping("/e") String m() { return ""; } }`,
       }),
       ['provider spring GET /e'],
     );

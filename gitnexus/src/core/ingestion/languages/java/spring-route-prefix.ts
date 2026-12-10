@@ -34,23 +34,9 @@ export function springMethodOwner(method: Parser.SyntaxNode): Parser.SyntaxNode 
   return null;
 }
 
-/**
- * Whether the routes of a method whose owner is not a class or an interface are read. A record is a
- * class (JLS 8.10) and a handler type of its own, so its own type-level prefix applies as a class's
- * does; a record without a prefix of its own is read only when no enclosing type carries one, since
- * it is not known to be served under that prefix. An enum serves nothing: Spring takes a handler
- * from a bean whose type carries `@Controller` or `@RequestMapping`, and component scanning cannot
- * make a bean of an enum (its constructor cannot be called reflectively), so an enum is a handler
- * only when a factory method returns one of its constants, a registration the extractor does not
- * read. This follows Spring's documented rules; no Spring runtime ran here.
- */
-export function nonClassOwnerServes(
-  owner: Parser.SyntaxNode,
-  hasOwnPrefix: boolean,
-  enclosingHasPrefix: boolean,
-): boolean {
-  if (owner.type !== 'record_declaration') return false;
-  return hasOwnPrefix || !enclosingHasPrefix;
+/** Spring MVC discovers a record handler through the stereotype on the record itself. */
+export function nonClassOwnerServes(owner: Parser.SyntaxNode, mapping: SpringTypeMapping): boolean {
+  return owner.type === 'record_declaration' && mapping.isController;
 }
 
 export function declarationAnnotations(node: Parser.SyntaxNode): Parser.SyntaxNode[] {
@@ -112,6 +98,7 @@ interface PrefixArms {
   paths: string[];
   complete: boolean;
   fromArray: boolean;
+  expressions?: string[];
 }
 
 const unread: PrefixArms = { paths: [], complete: false, fromArray: false };
@@ -130,7 +117,13 @@ function readPrefixArms(value: Parser.SyntaxNode): PrefixArms | undefined {
   const elements = fromArray ? value.namedChildren.filter((child) => !child.isExtra) : [value];
   if (!elements.length) return undefined;
   const paths = elements.map(literalPrefix).filter((path): path is string => path !== null);
-  return { paths, complete: paths.length === elements.length, fromArray };
+  const complete = paths.length === elements.length;
+  return {
+    paths,
+    complete,
+    fromArray,
+    ...(!complete && { expressions: elements.map((element) => element.text) }),
+  };
 }
 
 function readMemberPrefixes(annotation: Parser.SyntaxNode, feign: boolean): PrefixArms | undefined {
@@ -151,11 +144,29 @@ function readMemberPrefixes(annotation: Parser.SyntaxNode, feign: boolean): Pref
 }
 
 function sameAliasValue(left: PrefixArms, right: PrefixArms): boolean {
+  const a = left.expressions ?? left.paths;
+  const b = right.expressions ?? right.paths;
   return (
-    left.complete &&
-    right.complete &&
-    left.paths.length === right.paths.length &&
-    left.paths.every((path, i) => path === right.paths[i])
+    left.complete === right.complete && a.length === b.length && a.every((arm, i) => arm === b[i])
+  );
+}
+
+/** The explicit empty array is the Spring default. A supplied, unreadable expression
+ * still claims the member and prevents a fabricated route to the class root. */
+export function annotationHasRouteMember(annotation: Parser.SyntaxNode): boolean {
+  const args = annotation.childForFieldName('arguments');
+  return (
+    args?.namedChildren.some((child) => {
+      if (child.isExtra) return false;
+      const key = child.childForFieldName('key') ?? undefined;
+      if (!isRouteMemberKey(key)) return false;
+      const value = child.childForFieldName('value') ?? child;
+      return (
+        value.type !== 'element_value_array_initializer' ||
+        value.hasError ||
+        value.namedChildren.some((item) => !item.isExtra)
+      );
+    }) ?? false
   );
 }
 
@@ -225,6 +236,9 @@ function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
   return {
     prefix,
     clientPrefix,
+    isController: annotations.some(
+      (ann) => CONTROLLER_ANNOTATIONS.has(annotationName(ann)) && bind(ann) !== 'foreign',
+    ),
     isFeign: client !== undefined,
     rejectedClient: !!client && !!mvc,
     // Spring chooses a direct RequestMapping ahead of meta-annotations on the same type.

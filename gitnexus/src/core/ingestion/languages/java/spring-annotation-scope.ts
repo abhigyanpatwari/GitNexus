@@ -419,7 +419,7 @@ export function springAnnotationBinder(
 class AnnotationScope {
   private imports: Imports | undefined;
   private packageRead = false;
-  private unreadable: boolean | undefined;
+  private unreadable: Parser.SyntaxNode[] | undefined;
   private packageText: string | undefined;
   private typesByName: Map<string, Parser.SyntaxNode[]> | undefined;
   private readonly bound = new Map<number, AnnotationBinding>();
@@ -443,9 +443,8 @@ class AnnotationScope {
         resolveSpringAnnotationAlias(name) === undefined
       )
         return 'unproven';
-      // A region the grammar could not parse because of an escape may hold the declaration, the
-      // import or the qualifier that decides the binding: no name of the file is read as the framework's.
-      if (this.hasUnreadableEscape()) return 'foreign';
+      // A broken declaration, import, or qualifier can change the binding of later names.
+      if (this.hasUnreadableEscape(annotation, written, name)) return 'foreign';
       binding =
         dot < 0
           ? this.bindSimple(annotation, name)
@@ -455,22 +454,40 @@ class AnnotationScope {
     return binding;
   }
 
-  /** Whether an escape sits in a region of the file that the grammar could not parse at all. */
-  private hasUnreadableEscape(): boolean {
-    this.unreadable ??=
-      this.root.hasError &&
-      this.root
-        .descendantsOfType('ERROR')
-        .some(
-          (error) =>
-            (error.parent?.type === 'program' || TYPE_BODIES.has(error.parent?.type ?? '')) &&
-            /\\u+[0-9a-fA-F]{4}/.test(error.text),
-        );
-    return this.unreadable;
+  /** A lost declaration or import can invalidate the file's annotation bindings. A lost
+   * foreign HTTP-interface annotation cannot supply a Spring prefix for a separately
+   * readable, fully qualified HTTP exchange method. */
+  private hasUnreadableEscape(
+    annotation: Parser.SyntaxNode,
+    written: string,
+    name: string,
+  ): boolean {
+    if (!this.root.hasError) return false;
+    this.unreadable ??= this.root
+      .descendantsOfType('ERROR')
+      .filter(
+        (error) =>
+          (error.parent?.type === 'program' || TYPE_BODIES.has(error.parent?.type ?? '')) &&
+          /\\u+[0-9a-fA-F]{4}/.test(error.text),
+      );
+    if (!this.unreadable.length) return false;
+    const service = springAnnotationHomes('HttpExchange')?.[0];
+    if (
+      !service ||
+      !springAnnotationHomes(name)?.includes(service) ||
+      written !== service + '.' + name ||
+      annotation.parent?.parent?.type !== 'method_declaration'
+    )
+      return true;
+    return this.unreadable.some((error) => {
+      if (error.parent?.type !== 'program') return true;
+      const qualified = /^@([\w$]+(?:\.[\w$]+)*)\.HttpExchange$/.exec(javaIdentifier(error.text));
+      return !qualified || qualified[1] === service;
+    });
   }
 
   private bindSimple(annotation: Parser.SyntaxNode, name: string): AnnotationBinding {
-    if (this.declaredInScope(annotation, name, ANNOTATION_TYPE)) return 'foreign';
+    if (this.declaredInScope(annotation, name, ANY_TYPE)) return 'foreign';
     this.imports ??= readImports(this.root);
     const imports = this.imports;
     const homes = springAnnotationHomes(name);

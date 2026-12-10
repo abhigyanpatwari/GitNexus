@@ -76,6 +76,7 @@ const {
   isRouteMemberKey,
   mappingHttpMethods,
   nonClassOwnerServes,
+  annotationHasRouteMember,
   springAnnotationBinder,
   springMethodOwner,
   springTypeMappings,
@@ -468,17 +469,6 @@ function getNodeName(node: Parser.SyntaxNode): string | null {
   return node.childForFieldName('name')?.text ?? null;
 }
 
-function annotationHasRouteMember(annotation: Parser.SyntaxNode): boolean {
-  const args = annotation.childForFieldName('arguments');
-  if (!args) return false;
-  for (const child of args.namedChildren) {
-    if (child.type !== 'element_value_pair') return true;
-    const key = child.childForFieldName('key');
-    if (isRouteMemberKey(key ?? undefined)) return true;
-  }
-  return false;
-}
-
 // The statically-resolvable consumer path helpers (URI.create /
 // UriComponentsBuilder resolution) and the OkHttp / HttpClient builder verb-walks
 // (`inferOkHttpMethod` / `inferHttpClientMethod`) live in ./java-static-path.ts
@@ -771,10 +761,7 @@ function ownerServes(
   owner: Parser.SyntaxNode,
   mappingFor: ReturnType<typeof springTypeMappings>,
 ): boolean {
-  if (owner.type === 'class_declaration') return true;
-  const enclosing = findEnclosingClass(owner);
-  const enclosingHasPrefix = enclosing !== null && mappingFor(enclosing).prefix !== undefined;
-  return nonClassOwnerServes(owner, mappingFor(owner).prefix !== undefined, enclosingHasPrefix);
+  return owner.type === 'class_declaration' || nonClassOwnerServes(owner, mappingFor(owner));
 }
 
 function directSpringDetections(
