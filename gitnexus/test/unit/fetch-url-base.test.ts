@@ -2859,6 +2859,16 @@ describe('a slash the text alone cannot read', () => {
     expect(withUrlBasePath(template, '/base')).toBe(`\`/base/files/\${${expression}}?x\``);
   });
 
+  it('reads a division after a non-null assertion that no slash follows on its line', () => {
+    // `total!` is a value in TypeScript, so the slash divides; JavaScript would read `!/re/` as a
+    // negation, so the scanner scans both readings and only the division closes the substitution.
+    const template = '`${API}/files/${total! / 2 + "}"}?x`';
+    expect(templateSubstitutionEnd(template, template.indexOf('${total') + 1)).toBe(
+      template.lastIndexOf('}?x'),
+    );
+    expect(withUrlBasePath(template, '/base')).toBe('`/base/files/${total! / 2 + "}"}?x`');
+  });
+
   it('declines a division after a non-null assertion that more text follows', () => {
     // tsc accepts the template and its output evaluates to `/api/files/4}/x`: `total!` is a
     // value there, while JavaScript would read `!/re/` as a negation of a regular expression.

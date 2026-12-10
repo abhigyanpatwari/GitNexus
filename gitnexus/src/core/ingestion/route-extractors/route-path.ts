@@ -242,12 +242,13 @@ function braceStep(char: string): number {
 /**
  * What a slash is after the punctuation character at `at`: a regular expression after the
  * characters that cannot end an operand and after a spread `...`, undecided after every other
- * (`)`, `]`, `}`, a doubled sign as in `a++ / 2` against `x = +/re/.lastIndex`, a lone dot).
+ * (`)`, `]`, `}`, a bang, a doubled sign as in `a++ / 2` against `x = +/re/.lastIndex`, a lone dot).
  */
 function slashAfter(text: string, at: number): SlashReading {
   const char = text[at];
   if (char === '.' && text.startsWith('...', at - 2)) return 'regex';
-  if ((char === '+' || char === '-') && text[at - 1] === char) return 'either';
+  // `!/re/.test(x)` negates a regular expression, the TypeScript `total! / 2` asserts a value.
+  if (char === '!' || ((char === '+' || char === '-') && text[at - 1] === char)) return 'either';
   return BEFORE_REGEX.has(char) ? 'regex' : 'either';
 }
 
