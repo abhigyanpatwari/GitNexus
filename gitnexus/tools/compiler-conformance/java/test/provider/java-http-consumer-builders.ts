@@ -85,6 +85,29 @@ describe('Java URI builder argument resolution', () => {
     assert.equal(extractOkHttpUrlExpression(initializer('replacement')), '/new/leaf');
   });
 
+  // No OkHttp jar exists on the host, so what the client does with a malformed escape was not
+  // run. A well-formed escape is kept as written; a `%` that starts no two-digit escape gives no
+  // path, which publishes nothing wrong whichever way the client treats it.
+  for (const [encodedPath, expected] of [
+    ['/a/%41/b', '/a/%41/b/leaf'],
+    ['/a/%2f', '/a/%2f/leaf'],
+    ['/a/%ZZ', null],
+    ['/a/%4', null],
+    ['/a/%', null],
+  ] as const) {
+    it(`reads the OkHttp encoded path ${encodedPath} as ${expected}`, () => {
+      const source = `import okhttp3.HttpUrl;
+        class C { Object u = new HttpUrl.Builder().scheme("https").host("h")
+        .encodedPath("${encodedPath}").addPathSegment("leaf").build(); }`;
+      const value = parser
+        .parse(source)
+        .rootNode.descendantsOfType('variable_declarator')[0]
+        ?.childForFieldName('value');
+      assert.ok(value);
+      assert.equal(extractOkHttpUrlExpression(value), expected);
+    });
+  }
+
   it('requires agreement across Spring URI builder returns', () => {
     assert.equal(extractWebClientUriBuilderLambdaPath(initializer('conditional')), null);
     assert.equal(extractWebClientUriBuilderLambdaPath(initializer('changed')), null);

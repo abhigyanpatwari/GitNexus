@@ -229,9 +229,13 @@ const HTTP_URL_SEGMENT_METHODS = new Set([
   'addEncodedPathSegments',
 ]);
 
-/** Keep a replacement only when OkHttp leaves its encoded spelling intact. */
+/**
+ * Keep a replacement only when OkHttp leaves its encoded spelling intact. A `%` that starts no
+ * two-digit escape is declined: whether the client rewrites it is not shown by the source.
+ */
 function unchangedEncodedPath(value: string | null): string | null {
   if (!value?.startsWith('/') || /[^A-Za-z0-9._~!$&'()*+,;=:@%/-]/u.test(value)) return null;
+  if (/%(?![0-9A-Fa-f]{2})/u.test(value)) return null;
   const dotSegment = /^(?:\.|%2e){1,2}$/i;
   return value.split('/').some((segment) => dotSegment.test(segment)) ? null : value;
 }
