@@ -146,7 +146,14 @@ function shadowOf(owner: SyntaxNode, body: SyntaxNode, name: string): SyntaxNode
     if (masksParameter(node, name)) return node;
     const preceding = precedingBinding(node, name);
     if (preceding) return preceding;
-    if (node.id !== owner.id && BINDERS.has(node.type) && headerBinds(node, name)) return node;
+    // A stored local takes effect after its initializer, including closures in it.
+    if (
+      node.type !== 'property_declaration' &&
+      node.id !== owner.id &&
+      BINDERS.has(node.type) &&
+      headerBinds(node, name)
+    )
+      return node;
   }
   return undefined;
 }
@@ -182,13 +189,26 @@ function writtenTypeOf(name: string, owner: SyntaxNode, scope: BindingScope): st
     const parameter = scope.parameters.find((p) => p.name === name);
     return parameter?.rawType ?? parameter?.type ?? undefined;
   }
+  return annotatedLocalType(shadow, owner, name);
+}
+
+function annotatedLocalType(
+  shadow: SyntaxNode,
+  owner: SyntaxNode,
+  name: string,
+): string | undefined {
   if (shadow.type !== 'property_declaration' || shadow.endIndex > owner.startIndex)
     return undefined;
-  if (shadow.childForFieldName('name')?.childForFieldName('bound_identifier')?.text !== name) {
-    return undefined;
-  }
-  return shadow.namedChildren.find((child) => child.type === 'type_annotation')?.firstNamedChild
-    ?.text;
+  const annotation = shadow.namedChildren.find(
+    (child) => child.type === 'type_annotation',
+  )?.firstNamedChild;
+  const pattern = shadow.childForFieldName('name');
+  if (!annotation || !pattern) return undefined;
+  if (pattern.childForFieldName('bound_identifier')?.text === name) return annotation.text;
+  const bound = pattern
+    .descendantsOfType('simple_identifier')
+    .find((id) => id.text === name && declaredName(id));
+  return bound && derivedPatternType(shadow, bound, () => undefined);
 }
 
 /** A direct assignment takes the type of its initializer. The scope extractor
@@ -199,7 +219,6 @@ function bindingValue(
   parameter: ParameterInfo,
   scope: BindingScope,
 ) {
-  const collectionType = parameter.type ?? '?';
   const parent = identifier.parent;
   if (parent?.type === 'lambda_parameter') {
     // The grammar labels both the identifier and its annotation as `name`.
@@ -221,7 +240,10 @@ function bindingValue(
   if (standalone && !annotated) {
     if (value?.type === 'simple_identifier') {
       if (value.text === identifier.text)
-        return { tag: '@type-binding.pattern', type: collectionType };
+        return {
+          tag: '@type-binding.pattern',
+          type: writtenTypeOf(parameter.name, owner, scope) ?? '?',
+        };
       return { tag: '@type-binding.alias', type: value.text };
     }
     if (owner.type === 'property_declaration') {
@@ -318,7 +340,9 @@ export function nestedParameterBindings(
     const parameter = arrays.get(identifier.text);
     if (!parameter || !declaredName(identifier)) continue;
     const owner = boundRegion(identifier);
-    if (!owner || shadowOf(owner, body, parameter.name)) continue;
+    if (!owner) continue;
+    const shadow = shadowOf(owner, body, parameter.name);
+    if (shadow && !annotatedLocalType(shadow, owner, parameter.name)) continue;
     for (const region of visibleRegions(owner, identifier)) {
       addLexicalBinding(out, regions, region, identifier, owner, parameter, scope);
     }

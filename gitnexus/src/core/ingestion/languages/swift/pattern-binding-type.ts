@@ -141,7 +141,10 @@ function casePayload(
   site: SyntaxNode,
 ): string[] | undefined {
   if (enumType === undefined) return undefined;
-  if (caseName === 'some') return qualified ? undefined : [unwrapOptional(enumType)];
+  if (!qualified && caseName === 'some') {
+    const payload = unwrapOptional(enumType);
+    if (payload !== enumType) return [payload];
+  }
   return enumPayload(root, enumType, caseName, site);
 }
 

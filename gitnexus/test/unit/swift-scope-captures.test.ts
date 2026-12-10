@@ -308,6 +308,18 @@ describe('a local that shadows an array parameter takes its own type', () => {
     expect(bindingsFor(source, 'items')).toEqual([[kind, type]]);
   });
 
+  it('binds a map closure inside the initializer that shadows its input', () => {
+    const source =
+      'func f(_ items: [Item]) { let items = items.map { items in items.marker() }; use(items) }';
+    expect(bindingsFor(source, 'items')).toContainEqual(['pattern', 'Item']);
+  });
+
+  it('iterates the annotated array in an earlier tuple declaration', () => {
+    const source =
+      'func f(_ items: [Item], _ pair: ([Guest], Int)) { let (items, _) : ([Guest], Int) = pair; for items in items { use(items) } }';
+    expect(bindingsFor(source, 'items')).toContainEqual(['pattern', 'Guest']);
+  });
+
   it('types a tuple declaration from its annotation', () => {
     const source = 'func f(_ items: [Item]) { let (items, n): ([Guest], Int) = make() }';
     expect(bindingsFor(source, 'items')).toEqual([['pattern', '[Guest]']]);
@@ -366,6 +378,8 @@ describe('a local that shadows an array parameter takes its own type', () => {
     ['enum Pair { case pair(first: Guest, second: Item) }', 'Pair', '.pair(let items, _)', 'Guest'],
     ['enum Pair { case pair(first: Guest, second: Item) }', 'Pair', '.pair(_, let items)', 'Item'],
     ['enum Tree { indirect case node(Guest) }', 'Tree', '.node(let items)', 'Guest'],
+    ['enum Choice { case some(Guest) }', 'Choice', '.some(let items)', 'Guest'],
+    ['enum Choice { case some(Guest) }', 'Choice', 'Choice.some(let items)', 'Guest'],
     ['enum Several { case none1, some1(Guest) }', 'Several', '.some1(let items)', 'Guest'],
     ['enum Several { case none1, some1(Guest) }', 'Several', '.none1(let items)', '?'],
     ['enum Several { case a(Guest), b(Item) }', 'Several', '.a(let items)', 'Guest'],
