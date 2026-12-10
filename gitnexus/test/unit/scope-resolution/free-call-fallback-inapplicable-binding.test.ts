@@ -169,23 +169,35 @@ function run(overloads: readonly SymbolDefinition[]) {
     },
   );
   const calls = graph.relationships.filter((r) => r.type === 'CALLS');
-  return { calls, binding: bindings.at(-1), outcome: outcomes.at(-1) };
+  return { calls, bindings, outcomes };
 }
 
 describe('source binding recorded for a free call that narrowing refuses', () => {
   it('blocks the call when every overload needs another argument count', () => {
-    const { calls, binding, outcome } = run([overload(10, 2), overload(20, 3)]);
+    const { calls, bindings, outcomes } = run([overload(10, 2), overload(20, 3)]);
     expect(calls).toHaveLength(0);
-    expect(outcome).toMatchObject({ kind: 'suppressed', reason: 'overload-inapplicable' });
-    expect(binding).toMatchObject({ status: 'blocked', basis: 'overload-inapplicable' });
-    expect(binding?.targetDefIds).toEqual(['def:f@10', 'def:f@20']);
+    expect(outcomes).toEqual([
+      expect.objectContaining({ kind: 'suppressed', reason: 'overload-inapplicable' }),
+    ]);
+    // The pass first records the site as unresolved, then the verdict of narrowing.
+    expect(bindings.slice(1)).toEqual([
+      expect.objectContaining({
+        status: 'blocked',
+        basis: 'overload-inapplicable',
+        targetDefIds: ['def:f@10', 'def:f@20'],
+      }),
+    ]);
   });
 
   it('keeps a tie between applicable overloads ambiguous', () => {
-    const { calls, binding, outcome } = run([overload(10, 1), overload(20, 1)]);
+    const { calls, bindings, outcomes } = run([overload(10, 1), overload(20, 1)]);
     expect(calls).toHaveLength(0);
-    expect(outcome).toMatchObject({ kind: 'suppressed' });
-    expect(binding).toMatchObject({ status: 'ambiguous' });
-    expect(binding?.targetDefIds).toEqual(['def:f@10', 'def:f@20']);
+    expect(outcomes).toEqual([expect.objectContaining({ kind: 'suppressed' })]);
+    expect(bindings.slice(1)).toEqual([
+      expect.objectContaining({
+        status: 'ambiguous',
+        targetDefIds: ['def:f@10', 'def:f@20'],
+      }),
+    ]);
   });
 });
