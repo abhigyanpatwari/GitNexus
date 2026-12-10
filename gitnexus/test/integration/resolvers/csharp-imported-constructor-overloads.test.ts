@@ -153,7 +153,7 @@ describe('C# numeric zero and closed generic constructor ties', () => {
     'Specificity.cs': `using static Lib.Shelf;
 namespace Lib {
     public static class Shelf {
-        public enum E { Zero, Other }
+        public enum E : byte { Zero, Other }
         public class EnumValue {
             public string Tag;
             public EnumValue(E value) { Tag = "enum"; }
@@ -173,6 +173,10 @@ namespace Lib {
 }
 namespace Client {
     public class Examples {
+        public string ExplicitOne() => new EnumValue((E)1).Tag;
+        public string ExplicitLimit() => new EnumValue((E)255).Tag;
+        public string ExplicitOverflow() => new EnumValue((E)256).Tag;
+        public string ExplicitVariable(int x) => new EnumValue((E)x).Tag;
         public string Signed() => new EnumValue(0).Tag;
         public string Unsigned() => new EnumValue(0U).Tag;
         public string Long() => new EnumValue(0L).Tag;
@@ -189,7 +193,14 @@ namespace Client {
 }`,
   });
 
+  it('declines a constant outside the enum underlying range', () => {
+    expect(calls.targetsOf('Method:Specificity.cs:Examples.ExplicitOverflow#0')).toEqual([]);
+  });
+
   it.each([
+    ['ExplicitOne', 0, 'EnumValue.EnumValue#1~E'],
+    ['ExplicitLimit', 0, 'EnumValue.EnumValue#1~E'],
+    ['ExplicitVariable', 1, 'EnumValue.EnumValue#1~E'],
     ['Signed', 0, 'EnumValue.EnumValue#1~E'],
     ['Unsigned', 0, 'EnumValue.EnumValue#1~E'],
     ['Long', 0, 'EnumValue.EnumValue#1~E'],
@@ -303,8 +314,12 @@ namespace Lib {
         public static int @nameof(string arg) => 0;
     }
 }
+namespace Unused {
+    public static class Operators { public static R Select<R>(this int[] input, System.Func<string,R> f) => f("x"); }
+}
 namespace Client {
     public class Shadows {
+        public string Select(int index) => "ordinary";
         private string field = "s";
         public string Deconstruction() { var (field, other) = (1, 2); return new Pick(field).Tag; }
         public string Query() => (from field in new[] { 1 } select new Pick(field)).Single().Tag;

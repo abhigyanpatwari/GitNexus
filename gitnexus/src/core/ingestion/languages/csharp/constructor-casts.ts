@@ -1,5 +1,6 @@
 import type { ReferenceSite } from 'gitnexus-shared';
 import { isCsharpNumericType } from './conversion-rank.js';
+import { integralCast } from './constructor-arguments.js';
 import { csharpSystemKeyword } from './identifiers.js';
 import {
   constructorOperand,
@@ -57,11 +58,28 @@ const reversesImplicitConversion = (
 ): boolean =>
   source.category === 'reference' && standardConversion(target, source, context) === 'applicable';
 
+function explicitEnumCast(from: Operand, to: Operand, source?: Conversion): Match | undefined {
+  const sourceType = from.underlying ?? from;
+  const targetType = to.underlying ?? to;
+  const sourceEnum = sourceType.parts?.[0]?.type === 'Enum';
+  const targetEnum = targetType.parts?.[0]?.type === 'Enum';
+  if (!(sourceEnum || targetEnum) || !numericOrEnum(sourceType) || !numericOrEnum(targetType))
+    return undefined;
+  if (source?.sourceVariable) return 'applicable';
+  const integer = source?.sourceInteger;
+  if (integer === undefined) return 'unknown';
+  const target = targetEnum ? targetType.parts?.[0]?.declaredType : targetType.name;
+  if (!target) return 'unknown';
+  const result = integralCast(target, { type: sourceType.name, constantValue: integer });
+  return result.type ? 'applicable' : 'unknown';
+}
+
 function castMatch(
   from: Operand,
   to: Operand,
   conditional: boolean,
   context: ConversionContext,
+  source?: Conversion,
 ): Match {
   if (from.category === 'unknown' || to.category === 'unknown') return 'unknown';
   if (to.underlying?.category === 'ref-like') return 'inapplicable';
@@ -69,6 +87,10 @@ function castMatch(
   const conditionalMatch = conditional && conditionalValueCast(from, to);
   if (conditionalMatch) return conditionalMatch;
   if (standardConversion(from, to, context) === 'applicable') return 'applicable';
+  if (!conditional) {
+    const enumeration = explicitEnumCast(from, to, source);
+    if (enumeration) return enumeration;
+  }
   if (reversesImplicitConversion(from, to, context)) return 'applicable';
   return impossibleCast(from, to, conditional) ? 'inapplicable' : 'unknown';
 }
@@ -89,9 +111,15 @@ export function castArgument(
       };
   }
   let type = castOperand(source, context);
-  for (const step of conversion.steps) {
+  for (const [index, step] of conversion.steps.entries()) {
     const target = castOperand(step.target, context);
-    const match = castMatch(type, target, step.conditional === true, context);
+    const match = castMatch(
+      type,
+      target,
+      step.conditional === true,
+      context,
+      index === 0 ? conversion : undefined,
+    );
     if (match === 'inapplicable')
       return { type: unknown, invalidReason: 'invalid constructor argument conversion' };
     if (match === 'unknown') return { type: unknown };

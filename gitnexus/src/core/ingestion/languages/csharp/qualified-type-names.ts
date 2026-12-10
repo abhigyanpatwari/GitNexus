@@ -655,7 +655,7 @@ class CsharpConstructorNames {
   readonly sourcesUnknown: boolean;
   private readonly compilations = new Map<Project, Compilation>();
   private readonly files = new Map<string, ParsedFile>();
-  private hasSourceSelect?: boolean;
+  private selectExtensions?: readonly SymbolDefinition[];
   private readonly typeScopes = new Map<string, NameScope>();
   private readonly delegationCycles = new Map<Project, Map<string, boolean>>();
   private readonly operandConstructions = new WeakMap<
@@ -772,7 +772,7 @@ class CsharpConstructorNames {
       const groups = this.visibleImports(scope, query)
         .filter(({ directive }) => directive.importsMembers)
         .map((site) => this.literalImport(site, owner, access));
-      if (groups.some((group) => group === undefined)) return undefined;
+      if (groups.includes(undefined)) return undefined;
       const methods = new Set(groups.flatMap((group) => group ?? []));
       if (methods.size) return [...methods];
     }
@@ -1544,11 +1544,20 @@ class CsharpConstructorNames {
       : undefined;
   }
 
-  private projectionImport(site: DirectiveSite, owner: Project): 'standard' | 'other' | 'unknown' {
+  private projectionImport(
+    site: DirectiveSite,
+    owner: Project,
+    namespaces: Set<string>,
+    staticTypes: Set<string>,
+  ): 'standard' | 'other' | 'unknown' {
     const directive = site.directive;
     if (directive.kind !== 'namespace') return 'other';
     const target = this.directiveTarget(site, owner);
     if (target === null) return 'unknown';
+    if (target) {
+      if (directive.importsMembers) staticTypes.add(target.path);
+      else namespaces.add(target.path);
+    }
     const name = directive.targetRaw.replace(/^global::/u, '');
     if (!directive.importsMembers && name === 'System.Linq' && (target?.path ?? name) === name)
       return 'standard';
@@ -1559,7 +1568,7 @@ class CsharpConstructorNames {
    * Select is in scope and a custom query operator cannot change the selector. */
   private arrayProjection(
     lookup: ConstructorValueLookup,
-    query: Query,
+    query: ValueQuery,
   ): ConstructorArgumentValue | undefined {
     const array = csharpArraySuffix(lookup.inputType ?? '');
     if (
@@ -1569,23 +1578,36 @@ class CsharpConstructorNames {
       this.unknownMembership
     )
       return undefined;
+    // Extension lookup also visits each enclosing namespace of a dotted declaration.
+    const namespaces = new Set(['', 'System.Linq']);
+    for (let ns = query.start.namespace; ns; ns = parentName(ns)) namespaces.add(ns);
+    const staticTypes = new Set<string>();
     let standard = false;
     for (let scope: NameScope | undefined = query.start; scope; scope = scope.parent) {
       for (const site of this.visibleImports(scope, query)) {
-        const source = this.projectionImport(site, query.owner);
+        const source = this.projectionImport(site, query.owner, namespaces, staticTypes);
         if (source === 'unknown') return undefined;
         standard ||= source === 'standard';
       }
     }
     if (!standard) return undefined;
-    this.hasSourceSelect ??= [...this.files.values()].some((file) =>
-      file.localDefs.some(
+    this.selectExtensions ??= [...this.files.values()].flatMap((file) =>
+      file.localDefs.filter(
         (def) =>
           def.type === 'Method' &&
-          canonicalName(def.qualifiedName?.split('.').at(-1) ?? '') === 'Select',
+          canonicalName(def.qualifiedName?.split('.').at(-1) ?? '') === 'Select' &&
+          /^this\s/u.test(def.parameterTypes?.[0] ?? ''),
       ),
     );
-    return this.hasSourceSelect ? undefined : { type: array.element };
+    const competing = this.selectExtensions.some((def) => {
+      const owner = this.typeScopes.get(def.ownerId ?? '');
+      if (!owner) return true;
+      return (
+        (namespaces.has(owner.namespace) || staticTypes.has(owner.path)) &&
+        this.visibleMethod(def, query.owner, query.access)
+      );
+    });
+    return competing ? undefined : { type: array.element };
   }
 
   private argumentValue(

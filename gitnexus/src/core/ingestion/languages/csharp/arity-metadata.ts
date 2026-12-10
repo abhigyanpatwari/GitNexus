@@ -80,7 +80,8 @@ export function computeCsharpArityMetadata(fnNode: SyntaxNode): CsharpArityMetad
     : params.filter((param) => !param.isOptional).length;
 
   return {
-    ...(isMethod && params.length > 0 && { parameterNames: params.map((p) => p.name) }),
+    ...((isMethod || fnNode.type === 'local_function_statement') &&
+      params.length > 0 && { parameterNames: params.map((p) => p.name) }),
     ...(declaredParameterTypes && { declaredParameterTypes }),
     parameterCount,
     requiredParameterCount,

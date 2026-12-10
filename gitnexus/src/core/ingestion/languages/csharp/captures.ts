@@ -180,6 +180,13 @@ function captureConstructionModifiers(
     .map((child) => child.text);
   if (hasRequiredMember(owner)) modifiers.push('required members');
   if (owner.type === 'enum_declaration') {
+    const baseList = owner.namedChildren.find((child) => child.type === 'base_list');
+    const base = baseList?.namedChildren.find((child) => child.type === 'predefined_type');
+    const underlying = baseList ? base?.text : 'int';
+    if (!owner.hasError && underlying && /^(?:s?byte|u?(?:short|int|long))$/u.test(underlying)) {
+      const tag = '@declaration.field-type';
+      grouped[tag] = syntheticCapture(tag, base ?? owner, underlying);
+    }
     const names = owner
       .childForFieldName('body')
       ?.namedChildren.filter((member) => member.type === 'enum_member_declaration')

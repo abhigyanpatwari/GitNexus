@@ -232,6 +232,18 @@ describe('C# constructor call argument evidence', () => {
     });
   });
 
+  it('keeps names in declaration order for a locally declared callable', () => {
+    const local = extractParsedFile(
+      csharpProvider,
+      'class Host { void Run() { int Pick(int first, int second) => first; Pick(second: 2, first: 1); } }',
+      'Local.cs',
+    );
+    expect(
+      local?.localDefs.find((def) => def.type === 'Function' && def.qualifiedName === 'Pick')
+        ?.parameterNames,
+    ).toEqual(['first', 'second']);
+  });
+
   it('retains the variadic primary signature alongside the explicit overload', () => {
     const ctors = parsed.localDefs.filter(
       (def) => def.type === 'Constructor' && def.qualifiedName === 'Packet',

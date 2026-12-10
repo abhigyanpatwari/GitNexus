@@ -189,6 +189,10 @@ export interface ReferenceSite {
     /** Ordered conversions whose validity depends on declarations at the call site. */
     readonly conversion?: {
       readonly source: string;
+      /** Value of an integral constant before the first conversion. */
+      readonly sourceInteger?: string;
+      /** The original operand reads storage at runtime. */
+      readonly sourceVariable?: true;
       /** Source construction that must bind before its value has this type. */
       readonly sourceCall?: SourcePosition;
       readonly steps: readonly { readonly target: string; readonly conditional?: true }[];

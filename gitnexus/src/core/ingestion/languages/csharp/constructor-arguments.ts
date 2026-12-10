@@ -133,7 +133,7 @@ const integralBits = new Map([
 const signedTypes = new Set(['sbyte', 'short', 'int', 'long', 'nint']);
 const realTypes = new Set(['float', 'double', 'decimal']);
 
-function integralCast(target: string, value: ExpressionType, wrap = false): ExpressionType {
+export function integralCast(target: string, value: ExpressionType, wrap = false): ExpressionType {
   const bits = integralBits.get(target);
   if (!bits || !integralBits.has(value.type)) return unknown;
   if (value.constantValue === undefined) {
@@ -981,6 +981,8 @@ export class CsharpConstructorArguments {
       requiredBuiltin: value.requiredBuiltin,
       conversion: {
         source: original?.source ?? value.type,
+        sourceInteger: original ? original.sourceInteger : value.constantValue,
+        sourceVariable: original ? original.sourceVariable : value.variable ? true : undefined,
         sourceCall: original?.sourceCall ?? value.sourceCall,
         steps: [...(original?.steps ?? []), { target, ...(conditional && { conditional: true }) }],
       },
