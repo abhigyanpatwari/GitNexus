@@ -248,29 +248,34 @@ function bindingSpellings(parsed: ParsedFile): Map<string, string | null> {
   return names;
 }
 
+/** The constants one top-level statement declares: an enum, or the declarators of a `const`. */
+function statementDeclarations(
+  statement: Node,
+  spellings: ReadonlyMap<string, string | null>,
+  lexical: LexicalBindings,
+): Declaration[] {
+  const exported = statement.type === 'export_statement';
+  const declaration = exported ? statement.childForFieldName('declaration') : statement;
+  if (declaration?.type === 'enum_declaration') {
+    // An exported enum can be changed by the modules that import it, like an exported table.
+    const entry = exported ? null : enumDeclarationOf(declaration, spellings, lexical);
+    return entry ? [entry] : [];
+  }
+  if (declaration?.type !== 'lexical_declaration' || declaration.child(0)?.type !== 'const')
+    return [];
+  return declaration.namedChildren
+    .map((declarator) => declarationOf(declarator, exported, spellings, lexical))
+    .filter((entry) => entry !== null);
+}
+
 function moduleDeclarations(
   root: Node,
   spellings: ReadonlyMap<string, string | null>,
   lexical: LexicalBindings,
 ): Declaration[] {
-  const declarations: Declaration[] = [];
-  for (const statement of root.namedChildren) {
-    const exported = statement.type === 'export_statement';
-    const declaration = exported ? statement.childForFieldName('declaration') : statement;
-    if (declaration?.type === 'enum_declaration') {
-      // An exported enum can be changed by the modules that import it, like an exported table.
-      const entry = exported ? null : enumDeclarationOf(declaration, spellings, lexical);
-      if (entry) declarations.push(entry);
-      continue;
-    }
-    if (declaration?.type !== 'lexical_declaration' || declaration.child(0)?.type !== 'const')
-      continue;
-    for (const declarator of declaration.namedChildren) {
-      const entry = declarationOf(declarator, exported, spellings, lexical);
-      if (entry) declarations.push(entry);
-    }
-  }
-  return declarations;
+  return root.namedChildren.flatMap((statement) =>
+    statementDeclarations(statement, spellings, lexical),
+  );
 }
 
 /** A table stays private only while all references read known string leaves. */
