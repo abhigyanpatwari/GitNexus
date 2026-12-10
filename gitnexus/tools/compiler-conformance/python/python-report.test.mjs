@@ -377,6 +377,49 @@ test('multiline method instructions map to full AST ranges, including nested con
   );
 });
 
+test('multiline Unicode method calls match the graph with non-ASCII text before the attribute', async () => {
+  const dir = writeFixture(`class Boîte:
+    def sávé(self, value): return value
+
+def choose(label, obj: Boîte) -> Boîte: return obj
+
+def simple(obj: Boîte):
+    return (obj
+            .sávé("ok"))
+
+def prefixed(obj: Boîte):
+    return (choose(
+        "🚀é", obj).sávé("β"))
+
+def run():
+    obj = Boîte()
+    assert simple(obj) == "ok"
+    assert prefixed(obj) == "β"
+`);
+  const reference = runCPythonReport(dir, 'from sample import run; run()');
+  assert.deepEqual(
+    reference.sites
+      .filter((site) => site.target === 'sample.py#2:4')
+      .map((site) => [site.start, site.end]),
+    [
+      ['7:12', '8:23'],
+      ['11:12', '12:29'],
+    ],
+  );
+  const { runPythonPipeline } = await import('./free-call-bindings.mjs');
+  const pipeline = await runPythonPipeline(dir, () => {}, { skipGraphPhases: true });
+  comparePythonReports(reference, pythonProductReport(reference, pipeline));
+});
+
+test('the instruction cache is scoped to the source file lifetime', () => {
+  const checks = fileURLToPath(new URL('./test_python_source.py', import.meta.url));
+  const result = spawnSync(pythonBin, ['-E', '-S', '-B', checks], {
+    encoding: 'utf8',
+    timeout: 30000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('decorator factory and application get separate ranges despite sharing bytecode positions', () => {
   const ref = runReport(
     'def factory():\n    def apply(fn): return fn\n    return apply\n@factory()\ndef run(): pass',

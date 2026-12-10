@@ -5,7 +5,6 @@ import dis
 import io
 import tokenize
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 
 
@@ -57,6 +56,7 @@ class SourceFile(ast.NodeVisitor):
         self.sites = {}
         self.operands = []
         self.calls = {}
+        self._calls_by_code = {}
         self.lookups = {}
         self.super_calls = {}
         self.context_expressions = set()
@@ -147,8 +147,9 @@ class SourceFile(ast.NodeVisitor):
 
     def _method_positions(self, func, node, site):
         if func.end_lineno != node.lineno:
-            # Optimized multiline method CALL starts at the last attribute,
-            # using its Unicode length even though AST columns count UTF-8 bytes.
+            # CPython 3.13 positions this optimized CALL by subtracting the
+            # normalized attribute's code-point count from its UTF-8 end column.
+            # This is an instruction lookup key. The reported span comes from the full AST call.
             shifted = (func.end_lineno, node.end_lineno,
                        func.end_col_offset - len(func.attr), node.end_col_offset)
             self.calls[shifted] = site
@@ -184,8 +185,10 @@ class SourceFile(ast.NodeVisitor):
             seen.add(pos)
         return self.calls.get(pos)
 
-    @cache
     def calls_by_offset(self, code):
+        cached = self._calls_by_code.get(code)
+        if cached is not None:
+            return cached
         mapped = {}
         seen_decorators = set()
         instructions = list(dis.get_instructions(code))
@@ -204,6 +207,7 @@ class SourceFile(ast.NodeVisitor):
                 mapped[instruction.offset] = self.decorator_or_call(pos, seen_decorators)
             elif instruction.positions in self.implicit:
                 mapped[instruction.offset] = None
+        self._calls_by_code[code] = mapped
         return mapped
 
 
