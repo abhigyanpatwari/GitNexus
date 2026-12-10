@@ -56,6 +56,20 @@ function hasSpecialMethodClause(node: SyntaxNode, clauseType: string): boolean {
 }
 
 /**
+ * A member declared with a deleted initializer. tree-sitter-cpp puts `= delete`
+ * of a member template, or of a conversion function, under the declaration
+ * as a `delete_expression`, directly or as the value of an `init_declarator`.
+ */
+function hasDeletedInitializer(node: SyntaxNode): boolean {
+  return node.namedChildren.some(
+    (child) =>
+      child.type === 'delete_expression' ||
+      (child.type === 'init_declarator' &&
+        child.childForFieldName('value')?.type === 'delete_expression'),
+  );
+}
+
+/**
  * Extract method name from a function_declarator.
  * The name is the `declarator` field of the function_declarator — typically a
  * field_identifier, but can be a destructor_name (~ClassName) or operator name.
@@ -348,10 +362,7 @@ export const cppMethodConfig: MethodExtractionConfig = {
   },
 
   isDeleted(node) {
-    return (
-      hasSpecialMethodClause(node, 'delete_method_clause') ||
-      hasSpecialMethodClause(node, 'delete_expression')
-    );
+    return hasSpecialMethodClause(node, 'delete_method_clause') || hasDeletedInitializer(node);
   },
 };
 
