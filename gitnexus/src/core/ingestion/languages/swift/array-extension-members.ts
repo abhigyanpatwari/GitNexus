@@ -1,4 +1,4 @@
-import type { ParsedFile, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { findReceiverTypeBinding } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -7,6 +7,7 @@ import { swiftArrayHeadDeclaredIn } from './array-identity.js';
 import { swiftArraySpelling } from './array-spelling.js';
 import { swiftConditionalLines } from './conditional-directive-preprocess.js';
 import { swiftDeclaredAccess } from './declared-access.js';
+import { swiftExtensionOwnerReader } from './target-siblings.js';
 import { swiftModuleKeysOf, swiftModuleSpecOf } from './target-grouping.js';
 import type { SwiftCaptureSideChannel } from './name-facts.js';
 
@@ -53,7 +54,6 @@ function extensionMethod(
     access,
     plain:
       unconstrained &&
-      access !== 'private' &&
       !needsContext(fn) &&
       !fn.namedChildren.some((child) => child.type === 'parameter'),
   };
@@ -67,7 +67,9 @@ export function swiftArrayExtensionMethods(root: SyntaxNode): ExtensionMethod[] 
     const owner = ext.childForFieldName('name')?.text.split('.').map(canonicalName).join('.');
     if (owner !== 'Array' && owner !== 'Swift.Array') continue;
     const head = owner === 'Array' ? 'Array' : 'Swift';
-    const defaultAccess = swiftDeclaredAccess(ext);
+    const extensionAccess = swiftDeclaredAccess(ext);
+    // In a private extension an unmodified member has file-level access.
+    const defaultAccess = extensionAccess === 'private' ? 'fileprivate' : extensionAccess;
     const unconstrained = !needsContext(ext);
     for (const fn of ext.childForFieldName('body')?.namedChildren ?? []) {
       if (fn.type === 'function_declaration')
@@ -85,7 +87,7 @@ interface Candidate {
 
 const lookupByIndex = new WeakMap<
   ScopeResolutionIndexes,
-  (name: string, from: string) => SymbolDefinition | undefined
+  (name: string, from: string, scope: ScopeId) => SymbolDefinition | undefined
 >();
 
 function methodCandidates(file: ParsedFile, source: string, config: unknown): Candidate[] {
@@ -117,8 +119,10 @@ function visibleMethod(
   from: ParsedFile,
   own: ReadonlySet<string>,
   config: unknown,
+  withinArray: boolean,
 ): boolean {
-  if (candidate.definition.filePath === from.filePath) return true;
+  if (candidate.definition.filePath === from.filePath)
+    return candidate.method.access !== 'private' || withinArray;
   if (candidate.method.access === 'private') return false;
   if (candidate.method.access === 'fileprivate') return false;
   if (candidate.modules.some((key) => own.has(key))) return true;
@@ -152,12 +156,32 @@ export function prepareSwiftArrayExtensionMethods(
     group.push(candidate);
     byName.set(key, group);
   }
-  lookupByIndex.set(indexes, (name, from) => {
+  const arrayScopes = new Set<ScopeId>();
+  const privateFiles = new Set(
+    candidates.filter((c) => c.method.access === 'private').map((c) => c.definition.filePath),
+  );
+  for (const path of privateFiles) {
+    const file = sources.get(path)!;
+    const ownerOf = swiftExtensionOwnerReader(ctx.fileContents.get(path) ?? '');
+    for (const scope of file.scopes) {
+      if (scope.kind !== 'Class' || scope.parent !== file.moduleScope) continue;
+      const owner = ownerOf(scope);
+      if ((owner === 'Array' || owner === 'Swift.Array') && !declaredIn(file, owner.split('.')[0]))
+        arrayScopes.add(scope.id);
+    }
+  }
+  lookupByIndex.set(indexes, (name, from, scope) => {
     const file = sources.get(from);
     const group = byName.get(name);
     if (!file || !group) return undefined;
     const own = new Set(swiftModuleKeysOf(from, ctx.resolutionConfig));
-    const visible = group.filter((c) => visibleMethod(c, file, own, ctx.resolutionConfig));
+    const withinArray =
+      privateFiles.has(from) &&
+      (arrayScopes.has(scope) ||
+        indexes.scopeTree.getAncestors(scope).some((id) => arrayScopes.has(id)));
+    const visible = group.filter((c) =>
+      visibleMethod(c, file, own, ctx.resolutionConfig, withinArray),
+    );
     return visible.length === 1 && visible[0].method.plain ? visible[0].definition : undefined;
   });
 }
@@ -174,5 +198,5 @@ export function swiftExternalArrayMember(
   });
   const array = swiftArraySpelling(binding?.declaredSpelling ?? binding?.rawName ?? '');
   const from = indexes.scopeTree.getScope(site.inScope)?.filePath;
-  return array && !array.optional && from ? lookup(site.name, from) : undefined;
+  return array && !array.optional && from ? lookup(site.name, from, site.inScope) : undefined;
 }

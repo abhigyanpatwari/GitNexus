@@ -1699,6 +1699,34 @@ print(use(Table(), [Guest()]).joined(separator: ","))
   },
   {
     language: SupportedLanguages.Swift,
+    files: {
+      'main.swift': `extension Array { private func marker() -> String { "private" } }
+extension Swift.Array { func sibling(_ xs: [Int]) -> String { xs.marker() } }
+func outside(_ xs: [Int]) -> String { xs.marker() }
+private extension Array { func defaultMarker() -> String { "file" } }
+func fileUse(_ xs: [Int]) -> String { xs.defaultMarker() }
+`,
+    },
+    rows: [
+      {
+        language: 'swift',
+        source: 'sibling',
+        member: 'marker',
+        targets: ['Function:main.swift:Array.marker#0'],
+        drops: [],
+      },
+      { language: 'swift', source: 'outside', member: 'marker', targets: [], drops: [] },
+      {
+        language: 'swift',
+        source: 'fileUse',
+        member: 'defaultMarker',
+        targets: ['Function:main.swift:Array.defaultMarker#0'],
+        drops: [],
+      },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
     // Swift 6.4.3 prints Array.marker: `#if false` removes the other file's `Array`.
     files: {
       'inactive.swift': `#if false

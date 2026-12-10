@@ -361,7 +361,7 @@
   },
   "swift-property-wrappers/modules-project/Sources/Feature/Scoped.swift": {
     "captureGroups": 9,
-    "digest": "79fc6aed693f26e4e56facb8d75f6b4c32eeaefd0691c0f73be8782c41d6f880"
+    "digest": "8a7dffcf39101ae4205e8919f1b3fe4cc6aa274971b478c281bd3c41e4843fe2"
   },
   "swift-property-wrappers/modules-project/Sources/Support/Models.swift": {
     "captureGroups": 8,
@@ -377,11 +377,11 @@
   },
   "swift-property-wrappers/operands/Bad.swift": {
     "captureGroups": 116,
-    "digest": "287ad0bb86528990baf0940c165497eb3e3b54ac99d5e968b9bd560993baace1"
+    "digest": "629706e936fe4129c84f0f07489f50268d306871604dc13f3e4e5d1f19e8ceab"
   },
   "swift-property-wrappers/operands/Collection.swift": {
     "captureGroups": 17,
-    "digest": "4dc428e54f7c450e5f4ed0f7ec3c15f2ebe2cbd24c6ac7064a5e17f0050b88c2"
+    "digest": "ea07cd75732b57731851c7ebb44e8ed9a838e46278aa63c01f6e0fd3d1f66424"
   },
   "swift-property-wrappers/operands/EscapedImport.swift": {
     "captureGroups": 8,
@@ -389,7 +389,7 @@
   },
   "swift-property-wrappers/operands/Good.swift": {
     "captureGroups": 66,
-    "digest": "9be9c973f61ddee9ad82c28d71c7606c8616a8ef6aa9dbd6fba8a29f238461b8"
+    "digest": "7502e749193560ced01607cd12f56e9192aac108288cf7549ddde92c244699b4"
   },
   "swift-property-wrappers/operands/Models.swift": {
     "captureGroups": 33,

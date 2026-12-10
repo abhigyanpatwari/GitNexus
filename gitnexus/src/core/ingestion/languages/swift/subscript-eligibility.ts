@@ -95,6 +95,8 @@ export function prepareSwiftSubscriptChecks(
   const shadowedOperands = new Set<string>();
   const memberScopes = new Map<string, ScopeId>();
   const localTypeScopes = new Map<string, ScopeId>();
+  const declaringScopes = new Map<string, ScopeId>();
+  const extensionOwners = new Map<ScopeId, string>();
   const nominalAccess = new Map<string, string>();
   const typeParameters = new Map<string, Range[]>();
   const signatures = new Map<string, SwiftIndexSignature>();
@@ -109,7 +111,9 @@ export function prepareSwiftSubscriptChecks(
               .find((id) => LOCAL_SCOPES.has(indexes.scopeTree.getScope(id)?.kind ?? ''));
       for (const def of scope.ownedDefs) {
         if (def.qualifiedName?.endsWith('.subscript')) memberScopes.set(def.nodeId, scope.id);
-        if (local && isClassLike(def.type)) localTypeScopes.set(def.nodeId, local);
+        if (!isClassLike(def.type)) continue;
+        if (scope.parent) declaringScopes.set(def.nodeId, scope.parent);
+        if (local) localTypeScopes.set(def.nodeId, local);
       }
     }
   }
@@ -135,10 +139,12 @@ export function prepareSwiftSubscriptChecks(
     for (const scope of parsed.scopes) {
       if (scope.kind !== 'Class') continue;
       const addsConformance = inherits.has(scope.id);
-      if (!addsConformance && !scope.ownedDefs.some((d) => d.qualifiedName?.endsWith('.subscript')))
-        continue;
+      if (scope.ownedDefs.some((d) => isClassLike(d.type))) continue;
       const written = extendedType(scope);
       if (written === undefined) continue;
+      extensionOwners.set(scope.id, written);
+      if (!addsConformance && !scope.ownedDefs.some((d) => d.qualifiedName?.endsWith('.subscript')))
+        continue;
       const tail = written.slice(written.lastIndexOf('.') + 1);
       if (addsConformance || aliases.has(tail)) incompleteOwners.add(tail);
     }
@@ -194,8 +200,48 @@ export function prepareSwiftSubscriptChecks(
     );
   }
 
-  function nominalAccessible(target: SymbolDefinition, parsed: ParsedFile): boolean {
-    if (target.filePath === parsed.filePath) return true;
+  function localOwner(id: ScopeId): string | undefined {
+    const scope = indexes.scopeTree.getScope(id);
+    if (scope?.kind !== 'Class') return undefined;
+    const owner = scope.ownedDefs.find((d) => isClassLike(d.type));
+    if (owner) return owner.nodeId;
+    const written = extensionOwners.get(id);
+    return written && scope.parent
+      ? findClassBindingInScope(scope.parent, written, indexes, undefined, {
+          purpose: 'type',
+          uniqueQualifiedNameFallback: false,
+        })?.nodeId
+      : undefined;
+  }
+
+  function sameFileTypeVisible(
+    target: SymbolDefinition,
+    parsed: ParsedFile,
+    useScope: ScopeId,
+  ): boolean {
+    const ancestry = [useScope, ...indexes.scopeTree.getAncestors(useScope)];
+    let nominal: SymbolDefinition | undefined = target;
+    while (nominal) {
+      const parent = declaringScopes.get(nominal.nodeId);
+      if (!parent || parent === parsed.moduleScope) return true;
+      const at = nominal.declarationRange;
+      const access = nominalAccess.get(`${parsed.filePath}:${at?.startLine}:${at?.startCol}`);
+      if (access === 'private' && !ancestry.includes(parent)) {
+        const owner = localOwner(parent);
+        if (!owner || !ancestry.some((scope) => localOwner(scope) === owner)) return false;
+      }
+      const enclosing = localOwner(parent);
+      nominal = enclosing ? indexes.defs.get(enclosing) : undefined;
+    }
+    return true;
+  }
+
+  function nominalAccessible(
+    target: SymbolDefinition,
+    parsed: ParsedFile,
+    scope: ScopeId,
+  ): boolean {
+    if (target.filePath === parsed.filePath) return sameFileTypeVisible(target, parsed, scope);
     if (!typeVisible(parsed, target)) return false;
     const targetKeys = swiftModuleKeysOf(target.filePath, ctx.resolutionConfig);
     const ownKeys = new Set(swiftModuleKeysOf(parsed.filePath, ctx.resolutionConfig));
@@ -236,7 +282,7 @@ export function prepareSwiftSubscriptChecks(
     const local = localTypeScopes.get(target.nodeId);
     if (local && scope !== local && !indexes.scopeTree.getAncestors(scope).includes(local))
       return false;
-    return nominalAccessible(target, parsed);
+    return nominalAccessible(target, parsed, scope);
   }
   const resultSpellings = new Map<string, string | undefined>();
   function writtenResult(

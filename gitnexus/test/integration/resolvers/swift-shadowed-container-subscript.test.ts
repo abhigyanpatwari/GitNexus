@@ -107,6 +107,15 @@ func check(_ table: Table) { table[0].save() }`,
     ],
   },
   {
+    name: 'private nested result outside its declaring type in the same file',
+    files: {
+      'main.swift': `struct Vault { private struct Product { func save() {} } }
+struct Table { fileprivate subscript(_ i: Int) -> Vault.Product { fatalError() } }
+func exposed(_ table: Table) { table[0].save() }`,
+    },
+    rows: [compilerRejects('exposed', 3, 'swiftc rejects the private return type outside Vault')],
+  },
+  {
     name: 'fileprivate return types in their own declaring files',
     files: Object.fromEntries(
       ['A', 'B'].map((name) => [
