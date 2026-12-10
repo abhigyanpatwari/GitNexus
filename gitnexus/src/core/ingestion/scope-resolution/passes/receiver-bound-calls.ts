@@ -1978,6 +1978,9 @@ function emitReceiverBoundCallsInPass(
         },
       };
     };
+    const methodResultAt = inferredMethodResultsForFile(scopes, parsed);
+    const nestedMethodResult = (site: ReferenceSite) =>
+      site.nameRange && methodResultAt?.(site.inScope, site.atRange, site.nameRange);
     const fileNamespaces = namespaceContext();
     const methodResultProof = inferredMethodResultsForFile(scopes, parsed);
     const resultForReceiver = (site: ReferenceSite) =>
@@ -2538,6 +2541,7 @@ function emitReceiverBoundCallsInPass(
             indexOperandPosition: site.atRange,
             indexOperandCheck,
             // A receiver that is not a producer call may read a bound method's inferred result.
+            invokedMethodResult: producer === undefined ? nestedMethodResult(site) : undefined,
             inferBoundMethodResults: producer === undefined ? resultForReceiver(site) : undefined,
           },
           validate: provider.indexValidationElementType,
