@@ -116,9 +116,10 @@ import {
   barrierControllerPoint,
   buildBarrierGuardIndex,
   isBarrierGuarded,
-  memberPropertiesAtArg,
   memberPropertyAssignedOnValidatedPath,
+  sinkBarrierArgMatch,
   subjectBindingAssignedOnValidatedPath,
+  subjectMutatedThroughOtherChannels,
   type BarrierGuardOptions,
 } from './barrier-guards.js';
 import { alphabetSupportsSink } from './barrier-alphabet.js';
@@ -632,6 +633,18 @@ export function computeTaintFlows(
       subjectBindingAssignedOnValidatedPath(cfg, barrierIndex, controller, sinkPoint, sinkSiteIndex)
     )
       return false;
+    if (
+      sinkSiteIndex !== undefined &&
+      subjectMutatedThroughOtherChannels(
+        cfg,
+        barrierIndex,
+        controller,
+        sinkPoint,
+        sinkSiteIndex,
+        defUse,
+      )
+    )
+      return false;
     // Record only the suppressed sink kind — not KIND_ORDER (validators are
     // not kind-blind sanitizers of every sink class).
     recordKill(barrierControllerPoint(cfg, controller), sinkPoint, bindingIdx, [kind]);
@@ -1022,16 +1035,14 @@ export function computeTaintFlows(
               // Dedup BEFORE chainHops: already-recorded identities discard
               // their hop chain anyway (first write wins), so skip the walk.
               if (findingsByIdentity.has(findingKey(kind, t.source, sinkOcc))) continue;
-              // Under-kill: any member read in this argument (`b` and `b.prop`
-              // share one argument entry, so a `b.prop` check cannot prove a
-              // bare `b` beside it), or any transform path in this argument
-              // (unmodeled call or kind-partial sanitizer — direct +
-              // wrap(host) / escape(host) must not let the direct win).
-              const sinkProps = memberPropertiesAtArg(ctx.sites, siteIndex, argPos);
-              if (!paths.some(pathMayTransform) && sinkProps.length === 0) {
-                if (suppressedByBarrier(b, ctx.point, kind, t.point, undefined, siteIndex))
-                  continue;
-              }
+              // A new read through a tainted local may invoke an accessor. Only
+              // a captured binding carries the value the validator actually saw.
+              if (
+                !paths.some(pathMayTransform) &&
+                sinkBarrierArgMatch(ctx.sites, siteIndex, argPos, b).kind === 'plain' &&
+                suppressedByBarrier(b, ctx.point, kind, t.point, undefined, siteIndex)
+              )
+                continue;
               const chain = chainHops(key);
               chain.hops.push({
                 bindingIdx: b,
