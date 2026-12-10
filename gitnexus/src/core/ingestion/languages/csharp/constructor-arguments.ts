@@ -259,9 +259,11 @@ export function inferArgType(argNode: SyntaxNode): string {
 function simpleArgumentType(expr: SyntaxNode): string {
   switch (expr.type) {
     case 'integer_literal':
-      return 'int';
+      return integerLiteralType(expr.text).type;
     case 'real_literal':
-      return 'double';
+      return realLiteralEvidence(expr.text).type;
+    case 'prefix_unary_expression':
+      return signedLiteral(expr).type;
     case 'string_literal':
     case 'verbatim_string_literal':
     case 'interpolated_string_expression':
