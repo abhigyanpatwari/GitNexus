@@ -18,6 +18,7 @@ import {
   captureDeferredSources,
   copySnapshotFile,
   deferredSnapshotPath,
+  deferredSnapshotSourcePath,
 } from '../../storage/deferred-embedding-snapshot.js';
 import { reclaimAnalysisArtifacts } from '../../storage/analysis-artifact-cleanup.js';
 import { assertLbugPublicationReady } from '../lbug/publication.js';
@@ -73,7 +74,7 @@ export async function syncDeferredVectors(
         await retainSharedVectorArtifact(slot, snapshot, meta.vectorGeneration);
       privateMeta = {
         ...meta,
-        repoPath: path.join(snapshot, 'source'),
+        repoPath: deferredSnapshotSourcePath(snapshot, generation),
         storagePath: snapshot,
         graphPath: 'lbug',
         embeddingJob: undefined,

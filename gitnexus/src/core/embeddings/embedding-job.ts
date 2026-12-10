@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import type { RepoMeta } from '../../storage/repo-meta.js';
+import { deferredSnapshotSourcePath } from '../../storage/deferred-embedding-snapshot.js';
 import {
   createEmbeddingJobDirectories,
   embeddingJobDirectory,
@@ -564,7 +565,7 @@ export async function runPublishedEmbeddingJob(
       sourceContext: {
         repoPath:
           metadata.embeddingDeferred && metadata.deferredVectorIdentity
-            ? path.join(root, 'embedding-snapshot.' + graph.id, 'source')
+            ? deferredSnapshotSourcePath(root, graph.id)
             : metadata.repoPath,
         fileHashes: metadata.fileHashes,
         contentRetention: contentRetentionFromMeta(metadata),

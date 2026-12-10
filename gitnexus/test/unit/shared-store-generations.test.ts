@@ -31,7 +31,20 @@ import {
 import { reclaimAnalysisArtifacts } from '../../src/storage/analysis-artifact-cleanup.js';
 import { writeEmbeddingJobRecord } from '../../src/storage/embedding-job.js';
 import { pinDeferredVector } from '../../src/storage/deferred-vector-readers.js';
-import { removeIdleBranchDirectory } from '../../src/storage/deferred-embedding-snapshot.js';
+import {
+  deferredSnapshotPath,
+  deferredSnapshotSourcePath,
+  removeIdleBranchDirectory,
+} from '../../src/storage/deferred-embedding-snapshot.js';
+
+it('resolves captured sources from either the online slot or the snapshot itself', () => {
+  const slot = path.resolve('store/checkouts/owner');
+  const generation = 'a'.repeat(32);
+  const snapshot = deferredSnapshotPath(slot, generation);
+  const source = path.join(snapshot, 'source');
+  expect(deferredSnapshotSourcePath(slot, generation)).toBe(source);
+  expect(deferredSnapshotSourcePath(snapshot, generation)).toBe(source);
+});
 
 it('reports named slot-local generations as private and commit graphs as shared', () => {
   const slot = path.resolve('store/checkouts/owner');

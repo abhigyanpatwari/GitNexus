@@ -28,6 +28,14 @@ export function deferredSnapshotPath(slot: string, generation: string): string {
   return path.join(slot, PREFIX + generation);
 }
 
+/** The embedding worker can receive either the online slot or its existing snapshot. */
+export function deferredSnapshotSourcePath(directory: string, generation: string): string {
+  const root = path.resolve(directory);
+  const snapshot = deferredSnapshotPath(path.dirname(root), generation);
+  if (path.relative(root, snapshot) === '') return path.join(root, 'source');
+  return path.join(deferredSnapshotPath(root, generation), 'source');
+}
+
 async function copyVerifiedSource(
   original: string,
   target: string,
