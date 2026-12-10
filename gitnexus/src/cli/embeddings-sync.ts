@@ -84,8 +84,14 @@ export const embeddingsSyncCommand = async (
     // Sync writes the published graph and cannot recover a staged generation.
     // Reject even malformed receipts before sweeping staging files or writing.
     const initial = await loadMeta(metaDir);
-    if (options.branch && initial && initial.branch !== options.branch)
-      throw new Error('Requested branch does not own this index slot');
+    if (options.branch && initial && initial.branch !== options.branch) {
+      // The resolver intentionally selects the flat slot for an unstamped
+      // legacy index. Sync its existing graph without claiming a new owner;
+      // a named branch directory or restamped flat slot must still match.
+      const unownedFlat =
+        placement.branch === undefined && (initial.branch === undefined || initial.branch === '');
+      if (!unownedFlat) throw new Error('Requested branch does not own this index slot');
+    }
     if (options.generation !== undefined)
       requireGraphGeneration(options.generation, initial?.graphGeneration?.id);
     const recoveryCheckpoint = initial?.embeddingCheckpoint;

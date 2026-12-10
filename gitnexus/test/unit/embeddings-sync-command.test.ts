@@ -14,6 +14,7 @@ const {
   ensurePrivateSharedGraphMock,
   releaseMock,
   getStoragePathsMock,
+  resolveBranchPlacementMock,
   loadMetaMock,
   saveMetaMock,
   initLbugMock,
@@ -33,6 +34,7 @@ const {
   ensurePrivateSharedGraphMock: vi.fn(),
   releaseMock: vi.fn(),
   getStoragePathsMock: vi.fn(),
+  resolveBranchPlacementMock: vi.fn(),
   loadMetaMock: vi.fn(),
   saveMetaMock: vi.fn(),
   initLbugMock: vi.fn(),
@@ -64,6 +66,7 @@ vi.mock('../../src/storage/index-lock.js', async (importOriginal) => ({
 
 vi.mock('../../src/storage/repo-manager.js', () => ({
   getStoragePaths: (...args: unknown[]) => getStoragePathsMock(...args),
+  resolveBranchPlacement: (...args: unknown[]) => resolveBranchPlacementMock(...args),
   loadMeta: (...args: unknown[]) => loadMetaMock(...args),
   saveMeta: (...args: unknown[]) => saveMetaMock(...args),
 }));
@@ -181,6 +184,7 @@ describe('embeddingsSyncCommand writer safety (#3065)', () => {
     ensurePrivateSharedGraphMock.mockReset().mockResolvedValue(true);
     releaseMock.mockReset();
     getStoragePathsMock.mockReset();
+    resolveBranchPlacementMock.mockReset().mockResolvedValue({});
     loadMetaMock.mockReset().mockResolvedValue({ ...BASE_META });
     saveMetaMock.mockReset().mockResolvedValue(undefined);
     initLbugMock.mockReset().mockResolvedValue(undefined);
@@ -222,6 +226,59 @@ describe('embeddingsSyncCommand writer safety (#3065)', () => {
     expect(getStoragePathsMock).not.toHaveBeenCalled();
     expect(acquireIndexLockMock).not.toHaveBeenCalled();
     expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, ''])(
+    'syncs a selected flat legacy index with an unstamped branch (%s)',
+    async (owner) => {
+      const { dir, lbugPath } = await store();
+      loadMetaMock.mockResolvedValue({ ...BASE_META, branch: owner });
+      const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
+      await embeddingsSyncCommand('/tmp/emb-sync-repo', { branch: 'main' });
+      expect(resolveBranchPlacementMock).toHaveBeenCalledWith('/tmp/emb-sync-repo', 'main');
+      expect(getStoragePathsMock).toHaveBeenCalledWith('/tmp/emb-sync-repo', undefined);
+      expect(acquireIndexLockMock).toHaveBeenCalledWith(dir, { sweep: false });
+      expect(runAnalysisEmbeddingPhaseMock).toHaveBeenCalledWith(
+        expect.objectContaining({ graphPath: lbugPath }),
+      );
+      expect(saveMetaMock).not.toHaveBeenCalled();
+      expect(releaseMock).toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { placement: {}, owner: 'other' },
+    { placement: { branch: 'main' }, owner: undefined },
+    { placement: { branch: 'main' }, owner: 'other' },
+  ])(
+    'rejects mismatched or unverified branch ownership after locking: %o',
+    async ({ placement, owner }) => {
+      const { dir } = await store();
+      resolveBranchPlacementMock.mockResolvedValue(placement);
+      loadMetaMock.mockResolvedValue({ ...BASE_META, branch: owner });
+      const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
+      await expect(embeddingsSyncCommand('/tmp/emb-sync-repo', { branch: 'main' })).rejects.toThrow(
+        'Requested branch does not own this index slot',
+      );
+      expect(acquireIndexLockMock).toHaveBeenCalledWith(dir, { sweep: false });
+      expect(ensurePrivateSharedGraphMock).not.toHaveBeenCalled();
+      expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+      expect(releaseMock).toHaveBeenCalled();
+    },
+  );
+
+  it('still enforces a generation pin on an unowned flat index', async () => {
+    await store();
+    const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
+    await expect(
+      embeddingsSyncCommand('/tmp/emb-sync-repo', {
+        branch: 'main',
+        generation: 'a'.repeat(32),
+      }),
+    ).rejects.toThrow('superseded by unpublished graph');
+    expect(ensurePrivateSharedGraphMock).not.toHaveBeenCalled();
+    expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+    expect(releaseMock).toHaveBeenCalled();
   });
 
   it('accounts for the running process heap when sync cannot respawn', async () => {
