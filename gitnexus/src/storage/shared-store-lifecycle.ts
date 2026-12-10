@@ -148,20 +148,23 @@ async function directoryHasRetainedAnalysis(directory: string): Promise<boolean>
 
 /** The writer releases its lock before an exit-only supervisor reacquires it.
  * Its durable intent still owns the files throughout that gap and a restart.
- * A malformed receipt is retained evidence, never permission to delete it. */
-async function hasRetainedAnalysis(slot: string): Promise<boolean> {
+ * A malformed receipt is retained evidence, never permission to delete it.
+ * Undefined means the member has already disappeared during inspection. */
+async function hasRetainedAnalysis(slot: string): Promise<boolean | undefined> {
   for (const directory of await memberMetadataDirectories(slot)) {
     try {
       if (await directoryHasRetainedAnalysis(directory)) return true;
     } catch (error) {
-      // Branch cleanup may remove an enumerated slot before we inspect it.
+      // Another cleanup may remove an enumerated directory before inspection.
       // Missing evidence within a still-present slot must still abort collection.
-      if (directory === slot || !isMissingFilesystemError(error)) throw error;
+      if (!isMissingFilesystemError(error)) throw error;
       const disappeared = await fs.lstat(directory).then(
         () => false,
         (err: NodeJS.ErrnoException) => err.code === 'ENOENT',
       );
       if (!disappeared) throw error;
+      // Do not enqueue a removed member: acquiring its lock could recreate it.
+      if (directory === slot) return undefined;
     }
   }
   return false;
@@ -183,7 +186,7 @@ const orphanMembers = async (slots: string[]): Promise<Set<string>> => {
     const meta = await loadMeta(slot);
     if (!meta?.repoPath) continue;
     if (!existsSync(meta.repoPath)) {
-      if (!(await hasRetainedAnalysis(slot))) orphans.add(slot);
+      if ((await hasRetainedAnalysis(slot)) === false) orphans.add(slot);
       continue;
     }
     if (!entries) continue;
@@ -192,7 +195,7 @@ const orphanMembers = async (slots: string[]): Promise<Set<string>> => {
       !entry ||
       !registryPathEquals(canonicalizePath(entry.storagePath), canonicalizePath(slot))
     ) {
-      if (!(await hasRetainedAnalysis(slot))) orphans.add(slot);
+      if ((await hasRetainedAnalysis(slot)) === false) orphans.add(slot);
     }
   }
   return orphans;

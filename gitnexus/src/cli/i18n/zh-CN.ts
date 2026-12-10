@@ -271,7 +271,7 @@ export const zhCN = {
   'help.option.analyze.sourceWorktree':
     '从关联工作树读取源码并发布到目标分支索引（需同时指定 --branch 和 --index-only）',
   'help.option.analyze.deferEmbeddings':
-    '先发布图，再异步生成向量。配合 --embeddings <上限> 跳过超限图，0 表示无限额',
+    '先发布图，向量待后续单独执行 gitnexus embeddings sync 生成。配合 --embeddings <上限> 跳过超限图，0 表示无限额',
   'help.option.analyze.dropEmbeddings':
     '重建时删除现有嵌入。默认情况下，未传 `--embeddings` 的 `analyze` 会保留索引中已有嵌入。',
   'help.option.analyze.skills':
