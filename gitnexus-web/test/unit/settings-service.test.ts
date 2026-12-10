@@ -79,6 +79,29 @@ describe('loadSettings', () => {
     expect(loadSettings().minimax?.model).toBe('MiniMax-M3.1-Flash');
   });
 
+  it.each([
+    { storage: () => sessionStorage, model: 42 },
+    { storage: () => localStorage, model: { id: 'MiniMax-M4' } },
+  ])('preserves other settings when the stored MiniMax model is $model', ({ storage, model }) => {
+    storage().setItem(
+      'gitnexus-llm-settings',
+      JSON.stringify({
+        activeProvider: 'ollama',
+        ollama: { model: 'local-model' },
+        minimax: { model, apiKey: 'test-key', thinkingMode: 'disabled' },
+      }),
+    );
+
+    const settings = loadSettings();
+    expect(settings.activeProvider).toBe('ollama');
+    expect(settings.ollama.model).toBe('local-model');
+    expect(settings.minimax).toMatchObject({
+      model: MINIMAX_MODEL_IDS[0],
+      apiKey: 'test-key',
+      thinkingMode: 'adaptive',
+    });
+  });
+
   it('returns defaults on corrupted JSON', () => {
     sessionStorage.setItem('gitnexus-llm-settings', 'not-json{{{');
     const settings = loadSettings();

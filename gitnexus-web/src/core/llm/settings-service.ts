@@ -35,7 +35,7 @@ const mergeMiniMaxSettings = (
   };
 
   // Preset changes must not replace an explicitly saved or custom model ID.
-  if (!merged.model?.trim()) {
+  if (typeof merged.model !== 'string' || !merged.model.trim()) {
     return {
       ...merged,
       model: DEFAULT_LLM_SETTINGS.minimax?.model,
