@@ -146,7 +146,8 @@ import {
   createFetchWrapperContext,
   type FetchWrapperContext,
 } from '../route-extractors/fetch-wrapper.js';
-import { extractFrameworkRouteFacts } from '../route-extractors/framework-route-facts.js';
+import { importsExpressFour } from './typescript/workspace-packages.js';
+import { extractFrameworkRouteFacts } from './typescript/framework-constant-paths.js';
 import { resolveProjectFrameworkRouteFacts } from '../route-extractors/framework-route-paths.js';
 import { extractTrpcRoutes, shouldScanForTrpcRoutes } from '../route-extractors/trpc.js';
 import { extractConvexEndpointProperties } from './typescript/convex-endpoint-metadata.js';
@@ -174,7 +175,9 @@ const resolveJsTsRouteFacts: NonNullable<LanguageProvider['resolveRouteFacts']> 
 ) => {
   const nest = nestProject(files, context.resolveImportTargets);
   return [
-    ...resolveProjectFrameworkRouteFacts(files, context),
+    ...resolveProjectFrameworkRouteFacts(files, context, (file) =>
+      importsExpressFour(file, context.resolutionConfigFor?.(file)),
+    ),
     ...resolveNestInheritedRoutes(nest.files, context.resolveImportTargets, nest.lookup),
   ];
 };
