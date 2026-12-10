@@ -276,3 +276,41 @@ func outerTry(_ xs: [Item], _ helper: Helper) throws {
     ['xs', '?', 14],
   ]);
 });
+
+describe('a local that shadows an array parameter takes its own type', () => {
+  const bindingsFor = (source: string, name: string) =>
+    emitSwiftScopeCaptures(source, 'shadow.swift')
+      .filter((m) => m['@type-binding.name']?.text === name)
+      .flatMap((m) => {
+        const kind = ['@type-binding.annotation', '@type-binding.pattern'].find((k) => m[k]);
+        return kind ? [[kind.replace('@type-binding.', ''), m['@type-binding.type']?.text]] : [];
+      });
+
+  // `items` is the loop, `if let`, `case` or closure variable; its type comes from
+  // the expression it is matched against. Another name is typed by its written
+  // type, and an expression that is not a name with a written type is unknown.
+  it.each([
+    ['for items in guests { use(items) }', 'Guest'],
+    ['for items in items { use(items) }', 'Item'],
+    ['for items in other.items { use(items) }', '?'],
+    ['for items in makeGuests() { use(items) }', '?'],
+    ['for (items, n) in pairs { use(items) }', 'Guest'],
+    ['for (n, items) in pairs { use(items) }', 'Int'],
+    ['for case let items? in optionals { use(items) }', 'Guest'],
+    ['while let items = next() { use(items) }', '?'],
+    ['if let items = guests.first { use(items) }', 'Guest'],
+    ['if let items = items.first { use(items) }', 'Item'],
+    ['guard let items = guests.last else { return }; use(items)', 'Guest'],
+    ['if case .some(let items) = maybe { use(items) }', 'Guest'],
+    ['switch maybe { case .some(let items): use(items); default: break }', 'Guest'],
+    ['switch any { case let items as Guest: use(items); default: break }', 'Guest'],
+    ['guests.forEach { items in use(items) }', 'Guest'],
+    ['items.forEach { items in use(items) }', 'Item'],
+    ['guests.reduce(0) { n, items in use(items) }', '?'],
+    ['let (items, _) = pair; use(items)', 'Guest'],
+  ])('%s binds items to %s', (statement, type) => {
+    const source = `func f(_ items: [Item], _ guests: [Guest], _ pairs: [(Guest, Int)], _ pair: (Guest, Int), _ maybe: Guest?, _ optionals: [Guest?], _ any: Any) { ${statement} }`;
+    const bound = bindingsFor(source, 'items').filter(([kind]) => kind === 'pattern');
+    expect(bound).toEqual([['pattern', type]]);
+  });
+});

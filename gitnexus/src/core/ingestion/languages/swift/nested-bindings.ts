@@ -3,8 +3,8 @@
  * only inside its body. In particular it cannot change the parameter seen
  * by a sibling nested function. */
 import type { CaptureMatch } from 'gitnexus-shared';
-import { swiftElementType } from './interpret.js';
 import type { ParameterInfo } from '../../method-types.js';
+import { derivedPatternType } from './pattern-binding-type.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
 interface BindingRegion {
@@ -111,16 +111,16 @@ function headerBinds(owner: SyntaxNode, name: string): boolean {
     );
 }
 
-function precedingBinding(node: SyntaxNode, name: string): boolean {
-  if (node.parent?.type !== 'statements') return false;
+function precedingBinding(node: SyntaxNode, name: string): SyntaxNode | undefined {
+  if (node.parent?.type !== 'statements') return undefined;
   for (let prev = node.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
     if (
       (prev.type === 'property_declaration' || prev.type === 'guard_statement') &&
       headerBinds(prev, name)
     )
-      return true;
+      return prev;
   }
-  return false;
+  return undefined;
 }
 
 function masksParameter(node: SyntaxNode, name: string): boolean {
@@ -135,21 +135,49 @@ function masksParameter(node: SyntaxNode, name: string): boolean {
   );
 }
 
-function seesParameter(owner: SyntaxNode, body: SyntaxNode, name: string): boolean {
+/** The nearest declaration between `owner` and the function body that hides
+ * the parameter `name`; undefined when the parameter is still the one seen. */
+function shadowOf(owner: SyntaxNode, body: SyntaxNode, name: string): SyntaxNode | undefined {
   for (
     let node: SyntaxNode | null = owner;
     node !== null && node.id !== body.id;
     node = node.parent
   ) {
-    if (masksParameter(node, name) || precedingBinding(node, name)) return false;
-    if (node.id !== owner.id && BINDERS.has(node.type) && headerBinds(node, name)) return false;
+    if (masksParameter(node, name)) return node;
+    const preceding = precedingBinding(node, name);
+    if (preceding) return preceding;
+    if (node.id !== owner.id && BINDERS.has(node.type) && headerBinds(node, name)) return node;
   }
-  return true;
+  return undefined;
+}
+
+interface BindingScope {
+  readonly body: SyntaxNode;
+  readonly parameters: readonly ParameterInfo[];
+}
+
+/** The type written for `name` where `owner` reads it: a parameter, or an
+ * annotated local declared before `owner`. Anything else is unknown. */
+function writtenTypeOf(name: string, owner: SyntaxNode, scope: BindingScope): string | undefined {
+  const shadow = shadowOf(owner, scope.body, name);
+  if (!shadow) return scope.parameters.find((p) => p.name === name)?.type ?? undefined;
+  if (shadow.type !== 'property_declaration' || shadow.endIndex > owner.startIndex)
+    return undefined;
+  if (shadow.childForFieldName('name')?.childForFieldName('bound_identifier')?.text !== name) {
+    return undefined;
+  }
+  return shadow.namedChildren.find((child) => child.type === 'type_annotation')?.firstNamedChild
+    ?.text;
 }
 
 /** A direct assignment takes the type of its initializer. The scope extractor
  * follows an alias through enclosing scopes, including inside captured functions. */
-function bindingValue(identifier: SyntaxNode, owner: SyntaxNode, parameter: ParameterInfo) {
+function bindingValue(
+  identifier: SyntaxNode,
+  owner: SyntaxNode,
+  parameter: ParameterInfo,
+  scope: BindingScope,
+) {
   const collectionType = parameter.type ?? '?';
   const parent = identifier.parent;
   if (parent?.type === 'lambda_parameter') {
@@ -175,10 +203,12 @@ function bindingValue(identifier: SyntaxNode, owner: SyntaxNode, parameter: Para
       return { tag: '@type-binding.pattern', type: '?' };
     }
   }
-  return {
-    tag: '@type-binding.pattern',
-    type: swiftElementType(collectionType, { kind: 'index' }) ?? '?',
-  };
+  // Otherwise the variable takes the type of the expression it is matched
+  // against: the same-named parameter only when that is the expression.
+  const derived = derivedPatternType(owner, identifier, (name) =>
+    writtenTypeOf(name, owner, scope),
+  );
+  return { tag: '@type-binding.pattern', type: derived ?? '?' };
 }
 
 /** `await f()`, `try f()`, `try? await f()` initialize from the call `f()`. */
@@ -207,6 +237,7 @@ function addLexicalBinding(
   identifier: SyntaxNode,
   owner: SyntaxNode,
   parameter: ParameterInfo,
+  scope: BindingScope,
 ): void {
   const { start, end } = region;
   const position = region.afterStart ? start.endPosition : start.startPosition;
@@ -223,7 +254,7 @@ function addLexicalBinding(
   }
   // Its existing annotation or constructor capture lands in the continuation.
   if (hasCapturedPropertyType(owner)) return;
-  const { tag, type } = bindingValue(identifier, owner, parameter);
+  const { tag, type } = bindingValue(identifier, owner, parameter, scope);
   const anchor = { ...range, endLine: range.startLine, endCol: range.startCol };
   out.push({
     [tag]: { name: tag, text: '', range: anchor },
@@ -240,13 +271,14 @@ export function nestedParameterBindings(
   if (!arrays.size) return [];
   const out: CaptureMatch[] = [];
   const regions = new Set<string>();
+  const scope = { body, parameters };
   for (const identifier of body.descendantsOfType('simple_identifier')) {
     const parameter = arrays.get(identifier.text);
     if (!parameter || !declaredName(identifier)) continue;
     const owner = boundRegion(identifier);
-    if (!owner || !seesParameter(owner, body, parameter.name)) continue;
+    if (!owner || shadowOf(owner, body, parameter.name)) continue;
     for (const region of visibleRegions(owner, identifier)) {
-      addLexicalBinding(out, regions, region, identifier, owner, parameter);
+      addLexicalBinding(out, regions, region, identifier, owner, parameter, scope);
     }
   }
   return out;

@@ -153,6 +153,33 @@ class User
 end
 `;
 
+/**
+ * Fixture whose functions each shadow a `[Item]` parameter named `items`. swiftc
+ * 6.4 runs `Guest.marker` in every function except `forSame`, `ifLetSame` and
+ * `closureSame`, which iterate the parameter itself and run `Item.marker`.
+ */
+const SHADOWED_SOURCES = fs.readFileSync(
+  new URL('../../fixtures/lang-resolution/swift-shadowed-sources/main.swift', import.meta.url),
+  'utf8',
+);
+const GUEST_MARKER = 'Function:main.swift:Guest.marker#0';
+const ITEM_MARKER = 'Function:main.swift:Item.marker#0';
+
+/** 1-based line of `func <name>(` in the fixture, so a drop is never a hand-counted number. */
+function shadowedSourceLine(name: string): string {
+  const index = SHADOWED_SOURCES.split('\n').findIndex((line) => line.startsWith(`func ${name}(`));
+  if (index < 0) throw new Error(`fixture has no function ${name}`);
+  return `main.swift:${index + 1}`;
+}
+
+const shadowedSourceRow = (source: string, targets: string[], drops: string[] = []): Row => ({
+  language: 'swift',
+  source,
+  member: 'marker',
+  targets,
+  drops,
+});
+
 const CASES: readonly LanguageCase[] = [
   {
     language: SupportedLanguages.CSharp,
@@ -975,6 +1002,45 @@ try await run()
         ),
         drops: [],
       })),
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: { 'main.swift': SHADOWED_SOURCES },
+    rows: [
+      // The variable takes the type of the collection, optional or pattern it is
+      // matched against, read from a parameter or an annotated local.
+      ...[
+        'forOther',
+        'forTuple',
+        'forCase',
+        'forLocal',
+        'forShadowedSource',
+        'ifLetOther',
+        'guardLetOther',
+        'ifCase',
+        'switchOther',
+        'switchCast',
+        'catchPayload',
+        'closureOther',
+        'tupleLetOther',
+      ].map((source) => shadowedSourceRow(source, [GUEST_MARKER])),
+      // The expression is the parameter itself, so the element type is right.
+      ...['forSame', 'ifLetSame', 'closureSame'].map((source) =>
+        shadowedSourceRow(source, [ITEM_MARKER]),
+      ),
+      // swiftc binds `Guest` here too. The written type is not readable, so the
+      // name is unknown in the region: no edge, and above all never `Item`.
+      ...[
+        'forMember',
+        'forCall',
+        'forLiteral',
+        'forUntypedLocal',
+        'whileLet',
+        'ifLetCall',
+        'closureReduce',
+        'tupleLetCall',
+      ].map((source) => shadowedSourceRow(source, [])),
     ],
   },
   {
