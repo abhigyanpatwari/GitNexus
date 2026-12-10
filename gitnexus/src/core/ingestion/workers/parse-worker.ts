@@ -306,7 +306,40 @@ export interface FetchMountEvidence {
   httpMethod?: string;
 }
 
-export interface ExtractedFetchCall extends FetchMountEvidence {
+/** Every fact the HTTP extraction hooks write onto a request site, and nothing else. */
+export interface FetchHttpFacts extends FetchMountEvidence {
+  /**
+   * What the leading `${name}` of a template URL names, when it may hold a
+   * path. The routes phase reads the URL under that path as well as written,
+   * where the leading `${…}` is an origin.
+   */
+  urlBase?: FetchUrlBase;
+}
+
+/** The fields of `FetchHttpFacts`: a field added to the interface fails to compile until listed. */
+const HTTP_FACT_KEYS: Record<keyof FetchHttpFacts, true> = {
+  hasOmittedBase: true,
+  mountedFetchURL: true,
+  httpMethod: true,
+  urlBase: true,
+};
+const HTTP_FACT_FIELDS = Object.keys(HTTP_FACT_KEYS) as (keyof FetchHttpFacts)[];
+
+/** The HTTP facts of one request site, as the hooks returned them: defined fields only. */
+function httpFactsOf(...sources: (FetchHttpFacts | undefined)[]): FetchHttpFacts {
+  const facts: Record<string, unknown> = {};
+  for (const source of sources)
+    for (const field of HTTP_FACT_FIELDS)
+      if (source?.[field] !== undefined) facts[field] = source[field];
+  return facts as FetchHttpFacts;
+}
+
+/** Remove every HTTP fact from a request site, which stays recorded as written. */
+function withdrawHttpFacts(call: FetchHttpFacts): void {
+  for (const field of HTTP_FACT_FIELDS) delete call[field];
+}
+
+export interface ExtractedFetchCall extends FetchHttpFacts {
   filePath: string;
   fetchURL: string;
   lineNumber: number;
@@ -316,12 +349,6 @@ export interface ExtractedFetchCall extends FetchMountEvidence {
    * (text scans or callable forms the identity walk cannot name) (#3644).
    */
   enclosingId?: string | null;
-  /**
-   * What the leading `${name}` of a template URL names, when it may hold a
-   * path. The routes phase reads the URL under that path as well as written,
-   * where the leading `${…}` is an origin.
-   */
-  urlBase?: FetchUrlBase;
   /**
    * Set by the routes phase on the readings of one request, the URL as written
    * and the URL under its base path: a number no other request of the run
@@ -2059,11 +2086,10 @@ const processFileGroupFiles = (
         result.fetchCalls.push({
           filePath: file.path,
           fetchURL,
-          ...fetchMountEvidence(captureMap['route.fetch'], urlNode),
+          ...httpFactsOf(fetchMountEvidence(captureMap['route.fetch'], urlNode), { urlBase }),
           lineNumber: captureMap['route.fetch'].startPosition.row + lineOffset,
           enclosingId: fetchEnclosingId,
           requestSite: `${captureMap['route.fetch'].startPosition.row + lineOffset + 1}:${captureMap['route.fetch'].startPosition.column}`,
-          ...(urlBase ? { urlBase } : {}),
         });
         continue;
       }
@@ -3251,10 +3277,10 @@ const processFileGroupFiles = (
     }
     if (parsedFile && !httpFailed) for (const def of wrapperDefs) result.fetchWrapperDefs.push(def);
     else {
-      // A request site is a capture and stays; the base its URL opens with is
-      // an HTTP fact, dropped with the others.
+      // A request site is a capture and stays; the base its URL opens with and the mount
+      // evidence are HTTP facts, withdrawn together, including the ones recorded before the failure.
       for (let i = firstFetchCall; i < result.fetchCalls.length; i++)
-        delete result.fetchCalls[i].urlBase;
+        withdrawHttpFacts(result.fetchCalls[i]);
       // These records stand for unknown facts. With `seed` false and nothing
       // forwarded they never prove a wrapper; they only make a name-only
       // match, a barrel or an import that may reach this file decline.

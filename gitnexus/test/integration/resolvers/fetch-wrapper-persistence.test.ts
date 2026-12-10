@@ -268,6 +268,51 @@ await import(${JSON.stringify(realWorker.href)});
     }
   }, 180000);
 
+  it('withdraws the mount evidence of earlier requests when a later base cannot be read', async () => {
+    const directory = tempDirectory();
+    const workerPath = path.join(directory, 'failed-after-mount-worker.mjs');
+    fs.writeFileSync(
+      workerPath,
+      `
+const { typescriptProvider } = await import(${JSON.stringify(providerModule.href)});
+typescriptProvider.fetchMountEvidence = () => ({
+  hasOmittedBase: true,
+  mountedFetchURL: '/mounted/path',
+  httpMethod: 'GET',
+});
+let seen = 0;
+typescriptProvider.extractFetchUrlBase = () => {
+  if (++seen > 1) throw new Error('deliberate URL base failure');
+  return { kind: 'path', path: '/base' };
+};
+await import(${JSON.stringify(realWorker.href)});
+`,
+    );
+    const pool = createWorkerPool(pathToFileURL(workerPath), 1);
+    try {
+      const results = await pool.dispatch<{ path: string; content: string }, ParseWorkerResult>([
+        {
+          path: 'failed-late.ts',
+          content: [
+            'fetch(`${API}/first`);',
+            'fetch(`${API}/second`);',
+            'fetch(`${API}/third`);',
+          ].join('\n'),
+        },
+      ]);
+      const calls = results.flatMap((result) => result.fetchCalls);
+      expect(calls).toHaveLength(3);
+      // A file whose extraction failed carries the same request sites as one with no HTTP facts.
+      for (const call of calls) {
+        expect(Object.keys(call).sort()).toEqual(
+          ['enclosingId', 'fetchURL', 'filePath', 'lineNumber', 'requestSite'].sort(),
+        );
+      }
+    } finally {
+      await pool.terminate();
+    }
+  }, 180000);
+
   it('records none of the HTTP facts of a file whose last hook fails', async () => {
     const directory = tempDirectory();
     const workerPath = path.join(directory, 'failed-constants-worker.mjs');
