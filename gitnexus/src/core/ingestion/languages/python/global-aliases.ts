@@ -198,6 +198,37 @@ function suppliedArgument(
   return positional[index] ?? defaultValue ?? undefined;
 }
 
+/** Prove the value read from a local or module name at the redirected assignment. */
+function constructedAliasSource(
+  name: string,
+  store: Store,
+  locals: readonly Store[],
+  moduleBindings: ReadonlyMap<string, Store | undefined>,
+  calls: readonly SyntaxNode[],
+): boolean {
+  const local = locals.filter((event) => event.name === name && !event.annotationOnly);
+  const available = local.filter((event) => event.node.startIndex < store.node.startIndex);
+  const source = local.length ? available.length === 1 && available[0] : moduleBindings.get(name);
+  if (!source) return false;
+  const assignment = source.node;
+  const target = assignment.childForFieldName('left');
+  if (assignment.type !== 'assignment' || target?.type !== 'identifier' || target.text !== name)
+    return false;
+  const statement = assignment.parent;
+  const frame = local.length ? store.env.node.childForFieldName('body') : source.env.node;
+  if (statement?.type !== 'expression_statement' || statement.parent?.id !== frame?.id)
+    return false;
+  if (!local.length && calls.some((call) => call.startIndex < assignment.endIndex)) return false;
+  const value = assignment.childForFieldName('right');
+  const callee = value?.type === 'call' && value.childForFieldName('function');
+  if (!callee || callee.type !== 'identifier') return false;
+  const definition = moduleBindings.get(callee.text)?.node;
+  return (
+    definition?.type === 'class_definition' &&
+    !(local.length && locals.some((event) => event.name === callee.text))
+  );
+}
+
 /** An annotation does not check the supplied value. Only a visibly matching
  * construction can transfer an annotated parameter's type to a new global. */
 function argumentsSupportAlias(
@@ -205,6 +236,7 @@ function argumentsSupportAlias(
   fn: SyntaxNode,
   calls: readonly SyntaxNode[],
   moduleBindings: ReadonlyMap<string, Store | undefined>,
+  locals: readonly Store[],
 ): boolean {
   const rhs = aliasSource(store.node);
   if (!rhs) return false;
@@ -212,7 +244,7 @@ function argumentsSupportAlias(
     fn.childForFieldName('parameters')?.namedChildren.filter((param) => param.type !== 'comment') ??
     [];
   const index = parameters.findIndex((parameter) => parameterName(parameter) === rhs.text);
-  if (index < 0) return true;
+  if (index < 0) return constructedAliasSource(rhs.text, store, locals, moduleBindings, calls);
   if (!parameters.every((param) => fixedParameters.has(param.type))) return false;
   const parameter = parameters[index];
   if (!parameter) return false;
@@ -235,9 +267,17 @@ export function globalAliasActivations<T extends Store>(
   const result = new Map<string, SyntaxNode>();
   if (!events.some((event) => event.env.directives.get(event.name) === 'module')) return result;
   const unique = new Map<string, T | undefined>();
+  const locals = new Map<number, Store[]>();
   for (const event of events) {
-    if (event.annotationOnly || !writesModule(event)) continue;
-    unique.set(event.name, unique.has(event.name) ? undefined : event);
+    if (event.annotationOnly) continue;
+    if (writesModule(event)) {
+      unique.set(event.name, unique.has(event.name) ? undefined : event);
+    } else if (event.env.node.type === 'function_definition') {
+      const id = event.env.node.id;
+      const frame = locals.get(id);
+      if (frame) frame.push(event);
+      else locals.set(id, [event]);
+    }
   }
   const calls = unescapedModuleCalls(root);
   for (const store of unique.values()) {
@@ -247,7 +287,7 @@ export function globalAliasActivations<T extends Store>(
     if (!fn || !name || unique.get(name)?.node.id !== fn.id) continue;
     const installations = (calls.get(name) ?? []).filter((site) => site.startIndex > fn.endIndex);
     const [first] = installations;
-    if (first && argumentsSupportAlias(store, fn, installations, unique)) {
+    if (first && argumentsSupportAlias(store, fn, installations, unique, locals.get(fn.id) ?? [])) {
       result.set(store.name, first);
     }
   }

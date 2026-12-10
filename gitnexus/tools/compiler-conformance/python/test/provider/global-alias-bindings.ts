@@ -168,3 +168,24 @@ install(Constructor())
 `);
   });
 }
+
+for (const [name, before, after] of [
+  ['one constructor assignment', '    value = Plain()', ''],
+  ['local rebound before publication', '    value = Plain()\n    value = None', ''],
+  ['local rebound after publication', '    value = Plain()', '    value = None'],
+  ['wrong value despite annotation', '    value: Plain = None', ''],
+  ['stable module source', '', ''],
+]) {
+  test(`checks the installed non-parameter value against CPython: ${name}`, () => {
+    assertAliasClaimMatchesCPython(`class Plain:
+    pass
+value = Plain()
+def install():
+    global alias
+${before}
+    alias = value
+${after}
+install()
+`);
+  });
+}
