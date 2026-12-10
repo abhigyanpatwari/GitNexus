@@ -178,6 +178,15 @@ function hasAttribute(item: SyntaxNode, name: string): boolean {
   return false;
 }
 
+/** `extern crate name as alias;` (the alias is optional). */
+export interface RustExternCrate {
+  readonly name: string;
+  readonly alias?: string;
+  /** The module or block the item stands in, when it is not the top level of the file: the name is
+   * bound there only (1-based lines, as capture ranges are). */
+  readonly scope?: readonly [startLine: number, startCol: number, endLine: number, endCol: number];
+}
+
 /** A macro invoked as a statement of a block, and the block that statement stands in. */
 export interface RustBlockMacro {
   readonly path: string;
@@ -195,8 +204,16 @@ export interface RustMacroFacts {
   readonly invocations?: Readonly<Record<string, RustMacroInput>>;
   readonly definitions?: Readonly<Record<string, MacroEvaluation>>;
   readonly uncertainPrelude?: boolean;
-  /** `extern crate other as std;` (or `core`, `alloc`): `::std` names that crate, not the standard library. */
-  readonly rebindsStandard?: boolean;
+  /** The `extern crate` items of the file that name or rename a standard crate. At the top level of
+   * the crate root they put the name in the extern prelude of the crate; elsewhere they bind it in
+   * that module only. */
+  readonly externCrates?: readonly RustExternCrate[];
+  /** `#![no_implicit_prelude]` at the top level of the file: the module and what it holds see no
+   * extern prelude. `nestedNoImplicitPrelude`: the attribute anywhere else in the file. */
+  readonly noImplicitPrelude?: boolean;
+  readonly nestedNoImplicitPrelude?: boolean;
+  /** `#![no_std]` at the top level of the file. */
+  readonly noStd?: boolean;
   readonly unexpandedItems?: boolean;
   /** Invocations written as statements of a block, by position: each may stand for items, which
    * rustc scopes to the whole block (1-based lines, as capture ranges are). */
@@ -294,25 +311,54 @@ const rebindsStandardCrate = (node: SyntaxNode): boolean =>
   node.type === 'extern_crate_declaration' &&
   STANDARD_CRATES.has(node.childForFieldName('alias')?.text ?? '');
 
-/** Whether the file renames an external crate `std`, `core` or `alloc`. The extern prelude, which `::std` names, then
- * holds that crate. A prelude attribute does not change it: rustc resolves `::std::m!` under
- * `#![no_implicit_prelude]` and next to `#[macro_use]` as the standard library's macro. */
-function rebindsStandard(root: SyntaxNode, text: string): boolean {
-  return (
-    /extern\s+crate/u.test(text) &&
-    root.descendantsOfType('extern_crate_declaration').some(rebindsStandardCrate)
-  );
+/** The `extern crate` items of the file that name or rename a standard crate. */
+function standardExternCrates(root: SyntaxNode): RustExternCrate[] {
+  return root.descendantsOfType('extern_crate_declaration').flatMap((node) => {
+    const name = node.childForFieldName('name')?.text;
+    const alias = node.childForFieldName('alias')?.text;
+    if (name === undefined || !(STANDARD_CRATES.has(name) || STANDARD_CRATES.has(alias ?? '')))
+      return [];
+    const owner = node.parent;
+    const scope =
+      owner === null || owner.id === root.id
+        ? undefined
+        : ([
+            owner.startPosition.row + 1,
+            owner.startPosition.column,
+            owner.endPosition.row + 1,
+            owner.endPosition.column,
+          ] as const);
+    return [{ name, ...(alias !== undefined && { alias }), ...(scope && { scope }) }];
+  });
+}
+
+/** Whether an attribute names `attribute` (by its identifiers: a string literal that spells the
+ * name is no attribute). `topLevel` asks for an inner attribute directly in the file, else any other. */
+function hasPreludeAttribute(root: SyntaxNode, attribute: string, topLevel: boolean): boolean {
+  return root.descendantsOfType(['inner_attribute_item', 'attribute_item']).some((node) => {
+    const direct = node.type === 'inner_attribute_item' && node.parent?.id === root.id;
+    return (
+      direct === topLevel &&
+      node.descendantsOfType('identifier').some((id) => id.text === attribute)
+    );
+  });
 }
 
 const PRELUDE_ATTRIBUTES = new Set(['no_std', 'no_implicit_prelude', 'macro_use']);
 
-/** External imports and prelude attributes can change the standard bindings. */
+/** External imports and prelude attributes can change the standard bindings. `#[macro_use]` on a
+ * module lends the macros of source the index reads (its textual scope is bound by the macro pass);
+ * on an `extern crate` it lends macros nothing here can read. */
 function hasOpaqueMacroPrelude(root: SyntaxNode, text: string): boolean {
   if (!/no_std|no_implicit_prelude|macro_use|extern\s+crate/u.test(text)) return false;
   return root
     .descendantsOfType(['inner_attribute_item', 'attribute_item', 'extern_crate_declaration'])
     .some((node) => {
       if (node.type === 'extern_crate_declaration') return rebindsStandardCrate(node);
+      if (node.nextNamedSibling?.type === 'mod_item' && node.type === 'attribute_item')
+        return node
+          .descendantsOfType('identifier')
+          .some((name) => name.text !== 'macro_use' && PRELUDE_ATTRIBUTES.has(name.text));
       // The attribute's own identifiers: a string literal that spells the name is no attribute.
       return node.descendantsOfType('identifier').some((name) => PRELUDE_ATTRIBUTES.has(name.text));
     });
@@ -519,13 +565,24 @@ export function emitRustScopeCaptures(
 
   // An external macro prelude or an include can introduce names invisible to the index.
   const uncertainPrelude = hasOpaqueMacroPrelude(tree.rootNode, sourceText);
-  const rebinds = rebindsStandard(tree.rootNode, sourceText);
+  const externCrates = /extern\s+crate/u.test(sourceText)
+    ? standardExternCrates(tree.rootNode)
+    : [];
+  const noImplicit = /no_implicit_prelude/u.test(sourceText);
+  const noImplicitPrelude =
+    noImplicit && hasPreludeAttribute(tree.rootNode, 'no_implicit_prelude', true);
+  const nestedNoImplicitPrelude =
+    noImplicit && hasPreludeAttribute(tree.rootNode, 'no_implicit_prelude', false);
+  const noStd = /no_std/u.test(sourceText) && hasPreludeAttribute(tree.rootNode, 'no_std', true);
   if (
     Object.keys(invocations).length ||
     Object.keys(definitions).length ||
     Object.keys(blockMacros).length ||
     uncertainPrelude ||
-    rebinds ||
+    externCrates.length ||
+    noImplicitPrelude ||
+    nestedNoImplicitPrelude ||
+    noStd ||
     unexpandedItems ||
     facts.macros.length ||
     facts.mods.length ||
@@ -537,7 +594,10 @@ export function emitRustScopeCaptures(
       definitions,
       blockMacros,
       uncertainPrelude,
-      rebindsStandard: rebinds,
+      ...(externCrates.length > 0 && { externCrates }),
+      ...(noImplicitPrelude && { noImplicitPrelude }),
+      ...(nestedNoImplicitPrelude && { nestedNoImplicitPrelude }),
+      ...(noStd && { noStd }),
       unexpandedItems,
     });
   } else {

@@ -421,6 +421,9 @@ describe('Rust macro argument evaluation', () => {
     'via_private_crate_glob_format',
     'via_crate_visible_glob_format',
     'via_outside_super_format',
+    // The glob of a crate names its root: a `pub use` inside a module of the crate is that module's.
+    'via_hidden_module_glob_format',
+    'via_open_module_root_format',
   ])(
     '%s evaluates the source call to helper next to a glob import',
     async (caller) => {
@@ -441,6 +444,8 @@ describe('Rust macro argument evaluation', () => {
     'via_super_visible_format',
     'via_crate_scoped_format',
     'via_private_child_format',
+    // The module's own glob reaches the importer of that module.
+    'via_open_module_glob_format',
   ])(
     '%s leaves the call out next to a glob that reaches an unresolved glob',
     async (caller) => {
@@ -585,10 +590,65 @@ describe('Rust macro argument evaluation', () => {
 
   // rustc: a `std` that another module declares or imports is no name in a module that writes a glob
   // of the standard crate, so its `format!` is the standard macro (the crate runs every row).
-  it.each(['via_std_star_format', 'via_prelude_star_format', 'via_collections_star_format'])(
+  it.each([
+    'via_std_star_format',
+    'via_prelude_star_format',
+    'via_collections_star_format',
+    'via_functions_format',
+  ])(
     '%s evaluates the source call to helper next to a standard glob',
     async (caller) => {
       expect(await calleesIn('std-names', caller)).toContain('Function:src/main.rs:helper');
+    },
+    60000,
+  );
+
+  // rustc: `extern crate other as core;` at the root renames `core` for the whole crate and leaves
+  // `std` and `alloc` alone; an `extern crate` inside a module binds its name in that module only.
+  it.each([
+    'via_std_absolute',
+    'via_std_relative',
+    'via_child_std',
+    'via_nested_absolute',
+    'via_nested_std',
+    'via_root_alloc',
+  ])(
+    '%s evaluates the source call to helper next to a renamed crate',
+    async (caller) => {
+      expect(await calleesIn('std-rebind', caller)).toContain('Function:src/main.rs:helper');
+    },
+    60000,
+  );
+
+  it.each(['via_core_absolute', 'via_core_relative', 'via_child_core', 'via_nested_alloc'])(
+    '%s links no call: the name is the renamed crate, whose macro drops its arguments',
+    async (caller) => {
+      expect(await calleesIn('std-rebind', caller)).toEqual([]);
+    },
+    60000,
+  );
+
+  // rustc: under `#[no_implicit_prelude]` a bare `std` needs a binding of its own in the module.
+  it.each([
+    'via_use_std',
+    'via_extern_std',
+    'via_alias_std',
+    'via_absolute_std',
+    'via_child_own_std',
+  ])(
+    '%s evaluates the source call to helper where the module binds the standard crate',
+    async (caller) => {
+      expect(await calleesIn('no-prelude', caller)).toContain('Function:src/main.rs:helper');
+    },
+    60000,
+  );
+
+  // An import through the parent's import is not followed; a bare `std` outside the attribute's
+  // module still waits for a binding in a file that holds the attribute.
+  it.each(['via_super_std', 'via_free_std'])(
+    '%s leaves the call out: no binding of the standard crate is proven here',
+    async (caller) => {
+      expect(await calleesIn('no-prelude', caller)).toEqual([]);
     },
     60000,
   );

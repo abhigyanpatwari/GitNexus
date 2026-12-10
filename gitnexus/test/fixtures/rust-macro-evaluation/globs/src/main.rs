@@ -123,7 +123,29 @@ mod private_parent {
     }
 }
 
+// The glob of a crate names the crate's root: what a module of the crate publishes is the module's.
+mod hidden_module_glob {
+    use inner_hidden::*;
+    pub fn via_hidden_module_glob_format() -> String { let _ = hidden_crate_item(); format!("{}", crate::helper()) } // "7"
+}
+mod open_module_root_glob {
+    use inner_open_mod::*;
+    pub fn via_open_module_root_format() -> String { let _ = open_crate_item(); format!("{}", crate::helper()) } // "7"
+}
+mod open_module_glob {
+    use inner_open_mod::open::*;
+    pub fn via_open_module_glob_format() -> String { format!("{}", crate::helper()) } // "7", not linked: the module's own glob
+}
+
 fn main() {
+    assert_eq!(
+        [
+            hidden_module_glob::via_hidden_module_glob_format(),
+            open_module_root_glob::via_open_module_root_format(),
+            open_module_glob::via_open_module_glob_format(),
+        ],
+        ["7"; 3]
+    );
     assert_eq!(
         [
             private_crate_glob::via_private_crate_glob_format(),

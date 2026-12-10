@@ -770,14 +770,6 @@ function publishesOpaqueModule(
  * resolved the glob to, for when its module cannot be found by path. */
 export type RustGlobExports = 'closed' | 'opaque' | { readonly target: string | undefined };
 
-/** The globs a file publishes in any of its modules. */
-function fileGlobs(file: string, workspace: ImportWorkspace): readonly ParsedImport[] {
-  return [
-    workspace.globReexportsByFile.get(file),
-    workspace.restrictedGlobsByFile.get(file),
-  ].flatMap((byModule) => [...(byModule?.values() ?? [])].flat());
-}
-
 /** The published globs `source`, written in `viewer`, may see. */
 function visiblePublished(
   published: readonly { file: string; globs: readonly ParsedImport[] }[],
@@ -801,8 +793,9 @@ function visiblePublished(
   );
 }
 
-/** The globs published by the modules a glob names, or by the file it resolved to when no module
- * was found by path; undefined when neither tells. */
+/** The globs published by the modules a glob names, or, when no module was found by path, by the
+ * root module of the file it resolved to (a glob of a crate names its root): a `pub use` inside a
+ * module of that file is an item of that module, not of the root; undefined when neither tells. */
 function publishedGlobs(
   modules: readonly RustImportModule[] | undefined,
   target: string | undefined,
@@ -810,7 +803,9 @@ function publishedGlobs(
 ): readonly { file: string; globs: readonly ParsedImport[] }[] | undefined {
   if (modules?.length)
     return modules.map((module) => ({ file: module.file, globs: moduleGlobs(module, workspace) }));
-  return target === undefined ? undefined : [{ file: target, globs: fileGlobs(target, workspace) }];
+  return target === undefined
+    ? undefined
+    : [{ file: target, globs: moduleGlobs({ file: target, module: '' }, workspace) }];
 }
 
 /**

@@ -18,7 +18,17 @@ mod star_collections {
     pub fn via_collections_star_format() -> String { format!("{}", crate::helper()) } // "7"
 }
 
+// A function, a constant or a field called like a macro is in another namespace: it shadows nothing,
+// so a glob elsewhere in the program does not make `format!` uncertain.
+mod functions { pub fn format() -> i32 { 1 } pub fn vec() -> i32 { 2 } pub const dbg: i32 = 3; }
+mod star_next_to_functions {
+    use crate::helpers::*;
+    pub fn via_functions_format() -> String { let _ = unrelated(); format!("{}", crate::helper()) } // "7"
+}
+
 fn main() {
+    assert_eq!(star_next_to_functions::via_functions_format(), "7");
+    assert_eq!(functions::format() + functions::vec() + functions::dbg, 6);
     declares_std::declared();
     assert_eq!(imports_std::imported(), 1);
     assert_eq!(

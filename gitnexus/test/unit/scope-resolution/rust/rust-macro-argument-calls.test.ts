@@ -543,15 +543,50 @@ describe('Rust calls in macro arguments', () => {
     ['extern crate other as renamed;', false, false],
     ['extern crate std;', false, false],
     ['#![no_implicit_prelude]', false, true],
-    ['#[macro_use] mod m {}', false, true],
-    ['#[cfg_attr(unix, macro_use)] mod m {}', false, true],
+    // A module's macros are source the index reads; an extern crate's are not.
+    ['#[macro_use] mod m {}', false, false],
+    ['#[cfg_attr(unix, macro_use)] mod m {}', false, false],
+    ['#[macro_use] extern crate other;', false, true],
+    ['#[no_implicit_prelude] mod m {}', false, true],
     ['#[doc = "macro_use"] struct S;', false, false],
     ['// no_std and macro_use in a comment', false, false],
-  ])('reads %s as rebinding std: %s, opaque prelude: %s', (source, rebinds, opaque) => {
+  ])(
+    'reads %s as renaming a standard crate: %s, opaque macro prelude: %s',
+    (source, renames, opaque) => {
+      emitRustScopeCaptures(source + '\nfn f() { println!("{}", g()); }', 'src/lib.rs');
+      const facts = collectRustCaptureSideChannel('src/lib.rs');
+      const renamed = (facts?.externCrates ?? []).filter((item) => item.alias !== undefined);
+      expect(renamed.length > 0).toBe(renames);
+      expect(Boolean(facts?.uncertainPrelude)).toBe(opaque);
+    },
+  );
+
+  // The facts of a file about the standard crates, each where rustc binds it.
+  it.each([
+    ['extern crate other as core;', { externCrates: [{ name: 'other', alias: 'core' }] }],
+    [
+      'extern crate std;\nextern crate alloc;',
+      { externCrates: [{ name: 'std' }, { name: 'alloc' }] },
+    ],
+    ['extern crate other as x;', {}],
+    [
+      'mod m { extern crate other as std; }',
+      { externCrates: [{ name: 'other', alias: 'std', scope: [1, 6, 1, 36] }] },
+    ],
+    ['#![no_implicit_prelude]', { noImplicitPrelude: true }],
+    ['#![no_std]', { noStd: true }],
+    ['#[no_implicit_prelude] mod m {}', { nestedNoImplicitPrelude: true }],
+    ['mod m { #![no_implicit_prelude] }', { nestedNoImplicitPrelude: true }],
+    ['#[doc = "no_std"] struct S;', {}],
+  ])('records the standard-crate facts of %s', (source, expected) => {
     emitRustScopeCaptures(source + '\nfn f() { println!("{}", g()); }', 'src/lib.rs');
     const facts = collectRustCaptureSideChannel('src/lib.rs');
-    expect(Boolean(facts?.rebindsStandard)).toBe(rebinds);
-    expect(Boolean(facts?.uncertainPrelude)).toBe(opaque);
+    expect({
+      ...(facts?.externCrates && { externCrates: facts.externCrates }),
+      ...(facts?.noImplicitPrelude && { noImplicitPrelude: true }),
+      ...(facts?.nestedNoImplicitPrelude && { nestedNoImplicitPrelude: true }),
+      ...(facts?.noStd && { noStd: true }),
+    }).toEqual(expected);
   });
 
   it('drops a method call on a closure parameter but keeps the call around it', () => {
