@@ -72,6 +72,19 @@ it('reserves native export capacity without model or queue for a deferred legacy
   expect(fresh.embedding.reservedBytes).toBe(0);
 });
 
+it('honors configured native threads for deferred legacy export', () => {
+  vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', '2');
+  const request = { includeEmbeddings: true, deferEmbeddings: true };
+  const budget = resolveHostAnalysisResources(request);
+  expect(budget.embedding.nativeThreads).toBe(2);
+  expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(0);
+  expect(budget.embedding.modelBytes).toBe(0);
+  vi.stubEnv('GITNEXUS_EMBEDDING_THREADS', '17');
+  expect(() => resolveHostAnalysisResources(request)).toThrow(
+    'Embedding threads exceed the CPU allowance',
+  );
+});
+
 it("charges each worker the main heap when this process's flags leave its cap unenforced", () => {
   const request = { includeEmbeddings: false, mainHeapMb: 4096 };
   const capped = resolveHostAnalysisResources(request);

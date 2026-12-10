@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -32,6 +33,7 @@ import { reclaimAnalysisArtifacts } from '../../src/storage/analysis-artifact-cl
 import { writeEmbeddingJobRecord } from '../../src/storage/embedding-job.js';
 import { pinDeferredVector } from '../../src/storage/deferred-vector-readers.js';
 import {
+  captureDeferredSources,
   deferredSnapshotPath,
   deferredSnapshotSourcePath,
   removeIdleBranchDirectory,
@@ -126,6 +128,28 @@ describe('shared-store logical generations', () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('requires an own indexed fingerprint when capturing deferred sources', async () => {
+    const relative = 'constructor';
+    const content = 'source fixture';
+    const id = 'a'.repeat(32);
+    await fs.writeFile(path.join(repo, relative), content);
+    const files = new Set([relative]);
+    await expect(
+      captureDeferredSources(slot, id, metadata({ fileHashes: {} }), files),
+    ).rejects.toThrow(`Missing indexed fingerprint: ${relative}`);
+    await expect(fs.stat(deferredSnapshotPath(slot, id))).rejects.toMatchObject({ code: 'ENOENT' });
+    const fingerprint = createHash('sha256').update(content).digest('hex');
+    await captureDeferredSources(
+      slot,
+      id,
+      metadata({ fileHashes: { [relative]: fingerprint } }),
+      files,
+    );
+    expect(
+      await fs.readFile(path.join(deferredSnapshotSourcePath(slot, id), relative), 'utf8'),
+    ).toBe(content);
   });
 
   it('shares modern graph facts independently of logical IDs and separate vector work', () => {

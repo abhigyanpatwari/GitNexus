@@ -95,8 +95,14 @@ export async function captureDeferredSources(
     if (contentRetentionFromMeta(meta) === 'full') {
       const repo = await fs.realpath(meta.repoPath);
       for (const relative of sourceFiles ?? Object.keys(meta.fileHashes ?? {})) {
-        const fingerprint = meta.fileHashes?.[relative];
-        if (!fingerprint) throw new Error(`Missing indexed fingerprint: ${relative}`);
+        // JSON metadata is a plain object; an inherited property is not an
+        // indexed fingerprint, even when the requested path has that name.
+        const fingerprint =
+          meta.fileHashes && Object.hasOwn(meta.fileHashes, relative)
+            ? meta.fileHashes[relative]
+            : undefined;
+        if (typeof fingerprint !== 'string' || !fingerprint)
+          throw new Error(`Missing indexed fingerprint: ${relative}`);
         if (
           path.isAbsolute(relative) ||
           relative.includes('\\') ||

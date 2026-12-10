@@ -67,6 +67,20 @@ describe('artifact identity and pending-job routing', () => {
       }),
     ).toEqual({ kind: 'unavailable', reason: 'embedding-pending' });
   });
+  it('keeps a preserved legacy source unavailable while embeddings are deferred', () => {
+    const legacy: RepoMeta = {
+      ...meta,
+      vectorGeneration: undefined,
+      legacyVectorSource: 'f'.repeat(64),
+      stats: { embeddings: 1 },
+      embeddingDims: 4,
+    };
+    expect(select(legacy)).toEqual({ kind: 'legacy' });
+    expect(select({ ...legacy, embeddingDeferred: true })).toEqual({
+      kind: 'unavailable',
+      reason: 'embedding-pending',
+    });
+  });
   it('gates a pending job even when its identity equals the last completed pointer', () => {
     expect(
       select({ ...meta, embeddingJob: { version: 1, identity, graphGeneration: generation } }),
