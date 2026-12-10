@@ -936,10 +936,15 @@ const COMPILING_ROWS: readonly ExpectedCall[] = [
   ['RefCall', 'Passing', 'Method:Candidates.cs:Safe.Passing#2'],
   ['ParamsCall', 'Need', 'Method:Candidates.cs:Safe.Need#1'],
   ['NamedCall', 'Label', 'Method:Candidates.cs:Safe.Label#2'],
-  // Extension receiver conversions include boxing. Lifting Stamp to Stamp? is ineligible here.
+  // The receiver of an extension method converts by identity, implicit reference or boxing only
+  // (C# spec, extension method invocations), never by a nullable lifting: a Stamp receiver
+  // cannot reach Describe(this Stamp?), so Roslyn binds Boxed to Describe(this object)
+  // and Nullable to Describe(this Stamp?).
   ['Boxed', 'Describe', 'Method:Candidates.cs:Candidates.Describe#1~object'],
   ['Nullable', 'Describe', 'Method:Candidates.cs:Candidates.Describe#1~Stamp?'],
-  // A using static directive contributes the type's extensions to receiver-form lookup.
+  // A using static directive imports the extension methods of that type for receiver-form
+  // calls (C# spec, using static directives), so Roslyn binds x.Visible() to Yes.Visible
+  // although no using directive imports the StaticImports namespace.
   ['StaticCall', 'Visible', 'Method:Candidates.cs:Yes.Visible#1'],
   ['PairCall', 'Pair', undefined],
   ['ConstructedFloat', 'RealValue', undefined],
