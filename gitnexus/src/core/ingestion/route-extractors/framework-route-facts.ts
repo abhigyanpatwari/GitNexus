@@ -65,6 +65,7 @@ export function extractFrameworkRouteFacts(
   lineOffset = 0,
   lexical: LexicalBindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode),
   constantPaths?: (node: Node) => FrameworkPaths | null,
+  rejectsLiteral?: (path: string) => boolean,
 ): FrameworkRouteFacts {
   const filePath = parsedFile.filePath;
   const facts: FrameworkRouteFacts = {
@@ -78,8 +79,17 @@ export function extractFrameworkRouteFacts(
     invocations: [],
   };
   const { bindingId, isGlobal, ambiguous } = lexical;
+  // A literal is read as written, and the provider says which ones Express 5 rejects, so a literal
+  // and the same text through a constant get the same judgment of the throw. A literal array is
+  // rejected as a whole when one element is: the registration throws before it adds any.
+  const literalOf = (node: Node): FrameworkPaths | null => {
+    const paths = literalPaths(node);
+    return paths && rejectsLiteral && paths.some(rejectsLiteral)
+      ? { hono: paths, express: 'rejected-literal' }
+      : paths;
+  };
   const pathsOf = (node: Node | undefined): FrameworkPaths | null =>
-    node ? (literalPaths(node) ?? constantPaths?.(node) ?? null) : null;
+    node ? (literalOf(node) ?? constantPaths?.(node) ?? null) : null;
   // Builders and mounts take one path argument. A verb needs a handler as well.
   const callPaths = (method: string | undefined, arguments_: Node[]): FrameworkPaths | null => {
     const takesPath =

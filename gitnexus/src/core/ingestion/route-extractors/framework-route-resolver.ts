@@ -31,6 +31,13 @@ function externalFrameworkImport(
   return undefined;
 }
 
+/**
+ * The paths a registration publishes, or `null` or `undefined` when it is withheld. Hono accepts
+ * every path it can read. For Express, a path that only Express 4 accepts is published when the
+ * manifest shows Express 4, and withheld otherwise. A folded constant of class `unverified` stays
+ * withheld even then; a literal Express 5 rejects (`rejected-literal`) is published on Express 4
+ * as written, as it always was.
+ */
 function pathsFor(
   paths: FrameworkPaths | null,
   allocation: FrameworkAllocation,
@@ -39,7 +46,8 @@ function pathsFor(
   if (Array.isArray(paths)) return paths;
   if (
     allocation.kind === 'hono' ||
-    (allocation.optionalParameters && paths.express === 'optional-parameter')
+    (allocation.optionalParameters &&
+      (paths.express === 'optional-parameter' || paths.express === 'rejected-literal'))
   )
     return paths.hono;
   return paths.express === 'unknown' ? undefined : null;
@@ -65,10 +73,11 @@ function instanceCallPaths(
 
 /**
  * `use` and the verb methods return the application, so a call chained after one whose own path is
- * withheld still registers: only that registration's path stays withheld. An absent or unknown
- * path does not end the chain. A version-sensitive one (`/ab+cd`, `/:id?`, `/:índice`) does unless
- * the manifest shows Express 4: Express 5 throws on most of them, and a call after the throw
- * never ran.
+ * withheld still registers: only that registration's path stays withheld. A call after a
+ * registration that throws never ran. Express 5 throws on a path that is version-sensitive
+ * (`/ab+cd`, `/:id?`), written as a constant or as a literal, so the chain goes on only when the
+ * manifest shows Express 4, whichever way the path is written. A plain, absent or unknown path
+ * (`/v{1}`, `/:índice`) does not throw and does not end the chain. Hono accepts every path it can read.
  */
 function chainContinues(paths: FrameworkPaths | null, allocation: FrameworkAllocation): boolean {
   if (!paths || Array.isArray(paths) || allocation.kind === 'hono') return true;
