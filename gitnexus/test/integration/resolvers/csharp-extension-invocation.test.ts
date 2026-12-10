@@ -111,6 +111,20 @@ checkInvocations(
 );
 
 checkInvocations(
+  'out-declarations',
+  ['Program.cs'],
+  [
+    ['Typed', 'Writing', 'Method:Program.cs:Ext.Writing#2~Ticket,out int'],
+    ['Inferred', 'Writing', 'Method:Program.cs:Ext.Writing#2~Ticket,out int'],
+    ['Text', 'Mixed', 'Method:Program.cs:Ext.Mixed#2~Ticket,out string'],
+  ],
+  [
+    ['Wide', 'Writing', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+    ['WrongMode', 'Mixed', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+  ],
+);
+
+checkInvocations(
   'review-lookup',
   ['Program.cs'],
   [

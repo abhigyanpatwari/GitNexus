@@ -221,6 +221,7 @@ function referenceArgumentFit(
     (arg.storage === 'out-only' && arg.mode !== 'out')
   )
     return 'unknown';
+  if (arg.type === 'var') return 'yes';
   // Equal simple names need not identify the same type in two files.
   if (!knownRefType(arg.type) || !knownRefType(type)) return 'unknown';
   return arg.type === type ? 'yes' : 'no';

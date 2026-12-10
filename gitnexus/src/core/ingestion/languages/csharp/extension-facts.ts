@@ -280,6 +280,18 @@ function applyLocalArgument(
   }
 }
 
+/** `out int fresh` and `out var fresh` declare new writable storage. A written
+ * predefined type must equal the parameter's; `var` takes the parameter's type. */
+function applyOutDeclaration(value: ExtensionArgument, expr: SyntaxNode): void {
+  const type = expr.childForFieldName('type');
+  const name = expr.childForFieldName('name');
+  if (!type || !name) return;
+  value.variable = name.text;
+  value.storage = 'writable';
+  if (type.type === 'implicit_type') value.type = 'var';
+  else if (type.type === 'predefined_type') value.type = type.text;
+}
+
 export function recordExtensionCall(
   facts: FileFacts,
   name: SyntaxNode,
@@ -299,6 +311,8 @@ export function recordExtensionCall(
     const mode = arg.children.find((child) => ['ref', 'out', 'in'].includes(child.type));
     if (mode) value.mode = mode.type;
     if (expr?.type === 'identifier') applyLocalArgument(value, expr, localReference);
+    if (expr?.type === 'declaration_expression' && mode?.type === 'out')
+      applyOutDeclaration(value, expr);
     if (expr?.type === 'integer_literal') value.integer = expr.text;
     if (expr?.type === 'default_expression' && expr.text === 'default') value.type = 'default';
     return value;
