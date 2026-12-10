@@ -61,7 +61,8 @@ export const embeddingsSyncCommand = async (
     options.nodeLimit === undefined
       ? undefined
       : parseIntegerOption(options.nodeLimit, '--node-limit', { minimum: 0 });
-  if (nodeLimit !== undefined && !options.generation)
+  if (options.generation === '') throw new Error('--generation must not be empty');
+  if (nodeLimit !== undefined && options.generation === undefined)
     throw new Error('--node-limit requires a pinned --generation');
 
   const placement = options.branch ? await resolveBranchPlacement(repoPath, options.branch) : {};
@@ -85,7 +86,7 @@ export const embeddingsSyncCommand = async (
     const initial = await loadMeta(metaDir);
     if (options.branch && initial && initial.branch !== options.branch)
       throw new Error('Requested branch does not own this index slot');
-    if (options.generation)
+    if (options.generation !== undefined)
       requireGraphGeneration(options.generation, initial?.graphGeneration?.id);
     const recoveryCheckpoint = initial?.embeddingCheckpoint;
     if (recoveryCheckpoint && Object.hasOwn(recoveryCheckpoint, 'recovery')) {

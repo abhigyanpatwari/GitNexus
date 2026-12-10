@@ -214,6 +214,16 @@ describe('embeddingsSyncCommand writer safety (#3065)', () => {
     await Promise.all(tmpDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   });
 
+  it('rejects an explicitly empty generation before acquiring the writer lock', async () => {
+    const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
+    await expect(embeddingsSyncCommand('/tmp/emb-sync-repo', { generation: '' })).rejects.toThrow(
+      '--generation must not be empty',
+    );
+    expect(getStoragePathsMock).not.toHaveBeenCalled();
+    expect(acquireIndexLockMock).not.toHaveBeenCalled();
+    expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+  });
+
   it('accounts for the running process heap when sync cannot respawn', async () => {
     await store();
     await run();

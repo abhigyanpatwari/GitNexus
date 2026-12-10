@@ -563,6 +563,29 @@ describe('shared-store logical generations', () => {
     },
   );
 
+  it('does not recreate a member retired after reader admission but before pin creation', async () => {
+    const meta = { ...readyVectors(), repoPath: path.join(root, 'removed-checkout') };
+    await saveMeta(slot, meta);
+    const open = vi.fn(async () => {});
+    const mkdir = fs.mkdir.bind(fs);
+    const spy = vi.spyOn(fs, 'mkdir').mockImplementation(async (directory, options) => {
+      if (directory === path.join(slot, 'embedding-readers')) {
+        const collected = await reclaimSharedStore(layout.root, { gc: true });
+        expect(collected.droppedMembers).toEqual([slot]);
+        expect(collected.storeRemoved).toBe(true);
+      }
+      return mkdir(directory, options);
+    });
+    try {
+      await expect(pinDeferredVector(slot, meta, open)).resolves.toBeUndefined();
+      expect(open).not.toHaveBeenCalled();
+      expect(spy).toHaveBeenCalledWith(path.join(slot, 'embedding-readers'), { mode: 0o700 });
+      await expect(fs.stat(slot)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('retires an orphan even when the member index lock has no filesystem directory', async () => {
     await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
     const locks = await import('../../src/storage/index-lock.js');
