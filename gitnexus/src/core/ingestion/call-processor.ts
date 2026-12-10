@@ -918,6 +918,13 @@ export const matchFetchRouteKeys = (
   return tied ? undefined : best;
 };
 
+interface FetchEdgeEvidence {
+  via: Set<string>;
+  bases: Set<string>;
+  /** Each request identity, with the sends that made it: the readings of one send are one send. */
+  requests: Map<string, Set<number | ExtractedFetchCall>>;
+}
+
 export interface MountedFetchRoutes {
   urls: Map<string, string[]>;
   methods: Map<string, string | undefined>;
@@ -949,8 +956,14 @@ export function requestRouteKeys(
   return [...keys];
 }
 
-/** An ambiguous ordinary match still contributes to the file's historical request count. */
-function matchesOrdinaryRoute(
+/**
+ * A request that reaches routes and links none still contributes to the file's historical
+ * request count. A request under a base counts for a match of any kind, a method-mounted route
+ * included, for the method it is sent with may be the one reason nothing links; a plain request
+ * counts only for an ordinary route, as before.
+ */
+function matchesCountedRoute(
+  call: ExtractedFetchCall,
   normalized: string,
   served: Map<string, string[]>,
   mounts?: MountedFetchRoutes,
@@ -958,11 +971,66 @@ function matchesOrdinaryRoute(
   for (const [url, keys] of served) {
     if (
       routeMatches(normalized, url) &&
-      keys.some((key) => !mounts?.methods.has(key) || mounts.ordinary.has(key))
+      (call.underBase !== undefined ||
+        keys.some((key) => !mounts?.methods.has(key) || mounts.ordinary.has(key)))
     )
       return true;
   }
   return false;
+}
+
+/** The method a request under a base is known to use: the base's own reading, else the call's. */
+function underBaseMethod(call: ExtractedFetchCall): string | undefined {
+  return call.urlBase?.method ?? call.httpMethod;
+}
+
+/** The URL a route key names: `GET /x` and `POST /x` are two keys of the URL `/x`. */
+function routeKeyUrl(key: string): string {
+  return key.startsWith('/') ? key : key.slice(key.indexOf(' ') + 1);
+}
+
+/** The routes a request links: those its mounts allow, and under a base the ones its method reaches. */
+function routeKeysForRequest(
+  call: ExtractedFetchCall,
+  normalized: string,
+  routes: Map<string, string[]>,
+  mounts?: MountedFetchRoutes,
+): string[] {
+  const keys = requestRouteKeys(call, normalized, routes, mounts);
+  const method = call.underBase && underBaseMethod(call);
+  if (!method) return keys;
+  return keys.filter((key) => key.startsWith('/') || key.startsWith(`${method} `));
+}
+
+function recordFetchSite(
+  edge: FetchEdgeEvidence,
+  call: ExtractedFetchCall,
+  callable: string | undefined,
+): void {
+  const owner = callable?.includes('|') ? undefined : callable;
+  if (owner !== undefined) edge.via.add(owner);
+  if (call.requestSite) {
+    const method = call.underBase && underBaseMethod(call);
+    const siteOwner = owner || (call.enclosingId === null ? '-' : '');
+    const identity = `${call.requestSite}:${method || ''}:${siteOwner}`;
+    // The readings of one send share its `site`; two sends of one URL from one wrapper at one
+    // caller location differ by it, and a call that carries none is a send of its own.
+    const sends = edge.requests.get(identity) ?? new Set<number | ExtractedFetchCall>();
+    sends.add(call.site ?? call);
+    edge.requests.set(identity, sends);
+  }
+  if (call.underBase !== undefined && !call.underBase.includes('|')) edge.bases.add(call.underBase);
+}
+
+function appendFetchSites(reason: string, edge: FetchEdgeEvidence): string {
+  if (edge.bases.size > 0) {
+    // One field per send, so the reader of the edge counts two sends of one URL as two requests.
+    for (const request of [...edge.requests.keys()].sort(compareCodeUnits)) {
+      reason += `|site:${request}`.repeat(edge.requests.get(request)?.size ?? 1);
+    }
+  }
+  for (const base of [...edge.bases].sort(compareCodeUnits)) reason += `|base:${base}`;
+  return reason;
 }
 
 /**
@@ -981,6 +1049,15 @@ function matchesOrdinaryRoute(
  * the requesting function (#3644). A site outside any callable adds no field,
  * so a reason without attribution reads as before. An id that itself contains
  * the field separator cannot be carried and is left out rather than split.
+ *
+ * A request linked under the path its base constant holds adds one
+ * `|base:<name>=<path>` field: the name its URL opens with and the path that
+ * name holds, `|base:API_BASE=/api` for `${API_BASE}/users` linked to
+ * `/api/users`. The route's path is then not the path the request is written
+ * with, and the field lets a reader of the edge find that request in the file.
+ * Such an edge also lists its sends, one `|site:<row>:<column>:<method>:<owner>`
+ * field each: a wrapper that sends one URL twice from one caller location lists
+ * the field twice, and the readings of one send are one send.
  */
 export const processNextjsFetchRoutes = (
   graph: KnowledgeGraph,
@@ -991,17 +1068,44 @@ export const processNextjsFetchRoutes = (
 ) => {
   const keysByCall = new Map<ExtractedFetchCall, string[]>();
   // Pre-count how many route URLs each consumer file matches (for confidence
-  // attribution). Counts once per call that matches any URL — independent of how
-  // many verbs share that URL — so the multi-fetch heuristic is unchanged.
+  // attribution). A call without a site counts once when it matches any URL —
+  // independent of how many verbs share that URL — so the multi-fetch heuristic
+  // is unchanged.
+  //
+  // The readings of one request share a `site`, and count by the URLs of the
+  // routes they link, the ones the edges below are drawn to: once when they
+  // link one URL (every verb served there is one), twice when they link two,
+  // which leaves the accessed keys with two candidate routes as two requests
+  // would. Readings that match routes and
+  // link none, a tie or a method no route there serves, count once as a call
+  // without a site does; readings that match no route count for nothing. A
+  // reading under a base matches a route of any kind; any other reading
+  // matches ordinary routes only, so a method-mounted route it does not reach
+  // adds nothing (`matchesCountedRoute`). The order of the routes plays no part.
   const routeCountByFile = new Map<string, number>();
+  const count = (filePath: string, requests: number) =>
+    routeCountByFile.set(filePath, (routeCountByFile.get(filePath) ?? 0) + requests);
+  const sites = new Map<number, { filePath: string; routes: Set<string> }>();
   for (const call of fetchCalls) {
     const normalized = normalizeFetchURL(call.fetchURL);
     if (!normalized) continue;
-    const keys = requestRouteKeys(call, normalized, routeUrlToKeys, mounts);
+    const keys = routeKeysForRequest(call, normalized, routeUrlToKeys, mounts);
     keysByCall.set(call, keys);
-    if (keys.length || matchesOrdinaryRoute(normalized, routeUrlToKeys, mounts))
-      routeCountByFile.set(call.filePath, (routeCountByFile.get(call.filePath) ?? 0) + 1);
+    if (!keys.length && !matchesCountedRoute(call, normalized, routeUrlToKeys, mounts)) continue;
+    if (call.site === undefined) {
+      count(call.filePath, 1);
+      continue;
+    }
+    let site = sites.get(call.site);
+    if (!site) {
+      site = { filePath: call.filePath, routes: new Set() };
+      sites.set(call.site, site);
+    }
+    // The keys of one URL are one per verb. A request counts by the URLs its readings link, not
+    // by a verb's key: two verbs at one URL are one route to count, a relocated URL is another.
+    for (const key of keys) site.routes.add(routeKeyUrl(key));
   }
+  for (const { filePath, routes } of sites.values()) count(filePath, Math.max(routes.size, 1));
 
   const callables = new EnclosingCallableIndex(graph, new Set(fetchCalls.map((c) => c.filePath)));
 
@@ -1010,7 +1114,7 @@ export const processNextjsFetchRoutes = (
   // callable that contains it.
   const edges = new Map<
     string,
-    { sourceId: string; targetId: string; filePath: string; via: Set<string> }
+    FetchEdgeEvidence & { sourceId: string; targetId: string; filePath: string }
   >();
   for (const call of fetchCalls) {
     const routeKeys = keysByCall.get(call);
@@ -1024,10 +1128,17 @@ export const processNextjsFetchRoutes = (
       const id = generateId('FETCHES', `${sourceId}->${targetId}`);
       let edge = edges.get(id);
       if (edge === undefined) {
-        edge = { sourceId, targetId, filePath: call.filePath, via: new Set<string>() };
+        edge = {
+          sourceId,
+          targetId,
+          filePath: call.filePath,
+          via: new Set<string>(),
+          bases: new Set<string>(),
+          requests: new Map(),
+        };
         edges.set(id, edge);
       }
-      if (callable !== undefined && !callable.includes('|')) edge.via.add(callable);
+      recordFetchSite(edge, call, callable);
     }
   }
 
@@ -1051,6 +1162,8 @@ export const processNextjsFetchRoutes = (
     for (const via of [...edge.via].sort(compareCodeUnits)) {
       reason = `${reason}|via:${via}`;
     }
+    // A based edge may include several distinct requests with the same spelling.
+    reason = appendFetchSites(reason, edge);
 
     graph.addRelationship({
       id,
