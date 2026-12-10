@@ -9,6 +9,8 @@ namespace Probe
         public Action Stay = () => Console.WriteLine("Base.Stay delegate");
     }
     public partial class D : Base { }
+    // C# member lookup (spec 12.5) removes members that cannot be invoked before it applies hiding,
+    // so this declaration does not hide the inherited delegate: Roslyn binds d.Go() in PartialHides to Base.Go.
     public partial class D { public new Widget Go { get; } }
     public static class Ext
     {
