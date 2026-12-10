@@ -265,7 +265,7 @@ checkInvocations(
     ['cNativeU', 'NativeU', 'Method:Program.cs:Ext.NativeU#2'],
     ['cUnrelated', 'Check', 'Method:Unrelated.cs:Proof.Check#2'],
   ],
-  [],
+  [['cNativeChar', 'Prefer', 'conversion-rank-tied']],
   'csharp-native-arguments',
 );
 

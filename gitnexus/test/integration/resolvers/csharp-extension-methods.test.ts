@@ -561,8 +561,9 @@ const ROWS: readonly Row[] = [
   // `int?`), so it must not rule out Rate(int?) and leave Rate(object), which
   // the compiler does not pick. Like main, this records no target.
   { source: 'RateNull', member: 'Rate', targets: [] },
-  // Whether an `int` constant fits `byte` depends on its value, so it must not
-  // outrank Pick(object), which the compiler picks for 1000. Like main, no target.
+  // Roslyn binds order.Pick(1000) to Pick(object): the constant does not fit byte. Whether an
+  // `int` constant fits depends on its value, which this ranker does not carry, so it must
+  // not link Pick(byte) (it would for 1) and records no target for either overload.
   { source: 'PickLarge', member: 'Pick', targets: [] },
   // A conversion that holds for every value still outranks `object`.
   {
