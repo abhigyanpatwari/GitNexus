@@ -19,6 +19,8 @@ export interface RustMacroInput {
   /** The offset of each comma that is a direct child of the token tree, in string indices. One
    * inside a nested delimiter belongs to a token tree of its own and is not listed. */
   readonly commas?: readonly number[];
+  /** The offset of each `if` that is a direct child of the token tree (the guard of `matches!`). */
+  readonly guards?: readonly number[];
 }
 
 /** Only resolved source calls inside the argument tokens belong to the enclosing statement.
@@ -70,32 +72,72 @@ export function rustMacroInput(
   const commas = tokens.children
     .filter((child) => child.type === ',')
     .map((comma) => comma.startIndex - tokens.startIndex);
+  const guards = tokens.children
+    .filter((child) => child.type === 'if')
+    .map((guard) => guard.startIndex - tokens.startIndex);
   return {
     path: rustVisibilityTokens(macro),
     tokens: tokens.text,
     origin: tokens.startPosition,
     ...(commas.length > 0 && { commas }),
+    ...(guards.length > 0 && { guards }),
   };
 }
 
+/** How a macro's tokens are read as expressions: `list` is every comma-separated expression, `array`
+ * the same with the array repeat syntax (`[x; n]`), `first` only the expression before the first
+ * comma that follows a complete expression (the rest is a pattern and a guard). */
+export type RustArgumentForm = 'list' | 'array' | 'first';
+
 /** Parentheses give comma-separated fragments expression grammar, regardless
- * of the invocation delimiter. vec! also accepts array repeat syntax. */
-function parseArguments(content: string, standard?: string): SyntaxNode | undefined {
-  const source = standard === 'vec' ? '[' + content + '];' : '(' + content + ');';
+ * of the invocation delimiter. */
+function parseArguments(content: string, array: boolean): SyntaxNode | undefined {
+  const source = array ? '[' + content + '];' : '(' + content + ');';
   const root = parseMacroSource(source);
   if (!root.hasError) return root.firstNamedChild?.firstNamedChild ?? undefined;
 }
 
-/** Parse only after the registry and the matched arm establish an evaluation contract. */
-export function rustArgumentList(input: RustMacroInput, standard?: string): SyntaxNode | undefined {
-  if (standard !== 'matches') return parseArguments(input.tokens.slice(1, -1), standard);
-  // The scrutinee of matches! ends at the first comma that follows a complete expression. A comma
-  // between the generic arguments of a turbofish or a qualified path, or between closure
-  // parameters, is a direct child of the token tree too; the text before it is no expression.
+/** The first expression of the tokens and the comma that ends it. A comma between the generic
+ * arguments of a turbofish or a qualified path, or between closure parameters, is a direct child of
+ * the token tree too; the text before it is no expression. */
+function firstExpression(input: RustMacroInput): { list: SyntaxNode; comma: number } | undefined {
   for (const comma of input.commas ?? []) {
-    const scrutinee = parseArguments(input.tokens.slice(1, comma));
-    if (scrutinee) return scrutinee;
+    const list = parseArguments(input.tokens.slice(1, comma), false);
+    if (list) return { list, comma };
   }
+}
+
+/** Parse only after the registry and the matched arm establish an evaluation contract. */
+export function rustArgumentList(
+  input: RustMacroInput,
+  form: RustArgumentForm = 'list',
+): SyntaxNode | undefined {
+  if (form === 'first') return firstExpression(input)?.list;
+  return parseArguments(input.tokens.slice(1, -1), form === 'array');
+}
+
+const blank = (text: string): string => text.replaceAll(/[^\n]/g, ' ');
+
+/** The guard of a `matches!` (`pattern if guard`) as an expression whose text keeps its place in the
+ * tokens, and the names the pattern binds, which the guard may call. */
+export function rustMatchesGuard(
+  input: RustMacroInput,
+): { expression: SyntaxNode; bindings: ReadonlySet<string> } | undefined {
+  const first = firstExpression(input);
+  const at = input.guards?.find((guard) => guard > (first?.comma ?? Infinity));
+  if (!first || at === undefined) return;
+  const guard = input.tokens.slice(at + 2, -1).replace(/,\s*$/u, '');
+  // The text before the guard becomes blanks, so the guard stays where it was written.
+  const root = parseMacroSource(blank(input.tokens.slice(0, at + 1)) + '(' + guard + ');');
+  const expression = root.hasError
+    ? undefined
+    : root.firstNamedChild?.firstNamedChild?.firstNamedChild;
+  if (!expression) return;
+  const pattern = input.tokens.slice(first.comma + 1, at);
+  return {
+    expression,
+    bindings: new Set(pattern.match(/[\p{XID_Start}_][\p{XID_Continue}]*/gu) ?? []),
+  };
 }
 
 /** Names active at one point in a separately parsed argument. */

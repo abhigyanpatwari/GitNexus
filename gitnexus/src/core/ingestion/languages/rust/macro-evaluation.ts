@@ -3,6 +3,8 @@ import {
   parseMacroSource,
   rustMacroInput,
   rustArgumentList,
+  rustMatchesGuard,
+  type RustArgumentForm,
   type RustMacroInput,
 } from './macro-argument-calls.js';
 
@@ -14,7 +16,7 @@ export const isStandardCrate = (name: string | undefined): name is StandardCrate
 /** What the index knows of one macro of the standard library. */
 interface StandardFacts {
   /** The crates that export it: `std` re-exports what `core` and `alloc` do, and adds its own. */
-  readonly crates: readonly StandardCrate[];
+  readonly crates: ReadonlySet<StandardCrate>;
   /** `all` evaluates each argument; `assertion` its operands (a message only on failure); `first`
    * only the first (the rest is a pattern); `none` takes tokens or literals, no expression. */
   readonly arguments: 'all' | 'assertion' | 'first' | 'none';
@@ -26,50 +28,53 @@ interface StandardFacts {
   readonly items?: true;
   /** The module of a macro that is not in the macro prelude (`std::task::ready!`). */
   readonly module?: string;
+  /** Its tokens are read as an array (`vec![x; n]`) rather than as a list of expressions. */
+  readonly array?: true;
 }
 
-const BOTH: readonly StandardCrate[] = ['std', 'core'];
-const ASSERTION_CRATES = BOTH;
+const STD_CORE: ReadonlySet<StandardCrate> = new Set(['std', 'core']);
+const STD_ALLOC: ReadonlySet<StandardCrate> = new Set(['std', 'alloc']);
+const STD_ONLY: ReadonlySet<StandardCrate> = new Set(['std']);
 const FACTS: Readonly<Record<string, StandardFacts>> = {
-  print: { crates: ['std'], arguments: 'all' },
-  println: { crates: ['std'], arguments: 'all' },
-  eprint: { crates: ['std'], arguments: 'all' },
-  eprintln: { crates: ['std'], arguments: 'all' },
-  format: { crates: ['std', 'alloc'], arguments: 'all' },
-  format_args: { crates: BOTH, arguments: 'all' },
-  write: { crates: BOTH, arguments: 'all' },
-  writeln: { crates: BOTH, arguments: 'all' },
-  vec: { crates: ['std', 'alloc'], arguments: 'all' },
-  dbg: { crates: ['std'], arguments: 'all' },
-  try: { crates: BOTH, arguments: 'all' },
-  panic: { crates: BOTH, arguments: 'all', diverges: true },
-  unreachable: { crates: BOTH, arguments: 'all', diverges: true },
-  todo: { crates: BOTH, arguments: 'all', diverges: true },
-  unimplemented: { crates: BOTH, arguments: 'all', diverges: true },
-  assert: { crates: ASSERTION_CRATES, arguments: 'assertion', assertion: 'condition' },
-  assert_eq: { crates: ASSERTION_CRATES, arguments: 'assertion', assertion: 'equal' },
-  assert_ne: { crates: ASSERTION_CRATES, arguments: 'assertion', assertion: 'unequal' },
-  debug_assert: { crates: ASSERTION_CRATES, arguments: 'assertion', assertion: 'condition' },
-  debug_assert_eq: { crates: ASSERTION_CRATES, arguments: 'assertion', assertion: 'equal' },
-  debug_assert_ne: { crates: ASSERTION_CRATES, arguments: 'assertion', assertion: 'unequal' },
-  matches: { crates: BOTH, arguments: 'first' },
-  ready: { crates: BOTH, arguments: 'all', module: 'task' },
-  pin: { crates: BOTH, arguments: 'all', module: 'pin' },
-  env: { crates: BOTH, arguments: 'none' },
-  option_env: { crates: BOTH, arguments: 'none' },
-  concat: { crates: BOTH, arguments: 'none' },
-  stringify: { crates: BOTH, arguments: 'none' },
-  line: { crates: BOTH, arguments: 'none' },
-  column: { crates: BOTH, arguments: 'none' },
-  file: { crates: BOTH, arguments: 'none' },
-  module_path: { crates: BOTH, arguments: 'none' },
-  cfg: { crates: BOTH, arguments: 'none' },
-  include_str: { crates: BOTH, arguments: 'none' },
-  include_bytes: { crates: BOTH, arguments: 'none' },
-  compile_error: { crates: BOTH, arguments: 'none' },
-  is_x86_feature_detected: { crates: ['std'], arguments: 'none' },
-  include: { crates: BOTH, arguments: 'none', items: true },
-  thread_local: { crates: ['std'], arguments: 'none', items: true },
+  print: { crates: STD_ONLY, arguments: 'all' },
+  println: { crates: STD_ONLY, arguments: 'all' },
+  eprint: { crates: STD_ONLY, arguments: 'all' },
+  eprintln: { crates: STD_ONLY, arguments: 'all' },
+  format: { crates: STD_ALLOC, arguments: 'all' },
+  format_args: { crates: STD_CORE, arguments: 'all' },
+  write: { crates: STD_CORE, arguments: 'all' },
+  writeln: { crates: STD_CORE, arguments: 'all' },
+  vec: { crates: STD_ALLOC, arguments: 'all', array: true },
+  dbg: { crates: STD_ONLY, arguments: 'all' },
+  try: { crates: STD_CORE, arguments: 'all' },
+  panic: { crates: STD_CORE, arguments: 'all', diverges: true },
+  unreachable: { crates: STD_CORE, arguments: 'all', diverges: true },
+  todo: { crates: STD_CORE, arguments: 'all', diverges: true },
+  unimplemented: { crates: STD_CORE, arguments: 'all', diverges: true },
+  assert: { crates: STD_CORE, arguments: 'assertion', assertion: 'condition' },
+  assert_eq: { crates: STD_CORE, arguments: 'assertion', assertion: 'equal' },
+  assert_ne: { crates: STD_CORE, arguments: 'assertion', assertion: 'unequal' },
+  debug_assert: { crates: STD_CORE, arguments: 'assertion', assertion: 'condition' },
+  debug_assert_eq: { crates: STD_CORE, arguments: 'assertion', assertion: 'equal' },
+  debug_assert_ne: { crates: STD_CORE, arguments: 'assertion', assertion: 'unequal' },
+  matches: { crates: STD_CORE, arguments: 'first' },
+  ready: { crates: STD_CORE, arguments: 'all', module: 'task' },
+  pin: { crates: STD_CORE, arguments: 'all', module: 'pin' },
+  env: { crates: STD_CORE, arguments: 'none' },
+  option_env: { crates: STD_CORE, arguments: 'none' },
+  concat: { crates: STD_CORE, arguments: 'none' },
+  stringify: { crates: STD_CORE, arguments: 'none' },
+  line: { crates: STD_CORE, arguments: 'none' },
+  column: { crates: STD_CORE, arguments: 'none' },
+  file: { crates: STD_CORE, arguments: 'none' },
+  module_path: { crates: STD_CORE, arguments: 'none' },
+  cfg: { crates: STD_CORE, arguments: 'none' },
+  include_str: { crates: STD_CORE, arguments: 'none' },
+  include_bytes: { crates: STD_CORE, arguments: 'none' },
+  compile_error: { crates: STD_CORE, arguments: 'none' },
+  is_x86_feature_detected: { crates: STD_ONLY, arguments: 'none' },
+  include: { crates: STD_CORE, arguments: 'none', items: true },
+  thread_local: { crates: STD_ONLY, arguments: 'none', items: true },
 };
 const STANDARD_FACTS: ReadonlyMap<string, StandardFacts> = new Map(Object.entries(FACTS));
 
@@ -88,7 +93,7 @@ export function standardMacroAt(
 ): MacroEvaluation | undefined {
   const facts = STANDARD_FACTS.get(name);
   if (facts?.module !== module || facts === undefined) return undefined;
-  if (crate !== undefined && !facts.crates.includes(crate)) return undefined;
+  if (crate !== undefined && !facts.crates.has(crate)) return undefined;
   return crate === undefined ? { standard: name } : { standard: name, crate };
 }
 
@@ -545,7 +550,7 @@ const STANDARD_BY_NAME: ResolveMacro = (path) => {
 };
 
 // What a transcriber can bring into the block it expands in.
-const ITEMS = [
+const ITEMS = new Set([
   'function_item',
   'struct_item',
   'enum_item',
@@ -560,7 +565,7 @@ const ITEMS = [
   'use_declaration',
   'extern_crate_declaration',
   'macro_definition',
-];
+]);
 
 /** The invocation a statement of the expansion is, or undefined: written as a statement, or as the
  * trailing expression, which the expansion of a statement macro reads as a statement too. */
@@ -579,7 +584,7 @@ function statementItems(block: SyntaxNode): { items: boolean; invokes: string[] 
   const invokes = new Set<string>();
   let items = false;
   for (const statement of block.namedChildren) {
-    items ||= ITEMS.includes(statement.type);
+    items ||= ITEMS.has(statement.type);
     const call = statementInvocation(statement);
     if (!call) continue;
     const path = rustMacroInput(call, true)?.path ?? '';
@@ -770,7 +775,8 @@ function mayFail(
 function standardArguments(standard: string, args: readonly SyntaxNode[]): readonly SyntaxNode[] {
   const facts = standardMacroFacts(standard);
   if (facts?.arguments === 'none') return [];
-  const assertion = facts?.assertion;
+  if (facts?.arguments === 'first') return args.slice(0, 1);
+  const assertion = facts?.arguments === 'assertion' ? facts.assertion : undefined;
   if (assertion === undefined || mayFail(assertion, args)) return args;
   return args.slice(0, ASSERTION_OPERANDS[assertion]);
 }
@@ -850,7 +856,7 @@ function evaluateInvocation(
   const standard = 'standard' in evaluation ? evaluation.standard : undefined;
   if (standard !== undefined && standardMacroFacts(standard)?.arguments === 'none')
     return { evaluation, args: [] };
-  const list = rustArgumentList(input, standard);
+  const list = rustArgumentList(input, argumentForm(standard));
   if (!list) return;
   const args = list.namedChildren.filter((node) => !node.type.endsWith('_comment'));
   return {
@@ -860,6 +866,26 @@ function evaluateInvocation(
         ? standardArguments(evaluation.standard, args)
         : selectedRuleArguments(evaluation.rules, list, args, resolve, depth, budget),
   };
+}
+
+/** How the tokens of the standard macro `standard` are read, from its facts. */
+function argumentForm(standard: string | undefined): RustArgumentForm {
+  const facts = standard === undefined ? undefined : standardMacroFacts(standard);
+  if (facts?.arguments === 'first') return 'first';
+  return facts?.array === true ? 'array' : 'list';
+}
+
+/** The guards the invocation evaluates, with the names each pattern binds: the guard of a
+ * `matches!`, which runs when the pattern matches. */
+export function parseRustMacroGuards(
+  input: RustMacroInput,
+  resolve: ResolveMacro,
+): readonly { expression: SyntaxNode; bindings: ReadonlySet<string> }[] {
+  const evaluation = resolve(input.path);
+  const standard = evaluation && 'standard' in evaluation ? evaluation.standard : undefined;
+  if (argumentForm(standard) !== 'first') return [];
+  const guard = rustMatchesGuard(input);
+  return guard ? [guard] : [];
 }
 
 export function parseRustMacroArguments(

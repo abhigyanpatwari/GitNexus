@@ -104,6 +104,9 @@ interface MacroLookup {
 interface ExportableNames {
   readonly names: ReadonlySet<string>;
   readonly opaque: (glob: ParsedImport) => boolean;
+  /** The glob names a standard crate (`use std::*`, `use core::prelude::v1::*`) and the module that
+   * writes it declares or imports no name of that crate, so it exports standard items only. */
+  readonly standard: (glob: ParsedImport) => boolean;
 }
 
 const STD_PATH = /^(::)?(std|core|alloc)::(?:(\w+)::)?(?:r#)?(\w+)$/u;
@@ -135,7 +138,7 @@ function importedStandard(name: string, context: MacroLookup): MacroEvaluation |
     return standardMacro(name);
 }
 
-const STD_GLOB = /^(?:::)?(?:std|core|alloc)::/u;
+const STD_GLOB = /^(?:::)?(std|core|alloc)(?:::|$)/u;
 
 /**
  * Whether a glob among `imports` may export an item called `name`, which would shadow the
@@ -152,16 +155,13 @@ function globsMayExport(
   imports: ParsedFile['parsedImports'],
   context: Pick<MacroLookup, 'exportable'>,
 ): boolean {
-  const { names, opaque } = context.exportable;
+  const { names, opaque, standard } = context.exportable;
   return imports.some((imp) => {
     if (imp.kind !== 'wildcard') return false;
-    if (isStdGlob(imp, names)) return false;
+    if (standard(imp)) return false;
     return names.has(name) || opaque(imp);
   });
 }
-
-const isStdGlob = (imp: ParsedImport, names: ReadonlySet<string>): boolean =>
-  imp.kind === 'wildcard' && !names.has('std') && STD_GLOB.test(imp.targetRaw);
 
 const STD_CRATE_PATH = /^::(?:std|core|alloc)::/u;
 const STD_RELATIVE_PATH = /^(?:std|core|alloc)::/u;
@@ -354,12 +354,24 @@ function exportableNamesOf(
   context: ImportResolutionWorkspace,
 ): ExportableNames {
   const names = declaredNames(files);
-  const hosts = new Map<ParsedImport, string>();
+  const hosts = new Map<ParsedImport, ParsedFile>();
   for (const file of files)
-    for (const imp of file.parsedImports)
-      if (imp.kind === 'wildcard') hosts.set(imp, file.filePath);
+    for (const imp of file.parsedImports) if (imp.kind === 'wildcard') hosts.set(imp, file);
+  const standard = (glob: ParsedImport): boolean => {
+    const crate = STD_GLOB.exec(glob.targetRaw)?.[1];
+    const file = hosts.get(glob);
+    if (crate === undefined || !file) return false;
+    const scope = glob.declaredAtScope ?? file.moduleScope;
+    const own = (imp: ParsedImport) => (imp.declaredAtScope ?? file.moduleScope) === scope;
+    return (
+      !indexes.scopeTree.getScope(scope)?.bindings.has(crate) &&
+      !file.parsedImports.some(
+        (imp) => own(imp) && ('localName' in imp ? imp.localName === crate : false),
+      )
+    );
+  };
   const classify = (glob: ParsedImport): RustGlobExports => {
-    if (isStdGlob(glob, names)) return 'closed';
+    if (standard(glob)) return 'closed';
     const target = resolvedTargetAt(glob.declaredAtScope, glob.atRange, { indexes });
     return target === undefined ? 'opaque' : { target };
   };
@@ -367,12 +379,12 @@ function exportableNamesOf(
   const opaque = (glob: ParsedImport): boolean => {
     let result = known.get(glob);
     if (result === undefined) {
-      result = rustGlobIsOpaque(glob, hosts.get(glob) ?? '', context, classify);
+      result = rustGlobIsOpaque(glob, hosts.get(glob)?.filePath ?? '', context, classify);
       known.set(glob, result);
     }
     return result;
   };
-  return { names, opaque };
+  return { names, opaque, standard };
 }
 
 function indexMacros(files: readonly ParsedFile[]) {

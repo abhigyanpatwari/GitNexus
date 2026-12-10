@@ -40,6 +40,7 @@ import {
   macroDefinitionEvaluation,
   statementWritesItems,
   parseRustMacroArguments,
+  parseRustMacroGuards,
   MAX_MACRO_NESTING,
   type MacroEvaluation,
 } from './macro-evaluation.js';
@@ -828,6 +829,12 @@ export function synthesizeRustMacroArgumentCalls(
     inCallingScope(expression, resolve),
   ))
     out.push(...expressionMacroCalls(expression, resolve, inherited, depth));
+  for (const { expression, bindings } of parseRustMacroGuards(input, resolve)) {
+    if (!inCallingScope(expression, resolve)) continue;
+    out.push(
+      ...expressionMacroCalls(expression, resolve, new Set([...inherited, ...bindings]), depth),
+    );
+  }
   return out.map((match) =>
     Object.fromEntries(
       Object.entries(match).map(([tag, capture]) => [

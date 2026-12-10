@@ -49,6 +49,8 @@ fn m_debug_assert_ne() { debug_assert_ne!(counted(), 8); } // 1 or 0
 // matches! evaluates its scrutinee; the pattern holds no call.
 fn m_matches() -> bool { matches!(counted(), 7) } // 1
 // Do not evaluate: the tokens are not an expression, or the macro takes literals only.
+fn m_matches_guard() -> bool { matches!(Some(1), Some(v) if counted() > v) } // 1
+fn m_matches_guard_skipped() -> bool { matches!(None::<i32>, Some(v) if counted() > v) } // 0
 fn m_stringify() -> &'static str { stringify!(counted()) } // 0
 fn m_thread_local() { thread_local! { static LOCAL: Cell<i32> = Cell::new(counted()); } } // 0: lazy
 fn m_thread_local_used() { thread_local! { static LOCAL: Cell<i32> = Cell::new(counted()); } LOCAL.with(|c| c.get()); } // 1
@@ -73,7 +75,7 @@ fn main() {
     assert_eq!([runs_panicking(m_panic), runs_panicking(m_unreachable), runs_panicking(m_todo), runs_panicking(m_unimplemented)], [1; 4]);
     assert_eq!([runs(m_assert), runs(m_assert_message), runs(m_assert_eq), runs(m_assert_ne)], [1, 0, 1, 1]);
     assert_eq!([runs(m_debug_assert), runs(m_debug_assert_message), runs(m_debug_assert_eq), runs(m_debug_assert_ne)], [debug, 0, debug, debug]);
-    assert_eq!(runs(|| { m_matches(); }), 1);
+    assert_eq!([runs(|| { m_matches(); }), runs(|| { m_matches_guard(); }), runs(|| { m_matches_guard_skipped(); })], [1, 1, 0]);
     assert_eq!(runs(|| { m_stringify(); }), 0);
     assert_eq!([runs(m_thread_local), runs(m_thread_local_used)], [0, 1]);
     m_literals();

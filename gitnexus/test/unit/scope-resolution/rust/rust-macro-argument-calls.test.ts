@@ -235,7 +235,22 @@ describe('Rust calls in macro arguments', () => {
       'let hit = matches!(<T as Pair<A, B>>::make(first()), Some(_));',
       ['<T as Pair<A, B>>::make(first())', 'first()'],
     ],
-    ['let hit = matches!(pair::<A, B>(first()), Some(v) if v == second());', ['first()']],
+    [
+      'let hit = matches!(pair::<A, B>(first()), Some(v) if v == second());',
+      ['first()', 'second()'],
+    ],
+    // The pattern of matches! holds no call; its guard runs when the pattern matches and may call
+    // what the pattern does not bind.
+    ['let hit = matches!(first(), Shape::Circle(..));', ['first()']],
+    ['let hit = matches!(first(), Some(v) if second(v));', ['first()', 'second(v)']],
+    ['let hit = matches!(first(), Some(v) if v > limit());', ['first()', 'limit()']],
+    ['let hit = matches!(x, f if f());', []],
+    ['let hit = matches!(x, Some(f) | Other(f) if f(1) && check());', ['check()']],
+    ['let hit = matches!(classify("é😀"), Ünï(_) if limit(),);', ['classify("é😀")', 'limit()']],
+    [
+      'let hit = matches!(x,\n        Some(v)\n            if gate(v) && other());',
+      ['gate(v)', 'other()'],
+    ],
     ['let hit = matches!(|a: i32, b: i32| a + b, _);', []],
     ['let hit = matches!(x as Vec<A, B>, _);', []],
   ])('captures the calls in %s', (body, expected) => {
@@ -534,6 +549,30 @@ describe('Rust calls in macro arguments', () => {
     expect(calls(body)).toEqual(expected);
   });
 
+  // The synthesized range slices the source at exactly the call's text, wherever the call stands in
+  // the tokens: the first line (the wrapper the argument is parsed in replaces the delimiter, it adds
+  // no column), a later line, after multi-byte text, in a nested macro, in each delimiter.
+  it.each([
+    ['the first line', 'fn c() { println!("{}", helper(1)); }', ['helper(1)']],
+    ['right after the delimiter', 'fn c() { dbg!(h(9)); }', ['h(9)']],
+    ['a later line', 'fn c() {\n    println!("{}",\n        helper(2));\n}', ['helper(2)']],
+    ['after multi-byte text', 'fn c() { println!("é😀日本語 {}", helper(3)); }', ['helper(3)']],
+    ['a nested macro', 'fn c() { println!("{}", format!("{}", inner(4))); }', ['inner(4)']],
+    ['brackets', 'fn c() { let v = vec![f(5)]; }', ['f(5)']],
+    ['braces', 'fn c() { wrap!{ f(6) }; }', ['f(6)']],
+    ['an indented line', '    fn c() { assert_eq!(a(12), 1); }', ['a(12)']],
+    ['a matches! guard', 'fn c() { matches!(k(11), Some(_) if g(13)); }', ['k(11)', 'g(13)']],
+  ])('places the calls at exactly their text: %s', (_label, source, expected) => {
+    const names = callMatches(source).map((match) => {
+      const anchor = CALL_TAGS.map((tag) => match[tag]).find((capture) => capture !== undefined);
+      const name = match['@reference.name'];
+      if (!anchor || !name) throw new Error('a synthesized call without an anchor or a name');
+      expect(textAt(source, anchor.range)).toContain(textAt(source, name.range));
+      return textAt(source, anchor.range);
+    });
+    expect(names.sort(compareCodeUnits)).toEqual([...expected].sort(compareCodeUnits));
+  });
+
   it('records each comma as a string index, not a byte offset', () => {
     emitRustScopeCaptures(
       'fn caller() { matches!(classify_é("é😀日本語"), Kind::Ünï(_)); }',
@@ -601,6 +640,12 @@ describe('Rust calls in macro arguments', () => {
 describe('the standard macro table', () => {
   const ROWS = STANDARD_MACRO_ROWS.map((row) => [row.name, row] as const);
   const CRATES = ['std', 'core', 'alloc'] as const;
+
+  it('states why an index and rustc differ, and only then', () => {
+    for (const row of STANDARD_MACRO_ROWS)
+      for (const { runs, linked, why } of row.cases)
+        expect(runs === linked || (why ?? '').length > 0).toBe(true);
+  });
 
   it('lists exactly the macros the source knows, and none that rustc rejects', () => {
     expect([...standardMacroNames()].sort(compareCodeUnits)).toEqual(

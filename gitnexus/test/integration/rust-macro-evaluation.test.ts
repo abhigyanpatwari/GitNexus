@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
@@ -523,9 +524,9 @@ describe('Rust macro argument evaluation', () => {
 
   it.each([
     ...STANDARD_MACRO_ROWS.flatMap((row) =>
-      row.cases.map(([fn, linked]) => [row.name, fn, linked] as const),
+      row.cases.map(({ fn, linked }) => [row.name, fn, linked] as const),
     ),
-    ...STANDARD_PATH_CASES.map(([fn, linked]) => ['path', fn, linked] as const),
+    ...STANDARD_PATH_CASES.map(({ fn, linked }) => ['path', fn, linked] as const),
   ])(
     '%s: %s links the call in its argument as rustc runs it: %s',
     async (_name, fn, linked) => {
@@ -533,6 +534,36 @@ describe('Rust macro argument evaluation', () => {
       expect(callees.includes('Function:src/main.rs:counted')).toBe(linked);
     },
     60000,
+  );
+
+  // rustc: a `std` that another module declares or imports is no name in a module that writes a glob
+  // of the standard crate, so its `format!` is the standard macro (the crate runs every row).
+  it.each(['via_std_star_format', 'via_prelude_star_format', 'via_collections_star_format'])(
+    '%s evaluates the source call to helper next to a standard glob',
+    async (caller) => {
+      expect(await calleesIn('std-names', caller)).toContain('Function:src/main.rs:helper');
+    },
+    60000,
+  );
+
+  // The table is the specification: what it says rustc runs is what the fixture's comment says (its
+  // `main` asserts the counts), and a row where the index differs from rustc says why.
+  const allCases = [...STANDARD_MACRO_ROWS.flatMap((row) => row.cases), ...STANDARD_PATH_CASES];
+  const standardSource = readFileSync(
+    fileURLToPath(
+      new URL('../fixtures/rust-macro-evaluation/std-macros/src/main.rs', import.meta.url),
+    ),
+    'utf8',
+  );
+
+  it.each(allCases.map((row) => [row.fn, row] as const))(
+    '%s: the table agrees with the fixture on what rustc runs',
+    (fn, row) => {
+      const counted = new RegExp(String.raw`^fn ${fn}\b.*// (\d)`, 'mu').exec(standardSource);
+      expect(counted).not.toBeNull();
+      expect(counted?.[1] !== '0').toBe(row.runs);
+      expect(row.runs === row.linked || (row.why ?? '').length > 0).toBe(true);
+    },
   );
 
   it.each(['ambiguous', 'generated'])(
