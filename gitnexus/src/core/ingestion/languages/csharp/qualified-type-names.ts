@@ -736,11 +736,55 @@ class CsharpConstructorNames {
     );
   }
 
+  private literalImport(site: DirectiveSite, owner: Project, access: AccessSite) {
+    const target = this.directiveTarget(site, owner);
+    if (
+      !target?.types ||
+      !typeAccessible(target, access) ||
+      this.typeArgumentFailure(target, owner, access)
+    )
+      return undefined;
+    const parts = target.types;
+    const domain = accessDomain(target, access);
+    return parts.flatMap((part) => {
+      const file = this.files.get(part.filePath);
+      if (!file) return [];
+      return declaredValueMembers(file, part, access.call.site.name).filter(
+        (def) =>
+          def.type === 'Method' &&
+          def.valueNamespaceRestrictions?.includes('static') &&
+          accessibleDeclaration([def], parts, domain),
+      );
+    });
+  }
+
+  /** A using directive belongs to its declaring namespace or compilation unit. */
+  private importedLiteralMethods(start: NameScope, owner: Project, access: AccessSite) {
+    const query = {
+      start,
+      owner,
+      space: this.space(owner),
+      head: access.call.site.name,
+      rest: [],
+      insideDirective: false,
+    };
+    for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
+      const groups = this.visibleImports(scope, query)
+        .filter(({ directive }) => directive.importsMembers)
+        .map((site) => this.literalImport(site, owner, access));
+      if (groups.some((group) => group === undefined)) return undefined;
+      const methods = new Set(groups.flatMap((group) => group ?? []));
+      if (methods.size) return [...methods];
+    }
+    return [];
+  }
+
   /** Compare the same call in each compilation that includes its source file. */
   literalMethod(
     candidates: readonly SymbolDefinition[],
     site: ReferenceSite,
     scopes: ScopeResolutionIndexes,
+    lookUpImports = false,
   ): ReceiverMemberResolution {
     const unknown = { kind: 'unknown', candidateIds: candidates.map((def) => def.nodeId) } as const;
     const source = this.files.get(scopes.scopeTree.getScope(site.inScope)?.filePath ?? '');
@@ -761,8 +805,10 @@ class CsharpConstructorNames {
       const access = this.accessAt(start, owner, call);
       const location = { start, owner, access, insideDirective: false };
       const context = this.conversionContext(location);
-      const visible = candidates.filter((def) => this.visibleMethod(def, owner, access));
-      return selectLiteralMethod(visible, call, context);
+      const visible = lookUpImports
+        ? this.importedLiteralMethods(start, owner, access)
+        : candidates.filter((def) => this.visibleMethod(def, owner, access));
+      return visible ? selectLiteralMethod(visible, call, context) : unknown;
     });
     const [first] = results;
     if (results.length === 1) return first;

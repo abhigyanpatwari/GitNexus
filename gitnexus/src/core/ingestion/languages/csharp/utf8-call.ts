@@ -15,6 +15,7 @@ import { constructorNamesFor } from './qualified-type-names.js';
 import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
 import type { CsharpResolutionConfig } from './resolution-config.js';
 
+const valueDeclarations = new Set(['Variable', 'Field', 'Property', 'Parameter']);
 const namesByIndex = new WeakMap<ScopeResolutionIndexes, ReturnType<typeof constructorNamesFor>>();
 
 function hasUtf8Argument(site: ReferenceSite): boolean {
@@ -45,20 +46,21 @@ export const resolveUtf8FreeCall: NonNullable<ScopeResolver['resolveUnqualifiedC
     .getScope(site.callerScope ?? site.inScope)
     ?.ownedDefs.find((def) => def.type === 'Method' || def.type === 'Constructor');
   const staticCaller = caller?.valueNamespaceRestrictions?.includes('static') === true;
-  const bindings = findAllCallableBindingCandidatesInScope(site.inScope, site.name, scopes, {
-    position: site.atRange,
-    purpose: 'value',
-    callee: true,
-  });
-  const candidates = bindings
-    .filter(({ def, bindings: paths }) => {
-      if (!def.ownerId) return def.type === 'Function';
-      const isStatic = def.valueNamespaceRestrictions?.includes('static');
-      if (owners.has(def.ownerId)) return isStatic || !staticCaller;
-      return isStatic && paths.some((path) => path.visibility === 'static-member-import');
-    })
-    .map((candidate) => candidate.def);
-  return namesByIndex.get(scopes)?.literalMethod(candidates, site, scopes);
+  const lookup = { position: site.atRange, purpose: 'value' as const, callee: true };
+  const claim = lookupNameClaim(site.inScope, site.name, scopes, lookup);
+  const value = claim.bindings.find(({ def }) => valueDeclarations.has(def.type));
+  if (value)
+    return { kind: 'unknown', candidateIds: [value.def.nodeId], detail: 'callee is a value' };
+  const bindings = findAllCallableBindingCandidatesInScope(site.inScope, site.name, scopes, lookup);
+  const lexical = bindings
+    .map(({ def }) => def)
+    .filter((def) => (def.ownerId ? owners.has(def.ownerId) : def.type === 'Function'));
+  const candidates = staticCaller
+    ? lexical.filter(
+        (def) => def.type === 'Function' || def.valueNamespaceRestrictions?.includes('static'),
+      )
+    : lexical;
+  return namesByIndex.get(scopes)?.literalMethod(candidates, site, scopes, lexical.length === 0);
 };
 
 function receiverSide(
