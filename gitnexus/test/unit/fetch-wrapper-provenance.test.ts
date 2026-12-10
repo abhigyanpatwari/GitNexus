@@ -304,6 +304,16 @@ for (const [language, grammar] of [
         true,
       ],
       [
+        'a declared function before `||` fetch (it is truthy)',
+        'function custom() {} function load(url) { const c = custom || fetch; c(url); }',
+        false,
+      ],
+      [
+        'a function expression before `??` fetch',
+        'function load(url) { const c = (() => 1) ?? fetch; c(url); }',
+        false,
+      ],
+      [
         'alias chain through a conditional that can be custom',
         'function load(url, f) { const a = fetch; const b = f ? a : custom; const c = b; c(url); }',
         false,
@@ -347,8 +357,10 @@ for (const [language, grammar] of [
     ])('reads the alias chain of %s', (_shape, source, seed) => {
       const { tree, parsedFile } = analyze(source);
       const fn =
-        tree.rootNode.namedChildren.find((node) => node.type === 'function_declaration') ??
-        tree.rootNode;
+        tree.rootNode.namedChildren.find(
+          (node) =>
+            node.type === 'function_declaration' && node.childForFieldName('name')?.text === 'load',
+        ) ?? tree.rootNode;
       expect(createFetchWrapperContext(tree, parsedFile).facts(fn)).toMatchObject({
         seed,
         forwardsUrl: seed,

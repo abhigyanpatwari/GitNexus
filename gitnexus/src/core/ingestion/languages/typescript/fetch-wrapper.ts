@@ -439,6 +439,13 @@ export function createFetchWrapperContext(
       return false;
     return globalObject(node.childForFieldName('object'));
   };
+  /** A function is truthy and never nullish: `f || x` and `f ?? x` hold `f`, whatever `x` is. */
+  const isFunctionValue = (node: Node | null): boolean => {
+    const operand = unwrap(node);
+    if (operand && LEXICAL_FUNCTION_TYPES.has(operand.type)) return true;
+    const id = operand?.type === 'identifier' ? stableBinding(operand) : undefined;
+    return id !== undefined && boundRegions.has(id);
+  };
   const isBindingOf = (node: Node, known: ReadonlySet<string>): boolean => {
     const id = node.type === 'identifier' ? stableBinding(node) : undefined;
     return id !== undefined && known.has(id);
@@ -447,9 +454,9 @@ export function createFetchWrapperContext(
    * Whether every value `expression` can hold is fetch or a binding of `known`. Both arms of a
    * conditional are values. `a || b` and `a ?? b` hold `a` whenever `a` is a function, which is
    * truthy and never nullish, so only the left operand can decide; a left operand that may be
-   * another value leaves the result open. With `fallback`, the right operand decides instead:
-   * `options.fetch ?? fetch` is a function whose default is fetch, and a caller can supply
-   * another. An explicit stack: generated `a ?? b ?? …` chains can be thousands deep.
+   * another value leaves the result open. With `fallback`, the right operand decides when the
+   * left one is not known to be a function: `options.fetch ?? fetch` is a function whose
+   * default is fetch, and a caller can supply another. An explicit stack: generated `a ?? b ?? …` chains can be thousands deep.
    */
   const holdsOnlyFetch = (
     expression: Node | null,
@@ -465,9 +472,10 @@ export function createFetchWrapperContext(
         continue;
       }
       const operator = node.childForFieldName('operator')?.text;
-      if (node.type === 'binary_expression' && (operator === '??' || operator === '||'))
-        pending.push(node.childForFieldName(fallback ? 'right' : 'left'));
-      else if (!platformFetch(node) && !isBindingOf(node, known)) return false;
+      if (node.type === 'binary_expression' && (operator === '??' || operator === '||')) {
+        const left = node.childForFieldName('left');
+        pending.push(fallback && !isFunctionValue(left) ? node.childForFieldName('right') : left);
+      } else if (!platformFetch(node) && !isBindingOf(node, known)) return false;
     }
     return true;
   };
