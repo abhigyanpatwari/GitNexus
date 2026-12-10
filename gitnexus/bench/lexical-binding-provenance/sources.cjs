@@ -59,7 +59,7 @@ function measuredSources(root) {
     ...SHARED_BY_PACKAGE,
   ]);
   const adapter = BASELINE_ADAPTER.filter((file) => existsSync(join(root, file)));
-  return [...new Set([...loaded, ...adapter])].sort();
+  return [...new Set([...loaded, ...adapter])].sort((a, b) => Number(a > b) - Number(a < b));
 }
 
 module.exports = { harnessModules, measuredSources, sourceClosure };
