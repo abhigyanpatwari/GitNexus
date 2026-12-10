@@ -264,10 +264,15 @@ function argumentsSupportAlias(
   if (!annotation) return false;
   // The same spelling can denote a different constructor by the time the installer runs.
   const rootName = annotation.split('.', 1)[0];
-  if (moduleBindings.has(rootName) && !moduleBindings.get(rootName)) return false;
+  const constructor = moduleBindings.get(rootName);
+  if (moduleBindings.has(rootName) && !constructor) return false;
   return bindings.every((bound) => {
     const argument = bound?.get(rhs.text);
-    return argument?.type === 'call' && argument.childForFieldName('function')?.text === annotation;
+    return (
+      argument?.type === 'call' &&
+      argument.childForFieldName('function')?.text === annotation &&
+      (!constructor || constructor.node.endIndex <= argument.startIndex)
+    );
   });
 }
 

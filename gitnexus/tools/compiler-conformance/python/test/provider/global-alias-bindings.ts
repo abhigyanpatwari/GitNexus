@@ -210,3 +210,22 @@ ${invocation}
 `);
   });
 }
+
+for (const [label, early, later] of [
+  ['constructor call before the class', 'install(Later())', ''],
+  ['constructor call after the class', '', 'install(Later())'],
+  ['default evaluated before the class', '', 'install()'],
+]) {
+  test(`matches CPython constructor availability: ${label}`, () => {
+    const fallback = label.startsWith('default') ? ' = Later()' : '';
+    assertAliasClaimMatchesCPython(`from __future__ import annotations
+class Plain: pass
+def install(source: Later${fallback}):
+    global alias
+    alias = source
+${early}
+class Later(Plain): pass
+${later}
+`);
+  });
+}

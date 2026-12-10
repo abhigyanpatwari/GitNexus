@@ -149,14 +149,20 @@ describe('Python ambiguous symbol resolution', () => {
   });
 });
 
-describe('Python call resolution with arity filtering', () => {
+describe('Python call resolution across differently named imports', () => {
   const result = useDirectoryFixture('lang-resolution/python-calls');
 
-  it('resolves run → write_audit to one.py via arity narrowing', () => {
+  it('resolves service.run to the explicitly imported one.write_audit', () => {
     const calls = getRelationships(result(), 'CALLS');
     assert.deepEqual(
-      calls.map((edge) => edge.rel.reason),
-      ['import-resolved'],
+      calls.map((edge) => [
+        edge.source,
+        edge.sourceFilePath,
+        edge.target,
+        edge.targetFilePath,
+        edge.rel.reason,
+      ]),
+      [['run', 'service.py', 'write_audit', 'one.py', 'import-resolved']],
     );
   });
 });
