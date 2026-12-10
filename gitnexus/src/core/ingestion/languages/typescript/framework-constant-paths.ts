@@ -268,87 +268,157 @@ function moduleValues(root: Node, parsed: ParsedFile, lexical: LexicalBindings):
   return constants;
 }
 
-/**
- * Whether both Express majors accept the path without throwing, with each parameter name passing
- * `acceptsName`. Operators one major rejects (`?`, `+`, `(`, a nameless or adjacent parameter)
- * fail it whatever the names are.
- */
-function expressPathAccepted(
-  path: string,
-  acceptsName: (name: string | undefined) => boolean,
-): boolean {
-  // A literal dollar followed by a simple brace group is an accepted registration spelling.
-  // Each optional group doubles the combinations. Express 5 accepts at most 256 of them.
-  let groups = 0;
-  const text = path.replace(/\$\{[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*\}/gu, () => {
-    groups++;
-    return '$';
-  });
-  if (groups > 8 || /[?+*()[\]{}!\\]/u.test(text)) return false;
-  let previousEnd = -1;
-  for (const parameter of text.matchAll(/:([$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*)?/gu)) {
-    if (!acceptsName(parameter[1]) || parameter.index === previousEnd) return false;
-    previousEnd = parameter.index + parameter[0].length;
+const NAME_START = /^[$_\p{ID_Start}]$/u;
+const NAME_PART = /^[$‌‍\p{ID_Continue}]$/u;
+/** Express 5 reads `(`, `)`, `[`, `]`, `+`, `?` and `!` outside an escape as syntax errors. */
+const RESERVED = new Set('()[]+?!}');
+/** One path-to-regexp 8 route path holds at most this many combinations of its optional groups. */
+const MAX_COMBINATIONS = 256;
+
+/** A group (`{...}`) holds parts; text and a named capture (`:name`, `*name`) are single parts. */
+type PathPart = 'text' | 'capture' | PathPart[];
+interface Cursor {
+  readonly chars: readonly string[];
+  at: number;
+}
+
+function readQuotedName(cursor: Cursor): boolean {
+  let length = 0;
+  cursor.at++;
+  while (cursor.at < cursor.chars.length) {
+    const char = cursor.chars[cursor.at];
+    cursor.at++;
+    if (char === '"') return length > 0;
+    if (char === '\\') cursor.at++;
+    length++;
   }
+  return false;
+}
+
+/** A name after `:` or `*`: an identifier, or a quoted string. */
+function readName(cursor: Cursor): boolean {
+  const first = cursor.chars[cursor.at];
+  if (first === '"') return readQuotedName(cursor);
+  if (first === undefined || !NAME_START.test(first)) return false;
+  cursor.at++;
+  while (cursor.at < cursor.chars.length && NAME_PART.test(cursor.chars[cursor.at])) cursor.at++;
   return true;
+}
+
+function readPart(cursor: Cursor, char: string, afterText: boolean): PathPart | null {
+  if (char === '{') return readParts(cursor, true);
+  if (RESERVED.has(char)) return null;
+  if (char === '\\') {
+    // An escape that ends the path has nothing to escape. It makes a text run of its own, and the
+    // parser fails on a run that starts with it; after other text it is only appended to it.
+    if (cursor.at >= cursor.chars.length && !afterText) return null;
+    cursor.at++;
+    return 'text';
+  }
+  if (char === ':' || char === '*') return readName(cursor) ? 'capture' : null;
+  return 'text';
+}
+
+/** The parts of a path, or of one group when `inGroup`; `null` when the text does not parse. */
+function readParts(cursor: Cursor, inGroup: boolean): PathPart[] | null {
+  const parts: PathPart[] = [];
+  while (cursor.at < cursor.chars.length) {
+    const char = cursor.chars[cursor.at];
+    cursor.at++;
+    if (char === '}' && inGroup) return parts;
+    const part = readPart(cursor, char, parts.at(-1) === 'text');
+    if (part === null) return null;
+    parts.push(part);
+  }
+  return inGroup ? null : parts;
+}
+
+/** Calls `emit` with each combination of the optional groups; stops when `emit` says false. */
+function everyCombination(
+  parts: readonly PathPart[],
+  from: number,
+  sequence: ('text' | 'capture')[],
+  emit: (sequence: readonly ('text' | 'capture')[]) => boolean,
+): boolean {
+  for (let index = from; index < parts.length; index++) {
+    const part = parts[index];
+    if (typeof part === 'string') {
+      sequence.push(part);
+      continue;
+    }
+    const rest = index + 1;
+    const taken = everyCombination(part, 0, sequence.slice(), (inner) =>
+      everyCombination(parts, rest, inner.slice(), emit),
+    );
+    if (!taken) return false;
+  }
+  return emit(sequence);
+}
+
+/** Two captures need text between them in every combination of the groups. */
+const capturesSeparated = (sequence: readonly string[]): boolean =>
+  !sequence.some((part, index) => part === 'capture' && sequence[index - 1] === 'capture');
+
+/**
+ * Whether registering the route path throws on Express 5 (router 2, path-to-regexp 8), by the
+ * grammar of its path parser: a backslash escapes the next character; `(`, `)`, `[`, `]`, `+`,
+ * `?`, `!` and an unmatched `}` are syntax errors; `{` opens an optional group that must close;
+ * `:` and `*` need a name, bare or quoted; two captures need text between them in every
+ * combination of the groups; a path has at most 256 combinations. Trailing slashes are dropped
+ * first, as the router does without strict routing.
+ */
+export function expressFiveRejects(path: string): boolean {
+  let end = path.length;
+  while (end > 1 && path[end - 1] === '/') end--;
+  const parts = readParts({ chars: Array.from(path.slice(0, end)), at: 0 }, false);
+  if (parts === null) return true;
+  let combinations = 0;
+  return !everyCombination(parts, 0, [], (sequence) => {
+    combinations++;
+    return combinations <= MAX_COMBINATIONS && capturesSeparated(sequence);
+  });
 }
 
 /**
  * Express 4 reads a parameter name as `\w+`, Express 5 as an identifier. A name is portable only
  * when both read it alike: `:índice` and `:$id` are parameters for Express 5 and plain text for
- * Express 4. Such a path is withheld for either version; no arm of the resolver accepts it for
- * Express 5 alone.
+ * Express 4. A FOLDED path with such a name is withheld for either version.
  */
 function portableParameterName(name: string | undefined): boolean {
   return name !== undefined && /^[A-Za-z_]\w*$/.test(name);
 }
 
-/** Common Express string-path grammar when a file has no evidence of the router's major version. */
-const portableExpressPath = (path: string): boolean =>
-  expressPathAccepted(path, portableParameterName);
-
 /**
- * Both majors register the path without throwing and differ only in what they take a parameter
- * name to be (`/:índice`). The path cannot be published, but the registration runs.
+ * A path Express 5 accepts that Express 4 reads the same way: no escape, wildcard or group (their
+ * meaning differs between the majors) and parameter names both majors take alike.
  */
-const namedDifferentlyOnly = (path: string): boolean =>
-  expressPathAccepted(path, (name) => name !== undefined);
+function readAlike(path: string): boolean {
+  if (/[\\*{}]/u.test(path)) return false;
+  const names = path.matchAll(/:([$_\p{ID_Start}][$‌‍\p{ID_Continue}]*)?/gu);
+  return [...names].every((parameter) => portableParameterName(parameter[1]));
+}
+
+/** Express 4 reads `?` after a parameter as optional; Express 5 rejects it. */
+const optionalParameterPath = (path: string): boolean =>
+  path.includes('?') &&
+  path
+    .slice(1)
+    .split('/')
+    .every((segment) => /^(?:[\p{L}\p{M}\p{N}_~-]+|:\w+\??)$/u.test(segment));
 
 type ExpressClass = 'portable' | 'unknown' | 'optional-parameter' | 'unverified';
 
 /**
- * What the two Express majors do with a route path: both accept it (`portable`); both register it
- * and differ only in a parameter name, or its syntax may be valid for one of them (`unknown`, not
- * known to throw); Express 4 reads an optional parameter that Express 5 rejects
- * (`optional-parameter`); or Express 5 rejects it for a reason Express 4 may not share
- * (`unverified`).
+ * What the two Express majors do with a route path. Express 5 rejects it: Express 4 reads an
+ * optional parameter (`optional-parameter`), or Express 4 may read it differently
+ * (`unverified`). Express 5 accepts it: both read it alike (`portable`) or differently
+ * (`unknown`: `/v{1}`, `/files/*name`, `/:índice`).
  */
 function expressClassOf(path: string): ExpressClass {
-  if (portableExpressPath(path)) return 'portable';
-  if (namedDifferentlyOnly(path)) return 'unknown';
-  // Escapes, braces, wildcards and quoted names can have valid router-specific syntax.
-  // Withhold their folded paths without treating an unverified mount as a throw.
-  if (
-    path.includes('?') &&
-    path
-      .slice(1)
-      .split('/')
-      .every((segment) => /^(?:[\p{L}\p{M}\p{N}_~-]+|:\w+\??)$/u.test(segment))
-  )
-    return 'optional-parameter';
-  return /[\\*{}"]/u.test(path) ? 'unknown' : 'unverified';
+  if (expressFiveRejects(path))
+    return optionalParameterPath(path) ? 'optional-parameter' : 'unverified';
+  return readAlike(path) ? 'portable' : 'unknown';
 }
-
-/**
- * Whether the classifier knows Express 5 to throw on a path (`unverified` and `optional-parameter`):
- * the one place that says so, for a literal as for a constant. Class `unknown` is left as it was
- * (published or withheld, chain kept) although it holds some paths Express 5 also rejects, such as
- * `/a*` and `/:id(\d+)`.
- */
-const expressFiveRejects = (path: string): boolean => {
-  const expressClass = expressClassOf(path);
-  return expressClass === 'unverified' || expressClass === 'optional-parameter';
-};
 
 export function extractFrameworkRouteFacts(
   tree: Parser.Tree,

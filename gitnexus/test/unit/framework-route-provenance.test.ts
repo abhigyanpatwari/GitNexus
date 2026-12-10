@@ -12,7 +12,10 @@ import {
   javascriptProvider,
 } from '../../src/core/ingestion/languages/typescript.js';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
-import { extractFrameworkRouteFacts } from '../../src/core/ingestion/languages/typescript/framework-constant-paths.js';
+import {
+  expressFiveRejects,
+  extractFrameworkRouteFacts,
+} from '../../src/core/ingestion/languages/typescript/framework-constant-paths.js';
 import { resolveFrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-resolver.js';
 import { loadNodeWorkspacePackages } from '../../src/core/ingestion/languages/typescript/workspace-packages.js';
 import {
@@ -309,15 +312,21 @@ function handler() {} function other() {}`);
     expect(urls(source)).toEqual([`GET ${runtime}`]);
   });
 
-  it('keeps a string constant that contains ${…} exactly as its literal would', () => {
-    const literal = urls(`import express from 'express'; const app = express();
-      app.get('/files/\${name}', handler);`);
-    expect(literal).toHaveLength(1);
+  // Express 5.3.0 accepts `/files/${name}` and reads `{name}` as an optional group: it serves
+  // `/files/$` and `/files/$name`, never the text `/files/${name}`. The literal is published as
+  // written; the same text through a constant is withheld, as any folded text Express 5 reads
+  // differently from Express 4 (`${…}` is plain text there).
+  it('withholds a string constant that contains ${…}, where the literal is published as written', () => {
+    expect(() => createApp().get('/files/${name}', () => undefined)).not.toThrow();
+    expect(
+      urls(`import express from 'express'; const app = express();
+      app.get('/files/\${name}', handler);`),
+    ).toEqual(['GET /files/${name}']);
     expect(
       urls(`import express from 'express'; const app = express();
       const FILES = '/files/\${name}';
       app.get(FILES, handler);`),
-    ).toEqual(literal);
+    ).toEqual([]);
   });
 
   it('requires every operand of a provider path to have a known string value', () => {
@@ -720,8 +729,9 @@ function handler() {} function other() {}`);
 
   // path-to-regexp 8.4.0 (Express 5) matches `/items/42` against `/items/:índice` with the
   // parameter `índice`; the Express 4 name grammar `\\w+` finds no parameter there, so the same
-  // text is a literal path. A name the two versions read differently is withheld under every
-  // manifest, and one they read alike is published.
+  // text is a literal path. A FOLDED name the two versions read differently is withheld under every
+  // manifest, and one they read alike is published. The literal spelling of the same text is
+  // published as written: the table 'a literal and the same text through a constant' states it.
   it.each(
     ['~4.21.0', '^5.3.0', undefined].flatMap((range) =>
       (
@@ -734,15 +744,10 @@ function handler() {} function other() {}`);
         ] as const
       ).map(([route, expected]) => [range ?? 'not declared', route, expected, range] as const),
     ),
-  )(
-    'with express %s, reads the parameter name of %j as %j',
-    async (_label, route, expected, range) => {
-      const manifest = JSON.stringify(range ? { dependencies: { express: range } } : {});
-      expect(await foldedRoutes(manifest, 'server.ts', optionalRoute(route))).toEqual([
-        ...expected,
-      ]);
-    },
-  );
+  )('with express %s, folds the constant %j to %j', async (_label, route, expected, range) => {
+    const manifest = JSON.stringify(range ? { dependencies: { express: range } } : {});
+    expect(await foldedRoutes(manifest, 'server.ts', optionalRoute(route))).toEqual([...expected]);
+  });
 
   // `app.use(P, router).get('/health', h)`: `use` returns the application unless it throws.
   // Express 5.3.0 throws on `/ab+cd`, `/x(y)` and `/:a:b`; the documented Express 4 grammar
@@ -1081,6 +1086,149 @@ function handler() {} function other() {}`);
         expect([...found].sort(compareCodeUnits)).toEqual([...expected].sort(compareCodeUnits));
       },
     );
+  });
+
+  // What `app.get(P, h).get('/after', h)` publishes for a path written as a literal and for the same
+  // text through a constant, by class of path and by what the manifest shows. Express 5.3.0 is
+  // installed and the table checks what it does with each path; Express 4 is not installed, its
+  // column rests on its documented grammar. A row either publishes the same for both spellings, or
+  // says in `reason` why a literal and a constant differ.
+  describe('a literal and the same text through a constant', () => {
+    type Published = readonly string[];
+    /** The routes in the order of the manifests: Express 4 shown, Express 5 shown, not declared. */
+    type Cells = readonly [Published, Published, Published];
+    interface SpellingRow {
+      kind: string;
+      route: string;
+      rejectedByExpress5: boolean;
+      literal: Cells;
+      constant: Cells;
+      reason?: string;
+    }
+    const accepted = (route: string, kind: string): SpellingRow => ({
+      kind,
+      route,
+      rejectedByExpress5: false,
+      literal: [
+        [route, '/after'],
+        [route, '/after'],
+        [route, '/after'],
+      ],
+      constant: [
+        [route, '/after'],
+        [route, '/after'],
+        [route, '/after'],
+      ],
+    });
+    const FOLDED_NAME =
+      'a folded path whose meaning differs between the two versions is withheld, the literal is published as written';
+    const readDifferently = (route: string): SpellingRow => ({
+      ...accepted(route, 'accepted by both, read differently'),
+      constant: [['/after'], ['/after'], ['/after']],
+      reason: FOLDED_NAME,
+    });
+    const rows: SpellingRow[] = [
+      accepted('/items/:id', 'accepted by both, read alike'),
+      accepted('/plain/:item_2/x', 'accepted by both, read alike'),
+      {
+        kind: 'rejected by Express 5, an optional parameter for Express 4',
+        route: '/items/:id?',
+        rejectedByExpress5: true,
+        literal: [['/after', '/items/:id?'], [], []],
+        constant: [['/after', '/items/:id?'], [], []],
+      },
+      ...['/api/*', '/a*', '/x(y)', '/:id(\\d+)'].map((route) => ({
+        kind: 'rejected by Express 5, no Express 4 reading stated',
+        route,
+        rejectedByExpress5: true,
+        literal: [['/after', route], [], []] as const,
+        constant: [['/after'], [], []] as const,
+        reason:
+          'a folded path Express 5 rejects stays withheld on Express 4, the literal is published as written',
+      })),
+      readDifferently('/items/:índice'),
+      readDifferently('/:$id'),
+      readDifferently('/v{1}'),
+      readDifferently('/files/*name'),
+      readDifferently('/foo${bar}'),
+      {
+        kind: 'not normalized: doubled slash',
+        route: '/a//b',
+        rejectedByExpress5: false,
+        literal: [
+          ['/a/b', '/after'],
+          ['/a/b', '/after'],
+          ['/a/b', '/after'],
+        ],
+        constant: [['/after'], ['/after'], ['/after']],
+        reason:
+          'a folded path that normalization would change is withheld, the literal is published normalized',
+      },
+      {
+        kind: 'not normalized: trailing slash',
+        route: '/a/',
+        rejectedByExpress5: false,
+        literal: [
+          ['/a', '/after'],
+          ['/a', '/after'],
+          ['/a', '/after'],
+        ],
+        constant: [['/after'], ['/after'], ['/after']],
+        reason:
+          'a folded path that normalization would change is withheld, the literal is published normalized',
+      },
+    ];
+    const manifests = [
+      ['~4.21.0', 0],
+      ['^5.3.0', 1],
+      [undefined, 2],
+    ] as const;
+    const SETUP = `import express from 'express'; const app = express(); function h() {}`;
+    const sources = (route: string) => ({
+      literal: `${SETUP} app.get(${JSON.stringify(route)}, h).get('/after', h);`,
+      constant: `${SETUP} const P = ${JSON.stringify(route)}; app.get(P, h).get('/after', h);`,
+    });
+    const published = async (range: string | undefined, source: string) =>
+      [
+        ...((await foldedRoutes(
+          JSON.stringify(range ? { dependencies: { express: range } } : {}),
+          'server.ts',
+          source,
+        )) ?? []),
+      ].sort(compareCodeUnits);
+
+    it.each(rows)('states the class %#: $kind $route', (row) => {
+      const throws = () => createApp().get(row.route, () => undefined);
+      if (row.rejectedByExpress5) expect(throws).toThrow();
+      else expect(throws).not.toThrow();
+      const differs = JSON.stringify(row.literal) !== JSON.stringify(row.constant);
+      expect(differs).toBe(row.reason !== undefined);
+    });
+
+    it.each(
+      rows.flatMap((row) =>
+        manifests.map(([range, column]) => [range ?? 'not declared', row, range, column] as const),
+      ),
+    )('with express %s, publishes %#', async (_label, row, range, column) => {
+      const { literal, constant } = sources(row.route);
+      expect(await published(range, literal)).toEqual(
+        [...row.literal[column]].sort(compareCodeUnits),
+      );
+      expect(await published(range, constant)).toEqual(
+        [...row.constant[column]].sort(compareCodeUnits),
+      );
+    });
+
+    it('has a row for every class of path', () => {
+      expect([...new Set(rows.map(({ kind }) => kind))].sort(compareCodeUnits)).toEqual([
+        'accepted by both, read alike',
+        'accepted by both, read differently',
+        'not normalized: doubled slash',
+        'not normalized: trailing slash',
+        'rejected by Express 5, an optional parameter for Express 4',
+        'rejected by Express 5, no Express 4 reading stated',
+      ]);
+    });
   });
 
   it.each([
@@ -1843,5 +1991,205 @@ function handler() {} function other() {}`);
       original,
     );
     expect(JSON.stringify(file)).not.toContain('namedChildren');
+  });
+});
+
+// The predicate that says which paths Express 5 refuses is proved against the registration itself:
+// every path of a generated sample is registered on the installed Express (`createApp().get`), and
+// the predicate must say "throws" exactly when the registration throws.
+describe('the Express 5 path predicate against the installed registration', () => {
+  // xorshift32: three shifts of one 32-bit state, no multiplication that could leave doubles.
+  function xorshift32(seed: number): () => number {
+    let state = seed >>> 0 || 1;
+    return () => {
+      state = (state ^ (state << 13)) >>> 0;
+      state = (state ^ (state >>> 17)) >>> 0;
+      state = (state ^ (state << 5)) >>> 0;
+      return state;
+    };
+  }
+  const FRAGMENTS = [
+    '/',
+    '/',
+    '/',
+    'a',
+    'b',
+    'é',
+    '\u{1D49C}',
+    '1',
+    '_',
+    '$',
+    '-',
+    '.',
+    ':',
+    '*',
+    '{',
+    '}',
+    '(',
+    ')',
+    '[',
+    ']',
+    '+',
+    '?',
+    '!',
+    '\\',
+    '"',
+    ':id',
+    ':a',
+    ':b',
+    ':$x',
+    ':é',
+    ':\u{1D49C}',
+    '*rest',
+    '*a',
+    ':"q x"',
+    '*"w"',
+    ':""',
+    '{/v}',
+    '{:o}',
+    '{x}',
+    '{}',
+    '{{a}}',
+    '\\(',
+    '\\{',
+    '\\:',
+    '\\\\',
+    '${id}',
+    '$',
+    '{/a}',
+    ':a-',
+    '/:a',
+    '/*b',
+    '/:x?',
+    '/(y)',
+    '"',
+    '\\"',
+  ];
+  function sample(): string[] {
+    const next = xorshift32(0x9e3779b9);
+    const paths = new Set<string>();
+    for (let n = 0; n < 6_000; n++) {
+      const parts = ['/'];
+      const length = 1 + (next() % 8);
+      for (let i = 0; i < length; i++) parts.push(FRAGMENTS[next() % FRAGMENTS.length]);
+      paths.add(parts.join(''));
+    }
+    // Families the random draw rarely reaches: the number of optional groups (at most 256
+    // combinations), nested groups, groups next to parameters, and a trailing backslash.
+    for (let groups = 6; groups <= 10; groups++) {
+      paths.add(`/x${'{a}'.repeat(groups)}`);
+      paths.add(`/${'${a}'.repeat(groups)}`);
+      paths.add(`/x${'{/a}'.repeat(groups)}/y`);
+    }
+    for (const nested of ['{a{b}}', '{a{b{c}}}', '{a{b}{c}}', '{{a}}{{b}}', '{{a}{b}}{{c}{d}}'])
+      for (const repeat of [1, 2, 3, 4, 5]) paths.add(`/x${nested.repeat(repeat)}`);
+    for (const joined of [
+      '/:a{x}:b',
+      '/:a{:b}',
+      '/:a{/:b}',
+      '/{:a}:b',
+      '/{:a}{:b}',
+      '/:a{b}:c',
+      '/:a{}:b',
+      '/*a{x}*b',
+      '/:a\\',
+      '/a\\',
+      '/\\',
+      '/{a}\\',
+      '/:a\\/',
+      '/a\\/',
+      '/\\/',
+      '/:a\\//',
+      '/a\\//',
+      '/:"a\\',
+      '/:"a\\"',
+      '/:"a"',
+      '/:"a"b',
+      '/:"a":"b"',
+      '/:"',
+      '/:""',
+      '/:"\\',
+      '/*',
+      '/*/',
+      '/:',
+      '/:1',
+      '/\u{1D49C}',
+      '/:\u{1D49C}1',
+      '/:1\u{1D49C}',
+      '/a/:\ud800',
+      '/\ud800',
+      'items',
+      '',
+      '{a}',
+      '*a',
+    ])
+      paths.add(joined);
+    return [...paths];
+  }
+  const registrationError = (path: string): Error | null => {
+    try {
+      createApp().get(path, () => undefined);
+      return null;
+    } catch (error) {
+      return error as Error;
+    }
+  };
+  const paths = sample();
+  const outcomes = paths.map((path) => ({ path, error: registrationError(path) }));
+
+  it('says "throws" for exactly the paths whose registration throws', () => {
+    const disagreements = outcomes
+      .filter(({ path, error }) => expressFiveRejects(path) !== (error !== null))
+      .map(({ path, error }) => `${JSON.stringify(path)} ${error?.message.split('\n')[0] ?? 'ok'}`);
+    expect(disagreements).toEqual([]);
+  });
+
+  it('draws a sample with both outcomes and every throw reason of the parser', () => {
+    const rejected = outcomes.filter(({ error }) => error !== null);
+    const accepted = outcomes.filter(({ error }) => error === null);
+    expect(paths.length).toBeGreaterThan(5_000);
+    expect(rejected.length).toBeGreaterThan(1_000);
+    expect(accepted.length).toBeGreaterThan(1_000);
+    const reasons = new Set(
+      rejected.map(
+        ({ error }) =>
+          /^(Unexpected|Missing parameter name|Missing text before|Too many|Unterminated|)/.exec(
+            error?.message ?? '',
+          )?.[0] || error?.constructor.name,
+      ),
+    );
+    expect([...reasons].sort(compareCodeUnits)).toEqual([
+      'Missing parameter name',
+      'Missing text before',
+      'Too many',
+      'TypeError',
+      'Unexpected',
+      'Unterminated',
+    ]);
+    // The accepted side holds groups, quoted names, escapes and non-BMP identifiers.
+    for (const shape of [/\{[^}]+\}/, /:"/, /\\./, /[\u{10000}-\u{10FFFF}]/u])
+      expect(accepted.some(({ path }) => shape.test(path))).toBe(true);
+  });
+
+  it('is what the facts say about a literal and about the same text through a constant', () => {
+    const checked = outcomes.filter((_, index) => index % 25 === 0);
+    expect(checked.length).toBeGreaterThan(200);
+    for (const { path, error } of checked) {
+      const literal = facts(
+        `import express from 'express'; const app = express(); app.get(${JSON.stringify(path)}, h);`,
+      ).calls[0]?.paths;
+      const constant = facts(
+        `import express from 'express'; const app = express(); const P = ${JSON.stringify(path)}; app.get(P, h);`,
+      ).calls[0]?.paths;
+      const expressClass = (paths: unknown): string | undefined =>
+        Array.isArray(paths) || !paths ? undefined : (paths as { express: string }).express;
+      expect([path, expressClass(literal) === 'rejected-literal']).toEqual([path, error !== null]);
+      // A constant is only classified when its text starts with a slash.
+      if (!path.startsWith('/')) continue;
+      expect([
+        path,
+        ['unverified', 'optional-parameter'].includes(expressClass(constant) ?? ''),
+      ]).toEqual([path, error !== null]);
+    }
   });
 });

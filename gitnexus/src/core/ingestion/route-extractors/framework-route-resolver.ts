@@ -34,9 +34,7 @@ function externalFrameworkImport(
 /**
  * The paths a registration publishes, or `null` or `undefined` when it is withheld. Hono accepts
  * every path it can read. For Express, a path that only Express 4 accepts is published when the
- * manifest shows Express 4, and withheld otherwise. A folded constant of class `unverified` stays
- * withheld even then; a literal Express 5 rejects (`rejected-literal`) is published on Express 4
- * as written, as it always was.
+ * manifest shows Express 4, and withheld otherwise.
  */
 function pathsFor(
   paths: FrameworkPaths | null,
