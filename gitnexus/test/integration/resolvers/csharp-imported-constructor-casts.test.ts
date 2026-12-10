@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { capturedConstructors } from '../../helpers/captured-constructors.js';
 import { usePersistedMethodCalls } from '../../helpers/persisted-method-calls.js';
 
 describe('C# casts at imported nested constructor calls', () => {
-  const calls = usePersistedMethodCalls({
-    'Casts.cs': `using static Matrix.Shelf;
+  const source = `using static Matrix.Shelf;
 using Alias = Matrix.Shelf.Base;
 namespace Matrix;
 public static class Witness { public static string Last; }
@@ -43,7 +43,20 @@ public class Call {
 public class Generic<T> where T : class {
     public static object CaseTypeParameter() => new Pick((T)(object)"s");
     public static object CaseAsParameter() => new Pick((object)"s" as T);
-}`,
+}`;
+  const calls = usePersistedMethodCalls({ 'Casts.cs': source });
+  const captured = capturedConstructors(source, 'Casts.cs');
+
+  it.each([
+    ['CaseChain', [{ target: 'Base' }, { target: 'object' }]],
+    ['CaseAsDowncast', [{ target: 'object' }, { target: 'Widget', conditional: true }]],
+  ] as const)('ties the ordered conversions in %s to the nested construction', (method, steps) => {
+    const { startLine, startCol } = captured(method, 'Widget').atRange;
+    expect(captured(method, 'Pick').argumentDetails?.[0]?.conversion).toEqual({
+      source: 'Widget',
+      sourceCall: { startLine, startCol },
+      steps,
+    });
   });
 
   it.each([

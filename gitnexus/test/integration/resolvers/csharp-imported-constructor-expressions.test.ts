@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { capturedConstructors } from '../../helpers/captured-constructors.js';
 import { usePersistedMethodCalls } from '../../helpers/persisted-method-calls.js';
 
 const source = `using System;
@@ -44,6 +45,19 @@ public class Expressions {
 
 describe('C# constructor arguments with a typed expression', () => {
   const calls = usePersistedMethodCalls({ 'Stage.cs': source });
+  const captured = capturedConstructors(source, 'Stage.cs');
+
+  it.each([
+    ['CaseConditionalConstant', 'int', { constantValue: '12' }],
+    ['CaseConditionalRuntime', 'int', undefined],
+    ['CaseSwitchWiden', 'int', { constantBranches: ['12', '13'] }],
+    ['CaseStack', 'global::System.Span<int>', { stackAllocated: true }],
+    ['CaseStackNegative', '', { invalidReason: 'negative stack allocation size' }],
+  ] as const)('captures the conversion evidence for %s', (method, type, detail) => {
+    const site = captured(method);
+    expect(site.argumentTypes).toEqual([type]);
+    expect(site.argumentDetails?.[0]).toEqual(detail);
+  });
 
   it.each([
     ['Default', 'Pick.Pick#1~int'],

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { capturedConstructors } from '../../helpers/captured-constructors.js';
 import { usePersistedMethodCalls } from '../../helpers/persisted-method-calls.js';
 
 const source = `using System;
@@ -43,6 +44,19 @@ public class ExtraCases {
 
 describe('C# branch expression conversions and stack lifetimes', () => {
   const calls = usePersistedMethodCalls({ 'Branches.cs': source });
+  const captured = capturedConstructors(source, 'Branches.cs');
+
+  it.each([
+    ['CaseMixedSwitch', { constantBranches: ['12', '300'] }],
+    ['CaseReversedSwitch', { constantBranches: ['300', '12'] }],
+    ['CaseRefChecked', { mode: 'ref' }],
+    ['CaseUncheckedCast', { constantValue: '44' }],
+  ] as const)(
+    'keeps the operand evidence needed to select the overload in %s',
+    (method, detail) => {
+      expect(captured(method).argumentDetails?.[0]).toEqual(detail);
+    },
+  );
 
   it.each([
     ['NonconstantArm', 'Bytes.Bytes#1~object'],
