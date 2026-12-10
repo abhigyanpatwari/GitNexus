@@ -72,6 +72,7 @@ import { fileURLToPath } from 'url';
 import { isTerminalJobStatus, JobManager } from './analyze-job.js';
 import { mountSSEProgress } from './sse-progress.js';
 import { projectAnalysisPhaseProgress } from '../core/analysis-progress.js';
+import type { AnalysisEmbeddingPhaseOptions } from '../core/analysis-embedding-phase.js';
 import { assertString, BadRequestError, createRouteLimiter } from './validation.js';
 import { parseGrepQuery, GREP_TIME_BUDGET_MS } from './grep-params.js';
 import { runGrepScanInWorker } from './grep-scan.js';
@@ -2295,9 +2296,10 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             await requireRegisteredStoragePath(entry, STATUS_STORAGE_REQUIREMENTS);
             const { runAnalysisEmbeddingPhase } =
               await import('../core/analysis-embedding-phase.js');
-            await runAnalysisEmbeddingPhase({
-              metadataDirectory: storagePath,
-              graphPath: lbugPath,
+            const phaseOptions: Omit<
+              AnalysisEmbeddingPhaseOptions,
+              'metadataDirectory' | 'graphPath'
+            > = {
               resources,
               nodeLimit: 0,
               expectedGeneration: metadata?.graphGeneration?.id,
@@ -2324,7 +2326,46 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
                 },
                 onLog: (message) => logger.info({ repo: entry.name }, message),
               },
-            });
+            };
+            if (metadata?.embeddingDeferred) {
+              // Use the same generation-owned snapshot, lease and journal as
+              // CLI sync. The online graph stays queryable during paid work.
+              const currentMeta = await loadMeta(storagePath);
+              if (
+                !currentMeta?.graphGeneration ||
+                currentMeta.graphGeneration.id !== metadata.graphGeneration?.id ||
+                !currentMeta.embeddingDeferred ||
+                currentMeta.incrementalInProgress ||
+                currentMeta.graphWriteCollapsed
+              )
+                throw new Error(
+                  'Deferred embedding graph is no longer available; run gitnexus analyze first.',
+                );
+              const { syncDeferredVectors } =
+                await import('../core/embeddings/deferred-vector-publication.js');
+              await syncDeferredVectors(
+                storagePath,
+                currentMeta,
+                lbugPath,
+                slotLock,
+                (metadataDirectory, graphPath, beforeProviderBatch) =>
+                  runAnalysisEmbeddingPhase({
+                    ...phaseOptions,
+                    metadataDirectory,
+                    graphPath,
+                    beforeProviderBatch,
+                    // The public graph is already published; refresh only
+                    // after the private vectors have been sealed and adopted.
+                    callbacks: { ...phaseOptions.callbacks, onGraphPublished: undefined },
+                  }),
+              );
+            } else {
+              await runAnalysisEmbeddingPhase({
+                ...phaseOptions,
+                metadataDirectory: storagePath,
+                graphPath: lbugPath,
+              });
+            }
             await backend.init();
             const current = embedJobManager.getJob(job.id);
             if (current && !isTerminalJobStatus(current.status))

@@ -249,6 +249,131 @@ it.each(['pending', 'ready'])(
   100000,
 );
 
+it.each(['cli', 'http'] as const)(
+  'resumes deferred paid work across CLI and HTTP after a %s failure',
+  async (first) => {
+    await fixture(
+      async ({ repo, slot, url, cli, analyze, reachedProvider, release, inputs, failAfter }) => {
+        const content = Array.from(
+          { length: 130 },
+          (_, i) => `export function amount${i}() { return ${i}; }`,
+        ).join('\n');
+        await fs.writeFile(path.join(repo, 'account.ts'), content);
+        await analyze();
+        const graph = await publishedGraph(slot);
+        const generation = graph.graphGeneration.id;
+        const status = JSON.parse((await cli('status', '--repo', 'repo', '--json')).stdout);
+        expect(status.index).toMatchObject({
+          graphIncompleteReasons: [],
+          embeddingProgress: { phase: 'deferred' },
+          capabilities: { vectorSearch: { reason: 'embedding-pending' } },
+        });
+        const child = fork(
+          fileURLToPath(new URL('../helpers/analysis-http-server.mjs', import.meta.url)),
+          [],
+          {
+            execArgv: ['--max-old-space-size=512'],
+            env: {
+              ...process.env,
+              GITNEXUS_HOME: path.join(path.dirname(repo), 'home'),
+              GITNEXUS_SHARED_STORE: 'off',
+              GITNEXUS_EMBEDDING_URL: url,
+              GITNEXUS_EMBEDDING_MODEL: 'race',
+              GITNEXUS_EMBEDDING_DIMS: '4',
+              GITNEXUS_EMBEDDING_MAX_ATTEMPTS: '1',
+              GITNEXUS_EMBEDDING_SUB_BATCH_SIZE: '8',
+              GITNEXUS_LBUG_BUFFER_POOL_SIZE: '268435456',
+            },
+            stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+          },
+        );
+        const exited = new Promise<number | null>((resolve) => child.once('close', resolve));
+        try {
+          const port = await Promise.race([
+            new Promise<number>((resolve) =>
+              child.once('message', (m) => resolve((m as { port: number }).port)),
+            ),
+            exited.then((code) => {
+              throw new Error(`server exited ${code}`);
+            }),
+          ]);
+          const httpSync = async () => {
+            const response = await fetch(`http://127.0.0.1:${port}/api/embed?repo=repo`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: '{}',
+            });
+            const result = await response.json();
+            expect(response.status, JSON.stringify(result)).toBe(202);
+            if (
+              !result ||
+              typeof result !== 'object' ||
+              !('jobId' in result) ||
+              typeof result.jobId !== 'string'
+            )
+              throw new Error('Missing HTTP embedding job ID');
+            const deadline = Date.now() + 30000;
+            for (;;) {
+              const poll = await fetch(`http://127.0.0.1:${port}/api/embed/${result.jobId}`);
+              const job = await poll.json();
+              if (!job || typeof job !== 'object' || !('status' in job))
+                throw new Error('Missing HTTP embedding job status');
+              if (job.status === 'complete' || job.status === 'failed') return job;
+              if (Date.now() > deadline) throw new Error('Embedding HTTP job did not finish');
+              await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+          };
+          failAfter(64);
+          if (first === 'cli') {
+            const worker = cli('embeddings', 'sync', repo, '--generation', generation);
+            const failed = worker.then(
+              () => false,
+              () => true,
+            );
+            try {
+              await Promise.race([
+                reachedProvider,
+                failed.then(() => {
+                  throw new Error('CLI worker ended before its paused provider batch');
+                }),
+              ]);
+              // The online slot lock has been released, but this generation's
+              // private worker lease must refuse a duplicate HTTP worker.
+              expect(await httpSync()).toMatchObject({
+                status: 'failed',
+                error: expect.stringMatching(/lock|another|busy/i),
+              });
+            } finally {
+              release();
+              expect(await failed).toBe(true);
+            }
+          } else {
+            release();
+            expect(await httpSync()).toMatchObject({ status: 'failed' });
+          }
+          expect(inputs).toHaveLength(64);
+          expect((await loadMeta(slot))?.embeddingDeferred).toBe(true);
+          expect((await loadMeta(slot))?.embeddingJob).toBeUndefined();
+          failAfter(Infinity);
+          if (first === 'cli') expect(await httpSync()).toMatchObject({ status: 'complete' });
+          else await cli('embeddings', 'sync', repo, '--generation', generation);
+          expect(inputs).toHaveLength(130);
+          expect(new Set(inputs).size).toBe(130);
+          const ready = await publishedGraph(slot);
+          expect(ready.graphGeneration.id).toBe(generation);
+          expect(ready.embeddingDeferred).toBeUndefined();
+          expect(ready.vectorGeneration?.graphGeneration).toBe(generation);
+        } finally {
+          release();
+          if (child.connected) child.send('shutdown');
+          await exited;
+        }
+      },
+    );
+  },
+  100000,
+);
+
 it('allows a model switch after a deferred generation is ready', async () => {
   await fixture(async ({ repo, slot, url, cli, analyze, release }) => {
     release();

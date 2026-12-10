@@ -16,6 +16,9 @@ export async function readEmbeddingJobProgress(
 ): Promise<EmbeddingJobProgress | undefined> {
   const reference = metadata?.embeddingJob;
   if (!reference) {
+    // A deferred generation owns its work in a private snapshot, not the
+    // online slot. Report the pending phase without inventing progress counts.
+    if (metadata?.embeddingDeferred && !metadata.embeddingSkipped) return { phase: 'deferred' };
     if (
       !metadata?.vectorGeneration?.preservedForGraph &&
       !metadata?.vectorGeneration?.excludedNodes
