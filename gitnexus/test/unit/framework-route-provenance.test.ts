@@ -2197,6 +2197,26 @@ describe('the Express 5 path predicate against the installed registration', () =
     expect(disagreements).toEqual([]);
   });
 
+  // A route path is source text of the scanned repository: the predicate answers for any length,
+  // and a path of thousands of nested or sibling groups never overflows its stack.
+  it.each([
+    ['a chain of 255 nested groups', '/' + '{a'.repeat(255) + '}'.repeat(255), false],
+    ['a chain of 256 nested groups', '/' + '{a'.repeat(256) + '}'.repeat(256), true],
+    ['8 sibling groups', '/' + '{a}'.repeat(8), false],
+    ['9 sibling groups', '/' + '{a}'.repeat(9), true],
+    ['5,000 nested groups', '/' + '{a'.repeat(5_000) + '}'.repeat(5_000), true],
+    ['50,000 nested groups', '/' + '{a'.repeat(50_000) + '}'.repeat(50_000), true],
+    ['50,000 nested groups that never close', '/' + '{a'.repeat(50_000), true],
+    ['50,000 sibling groups', '/' + '{a}'.repeat(50_000), true],
+    ['100 kB of text', '/' + 'a'.repeat(100_000), false],
+  ])('answers for %s as Express does, in bounded time', (_label, path, rejects) => {
+    const start = Date.now();
+    expect(expressFiveRejects(path)).toBe(rejects);
+    expect(Date.now() - start).toBeLessThan(2_000);
+    // The installed Express is the judge of the rows it can register.
+    expect(registrationError(path) !== null).toBe(rejects);
+  });
+
   it('draws a sample with both outcomes and every throw reason of the parser', () => {
     const rejected = outcomes.filter(({ error }) => error !== null);
     const accepted = outcomes.filter(({ error }) => error === null);

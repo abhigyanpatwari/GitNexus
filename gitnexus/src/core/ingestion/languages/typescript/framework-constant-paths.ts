@@ -297,6 +297,8 @@ const NAME_PART = /^[$‌‍\p{ID_Continue}]$/u;
 const RESERVED = new Set('()[]+?!}');
 /** One path-to-regexp 8 route path holds at most this many combinations of its optional groups. */
 const MAX_COMBINATIONS = 256;
+/** Each nested group adds a combination, so a path nested deeper than the limit exceeds it. */
+const MAX_NESTING = MAX_COMBINATIONS;
 
 /** A group (`{...}`) holds parts; text and a named capture (`:name`, `*name`) are single parts. */
 type PathPart = 'text' | 'capture' | PathPart[];
@@ -328,8 +330,13 @@ function readName(cursor: Cursor): boolean {
   return true;
 }
 
-function readPart(cursor: Cursor, char: string, afterText: boolean): PathPart | null {
-  if (char === '{') return readParts(cursor, true);
+function readPart(
+  cursor: Cursor,
+  char: string,
+  afterText: boolean,
+  depth: number,
+): PathPart | null {
+  if (char === '{') return depth < MAX_NESTING ? readParts(cursor, depth + 1) : null;
   if (RESERVED.has(char)) return null;
   if (char === '\\') {
     // An escape that ends the path has nothing to escape. It makes a text run of its own, and the
@@ -342,18 +349,31 @@ function readPart(cursor: Cursor, char: string, afterText: boolean): PathPart | 
   return 'text';
 }
 
-/** The parts of a path, or of one group when `inGroup`; `null` when the text does not parse. */
-function readParts(cursor: Cursor, inGroup: boolean): PathPart[] | null {
+/**
+ * The parts of a path, or of one group when `depth` is above 0; `null` when the text does not parse
+ * or nests its groups deeper than a path may.
+ */
+function readParts(cursor: Cursor, depth: number): PathPart[] | null {
   const parts: PathPart[] = [];
   while (cursor.at < cursor.chars.length) {
     const char = cursor.chars[cursor.at];
     cursor.at++;
-    if (char === '}' && inGroup) return parts;
-    const part = readPart(cursor, char, parts.at(-1) === 'text');
+    if (char === '}' && depth > 0) return parts;
+    const part = readPart(cursor, char, parts.at(-1) === 'text', depth);
     if (part === null) return null;
     parts.push(part);
   }
-  return inGroup ? null : parts;
+  return depth > 0 ? null : parts;
+}
+
+/** How many combinations the groups give, counted without enumerating and capped past the limit. */
+function combinationCount(parts: readonly PathPart[]): number {
+  let count = 1;
+  for (const part of parts) {
+    if (typeof part !== 'string') count *= 1 + combinationCount(part);
+    if (count > MAX_COMBINATIONS) return MAX_COMBINATIONS + 1;
+  }
+  return count;
 }
 
 /**
@@ -399,13 +419,10 @@ const capturesSeparated = (sequence: readonly string[]): boolean =>
 export function expressFiveRejects(path: string): boolean {
   let end = path.length;
   while (end > 1 && path[end - 1] === '/') end--;
-  const parts = readParts({ chars: Array.from(path.slice(0, end)), at: 0 }, false);
-  if (parts === null) return true;
-  let combinations = 0;
-  return !everyCombination(parts, 0, [], (sequence) => {
-    combinations++;
-    return combinations <= MAX_COMBINATIONS && capturesSeparated(sequence);
-  });
+  const parts = readParts({ chars: Array.from(path.slice(0, end)), at: 0 }, 0);
+  // The limit is applied before any combination is enumerated: past it the path throws anyway.
+  if (parts === null || combinationCount(parts) > MAX_COMBINATIONS) return true;
+  return !everyCombination(parts, 0, [], capturesSeparated);
 }
 
 /**
