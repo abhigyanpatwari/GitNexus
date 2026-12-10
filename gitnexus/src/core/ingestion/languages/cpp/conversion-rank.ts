@@ -140,10 +140,17 @@ function rankConversion(
     }
     return bracedInitConversionRank(paramType, bracedInitType, paramTypeClass);
   }
-  if (paramTypeClass?.forwardingReference && argType !== paramType) return Number.NaN;
-  const standard = cppStandardConversionRank(argType, paramType, argTypeClass, paramTypeClass);
+  // The lexical binding may retain the namespace that the receiver name omitted.
+  const from = qualifiedConversionName(argType, argTypeClass);
+  const to = qualifiedConversionName(paramType, paramTypeClass);
+  if (paramTypeClass?.forwardingReference && from !== to) return Number.NaN;
+  const standard = cppStandardConversionRank(from, to, argTypeClass, paramTypeClass);
   if (standard !== Infinity) return standard;
-  return cppUserDefinedConversionRank(argType, paramType, argTypeClass, paramTypeClass);
+  return cppUserDefinedConversionRank(from, to, argTypeClass, paramTypeClass);
+}
+
+function qualifiedConversionName(name: string, shape?: ParameterTypeClass): string {
+  return shape?.base.endsWith('::' + name) ? shape.base : name;
 }
 
 function parseBracedInitArgType(argType: string): BracedInitArgType | undefined {

@@ -52,6 +52,26 @@ export interface CppConstraintPayload {
   readonly emptyPackNeedsSelection?: boolean;
 }
 
+/** These defaults need no substitution or deduction from a call argument. */
+function acceptsEmptyTemplatePack(param: SyntaxNode): boolean {
+  if (param.type === 'comment') return true;
+  if (param.type === 'variadic_type_parameter_declaration') {
+    return param.firstChild?.type === 'class' || param.firstChild?.type === 'typename';
+  }
+  if (param.type === 'optional_type_parameter_declaration') {
+    return param.childForFieldName('default_type')?.type === 'primitive_type';
+  }
+  if (param.type !== 'optional_parameter_declaration') return false;
+  const type = param.childForFieldName('type')?.text;
+  const value = param.childForFieldName('default_value');
+  return (
+    type === 'int' &&
+    value?.type === 'number_literal' &&
+    /^(?:0|[1-9]\d*)$/.test(value.text) &&
+    Number(value.text) <= 32767
+  );
+}
+
 /**
  * Walk a `template_declaration` AST node and extract its constraint
  * payload. Caller is responsible for passing the OUTER `template_declaration`
@@ -125,18 +145,13 @@ export function extractCppTemplateConstraints(
 
   const parameters = funcDeclarator?.childForFieldName('parameters');
   if (parameters?.namedChildren.some((param) => param.type === 'variadic_parameter_declaration')) {
-    const onlyTypePacks = paramList.namedChildren.every(
-      (param) =>
-        param.type === 'comment' ||
-        (param.type === 'variadic_type_parameter_declaration' &&
-          (param.firstChild?.type === 'class' || param.firstChild?.type === 'typename')),
-    );
+    const acceptsEmptyPack = paramList.namedChildren.every(acceptsEmptyTemplatePack);
     return {
       templateParams,
       paramArgIndex,
       expr,
       emptyPackNeedsSelection:
-        !onlyTypePacks ||
+        !acceptsEmptyPack ||
         requiresClause !== null ||
         (funcDeclarator !== null && childOfType(funcDeclarator, 'requires_clause') !== null),
     };

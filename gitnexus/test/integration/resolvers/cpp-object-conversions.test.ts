@@ -100,6 +100,15 @@ namespace other { struct Box { explicit Box(int) {} }; }
 int qualifiedBuild(app::Box) { return 1; }
 int qualifiedBuild(other::Box) { return 2; }
 int qualifiedConstructor() { return qualifiedBuild(1); }
+namespace alpha { struct Base {}; struct Derived : Base {}; }
+namespace beta { struct Other { operator int() const { return 7; } }; struct Derived : Other {}; }
+int qualifiedBase(alpha::Base const&) { return 3; }
+int qualifiedBase(int) { return 4; }
+int inheritedNamespace(alpha::Derived const& d) { return qualifiedBase(d); }
+struct DefaultPack { template<class... Ts, int N = 0> DefaultPack(int, Ts...) {} };
+int packCall(DefaultPack) { return 1; }
+int packCall(...) { return 2; }
+int zeroPackDefault() { return packCall(1); }
 `;
 
 const afterConversionTargets = [
@@ -108,6 +117,8 @@ const afterConversionTargets = [
   ['rankFloatToWider', 'wider', 'int wider(double)'],
   ['rankOverBool', 'truth', 'int truth(int)'],
   ['qualifiedConstructor', 'qualifiedBuild', 'int qualifiedBuild(app::Box)'],
+  ['inheritedNamespace', 'qualifiedBase', 'int qualifiedBase(alpha::Base const&)'],
+  ['zeroPackDefault', 'packCall', 'int packCall(DefaultPack)'],
 ];
 
 // GraphNode.startLine is the zero-based Tree-sitter row of the declaration.

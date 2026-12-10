@@ -76,16 +76,20 @@ export function cppConversionBaseNames(
   type: string,
   constructors = false,
 ): ReadonlySet<string> | undefined {
-  const name = type.split('::').at(-1) ?? type;
-  if (constructors && !inheritedConstructorOwners.has(name)) return undefined;
-  return possibleBaseNames.get(name);
+  if (constructors && !inheritedConstructorOwners.has(type)) return undefined;
+  return possibleBaseNames.get(type);
 }
 
 export function cppMayDeriveFrom(derived: string, base: string): boolean {
   const child = conversionClassIds.get(derived);
   const parent = conversionClassIds.get(base);
   if (child && parent) return isAncestor(parent, child);
-  return cppConversionBaseNames(derived)?.has(base.split('::').at(-1) ?? base) === true;
+  const names = cppConversionBaseNames(derived);
+  if (!names) return false;
+  return (
+    names.has(base) ||
+    (!base.includes('::') && [...names].some((name) => name.endsWith('::' + base)))
+  );
 }
 
 /** Every path must name the same base subobject, and at least one path must be public. */
@@ -578,15 +582,16 @@ function chooseOverload(
   return undefined;
 }
 
+function conversionSpellings(def: SymbolDefinition): Set<string> {
+  return new Set([simpleName(def), definitionQualifiedName(def).replaceAll('.', '::')]);
+}
+
 function indexConversionClasses(definitions: Iterable<SymbolDefinition>): void {
   conversionClassIds.clear();
   conversionParents.clear();
   accessibleBaseCache.clear();
   for (const def of definitions) {
-    for (const name of new Set([
-      simpleName(def),
-      definitionQualifiedName(def).replaceAll('.', '::'),
-    ])) {
+    for (const name of conversionSpellings(def)) {
       const prior = conversionClassIds.get(name);
       conversionClassIds.set(name, prior === undefined || prior === def.nodeId ? def.nodeId : '');
     }
@@ -637,10 +642,13 @@ function populateResolvedHierarchy(
   inheritedConstructorOwners.clear();
   possibleBaseNames.clear();
   for (const [id, ancestors] of ancestorsByDefId) {
-    const name = simpleName(defById.get(id)!);
-    const bases = possibleBaseNames.get(name) ?? new Set<string>();
-    for (const ancestor of ancestors) bases.add(simpleName(defById.get(ancestor)!));
-    possibleBaseNames.set(name, bases);
+    const child = defById.get(id)!;
+    for (const name of conversionSpellings(child)) {
+      const bases = possibleBaseNames.get(name) ?? new Set<string>();
+      for (const ancestor of ancestors)
+        bases.add(definitionQualifiedName(defById.get(ancestor)!).replaceAll('.', '::'));
+      possibleBaseNames.set(name, bases);
+    }
   }
   inheritedLookupCache = new Map();
 
@@ -692,7 +700,8 @@ function populateResolvedHierarchy(
         );
         if (baseDef === undefined) continue;
         const bucket = nextUsings.get(child.nodeId);
-        if (using.memberName === using.baseName) inheritedConstructorOwners.add(simpleName(child));
+        if (using.memberName === using.baseName)
+          for (const name of conversionSpellings(child)) inheritedConstructorOwners.add(name);
         const entry = { baseDefId: baseDef.nodeId, memberName: using.memberName };
         if (bucket === undefined) nextUsings.set(child.nodeId, [entry]);
         else bucket.push(entry);
