@@ -407,6 +407,10 @@
     "captureGroups": 20,
     "digest": "c37f58344a02018ba78379c51112ccd484b2d33111023e9a3a55e4575f1b1268"
   },
+  "go-promoted-map-key/keys.go": {
+    "captureGroups": 280,
+    "digest": "cee517eb825845031729eaa660c7f95d18de1b7bb972207b6e64966f6cdbb648"
+  },
   "go-qualified-base/base/base.go": {
     "captureGroups": 18,
     "digest": "b67f9c7a717416bfb19997dbe2e08fd41e746434d8d63807c807fd63871dc7f7"

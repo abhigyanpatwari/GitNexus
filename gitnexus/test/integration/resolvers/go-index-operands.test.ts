@@ -367,6 +367,22 @@ it.each([
     ],
   },
   {
+    title: 'checks promoted methods on struct values used as interface map keys',
+    fixture: 'go-promoted-map-key',
+    file: 'keys.go',
+    expected: [
+      'GoodAlias',
+      'GoodAnonymous',
+      'GoodCycle',
+      'GoodDirect',
+      'GoodEmptyInterface',
+      'GoodInterface',
+      'GoodPtrEmbed',
+      'GoodPtrOuter',
+      'GoodShallow',
+    ],
+  },
+  {
     title: 'checks the ordered fields and tags of a Go struct key',
     fixture: 'go-struct-map-key',
     file: 'keys.go',

@@ -134,13 +134,6 @@ export function goDeclaredStructFields(
 ): readonly GoStructField[] | undefined {
   return goSourceFacts(def, indexes)?.structs.get(namePosition(def));
 }
-export function goStructHasNoEmbedding(
-  def: SymbolDefinition,
-  indexes: ScopeResolutionIndexes,
-): boolean {
-  return goDeclaredStructFields(def, indexes)?.every((field) => !field.embedded) === true;
-}
-
 function packagePrefix(filePath: string, data: SourceFiles): string | undefined {
   const text = data.fileContents.get(filePath);
   const pkg = text && inferGoPackageName(text);
