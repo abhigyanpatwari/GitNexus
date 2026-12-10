@@ -99,6 +99,22 @@ checkInvocations(
   ],
 );
 
+// Every spelling of the root class ends the base chain; a source type named Object does not.
+checkInvocations(
+  'object-bases',
+  ['Program.cs'],
+  [
+    ['FromLower', 'Pick', 'Method:Program.cs:Ext.Pick#1~Lower'],
+    ['FromQualified', 'Pick', 'Method:Program.cs:Ext.Pick#1~Qualified'],
+    ['FromGlobal', 'Pick', 'Method:Program.cs:Ext.Pick#1~Global'],
+    ['FromImported', 'Pick', 'Method:Program.cs:Ext.Pick#1~Imported'],
+    ['FromMixed', 'Pick', 'Method:Program.cs:Ext.Pick#1~Mixed'],
+    ['FromDeep', 'Pick', 'Method:Program.cs:Ext.Pick#1~Qualified'],
+    ['Run', 'Pick', 'Method:Program.cs:ShadowExt.Pick#1'],
+  ],
+  [['Wrong', 'Plain', 'overload-inapplicable', 'csharp-extension-method-inapplicable']],
+);
+
 checkInvocations(
   'review-lookup',
   ['Program.cs'],
