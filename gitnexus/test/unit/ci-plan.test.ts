@@ -87,6 +87,8 @@ it.each([
     ['gitnexus/test/fixtures/cross-file-binding/py-cross-file/src/app.py'],
     ['quality', 'cli', 'conformance'],
   ],
+  [['gitnexus/test/helpers/resolution-graph.ts'], ['quality', 'cli', 'conformance']],
+  [['gitnexus/test/helpers/test-db.ts'], ['quality', 'cli', 'conformance']],
   [
     ['gitnexus/tools/compiler-conformance/typescript/compare.mjs'],
     ['quality', 'cli', 'conformance'],

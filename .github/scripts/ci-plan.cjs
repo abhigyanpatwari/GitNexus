@@ -29,6 +29,8 @@ function cliLanes(file) {
   if (
     install ||
     conformanceInputs.test(file) ||
+    file === 'test/helpers/resolution-graph.ts' ||
+    file === 'test/helpers/test-db.ts' ||
     file.startsWith('test/fixtures/cross-file-binding/py-cross-file/')
   ) {
     selected.push('conformance');
