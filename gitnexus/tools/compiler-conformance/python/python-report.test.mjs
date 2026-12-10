@@ -42,6 +42,67 @@ function runReport(source, entry = 'from sample import run; run()', encoding) {
   return runCPythonReport(writeFixture(source, encoding), entry);
 }
 
+const generatedClasses = [
+  ['type', "Generated = type('Generated', (), {'__module__': __name__})", ''],
+  [
+    'types.new_class',
+    "import types\ndef init(ns): ns['__module__'] = __name__\nGenerated = types.new_class('Generated', exec_body=init)",
+    '',
+  ],
+  [
+    'metaclass __call__',
+    `class Maker(type):
+    def __call__(cls): return type('Generated', (), {'__module__': __name__})
+class Factory(metaclass=Maker): pass
+Generated = Factory()`,
+    '',
+  ],
+  ['enum.Enum', "import enum\nGenerated = enum.Enum('Generated', 'A B')", '1'],
+  [
+    'collections.namedtuple',
+    "from collections import namedtuple\nGenerated = namedtuple('Generated', 'x')",
+    '1',
+  ],
+  [
+    'dataclasses.make_dataclass',
+    "from dataclasses import make_dataclass\nGenerated = make_dataclass('Generated', [], module=__name__)",
+    '',
+  ],
+];
+
+for (const [factory, setup, args] of generatedClasses) {
+  test(`a fixture class created by ${factory} without a source line has no indexed target`, () => {
+    const call = `Generated(${args})`;
+    const report = runReport(
+      `${setup}\n\ndef run():\n    return ${call}\n`,
+      "import sample\nassert sample.Generated.__module__ == sample.__name__\nassert sample.Generated.__dict__.get('__firstlineno__') is None\nsample.run()",
+    );
+    const runLine = setup.split('\n').length + 2;
+    const owner = `${fixtureFile}#${runLine}:0`;
+    const line = runLine + 1;
+    assert.deepEqual(
+      report.observations.filter((site) => site.owner === owner),
+      [
+        {
+          file: fixtureFile,
+          owner,
+          start: `${line}:11`,
+          end: `${line}:${11 + call.length}`,
+          status: 'external',
+        },
+      ],
+    );
+    assert.deepEqual(
+      report.sites.filter((site) => site.owner === owner),
+      [],
+    );
+    assert.deepEqual(
+      report.edges.filter((edge) => edge.from === owner),
+      [],
+    );
+  });
+}
+
 // Model the product's actual edge IDs; aggregate pairs need independent
 // per-site resolution outcomes, including the second occurrence of one pair.
 function pipelineFor(reference, sites, outcomes = []) {

@@ -79,7 +79,8 @@ class FixtureTrace:
             file = getattr(module, '__file__', None)
             line = type.__getattribute__(obj, '__dict__').get('__firstlineno__')
             name = type.__getattribute__(obj, '__name__')
-            target = self.index.declaration(file, line, name)
+            # A class factory can assign the fixture module without a source declaration.
+            target = self.index.declaration(file, line, name) if line is not None else None
             entries = (slot_code(obj, '__new__'), slot_code(obj, '__init__'),
                        slot_code(type(obj), '__call__'))
             return Pending(site, target, entries)
