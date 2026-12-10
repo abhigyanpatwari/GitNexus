@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { useFixture } from './helpers.js';
+import { getRelationships, useFixture } from './helpers.js';
 
 const project =
   '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup><ItemGroup><Compile Include="../Shared/Calls.cs" /></ItemGroup></Project>';
@@ -15,7 +15,7 @@ public static class Shelf {
 
 describe('source names and executable targets of imported constructors', () => {
   const bindings = new Map<string, { status: string; basis: string; targets: string[] }>();
-  useFixture(
+  const result = useFixture(
     'constructor-bindings',
     {
       'Left/Left.csproj': project,
@@ -27,6 +27,10 @@ public class Single {
     public static object Imported() => new Pick("s");
     public static object Qualified() => new Library.Shelf.Pick(1);
     public static object Implicit() => new Empty();
+}`,
+      'Left/Ordinary.cs': `public class Ordinary {
+    public static object Exact() => new Library.Shelf.Pick(1);
+    public static object Wrong() => new Library.Shelf.Pick(true);
 }`,
       'Shared/Calls.cs': `namespace Imported {
     using static Library.Shelf;
@@ -48,7 +52,7 @@ public class Legacy { public static string Both() => new Library.Shelf.Pick(1).V
                 const def = indexes.defs.get(id);
                 return `${def?.filePath}:${def?.type}:${def?.qualifiedName}`;
               })
-              .sort();
+              .sort((left, right) => left.localeCompare(right));
             bindings.set(`${file.filePath}:${site.atRange.startLine}`, {
               status: binding.status,
               basis: binding.basis,
@@ -76,5 +80,37 @@ public class Legacy { public static string Both() => new Library.Shelf.Pick(1).V
     ],
   ] as const)('records the written type at %s across its compilations', (site, status, targets) => {
     expect(bindings.get(site)).toEqual({ status, basis: 'construction', targets });
+  });
+
+  it.each([
+    ['Method:Shared/Calls.cs:Calls.Both#0', 'string', ['Left', 'Right']],
+    ['Method:Shared/Calls.cs:Legacy.Both#0', 'int', ['Left', 'Right']],
+    ['Method:Left/Ordinary.cs:Ordinary.Exact#0', 'int', ['Left']],
+  ] as const)(
+    'links the overload selected by each compilation of %s',
+    (caller, parameter, projects) => {
+      const targets = getRelationships(result(), 'CALLS')
+        .filter(({ rel }) => rel.sourceId === caller)
+        .map(({ rel }) => rel.targetId)
+        .sort((left, right) => left.localeCompare(right));
+      expect(targets).toEqual(
+        projects.map((project) => `Constructor:${project}/Types.cs:Pick.Pick#1~${parameter}`),
+      );
+    },
+  );
+
+  it('refuses a qualified nested construction with no conversion from bool', () => {
+    const callerId = 'Method:Left/Ordinary.cs:Ordinary.Wrong#0';
+    expect(
+      getRelationships(result(), 'CALLS').filter(({ rel }) => rel.sourceId === callerId),
+    ).toEqual([]);
+    expect(result().resolutionOutcomes).toContainEqual(
+      expect.objectContaining({
+        kind: 'suppressed',
+        callerId,
+        name: 'Pick',
+        detail: 'constructor argument types',
+      }),
+    );
   });
 });

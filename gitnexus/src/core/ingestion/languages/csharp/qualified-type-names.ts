@@ -830,7 +830,8 @@ class CsharpConstructorNames {
       this.seesStaticImport(start) ||
       (call !== undefined && bare && this.declaresNestedType(start, written.path, owners));
     if (bare && !selectConstructor) return undefined;
-    if (selectConstructor && call) {
+    if (call) {
+      // Qualified nested types bind their overload in each compilation even without a static import.
       const construction = this.staticConstruction(raw, start, owners, call);
       if (construction || bare) return construction;
     }
