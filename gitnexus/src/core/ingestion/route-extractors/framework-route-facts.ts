@@ -2,7 +2,11 @@ import type Parser from 'tree-sitter';
 import type { ParsedFile, ParsedImport } from 'gitnexus-shared';
 import { plainString } from './data-route-table.js';
 import { unboundCallableName } from '../languages/typescript/unbound-callables.js';
-import type { FrameworkExpression, FrameworkRouteFacts } from './framework-route-types.js';
+import type {
+  FrameworkExpression,
+  FrameworkPaths,
+  FrameworkRouteFacts,
+} from './framework-route-types.js';
 import {
   createLexicalBindings,
   importBindingKey,
@@ -60,6 +64,8 @@ export function extractFrameworkRouteFacts(
   parsedFile: ParsedFile,
   lineOffset = 0,
   lexical: LexicalBindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode),
+  constantPaths?: (node: Node) => FrameworkPaths | null,
+  rejectsLiteral?: (path: string) => boolean,
 ): FrameworkRouteFacts {
   const filePath = parsedFile.filePath;
   const facts: FrameworkRouteFacts = {
@@ -73,6 +79,25 @@ export function extractFrameworkRouteFacts(
     invocations: [],
   };
   const { bindingId, isGlobal, ambiguous } = lexical;
+  // A literal is read as written, and the provider says which ones Express 5 rejects, so a literal
+  // and the same text through a constant get the same judgment of the throw. A literal array is
+  // rejected as a whole when one element is: the registration throws before it adds any.
+  const literalOf = (node: Node): FrameworkPaths | null => {
+    const paths = literalPaths(node);
+    return paths && rejectsLiteral && paths.some(rejectsLiteral)
+      ? { hono: paths, express: 'rejected-literal' }
+      : paths;
+  };
+  const pathsOf = (node: Node | undefined): FrameworkPaths | null =>
+    node ? (literalOf(node) ?? constantPaths?.(node) ?? null) : null;
+  // Builders and mounts take one path argument. A verb needs a handler as well.
+  const callPaths = (method: string | undefined, arguments_: Node[]): FrameworkPaths | null => {
+    const takesPath =
+      method === 'route' ||
+      method === 'use' ||
+      (method !== undefined && METHODS.has(method) && arguments_.length >= 2);
+    return takesPath ? pathsOf(arguments_[0]) : literalPaths(arguments_[0]);
+  };
   const invalid = new Set<string>();
   const importsAtPosition = new Map<string, ParsedImport[]>();
   for (const imported of parsedFile.parsedImports) {
@@ -166,7 +191,7 @@ export function extractFrameworkRouteFacts(
           callee: expression(callee, depth + 1),
           construct: node.type === 'new_expression',
           argumentCount: arguments_.length,
-          paths: literalPaths(arguments_[0]),
+          paths: callPaths(callee?.childForFieldName('property')?.text, arguments_),
         };
       }
     }
@@ -422,7 +447,7 @@ export function extractFrameworkRouteFacts(
           receiver: expression(callee.childForFieldName('object')),
           method,
           arguments: arguments_.map((argument) => expression(argument)),
-          paths: literalPaths(arguments_[0]),
+          paths: callPaths(method, arguments_),
           lineNumber: node.startPosition.row + lineOffset,
           ...(handlerName ? { handlerName } : {}),
         });
@@ -443,7 +468,7 @@ export function extractFrameworkRouteFacts(
           const value = expression(argument);
           return CARRIER_KINDS.has(value.kind) ? value : UNKNOWN;
         });
-        const paths = positional.map((argument) => literalPaths(argument));
+        const paths = positional.map((argument) => pathsOf(argument));
         if (carried.some((value) => value !== UNKNOWN) || paths.some((path) => path !== null))
           facts.invocations.push({ callee: expression(callee), arguments: carried, paths });
       }
