@@ -1282,9 +1282,12 @@ function recordSuppressedOutcome(
     readonly identityContext?: CallOutcomeContext;
   },
 ): void {
+  // Candidates that all failed narrowing were rejected, not tied: the call is
+  // blocked, as the member-call passes record the same reason.
+  const tied = input.reason !== 'overload-inapplicable' && input.candidates.length > 1;
   if (input.site !== undefined)
     input.recordSourceBinding?.(input.site, {
-      status: input.candidates.length > 1 ? 'ambiguous' : 'blocked',
+      status: tied ? 'ambiguous' : 'blocked',
       targetDefIds: input.candidates.map((candidate) => candidate.nodeId),
       basis: input.reason,
     });
