@@ -71,6 +71,7 @@ export async function vectorReadIsCurrent(slot: string, meta: RepoMeta): Promise
     !live.embeddingDeferred &&
     !live.embeddingSkipped &&
     !live.incrementalInProgress &&
+    !live.graphWriteCollapsed &&
     !(await branchIsRetiring(slot)),
   );
 }

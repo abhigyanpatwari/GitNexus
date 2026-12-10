@@ -304,6 +304,17 @@ describe('shared-store logical generations', () => {
     expect(open).not.toHaveBeenCalled();
   });
 
+  it('declines a previously selected vector when the live graph write has collapsed', async () => {
+    const meta = readyVectors();
+    await saveMeta(slot, {
+      ...meta,
+      graphWriteCollapsed: { expected: 100, persisted: 1 },
+    });
+    const open = vi.fn(async () => {});
+    await expect(pinDeferredVector(slot, meta, open)).resolves.toBeUndefined();
+    expect(open).not.toHaveBeenCalled();
+  });
+
   it('rechecks the artifact on a read-only mount when the graph stays the same', async () => {
     const meta = readyVectors();
     await saveMeta(slot, meta);
@@ -334,6 +345,12 @@ describe('shared-store logical generations', () => {
         pinDeferredVector(slot, meta, async () => {
           await replaceArtifact();
           throw missing;
+        }),
+      ).resolves.toBeUndefined();
+      await saveMeta(slot, meta);
+      await expect(
+        pinDeferredVector(slot, meta, async () => {
+          await saveMeta(slot, { ...meta, graphWriteCollapsed: { expected: 100, persisted: 1 } });
         }),
       ).resolves.toBeUndefined();
     } finally {
