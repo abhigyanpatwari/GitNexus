@@ -1678,6 +1678,59 @@ function handler() {} function other() {}`);
     ).toEqual(['GET /closure', 'GET /after']);
   });
 
+  // Node decides each row (Express 5.3.0, each module evaluated): a `const`, `let` or `class` read
+  // at module level before its declaration throws a ReferenceError, so the registration never
+  // happens and the call chained after it never runs. A read inside a function that is called
+  // later is fine, a `var` reads `undefined` (Express registers a route no request reaches and
+  // goes on), and a function declaration is hoisted.
+  describe('a route path read before the lexical declaration that holds it', () => {
+    const header = `import express from 'express'; const app = express(); const h = () => {};`;
+    it.each([
+      ['const', `app.get(P, h).get('/chain', h); const P = '/x';`, []],
+      ['let', `app.get(P, h).get('/chain', h); let P = '/x';`, []],
+      ['class', `app.get(P, h).get('/chain', h); class P {}`, []],
+      ['const in a template', 'app.get(`${P}/y`, h).get("/chain", h); const P = "/x";', []],
+      ['const in a concatenation', `app.get(P + '/y', h).get('/chain', h); const P = '/x';`, []],
+      ['const in a block', `{ app.get(P, h).get('/chain', h); const P = '/x'; }`, []],
+      ['const, registration alone', `app.get(P, h); const P = '/x';`, []],
+      [
+        'const in a function declared before it',
+        `function install() { app.get(P, h).get('/chain', h); } const P = '/x';`,
+        ['GET /chain', 'GET /x'],
+      ],
+      [
+        'const declared first',
+        `const P = '/x'; app.get(P, h).get('/chain', h);`,
+        ['GET /chain', 'GET /x'],
+      ],
+      ['exported const', `app.get(P, h).get('/chain', h); export const P = '/x';`, []],
+      ['exported var', `app.get(P, h).get('/chain', h); export var P = '/x';`, ['GET /chain']],
+      ['var', `app.get(P, h).get('/chain', h); var P = '/x';`, ['GET /chain']],
+      [
+        'function declaration',
+        `app.get(P(), h).get('/chain', h); function P() { return '/x'; }`,
+        ['GET /chain'],
+      ],
+    ])('%s', (_kind, body, expected) => {
+      expect(urls(`${header} ${body}`)).toEqual(expected);
+    });
+
+    it.each(['^4.21.2', '^5.3.0'])(
+      'ends the chain under the Express declaration %s too',
+      async (range) => {
+        const manifest = JSON.stringify({ dependencies: { express: range } });
+        const source = `${header} app.get(P, h).get('/chain', h); const P = '/x';`;
+        expect(await foldedRoutes(manifest, 'server.ts', source)).toEqual([]);
+      },
+    );
+
+    it('ends a Hono chain as well', () => {
+      const source = `import { Hono } from 'hono'; const app = new Hono(); const h = () => {};
+        app.get(P, h).get('/chain', h); const P = '/x';`;
+      expect(urls(source)).toEqual([]);
+    });
+  });
+
   it('keeps directly proven Hono registrations separate from Express builders and mounts', () => {
     const result = resolve({
       'server.ts': `

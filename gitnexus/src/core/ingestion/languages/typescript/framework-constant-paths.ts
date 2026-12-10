@@ -23,8 +23,14 @@ type BindingLookup = (site: Node, name: string) => string | undefined;
 interface ModuleConstants {
   values: ReadonlyMap<string, Constant>;
   bindingAt: BindingLookup;
+  /** Whether the site runs before the let, const or class declaration of the name. */
+  inDeadZoneAt: (site: Node, name: string) => boolean;
 }
-const EMPTY_CONSTANTS: ModuleConstants = { values: new Map(), bindingAt: () => undefined };
+const EMPTY_CONSTANTS: ModuleConstants = {
+  values: new Map(),
+  bindingAt: () => undefined,
+  inDeadZoneAt: () => false,
+};
 
 function unwrap(node: Node | null): Node | null {
   while (node && TRANSPARENT_EXPRESSION_TYPES.has(node.type)) node = transparentInner(node);
@@ -138,10 +144,16 @@ interface Declaration {
   leaves?: Map<string, string>;
 }
 
+/** The binding a reference starts at: `T` for `T.A`. */
+function baseOf(name: string): string {
+  const dot = name.indexOf('.');
+  return dot < 0 ? name : name.slice(0, dot);
+}
+
 function referenceValue(spelling: string, site: Node, constants: ModuleConstants): string | null {
   const name = decodeIdentifierEscapes(spelling);
   const dot = name.indexOf('.');
-  const base = dot < 0 ? name : name.slice(0, dot);
+  const base = baseOf(name);
   // Supported expressions introduce no scopes. All their operands have the same lexical site.
   const id = constants.bindingAt(site, base);
   const value = id && constants.values.get(id);
@@ -239,6 +251,17 @@ function trustedTables(root: Node, declarations: Declaration[], bindingAt: Bindi
   return tables;
 }
 
+/** Whether a site runs before the `let`, `const` or `class` declaration of a name. */
+function deadZoneLookup(
+  spellings: ReadonlyMap<string, string | null>,
+  lexical: LexicalBindings,
+): (site: Node, canonical: string) => boolean {
+  return (site, canonical) => {
+    const written = spellings.get(canonical);
+    return written !== null && lexical.inDeadZone(site, written ?? canonical);
+  };
+}
+
 function moduleValues(root: Node, parsed: ParsedFile, lexical: LexicalBindings): ModuleConstants {
   const values = new Map<string, Constant>();
   const spellings = bindingSpellings(parsed);
@@ -246,7 +269,7 @@ function moduleValues(root: Node, parsed: ParsedFile, lexical: LexicalBindings):
     const written = spellings.get(canonical);
     return written === null ? undefined : lexical.bindingId(site, written ?? canonical, true);
   };
-  const constants = { values, bindingAt };
+  const constants = { values, bindingAt, inDeadZoneAt: deadZoneLookup(spellings, lexical) };
   const declarations = moduleDeclarations(root, spellings, lexical);
   const tables = trustedTables(root, declarations, bindingAt);
   // Initializers run in source order. Materializing each once also propagates an unavailable
@@ -333,7 +356,12 @@ function readParts(cursor: Cursor, inGroup: boolean): PathPart[] | null {
   return inGroup ? null : parts;
 }
 
-/** Calls `emit` with each combination of the optional groups; stops when `emit` says false. */
+/**
+ * Calls `emit` with each combination of the optional groups; stops when `emit` says false. At a
+ * group the path forks in two, and both are followed to the end: the group taken (each of its own
+ * combinations, then the rest of the path) and the group left out (the rest of the path directly
+ * after what came before the group).
+ */
 function everyCombination(
   parts: readonly PathPart[],
   from: number,
@@ -347,10 +375,11 @@ function everyCombination(
       continue;
     }
     const rest = index + 1;
-    const taken = everyCombination(part, 0, sequence.slice(), (inner) =>
+    const groupTaken = everyCombination(part, 0, sequence.slice(), (inner) =>
       everyCombination(parts, rest, inner.slice(), emit),
     );
-    if (!taken) return false;
+    const groupLeftOut = (): boolean => everyCombination(parts, rest, sequence, emit);
+    return groupTaken && groupLeftOut();
   }
   return emit(sequence);
 }
@@ -420,6 +449,29 @@ function expressClassOf(path: string): ExpressClass {
   return readAlike(path) ? 'portable' : 'unknown';
 }
 
+/** A registration whose path is read before its declaration has run throws, whatever the framework. */
+const THROWS: FrameworkPaths = { hono: [], express: 'throws' };
+
+function readsBeforeDeclaration(
+  operands: readonly Operand[],
+  site: Node,
+  constants: ModuleConstants,
+): boolean {
+  return operands.some(
+    (operand) =>
+      operand.kind === 'ref' &&
+      constants.inDeadZoneAt(site, baseOf(decodeIdentifierEscapes(operand.name))),
+  );
+}
+
+function frameworkPathsOf(path: string): FrameworkPaths {
+  // Both routers can distinguish duplicate or trailing slashes. A normalized key could
+  // point to the wrong handler. An empty list keeps a successful fluent call's receiver.
+  const paths = normalizeExtractedRoutePath(path, null) === path ? [path] : [];
+  const expressClass = expressClassOf(path);
+  return expressClass === 'portable' ? paths : { hono: paths, express: expressClass };
+}
+
 export function extractFrameworkRouteFacts(
   tree: Parser.Tree,
   parsed: ParsedFile,
@@ -435,13 +487,11 @@ export function extractFrameworkRouteFacts(
     if (!operands) return null;
     if (operands.some((operand) => operand.kind === 'ref'))
       constants ??= moduleValues(tree.rootNode, parsed, lexical);
-    const path = foldString(operands, expression, constants ?? EMPTY_CONSTANTS);
-    if (!path?.startsWith('/')) return null;
-    // Both routers can distinguish duplicate or trailing slashes. A normalized key could
-    // point to the wrong handler. An empty list keeps a successful fluent call's receiver.
-    const paths = normalizeExtractedRoutePath(path, null) === path ? [path] : [];
-    const expressClass = expressClassOf(path);
-    return expressClass === 'portable' ? paths : { hono: paths, express: expressClass };
+    const available = constants ?? EMPTY_CONSTANTS;
+    // Evaluating the path throws before the registration runs (the temporal dead zone).
+    if (readsBeforeDeclaration(operands, expression, available)) return THROWS;
+    const path = foldString(operands, expression, available);
+    return path?.startsWith('/') ? frameworkPathsOf(path) : null;
   };
   return collectFacts(tree, parsed, lineOffset, lexical, constantPaths, expressFiveRejects);
 }

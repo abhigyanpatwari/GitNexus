@@ -15,8 +15,9 @@ const PART = String.raw`(0|[1-9]\d*|[xX*])`;
 const PARTIAL = new RegExp(String.raw`^[v=]*${PART}(?:\.${PART})?(?:\.${PART})?$`);
 const BUILD = /\+[\dA-Za-z-]+(?:\.[\dA-Za-z-]+)*/g;
 const COMPARATOR = /^(<=|>=|<|>|=|~>?|\^)?(.*)$/;
-// npm refuses a hyphen range whose endpoint writes `=` before a complete version (`=4.1.2 - 4.9`).
-const EQUALS_COMPLETE_VERSION = /^v*=[v=]*\d+\.\d+\.\d+/;
+// A complete version that npm does not rewrite keeps its written text, and a comparator takes at
+// most one `v` before it (`vv4.17.1`, `v=4.17.1` and `==4.17.1` are no range).
+const ONE_PREFIX = /^v?\d/;
 
 function compare(a: Version, b: Version): number {
   return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
@@ -110,8 +111,9 @@ function comparatorInterval(op: string, p: number[]): Interval {
 /** The versions one comparator (`>=4.0.0`, `^4.17`, `4.x`) admits, or `null` when npm has no such range. */
 function comparatorRange(comparator: string, hyphen: boolean): Interval | null {
   const [, op = '', version = ''] = COMPARATOR.exec(comparator) ?? [];
-  const parts = op && !version.trim() ? null : parsePartial(version, hyphen || /^[~^]/.test(op));
-  if (!parts) return null;
+  const rewritten = /^[~^]/.test(op);
+  const parts = op && !version.trim() ? null : parsePartial(version, hyphen || rewritten);
+  if (!parts || (parts.length === 3 && !rewritten && !ONE_PREFIX.test(version.trim()))) return null;
   const interval = comparatorInterval(op, parts);
   return representable(interval.lo) && representable(interval.hi) ? interval : null;
 }
@@ -123,15 +125,10 @@ function setRangeInterval(set: string): Interval | null {
     // Whitespace goes only between one whole operator and the version after it: `>= 4` is `>=4`,
     // `> = 4` stays two tokens and is refused, as npm refuses it. After a caret or tilde npm
     // drops the whitespace whatever follows (`^ =4` is `^=4`).
-    .replace(/(<=|>=|[<>=])\s+(?=[v=]*[\dxX*])/g, '$1')
+    .replace(/(?<![v=<>])(<=|>=|[<>=])\s+(?=[v=]*[\dxX*])/g, '$1')
     .replace(/(~>|[~^])\s+/g, '$1')
     .split(/\s+/);
   const hyphen = tokens.length === 3 && tokens[1] === '-';
-  if (
-    hyphen &&
-    (EQUALS_COMPLETE_VERSION.test(tokens[0]) || EQUALS_COMPLETE_VERSION.test(tokens[2]))
-  )
-    return null;
   const comparators = hyphen ? [`>=${tokens[0]}`, `<=${tokens[2]}`] : tokens;
   let range: Interval = { lo: ZERO, hi: UNBOUNDED };
   for (const comparator of comparators) {
