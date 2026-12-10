@@ -232,7 +232,7 @@ function collectDecoratorImports(statement: Parser.SyntaxNode, imports: Decorato
     const version = runtimeNest && VERSION_EXPORTS.has(name);
     const local = canonicalTypeScriptName(entry.localName);
     imports.names.set(local, controller || method || version ? name : null);
-    if (!nest && (name === 'Version' || local === 'Version')) imports.otherVersions.add(local);
+    if (!nest && name === 'Version') imports.otherVersions.add(local);
     imports.hasController ||= controller;
     imports.hasMethod ||= method;
   }
@@ -422,18 +422,29 @@ function controllerVersions(decorator: Parser.SyntaxNode): NestVersions | undefi
   return version && literalVersions(version, isVersionNeutral);
 }
 
+/** Whether a decorator call is `@Version()` imported from `@nestjs/common`, under any alias. */
+function isNestVersion(call: Parser.SyntaxNode): boolean {
+  const callee = call.childForFieldName('function');
+  if (callee?.type !== 'identifier') return false;
+  const local = canonicalTypeScriptName(callee.text);
+  const bindings = decoratorImportsByTree.get(call.tree);
+  return bindings?.names.get(local) === 'Version' && bindings.ownsValue(callee, local);
+}
+
 /**
  * Whether a decorator call that is not proven to be Nest's `@Version()` may
- * still be it: a `Version` reached through a namespace, or imported from a
- * module that can re-export it.
+ * still be it: a `Version` the file does not import from Nest (declared in
+ * it, required, or shadowing the import), one reached through a namespace, or
+ * one imported from a module that can re-export it.
  */
 function mayBeVersion(call: Parser.SyntaxNode): boolean {
   const callee = call.childForFieldName('function');
   if (callee?.type === 'member_expression')
     return canonicalTypeScriptName(callee.childForFieldName('property')?.text ?? '') === 'Version';
   if (callee?.type !== 'identifier') return false;
+  const local = canonicalTypeScriptName(callee.text);
   const imports = decoratorImportsByTree.get(call.tree);
-  return imports?.otherVersions.has(canonicalTypeScriptName(callee.text)) ?? false;
+  return local === 'Version' || (imports?.otherVersions.has(local) ?? false);
 }
 
 /**
@@ -447,7 +458,7 @@ function methodVersions(decorators: readonly Parser.SyntaxNode[]): NestVersions 
   for (const decorator of decorators) {
     const call = decorator.namedChild(0);
     if (call?.type !== 'call_expression') continue;
-    if (decoratorName(decorator) !== 'Version') {
+    if (!isNestVersion(call)) {
       if (mayBeVersion(call)) return false;
       continue;
     }

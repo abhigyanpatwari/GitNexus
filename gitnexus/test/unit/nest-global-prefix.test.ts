@@ -2066,6 +2066,26 @@ describe('NestJS URI versioning', () => {
       ).toEqual([...kept, 'GET /api/v1/cats/b'].sort());
     });
 
+    it('for a Version the file declares itself, and only for that route', () => {
+      expect(
+        served(
+          versioned(
+            `app.setGlobalPrefix('api'); app.enableVersioning();`,
+            `import { Controller, Get } from '@nestjs/common';
+             function Version(_version: string): MethodDecorator {
+               return () => undefined;
+             }
+             @Controller({ path: 'cats', version: '1' })
+             export class CatsController {
+               @Version('2') @Get('a') a() {}
+               @Get('b') b() {}
+             }`,
+            'CatsController',
+          ),
+        ),
+      ).toEqual(['GET /api/v1/cats/b', 'GET /cats/a']);
+    });
+
     it('for a decorator imported as Version from another module', () => {
       expect(
         served(
