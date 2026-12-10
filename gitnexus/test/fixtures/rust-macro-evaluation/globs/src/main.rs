@@ -91,7 +91,50 @@ mod open_crate_glob {
     pub fn via_open_crate_glob_format() -> String { format!("{}", crate::helper()) } // "7", not linked
 }
 
+// A glob is an export only for the importers its visibility reaches. A private glob of a crate or of
+// a module, a `pub(crate)` glob of another crate and a `pub(super)` glob seen from outside the parent
+// do not reach the importer, so they cannot shadow its macros. The ones that do reach it stay opaque.
+mod private_crate_glob {
+    use inner_private::*;
+    pub fn via_private_crate_glob_format() -> String { let _ = private_item(); format!("{}", crate::helper()) } // "7"
+}
+mod crate_visible_glob {
+    use inner_crate_vis::*;
+    pub fn via_crate_visible_glob_format() -> String { let _ = visible_item(); format!("{}", crate::helper()) } // "7"
+}
+mod super_visible {
+    pub mod m { pub(super) use globs_ext::*; pub fn mi() {} }
+    pub fn via_super_visible_format() -> String { use self::m::*; format!("{}", crate::helper()) } // "7", not linked: the parent sees it
+}
+mod outside_super {
+    use crate::super_visible::m::*;
+    pub fn via_outside_super_format() -> String { mi(); format!("{}", crate::helper()) } // "7"
+}
+mod crate_scoped { pub(crate) use globs_ext::*; }
+mod via_crate_scoped {
+    use crate::crate_scoped::*;
+    pub fn via_crate_scoped_format() -> String { format!("{}", crate::helper()) } // "7", not linked: the crate sees it
+}
+mod private_parent {
+    use globs_ext::*;
+    pub mod child {
+        use super::*;
+        pub fn via_private_child_format() -> String { format!("{}", crate::helper()) } // "7", not linked: a child sees its parent's private glob
+    }
+}
+
 fn main() {
+    assert_eq!(
+        [
+            private_crate_glob::via_private_crate_glob_format(),
+            crate_visible_glob::via_crate_visible_glob_format(),
+            super_visible::via_super_visible_format(),
+            outside_super::via_outside_super_format(),
+            via_crate_scoped::via_crate_scoped_format(),
+            private_parent::child::via_private_child_format(),
+        ],
+        ["7"; 6]
+    );
     assert_eq!(unrelated_glob::via_unrelated_format(), "7");
     assert_eq!(unrelated_glob::via_unrelated_std_path(), "7");
     assert_eq!(std_glob::via_std_glob_format(), "7");

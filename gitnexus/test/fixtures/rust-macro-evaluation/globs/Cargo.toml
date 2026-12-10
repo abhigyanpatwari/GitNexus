@@ -7,3 +7,5 @@ edition = "2021"
 globs_ext = { path = "../globs-ext" }
 inner = { path = "inner" }
 inner_open = { path = "inner_open" }
+inner_private = { path = "inner_private" }
+inner_crate_vis = { path = "inner_crate_vis" }
