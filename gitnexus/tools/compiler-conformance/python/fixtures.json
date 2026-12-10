@@ -1,8 +1,8 @@
 {
   "compiler-conformance/python-descriptor-binding": {
     "driver": "descriptor-binding.py",
-    "sites": 16,
-    "edges": 16,
+    "sites": 26,
+    "edges": 26,
     "negativeSites": [
       {
         "file": "binding.py",
@@ -93,6 +93,172 @@
         "file": "binding.py",
         "start": "38:15",
         "end": "38:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "99:4",
+        "end": "99:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "103:4",
+        "end": "103:17",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "127:4",
+        "end": "127:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "131:4",
+        "end": "131:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "135:4",
+        "end": "135:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "139:4",
+        "end": "139:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "149:4",
+        "end": "149:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "153:4",
+        "end": "153:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "161:8",
+        "end": "161:15",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "158:15",
+        "end": "158:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "108:15",
+        "end": "108:34",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "119:15",
+        "end": "119:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "119:15",
+        "end": "119:31",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "129:15",
+        "end": "129:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "129:15",
+        "end": "129:30",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "151:15",
+        "end": "151:34",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "151:15",
+        "end": "151:42",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "147:15",
+        "end": "147:35",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "147:15",
+        "end": "147:44",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "116:15",
+        "end": "116:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "144:15",
+        "end": "144:35",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "122:15",
+        "end": "122:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "137:15",
+        "end": "137:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "125:15",
+        "end": "125:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "141:15",
+        "end": "141:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "133:15",
+        "end": "133:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "155:15",
+        "end": "155:34",
         "status": "external"
       }
     ],

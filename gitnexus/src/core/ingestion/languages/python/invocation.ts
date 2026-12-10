@@ -173,10 +173,19 @@ const simpleParameters = new Set([
   'typed_default_parameter',
 ]);
 
-/** Zero-argument super uses the first argument of the running frame. A
- * rebound parameter or a nested frame cannot establish instance access. */
-function implicitSuperOwner(call: SyntaxNode): Arguments['superOwner'] {
-  if (call.childForFieldName('arguments')?.namedChildCount !== 0) return undefined;
+/** Zero-argument super uses the first argument of the running frame, and so does
+ * `super(C, name)` when `name` is that argument. */
+function superOwnerOf(call: SyntaxNode): Arguments['superOwner'] {
+  const args = call.childForFieldName('arguments')?.namedChildren ?? [];
+  if (args.length === 0) return frameReceiverKind(call, undefined);
+  const receiver = args[1];
+  return args.length === 2 && receiver?.type === 'identifier'
+    ? frameReceiverKind(call, receiver.text)
+    : undefined;
+}
+
+/** A rebound parameter or a nested frame cannot establish instance or class access. */
+function frameReceiverKind(call: SyntaxNode, name: string | undefined): Arguments['superOwner'] {
   const frame = call.closest([
     'function_definition',
     'lambda',
@@ -187,7 +196,7 @@ function implicitSuperOwner(call: SyntaxNode): Arguments['superOwner'] {
   const body = frame.childForFieldName('body');
   if (!body || call.startIndex < body.startIndex) return undefined;
   const receiver = classifyPythonBoundReceiver(frame);
-  if (!receiver) return undefined;
+  if (!receiver || (name !== undefined && name !== receiver.name)) return undefined;
   const rebound = pythonValueBindingsInScope(frame, receiver.name).some(
     (node) => node.startIndex >= body.startIndex,
   );
@@ -203,7 +212,7 @@ function receiverEvidence(
     const constructor = owner.childForFieldName('function');
     if (constructor?.type === 'identifier') {
       if (constructor.text === 'super')
-        return { constructedOwner: 'super', superOwner: implicitSuperOwner(owner) };
+        return { constructedOwner: 'super', superOwner: superOwnerOf(owner) };
       return { constructedOwner: constructor.text };
     }
   }

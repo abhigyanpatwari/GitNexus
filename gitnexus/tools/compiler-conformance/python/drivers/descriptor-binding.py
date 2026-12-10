@@ -17,3 +17,17 @@ assert binding.assigned_class() == "assigned"
 (instance,) = binding.variadic_instance()
 assert type(instance) is binding.C
 assert type(binding.defaulted_instance()) is binding.C
+
+derived = binding.Derived()
+for call in (derived.inst_noself, binding.Derived.cls_plain, binding.Derived.explicit_cls_plain,
+             derived.explicit_inst_noself):
+    try:
+        call()
+    except TypeError:
+        pass
+    else:
+        raise AssertionError(f"{call.__qualname__} ran")
+assert derived.inst_plain() == derived.explicit_inst_plain() == "plain"
+assert derived.inst_cm() == binding.Derived.cls_cm() == "cm"
+assert derived.inst_sm() == binding.Derived.cls_sm() == "sm"
+assert binding.Derived.cls_noself() == binding.Derived.explicit_cls_noself() == "noself"

@@ -87,3 +87,79 @@ def assigned_instance():
 
 def assigned_class():
     return C.assigned()
+
+
+class Base:
+    def plain(self):
+        return "plain"
+
+    def noself():
+        return "noself"
+
+    @classmethod
+    def cm(cls):
+        return "cm"
+
+    @staticmethod
+    def sm():
+        return "sm"
+
+    def __new__(cls):
+        return object.__new__(cls)
+
+    def __init_subclass__(cls, **options):
+        return None
+
+
+class Derived(Base):
+    def inst_plain(self):
+        return super().plain()
+
+    def inst_noself(self):
+        return super().noself()
+
+    def inst_cm(self):
+        return super().cm()
+
+    def inst_sm(self):
+        return super().sm()
+
+    @classmethod
+    def cls_plain(cls):
+        return super().plain()
+
+    @classmethod
+    def cls_noself(cls):
+        return super().noself()
+
+    @classmethod
+    def cls_cm(cls):
+        return super().cm()
+
+    @classmethod
+    def cls_sm(cls):
+        return super().sm()
+
+    def explicit_inst_plain(self):
+        return super(Derived, self).plain()
+
+    def explicit_inst_noself(self):
+        return super(Derived, self).noself()
+
+    @classmethod
+    def explicit_cls_plain(cls):
+        return super(Derived, cls).plain()
+
+    @classmethod
+    def explicit_cls_noself(cls):
+        return super(Derived, cls).noself()
+
+    def __new__(cls):
+        return super().__new__(cls)
+
+    def __init_subclass__(cls, **options):
+        super().__init_subclass__(**options)
+
+
+class Grandchild(Derived):
+    pass
