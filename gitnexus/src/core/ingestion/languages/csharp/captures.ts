@@ -512,7 +512,10 @@ function captureCallArguments(
   if (!call || !['invocation_expression', 'object_creation_expression'].includes(call.type)) return;
   const args =
     call.childForFieldName('arguments')?.namedChildren.filter((c) => c.type === 'argument') ?? [];
-  const types = args.map((arg) => (arg.firstNamedChild ? inferArgType(arg.firstNamedChild) : ''));
+  const values = args.map((arg) =>
+    arg.namedChildren.filter((node) => node.type !== 'comment').at(-1),
+  );
+  const types = values.map((value) => (value ? inferArgType(value) : ''));
   grouped['@reference.arity'] = syntheticCapture('@reference.arity', call, String(args.length));
   grouped['@reference.parameter-types'] = syntheticCapture(
     '@reference.parameter-types',
@@ -520,9 +523,9 @@ function captureCallArguments(
     JSON.stringify(types),
   );
   if (nodes['@reference.call.member'] && nodes['@reference.name']) {
-    recordExtensionCall(facts, nodes['@reference.name'], args, types, inferArgType);
+    recordExtensionCall(facts, nodes['@reference.name'], args, types, values);
   }
-  captureNumericLiteralShapes(grouped, call, args, types);
+  captureNumericLiteralShapes(grouped, call, values, types);
 }
 
 // A newly typed literal and a construction such as new float() can have the
@@ -530,11 +533,10 @@ function captureCallArguments(
 function captureNumericLiteralShapes(
   grouped: Record<string, Capture>,
   call: SyntaxNode,
-  args: readonly SyntaxNode[],
+  values: readonly (SyntaxNode | undefined)[],
   types: readonly string[],
 ): void {
-  const changed = args.map((arg, i) => {
-    const node = arg.firstNamedChild;
+  const changed = values.map((node, i) => {
     if (node?.type === 'real_literal') return types[i] !== 'double';
     return node?.type === 'integer_literal' && types[i] !== 'int';
   });

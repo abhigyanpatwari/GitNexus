@@ -15,6 +15,7 @@ import {
   type ExtensionSignature,
 } from './extension-facts.js';
 
+import { isCsharpReservedTypeKeyword } from './identifiers.js';
 import { arrayConversion } from './array-conversions.js';
 
 const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
@@ -118,6 +119,9 @@ function builtinFit(arg: ExtensionArgument, type: string): Fit | undefined {
   if (
     target === 'object' &&
     (PREDEFINED.has(arg.type) ||
+      (arg.type.endsWith('?') &&
+        isCsharpReservedTypeKeyword(arg.type.slice(0, -1)) &&
+        arg.type !== 'void?') ||
       arg.type === 'object' ||
       arg.type === 'object?' ||
       arg.type === 'null')

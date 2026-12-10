@@ -10,6 +10,7 @@ public static class Calls {
     public static string Root(Ticket t, object value) => t.Box(value);
     public static string Null(Ticket t) => t.Box(null);
     public static string NullableReference(Ticket t, Label? value) => t.Box(value);
+    public static string NullableInt(Ticket t, int? value) => t.Box(value);
     public static string NullableValue(Ticket t, Count? value) => t.Box(value);
     // Roslyn picks Pick(Label) here; the Label? spelling is not proven for it, so no edge is recorded.
     public static string Narrower(Ticket t, Label? value) => t.Pick(value!);

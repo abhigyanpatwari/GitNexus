@@ -90,6 +90,7 @@ checkInvocations(
       'Null',
       'NullableReference',
       'NullableValue',
+      'NullableInt',
     ].map((caller): Binding => [caller, 'Box', 'Method:Types.cs:Methods.Box#2']),
   ],
   [
@@ -121,6 +122,9 @@ checkInvocations(
   'native-multi',
   ['Program.cs'],
   [
+    ['AInst', 'A', 'Method:Program.cs:R.A#2'],
+    ['CInst', 'C', 'Method:Program.cs:R.C#2'],
+    ['EInst', 'E', 'Method:Program.cs:R.E#2'],
     ['AExt', 'A', 'Method:Program.cs:Ext.A#3'],
     ['DExt', 'D', 'Method:Program.cs:Ext.D#4'],
     ['EExt', 'E', 'Method:Program.cs:Ext.E#3'],
@@ -128,7 +132,6 @@ checkInvocations(
   [
     ['CBad', 'C', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
     ['AArity', 'A', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
-    ['AInst', 'A', 'overload-unknown'],
   ],
 );
 

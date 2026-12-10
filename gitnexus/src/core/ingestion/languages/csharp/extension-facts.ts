@@ -201,13 +201,13 @@ export function recordExtensionCall(
   name: SyntaxNode,
   args: readonly SyntaxNode[],
   types: readonly string[],
-  typeOf: (expr: SyntaxNode) => string,
+  expressions: readonly (SyntaxNode | undefined)[],
 ): void {
   if (!args.length) return;
   const values = args.map((arg, i) => {
-    const expr = arg.lastNamedChild;
+    const expr = expressions[i];
     const label = arg.childForFieldName('name');
-    const value: ExtensionArgument = { type: label && expr ? typeOf(expr) : types[i] };
+    const value: ExtensionArgument = { type: types[i] };
     if (label) value.name = label.text;
     const mode = arg.children.find((child) => ['ref', 'out', 'in'].includes(child.type));
     if (mode) value.mode = mode.type;
