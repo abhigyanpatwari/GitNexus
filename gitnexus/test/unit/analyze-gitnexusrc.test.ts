@@ -174,6 +174,32 @@ describe('analyzeCommand .gitnexusrc wiring (#243)', () => {
     );
   });
 
+  it('uses the auto-detected default for index-only primary slot reservation', async () => {
+    getDefaultBranchMock.mockReturnValue('trunk');
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    await analyzeCommand(dir, { indexOnly: true, branch: 'feature' });
+
+    expect(getDefaultBranchMock).toHaveBeenCalledWith(dir);
+    expect(runFullAnalysisMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ primaryWorktreeBranch: 'trunk' }),
+      expect.any(Object),
+    );
+  });
+
+  it('uses the configured default for index-only primary slot reservation', async () => {
+    await writeRc({ defaultBranch: 'develop', indexOnly: true });
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    await analyzeCommand(dir, { branch: 'feature' });
+
+    expect(getDefaultBranchMock).not.toHaveBeenCalled();
+    expect(runFullAnalysisMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ primaryWorktreeBranch: 'develop' }),
+      expect.any(Object),
+    );
+  });
+
   it('uses the linked source worktree for both preflight and analysis', async () => {
     const sourceWorktree = path.join(dir, 'worktree');
     const { analyzeCommand } = await import('../../src/cli/analyze.js');

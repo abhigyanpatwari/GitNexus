@@ -5826,16 +5826,26 @@ describe('LocalBackend.resolveRepo branch scope (#2106)', () => {
     }
   });
 
-  it('resolves the flat branch published during the registry refresh on the same request', async () => {
+  it('resolves the flat branch and graph published during the registry refresh on the same request', async () => {
     const metadata = path.join(BRANCH_ENTRY.storagePath, 'meta.json');
     writeFileSync(metadata, JSON.stringify({ ...BRANCH_ENTRY, branch: 'previous' }));
+    const graphPath = `lbug.generation.${'a'.repeat(32)}`;
+    const publishedGraph = path.join(BRANCH_ENTRY.storagePath, graphPath);
     vi.mocked(listRegisteredRepos).mockImplementationOnce(async () => {
-      writeFileSync(metadata, JSON.stringify({ ...BRANCH_ENTRY, lastCommit: 'published' }));
+      writeFileSync(publishedGraph, 'published graph');
+      writeFileSync(
+        metadata,
+        JSON.stringify({ ...BRANCH_ENTRY, graphPath, lastCommit: 'published' }),
+      );
       return [BRANCH_ENTRY];
     });
     const before = vi.mocked(listRegisteredRepos).mock.calls.length;
     const handle = await backend.resolveRepo('multi', 'main');
-    expect(handle).toMatchObject({ branch: 'main', lbugPath: flatLbug, lastCommit: 'published' });
+    expect(handle).toMatchObject({
+      branch: 'main',
+      lbugPath: publishedGraph,
+      lastCommit: 'published',
+    });
     expect(vi.mocked(listRegisteredRepos).mock.calls.length - before).toBe(1);
   });
 

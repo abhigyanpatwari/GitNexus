@@ -2791,6 +2791,7 @@ export class LocalBackend {
       // the cached handle's label/commit/stats can predate the restamp.
       return {
         ...handle,
+        lbugPath: resolveGraphPath(handle.storagePath, flatMeta),
         branch: flatMeta.branch,
         indexedAt: flatMeta.indexedAt ?? handle.indexedAt,
         lastCommit: flatMeta.lastCommit ?? handle.lastCommit,

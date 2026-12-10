@@ -851,6 +851,61 @@ it('recovers an enrolled legacy over-limit generation without rebuilding the gra
   );
 }, 100000);
 
+it('reserves the default slot for a first detached branch and embeds its captured source', async () => {
+  await fixture(async ({ repo, slot, cli, analyze, release, inputs }) => {
+    const source = path.join(path.dirname(repo), 'source');
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo });
+    git('worktree', 'add', '--detach', source, 'HEAD');
+    await fs.writeFile(
+      path.join(source, 'account.ts'),
+      'export class DetachedAccount { balance() { return 42; } }\n',
+    );
+    git('-C', source, 'add', 'account.ts');
+    git(
+      '-C',
+      source,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '-qm',
+      'branch source',
+    );
+    await fs.mkdir(slot, { recursive: true });
+    for (const suffix of ['', '.wal', '.lock'])
+      await fs.writeFile(path.join(slot, 'kuzu' + suffix), 'legacy fixture');
+
+    await analyze('--branch', 'feature', '--source-worktree', source);
+    expect(await loadMeta(slot)).toMatchObject({ branch: 'main', lastCommit: '' });
+    const branches = await fs.readdir(path.join(slot, 'branches'));
+    expect(branches).toHaveLength(1);
+    const branch = path.join(slot, 'branches', branches[0]);
+    const pending = await publishedGraph(branch);
+    expect(pending.branch).toBe('feature');
+    for (const suffix of ['', '.wal', '.lock'])
+      await expect(fs.stat(path.join(slot, 'kuzu' + suffix))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+
+    git('worktree', 'remove', '--force', source);
+    release();
+    await cli(
+      'embeddings',
+      'sync',
+      repo,
+      '--branch',
+      'feature',
+      '--generation',
+      pending.graphGeneration.id,
+    );
+    expect((await publishedGraph(branch)).vectorGeneration?.graphGeneration).toBe(
+      pending.graphGeneration.id,
+    );
+    expect(inputs.join(' ')).toContain('DetachedAccount');
+  });
+}, 100000);
+
 it('shares a clean primary graph immediately after deferred embeddings finish', async () => {
   await fixture(
     async ({ repo, cli, analyze, release }) => {

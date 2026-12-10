@@ -13,9 +13,8 @@ import { existsSync } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import { acquireIndexLock, requireExclusiveIndexLock, type IndexLockHandle } from './index-lock.js';
-import { sharedMemberGatePath } from './analysis-slot-lock.js';
+import { sharedMemberGatePath, sharedMemberRetirementLock } from './analysis-slot-lock.js';
 import { acquireFileLock } from './file-lock.js';
-import { vectorRetirementLock } from './deferred-vector-readers.js';
 import {
   canonicalizePath,
   findRegistryEntryByRepoPath,
@@ -222,6 +221,7 @@ export const reclaimSharedStoreLocked = async (
   const commitsDir = path.join(storeRoot, 'commits');
   const referenced = new Set<string>();
   const heldMemberGates: IndexLockHandle[] = [];
+  const heldReaderGates: (() => Promise<void>)[] = [];
   try {
     let slots = (await listDirStrict(checkoutsDir)).map((name) => path.join(checkoutsDir, name));
     if (opts.gc) {
@@ -248,7 +248,7 @@ export const reclaimSharedStoreLocked = async (
           continue;
         }
         const branchLocks: IndexLockHandle[] = [];
-        const readerGates: (() => Promise<void>)[] = [];
+        let readerGate: (() => Promise<void>) | undefined;
         let dropped = false;
         let deleting = false;
         try {
@@ -269,18 +269,15 @@ export const reclaimSharedStoreLocked = async (
               }
             }
           }
-          // Close reader admission for the flat slot and every branch before
-          // checking retained work again. Keep these gates through member removal.
+          // Close admission for every reader in the member with a lock that
+          // remains outside the recursively removed storage tree.
           if (!busy) {
-            for (const directory of directories) {
-              try {
-                readerGates.push(
-                  await acquireFileLock(vectorRetirementLock(directory), { createParent: false }),
-                );
-              } catch {
-                busy = true;
-                break;
-              }
+            try {
+              readerGate = await acquireFileLock(sharedMemberRetirementLock(storeRoot, slot), {
+                createParent: false,
+              });
+            } catch {
+              busy = true;
             }
           }
           if (busy || !(await orphanMembers([slot])).has(slot)) {
@@ -304,7 +301,10 @@ export const reclaimSharedStoreLocked = async (
           dropped = true;
         } finally {
           try {
-            await Promise.all(readerGates.map((release) => release()));
+            if (readerGate) {
+              if (dropped || deleting) heldReaderGates.push(readerGate);
+              else await readerGate();
+            }
           } finally {
             for (const branchLock of branchLocks) branchLock.release();
             lock.release();
@@ -361,7 +361,11 @@ export const reclaimSharedStoreLocked = async (
     }
     return result;
   } finally {
-    for (const gate of heldMemberGates) gate.release();
+    try {
+      await Promise.all(heldReaderGates.map((release) => release()));
+    } finally {
+      for (const gate of heldMemberGates) gate.release();
+    }
   }
 };
 

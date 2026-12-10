@@ -25,6 +25,7 @@ import { acquireIndexLock } from '../../src/storage/index-lock.js';
 import {
   acquireAnalysisSlotLock,
   sharedMemberGatePath,
+  sharedMemberRetirementLock,
 } from '../../src/storage/analysis-slot-lock.js';
 
 import { reclaimAnalysisArtifacts } from '../../src/storage/analysis-artifact-cleanup.js';
@@ -402,13 +403,16 @@ describe('shared-store logical generations', () => {
 
       const rm = fs.rm.bind(fs);
       let checked = false;
+      const retirement = sharedMemberRetirementLock(layout.root, slot);
       const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
         if (target === slot) {
           checked = true;
           const reader = await pinDeferredVector(directory, meta, open);
           await reader?.();
         }
-        return rm(target, options);
+        await rm(target, options);
+        if (target === slot || target === layout.root)
+          expect((await fs.stat(retirement)).isFile()).toBe(true);
       });
       try {
         expect((await reclaimSharedStore(layout.root, { gc: true })).droppedMembers).toEqual([
@@ -416,6 +420,7 @@ describe('shared-store logical generations', () => {
         ]);
         expect(checked).toBe(true);
         expect(open).not.toHaveBeenCalled();
+        await expect(fs.stat(retirement)).rejects.toMatchObject({ code: 'ENOENT' });
       } finally {
         spy.mockRestore();
       }

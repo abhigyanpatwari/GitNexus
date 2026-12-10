@@ -2155,7 +2155,9 @@ async function runFullAnalysisInner(
   // set from the built graph below, so a prior run's size can't leak in.
   setBufferPoolSizeHint(undefined);
 
-  // Clean up stale KuzuDB files from before the LadybugDB migration.
+  // Clean up stale KuzuDB files from before the LadybugDB migration,
+  // including the legacy flat storage location on a branch-only run.
+  if (metaDir !== storagePath) await cleanupOldKuzuFiles(storagePath);
   const kuzuResult = await cleanupOldKuzuFiles(metaDir);
   if (kuzuResult.found && kuzuResult.needsReindex) {
     log('Migrating from KuzuDB to LadybugDB — rebuilding index...');

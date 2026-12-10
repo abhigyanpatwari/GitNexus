@@ -23,6 +23,11 @@ export function sharedMemberGatePath(storeRoot: string, member: string): string 
   );
 }
 
+/** Member-wide reader retirement must survive recursive member/store removal. */
+export function sharedMemberRetirementLock(storeRoot: string, member: string): string {
+  return path.join(sharedMemberGatePath(storeRoot, member), '.retire-readers');
+}
+
 /** Admit flat and branch writers under the member gate used by shared-store GC.
  * Once admitted, their index locks protect files without serializing siblings.
  * GC holds the persistent gate through member, graph, and store deletion. */

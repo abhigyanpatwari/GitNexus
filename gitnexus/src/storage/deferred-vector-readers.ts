@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { embeddingJobDirectory } from './embedding-job.js';
 import { acquireFileLock, FileLockBusyError } from './file-lock.js';
 import { loadMeta, isMissingFilesystemError } from './repo-meta.js';
+import { sharedMemberRetirementLock } from './analysis-slot-lock.js';
+import { storeRootOfCheckoutSlot } from './shared-store.js';
 import type { RepoMeta } from './repo-meta.js';
 
 const READERS = 'embedding-readers';
@@ -24,8 +26,7 @@ export function vectorRetirementLock(slot: string): string {
     : path.join(slot, '.retire-vectors');
 }
 
-async function branchIsRetiring(slot: string): Promise<boolean> {
-  const lock = vectorRetirementLock(slot);
+async function retirementLockIsHeld(lock: string): Promise<boolean> {
   try {
     await fs.lstat(lock);
   } catch (error) {
@@ -42,6 +43,16 @@ async function branchIsRetiring(slot: string): Promise<boolean> {
     if (isMissingFilesystemError(error)) return false;
     throw error;
   }
+}
+
+async function branchIsRetiring(slot: string): Promise<boolean> {
+  const directory = path.resolve(slot);
+  const parent = path.dirname(directory);
+  const member = path.basename(parent) === 'branches' ? path.dirname(parent) : directory;
+  const storeRoot = storeRootOfCheckoutSlot(member);
+  if (storeRoot && (await retirementLockIsHeld(sharedMemberRetirementLock(storeRoot, member))))
+    return true;
+  return retirementLockIsHeld(vectorRetirementLock(slot));
 }
 
 function isReadOnly(error: unknown): boolean {

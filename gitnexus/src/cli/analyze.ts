@@ -1245,19 +1245,19 @@ const analyzeCommandImpl = async (
     // Resolve the default branch threaded into generated context:
     //   CLI --default-branch > .gitnexusrc defaultBranch/branch
     //     > auto-detected origin/HEAD > "main".
-    // Only shell out to git when no branch was configured AND the generated
-    // context will actually use it, keeping the common path free of an extra
-    // git call. Detection is best-effort and never blocks analyze.
+    // Detect only when generated context or an explicit index-only branch
+    // needs the default label to reserve the primary slot.
     const cliBranch = cliOptions?.defaultBranch;
     const configBranch = fileConfig?.defaultBranch;
     const willGenerateContext = !options.indexOnly && !options.skipAgentsMd;
+    const willReservePrimary = options.indexOnly && cliOptions?.branch !== undefined;
     let detectedBranch: string | null = null;
     if (
       cliBranch === undefined &&
       configBranch === undefined &&
       repoHasGit &&
       !cliOptions?.skipGit &&
-      willGenerateContext
+      (willGenerateContext || willReservePrimary)
     ) {
       try {
         detectedBranch = getDefaultBranch(repoPath);
@@ -1929,7 +1929,7 @@ const analyzeCommandImpl = async (
       skipFts: options.skipFts,
       embeddings: embeddingsEnabled,
       embeddingsNodeLimit,
-      primaryWorktreeBranch: cliOptions?.indexOnly ? cliOptions.defaultBranch : undefined,
+      primaryWorktreeBranch: options.indexOnly ? resolvedDefaultBranch : undefined,
       sourceWorktree: cliOptions?.sourceWorktree,
       deferEmbeddings: options.deferEmbeddings,
       dropEmbeddings: options.dropEmbeddings,
