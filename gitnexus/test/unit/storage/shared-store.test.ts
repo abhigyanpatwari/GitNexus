@@ -98,6 +98,22 @@ describe('resolveSharedStoreKey', () => {
     expect(resolveSharedStoreKey(main, cleanEnv())).toBeNull();
   });
 
+  it('does not enable sharing for a temporary indexing source alone', async () => {
+    const { main, wts } = await makeRepo(['temporary']);
+    git(main, 'worktree', 'lock', '--reason', 'gitnexus temporary index source', wts[0]);
+    expect(resolveSharedStoreKey(main, cleanEnv())).toBeNull();
+    expect(resolveSharedStoreKey(wts[0], cleanEnv())).toBeNull();
+  });
+
+  it('still shares when an ordinary locked worktree exists', async () => {
+    const { main, wts } = await makeRepo(['temporary', 'ordinary']);
+    git(main, 'worktree', 'lock', '--reason', 'gitnexus temporary index source', wts[0]);
+    git(main, 'worktree', 'lock', '--reason', 'removable drive', wts[1]);
+    const key = resolveSharedStoreKey(main, cleanEnv());
+    expect(key).not.toBeNull();
+    expect(resolveSharedStoreKey(wts[1], cleanEnv())).toBe(key);
+  });
+
   it('gives two unrelated repos with the same basename different keys', async () => {
     const a = await makeRepo(['wt']);
     const b = await makeRepo(['wt']);

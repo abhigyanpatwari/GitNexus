@@ -100,7 +100,10 @@ For branch indexing, pass the main checkout as the destination and a linked
 worktree as `--source-worktree`. Use `--branch` and `--index-only`. Add
 `--default-branch master` when initializing a mirror whose main checkout is on
 `master` to reserve its primary index slot. With `--defer-embeddings`, the
-worker can use the published snapshot after the source worktree is removed.
+worker can use the published snapshot after the source worktree is removed. A
+worktree used only as an indexing source can be locked with
+`git worktree lock --reason "gitnexus temporary index source" <path>` so it does
+not cause automatic shared-store adoption by itself.
 
 For multiple concurrent agents, use one `gitnexus mcp --http --port 3111` server
 and connect clients to `http://127.0.0.1:3111/mcp`. See the

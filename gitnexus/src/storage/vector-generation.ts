@@ -153,26 +153,38 @@ export async function assertOwnedVectorGeneration(
   return file;
 }
 
-/** Repo Sync commits this marker atomically after exhausting its worker retries. */
+/** The generation's own worker writes its attempt receipt under the snapshot lease.
+ * A failed attempt is resumable; a missing or obsolete receipt remains pending. */
 export async function deferredFailure(
   directory: string,
   metadata: RepoMeta | null | undefined,
 ): Promise<string | undefined> {
-  if (!metadata?.embeddingDeferred || !metadata.graphGeneration || !metadata.deferredVectorIdentity)
-    return;
-  let value;
-  try {
-    value = JSON.parse(
-      await fs.readFile(path.join(directory, 'repo-sync-vector-failure.json'), 'utf8'),
-    );
-  } catch {
-    // A missing or unreadable optional marker leaves the graph available.
-    return;
-  }
   if (
-    value?.generation === metadata.graphGeneration.id &&
-    value.model === metadata.deferredVectorIdentity &&
-    typeof value.reason === 'string'
+    !metadata?.embeddingDeferred ||
+    metadata.embeddingSkipped ||
+    !metadata.graphGeneration ||
+    !metadata.deferredVectorIdentity
   )
-    return value.reason || 'Embedding generation failed.';
+    return;
+  try {
+    const { deferredSnapshotPath } = await import('./deferred-embedding-snapshot.js');
+    const { embeddingJobDirectory, readEmbeddingJobRecord } = await import('./embedding-job.js');
+    const root = await embeddingJobDirectory(directory);
+    const snapshot = deferredSnapshotPath(root, metadata.graphGeneration.id);
+    const value = (await readEmbeddingJobRecord(snapshot, 'attempt.json')) as {
+      version?: unknown;
+      graphGeneration?: unknown;
+      vectorIdentity?: unknown;
+      state?: unknown;
+    } | null;
+    if (
+      value?.version === 1 &&
+      value.graphGeneration === metadata.graphGeneration.id &&
+      value.vectorIdentity === metadata.deferredVectorIdentity &&
+      value.state === 'failed'
+    )
+      return 'Deferred embedding attempt failed. Run gitnexus embeddings sync to resume.';
+  } catch {
+    // Missing, corrupt or retired receipts never make a usable graph unavailable.
+  }
 }

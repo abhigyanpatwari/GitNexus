@@ -93,7 +93,7 @@ const hasLinkedWorktrees = (commonDir: string): boolean => {
       return !(
         reason &&
         'text' in reason &&
-        reason.text.trim() === 'repo-sync temporary index source'
+        reason.text.trim() === 'gitnexus temporary index source'
       );
     });
   } catch {

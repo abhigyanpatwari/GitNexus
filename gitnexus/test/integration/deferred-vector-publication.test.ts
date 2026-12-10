@@ -15,6 +15,11 @@ import { searchVectorGeneration } from '../../src/core/embeddings/vector-generat
 import { closeLbug } from '../../src/core/lbug/pool-adapter.js';
 import { reclaimAnalysisArtifacts } from '../../src/storage/analysis-artifact-cleanup.js';
 import { saveMeta, loadMeta, getStoragePaths } from '../../src/storage/repo-manager.js';
+import {
+  readEmbeddingJobRecord,
+  writeEmbeddingJobRecord,
+} from '../../src/storage/embedding-job.js';
+import { deferredSnapshotPath } from '../../src/storage/deferred-embedding-snapshot.js';
 
 function barrier() {
   let resolve!: () => void;
@@ -177,16 +182,53 @@ it('preserves falsy compute rejections while the deferred graph remains publishe
               pending,
               path.join(slot, pending.graphPath),
               lock,
-              async () => {
+              async (snapshot) => {
+                expect(await readEmbeddingJobRecord(snapshot, 'attempt.json')).toMatchObject({
+                  state: 'running',
+                });
                 throw reason;
               },
             ),
           ).rejects.toBe(reason);
           expect((await publishedGraph(slot)).graphGeneration).toEqual(pending.graphGeneration);
           expect((await publishedGraph(slot)).embeddingDeferred).toBe(true);
+          expect(
+            await readEmbeddingJobRecord(
+              deferredSnapshotPath(slot, pending.graphGeneration.id),
+              'attempt.json',
+            ),
+          ).toMatchObject({ state: 'failed' });
         } finally {
           lock.release();
         }
+      }
+      // An intentional cancellation is not a failed provider attempt.
+      const controller = new AbortController();
+      const lock = await acquireAnalysisSlotLock(slot, { sweep: false });
+      try {
+        const cancelled = new Error('cancelled');
+        await expect(
+          syncDeferredVectors(
+            slot,
+            pending,
+            path.join(slot, pending.graphPath),
+            lock,
+            async () => {
+              controller.abort();
+              throw cancelled;
+            },
+            controller.signal,
+          ),
+        ).rejects.toBe(cancelled);
+        expect(
+          await readEmbeddingJobRecord(
+            deferredSnapshotPath(slot, pending.graphGeneration.id),
+            'attempt.json',
+          ),
+        ).toMatchObject({ state: 'running' });
+        expect((await publishedGraph(slot)).embeddingDeferred).toBe(true);
+      } finally {
+        lock.release();
       }
     } finally {
       vi.unstubAllEnvs();
@@ -323,6 +365,15 @@ it.each(['cli', 'http'] as const)(
               await new Promise((resolve) => setTimeout(resolve, 50));
             }
           };
+          const searchStatus = async () => {
+            const response = await fetch(`http://127.0.0.1:${port}/api/search?repo=repo`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ query: 'amount', mode: 'semantic', enrich: false }),
+            });
+            expect(response.ok).toBe(true);
+            return response.json();
+          };
           failAfter(64);
           if (first === 'cli') {
             const worker = cli('embeddings', 'sync', repo, '--generation', generation);
@@ -343,6 +394,7 @@ it.each(['cli', 'http'] as const)(
                 status: 'failed',
                 error: expect.stringMatching(/lock|another|busy/i),
               });
+              expect(await searchStatus()).toMatchObject({ vectorStatus: 'pending' });
             } finally {
               release();
               expect(await failed).toBe(true);
@@ -354,6 +406,24 @@ it.each(['cli', 'http'] as const)(
           expect(inputs).toHaveLength(64);
           expect((await loadMeta(slot))?.embeddingDeferred).toBe(true);
           expect((await loadMeta(slot))?.embeddingJob).toBeUndefined();
+          expect(
+            await readEmbeddingJobRecord(deferredSnapshotPath(slot, generation), 'attempt.json'),
+          ).toMatchObject({
+            version: 1,
+            graphGeneration: generation,
+            vectorIdentity: graph.deferredVectorIdentity,
+            state: 'failed',
+          });
+          expect(await searchStatus()).toMatchObject({
+            vectorStatus: 'failed',
+            vectorError: expect.stringContaining('gitnexus embeddings sync'),
+          });
+          expect(
+            JSON.parse((await cli('status', '--repo', 'repo', '--json')).stdout).index,
+          ).toMatchObject({
+            graphIncompleteReasons: [],
+            embeddingProgress: { phase: 'failed' },
+          });
           failAfter(Infinity);
           if (first === 'cli') expect(await httpSync()).toMatchObject({ status: 'complete' });
           else await cli('embeddings', 'sync', repo, '--generation', generation);
@@ -856,32 +926,36 @@ it('serves an over-limit graph with an explicit skipped pure-vector result', asy
         vectorStatus: 'skipped',
         vectorSkip: { reason: 'node-limit', nodeLimit: 1, nodeCount: graph.stats?.nodes },
       });
-      const marker = path.join(slot, 'repo-sync-vector-failure.json');
-      const model = 'test-model';
-      await saveMeta(slot, {
+      const model = 'f'.repeat(64);
+      const pending = {
         ...graph,
         embeddingSkipped: undefined,
-        embeddingDeferred: true,
+        embeddingDeferred: true as const,
         deferredVectorIdentity: model,
-      });
+      };
+      await saveMeta(slot, pending);
+      const snapshot = deferredSnapshotPath(slot, graph.graphGeneration.id);
+      await fs.mkdir(snapshot);
       try {
-        await fs.writeFile(marker, '{');
-        expect(await post('search', { query: 'AmberAccount', mode: 'hybrid' })).toMatchObject({
-          vectorStatus: 'pending',
-        });
-        for (const [generation, reason] of [
-          ['old', 'provider unavailable'],
-          [graph.graphGeneration.id, 'provider unavailable'],
-          [graph.graphGeneration.id, ''],
+        for (const [generation, identity] of [
+          ['0'.repeat(32), model],
+          [graph.graphGeneration.id, '0'.repeat(64)],
+          [graph.graphGeneration.id, model],
         ]) {
-          await fs.writeFile(marker, JSON.stringify({ generation, model, reason }));
-          const expected = generation === 'old' ? 'pending' : 'failed';
+          await writeEmbeddingJobRecord(snapshot, 'attempt.json', {
+            version: 1,
+            graphGeneration: generation,
+            vectorIdentity: identity,
+            state: 'failed',
+          });
+          const expected =
+            generation === graph.graphGeneration.id && identity === model ? 'failed' : 'pending';
           for (const mode of ['semantic', 'hybrid']) {
             const answer = await post('search', { query: 'AmberAccount', mode, enrich: false });
             expect(answer).toMatchObject({ vectorStatus: expected });
             if (expected === 'failed')
               expect(answer).toMatchObject({
-                vectorError: reason || 'Embedding generation failed.',
+                vectorError: expect.stringContaining('gitnexus embeddings sync'),
               });
             if (mode === 'semantic') expect(answer).toMatchObject({ results: [] });
             else expect(JSON.stringify(answer)).toContain('AmberAccount');
@@ -889,7 +963,7 @@ it('serves an over-limit graph with an explicit skipped pure-vector result', asy
         }
       } finally {
         await saveMeta(slot, graph);
-        await fs.rm(marker, { force: true });
+        await fs.rm(snapshot, { recursive: true, force: true });
       }
       expect(inputs).toHaveLength(0);
     } finally {

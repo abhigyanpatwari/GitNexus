@@ -13,7 +13,8 @@ import {
   requireExclusiveIndexLock,
   type IndexLockHandle,
 } from '../../storage/index-lock.js';
-import { embeddingJobDirectory } from '../../storage/embedding-job.js';
+import { embeddingJobDirectory, writeEmbeddingJobRecord } from '../../storage/embedding-job.js';
+import { logger } from '../logger.js';
 import {
   captureDeferredSources,
   copySnapshotFile,
@@ -46,6 +47,7 @@ export async function syncDeferredVectors(
     graph: string,
     beforeProviderBatch: () => Promise<void>,
   ) => Promise<RepoMeta>,
+  signal?: AbortSignal,
 ): Promise<RepoMeta> {
   const generation = meta.graphGeneration?.id;
   if (!generation) throw new Error('Deferred embeddings require a published graph');
@@ -110,6 +112,17 @@ export async function syncDeferredVectors(
       if (meta.branch && path.basename(path.dirname(slot)) === 'branches')
         await checkSlot(path.dirname(path.dirname(slot)), meta.branch);
     };
+    const recordAttempt = (state: 'running' | 'failed') =>
+      writeEmbeddingJobRecord(snapshot, 'attempt.json', {
+        version: 1,
+        graphGeneration: generation,
+        vectorIdentity: identity,
+        state,
+      });
+    signal?.throwIfAborted();
+    // Only an admitted worker can reset the previous failure; a contender
+    // which cannot acquire this lease must leave the receipt untouched.
+    await recordAttempt('running');
     online.release();
     let outcome: { completed: RepoMeta } | { failure: unknown };
     try {
@@ -132,7 +145,25 @@ export async function syncDeferredVectors(
       requireGraphGeneration(generation, prepared?.id ?? current?.graphGeneration?.id);
       if (!current || current.incrementalInProgress || current.graphWriteCollapsed || prepared)
         throw new Error('Cannot publish vectors to an incomplete graph');
-      if ('failure' in outcome) throw outcome.failure;
+      if ('failure' in outcome) {
+        if (
+          !signal?.aborted &&
+          current.embeddingDeferred &&
+          !current.embeddingSkipped &&
+          current.deferredVectorIdentity === identity &&
+          isDeepStrictEqual(current.embeddingJob, meta.embeddingJob)
+        ) {
+          // The failure belongs only to this still-current generation. Do not
+          // expose raw provider errors or mask the actual worker exception if
+          // the optional status receipt cannot be persisted.
+          try {
+            await recordAttempt('failed');
+          } catch {
+            logger.warn('Could not persist deferred embedding attempt status');
+          }
+        }
+        throw outcome.failure;
+      }
       const completed = outcome.completed;
       const vector = completed?.vectorGeneration;
       if (
