@@ -280,7 +280,11 @@ checkInvocations(
 checkInvocations(
   'no-conversion',
   ['Program.cs'],
-  [['NoConversion', 'Native', 'Method:Program.cs:Extensions.Native#2']],
+  [
+    ['NoConversion', 'Native', 'Method:Program.cs:Extensions.Native#2'],
+    ['NamedText', 'Named', 'Method:Program.cs:Extensions.Named#2'],
+    ['NamedNumber', 'Named', 'Method:Program.cs:Receiver.Named#1'],
+  ],
   [],
   'csharp-native-arguments',
 );
