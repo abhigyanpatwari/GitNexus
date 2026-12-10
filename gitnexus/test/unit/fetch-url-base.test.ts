@@ -3,7 +3,10 @@
  * `${name}` that opens a request URL, what a module exports for the calls that
  * import one, and how an imported base is resolved after parsing.
  */
-import { createFetchWrapperContext } from '../../src/core/ingestion/languages/typescript/fetch-wrapper.js';
+import {
+  createFetchWrapperContext,
+  snapshotDependencies,
+} from '../../src/core/ingestion/languages/typescript/fetch-wrapper.js';
 import {
   readUrlBasePath,
   urlBaseName,
@@ -1700,6 +1703,72 @@ for (const [name, grammar, provider, filePath] of grammars) {
         "const a = './x';\nmodule.exports = { 'A\\x50I': a, B: a };",
       );
       expect(ctx.reexports().map((entry) => entry.exportedName)).toEqual(['B']);
+    });
+
+    // The loader is the `require` Node passes to the module. A file that declares its own `require`
+    // runs that one: `function require() {}` makes the call below an ordinary call, which loads
+    // nothing, so what the file exports is no later than any module it loads.
+    describe('a require the file declares itself', () => {
+      const afterLoad = (source: string) =>
+        context(source)
+          .context.urlConstants(true)
+          .map((constant) => constant.afterLoad === true);
+      const exported = "exports.API = '/api';";
+
+      it.each([
+        ['a declared function', `function require(spec) {}\nrequire('./x');\n${exported}`],
+        ['a variable', `const require = makeRequire();\nrequire('./x');\n${exported}`],
+        ['a parameter', `function wrap(require) { require('./x'); }\nwrap(load);\n${exported}`],
+        ['an import', `import { require } from './r';\nrequire('./x');\n${exported}`],
+        ['a catch parameter', `try {} catch (require) { require('./x'); }\n${exported}`],
+        ['a class', `class require {}\nrequire('./x');\n${exported}`],
+        [
+          'a reference to a declared function',
+          `function require() {}\nconst load = require;\n${exported}`,
+        ],
+      ])('reads %s named require as no module load', (_label, source) => {
+        expect(afterLoad(source)).toEqual([false]);
+      });
+
+      it.each([
+        ['a call to a declared function', `function require(spec) {}\nrequire('./x');`],
+        ['a reference to a declared function', `function require() {}\nconst load = require;`],
+        ['a call to a parameter', `function wrap(require) { require('./x'); }`],
+      ])('lists no dependency for %s, and leaves the list known', (_label, source) => {
+        const parser = new Parser();
+        parser.setLanguage(grammar);
+        const file = extractParsedFile(
+          provider,
+          source,
+          filePath,
+          undefined,
+          parser.parse(source),
+        )!;
+        expect(snapshotDependencies(file)).toEqual([]);
+      });
+
+      it('leaves the list unknown after a call to the loader that no import records', () => {
+        const parser = new Parser();
+        parser.setLanguage(grammar);
+        const source = `function wrap(load) { load(require); }`;
+        const file = extractParsedFile(
+          provider,
+          source,
+          filePath,
+          undefined,
+          parser.parse(source),
+        )!;
+        expect(snapshotDependencies(file)).toBeUndefined();
+      });
+
+      it.each([
+        ['a call', `require('./x');\n${exported}`],
+        ['a call in a function', `function load() { require('./x'); }\nload();\n${exported}`],
+        ['a reference', `const load = require;\n${exported}`],
+        ['a call beside a local function', `function other() {}\nrequire('./x');\n${exported}`],
+      ])('still marks an export that follows %s of the loader', (_label, source) => {
+        expect(afterLoad(source)).toEqual([true]);
+      });
     });
 
     it.each([

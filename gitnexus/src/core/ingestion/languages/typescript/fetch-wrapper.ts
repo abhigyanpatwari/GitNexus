@@ -1,7 +1,7 @@
 /** Binding-aware HTTP evidence collected from the provider's existing AST. */
 import type Parser from 'tree-sitter';
 import { isBuiltin } from 'node:module';
-import type { ParsedFile } from 'gitnexus-shared';
+import { buildScopeTree, lookupLexicalName, type ParsedFile } from 'gitnexus-shared';
 import type {
   CalleeTarget,
   FetchWrapperCall,
@@ -278,8 +278,13 @@ export function snapshotDependencies(file: ParsedFile): string[] | undefined {
       imp.atRange ? [`${imp.atRange.startLine}:${imp.atRange.startCol}`] : [],
     ),
   );
-  for (const site of file.referenceSites) {
-    if (site.name !== 'require') continue;
+  // A `require` the file declares is not the loader: a call to it loads nothing.
+  const sites = file.referenceSites.filter((site) => site.name === 'require');
+  const scopes = sites.length > 0 ? buildScopeTree(file.scopes) : undefined;
+  for (const site of sites) {
+    const owner =
+      scopes && lookupLexicalName(site.lookupScope ?? site.inScope, 'require', { scopes });
+    if (owner && owner.status !== 'absent') continue;
     if (
       site.kind === 'read' ||
       (site.kind === 'call' && !starts.has(`${site.atRange.startLine}:${site.atRange.startCol}`))
@@ -423,6 +428,10 @@ export function createFetchWrapperContext(
     node?.type === 'identifier' &&
     FETCH_GLOBAL_OBJECTS.has(node.text) &&
     bindings.isGlobal(node, node.text);
+  // The loader is the `require` Node passes to the module: a file that declares a `require` of its
+  // own (function, parameter, variable, import) runs that one, and a call to it loads nothing.
+  const isLoader = (node: Node | null | undefined): boolean =>
+    node?.type === 'identifier' && node.text === 'require' && bindings.isGlobal(node, 'require');
   const platformFetch = (expression: Node | null): boolean => {
     const node = unwrap(expression);
     if (!node) return false;
@@ -724,10 +733,7 @@ export function createFetchWrapperContext(
   };
   const observeModuleCall = (call: Node, active: Region) => {
     if (active === rootRegion) firstModuleCall = Math.min(firstModuleCall, call.startIndex);
-    if (
-      call.childForFieldName('function')?.text === 'require' &&
-      !isBuiltin(moduleSpecifier(call) ?? '')
-    ) {
+    if (isLoader(call.childForFieldName('function')) && !isBuiltin(moduleSpecifier(call) ?? '')) {
       recordLoaderUse(call.startIndex, active);
     }
   };
@@ -825,8 +831,8 @@ export function createFetchWrapperContext(
   // `require('./x')` and `await import('./x')`, whose members a pattern binds.
   const requires = (value: Node | null): boolean => {
     const call = unwrap(value);
-    const loader = call?.type === 'call_expression' ? call.childForFieldName('function')?.text : '';
-    return loader === 'require' || loader === 'import';
+    const callee = call?.type === 'call_expression' ? call.childForFieldName('function') : null;
+    return callee?.text === 'import' || isLoader(callee);
   };
   // Whether the node the walk is on is the whole of a statement of the module
   // body: `exports.a = exports.b = …` and `(exports.a = …, x)` are not, and
@@ -945,7 +951,7 @@ export function createFetchWrapperContext(
       observeArguments();
     }
     // `require.cache`, `require.main`: looked at when the exports are read.
-    else if (text === 'require')
+    else if (text === 'require' && isLoader(cursor.currentNode))
       observeLoaderReference(first, parent.type, cursor.startIndex, active);
     if (!declarations.has(cursor.startIndex))
       references.push({
