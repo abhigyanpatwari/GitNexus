@@ -85,7 +85,7 @@ interface Spelling {
   /** How the annotation name is written. */
   spell: (kind: Kind) => string;
   /** A wrapper around the annotated declaration, and the prefix of its binary name. */
-  wrap?: { open: string; probe: string };
+  wrap?: { open: string; probe: string; close?: string };
   /** A member class declared in the annotated class itself. */
   own?: (kind: Kind) => string;
   /** Which declaration kotlinc binds the name to. */
@@ -230,6 +230,88 @@ const SPELLINGS: Spelling[] = [
     wrap: { open: 'class Outer : row.Base() {', probe: 'Outer$' },
     binds: () => 'other',
   },
+  {
+    // A simple supertype name is looked up by scope: `Holder.Base` is a member of an unrelated
+    // class, so the explicit import `other.Base` is what `Base` names.
+    label: 'a nested class of an unrelated class named like an imported superclass',
+    imports: (kind) => `import other.Base\n${single(kind)}`,
+    before: (kind) => `open class Holder { open class Base { ${local(kind)} } }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer : Base() {', probe: 'Outer$' },
+    binds: () => 'spring',
+  },
+  {
+    label:
+      'a nested class named like an imported superclass, in scope for a class nested beside it',
+    imports: (kind) => `import other.Base\n${single(kind)}`,
+    before: none,
+    spell: (kind) => kind.name,
+    wrap: {
+      open: 'class Holder { open class Base { MEMBER }\nclass Outer : Base() {',
+      close: ' } }',
+      probe: 'Holder$Outer$',
+    },
+    binds: () => 'other',
+  },
+  {
+    label: 'a nested class named like an imported superclass, in scope two classes down',
+    imports: (kind) => `import other.Base\n${single(kind)}`,
+    before: none,
+    spell: (kind) => kind.name,
+    wrap: {
+      open: 'class Holder { open class Base { MEMBER }\nclass Mid { class Outer : Base() {',
+      close: ' } } }',
+      probe: 'Holder$Mid$Outer$',
+    },
+    binds: () => 'other',
+  },
+  {
+    label: 'a top-level class named like a superclass that an import on demand names',
+    imports: (kind) => `import other.*\n${single(kind)}`,
+    before: (kind) => `open class Base { ${local(kind)} }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer : Base() {', probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
+    label: 'a superclass that an import on demand of a class of the file brings in',
+    imports: (kind) => `import row.Holder.*\n${single(kind)}`,
+    before: (kind) => `open class Holder { open class Base { ${local(kind)} } }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer : Base() {', probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
+    label: 'a name qualified by a class of the file through the package of the file',
+    imports: single,
+    before: (kind) => `open class Outer { ${local(kind)} }`,
+    spell: (kind) => `row.Outer.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    label: 'a name qualified by a nested class of the file through the package of the file',
+    imports: single,
+    before: (kind) => `open class Outer { class Inner { ${local(kind)} } }`,
+    spell: (kind) => `row.Outer.Inner.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    label: 'a name qualified by an import alias of a class of the file',
+    imports: (kind) => `import row.Outer as O\n${single(kind)}`,
+    before: (kind) => `open class Outer { ${local(kind)} }`,
+    spell: (kind) => `O.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    // The class `Sibling` is declared in another file of the package; this file cannot show it,
+    // so the name stays unproven and is read as the framework's.
+    label: 'a name qualified by a class of another file of the package of the file',
+    imports: single,
+    before: none,
+    spell: (kind) => `row.Sibling.${kind.name}`,
+    binds: () => 'other',
+    unprovable: true,
+  },
 ];
 
 interface Row {
@@ -247,7 +329,7 @@ function buildRow(kind: Kind, spelling: Spelling): Row {
   const annotation = `@${spelling.spell(kind)}`;
   const declared = kind.declare(annotation, spelling.own?.(kind) ?? '');
   const wrapped = spelling.wrap
-    ? `${spelling.wrap.open.replace('MEMBER', local(kind))}\n${declared} }`
+    ? `${spelling.wrap.open.replace('MEMBER', local(kind))}\n${declared}${spelling.wrap.close ?? ' }'}`
     : declared;
   const source = ['package row', kind.uses, spelling.imports(kind), spelling.before(kind), wrapped]
     .filter(Boolean)
@@ -288,7 +370,9 @@ describeKotlin(
       const unread = ROWS.filter((row) => row.binds !== row.reads);
       expect(unread.map((row) => row.label)).toEqual([
         'RequestMapping on a Feign client: a name qualified by another package',
+        'RequestMapping on a Feign client: a name qualified by a class of another file of the package of the file',
         'GetMapping on a controller method: a name qualified by another package',
+        'GetMapping on a controller method: a name qualified by a class of another file of the package of the file',
       ]);
     });
   },

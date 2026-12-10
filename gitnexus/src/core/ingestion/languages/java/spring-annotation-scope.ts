@@ -55,8 +55,8 @@ const SUPERTYPE_CLAUSES = new Set(['superclass', 'super_interfaces', 'extends_in
 interface Imports {
   /** Simple name to qualified name, for single-type imports. */
   single: Map<string, string>;
-  /** Simple names of single static imports, which import member types as well as members. */
-  staticNames: Set<string>;
+  /** Simple name to the qualified members it names, for single static imports (member types too). */
+  staticNames: Map<string, string[]>;
   /** Packages and types imported on demand, without `.*`. */
   onDemand: Set<string>;
   /** Types whose static members, member types included, are imported on demand, without `.*`. */
@@ -66,7 +66,7 @@ interface Imports {
 function readImports(root: Parser.SyntaxNode): Imports {
   const imports: Imports = {
     single: new Map(),
-    staticNames: new Set(),
+    staticNames: new Map(),
     onDemand: new Set(),
     staticOnDemand: new Set(),
   };
@@ -81,7 +81,7 @@ function readImports(root: Parser.SyntaxNode): Imports {
     if (node.namedChildren.some((child) => child.type === 'asterisk')) {
       (isStatic ? imports.staticOnDemand : imports.onDemand).add(target);
     } else if (isStatic) {
-      imports.staticNames.add(simple);
+      imports.staticNames.set(simple, [...(imports.staticNames.get(simple) ?? []), target]);
     } else {
       imports.single.set(simple, target);
     }
@@ -223,10 +223,10 @@ class AnnotationScope {
     name: string,
   ): AnnotationBinding {
     if (springAnnotationHomes(name)?.includes(qualifier)) return 'spring';
-    // The file's own package names the types the file declares at its top level.
-    if (qualifier === this.packageName() && this.topLevelNames(ANNOTATION_TYPE).has(name)) {
-      return 'foreign';
-    }
+    // The file's own package names the types the file declares at its top level, and through them
+    // their member types: `@row.Outer.GetMapping` in package `row` names a member of `Outer`.
+    const afterPackage = this.afterOwnPackage([...qualifier.split('.'), name]);
+    if (afterPackage && this.topLevelNames(ANY_TYPE).has(afterPackage[0])) return 'foreign';
     // A qualifier that is a type of the file, or a type the file imports, names a member of that
     // type. Any other qualifier is a package the file cannot look into: javac would bind the name
     // there, but the file alone does not show that the package exists, so the name stays unproven.
@@ -294,37 +294,83 @@ class AnnotationScope {
     const supertypes = supertypePaths(type);
     if (supertypes.length === 0) return false;
     return supertypes.some((path) =>
-      this.typesNamed(path, new Set()).some((declared) =>
+      this.typesNamed(type, path, new Set()).some((declared) =>
         this.hasMember(declared, name, seen, lookup, true),
       ),
     );
   }
 
   /**
-   * The types of the file that a written type path names. A simple name is any type of the file
-   * with that name; a qualified one is the member type of what its qualifier names, so
-   * `other.Base` names a type of another package, which has no declaration here, and not a
-   * file-local `Base`.
+   * The types of the file that a path written in a supertype clause of `from` names. A simple name
+   * is looked up by scope (`typesInScope`), so a type nested in an unrelated type is not named by
+   * it; a qualified one is the member type of what its qualifier names, so `other.Base` names a
+   * type of another package, which has no declaration here, and not a file-local `Base`.
    */
-  private typesNamed(path: string[], seen: Set<number>): Parser.SyntaxNode[] {
+  private typesNamed(
+    from: Parser.SyntaxNode,
+    path: string[],
+    seen: Set<number>,
+  ): Parser.SyntaxNode[] {
     // The file's own package leads to the types the file declares at its top level.
     const ofPackage = this.typesOfOwnPackage(path, seen);
     if (ofPackage) return ofPackage;
     const [first, ...rest] = path;
-    return this.memberChain(this.declaredTypes().get(first) ?? [], rest, seen);
+    return this.memberChain(this.typesInScope(from, first, seen), rest, seen);
+  }
+
+  /**
+   * The types of the file that the simple name `name`, written in a supertype clause of `from`,
+   * denotes (JLS 6.4.1, 6.5.5): a member type of an enclosing type, declared or inherited, nearest
+   * first; then a single-type import (a single static import too); then a top-level type of the
+   * file; then the member types that an import on demand of a type of the file brings in. A name
+   * that leads to a type the file does not declare has no types here.
+   */
+  private typesInScope(
+    from: Parser.SyntaxNode,
+    name: string,
+    seen: Set<number>,
+  ): Parser.SyntaxNode[] {
+    for (let node = from.parent; node; node = node.parent) {
+      if (!TYPE_BODIES.has(node.type) || !node.parent || !namedTypes.has(node.parent.type))
+        continue;
+      const found = this.memberTypesNamed(node.parent, name, seen, true);
+      if (found.length > 0) return found;
+    }
+    this.imports ??= readImports(this.root);
+    const imports = this.imports;
+    const imported = [
+      imports.single.get(name) ?? [],
+      ...(imports.staticNames.get(name) ?? []),
+    ].flat();
+    if (imported.length > 0) {
+      return imported.flatMap((target) => this.typesOfOwnPackage(target.split('.'), seen) ?? []);
+    }
+    const topLevel = (this.declaredTypes().get(name) ?? []).filter((t) => t.parent === this.root);
+    if (topLevel.length > 0) return topLevel;
+    return [...imports.onDemand, ...imports.staticOnDemand].flatMap((target) =>
+      (this.typesOfOwnPackage(target.split('.'), seen) ?? []).flatMap((type) =>
+        this.memberTypesNamed(type, name, seen),
+      ),
+    );
   }
 
   /** The types of the file that a path through the file's own package names, if it leads there. */
   private typesOfOwnPackage(path: string[], seen: Set<number>): Parser.SyntaxNode[] | undefined {
-    const own = this.packageName()?.split('.');
-    if (!own || path.length <= own.length || !own.every((segment, i) => path[i] === segment)) {
-      return undefined;
-    }
-    const [first, ...rest] = path.slice(own.length);
+    const [first, ...rest] = this.afterOwnPackage(path) ?? [];
+    if (first === undefined) return undefined;
     const tops = (this.declaredTypes().get(first) ?? []).filter(
       (type) => type.parent === this.root,
     );
     return this.memberChain(tops, rest, seen);
+  }
+
+  /** The segments of `path` after the package the file declares, if it leads through that package. */
+  private afterOwnPackage(path: string[]): string[] | undefined {
+    const own = this.packageName()?.split('.');
+    if (!own || path.length <= own.length || !own.every((segment, i) => path[i] === segment)) {
+      return undefined;
+    }
+    return path.slice(own.length);
   }
 
   private declaredTypes(): Map<string, Parser.SyntaxNode[]> {
@@ -368,20 +414,27 @@ class AnnotationScope {
     return found;
   }
 
-  /** The member types called `name` that a type declares or inherits from a supertype of the file. */
+  /**
+   * The member types called `name` that a type declares or inherits from a supertype of the file.
+   * A private one is left out, unless `lexical` says the type encloses the place the name is
+   * written at, where its own private member types are in scope.
+   */
   private memberTypesNamed(
     type: Parser.SyntaxNode,
     name: string,
     seen: Set<number>,
+    lexical = false,
   ): Parser.SyntaxNode[] {
     if (seen.has(type.id)) return [];
     seen.add(type.id);
     const body = type.childForFieldName('body');
     const declared = body
-      ? bodyMembers(body).filter((member) => declaresType(member, name) && !isPrivate(member))
+      ? bodyMembers(body).filter(
+          (member) => declaresType(member, name) && (lexical || !isPrivate(member)),
+        )
       : [];
     const inherited = supertypePaths(type).flatMap((path) =>
-      this.typesNamed(path, seen).flatMap((supertype) =>
+      this.typesNamed(type, path, seen).flatMap((supertype) =>
         this.memberTypesNamed(supertype, name, seen),
       ),
     );

@@ -122,7 +122,6 @@ export function kotlinAnnotationBinder(root: Parser.SyntaxNode): KotlinAnnotatio
 
 class KotlinAnnotationScope {
   private imports: Imports | undefined;
-  private typesByName: Map<string, Parser.SyntaxNode[]> | undefined;
   private packageText: string | undefined;
   private packageRead = false;
   private readonly bound = new Map<number, KotlinAnnotationBinding>();
@@ -170,12 +169,12 @@ class KotlinAnnotationScope {
   ): KotlinAnnotationBinding {
     const written = qualifier.join('.');
     if (springAnnotationHomes(name)?.includes(written)) return 'spring';
-    // The file's own package names the classes the file declares at its top level.
-    if (written === this.packageName() && this.topLevelNames(ANNOTATION_CLASS).has(name)) {
-      return 'foreign';
-    }
-    // A qualifier that is a class of the file, or one the file imports (an alias too), names a
-    // member of that class. Any other qualifier is a package the file cannot look into.
+    // The file's own package names the classes the file declares at its top level, and through
+    // them their member classes: `@row.Outer.GetMapping` in package `row` names a member of `Outer`.
+    const afterPackage = this.afterOwnPackage([...qualifier, name]);
+    if (afterPackage && this.topLevelNames(ANY_TYPE).has(afterPackage[0])) return 'foreign';
+    // Any other qualifier that is a class of the file, or one the file imports (an alias too),
+    // names a member of that class. Any other qualifier is a package the file cannot look into.
     this.imports ??= readImports(this.root);
     const first = qualifier[0];
     const imports = this.imports;
@@ -212,43 +211,90 @@ class KotlinAnnotationScope {
   }
 
   /** Whether the members of `type`, declared or inherited from a supertype of the file, include `name`. */
-  private hasMember(
+  private hasMember(type: Parser.SyntaxNode, name: string, lookup: Lookup): boolean {
+    return this.membersNamed(type, name, lookup, new Set(), false).length > 0;
+  }
+
+  /** The members `lookup` accepts, called `name`, that a type declares or inherits from the file. */
+  private membersNamed(
     type: Parser.SyntaxNode,
     name: string,
     lookup: Lookup,
-    seen = new Set<number>(),
-    inherited = false,
-  ): boolean {
-    if (seen.has(type.id)) return false;
+    seen: Set<number>,
+    inherited: boolean,
+  ): Parser.SyntaxNode[] {
+    if (seen.has(type.id)) return [];
     seen.add(type.id);
     const body = type.namedChildren.find((child) => TYPE_BODIES.has(child.type));
-    const members = body ? bodyMembers(body) : [];
-    if (members.some((m) => lookup.declares(m, name) && !(inherited && isPrivate(m)))) return true;
-    return supertypePaths(type).some((path) =>
-      this.typesNamed(path).some((declared) => this.hasMember(declared, name, lookup, seen, true)),
+    const declared = (body ? bodyMembers(body) : []).filter(
+      (member) => lookup.declares(member, name) && !(inherited && isPrivate(member)),
+    );
+    const viaSupertypes = supertypePaths(type).flatMap((path) =>
+      this.typesNamed(type, path).flatMap((supertype) =>
+        this.membersNamed(supertype, name, lookup, seen, true),
+      ),
+    );
+    return [...declared, ...viaSupertypes];
+  }
+
+  /**
+   * The types of the file that a path written in a supertype clause of `from` names. A simple name
+   * is looked up by scope (`typesInScope`), so a class nested in an unrelated class is not named by
+   * it; a qualified one is a member class of what its qualifier names.
+   */
+  private typesNamed(from: Parser.SyntaxNode, path: string[]): Parser.SyntaxNode[] {
+    const ofPackage = this.typesOfOwnPackage(path);
+    if (ofPackage) return ofPackage;
+    const [first, ...rest] = path;
+    return this.memberChain(this.typesInScope(from, first), rest);
+  }
+
+  /**
+   * The types of the file that the simple name `name`, written in a supertype clause of `from`,
+   * denotes as kotlinc scopes it: a member class of an enclosing class (a companion's too),
+   * declared or inherited, nearest first; then an explicit import (an alias too); then a top-level
+   * class of the file; then the member classes that an import with `.*` of a class of the file
+   * brings in. A name that leads to a class the file does not declare has no types here.
+   */
+  private typesInScope(from: Parser.SyntaxNode, name: string): Parser.SyntaxNode[] {
+    for (let node = from.parent; node; node = node.parent) {
+      if (!TYPE_BODIES.has(node.type) || !node.parent) continue;
+      const found = this.membersNamed(node.parent, name, ANY_TYPE, new Set(), false);
+      if (found.length > 0) return found;
+    }
+    this.imports ??= readImports(this.root);
+    const imported = this.imports.single.get(name);
+    if (imported !== undefined) return this.typesOfOwnPackage(imported.split('.')) ?? [];
+    const topLevel = this.root.namedChildren.filter((child) => declaresType(child, name));
+    if (topLevel.length > 0) return topLevel;
+    return [...this.imports.star].flatMap((target) =>
+      (this.typesOfOwnPackage(target.split('.')) ?? []).flatMap((type) =>
+        this.membersNamed(type, name, ANY_TYPE, new Set(), true),
+      ),
     );
   }
 
-  /** The types of the file that a written path names: a member class of what its qualifier names. */
-  private typesNamed(path: string[]): Parser.SyntaxNode[] {
-    this.typesByName ??= this.collectTypes();
-    // The file's own package leads to the classes the file declares at its top level.
-    const own = this.packageName()?.split('.');
-    const viaPackage = own && path.length > own.length && own.every((s, i) => path[i] === s);
-    const [first, ...rest] = viaPackage ? path.slice(own.length) : path;
-    const named = this.typesByName.get(first) ?? [];
-    let found = viaPackage ? named.filter((type) => type.parent === this.root) : named;
-    for (const name of rest) found = found.flatMap((type) => this.memberTypesNamed(type, name));
-    return found;
+  /** The classes of the file that a path through the file's own package names, if it leads there. */
+  private typesOfOwnPackage(path: string[]): Parser.SyntaxNode[] | undefined {
+    const [first, ...rest] = this.afterOwnPackage(path) ?? [];
+    if (first === undefined) return undefined;
+    const tops = this.root.namedChildren.filter((child) => declaresType(child, first));
+    return this.memberChain(tops, rest);
   }
 
-  private collectTypes(): Map<string, Parser.SyntaxNode[]> {
-    const byName = new Map<string, Parser.SyntaxNode[]>();
-    for (const type of this.root.descendantsOfType([...TYPE_DECLARATIONS])) {
-      const name = nameOf(type);
-      if (name) byName.set(name, [...(byName.get(name) ?? []), type]);
+  /** The segments of `path` after the package the file declares, if it leads through that package. */
+  private afterOwnPackage(path: string[]): string[] | undefined {
+    const own = this.packageName()?.split('.');
+    if (!own || path.length <= own.length || !own.every((segment, i) => path[i] === segment)) {
+      return undefined;
     }
-    return byName;
+    return path.slice(own.length);
+  }
+
+  private memberChain(types: Parser.SyntaxNode[], names: string[]): Parser.SyntaxNode[] {
+    let found = types;
+    for (const name of names) found = found.flatMap((type) => this.memberTypesNamed(type, name));
+    return found;
   }
 
   /** The member classes called `name` that a class declares; its companion's are not reached through it. */
@@ -270,12 +316,10 @@ class KotlinAnnotationScope {
   }
 
   private starImportDeclares(name: string, imports: Imports, lookup: Lookup): boolean {
-    const own = this.packageName();
-    if (!own) return false;
-    return [...imports.star].some((target) => {
-      if (!target.startsWith(`${own}.`)) return false;
-      const types = this.typesNamed(target.split('.'));
-      return types.some((type) => this.hasMember(type, name, lookup, new Set(), true));
-    });
+    return [...imports.star].some((target) =>
+      (this.typesOfOwnPackage(target.split('.')) ?? []).some(
+        (type) => this.membersNamed(type, name, lookup, new Set(), true).length > 0,
+      ),
+    );
   }
 }

@@ -210,7 +210,7 @@ interface Spelling {
   /** How the annotation name is written. */
   spell: (kind: Kind) => string;
   /** A wrapper around the annotated declaration, and the prefix of its binary name. */
-  wrap?: { open: string; probe: string };
+  wrap?: { open: string; probe: string; close?: string };
   /** A member type declared in the annotated class itself. */
   own?: (kind: Kind) => string;
   /** The package the file declares, which an import of one of its own types needs. */
@@ -467,6 +467,114 @@ const SPELLINGS: Spelling[] = [
     spell: (kind) => kind.name,
     binds: () => 'other',
   },
+  {
+    // A simple supertype name is looked up by scope: `Holder.Base` is a member of an unrelated
+    // type, so the single-type import `other.Base` is what `Base` names.
+    label: 'a nested type of an unrelated type named like an imported superclass',
+    imports: (kind) => `import other.Base; ${single(kind)}`,
+    before: (kind) => `class Holder { static class Base { ${localType(kind.name)} } }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer extends Base {', probe: 'Outer$' },
+    binds: () => 'spring',
+  },
+  {
+    label: 'a nested type of an unrelated type named like an imported superinterface',
+    imports: (kind) => `import other.Iface; ${single(kind)}`,
+    before: (kind) => `class Holder { interface Iface { ${localType(kind.name)} } }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer implements Iface {', probe: 'Outer$' },
+    binds: () => 'spring',
+  },
+  {
+    label: 'a nested type named like an imported superclass, in scope for a type nested beside it',
+    imports: (kind) => `import other.Base; ${single(kind)}`,
+    before: none,
+    spell: (kind) => kind.name,
+    wrap: {
+      open: 'class Holder { static class Base { MEMBER } static class Outer extends Base {',
+      close: ' } }',
+      probe: 'Holder$Outer$',
+    },
+    binds: () => 'other',
+  },
+  {
+    label:
+      'a nested type named like an imported superinterface, in scope for a type nested beside it',
+    imports: (kind) => `import other.Iface; ${single(kind)}`,
+    before: none,
+    spell: (kind) => kind.name,
+    wrap: {
+      open: 'class Holder { interface Iface { MEMBER } static class Outer implements Iface {',
+      close: ' } }',
+      probe: 'Holder$Outer$',
+    },
+    binds: () => 'other',
+  },
+  {
+    label: 'a nested type named like an imported superclass, in scope two types down',
+    imports: (kind) => `import other.Base; ${single(kind)}`,
+    before: none,
+    spell: (kind) => kind.name,
+    wrap: {
+      open: 'class Holder { static class Base { MEMBER } static class Mid { static class Outer extends Base {',
+      close: ' } } }',
+      probe: 'Holder$Mid$Outer$',
+    },
+    binds: () => 'other',
+  },
+  {
+    label: 'a top-level type named like a superclass that an on-demand import names',
+    imports: (kind) => `import other.*; ${single(kind)}`,
+    before: (kind) => `class Base { ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer extends Base {', probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
+    label: 'a superclass that an on-demand import of a type of the file brings in',
+    inPackage: 'row',
+    imports: (kind) => `import row.Holder.*; ${single(kind)}`,
+    before: (kind) => `class Holder { static class Base { ${localType(kind.name)} } }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer extends Base {', probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
+    label: 'a superclass that a single static import of a member type of the file names',
+    inPackage: 'row',
+    imports: (kind) => `import static row.Holder.Base; ${single(kind)}`,
+    before: (kind) => `class Holder { static class Base { ${localType(kind.name)} } }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer extends Base {', probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
+    label: 'a name qualified by a type of the file through the package of the file',
+    inPackage: 'row',
+    imports: single,
+    before: (kind) => `class Outer { ${localType(kind.name)} }`,
+    spell: (kind) => `row.Outer.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    label: 'a name qualified by a nested type of the file through the package of the file',
+    inPackage: 'row',
+    imports: single,
+    before: (kind) => `class Outer { static class Inner { ${localType(kind.name)} } }`,
+    spell: (kind) => `row.Outer.Inner.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    // The type `Sibling` is declared in another file of the package; this file cannot show it,
+    // so the name stays unproven and is read as the framework's.
+    label: 'a name qualified by a type of another file of the package of the file',
+    inPackage: 'row',
+    imports: single,
+    before: none,
+    spell: (kind) => `row.Sibling.${kind.name}`,
+    binds: () => 'other',
+    unprovable: true,
+  },
 ];
 
 interface Row {
@@ -486,7 +594,7 @@ function buildRow(kind: Kind, spelling: Spelling): Row {
   const annotation = `@${spelling.spell(kind)}${kind.args}`;
   const declared = kind.declare(annotation, spelling.own?.(kind) ?? '');
   const wrapped = spelling.wrap
-    ? `${spelling.wrap.open.replace('MEMBER', localType(kind.name))} ${declared} }`
+    ? `${spelling.wrap.open.replace('MEMBER', localType(kind.name))} ${declared}${spelling.wrap.close ?? ' }'}`
     : declared;
   const header = spelling.inPackage ? `package ${spelling.inPackage};` : '';
   const source = [
