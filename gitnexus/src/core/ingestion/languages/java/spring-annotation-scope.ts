@@ -87,10 +87,17 @@ interface Imports {
   staticNames: Set<string>;
   /** Packages and types imported on demand, without `.*`. */
   onDemand: Set<string>;
+  /** Types whose static members, member types included, are imported on demand, without `.*`. */
+  staticOnDemand: Set<string>;
 }
 
 function readImports(root: Parser.SyntaxNode): Imports {
-  const imports: Imports = { single: new Map(), staticNames: new Set(), onDemand: new Set() };
+  const imports: Imports = {
+    single: new Map(),
+    staticNames: new Set(),
+    onDemand: new Set(),
+    staticOnDemand: new Set(),
+  };
   for (const node of root.namedChildren) {
     if (node.type !== 'import_declaration') continue;
     const target = node.namedChildren.find(
@@ -98,9 +105,10 @@ function readImports(root: Parser.SyntaxNode): Imports {
     )?.text;
     if (!target) continue;
     const simple = target.slice(target.lastIndexOf('.') + 1);
+    const isStatic = node.children.some((child) => child.type === 'static');
     if (node.namedChildren.some((child) => child.type === 'asterisk')) {
-      if (!node.children.some((child) => child.type === 'static')) imports.onDemand.add(target);
-    } else if (node.children.some((child) => child.type === 'static')) {
+      (isStatic ? imports.staticOnDemand : imports.onDemand).add(target);
+    } else if (isStatic) {
       imports.staticNames.add(simple);
     } else {
       imports.single.set(simple, target);
@@ -189,6 +197,8 @@ export function springAnnotationBinder(root: Parser.SyntaxNode): AnnotationBinde
 
 class AnnotationScope {
   private imports: Imports | undefined;
+  private packageRead = false;
+  private packageText: string | undefined;
   private typesByName: Map<string, Parser.SyntaxNode[]> | undefined;
   private readonly bound = new Map<number, AnnotationBinding>();
   private readonly inBody = new Map<string, boolean>();
@@ -224,6 +234,10 @@ class AnnotationScope {
       return homes.includes(single.slice(0, single.lastIndexOf('.'))) ? 'spring' : 'foreign';
     }
     if (imports.staticNames.has(name)) return homes ? 'foreign' : 'unproven';
+    // `import static T.*;` imports the member types of T. What a type of another file declares is
+    // not shown here, so such an import leaves the name unproven, as an on-demand import of
+    // another package does (and as a `import static ApiPaths.*;` of constants must).
+    if (this.staticOnDemandDeclares(name, imports)) return 'foreign';
     return homes?.some((home) => imports.onDemand.has(home)) ? 'spring' : 'unproven';
   }
 
@@ -233,6 +247,10 @@ class AnnotationScope {
     name: string,
   ): AnnotationBinding {
     if (HOMES.get(name)?.includes(qualifier)) return 'spring';
+    // The file's own package names the types the file declares at its top level.
+    if (qualifier === this.packageName() && this.topLevelNames(ANNOTATION_TYPE).has(name)) {
+      return 'foreign';
+    }
     // A qualifier that is a type of the file, or a type the file imports, names a member of that
     // type. Any other qualifier is a package the file cannot look into: javac would bind the name
     // there, but the file alone does not show that the package exists, so the name stays unproven.
@@ -309,10 +327,63 @@ class AnnotationScope {
    * file-local `Base`.
    */
   private typesNamed(path: string[], seen: Set<number>): Parser.SyntaxNode[] {
-    this.typesByName ??= typeDeclarationsByName(this.root);
+    // The file's own package leads to the types the file declares at its top level.
+    const ofPackage = this.typesOfOwnPackage(path, seen);
+    if (ofPackage) return ofPackage;
     const [first, ...rest] = path;
-    let found = this.typesByName.get(first) ?? [];
-    for (const name of rest)
+    return this.memberChain(this.declaredTypes().get(first) ?? [], rest, seen);
+  }
+
+  /** The types of the file that a path through the file's own package names, if it leads there. */
+  private typesOfOwnPackage(path: string[], seen: Set<number>): Parser.SyntaxNode[] | undefined {
+    const own = this.packageName()?.split('.');
+    if (!own || path.length <= own.length || !own.every((segment, i) => path[i] === segment)) {
+      return undefined;
+    }
+    const [first, ...rest] = path.slice(own.length);
+    const tops = (this.declaredTypes().get(first) ?? []).filter(
+      (type) => type.parent === this.root,
+    );
+    return this.memberChain(tops, rest, seen);
+  }
+
+  private declaredTypes(): Map<string, Parser.SyntaxNode[]> {
+    this.typesByName ??= typeDeclarationsByName(this.root);
+    return this.typesByName;
+  }
+
+  /** The package the file declares, without the unnamed package. */
+  private packageName(): string | undefined {
+    if (!this.packageRead) {
+      this.packageRead = true;
+      this.packageText = this.root.namedChildren
+        .find((child) => child.type === 'package_declaration')
+        ?.namedChildren.find(
+          (child) => child.type === 'scoped_identifier' || child.type === 'identifier',
+        )?.text;
+    }
+    return this.packageText;
+  }
+
+  /**
+   * Whether an `import static T.*;` of a type `T` of this file brings in an annotation type
+   * `name`: a member type of `T`, declared or inherited, that is not private.
+   */
+  private staticOnDemandDeclares(name: string, imports: Imports): boolean {
+    return [...imports.staticOnDemand].some((target) =>
+      (this.typesOfOwnPackage(target.split('.'), new Set()) ?? []).some((type) =>
+        this.hasMember(type, name, new Set(), ANNOTATION_TYPE, true),
+      ),
+    );
+  }
+
+  private memberChain(
+    types: Parser.SyntaxNode[],
+    names: string[],
+    seen: Set<number>,
+  ): Parser.SyntaxNode[] {
+    let found = types;
+    for (const name of names)
       found = found.flatMap((type) => this.memberTypesNamed(type, name, seen));
     return found;
   }

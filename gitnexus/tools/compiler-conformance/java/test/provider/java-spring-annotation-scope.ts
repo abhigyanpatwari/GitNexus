@@ -5,8 +5,9 @@
  * check that a type may carry a composed mapping.
  *
  * javac 21 is the judge of the binding: every row below was compiled with stand-in annotation
- * types in the packages the Spring annotations live in (and in a package named `foreign`), and the
- * annotations of the declaration read by reflection. A row marked `spring` bound the annotation to
+ * types in the packages the Spring annotations live in (and in a package named `foreign`, and one
+ * named `other` with an empty `Base`, `Iface` and `Holder`), and the annotations of the declaration
+ * read by reflection. A row marked `spring` bound the annotation to
  * the stand-in of the Spring package; a row marked `other` bound it to another type. What a
  * mapping then serves rests on Spring's documented rules (a class-level mapping is the prefix of
  * its handlers, a `@FeignClient` interface is a client and not a controller, a controller
@@ -212,6 +213,8 @@ interface Spelling {
   wrap?: { open: string; probe: string };
   /** A member type declared in the annotated class itself. */
   own?: (kind: Kind) => string;
+  /** The package the file declares, which an import of one of its own types needs. */
+  inPackage?: string;
   /** The name binds to a type of another package, which only a known package can rule out. */
   otherPackage?: boolean;
   /** Which declaration javac binds the name to. */
@@ -356,6 +359,83 @@ const SPELLINGS: Spelling[] = [
     binds: () => 'other',
   },
   {
+    // The file cannot show what `foreign.Holder` declares, so the name stays unproven and is read
+    // as the framework's, as it is for an on-demand import of a package that declares it. Reading
+    // it as another type would drop every route of a file that imports its constants statically.
+    label: 'a static on-demand import of a type of another package that declares the name',
+    otherPackage: true,
+    imports: () => 'import static foreign.Holder.*;',
+    before: none,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+    unprovable: true,
+  },
+  {
+    label: 'an on-demand import of another package that declares the name',
+    otherPackage: true,
+    imports: () => 'import foreign.*;',
+    before: none,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+    unprovable: true,
+  },
+  {
+    label: 'a static on-demand import of a type of another package, beside the on-demand import',
+    imports: (kind) => `import static other.Holder.*; import ${kind.pkg}.*;`,
+    before: none,
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a static on-demand import of a type of the file that declares the name',
+    inPackage: 'row',
+    imports: () => 'import static row.Holder.*;',
+    before: (kind) => `class Holder { ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    label: 'a static on-demand import of a type of the file that inherits the name',
+    inPackage: 'row',
+    imports: () => 'import static row.Holder.*;',
+    before: (kind) => `class Base { ${localType(kind.name)} } class Holder extends Base { }`,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    label: 'a static on-demand import of a type of the file that does not declare the name',
+    inPackage: 'row',
+    imports: (kind) => `import static row.Holder.*; import ${kind.pkg}.*;`,
+    before: () => 'class Holder { }',
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a static on-demand import of a type of the file whose member type is private',
+    inPackage: 'row',
+    imports: (kind) => `import static row.Holder.*; import ${kind.pkg}.*;`,
+    before: (kind) => `class Holder { private ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a name qualified by the package of the file, for a type the file declares',
+    inPackage: 'row',
+    imports: (kind) => `import ${kind.pkg}.*;`,
+    before: (kind) => localType(kind.name),
+    spell: (kind) => `row.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    label: 'a type of the file named through a superclass qualified by the package of the file',
+    inPackage: 'row',
+    imports: single,
+    before: (kind) => `class Base { ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer extends row.Base {', probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
     label: 'a static import of a member type',
     otherPackage: true,
     imports: (kind) => `import static foreign.Holder.${kind.name};`,
@@ -384,14 +464,21 @@ function buildRow(kind: Kind, spelling: Spelling): Row {
   const wrapped = spelling.wrap
     ? `${spelling.wrap.open.replace('MEMBER', localType(kind.name))} ${declared} }`
     : declared;
-  const source = [spelling.imports(kind), spelling.before(kind), wrapped, kind.support ?? '']
+  const header = spelling.inPackage ? `package ${spelling.inPackage};` : '';
+  const source = [
+    header,
+    spelling.imports(kind),
+    spelling.before(kind),
+    wrapped,
+    kind.support ?? '',
+  ]
     .filter(Boolean)
     .join('\n');
   return {
     label: `${kind.title}: ${spelling.label}`,
     kind,
     source,
-    probe: `${spelling.wrap?.probe ?? ''}${probeClass(kind)}`,
+    probe: `${spelling.inPackage ? `${spelling.inPackage}.` : ''}${spelling.wrap?.probe ?? ''}${probeClass(kind)}`,
     binds: spelling.binds(kind),
     reads: spelling.unprovable ? 'spring' : spelling.binds(kind),
   };
