@@ -304,6 +304,19 @@ for (const [language, grammar] of [
         true,
       ],
       [
+        'fetch as the fallback of `options.fetch ??`',
+        'function load(url, options) { const c = options.fetch ?? fetch; c(url); }',
+        true,
+      ],
+      // Fetch first: fetch is truthy and never nullish, so the right operand is never reached.
+      [
+        '`fetch || options.fetch`',
+        'function load(url, options) { const c = fetch || options.fetch; c(url); }',
+        true,
+      ],
+      // Nothing says the value is fetch, a default or a fallback: not a wrapper.
+      ['a member alone', 'function load(url, options) { const c = options.fetch; c(url); }', false],
+      [
         'a declared function before `||` fetch (it is truthy)',
         'function custom() {} function load(url) { const c = custom || fetch; c(url); }',
         false,
