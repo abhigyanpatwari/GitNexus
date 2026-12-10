@@ -46,6 +46,42 @@ const SPRING_MAPPING_NAMES: readonly string[] = [
   'RequestMapping',
 ].sort((a, b) => b.length - a.length);
 
+const WEB = 'org.springframework.web.bind.annotation';
+const SERVICE = 'org.springframework.web.service.annotation';
+const FEIGN_CLIENT = [
+  'org.springframework.cloud.openfeign',
+  'org.springframework.cloud.netflix.feign',
+];
+
+/** The packages that declare each annotation the route extractors recognise by name. */
+const HOMES = new Map<string, readonly string[]>([
+  ...[
+    'RequestMapping',
+    'GetMapping',
+    'PostMapping',
+    'PutMapping',
+    'DeleteMapping',
+    'PatchMapping',
+    'RestController',
+  ].map((name): [string, readonly string[]] => [name, [WEB]]),
+  ['Controller', ['org.springframework.stereotype']],
+  ['FeignClient', FEIGN_CLIENT],
+  ['RequestLine', ['feign']],
+  ...[
+    'HttpExchange',
+    'GetExchange',
+    'PostExchange',
+    'PutExchange',
+    'DeleteExchange',
+    'PatchExchange',
+  ].map((name): [string, readonly string[]] => [name, [SERVICE]]),
+]);
+
+/** The packages that declare the Spring or Feign annotation `name`, or undefined for any other name. */
+export function springAnnotationHomes(name: string): readonly string[] | undefined {
+  return HOMES.get(name);
+}
+
 /**
  * Resolve a REGISTERED vendor-derived Spring mapping annotation to its base.
  *

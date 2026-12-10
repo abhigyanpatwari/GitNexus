@@ -1,4 +1,5 @@
 import { inSeries } from '../../../../lib/utils.js';
+import { kotlinAnnotationBinder, type KotlinAnnotationBinder } from './kotlin-annotation-scope.js';
 import type Parser from 'tree-sitter';
 import { requireVendoredGrammar } from '../../../tree-sitter/vendored-grammars.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
@@ -480,6 +481,30 @@ function enclosingAnnotationText(node: Parser.SyntaxNode): string {
   return node.text;
 }
 
+const annotationBinders = new WeakMap<Parser.Tree, KotlinAnnotationBinder>();
+
+/**
+ * Whether the annotation that `node` names, or belongs to, may be the framework's: false only where
+ * its name binds to another class (`@Other.RequestMapping`, a `GetMapping` the file declares), as
+ * kotlinc binds it. A name the file cannot bind stays the framework's, as before.
+ */
+function denotesFramework(node: Parser.SyntaxNode | undefined): boolean {
+  if (!node) return true;
+  let annotation: Parser.SyntaxNode | null = node;
+  while (annotation && annotation.type !== 'annotation') annotation = annotation.parent;
+  if (!annotation) return true;
+  let bind = annotationBinders.get(node.tree);
+  if (!bind) {
+    bind = kotlinAnnotationBinder(node.tree.rootNode);
+    annotationBinders.set(node.tree, bind);
+  }
+  return bind(annotation) !== 'foreign';
+}
+
+/** Whether `node` names Spring's class-level mapping annotation (or a registered alias of it). */
+const isClassLevelMapping = (node: Parser.SyntaxNode): boolean =>
+  isClassLevelMappingAnnotation(node.text) && denotesFramework(node);
+
 /**
  * Build the plugin only if the Kotlin grammar is available. Compiling
  * the queries against a null grammar would throw at module load time
@@ -747,7 +772,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const classNode = match.captures.class;
       const annNode = match.captures.ann;
       if (!argNode || !classNode) continue;
-      if (annNode && !isClassLevelMappingAnnotation(annNode.text)) continue;
+      if (annNode && !isClassLevelMapping(annNode)) continue;
       if ((resolvedPrefixes.get(classNode.id) ?? []).length > 0) continue;
       const expr = kotlinRouteArgumentExpression(argNode);
       if (!expr || classifyPathArgument(expr) !== 'unresolvable') continue;
@@ -767,7 +792,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
     for (const match of runCompiledPatterns(SPRING_CONST_FEIGN_PATH_PATTERNS, tree)) {
       const argNode = match.captures.arg;
       const classNode = match.captures.class;
-      if (!argNode || !classNode) continue;
+      if (!argNode || !classNode || !denotesFramework(match.captures.ann)) continue;
       const expr = kotlinFeignPathArgumentExpression(argNode);
       if (!expr || classifyPathArgument(expr) !== 'unresolvable') continue;
       ids.add(classNode.id);
@@ -1214,7 +1239,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
     for (const ann of modifiers?.namedChildren ?? []) {
       if (ann.type !== 'annotation') continue;
       const name = kotlinAnnotationName(ann);
-      if (name && CONTROLLER_ANNOTATIONS.has(name)) return true;
+      if (name && CONTROLLER_ANNOTATIONS.has(name) && denotesFramework(ann)) return true;
     }
     return false;
   };
@@ -1248,7 +1273,8 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
     const modifiers = typeNode.namedChildren.find((child) => child.type === 'modifiers');
     return (modifiers?.namedChildren ?? []).filter((annotation) => {
       if (annotation.type !== 'annotation') return false;
-      return isClassLevelMappingAnnotation(kotlinAnnotationName(annotation) ?? '');
+      const name = kotlinAnnotationName(annotation) ?? '';
+      return isClassLevelMappingAnnotation(name) && denotesFramework(annotation);
     });
   };
 
@@ -1277,7 +1303,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const classNode = match.captures.class;
       const annNode = match.captures.ann;
       if (!prefixNode || !classNode) continue;
-      if (annNode && !isClassLevelMappingAnnotation(annNode.text)) continue;
+      if (annNode && !isClassLevelMapping(annNode)) continue;
       // An INTERPOLATED literal (`"${ApiPaths.BASE}"`) is not a path — unquoting
       // its raw text would carry the source spelling into the shared type view
       // as a served prefix. Refusing it here is also what lets the unfoldable
@@ -1304,7 +1330,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const annNode = match.captures.ann;
       const pathNode = match.captures.path;
       const methodNode = match.captures.method;
-      if (!annNode || !pathNode || !methodNode) continue;
+      if (!annNode || !pathNode || !methodNode || !denotesFramework(annNode)) continue;
       const httpMethods = springAnnotationHttpMethods(
         annNode.text,
         enclosingAnnotationText(annNode),
@@ -1465,7 +1491,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const classNode = match.captures.class;
         const annNode = match.captures.ann;
         if (!prefixNode || !classNode) continue;
-        if (annNode && !isClassLevelMappingAnnotation(annNode.text)) continue;
+        if (annNode && !isClassLevelMapping(annNode)) continue;
         // An INTERPOLATED literal (`"${ApiPaths.BASE}"`) is not a path — see
         // `isPlainStringLiteral`. Refusing it here also lets the unfoldable
         // analysis below mark such a class, since that skips classes whose
@@ -1487,7 +1513,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const feignPrefixByClassId = new Map<number, string[]>();
       for (const match of runCompiledPatterns(SPRING_FEIGN_CLIENT_PATTERNS, tree)) {
         const classNode = match.captures.class;
-        if (!classNode) continue;
+        if (!classNode || !denotesFramework(match.captures.ann)) continue;
         feignClassIds.add(classNode.id);
         if (kotlinTypeMappings(classNode).length) blockedFeignClients.add(classNode.id);
         const prefixNode = match.captures.prefix;
@@ -1500,7 +1526,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       for (const match of runCompiledPatterns(SPRING_HTTP_EXCHANGE_CLASS_PATTERNS, tree)) {
         const classNode = match.captures.class;
         const prefixNode = match.captures.prefix;
-        if (!classNode || !prefixNode) continue;
+        if (!classNode || !prefixNode || !denotesFramework(match.captures.ann)) continue;
         const prefix = unquoteLiteral(prefixNode.text);
         if (prefix !== null) pushPrefix(httpExchangePrefixByClassId, classNode.id, prefix);
       }
@@ -1519,7 +1545,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const annNode = match.captures.ann;
         const pathNode = match.captures.path;
         const methodNode = match.captures.method;
-        if (!annNode || !pathNode || !methodNode) continue;
+        if (!annNode || !pathNode || !methodNode || !denotesFramework(annNode)) continue;
         const httpMethods = springAnnotationHttpMethods(
           annNode.text,
           enclosingAnnotationText(annNode),
@@ -1540,7 +1566,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const annNode = match.captures.ann;
         const argNode = match.captures.arg;
         const methodNode = match.captures.method;
-        if (!annNode || !argNode || !methodNode) continue;
+        if (!annNode || !argNode || !methodNode || !denotesFramework(annNode)) continue;
         const httpMethods = springAnnotationHttpMethods(
           annNode.text,
           enclosingAnnotationText(annNode),
@@ -1738,7 +1764,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const pathNode = match.captures.path;
         const nameNode = match.captures.method_name;
         const methodNode = match.captures.method;
-        if (!annNode || !pathNode || !methodNode) continue;
+        if (!annNode || !pathNode || !methodNode || !denotesFramework(annNode)) continue;
         const httpMethod = EXCHANGE_ANNOTATION_TO_HTTP[annNode.text];
         if (!httpMethod) continue;
         const rawPath = unquoteLiteral(pathNode.text);
@@ -1773,7 +1799,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const valueNode = match.captures.value;
         const nameNode = match.captures.method_name;
         const methodNode = match.captures.method;
-        if (!valueNode || !methodNode) continue;
+        if (!valueNode || !methodNode || !denotesFramework(match.captures.ann)) continue;
         const raw = unquoteLiteral(valueNode.text);
         const parsed = raw !== null ? parseRequestLine(raw) : null;
         if (!parsed) continue;

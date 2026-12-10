@@ -1,5 +1,8 @@
 import type Parser from 'tree-sitter';
-import { resolveSpringAnnotationAlias } from '../../route-extractors/spring-shared.js';
+import {
+  resolveSpringAnnotationAlias,
+  springAnnotationHomes,
+} from '../../route-extractors/spring-shared.js';
 
 export const namedTypes = new Set([
   'class_declaration',
@@ -45,37 +48,6 @@ export function collectTypeNames(node: Parser.SyntaxNode, out: string[]): void {
 export type AnnotationBinding = 'spring' | 'foreign' | 'unproven';
 
 export type AnnotationBinder = (annotation: Parser.SyntaxNode) => AnnotationBinding;
-
-const WEB = 'org.springframework.web.bind.annotation';
-const SERVICE = 'org.springframework.web.service.annotation';
-const FEIGN_CLIENT = [
-  'org.springframework.cloud.openfeign',
-  'org.springframework.cloud.netflix.feign',
-];
-
-/** The packages that declare each annotation the route extractors recognise by name. */
-const HOMES = new Map<string, readonly string[]>([
-  ...[
-    'RequestMapping',
-    'GetMapping',
-    'PostMapping',
-    'PutMapping',
-    'DeleteMapping',
-    'PatchMapping',
-    'RestController',
-  ].map((name): [string, readonly string[]] => [name, [WEB]]),
-  ['Controller', ['org.springframework.stereotype']],
-  ['FeignClient', FEIGN_CLIENT],
-  ['RequestLine', ['feign']],
-  ...[
-    'HttpExchange',
-    'GetExchange',
-    'PostExchange',
-    'PutExchange',
-    'DeleteExchange',
-    'PatchExchange',
-  ].map((name): [string, readonly string[]] => [name, [SERVICE]]),
-]);
 
 const TYPE_BODIES = new Set(['class_body', 'interface_body', 'enum_body', 'annotation_type_body']);
 const SUPERTYPE_CLAUSES = new Set(['superclass', 'super_interfaces', 'extends_interfaces']);
@@ -213,7 +185,11 @@ class AnnotationScope {
       const dot = written.lastIndexOf('.');
       const name = written.slice(dot + 1);
       // An annotation the route extractors never recognise by name (`@Override`) is not asked about.
-      if (!HOMES.has(name) && resolveSpringAnnotationAlias(name) === undefined) return 'unproven';
+      if (
+        springAnnotationHomes(name) === undefined &&
+        resolveSpringAnnotationAlias(name) === undefined
+      )
+        return 'unproven';
       binding =
         dot < 0
           ? this.bindSimple(annotation, name)
@@ -227,7 +203,7 @@ class AnnotationScope {
     if (this.declaredInScope(annotation, name, ANNOTATION_TYPE)) return 'foreign';
     this.imports ??= readImports(this.root);
     const imports = this.imports;
-    const homes = HOMES.get(name);
+    const homes = springAnnotationHomes(name);
     const single = imports.single.get(name);
     if (single !== undefined) {
       if (!homes) return 'unproven';
@@ -246,7 +222,7 @@ class AnnotationScope {
     qualifier: string,
     name: string,
   ): AnnotationBinding {
-    if (HOMES.get(name)?.includes(qualifier)) return 'spring';
+    if (springAnnotationHomes(name)?.includes(qualifier)) return 'spring';
     // The file's own package names the types the file declares at its top level.
     if (qualifier === this.packageName() && this.topLevelNames(ANNOTATION_TYPE).has(name)) {
       return 'foreign';
