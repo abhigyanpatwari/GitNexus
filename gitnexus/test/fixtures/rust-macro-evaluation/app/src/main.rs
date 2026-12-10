@@ -228,11 +228,13 @@ macro_rules! chain_halt { () => { halt!() } }
 macro_rules! noop { () => { 0 } }
 macro_rules! spin_once { () => { loop { break; } } }
 macro_rules! labeled_own { () => { 'own: loop { break 'own; } } }
+macro_rules! leave_to { ($l:lifetime) => { break $l } }
 fn loop_macro_break() { forward!({ loop { halt!(); } counted(); }) } // 1
 fn loop_macro_chain_break() { forward!({ loop { chain_halt!(); } counted(); }) } // 1
 fn loop_macro_arg_break() { forward!({ loop { forward!(break); } counted(); }) } // 1
 fn loop_macro_std_arg_break() { forward!({ loop { println!("{}", { break; 1 }); } counted(); }) } // 1
 fn loop_macro_labeled_arg_break() { forward!({ 'outer: loop { loop { forward!(break 'outer); } } counted(); }) } // 1
+fn loop_macro_lifetime() { forward!({ 'outer: loop { loop { leave_to!('outer); } } counted(); }) } // 1: the label names the caller's loop
 fn loop_macro_unresolved() { forward!({ loop { opaque::erase!(); return; } counted(); }) } // 0, yet linked: the index cannot read a proc macro
 fn loop_macro_absolute_println() { forward!({ loop { ::std::println!("x"); return; } counted(); }) } // 0
 fn loop_macro_println() { forward!({ loop { println!("x"); return; } counted(); }) } // 0
@@ -393,7 +395,7 @@ fn main() {
         [1; 7]
     );
     assert_eq!([runs(item_fn_called), runs(closure_called), runs(|| { block_on(async_awaited()); })], [101; 3]);
-    assert_eq!([runs(loop_macro_break), runs(loop_macro_chain_break), runs(loop_macro_arg_break), runs(loop_macro_std_arg_break), runs(loop_macro_labeled_arg_break)], [1; 5]);
+    assert_eq!([runs(loop_macro_break), runs(loop_macro_chain_break), runs(loop_macro_arg_break), runs(loop_macro_std_arg_break), runs(loop_macro_labeled_arg_break), runs(loop_macro_lifetime)], [1; 6]);
     assert_eq!(
         [runs(loop_macro_unresolved), runs(loop_macro_absolute_println), runs(loop_macro_println), runs(loop_macro_format), runs(loop_macro_vec), runs(loop_macro_assert), runs(loop_macro_noop), runs(loop_macro_own_loop), runs(loop_macro_labeled_own), runs(loop_macro_return), runs(loop_macro_nested_break)],
         [0; 11]

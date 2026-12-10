@@ -190,6 +190,7 @@ describe('Rust macro argument evaluation', () => {
     'loop_macro_arg_break',
     'loop_macro_std_arg_break',
     'loop_macro_labeled_arg_break',
+    'loop_macro_lifetime',
     // rustc runs it 0 times, but the index cannot read a proc macro, so it may break the loop.
     'loop_macro_unresolved',
   ])('%s evaluates the source call to counted', (caller) => {

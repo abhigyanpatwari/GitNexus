@@ -34,6 +34,7 @@ macro_rules! bail { ($e:expr) => { return $e } }
 macro_rules! or_break { ($e:expr) => { match $e { Some(v) => v, None => break } } }
 macro_rules! skip_rest { ($a:expr, $b:expr) => {{ $a; continue; $b }} }
 macro_rules! until { ($e:expr) => { loop { $e; break; } } }
+macro_rules! leave_to { ($l:lifetime) => { break $l } }
 `).namedChildren;
 const contracts = new Map(
   definitions.map(
@@ -112,6 +113,8 @@ describe('Rust calls in macro arguments', () => {
     // A macro that can leave the loop: its transcriber writes a break, or an argument it evaluates does.
     ['wrap!({ loop { halt!(); } helper() });', ['helper()']],
     ['wrap!({ loop { chain_halt!(); } helper() });', ['helper()']],
+    // rustc: a label passed in as a lifetime fragment names the caller's loop, however deep.
+    ["wrap!({ 'outer: loop { loop { leave_to!('outer); } } helper() });", ['helper()']],
     ['wrap!({ loop { wrap!(break); } helper() });', ['helper()']],
     ['wrap!({ loop { println!("{}", { break; 1 }); } helper() });', ['helper()']],
     ["wrap!({ 'outer: loop { loop { wrap!(break 'outer); } } helper() });", ['helper()']],
