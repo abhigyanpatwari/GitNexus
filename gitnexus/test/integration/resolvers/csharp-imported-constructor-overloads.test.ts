@@ -352,6 +352,7 @@ namespace Lib {
 }`,
   });
 
+  // Roslyn binds the imported int @nameof(string) here. Without that method, nameof(field) returns a string.
   it.each(['Deconstruction', 'Query', 'NameOf'])(
     'retains the integer constructor in %s',
     (method) => {
