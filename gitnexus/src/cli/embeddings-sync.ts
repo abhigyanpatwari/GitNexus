@@ -61,11 +61,13 @@ export const embeddingsSyncCommand = async (
     options.nodeLimit === undefined
       ? undefined
       : parseIntegerOption(options.nodeLimit, '--node-limit', { minimum: 0 });
+  if (options.branch === '') throw new Error('--branch must not be empty');
   if (options.generation === '') throw new Error('--generation must not be empty');
   if (nodeLimit !== undefined && options.generation === undefined)
     throw new Error('--node-limit requires a pinned --generation');
 
-  const placement = options.branch ? await resolveBranchPlacement(repoPath, options.branch) : {};
+  const placement =
+    options.branch === undefined ? {} : await resolveBranchPlacement(repoPath, options.branch);
   const { metaPath } = getStoragePaths(repoPath, placement.branch);
   const metaDir = path.dirname(metaPath);
   // Writes go to the slot's own graph. A shared-store checkout that reads an
@@ -84,7 +86,7 @@ export const embeddingsSyncCommand = async (
     // Sync writes the published graph and cannot recover a staged generation.
     // Reject even malformed receipts before sweeping staging files or writing.
     const initial = await loadMeta(metaDir);
-    if (options.branch && initial && initial.branch !== options.branch) {
+    if (options.branch !== undefined && initial && initial.branch !== options.branch) {
       // The resolver intentionally selects the flat slot for an unstamped
       // legacy index. Sync its existing graph without claiming a new owner;
       // a named branch directory or restamped flat slot must still match.

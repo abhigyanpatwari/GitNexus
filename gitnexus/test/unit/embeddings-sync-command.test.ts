@@ -218,15 +218,19 @@ describe('embeddingsSyncCommand writer safety (#3065)', () => {
     await Promise.all(tmpDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   });
 
-  it('rejects an explicitly empty generation before acquiring the writer lock', async () => {
-    const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
-    await expect(embeddingsSyncCommand('/tmp/emb-sync-repo', { generation: '' })).rejects.toThrow(
-      '--generation must not be empty',
-    );
-    expect(getStoragePathsMock).not.toHaveBeenCalled();
-    expect(acquireIndexLockMock).not.toHaveBeenCalled();
-    expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
-  });
+  it.each(['branch', 'generation'] as const)(
+    'rejects an explicitly empty %s before selecting or locking storage',
+    async (option) => {
+      const { embeddingsSyncCommand } = await import('../../src/cli/embeddings-sync.js');
+      await expect(embeddingsSyncCommand('/tmp/emb-sync-repo', { [option]: '' })).rejects.toThrow(
+        `--${option} must not be empty`,
+      );
+      expect(resolveBranchPlacementMock).not.toHaveBeenCalled();
+      expect(getStoragePathsMock).not.toHaveBeenCalled();
+      expect(acquireIndexLockMock).not.toHaveBeenCalled();
+      expect(runAnalysisEmbeddingPhaseMock).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([undefined, ''])(
     'syncs a selected flat legacy index with an unstamped branch (%s)',
