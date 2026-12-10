@@ -104,6 +104,23 @@ function withoutBarrierEffects(cfg: FunctionCfg, onlyEscapedKeys: boolean): Func
   };
 }
 
+/** The facts as a damaged or forged store would hold them: every escaped key claims to name `name`. */
+function withEscapedKeysNamed(cfg: FunctionCfg, name: string): FunctionCfg {
+  return {
+    ...cfg,
+    blocks: cfg.blocks.map((block) => ({
+      ...block,
+      statements: block.statements?.map((statement) => {
+        const refinement = statement.refinement;
+        const barrier = refinement?.barrier;
+        if (!refinement || !barrier?.keys) return statement;
+        const keys = barrier.keys.map(([literal]): [string, string] => [literal, name]);
+        return { ...statement, refinement: { ...refinement, barrier: { ...barrier, keys } } };
+      }),
+    })),
+  };
+}
+
 function analyze(
   code: string,
   fnIndex = 0,
@@ -118,6 +135,8 @@ function analyze(
     omitHostValidator?: boolean;
     /** Drop the provider's operand facts: from every statement, or only where an escaped key was read. */
     omitBarrierEffects?: 'all' | 'escaped-keys';
+    /** Replace the name recorded for every escaped key (a stored fact that does not match its literal). */
+    escapedKeysNamed?: string;
   },
 ) {
   // Mechanics tests that call isValidHostName need a proven alphabet body so
@@ -131,9 +150,11 @@ function analyze(
       : `${code}\n${HOST_VALIDATOR}`;
   const cfgs = cfgsOf(source);
   const evaluated = cfgs[fnIndex] ?? cfgOf(source, fnIndex);
-  const cfg = opts?.omitBarrierEffects
+  const kept = opts?.omitBarrierEffects
     ? withoutBarrierEffects(evaluated, opts.omitBarrierEffects === 'escaped-keys')
     : evaluated;
+  const cfg =
+    opts?.escapedKeysNamed === undefined ? kept : withEscapedKeysNamed(kept, opts.escapedKeysNamed);
   expect(hasTaintSafeSites(cfg)).toBe(true);
   const defUse = computeReachingDefs(cfg);
   const imports = importsFor(source);
@@ -1630,6 +1651,52 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     `);
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
     expect(flows.kills).toHaveLength(0);
+  });
+
+  // The recorded name of an escaped key is a stored fact. It exempts a write only
+  // where the literal itself decodes to that name.
+  it.each([
+    ['req["\\x62ody"] = req.query;', 'other'],
+    ["req['\\u0062ody'] = req.query;", 'other'],
+    ['[1].forEach(() => { req["\\x62ody"] = req.query; });', 'other'],
+    ['({ x: req["\\x62ody"] } = req);', 'other'],
+  ])(
+    'does not trust a recorded key name its literal does not decode to (%s as %s)',
+    (write, name) => {
+      const { flows } = analyze(
+        `
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        ${write}
+        exec(req.body);
+      }
+    `,
+        0,
+        { escapedKeysNamed: name },
+      );
+      expect(flows.findings).toHaveLength(1);
+      expect(flows.kills).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ['req["oth\\x65r"] = req.query;', 'other'],
+    ['req["oth\\x65r"] = req.query;', 'another'],
+    ['[1].forEach(() => { req["oth\\x65r"] = req.query; });', 'body'],
+  ])('reads what an escaped key names from its literal (%s recorded as %s)', (write, name) => {
+    const { flows } = analyze(
+      `
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        ${write}
+        exec(req.body);
+      }
+    `,
+      0,
+      { escapedKeysNamed: name },
+    );
+    expect(flows.findings).toHaveLength(0);
+    expect(flows.kills.length).toBeGreaterThan(0);
   });
 
   describe.each(['all', 'escaped-keys'] as const)('without the %s operand facts', (omitted) => {

@@ -22,6 +22,7 @@ import {
 import type { BindingEntry, FunctionCfg, SiteRecord, StatementFacts } from '../cfg/types.js';
 import type { FunctionDefUse, ProgramPoint } from '../cfg/reaching-defs.js';
 import { blockWritesCheckedMember } from './barrier-mutations.js';
+import { decodeStringLiteral } from '../utils/ecmascript-literals.js';
 import type { ParsedImport } from 'gitnexus-shared';
 export interface BarrierController {
   readonly controllerBlock: number;
@@ -1500,15 +1501,20 @@ const UNESCAPED_STRING_KEY = String.raw`(?:'[^'\\\]]*'|"[^"\\\]]*")`;
 /** Bounds the pattern. A block with more escaped keys keeps the conservative reading. */
 const MAX_DECODED_KEYS = 32;
 
-/** Escaped literal keys of the block that the provider read as a name other than `prop`. */
+/**
+ * Escaped literal keys of the block that name a property other than `prop`. The
+ * name recorded beside a literal is a stored fact and is not consulted: the literal
+ * is decoded here, and one that cannot be decoded keeps the conservative reading.
+ */
 function keysNamingOtherProperties(
   block: FunctionCfg['blocks'][number],
   prop: string,
 ): readonly string[] {
   const keys = new Set<string>();
   for (const statement of block.statements ?? []) {
-    for (const [literal, name] of statement.refinement?.barrier?.keys ?? []) {
-      if (name !== prop) keys.add(literal);
+    for (const [literal] of statement.refinement?.barrier?.keys ?? []) {
+      const name = decodeStringLiteral(literal);
+      if (name !== null && name !== prop) keys.add(literal);
     }
   }
   return keys.size > MAX_DECODED_KEYS ? [] : [...keys];
