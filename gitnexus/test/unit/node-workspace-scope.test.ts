@@ -207,10 +207,13 @@ describe('workspace boundary', () => {
     },
   );
 
-  it('stops at an unreadable parent manifest, as the module format does', async () => {
+  it.each([
+    ['is not valid JSON', '{ not json'],
+    ['is not an object', 'null'],
+  ])('stops at a parent manifest that %s, as the module format does', async (_label, contents) => {
     const parent = repo({
       'package.json': express('~4.21.0'),
-      'app/package.json': '{ not json',
+      'app/package.json': contents,
       'app/repo/src/server.ts': '',
     });
     const packages = await loadNodeWorkspacePackages(path.join(parent, 'app/repo'));
