@@ -40,6 +40,25 @@ const beforeStore = new Set([
   'pass_statement',
 ]);
 
+// A nested function, lambda or class body has its own frame, so its yield does not make the
+// installer a generator. Defaults, decorators, base classes and a comprehension's first
+// iterable are evaluated by the installer itself and stay in view.
+const separateFrames = new Set(['function_definition', 'lambda', 'class_definition']);
+
+function yieldsInOwnFrame(body: SyntaxNode): boolean {
+  const pending = [body];
+  let node = pending.pop();
+  while (node) {
+    if (node.type === 'yield') return true;
+    const ownBody = separateFrames.has(node.type) ? node.childForFieldName('body') : null;
+    for (const child of node.namedChildren) {
+      if (child.id !== ownBody?.id) pending.push(child);
+    }
+    node = pending.pop();
+  }
+  return false;
+}
+
 function globalInstaller(store: Store): SyntaxNode | undefined {
   const fn = store.env.node;
   if (
@@ -51,7 +70,7 @@ function globalInstaller(store: Store): SyntaxNode | undefined {
   const body = fn.childForFieldName('body');
   const statement = aliasStatement(store.node);
   if (!body || statement?.parent?.id !== body.id) return undefined;
-  if (body.descendantsOfType('yield').length) return undefined;
+  if (yieldsInOwnFrame(body)) return undefined;
   for (const preceding of body.namedChildren) {
     if (preceding.id === statement.id) return fn;
     if (!beforeStore.has(preceding.type)) break;

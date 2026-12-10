@@ -109,8 +109,8 @@
   },
   "compiler-conformance/python-global-alias": {
     "entry": "import aliases",
-    "sites": 7,
-    "edges": 7,
+    "sites": 22,
+    "edges": 13,
     "negativeSites": [
       {
         "file": "aliases.py",
@@ -118,6 +118,27 @@
         "end": "34:19",
         "status": "raises",
         "exception": "AttributeError"
+      },
+      {
+        "file": "aliases.py",
+        "start": "99:4",
+        "end": "99:21",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "aliases.py",
+        "start": "103:4",
+        "end": "103:23",
+        "status": "raises",
+        "exception": "NameError"
+      },
+      {
+        "file": "aliases.py",
+        "start": "107:4",
+        "end": "107:20",
+        "status": "raises",
+        "exception": "NameError"
       }
     ]
   },
