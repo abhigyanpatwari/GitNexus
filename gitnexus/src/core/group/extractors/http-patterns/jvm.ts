@@ -13,6 +13,7 @@ import {
   typeRequestMethods,
 } from '../../../ingestion/languages/java/spring-route-prefix.js';
 import { springAnnotationBinder } from '../../../ingestion/languages/java/spring-annotation-scope.js';
+import { kotlinAnnotationBinder } from '../../../ingestion/languages/kotlin/spring-annotation-scope.js';
 
 /** Pair the HTTP scanner's grammar with the provider that reads its declaration nodes. */
 export const springRouteSyntax = {
@@ -29,4 +30,10 @@ export const springRouteSyntax = {
   springMethodOwner,
   springTypeMappings,
   typeRequestMethods,
+};
+
+/** The annotation-name binder of each JVM language the HTTP scanners read, as its provider binds names. */
+export const springAnnotationBinders = {
+  java: springAnnotationBinder,
+  kotlin: kotlinAnnotationBinder,
 };

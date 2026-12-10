@@ -2,7 +2,7 @@ import type Parser from 'tree-sitter';
 import {
   resolveSpringAnnotationAlias,
   springAnnotationHomes,
-} from '../../../ingestion/route-extractors/spring-shared.js';
+} from '../../route-extractors/spring-shared.js';
 
 /**
  * What the name of an annotation binds to, as kotlinc binds it:

@@ -1,5 +1,5 @@
 import { inSeries } from '../../../../lib/utils.js';
-import { kotlinAnnotationBinder, type KotlinAnnotationBinder } from './kotlin-annotation-scope.js';
+import { springAnnotationBinders } from './jvm.js';
 import type Parser from 'tree-sitter';
 import { requireVendoredGrammar } from '../../../tree-sitter/vendored-grammars.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
@@ -481,7 +481,8 @@ function enclosingAnnotationText(node: Parser.SyntaxNode): string {
   return node.text;
 }
 
-const annotationBinders = new WeakMap<Parser.Tree, KotlinAnnotationBinder>();
+const { kotlin: bindNames } = springAnnotationBinders;
+const annotationBinders = new WeakMap<Parser.Tree, ReturnType<typeof bindNames>>();
 
 /**
  * Whether the annotation that `node` names, or belongs to, may be the framework's: false only where
@@ -489,16 +490,16 @@ const annotationBinders = new WeakMap<Parser.Tree, KotlinAnnotationBinder>();
  * kotlinc binds it. A name the file cannot bind stays the framework's, as before.
  */
 function denotesFramework(node: Parser.SyntaxNode | undefined): boolean {
-  if (!node) return true;
-  let annotation: Parser.SyntaxNode | null = node;
-  while (annotation && annotation.type !== 'annotation') annotation = annotation.parent;
-  if (!annotation) return true;
-  let bind = annotationBinders.get(node.tree);
-  if (!bind) {
-    bind = kotlinAnnotationBinder(node.tree.rootNode);
-    annotationBinders.set(node.tree, bind);
+  for (let current = node ?? null; current; current = current.parent) {
+    if (current.type !== 'annotation') continue;
+    let bind = annotationBinders.get(current.tree);
+    if (!bind) {
+      bind = bindNames(current.tree.rootNode);
+      annotationBinders.set(current.tree, bind);
+    }
+    return bind(current) !== 'foreign';
   }
-  return bind(annotation) !== 'foreign';
+  return true;
 }
 
 /** Whether `node` names Spring's class-level mapping annotation (or a registered alias of it). */
