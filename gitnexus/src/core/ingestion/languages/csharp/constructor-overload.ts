@@ -17,6 +17,7 @@ import {
   type Match,
   type Operand,
 } from './constructor-conversions.js';
+import { castArgument } from './constructor-casts.js';
 import { spanConversionPreference } from './constructor-collections.js';
 import { csharpArraySuffix, csharpParameterMode } from './heritage-type-shape.js';
 import { canonicalName } from './identifiers.js';
@@ -25,6 +26,7 @@ export type { ConstructorTypeContext } from './constructor-conversions.js';
 
 interface Argument {
   readonly type: Operand;
+  readonly invalidReason?: string;
   readonly mode?: string;
   readonly name?: string;
   readonly constant?: string | null;
@@ -266,21 +268,26 @@ function implicitDefault(
   return valueType && !instances.some((ctor) => !variadic(ctor) && ctor.parameterCount === 0);
 }
 
-function callArguments(call: ConstructorCallSite, context: ConstructorTypeContext): Argument[] {
+function callArguments(call: ConstructorCallSite, context: ConversionContext): Argument[] {
   return (call.site.argumentTypes ?? []).map((spelling, i) => {
     const details = call.site.argumentDetails?.[i];
-    const value =
-      !spelling && details?.lookup ? context.argumentValue?.(details.lookup) : undefined;
+    const conversion = details?.conversion;
+    const source = conversion?.source ?? spelling;
+    const value = !source && details?.lookup ? context.argumentValue?.(details.lookup) : undefined;
     const required = details?.requiredBuiltin;
     // A contextual cast is evidence only when its target denotes the builtin at this call site.
     const proven = !required || context.isBuiltinType?.(required);
-    const type = constructorOperand(proven ? (value?.type ?? spelling) : '', context);
-    const constant = details?.constantValue ?? value?.constantValue;
+    const input = proven ? (value?.type ?? source) : '';
+    const argument = conversion
+      ? castArgument(conversion, input, context)
+      : { type: constructorOperand(input, context) };
+    const constant =
+      details?.constantValue ?? value?.constantValue ?? (value?.isConstant ? null : undefined);
     return {
-      type,
+      ...argument,
       mode: details?.mode,
       name: details?.name,
-      constant: constant ?? (value?.isConstant ? null : undefined),
+      constant: conversion ? undefined : constant,
     };
   });
 }
@@ -400,11 +407,13 @@ export function selectImportedConstructor(
     return constructorRefusal('constructor argument count', instances.length ? instances : parts);
   const invalid = call.site.argumentDetails?.find((item) => item.invalidReason)?.invalidReason;
   if (invalid) return constructorRefusal(invalid, candidates);
-  const args = callArguments(call, context);
+  const conversions = { ...context, scopes: call.scopes };
+  const args = callArguments(call, conversions);
+  const invalidConversion = args.find((arg) => arg.invalidReason)?.invalidReason;
+  if (invalidConversion) return constructorRefusal(invalidConversion, candidates);
   if (args.length !== arity || args.some((arg) => arg.type.category === 'unknown')) {
     return constructorRefusal('unknown argument type', candidates, 'unknown');
   }
-  const conversions = { ...context, scopes: call.scopes };
   const copy = hasCopyForm
     ? {
         candidate: recordCopy(

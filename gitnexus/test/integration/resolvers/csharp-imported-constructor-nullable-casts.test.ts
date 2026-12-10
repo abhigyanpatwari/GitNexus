@@ -1,0 +1,63 @@
+import { describe, expect, it } from 'vitest';
+import { usePersistedMethodCalls } from '../../helpers/persisted-method-calls.js';
+
+describe('C# nullable type tests at imported constructor calls', () => {
+  const calls = usePersistedMethodCalls({
+    'As.cs': `using static Matrix.Shelf;
+namespace Matrix;
+public static class Witness { public static string Last; }
+public static class Shelf {
+  public struct Number {}
+  public struct From { public static implicit operator Number(From x) => default; }
+  public enum E { None }
+  public class Pick {
+    public Pick(object x) { Witness.Last="object"; }
+    public Pick(int? x) { Witness.Last="int?"; }
+    public Pick(bool? x) { Witness.Last="bool?"; }
+    public Pick(Number? x) { Witness.Last="Number?"; }
+    public Pick(long? x) { Witness.Last="long?"; }
+    public Pick(E? x) { Witness.Last="E?"; }
+  }
+}
+public class Call {
+  public static object CaseWiden() => new Pick(1 as long?);
+  public static object CaseNarrow() => new Pick(1L as int?);
+  public static object CaseBoolean() => new Pick(1 as bool?);
+  public static object CaseStruct() => new Pick(1 as Number?);
+  public static object CaseNull() => new Pick(null as long?);
+  public static object CaseEnum() => new Pick(3 as E?);
+  public static object CaseOperator() => new Pick(default(From) as Number?);
+  public static object CaseSourceNullable() => new Pick(default(int?) as long?);
+  public static object CaseSourceNullableBad() => new Pick(default(int?) as bool?);
+  public static object CaseBoolDateTime() => new Pick(true as System.DateTime?);
+  public static object CaseStringValue() => new Pick("s" as long?);
+}`,
+  });
+
+  it.each([
+    ['CaseWiden', 'long?'],
+    ['CaseNarrow', 'int?'],
+    ['CaseNull', 'long?'],
+    ['CaseEnum', 'E?'],
+    ['CaseSourceNullable', 'long?'],
+  ])('links the overload selected in %s', (method, parameter) => {
+    expect(calls.targetsOf(`Method:As.cs:Call.${method}#0`)).toEqual([
+      `Constructor:As.cs:Pick.Pick#1~${parameter}`,
+    ]);
+  });
+
+  it.each([
+    'CaseBoolean',
+    'CaseStruct',
+    'CaseOperator',
+    'CaseSourceNullableBad',
+    'CaseBoolDateTime',
+    'CaseStringValue',
+  ])('refuses the conversion rejected with CS0039 in %s', (method) => {
+    const callerId = `Method:As.cs:Call.${method}#0`;
+    expect(calls.targetsOf(callerId)).toEqual([]);
+    expect(calls.outcomes).toContainEqual(
+      expect.objectContaining({ callerId, name: 'Pick', detail: expect.any(String) }),
+    );
+  });
+});

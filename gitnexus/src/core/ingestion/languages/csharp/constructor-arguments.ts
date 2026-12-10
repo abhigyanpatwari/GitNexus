@@ -1,4 +1,4 @@
-import type { ReferenceSite } from 'gitnexus-shared';
+import type { ReferenceSite, SourcePosition } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { withoutTypeComments } from '../../utils/type-parameters.js';
 import {
@@ -6,14 +6,16 @@ import {
   CSHARP_PREDEFINED_TYPE_ALIASES,
   isCsharpReservedTypeKeyword,
 } from './identifiers.js';
-import { hasImplicitNumericConversion } from './conversion-rank.js';
+import { hasImplicitNumericConversion, isCsharpNumericType } from './conversion-rank.js';
 import { csharpArraySuffix } from './heritage-type-shape.js';
 
 interface ExpressionType {
   type: string;
+  sourceCall?: SourcePosition;
   constantValue?: string;
   invalidReason?: string;
   requiredBuiltin?: string;
+  conversion?: NonNullable<ReferenceSite['argumentDetails']>[number]['conversion'];
   variable?: 'writable' | 'readonly';
   lookup?: NonNullable<ReferenceSite['argumentDetails']>[number]['lookup'];
 }
@@ -126,10 +128,6 @@ const integralBits = new Map([
 const signedTypes = new Set(['sbyte', 'short', 'int', 'long', 'nint']);
 const realTypes = new Set(['float', 'double', 'decimal']);
 
-function isNumeric(type: string): boolean {
-  return integralBits.has(type) || realTypes.has(type);
-}
-
 function integralCast(target: string, value: ExpressionType): ExpressionType {
   const bits = integralBits.get(target);
   if (!bits || !integralBits.has(value.type)) return unknown;
@@ -167,13 +165,10 @@ function declaredConstant(target: string, value: ExpressionType): ExpressionType
 
 function explicitCast(target: string, value: ExpressionType): ExpressionType {
   if (target === 'object') {
-    const boxable =
-      CSHARP_PREDEFINED_TYPE_ALIASES.has(value.type) ||
-      value.type === 'null' ||
-      csharpArraySuffix(value.type) !== undefined;
+    const boxable = CSHARP_PREDEFINED_TYPE_ALIASES.has(value.type) || value.type === 'null';
     return boxable ? { type: target } : unknown;
   }
-  if (isNumeric(target) && isNumeric(value.type) && value.constantValue === '0')
+  if (isCsharpNumericType(target) && isCsharpNumericType(value.type) && value.constantValue === '0')
     return { type: target, constantValue: '0' };
   if (realTypes.has(target) && hasImplicitNumericConversion(value.type, target))
     return { type: target };
@@ -565,6 +560,7 @@ export class CsharpConstructorArguments {
         ...(mode && { mode }),
         ...(evidence.constantValue !== undefined && { constantValue: evidence.constantValue }),
         ...(evidence.lookup && !mode && { lookup: evidence.lookup }),
+        ...(legalMode && evidence.conversion && { conversion: evidence.conversion }),
         ...(evidence.requiredBuiltin && { requiredBuiltin: evidence.requiredBuiltin }),
         ...(evidence.invalidReason && { invalidReason: evidence.invalidReason }),
       },
@@ -745,6 +741,9 @@ export class CsharpConstructorArguments {
       type: inferred.type,
       constantValue: constant ? inferred.constantValue : undefined,
       requiredBuiltin: initializer.requiredBuiltin,
+      conversion: inferred.conversion,
+      sourceCall: inferred.sourceCall,
+      lookup: inferred.conversion ? inferred.lookup : undefined,
       variable: constant ? 'readonly' : 'writable',
     };
   }
@@ -766,22 +765,21 @@ export class CsharpConstructorArguments {
         return characterLiteralEvidence(node.text);
       case 'real_literal':
         return realLiteralEvidence(node.text);
-      case 'cast_expression': {
-        const operand = node.childForFieldName('value');
-        return operand
-          ? checkedCast(
-              spelling(node.childForFieldName('type')),
-              this.expression(operand, depth + 1),
-            )
-          : unknown;
-      }
+      case 'cast_expression':
+      case 'as_expression':
+        return this.cast(node, depth);
+      case 'object_creation_expression':
+        return {
+          type: simpleArgumentType(node),
+          sourceCall: { startLine: node.startPosition.row + 1, startCol: node.startPosition.column },
+        };
       case 'declaration_expression':
         return { type: spelling(node.childForFieldName('type')), variable: 'writable' };
       case 'default_expression': {
         const type = spelling(node.childForFieldName('type'));
         return {
           type: type || 'default',
-          ...(isNumeric(type) && { constantValue: '0' }),
+          ...(isCsharpNumericType(type) && { constantValue: '0' }),
         };
       }
       case 'array_creation_expression':
@@ -797,6 +795,32 @@ export class CsharpConstructorArguments {
       default:
         return { type: simpleArgumentType(node) };
     }
+  }
+
+  private cast(node: SyntaxNode, depth: number): ExpressionType {
+    const conditional = node.type === 'as_expression';
+    const target = spelling(node.childForFieldName(conditional ? 'right' : 'type'));
+    const operand = node.childForFieldName(conditional ? 'left' : 'value');
+    if (!target || !operand) return unknown;
+    const value = this.expression(operand, depth + 1);
+    if (value.invalidReason) return value;
+    if (!value.type && !value.lookup && !value.conversion) return unknown;
+    if (!conditional && !value.conversion) {
+      const known = checkedCast(target, value);
+      if (known.type || (isCsharpNumericType(value.type) && isCsharpNumericType(target)))
+        return known;
+    }
+    const original = value.conversion;
+    return {
+      type: '',
+      lookup: value.lookup,
+      requiredBuiltin: value.requiredBuiltin,
+      conversion: {
+        source: original?.source ?? value.type,
+        sourceCall: original?.sourceCall ?? value.sourceCall,
+        steps: [...(original?.steps ?? []), { target, ...(conditional && { conditional: true }) }],
+      },
+    };
   }
 
   private implicitArray(node: SyntaxNode, depth: number): ExpressionType {

@@ -1,4 +1,5 @@
-import type { SymbolDefinition } from 'gitnexus-shared';
+import type { SourcePosition, SymbolDefinition } from 'gitnexus-shared';
+import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type {
   ConstructorArgumentValue,
@@ -20,8 +21,10 @@ export interface ConstructorTypeContext {
     spelling: string,
     formalOwner?: SymbolDefinition,
   ) => { readonly path: string; readonly argument?: string } | undefined;
-  readonly isBuiltinType?: (spelling: string) => boolean;
+  readonly isBuiltinType?: (spelling: string, expected?: string) => boolean;
+  readonly sourceConstruction?: (position: SourcePosition) => ReceiverMemberResolution | undefined;
   readonly argumentValue?: (lookup: ConstructorValueLookup) => ConstructorArgumentValue | undefined;
+  readonly classParameterIdentity?: (name: string) => string | undefined;
   readonly closedTypeOf?: (
     name: string,
     formalOwner?: SymbolDefinition,

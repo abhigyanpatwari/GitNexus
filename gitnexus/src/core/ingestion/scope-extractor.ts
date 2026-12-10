@@ -1756,6 +1756,39 @@ function extractArgumentTypes(match: CaptureMatch): readonly string[] | undefine
   return undefined;
 }
 
+function validArgumentSourcePosition(value: unknown): boolean {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    'startLine' in value &&
+    Number.isSafeInteger(value.startLine) &&
+    'startCol' in value &&
+    Number.isSafeInteger(value.startCol)
+  );
+}
+
+function validArgumentConversion(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    !('source' in value) ||
+    typeof value.source !== 'string'
+  )
+    return false;
+  return (
+    (!('sourceCall' in value) || validArgumentSourcePosition(value.sourceCall)) &&
+    'steps' in value &&
+    Array.isArray(value.steps) &&
+    value.steps.length > 0 &&
+    value.steps.every(
+      (step) =>
+        typeof step?.target === 'string' &&
+        (step.conditional === undefined || step.conditional === true),
+    )
+  );
+}
+
 function parseArgumentDetails(
   cap: Capture | undefined,
   count: number | undefined,
@@ -1771,6 +1804,7 @@ function parseArgumentDetails(
       (item.mode === undefined || typeof item.mode === 'string') &&
       (item.invalidReason === undefined || typeof item.invalidReason === 'string') &&
       (item.requiredBuiltin === undefined || typeof item.requiredBuiltin === 'string') &&
+      validArgumentConversion(item.conversion) &&
       (item.lookup === undefined ||
         (item.lookup !== null &&
           typeof item.lookup === 'object' &&

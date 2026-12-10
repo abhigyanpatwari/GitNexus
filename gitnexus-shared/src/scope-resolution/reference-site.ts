@@ -22,7 +22,7 @@
  */
 
 import type { ParameterTypeClass } from './symbol-definition.js';
-import type { Range, ScopeId } from './types.js';
+import type { Range, ScopeId, SourcePosition } from './types.js';
 
 /**
  * What kind of usage this reference represents — the graph-edge kind
@@ -182,6 +182,13 @@ export interface ReferenceSite {
     readonly constantValue?: string;
     /** A contextual type name that must denote a builtin for the captured conversion to hold. */
     readonly requiredBuiltin?: string;
+    /** Ordered conversions whose validity depends on declarations at the call site. */
+    readonly conversion?: {
+      readonly source: string;
+      /** Source construction that must bind before its value has this type. */
+      readonly sourceCall?: SourcePosition;
+      readonly steps: readonly { readonly target: string; readonly conditional?: true }[];
+    };
     /** A simple source operand whose declaration needs workspace lookup. */
     readonly lookup?: {
       readonly name: string;

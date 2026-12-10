@@ -31,7 +31,13 @@ import type {
   ReceiverMemberResolution,
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
-import type { ParsedFile, ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type {
+  ParsedFile,
+  ReferenceSite,
+  ScopeId,
+  SourcePosition,
+  SymbolDefinition,
+} from 'gitnexus-shared';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
 
@@ -187,6 +193,7 @@ export interface DirectiveSite {
 }
 interface NameSpace {
   readonly includeFrameworkCollections?: boolean;
+  readonly includeFrameworkKeywords?: boolean;
   readonly local?: Compilation;
   readonly references: readonly Compilation[];
 }
@@ -378,6 +385,21 @@ function thisDelegations(
   return sites;
 }
 
+const creationsByFile = new WeakMap<ParsedFile, Map<string, ReferenceSite>>();
+
+function constructionAt(file: ParsedFile, position: SourcePosition): ReferenceSite | undefined {
+  let sites = creationsByFile.get(file);
+  if (!sites) {
+    sites = new Map();
+    for (const site of file.referenceSites) {
+      if (site.callForm === 'constructor' && !site.constructorInitializer)
+        sites.set(site.atRange.startLine + ':' + site.atRange.startCol, site);
+    }
+    creationsByFile.set(file, sites);
+  }
+  return sites.get(position.startLine + ':' + position.startCol);
+}
+
 function writtenBaseName(site: ReferenceSite): string | undefined {
   if (site.kind !== 'inherits' || site.unresolvedInheritanceBase) return undefined;
   if (site.rawQualifiedName) return site.rawQualifiedName;
@@ -425,6 +447,8 @@ function member(space: NameSpace, path: string): BoundName | null | undefined {
   if (match) return match;
   if (space.local?.namespaces.has(path) || space.references.some((ref) => ref.namespaces.has(path)))
     return { path, space };
+  const predefinedType = space.includeFrameworkKeywords && csharpSystemKeyword(path);
+  if (predefinedType) return { path, space, predefinedType };
   const framework = space.includeFrameworkCollections && frameworkCollectionMember(path);
   if (framework) return { path, space, frameworkCollection: framework === 'type' };
   return undefined;
@@ -510,22 +534,41 @@ function typeAccessible(bound: BoundName, access: AccessSite): boolean {
 }
 
 /** A method or type formal hides an imported concrete type with the same spelling. */
-function isTypeParameterCall(
+function callTypeParameterOwner(
   { site, scopes }: ConstructorCallSite,
-  spelling = site.rawQualifiedName ? '' : site.name,
-): boolean {
-  const name = typeParameterHead(spelling);
-  if (!name) return false;
+  name: string,
+): SymbolDefinition | undefined {
   let scope = scopes.scopeTree.getScope(site.inScope);
   while (scope) {
     const owner =
       scope.kind === 'Function'
         ? scope.ownedDefs.find((def) => isOverloadableCallable(def.type))
         : declaredName(scope);
-    if (owner?.typeParameters?.some((p) => canonicalName(p.name) === name)) return true;
+    if (owner?.typeParameters?.some((p) => canonicalName(p.name) === name)) return owner;
     scope = scope.parent === null ? undefined : scopes.scopeTree.getScope(scope.parent);
   }
-  return false;
+  return undefined;
+}
+
+function isTypeParameterCall(
+  call: ConstructorCallSite,
+  spelling = call.site.rawQualifiedName ? '' : call.site.name,
+): boolean {
+  const name = typeParameterHead(spelling);
+  return !!name && !!callTypeParameterOwner(call, name);
+}
+
+/** A sole class constraint gives a type parameter an implicit reference conversion to object.
+ * Additional bounds or partial declarations can supply more specific conversions. */
+function classParameterIdentity(call: ConstructorCallSite, spelling: string): string | undefined {
+  const name = canonicalName(spelling);
+  const owner = callTypeParameterOwner(call, name);
+  const bounds = owner?.templateConstraints as NullableConstraints | undefined;
+  if (!owner || !bounds?.referenceParameters?.includes(name) || bounds.partial) return undefined;
+  if (owner.valueNamespaceRestrictions?.includes('other generic constraints')) return undefined;
+  return bounds.nominalBounds?.some((bound) => bound.parameter === name)
+    ? undefined
+    : owner.nodeId + ':' + name;
 }
 
 interface TypeArgument {
@@ -609,6 +652,10 @@ class CsharpConstructorNames {
   private hasSourceSelect?: boolean;
   private readonly typeScopes = new Map<string, NameScope>();
   private readonly delegationCycles = new Map<Project, Map<string, boolean>>();
+  private readonly operandConstructions = new WeakMap<
+    ReferenceSite,
+    Map<Project, ReceiverMemberResolution | undefined>
+  >();
   private readonly genericTypeNames = new WeakMap<Compilation, Set<string>>();
   /** A file whose project membership is unknown may declare any type a lookup misses. */
   private readonly unknownMembership: boolean;
@@ -1163,9 +1210,17 @@ class CsharpConstructorNames {
     };
   }
 
-  private conversionType(spelling: string, location?: ArgumentLocation): BoundName | undefined {
+  private conversionType(
+    spelling: string,
+    location?: ArgumentLocation,
+    includeFrameworkKeywords = false,
+  ): BoundName | undefined {
     if (!location) return undefined;
-    const space = { ...this.space(location.owner), includeFrameworkCollections: true };
+    const space = {
+      ...this.space(location.owner),
+      includeFrameworkCollections: true,
+      includeFrameworkKeywords,
+    };
     const type = this.lookup(
       spelling,
       location.start,
@@ -1594,11 +1649,44 @@ class CsharpConstructorNames {
     return detail ? constructorRefusal(detail) : undefined;
   }
 
+  private operandConstruction(
+    start: NameScope,
+    owner: Project,
+    call: ConstructorCallSite,
+    position: SourcePosition,
+    depth: number,
+  ): ReceiverMemberResolution | undefined {
+    const file = this.files.get(start.file);
+    if (!file || depth >= 12) return undefined;
+    const site = constructionAt(file, position);
+    if (!site) return undefined;
+    const scope = csharpNameScopes(file).get(site.inScope);
+    if (!scope) return undefined;
+    const results =
+      this.operandConstructions.get(site) ??
+      new Map<Project, ReceiverMemberResolution | undefined>();
+    if (results.has(owner)) return results.get(owner);
+    // Mark an active (source position, compilation) so recursive local evidence cannot re-enter it.
+    this.operandConstructions.set(site, results);
+    results.set(owner, undefined);
+    const result = this.staticTarget(
+      site.rawQualifiedName ?? site.name,
+      scope,
+      owner,
+      { ...call, site },
+      depth + 1,
+    );
+    if (result && result.kind !== 'unknown') results.set(owner, result);
+    else results.delete(owner);
+    return result;
+  }
+
   private staticTarget(
     raw: string,
     start: NameScope,
     owner: Project,
     call: ConstructorCallSite,
+    operandDepth = 0,
   ): ReceiverMemberResolution | undefined {
     const access = this.accessAt(start, owner, call);
     const bound = this.constructionName(raw, start, owner, access);
@@ -1615,7 +1703,8 @@ class CsharpConstructorNames {
     }
     const parent = bound.space.local?.types.get(parentName(bound.path));
     // Inside the imported type's own declaration, lexical lookup finds it before the directive.
-    if (!call.site.constructorInitializer && !parent && !bound.viaStaticImport) return undefined;
+    if (!operandDepth && !call.site.constructorInitializer && !parent && !bound.viaStaticImport)
+      return undefined;
     if (!typeAccessible(bound, access)) return constructorRefusal('inaccessible type', bound.types);
     const substitutions = new Map<string, string>();
     const bindings = new Map<string, TypeArgument>();
@@ -1628,7 +1717,9 @@ class CsharpConstructorNames {
       this.conversionLocation(name, site, bound, bindings, formalOwner);
     return selectImportedConstructor(bound.types, call, accessDomain(bound, access), {
       substitutions,
-      isBuiltinType: (name) => {
+      isBuiltinType: (name, expected = name) => {
+        if (expected !== name)
+          return this.conversionType(name, location(name), true)?.predefinedType === expected;
         const type = this.isValueTypeArgument(name, site, 0);
         return typeof type !== 'string' && type.identity === name;
       },
@@ -1642,6 +1733,9 @@ class CsharpConstructorNames {
         this.closedConversionType(name, location(name, formalOwner)),
       directBases: (declaration) => this.directBases(declaration, call),
       argumentValue: (lookup) => this.argumentValue(lookup, start, owner, access),
+      classParameterIdentity: (name) => classParameterIdentity(call, name),
+      sourceConstruction: (position) =>
+        this.operandConstruction(start, owner, call, position, operandDepth),
     });
   }
 

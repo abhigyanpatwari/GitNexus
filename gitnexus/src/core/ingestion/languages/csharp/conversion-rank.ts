@@ -37,6 +37,10 @@ const IMPLICIT_NUMERIC: ReadonlyMap<string, ReadonlySet<string>> = new Map(
   ).map(([from, to]) => [from, new Set<string>(to)]),
 );
 
+export function isCsharpNumericType(name: string): boolean {
+  return IMPLICIT_NUMERIC.has(name);
+}
+
 export function hasImplicitNumericConversion(from: string, to: string): boolean {
   return IMPLICIT_NUMERIC.get(from)?.has(to) === true;
 }
