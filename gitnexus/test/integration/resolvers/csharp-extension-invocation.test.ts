@@ -115,6 +115,23 @@ checkInvocations(
   [['Wrong', 'Plain', 'overload-inapplicable', 'csharp-extension-method-inapplicable']],
 );
 
+// A method with a native integer formal is inapplicable when another argument cannot convert,
+// so the extension method of the same name runs (Roslyn binds Ext.A, Ext.D and Ext.E).
+checkInvocations(
+  'native-multi',
+  ['Program.cs'],
+  [
+    ['AExt', 'A', 'Method:Program.cs:Ext.A#3'],
+    ['DExt', 'D', 'Method:Program.cs:Ext.D#4'],
+    ['EExt', 'E', 'Method:Program.cs:Ext.E#3'],
+  ],
+  [
+    ['CBad', 'C', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+    ['AArity', 'A', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+    ['AInst', 'A', 'overload-unknown'],
+  ],
+);
+
 checkInvocations(
   'review-lookup',
   ['Program.cs'],
