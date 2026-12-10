@@ -105,6 +105,9 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))('Swift array nam
     ],
     ['struct Item {}\n#if false /* comment */ || true\nstruct Array<T> {}\n#endif', '?'],
     ['struct Item {}\n#if true /* active */\n#else\nstruct Array<T> {}\n#endif', 'Array<Item>'],
+    // `#elseif false` never compiles, whatever an earlier condition says (swiftc 6.4).
+    ['struct Item {}\n#if DEBUG\n#elseif false\nstruct Array<T> {}\n#endif', 'Array<Item>'],
+    ['struct Item {}\n#if DEBUG\nstruct Array<T> {}\n#elseif false\n#endif', '?'],
     ['struct Item {}\nfunc other() { struct Array<T> {} }', 'Array<Item>'],
   ])('%s gives the parameter spelling %s', (declarations, expected) => {
     const source = declarations + '\nfunc use(_ xs: Array<Item>) { _ = xs }';
