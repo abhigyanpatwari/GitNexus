@@ -5,6 +5,7 @@
  * and standard export/import resolution. PHP files can use a variety of
  * extensions from legacy versions through modern PHP 8.
  */
+import { collectPhpFluentArguments } from './php/fluent-arguments.js';
 import {
   emitPhpScopeCaptures,
   interpretPhpImport,
@@ -319,6 +320,7 @@ export const phpProvider = defineLanguage({
   builtInNames: BUILT_INS,
   // ── RFC #909 Ring 3: scope-based resolution hooks ──────────────────────
   emitScopeCaptures: emitPhpScopeCaptures,
+  collectCaptureSideChannel: collectPhpFluentArguments,
   cfgVisitor: createPhpCfgVisitor(),
   interpretImport: interpretPhpImport,
   interpretTypeBinding: interpretPhpTypeBinding,

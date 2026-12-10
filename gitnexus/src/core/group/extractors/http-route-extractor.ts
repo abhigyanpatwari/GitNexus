@@ -393,7 +393,7 @@ function restoreConsumerParamSentinel(pathOnly: string): string {
 }
 
 /** Canonicalize a consumer URL after `stripLeadingTemplatePrefix`. */
-function normalizeConsumerPath(url: string): string | null {
+export function normalizeConsumerPath(url: string): string | null {
   const stripped = stripLeadingTemplatePrefix(url.trim());
   if (stripped === null) return null;
   // Delimit each substitution by its syntax; text the scanner cannot read (a slash it takes for a
