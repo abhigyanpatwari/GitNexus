@@ -114,6 +114,11 @@ function isKotlinInterface(node: Parser.SyntaxNode): boolean {
   return node.children.some((child) => child.type === 'interface');
 }
 
+/** An `enum class` is no handler type (component scanning cannot instantiate an enum). */
+function isKotlinEnumClass(node: Parser.SyntaxNode): boolean {
+  return node.children.some((child) => child.type === 'enum');
+}
+
 function isAbstractOrSealedClass(node: Parser.SyntaxNode): boolean {
   const modifiers = node.namedChildren.find((child) => child.type === 'modifiers');
   return (
@@ -247,7 +252,8 @@ export function extractKotlinSpringRoutes(
   let moduleConstants: KotlinModuleConstants | undefined;
 
   for (const classNode of tree.rootNode.descendantsOfType('class_declaration')) {
-    if (isKotlinInterface(classNode) || isAbstractOrSealedClass(classNode)) continue;
+    if (isKotlinInterface(classNode) || isKotlinEnumClass(classNode)) continue;
+    if (isAbstractOrSealedClass(classNode)) continue;
     const annotations = declarationAnnotations(classNode);
     const annotationNames = annotations.map(annotationName);
     if (!annotationNames.includes('RestController')) continue;

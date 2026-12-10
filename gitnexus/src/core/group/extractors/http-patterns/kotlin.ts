@@ -1218,6 +1218,14 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
   const isKotlinInterface = (node: Parser.SyntaxNode): boolean =>
     node.children.some((c) => c.type === 'interface');
 
+  /**
+   * An `enum class` is not a handler type: component scanning cannot make a bean of an enum, and a
+   * bean made from an enum constant by a factory method is a registration this scan does not read.
+   * The Java scan reads no route from an enum either (`nonClassOwnerServes`).
+   */
+  const isKotlinEnumClass = (node: Parser.SyntaxNode): boolean =>
+    node.children.some((c) => c.type === 'enum');
+
   /** Resolve an `annotation` node's simple name: `@Foo` / `@Foo(...)` / `@a.b.Foo` → "Foo". */
   const kotlinAnnotationName = (annotation: Parser.SyntaxNode): string | null => {
     const direct = annotation.namedChildren.find((c) => c.type === 'user_type');
@@ -1362,6 +1370,8 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const typeNode = match.captures.type;
       const nameNode = match.captures.name;
       if (!typeNode || !nameNode) continue;
+      // An enum is no handler, so it neither serves routes nor inherits them from an interface.
+      if (isKotlinEnumClass(typeNode)) continue;
       const kind = isKotlinInterface(typeNode) ? 'interface' : 'class';
       const methods = collectKotlinDirectMethods(typeNode)
         .map((fn) => ({ name: kotlinFunctionName(fn), routes: routesByMethodId.get(fn.id) ?? [] }))
@@ -1643,6 +1653,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         // null for an interface_declaration); tree-sitter-kotlin models an
         // interface as a class_declaration, so skip it explicitly here.
         if (enclosingClass && isKotlinInterface(enclosingClass)) continue;
+        if (enclosingClass && isKotlinEnumClass(enclosingClass)) continue;
         // A multi-element class `@RequestMapping(["/a","/b"])` registers the method
         // under each prefix — emit one provider per (prefix × this route).
         const prefixes = enclosingClass ? (prefixByClassId.get(enclosingClass.id) ?? ['']) : [''];

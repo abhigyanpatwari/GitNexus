@@ -87,5 +87,17 @@
         "confidence": 0.8
       }
     ]
+  },
+  {
+    "name": "an enum controller serves no route, a class controller does",
+    "project": "enum-controller-serves-nothing",
+    "expected": [
+      {
+        "role": "provider",
+        "contractId": "http::GET::/c/ok",
+        "framework": "spring",
+        "confidence": 0.8
+      }
+    ]
   }
 ]
