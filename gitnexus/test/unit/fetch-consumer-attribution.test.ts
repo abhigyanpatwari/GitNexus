@@ -344,6 +344,65 @@ describe('FETCHES consumer attribution (#3644)', () => {
     });
   });
 
+  describe('a request that links the URL it is written with and a relocated URL', () => {
+    // `/api/repos` is served by an ordinary route; `POST /v2/repos` is mounted for POST and is
+    // reached by the actual URL of a request sent with POST.
+    const routes = new Map([
+      ['/api/repos', ['GET /api/repos']],
+      ['/v2/repos', ['POST /v2/repos']],
+    ]);
+    const mounts = {
+      urls: new Map<string, string[]>(),
+      methods: new Map([['POST /v2/repos', 'POST']]),
+      ordinary: new Set<string>(),
+    };
+
+    it('counts each distinct linked URL of the site once', () => {
+      const graph = createKnowledgeGraph();
+      const relocated: ExtractedFetchCall = {
+        ...site(3, FILE, '/api/repos'),
+        site: 0,
+        httpMethod: 'POST',
+        mountedFetchURL: '/v2/repos',
+      };
+
+      processNextjsFetchRoutes(graph, [relocated], routes, undefined, mounts);
+
+      const edges = [...graph.iterRelationshipsByType('FETCHES')];
+      expect(edges.map((edge) => edge.targetId).sort(compareCodeUnits)).toEqual([
+        'Route:GET /api/repos',
+        'Route:POST /v2/repos',
+      ]);
+      expect(edges.map((edge) => edge.reason)).toEqual([
+        'fetch-url-match|fetches:2',
+        'fetch-url-match|fetches:2',
+      ]);
+    });
+
+    it('counts the readings of the same request once for each URL they link', () => {
+      const graph = createKnowledgeGraph();
+      const written: ExtractedFetchCall = {
+        ...site(3, FILE, '/api/repos'),
+        site: 0,
+        httpMethod: 'POST',
+        mountedFetchURL: '/v2/repos',
+      };
+
+      processNextjsFetchRoutes(graph, [written, { ...written }], routes, undefined, mounts);
+
+      expect(reasons(graph)).toEqual(['fetch-url-match|fetches:2', 'fetch-url-match|fetches:2']);
+    });
+
+    it('counts a request that links the one URL once', () => {
+      const graph = createKnowledgeGraph();
+      const plain: ExtractedFetchCall = { ...site(3, FILE, '/api/repos'), site: 0 };
+
+      processNextjsFetchRoutes(graph, [plain], routes, undefined, mounts);
+
+      expect(reasons(graph)).toEqual(['fetch-url-match']);
+    });
+  });
+
   it('links a request written with a fragment to the route it reaches', () => {
     const graph = createKnowledgeGraph();
 

@@ -1101,9 +1101,9 @@ export const processNextjsFetchRoutes = (
       site = { filePath: call.filePath, routes: new Set() };
       sites.set(call.site, site);
     }
-    // The keys of one URL, one per verb: the first names the URL. A request counts by the
-    // URLs its readings link, not by a verb's key: two verbs at one URL are one route to count.
-    if (keys.length) site.routes.add(routeKeyUrl(keys[0]));
+    // The keys of one URL are one per verb. A request counts by the URLs its readings link, not
+    // by a verb's key: two verbs at one URL are one route to count, a relocated URL is another.
+    for (const key of keys) site.routes.add(routeKeyUrl(key));
   }
   for (const { filePath, routes } of sites.values()) count(filePath, Math.max(routes.size, 1));
 
