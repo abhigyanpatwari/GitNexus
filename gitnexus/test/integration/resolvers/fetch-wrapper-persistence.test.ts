@@ -316,6 +316,37 @@ await import(${JSON.stringify(realWorker.href)});
     }
   }, 180000);
 
+  it('records the requests of a component with two script blocks at the lines of the file', async () => {
+    const pool = createWorkerPool(realWorker, 1);
+    try {
+      const content = [
+        '<script>',
+        'export const first = 1;',
+        '</script>',
+        '<template><div /></template>',
+        '<script setup lang="ts">',
+        'const second = 1;',
+        '',
+        "fetch('/api/items');",
+        "fetch('/api/more');",
+        '</script>',
+      ].join('\n');
+      const results = await pool.dispatch<{ path: string; content: string }, ParseWorkerResult>([
+        { path: 'multi.vue', content },
+      ]);
+      const calls = results.flatMap((result) => result.fetchCalls);
+      const lines = content.split('\n');
+      // The line number is 0-based, the site 1-based, both in the coordinates of the component.
+      expect(calls.map((call) => [call.fetchURL, lines[call.lineNumber]])).toEqual([
+        ['/api/items', "fetch('/api/items');"],
+        ['/api/more', "fetch('/api/more');"],
+      ]);
+      expect(calls.map((call) => call.requestSite)).toEqual(['8:0', '9:0']);
+    } finally {
+      await pool.terminate();
+    }
+  }, 180000);
+
   it('records none of the HTTP facts of a file whose last hook fails', async () => {
     const directory = tempDirectory();
     const workerPath = path.join(directory, 'failed-constants-worker.mjs');

@@ -2087,9 +2087,9 @@ const processFileGroupFiles = (
           filePath: file.path,
           fetchURL,
           ...httpFactsOf(fetchMountEvidence(captureMap['route.fetch'], urlNode), { urlBase }),
-          lineNumber: captureMap['route.fetch'].startPosition.row + lineOffset,
+          lineNumber: mapRow(captureMap['route.fetch'].startPosition.row),
           enclosingId: fetchEnclosingId,
-          requestSite: `${captureMap['route.fetch'].startPosition.row + lineOffset + 1}:${captureMap['route.fetch'].startPosition.column}`,
+          requestSite: `${mapRow(captureMap['route.fetch'].startPosition.row) + 1}:${captureMap['route.fetch'].startPosition.column}`,
         });
         continue;
       }
@@ -2104,7 +2104,7 @@ const processFileGroupFiles = (
           result.fetchCalls.push({
             filePath: file.path,
             fetchURL: url,
-            lineNumber: captureMap['http_client'].startPosition.row + lineOffset,
+            lineNumber: mapRow(captureMap['http_client'].startPosition.row),
             enclosingId: clientEnclosingId,
           });
         }
