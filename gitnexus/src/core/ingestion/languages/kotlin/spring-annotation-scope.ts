@@ -147,26 +147,36 @@ function lookupGroups(path: string[], imports: Imports, pkg: string): string[][]
   return [[pkg ? pkg + '.' + first : first], [...imports.star].map((p) => p + '.' + first)];
 }
 
+function kotlinAnnotationDefinition(
+  child: Parser.SyntaxNode,
+  imports: Imports,
+  packageName: string,
+): AnnotationFileFacts['definitions'][number] | undefined {
+  const name = nameOf(child);
+  if (!name || !declaresAnnotationClass(child, name)) return undefined;
+  const qualified = packageName ? packageName + '.' + name : name;
+  const targets =
+    child.type === 'type_alias'
+      ? lookupGroups(aliasTarget(child), imports, packageName)
+      : undefined;
+  return {
+    name: qualified,
+    kind: targets ? 'alias' : 'type',
+    ...(targets && { targets }),
+    ...(isPrivate(child) && { filePrivate: true }),
+  };
+}
+
 export function kotlinAnnotationFacts(root: Parser.SyntaxNode): AnnotationFileFacts {
   const packageName = kotlinAnnotationPackage(root);
   const imports = readImports(root);
   const definitions: AnnotationFileFacts['definitions'] = [];
   const requests = new Set<string>();
   for (const child of root.namedChildren) {
-    const name = nameOf(child);
-    if (!name || !declaresAnnotationClass(child, name)) continue;
-    const qualified = packageName ? packageName + '.' + name : name;
-    const targets =
-      child.type === 'type_alias'
-        ? lookupGroups(aliasTarget(child), imports, packageName)
-        : undefined;
-    if (targets) for (const target of targets.flat()) requests.add(target);
-    definitions.push({
-      name: qualified,
-      kind: targets ? 'alias' : 'type',
-      ...(targets && { targets }),
-      ...(isPrivate(child) && { filePrivate: true }),
-    });
+    const definition = kotlinAnnotationDefinition(child, imports, packageName);
+    if (!definition) continue;
+    definitions.push(definition);
+    for (const target of definition.targets?.flat() ?? []) requests.add(target);
   }
   for (const annotation of root.descendantsOfType('annotation')) {
     const path = annotationPath(annotation);

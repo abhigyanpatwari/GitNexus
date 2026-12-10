@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Parser from 'tree-sitter';
+import Java from 'tree-sitter-java';
+import { projectAnnotationRoutes } from '../../../../../dist/core/ingestion/route-extractors/spring-annotation-project.js';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { JAVA_HTTP_PLUGIN } from '../../../../../dist/core/group/extractors/http-patterns/java.js';
@@ -137,4 +139,60 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+it('discards first-pass routes for a timed-out reader, continues with the next reader, and propagates other failures', (t) => {
+  const parser = new Parser();
+  parser.setLanguage(Java);
+  const parse = parser.parse.bind(parser);
+  const failed = new Error('ordinary parse failure');
+  t.mock.method(parser, 'parse', (source: string) => {
+    if (source === 'timeout') return null;
+    if (source === 'fail') throw failed;
+    return parse(source);
+  });
+  const reader = { packageName: 'app', definitions: [], requests: ['app.Route'] };
+  const facts = [
+    {
+      filePath: 'app/Route.java',
+      facts: {
+        packageName: 'app',
+        definitions: [{ name: 'app.Route', kind: 'type' }],
+        requests: [],
+      },
+    },
+    { filePath: 'app/Slow.java', facts: reader },
+    { filePath: 'app/Good.java', facts: reader },
+  ];
+  const replaced: string[] = [];
+  const resolve = projectAnnotationRoutes(
+    () => parser,
+    (_, filePath) => ({
+      routes: [
+        {
+          filePath,
+          routePath: '/good',
+          httpMethod: 'GET',
+          decoratorName: 'GetMapping',
+          lineNumber: 1,
+        },
+      ],
+    }),
+  );
+  const context = {
+    readRouteSource: (file: string) => (file.endsWith('Slow.java') ? 'timeout' : 'class Good {}'),
+    replaceFileRoutes: (file: string) => {
+      replaced.push(file);
+    },
+    resolveImportTargets: () => [],
+  };
+  assert.deepEqual(
+    resolve(facts, context).map((route) => route.filePath),
+    ['app/Good.java'],
+  );
+  assert.deepEqual(replaced, ['app/Slow.java', 'app/Good.java']);
+  assert.throws(
+    () => resolve(facts, { ...context, readRouteSource: () => 'fail' }),
+    (err) => err === failed,
+  );
 });

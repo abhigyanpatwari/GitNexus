@@ -447,13 +447,27 @@ describe('Spring type collector: methods of nested and anonymous types', () => {
     });
   }
 
-  it('still inherits when the same-named method is only in a nested type', () => {
+  it('inherits for an unannotated override alongside a nested enum homonym', () => {
     const ctl = controller(
       'Ctl.java',
       'public class Ctl implements Api',
       `public Object list() { return null; }\nenum Mode { A; Object list() { return null; } }`,
     );
     assertBothSides([API, ctl], ['GET /items']);
+  });
+
+  it('keeps a method declared only in a nested enum out of the controller method list', () => {
+    const ctl = controller(
+      'Ctl.java',
+      'public class Ctl',
+      'enum Mode { A; Object list() { return null; } }',
+    );
+    const owner = extractSpringTypes(parse(ctl.src), ctl.path).find((type) => type.name === 'Ctl');
+    assert.ok(owner);
+    assert.deepEqual(
+      owner.methods.map((method) => method.name),
+      [],
+    );
   });
 });
 

@@ -11,6 +11,7 @@ import {
   compilePatterns,
   runCompiledPatterns,
   unquoteLiteral,
+  type CaptureMap,
   type LanguagePatterns,
 } from '../tree-sitter-scanner.js';
 import {
@@ -535,157 +536,120 @@ function annotationLookup(
     : undefined;
 }
 
+type MethodPath = Pick<MethodRouteAnnotation, 'rawPath' | 'pathOperands'>;
+
+function capturedMethodPath(captures: CaptureMap): MethodPath | undefined {
+  if (!isRouteMemberKey(captures.key)) return undefined;
+  const literal = captures.value && unquoteLiteral(captures.value.text);
+  if (literal != null) return { rawPath: literal };
+  // Only a constant expression that the repository can subsequently fold supplies a path.
+  const pathOperands = parseJavaConstOperands(captures.value_expr);
+  return pathOperands === null ? undefined : { rawPath: '', pathOperands };
+}
+
+function addMappedMethods(
+  routes: MethodRouteAnnotation[],
+  methodNode: Parser.SyntaxNode,
+  methodName: string | null,
+  verbs: readonly string[],
+  path: MethodPath,
+): void {
+  const feignHttpMethod = feignMethod(verbs);
+  for (const httpMethod of verbs)
+    routes.push({ methodNode, methodName, httpMethod, ...path, feignHttpMethod });
+}
+
+function collectClientAnnotation(
+  captures: CaptureMap,
+  node: Parser.SyntaxNode,
+  name: string,
+  scan: RouteAnnotationScan,
+): void {
+  const key = captures.key?.text;
+  if (!captures.value || (key !== undefined && key !== 'value' && key !== 'url')) return;
+  const rawPath = unquoteLiteral(captures.value.text);
+  if (rawPath === null) return;
+  if (node.type !== 'method_declaration') {
+    if (name === 'HttpExchange') pushPrefix(scan.httpExchangePrefixByTypeId, node.id, rawPath);
+    return;
+  }
+  const methodName = captures.member?.text ?? null;
+  if (name === 'RequestLine') {
+    // Feign's single literal contains both verb and path. Its only named argument is value.
+    const parsed = key !== 'url' && parseRequestLine(rawPath);
+    if (parsed) scan.requestLines.push({ methodNode: node, methodName, parsed });
+    return;
+  }
+  const httpMethod = EXCHANGE_ANNOTATION_TO_HTTP[name];
+  if (httpMethod) scan.exchangeRoutes.push({ methodNode: node, methodName, httpMethod, rawPath });
+}
+
+function collectRouteAnnotation(
+  captures: CaptureMap,
+  scan: RouteAnnotationScan,
+  methodsById: Map<number, readonly string[]>,
+): void {
+  const annotation = captures.ann?.parent;
+  const node = captures.node;
+  if (!annotation || !node || (!captures.value && !captures.value_expr)) return;
+  if (scan.bind(annotation) === 'foreign') return;
+  if (node.type === 'method_declaration') {
+    let verbs = methodsById.get(annotation.id);
+    if (!verbs) {
+      verbs = mappingHttpMethods(annotation, scan.bind);
+      methodsById.set(annotation.id, verbs);
+    }
+    if (verbs.length) {
+      const path = capturedMethodPath(captures);
+      if (path)
+        addMappedMethods(scan.methodRoutes, node, captures.member?.text ?? null, verbs, path);
+      return;
+    }
+  }
+  collectClientAnnotation(captures, node, annotationName(annotation), scan);
+}
+
+function collectDefaultMethodRoutes(type: Parser.SyntaxNode, scan: RouteAnnotationScan): void {
+  for (const method of collectDirectMethods(type)) {
+    for (const annotation of declarationAnnotations(method)) {
+      if (annotationHasRouteMember(annotation)) continue;
+      const verbs = mappingHttpMethods(annotation, scan.bind);
+      if (!verbs.length) continue;
+      addMappedMethods(scan.methodRoutes, method, getNodeName(method), verbs, { rawPath: '' });
+    }
+  }
+}
+
 function scanRouteAnnotations(tree: Parser.Tree, lookup?: AnnotationLookup): RouteAnnotationScan {
-  const matches = runCompiledPatterns(JAVA_ROUTE_ANNOTATION_PATTERNS, tree);
-
   const bind = springAnnotationBinder(tree.rootNode, lookup);
-  const mappingFor = springTypeMappings(bind);
-  const httpExchangePrefixByTypeId = new Map<number, string[]>();
-  const methodRoutes: MethodRouteAnnotation[] = [];
-  const requestLines: RequestLineAnnotation[] = [];
-  const exchangeRoutes: MethodRouteAnnotation[] = [];
-  const httpMethodsByAnnotationId = new Map<number, readonly string[]>();
-  for (const { captures } of matches) {
-    const annNode = captures.ann;
-    const node = captures.node;
-    const valueNode = captures.value;
-    // A non-literal annotation value (constant ref / `+`-concat) is captured
-    // as @value_expr instead of @value — one of the two must be present.
-    const valueExprNode = captures.value_expr;
-    if (!annNode || !node || (!valueNode && !valueExprNode)) continue;
-    // An annotation of another type that shares a route annotation's name (`@Other.GetMapping`, a
-    // `GetMapping` the file declares or imports from elsewhere) is not a route.
-    const annotationNode = annNode.parent;
-    if (!annotationNode || bind(annotationNode) === 'foreign') continue;
-    const ann = annotationName(annotationNode);
-    const keyNode = captures.key; // undefined for the positional shape
-
-    if (node.type === 'method_declaration') {
-      // Method-level: a Spring shortcut/`@RequestMapping` route, or native `@RequestLine`.
-      let httpMethods = httpMethodsByAnnotationId.get(annotationNode.id);
-      if (!httpMethods) {
-        httpMethods = mappingHttpMethods(annotationNode, bind);
-        httpMethodsByAnnotationId.set(annotationNode.id, httpMethods);
-      }
-      if (httpMethods.length > 0) {
-        const feignHttpMethod = feignMethod(httpMethods);
-        if (!isRouteMemberKey(keyNode)) continue;
-        const rawPath = valueNode ? unquoteLiteral(valueNode.text) : null;
-        if (rawPath !== null) {
-          for (const httpMethod of httpMethods) {
-            methodRoutes.push({
-              methodNode: node,
-              methodName: captures.member?.text ?? null,
-              httpMethod,
-              rawPath,
-              feignHttpMethod,
-            });
-          }
-        } else {
-          // Non-literal path (a constant reference or `+`-concatenation).
-          // Defer to scan(): the fold needs the repo-wide constant map built
-          // by prepareRepo. Capture the operand list now; resolution happens
-          // in scan() against JavaRepoContext, and an unresolvable operand
-          // list leaves the route skipped (KTD5 skip floor).
-          const operands = parseJavaConstOperands(valueExprNode);
-          if (operands !== null) {
-            for (const httpMethod of httpMethods) {
-              methodRoutes.push({
-                methodNode: node,
-                methodName: captures.member?.text ?? null,
-                httpMethod,
-                rawPath: '',
-                feignHttpMethod,
-                pathOperands: operands,
-              });
-            }
-          }
-        }
-      } else if (ann === 'RequestLine') {
-        // Feign packs verb + path in one literal; its only named argument is `value`.
-        if (keyNode && keyNode.text !== 'value') continue;
-        // A constant-valued `@RequestLine` arrives as @value_expr, not @value —
-        // `valueNode` is undefined in that shape. Skip rather than dereference
-        // (constant folding for Feign verb+path literals is out of scope here).
-        if (!valueNode) continue;
-        const raw = unquoteLiteral(valueNode.text);
-        const parsed = raw !== null ? parseRequestLine(raw) : null;
-        if (parsed) {
-          requestLines.push({
-            methodNode: node,
-            methodName: captures.member?.text ?? null,
-            parsed,
-          });
-        }
-      } else if (EXCHANGE_ANNOTATION_TO_HTTP[ann]) {
-        // Spring 6 HTTP Interface `@(Get|...)Exchange` — the path lives in the
-        // `url` or `value` attribute (or positionally); other attributes
-        // (`accept`, `contentType`, …) are not routes.
-        if (keyNode && keyNode.text !== 'url' && keyNode.text !== 'value') continue;
-        const rawPath = valueNode ? unquoteLiteral(valueNode.text) : null;
-        if (rawPath !== null) {
-          exchangeRoutes.push({
-            methodNode: node,
-            methodName: captures.member?.text ?? null,
-            httpMethod: EXCHANGE_ANNOTATION_TO_HTTP[ann],
-            rawPath,
-          });
-        }
-      }
-      continue;
-    }
-
-    if (ann === 'HttpExchange') {
-      // Spring HTTP Interface type-level prefix: the path lives in `url`/`value`
-      // (or positionally). Applies to its `@(Get|...)Exchange` consumer methods.
-      if (keyNode && keyNode.text !== 'url' && keyNode.text !== 'value') continue;
-      const prefix = valueNode ? unquoteLiteral(valueNode.text) : null;
-      if (prefix !== null) pushPrefix(httpExchangePrefixByTypeId, node.id, prefix);
-    }
+  const scan: RouteAnnotationScan = {
+    mappingFor: springTypeMappings(bind),
+    bind,
+    httpExchangePrefixByTypeId: new Map(),
+    methodRoutes: [],
+    requestLines: [],
+    exchangeRoutes: [],
+  };
+  const methodsById = new Map<number, readonly string[]>();
+  for (const match of runCompiledPatterns(JAVA_ROUTE_ANNOTATION_PATTERNS, tree)) {
+    collectRouteAnnotation(match.captures, scan, methodsById);
   }
-
-  const classHttpMethodsByTypeId = new Map<number, readonly string[]>();
+  const classMethodsById = new Map<number, readonly string[]>();
   for (const match of runCompiledPatterns(SPRING_TYPE_DECLARATION_PATTERNS, tree)) {
-    const typeNode = match.captures.type;
-    if (!typeNode) continue;
-    const classMethods = typeRequestMethods(typeNode, bind);
-    classHttpMethodsByTypeId.set(typeNode.id, classMethods);
-    for (const methodNode of collectDirectMethods(typeNode)) {
-      for (const annotationNode of declarationAnnotations(methodNode)) {
-        if (annotationHasRouteMember(annotationNode)) continue;
-        const httpMethods = mappingHttpMethods(annotationNode, bind);
-        if (httpMethods.length === 0) continue;
-        const feignHttpMethod = feignMethod(httpMethods);
-        for (const httpMethod of httpMethods) {
-          methodRoutes.push({
-            methodNode,
-            methodName: getNodeName(methodNode),
-            httpMethod,
-            rawPath: '',
-            feignHttpMethod,
-          });
-        }
-      }
-    }
+    const type = match.captures.type;
+    if (!type) continue;
+    classMethodsById.set(type.id, typeRequestMethods(type, bind));
+    collectDefaultMethodRoutes(type, scan);
   }
-
-  const constrainedMethodRoutes = methodRoutes.flatMap((route) => {
-    const typeNode = springMethodOwner(route.methodNode);
-    const classMethods = typeNode ? (classHttpMethodsByTypeId.get(typeNode.id) ?? ['*']) : ['*'];
-    return intersectSpringHttpMethods(classMethods, [route.httpMethod]).map((httpMethod) => ({
+  scan.methodRoutes = scan.methodRoutes.flatMap((route) => {
+    const type = springMethodOwner(route.methodNode);
+    const verbs = (type && classMethodsById.get(type.id)) ?? ['*'];
+    return intersectSpringHttpMethods(verbs, [route.httpMethod]).map((httpMethod) => ({
       ...route,
       httpMethod,
     }));
   });
-
-  return {
-    mappingFor,
-    bind,
-    httpExchangePrefixByTypeId,
-    methodRoutes: constrainedMethodRoutes,
-    requestLines,
-    exchangeRoutes,
-  };
+  return scan;
 }
 
 function collectSpringTypes(

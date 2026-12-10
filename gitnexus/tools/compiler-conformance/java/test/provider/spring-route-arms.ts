@@ -19,6 +19,11 @@ import {
   extractSpringTypes,
 } from '../../../../../dist/core/ingestion/languages/java/spring-routes.js';
 
+import {
+  extractJavaModuleConstants,
+  foldJavaOperands,
+} from '../../../../../dist/core/ingestion/route-extractors/java-const-resolver.js';
+
 const parser = new Parser();
 const parseSource = (p: Parser, source: string): Parser.Tree => {
   p.setLanguage(Java);
@@ -303,8 +308,17 @@ describe('Spring relative root of a type-level prefix array', () => {
     // relative root `A` established, by file.
     const source = `${HEAD}
 @RestController @RequestMapping({"/a", "a"}) class A { @GetMapping("") String root() { return ""; } }
+class P { static final String E = ""; }
 @Composed @RestController class B { @GetMapping(P.E) String n() { return ""; } }`;
-    const routes = extractSpringRoutes(parse(source), 'A.java').map((route) => [
+    const tree = parse(source);
+    const extracted = extractSpringRoutes(tree, 'A.java');
+    const operands = extracted.find((route) => route.emptyPathTarget === 'file')?.routePathOperands;
+    assert.ok(operands?.length);
+    assert.equal(
+      foldJavaOperands('A.java', operands, new Map([['A.java', extractJavaModuleConstants(tree)]])),
+      '',
+    );
+    const routes = extracted.map((route) => [
       route.httpMethod,
       route.prefix ?? '',
       route.routePath,
@@ -572,6 +586,19 @@ describe('Spring group consumer scan: Feign clients and HTTP interfaces', () => 
   });
 
   it('reads a native @RequestLine on an interface only', async () => {
+    assert.deepEqual(
+      await consumers(
+        'import feign.RequestLine; interface A { @RequestLine("GET /native") Object u(); }',
+      ),
+      ['openfeign GET /native'],
+    );
+    assert.deepEqual(
+      await consumers(
+        'import unrelated.RequestLine; interface A { @RequestLine("GET /native") Object u(); }',
+      ),
+      [],
+    );
+
     assert.deepEqual(await consumers('interface A { @RequestLine("GET /u") Object u(); }'), [
       'openfeign GET /u',
     ]);

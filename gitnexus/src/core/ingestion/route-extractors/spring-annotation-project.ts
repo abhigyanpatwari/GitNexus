@@ -1,6 +1,7 @@
 import type Parser from 'tree-sitter';
 import type { LanguageProvider } from '../language-provider.js';
-import { parseSourceSafe } from '../../tree-sitter/safe-parse.js';
+import { logger } from '../../logger.js';
+import { ParseTimeoutError, parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import { springAnnotationHomes, type SharedSpringType } from './spring-shared.js';
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
 
@@ -80,7 +81,7 @@ export class AnnotationLookup {
       if (springAnnotationHomes(name.slice(dot + 1))?.includes(name.slice(0, dot))) return name;
       return def === undefined ? undefined : null;
     }
-    if (!def || def.kind !== 'alias' || seen.has(name)) return null;
+    if (def?.kind !== 'alias' || seen.has(name)) return null;
     seen.add(name);
     try {
       for (const group of def.targets ?? []) {
@@ -105,6 +106,19 @@ type Rescan = (
   inherited?: SharedSpringType[];
 };
 
+function rescanSource(parser: Parser, source: string, file: string): Parser.Tree | undefined {
+  try {
+    return parseSourceSafe(parser, source, undefined, undefined, file);
+  } catch (error) {
+    if (!(error instanceof ParseTimeoutError)) throw error;
+    logger.warn(
+      { file, budgetMs: error.budgetMs },
+      'Spring annotation rescan timed out, skipping routes for this file',
+    );
+    return undefined;
+  }
+}
+
 /** A declaration-only file never needs a second parse. Revisit only readers of an indexed name. */
 export function projectAnnotationRoutes(
   parser: () => Parser,
@@ -120,7 +134,11 @@ export function projectAnnotationRoutes(
       if (!lookup || !requests.some((name) => lookup.has(name))) continue;
       const source = context.readRouteSource?.(filePath);
       if (source === undefined || !context.replaceFileRoutes) continue;
-      const tree = parseSourceSafe(parser(), source, undefined, undefined, filePath);
+      const tree = rescanSource(parser(), source, filePath);
+      if (!tree) {
+        context.replaceFileRoutes(filePath);
+        continue;
+      }
       const result = scan(tree, filePath, lookup);
       context.replaceFileRoutes(filePath, result.inherited);
       for (const route of result.routes) routes.push(route);

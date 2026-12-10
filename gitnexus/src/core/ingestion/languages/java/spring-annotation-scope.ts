@@ -322,7 +322,7 @@ function knownAnnotation(name: string): boolean {
 
 /** Prescreen declaration files without parsing the controllers that only import or use the name. */
 export function mayDefineJavaAnnotationMember(source: string): boolean {
-  const text = source.includes('\\u') ? javaIdentifier(source) : source;
+  const text = source.includes(String.raw`\u`) ? javaIdentifier(source) : source;
   // Ordinary imports and annotation uses leave the identifier qualified by '.' or '@'.
   // Whitespace and comments around a declaration name do not affect its eligibility.
   for (const match of text.matchAll(
