@@ -18,6 +18,7 @@ import {
 type Node = Parser.SyntaxNode;
 
 import { hasDotSegment } from '../../route-extractors/fetch-url-base.js';
+import { STANDARD_GLOBALS } from './standard-globals.js';
 
 /**
  * Stands for a part of a value that is not static and may be an origin:
@@ -49,13 +50,20 @@ const LOOPBACK = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]']);
 const DECIMAL = /^(?:0|[1-9]\d{0,14})$/;
 /** A key a call selects a value by: `getEnv('API_HOST')`, `config.get('api.host')`. */
 const KEY = /^[\w$.:-]+$/;
+/** The standard functions of text that fold on a literal argument. */
+const TEXT_FUNCTIONS: ReadonlyMap<string, (text: string) => string> = new Map([
+  ['String', String],
+  ['encodeURIComponent', encodeURIComponent],
+  ['decodeURIComponent', decodeURIComponent],
+  ['encodeURI', encodeURI],
+  ['decodeURI', decodeURI],
+  ['escape', escape],
+  ['unescape', unescape],
+  ['atob', atob],
+  ['btoa', btoa],
+]);
 /** The variables Vite gives a value in every build: none is unset, and none is an origin. */
 const VITE_BUILT_INS: ReadonlySet<string> = new Set(['BASE_URL', 'MODE', 'DEV', 'PROD', 'SSR']);
-/**
- * The global names that hold a value no origin can be: `undefined + '/api'` is the string
- * 'undefined/api', as `NaN` and `Infinity` print their names, and a request for that is relative.
- */
-const GLOBAL_VALUES: ReadonlySet<string> = new Set(['undefined', 'NaN', 'Infinity']);
 /** Where the access to a value is a write to it. */
 const WRITE_TYPES: ReadonlySet<string> = new Set([
   'assignment_expression',
@@ -354,8 +362,28 @@ export function readUrlBasePath(
         return readName(node, depth);
       case 'number':
         return DECIMAL.test(node.text) ? node.text : undefined;
+      case 'call_expression':
+        return foldTextFunction(node) ?? (originLike(node) ? NOT_STATIC : undefined);
       default:
         return originLike(node) ? NOT_STATIC : undefined;
+    }
+  };
+  // `String('x')`, `encodeURIComponent('a b')`: a standard function of text called with a literal
+  // gives the same string on every run, so it folds. With another argument it transforms something
+  // and is no origin.
+  const foldTextFunction = (call: Node): string | undefined => {
+    const callee = transparent(call.childForFieldName('function'));
+    if (callee?.type !== 'identifier' || STANDARD_GLOBALS.get(callee.text) !== 'text-function')
+      return undefined;
+    if (scope.binding(callee) !== undefined || scope.assignsThrough(callee.text)) return undefined;
+    const argumentNodes = (call.childForFieldName('arguments')?.namedChildren ?? []).filter(
+      (argument) => argument.type !== 'comment',
+    );
+    const literal = argumentNodes.length === 1 ? plainString(transparent(argumentNodes[0])) : null;
+    try {
+      return literal === null ? undefined : TEXT_FUNCTIONS.get(callee.text)?.(literal);
+    } catch {
+      return undefined;
     }
   };
   // The holder of the environment an object is: `process.env`,
@@ -384,17 +412,22 @@ export function readUrlBasePath(
   const viteBuiltIn = (node: Node): boolean =>
     VITE_BUILT_INS.has(memberKey(node) ?? '') &&
     environmentOf(node.childForFieldName('object'))?.type === 'meta_property';
-  // Whether a part may be an origin: a name the file does not bind or a
-  // parameter without a default, a member of one, a call or `new` of one whose
-  // arguments are origins too, a conditional between two of them, `&&`, `||`
-  // or `??` of two. Nothing the file writes may enter it: no string but the
-  // empty one, no binding of the file but an alias of such a part
-  // (`const env = process.env`), no `this`, no module loaded in place, and no
-  // name the file assigns a member through. `location.origin`,
-  // `process.env.HOST`, `getOrigin()`, `new URL(location.href).origin` and
-  // `location.origin.replace(/\/$/, '')` are origins by this rule;
-  // `ROOT.replace(/\/$/, '')`, `flag ? '/v1' : '/v2'`, `join(origin, 'api')`,
-  // `config.api` with `const config = { … }` and `require('config').api` are not.
+  // Whether a part is a value the text does not show that may be an origin: a STRING, since a
+  // request to a number, an object or `undefined` goes to `NaN/users` or `[object Object]/users`.
+  // That is an environment variable read (`process.env.X`, `import.meta.env.X`, `Deno.env.get('X')`),
+  // a call on a callee the file does not bind that selects a value by one string key
+  // (`config.get('api')`, `getEnv('X')`) or takes nothing (`getOrigin()`), a member of a name the
+  // file does not bind (`location.origin`, `window.location.origin`, `config.api`), `new URL(…)`
+  // of an origin, a conditional between two of them, `&&`, `||` or `??` of two. A name the file
+  // binds counts only as an alias of such a part (`const env = process.env`), and nothing the
+  // file writes may enter it: no string but the empty one, no `this`, no module loaded in place,
+  // no name the file assigns a member through.
+  // A standard global (see `STANDARD_GLOBALS`) is never one: not as a name, not called
+  // (`parseInt('X')`, `Math.random()`, `String(port)`), not read through (`JSON.stringify`,
+  // `process.env` as an object), and a member of the object that holds the globals is one unless it
+  // names a standard global (`window.parseInt`). `ROOT.replace(/\/$/, '')`, `flag ? '/v1' : '/v2'`,
+  // `join(origin, 'api')`, `config.api` with `const config = { … }` and `require('config').api` are
+  // not origins.
   const originLike = (input: Node | null | undefined, depth = 0): boolean => {
     const node = transparent(input);
     if (!node || spent(depth)) return false;
@@ -406,11 +439,14 @@ export function readUrlBasePath(
         return node.text.startsWith('import');
       case 'member_expression':
       case 'subscript_expression':
-        return originMember(node, inner);
+        return originMember(node, inner, depth);
       case 'call_expression':
         return inner(node.childForFieldName('function')) && originArguments(node, depth);
       case 'new_expression':
-        return inner(node.childForFieldName('constructor')) && originArguments(node, depth);
+        return (
+          originConstructor(node.childForFieldName('constructor'), inner) &&
+          originArguments(node, depth)
+        );
       case 'await_expression':
         return inner(node.namedChildren.find((child) => child.type !== 'comment'));
       case 'ternary_expression':
@@ -436,12 +472,42 @@ export function readUrlBasePath(
     if (text === 'require' || text === 'eval' || text.includes('\\')) return false;
     if (scope.assignsThrough(text)) return false;
     const bound = scope.binding(node);
-    if (bound === undefined) return !GLOBAL_VALUES.has(text);
+    if (bound === undefined) return !STANDARD_GLOBALS.has(text);
     if (bound === 'parameter') return true;
     return bound !== 'opaque' && inner(bound.value);
   };
+  // `URL` the file does not bind: its `origin` and `href` are the origin of its argument.
+  const originConstructor = (node: Node | null | undefined, inner: Inner): boolean => {
+    const target = transparent(node);
+    const global =
+      target?.type === 'identifier' &&
+      STANDARD_GLOBALS.get(target.text) === 'origin-constructor' &&
+      scope.binding(target) === undefined &&
+      !scope.assignsThrough(target.text);
+    return global || inner(node);
+  };
+  // What a member is read from: the object that holds the globals, whose member is a value unless it
+  // names a standard global, or an origin.
+  const originHolder = (
+    object: Node | null,
+    key: string | undefined,
+    inner: Inner,
+    depth: number,
+  ): boolean => {
+    const holder =
+      object?.type === 'identifier' &&
+      STANDARD_GLOBALS.get(object.text) === 'host' &&
+      scope.binding(object) === undefined;
+    if (!holder) return inner(object);
+    // The holder is read one level down, as any other object of a member is.
+    if (spent(depth + 1)) return false;
+    // The file writes the holder itself (`Object.assign(window, …)`): any member may be its own.
+    return (
+      !scope.assignsThrough(object?.text ?? '') && (key === undefined || !STANDARD_GLOBALS.has(key))
+    );
+  };
   // A member: an environment read by its own rule, else a member of an origin.
-  const originMember = (node: Node, inner: Inner): boolean => {
+  const originMember = (node: Node, inner: Inner, depth: number): boolean => {
     if (viteBuiltIn(node)) return false;
     const unset = unsetVariable(node);
     if (unset !== undefined) return unset;
@@ -450,7 +516,7 @@ export function readUrlBasePath(
     if (object?.type === 'identifier' && scope.assignsThrough(object.text, key)) return false;
     const index = transparent(node.childForFieldName('index'));
     const keyed = !index || index.type === 'string' || index.type === 'number' || inner(index);
-    return keyed && inner(object);
+    return keyed && originHolder(object, key, inner, depth);
   };
   // The arguments of a call on an origin. One key alone selects a value
   // (`getEnv('API_HOST')`, `Deno.env.get('API_URL')`). Otherwise each is an

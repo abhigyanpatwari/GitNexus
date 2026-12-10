@@ -2980,6 +2980,114 @@ describe('a template the scanner declines', () => {
   );
 });
 
+// A leading `${…}` is read as an origin only when its value can be a URL origin or base: a string
+// the text does not show. Node evaluates each template below; the rows that are no origin print
+// `NaN/api`, `[object Object]/api`, a number or a transformed text, and a request goes there.
+for (const [name, grammar, provider, filePath] of grammars) {
+  describe(`${name}: what a leading substitution may be an origin`, () => {
+    const { baseOf } = harness(grammar, provider, filePath);
+    const STUBS = {
+      process: { env: { API: 'http://h' } },
+      meta: { env: { VITE_API: 'http://h' } },
+      config: { get: () => 'http://h' },
+      getEnv: () => 'http://h',
+      getBase: () => 'http://h',
+      Deno: { env: { get: () => 'http://h' } },
+      Bun: { env: { API: 'http://h' } },
+      window: { location: { origin: 'http://h' }, parseInt },
+      location: { origin: 'http://h' },
+      base: 'http://h/x',
+      port: 3000,
+      x: 'h',
+    };
+    const evaluate = (expression: string): string =>
+      new Function(
+        ...Object.keys(STUBS),
+        `return \`\${${expression.replaceAll('import.meta', 'meta')}}/api\`;`,
+      )(...Object.values(STUBS)) as string;
+    const baseOfOrigin = (expression: string) =>
+      baseOf(`const API = \`\${${expression}}/api\`;\nrequest(\`\${API}/users\`);`);
+
+    it.each([
+      ['process.env.API', 'process.env.API'],
+      ["process.env['API']", "process.env['API']"],
+      ['import.meta.env.VITE_API', 'import.meta.env.VITE_API'],
+      ['an environment read of Deno', "Deno.env.get('API')"],
+      ['an environment read of Bun', 'Bun.env.API'],
+      ['a getter with one string key', "config.get('api')"],
+      ['a function of the environment with one string key', "getEnv('API_HOST')"],
+      ['a call of an unknown callee that takes nothing', 'getBase()'],
+      ['the origin of a URL', 'new URL(base).origin'],
+      ['window.location.origin', 'window.location.origin'],
+      ['location.origin', 'location.origin'],
+    ])('keeps %s as an origin', (_label, expression) => {
+      expect(evaluate(expression)).toBe('http://h/api');
+      expect(baseOfOrigin(expression)).toEqual(path('/api'));
+    });
+
+    it.each([
+      ['a parseInt call', "parseInt('API_HOST')", 'NaN/api'],
+      ['a parseFloat call', "parseFloat('API_HOST')", 'NaN/api'],
+      ['a Number call', "Number('3000')", '3000/api'],
+      ['a Boolean call', "Boolean('x')", 'true/api'],
+      ['a BigInt call', "BigInt('3')", '3/api'],
+      ['Math.random()', 'Math.random()', /^0\.\d+\/api$/],
+      ['JSON.stringify(x)', 'JSON.stringify(x)', '"h"/api'],
+      ['Object.keys(x)', 'Object.keys(x)', '0/api'],
+      ['Date.now()', 'Date.now()', /^\d+\/api$/],
+      ['new Date()', 'new Date(0).getTime()', '0/api'],
+      ['String(port)', 'String(port)', '3000/api'],
+      ['encodeURIComponent(x)', 'encodeURIComponent(x)', 'h/api'],
+      ['the process.env object', 'process.env', '[object Object]/api'],
+      ['the process object', 'process', '[object Object]/api'],
+      ['console', 'console', /^\[object .*\]\/api$/],
+      ['window', 'window', '[object Object]/api'],
+      ['undefined', 'undefined', 'undefined/api'],
+      ['NaN', 'NaN', 'NaN/api'],
+      ['Infinity', 'Infinity', 'Infinity/api'],
+      ['a standard member of window', 'window.parseInt', /^function parseInt/],
+    ])('declines %s: Node prints a value that is no origin', (_label, expression, printed) => {
+      const evaluated = evaluate(expression);
+      if (typeof printed === 'string') expect(evaluated).toBe(printed);
+      else expect(evaluated).toMatch(printed);
+      expect(baseOfOrigin(expression)).toBeUndefined();
+    });
+
+    it.each([
+      ["String('/v1')", '/v1'],
+      ["'/' + encodeURIComponent('a b')", '/a%20b'],
+      ["decodeURIComponent('%2Fv1')", '/v1'],
+      ["encodeURI('/a b')", '/a%20b'],
+      ["'/' + decodeURI('%7Ev1')", '/~v1'],
+      ["atob('L3Yx')", '/v1'],
+    ])('folds %s on a literal argument', (call, value) => {
+      expect(new Function(`return ${call};`)()).toBe(value);
+      expect(baseOf(`const API = ${call} + '/api';\nrequest(\`\${API}/users\`);`)).toEqual(
+        path(`${value}/api`),
+      );
+    });
+
+    it('does not fold a text function the file binds or calls with a throw', () => {
+      expect(() => decodeURIComponent('%')).toThrow();
+      expect(
+        baseOf(`const API = decodeURIComponent('%') + '/api';\nrequest(\`\${API}/users\`);`),
+      ).toBe(undefined);
+      expect(
+        baseOf(
+          `const String = (v) => '/other';\nconst API = String('/v1');\nrequest(\`\${API}/users\`);`,
+        ),
+      ).toBeUndefined();
+    });
+
+    it('reads the two reported shapes', () => {
+      expect(
+        baseOf("const BASE = parseInt('API_HOST');\nrequest(`${BASE}/users`);"),
+      ).toBeUndefined();
+      expect(baseOf('request(`${process.env}/users`);')).toBeUndefined();
+    });
+  });
+}
+
 // A dot segment is what a WHATWG URL parser removes: `.` and `..`, each dot written out or as
 // `%2e`, in any case. A name that starts with dots is a segment like any other.
 describe('a dot segment', () => {
