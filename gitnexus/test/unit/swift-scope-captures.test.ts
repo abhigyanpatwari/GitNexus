@@ -335,8 +335,10 @@ describe('a local that shadows an array parameter takes its own type', () => {
     ['items.forEach { items in use(items) }', 'Item'],
     ['guests.reduce(0) { n, items in use(items) }', '?'],
     ['let (items, _) = pair; use(items)', 'Guest'],
+    // `groups` was rebound by the first clause, so the parameter's type is not read.
+    ['if let groups = pools.first, let items = groups.first { use(items) }', '?'],
   ])('%s binds items to %s', (statement, type) => {
-    const source = `func f(_ items: [Item], _ guests: [Guest], _ pairs: [(Guest, Int)], _ pair: (Guest, Int), _ maybe: Guest?, _ optionals: [Guest?], _ any: Any) { ${statement} }`;
+    const source = `func f(_ items: [Item], _ guests: [Guest], _ pairs: [(Guest, Int)], _ pair: (Guest, Int), _ maybe: Guest?, _ optionals: [Guest?], _ any: Any, _ groups: [Guest], _ pools: [[Item]]) { ${statement} }`;
     const bound = bindingsFor(source, 'items').filter(([kind]) => kind === 'pattern');
     expect(bound).toEqual([['pattern', type]]);
   });

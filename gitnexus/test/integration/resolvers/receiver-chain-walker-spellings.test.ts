@@ -155,8 +155,9 @@ end
 
 /**
  * Fixture whose functions each shadow a `[Item]` parameter named `items`. swiftc
- * 6.4 runs `Guest.marker` in every function except `forSame`, `ifLetSame` and
- * `closureSame`, which iterate the parameter itself and run `Item.marker`.
+ * 6.4 runs `Guest.marker` in every function except `forSame`, `ifLetSame`,
+ * `closureSame` (they use the parameter itself) and `clauses`, `clausesGuard`
+ * (an earlier clause rebinds `groups`), which run `Item.marker`.
  */
 const SHADOWED_SOURCES = fs.readFileSync(
   new URL('../../fixtures/lang-resolution/swift-shadowed-sources/main.swift', import.meta.url),
@@ -1031,8 +1032,9 @@ try await run()
       ...['forSame', 'ifLetSame', 'closureSame'].map((source) =>
         shadowedSourceRow(source, [ITEM_MARKER]),
       ),
-      // swiftc binds `Guest` here too. The written type is not readable, so the
-      // name is unknown in the region: no edge, and above all never `Item`.
+      // swiftc binds `Guest` here too (`Item` for `clauses`, `clausesGuard`). The
+      // type is not readable, so the name is unknown in the region: no edge, and
+      // never the type of the parameter that is shadowed.
       ...[
         'forMember',
         'forCall',
@@ -1042,6 +1044,8 @@ try await run()
         'ifLetCall',
         'closureReduce',
         'tupleLetCall',
+        'clauses',
+        'clausesGuard',
         'opaqueType',
         'existentialType',
         'genericOptional',

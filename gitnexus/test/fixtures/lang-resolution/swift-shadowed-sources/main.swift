@@ -1,7 +1,8 @@
 // Every function shadows its `[Item]` parameter `items`. swiftc 6.4 binds each
 // `items` to what its own initializer or iterated expression says, so every
 // `marker()` below runs `Guest.marker` except `forSame`, `ifLetSame` and
-// `closureSame`, which iterate the parameter itself and run `Item.marker`.
+// `closureSame`, which iterate the parameter itself, and `clauses` and
+// `clausesGuard`, whose earlier clause rebinds `groups`: those run `Item.marker`.
 struct Item { func marker() { print("Item") } }
 struct Guest { func marker() { print("Guest") } }
 struct Holder { var items: [Guest] = [Guest()] }
@@ -35,6 +36,8 @@ func closureOther(_ items: [Item], _ guests: [Guest]) { guests.forEach { items i
 func closureReduce(_ items: [Item], _ guests: [Guest]) { _ = guests.reduce(0) { n, items in items.marker(); return n } }
 func tupleLetOther(_ items: [Item], _ t: (Guest, Int)) { let (items, _) = t; items.marker() }
 func tupleLetCall(_ items: [Item]) { let (items, _) = (Guest(), 1); items.marker() }
+func clauses(_ groups: [Guest], _ items: [Item], _ pools: [[Item]]) { if let groups = pools.first, let items = groups.first { items.marker() } }
+func clausesGuard(_ groups: [Guest], _ items: [Item], _ pools: [[Item]]) { guard let groups = pools.first, let items = groups.first else { return }; items.marker() }
 
 // Annotation shapes the scope query does not type (thread: tuple, function,
 // opaque, existential, dictionary sugar, parenthesised array).
@@ -55,7 +58,7 @@ forCase([], [Guest()]); forCall([]); forLiteral([]); forLocal([]); forUntypedLoc
 whileLet([]); ifLetSame([Item()]); ifLetOther([], [Guest()]); ifLetCall([]); guardLetOther([], [Guest()])
 ifCase([], Guest()); switchOther([], Guest()); switchCast([], Guest()); catchPayload([])
 closureSame([Item()]); closureOther([], [Guest()]); closureReduce([], [Guest()])
-tupleLetOther([], (Guest(), 1)); tupleLetCall([])
+tupleLetOther([], (Guest(), 1)); tupleLetCall([]); clauses([], [], [[Item()]]); clausesGuard([], [], [[Item()]])
 parenArray([], [Guest()]); tupleDecl([]); dictSugar([]); tupleType([], (Guest(), 1)); functionType([], { Guest() })
 opaqueType([], Guest()); existentialType([], Guest())
 genericArray([], [Guest()]); genericDictionary([], ["a": Guest()]); genericOptional([], Guest())

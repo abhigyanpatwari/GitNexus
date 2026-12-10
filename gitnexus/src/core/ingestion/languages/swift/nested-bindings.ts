@@ -151,6 +151,23 @@ function shadowOf(owner: SyntaxNode, body: SyntaxNode, name: string): SyntaxNode
   return undefined;
 }
 
+/** An earlier clause of the same `if`/`guard`/`while` header binds `name`, so the
+ * parameter of that name is not the one the later clause reads. */
+function boundEarlier(owner: SyntaxNode, identifier: SyntaxNode, name: string): boolean {
+  return (
+    CONDITIONAL_BINDERS.has(owner.type) &&
+    owner
+      .descendantsOfType('simple_identifier')
+      .some(
+        (id) =>
+          id.startIndex < identifier.startIndex &&
+          id.text === name &&
+          declaredName(id) &&
+          boundRegion(id)?.id === owner.id,
+      )
+  );
+}
+
 interface BindingScope {
   readonly body: SyntaxNode;
   readonly parameters: readonly ParameterInfo[];
@@ -210,7 +227,7 @@ function bindingValue(
   // Otherwise the variable takes the type of the expression it is matched
   // against: the same-named parameter only when that is the expression.
   const derived = derivedPatternType(owner, identifier, (name) =>
-    writtenTypeOf(name, owner, scope),
+    boundEarlier(owner, identifier, name) ? undefined : writtenTypeOf(name, owner, scope),
   );
   return { tag: '@type-binding.pattern', type: derived ?? '?' };
 }

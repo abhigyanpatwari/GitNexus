@@ -41,14 +41,13 @@ function contains(node: SyntaxNode, inner: SyntaxNode): boolean {
 }
 
 /** The comma-separated parts of a parenthesised type, or undefined when it is not one. */
-export function tupleParts(type: string): string[] | undefined {
+function tupleParts(type: string): string[] | undefined {
   const text = type.trim();
   if (!text.startsWith('(') || !text.endsWith(')')) return undefined;
   const parts: string[] = [];
   let depth = 0;
   let start = 1;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
+  for (const [i, ch] of text.split('').entries()) {
     if (ch === '(' || ch === '[' || ch === '<') depth++;
     else if (ch === ')' || ch === ']' || (ch === '>' && text[i - 1] !== '-')) depth--;
     if (depth === 0 && i < text.length - 1) return undefined; // `(A) -> (B)` is no tuple
@@ -62,13 +61,14 @@ export function tupleParts(type: string): string[] | undefined {
 }
 
 /** `([User])` is `[User]`; a real tuple or anything else is kept as written. */
-export function unparenthesize(type: string): string {
+function unparenthesize(type: string): string {
   const parts = tupleParts(type);
   return parts?.length === 1 ? unparenthesize(parts[0]) : type.trim();
 }
 
 function enumPayload(root: SyntaxNode, enumType: string, caseName: string): string[] | undefined {
-  const name = unwrapOptional(enumType).split('.').at(-1);
+  const qualified = unwrapOptional(enumType);
+  const name = qualified.slice(qualified.lastIndexOf('.') + 1);
   for (const declaration of root.descendantsOfType('class_declaration')) {
     if (declaration.childForFieldName('name')?.text !== name) continue;
     for (const entry of declaration.descendantsOfType('enum_entry')) {
