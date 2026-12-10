@@ -55,7 +55,9 @@ export function memberKeyName(key: Parser.SyntaxNode): string {
   return javaIdentifier(text.replace(/=\s*$/, '').trim());
 }
 
-const DECLARATION_KEYWORDS = new Set(['class', 'interface', '@interface', 'enum', 'record']);
+/** The keyword token of a type declaration (`class`, `interface`, `enum`, `record`, or the one-token annotation form). */
+const isDeclarationKeyword = (type: string): boolean =>
+  /^@?(class|interface|enum|record)$/.test(type);
 
 /**
  * Whether the header of a declaration (its name, type parameters and supertypes, not its modifiers
@@ -71,7 +73,7 @@ export function headerHasError(declaration: Parser.SyntaxNode): boolean {
 
 /** The source text of a declaration between its keyword and its body, unicode escapes translated. */
 function headerText(declaration: Parser.SyntaxNode): string {
-  const keyword = declaration.children.find((child) => DECLARATION_KEYWORDS.has(child.type));
+  const keyword = declaration.children.find((child) => isDeclarationKeyword(child.type));
   const body = declaration.childForFieldName('body');
   if (!keyword || !body) return '';
   const start = keyword.endIndex - declaration.startIndex;
