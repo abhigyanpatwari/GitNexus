@@ -463,6 +463,10 @@
     "captureGroups": 11,
     "digest": "133a8a1186742b19b7408703262fed82ebdf2aa48b9728ae78aa3b26b5b06428"
   },
+  "swift-shadowed-sources/main.swift": {
+    "captureGroups": 471,
+    "digest": "603b5ae68009beddc8129424876dc35ab94972db9be8f8e8f41b243e75df7e6f"
+  },
   "swift-xcode-targets/App/AppMain.swift": {
     "captureGroups": 8,
     "digest": "31be46b8eefb24ae279b136de3a3d90303a06a3adcb6dc748b515cf176fade38"
