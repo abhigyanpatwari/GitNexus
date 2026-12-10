@@ -683,6 +683,38 @@ test('the pipeline result keeps its deferred phase updates after the free-call b
   assert.notEqual(pipeline.processResult, undefined);
 });
 
+test('a pinned raising site names its exception class and an external site names none', () => {
+  const ref = runReport(
+    'def run():\n    try: missing()\n    except NameError: pass\n    print(1)',
+    'from sample import run; run()',
+  );
+  const raising = ref.observations.find((site) => site.status === 'raises');
+  const external = ref.observations.find((site) => site.status === 'external');
+  const pin = (site, extra = {}) => ({
+    file: site.file,
+    start: site.start,
+    end: site.end,
+    status: site.status,
+    ...extra,
+  });
+  const check = (negativeSites) => {
+    const config = { negativeSites };
+    checkEdges(ref, [], [], config);
+    verifyDriverCoverage(ref, config);
+  };
+  check([pin(raising, { exception: 'NameError' }), pin(external)]);
+  assert.throws(() => check([pin(raising), pin(external)]), /needs an exception class/);
+  assert.throws(
+    () =>
+      check([pin(raising, { exception: 'NameError' }), pin(external, { exception: 'NameError' })]),
+    /external site names no exception/,
+  );
+  assert.throws(
+    () => check([pin(raising, { exception: 'TypeError' }), pin(external)]),
+    /did not observe/,
+  );
+});
+
 test('rejects duplicate fixture registrations before one driver can overwrite another', () => {
   const dir = writeFixture('def shared(): return 42\ndef run(): return shared()');
   const entry = 'from sample import run; assert run() == 42';

@@ -216,11 +216,15 @@ function expectedSites(reference, config) {
 function verifyNegativeSites(reference, config) {
   for (const negative of config.negativeSites ?? []) {
     assert.ok(negativeStatuses.has(negative.status), `Invalid negative status ${negative.status}`);
+    // The exception class is part of a pin, so coverage and observation agree on one key.
+    assert.ok(
+      negative.status === 'raises' ? negative.exception : negative.exception === undefined,
+      negative.status === 'raises'
+        ? `A raising site needs an exception class at ${display(negative)}`
+        : `An external site names no exception at ${display(negative)}`,
+    );
     const found = reference.observations.some(
-      (observed) =>
-        siteKey(observed) === siteKey(negative) &&
-        observed.status === negative.status &&
-        (!negative.exception || observed.exception === negative.exception),
+      (observed) => negativeKey(observed) === negativeKey(negative),
     );
     assert.ok(
       found,
