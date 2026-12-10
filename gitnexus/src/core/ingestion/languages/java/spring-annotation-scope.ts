@@ -9,15 +9,29 @@ export const namedTypes = new Set([
   'annotation_type_declaration',
 ]);
 
-/** Adds the simple names of the types written at or below `node` to `out`. */
-export function collectTypeNames(node: Parser.SyntaxNode, out: string[]): void {
+/** The segments a type is written with: `a.Outer<X>.Inner` is `['a', 'Outer', 'Inner']`. */
+function typePath(node: Parser.SyntaxNode): string[] {
+  if (node.type === 'type_identifier') return [node.text];
+  if (node.type !== 'scoped_type_identifier' && node.type !== 'generic_type') return [];
+  return node.namedChildren.flatMap(typePath);
+}
+
+/** Adds the written path of each type at or below `node` to `out`. */
+function collectTypePaths(node: Parser.SyntaxNode, out: string[][]): void {
   // `Handler<Api>` implements Handler; the type arguments name no implemented interface.
   if (node.type === 'type_arguments') return;
   if (node.type === 'type_identifier' || node.type === 'scoped_type_identifier') {
-    out.push(node.text.slice(node.text.lastIndexOf('.') + 1));
+    out.push(typePath(node));
     return;
   }
-  for (const child of node.namedChildren) collectTypeNames(child, out);
+  for (const child of node.namedChildren) collectTypePaths(child, out);
+}
+
+/** Adds the simple names of the types written at or below `node` to `out`. */
+export function collectTypeNames(node: Parser.SyntaxNode, out: string[]): void {
+  const paths: string[][] = [];
+  collectTypePaths(node, paths);
+  for (const path of paths) out.push(path.at(-1) ?? '');
 }
 
 /**
@@ -117,6 +131,11 @@ const isPrivate = (member: Parser.SyntaxNode): boolean =>
     (modifier) => modifier.type === 'private',
   );
 
+const bodyMembers = (body: Parser.SyntaxNode): Parser.SyntaxNode[] =>
+  body.namedChildren.flatMap((child) =>
+    child.type === 'enum_body_declarations' ? child.namedChildren : [child],
+  );
+
 /** The member types of a type body that `declares` accepts, without a private one when `inherited`. */
 function bodyDeclares(
   body: Parser.SyntaxNode,
@@ -124,10 +143,9 @@ function bodyDeclares(
   inherited: boolean,
   declares: Declares,
 ): boolean {
-  const members = body.namedChildren.flatMap((child) =>
-    child.type === 'enum_body_declarations' ? child.namedChildren : [child],
+  return bodyMembers(body).some(
+    (member) => declares(member, name) && !(inherited && isPrivate(member)),
   );
-  return members.some((member) => declares(member, name) && !(inherited && isPrivate(member)));
 }
 
 function typeDeclarationsByName(root: Parser.SyntaxNode): Map<string, Parser.SyntaxNode[]> {
@@ -139,11 +157,11 @@ function typeDeclarationsByName(root: Parser.SyntaxNode): Map<string, Parser.Syn
   return byName;
 }
 
-/** Simple names of the superclass and superinterfaces a type declares. */
-function supertypeNames(type: Parser.SyntaxNode): string[] {
-  const out: string[] = [];
+/** The written paths of the superclass and superinterfaces a type declares. */
+function supertypePaths(type: Parser.SyntaxNode): string[][] {
+  const out: string[][] = [];
   for (const child of type.namedChildren) {
-    if (SUPERTYPE_CLAUSES.has(child.type)) collectTypeNames(child, out);
+    if (SUPERTYPE_CLAUSES.has(child.type)) collectTypePaths(child, out);
   }
   return out;
 }
@@ -275,14 +293,49 @@ class AnnotationScope {
     seen.add(type.id);
     const body = type.childForFieldName('body');
     if (body && bodyDeclares(body, name, inherited, lookup.declares)) return true;
-    const supertypes = supertypeNames(type);
+    const supertypes = supertypePaths(type);
     if (supertypes.length === 0) return false;
-    this.typesByName ??= typeDeclarationsByName(this.root);
-    const byName = this.typesByName;
-    return supertypes.some((supertype) =>
-      (byName.get(supertype) ?? []).some((declared) =>
+    return supertypes.some((path) =>
+      this.typesNamed(path, new Set()).some((declared) =>
         this.hasMember(declared, name, seen, lookup, true),
       ),
     );
+  }
+
+  /**
+   * The types of the file that a written type path names. A simple name is any type of the file
+   * with that name; a qualified one is the member type of what its qualifier names, so
+   * `other.Base` names a type of another package, which has no declaration here, and not a
+   * file-local `Base`.
+   */
+  private typesNamed(path: string[], seen: Set<number>): Parser.SyntaxNode[] {
+    this.typesByName ??= typeDeclarationsByName(this.root);
+    const [first, ...rest] = path;
+    let found = this.typesByName.get(first) ?? [];
+    for (const name of rest)
+      found = found.flatMap((type) => this.memberTypesNamed(type, name, seen));
+    return found;
+  }
+
+  /** The member types called `name` that a type declares or inherits from a supertype of the file. */
+  private memberTypesNamed(
+    type: Parser.SyntaxNode,
+    name: string,
+    seen: Set<number>,
+  ): Parser.SyntaxNode[] {
+    if (seen.has(type.id)) return [];
+    seen.add(type.id);
+    const body = type.childForFieldName('body');
+    const declared = body
+      ? bodyMembers(body).filter((member) => declaresType(member, name) && !isPrivate(member))
+      : [];
+    const inherited = supertypePaths(type).flatMap((path) =>
+      this.typesNamed(path, seen).flatMap((supertype) =>
+        this.memberTypesNamed(supertype, name, seen),
+      ),
+    );
+    // Only a type on the way down is `seen`, so a type reached by two paths is read by both.
+    seen.delete(type.id);
+    return [...declared, ...inherited];
   }
 }

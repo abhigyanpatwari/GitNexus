@@ -281,6 +281,50 @@ const SPELLINGS: Spelling[] = [
     binds: () => 'other',
   },
   {
+    // `other.Base` names a type of another package, which has no `GetMapping` member: the
+    // file-local `Base` is not its supertype.
+    label: 'a type of the file named like a superclass qualified by another package',
+    imports: single,
+    before: (kind) => `class Base { ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer extends other.Base {', probe: 'Outer$' },
+    binds: () => 'spring',
+  },
+  {
+    label: 'a type of the file named like a superinterface qualified by another package',
+    imports: single,
+    before: (kind) => `interface Iface { ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer implements other.Iface {', probe: 'Outer$' },
+    binds: () => 'spring',
+  },
+  {
+    label: 'a type of the file named like a superclass qualified by an enclosing type of the file',
+    imports: single,
+    before: (kind) =>
+      `class Base { ${localType(kind.name)} } class Holder { static class Base { } }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer extends Holder.Base {', probe: 'Outer$' },
+    binds: () => 'spring',
+  },
+  {
+    label: 'a type inherited through a superclass qualified by a type of the file',
+    imports: single,
+    before: (kind) => `class Holder { static class Inner { ${localType(kind.name)} } }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer extends Holder.Inner {', probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
+    label: 'a type inherited through a superclass qualified by a type that inherits its member',
+    imports: single,
+    before: (kind) =>
+      `class Base { static class Inner { ${localType(kind.name)} } } class Holder extends Base { }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer extends Holder.Inner {', probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
     label: 'a top-level type of the file beside the on-demand import',
     imports: (kind) => `import ${kind.pkg}.*;`,
     before: (kind) => localType(kind.name),
