@@ -282,9 +282,10 @@ export function snapshotDependencies(file: ParsedFile): string[] | undefined {
   const sites = file.referenceSites.filter((site) => site.name === 'require');
   const scopes = sites.length > 0 ? buildScopeTree(file.scopes) : undefined;
   for (const site of sites) {
-    const owner =
-      scopes && lookupLexicalName(site.lookupScope ?? site.inScope, 'require', { scopes });
-    if (owner && owner.status !== 'absent') continue;
+    const status = scopes
+      ? lookupLexicalName(site.lookupScope ?? site.inScope, 'require', { scopes }).status
+      : 'absent';
+    if (status !== 'absent') continue;
     if (
       site.kind === 'read' ||
       (site.kind === 'call' && !starts.has(`${site.atRange.startLine}:${site.atRange.startCol}`))

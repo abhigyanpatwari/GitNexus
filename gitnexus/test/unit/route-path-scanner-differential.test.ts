@@ -53,7 +53,7 @@ const SHAPES: readonly Shape[] = [
   (e) => `(() => { try { throw ${e()} } catch (x) { return x } })()`,
   (e) => `(function* () { yield ${e()} })().next().value`,
   (e) => `(async () => { await ${e()} })()`,
-  (e) => `(() => { let n = 1; return n++ / 2 })()`,
+  () => '(() => { let n = 1; return n++ / 2 })()',
   (e) => `(() => { let n = 1; return n-- / 2 + ${e()} })()`,
   (e) => `a.in / 2 + ${e()}`,
   (e) => `[${e()}][0]`,
@@ -102,6 +102,16 @@ function generator(seed: number): { next: (bound: number) => number; pick: Pick 
 const parser = new Parser();
 parser.setLanguage(JavaScript);
 
+/** The first substitution of the tree in source order. */
+function firstSubstitution(node: Parser.SyntaxNode): Parser.SyntaxNode | undefined {
+  if (node.type === 'template_substitution') return node;
+  for (const child of node.children) {
+    const found = firstSubstitution(child);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 /** Index, in `body`, of the `}` that closes its first substitution, or null when it is not valid JavaScript. */
 function grammarEnd(body: string): number | null {
   const source = '`' + body + '`';
@@ -112,13 +122,8 @@ function grammarEnd(body: string): number | null {
   }
   const tree = parser.parse(source);
   if (tree.rootNode.hasError) return null;
-  const pending = [tree.rootNode];
-  while (pending.length > 0) {
-    const node = pending.pop()!;
-    if (node.type === 'template_substitution') return node.endIndex - 2;
-    pending.push(...[...node.children].reverse());
-  }
-  return null;
+  const substitution = firstSubstitution(tree.rootNode);
+  return substitution ? substitution.endIndex - 2 : null;
 }
 
 describe('the template scanner against the JavaScript grammar', () => {
