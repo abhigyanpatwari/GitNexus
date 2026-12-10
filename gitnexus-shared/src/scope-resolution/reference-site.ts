@@ -178,6 +178,10 @@ export interface ReferenceSite {
     readonly mode?: string;
     /** The source expression is invalid in its evaluation context. */
     readonly invalidReason?: string;
+    /** Values of distinct expression arms that must each convert to a candidate parameter. */
+    readonly constantBranches?: readonly [string, string];
+    /** The operand borrows storage whose lifetime ends in the caller. */
+    readonly stackAllocated?: true;
     /** Signed base-ten integer, kept as text across the parse cache. */
     readonly constantValue?: string;
     /** A contextual type name that must denote a builtin for the captured conversion to hold. */

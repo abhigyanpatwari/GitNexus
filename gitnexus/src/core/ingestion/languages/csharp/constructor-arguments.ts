@@ -13,6 +13,9 @@ interface ExpressionType {
   type: string;
   sourceCall?: SourcePosition;
   constantValue?: string;
+  booleanConstant?: boolean | null;
+  constantBranches?: NonNullable<ReferenceSite['argumentDetails']>[number]['constantBranches'];
+  stackAllocated?: true;
   invalidReason?: string;
   requiredBuiltin?: string;
   conversion?: NonNullable<ReferenceSite['argumentDetails']>[number]['conversion'];
@@ -128,7 +131,7 @@ const integralBits = new Map([
 const signedTypes = new Set(['sbyte', 'short', 'int', 'long', 'nint']);
 const realTypes = new Set(['float', 'double', 'decimal']);
 
-function integralCast(target: string, value: ExpressionType): ExpressionType {
+function integralCast(target: string, value: ExpressionType, wrap = false): ExpressionType {
   const bits = integralBits.get(target);
   if (!bits || !integralBits.has(value.type)) return unknown;
   if (value.constantValue === undefined) {
@@ -139,10 +142,13 @@ function integralCast(target: string, value: ExpressionType): ExpressionType {
   const narrowed = signedTypes.has(target)
     ? BigInt.asIntN(bits, integer)
     : BigInt.asUintN(bits, integer);
-  return narrowed === integer ? { type: target, constantValue: value.constantValue } : unknown;
+  return wrap || narrowed === integer
+    ? { type: target, constantValue: narrowed.toString() }
+    : unknown;
 }
 
 function declaredConstant(target: string, value: ExpressionType): ExpressionType {
+  if (target === 'bool') return { type: target, booleanConstant: value.booleanConstant ?? null };
   if (realTypes.has(target) && value.constantValue === '0') {
     return value.type === target || hasImplicitNumericConversion(value.type, target)
       ? { type: target, constantValue: '0' }
@@ -537,6 +543,111 @@ export function namedTupleConstruction(call: SyntaxNode) {
   return { whole: right.parent, type: type.text + '<' + tuple.text + '>', args };
 }
 
+const branchTokens = new Set([
+  'integer_literal',
+  'real_literal',
+  'prefix_unary_expression',
+  'boolean_literal',
+  'character_literal',
+  'string_literal',
+  'verbatim_string_literal',
+  'raw_string_literal',
+  'default_expression',
+  'checked_expression',
+]);
+
+function unreadableBranchVariable(declaration: SyntaxNode): boolean {
+  if (declaration.type === 'parameter') return modifier(declaration, 'out');
+  return (
+    declaration.type === 'variable_declarator' &&
+    declaration.parent?.parent?.type !== 'field_declaration' &&
+    !variableInitializer(declaration)
+  );
+}
+
+function sameBranchType(left: ExpressionType, right: ExpressionType): boolean {
+  return Boolean(
+    left.type &&
+    left.type === right.type &&
+    left.type !== 'default' &&
+    left.type !== 'null' &&
+    !left.requiredBuiltin &&
+    !right.requiredBuiltin &&
+    !left.constantBranches &&
+    !right.constantBranches,
+  );
+}
+
+function constantArm(node: SyntaxNode, value: ExpressionType): boolean {
+  return (
+    value.constantValue !== undefined ||
+    typeof value.booleanConstant === 'boolean' ||
+    node.type === 'real_literal'
+  );
+}
+
+function switchArmType(left: ExpressionType, right: ExpressionType): ExpressionType {
+  if (left.constantValue === undefined || right.constantValue === undefined)
+    return { type: left.type };
+  return {
+    type: left.type,
+    constantBranches: [left.constantValue, right.constantValue],
+  };
+}
+
+const booleanPatterns = new Set(['true', 'false', '_']);
+
+function booleanArm(arm: SyntaxNode) {
+  if (arm.type !== 'switch_expression_arm') return undefined;
+  const [pattern, value, ...more] = arm.namedChildren.filter((part) => part.type !== 'comment');
+  if (!pattern || !value || more.length || !booleanPatterns.has(pattern.text)) return undefined;
+  return { pattern: pattern.text, value };
+}
+
+const stackElements = new Set([
+  'bool',
+  'char',
+  'byte',
+  'sbyte',
+  'short',
+  'ushort',
+  'int',
+  'uint',
+  'long',
+  'ulong',
+  'float',
+  'double',
+  'decimal',
+]);
+const restrictedStackScopes = new Set([
+  'unsafe_statement',
+  'fixed_statement',
+  'catch_clause',
+  'finally_clause',
+  'lambda_expression',
+  'anonymous_method_expression',
+  'yield_statement',
+]);
+
+function directStackArgument(node: SyntaxNode): boolean {
+  const list = node.parent?.parent;
+  if (
+    list?.parent?.type !== 'object_creation_expression' ||
+    list.namedChildren.filter((part) => part.type === 'argument').length !== 1 ||
+    node.namedChildren.some((part) => part.type === 'initializer_expression')
+  )
+    return false;
+  for (let scope: SyntaxNode | null = list.parent; scope; scope = scope.parent) {
+    if (
+      restrictedStackScopes.has(scope.type) ||
+      modifier(scope, 'unsafe') ||
+      modifier(scope, 'async')
+    )
+      return false;
+  }
+  return true;
+}
+
 /** Source-local evidence for a constructor argument. Unnameable expressions and
  * bindings that shadow an outer declaration keep their unknown type. */
 export class CsharpConstructorArguments {
@@ -558,6 +669,9 @@ export class CsharpConstructorArguments {
       details: {
         ...(name && { name: canonicalName(name.text) }),
         ...(mode && { mode }),
+        ...(legalMode &&
+          evidence.constantBranches && { constantBranches: evidence.constantBranches }),
+        ...(legalMode && evidence.stackAllocated && { stackAllocated: true as const }),
         ...(evidence.constantValue !== undefined && { constantValue: evidence.constantValue }),
         ...(evidence.lookup && !mode && { lookup: evidence.lookup }),
         ...(legalMode && evidence.conversion && { conversion: evidence.conversion }),
@@ -756,6 +870,7 @@ export class CsharpConstructorArguments {
     return {
       type: inferred.type,
       constantValue: constant ? inferred.constantValue : undefined,
+      booleanConstant: constant ? inferred.booleanConstant : undefined,
       requiredBuiltin: initializer.requiredBuiltin,
       conversion: inferred.conversion,
       sourceCall: inferred.sourceCall,
@@ -769,6 +884,16 @@ export class CsharpConstructorArguments {
     switch (node.type) {
       case 'identifier':
         return this.binding(node, canonicalName(node.text), depth);
+      case 'boolean_literal':
+        return { type: 'bool', booleanConstant: node.text === 'true' };
+      case 'checked_expression':
+        return this.checked(node, depth);
+      case 'conditional_expression':
+        return this.conditional(node, depth);
+      case 'switch_expression':
+        return this.booleanSwitch(node, depth);
+      case 'stackalloc_expression':
+        return this.stackAllocation(node, depth);
       case 'integer_literal':
         return integerLiteralType(node.text);
       case 'prefix_unary_expression':
@@ -799,6 +924,7 @@ export class CsharpConstructorArguments {
         return {
           type: type || 'default',
           ...(isCsharpNumericType(type) && { constantValue: '0' }),
+          ...(type === 'bool' && { booleanConstant: false }),
         };
       }
       case 'array_creation_expression':
@@ -840,6 +966,98 @@ export class CsharpConstructorArguments {
         steps: [...(original?.steps ?? []), { target, ...(conditional && { conditional: true }) }],
       },
     };
+  }
+
+  private branchValue(node: SyntaxNode, depth: number): ExpressionType {
+    if (depth > 12 || node.hasError) return unknown;
+    if (node.type === 'parenthesized_expression') {
+      const inside = lastExpression(node);
+      return inside ? this.branchValue(inside, depth + 1) : unknown;
+    }
+    if (node.type === 'identifier') {
+      const declaration = this.lookup(node, canonicalName(node.text))?.declaration;
+      if (!declaration || unreadableBranchVariable(declaration)) return unknown;
+    } else if (node.type === 'cast_expression') {
+      const source = node.childForFieldName('value');
+      if (!source || !this.branchValue(source, depth + 1).type) return unknown;
+    } else if (!branchTokens.has(node.type)) {
+      return unknown;
+    }
+    return this.expression(node, depth + 1);
+  }
+
+  private checked(node: SyntaxNode, depth: number): ExpressionType {
+    const inner = lastExpression(node);
+    if (!inner) return unknown;
+    if (node.firstChild?.type === 'unchecked' && inner.type === 'cast_expression') {
+      const target = spelling(inner.childForFieldName('type'));
+      const operand = inner.childForFieldName('value');
+      if (operand && integralBits.has(target) && isCsharpReservedTypeKeyword(target)) {
+        const source = this.branchValue(operand, depth + 1);
+        if (source.constantValue !== undefined && !source.requiredBuiltin) {
+          return integralCast(target, source, true);
+        }
+      }
+    }
+    const value = this.branchValue(inner, depth + 1);
+    // Checked user-defined conversions can select a different operator.
+    return value.type || value.invalidReason ? value : unknown;
+  }
+
+  private conditional(node: SyntaxNode, depth: number): ExpressionType {
+    const condition = node.childForFieldName('condition');
+    const yes = node.childForFieldName('consequence');
+    const no = node.childForFieldName('alternative');
+    if (!condition || !yes || !no) return unknown;
+    const test = this.branchValue(condition, depth + 1);
+    if (test.type !== 'bool' || test.booleanConstant === null) return unknown;
+    const left = this.branchValue(yes, depth + 1);
+    const right = this.branchValue(no, depth + 1);
+    if (!sameBranchType(left, right)) return unknown;
+    if (test.booleanConstant !== undefined && constantArm(yes, left) && constantArm(no, right)) {
+      const chosen = test.booleanConstant ? left : right;
+      return {
+        type: chosen.type,
+        constantValue: chosen.constantValue,
+        booleanConstant: chosen.booleanConstant,
+      };
+    }
+    return { type: left.type };
+  }
+
+  private booleanSwitch(node: SyntaxNode, depth: number): ExpressionType {
+    const [input, first, second, ...extra] = node.namedChildren.filter(
+      (child) => child.type !== 'comment',
+    );
+    if (
+      extra.length ||
+      !input ||
+      !first ||
+      !second ||
+      this.branchValue(input, depth + 1).type !== 'bool'
+    )
+      return unknown;
+    const left = booleanArm(first);
+    const right = booleanArm(second);
+    if (!left || !right || left.pattern === '_' || left.pattern === right.pattern) return unknown;
+    const yes = this.branchValue(left.value, depth + 1);
+    const no = this.branchValue(right.value, depth + 1);
+    return sameBranchType(yes, no) ? switchArmType(yes, no) : unknown;
+  }
+
+  private stackAllocation(node: SyntaxNode, depth: number): ExpressionType {
+    if (!directStackArgument(node)) return unknown;
+    const array = node.childForFieldName('type');
+    const element = spelling(array?.childForFieldName('type') ?? null);
+    const rank = array?.childForFieldName('rank');
+    const count = rank?.namedChildren.filter((part) => part.type !== 'comment');
+    if (!stackElements.has(element) || count?.length !== 1 || rank?.text.includes(','))
+      return unknown;
+    const size = this.expression(count[0], depth + 1);
+    if (size.type !== 'int' || size.constantValue === undefined) return unknown;
+    if (BigInt(size.constantValue) < 0n)
+      return { type: '', invalidReason: 'negative stack allocation size' };
+    return { type: `global::System.Span<${element}>`, stackAllocated: true };
   }
 
   private implicitArray(node: SyntaxNode, depth: number): ExpressionType {

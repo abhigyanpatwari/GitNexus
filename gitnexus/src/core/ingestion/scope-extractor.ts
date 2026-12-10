@@ -1789,6 +1789,15 @@ function validArgumentConversion(value: unknown): boolean {
   );
 }
 
+function validConstantBranches(value: unknown): boolean {
+  if (value === undefined) return true;
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    value.every((v) => typeof v === 'string' && /^-?\d+$/u.test(v))
+  );
+}
+
 function parseArgumentDetails(
   cap: Capture | undefined,
   count: number | undefined,
@@ -1803,6 +1812,8 @@ function parseArgumentDetails(
       (item.name === undefined || typeof item.name === 'string') &&
       (item.mode === undefined || typeof item.mode === 'string') &&
       (item.invalidReason === undefined || typeof item.invalidReason === 'string') &&
+      (item.stackAllocated === undefined || item.stackAllocated === true) &&
+      validConstantBranches(item.constantBranches) &&
       (item.requiredBuiltin === undefined || typeof item.requiredBuiltin === 'string') &&
       validArgumentConversion(item.conversion) &&
       (item.lookup === undefined ||

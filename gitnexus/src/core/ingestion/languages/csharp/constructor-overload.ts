@@ -30,6 +30,9 @@ interface Argument {
   readonly mode?: string;
   readonly name?: string;
   readonly constant?: string | null;
+  readonly constantBranches?: NonNullable<
+    ConstructorCallSite['site']['argumentDetails']
+  >[number]['constantBranches'];
 }
 interface Formal {
   readonly type: Operand;
@@ -53,7 +56,15 @@ function argumentConversion(arg: Argument, formal: Formal, conversions: Conversi
     if (!arg.type.identity || !formal.type.identity) return 'unknown';
     return arg.type.identity === formal.type.identity ? 'applicable' : 'inapplicable';
   }
-  return implicitConversion(arg.type, formal.type, conversions, arg.constant);
+  const direct = implicitConversion(arg.type, formal.type, conversions, arg.constant);
+  if (!arg.constantBranches || direct !== 'inapplicable') return direct;
+  const matches = new Set(
+    arg.constantBranches.map((value) =>
+      implicitConversion(arg.type, formal.type, conversions, value),
+    ),
+  );
+  if (matches.has('inapplicable')) return 'inapplicable';
+  return matches.has('unknown') ? 'unknown' : 'applicable';
 }
 
 function variadic(def: SymbolDefinition): boolean {
@@ -287,6 +298,7 @@ function callArguments(call: ConstructorCallSite, context: ConversionContext): A
     return {
       ...argument,
       mode: details?.mode,
+      constantBranches: details?.constantBranches,
       name: details?.name,
       constant: conversion ? undefined : constant,
     };
@@ -412,6 +424,12 @@ export function selectImportedConstructor(
   const args = callArguments(call, conversions);
   const invalidConversion = args.find((arg) => arg.invalidReason)?.invalidReason;
   if (invalidConversion) return constructorRefusal(invalidConversion, candidates);
+  if (
+    call.site.argumentDetails?.some((details) => details.stackAllocated) &&
+    (!args[0]?.type.collection ||
+      parts.some((part) => part.valueNamespaceRestrictions?.includes('ref')))
+  )
+    return constructorRefusal('unknown argument type', candidates, 'unknown');
   if (args.length !== arity || args.some((arg) => arg.type.category === 'unknown')) {
     return constructorRefusal('unknown argument type', candidates, 'unknown');
   }
