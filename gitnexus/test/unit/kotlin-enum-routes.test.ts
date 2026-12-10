@@ -11,7 +11,7 @@
 import { describe, expect, it } from 'vitest';
 import Parser from 'tree-sitter';
 import { requireVendoredGrammar } from '../../src/core/tree-sitter/vendored-grammars.js';
-import { extractKotlinSpringRoutes } from '../../src/core/ingestion/route-extractors/kotlin-spring.js';
+import { kotlinProvider } from '../../src/core/ingestion/languages/kotlin.js';
 import { KOTLIN_HTTP_PLUGIN } from '../../src/core/group/extractors/http-patterns/kotlin.js';
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import { runProjectScan } from '../helpers/run-project-scan.js';
@@ -41,7 +41,7 @@ const groupRoutes = (source: string): string[] =>
     .sort(compareCodeUnits);
 
 const ingestionRoutes = (source: string): string[] =>
-  extractKotlinSpringRoutes(parser.parse(source), 'C.kt')
+  (kotlinProvider.extractDecoratorRoutes?.(parser.parse(source), 'C.kt', 0) ?? [])
     .map((route) => `${route.httpMethod} ${route.prefix ?? ''}${route.routePath}`)
     .sort(compareCodeUnits);
 
