@@ -76,10 +76,16 @@ function instanceCallPaths(
  * (`/ab+cd`, `/:id?`), written as a constant or as a literal, so the chain goes on only when the
  * manifest shows Express 4, whichever way the path is written. A plain, absent or unknown path
  * (`/v{1}`, `/:índice`) does not throw and does not end the chain. Hono accepts every path it can read.
+ * A path read before its declaration has run (`throws`) ends the chain for every framework.
  */
 function chainContinues(paths: FrameworkPaths | null, allocation: FrameworkAllocation): boolean {
-  if (!paths || Array.isArray(paths) || allocation.kind === 'hono') return true;
-  return paths.express === 'unknown' || allocation.optionalParameters === true;
+  if (!paths || Array.isArray(paths)) return true;
+  if (paths.express === 'throws') return false;
+  return (
+    allocation.kind === 'hono' ||
+    paths.express === 'unknown' ||
+    allocation.optionalParameters === true
+  );
 }
 
 type ExportResult = { found: boolean; value?: Value };
