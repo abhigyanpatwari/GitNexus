@@ -9,6 +9,7 @@ import {
   useFixture,
   writeFixtureRepo,
 } from '../support/fixtures.js';
+import { assertMethodDeclaration } from '../support/method-declaration.js';
 import { ordered } from '../support/ordered.mjs';
 
 // ---------------------------------------------------------------------------
@@ -162,7 +163,27 @@ class Config:
         return True
 `,
     });
-    await runInlineProject('inline/forward-annotations', repoDir, () => {});
+    const result = await runInlineProject('inline/forward-annotations', repoDir, () => {});
+    const calls = getRelationships(result, 'CALLS');
+    for (const [file, reader, method, line] of [
+      ['postponed.py', 'read_postponed', 'load', 11],
+      ['quoted.py', 'read_quoted', 'load', 9],
+      ['redefined.py', 'read_deferred', 'second', 11],
+    ] as const) {
+      const fileCalls = calls.filter((edge) => edge.sourceFilePath === file);
+      assert.deepEqual(
+        fileCalls.map((edge) => edge.rel.sourceId),
+        [`Function:${file}:${reader}`],
+        file,
+      );
+      assertMethodDeclaration(result, {
+        file,
+        line,
+        column: 4,
+        name: method,
+        id: `Method:${file}:Config.${method}#0`,
+      });
+    }
   });
 
   after(() => {
