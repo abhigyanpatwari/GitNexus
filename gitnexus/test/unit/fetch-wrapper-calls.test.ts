@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import Parser from 'tree-sitter';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
-import { createFetchWrapperContext } from '../../src/core/ingestion/route-extractors/fetch-wrapper.js';
+import { createFetchWrapperContext } from '../../src/core/ingestion/languages/typescript/fetch-wrapper.js';
 import { buildFetchWrapperIndex } from '../../src/core/ingestion/route-extractors/fetch-wrapper-index.js';
 import { normalizeFetchURL } from '../../src/core/ingestion/route-extractors/nextjs.js';
 
@@ -17,6 +17,12 @@ const grammars = [
   ['TypeScript', TypeScript.typescript, typescriptProvider],
   ['TSX', TypeScript.tsx, typescriptProvider],
 ] as const;
+
+// A request never sends its fragment, so `/first#one` reaches the route `/first`, at every index.
+it('drops the written fragment at every index when mapping wrapper URLs', () => {
+  const urls = ['/first#one', '/second#two', '/third?q=1#three'];
+  expect(urls.map(normalizeFetchURL)).toEqual(['/first', '/second', '/third']);
+});
 
 function harness(grammar: (typeof grammars)[number][1], provider: (typeof grammars)[number][2]) {
   const parser = new Parser();
