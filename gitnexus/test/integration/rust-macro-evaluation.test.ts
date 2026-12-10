@@ -183,6 +183,15 @@ describe('Rust macro argument evaluation', () => {
     'loop_inner_break_then_call',
     'loop_labeled_break_leaves_outer',
     'loop_labeled_break_inside_labeled',
+    // rustc runs `counted` once: the expansion of the macro leaves the loop, through a break its
+    // transcriber writes or through an argument it evaluates.
+    'loop_macro_break',
+    'loop_macro_chain_break',
+    'loop_macro_arg_break',
+    'loop_macro_std_arg_break',
+    'loop_macro_labeled_arg_break',
+    // rustc runs it 0 times, but the index cannot read a proc macro, so it may break the loop.
+    'loop_macro_unresolved',
   ])('%s evaluates the source call to counted', (caller) => {
     expect(edges.get(caller)).toContain('Function:src/main.rs:counted');
   });
@@ -264,6 +273,23 @@ describe('Rust macro argument evaluation', () => {
     'loop_closure_break_stays_inside',
     'loop_nested_fn_break_stays_inside',
     'loop_async_break_stays_inside',
+    // No expansion of these macros leaves the loop (a standard macro, a workspace macro without a
+    // break or with a break in a loop of its own, a return, a break that leaves a nested loop), or
+    // the block panics before the call.
+    'loop_macro_absolute_println',
+    'loop_macro_println',
+    'loop_macro_format',
+    'loop_macro_vec',
+    'loop_macro_assert',
+    'loop_macro_noop',
+    'loop_macro_own_loop',
+    'loop_macro_labeled_own',
+    'loop_macro_return',
+    'loop_macro_nested_break',
+    'loop_macro_panic',
+    'loop_macro_unreachable',
+    'after_panic',
+    'after_unreachable',
     // The path names a module item whose arm drops its argument.
     'via_self_dropped',
     'via_super_export_dropped',

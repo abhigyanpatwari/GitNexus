@@ -220,6 +220,40 @@ fn loop_closure_break_stays_inside() { forward!({ loop { let _f = || { loop { br
 fn loop_nested_fn_break_stays_inside() { forward!({ loop { fn inner() { loop { break; } } inner(); return; } counted(); }) } // 0
 fn loop_async_break_stays_inside() { forward!({ loop { let _f = async { loop { break; } }; return; } counted(); }) } // 0
 
+// A macro in a loop body can leave the loop only if its expansion holds a `break` that targets
+// it: the transcriber writes an unlabeled one (a label is hygienic and cannot name the caller's),
+// or an argument it evaluates does. The loops that must not end leave by `return` or by a panic.
+macro_rules! halt { () => { break } }
+macro_rules! chain_halt { () => { halt!() } }
+macro_rules! noop { () => { 0 } }
+macro_rules! spin_once { () => { loop { break; } } }
+macro_rules! labeled_own { () => { 'own: loop { break 'own; } } }
+fn loop_macro_break() { forward!({ loop { halt!(); } counted(); }) } // 1
+fn loop_macro_chain_break() { forward!({ loop { chain_halt!(); } counted(); }) } // 1
+fn loop_macro_arg_break() { forward!({ loop { forward!(break); } counted(); }) } // 1
+fn loop_macro_std_arg_break() { forward!({ loop { println!("{}", { break; 1 }); } counted(); }) } // 1
+fn loop_macro_labeled_arg_break() { forward!({ 'outer: loop { loop { forward!(break 'outer); } } counted(); }) } // 1
+fn loop_macro_unresolved() { forward!({ loop { opaque::erase!(); return; } counted(); }) } // 0, yet linked: the index cannot read a proc macro
+fn loop_macro_absolute_println() { forward!({ loop { ::std::println!("x"); return; } counted(); }) } // 0
+fn loop_macro_println() { forward!({ loop { println!("x"); return; } counted(); }) } // 0
+fn loop_macro_format() { forward!({ loop { let _ = format!("x"); return; } counted(); }) } // 0
+fn loop_macro_vec() { forward!({ loop { let _ = vec![1]; return; } counted(); }) } // 0
+fn loop_macro_assert() { forward!({ loop { assert!(true); return; } counted(); }) } // 0
+fn loop_macro_noop() { forward!({ loop { noop!(); return; } counted(); }) } // 0
+fn loop_macro_own_loop() { forward!({ loop { spin_once!(); return; } counted(); }) } // 0
+fn loop_macro_labeled_own() { forward!({ loop { labeled_own!(); return; } counted(); }) } // 0
+fn loop_macro_return() { forward!({ loop { give!(()); } counted(); }) } // 0
+fn loop_macro_nested_break() { forward!({ loop { loop { halt!(); } return; } counted(); }) } // 0: halt! leaves the inner loop
+fn loop_macro_panic() { forward!({ loop { panic!("x"); } counted(); }) } // 0, panics
+fn loop_macro_unreachable() { forward!({ loop { unreachable!(); } counted(); }) } // 0, panics
+fn after_panic() { forward!({ panic!("x"); counted(); }) } // 0, panics
+fn after_unreachable() { forward!({ unreachable!(); counted(); }) } // 0, panics
+fn runs_panicking(f: fn()) -> usize {
+    let before = COUNTED.load(Ordering::SeqCst);
+    assert!(std::panic::catch_unwind(f).is_err());
+    COUNTED.load(Ordering::SeqCst) - before
+}
+
 // A local item is a scope of its own: rustc runs the calls of the block around it, and the body of
 // the item only when the item is used. `inner_call` adds 100 where `counted` adds 1. The calls
 // the index leaves out are real ones: the body of a used `local`, a called closure, an awaited block.
@@ -350,6 +384,12 @@ fn main() {
         [1; 7]
     );
     assert_eq!([runs(item_fn_called), runs(closure_called), runs(|| { block_on(async_awaited()); })], [101; 3]);
+    assert_eq!([runs(loop_macro_break), runs(loop_macro_chain_break), runs(loop_macro_arg_break), runs(loop_macro_std_arg_break), runs(loop_macro_labeled_arg_break)], [1; 5]);
+    assert_eq!(
+        [runs(loop_macro_unresolved), runs(loop_macro_absolute_println), runs(loop_macro_println), runs(loop_macro_format), runs(loop_macro_vec), runs(loop_macro_assert), runs(loop_macro_noop), runs(loop_macro_own_loop), runs(loop_macro_labeled_own), runs(loop_macro_return), runs(loop_macro_nested_break)],
+        [0; 11]
+    );
+    assert_eq!([runs_panicking(loop_macro_panic), runs_panicking(loop_macro_unreachable), runs_panicking(after_panic), runs_panicking(after_unreachable)], [0; 4]);
     assert_eq!([paths::via_self(), paths::via_super_export(), paths::inner::via_super_module(), paths::inner::via_super_super_export()], [7; 4]);
     assert_eq!([paths::via_self_dropped(), paths::via_super_export_dropped()], [0; 2]);
     assert_eq!([qualified_module(), qualified_self_export(), qualified_same_name_evaluating()], [7; 3]);

@@ -16,6 +16,9 @@ const STANDARD_MACROS = new Set([
   'write',
   'writeln',
   'panic',
+  'unreachable',
+  'todo',
+  'unimplemented',
   'assert',
   'assert_eq',
   'assert_ne',
@@ -23,6 +26,8 @@ const STANDARD_MACROS = new Set([
   'dbg',
   'matches',
 ]);
+/** These end the evaluation that reaches them: no later expression of the sequence runs. */
+const DIVERGING_MACROS = new Set(['panic', 'unreachable', 'todo', 'unimplemented']);
 
 type StandardEvaluation = { standard: string; absolute?: boolean };
 export type MacroEvaluation = StandardEvaluation | { rules: readonly (MacroArm | null)[] };
@@ -36,6 +41,9 @@ interface MacroArm {
   readonly parameters: readonly { name: string; kind: string }[];
   readonly uses: FragmentUses;
   readonly trailingComma: boolean | 'optional';
+  /** The transcriber can leave a loop around the invocation: it writes a `break` that no loop of
+   * its own holds, or it cannot be read. A cached arm without the fact counts as breaking. */
+  readonly breaks: boolean;
 }
 
 export function standardMacro(name: string): MacroEvaluation | undefined {
@@ -47,7 +55,7 @@ const significant = (node: SyntaxNode | null) =>
 
 // A metavariable in a pattern, closure body, attribute, or another macro's
 // token tree has no expression-evaluation guarantee. Follow only eager operands.
-function evaluatedFragments(node: SyntaxNode, out: FragmentUses): void {
+function evaluatedFragments(node: SyntaxNode, out: FragmentUses, resolve: ResolveMacro): void {
   if (node.type === 'metavariable') {
     out.names.push(node.text);
   } else if (node.type === 'macro_invocation') {
@@ -55,7 +63,7 @@ function evaluatedFragments(node: SyntaxNode, out: FragmentUses): void {
     if (input) out.forwards.push(input);
   } else {
     for (const child of node.namedChildren) {
-      if (evaluatesChild(node, child)) evaluatedFragments(child, out);
+      if (evaluatesChild(node, child, resolve)) evaluatedFragments(child, out, resolve);
     }
   }
 }
@@ -109,25 +117,91 @@ const LOOPS = new Set(['loop_expression', 'while_expression', 'for_expression'])
 const labelOf = (node: SyntaxNode): string | undefined =>
   node.namedChildren.find((child) => child.type === 'label')?.text;
 
+/** Whether an invocation met on the way can leave the loop (`label`, `nested` as for `breaksOutOf`). */
+type MacroBreaks = (invocation: SyntaxNode, label: string | undefined, nested: boolean) => boolean;
+
 /**
  * Whether a `break` can leave the loop whose label is `label`: an unlabeled `break` leaves the
  * innermost loop around it (`nested` once a loop of its own sits between), a labeled one the
- * loop that carries the label. A macro call may hide a `break` in its tokens.
+ * loop that carries the label. A macro invocation is asked, since its expansion may hold one.
  */
-function breaksOutOf(node: SyntaxNode, label: string | undefined, nested: boolean): boolean {
-  return node.namedChildren.some((child) => {
-    if (child.type === 'macro_invocation') return true;
-    if (BREAK_BARRIERS.has(child.type)) return false;
-    if (child.type === 'break_expression') {
-      const target = labelOf(child);
-      if (target === undefined ? !nested : target === label) return true;
-    }
-    return breaksOutOf(child, label, nested || LOOPS.has(child.type));
-  });
+function breaksOutOf(
+  node: SyntaxNode,
+  label: string | undefined,
+  nested: boolean,
+  macros: MacroBreaks,
+): boolean {
+  return node.namedChildren.some((child) => breaksAt(child, label, nested, macros));
+}
+
+function breaksAt(
+  child: SyntaxNode,
+  label: string | undefined,
+  nested: boolean,
+  macros: MacroBreaks,
+): boolean {
+  if (child.type === 'macro_invocation') return macros(child, label, nested);
+  if (BREAK_BARRIERS.has(child.type)) return false;
+  if (child.type === 'break_expression') {
+    const target = labelOf(child);
+    if (target === undefined ? !nested : target === label) return true;
+  }
+  return breaksOutOf(child, label, nested || LOOPS.has(child.type), macros);
+}
+
+interface BreakContext {
+  readonly resolve: ResolveMacro;
+  readonly depth: number;
+  readonly budget: MacroBudget;
+}
+
+/**
+ * Whether the expansion of one invocation can leave the loop around it. It can through an
+ * argument it evaluates (`forward!(break)`, whose tokens are the caller's, so a label may name the
+ * caller's loop), or through its transcriber: an unlabeled `break` there leaves the innermost loop
+ * of the expansion site, while a label is hygienic and cannot name the caller's. A macro that
+ * cannot be resolved or read may break; a standard macro only through its arguments.
+ */
+function macroMayBreak(
+  input: RustMacroInput,
+  label: string | undefined,
+  nested: boolean,
+  context: BreakContext,
+): boolean {
+  const call = evaluateInvocation(input, context.resolve, context.depth, context.budget);
+  if (!call) return true;
+  const deeper = { ...context, depth: context.depth + 1 };
+  const macros = macrosMayBreak(deeper);
+  if (call.args.some((arg) => breaksAt(arg, label, nested, macros))) return true;
+  return 'rules' in call.evaluation && rulesMayBreak(call.evaluation.rules, nested, deeper);
+}
+
+function rulesMayBreak(
+  rules: readonly (MacroArm | null)[],
+  nested: boolean,
+  context: BreakContext,
+): boolean {
+  if (rules.length === 0 || rules.includes(null)) return true;
+  return (
+    !nested &&
+    rules.some(
+      (arm) =>
+        arm !== null &&
+        (arm.breaks !== false ||
+          arm.uses.forwards.some((forward) => macroMayBreak(forward, undefined, false, context))),
+    )
+  );
+}
+
+function macrosMayBreak(context: BreakContext): MacroBreaks {
+  return (invocation, label, nested) => {
+    const input = rustMacroInput(invocation, true);
+    return !input || macroMayBreak(input, label, nested, context);
+  };
 }
 
 /** An unconditional return, break or continue prevents evaluation of later expressions in the same sequence. */
-function exitsExpression(node: SyntaxNode | null): boolean {
+function exitsExpression(node: SyntaxNode | null, resolve: ResolveMacro): boolean {
   if (!node) return false;
   switch (node.type) {
     case 'return_expression':
@@ -135,37 +209,60 @@ function exitsExpression(node: SyntaxNode | null): boolean {
     case 'continue_expression':
       return true;
     case 'block':
-      return node.namedChildren.some(exitsExpression) && !breaksOwnLabel(node);
+      return (
+        node.namedChildren.some((child) => exitsExpression(child, resolve)) && !breaksOwnLabel(node)
+      );
     case 'loop_expression':
       // Without a `break` that leaves it a `loop` never completes (it diverges, or a
       // return leaves the function), so nothing after it in the sequence runs. A
       // `break` in a loop nested in it, or labeled for another loop, leaves that one.
-      return !breaksOutOf(node, labelOf(node), false);
+      return !breaksOutOf(
+        node,
+        labelOf(node),
+        false,
+        macrosMayBreak({ resolve, depth: 0, budget: newMacroBudget() }),
+      );
     case 'expression_statement':
     case 'parenthesized_expression':
     case 'else_clause':
-      return exitsExpression(node.firstNamedChild);
+      return exitsExpression(node.firstNamedChild, resolve);
     case 'if_expression': {
       const known = literalBoolean(node.childForFieldName('condition'));
       if (known !== undefined)
-        return exitsExpression(node.childForFieldName(known ? 'consequence' : 'alternative'));
+        return exitsExpression(
+          node.childForFieldName(known ? 'consequence' : 'alternative'),
+          resolve,
+        );
       return (
-        exitsExpression(node.childForFieldName('consequence')) &&
-        exitsExpression(node.childForFieldName('alternative'))
+        exitsExpression(node.childForFieldName('consequence'), resolve) &&
+        exitsExpression(node.childForFieldName('alternative'), resolve)
       );
     }
+    case 'macro_invocation':
+      return divergesAlways(node, resolve);
     default:
       return false;
   }
 }
 
-function reachedInSequence(child: SyntaxNode): boolean {
+/** `panic!` and its relatives never return, whatever follows them in the block. */
+function divergesAlways(invocation: SyntaxNode, resolve: ResolveMacro): boolean {
+  const input = rustMacroInput(invocation, true);
+  const evaluation = input && resolve(input.path);
+  return (
+    evaluation !== undefined &&
+    'standard' in evaluation &&
+    DIVERGING_MACROS.has(evaluation.standard)
+  );
+}
+
+function reachedInSequence(child: SyntaxNode, resolve: ResolveMacro): boolean {
   for (
     let previous = child.previousNamedSibling;
     previous;
     previous = previous.previousNamedSibling
   ) {
-    if (exitsExpression(previous)) return false;
+    if (exitsExpression(previous, resolve)) return false;
   }
   return true;
 }
@@ -222,7 +319,7 @@ function selectedMatchArm(block: SyntaxNode, arm: SyntaxNode): boolean {
   return true;
 }
 
-function evaluatesChild(parent: SyntaxNode, child: SyntaxNode): boolean {
+function evaluatesChild(parent: SyntaxNode, child: SyntaxNode, resolve: ResolveMacro): boolean {
   switch (parent.type) {
     case 'let_declaration':
       return child.id === parent.childForFieldName('value')?.id;
@@ -233,7 +330,7 @@ function evaluatesChild(parent: SyntaxNode, child: SyntaxNode): boolean {
     case 'for_expression':
     case 'while_expression':
     case 'loop_expression':
-      return loopChild(parent, child) && reachedInSequence(child);
+      return loopChild(parent, child) && reachedInSequence(child, resolve);
     case 'let_condition':
       return child.id === parent.childForFieldName('value')?.id;
     case 'match_block':
@@ -259,15 +356,20 @@ function evaluatesChild(parent: SyntaxNode, child: SyntaxNode): boolean {
       return operator !== '||' || value !== true;
     }
     default:
-      return EAGER_NODES.has(parent.type) && reachedInSequence(child);
+      return EAGER_NODES.has(parent.type) && reachedInSequence(child, resolve);
   }
 }
 
-/** Evaluating a closure or an async block constructs a value without entering its body. */
-export function isEvaluatedIn(node: SyntaxNode, expression: SyntaxNode): boolean {
+/** Evaluating a closure or an async block constructs a value without entering its body.
+ * `resolve` names the macros an invocation among the expressions refers to. */
+export function isEvaluatedIn(
+  node: SyntaxNode,
+  expression: SyntaxNode,
+  resolve: ResolveMacro,
+): boolean {
   for (let child = node; child.id !== expression.id; ) {
     const parent = child.parent;
-    if (!parent || !evaluatesChild(parent, child)) return false;
+    if (!parent || !evaluatesChild(parent, child, resolve)) return false;
     child = parent;
   }
   return true;
@@ -301,22 +403,33 @@ function macroParameters(parts: readonly SyntaxNode[]): MacroParameter[] | null 
   return parameters;
 }
 
-const TRANSCRIBER_BARRIERS = [
+// Constructs the reader does not follow: a transcriber that holds one is not read for the
+// fragments it evaluates, and it may leave the loop of its caller.
+const UNFOLLOWED = [
   'attribute_item',
   'inner_attribute_item',
-  'break_expression',
   'continue_expression',
   'macro_definition',
   'use_declaration',
 ];
+const TRANSCRIBER_BARRIERS = [...UNFOLLOWED, 'break_expression'];
 
-function transcriberUses(transcriber: SyntaxNode): FragmentUses {
+// A transcriber is read before any invocation of it is resolved, so a macro it invokes is known
+// only by the name of a standard macro. Any other macro there may break (`macroMayBreak`).
+const STANDARD_BY_NAME: ResolveMacro = (path) => standardMacro(path.replace(/^(?:::)?std::/u, ''));
+
+function readTranscriber(transcriber: SyntaxNode): { uses: FragmentUses; breaks: boolean } {
   const body = parseMacroSource('fn f(){' + transcriber.text.slice(1, -1) + '}');
   const block = body.firstNamedChild?.childForFieldName('body');
   const uses: FragmentUses = { names: [], forwards: [] };
-  if (block && !body.hasError && body.descendantsOfType(TRANSCRIBER_BARRIERS).length === 0)
-    evaluatedFragments(block, uses);
-  return uses;
+  if (!block || body.hasError) return { uses, breaks: true };
+  if (body.descendantsOfType(TRANSCRIBER_BARRIERS).length === 0)
+    evaluatedFragments(block, uses, STANDARD_BY_NAME);
+  // A nested invocation is asked for its own breaks when the macro is used, through `uses.forwards`.
+  const breaks =
+    body.descendantsOfType(UNFOLLOWED).length > 0 ||
+    breaksOutOf(block, undefined, false, () => false);
+  return { uses, breaks };
 }
 
 function macroArm(rule: SyntaxNode): MacroArm | null {
@@ -332,7 +445,7 @@ function macroArm(rule: SyntaxNode): MacroArm | null {
   if (!parameters) return null;
   return {
     parameters,
-    uses: transcriberUses(transcriber),
+    ...readTranscriber(transcriber),
     trailingComma: optionalComma ? 'optional' : parts.at(-1)?.type === ',',
   };
 }
@@ -408,7 +521,7 @@ function usedNames(
   for (const input of uses.forwards) {
     for (const expr of parseRustMacroArguments(input, resolve, depth + 1, budget)) {
       const nested: FragmentUses = { names: [], forwards: [] };
-      evaluatedFragments(expr, nested);
+      evaluatedFragments(expr, nested, resolve);
       for (const name of usedNames(nested, resolve, depth + 1, budget)) names.add(name);
     }
   }
@@ -506,19 +619,40 @@ function selectedRuleArguments(
   return [];
 }
 
+interface EvaluatedInvocation {
+  readonly evaluation: MacroEvaluation;
+  readonly args: readonly SyntaxNode[];
+}
+
+/** The macro an invocation names and the argument expressions it evaluates; undefined when the
+ * macro cannot be resolved, the tokens cannot be read as arguments, or the budget ran out. */
+function evaluateInvocation(
+  input: RustMacroInput,
+  resolve: ResolveMacro,
+  depth: number,
+  budget: MacroBudget,
+): EvaluatedInvocation | undefined {
+  if (!consumeMacroBudget(depth, budget)) return;
+  const evaluation = resolve(input.path);
+  if (!evaluation) return;
+  const standard = 'standard' in evaluation ? evaluation.standard : undefined;
+  const list = rustArgumentList(input, standard);
+  if (!list) return;
+  const args = list.namedChildren.filter((node) => !node.type.endsWith('_comment'));
+  return {
+    evaluation,
+    args:
+      'standard' in evaluation
+        ? standardArguments(evaluation.standard, args)
+        : selectedRuleArguments(evaluation.rules, list, args, resolve, depth, budget),
+  };
+}
+
 export function parseRustMacroArguments(
   input: RustMacroInput,
   resolve: ResolveMacro,
   depth = 0,
   budget: MacroBudget = newMacroBudget(),
 ): readonly SyntaxNode[] {
-  if (!consumeMacroBudget(depth, budget)) return [];
-  const evaluation = resolve(input.path);
-  if (!evaluation) return [];
-  const standard = 'standard' in evaluation ? evaluation.standard : undefined;
-  const list = rustArgumentList(input, standard);
-  if (!list) return [];
-  const args = list.namedChildren.filter((node) => !node.type.endsWith('_comment'));
-  if ('standard' in evaluation) return standardArguments(evaluation.standard, args);
-  return selectedRuleArguments(evaluation.rules, list, args, resolve, depth, budget);
+  return evaluateInvocation(input, resolve, depth, budget)?.args ?? [];
 }

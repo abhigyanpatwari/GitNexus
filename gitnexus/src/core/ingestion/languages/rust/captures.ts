@@ -657,12 +657,13 @@ function isMacroArgumentCall(
   expression: SyntaxNode,
   claims: ReturnType<typeof collectRustNameClaims>,
   inherited: ReadonlySet<string>,
+  resolve: (path: string) => MacroEvaluation | undefined,
 ): boolean {
   const call =
     nodes['@reference.call.free'] ??
     nodes['@reference.call.member'] ??
     nodes['@reference.call.constructor'];
-  if (!call || !isEvaluatedIn(call, expression) || isRustPatternCall(call)) return false;
+  if (!call || !isEvaluatedIn(call, expression, resolve) || isRustPatternCall(call)) return false;
   const qualifier = nodes['@reference.receiver'] ?? nodes['@reference.qualified-name'];
   const root = qualifier ? rustReceiverRoot(qualifier) : nodes['@reference.name']?.text;
   return root !== undefined && !rustBoundAt(call, claims, inherited).has(root);
@@ -725,7 +726,7 @@ function expressionMacroCalls(
     const { grouped, nodeMap } = groupRustCaptures(match);
     const nested = nodeMap['@reference.macro'];
     if (nested) {
-      const child = isEvaluatedIn(nested, expression) && rustMacroInput(nested);
+      const child = isEvaluatedIn(nested, expression, resolve) && rustMacroInput(nested);
       if (child)
         out.push(
           ...synthesizeRustMacroArgumentCalls(
@@ -737,7 +738,7 @@ function expressionMacroCalls(
         );
       continue;
     }
-    if (isMacroArgumentCall(nodeMap, expression, claims, inherited)) {
+    if (isMacroArgumentCall(nodeMap, expression, claims, inherited, resolve)) {
       attachRustReferenceFacts(grouped, nodeMap);
       out.push(grouped);
     }

@@ -26,6 +26,11 @@ macro_rules! awaited { ($e:expr) => { $e.await } }
 macro_rules! g_printerr { ($($t:tt)*) => { std::eprintln!($($t)*) } }
 macro_rules! outer { ($a:expr, $b:expr) => { ($a, $b) } }
 macro_rules! inner { ($a:expr, $b:expr) => { ($a, $b) } }
+macro_rules! halt { () => { break } }
+macro_rules! chain_halt { () => { halt!() } }
+macro_rules! noop { () => { 0 } }
+macro_rules! spin_once { () => { loop { break; } } }
+macro_rules! bail { ($e:expr) => { return $e } }
 `).namedChildren;
 const contracts = new Map(
   definitions.map(
@@ -94,7 +99,15 @@ describe('Rust calls in macro arguments', () => {
     ["wrap!('outer: loop { loop { helper(); break 'outer; } });", ['helper()']],
     ['wrap!(loop { helper(); break; });', ['helper()']],
     ['wrap!({ loop { helper(); break; } after() });', ['after()', 'helper()']],
+    // `stop!` names no macro the index knows: it may break.
     ['wrap!({ loop { stop!(); } helper() });', ['helper()']],
+    // A macro that can leave the loop: its transcriber writes a break, or an argument it evaluates does.
+    ['wrap!({ loop { halt!(); } helper() });', ['helper()']],
+    ['wrap!({ loop { chain_halt!(); } helper() });', ['helper()']],
+    ['wrap!({ loop { wrap!(break); } helper() });', ['helper()']],
+    ['wrap!({ loop { println!("{}", { break; 1 }); } helper() });', ['helper()']],
+    ["wrap!({ 'outer: loop { loop { wrap!(break 'outer); } } helper() });", ['helper()']],
+    ['wrap!({ loop { println!("x"); if ready() { break; } } helper() });', ['helper()', 'ready()']],
     // A guard belongs to the pattern of its arm: it reads names, it binds none.
     ['wrap!(match x { k if k == helper() => 1, _ => 0 });', ['helper()']],
     ['wrap!(match x { k if helper(k) => other(k), _ => 0 });', ['helper(k)', 'other(k)']],
@@ -184,6 +197,34 @@ describe('Rust calls in macro arguments', () => {
     ],
     ['a closure created in a loop body', 'wrap!(loop { let f = || helper(); break; });'],
     ['a call after continue', 'loop { wrap!({ continue; helper() }); }'],
+    // Only a macro whose expansion can break the loop makes the code after the loop reachable.
+    ['a call after a loop that only prints', 'wrap!({ loop { println!("x"); } helper() });'],
+    [
+      'a call after a loop that only formats',
+      'wrap!({ loop { let _ = format!("x"); } helper() });',
+    ],
+    [
+      'a call after a loop that only builds a vec',
+      'wrap!({ loop { let _ = vec![1]; } helper() });',
+    ],
+    ['a call after a loop that only asserts', 'wrap!({ loop { assert!(true); } helper() });'],
+    ['a call after a loop that panics', 'wrap!({ loop { panic!("x"); } helper() });'],
+    ['a call after a loop that is unreachable', 'wrap!({ loop { unreachable!(); } helper() });'],
+    [
+      'a call after a loop of a workspace macro without a break',
+      'wrap!({ loop { noop!(); } helper() });',
+    ],
+    [
+      'a call after a loop of a macro whose break is in a loop of its own',
+      'wrap!({ loop { spin_once!(); } helper() });',
+    ],
+    ['a call after a loop of a macro that returns', 'wrap!({ loop { bail!(1); } helper() });'],
+    [
+      'a call after a loop whose only break is a macro in a loop nested in it',
+      'wrap!({ loop { loop { halt!(); } return; } helper() });',
+    ],
+    ['a call after panic!', 'wrap!({ panic!("x"); helper() });'],
+    ['a call after unreachable!', 'wrap!({ unreachable!(); helper() });'],
     ['a macro_rules body', 'macro_rules! m { () => { helper() }; }'],
     ['wildcard patterns', 'custom!(value, Some(_));'],
     ['rest patterns', 'custom!(value, Shape::Circle(..));'],
