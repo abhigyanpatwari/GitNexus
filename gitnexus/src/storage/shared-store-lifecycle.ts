@@ -167,7 +167,16 @@ async function hasRetainedAnalysis(slot: string): Promise<boolean | undefined> {
       if (directory === slot) return undefined;
     }
   }
-  return false;
+  // Reader and metadata probes can return empty results when the member
+  // disappears mid-scan rather than throwing. Distinguish that from an
+  // existing member without retained work before enqueueing it for GC.
+  return fs.lstat(slot).then(
+    () => false,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return undefined;
+      throw error;
+    },
+  );
 }
 
 /**
@@ -242,6 +251,9 @@ export const reclaimSharedStoreLocked = async (
             sweep: false,
           });
           requireExclusiveIndexLock(gate, `Cannot acquire the shared member gate at ${slot}.`);
+          // A member may also disappear after the scan, before we own its
+          // gate. Do not let the file-backed index lock recreate that slot.
+          await fs.lstat(slot);
           // Recheck durable work under ownership before deleting anything. In
           // particular, acquiring the lock must not sweep a just-prepared graph.
           lock = await acquireIndexLock(slot, { timeoutMs: 1, sweep: false });

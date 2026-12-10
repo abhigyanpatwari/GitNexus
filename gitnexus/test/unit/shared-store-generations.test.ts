@@ -417,21 +417,53 @@ describe('shared-store logical generations', () => {
     }
   });
 
-  it('skips an orphan member that disappears during the initial retained-work scan', async () => {
+  it.each(['before', 'after'])(
+    'skips an orphan member that disappears %s the worker probe during the retained-work scan',
+    async (timing) => {
+      await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
+      const workers = await import('../../src/storage/deferred-embedding-snapshot.js');
+      const inspect = workers.hasActiveDeferredWorker;
+      const spy = vi
+        .spyOn(workers, 'hasActiveDeferredWorker')
+        .mockImplementation(async (directory) => {
+          if (directory === slot && timing === 'before') await fs.rm(slot, { recursive: true });
+          const active = await inspect(directory);
+          if (directory === slot && timing === 'after') await fs.rm(slot, { recursive: true });
+          return active;
+        });
+      const locks = await import('../../src/storage/index-lock.js');
+      const lockSpy = vi.spyOn(locks, 'acquireIndexLock');
+      try {
+        const result = await reclaimSharedStore(layout.root, { gc: true });
+        expect(result.droppedMembers).toEqual([]);
+        expect(result.storeRemoved).toBe(true);
+        expect(spy).toHaveBeenCalledWith(slot);
+        expect(lockSpy).not.toHaveBeenCalledWith(slot, expect.anything());
+        await expect(fs.stat(slot)).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        lockSpy.mockRestore();
+        spy.mockRestore();
+      }
+    },
+  );
+
+  it('does not recreate an orphan member that disappears before acquiring its gate', async () => {
     await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
-    const workers = await import('../../src/storage/deferred-embedding-snapshot.js');
-    const inspect = workers.hasActiveDeferredWorker;
+    const locks = await import('../../src/storage/index-lock.js');
+    const acquire = locks.acquireIndexLock;
+    const gate = sharedMemberGatePath(layout.root, slot);
     const spy = vi
-      .spyOn(workers, 'hasActiveDeferredWorker')
-      .mockImplementation(async (directory) => {
-        if (directory === slot) await fs.rm(slot, { recursive: true });
-        return inspect(directory);
+      .spyOn(locks, 'acquireIndexLock')
+      .mockImplementation(async (directory, options) => {
+        if (directory === gate) await fs.rm(slot, { recursive: true });
+        return acquire(directory, options);
       });
     try {
       const result = await reclaimSharedStore(layout.root, { gc: true });
       expect(result.droppedMembers).toEqual([]);
       expect(result.storeRemoved).toBe(true);
-      expect(spy).toHaveBeenCalledWith(slot);
+      expect(spy).toHaveBeenCalledWith(gate, expect.anything());
+      expect(spy).not.toHaveBeenCalledWith(slot, expect.anything());
       await expect(fs.stat(slot)).rejects.toMatchObject({ code: 'ENOENT' });
     } finally {
       spy.mockRestore();
