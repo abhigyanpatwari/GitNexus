@@ -1,6 +1,6 @@
 {
   "language": "rust",
-  "description": "Rename a method whose name an unproven receiver call inside a macro argument also writes: refused exactly as for the same call outside a macro.",
+  "description": "Rename a method whose name an unproven receiver call inside a macro argument also writes: refused exactly as for the same call outside a macro. The target is the impl method: the index records it as a Function whose 0-based startLine is 1.",
   "categories": ["call-graph", "macro-arguments", "negative", "unchanged-on-error"],
   "target": {
     "name": "save",
