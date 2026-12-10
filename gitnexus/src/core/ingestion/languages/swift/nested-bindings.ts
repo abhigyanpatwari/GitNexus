@@ -4,9 +4,10 @@
  * by a sibling nested function. */
 import type { CaptureMatch } from 'gitnexus-shared';
 import {
+  mentionsSwiftTypeParameter,
   swiftArraySpelling,
   swiftOptionalSpelling,
-  mentionsSwiftTypeParameter,
+  type SwiftArraySpelling,
 } from './array-spelling.js';
 import {
   conditionBindingType,
@@ -143,6 +144,23 @@ function patternType(type: string): LexicalType {
     : { tag: '@type-binding.pattern', type };
 }
 
+/** A bare loop variable is typed by the collection it iterates: the parameter's own
+ * elements for `for xs in xs`, and unknown for any other collection, whose type this
+ * pass does not read. */
+function loopVariableBinding(
+  identifier: SyntaxNode,
+  owner: SyntaxNode,
+  array: SwiftArraySpelling,
+): LexicalType | undefined {
+  const item = owner.childForFieldName('item');
+  if (owner.type !== 'for_statement' || item?.namedChildCount !== 1) return undefined;
+  const sequence = owner.childForFieldName('collection');
+  if (sequence?.type === 'simple_identifier' && sequence.text === identifier.text) {
+    return array.arrayHead || array.optional ? undefined : patternType(array.element);
+  }
+  return patternType('?');
+}
+
 function elementBinding(
   identifier: SyntaxNode,
   owner: SyntaxNode,
@@ -150,6 +168,8 @@ function elementBinding(
 ): LexicalType {
   const array = swiftArraySpelling(collection);
   if (!array) return patternType('?');
+  const loop = loopVariableBinding(identifier, owner, array);
+  if (loop) return loop;
   if (!array.arrayHead) return patternType(array.element);
   const sequence = owner.childForFieldName('collection');
   if (
@@ -176,11 +196,28 @@ function initializerBinding(identifier: SyntaxNode, value: SyntaxNode): LexicalT
   return patternType(swiftInitializerType(value)?.text ?? '?');
 }
 
+/** `if let xs` over the parameter itself: the collection (or named container) with the
+ * optional removed, whether it is written `[T]?`, `Array<T>?` or `Optional<Array<T>>`. */
 function unwrappedBinding(collection: string): LexicalType {
   const array = swiftArraySpelling(collection);
-  if (array) return patternType(array.optionalHead ? collection : array.container);
+  if (array) return patternType(array.container);
   const optional = swiftOptionalSpelling(collection);
   return patternType(optional && !optional.optionalHead ? optional.wrapped : '?');
+}
+
+/** `case .some(let x)` matched against an expression with a written optional type
+ * binds the payload; any other subject leaves it unknown. */
+function somePayloadBinding(identifier: SyntaxNode, owner: SyntaxNode): LexicalType | undefined {
+  const pattern = identifier.parent;
+  if (pattern?.type !== 'pattern') return undefined;
+  const head = pattern.previousNamedSibling;
+  if (head?.type !== 'simple_identifier' || head.text !== 'some') return undefined;
+  const subject =
+    owner.type === 'switch_entry'
+      ? owner.parent?.childForFieldName('expr')
+      : pattern.nextNamedSibling;
+  const optional = swiftOptionalSpelling(swiftInitializerType(subject ?? null)?.text ?? '');
+  return patternType(optional?.wrapped ?? '?');
 }
 
 /** The initializer that a capture-list item, or the owner's own pattern, assigns to
@@ -218,7 +255,7 @@ function bindingValue(
   if (conditionInitializer(identifier)) {
     return patternType(conditionBindingType(identifier)?.text ?? '?');
   }
-  return elementBinding(identifier, owner, collectionType);
+  return somePayloadBinding(identifier, owner) ?? elementBinding(identifier, owner, collectionType);
 }
 
 /** `await f()`, `try f()`, `try? await f()` initialize from the call `f()`. */

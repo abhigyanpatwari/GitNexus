@@ -7,6 +7,8 @@ type Node = Parser.SyntaxNode;
 export interface LexicalBindings {
   ownership(node: Node, name?: string, atUse?: boolean): NameClaimResult | undefined;
   bindingId(node: Node, name?: string, atUse?: boolean): string | undefined;
+  /** Whether a use runs before the `let`, `const` or `class` declaration of the name (it throws). */
+  inDeadZone(node: Node, name?: string): boolean;
   isGlobal(node: Node, name: string): boolean;
   ambiguous(bindingId: string): boolean;
 }
@@ -241,17 +243,40 @@ export function createLexicalBindings(
     cached.set(key, owner);
     return owner;
   };
+  type Claim = NameClaimResult['claims'][number];
+  const becomesAvailableAfter = (claim: Claim, start: Parser.Point) =>
+    claim.availableFrom !== undefined &&
+    (claim.availableFrom.startLine > start.row + 1 + lineOffset ||
+      (claim.availableFrom.startLine === start.row + 1 + lineOffset &&
+        claim.availableFrom.startCol > start.column));
   // A future claim or an explicit blocked claim is a TDZ/availability barrier.
   const blockedBefore = (claims: NameClaimResult['claims'], start: Parser.Point) =>
     claims.some(
       (claim) =>
         claim.kind === 'blocked' ||
-        (claim.kind === 'binding' &&
-          claim.availableFrom &&
-          (claim.availableFrom.startLine > start.row + 1 + lineOffset ||
-            (claim.availableFrom.startLine === start.row + 1 + lineOffset &&
-              claim.availableFrom.startCol > start.column))),
+        (claim.kind === 'binding' && becomesAvailableAfter(claim, start)),
     );
+  // A `var` reads `undefined` before its declaration runs; `let`, `const` and `class` throw.
+  const declaredWithVar = ({ range }: Claim) => {
+    const start = { row: range.startLine - 1 - lineOffset, column: range.startCol };
+    const end = { row: range.endLine - 1 - lineOffset, column: range.endCol };
+    let declaration = rootNode.descendantForPosition(start, end);
+    if (declaration.type === 'export_statement')
+      declaration = declaration.childForFieldName('declaration') ?? declaration;
+    return declaration.type === 'variable_declaration';
+  };
+  const inDeadZone: LexicalBindings['inDeadZone'] = (node, name = node.text) => {
+    const owner = ownership(node, name, true);
+    return (
+      owner?.status === 'blocked' &&
+      owner.claims.some(
+        (claim) =>
+          claim.kind === 'binding' &&
+          becomesAvailableAfter(claim, node.startPosition) &&
+          !declaredWithVar(claim),
+      )
+    );
+  };
   const bindingId: LexicalBindings['bindingId'] = (node, name = node.text, atUse = false) => {
     const owner = ownership(node, name, atUse);
     // Imports and untyped parameters can have no BindingRef. A future claim or
@@ -298,6 +323,7 @@ export function createLexicalBindings(
   return {
     ownership,
     bindingId,
+    inDeadZone,
     isGlobal: (node, name) => ownership(node, name)?.status === 'absent',
     ambiguous: (id) => ambiguous.has(id),
   };

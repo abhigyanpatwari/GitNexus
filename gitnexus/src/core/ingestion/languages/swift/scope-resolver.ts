@@ -51,6 +51,7 @@
 
 import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
+import { bindSwiftWrapperReferences } from './wrapper-bindings.js';
 import { loadSwiftWorkspaceConfig } from './workspace-config.js';
 import {
   swiftTypeVisibility,
@@ -111,6 +112,7 @@ const swiftScopeResolver: ScopeResolver = {
     qualifySwiftArrayBindings(parsedFiles, ctx.resolutionConfig, ctx.fileContents);
   },
   language: SupportedLanguages.Swift,
+  bindTypeReferences: bindSwiftWrapperReferences,
   languageProvider: swiftProvider,
   elementTypeOf: swiftElementType,
   // An index on a type the program declares (its own `Array<T>`) reads that

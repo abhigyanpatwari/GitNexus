@@ -133,6 +133,7 @@
 import { swiftArrayExtensionMethods } from './array-extension-members.js';
 import type { ParsedFile, Range } from 'gitnexus-shared';
 import { swiftDeclaredAccess } from './declared-access.js';
+import type { SwiftWrapperFacts } from './wrapper-facts.js';
 import { swiftArrayDeclarations, swiftTestableModules } from './array-identity.js';
 import { compareCodeUnits } from '../../../../lib/utils.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
@@ -240,6 +241,7 @@ export interface SwiftIndexSignature {
 }
 
 export interface SwiftCaptureSideChannel {
+  readonly wrappers?: SwiftWrapperFacts;
   readonly kind: 'swift';
   /** Nominal source coordinates and the access written on each declaration. */
   readonly indexTypeAccess?: readonly (readonly [number, number, string])[];
@@ -454,7 +456,7 @@ function assertParsed(node: SyntaxNode): void {
 }
 
 /** A `static` or `class` member declaration. */
-function isStaticMember(decl: SyntaxNode): boolean {
+export function isStaticMember(decl: SyntaxNode): boolean {
   for (const child of decl.children) {
     if (child === null) continue;
     if (child.type === 'static' || child.type === 'class') return true;
@@ -2850,6 +2852,7 @@ export function recordSwiftNameFacts(
   filePath: string,
   root: SyntaxNode,
   indexSignatures: readonly SwiftIndexSignature[] = [],
+  wrappers?: SwiftWrapperFacts,
 ): void {
   let declared: ReturnType<typeof collectDeclarations>;
   let uses: SwiftUsedNames | undefined;
@@ -2872,6 +2875,7 @@ export function recordSwiftNameFacts(
     facts: {
       kind: 'swift',
       ...collectIndexFacts(root, indexSignatures),
+      ...(wrappers && { wrappers }),
       nameFacts: {
         version: SWIFT_NAME_FACTS_VERSION,
         declares: declared.declares,

@@ -16,7 +16,9 @@ function unwrapsElement(subscript: SyntaxNode): boolean {
 function allowsBoundIndex(subscript: SyntaxNode, name: string, declared: string): boolean {
   if (!swiftArraySpelling(declared)) return true;
   const binding = swiftWrittenBinding(subscript, name);
-  const array = swiftArraySpelling(binding ? (binding.type?.text ?? '') : declared);
+  // A shadow whose type cannot be read may be anything, so it is not the parameter's array.
+  if (binding && !binding.type) return false;
+  const array = swiftArraySpelling(binding?.type?.text ?? declared);
   if (!array) return true;
   if (array.optional && !subscript.children.some((c) => c.type === '?' || c.type === '!'))
     return false;

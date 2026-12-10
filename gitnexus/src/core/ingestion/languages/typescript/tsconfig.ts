@@ -24,6 +24,7 @@ import fs from 'fs/promises';
 import path from 'path';
 
 import { isHardcodedIgnoredDirectoryAtPath } from '../../../../config/ignore-service.js';
+import { compareCodeUnits } from '../../../../lib/utils.js';
 import { logger } from '../../../logger.js';
 
 /** One `paths` entry, pattern and targets kept in declaration order. */
@@ -69,6 +70,19 @@ export interface TsconfigIndex {
   readonly programs?: readonly TsconfigScope[];
   /** Named projects that can govern files outside a default project or solution. */
   readonly standalonePrograms?: readonly TsconfigScope[];
+  /**
+   * Repo-relative paths of every file this index was built from: each config
+   * read, and each path tried while following `extends` (a base that is missing
+   * now, or symlinked into the repo, included). Editing, adding or removing any
+   * of them can change what the index resolves to.
+   */
+  readonly configFiles?: readonly string[];
+}
+
+/** What the loader opened or tried while following `extends`, as absolute paths. */
+interface ConfigReads {
+  readonly extended: Set<string>;
+  readonly tried: Set<string>;
 }
 
 const nearestByIndex = new WeakMap<TsconfigIndex, Map<string, TsconfigScope>>();
@@ -111,9 +125,9 @@ export function tsconfigFor(index: TsconfigIndex | null, filePath: string): Tsco
 }
 
 // Read lazily: a project can append previously unseen references to this same set.
-async function* readProjectConfigs(paths: ReadonlySet<string>, extended: Set<string>) {
+async function* readProjectConfigs(paths: ReadonlySet<string>, reads: ConfigReads) {
   for (const absPath of paths)
-    yield readCompilerOptions(absPath, 0, extended).then((options) => ({ absPath, options }));
+    yield readCompilerOptions(absPath, 0, reads).then((options) => ({ absPath, options }));
 }
 
 function repoRelativeFileSelection(repoRoot: string, options: ResolvedOptions) {
@@ -131,9 +145,9 @@ export async function loadTsconfigIndex(repoRoot: string): Promise<TsconfigIndex
 
   const ranked: { scope: TsconfigScope; rank: number; path: string }[] = [];
   const references = new Map<string, string[]>();
-  const extended = new Set<string>();
+  const reads: ConfigReads = { extended: new Set(), tried: new Set() };
   const pathsToRead = new Set(files);
-  for await (const { absPath, options } of readProjectConfigs(pathsToRead, extended)) {
+  for await (const { absPath, options } of readProjectConfigs(pathsToRead, reads)) {
     if (options === null) continue;
     // `readCompilerOptions` resolves both to ABSOLUTE paths against whichever
     // config in the `extends` chain declared them, which is the only way the
@@ -190,9 +204,10 @@ export async function loadTsconfigIndex(repoRoot: string): Promise<TsconfigIndex
     for (const target of references.get(program) ?? []) programs.add(target);
   const scopes = ranked.map((entry) => entry.scope);
   const standalone = ranked.filter(
-    (entry) => !programs.has(entry.path) && !extended.has(entry.path),
+    (entry) => !programs.has(entry.path) && !reads.extended.has(entry.path),
   );
   return {
+    configFiles: repoFiles(await rootsOf(repoRoot), [...pathsToRead, ...reads.tried]),
     scopes,
     programs: ranked.filter((entry) => programs.has(entry.path)).map((entry) => entry.scope),
     standalonePrograms: standalone.map((entry) => entry.scope),
@@ -238,7 +253,7 @@ interface ResolvedOptions {
 async function readCompilerOptions(
   absPath: string,
   depth: number,
-  extended: Set<string>,
+  reads: ConfigReads,
 ): Promise<ResolvedOptions | null> {
   if (depth > MAX_EXTENDS_DEPTH) {
     logger.warn(`[typescript] tsconfig extends chain too deep at ${absPath}; ignoring the rest`);
@@ -257,7 +272,7 @@ async function readCompilerOptions(
   // EFFECTIVE `baseUrl`, which a config declaring `paths` alone inherits from
   // its base. Resolving them against this config's own directory instead would
   // load the right alias pattern and point every target at the wrong place.
-  const inherited = await readExtended(parsed.extends, dir, depth, extended);
+  const inherited = await readExtended(parsed.extends, dir, depth, reads);
 
   const own: ResolvedOptions = {};
   for (const key of ['files', 'include', 'exclude'] as const) {
@@ -325,10 +340,10 @@ async function readCompilerOptions(
   };
 }
 
-async function* extendedTargets(value: unknown, fromDir: string) {
+async function* extendedTargets(value: unknown, fromDir: string, tried: Set<string>) {
   const specs = Array.isArray(value) ? value : [value];
   for (const spec of specs) {
-    if (typeof spec === 'string') yield resolveExtendsTarget(spec, fromDir);
+    if (typeof spec === 'string') yield resolveExtendsTarget(spec, fromDir, tried);
   }
 }
 
@@ -337,13 +352,13 @@ async function readExtended(
   value: unknown,
   fromDir: string,
   depth: number,
-  extended: Set<string>,
+  reads: ConfigReads,
 ): Promise<ResolvedOptions | null> {
   let merged: ResolvedOptions | null = null;
-  for await (const resolved of extendedTargets(value, fromDir)) {
+  for await (const resolved of extendedTargets(value, fromDir, reads.tried)) {
     if (resolved === null) continue;
-    extended.add(resolved);
-    const options = await readCompilerOptions(resolved, depth + 1, extended);
+    reads.extended.add(resolved);
+    const options = await readCompilerOptions(resolved, depth + 1, reads);
     if (options === null) continue;
     // Later entries win over earlier ones, per tsc's array semantics.
     merged = { ...(merged ?? {}), ...options };
@@ -369,12 +384,17 @@ async function readExtended(
  * extending config declared itself. That degrades to fewer resolutions, never
  * to invented ones.
  */
-async function resolveExtendsTarget(spec: string, fromDir: string): Promise<string | null> {
+async function resolveExtendsTarget(
+  spec: string,
+  fromDir: string,
+  tried: Set<string>,
+): Promise<string | null> {
   if (spec.startsWith('.') || path.isAbsolute(spec)) {
-    return firstReadableConfig(path.resolve(fromDir, spec));
+    const base = path.resolve(fromDir, spec);
+    return firstReadableConfig([base, ...impliedSpellings(base)], tried);
   }
   for (const modulesDir of nodeModulesChain(fromDir)) {
-    const found = await firstReadableConfig(path.join(modulesDir, spec));
+    const found = await firstReadableConfig(packageSpellings(path.join(modulesDir, spec)), tried);
     if (found !== null) return found;
   }
   return null;
@@ -391,17 +411,124 @@ function* nodeModulesChain(fromDir: string): Generator<string> {
   }
 }
 
-/** The first spelling of `base` that is a readable file. */
-async function firstReadableConfig(base: string): Promise<string | null> {
-  for (const candidate of [base, `${base}.json`, path.join(base, 'tsconfig.json')]) {
+const impliedSpellings = (base: string): string[] => [
+  `${base}.json`,
+  path.join(base, 'tsconfig.json'),
+];
+
+/**
+ * The spellings tsc looks at for a base named through a package. The name as written is one
+ * only when it ends in `.json`: `"extends": "pkg/cfg"` beside a file `pkg/cfg` is TS6053.
+ */
+function packageSpellings(base: string): string[] {
+  return base.endsWith('.json') ? [base, ...impliedSpellings(base)] : impliedSpellings(base);
+}
+
+/**
+ * The first of `spellings` that is a readable file. Every spelling looked at
+ * is recorded in `tried`, and so is the real path of what is there (the file
+ * found, or a directory in its place), or the one a missing spelling would have:
+ * a package linked from `node_modules` is a file of this repository under another name.
+ */
+async function firstReadableConfig(
+  spellings: readonly string[],
+  tried: Set<string>,
+): Promise<string | null> {
+  const missing: string[] = [];
+  const found = await firstFileAmong(spellings, tried, missing);
+  // The file a link would lead to is the repository file whose creation or
+  // deletion changes this resolution, also when a later spelling was found.
+  const wouldBe = await Promise.all(
+    missing.map((candidate) => realPathBelowMissingTail(candidate)),
+  );
+  for (const target of wouldBe) tried.add(target);
+  return found;
+}
+
+/** The first candidate that is a file; spellings that are not there go to `missing`. */
+async function firstFileAmong(
+  candidates: readonly string[],
+  tried: Set<string>,
+  missing: string[],
+): Promise<string | null> {
+  for (const candidate of candidates) {
+    tried.add(candidate);
     try {
       const stat = await fs.stat(candidate);
+      // A directory counts as looked at too: a file that was there before is one this read lost.
+      tried.add(await fs.realpath(candidate));
       if (stat.isFile()) return candidate;
     } catch {
-      // try the next spelling
+      missing.push(candidate); // not there (yet, or any more)
     }
   }
   return null;
+}
+
+// A chain of links longer than this is treated as a loop.
+const MAX_LINK_HOPS = 16;
+
+/**
+ * `target` with its existing part resolved through links and the missing tail
+ * appended. A link that is itself there while what it points to is gone (a
+ * workspace package that was deleted) is followed by its text.
+ */
+async function realPathBelowMissingTail(target: string, hops = 0): Promise<string> {
+  try {
+    return await fs.realpath(target);
+  } catch {
+    const linked = hops < MAX_LINK_HOPS ? await danglingLinkTarget(target) : undefined;
+    if (linked !== undefined) return realPathBelowMissingTail(linked, hops + 1);
+    const parent = path.dirname(target);
+    if (parent === target) return target;
+    return path.join(await realPathBelowMissingTail(parent, hops), path.basename(target));
+  }
+}
+
+/** Where a symbolic link points; undefined when `link` is not a link or is not there. */
+async function danglingLinkTarget(link: string): Promise<string | undefined> {
+  try {
+    return path.resolve(path.dirname(link), await fs.readlink(link));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The paths inside the repository that its scan can see: no `node_modules`, nothing outside.
+ * `repoRoots` is the root as the caller named it and its real path: a checkout reached
+ * through a link has its followed files under the second.
+ */
+function repoFiles(repoRoots: readonly string[], absolutePaths: Iterable<string>): string[] {
+  const inside = new Set<string>();
+  for (const absolute of absolutePaths) {
+    for (const root of repoRoots) {
+      const relative = repoPathBelow(root, absolute);
+      if (relative === undefined) continue;
+      inside.add(relative);
+      break;
+    }
+  }
+  return [...inside].sort(compareCodeUnits);
+}
+
+/** `absolute` as a path below `root`, or undefined when it is outside or under `node_modules`. */
+function repoPathBelow(root: string, absolute: string): string | undefined {
+  const relative = path.relative(root, absolute);
+  if (!relative || path.isAbsolute(relative)) return undefined;
+  const segments = relative.split(path.sep);
+  if (segments[0] === '..' || segments.includes('node_modules')) return undefined;
+  return segments.join('/');
+}
+
+/** `repoRoot` and, when it differs, the directory it really is. */
+async function rootsOf(repoRoot: string): Promise<string[]> {
+  try {
+    const real = await fs.realpath(repoRoot);
+    return real === repoRoot ? [repoRoot] : [repoRoot, real];
+  } catch {
+    return [repoRoot];
+  }
 }
 
 async function findTsconfigFiles(repoRoot: string): Promise<string[]> {
