@@ -22,6 +22,7 @@
 import { indexPhpFluentArguments } from './fluent-arguments.js';
 import {
   phpCallerPrivateOwners,
+  phpCallScopes,
   phpMemberIsAccessible,
   phpUsingClasses,
 } from './member-visibility.js';
@@ -397,15 +398,79 @@ type ResolveAt = (ownerId: string, privateOnly: boolean) => ReceiverMemberResolu
 
 /** A private method of the class the call is written in outranks the receiver's own. */
 function resolveCallerPrivate(
-  callerOwners: ReturnType<typeof phpCallerPrivateOwners>,
+  callerOwners: readonly string[],
   resolveAt: ResolveAt,
 ): ReceiverMemberResolution | undefined {
-  for (const ownerId of callerOwners.owners) {
+  for (const ownerId of callerOwners) {
     const found = resolveAt(ownerId, true);
-    // A trait used by classes that disagree binds to a different method in each.
-    if (found) return callerOwners.depends ? { kind: 'ambiguous', candidateIds: [] } : found;
+    if (found) return found;
   }
   return undefined;
+}
+
+/** Whether two resolutions bind to one declaration (or are the same refusal). */
+function sameResolution(a: ReceiverMemberResolution, b: ReceiverMemberResolution): boolean {
+  if (a.kind !== b.kind) return false;
+  return (
+    a.kind !== 'resolved' || (b.kind === 'resolved' && a.definition.nodeId === b.definition.nodeId)
+  );
+}
+
+/**
+ * The classes a call to a member of `owner` runs in, each with the class that
+ * stands for the receiver there; empty when the call runs in one class. A call
+ * written in a trait runs in each class that uses it. A trait receiver (`$this`
+ * and `self` in a trait) is the using class, and a method of the trait is only
+ * what a class that declares none of its own gets.
+ */
+function classesRunningCall(
+  owner: SymbolDefinition,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+): readonly { readonly receiver: SymbolDefinition; readonly scopeClassId: string }[] {
+  if (owner.type === 'Trait') {
+    return phpUsingClasses(owner.nodeId, indexes).map((user) => ({
+      receiver: user,
+      scopeClassId: user.nodeId,
+    }));
+  }
+  const scopes = phpCallScopes(site.inScope, indexes);
+  return scopes.length > 1 ? scopes.map((id) => ({ receiver: owner, scopeClassId: id })) : [];
+}
+
+/**
+ * Resolve a member call once for each class it runs in. It resolves when every
+ * class reaches the same declaration; classes that reach different ones (a class
+ * with its own override) or that lack the member (php fails there at run time)
+ * leave it ambiguous, as for any receiver with several classes. A subclass of one
+ * of those classes that overrides the method is not asked, as for `$this` in a
+ * class. `undefined` when the call runs in one class or none.
+ */
+function resolveInEachClass(
+  owner: SymbolDefinition,
+  name: string,
+  site: ReferenceSite,
+  indexes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  excludeMember?: (member: SymbolDefinition) => boolean,
+): ReceiverMemberResolution | undefined {
+  const runs = classesRunningCall(owner, site, indexes);
+  const found = runs.map((run) =>
+    resolvePhpReceiverMember(
+      run.receiver,
+      name,
+      site,
+      indexes,
+      model,
+      excludeMember,
+      run.scopeClassId,
+    ),
+  );
+  const first = found[0];
+  if (first === undefined) return undefined;
+  return found.every((result) => result !== undefined && sameResolution(result, first))
+    ? first
+    : { kind: 'ambiguous', candidateIds: [] };
 }
 
 function resolvePhpReceiverMember(
@@ -418,11 +483,9 @@ function resolvePhpReceiverMember(
   scopeClassId?: string,
 ): ReceiverMemberResolution | undefined {
   if (!['call', 'read', 'write'].includes(site.kind)) return undefined;
-  // `$this` and `self` in a trait name the class that uses it, where a class
-  // that declares its own method of that name outranks the trait's.
-  if (owner.type === 'Trait') {
-    const onUsers = resolveOnTraitUsers(owner, name, site, indexes, model, excludeMember);
-    if (onUsers) return onUsers;
+  if (scopeClassId === undefined) {
+    const inEachClass = resolveInEachClass(owner, name, site, indexes, model, excludeMember);
+    if (inEachClass) return inEachClass;
   }
   const members = site.kind === 'call' ? model.methods : model.fields;
   const resolveAt: ResolveAt = (ownerId, privateOnly) =>
@@ -436,7 +499,9 @@ function resolvePhpReceiverMember(
       excludeMember,
       scopeClassId,
     );
-  const callerOwners = phpCallerPrivateOwners(owner.nodeId, site.inScope, indexes, scopeClassId);
+  const callerScope = scopeClassId ?? phpCallScopes(site.inScope, indexes)[0];
+  const callerOwners =
+    callerScope === undefined ? [] : phpCallerPrivateOwners(owner.nodeId, callerScope, indexes);
   const privateFirst = resolveCallerPrivate(callerOwners, resolveAt);
   if (privateFirst) return privateFirst;
   for (const ownerId of [owner.nodeId, ...indexes.methodDispatch.mroFor(owner.nodeId)]) {
@@ -444,36 +509,6 @@ function resolvePhpReceiverMember(
     if (found) return found;
   }
   return { kind: 'ambiguous', candidateIds: [] };
-}
-
-/**
- * A member a trait names on `$this` or `self` belongs to the classes that use the
- * trait, each running the call in its own scope: the trait's own method of that
- * name is only what a class that does not declare it gets. The call resolves
- * when every class the index knows to use the trait resolves it to the same
- * definition; a class that lacks the member (php fails there at run time) or a
- * different one (its own override) leaves it ambiguous, as for any receiver with
- * several classes. A subclass of a user that overrides the method is not asked,
- * as for `$this` in a class. `undefined` when no class is known to use the trait.
- */
-function resolveOnTraitUsers(
-  trait: SymbolDefinition,
-  name: string,
-  site: ReferenceSite,
-  indexes: ScopeResolutionIndexes,
-  model: SemanticModel,
-  excludeMember?: (member: SymbolDefinition) => boolean,
-): ReceiverMemberResolution | undefined {
-  const found = phpUsingClasses(trait.nodeId, indexes).map((user) =>
-    resolvePhpReceiverMember(user, name, site, indexes, model, excludeMember, user.nodeId),
-  );
-  if (found.length === 0) return undefined;
-  const first = found[0];
-  if (first?.kind !== 'resolved') return { kind: 'ambiguous', candidateIds: [] };
-  const agree = found.every(
-    (result) => result?.kind === 'resolved' && result.definition.nodeId === first.definition.nodeId,
-  );
-  return agree ? first : { kind: 'ambiguous', candidateIds: [] };
 }
 
 const phpScopeResolver: ScopeResolver = {

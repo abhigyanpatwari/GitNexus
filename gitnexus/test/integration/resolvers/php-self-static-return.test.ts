@@ -1154,3 +1154,61 @@ class O9 { use T9; public static function m(): string { return __METHOD__; } }
     expect(targets(caller)).toEqual([]);
   });
 });
+
+// php 8.6: a private trait method is one declaration however many classes in a
+// hierarchy use the trait. `(new Ba)->f(new Sa)` and `(new Sa)->f(new Sa)` both
+// print `Ta::p`; when `Sb` declares its own private `p`, `(new Bb)->f(new Sb)`
+// prints `Tb::p` and `(new Sb)->f(new Sb)` prints `Sb::p`. Two unrelated users
+// that leave the method alone both run `Td::p` from `$this`; one that declares
+// its own (`Be`) runs that instead.
+describe('PHP private trait methods used by a class and its subclass', () => {
+  const result = useFixture('php-trait-private-shared-use', {
+    'src/Shared.php': `<?php
+namespace App;
+
+trait Ta {
+    private function p(): string { return __METHOD__; }
+    public function fa(Sa $s): string { return $s->p(); }
+}
+class Ba { use Ta; }
+class Sa extends Ba { use Ta; }
+
+trait Tb {
+    private function p(): string { return __METHOD__; }
+    public function fb(Sb $s): string { return $s->p(); }
+}
+class Bb { use Tb; }
+class Sb extends Bb { use Tb; private function p(): string { return __METHOD__; } }
+
+trait Td {
+    private function p(): string { return __METHOD__; }
+    public function gd(): string { return $this->p(); }
+}
+class Ad { use Td; }
+class Bd { use Td; }
+
+trait Te {
+    private function p(): string { return __METHOD__; }
+    public function ge(): string { return $this->p(); }
+}
+class Ae { use Te; }
+class Be { use Te; private function p(): string { return __METHOD__; } }
+`,
+  });
+
+  const targets = (caller: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.rel.targetId.startsWith('Method:'))
+      .map((c) => c.rel.targetId);
+
+  it.each([
+    ['fa', 'Ta.p'],
+    ['gd', 'Td.p'],
+  ])('%s reaches the one declaration %s', (caller, target) => {
+    expect(targets(caller)).toEqual([`Method:src/Shared.php:${target}#0`]);
+  });
+
+  it.each(['fb', 'ge'])('%s has no single target: the copies differ', (caller) => {
+    expect(targets(caller)).toEqual([]);
+  });
+});

@@ -58,7 +58,7 @@ export function phpMemberIsAccessible(
   scopeClassId?: string,
 ): boolean {
   if (!member.restrictedVisibility) return true;
-  const scopes = scopeClassId === undefined ? callScopes(inScope, indexes) : [scopeClassId];
+  const scopes = scopeClassId === undefined ? phpCallScopes(inScope, indexes) : [scopeClassId];
   return scopes.length > 0 && scopes.every((id) => reachableFrom(id, member, ownerId, indexes));
 }
 
@@ -77,7 +77,10 @@ export function phpUsingClasses(
  * class, or for a trait every class the index knows to use it (the trait alone
  * when none). Empty outside any class.
  */
-function callScopes(inScope: ScopeId, indexes: ScopeResolutionIndexes): readonly string[] {
+export function phpCallScopes(
+  inScope: ScopeId,
+  indexes: ScopeResolutionIndexes,
+): readonly string[] {
   const caller = findEnclosingClassDef(inScope, indexes, { stopAtUnnamedClass: true });
   if (!caller) return [];
   const users = caller.type === 'Trait' ? phpUsingClasses(caller.nodeId, indexes) : [];
@@ -86,30 +89,16 @@ function callScopes(inScope: ScopeId, indexes: ScopeResolutionIndexes): readonly
 
 /**
  * The declaring owners whose PRIVATE method of the called name a call written in
- * `inScope` binds to before it looks at the receiver's own class. PHP resolves a
- * private method against the class the call is written in: inside `Parent`, a
- * call on a `Child` receiver reaches `Parent`'s private method even when `Child`
- * declares one of the same name. That holds when the calling class is an ancestor
- * of the receiver's class; the owners are the calling class and the traits it
- * composes (their members were copied into it). A call written in a trait runs in
- * each using class: `depends` is set when those classes disagree, and the owners
- * are then those of all of them.
+ * `scopeClassId`, the class it runs in, binds to before it looks at the
+ * receiver's own class. PHP resolves a private method against the class the call
+ * is written in: inside `Parent`, a call on a `Child` receiver reaches `Parent`'s
+ * private method even when `Child` declares one of the same name. That holds when
+ * the calling class is an ancestor of the receiver's class; the owners are the
+ * calling class and the traits it composes (their members were copied into it).
+ * A call written in a trait runs in each class using it: the caller asks once for
+ * each of them and compares what they reach.
  */
 export function phpCallerPrivateOwners(
-  receiverOwnerId: string,
-  inScope: ScopeId,
-  indexes: ScopeResolutionIndexes,
-  scopeClassId?: string,
-): { readonly owners: readonly string[]; readonly depends: boolean } {
-  const scopes = scopeClassId === undefined ? callScopes(inScope, indexes) : [scopeClassId];
-  const perScope = scopes.map((id) => ownersInScope(receiverOwnerId, id, indexes));
-  return {
-    owners: [...new Set(perScope.flat())],
-    depends: perScope.some((owners) => owners.join() !== perScope[0].join()),
-  };
-}
-
-function ownersInScope(
   receiverOwnerId: string,
   scopeClassId: string,
   indexes: ScopeResolutionIndexes,
