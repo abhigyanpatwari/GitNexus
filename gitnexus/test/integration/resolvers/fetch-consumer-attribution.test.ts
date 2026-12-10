@@ -1,10 +1,13 @@
 import { describe, it, expect, beforeAll } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'path';
 import {
   FIXTURES,
   getNodesByLabelFull,
   getRelationships,
   runPipelineFromRepo,
+  writeFixtureRepo,
   type PipelineResult,
 } from './helpers.js';
 
@@ -59,5 +62,102 @@ describe('FETCHES consumer attribution through the pipeline (#3644)', () => {
       .map((e) => `${e.sourceFilePath}:${e.source}`)
       .sort();
     expect(callers).toEqual(['src/app.ts:loadApp', 'src/header.ts:refreshHeader']);
+  });
+
+  it('links ordinary GET and POST fetch calls only to the matching HTTP verb route (#4569)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-fetch-method-match-'));
+    try {
+      writeFixtureRepo(dir, {
+        'server.js': `const express = require('express');
+const app = express();
+function listCats(req, res) { res.json([]); }
+function addCat(req, res) { res.json({}); }
+app.get('/api/cats', listCats);
+app.post('/api/cats', addCat);
+module.exports = app;
+`,
+        'client-get.js': `export function plainLiteral() {
+  return fetch('/api/cats');
+}
+`,
+        'client-post.js': `export function postLiteral() {
+  return fetch('/api/cats', { method: 'POST' });
+}
+`,
+        'client-dynamic.js': `export function dynamicMethod(m) {
+  return fetch('/api/cats', { method: m });
+}
+export function spreadOptions(opts) {
+  return fetch('/api/cats', { ...opts });
+}
+`,
+      });
+      const methodResult = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
+      const targetsFor = (file: string) =>
+        getRelationships(methodResult, 'FETCHES')
+          .filter((e) => e.sourceFilePath === file)
+          .map((e) => e.rel.targetId)
+          .sort();
+
+      expect(targetsFor('client-get.js')).toEqual(['Route:GET /api/cats']);
+      expect(targetsFor('client-post.js')).toEqual(['Route:POST /api/cats']);
+      expect(targetsFor('client-dynamic.js')).toEqual([
+        'Route:GET /api/cats',
+        'Route:POST /api/cats',
+      ]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back HEAD to Express GET without overriding explicit HEAD and ranks compatible verbs first (#4576)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-fetch-head-rank-'));
+    try {
+      writeFixtureRepo(dir, {
+        'server.js': `const express = require('express');
+const app = express();
+function headableGet(req, res) { res.end(); }
+function explicitGet(req, res) { res.end(); }
+function explicitHead(req, res) { res.end(); }
+function oldItem(req, res) { res.json({}); }
+function newItem(req, res) { res.json({}); }
+app.get('/headable', headableGet);
+app.get('/explicit', explicitGet);
+app.head('/explicit', explicitHead);
+app.get('/items/old', oldItem);
+app.post('/items/new', newItem);
+module.exports = app;
+`,
+        'client-head-fallback.js': `export function checkHeadable() {
+  return fetch('/headable', { method: 'HEAD' });
+}
+`,
+        'client-head-explicit.js': `export function checkExplicit() {
+  return fetch('/explicit', { method: 'HEAD' });
+}
+`,
+        'client-template-get.js': `export function getItem(id) {
+  return fetch(\`/items/\${id}\`);
+}
+`,
+        'client-template-unknown.js': `export function dynamicItem(id, opts) {
+  return fetch(\`/items/\${id}\`, opts);
+}
+`,
+      });
+      const result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
+      const targetsFor = (file: string) =>
+        getRelationships(result, 'FETCHES')
+          .filter((e) => e.sourceFilePath === file)
+          .map((e) => e.rel.targetId)
+          .sort();
+
+      expect(targetsFor('client-head-fallback.js')).toEqual(['Route:GET /headable']);
+      expect(targetsFor('client-head-explicit.js')).toEqual(['Route:HEAD /explicit']);
+      expect(targetsFor('client-template-get.js')).toEqual(['Route:GET /items/old']);
+      expect(targetsFor('client-template-unknown.js')).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
