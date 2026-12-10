@@ -137,13 +137,10 @@ function opaqueRustItem(node: SyntaxNode): boolean {
       'PartialOrd',
     ]);
     const args = attr?.lastNamedChild?.text;
-    return (
-      !args ||
-      !args
-        .slice(1, -1)
-        .split(',')
-        .every((arg) => !arg.trim() || builtins.has(arg.trim()))
-    );
+    return !args
+      ?.slice(1, -1)
+      .split(',')
+      .every((arg) => !arg.trim() || builtins.has(arg.trim()));
   }
   return name !== undefined && !BUILTIN_ATTRIBUTES.has(name);
 }

@@ -316,7 +316,8 @@ function fundamentalIdentity(type: string): string | undefined {
   const words = type
     .split(/\s+/)
     .filter((word) => word !== 'int' && (word !== 'signed' || type.includes('char')));
-  return words.sort(compareCodeUnits).join(' ') || 'int';
+  words.sort(compareCodeUnits);
+  return words.join(' ') || 'int';
 }
 
 type CppIndexRoute = Extract<ElementAccessRoute, { kind: 'index' }>;

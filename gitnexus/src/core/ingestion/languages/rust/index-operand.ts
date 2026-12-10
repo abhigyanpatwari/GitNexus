@@ -64,7 +64,7 @@ const RADIX_DIGITS: Readonly<Record<string, RegExp>> = {
   '0o': /^[0-7]+$/,
   '0x': /^[\da-f]+$/i,
 };
-const MAX_USIZE = 0xffff_ffff_ffff_ffffn;
+const MAX_USIZE = (1n << 64n) - 1n;
 
 function lintAllows(attribute: SyntaxNode, lint: string): boolean | undefined {
   for (const match of attribute.text.matchAll(LINT_LEVEL)) {

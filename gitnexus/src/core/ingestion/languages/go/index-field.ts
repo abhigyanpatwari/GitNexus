@@ -19,10 +19,9 @@ function fieldReceiver(via: NonNullable<Route['declarationContext']>): string | 
   if (!names) {
     names = new Map();
     for (const site of sites) {
-      const chain = site.receiverChain && decodeReceiverChain(site.receiverChain);
+      const chain = site.receiverChain ? decodeReceiverChain(site.receiverChain) : undefined;
       if (
-        chain &&
-        chain.steps.length === 2 &&
+        chain?.steps.length === 2 &&
         chain.steps[0].kind === 'field' &&
         chain.steps[1].kind === 'index'
       )

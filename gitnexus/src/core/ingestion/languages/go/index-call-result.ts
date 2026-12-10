@@ -136,7 +136,7 @@ function goIndexedReturn(
   if (
     substituted &&
     (names.some((token) => refs.has(token) && !refs.get(token)) ||
-      !/^[\p{L}\p{N}_\s\[\]*]+$/u.test(returnType))
+      !/^[\p{L}\p{N}_\s[\]*]+$/u.test(returnType))
   )
     return;
   const type = substituted

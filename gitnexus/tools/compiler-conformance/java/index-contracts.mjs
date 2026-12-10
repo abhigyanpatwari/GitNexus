@@ -1,3 +1,4 @@
+import { runInSequence } from '../../../test/helpers/run-in-sequence.mjs';
 import { compareCodeUnits } from '../compare.mjs';
 import {
   copyResolutionProject,
@@ -62,6 +63,8 @@ async function verifyIndexOperands(name, accepted) {
 }
 
 export async function checkIndexContracts() {
-  for (const [name, accepted] of Object.entries(projects))
-    await verifyIndexOperands(name, accepted);
+  // One pipeline at a time: the cases share a native database and process-wide settings.
+  await runInSequence(Object.entries(projects), ([name, accepted]) =>
+    verifyIndexOperands(name, accepted),
+  );
 }

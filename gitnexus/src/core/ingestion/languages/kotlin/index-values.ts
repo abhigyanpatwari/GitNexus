@@ -38,7 +38,7 @@ function simpleValue(node: SyntaxNode | undefined): string | undefined {
 
 function safeInteger(token: string): bigint {
   const clean = token.replaceAll('_', '');
-  if (clean.length > 65 || !/^(?:0x[0-9a-f]+|0b[01]+|[0-9]+)$/i.test(clean)) return 1n << 64n;
+  if (clean.length > 65 || !/^(?:0x[0-9a-f]+|0b[01]+|\d+)$/i.test(clean)) return 1n << 64n;
   return BigInt(clean);
 }
 

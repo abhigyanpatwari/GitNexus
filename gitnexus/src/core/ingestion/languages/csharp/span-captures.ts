@@ -69,9 +69,9 @@ export function recordSpanCaptures(facts: SpanCaptureFacts, method: SyntaxNode |
     const receiver = access.childForFieldName('expression');
     if (receiver?.type !== 'identifier' || !parameters.has(receiver.text)) continue;
     if (capturesParameter(access, method, receiver.text)) {
-      (facts.capturedSpanSites ??= {})[
-        `${access.startPosition.row + 1}:${access.startPosition.column}`
-      ] = true;
+      facts.capturedSpanSites ??= {};
+      facts.capturedSpanSites[`${access.startPosition.row + 1}:${access.startPosition.column}`] =
+        true;
     }
   }
 }

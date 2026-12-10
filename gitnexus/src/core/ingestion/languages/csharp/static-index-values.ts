@@ -64,10 +64,11 @@ export function recordStaticIndexMembers(
   const body = owner.childForFieldName('body');
   if (body?.namedChildren.some((m) => m.type.startsWith('preproc_')) ?? true) return;
   const values = body.namedChildren.flatMap(staticMember);
-  if (values.length)
-    (facts.staticIndexMembers ??= {})[
-      `${owner.startPosition.row + 1}:${owner.startPosition.column}`
-    ] = values;
+  if (values.length) {
+    facts.staticIndexMembers ??= {};
+    facts.staticIndexMembers[`${owner.startPosition.row + 1}:${owner.startPosition.column}`] =
+      values;
+  }
 }
 
 interface StaticValues {

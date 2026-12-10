@@ -94,7 +94,10 @@ export function recordIndexerBase(
   recordConversions(facts, key, members);
   if (facts.indexerBases[key] === '' && members) {
     const result = rootSliceResult(members);
-    if (result) (facts.rootSlices ??= {})[key] = result;
+    if (result) {
+      facts.rootSlices ??= {};
+      facts.rootSlices[key] = result;
+    }
   }
 }
 
@@ -175,7 +178,8 @@ function recordConversions(
     if (!target || !isCsharpReservedTypeKeyword(target)) return;
     results.push(target);
   }
-  (facts.implicitResults ??= {})[owner] = results;
+  facts.implicitResults ??= {};
+  facts.implicitResults[owner] = results;
 }
 
 export function csharpImplicitIndexResults(

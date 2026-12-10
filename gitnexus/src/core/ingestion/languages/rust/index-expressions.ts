@@ -65,7 +65,6 @@ export function rustUnboundedIndex(node: SyntaxNode): string | undefined {
       return;
     if (parent.type === 'block' && !safeEarlierStatements(child, variable)) return;
   }
-  return;
 }
 
 export function standardRustExpression(node: SyntaxNode): string | undefined {

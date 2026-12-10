@@ -33,21 +33,37 @@ function escapedBytes(escape: string): Buffer | undefined {
   if (value <= 255) return Buffer.from([value]);
 }
 
+/** Sticky patterns for the pieces of an interpreted string tag; their first characters never overlap. */
+const TAG_TOKENS = [
+  /[^\\]+/y,
+  /\\[abfnrtv"\\]/y,
+  /\\[0-7]{3}/y,
+  /\\x[\da-fA-F]{2}/y,
+  /\\u[\da-fA-F]{4}/y,
+  /\\U[\da-fA-F]{8}/y,
+];
+
+function nextTagToken(content: string, pos: number): string | undefined {
+  for (const pattern of TAG_TOKENS) {
+    pattern.lastIndex = pos;
+    const match = pattern.exec(content);
+    if (match) return match[0];
+  }
+}
+
 function tagBytes(tag: string | undefined): string | undefined {
   if (!tag) return '';
   const content = tag.slice(1, -1);
   if (tag.startsWith('`')) return Buffer.from(content.replaceAll('\r', '')).toString('hex');
   const chunks: Buffer[] = [];
-  const tokens =
-    /[^\\]+|\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|U[\da-fA-F]{8}|[0-7]{3}|[abfnrtv"\\])/gy;
   let pos = 0;
   while (pos < content.length) {
-    const token = tokens.exec(content)?.[0];
+    const token = nextTagToken(content, pos);
     if (!token) return;
     const bytes = token.startsWith('\\') ? escapedBytes(token) : Buffer.from(token);
     if (!bytes) return;
     chunks.push(bytes);
-    pos = tokens.lastIndex;
+    pos += token.length;
   }
   return Buffer.concat(chunks).toString('hex');
 }
