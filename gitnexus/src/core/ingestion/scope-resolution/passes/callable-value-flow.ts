@@ -1850,6 +1850,7 @@ function sameParameterTypeClass(left: ParameterTypeClass, right: ParameterTypeCl
     left.pointerDepth === right.pointerDepth &&
     (left.typeIdentity ?? left.base) === (right.typeIdentity ?? right.base) &&
     left.referenceKind === right.referenceKind &&
+    left.forwardingReference === right.forwardingReference &&
     (left.pointerCv ?? 'none') === (right.pointerCv ?? 'none') &&
     left.pointeeKind === right.pointeeKind &&
     sameOptionalArray(left.templateArguments, right.templateArguments) &&
