@@ -216,6 +216,12 @@ interface Spelling {
   otherPackage?: boolean;
   /** Which declaration javac binds the name to. */
   binds: (kind: Kind) => 'spring' | 'other';
+  /**
+   * Set when the file alone cannot show the binding javac makes: the extractors then read the
+   * name as the framework's. An unresolvable qualifier is the one case (`@foo.GetMapping`); the
+   * Spring product check `fqn-openfeign-consumers-two-segment-fqn-with` pins that reading.
+   */
+  unprovable?: boolean;
 }
 
 const none = (): string => '';
@@ -295,6 +301,7 @@ const SPELLINGS: Spelling[] = [
     before: none,
     spell: (kind) => `foreign.${kind.name}`,
     binds: () => 'other',
+    unprovable: true,
   },
   {
     label: 'a single-type import of a type of another package',
@@ -321,6 +328,8 @@ interface Row {
   /** The binary name of the class the probe reads. */
   probe: string;
   binds: 'spring' | 'other';
+  /** What the extractors read: javac's binding, or the framework's where the file cannot show it. */
+  reads: 'spring' | 'other';
 }
 
 const probeClass = (kind: Kind): string => (kind.inheritance ? 'Impl' : 'Ctl');
@@ -340,6 +349,7 @@ function buildRow(kind: Kind, spelling: Spelling): Row {
     source,
     probe: `${spelling.wrap?.probe ?? ''}${probeClass(kind)}`,
     binds: spelling.binds(kind),
+    reads: spelling.unprovable ? 'spring' : spelling.binds(kind),
   };
 }
 
@@ -413,8 +423,9 @@ function groupInherited(source: string): string[] {
 
 describe('Spring annotations are read only where the name binds to the framework type', () => {
   for (const row of ROWS) {
-    const expected = row.binds === 'spring' ? row.kind.expectSpring : row.kind.expectOther;
-    it(`${row.label} (javac: ${row.binds})`, async () => {
+    const expected = row.reads === 'spring' ? row.kind.expectSpring : row.kind.expectOther;
+    const note = row.reads === row.binds ? '' : ', read as the framework type';
+    it(`${row.label} (javac: ${row.binds}${note})`, async () => {
       if (row.kind.inheritance) {
         assert.deepEqual(ingestionInherited(row.source), expected);
         assert.deepEqual(groupInherited(row.source), expected);

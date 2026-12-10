@@ -151,9 +151,10 @@ function supertypeNames(type: Parser.SyntaxNode): string[] {
 /**
  * One resolver for the question every Spring route recogniser asks: does this annotation name
  * denote the framework's annotation here? The name binds as javac binds it: a qualified name
- * denotes the framework's type only when its qualifier is the framework's package written out
- * (a type of the file, or any other package, names another type; Spring declares no nested
- * annotation, so a type as qualifier never reaches it); a simple name binds to the innermost type
+ * denotes the framework's type when its qualifier is the framework's package written out and
+ * another type when its qualifier is a type of the file or one it imports (Spring declares no
+ * nested annotation, so a type as qualifier never reaches it); under any other qualifier it stays
+ * `unproven`, because the file cannot show that such a package exists. A simple name binds to the innermost type
  * in scope at the annotated declaration, which is a member type of an enclosing type, declared or
  * inherited from a supertype declared in the file, then a top-level type of the file, then a
  * single-type import (a single static import of that name too), then the types of an on-demand
@@ -213,11 +214,15 @@ class AnnotationScope {
     qualifier: string,
     name: string,
   ): AnnotationBinding {
-    const homes = HOMES.get(name);
-    if (homes) return homes.includes(qualifier) ? 'spring' : 'foreign';
-    // A vendor alias lives in a package of its own; a qualifier that is a type of the file is not it.
+    if (HOMES.get(name)?.includes(qualifier)) return 'spring';
+    // A qualifier that is a type of the file, or a type the file imports, names a member of that
+    // type. Any other qualifier is a package the file cannot look into: javac would bind the name
+    // there, but the file alone does not show that the package exists, so the name stays unproven.
     const first = qualifier.split('.')[0];
-    return this.declaredInScope(annotation, first, ANY_TYPE) ? 'foreign' : 'unproven';
+    this.imports ??= readImports(this.root);
+    return this.declaredInScope(annotation, first, ANY_TYPE) || this.imports.single.has(first)
+      ? 'foreign'
+      : 'unproven';
   }
 
   /** Whether a type of the file that `lookup` accepts, named `name`, is in scope for `annotation`. */
