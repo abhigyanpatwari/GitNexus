@@ -4,6 +4,8 @@ import { selectImportedConstructor } from './constructor-overload.js';
 import {
   declaredValueMembers,
   declaredValueType,
+  frameworkFieldType,
+  frameworkGuid,
   type ConstructorArgumentValue,
   type ConstructorValueLookup,
 } from './constructor-value-names.js';
@@ -200,7 +202,7 @@ interface NameSpace {
 interface BoundName {
   readonly path: string;
   readonly space: NameSpace;
-  /** An alias to a reserved keyword retains the framework type even beside an escaped source name. */
+  /** A framework type bound after checking declarations, including through a using alias. */
   readonly predefinedType?: string;
   readonly frameworkCollection?: boolean;
   /** Absent for a namespace. Multiple declarations may form one partial type. */
@@ -447,7 +449,9 @@ function member(space: NameSpace, path: string): BoundName | null | undefined {
   if (match) return match;
   if (space.local?.namespaces.has(path) || space.references.some((ref) => ref.namespaces.has(path)))
     return { path, space };
-  const predefinedType = space.includeFrameworkKeywords && csharpSystemKeyword(path);
+  const predefinedType =
+    space.includeFrameworkKeywords &&
+    (csharpSystemKeyword(path) ?? (path === frameworkGuid ? path : undefined));
   if (predefinedType) return { path, space, predefinedType };
   const framework = space.includeFrameworkCollections && frameworkCollectionMember(path);
   if (framework) return { path, space, frameworkCollection: framework === 'type' };
@@ -1494,7 +1498,7 @@ class CsharpConstructorNames {
   ): ConstructorArgumentValue | undefined {
     if (isTypeParameterCall(access.call, lookup.qualifier ?? lookup.name)) return undefined;
     if (lookup.qualifier) {
-      return this.enumValue(lookup.qualifier, lookup, start, owner, access);
+      return this.qualifiedValue(lookup.qualifier, lookup, start, owner, access);
     }
     const head = canonicalName(lookup.name);
     const query = {
@@ -1515,7 +1519,7 @@ class CsharpConstructorNames {
     return lookup.fallbackType ? { type: lookup.fallbackType } : undefined;
   }
 
-  private enumValue(
+  private qualifiedValue(
     qualifier: string,
     lookup: ConstructorValueLookup,
     start: NameScope,
@@ -1526,15 +1530,16 @@ class CsharpConstructorNames {
     const name = writtenCsharpTypePath(qualifier);
     if (!name.alias && this.qualifierValueClaim(name.path.split('.')[0], start, owner, access))
       return undefined;
-    const type = this.lookup(qualifier, start, owner, false, access);
-    if (
-      type?.types?.[0]?.type !== 'Enum' ||
-      !typeAccessible(type, access) ||
-      !type.types[0].enumMembers?.includes(canonicalName(lookup.name))
-    )
-      return undefined;
-    const spelling = this.rootedSpelling(type, owner);
-    return spelling ? { type: spelling } : undefined;
+    const type = this.conversionType(
+      qualifier,
+      { start, owner, access, insideDirective: false },
+      true,
+    );
+    if (!type) return undefined;
+    const field = frameworkFieldType(type.predefinedType, canonicalName(lookup.name));
+    if (field) return { type: field };
+    const member = this.valueMember(type, lookup, access);
+    return member ? this.readValue(member, lookup, owner, access) : undefined;
   }
 
   private qualifierValueClaim(
@@ -1717,9 +1722,12 @@ class CsharpConstructorNames {
       this.conversionLocation(name, site, bound, bindings, formalOwner);
     return selectImportedConstructor(bound.types, call, accessDomain(bound, access), {
       substitutions,
-      isBuiltinType: (name, expected = name) => {
-        if (expected !== name)
-          return this.conversionType(name, location(name), true)?.predefinedType === expected;
+      isBuiltinType: (name, expected = name, formalOwner) => {
+        if (expected !== name || expected === frameworkGuid)
+          return (
+            this.conversionType(name, location(name, formalOwner), true)?.predefinedType ===
+            expected
+          );
         const type = this.isValueTypeArgument(name, site, 0);
         return typeof type !== 'string' && type.identity === name;
       },
@@ -1897,11 +1905,13 @@ class CsharpConstructorNames {
     const target = this.directiveTarget(site, owner, space);
     if (
       !target ||
-      Boolean(target.types || target.frameworkCollection) !== Boolean(site.directive.importsMembers)
+      Boolean(target.types || target.frameworkCollection || target.predefinedType) !==
+        Boolean(site.directive.importsMembers)
     )
       return undefined;
     const type = descend(target, [head]);
-    if (!type?.types && !type?.frameworkCollection) return type === null ? null : undefined;
+    if (!type?.types && !type?.frameworkCollection && !type?.predefinedType)
+      return type === null ? null : undefined;
     return { ...type, viaStaticImport: site.directive.importsMembers };
   }
 
@@ -1928,6 +1938,7 @@ class CsharpConstructorNames {
   }
 
   private sameImport(a: BoundName, b: BoundName, owner: Project, access?: AccessSite): boolean {
+    if (a.predefinedType || b.predefinedType) return a.predefinedType === b.predefinedType;
     if (a.frameworkCollection || b.frameworkCollection)
       return a.frameworkCollection === b.frameworkCollection && a.path === b.path;
     return sameConstruction(a, b, (arg, app) => {

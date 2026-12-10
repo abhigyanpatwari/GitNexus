@@ -1118,12 +1118,29 @@ export class CsharpConstructorArguments {
     };
   }
 
+  private qualifiedMember(receiver: SyntaxNode, name: SyntaxNode): ExpressionType {
+    let root: SyntaxNode | null = receiver;
+    while (root?.type === 'member_access_expression') {
+      if (root.childForFieldName('name')?.type !== 'identifier') return unknown;
+      root = root.childForFieldName('expression');
+    }
+    if (root?.type !== 'alias_qualified_name') {
+      if (root?.type !== 'identifier') return unknown;
+      const binding = this.lookup(receiver, canonicalName(root.text));
+      if (binding && !typeScopes.has(binding.declaration?.type ?? '')) return unknown;
+    }
+    return {
+      type: '',
+      lookup: { name: canonicalName(name.text), kind: 'value', qualifier: receiver.text },
+    };
+  }
+
   private member(node: SyntaxNode, depth: number): ExpressionType {
     const receiver = node.childForFieldName('expression');
     const name = node.childForFieldName('name');
     if (!receiver || !name) return unknown;
     if (receiver.type === 'this') return this.binding(node, canonicalName(name.text), depth, true);
-    if (receiver.type !== 'identifier') return unknown;
+    if (receiver.type !== 'identifier') return this.qualifiedMember(receiver, name);
     const qualifier = canonicalName(receiver.text);
     const binding = this.lookup(node, qualifier);
     if (!binding)

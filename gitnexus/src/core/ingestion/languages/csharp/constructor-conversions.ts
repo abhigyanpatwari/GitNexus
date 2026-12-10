@@ -1,9 +1,10 @@
 import type { SourcePosition, SymbolDefinition } from 'gitnexus-shared';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import type {
-  ConstructorArgumentValue,
-  ConstructorValueLookup,
+import {
+  frameworkGuid,
+  type ConstructorArgumentValue,
+  type ConstructorValueLookup,
 } from './constructor-value-names.js';
 import {
   collectionConversion,
@@ -21,7 +22,11 @@ export interface ConstructorTypeContext {
     spelling: string,
     formalOwner?: SymbolDefinition,
   ) => { readonly path: string; readonly argument?: string } | undefined;
-  readonly isBuiltinType?: (spelling: string, expected?: string) => boolean;
+  readonly isBuiltinType?: (
+    spelling: string,
+    expected?: string,
+    formalOwner?: SymbolDefinition,
+  ) => boolean;
   readonly sourceConstruction?: (position: SourcePosition) => ReceiverMemberResolution | undefined;
   readonly argumentValue?: (lookup: ConstructorValueLookup) => ConstructorArgumentValue | undefined;
   readonly classParameterIdentity?: (name: string) => string | undefined;
@@ -120,7 +125,10 @@ function nominal(name: string, types: ConstructorTypeContext, owner?: SymbolDefi
   if (system) return builtin(system);
   if (name === 'nint' || name === 'nuint') return builtin(name);
   const collection = types.collectionTypeOf?.(name, owner);
-  if (!collection) return { name, category: 'unknown' };
+  if (!collection)
+    return types.isBuiltinType?.(name, frameworkGuid, owner)
+      ? builtin(frameworkGuid)
+      : { name, category: 'unknown' };
   const item = collection.path.endsWith('`1')
     ? constructorOperand(collection.argument ?? '', types, owner)
     : undefined;

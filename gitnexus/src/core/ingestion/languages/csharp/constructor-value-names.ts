@@ -11,6 +11,15 @@ export interface ConstructorArgumentValue {
   readonly constantValue?: string;
 }
 
+// These framework fields have no source declaration in the indexed compilation.
+export const frameworkGuid = 'System.Guid';
+
+export function frameworkFieldType(owner: string | undefined, name: string): string | undefined {
+  if (name !== 'Empty') return undefined;
+  if (owner === frameworkGuid) return 'global::System.Guid';
+  return owner === 'string' ? 'string' : undefined;
+}
+
 const memberCache = new WeakMap<ParsedFile, Map<string, SymbolDefinition[]>>();
 
 /** Repeated operator/overload comparisons share the same source declaration index. */
@@ -23,7 +32,8 @@ export function declaredValueMembers(
   if (!members) {
     members = new Map<string, SymbolDefinition[]>();
     for (const def of file.localDefs) {
-      if (!def.ownerId || !def.qualifiedName) continue;
+      // A local variable can carry its containing type's owner ID. The lexical lookup handles it.
+      if (!def.ownerId || !def.qualifiedName || def.type === 'Variable') continue;
       const local = def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1);
       const key = def.ownerId + '\0' + canonicalName(local);
       const existing = members.get(key);

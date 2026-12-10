@@ -38,6 +38,7 @@ public class More {
     ['CaseNullableWiden', 'long?'],
     ['CaseNullReferenceAs', 'Base'],
     ['CaseDefault', 'Base'],
+    ['CaseOpaque', 'object'],
   ])('links the overload selected in %s', (method, parameter) => {
     const targets = calls.targetsOf(`Method:Checks.cs:More.${method}#0`);
     expect(targets.filter((id) => id.startsWith('Constructor:Checks.cs:Pick.Pick#'))).toEqual([
@@ -45,7 +46,7 @@ public class More {
     ]);
   });
 
-  it.each(['CaseDefaultAs', 'CaseBadInnerArity', 'CaseBadInnerAbstract', 'CaseOpaque'])(
+  it.each(['CaseDefaultAs', 'CaseBadInnerArity', 'CaseBadInnerAbstract'])(
     'records a refusal for the operand in %s',
     (method) => {
       const callerId = `Method:Checks.cs:More.${method}#0`;
