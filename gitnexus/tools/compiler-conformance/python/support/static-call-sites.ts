@@ -2,7 +2,16 @@
  * The premise for each exception is recorded at its source range in fixtures.json. */
 export const staticCallSites: Record<string, Record<string, readonly (readonly string[])[]>> = {
   'inline/callable-arguments': {
-    'File:depends.py': [['10:15..10:30'], ['13:29..13:44'], ['16:42..16:67']],
+    'File:depends.py': [
+      ['10:15..10:30'],
+      ['13:29..13:44'],
+      ['16:42..16:67'],
+      ['19:23..19:49'],
+      ['22:28..22:71'],
+      ['25:29..25:54'],
+      ['28:21..28:38'],
+      ['28:46..28:64'],
+    ],
   },
   'inline/implicit-self-return': {
     'Function:app.py:extra_argument': [['47:11..47:33']],

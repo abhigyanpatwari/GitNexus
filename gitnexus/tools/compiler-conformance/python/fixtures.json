@@ -620,6 +620,41 @@
         "end": "16:67",
         "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
         "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "depends.py",
+        "start": "19:23",
+        "end": "19:49",
+        "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "depends.py",
+        "start": "22:28",
+        "end": "22:71",
+        "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "depends.py",
+        "start": "25:29",
+        "end": "25:54",
+        "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "depends.py",
+        "start": "28:21",
+        "end": "28:38",
+        "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "depends.py",
+        "start": "28:46",
+        "end": "28:64",
+        "reason": "depends.py imports external FastAPI before evaluating any of the three Depends expressions. CPython has no FastAPI in this stdlib-only run.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
       }
     ],
     "productCalls": [
@@ -641,6 +676,28 @@
         "target": "depends.py#4:0",
         "source": "get_db",
         "reason": "FastAPI dependency registration links a default to its provider without Python calling that provider while defining the handler.",
+        "product": "product/value-references.ts#preserves Depends calls without adding references from the default"
+      },
+      {
+        "file": "depends.py",
+        "start": "19:42",
+        "end": "19:48",
+        "owner": "depends.py#19:0",
+        "target": "depends.py#4:0",
+        "source": "get_db",
+        "keyword": "dependency",
+        "reason": "FastAPI dependency registration links a keyword argument to its provider without Python calling that provider while defining the handler.",
+        "product": "product/value-references.ts#preserves Depends calls without adding references from the default"
+      },
+      {
+        "file": "depends.py",
+        "start": "22:64",
+        "end": "22:70",
+        "owner": "depends.py#22:0",
+        "target": "depends.py#4:0",
+        "source": "get_db",
+        "keyword": "dependency",
+        "reason": "FastAPI dependency registration links a keyword argument to its provider without Python calling that provider while defining the handler.",
         "product": "product/value-references.ts#preserves Depends calls without adding references from the default"
       }
     ]

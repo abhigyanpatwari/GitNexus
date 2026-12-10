@@ -510,6 +510,18 @@ def typed_handler(db: object=Depends(get_db)):
 
 def annotation_handler(db: Annotated[int, Depends(get_annotated_db)]):
     return db
+
+def keyword_handler(db=Depends(dependency=get_db)):
+    return db
+
+def keyword_after_option(db=Depends(use_cache=False, dependency=get_db)):
+    return db
+
+def other_keyword_handler(db=Depends(use_cache=get_db)):
+    return db
+
+def splat_handler(db=Depends(*sources), other=Depends(**options)):
+    return db
 `,
   });
 
@@ -554,12 +566,19 @@ def annotation_handler(db: Annotated[int, Depends(get_annotated_db)]):
           .filter((edge) => edge.target === 'get_db')
           .map((edge) => edge.source),
       ),
-      ['handler', 'typed_handler'],
+      ['handler', 'keyword_after_option', 'keyword_handler', 'typed_handler'],
     );
-    for (const type of ['USES', 'ACCESSES']) {
+    // Only a callable passed as another keyword is an ordinary value read, at its own range.
+    const reads = {
+      USES: 'rel:USES:File:depends.py->Function:depends.py:get_db:25:47:25:53',
+      ACCESSES: 'rel:ACCESSES:File:depends.py->Function:depends.py:get_db:read:25:47:25:53',
+    };
+    for (const [type, id] of Object.entries(reads)) {
       assert.deepEqual(
-        getRelationships(result(), type).filter((edge) => edge.target === 'get_db'),
-        [],
+        getRelationships(result(), type)
+          .filter((edge) => edge.target === 'get_db')
+          .map((edge) => edge.rel.id),
+        [id],
       );
     }
   });
