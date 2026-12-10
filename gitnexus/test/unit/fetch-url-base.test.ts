@@ -3165,6 +3165,22 @@ describe('a dot segment', () => {
   });
 });
 
+// The edge reason writes a base as `<name>=<path>` and splits at the last `=`: that is exact only
+// while no path holds one. A base path is made of `[\w.~@%-]` segments, so a value with `=` (a
+// query-like or base64-like text) is no base path at all.
+for (const [name, grammar, provider, filePath] of grammars) {
+  describe(`${name}: a base value that holds an equals sign`, () => {
+    const { baseOf, context } = harness(grammar, provider, filePath);
+    it.each(['/api=v1', '/a/b=', '/api/dGVzdA==', '/a?b=c', '/a|b'])(
+      'is no base path: %s',
+      (value) => {
+        expect(baseOf(`const API = '${value}';\nrequest(\`\${API}/users\`);`)).toBeUndefined();
+        expect(context(`export const API = '${value}';`).context.urlConstants()).toEqual([]);
+      },
+    );
+  });
+}
+
 describe('resolveFetchUrlBases', () => {
   const imported = (specifier: string, importedName = 'API'): FetchUrlBase => ({
     kind: 'import',

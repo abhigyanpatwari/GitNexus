@@ -5241,6 +5241,25 @@ async def standalone():
         ]);
       });
 
+      // The edge writes a base as `<name>=<path>`. A path is made of `[\w.~@%-]` only, so it holds
+      // no `=`; a name is the written text of the substitution and may, so the last `=` splits.
+      it('reads a base whose name holds an equals sign', async () => {
+        const source = [
+          'export async function load() {',
+          "  return fetch(`${cfg.get('a=b')}/orders`, { method: 'POST' });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-equals-name',
+            source,
+            [['/api/orders', "fetch-url-match|base:cfg.get('a=b')=/api"]],
+            [['uid-load', 'load', 0, 2]],
+          ),
+        ).toEqual([['http::POST::/api/orders', 'load']]);
+      });
+
       it('guesses no method when the edge has two requests', async () => {
         const source = [
           'export async function createOrder(body: string) {',
