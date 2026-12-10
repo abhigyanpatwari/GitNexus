@@ -13,4 +13,6 @@ public static class Methods {
     public static string Value(this Ticket t, Count value) => "record-struct";
     public static string Maybe(this Ticket t, Count? value) => "nullable-struct";
     public static string Box(this Ticket t, object? value) => "object";
+    public static string Pick(this Ticket t, object? value) => "object";
+    public static string Pick(this Ticket t, Label value) => "label";
 }

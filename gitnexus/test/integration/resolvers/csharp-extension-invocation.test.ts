@@ -95,6 +95,7 @@ checkInvocations(
   [
     ['ValueNull', 'Value', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
     ['RefLike', 'Box', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+    ['Narrower', 'Pick', 'overload-unknown'],
   ],
 );
 
