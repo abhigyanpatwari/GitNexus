@@ -607,6 +607,71 @@ test('an empty entry or interpreter setting counts as absent everywhere', () => 
   }
 });
 
+test('callable operands are recorded for positional and keyword arguments only', () => {
+  const ref = runReport(
+    `def target(): pass
+def wrap(*args, **kwargs): pass
+def run(args, kwargs, mod):
+    wrap(target)
+    wrap(dependency=target)
+    wrap(use_cache=target)
+    wrap(dependency=mod.attr)
+    wrap(*args)
+    wrap(**kwargs)
+    wrap(dependency=wrap(target))
+    wrap(dependency=wrap(dependency=target))
+    wrap(dependency=1)`,
+    'import sample',
+  );
+  assert.deepEqual(
+    ref.operands.map(({ source, keyword }) => [source, keyword ?? null]),
+    [
+      ['target', null],
+      ['target', 'dependency'],
+      ['target', 'use_cache'],
+      ['mod.attr', 'dependency'],
+      ['target', null],
+      ['target', 'dependency'],
+    ],
+  );
+  const [positional, keyword] = ref.operands;
+  assert.deepEqual([positional.start, positional.end], ['4:9', '4:15']);
+  assert.deepEqual([keyword.start, keyword.end], ['5:20', '5:26']);
+});
+
+test('a framework dependency passed by keyword is a product call named by that keyword', () => {
+  const ref = runReport(
+    `def get_db(): pass
+def wrap(dependency=None, use_cache=None): return dependency
+def handler(db=wrap(dependency=get_db), other=wrap(use_cache=get_db)): pass`,
+    'import sample',
+  );
+  const [named, other] = ref.operands;
+  assert.deepEqual([named.keyword, other.keyword], ['dependency', 'use_cache']);
+  const productCall = {
+    file: fixtureFile,
+    start: named.start,
+    end: named.end,
+    owner: 'sample.py#3:0',
+    target: 'sample.py#1:0',
+    source: 'get_db',
+    reason: 'dependency registration',
+    product: 'control',
+  };
+  const run = (call) => {
+    const config = { productCalls: [call] };
+    const product = pythonProductReport(ref, pipelineFor(ref, [...ref.sites, call], []), config);
+    comparePythonReports(ref, product, config);
+  };
+  run(productCall);
+  run({ ...productCall, keyword: 'dependency' });
+  assert.throws(() => run({ ...productCall, keyword: 'use_cache' }), /passed callable/);
+  assert.throws(
+    () => run({ ...productCall, start: other.start, end: other.end, keyword: 'dependency' }),
+    /passed callable/,
+  );
+});
+
 test('rejects duplicate fixture registrations before one driver can overwrite another', () => {
   const dir = writeFixture('def shared(): return 42\ndef run(): return shared()');
   const entry = 'from sample import run; assert run() == 42';

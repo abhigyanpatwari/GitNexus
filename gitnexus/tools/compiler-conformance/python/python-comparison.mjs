@@ -114,8 +114,12 @@ function sourceInventory(reference, config) {
   for (const product of config.productCalls ?? []) {
     const key = siteKey(product);
     const operand = reference.operands.find((item) => siteKey(item) === key);
+    // A configured keyword names the parameter; without one the position decides.
     assert.ok(
-      typeof product.source === 'string' && operand?.source === product.source && !source.has(key),
+      typeof product.source === 'string' &&
+        operand?.source === product.source &&
+        (product.keyword === undefined || operand.keyword === product.keyword) &&
+        !source.has(key),
       `Expected a passed callable at ${display(product)}`,
     );
     assert.ok(

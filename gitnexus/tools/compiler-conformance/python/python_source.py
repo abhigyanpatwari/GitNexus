@@ -130,13 +130,20 @@ class SourceFile(ast.NodeVisitor):
         self.sites[pos] = self.calls[pos] = site
         # A framework can turn a passed callable into a product dependency.
         # Keep its source operand distinct from an explicit runtime invocation.
-        for arg in node.args:
+        # A keyword value is an operand named by its keyword. `*args` and `**kwargs`
+        # name no operand statically.
+        operands = [(arg, None) for arg in node.args]
+        operands += [(item.value, item.arg) for item in node.keywords if item.arg is not None]
+        for arg, keyword in operands:
             if isinstance(arg, (ast.Name, ast.Attribute)):
-                self.operands.append({
+                operand = {
                     'file': self.file, 'start': self.coordinate(arg.lineno, arg.col_offset),
                     'end': self.coordinate(arg.end_lineno, arg.end_col_offset),
                     'source': ast.get_source_segment(self.source, arg),
-                })
+                }
+                if keyword is not None:
+                    operand['keyword'] = keyword
+                self.operands.append(operand)
         func = node.func
         self._record_lookups(func, site)
         if isinstance(func, ast.Attribute):
