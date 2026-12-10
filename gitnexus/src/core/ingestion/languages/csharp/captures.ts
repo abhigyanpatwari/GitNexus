@@ -551,12 +551,12 @@ export function emitCsharpScopeCaptures(
     }
   }
 
-  out.push(...synthesizeGenericTypeArgumentReferences(tree.rootNode));
-  out.push(...synthesizeCsharpInheritanceReferences(tree.rootNode));
   out.push(
+    ...synthesizeGenericTypeArgumentReferences(tree.rootNode),
+    ...synthesizeCsharpInheritanceReferences(tree.rootNode),
     ...synthesizeCsharpConstructorInitializerReferences(tree.rootNode, constructorArguments),
+    ...synthesizeCallableFlowCaptures(tree.rootNode, CSHARP_CALLABLE_CAPTURE_OPTIONS),
   );
-  out.push(...synthesizeCallableFlowCaptures(tree.rootNode, CSHARP_CALLABLE_CAPTURE_OPTIONS));
 
   return out;
 }
