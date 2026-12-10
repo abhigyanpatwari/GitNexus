@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, normalize } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { compareCodeUnits } from '../../src/lib/utils.js';
 
 const ROOT = join(__dirname, '../..');
 const BENCH = join(ROOT, 'bench/lexical-binding-provenance');
@@ -108,7 +109,7 @@ describe('the sources the lexical-binding benchmark hashes', () => {
     ["export * from './a.js';\nexport { c } from 'pkg';", ['./a.js', 'pkg']],
     ["const lazy = await import('./a.js');", ['./a.js']],
   ])('reads the run-time specifiers of %j', (source, expected) => {
-    expect(runtimeSpecifiers(source).sort()).toEqual(expected);
+    expect(runtimeSpecifiers(source).sort(compareCodeUnits)).toEqual(expected);
   });
 
   it('reads a long hostile source in bounded time', () => {

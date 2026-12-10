@@ -27,7 +27,7 @@ const DOT_SEGMENTS = new Set(['.', '..', '%2e', '.%2e', '%2e.', '%2e%2e']);
 /** Whether `form` reads as `piece`, in order, in the text between the first and last pieces. */
 function holdsInOrder(form: string, pieces: readonly string[]): boolean {
   const first = pieces[0];
-  const last = pieces[pieces.length - 1];
+  const last = pieces.at(-1) ?? '';
   if (!form.startsWith(first) || !form.endsWith(last) || first.length + last.length > form.length)
     return false;
   const between = form.slice(first.length, form.length - last.length);

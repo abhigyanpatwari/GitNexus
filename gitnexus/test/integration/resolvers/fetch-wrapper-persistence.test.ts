@@ -15,6 +15,7 @@ import {
 import { clearParsedFileStore } from '../../../src/storage/parsedfile-store.js';
 import { loadFileResultStore } from '../../../src/storage/file-result-store.js';
 import { runtimeParseIdentity } from '../../helpers/runtime-parse-identity.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 import { runPipelineFromRepo, writeFixtureRepo, type PipelineResult } from './helpers.js';
 
 const realWorker = new URL('../../../dist/core/ingestion/workers/parse-worker.js', import.meta.url);
@@ -304,8 +305,10 @@ await import(${JSON.stringify(realWorker.href)});
       expect(calls).toHaveLength(3);
       // A file whose extraction failed carries the same request sites as one with no HTTP facts.
       for (const call of calls) {
-        expect(Object.keys(call).sort()).toEqual(
-          ['enclosingId', 'fetchURL', 'filePath', 'lineNumber', 'requestSite'].sort(),
+        expect(Object.keys(call).sort(compareCodeUnits)).toEqual(
+          ['enclosingId', 'fetchURL', 'filePath', 'lineNumber', 'requestSite'].sort(
+            compareCodeUnits,
+          ),
         );
       }
     } finally {
