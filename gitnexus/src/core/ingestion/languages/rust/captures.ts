@@ -29,6 +29,7 @@ import {
   rustBoundAt,
   isRustPatternCall,
   rustMacroInput,
+  rustMacroPath,
   type RustMacroInput,
   offsetRustCapture,
   rustReceiverRoot,
@@ -36,6 +37,7 @@ import {
 import {
   isEvaluatedIn,
   macroDefinitionEvaluation,
+  macroItems,
   parseRustMacroArguments,
   MAX_MACRO_NESTING,
   type MacroEvaluation,
@@ -174,6 +176,12 @@ function hasAttribute(item: SyntaxNode, name: string): boolean {
   return false;
 }
 
+/** A macro invoked as a statement of a block, and the block that statement stands in. */
+export interface RustBlockMacro {
+  readonly path: string;
+  readonly block: readonly [startLine: number, startCol: number, endLine: number, endCol: number];
+}
+
 /**
  * A file's module-level macro facts the resolver needs across files, which no
  * declaration capture carries: each `macro_rules!` (and whether
@@ -185,7 +193,12 @@ export interface RustMacroFacts {
   readonly invocations?: Readonly<Record<string, RustMacroInput>>;
   readonly definitions?: Readonly<Record<string, MacroEvaluation>>;
   readonly uncertainPrelude?: boolean;
+  /** `extern crate other as std;`: `::std` names that crate, not the standard library. */
+  readonly rebindsStd?: boolean;
   readonly unexpandedItems?: boolean;
+  /** Invocations written as statements of a block, by position: each may stand for items, which
+   * rustc scopes to the whole block (1-based lines, as capture ranges are). */
+  readonly blockMacros?: Readonly<Record<string, RustBlockMacro>>;
   readonly moduleDeclarations?: readonly RustModuleDeclaration[];
   readonly macros: readonly {
     readonly name: string;
@@ -274,14 +287,26 @@ function canIntroduceMacroItems(node: SyntaxNode): boolean {
   });
 }
 
+const rebindsStdCrate = (node: SyntaxNode): boolean =>
+  node.type === 'extern_crate_declaration' && node.childForFieldName('alias')?.text === 'std';
+
+/** Whether the file renames an external crate `std`. The extern prelude, which `::std` names, then
+ * holds that crate. A prelude attribute does not change it: rustc resolves `::std::m!` under
+ * `#![no_implicit_prelude]` and next to `#[macro_use]` as the standard library's macro. */
+function rebindsStd(root: SyntaxNode, text: string): boolean {
+  return (
+    /extern\s+crate/u.test(text) &&
+    root.descendantsOfType('extern_crate_declaration').some(rebindsStdCrate)
+  );
+}
+
 /** External imports and prelude attributes can change the standard bindings. */
 function hasOpaqueMacroPrelude(root: SyntaxNode, text: string): boolean {
   if (!/no_std|no_implicit_prelude|macro_use|extern\s+crate/u.test(text)) return false;
   return root
     .descendantsOfType(['inner_attribute_item', 'attribute_item', 'extern_crate_declaration'])
     .some((node) => {
-      if (node.type === 'extern_crate_declaration')
-        return node.childForFieldName('alias')?.text === 'std';
+      if (node.type === 'extern_crate_declaration') return rebindsStdCrate(node);
       return /\b(?:no_std|no_implicit_prelude|macro_use)\b/u.test(node.text);
     });
 }
@@ -306,6 +331,7 @@ export function emitRustScopeCaptures(
   macroFactsByFile.delete(filePath);
   const facts = rustMacroFacts(tree.rootNode);
   const invocations: Record<string, RustMacroInput> = {};
+  const blockMacros: Record<string, RustBlockMacro> = {};
   const definitions: Record<string, MacroEvaluation> = {};
   let unexpandedItems = false;
   const rawMatches = getRustScopeQuery().matches(tree.rootNode);
@@ -475,6 +501,8 @@ export function emitRustScopeCaptures(
     if (macroNode) {
       const input = rustMacroInput(macroNode);
       if (input) invocations[macroPosition(macroNode)] = input;
+      const statement = blockStatementMacro(macroNode);
+      if (statement) blockMacros[macroPosition(macroNode)] = statement;
     }
     const definition = nodeMap['@declaration.macro'];
     if (definition) definitions[macroPosition(definition)] = macroDefinitionEvaluation(definition);
@@ -484,10 +512,13 @@ export function emitRustScopeCaptures(
 
   // An external macro prelude or an include can introduce names invisible to the index.
   const uncertainPrelude = hasOpaqueMacroPrelude(tree.rootNode, sourceText);
+  const rebinds = rebindsStd(tree.rootNode, sourceText);
   if (
     Object.keys(invocations).length ||
     Object.keys(definitions).length ||
+    Object.keys(blockMacros).length ||
     uncertainPrelude ||
+    rebinds ||
     unexpandedItems ||
     facts.macros.length ||
     facts.mods.length ||
@@ -497,7 +528,9 @@ export function emitRustScopeCaptures(
       ...facts,
       invocations,
       definitions,
+      blockMacros,
       uncertainPrelude,
+      rebindsStd: rebinds,
       unexpandedItems,
     });
   } else {
@@ -652,6 +685,18 @@ function attachRustReferenceFacts(
 const macroPosition = (node: SyntaxNode) =>
   node.startPosition.row + 1 + ':' + node.startPosition.column;
 
+/** An invocation written as a statement of a block (`m!(..);`, `m! { .. }`) can expand to items,
+ * which are in scope in the whole block. A trailing expression, a `let` initializer or an
+ * argument is an expression position, where rustc accepts no item. */
+function blockStatementMacro(invocation: SyntaxNode): RustBlockMacro | undefined {
+  const statement = invocation.parent;
+  const block = statement?.type === 'expression_statement' ? statement.parent : null;
+  const path = rustMacroPath(invocation);
+  if (block?.type !== 'block' || path === undefined) return;
+  const { startPosition: start, endPosition: end } = block;
+  return { path, block: [start.row + 1, start.column, end.row + 1, end.column] };
+}
+
 function isMacroArgumentCall(
   nodes: Record<string, SyntaxNode>,
   expression: SyntaxNode,
@@ -702,7 +747,10 @@ function attributesPlainItem(attribute: SyntaxNode): boolean {
  * An attribute stays rejected unless it decorates a plain item: `#[cfg]` on a statement decides
  * whether it runs, and `#[macro_use]` on a `mod` brings its textual macros into the scope after it.
  */
-function inCallingScope(node: SyntaxNode): boolean {
+function inCallingScope(
+  node: SyntaxNode,
+  resolve: (path: string) => MacroEvaluation | undefined,
+): boolean {
   return node.namedChildren.every((child) => {
     switch (child.type) {
       case 'use_declaration':
@@ -711,10 +759,30 @@ function inCallingScope(node: SyntaxNode): boolean {
         return false;
       case 'attribute_item':
         return attributesPlainItem(child);
+      case 'macro_invocation':
+        return !definesBlockItems(child, resolve);
       default:
-        return child.type.endsWith('_item') || HELD_BODIES.has(child.type) || inCallingScope(child);
+        return (
+          child.type.endsWith('_item') ||
+          HELD_BODIES.has(child.type) ||
+          inCallingScope(child, resolve)
+        );
     }
   });
+}
+
+/** A statement invocation that the macros known here resolve to one that writes items: they are in
+ * scope in its whole block, so no call of the block can be told from a call to one of them. A
+ * macro that is not known, or not read, stays as it was, as everywhere in an argument. */
+function definesBlockItems(
+  invocation: SyntaxNode,
+  resolve: (path: string) => MacroEvaluation | undefined,
+): boolean {
+  if (invocation.parent?.type !== 'expression_statement') return false;
+  if (invocation.parent.parent?.type !== 'block') return false;
+  const path = rustMacroPath(invocation);
+  const evaluation = path === undefined ? undefined : resolve(path);
+  return macroItems(evaluation, resolve) === 'writes';
 }
 
 /** Calls evaluated by one macro argument; a nested invocation is resolved with its own token tree. */
@@ -759,7 +827,9 @@ export function synthesizeRustMacroArgumentCalls(
 ): CaptureMatch[] {
   if (depth >= MAX_MACRO_NESTING) return [];
   const out: CaptureMatch[] = [];
-  for (const expression of parseRustMacroArguments(input, resolve).filter(inCallingScope))
+  for (const expression of parseRustMacroArguments(input, resolve).filter((expression) =>
+    inCallingScope(expression, resolve),
+  ))
     out.push(...expressionMacroCalls(expression, resolve, inherited, depth));
   return out.map((match) =>
     Object.fromEntries(

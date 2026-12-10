@@ -113,6 +113,15 @@ fn via_assert_ne() { assert_ne!(helper(), 8); }
 fn via_vec() -> Vec<i32> { vec![helper(); 1] }
 fn via_dbg() -> i32 { dbg!(helper()) }
 fn via_matches() -> bool { matches!(helper(), 7) }
+// matches! ends its first argument at the comma that ends the expression: one inside a tuple is
+// nested, one inside the generic arguments of a turbofish or a qualified path is not (main asserts).
+trait Pair<A, B> { fn make(v: i32) -> Option<i32>; }
+impl Pair<u8, u16> for () { fn make(v: i32) -> Option<i32> { Some(v) } }
+fn pair<A, B>(v: i32) -> Option<i32> { Some(v) }
+fn via_matches_tuple() -> bool { matches!((helper(), 1), (7, _)) }
+fn via_matches_turbofish() -> bool { matches!(pair::<u8, u16>(helper()), Some(7)) }
+fn via_matches_qualified() -> bool { matches!(<() as Pair<u8, u16>>::make(helper()), Some(7)) }
+fn via_matches_guard() -> bool { matches!(pair::<u8, u16>(helper()), Some(v) if v == 7) }
 fn via_forward() -> i32 { forward!(helper()) }
 fn via_import() -> i32 { imported_forward!(helper()) }
 fn via_path() -> i32 { crate::take!(helper()) }
@@ -250,6 +259,14 @@ fn loop_macro_panic() { forward!({ loop { panic!("x"); } counted(); }) } // 0, p
 fn loop_macro_unreachable() { forward!({ loop { unreachable!(); } counted(); }) } // 0, panics
 fn after_panic() { forward!({ panic!("x"); counted(); }) } // 0, panics
 fn after_unreachable() { forward!({ unreachable!(); counted(); }) } // 0, panics
+// A statement whose value diverges ends the sequence as `return` does: a `let` initializer, an
+// argument of a call, an element of a tuple. A `let ... else` diverges only in its else block.
+fn after_let_return() { forward!({ let _ = { return; }; counted() }); } // 0
+fn after_let_panic() { forward!({ let _x: i32 = panic!("x"); counted() }); } // 0, panics
+fn after_call_argument_return() { forward!({ drop(return); counted() }); } // 0
+fn after_tuple_return() { forward!({ let _t = (return, 1); counted() }); } // 0
+fn let_else_keeps() { forward!({ let Some(v) = Some(1) else { return; }; v + counted() }); } // 1
+fn let_if_keeps() { let no = std::hint::black_box(false); forward!({ let _ = if no { return; } else { 1 }; counted() }); } // 1
 fn runs_panicking(f: fn()) -> usize {
     let before = COUNTED.load(Ordering::SeqCst);
     assert!(std::panic::catch_unwind(f).is_err());
@@ -328,6 +345,31 @@ mod local_std {
     }
 }
 
+// An invocation inside a transcriber names the macro visible where the macro is invoked, not where
+// it is defined (rustc), so a `panic!` the caller defines or imports replaces the standard one:
+// the argument after it still runs (main asserts the results).
+macro_rules! halting { ($a:expr, $b:expr) => {{ panic!("x"); $a + $b }} }
+fn via_real_panic() -> i32 { halting!(1, helper()) } // panics before helper
+mod shadowed_panic {
+    macro_rules! panic { ($($t:tt)*) => { 0 } }
+    pub fn via_shadowed() -> i32 { halting!(1, crate::helper()) } // 8
+}
+mod imported_panic {
+    use crate::erase_local as panic;
+    pub fn via_imported() -> i32 { halting!(1, crate::helper()) } // 8
+}
+fn via_block_panic() -> i32 { macro_rules! panic { ($($t:tt)*) => { 0 } } halting!(1, helper()) } // 8
+
+// An item macro in a block defines items for the whole block, before the invocation as well as
+// after it, and for the blocks nested in it; the block around it and the other functions keep
+// the module's `helper`.
+macro_rules! make_fn { ($n:ident) => { fn $n() -> i32 { 100 } } }
+fn block_item_before() -> i32 { let before = forward!(helper()); make_fn!(helper); before } // 100
+fn block_item_after() -> i32 { make_fn!(helper); forward!(helper()) } // 100
+fn block_item_nested() -> i32 { make_fn!(helper); { forward!(helper()) } } // 100
+fn block_item_inner() -> i32 { { make_fn!(helper); } forward!(helper()) } // 7
+fn block_item_other() -> i32 { forward!(helper()) } // 7
+
 fn noop_waker() -> Waker {
     fn clone(_: *const ()) -> RawWaker { RawWaker::new(std::ptr::null(), &TABLE) }
     fn noop(_: *const ()) {}
@@ -374,6 +416,7 @@ fn main() {
     assert!(std::panic::catch_unwind(via_panic).is_err());
     assert_eq!(via_format(), "7"); assert_eq!(via_vec(), [7]); assert!(via_matches());
     assert_eq!([via_dbg(), via_forward(), via_import(), via_path(), sibling()], [7; 5]);
+    assert!([via_matches_tuple(), via_matches_turbofish(), via_matches_qualified(), via_matches_guard()].iter().all(|hit| *hit));
     assert_eq!([via_discard(), via_redirect(), via_skip(), via_keep()], [19, 42, 0, 8]);
     assert_eq!([before_binding(), active_binding(), shadow_in_argument()], [8, 9, 3]);
     assert_eq!(via_quote(), "helper()");
@@ -403,6 +446,13 @@ fn main() {
         [0; 10]
     );
     assert_eq!([runs_panicking(loop_macro_panic), runs_panicking(loop_macro_unreachable), runs_panicking(after_panic), runs_panicking(after_unreachable)], [0; 4]);
+    assert_eq!([runs(after_let_return), runs(after_call_argument_return), runs(after_tuple_return)], [0; 3]);
+    assert_eq!(runs_panicking(after_let_panic), 0);
+    assert_eq!([runs(let_else_keeps), runs(let_if_keeps)], [1; 2]);
+    assert!(std::panic::catch_unwind(via_real_panic).is_err());
+    assert_eq!([shadowed_panic::via_shadowed(), imported_panic::via_imported(), via_block_panic()], [8; 3]);
+    assert_eq!([block_item_before(), block_item_after(), block_item_nested()], [100; 3]);
+    assert_eq!([block_item_inner(), block_item_other()], [7; 2]);
     assert_eq!([runs(transcriber_or_break), runs(transcriber_continue), runs(transcriber_loop_break)], [1, 2, 1]);
     assert_eq!([paths::via_self(), paths::via_super_export(), paths::inner::via_super_module(), paths::inner::via_super_super_export()], [7; 4]);
     assert_eq!([paths::via_self_dropped(), paths::via_super_export_dropped()], [0; 2]);

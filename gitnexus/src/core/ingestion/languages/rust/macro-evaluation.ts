@@ -44,6 +44,49 @@ interface MacroArm {
   /** The transcriber can leave a loop around the invocation: it writes a `break` that no loop of
    * its own holds, or it cannot be read. A cached arm without the fact counts as breaking. */
   readonly breaks: boolean;
+  /** The macro paths the transcriber was read with as standard macros, by name alone: a macro the
+   * transcriber invokes is the one visible where the macro is invoked (rustc), which only the
+   * invocation knows. When one of them names something else there, `cautious` replaces `uses`. */
+  readonly assumed?: readonly string[];
+  /** The transcriber writes an item, which its expansion brings into the block it stands in.
+   * A cached arm without the fact counts as one that may. */
+  readonly items?: boolean;
+  /** The macros other than a standard one that the transcriber invokes, by path: each may write
+   * items where the macro is invoked. */
+  readonly invokes?: readonly string[];
+  /** What the transcriber evaluates when none of `assumed` ends a sequence or leaves a loop. */
+  readonly cautious?: FragmentUses;
+}
+
+/** What an invocation written as a statement brings into its block, which rustc scopes to the whole
+ * block (calls before the invocation included): `writes` an item, `maybe` (a macro that cannot be
+ * resolved or read), or `none` (a standard macro, or a workspace macro whose arms write none). */
+export type MacroItems = 'none' | 'maybe' | 'writes';
+const ITEM_RANK: readonly MacroItems[] = ['none', 'maybe', 'writes'];
+
+export function macroItems(
+  evaluation: MacroEvaluation | undefined,
+  resolve: ResolveMacro,
+  depth = 0,
+): MacroItems {
+  if (!evaluation || depth >= MAX_MACRO_NESTING) return 'maybe';
+  if ('standard' in evaluation) return 'none';
+  let worst: MacroItems = evaluation.rules.length === 0 ? 'maybe' : 'none';
+  for (const arm of evaluation.rules) {
+    const own = arm === null || arm.items === undefined ? 'maybe' : armItems(arm, resolve, depth);
+    if (ITEM_RANK.indexOf(own) > ITEM_RANK.indexOf(worst)) worst = own;
+  }
+  return worst;
+}
+
+function armItems(arm: MacroArm, resolve: ResolveMacro, depth: number): MacroItems {
+  if (arm.items) return 'writes';
+  let worst: MacroItems = 'none';
+  for (const path of arm.invokes ?? []) {
+    const nested = macroItems(resolve(path), resolve, depth + 1);
+    if (ITEM_RANK.indexOf(nested) > ITEM_RANK.indexOf(worst)) worst = nested;
+  }
+  return worst;
 }
 
 export function standardMacro(name: string): MacroEvaluation | undefined {
@@ -226,6 +269,10 @@ function exitsExpression(node: SyntaxNode | null, resolve: ResolveMacro): boolea
     case 'parenthesized_expression':
     case 'else_clause':
       return exitsExpression(node.firstNamedChild, resolve);
+    // Only the initializer runs before the next statement: a `let ... else` leaves through its
+    // else block only when the pattern fails, so that block does not end the sequence.
+    case 'let_declaration':
+      return exitsExpression(node.childForFieldName('value'), resolve);
     case 'if_expression': {
       const known = literalBoolean(node.childForFieldName('condition'));
       if (known !== undefined)
@@ -241,7 +288,12 @@ function exitsExpression(node: SyntaxNode | null, resolve: ResolveMacro): boolea
     case 'macro_invocation':
       return divergesAlways(node, resolve);
     default:
-      return false;
+      // An eager expression runs its operands in order, so one that diverges ends the sequence
+      // (`f(return)`, `(return, 1)`, `x = return`); a short-circuit or branch is handled above.
+      return (
+        EAGER_NODES.has(node.type) &&
+        node.namedChildren.some((child) => exitsExpression(child, resolve))
+      );
   }
 }
 
@@ -417,15 +469,62 @@ const UNFOLLOWED = [
 // only by the name of a standard macro. Any other macro there may break (`macroMayBreak`).
 const STANDARD_BY_NAME: ResolveMacro = (path) => standardMacro(path.replace(/^(?:::)?std::/u, ''));
 
-function readTranscriber(transcriber: SyntaxNode): { uses: FragmentUses; breaks: boolean } {
+// What a transcriber can bring into the block it expands in.
+const ITEMS = [
+  'function_item',
+  'struct_item',
+  'enum_item',
+  'union_item',
+  'const_item',
+  'static_item',
+  'type_item',
+  'trait_item',
+  'impl_item',
+  'mod_item',
+  'foreign_mod_item',
+  'use_declaration',
+  'extern_crate_declaration',
+  'macro_definition',
+];
+
+/** The paths of the macros, other than standard ones by name, that the transcriber invokes. */
+function invokedMacros(block: SyntaxNode): string[] {
+  const paths = new Set<string>();
+  for (const call of block.descendantsOfType('macro_invocation')) {
+    const path = rustMacroInput(call, true)?.path ?? '';
+    if (!STANDARD_BY_NAME(path)) paths.add(path);
+  }
+  return [...paths];
+}
+
+function readTranscriber(transcriber: SyntaxNode): {
+  uses: FragmentUses;
+  breaks: boolean;
+  items: boolean;
+  invokes?: readonly string[];
+  assumed?: readonly string[];
+  cautious?: FragmentUses;
+} {
   const body = parseMacroSource('fn f(){' + transcriber.text.slice(1, -1) + '}');
   const block = body.firstNamedChild?.childForFieldName('body');
   const uses: FragmentUses = { names: [], forwards: [] };
-  if (!block || body.hasError) return { uses, breaks: true };
-  if (body.descendantsOfType(UNFOLLOWED).length > 0) return { uses, breaks: true };
-  evaluatedFragments(block, uses, STANDARD_BY_NAME);
+  if (!block || body.hasError) return { uses, breaks: true, items: true };
+  if (body.descendantsOfType(UNFOLLOWED).length > 0) return { uses, breaks: true, items: true };
+  const assumed = new Set<string>();
+  evaluatedFragments(block, uses, (path) => {
+    const standard = STANDARD_BY_NAME(path);
+    if (standard) assumed.add(path);
+    return standard;
+  });
   // A nested invocation is asked for its own breaks when the macro is used, through `uses.forwards`.
-  return { uses, breaks: breaksOutOf(block, undefined, false, () => false) };
+  const breaks = breaksOutOf(block, undefined, false, () => false);
+  const items = block.descendantsOfType(ITEMS).length > 0;
+  const invokes = invokedMacros(block);
+  const read = { uses, breaks, items, ...(invokes.length > 0 && { invokes }) };
+  if (assumed.size === 0) return read;
+  const cautious: FragmentUses = { names: [], forwards: [] };
+  evaluatedFragments(block, cautious, () => undefined);
+  return { ...read, assumed: [...assumed], cautious };
 }
 
 function macroArm(rule: SyntaxNode): MacroArm | null {
@@ -595,6 +694,23 @@ function hasOpaqueArgument(arm: MacroArm, args: readonly SyntaxNode[]): boolean 
   );
 }
 
+/** The fragments an arm evaluates where it is invoked: those it was read with, if each macro it took
+ * for a standard one is that standard macro here, else those it keeps when none of them is. */
+function usesAt(arm: MacroArm, resolve: ResolveMacro): FragmentUses {
+  const standardHere = (path: string) => {
+    const expected = STANDARD_BY_NAME(path);
+    const actual = resolve(path);
+    return (
+      expected !== undefined &&
+      actual !== undefined &&
+      'standard' in expected &&
+      'standard' in actual &&
+      expected.standard === actual.standard
+    );
+  };
+  return arm.cautious && arm.assumed?.every(standardHere) === false ? arm.cautious : arm.uses;
+}
+
 function selectedRuleArguments(
   rules: readonly (MacroArm | null)[],
   list: SyntaxNode,
@@ -609,7 +725,7 @@ function selectedRuleArguments(
     if (!armFitsShape(arm, args.length, trailingComma)) continue;
     if (hasOpaqueArgument(arm, args)) break;
     if (!arm.parameters.every((parameter, i) => matchesParameter(parameter, args[i]))) continue;
-    const names = usedNames(arm.uses, resolve, depth, budget);
+    const names = usedNames(usesAt(arm, resolve), resolve, depth, budget);
     return args.filter((_, i) => names.has(arm.parameters[i].name));
   }
   return [];

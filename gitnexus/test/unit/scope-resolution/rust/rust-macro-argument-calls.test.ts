@@ -15,6 +15,8 @@ import { parseMacroSource } from '../../../../src/core/ingestion/languages/rust/
 import {
   standardMacro,
   macroDefinitionEvaluation,
+  macroItems,
+  type MacroEvaluation,
 } from '../../../../src/core/ingestion/languages/rust/macro-evaluation.js';
 
 // These cases exercise argument syntax and ranges with known workspace definitions.
@@ -35,6 +37,12 @@ macro_rules! or_break { ($e:expr) => { match $e { Some(v) => v, None => break } 
 macro_rules! skip_rest { ($a:expr, $b:expr) => {{ $a; continue; $b }} }
 macro_rules! until { ($e:expr) => { loop { $e; break; } } }
 macro_rules! leave_to { ($l:lifetime) => { break $l } }
+macro_rules! halting { ($a:expr, $b:expr) => {{ panic!("x"); $a + $b }} }
+macro_rules! halting_std { ($a:expr, $b:expr) => {{ std::panic!("x"); $a + $b }} }
+macro_rules! make_fn { ($n:ident) => { fn $n() -> i32 { 100 } } }
+macro_rules! pair_fn { ($n:ident) => { make_fn!($n); } }
+macro_rules! log_it { ($e:expr) => { println!("{}", $e) } }
+macro_rules! quiet { ($($t:tt)*) => { 0 } }
 `).namedChildren;
 const contracts = new Map(
   definitions.map(
@@ -48,11 +56,14 @@ const CALL_TAGS = [
   '@reference.call.constructor',
 ] as const;
 
-function callMatches(source: string): CaptureMatch[] {
+type Resolve = (path: string) => MacroEvaluation | undefined;
+const resolveKnown: Resolve = (path) => contracts.get(path) ?? standardMacro(path);
+
+function callMatches(source: string, resolve: Resolve = resolveKnown): CaptureMatch[] {
   const direct = emitRustScopeCaptures(source, 'src/lib.rs');
   const inputs = collectRustCaptureSideChannel('src/lib.rs')?.invocations ?? {};
   const evaluated = Object.values(inputs).flatMap((input) =>
-    synthesizeRustMacroArgumentCalls(input, (path) => contracts.get(path) ?? standardMacro(path)),
+    synthesizeRustMacroArgumentCalls(input, resolve),
   );
   return [...direct, ...evaluated].filter((match) =>
     CALL_TAGS.some((tag) => match[tag] !== undefined),
@@ -68,9 +79,9 @@ function textAt(source: string, range: Range): string {
   return lines.join('\n');
 }
 
-function calls(body: string): string[] {
+function calls(body: string, resolve?: Resolve): string[] {
   const source = `fn caller() { ${body} }`;
-  return callMatches(source)
+  return callMatches(source, resolve)
     .map((match) => {
       const anchor = CALL_TAGS.map((tag) => match[tag]).find((capture) => capture !== undefined)!;
       return textAt(source, anchor.range);
@@ -153,6 +164,26 @@ describe('Rust calls in macro arguments', () => {
     ['wrap!({ let f = async { use m::*; inner() }; do_work(); });', ['do_work()']],
     ['wrap!({ let f = async { inner() }; do_work(); });', ['do_work()']],
     ['wrap!({ async { inner() }.await; do_work(); });', ['do_work()']],
+    // The call whose argument returns is evaluated, the call after it is not (see the rows below).
+    ['wrap!({ run(return); helper() });', ['run(return)']],
+    // A statement macro whose arms write no item brings no name into the block.
+    ['wrap!({ wrap!(1); helper() });', ['helper()']],
+    ['wrap!({ log_it!(1); helper() });', ['helper()']],
+    // Only a diverging value ends the sequence: a let-else diverges in its else block alone.
+    ['wrap!({ let Some(v) = opt() else { return; }; helper(v) });', ['helper(v)', 'opt()']],
+    ['wrap!({ let _ = if ready() { return; } else { 1 }; helper() });', ['helper()', 'ready()']],
+    ['wrap!({ let _ = { helper(); 1 }; after() });', ['after()', 'helper()']],
+    // matches! ends its first argument at the comma that ends the expression: one inside a tuple,
+    // a turbofish or a qualified path is not that comma, and a guard follows the pattern.
+    ['let hit = matches!((make(), value), (x, y));', ['make()']],
+    ['let hit = matches!(pair::<A, B>(first()), Some(_));', ['first()']],
+    [
+      'let hit = matches!(<T as Pair<A, B>>::make(first()), Some(_));',
+      ['<T as Pair<A, B>>::make(first())', 'first()'],
+    ],
+    ['let hit = matches!(pair::<A, B>(first()), Some(v) if v == second());', ['first()']],
+    ['let hit = matches!(|a: i32, b: i32| a + b, _);', []],
+    ['let hit = matches!(x as Vec<A, B>, _);', []],
   ])('captures the calls in %s', (body, expected) => {
     expect(calls(body)).toEqual(expected);
   });
@@ -237,6 +268,20 @@ describe('Rust calls in macro arguments', () => {
       'wrap!({ loop { loop { halt!(); } return; } helper() });',
     ],
     ['a call after panic!', 'wrap!({ panic!("x"); helper() });'],
+    // A statement whose value diverges ends the sequence, whatever form the value takes.
+    ['a call after a let whose initializer returns', 'wrap!({ let _ = { return; }; helper() });'],
+    [
+      'a call after a typed let whose initializer panics',
+      'wrap!({ let _: i32 = panic!("x"); helper() });',
+    ],
+    [
+      'a call after a let whose initializer is a loop without break',
+      'wrap!({ let _ = loop {}; helper() });',
+    ],
+    ['a call after a tuple that holds a return', 'wrap!({ let t = (return, 1); helper() });'],
+    ['a call after an assignment of a return', 'wrap!({ let mut x = 0; x = return; helper() });'],
+    // The transcriber's panic! is the standard one here, so it ends the arm before the second argument.
+    ['the argument after a standard panic! in a transcriber', 'halting!(1, helper());'],
     ['a call after unreachable!', 'wrap!({ unreachable!(); helper() });'],
     ['a macro_rules body', 'macro_rules! m { () => { helper() }; }'],
     ['wildcard patterns', 'custom!(value, Some(_));'],
@@ -246,11 +291,109 @@ describe('Rust calls in macro arguments', () => {
     // The item binds the name the call after it writes, so that call is not the outer function.
     ['a call to the local fn that shadows it', 'wrap!({ fn do_work() {} do_work(); });'],
     ['a local import next to the call', 'wrap!({ use m::*; do_work(); });'],
+    // An item macro defines `helper` for the whole block, the call before it included (rustc).
+    ['a call in a block with an item macro', 'wrap!({ make_fn!(helper); helper() });'],
+    ['a call before an item macro in its block', 'wrap!({ helper(); make_fn!(helper); });'],
+    [
+      'a call in a block nested in one with an item macro',
+      'wrap!({ pair_fn!(helper); { helper() } });',
+    ],
     ['a macro defined next to the call', 'wrap!({ macro_rules! m { () => {} } do_work(); });'],
     ['a cfg-gated statement next to the call', 'wrap!({ #[cfg(any())] do_work(); 0 });'],
     ['an attribute on a module', 'wrap!({ #[macro_use] mod m { } do_work(); });'],
   ])('captures nothing from %s', (_label, body) => {
     expect(calls(body)).toEqual([]);
+  });
+
+  // rustc: a macro the transcriber invokes is the one visible where the macro is invoked, whether
+  // the caller defines it or imports it (call site, textual scope). The standard `panic!` ends the
+  // arm; a `panic!` that is not standard, or that the index cannot resolve, does not.
+  it.each([
+    ['the standard panic!', resolveKnown, []],
+    [
+      'a panic! the caller defines or imports',
+      (path: string) => (path === 'panic' ? contracts.get('quiet') : resolveKnown(path)),
+      ['helper()'],
+    ],
+    [
+      'a panic! the index cannot resolve',
+      (path: string) => (path === 'panic' ? undefined : resolveKnown(path)),
+      ['helper()'],
+    ],
+  ])('reads the transcriber panic! as %s', (_label, resolve, expected) => {
+    expect(calls('halting!(1, helper());', resolve)).toEqual(expected);
+  });
+
+  it('reads a std::panic! path of a transcriber the same way', () => {
+    const resolveStd: Resolve = (path) => resolveKnown(path.replace(/^std::/u, ''));
+    expect(calls('halting_std!(1, helper());', resolveStd)).toEqual([]);
+    const shadowed: Resolve = (path) =>
+      path === 'std::panic' ? contracts.get('quiet') : resolveStd(path);
+    expect(calls('halting_std!(1, helper());', shadowed)).toEqual(['helper()']);
+  });
+
+  it('keeps the arm as read when a cached arm has no panic! facts', () => {
+    const arm = contracts.get('halting');
+    const {
+      cautious: _cautious,
+      assumed: _assumed,
+      ...cached
+    } = (arm as unknown as { rules: object[] }).rules[0] as Record<string, unknown>;
+    const stale = { rules: [cached] } as unknown as MacroEvaluation;
+    const resolve = (path: string) => (path === 'halting' ? stale : standardMacro(path));
+    expect(
+      calls('halting!(1, helper());', (path) => (path === 'panic' ? undefined : resolve(path))),
+    ).toEqual([]);
+  });
+
+  it.each([
+    ['an arm that writes an item', 'make_fn', 'writes'],
+    ['an arm that invokes a macro that writes one', 'pair_fn', 'writes'],
+    ['an arm that writes an expression and invokes a standard macro', 'log_it', 'none'],
+    ['an arm that only returns its argument', 'wrap', 'none'],
+    ['an arm that invokes a macro that writes none', 'chain_halt', 'none'],
+    ['an arm that cannot be read', 'leave_to', 'maybe'],
+  ])('says what %s brings into a block', (_label, name, expected) => {
+    expect(macroItems(contracts.get(name), resolveKnown)).toBe(expected);
+  });
+
+  it('counts a macro that is not known, or a standard one, by what it can write', () => {
+    expect(macroItems(undefined, resolveKnown)).toBe('maybe');
+    expect(macroItems(standardMacro('println'), resolveKnown)).toBe('none');
+    expect(macroItems({ rules: [] }, resolveKnown)).toBe('maybe');
+    const unknown = (path: string) => (path === 'make_fn' ? undefined : resolveKnown(path));
+    expect(macroItems(contracts.get('pair_fn'), unknown)).toBe('maybe');
+  });
+
+  it('keeps a cached arm without the item fact as one that may write items', () => {
+    const { items: _items, ...cached } = (contracts.get('wrap') as unknown as { rules: object[] })
+      .rules[0] as Record<string, unknown>;
+    expect(macroItems({ rules: [cached] } as unknown as MacroEvaluation, resolveKnown)).toBe(
+      'maybe',
+    );
+  });
+
+  // The facts the resolver reads: a statement of a block, with the block it stands in, and the
+  // renaming of `std`, which only an `extern crate ... as std` does.
+  it('records the invocations that are statements of a block, and the block of each', () => {
+    const source =
+      'fn f() {\n  make_fn!(helper);\n  let x = wrap!(1);\n  wrap!(2)\n}\nstatic S: i32 = wrap!(3);';
+    emitRustScopeCaptures(source, 'src/lib.rs');
+    const facts = collectRustCaptureSideChannel('src/lib.rs');
+    expect(facts?.blockMacros).toEqual({ '2:2': { path: 'make_fn', block: [1, 7, 5, 1] } });
+  });
+
+  it.each([
+    ['extern crate other as std;', true, true],
+    ['extern crate other as renamed;', false, false],
+    ['extern crate std;', false, false],
+    ['#![no_implicit_prelude]', false, true],
+    ['#[macro_use] mod m {}', false, true],
+  ])('reads %s as rebinding std: %s, opaque prelude: %s', (source, rebinds, opaque) => {
+    emitRustScopeCaptures(source + '\nfn f() { println!("{}", g()); }', 'src/lib.rs');
+    const facts = collectRustCaptureSideChannel('src/lib.rs');
+    expect(Boolean(facts?.rebindsStd)).toBe(rebinds);
+    expect(Boolean(facts?.uncertainPrelude)).toBe(opaque);
   });
 
   it('drops a method call on a closure parameter but keeps the call around it', () => {
@@ -294,13 +437,13 @@ describe('Rust calls in macro arguments', () => {
     expect(calls(body)).toEqual(expected);
   });
 
-  it('records the first comma as a string index, not a byte offset', () => {
+  it('records each comma as a string index, not a byte offset', () => {
     emitRustScopeCaptures(
       'fn caller() { matches!(classify_é("é😀日本語"), Kind::Ünï(_)); }',
       'src/lib.rs',
     );
     const [input] = Object.values(collectRustCaptureSideChannel('src/lib.rs')?.invocations ?? {});
-    const comma = input.firstComma ?? -1;
+    const comma = input.commas?.[0] ?? -1;
     const before = input.tokens.slice(0, comma);
     expect(input.tokens.charAt(comma)).toBe(',');
     expect(before).toBe('(classify_é("é😀日本語")');

@@ -17,8 +17,8 @@ import {
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
 import { rustProvider } from '../rust.js';
-import { synthesizeRustMacroArgumentCalls } from './captures.js';
-import { standardMacro, type MacroEvaluation } from './macro-evaluation.js';
+import { synthesizeRustMacroArgumentCalls, type RustBlockMacro } from './captures.js';
+import { macroItems, standardMacro, type MacroEvaluation } from './macro-evaluation.js';
 import {
   rustGlobIsOpaque,
   rustLayoutCrateRootOf,
@@ -84,6 +84,8 @@ interface MacroLookup {
   readonly indexes: ScopeResolutionIndexes;
   readonly declarations: ReadonlyMap<string, readonly SymbolDefinition[]>;
   readonly implicitPrelude: boolean;
+  /** `::std` names the standard library: no `extern crate other as std` renames it in the crate. */
+  readonly stdCrate: boolean;
   readonly standardRoot: boolean;
   readonly exportable: ExportableNames;
 }
@@ -98,10 +100,15 @@ interface ExportableNames {
 
 const STD_PATH = /^(?:::)?std::(?:r#)?(\w+)$/u;
 
+/** Whether a standard path is bound here. `::std` is the crate the extern prelude names, whatever
+ * the macro prelude holds (`#[macro_use]`, `#![no_implicit_prelude]`); a bare `std` is the nearest
+ * name, so it also waits for the scope to leave it alone (`standardRoot`) and for the prelude. */
+const standardIsBound = (path: string, context: MacroLookup): boolean =>
+  path.startsWith('::') ? context.stdCrate : context.standardRoot;
+
 function standardFromPath(path: string, context: MacroLookup): MacroEvaluation | undefined {
   const match = STD_PATH.exec(path);
-  const visible = path.startsWith('::') ? context.implicitPrelude : context.standardRoot;
-  if (match && visible) return standardMacro(match[1]);
+  if (match && standardIsBound(path, context)) return standardMacro(match[1]);
 }
 
 function importedStandard(name: string, context: MacroLookup): MacroEvaluation | undefined {
@@ -143,10 +150,14 @@ function globsMayExport(
 const isStdGlob = (imp: ParsedImport, names: ReadonlySet<string>): boolean =>
   imp.kind === 'wildcard' && !names.has('std') && STD_GLOB.test(imp.targetRaw);
 
-/** A path that names the standard crate. `std::m!` does so unless a module called `std` shadows it
- * in scope: then it is a module path like any other, bound under its written spelling (macro-scope.ts). */
+const STD_CRATE_PATH = /^::(?:std|core|alloc)::/u;
+
+/** A path that names the standard crate. `::std`, `::core` and `::alloc` always do. `std::m!` does so
+ * unless a module called `std` shadows it in scope: then it is a module path like any other, bound
+ * under its written spelling (macro-scope.ts). Any other absolute path names a crate of the
+ * program (`::shared::m!`), bound under its written spelling in the same way. */
 function isStandardPath(path: string, context: MacroLookup): boolean {
-  return path.startsWith('::') || (STD_PATH.test(path) && context.standardRoot);
+  return STD_CRATE_PATH.test(path) || (STD_PATH.test(path) && context.standardRoot);
 }
 
 /** Registry name fallbacks do not establish macro visibility. In a textual scope
@@ -180,8 +191,8 @@ function resolveEvaluation(
   if (!importsPermitMacro(name, def, context)) return;
   const evaluation = context.definitions.get(def.filePath + ':' + key(def.declarationRange));
   if (!evaluation || 'rules' in evaluation) return evaluation;
-  const visible = evaluation.absolute ? context.implicitPrelude : context.standardRoot;
-  return visible ? evaluation : undefined;
+  const root = evaluation.absolute ? '::std' : 'std';
+  return standardIsBound(root, context) ? evaluation : undefined;
 }
 
 function onlyPrecedingDeclarations(
@@ -403,7 +414,7 @@ const STD_QUALIFIED_CALL = /^(?:::)?std\s*::/u;
  * undefined when the file's reference sites stay as they are. */
 function resolveFileMacroArguments(
   file: ParsedFile,
-  implicitPrelude: boolean,
+  { implicitPrelude, stdCrate }: { implicitPrelude: boolean; stdCrate: boolean },
   env: ResolutionEnv,
 ): readonly ReferenceSite[] | undefined {
   const { indexes } = env;
@@ -430,11 +441,15 @@ function resolveFileMacroArguments(
         !qualified(site)
       ),
   );
-  const inputs = rustMacroFactsOf(file).invocations;
+  const { invocations: inputs, blockMacros } = rustMacroFactsOf(file);
   const additions: ReferenceSite[] = [];
+  // Blocks that an item macro may fill: the calls written in them name the module's items or the
+  // block's own, and the index cannot tell which.
+  const filled: RustBlockMacro['block'][] = [];
   for (const site of ordinary) {
-    const input = site.kind === 'macro' && inputs?.[key(site.atRange)];
-    if (!input) continue;
+    const input = site.kind === 'macro' ? inputs?.[key(site.atRange)] : undefined;
+    const statement = site.kind === 'macro' ? blockMacros?.[key(site.atRange)] : undefined;
+    if (!input && !statement) continue;
     const visible = importsAt(site.inScope);
     const context: MacroLookup = {
       lookup: env.lookup,
@@ -444,15 +459,17 @@ function resolveFileMacroArguments(
       imports: visible.imports,
       importsNamed: visible.named,
       implicitPrelude,
+      stdCrate,
       standardRoot: rootIsStd(site),
       exportable: env.exportable,
     };
-    const captures = synthesizeRustMacroArgumentCalls(input, (path) =>
-      resolveEvaluation(path, site, file, context),
-    );
+    const resolve = (path: string) => resolveEvaluation(path, site, file, context);
+    if (statement && macroItems(resolve(statement.path), resolve) !== 'none')
+      filled.push(statement.block);
+    if (!input) continue;
     additions.push(
       ...referenceSitesInScope(
-        captures,
+        synthesizeRustMacroArgumentCalls(input, resolve),
         file.filePath,
         site.inScope,
         rustProvider,
@@ -460,9 +477,19 @@ function resolveFileMacroArguments(
       ),
     );
   }
-  const proven = additions.filter((site) => isProvenAddition(site, qualified, indexes));
+  const proven = additions.filter(
+    (site) => !withinAny(filled, site.atRange) && isProvenAddition(site, qualified, indexes),
+  );
   if (proven.length || ordinary.length !== file.referenceSites.length)
     return ordinary.concat(proven);
+}
+
+function withinAny(blocks: readonly RustBlockMacro['block'][], at: ReferenceSite['atRange']) {
+  const after = (line: number, col: number) => at.startLine - line || at.startCol - col;
+  return blocks.some(
+    ([startLine, startCol, endLine, endCol]) =>
+      after(startLine, startCol) >= 0 && after(endLine, endCol) < 0,
+  );
 }
 
 function isProvenAddition(
@@ -496,6 +523,9 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
   const opaqueCrates = new Set(
     files.filter((file) => rustMacroFactsOf(file).uncertainPrelude).map(crateOf),
   );
+  const rebindingCrates = new Set(
+    files.filter((file) => rustMacroFactsOf(file).rebindsStd).map(crateOf),
+  );
   const unexpandedCrates = new Set(
     files.filter((file) => rustMacroFactsOf(file).unexpandedItems).map(crateOf),
   );
@@ -524,9 +554,13 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
       (unexpandedCrates.has(null) || unexpandedCrates.has(crateOf(file)))
     )
       continue;
-    const implicitPrelude =
-      !opaqueCrates.size || (!opaqueCrates.has(null) && !opaqueCrates.has(crateOf(file)));
-    const sites = resolveFileMacroArguments(file, implicitPrelude, env);
+    const outside = (crates: ReadonlySet<string | null>) =>
+      !crates.size || (!crates.has(null) && !crates.has(crateOf(file)));
+    const sites = resolveFileMacroArguments(
+      file,
+      { implicitPrelude: outside(opaqueCrates), stdCrate: outside(rebindingCrates) },
+      env,
+    );
     if (sites) replacements.set(file.filePath, sites);
   }
   return replacements;

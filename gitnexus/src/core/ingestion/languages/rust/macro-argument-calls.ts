@@ -16,7 +16,9 @@ export interface RustMacroInput {
   readonly path: string;
   readonly tokens: string;
   readonly origin: { readonly row: number; readonly column: number };
-  readonly firstComma?: number;
+  /** The offset of each comma that is a direct child of the token tree, in string indices. One
+   * inside a nested delimiter belongs to a token tree of its own and is not listed. */
+  readonly commas?: readonly number[];
 }
 
 /** Only resolved source calls inside the argument tokens belong to the enclosing statement.
@@ -34,6 +36,12 @@ export function macroArgumentRange(node: SyntaxNode) {
     ] as const;
 }
 
+/** The path an invocation names, as written. */
+export const rustMacroPath = (invocation: SyntaxNode): string | undefined => {
+  const macro = invocation.childForFieldName('macro');
+  return macro ? rustVisibilityTokens(macro) : undefined;
+};
+
 /** Keep source coordinates across worker and parse-cache boundaries. */
 export function rustMacroInput(
   invocation: SyntaxNode,
@@ -47,25 +55,35 @@ export function rustMacroInput(
     (!template && !tokens.namedChildren.some((child) => child.type === 'token_tree'))
   )
     return;
-  const comma = tokens.children.find((child) => child.type === ',');
+  const commas = tokens.children
+    .filter((child) => child.type === ',')
+    .map((comma) => comma.startIndex - tokens.startIndex);
   return {
     path: rustVisibilityTokens(macro),
     tokens: tokens.text,
     origin: tokens.startPosition,
-    ...(comma && { firstComma: comma.startIndex - tokens.startIndex }),
+    ...(commas.length > 0 && { commas }),
   };
+}
+
+/** Parentheses give comma-separated fragments expression grammar, regardless
+ * of the invocation delimiter. vec! also accepts array repeat syntax. */
+function parseArguments(content: string, standard?: string): SyntaxNode | undefined {
+  const source = standard === 'vec' ? '[' + content + '];' : '(' + content + ');';
+  const root = parseMacroSource(source);
+  if (!root.hasError) return root.firstNamedChild?.firstNamedChild ?? undefined;
 }
 
 /** Parse only after the registry and the matched arm establish an evaluation contract. */
 export function rustArgumentList(input: RustMacroInput, standard?: string): SyntaxNode | undefined {
-  const end = standard === 'matches' ? input.firstComma : input.tokens.length - 1;
-  if (end === undefined) return;
-  const content = input.tokens.slice(1, end);
-  // Parentheses give comma-separated fragments expression grammar, regardless
-  // of the invocation delimiter. vec! also accepts array repeat syntax.
-  const source = standard === 'vec' ? '[' + content + '];' : '(' + content + ');';
-  const root = parseMacroSource(source);
-  if (!root.hasError) return root.firstNamedChild?.firstNamedChild ?? undefined;
+  if (standard !== 'matches') return parseArguments(input.tokens.slice(1, -1), standard);
+  // The scrutinee of matches! ends at the first comma that follows a complete expression. A comma
+  // between the generic arguments of a turbofish or a qualified path, or between closure
+  // parameters, is a direct child of the token tree too; the text before it is no expression.
+  for (const comma of input.commas ?? []) {
+    const scrutinee = parseArguments(input.tokens.slice(1, comma));
+    if (scrutinee) return scrutinee;
+  }
 }
 
 /** Names active at one point in a separately parsed argument. */

@@ -40,6 +40,12 @@ describe('Rust macro argument evaluation', () => {
     'via_vec',
     'via_dbg',
     'via_matches',
+    // rustc: matches! ends its first argument at the comma that ends the expression, so a comma
+    // inside a tuple, a turbofish or a qualified path does not cut it (main asserts the result).
+    'via_matches_tuple',
+    'via_matches_turbofish',
+    'via_matches_qualified',
+    'via_matches_guard',
     'via_forward',
     'via_import',
     'via_path',
@@ -85,6 +91,14 @@ describe('Rust macro argument evaluation', () => {
     // rustc runs the guard when the pattern matches: `helper` is called (main asserts it).
     'guard_call',
     'plain_guard',
+    // rustc: the `panic!` of a transcriber is the one visible where the macro is invoked, so a
+    // caller's own or imported `panic!` returns and the argument after it runs.
+    'via_shadowed',
+    'via_imported',
+    'via_block_panic',
+    // rustc: a block item is in scope in its own block only (main asserts 7).
+    'block_item_inner',
+    'block_item_other',
   ])('%s evaluates the source call to helper', (caller) => {
     expect(edges.get(caller)).toContain('Function:src/main.rs:helper');
   });
@@ -193,6 +207,9 @@ describe('Rust macro argument evaluation', () => {
     'loop_macro_lifetime',
     // The index cannot read a proc macro, so it may break the loop; this one does (main asserts 1).
     'loop_macro_proc_break',
+    // A `let ... else` or an `if` with one diverging branch does not end the sequence (main asserts 1).
+    'let_else_keeps',
+    'let_if_keeps',
   ])('%s evaluates the source call to counted', (caller) => {
     expect(edges.get(caller)).toContain('Function:src/main.rs:counted');
   });
@@ -303,6 +320,19 @@ describe('Rust macro argument evaluation', () => {
     'loop_macro_unreachable',
     'after_panic',
     'after_unreachable',
+    // A statement whose value diverges ends the sequence (main asserts 0): a `let` initializer, an
+    // argument of a call, an element of a tuple.
+    'after_let_return',
+    'after_let_panic',
+    'after_call_argument_return',
+    'after_tuple_return',
+    // The standard `panic!` of a transcriber ends it before `helper` (main asserts a panic).
+    'via_real_panic',
+    // rustc: an item macro in a block defines `helper` for the whole block and the blocks nested
+    // in it, so these calls name the local item, not the module's function (main asserts 100).
+    'block_item_before',
+    'block_item_after',
+    'block_item_nested',
     // The path names a module item whose arm drops its argument.
     'via_self_dropped',
     'via_super_export_dropped',
@@ -389,6 +419,38 @@ describe('Rust macro argument evaluation', () => {
     },
     60000,
   );
+
+  // rustc: a path that names the crate `std` does not depend on the macro prelude, which a
+  // `#[macro_use]` module makes opaque to the index; a path that names a workspace crate is looked
+  // up in that crate (the crate root owns every `#[macro_export]` macro), not taken for `std`.
+  it.each([
+    'via_absolute_println',
+    'via_absolute_format',
+    'via_absolute_dbg',
+    'via_absolute_keep',
+    'via_relative_keep',
+    'via_absolute_deep',
+  ])(
+    '%s evaluates the source call to helper behind an absolute or crate path',
+    async (caller) => {
+      expect(await calleesIn('abs-paths', caller)).toContain('Function:src/main.rs:helper');
+    },
+    60000,
+  );
+
+  it.each(['via_absolute_drop', 'via_relative_drop', 'via_unindexed_keep'])(
+    '%s links no call: the macro drops its argument or lies outside the index',
+    async (caller) => {
+      expect(await calleesIn('abs-paths', caller)).toEqual([]);
+    },
+    60000,
+  );
+
+  // rustc: `extern crate stub as std` makes `::std` the workspace crate `stub`, whose `println!`
+  // drops its arguments.
+  it('does not take ::std for the standard library when the crate rebinds the name', async () => {
+    expect(await calleesIn('std-alias', 'via_alias_println')).toEqual([]);
+  }, 60000);
 
   it.each(['ambiguous', 'generated'])(
     'withholds calls from the compiler-negative %s fixture',
