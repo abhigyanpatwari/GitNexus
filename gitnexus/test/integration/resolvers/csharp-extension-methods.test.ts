@@ -960,6 +960,8 @@ const COMPILING_ROWS: readonly ExpectedCall[] = [
   ['MaxDecimal', 'Decimal', 'Method:Candidates.cs:Candidates.Decimal#2'],
 ];
 
+const YES_VISIBLE = 'Method:Candidates.cs:Yes.Visible#1';
+
 const REJECTED_ROWS: readonly ExpectedCall[] = [
   ['OutsideSbyte', 'TinyOnly', undefined],
   ['ClosedMismatch', 'ExactOnly', undefined],
@@ -1014,6 +1016,26 @@ describeCsharp.each([
       .filter((edge) => edge.rel.sourceId === callerNode?.id && edge.target === member)
       .map((edge) => edge.rel.targetId);
     expect(targets).toEqual(expected ? [expected] : []);
+  });
+});
+
+// Control for the StaticCall row. Roslyn binds x.Visible() to Yes.Visible with the
+// directive and reports CS1061 without it, so only `using static` makes it reachable.
+describeCsharp.each([
+  { name: 'with', directive: 'using static StaticImports.Yes;', targets: [YES_VISIBLE] },
+  { name: 'without', directive: '', targets: [] },
+])('extension lookup $name using static', ({ name, directive, targets }) => {
+  const calls = `using Model;\n${directive}\npublic static class Reach { public static string Run(Ticket x) => x.Visible(); }\n`;
+  const result = useFixture('csharp-static-import-' + name, {
+    'Candidates.cs': CANDIDATES,
+    'Reach.cs': calls,
+  });
+
+  it('records the edge only when the type is imported statically', () => {
+    const reached = getRelationships(result(), 'CALLS')
+      .filter((edge) => edge.source === 'Run' && edge.target === 'Visible')
+      .map((edge) => edge.rel.targetId);
+    expect(reached).toEqual(targets);
   });
 });
 
