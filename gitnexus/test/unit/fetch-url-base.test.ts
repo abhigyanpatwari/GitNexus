@@ -2708,6 +2708,21 @@ describe('a leading substitution that holds a brace of its own', () => {
   });
 });
 
+// A brace that closes a literal inside the substitution does not close the substitution: only the
+// brace that brings the count back to zero does. Node evaluates each template to `1/path`, so the
+// substitution ends at the last `}` before `/path`.
+describe('the end of a substitution that closes a brace of its own', () => {
+  it.each([
+    ['an object literal read through a member', '${({x: 1}).x}/path'],
+    ['an object nested in an object', '${({a: {b: 1}}).a.b}/path'],
+    ['an object in an array', '${[{x: 1}][0].x}/path'],
+    ['an object returned from a function body', '${(() => { return {x: 1}; })().x}/path'],
+  ])('ends %s at its own closing brace', (_label, template) => {
+    expect(new Function(`return \`${template}\`;`)()).toBe('1/path');
+    expect(templateSubstitutionEnd(template, 1)).toBe(template.lastIndexOf('}/path'));
+  });
+});
+
 // A slash after `)`, `]` or `}` is a division in `(a) / b` and the start of a regular expression
 // in `if (a) /b/.test(c)`: the text alone does not tell. Both readings are scanned, and text they
 // delimit differently is declined, never cut at an end only one of them gives.
