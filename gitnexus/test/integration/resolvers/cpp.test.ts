@@ -4792,12 +4792,23 @@ int main() { caller(); }
 `,
   });
 
-  it('does not pick take(int) through the unrelated class Widget', () => {
+  // The index does not type a call result, so it cannot prove which `take` g++ selects. The
+  // call stays unresolved: no `take` edge at all (not take(int) through other::Widget, and
+  // not a guess at take(const char*)), a refusal naming both overloads, and the call to the
+  // function `Widget` itself is still linked.
+  it('refuses take(Widget()) without linking either overload', () => {
     const res = fixture();
-    const targets = getRelationships(res, 'CALLS')
-      .filter((c) => c.source === 'caller' && c.target === 'take')
-      .map((c) => res.graph.getNode(c.rel.targetId)?.properties.parameterTypes);
-    expect(targets).not.toContainEqual(['int']);
+    const calls = getRelationships(res, 'CALLS').filter((c) => c.source === 'caller');
+    expect(calls.map((c) => c.target)).toEqual(['Widget']);
+    const refusals = getResolutionOutcomes(res).filter(
+      (outcome) => outcome.kind === 'suppressed' && outcome.name === 'take',
+    );
+    expect(refusals).toEqual([
+      expect.objectContaining({
+        reason: 'conversion-rank-tied',
+        candidateIds: [expect.any(String), expect.any(String)],
+      }),
+    ]);
   });
 });
 
