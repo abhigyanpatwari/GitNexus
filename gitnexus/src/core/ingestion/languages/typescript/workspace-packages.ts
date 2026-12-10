@@ -638,6 +638,18 @@ async function inheritsEsmPackage(repoRoot: string): Promise<boolean> {
   return parent !== directory && inheritsEsmPackage(parent);
 }
 
+/** A manifest above the checkout: the parsed object, `absent` (no file) or `unreadable` (anything else). */
+async function readManifestAbove(
+  directory: string,
+): Promise<Record<string, unknown> | 'absent' | 'unreadable'> {
+  try {
+    const manifest = JSON.parse(await fs.readFile(path.join(directory, 'package.json'), 'utf8'));
+    return manifest && typeof manifest === 'object' ? manifest : 'unreadable';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'unreadable';
+  }
+}
+
 /**
  * The Express declaration `require('express')` finds above the checkout, as a checkout inside a
  * package reads its module format: the nearest manifest above the root that declares `express`
@@ -646,22 +658,32 @@ async function inheritsEsmPackage(repoRoot: string): Promise<boolean> {
 async function inheritedExpressFour(repoRoot: string): Promise<boolean | undefined> {
   let directory = path.resolve(repoRoot);
   for (;;) {
-    if (path.basename(directory) === 'node_modules') return undefined;
     const parent = path.dirname(directory);
-    if (parent === directory) return undefined;
-    directory = parent;
-    if (path.basename(directory) === 'node_modules') return undefined;
-    let manifest: unknown;
-    try {
-      manifest = JSON.parse(await fs.readFile(path.join(directory, 'package.json'), 'utf8'));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+    if (
+      parent === directory ||
+      path.basename(directory) === 'node_modules' ||
+      path.basename(parent) === 'node_modules'
+    )
       return undefined;
-    }
-    if (!manifest || typeof manifest !== 'object') return undefined;
-    const declared = declaredExpressFour(manifest as Record<string, unknown>);
+    directory = parent;
+    const manifest = await readManifestAbove(directory);
+    if (manifest === 'unreadable') return undefined;
+    if (manifest === 'absent') continue;
+    const declared = declaredExpressFour(manifest);
     if (declared !== undefined) return declared;
   }
+}
+
+/** What a checkout inside a package inherits from the manifests above it: its module format and its Express range. */
+async function inheritRootFormats(
+  repoRoot: string,
+  packageModules: Map<string, boolean>,
+  expressDirs: Map<string, boolean>,
+): Promise<void> {
+  if (!packageModules.has('') && (await inheritsEsmPackage(repoRoot))) packageModules.set('', true);
+  if (expressDirs.has('')) return;
+  const inherited = await inheritedExpressFour(repoRoot);
+  if (inherited !== undefined) expressDirs.set('', inherited);
 }
 
 async function readYamlPackages(filePath: string): Promise<string[]> {
@@ -853,11 +875,7 @@ async function loadNodeWorkspacePackagesUncached(
     if (pkg !== null && !byName.has(pkg.name)) byName.set(pkg.name, pkg.package);
   }
 
-  if (!packageModules.has('') && (await inheritsEsmPackage(repoRoot))) packageModules.set('', true);
-  if (!expressDirs.has('')) {
-    const inherited = await inheritedExpressFour(repoRoot);
-    if (inherited !== undefined) expressDirs.set('', inherited);
-  }
+  await inheritRootFormats(repoRoot, packageModules, expressDirs);
   if (unscanned.size > 0) {
     const packages = { byName, packageModules, expressDirs };
     formatsBeyondScan.set(packages, {
