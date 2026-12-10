@@ -41,9 +41,19 @@ mod via_super {
         pub fn via_super_std() -> ::std::string::String { std::format!("{}", crate::helper()) } // "7", not linked
     }
 }
-// The attribute above makes this file's relative paths wait for a binding of their own: this bare
-// `std` is the extern prelude's (rustc runs it), and the index leaves it out.
-fn via_free_std() -> String { std::format!("{}", helper()) } // "7", not linked
+// The attribute governs the module it stands on and the modules inside it, not the root nor a
+// sibling: their bare `std` is the extern prelude's (rustc runs it).
+fn via_free_std() -> String { std::format!("{}", helper()) } // "7"
+mod sibling { pub fn via_sibling_std() -> String { std::format!("{}", crate::helper()) } } // "7"
+// The inner attribute governs its own module and the one inside it.
+mod inner_attribute {
+    #![no_implicit_prelude]
+    use ::std;
+    pub mod child {
+        use ::std;
+        pub fn via_inner_attribute_std() -> ::std::string::String { std::format!("{}", crate::helper()) } // "7"
+    }
+}
 
 fn main() {
     assert_eq!(
@@ -55,7 +65,9 @@ fn main() {
             via_child_own::child::via_child_own_std(),
             via_super::child::via_super_std(),
             via_free_std(),
+            sibling::via_sibling_std(),
+            inner_attribute::child::via_inner_attribute_std(),
         ],
-        ["7"; 7]
+        ["7"; 9]
     );
 }

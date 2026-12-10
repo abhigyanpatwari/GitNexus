@@ -21,6 +21,7 @@ import {
   synthesizeRustMacroArgumentCalls,
   type RustBlockMacro,
   type RustExternCrate,
+  type RustSourceRange,
 } from './captures.js';
 import {
   statementWritesItems,
@@ -516,9 +517,11 @@ function externItemReaches(
   siteModule: ScopeId,
   file: ParsedFile,
 ): boolean {
-  if (!item.scope) return siteModule === file.moduleScope;
-  const [startLine, startCol, endLine, endCol] = item.scope;
-  const at = site.atRange;
+  return item.scope ? withinRange(site.atRange, item.scope) : siteModule === file.moduleScope;
+}
+
+function withinRange(at: ReferenceSite['atRange'], range: RustSourceRange): boolean {
+  const [startLine, startCol, endLine, endCol] = range;
   const after = at.startLine - startLine || at.startCol - startCol;
   const before = at.startLine - endLine || at.startCol - endCol;
   return after >= 0 && before < 0;
@@ -574,16 +577,16 @@ function resolveFileMacroArguments(
   const stdCrate = (crate: StandardCrate) => !standard.rebound.has(crate);
   // The extern prelude gives a bare `std` unless an attribute removes it; an import or an
   // `extern crate` of the standard crate binds it whatever the prelude holds.
-  const externPrelude = (crate: StandardCrate) =>
+  const externPrelude = (site: ReferenceSite, crate: StandardCrate) =>
     stdCrate(crate) &&
     !standard.noImplicitPrelude &&
     !facts.noImplicitPrelude &&
-    !facts.nestedNoImplicitPrelude &&
+    !(facts.noImplicitPreludeScopes ?? []).some((range) => withinRange(site.atRange, range)) &&
     !(crate === 'std' && standard.noStd);
   const rootIs = (site: ReferenceSite, crate: StandardCrate) => {
     const binding = rootBinding(site, importsAt(site.inScope).imports, env, file, crate);
     if (binding === 'explicit') return stdCrate(crate);
-    return binding === 'free' && externPrelude(crate);
+    return binding === 'free' && externPrelude(site, crate);
   };
   const rootIsStd = (site: ReferenceSite) => rootIs(site, 'std');
   const qualified = (site: ReferenceSite) =>

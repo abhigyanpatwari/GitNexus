@@ -178,13 +178,28 @@ function hasAttribute(item: SyntaxNode, name: string): boolean {
   return false;
 }
 
+/** A range of the file (1-based lines, as capture ranges are). */
+export type RustSourceRange = readonly [
+  startLine: number,
+  startCol: number,
+  endLine: number,
+  endCol: number,
+];
+
+const rangeOf = (node: SyntaxNode): RustSourceRange => [
+  node.startPosition.row + 1,
+  node.startPosition.column,
+  node.endPosition.row + 1,
+  node.endPosition.column,
+];
+
 /** `extern crate name as alias;` (the alias is optional). */
 export interface RustExternCrate {
   readonly name: string;
   readonly alias?: string;
   /** The module or block the item stands in, when it is not the top level of the file: the name is
    * bound there only (1-based lines, as capture ranges are). */
-  readonly scope?: readonly [startLine: number, startCol: number, endLine: number, endCol: number];
+  readonly scope?: RustSourceRange;
 }
 
 /** A macro invoked as a statement of a block, and the block that statement stands in. */
@@ -209,9 +224,11 @@ export interface RustMacroFacts {
    * that module only. */
   readonly externCrates?: readonly RustExternCrate[];
   /** `#![no_implicit_prelude]` at the top level of the file: the module and what it holds see no
-   * extern prelude. `nestedNoImplicitPrelude`: the attribute anywhere else in the file. */
+   * extern prelude. `noImplicitPreludeScopes`: the modules of the file that carry the attribute
+   * (`#[no_implicit_prelude] mod m { .. }`, or the inner attribute inside one), by range: they and
+   * the modules inside them see none; the rest of the file does. */
   readonly noImplicitPrelude?: boolean;
-  readonly nestedNoImplicitPrelude?: boolean;
+  readonly noImplicitPreludeScopes?: readonly RustSourceRange[];
   /** `#![no_std]` at the top level of the file. */
   readonly noStd?: boolean;
   readonly unexpandedItems?: boolean;
@@ -319,28 +336,34 @@ function standardExternCrates(root: SyntaxNode): RustExternCrate[] {
     if (name === undefined || !(STANDARD_CRATES.has(name) || STANDARD_CRATES.has(alias ?? '')))
       return [];
     const owner = node.parent;
-    const scope =
-      owner === null || owner.id === root.id
-        ? undefined
-        : ([
-            owner.startPosition.row + 1,
-            owner.startPosition.column,
-            owner.endPosition.row + 1,
-            owner.endPosition.column,
-          ] as const);
+    const scope = owner === null || owner.id === root.id ? undefined : rangeOf(owner);
     return [{ name, ...(alias !== undefined && { alias }), ...(scope && { scope }) }];
   });
 }
 
-/** Whether an attribute names `attribute` (by its identifiers: a string literal that spells the
- * name is no attribute). `topLevel` asks for an inner attribute directly in the file, else any other. */
-function hasPreludeAttribute(root: SyntaxNode, attribute: string, topLevel: boolean): boolean {
-  return root.descendantsOfType(['inner_attribute_item', 'attribute_item']).some((node) => {
-    const direct = node.type === 'inner_attribute_item' && node.parent?.id === root.id;
-    return (
-      direct === topLevel &&
-      node.descendantsOfType('identifier').some((id) => id.text === attribute)
-    );
+const namesAttribute = (node: SyntaxNode, attribute: string): boolean =>
+  node.descendantsOfType('identifier').some((id) => id.text === attribute);
+
+/** Whether the file has `#![attribute]` at its top level (an attribute is named by its
+ * identifiers: a string literal that spells the name is no attribute). */
+function hasTopLevelAttribute(root: SyntaxNode, attribute: string): boolean {
+  return root.namedChildren.some(
+    (node) => node.type === 'inner_attribute_item' && namesAttribute(node, attribute),
+  );
+}
+
+/** The modules of the file that carry `#[no_implicit_prelude]`, by range: an outer attribute governs
+ * the module item it stands on, an inner attribute the module body it stands in. A module inside
+ * one inherits it, which the range contains. */
+function noImplicitPreludeScopes(root: SyntaxNode): RustSourceRange[] {
+  return root.descendantsOfType(['inner_attribute_item', 'attribute_item']).flatMap((node) => {
+    if (!namesAttribute(node, 'no_implicit_prelude')) return [];
+    if (node.type === 'inner_attribute_item')
+      return node.parent === null || node.parent.id === root.id ? [] : [rangeOf(node.parent)];
+    let item = node.nextNamedSibling;
+    while (item?.type === 'attribute_item' || item?.type.endsWith('_comment'))
+      item = item.nextNamedSibling;
+    return item?.type === 'mod_item' && item.childForFieldName('body') ? [rangeOf(item)] : [];
   });
 }
 
@@ -570,10 +593,9 @@ export function emitRustScopeCaptures(
     : [];
   const noImplicit = /no_implicit_prelude/u.test(sourceText);
   const noImplicitPrelude =
-    noImplicit && hasPreludeAttribute(tree.rootNode, 'no_implicit_prelude', true);
-  const nestedNoImplicitPrelude =
-    noImplicit && hasPreludeAttribute(tree.rootNode, 'no_implicit_prelude', false);
-  const noStd = /no_std/u.test(sourceText) && hasPreludeAttribute(tree.rootNode, 'no_std', true);
+    noImplicit && hasTopLevelAttribute(tree.rootNode, 'no_implicit_prelude');
+  const preludeScopes = noImplicit ? noImplicitPreludeScopes(tree.rootNode) : [];
+  const noStd = /no_std/u.test(sourceText) && hasTopLevelAttribute(tree.rootNode, 'no_std');
   if (
     Object.keys(invocations).length ||
     Object.keys(definitions).length ||
@@ -581,7 +603,7 @@ export function emitRustScopeCaptures(
     uncertainPrelude ||
     externCrates.length ||
     noImplicitPrelude ||
-    nestedNoImplicitPrelude ||
+    preludeScopes.length ||
     noStd ||
     unexpandedItems ||
     facts.macros.length ||
@@ -596,7 +618,7 @@ export function emitRustScopeCaptures(
       uncertainPrelude,
       ...(externCrates.length > 0 && { externCrates }),
       ...(noImplicitPrelude && { noImplicitPrelude }),
-      ...(nestedNoImplicitPrelude && { nestedNoImplicitPrelude }),
+      ...(preludeScopes.length > 0 && { noImplicitPreludeScopes: preludeScopes }),
       ...(noStd && { noStd }),
       unexpandedItems,
     });

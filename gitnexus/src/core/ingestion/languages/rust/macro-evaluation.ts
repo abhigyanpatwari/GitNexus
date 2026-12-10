@@ -28,6 +28,9 @@ interface StandardFacts {
   readonly items?: true;
   /** The module of a macro that is not in the macro prelude (`std::task::ready!`). */
   readonly module?: string;
+  /** It is also exported at the crate root, so the bare name is in the macro prelude (`std` exports
+   * `is_x86_feature_detected!` both at the root and in `std::arch`). */
+  readonly root?: true;
   /** Its tokens are read as an array (`vec![x; n]`) rather than as a list of expressions. */
   readonly array?: true;
 }
@@ -72,7 +75,20 @@ const FACTS: Readonly<Record<string, StandardFacts>> = {
   include_str: { crates: STD_CORE, arguments: 'none' },
   include_bytes: { crates: STD_CORE, arguments: 'none' },
   compile_error: { crates: STD_CORE, arguments: 'none' },
-  is_x86_feature_detected: { crates: STD_ONLY, arguments: 'none' },
+  is_x86_feature_detected: { crates: STD_ONLY, arguments: 'none', module: 'arch', root: true },
+  is_aarch64_feature_detected: { crates: STD_ONLY, arguments: 'none', module: 'arch' },
+  is_riscv_feature_detected: { crates: STD_ONLY, arguments: 'none', module: 'arch' },
+  is_loongarch_feature_detected: { crates: STD_ONLY, arguments: 'none', module: 'arch' },
+  is_s390x_feature_detected: { crates: STD_ONLY, arguments: 'none', module: 'arch' },
+  assert_matches: { crates: STD_CORE, arguments: 'first' },
+  debug_assert_matches: { crates: STD_CORE, arguments: 'first' },
+  cfg_select: { crates: STD_CORE, arguments: 'none' },
+  addr_of: { crates: STD_CORE, arguments: 'all', module: 'ptr' },
+  addr_of_mut: { crates: STD_CORE, arguments: 'all', module: 'ptr' },
+  offset_of: { crates: STD_CORE, arguments: 'none', module: 'mem' },
+  asm: { crates: STD_CORE, arguments: 'none', module: 'arch' },
+  global_asm: { crates: STD_CORE, arguments: 'none', module: 'arch' },
+  naked_asm: { crates: STD_CORE, arguments: 'none', module: 'arch' },
   include: { crates: STD_CORE, arguments: 'none', items: true },
   thread_local: { crates: STD_ONLY, arguments: 'none', items: true },
 };
@@ -92,7 +108,8 @@ export function standardMacroAt(
   module?: string,
 ): MacroEvaluation | undefined {
   const facts = STANDARD_FACTS.get(name);
-  if (facts?.module !== module || facts === undefined) return undefined;
+  if (facts === undefined || (facts.module !== module && !(facts.root && module === undefined)))
+    return undefined;
   if (crate !== undefined && !facts.crates.has(crate)) return undefined;
   return crate === undefined ? { standard: name } : { standard: name, crate };
 }

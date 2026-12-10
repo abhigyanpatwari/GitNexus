@@ -635,6 +635,10 @@ describe('Rust macro argument evaluation', () => {
     'via_alias_std',
     'via_absolute_std',
     'via_child_own_std',
+    // Outside the modules the attribute governs, the bare `std` is the extern prelude's.
+    'via_free_std',
+    'via_sibling_std',
+    'via_inner_attribute_std',
   ])(
     '%s evaluates the source call to helper where the module binds the standard crate',
     async (caller) => {
@@ -643,12 +647,26 @@ describe('Rust macro argument evaluation', () => {
     60000,
   );
 
-  // An import through the parent's import is not followed; a bare `std` outside the attribute's
-  // module still waits for a binding in a file that holds the attribute.
-  it.each(['via_super_std', 'via_free_std'])(
+  // An import through the parent's import is not followed.
+  it.each(['via_super_std'])(
     '%s leaves the call out: no binding of the standard crate is proven here',
     async (caller) => {
       expect(await calleesIn('no-prelude', caller)).toEqual([]);
+    },
+    60000,
+  );
+
+  // Compiler-negative (rustc: E0433): the attribute is inherited by the modules inside the module
+  // that carries it and governs the whole crate at the crate root; the sibling outside is valid.
+  it.each([
+    ['no-prelude-negative', 'inherited', []],
+    ['no-prelude-negative', 'inside', []],
+    ['no-prelude-negative', 'outside', ['Function:main.rs:helper']],
+    ['no-prelude-root-negative', 'whole_crate', []],
+  ])(
+    'the bare std of %s (%s) is linked as the attribute allows',
+    async (fixture, caller, expected) => {
+      expect(await calleesIn(fixture, caller)).toEqual(expected);
     },
     60000,
   );

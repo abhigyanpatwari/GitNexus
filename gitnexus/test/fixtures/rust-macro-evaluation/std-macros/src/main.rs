@@ -9,6 +9,11 @@ use std::fmt::Write as _;
 
 static RUNS: AtomicUsize = AtomicUsize::new(0);
 fn counted() -> i32 { RUNS.fetch_add(1, Ordering::SeqCst); 7 }
+struct Slot { value: i32 }
+static SLOT: Slot = Slot { value: 1 };
+static mut SLOT_MUT: Slot = Slot { value: 2 };
+fn pointer_of(_: i32) -> *const Slot { &SLOT }
+fn pointer_mut_of(_: i32) -> *mut Slot { core::ptr::addr_of_mut!(SLOT_MUT) }
 fn runs(f: fn()) -> usize { let before = RUNS.load(Ordering::SeqCst); f(); RUNS.load(Ordering::SeqCst) - before }
 fn runs_panicking(f: fn()) -> usize {
     let before = RUNS.load(Ordering::SeqCst);
@@ -51,6 +56,14 @@ fn m_matches() -> bool { matches!(counted(), 7) } // 1
 // Do not evaluate: the tokens are not an expression, or the macro takes literals only.
 fn m_matches_guard() -> bool { matches!(Some(1), Some(v) if counted() > v) } // 1
 fn m_matches_guard_skipped() -> bool { matches!(None::<i32>, Some(v) if counted() > v) } // 0
+fn m_assert_matches() { std::assert_matches!(counted(), 7); } // 1
+fn m_assert_matches_guard() { std::assert_matches!(Some(1), Some(v) if i32::from(counted() == 7) >= v); } // 1
+fn m_assert_matches_message() { std::assert_matches!(Some(1), Some(_), "{}", counted()); } // 0
+fn m_debug_assert_matches() { std::debug_assert_matches!(counted(), 7); } // 1 or 0
+fn m_addr_of() { let _ = unsafe { core::ptr::addr_of!((*pointer_of(counted())).value) }; } // 1
+fn m_addr_of_mut() { let _ = unsafe { core::ptr::addr_of_mut!((*pointer_mut_of(counted())).value) }; } // 1
+fn m_asm() { unsafe { core::arch::asm!("/* {0} */", in(reg) counted() as usize); } } // 1
+fn m_cfg_select() { std::cfg_select! { unix => { counted(); } _ => { counted(); } } } // 1
 fn m_stringify() -> &'static str { stringify!(counted()) } // 0
 fn m_thread_local() { thread_local! { static LOCAL: Cell<i32> = Cell::new(counted()); } } // 0: lazy
 fn m_thread_local_used() { thread_local! { static LOCAL: Cell<i32> = Cell::new(counted()); } LOCAL.with(|c| c.get()); } // 1

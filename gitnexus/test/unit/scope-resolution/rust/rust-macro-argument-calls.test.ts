@@ -14,7 +14,7 @@ import {
 } from '../../../../src/core/ingestion/languages/rust/captures.js';
 import {
   STANDARD_MACRO_ROWS,
-  UNSTABLE_STANDARD_MACROS,
+  STANDARD_MACRO_PROBE,
 } from '../../../helpers/rust-standard-macro-rows.js';
 import { parseMacroSource } from '../../../../src/core/ingestion/languages/rust/macro-argument-calls.js';
 import {
@@ -575,8 +575,13 @@ describe('Rust calls in macro arguments', () => {
     ],
     ['#![no_implicit_prelude]', { noImplicitPrelude: true }],
     ['#![no_std]', { noStd: true }],
-    ['#[no_implicit_prelude] mod m {}', { nestedNoImplicitPrelude: true }],
-    ['mod m { #![no_implicit_prelude] }', { nestedNoImplicitPrelude: true }],
+    ['#[no_implicit_prelude] mod m {}', { noImplicitPreludeScopes: [[1, 23, 1, 31]] }],
+    ['mod m { #![no_implicit_prelude] }', { noImplicitPreludeScopes: [[1, 6, 1, 33]] }],
+    ['#[no_implicit_prelude] mod m;', {}],
+    [
+      '#[no_implicit_prelude] #[allow(unused)] mod m { mod n {} }',
+      { noImplicitPreludeScopes: [[1, 40, 1, 58]] },
+    ],
     ['#[doc = "no_std"] struct S;', {}],
   ])('records the standard-crate facts of %s', (source, expected) => {
     emitRustScopeCaptures(source + '\nfn f() { println!("{}", g()); }', 'src/lib.rs');
@@ -584,7 +589,9 @@ describe('Rust calls in macro arguments', () => {
     expect({
       ...(facts?.externCrates && { externCrates: facts.externCrates }),
       ...(facts?.noImplicitPrelude && { noImplicitPrelude: true }),
-      ...(facts?.nestedNoImplicitPrelude && { nestedNoImplicitPrelude: true }),
+      ...(facts?.noImplicitPreludeScopes && {
+        noImplicitPreludeScopes: facts.noImplicitPreludeScopes,
+      }),
       ...(facts?.noStd && { noStd: true }),
     }).toEqual(expected);
   });
@@ -728,11 +735,23 @@ describe('the standard macro table', () => {
         expect(runs === linked || (why ?? '').length > 0).toBe(true);
   });
 
+  // The claim of the table is the probe: a stable macro of the probe list without a row fails here.
+  it('has a row for every stable macro of the probe list, and only for those', () => {
+    const rows = STANDARD_MACRO_ROWS.map((row) => row.name).sort(compareCodeUnits);
+    expect(rows).toEqual([...STANDARD_MACRO_PROBE.stable].sort(compareCodeUnits));
+    const unstableOrAbsent = new Set<string>([
+      ...STANDARD_MACRO_PROBE.unstable,
+      ...STANDARD_MACRO_PROBE.absent,
+    ]);
+    expect(rows.filter((name) => unstableOrAbsent.has(name))).toEqual([]);
+  });
+
   it('lists exactly the macros the source knows, and none that rustc rejects', () => {
     expect([...standardMacroNames()].sort(compareCodeUnits)).toEqual(
       STANDARD_MACRO_ROWS.map((row) => row.name).sort(compareCodeUnits),
     );
-    for (const name of UNSTABLE_STANDARD_MACROS) expect(standardMacroFacts(name)).toBeUndefined();
+    const probed = [...STANDARD_MACRO_PROBE.unstable, ...STANDARD_MACRO_PROBE.absent];
+    for (const name of probed) expect(standardMacroFacts(name)).toBeUndefined();
   });
 
   it.each(ROWS)('%s: facts of the source are the facts of the row', (name, row) => {
@@ -745,6 +764,7 @@ describe('the standard macro table', () => {
     expect(facts?.diverges === true).toBe(row.diverges === true);
     expect(facts?.items === true).toBe(row.items === true);
     expect(facts?.module).toBe(row.module);
+    expect(facts?.root === true).toBe(row.root === true);
   });
 
   // `core::println!` and `alloc::dbg!` are E0433 under rustc: a crate names only what it exports.
@@ -753,9 +773,10 @@ describe('the standard macro table', () => {
       expect(standardMacroAt(name, crate, row.module) !== undefined).toBe(
         row.crates.includes(crate),
       );
-    expect(
-      standardMacroAt(name, 'std', row.module === undefined ? 'nowhere' : undefined),
-    ).toBeUndefined();
+    const elsewhere = row.module === undefined ? 'nowhere' : undefined;
+    expect(standardMacroAt(name, 'std', elsewhere) !== undefined).toBe(
+      row.root === true && elsewhere === undefined,
+    );
   });
 
   function invocation(name: string, row: (typeof STANDARD_MACRO_ROWS)[number]): string {
@@ -763,7 +784,7 @@ describe('the standard macro table', () => {
     const path = row.module === undefined ? written : `std::${row.module}::${written}`;
     if (name === 'write' || name === 'writeln') return `${path}!(sink, "{}", first())`;
     if (row.assertion === 'equal' || row.assertion === 'unequal') return `${path}!(first(), 1)`;
-    if (name === 'matches') return `${path}!(first(), _)`;
+    if (row.arguments === 'first') return `${path}!(first(), _)`;
     const formatted = new Set(['print', 'println', 'eprint', 'eprintln', 'format', 'format_args']);
     const diverging = row.diverges === true;
     return formatted.has(name) || diverging ? `${path}!("{}", first())` : `${path}!(first())`;
