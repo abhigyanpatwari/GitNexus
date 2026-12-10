@@ -2541,8 +2541,12 @@ function emitReceiverBoundCallsInPass(
             indexOperandPosition: site.atRange,
             indexOperandCheck,
             // A receiver that is not a producer call may read a bound method's inferred result.
-            invokedMethodResult: producer === undefined ? nestedMethodResult(site) : undefined,
-            inferBoundMethodResults: producer === undefined ? resultForReceiver(site) : undefined,
+            ...(producer === undefined
+              ? {
+                  invokedMethodResult: nestedMethodResult(site),
+                  inferBoundMethodResults: resultForReceiver(site),
+                }
+              : {}),
           },
           validate: provider.indexValidationElementType,
           usesProducer: producer !== undefined,
