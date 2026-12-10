@@ -747,8 +747,8 @@ function handler() {} function other() {}`);
   // Express 5.3.0 throws on `/ab+cd`, `/x(y)` and `/:a:b`; the documented Express 4 grammar
   // (path-to-regexp 0.1.x, not run here) accepts them. So the chained route is published when the
   // manifest shows Express 4 and withheld otherwise, and the mount never serves `/child` at the root.
-  it.each(
-    ['/ab+cd', '/x(y)', '/:a:b', '/:índice'].flatMap((mount) =>
+  it.each([
+    ...['/ab+cd', '/x(y)', '/:a:b'].flatMap((mount) =>
       (
         [
           ['~4.21.0', true],
@@ -757,7 +757,14 @@ function handler() {} function other() {}`);
         ] as const
       ).map(([range, continues]) => [range ?? 'not declared', mount, continues, range] as const),
     ),
-  )(
+    // Neither major throws on a parameter name they read differently (Express 5.3.0 accepts
+    // `/:índice` and `/:$id`; for Express 4 they are plain text), so the chain goes on always.
+    ...['/:índice', '/:$id'].flatMap((mount) =>
+      ['~4.21.0', '^5.3.0', undefined].map(
+        (range) => [range ?? 'not declared', mount, true, range] as const,
+      ),
+    ),
+  ])(
     'with express %s, a route chained after the constant mount %j is published: %j',
     async (_label, mount, continues, range) => {
       const manifest = JSON.stringify(range ? { dependencies: { express: range } } : {});
@@ -835,6 +842,9 @@ function handler() {} function other() {}`);
       ['absent', 'process.env.PREFIX', '/runtime'],
       ['unknown', "'/v{1}'", '/v{1}'],
       ['unknown', "'/files/*name'", '/files/*name'],
+      // Only the parameter name is read differently by the two majors; neither throws.
+      ['unknown', "'/:índice'", '/:índice'],
+      ['unknown', "'/:$id'", '/:$id'],
     ] as const;
     const SETUP = `import express from 'express'; const app = express();`;
     const published = (source: string) =>
@@ -879,7 +889,7 @@ function handler() {} function other() {}`);
       },
     );
 
-    it.each(['/ab+cd', '/x(y)', '/:a:b', '/:índice'])(
+    it.each(['/ab+cd', '/x(y)', '/:a:b'])(
       'ends the chain after app.use with the constant mount path %s when no manifest shows Express 4',
       (versionSensitive) => {
         expect(

@@ -268,8 +268,15 @@ function moduleValues(root: Node, parsed: ParsedFile, lexical: LexicalBindings):
   return constants;
 }
 
-/** Common Express string-path grammar when a file has no evidence of the router's major version. */
-function portableExpressPath(path: string): boolean {
+/**
+ * Whether both Express majors accept the path without throwing, with each parameter name passing
+ * `acceptsName`. Operators one major rejects (`?`, `+`, `(`, a nameless or adjacent parameter)
+ * fail it whatever the names are.
+ */
+function expressPathAccepted(
+  path: string,
+  acceptsName: (name: string | undefined) => boolean,
+): boolean {
   // A literal dollar followed by a simple brace group is an accepted registration spelling.
   // Each optional group doubles the combinations. Express 5 accepts at most 256 of them.
   let groups = 0;
@@ -280,7 +287,7 @@ function portableExpressPath(path: string): boolean {
   if (groups > 8 || /[?+*()[\]{}!\\]/u.test(text)) return false;
   let previousEnd = -1;
   for (const parameter of text.matchAll(/:([$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*)?/gu)) {
-    if (!portableParameterName(parameter[1]) || parameter.index === previousEnd) return false;
+    if (!acceptsName(parameter[1]) || parameter.index === previousEnd) return false;
     previousEnd = parameter.index + parameter[0].length;
   }
   return true;
@@ -295,6 +302,17 @@ function portableExpressPath(path: string): boolean {
 function portableParameterName(name: string | undefined): boolean {
   return name !== undefined && /^[A-Za-z_]\w*$/.test(name);
 }
+
+/** Common Express string-path grammar when a file has no evidence of the router's major version. */
+const portableExpressPath = (path: string): boolean =>
+  expressPathAccepted(path, portableParameterName);
+
+/**
+ * Both majors register the path without throwing and differ only in what they take a parameter
+ * name to be (`/:índice`). The path cannot be published, but the registration runs.
+ */
+const namedDifferentlyOnly = (path: string): boolean =>
+  expressPathAccepted(path, (name) => name !== undefined);
 
 export function extractFrameworkRouteFacts(
   tree: Parser.Tree,
@@ -317,6 +335,7 @@ export function extractFrameworkRouteFacts(
     // point to the wrong handler. An empty list keeps a successful fluent call's receiver.
     const paths = normalizeExtractedRoutePath(path, null) === path ? [path] : [];
     if (portableExpressPath(path)) return paths;
+    if (namedDifferentlyOnly(path)) return { hono: paths, express: 'unknown' };
     // Escapes, braces, wildcards and quoted names can have valid router-specific syntax.
     // Withhold their folded paths without treating an unverified mount as a throw.
     if (
