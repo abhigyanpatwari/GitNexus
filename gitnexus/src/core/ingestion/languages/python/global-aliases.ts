@@ -199,6 +199,14 @@ function bindInstallerArguments(
     if (!name || !value || !names.includes(name) || values.has(name)) return undefined;
     values.set(name, value);
   }
+  return applyInstallerDefaults(parameters, names, values);
+}
+
+function applyInstallerDefaults(
+  parameters: readonly SyntaxNode[],
+  names: readonly (string | undefined)[],
+  values: Map<string, SyntaxNode>,
+): ReadonlyMap<string, SyntaxNode> | undefined {
   for (const [index, parameter] of parameters.entries()) {
     const name = names[index];
     if (!name) return undefined;
@@ -232,8 +240,8 @@ function constructedAliasSource(
     return false;
   if (!local.length && calls.some((call) => call.startIndex < assignment.endIndex)) return false;
   const value = assignment.childForFieldName('right');
-  const callee = value?.type === 'call' && value.childForFieldName('function');
-  if (!callee || callee.type !== 'identifier') return false;
+  const callee = value?.type === 'call' ? value.childForFieldName('function') : null;
+  if (callee?.type !== 'identifier') return false;
   const definition = moduleBindings.get(callee.text)?.node;
   return (
     definition?.type === 'class_definition' &&
@@ -276,13 +284,10 @@ function argumentsSupportAlias(
   });
 }
 
-export function globalAliasActivations<T extends Store>(
-  root: SyntaxNode,
+function indexAliasStores<T extends Store>(
   events: readonly T[],
   writesModule: (store: T) => boolean,
-): Map<string, SyntaxNode> {
-  const result = new Map<string, SyntaxNode>();
-  if (!events.some((event) => event.env.directives.get(event.name) === 'module')) return result;
+) {
   const unique = new Map<string, T | undefined>();
   const locals = new Map<number, Store[]>();
   for (const event of events) {
@@ -296,6 +301,17 @@ export function globalAliasActivations<T extends Store>(
       else locals.set(id, [event]);
     }
   }
+  return { unique, locals };
+}
+
+export function globalAliasActivations<T extends Store>(
+  root: SyntaxNode,
+  events: readonly T[],
+  writesModule: (store: T) => boolean,
+): Map<string, SyntaxNode> {
+  const result = new Map<string, SyntaxNode>();
+  if (!events.some((event) => event.env.directives.get(event.name) === 'module')) return result;
+  const { unique, locals } = indexAliasStores(events, writesModule);
   const calls = unescapedModuleCalls(root);
   for (const store of unique.values()) {
     if (store?.env.directives.get(store.name) !== 'module') continue;

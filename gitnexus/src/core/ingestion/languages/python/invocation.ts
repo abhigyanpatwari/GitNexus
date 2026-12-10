@@ -25,6 +25,7 @@ type Receiver = 'instance' | 'class' | 'none' | 'property';
 interface Signature {
   readonly receiver: Receiver;
   readonly returnsInstance?: true;
+  readonly plainInstanceOwner?: true;
   readonly parameters: readonly string[];
   readonly required: readonly string[];
   readonly positionalLimit?: number;
@@ -95,10 +96,9 @@ function receiverKind(fn: SyntaxNode, method: boolean): Receiver | undefined {
   return nonStaticReceiverKind(fn, decorator === 'classmethod');
 }
 
-/** Capture an identity getter on a plain class. Property access can then prove
- * the value of the callee without treating the getter as the written call. */
+/** A plain class constructs its own instances and uses standard method and property lookup. */
 function plainPropertyOwner(fn: SyntaxNode): boolean {
-  const wrapper = fn.parent;
+  const wrapper = fn.parent?.type === 'decorated_definition' ? fn.parent : fn;
   const body = wrapper?.parent;
   const owner = body?.parent;
   if (
@@ -116,7 +116,7 @@ function plainPropertyOwner(fn: SyntaxNode): boolean {
       member.id === wrapper.id ||
       member.type === 'comment' ||
       (member.type === 'function_definition' &&
-        member.childForFieldName('name')?.text !== '__getattribute__'),
+        !['__getattribute__', '__new__'].includes(member.childForFieldName('name')?.text ?? '')),
   );
 }
 
@@ -160,6 +160,7 @@ export function recordInvocationDeclaration(
     parameters,
     required,
     ...(separator >= 0 && { positionalLimit: separator }),
+    ...(receiver === 'instance' && plainPropertyOwner(fn) ? { plainInstanceOwner: true } : {}),
     ...(receiver === 'property' && directlyReturnsInstance(fn, parameters[0])
       ? { returnsInstance: true }
       : {}),
@@ -276,6 +277,7 @@ function possibleReceivers(
   args: Arguments,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
+  target: SymbolDefinition,
 ): readonly number[] {
   if (signature.receiver === 'none') return [0];
   if (signature.receiver === 'class') return [1];
@@ -284,6 +286,13 @@ function possibleReceivers(
   }
   if (bindsClass(site, args.namedOwner, scopes)) return [0];
   if (bindsClass(site, args.constructedOwner, scopes)) return [1];
+  const owner = target.ownerId && scopes.defs.get(target.ownerId);
+  if (
+    signature.plainInstanceOwner &&
+    owner &&
+    receiverEvidenceKind(owner, args, site, scopes) === 'constructed'
+  )
+    return [1];
   // A parameter or a factory result can hold either a class or an instance.
   return [0, 1];
 }
@@ -468,7 +477,7 @@ export function pythonInvocationRejection(
   const args = argumentsAt(site, callerFilePath, scopes);
   if (!signature || !args) return undefined;
   if (signature.receiver === 'property') return 'unknown';
-  const possibilities = possibleReceivers(signature, args, site, scopes);
+  const possibilities = possibleReceivers(signature, args, site, scopes, target);
   return possibilities.some((count) => accepts(signature, args, count))
     ? undefined
     : 'inapplicable';

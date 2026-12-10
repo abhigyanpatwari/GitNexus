@@ -544,9 +544,16 @@
   },
   "compiler-conformance/python-invocation-signatures": {
     "entry": "import arguments, descriptors",
-    "sites": 21,
+    "sites": 22,
     "edges": 18,
     "negativeSites": [
+      {
+        "file": "arguments.py",
+        "start": "49:4",
+        "end": "49:34",
+        "status": "raises",
+        "exception": "TypeError"
+      },
       {
         "file": "arguments.py",
         "start": "19:4",

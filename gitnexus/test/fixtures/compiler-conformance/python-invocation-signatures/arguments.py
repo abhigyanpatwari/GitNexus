@@ -42,3 +42,12 @@ except TypeError:
     pass
 else:
     assert False, "missing argument accepted"
+
+assert Service.marker(self=instance) == "ok"
+
+try:
+    instance.marker(self=instance)
+except TypeError:
+    pass
+else:
+    assert False, "an instance already supplies self"
