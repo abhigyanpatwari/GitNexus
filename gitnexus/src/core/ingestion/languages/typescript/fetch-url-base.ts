@@ -17,7 +17,7 @@ import {
 
 type Node = Parser.SyntaxNode;
 
-import { hasDotSegment } from '../../route-extractors/fetch-url-base.js';
+import { hasDotSegment, INTERPOLATION } from '../../route-extractors/fetch-url-base.js';
 import { STANDARD_GLOBALS } from './standard-globals.js';
 
 /**
@@ -794,10 +794,10 @@ function writesPlainPath(parts: readonly Node[]): boolean {
   let path = '';
   for (const part of parts) {
     if (part.type === 'template_substitution') {
-      path += '$';
+      path += INTERPOLATION;
       continue;
     }
-    if (part.type !== 'string_fragment') return false;
+    if (part.type !== 'string_fragment' || part.text.includes(INTERPOLATION)) return false;
     const end = part.text.search(/[?#]/);
     path += end < 0 ? part.text : part.text.slice(0, end);
     if (end >= 0) break;

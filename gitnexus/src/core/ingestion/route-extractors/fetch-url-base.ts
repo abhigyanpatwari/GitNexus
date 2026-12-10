@@ -21,6 +21,12 @@ export interface FetchUrlConstant {
   afterLoad?: true;
 }
 
+/**
+ * What stands for an interpolation in a path read from a template: a NUL, which a URL cannot
+ * hold, so a literal `$` of the source is never mistaken for one.
+ */
+export const INTERPOLATION = '\0';
+
 /** The segments a WHATWG URL parser removes: `.` and `..`, each dot written out or as `%2e`. */
 const DOT_SEGMENTS = new Set(['.', '..', '%2e', '.%2e', '%2e.', '%2e%2e']);
 
@@ -41,24 +47,24 @@ function holdsInOrder(form: string, pieces: readonly string[]): boolean {
 }
 
 /**
- * Whether `segment`, in which each `$` stands for any text, can be a dot segment. A segment of
- * interpolations alone names no dot, so it does not count.
+ * Whether `segment`, in which each interpolation stands for any text, can be a dot segment. A
+ * segment of interpolations alone names no dot, so it does not count.
  */
 const canBeDotSegment = (segment: string): boolean =>
-  segment.replaceAll('$', '') !== '' &&
-  [...DOT_SEGMENTS].some((form) => holdsInOrder(form, segment.split('$')));
+  segment.replaceAll(INTERPOLATION, '') !== '' &&
+  [...DOT_SEGMENTS].some((form) => holdsInOrder(form, segment.split(INTERPOLATION)));
 
 /**
  * Whether the path holds a dot segment, which the request resolves instead of sending, so the text
  * is not the path a route is matched on. The segments are those a URL parser cuts at `/`, `\`, `?`
- * and `#`; a name that merely starts with dots (`.well-known`, `..x`, `.café`) is not one. A `$`
- * left by an interpolation stands for any text, so a segment it could turn into a dot segment
+ * and `#`; a name that merely starts with dots (`.well-known`, `..x`, `.café`) is not one. An
+ * `INTERPOLATION` left by a `${…}` stands for any text, so a segment it could turn into a dot segment
  * counts.
  */
 export function hasDotSegment(path: string): boolean {
   return path.split(/[/\\?#]/).some((segment) => {
     const lower = segment.toLowerCase();
-    return lower.includes('$') ? canBeDotSegment(lower) : DOT_SEGMENTS.has(lower);
+    return lower.includes(INTERPOLATION) ? canBeDotSegment(lower) : DOT_SEGMENTS.has(lower);
   });
 }
 /**
@@ -92,7 +98,7 @@ export function withUrlBasePath(fetchURL: string, path: string): string | undefi
 
 /**
  * The path the text of a URL template writes: what precedes its query or
- * fragment, with a `$` for each `${…}`, or undefined when a substitution does not close or the text
+ * fragment, with an `INTERPOLATION` for each `${…}`, or undefined when a substitution does not close or the text
  * holds an escape, which evaluates to another character than its own text. A
  * substitution is an expression, so `templateSubstitutionEnd` delimits it by its syntax: a brace
  * in a string, a nested template, a comment or a regular expression inside it ends nothing.
@@ -102,12 +108,12 @@ function writtenPath(url: string): string | undefined {
   let at = 0;
   while (at < url.length && url[at] !== '?' && url[at] !== '#') {
     // An escape is decoded when the template is evaluated: its text is not the path requested.
-    if (url[at] === '\\') return undefined;
-    out += url[at];
+    if (url[at] === '\\' || url[at] === INTERPOLATION) return undefined;
     if (url[at] === '$' && url[at + 1] === '{') {
       at = templateSubstitutionEnd(url, at + 1);
       if (at < 0) return undefined;
-    }
+      out += INTERPOLATION;
+    } else out += url[at];
     at++;
   }
   return out;

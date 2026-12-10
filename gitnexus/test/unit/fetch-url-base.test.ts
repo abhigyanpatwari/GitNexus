@@ -26,6 +26,7 @@ import {
   resolveFetchUrlBases,
   urlBaseLabel,
   hasDotSegment,
+  INTERPOLATION,
   withUrlBasePath,
   type FetchUrlBase,
   type FetchUrlConstant,
@@ -3131,16 +3132,36 @@ describe('a dot segment', () => {
     expect(hasDotSegment(path)).toBe(true);
   });
 
+  // An interpolation is the INTERPOLATION marker, which may hold nothing or a dot.
   it.each([
-    ['dots then an interpolation', '/a/.$/b', true],
-    ['an interpolation then dots', '/a/$./b', true],
-    ['percent-encoded dots around an interpolation', '/a/%2e$%2e/b', true],
-    ['an interpolation alone', '/a/$/b', false],
-    ['a name with an interpolation', '/a/x$/b', false],
-    ['a hidden name with an interpolation', '/a/.well$/b', false],
+    ['dots then an interpolation', `/a/.${INTERPOLATION}/b`, true],
+    ['an interpolation then dots', `/a/${INTERPOLATION}./b`, true],
+    ['percent-encoded dots around an interpolation', `/a/%2e${INTERPOLATION}%2e/b`, true],
+    ['an interpolation alone', `/a/${INTERPOLATION}/b`, false],
+    ['a name with an interpolation', `/a/x${INTERPOLATION}/b`, false],
+    ['a hidden name with an interpolation', `/a/.well${INTERPOLATION}/b`, false],
   ])('treats %s as text that may be a dot segment: %s', (_label, path, expected) => {
-    // The `$` stands for an interpolation, which may hold nothing or a dot.
     expect(hasDotSegment(path)).toBe(expected);
+  });
+
+  // A dollar sign the source wrote is text: `new URL` keeps each of these as a segment of its own,
+  // and a template that interpolates in the same place may turn into a dot segment.
+  it.each([
+    ['/.$/x', '/.${x}/x', true],
+    ['/$./x', '/${x}./x', true],
+    ['/a/.$b/c', '/a/.${x}b/c', false],
+    ['/price/$5', '/price/${x}5', false],
+    ['/a$b', '/a${x}b', false],
+  ])('reads %s as text and %s as a dot segment that may form: %s', (literal, interpolated, may) => {
+    const template = (path: string) => `\`\${API}${path}\``;
+    expect(new URL(literal, 'http://h').pathname.split('/')).toHaveLength(
+      literal.split('/').length,
+    );
+    expect(hasDotSegment(literal)).toBe(false);
+    expect(withUrlBasePath(template(literal), '/base')).toBe(
+      template(`/base${literal}`).replace('${API}', ''),
+    );
+    expect(withUrlBasePath(template(interpolated), '/base') === undefined).toBe(may);
   });
 });
 
