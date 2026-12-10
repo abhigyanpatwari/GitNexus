@@ -300,6 +300,7 @@ function pointerConversionRank(
     const literalRank = stringLiteralClassRank(from, to);
     if (literalRank !== undefined) return literalRank;
   }
+  if (arg?.maybeNullPointerConstant && paramPointer) return Number.NaN;
   if ((argType === 'null' || arg?.nullPointerConstant) && paramPointer) return 2;
   return argPointer && !paramPointer && to === 'bool' ? 2 : Infinity;
 }

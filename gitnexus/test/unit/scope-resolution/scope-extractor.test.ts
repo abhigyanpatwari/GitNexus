@@ -123,6 +123,14 @@ describe('parameter shape capture validation', () => {
       { ...shape, cvLevels: ['none', 'const'] },
     ]);
   });
+  it.each(['nullPointerConstant', 'maybeNullPointerConstant', 'forwardingReference'])(
+    'keeps the flag %s only when it is true',
+    (flag) => {
+      expect(parsed({ [flag]: true })).toEqual([{ ...shape, [flag]: true }]);
+      expect(parsed({ [flag]: false })).toBeUndefined();
+      expect(parsed({ [flag]: 'yes' })).toBeUndefined();
+    },
+  );
   it.each([
     { cvLevels: 'const' },
     { cvLevels: null },

@@ -954,14 +954,22 @@ function attachOptionalShapeFields(shape: ParameterTypeClass, o: Record<string, 
     if (o.valueCategory !== 'lvalue' && o.valueCategory !== 'rvalue') return false;
     shape.valueCategory = o.valueCategory;
   }
-  if (o.nullPointerConstant !== undefined) {
-    if (o.nullPointerConstant !== true) return false;
-    shape.nullPointerConstant = true;
-  }
-  if (o.forwardingReference !== undefined) {
-    if (o.forwardingReference !== true) return false;
-    shape.forwardingReference = true;
-  }
+  return (
+    attachTrueFlag(shape, o, 'nullPointerConstant') &&
+    attachTrueFlag(shape, o, 'maybeNullPointerConstant') &&
+    attachTrueFlag(shape, o, 'forwardingReference')
+  );
+}
+
+/** Copy an optional flag that may only be `true`; false when it holds anything else. */
+function attachTrueFlag(
+  shape: ParameterTypeClass,
+  o: Record<string, unknown>,
+  key: 'nullPointerConstant' | 'maybeNullPointerConstant' | 'forwardingReference',
+): boolean {
+  if (o[key] === undefined) return true;
+  if (o[key] !== true) return false;
+  shape[key] = true;
   return true;
 }
 

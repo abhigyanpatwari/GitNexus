@@ -18,9 +18,22 @@ int nullSite() { return truth(nullptr); }
 int address(int*) { return 1; }
 int address(...) { return 2; }
 int zeroLiteral() { return address(0); }
-// g++ -std=c++11 to c++23 treats a value-initialized int as a null pointer constant and runs
-// address(int*); clang++ 21 and the standard (an integer literal only) run address(...).
+// Value-initialized integers. g++ 14.2 (c++11 to c++23, also -pedantic-errors) binds
+// address(int{}), address(int()), address(long{}) and address(unsigned()) to address(int*),
+// clang++ 21 binds them to address(...), and the standard ([conv.ptr]: an integer literal
+// with value zero) agrees with clang++. The compilers disagree, so the calls are refused.
+// Both agree on char{}, bool{}, and on literal 0, which is a null pointer constant.
 int valueInitialized() { return address(int{}); }
+int valueInitializedParens() { return address(int()); }
+int longValueInitialized() { return address(long{}); }
+int shortValueInitialized() { return address(short{}); }
+int unsignedValueInitialized() { return address(unsigned{}); }
+int unsignedParens() { return address(unsigned()); }
+int charValueInitialized() { return address(char{}); }
+int boolValueInitialized() { return address(bool{}); }
+int pickScalar(int) { return 1; }
+int pickScalar(double) { return 2; }
+int scalarValueInitialized() { return pickScalar(int{}); }
 int text(const char*) { return 1; }
 int text(...) { return 2; }
 int literalSite() { return text("text"); }
@@ -231,7 +244,9 @@ const selected = [
   ['wideNumber', 'numeric', 'int numeric(int)'],
   ['nullSite', 'truth', 'int truth(...)'],
   ['zeroLiteral', 'address', 'int address(int*)'],
-  ['valueInitialized', 'address', 'int address(int*)'],
+  ['charValueInitialized', 'address', 'int address(...)'],
+  ['boolValueInitialized', 'address', 'int address(...)'],
+  ['scalarValueInitialized', 'pickScalar', 'int pickScalar(int)'],
   ['literalSite', 'text', 'int text(const char*)'],
   ['constructorSite', 'convert', 'int convert(Box)'],
   ['operatorSite', 'numeric', 'int numeric(int)'],
@@ -291,6 +306,32 @@ describe('C++ overload conversion boundaries', () => {
         (edge) => edge.source === caller && edge.target === name,
       ),
     ).toEqual([]);
+  });
+
+  it.each([
+    'valueInitialized',
+    'valueInitializedParens',
+    'longValueInitialized',
+    'shortValueInitialized',
+    'unsignedValueInitialized',
+    'unsignedParens',
+  ])('refuses %s, where g++ and clang++ choose different overloads', (caller) => {
+    const result = fixture();
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) => edge.source === caller && edge.target === 'address',
+      ),
+    ).toEqual([]);
+    const line = source.split('\n').findIndex((row) => row.startsWith(`int ${caller}(`)) + 1;
+    expect(line).toBeGreaterThan(0);
+    expect(getResolutionOutcomes(result)).toContainEqual(
+      expect.objectContaining({
+        name: 'address',
+        kind: 'suppressed',
+        filePath: 'calls.cpp',
+        range: expect.objectContaining({ startLine: line }),
+      }),
+    );
   });
 
   it.each([

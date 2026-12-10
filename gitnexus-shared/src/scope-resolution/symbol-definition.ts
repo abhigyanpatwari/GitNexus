@@ -23,6 +23,12 @@ export interface ParameterTypeClass {
   pointerDepth: number;
   /** The provider established that this expression can initialize a null pointer. */
   nullPointerConstant?: true;
+  /**
+   * The provider could not establish whether this expression is a null pointer
+   * constant, because the implementations of its language disagree. Converting it
+   * to a pointer parameter is then unknown, and any other conversion is unaffected.
+   */
+  maybeNullPointerConstant?: true;
   /** More precise type identity when the normalized base combines distinct types. */
   typeIdentity?: string;
   /** Outer reference on a pointer with its depth and pointee shape preserved. */

@@ -1632,6 +1632,22 @@ function inferCppExpressionType(node: SyntaxNode): string {
   return inferCppTemporaryConstructedType(node);
 }
 
+const integerTypeWords = new Set(['signed', 'unsigned', 'short', 'long', 'int']);
+
+/**
+ * `T{}` for an integer type other than the character types and bool. g++ takes the
+ * value zero of such a temporary for a null pointer constant, so `f(int{})` binds
+ * `f(int*)`; clang++ and the standard ([conv.ptr]: an integer literal) do not. The
+ * conversion to a pointer parameter is therefore unknown.
+ */
+function isValueInitializedInteger(node: SyntaxNode): boolean {
+  const typeText = node.childForFieldName('type')?.text;
+  if (typeText === undefined || node.childForFieldName('value')?.namedChildCount !== 0) {
+    return false;
+  }
+  return typeText.split(/\s+/).every((word) => integerTypeWords.has(word));
+}
+
 function inferCppExpressionTypeClass(node: SyntaxNode): ParameterTypeClass {
   if (node.type === 'pointer_expression')
     return builtinAddressType(node) ?? unknownTypeClass('unknown');
@@ -1649,12 +1665,7 @@ function inferCppExpressionTypeClass(node: SyntaxNode): ParameterTypeClass {
   const tempType = inferCppTemporaryConstructedType(node);
   if (tempType !== '') {
     const shape = valueTypeClass(tempType, temporaryValueCategory(node));
-    // g++ also accepts value-initialization of int as a null pointer constant.
-    if (
-      node.childForFieldName('type')?.text === 'int' &&
-      node.childForFieldName('value')?.namedChildCount === 0
-    )
-      shape.nullPointerConstant = true;
+    if (isValueInitializedInteger(node)) shape.maybeNullPointerConstant = true;
     return shape;
   }
   return unknownTypeClass('unknown');
