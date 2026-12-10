@@ -1,4 +1,6 @@
 import type Parser from 'tree-sitter';
+import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { getJavaParser } from './query.js';
 import type {
   AnnotationFileFacts,
   AnnotationLookup,
@@ -381,12 +383,60 @@ function collectAnnotationMembers(
 export function javaAnnotationFacts(root: Parser.SyntaxNode): AnnotationFileFacts {
   const packageName = javaAnnotationPackage(root);
   const definitions: AnnotationFileFacts['definitions'] = [];
-  for (const owner of root.namedChildren)
-    if (namedTypes.has(owner.type)) collectAnnotationMembers(owner, packageName, definitions);
-  const requests = [...readImports(root).staticNames]
-    .filter(([name]) => knownAnnotation(name))
-    .flatMap(([, targets]) => targets);
-  return { packageName, definitions, requests };
+  const qualified = (name: string) => (packageName ? packageName + '.' + name : name);
+  for (const owner of root.namedChildren) {
+    if (!namedTypes.has(owner.type)) continue;
+    const name = declaredName(owner);
+    if (name && knownAnnotation(name)) definitions.push({ name: qualified(name), kind: 'type' });
+    collectAnnotationMembers(owner, packageName, definitions);
+  }
+  const imports = readImports(root);
+  const requests = new Set(
+    [...imports.staticNames]
+      .filter(([name]) => knownAnnotation(name))
+      .flatMap(([, targets]) => targets),
+  );
+  for (const annotation of root.descendantsOfType(['annotation', 'marker_annotation'])) {
+    const name = annotationWrittenName(annotation);
+    if (!name.includes('.') && !imports.single.has(name) && knownAnnotation(name))
+      requests.add(qualified(name));
+  }
+  return { packageName, definitions, requests: [...requests] };
+}
+
+/** The Java grammar can detach the enclosing class's entire modifier list when an
+ * identifier contains a Unicode escape. Recover just that list to establish whether
+ * it could have supplied a Spring request prefix to the independently parsed method. */
+function foreignRequestPrefix(error: Parser.SyntaxNode): boolean {
+  if (error.parent?.type !== 'program') return false;
+  // Recovery can also split the annotation arguments into a sibling expression.
+  // Parse both pieces together before accepting the next declaration as the owner.
+  const next = error.nextNamedSibling;
+  const argumentsNode = next?.type === 'expression_statement' ? next : undefined;
+  const declaration = argumentsNode ? argumentsNode.nextNamedSibling : next;
+  if (declaration?.type !== 'class_declaration') return false;
+  const source = javaIdentifier(error.text + (argumentsNode?.text ?? '')) + ' class RouteOwner {}';
+  let root: Parser.SyntaxNode;
+  try {
+    root = parseSourceSafe(getJavaParser(), source).rootNode;
+  } catch (failure) {
+    if (failure instanceof ParseTimeoutError) return false;
+    throw failure;
+  }
+  const [owner, extra] = root.namedChildren;
+  if (root.hasError || extra || owner?.childForFieldName('name')?.text !== 'RouteOwner')
+    return false;
+  const annotations =
+    owner.namedChildren.find((node) => node.type === 'modifiers')?.namedChildren ?? [];
+  const home = springAnnotationHomes('RequestMapping')?.[0];
+  let foreign = false;
+  for (const annotation of annotations) {
+    const name = annotation.childForFieldName('name')?.text;
+    if (name === home + '.RestController') continue;
+    if (!name?.endsWith('.RequestMapping') || name === home + '.RequestMapping') return false;
+    foreign = true;
+  }
+  return foreign;
 }
 
 /**
@@ -398,12 +448,12 @@ export function javaAnnotationFacts(root: Parser.SyntaxNode): AnnotationFileFact
  * `unproven`, because the file cannot show that such a package exists. A simple name binds to the innermost type
  * in scope at the annotated declaration, which is a member type of an enclosing type, declared or
  * inherited from a supertype declared in the file, then a top-level type of the file, then a
- * single-type import (a single static import of that name too), then the types of an on-demand
+ * single-type import (a single static import of that name too), then a known sibling declaration
+ * in the same package and source root, then the types of an on-demand
  * import. The simple name of a supertype is looked up by the same scope from the supertype
  * clause, so a type nested in an unrelated type is not the supertype; a qualifier that begins with
  * the file's own package leads through the types of the file. A supertype that the file does not
- * declare has members unknown here, and so has a type of the same package in another file: that
- * name stays `unproven`.
+ * declare has members unknown here. A file-only scan cannot see package siblings.
  *
  * The members of the annotated type itself are not in scope for its own annotations (the scope of
  * a member is the body of the class), but they are for the annotations of its members.
@@ -420,6 +470,7 @@ class AnnotationScope {
   private imports: Imports | undefined;
   private packageRead = false;
   private unreadable: Parser.SyntaxNode[] | undefined;
+  private onlyForeignRequestPrefixes?: boolean;
   private packageText: string | undefined;
   private typesByName: Map<string, Parser.SyntaxNode[]> | undefined;
   private readonly bound = new Map<number, AnnotationBinding>();
@@ -471,6 +522,16 @@ class AnnotationScope {
           /\\u+[0-9a-fA-F]{4}/.test(error.text),
       );
     if (!this.unreadable.length) return false;
+    const web = springAnnotationHomes('RequestMapping')?.[0];
+    if (
+      web &&
+      springAnnotationHomes(name)?.includes(web) &&
+      written === web + '.' + name &&
+      annotation.parent?.parent?.type === 'method_declaration'
+    ) {
+      this.onlyForeignRequestPrefixes ??= this.unreadable.every(foreignRequestPrefix);
+      return !this.onlyForeignRequestPrefixes;
+    }
     const service = springAnnotationHomes('HttpExchange')?.[0];
     if (
       !service ||
@@ -498,6 +559,13 @@ class AnnotationScope {
     }
     const importedType = this.staticImportNamesType(imports, name);
     if (importedType) return importedType === 'local' || homes ? 'foreign' : 'unproven';
+    if (this.project) {
+      const pkg = this.packageName();
+      const qualified = pkg ? pkg + '.' + name : name;
+      if (this.project.has(qualified)) {
+        return this.project.canonical(qualified) === qualified ? 'spring' : 'foreign';
+      }
+    }
     // `import T.*;` and `import static T.*;` import the member types of T. What a type of another
     // file declares is not shown here, so such an import leaves the name unproven, as an on-demand
     // import of another package does (and as an `import static ApiPaths.*;` of constants must).

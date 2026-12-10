@@ -921,7 +921,8 @@ interface Row {
 const probeClass = (kind: Kind): string => (kind.inheritance ? 'Impl' : 'Ctl');
 
 const readOf = (spelling: Spelling, kind: Kind): Row['reads'] => {
-  if (spelling.unreadable) return kind.name === 'HttpExchange' ? 'other' : 'nothing';
+  if (spelling.unreadable)
+    return ['HttpExchange', 'RequestMapping'].includes(kind.name) ? 'other' : 'nothing';
   if (spelling.possiblyShadowed) return 'other';
   return spelling.unprovable ? 'spring' : spelling.binds(kind);
 };

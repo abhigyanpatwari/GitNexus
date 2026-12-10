@@ -21,6 +21,26 @@ const files: Record<string, string> = {
     'package p; public class Paths { public static final int /* before */ GetMapping /* after */ = 1; }',
   [java + 'p/Types.java']:
     'package p; public class Types { public @interface GetMapping { String value(); } }',
+  [java + 'sibling/GetMapping.java']:
+    'package sibling; public @interface GetMapping { String value(); }',
+  [java + 'sibling/Unqualified.java']: `package sibling;
+import ${web}.*;
+@RestController class Unqualified { @GetMapping("/wrong") void run() {} }`,
+  [java + 'sibling/Explicit.java']: `package sibling;
+import ${web}.GetMapping; import ${web}.RestController;
+@RestController class Explicit { @GetMapping("/explicit") void run() {} }`,
+  [java + 'escaped/ForeignPrefix.java']: String.raw`package escaped;
+@${web}.RestController @for\u0065ign.RequestMapping("/bad") public class ForeignPrefix {
+  @${web}.GetMapping("/independent") public void handle() {}
+}`,
+  [java + 'escaped/SpringPrefix.java']: String.raw`package escaped;
+@${web}.RestController @org.springframework.web.bind.annotat\u0069on.RequestMapping("/real") public class SpringPrefix {
+  @${web}.GetMapping("/requires-prefix") public void handle() {}
+}`,
+  [java + 'isolated/Api.java']: `package isolated; import ${web}.*;
+@RestController class Api { @GetMapping("/isolated") void run() {} }`,
+  'elsewhere/src/main/java/isolated/GetMapping.java':
+    'package isolated; public @interface GetMapping { String value(); }',
   [java + 'app/JavaApi.java']: `package app;
 import static p.Paths.GetMapping;
 import ${web}.*;
@@ -104,7 +124,13 @@ async function groupRoutes(plugin: HttpLanguagePlugin, ext: string): Promise<str
 }
 
 it('binds static value imports for direct and inherited group routes, and excludes member types', async () => {
-  assert.deepEqual(await groupRoutes(JAVA_HTTP_PLUGIN, '.java'), ['/field', '/inherited']);
+  assert.deepEqual(await groupRoutes(JAVA_HTTP_PLUGIN, '.java'), [
+    '/explicit',
+    '/field',
+    '/independent',
+    '/inherited',
+    '/isolated',
+  ]);
 });
 
 if (KOTLIN_HTTP_PLUGIN)
@@ -126,7 +152,10 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       .map((n) => [n.properties.name, n.properties.filePath])
       .sort();
     const expected = [
+      ['/explicit', java + 'sibling/Explicit.java'],
       ['/field', java + 'app/JavaApi.java'],
+      ['/isolated', java + 'isolated/Api.java'],
+      ['/independent', java + 'escaped/ForeignPrefix.java'],
       ['/inherited', java + 'app/Implementor.java'],
     ];
     if (KOTLIN_HTTP_PLUGIN)
