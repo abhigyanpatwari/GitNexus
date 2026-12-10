@@ -39,6 +39,8 @@ export async function reclaimAnalysisArtifacts(
       if (dropEmbeddings) throw new Error('Recover the pending graph before dropping embeddings');
       return;
     }
+    const exclusiveReaders = dropEmbeddings ? await activeDeferredReaders(root) : undefined;
+    if (exclusiveReaders?.length) throw new Error('Deferred vector readers are still active');
     if (entries.some((entry) => entry.name.startsWith('embedding-snapshot.'))) {
       const { reclaimDeferredSnapshots } = await import('./deferred-embedding-snapshot.js');
       await reclaimDeferredSnapshots(
@@ -61,9 +63,7 @@ export async function reclaimAnalysisArtifacts(
       if (!ID.test(id)) throw new Error('Invalid referenced embedding identity');
       jobs.add(id);
     };
-    const readers = await activeDeferredReaders(root);
-    if (dropEmbeddings && readers.length)
-      throw new Error('Deferred vector readers are still active');
+    const readers = exclusiveReaders ?? (await activeDeferredReaders(root));
     for (const reader of readers) {
       keepGraph(reader.graph);
       keepJob(reader.artifact);

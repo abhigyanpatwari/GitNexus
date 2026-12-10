@@ -340,7 +340,10 @@ const seedFromLocalIndex = async (
     sourceGraph = resolveGraphPath(source);
     if ((await inspectLbugSidecars(sourceGraph)).kind !== 'clean') return false;
     if (
-      (locked.embeddingJob || locked.embeddingCheckpoint || locked.legacyVectorSource) &&
+      (locked.embeddingJob ||
+        locked.embeddingCheckpoint ||
+        locked.embeddingDeferred ||
+        locked.legacyVectorSource) &&
       registryPathEquals(canonicalizePath(locked.repoPath), canonicalizePath(repoPath))
     )
       throw new Error(

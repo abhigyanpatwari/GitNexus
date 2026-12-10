@@ -246,6 +246,32 @@ describe('shared-store logical generations', () => {
     },
   );
 
+  it('preserves the deferred snapshot when an explicit drop refuses active readers', async () => {
+    const ready = readyVectors();
+    await saveMeta(slot, ready);
+    const held = await pinDeferredVector(slot, ready, async () => {});
+    expect(held).toBeDefined();
+    try {
+      const pending: RepoMeta = { ...ready, embeddingDeferred: true };
+      await saveMeta(slot, pending);
+      const id = pending.graphGeneration!.id;
+      const snapshot = deferredSnapshotPath(slot, id);
+      await fs.mkdir(snapshot);
+      await writeEmbeddingJobRecord(snapshot, 'snapshot.json', {
+        version: 1,
+        generation: id,
+        stagingId: id,
+      });
+      await expect(
+        reclaimAnalysisArtifacts(slot, pending, undefined, undefined, true),
+      ).rejects.toThrow(/readers are still active/);
+      expect((await fs.stat(snapshot)).isDirectory()).toBe(true);
+      expect((await loadMeta(slot))?.embeddingDeferred).toBe(true);
+    } finally {
+      await held?.();
+    }
+  });
+
   it('keeps a retired branch absent while probing a previously listed pin', async () => {
     const branch = path.join(slot, 'branches', 'retired');
     const dir = path.join(branch, 'embedding-readers');
@@ -480,6 +506,29 @@ describe('shared-store logical generations', () => {
       }
     },
   );
+
+  it('retires an orphan even when the member index lock has no filesystem directory', async () => {
+    await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
+    const locks = await import('../../src/storage/index-lock.js');
+    const acquire = locks.acquireIndexLock;
+    const gate = sharedMemberGatePath(layout.root, slot);
+    await expect(fs.stat(gate)).rejects.toMatchObject({ code: 'ENOENT' });
+    const spy = vi
+      .spyOn(locks, 'acquireIndexLock')
+      .mockImplementation((directory, options) =>
+        acquire(directory === gate ? path.join(root, 'socket-lock-fixture') : directory, options),
+      );
+    try {
+      const result = await reclaimSharedStore(layout.root, { gc: true });
+      expect(result.droppedMembers).toEqual([slot]);
+      expect((await fs.stat(gate)).isDirectory()).toBe(true);
+      await expect(fs.stat(sharedMemberRetirementLock(layout.root, slot))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
 
   it('does not collect an orphan member while a branch writer owns its lock', async () => {
     await saveMeta(slot, metadata({ repoPath: path.join(root, 'removed-checkout') }));
@@ -769,7 +818,7 @@ describe('shared-store logical generations', () => {
     expect((await requireMeta(next.checkoutSlot)).embeddingCheckpoint).toBeUndefined();
   });
 
-  it.each(['embeddingJob', 'legacyVectorSource'] as const)(
+  it.each(['embeddingJob', 'legacyVectorSource', 'embeddingDeferred'] as const)(
     "refuses to strand this checkout's %s during adoption",
     async (field) => {
       const source = path.join(repo, '.gitnexus');
@@ -780,7 +829,8 @@ describe('shared-store logical generations', () => {
         identity: 'b'.repeat(64),
         graphGeneration: 'a'.repeat(32),
       };
-      const retained = field === 'embeddingJob' ? job : 'b'.repeat(64);
+      const retained =
+        field === 'embeddingJob' ? job : field === 'embeddingDeferred' ? true : 'b'.repeat(64);
       await saveMeta(
         source,
         modern({ storagePath: source, graphPath: generation, [field]: retained }),

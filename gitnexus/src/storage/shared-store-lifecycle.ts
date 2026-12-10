@@ -276,9 +276,9 @@ export const reclaimSharedStoreLocked = async (
           // remains outside the recursively removed storage tree.
           if (!busy) {
             try {
-              readerGate = await acquireFileLock(sharedMemberRetirementLock(storeRoot, slot), {
-                createParent: false,
-              });
+              // Socket/pipe index locks need no filesystem directory. The
+              // persistent reader gate must create its own parent in that case.
+              readerGate = await acquireFileLock(sharedMemberRetirementLock(storeRoot, slot));
             } catch {
               busy = true;
             }

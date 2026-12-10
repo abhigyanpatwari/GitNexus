@@ -568,12 +568,12 @@ describe('preflightAnalyzeStorage', () => {
     const { repo, head } = commitRepo('gx-empty-source-');
     const git = await import('../../src/storage/git.js');
     const readCommit = vi.spyOn(git, 'getCurrentCommit');
-    await fs.mkdir(path.join(repo, '.gitnexus'));
-    await fs.writeFile(
-      path.join(repo, '.gitnexus', 'gitnexus.json'),
-      JSON.stringify(upToDateMeta({ lastCommit: head })),
-    );
     try {
+      await fs.mkdir(path.join(repo, '.gitnexus'));
+      await fs.writeFile(
+        path.join(repo, '.gitnexus', 'gitnexus.json'),
+        JSON.stringify(upToDateMeta({ lastCommit: head })),
+      );
       await preflightAnalyzeStorage(
         repo,
         { repoHasGit: true, sourceWorktree: '' },

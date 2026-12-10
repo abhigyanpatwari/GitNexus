@@ -10,7 +10,7 @@ import {
   resolveDetectChangesScope,
   type DetectChangesSelection,
 } from '../../core/detect-changes-scope.js';
-import { resolveGraphPath } from '../../storage/shared-store.js';
+import { resolveGraphPath, storeRootOfCheckoutSlot } from '../../storage/shared-store.js';
 import { BRANCHES_DIR, branchSlug } from '../../storage/branch-index.js';
 import { mapPool } from '../../storage/map-pool.js';
 import { DiscoveryMetadataCache } from '../../storage/storage-resolver.js';
@@ -4965,7 +4965,25 @@ export class LocalBackend {
             'Semantic search is unavailable because the graph generation is unverified. Run gitnexus analyze; graph and keyword search remain available.';
         return [];
       }
-      const metadata = await this.readToolMetadata(repo);
+      let metadata = await this.readToolMetadata(repo);
+      let metadataDirectory = path.dirname(repo.lbugPath);
+      const storeRoot = repo.storagePath ? storeRootOfCheckoutSlot(repo.storagePath) : null;
+      if (
+        storeRoot &&
+        path.relative(path.join(storeRoot, 'commits'), path.dirname(metadataDirectory)) === ''
+      ) {
+        // The immutable graph can be shared while vector receipts belong to
+        // this checkout. Only use its receipt if it still names this graph.
+        const checkoutMeta = await loadOptionalMeta(repo.storagePath);
+        if (!checkoutMeta || !metadataMatchesGraph(repo.storagePath, checkoutMeta, repo.lbugPath)) {
+          if (degraded)
+            degraded.reason =
+              'Semantic search is unavailable because the checkout vector receipt is unverified. Graph and keyword search remain available.';
+          return [];
+        }
+        metadata = checkoutMeta;
+        metadataDirectory = repo.storagePath;
+      }
       if (repo.generationUnknown) {
         if (degraded)
           degraded.reason =
@@ -4973,7 +4991,7 @@ export class LocalBackend {
         return [];
       }
       const selection = selectVectorGeneration(
-        path.dirname(repo.lbugPath),
+        metadataDirectory,
         metadata,
         repo.lbugPath,
         getExactScanLimit(),
@@ -4995,7 +5013,7 @@ export class LocalBackend {
         const { searchVectorGeneration } =
           await import('../../core/embeddings/vector-generation-search.js');
         const chunks = await searchVectorGeneration(
-          { metadataDirectory: path.dirname(repo.lbugPath), metadata, graphPath: repo.lbugPath },
+          { metadataDirectory, metadata, graphPath: repo.lbugPath },
           async () => {
             const { embedQuery, getEmbeddingDims } = await import('../core/embedder.js');
             const queryVec = await embedQuery(query);
