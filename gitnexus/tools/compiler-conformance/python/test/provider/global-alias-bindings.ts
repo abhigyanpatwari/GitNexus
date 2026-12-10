@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { pythonBin } from '../../check.mjs';
 import { pythonProvider } from '../../../../../dist/core/ingestion/languages/python.js';
 import { extractParsedFile } from '../../../../../dist/core/ingestion/scope-extractor-bridge.js';
 
@@ -51,7 +52,7 @@ const installerRows: readonly (readonly [string, string])[] = [
 function assertAliasClaimMatchesCPython(source: string): void {
   const program = `try:\n    exec(${JSON.stringify(source)})\nexcept Exception:\n    pass\nprint(isinstance(globals().get('alias'), Plain))`;
   const holdsPlain =
-    execFileSync(process.env.PYTHON_BIN ?? 'python3', ['-I', '-c', program], {
+    execFileSync(pythonBin(), ['-I', '-c', program], {
       encoding: 'utf8',
     }).trim() === 'True';
   const parsed = extractParsedFile(pythonProvider, source, 'aliases.py');

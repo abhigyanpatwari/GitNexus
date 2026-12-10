@@ -18,6 +18,14 @@ const fixturesRoot = path.join(packageRoot, 'test', 'fixtures');
 const script = (name) => fileURLToPath(new URL(name, import.meta.url));
 const text = (value) => typeof value === 'string' && value.trim().length > 0;
 
+/** An empty or blank setting counts as absent. */
+export const pythonBin = () => process.env.PYTHON_BIN?.trim() || 'python3';
+
+export function entryOf(config) {
+  if (text(config.entry)) return config.entry;
+  return readFileSync(path.join(script('./drivers/'), config.driver), 'utf8');
+}
+
 export function manifest(file = script('./fixtures.json')) {
   const errors = [];
   const root = parseTree(readFileSync(file, 'utf8'), errors, { disallowComments: true });
@@ -42,13 +50,13 @@ export function fixtureEntries(configs) {
     assert.ok(!Object.hasOwn(config, 'names'), `${name}: name selectors omit calls`);
     if (text(config.compilerExclusion)) {
       assert.ok(
-        text(config.product) && !config.entry && !config.driver,
+        text(config.product) && !text(config.entry) && !text(config.driver),
         `${name} needs a product check for its exclusion`,
       );
       continue;
     }
     assert.ok(text(config.entry) !== text(config.driver), `${name} needs one entry or driver`);
-    if (config.driver)
+    if (text(config.driver))
       assert.match(config.driver, /^[\w-]+\.py$/u, `${name} needs a driver basename`);
     for (const key of ['sites', 'edges'])
       assert.ok(
@@ -61,7 +69,7 @@ export function fixtureEntries(configs) {
 
 export function runCPythonReport(dir, entry) {
   const stdout = execFileSync(
-    process.env.PYTHON_BIN ?? 'python3',
+    pythonBin(),
     ['-E', '-S', '-B', script('./python-report.py'), dir, entry],
     {
       encoding: 'utf8',
@@ -74,9 +82,7 @@ export function runCPythonReport(dir, entry) {
 }
 
 export function checkPythonProject(dir, config, pipeline) {
-  const entry =
-    config.entry ?? readFileSync(path.join(script('./drivers/'), config.driver), 'utf8');
-  const reference = runCPythonReport(dir, entry);
+  const reference = runCPythonReport(dir, entryOf(config));
   assert.equal(reference.sites.length, config.sites, 'CPython site/target count');
   assert.equal(reference.edges.length, config.edges, 'CPython caller/target count');
   verifyDriverCoverage(reference, config);

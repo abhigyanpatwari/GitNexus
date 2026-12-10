@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import { fixtureUses } from '../check-fixture-ownership.mjs';
+import { pythonBin } from './check.mjs';
 
 const pythonFixtureUses = (source, filename) => fixtureUses('python', source, filename);
 
@@ -69,7 +70,7 @@ test('catches a registered inline ID in any suite and permits an unrelated direc
 
 test('owns new inline resolver projects while independent scope units keep their own programs', () => {
   const program = 'def lookup(): return 42\nassert lookup() == 42';
-  execFileSync(process.env.PYTHON_BIN ?? 'python3', ['-E', '-S', '-B', '-c', program]);
+  execFileSync(pythonBin(), ['-E', '-S', '-B', '-c', program]);
   const source = `import { writeFixtureRepo } from './helpers';\nwriteFixtureRepo(dir, { 'service.py': ${JSON.stringify(program)} });`;
   assert.deepEqual(
     pythonFixtureUses(source, 'integration/resolvers/new-case.test.ts').map((item) => item.path),
@@ -90,7 +91,7 @@ test('owns new inline resolver projects while independent scope units keep their
 });
 
 test('recognises inline source whose identifier starts with an XID_Start character outside Unicode letters', () => {
-  const python = process.env.PYTHON_BIN ?? 'python3';
+  const python = pythonBin();
   const rows = [
     ['def ⅷ(): pass', true],
     ['def ℘(): pass', true],

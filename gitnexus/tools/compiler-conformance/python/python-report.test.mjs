@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { fixtureEntries, manifest, runCPythonReport } from './check.mjs';
+import { entryOf, fixtureEntries, manifest, pythonBin, runCPythonReport } from './check.mjs';
 import {
   comparePythonReports,
   pythonProductReport,
@@ -13,7 +13,6 @@ import {
 } from './python-comparison.mjs';
 
 const pythonReportScript = fileURLToPath(new URL('./python-report.py', import.meta.url));
-const pythonBin = process.env.PYTHON_BIN ?? 'python3';
 const fixtureFile = 'sample.py';
 const dirs = [];
 
@@ -516,7 +515,7 @@ def run():
 
 test('the instruction cache is scoped to the source file lifetime', () => {
   const checks = fileURLToPath(new URL('./test_python_source.py', import.meta.url));
-  const result = spawnSync(pythonBin, ['-E', '-S', '-B', checks], {
+  const result = spawnSync(pythonBin(), ['-E', '-S', '-B', checks], {
     encoding: 'utf8',
     timeout: 30000,
   });
@@ -547,7 +546,7 @@ for (const launch of [
       `def target(): pass\ndef run():\n    target()\n    try: ${launch}\n    except RuntimeError: pass`,
     );
     const result = spawnSync(
-      pythonBin,
+      pythonBin(),
       ['-E', '-S', '-B', pythonReportScript, dir, 'from sample import run; run()'],
       { encoding: 'utf8', timeout: 5000 },
     );
@@ -571,6 +570,41 @@ test('the manifest requires pinned counts, an entry or named product exclusion, 
     fixtureEntries({ fixture: { entry: 'import empty', sites: 0, edges: 0 } }).length,
     1,
   );
+});
+
+test('an empty entry or interpreter setting counts as absent everywhere', () => {
+  const driver = 'descriptor-binding.py';
+  const config = { driver, sites: 0, edges: 0 };
+  for (const entry of ['', '  ']) {
+    const both = { ...config, entry };
+    assert.equal(fixtureEntries({ fixture: both }).length, 1);
+    assert.match(entryOf(both), /^import binding/);
+    assert.throws(
+      () => fixtureEntries({ fixture: { entry, sites: 0, edges: 0 } }),
+      /one entry or driver/,
+    );
+    assert.equal(
+      fixtureEntries({
+        fixture: { entry, compilerExclusion: 'x', product: 'p', sites: 0, edges: 0 },
+      }).length,
+      1,
+    );
+  }
+  assert.equal(entryOf({ entry: 'import empty' }), 'import empty');
+  const saved = process.env.PYTHON_BIN;
+  try {
+    for (const value of ['', '  ']) {
+      process.env.PYTHON_BIN = value;
+      assert.equal(pythonBin(), 'python3');
+    }
+    process.env.PYTHON_BIN = 'python3.13';
+    assert.equal(pythonBin(), 'python3.13');
+    delete process.env.PYTHON_BIN;
+    assert.equal(pythonBin(), 'python3');
+  } finally {
+    if (saved === undefined) delete process.env.PYTHON_BIN;
+    else process.env.PYTHON_BIN = saved;
+  }
 });
 
 test('rejects duplicate fixture registrations before one driver can overwrite another', () => {
@@ -695,7 +729,7 @@ m.free_tool_id(m.PROFILER_ID)
 thread = threading.Thread(target=lambda: None)
 thread.start(); thread.join(2)
 assert not thread.is_alive()`;
-  const result = spawnSync(pythonBin, ['-E', '-S', '-B', '-c', exercise, pythonReportScript], {
+  const result = spawnSync(pythonBin(), ['-E', '-S', '-B', '-c', exercise, pythonReportScript], {
     cwd: dir,
     encoding: 'utf8',
     timeout: 5000,
