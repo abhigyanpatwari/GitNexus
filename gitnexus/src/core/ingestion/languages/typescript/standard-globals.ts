@@ -3,22 +3,36 @@
  *
  * Source: `Object.getOwnPropertyNames(globalThis)` on Node v22.23.3, filtered to the entries whose
  * value is a function or an object (the namespaces and the constructors), plus the three global
- * values and the browser objects Node does not define (`window`, `document`, `self`). Each entry
- * was classified by name, by the rules below; every other entry is `builtin`.
+ * values, and the window-level members of a browser that Node does not define: `window`, `document`,
+ * `self`, the window proxies (`top`, `parent`, `frames`, `opener`), and the well-known objects,
+ * values, functions and constructors of the HTML Standard's `Window` interface and
+ * `WindowOrWorkerGlobalScope` mixin. The browser entries are written from that interface as the
+ * author knows it, not generated: the specification could not be fetched, so the list keeps to the
+ * well-known members. `location` (its string is a URL), `origin`, `name` and `status` (strings)
+ * are left out on purpose: an interpolation of them can be an origin. Each entry was classified by
+ * name, by the rules below; every other entry is `builtin`.
  *
  * - `builtin`: a function, a constructor, a namespace (`Math`, `JSON`, `process`, `console`) or a
  *   value (`NaN`) whose result is not a string, or a fixed one. Interpolated as it is, or called, or
  *   read through, it is no origin: `${parseInt('X')}` is `NaN`, `${process.env}` is
  *   `[object Object]`.
- * - `host`: the object that holds the globals (`globalThis`, `global`, `window`, `self`,
- *   `document`). It is no origin itself, but a member of it that is not a standard global is a value
+ * - `host`: the object that holds the globals (`globalThis`, `global`, `window`, `self`, `top`, `parent`, `frames`, `opener`).
+ *   It is no origin itself, but a member of it that is not a standard global is a value
  *   the text does not show (`window.location.origin`, `window.API_HOST`).
+ * - `document`: no origin itself; every member is a value the text does not show
+ *   (`document.baseURI`, `document.URL`), since its members are no globals.
  * - `text-function`: a function that returns a string from its argument (`String`,
  *   `encodeURIComponent`, `atob`). With a literal argument its result is the same on every run and
- *   is folded; otherwise it transforms something and is no origin.
+ *   is folded, except `escape` and `unescape`, which are deprecated and never folded; otherwise it
+ *   transforms something and is no origin.
  * - `origin-constructor`: `URL`, whose `origin` and `href` are the origin of its argument.
  */
-export type StandardGlobal = 'builtin' | 'host' | 'text-function' | 'origin-constructor';
+export type StandardGlobal =
+  | 'builtin'
+  | 'host'
+  | 'document'
+  | 'text-function'
+  | 'origin-constructor';
 
 const BUILTIN = [
   'AbortController',
@@ -27,6 +41,7 @@ const BUILTIN = [
   'Array',
   'ArrayBuffer',
   'Atomics',
+  'Audio',
   'BigInt',
   'BigInt64Array',
   'BigUint64Array',
@@ -35,42 +50,68 @@ const BUILTIN = [
   'BroadcastChannel',
   'Buffer',
   'ByteLengthQueuingStrategy',
+  'CSS',
+  'CSSStyleSheet',
+  'Comment',
   'CompressionStream',
   'CountQueuingStrategy',
   'Crypto',
   'CryptoKey',
   'CustomEvent',
   'DOMException',
+  'DOMParser',
+  'DOMRect',
+  'DOMTokenList',
   'DataView',
   'Date',
   'DecompressionStream',
+  'Document',
+  'DocumentFragment',
+  'Element',
   'Error',
   'EvalError',
   'Event',
+  'EventSource',
   'EventTarget',
   'File',
+  'FileReader',
   'FinalizationRegistry',
   'Float32Array',
   'Float64Array',
   'FormData',
   'Function',
+  'HTMLCollection',
+  'HTMLElement',
   'Headers',
+  'History',
+  'Image',
+  'ImageData',
   'Infinity',
   'Int16Array',
   'Int32Array',
   'Int8Array',
+  'IntersectionObserver',
   'Intl',
   'Iterator',
   'JSON',
+  'KeyboardEvent',
+  'Location',
   'Map',
   'Math',
+  'MediaQueryList',
   'MessageChannel',
   'MessageEvent',
   'MessagePort',
+  'MouseEvent',
+  'MutationObserver',
   'NaN',
   'Navigator',
+  'Node',
+  'NodeList',
+  'Notification',
   'Number',
   'Object',
+  'Option',
   'Performance',
   'PerformanceEntry',
   'PerformanceMark',
@@ -80,6 +121,7 @@ const BUILTIN = [
   'PerformanceResourceTiming',
   'Promise',
   'Proxy',
+  'Range',
   'RangeError',
   'ReadableByteStreamController',
   'ReadableStream',
@@ -91,12 +133,18 @@ const BUILTIN = [
   'Reflect',
   'RegExp',
   'Request',
+  'ResizeObserver',
   'Response',
+  'Screen',
+  'Selection',
   'Set',
   'SharedArrayBuffer',
+  'SharedWorker',
+  'Storage',
   'SubtleCrypto',
   'Symbol',
   'SyntaxError',
+  'Text',
   'TextDecoder',
   'TextDecoderStream',
   'TextEncoder',
@@ -115,31 +163,100 @@ const BUILTIN = [
   'WeakSet',
   'WebAssembly',
   'WebSocket',
+  'Window',
+  'Worker',
   'WritableStream',
   'WritableStreamDefaultController',
   'WritableStreamDefaultWriter',
+  'XMLHttpRequest',
+  'XMLSerializer',
+  'addEventListener',
+  'alert',
+  'blur',
+  'caches',
+  'cancelAnimationFrame',
+  'cancelIdleCallback',
   'clearImmediate',
   'clearInterval',
   'clearTimeout',
+  'close',
+  'closed',
+  'confirm',
   'console',
+  'createImageBitmap',
+  'crossOriginIsolated',
   'crypto',
+  'customElements',
+  'devicePixelRatio',
+  'dispatchEvent',
   'eval',
+  'event',
+  'external',
   'fetch',
+  'focus',
+  'frameElement',
+  'getComputedStyle',
+  'getSelection',
+  'history',
+  'indexedDB',
+  'innerHeight',
+  'innerWidth',
   'isFinite',
   'isNaN',
+  'isSecureContext',
+  'length',
+  'localStorage',
+  'locationbar',
+  'matchMedia',
+  'menubar',
+  'moveBy',
+  'moveTo',
   'navigator',
+  'open',
+  'outerHeight',
+  'outerWidth',
+  'pageXOffset',
+  'pageYOffset',
   'parseFloat',
   'parseInt',
   'performance',
+  'personalbar',
+  'postMessage',
+  'print',
   'process',
+  'prompt',
   'queueMicrotask',
+  'removeEventListener',
+  'reportError',
+  'requestAnimationFrame',
+  'requestIdleCallback',
+  'resizeBy',
+  'resizeTo',
+  'screen',
+  'screenLeft',
+  'screenTop',
+  'screenX',
+  'screenY',
+  'scroll',
+  'scrollBy',
+  'scrollTo',
+  'scrollX',
+  'scrollY',
+  'scrollbars',
+  'sessionStorage',
   'setImmediate',
   'setInterval',
   'setTimeout',
+  'speechSynthesis',
+  'statusbar',
+  'stop',
   'structuredClone',
+  'styleMedia',
+  'toolbar',
   'undefined',
+  'visualViewport',
 ];
-const HOST = ['document', 'global', 'globalThis', 'self', 'window'];
+const HOST = ['frames', 'global', 'globalThis', 'opener', 'parent', 'self', 'top', 'window'];
 const TEXT_FUNCTION = [
   'String',
   'atob',
@@ -151,6 +268,7 @@ const TEXT_FUNCTION = [
   'escape',
   'unescape',
 ];
+const DOCUMENT = ['document'];
 const ORIGIN_CONSTRUCTOR = ['URL'];
 
 export const STANDARD_GLOBALS: ReadonlyMap<string, StandardGlobal> = new Map<
@@ -159,6 +277,7 @@ export const STANDARD_GLOBALS: ReadonlyMap<string, StandardGlobal> = new Map<
 >([
   ...BUILTIN.map((name): [string, StandardGlobal] => [name, 'builtin']),
   ...HOST.map((name): [string, StandardGlobal] => [name, 'host']),
+  ...DOCUMENT.map((name): [string, StandardGlobal] => [name, 'document']),
   ...TEXT_FUNCTION.map((name): [string, StandardGlobal] => [name, 'text-function']),
   ...ORIGIN_CONSTRUCTOR.map((name): [string, StandardGlobal] => [name, 'origin-constructor']),
 ]);

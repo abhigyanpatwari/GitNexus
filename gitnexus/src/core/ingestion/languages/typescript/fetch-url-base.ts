@@ -484,25 +484,25 @@ export function readUrlBasePath(
       !scope.assignsThrough(target.text);
     return global || inner(node);
   };
-  // What a member is read from: the object that holds the globals, whose member is a value unless it
-  // names a standard global, or an origin.
+  // What a member is read from: the object that holds the globals (or the document), whose member
+  // is a value unless it names a standard global, or an origin.
   const originHolder = (
     object: Node | null,
     key: string | undefined,
     inner: Inner,
     depth: number,
   ): boolean => {
-    const holder =
-      object?.type === 'identifier' &&
-      STANDARD_GLOBALS.get(object.text) === 'host' &&
-      scope.binding(object) === undefined;
-    if (!holder) return inner(object);
+    const kind =
+      object?.type === 'identifier' && scope.binding(object) === undefined
+        ? STANDARD_GLOBALS.get(object.text)
+        : undefined;
+    if (kind !== 'host' && kind !== 'document') return inner(object);
     // The holder is read one level down, as any other object of a member is.
     if (spent(depth + 1)) return false;
     // The file writes the holder itself (`Object.assign(window, …)`): any member may be its own.
-    return (
-      !scope.assignsThrough(object?.text ?? '') && (key === undefined || !STANDARD_GLOBALS.has(key))
-    );
+    if (scope.assignsThrough(object?.text ?? '')) return false;
+    // A member of the document is no global; one of the window is a value unless it is a global.
+    return kind === 'document' || key === undefined || !STANDARD_GLOBALS.has(key);
   };
   // A member: an environment read by its own rule, else a member of an origin.
   const originMember = (node: Node, inner: Inner, depth: number): boolean => {
