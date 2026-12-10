@@ -403,16 +403,15 @@ function macroParameters(parts: readonly SyntaxNode[]): MacroParameter[] | null 
   return parameters;
 }
 
-// Constructs the reader does not follow: a transcriber that holds one is not read for the
-// fragments it evaluates, and it may leave the loop of its caller.
+// Constructs that need a scope model of their own: a transcriber that holds one is not read for the
+// fragments it evaluates, and it may leave the loop of its caller. A `break` or `continue` is no
+// such construct: `exitsExpression` orders the fragments around it as it does in an argument.
 const UNFOLLOWED = [
   'attribute_item',
   'inner_attribute_item',
-  'continue_expression',
   'macro_definition',
   'use_declaration',
 ];
-const TRANSCRIBER_BARRIERS = [...UNFOLLOWED, 'break_expression'];
 
 // A transcriber is read before any invocation of it is resolved, so a macro it invokes is known
 // only by the name of a standard macro. Any other macro there may break (`macroMayBreak`).
@@ -423,13 +422,10 @@ function readTranscriber(transcriber: SyntaxNode): { uses: FragmentUses; breaks:
   const block = body.firstNamedChild?.childForFieldName('body');
   const uses: FragmentUses = { names: [], forwards: [] };
   if (!block || body.hasError) return { uses, breaks: true };
-  if (body.descendantsOfType(TRANSCRIBER_BARRIERS).length === 0)
-    evaluatedFragments(block, uses, STANDARD_BY_NAME);
+  if (body.descendantsOfType(UNFOLLOWED).length > 0) return { uses, breaks: true };
+  evaluatedFragments(block, uses, STANDARD_BY_NAME);
   // A nested invocation is asked for its own breaks when the macro is used, through `uses.forwards`.
-  const breaks =
-    body.descendantsOfType(UNFOLLOWED).length > 0 ||
-    breaksOutOf(block, undefined, false, () => false);
-  return { uses, breaks };
+  return { uses, breaks: breaksOutOf(block, undefined, false, () => false) };
 }
 
 function macroArm(rule: SyntaxNode): MacroArm | null {

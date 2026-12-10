@@ -254,6 +254,15 @@ fn runs_panicking(f: fn()) -> usize {
     COUNTED.load(Ordering::SeqCst) - before
 }
 
+// A break or continue in a transcriber orders the fragments around it, as it does in an argument.
+macro_rules! or_break { ($e:expr) => { match $e { Some(v) => v, None => break } } }
+macro_rules! skip_rest { ($a:expr, $b:expr) => {{ $a; continue; $b }} }
+macro_rules! until { ($e:expr) => { loop { $e; break; } } }
+fn peek() -> Option<i32> { counted(); None }
+fn transcriber_or_break() { loop { or_break!(peek()); } } // 1: the break comes after the argument ran
+fn transcriber_continue() { for _ in 0..2 { skip_rest!(counted(), decoy()); } } // 2: decoy never runs
+fn transcriber_loop_break() { until!(counted()); } // 1
+
 // A local item is a scope of its own: rustc runs the calls of the block around it, and the body of
 // the item only when the item is used. `inner_call` adds 100 where `counted` adds 1. The calls
 // the index leaves out are real ones: the body of a used `local`, a called closure, an awaited block.
@@ -390,6 +399,7 @@ fn main() {
         [0; 11]
     );
     assert_eq!([runs_panicking(loop_macro_panic), runs_panicking(loop_macro_unreachable), runs_panicking(after_panic), runs_panicking(after_unreachable)], [0; 4]);
+    assert_eq!([runs(transcriber_or_break), runs(transcriber_continue), runs(transcriber_loop_break)], [1, 2, 1]);
     assert_eq!([paths::via_self(), paths::via_super_export(), paths::inner::via_super_module(), paths::inner::via_super_super_export()], [7; 4]);
     assert_eq!([paths::via_self_dropped(), paths::via_super_export_dropped()], [0; 2]);
     assert_eq!([qualified_module(), qualified_self_export(), qualified_same_name_evaluating()], [7; 3]);

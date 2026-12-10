@@ -31,6 +31,9 @@ macro_rules! chain_halt { () => { halt!() } }
 macro_rules! noop { () => { 0 } }
 macro_rules! spin_once { () => { loop { break; } } }
 macro_rules! bail { ($e:expr) => { return $e } }
+macro_rules! or_break { ($e:expr) => { match $e { Some(v) => v, None => break } } }
+macro_rules! skip_rest { ($a:expr, $b:expr) => {{ $a; continue; $b }} }
+macro_rules! until { ($e:expr) => { loop { $e; break; } } }
 `).namedChildren;
 const contracts = new Map(
   definitions.map(
@@ -101,6 +104,11 @@ describe('Rust calls in macro arguments', () => {
     ['wrap!({ loop { helper(); break; } after() });', ['after()', 'helper()']],
     // `stop!` names no macro the index knows: it may break.
     ['wrap!({ loop { stop!(); } helper() });', ['helper()']],
+    // A break or continue in a transcriber orders the fragments around it, as in an argument.
+    ['or_break!(next());', ['next()']],
+    ['skip_rest!(first(), second());', ['first()']],
+    ['until!(helper());', ['helper()']],
+    ['wrap!({ loop { or_break!(next()); } helper() });', ['helper()', 'next()']],
     // A macro that can leave the loop: its transcriber writes a break, or an argument it evaluates does.
     ['wrap!({ loop { halt!(); } helper() });', ['helper()']],
     ['wrap!({ loop { chain_halt!(); } helper() });', ['helper()']],

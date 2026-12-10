@@ -213,6 +213,16 @@ describe('Rust macro argument evaluation', () => {
     expect(edges.get(caller)).toEqual(['Function:src/main.rs:counted']);
   });
 
+  // A break or continue in a transcriber orders the fragments around it (main asserts the counts):
+  // `or_break!` runs its argument and then breaks, `skip_rest!` never runs its second one.
+  it.each([
+    ['transcriber_or_break', ['peek']],
+    ['transcriber_continue', ['counted']],
+    ['transcriber_loop_break', ['counted']],
+  ])('%s evaluates the fragments that run', (caller, expected) => {
+    expect(edges.get(caller)).toEqual(expected.map((name) => `Function:src/main.rs:${name}`));
+  });
+
   it('evaluates an awaited call written in a macro argument', () => {
     expect(edges.get('via_await')).toEqual(['Function:src/main.rs:async_helper']);
     expect(edges.get('via_transcriber_await')).toEqual(['Function:src/main.rs:async_helper']);
