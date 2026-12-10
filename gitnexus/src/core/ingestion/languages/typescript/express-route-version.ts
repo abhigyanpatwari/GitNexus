@@ -95,6 +95,15 @@ function comparatorInterval(op: string, p: number[]): Interval {
   }
 }
 
+/** The versions one comparator (`>=4.0.0`, `^4.17`, `4.x`) admits, or `null` when npm has no such range. */
+function comparatorRange(comparator: string, hyphen: boolean): Interval | null {
+  const [, op = '', version = ''] = COMPARATOR.exec(comparator) ?? [];
+  const parts = op && !version.trim() ? null : parsePartial(version, hyphen || /^[~^]/.test(op));
+  if (!parts) return null;
+  const interval = comparatorInterval(op, parts);
+  return representable(interval.lo) && representable(interval.hi) ? interval : null;
+}
+
 /** One space-separated comparator set (`>=4.0.0 <5`, `4.0 - 4.9`, `^4.17`), or `null` when not understood. */
 function setRangeInterval(set: string): Interval | null {
   const tokens = set
@@ -114,11 +123,8 @@ function setRangeInterval(set: string): Interval | null {
   const comparators = hyphen ? [`>=${tokens[0]}`, `<=${tokens[2]}`] : tokens;
   let range: Interval = { lo: ZERO, hi: UNBOUNDED };
   for (const comparator of comparators) {
-    const [, op = '', version = ''] = COMPARATOR.exec(comparator) ?? [];
-    const parts = op && !version.trim() ? null : parsePartial(version, hyphen || /^[~^]/.test(op));
-    if (!parts) return null;
-    const next = comparatorInterval(op, parts);
-    if (!representable(next.lo) || !representable(next.hi)) return null;
+    const next = comparatorRange(comparator, hyphen);
+    if (!next) return null;
     range = {
       lo: compare(next.lo, range.lo) > 0 ? next.lo : range.lo,
       hi: compare(next.hi, range.hi) < 0 ? next.hi : range.hi,
