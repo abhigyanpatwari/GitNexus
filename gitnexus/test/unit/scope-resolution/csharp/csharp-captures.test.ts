@@ -9,6 +9,13 @@
  */
 import { describe, it, expect } from 'vitest';
 import { emitCsharpScopeCaptures } from '../../../../src/core/ingestion/languages/csharp/captures.js';
+import { collectCsharpIndexerBases } from '../../../../src/core/ingestion/languages/csharp/indexer-bases.js';
+
+it('retains the type parameter of a top-level local function across capture', () => {
+  emitCsharpScopeCaptures('static void Visit<T>(T value) {}', 'Program.cs');
+  const facts = collectCsharpIndexerBases('Program.cs');
+  expect(Object.values(facts?.genericParameters ?? {})).toContainEqual([['T', true]]);
+});
 
 function ctorRefs(src: string) {
   return emitCsharpScopeCaptures(src, 'C.cs')
@@ -177,4 +184,45 @@ it('records nullable constraints on their type owner and preserves the separate 
     'string[]',
     'params',
   ]);
+});
+
+describe('C# index operands in receiver chains', () => {
+  it.each([
+    ['+1', 'int:1'],
+    ['-2147483648', 'int:-2147483648'],
+    ['-0x80000000', 'long:-2147483648'],
+    ['-2147483649', 'long:-2147483649'],
+    ['-9223372036854775808L', 'long:-9223372036854775808'],
+    ['0xFFul', 'ulong:255'],
+    ['1f', 'float:nonzero'],
+    ['1e-500f', 'float:0'],
+    ['0.001m', 'decimal:nonzero'],
+    ['0m', 'decimal:0'],
+    ['0.00000000000000000000000000001m', 'decimal'],
+  ])('captures the numeric evidence carried by %s', (literal, value) => {
+    const source = `class C { int Use(Rows xs) => xs[${literal}].Save(); }`;
+    const call = emitCsharpScopeCaptures(source, 'index.cs').find(
+      (m) => m['@reference.name']?.text === 'Save',
+    );
+    expect(call?.['@reference.receiver-chain']?.text).toBe('3|xs|il' + value);
+  });
+
+  it('marks a span access inside a closure only when that closure captures the span parameter', () => {
+    const source = [
+      'class View {',
+      '  void Use(System.ReadOnlySpan<int> rows, int[] other) {',
+      '    var direct = rows[0];',
+      '    System.Func<int> captured = () => rows[0];',
+      '    System.Func<int[], int> shadow = rows => rows[0];',
+      '    int Local(int[] rows) => rows[0];',
+      '    System.Func<int> different = () => other[0];',
+      '    System.Func<int> rebound = () => { int[] rows = other; return rows[0]; };',
+      '  }',
+      '}',
+    ];
+    emitCsharpScopeCaptures(source.join('\n'), 'span.cs');
+    expect(collectCsharpIndexerBases('span.cs')?.capturedSpanSites).toEqual({
+      [`4:${source[3].indexOf('rows[0]')}`]: true,
+    });
+  });
 });

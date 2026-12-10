@@ -15,6 +15,10 @@ public class Cases {
  public int RowEnum(Dictionary<Mode,User> xs, Number n)=>xs[n].Save();
  public int RowInt(Dictionary<int,User> xs, Number n)=>xs[n].Save();
  public int RowLong(Dictionary<long,User> xs, Number n)=>xs[n].Save();
+ public int NegativeUint(Dictionary<long,User> xs)=>xs[-2147483649].Save();
+ public int NegativeUintAsInt(Dictionary<int,User> xs)=>xs[-2147483649].Save();
+ public int MinimumInt(Dictionary<int,User> xs)=>xs[-2147483648].Save();
+ public int MinimumLong(Dictionary<long,User> xs)=>xs[-9223372036854775808L].Save();
  public int RowPointer(User[] xs, Number n)=>xs[n].Save();
  public int RowRange(Bag xs)=>xs[0..1].Save();
  public int RowSlice(Sliced xs)=>xs[0..1].Save();
@@ -28,7 +32,7 @@ const fixture = useFixture(
 it('checks the implicit conversion result and preserves the Range slice pattern', () => {
   const g = fixture();
   const saves = getRelationships(g, 'CALLS').filter((e) => e.target === 'Save');
-  for (const name of ['RowBool', 'RowChar', 'RowEnum', 'RowRange']) {
+  for (const name of ['RowBool', 'RowChar', 'RowEnum', 'RowRange', 'NegativeUintAsInt']) {
     expect(
       saves.some((e) => e.source === name),
       name,
@@ -41,7 +45,14 @@ it('checks the implicit conversion result and preserves the Range slice pattern'
       name,
     ).toBe(true);
   }
-  for (const name of ['RowInt', 'RowLong', 'RowPointer'])
+  for (const name of [
+    'RowInt',
+    'RowLong',
+    'RowPointer',
+    'NegativeUint',
+    'MinimumInt',
+    'MinimumLong',
+  ])
     expect(
       saves.some((e) => e.source === name),
       name,

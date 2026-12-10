@@ -195,7 +195,12 @@ export function collectCsharpIndexerBases(filePath: string): IndexerFacts | unde
   if (pending?.filePath !== filePath) return;
   const { facts } = pending;
   pending = undefined;
-  if (Object.keys(facts.indexerBases).length) return facts;
+  if (
+    Object.keys(facts.indexerBases).length ||
+    Object.keys(facts.genericParameters).length ||
+    facts.capturedSpanSites
+  )
+    return facts;
 }
 
 /** Bind capture facts to this finalized workspace. Canonicalization can replace

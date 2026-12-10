@@ -96,10 +96,12 @@ export function goMapValueType(
   acceptsKey?: (key: string) => boolean,
   rejectOperand?: () => undefined,
 ): string | undefined {
-  if (!text.startsWith('map[')) return undefined;
-  const close = matchingGoDelimiter(text, 3);
-  if (close <= 4 || text[close] !== ']') return undefined;
-  const key = text.slice(4, close).trim();
+  const head = /^map\s*\[/u.exec(text);
+  if (!head) return undefined;
+  const start = head[0].length;
+  const close = matchingGoDelimiter(text, start - 1);
+  if (close <= start || text[close] !== ']') return undefined;
+  const key = text.slice(start, close).trim();
   const value = text.slice(close + 1).trim();
   if (!key || !value) return undefined;
   if (acceptsKey !== undefined && !acceptsKey(key)) return rejectOperand?.();

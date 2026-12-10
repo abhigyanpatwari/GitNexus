@@ -277,6 +277,25 @@ describe('indexed receiver chain operand evidence', () => {
     expect(decodeReceiverChain(`3|v|il${'x'.repeat(MAX_RECEIVER_CHAIN_BYTES)}`)).toBeUndefined();
   });
 
+  it('applies both wire limits to UTF-8 bytes', () => {
+    const base = 'é'.repeat((MAX_RECEIVER_CHAIN_BYTES - '3||i'.length) / 2);
+    const value = '界'.repeat(170);
+    const steps = [{ kind: 'index', operand: { kind: 'literal', value } }] as const;
+    expect(decodeReceiverChain(encodeReceiverChain(base, steps))?.steps).toEqual(steps);
+    expect(encodeReceiverChain(base + 'é', steps)).toBeUndefined();
+    expect(decodeReceiverChain(`3|${base}é|il${value}`)).toBeUndefined();
+    const over = value + '界';
+    expect(
+      encodeReceiverChain('xs', [{ kind: 'index', operand: { kind: 'literal', value: over } }]),
+    ).toBeUndefined();
+    expect(decodeReceiverChain(`3|xs|il${over}`)).toBeUndefined();
+    expect(
+      decodeReceiverChain(
+        encodeReceiverChain('xs', [{ kind: 'index', operand: { kind: 'binding', value: over } }]),
+      )?.steps[0],
+    ).toMatchObject({ operand: { kind: 'binding-digest' } });
+  });
+
   it.each(['2|rows|i', '2|rows|ibindex', '3|rows|il', '3|rows|ib', '3|rows|ixkey', '3|rows|ihbad'])(
     'rejects stale or malformed index evidence %s',
     (chain) => expect(isValidReceiverChain(chain)).toBe(false),

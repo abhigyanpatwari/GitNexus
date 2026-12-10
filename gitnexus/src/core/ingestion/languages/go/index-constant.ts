@@ -43,14 +43,20 @@ function position(node: SyntaxNode): string {
 }
 function goConstantFacts(tree: GoTree) {
   const constants = new Map<string, string>();
-  for (const spec of tree.rootNode.descendantsOfType('const_spec')) {
-    const values = spec.childForFieldName('value')?.namedChildren.filter((child) => !child.isExtra);
-    if (!values) continue;
-    const names = spec.namedChildren.filter((child) => child.type === 'identifier');
-    for (const [i, name] of names.entries()) {
-      const value = values[i];
-      if (value && value.endIndex - value.startIndex <= 128)
-        constants.set(position(name), value.text);
+  for (const group of tree.rootNode.descendantsOfType('const_declaration')) {
+    let values: readonly SyntaxNode[] = [];
+    for (const spec of group.namedChildren) {
+      if (spec.type !== 'const_spec') continue;
+      const written = spec.childForFieldName('value');
+      if (written) values = written.namedChildren.filter((child) => !child.isExtra);
+      const names = spec
+        .childrenForFieldName('name')
+        .filter((child) => child.type === 'identifier');
+      for (const [i, name] of names.entries()) {
+        const value = values[i];
+        if (value && value.endIndex - value.startIndex <= 128)
+          constants.set(position(name), value.text);
+      }
     }
   }
   return constants;

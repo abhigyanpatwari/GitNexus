@@ -120,13 +120,13 @@ function chainVersion(steps: readonly MixedChainStep[]): string {
 function fitsReceiverLimit(parts: readonly string[], length: number): boolean {
   if (length <= MAX_RECEIVER_CHAIN_BYTES) return true;
   for (const step of parts.slice(2)) {
-    if (step.startsWith(SIGIL_BY_KIND.index)) length -= step.length - 1;
+    if (step.startsWith(SIGIL_BY_KIND.index)) length -= Buffer.byteLength(step) - 1;
   }
   return length <= MAX_RECEIVER_CHAIN_BYTES;
 }
 
 export function indexBindingDigest(name: string): string | undefined {
-  if (name && (name.length >= MAX_INDEX_EVIDENCE_BYTES || !isEncodableSegment(name)))
+  if (name && (Buffer.byteLength(name) >= MAX_INDEX_EVIDENCE_BYTES || !isEncodableSegment(name)))
     return createHash('sha256').update(name).digest('hex');
 }
 
@@ -142,7 +142,7 @@ function encodeIndexStep(operand?: IndexOperand): string | undefined {
     const digest = indexBindingDigest(value);
     return digest ? index + 'h' + digest : index + 'b' + value;
   }
-  if (value.length < MAX_INDEX_EVIDENCE_BYTES && isEncodableSegment(value))
+  if (Buffer.byteLength(value) < MAX_INDEX_EVIDENCE_BYTES && isEncodableSegment(value))
     return index + 'l' + value;
 }
 
@@ -162,7 +162,8 @@ function decodeStep(part: string): MixedChainStep | undefined {
   if (name.length === 0) return { kind };
   if (name === 'x') return { kind, operand: { kind: 'rejected' } };
   const value = name.slice(1);
-  if (name.length > MAX_INDEX_EVIDENCE_BYTES || !isEncodableSegment(value)) return undefined;
+  if (Buffer.byteLength(name) > MAX_INDEX_EVIDENCE_BYTES || !isEncodableSegment(value))
+    return undefined;
   if (name.startsWith('h') && BINDING_DIGEST.test(value))
     return { kind, operand: { kind: 'binding-digest', value } };
   if (name.startsWith('l')) return { kind, operand: { kind: 'literal', value } };
@@ -193,7 +194,7 @@ export function encodeReceiverChain(
   if (options?.truncated === true) parts.push(TRUNCATED);
 
   const encoded = parts.join(SEPARATOR);
-  return fitsReceiverLimit(parts, encoded.length) ? encoded : undefined;
+  return fitsReceiverLimit(parts, Buffer.byteLength(encoded)) ? encoded : undefined;
 }
 
 /**
@@ -205,9 +206,10 @@ export function encodeReceiverChain(
 export function decodeReceiverChain(value: unknown): DecodedReceiverChain | undefined {
   if (typeof value !== 'string') return undefined;
   if (value.length === 0 || value.length > MAX_INDEXED_CHAIN_BYTES) return undefined;
-
+  const bytes = Buffer.byteLength(value);
+  if (bytes > MAX_INDEXED_CHAIN_BYTES) return undefined;
   const parts = value.split(SEPARATOR);
-  if (parts.length < 3 || !fitsReceiverLimit(parts, value.length)) return undefined;
+  if (parts.length < 3 || !fitsReceiverLimit(parts, bytes)) return undefined;
   if (parts[0] !== VERSION && parts[0] !== INDEX_VERSION) return undefined;
 
   // `parts.length < 3` above already proves this element exists.

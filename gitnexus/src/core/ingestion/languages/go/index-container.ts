@@ -49,7 +49,7 @@ export function goContainerElement(
     }
     const sequence = matchGoSliceElement(name);
     if (sequence) return indexedGoSequence(sequence, via, pointer);
-    if (!pointer && name.startsWith('map[')) return indexedGoMap(name, via, route);
+    if (!pointer && /^map\s*\[/u.test(name)) return indexedGoMap(name, via, route);
     const alias = indexedGoAlias(name, via);
     if (!alias) return indexedGoScalar(name, via, pointer);
     if (seen.has(alias.id)) return;

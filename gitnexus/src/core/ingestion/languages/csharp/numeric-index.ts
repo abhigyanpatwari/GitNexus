@@ -53,9 +53,15 @@ function integerOperand(text: string, negative: boolean): string | undefined {
   if (!match) return;
   const value = BigInt(match[1]);
   const type = integerTypes.get(match[2])?.find((name) => value <= integerMax.get(name));
-  // The unary-minus promotion of uint/ulong includes special decimal spellings
-  // for the minimum signed values. Leave those to the existing element walk.
-  if (!type || (negative && type.startsWith('u'))) return;
+  if (!type) return;
+  if (negative && type.startsWith('u')) {
+    // Decimal literals for the two signed minima have a special unary-minus rule.
+    const decimal = /^\d+$/u.test(match[1]);
+    if (decimal && !match[2] && value === 1n << 31n) return `int:${-value}`;
+    if (type === 'uint') return `long:${-value}`;
+    if (decimal && !match[2].includes('u') && value === 1n << 63n) return `long:${-value}`;
+    return;
+  }
   return `${type}:${negative ? -value : value}`;
 }
 

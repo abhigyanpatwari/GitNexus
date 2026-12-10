@@ -18,6 +18,7 @@ import { parseSourceSafe } from '../../../../src/core/tree-sitter/safe-parse.js'
 import { getTsParser } from '../../../../src/core/ingestion/languages/typescript/query.js';
 import { synthesizeTsLocalImports } from '../../../../src/core/ingestion/languages/typescript/local-loaders.js';
 import { isRegistrationHandle } from '../../../../src/core/ingestion/ts-js-hoc-utils.js';
+import { decodeReceiverChain } from '../../../../src/core/ingestion/utils/receiver-chain-codec.js';
 import { emitTsScopeCaptures } from '../../../../src/core/ingestion/languages/typescript/captures.js';
 
 function tagsFor(src: string): string[][] {
@@ -979,4 +980,66 @@ it('shares registration facts across a same-source grammar fallback and clears t
   );
   synthesizeTsLocalImports(workerTree.rootNode, 'fallback.ts', []);
   expect(isRegistrationHandle(binding)).toBe(false);
+});
+
+describe('TypeScript index keys captured from module declarations', () => {
+  const declarations = `
+    class Box {}
+    const slot = 2, flag = true, object = {}, token = Symbol(), list = [], fn = () => 1;
+    let mutable = 4;
+    function bool() { return false; }
+    function numeric(): number { return 1; }
+    function opaque(): Box { return new Box(); }
+    async function later() { return true; }
+    declare function external(): number;
+    function multiple() { const n = 2; return n; }
+    enum Choice { First }
+  `;
+  function operand(body: string) {
+    const source = declarations + '\nexport function read(rows: any, key: number) {' + body + '}';
+    const call = emitTsScopeCaptures(source, 'index.ts').find(
+      (m) => m['@reference.name']?.text === 'save',
+    );
+    const chain = decodeReceiverChain(call?.['@reference.receiver-chain']?.text);
+    expect(chain?.baseReceiverName).toBe('rows');
+    const step = chain?.steps[0];
+    expect(step?.kind).toBe('index');
+    return step?.kind === 'index' ? step.operand : undefined;
+  }
+
+  it.each([
+    ['slot', 'n:p:2'],
+    ['flag', 'boolean'],
+    ['object', 'object'],
+    ['list', 'object'],
+    ['fn', 'object'],
+    ['token', '<global>.symbol'],
+    ['Box', 'object'],
+    ['new Box()', 'object'],
+    ['bool()', 'boolean'],
+    ['numeric()', 'number'],
+    ['Choice.First', '<enum>.Choice.First'],
+  ])('captures the key supplied by %s', (expression, value) => {
+    expect(operand(`return rows[${expression}].save();`)).toEqual({ kind: 'literal', value });
+  });
+
+  it.each(['mutable', 'later()', 'opaque()', 'external()', 'multiple()', '+flag'])(
+    'leaves the key unknown for %s',
+    (expression) => {
+      expect(operand(`return rows[${expression}].save();`)).toBeUndefined();
+    },
+  );
+
+  it('preserves a signed numeric constant and the binding that shadows a module value', () => {
+    expect(operand('return rows[-slot].save();')).toEqual(operand('return rows[-2].save();'));
+    expect(operand('const other = 1; return (() => rows[flag].save())();')).toEqual({
+      kind: 'literal',
+      value: 'boolean',
+    });
+    expect(operand('return ((flag: number) => rows[flag].save())(3);')).toEqual({
+      kind: 'binding',
+      value: 'flag',
+    });
+    expect(operand('return rows[key].save();')).toEqual({ kind: 'binding', value: 'key' });
+  });
 });

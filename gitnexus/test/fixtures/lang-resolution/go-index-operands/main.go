@@ -167,6 +167,10 @@ type Empty interface{}
 type IntPointer = *int
 type TagKey = struct{ X int `json:"]"` }
 const Width = 1 + 1
+const (
+    firstWidth, firstHeight = 2, 3
+    copiedWidth, copiedHeight
+)
 type Vec[VecKey any] []VecKey
 type Dict[MapKey comparable] map[MapKey]Item
 type Fixed[ArrayKey any] [2]ArrayKey
@@ -196,6 +200,10 @@ func BadNamedBound(m map[[Width]int]Item, k [3]int) { m[k].Store(); _ = m[k].Sto
 func BadConstantIndex(m [Width]Item) { m[2].Store(); _ = m[2].Store }
 func GoodShadowedBound(m map[[Width]int]Item) { const Width = 2; var k [Width]int; m[k].Store(); _ = m[k].Store }
 func BadShadowedBound(m map[[Width]int]Item) { const Width = 3; var k [Width]int; m[k].Store(); _ = m[k].Store }
+func GoodRepeatedBound(m map[[copiedWidth]int]Item, k [2]int) { m[k].Store(); _ = m[k].Store }
+func BadRepeatedBound(m map[[copiedHeight]int]Item, k [2]int) { m[k].Store(); _ = m[k].Store }
+func GoodSpacedMap(m map [string]Item) { m["x"].Store(); _ = m["x"].Store }
+func BadSpacedMap(m map [string]Item) { m[1].Store(); _ = m[1].Store }
 func GoodTag(m map[struct{ X int `json:"]"` }]Item, k TagKey) { m[k].Store(); _ = m[k].Store }
 func GoodQuotedTag(m map[struct{ X int "json:\"[\"" }]Item, k struct{ X int "json:\"[\"" }) { m[k].Store(); _ = m[k].Store }
 func GoodRuneBound(m map[['['-'Z']int]Item, k [1]int) { m[k].Store(); _ = m[k].Store }
