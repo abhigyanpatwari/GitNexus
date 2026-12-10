@@ -40,12 +40,15 @@ import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import {
   nodeIfType,
   nodeToCapture,
+  sourceRangeKey,
   syntheticCapture,
   walkNamedTree,
 } from '../../utils/ast-helpers.js';
 import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 import { computePhpArityMetadata } from './arity-metadata.js';
-import { synthesizePhpReceiverBinding } from './receiver-binding.js';
+import { phpMethodConfig } from '../../method-extractors/configs/php.js';
+import { storePhpFluentArguments, type PhpFluentArguments } from './fluent-arguments.js';
+import { phpSelfReturnType, synthesizePhpReceiverBinding } from './receiver-binding.js';
 import { getPhpParser, getPhpScopeQuery } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -132,9 +135,11 @@ function receiverCreatesCallable(
 
 export function emitPhpScopeCaptures(
   sourceText: string,
-  _filePath: string,
+  filePath: string,
   cachedTree?: unknown,
 ): readonly CaptureMatch[] {
+  storePhpFluentArguments(filePath);
+  const fluentArgs: PhpFluentArguments = { formals: {}, named: {}, heads: [] };
   // Skip the parse when the caller already produced a Tree for this source.
   // The cachedTree parameter is typed as `unknown` at the LanguageProvider
   // contract layer; cast here at the use site.
@@ -346,6 +351,7 @@ export function emitPhpScopeCaptures(
     if (declTag !== undefined) {
       const fnNode = nodeIfType(nodeMap[declTag], ...FUNCTION_NODE_TYPES);
       if (fnNode !== null) {
+        recordPhpMethodResult(fnNode, sourceText, grouped, fluentArgs);
         const arity = computePhpArityMetadata(fnNode);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
@@ -442,6 +448,8 @@ export function emitPhpScopeCaptures(
           callNode,
           String(args.length),
         );
+        recordNamedArguments(callTag, grouped, args, fluentArgs);
+        recordGroupedReceiverHead(callTag, grouped, callNode, fluentArgs);
         // Infer argument types from literal nodes for type-based narrowing.
         // Non-literal arguments emit empty string ("unknown" = any-match).
         const argTypes = args.map((arg) => inferPhpArgType(arg));
@@ -467,6 +475,7 @@ export function emitPhpScopeCaptures(
   out.push(...walked.docProperties);
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, PHP_CALLABLE_CAPTURE_OPTIONS));
 
+  storePhpFluentArguments(filePath, fluentArgs);
   return out;
 }
 
@@ -666,16 +675,125 @@ function normalizePhpReceiver(raw: string): string {
   return segments.join('.');
 }
 
+function recordPhpMethodResult(
+  method: SyntaxNode,
+  source: string,
+  grouped: Record<string, Capture>,
+  facts: PhpFluentArguments,
+): void {
+  if (method.type !== 'method_declaration') return;
+  const modifier = method.namedChildren.find((node) => node.type === 'visibility_modifier');
+  const access = modifier?.text.toLowerCase();
+  if (modifier && (access === 'private' || access === 'protected')) {
+    grouped['@declaration.restricted-visibility'] = syntheticCapture(
+      '@declaration.restricted-visibility',
+      modifier,
+      access,
+    );
+  }
+  const origin = phpSelfReturnType(method, source);
+  if (!origin) return;
+  const parameters = method.childForFieldName('parameters')?.namedChildren;
+  if (parameters?.some((parameter) => parameter.childForFieldName('reference_modifier'))) return;
+  facts.formals[sourceRangeKey(grouped['@declaration.name'].range)] = {
+    origin,
+    parameters: phpMethodConfig
+      .extractParameters(method)
+      .map(({ name, isOptional, isVariadic, rawType }) => ({
+        name,
+        isOptional,
+        isVariadic,
+        rawType,
+      })),
+  };
+}
+
+/**
+ * `($q->where())->run()`: the receiver is wrapped in parentheses, so the call that
+ * produces it does not start where the outer call does. Only a receiver that is
+ * exactly one member call, however many parentheses wrap it, has a head; a
+ * conditional, a `??`, `new` or `clone` inside the group does not.
+ */
+function recordGroupedReceiverHead(
+  callTag: string,
+  grouped: CaptureMatch,
+  callNode: SyntaxNode,
+  facts: PhpFluentArguments,
+): void {
+  if (callTag !== '@reference.call.member') return;
+  let receiver = callNode.childForFieldName('object');
+  if (receiver?.type !== 'parenthesized_expression') return;
+  while (receiver?.type === 'parenthesized_expression') receiver = receiver.firstNamedChild;
+  if (receiver?.type !== 'member_call_expression') return;
+  const head = syntheticCapture('@reference.call.member', receiver, '').range;
+  facts.heads?.push({ call: grouped[callTag].range, head });
+}
+
+function recordNamedArguments(
+  callTag: string,
+  grouped: CaptureMatch,
+  args: readonly SyntaxNode[],
+  facts: PhpFluentArguments,
+): void {
+  if (callTag !== '@reference.call.member') return;
+  const key = sourceRangeKey(grouped[callTag].range);
+  if (args.some((arg) => arg.firstNamedChild?.type === 'variadic_unpacking')) {
+    facts.named[key] = 'unpacked';
+    return;
+  }
+  const labels = args.map((arg) => arg.childForFieldName('name')?.text ?? null);
+  const literalTypes = args.map((arg) => phpLiteralKind(arg));
+  // `site.argumentTypes` stands for every other call; it knows neither a named
+  // argument nor the kinds `phpLiteralKind` adds (`true` and `false` apart, an
+  // array, a closure).
+  const coarse = args.map((arg) => inferPhpArgType(arg));
+  if (labels.some((name) => name !== null) || literalTypes.some((kind, i) => kind !== coarse[i])) {
+    facts.named[key] = { labels, literalTypes };
+  }
+}
+
 // ─── PHP argument type inference ─────────────────────────────────────────────
+
+/**
+ * The kind of a literal argument as `declare(strict_types=1)` typing sees it:
+ * what `inferPhpArgType` reports, with `true` and `false` told apart (a
+ * standalone `true` or `false` parameter type takes only its own), and an array
+ * or a closure named. Empty for any other expression.
+ */
+function phpLiteralKind(arg: SyntaxNode): string {
+  const value = arg.lastNamedChild ?? arg;
+  switch (value.type) {
+    case 'boolean':
+    case 'true':
+    case 'false':
+      return value.text.toLowerCase();
+    case 'array_creation_expression':
+      return 'array';
+    case 'anonymous_function':
+    case 'arrow_function':
+      return 'closure';
+    case 'unary_op_expression':
+      return signedNumberKind(arg, value);
+    default:
+      return inferPhpArgType(arg, value);
+  }
+}
+
+/** `-1` and `+2.5` are numeric literals; any other unary expression has no known kind. */
+function signedNumberKind(arg: SyntaxNode, value: SyntaxNode): string {
+  const operand = value.lastNamedChild;
+  const sign = value.firstChild?.type;
+  const numeric = operand?.type === 'integer' || operand?.type === 'float';
+  return numeric && (sign === '-' || sign === '+') ? inferPhpArgType(arg, operand) : '';
+}
 
 /**
  * Infer the PHP type of a call argument from its literal shape.
  * Returns an empty string for non-literals (treated as "unknown" = any-match).
  * Mirrors C#'s `inferArgType` helper.
  */
-function inferPhpArgType(argNode: SyntaxNode): string {
-  // argument node wraps the actual expression
-  const expr = argNode.firstNamedChild ?? argNode;
+function inferPhpArgType(argNode: SyntaxNode, value = argNode.firstNamedChild): string {
+  const expr = value ?? argNode;
   switch (expr.type) {
     case 'integer':
       return 'int';
