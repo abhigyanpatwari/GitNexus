@@ -121,6 +121,12 @@ fn pair<A, B>(v: i32) -> Option<i32> { Some(v) }
 fn via_matches_tuple() -> bool { matches!((helper(), 1), (7, _)) }
 fn via_matches_turbofish() -> bool { matches!(pair::<u8, u16>(helper()), Some(7)) }
 fn via_matches_qualified() -> bool { matches!(<() as Pair<u8, u16>>::make(helper()), Some(7)) }
+// `..` is the full range, a valid argument: a call that takes it is a call (a rest is a pattern
+// only in the target of an assignment).
+fn consume_range<T>(_: T) -> i32 { 1 }
+fn via_matches_range() -> bool { matches!(consume_range(..), 1) }
+fn via_assert_range() { assert!(consume_range(..) == 1); }
+fn via_vec_range() -> Vec<i32> { vec![consume_range(..)] }
 fn via_matches_guard() -> bool { matches!(pair::<u8, u16>(helper()), Some(v) if v == 7) }
 fn via_forward() -> i32 { forward!(helper()) }
 fn via_import() -> i32 { imported_forward!(helper()) }
@@ -368,6 +374,16 @@ fn block_item_before() -> i32 { let before = forward!(helper()); make_fn!(helper
 fn block_item_after() -> i32 { make_fn!(helper); forward!(helper()) } // 100
 fn block_item_nested() -> i32 { make_fn!(helper); { forward!(helper()) } } // 100
 fn block_item_braces() -> i32 { make_fn! { helper } forward!(helper()) } // 100: braces need no `;`
+// An item written in a scope of its own (a closure, an inner block, an `if`, a loop) of the
+// expansion is not in the invoking block: `helper` stays the module's (main asserts 7).
+macro_rules! nest_closure { ($n:ident) => { let _f = || { fn $n() -> i32 { 100 } $n() }; } }
+macro_rules! nest_block { ($n:ident) => {{ fn $n() -> i32 { 100 } }} }
+macro_rules! nest_if { ($n:ident) => { if true { fn $n() -> i32 { 100 } } } }
+macro_rules! nest_loop { ($n:ident) => { loop { fn $n() -> i32 { 100 } break; } } }
+fn block_nested_closure() -> i32 { nest_closure!(helper); forward!(helper()) } // 7
+fn block_nested_block() -> i32 { nest_block!(helper); forward!(helper()) } // 7
+fn block_nested_if() -> i32 { nest_if!(helper); forward!(helper()) } // 7
+fn block_nested_loop() -> i32 { nest_loop!(helper); forward!(helper()) } // 7
 fn block_item_inner() -> i32 { { make_fn!(helper); } forward!(helper()) } // 7
 fn block_item_other() -> i32 { forward!(helper()) } // 7
 // A call in a macro argument names what the same call written outside the macro names. A statement
@@ -463,7 +479,8 @@ fn main() {
     assert!(std::panic::catch_unwind(via_real_panic).is_err());
     assert_eq!([shadowed_panic::via_shadowed(), imported_panic::via_imported(), via_block_panic()], [8; 3]);
     assert_eq!([block_item_before(), block_item_after(), block_item_nested(), block_item_braces()], [100; 4]);
-    assert_eq!([block_item_inner(), block_item_other()], [7; 2]);
+    assert_eq!([block_item_inner(), block_item_other(), block_nested_closure(), block_nested_block(), block_nested_if(), block_nested_loop()], [7; 6]);
+    assert!(via_matches_range()); via_assert_range(); assert_eq!(via_vec_range(), [1]);
     assert_eq!([block_stmt_println(), block_stmt_assert(), block_stmt_debug_assert(), block_stmt_dbg(), block_stmt_vec(), block_stmt_unresolved()], [42; 6]);
     assert_eq!([runs(transcriber_or_break), runs(transcriber_continue), runs(transcriber_loop_break)], [1, 2, 1]);
     assert_eq!([paths::via_self(), paths::via_super_export(), paths::inner::via_super_module(), paths::inner::via_super_super_export()], [7; 4]);

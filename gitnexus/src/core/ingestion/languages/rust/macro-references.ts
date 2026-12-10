@@ -18,7 +18,13 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { rustProvider } from '../rust.js';
 import { synthesizeRustMacroArgumentCalls, type RustBlockMacro } from './captures.js';
-import { statementWritesItems, standardMacro, type MacroEvaluation } from './macro-evaluation.js';
+import {
+  statementWritesItems,
+  standardMacro,
+  standardMacroAt,
+  type MacroEvaluation,
+  type StandardCrate,
+} from './macro-evaluation.js';
 import {
   rustGlobIsOpaque,
   rustLayoutCrateRootOf,
@@ -84,9 +90,11 @@ interface MacroLookup {
   readonly indexes: ScopeResolutionIndexes;
   readonly declarations: ReadonlyMap<string, readonly SymbolDefinition[]>;
   readonly implicitPrelude: boolean;
-  /** `::std` names the standard library: no `extern crate other as std` renames it in the crate. */
+  /** `::std`, `::core` and `::alloc` name the standard crates: no `extern crate other as std`
+   * renames them in the crate. */
   readonly stdCrate: boolean;
-  readonly standardRoot: boolean;
+  /** Whether a bare `std`, `core` or `alloc` at the site names that crate. */
+  readonly standardRoot: (crate: StandardCrate) => boolean;
   readonly exportable: ExportableNames;
 }
 
@@ -98,17 +106,22 @@ interface ExportableNames {
   readonly opaque: (glob: ParsedImport) => boolean;
 }
 
-const STD_PATH = /^(?:::)?std::(?:r#)?(\w+)$/u;
+const STD_PATH = /^(::)?(std|core|alloc)::(?:(\w+)::)?(?:r#)?(\w+)$/u;
 
 /** Whether a standard path is bound here. `::std` is the crate the extern prelude names, whatever
  * the macro prelude holds (`#[macro_use]`, `#![no_implicit_prelude]`); a bare `std` is the nearest
  * name, so it also waits for the scope to leave it alone (`standardRoot`) and for the prelude. */
-const standardIsBound = (path: string, context: MacroLookup): boolean =>
-  path.startsWith('::') ? context.stdCrate : context.standardRoot;
+const standardIsBound = (absolute: boolean, crate: StandardCrate, context: MacroLookup): boolean =>
+  absolute ? context.stdCrate : context.standardRoot(crate);
 
+/** The standard macro a path names: the crate must export a macro of that name (`core::println!`
+ * is none), in the module the path gives. */
 function standardFromPath(path: string, context: MacroLookup): MacroEvaluation | undefined {
   const match = STD_PATH.exec(path);
-  if (match && standardIsBound(path, context)) return standardMacro(match[1]);
+  if (!match) return undefined;
+  const crate = match[2] as StandardCrate;
+  if (standardIsBound(match[1] !== undefined, crate, context))
+    return standardMacroAt(match[4], crate, match[3]);
 }
 
 function importedStandard(name: string, context: MacroLookup): MacroEvaluation | undefined {
@@ -151,13 +164,20 @@ const isStdGlob = (imp: ParsedImport, names: ReadonlySet<string>): boolean =>
   imp.kind === 'wildcard' && !names.has('std') && STD_GLOB.test(imp.targetRaw);
 
 const STD_CRATE_PATH = /^::(?:std|core|alloc)::/u;
+const STD_RELATIVE_PATH = /^(?:std|core|alloc)::/u;
 
 /** A path that names the standard crate. `::std`, `::core` and `::alloc` always do. `std::m!` does so
  * unless a module called `std` shadows it in scope: then it is a module path like any other, bound
  * under its written spelling (macro-scope.ts). Any other absolute path names a crate of the
  * program (`::shared::m!`), bound under its written spelling in the same way. */
 function isStandardPath(path: string, context: MacroLookup): boolean {
-  return STD_CRATE_PATH.test(path) || (STD_PATH.test(path) && context.standardRoot);
+  const match = STD_PATH.exec(path);
+  return (
+    STD_CRATE_PATH.test(path) ||
+    (match !== null &&
+      STD_RELATIVE_PATH.test(path) &&
+      context.standardRoot(match[2] as StandardCrate))
+  );
 }
 
 /** Registry name fallbacks do not establish macro visibility. In a textual scope
@@ -191,8 +211,8 @@ function resolveEvaluation(
   if (!importsPermitMacro(name, def, context)) return;
   const evaluation = context.definitions.get(def.filePath + ':' + key(def.declarationRange));
   if (!evaluation || 'rules' in evaluation) return evaluation;
-  const root = evaluation.absolute ? '::std' : 'std';
-  return standardIsBound(root, context) ? evaluation : undefined;
+  const bound = standardIsBound(evaluation.absolute === true, evaluation.crate ?? 'std', context);
+  return bound ? evaluation : undefined;
 }
 
 function onlyPrecedingDeclarations(
@@ -382,17 +402,18 @@ function moduleScopeOf(scope: ScopeId, indexes: ScopeResolutionIndexes): ScopeId
 }
 
 /**
- * The `std` a site writes is the standard crate: no `mod std`, import or glob export in the
- * site's own module shadows it. A `std` declared in a parent module is no name here, so a
- * child module's `std::println!` still means the standard crate.
+ * The `std` (or `core`, `alloc`) a site writes is the standard crate: no `mod std`, import or glob
+ * export in the site's own module shadows it. A `std` declared in a parent module is no name here,
+ * so a child module's `std::println!` still means the standard crate.
  */
 function namesStandardCrate(
   site: ReferenceSite,
   imports: ParsedFile['parsedImports'],
   context: Pick<MacroLookup, 'indexes' | 'exportable'>,
+  crate: StandardCrate,
 ): boolean {
   const { indexes } = context;
-  const claim = lookupNameClaim(site.inScope, 'std', indexes, {
+  const claim = lookupNameClaim(site.inScope, crate, indexes, {
     position: site.atRange,
     purpose: 'type',
   });
@@ -403,8 +424,8 @@ function namesStandardCrate(
     moduleScopeOf(claim.scope.id, indexes) === own;
   return (
     !shadowed &&
-    !imports.some((imp) => 'localName' in imp && imp.localName === 'std') &&
-    !globsMayExport('std', imports, context)
+    !imports.some((imp) => ('localName' in imp ? imp.localName === crate : false)) &&
+    !globsMayExport(crate, imports, context)
   );
 }
 
@@ -427,8 +448,9 @@ function resolveFileMacroArguments(
     }
     return visible;
   };
-  const rootIsStd = (site: ReferenceSite) =>
-    implicitPrelude && namesStandardCrate(site, importsAt(site.inScope).imports, env);
+  const rootIs = (site: ReferenceSite, crate: StandardCrate) =>
+    implicitPrelude && namesStandardCrate(site, importsAt(site.inScope).imports, env, crate);
+  const rootIsStd = (site: ReferenceSite) => rootIs(site, 'std');
   const qualified = (site: ReferenceSite) =>
     resolveRustQualifiedFreeCall(site, file, indexes, env.workspace, env.paths);
 
@@ -460,7 +482,7 @@ function resolveFileMacroArguments(
       importsNamed: visible.named,
       implicitPrelude,
       stdCrate,
-      standardRoot: rootIsStd(site),
+      standardRoot: (crate) => rootIs(site, crate),
       exportable: env.exportable,
     };
     const resolve = (path: string) => resolveEvaluation(path, site, file, context);
@@ -523,7 +545,7 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
     files.filter((file) => rustMacroFactsOf(file).uncertainPrelude).map(crateOf),
   );
   const rebindingCrates = new Set(
-    files.filter((file) => rustMacroFactsOf(file).rebindsStd).map(crateOf),
+    files.filter((file) => rustMacroFactsOf(file).rebindsStandard).map(crateOf),
   );
   const unexpandedCrates = new Set(
     files.filter((file) => rustMacroFactsOf(file).unexpandedItems).map(crateOf),

@@ -194,8 +194,8 @@ export interface RustMacroFacts {
   readonly invocations?: Readonly<Record<string, RustMacroInput>>;
   readonly definitions?: Readonly<Record<string, MacroEvaluation>>;
   readonly uncertainPrelude?: boolean;
-  /** `extern crate other as std;`: `::std` names that crate, not the standard library. */
-  readonly rebindsStd?: boolean;
+  /** `extern crate other as std;` (or `core`, `alloc`): `::std` names that crate, not the standard library. */
+  readonly rebindsStandard?: boolean;
   readonly unexpandedItems?: boolean;
   /** Invocations written as statements of a block, by position: each may stand for items, which
    * rustc scopes to the whole block (1-based lines, as capture ranges are). */
@@ -288,16 +288,18 @@ function canIntroduceMacroItems(node: SyntaxNode): boolean {
   });
 }
 
-const rebindsStdCrate = (node: SyntaxNode): boolean =>
-  node.type === 'extern_crate_declaration' && node.childForFieldName('alias')?.text === 'std';
+const STANDARD_CRATES = new Set(['std', 'core', 'alloc']);
+const rebindsStandardCrate = (node: SyntaxNode): boolean =>
+  node.type === 'extern_crate_declaration' &&
+  STANDARD_CRATES.has(node.childForFieldName('alias')?.text ?? '');
 
-/** Whether the file renames an external crate `std`. The extern prelude, which `::std` names, then
+/** Whether the file renames an external crate `std`, `core` or `alloc`. The extern prelude, which `::std` names, then
  * holds that crate. A prelude attribute does not change it: rustc resolves `::std::m!` under
  * `#![no_implicit_prelude]` and next to `#[macro_use]` as the standard library's macro. */
-function rebindsStd(root: SyntaxNode, text: string): boolean {
+function rebindsStandard(root: SyntaxNode, text: string): boolean {
   return (
     /extern\s+crate/u.test(text) &&
-    root.descendantsOfType('extern_crate_declaration').some(rebindsStdCrate)
+    root.descendantsOfType('extern_crate_declaration').some(rebindsStandardCrate)
   );
 }
 
@@ -307,7 +309,7 @@ function hasOpaqueMacroPrelude(root: SyntaxNode, text: string): boolean {
   return root
     .descendantsOfType(['inner_attribute_item', 'attribute_item', 'extern_crate_declaration'])
     .some((node) => {
-      if (node.type === 'extern_crate_declaration') return rebindsStdCrate(node);
+      if (node.type === 'extern_crate_declaration') return rebindsStandardCrate(node);
       return /\b(?:no_std|no_implicit_prelude|macro_use)\b/u.test(node.text);
     });
 }
@@ -513,7 +515,7 @@ export function emitRustScopeCaptures(
 
   // An external macro prelude or an include can introduce names invisible to the index.
   const uncertainPrelude = hasOpaqueMacroPrelude(tree.rootNode, sourceText);
-  const rebinds = rebindsStd(tree.rootNode, sourceText);
+  const rebinds = rebindsStandard(tree.rootNode, sourceText);
   if (
     Object.keys(invocations).length ||
     Object.keys(definitions).length ||
@@ -531,7 +533,7 @@ export function emitRustScopeCaptures(
       definitions,
       blockMacros,
       uncertainPrelude,
-      rebindsStd: rebinds,
+      rebindsStandard: rebinds,
       unexpandedItems,
     });
   } else {

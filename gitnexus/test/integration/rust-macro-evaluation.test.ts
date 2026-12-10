@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
+import { STANDARD_MACRO_ROWS, STANDARD_PATH_CASES } from '../helpers/rust-standard-macro-rows.js';
 
 const fixture = fileURLToPath(new URL('../fixtures/rust-macro-evaluation/app/', import.meta.url));
 
@@ -99,9 +100,22 @@ describe('Rust macro argument evaluation', () => {
     // rustc: a block item is in scope in its own block only (main asserts 7).
     'block_item_inner',
     'block_item_other',
+    // An item in a closure, an inner block, an `if` or a loop of the expansion is scoped to it.
+    'block_nested_closure',
+    'block_nested_block',
+    'block_nested_if',
+    'block_nested_loop',
   ])('%s evaluates the source call to helper', (caller) => {
     expect(edges.get(caller)).toContain('Function:src/main.rs:helper');
   });
+
+  // `..` is the full range, a valid argument, so a call that takes it is a call.
+  it.each(['via_matches_range', 'via_assert_range', 'via_vec_range'])(
+    '%s evaluates the source call to consume_range',
+    (caller) => {
+      expect(edges.get(caller)).toContain('Function:src/main.rs:consume_range');
+    },
+  );
 
   it('indexes the proc-macro crate that the via_proc cases invoke', () => {
     expect(edges.has('erase')).toBe(true);
@@ -372,6 +386,11 @@ describe('Rust macro argument evaluation', () => {
     'via_relative_glob_format',
     'via_super_glob_format',
     'via_crate_glob_format',
+    // A glob the importer cannot reach is no export to it: a private glob of a crate, a
+    // `pub(crate)` glob of another crate, a `pub(super)` glob seen from outside the parent.
+    'via_private_crate_glob_format',
+    'via_crate_visible_glob_format',
+    'via_outside_super_format',
   ])(
     '%s evaluates the source call to helper next to a glob import',
     async (caller) => {
@@ -387,6 +406,11 @@ describe('Rust macro argument evaluation', () => {
     'via_two_hops_format',
     'via_open_cycle_format',
     'via_open_crate_glob_format',
+    // The globs the importer can reach: the crate sees a `pub(crate)` glob, the parent a
+    // `pub(super)` one, and a child module its parent's private glob.
+    'via_super_visible_format',
+    'via_crate_scoped_format',
+    'via_private_child_format',
   ])(
     '%s leaves the call out next to a glob that reaches an unresolved glob',
     async (caller) => {
@@ -472,6 +496,44 @@ describe('Rust macro argument evaluation', () => {
       new Set(['Function:src/main.rs:helper', 'Function:src/main.rs:actual']),
     );
   });
+
+  // One row per standard macro (test/helpers/rust-standard-macro-rows.ts); the fixture crate holds
+  // `counted()` in an argument of each and its `main` asserts what rustc runs, in the debug and the
+  // release profile. The index links the call exactly where rustc may run it.
+  const standardEdges = new Map<string, Promise<Map<string, string[]>>>();
+  const standardMacroEdges = (): Promise<Map<string, string[]>> => {
+    let edgesByCaller = standardEdges.get('std-macros');
+    if (!edgesByCaller) {
+      edgesByCaller = (async () => {
+        const dir = fileURLToPath(
+          new URL('../fixtures/rust-macro-evaluation/std-macros/', import.meta.url),
+        );
+        const { graph } = await runPipelineFromRepo(dir, () => {});
+        const byCaller = new Map<string, string[]>();
+        for (const edge of graph.iterRelationshipsByType('CALLS')) {
+          const caller = graph.getNode(edge.sourceId)?.properties.name ?? '';
+          byCaller.set(caller, [...(byCaller.get(caller) ?? []), edge.targetId]);
+        }
+        return byCaller;
+      })();
+      standardEdges.set('std-macros', edgesByCaller);
+    }
+    return edgesByCaller;
+  };
+
+  it.each([
+    ...STANDARD_MACRO_ROWS.flatMap((row) =>
+      row.cases.map(([fn, linked]) => [row.name, fn, linked] as const),
+    ),
+    ...STANDARD_PATH_CASES.map(([fn, linked]) => ['path', fn, linked] as const),
+  ])(
+    '%s: %s links the call in its argument as rustc runs it: %s',
+    async (_name, fn, linked) => {
+      const callees = (await standardMacroEdges()).get(fn) ?? [];
+      expect(callees.includes('Function:src/main.rs:counted')).toBe(linked);
+    },
+    60000,
+  );
 
   it.each(['ambiguous', 'generated'])(
     'withholds calls from the compiler-negative %s fixture',

@@ -121,12 +121,42 @@ export function rustBoundAt(
   return names;
 }
 
-/** Incomplete expression evidence for a wildcard or rest pattern. */
+// The expressions a destructuring assignment target is written with (`(a, Point(b, ..)) = v`).
+const TARGET_PARTS = new Set([
+  'tuple_expression',
+  'array_expression',
+  'parenthesized_expression',
+  'call_expression',
+  'arguments',
+  'struct_expression',
+  'field_initializer_list',
+  'field_initializer',
+  'base_field_initializer',
+]);
+
+/** Whether `node` is written where a pattern stands: in the target of an assignment, the only
+ * place the expression grammar takes `_` and a rest `..` for what they are in a pattern. */
+function inAssignmentTarget(node: SyntaxNode): boolean {
+  let child = node;
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (parent.type === 'assignment_expression')
+      return parent.childForFieldName('left')?.id === child.id;
+    if (!TARGET_PARTS.has(parent.type)) return false;
+    child = parent;
+  }
+  return false;
+}
+
+/** A call written as a pattern. `_` is no expression, so a call with one in its arguments is
+ * evidence of a pattern; `..` is the full range, a valid argument, and rests only in a target. */
 export function isRustPatternCall(call: SyntaxNode): boolean {
   const args = call.childForFieldName('arguments');
   const method = call.childForFieldName('function')?.type === 'field_expression';
+  if (args?.namedChildren.some((arg) => arg.text === '_')) return true;
   return (
-    args?.namedChildren.some((arg) => arg.text === '_' || (!method && arg.text === '..')) ?? false
+    !method &&
+    args?.namedChildren.some((arg) => arg.text === '..') === true &&
+    inAssignmentTarget(call)
   );
 }
 

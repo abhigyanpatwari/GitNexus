@@ -4,6 +4,7 @@
  * they are positioned, and which spellings are deliberately left alone.
  */
 import { describe, it, expect } from 'vitest';
+import { compareCodeUnits } from '../../../../src/lib/utils.js';
 import type { CaptureMatch, Range } from 'gitnexus-shared';
 import { emitRustScopeCaptures } from '../../../../src/core/ingestion/languages/rust/index.js';
 
@@ -11,12 +12,20 @@ import {
   collectRustCaptureSideChannel,
   synthesizeRustMacroArgumentCalls,
 } from '../../../../src/core/ingestion/languages/rust/captures.js';
+import {
+  STANDARD_MACRO_ROWS,
+  UNSTABLE_STANDARD_MACROS,
+} from '../../../helpers/rust-standard-macro-rows.js';
 import { parseMacroSource } from '../../../../src/core/ingestion/languages/rust/macro-argument-calls.js';
 import {
   standardMacro,
   macroDefinitionEvaluation,
   macroWritesItems,
   statementWritesItems,
+  standardMacroAt,
+  standardMacroFacts,
+  standardMacroNames,
+  isStandardCrate,
   type MacroEvaluation,
 } from '../../../../src/core/ingestion/languages/rust/macro-evaluation.js';
 
@@ -43,6 +52,19 @@ macro_rules! halting_std { ($a:expr, $b:expr) => {{ std::panic!("x"); $a + $b }}
 macro_rules! make_fn { ($n:ident) => { fn $n() -> i32 { 100 } } }
 macro_rules! pair_fn { ($n:ident) => { make_fn!($n); } }
 macro_rules! log_it { ($e:expr) => { println!("{}", $e) } }
+macro_rules! nest_closure { ($n:ident) => { let _f = || { fn $n() -> i32 { 100 } $n() }; } }
+macro_rules! nest_block { ($n:ident) => {{ fn $n() -> i32 { 100 } }} }
+macro_rules! nest_if { ($n:ident) => { if true { fn $n() -> i32 { 100 } } } }
+macro_rules! nest_loop { ($n:ident) => { loop { fn $n() -> i32 { 100 } break; } } }
+macro_rules! nest_use { ($n:ident) => { let _f = || { use m::*; 1 }; } }
+macro_rules! nest_call { ($n:ident) => { let _f = || { make_fn!($n); }; } }
+macro_rules! nest_fn { ($n:ident) => { fn outer() { fn $n() -> i32 { 100 } } } }
+macro_rules! nest_mod { ($n:ident) => { mod inner { pub fn $n() {} } } }
+macro_rules! wrap_include { () => { include!("items.rs"); } }
+macro_rules! wrap_include_std { () => { std::include!("items.rs"); } }
+macro_rules! wrap_include_core { () => { ::core::include!("items.rs") } }
+macro_rules! chain_include { () => { wrap_include!(); } }
+macro_rules! wrap_thread_local { () => { thread_local! { static X: i32 = 1; } } }
 macro_rules! quiet { ($($t:tt)*) => { 0 } }
 `).namedChildren;
 const contracts = new Map(
@@ -58,7 +80,14 @@ const CALL_TAGS = [
 ] as const;
 
 type Resolve = (path: string) => MacroEvaluation | undefined;
-const resolveKnown: Resolve = (path) => contracts.get(path) ?? standardMacro(path);
+// The standard macro a path names, as the resolver reads it (`std::task::ready`, `::core::matches`).
+const STANDARD_PATH = /^(::)?(std|core|alloc)::(?:(\w+)::)?(?:r#)?(\w+)$/u;
+function standardByPath(path: string): MacroEvaluation | undefined {
+  const [, , crate, module, name] = STANDARD_PATH.exec(path) ?? [];
+  return isStandardCrate(crate) ? standardMacroAt(name, crate, module) : undefined;
+}
+const resolveKnown: Resolve = (path) =>
+  contracts.get(path) ?? standardMacro(path.replace(/^r#/u, '')) ?? standardByPath(path);
 
 function callMatches(source: string, resolve: Resolve = resolveKnown): CaptureMatch[] {
   const direct = emitRustScopeCaptures(source, 'src/lib.rs');
@@ -172,6 +201,14 @@ describe('Rust calls in macro arguments', () => {
     ['wrap!({ log_it!(1); helper() });', ['helper()']],
     // A trailing invocation without `;` is an expression, where rustc accepts no item.
     ['wrap!({ helper(); make_fn!(1) });', ['helper()']],
+    // An item in a scope of its own (a closure, an inner block, an `if`, a loop) is not in the block
+    // that invokes the macro.
+    ['wrap!({ nest_closure!(helper); helper() });', ['helper()']],
+    ['wrap!({ nest_block!(helper); helper() });', ['helper()']],
+    ['wrap!({ nest_if!(helper); helper() });', ['helper()']],
+    ['wrap!({ nest_loop!(helper); helper() });', ['helper()']],
+    ['wrap!({ nest_use!(helper); helper() });', ['helper()']],
+    ['wrap!({ nest_call!(helper); helper() });', ['helper()']],
     // A statement macro that is not known to write items leaves the names of its block alone, as it
     // does for the plain call written beside it: an unresolved one, a standard one, an unreadable one.
     ['wrap!({ stop!(); helper() });', ['helper()']],
@@ -181,6 +218,13 @@ describe('Rust calls in macro arguments', () => {
     ['wrap!({ quiet!(1); helper() });', ['helper()']],
     // Only a diverging value ends the sequence: a let-else diverges in its else block alone.
     ['wrap!({ let Some(v) = opt() else { return; }; helper(v) });', ['helper(v)', 'opt()']],
+    // `..` is the full range, a valid argument; only an assignment target takes it for a rest.
+    ['custom!(value, Shape::Circle(..));', ['Shape::Circle(..)']],
+    ['let hit = matches!(consume(..), _);', ['consume(..)']],
+    ['assert!(consume(..) == x);', ['consume(..)']],
+    ['let v = vec![take(a, ..), other(..n)];', ['other(..n)', 'take(a, ..)']],
+    ['println!("{}", pick(..));', ['pick(..)']],
+    ['wrap!({ (a, ..) = pair(); });', ['pair()']],
     ['wrap!({ let _ = if ready() { return; } else { 1 }; helper() });', ['helper()', 'ready()']],
     ['wrap!({ let _ = { helper(); 1 }; after() });', ['after()', 'helper()']],
     // matches! ends its first argument at the comma that ends the expression: one inside a tuple,
@@ -295,7 +339,9 @@ describe('Rust calls in macro arguments', () => {
     ['a call after unreachable!', 'wrap!({ unreachable!(); helper() });'],
     ['a macro_rules body', 'macro_rules! m { () => { helper() }; }'],
     ['wildcard patterns', 'custom!(value, Some(_));'],
-    ['rest patterns', 'custom!(value, Shape::Circle(..));'],
+    // A rest in the target of an assignment is a pattern, as is a wildcard (rustc: `P(a, ..) = v`).
+    ['a rest in an assignment target', 'wrap!({ Shape::Circle(a, ..) = value; });'],
+    ['a rest in a nested assignment target', 'wrap!({ (a, Shape::Circle(b, ..)) = value; });'],
     ['a closure parameter being called', 'custom!(|helper| helper());'],
     ['a name bound outside a nested macro', 'custom!(|helper| format!("{}", wrap!([helper()])));'],
     // The item binds the name the call after it writes, so that call is not the outer function.
@@ -305,6 +351,23 @@ describe('Rust calls in macro arguments', () => {
     ['a call in a block with an item macro', 'wrap!({ make_fn!(helper); helper() });'],
     ['a call before an item macro in its block', 'wrap!({ helper(); make_fn!(helper); });'],
     ['a call in a block with a statement include!', 'wrap!({ include!("items.rs"); helper() });'],
+    ['a call in a block with a wrapped include!', 'wrap!({ wrap_include!(); helper() });'],
+    ['a call in a block with a wrapped std::include!', 'wrap!({ wrap_include_std!(); helper() });'],
+    [
+      'a call in a block with a wrapped ::core::include!',
+      'wrap!({ wrap_include_core!(); helper() });',
+    ],
+    ['a call in a block with a chained include!', 'wrap!({ chain_include!(); helper() });'],
+    [
+      'a call in a block with a thread_local!',
+      'wrap!({ thread_local! { static X: i32 = 1; } helper() });',
+    ],
+    [
+      'a call in a block with a wrapped thread_local!',
+      'wrap!({ wrap_thread_local!(); helper() });',
+    ],
+    ['a call in a block with an item in a nested fn', 'wrap!({ nest_fn!(helper); helper() });'],
+    ['a call in a block with a module the macro writes', 'wrap!({ nest_mod!(helper); helper() });'],
     ['a call after a brace-delimited item macro', 'wrap!({ make_fn! { helper } helper() });'],
     [
       'a call in a block nested in one with an item macro',
@@ -426,7 +489,7 @@ describe('Rust calls in macro arguments', () => {
   ])('reads %s as rebinding std: %s, opaque prelude: %s', (source, rebinds, opaque) => {
     emitRustScopeCaptures(source + '\nfn f() { println!("{}", g()); }', 'src/lib.rs');
     const facts = collectRustCaptureSideChannel('src/lib.rs');
-    expect(Boolean(facts?.rebindsStd)).toBe(rebinds);
+    expect(Boolean(facts?.rebindsStandard)).toBe(rebinds);
     expect(Boolean(facts?.uncertainPrelude)).toBe(opaque);
   });
 
@@ -529,5 +592,105 @@ describe('Rust calls in macro arguments', () => {
       depth === 0 ? 'bottom()' : `wrap!([${nest(depth - 1)}])`;
     expect(calls(`${nest(8)};`)).toEqual(['bottom()']);
     expect(calls(`${nest(9)};`)).toEqual([]);
+  });
+});
+
+// The table of standard macros (test/helpers/rust-standard-macro-rows.ts) against the source's table
+// and against what the synthesis does with each macro. rustc's behaviour for each row is asserted
+// by the fixture crate `std-macros` in the integration suite.
+describe('the standard macro table', () => {
+  const ROWS = STANDARD_MACRO_ROWS.map((row) => [row.name, row] as const);
+  const CRATES = ['std', 'core', 'alloc'] as const;
+
+  it('lists exactly the macros the source knows, and none that rustc rejects', () => {
+    expect([...standardMacroNames()].sort(compareCodeUnits)).toEqual(
+      STANDARD_MACRO_ROWS.map((row) => row.name).sort(compareCodeUnits),
+    );
+    for (const name of UNSTABLE_STANDARD_MACROS) expect(standardMacroFacts(name)).toBeUndefined();
+  });
+
+  it.each(ROWS)('%s: facts of the source are the facts of the row', (name, row) => {
+    const facts = standardMacroFacts(name);
+    expect([...(facts?.crates ?? [])].sort(compareCodeUnits)).toEqual(
+      [...row.crates].sort(compareCodeUnits),
+    );
+    expect(facts?.arguments).toBe(row.arguments);
+    expect(facts?.assertion).toBe(row.assertion);
+    expect(facts?.diverges === true).toBe(row.diverges === true);
+    expect(facts?.items === true).toBe(row.items === true);
+    expect(facts?.module).toBe(row.module);
+  });
+
+  // `core::println!` and `alloc::dbg!` are E0433 under rustc: a crate names only what it exports.
+  it.each(ROWS)('%s: each crate names it only if it exports it', (name, row) => {
+    for (const crate of CRATES)
+      expect(standardMacroAt(name, crate, row.module) !== undefined).toBe(
+        row.crates.includes(crate),
+      );
+    expect(
+      standardMacroAt(name, 'std', row.module === undefined ? 'nowhere' : undefined),
+    ).toBeUndefined();
+  });
+
+  function invocation(name: string, row: (typeof STANDARD_MACRO_ROWS)[number]): string {
+    const written = name === 'try' ? 'r#try' : name;
+    const path = row.module === undefined ? written : `std::${row.module}::${written}`;
+    if (name === 'write' || name === 'writeln') return `${path}!(sink, "{}", first())`;
+    if (row.assertion === 'equal' || row.assertion === 'unequal') return `${path}!(first(), 1)`;
+    if (name === 'matches') return `${path}!(first(), _)`;
+    const formatted = new Set(['print', 'println', 'eprint', 'eprintln', 'format', 'format_args']);
+    const diverging = row.diverges === true;
+    return formatted.has(name) || diverging ? `${path}!("{}", first())` : `${path}!(first())`;
+  }
+
+  it.each(ROWS)('%s: the calls in its arguments are read as the row says', (name, row) => {
+    const expected = row.arguments === 'none' ? [] : ['first()'];
+    expect(calls(`${invocation(name, row)};`)).toEqual(expected);
+  });
+
+  it.each(ROWS.filter(([, row]) => row.items === undefined))(
+    '%s: a statement after it is evaluated unless it diverges',
+    (name, row) => {
+      const after = row.diverges === true ? [] : ['second()'];
+      const inner = row.arguments === 'none' ? [] : ['first()'];
+      expect(calls(`wrap!({ ${invocation(name, row)}; second() });`)).toEqual([...inner, ...after]);
+    },
+  );
+
+  it.each(ROWS)('%s: writes items exactly where the row says', (name, row) => {
+    expect(
+      statementWritesItems(
+        row.module === undefined ? name : `std::${row.module}::${name}`,
+        resolveKnown,
+      ),
+    ).toBe(row.items === true);
+  });
+
+  it.each([
+    ['core::assert!(first() > 0);', ['first()']],
+    ['core::assert_eq!(first(), 1);', ['first()']],
+    ['::core::matches!(first(), _);', ['first()']],
+    ['core::write!(sink, "{}", first());', ['first()']],
+    ['alloc::vec![first()];', ['first()']],
+    ['alloc::format!("{}", first());', ['first()']],
+    ['::alloc::format!("{}", first());', ['first()']],
+    ['std::vec![first()];', ['first()']],
+    ['::std::debug_assert!(first());', ['first()']],
+    ['core::debug_assert_eq!(first(), 1);', ['first()']],
+    ['debug_assert!(first(), "{}", second());', ['first()', 'second()']],
+    ['debug_assert!(true, "{}", second());', []],
+    ['debug_assert_ne!(1, 2, "{}", second());', []],
+    // Not exported by that crate (rustc E0433): no macro, so nothing is evaluated.
+    ['core::println!("{}", first());', []],
+    ['alloc::println!("{}", first());', []],
+    ['core::dbg!(first());', []],
+    ['core::vec![first()];', []],
+    ['core::format!("{}", first());', []],
+    ['alloc::assert!(first());', []],
+    ['std::task::ready!(first());', ['first()']],
+    ['core::pin::pin!(first());', ['first()']],
+    ['std::pin::ready!(first());', []],
+  ])('reads the path in %s', (body, expected) => {
+    expect(calls(body)).toEqual(expected);
   });
 });

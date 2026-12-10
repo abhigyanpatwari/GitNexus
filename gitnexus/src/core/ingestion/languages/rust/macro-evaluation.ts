@@ -7,29 +7,92 @@ import {
 } from './macro-argument-calls.js';
 
 export const MAX_MACRO_NESTING = 8;
-const STANDARD_MACROS = new Set([
-  'println',
-  'print',
-  'eprintln',
-  'eprint',
-  'format',
-  'write',
-  'writeln',
-  'panic',
-  'unreachable',
-  'todo',
-  'unimplemented',
-  'assert',
-  'assert_eq',
-  'assert_ne',
-  'vec',
-  'dbg',
-  'matches',
-]);
-/** These end the evaluation that reaches them: no later expression of the sequence runs. */
-const DIVERGING_MACROS = new Set(['panic', 'unreachable', 'todo', 'unimplemented']);
+export type StandardCrate = 'std' | 'core' | 'alloc';
+export const isStandardCrate = (name: string | undefined): name is StandardCrate =>
+  name === 'std' || name === 'core' || name === 'alloc';
 
-type StandardEvaluation = { standard: string; absolute?: boolean };
+/** What the index knows of one macro of the standard library. */
+interface StandardFacts {
+  /** The crates that export it: `std` re-exports what `core` and `alloc` do, and adds its own. */
+  readonly crates: readonly StandardCrate[];
+  /** `all` evaluates each argument; `assertion` its operands (a message only on failure); `first`
+   * only the first (the rest is a pattern); `none` takes tokens or literals, no expression. */
+  readonly arguments: 'all' | 'assertion' | 'first' | 'none';
+  /** An assertion states the condition (`condition`) or compares two operands. */
+  readonly assertion?: 'condition' | 'equal' | 'unequal';
+  /** It ends the evaluation that reaches it: no later expression of the sequence runs. */
+  readonly diverges?: true;
+  /** Its expansion writes items into the block it stands in. */
+  readonly items?: true;
+  /** The module of a macro that is not in the macro prelude (`std::task::ready!`). */
+  readonly module?: string;
+}
+
+const BOTH: readonly StandardCrate[] = ['std', 'core'];
+const ASSERTION_CRATES = BOTH;
+const FACTS: Readonly<Record<string, StandardFacts>> = {
+  print: { crates: ['std'], arguments: 'all' },
+  println: { crates: ['std'], arguments: 'all' },
+  eprint: { crates: ['std'], arguments: 'all' },
+  eprintln: { crates: ['std'], arguments: 'all' },
+  format: { crates: ['std', 'alloc'], arguments: 'all' },
+  format_args: { crates: BOTH, arguments: 'all' },
+  write: { crates: BOTH, arguments: 'all' },
+  writeln: { crates: BOTH, arguments: 'all' },
+  vec: { crates: ['std', 'alloc'], arguments: 'all' },
+  dbg: { crates: ['std'], arguments: 'all' },
+  try: { crates: BOTH, arguments: 'all' },
+  panic: { crates: BOTH, arguments: 'all', diverges: true },
+  unreachable: { crates: BOTH, arguments: 'all', diverges: true },
+  todo: { crates: BOTH, arguments: 'all', diverges: true },
+  unimplemented: { crates: BOTH, arguments: 'all', diverges: true },
+  assert: { crates: ASSERTION_CRATES, arguments: 'assertion', assertion: 'condition' },
+  assert_eq: { crates: ASSERTION_CRATES, arguments: 'assertion', assertion: 'equal' },
+  assert_ne: { crates: ASSERTION_CRATES, arguments: 'assertion', assertion: 'unequal' },
+  debug_assert: { crates: ASSERTION_CRATES, arguments: 'assertion', assertion: 'condition' },
+  debug_assert_eq: { crates: ASSERTION_CRATES, arguments: 'assertion', assertion: 'equal' },
+  debug_assert_ne: { crates: ASSERTION_CRATES, arguments: 'assertion', assertion: 'unequal' },
+  matches: { crates: BOTH, arguments: 'first' },
+  ready: { crates: BOTH, arguments: 'all', module: 'task' },
+  pin: { crates: BOTH, arguments: 'all', module: 'pin' },
+  env: { crates: BOTH, arguments: 'none' },
+  option_env: { crates: BOTH, arguments: 'none' },
+  concat: { crates: BOTH, arguments: 'none' },
+  stringify: { crates: BOTH, arguments: 'none' },
+  line: { crates: BOTH, arguments: 'none' },
+  column: { crates: BOTH, arguments: 'none' },
+  file: { crates: BOTH, arguments: 'none' },
+  module_path: { crates: BOTH, arguments: 'none' },
+  cfg: { crates: BOTH, arguments: 'none' },
+  include_str: { crates: BOTH, arguments: 'none' },
+  include_bytes: { crates: BOTH, arguments: 'none' },
+  compile_error: { crates: BOTH, arguments: 'none' },
+  is_x86_feature_detected: { crates: ['std'], arguments: 'none' },
+  include: { crates: BOTH, arguments: 'none', items: true },
+  thread_local: { crates: ['std'], arguments: 'none', items: true },
+};
+const STANDARD_FACTS: ReadonlyMap<string, StandardFacts> = new Map(Object.entries(FACTS));
+
+export const standardMacroNames = (): readonly string[] => [...STANDARD_FACTS.keys()];
+
+export const standardMacroFacts = (name: string): StandardFacts | undefined =>
+  STANDARD_FACTS.get(name);
+
+/** The standard macro a path names: `crate` and `module` as written (`std::task::ready` is crate
+ * `std`, module `task`, name `ready`; a bare name has no crate), undefined where that crate does not
+ * export a macro of that name there. */
+export function standardMacroAt(
+  name: string,
+  crate?: StandardCrate,
+  module?: string,
+): MacroEvaluation | undefined {
+  const facts = STANDARD_FACTS.get(name);
+  if (facts?.module !== module || facts === undefined) return undefined;
+  if (crate !== undefined && !facts.crates.includes(crate)) return undefined;
+  return crate === undefined ? { standard: name } : { standard: name, crate };
+}
+
+type StandardEvaluation = { standard: string; absolute?: boolean; crate?: StandardCrate };
 export type MacroEvaluation = StandardEvaluation | { rules: readonly (MacroArm | null)[] };
 
 interface FragmentUses {
@@ -62,33 +125,42 @@ interface MacroArm {
  * One rule for what a call inside a macro argument may name: what the same call written outside the
  * macro, at that position, names. So a statement macro makes the names of its block uncertain only
  * where the index KNOWS it writes items: it resolves to a workspace macro with an arm that writes
- * one (or invokes such a macro), or it is `include!`. rustc scopes block items to the whole block,
- * calls before the invocation included. A macro the index cannot resolve, a standard macro and an
- * arm it cannot read are not known to write any, as for a plain call in the same block.
+ * one (or invokes such a macro at statement level), or it is `include!` or `thread_local!`. rustc
+ * scopes block items to the whole block, calls before the invocation included. A macro the index
+ * cannot resolve, another standard macro and an arm it cannot read are not known to write any, as
+ * for a plain call in the same block.
  */
 export function macroWritesItems(
   evaluation: MacroEvaluation | undefined,
   resolve: ResolveMacro,
   depth = 0,
 ): boolean {
-  if (!evaluation || 'standard' in evaluation || depth >= MAX_MACRO_NESTING) return false;
+  if (!evaluation || depth >= MAX_MACRO_NESTING) return false;
+  if ('standard' in evaluation) return standardMacroFacts(evaluation.standard)?.items === true;
   return evaluation.rules.some(
     (arm) =>
       arm !== null &&
       (arm.items === true ||
-        (arm.invokes ?? []).some((path) => macroWritesItems(resolve(path), resolve, depth + 1))),
+        (arm.invokes ?? []).some((path) => invokedWritesItems(path, resolve, depth))),
   );
 }
 
+// `include!` writes the items of the file it names whether or not the prelude can be resolved.
 const INCLUDE_PATH = /^(?:::)?(?:(?:std|core)::)?include$/u;
+
+/** Whether a macro invoked at statement level by the path `path` names writes items. */
+function invokedWritesItems(path: string, resolve: ResolveMacro, depth: number): boolean {
+  return INCLUDE_PATH.test(path) || macroWritesItems(resolve(path), resolve, depth + 1);
+}
 
 /** Whether a statement invocation of the macro `path` names is known to write items. */
 export function statementWritesItems(path: string, resolve: ResolveMacro): boolean {
-  return INCLUDE_PATH.test(path) || macroWritesItems(resolve(path), resolve);
+  return invokedWritesItems(path, resolve, -1);
 }
 
+/** A macro of the macro prelude, written by its bare name. */
 export function standardMacro(name: string): MacroEvaluation | undefined {
-  return STANDARD_MACROS.has(name) ? { standard: name } : undefined;
+  return standardMacroAt(name);
 }
 
 const significant = (node: SyntaxNode | null) =>
@@ -302,7 +374,7 @@ function divergesAlways(invocation: SyntaxNode, resolve: ResolveMacro): boolean 
   return (
     evaluation !== undefined &&
     'standard' in evaluation &&
-    DIVERGING_MACROS.has(evaluation.standard)
+    standardMacroFacts(evaluation.standard)?.diverges === true
   );
 }
 
@@ -465,7 +537,12 @@ const UNFOLLOWED = [
 
 // A transcriber is read before any invocation of it is resolved, so a macro it invokes is known
 // only by the name of a standard macro. Any other macro there may break (`macroMayBreak`).
-const STANDARD_BY_NAME: ResolveMacro = (path) => standardMacro(path.replace(/^(?:::)?std::/u, ''));
+const STANDARD_PATH = /^(?:::)?(std|core|alloc)::(?:(\w+)::)?(?:r#)?(\w+)$/u;
+const STANDARD_BY_NAME: ResolveMacro = (path) => {
+  const written = STANDARD_PATH.exec(path);
+  if (!written) return standardMacro(path.replace(/^r#/u, ''));
+  return standardMacroAt(written[3], written[1] as StandardCrate, written[2]);
+};
 
 // What a transcriber can bring into the block it expands in.
 const ITEMS = [
@@ -485,14 +562,35 @@ const ITEMS = [
   'macro_definition',
 ];
 
-/** The paths of the macros, other than standard ones by name, that the transcriber invokes. */
-function invokedMacros(block: SyntaxNode): string[] {
-  const paths = new Set<string>();
-  for (const call of block.descendantsOfType('macro_invocation')) {
+/** The invocation a statement of the expansion is, or undefined: written as a statement, or as the
+ * trailing expression, which the expansion of a statement macro reads as a statement too. */
+function statementInvocation(statement: SyntaxNode): SyntaxNode | undefined {
+  if (statement.type === 'macro_invocation') return statement;
+  const inner = statement.firstNamedChild;
+  return statement.type === 'expression_statement' && inner?.type === 'macro_invocation'
+    ? inner
+    : undefined;
+}
+
+/** What the statements of the expansion bring into the block it stands in: an item they write, and
+ * the macros they invoke that may (workspace macros, `include!`, `thread_local!`). A statement
+ * inside a closure, an inner block or a nested body is a scope of its own, so none counts. */
+function statementItems(block: SyntaxNode): { items: boolean; invokes: string[] } {
+  const invokes = new Set<string>();
+  let items = false;
+  for (const statement of block.namedChildren) {
+    items ||= ITEMS.includes(statement.type);
+    const call = statementInvocation(statement);
+    if (!call) continue;
     const path = rustMacroInput(call, true)?.path ?? '';
-    if (!STANDARD_BY_NAME(path)) paths.add(path);
+    const standard = STANDARD_BY_NAME(path);
+    if (
+      !standard ||
+      (standard && 'standard' in standard && standardMacroFacts(standard.standard)?.items)
+    )
+      invokes.add(path);
   }
-  return [...paths];
+  return { items, invokes: [...invokes] };
 }
 
 function readTranscriber(transcriber: SyntaxNode): {
@@ -506,8 +604,10 @@ function readTranscriber(transcriber: SyntaxNode): {
   const body = parseMacroSource('fn f(){' + transcriber.text.slice(1, -1) + '}');
   const block = body.firstNamedChild?.childForFieldName('body');
   const uses: FragmentUses = { names: [], forwards: [] };
-  if (!block || body.hasError) return { uses, breaks: true, items: true };
-  if (body.descendantsOfType(UNFOLLOWED).length > 0) return { uses, breaks: true, items: true };
+  if (!block || body.hasError) return { uses, breaks: true, items: false };
+  const { items, invokes } = statementItems(block);
+  const written = { items, ...(invokes.length > 0 && { invokes }) };
+  if (body.descendantsOfType(UNFOLLOWED).length > 0) return { uses, breaks: true, ...written };
   const assumed = new Set<string>();
   evaluatedFragments(block, uses, (path) => {
     const standard = STANDARD_BY_NAME(path);
@@ -516,9 +616,7 @@ function readTranscriber(transcriber: SyntaxNode): {
   });
   // A nested invocation is asked for its own breaks when the macro is used, through `uses.forwards`.
   const breaks = breaksOutOf(block, undefined, false, () => false);
-  const items = block.descendantsOfType(ITEMS).length > 0;
-  const invokes = invokedMacros(block);
-  const read = { uses, breaks, items, ...(invokes.length > 0 && { invokes }) };
+  const read = { uses, breaks, ...written };
   if (assumed.size === 0) return read;
   const cautious: FragmentUses = { names: [], forwards: [] };
   evaluatedFragments(block, cautious, () => undefined);
@@ -562,19 +660,20 @@ function forwardedTokenStream(rule: SyntaxNode): StandardEvaluation | undefined 
   const absolute = tokens[0]?.type === '::';
   if (absolute) tokens.shift();
   const [root, separator, target, bang, args] = tokens;
+  const crate = root?.text;
   if (
     tokens.length !== 5 ||
-    root?.text !== 'std' ||
+    !isStandardCrate(crate) ||
     separator?.type !== '::' ||
     bang?.type !== '!' ||
     args?.type !== 'token_tree' ||
     !target ||
-    !STANDARD_MACROS.has(target.text)
+    !standardMacroAt(target.text, crate)
   )
     return;
   const contents = significant(args);
   if (contents.length === 1 && compact(contents[0]) === '$(' + name + ')*')
-    return { standard: target.text, absolute };
+    return { standard: target.text, absolute, crate };
 }
 
 const HARMLESS_MACRO_ATTRIBUTES = new Set(['allow', 'doc', 'macro_export']);
@@ -654,23 +753,26 @@ function literalsEqual(left: SyntaxNode, right: SyntaxNode): boolean | undefined
   return undefined;
 }
 
-const ASSERTION_OPERANDS = new Map([
-  ['assert', 1],
-  ['assert_eq', 2],
-  ['assert_ne', 2],
-]);
+const ASSERTION_OPERANDS = { condition: 1, equal: 2, unequal: 2 } as const;
 
 /** Like a conditional branch, a failure path counts unless a literal outcome rules it out. */
-function mayFail(standard: string, args: readonly SyntaxNode[]): boolean {
-  if (standard === 'assert') return literalBoolean(args[0] ?? null) !== true;
+function mayFail(
+  assertion: 'condition' | 'equal' | 'unequal',
+  args: readonly SyntaxNode[],
+): boolean {
+  if (assertion === 'condition') return literalBoolean(args[0] ?? null) !== true;
   const equal = args.length > 1 ? literalsEqual(args[0], args[1]) : undefined;
-  return equal !== (standard === 'assert_eq');
+  return equal !== (assertion === 'equal');
 }
 
-/** Assertion diagnostics are evaluated only on the failure branch. */
+/** The argument expressions a standard macro evaluates. Assertion diagnostics are evaluated only on
+ * the failure branch. */
 function standardArguments(standard: string, args: readonly SyntaxNode[]): readonly SyntaxNode[] {
-  const operands = ASSERTION_OPERANDS.get(standard);
-  return operands === undefined || mayFail(standard, args) ? args : args.slice(0, operands);
+  const facts = standardMacroFacts(standard);
+  if (facts?.arguments === 'none') return [];
+  const assertion = facts?.assertion;
+  if (assertion === undefined || mayFail(assertion, args)) return args;
+  return args.slice(0, ASSERTION_OPERANDS[assertion]);
 }
 
 /** The arm's arity and trailing comma admit this invocation. */
@@ -746,6 +848,8 @@ function evaluateInvocation(
   const evaluation = resolve(input.path);
   if (!evaluation) return;
   const standard = 'standard' in evaluation ? evaluation.standard : undefined;
+  if (standard !== undefined && standardMacroFacts(standard)?.arguments === 'none')
+    return { evaluation, args: [] };
   const list = rustArgumentList(input, standard);
   if (!list) return;
   const args = list.namedChildren.filter((node) => !node.type.endsWith('_comment'));
