@@ -93,6 +93,18 @@ as `known-baseline-failure`; those rows are not semantically equivalent to the
 candidate and cannot pass `--check`. Other workload fingerprints must agree.
 Reports record the adapter, revision, dirty flag, source hashes, and harness
 fingerprint so a dirty candidate is never presented as a clean commit result.
+The hashed files are derived by `sources.cjs`, never listed by hand: every module
+the harness loads, and every module those import at run time (type-only imports are
+erased). The loaded modules are the operations inside the timed region
+(`buildPositionIndex`, `extractFrameworkRouteFacts`, `createFetchWrapperContext`,
+`buildFetchWrapperIndex`, and the resolver the semantic guards call) and the
+TypeScript provider and extraction bridge that build their `ParsedFile` inputs
+before the clock starts: a change in either moves the measured work. An import of a
+package this repository holds (`gitnexus-shared`) is followed through that package's
+`exports` map to its source files; third-party packages are not followed. `routes.ts`,
+which the pinned baseline adapter reads as text, is the one file named in `sources.cjs`.
+A module the harness loads by its own path instead of through that list would run
+unhashed, and `test/unit/bench-measured-source-hashes.test.ts` fails on it.
 
 ## Exact call graph comparison
 
