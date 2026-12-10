@@ -18,7 +18,7 @@ export const namedTypes = new Set([
  */
 export function javaIdentifier(text: string): string {
   return text.replace(/\\u+([0-9a-fA-F]{4})/g, (_escape, hex: string) =>
-    String.fromCharCode(Number.parseInt(hex, 16)),
+    String.fromCodePoint(Number.parseInt(hex, 16)),
   );
 }
 

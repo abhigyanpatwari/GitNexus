@@ -30,6 +30,7 @@ import {
   foldJavaOperands,
 } from '../../../../../dist/core/ingestion/route-extractors/java-const-resolver.js';
 import { normalizeExtractedRoutePath } from '../../../../../dist/core/ingestion/route-extractors/route-path.js';
+import { javaIdentifier } from '../../../../../dist/core/ingestion/languages/java/spring-annotation-scope.js';
 import { resolveInheritedSpringRoutes } from '../../../../../dist/core/ingestion/route-extractors/spring-shared.js';
 import { runProjectScan } from '../../../../../test/helpers/run-project-scan.js';
 
@@ -724,6 +725,24 @@ describe('Spring annotations are read only where the name binds to the framework
         assert.deepEqual(ingestionProviders(row.source), expected);
         assert.deepEqual(await groupDetections(row.source, 'provider'), expected);
       }
+    });
+  }
+});
+
+describe('Java unicode escapes in a name', () => {
+  // Each escape is one UTF-16 code unit (JLS 3.3), so a supplementary character is written as two
+  // escapes and the translation joins them into the one character javac sees.
+  for (const [written, spelled] of [
+    ['\\u0047etMapping', 'GetMapping'],
+    ['\\uuu0047etMapping', 'GetMapping'],
+    ['Get\\u004dapping', 'GetMapping'],
+    ['\\uD83D\\uDE00', '\u{1F600}'],
+    ['a\\uD83D\\uDE00b', 'a\u{1F600}b'],
+    ['\\uD801\\uDC00x', '\u{10400}x'],
+    ['\\u0041\\u0042', 'AB'],
+  ]) {
+    it(`translates ${written}`, () => {
+      assert.equal(javaIdentifier(written), spelled);
     });
   }
 });
