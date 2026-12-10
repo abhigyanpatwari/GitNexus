@@ -152,6 +152,10 @@ import { extractTrpcRoutes, shouldScanForTrpcRoutes } from '../route-extractors/
 import { extractConvexEndpointProperties } from './typescript/convex-endpoint-metadata.js';
 import { extractToolDefinitions } from './typescript/tool-definitions.js';
 import { typescriptRenameProvider } from './typescript/rename.js';
+import {
+  isJsResolutionConfigFile,
+  jsResolutionConfigFilesRead,
+} from './typescript/resolution-config-files.js';
 
 const extractJsTsRoutes = (...args: Parameters<typeof extractDispatchGuardRoutes>) => [
   ...extractDispatchGuardRoutes(...args),
@@ -604,6 +608,8 @@ export const typescriptProvider = defineLanguage({
   id: SupportedLanguages.TypeScript,
   rename: typescriptRenameProvider,
   extensions: ['.ts', '.tsx', '.mts', '.cts'],
+  isResolutionConfigFile: isJsResolutionConfigFile,
+  readResolutionConfigFiles: jsResolutionConfigFilesRead,
   entryPointPatterns: [/^use[A-Z]/],
   astFrameworkPatterns: [
     {
@@ -715,6 +721,8 @@ export const javascriptProvider = defineLanguage({
   id: SupportedLanguages.JavaScript,
   rename: typescriptRenameProvider,
   extensions: ['.js', '.jsx', '.mjs', '.cjs'],
+  isResolutionConfigFile: isJsResolutionConfigFile,
+  readResolutionConfigFiles: jsResolutionConfigFilesRead,
   entryPointPatterns: [/^use[A-Z]/],
   astFrameworkPatterns: [
     {
