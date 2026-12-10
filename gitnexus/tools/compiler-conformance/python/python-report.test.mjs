@@ -354,6 +354,48 @@ def run():
   }
 });
 
+test('a lookup that fails while evaluating a callee subscript is attributed to its call', () => {
+  const ref = runReport(`def f():
+    raise KeyError('k')
+class Box:
+    attr = {}
+table = {'a': {}}
+obj = Box()
+def run():
+    try: table[missing]()
+    except NameError: pass
+    try: obj.attr[missing]()
+    except NameError: pass
+    try: table['a'][missing]()
+    except NameError: pass
+    try: table[missing:3]()
+    except NameError: pass
+    try: table[1 + missing]()
+    except NameError: pass
+    try: table[obj.nope]()
+    except AttributeError: pass
+    try: table[f()]()
+    except KeyError: pass
+    try: missing()
+    except NameError: pass
+    try: obj.nope()
+    except AttributeError: pass`);
+  const raised = ref.observations
+    .filter((site) => site.status === 'raises')
+    .map((site) => [site.start, site.end, site.exception]);
+  assert.deepEqual(raised, [
+    ['8:9', '8:25', 'NameError'],
+    ['10:9', '10:28', 'NameError'],
+    ['12:9', '12:30', 'NameError'],
+    ['14:9', '14:27', 'NameError'],
+    ['16:9', '16:29', 'NameError'],
+    ['18:9', '18:26', 'AttributeError'],
+    ['20:15', '20:18', 'KeyError'],
+    ['22:9', '22:18', 'NameError'],
+    ['24:9', '24:19', 'AttributeError'],
+  ]);
+});
+
 test('a rejected argument does not execute its outer call; entering a raising body proves its target', () => {
   const ref = runReport(
     'def bad(x): raise ValueError(x)\ndef outer(x): pass\ndef run():\n    try: outer(bad(1))\n    except ValueError: pass',

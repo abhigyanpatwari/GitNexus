@@ -19,6 +19,9 @@ class Site:
         return {'file': self.file, 'start': self.start, 'end': self.end, 'owner': self.owner}
 
 
+SEPARATE_EVALUATIONS = (ast.Call, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
 def position(node):
     return (node.lineno, node.end_lineno, node.col_offset, node.end_col_offset)
 
@@ -135,15 +138,24 @@ class SourceFile(ast.NodeVisitor):
                     'source': ast.get_source_segment(self.source, arg),
                 })
         func = node.func
-        # A failed name/attribute lookup occurs before CALL. Nested calls and
-        # argument evaluation have an independent site and never prove the outer call ran.
-        lookup = func
-        while isinstance(lookup, (ast.Name, ast.Attribute, ast.Subscript)):
-            self.lookups[position(lookup)] = site
-            lookup = getattr(lookup, 'value', None)
+        self._record_lookups(func, site)
         if isinstance(func, ast.Attribute):
             self._method_positions(func, node, site)
         self.generic_visit(node)
+
+    def _record_lookups(self, callee, site):
+        # A failed name, attribute or subscript lookup while forming the callee
+        # occurs before CALL, including one inside a subscript index. Nested calls,
+        # lambdas and comprehensions have independent sites or frames and never
+        # prove the outer call ran.
+        pending = [callee]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, SEPARATE_EVALUATIONS):
+                continue
+            if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+                self.lookups[position(node)] = site
+            pending.extend(ast.iter_child_nodes(node))
 
     def _method_positions(self, func, node, site):
         if func.end_lineno != node.lineno:
