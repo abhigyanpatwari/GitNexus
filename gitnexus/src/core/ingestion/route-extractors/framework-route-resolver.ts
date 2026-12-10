@@ -65,13 +65,14 @@ function instanceCallPaths(
 
 /**
  * `use` and the verb methods return the application, so a call chained after one whose own path is
- * withheld still registers: only that registration's path stays withheld. A path that is absent,
- * unknown or unverified does not end the chain. An optional parameter (`/:id?`) without Express 4
- * evidence does: Express 5 throws on it, and a call after the throw never ran.
+ * withheld still registers: only that registration's path stays withheld. An absent or unknown
+ * path does not end the chain. A version-sensitive one (`/ab+cd`, `/:id?`, `/:índice`) does unless
+ * the manifest shows Express 4: Express 5 throws on most of them, and a call after the throw
+ * never ran.
  */
 function chainContinues(paths: FrameworkPaths | null, allocation: FrameworkAllocation): boolean {
   if (!paths || Array.isArray(paths) || allocation.kind === 'hono') return true;
-  return paths.express !== 'optional-parameter' || allocation.optionalParameters === true;
+  return paths.express === 'unknown' || allocation.optionalParameters === true;
 }
 
 type ExportResult = { found: boolean; value?: Value };
