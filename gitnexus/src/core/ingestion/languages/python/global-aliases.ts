@@ -204,6 +204,7 @@ function argumentsSupportAlias(
   store: Store,
   fn: SyntaxNode,
   calls: readonly SyntaxNode[],
+  moduleBindings: ReadonlyMap<string, Store | undefined>,
 ): boolean {
   const rhs = aliasSource(store.node);
   if (!rhs) return false;
@@ -217,6 +218,9 @@ function argumentsSupportAlias(
   if (!parameter) return false;
   const annotation = parameter.childForFieldName('type')?.text;
   if (!annotation) return false;
+  // The same spelling can denote a different constructor by the time the installer runs.
+  const rootName = annotation.split('.', 1)[0];
+  if (moduleBindings.has(rootName) && !moduleBindings.get(rootName)) return false;
   return calls.every((call) => {
     const argument = suppliedArgument(call, index, rhs.text, parameter.childForFieldName('value'));
     return argument?.type === 'call' && argument.childForFieldName('function')?.text === annotation;
@@ -243,7 +247,7 @@ export function globalAliasActivations<T extends Store>(
     if (!fn || !name || unique.get(name)?.node.id !== fn.id) continue;
     const installations = (calls.get(name) ?? []).filter((site) => site.startIndex > fn.endIndex);
     const [first] = installations;
-    if (first && argumentsSupportAlias(store, fn, installations)) {
+    if (first && argumentsSupportAlias(store, fn, installations, unique)) {
       result.set(store.name, first);
     }
   }

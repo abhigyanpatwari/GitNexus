@@ -143,3 +143,28 @@ install(Plain())
 `);
   });
 }
+
+for (const [name, beforeCall] of [
+  ['stable constructor', ''],
+  ['unrelated local shadow', 'def elsewhere():\n    Constructor = Other'],
+  ['rebound constructor', 'Constructor = Other'],
+  [
+    'rebound through a global write',
+    'def replace():\n    global Constructor\n    Constructor = Other\nreplace()',
+  ],
+]) {
+  test(`compares the installed instance to the originally annotated class: ${name}`, () => {
+    assertAliasClaimMatchesCPython(`class Plain:
+    pass
+class Other:
+    pass
+Constructor = Plain
+def install(source: Constructor):
+    global alias
+    alias = source
+
+${beforeCall}
+install(Constructor())
+`);
+  });
+}
