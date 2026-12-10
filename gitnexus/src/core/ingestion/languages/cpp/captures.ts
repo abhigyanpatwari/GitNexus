@@ -2143,7 +2143,7 @@ function recordEnumName(
   nameNode: SyntaxNode,
   scope: string,
   names: CppTypeNames,
-) {
+): void {
   names.enumNames.add(nameNode.text);
   const key = scope + nameNode.text;
   if (names.enums.has(key)) return;
