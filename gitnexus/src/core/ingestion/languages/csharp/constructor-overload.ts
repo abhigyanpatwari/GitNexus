@@ -70,7 +70,8 @@ function formalAt(text: string, context: ConstructorTypeContext, def: SymbolDefi
   const spelling = text.slice(prefix.length);
   return {
     type: constructorOperand(spelling, context, def),
-    mode: prefix.trim() || undefined,
+    // Callers can pass a readonly reference using in, ref or an omitted modifier.
+    mode: prefix.startsWith('ref readonly') ? 'in' : prefix.trim() || undefined,
     genericParameter: context.substitutions.has(csharpArraySuffix(spelling)?.element ?? spelling),
   };
 }

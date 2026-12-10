@@ -481,7 +481,7 @@ function parameterEvidence(node: SyntaxNode, binding: Lookup, memberOnly: boolea
   if (binding.nestedCallable && byRef) return unknown;
   return {
     type: spelling(node.childForFieldName('type')),
-    variable: modifier(node, 'in') ? 'readonly' : 'writable',
+    variable: modifier(node, 'in') || modifier(node, 'readonly') ? 'readonly' : 'writable',
   };
 }
 
@@ -648,6 +648,8 @@ export class CsharpConstructorArguments {
       case 'from_clause':
         return binding.staticContext ? unknown : this.rangeVariable(node, depth);
       case 'variable_declarator':
+        if (binding.nestedCallable && node.parent?.childForFieldName('type')?.type === 'ref_type')
+          return unknown;
         return this.variable(node, use, depth, binding.staticContext, memberOnly);
       default:
         return unknown;
@@ -720,10 +722,24 @@ export class CsharpConstructorArguments {
     if ((staticContext && !isStatic) || (memberOnly && isStatic)) return unknown;
     if (!field && node.endIndex > use.startIndex) return unknown;
     const annotation = declaration.childForFieldName('type');
+    if (annotation?.type === 'ref_type') return this.referenceLocal(node, annotation, depth);
     const type = spelling(annotation);
     if (constant || annotation?.type === 'implicit_type')
       return this.initializedVariable(node, type, constant, depth);
     return { type, variable: modifier(statement, 'readonly') ? 'readonly' : 'writable' };
+  }
+
+  private referenceLocal(node: SyntaxNode, annotation: SyntaxNode, depth: number): ExpressionType {
+    const initializer = variableInitializer(node);
+    if (initializer?.type !== 'ref_expression') return unknown;
+    const target = lastExpression(initializer);
+    if (!target) return unknown;
+    const value = this.expression(target, depth + 1);
+    const declared = spelling(annotation.childForFieldName('type'));
+    const readonly = annotation.children.some((c) => c.type === 'readonly');
+    if (!value.variable || !value.type || (declared && declared !== value.type)) return unknown;
+    if (!readonly && value.variable !== 'writable') return unknown;
+    return { type: value.type, variable: readonly ? 'readonly' : 'writable' };
   }
 
   private initializedVariable(
@@ -744,7 +760,7 @@ export class CsharpConstructorArguments {
       conversion: inferred.conversion,
       sourceCall: inferred.sourceCall,
       lookup: inferred.conversion ? inferred.lookup : undefined,
-      variable: constant ? 'readonly' : 'writable',
+      variable: constant ? undefined : 'writable',
     };
   }
 
@@ -771,7 +787,10 @@ export class CsharpConstructorArguments {
       case 'object_creation_expression':
         return {
           type: simpleArgumentType(node),
-          sourceCall: { startLine: node.startPosition.row + 1, startCol: node.startPosition.column },
+          sourceCall: {
+            startLine: node.startPosition.row + 1,
+            startCol: node.startPosition.column,
+          },
         };
       case 'declaration_expression':
         return { type: spelling(node.childForFieldName('type')), variable: 'writable' };

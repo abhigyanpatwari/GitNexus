@@ -66,7 +66,7 @@ export function csharpArraySuffix(type: string): { element: string; ranks: strin
   return { element: type.slice(0, end), ranks };
 }
 
-export const csharpParameterMode = /^(?:ref|out|in|this)\s+/u;
+export const csharpParameterMode = /^(?:ref(?:\s+readonly)?|out|in|this)\s+/u;
 
 interface TupleElements {
   visit(label: string | undefined, offset: number, length: number): void;

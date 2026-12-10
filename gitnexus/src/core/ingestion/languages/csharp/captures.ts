@@ -118,9 +118,16 @@ function captureConstructorParameterTypes(
     String(params.filter((p) => !p.isOptional && !p.isVariadic).length),
   );
   if (params.length === 0) return;
+  const list = owner.type === 'parameter_list' ? owner : owner.childForFieldName('parameters');
+  const readonlyRefs = new Set(
+    list?.namedChildren
+      .filter((p) => p.namedChildren.some((c) => c.type === 'modifier' && c.text === 'readonly'))
+      .map((p) => p.childForFieldName('name')?.text),
+  );
   const types = params.map((p) => {
     const mode = /^(?:ref|in|out)\s+/u.exec(p.type ?? '')?.[0] ?? '';
-    return mode + withoutTypeComments(p.rawType ?? p.type ?? '').trim();
+    const prefix = mode === 'ref ' && readonlyRefs.has(p.name) ? 'ref readonly ' : mode;
+    return prefix + withoutTypeComments(p.rawType ?? p.type ?? '').trim();
   });
   const tag = '@declaration.declared-parameter-types';
   group[tag] = syntheticCapture(tag, owner, JSON.stringify(types));

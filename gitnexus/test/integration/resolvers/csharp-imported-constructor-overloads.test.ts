@@ -107,6 +107,7 @@ public class Bad {
     ['Reorder', 0, 'Label.Label#2~int,string'],
     ['OptionalVsSign', 1, 'Ties.Ties#2'],
     ['KnownResult', 0, 'Compete.Compete#1'],
+    // Since C# 12 a ref argument binds this in parameter with warning CS9191. C# 11 reports CS9194.
     ['RefToIn', 1, 'Modes.Modes#1~in int'],
   ] as const)('binds %s to the selected overload', (method, arity, target) => {
     const targets = calls.targetsOf(`Method:Call.cs:Call.${method}#${arity}`);
