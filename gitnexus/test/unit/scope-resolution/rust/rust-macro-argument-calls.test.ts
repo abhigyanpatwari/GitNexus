@@ -114,6 +114,19 @@ describe('Rust calls in macro arguments', () => {
     ['custom!(first(), [second()]);', ['first()', 'second()']],
     ['println!("{}", format!("{}", vec![deep()].len()));', ['deep()', 'vec![deep()].len()']],
     ['let v = vec![Point { x: 1 }];', ['Point { x: 1 }']],
+    // A local item is a scope of its own: the calls around it are read, its body is not.
+    ['wrap!({ fn local() { inner(); } do_work(); });', ['do_work()']],
+    ['wrap!({ fn local() { inner(); } local(); do_work(); });', ['do_work()']],
+    ['wrap!({ #[inline] fn local() { inner(); } do_work(); });', ['do_work()']],
+    ['wrap!({ fn local() { use m::*; inner(); } do_work(); });', ['do_work()']],
+    ['wrap!({ struct S; impl S { fn m(&self) { inner(); } } do_work(); });', ['do_work()']],
+    ['wrap!({ const K: i32 = konst(); do_work(); });', ['do_work()']],
+    ['wrap!({ static S: i32 = konst(); do_work(); });', ['do_work()']],
+    ['wrap!({ mod m { pub fn f() { inner(); } } do_work(); });', ['do_work()']],
+    ['wrap!({ let f = || inner(); do_work(); });', ['do_work()']],
+    ['wrap!({ let f = || inner(); f(); do_work(); });', ['do_work()']],
+    ['wrap!({ let f = async { inner() }; do_work(); });', ['do_work()']],
+    ['wrap!({ async { inner() }.await; do_work(); });', ['do_work()']],
   ])('captures the calls in %s', (body, expected) => {
     expect(calls(body)).toEqual(expected);
   });
@@ -176,6 +189,12 @@ describe('Rust calls in macro arguments', () => {
     ['rest patterns', 'custom!(value, Shape::Circle(..));'],
     ['a closure parameter being called', 'custom!(|helper| helper());'],
     ['a name bound outside a nested macro', 'custom!(|helper| format!("{}", wrap!([helper()])));'],
+    // The item binds the name the call after it writes, so that call is not the outer function.
+    ['a call to the local fn that shadows it', 'wrap!({ fn do_work() {} do_work(); });'],
+    ['a local import next to the call', 'wrap!({ use m::*; do_work(); });'],
+    ['a macro defined next to the call', 'wrap!({ macro_rules! m { () => {} } do_work(); });'],
+    ['a cfg-gated statement next to the call', 'wrap!({ #[cfg(any())] do_work(); 0 });'],
+    ['an attribute on a module', 'wrap!({ #[macro_use] mod m { } do_work(); });'],
   ])('captures nothing from %s', (_label, body) => {
     expect(calls(body)).toEqual([]);
   });

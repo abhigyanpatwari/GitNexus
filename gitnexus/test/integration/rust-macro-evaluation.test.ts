@@ -187,6 +187,23 @@ describe('Rust macro argument evaluation', () => {
     expect(edges.get(caller)).toContain('Function:src/main.rs:counted');
   });
 
+  // A local item is a scope of its own (main asserts the counts in the row comments): the call of
+  // the block around it is linked, its body and the names it declares are left out.
+  it.each([
+    'item_fn_unused',
+    'item_fn_called',
+    'item_impl',
+    'item_const',
+    'item_static',
+    'item_mod',
+    'closure_unused',
+    'closure_called',
+    'async_awaited',
+    'async_unused',
+  ])('%s links only the call of the block around the item', (caller) => {
+    expect(edges.get(caller)).toEqual(['Function:src/main.rs:counted']);
+  });
+
   it('evaluates an awaited call written in a macro argument', () => {
     expect(edges.get('via_await')).toEqual(['Function:src/main.rs:async_helper']);
     expect(edges.get('via_transcriber_await')).toEqual(['Function:src/main.rs:async_helper']);

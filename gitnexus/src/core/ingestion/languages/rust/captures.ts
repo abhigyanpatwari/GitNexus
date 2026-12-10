@@ -668,19 +668,48 @@ function isMacroArgumentCall(
   return root !== undefined && !rustBoundAt(call, claims, inherited).has(root);
 }
 
-/** Items, conditional attributes and local imports need a scope model of their own. */
-function inCallingScope(expression: SyntaxNode): boolean {
-  return (
-    expression.descendantsOfType([
-      'function_item',
-      'mod_item',
-      'impl_item',
-      'attribute_item',
-      'inner_attribute_item',
-      'use_declaration',
-      'macro_definition',
-    ]).length === 0
-  );
+/** Items an attribute may sit on without changing which names the code around them reads. */
+const ATTRIBUTED_ITEMS = new Set([
+  'function_item',
+  'impl_item',
+  'const_item',
+  'static_item',
+  'struct_item',
+  'enum_item',
+  'union_item',
+  'trait_item',
+  'type_item',
+]);
+
+/** The item an attribute decorates, when it is one that cannot bring a name or a macro into scope. */
+function attributesPlainItem(attribute: SyntaxNode): boolean {
+  let next = attribute.nextNamedSibling;
+  while (next && (next.type === 'attribute_item' || next.type.endsWith('_comment')))
+    next = next.nextNamedSibling;
+  return next !== null && ATTRIBUTED_ITEMS.has(next.type);
+}
+
+/**
+ * Conditional attributes, local imports and macro definitions need a scope model of their own.
+ * A local item is a scope of its own: its body runs when the item is used, not when the block
+ * that declares it runs (`isEvaluatedIn` never enters it), and the name it declares is already
+ * a claim of the block (`collectRustNameClaims`). So only what sits outside the items counts.
+ * An attribute stays rejected unless it decorates a plain item: `#[cfg]` on a statement decides
+ * whether it runs, and `#[macro_use]` on a `mod` brings its textual macros into the scope after it.
+ */
+function inCallingScope(node: SyntaxNode): boolean {
+  return node.namedChildren.every((child) => {
+    switch (child.type) {
+      case 'use_declaration':
+      case 'macro_definition':
+      case 'inner_attribute_item':
+        return false;
+      case 'attribute_item':
+        return attributesPlainItem(child);
+      default:
+        return child.type.endsWith('_item') || inCallingScope(child);
+    }
+  });
 }
 
 /** Calls evaluated by one macro argument; a nested invocation is resolved with its own token tree. */

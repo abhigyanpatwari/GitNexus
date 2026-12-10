@@ -220,6 +220,22 @@ fn loop_closure_break_stays_inside() { forward!({ loop { let _f = || { loop { br
 fn loop_nested_fn_break_stays_inside() { forward!({ loop { fn inner() { loop { break; } } inner(); return; } counted(); }) } // 0
 fn loop_async_break_stays_inside() { forward!({ loop { let _f = async { loop { break; } }; return; } counted(); }) } // 0
 
+// A local item is a scope of its own: rustc runs the calls of the block around it, and the body of
+// the item only when the item is used. `inner_call` adds 100 where `counted` adds 1. The calls
+// the index leaves out are real ones: the body of a used `local`, a called closure, an awaited block.
+fn inner_call() -> i32 { COUNTED.fetch_add(100, Ordering::SeqCst); 5 }
+const fn konst() -> i32 { 3 }
+fn item_fn_unused() { forward!({ fn local() { inner_call(); } counted(); }) } // 1
+fn item_fn_called() { forward!({ fn local() { inner_call(); } local(); counted(); }) } // 101, `local` is a name of the block: not linked
+fn item_impl() { forward!({ struct S; impl S { fn run(&self) { inner_call(); } } counted(); }) } // 1
+fn item_const() { forward!({ const K: i32 = konst(); counted(); }) } // 1, evaluated by the compiler
+fn item_static() { forward!({ static S: i32 = konst(); counted(); }) } // 1, evaluated by the compiler
+fn item_mod() { forward!({ mod m { pub fn run() { super::inner_call(); } } counted(); }) } // 1
+fn closure_unused() { forward!({ let _f = || inner_call(); counted(); }) } // 1
+fn closure_called() { forward!({ let f = || inner_call(); f(); counted(); }) } // 101, `f` is bound: not linked
+async fn async_awaited() { forward!({ async { inner_call() }.await; counted(); }) } // 101
+fn async_unused() { forward!({ let _f = async { inner_call() }; counted(); }) } // 1
+
 // A path names the macro the written module path reaches, not the last segment.
 // Both `pick` macros below are module items; only one evaluates its argument.
 mod pick_from {
@@ -329,6 +345,11 @@ fn main() {
         [runs(loop_inner_break_stays_inside), runs(loop_inner_labeled_break_stays_inside), runs(loop_inner_while_break_stays_inside), runs(loop_inner_for_break_stays_inside), runs(loop_closure_break_stays_inside), runs(loop_nested_fn_break_stays_inside), runs(loop_async_break_stays_inside)],
         [0; 7]
     );
+    assert_eq!(
+        [runs(item_fn_unused), runs(item_impl), runs(item_const), runs(item_static), runs(item_mod), runs(closure_unused), runs(async_unused)],
+        [1; 7]
+    );
+    assert_eq!([runs(item_fn_called), runs(closure_called), runs(|| { block_on(async_awaited()); })], [101; 3]);
     assert_eq!([paths::via_self(), paths::via_super_export(), paths::inner::via_super_module(), paths::inner::via_super_super_export()], [7; 4]);
     assert_eq!([paths::via_self_dropped(), paths::via_super_export_dropped()], [0; 2]);
     assert_eq!([qualified_module(), qualified_self_export(), qualified_same_name_evaluating()], [7; 3]);
