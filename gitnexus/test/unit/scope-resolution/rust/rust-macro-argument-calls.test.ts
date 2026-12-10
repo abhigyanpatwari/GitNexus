@@ -65,6 +65,8 @@ macro_rules! wrap_include_std { () => { std::include!("items.rs"); } }
 macro_rules! wrap_include_core { () => { ::core::include!("items.rs") } }
 macro_rules! chain_include { () => { wrap_include!(); } }
 macro_rules! wrap_thread_local { () => { thread_local! { static X: i32 = 1; } } }
+macro_rules! noisy { () => { println!(0); } }
+macro_rules! noisy_vec { () => { vec![1]; } }
 macro_rules! quiet { ($($t:tt)*) => { 0 } }
 `).namedChildren;
 const contracts = new Map(
@@ -457,6 +459,24 @@ describe('Rust calls in macro arguments', () => {
     expect(calls('halting!(1, helper());', resolve)).toEqual(expected);
   });
 
+  // A statement of a transcriber that is written with a standard name binds the macro visible where
+  // the macro is invoked: when that is the caller's macro and it writes items, the block is tainted.
+  it.each([
+    ['the standard println!', resolveKnown, ['helper()']],
+    [
+      'a println! the caller defines to write an item',
+      (path: string) => (path === 'println' ? contracts.get('make_fn') : resolveKnown(path)),
+      [],
+    ],
+    [
+      'a println! the caller defines that writes none',
+      (path: string) => (path === 'println' ? contracts.get('wrap') : resolveKnown(path)),
+      ['helper()'],
+    ],
+  ])('reads the statement println! of a transcriber as %s', (_label, resolve, expected) => {
+    expect(calls('wrap!({ noisy!(); helper() });', resolve)).toEqual(expected);
+  });
+
   it('reads a std::panic! path of a transcriber the same way', () => {
     const resolveStd: Resolve = (path) => resolveKnown(path.replace(/^std::/u, ''));
     expect(calls('halting_std!(1, helper());', resolveStd)).toEqual([]);
@@ -562,6 +582,20 @@ describe('Rust calls in macro arguments', () => {
   );
 
   // The facts of a file about the standard crates, each where rustc binds it.
+  // `#[no_implicit_prelude] mod name;` is a fact of the declaring file: the module file cannot know.
+  it.each([
+    ['#[no_implicit_prelude] mod m;', [{ name: 'm', noImplicitPrelude: true }]],
+    ['#[allow(unused)] #[no_implicit_prelude] mod m;', [{ name: 'm', noImplicitPrelude: true }]],
+    ['mod m;', [{ name: 'm' }]],
+  ])('records the module declarations of %s', (source, expected) => {
+    emitRustScopeCaptures(source + '\nfn f() { println!("{}", g()); }', 'src/lib.rs');
+    const mods = (collectRustCaptureSideChannel('src/lib.rs')?.mods ?? []).map((mod) => ({
+      name: mod.name,
+      ...(mod.noImplicitPrelude && { noImplicitPrelude: true }),
+    }));
+    expect(mods).toEqual(expected);
+  });
+
   it.each([
     ['extern crate other as core;', { externCrates: [{ name: 'other', alias: 'core' }] }],
     [
@@ -785,6 +819,7 @@ describe('the standard macro table', () => {
     if (name === 'write' || name === 'writeln') return `${path}!(sink, "{}", first())`;
     if (row.assertion === 'equal' || row.assertion === 'unequal') return `${path}!(first(), 1)`;
     if (row.arguments === 'first') return `${path}!(first(), _)`;
+    if (row.arguments === 'operands') return `${path}!("template", in(reg) first())`;
     const formatted = new Set(['print', 'println', 'eprint', 'eprintln', 'format', 'format_args']);
     const diverging = row.diverges === true;
     return formatted.has(name) || diverging ? `${path}!("{}", first())` : `${path}!(first())`;
@@ -837,6 +872,16 @@ describe('the standard macro table', () => {
     ['std::task::ready!(first());', ['first()']],
     ['core::pin::pin!(first());', ['first()']],
     ['std::pin::ready!(first());', []],
+    // The expressions of the operands of asm!, wherever they stand; the rest holds none.
+    [
+      'std::arch::asm!("{0} {1}", in(reg) first(), inout(reg) second() => *third(), x = in(reg) fourth(), const konst(), sym foo::bar, options(nomem), clobber_abi("C"));',
+      ['first()', 'fourth()', 'konst()', 'second()', 'third()'],
+    ],
+    ['core::arch::asm!("nop", out(reg) *place(1), lateout(reg) _);', ['place(1)']],
+    ['core::arch::asm!("nop", options(nomem), clobber_abi("C"));', []],
+    ['core::arch::global_asm!(".text", const konst(), sym foo);', ['konst()']],
+    ['core::arch::naked_asm!("ret", const konst());', ['konst()']],
+    ['std::arch::asm!("ud2", options(noreturn));', []],
   ])('reads the path in %s', (body, expected) => {
     expect(calls(body)).toEqual(expected);
   });

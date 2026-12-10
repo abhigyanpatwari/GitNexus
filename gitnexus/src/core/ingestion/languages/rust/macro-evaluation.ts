@@ -18,8 +18,9 @@ interface StandardFacts {
   /** The crates that export it: `std` re-exports what `core` and `alloc` do, and adds its own. */
   readonly crates: ReadonlySet<StandardCrate>;
   /** `all` evaluates each argument; `assertion` its operands (a message only on failure); `first`
-   * only the first (the rest is a pattern); `none` takes tokens or literals, no expression. */
-  readonly arguments: 'all' | 'assertion' | 'first' | 'none';
+   * only the first (the rest is a pattern); `operands` the expressions of the operands of an `asm!`
+   * (templates, directions and options are no expression); `none` takes tokens or literals. */
+  readonly arguments: 'all' | 'assertion' | 'first' | 'operands' | 'none';
   /** An assertion states the condition (`condition`) or compares two operands. */
   readonly assertion?: 'condition' | 'equal' | 'unequal';
   /** It ends the evaluation that reaches it: no later expression of the sequence runs. */
@@ -86,9 +87,9 @@ const FACTS: Readonly<Record<string, StandardFacts>> = {
   addr_of: { crates: STD_CORE, arguments: 'all', module: 'ptr' },
   addr_of_mut: { crates: STD_CORE, arguments: 'all', module: 'ptr' },
   offset_of: { crates: STD_CORE, arguments: 'none', module: 'mem' },
-  asm: { crates: STD_CORE, arguments: 'none', module: 'arch' },
-  global_asm: { crates: STD_CORE, arguments: 'none', module: 'arch' },
-  naked_asm: { crates: STD_CORE, arguments: 'none', module: 'arch' },
+  asm: { crates: STD_CORE, arguments: 'operands', module: 'arch' },
+  global_asm: { crates: STD_CORE, arguments: 'operands', module: 'arch' },
+  naked_asm: { crates: STD_CORE, arguments: 'operands', module: 'arch' },
   include: { crates: STD_CORE, arguments: 'none', items: true },
   thread_local: { crates: STD_ONLY, arguments: 'none', items: true },
 };
@@ -608,8 +609,9 @@ function statementInvocation(statement: SyntaxNode): SyntaxNode | undefined {
 }
 
 /** What the statements of the expansion bring into the block it stands in: an item they write, and
- * the macros they invoke that may (workspace macros, `include!`, `thread_local!`). A statement
- * inside a closure, an inner block or a nested body is a scope of its own, so none counts. */
+ * the macros they invoke, which `macroWritesItems` asks the invocation about (a name that is a
+ * standard macro here may be a caller's macro there). A statement inside a closure, an inner block
+ * or a nested body is a scope of its own, so none counts. */
 function statementItems(block: SyntaxNode): { items: boolean; invokes: string[] } {
   const invokes = new Set<string>();
   let items = false;
@@ -617,13 +619,8 @@ function statementItems(block: SyntaxNode): { items: boolean; invokes: string[] 
     items ||= ITEMS.has(statement.type);
     const call = statementInvocation(statement);
     if (!call) continue;
-    const path = rustMacroInput(call, true)?.path ?? '';
-    const standard = STANDARD_BY_NAME(path);
-    if (
-      !standard ||
-      (standard && 'standard' in standard && standardMacroFacts(standard.standard)?.items)
-    )
-      invokes.add(path);
+    // The macro the name binds is the one visible where the macro is invoked: a standard name too.
+    invokes.add(rustMacroInput(call, true)?.path ?? '');
   }
   return { items, invokes: [...invokes] };
 }
@@ -902,6 +899,7 @@ function evaluateInvocation(
 function argumentForm(standard: string | undefined): RustArgumentForm {
   const facts = standard === undefined ? undefined : standardMacroFacts(standard);
   if (facts?.arguments === 'first') return 'first';
+  if (facts?.arguments === 'operands') return 'operands';
   return facts?.array === true ? 'array' : 'list';
 }
 

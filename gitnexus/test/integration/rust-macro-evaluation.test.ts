@@ -101,6 +101,7 @@ describe('Rust macro argument evaluation', () => {
     // rustc: a block item is in scope in its own block only (main asserts 7).
     'block_item_inner',
     'block_item_other',
+    'block_standard_println_statement',
     // An item in a closure, an inner block, an `if` or a loop of the expansion is scoped to it.
     'block_nested_closure',
     'block_nested_block',
@@ -196,6 +197,19 @@ describe('Rust macro argument evaluation', () => {
   // an async block, a nested fn item, a closure in a block, a closure holding a
   // macro call and a move closure. rustc runs none of them (main asserts 0), and
   // no call inside lands on the block of the macro statement.
+  // The closure inside macro arguments is part of the tokens, not a function scope of the graph: no
+  // block gets the call inside its body as a callee, and the calls around it stay with the block.
+  // Re-run: `npx vitest run test/integration/rust-macro-evaluation.test.ts -t "closure of a macro argument"`.
+  it.each([
+    ['assert!(items.iter().all(|x| check_item(x)))', []],
+    ['vec![make_with(|| closure_body_call())]', ['Function:src/main.rs:make_with']],
+  ])(
+    'gives a block the callees around the closure of a macro argument only: %s',
+    (text, expected) => {
+      expect(calleesOfBlockWith(text)).toEqual(expected);
+    },
+  );
+
   it.each([
     ['forward!(spawn_unused(async { helper() }))', ['Function:src/main.rs:spawn_unused']],
     ['forward!({ fn inner() -> i32 { helper() } 0 })', []],
@@ -378,6 +392,8 @@ describe('Rust macro argument evaluation', () => {
     'block_item_after',
     'block_item_nested',
     'block_item_braces',
+    // rustc: the caller's println! writes `helper`, so the call is the local item's.
+    'block_shadowed_println_item',
     // The path names a module item whose arm drops its argument.
     'via_self_dropped',
     'via_super_export_dropped',
@@ -424,6 +440,9 @@ describe('Rust macro argument evaluation', () => {
     // The glob of a crate names its root: a `pub use` inside a module of the crate is that module's.
     'via_hidden_module_glob_format',
     'via_open_module_root_format',
+    // A restricted glob that an outer `pub use` publishes keeps its boundary.
+    'via_nest_outside_format',
+    'via_nest_in_outside_format',
   ])(
     '%s evaluates the source call to helper next to a glob import',
     async (caller) => {
@@ -446,6 +465,7 @@ describe('Rust macro argument evaluation', () => {
     'via_private_child_format',
     // The module's own glob reaches the importer of that module.
     'via_open_module_glob_format',
+    'via_nest_inside_format',
   ])(
     '%s leaves the call out next to a glob that reaches an unresolved glob',
     async (caller) => {
@@ -453,6 +473,12 @@ describe('Rust macro argument evaluation', () => {
     },
     60000,
   );
+
+  it('keeps the direct call next to the opaque nested macro', async () => {
+    expect(await calleesIn('globs', 'via_nest_crate_format')).toEqual([
+      'Function:src/main.rs:nest_crate.a.ci',
+    ]);
+  }, 60000);
 
   // rustc: a module called `std` at the crate root shadows the standard crate in the root module
   // (`std::m!`, `self::std::m!`) and is named by `crate::std::m!` and `super::std::m!` anywhere;
@@ -595,6 +621,9 @@ describe('Rust macro argument evaluation', () => {
     'via_prelude_star_format',
     'via_collections_star_format',
     'via_functions_format',
+    // A macro called like a standard one that ANOTHER module declares is not this glob's.
+    'via_empty_glob_format',
+    'via_empty_glob_println',
   ])(
     '%s evaluates the source call to helper next to a standard glob',
     async (caller) => {
@@ -639,6 +668,7 @@ describe('Rust macro argument evaluation', () => {
     'via_free_std',
     'via_sibling_std',
     'via_inner_attribute_std',
+    'via_file_std',
   ])(
     '%s evaluates the source call to helper where the module binds the standard crate',
     async (caller) => {
@@ -662,6 +692,9 @@ describe('Rust macro argument evaluation', () => {
     ['no-prelude-negative', 'inherited', []],
     ['no-prelude-negative', 'inside', []],
     ['no-prelude-negative', 'outside', ['Function:main.rs:helper']],
+    // A module file declared with the attribute, and the module file declared inside it.
+    ['no-prelude-negative', 'from_file', []],
+    ['no-prelude-negative', 'from_nested_file', []],
     ['no-prelude-root-negative', 'whole_crate', []],
   ])(
     'the bare std of %s (%s) is linked as the attribute allows',
@@ -689,9 +722,13 @@ describe('Rust macro argument evaluation', () => {
       : line.charAt(comment + 3);
   };
 
+  // A case that `main` never calls is only compiled: every case has to be run and counted there.
+  const standardMain = standardLines.slice(standardLines.findIndex((l) => l.startsWith('fn main')));
+  const mainIdentifiers = new Set(standardMain.join('\n').split(/[^A-Za-z0-9_]+/u));
   it.each(allCases.map((row) => [row.fn, row] as const))(
     '%s: the table agrees with the fixture on what rustc runs',
     (fn, row) => {
+      expect(mainIdentifiers.has(fn)).toBe(true);
       const stated = statedRuns(fn);
       expect(stated).toMatch(/^\d$/u);
       expect(stated !== '0').toBe(row.runs);

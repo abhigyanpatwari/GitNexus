@@ -86,8 +86,10 @@ export function rustMacroInput(
 
 /** How a macro's tokens are read as expressions: `list` is every comma-separated expression, `array`
  * the same with the array repeat syntax (`[x; n]`), `first` only the expression before the first
- * comma that follows a complete expression (the rest is a pattern and a guard). */
-export type RustArgumentForm = 'list' | 'array' | 'first';
+ * comma that follows a complete expression (the rest is a pattern and a guard), `operands` the
+ * expressions of the operands of an `asm!` (`in(reg) e`, `inout(reg) a => b`, `out(reg) place`,
+ * `const e`), where templates, directions, names and options are no expression. */
+export type RustArgumentForm = 'list' | 'array' | 'first' | 'operands';
 
 /** Parentheses give comma-separated fragments expression grammar, regardless
  * of the invocation delimiter. */
@@ -113,7 +115,70 @@ export function rustArgumentList(
   form: RustArgumentForm = 'list',
 ): SyntaxNode | undefined {
   if (form === 'first') return firstExpression(input)?.list;
+  if (form === 'operands') return operandExpressions(input);
   return parseArguments(input.tokens.slice(1, -1), form === 'array');
+}
+
+const OPERAND_DIRECTIONS = new Set(['in', 'out', 'lateout', 'inout', 'inlateout']);
+
+/** The ranges (offsets in the tokens) of the expressions of the operands of an `asm!`-like macro,
+ * read from the token tree's own children: a group between direct commas holds an operand unless it
+ * starts with a template string, a `sym` path or the options of the macro. */
+function operandRanges(tokens: SyntaxNode): [number, number][] {
+  const ranges: [number, number][] = [];
+  const children = tokens.children.slice(1, -1);
+  const origin = tokens.startIndex;
+  let group: SyntaxNode[] = [];
+  const flush = () => {
+    ranges.push(...operandOf(group, origin));
+    group = [];
+  };
+  for (const child of children) {
+    if (child.type === ',') flush();
+    else group.push(child);
+  }
+  flush();
+  return ranges;
+}
+
+function operandOf(group: SyntaxNode[], origin: number): [number, number][] {
+  let rest = group;
+  if (rest[1]?.type === '=') rest = rest.slice(2); // a named operand: `name = in(reg) e`
+  const [head, class_] = rest;
+  if (head?.type === 'const') rest = rest.slice(1);
+  else if (head && OPERAND_DIRECTIONS.has(head.text) && class_?.type === 'token_tree')
+    rest = rest.slice(2);
+  else return [];
+  const arrow = rest.findIndex((child) => child.type === '=>');
+  const parts = arrow < 0 ? [rest] : [rest.slice(0, arrow), rest.slice(arrow + 1)];
+  return parts.flatMap((part) =>
+    part.length === 0
+      ? []
+      : [
+          [part[0].startIndex - origin, part[part.length - 1].endIndex - origin] as [
+            number,
+            number,
+          ],
+        ],
+  );
+}
+
+/** The expressions of an asm-like macro, in the place they are written: everything else is blanks
+ * and a comma stands between two expressions. */
+function operandExpressions(input: RustMacroInput): SyntaxNode | undefined {
+  const root = parseMacroSource('m!' + input.tokens + ';');
+  const tokens = root.descendantsOfType('token_tree')[0];
+  if (root.hasError || !tokens) return undefined;
+  const ranges = operandRanges(tokens);
+  const text = Array.from(blank(input.tokens));
+  ranges.forEach(([start, end], i) => {
+    for (let at = start; at < end; at++) text[at] = input.tokens[at];
+    if (i > 0) text[start - 1] = ',';
+  });
+  text[0] = '(';
+  text[text.length - 1] = ')';
+  const parsed = parseMacroSource(text.join('') + ';');
+  return parsed.hasError ? undefined : (parsed.firstNamedChild?.firstNamedChild ?? undefined);
 }
 
 const blank = (text: string): string => text.replaceAll(/[^\n]/g, ' ');

@@ -12,3 +12,6 @@ mod inner_attribute {
 // Outside the attributed modules the bare `std` is the extern prelude's.
 mod sibling { pub fn outside() { std::println!("{}", crate::helper()); } }
 fn main() {}
+// A module file: the attribute on its declaration governs it and the modules it declares.
+#[no_implicit_prelude]
+mod filemod;

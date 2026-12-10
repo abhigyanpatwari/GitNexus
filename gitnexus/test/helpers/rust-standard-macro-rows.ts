@@ -24,6 +24,8 @@
  *   assertion  evaluates its operands, the message only when the assertion fails;
  *   first      evaluates the first, the rest is a pattern, a guard (evaluated when the pattern
  *              matches) and a message (evaluated on failure);
+ *   operands   evaluates the expressions of its operands (asm!); templates, directions and
+ *              options hold none;
  *   none       takes literals or tokens, so no call written in it is an argument.
  * `cases` are the functions of the fixture crate `std-macros` that hold `counted()` in an argument,
  * with whether rustc runs it (its `main` asserts the counts in the debug and in the release
@@ -46,7 +48,7 @@ const idle = (fn: string): StandardMacroCase => ({ fn, runs: false, linked: fals
 export interface StandardMacroRow {
   readonly name: string;
   readonly crates: readonly string[];
-  readonly arguments: 'all' | 'assertion' | 'first' | 'none';
+  readonly arguments: 'all' | 'assertion' | 'first' | 'operands' | 'none';
   readonly assertion?: 'condition' | 'equal' | 'unequal';
   readonly diverges?: true;
   readonly items?: true;
@@ -344,31 +346,27 @@ export const STANDARD_MACRO_ROWS: readonly StandardMacroRow[] = [
     module: 'mem',
     ...NO_CALL('cannot find type `c` in this scope'),
   },
+  // The operands of asm! are expressions: `in(reg) e`, `inout(reg) a => b` and the place of
+  // `out(reg) place` are evaluated (rustc runs a call in each); a `const` operand is evaluated at
+  // compile time. Templates, directions, names and options hold no expression.
   {
     name: 'asm',
     crates: ['std', 'core'],
-    arguments: 'none',
+    arguments: 'operands',
     module: 'arch',
-    cases: [
-      {
-        fn: 'm_asm',
-        runs: true,
-        linked: false,
-        why: 'the operands are written `in(reg) expr`, not as a list of expressions, which the index does not read',
-      },
-    ],
+    cases: [ran('m_asm'), ran('m_asm_named'), ran('m_asm_inout'), ran('m_asm_out')],
   },
   {
     name: 'global_asm',
     crates: ['std', 'core'],
-    arguments: 'none',
+    arguments: 'operands',
     module: 'arch',
     ...NO_CALL('cannot call non-const function in constants'),
   },
   {
     name: 'naked_asm',
     crates: ['std', 'core'],
-    arguments: 'none',
+    arguments: 'operands',
     module: 'arch',
     ...NO_CALL('cannot call non-const function in constants'),
   },

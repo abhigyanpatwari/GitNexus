@@ -13,6 +13,8 @@ struct Slot { value: i32 }
 static SLOT: Slot = Slot { value: 1 };
 static mut SLOT_MUT: Slot = Slot { value: 2 };
 fn pointer_of(_: i32) -> *const Slot { &SLOT }
+fn slot_of(_: i32) -> *mut usize { core::ptr::addr_of_mut!(SLOT_USIZE) }
+static mut SLOT_USIZE: usize = 0;
 fn pointer_mut_of(_: i32) -> *mut Slot { core::ptr::addr_of_mut!(SLOT_MUT) }
 fn runs(f: fn()) -> usize { let before = RUNS.load(Ordering::SeqCst); f(); RUNS.load(Ordering::SeqCst) - before }
 fn runs_panicking(f: fn()) -> usize {
@@ -63,6 +65,9 @@ fn m_debug_assert_matches() { std::debug_assert_matches!(counted(), 7); } // 1 o
 fn m_addr_of() { let _ = unsafe { core::ptr::addr_of!((*pointer_of(counted())).value) }; } // 1
 fn m_addr_of_mut() { let _ = unsafe { core::ptr::addr_of_mut!((*pointer_mut_of(counted())).value) }; } // 1
 fn m_asm() { unsafe { core::arch::asm!("/* {0} */", in(reg) counted() as usize); } } // 1
+fn m_asm_named() { unsafe { core::arch::asm!("/* {x} */", x = in(reg) counted() as usize); } } // 1
+fn m_asm_inout() { unsafe { core::arch::asm!("/* {0} */", inout(reg) counted() as usize => _); } } // 1
+fn m_asm_out() { unsafe { core::arch::asm!("/* {0} */", out(reg) *slot_of(counted())); } } // 1
 fn m_cfg_select() { std::cfg_select! { unix => { counted(); } _ => { counted(); } } } // 1
 fn m_stringify() -> &'static str { stringify!(counted()) } // 0
 fn m_thread_local() { thread_local! { static LOCAL: Cell<i32> = Cell::new(counted()); } } // 0: lazy
@@ -89,6 +94,9 @@ fn main() {
     assert_eq!([runs(m_assert), runs(m_assert_message), runs(m_assert_eq), runs(m_assert_ne)], [1, 0, 1, 1]);
     assert_eq!([runs(m_debug_assert), runs(m_debug_assert_message), runs(m_debug_assert_eq), runs(m_debug_assert_ne)], [debug, 0, debug, debug]);
     assert_eq!([runs(|| { m_matches(); }), runs(|| { m_matches_guard(); }), runs(|| { m_matches_guard_skipped(); })], [1, 1, 0]);
+    assert_eq!([runs(m_assert_matches), runs(m_assert_matches_guard), runs(m_assert_matches_message)], [1, 1, 0]);
+    assert_eq!(runs(m_debug_assert_matches), debug);
+    assert_eq!([runs(m_addr_of), runs(m_addr_of_mut), runs(m_asm), runs(m_asm_named), runs(m_asm_inout), runs(m_asm_out), runs(m_cfg_select)], [1; 7]);
     assert_eq!(runs(|| { m_stringify(); }), 0);
     assert_eq!([runs(m_thread_local), runs(m_thread_local_used)], [0, 1]);
     m_literals();

@@ -246,6 +246,9 @@ export interface RustMacroFacts {
     readonly line: number;
     readonly column?: number;
     readonly macroUse: boolean;
+    /** `#[no_implicit_prelude] mod name;`: the module file it names, and the files it declares in
+     * turn, see no extern prelude. */
+    readonly noImplicitPrelude?: boolean;
   }[];
 }
 
@@ -253,7 +256,7 @@ const macroFactsByFile = new Map<string, RustMacroFacts>();
 
 function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
   const macros: { name: string; line: number; exported: boolean }[] = [];
-  const mods: { name: string; line: number; column: number; macroUse: boolean }[] = [];
+  const mods: RustMacroFacts['mods'][number][] = [];
   for (const node of root.namedChildren) {
     const name = node.childForFieldName('name')?.text;
     if (name === undefined) continue;
@@ -266,6 +269,7 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
         line,
         column: node.startPosition.column,
         macroUse: hasAttribute(node, 'macro_use'),
+        ...(hasAttribute(node, 'no_implicit_prelude') && { noImplicitPrelude: true }),
       });
     }
   }

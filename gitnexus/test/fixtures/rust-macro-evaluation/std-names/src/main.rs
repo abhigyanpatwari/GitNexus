@@ -26,7 +26,20 @@ mod star_next_to_functions {
     pub fn via_functions_format() -> String { let _ = unrelated(); format!("{}", crate::helper()) } // "7"
 }
 
+// A module that declares a macro called like a standard one does not make a glob of ANOTHER module
+// uncertain: the glob exports what the module it names has, here nothing of that name.
+mod defines_println { macro_rules! println { ($($tokens:tt)*) => { () } } pub fn x() { println!("{}", 1); } }
+mod empty { pub fn nothing() {} }
+mod star_empty {
+    use crate::empty::*;
+    pub fn via_empty_glob_format() -> String { nothing(); format!("{}", crate::helper()) } // "7"
+    pub fn via_empty_glob_println() { println!("{}", crate::helper()); } // 1 run
+}
+
 fn main() {
+    defines_println::x();
+    star_empty::via_empty_glob_println();
+    assert_eq!(star_empty::via_empty_glob_format(), "7");
     assert_eq!(star_next_to_functions::via_functions_format(), "7");
     assert_eq!(functions::format() + functions::vec() + functions::dbg, 6);
     declares_std::declared();

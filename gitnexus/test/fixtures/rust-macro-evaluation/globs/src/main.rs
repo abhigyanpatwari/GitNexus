@@ -137,7 +137,35 @@ mod open_module_glob {
     pub fn via_open_module_glob_format() -> String { format!("{}", crate::helper()) } // "7", not linked: the module's own glob
 }
 
+// A restricted glob that an outer `pub use` publishes keeps its own boundary: names a module imports
+// by `pub(super) use ext::*;` and re-exports are seen inside that module and not outside it.
+mod nest {
+    pub mod a { pub(super) use globs_ext::*; pub fn ai() {} }
+    pub use self::a::*;
+    pub mod user { use super::*; pub fn via_nest_inside_format() -> String { format!("{}", crate::helper()) } } // "7", not linked
+}
+mod via_nest { use crate::nest::*; pub fn via_nest_outside_format() -> String { ai(); format!("{}", crate::helper()) } } // "7"
+mod nest_in {
+    pub mod a { pub(in crate::nest_in) use globs_ext::*; pub fn bi() {} }
+    pub use self::a::*;
+}
+mod via_nest_in { use crate::nest_in::*; pub fn via_nest_in_outside_format() -> String { bi(); format!("{}", crate::helper()) } } // "7"
+mod nest_crate {
+    pub mod a { pub(crate) use globs_ext::*; pub fn ci() {} }
+    pub use self::a::*;
+}
+mod via_nest_crate { use crate::nest_crate::*; pub fn via_nest_crate_format() -> String { ci(); format!("{}", crate::helper()) } } // "7", not linked: the crate sees it
+
 fn main() {
+    assert_eq!(
+        [
+            nest::user::via_nest_inside_format(),
+            via_nest::via_nest_outside_format(),
+            via_nest_in::via_nest_in_outside_format(),
+            via_nest_crate::via_nest_crate_format(),
+        ],
+        ["7"; 4]
+    );
     assert_eq!(
         [
             hidden_module_glob::via_hidden_module_glob_format(),

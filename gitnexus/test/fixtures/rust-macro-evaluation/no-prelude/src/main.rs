@@ -55,6 +55,10 @@ mod inner_attribute {
     }
 }
 
+// A module file under the attribute binds the crate itself; main calls it.
+#[no_implicit_prelude]
+mod via_file;
+
 fn main() {
     assert_eq!(
         [
@@ -67,7 +71,8 @@ fn main() {
             via_free_std(),
             sibling::via_sibling_std(),
             inner_attribute::child::via_inner_attribute_std(),
+            via_file::via_file_std(),
         ],
-        ["7"; 9]
+        ["7"; 10]
     );
 }

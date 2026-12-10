@@ -33,6 +33,7 @@ import {
 } from './macro-evaluation.js';
 import {
   rustGlobIsOpaque,
+  rustLayoutChildFile,
   rustLayoutCrateRootOf,
   rustMacroFactsOf,
   type RustGlobExports,
@@ -104,12 +105,13 @@ interface MacroLookup {
   readonly exportable: ExportableNames;
 }
 
-/** What a glob of an indexed module can export: the names the workspace declares or imports,
- * and anything at all when the glob, or a module it republishes by glob (`pub use m::*`, as far
- * as the import can see), has a glob that did not resolve. */
+/** What a glob can export: what the modules it reaches declare or import, and anything at all when
+ * the glob, or a module it republishes by glob (`pub use m::*`, as far as the module that wrote
+ * each glob can see), has a glob that did not resolve. */
 interface ExportableNames {
-  readonly names: ReadonlySet<string>;
-  readonly opaque: (glob: ParsedImport) => boolean;
+  /** The glob may export an item called `name` (or anything at all, without a name): it did not
+   * resolve, or a module it reaches republishes one that did not, declares or imports the name. */
+  readonly exports: (glob: ParsedImport, name?: string) => boolean;
   /** The glob names a standard crate (`use std::*`, `use core::prelude::v1::*`) and the module that
    * writes it declares or imports no name of that crate, so it exports standard items only. */
   readonly standard: (glob: ParsedImport) => boolean;
@@ -150,23 +152,19 @@ const STD_GLOB = /^(?:::)?(std|core|alloc)(?:::|$)/u;
  * Whether a glob among `imports` may export an item called `name`, which would shadow the
  * standard macro (or the `std` crate) of that name or make it ambiguous (rustc E0659). A glob
  * of a module under `std` exports only standard items. Any other glob is harmless when it
- * resolved to indexed source and no definition or import in the workspace carries the name,
- * since an indexed module can export only what the workspace declares or imports. A glob
- * that did not resolve (an external crate) may export anything, and so may a glob of a module
- * that republishes one by glob: that is a property of this glob (`ExportableNames.opaque`), so
- * an unresolved glob elsewhere in the workspace does not make the others opaque.
+ * resolved to indexed source and none of the modules it reaches (itself or through the globs it
+ * republishes) declares or imports the name. A glob that did not resolve (an external crate) may
+ * export anything, and so may a glob of a module that republishes one by glob: that is a property
+ * of this glob (`ExportableNames.exports`), so a name or an unresolved glob elsewhere in the
+ * workspace does not make the others uncertain.
  */
 function globsMayExport(
   name: string,
   imports: ParsedFile['parsedImports'],
   context: Pick<MacroLookup, 'exportable'>,
 ): boolean {
-  const { names, opaque, standard } = context.exportable;
-  return imports.some((imp) => {
-    if (imp.kind !== 'wildcard') return false;
-    if (standard(imp)) return false;
-    return names.has(name) || opaque(imp);
-  });
+  const { exports, standard } = context.exportable;
+  return imports.some((imp) => imp.kind === 'wildcard' && !standard(imp) && exports(imp, name));
 }
 
 const STD_CRATE_PATH = /^::(?:std|core|alloc)::/u;
@@ -382,31 +380,6 @@ interface ResolutionEnv {
   readonly exportable: ExportableNames;
 }
 
-// The definitions whose names a glob can bring in under a macro or a crate name: a function, a
-// constant or a field of that name lives in another namespace and shadows no macro.
-const NAMESPACE_SHARING_DEFS = new Set([
-  'Macro',
-  'Namespace',
-  'Struct',
-  'Enum',
-  'Trait',
-  'TypeAlias',
-  'Union',
-  'Class',
-  'Interface',
-]);
-
-function declaredNames(files: readonly ParsedFile[]): Set<string> {
-  const names = new Set<string>();
-  for (const file of files) {
-    for (const def of file.localDefs)
-      if (NAMESPACE_SHARING_DEFS.has(def.type))
-        names.add(def.qualifiedName?.split('.').pop() ?? '');
-    for (const imp of file.parsedImports) if ('localName' in imp) names.add(imp.localName);
-  }
-  return names;
-}
-
 /** A glob that did not resolve exports anything. One that did exports what its module declares
  * and what the globs it republishes export, so `opaque` follows those (and reads a cycle once). */
 function exportableNamesOf(
@@ -414,7 +387,6 @@ function exportableNamesOf(
   indexes: ScopeResolutionIndexes,
   context: ImportResolutionWorkspace,
 ): ExportableNames {
-  const names = declaredNames(files);
   const hosts = new Map<ParsedImport, ParsedFile>();
   for (const file of files)
     for (const imp of file.parsedImports) if (imp.kind === 'wildcard') hosts.set(imp, file);
@@ -436,16 +408,19 @@ function exportableNamesOf(
     const target = resolvedTargetAt(glob.declaredAtScope, glob.atRange, { indexes });
     return target === undefined ? 'opaque' : { target };
   };
-  const known = new Map<ParsedImport, boolean>();
-  const opaque = (glob: ParsedImport): boolean => {
-    let result = known.get(glob);
+  const known = new Map<ParsedImport, Map<string, boolean>>();
+  const exports = (glob: ParsedImport, name = ''): boolean => {
+    const byName = known.get(glob) ?? new Map<string, boolean>();
+    known.set(glob, byName);
+    let result = byName.get(name);
     if (result === undefined) {
-      result = rustGlobIsOpaque(glob, hosts.get(glob)?.filePath ?? '', context, classify);
-      known.set(glob, result);
+      const host = hosts.get(glob)?.filePath ?? '';
+      result = rustGlobIsOpaque(glob, host, context, classify, name === '' ? undefined : name);
+      byName.set(name, result);
     }
     return result;
   };
-  return { names, opaque, standard };
+  return { exports, standard };
 }
 
 function indexMacros(files: readonly ParsedFile[]) {
@@ -520,7 +495,7 @@ function externItemReaches(
   return item.scope ? withinRange(site.atRange, item.scope) : siteModule === file.moduleScope;
 }
 
-function withinRange(at: ReferenceSite['atRange'], range: RustSourceRange): boolean {
+function withinRange(at: { startLine: number; startCol: number }, range: RustSourceRange): boolean {
   const [startLine, startCol, endLine, endCol] = range;
   const after = at.startLine - startLine || at.startCol - startCol;
   const before = at.startLine - endLine || at.startCol - endCol;
@@ -533,17 +508,55 @@ const importsCrate = (imp: ParsedImport, crate: StandardCrate): boolean =>
   imp.importedName === crate &&
   imp.targetRaw.replace(/^::/u, '') === crate;
 
+/** The module files that carry no extern prelude: a declaration `#[no_implicit_prelude] mod name;`
+ * names them, or the module that declares them has none (a module inherits the attribute from the
+ * module it is declared in: the parent file's own top-level attribute, a module of the parent file
+ * that has it and holds the declaration, or the parent file's own declaration in turn). */
+function noPreludeModuleFiles(
+  files: readonly ParsedFile[],
+  paths: ReadonlySet<string>,
+): (file: ParsedFile) => boolean {
+  const context = { parsedFiles: files };
+  const declarations = new Map<string, { parent: string; attributed: boolean }>();
+  for (const parent of files) {
+    const facts = rustMacroFactsOf(parent);
+    for (const mod of facts.mods) {
+      const child = rustLayoutChildFile(parent.filePath, mod.name, context, paths);
+      if (child === null) continue;
+      const at = { startLine: mod.line, startCol: mod.column ?? 0 };
+      const attributed =
+        mod.noImplicitPrelude === true ||
+        facts.noImplicitPrelude === true ||
+        (facts.noImplicitPreludeScopes ?? []).some((range) => withinRange(at, range));
+      declarations.set(child, { parent: parent.filePath, attributed });
+    }
+  }
+  return (file) => {
+    const seen = new Set<string>();
+    for (let at = file.filePath; ; ) {
+      const next = declarations.get(at);
+      if (!next || seen.has(at)) return false;
+      if (next.attributed) return true;
+      seen.add(at);
+      at = next.parent;
+    }
+  };
+}
+
 /** What a crate declares about its standard crates at its root: the names an `extern crate other as
  * std;` rebinds in the extern prelude, and the attributes that remove the crates from it. */
 interface CrateStandard {
   readonly rebound: ReadonlySet<string>;
   readonly noImplicitPrelude: boolean;
   readonly noStd: boolean;
+  /** The file is a module that `#[no_implicit_prelude] mod name;` (or an enclosing one) declares. */
+  readonly inheritsNoPrelude: boolean;
 }
 
-function crateStandard(root: ParsedFile | undefined): CrateStandard {
+function crateStandard(root: ParsedFile | undefined, inheritsNoPrelude: boolean): CrateStandard {
   const facts = root ? rustMacroFactsOf(root) : undefined;
   return {
+    inheritsNoPrelude,
     rebound: new Set(
       (facts?.externCrates ?? [])
         .filter((item) => !item.scope && item.alias !== undefined && item.alias !== item.name)
@@ -580,6 +593,7 @@ function resolveFileMacroArguments(
   const externPrelude = (site: ReferenceSite, crate: StandardCrate) =>
     stdCrate(crate) &&
     !standard.noImplicitPrelude &&
+    !standard.inheritsNoPrelude &&
     !facts.noImplicitPrelude &&
     !(facts.noImplicitPreludeScopes ?? []).some((range) => withinRange(site.atRange, range)) &&
     !(crate === 'std' && standard.noStd);
@@ -683,6 +697,7 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
     files.filter((file) => rustMacroFactsOf(file).uncertainPrelude).map(crateOf),
   );
   const filesByPath = new Map(files.map((file) => [file.filePath, file]));
+  const declaredWithoutPrelude = noPreludeModuleFiles(files, paths);
   const unexpandedCrates = new Set(
     files.filter((file) => rustMacroFactsOf(file).unexpandedItems).map(crateOf),
   );
@@ -717,7 +732,10 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
       file,
       {
         implicitPrelude: outside(opaqueCrates),
-        standard: crateStandard(filesByPath.get(crateOf(file) ?? file.filePath)),
+        standard: crateStandard(
+          filesByPath.get(crateOf(file) ?? file.filePath),
+          declaredWithoutPrelude(file),
+        ),
       },
       env,
     );

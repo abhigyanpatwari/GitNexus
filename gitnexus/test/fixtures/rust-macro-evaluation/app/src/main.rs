@@ -135,6 +135,13 @@ fn guard_field_renamed() { let p = GuardPoint { gx: || false }; let _ = matches!
 fn guard_field_shorthand() { let p = GuardPoint { gx: || false }; let _ = matches!(p, GuardPoint { gx } if gx()); } // 0
 fn guard_binding() { let _ = matches!(Some(|| false), Some(guard_name) if guard_name()); } // 0
 fn guard_at_binding() { let _ = matches!(|| false, guard_name @ _ if guard_name()); } // 0
+// The closure of a macro argument is no scope of the graph (the tokens are not parsed as one), so the
+// calls inside its body join no block: only the calls around it do (main asserts the counts).
+fn check_item(_: &i32) -> bool { counted() > 0 }
+fn make_with<F: Fn() -> i32>(f: F) -> i32 { let _ = f; 0 }
+fn closure_body_call() -> i32 { counted() }
+fn closure_all_in_assert() { let items = [1]; assert!(items.iter().all(|x| check_item(x))); } // 1: `all` calls the closure
+fn closure_in_vec() { let _ = vec![make_with(|| closure_body_call())]; } // 0: `make_with` never calls it
 fn consume_range<T>(_: T) -> i32 { 1 }
 fn via_matches_range() -> bool { matches!(consume_range(..), 1) }
 fn via_assert_range() { assert!(consume_range(..) == 1); }
@@ -408,6 +415,15 @@ fn block_nested_closure() -> i32 { nest_closure!(helper); forward!(helper()) } /
 fn block_nested_block() -> i32 { nest_block!(helper); forward!(helper()) } // 7
 fn block_nested_if() -> i32 { nest_if!(helper); forward!(helper()) } // 7
 fn block_nested_loop() -> i32 { nest_loop!(helper); forward!(helper()) } // 7
+// A statement of a transcriber written with a standard name binds the macro visible where the macro
+// is invoked: a `println!` of the caller that writes an item makes `helper` the block's (main asserts).
+macro_rules! noisy { () => { println!("{}", 0); } }
+fn block_shadowed_println_item() -> i32 {
+    macro_rules! println { ($f:expr, $e:expr) => { fn helper() -> i32 { 100 } } }
+    noisy!();
+    forward!(helper())
+} // 100
+fn block_standard_println_statement() -> i32 { noisy!(); forward!(helper()) } // 7: the standard println! writes no item
 fn block_item_inner() -> i32 { { make_fn!(helper); } forward!(helper()) } // 7
 fn block_item_other() -> i32 { forward!(helper()) } // 7
 // A call in a macro argument names what the same call written outside the macro names. A statement
@@ -503,11 +519,14 @@ fn main() {
     assert!(std::panic::catch_unwind(via_real_panic).is_err());
     assert_eq!([shadowed_panic::via_shadowed(), imported_panic::via_imported(), via_block_panic()], [8; 3]);
     assert_eq!([block_item_before(), block_item_after(), block_item_nested(), block_item_braces()], [100; 4]);
+    assert_eq!([block_shadowed_println_item()], [100]);
+    assert_eq!([block_standard_println_statement()], [7]);
     assert_eq!([block_item_inner(), block_item_other(), block_nested_closure(), block_nested_block(), block_nested_if(), block_nested_loop()], [7; 6]);
     assert_eq!([runs(label_shadow_loop), runs(label_shadow_block), runs(label_shadow_loop_block), runs(label_shadow_unlabeled)], [0; 4]);
     assert_eq!([runs(label_outer_from_inner), runs(label_outer_block_from_inner)], [1; 2]);
     assert_eq!([runs(guard_path_segment), runs(guard_field_renamed)], [1; 2]);
     assert_eq!([runs(guard_field_shorthand), runs(guard_binding), runs(guard_at_binding)], [0; 3]);
+    assert_eq!([runs(closure_all_in_assert), runs(closure_in_vec)], [1, 0]);
     assert!(via_matches_range()); via_assert_range(); assert_eq!(via_vec_range(), [1]);
     assert_eq!([block_stmt_println(), block_stmt_assert(), block_stmt_debug_assert(), block_stmt_dbg(), block_stmt_vec(), block_stmt_unresolved()], [42; 6]);
     assert_eq!([runs(transcriber_or_break), runs(transcriber_continue), runs(transcriber_loop_break)], [1, 2, 1]);
