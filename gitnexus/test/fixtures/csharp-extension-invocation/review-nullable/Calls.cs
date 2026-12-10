@@ -9,8 +9,10 @@ public static class Calls {
     public static string Boxed(Ticket t, Count value) => t.Box(value);
     public static string Root(Ticket t, object value) => t.Box(value);
     public static string Null(Ticket t) => t.Box(null);
+    public static string NullableReference(Ticket t, Label? value) => t.Box(value);
+    public static string NullableValue(Ticket t, Count? value) => t.Box(value);
     public static void Main() {
         var t = new Ticket(); var v = new Label();
-        System.Console.WriteLine(string.Join(" ", Record(t), RecordClass(t), NullableStruct(t), Reference(t, v), Interface(t, v), Boxed(t, new Count()), Root(t, v), Null(t)));
+        System.Console.WriteLine(string.Join(" ", Record(t), RecordClass(t), NullableStruct(t), Reference(t, v), Interface(t, v), Boxed(t, new Count()), Root(t, v), Null(t), NullableReference(t, v), NullableValue(t, null)));
     }
 }

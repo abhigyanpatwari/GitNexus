@@ -158,7 +158,13 @@ function objectFit(actual: SymbolDefinition | undefined, scopes: ScopeResolution
 
 function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit {
   const actual = findClassBindingInScope(ctx.caller, arg.type, ctx.scopes);
-  if (type === 'object' || type === 'object?') return objectFit(actual, ctx.scopes);
+  // Any non-ref-like type converts to object, and a trailing `?` is an annotation
+  // on a reference type or Nullable<T> boxing on a value type.
+  if (type === 'object' || type === 'object?')
+    return objectFit(
+      actual ?? findClassBindingInScope(ctx.caller, arg.type.replace(/\?$/u, ''), ctx.scopes),
+      ctx.scopes,
+    );
   const target = findClassBindingInScope(ctx.declaration, type.replace(/\?$/u, ''), ctx.scopes);
   if (!target) return 'unknown';
   if (arg.type === 'null') return nullFit(target, ctx.scopes);
