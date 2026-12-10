@@ -1025,11 +1025,22 @@ try await run()
         'catchPayload',
         'closureOther',
         'tupleLetOther',
+        'enumSameName',
+        'enumNested',
+        'enumExtension',
+        'enumFirst',
+        'enumIndirect',
+        'enumSeveral',
         'parenArray',
         'tupleDecl',
       ].map((source) => shadowedSourceRow(source, [GUEST_MARKER])),
       // The expression is the parameter itself, so the element type is right.
-      ...['forSame', 'ifLetSame', 'closureSame'].map((source) =>
+      // A local is not in scope in its own initializer or before its declaration.
+      ...['initSeesParameter', 'beforeDeclaration', 'ifLetBodyAndAfter'].map((source) =>
+        shadowedSourceRow(source, [GUEST_MARKER, ITEM_MARKER]),
+      ),
+      shadowedSourceRow('varShadow', [GUEST_MARKER]),
+      ...['forSame', 'ifLetSame', 'closureSame', 'enumSecond'].map((source) =>
         shadowedSourceRow(source, [ITEM_MARKER]),
       ),
       // swiftc binds `Guest` here too (`Item` for `clauses`, `clausesGuard`). The
@@ -1046,6 +1057,9 @@ try await run()
         'tupleLetCall',
         'clauses',
         'clausesGuard',
+        // `Wrapper.inside` reads a nested `Inner` that a top-level `Inner` also names:
+        // swiftc runs `Address.marker`; two enums of that name leave the payload unknown.
+        'inside',
         'opaqueType',
         'existentialType',
         'genericOptional',

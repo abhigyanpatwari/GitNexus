@@ -177,7 +177,11 @@ interface BindingScope {
  * annotated local declared before `owner`. Anything else is unknown. */
 function writtenTypeOf(name: string, owner: SyntaxNode, scope: BindingScope): string | undefined {
   const shadow = shadowOf(owner, scope.body, name);
-  if (!shadow) return scope.parameters.find((p) => p.name === name)?.type ?? undefined;
+  if (!shadow) {
+    // The written spelling keeps a qualifier (`Holder.K`) that `type` has dropped.
+    const parameter = scope.parameters.find((p) => p.name === name);
+    return parameter?.rawType ?? parameter?.type ?? undefined;
+  }
   if (shadow.type !== 'property_declaration' || shadow.endIndex > owner.startIndex)
     return undefined;
   if (shadow.childForFieldName('name')?.childForFieldName('bound_identifier')?.text !== name) {

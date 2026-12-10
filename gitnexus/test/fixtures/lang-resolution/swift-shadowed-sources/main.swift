@@ -3,6 +3,9 @@
 // `marker()` below runs `Guest.marker` except `forSame`, `ifLetSame` and
 // `closureSame`, which iterate the parameter itself, and `clauses` and
 // `clausesGuard`, whose earlier clause rebinds `groups`: those run `Item.marker`.
+// `initSeesParameter`, `beforeDeclaration` and `ifLetBodyAndAfter` run both; `varShadow` runs
+// `Guest.marker`. The enum functions run `Guest.marker`, except `enumSecond` (`Item.marker`) and
+// `Wrapper.inside` (`Address.marker`).
 struct Item { func marker() { print("Item") } }
 struct Guest { func marker() { print("Guest") } }
 struct Holder { var items: [Guest] = [Guest()] }
@@ -39,6 +42,34 @@ func tupleLetCall(_ items: [Item]) { let (items, _) = (Guest(), 1); items.marker
 func clauses(_ groups: [Guest], _ items: [Item], _ pools: [[Item]]) { if let groups = pools.first, let items = groups.first { items.marker() } }
 func clausesGuard(_ groups: [Guest], _ items: [Item], _ pools: [[Item]]) { guard let groups = pools.first, let items = groups.first else { return }; items.marker() }
 
+// A local is not in scope inside its own initializer: the parameter is read there and
+// before the declaration, the local after it. Each of these runs both markers.
+func initSeesParameter(_ items: [Item], _ guests: [Guest]) { let items: [Guest] = { items[0].marker(); return guests }(); items[0].marker() }
+func beforeDeclaration(_ items: [Item], _ guests: [Guest]) { items[0].marker(); let items = guests; items[0].marker() }
+func ifLetBodyAndAfter(_ items: [Item], _ guests: [Guest]) { if let items = guests.first { items.marker() }; items[0].marker() }
+func varShadow(_ items: [Item], _ guests: [Guest]) { var items = guests; items[0].marker(); items.removeAll() }
+
+// Enum payloads: the subject's own enum decides the payload type, never another
+// enum that has a case of the same name.
+struct Address { func marker() { print("Address") } }
+struct Wrapper {
+    enum Inner { case wrapped(Address) }
+    enum Kind { case w(Guest) }
+    func inside(_ items: [Item], _ e: Inner) { switch e { case .wrapped(let items): items.marker() } }
+}
+extension Wrapper { enum Extra { case w(Guest) } }
+enum Inner { case wrapped(Guest) }
+enum Pair { case pair(first: Guest, second: Item) }
+enum Tree { indirect case node(Guest) }
+enum Several { case none1, some1(Guest) }
+func enumSameName(_ items: [Item], _ e: Inner) { switch e { case .wrapped(let items): items.marker() } }
+func enumNested(_ items: [Item], _ k: Wrapper.Kind) { switch k { case .w(let items): items.marker() } }
+func enumExtension(_ items: [Item], _ x: Wrapper.Extra) { switch x { case .w(let items): items.marker() } }
+func enumFirst(_ items: [Item], _ p: Pair) { switch p { case .pair(let items, _): items.marker() } }
+func enumSecond(_ items: [Item], _ p: Pair) { switch p { case .pair(_, let items): items.marker() } }
+func enumIndirect(_ items: [Item], _ t: Tree) { switch t { case .node(let items): items.marker() } }
+func enumSeveral(_ items: [Item], _ s: Several) { switch s { case .some1(let items): items.marker() default: break } }
+
 // Annotation shapes the scope query does not type (thread: tuple, function,
 // opaque, existential, dictionary sugar, parenthesised array).
 func parenArray(_ items: [Item], _ guests: [Guest]) { let items: ([Guest]) = guests; items[0].marker() }
@@ -62,3 +93,7 @@ tupleLetOther([], (Guest(), 1)); tupleLetCall([]); clauses([], [], [[Item()]]); 
 parenArray([], [Guest()]); tupleDecl([]); dictSugar([]); tupleType([], (Guest(), 1)); functionType([], { Guest() })
 opaqueType([], Guest()); existentialType([], Guest())
 genericArray([], [Guest()]); genericDictionary([], ["a": Guest()]); genericOptional([], Guest())
+enumSameName([], .wrapped(Guest())); enumNested([], .w(Guest())); enumExtension([], .w(Guest()))
+enumFirst([], .pair(first: Guest(), second: Item())); enumSecond([], .pair(first: Guest(), second: Item()))
+enumIndirect([], .node(Guest())); enumSeveral([], .some1(Guest())); Wrapper().inside([], .wrapped(Address()))
+initSeesParameter([Item()], [Guest()]); beforeDeclaration([Item()], [Guest()]); ifLetBodyAndAfter([Item()], [Guest()]); varShadow([], [Guest()])

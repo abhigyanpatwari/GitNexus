@@ -66,18 +66,69 @@ function unparenthesize(type: string): string {
   return parts?.length === 1 ? unparenthesize(parts[0]) : type.trim();
 }
 
-function enumPayload(root: SyntaxNode, enumType: string, caseName: string): string[] | undefined {
-  const qualified = unwrapOptional(enumType);
-  const name = qualified.slice(qualified.lastIndexOf('.') + 1);
-  for (const declaration of root.descendantsOfType('class_declaration')) {
-    if (declaration.childForFieldName('name')?.text !== name) continue;
-    for (const entry of declaration.descendantsOfType('enum_entry')) {
-      if (entry.childForFieldName('name')?.text !== caseName) continue;
-      const payload = entry.childForFieldName('data_contents');
-      return payload?.namedChildren
-        .filter((c) => c.type !== 'simple_identifier')
-        .map((c) => c.text);
+/** A written qualifier can name a nominal owner, including a qualified extension.
+ * Any remaining lexical scope must enclose the use of the enum. */
+function reachableFrom(declaration: SyntaxNode, site: SyntaxNode, qualifier: string): boolean {
+  for (let parent = declaration.parent; parent; parent = parent.parent) {
+    if (parent.type === 'class_declaration' && qualifier) {
+      const owner = parent.childForFieldName('name')?.text;
+      if (!owner || !`.${qualifier}`.endsWith(`.${owner}`)) return false;
+      qualifier = qualifier.slice(0, -(owner.length + 1));
+    } else if (
+      (parent.type === 'class_declaration' || parent.type === 'statements') &&
+      !contains(parent, site)
+    ) {
+      return false;
     }
+  }
+  return qualifier === '';
+}
+
+/** The one enum the written type `enumType` names where `site` reads it: it must match a
+ * single enum declaration in the file, by name and by any written qualifier, and an
+ * unqualified name must be reachable from `site`. Several enums of that name, or none,
+ * name no enum. */
+function enumDeclared(
+  root: SyntaxNode,
+  enumType: string,
+  site: SyntaxNode,
+): SyntaxNode | undefined {
+  const written = unwrapOptional(enumType).split('.');
+  const name = written.at(-1);
+  const qualifier = written.slice(0, -1).join('.');
+  const matches = root
+    .descendantsOfType('class_declaration')
+    .filter(
+      (declaration) =>
+        declaration.childForFieldName('declaration_kind')?.type === 'enum' &&
+        declaration.childForFieldName('name')?.text === name &&
+        reachableFrom(declaration, site, qualifier),
+    );
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** The associated value types of `case caseName(...)` in the enum `enumType` names. Only
+ * the entries of that enum's own body are read, never a nested enum's. */
+function enumPayload(
+  root: SyntaxNode,
+  enumType: string,
+  caseName: string,
+  site: SyntaxNode,
+): string[] | undefined {
+  const entries = enumDeclared(root, enumType, site)
+    ?.childForFieldName('body')
+    ?.namedChildren.filter((child) => child.type === 'enum_entry');
+  for (const entry of entries ?? []) {
+    const names = entry.childrenForFieldName('name');
+    const index = names.findIndex((name) => name.text === caseName);
+    if (index < 0) continue;
+    // A single enum_entry can contain several distinct cases and payloads.
+    const start = names[index].endIndex;
+    const end = names[index + 1]?.startIndex ?? entry.endIndex;
+    const payload = entry
+      .childrenForFieldName('data_contents')
+      .find((node) => start <= node.startIndex && node.endIndex <= end);
+    return payload?.namedChildren.filter((c) => c.type !== 'simple_identifier').map((c) => c.text);
   }
   return undefined;
 }
@@ -87,10 +138,11 @@ function casePayload(
   caseName: string,
   enumType: string | undefined,
   qualified: boolean,
+  site: SyntaxNode,
 ): string[] | undefined {
   if (enumType === undefined) return undefined;
   if (caseName === 'some') return qualified ? undefined : [unwrapOptional(enumType)];
-  return enumPayload(root, enumType, caseName);
+  return enumPayload(root, enumType, caseName, site);
 }
 
 function patternParts(pattern: SyntaxNode): SyntaxNode[] {
@@ -118,7 +170,7 @@ function projectCase(
   const name = parts[qualified ? 1 : 0];
   if (name?.type !== 'simple_identifier') return undefined;
   const enumType = qualified ? parts[0].text : type;
-  const payload = casePayload(root, name.text, enumType, qualified);
+  const payload = casePayload(root, name.text, enumType, qualified, identifier);
   return projectPayload(root, parts.slice(qualified ? 2 : 1), identifier, payload);
 }
 
@@ -131,8 +183,8 @@ function projectTuple(
   if (parts.length === 1) return projectPattern(root, parts[0], identifier, type);
   const components = type === undefined ? undefined : tupleParts(type);
   const index = parts.findIndex((part) => contains(part, identifier));
-  if (index < 0 || components === undefined || components.length !== parts.length) return undefined;
-  return projectPattern(root, parts[index], identifier, components[index]);
+  if (index < 0 || components?.length !== parts.length) return undefined;
+  return projectPattern(root, parts[index], identifier, components?.[index]);
 }
 
 /** The type `identifier` gets when `pattern` is matched against a value of `type`. */
@@ -221,7 +273,7 @@ function conditionType(
     root,
     [pattern],
     identifier,
-    casePayload(root, name.text, valueType, false),
+    casePayload(root, name.text, valueType, false, identifier),
   );
 }
 

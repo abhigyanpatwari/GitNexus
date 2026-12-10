@@ -342,4 +342,49 @@ describe('a local that shadows an array parameter takes its own type', () => {
     const bound = bindingsFor(source, 'items').filter(([kind]) => kind === 'pattern');
     expect(bound).toEqual([['pattern', type]]);
   });
+
+  // The payload comes from the enum the subject's written type names, not from another
+  // enum that has a case of the same name (swiftc 6.4 runs `Guest.marker` in each row
+  // that binds Guest).
+  const nested =
+    'struct Wrapper { enum Inner { case wrapped(Address) }; enum Kind { case w(Guest) } }';
+  it.each([
+    [`${nested}\nenum Inner { case wrapped(Guest) }`, 'Inner', '.wrapped(let items)', 'Guest'],
+    [
+      `${nested}\nenum Inner { case wrapped(Guest) }`,
+      'Wrapper.Inner',
+      '.wrapped(let items)',
+      'Address',
+    ],
+    [nested, 'Wrapper.Kind', '.w(let items)', 'Guest'],
+    [
+      `${nested}\nextension Wrapper { enum Extra { case w(Guest) } }`,
+      'Wrapper.Extra',
+      '.w(let items)',
+      'Guest',
+    ],
+    ['enum Pair { case pair(first: Guest, second: Item) }', 'Pair', '.pair(let items, _)', 'Guest'],
+    ['enum Pair { case pair(first: Guest, second: Item) }', 'Pair', '.pair(_, let items)', 'Item'],
+    ['enum Tree { indirect case node(Guest) }', 'Tree', '.node(let items)', 'Guest'],
+    ['enum Several { case none1, some1(Guest) }', 'Several', '.some1(let items)', 'Guest'],
+    ['enum Several { case none1, some1(Guest) }', 'Several', '.none1(let items)', '?'],
+    ['enum Several { case a(Guest), b(Item) }', 'Several', '.a(let items)', 'Guest'],
+    ['enum Several { case a(Guest), b(Item) }', 'Several', '.b(let items)', 'Item'],
+    [nested, 'Wrapper.Missing', '.w(let items)', '?'],
+    [`${nested}\nenum Inner { case wrapped(Guest) }`, 'Wrapper.Kind', '.wrapped(let items)', '?'],
+    // The subject type is declared in a different file. Neither a function-local type
+    // nor a nested type in an unrelated outer declaration can supply its payload.
+    ['func other() { enum Choice { case value(Item) } }', 'Choice', '.value(let items)', '?'],
+    [
+      'struct Other { struct Box { enum Choice { case value(Item) } } }',
+      'Box.Choice',
+      '.value(let items)',
+      '?',
+    ],
+  ])('%s: %s %s binds items to %s', (declarations, subject, pattern, type) => {
+    const source = `${declarations}\nfunc f(_ items: [Item], _ e: ${subject}) { switch e { case ${pattern}: use(items); default: break } }`;
+    expect(bindingsFor(source, 'items').filter(([kind]) => kind === 'pattern')).toEqual([
+      ['pattern', type],
+    ]);
+  });
 });
