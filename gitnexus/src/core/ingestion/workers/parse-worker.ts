@@ -1611,6 +1611,7 @@ const processFileGroupFiles = (
     // Per-language source-text transform (e.g., UE macro stripping for C++).
     // Length-preserving — see LanguageProvider.preprocessSource contract.
     const provider = getProvider(language);
+    const originalContent = parseContent;
     parseContent = provider.preprocessSource?.(parseContent, file.path) ?? parseContent;
 
     const embeddedGrammar =
@@ -1686,7 +1687,11 @@ const processFileGroupFiles = (
         reportWarning(message);
       },
       tree,
-      { sourceKind: scopeSourceKind, parseContext: file.parseContext },
+      {
+        sourceKind: scopeSourceKind,
+        parseContext: file.parseContext,
+        originalText: originalContent,
+      },
       notebookSegments,
       lineOffset,
       scriptLanguage,
