@@ -27,18 +27,22 @@ export function springMethodOwner(method: Parser.SyntaxNode): Parser.SyntaxNode 
 }
 
 /**
- * Whether the routes of a method whose owner is not a class are read. A record is a class (JLS
- * 8.10) and a handler type of its own, so its own type-level prefix applies as a class's does. An
- * enum has no prefix that Spring serves, and a type without a prefix of its own under an enclosing
- * type that carries one is not known to be served under it: both give no route.
+ * Whether the routes of a method whose owner is not a class or an interface are read. A record is a
+ * class (JLS 8.10) and a handler type of its own, so its own type-level prefix applies as a class's
+ * does; a record without a prefix of its own is read only when no enclosing type carries one, since
+ * it is not known to be served under that prefix. An enum serves nothing: Spring takes a handler
+ * from a bean whose type carries `@Controller` or `@RequestMapping`, and component scanning cannot
+ * make a bean of an enum (its constructor cannot be called reflectively), so an enum is a handler
+ * only when a factory method returns one of its constants, a registration the extractor does not
+ * read. This follows Spring's documented rules; no Spring runtime ran here.
  */
 export function nonClassOwnerServes(
   owner: Parser.SyntaxNode,
   hasOwnPrefix: boolean,
   enclosingHasPrefix: boolean,
 ): boolean {
-  if (hasOwnPrefix) return owner.type === 'record_declaration';
-  return !enclosingHasPrefix;
+  if (owner.type !== 'record_declaration') return false;
+  return hasOwnPrefix || !enclosingHasPrefix;
 }
 
 export function declarationAnnotations(node: Parser.SyntaxNode): Parser.SyntaxNode[] {

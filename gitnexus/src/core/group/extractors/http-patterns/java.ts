@@ -764,8 +764,8 @@ function directSpringDetections(
     const enclosing = findEnclosingClass(owner);
     const enclosingHasPrefix = enclosing !== null && mappingFor(enclosing).prefix !== undefined;
     const served = nonClassOwnerServes(owner, mapping.prefix !== undefined, enclosingHasPrefix);
-    // An enum outside any class is not a handler type here; a record is read as a class is.
-    if (!served || (!enclosing && owner.type !== 'record_declaration')) return [];
+    // A record is read as a class is; an enum serves nothing (`nonClassOwnerServes`).
+    if (!served) return [];
   }
   return (mapping.prefix?.paths ?? ['']).map((prefix) => ({
     role: 'provider',

@@ -267,8 +267,8 @@ export function extractSpringRoutes(
       );
     }
   };
-  // The owner of a method is found as for a method with a written path, so a class, a record and
-  // an enum are read alike; `contextFor` leaves an interface to the type collector.
+  // The owner of a method is found as for a method with a written path, so a class and a record
+  // are read alike (an enum serves nothing); `contextFor` leaves an interface to the type collector.
   for (const method of tree.rootNode.descendantsOfType('method_declaration')) {
     methodWithoutPath(method);
   }

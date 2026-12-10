@@ -1366,17 +1366,17 @@ class Outer {
     });
   }
 
-  // A mapping without a path serves the root of its type. A record can be a controller and an
-  // enum can carry mappings, as the extractor already reads for a written path; an interface's
-  // mapping is published for the class that inherits it, from the type collector.
-  for (const [label, declaration] of [
-    ['a class', 'class Owner { @GetMapping String root() { return ""; } }'],
-    ['a record', 'record Owner(int id) { @GetMapping String root() { return ""; } }'],
-    ['an enum', 'enum Owner { ONE; @GetMapping String root() { return ""; } }'],
+  // A mapping without a path serves the root of its type. A record is a class and can be a
+  // controller; an enum is not a handler type the extractor can see, so it serves nothing; an
+  // interface's mapping is published for the class that inherits it, from the type collector.
+  for (const [label, declaration, routes] of [
+    ['a class', 'class Owner { @GetMapping String root() { return ""; } }', ['GET /']],
+    ['a record', 'record Owner(int id) { @GetMapping String root() { return ""; } }', ['GET /']],
+    ['an enum', 'enum Owner { ONE; @GetMapping String root() { return ""; } }', []],
   ] as const) {
-    it(`publishes a mapping without a path on ${label}`, async () => {
+    it(`publishes ${routes.length ? 'a' : 'no'} mapping without a path on ${label}`, async () => {
       const files = filesFor(`@RestController ${declaration}`);
-      assert.deepEqual(ingestionRoutes(files), ['GET /']);
+      assert.deepEqual(ingestionRoutes(files), routes);
     });
   }
 

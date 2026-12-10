@@ -222,12 +222,20 @@ describe('Spring method-path reader: ingestion routes and shared types', () => {
 });
 
 describe('Spring method owners: enums, records and nested types', () => {
-  it('serves a method of an enum without a prefix, and of a record under its own prefix', () => {
+  it('serves a method of a record under its own prefix, and of an enum nothing', () => {
     // A type-level `@RequestMapping("/r")` and a method-level `@GetMapping("/e")` combine to
     // `/r/e` on a record as on a class (javac and reflection: the record carries both annotations).
+    // An enum is not a handler type the extractor can see: component scanning cannot instantiate
+    // it, and a bean made from an enum constant is registered by a factory method it does not read.
     assert.deepEqual(
       ingestion(`${HEAD}enum A { X; @GetMapping("/e") String m() { return ""; } }`),
-      ['GET /e'],
+      [],
+    );
+    assert.deepEqual(
+      ingestion(
+        `${HEAD}@RestController class O { enum A { X; @GetMapping("/e") String m() { return ""; } } }`,
+      ),
+      [],
     );
     assert.deepEqual(
       ingestion(
@@ -237,7 +245,7 @@ describe('Spring method owners: enums, records and nested types', () => {
     );
   });
 
-  it('serves a record under its own prefix also inside a prefixed controller, and an enum under none', () => {
+  it('serves a record under its own prefix also inside a prefixed controller, and an enum nothing', () => {
     const inside = (type: string) =>
       `${HEAD}@RestController @RequestMapping("/o") class A { ${type} }`;
     assert.deepEqual(
@@ -339,6 +347,12 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
       `${HEAD}${outer} class A { record R() { @GetMapping("/e") String m() { return ""; } } }`;
     assert.deepEqual(
       await scan({ [SRC_A]: `${HEAD}enum A { X; @GetMapping("/e") String m() { return ""; } }` }),
+      [],
+    );
+    assert.deepEqual(
+      await scan({
+        [SRC_A]: `${HEAD}class A { enum E { X; @GetMapping("/e") String m() { return ""; } } }`,
+      }),
       [],
     );
     assert.deepEqual(
