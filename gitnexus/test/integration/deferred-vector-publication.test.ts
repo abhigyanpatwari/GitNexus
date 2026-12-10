@@ -790,7 +790,7 @@ it.each([
   { status: 503, helper: false },
   { status: 200, helper: true },
 ])(
-  'stops a superseded graph before submitting another provider batch after HTTP $status (helper=$helper)',
+  'stops a superseded graph before any subsequent HTTP attempt after $status (helper=$helper)',
   async ({ status, helper }) => {
     const providerEnv = {
       GITNEXUS_EMBEDDING_CONCURRENCY: '1',
@@ -840,6 +840,9 @@ it.each([
             `${a.graphGeneration.id} superseded by ${b.graphGeneration.id}`,
           );
           expect(await loadMeta(slot)).toEqual(b);
+          // Every HTTP attempt, including a retry of the first 503, checks
+          // the generation before fetch. A superseded worker cannot submit
+          // another request, not even a retry of the same batch.
           expect(inputs).toHaveLength(admitted);
           await cli('embeddings', 'sync', repo, '--generation', b.graphGeneration.id);
           expect((await loadMeta(slot))?.vectorGeneration?.graphGeneration).toBe(

@@ -579,7 +579,10 @@ describe('shared-store logical generations', () => {
     try {
       await expect(pinDeferredVector(slot, meta, open)).resolves.toBeUndefined();
       expect(open).not.toHaveBeenCalled();
-      expect(spy).toHaveBeenCalledWith(path.join(slot, 'embedding-readers'), { mode: 0o700 });
+      expect(spy).toHaveBeenCalledWith(path.join(slot, 'embedding-readers'), {
+        mode: 0o700,
+        recursive: false,
+      });
       await expect(fs.stat(slot)).rejects.toMatchObject({ code: 'ENOENT' });
     } finally {
       spy.mockRestore();

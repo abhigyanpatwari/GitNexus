@@ -92,8 +92,10 @@ export async function pinDeferredVector(
   let release: (() => Promise<void>) | undefined;
   try {
     try {
-      // A query must never recreate a branch that cleanup just removed.
-      await fs.mkdir(dir, { mode: 0o700 }).catch((error) => {
+      // Create only the reader child, never its parent slot. If retirement
+      // removed that parent after admission, mkdir fails with ENOENT rather
+      // than resurrecting the member (even after the retirement gate releases).
+      await fs.mkdir(dir, { mode: 0o700, recursive: false }).catch((error) => {
         if (error.code !== 'EEXIST') throw error;
       });
       await embeddingJobDirectory(dir);
