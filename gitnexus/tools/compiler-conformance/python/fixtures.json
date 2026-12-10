@@ -1005,6 +1005,19 @@
     "sites": 4,
     "edges": 4
   },
+  "inline/local-typing": {
+    "driver": "inline-union-local-typing.py",
+    "sites": 0,
+    "edges": 0,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "8:44",
+        "end": "8:54",
+        "status": "external"
+      }
+    ]
+  },
   "inline/missing-subtype": {
     "driver": "inline-missing-subtype.py",
     "sites": 1,
@@ -1826,6 +1839,376 @@
     "entry": "import sys; from pathlib import Path; sys.path.insert(0, str(Path(sys.path[0]) / 'alpha')); from app.main import boot; boot()",
     "sites": 1,
     "edges": 1
+  },
+  "inline/union-bare-reassignment": {
+    "driver": "inline-union-bare-reassignment.py",
+    "sites": 2,
+    "edges": 2,
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "17:34",
+        "end": "17:42",
+        "target": "app.py#8:4",
+        "reason": "Replacement.__class_getitem__ returns Other. Calling the probe on Other reaches Other.step, but the rebound constructor supplies no statically supported union.",
+        "product": "product/union-inline.ts#links only the annotation evaluated before the reassignment"
+      }
+    ]
+  },
+  "inline/union-bracket-whitespace": {
+    "driver": "inline-union-bracket-whitespace.py",
+    "sites": 11,
+    "edges": 11,
+    "negativeSites": [
+      {
+        "file": "declined.py",
+        "start": "3:36",
+        "end": "3:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "probes.py",
+        "start": "15:62",
+        "end": "15:70",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
+  },
+  "inline/union-rebound": {
+    "driver": "inline-union-rebound.py",
+    "sites": 5,
+    "edges": 5,
+    "negativeSites": [
+      {
+        "file": "before_0.py",
+        "start": "11:34",
+        "end": "11:40",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "before_10.py",
+        "start": "11:34",
+        "end": "11:40",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "before_3.py",
+        "start": "11:34",
+        "end": "11:40",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "before_6.py",
+        "start": "11:34",
+        "end": "11:40",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "before_7.py",
+        "start": "11:34",
+        "end": "11:40",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "before_8.py",
+        "start": "10:5",
+        "end": "10:34",
+        "status": "external"
+      },
+      {
+        "file": "before_8.py",
+        "start": "12:34",
+        "end": "12:40",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_0.py",
+        "start": "10:38",
+        "end": "10:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_10.py",
+        "start": "10:38",
+        "end": "10:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_3.py",
+        "start": "10:38",
+        "end": "10:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_6.py",
+        "start": "10:38",
+        "end": "10:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_7.py",
+        "start": "10:38",
+        "end": "10:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_8.py",
+        "start": "10:38",
+        "end": "10:44",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "nested_8.py",
+        "start": "14:5",
+        "end": "14:34",
+        "status": "external"
+      },
+      {
+        "file": "quoted_0.py",
+        "start": "9:36",
+        "end": "9:42",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "quoted_10.py",
+        "start": "9:36",
+        "end": "9:42",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "quoted_3.py",
+        "start": "9:36",
+        "end": "9:42",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "quoted_6.py",
+        "start": "9:36",
+        "end": "9:42",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "quoted_7.py",
+        "start": "9:36",
+        "end": "9:42",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "quoted_8.py",
+        "start": "9:36",
+        "end": "9:42",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "quoted_8.py",
+        "start": "12:5",
+        "end": "12:34",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "quoted_1.py",
+        "start": "9:36",
+        "end": "9:42",
+        "target": "quoted_1.py#7:4",
+        "reason": "The replacement function cannot be subscripted (TypeError). CPython can call the quoted probe with a Decoy despite its unusable annotation.",
+        "product": "product/union-inline.ts#declines eager, quoted and nested annotations after def"
+      },
+      {
+        "file": "quoted_2.py",
+        "start": "9:36",
+        "end": "9:42",
+        "target": "quoted_2.py#7:4",
+        "reason": "The replacement class cannot be subscripted (TypeError). CPython can call the quoted probe with a Decoy despite its unusable annotation.",
+        "product": "product/union-inline.ts#declines eager, quoted and nested annotations after class"
+      },
+      {
+        "file": "quoted_4.py",
+        "start": "9:36",
+        "end": "9:42",
+        "target": "quoted_4.py#7:4",
+        "reason": "The annotation looks up an explicitly deleted name (NameError). CPython can call the quoted probe with a Decoy despite its unusable annotation.",
+        "product": "product/union-inline.ts#declines eager, quoted and nested annotations after del"
+      },
+      {
+        "file": "quoted_9.py",
+        "start": "9:36",
+        "end": "9:42",
+        "target": "quoted_9.py#7:4",
+        "reason": "The except clause has cleared its exception variable (NameError). CPython can call the quoted probe with a Decoy despite its unusable annotation.",
+        "product": "product/union-inline.ts#declines eager, quoted and nested annotations after except target"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "before_1.py",
+        "start": "11:34",
+        "end": "11:40",
+        "reason": "The replacement function cannot be subscripted (TypeError). CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "before_2.py",
+        "start": "11:34",
+        "end": "11:40",
+        "reason": "The replacement class cannot be subscripted (TypeError). CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "before_4.py",
+        "start": "11:34",
+        "end": "11:40",
+        "reason": "The annotation looks up an explicitly deleted name (NameError). CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "before_5.py",
+        "start": "11:34",
+        "end": "11:40",
+        "reason": "The augmented assignment to typing.Union raises TypeError during module import. CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "before_9.py",
+        "start": "14:34",
+        "end": "14:40",
+        "reason": "The except clause has cleared its exception variable (NameError). CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "nested_1.py",
+        "start": "10:38",
+        "end": "10:44",
+        "reason": "The replacement function cannot be subscripted (TypeError). Calling outer cannot define its nested probe.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "nested_2.py",
+        "start": "10:38",
+        "end": "10:44",
+        "reason": "The replacement class cannot be subscripted (TypeError). Calling outer cannot define its nested probe.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "nested_4.py",
+        "start": "10:38",
+        "end": "10:44",
+        "reason": "The annotation looks up an explicitly deleted name (NameError). Calling outer cannot define its nested probe.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "nested_5.py",
+        "start": "10:38",
+        "end": "10:44",
+        "reason": "The augmented assignment to typing.Union raises TypeError during module import. CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "nested_9.py",
+        "start": "10:38",
+        "end": "10:44",
+        "reason": "The except clause has cleared its exception variable (NameError). Calling outer cannot define its nested probe.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "quoted_5.py",
+        "start": "9:36",
+        "end": "9:42",
+        "reason": "The augmented assignment to typing.Union raises TypeError during module import. CPython cannot finish importing the module.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      }
+    ]
+  },
+  "inline/union-shadows": {
+    "driver": "inline-union-shadows.py",
+    "sites": 19,
+    "edges": 19,
+    "negativeSites": [
+      {
+        "file": "case_6.py",
+        "start": "15:46",
+        "end": "15:52",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "case_7.py",
+        "start": "17:46",
+        "end": "17:52",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
+  },
+  "inline/union-stored-field-position": {
+    "driver": "inline-union-stored-field-position.py",
+    "sites": 3,
+    "edges": 3,
+    "negativeSites": [
+      {
+        "file": "body_before.py",
+        "start": "9:25",
+        "end": "9:38",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "named_before.py",
+        "start": "8:25",
+        "end": "8:38",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "param_before.py",
+        "start": "8:25",
+        "end": "8:38",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
+  },
+  "inline/union-write-above-import": {
+    "driver": "inline-union-write-above-import.py",
+    "sites": 1,
+    "edges": 1,
+    "negativeSites": [
+      {
+        "file": "helper_write.py",
+        "start": "10:40",
+        "end": "10:46",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "module_write.py",
+        "start": "9:40",
+        "end": "9:46",
+        "status": "raises",
+        "exception": "AttributeError"
+      }
+    ]
   },
   "inline/unknown-base": {
     "driver": "inline-unknown-base.py",
@@ -2912,6 +3295,687 @@
         "start": "5:8",
         "end": "5:15",
         "status": "external"
+      }
+    ]
+  },
+  "lang-resolution/python-union-receiver": {
+    "driver": "union-receiver.py",
+    "sites": 133,
+    "edges": 133,
+    "negativeSites": [
+      {
+        "file": "app.py",
+        "start": "55:11",
+        "end": "55:26",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "71:11",
+        "end": "71:25",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "app.py",
+        "start": "75:11",
+        "end": "75:26",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "deferred.py",
+        "start": "6:44",
+        "end": "6:54",
+        "status": "external"
+      },
+      {
+        "file": "generic_union.py",
+        "start": "5:4",
+        "end": "5:16",
+        "status": "external"
+      },
+      {
+        "file": "generic_union.py",
+        "start": "6:4",
+        "end": "6:16",
+        "status": "external"
+      },
+      {
+        "file": "global_union.py",
+        "start": "19:68",
+        "end": "19:78",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "guards.py",
+        "start": "15:4",
+        "end": "15:17",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "17:4",
+        "end": "17:13",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "33:43",
+        "end": "33:53",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "34:41",
+        "end": "34:51",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "37:32",
+        "end": "37:39",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "guards.py",
+        "start": "38:34",
+        "end": "38:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "guards.py",
+        "start": "39:45",
+        "end": "39:56",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "48:36",
+        "end": "48:55",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "53:4",
+        "end": "53:19",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "54:25",
+        "end": "54:51",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "75:4",
+        "end": "75:16",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "90:53",
+        "end": "90:59",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "guards.py",
+        "start": "94:43",
+        "end": "94:53",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "97:37",
+        "end": "97:49",
+        "status": "raises",
+        "exception": "AttributeError"
+      },
+      {
+        "file": "guards.py",
+        "start": "103:15",
+        "end": "103:50",
+        "status": "external"
+      },
+      {
+        "file": "guards.py",
+        "start": "111:46",
+        "end": "111:56",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "21:32",
+        "end": "21:44",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "22:32",
+        "end": "22:39",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "23:32",
+        "end": "23:42",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "26:32",
+        "end": "26:38",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "27:32",
+        "end": "27:44",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "28:32",
+        "end": "28:42",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "32:32",
+        "end": "32:38",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "33:32",
+        "end": "33:44",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "34:32",
+        "end": "34:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "38:32",
+        "end": "38:38",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "39:33",
+        "end": "39:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "40:33",
+        "end": "40:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "44:33",
+        "end": "44:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "45:33",
+        "end": "45:42",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "46:33",
+        "end": "46:42",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "50:33",
+        "end": "50:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "51:33",
+        "end": "51:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "52:33",
+        "end": "52:43",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "56:33",
+        "end": "56:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "57:33",
+        "end": "57:43",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "58:33",
+        "end": "58:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "60:33",
+        "end": "60:39",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "61:33",
+        "end": "61:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "62:33",
+        "end": "62:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "65:33",
+        "end": "65:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "66:33",
+        "end": "66:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "67:33",
+        "end": "67:43",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "71:33",
+        "end": "71:39",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "72:33",
+        "end": "72:45",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "73:33",
+        "end": "73:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "75:33",
+        "end": "75:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "76:33",
+        "end": "76:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "77:33",
+        "end": "77:41",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "80:33",
+        "end": "80:40",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "81:33",
+        "end": "81:46",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "82:33",
+        "end": "82:41",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "92:46",
+        "end": "92:58",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "96:20",
+        "end": "96:45",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "96:27",
+        "end": "96:36",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "96:27",
+        "end": "96:44",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "97:15",
+        "end": "97:54",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "100:27",
+        "end": "100:50",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "100:56",
+        "end": "100:59",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "keywords.py",
+        "start": "104:25",
+        "end": "104:52",
+        "status": "external"
+      },
+      {
+        "file": "keywords.py",
+        "start": "105:4",
+        "end": "105:15",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "app.py",
+        "start": "19:15",
+        "end": "19:35",
+        "targets": ["servers.py#7:4", "servers.py#12:4"],
+        "reason": "The stored server has two valid implementations of start. CPython calls AsyncServer.start or SyncServer.start according to the stored instance.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "app.py",
+        "start": "47:11",
+        "end": "47:26",
+        "target": "servers.py#2:4",
+        "reason": "Evaluating the annotation applies the pipe operator to two strings and raises TypeError. Either server runs ServerBase.enrich when supplied as an argument, but the annotation cannot establish those alternatives.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "app.py",
+        "start": "59:11",
+        "end": "59:25",
+        "targets": ["servers.py#7:4", "servers.py#12:4"],
+        "reason": "AsyncServer and SyncServer override start independently. The argument selects a different declaration on each arm.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "app.py",
+        "start": "63:11",
+        "end": "63:26",
+        "targets": ["servers.py#2:4", "servers.py#17:4"],
+        "reason": "AsyncServer inherits ServerBase.enrich and Unrelated supplies its own enrich. Both declarations are reached by the original probe.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "app.py",
+        "start": "67:11",
+        "end": "67:26",
+        "target": "servers.py#2:4",
+        "reason": "Evaluating the annotation raises NameError for Missing. The defined AsyncServer arm reaches ServerBase.enrich, leaving the other arm unknown.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "deferred.py",
+        "start": "14:50",
+        "end": "14:56",
+        "target": "guards.py#77:4",
+        "reason": "Optional is rebound to Pairs before the deferred annotation evaluates. Its custom subscription returns Pairs, whose go method executes. Union inference cannot assume typing.Optional here.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "generic_union.py",
+        "start": "15:11",
+        "end": "15:24",
+        "target": "generic_union.py#10:4",
+        "reason": "CPython instantiates the project generic Union and calls its own enrich. Generic annotation reduction keeps the spelling Union[...] intact to avoid fabricating nominal targets for typing special forms.",
+        "product": "product/union-receiver.ts#declines nominal method lookup for a generic with the typing Union spelling"
+      },
+      {
+        "file": "global_union.py",
+        "start": "19:68",
+        "end": "19:78",
+        "target": "servers.py#2:4",
+        "reason": "The global patch replaces Union with Replacement. Its subscription returns a tuple of class objects, which supplies no union receiver, even though either server passed directly executes ServerBase.enrich.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "39:45",
+        "end": "39:56",
+        "target": "guards.py#14:4",
+        "reason": "The A and B instances reach Shared.__str__, while the None arm has its own external __str__. Dropping None would publish a nonuniform dunder target.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "61:43",
+        "end": "61:50",
+        "targets": ["guards.py#58:4", "guards.py#60:4"],
+        "reason": "The annotated Left and Right classes are abstract. Their instantiable LiveLeft and LiveRight subclasses each supply a different run implementation.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "71:54",
+        "end": "71:61",
+        "target": "guards.py#64:0",
+        "reason": "The user decorator replaces the original run method with its returned function. Both runtime receivers execute replacement through the installed descriptor.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "83:47",
+        "end": "83:53",
+        "target": "guards.py#77:4",
+        "reason": "The metaclass implements the pipe operator and returns Pairs. Its go executes at runtime, but MetaA | MetaB does not evaluate to a class union.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "88:45",
+        "end": "88:51",
+        "target": "guards.py#77:4",
+        "reason": "Hints.Union names the project Pairs class. Its subscription returns Pairs and the body runs Pairs.go. It is an arbitrary project subscription.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "89:52",
+        "end": "89:58",
+        "target": "guards.py#77:4",
+        "reason": "Hints.Optional names the project Pairs class. Its subscription returns Pairs and the body runs Pairs.go. It is an arbitrary project subscription.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "guards.py",
+        "start": "106:56",
+        "end": "106:62",
+        "target": "guards.py#102:32",
+        "reason": "Redirect.__getattribute__ returns a new lambda for go on each receiver. CPython enters that lambda instead of performing ordinary method lookup.",
+        "product": "product/union-receiver.ts#leaves callers without a provable common implementation free of CALLS edges"
+      },
+      {
+        "file": "keywords.py",
+        "start": "91:44",
+        "end": "91:68",
+        "target": "keywords.py#88:4",
+        "reason": "The inner Chain.first returns self. The compound-receiver pass has no single result class for that union receiver and records the outer call as receiver-unresolved. Both runtime arms enter Chain.second.",
+        "product": "product/union-receiver.ts#records an unresolved receiver for the outer call on the fluent union result"
+      },
+      {
+        "file": "keywords.py",
+        "start": "100:12",
+        "end": "100:60",
+        "targets": [
+          "keywords.py#20:0",
+          "keywords.py#24:0",
+          "keywords.py#42:0",
+          "keywords.py#43:0",
+          "keywords.py#47:0",
+          "keywords.py#48:0",
+          "keywords.py#49:0",
+          "keywords.py#53:0",
+          "keywords.py#54:0",
+          "keywords.py#55:0",
+          "keywords.py#59:0",
+          "keywords.py#63:0",
+          "keywords.py#25:0",
+          "keywords.py#64:0",
+          "keywords.py#68:0",
+          "keywords.py#69:0",
+          "keywords.py#70:0",
+          "keywords.py#74:0",
+          "keywords.py#78:0",
+          "keywords.py#79:0",
+          "keywords.py#29:0",
+          "keywords.py#30:0",
+          "keywords.py#31:0",
+          "keywords.py#35:0",
+          "keywords.py#36:0",
+          "keywords.py#37:0",
+          "keywords.py#41:0",
+          "keywords.py#91:0",
+          "keywords.py#21:0",
+          "keywords.py#22:0",
+          "keywords.py#39:0",
+          "keywords.py#40:0",
+          "keywords.py#44:0",
+          "keywords.py#45:0",
+          "keywords.py#46:0",
+          "keywords.py#50:0",
+          "keywords.py#51:0",
+          "keywords.py#52:0",
+          "keywords.py#56:0",
+          "keywords.py#57:0",
+          "keywords.py#23:0",
+          "keywords.py#58:0",
+          "keywords.py#60:0",
+          "keywords.py#61:0",
+          "keywords.py#62:0",
+          "keywords.py#65:0",
+          "keywords.py#66:0",
+          "keywords.py#67:0",
+          "keywords.py#71:0",
+          "keywords.py#72:0",
+          "keywords.py#73:0",
+          "keywords.py#26:0",
+          "keywords.py#75:0",
+          "keywords.py#76:0",
+          "keywords.py#77:0",
+          "keywords.py#80:0",
+          "keywords.py#81:0",
+          "keywords.py#82:0",
+          "keywords.py#27:0",
+          "keywords.py#28:0",
+          "keywords.py#32:0",
+          "keywords.py#33:0",
+          "keywords.py#34:0",
+          "keywords.py#38:0",
+          "keywords.py#92:0"
+        ],
+        "reason": "The script dispatches fn from sorted(globals().items()). The module dictionary supplies each runtime function and the index cannot establish that loop value as a declaration.",
+        "product": "product/union-receiver.ts#leaves the script dispatch through globals().items() unresolved"
+      }
+    ],
+    "unexecuted": [
+      {
+        "file": "guards.py",
+        "start": "68:25",
+        "end": "68:51",
+        "reason": "The install decorator returns replacement and discards the original run function. Both decorated subclasses execute the installed function, so the discarded body cannot construct its AssertionError.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
+      },
+      {
+        "file": "keywords.py",
+        "start": "92:46",
+        "end": "92:70",
+        "reason": "Both declared receivers reject the inner first(z=1) with TypeError. The outer second(k=2) receives no value on which to look up its method.",
+        "product": "product/unexecuted-sites.ts#requires a graph assertion for each unreachable CPython call"
       }
     ]
   },

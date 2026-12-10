@@ -5,6 +5,30 @@ import { fixtureUses } from '../check-fixture-ownership.mjs';
 
 const pythonFixtureUses = (source, filename) => fixtureUses('python', source, filename);
 
+test('reserves the union receiver directory and each migrated virtual project in mixed suites', () => {
+  const projects = [
+    'lang-resolution/python-union-receiver',
+    'inline/local-typing',
+    'inline/union-rebound',
+    'inline/union-bare-reassignment',
+    'inline/union-shadows',
+    'inline/union-write-above-import',
+    'inline/union-stored-field-position',
+    'inline/union-bracket-whitespace',
+  ];
+  for (const project of projects) {
+    const source = `import { useFixture } from './helpers'; useFixture('${project}', {});`;
+    const issues = pythonFixtureUses(
+      source,
+      'integration/resolvers/local-import-persistence.test.ts',
+    );
+    assert.deepEqual(
+      issues.map((issue) => issue.path),
+      [project],
+    );
+  }
+});
+
 test('finds both direct and aliased readers of a Python resolver project', () => {
   const issues = pythonFixtureUses(`
     import { readFileSync as read } from 'node:fs';

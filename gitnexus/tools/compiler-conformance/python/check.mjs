@@ -4,6 +4,7 @@ import { globSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getNodeValue, parseTree } from 'jsonc-parser';
 import { compareCodeUnits } from '../compare.mjs';
 import { ordered } from './support/ordered.mjs';
 import {
@@ -16,7 +17,19 @@ const packageRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const fixturesRoot = path.join(packageRoot, 'test', 'fixtures');
 const script = (name) => fileURLToPath(new URL(name, import.meta.url));
 const text = (value) => typeof value === 'string' && value.trim().length > 0;
-const manifest = () => JSON.parse(readFileSync(script('./fixtures.json'), 'utf8'));
+
+export function manifest(file = script('./fixtures.json')) {
+  const errors = [];
+  const root = parseTree(readFileSync(file, 'utf8'), errors, { disallowComments: true });
+  assert.ok(root?.type === 'object' && errors.length === 0, 'Expected a JSON fixture manifest');
+  const configs = Object.create(null);
+  for (const property of root.children) {
+    const [key, config] = property.children;
+    assert.ok(!Object.hasOwn(configs, key.value), `Duplicate Python fixture: ${key.value}`);
+    configs[key.value] = getNodeValue(config);
+  }
+  return configs;
+}
 
 export function fixtureEntries(configs) {
   assert.ok(

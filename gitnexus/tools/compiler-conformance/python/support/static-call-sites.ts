@@ -54,6 +54,19 @@ export const staticCallSites: Record<string, Record<string, readonly (readonly s
       ['22:8..22:16', 'Class:nested.py:RChild'],
     ],
   },
+  'inline/union-rebound': {
+    'Function:before_1.py:probe': [['11:34..11:40']],
+    'Function:before_2.py:probe': [['11:34..11:40']],
+    'Function:before_4.py:probe': [['11:34..11:40']],
+    'Function:before_5.py:probe': [['11:34..11:40']],
+    'Function:before_9.py:probe': [['14:34..14:40']],
+    'Function:nested_1.py:outer.probe@9:4': [['10:38..10:44']],
+    'Function:nested_2.py:outer.probe@9:4': [['10:38..10:44']],
+    'Function:nested_4.py:outer.probe@9:4': [['10:38..10:44']],
+    'Function:nested_5.py:outer.probe@9:4': [['10:38..10:44']],
+    'Function:nested_9.py:outer.probe@9:4': [['10:38..10:44']],
+    'Function:quoted_5.py:probe': [['9:36..9:42']],
+  },
   'inline/vendored-django': {
     'Function:app/main.py:boot': [['4:4..4:13']],
   },
@@ -69,5 +82,9 @@ export const staticCallSites: Record<string, Record<string, readonly (readonly s
   },
   'lang-resolution/python-module-factory-return': {
     'Function:callers.py:shadowed_namespace': [['28:11..28:16']],
+  },
+  'lang-resolution/python-union-receiver': {
+    'Method:guards.py:Decorated.run#0': [['68:25..68:51']],
+    'Function:keywords.py:refused_chain': [['92:46..92:70']],
   },
 };

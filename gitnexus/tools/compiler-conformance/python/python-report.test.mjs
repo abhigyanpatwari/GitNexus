@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { fixtureEntries, runCPythonReport } from './check.mjs';
+import { fixtureEntries, manifest, runCPythonReport } from './check.mjs';
 import {
   comparePythonReports,
   pythonProductReport,
@@ -192,6 +192,34 @@ test('both targets at a polymorphic site are mandatory and an extra dispatch tar
   );
 });
 
+test('a dynamic call can decline several named targets while every other target remains required', () => {
+  const ref = runReport(
+    'def one(): pass\ndef two(): pass\ndef three(): pass\ndef invoke(fn): fn()',
+    'from sample import *; invoke(one); invoke(two); invoke(three)',
+  );
+  const [one, two, three] = ref.sites;
+  assert.equal(ref.sites.length, 3);
+  const decline = {
+    file: one.file,
+    start: one.start,
+    end: one.end,
+    targets: [one.target, two.target],
+    reason: 'Two callable inputs lack a static binding',
+    product: 'dynamic dispatch control',
+  };
+  const config = { declines: [decline] };
+  checkEdges(ref, [three], [], config);
+  assert.throws(() => checkEdges(ref, [], [], config), /4:16\.\.4:20/);
+  assert.throws(() => checkEdges(ref, [one, three], [], config), /4:16\.\.4:20/);
+  assert.throws(
+    () =>
+      checkEdges(ref, [three], [], {
+        declines: [{ ...decline, targets: [one.target, one.target] }],
+      }),
+    /not observed by CPython/,
+  );
+});
+
 test('raised lookups, argument rejection and external calls cannot acquire a fixture edge', () => {
   const ref = runReport(`def required(arg): pass
 def run():
@@ -354,6 +382,16 @@ test('the manifest requires pinned counts, an entry or named product exclusion, 
     fixtureEntries({ fixture: { entry: 'import empty', sites: 0, edges: 0 } }).length,
     1,
   );
+});
+
+test('rejects duplicate fixture registrations before one driver can overwrite another', () => {
+  const dir = writeFixture('def shared(): return 42\ndef run(): return shared()');
+  const entry = 'from sample import run; assert run() == 42';
+  const report = runCPythonReport(dir, entry);
+  const config = JSON.stringify({ entry, sites: report.sites.length, edges: report.edges.length });
+  const file = path.join(dir, 'fixtures.json');
+  writeFileSync(file, `{"project":${config},"project":{"entry":"pass","sites":0,"edges":0}}`);
+  assert.throws(() => manifest(file), /Duplicate Python fixture: project/);
 });
 
 test('publishing a ranged edge and a collapsed edge for the same site is a duplicate', () => {

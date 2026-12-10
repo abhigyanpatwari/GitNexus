@@ -154,20 +154,30 @@ export function pythonProductReport(reference, pipeline, config = {}) {
   return { producer: 'GitNexus', sites: [...sites.values()], edges: [...edges.values()], claims };
 }
 
+function removeDeclinedTargets(sites, call, decline) {
+  const targets = decline.targets ?? [decline.target];
+  assert.ok(
+    call && decline.reason?.trim() && decline.product?.trim(),
+    `Invalid decline at ${display(decline)}`,
+  );
+  assert.ok(
+    Array.isArray(targets) && targets.length && !(decline.targets && decline.target),
+    `Expected target or targets at ${display(decline)}`,
+  );
+  for (const target of targets) {
+    assert.ok(
+      sites.delete(factKey({ ...call, target })),
+      `Declined target was not observed by CPython: ${display(decline)} -> ${target}`,
+    );
+  }
+}
+
 function expectedSites(reference, config) {
   const sites = new Map(reference.sites.map((site) => [factKey(site), site]));
   const inventory = new Map(reference.calls.map((site) => [siteKey(site), site]));
   const observed = new Set([...reference.sites, ...reference.observations].map(siteKey));
   for (const decline of config.declines ?? []) {
-    const call = inventory.get(siteKey(decline));
-    assert.ok(
-      decline.reason?.trim() && decline.product?.trim() && call,
-      `Invalid decline at ${display(decline)}`,
-    );
-    assert.ok(
-      sites.delete(factKey({ ...call, target: decline.target })),
-      `Declined target was not observed by CPython: ${display(decline)} -> ${decline.target}`,
-    );
+    removeDeclinedTargets(sites, inventory.get(siteKey(decline)), decline);
   }
   for (const gap of config.unexecuted ?? []) {
     const key = siteKey(gap);

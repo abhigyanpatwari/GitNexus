@@ -36,7 +36,7 @@ For GitNexus, a ranged `CALLS` must match at its own range. A collapsed caller/t
 The same manifest can pin site-specific boundaries when CPython and GitNexus expose different facts.
 
 - `negativeSites` names an executed expression that reached an external callable or raised. Each such observation must be pinned. The checker verifies the exact range and the exception class for raises. An extra in-project edge there fails.
-- `declines` names an observed runtime target at an exact site where the index lacks enough evidence to publish it. The comparison checks the absence of the specified edge and continues checking every other target at that site.
+- `declines` names an observed runtime target at an exact site where the index lacks enough evidence to publish it. A dynamic call with several such targets can list their declaration locations in `targets`. Each listed declaration must be observed at that expression. The comparison checks the absence of each specified edge and requires every other observed target at the site.
 - `unexecuted` identifies an AST call the driver cannot reach, with its reason and a product check. Every source call must be exercised or listed here. Its optional `targets` pins the exact static publications. The exception becomes stale if the site executes.
 - `productCalls` identifies a passed callable that a framework registers as a dependency. Its exact source operand, framework caller, target and native product check must agree. These records account for dependencies such as FastAPI's `Depends(get_db)`.
 - `compilerExclusion` names a project that cannot run, with its reason and compensating product checks. Product assertions execute through `npm run test:conformance:python`.
