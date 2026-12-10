@@ -1,62 +1,76 @@
 /**
- * The lexical-binding benchmark records a hash of every source file it measures, so a report says
- * which code produced its numbers. A module the measured code imports for its semantics, such as
- * the constant resolver the framework provider calls, must be in that list or a change to it moves
- * the measurements without moving a hash.
+ * The lexical-binding benchmark names the sources of a report by hash. The list is derived from
+ * the modules the harness loads (the operations inside the timed region and the provider that
+ * builds their inputs before the clock starts) and what those import at run time, so a file whose
+ * change can move a measured number cannot be left out by a stale list.
  */
 import { readFileSync } from 'node:fs';
-import { dirname, join, normalize, relative } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, join, normalize } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const ROOT = join(__dirname, '../..');
-const MEASURE = readFileSync(join(ROOT, 'bench/lexical-binding-provenance/measure.cjs'), 'utf8');
-/** The quoted `core/…` paths a statement of measure.cjs names, as repository paths. */
-const sourcePaths = (text: string): string[] =>
-  [...text.matchAll(/'((?:src\/)?core\/[^']+\.ts)'/g)].map((match) =>
-    match[1].startsWith('src/') ? match[1] : `src/${match[1]}`,
-  );
-/** The statement that declares `const name = …;`, or an empty one. */
-const declared = (name: string): string =>
-  new RegExp(`const ${name} =[^;]*;`).exec(MEASURE)?.[0] ?? '';
-/** The paths a list entry names, directly or through the constants it interpolates or tests. */
-const pathsOf = (text: string, depth = 0): string[] => [
-  ...sourcePaths(text),
-  ...(depth > 1
-    ? []
-    : [...text.matchAll(/\b[A-Za-z]\w+\b/g)].flatMap((word) =>
-        pathsOf(declared(word[0]), depth + 1),
-      )),
-];
-const listStart = MEASURE.indexOf('const files = [');
-const hashed = new Set(
-  [
-    ...MEASURE.slice(listStart, MEASURE.indexOf('];', listStart)).matchAll(/'[^']*'|`[^`]*`/g),
-  ].flatMap(([entry]) => pathsOf(entry)),
-);
+const BENCH = join(ROOT, 'bench/lexical-binding-provenance');
+const { harnessModules, measuredSources } = createRequire(import.meta.url)(
+  join(BENCH, 'sources.cjs'),
+) as {
+  harnessModules: (root: string) => Record<string, string>;
+  measuredSources: (root: string) => string[];
+};
+const hashed = new Set(measuredSources(ROOT));
+const MEASURE = readFileSync(join(BENCH, 'measure.cjs'), 'utf8');
 
-// The modules the arms call: the framework provider and resolver, the wrapper extractor, and the
-// lexical bindings they share. `routes.ts` and the provider barrel are not among them.
-const MEASURED = [
-  'src/core/ingestion/languages/typescript/framework-constant-paths.ts',
-  'src/core/ingestion/route-extractors/framework-route-facts.ts',
-  'src/core/ingestion/route-extractors/framework-route-resolver.ts',
-  'src/core/ingestion/languages/typescript/fetch-wrapper.ts',
-  'src/core/ingestion/route-extractors/lexical-bindings.ts',
-];
-
-/** Relative modules a file imports at run time (type-only imports are erased). */
+/** Relative modules a file imports at run time, read apart from the code under test. */
 function runtimeImports(file: string): string[] {
   const source = readFileSync(join(ROOT, file), 'utf8');
-  return [...source.matchAll(/^(?:import|export)\s+(?!type\b)[^;]*?from\s+'(\.[^']+)'/gm)].map(
-    (match) =>
-      relative(ROOT, normalize(join(dirname(join(ROOT, file)), match[1]))).replace(/\.js$/, '.ts'),
+  const specifiers = [
+    ...source.matchAll(/^(?:import|export)\s+(?!type\b)[^;]*?from\s+'(\.[^']+)'/gm),
+    ...source.matchAll(/\bimport\(\s*'(\.[^']+)'\s*\)/g),
+  ].map((match) => match[1]);
+  return specifiers.map((specifier) =>
+    normalize(join(dirname(file), specifier)).replace(/\.js$/, '.ts'),
   );
 }
 
 describe('the sources the lexical-binding benchmark hashes', () => {
-  it.each(MEASURED)('hash every module that %s imports at run time', (file) => {
+  it.each(Object.entries(harnessModules(ROOT)))('hashes the %s module, %s', (_role, file) => {
     expect(hashed.has(file)).toBe(true);
-    const missing = runtimeImports(file).filter((imported) => !hashed.has(imported));
-    expect(missing).toEqual([]);
+  });
+
+  it('hashes the TypeScript provider that builds the timed inputs, and what the timed code calls', () => {
+    for (const file of [
+      'src/core/ingestion/languages/typescript.ts',
+      'src/core/ingestion/scope-extractor-bridge.ts',
+      'src/core/ingestion/languages/typescript/captures.ts',
+      'src/core/ingestion/languages/typescript/js-const-resolver.ts',
+      'src/core/ingestion/route-extractors/route-path.ts',
+      'src/core/ingestion/route-extractors/lexical-bindings.ts',
+      '../gitnexus-shared/src/scope-resolution/name-claims.ts',
+    ]) {
+      expect(hashed.has(file), file).toBe(true);
+    }
+  });
+
+  it('hashes every module that a hashed module imports at run time', () => {
+    const missing = [...hashed]
+      .filter((file) => file !== 'src/core/ingestion/pipeline-phases/routes.ts')
+      .flatMap((file) => runtimeImports(file))
+      .filter((imported) => !hashed.has(imported) && existsInRepository(imported));
+    expect([...new Set(missing)]).toEqual([]);
+  });
+
+  it('loads no module outside the list the hashes are derived from', () => {
+    // A module the harness brought in by its own path would run without being hashed.
+    expect(MEASURE).not.toMatch(/\bload\(\s*['"`]/);
+    expect(MEASURE.match(/pathToFileURL\(/g)).toHaveLength(1);
   });
 });
+
+function existsInRepository(file: string): boolean {
+  try {
+    readFileSync(join(ROOT, file));
+    return true;
+  } catch {
+    return false;
+  }
+}
