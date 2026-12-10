@@ -57,8 +57,6 @@ const TEXT_FUNCTIONS: ReadonlyMap<string, (text: string) => string> = new Map([
   ['decodeURIComponent', decodeURIComponent],
   ['encodeURI', encodeURI],
   ['decodeURI', decodeURI],
-  ['escape', escape],
-  ['unescape', unescape],
   ['atob', atob],
   ['btoa', btoa],
 ]);

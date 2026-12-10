@@ -3071,7 +3071,7 @@ for (const [name, grammar, provider, filePath] of grammars) {
       expect(() => decodeURIComponent('%')).toThrow();
       expect(
         baseOf(`const API = decodeURIComponent('%') + '/api';\nrequest(\`\${API}/users\`);`),
-      ).toBe(undefined);
+      ).toBeUndefined();
       expect(
         baseOf(
           `const String = (v) => '/other';\nconst API = String('/v1');\nrequest(\`\${API}/users\`);`,
