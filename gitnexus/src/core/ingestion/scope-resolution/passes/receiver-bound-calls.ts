@@ -1844,6 +1844,9 @@ function emitReceiverBoundCallsInPass(
         },
       };
     };
+    const methodResultAt = inferredMethodResultsForFile(scopes, parsed);
+    const nestedMethodResult = (site: ReferenceSite) =>
+      site.nameRange && methodResultAt?.(site.inScope, site.atRange, site.nameRange);
     const fileNamespaces = namespaceContext();
     const methodResultProof = inferredMethodResultsForFile(scopes, parsed);
     const resultForReceiver = (site: ReferenceSite) =>
@@ -2438,6 +2441,7 @@ function emitReceiverBoundCallsInPass(
           resolved =
             resolveCompoundReceiverTyped(receiverName, site.inScope, scopes, index, {
               ...foldOptions,
+              invokedMethodResult: nestedMethodResult(site),
               inferBoundMethodResults: resultForReceiver(site),
             }) ?? unionReceiverSharingMember(parsed.filePath, site, memberName, foldOptions);
         } else if (returnedClass !== undefined) {
