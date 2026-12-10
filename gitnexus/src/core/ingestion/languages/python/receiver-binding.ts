@@ -88,10 +88,15 @@ export function isLocalPropertyAccessor(fnNode: SyntaxNode, expression: string):
   return false;
 }
 
+/** CPython normalizes identifiers with NFKC, so a method's name is its normalized form. */
+function methodName(fnNode: SyntaxNode): string | undefined {
+  return fnNode.childForFieldName('name')?.text.normalize('NFKC');
+}
+
 /** Static-like descriptors do not inject an instance on attribute access. */
 export function isPythonStaticLikeMethod(fnNode: SyntaxNode): boolean {
   return (
-    fnNode.childForFieldName('name')?.text === '__new__' ||
+    methodName(fnNode) === '__new__' ||
     decoratorNames(fnNode).some((name) => isBuiltinDescriptor(fnNode, name, 'staticmethod'))
   );
 }
@@ -159,7 +164,7 @@ export interface PythonBoundReceiver {
 /** Once a method is known to bind a receiver, Python determines its kind
  * from the descriptor, even when the signature has no slot to receive it. */
 export function nonStaticReceiverKind(fn: SyntaxNode, classmethod: boolean): 'class' | 'instance' {
-  const name = fn.childForFieldName('name')?.text;
+  const name = methodName(fn);
   return classmethod || name === '__init_subclass__' || name === '__class_getitem__'
     ? 'class'
     : 'instance';
@@ -208,7 +213,7 @@ export function classifyPythonBoundReceiver(fnNode: SyntaxNode): PythonBoundRece
  * that explicit parameter in arity metadata while still typing its local name.
  */
 function classifyPythonExplicitNewReceiver(fnNode: SyntaxNode): PythonBoundReceiver | null {
-  if (fnNode.childForFieldName('name')?.text !== '__new__') return null;
+  if (methodName(fnNode) !== '__new__') return null;
   const enclosingClass = findEnclosingClassDefinition(fnNode);
   const params = fnNode.childForFieldName('parameters');
   if (enclosingClass === null || params === null) return null;

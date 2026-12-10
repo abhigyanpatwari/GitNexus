@@ -228,3 +228,26 @@ class ArgDerived(ArgBase):
     @classmethod
     def explicit_cls_make_missing(cls):
         return super(ArgDerived, cls).make()
+
+
+class Spelled:
+    def __ｎew__(cls):
+        return object.__new__(cls)
+
+    def __ｉnit_subclass__(cls, **options):
+        return None
+
+    def __ｃlass_getitem__(cls, key):
+        return key
+
+
+def spelled_new():
+    return Spelled().__ｎew__(Spelled)
+
+
+def spelled_init_subclass():
+    return Spelled.__ｉnit_subclass__()
+
+
+def spelled_class_getitem():
+    return Spelled.__ｃlass_getitem__(1)

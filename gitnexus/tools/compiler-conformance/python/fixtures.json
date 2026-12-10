@@ -1,8 +1,8 @@
 {
   "compiler-conformance/python-descriptor-binding": {
     "driver": "descriptor-binding.py",
-    "sites": 33,
-    "edges": 33,
+    "sites": 37,
+    "edges": 37,
     "negativeSites": [
       {
         "file": "binding.py",
@@ -452,6 +452,12 @@
         "file": "binding.py",
         "start": "218:15",
         "end": "218:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "235:15",
+        "end": "235:34",
         "status": "external"
       }
     ],

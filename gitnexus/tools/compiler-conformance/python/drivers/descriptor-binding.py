@@ -47,3 +47,8 @@ assert arg_derived.inst_plain_arg() == arg_derived.inst_make() == arg_derived.in
 assert binding.ArgDerived.cls_make() == binding.ArgDerived.explicit_cls_make() == 1
 assert binding.ArgDerived.cls_static_arg() == 1
 assert binding.ArgDerived.cls_plain_arg_explicit_self() == 1
+
+assert type(binding.spelled_new()) is binding.Spelled
+assert binding.spelled_init_subclass() is None
+assert binding.spelled_class_getitem() == 1
+assert binding.Spelled.__dict__["__new__"].__class__ is staticmethod
