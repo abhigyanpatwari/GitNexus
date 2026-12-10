@@ -149,6 +149,8 @@ describe('Rust calls in macro arguments', () => {
     ['wrap!({ mod m { pub fn f() { inner(); } } do_work(); });', ['do_work()']],
     ['wrap!({ let f = || inner(); do_work(); });', ['do_work()']],
     ['wrap!({ let f = || inner(); f(); do_work(); });', ['do_work()']],
+    ['wrap!({ let f = || { use m::*; inner() }; do_work(); });', ['do_work()']],
+    ['wrap!({ let f = async { use m::*; inner() }; do_work(); });', ['do_work()']],
     ['wrap!({ let f = async { inner() }; do_work(); });', ['do_work()']],
     ['wrap!({ async { inner() }.await; do_work(); });', ['do_work()']],
   ])('captures the calls in %s', (body, expected) => {

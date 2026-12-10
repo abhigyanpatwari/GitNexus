@@ -191,8 +191,8 @@ describe('Rust macro argument evaluation', () => {
     'loop_macro_std_arg_break',
     'loop_macro_labeled_arg_break',
     'loop_macro_lifetime',
-    // rustc runs it 0 times, but the index cannot read a proc macro, so it may break the loop.
-    'loop_macro_unresolved',
+    // The index cannot read a proc macro, so it may break the loop; this one does (main asserts 1).
+    'loop_macro_proc_break',
   ])('%s evaluates the source call to counted', (caller) => {
     expect(edges.get(caller)).toContain('Function:src/main.rs:counted');
   });
@@ -210,6 +210,8 @@ describe('Rust macro argument evaluation', () => {
     'closure_called',
     'async_awaited',
     'async_unused',
+    'item_with_use',
+    'closure_with_use',
   ])('%s links only the call of the block around the item', (caller) => {
     expect(edges.get(caller)).toEqual(['Function:src/main.rs:counted']);
   });

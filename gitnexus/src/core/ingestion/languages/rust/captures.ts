@@ -682,6 +682,9 @@ const ATTRIBUTED_ITEMS = new Set([
   'type_item',
 ]);
 
+/** Bodies that evaluating the expression around them does not enter (`isEvaluatedIn`). */
+const HELD_BODIES = new Set(['closure_expression', 'async_block', 'const_block']);
+
 /** The item an attribute decorates, when it is one that cannot bring a name or a macro into scope. */
 function attributesPlainItem(attribute: SyntaxNode): boolean {
   let next = attribute.nextNamedSibling;
@@ -694,7 +697,8 @@ function attributesPlainItem(attribute: SyntaxNode): boolean {
  * Conditional attributes, local imports and macro definitions need a scope model of their own.
  * A local item is a scope of its own: its body runs when the item is used, not when the block
  * that declares it runs (`isEvaluatedIn` never enters it), and the name it declares is already
- * a claim of the block (`collectRustNameClaims`). So only what sits outside the items counts.
+ * a claim of the block (`collectRustNameClaims`). The same holds for a closure, an async block
+ * and a const block. So only what sits outside these bodies counts.
  * An attribute stays rejected unless it decorates a plain item: `#[cfg]` on a statement decides
  * whether it runs, and `#[macro_use]` on a `mod` brings its textual macros into the scope after it.
  */
@@ -708,7 +712,7 @@ function inCallingScope(node: SyntaxNode): boolean {
       case 'attribute_item':
         return attributesPlainItem(child);
       default:
-        return child.type.endsWith('_item') || inCallingScope(child);
+        return child.type.endsWith('_item') || HELD_BODIES.has(child.type) || inCallingScope(child);
     }
   });
 }

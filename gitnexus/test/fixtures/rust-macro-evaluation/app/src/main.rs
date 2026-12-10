@@ -235,7 +235,7 @@ fn loop_macro_arg_break() { forward!({ loop { forward!(break); } counted(); }) }
 fn loop_macro_std_arg_break() { forward!({ loop { println!("{}", { break; 1 }); } counted(); }) } // 1
 fn loop_macro_labeled_arg_break() { forward!({ 'outer: loop { loop { forward!(break 'outer); } } counted(); }) } // 1
 fn loop_macro_lifetime() { forward!({ 'outer: loop { loop { leave_to!('outer); } } counted(); }) } // 1: the label names the caller's loop
-fn loop_macro_unresolved() { forward!({ loop { opaque::erase!(); return; } counted(); }) } // 0, yet linked: the index cannot read a proc macro
+fn loop_macro_proc_break() { forward!({ loop { opaque::halt_loop!(); } counted(); }) } // 1: a proc macro the index cannot read may break
 fn loop_macro_absolute_println() { forward!({ loop { ::std::println!("x"); return; } counted(); }) } // 0
 fn loop_macro_println() { forward!({ loop { println!("x"); return; } counted(); }) } // 0
 fn loop_macro_format() { forward!({ loop { let _ = format!("x"); return; } counted(); }) } // 0
@@ -278,6 +278,8 @@ fn item_static() { forward!({ static S: i32 = konst(); counted(); }) } // 1, eva
 fn item_mod() { forward!({ mod m { pub fn run() { super::inner_call(); } } counted(); }) } // 1
 fn closure_unused() { forward!({ let _f = || inner_call(); counted(); }) } // 1
 fn closure_called() { forward!({ let f = || inner_call(); f(); counted(); }) } // 101, `f` is bound: not linked
+fn item_with_use() { forward!({ fn local() { use std::fmt::Write as _; inner_call(); } counted(); }) } // 1: the import belongs to the item
+fn closure_with_use() { forward!({ let _f = || { use std::fmt::Write as _; inner_call() }; counted(); }) } // 1: the import belongs to the closure
 async fn async_awaited() { forward!({ async { inner_call() }.await; counted(); }) } // 101
 fn async_unused() { forward!({ let _f = async { inner_call() }; counted(); }) } // 1
 
@@ -391,14 +393,14 @@ fn main() {
         [0; 7]
     );
     assert_eq!(
-        [runs(item_fn_unused), runs(item_impl), runs(item_const), runs(item_static), runs(item_mod), runs(closure_unused), runs(async_unused)],
-        [1; 7]
+        [runs(item_fn_unused), runs(item_impl), runs(item_const), runs(item_static), runs(item_mod), runs(closure_unused), runs(async_unused), runs(item_with_use), runs(closure_with_use)],
+        [1; 9]
     );
     assert_eq!([runs(item_fn_called), runs(closure_called), runs(|| { block_on(async_awaited()); })], [101; 3]);
-    assert_eq!([runs(loop_macro_break), runs(loop_macro_chain_break), runs(loop_macro_arg_break), runs(loop_macro_std_arg_break), runs(loop_macro_labeled_arg_break), runs(loop_macro_lifetime)], [1; 6]);
+    assert_eq!([runs(loop_macro_break), runs(loop_macro_chain_break), runs(loop_macro_arg_break), runs(loop_macro_std_arg_break), runs(loop_macro_labeled_arg_break), runs(loop_macro_lifetime), runs(loop_macro_proc_break)], [1; 7]);
     assert_eq!(
-        [runs(loop_macro_unresolved), runs(loop_macro_absolute_println), runs(loop_macro_println), runs(loop_macro_format), runs(loop_macro_vec), runs(loop_macro_assert), runs(loop_macro_noop), runs(loop_macro_own_loop), runs(loop_macro_labeled_own), runs(loop_macro_return), runs(loop_macro_nested_break)],
-        [0; 11]
+        [runs(loop_macro_absolute_println), runs(loop_macro_println), runs(loop_macro_format), runs(loop_macro_vec), runs(loop_macro_assert), runs(loop_macro_noop), runs(loop_macro_own_loop), runs(loop_macro_labeled_own), runs(loop_macro_return), runs(loop_macro_nested_break)],
+        [0; 10]
     );
     assert_eq!([runs_panicking(loop_macro_panic), runs_panicking(loop_macro_unreachable), runs_panicking(after_panic), runs_panicking(after_unreachable)], [0; 4]);
     assert_eq!([runs(transcriber_or_break), runs(transcriber_continue), runs(transcriber_loop_break)], [1, 2, 1]);
