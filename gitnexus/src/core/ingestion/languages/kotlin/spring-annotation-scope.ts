@@ -111,8 +111,10 @@ function supertypePaths(type: Parser.SyntaxNode): string[][] {
  * first; then an explicit import (an alias too), then a top-level class of the file, then an import
  * with `.*`. A qualified name denotes the framework's class when its qualifier is the framework's
  * package written out and another class when its qualifier is a class of the file or one it imports
- * (Spring declares no nested annotation); under any other qualifier it stays `unproven`, because the
- * file cannot show that such a package exists. A class's own members are not in scope for its own
+ * (Spring declares no nested annotation); a qualifier that begins with the file's own package leads
+ * through the classes of the file; under any other qualifier it stays `unproven`, because the file
+ * cannot show that such a package exists. The simple name of a supertype is looked up by the same
+ * scope from the supertype clause. A class's own members are not in scope for its own
  * annotations, but they are for the annotations of its members.
  */
 export function kotlinAnnotationBinder(root: Parser.SyntaxNode): KotlinAnnotationBinder {

@@ -156,8 +156,11 @@ function supertypePaths(type: Parser.SyntaxNode): string[][] {
  * in scope at the annotated declaration, which is a member type of an enclosing type, declared or
  * inherited from a supertype declared in the file, then a top-level type of the file, then a
  * single-type import (a single static import of that name too), then the types of an on-demand
- * import. A supertype that the file does not declare has members unknown here, and so has a type
- * of the same package in another file: that name stays `unproven`.
+ * import. The simple name of a supertype is looked up by the same scope from the supertype
+ * clause, so a type nested in an unrelated type is not the supertype; a qualifier that begins with
+ * the file's own package leads through the types of the file. A supertype that the file does not
+ * declare has members unknown here, and so has a type of the same package in another file: that
+ * name stays `unproven`.
  *
  * The members of the annotated type itself are not in scope for its own annotations (the scope of
  * a member is the body of the class), but they are for the annotations of its members.
