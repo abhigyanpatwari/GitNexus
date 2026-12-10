@@ -83,19 +83,34 @@ function* outerAttributes(node: SyntaxNode): Generator<SyntaxNode> {
   }
 }
 
-function exportsMacro(name: string | undefined, args?: SyntaxNode | null): boolean {
-  if (name === 'macro_export') return true;
+/** Whether the attribute is selected by cfg_attr. Unknown build predicates
+ * can hide a prelude, but cannot prove that a macro is exported. */
+export function rustAttributeMatches(
+  name: string | undefined,
+  args: SyntaxNode | null | undefined,
+  wanted: string,
+  allowUnknown: boolean,
+): boolean {
+  if (name === wanted) return true;
   if (name !== 'cfg_attr' || !args) return false;
   const [predicate, ...attributes] = cfgOperands(args);
+  const enabled = cfgPredicate(predicate ?? []);
   return (
-    cfgPredicate(predicate ?? []) === true &&
-    attributes.some(([attr, tree]) => exportsMacro(attr?.text, tree))
+    (enabled ?? allowUnknown) &&
+    attributes.some(([attr, tree]) => rustAttributeMatches(attr?.text, tree, wanted, allowUnknown))
   );
 }
 
 export function rustExportsMacro(node: SyntaxNode): boolean {
   for (const spec of outerAttributes(node)) {
-    if (exportsMacro(spec.firstNamedChild?.text, spec.childForFieldName('arguments'))) {
+    if (
+      rustAttributeMatches(
+        spec.firstNamedChild?.text,
+        spec.childForFieldName('arguments'),
+        'macro_export',
+        false,
+      )
+    ) {
       return !isExcludedRustItem(node);
     }
   }

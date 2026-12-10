@@ -828,6 +828,30 @@ const NAMESPACE_SHARING_DEFS = new Set([
   'Interface',
 ]);
 
+/** A named import is harmless when its target declares only a value of that
+ * name and has no import or re-export that could also introduce a macro. */
+function importMayBindMacroName(
+  source: ParsedImport,
+  file: string,
+  context: ImportResolutionWorkspace,
+): boolean {
+  if (!('importedName' in source)) return true;
+  const path = source.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
+  path.pop();
+  const targets = importModules(path, source, file, context);
+  if (targets?.length !== 1) return true;
+  const at = targets[0];
+  const workspace = workspaceFor(context);
+  const scope = projections(workspace).modules.get(moduleKey(at.file, at.module));
+  if (!scope) return true;
+  const name = canonicalRustIdent(source.importedName);
+  const named = workspace.importsByScope.get(scope.id);
+  if (named?.has(name) || named?.has('r#' + name) || moduleGlobs(at, workspace).length) return true;
+  if (!at.module && exportedMacrosOf(at.file, name, context).length) return true;
+  const local = scope.bindings.get(name)?.filter((entry) => entry.origin === 'local');
+  return !local?.length || local.some((entry) => NAMESPACE_SHARING_DEFS.has(entry.def.type));
+}
+
 /** Whether the module declares, imports or (at a crate root) exports a macro under `name`; a module
  * the index cannot find may. */
 function moduleBindsName(
@@ -841,7 +865,10 @@ function moduleBindsName(
   return (
     scope.bindings.get(name)?.some((binding) => NAMESPACE_SHARING_DEFS.has(binding.def.type)) ===
       true ||
-    workspace.importsByScope.get(scope.id)?.has(name) === true ||
+    workspace.importsByScope
+      .get(scope.id)
+      ?.get(name)
+      ?.some((source) => importMayBindMacroName(source, at.file, context)) === true ||
     (at.module === '' && exportedMacrosOf(at.file, name, context).length > 0)
   );
 }

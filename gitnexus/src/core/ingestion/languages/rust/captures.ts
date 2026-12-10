@@ -20,6 +20,7 @@ import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captu
 import {
   isExcludedRustItem,
   rustExportsMacro,
+  rustAttributeMatches,
   rustVisibilityTokens,
   canonicalRustIdent,
 } from './visibility.js';
@@ -173,7 +174,7 @@ function hasAttribute(item: SyntaxNode, name: string): boolean {
   for (let node = item.previousNamedSibling; node !== null; node = node.previousNamedSibling) {
     if (node.type === 'line_comment' || node.type === 'block_comment') continue;
     if (node.type !== 'attribute_item') return false;
-    if (node.namedChildren[0]?.namedChildren[0]?.text === name) return true;
+    if (namesAttribute(node, name)) return true;
   }
   return false;
 }
@@ -345,8 +346,15 @@ function standardExternCrates(root: SyntaxNode): RustExternCrate[] {
   });
 }
 
-const namesAttribute = (node: SyntaxNode, attribute: string): boolean =>
-  node.descendantsOfType('identifier').some((id) => id.text === attribute);
+function namesAttribute(node: SyntaxNode, attribute: string): boolean {
+  const spec = node.firstNamedChild;
+  return rustAttributeMatches(
+    spec?.firstNamedChild?.text,
+    spec?.childForFieldName('arguments'),
+    attribute,
+    true,
+  );
+}
 
 /** Whether the file has `#![attribute]` at its top level (an attribute is named by its
  * identifiers: a string literal that spells the name is no attribute). */
@@ -382,12 +390,11 @@ function hasOpaqueMacroPrelude(root: SyntaxNode, text: string): boolean {
     .descendantsOfType(['inner_attribute_item', 'attribute_item', 'extern_crate_declaration'])
     .some((node) => {
       if (node.type === 'extern_crate_declaration') return rebindsStandardCrate(node);
-      if (node.nextNamedSibling?.type === 'mod_item' && node.type === 'attribute_item')
-        return node
-          .descendantsOfType('identifier')
-          .some((name) => name.text !== 'macro_use' && PRELUDE_ATTRIBUTES.has(name.text));
-      // The attribute's own identifiers: a string literal that spells the name is no attribute.
-      return node.descendantsOfType('identifier').some((name) => PRELUDE_ATTRIBUTES.has(name.text));
+      const localModule =
+        node.nextNamedSibling?.type === 'mod_item' && node.type === 'attribute_item';
+      return [...PRELUDE_ATTRIBUTES].some(
+        (attr) => !(localModule && attr === 'macro_use') && namesAttribute(node, attr),
+      );
     });
 }
 

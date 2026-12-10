@@ -10,6 +10,12 @@ fn helper() -> i32 { 7 }
 mod helpers { pub fn unrelated() -> i32 { 1 } }
 mod names { pub(crate) use crate::erase_all as matches; }
 
+mod values_only { pub fn format() {} }
+mod value_reexport { pub use crate::values_only::format; }
+mod via_value_import {
+    use crate::value_reexport::*;
+    pub fn via_function_named_format() -> String { format(); format!("{}", crate::helper()) }
+}
 mod unrelated_glob {
     use crate::helpers::*;
     pub fn via_unrelated_format() -> String { let _ = unrelated(); format!("{}", crate::helper()) } // "7"
@@ -157,6 +163,7 @@ mod nest_crate {
 mod via_nest_crate { use crate::nest_crate::*; pub fn via_nest_crate_format() -> String { ci(); format!("{}", crate::helper()) } } // "7", not linked: the crate sees it
 
 fn main() {
+    assert_eq!(via_value_import::via_function_named_format(), "7");
     assert_eq!(
         [
             nest::user::via_nest_inside_format(),

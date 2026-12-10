@@ -77,6 +77,7 @@ describe('Rust macro argument evaluation', () => {
     'via_same_scope_glob',
     'sibling',
     'before_binding',
+    'before_local_format',
     // rustc: the path names a module item that evaluates its argument.
     'via_self',
     'via_super_export',
@@ -421,6 +422,7 @@ describe('Rust macro argument evaluation', () => {
   // a glob of the crate outside the index in another module (`elsewhere`) does not matter here.
   it.each([
     'via_unrelated_format',
+    'via_function_named_format',
     'via_unrelated_std_path',
     'via_std_glob_format',
     'via_other_macro_glob',

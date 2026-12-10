@@ -67,7 +67,7 @@ fn m_addr_of_mut() { let _ = unsafe { core::ptr::addr_of_mut!((*pointer_mut_of(c
 fn m_asm() { unsafe { core::arch::asm!("/* {0} */", in(reg) counted() as usize); } } // 1
 fn m_asm_named() { unsafe { core::arch::asm!("/* {x} */", x = in(reg) counted() as usize); } } // 1
 fn m_asm_inout() { unsafe { core::arch::asm!("/* {0} */", inout(reg) counted() as usize => _); } } // 1
-fn m_asm_out() { unsafe { core::arch::asm!("/* {0} */", out(reg) *slot_of(counted())); } } // 1
+fn m_asm_out() { unsafe { core::arch::asm!("/* {0} */", inout(reg) 0usize => *slot_of(counted())); } } // 1
 fn m_cfg_select() { std::cfg_select! { unix => { counted(); } _ => { counted(); } } } // 1
 fn m_stringify() -> &'static str { stringify!(counted()) } // 0
 fn m_thread_local() { thread_local! { static LOCAL: Cell<i32> = Cell::new(counted()); } } // 0: lazy

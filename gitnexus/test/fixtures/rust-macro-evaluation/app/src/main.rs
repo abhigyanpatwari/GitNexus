@@ -8,6 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use crate::take as imported_forward;
 
+fn before_local_format() -> String {
+    let value = format!("{}", helper());
+    macro_rules! format { ($($token:tt)*) => { "later" } }
+    value
+}
 fn helper() -> i32 { 7 }
 fn condition() -> bool { true }
 fn actual() -> i32 { 42 }
@@ -453,6 +458,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 fn main() {
+    assert_eq!(before_local_format(), "7");
     via_println(); via_print(); via_eprintln(); via_eprint(); via_write(); via_writeln(); via_output();
     via_log_value(); via_delayed(); assert_eq!([via_chain(), via_second(), via_cfg()], [7, 7, 0]);
     assert_eq!([via_closure_argument(), via_closure_called()], [0, 7]);

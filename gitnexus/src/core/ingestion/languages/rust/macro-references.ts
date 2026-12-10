@@ -95,7 +95,6 @@ interface MacroLookup {
   readonly imports: ParsedFile['parsedImports'];
   readonly importsNamed: VisibleImports['named'];
   readonly indexes: ScopeResolutionIndexes;
-  readonly declarations: ReadonlyMap<string, readonly SymbolDefinition[]>;
   readonly implicitPrelude: boolean;
   /** `::std`, `::core` and `::alloc` name the standard crates: no `extern crate other as std`
    * renames them in the crate. */
@@ -244,9 +243,8 @@ function resolveEvaluation(
   if (!candidates.length) return importedStandard(name, context);
   const def = selectedMacro(candidates, file, name, site);
   if (!def?.declarationRange) {
-    // A later textual declaration cannot shadow a prelude macro yet. A name
-    // also declared elsewhere may still arrive from an outer textual scope.
-    return onlyPrecedingDeclarations(name, site, file, context)
+    // Only candidates visible at this invocation can hide its standard prelude.
+    return onlyPrecedingDeclarations(candidates, site, file)
       ? importedStandard(name, context)
       : undefined;
   }
@@ -258,20 +256,16 @@ function resolveEvaluation(
 }
 
 function onlyPrecedingDeclarations(
-  name: string,
+  candidates: readonly Resolution[],
   site: ReferenceSite,
   file: ParsedFile,
-  context: MacroLookup,
 ): boolean {
-  const all = context.declarations.get(name) ?? [];
-  return (
-    all.length > 0 &&
-    all.every(
-      (d) =>
-        d.filePath === file.filePath &&
-        d.declarationRange &&
-        precedes(site.atRange, d.declarationRange),
-    )
+  return candidates.every(
+    ({ def, evidence }) =>
+      def.filePath === file.filePath &&
+      def.declarationRange &&
+      precedes(site.atRange, def.declarationRange) &&
+      evidence.some((event) => event.kind === 'local'),
   );
 }
 
@@ -376,7 +370,6 @@ interface ResolutionEnv {
   readonly paths: Parameters<typeof resolveRustQualifiedFreeCall>[4];
   readonly lookup: MacroLookup['lookup'];
   readonly definitions: ReadonlyMap<string, MacroEvaluation>;
-  readonly declarations: ReadonlyMap<string, readonly SymbolDefinition[]>;
   readonly exportable: ExportableNames;
 }
 
@@ -425,19 +418,11 @@ function exportableNamesOf(
 
 function indexMacros(files: readonly ParsedFile[]) {
   const definitions = new Map<string, MacroEvaluation>();
-  const declarations = new Map<string, SymbolDefinition[]>();
   for (const file of files) {
-    for (const def of file.localDefs) {
-      const name = def.type === 'Macro' && def.qualifiedName?.split('.').at(-1);
-      if (!name) continue;
-      const defs = declarations.get(name) ?? [];
-      defs.push(def);
-      declarations.set(name, defs);
-    }
     for (const [at, behavior] of Object.entries(rustMacroFactsOf(file).definitions ?? {}))
       definitions.set(file.filePath + ':' + at, behavior);
   }
-  return { definitions, declarations };
+  return definitions;
 }
 
 /** The nearest module scope: the items of an enclosing module are not names in a child module. */
@@ -628,7 +613,6 @@ function resolveFileMacroArguments(
     const context: MacroLookup = {
       lookup: env.lookup,
       definitions: env.definitions,
-      declarations: env.declarations,
       indexes,
       imports: visible.imports,
       importsNamed: visible.named,
@@ -689,7 +673,7 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
   paths,
 ) => {
   const replacements = new Map<string, readonly ReferenceSite[]>();
-  const { definitions, declarations } = indexMacros(files);
+  const definitions = indexMacros(files);
   const lookup = createReferenceLookup({ scopes: indexes, ownedMembersByOwner: () => [] });
   const crateOf = (file: ParsedFile) =>
     rustLayoutCrateRootOf(file.filePath, { parsedFiles: files }, paths);
@@ -716,7 +700,6 @@ export const resolveRustMacroArguments: NonNullable<ScopeResolver['resolveDepend
     paths,
     lookup,
     definitions,
-    declarations,
     exportable,
   };
 
