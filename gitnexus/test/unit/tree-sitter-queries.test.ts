@@ -213,6 +213,7 @@ ${declaration}`;
         .matches(parser.parse(source).rootNode)
         .map((match) => definitionCaptureMap(match, cppProvider))
         .find((captures) => captures['definition.method']?.text === declaration);
+      // The grammar's operator_cast node spans the type, its parameter list and the qualifier.
       expect(method?.name?.text).toBe('operator double() const');
     });
 

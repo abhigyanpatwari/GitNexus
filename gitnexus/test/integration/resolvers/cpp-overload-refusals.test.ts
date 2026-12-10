@@ -34,6 +34,10 @@ struct Right : Root {};
 struct Diamond : Left, Right {};
 struct Hidden : private Root {};
 int valueBase(Root) { return 1; }
+// Root* beats void* for a pointer to a derived class, and then the base is not usable.
+// g++ and clang++ reject pointerBase(h) and pointerBase(d) below ("'Root' is an
+// inaccessible base of 'Hidden'", "'Root' is an ambiguous base of 'AliasDiamond'"):
+// overload resolution never falls back to the void* overload.
 int pointerBase(Root*) { return 1; }
 int pointerBase(void*) { return 2; }
 int ambiguousBase(Diamond d) { return valueBase(d); }

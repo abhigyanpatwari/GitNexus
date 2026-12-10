@@ -18,6 +18,8 @@ int nullSite() { return truth(nullptr); }
 int address(int*) { return 1; }
 int address(...) { return 2; }
 int zeroLiteral() { return address(0); }
+// g++ -std=c++11 to c++23 treats a value-initialized int as a null pointer constant and runs
+// address(int*); clang++ 21 and the standard (an integer literal only) run address(...).
 int valueInitialized() { return address(int{}); }
 int text(const char*) { return 1; }
 int text(...) { return 2; }
@@ -165,6 +167,8 @@ int braced() { return Visit{}.which(); }
 int parens() { return Visit().which(); }
 `;
 
+// Only a const-qualified lvalue-ref member binds a temporary: g++ and clang++ reject the call
+// ("passing 'Object' as 'this' argument discards qualifiers") for const volatile &.
 const rejected = `struct Object {
   int only() const volatile & { return 1; }
 };

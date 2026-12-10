@@ -119,7 +119,8 @@ export function cppObjectCanBind(
   if (!method || !receiver) return true;
   if (!includesCv(method.cv, receiver.cv)) return false;
   if (!method.category || !receiver.category || method.category === receiver.category) return true;
-  // An explicitly lvalue-qualified const member can bind a temporary through const X&.
+  // An explicitly lvalue-qualified const member can bind a temporary through const X&. A
+  // `const volatile &` member cannot: g++ rejects `Object{}.only()` as discarding qualifiers.
   return method.category === 'lvalue' && method.cv === 'const';
 }
 

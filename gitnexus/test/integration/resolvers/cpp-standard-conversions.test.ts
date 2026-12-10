@@ -51,6 +51,8 @@ int aliased(const int&) { return 2; }
 int litprobe() { return aliased(1); }`,
   },
   {
+    // [dcl.init.ref]: only a non-volatile const lvalue reference binds the prvalue 1, so
+    // g++ -std=c++20 skips const volatile int& and runs the ellipsis overload (line 3).
     name: 'volatile ref',
     caller: 'volprobe',
     callee: 'bindcv',

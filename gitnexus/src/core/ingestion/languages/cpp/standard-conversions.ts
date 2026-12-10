@@ -77,6 +77,8 @@ function pointerReferenceCost(arg: Shape, param: Shape, ref: string, cost: numbe
 
 function referenceBindingRank(arg: Shape, param: Shape, ref: string, cost: number): number {
   const valueCategory = category(arg);
+  // [dcl.init.ref]: an rvalue binds an lvalue reference only when it is exactly const. A
+  // `const volatile int&` is rejected for the prvalue `1` (g++ runs the ellipsis overload).
   if (param.forwardingReference || (ref === 'lvalue-ref' && referenceCv(param) === 'const')) {
     return valueCategory === 'rvalue' && ref === 'lvalue-ref' ? cost + 0.0625 : cost;
   }
