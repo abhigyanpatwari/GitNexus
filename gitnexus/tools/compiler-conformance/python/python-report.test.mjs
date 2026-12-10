@@ -715,6 +715,58 @@ test('a pinned raising site names its exception class and an external site names
   );
 });
 
+test('an exception while evaluating arguments never enters the outer call and leaves it to an unexecuted pin', () => {
+  const ref = runReport(`def f(*a, **k): pass
+def g(): raise KeyError('g')
+def bad(): raise ValueError('bad')
+def h(x): return x
+def run():
+    try: f(g())
+    except KeyError: pass
+    try: f(1, *bad())
+    except ValueError: pass
+    try: f(**bad())
+    except ValueError: pass
+    try: f(x=g())
+    except KeyError: pass
+    try: f(h(g()))
+    except KeyError: pass
+    try: f(1 / 0)
+    except ZeroDivisionError: pass
+    try: f(undefined_name)
+    except NameError: pass`);
+  // CPython never enters f: the only entered callables are the raising argument calls.
+  assert.deepEqual(
+    [...new Set(ref.sites.map((site) => site.target))],
+    ['sample.py#2:0', 'sample.py#3:0'],
+  );
+  assert.deepEqual(
+    ref.observations
+      .filter((site) => site.status === 'raises')
+      .map((site) => [site.start, site.end, site.exception]),
+    [
+      ['6:11', '6:14', 'KeyError'],
+      ['8:15', '8:20', 'ValueError'],
+      ['10:13', '10:18', 'ValueError'],
+      ['12:13', '12:16', 'KeyError'],
+      ['14:13', '14:16', 'KeyError'],
+    ],
+  );
+  const reached = new Set([...ref.sites, ...ref.observations].map((site) => site.start + site.end));
+  const outer = ref.calls.filter((call) => !reached.has(call.start + call.end));
+  assert.deepEqual(
+    outer.map((call) => call.start),
+    ['6:9', '8:9', '10:9', '12:9', '14:9', '14:11', '16:9', '18:9'],
+  );
+  const config = {
+    negativeSites: ref.observations.filter(
+      (site) => site.status === 'raises' || site.status === 'external',
+    ),
+  };
+  assert.throws(() => verifyDriverCoverage(ref, config), /did not exercise sample\.py:6:9\.\.6:15/);
+  verifyDriverCoverage(ref, { ...config, unexecuted: outer });
+});
+
 test('rejects duplicate fixture registrations before one driver can overwrite another', () => {
   const dir = writeFixture('def shared(): return 42\ndef run(): return shared()');
   const entry = 'from sample import run; assert run() == 42';
