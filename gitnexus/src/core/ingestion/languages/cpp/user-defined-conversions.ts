@@ -188,6 +188,29 @@ export function cppUserDefinedConversionOrder(
   );
 }
 
+function qualifiedConstructorOwner(
+  owner: ParsedFile['scopes'][number],
+  scopes: ReadonlyMap<ScopeId, ParsedFile['scopes'][number]>,
+  name: string,
+): string | undefined {
+  const parts = [name];
+  for (let id = owner.parent; id; ) {
+    const parent = scopes.get(id);
+    if (!parent) return undefined;
+    if (parent.kind === 'Module') break;
+    const def =
+      parent.kind === 'Namespace'
+        ? parent.ownedDefs.find((candidate) => candidate.type === 'Namespace')
+        : parent.kind === 'Class' && parent.ownedDefs.find(isClassLike);
+    if (!def) return undefined;
+    const enclosing = normalizedSimpleName(def);
+    if (!enclosing) return undefined;
+    parts.unshift(enclosing);
+    id = parent.parent;
+  }
+  return parts.length > 1 ? parts.join('::') : undefined;
+}
+
 export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
   const scopesById = new Map<ScopeId, (typeof parsed.scopes)[number]>();
   for (const scope of parsed.scopes) scopesById.set(scope.id, scope);
@@ -217,13 +240,17 @@ export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
         def.parameterTypes?.[0] &&
         (def.requiredParameterCount ?? def.parameterTypes.length) <= 1
       ) {
-        registerPendingCppUserDefinedConversion(def.parameterTypes[0], className, className, {
-          targetTypeClass: classifyCppParameterType(className),
-          constructorParameter: def.parameterTypeClasses?.[0],
-          requiresSelection:
-            requiresSelection ||
-            (def.templateConstraints as CppConstraintPayload | undefined)?.emptyPackNeedsSelection,
-        });
+        const qualified = qualifiedConstructorOwner(classScope, scopesById, className);
+        for (const target of qualified ? [className, qualified] : [className]) {
+          registerPendingCppUserDefinedConversion(def.parameterTypes[0], target, target, {
+            targetTypeClass: classifyCppParameterType(target),
+            constructorParameter: def.parameterTypeClasses?.[0],
+            requiresSelection:
+              requiresSelection ||
+              (def.templateConstraints as CppConstraintPayload | undefined)
+                ?.emptyPackNeedsSelection,
+          });
+        }
         continue;
       }
       const convTarget = conversionOperatorTarget(def);

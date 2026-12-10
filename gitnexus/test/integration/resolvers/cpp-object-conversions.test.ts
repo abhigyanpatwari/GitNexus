@@ -95,6 +95,11 @@ struct FromLong { FromLong(long) {} };
 int build(FromInt) { return 1; }
 int build(FromLong) { return 2; }
 int refuseTwoConstructors() { return build(1); }
+namespace app { struct Box { Box(int) {} }; }
+namespace other { struct Box { explicit Box(int) {} }; }
+int qualifiedBuild(app::Box) { return 1; }
+int qualifiedBuild(other::Box) { return 2; }
+int qualifiedConstructor() { return qualifiedBuild(1); }
 `;
 
 const afterConversionTargets = [
@@ -102,6 +107,7 @@ const afterConversionTargets = [
   ['rankFloatToDouble', 'widening', 'int widening(double)'],
   ['rankFloatToWider', 'wider', 'int wider(double)'],
   ['rankOverBool', 'truth', 'int truth(int)'],
+  ['qualifiedConstructor', 'qualifiedBuild', 'int qualifiedBuild(app::Box)'],
 ];
 
 // GraphNode.startLine is the zero-based Tree-sitter row of the declaration.
