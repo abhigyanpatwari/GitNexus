@@ -767,7 +767,11 @@ const CANDIDATES = `namespace Model {
     }
     public unsafe class Pointer {
         static int Run() => 23;
+        static void Fill(int a, string b) { }
         public delegate*<int> Op = &Run;
+        // The return type is a direct child of the pointer type, not a parameter, so Op takes no
+        // arguments and Fill takes two: Roslyn reports CS8756 for a call with another count.
+        public delegate*<int, string, void> Fill2 = &Fill;
     }
     public class BoxBase { }
     public class Box<T> : BoxBase { }
@@ -786,6 +790,7 @@ namespace Imported {
         public static string TicketStamp(this Ticket x) => "stamp-field";
         public static string Pack(this Ticket x, object v) => "extension";
         public static int Op(this Pointer x) => 811;
+        public static int Fill2(this Pointer x) => 812;
         public static string Tier(this Ticket x) => "outer";
         private static string Access(this Ticket x) => "private";
         public static string Closed(this Box<int> x) => "int-box";
@@ -851,6 +856,7 @@ namespace Client {
         public static string TypedField(Ticket x) => x.TicketStamp();
         public static string ArrayCall(Ticket x) => x.Pack(null);
         public static unsafe int PointerCall(Pointer x) => x.Op();
+        public static unsafe void PointerArguments(Pointer x) => x.Fill2(1, "a");
         public static string Conversion(Ticket x) => x.Widen(5U);
         public static string TierCall(Ticket x) => x.Tier();
         public static string AccessCall(Ticket x) => x.Access();
@@ -889,6 +895,8 @@ public class Rejected {
     static int slot;
     static readonly Stamp frozen;
     public string OutsideSbyte(Ticket x) => x.TinyOnly(1000);
+    public unsafe void PointerTooFew(Pointer x) => x.Fill2(1);
+    public unsafe int PointerTooMany(Pointer x) => x.Op(1);
     public string ClosedMismatch(Box<string> x) => x.ExactOnly();
     public string Ambiguous(Ticket x) => x.Cross(1);
     public string Sibling(Ticket x) => x.Invisible();
@@ -924,6 +932,7 @@ const COMPILING_ROWS: readonly ExpectedCall[] = [
   ['TypedField', 'TicketStamp', 'Method:Candidates.cs:Candidates.TicketStamp#1'],
   ['ArrayCall', 'Pack', 'Method:Candidates.cs:Ticket.Pack'],
   ['PointerCall', 'Op', 'Property:Candidates.cs:Pointer.Op'],
+  ['PointerArguments', 'Fill2', 'Property:Candidates.cs:Pointer.Fill2'],
   ['Conversion', 'Widen', undefined],
   ['TierCall', 'Tier', 'Method:Calls.cs:Local.Tier#1'],
   ['AccessCall', 'Access', 'Method:Candidates.cs:Safe.Access#1'],
@@ -964,6 +973,8 @@ const YES_VISIBLE = 'Method:Candidates.cs:Yes.Visible#1';
 
 const REJECTED_ROWS: readonly ExpectedCall[] = [
   ['OutsideSbyte', 'TinyOnly', undefined],
+  ['PointerTooFew', 'Fill2', undefined],
+  ['PointerTooMany', 'Op', undefined],
   ['ClosedMismatch', 'ExactOnly', undefined],
   ['Ambiguous', 'Cross', undefined],
   ['Sibling', 'Invisible', undefined],

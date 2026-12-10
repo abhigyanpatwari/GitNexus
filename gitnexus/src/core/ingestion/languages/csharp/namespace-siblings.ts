@@ -184,11 +184,12 @@ function rawStringText(line: string, from: number, frame: RawFrame, frames: Scan
   const runs = /"+|\{+/gu;
   runs.lastIndex = from;
   for (let run = runs.exec(line); run; run = runs.exec(line)) {
-    if (run[0][0] === '"' && run[0].length >= frame.fence) {
+    const text = run[0];
+    if (text.startsWith('"') && text.length >= frame.fence) {
       frames.pop();
       return runs.lastIndex;
     }
-    if (run[0][0] === '{' && frame.holes && run[0].length >= frame.holes) {
+    if (text.startsWith('{') && frame.holes && text.length >= frame.holes) {
       frames.push({ kind: 'hole', depth: frame.holes });
       return runs.lastIndex;
     }
@@ -213,39 +214,72 @@ function interpolationText(
   return line.length;
 }
 
-function codeToken(line: string, from: number, frames: ScanFrame[]): number {
-  const tokens = /\/\/|\/\*|(?:\$@|@\$|@)"|\$*"+|'|[{}]/gu;
-  tokens.lastIndex = from;
-  const token = tokens.exec(line)?.[0];
-  const end = tokens.lastIndex;
-  if (!token || token === '//') return line.length;
-  if (token === "'" || token === '"') return quotedEnd(line, end, token);
+function runEnd(line: string, from: number, char: string): number {
+  let end = from;
+  while (line.startsWith(char, end)) end++;
+  return end;
+}
+
+/** A `$` run opens a literal only when a quote run (or `@"`) follows it. Returns the
+ * offset to resume from; a run that opens nothing is skipped whole, so a long run of
+ * dollar signs is read once. */
+function dollarToken(line: string, at: number, frames: ScanFrame[]): number {
+  const dollars = runEnd(line, at, '$');
+  if (line.startsWith('@"', dollars)) {
+    frames.push({ kind: 'text', verbatim: true });
+    return dollars + 2;
+  }
+  const quotes = runEnd(line, dollars, '"');
+  const count = quotes - dollars;
+  if (count === 1 && dollars - at === 1) frames.push({ kind: 'text', verbatim: false });
+  else if (count >= 3) frames.push({ kind: 'raw', fence: count, holes: dollars - at });
+  return quotes;
+}
+
+/** Consumes the token starting at `at`. A candidate character that starts no token is
+ * left for the caller to skip, which reports it by returning `at + 1`. */
+function codeTokenAt(line: string, at: number, frames: ScanFrame[]): number {
+  const char = line[at];
   const frame = frames.at(-1);
-  switch (token) {
-    case '/*':
-      frames.push({ kind: 'block' });
-      break;
-    case '@"':
-      frames.push({ kind: 'verbatim' });
-      break;
-    case '$@"':
-    case '@$"':
-    case '$"':
-      frames.push({ kind: 'text', verbatim: token.length === 3 });
-      break;
+  switch (char) {
+    case '/':
+      if (line.startsWith('//', at)) return line.length;
+      if (line.startsWith('/*', at)) frames.push({ kind: 'block' });
+      return at + 2;
+    case '@':
+      if (line.startsWith('"', at + 1)) {
+        frames.push({ kind: 'verbatim' });
+        return at + 2;
+      }
+      if (line.startsWith('$"', at + 1)) {
+        frames.push({ kind: 'text', verbatim: true });
+        return at + 3;
+      }
+      return at + 1;
+    case '$':
+      return dollarToken(line, at, frames);
+    case '"': {
+      const quotes = runEnd(line, at, '"');
+      if (quotes - at === 1) return quotedEnd(line, quotes, '"');
+      if (quotes - at >= 3) frames.push({ kind: 'raw', fence: quotes - at, holes: 0 });
+      return quotes;
+    }
+    case "'":
+      return quotedEnd(line, at + 1, "'");
     case '{':
       if (frame?.kind === 'hole') frame.depth++;
-      break;
-    case '}':
+      return at + 1;
+    default:
       if (frame?.kind === 'hole' && --frame.depth === 0) frames.pop();
-      break;
-    default: {
-      const holes = token.length - token.replaceAll('$', '').length;
-      const fence = token.length - holes;
-      if (fence >= 3) frames.push({ kind: 'raw', fence, holes });
-    }
+      return at + 1;
   }
-  return end;
+}
+
+function codeToken(line: string, from: number, frames: ScanFrame[]): number {
+  const starts = /\/[/*]|[$@"'{}]/gu;
+  starts.lastIndex = from;
+  const start = starts.exec(line);
+  return start ? codeTokenAt(line, start.index, frames) : line.length;
 }
 
 function multilineEnd(line: string, from: number, frame: ScanFrame): number {

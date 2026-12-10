@@ -35,7 +35,7 @@ function intLiteral(node: SyntaxNode | null): bigint | undefined {
 }
 
 function checkedInteger(node: SyntaxNode): ExpressionEvidence | undefined {
-  const expr = node.firstNamedChild;
+  const expr = node.type === 'binary_expression' ? node : node.firstNamedChild;
   if (expr?.type === 'cast_expression') return castEvidence(expr);
   if (expr?.type !== 'binary_expression') return undefined;
   const left = intLiteral(expr.childForFieldName('left'));
@@ -129,6 +129,7 @@ export function expressionEvidence(expr: SyntaxNode): ExpressionEvidence | undef
         : undefined;
     }
     case 'checked_expression':
+    case 'binary_expression':
       return checkedInteger(expr);
     case 'cast_expression':
       return castEvidence(expr);

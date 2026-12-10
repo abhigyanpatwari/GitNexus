@@ -109,8 +109,14 @@ const HANDLERS = `using System;
 namespace App;
 
 public class Handlers {
+    public Handlers(params Invoice[] filerows) {
+        filerows[0].Ship();
+    }
     void UseParams(params Invoice[] filerows) {
         filerows[0].Ship();
+    }
+    void UseLocalParams() {
+        void LocalParams(params Invoice[] filerows) => filerows[0].Ship();
     }
     void UseLambda() {
         Action<Invoice[]> f = filerows => filerows[0].Ship();
@@ -145,6 +151,9 @@ const ROWS: readonly Row[] = [
   // not leak into either caller, including the unscoped lambda parameter.
   { source: 'UseParams', member: 'Ship', targets: ['Method:Models.cs:Invoice.Ship#0'] },
   { source: 'UseLambda', member: 'Ship', targets: [] },
+  // A params array binds in a constructor and in a local function as well as in a method.
+  { source: 'Handlers', member: 'Ship', targets: ['Method:Models.cs:Invoice.Ship#0'] },
+  { source: 'LocalParams', member: 'Ship', targets: ['Method:Models.cs:Invoice.Ship#0'] },
 ];
 
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(

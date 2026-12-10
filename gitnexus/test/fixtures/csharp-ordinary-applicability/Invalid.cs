@@ -22,3 +22,13 @@ public class Invalid {
 public partial class PartialCalls {
     public string BadPartial() => this.Across("text");
 }
+
+public class ReviewNegative : ReviewCalls {
+    public class ArgumentException { }
+    public string UnrelatedException(ArgumentException value) => ReviewCalls.ExceptionOnly(value);
+    public EmptyValue BadStruct() => new EmptyValue(1);
+    public string MissingInstance() {
+        static string ReadStatic() => this.InstanceValue();
+        return ReadStatic();
+    }
+}

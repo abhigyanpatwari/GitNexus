@@ -20,8 +20,19 @@ function referenceElement(def: SymbolDefinition, scopes: ScopeResolutionIndexes)
   );
 }
 
-function arrayElementIdentity(type: string): string {
-  return type === 'object?' || type === 'string?' ? type.slice(0, -1) : type;
+function arrayElementIdentity(
+  type: string,
+  scope?: ScopeId,
+  scopes?: ScopeResolutionIndexes,
+): string {
+  if (!type.endsWith('?')) return type;
+  const name = type.slice(0, -1);
+  if (name === 'object' || name === 'string') return name;
+  if (!scope || !scopes || isCsharpReservedTypeKeyword(name)) return type;
+  const definition = findClassBindingInScope(scope, name, scopes, undefined, {
+    uniqueQualifiedNameFallback: false,
+  });
+  return definition && referenceElement(definition, scopes) ? name : type;
 }
 
 /** Array covariance uses reference conversion between elements. Boxing and
@@ -29,8 +40,8 @@ function arrayElementIdentity(type: string): string {
 function elementFit(from: string, to: string, ctx?: TypeContext): Fit {
   // Nullable reference annotations are erased; a nullable value element is
   // a distinct type and still cannot be boxed through array covariance.
-  from = arrayElementIdentity(from);
-  to = arrayElementIdentity(to);
+  from = arrayElementIdentity(from, ctx?.caller, ctx?.scopes);
+  to = arrayElementIdentity(to, ctx?.declaration, ctx?.scopes);
   if (isCsharpReservedTypeKeyword(from.replace(/\?$/u, ''))) {
     if (from === to || (from === 'string' && to === 'object')) return 'yes';
     return isCsharpReservedTypeKeyword(to.replace(/\?$/u, '')) ? 'no' : 'unknown';

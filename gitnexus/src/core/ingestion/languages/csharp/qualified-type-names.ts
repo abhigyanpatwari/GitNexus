@@ -178,6 +178,19 @@ const reflectionTypes: Compilation = {
   globals: [],
 };
 
+const exceptionDefinition: SymbolDefinition[] = [];
+const systemExceptionDefinition: SymbolDefinition[] = [];
+const argumentExceptionDefinition: SymbolDefinition[] = [];
+const exceptionTypes: Compilation = {
+  types: new Map([
+    ['System.Exception', exceptionDefinition],
+    ['System.SystemException', systemExceptionDefinition],
+    ['System.ArgumentException', argumentExceptionDefinition],
+  ]),
+  namespaces: new Set(['System']),
+  globals: [],
+};
+
 const frameworkPrimitives: Compilation = {
   types: new Map(
     Array.from(CSHARP_PREDEFINED_TYPE_ALIASES.values(), (name): [string, SymbolDefinition[]] => [
@@ -660,7 +673,9 @@ class CsharpConstructorNames {
         return undefined;
       return csharpSystemKeyword(bound.path);
     }
-    return raw;
+    return raw === 'dynamic' || raw === 'void' || CSHARP_PREDEFINED_TYPE_ALIASES.has(raw)
+      ? raw
+      : undefined;
   }
 
   private lookup(
@@ -811,6 +826,12 @@ export function createCsharpInvocationTypeNames(
     if (!groups) return undefined;
     return groups.length === 1 ? groups[0] : [];
   }
+  function exceptionAt(raw: string, filePath: string, id: ScopeId) {
+    const file = parsed.get(filePath);
+    const scope = file && csharpNameScopes(file).get(id);
+    if (!scope || listParametersAt(file, id)?.has(canonicalName(raw))) return undefined;
+    return names.frameworkBinding(raw, scope, exceptionTypes);
+  }
   function lookup(owner: SymbolDefinition, spelling: string) {
     const scope = owners.get(owner.nodeId);
     const groups = scope && names.targets(spelling, scope);
@@ -819,6 +840,26 @@ export function createCsharpInvocationTypeNames(
   return {
     lookup,
     sourcePartsAt,
+    frameworkExceptionConversion(
+      from: string,
+      callerFile: string,
+      caller: ScopeId,
+      to: string,
+      declarationFile: string,
+      declaration: ScopeId,
+    ): boolean {
+      const actual = exceptionAt(from, callerFile, caller);
+      const target = exceptionAt(to, declarationFile, declaration);
+      if (target === exceptionDefinition)
+        return (
+          actual === argumentExceptionDefinition ||
+          actual === systemExceptionDefinition ||
+          actual === target
+        );
+      if (target === systemExceptionDefinition)
+        return actual === argumentExceptionDefinition || actual === target;
+      return target === argumentExceptionDefinition && actual === target;
+    },
     constructedPartsAt(filePath: string, id: ScopeId, raw: string) {
       if (!raw.includes('<')) return undefined;
       const path = writtenCsharpTypePath(raw).path;

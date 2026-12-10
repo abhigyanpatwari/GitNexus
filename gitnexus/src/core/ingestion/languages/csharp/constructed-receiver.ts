@@ -13,6 +13,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { producerTypeRef } from '../../scope-resolution/passes/imported-return-types.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { withoutTypeComments } from '../../utils/type-parameters.js';
 import { typeApplicationArguments } from '../../utils/template-arguments.js';
 import { actualArguments, matchExtensionArguments } from './extension-applicability.js';
 import {
@@ -20,6 +21,7 @@ import {
   hasEnclosingInstance,
   invocationFacts,
   invocationTypeNames,
+  valueTypeOf,
 } from './extension-facts.js';
 import { canonicalName } from './identifiers.js';
 import { invocationHierarchy } from './invocation-hierarchy.js';
@@ -65,12 +67,25 @@ function writtenReceiver(
 ): ConstructedReceiver | undefined {
   const file = scopes.scopeTree.getScope(scope)?.filePath;
   if (!file) return undefined;
-  const args = typeApplicationArguments(raw);
+  const spelling = withoutTypeComments(raw).trim();
+  const annotated = spelling.endsWith('?');
+  const underlying = annotated ? spelling.slice(0, -1).trimEnd() : spelling;
+  const args = typeApplicationArguments(underlying);
   const names = invocationTypeNames(scopes);
   const parts = args
-    ? names?.constructedPartsAt(file, scope, raw)
-    : names?.sourcePartsAt(file, scope, raw);
-  if (!parts) return undefined;
+    ? names?.constructedPartsAt(file, scope, underlying)
+    : names?.sourcePartsAt(file, scope, underlying);
+  if (!parts?.length) return undefined;
+  // A nullable reference annotation preserves the receiver. Nullable<T> does not.
+  if (
+    annotated &&
+    parts.some(
+      (part) =>
+        !['Class', 'Record', 'Interface', 'Delegate'].includes(part.type) ||
+        valueTypeOf(part, scopes) !== undefined,
+    )
+  )
+    return undefined;
   const values: TypeArgument[] = [];
   for (const arg of args ?? []) {
     const value = scopedArgument(arg, scope, parent);

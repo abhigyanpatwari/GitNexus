@@ -245,6 +245,27 @@ function nativeInputFit(
 
 /** A shadowed native integer spelling denotes the declaration's type. Its
  * conversions depend on its using alias or on a source conversion operator. */
+/** The native integer name can be shadowed, but an argument for any other formal is checked
+ * on its own: when one of those cannot convert, the method is inapplicable whatever `nint`
+ * means. Only positional calls of a fixed-arity method are paired. */
+function otherArgumentRuledOut(
+  params: readonly ExtensionParameter[],
+  part: SymbolDefinition,
+  ctx: Lookup,
+): boolean {
+  if (params.length !== ctx.args.length || params.some((p) => p.variadic)) return false;
+  if (ctx.args.some((arg) => arg.name)) return false;
+  return params.some(
+    (param, i) =>
+      !isCsharpNativeInteger(param.type.replace(/\?$/u, '')) &&
+      matchExtensionArguments([ctx.args[i]], [{ ...param, optional: true }], {
+        caller: ctx.site.inScope,
+        declaration: declaringScope(part) ?? ctx.site.inScope,
+        scopes: ctx.scopes,
+      }).fit === 'no',
+  );
+}
+
 function contextualNativeFit(
   method: SymbolDefinition,
   params: readonly ExtensionParameter[],
@@ -257,6 +278,7 @@ function contextualNativeFit(
     csharpArityCompatibility(method, { arity: ctx.site.arity }) === 'incompatible'
   )
     return 'no';
+  if (otherArgumentRuledOut(params, part, ctx)) return 'no';
   const param = params[0];
   const arg = ctx.args[0];
   if (params.length !== 1 || ctx.args.length !== 1 || !isCsharpReservedTypeKeyword(arg.type))

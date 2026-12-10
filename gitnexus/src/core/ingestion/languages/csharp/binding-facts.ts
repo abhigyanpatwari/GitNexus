@@ -61,17 +61,21 @@ function implicitNativeInputs(
     .map((op) => nativeConversionInput(op, name, parametersOf));
 }
 
-/** A complete, non-abstract class without a primary or declared constructor
- * has exactly its parameterless constructor. Missing cached facts stay undecided. */
+/** A complete class or struct without an instance constructor accepts no arguments. */
 function hasImplicitDefaultConstructor(decl: SyntaxNode, partial: boolean): boolean {
-  if (decl.type !== 'class_declaration' || partial) return false;
+  const ordinaryType = decl.type === 'class_declaration' || decl.type === 'struct_declaration';
+  const recordStruct =
+    decl.type === 'record_declaration' && decl.children.some((c) => c.type === 'struct');
+  if ((!ordinaryType && !recordStruct) || partial || decl.hasError) return false;
   const modifiers = collectModifierTexts(decl);
   if (modifiers.has('abstract') || modifiers.has('static')) return false;
   const body = decl.childForFieldName('body');
   return (
     !!body &&
     !decl.namedChildren.some((node) => node.type === 'parameter_list') &&
-    !body.namedChildren.some((node) => node.type === 'constructor_declaration')
+    !body.namedChildren.some(
+      (node) => node.type === 'constructor_declaration' || node.type.startsWith('preproc_'),
+    )
   );
 }
 

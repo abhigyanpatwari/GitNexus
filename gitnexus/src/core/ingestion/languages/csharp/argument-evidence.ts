@@ -1,5 +1,6 @@
 import type { Range } from 'gitnexus-shared';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { expressionEvidence } from './expression-evidence.js';
 import { collectModifierTexts } from '../../field-extractors/configs/helpers.js';
 
 export type ArgumentValue = string | MemberExpression;
@@ -42,13 +43,25 @@ function constantInteger(field: SyntaxNode, name: Range, type: string): string |
   return constantIntegerValue(type, variable?.lastNamedChild);
 }
 
+function integerSuffixStart(token: string): number {
+  let end = token.length;
+  while (end > 0 && 'uUlL'.includes(token[end - 1])) end--;
+  return end;
+}
+
 /** An int or long initializer must have an implicit conversion to its declared type. */
 export function constantIntegerValue(
   type: string,
   value: SyntaxNode | null | undefined,
 ): string | undefined {
-  if (value?.type !== 'integer_literal' || (type !== 'int' && type !== 'long')) return undefined;
-  const suffix = /[ul]+$/iu.exec(value.text)?.[0] ?? '';
+  if (!value || (type !== 'int' && type !== 'long')) return undefined;
+  if (value.type !== 'integer_literal') {
+    const evidence = expressionEvidence(value);
+    return evidence && (evidence.type === 'int' || evidence.type === type)
+      ? evidence.integer
+      : undefined;
+  }
+  const suffix = value.text.slice(integerSuffixStart(value.text));
   if (type === 'int' ? suffix.length > 0 : /u/i.test(suffix) && /l/i.test(suffix)) return undefined;
   const integer = integerConstantValue(value.text);
   const limit = type === 'int' ? 2147483647n : 9223372036854775807n;
@@ -56,7 +69,7 @@ export function constantIntegerValue(
 }
 
 export function integerConstantValue(token: string): bigint | undefined {
-  const digits = token.replace(/[ul]+$/iu, '').replaceAll('_', '');
+  const digits = token.slice(0, integerSuffixStart(token)).replaceAll('_', '');
   if (!digits) return undefined;
   try {
     return BigInt(digits);

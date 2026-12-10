@@ -110,6 +110,39 @@ checkInvocations(
   ],
 );
 
+// Every spelling of the root class ends the base chain; a source type named Object does not.
+checkInvocations(
+  'object-bases',
+  ['Program.cs'],
+  [
+    ['FromLower', 'Pick', 'Method:Program.cs:Ext.Pick#1~Lower'],
+    ['FromQualified', 'Pick', 'Method:Program.cs:Ext.Pick#1~Qualified'],
+    ['FromGlobal', 'Pick', 'Method:Program.cs:Ext.Pick#1~Global'],
+    ['FromImported', 'Pick', 'Method:Program.cs:Ext.Pick#1~Imported'],
+    ['FromMixed', 'Pick', 'Method:Program.cs:Ext.Pick#1~Mixed'],
+    ['FromDeep', 'Pick', 'Method:Program.cs:Ext.Pick#1~Qualified'],
+    ['Run', 'Pick', 'Method:Program.cs:ShadowExt.Pick#1'],
+  ],
+  [['Wrong', 'Plain', 'overload-inapplicable', 'csharp-extension-method-inapplicable']],
+);
+
+// A method with a native integer formal is inapplicable when another argument cannot convert,
+// so the extension method of the same name runs (Roslyn binds Ext.A, Ext.D and Ext.E).
+checkInvocations(
+  'native-multi',
+  ['Program.cs'],
+  [
+    ['AExt', 'A', 'Method:Program.cs:Ext.A#3'],
+    ['DExt', 'D', 'Method:Program.cs:Ext.D#4'],
+    ['EExt', 'E', 'Method:Program.cs:Ext.E#3'],
+  ],
+  [
+    ['CBad', 'C', 'overload-inapplicable', 'incompatible-argument'],
+    ['AArity', 'A', 'overload-inapplicable', 'incompatible-argument'],
+    ['AInst', 'A', 'overload-unknown'],
+  ],
+);
+
 checkInvocations(
   'out-declarations',
   ['Program.cs'],
@@ -255,6 +288,7 @@ checkInvocations(
     ['cInherited', 'Nested', 'Method:Unrelated.cs:Derived.Nested#1'],
     ['cNative', 'Native', 'Method:Program.cs:Ext.Native#2'],
     ['cNativeU', 'NativeU', 'Method:Program.cs:Ext.NativeU#2'],
+    ['cNativeChar', 'Prefer', 'Method:Program.cs:Service.Prefer#1~nint'],
     ['cUnrelated', 'Check', 'Method:Unrelated.cs:Proof.Check#2'],
   ],
   [],

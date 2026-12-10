@@ -7,5 +7,6 @@ class Rejected {
   public string Select(Store<int> r) => r.Select(1);
   public string Extension(Store<int> r) => r.Ext();
   public string Field(Store<int> r) => r.Field();
+  public string ThroughInvalid(Store<int> value) => value.Next.Zero();
   public string OwnField() => this.store.Zero();
 }

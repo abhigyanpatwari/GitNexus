@@ -228,6 +228,14 @@ export function recordExtensionDeclaration(
   }
   const method = nodes['@declaration.method'];
   if (method) recordMethod(facts, method, name);
+  const local = nodes['@declaration.function'];
+  if (local?.type === 'local_function_statement') {
+    facts.methodAccess ??= {};
+    facts.methodAccess[nodePosition(name)] = {
+      isPublic: false,
+      isStatic: hasModifier(local, 'static'),
+    };
+  }
   const value =
     nodes['@declaration.struct'] ?? nodes['@declaration.enum'] ?? nodes['@declaration.record'];
   if (
@@ -347,6 +355,23 @@ export function installExtensionFacts(
     const facts = parsed.captureSideChannel as FileFacts | undefined;
     if (facts?.calls && facts.signatures && facts.nonInvocable) byFile.set(parsed.filePath, facts);
   }
+  // The pipeline releases its ParsedFile array when scopes spill. Read scopes by
+  // ID through the same tree before and after the spill, without pinning its payloads.
+  const nameFiles: ParsedFile[] = files
+    .filter((file) => byFile.has(file.filePath))
+    .map((file) => {
+      const ids = file.scopes.map((scope) => scope.id);
+      return {
+        filePath: file.filePath,
+        moduleScope: file.moduleScope,
+        parsedImports: file.parsedImports,
+        localDefs: file.localDefs,
+        referenceSites: file.referenceSites.filter((site) => site.kind === 'inherits'),
+        get scopes() {
+          return ids.flatMap((id) => scopes.scopeTree.getScope(id) ?? []);
+        },
+      };
+    });
   const events = new Set([...byFile.values()].flatMap((facts) => facts.events ?? []));
   let names: ReturnType<typeof createCsharpInvocationTypeNames> | undefined;
   workspaces.set(scopes.scopeTree, {
@@ -354,11 +379,7 @@ export function installExtensionFacts(
     tiers: new Map(),
     events,
     names: () => {
-      if (!names)
-        names = createCsharpInvocationTypeNames(
-          files.filter((file) => byFile.has(file.filePath)),
-          config?.constructorProjects,
-        );
+      if (!names) names = createCsharpInvocationTypeNames(nameFiles, config?.constructorProjects);
       return names;
     },
   });
@@ -438,8 +459,12 @@ export function hasEnclosingInstance(site: ReferenceSite, scopes: ScopeResolutio
     const scope = tree.getScope(id);
     if (scope?.kind === 'Class') return false;
     if (scope?.kind !== 'Function') continue;
-    const method = scope.ownedDefs.find((def) => def.type === 'Method');
-    return !!method && methodAccessOf(method, scopes)?.isStatic === false;
+    const callable = scope.ownedDefs.find(
+      (def) => def.type === 'Method' || def.type === 'Function',
+    );
+    if (!callable || methodAccessOf(callable, scopes)?.isStatic !== false) return false;
+    if (callable.type === 'Method') return true;
+    // A non-static local function inherits the instance availability of its enclosing callable.
   }
   return false;
 }
@@ -511,9 +536,22 @@ export function extensionArguments(
   const file = workspaces.get(scopes.scopeTree)?.files.get(path);
   if (!file || !site.nameRange) return undefined;
   const recorded = recordedCallArguments(file, site);
-  if (!recorded) return site.argumentTypes?.map((type) => ({ type }));
-  return recorded.map((arg, i) => {
+  const args: readonly ExtensionArgument[] | undefined =
+    recorded ?? site.argumentTypes?.map((type) => ({ type }));
+  return args?.map((arg, i) => {
     const inferred = site.argumentTypes?.[i];
-    return arg.type || !inferred ? arg : { ...arg, type: inferred };
+    const type = arg.type || inferred || '';
+    // A cross-file const field acquires its value when member binding finishes.
+    const shape = site.argumentTypeClasses?.[i];
+    if (
+      arg.integer === undefined &&
+      shape?.cv === 'const' &&
+      shape.base === type &&
+      'integer' in shape &&
+      typeof shape.integer === 'string'
+    ) {
+      return { ...arg, type, integer: shape.integer };
+    }
+    return type === arg.type ? arg : { ...arg, type };
   });
 }

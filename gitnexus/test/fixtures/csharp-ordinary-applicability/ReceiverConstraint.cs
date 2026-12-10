@@ -1,4 +1,5 @@
 public class Store<T> where T : class {
+  public Store<T> Next => this;
   public string Zero() => "zero";
   public string Pair(int a, int b) => "pair";
   public string Infer<A>(A a) => "infer";

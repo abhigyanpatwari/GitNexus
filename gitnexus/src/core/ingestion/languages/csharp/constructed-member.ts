@@ -19,14 +19,16 @@ export function constructedMemberReceiver(
   owner: SymbolDefinition,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
+  onInvalidParent?: () => void,
 ): ConstructedReceiver | null | undefined {
-  if (!owner.typeParameters?.length) return undefined;
-  const receiver = constructedReceiverAt(
-    { site, scopes },
-    (parent) =>
-      !parent.parts.some((part) => invocationFacts(part, scopes)?.constraints?.length) ||
-      receiverConstraints(parent, scopes) === 'yes',
-  );
+  if (!owner.typeParameters?.length && !(onInvalidParent && site.receiverChain)) return undefined;
+  const receiver = constructedReceiverAt({ site, scopes }, (parent) => {
+    if (!parent.parts.some((part) => invocationFacts(part, scopes)?.constraints?.length))
+      return true;
+    const fit = receiverConstraints(parent, scopes);
+    if (fit === 'no') onInvalidParent?.();
+    return fit === 'yes';
+  });
   if (!receiver) return receiver;
   return receiver.parts.some((part) => part.nodeId === owner.nodeId) ? receiver : null;
 }
@@ -138,10 +140,15 @@ export function rejectConstructedTypeConstraint(
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
 ): ReceiverMemberResolution | undefined {
-  const receiver = constructedMemberReceiver(owner, site, scopes);
-  if (!receiver?.parts.some((part) => invocationFacts(part, scopes)?.constraints?.length))
-    return undefined;
-  return receiverConstraints(receiver, scopes) === 'no'
+  let invalidParent = false;
+  const receiver = constructedMemberReceiver(owner, site, scopes, () => {
+    invalidParent = true;
+  });
+  const constrained = receiver?.parts.some(
+    (part) => invocationFacts(part, scopes)?.constraints?.length,
+  );
+  return invalidParent ||
+    (receiver && constrained && receiverConstraints(receiver, scopes) === 'no')
     ? { kind: 'inapplicable', detail: 'csharp-constructed-type-constraint', candidateIds: [] }
     : undefined;
 }

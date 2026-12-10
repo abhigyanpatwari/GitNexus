@@ -190,7 +190,24 @@ function nominalFit(arg: ExtensionArgument, type: string, ctx: CallContext): Fit
       ctx.scopes,
     );
   const target = findClassBindingInScope(ctx.declaration, type.replace(/\?$/u, ''), ctx.scopes);
-  if (!target) return 'unknown';
+  if (!target) {
+    const callerFile = ctx.scopes.scopeTree.getScope(ctx.caller)?.filePath;
+    const declarationFile = ctx.scopes.scopeTree.getScope(ctx.declaration)?.filePath;
+    if (
+      callerFile &&
+      declarationFile &&
+      invocationTypeNames(ctx.scopes)?.frameworkExceptionConversion(
+        arg.type,
+        callerFile,
+        ctx.caller,
+        type.replace(/\?$/u, ''),
+        declarationFile,
+        ctx.declaration,
+      )
+    )
+      return 'yes';
+    return 'unknown';
+  }
   if (arg.type === 'null') return nullFit(target, ctx.scopes);
   if (target.type === 'Enum' && arg.integer && arg.type === 'int') {
     const value = integerConstantValue(arg.integer);

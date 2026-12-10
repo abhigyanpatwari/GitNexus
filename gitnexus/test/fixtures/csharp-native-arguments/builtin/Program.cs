@@ -12,6 +12,8 @@ static class Ext {
 class Host {
     public string cNative(Service s) => s.Native("x");
     public string cNativeU(Service s) => s.NativeU(1f);
+    // Roslyn runs Prefer(nint): char converts implicitly to nint, and nint is a better target
+    // than object.
     public string cNativeChar(Service s) => s.Prefer('a');
     static void Main() {
         Console.WriteLine("cUnrelated " + NativeProof.Proof.cUnrelated(new NativeProof.Innocent()));

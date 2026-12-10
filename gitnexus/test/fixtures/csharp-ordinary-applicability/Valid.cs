@@ -32,3 +32,17 @@ public class NullableArguments {
     public string MixedNamed(Receiver r) => r.Select(a: 1, 2);
     public string NativeCast(Receiver r) => r.Numbers((nint)1);
 }
+
+#nullable enable
+public class ReviewConstants {
+    public string ConstantField() => ReviewCalls.Narrow(ReviewCalls.Folded);
+    public string LongField() => ReviewCalls.LongOnly(ReviewCalls.Widened);
+}
+public class ReviewPositive : ReviewCalls {
+    public string NullableElements(Derived?[] values) => ReviewCalls.Covariant(values);
+    public string FrameworkException(global::System.ArgumentException value) => ReviewCalls.ExceptionOnly(value);
+    public string CapturedInstance() {
+        string ReadInstance() => this.InstanceValue();
+        return ReadInstance();
+    }
+}

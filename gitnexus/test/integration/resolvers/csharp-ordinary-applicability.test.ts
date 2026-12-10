@@ -52,6 +52,30 @@ describe('C# ordinary method applicability', () => {
     expect(calls).toHaveLength(expected.length);
   });
 
+  it.each([
+    ['ConstantField', 'Narrow#1'],
+    ['LongField', 'LongOnly#1'],
+    ['NullableElements', 'Covariant#1'],
+    ['ReadInstance', 'InstanceValue#0'],
+    ['FrameworkException', 'ExceptionOnly#1'],
+  ])('%s binds through its declared type and enclosing instance', (caller, target) => {
+    const edges = getRelationships(valid(), 'CALLS').filter((edge) => edge.source === caller);
+    expect(edges.map((edge) => edge.rel.targetId)).toEqual([
+      'Method:Targets.cs:ReviewCalls.' + target,
+    ]);
+  });
+
+  it.each([
+    ['BadStruct', 'EmptyValue'],
+    ['ReadStatic', 'InstanceValue'],
+    ['UnrelatedException', 'ExceptionOnly'],
+  ])('%s declines an invalid call', (caller, name) => {
+    const edges = getRelationships(invalid(), 'CALLS').filter(
+      (edge) => edge.source === caller && edge.target === name,
+    );
+    expect(edges).toEqual([]);
+  });
+
   it('binds an applicable private instance method on another partial declaration', () => {
     const calls = getRelationships(valid(), 'CALLS').filter(
       (edge) => edge.source === 'GoodPartial',
@@ -434,6 +458,9 @@ describe('C# members of a receiver with a class constraint', () => {
     const calls = getRelationships(valid(), 'CALLS').filter((edge) => edge.source === caller);
     expect(calls.map((edge) => edge.rel.targetId)).toEqual([target]);
     expectConstraintRefusal(caller, name);
+  });
+  it('rejects the final method when an intermediate receiver violates its type constraint', () => {
+    expectConstraintRefusal('ThroughInvalid', 'Zero');
   });
   it('rejects an extension invocation on the invalid receiver', () => {
     expectConstraintRefusal('Extension', 'Ext');

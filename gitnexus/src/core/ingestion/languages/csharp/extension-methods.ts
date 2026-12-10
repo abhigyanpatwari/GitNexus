@@ -871,6 +871,8 @@ export function resolveCsharpExtensionMember(
 ): ReceiverMemberResolution | undefined {
   const receiver = site.explicitReceiver;
   if (!receiver) return undefined;
+  if ((receiver.name === 'this' || receiver.name === 'base') && !hasEnclosingInstance(site, scopes))
+    return { kind: 'inapplicable', candidateIds: [], detail: 'csharp-instance-unavailable' };
   if (!isInstanceReceiverCall(ownerDef, site, scopes))
     return ordinaryMemberCall(ownerDef, memberName, site, scopes, model);
   const candidates = extensionTable(scopes).get(memberName);
