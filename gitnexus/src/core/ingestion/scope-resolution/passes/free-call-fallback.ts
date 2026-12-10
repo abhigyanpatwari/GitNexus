@@ -34,7 +34,11 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
-import type { ScopeResolver, UnqualifiedCallResolution } from '../contract/scope-resolver.js';
+import type {
+  QualifiedConstructorResult,
+  ScopeResolver,
+  UnqualifiedCallResolution,
+} from '../contract/scope-resolver.js';
 import {
   callSuppressionIdentities,
   providerCallOutcome,
@@ -1096,20 +1100,18 @@ export function emitFreeCallFallback(
       }
       // Observe the source declaration BEFORE constructor retargeting, caller
       // mapping and edge collapse can discard or change its identity.
-      if (resolution?.kind === 'implementation') {
-        options.recordSourceBinding?.(site, {
-          status: 'unresolved',
-          targetDefIds: resolution.candidateIds,
-          basis: 'overload-unknown',
-        });
-      } else if (constructorLookup && options.recordSourceBinding) {
-        // The name denotes the constructed type in each compilation. CALLS keeps the executable targets.
-        const definitions = constructorTypes?.flatMap((parts) => parts.slice(0, 1)) ?? [
+      if (
+        options.recordSourceBinding !== undefined &&
+        !recordProviderCallBinding(
+          options.recordSourceBinding,
+          site,
+          resolution,
+          constructorLookup,
           fnDef,
-          ...(decision?.additionalTargets ?? []),
-        ];
-        options.recordSourceBinding(site, constructionBinding(definitions, scopes, nameClaim));
-      } else if (options.recordSourceBinding !== undefined) {
+          scopes,
+          nameClaim,
+        )
+      ) {
         const sourceDef = writtenDefinition ?? fnDef;
         const candidateIds = [
           ...new Set(sourceCandidates?.map((candidate) => candidate.nodeId) ?? [sourceDef.nodeId]),
@@ -1294,6 +1296,34 @@ export function constructionSiteReason(
   return markConstructionSites === true && site.callForm === 'constructor'
     ? `${base} (constructor)`
     : base;
+}
+
+/** A provider can distinguish an executable target from the declaration the caller wrote. */
+function recordProviderCallBinding(
+  record: SourceBindingRecorder,
+  site: ReferenceSite,
+  resolution: UnqualifiedCallResolution | undefined,
+  construction: QualifiedConstructorResult | undefined,
+  selected: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  claim: NameClaimResult,
+): boolean {
+  if (resolution?.kind === 'implementation') {
+    record(site, {
+      status: 'unresolved',
+      targetDefIds: resolution.candidateIds,
+      basis: 'overload-unknown',
+    });
+    return true;
+  }
+  if (!construction) return false;
+  // The name denotes the type in each compilation. CALLS keeps the selected constructors.
+  const targets =
+    'resolution' in construction
+      ? [selected, ...(construction.additionalTargets ?? [])]
+      : construction.flatMap((parts) => parts.slice(0, 1));
+  record(site, constructionBinding(targets, scopes, claim));
+  return true;
 }
 
 function constructionBinding(

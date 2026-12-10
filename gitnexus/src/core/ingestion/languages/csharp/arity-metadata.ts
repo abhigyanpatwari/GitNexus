@@ -9,8 +9,7 @@
  *   - `params` variadic collapses `parameterCount` to `undefined`,
  *     which `csharpArityCompatibility` then treats as "max unknown" —
  *     the candidate stays eligible at `argCount >= required`.
- *   - Defaulted parameters (`= expr`) contribute to `optionalCount`;
- *     `requiredParameterCount = total − optionalCount`.
+ *   - A defaulted parameter (`= expr`) is excluded from `requiredParameterCount`.
  *   - `parameterTypes` collects declared type names (with `ref`/`out`/
  *     `in` prefix) for overload narrowing; a literal `'params'` marker
  *     is appended for variadic methods so `csharpArityCompatibility`
@@ -51,8 +50,7 @@ function declaredParameterSpelling(
 export function computeCsharpArityMetadata(fnNode: SyntaxNode): CsharpArityMetadata {
   const params = csharpMethodConfig.extractParameters?.(fnNode) ?? [];
 
-  let hasVariadic = false;
-  let optionalCount = 0;
+  const hasVariadic = params.some((param) => param.isVariadic);
   let types = declarationParameterTypes(params);
   // The call matcher erases qualifications, generic arguments and nullability.
   // Keep the declared spelling and passing mode for inherited signatures.
@@ -60,8 +58,6 @@ export function computeCsharpArityMetadata(fnNode: SyntaxNode): CsharpArityMetad
   const isMethod = fnNode.type === 'method_declaration';
   let typeIndex = 0;
   for (const p of params) {
-    if (p.isVariadic) hasVariadic = true;
-    else if (p.isOptional) optionalCount++;
     if (p.type === null) continue;
     const spelling = isMethod && declaredParameterSpelling(p.type, p.rawType);
     if (spelling && spelling !== p.type) {
@@ -75,12 +71,13 @@ export function computeCsharpArityMetadata(fnNode: SyntaxNode): CsharpArityMetad
     declaredParameterTypes?.push('params');
   }
 
-  const total = params.length;
   // `params int[] args` declares one formal param but accepts any arg
   // count ≥ required — mirror Python's treatment of `*args` and leave
   // `parameterCount` undefined so the registry treats max as unknown.
-  const parameterCount = hasVariadic ? undefined : total;
-  const requiredParameterCount = hasVariadic ? undefined : total - optionalCount;
+  const parameterCount = hasVariadic ? undefined : params.length;
+  const requiredParameterCount = hasVariadic
+    ? undefined
+    : params.filter((param) => !param.isOptional).length;
 
   return {
     ...(isMethod && params.length > 0 && { parameterNames: params.map((p) => p.name) }),
