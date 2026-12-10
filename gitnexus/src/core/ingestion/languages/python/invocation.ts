@@ -9,8 +9,17 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { decoratorNames, isBuiltinDescriptor } from './builtin-descriptors.js';
-import { classifyPythonBoundReceiver, hasPythonProvenCallShape } from './receiver-binding.js';
+import {
+  decoratorNames,
+  isBuiltinDescriptor,
+  pythonValueBindingsInScope,
+} from './builtin-descriptors.js';
+import {
+  classifyPythonBoundReceiver,
+  hasPythonProvenCallShape,
+  isPythonStaticLikeMethod,
+  nonStaticReceiverKind,
+} from './receiver-binding.js';
 
 type Receiver = 'instance' | 'class' | 'none' | 'property';
 interface Signature {
@@ -18,12 +27,14 @@ interface Signature {
   readonly returnsInstance?: true;
   readonly parameters: readonly string[];
   readonly required: readonly string[];
+  readonly positionalLimit?: number;
 }
 interface Arguments {
   readonly positional: number;
   readonly keywords: readonly string[];
   readonly namedOwner?: string;
   readonly constructedOwner?: string;
+  readonly superOwner?: 'instance' | 'class';
 }
 export interface PythonInvocationFacts {
   readonly calls: Record<string, Arguments>;
@@ -80,8 +91,8 @@ function receiverKind(fn: SyntaxNode, method: boolean): Receiver | undefined {
   if (method && decorator && !others.length && isBuiltinDescriptor(fn, decorator, 'property'))
     return 'property';
   if (!hasPythonProvenCallShape(fn)) return undefined;
-  if (!method) return 'none';
-  return classifyPythonBoundReceiver(fn)?.kind ?? 'none';
+  if (!method || (decorator !== 'classmethod' && isPythonStaticLikeMethod(fn))) return 'none';
+  return nonStaticReceiverKind(fn, decorator === 'classmethod');
 }
 
 /** Capture an identity getter on a plain class. Property access can then prove
@@ -120,7 +131,7 @@ function directlyReturnsInstance(fn: SyntaxNode, name: string | undefined): bool
 }
 
 /** Only simple fixed parameter lists prove that a call cannot enter the function.
- * Positional-only, keyword-only and variadic signatures stay with the ordinary resolver. */
+ * Positional-only and variadic signatures stay with the ordinary resolver. */
 export function recordInvocationDeclaration(
   path: string,
   fn: SyntaxNode,
@@ -128,12 +139,15 @@ export function recordInvocationDeclaration(
   mapLine?: (line: number) => number,
 ): void {
   const receiver = receiverKind(fn, method);
-  const nodes = fn.childForFieldName('parameters')?.namedChildren;
+  const nodes = fn
+    .childForFieldName('parameters')
+    ?.namedChildren.filter((node) => node.type !== 'comment');
   if (!receiver || !nodes) return;
   const parameters: string[] = [];
   const required: string[] = [];
+  const separator = nodes.findIndex((node) => node.type === 'keyword_separator');
   for (const node of nodes) {
-    if (node.type === 'comment') continue;
+    if (node.type === 'keyword_separator') continue;
     const name =
       node.type === 'identifier' ? node : (node.childForFieldName('name') ?? node.firstNamedChild);
     if (name?.type !== 'identifier' || !simpleParameters.has(node.type)) return;
@@ -145,6 +159,7 @@ export function recordInvocationDeclaration(
     receiver,
     parameters,
     required,
+    ...(separator >= 0 && { positionalLimit: separator }),
     ...(receiver === 'property' && directlyReturnsInstance(fn, parameters[0])
       ? { returnsInstance: true }
       : {}),
@@ -158,12 +173,39 @@ const simpleParameters = new Set([
   'typed_default_parameter',
 ]);
 
-function receiverEvidence(call: SyntaxNode): Pick<Arguments, 'namedOwner' | 'constructedOwner'> {
+/** Zero-argument super uses the first argument of the running frame. A
+ * rebound parameter or a nested frame cannot establish instance access. */
+function implicitSuperOwner(call: SyntaxNode): Arguments['superOwner'] {
+  if (call.childForFieldName('arguments')?.namedChildCount !== 0) return undefined;
+  const frame = call.closest([
+    'function_definition',
+    'lambda',
+    'class_definition',
+    'generator_expression',
+  ]);
+  if (frame?.type !== 'function_definition' || !hasPythonProvenCallShape(frame)) return undefined;
+  const body = frame.childForFieldName('body');
+  if (!body || call.startIndex < body.startIndex) return undefined;
+  const receiver = classifyPythonBoundReceiver(frame);
+  if (!receiver) return undefined;
+  const rebound = pythonValueBindingsInScope(frame, receiver.name).some(
+    (node) => node.startIndex >= body.startIndex,
+  );
+  return rebound ? undefined : receiver.kind;
+}
+
+function receiverEvidence(
+  call: SyntaxNode,
+): Pick<Arguments, 'namedOwner' | 'constructedOwner' | 'superOwner'> {
   const owner = call.childForFieldName('function')?.childForFieldName('object');
   if (owner?.type === 'identifier') return { namedOwner: owner.text };
   if (owner?.type === 'call') {
     const constructor = owner.childForFieldName('function');
-    if (constructor?.type === 'identifier') return { constructedOwner: constructor.text };
+    if (constructor?.type === 'identifier') {
+      if (constructor.text === 'super')
+        return { constructedOwner: 'super', superOwner: implicitSuperOwner(owner) };
+      return { constructedOwner: constructor.text };
+    }
   }
   return {};
 }
@@ -196,8 +238,8 @@ function bindsClass(
   site: ReferenceSite,
   name: string | undefined,
   scopes: ScopeResolutionIndexes,
-): boolean {
-  if (!name) return false;
+): boolean | undefined {
+  if (!name) return undefined;
   const start = site.lookupScope ?? site.inScope;
   for (const id of [start, ...scopes.scopeTree.getAncestors(start)]) {
     const candidates = lookupBindingsAt(id, name, scopes);
@@ -205,12 +247,12 @@ function bindsClass(
     const scope = scopes.scopeTree.getScope(id);
     if (scope?.lexicalNames?.has(name) || scope?.typeBindings.has(name)) return false;
   }
-  return false;
+  return undefined;
 }
 
 function accepts(signature: Signature, args: Arguments, injected: number): boolean {
   const positional = injected + args.positional;
-  if (positional > signature.parameters.length) return false;
+  if (positional > (signature.positionalLimit ?? signature.parameters.length)) return false;
   const bound = new Set(signature.parameters.slice(0, positional));
   const parameterNames = new Set(signature.parameters);
   for (const name of args.keywords) {
@@ -228,6 +270,9 @@ function possibleReceivers(
 ): readonly number[] {
   if (signature.receiver === 'none') return [0];
   if (signature.receiver === 'class') return [1];
+  if (args.superOwner && bindsClass(site, 'super', scopes) === undefined) {
+    return args.superOwner === 'instance' ? [1] : [0];
+  }
   if (bindsClass(site, args.namedOwner, scopes)) return [0];
   if (bindsClass(site, args.constructedOwner, scopes)) return [1];
   // A parameter or a factory result can hold either a class or an instance.

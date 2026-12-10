@@ -1,4 +1,112 @@
 {
+  "compiler-conformance/python-descriptor-binding": {
+    "driver": "descriptor-binding.py",
+    "sites": 16,
+    "edges": 16,
+    "negativeSites": [
+      {
+        "file": "binding.py",
+        "start": "9:4",
+        "end": "9:17",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "13:4",
+        "end": "13:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "33:4",
+        "end": "33:16",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "45:11",
+        "end": "45:22",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "61:11",
+        "end": "61:28",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "65:11",
+        "end": "65:26",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "77:11",
+        "end": "77:29",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "85:11",
+        "end": "85:25",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "31:15",
+        "end": "31:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "31:15",
+        "end": "31:30",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "41:15",
+        "end": "41:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "41:15",
+        "end": "41:36",
+        "status": "raises",
+        "exception": "TypeError"
+      },
+      {
+        "file": "binding.py",
+        "start": "35:15",
+        "end": "35:22",
+        "status": "external"
+      },
+      {
+        "file": "binding.py",
+        "start": "38:15",
+        "end": "38:22",
+        "status": "external"
+      }
+    ],
+    "declines": [
+      {
+        "file": "binding.py",
+        "start": "89:11",
+        "end": "89:23",
+        "target": "binding.py#1:0",
+        "reason": "The class attribute holds a function assigned as a value. The index represents the storage declaration without an exact callable target.",
+        "product": "product/descriptor-bindings.ts#records a reason at every rejected call and both accesses to the class-stored function"
+      }
+    ]
+  },
   "compiler-conformance/python-global-alias": {
     "entry": "import aliases",
     "sites": 7,

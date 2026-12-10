@@ -156,6 +156,15 @@ export interface PythonBoundReceiver {
   readonly className: string;
 }
 
+/** Once a method is known to bind a receiver, Python determines its kind
+ * from the descriptor, even when the signature has no slot to receive it. */
+export function nonStaticReceiverKind(fn: SyntaxNode, classmethod: boolean): 'class' | 'instance' {
+  const name = fn.childForFieldName('name')?.text;
+  return classmethod || name === '__init_subclass__' || name === '__class_getitem__'
+    ? 'class'
+    : 'instance';
+}
+
 /**
  * Classify the parameter that Python's descriptor protocol binds implicitly.
  * Class-suite control flow does not change descriptor ownership, while an
@@ -176,7 +185,6 @@ export function classifyPythonBoundReceiver(fnNode: SyntaxNode): PythonBoundRece
     return null;
   }
 
-  const functionName = fnNode.childForFieldName('name')?.text;
   const params = fnNode.childForFieldName('parameters');
   if (params === null) return null;
   const parameter = firstBoundReceiverParameter(params);
@@ -187,14 +195,7 @@ export function classifyPythonBoundReceiver(fnNode: SyntaxNode): PythonBoundRece
   if (name === null || className === null) return null;
 
   return {
-    // Python makes __init_subclass__ and __class_getitem__ implicit
-    // classmethods, so they receive the class even without a decorator.
-    kind:
-      decorators.includes('classmethod') ||
-      functionName === '__init_subclass__' ||
-      functionName === '__class_getitem__'
-        ? 'class'
-        : 'instance',
+    kind: nonStaticReceiverKind(fnNode, decorators.includes('classmethod')),
     parameter,
     name,
     className,
