@@ -66,21 +66,9 @@ export interface CollectedCfgs {
  * non-embedded languages byte-identical. Synthetic bindings keep `declLine` 0.
  */
 function shiftCfgLines(cfg: FunctionCfg, offset: number): FunctionCfg {
-  if (offset === 0) return cfg;
-  return {
-    ...cfg,
-    functionStartLine: cfg.functionStartLine + offset,
-    functionEndLine: cfg.functionEndLine + offset,
-    blocks: cfg.blocks.map((b) => ({
-      ...b,
-      startLine: b.startLine + offset,
-      endLine: b.endLine + offset,
-      statements: b.statements?.map((s) => ({ ...s, line: s.line + offset })),
-    })),
-    bindings: cfg.bindings?.map((bd) =>
-      bd.declLine > 0 ? { ...bd, declLine: bd.declLine + offset } : bd,
-    ),
-  };
+  // One mapping for every coordinate the CFG carries (function and block lines, statement lines,
+  // call-site anchors, the ranges of calls inside macro arguments, binding declarations).
+  return offset === 0 ? cfg : remapCfgLines(cfg, (row) => row + offset, 'source');
 }
 
 function remapCfgLines(
