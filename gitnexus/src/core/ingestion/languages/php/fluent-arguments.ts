@@ -127,7 +127,7 @@ const LITERAL_FITS: Readonly<Record<string, ReadonlySet<string>>> = {
   array: new Set(['array', 'iterable']),
   // Only the written-out global name: in a namespaced file a bare `Closure` is
   // `App\Closure` unless imported, and php rejects a closure for it.
-  closure: new Set(['\\closure', 'callable', 'object']),
+  closure: new Set([String.raw`\closure`, 'callable', 'object']),
 };
 
 function acceptsArgumentType(
