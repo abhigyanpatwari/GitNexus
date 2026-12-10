@@ -25,6 +25,7 @@ import type { FetchWrapperDef } from '../../src/core/ingestion/workers/parse-wor
 import {
   resolveFetchUrlBases,
   urlBaseLabel,
+  hasDotSegment,
   withUrlBasePath,
   type FetchUrlBase,
   type FetchUrlConstant,
@@ -2977,6 +2978,62 @@ describe('a template the scanner declines', () => {
       expect(context(`request(${template});`).context.calls()).toEqual([]);
     },
   );
+});
+
+// A dot segment is what a WHATWG URL parser removes: `.` and `..`, each dot written out or as
+// `%2e`, in any case. A name that starts with dots is a segment like any other.
+describe('a dot segment', () => {
+  const resolvesAway = (segment: string): boolean =>
+    new URL(`/s1/s1b/${segment}/s2`, 'http://h').pathname.split('/').length < 5;
+  const SEGMENTS = [
+    '.well-known',
+    '.café',
+    '.éa',
+    '.日本',
+    '..x',
+    '..日本',
+    '...',
+    '.;x',
+    '.:x',
+    '..%2e',
+    '.%2e%2e',
+    '%2e%2e%2e',
+    '.%2',
+    '.',
+    '..',
+    '%2e',
+    '%2E',
+    '.%2E',
+    '%2E.',
+    '%2e%2E',
+    '%2E%2e',
+  ];
+
+  it.each(SEGMENTS)('is read as %s by the URL parser and by hasDotSegment alike', (segment) => {
+    expect(hasDotSegment(`/a/${segment}/b`)).toBe(resolvesAway(segment));
+    expect(hasDotSegment(`/a/${segment}`)).toBe(resolvesAway(segment));
+  });
+
+  it.each([
+    ['a backslash', '/a\\..\\b', '/a/../b'],
+    ['a question mark', '/a/..?x=1', '/a/..'],
+    ['a fragment', '/a/..#top', '/a/..'],
+  ])('ends at %s as the URL parser does', (_label, path, bare) => {
+    expect(new URL(path, 'http://h').pathname).toBe(new URL(bare, 'http://h').pathname);
+    expect(hasDotSegment(path)).toBe(true);
+  });
+
+  it.each([
+    ['dots then an interpolation', '/a/.$/b', true],
+    ['an interpolation then dots', '/a/$./b', true],
+    ['percent-encoded dots around an interpolation', '/a/%2e$%2e/b', true],
+    ['an interpolation alone', '/a/$/b', false],
+    ['a name with an interpolation', '/a/x$/b', false],
+    ['a hidden name with an interpolation', '/a/.well$/b', false],
+  ])('treats %s as text that may be a dot segment: %s', (_label, path, expected) => {
+    // The `$` stands for an interpolation, which may hold nothing or a dot.
+    expect(hasDotSegment(path)).toBe(expected);
+  });
 });
 
 describe('resolveFetchUrlBases', () => {

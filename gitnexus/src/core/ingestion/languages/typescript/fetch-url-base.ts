@@ -17,7 +17,7 @@ import {
 
 type Node = Parser.SyntaxNode;
 
-import { DOT_SEGMENT } from '../../route-extractors/fetch-url-base.js';
+import { hasDotSegment } from '../../route-extractors/fetch-url-base.js';
 
 /**
  * Stands for a part of a value that is not static and may be an origin:
@@ -300,7 +300,7 @@ function pathOfBase(value: string): string | undefined {
       return undefined;
     path = origin ? value.slice(origin[0].length) : value;
   }
-  return BASE_PATH.test(path) && !DOT_SEGMENT.test(path) ? path : undefined;
+  return BASE_PATH.test(path) && !hasDotSegment(path) ? path : undefined;
 }
 
 /**
@@ -738,5 +738,5 @@ function writesPlainPath(parts: readonly Node[]): boolean {
     path += end < 0 ? part.text : part.text.slice(0, end);
     if (end >= 0) break;
   }
-  return !/[\t\r\n]/.test(path) && !path.includes('//') && !DOT_SEGMENT.test(path);
+  return !/[\t\r\n]/.test(path) && !path.includes('//') && !hasDotSegment(path);
 }

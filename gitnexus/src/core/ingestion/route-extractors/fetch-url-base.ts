@@ -21,14 +21,46 @@ export interface FetchUrlConstant {
   afterLoad?: true;
 }
 
+/** The segments a WHATWG URL parser removes: `.` and `..`, each dot written out or as `%2e`. */
+const DOT_SEGMENTS = new Set(['.', '..', '%2e', '.%2e', '%2e.', '%2e%2e']);
+
+/** Whether `form` reads as `piece`, in order, in the text between the first and last pieces. */
+function holdsInOrder(form: string, pieces: readonly string[]): boolean {
+  const first = pieces[0];
+  const last = pieces[pieces.length - 1];
+  if (!form.startsWith(first) || !form.endsWith(last) || first.length + last.length > form.length)
+    return false;
+  const between = form.slice(first.length, form.length - last.length);
+  let at = 0;
+  for (const piece of pieces.slice(1, -1)) {
+    const found = between.indexOf(piece, at);
+    if (found < 0) return false;
+    at = found + piece.length;
+  }
+  return true;
+}
+
 /**
- * A `.` or `..` segment, written out or percent-encoded: the dots, then
- * anything but a character that would make them part of a longer name
- * (`/..admin`). A slash, a backslash, a `?`, the `${` of an interpolation or
- * the end all leave the dots to stand for a segment the request resolves, so
- * the text is not the path a route is matched on.
+ * Whether `segment`, in which each `$` stands for any text, can be a dot segment. A segment of
+ * interpolations alone names no dot, so it does not count.
  */
-export const DOT_SEGMENT = /\/(?:\.|%2e){1,2}(?![\w.~@%-])/i;
+const canBeDotSegment = (segment: string): boolean =>
+  segment.replaceAll('$', '') !== '' &&
+  [...DOT_SEGMENTS].some((form) => holdsInOrder(form, segment.split('$')));
+
+/**
+ * Whether the path holds a dot segment, which the request resolves instead of sending, so the text
+ * is not the path a route is matched on. The segments are those a URL parser cuts at `/`, `\`, `?`
+ * and `#`; a name that merely starts with dots (`.well-known`, `..x`, `.café`) is not one. A `$`
+ * left by an interpolation stands for any text, so a segment it could turn into a dot segment
+ * counts.
+ */
+export function hasDotSegment(path: string): boolean {
+  return path.split(/[/\\?#]/).some((segment) => {
+    const lower = segment.toLowerCase();
+    return lower.includes('$') ? canBeDotSegment(lower) : DOT_SEGMENTS.has(lower);
+  });
+}
 /**
  * Index of the `}` that closes the substitution a URL opens with at `start`, or -1 when it opens
  * with none or the text does not close it. The substitution is an expression, so
@@ -51,8 +83,9 @@ export function withUrlBasePath(fetchURL: string, path: string): string | undefi
   const rest = fetchURL.slice(end + 1);
   // `${API}/../admin` leaves the base: the spliced text is not the path requested. Text whose
   // substitutions cannot be delimited does not say which path it requests either.
-  const pathname = writtenPath(rest);
-  if (pathname === undefined || pathname.includes('//') || DOT_SEGMENT.test(pathname))
+  // The closing backtick of a template delimits it and is no part of the path.
+  const pathname = writtenPath(start === 1 && rest.endsWith('`') ? rest.slice(0, -1) : rest);
+  if (pathname === undefined || pathname.includes('//') || hasDotSegment(pathname))
     return undefined;
   return fetchURL.slice(0, start) + path + rest;
 }
