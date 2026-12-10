@@ -64,6 +64,10 @@ export interface PipelineOptions {
   previouslyIndexedPaths?: ReadonlySet<string>;
   /** Receive each source site's binding after the scope-resolution phase emits graph edges. */
   onScopeResolved?: Parameters<typeof runScopeResolution>[0]['onResolved'];
+  /** Opt in to the source range and graph endpoints of each accepted free call,
+   * before repeated caller/callee pairs collapse into one CALLS edge. A declined
+   * call has no publication. Observing sites leaves resolution outcomes unchanged. */
+  onFreeCallSite?: Parameters<typeof runScopeResolution>[0]['onFreeCallSite'];
   /** Cooperative cancellation checked between parser dispatch and graph phases. */
   signal?: AbortSignal;
   /**

@@ -48,7 +48,7 @@ An execution trace of `Greeter().entry()` can record the following call to `gree
 
 Site records and edges are sets. Order and repeated identical observations have no effect. The reference needs at least one site or edge. Each producer should enumerate its own results over the same fixture and selection rule so missing and unexpected calls remain visible.
 
-The GitNexus adapter uses recorded resolution outcomes and call edges with exact source spans. A caller-to-callee pair without a span contributes to the edge comparison. The comparator reports a missing site if the reference supplies a range that the analyzer cannot establish.
+The GitNexus adapters read source bindings, resolution outcomes and published call edges. A caller-to-callee edge without a span contributes to the edge comparison. To match individual calls on that edge, the adapter must obtain their ranges independently from the analyzer.
 
 ## Add a producer
 

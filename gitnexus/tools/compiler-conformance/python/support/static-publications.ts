@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { PipelineResult } from '../../../../dist/types/pipeline.js';
 import { ordered } from './ordered.mjs';
 import { staticCallSites } from './static-call-sites.js';
+import { callTargetBindings } from '../python-comparison.mjs';
 
 // A resolver can identify a declaration by definition ID while the graph uses
 // the published node ID. A class node can omit its source column.
@@ -27,10 +28,8 @@ function nodeId(result: PipelineResult, id: string): string {
 }
 
 function claimsAt(result: PipelineResult, file: string, span: string) {
-  return result.resolutionOutcomes.filter((outcome) => {
-    if (outcome.kind !== 'resolved' && outcome.kind !== 'fallback-guessed') return false;
-    const siteKind = ('siteKind' in outcome ? outcome.siteKind : undefined) ?? 'call';
-    if (outcome.filePath !== file || siteKind !== 'call') return false;
+  return [...callTargetBindings(result)].filter((outcome) => {
+    if (outcome.filePath !== file) return false;
     const r = outcome.range;
     return `${r.startLine}:${r.startCol}..${r.endLine}:${r.endCol}` === span;
   });
@@ -48,7 +47,6 @@ function publishedAt(result: PipelineResult, callerId: string, span: string): st
   );
   const targets = new Set(ranged.map((r) => r.targetId));
   for (const claim of claimsAt(result, caller.properties.filePath, span)) {
-    if (!('targetId' in claim) || !claim.targetId) continue;
     const id = nodeId(result, claim.targetId);
     const prefix = `rel:CALLS:${callerId}->${id}`;
     const publications = new Set([prefix, `${prefix}:${start}`, `${prefix}:${start}:${end}`]);

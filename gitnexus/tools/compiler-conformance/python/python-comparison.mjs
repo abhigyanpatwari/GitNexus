@@ -36,12 +36,19 @@ function definitionLocation(id) {
     : id;
 }
 
+/** Graph endpoints observed before edge collapse and explicit provider call outcomes. */
+export function* callTargetBindings(pipeline) {
+  yield* pipeline.freeCallBindings ?? [];
+  for (const outcome of pipeline.resolutionOutcomes) {
+    if (!outcome.targetId || (outcome.siteKind && outcome.siteKind !== 'call')) continue;
+    if (outcome.kind === 'resolved' || outcome.kind === 'fallback-guessed') yield outcome;
+  }
+}
+
 function resolutionClaims(pipeline, source, declarations) {
   const claims = [];
-  for (const outcome of pipeline.resolutionOutcomes) {
+  for (const outcome of callTargetBindings(pipeline)) {
     if (!outcome.filePath.endsWith('.py')) continue;
-    if (!outcome.targetId || (outcome.siteKind && outcome.siteKind !== 'call')) continue;
-    if (outcome.kind !== 'resolved' && outcome.kind !== 'fallback-guessed') continue;
     const { startLine, startCol, endLine, endCol } = outcome.range;
     const range = {
       file: outcome.filePath,

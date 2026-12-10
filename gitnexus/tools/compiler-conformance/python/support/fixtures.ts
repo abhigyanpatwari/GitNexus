@@ -12,6 +12,7 @@ import { writeFixtureRepo } from '../../../../test/helpers/resolution-graph.js';
 import { cleanupTempDirSync } from '../../../../test/helpers/test-db.js';
 import { ordered } from './ordered.mjs';
 import { checkInlinePythonProject } from '../check.mjs';
+import { runPythonPipeline } from '../free-call-bindings.mjs';
 import { assertStaticPublications } from './static-publications.js';
 
 export { runPipelineFromRepo, writeFixtureRepo, type PipelineResult };
@@ -29,7 +30,7 @@ export async function runInlineProject(
   id: string,
   ...args: Parameters<typeof runPipelineFromRepo>
 ): Promise<PipelineResult> {
-  const pipeline = await runPipelineFromRepo(...args);
+  const pipeline = await runPythonPipeline(...args);
   assertStaticPublications(id, pipeline);
   if (process.env.GITNEXUS_PYTHON_PLATFORM_CHECK !== '1') {
     checkInlinePythonProject(id, args[0], pipeline);
@@ -42,7 +43,7 @@ export function useDirectoryFixture(fixture: string): () => PipelineResult {
   let result: PipelineResult;
   before(
     async () => {
-      result = await runPipelineFromRepo(path.join(fixturesRoot, fixture), () => {});
+      result = await runPythonPipeline(path.join(fixturesRoot, fixture), () => {});
       assertStaticPublications(fixture, result);
     },
     { timeout: 60_000 },

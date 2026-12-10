@@ -27,7 +27,7 @@ CPython 3.12 inlined list, set and dict comprehensions. The paired fixtures and 
 
 Use UTF-8 for paired fixture sources. The standalone interpreter reporter also honors a UTF-8 BOM and Python source encoding declarations. Its controls cover Latin-1, CRLF and non-BMP characters.
 
-For GitNexus, a ranged `CALLS` must match at its own range. A collapsed caller/target edge requires independently located resolution outcomes for that same caller and target. A second published target, wrong owner, duplicate publication or unexecuted positive site fails even when another occurrence already published the same pair. The comparison inspects every Python-origin call, including calls to targets that are absent from the CPython report.
+For GitNexus, a ranged `CALLS` must match at its own range. For a collapsed caller/target edge, the runner uses the optional `onFreeCallSite` observer to collect the caller, target and source range at emission. This distinguishes an invoked constructor from a class merely named at another site in the same caller. Provider decisions and published guesses retain their existing resolution outcomes. A second published target, wrong owner, duplicate publication or unexecuted positive site fails even when another occurrence already published the same pair. The comparison inspects every Python-origin call, including calls to targets that are absent from the CPython report.
 
 ## Fixture manifest
 

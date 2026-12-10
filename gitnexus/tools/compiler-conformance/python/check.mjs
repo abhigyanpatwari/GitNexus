@@ -138,12 +138,12 @@ async function main() {
   for (const dir of globSync('lang-resolution/python-*', { cwd: fixturesRoot })) {
     assert.ok(names.has(dir.replaceAll('\\', '/')), `Missing Python fixture ${dir}`);
   }
-  const { runPipelineFromRepo } = await import('../../../dist/core/ingestion/pipeline.js');
+  const { runPythonPipeline } = await import('./free-call-bindings.mjs');
   const fixed = entries.filter(
     ([name, config]) => !name.startsWith('inline/') && !config.compilerExclusion,
   );
   let failures = 0;
-  for await (const count of checkFixtures(fixed, runPipelineFromRepo)) {
+  for await (const count of checkFixtures(fixed, runPythonPipeline)) {
     if (count === null) failures++;
   }
   const inlineCount = checkProductFixtures(entries);

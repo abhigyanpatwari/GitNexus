@@ -231,7 +231,7 @@ describe('free-call dedup: the label is decided from every collapsed site, never
   });
 
   it.each(['caller', 'target'] as const)(
-    'records a suppressed guess with no %s graph node',
+    'retains only the unresolved source binding for a guess with no %s graph node',
     (missing) => {
       const root = fileURLToPath(
         new URL('../../fixtures/scope-resolution/missing-graph-identity/', import.meta.url),
@@ -247,19 +247,14 @@ describe('free-call dedup: the label is decided from every collapsed site, never
         ...guessedSite(startLine),
         atRange: range(startLine, startCol, endLine, endCol),
       };
-      const { outcomes, calls } = run([site], missing);
+      const { outcomes, calls, bindings } = run([site], missing);
       expect(calls).toEqual([]);
-      expect(outcomes).toEqual([
-        expect.objectContaining({
-          kind: 'suppressed',
-          reason: 'overload-unknown',
-          candidateIds: [targetDef.nodeId],
-          candidateSetComplete: false,
-          filePath: CALLER_FILE,
-          name: site.name,
-          range: site.atRange,
-        }),
-      ]);
+      expect(outcomes).toEqual([]);
+      expect(bindings.get(site)).toMatchObject({
+        basis: 'global-name-fallback',
+        status: 'unresolved',
+        targetDefIds: [targetDef.nodeId],
+      });
     },
   );
 
@@ -475,7 +470,7 @@ describe('constructor-form unique-name hits are guesses, not import-resolved', (
     expect(calls).toHaveLength(1);
     expect(calls[0]!.confidence).toBe(0.85);
     expect(calls[0]!.reason).toBe('import-resolved');
-    expect(outcomes).toMatchObject([{ kind: 'resolved', targetId: classTarget.nodeId }]);
+    expect(outcomes).toEqual([]);
   });
 
   it('treats a unique class with a written qualifier as precise, not a bare guess', () => {
@@ -485,7 +480,7 @@ describe('constructor-form unique-name hits are guesses, not import-resolved', (
     expect(calls).toHaveLength(1);
     expect(calls[0]!.confidence).toBe(0.85);
     expect(calls[0]!.reason).toBe('import-resolved');
-    expect(outcomes).toMatchObject([{ kind: 'resolved', targetId: classTarget.nodeId }]);
+    expect(outcomes).toEqual([]);
   });
 
   it('treats a unique class as precise when an import reaches its file', () => {
@@ -495,7 +490,7 @@ describe('constructor-form unique-name hits are guesses, not import-resolved', (
     expect(calls).toHaveLength(1);
     expect(calls[0]!.confidence).toBe(0.85);
     expect(calls[0]!.reason).toBe('import-resolved');
-    expect(outcomes).toMatchObject([{ kind: 'resolved', targetId: classTarget.nodeId }]);
+    expect(outcomes).toEqual([]);
   });
 
   it('does not treat a sibling-file import of a different name as constructor visibility', () => {
@@ -521,7 +516,7 @@ describe('constructor-form unique-name hits are guesses, not import-resolved', (
     expect(calls).toHaveLength(1);
     expect(calls[0]!.confidence).toBe(0.85);
     expect(calls[0]!.reason).toBe('import-resolved');
-    expect(outcomes).toMatchObject([{ kind: 'resolved', targetId: classTarget.nodeId }]);
+    expect(outcomes).toEqual([]);
   });
 
   it('treats a unique class as precise when finalize resolved the import to that def', () => {
@@ -535,6 +530,6 @@ describe('constructor-form unique-name hits are guesses, not import-resolved', (
     expect(calls).toHaveLength(1);
     expect(calls[0]!.confidence).toBe(0.85);
     expect(calls[0]!.reason).toBe('import-resolved');
-    expect(outcomes).toMatchObject([{ kind: 'resolved', targetId: classTarget.nodeId }]);
+    expect(outcomes).toEqual([]);
   });
 });

@@ -71,6 +71,13 @@ import {
   type ConversionRankFn,
 } from './overload-narrowing.js';
 
+export interface PublishedFreeCallSite {
+  readonly filePath: string;
+  readonly range: ReferenceSite['atRange'];
+  readonly callerId: string;
+  readonly targetId: string;
+}
+
 export function emitFreeCallFallback(
   graph: KnowledgeGraph,
   scopes: ScopeResolutionIndexes,
@@ -156,6 +163,7 @@ export function emitFreeCallFallback(
     readonly implicitThisWalksMro?: boolean;
     readonly recordResolutionOutcome?: ResolutionOutcomeRecorder;
     readonly recordSourceBinding?: SourceBindingRecorder;
+    readonly onFreeCallSite?: (site: PublishedFreeCallSite) => void;
     /** Call sites owned by a later precise pass (for example callable-value-flow). */
     readonly skipSites?: ReadonlySet<string>;
     /** Resolved-callee-id capture sink (#2227 U2). Threaded in under `--pdg`
@@ -1149,8 +1157,6 @@ export function emitFreeCallFallback(
       }
       if (fnDefFromProvider) {
         handledSites.add(siteKey(parsed.filePath, site));
-      }
-      if (!fnDefFromGlobalNameFallback) {
         options.recordResolutionOutcome?.(
           providerCallOutcome(
             { kind: 'resolved', definition: fnDef },
@@ -1173,17 +1179,8 @@ export function emitFreeCallFallback(
           (fnDefFromGlobalNameFallback &&
             (!graph.getNode(callerGraphId) || !graph.getNode(tgtGraphId)))
         ) {
-          if (fnDefFromGlobalNameFallback) {
-            options.recordResolutionOutcome?.(
-              providerCallOutcome(
-                { kind: 'resolved', definition: target },
-                site,
-                parsed.filePath,
-                'free-call-fallback',
-                outcomeContext,
-              ),
-            );
-          }
+          // A guess describes an emitted edge. Without both endpoints only
+          // the unresolved source binding above remains observable.
           continue;
         }
         // Always mark the site as handled — even when the dedup-collapse
@@ -1196,6 +1193,12 @@ export function emitFreeCallFallback(
         // `seen.has` would lose every same-target call past the first — capture
         // here, per site, keyed on `site.atRange` (byte-equal to U1's
         // SiteRecord.at: 1-based line / 0-based col).
+        options.onFreeCallSite?.({
+          filePath: parsed.filePath,
+          range: site.atRange,
+          callerId: callerGraphId,
+          targetId: tgtGraphId,
+        });
         options.calleeIdSink?.add(
           parsed.filePath,
           site.atRange.startLine,

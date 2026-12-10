@@ -546,6 +546,7 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
               resolutionOutcomes.push(outcome);
             },
             onResolved: ctx.options?.onScopeResolved,
+            onFreeCallSite: ctx.options?.onFreeCallSite,
             heritageSubstitutions,
             onWarn: (msg) => {
               if (isSemanticModelValidatorEnabled()) {

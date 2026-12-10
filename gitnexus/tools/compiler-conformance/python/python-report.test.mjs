@@ -173,6 +173,49 @@ test('collapsed edges require site evidence and still reject an extra unexecuted
   assert.throws(() => checkEdges(reference, rows, [...claims, outcome(dead)]), /15:13\.\.15:21/);
 });
 
+test('source bindings locate repeated free calls without diagnostic outcomes', () => {
+  const ref = runReport('def target(): return 1\ndef run(): return target(), target()');
+  const [first, second] = ref.sites;
+  const pipeline = pipelineFor(ref, [{ owner: first.owner, target: first.target }]);
+  pipeline.freeCallBindings = [first, second].map((site) => {
+    const [startLine, startCol] = site.start.split(':').map(Number);
+    const [endLine, endCol] = site.end.split(':').map(Number);
+    return {
+      filePath: site.file,
+      targetId: site.target,
+      range: { startLine, startCol, endLine, endCol },
+    };
+  });
+  const compare = () => comparePythonReports(ref, pythonProductReport(ref, pipeline));
+  compare();
+  pipeline.freeCallBindings.pop();
+  assert.throws(compare, /Missing from GitNexus: sample\.py:2:28\.\.2:36/);
+});
+
+test('a shadowed class name cannot borrow a constructor call from the same caller', async () => {
+  const dir = writeFixture(
+    'from models import Shadowed as Real\nfrom models import *\nfrom values import *\n\ndef run():\n    Real(1)\n    Shadowed(1)\n',
+  );
+  writeFileSync(
+    path.join(dir, 'models.py'),
+    'class Shadowed:\n    def __init__(self, value): self.value = value\n',
+  );
+  writeFileSync(path.join(dir, 'values.py'), 'Shadowed = 1\n');
+  const ref = runCPythonReport(dir, 'from sample import run\ntry: run()\nexcept TypeError: pass');
+  assert.deepEqual(
+    ref.sites.map((s) => [s.start, s.end, s.target]),
+    [['6:4', '6:11', 'models.py#1:0']],
+  );
+  assert.deepEqual(
+    ref.observations.map((s) => [s.start, s.end, s.exception]),
+    [['7:4', '7:15', 'TypeError']],
+  );
+  const { runPythonPipeline } = await import('./free-call-bindings.mjs');
+  const pipeline = await runPythonPipeline(dir, () => {}, { skipGraphPhases: true });
+  assert.deepEqual(pipeline.resolutionOutcomes, []);
+  comparePythonReports(ref, pythonProductReport(ref, pipeline));
+});
+
 test('both targets at a polymorphic site are mandatory and an extra dispatch target fails', () => {
   const ref = runReport(
     'def one(): pass\ndef two(): pass\ndef run(fn): fn()',
