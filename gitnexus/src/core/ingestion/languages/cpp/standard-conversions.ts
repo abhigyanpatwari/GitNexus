@@ -149,7 +149,7 @@ function stringArrayReferenceRank(arg?: Shape, param?: Shape): number | undefine
     !param.cv.includes('const')
   )
     return Infinity;
-  const bound = /\[(0|[1-9][0-9]*)\]$/.exec(param.typeIdentity ?? '')?.[1];
+  const bound = /\[(0|[1-9]\d*)\]$/.exec(param.typeIdentity ?? '')?.[1];
   if (
     !bound ||
     !arg.sourceArrayType ||
@@ -167,8 +167,8 @@ function namedArrayParts(spelling?: string) {
   if (!spelling || first < 1) return undefined;
   const bounds = spelling
     .slice(first)
-    .replace(/\[([0-9][\w']*)\]/g, (_, token: string) => `[${canonicalArrayExtent(token)}]`);
-  if (!/^(?:\[(?:0|[1-9][0-9]*)?\])+$/.test(bounds)) return undefined;
+    .replace(/\[(\d[\w']*)\]/g, (_, token: string) => `[${canonicalArrayExtent(token)}]`);
+  if (!/^(?:\[(?:0|[1-9]\d*)?\])+$/.test(bounds)) return undefined;
   const element = spelling.slice(0, first);
   const star = element.lastIndexOf('*');
   const qualified = element.slice(star + 1).trimStart();
