@@ -1722,7 +1722,8 @@ class CsharpConstructorNames {
       this.conversionLocation(name, site, bound, bindings, formalOwner);
     return selectImportedConstructor(bound.types, call, accessDomain(bound, access), {
       substitutions,
-      isBuiltinType: (name, expected = name, formalOwner) => {
+      isBuiltinType: (name, expectedType, formalOwner) => {
+        const expected = expectedType ?? name;
         if (expected !== name || expected === frameworkGuid)
           return (
             this.conversionType(name, location(name, formalOwner), true)?.predefinedType ===

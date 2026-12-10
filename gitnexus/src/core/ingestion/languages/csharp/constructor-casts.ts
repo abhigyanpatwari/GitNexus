@@ -48,6 +48,15 @@ function conditionalValueCast(from: Operand, to: Operand): Match | undefined {
   return numericOrEnum(source) && numericOrEnum(target) ? 'applicable' : 'inapplicable';
 }
 
+/** A cast from a reference type is a downcast or an unboxing when the implicit reference or boxing
+ * conversion runs the other way, from the cast's target to its source. */
+const reversesImplicitConversion = (
+  source: Operand,
+  target: Operand,
+  context: ConversionContext,
+): boolean =>
+  source.category === 'reference' && standardConversion(target, source, context) === 'applicable';
+
 function castMatch(
   from: Operand,
   to: Operand,
@@ -60,9 +69,7 @@ function castMatch(
   const conditionalMatch = conditional && conditionalValueCast(from, to);
   if (conditionalMatch) return conditionalMatch;
   if (standardConversion(from, to, context) === 'applicable') return 'applicable';
-  // Reversing an implicit reference or boxing conversion proves a downcast or unboxing conversion.
-  if (from.category === 'reference' && standardConversion(to, from, context) === 'applicable')
-    return 'applicable';
+  if (reversesImplicitConversion(from, to, context)) return 'applicable';
   return impossibleCast(from, to, conditional) ? 'inapplicable' : 'unknown';
 }
 
