@@ -3,6 +3,7 @@ import {
   resolveSpringAnnotationAlias,
   springAnnotationHomes,
 } from '../../route-extractors/spring-shared.js';
+import { unquoteKotlinIdentifier } from '../../route-extractors/kotlin-const-resolver.js';
 
 /**
  * What the name of an annotation binds to, as kotlinc binds it:
@@ -19,6 +20,16 @@ export type KotlinAnnotationBinder = (annotation: Parser.SyntaxNode) => KotlinAn
 const TYPE_DECLARATIONS = new Set(['class_declaration', 'object_declaration']);
 const TYPE_BODIES = new Set(['class_body', 'enum_class_body']);
 
+/**
+ * A name as kotlinc compares it: the text between backticks for an escaped identifier
+ * (`` `GetMapping` ``, `` `in` ``, `` `my holder` ``), the text itself otherwise. Every name the
+ * binder compares goes through here, so a spelling with backticks binds as the plain one does.
+ */
+const identifierName = (node: Parser.SyntaxNode): string => unquoteKotlinIdentifier(node.text);
+
+/** A dotted name, such as an import target or a package, with each of its segments unescaped. */
+const dottedName = (text: string): string => text.split('.').map(unquoteKotlinIdentifier).join('.');
+
 /** The segments an annotation is written with: `@a.Outer.Name(...)` is `['a', 'Outer', 'Name']`. */
 function annotationPath(annotation: Parser.SyntaxNode): string[] {
   const direct = annotation.namedChildren.find((child) => child.type === 'user_type');
@@ -28,11 +39,13 @@ function annotationPath(annotation: Parser.SyntaxNode): string[] {
   const userType = direct ?? constructed?.namedChildren.find((child) => child.type === 'user_type');
   return (userType?.namedChildren ?? [])
     .filter((child) => child.type === 'type_identifier')
-    .map((child) => child.text);
+    .map(identifierName);
 }
 
-const nameOf = (declaration: Parser.SyntaxNode): string | undefined =>
-  declaration.namedChildren.find((child) => child.type === 'type_identifier')?.text;
+const nameOf = (declaration: Parser.SyntaxNode): string | undefined => {
+  const identifier = declaration.namedChildren.find((child) => child.type === 'type_identifier');
+  return identifier && identifierName(identifier);
+};
 
 const modifiersOf = (declaration: Parser.SyntaxNode): Parser.SyntaxNode[] =>
   declaration.namedChildren.find((child) => child.type === 'modifiers')?.namedChildren ?? [];
@@ -66,15 +79,19 @@ interface Imports {
 function readImports(root: Parser.SyntaxNode): Imports {
   const imports: Imports = { single: new Map(), star: new Set() };
   for (const header of root.descendantsOfType('import_header')) {
-    const target = header.namedChildren.find((child) => child.type === 'identifier')?.text;
-    if (!target) continue;
+    const written = header.namedChildren.find((child) => child.type === 'identifier')?.text;
+    if (!written) continue;
+    const target = dottedName(written);
     if (header.namedChildren.some((child) => child.type === 'wildcard_import')) {
       imports.star.add(target);
       continue;
     }
     const alias = header.namedChildren.find((child) => child.type === 'import_alias');
-    const local = alias?.namedChildren.find((child) => child.type === 'type_identifier')?.text;
-    imports.single.set(local ?? target.slice(target.lastIndexOf('.') + 1), target);
+    const aliasName = alias?.namedChildren.find((child) => child.type === 'type_identifier');
+    imports.single.set(
+      aliasName ? identifierName(aliasName) : target.slice(target.lastIndexOf('.') + 1),
+      target,
+    );
   }
   return imports;
 }
@@ -99,7 +116,7 @@ function supertypePaths(type: Parser.SyntaxNode): string[][] {
       const userType = (constructed ?? specifier).namedChildren.find((c) => c.type === 'user_type');
       return (userType?.namedChildren ?? [])
         .filter((child) => child.type === 'type_identifier')
-        .map((child) => child.text);
+        .map(identifierName);
     })
     .filter((path) => path.length > 0);
 }
@@ -312,7 +329,8 @@ class KotlinAnnotationScope {
     if (!this.packageRead) {
       this.packageRead = true;
       const header = this.root.namedChildren.find((child) => child.type === 'package_header');
-      this.packageText = header?.namedChildren.find((child) => child.type === 'identifier')?.text;
+      const written = header?.namedChildren.find((child) => child.type === 'identifier')?.text;
+      this.packageText = written && dottedName(written);
     }
     return this.packageText;
   }

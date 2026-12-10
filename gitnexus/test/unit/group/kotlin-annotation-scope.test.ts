@@ -20,6 +20,7 @@ import Parser from 'tree-sitter';
 import { requireVendoredGrammar } from '../../../src/core/tree-sitter/vendored-grammars.js';
 import { KOTLIN_HTTP_PLUGIN } from '../../../src/core/group/extractors/http-patterns/kotlin.js';
 import { compareCodeUnits } from '../../../src/lib/utils.js';
+import { runProjectScan } from '../../helpers/run-project-scan.js';
 
 let Kotlin: Parser.Language | null = null;
 try {
@@ -88,6 +89,8 @@ interface Spelling {
   wrap?: { open: string; probe: string; close?: string };
   /** A member class declared in the annotated class itself. */
   own?: (kind: Kind) => string;
+  /** The annotation the row is about, when the spelling only applies to one of them. */
+  onlyFor?: string;
   /** Which declaration kotlinc binds the name to. */
   binds: (kind: Kind) => 'spring' | 'other';
   /**
@@ -312,6 +315,115 @@ const SPELLINGS: Spelling[] = [
     binds: () => 'other',
     unprovable: true,
   },
+  // Kotlin writes an identifier in backticks (`GetMapping`, `in`, `my holder`) and the name is the
+  // text between them, so a backticked spelling binds as the plain one does. A Feign client with a
+  // class-level mapping publishes no consumer only where that mapping is the framework's.
+  {
+    label: 'a backticked name with the single import',
+    imports: single,
+    before: none,
+    spell: (kind) => `\`${kind.name}\``,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a backticked name with a single import of another class',
+    imports: (kind) => `import foreign.${kind.name}`,
+    before: none,
+    spell: (kind) => `\`${kind.name}\``,
+    binds: () => 'other',
+  },
+  {
+    label: 'a backticked import of another class',
+    onlyFor: 'RequestMapping',
+    imports: (kind) => `import \`foreign\`.${kind.name}`,
+    before: none,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    // kotlinc 2.5 binds neither spelling to an alias that is itself written in backticks (both are
+    // "unresolved reference"), so the alias is written plainly and the use is backticked.
+    label: 'a backticked name with an import alias of another class, given the name',
+    onlyFor: 'RequestMapping',
+    imports: (kind) => `import foreign.Other${kind.name} as ${kind.name}`,
+    before: none,
+    spell: (kind) => `\`${kind.name}\``,
+    binds: () => 'other',
+  },
+  {
+    label: 'a backticked name qualified by a backticked class of the file',
+    onlyFor: 'RequestMapping',
+    imports: single,
+    before: (kind) => `object \`Holder\` { ${local(kind)} }`,
+    spell: (kind) => `\`Holder\`.\`${kind.name}\``,
+    binds: () => 'other',
+  },
+  {
+    label: 'a plain name qualified by a plain class that the file declares with backticks',
+    onlyFor: 'RequestMapping',
+    imports: single,
+    before: (kind) => `object \`Holder\` { ${local(kind)} }`,
+    spell: (kind) => `Holder.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    label: 'a backticked qualifier that is a class of the file declared plainly',
+    onlyFor: 'RequestMapping',
+    imports: single,
+    before: (kind) => `object Holder { ${local(kind)} }`,
+    spell: (kind) => `\`Holder\`.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    label: 'a qualifier that is a class of the file named like a keyword',
+    onlyFor: 'RequestMapping',
+    imports: single,
+    before: (kind) => `object \`in\` { ${local(kind)} }`,
+    spell: (kind) => `\`in\`.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    label: 'a qualifier that is a class of the file whose name has a space',
+    onlyFor: 'RequestMapping',
+    imports: single,
+    before: (kind) => `object \`my holder\` { ${local(kind)} }`,
+    spell: (kind) => `\`my holder\`.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    label: 'a class of the file declared with backticks beside the import on demand',
+    onlyFor: 'RequestMapping',
+    imports: () => `import ${WEB}.*`,
+    before: (kind) => `annotation class \`${kind.name}\`${ARGS}`,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    label: 'a backticked name qualified by the package of the file, which is backticked',
+    onlyFor: 'RequestMapping',
+    imports: single,
+    before: (kind) => `open class Outer { ${local(kind)} }`,
+    spell: (kind) => `\`row\`.Outer.\`${kind.name}\``,
+    binds: () => 'other',
+  },
+  {
+    label: 'a class inherited through a superclass written with backticks',
+    onlyFor: 'RequestMapping',
+    imports: single,
+    before: (kind) => `open class \`Base\` { ${local(kind)} }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer : Base() {', probe: 'Outer$' },
+    binds: () => 'other',
+  },
+  {
+    label: 'a class inherited through a backticked superclass that the file declares plainly',
+    onlyFor: 'RequestMapping',
+    imports: single,
+    before: (kind) => `open class Base { ${local(kind)} }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer : `Base`() {', probe: 'Outer$' },
+    binds: () => 'other',
+  },
 ];
 
 interface Row {
@@ -344,7 +456,11 @@ function buildRow(kind: Kind, spelling: Spelling): Row {
   };
 }
 
-const ROWS: Row[] = KINDS.flatMap((kind) => SPELLINGS.map((spelling) => buildRow(kind, spelling)));
+const ROWS: Row[] = KINDS.flatMap((kind) =>
+  SPELLINGS.filter((spelling) => !spelling.onlyFor || spelling.onlyFor === kind.name).map(
+    (spelling) => buildRow(kind, spelling),
+  ),
+);
 // rows:end
 
 function detections(source: string, role: 'consumer' | 'provider'): string[] {
@@ -374,6 +490,25 @@ describeKotlin(
         'GetMapping on a controller method: a name qualified by another package',
         'GetMapping on a controller method: a name qualified by a class of another file of the package of the file',
       ]);
+    });
+
+    // The controller, the interface and the method are named in backticks; they are the same names.
+    it.each([
+      ['the Spring controller', `import ${WEB}.RestController`, ['GET /items']],
+      ['a controller annotation of another package', 'import foreign.RestController', []],
+    ])('joins a backticked interface route into a class with %s', (_label, imported, expected) => {
+      const source = `package row
+${imported}
+import ${WEB}.GetMapping
+interface \`Api\` { @GetMapping("/items") fun \`list\`(): Any }
+@\`RestController\` class Impl : \`Api\` { override fun list(): Any = TODO() }`;
+      const scan = KOTLIN_HTTP_PLUGIN;
+      if (!scan) throw new Error('the Kotlin grammar is not available');
+      const routes = runProjectScan(scan, [{ filePath: 'C.kt', tree: parser.parse(source) }])
+        .flatMap((file) => file.detections)
+        .filter((detection) => detection.role === 'provider')
+        .map((detection) => `${detection.method} ${detection.path}`);
+      expect(routes).toEqual(expected);
     });
   },
 );

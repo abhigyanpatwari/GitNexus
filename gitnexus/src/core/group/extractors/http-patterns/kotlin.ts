@@ -511,7 +511,7 @@ function denotesFramework(node: Parser.SyntaxNode | undefined): boolean {
 
 /** Whether `node` names Spring's class-level mapping annotation (or a registered alias of it). */
 const isClassLevelMapping = (node: Parser.SyntaxNode): boolean =>
-  isClassLevelMappingAnnotation(node.text) && denotesFramework(node);
+  isClassLevelMappingAnnotation(unquoteKotlinIdentifier(node.text)) && denotesFramework(node);
 
 /**
  * Build the plugin only if the Kotlin grammar is available. Compiling
@@ -550,7 +550,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
                   (value_arguments
                     (value_argument . [(string_literal) @prefix (collection_literal (string_literal) @prefix)])))))
             (type_identifier) @cls) @class
@@ -563,7 +563,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(path|value)$")
@@ -578,7 +578,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
                   (value_arguments
                     (value_argument . ${arrayOfArg('@prefix')})))))
             (type_identifier) @cls) @class
@@ -591,7 +591,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(path|value)$")
@@ -617,7 +617,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
                   (value_arguments
                     (value_argument . [(string_literal) @path (collection_literal (string_literal) @path)])))))
             (simple_identifier) @method_name) @method
@@ -630,7 +630,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(path|value)$")
@@ -645,7 +645,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
                   (value_arguments
                     (value_argument . ${arrayOfArg('@path')})))))
             (simple_identifier) @method_name) @method
@@ -658,7 +658,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(path|value)$")
@@ -694,7 +694,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "RequestMapping\`?$"))
                   (value_arguments (value_argument) @arg))))
             (type_identifier) @cls) @class
         `,
@@ -713,7 +713,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping$"))
+                  (user_type (type_identifier) @ann (#match? @ann "(Request|Get|Post|Put|Delete|Patch)Mapping\`?$"))
                   (value_arguments (value_argument) @arg))))
             (simple_identifier) @method_name) @method
         `,
@@ -732,7 +732,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "FeignClient"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?FeignClient\`?$"))
                   (value_arguments (value_argument) @arg))))) @class
         `,
       },
@@ -999,7 +999,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "FeignClient")))))) @class
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?FeignClient\`?$")))))) @class
         `,
       },
       {
@@ -1009,7 +1009,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "FeignClient"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?FeignClient\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#eq? @key "path")
@@ -1023,7 +1023,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "FeignClient"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?FeignClient\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#eq? @key "path")
@@ -1048,7 +1048,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^(Get|Post|Put|Delete|Patch)Exchange$"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?(Get|Post|Put|Delete|Patch)Exchange\`?$"))
                   (value_arguments
                     (value_argument . [(string_literal) @path (collection_literal (string_literal) @path)])))))
             (simple_identifier) @method_name) @method
@@ -1061,7 +1061,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^(Get|Post|Put|Delete|Patch)Exchange$"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?(Get|Post|Put|Delete|Patch)Exchange\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(url|value)$")
@@ -1076,7 +1076,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^(Get|Post|Put|Delete|Patch)Exchange$"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?(Get|Post|Put|Delete|Patch)Exchange\`?$"))
                   (value_arguments
                     (value_argument . ${arrayOfArg('@path')})))))
             (simple_identifier) @method_name) @method
@@ -1089,7 +1089,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^(Get|Post|Put|Delete|Patch)Exchange$"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?(Get|Post|Put|Delete|Patch)Exchange\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(url|value)$")
@@ -1112,7 +1112,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "HttpExchange"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?HttpExchange\`?$"))
                   (value_arguments
                     (value_argument . [(string_literal) @prefix (collection_literal (string_literal) @prefix)])))))) @class
         `,
@@ -1124,7 +1124,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "HttpExchange"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?HttpExchange\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(url|value)$")
@@ -1138,7 +1138,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "HttpExchange"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?HttpExchange\`?$"))
                   (value_arguments
                     (value_argument . ${arrayOfArg('@prefix')})))))) @class
         `,
@@ -1150,7 +1150,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "HttpExchange"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?HttpExchange\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#match? @key "^(url|value)$")
@@ -1178,7 +1178,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "RequestLine"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?RequestLine\`?$"))
                   (value_arguments
                     (value_argument . (string_literal) @value)))))
             (simple_identifier) @method_name) @method
@@ -1191,7 +1191,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             (modifiers
               (annotation
                 (constructor_invocation
-                  (user_type (type_identifier) @ann (#eq? @ann "RequestLine"))
+                  (user_type (type_identifier) @ann (#match? @ann "^\`?RequestLine\`?$"))
                   (value_arguments
                     (value_argument
                       (simple_identifier) @key (#eq? @key "value")
@@ -1237,7 +1237,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
     // to "org" and miss the controller.
     const idents = userType?.namedChildren.filter((c) => c.type === 'type_identifier') ?? [];
     const ident = idents.at(-1);
-    return ident ? ident.text : null;
+    return ident ? unquoteKotlinIdentifier(ident.text) : null;
   };
 
   /**
@@ -1270,7 +1270,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       // trailing one is the simple name (taking the first would yield "a").
       const idents = userType?.namedChildren.filter((c) => c.type === 'type_identifier') ?? [];
       const ident = idents.at(-1);
-      if (ident) out.push(ident.text);
+      if (ident) out.push(unquoteKotlinIdentifier(ident.text));
     }
     return out;
   };
@@ -1282,8 +1282,10 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
     return body.namedChildren.filter((c) => c.type === 'function_declaration');
   };
 
-  const kotlinFunctionName = (fn: Parser.SyntaxNode): string | null =>
-    fn.namedChildren.find((c) => c.type === 'simple_identifier')?.text ?? null;
+  const kotlinFunctionName = (fn: Parser.SyntaxNode): string | null => {
+    const identifier = fn.namedChildren.find((c) => c.type === 'simple_identifier');
+    return identifier ? unquoteKotlinIdentifier(identifier.text) : null;
+  };
 
   const kotlinTypeMappings = (typeNode: Parser.SyntaxNode): Parser.SyntaxNode[] => {
     const modifiers = typeNode.namedChildren.find((child) => child.type === 'modifiers');
@@ -1344,7 +1346,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const methodNode = match.captures.method;
       if (!annNode || !pathNode || !methodNode || !denotesFramework(annNode)) continue;
       const httpMethods = springAnnotationHttpMethods(
-        annNode.text,
+        unquoteKotlinIdentifier(annNode.text),
         enclosingAnnotationText(annNode),
       );
       if (httpMethods.length === 0) continue;
@@ -1381,7 +1383,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       out.push({
         filePath,
         kind,
-        name: nameNode.text,
+        name: unquoteKotlinIdentifier(nameNode.text),
         isController: kind === 'class' ? kotlinClassIsController(typeNode) : false,
         classPrefixes: prefixByClassId.get(typeNode.id) ?? [],
         ...(!kotlinTypeMappings(typeNode).every(kotlinMappingPathsAreLiteral) && {
@@ -1557,7 +1559,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const methodNode = match.captures.method;
         if (!annNode || !pathNode || !methodNode || !denotesFramework(annNode)) continue;
         const httpMethods = springAnnotationHttpMethods(
-          annNode.text,
+          unquoteKotlinIdentifier(annNode.text),
           enclosingAnnotationText(annNode),
         );
         if (httpMethods.length === 0) continue;
@@ -1578,7 +1580,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const methodNode = match.captures.method;
         if (!annNode || !argNode || !methodNode || !denotesFramework(annNode)) continue;
         const httpMethods = springAnnotationHttpMethods(
-          annNode.text,
+          unquoteKotlinIdentifier(annNode.text),
           enclosingAnnotationText(annNode),
         );
         if (httpMethods.length === 0) continue;
@@ -1776,7 +1778,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const nameNode = match.captures.method_name;
         const methodNode = match.captures.method;
         if (!annNode || !pathNode || !methodNode || !denotesFramework(annNode)) continue;
-        const httpMethod = EXCHANGE_ANNOTATION_TO_HTTP[annNode.text];
+        const httpMethod = EXCHANGE_ANNOTATION_TO_HTTP[unquoteKotlinIdentifier(annNode.text)];
         if (!httpMethod) continue;
         const rawPath = unquoteLiteral(pathNode.text);
         if (rawPath === null) continue;
