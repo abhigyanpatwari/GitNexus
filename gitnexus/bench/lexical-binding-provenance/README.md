@@ -99,12 +99,12 @@ erased). The loaded modules are the operations inside the timed region
 (`buildPositionIndex`, `extractFrameworkRouteFacts`, `createFetchWrapperContext`,
 `buildFetchWrapperIndex`, and the resolver the semantic guards call) and the
 TypeScript provider and extraction bridge that build their `ParsedFile` inputs
-before the clock starts: a change in either moves the measured work. Two files no
-relative import reaches are named in `sources.cjs`: the shared `name-claims`
-module, which is imported through the package name, and `routes.ts`, which the
-pinned baseline adapter reads as text. A module the harness loads by its own path
-instead of through that list would run unhashed, and
-`test/unit/bench-measured-source-hashes.test.ts` fails on it.
+before the clock starts: a change in either moves the measured work. An import of a
+package this repository holds (`gitnexus-shared`) is followed through that package's
+`exports` map to its source files; third-party packages are not followed. `routes.ts`,
+which the pinned baseline adapter reads as text, is the one file named in `sources.cjs`.
+A module the harness loads by its own path instead of through that list would run
+unhashed, and `test/unit/bench-measured-source-hashes.test.ts` fails on it.
 
 ## Exact call graph comparison
 
