@@ -1024,6 +1024,8 @@ try await run()
         'catchPayload',
         'closureOther',
         'tupleLetOther',
+        'parenArray',
+        'tupleDecl',
       ].map((source) => shadowedSourceRow(source, [GUEST_MARKER])),
       // The expression is the parameter itself, so the element type is right.
       ...['forSame', 'ifLetSame', 'closureSame'].map((source) =>
@@ -1040,7 +1042,15 @@ try await run()
         'ifLetCall',
         'closureReduce',
         'tupleLetCall',
+        'opaqueType',
+        'existentialType',
+        'genericOptional',
       ].map((source) => shadowedSourceRow(source, [])),
+      // Annotation shapes the scope query does not type, and the generic spellings
+      // it types as the outer name (`Array`, `Dictionary`).
+      ...['dictSugar', 'tupleType', 'functionType', 'genericArray', 'genericDictionary'].map(
+        (source) => shadowedSourceRow(source, [], [shadowedSourceLine(source)]),
+      ),
     ],
   },
   {

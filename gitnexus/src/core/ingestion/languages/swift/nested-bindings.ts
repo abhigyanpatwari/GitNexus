@@ -193,7 +193,11 @@ function bindingValue(
   const value = declaration.childForFieldName('value');
   const standalone =
     parent?.type === 'capture_list_item' || owner.childForFieldName('name')?.id === parent?.id;
-  if (standalone) {
+  // A written annotation names the type, whatever the initializer is.
+  const annotated =
+    owner.type === 'property_declaration' &&
+    owner.namedChildren.some((child) => child.type === 'type_annotation');
+  if (standalone && !annotated) {
     if (value?.type === 'simple_identifier') {
       if (value.text === identifier.text)
         return { tag: '@type-binding.pattern', type: collectionType };
@@ -220,9 +224,26 @@ function unwrapEffects(value: SyntaxNode | null): SyntaxNode | null {
   return node;
 }
 
+function isArrayOrNamedType(type: SyntaxNode | null | undefined): boolean {
+  if (type?.type === 'array_type') return true;
+  return type?.type === 'user_type' && type.namedChildren.some((c) => c.type === 'type_identifier');
+}
+
+/** The annotation shapes the scope query types: `T` (also `Array<T>`, typed as
+ * `Array`), `[T]`, `T?` and `[T]?` on a single name (query.ts). A tuple,
+ * function, `some`/`any`, dictionary sugar or parenthesised type is not, so the
+ * lexical binding reads it. */
+function annotationCaptured(owner: SyntaxNode, annotation: SyntaxNode): boolean {
+  if (!owner.childForFieldName('name')?.childForFieldName('bound_identifier')) return false;
+  const type = annotation.firstNamedChild;
+  if (type?.type === 'optional_type') return isArrayOrNamedType(type.firstNamedChild);
+  return isArrayOrNamedType(type);
+}
+
 function hasCapturedPropertyType(owner: SyntaxNode): boolean {
   if (owner.type !== 'property_declaration') return false;
-  if (owner.namedChildren.some((child) => child.type === 'type_annotation')) return true;
+  const annotation = owner.namedChildren.find((child) => child.type === 'type_annotation');
+  if (annotation) return annotationCaptured(owner, annotation);
   // A call is typed by the query only when it names its callee bare (`f()`,
   // `try f()`, `await f()`); a member callee (`h.make()`, `try h.make()`) keeps
   // the lexical binding below so it cannot inherit the outer parameter type.

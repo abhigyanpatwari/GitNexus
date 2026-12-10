@@ -286,6 +286,33 @@ describe('a local that shadows an array parameter takes its own type', () => {
         return kind ? [[kind.replace('@type-binding.', ''), m['@type-binding.type']?.text]] : [];
       });
 
+  // swiftc 6.4 binds `items` to the written type in each row. The query types the
+  // annotation shapes it matches; every other shape is bound by the lexical
+  // region, to its readable written type or else unknown (`?`), never `[Item]`.
+  it.each([
+    ['Guest', 'annotation', 'Guest'],
+    ['Guest?', 'annotation', 'Guest'],
+    ['[Guest]', 'annotation', '[Guest]'],
+    ['[Guest]?', 'annotation', '[Guest]?'],
+    ['Array<Guest>', 'annotation', 'Array'],
+    ['Dictionary<String, Guest>', 'annotation', 'Dictionary'],
+    ['Optional<Guest>', 'annotation', 'Optional'],
+    ['(Guest, Int)', 'pattern', '?'],
+    ['() -> Guest', 'pattern', '?'],
+    ['some Marked', 'pattern', '?'],
+    ['any Marked', 'pattern', '?'],
+    ['[String: Guest]', 'pattern', '?'],
+    ['([Guest])', 'pattern', '[Guest]'],
+  ])('let items: %s binds one %s of %s', (annotation, kind, type) => {
+    const source = `func f(_ items: [Item]) { let items: ${annotation} = make() }`;
+    expect(bindingsFor(source, 'items')).toEqual([[kind, type]]);
+  });
+
+  it('types a tuple declaration from its annotation', () => {
+    const source = 'func f(_ items: [Item]) { let (items, n): ([Guest], Int) = make() }';
+    expect(bindingsFor(source, 'items')).toEqual([['pattern', '[Guest]']]);
+  });
+
   // `items` is the loop, `if let`, `case` or closure variable; its type comes from
   // the expression it is matched against. Another name is typed by its written
   // type, and an expression that is not a name with a written type is unknown.
