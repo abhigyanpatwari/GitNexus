@@ -107,3 +107,79 @@ try:
     by_base.marker()
 except NameError:
     pass
+
+
+# The annotation describes the installed value only while nothing rebinds the parameter
+# before the assignment or the global after it.
+class Resets(Plain):
+    def __iadd__(self, other):
+        return None
+
+
+def identity(value):
+    return value
+
+
+def install_after_docstring(source: Plain):
+    """Installs the alias."""
+    global after_docstring
+    after_docstring = source
+
+
+def install_after_walrus(source: Plain):
+    global after_walrus
+    (source := None)
+    after_walrus = source
+
+
+def install_after_nested_walrus(source: Plain):
+    global after_nested_walrus
+    identity(source := None)
+    after_nested_walrus = source
+
+
+def install_after_augmented(source: Resets):
+    global after_augmented
+    source += 1
+    after_augmented = source
+
+
+def install_after_assignment(source: Plain):
+    global after_assignment
+    source = None
+    after_assignment = source
+
+
+def install_then_reassign(source: Plain):
+    global then_reassigned
+    then_reassigned = source
+    then_reassigned = None
+
+
+install_after_docstring(Plain())
+install_after_walrus(Plain())
+install_after_nested_walrus(Plain())
+install_after_augmented(Resets())
+install_after_assignment(Plain())
+install_then_reassign(Plain())
+assert after_docstring.marker() == 'plain'
+try:
+    after_walrus.marker()
+except AttributeError:
+    pass
+try:
+    after_nested_walrus.marker()
+except AttributeError:
+    pass
+try:
+    after_augmented.marker()
+except AttributeError:
+    pass
+try:
+    after_assignment.marker()
+except AttributeError:
+    pass
+try:
+    then_reassigned.marker()
+except AttributeError:
+    pass

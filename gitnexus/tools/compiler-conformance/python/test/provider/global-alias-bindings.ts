@@ -47,9 +47,25 @@ const installerRows: readonly (readonly [string, string])[] = [
   ['lambda default', '    callback = lambda value=(yield): 0'],
 ];
 
+// The expected claim is the one CPython makes: the global holds a Plain instance after the call.
+function assertAliasClaimMatchesCPython(source: string): void {
+  const program = `try:\n    exec(${JSON.stringify(source)})\nexcept Exception:\n    pass\nprint(isinstance(globals().get('alias'), Plain))`;
+  const holdsPlain =
+    execFileSync(process.env.PYTHON_BIN ?? 'python3', ['-I', '-c', program], {
+      encoding: 'utf8',
+    }).trim() === 'True';
+  const parsed = extractParsedFile(pythonProvider, source, 'aliases.py');
+  assert.ok(parsed);
+  const owners = parsed.scopes.filter((scope) => scope.typeBindings.has('alias'));
+  assert.deepEqual(
+    owners.map((scope) => scope.kind),
+    holdsPlain ? ['Module'] : [],
+  );
+}
+
 for (const [name, statement] of installerRows) {
   test(`activates the global alias exactly when CPython runs the installer: ${name}`, () => {
-    const source = `class Plain:
+    assertAliasClaimMatchesCPython(`class Plain:
     pass
 
 
@@ -60,19 +76,69 @@ ${statement}
 
 
 install(Plain())
-`;
-    const installed =
-      execFileSync(
-        process.env.PYTHON_BIN ?? 'python3',
-        ['-I', '-c', `exec(${JSON.stringify(source)}); print('alias' in globals())`],
-        { encoding: 'utf8' },
-      ).trim() === 'True';
-    const parsed = extractParsedFile(pythonProvider, source, 'aliases.py');
-    assert.ok(parsed);
-    const owners = parsed.scopes.filter((scope) => scope.typeBindings.has('alias'));
-    assert.deepEqual(
-      owners.map((scope) => scope.kind),
-      installed ? ['Module'] : [],
-    );
+`);
+  });
+}
+
+// Whatever the installer binds to the global last decides its value. The rows rebind the
+// parameter before the assignment, or the global after it, in every way CPython allows.
+const rebindingRows: readonly (readonly [string, string, string])[] = [
+  ['named expression', '    (source := None)\n', ''],
+  ['named expression nested in a call', '    str(source := None)\n', ''],
+  [
+    'named expression in a comprehension condition',
+    '    [1 for _ in range(1) if (source := None)]\n',
+    '',
+  ],
+  [
+    'named expression in a nested default',
+    '    def helper(value=(source := None)):\n        pass\n',
+    '',
+  ],
+  ['augmented assignment', '    source += 1\n', ''],
+  ['assignment', '    source = None\n', ''],
+  ['assignment to a tuple', '    source, other = None, 1\n', ''],
+  ['chained assignment', '    other = source = None\n', ''],
+  ['annotated assignment', '    source: object = None\n', ''],
+  ['for target', '    for source in [None]:\n        pass\n', ''],
+  ['with target', '    with contextlib.nullcontext(None) as source:\n        pass\n', ''],
+  [
+    'except target',
+    '    try:\n        raise ValueError\n    except ValueError as source:\n        pass\n',
+    '',
+  ],
+  ['import as', '    import os as source\n', ''],
+  ['nested function name', '    def source():\n        pass\n', ''],
+  ['nested class name', '    class source:\n        pass\n', ''],
+  ['deletion', '    del source\n', ''],
+  ['match capture', '    match None:\n        case source:\n            pass\n', ''],
+  ['global assigned again', '', '    alias = None\n'],
+  ['global deleted', '', '    del alias\n'],
+  ['global augmented', '', '    alias += 1\n'],
+  ['global rebound by a named expression', '', '    (alias := None)\n'],
+  ['docstring and call before the assignment', '    "installs the alias"\n    str(1)\n', ''],
+  ['annotation without a value', '    source: Plain\n', ''],
+  ['named expression in a lambda body', '    callback = lambda: (source := None)\n', ''],
+  ['comprehension target of the same name', '    [source for source in range(1)]\n', ''],
+  ['parameter rebound after the assignment', '', '    source = None\n'],
+];
+
+for (const [name, before, after] of rebindingRows) {
+  test(`claims the global alias exactly when CPython leaves a Plain in it: ${name}`, () => {
+    assertAliasClaimMatchesCPython(`import contextlib
+
+
+class Plain:
+    def __iadd__(self, other):
+        return None
+
+
+def install(source: Plain):
+    global alias
+${before}    alias = source
+${after}
+
+install(Plain())
+`);
   });
 }

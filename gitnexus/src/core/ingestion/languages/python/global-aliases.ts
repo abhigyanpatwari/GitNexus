@@ -40,16 +40,16 @@ const beforeStore = new Set([
   'pass_statement',
 ]);
 
-// A nested function, lambda or class body has its own frame, so its yield does not make the
-// installer a generator. Defaults, decorators, base classes and a comprehension's first
-// iterable are evaluated by the installer itself and stay in view.
+// A nested function, lambda or class body has its own frame, so a yield or a binding inside it
+// does not belong to the installer. Defaults, decorators, base classes and a comprehension's
+// first iterable are evaluated by the installer itself and stay in view.
 const separateFrames = new Set(['function_definition', 'lambda', 'class_definition']);
 
-function yieldsInOwnFrame(body: SyntaxNode): boolean {
-  const pending = [body];
+function someInOwnFrame(root: SyntaxNode, matches: (node: SyntaxNode) => boolean): boolean {
+  const pending = [root];
   let node = pending.pop();
   while (node) {
-    if (node.type === 'yield') return true;
+    if (matches(node)) return true;
     const ownBody = separateFrames.has(node.type) ? node.childForFieldName('body') : null;
     for (const child of node.namedChildren) {
       if (child.id !== ownBody?.id) pending.push(child);
@@ -57,6 +57,51 @@ function yieldsInOwnFrame(body: SyntaxNode): boolean {
     node = pending.pop();
   }
   return false;
+}
+
+const targetLists = new Set([
+  'pattern_list',
+  'tuple_pattern',
+  'list_pattern',
+  'list_splat_pattern',
+]);
+
+function targetBinds(target: SyntaxNode | null, name: string): boolean {
+  if (!target) return false;
+  if (target.type === 'identifier') return target.text === name;
+  return targetLists.has(target.type) && target.namedChildren.some((c) => targetBinds(c, name));
+}
+
+// An assignment without a value only annotates the name.
+function bindsName(node: SyntaxNode, name: string): boolean {
+  switch (node.type) {
+    case 'named_expression':
+      return node.childForFieldName('name')?.text === name;
+    case 'assignment':
+      return (
+        node.childForFieldName('right') !== null &&
+        targetBinds(node.childForFieldName('left'), name)
+      );
+    case 'augmented_assignment':
+      return targetBinds(node.childForFieldName('left'), name);
+    default:
+      return false;
+  }
+}
+
+function yieldsInOwnFrame(body: SyntaxNode): boolean {
+  return someInOwnFrame(body, (node) => node.type === 'yield');
+}
+
+function aliasSource(node: SyntaxNode): SyntaxNode | undefined {
+  const assignment = node.type === 'identifier' ? node.parent : node;
+  const rhs = assignment?.childForFieldName('right') ?? assignment?.childForFieldName('value');
+  return rhs?.type === 'identifier' ? rhs : undefined;
+}
+
+function isParameter(fn: SyntaxNode, name: string): boolean {
+  const parameters = fn.childForFieldName('parameters')?.namedChildren ?? [];
+  return parameters.some((parameter) => parameterName(parameter) === name);
 }
 
 function globalInstaller(store: Store): SyntaxNode | undefined {
@@ -71,9 +116,15 @@ function globalInstaller(store: Store): SyntaxNode | undefined {
   const statement = aliasStatement(store.node);
   if (!body || statement?.parent?.id !== body.id) return undefined;
   if (yieldsInOwnFrame(body)) return undefined;
+  // The annotation describes the parameter's value only while nothing rebinds the parameter.
+  const source = aliasSource(store.node)?.text;
+  const rebinds = (statement: SyntaxNode) =>
+    source !== undefined &&
+    isParameter(fn, source) &&
+    someInOwnFrame(statement, (node) => bindsName(node, source));
   for (const preceding of body.namedChildren) {
     if (preceding.id === statement.id) return fn;
-    if (!beforeStore.has(preceding.type)) break;
+    if (!beforeStore.has(preceding.type) || rebinds(preceding)) break;
   }
   return undefined;
 }
@@ -154,9 +205,8 @@ function argumentsSupportAlias(
   fn: SyntaxNode,
   calls: readonly SyntaxNode[],
 ): boolean {
-  const assignment = store.node.type === 'identifier' ? store.node.parent : store.node;
-  const rhs = assignment?.childForFieldName('right') ?? assignment?.childForFieldName('value');
-  if (rhs?.type !== 'identifier') return false;
+  const rhs = aliasSource(store.node);
+  if (!rhs) return false;
   const parameters =
     fn.childForFieldName('parameters')?.namedChildren.filter((param) => param.type !== 'comment') ??
     [];
