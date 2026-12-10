@@ -71,6 +71,8 @@ export type NodeProperties = {
   filePath: string;
   startLine?: number;
   endLine?: number;
+  /** Original source offsets for an exact excerpt when a definition shares its final line. */
+  sharedLineSource?: readonly [startIndex: number, endIndex: number];
   language?: SupportedLanguages | string;
   isExported?: boolean;
   astFrameworkMultiplier?: number;

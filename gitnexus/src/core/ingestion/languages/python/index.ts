@@ -37,12 +37,17 @@
  *      (see `mro-processor.ts`), but method resolution that depends
  *      on `__getattribute__` overrides or metaclass `__call__`
  *      remains unresolved.
- *   4. **Union / Optional type hints** — `def f(x: Union[A, B])` or
- *      `x: Optional[A]`: `arity.ts` validates parameter count only;
- *      receiver-binding and field-type resolution pick the first arm
- *      and emit a single edge rather than branching. `List[T]` /
- *      `Dict[K, V]` strip the outer generic for receiver typing (see
- *      `interpret.ts`).
+ *   4. **Union / Optional type hints** — `arity.ts` validates
+ *      parameter count only. `Optional[A]` and `A | None` type the
+ *      receiver as `A`. A real union (`Union[A, B]`, `A | B`) never
+ *      binds one arm: a member call on it is linked only when every
+ *      arm reaches the same declaration of the member (both inherit
+ *      it from one base, or one arm declares it and the other inherits
+ *      it), and stays unresolved otherwise rather than
+ *      branching into one edge per arm. `List[T]` / `Dict[K, V]` strip
+ *      the outer generic for receiver typing (see `interpret.ts`),
+ *      except around a union: `list[A | B]` is not read as its
+ *      elements, so a loop variable over it stays unresolved too.
  *   5. **Decorators that rewrite signatures** — Known descriptor
  *      spellings (`@property`, `@classmethod`, `@staticmethod`) are
  *      recognized by `receiver-binding.ts`. Unknown decorator expressions
