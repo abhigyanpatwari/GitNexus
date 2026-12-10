@@ -112,13 +112,15 @@ export function stripLeadingTemplatePrefix(url: string): string | null {
 
 /** Characters after which an operand starts, so a slash is a regular expression, not a division. */
 const BEFORE_REGEX = new Set('(,=:[!&|?{};+-*%<>~^/');
-/** Words after which an expression starts. Any other word ends an operand, so a slash divides. */
+/**
+ * Reserved words that never end an operand, so a slash after one starts a regular expression.
+ * Every other word that is not contextual ends one (`this`, `null`, any name), so a slash divides.
+ */
 const KEYWORDS_BEFORE_REGEX = new Set([
   'return',
   'typeof',
   'instanceof',
   'in',
-  'of',
   'new',
   'delete',
   'void',
@@ -126,10 +128,28 @@ const KEYWORDS_BEFORE_REGEX = new Set([
   'case',
   'do',
   'else',
+  'extends',
+  'default',
+  // A line break after these ends the statement, and the slash after it starts the next one.
+  'break',
+  'continue',
+  'debugger',
+]);
+/** Words that are a name in one program and an operator in another: the text alone does not tell. */
+const CONTEXTUAL_WORDS = new Set([
+  'of',
   'yield',
   'await',
+  'async',
+  'let',
+  'static',
+  'get',
+  'set',
+  'as',
+  'from',
 ]);
-const WORD_CHAR = /[\p{ID_Continue}$\u200c\u200d]/u;
+/** A name or a number, read by code point so a character beyond the Basic Multilingual Plane stays whole. */
+const WORD = /(?:[\p{ID_Continue}$\u200c\u200d]|\\u[0-9a-fA-F]{4}|\\u\{[0-9a-fA-F]+\})+/uy;
 const LINE_END = /[\n\r\u2028\u2029]/;
 /** Templates nested in one another beyond this are read as text that cannot be delimited. */
 const MAX_TEMPLATE_DEPTH = 32;
@@ -219,37 +239,61 @@ function braceStep(char: string): number {
   return char === '}' ? -1 : 0;
 }
 
-/** What a slash is after the punctuation character at `at`. */
+/**
+ * What a slash is after the punctuation character at `at`: a regular expression after the
+ * characters that cannot end an operand and after a spread `...`, undecided after every other
+ * (`)`, `]`, `}`, a doubled sign as in `a++ / 2` against `x = +/re/.lastIndex`, a lone dot).
+ */
 function slashAfter(text: string, at: number): SlashReading {
   const char = text[at];
-  if (char === ')' || char === ']' || char === '}') return 'either';
-  // `a++ / 2` divides and `x = +/re/.lastIndex` does not: a doubled sign is undecided. So is a
-  // bang: `!/re/.test(x)` negates, the TypeScript `total! / 2` asserts.
-  if (char === '!' || ((char === '+' || char === '-') && text[at - 1] === char)) return 'either';
-  return BEFORE_REGEX.has(char) ? 'regex' : 'division';
+  if (char === '.' && text.startsWith('...', at - 2)) return 'regex';
+  if ((char === '+' || char === '-') && text[at - 1] === char) return 'either';
+  return BEFORE_REGEX.has(char) ? 'regex' : 'either';
 }
 
-/** A string, a template, a regular expression or a name ends an operand: a slash divides after it. */
+/** A string, a template or a regular expression ends an operand: a slash divides after it. */
 const operand = (end: number): Token => ({ end, slash: 'division', member: false });
 
-/** The word, name or number that starts at `at`: a keyword that cannot end an operand lets a slash start one. */
-function wordToken(text: string, at: number, member: boolean): Token {
-  let end = at + 1;
-  while (end < text.length && WORD_CHAR.test(text[end])) end++;
-  const keyword = !member && KEYWORDS_BEFORE_REGEX.has(text.slice(at, end));
-  return { end: end - 1, slash: keyword ? 'regex' : 'division', member: false };
+/**
+ * What a slash is after a word. Only a member name (`a.of`) is certainly a name; a reserved word
+ * that cannot end an operand starts an expression; a contextual word is undecided.
+ */
+function slashAfterWord(word: string, member: boolean): SlashReading {
+  if (member) return 'division';
+  if (KEYWORDS_BEFORE_REGEX.has(word)) return 'regex';
+  return CONTEXTUAL_WORDS.has(word) ? 'either' : 'division';
+}
+
+/** The word, name or number matched at `at` by the sticky pattern, or null when none starts there. */
+function wordAt(text: string, at: number): string | null {
+  WORD.lastIndex = at;
+  return WORD.exec(text)?.[0] ?? null;
+}
+
+/**
+ * A line terminator between an operand and a slash can end the statement (`break` then a regular
+ * expression, `a` then `++`), so a division there is no longer certain.
+ */
+function afterWhitespace(scan: Scan, skipped: string): Scan {
+  return LINE_END.test(skipped) && scan.slash === 'division' ? { ...scan, slash: 'either' } : scan;
 }
 
 /** The token that starts at `at`. A slash that is not a comment is read as `scan.slash` says. */
 function tokenAt(text: string, at: number, scan: Scan, nesting: number, splits: Splits): Token {
   const char = text[at];
-  if (opensComment(text, at)) return { ...scan, end: commentEnd(text, at) };
-  if (/\s/.test(char)) return { ...scan, end: at };
-  if (WORD_CHAR.test(char)) return wordToken(text, at, scan.member);
+  if (opensComment(text, at)) {
+    const end = commentEnd(text, at);
+    return { ...afterWhitespace(scan, text.slice(at, end + 1)), end };
+  }
+  if (/\s/.test(char)) return { ...afterWhitespace(scan, char), end: at };
+  const word = wordAt(text, at);
+  if (word !== null) {
+    return { end: at + word.length - 1, slash: slashAfterWord(word, scan.member), member: false };
+  }
   if (char === '"' || char === "'") return operand(quotedEnd(text, at));
   if (char === '`') return operand(templateEnd(text, at, nesting, splits));
   if (char === '/' && scan.slash === 'regex') return operand(regexEnd(text, at));
-  return { end: at, slash: slashAfter(text, at), member: char === '.' };
+  return { end: at, slash: slashAfter(text, at), member: char === '.' || char === '#' };
 }
 
 /**

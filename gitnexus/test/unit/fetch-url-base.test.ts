@@ -2589,7 +2589,8 @@ describe('a substitution that holds a brace of its own', () => {
     ['a regular expression with a quote', 'dir.replace(/"{/g, "")'],
     ['a division', '(dir.length / 2) + "{" + (dir.length / 3)'],
     ['an object literal', '({ a: dir }).a'],
-    // A slash after a keyword that cannot end an operand starts a regular expression.
+    // A slash after a keyword that cannot end an operand starts a regular expression. A word that is
+    // a name in one program (`of`, `yield`, `await`) leaves it undecided: see the describe block below.
     ['a regular expression after return', '(() => { return /}/.test(dir) })()'],
     ['a regular expression after typeof', 'typeof /}/'],
     [
@@ -2597,10 +2598,6 @@ describe('a substitution that holds a brace of its own', () => {
       '(() => { try { return dir instanceof /}/ } catch { return 1 } })()',
     ],
     ['a regular expression after in', "'lastIndex' in /}/"],
-    [
-      'a regular expression after of',
-      "(() => { for (const found of /}/.exec('}')) return found.length })()",
-    ],
     ['a regular expression after new', "new /}/.constructor('a').source"],
     ['a regular expression after delete', 'delete /}/.member'],
     ['a regular expression after void', 'void /}/'],
@@ -2617,8 +2614,6 @@ describe('a substitution that holds a brace of its own', () => {
       'a regular expression after else',
       '(() => { if (dir) return 1; else /}/.test(dir); return 2 })()',
     ],
-    ['a regular expression after yield', '(function* () { yield /}/g })().next().value.flags'],
-    ['a regular expression after await', '(async () => { await /}/ })() instanceof Promise'],
     // A name that is no keyword, or a member called like one, ends an operand: the slash divides.
     ['a division after a member called return', '({ return: 4 }).return / 2 + "}"'],
     [
@@ -2628,6 +2623,41 @@ describe('a substitution that holds a brace of its own', () => {
     [
       'a regular expression after a division',
       '(() => { const x = 4; return x / /}/.source.length + "}" })()',
+    ],
+    // A line break after these ends the statement: the slash that follows starts a regular expression.
+    [
+      'a regular expression on the line after break',
+      '(() => { for (;;) { break\n/}/.test(dir) } return 1 })()',
+    ],
+    [
+      'a regular expression on the line after continue',
+      '(() => { let n = 0; while (n++ < 1) { continue\n/}/.test(dir) } return 1 })()',
+    ],
+    ['a regular expression on the line after debugger', '(() => { debugger\n/}/.test(dir) })()'],
+    ['a regular expression after a spread', '[.../}/.exec("}")].length'],
+    ['a regular expression after extends', '(class extends /}/.constructor {}).name'],
+    // A name is read by code point, so a character beyond the Basic Multilingual Plane keeps it whole.
+    [
+      'a division after a name with an astral character that starts like a keyword',
+      '(() => { const \u{10400}return = 4; return \u{10400}return / 2 + "}" })()',
+    ],
+    [
+      'a division after a name with an astral character that ends it',
+      '(() => { const a\u{10428} = 4; return a\u{10428} / 2 + "}" })()',
+    ],
+    [
+      'a division after a name written with an escape',
+      String.raw`(() => { const \u{62} = 4; return \u{62} / 2 + "}" })()`,
+    ],
+    [
+      'a division after a name written with an escape that spells a keyword',
+      String.raw`(() => { const \u0069n\u0074 = 4; return \u0069n\u0074 / 2 + "}" })()`,
+    ],
+    ['a division after a member called of', '({ of: 4 }).of / 2 + "}"'],
+    ['a division after a member called yield', '({ yield: 4 }).yield / 2 + "}"'],
+    [
+      'a division after a private name called like a keyword',
+      '(new (class { #in = 4; m() { return this.#in / 2 + "}" } })).m()',
     ],
   ] as const;
 
@@ -2766,6 +2796,62 @@ describe('a slash the text alone cannot read', () => {
     const template = '`${API}/files/${total! / 2 + "}"}/x`';
     expect(templateSubstitutionEnd(template, template.indexOf('${total') + 1)).toBe(-1);
     expect(withUrlBasePath(template, '/base')).toBeUndefined();
+  });
+});
+
+// A word the text does not classify (`of`, `yield`, `let` are names in one program and operators in
+// another) and a line break after an operand (automatic semicolon insertion) leave a slash
+// undecided. Node evaluates each template to a path in which the slash divides.
+describe('a slash after a word or a line break that the text alone cannot read', () => {
+  const evaluate = (template: string): unknown =>
+    new Function('API', 'dir', `return ${template};`)('/api', 'd');
+  const CONTEXTUAL = ['of', 'yield', 'await', 'async', 'let', 'static', 'get', 'set', 'as', 'from'];
+  const DIVISIONS = [
+    ...CONTEXTUAL.map(
+      (word) =>
+        [
+          `a division after a variable called ${word}`,
+          `(() => { var ${word} = 4; return ${word} / 2 + "}" })()`,
+        ] as const,
+    ),
+    [
+      'a division on the line after an operand',
+      '(() => { const total = 4; return total\n/ 2 + "}" })()',
+    ],
+    [
+      'a division after a comment that holds a line break',
+      '(() => { const total = 4; return total /* \n */ / 2 + "}" })()',
+    ],
+  ] as const;
+
+  it.each(DIVISIONS)('reads %s that no slash follows on its line', (_label, expression) => {
+    const template = `\`\${API}/files/\${${expression}}?x\``;
+    expect(evaluate(template)).toBe('/api/files/2}?x');
+    expect(withUrlBasePath(template, '/base')).toBe(`\`/base/files/\${${expression}}?x\``);
+  });
+
+  // The same slash starts a regular expression when the word is the operator, so the text alone
+  // does not tell which of the two scans delimits the substitution.
+  it.each([
+    [
+      'a regular expression after of',
+      "(() => { for (const found of /}/.exec('}')) return found.length })()",
+    ],
+    ['a regular expression after yield', '(function* () { yield /}/g })().next().value.flags'],
+    ['a regular expression after await', '(async () => { await /}/ })() instanceof Promise'],
+  ] as const)('declines %s', (_label, expression) => {
+    const template = `\`\${API}/files/\${${expression}}/x\``;
+    expect(evaluate(template)).toMatch(/^\/api\/files\/.*\/x$/);
+    expect(templateSubstitutionEnd(template, template.indexOf('${', 3) + 1)).toBe(-1);
+    expect(withUrlBasePath(template, '/base')).toBeUndefined();
+  });
+
+  it.each(DIVISIONS)('declines %s that more text follows', (_label, expression) => {
+    const template = `\`\${API}/files/\${${expression}}/x\``;
+    expect(evaluate(template)).toBe('/api/files/2}/x');
+    expect(templateSubstitutionEnd(template, template.indexOf('${', 3) + 1)).toBe(-1);
+    expect(withUrlBasePath(template, '/base')).toBeUndefined();
+    expect(normalizeFetchURL(template)).toBeNull();
   });
 });
 
