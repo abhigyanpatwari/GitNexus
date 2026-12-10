@@ -665,18 +665,22 @@ interface OrderClient {
 `,
     };
     expect(await consumers(files)).toEqual([]);
-    // Control: the identical interface with a LITERAL prefix is still detected,
-    // so the empty result above is the suppression rule and not a blind spot in
-    // Feign detection itself.
+    // Control: the identical interface with a LITERAL client prefix is still detected, so the
+    // empty result above is the suppression rule and not a blind spot in Feign detection itself.
+    // The method mapping of the interface is the literal `"/orders"` (not `ApiPaths.ORDERS`, which
+    // already carries the prefix), so the client requests the client path joined to it, once.
+    const clientPath = '/api/v1';
+    const methodPath = /@GetMapping\("([^"]*)"\)/.exec(files[CLIENT])?.[1];
+    expect(methodPath).toBe('/orders');
     expect(
       await consumers({
         ...files,
         [CLIENT]: files[CLIENT].replace(
           '@FeignClient(name = "orders")\n@RequestMapping(ApiPaths.BASE)',
-          '@FeignClient(name = "orders", path = "/api/v1")',
+          `@FeignClient(name = "orders", path = "${clientPath}")`,
         ),
       }),
-    ).toEqual(['GET /api/v1/orders']);
+    ).toEqual([`GET ${clientPath}${methodPath}`]);
   });
 
   it('drops a @FeignClient consumer whose `path` argument is a CONSTANT', async () => {

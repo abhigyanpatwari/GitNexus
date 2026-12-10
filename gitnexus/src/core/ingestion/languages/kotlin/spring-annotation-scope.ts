@@ -1,4 +1,8 @@
 import type Parser from 'tree-sitter';
+import type {
+  AnnotationFileFacts,
+  AnnotationLookup,
+} from '../../route-extractors/spring-annotation-project.js';
 import {
   resolveSpringAnnotationAlias,
   springAnnotationHomes,
@@ -128,6 +132,50 @@ function supertypePaths(type: Parser.SyntaxNode): string[][] {
     .filter((path) => path.length > 0);
 }
 
+export function kotlinAnnotationPackage(root: Parser.SyntaxNode): string {
+  const header = root.namedChildren.find((child) => child.type === 'package_header');
+  const written = header?.namedChildren.find((child) => child.type === 'identifier')?.text;
+  return written ? dottedName(written) : '';
+}
+
+function lookupGroups(path: string[], imports: Imports, pkg: string): string[][] {
+  if (!path.length) return [];
+  const [first, ...rest] = path;
+  const single = imports.single.get(first);
+  if (single) return [[[single, ...rest].join('.')]];
+  if (rest.length) return [[path.join('.')]];
+  return [[pkg ? pkg + '.' + first : first], [...imports.star].map((p) => p + '.' + first)];
+}
+
+export function kotlinAnnotationFacts(root: Parser.SyntaxNode): AnnotationFileFacts {
+  const packageName = kotlinAnnotationPackage(root);
+  const imports = readImports(root);
+  const definitions: AnnotationFileFacts['definitions'] = [];
+  const requests = new Set<string>();
+  for (const child of root.namedChildren) {
+    const name = nameOf(child);
+    if (!name || !declaresAnnotationClass(child, name)) continue;
+    const qualified = packageName ? packageName + '.' + name : name;
+    const targets =
+      child.type === 'type_alias'
+        ? lookupGroups(aliasTarget(child), imports, packageName)
+        : undefined;
+    if (targets) for (const target of targets.flat()) requests.add(target);
+    definitions.push(
+      targets && !isPrivate(child)
+        ? { name: qualified, kind: 'alias', targets }
+        : { name: qualified, kind: 'type' },
+    );
+  }
+  for (const annotation of root.descendantsOfType('annotation')) {
+    const path = annotationPath(annotation);
+    const name = path.at(-1) ?? '';
+    if (!springAnnotationHomes(name) && !resolveSpringAnnotationAlias(name)) continue;
+    for (const target of lookupGroups(path, imports, packageName).flat()) requests.add(target);
+  }
+  return { packageName, definitions, requests: [...requests] };
+}
+
 /**
  * One resolver for the question every Kotlin Spring route recogniser asks: does this annotation
  * name denote the framework's annotation here? A name binds as kotlinc binds it: a classifier
@@ -141,8 +189,11 @@ function supertypePaths(type: Parser.SyntaxNode): string[][] {
  * scope from the supertype clause. A class's own members are not in scope for its own
  * annotations, but they are for the annotations of its members.
  */
-export function kotlinAnnotationBinder(root: Parser.SyntaxNode): KotlinAnnotationBinder {
-  const scope = new KotlinAnnotationScope(root);
+export function kotlinAnnotationBinder(
+  root: Parser.SyntaxNode,
+  project?: AnnotationLookup,
+): KotlinAnnotationBinder {
+  const scope = new KotlinAnnotationScope(root, project);
   return (annotation) => scope.bind(annotation);
 }
 
@@ -154,7 +205,20 @@ class KotlinAnnotationScope {
   private readonly topLevel = new Map<string, Set<string>>();
   private readonly following = new Set<number>();
 
-  constructor(private readonly root: Parser.SyntaxNode) {}
+  constructor(
+    private readonly root: Parser.SyntaxNode,
+    private readonly project?: AnnotationLookup,
+  ) {}
+
+  private projectBinding(target: string, name: string): KotlinAnnotationBinding | undefined {
+    if (!this.project?.has(target)) return undefined;
+    const actual = this.project.canonical(target);
+    if (!actual) return 'foreign';
+    const terminal = actual.slice(actual.lastIndexOf('.') + 1);
+    // Route readers assign the HTTP method from the annotation spelling.
+    // A differently named helper in an alias chain can still denote a Spring annotation.
+    return !springAnnotationHomes(name) || terminal === name ? 'spring' : 'foreign';
+  }
 
   bind(annotation: Parser.SyntaxNode): KotlinAnnotationBinding {
     let binding = this.bound.get(annotation.id);
@@ -183,9 +247,20 @@ class KotlinAnnotationScope {
     if (single !== undefined) return this.bindImported(single, homes, name);
     const topLevel = this.topLevelDeclaration(name, ANNOTATION_CLASS);
     if (topLevel) return this.bindDeclaration(topLevel);
+    const pkg = this.packageName();
+    const samePackage = this.projectBinding(pkg ? pkg + '.' + name : name, name);
+    if (samePackage) return samePackage;
     // `import p.Holder.*;` of a class of the file imports its member classes.
     if (this.starImportDeclares(name, imports, ANNOTATION_CLASS)) return 'foreign';
-    return homes?.some((home) => imports.star.has(home)) ? 'spring' : 'unproven';
+    const candidates = [...imports.star]
+      .map(
+        (pkg) =>
+          this.projectBinding(pkg + '.' + name, name) ??
+          (homes?.includes(pkg) ? 'spring' : undefined),
+      )
+      .filter((binding) => binding !== undefined);
+    if (!candidates.length) return 'unproven';
+    return candidates.length === 1 ? candidates[0] : 'foreign';
   }
 
   /** What a name that an explicit import gives binds to: the imported name, or a typealias of the file. */
@@ -196,6 +271,8 @@ class KotlinAnnotationScope {
   ): KotlinAnnotationBinding {
     const alias = this.aliasOfOwnPackage(target.split('.'));
     if (alias) return this.bindAlias(alias);
+    const external = this.projectBinding(target, name);
+    if (external) return external;
     if (!homes) return 'unproven';
     return homes.some((home) => `${home}.${name}` === target) ? 'spring' : 'foreign';
   }
@@ -261,7 +338,9 @@ class KotlinAnnotationScope {
       this.topLevelNames(ANY_TYPE).has(first) ||
       imports.single.has(first) ||
       this.starImportDeclares(first, imports, ANY_TYPE);
-    return namesType ? 'foreign' : 'unproven';
+    return namesType
+      ? 'foreign'
+      : (this.projectBinding([...qualifier, name].join('.'), name) ?? 'unproven');
   }
 
   /** The declaration of a class body around `annotation` that `lookup` accepts, declared or inherited. */

@@ -1,6 +1,10 @@
+import {
+  SpringAnnotationProject,
+  type AnnotationLookup,
+} from '../../../ingestion/route-extractors/spring-annotation-project.js';
 import { inSeries } from '../../../../lib/utils.js';
 import Parser from 'tree-sitter';
-import { springRouteSyntax } from './jvm.js';
+import { springRouteSyntax, springProjectSources } from './jvm.js';
 import type { Operand } from '../../../ingestion/route-extractors/constant-resolver.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
 import {
@@ -529,10 +533,22 @@ function feignMethod(methods: readonly string[]): string | null {
  * (`METHOD_ANNOTATION_TO_HTTP`) and the `path`/`value` key filter
  * (`isRouteMemberKey`) live here rather than in the query (see its header).
  */
-function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
+function annotationLookup(
+  tree: Parser.Tree,
+  file: string | undefined,
+  context: unknown,
+): AnnotationLookup | undefined {
+  const annotations = (context as { annotations?: SpringAnnotationProject } | undefined)
+    ?.annotations;
+  return annotations && file !== undefined
+    ? annotations.lookup(file, springProjectSources.java.packageOf(tree.rootNode))
+    : undefined;
+}
+
+function scanRouteAnnotations(tree: Parser.Tree, lookup?: AnnotationLookup): RouteAnnotationScan {
   const matches = runCompiledPatterns(JAVA_ROUTE_ANNOTATION_PATTERNS, tree);
 
-  const bind = springAnnotationBinder(tree.rootNode);
+  const bind = springAnnotationBinder(tree.rootNode, lookup);
   const mappingFor = springTypeMappings(bind);
   const httpExchangePrefixByTypeId = new Map<number, string[]>();
   const methodRoutes: MethodRouteAnnotation[] = [];
@@ -682,8 +698,15 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
   };
 }
 
-function collectSpringTypes(filePath: string, tree: Parser.Tree): SharedSpringType[] {
-  const { bind, mappingFor, methodRoutes } = scanRouteAnnotations(tree);
+function collectSpringTypes(
+  filePath: string,
+  tree: Parser.Tree,
+  context?: unknown,
+): SharedSpringType[] {
+  const { bind, mappingFor, methodRoutes } = scanRouteAnnotations(
+    tree,
+    annotationLookup(tree, filePath, context),
+  );
   const routesByMethodId = new Map<number, Array<{ method: string; path: string }>>();
   for (const route of methodRoutes) {
     // The inheritance pass cannot fold a class prefix against repository constants.
@@ -739,7 +762,7 @@ function collectSpringTypes(filePath: string, tree: Parser.Tree): SharedSpringTy
 // (`scanSpringInheritanceProject`); this collects the `SharedSpringType` view and
 // delegates so Java and Kotlin emit byte-identical provider contracts.
 const JAVA_PROJECT_SCAN: HttpProjectScan<SharedSpringType[]> = {
-  collect: ({ filePath, tree }) => collectSpringTypes(filePath, tree),
+  collect: ({ filePath, tree }, context) => collectSpringTypes(filePath, tree, context),
   resolve: (facts) => scanSpringInheritanceProject(facts.flat()),
 };
 
@@ -939,6 +962,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       string,
       import('../../../ingestion/route-extractors/constant-resolver.js').ModuleConstants
     >();
+    const annotations = new SpringAnnotationProject();
     const releaseTrees = args.releaseTrees ?? createTreeReleaser();
     await inSeries(args.files, async (rel) => {
       if (!rel.endsWith('.java')) return;
@@ -957,13 +981,15 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
         // two subsystems agree on which files define constants. Its previous
         // local spelling missed `final static String` and lowercase interface
         // names, and admitted an interface that ingestion's gate rejected.
-        if (!src || !isJavaConstantFile(src)) {
-          return;
-        }
+        if (!src) return;
+        const hasConstants = isJavaConstantFile(src);
+        if (!hasConstants && !springProjectSources.java.mayDefine(src)) return;
         // Lets the previous iterations' dropped trees be freed.
         await releaseTrees();
         const tree = args.parseSource(args.parser, src);
         if (!tree) return;
+        annotations.add(rel, structuredClone(springProjectSources.java.facts(tree.rootNode)));
+        if (!hasConstants) return;
         // The context outlives this file; the clone copies the strings sliced
         // from its source, so they do not keep the whole source alive.
         const mc = structuredClone(extractJavaModuleConstants(tree));
@@ -988,7 +1014,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     // degrades to the fold's skip floor. In-place: each entry is owned by
     // this map, and every file is expanded exactly once.
     const constantIndex = prepareJavaRouteConstants(constants);
-    return { constants, constantIndex };
+    return { constants, constantIndex, annotations };
   },
   scan(tree, repoContext, fileRel) {
     const out: HttpDetection[] = [];
@@ -1001,7 +1027,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     // class/interface prefixes, method shortcut/`@RequestMapping`s and native
     // `@RequestLine`s — from a single `matches()` pass over the tree.
     const { httpExchangePrefixByTypeId, mappingFor, methodRoutes, requestLines, exchangeRoutes } =
-      scanRouteAnnotations(tree);
+      scanRouteAnnotations(tree, annotationLookup(tree, fileRel, repoContext));
 
     // A `@(Get|...)Mapping` inside a `@FeignClient` interface is an OpenFeign
     // *consumer* (it describes a remote call); the same annotation inside a

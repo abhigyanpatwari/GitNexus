@@ -1,3 +1,5 @@
+import { projectAnnotationRoutes } from '../route-extractors/spring-annotation-project.js';
+import { getKotlinParser as annotationParser } from './kotlin/query.js';
 /**
  * Kotlin language provider.
  *
@@ -49,7 +51,7 @@ import {
   kotlinRuntimeSymbolStrategy,
 } from './kotlin/spring-actuator.js';
 import { extractKotlinSpringRoutes } from '../route-extractors/kotlin-spring.js';
-import { kotlinAnnotationBinder } from './kotlin/spring-annotation-scope.js';
+import { kotlinAnnotationBinder, kotlinAnnotationFacts } from './kotlin/spring-annotation-scope.js';
 import {
   extractKotlinModuleConstants,
   foldKotlinOperands,
@@ -251,6 +253,20 @@ export const kotlinProvider = defineLanguage({
   synthesizeStructureMembers: synthesizeLombokAccessors,
 
   // ── Spring decorator routes + composed path constants (#3130) ──
+  extractRouteFacts: (tree) => {
+    const facts = kotlinAnnotationFacts(tree.rootNode);
+    return facts.definitions.length || facts.requests.length ? facts : undefined;
+  },
+  resolveRouteFacts: projectAnnotationRoutes(annotationParser, (tree, file, lookup) => {
+    return {
+      routes: extractKotlinSpringRoutes(
+        tree,
+        file,
+        kotlinAnnotationBinder(tree.rootNode, lookup),
+        0,
+      ),
+    };
+  }),
   extractDecoratorRoutes: (tree, filePath, lineOffset) =>
     extractKotlinSpringRoutes(tree, filePath, kotlinAnnotationBinder(tree.rootNode), lineOffset),
   extractModuleConstants: extractKotlinModuleConstants,

@@ -1,4 +1,8 @@
 import type Parser from 'tree-sitter';
+import type {
+  AnnotationFileFacts,
+  AnnotationLookup,
+} from '../../route-extractors/spring-annotation-project.js';
 import {
   resolveSpringAnnotationAlias,
   springAnnotationHomes,
@@ -121,17 +125,23 @@ export function headerSupertypes(declaration: Parser.SyntaxNode): {
   return out;
 }
 
+/**
+ * What a written type carries besides the names of the types it is made of: type arguments and
+ * type-use annotations (with their arguments) name no supertype and no member of one.
+ */
+const TYPE_DECORATIONS = new Set(['type_arguments', 'annotation', 'marker_annotation']);
+
 /** The segments a type is written with: `a.Outer<X>.Inner` is `['a', 'Outer', 'Inner']`. */
 function typePath(node: Parser.SyntaxNode): string[] {
   if (node.type === 'type_identifier') return [node.text];
   if (node.type !== 'scoped_type_identifier' && node.type !== 'generic_type') return [];
-  return node.namedChildren.flatMap(typePath);
+  return node.namedChildren.filter((child) => !TYPE_DECORATIONS.has(child.type)).flatMap(typePath);
 }
 
 /** Adds the written path of each type at or below `node` to `out`. */
 function collectTypePaths(node: Parser.SyntaxNode, out: string[][]): void {
   // `Handler<Api>` implements Handler; the type arguments name no implemented interface.
-  if (node.type === 'type_arguments') return;
+  if (TYPE_DECORATIONS.has(node.type)) return;
   if (node.type === 'type_identifier' || node.type === 'scoped_type_identifier') {
     out.push(typePath(node));
     return;
@@ -296,6 +306,89 @@ function supertypePaths(type: Parser.SyntaxNode): string[][] {
   return out;
 }
 
+export function javaAnnotationPackage(root: Parser.SyntaxNode): string {
+  const declaration = root.namedChildren.find((node) => node.type === 'package_declaration');
+  if (!declaration) return '';
+  return declaration.hasError
+    ? (textAfterKeyword(javaIdentifier(declaration.text), 'package')?.replace(/\s+/g, '') ?? '')
+    : (declaration.namedChildren.find(
+        (child) => child.type === 'scoped_identifier' || child.type === 'identifier',
+      )?.text ?? '');
+}
+
+function knownAnnotation(name: string): boolean {
+  return !!springAnnotationHomes(name) || !!resolveSpringAnnotationAlias(name);
+}
+
+/** Prescreen declaration files without parsing the controllers that only import or use the name. */
+export function mayDefineJavaAnnotationMember(source: string): boolean {
+  const text = source.includes('\\u') ? javaIdentifier(source) : source;
+  // Ordinary imports and annotation uses leave the identifier qualified by '.' or '@'.
+  // Whitespace and comments around a declaration name do not affect its eligibility.
+  for (const match of text.matchAll(
+    /(?<![.@\p{ID_Continue}$])[\p{ID_Start}_$][\p{ID_Continue}$]*/gu,
+  )) {
+    const name = match[0];
+    if (
+      springAnnotationHomes(name) ||
+      (name.endsWith('Mapping') && resolveSpringAnnotationAlias(name))
+    )
+      return true;
+  }
+  return false;
+}
+
+/** Static value declarations have no effect on a type-name lookup. */
+function staticValueNames(member: Parser.SyntaxNode): string[] {
+  if (isPrivate(member)) return [];
+  const implicit = member.type === 'constant_declaration' || member.type === 'enum_constant';
+  const modifiers = member.namedChildren.find((child) => child.type === 'modifiers');
+  if (!implicit && !modifiers?.children.some((child) => child.type === 'static')) return [];
+  const variables = member.namedChildren.filter((child) => child.type === 'variable_declarator');
+  const declarations = ['method_declaration', 'enum_constant'].includes(member.type)
+    ? [member]
+    : variables;
+  return declarations.flatMap((decl) => {
+    const name = decl.childForFieldName('name')?.text;
+    return name && knownAnnotation(name) ? [name] : [];
+  });
+}
+
+function collectAnnotationMembers(
+  owner: Parser.SyntaxNode,
+  prefix: string,
+  out: AnnotationFileFacts['definitions'],
+): void {
+  const name = declaredName(owner);
+  const body = owner.childForFieldName('body');
+  if (!name || !body) return;
+  const ownerName = prefix ? prefix + '.' + name : name;
+  const children = bodyMembers(body);
+  const members = new Map<string, 'value' | 'type'>();
+  // An uninspected superclass may introduce a member type in addition to a value.
+  if (!owner.hasError && supertypePaths(owner).length === 0) {
+    for (const member of children)
+      for (const value of staticValueNames(member)) members.set(value, 'value');
+  }
+  for (const member of children.filter((child) => namedTypes.has(child.type))) {
+    const nested = declaredName(member);
+    if (nested && knownAnnotation(nested)) members.set(nested, 'type');
+    collectAnnotationMembers(member, ownerName, out);
+  }
+  for (const [member, kind] of members) out.push({ name: ownerName + '.' + member, kind });
+}
+
+export function javaAnnotationFacts(root: Parser.SyntaxNode): AnnotationFileFacts {
+  const packageName = javaAnnotationPackage(root);
+  const definitions: AnnotationFileFacts['definitions'] = [];
+  for (const owner of root.namedChildren)
+    if (namedTypes.has(owner.type)) collectAnnotationMembers(owner, packageName, definitions);
+  const requests = [...readImports(root).staticNames]
+    .filter(([name]) => knownAnnotation(name))
+    .flatMap(([, targets]) => targets);
+  return { packageName, definitions, requests };
+}
+
 /**
  * One resolver for the question every Spring route recogniser asks: does this annotation name
  * denote the framework's annotation here? The name binds as javac binds it: a qualified name
@@ -315,8 +408,11 @@ function supertypePaths(type: Parser.SyntaxNode): string[][] {
  * The members of the annotated type itself are not in scope for its own annotations (the scope of
  * a member is the body of the class), but they are for the annotations of its members.
  */
-export function springAnnotationBinder(root: Parser.SyntaxNode): AnnotationBinder {
-  const scope = new AnnotationScope(root);
+export function springAnnotationBinder(
+  root: Parser.SyntaxNode,
+  project?: AnnotationLookup,
+): AnnotationBinder {
+  const scope = new AnnotationScope(root, project);
   return (annotation) => scope.bind(annotation);
 }
 
@@ -330,7 +426,10 @@ class AnnotationScope {
   private readonly inBody = new Map<string, boolean>();
   private readonly topLevel = new Map<string, Set<string>>();
 
-  constructor(private readonly root: Parser.SyntaxNode) {}
+  constructor(
+    private readonly root: Parser.SyntaxNode,
+    private readonly project?: AnnotationLookup,
+  ) {}
 
   bind(annotation: Parser.SyntaxNode): AnnotationBinding {
     let binding = this.bound.get(annotation.id);
@@ -380,12 +479,31 @@ class AnnotationScope {
       if (!homes) return 'unproven';
       return homes.includes(single.slice(0, single.lastIndexOf('.'))) ? 'spring' : 'foreign';
     }
-    if (imports.staticNames.has(name)) return homes ? 'foreign' : 'unproven';
+    const importedType = this.staticImportNamesType(imports, name);
+    if (importedType) return importedType === 'local' || homes ? 'foreign' : 'unproven';
     // `import T.*;` and `import static T.*;` import the member types of T. What a type of another
     // file declares is not shown here, so such an import leaves the name unproven, as an on-demand
     // import of another package does (and as an `import static ApiPaths.*;` of constants must).
     if (this.onDemandDeclares(name, imports, ANNOTATION_TYPE)) return 'foreign';
     return homes?.some((home) => imports.onDemand.has(home)) ? 'spring' : 'unproven';
+  }
+
+  /**
+   * Whether a single static import of `name` imports a member type, which binds the name in a
+   * type context; a static field or method of that name binds nothing there. The members of a type
+   * of the file are read; for a type the file cannot see into, the import is read as one of a type,
+   * so that no route comes from a file in which the annotation may be another type's.
+   */
+  private staticImportNamesType(imports: Imports, name: string): 'local' | 'unknown' | undefined {
+    let unknownOwner = false;
+    for (const target of imports.staticNames.get(name) ?? []) {
+      const owners = this.typesOfOwnPackage(target.split('.').slice(0, -1), new Set());
+      if (!owners?.length) {
+        if (!this.project?.valueOnly(target)) unknownOwner = true;
+      } else if (owners.some((owner) => this.memberTypesNamed(owner, name, new Set()).length > 0))
+        return 'local';
+    }
+    return unknownOwner ? 'unknown' : undefined;
   }
 
   private bindQualified(
@@ -417,7 +535,7 @@ class AnnotationScope {
     return (
       this.declaredInScope(annotation, name, ANY_TYPE) ||
       imports.single.has(name) ||
-      imports.staticNames.has(name) ||
+      this.staticImportNamesType(imports, name) !== undefined ||
       this.onDemandDeclares(name, imports, ANY_TYPE)
     );
   }

@@ -809,6 +809,13 @@ interface LanguageProviderConfig {
     files: readonly { filePath: string; facts: unknown }[],
     context: {
       readonly routeHookConfig?: RouteHookConfig;
+      /** Read the source of a fact-bearing file when other files settle its bindings. */
+      readonly readRouteSource?: (filePath: string) => string | undefined;
+      /** Displace that file's first-pass routes, including a result with zero routes. */
+      readonly replaceFileRoutes?: (
+        filePath: string,
+        inheritance?: readonly SharedSpringType[],
+      ) => void;
       readonly resolutionConfigFor?: (filePath: string) => unknown;
       resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[];
     },

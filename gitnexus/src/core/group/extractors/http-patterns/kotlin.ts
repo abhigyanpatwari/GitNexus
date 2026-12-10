@@ -1,5 +1,9 @@
+import {
+  SpringAnnotationProject,
+  type AnnotationLookup,
+} from '../../../ingestion/route-extractors/spring-annotation-project.js';
 import { inSeries } from '../../../../lib/utils.js';
-import { springAnnotationBinders } from './jvm.js';
+import { springAnnotationBinders, springProjectSources } from './jvm.js';
 import type Parser from 'tree-sitter';
 import { requireVendoredGrammar } from '../../../tree-sitter/vendored-grammars.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
@@ -486,6 +490,18 @@ function enclosingAnnotationText(node: Parser.SyntaxNode): string {
     if (current.type === 'annotation') return current.text;
   }
   return node.text;
+}
+
+function annotationLookup(
+  tree: Parser.Tree,
+  file: string | undefined,
+  context: unknown,
+): AnnotationLookup | undefined {
+  const annotations = (context as { annotations?: SpringAnnotationProject } | undefined)
+    ?.annotations;
+  return annotations && file !== undefined
+    ? annotations.lookup(file, springProjectSources.kotlin.packageOf(tree.rootNode))
+    : undefined;
 }
 
 const { kotlin: bindNames } = springAnnotationBinders;
@@ -1402,7 +1418,13 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
   // controller form (bare, paired, and the arg-form `@RestController("bean")`)
   // via the `modifiers` `annotation`/`constructor_invocation` shape.
   const kotlinProjectScan: HttpProjectScan<SharedSpringType[]> = {
-    collect: ({ filePath, tree }) => collectKotlinSpringTypes(filePath, tree),
+    collect: ({ filePath, tree }, context) => {
+      annotationBinders.set(
+        tree,
+        bindNames(tree.rootNode, annotationLookup(tree, filePath, context)),
+      );
+      return collectKotlinSpringTypes(filePath, tree);
+    },
     resolve: (facts) => scanSpringInheritanceProject(facts.flat()),
   };
 
@@ -1421,6 +1443,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         // per-file try/catch below then skips everything harmlessly.
       }
       const constants = new Map<string, ModuleConstants>();
+      const annotations = new SpringAnnotationProject();
       const releaseTrees = args.releaseTrees ?? createTreeReleaser();
       await inSeries(args.files, async (rel) => {
         if (!rel.endsWith('.kt') && !rel.endsWith('.kts')) return;
@@ -1432,11 +1455,15 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
           // import table from the tree it already holds, on demand, for the
           // rare file that actually references a constant. A gate that also
           // matched `import …` would parse the entire repository here.
-          if (!src || !isKotlinConstantFile(src)) return;
+          if (!src) return;
+          const hasConstants = isKotlinConstantFile(src);
+          if (!hasConstants && !/\btypealias\b|\bannotation\s+class\b/.test(src)) return;
           // Lets the previous iterations' dropped trees be freed.
           await releaseTrees();
           const tree = args.parseSource(args.parser, src);
           if (!tree) return;
+          annotations.add(rel, structuredClone(springProjectSources.kotlin.facts(tree.rootNode)));
+          if (!hasConstants) return;
           // The context outlives this file; the clone copies the strings sliced
           // from its source, so they do not keep the whole source alive.
           const mc = structuredClone(extractKotlinModuleConstants(tree));
@@ -1455,9 +1482,13 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
           // not forfeit the whole repo's constant map.
         }
       });
-      return { constants, index: buildKotlinConstantIndex(constants) };
+      return { constants, index: buildKotlinConstantIndex(constants), annotations };
     },
     scan(tree, repoContext, fileRel) {
+      annotationBinders.set(
+        tree,
+        bindNames(tree.rootNode, annotationLookup(tree, fileRel, repoContext)),
+      );
       const out: HttpDetection[] = [];
       const kotlinCtx = repoContext as
         | { constants: RepoConstants; index: KotlinConstantIndex }

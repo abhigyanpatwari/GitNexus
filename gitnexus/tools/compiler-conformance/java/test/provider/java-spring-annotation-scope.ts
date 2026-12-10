@@ -224,6 +224,8 @@ interface Spelling {
   packageSpelling?: string;
   /** The name binds to a type of another package, which only a known package can rule out. */
   otherPackage?: boolean;
+  /** A static import from an external owner may import a competing annotation type. */
+  possiblyShadowed?: boolean;
   /** Which declaration javac binds the name to. */
   binds: (kind: Kind) => 'spring' | 'other';
   /**
@@ -731,6 +733,178 @@ const SPELLINGS: Spelling[] = [
     member: (kind) => `static void ${kind.pkg.split('.')[0]}() {}`,
     binds: () => 'spring',
   },
+  // A supertype is named by its path of member types: type arguments, type-use annotations and
+  // their arguments are no part of it (JLS 4.5, 9.7.4). `Holder<String>.Inner` is the member type
+  // `Inner` of `Holder`, and the nested annotation type it declares is in scope in the subclass.
+  // The subclass sits in `Holder`, which supplies the enclosing instance the inner superclass needs.
+  {
+    label: 'a type inherited through a superclass qualified by a parameterized type',
+    imports: single,
+    before: none,
+    spell: (kind) => kind.name,
+    wrap: {
+      open: 'class Holder<T> { class Inner { MEMBER } class Outer extends Holder<String>.Inner {',
+      close: ' } }',
+      probe: 'Holder$Outer$',
+    },
+    binds: () => 'other',
+  },
+  {
+    label: 'a type inherited through a superclass qualified by a type with nested type arguments',
+    imports: single,
+    before: none,
+    spell: (kind) => kind.name,
+    wrap: {
+      open: 'class Holder<T> { class Inner { MEMBER } class Outer extends Holder<java.util.List<java.util.List<String>>>.Inner {',
+      close: ' } }',
+      probe: 'Holder$Outer$',
+    },
+    binds: () => 'other',
+  },
+  {
+    label: 'a type inherited through a superclass qualified by a type whose argument is an array',
+    imports: single,
+    before: none,
+    spell: (kind) => kind.name,
+    wrap: {
+      open: 'class Holder<T> { class Inner { MEMBER } class Outer extends Holder<String[]>.Inner {',
+      close: ' } }',
+      probe: 'Holder$Outer$',
+    },
+    binds: () => 'other',
+  },
+  {
+    label: 'a type inherited through a superclass qualified by a wildcard-bounded type',
+    imports: single,
+    before: none,
+    spell: (kind) => kind.name,
+    wrap: {
+      open: 'class Holder<T> { class Inner { MEMBER } class Outer extends Holder<java.util.List<?>>.Inner {',
+      close: ' } }',
+      probe: 'Holder$Outer$',
+    },
+    binds: () => 'other',
+  },
+  {
+    label:
+      'a type inherited through a superclass qualified by a parameterized type of the package of the file',
+    inPackage: 'row',
+    imports: single,
+    before: none,
+    spell: (kind) => kind.name,
+    wrap: {
+      open: 'class Holder<T> { class Inner { MEMBER } class Outer extends row.Holder<String>.Inner {',
+      close: ' } }',
+      probe: 'Holder$Outer$',
+    },
+    binds: () => 'other',
+  },
+  {
+    label: 'a type inherited through a superclass written with a type-use annotation',
+    imports: single,
+    before: () =>
+      `@java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE) @interface Nn { Class<?> value() default Object.class; }`,
+    spell: (kind) => kind.name,
+    wrap: {
+      open: 'class Holder<T> { class Inner { MEMBER } class Outer extends @Nn Holder.Inner {',
+      close: ' } }',
+      probe: 'Holder$Outer$',
+    },
+    binds: () => 'other',
+  },
+  {
+    label:
+      'a type inherited through a superclass qualified with a type-use annotation on the member',
+    imports: single,
+    before: () =>
+      `@java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE) @interface Nn { Class<?> value() default Object.class; }`,
+    spell: (kind) => kind.name,
+    wrap: {
+      open: 'class Holder<T> { class Inner { MEMBER } class Outer extends Holder<String>.@Nn Inner {',
+      close: ' } }',
+      probe: 'Holder$Outer$',
+    },
+    binds: () => 'other',
+  },
+  {
+    label: 'a type of the file named only by an annotation argument of the superclass',
+    imports: single,
+    before: (kind) =>
+      `@java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE) @interface Nn { Class<?> value() default Object.class; }\nclass Base { }\nclass Named { ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer extends @Nn(Named.class) Base {', probe: 'Outer$' },
+    binds: () => 'spring',
+  },
+  {
+    label: 'a type of the file named only by a type argument of the superclass',
+    imports: single,
+    before: (kind) => `class Named { ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    wrap: {
+      open: 'class Holder<T> { class Inner { } class Outer extends Holder<Named>.Inner {',
+      close: ' } }',
+      probe: 'Holder$Outer$',
+    },
+    binds: () => 'spring',
+  },
+  // A single static import imports the static members called so, and only a member type binds a
+  // name in an annotation: `import static p.Util.GetMapping;` of a field or a method leaves
+  // `@GetMapping` to the import on demand, while one of a nested type shadows it (JLS 6.4.1, 7.5.3).
+  {
+    label: 'a static import of a field of a type of the file, beside the on-demand import',
+    inPackage: 'row',
+    imports: (kind) => `import static row.Util.${kind.name}; import ${kind.pkg}.*;`,
+    before: (kind) => `class Util { static final String ${kind.name} = ""; }`,
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a static import of a method of a type of the file, beside the on-demand import',
+    inPackage: 'row',
+    imports: (kind) => `import static row.Util.${kind.name}; import ${kind.pkg}.*;`,
+    before: (kind) => `class Util { static String ${kind.name}() { return ""; } }`,
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+  },
+  {
+    label:
+      'a static import of a field that a type of the file inherits, beside the on-demand import',
+    inPackage: 'row',
+    imports: (kind) => `import static row.Util.${kind.name}; import ${kind.pkg}.*;`,
+    before: (kind) =>
+      `class Base { static final String ${kind.name} = ""; }\nclass Util extends Base { }`,
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a static import of a member type of a type of the file, beside the on-demand import',
+    inPackage: 'row',
+    imports: (kind) => `import static row.Util.${kind.name}; import ${kind.pkg}.*;`,
+    before: (kind) => `class Util { ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    label:
+      'a static import of a name that a type of the file declares as a field and as a member type',
+    inPackage: 'row',
+    imports: (kind) => `import static row.Util.${kind.name}; import ${kind.pkg}.*;`,
+    before: (kind) =>
+      `class Util { static final String ${kind.name} = ""; ${localType(kind.name)} }`,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    // The file cannot show what `foreign.Fields` declares: the name is read as another type's, so
+    // the affected annotation cannot provide a route. Independent qualified mappings still do.
+    label: 'a static import of a field of a type of another package, beside the on-demand import',
+    otherPackage: true,
+    imports: (kind) => `import static foreign.Fields.${kind.name}; import ${kind.pkg}.*;`,
+    before: none,
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+    possiblyShadowed: true,
+  },
 ];
 
 interface Row {
@@ -748,6 +922,7 @@ const probeClass = (kind: Kind): string => (kind.inheritance ? 'Impl' : 'Ctl');
 
 const readOf = (spelling: Spelling, kind: Kind): Row['reads'] => {
   if (spelling.unreadable) return 'nothing';
+  if (spelling.possiblyShadowed) return 'other';
   return spelling.unprovable ? 'spring' : spelling.binds(kind);
 };
 

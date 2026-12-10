@@ -218,9 +218,9 @@ export function extractSpringRoutes(
   tree: Parser.Tree,
   filePath: string,
   lineOffset = 0,
+  bind = springAnnotationBinder(tree.rootNode),
 ): ExtractedDecoratorRoute[] {
   routeAnnotationQuery ??= new Parser.Query(Java, ROUTE_ANNOTATION_QUERY);
-  const bind = springAnnotationBinder(tree.rootNode);
   const contextFor = springMethodContexts(bind);
   const annotationMethods = new Map<number, readonly string[]>();
   const httpMethodsOf = (annotation: Parser.SyntaxNode): readonly string[] => {
@@ -357,9 +357,12 @@ function annotationRoutePathsOrDefault(ann: Parser.SyntaxNode): string[] {
  * (`group/extractors/http-patterns/java.ts`); both produce the same neutral
  * shape so the two layers resolve inheritance identically (#2078 parity).
  */
-export function extractSpringTypes(tree: Parser.Tree, filePath: string): SharedSpringType[] {
+export function extractSpringTypes(
+  tree: Parser.Tree,
+  filePath: string,
+  bind = springAnnotationBinder(tree.rootNode),
+): SharedSpringType[] {
   const out: SharedSpringType[] = [];
-  const bind = springAnnotationBinder(tree.rootNode);
   const mappingOf = springTypeMappings(bind);
   for (const match of getTypeDeclarationQuery().matches(tree.rootNode)) {
     const typeNode = match.captures.find((c) => c.name === 'type')?.node;

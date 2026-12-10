@@ -1,0 +1,123 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Parser from 'tree-sitter';
+import assert from 'node:assert/strict';
+import { it } from 'node:test';
+import { JAVA_HTTP_PLUGIN } from '../../../../../dist/core/group/extractors/http-patterns/java.js';
+import { KOTLIN_HTTP_PLUGIN } from '../../../../../dist/core/group/extractors/http-patterns/kotlin.js';
+import type { HttpLanguagePlugin } from '../../../../../dist/core/group/extractors/http-patterns/types.js';
+import { runPipelineFromRepo } from '../../../../../dist/core/ingestion/pipeline.js';
+import { writeFixtureRepo } from '../../../../../test/helpers/resolution-graph.js';
+import { runProjectScan } from '../../../../../test/helpers/run-project-scan.js';
+
+const web = 'org.springframework.web.bind.annotation';
+const java = 'app/src/main/java/';
+const kt = 'app/src/main/kotlin/';
+const files: Record<string, string> = {
+  [java + 'p/Paths.java']:
+    'package p; public class Paths { public static final int /* before */ GetMapping /* after */ = 1; }',
+  [java + 'p/Types.java']:
+    'package p; public class Types { public @interface GetMapping { String value(); } }',
+  [java + 'app/JavaApi.java']: `package app;
+import static p.Paths.GetMapping;
+import ${web}.*;
+@RestController public class JavaApi { @GetMapping("/field") public String field() { return ""; } }`,
+  [java + 'app/OtherApi.java']: `package app;
+import static p.Types.GetMapping;
+import ${web}.*;
+@RestController class OtherApi { @GetMapping("/member-type") public void ignored() {} }`,
+  [java + 'app/Contract.java']: `package app;
+import static p.Paths.GetMapping;
+import ${web}.*;
+public interface Contract { @GetMapping("/inherited") String inherited(); }`,
+  [java + 'app/Implementor.java']: `package app;
+import ${web}.RestController;
+@RestController class Implementor implements Contract { public String inherited() { return ""; } }`,
+  [kt + 'shared/Aliases.kt']: `package shared
+import origin.Route as Declared
+typealias GetMapping = Declared`,
+  [kt + 'origin/Route.kt']: `package origin
+typealias Route = ${web}.GetMapping`,
+  [kt + 'standin/Fake.kt']: 'package standin\nannotation class Fake(val value: String)',
+  [kt + 'foreign/Foreign.kt']: 'package foreign\ntypealias GetMapping = standin.Fake',
+  [kt + 'app/KotlinApi.kt']: `package app
+import shared.GetMapping
+import ${web}.RestController
+@RestController class KotlinApi {
+  @GetMapping("/alias") fun aliased(): String = ""
+}`,
+  [kt + 'app/KotlinForeign.kt']: `package app
+import foreign.GetMapping
+import ${web}.RestController
+@RestController class KotlinForeign {
+  @GetMapping("/foreign") fun ignored(): String = ""
+}`,
+  [kt + 'org/springframework/web/bind/annotation/GetMapping.kt']:
+    'package org.springframework.web.bind.annotation\nannotation class GetMapping(val value: String)',
+  // The file-local wildcard alone would publish this route. The declaration
+  // in the controller's own package takes precedence when all files are known.
+  [kt + 'own/Alias.kt']: 'package own\ntypealias GetMapping = standin.Fake',
+  [kt + 'own/SamePackage.kt']: `package own
+import ${web}.*
+@RestController class SamePackage {
+  @GetMapping("/shadowed") fun ignored(): String = ""
+}`,
+  [kt + 'app/Wildcard.kt']: `package app
+import ${web}.*
+@RestController class Wildcard {
+  @GetMapping("/wildcard") fun wildcard(): String = ""
+}`,
+  // A different module owns the same FQN. Its alias cannot change the app's classifier.
+  'sibling/src/main/kotlin/shared/Aliases.kt':
+    'package shared\ntypealias GetMapping = standin.Fake',
+};
+
+async function groupRoutes(plugin: HttpLanguagePlugin, ext: string): Promise<string[]> {
+  const paths = Object.keys(files).filter((file) => file.endsWith(ext));
+  const parser = new Parser();
+  const context = await plugin.prepareRepo?.({
+    repoPath: '.',
+    files: paths,
+    parser,
+    readFile: (file) => files[file],
+    parseSource: (p, source) => p.parse(source),
+  });
+  const inputs = paths.map((filePath) => ({ filePath, tree: parser.parse(files[filePath]) }));
+  const routes = inputs.flatMap(({ filePath, tree }) => plugin.scan(tree, context, filePath));
+  for (const file of runProjectScan(plugin, inputs, context)) routes.push(...file.detections);
+  return routes
+    .filter((route) => route.role === 'provider')
+    .map((route) => route.path)
+    .sort();
+}
+
+it('binds static value imports for direct and inherited group routes, and excludes member types', async () => {
+  assert.deepEqual(await groupRoutes(JAVA_HTTP_PLUGIN, '.java'), ['/field', '/inherited']);
+});
+
+if (KOTLIN_HTTP_PLUGIN)
+  it('binds imported alias chains in their declaring package and source set', async () => {
+    assert.deepEqual(await groupRoutes(KOTLIN_HTTP_PLUGIN!, '.kt'), ['/alias', '/wildcard']);
+  });
+
+it('emits the same routes on the worker-backed ingestion path', { timeout: 120000 }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'spring-annotation-project-'));
+  try {
+    writeFixtureRepo(root, files);
+    const result = await runPipelineFromRepo(root, () => {}, { workerPoolSize: 1 });
+    const routes = [...result.graph.iterNodes()]
+      .filter((n) => n.label === 'Route')
+      .map((n) => [n.properties.name, n.properties.filePath])
+      .sort();
+    const expected = [
+      ['/field', java + 'app/JavaApi.java'],
+      ['/inherited', java + 'app/Implementor.java'],
+    ];
+    if (KOTLIN_HTTP_PLUGIN)
+      expected.push(['/alias', kt + 'app/KotlinApi.kt'], ['/wildcard', kt + 'app/Wildcard.kt']);
+    assert.deepEqual(routes, expected.sort());
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

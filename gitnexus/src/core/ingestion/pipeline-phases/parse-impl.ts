@@ -1680,9 +1680,20 @@ export async function runChunkedParseAndResolve(
     NonNullable<LanguageProvider['resolveRouteFacts']>,
     (route: ExtractedDecoratorRoute) => readonly ExtractedDecoratorRoute[]
   >();
+  const replacedRoutes = new Map<string, readonly SharedSpringType[]>();
   for (const [resolve, files] of routeFactGroups) {
     for (const route of resolve(files, {
       resolveImportTargets: resolveRouteModuleTargets,
+      readRouteSource: (file) => {
+        try {
+          return fs.readFileSync(path.join(repoPath, file), 'utf-8');
+        } catch {
+          return undefined;
+        }
+      },
+      replaceFileRoutes: (file, inheritance = []) => {
+        replacedRoutes.set(file, inheritance);
+      },
       resolutionConfigFor: (file) => {
         const language = getLanguageFromFilename(file);
         return language ? routeResolutionConfigs.get(language) : undefined;
@@ -1712,7 +1723,8 @@ export async function runChunkedParseAndResolve(
   const withResolvedRoutes: ExtractedDecoratorRoute[] = [];
   for (let index = 0; index <= allDecoratorRoutes.length; index++) {
     for (const route of routesAtPosition.get(index) ?? []) withResolvedRoutes.push(route);
-    if (index < allDecoratorRoutes.length) withResolvedRoutes.push(allDecoratorRoutes[index]);
+    const captured = allDecoratorRoutes[index];
+    if (captured && !replacedRoutes.has(captured.filePath)) withResolvedRoutes.push(captured);
   }
   allDecoratorRoutes.length = 0;
   // A mount another file declares re-homes routes a file already emitted. Each
@@ -1969,8 +1981,13 @@ export async function runChunkedParseAndResolve(
   // wide, into decorator routes attributed to the implementing controller (the
   // interface's own per-file routes were suppressed at extraction). Mirrors the
   // group layer via the shared `resolveInheritedSpringRoutes` so both agree.
-  if (allSpringTypes.length > 0) {
-    for (const inherited of resolveInheritedSpringRoutes(allSpringTypes)) {
+  const inheritanceTypes = replacedRoutes.size
+    ? allSpringTypes.filter((type) => !replacedRoutes.has(type.filePath))
+    : allSpringTypes;
+  for (const types of replacedRoutes.values())
+    for (const type of types) inheritanceTypes.push(type);
+  if (inheritanceTypes.length > 0) {
+    for (const inherited of resolveInheritedSpringRoutes(inheritanceTypes)) {
       allDecoratorRoutes.push({
         filePath: inherited.filePath,
         routePath: inherited.path,
