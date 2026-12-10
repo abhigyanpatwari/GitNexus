@@ -160,6 +160,40 @@ function command(
     );
 }
 
+it('preserves falsy compute rejections while the deferred graph remains published', async () => {
+  await fixture(async ({ slot, url, analyze }) => {
+    await analyze();
+    const pending = await publishedGraph(slot);
+    vi.stubEnv('GITNEXUS_EMBEDDING_URL', url);
+    vi.stubEnv('GITNEXUS_EMBEDDING_MODEL', 'race');
+    vi.stubEnv('GITNEXUS_EMBEDDING_DIMS', '4');
+    try {
+      for (const reason of [undefined, null, 0, false, '']) {
+        const lock = await acquireAnalysisSlotLock(slot, { sweep: false });
+        try {
+          await expect(
+            syncDeferredVectors(
+              slot,
+              pending,
+              path.join(slot, pending.graphPath),
+              lock,
+              async () => {
+                throw reason;
+              },
+            ),
+          ).rejects.toBe(reason);
+          expect((await publishedGraph(slot)).graphGeneration).toEqual(pending.graphGeneration);
+          expect((await publishedGraph(slot)).embeddingDeferred).toBe(true);
+        } finally {
+          lock.release();
+        }
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+}, 100000);
+
 it.each(['pending', 'ready'])(
   'supersedes A while B is %s in the same slot',
   async (state) => {

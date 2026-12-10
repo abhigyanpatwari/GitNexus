@@ -91,11 +91,11 @@ describe('getCurrentCheckout', () => {
     expect(getCurrentCheckout(repo)).toEqual({ commit, branch: 'feature/checkout' });
   });
 
-  it.skipIf(process.platform === 'win32')(
-    'preserves a trailing space in a linked worktree path',
-    () => {
+  it.skipIf(process.platform === 'win32').each([' ', '\r'])(
+    'preserves trailing whitespace %j in a linked worktree path',
+    (suffix) => {
       init();
-      const linked = path.join(root, 'linked ');
+      const linked = path.join(root, 'linked' + suffix);
       git('worktree', 'add', '--detach', linked, 'HEAD');
       expect(linkedAnalysisSource(repo, linked)).toBe(fs.realpathSync(linked));
     },

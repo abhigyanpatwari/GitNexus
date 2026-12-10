@@ -111,12 +111,13 @@ export async function syncDeferredVectors(
         await checkSlot(path.dirname(path.dirname(slot)), meta.branch);
     };
     online.release();
-    let completed: RepoMeta | undefined;
-    let failure: unknown;
+    let outcome: { completed: RepoMeta } | { failure: unknown };
     try {
-      completed = await compute(snapshot, path.join(snapshot, 'lbug'), beforeProviderBatch);
+      outcome = {
+        completed: await compute(snapshot, path.join(snapshot, 'lbug'), beforeProviderBatch),
+      };
     } catch (error) {
-      failure = error;
+      outcome = { failure: error };
     }
     const publication = await acquireAnalysisSlotLock(slot, { sweep: false });
     try {
@@ -131,7 +132,8 @@ export async function syncDeferredVectors(
       requireGraphGeneration(generation, prepared?.id ?? current?.graphGeneration?.id);
       if (!current || current.incrementalInProgress || current.graphWriteCollapsed || prepared)
         throw new Error('Cannot publish vectors to an incomplete graph');
-      if (failure) throw failure;
+      if ('failure' in outcome) throw outcome.failure;
+      const completed = outcome.completed;
       const vector = completed?.vectorGeneration;
       if (
         !completed?.capabilities ||
