@@ -163,13 +163,31 @@ const abortableSleep = (ms: number, signal?: AbortSignal): Promise<void> => {
   });
 };
 
+/** Stop waiting on cancellation without losing a later rejection from the
+ * underlying read-only admission check or the queued pacing turn. */
+async function waitForAbortable(pending: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return pending;
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(cancelledError());
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    await Promise.race([pending, aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 const paceHttpRequest = async (
   minIntervalMs: number,
   { signal, beforeProviderBatch }: EmbeddingRequestOptions,
 ): Promise<void> => {
   throwIfAborted(signal);
   if (minIntervalMs <= 0) {
-    if (beforeProviderBatch) await admitEmbeddingBatch(beforeProviderBatch);
+    if (beforeProviderBatch)
+      await waitForAbortable(admitEmbeddingBatch(beforeProviderBatch), signal);
     return;
   }
   const waitTurn = httpPaceQueue.then(async () => {
@@ -181,12 +199,13 @@ const paceHttpRequest = async (
     await abortableSleep(waitMs, signal);
     throwIfAborted(signal);
     // Check the generation after waiting, and hold this turn until admission finishes.
-    if (beforeProviderBatch) await admitEmbeddingBatch(beforeProviderBatch);
+    if (beforeProviderBatch)
+      await waitForAbortable(admitEmbeddingBatch(beforeProviderBatch), signal);
     throwIfAborted(signal);
     lastHttpRequestStartedAt = Date.now();
   });
   httpPaceQueue = waitTurn.catch(() => undefined);
-  await waitTurn;
+  await waitForAbortable(waitTurn, signal);
 };
 
 /**
