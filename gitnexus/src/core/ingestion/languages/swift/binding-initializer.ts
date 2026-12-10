@@ -4,6 +4,7 @@ import {
   CONDITION_BINDING_NODE_TYPES,
   binderNamed,
   conditionBinderOf,
+  declaredName,
   headerBinds,
 } from './condition-binders.js';
 
@@ -41,6 +42,50 @@ function parameterBinding(
   return { type, scope };
 }
 
+/** Follow the tuple component containing the declaration, including nested patterns. */
+function tupleLocalType(
+  pattern: SyntaxNode,
+  identifier: SyntaxNode,
+  type: WrittenType | undefined,
+): WrittenType | undefined {
+  const elements = pattern.namedChildren.filter((child) => child.type === 'pattern');
+  if (!elements.length) return type;
+  if (type?.syntax?.type !== 'tuple_type') return undefined;
+  const components = type.syntax.childrenForFieldName('element');
+  if (components.length !== elements.length) return undefined;
+  const index = elements.findIndex(
+    (element) =>
+      element.startIndex <= identifier.startIndex && identifier.endIndex <= element.endIndex,
+  );
+  if (index < 0) return undefined;
+  return tupleLocalType(
+    elements[index],
+    identifier,
+    written(components[index].childrenForFieldName('name').at(-1)),
+  );
+}
+
+function localPropertyBinding(
+  declaration: SyntaxNode,
+  name: string,
+  scope: SyntaxNode,
+): Binding | undefined {
+  const pattern = declaration.childForFieldName('name');
+  if (!pattern) return undefined;
+  const single = pattern.childForFieldName('bound_identifier')?.text === name;
+  const nested =
+    !single &&
+    pattern
+      .descendantsOfType('simple_identifier')
+      .find((id) => id.text === name && declaredName(id));
+  if (!single && !nested) return undefined;
+  const annotation = declaration.namedChildren
+    .find((c) => c.type === 'type_annotation')
+    ?.childForFieldName('name');
+  const type = written(annotation) ?? swiftInitializerType(declaration.childForFieldName('value'));
+  return { type: nested ? tupleLocalType(pattern, nested, type) : type, scope };
+}
+
 function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
   if (node.parent?.type !== 'statements') return undefined;
   for (let prev = node.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
@@ -48,15 +93,8 @@ function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
     const guarded = prev.type === 'guard_statement' ? binderNamed(prev, name) : undefined;
     if (guarded) return { type: conditionBindingType(guarded), scope: node.parent };
     if (prev.type !== 'property_declaration') continue;
-    if (prev.childForFieldName('name')?.childForFieldName('bound_identifier')?.text !== name)
-      continue;
-    const annotation = prev.namedChildren
-      .find((c) => c.type === 'type_annotation')
-      ?.childForFieldName('name');
-    return {
-      type: written(annotation) ?? swiftInitializerType(prev.childForFieldName('value')),
-      scope: node.parent,
-    };
+    const local = localPropertyBinding(prev, name, node.parent);
+    if (local) return local;
   }
   return undefined;
 }
@@ -172,9 +210,7 @@ function castType(value: SyntaxNode): WrittenType | undefined {
   const target = value.childForFieldName('name');
   if (!target) return undefined;
   const conditional = value.children.some((c) => c.type === 'as_operator' && c.text === 'as?');
-  return conditional && !swiftOptionalSpelling(target.text)
-    ? { text: `${target.text}?` }
-    : written(target);
+  return conditional ? { text: `${target.text}?` } : written(target);
 }
 
 export function swiftInitializerType(value: SyntaxNode | null): WrittenType | undefined {
