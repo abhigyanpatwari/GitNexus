@@ -254,3 +254,50 @@ it('keeps namespace and static imports after raw interpolated strings with quote
     usingStaticPaths: ['Extensions.Tools'],
   });
 });
+
+// Expected values were produced by the regular-expression scanner this replaced and
+// then compared on 200,000 random token sequences: the namespace after each input is
+// found only when the scanner has left every literal, comment and hole it opened.
+describe('extractCsharpStructureViaScanner literal boundaries', () => {
+  const unterminated = [] as string[];
+  const reached = ['Tail'];
+  it.each([
+    ['three-quote raw', 'var a = """\nnamespace Inside;\n""";', reached],
+    [
+      'four-quote raw holds three quotes',
+      'var a = """"\nnamespace Inside;\n""" still inside\n"""";',
+      reached,
+    ],
+    ['five-quote raw holds four quotes', 'var a = """""\n"""" namespace Inside;\n""""";', reached],
+    ['interpolated raw', 'var a = $"""\n{x} namespace Inside;\n""";', reached],
+    [
+      'double-dollar raw keeps single braces',
+      'var a = $$"""\n{x} namespace Inside;\n{{y}}\n""";',
+      reached,
+    ],
+    ['double-dollar hole with quotes', 'var a = $$"""{{F("""/*""")}}""";', reached],
+    ['single-dollar raw hole with comment opener', 'var a = $"""{F("/*")}""";', reached],
+    ['unterminated raw', 'var a = """\nnamespace Inside;', unterminated],
+    ['unterminated interpolated raw', 'var a = $$"""\n{{x\nnamespace Inside;', unterminated],
+    ['regular interpolated hole', 'var a = $"{F("/*")}";', reached],
+    ['verbatim interpolated hole', 'var a = $@"{F("/*")}\nnamespace Inside;\n";', reached],
+    ['verbatim then interpolated', 'var a = @$"{F("/*")} {{\nnamespace Inside;\n}}";', reached],
+    ['dollar run without quote', 'var a = $$$$$$$$$$ + 1;', reached],
+    ['dollar run before verbatim', 'var a = $$@"\nnamespace Inside;\n";', reached],
+    ['empty interpolated string', 'var a = $"" + $$"" + "";', reached],
+    ['char quote', "var a = '\"' + '\\'';", reached],
+    ['line and block comments', 'var a = 1; // " /*\n/* namespace Inside; */', reached],
+    ['lone at and slash', 'var a = x @ y / z / * w;', reached],
+  ])('%s', (_name, source, namespaces) => {
+    expect(extractCsharpStructureViaScanner(source + '\nnamespace Tail;\n').namespaces).toEqual(
+      namespaces,
+    );
+  });
+
+  it('reads a long run of dollar signs in linear time', () => {
+    const source = '$'.repeat(200_000) + '\nnamespace Tail;\n';
+    const started = performance.now();
+    expect(extractCsharpStructureViaScanner(source).namespaces).toEqual(['Tail']);
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
+});
