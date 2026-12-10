@@ -672,6 +672,17 @@ def handler(db=wrap(dependency=get_db), other=wrap(use_cache=get_db)): pass`,
   );
 });
 
+test('the pipeline result keeps its deferred phase updates after the free-call bindings are attached', async () => {
+  const dir = writeFixture('def target(): pass\ndef run(): target()');
+  const { runPythonPipeline } = await import('./free-call-bindings.mjs');
+  const pipeline = await runPythonPipeline(dir, () => {}, { skipDerivedGraphPhases: true });
+  assert.equal(typeof pipeline.runDeferredDerivedPhases, 'function');
+  assert.ok(Array.isArray(pipeline.freeCallBindings));
+  assert.equal(pipeline.processResult, undefined);
+  await pipeline.runDeferredDerivedPhases();
+  assert.notEqual(pipeline.processResult, undefined);
+});
+
 test('rejects duplicate fixture registrations before one driver can overwrite another', () => {
   const dir = writeFixture('def shared(): return 42\ndef run(): return shared()');
   const entry = 'from sample import run; assert run() == 42';

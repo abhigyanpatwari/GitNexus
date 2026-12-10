@@ -10,5 +10,7 @@ export async function runPythonPipeline(root, onProgress, options) {
       options?.onFreeCallSite?.(site);
     },
   });
-  return { ...pipeline, freeCallBindings };
+  // Return the pipeline's own object: its deferred phases update it in place.
+  pipeline.freeCallBindings = freeCallBindings;
+  return pipeline;
 }

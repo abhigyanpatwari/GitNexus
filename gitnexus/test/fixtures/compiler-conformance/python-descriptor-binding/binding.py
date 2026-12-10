@@ -163,3 +163,68 @@ class Derived(Base):
 
 class Grandchild(Derived):
     pass
+
+
+class ArgBase:
+    @classmethod
+    def make(cls, value):
+        return value
+
+    def plain_arg(self, value):
+        return value
+
+    @staticmethod
+    def static_arg(value):
+        return value
+
+
+class ArgDerived(ArgBase):
+    def inst_plain_arg(self):
+        return super().plain_arg(1)
+
+    def inst_plain_arg_missing(self):
+        return super().plain_arg()
+
+    def inst_plain_arg_extra(self):
+        return super().plain_arg(1, 2)
+
+    def inst_make(self):
+        return super().make(1)
+
+    def inst_static_arg(self):
+        return super().static_arg(1)
+
+    def inst_static_arg_missing(self):
+        return super().static_arg()
+
+    @classmethod
+    def cls_make(cls):
+        return super().make(1)
+
+    @classmethod
+    def cls_make_missing(cls):
+        return super().make()
+
+    @classmethod
+    def cls_make_extra(cls):
+        return super().make(1, 2)
+
+    @classmethod
+    def cls_plain_arg(cls):
+        return super().plain_arg(1)
+
+    @classmethod
+    def cls_plain_arg_explicit_self(cls):
+        return super().plain_arg(None, 1)
+
+    @classmethod
+    def cls_static_arg(cls):
+        return super().static_arg(1)
+
+    @classmethod
+    def explicit_cls_make(cls):
+        return super(ArgDerived, cls).make(1)
+
+    @classmethod
+    def explicit_cls_make_missing(cls):
+        return super(ArgDerived, cls).make()
