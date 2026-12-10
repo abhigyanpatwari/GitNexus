@@ -47,6 +47,7 @@ const pairs = [
   ['Lifted', 'byte?', 'int?', '1', 'byte?'],
   ['Signed', 'int?', 'uint', '1', 'int?'],
   ['Wide', 'sbyte?', 'ulong', '1', 'sbyte?'],
+  ['Narrowest', 'sbyte', 'ulong', '1', 'sbyte'],
   ['Widen', 'byte', 'short?', '1', 'byte'],
   ['ReverseLift', 'byte?', 'short', '1', 'short'],
   ['UnsignedLift', 'uint?', 'long', '1', 'long'],

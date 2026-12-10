@@ -89,6 +89,10 @@ const ROSLYN_SIGNED_PREFERENCE: ReadonlyMap<string, ReadonlySet<string>> = new M
   ['long', new Set(['byte?', 'ushort?', 'uint?'])],
 ]);
 
+/** The signed rule compares the underlying types, so S? counts as S. Roslyn
+ * selects the signed target of each pair for a constant argument of 1:
+ * M(int?) over M(uint), M(sbyte) over M(ulong), M(short?) over M(ulong). The
+ * rule is not limited to equal widths (the first table above lists them). */
 function betterNumericTarget(
   candidate: string,
   other: string,
