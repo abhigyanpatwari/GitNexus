@@ -301,12 +301,28 @@ export function rustMacroPathModules(
   read: ParsedImport & { importedName: string },
   context: ImportResolutionWorkspace,
 ): readonly RustImportModule[] | undefined {
+  // A leading `::` marks the path absolute (`importModules` reads that from `read`); it is no segment.
   return importModules(
-    read.targetRaw.split('::').slice(0, -1).map(canonicalRustIdent),
+    read.targetRaw.replace(/^::/u, '').split('::').slice(0, -1).map(canonicalRustIdent),
     read,
     file,
     context,
   );
+}
+
+/** The `#[macro_export]` macros called `name` of the crates whose root module a macro path names
+ * (`shared::m!`, `::shared::m!`): every one is an item of its crate's root, wherever it is defined.
+ * A path that names a module below the root, or no indexed crate, finds none. */
+export function rustRootMacros(
+  modules: readonly RustImportModule[] | undefined,
+  name: string,
+  context: ImportResolutionWorkspace,
+): readonly SymbolDefinition[] {
+  if (!modules?.length || modules.some((at) => at.module !== '')) return [];
+  const defs = new Map<string, SymbolDefinition>();
+  for (const at of modules)
+    for (const def of exportedMacrosOf(at.file, name, context)) defs.set(def.nodeId, def);
+  return [...defs.values()];
 }
 
 /** Whether the modules a macro path names are the root module of the caller's crate, where
