@@ -60,7 +60,7 @@ export function recordStaticIndexMembers(
   facts: StaticIndexFacts,
   owner: SyntaxNode | undefined,
 ): void {
-  if (!owner || !modifier(owner, 'static') || modifier(owner, 'partial')) return;
+  if (!owner || modifier(owner, 'partial')) return;
   const body = owner.childForFieldName('body');
   if (body?.namedChildren.some((m) => m.type.startsWith('preproc_')) ?? true) return;
   const values = body.namedChildren.flatMap(staticMember);

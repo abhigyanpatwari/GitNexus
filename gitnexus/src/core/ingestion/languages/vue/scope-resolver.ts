@@ -60,7 +60,7 @@ import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolv
 import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bindings.js';
 import { indexEmbeddedProjectOptions } from '../typescript/global-declarations.js';
 import { validateTsIndexElement } from '../typescript/index-operand.js';
-import { resolveIndexedInvocation } from '../typescript/indexed-invocations.js';
+import { indexTsCallArguments } from '../typescript/call-arguments.js';
 import { indexTsSignatures } from '../typescript/index-signatures.js';
 import { simpleKey } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import { vueProvider } from '../vue.js';
@@ -100,10 +100,12 @@ const vueScopeResolver: ScopeResolver = {
   populateNamespaceSiblings(files, indexes, context) {
     const config = context?.resolutionConfig as Awaited<ReturnType<typeof loadResolutionConfig>>;
     indexEmbeddedProjectOptions(files, indexes, config);
+    indexTsCallArguments(files, indexes);
     indexTsSignatures(files, indexes);
   },
   indexValidationElementType: validateTsIndexElement,
-  resolveReceiverMember: resolveIndexedInvocation,
+  resolveReceiverMember: typescriptScopeResolver.resolveReceiverMember,
+  receiverCallSite: typescriptScopeResolver.receiverCallSite,
   receiverMemberLookupCoversAllCalls: true,
   // T[] has a built-in number index. A generic name (even Array) can instead
   // declare an index signature whose result is unrelated to its type argument.

@@ -41,6 +41,19 @@ export function registerGoIndexSources(
 function position(node: SyntaxNode): string {
   return `${node.startPosition.row + 1}:${node.startPosition.column}`;
 }
+function recordConstantValues(
+  constants: Map<string, string>,
+  spec: SyntaxNode,
+  values: readonly SyntaxNode[],
+): void {
+  const names = spec.childrenForFieldName('name').filter((child) => child.type === 'identifier');
+  for (const [i, name] of names.entries()) {
+    const value = values[i];
+    if (value && value.endIndex - value.startIndex <= 128)
+      constants.set(position(name), value.text);
+  }
+}
+
 function goConstantFacts(tree: GoTree) {
   const constants = new Map<string, string>();
   for (const group of tree.rootNode.descendantsOfType('const_declaration')) {
@@ -49,14 +62,7 @@ function goConstantFacts(tree: GoTree) {
       if (spec.type !== 'const_spec') continue;
       const written = spec.childForFieldName('value');
       if (written) values = written.namedChildren.filter((child) => !child.isExtra);
-      const names = spec
-        .childrenForFieldName('name')
-        .filter((child) => child.type === 'identifier');
-      for (const [i, name] of names.entries()) {
-        const value = values[i];
-        if (value && value.endIndex - value.startIndex <= 128)
-          constants.set(position(name), value.text);
-      }
+      recordConstantValues(constants, spec, values);
     }
   }
   return constants;

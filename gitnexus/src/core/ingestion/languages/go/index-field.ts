@@ -4,7 +4,7 @@ import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-r
 import { indexAccessRoute } from '../../scope-resolution/passes/index-access.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
-import { splitTopLevelGoList } from './generic-type-parameters.js';
+import { matchingGoDelimiter, splitTopLevelGoList } from './generic-type-parameters.js';
 import { goParameterConstraint } from './index-constant.js';
 import { goTypeDeclarationKey, selectGoName } from './index-scalar.js';
 
@@ -56,8 +56,8 @@ export function goInstantiatedFieldKey(
   ).declarationContext?.operandBinding;
   if (!annotation) return;
   const raw = annotation.declaredSpelling ?? annotation.rawName;
-  const match = /^\*?([\p{L}_][\p{L}\p{Nd}_]*)\[([^\]]+)\]$/u.exec(raw);
-  if (!match) return;
+  const match = /^\*?([\p{L}_][\p{L}\p{Nd}_]*)\[/u.exec(raw);
+  if (!match || matchingGoDelimiter(raw, match[0].length - 1) !== raw.length - 1) return;
   const scope = annotation.declaredAtScope,
     where = annotation.lookupPosition;
   const selected = selectGoName(match[1], { scope, position: where }, ctx.indexes, 'type');
@@ -71,7 +71,7 @@ export function goInstantiatedFieldKey(
     (d) => d.type === 'Typedef' && goParameterConstraint(d, ctx.indexes),
   );
   const i = parameters.findIndex((d) => goTypeDeclarationKey(d) === goTypeDeclarationKey(def));
-  const arg = splitTopLevelGoList(match[2])[i];
+  const arg = splitTopLevelGoList(raw.slice(match[0].length, -1))[i];
   if (arg)
     return { name: arg, route: { ...via, declarationContext: { ...ctx, scope, position: where } } };
 }

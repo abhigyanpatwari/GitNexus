@@ -283,6 +283,16 @@ function permitsGoMapOperand(
       );
     return parameter ? target.id === parameter.id : !goIndexType(operand.value, via, 'operand');
   }
+  // A scalar literal cannot initialize an instantiated struct, regardless of its type arguments.
+  if (field && operand.kind === 'literal') {
+    const open = keyType.indexOf('[');
+    if (
+      open > 0 &&
+      keyType.endsWith(']') &&
+      goIndexType(keyType.slice(0, open), via, 'key')?.kind === 'struct'
+    )
+      return false;
+  }
   const key = goIndexType(keyType, via, 'key');
   if (parameter && key) return key.kind === 'interface' && !goInterfaceNeedsMethod(key, via);
   return key === undefined || permitsMapKey(via, key);

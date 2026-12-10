@@ -1,5 +1,5 @@
 {
-  "diagnostics": {"compiler.err.prob.found.req": 10},
+  "diagnostics": {"compiler.err.prob.found.req": 12},
   "calls": [
     {"caller": "validCast", "member": "save", "source": ["Keys.java#4:2"]},
     {"caller": "wrongCast", "member": "save", "source": ["Keys.java#5:2"], "targets": 0},
@@ -17,6 +17,10 @@
     {"caller": "wrongFormatted", "member": "save", "source": ["Keys.java#20:2"], "targets": 0},
     {"caller": "goodLength", "member": "save", "source": ["Keys.java#21:2"]},
     {"caller": "rightNeg", "member": "save", "source": ["Keys.java#22:2"]},
-    {"caller": "wrongLong", "member": "save", "source": ["Keys.java#23:2"], "targets": 0}
+    {"caller": "wrongLong", "member": "save", "source": ["Keys.java#23:2"], "targets": 0},
+    {"caller": "wrongRefCast", "member": "save", "source": ["Keys.java#24:2"], "targets": 0},
+    {"caller": "goodBoxCast", "member": "save", "source": ["Keys.java#25:2"]},
+    {"caller": "goodBoundCast", "member": "save", "source": ["Keys.java#26:2"]},
+    {"caller": "wrongBoundCast", "member": "save", "source": ["Keys.java#27:2"], "targets": 0}
   ]
 }

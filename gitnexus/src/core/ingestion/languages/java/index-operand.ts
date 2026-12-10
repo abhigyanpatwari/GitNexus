@@ -99,6 +99,11 @@ export function javaIndexOperand(subscript: SyntaxNode): IndexOperand | undefine
   }
   if (!node) return undefined;
   if (node.type === 'identifier') return { kind: 'binding', value: node.text };
+  if (node.type === 'cast_expression') {
+    const type = node.childForFieldName('type');
+    if (type?.type === 'type_identifier' || type?.type === 'scoped_type_identifier')
+      return { kind: 'literal', value: 'cast.' + type.text };
+  }
   const field = enumFieldToken(node);
   if (field) return { kind: 'literal', value: field };
   if (stringFormatResult(node) || incompatibleIndexExpression(node))
@@ -142,8 +147,10 @@ function findIndexTypeParameter(
 
 function writtenIndexType(name: string, context: IndexRoute['declarationContext']) {
   const binding = context?.operandBinding;
-  if (!binding || !context) return { name };
-  let site: TypeSite = { scope: binding.declaredAtScope, position: binding.lookupPosition };
+  if (!context) return { name };
+  let site: TypeSite = binding
+    ? { scope: binding.declaredAtScope, position: binding.lookupPosition }
+    : { scope: context.useSite.inScope, position: context.useSite.atRange };
   const seen = new Set<TypeParameter>();
   while (bindsTypeParameter(site.scope, name, context.indexes)) {
     const decl = findIndexTypeParameter(name, site, context.indexes);
@@ -212,9 +219,13 @@ function enumIndexField(value: string, context: IndexRoute['declarationContext']
 export function invalidJavaIndex(via: IndexRoute): boolean {
   const operand = via.operand;
   if (operand === undefined) return false;
-  if (operand.kind === 'literal')
+  const cast = operand.kind === 'literal' && operand.value.startsWith('cast.');
+  if (operand.kind === 'literal' && !cast)
     return operand.value === 'invalid' || enumIndexField(operand.value, via.declarationContext);
-  const type = writtenIndexType(operand.value, via.declarationContext);
+  const type = writtenIndexType(
+    cast ? operand.value.slice(5) : operand.value,
+    via.declarationContext,
+  );
   if (!type?.name || type.name === 'var' || /[@/]/.test(type.name)) return false;
   const name = type.name.replace(/\s+/g, '');
   if (INDEX_PRIMITIVES.has(name)) return false;

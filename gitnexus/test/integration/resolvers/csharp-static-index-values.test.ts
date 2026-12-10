@@ -24,19 +24,34 @@ public class GenericRows<K> {
  public int RowGenericKey(Store<K,User> xs,K k) => xs[k].Save();
 }
 `;
-const constants = `namespace Conditional { public static class Constants { public const int Zero=0, One=1; public const char Letter='a'; public static int ReadInt()=>1; public static int ReturnZero()=>0; } }
+const constants = `namespace Conditional { public class More { public const int ConstantOne=1; public static int Position()=>0; } public static class Constants { public const int Zero=0, One=1; public const char Letter='a'; public static int ReadInt()=>1; public static int ReturnZero()=>0; } }
 `;
 const fixture = useFixture(
   'csharp-static-index-values',
-  { 'Keys.cs': source, 'Constants.cs': constants },
+  {
+    'Keys.cs': source,
+    'Constants.cs': constants,
+    'Ordinary.cs': `using static Conditional.More;
+using System.Collections.Generic;
+namespace Conditional;
+public class Ordinary {
+ public static int OrdinaryOwner(User[] xs) => xs[Position()].Save();
+ public static int OrdinaryOwnerConst(Dictionary<Mode,User> xs) => xs[ConstantOne].Save();
+}`,
+  },
   { workerPoolSize: 1, skipGraphPhases: true },
 );
 it('checks imported constants and distinguishes a method group from a returned index', () => {
   const graph = fixture();
   const saves = getRelationships(graph, 'CALLS').filter((e) => e.target === 'Save');
   expect(new Set(saves.map((e) => e.source))).toEqual(
-    new Set(['RowZero', 'RowIndex', 'RowShadow', 'RowDelegate', 'RowGenericKey']),
+    new Set(['OrdinaryOwner', 'RowZero', 'RowIndex', 'RowShadow', 'RowDelegate', 'RowGenericKey']),
   );
+  expect(
+    graph.resolutionOutcomes?.some(
+      (o) => o.filePath === 'Ordinary.cs' && o.kind === 'suppressed' && o.name === 'Save',
+    ),
+  ).toBe(true);
   for (const name of [
     'RowOne',
     'RowMethod',

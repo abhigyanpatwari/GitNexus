@@ -4,6 +4,9 @@ import { boundGoIndex, permitsGoIndex } from './index-operand.js';
 import { goIndexType, selectGoName, goTypeDeclarationKey } from './index-scalar.js';
 import { goMapValueType } from './interpret.js';
 import { goReceiverHasMethod } from './index-constant.js';
+// A provider-owned expression binding for a call whose arguments cannot bind.
+// '$' is not a Go identifier character, so a source type cannot have this spelling.
+export const REJECTED_GO_CALL = '$invalid-call';
 const LINE_TERMINATOR_RE = /[\n\r\u2028\u2029]/;
 
 /** Separate the element spelling from a slice or fixed array bound, including nested delimiters. */
@@ -37,6 +40,7 @@ export function goContainerElement(
   route: ElementAccessRoute,
 ): string | undefined {
   if (route.kind !== 'index') return;
+  if (container === REJECTED_GO_CALL) return route.rejectOperand?.();
   let via = boundGoIndex(route);
   let name = container.trim();
   let pointer = false;

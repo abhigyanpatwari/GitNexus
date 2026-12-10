@@ -21,4 +21,8 @@ class Keys {
   static int goodLength(User[] xs) { return xs["s".length()].save(); }
   static int rightNeg(User[] xs) { return xs[-1].save(); }
   static int wrongLong(User[] xs) { return xs[(1L)].save(); }
+  static int wrongRefCast(User[] xs, Object k) { return xs[(String) k].save(); }
+  static int goodBoxCast(User[] xs, Object k) { return xs[(java.lang.Integer) k].save(); }
+  static <T extends Integer> int goodBoundCast(User[] xs, Object k) { return xs[(T) k].save(); }
+  static <T extends Number> int wrongBoundCast(User[] xs, Object k) { return xs[(T) k].save(); }
 }

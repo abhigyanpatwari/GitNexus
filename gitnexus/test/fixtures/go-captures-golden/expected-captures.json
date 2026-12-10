@@ -176,8 +176,8 @@
     "digest": "a10c68642a9f4390765ea4679edeb38af54414e0d05d53f54161c3ff74976090"
   },
   "go-index-operands/main.go": {
-    "captureGroups": 1376,
-    "digest": "f95258abd83de64d967a6ca96421fdc70315bf8884aaa74284b97ca3e2807d08"
+    "captureGroups": 1416,
+    "digest": "43792fe07b56ff35526d0128059451d39db0bf4b9fe05f6eb4c583c69884dfc5"
   },
   "go-index-operands/shadow/aliases.go": {
     "captureGroups": 3,

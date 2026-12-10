@@ -9,6 +9,8 @@ import {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { decodeReceiverChain, encodeReceiverChain } from '../../utils/receiver-chain-codec.js';
+import { REJECTED_GO_CALL } from './index-container.js';
+import { goArityCompatibility } from './arity.js';
 import { goIndexOperand } from './index-operand.js';
 import { selectGoName } from './index-scalar.js';
 
@@ -28,18 +30,28 @@ function indexedFreeCall(receiver: SyntaxNode): { base: string; steps: IndexStep
     node.type === 'type_conversion_expression' ? node.childForFieldName('type') : undefined;
   let fn = node.childForFieldName('function');
   if (generic?.type === 'generic_type') fn = generic.childForFieldName('type');
+  const index = fn?.type === 'index_expression' ? fn.childForFieldName('index') : undefined;
+  if (index) fn = fn?.childForFieldName('operand');
   if (fn?.type !== 'identifier' && fn?.type !== 'type_identifier') return;
   const argumentsNode =
     generic?.childForFieldName('type_arguments') ?? node.childForFieldName('type_arguments');
-  const args =
-    argumentsNode?.namedChildren.filter((child) => !child.isExtra).map((child) => child.text) ?? [];
-  const arity =
-    node.type === 'type_conversion_expression'
-      ? 1
-      : node.childForFieldName('arguments')?.namedChildren.filter((child) => !child.isExtra).length;
+  const args = index
+    ? [index.text]
+    : (argumentsNode?.namedChildren.filter((child) => !child.isExtra).map((child) => child.text) ??
+      []);
+  const actual = node
+    .childForFieldName('arguments')
+    ?.namedChildren.filter((child) => !child.isExtra);
+  const arity = node.type === 'type_conversion_expression' ? 1 : actual?.length;
   if (arity === undefined || args.some((arg) => !/^[\p{L}_][\p{L}\p{Nd}_]*$/u.test(arg))) return;
   const at = node.startPosition;
-  const base = [CALL_BASE + fn.text, at.row, at.column, arity, ...args].join(':');
+  const base = [
+    CALL_BASE + fn.text,
+    at.row,
+    at.column,
+    actual?.at(-1)?.type === 'variadic_argument' ? arity + '...' : arity,
+    ...args,
+  ].join(':');
   steps.reverse();
   return { base, steps };
 }
@@ -98,7 +110,25 @@ function bindGoIndexedCall(
   );
   if (!selected || selected === 'predeclared') return;
   const def = selected.def;
-  if (def.type !== 'Function' || !def.returnType || def.parameterCount !== Number(arity)) return;
+  const spread = arity.endsWith('...');
+  const count = Number(spread ? arity.slice(0, -3) : arity);
+  if (def.type !== 'Function' || !def.returnType) return;
+  const compatibility = goArityCompatibility(def, { arity: count });
+  const invalidSpread =
+    spread &&
+    def.parameterTypes !== undefined &&
+    (!def.parameterTypes.at(-1)?.startsWith('...') || count !== def.parameterCount);
+  if (compatibility === 'incompatible' || invalidSpread) {
+    // All reads, calls and writes of this expression must decline, including
+    // the later name-only reference bridge. Unknown signatures remain open.
+    (scope.typeBindings as Map<string, TypeRef>).set(base, {
+      source: 'return-annotation',
+      rawName: REJECTED_GO_CALL,
+      declaredAtScope: scope.id,
+    });
+    return;
+  }
+  if (compatibility !== 'compatible') return;
   const result = goIndexedReturn(def, def.returnType, args, indexes);
   if (!result) return;
   const { type, substituted, declaredScope } = result;
