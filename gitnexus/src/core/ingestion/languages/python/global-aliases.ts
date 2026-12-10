@@ -179,23 +179,35 @@ function parameterName(node: SyntaxNode): string | undefined {
   return (node.childForFieldName('name') ?? node.firstNamedChild)?.text;
 }
 
-function suppliedArgument(
+/** Bind the simple fixed signature before using any argument as type evidence.
+ * Python rejects the entire call if any slot is supplied twice or is missing. */
+function bindInstallerArguments(
   call: SyntaxNode,
-  index: number,
-  name: string,
-  defaultValue: SyntaxNode | null,
-): SyntaxNode | undefined {
-  const args =
-    call.childForFieldName('arguments')?.namedChildren.filter((arg) => arg.type !== 'comment') ??
-    [];
-  if (args.some((arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat'))
-    return undefined;
-  const named = args.find(
-    (arg) => arg.type === 'keyword_argument' && arg.childForFieldName('name')?.text === name,
-  );
-  if (named) return named.childForFieldName('value') ?? undefined;
-  const positional = args.filter((arg) => arg.type !== 'keyword_argument');
-  return positional[index] ?? defaultValue ?? undefined;
+  parameters: readonly SyntaxNode[],
+): ReadonlyMap<string, SyntaxNode> | undefined {
+  const values = new Map<string, SyntaxNode>();
+  const names = parameters.map(parameterName);
+  const argumentsNode = call.childForFieldName('arguments');
+  if (!argumentsNode || argumentsNode.hasError) return undefined;
+  let position = 0;
+  for (const arg of argumentsNode.namedChildren) {
+    if (arg.type === 'comment') continue;
+    if (arg.type === 'list_splat' || arg.type === 'dictionary_splat') return undefined;
+    const named = arg.type === 'keyword_argument';
+    const name = named ? arg.childForFieldName('name')?.text : names[position++];
+    const value = named ? arg.childForFieldName('value') : arg;
+    if (!name || !value || !names.includes(name) || values.has(name)) return undefined;
+    values.set(name, value);
+  }
+  for (const [index, parameter] of parameters.entries()) {
+    const name = names[index];
+    if (!name) return undefined;
+    if (values.has(name)) continue;
+    const fallback = parameter.childForFieldName('value');
+    if (!fallback) return undefined;
+    values.set(name, fallback);
+  }
+  return values;
 }
 
 /** Prove the value read from a local or module name at the redirected assignment. */
@@ -243,18 +255,18 @@ function argumentsSupportAlias(
   const parameters =
     fn.childForFieldName('parameters')?.namedChildren.filter((param) => param.type !== 'comment') ??
     [];
-  const index = parameters.findIndex((parameter) => parameterName(parameter) === rhs.text);
-  if (index < 0) return constructedAliasSource(rhs.text, store, locals, moduleBindings, calls);
   if (!parameters.every((param) => fixedParameters.has(param.type))) return false;
-  const parameter = parameters[index];
-  if (!parameter) return false;
+  const bindings = calls.map((call) => bindInstallerArguments(call, parameters));
+  if (bindings.some((bound) => !bound)) return false;
+  const parameter = parameters.find((param) => parameterName(param) === rhs.text);
+  if (!parameter) return constructedAliasSource(rhs.text, store, locals, moduleBindings, calls);
   const annotation = parameter.childForFieldName('type')?.text;
   if (!annotation) return false;
   // The same spelling can denote a different constructor by the time the installer runs.
   const rootName = annotation.split('.', 1)[0];
   if (moduleBindings.has(rootName) && !moduleBindings.get(rootName)) return false;
-  return calls.every((call) => {
-    const argument = suppliedArgument(call, index, rhs.text, parameter.childForFieldName('value'));
+  return bindings.every((bound) => {
+    const argument = bound?.get(rhs.text);
     return argument?.type === 'call' && argument.childForFieldName('function')?.text === annotation;
   });
 }

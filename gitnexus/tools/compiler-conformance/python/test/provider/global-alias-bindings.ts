@@ -189,3 +189,24 @@ install()
 `);
   });
 }
+
+for (const invocation of [
+  'install(Other(), source=Plain())',
+  'install(Plain(), 1, tag=2)',
+  'install(source=Plain(), extra=1)',
+  'install(Plain(), 1, 2)',
+  'install(tag=2)',
+  'install(source=Plain())',
+  'install(Plain(), tag=2)',
+  'install(tag=2, source=Plain())',
+]) {
+  test(`matches CPython argument binding for ${invocation}`, () => {
+    assertAliasClaimMatchesCPython(`class Plain: pass
+class Other: pass
+def install(source: Plain, tag=0):
+    global alias
+    alias = source
+${invocation}
+`);
+  });
+}
