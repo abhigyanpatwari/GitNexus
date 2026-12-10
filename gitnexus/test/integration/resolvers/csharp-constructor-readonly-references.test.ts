@@ -92,15 +92,18 @@ public class MoreModes {
       ['CaseConstWithoutMode#0', 'Read.Read#1'],
     ],
   },
-] as const)('C# readonly references for $label', ({ owner, source, cases }) => {
-  const calls = usePersistedMethodCalls({ 'Stage.cs': source });
-  it.each(cases)('%s', (method, target) => {
-    const callerId = `Method:Stage.cs:${owner}.${method}`;
-    expect(calls.targetsOf(callerId)).toEqual(target ? [`Constructor:Stage.cs:${target}`] : []);
-    if (!target) {
-      expect(calls.outcomes).toContainEqual(
-        expect.objectContaining({ callerId, kind: 'suppressed', detail: expect.any(String) }),
-      );
-    }
-  });
-});
+] satisfies { label: string; owner: string; source: string; cases: [string, string | null][] }[])(
+  'C# readonly references for $label',
+  ({ owner, source, cases }) => {
+    const calls = usePersistedMethodCalls({ 'Stage.cs': source });
+    it.each(cases)('%s', (method, target) => {
+      const callerId = `Method:Stage.cs:${owner}.${method}`;
+      expect(calls.targetsOf(callerId)).toEqual(target ? [`Constructor:Stage.cs:${target}`] : []);
+      if (!target) {
+        expect(calls.outcomes).toContainEqual(
+          expect.objectContaining({ callerId, kind: 'suppressed', detail: expect.any(String) }),
+        );
+      }
+    });
+  },
+);

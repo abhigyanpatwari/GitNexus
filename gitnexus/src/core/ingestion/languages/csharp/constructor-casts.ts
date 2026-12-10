@@ -73,8 +73,8 @@ export function castArgument(
   context: ConversionContext,
 ): { type: Operand; invalidReason?: string } {
   if (conversion.sourceCall) {
-    const nested = context.sourceConstruction?.(conversion.sourceCall);
-    if (!nested || nested.kind === 'unknown') return { type: unknown };
+    const nested = context.sourceConstruction?.(conversion.sourceCall) ?? { kind: 'unknown' };
+    if (nested.kind === 'unknown') return { type: unknown };
     if (nested.kind !== 'resolved')
       return {
         type: unknown,

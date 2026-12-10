@@ -1676,8 +1676,8 @@ class CsharpConstructorNames {
       { ...call, site },
       depth + 1,
     );
-    if (result && result.kind !== 'unknown') results.set(owner, result);
-    else results.delete(owner);
+    if ((result?.kind ?? 'unknown') === 'unknown') results.delete(owner);
+    else results.set(owner, result);
     return result;
   }
 

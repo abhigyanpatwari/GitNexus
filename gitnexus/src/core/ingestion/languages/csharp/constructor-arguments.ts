@@ -762,9 +762,7 @@ export class CsharpConstructorArguments {
       case 'from_clause':
         return binding.staticContext ? unknown : this.rangeVariable(node, depth);
       case 'variable_declarator':
-        if (binding.nestedCallable && node.parent?.childForFieldName('type')?.type === 'ref_type')
-          return unknown;
-        return this.variable(node, use, depth, binding.staticContext, memberOnly);
+        return this.variable(node, use, depth, binding, memberOnly);
       default:
         return unknown;
     }
@@ -824,7 +822,7 @@ export class CsharpConstructorArguments {
     node: SyntaxNode,
     use: SyntaxNode,
     depth: number,
-    staticContext: boolean,
+    binding: Lookup,
     memberOnly: boolean,
   ): ExpressionType {
     const declaration = node.parent;
@@ -833,19 +831,25 @@ export class CsharpConstructorArguments {
     const field = statement?.type === 'field_declaration';
     const constant = modifier(statement, 'const');
     const isStatic = constant || (field && modifier(statement, 'static'));
-    if ((staticContext && !isStatic) || (memberOnly && isStatic)) return unknown;
+    if ((binding.staticContext && !isStatic) || (memberOnly && isStatic)) return unknown;
     if (!field && node.endIndex > use.startIndex) return unknown;
     const annotation = declaration.childForFieldName('type');
-    if (annotation?.type === 'ref_type') return this.referenceLocal(node, annotation, depth);
+    if (annotation?.type === 'ref_type')
+      return this.referenceLocal(node, annotation, depth, binding.nestedCallable);
     const type = spelling(annotation);
     if (constant || annotation?.type === 'implicit_type')
       return this.initializedVariable(node, type, constant, depth);
     return { type, variable: modifier(statement, 'readonly') ? 'readonly' : 'writable' };
   }
 
-  private referenceLocal(node: SyntaxNode, annotation: SyntaxNode, depth: number): ExpressionType {
+  private referenceLocal(
+    node: SyntaxNode,
+    annotation: SyntaxNode,
+    depth: number,
+    captured: boolean,
+  ): ExpressionType {
     const initializer = variableInitializer(node);
-    if (initializer?.type !== 'ref_expression') return unknown;
+    if (captured || initializer?.type !== 'ref_expression') return unknown;
     const target = lastExpression(initializer);
     if (!target) return unknown;
     const value = this.expression(target, depth + 1);
