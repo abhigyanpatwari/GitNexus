@@ -307,6 +307,24 @@ describe('Spring group provider scan: owners, bare mappings and constants', () =
   const CTL = (mapping: string, method: string) =>
     `package com.example;\nimport com.example.P;\n${HEAD}@RestController ${mapping} class A { ${method} }`;
 
+  // The control for `kotlin-route-prefix-unreadable.test.ts`: a class-level path that needs the
+  // application's own resolution gives no route, and an array publishes its readable arms only.
+  for (const [label, mapping, routes] of [
+    ['a placeholder', '@RequestMapping("${api.base}")', []],
+    ['a SpEL expression', '@RequestMapping("#{props.base}")', []],
+    ['a placeholder with a default', '@RequestMapping("${api.base:/v1}")', []],
+    ['an array with one placeholder', '@RequestMapping({"/a", "${api.base}"})', ['GET /a/x']],
+    ['an array with one SpEL expression', '@RequestMapping({"#{props.base}", "/a"})', ['GET /a/x']],
+  ] as const) {
+    it(`publishes ${routes.length ? 'the readable arms' : 'nothing'} under a class prefix that is ${label}`, async () => {
+      const method = '@GetMapping("/x") String m() { return ""; }';
+      assert.deepEqual(
+        await scan({ [SRC_A]: CTL(mapping, method) }),
+        routes.map((route) => `provider spring ${route}`),
+      );
+    });
+  }
+
   it('maps a bare method mapping to the class prefix', async () => {
     assert.deepEqual(
       await scan({

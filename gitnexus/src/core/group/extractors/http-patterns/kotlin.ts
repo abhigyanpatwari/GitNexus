@@ -262,6 +262,21 @@ function isPlainStringLiteral(node: Parser.SyntaxNode): boolean {
   return node.namedChildren.every((child) => child.type === 'string_content');
 }
 
+/** A property placeholder (`${…}`), a SpEL expression (`#{…}`) or an escape in a path literal. */
+const NEEDS_RESOLUTION = /\$\{|#\{|\\/;
+
+/**
+ * The path a string literal designates, or null when the extractor cannot read it: not a plain
+ * literal (an interpolation), or one that needs the application's own resolution (a placeholder, a
+ * SpEL expression, an escape). The one test every class-level path goes through, so a prefix is
+ * either read on every path that uses it or withheld on all of them.
+ */
+function readablePath(node: Parser.SyntaxNode): string | null {
+  if (!isPlainStringLiteral(node)) return null;
+  const path = unquoteLiteral(node.text);
+  return path === null || NEEDS_RESOLUTION.test(path) ? null : path;
+}
+
 /**
  * Element expressions of a Kotlin `arrayOf(...)` call, or null when `node` is
  * not one. The JS mirror of the {@link arrayOfArg} query fragment, so the
@@ -285,36 +300,31 @@ function kotlinArrayOfElements(node: Parser.SyntaxNode): Parser.SyntaxNode[] | n
  * What a route-annotation path argument says about the prefix it designates.
  * Only `'unresolvable'` may suppress a route:
  *
- *  - `'literal'` — at least one element is a plain literal, already harvested by
- *    the literal prefix patterns, so there is nothing to suppress.
+ *  - `'literal'` — at least one element is a readable literal (`readablePath`),
+ *    already harvested by the literal prefix patterns, so there is nothing to
+ *    suppress: the readable arms are published, as the Java side does.
  *  - `'none'` — no prefix. Empty `arrayOf()` or `[]` is Spring's "map at the root".
  *    Kept distinct from `'unresolvable'` because conflating them suppressed even
  *    plain literal routes below such a class, which no constant fold was ever
  *    involved in. tree-sitter-kotlin (fwcd) represents empty `[]` with a
  *    zero-width recovery child; filtering it is required for route interfaces,
  *    which do parse as `class_declaration`.
- *  - `'unresolvable'` — a non-empty argument with no literal element
- *    (`ApiPaths.BASE`, `buildPath()`, a template). Served path is unknowable.
+ *  - `'unresolvable'` — a non-empty argument with no readable literal element
+ *    (`ApiPaths.BASE`, `buildPath()`, a template, a placeholder `"\${base}"`, a SpEL
+ *    `"#{base}"`). Served path is unknowable.
  */
 type PathArgumentPrefix = 'literal' | 'none' | 'unresolvable';
 
 function classifyPathArgument(expr: Parser.SyntaxNode): PathArgumentPrefix {
-  if (isPlainStringLiteral(expr)) return 'literal';
-  if (expr.type === 'collection_literal') {
-    const elements = expr.namedChildren.filter((child) => child.text.length > 0);
-    if (elements.length === 0) return 'none';
-    return elements.some(isPlainStringLiteral) ? 'literal' : 'unresolvable';
-  }
-  const elements = kotlinArrayOfElements(expr);
-  if (elements) {
-    if (elements.length === 0) return 'none';
-    return elements.some(isPlainStringLiteral) ? 'literal' : 'unresolvable';
-  }
-  return 'unresolvable';
+  if (readablePath(expr) !== null) return 'literal';
+  const elements =
+    expr.type === 'collection_literal'
+      ? expr.namedChildren.filter((child) => child.text.length > 0)
+      : kotlinArrayOfElements(expr);
+  if (!elements) return 'unresolvable';
+  if (elements.length === 0) return 'none';
+  return elements.some((element) => readablePath(element) !== null) ? 'literal' : 'unresolvable';
 }
-
-/** A property placeholder (`${…}`), a SpEL expression (`#{…}`) or an escape in a path literal. */
-const NEEDS_RESOLUTION = /\$\{|#\{|\\/;
 
 /**
  * Whether every path a class-level mapping writes is a literal the shared type view can carry,
@@ -334,10 +344,7 @@ function kotlinMappingPathsAreLiteral(mapping: Parser.SyntaxNode): boolean {
       expr.type === 'collection_literal'
         ? expr.namedChildren.filter((child) => child.text.length > 0)
         : (kotlinArrayOfElements(expr) ?? [expr]);
-    return elements.every((element) => {
-      const path = isPlainStringLiteral(element) ? unquoteLiteral(element.text) : null;
-      return path !== null && !NEEDS_RESOLUTION.test(path);
-    });
+    return elements.every((element) => readablePath(element) !== null);
   });
 }
 
@@ -1305,17 +1312,13 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const annNode = match.captures.ann;
       if (!prefixNode || !classNode) continue;
       if (annNode && !isClassLevelMapping(annNode)) continue;
-      // An INTERPOLATED literal (`"${ApiPaths.BASE}"`) is not a path — unquoting
-      // its raw text would carry the source spelling into the shared type view
-      // as a served prefix. Refusing it here is also what lets the unfoldable
-      // analysis below mark such a class (it skips classes with a resolved
-      // prefix), so the two stay one decision rather than two.
-      if (!isPlainStringLiteral(prefixNode)) continue;
-      // A placeholder or SpEL arm is not a readable prefix (`prefixUnreadable` flags it below):
-      // the shared view carries the readable arms only.
-      const prefix = unquoteLiteral(prefixNode.text);
-      if (prefix !== null && !NEEDS_RESOLUTION.test(prefix))
-        pushPrefix(prefixByClassId, classNode.id, prefix);
+      // An INTERPOLATED literal (`"${ApiPaths.BASE}"`), a placeholder or a SpEL arm is not a
+      // readable prefix: unquoting its raw text would carry the source spelling into the shared
+      // view as a served prefix. The shared view carries the readable arms only; refusing the
+      // rest here is also what lets the unfoldable analysis below mark a class with no readable
+      // arm (it skips classes with a resolved prefix), so the two stay one decision.
+      const prefix = readablePath(prefixNode);
+      if (prefix !== null) pushPrefix(prefixByClassId, classNode.id, prefix);
     }
     // Method @(Get|...)Mapping routes keyed by the function_declaration node id.
     //
@@ -1493,12 +1496,10 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const annNode = match.captures.ann;
         if (!prefixNode || !classNode) continue;
         if (annNode && !isClassLevelMapping(annNode)) continue;
-        // An INTERPOLATED literal (`"${ApiPaths.BASE}"`) is not a path — see
-        // `isPlainStringLiteral`. Refusing it here also lets the unfoldable
-        // analysis below mark such a class, since that skips classes whose
-        // prefix already resolved.
-        if (!isPlainStringLiteral(prefixNode)) continue;
-        const prefix = unquoteLiteral(prefixNode.text);
+        // An unreadable arm (an interpolation, a placeholder, a SpEL expression) is not a path —
+        // see `readablePath`. Refusing it here also lets the unfoldable analysis below mark a
+        // class with no readable arm, since that skips classes whose prefix already resolved.
+        const prefix = readablePath(prefixNode);
         if (prefix !== null) pushPrefix(prefixByClassId, classNode.id, prefix);
       }
 
@@ -1518,10 +1519,8 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         feignClassIds.add(classNode.id);
         if (kotlinTypeMappings(classNode).length) blockedFeignClients.add(classNode.id);
         const prefixNode = match.captures.prefix;
-        if (prefixNode && isPlainStringLiteral(prefixNode)) {
-          const prefix = unquoteLiteral(prefixNode.text);
-          if (prefix !== null) pushPrefix(feignPrefixByClassId, classNode.id, prefix);
-        }
+        const prefix = prefixNode ? readablePath(prefixNode) : null;
+        if (prefix !== null) pushPrefix(feignPrefixByClassId, classNode.id, prefix);
       }
       const httpExchangePrefixByClassId = new Map<number, string[]>();
       for (const match of runCompiledPatterns(SPRING_HTTP_EXCHANGE_CLASS_PATTERNS, tree)) {
