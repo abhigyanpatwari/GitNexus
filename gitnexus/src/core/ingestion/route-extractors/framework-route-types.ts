@@ -48,7 +48,8 @@ export interface FrameworkCallFact {
 export interface FrameworkInvocationFact {
   callee: FrameworkExpression;
   arguments: FrameworkExpression[];
-  /** Literal paths of each argument, for a path forwarded as a parameter. */
+  /** The paths each argument can hold (a literal, or constants the provider folds), for a path
+   * forwarded as a parameter. */
   paths: (FrameworkPaths | null)[];
 }
 
