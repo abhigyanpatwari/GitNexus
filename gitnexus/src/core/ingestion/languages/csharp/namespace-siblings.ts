@@ -150,11 +150,13 @@ function looksLikeUncapturedDeclaration(line: string): boolean {
   );
 }
 
+type RawFrame = { kind: 'raw'; fence: number; holes: number };
+
 /** Interpolation holes contain C# expressions and can contain more strings,
  * comments and balanced braces. Keep each enclosing literal until its hole closes. */
 type ScanFrame =
   | { kind: 'block' | 'verbatim' }
-  | { kind: 'raw'; fence: number }
+  | RawFrame
   | { kind: 'text'; verbatim: boolean }
   | { kind: 'hole'; depth: number };
 
@@ -174,13 +176,22 @@ function verbatimStringEnd(line: string, from: number): number {
   return quote === -1 ? -1 : quote + 1;
 }
 
-function rawStringEnd(line: string, from: number, fence: number): number {
-  let quote = line.indexOf('"', from);
-  while (quote !== -1) {
-    let end = quote + 1;
-    while (line[end] === '"') end++;
-    if (end - quote >= fence) return end;
-    quote = line.indexOf('"', end);
+/** A raw literal ends at a quote run of at least its fence. In a raw interpolated
+ * literal (`$$"""`), a brace run of at least its `$` count opens a hole whose
+ * code may contain further strings. Returns the offset to resume from, or -1
+ * when the literal continues past this line. */
+function rawStringText(line: string, from: number, frame: RawFrame, frames: ScanFrame[]): number {
+  const runs = /"+|\{+/gu;
+  runs.lastIndex = from;
+  for (let run = runs.exec(line); run; run = runs.exec(line)) {
+    if (run[0][0] === '"' && run[0].length >= frame.fence) {
+      frames.pop();
+      return runs.lastIndex;
+    }
+    if (run[0][0] === '{' && frame.holes && run[0].length >= frame.holes) {
+      frames.push({ kind: 'hole', depth: frame.holes });
+      return runs.lastIndex;
+    }
   }
   return -1;
 }
@@ -203,7 +214,7 @@ function interpolationText(
 }
 
 function codeToken(line: string, from: number, frames: ScanFrame[]): number {
-  const tokens = /\/\/|\/\*|(?:\$@|@\$|@)"|\$?"+|'|[{}]/gu;
+  const tokens = /\/\/|\/\*|(?:\$@|@\$|@)"|\$*"+|'|[{}]/gu;
   tokens.lastIndex = from;
   const token = tokens.exec(line)?.[0];
   const end = tokens.lastIndex;
@@ -229,15 +240,15 @@ function codeToken(line: string, from: number, frames: ScanFrame[]): number {
       if (frame?.kind === 'hole' && --frame.depth === 0) frames.pop();
       break;
     default: {
-      const fence = token.startsWith('$') ? token.length - 1 : token.length;
-      if (fence >= 3) frames.push({ kind: 'raw', fence });
+      const holes = token.length - token.replaceAll('$', '').length;
+      const fence = token.length - holes;
+      if (fence >= 3) frames.push({ kind: 'raw', fence, holes });
     }
   }
   return end;
 }
 
 function multilineEnd(line: string, from: number, frame: ScanFrame): number {
-  if (frame.kind === 'raw') return rawStringEnd(line, from, frame.fence);
   if (frame.kind === 'verbatim') return verbatimStringEnd(line, from);
   const close = line.indexOf('*/', from);
   return close === -1 ? -1 : close + 2;
@@ -247,10 +258,13 @@ function advanceCsScanState(line: string, frames: ScanFrame[]): void {
   let offset = 0;
   while (offset < line.length) {
     const frame = frames.at(-1);
-    if (!frame || frame.kind === 'hole') offset = codeToken(line, offset, frames);
+    if (frame?.kind === 'hole' || frame === undefined) offset = codeToken(line, offset, frames);
     else if (frame.kind === 'text')
       offset = interpolationText(line, offset, frames, frame.verbatim);
-    else {
+    else if (frame.kind === 'raw') {
+      offset = rawStringText(line, offset, frame, frames);
+      if (offset === -1) return;
+    } else {
       const end = multilineEnd(line, offset, frame);
       if (end === -1) return;
       frames.pop();

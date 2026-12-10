@@ -2,6 +2,8 @@ namespace Members
 {
     public partial class First
     {
+        // C# member lookup (spec 12.5) removes members that cannot be invoked before it applies hiding,
+        // so this declaration does not hide the inherited delegate: Roslyn binds d.Go() in Calls.cs to Base.Go.
         public new Widget Go { get; }
         public new Widget Method { get; }
         public void InFamily(First d) => d.Family();

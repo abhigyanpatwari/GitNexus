@@ -240,3 +240,17 @@ it('retains global imports across a verbatim interpolation with a quoted express
     globalUsingStaticPaths: ['Imports.Real'],
   });
 });
+
+it('keeps namespace and static imports after raw interpolated strings with quoted holes', () => {
+  const source = readFileSync(
+    new URL(
+      '../fixtures/csharp-extension-invocation/review-raw-scanner/Program.cs',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  expect(extractCsharpStructureViaScanner(source)).toEqual({
+    namespaces: ['Before', 'Extensions', 'After'],
+    usingStaticPaths: ['Extensions.Tools'],
+  });
+});

@@ -93,13 +93,20 @@ checkInvocations(
     ['Record', 'Read', 'Method:Types.cs:Methods.Read#2'],
     ['RecordClass', 'Print', 'Method:Types.cs:Methods.Print#2'],
     ['NullableStruct', 'Maybe', 'Method:Types.cs:Methods.Maybe#2'],
-    ...['Reference', 'Interface', 'Boxed', 'Root', 'Null'].map(
-      (caller): Binding => [caller, 'Box', 'Method:Types.cs:Methods.Box#2'],
-    ),
+    ...[
+      'Reference',
+      'Interface',
+      'Boxed',
+      'Root',
+      'Null',
+      'NullableReference',
+      'NullableValue',
+    ].map((caller): Binding => [caller, 'Box', 'Method:Types.cs:Methods.Box#2']),
   ],
   [
     ['ValueNull', 'Value', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
     ['RefLike', 'Box', 'overload-inapplicable', 'csharp-extension-method-inapplicable'],
+    ['Narrower', 'Pick', 'overload-unknown'],
   ],
 );
 

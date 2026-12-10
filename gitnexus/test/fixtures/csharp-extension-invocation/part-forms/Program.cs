@@ -1,6 +1,8 @@
 using System;
 public class Base { public Action F = () => Console.WriteLine("Base.F"); }
 public class Value { }
+// Nested types, scalar properties and fields named F do not hide Base.F: member lookup drops members
+// that cannot be invoked before hiding is applied (spec 12.5), and Roslyn binds each d.F() to the delegate.
 public partial class Generic<T> : Base { }
 public partial class Generic<T> { public new class F { } }
 public partial class Outer
