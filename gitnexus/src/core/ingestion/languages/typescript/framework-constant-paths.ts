@@ -314,6 +314,42 @@ const portableExpressPath = (path: string): boolean =>
 const namedDifferentlyOnly = (path: string): boolean =>
   expressPathAccepted(path, (name) => name !== undefined);
 
+type ExpressClass = 'portable' | 'unknown' | 'optional-parameter' | 'unverified';
+
+/**
+ * What the two Express majors do with a route path: both accept it (`portable`); both register it
+ * and differ only in a parameter name, or its syntax may be valid for one of them (`unknown`, not
+ * known to throw); Express 4 reads an optional parameter that Express 5 rejects
+ * (`optional-parameter`); or Express 5 rejects it for a reason Express 4 may not share
+ * (`unverified`).
+ */
+function expressClassOf(path: string): ExpressClass {
+  if (portableExpressPath(path)) return 'portable';
+  if (namedDifferentlyOnly(path)) return 'unknown';
+  // Escapes, braces, wildcards and quoted names can have valid router-specific syntax.
+  // Withhold their folded paths without treating an unverified mount as a throw.
+  if (
+    path.includes('?') &&
+    path
+      .slice(1)
+      .split('/')
+      .every((segment) => /^(?:[\p{L}\p{M}\p{N}_~-]+|:\w+\??)$/u.test(segment))
+  )
+    return 'optional-parameter';
+  return /[\\*{}"]/u.test(path) ? 'unknown' : 'unverified';
+}
+
+/**
+ * Whether the classifier knows Express 5 to throw on a path (`unverified` and `optional-parameter`):
+ * the one place that says so, for a literal as for a constant. Class `unknown` is left as it was
+ * (published or withheld, chain kept) although it holds some paths Express 5 also rejects, such as
+ * `/a*` and `/:id(\d+)`.
+ */
+const expressFiveRejects = (path: string): boolean => {
+  const expressClass = expressClassOf(path);
+  return expressClass === 'unverified' || expressClass === 'optional-parameter';
+};
+
 export function extractFrameworkRouteFacts(
   tree: Parser.Tree,
   parsed: ParsedFile,
@@ -334,20 +370,8 @@ export function extractFrameworkRouteFacts(
     // Both routers can distinguish duplicate or trailing slashes. A normalized key could
     // point to the wrong handler. An empty list keeps a successful fluent call's receiver.
     const paths = normalizeExtractedRoutePath(path, null) === path ? [path] : [];
-    if (portableExpressPath(path)) return paths;
-    if (namedDifferentlyOnly(path)) return { hono: paths, express: 'unknown' };
-    // Escapes, braces, wildcards and quoted names can have valid router-specific syntax.
-    // Withhold their folded paths without treating an unverified mount as a throw.
-    if (
-      path.includes('?') &&
-      path
-        .slice(1)
-        .split('/')
-        .every((segment) => /^(?:[\p{L}\p{M}\p{N}_~-]+|:\w+\??)$/u.test(segment))
-    )
-      return { hono: paths, express: 'optional-parameter' };
-    const express = /[\\*{}"]/u.test(path) ? 'unknown' : 'unverified';
-    return { hono: paths, express };
+    const expressClass = expressClassOf(path);
+    return expressClass === 'portable' ? paths : { hono: paths, express: expressClass };
   };
-  return collectFacts(tree, parsed, lineOffset, lexical, constantPaths);
+  return collectFacts(tree, parsed, lineOffset, lexical, constantPaths, expressFiveRejects);
 }

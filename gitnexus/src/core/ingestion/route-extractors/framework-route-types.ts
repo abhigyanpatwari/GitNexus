@@ -1,9 +1,16 @@
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
 
-/** A fold outside portable Express syntax can still prove a Hono path. */
+/**
+ * A fold outside portable Express syntax can still prove a Hono path. `rejected-literal` marks
+ * paths written as string literals of which at least one is rejected by Express 5 (`hono` holds
+ * them as written).
+ */
 export type FrameworkPaths =
   | string[]
-  | { hono: string[]; express: 'unknown' | 'unverified' | 'optional-parameter' };
+  | {
+      hono: string[];
+      express: 'unknown' | 'unverified' | 'optional-parameter' | 'rejected-literal';
+    };
 
 /** Provider-private facts. Only JSON values cross the worker/cache boundary. */
 export type FrameworkExpression =

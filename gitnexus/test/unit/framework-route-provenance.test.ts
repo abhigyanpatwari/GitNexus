@@ -19,6 +19,7 @@ import {
   declaresExpressFour,
   rangeIsExpressFour,
 } from '../../src/core/ingestion/languages/typescript/express-route-version.js';
+import { compareCodeUnits } from '../../src/lib/utils.js';
 import { composeFrameworkRoutePaths } from '../../src/core/ingestion/route-extractors/framework-route-paths.js';
 import type { FrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-types.js';
 
@@ -874,18 +875,18 @@ function handler() {} function other() {}`);
       ).toEqual(['POST /after', 'GET /last']);
     });
 
-    // Express 5.3.0 throws on all three. The documented Express 4 grammar (path-to-regexp 0.1.x,
-    // not run here) reads `+` and `(` as regular-expression operators, so a program on Express 4
-    // runs on. Written as a literal the mount is taken as written and the chain goes on; through
-    // a constant the path is version-sensitive and the chain needs Express 4 evidence (below).
+    // Express 5.3.0 throws on all three, and a call chained after a throw never ran. Judged like
+    // the same text through a constant: with no sign of Express 4 the registration is withheld,
+    // the chain ends, and the child is never served at the root. The Express 4 rows are below
+    // ('a path written as a string literal').
     it.each(['/ab+cd', '/x(y)', '/:a:b'])(
-      'continues after app.use with the literal mount path %s',
-      (accepted) => {
-        expect(() => createApp().use(accepted, Router())).toThrow();
+      'ends the chain after app.use with the literal mount path %s when no manifest shows Express 4',
+      (rejected) => {
+        expect(() => createApp().use(rejected, Router())).toThrow();
         expect(
           published(`${SETUP} const router = express.Router(); router.get('/child', h);
-            app.use('${accepted}', router).get('/health', h);`),
-        ).toContain('GET /health');
+            app.use('${rejected}', router).get('/health', h);`),
+        ).toEqual([]);
       },
     );
 
@@ -912,6 +913,174 @@ function handler() {} function other() {}`);
         app.use('*', h).get('/after-use', h); app.use(P, h).get('/after-use-p', h);`;
       expect(published(source)).toEqual(['POST /after', 'GET /after-use', 'GET /after-use-p']);
     });
+  });
+
+  // A path written as a string literal is judged like the same text through a constant as far as
+  // a throw goes. Express 5.3.0 is installed and each row says what it does with the path (checked
+  // by the test itself). Express 4 is not installed: its rows rest on the documented grammar
+  // (path-to-regexp 0.1.x reads `+`, `(` and `?` as operators, and `:a:b` as two parameters). A
+  // literal on Express 4 is published as written, as before. Hono accepts every path.
+  describe('a path written as a string literal', () => {
+    type Row = {
+      shape: string;
+      /** The registration on the installed Express; omitted for Hono. */
+      call?: (app: ReturnType<typeof createApp>) => unknown;
+      /** Whether Express 5.3.0 throws on it. */
+      throws?: boolean;
+      source: string;
+      express4: string[];
+      otherwise: string[];
+    };
+    const SETUP = `import express from 'express'; const app = express(); function h() {}`;
+    const ROUTER = `const router = express.Router(); router.get('/child', h);`;
+    const rejectedRows: Row[] = [
+      ...['/ab+cd', '/x(y)', '/:a:b'].map((mount) => ({
+        shape: `app.use(${mount}, router).get('/health', h)`,
+        call: (app: ReturnType<typeof createApp>) => app.use(mount, Router()),
+        throws: true,
+        source: `${SETUP} ${ROUTER} app.use('${mount}', router).get('/health', h);`,
+        express4: [`${mount}/child`, '/health'],
+        otherwise: [],
+      })),
+      {
+        shape: "app.get('/items/:id?', h).get('/after', h)",
+        call: (app) => app.get('/items/:id?', () => undefined),
+        throws: true,
+        source: `${SETUP} app.get('/items/:id?', h).get('/after', h);`,
+        express4: ['/after', '/items/:id?'],
+        otherwise: [],
+      },
+      {
+        shape: "app.post('/ab+cd', h).use('/mw', h).get('/after', h)",
+        call: (app) => app.post('/ab+cd', () => undefined),
+        throws: true,
+        source: `${SETUP} app.post('/ab+cd', h).use('/mw', h).get('/after', h);`,
+        express4: ['/ab+cd', '/after'],
+        otherwise: [],
+      },
+      {
+        shape: "app.route('/ab+cd').get(h) then a control route",
+        call: (app) => app.route('/ab+cd'),
+        throws: true,
+        source: `${SETUP} app.route('/ab+cd').get(h); app.get('/control', h);`,
+        express4: ['/ab+cd', '/control'],
+        otherwise: ['/control'],
+      },
+      {
+        shape: "app.use(['/ok', '/ab+cd'], router).get('/health', h)",
+        call: (app) => app.use(['/ok', '/ab+cd'], Router()),
+        throws: true,
+        source: `${SETUP} ${ROUTER} app.use(['/ok', '/ab+cd'], router).get('/health', h);`,
+        express4: ['/ab+cd/child', '/health', '/ok/child'],
+        otherwise: [],
+      },
+      {
+        shape: "app.get(['/ok', '/items/:id?'], h).get('/after', h)",
+        call: (app) => app.get(['/ok', '/items/:id?'], () => undefined),
+        throws: true,
+        source: `${SETUP} app.get(['/ok', '/items/:id?'], h).get('/after', h);`,
+        express4: ['/after', '/items/:id?', '/ok'],
+        otherwise: [],
+      },
+      {
+        shape: 'a literal forwarded to a helper that registers on its parameter',
+        call: (app) => app.get('/ab+cd', () => undefined),
+        throws: true,
+        source: `${SETUP} function wire(target, path) { target.get(path, h); }
+          wire(app, '/ab+cd'); app.get('/control', h);`,
+        express4: ['/ab+cd', '/control'],
+        otherwise: ['/control'],
+      },
+      {
+        shape: "a Router: r.get('/items/:id?', h).get('/after', h) mounted at /api",
+        call: () => Router().get('/items/:id?', () => undefined),
+        throws: true,
+        source: `${SETUP} const r = express.Router();
+          r.get('/items/:id?', h).get('/after', h); app.use('/api', r);`,
+        express4: ['/api/after', '/api/items/:id?'],
+        otherwise: [],
+      },
+    ];
+    // Nothing changes for these, whatever the manifest says: Express 5.3.0 accepts them (checked by
+    // the test itself), or the classifier does not know it to throw (Hono rows).
+    const unchangedRows: Row[] = [
+      ...['/plain/:id', '/v{1}', '/files/*name', '/:índice', '/:$id', '/docs{/v2}'].map(
+        (mount) => ({
+          shape: `app.use(${mount}, router).get('/health', h)`,
+          call: (app: ReturnType<typeof createApp>) => app.use(mount, Router()),
+          throws: false,
+          source: `${SETUP} ${ROUTER} app.use('${mount}', router).get('/health', h);`,
+          express4: [`${mount}/child`, '/health'],
+          otherwise: [`${mount}/child`, '/health'],
+        }),
+      ),
+      // Published normalized, as the composition step has always done for a literal.
+      ...[
+        ['/a//b', '/a/b'],
+        ['/a/', '/a'],
+      ].map(([route, published]) => ({
+        shape: `app.get(${route}, h).get('/after', h)`,
+        call: (app: ReturnType<typeof createApp>) => app.get(route, () => undefined),
+        throws: false,
+        source: `${SETUP} app.get('${route}', h).get('/after', h);`,
+        express4: [published, '/after'],
+        otherwise: [published, '/after'],
+      })),
+      {
+        shape: "an array of accepted paths: app.get(['/ok', '/v{1}'], h).get('/after', h)",
+        call: (app) => app.get(['/ok', '/v{1}'], () => undefined),
+        throws: false,
+        source: `${SETUP} app.get(['/ok', '/v{1}'], h).get('/after', h);`,
+        express4: ['/after', '/ok', '/v{1}'],
+        otherwise: ['/after', '/ok', '/v{1}'],
+      },
+      {
+        shape: "a path without a leading slash: app.get('items', h).get('/after', h)",
+        call: (app) => app.get('items', () => undefined),
+        throws: false,
+        source: `${SETUP} app.get('items', h).get('/after', h);`,
+        express4: ['/after'],
+        otherwise: ['/after'],
+      },
+      {
+        shape: "Hono: app.get('/ab+cd', h).post('/items/:id?', h).use('/x(y)', h).get('/after', h)",
+        source: `import { Hono } from 'hono'; const app = new Hono(); function h() {}
+          app.get('/ab+cd', h).post('/items/:id?', h).use('/x(y)', h).get('/after', h);`,
+        express4: ['/ab+cd', '/after', '/items/:id?'],
+        otherwise: ['/ab+cd', '/after', '/items/:id?'],
+      },
+    ];
+    const manifests = [
+      ['~4.21.0', true],
+      ['^5.3.0', false],
+      [undefined, false],
+    ] as const;
+    const cases = [...rejectedRows, ...unchangedRows].flatMap((row) =>
+      manifests.map(
+        ([range, isExpress4]) =>
+          [
+            range ?? 'not declared',
+            row.shape,
+            row,
+            range,
+            isExpress4 ? row.express4 : row.otherwise,
+          ] as const,
+      ),
+    );
+
+    it.each(cases)(
+      'with express %s, publishes %s as expected',
+      async (_label, _shape, row, range, expected) => {
+        if (row.call) {
+          const call = row.call;
+          if (row.throws) expect(() => call(createApp())).toThrow();
+          else expect(() => call(createApp())).not.toThrow();
+        }
+        const manifest = JSON.stringify(range ? { dependencies: { express: range } } : {});
+        const found = (await foldedRoutes(manifest, 'server.ts', row.source)) ?? [];
+        expect([...found].sort(compareCodeUnits)).toEqual([...expected].sort(compareCodeUnits));
+      },
+    );
   });
 
   it.each([
