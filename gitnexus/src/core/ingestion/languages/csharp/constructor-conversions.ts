@@ -8,6 +8,8 @@ import {
 } from './constructor-value-names.js';
 import {
   collectionConversion,
+  readSpan,
+  utf8StringLiteral,
   collectionOperand,
   isSpanType,
   type CollectionType,
@@ -105,6 +107,8 @@ function nullable(underlying: Operand): Operand {
 }
 
 function nominal(name: string, types: ConstructorTypeContext, owner?: SymbolDefinition): Operand {
+  if (name === utf8StringLiteral)
+    return collectionOperand(name, { path: readSpan, item: builtin('byte') });
   if (isCsharpReservedTypeKeyword(name) && name !== 'void') return builtin(name);
   if (name === 'null' || name === 'default') return { name, category: 'literal' };
   const parts = types.typeOf(name, owner);

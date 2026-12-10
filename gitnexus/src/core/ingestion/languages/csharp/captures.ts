@@ -33,6 +33,7 @@ import { csharpNominalConstraint, csharpNullableConstraints } from './nullable-h
 import { computeCsharpArityMetadata } from './arity-metadata.js';
 import {
   CsharpConstructorArguments,
+  hasUtf8LiteralArgument,
   inferArgType,
   namedTupleConstruction,
 } from './constructor-arguments.js';
@@ -103,6 +104,15 @@ const constructionDeclarations = new Set([
   'conversion_operator_declaration',
 ]);
 
+function captureParameterNames(
+  group: Record<string, Capture>,
+  owner: SyntaxNode,
+  names: readonly string[],
+): void {
+  const tag = '@declaration.parameter-names';
+  group[tag] = syntheticCapture(tag, owner, JSON.stringify(names.map(canonicalName)));
+}
+
 function captureConstructorParameterTypes(
   group: Record<string, Capture>,
   owner: SyntaxNode,
@@ -131,11 +141,10 @@ function captureConstructorParameterTypes(
   });
   const tag = '@declaration.declared-parameter-types';
   group[tag] = syntheticCapture(tag, owner, JSON.stringify(types));
-  const names = '@declaration.parameter-names';
-  group[names] = syntheticCapture(
-    names,
+  captureParameterNames(
+    group,
     owner,
-    JSON.stringify(params.map((p) => canonicalName(p.name))),
+    params.map((p) => p.name),
   );
   const coarse = declarationParameterTypes(params);
   const coarseTag = '@declaration.parameter-types';
@@ -261,7 +270,7 @@ function captureStaticArgumentSource(
         (constructionModifiers.has(child.text) || child.text === 'const'),
     )
     .map((child) => child.text);
-  if (!modifiers.includes('static') && !modifiers.includes('const')) return;
+  if (!method && !modifiers.includes('static') && !modifiers.includes('const')) return;
   if (modifiers.includes('const')) {
     modifiers.push('static');
     captureConstantValue(group, owner, argumentsOf);
@@ -270,6 +279,7 @@ function captureStaticArgumentSource(
     modifiers.push('unreadable');
   const visibility = '@declaration.value-namespace-restrictions';
   group[visibility] = syntheticCapture(visibility, owner, JSON.stringify(modifiers));
+  if (method && !modifiers.includes('static')) return;
   const typeOwner = variables ?? owner;
   const type = typeOwner.childForFieldName(method ? 'returns' : 'type');
   if (type) {
@@ -451,6 +461,7 @@ export function emitCsharpScopeCaptures(
             String(arity.requiredParameterCount),
           );
         }
+        if (arity.parameterNames) captureParameterNames(grouped, fnNode, arity.parameterNames);
         if (arity.declaredParameterTypes) {
           grouped['@declaration.declared-parameter-types'] = syntheticCapture(
             '@declaration.declared-parameter-types',
@@ -530,7 +541,8 @@ export function emitCsharpScopeCaptures(
           grouped,
           callNode,
           args,
-          callTag === '@reference.call.constructor' ? constructorArguments : undefined,
+          constructorArguments,
+          callTag === '@reference.call.constructor',
         );
       }
     }
@@ -572,10 +584,12 @@ function captureCallArguments(
   match: Record<string, Capture>,
   node: SyntaxNode,
   args: readonly SyntaxNode[],
-  constructors?: CsharpConstructorArguments,
+  constructors: CsharpConstructorArguments,
+  construction = true,
 ): void {
   match['@reference.arity'] = syntheticCapture('@reference.arity', node, String(args.length));
-  const evidence = constructors && args.map((arg) => constructors.argument(arg));
+  const detailed = construction || args.some(hasUtf8LiteralArgument);
+  const evidence = detailed ? args.map((arg) => constructors.argument(arg)) : undefined;
   const types = evidence?.map((item) => item.type) ?? args.map(inferArgType);
   match['@reference.parameter-types'] = syntheticCapture(
     '@reference.parameter-types',

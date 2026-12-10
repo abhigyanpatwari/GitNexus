@@ -1,6 +1,8 @@
 import type { NullableConstraints } from './nullable-heritage.js';
 import { frameworkCollectionMember } from './constructor-collections.js';
-import { selectImportedConstructor } from './constructor-overload.js';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { ConstructorTypeContext } from './constructor-conversions.js';
+import { selectImportedConstructor, selectLiteralMethod } from './constructor-overload.js';
 import {
   declaredValueMembers,
   declaredValueType,
@@ -723,6 +725,55 @@ class CsharpConstructorNames {
     for (const scope of scopes) addScope(compilation, scope);
   }
 
+  private visibleMethod(def: SymbolDefinition, owner: Project, access: AccessSite): boolean {
+    const scope = this.typeScopes.get(def.ownerId ?? '');
+    if (!scope) return def.type === 'Function';
+    const target = member(this.space(owner), scope.path);
+    if (!target?.types?.some((part) => part.nodeId === def.ownerId)) return false;
+    return (
+      typeAccessible(target, access) &&
+      accessibleDeclaration([def], target.types, accessDomain(target, access))
+    );
+  }
+
+  /** Compare the same call in each compilation that includes its source file. */
+  literalMethod(
+    candidates: readonly SymbolDefinition[],
+    site: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+  ): ReceiverMemberResolution {
+    const unknown = { kind: 'unknown', candidateIds: candidates.map((def) => def.nodeId) } as const;
+    const source = this.files.get(scopes.scopeTree.getScope(site.inScope)?.filePath ?? '');
+    const start = source && csharpNameScopes(source).get(site.inScope);
+    if (!start) return unknown;
+    const owners = this.ownersOf(start.file);
+    if (!owners?.length || owners.some((p) => p && this.projects?.inputsUnknown(p))) return unknown;
+    const call: ConstructorCallSite = {
+      site,
+      scopes,
+      constructorsOf: (type) =>
+        this.files
+          .get(type.filePath)
+          ?.localDefs.filter((def) => def.type === 'Constructor' && def.ownerId === type.nodeId) ??
+        [],
+    };
+    const results = owners.map((owner) => {
+      const access = this.accessAt(start, owner, call);
+      const location = { start, owner, access, insideDirective: false };
+      const context = this.conversionContext(location);
+      const visible = candidates.filter((def) => this.visibleMethod(def, owner, access));
+      return selectLiteralMethod(visible, call, context);
+    });
+    const [first] = results;
+    if (results.length === 1) return first;
+    if (
+      first.kind === 'resolved' &&
+      results.every((r) => r.kind === 'resolved' && r.definition.nodeId === first.definition.nodeId)
+    )
+      return first;
+    return unknown;
+  }
+
   private space(owner: Project, alias = 'global'): NameSpace {
     const references: Compilation[] = [];
     if (owner !== undefined && this.projects) {
@@ -1191,7 +1242,7 @@ class CsharpConstructorNames {
   private conversionLocation(
     spelling: string,
     call: ArgumentLocation,
-    target: BoundName,
+    target: BoundName | undefined,
     bindings: ReadonlyMap<string, TypeArgument>,
     formalOwner?: SymbolDefinition,
   ): ArgumentLocation | undefined {
@@ -1199,8 +1250,8 @@ class CsharpConstructorNames {
     const scope =
       this.typeScopes.get(formalOwner.nodeId) ?? this.typeScopes.get(formalOwner.ownerId ?? '');
     if (!scope || enclosingTypeParameter(scope, spelling)) return undefined;
-    const onTarget = target.types?.some((part) => part.nodeId === scope.def?.nodeId);
-    const owners = onTarget ? [target.space.local?.owner] : this.ownersOf(scope.file);
+    const onTarget = target?.types?.some((part) => part.nodeId === scope.def?.nodeId);
+    const owners = onTarget ? [target?.space.local?.owner] : this.ownersOf(scope.file);
     if (owners?.length !== 1) return undefined;
     return {
       start: scope,
@@ -1718,10 +1769,30 @@ class CsharpConstructorNames {
       this.typeArgumentFailure(bound, owner, access, { substitutions, bindings });
     if (detail) return constructorRefusal(detail, bound.types);
     const site: ArgumentLocation = { start, owner, access, insideDirective: false };
+    return selectImportedConstructor(
+      bound.types,
+      call,
+      accessDomain(bound, access),
+      this.conversionContext(site, { bound, substitutions, bindings, operandDepth }),
+    );
+  }
+
+  private conversionContext(
+    site: ArgumentLocation,
+    construction?: {
+      bound: BoundName;
+      substitutions: ReadonlyMap<string, string>;
+      bindings: ReadonlyMap<string, TypeArgument>;
+      operandDepth: number;
+    },
+  ): ConstructorTypeContext {
+    const { start, owner, access } = site;
+    const { call } = access;
+    const bindings = construction?.bindings ?? new Map<string, TypeArgument>();
     const location = (name: string, formalOwner?: SymbolDefinition) =>
-      this.conversionLocation(name, site, bound, bindings, formalOwner);
-    return selectImportedConstructor(bound.types, call, accessDomain(bound, access), {
-      substitutions,
+      this.conversionLocation(name, site, construction?.bound, bindings, formalOwner);
+    return {
+      substitutions: construction?.substitutions ?? new Map(),
       isBuiltinType: (name, expectedType, formalOwner) => {
         const expected = expectedType ?? name;
         if (expected !== name || expected === frameworkGuid)
@@ -1744,8 +1815,8 @@ class CsharpConstructorNames {
       argumentValue: (lookup) => this.argumentValue(lookup, start, owner, access),
       classParameterIdentity: (name) => classParameterIdentity(call, name),
       sourceConstruction: (position) =>
-        this.operandConstruction(start, owner, call, position, operandDepth),
-    });
+        this.operandConstruction(start, owner, call, position, construction?.operandDepth ?? 0),
+    };
   }
 
   /** Only a delegation cycle containing this caller invalidates its initializer.

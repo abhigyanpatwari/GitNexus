@@ -8,6 +8,7 @@ import {
 } from './identifiers.js';
 import { hasImplicitNumericConversion, isCsharpNumericType } from './conversion-rank.js';
 import { csharpArraySuffix } from './heritage-type-shape.js';
+import { utf8StringLiteral } from './constructor-collections.js';
 import { frameworkFieldType } from './constructor-value-names.js';
 
 interface ExpressionType {
@@ -258,6 +259,18 @@ export function inferArgType(argNode: SyntaxNode): string {
   return expr ? simpleArgumentType(expr) : '';
 }
 
+const stringLiterals = new Set(['string_literal', 'verbatim_string_literal', 'raw_string_literal']);
+
+export function hasUtf8LiteralArgument(arg: SyntaxNode): boolean {
+  let value = lastExpression(arg);
+  while (value?.type === 'parenthesized_expression') value = lastExpression(value);
+  return (
+    value !== null &&
+    stringLiterals.has(value.type) &&
+    simpleArgumentType(value) === utf8StringLiteral
+  );
+}
+
 function simpleArgumentType(expr: SyntaxNode): string {
   switch (expr.type) {
     case 'integer_literal':
@@ -268,9 +281,10 @@ function simpleArgumentType(expr: SyntaxNode): string {
       return signedLiteral(expr).type;
     case 'string_literal':
     case 'verbatim_string_literal':
-    case 'interpolated_string_expression':
     case 'raw_string_literal':
-      return /u8$/iu.test(expr.text) ? '' : 'string';
+      return /u8$/iu.test(expr.text) ? utf8StringLiteral : 'string';
+    case 'interpolated_string_expression':
+      return 'string';
     case 'character_literal':
       return 'char';
     case 'boolean_literal':

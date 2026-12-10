@@ -1,43 +1,43 @@
 {
   "csharp-alias-imports/Models/Repo.cs": {
     "captureGroups": 16,
-    "digest": "2e5f456dee17d6e6fe9e8448c70f816cfe51a3a7f46cbb154a01babb47c53377"
+    "digest": "b0d10ba94dcb2021dabbc6e74b954ba123339e561c92a73cc1a0ace6fafc2ec8"
   },
   "csharp-alias-imports/Models/User.cs": {
     "captureGroups": 16,
-    "digest": "47906d380e5e2f41a8dede9c639de1ba59faaf7af8488ea5136699e1047cb770"
+    "digest": "ee924c8b6e9e0c3679e61c038204b1a04c946bb3a6430f0eb75d022f66abf74a"
   },
   "csharp-alias-imports/Services/Main.cs": {
     "captureGroups": 18,
-    "digest": "2ae03f073ff34942313a015eb33231fbee9f2169861c1a8ddb6534078830a8ff"
+    "digest": "6f98b1de12d47c10f48a276eaae6aba36b666970f60875f1538872547fb62177"
   },
   "csharp-ambiguous/Models/Handler.cs": {
     "captureGroups": 8,
-    "digest": "efec444bd2e0413854c70de23459a741e307b51538db2fcac3668b1ab3b8d492"
+    "digest": "07c30673329cf7da8a578b79c89d87abf4f0561b5dd8aaefb3e05f48a305af92"
   },
   "csharp-ambiguous/Models/IProcessor.cs": {
     "captureGroups": 7,
-    "digest": "d572aba94cd57d05ea6ea607ec5d0dc6fb375aa036029d34f36b453542388505"
+    "digest": "39ba638700e84f107f387a576696ea584770c708996dacb2a0922be764ee1d1c"
   },
   "csharp-ambiguous/Other/Handler.cs": {
     "captureGroups": 8,
-    "digest": "244d1d99da962571960d1340c8bc4ace5d19b261bdb28fe6f8a8b803e8b93caa"
+    "digest": "b84f376e3777e0e10d7463c56f574d1c0dfa8a40b8585ab0113cc904faa7a096"
   },
   "csharp-ambiguous/Other/IProcessor.cs": {
     "captureGroups": 7,
-    "digest": "502119082d401b874562ab3a61865ea7646f3002524a89d733955da72906e90f"
+    "digest": "dbe2feb61db1b170ca678056e29ab6c1940df169dc097f9f12d36b287c43dc09"
   },
   "csharp-ambiguous/Services/UserHandler.cs": {
     "captureGroups": 12,
-    "digest": "6ea1af6946c3e3e697604a297e878a6f4e634f0907c7de3750291c2bbde36dcb"
+    "digest": "dc8a1cab6af4328ee5b00fcfa0b0879d566bee817fdf194b8638edbfba3ad9c1"
   },
   "csharp-assignment-chain/Models/Repo.cs": {
     "captureGroups": 8,
-    "digest": "f4e15912e5f3cd06def1de7349f2d680cafffdae26b6613a603c6047011a1dc1"
+    "digest": "f726e9bcf8a1d21a152e30b4a79d7c9ca24808751c8d5820b72b5333bd1358bb"
   },
   "csharp-assignment-chain/Models/User.cs": {
     "captureGroups": 8,
-    "digest": "8d07dd050fc1d17c26eda6c5040cc8a1a98363eb66caf083473d6e60f855fb7d"
+    "digest": "5730c95eb6754e0bac527c1b8250034710b63e58cb56e57423563f2e4b86831a"
   },
   "csharp-assignment-chain/Program.cs": {
     "captureGroups": 32,
@@ -45,35 +45,35 @@
   },
   "csharp-async-binding/Order.cs": {
     "captureGroups": 9,
-    "digest": "d726d1df2624df1954db65a969b91753d1d961b544b67c2a23f5af3fe8e7f9d4"
+    "digest": "74689f57ded75dd47e6a1f0d5c81d37c3dad2cf776beaa2e21e59c2d612a8ba1"
   },
   "csharp-async-binding/OrderService.cs": {
     "captureGroups": 15,
-    "digest": "28f12a33453c04001ab665c7859c94ffa9d87481d255b9a0db1e08a55b884c4c"
+    "digest": "675f716ccf21c19a7ffdae6b1f93962463d80425da7f326736b614470976b408"
   },
   "csharp-async-binding/Program.cs": {
     "captureGroups": 38,
-    "digest": "b8692b20f340aad59f46cf03862d9b7390552d9a29fb2a63c41327cdb0f8ea7c"
+    "digest": "6c2892aedbf860980e63f53e2e6b4a5b2d5b143d9dca8c0f21ca64108248d7f1"
   },
   "csharp-async-binding/User.cs": {
     "captureGroups": 9,
-    "digest": "f14dc1153e7da03451015c135fc39ff794415686bd19936026b7e3cef7accff4"
+    "digest": "d763dc46fa1a4653380234024a10ee25a774d4ec36b79f4dd463398c74c88092"
   },
   "csharp-async-binding/UserService.cs": {
     "captureGroups": 15,
-    "digest": "fedf937f91c45331baf06a8ad9f2b84139daf6feeb5ce7f1f8a92831e43902ef"
+    "digest": "1ef744a1795ba8ddd73c9338b70fcc25cf5bbb97f1a0ee57cb8fc96104f99f82"
   },
   "csharp-call-result-binding/App.cs": {
     "captureGroups": 29,
-    "digest": "d8acc5ce1dc34fa2a0179fb6304dff1ceb2231b11323d83994de2310ccb50661"
+    "digest": "ca9c7ce13712b4e50886489c309583ce94e03584bd8d49989ec258fb802df335"
   },
   "csharp-calls/Services/UserService.cs": {
     "captureGroups": 11,
-    "digest": "58992b5d4151ce4c6230bfc817e1e737b739043f5e512172c6c71776bc8734cb"
+    "digest": "0ea6cf2e349dd598a20444b0602261416114f8cb773ab4177b8f7dd4e6f2c832"
   },
   "csharp-calls/Utils/OneArg.cs": {
     "captureGroups": 9,
-    "digest": "d0f70ed2da146f44133037e391fed0f9ae8695c2df8c92110489d5613daae3c4"
+    "digest": "a29393a32255a6540daff1f2f797e8aebb1f7ad4c049b555879b1f4ef286e020"
   },
   "csharp-calls/Utils/ZeroArg.cs": {
     "captureGroups": 7,
@@ -81,23 +81,23 @@
   },
   "csharp-chain-call/Models/Repo.cs": {
     "captureGroups": 8,
-    "digest": "a174144893d59c9bb116ff82ce19aec366c184fb0015dc5cb69bb47393feb332"
+    "digest": "17825db6f715ecffbbde970e01a9adc187e4b8dec35304daba5d06c1792112dd"
   },
   "csharp-chain-call/Models/User.cs": {
     "captureGroups": 8,
-    "digest": "80c2c8bd7c6ff9764cd8aff8b0a50e442278e275a4ab776d63e62f2d1bf4e330"
+    "digest": "529e4cb7372e4770f1f170f70afb6c570b2b6bb0b682b9f47dc868476c1821f1"
   },
   "csharp-chain-call/Program.cs": {
     "captureGroups": 12,
-    "digest": "2f5f9165542b7688ef9d1019f81da2976c7b023155b69946751b18a3ba8d85b7"
+    "digest": "9881a5c44b98a13c259569d9fe0408f12736b30e8dfc16462120ae9b96252e7d"
   },
   "csharp-chain-call/Services/UserService.cs": {
     "captureGroups": 11,
-    "digest": "09113070b0b745fc083fccef2d6caabb7110191f952f40f0b93fddcc5f955a1b"
+    "digest": "ea2129c417dee3f9decef17c4ba882e83bcf776820115984ca62a4ea87c27dc7"
   },
   "csharp-child-extends-parent/src/App.cs": {
     "captureGroups": 13,
-    "digest": "5b92a9b16a05902c9ad4c95aef29af2e3c7643bca8eaccd943f347f36fc11ce6"
+    "digest": "16d51ecdd02d1bfd65f145b5c908d401d571580bbac2910ab7088b7eb2ced19a"
   },
   "csharp-child-extends-parent/src/Child.cs": {
     "captureGroups": 6,
@@ -105,39 +105,39 @@
   },
   "csharp-child-extends-parent/src/Parent.cs": {
     "captureGroups": 8,
-    "digest": "50cbcdd70ff8fd09e8963f94c00e8eca0f46765fa27e28768fffc592a5ad6c4a"
+    "digest": "3d1fab11ac042535a3ffe9ceb98b64e5a10371ac33bb3aed6deb101016654f23"
   },
   "csharp-class-static-field-access/src/Counters.cs": {
     "captureGroups": 14,
-    "digest": "3dcb8bec1df73cf1ae75ef76ba69693fbb7d4f78837e7e7ec4a4165a0371e306"
+    "digest": "b972e1547761a28c9a6b00c908659bcf1cb60c2e6e349c94b6a4954d027f5eb2"
   },
   "csharp-collection-accessor/Models/Widget.cs": {
     "captureGroups": 8,
-    "digest": "00768db701d1d8cca5c2dd20c15b20bac6673a0ea08c246803a6d1245fc1dcf6"
+    "digest": "03eec371861a2cf3a1357cab0bf1773f5b090ad3f727e4a73f8a07d44dd8c425"
   },
   "csharp-collection-accessor/Services/Renderer.cs": {
     "captureGroups": 16,
-    "digest": "5f3e40c7fd8205d922b6e008da308bd06d9d147601b2a2ded4eae8ca9d84bc39"
+    "digest": "6b45142ccdb5c21772fafce10f2ca546ed8ad79e578cbe4a3378f22a2983c2c4"
   },
   "csharp-deep-field-chain/Models.cs": {
     "captureGroups": 25,
-    "digest": "ae3cf0ced1a0afa8425a2d5d7873819105d8b34e42e757f94f6634b63420c44c"
+    "digest": "13af1f22b8ad9fcfb0a3e390e80b0c0da135fc062affbeff54749c1ad44158ab"
   },
   "csharp-deep-field-chain/Service.cs": {
     "captureGroups": 14,
-    "digest": "d99d759287d78f5273e51c7cc2dac56d6ee3b4d28d08a9104a770287625c8a19"
+    "digest": "e69159ff703dfaf3a7ef8c6bd0fb75b6641f9e69a281ef39f808a1f4f8c0a705"
   },
   "csharp-dictionary-keys-values/App.cs": {
     "captureGroups": 21,
-    "digest": "043e19adeda85401a402c9958d1145fa7d2885e604cdb025fe2383177b8b201e"
+    "digest": "942913cda19726926776e1727f8f38f7cd686bc6974255ab5e63dd18ace673ef"
   },
   "csharp-dictionary-keys-values/Repo.cs": {
     "captureGroups": 7,
-    "digest": "b18d54623455657da21ac8fcbc18479a4945f68c7663f582a684877e65177fbc"
+    "digest": "a4e8dcad0a5e4bed2bc88d57c5e00d0c32c2f12099a1115bd08e08dfa72f7c2c"
   },
   "csharp-dictionary-keys-values/User.cs": {
     "captureGroups": 7,
-    "digest": "45b737e66e13381789f3f1ef3636a69a954382d80b4fbae74dce31f54548dca0"
+    "digest": "fb6e6d43f4cbec485a67cc026abda29d9d5e29bb8a1f28b8e359730092663b47"
   },
   "csharp-explicit-ctor-init/Models/Base.cs": {
     "captureGroups": 10,
@@ -149,83 +149,83 @@
   },
   "csharp-field-types/Models.cs": {
     "captureGroups": 17,
-    "digest": "eb0abb947bfd935d466e73555e4f8a8138468e27e6cd23170c1de2cbd37e6a56"
+    "digest": "fefa9b427e1fb75954f921a73582546710bcdd2b51c5e0898bd999edd5671a96"
   },
   "csharp-field-types/Service.cs": {
     "captureGroups": 11,
-    "digest": "e92c461817c056f79d1d1feca0edf5822ee531d697e54ccb108ab2fe1495e97e"
+    "digest": "b526c0255415d4795acdedc19b79447c59796c879d8284816db7badc41a87166"
   },
   "csharp-foreach/Models/Repo.cs": {
     "captureGroups": 8,
-    "digest": "f4e15912e5f3cd06def1de7349f2d680cafffdae26b6613a603c6047011a1dc1"
+    "digest": "f726e9bcf8a1d21a152e30b4a79d7c9ca24808751c8d5820b72b5333bd1358bb"
   },
   "csharp-foreach/Models/User.cs": {
     "captureGroups": 8,
-    "digest": "8d07dd050fc1d17c26eda6c5040cc8a1a98363eb66caf083473d6e60f855fb7d"
+    "digest": "5730c95eb6754e0bac527c1b8250034710b63e58cb56e57423563f2e4b86831a"
   },
   "csharp-foreach/Program.cs": {
     "captureGroups": 20,
-    "digest": "af6815f3f4e1f900c253b8db819bc1dee23ac7b5e9f924fde97e992d5db64f66"
+    "digest": "f25f3e801959c855dea1d7ae74046c7eca7a5d51374ce1c79d9d7ed466dcf33e"
   },
   "csharp-frozen-binding-collision/App/Program.cs": {
     "captureGroups": 18,
-    "digest": "7ec4aaa18bd24087093dccba23ebf90491d37c399ecaeb498abafdc18961a6a6"
+    "digest": "1c93afda27257413f4001be4cb206b1c9123973eb3733ca20712bd41ba1768fa"
   },
   "csharp-frozen-binding-collision/Models/User.cs": {
     "captureGroups": 8,
-    "digest": "70d62e1346a12def76af4a2f009f0a3076137560166e7951679c8d6c34e1889e"
+    "digest": "d5a611aaa48b6f257a113fe6f037ea4cb4311e3bbdd4e26eeec2e36704b09479"
   },
   "csharp-generic-parent-resolution/src/Models/BaseModel.cs": {
     "captureGroups": 8,
-    "digest": "5123975bc2f78308dfd7a9d569c33a288946c11a7b7a77f8d54cf039109c164d"
+    "digest": "513eac659fddbf81a80ed666c782b318d286df3c0cdd84f8cde7537be2bbf54c"
   },
   "csharp-generic-parent-resolution/src/Models/Repo.cs": {
     "captureGroups": 8,
-    "digest": "7b50cd529e0e7895771bf2b03f1cff4bec4cb24290d3687336ac4bda2a25b3ca"
+    "digest": "4080fd05fb425fec3a2c3deb85f41da760e0d5dcc4da9a4cd4b7fecd39547f0d"
   },
   "csharp-generic-parent-resolution/src/Models/User.cs": {
     "captureGroups": 11,
-    "digest": "354e05e6b6024de1eb4a6b3e493bee0e4c95a1eb7fb3ef49f259aefcee0f6881"
+    "digest": "fe4ea606d9c2cbf5583b23ed7dd8384e01e4522e2daa198166f60301d30fd35c"
   },
   "csharp-generic-type-refs/Program.cs": {
     "captureGroups": 25,
-    "digest": "65a4f358914ae857fe21fcb9f5c477c70c3ad13fc84f4640217f4b7980cf0d61"
+    "digest": "50062e2293f1c7f122203e8ee5cc7b59354571c7d55432432b5f5a8c05dbb5af"
   },
   "csharp-global-namespace-precedence/Audit/Checker.cs": {
     "captureGroups": 12,
-    "digest": "d0b591f0bd14ff17b32ca8ae9dac9ef14cb5462b49a980affe85cb366b574a6e"
+    "digest": "a4ace123ff24e059fe6cba71ff9d42e7cfda9cab7ff23ce7caf122b495083883"
   },
   "csharp-global-namespace-precedence/Audit/Recorder.cs": {
     "captureGroups": 12,
-    "digest": "3e94b8680e38f43c2994d69f4c15a1b7ef6114cacf2a5b0832330922d2585fe9"
+    "digest": "c187eea9cf8343885092985ecd18258c626343979b9eb41503fe65fe09523b5a"
   },
   "csharp-global-namespace-precedence/Billing/Reports/Summary.cs": {
     "captureGroups": 11,
-    "digest": "0026bd38822dd688da5af4b982a81a3ef640f1f6943d12deb4e150da5ca22555"
+    "digest": "e514207632b1b77342e20b173a0fd2f795b862b88551a574f50f3fb4c52ba49d"
   },
   "csharp-global-namespace-precedence/Billing/Service.cs": {
     "captureGroups": 16,
-    "digest": "7a4d86c9e053ae74fe6f620dc7da8928a117b02b1532d4737d0e93233e0c494e"
+    "digest": "2f93af93fa58889e0bca10f6b4cbc0f00c62ccd2612826937e8b3f3feef991b4"
   },
   "csharp-global-namespace-precedence/Billing/Voucher.cs": {
     "captureGroups": 20,
-    "digest": "e6dd3273f04c7082b6a11c1eefaf7169ef98c04fa1972448e626c9671107cc17"
+    "digest": "d8b40055007ee1006e4bdb139408871a827399535aaed23082c737f91548b134"
   },
   "csharp-global-namespace-precedence/Global/Voucher.cs": {
     "captureGroups": 6,
-    "digest": "d23732f16ffe0fe9cf707953bcf6f6c1a02506b1231293f37bc0759ed5decf76"
+    "digest": "bb9e4cc7b52122a432325da13182563b171b96556bd59464b09ce42542e35601"
   },
   "csharp-global-namespace-precedence/Program.cs": {
     "captureGroups": 8,
-    "digest": "0ffdcf63ad63de3846131f16ff8ae065fa5ff7462e9e51b05243273316e3345a"
+    "digest": "7bd7433df9168b5e37552ed121bec7b39edb1143bd78f70078a94d5ed7cb2ace"
   },
   "csharp-global-namespace-precedence/Tools/Importer.cs": {
     "captureGroups": 10,
-    "digest": "a4c8b7c983a93996f6450ca77ddeb3b818c923a52d7634efb2462af8360740ea"
+    "digest": "5814f217a7daa8993027e54437f376f017ac62bba253ada6eba7e43d245d6dd2"
   },
   "csharp-grandparent-resolution/Models/A.cs": {
     "captureGroups": 10,
-    "digest": "6c73f4529c50c92d0a06ed64445ef342634b77640fb0954eec6f590f3e239f03"
+    "digest": "dce9bf5d322d94a648b45d2e77dbbd283ca85775ad92a67b56ed3115ad7ef5dc"
   },
   "csharp-grandparent-resolution/Models/B.cs": {
     "captureGroups": 6,
@@ -237,23 +237,23 @@
   },
   "csharp-grandparent-resolution/Models/Greeting.cs": {
     "captureGroups": 8,
-    "digest": "76591cfe0a8fbbf88c7972995250604cc530ab7b7f13f93cbeab882fcc54b33b"
+    "digest": "299aae25940afccb0cfff5cc94c4d57bdbf3ab9c905b711339bf0751f3be4904"
   },
   "csharp-grandparent-resolution/Services/App.cs": {
     "captureGroups": 14,
-    "digest": "a763428afc404701ebe591e841a0af116ce91a2e0f1eb84c9b7cb1fe8581d5fa"
+    "digest": "a9ebfb5482d85eef824d52207f05e0f8958983fa153f9ce7ce96467597adbb1b"
   },
   "csharp-hello/Hello.cs": {
     "captureGroups": 24,
-    "digest": "8fd73bc077b33be0ef2b2ec027fc87cf566227858901806198d9e9ea465f9f8b"
+    "digest": "681f109886820e9f89732d255645dbf0a9121d2a4a4576b7d44aca8cfa727dca"
   },
   "csharp-inline-constructor-receiver/src/Runner.cs": {
     "captureGroups": 22,
-    "digest": "be0f1f14750c3bd22f2f3d3cd97ee43a487cc666e29fb1f926e35aaafcc816cd"
+    "digest": "ae8509085db218984d6365b09a3d44b82ef3482df91aaeb597f1263ac9785338"
   },
   "csharp-inline-constructor-receiver/src/Svc.cs": {
     "captureGroups": 19,
-    "digest": "243a422f92bd15d7dacc7168c16e77272bfa2d309eb21cd91fcb74a95c4499df"
+    "digest": "ecca60c9d1d5f5cd00148d5886335734b8522eda1e54ccf1fe53816436ba25a8"
   },
   "csharp-interface-default-method/App.cs": {
     "captureGroups": 12,
@@ -265,7 +265,7 @@
   },
   "csharp-interface-default-method/Validator.cs": {
     "captureGroups": 8,
-    "digest": "4c63e2508a8e942e8d85f577f63cc42639f73b994994ba66f47c0ca815a4609b"
+    "digest": "2233487e8e33ce4ba76c9afb52b8e1d1b05ff14d4b9ee9115cbc6393d02eec65"
   },
   "csharp-interface-dispatch/App.cs": {
     "captureGroups": 11,
@@ -273,11 +273,11 @@
   },
   "csharp-interface-dispatch/IRepository.cs": {
     "captureGroups": 11,
-    "digest": "55b4f27e3815b7b7faf108102ae4a9203c0acb1f189807bc96e779e0d445a01f"
+    "digest": "bd46211fc8d97f75b64b42d375f9b52c5eb95604f11cd345c2445ec1ed96a17e"
   },
   "csharp-interface-dispatch/SqlRepository.cs": {
     "captureGroups": 16,
-    "digest": "7848142980f41068de6d5018ee144e4414ae29f65e419760c679fa14e30d9357"
+    "digest": "f2e0234fa56a797c9ca2bc2c7fb9e498b85ef80e7d352dbb5bb476e0a0414a63"
   },
   "csharp-interface-heritage/src/IAuditableService.cs": {
     "captureGroups": 8,
@@ -285,19 +285,19 @@
   },
   "csharp-interface-heritage/src/IBarService.cs": {
     "captureGroups": 7,
-    "digest": "5241ebcaffd3cd4cb6f2739b06896454acc814b4a61d9e30245a7991c7dafbd9"
+    "digest": "8f2e4e2e109424d2525e5909d2046ff2b7e9a8482edd4632c6f8097643a1a959"
   },
   "csharp-interface-heritage/src/IBaseInterface.cs": {
     "captureGroups": 7,
-    "digest": "f33597806e78938c83210c24babfec116edadcff75907f2921e76c4f51ff6e7f"
+    "digest": "eeaa02c4865d6254f86c5e53ba3bed68d7f6c35c520865a4362cd0b0951138b6"
   },
   "csharp-interface-heritage/src/IFooService.cs": {
     "captureGroups": 8,
-    "digest": "91c605c67320af817d1bb36a16de2d81942f717d05e08ecf6e153e35a28ef724"
+    "digest": "ca162b62a6d4cf02ca101a9b916bfc2955cf74ee233cee7bfb5fbe703406e79e"
   },
   "csharp-interface-heritage/src/MyService.cs": {
     "captureGroups": 20,
-    "digest": "e6f8f04d730e7181890686658cd4bfd54b08837c0db1a90a3549d1e741acddb0"
+    "digest": "99cf5fa6926a2a593369e0c2b8e114848e575112940d8fe2e02e29f1f481e5fa"
   },
   "csharp-interface-only-base/C.cs": {
     "captureGroups": 11,
@@ -305,27 +305,27 @@
   },
   "csharp-interface-receiver-static/src/ILogger.cs": {
     "captureGroups": 9,
-    "digest": "9c5cdbdf69e2ed52a950c6d7fc4e3222a2c5ee117eceb0157cdb627c14e79d67"
+    "digest": "202628c57abff345f355ab649a5991e97fe3808ebe0b698a65543dec352b3ee3"
   },
   "csharp-interface-receiver-static/src/Runner.cs": {
     "captureGroups": 9,
-    "digest": "725a8c8e013e85e4e795b1e0a2bdba2a8e5e6cb93f01d325418c8eb15cd89cfa"
+    "digest": "8513f456d1a1753a16ec2499f529179a603593d141021914a1c1b930da7257fc"
   },
   "csharp-is-pattern/models/Repo.cs": {
     "captureGroups": 8,
-    "digest": "ebf6702020182a96898bf3ab445d623b5eef2f69d1ca7e66a638348f21ec6288"
+    "digest": "ddcd934b4b9cb42ca91c07142f0f7a402cd1b68b2aa8809c147c2f3140fde5e2"
   },
   "csharp-is-pattern/models/User.cs": {
     "captureGroups": 8,
-    "digest": "212dd929a51ec4a593d13d0cd1bc95bd0db68bea1316e88e0007ef8e37b16d98"
+    "digest": "53d77ea8b12ced27dbc2d9bad563ebb4d3df587d28c2269ecf1717e51943a737"
   },
   "csharp-is-pattern/services/App.cs": {
     "captureGroups": 13,
-    "digest": "6a44a42d224aa698355cca2bc78e5b5454f1f0504fb78a4dfd09c2706a605e05"
+    "digest": "8910b6dab1efca8c468ff3937bb91ab5f92876431129c0d6ceb19239919d2556"
   },
   "csharp-large-cache-miss-resolution/Models/User.cs": {
     "captureGroups": 8,
-    "digest": "700dfebba8df43d45fdd3cc995280b3b107d2f88bb369199c681ed28126ddbf3"
+    "digest": "2d5da0410594776d0dca10ca9f50d7c935abf0f13d9bc6593be5acf0bdb07621"
   },
   "csharp-large-cache-miss-resolution/Other/Helper.cs": {
     "captureGroups": 5,
@@ -333,31 +333,31 @@
   },
   "csharp-large-cache-miss-resolution/Services/UserService.cs": {
     "captureGroups": 16,
-    "digest": "950711ecf459823a7fd822ef2ed9b925ac16e216e80a04b7032e230ea1888403"
+    "digest": "2baf4e4fd21f28f3809954ebca5170362ebc4e83878c7e3e78815826fc130e80"
   },
   "csharp-local-shadow/App/Main.cs": {
     "captureGroups": 15,
-    "digest": "629da0d300a987009c71991d22bf7ee2c357101241adc20d2df4eb32bbe577f5"
+    "digest": "0db284d56661d3e988e750f34b43d5a908e679182082b33cd2a8dd5ac3b37206"
   },
   "csharp-local-shadow/Utils/Logger.cs": {
     "captureGroups": 11,
-    "digest": "59c904edb8d99448ba5eac2755e48e5fe7aa7e820b54f9496b054189c4a64152"
+    "digest": "103d7596dc31f057caecb1abde536926f4b2b75f02a65ab95d5248267bbed713"
   },
   "csharp-member-calls/Models/User.cs": {
     "captureGroups": 8,
-    "digest": "8d07dd050fc1d17c26eda6c5040cc8a1a98363eb66caf083473d6e60f855fb7d"
+    "digest": "5730c95eb6754e0bac527c1b8250034710b63e58cb56e57423563f2e4b86831a"
   },
   "csharp-member-calls/Services/UserService.cs": {
     "captureGroups": 13,
-    "digest": "b0b6ead941649f52ce6cc546822a8d2ff3ea825fe1eccf43bb1ab5856b74148a"
+    "digest": "c5d31af7bced3f0810e1fc9f1da6b05a0fb9adf22225e68991da827282a8d342"
   },
   "csharp-method-chain-binding/App.cs": {
     "captureGroups": 61,
-    "digest": "a8289af08431e8d3d1a3b67d96ae477103965043a4fe10bf677e12aeb9def7c7"
+    "digest": "a98073a3265635ebf198778f5ff7ffedceea88b12e2790346f0b8139b5690149"
   },
   "csharp-method-enrichment/Animal.cs": {
     "captureGroups": 19,
-    "digest": "a30f88433710ea1d145d8d2c365f3ea8ac924837e7dd0c32c804069c423b0751"
+    "digest": "040ed9fb6e993aea260cda3cc52d89e5dffc625955e90d4e4a2e8b8b695aa988"
   },
   "csharp-method-enrichment/App.cs": {
     "captureGroups": 14,
@@ -365,27 +365,27 @@
   },
   "csharp-mixed-decl-chain/Models/Repo.cs": {
     "captureGroups": 6,
-    "digest": "73ae3bce85f3eea76cc5805012fa59550481a72c4cc2d77ee2d3a03683cd9cd5"
+    "digest": "cb11b98a1dcb69b1b7a52e758bb633094b22955fa760dedd5e842ba891606075"
   },
   "csharp-mixed-decl-chain/Models/User.cs": {
     "captureGroups": 6,
-    "digest": "c23f4da7e21292bb21128117ca6c1b22b168b607b5574525417f4a091db6242b"
+    "digest": "80118b4efc0a194edc58d32699080b3dacf6c8028d63f00b29de8327351ab53f"
   },
   "csharp-mixed-decl-chain/Program.cs": {
     "captureGroups": 29,
-    "digest": "6215492e6eae418821068bdf473e21832051a7fe39fefa5c93d91c9706a8cd00"
+    "digest": "2a864583c8ca7bf200272bd6cf33974d84dabe95d9dccb14faa181fe1eecb921"
   },
   "csharp-namespace-as-root-no-trailing-newline/App/Program.cs": {
     "captureGroups": 13,
-    "digest": "1ae87504b7a329ad54a29bd418af8a4e4140c99909b749124168c28dcc2bbe6b"
+    "digest": "c9d317f4ee1a351d8384ac7c85c5f9773e7659f7a2068ebf3c6760df5b5067be"
   },
   "csharp-namespace-as-root-no-trailing-newline/Models/User.cs": {
     "captureGroups": 8,
-    "digest": "41064c303ac8134e19208bb9765e948fbb2ee65866575c0895c03b18cdfe2f7e"
+    "digest": "c497a501022f7dca63b7fd32949e7b3832a1f85aa8fe35a67108bd340a0cb9cd"
   },
   "csharp-namespace-qualified-ctor/A/App.cs": {
     "captureGroups": 11,
-    "digest": "daf0b6169c07e9542a0291945eb0afdf170fe7554101a15da6387e08ca95c2a7"
+    "digest": "cf3c560ac9e569ac3f59a3aaa16efc88e4840c9e78785dbc8164e848dfe9df56"
   },
   "csharp-namespace-qualified-ctor/A/Foo.cs": {
     "captureGroups": 8,
@@ -397,111 +397,111 @@
   },
   "csharp-nested-member-foreach/App.cs": {
     "captureGroups": 19,
-    "digest": "3d4bdab2d7497e6b1e5a10a4342ea14f13139798b2f8885b2a7569491415399b"
+    "digest": "0fbf73965c0d3429914e62ccd20b48e95f48bac2afdff1cf7ea0b916893d5983"
   },
   "csharp-nested-member-foreach/Repo.cs": {
     "captureGroups": 7,
-    "digest": "b18d54623455657da21ac8fcbc18479a4945f68c7663f582a684877e65177fbc"
+    "digest": "a4e8dcad0a5e4bed2bc88d57c5e00d0c32c2f12099a1115bd08e08dfa72f7c2c"
   },
   "csharp-nested-member-foreach/User.cs": {
     "captureGroups": 7,
-    "digest": "45b737e66e13381789f3f1ef3636a69a954382d80b4fbae74dce31f54548dca0"
+    "digest": "fb6e6d43f4cbec485a67cc026abda29d9d5e29bb8a1f28b8e359730092663b47"
   },
   "csharp-nested-tail-collision/Models.cs": {
     "captureGroups": 15,
-    "digest": "632bbfe9b93afefbe3eb0ab022a32700b09d4b04f064a0a57534aa057b66dda0"
+    "digest": "7f76434f1e426f232a4520de288f8b12197e59e9c0aa60822d0ceae4ecaa7b79"
   },
   "csharp-no-csproj/Models/User.cs": {
     "captureGroups": 11,
-    "digest": "c8bad774179a7cce41c8763bbd17a10fe75ee594632ffa89120f72c6a2cc0669"
+    "digest": "6f5a995244eb65d61bfacd0685485864cd83e9baff3c8d8f86030744bad65d71"
   },
   "csharp-no-csproj/Services/UserService.cs": {
     "captureGroups": 13,
-    "digest": "4a2190873fa184b18d6e74cac9898fa6de3ec62327eb5545df01938a9660b90b"
+    "digest": "092ee5ec2b9e1014582af4d60e5389da1568957daff976de6e9cd1dce2912ab9"
   },
   "csharp-null-check-narrowing/Models/Repo.cs": {
     "captureGroups": 8,
-    "digest": "9a1e480c3881a319e945e0bcb0225d471d4c45f19548582bf8ded4cc4527d849"
+    "digest": "0989bf00c7d98d605363fa3666935cbbebcb2b37c73fd3a461071774a88b387e"
   },
   "csharp-null-check-narrowing/Models/User.cs": {
     "captureGroups": 8,
-    "digest": "ff6a8b231ce42b3bc795d2dfb3047248d5c6ef6067a4c1263c93cfebaa227043"
+    "digest": "aaba079909ff4a889c3362987d17b4b69f25d3d14bec310271bf056746431bae"
   },
   "csharp-null-check-narrowing/Services/App.cs": {
     "captureGroups": 36,
-    "digest": "ddd7a5627eed27bba88a9ac3b3813c963f71f69aa98ccbd1502f0b22cb171f29"
+    "digest": "a353a0b7a4a3190650e736525da2308aaf10973b4bb4bb2bb488e1a9285ead5c"
   },
   "csharp-null-conditional/App.cs": {
     "captureGroups": 17,
-    "digest": "f73df22838fbbc928569005638e9228817ea3da9df822315c1fa56147b3f82c1"
+    "digest": "48447a41e7ef173409394e1b79897cc2669b6e07813d2008fa759f891edf4f59"
   },
   "csharp-null-conditional/Models/Repo.cs": {
     "captureGroups": 8,
-    "digest": "e1f4bd9d2b8707940d81f60dd2d1e4c49e7f9160cc4cf40684d8b431d725916c"
+    "digest": "f3404a27585ec748914c7b97f1c4abecd3a7baac8a94bcef640a755e796653cf"
   },
   "csharp-null-conditional/Models/User.cs": {
     "captureGroups": 8,
-    "digest": "8d07dd050fc1d17c26eda6c5040cc8a1a98363eb66caf083473d6e60f855fb7d"
+    "digest": "5730c95eb6754e0bac527c1b8250034710b63e58cb56e57423563f2e4b86831a"
   },
   "csharp-optional-params/Services/App.cs": {
     "captureGroups": 19,
-    "digest": "e3a1bf66e83328039a99ef188de41315caa8e5df64c822e398577eeb73fbdf1a"
+    "digest": "910e4a8828d67b8c4c84f07e8cac4e7a4063ebcc3f36f8e34bcc69a9b3eed0f5"
   },
   "csharp-overload-dispatch/App.cs": {
     "captureGroups": 12,
-    "digest": "7c3be8cd964d8ccc3bc99ee0e87c82136578e42c17650667d4a99b76717f3423"
+    "digest": "d79c19d7dc4abb5f9f4c4142a26505579c35acc086088a4a433c237cb6953b74"
   },
   "csharp-overload-dispatch/IRepository.cs": {
     "captureGroups": 17,
-    "digest": "d71cf99ea39b9c904ec2407f5cb1294fc79eb32ba1390eabd006585747a632a6"
+    "digest": "a489a62e9f085f5f53a25d4f8ef0f01d0b8a1fd58e0d237f0c434d922238c321"
   },
   "csharp-overload-dispatch/SqlRepository.cs": {
     "captureGroups": 26,
-    "digest": "26098cd2cd8011418687a892588e2cac2f726aec1ba23ad6d2f37aded1a3045e"
+    "digest": "a69079c922fd0327631dcbc0e00c785f69788025be8f6e4ac55b872441b2d346"
   },
   "csharp-overload-interface/App/Caller.cs": {
     "captureGroups": 15,
-    "digest": "88f9e2afded590182fbfaee1bd5fa38f5c7882292d6217515c30ca3cdfed2987"
+    "digest": "0e9bbba9fb0eead26d7193e2c548b1d526e842238396e7c8e052ccc3a18e9cd0"
   },
   "csharp-overload-interface/App/Logger.cs": {
     "captureGroups": 17,
-    "digest": "c9a8ba78dce078124f08be597609789401501952a9ade258f6277b9745d91f48"
+    "digest": "ea307ee3a66bf0af0d516a0008fa0db35372d7025c969088ffd05f342d1dea78"
   },
   "csharp-overload-interface/Greeting/EnGreeter.cs": {
     "captureGroups": 10,
-    "digest": "fe39857c2b7ef3da4085c8ef8cafda045662250e3ec358b00b23ebca1d5ab95d"
+    "digest": "2f439e40ac88775c25aaa5713025a957c5909c605fe051f4de36548b8fd1a045"
   },
   "csharp-overload-interface/Greeting/FrGreeter.cs": {
     "captureGroups": 10,
-    "digest": "76cf549c9d7ac17b2954fa8e840fcd70340263190e15dac58d56c0accf9c9ece"
+    "digest": "a7b981e83936fede6c7d189cfa2d3d8d35b36ce5a9d2a576f2ff572e8b9a1957"
   },
   "csharp-overload-interface/Greeting/IGreeter.cs": {
     "captureGroups": 7,
-    "digest": "c2c3b693fcc86a53f5325e923562116baa59dd994ee0d0509cb6e5b749e63a0c"
+    "digest": "18cc8590eb5b50b0f4272a7ef28905c205628eeecd6cdb85b191bc5c63229e40"
   },
   "csharp-overload-param-types/Models/UserService.cs": {
     "captureGroups": 32,
-    "digest": "af8a3db92f217d962064e7f55e0cab831067f8df994dfd44eac8cc772b216c4d"
+    "digest": "64985bd0f19c4b05e96480c80e0785a79115de8894a6f77d76c8775ff7ab1479"
   },
   "csharp-parent-resolution/src/Models/BaseModel.cs": {
     "captureGroups": 8,
-    "digest": "448626fc558dccee8f2b17fb48bcb46346670e7f872566ee7c53e4ffcdd38938"
+    "digest": "b00ff16da7d31c709c6672c01a28613da177caa73eb942b2b4b907b4d2a007ab"
   },
   "csharp-parent-resolution/src/Models/ISerializable.cs": {
     "captureGroups": 7,
-    "digest": "f131986409fcc8f03675fd5a620757a7cda3e62abb314a147a0b6dd3fd44a3b9"
+    "digest": "d730191f719203ab463c54f02639765bc1d343c53bf2f30efd8dc6e22f23f5cc"
   },
   "csharp-parent-resolution/src/Models/User.cs": {
     "captureGroups": 11,
-    "digest": "8933662e8a36bfb11c8ec3eab66e1771e46f07889fb5dc2c0414e7dbe6f63aec"
+    "digest": "fb9edac7e8256cc6a8f63426b655c946a156691886cd9c834ecf853f8499b934"
   },
   "csharp-pattern-matching/Models/Animal.cs": {
     "captureGroups": 20,
-    "digest": "bbded0d8e894d3bc60f3a6a6ec12f0d9fe3f248853f23b7490a8174c6ae8e9f1"
+    "digest": "a0a90820ad6cfd5baf9de4606e877aaf56e4363b3c42ba52c6368f3dfa52e491"
   },
   "csharp-pattern-matching/Services/AnimalService.cs": {
     "captureGroups": 13,
-    "digest": "c3f4c65e1e24a89d7a884b1465ab62de99678403e26f81528c4a2c8d55c12380"
+    "digest": "820b7f6dddb994d6988f43249ba1e20dffb7305a25afde5c0e5df12fd3a7ccf3"
   },
   "csharp-primary-ctor-heritage/src/BaseEntity.cs": {
     "captureGroups": 6,
@@ -509,7 +509,7 @@
   },
   "csharp-primary-ctor-heritage/src/IFoo.cs": {
     "captureGroups": 7,
-    "digest": "ecf6003569dc7ce36f2b22278630ed882cb63b9771b402484015fcbf6f3b40d0"
+    "digest": "1ababdab89e58a8eb31decc656cfa94e302c600dde794e49795d9a5675985f65"
   },
   "csharp-primary-ctor-heritage/src/Repo.cs": {
     "captureGroups": 7,
@@ -521,11 +521,11 @@
   },
   "csharp-primary-ctor-heritage/src/User.cs": {
     "captureGroups": 13,
-    "digest": "3c6fa14f8a5e15b265bf20e48edcc173988f514e03655de35e7837e5d331b838"
+    "digest": "1a9cb2403e0a9c6d56cc82ea7d8e29e8e6d0544d2b401bab8ca1895f5b59876a"
   },
   "csharp-primary-ctors/App.cs": {
     "captureGroups": 14,
-    "digest": "b4980155243c77a4830be163c6e7391ac0ca6f415f00b526299c34b1d527d5ff"
+    "digest": "bbddecc108d220a6830c8bb1a28591b8e21f9ae38486dabffcf018f17ab68b10"
   },
   "csharp-primary-ctors/Models/Person.cs": {
     "captureGroups": 8,
@@ -533,35 +533,35 @@
   },
   "csharp-primary-ctors/Models/User.cs": {
     "captureGroups": 13,
-    "digest": "83716b087d8cef3117e9e9050e29634a9866bd0942dc3fcb1432673e672957b9"
+    "digest": "ed43aab35e532316de62e1849c52b57700e32db39043b7895f35cca16df59f3b"
   },
   "csharp-proj/Interfaces/IRepository.cs": {
     "captureGroups": 15,
-    "digest": "7f4adfbab8f32baddb3740686f4929faaf0fb48fb9c8cd466ad1cb78bd1ef53d"
+    "digest": "92fe40097a9d42740de034a935d0030acf9aceb089693110d4795faee4e9387e"
   },
   "csharp-proj/Models/BaseEntity.cs": {
     "captureGroups": 9,
-    "digest": "132cc109bd75bcbf46321bc69dcbff3a6689d66fe2be96cf5c944211ac9d9eda"
+    "digest": "d0ebac476e7bf76a55be2dde11919fee5ad215a6de12bb1cc7bbd4933351f3ab"
   },
   "csharp-proj/Models/User.cs": {
     "captureGroups": 21,
-    "digest": "fbbdd335f2dba459e8d41dff86a0205e41581b21e815416a88528852331fe987"
+    "digest": "b97510151419ef6ec935ca92af0254432fc33e4526480468ac093491d71df504"
   },
   "csharp-proj/Services/UserService.cs": {
     "captureGroups": 22,
-    "digest": "e60f0c9fed6d344372fa25e157d2f5b26f239bbc22546eb4e2e412b057a26da4"
+    "digest": "38e6bec0fba36efd550cfcb6e3d69139a741cb5f522f74050bab8f60f67291ab"
   },
   "csharp-qualified-base/src/Domain.cs": {
     "captureGroups": 16,
-    "digest": "de28a34c49e985df7f13ea4bd00a1542cd55c65663d51a0a41f0421719bed7e6"
+    "digest": "dc1a88c1d126edea7412c6824a209817f8c8ee335208851bbd144c00d4a3bd50"
   },
   "csharp-qualified-base/src/Shapes.cs": {
     "captureGroups": 43,
-    "digest": "10d080dfee483af87f8272971cabad3235a5fdb81a58e6b1d673d78e2f334148"
+    "digest": "0d2814472884040e3d23e93f5b36ca2d63733abd36a9f3655f892fd462b09a6c"
   },
   "csharp-qualified-constructor/App.cs": {
     "captureGroups": 12,
-    "digest": "9b0d3e03be946dd59e3592b74ab9a8aeab0f822b8153fa6bf01fd948ba5c7d86"
+    "digest": "8fb060c5dd8da41dbe7282c2891c9c72dff8f09bc969b04e9007104271bd8c06"
   },
   "csharp-qualified-constructor/Models/Box.cs": {
     "captureGroups": 8,
@@ -569,83 +569,83 @@
   },
   "csharp-qualified-constructor/Models/Widget.cs": {
     "captureGroups": 11,
-    "digest": "a2caa2b228fb799a946e9477682295b74ba2b39c86cc1e6968c2d92f2b317188"
+    "digest": "afa18324c266db22c6180fc260d76bdca5a5c01d14080db56cc70afbf1b5d8ab"
   },
   "csharp-qualified-types/Data/User.cs": {
     "captureGroups": 8,
-    "digest": "7fe76f588407cb28fa10663c18ee53115dff7612dc8d9ca6dc1bb66f7ee8b13c"
+    "digest": "c9727bef38996e1b5319ff9b44f7ca55a57a3d868daa508814cacdf1d4b45638"
   },
   "csharp-qualified-types/Services/User.cs": {
     "captureGroups": 8,
-    "digest": "bcc12b1ea6a28825d319c595b10e354ba530cb5b69c082890308d9fb9951af22"
+    "digest": "3c693465689b7a439db123fef96ac0fc5f29ca63a011fee76baaeb4dacb7791d"
   },
   "csharp-receiver-resolution/App.cs": {
     "captureGroups": 19,
-    "digest": "2f23e5acadbcfe220f1f22d723f96b24806905b9ad0bb4edb2be749d985fa69e"
+    "digest": "8d5e0e51f938c1dc3b6a4eef78a65d388f7c98a6578a99e76b71b73ed85a8a4d"
   },
   "csharp-receiver-resolution/Models/Repo.cs": {
     "captureGroups": 8,
-    "digest": "f4e15912e5f3cd06def1de7349f2d680cafffdae26b6613a603c6047011a1dc1"
+    "digest": "f726e9bcf8a1d21a152e30b4a79d7c9ca24808751c8d5820b72b5333bd1358bb"
   },
   "csharp-receiver-resolution/Models/User.cs": {
     "captureGroups": 8,
-    "digest": "8d07dd050fc1d17c26eda6c5040cc8a1a98363eb66caf083473d6e60f855fb7d"
+    "digest": "5730c95eb6754e0bac527c1b8250034710b63e58cb56e57423563f2e4b86831a"
   },
   "csharp-record-base/src/Models/BaseEntity.cs": {
     "captureGroups": 10,
-    "digest": "4d3ea00895da97195878c15f46d5eaf252ff4eec65d3f2761ff74eedf9d826e8"
+    "digest": "42f74cd5398deb6aa41c66fb7185ed916afebf1b1c63c7fc2e1ed6cc4456f4c1"
   },
   "csharp-record-base/src/Models/UserRecord.cs": {
     "captureGroups": 15,
-    "digest": "92b820f73e3e1f26896e60882be246d19f7ce92cc18d87dacbd9a8383aab65f8"
+    "digest": "c0a62fed9bf6d7ba10dfe5ed82505b8fd904f16ff2f49e980c3a402dff2e6ae2"
   },
   "csharp-recursive-pattern/Models/Repo.cs": {
     "captureGroups": 9,
-    "digest": "467cb39d62cbe05d119ba02412a1d19417e1cd31ee649e3e3414ac629cc80a1a"
+    "digest": "4cd7f6321ecc41d61bea35c222ee080072197e4508551440a815185e2fa754ac"
   },
   "csharp-recursive-pattern/Models/User.cs": {
     "captureGroups": 9,
-    "digest": "cc5967238323d480958350b1689a4503e3edb80ced342c34da6bd95a40778961"
+    "digest": "a51e4a044c1bf35e9af74ecd19b57ebbce0ba8b38040612b74c3c6ff12264ca5"
   },
   "csharp-recursive-pattern/Program.cs": {
     "captureGroups": 16,
-    "digest": "f738a56dc675ed7b45b3beed410cf44be8c50e245a112c66c15267dda0c38d52"
+    "digest": "ed05c22424803eabb70e1a2c959c76b7b3c0278da225b8206a22481e262b4171"
   },
   "csharp-return-type/Models/Repo.cs": {
     "captureGroups": 8,
-    "digest": "d192d1a781ee8c865f88fc3f5a9b5d817729198493fd01ff1ab7a006759027d8"
+    "digest": "4bb1f85635abe9915c355d427d61848fdb4831c733da13e39c35ea8a79a971a7"
   },
   "csharp-return-type/Models/User.cs": {
     "captureGroups": 25,
-    "digest": "ad5a34ca1bec50157e4fca8333c281756b5570910b1a3c1ced8e863851a7750c"
+    "digest": "ffd7b2f128a26ab0303daf6f9d099acd5433106110b1bc722bd24ab2fc168979"
   },
   "csharp-return-type/Services/App.cs": {
     "captureGroups": 16,
-    "digest": "4e553414d7eb1696aa07ce66344ec9bcf72ddfa14584d1fd59066f69189c1ea7"
+    "digest": "5f15fd13d20d99076e6ee50507190860b8a358dc05edea5f3312b06617aa50f7"
   },
   "csharp-same-arity-cross-file/App.cs": {
     "captureGroups": 49,
-    "digest": "89fa6c3303535bf83acb9dd0429021aae3483a3f06f83718bf83299d12b384b3"
+    "digest": "ce4ab900a6d9c855ebd1a39e272dd7baee308d6bd945a86244940977bb020bdf"
   },
   "csharp-same-arity-cross-file/DbLookup.cs": {
     "captureGroups": 16,
-    "digest": "79d3139cc7811924b5adb689de958572cd9d1f07f862ece798b0827e2a445bad"
+    "digest": "de0f28a1d4ff8f5686486718c16bbf9e715c9234a5790a96b67834ce6ad8c554"
   },
   "csharp-same-arity-cross-file/Formatter.cs": {
     "captureGroups": 15,
-    "digest": "7da21183e7bcbf3433d481cba03f699a7e0bcbd0cb2aade402a9b9bb6cf673ed"
+    "digest": "a120c21ebdc04ca12cda6e20db0bfce648a63cff546e0f299d465a4d7ba6dedd"
   },
   "csharp-same-arity-cross-file/ILookup.cs": {
     "captureGroups": 11,
-    "digest": "33b37b7f6990e29f69624bfbf95d030b45dae0ded367aa4401f9b4a21d10bfa3"
+    "digest": "c3603c1f3920ce8488c685ca3ea24347a1f018dd7ef18b6ee68f47d490f4589f"
   },
   "csharp-same-namespace-base-collision/App/App.cs": {
     "captureGroups": 14,
-    "digest": "4a40583a3fa8c902dda894edbad6201fd17fe2fe933cccde023aa353eb86cb9b"
+    "digest": "06205179c4441299a09d6f4f9ab54bedeb56f46210790d3a57df6c053247c535"
   },
   "csharp-same-namespace-base-collision/Core/A.cs": {
     "captureGroups": 10,
-    "digest": "560a0f4a3f7ea689ac4fb36cb6761f0fd7797375d8b0938f7852e3a4fd25e9e8"
+    "digest": "33fa8144a541bde9ccb5a51ae9425491ac2419619bc77f73007ea1a4c4b505e8"
   },
   "csharp-same-namespace-base-collision/Core/B.cs": {
     "captureGroups": 6,
@@ -657,11 +657,11 @@
   },
   "csharp-same-namespace-base-collision/Core/Stamp.cs": {
     "captureGroups": 8,
-    "digest": "8e22b08867464058794ff3ff0e402ee475811a4e8b172e05f773fecf12043b73"
+    "digest": "af52f1bfe65a2f1f4b8f29b2ce971dfc4126025841e59fc1ed30bd3b497ed7c2"
   },
   "csharp-same-namespace-base-collision/Legacy/A.cs": {
     "captureGroups": 8,
-    "digest": "1c9aa31c583b42c38f2a836205d6967f98850c2b37b50beb8a1c34a46679c994"
+    "digest": "92c583ee8c447d2370b55c4fe1e1f95283d03e5799f9d1e685ff0f459085b4ad"
   },
   "csharp-same-namespace-base-collision/Legacy/B.cs": {
     "captureGroups": 6,
@@ -669,15 +669,15 @@
   },
   "csharp-self-this-resolution/src/Models/Repo.cs": {
     "captureGroups": 8,
-    "digest": "7b50cd529e0e7895771bf2b03f1cff4bec4cb24290d3687336ac4bda2a25b3ca"
+    "digest": "4080fd05fb425fec3a2c3deb85f41da760e0d5dcc4da9a4cd4b7fecd39547f0d"
   },
   "csharp-self-this-resolution/src/Models/User.cs": {
     "captureGroups": 12,
-    "digest": "087cdc378d88b168b6f3927152cae502416dd717b5cdc3edc504cefa5f25965c"
+    "digest": "076ab3473ad74f484afb04c397e85685690cad87e6e4511108b92c900591dbd7"
   },
   "csharp-spurious-edges-no-csproj/Legacy/System/Threading/Tasks.cs": {
     "captureGroups": 8,
-    "digest": "175a4ef1dc00810c5347eb0ba49d90a98b6edd98c0aeb4c04e7a1c6853acc710"
+    "digest": "c61c1656b93e477ffc2a0e42f9f870c2c83016a78d54f4ee1030b51d3b19a79a"
   },
   "csharp-spurious-edges-no-csproj/Models/User.cs": {
     "captureGroups": 6,
@@ -685,11 +685,11 @@
   },
   "csharp-spurious-edges-no-csproj/Services/OrderService.cs": {
     "captureGroups": 15,
-    "digest": "0e44db902c0d2203c309f31cf2acb3c43c53660aedca60fcb696a0f742f330e9"
+    "digest": "d4aaa579cf49e7547490713bc7b05a68adea11ff6151df36509ce4d02262a977"
   },
   "csharp-spurious-edges/Legacy/Tasks.cs": {
     "captureGroups": 8,
-    "digest": "e01e07a01d1c518fb5c997dd4436fc4f95f197849781f140743ea247e872cfbb"
+    "digest": "bf462a4e8efeb6785051833112cee28e97aeb4c76c6419511ba5de30f8b596c5"
   },
   "csharp-spurious-edges/Models/User.cs": {
     "captureGroups": 6,
@@ -697,71 +697,71 @@
   },
   "csharp-spurious-edges/Services/OrderService.cs": {
     "captureGroups": 15,
-    "digest": "0e44db902c0d2203c309f31cf2acb3c43c53660aedca60fcb696a0f742f330e9"
+    "digest": "d4aaa579cf49e7547490713bc7b05a68adea11ff6151df36509ce4d02262a977"
   },
   "csharp-struct-overloads/src/Calc.cs": {
     "captureGroups": 22,
-    "digest": "322bb78d348436b016b20e7fce0f42e4dd9f17cf732f8c6cef5f749551de7484"
+    "digest": "6805a349031e4b5c8014bbe657f00dacec99d7f9f259c0cd6da971902c8d8196"
   },
   "csharp-super-resolution/src/Models/BaseModel.cs": {
     "captureGroups": 8,
-    "digest": "6ce0404f39944bc9900811c5159918e0d8eb83d6e8065eebdcbb5ddc4bdbfd77"
+    "digest": "075b1c5d731c9ba0d3496f1f8fd80ab96c0c0dacbf832cd4d2926f86979e71ad"
   },
   "csharp-super-resolution/src/Models/Repo.cs": {
     "captureGroups": 8,
-    "digest": "7b50cd529e0e7895771bf2b03f1cff4bec4cb24290d3687336ac4bda2a25b3ca"
+    "digest": "4080fd05fb425fec3a2c3deb85f41da760e0d5dcc4da9a4cd4b7fecd39547f0d"
   },
   "csharp-super-resolution/src/Models/User.cs": {
     "captureGroups": 11,
-    "digest": "df248e90e281fa641f7369908b201b97b5724ec9669c52a1013a861131a5e831"
+    "digest": "44bad66e821f4e87a1c40bd205956a83da094e937b8610b15088b241cbc71798"
   },
   "csharp-switch-pattern/Models/Repo.cs": {
     "captureGroups": 8,
-    "digest": "64ea9e5e9f305c7c1c66849b096f0ff3a7c516075d8547a0923dbfbbae40ef75"
+    "digest": "635ef8df507a7a8fb16f3c554411866c5b88bcb3da515fa998d44223b65d5ce4"
   },
   "csharp-switch-pattern/Models/User.cs": {
     "captureGroups": 8,
-    "digest": "faff79330e704ef5f709409d04a2b17e3043649d2272356e2f79f59b24e563a5"
+    "digest": "c7b2944b88a0c043ddd05b9777df1ee24e904f1ac01dc5f7a92281f96c0bf0a2"
   },
   "csharp-switch-pattern/Program.cs": {
     "captureGroups": 15,
-    "digest": "cdbd1be0915fa2884bc0323a3490c7fc8dc109a4e1bc456f44bba6cc708e26e4"
+    "digest": "ee340d79e91723086152f9aa85b30125226b9b8c04d681a980d8a3a97d27ef57"
   },
   "csharp-using-static/App/Calculator.cs": {
     "captureGroups": 13,
-    "digest": "21b83b403712784a95a1c2fcdab57b70c8b6786dcce9daeab7143975243312b7"
+    "digest": "500675e4ee01e09843d0e1cd461f5a5c3224b5b2573c7e256002bf23f3749733"
   },
   "csharp-using-static/App/NamespaceOwnerCollision.cs": {
     "captureGroups": 16,
-    "digest": "68a2ff0feb1d40423e0b8679d80a88b6816cae64cb255779d2096d362e57300a"
+    "digest": "1c7a2532f947cddbdc9b8196e239fb9612bdb6f611c006af8f13c80c852a55fe"
   },
   "csharp-using-static/App/SameFileCases.cs": {
     "captureGroups": 73,
-    "digest": "365ac16f7af29438505d1aa45810ddc1bd9c48d38db9894cdbc88900c7a9412d"
+    "digest": "bad86fa6acaa611dbe450b680116bdcd0eb476800c1126458ccd17c895238d92"
   },
   "csharp-using-static/Helpers/MathUtils.cs": {
     "captureGroups": 9,
-    "digest": "67d1e264004bb0efe54f70d9ae0a92f52a94b5d4b1796f484305cc8a96c31d9c"
+    "digest": "4c7e4b512959d13bb689ec15ce6d106cd0d964ebe0bdfe3fab75bf3ce9e48150"
   },
   "csharp-var-foreach/Models/Repo.cs": {
     "captureGroups": 8,
-    "digest": "64ea9e5e9f305c7c1c66849b096f0ff3a7c516075d8547a0923dbfbbae40ef75"
+    "digest": "635ef8df507a7a8fb16f3c554411866c5b88bcb3da515fa998d44223b65d5ce4"
   },
   "csharp-var-foreach/Models/User.cs": {
     "captureGroups": 8,
-    "digest": "faff79330e704ef5f709409d04a2b17e3043649d2272356e2f79f59b24e563a5"
+    "digest": "c7b2944b88a0c043ddd05b9777df1ee24e904f1ac01dc5f7a92281f96c0bf0a2"
   },
   "csharp-var-foreach/Program.cs": {
     "captureGroups": 32,
-    "digest": "1119c076c28f8d2961b9d5d470f692ff4254064720572cc968e4f73208c0d57a"
+    "digest": "48a233ffc0d1d577fb01e6eec8471b7d7f27f0604cabaaed915a2140c0966329"
   },
   "csharp-variadic-resolution/Services/App.cs": {
     "captureGroups": 10,
-    "digest": "49a5c8c8fa51f3efe15038557fdc970b160aa11cdeef4dbf8c7f9cadc510dc41"
+    "digest": "5084695a5e2284011868c304524fa71eecc0408ebc5773b9e6d662e59aa8328d"
   },
   "csharp-variadic-resolution/Utils/Logger.cs": {
     "captureGroups": 10,
-    "digest": "8ffbecbb38175cb731e3e79609ea71ed48515ec1c71eee7f66e2ca91a67d7808"
+    "digest": "621eb448d139b2ab51e2f7c83f2d4baec8ba197913a5175e3e1da4613a686518"
   },
   "csharp-write-access/Models.cs": {
     "captureGroups": 9,
@@ -769,10 +769,10 @@
   },
   "csharp-write-access/Service.cs": {
     "captureGroups": 11,
-    "digest": "966416202bc14b02acbb523b1ea7c744adfa4e860e75047a813e84e5c54cfebf"
+    "digest": "951c37038198162c617d95351ca910c3af1ffc2efbd47c75fd6a476b83fe8b54"
   },
   "synthetic:dao-20": {
     "captureGroups": 283,
-    "digest": "7d167e0b69909eab5ced242e22b0a8cbaada3afdc18eeb0f4def626b4503e49f"
+    "digest": "4db6e55dd4020d9d78f857e737c4b16991795c2aa8f8544d0734c216236901ce"
   }
 }

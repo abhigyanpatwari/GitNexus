@@ -26,6 +26,7 @@ import { csharpParameterMode } from './nullable-heritage.js';
 import { csharpScalarType, renderCsharpHeritageType } from './heritage-type-shape.js';
 
 interface CsharpArityMetadata {
+  readonly parameterNames?: readonly string[];
   readonly declaredParameterTypes?: readonly string[];
   readonly parameterCount: number | undefined;
   readonly requiredParameterCount: number | undefined;
@@ -82,6 +83,7 @@ export function computeCsharpArityMetadata(fnNode: SyntaxNode): CsharpArityMetad
   const requiredParameterCount = hasVariadic ? undefined : total - optionalCount;
 
   return {
+    ...(isMethod && params.length > 0 && { parameterNames: params.map((p) => p.name) }),
     ...(declaredParameterTypes && { declaredParameterTypes }),
     parameterCount,
     requiredParameterCount,

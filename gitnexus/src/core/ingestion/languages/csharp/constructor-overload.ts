@@ -21,6 +21,7 @@ import { castArgument } from './constructor-casts.js';
 import { spanConversionPreference } from './constructor-collections.js';
 import { csharpArraySuffix, csharpParameterMode } from './heritage-type-shape.js';
 import { canonicalName } from './identifiers.js';
+import { csharpArityCompatibility } from './arity.js';
 
 export type { ConstructorTypeContext } from './constructor-conversions.js';
 
@@ -252,16 +253,52 @@ function better(
   );
 }
 
+function bestApplicable(
+  viable: readonly Candidate[],
+  args: readonly Argument[],
+  conversions: ConversionContext,
+) {
+  return viable.find(
+    (c) =>
+      c.match === 'applicable' &&
+      viable.every((other) => c === other || better(c, other, args, conversions)),
+  );
+}
+
+export function selectLiteralMethod(
+  candidates: readonly SymbolDefinition[],
+  call: ConstructorCallSite,
+  context: ConstructorTypeContext,
+): ReceiverMemberResolution {
+  const conversions = { ...context, scopes: call.scopes };
+  const args = callArguments(call, conversions);
+  const eligible = candidates.filter(
+    (def) => csharpArityCompatibility(def, call.site) !== 'incompatible',
+  );
+  const ids = eligible.map((def) => def.nodeId);
+  if (!eligible.length || args.some((arg) => arg.invalidReason))
+    return { kind: 'inapplicable', candidateIds: ids };
+  if (
+    args.some((arg) => arg.type.category === 'unknown') ||
+    eligible.some((def) => def.typeParameters?.length)
+  )
+    return { kind: 'unknown', candidateIds: ids };
+  const viable = eligible.flatMap((def) => applicability(def, args, conversions) ?? []);
+  const winner = bestApplicable(viable, args, conversions);
+  if (winner) return { kind: 'resolved', definition: winner.definition };
+  if (!viable.length) return { kind: 'inapplicable', candidateIds: ids };
+  return {
+    kind: viable.some((c) => c.match === 'unknown') ? 'unknown' : 'ambiguous',
+    candidateIds: viable.map((c) => c.definition.nodeId),
+  };
+}
+
 function selectApplicable(
   viable: readonly Candidate[],
   args: readonly Argument[],
   conversions: ConversionContext,
 ): ReceiverMemberResolution {
-  const winner = viable.find(
-    (c) =>
-      c.match === 'applicable' &&
-      viable.every((other) => c === other || better(c, other, args, conversions)),
-  );
+  const winner = bestApplicable(viable, args, conversions);
   if (winner) return { kind: 'resolved', definition: winner.definition };
   const definitions = viable.map((c) => c.definition);
   if (viable.some((c) => c.match === 'unknown'))

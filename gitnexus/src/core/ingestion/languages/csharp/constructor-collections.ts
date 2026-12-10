@@ -3,7 +3,10 @@ import type { Match, Operand } from './constructor-conversions.js';
 // Only these framework declarations participate in the modeled array, collection and span conversions.
 const array = 'System.Array';
 const span = 'System.Span`1';
-const readSpan = 'System.ReadOnlySpan`1';
+export const readSpan = 'System.ReadOnlySpan`1';
+
+// A literal denotes the framework type even when a source declaration shadows its spelling.
+export const utf8StringLiteral = 'utf8-string-literal';
 const legacy = 'System.Collections.';
 const enumerable = legacy + 'IEnumerable';
 const collection = legacy + 'ICollection';

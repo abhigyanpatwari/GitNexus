@@ -43,7 +43,7 @@ import {
   resolveCsharpImportTarget,
   type CsharpResolveContext,
 } from './index.js';
-import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
+import { prepareCsharpCallTypes, resolveUtf8FreeCall, resolveUtf8MemberCall } from './utf8-call.js';
 import { csharpIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
@@ -146,7 +146,10 @@ const csharpScopeResolver: ScopeResolver = {
   // declared in `namespace X` visible to other files declaring the
   // same namespace, without any `using` directive. See
   // `namespace-siblings.ts` for the implementation.
-  populateNamespaceSiblings: populateCsharpNamespaceSiblings,
+  populateNamespaceSiblings: prepareCsharpCallTypes,
+  resolveUnqualifiedCall: resolveUtf8FreeCall,
+  receiverMemberLookupCoversAllCalls: true,
+  resolveReceiverMember: resolveUtf8MemberCall,
 
   isBareConstructorCandidatePlausible: csharpIsGlobalNameFallbackPlausible,
 
