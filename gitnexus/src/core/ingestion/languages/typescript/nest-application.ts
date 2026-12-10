@@ -55,6 +55,8 @@ export type NestImport = { readonly source: string; readonly name: string };
 export interface NestFileScope {
   /** Runtime named imports by local name; `undefined` for a name bound twice or erased. */
   readonly imports: ReadonlyMap<string, NestImport | undefined>;
+  /** Runtime namespace imports (`import * as N`) by local name: the module specifier. */
+  readonly namespaces: ReadonlyMap<string, string | undefined>;
   /** The reference another pass can follow for a class name used at module level. */
   readonly classRef: (name: string) => NestBaseRef | undefined;
 }
@@ -77,6 +79,31 @@ const isExport = (
   const imported = scope.imports.get(identifier.text);
   return imported?.source === source && imported.name === name;
 };
+
+/**
+ * Whether `node` names the export `name` of `source` through a module-level
+ * binding: an identifier its named import binds, or `N.name` with `N` a
+ * namespace import of `source`.
+ */
+function namesExport(
+  scope: NestFileScope,
+  node: Node | null | undefined,
+  source: string,
+  name: string,
+  atModule: (identifier: Node) => boolean,
+): boolean {
+  if (node?.type === 'identifier') return atModule(node) && isExport(scope, node, source, name);
+  if (node?.type !== 'member_expression') return false;
+  const namespace = node.childForFieldName('object');
+  const property = node.childForFieldName('property');
+  return (
+    namespace?.type === 'identifier' &&
+    atModule(namespace) &&
+    scope.namespaces.get(namespace.text) === source &&
+    property?.type === 'property_identifier' &&
+    canonicalTypeScriptName(property.text) === name
+  );
+}
 
 /** The named children of a node that are not comments. */
 const parts = (node: Node): Node[] => node.namedChildren.filter((c) => c.type !== 'comment');
@@ -314,9 +341,7 @@ function literalVersioning(
   const receiver = type.childForFieldName('object');
   const member = type.childForFieldName('property');
   if (
-    !receiver ||
-    !atModule(receiver) ||
-    !isExport(scope, receiver, NEST_COMMON, 'VersioningType') ||
+    !namesExport(scope, receiver, NEST_COMMON, 'VersioningType', atModule) ||
     member?.type !== 'property_identifier'
   )
     return undefined;
@@ -327,9 +352,7 @@ function literalVersioning(
   if (prefix === null) return undefined;
   const fallback = options.get('defaultVersion');
   const isNeutral = (node: Node) =>
-    node.type === 'identifier' &&
-    atModule(node) &&
-    isExport(scope, node, NEST_COMMON, 'VERSION_NEUTRAL');
+    namesExport(scope, node, NEST_COMMON, 'VERSION_NEUTRAL', atModule);
   return {
     prefix,
     ...(fallback === undefined ? {} : { defaultVersions: literalVersions(fallback, isNeutral) }),

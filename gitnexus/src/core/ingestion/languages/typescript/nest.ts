@@ -202,6 +202,9 @@ const DECORATOR_IMPORT_HINT = new RegExp(
   String.raw`\\|\b(?:Controller|Version|VERSION_NEUTRAL|${METHOD_DECORATOR_PATTERN})\b`,
 );
 
+/** `import * as N from …`, whose `N.Version` and `N.VERSION_NEUTRAL` are read. */
+const NAMESPACE_IMPORT_HINT = /\*\s*as\b/;
+
 /** `@nestjs/common` exports read for URI versioning, besides the route decorators. */
 const VERSION_EXPORTS: ReadonlySet<string> = new Set(['Version', 'VERSION_NEUTRAL']);
 
@@ -210,14 +213,27 @@ interface DecoratorImports {
   names: Map<string, string | null>;
   /** Local names of a `Version` from another module, which may re-export Nest's. */
   otherVersions: Set<string>;
+  /** Local names of runtime namespace imports of `@nestjs/common` (`import * as N`). */
+  namespaces: Set<string>;
   hasController: boolean;
   hasMethod: boolean;
 }
 
 const decoratorImportsByTree = new WeakMap<Parser.Tree, DecoratorImports>();
 
+/** The bindings URI versioning reads: a `Version` of another module, a namespace of Nest's. */
+function recordVersionBinding(
+  imports: DecoratorImports,
+  local: string,
+  binding: { name: string; nest: boolean; runtimeNest: boolean; namespace: boolean },
+): void {
+  if (!binding.nest && binding.name === 'Version') imports.otherVersions.add(local);
+  if (binding.runtimeNest && binding.namespace) imports.namespaces.add(local);
+}
+
 function collectDecoratorImports(statement: Parser.SyntaxNode, imports: DecoratorImports) {
-  if (!DECORATOR_IMPORT_HINT.test(statement.text)) return;
+  if (!DECORATOR_IMPORT_HINT.test(statement.text) && !NAMESPACE_IMPORT_HINT.test(statement.text))
+    return;
   const target = statement.childForFieldName('source');
   const nest = target !== null && plainString(target) === '@nestjs/common';
   for (const capture of splitImportStatement(statement)) {
@@ -232,7 +248,12 @@ function collectDecoratorImports(statement: Parser.SyntaxNode, imports: Decorato
     const version = runtimeNest && VERSION_EXPORTS.has(name);
     const local = canonicalTypeScriptName(entry.localName);
     imports.names.set(local, controller || method || version ? name : null);
-    if (!nest && name === 'Version') imports.otherVersions.add(local);
+    recordVersionBinding(imports, local, {
+      name,
+      nest,
+      runtimeNest,
+      namespace: entry.kind === 'namespace',
+    });
     imports.hasController ||= controller;
     imports.hasMethod ||= method;
   }
@@ -249,6 +270,7 @@ function decoratorImports(tree: Parser.Tree, filePath: string, source: string) {
     ownsValue: decoratorOwner(tree, filePath, source),
     names: new Map(),
     otherVersions: new Set(),
+    namespaces: new Set(),
     hasController: false,
     hasMethod: false,
   };
@@ -401,8 +423,21 @@ function controllerOptions(node: Parser.SyntaxNode): ReadonlyMap<string, Parser.
   return values;
 }
 
+/** Whether `node` is `N.name` with `N` a namespace import of `@nestjs/common`. */
+function isNestNamespaceMember(node: Parser.SyntaxNode | null, name: string): boolean {
+  if (node?.type !== 'member_expression') return false;
+  const namespace = node.childForFieldName('object');
+  const property = node.childForFieldName('property');
+  if (namespace?.type !== 'identifier' || property?.type !== 'property_identifier') return false;
+  const local = canonicalTypeScriptName(namespace.text);
+  const bindings = decoratorImportsByTree.get(node.tree);
+  if (!bindings?.namespaces.has(local)) return false;
+  return canonicalTypeScriptName(property.text) === name && bindings.ownsValue(namespace, local);
+}
+
 /** Whether a value is Nest's `VERSION_NEUTRAL`, imported from `@nestjs/common`. */
 function isVersionNeutral(node: Parser.SyntaxNode): boolean {
+  if (isNestNamespaceMember(node, 'VERSION_NEUTRAL')) return true;
   if (node.type !== 'identifier') return false;
   const local = canonicalTypeScriptName(node.text);
   const bindings = decoratorImportsByTree.get(node.tree);
@@ -425,6 +460,7 @@ function controllerVersions(decorator: Parser.SyntaxNode): NestVersions | undefi
 /** Whether a decorator call is `@Version()` imported from `@nestjs/common`, under any alias. */
 function isNestVersion(call: Parser.SyntaxNode): boolean {
   const callee = call.childForFieldName('function');
+  if (isNestNamespaceMember(callee, 'Version')) return true;
   if (callee?.type !== 'identifier') return false;
   const local = canonicalTypeScriptName(callee.text);
   const bindings = decoratorImportsByTree.get(call.tree);
@@ -687,9 +723,14 @@ function lazyFileScope(
   let classImports: ClassImports | undefined;
   const byName = () => (classIndex ??= indexClassesByName(root));
   const imports = () => (classImports ??= importedClasses(parsedImports));
+  let namespaceImports: ReadonlyMap<string, string | undefined> | undefined;
   const scope: NestFileScope = {
     get imports() {
       return imports();
+    },
+    get namespaces() {
+      namespaceImports ??= importedNamespaces(parsedImports);
+      return namespaceImports;
     },
     classRef: (name) => classRef(name, byName(), imports()),
   };
@@ -1099,6 +1140,21 @@ function importedClasses(parsedImports: readonly ParsedImport[]): ClassImports {
     bindings.set(parsed.localName, base);
   }
   return bindings;
+}
+
+/** Runtime namespace imports (`import * as N from 'm'`) by local name; `undefined` if bound twice. */
+function importedNamespaces(
+  parsedImports: readonly ParsedImport[],
+): ReadonlyMap<string, string | undefined> {
+  const namespaces = new Map<string, string | undefined>();
+  for (const parsed of parsedImports) {
+    if (parsed.kind !== 'namespace' || parsed.exportsOnly || parsed.typeOnly) continue;
+    namespaces.set(
+      parsed.localName,
+      namespaces.has(parsed.localName) ? undefined : parsed.targetRaw,
+    );
+  }
+  return namespaces;
 }
 
 /**

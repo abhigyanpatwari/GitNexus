@@ -1636,6 +1636,28 @@ describe('NestJS URI versioning', () => {
     ).toEqual(['GET /api/pl/x']);
   });
 
+  it('reads Version, VERSION_NEUTRAL and VersioningType through a namespace import', () => {
+    const sources = versioned(
+      '',
+      `import { Controller, Get } from '@nestjs/common';
+       import * as common from '@nestjs/common';
+       @Controller({ path: 'ns', version: common.VERSION_NEUTRAL })
+       export class NsController { @common.Version('5') @Get('x') x() {} @Get('y') y() {} }
+       @Controller('nd')
+       export class NdController { @Get('x') x() {} }`,
+      'NsController, NdController',
+    );
+    sources['main.ts'] = application(
+      `app.setGlobalPrefix('api');
+       app.enableVersioning({
+         type: common.VersioningType.URI,
+         defaultVersion: common.VERSION_NEUTRAL,
+       });`,
+      `import * as common from '@nestjs/common';`,
+    );
+    expect(served(sources)).toEqual(['GET /api/nd/x', 'GET /api/ns/y', 'GET /api/v5/ns/x']);
+  });
+
   it('reads versioning enabled before the prefix as after it', () => {
     expect(
       served(
@@ -2010,6 +2032,16 @@ describe('NestJS URI versioning', () => {
       expect(served(sources)).toEqual(['GET /cats/x']);
     });
 
+    it('for a versioning type of another namespace', () => {
+      const sources = versioned('', CATS_V1, 'CatsController');
+      sources['main.ts'] = application(
+        `app.setGlobalPrefix('api');
+         app.enableVersioning({ type: other.VersioningType.URI });`,
+        `import * as other from './other';`,
+      );
+      expect(served(sources)).toEqual(['GET /cats/x']);
+    });
+
     it('for a versioning type the file declares itself', () => {
       const sources = versioned(`app.setGlobalPrefix('api');`, CATS_V1, 'CatsController');
       sources['main.ts'] = bootstrap(
@@ -2041,18 +2073,14 @@ describe('NestJS URI versioning', () => {
       ],
       // Either may re-export Nest's decorator.
       ['a Version of another module', `@Other('5') @Get('a') a() {}`, ['GET /cats/a']],
-      [
-        'a Version reached through a namespace',
-        `@common.Version('5') @Get('a') a() {}`,
-        ['GET /cats/a'],
-      ],
+      ['a Version of another namespace', `@other.Version('5') @Get('a') a() {}`, ['GET /cats/a']],
     ])('for %s, and only for that route', (_label, handler, kept) => {
       expect(
         served(
           versioned(
             `app.setGlobalPrefix('api'); app.enableVersioning();`,
             `import { Controller, Get, Version } from '@nestjs/common';
-             import * as common from '@nestjs/common';
+             import * as other from './other';
              import { VERSION_NEUTRAL, Version as Other } from './other';
              const V2 = '2';
              @Controller({ path: 'cats', version: '1' })
