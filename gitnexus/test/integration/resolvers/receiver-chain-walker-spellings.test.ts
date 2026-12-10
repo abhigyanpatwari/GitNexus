@@ -172,6 +172,37 @@ function markerRow(source: string, owners: readonly string[], drops: readonly st
   };
 }
 
+/**
+ * Fixture whose functions each shadow, or rebind, a collection parameter. swiftc
+ * 6.4 runs `Item.marker` in every `marker` function except `asCastOther`
+ * (`Guest.marker`) and `loopCall` / `loopOther` (a `Guest` array, no readable
+ * type here), and `Address.save` in the `save` functions.
+ */
+const OPTIONAL_SHADOWS = fs.readFileSync(
+  new URL('../../fixtures/lang-resolution/swift-optional-shadows/main.swift', import.meta.url),
+  'utf8',
+);
+const ITEM_MARKER = 'Function:main.swift:Item.marker#0';
+const GUEST_MARKER = 'Function:main.swift:Guest.marker#0';
+const ADDRESS_SAVE = 'Function:main.swift:Address.save#0';
+
+/** `file:line` of `func <name>(` in the fixture, computed so no line is counted by hand. */
+function shadowLine(name: string): string {
+  const index = OPTIONAL_SHADOWS.split('\n').findIndex((line) => line.startsWith(`func ${name}(`));
+  if (index < 0) throw new Error(`fixture has no function ${name}`);
+  return `main.swift:${index + 1}`;
+}
+
+function optionalShadowRow(source: string, member: string, target?: string, drop?: string): Row {
+  return {
+    language: 'swift',
+    source,
+    member,
+    targets: target ? [target] : [],
+    drops: drop ? [drop] : [],
+  };
+}
+
 const CASES: readonly LanguageCase[] = [
   {
     language: SupportedLanguages.CSharp,
@@ -980,11 +1011,51 @@ func ifLetTypedGenericIndex(_ l: Array<User>?, _ o: [Address]?) {
       },
       {
         language: 'swift',
+        // `if let l: [Address] = o`: the written type is the binding's type, so
+        // `l[0]` is an `Address` (swiftc 6.4 runs `Address.save`).
         source: 'ifLetTypedGenericIndex',
         member: 'save',
-        targets: [],
-        drops: ['main.swift:243'],
+        targets: ['Function:models.swift:Address.save#0'],
+        drops: [],
       },
+    ],
+  },
+  {
+    language: SupportedLanguages.Swift,
+    files: { 'main.swift': OPTIONAL_SHADOWS },
+    rows: [
+      // A same-name optional binding unwraps the parameter: each `items` is the
+      // array, so `items[0]` is an `Item`.
+      ...[
+        'ifLetSame',
+        'ifLetShort',
+        'guardLet',
+        'guardShort',
+        'ifVar',
+        'guardVar',
+        'whileLet',
+        'caseLet',
+        'asCast',
+        'genericOptional',
+        'genericOptionalShort',
+        'genericOptionalGuard',
+        'genericArrayOptional',
+        'qualifiedOptional',
+        'implicitlyUnwrapped',
+        'loopSame',
+      ].map((source) => optionalShadowRow(source, 'marker', ITEM_MARKER)),
+      // `items as? [Guest]` and a loop over another collection are not the
+      // parameter's type.
+      optionalShadowRow('asCastOther', 'marker', GUEST_MARKER),
+      // swiftc binds a `Guest` array here; its type is not readable, so the
+      // name is unknown and the call is a recorded drop, never `Item.marker`.
+      ...['loopCall', 'loopOther'].map((source) =>
+        optionalShadowRow(source, 'marker', undefined, shadowLine(source)),
+      ),
+      // A written `: Type` on the condition binding is the binding's type.
+      ...['typed', 'typedGuard', 'typedVar', 'typedWhile', 'typedParam'].map((source) =>
+        optionalShadowRow(source, 'save', ADDRESS_SAVE),
+      ),
     ],
   },
   {

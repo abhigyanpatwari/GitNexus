@@ -367,3 +367,85 @@ func missingElement(_ xs: Array<Item?>) { xs[0].marker() }
     ]);
   });
 });
+
+describe('a lexical binding that reuses a collection parameter name', () => {
+  // The pattern binding the lexical region gives `items`: its type, and the
+  // spelling the written type keeps (undefined when there is none).
+  const patternOf = (parameter: string, body: string) => {
+    const matches = emitSwiftScopeCaptures(
+      `func f(_ items: ${parameter}, _ other: [Guest]?, _ any: Any) { ${body} }`,
+      'lexical.swift',
+    ).filter(
+      (m) => m['@type-binding.pattern'] !== undefined && m['@type-binding.name']?.text === 'items',
+    );
+    return matches.map((m) => [
+      m['@type-binding.type']?.text,
+      m['@type-binding.declared-spelling']?.text,
+    ]);
+  };
+
+  // swiftc 6.4: inside each block `items` is the payload, never the Optional.
+  const unwrapForms = [
+    'if let items = items { use(items) }',
+    'if let items { use(items) }',
+    'guard let items = items else { return }; use(items)',
+    'guard let items else { return }; use(items)',
+    'if var items = items { use(items) }',
+    'guard var items = items else { return }; use(items)',
+    'while let items = items { use(items) }',
+    'if case let items? = items { use(items) }',
+  ];
+
+  it.each([
+    ['[Item]?', '[Item]', undefined],
+    ['[Item]!', '[Item]', undefined],
+    ['Array<Item>?', 'Array', 'Array<Item>'],
+    ['Optional<Array<Item>>', 'Array', 'Array<Item>'],
+    ['Swift.Optional<Swift.Array<Item>>', 'Swift', 'Swift.Array<Item>'],
+  ])('unwraps %s to its collection in every optional-binding form', (parameter, type, spelling) => {
+    for (const body of unwrapForms) {
+      expect(patternOf(parameter, body), `${parameter}: ${body}`).toEqual([[type, spelling]]);
+    }
+  });
+
+  it.each([
+    ['if let items = items as? [Item] { use(items) }', '[Item]'],
+    ['if let items = any as? [Guest] { use(items) }', '[Guest]'],
+    ['if let items = other { use(items) }', '[Guest]'],
+    ['if case .some(let items) = other { use(items) }', '[Guest]'],
+    ['switch other { case .some(let items): use(items); default: break }', '[Guest]'],
+    ['if case .some(let items) = unknown() { use(items) }', '?'],
+    ['if let items: [Guest] = other { use(items) }', '[Guest]'],
+    ['guard var items: [Guest] = other else { return }; use(items)', '[Guest]'],
+    ['while let items: [Guest] = other { use(items) }', '[Guest]'],
+  ])('%s binds items to %s', (body, type) => {
+    expect(patternOf('[Item]?', body).map(([bound]) => bound)).toEqual([type]);
+  });
+
+  // A bare loop variable is typed by what it iterates: only `for items in items` is
+  // the parameter's own element.
+  it.each([
+    ['for items in items { use(items) }', 'Item'],
+    ['for items in other { use(items) }', '?'],
+    ['for items in makeGroups() { use(items) }', '?'],
+  ])('%s binds items to %s', (body, type) => {
+    expect(patternOf('[Item]', body).map(([bound]) => bound)).toEqual([type]);
+  });
+
+  // The written type of every parameter shape is read from the parameter's own
+  // type child, so a binding that copies it keeps the whole type, `!` included.
+  it.each([
+    ['_ items: [Item]?', '[Item]'],
+    ['with items: [Item]?', '[Item]'],
+    ['_ items: [Item]? = nil', '[Item]'],
+    ['_ items: inout [Item]?', '[Item]'],
+    ['_ items: [Item]!', '[Item]'],
+    ['_ items: Optional<Array<Item>>', 'Array'],
+  ])('func f(%s) types `if case let items? = items` as %s', (parameter, type) => {
+    const matches = emitSwiftScopeCaptures(
+      `func f(${parameter}) { if case let items? = items { use(items) } }`,
+      'parameter-shapes.swift',
+    ).filter((m) => m['@type-binding.pattern'] !== undefined);
+    expect(matches.map((m) => m['@type-binding.type']?.text)).toEqual([type]);
+  });
+});

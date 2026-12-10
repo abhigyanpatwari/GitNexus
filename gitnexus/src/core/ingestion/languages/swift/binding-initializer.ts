@@ -28,10 +28,15 @@ function parameterBinding(
 ): Binding | undefined {
   const match = parameters.find((p) => p.childForFieldName('name')?.text === name);
   if (!match) return undefined;
+  // The grammar gives the identifier and the written type the same field `name`; the
+  // type is the second. An implicitly unwrapped `T!` is the type node plus a `!` token.
   const annotation = match.childrenForFieldName('name')[1];
   const type = written(annotation);
   if (type && match.children.some((c) => c.type === '...')) {
     return { type: { text: `[${type.text}]` }, scope };
+  }
+  if (type && match.children.some((c) => c.type === '!')) {
+    return { type: { text: `${type.text}!` }, scope };
   }
   return { type, scope };
 }
@@ -58,12 +63,29 @@ function precedingLocal(node: SyntaxNode, name: string): Binding | undefined {
 
 const UNTYPED_BINDERS = new Set(['for_statement', 'switch_entry', 'catch_block']);
 
-/** A loop variable, case pattern or catch pattern hides an outer `name` inside its body
- * but has no written type here, so the lookup stops with an untyped binding. */
+/** The element type of `for name in name`: the parameter's own elements, when it has a
+ * written bracket-array type. Any other loop is typed by what it iterates, which is
+ * not read here. */
+function loopElementType(loop: SyntaxNode, name: string): WrittenType | undefined {
+  if (loop.type !== 'for_statement') return undefined;
+  const item = loop.childForFieldName('item');
+  const sequence = loop.childForFieldName('collection');
+  const bare =
+    item?.childForFieldName('bound_identifier')?.text === name && item.namedChildCount === 1;
+  if (!bare || sequence?.type !== 'simple_identifier' || sequence.text !== name) return undefined;
+  const array = swiftArraySpelling(swiftInitializerType(sequence)?.text ?? '');
+  return array && !array.arrayHead && !array.optional ? { text: array.element } : undefined;
+}
+
+/** A loop variable, case pattern or catch pattern hides an outer `name` inside its body.
+ * A loop over a written array types it by the element; the others have no written type
+ * here, so the lookup stops with an untyped binding. */
 function untypedBinding(node: SyntaxNode, name: string): Binding | undefined {
   const parent = node.parent;
   if (node.type !== 'statements' || !parent || !UNTYPED_BINDERS.has(parent.type)) return undefined;
-  return headerBinds(parent, name) ? { scope: parent } : undefined;
+  return headerBinds(parent, name)
+    ? { type: loopElementType(parent, name), scope: parent }
+    : undefined;
 }
 
 /** A later condition of an `if let` / `while let`, or its successful arm. */
@@ -145,6 +167,16 @@ function memberType(value: SyntaxNode): WrittenType | undefined {
   return undefined;
 }
 
+/** `e as T` and `e as! T` have type `T`; `e as? T` has type `T?`. */
+function castType(value: SyntaxNode): WrittenType | undefined {
+  const target = value.childForFieldName('name');
+  if (!target) return undefined;
+  const conditional = value.children.some((c) => c.type === 'as_operator' && c.text === 'as?');
+  return conditional && !swiftOptionalSpelling(target.text)
+    ? { text: `${target.text}?` }
+    : written(target);
+}
+
 export function swiftInitializerType(value: SyntaxNode | null): WrittenType | undefined {
   if (!value) return undefined;
   switch (value.type) {
@@ -159,6 +191,8 @@ export function swiftInitializerType(value: SyntaxNode | null): WrittenType | un
       const element = elements[0];
       return element && elements.every((e) => e === element) ? { text: `[${element}]` } : undefined;
     }
+    case 'as_expression':
+      return castType(value);
     case 'postfix_expression': {
       if (value.childForFieldName('operation')?.type !== 'bang') return undefined;
       const wrapped = swiftOptionalSpelling(
@@ -174,28 +208,32 @@ export function swiftInitializerType(value: SyntaxNode | null): WrittenType | un
 /** The initializer of `if let x = e`, `guard var x = e`, `while let x = e` and
  * `if case let x? = e`, and whether the binding removes one optional layer (a plain
  * `if case let x = e` keeps it). The condition list is flat, so `x` is followed by an
- * optional `?`, then `=` and the initializer. The shorthand `if let x` reads the `x`
- * it unwraps. */
+ * optional `: Type` annotation, an optional `?`, then `=` and the initializer. The
+ * shorthand `if let x` reads the `x` it unwraps. */
 export function conditionInitializer(
   bound: SyntaxNode,
-): { value: SyntaxNode; unwrap: boolean } | undefined {
+): { value: SyntaxNode; unwrap: boolean; annotation?: SyntaxNode } | undefined {
   const pattern = bound.previousSibling;
   if (!bound.parent || !CONDITION_BINDING_NODE_TYPES.has(bound.parent.type)) return undefined;
   if (pattern?.type !== 'value_binding_pattern') return undefined;
-  const optionalPattern = bound.nextSibling?.type === '?';
-  const assign = optionalPattern ? bound.nextSibling?.nextSibling : bound.nextSibling;
+  const annotation = bound.nextSibling?.type === 'type_annotation' ? bound.nextSibling : undefined;
+  const after = annotation ? annotation.nextSibling : bound.nextSibling;
+  const optionalPattern = after?.type === '?';
+  const assign = optionalPattern ? after?.nextSibling : after;
   const isCase = pattern.previousSibling?.type === 'case';
   if (assign?.type === '=' && assign.nextSibling) {
-    return { value: assign.nextSibling, unwrap: optionalPattern || !isCase };
+    return { value: assign.nextSibling, unwrap: optionalPattern || !isCase, annotation };
   }
   const shorthand = !isCase && [',', '{', 'else'].includes(assign?.type ?? '');
   return shorthand ? { value: bound, unwrap: true } : undefined;
 }
 
 /** The type a condition binder gives its name: the written type of its initializer
- * with one optional layer removed when the pattern unwraps. */
+ * with one optional layer removed when the pattern unwraps. A written `: Type` is the
+ * type of the binding itself. */
 export function conditionBindingType(bound: SyntaxNode): WrittenType | undefined {
   const initializer = conditionInitializer(bound);
+  if (initializer?.annotation) return written(initializer.annotation.firstNamedChild);
   const type = swiftInitializerType(initializer?.value ?? null);
   if (!initializer || !type) return undefined;
   if (!initializer.unwrap) return type;
