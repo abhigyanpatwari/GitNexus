@@ -255,6 +255,16 @@ passes a route's URL to a callee not proven to be a wrapper is counted on the
 Route as `unverifiedConsumers` (proven consumers and the route's own file
 excluded), and `api_impact` then reports its consumer count as a lower bound.
 
+A request URL that opens with a base constant (`${API_BASE}/users`) is matched
+under the path the constant holds (`/api/users`) as well as written, where the
+leading `${…}` is read as an origin. The path is read per file in
+`route-extractors/fetch-url-base.ts`; an imported base is resolved through the
+same export walk as a wrapper. Both readings are kept because a proxy may drop
+the prefix; a base that holds no path leaves only the URL as written. The edge
+drawn under the base adds `|base:<name>=<path>` to its reason: the route's path
+is then not the path the request is written with, and the group extractor finds
+a direct request by that name to give the contract its method and its function.
+
 A `FETCHES` edge is file-level. Its reason also names the callables whose spans
 contain the request sites (`|via:<id>`, under the same containment rule as the
 R3-6 sink set). `api_impact` follows their `CALLS` edges one level up and lists

@@ -45,6 +45,8 @@ export interface HttpDetection {
    * not set it falls back to file-level boundary resolution downstream.
    */
   line?: number;
+  /** Request's 1-based line and 0-based column, shared with the graph capture. */
+  requestSite?: string;
   /**
    * When the handler is an IMPORTED symbol, the import resolved to its declared
    * (exported) `name` and the `module` specifier it came from. The extractor
