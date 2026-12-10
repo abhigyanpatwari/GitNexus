@@ -22,13 +22,22 @@ function hasUtf8Argument(site: ReferenceSite): boolean {
   return site.argumentTypes?.includes(utf8StringLiteral) === true;
 }
 
+function needsLiteralBinding(site: ReferenceSite): boolean {
+  if (hasUtf8Argument(site)) return true;
+  return (
+    (site.callForm === 'free' || site.callForm === 'member') &&
+    site.argumentDetails?.some((arg) => arg.name) === true &&
+    site.argumentTypes?.every((type) => type.length > 0) === true
+  );
+}
+
 export const prepareCsharpCallTypes: NonNullable<ScopeResolver['populateNamespaceSiblings']> = (
   files,
   indexes,
   inputs,
 ) => {
   populateCsharpNamespaceSiblings(files, indexes, inputs);
-  if (files.some((file) => file.referenceSites.some(hasUtf8Argument)))
+  if (files.some((file) => file.referenceSites.some(needsLiteralBinding)))
     namesByIndex.set(
       indexes,
       constructorNamesFor(files, inputs.resolutionConfig as CsharpResolutionConfig | undefined),
@@ -39,7 +48,7 @@ export const resolveUtf8FreeCall: NonNullable<ScopeResolver['resolveUnqualifiedC
   site,
   scopes,
 ) => {
-  if (!hasUtf8Argument(site)) return undefined;
+  if (!needsLiteralBinding(site)) return undefined;
   const owner = findEnclosingClassDef(site.inScope, scopes);
   const owners = new Set(owner && [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)]);
   const caller = scopes.scopeTree
@@ -81,20 +90,12 @@ function receiverSide(
 }
 
 function checkReceiver(
-  result: ReceiverMemberResolution,
-  site: ReferenceSite,
-  scopes: ScopeResolutionIndexes,
+  def: SymbolDefinition,
+  side: ReturnType<typeof receiverSide>,
   exclude?: (def: SymbolDefinition) => boolean,
-): ReceiverMemberResolution {
-  if (result.kind !== 'resolved') return result;
-  const def = result.definition;
-  const candidateIds = [def.nodeId];
-  const side = receiverSide(site, scopes);
-  if (!side) return { kind: 'unknown', candidateIds };
+): boolean {
   const isStatic = def.valueNamespaceRestrictions?.includes('static') === true;
-  if (exclude?.(def) || isStatic !== (side === 'type'))
-    return { kind: 'inapplicable', candidateIds };
-  return result;
+  return !exclude?.(def) && (!side || isStatic === (side === 'type'));
 }
 
 export const resolveUtf8MemberCall: NonNullable<ScopeResolver['resolveReceiverMember']> = (
@@ -105,17 +106,21 @@ export const resolveUtf8MemberCall: NonNullable<ScopeResolver['resolveReceiverMe
   model,
   exclude,
 ) => {
-  if (!hasUtf8Argument(site)) return undefined;
+  if (!needsLiteralBinding(site)) return undefined;
   const names = namesByIndex.get(scopes);
   if (!names) return undefined;
   const chain = [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)];
   let result: ReceiverMemberResolution = { kind: 'inapplicable', candidateIds: [] };
+  const side = receiverSide(site, scopes);
   for (const id of new Set(chain)) {
     if (id !== owner.nodeId && scopes.defs.get(id)?.type === 'Interface') continue;
     const methods = model.methods.lookupAllByOwner(id, name);
     if (!methods.length) continue;
-    result = names.literalMethod(methods, site, scopes);
-    if (result.kind !== 'inapplicable') return checkReceiver(result, site, scopes, exclude);
+    const eligible = methods.filter((method) => checkReceiver(method, side, exclude));
+    result = names.literalMethod(eligible, site, scopes);
+    if (result.kind === 'resolved' && !side)
+      return { kind: 'unknown', candidateIds: [result.definition.nodeId] };
+    if (result.kind !== 'inapplicable') return result;
   }
   return result;
 };

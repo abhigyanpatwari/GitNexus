@@ -330,6 +330,24 @@ function implicitOperators(
   return operators;
 }
 
+/** In an operator declared by Box<T>, Box<T> is the constructed owner
+ * participating in this conversion. Keep its actual argument identity. */
+function operatorOperand(
+  spelling: string,
+  operand: Operand,
+  op: SymbolDefinition,
+  context: ConversionContext,
+): Operand {
+  const part = operand.closedBases && operand.parts?.find((def) => def.nodeId === op.ownerId);
+  const parameters = part?.typeParameters;
+  if (part && parameters?.length) {
+    const name = part.qualifiedName?.split('.').at(-1);
+    const self = name + '<' + parameters.map((p) => p.name).join(',') + '>';
+    if (spelling.replace(/\s+/gu, '') === self) return operand;
+  }
+  return constructorOperand(spelling, context, op);
+}
+
 function operatorMatch(
   from: Operand,
   to: Operand,
@@ -339,8 +357,8 @@ function operatorMatch(
 ): Match {
   const input = (op.declaredParameterTypes ?? op.parameterTypes)?.[0];
   if (!input || !op.returnType) return 'unknown';
-  const parameter = constructorOperand(input, context, op);
-  const result = constructorOperand(op.returnType, context, op);
+  const parameter = operatorOperand(input, from, op, context);
+  const result = operatorOperand(op.returnType, to, op, context);
   const before = standardConversion(from, parameter, context, constant);
   const after = standardConversion(result, to, context);
   if (before === 'inapplicable' || after === 'inapplicable') return 'inapplicable';
@@ -359,6 +377,8 @@ export function implicitConversion(
   const target = to.underlying ?? to;
   if (!source.parts && !target.parts) return 'inapplicable';
   const owners = new Set([
+    ...(source.parts ?? []).map((part) => part.nodeId),
+    ...(target.parts ?? []).map((part) => part.nodeId),
     ...sourceAncestors(source, context),
     ...sourceAncestors(target, context),
   ]);

@@ -7,6 +7,8 @@ describe('UTF-8 method calls through static imports', () => {
 public static class Library {
     public static string Pick(System.ReadOnlySpan<byte> xs) => "imported byte";
     public static string Pick(string text) => "string";
+    public static string Direct(System.ReadOnlySpan<byte> xs) => "direct";
+    public static string Direct<T>(string text) => "generic";
     public static int Tie(System.ReadOnlySpan<byte> xs, short x, long y) => 1;
     public static int Tie(System.ReadOnlySpan<byte> xs, long x, short y) => 2;
 }
@@ -14,9 +16,21 @@ public class Instance {
     public string Pick(System.ReadOnlySpan<byte> xs) => "instance byte";
     public string Pick(string xs) => "string";
 }
+public class Sided {
+    public string Pick(System.ReadOnlySpan<byte> xs) => "instance";
+    public static string Pick(System.ReadOnlySpan<byte> xs, int tag = 0) => "static";
+    public static string Other(System.ReadOnlySpan<byte> xs) => "static";
+    public string Other(System.ReadOnlySpan<byte> xs, int tag = 0) => "instance";
+    public string Named(string label, int count) => label;
+    public string Named(int count, string suffix) => suffix;
+}
 public class Consumer {
     public string Imported() => Pick("s"u8);
     public string Parameter(Instance value) => value.Pick("s"u8);
+    public string DirectImport() => Direct("s"u8);
+    public string StaticSide() => Sided.Pick("x"u8);
+    public string InstanceSide(Sided value) => value.Other("x"u8);
+    public string Reordered(Sided value) => value.Named(count: 1, label: "a");
     public int Ambiguous() => Tie("s"u8, 1, 1);
 }`,
     'Local.cs': `using static Library;
@@ -45,6 +59,13 @@ namespace Sibling {
       'Method:Extra.cs:Consumer.Parameter#1',
       'Method:Extra.cs:Instance.Pick#1~System.ReadOnlySpan<byte>',
     ],
+    [
+      'Method:Extra.cs:Consumer.DirectImport#0',
+      'Method:Extra.cs:Library.Direct#1~System.ReadOnlySpan<byte>',
+    ],
+    ['Method:Extra.cs:Consumer.StaticSide#0', 'Method:Extra.cs:Sided.Pick#2'],
+    ['Method:Extra.cs:Consumer.InstanceSide#1', 'Method:Extra.cs:Sided.Other#2'],
+    ['Method:Extra.cs:Consumer.Reordered#1', 'Method:Extra.cs:Sided.Named#2~string,int'],
     ['Method:Scoped.cs:Yes.Check#0', 'Method:Scoped.cs:Shelf.Read#1'],
   ])('links %s to the visible byte-span method', (caller, target) => {
     expect(calls.targetsOf(caller)).toEqual([target]);

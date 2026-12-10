@@ -169,6 +169,24 @@ function hasRequiredMember(owner: SyntaxNode): boolean {
   );
 }
 
+function captureEnumMembers(grouped: Record<string, Capture>, owner: SyntaxNode): void {
+  const baseList = owner.namedChildren.find((child) => child.type === 'base_list');
+  const base = baseList?.namedChildren.find((child) => child.type === 'predefined_type');
+  const underlying = baseList ? base?.text : 'int';
+  if (!owner.hasError && underlying && /^(?:s?byte|u?(?:short|int|long))$/u.test(underlying)) {
+    const tag = '@declaration.field-type';
+    grouped[tag] = syntheticCapture(tag, base ?? owner, underlying);
+  }
+  const names = owner
+    .childForFieldName('body')
+    ?.namedChildren.filter((member) => member.type === 'enum_member_declaration')
+    .map((member) => canonicalName(member.childForFieldName('name')?.text ?? ''));
+  if (names) {
+    const tag = '@declaration.enum-members';
+    grouped[tag] = syntheticCapture(tag, owner, JSON.stringify(names));
+  }
+}
+
 /** Keep the declaration facts needed at a construction site across worker/cache boundaries. */
 function captureConstructionModifiers(
   grouped: Record<string, Capture>,
@@ -179,23 +197,7 @@ function captureConstructionModifiers(
     .filter((child) => child.type === 'modifier' && constructionModifiers.has(child.text))
     .map((child) => child.text);
   if (hasRequiredMember(owner)) modifiers.push('required members');
-  if (owner.type === 'enum_declaration') {
-    const baseList = owner.namedChildren.find((child) => child.type === 'base_list');
-    const base = baseList?.namedChildren.find((child) => child.type === 'predefined_type');
-    const underlying = baseList ? base?.text : 'int';
-    if (!owner.hasError && underlying && /^(?:s?byte|u?(?:short|int|long))$/u.test(underlying)) {
-      const tag = '@declaration.field-type';
-      grouped[tag] = syntheticCapture(tag, base ?? owner, underlying);
-    }
-    const names = owner
-      .childForFieldName('body')
-      ?.namedChildren.filter((member) => member.type === 'enum_member_declaration')
-      .map((member) => canonicalName(member.childForFieldName('name')?.text ?? ''));
-    if (names) {
-      const tag = '@declaration.enum-members';
-      grouped[tag] = syntheticCapture(tag, owner, JSON.stringify(names));
-    }
-  }
+  if (owner.type === 'enum_declaration') captureEnumMembers(grouped, owner);
   if (owner.type === 'conversion_operator_declaration') {
     const operation = owner.children.find(
       (child) => child.type === 'implicit' || child.type === 'explicit',
@@ -595,7 +597,9 @@ function captureCallArguments(
   construction = true,
 ): void {
   match['@reference.arity'] = syntheticCapture('@reference.arity', node, String(args.length));
-  const detailed = construction || args.some(hasUtf8LiteralArgument);
+  const detailed =
+    construction ||
+    args.some((arg) => hasUtf8LiteralArgument(arg) || arg.childForFieldName('name') !== null);
   const evidence = detailed ? args.map((arg) => constructors.argument(arg)) : undefined;
   const types = evidence?.map((item) => item.type) ?? args.map(inferArgType);
   match['@reference.parameter-types'] = syntheticCapture(

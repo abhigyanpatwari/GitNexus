@@ -265,6 +265,15 @@ function bestApplicable(
   );
 }
 
+/** Every method type parameter must be inferable from a supplied argument
+ * when the call writes no type arguments. Return types cannot supply it. */
+function mayInferMethodTypes(def: SymbolDefinition): boolean {
+  const parameters = def.declaredParameterTypes ?? def.parameterTypes;
+  if (!def.typeParameters?.length || !parameters) return true;
+  const names = new Set(parameters.flatMap((p) => p.match(/\p{ID_Continue}+/gu) ?? []));
+  return def.typeParameters.every((param) => names.has(canonicalName(param.name)));
+}
+
 export function selectLiteralMethod(
   candidates: readonly SymbolDefinition[],
   call: ConstructorCallSite,
@@ -272,8 +281,11 @@ export function selectLiteralMethod(
 ): ReceiverMemberResolution {
   const conversions = { ...context, scopes: call.scopes };
   const args = callArguments(call, conversions);
+  const explicitTypes = call.site.typeArguments?.length;
   const eligible = candidates.filter(
-    (def) => csharpArityCompatibility(def, call.site) !== 'incompatible',
+    (def) =>
+      csharpArityCompatibility(def, call.site) !== 'incompatible' &&
+      (explicitTypes ? def.typeParameters?.length === explicitTypes : mayInferMethodTypes(def)),
   );
   const ids = eligible.map((def) => def.nodeId);
   if (!eligible.length || args.some((arg) => arg.invalidReason))

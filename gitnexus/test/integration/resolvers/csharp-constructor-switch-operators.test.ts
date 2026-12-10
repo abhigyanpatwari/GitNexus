@@ -9,6 +9,9 @@ public static class Shelf {
     public struct Small {
         public static implicit operator Small(byte value) => default;
     }
+    public struct Box<T> {
+        public static implicit operator Small(Box<T> value) => default;
+    }
     public class Only {
         public Only(object value) { Witness.Last = "object"; }
     }
@@ -18,6 +21,7 @@ public static class Shelf {
     }
 }
 public class Cases {
+    public static object CaseClosedOperator(Box<int> box) => new Choice(box);
     public static object CaseConstant() => new Choice(1);
     public static object CaseLarge() => new Choice(256);
     public static object CaseVariable() { int x=1; return new Choice(x); }
@@ -30,6 +34,12 @@ public class Cases {
 
 describe('C# conversions of constructor expression arms', () => {
   const calls = usePersistedMethodCalls({ 'Review.cs': source });
+
+  it('uses the conversion declared by the closed argument type', () => {
+    expect(calls.targetsOf('Method:Review.cs:Cases.CaseClosedOperator#1')).toEqual([
+      'Constructor:Review.cs:Choice.Choice#1~Small',
+    ]);
+  });
 
   it.each([
     ['Constant', 'Small'],

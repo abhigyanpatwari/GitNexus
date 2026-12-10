@@ -255,7 +255,7 @@ function nameOfOperand(node: SyntaxNode): SyntaxNode | undefined {
  *  patterns. Returns `''` when the arg has no statically-derivable
  *  type (e.g. identifier — would require full type inference). */
 export function inferArgType(argNode: SyntaxNode): string {
-  const expr = argNode.namedChild(0);
+  const expr = lastExpression(argNode);
   return expr ? simpleArgumentType(expr) : '';
 }
 
@@ -663,6 +663,13 @@ function directStackArgument(node: SyntaxNode): boolean {
   return true;
 }
 
+function numericCastResult(target: string, value: ExpressionType): ExpressionType | undefined {
+  const known = checkedCast(target, value);
+  return known.type || (isCsharpNumericType(value.type) && isCsharpNumericType(target))
+    ? known
+    : undefined;
+}
+
 /** Source-local evidence for a constructor argument. Unnameable expressions and
  * bindings that shadow an outer declaration keep their unknown type. */
 export class CsharpConstructorArguments {
@@ -969,12 +976,10 @@ export class CsharpConstructorArguments {
     const value = this.expression(operand, depth + 1);
     if (value.invalidReason) return value;
     if (!value.type && !value.lookup && !value.conversion) return unknown;
-    if (!conditional && !value.conversion) {
-      const known = checkedCast(target, value);
-      if (known.type || (isCsharpNumericType(value.type) && isCsharpNumericType(target)))
-        return known;
-    }
+    const known = conditional || value.conversion ? undefined : numericCastResult(target, value);
+    if (known) return known;
     const original = value.conversion;
+    const sourceVariable = value.variable ? true : undefined;
     return {
       type: '',
       lookup: value.lookup,
@@ -982,7 +987,7 @@ export class CsharpConstructorArguments {
       conversion: {
         source: original?.source ?? value.type,
         sourceInteger: original ? original.sourceInteger : value.constantValue,
-        sourceVariable: original ? original.sourceVariable : value.variable ? true : undefined,
+        sourceVariable: original ? original.sourceVariable : sourceVariable,
         sourceCall: original?.sourceCall ?? value.sourceCall,
         steps: [...(original?.steps ?? []), { target, ...(conditional && { conditional: true }) }],
       },
