@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Router } from 'express';
+import createApp, { Router } from 'express';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
 import JavaScript from 'tree-sitter-javascript';
@@ -788,6 +788,78 @@ function handler() {} function other() {}`);
       result.registrations.find(({ route }) => route.routePath === '/after-mount')?.route
         .handlerName,
     ).toBe('afterMount');
+  });
+
+  // `use` and the verb methods return the application, so a call after a registration whose own
+  // path is withheld still registers. Each first path is one Express 5.3.0 accepts (checked by the
+  // test itself); the registration of the first call is withheld, its chain is not. Hono accepts
+  // every path, so only an unreadable one is withheld there.
+  describe('a chained call after a registration whose own path is withheld', () => {
+    const PATHS = [
+      ['absent', 'process.env.PREFIX', '/runtime'],
+      ['unknown', "'/v{1}'", '/v{1}'],
+      ['unknown', "'/files/*name'", '/files/*name'],
+      ['unverified', "'/:índice'", '/:índice'],
+      ['unverified', "'/:$id'", '/:$id'],
+    ] as const;
+    const SETUP = `import express from 'express'; const app = express();`;
+    const published = (source: string) =>
+      composeFrameworkRoutePaths(resolve({ 'server.ts': source })).map(
+        ({ httpMethod, routePath }) => `${httpMethod} ${routePath}`,
+      );
+
+    it.each(PATHS)(
+      'continues after app.use with a %s mount path %s and never serves the child at the root',
+      (_kind, expression, accepted) => {
+        const app = createApp();
+        expect(app.use(accepted, Router())).toBe(app);
+        expect(
+          published(`${SETUP} const router = express.Router(); router.get('/child', h);
+            const P = ${expression}; app.use(P, router).get('/after', h).post('/more', h);`),
+        ).toEqual(['GET /after', 'POST /more']);
+      },
+    );
+
+    it.each(PATHS)('continues after app.get with a %s path %s', (_kind, expression, accepted) => {
+      const app = createApp();
+      expect(app.get(accepted, () => undefined)).toBe(app);
+      expect(
+        published(
+          `${SETUP} const P = ${expression}; app.get(P, h).post('/after', h).use('/mw', h).get('/last', h);`,
+        ),
+      ).toEqual(['POST /after', 'GET /last']);
+    });
+
+    // Express 5.3.0 throws on all three. The documented Express 4 grammar (path-to-regexp 0.1.x,
+    // not run here) reads `+` and `(` as regular-expression operators and `?` as optional, so a
+    // program on Express 4 runs on. An optional parameter is the one version-gated case: its
+    // chain continues only with Express 4 evidence, and never for a caught Express 5 throw.
+    it.each(
+      ['/ab+cd', '/x(y)', '/:a:b'].flatMap((accepted) =>
+        ['literal', 'constant'].map((form) => [accepted, form] as const),
+      ),
+    )('continues after app.use with the mount path %s written as a %s', (accepted, form) => {
+      expect(() => createApp().use(accepted, Router())).toThrow();
+      const mount = form === 'literal' ? `'${accepted}'` : 'P';
+      expect(
+        published(`${SETUP} const router = express.Router(); router.get('/child', h);
+          const P = '${accepted}'; app.use(${mount}, router).get('/health', h);`),
+      ).toContain('GET /health');
+    });
+
+    it('ends the chain after an optional parameter without Express 4 evidence, as Express 5.3.0 throws on it', () => {
+      expect(() => createApp().get('/items/:id?', () => undefined)).toThrow(/Unexpected \?/);
+      expect(
+        published(`${SETUP} const P = '/items/:id?'; app.get(P, h).get('/unreachable', h);`),
+      ).toEqual([]);
+    });
+
+    it('continues after a Hono registration whose path is unreadable, and after Hono use', () => {
+      const source = `import { Hono } from 'hono'; const app = new Hono();
+        const P = process.env.PATH_X; app.get(P, h).post('/after', h);
+        app.use('*', h).get('/after-use', h); app.use(P, h).get('/after-use-p', h);`;
+      expect(published(source)).toEqual(['POST /after', 'GET /after-use', 'GET /after-use-p']);
+    });
   });
 
   it.each([
