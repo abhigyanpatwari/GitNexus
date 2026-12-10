@@ -3,7 +3,7 @@ import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { classifyCppParameterType, normalizeCppParamType } from './arity-metadata.js';
 import { cppMethodObject, cppObjectCanBind, type CppImplicitObject } from './implicit-object.js';
 import { cppConversionBaseNames } from './member-lookup.js';
-import { cppStandardConversionRank } from './standard-conversions.js';
+import { compareCppConversions, cppStandardConversionRank } from './standard-conversions.js';
 
 const userDefinedConversions = new Map<string, CppConversion[]>();
 const pendingUserDefinedConversions: PendingUserDefinedConversion[] = [];
@@ -65,17 +65,15 @@ function conversionTargetMatchesParam(
   const result = conversion.targetTypeClass;
   if (!result || !paramTypeClass) return true;
   if (paramTypeClass.indirection === 'unknown') return true;
+  return Number.isFinite(conversionResultRank(result, paramTypeClass));
+}
+
+/** The standard conversion that follows a conversion function, from its result to the parameter. */
+function conversionResultRank(result: ParameterTypeClass, param: ParameterTypeClass): number {
   // The destination binds the conversion's result expression, not its source object.
   const reference = result.referenceKind ?? result.indirection;
   const valueCategory = reference === 'lvalue-ref' ? 'lvalue' : 'rvalue';
-  return Number.isFinite(
-    cppStandardConversionRank(
-      result.base,
-      paramTypeClass.base,
-      { ...result, valueCategory },
-      paramTypeClass,
-    ),
-  );
+  return cppStandardConversionRank(result.base, param.base, { ...result, valueCategory }, param);
 }
 
 export function hasCppUserDefinedConversion(
@@ -111,13 +109,17 @@ function inheritedConversionMayApply(
   return false;
 }
 
-/** The standard sequence before a constructor or after a conversion function is part of the same conversion. */
-export function cppUserDefinedConversionRank(
+/**
+ * The one conversion that carries `argType` to `paramType`: undefined when none
+ * applies, `'unresolved'` when several do, or one needs selection (a deleted,
+ * conditionally explicit or inaccessible one), or an inherited one may apply.
+ */
+function soleConversion(
   argType: string,
   paramType: string,
   arg?: ParameterTypeClass,
   param?: ParameterTypeClass,
-): number {
+): CppConversion | undefined | 'unresolved' {
   const candidates = new Set(lookupConversionTargets(argType, paramType));
   if (arg && param) {
     for (const candidate of lookupConversionTargets('*', paramType) ?? [])
@@ -129,11 +131,49 @@ export function cppUserDefinedConversionRank(
     if (!conversionTargetMatchesParam(candidate, arg, param)) continue;
     // A deleted conversion participates in overload resolution. Multiple viable
     // conversion functions or constructors require selection within that set.
-    if (candidate.requiresSelection || match) return NaN;
+    if (candidate.requiresSelection || match) return 'unresolved';
     match = candidate;
   }
-  if (inheritedConversionMayApply(argType, paramType, arg, param)) return NaN;
+  if (inheritedConversionMayApply(argType, paramType, arg, param)) return 'unresolved';
+  return match;
+}
+
+/** The standard sequence before a constructor or after a conversion function is part of the same conversion. */
+export function cppUserDefinedConversionRank(
+  argType: string,
+  paramType: string,
+  arg?: ParameterTypeClass,
+  param?: ParameterTypeClass,
+): number {
+  const match = soleConversion(argType, paramType, arg, param);
+  if (match === 'unresolved') return Number.NaN;
   return match ? 4 : Infinity;
+}
+
+/**
+ * Order two user-defined conversion sequences of one argument. Sequences that
+ * use different conversion functions or constructors are indistinguishable;
+ * those that use the same conversion function are ordered by the standard
+ * conversion that follows it ([over.ics.rank]). Undefined when the sequences do
+ * not share one conversion function, so the caller keeps them tied.
+ */
+export function cppUserDefinedConversionOrder(
+  arg: ParameterTypeClass,
+  left: ParameterTypeClass,
+  right: ParameterTypeClass,
+): number | undefined {
+  const first = soleConversion(arg.base, left.base, arg, left);
+  const second = soleConversion(arg.base, right.base, arg, right);
+  if (first === undefined || first === 'unresolved' || first !== second) return undefined;
+  const result = first.targetTypeClass;
+  if (result === undefined) return undefined;
+  return compareCppConversions(
+    conversionResultRank(result, left),
+    conversionResultRank(result, right),
+    result,
+    left,
+    right,
+  );
 }
 
 export function populateCppUserDefinedConversions(parsed: ParsedFile): void {

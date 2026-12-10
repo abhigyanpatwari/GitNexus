@@ -31,6 +31,7 @@ import {
   isArithmeticType,
 } from './standard-conversions.js';
 import {
+  cppUserDefinedConversionOrder,
   cppUserDefinedConversionRank,
   hasUniqueCppConversionClass,
 } from './user-defined-conversions.js';
@@ -92,6 +93,11 @@ function knownMismatch(argument: ParameterTypeClass, parameter: ParameterTypeCla
   );
 }
 
+/** Rank 4 is a user-defined conversion; ranks from 5 up are the ellipsis. */
+function isUserDefinedRank(rank: number): boolean {
+  return rank >= 4 && rank < 5;
+}
+
 /** Even an ambiguous or deleted user-defined sequence ranks below a standard conversion. */
 function compareConversions(
   leftRank: number,
@@ -107,6 +113,10 @@ function compareConversions(
     Number.isNaN(cppUserDefinedConversionRank(argument.base, param.base, argument, param));
   if (rightRank < 4 && unresolvedUserConversion(leftRank, left)) return 1;
   if (leftRank < 4 && unresolvedUserConversion(rightRank, right)) return -1;
+  if (argument && left && right && isUserDefinedRank(leftRank) && isUserDefinedRank(rightRank)) {
+    const order = cppUserDefinedConversionOrder(argument, left, right);
+    if (order !== undefined) return order;
+  }
   return compareCppConversions(leftRank, rightRank, argument, left, right);
 }
 

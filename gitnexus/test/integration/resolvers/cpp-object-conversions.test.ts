@@ -69,6 +69,41 @@ const sameArguments = `struct SameArguments {
 int sameArguments(SameArguments& object, int x) { return object.use(x); }
 `;
 
+// After one conversion function the standard conversion of its result ranks the overloads.
+// Each rank* caller is the compiler's pick (g++ -std=c++20 runs it); refuse* calls are
+// rejected by g++ as ambiguous, because the sequences use different conversion functions.
+const afterConversion = `struct Short { operator short() const { return 1; } };
+struct Single { operator float() const { return 1; } };
+int promoted(int) { return 1; }
+int promoted(double) { return 2; }
+int rankPromotion() { return promoted(Short{}); }
+int widening(int) { return 1; }
+int widening(double) { return 2; }
+int rankFloatToDouble() { return widening(Single{}); }
+int wider(long double) { return 1; }
+int wider(double) { return 2; }
+int rankFloatToWider() { return wider(Single{}); }
+int truth(bool) { return 1; }
+int truth(int) { return 2; }
+int rankOverBool() { return truth(Short{}); }
+struct TwoWays { operator short() const { return 1; } operator long() const { return 2; } };
+int either(int) { return 1; }
+int either(double) { return 2; }
+int refuseTwoFunctions() { return either(TwoWays{}); }
+struct FromInt { FromInt(int) {} };
+struct FromLong { FromLong(long) {} };
+int build(FromInt) { return 1; }
+int build(FromLong) { return 2; }
+int refuseTwoConstructors() { return build(1); }
+`;
+
+const afterConversionTargets = [
+  ['rankPromotion', 'promoted', 'int promoted(int)'],
+  ['rankFloatToDouble', 'widening', 'int widening(double)'],
+  ['rankFloatToWider', 'wider', 'int wider(double)'],
+  ['rankOverBool', 'truth', 'int truth(int)'],
+];
+
 // GraphNode.startLine is the zero-based Tree-sitter row of the declaration.
 function declarationRow(sourceText: string, signature: string): number {
   const row = sourceText.split('\n').findIndex((line) => line.trim().startsWith(signature));
@@ -173,5 +208,35 @@ int main() { A object; return readConst(object, 0) != 2 || readMutable(object, 0
       const helper = calls.find(({ source, target }) => source === 'take' && target === body);
       expect(invocation?.rel.targetId).toBe(helper?.rel.sourceId);
     }
+  });
+});
+
+describe('C++ standard conversion after a conversion function', () => {
+  const result = useFixture(
+    'cpp-after-conversion',
+    { 'after.cpp': afterConversion },
+    { skipGraphPhases: true },
+  );
+
+  it.each(afterConversionTargets)(
+    '%s calls %s at the compiler-selected declaration',
+    (caller, callee, signature) => {
+      const pipeline = result();
+      const rows = getRelationships(pipeline, 'CALLS')
+        .filter((edge) => edge.source === caller && edge.target === callee)
+        .map(({ rel }) => pipeline.graph.getNode(rel.targetId)?.properties.startLine);
+      expect(rows).toEqual([declarationRow(afterConversion, signature)]);
+    },
+  );
+
+  it.each([
+    ['refuseTwoFunctions', 'either'],
+    ['refuseTwoConstructors', 'build'],
+  ])('keeps %s unresolved because its sequences use different conversions', (caller, callee) => {
+    expect(
+      getRelationships(result(), 'CALLS').filter(
+        (edge) => edge.source === caller && edge.target === callee,
+      ),
+    ).toEqual([]);
   });
 });
