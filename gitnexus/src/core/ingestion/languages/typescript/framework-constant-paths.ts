@@ -356,7 +356,12 @@ function readParts(cursor: Cursor, inGroup: boolean): PathPart[] | null {
   return inGroup ? null : parts;
 }
 
-/** Calls `emit` with each combination of the optional groups; stops when `emit` says false. */
+/**
+ * Calls `emit` with each combination of the optional groups; stops when `emit` says false. At a
+ * group the path forks in two, and both are followed to the end: the group taken (each of its own
+ * combinations, then the rest of the path) and the group left out (the rest of the path directly
+ * after what came before the group).
+ */
 function everyCombination(
   parts: readonly PathPart[],
   from: number,
@@ -370,10 +375,11 @@ function everyCombination(
       continue;
     }
     const rest = index + 1;
-    const taken = everyCombination(part, 0, sequence.slice(), (inner) =>
+    const groupTaken = everyCombination(part, 0, sequence.slice(), (inner) =>
       everyCombination(parts, rest, inner.slice(), emit),
     );
-    if (!taken) return false;
+    const groupLeftOut = (): boolean => everyCombination(parts, rest, sequence, emit);
+    return groupTaken && groupLeftOut();
   }
   return emit(sequence);
 }
