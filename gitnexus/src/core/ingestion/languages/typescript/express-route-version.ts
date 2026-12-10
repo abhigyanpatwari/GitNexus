@@ -74,6 +74,19 @@ function representable(bound: Version): boolean {
   return bound[0] <= Number.MAX_SAFE_INTEGER && bound[1] <= Number.MAX_SAFE_INTEGER;
 }
 
+/**
+ * Where a caret range ends: its leftmost part that is not zero may not change. `^1.2.3` ends
+ * before 2.0.0, `^0.2.3` before 0.3.0, `^0.0.3` before 0.0.4; a partial ends where its last
+ * written part would change (`^0.0` before 0.1.0, `^0` before 1.0.0).
+ */
+function caretEnd(p: number[]): Version {
+  if (p.length === 0) return UNBOUNDED;
+  const [major, minor, patch] = fill(p);
+  if (major > 0 || p.length === 1) return [major + 1, 0, 0];
+  if (minor > 0 || p.length === 2) return [0, minor + 1, 0];
+  return [0, 0, patch + 1];
+}
+
 function comparatorInterval(op: string, p: number[]): Interval {
   switch (op) {
     case '>':
@@ -85,8 +98,7 @@ function comparatorInterval(op: string, p: number[]): Interval {
     case '<=':
       return { lo: ZERO, hi: after(p) };
     case '^':
-      // Only the major matters below: a caret on 0.y.z stays in major 0, below `FOUR`.
-      return { lo: fill(p), hi: p.length === 0 ? UNBOUNDED : [p[0] + 1, 0, 0] };
+      return { lo: fill(p), hi: caretEnd(p) };
     case '~':
     case '~>':
       return { lo: fill(p), hi: p.length >= 2 ? [p[0], p[1] + 1, 0] : after(p) };
