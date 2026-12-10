@@ -18,10 +18,13 @@
  * another prefix than the one read, so each records the application without a
  * prefix. Its routes then stay where they are.
  *
- * `app.enableVersioning()` records no prefix either. URI versioning puts a
- * version between the prefix and the controller path; until that segment is
- * modelled, a prefixed URL without it would be one the application does not
- * serve.
+ * `app.enableVersioning()` is read under the same rules, as one more
+ * statement of that block: its options must be literals, and it must come
+ * before the application starts, since Nest builds every route path at
+ * startup. URI versioning is recorded for `nest-global-prefix.ts` to put the
+ * version segment in; the other kinds of versioning leave URLs as they are. An
+ * application that enables versioning without setting a prefix is recorded
+ * with an empty one.
  */
 
 import type Parser from 'tree-sitter';
@@ -37,6 +40,9 @@ import type {
   NestGlobalPrefix,
   NestModuleFacts,
   NestPrefixExclusion,
+  NestUriVersioning,
+  NestVersion,
+  NestVersions,
 } from '../../route-extractors/nest-global-prefix.js';
 import type { NestBaseRef } from '../../route-extractors/nest-inherited-routes.js';
 
@@ -75,6 +81,12 @@ const isExport = (
 /** The named children of a node that are not comments. */
 const parts = (node: Node): Node[] => node.namedChildren.filter((c) => c.type !== 'comment');
 
+/** The name an object key gives its property, escapes decoded: `\u0076ersion` is `version`. */
+export function optionKey(key: Node): string | null {
+  const name = propertyName(key);
+  return name !== null && key.type !== 'string' ? canonicalTypeScriptName(name) : name;
+}
+
 /**
  * The values of an object literal by key, or `undefined` when any member
  * could hide one: a spread, a computed key, a shorthand, a method, or a key
@@ -88,7 +100,7 @@ function literalObject(node: Node): Map<string, Node> | undefined {
     if (member.type !== 'pair') return undefined;
     const key = member.childForFieldName('key');
     const value = member.childForFieldName('value');
-    const name = key && propertyName(key);
+    const name = key && optionKey(key);
     if (name == null || !value || values.has(name)) return undefined;
     values.set(name, value);
   }
@@ -252,6 +264,77 @@ function exclusion(
   return literal == null || !method ? undefined : { path: literal, ...method };
 }
 
+/**
+ * The versions a version value declares, read the way Nest reads `@Version()`,
+ * a controller's `version` and `defaultVersion`: a string, `VERSION_NEUTRAL`
+ * (`isNeutral` recognizes it), or an array of them. Anything else is `false`.
+ * So is an empty string or an empty array, which Nest reads by place: an
+ * empty handler version gives way to the controller's, an empty controller
+ * version keeps the default out, and an empty list serves nothing. Telling
+ * those apart is not worth a rule.
+ */
+export function literalVersions(node: Node, isNeutral: (node: Node) => boolean): NestVersions {
+  const one = (value: Node): NestVersion | undefined => {
+    const text = plainString(value);
+    if (text !== null) return text === '' ? undefined : text;
+    return isNeutral(value) ? null : undefined;
+  };
+  const values = node.type === 'array' ? parts(node) : [node];
+  const versions = values.map((value) => one(value));
+  return versions.length && versions.every((v) => v !== undefined) ? versions : false;
+}
+
+/** The kinds of `VersioningType`; only `URI` changes a URL. */
+const VERSIONING_TYPES = new Set(['URI', 'HEADER', 'MEDIA_TYPE', 'CUSTOM']);
+
+/** The `prefix` of URI versioning: `v` by default, none for `false`, `null` when unreadable. */
+function versionPrefix(node: Node | undefined): string | null {
+  if (node === undefined) return 'v';
+  if (node.type === 'false') return '';
+  return plainString(node);
+}
+
+/**
+ * The arguments of one `enableVersioning()` call: URI versioning, `null` for
+ * another kind, or `undefined` when they cannot be read. Without an argument,
+ * Nest enables URI versioning.
+ */
+function literalVersioning(
+  call: Node,
+  scope: NestFileScope,
+  atModule: (node: Node) => boolean,
+): NestUriVersioning | null | undefined {
+  const args = call.childForFieldName('arguments');
+  const list = args ? parts(args) : [];
+  if (list.length === 0) return { prefix: 'v' };
+  const options = list.length === 1 ? literalObject(list[0]) : undefined;
+  const type = options?.get('type');
+  if (!options || type?.type !== 'member_expression') return undefined;
+  const receiver = type.childForFieldName('object');
+  const member = type.childForFieldName('property');
+  if (
+    !receiver ||
+    !atModule(receiver) ||
+    !isExport(scope, receiver, NEST_COMMON, 'VersioningType') ||
+    member?.type !== 'property_identifier'
+  )
+    return undefined;
+  const kind = canonicalTypeScriptName(member.text);
+  if (!VERSIONING_TYPES.has(kind)) return undefined;
+  if (kind !== 'URI') return null;
+  const prefix = versionPrefix(options.get('prefix'));
+  if (prefix === null) return undefined;
+  const fallback = options.get('defaultVersion');
+  const isNeutral = (node: Node) =>
+    node.type === 'identifier' &&
+    atModule(node) &&
+    isExport(scope, node, NEST_COMMON, 'VERSION_NEUTRAL');
+  return {
+    prefix,
+    ...(fallback === undefined ? {} : { defaultVersions: literalVersions(fallback, isNeutral) }),
+  };
+}
+
 /** The arguments of one `setGlobalPrefix()` call, when every part of them is a literal. */
 function literalPrefix(
   call: Node,
@@ -299,6 +382,10 @@ interface ApplicationUse {
   readonly functionId: number;
   /** `setGlobalPrefix()` calls made on the binding itself. */
   readonly prefixCalls: Node[];
+  /** `enableVersioning()` calls made on the binding itself. */
+  readonly versioningCalls: Node[];
+  /** `init()` or `listen()` was called: Nest has built its routes. */
+  started: boolean;
   /** Specifiers of the imported callees the binding was passed to. */
   readonly handedTo: Set<string>;
   /** A use that can change the prefix, or the version segment, out of this file's sight. */
@@ -333,19 +420,23 @@ function configurationUse(
   call: Node | undefined,
   direct: boolean,
   use: ApplicationUse,
+  exited: boolean,
 ) {
   if (member === 'init' || member === 'listen') {
     // A nested function can be invoked before the prefix regardless of source order.
-    if (!call || !use.prefixCalls.length || visibilityRoot(call).id !== use.functionId)
-      use.opaque = true;
+    const configured = use.prefixCalls.length || use.versioningCalls.length;
+    if (!call || !configured || visibilityRoot(call).id !== use.functionId) use.opaque = true;
+    else use.started = true;
   } else if (PREFIX_AFFECTING.has(member)) {
-    if (member === 'setGlobalPrefix' && direct && call) use.prefixCalls.push(call);
-    else use.opaque = true;
+    // After startup the routes are built; after a return, the application may run without it.
+    if (!direct || !call || use.started || exited) use.opaque = true;
+    else if (member === 'setGlobalPrefix') use.prefixCalls.push(call);
+    else use.versioningCalls.push(call);
   }
 }
 
 /** A direct member or a call chain rooted in the application binding. */
-function recordMember(access: Node, use: ApplicationUse): void {
+function recordMember(access: Node, use: ApplicationUse, exited: boolean): void {
   let current = access;
   for (;;) {
     const member = canonicalTypeScriptName(current.childForFieldName('property')?.text ?? '');
@@ -354,7 +445,7 @@ function recordMember(access: Node, use: ApplicationUse): void {
       parent?.type === 'call_expression' && calleeOf(parent)?.id === current.id
         ? parent
         : undefined;
-    configurationUse(member, call, current.id === access.id, use);
+    configurationUse(member, call, current.id === access.id, use, exited);
     if (!call || use.opaque) return;
     const result = unwrapped(call);
     const next = result.parent;
@@ -420,11 +511,12 @@ function recordUse(
   use: ApplicationUse,
   scope: NestFileScope,
   atModule: (identifier: Node) => boolean,
+  exited: boolean,
 ): void {
   const value = unwrapped(reference);
   const parent = value.parent;
   if (parent?.type === 'member_expression' && parent.childForFieldName('object')?.id === value.id) {
-    recordMember(parent, use);
+    recordMember(parent, use, exited);
   } else if (parent?.type === 'arguments') {
     recordArgument(parent, value, use, scope, atModule);
   } else {
@@ -441,24 +533,41 @@ function visibilityRoot(node: Node): Node {
   return node.tree.rootNode;
 }
 
-/** The single direct, unconditional prefix statement on the freshly created application. */
-function boundPrefix(
+/** Whether a call is a statement of the block that declares the application, after it. */
+function unconditional(call: Node, use: ApplicationUse): boolean {
+  const statement = call.parent;
+  return (
+    statement?.type === 'expression_statement' &&
+    statement.parent?.id === use.declarator.parent?.parent?.id &&
+    statement.startIndex >= use.declarator.endIndex
+  );
+}
+
+/**
+ * The prefix and the versioning of the freshly created application: at most
+ * one direct, unconditional statement of each. Without a prefix statement the
+ * prefix is empty, which is recorded only when versioning is enabled.
+ */
+function boundMount(
   use: ApplicationUse,
   scope: NestFileScope,
   atModule: (identifier: Node) => boolean,
-): Pick<NestApplicationFacts, 'globalPrefix' | 'handedTo'> {
-  if (use.opaque || use.prefixCalls.length !== 1) return {};
-  const [call] = use.prefixCalls;
-  const statement = call.parent;
-  if (
-    statement?.type !== 'expression_statement' ||
-    statement.parent?.id !== use.declarator.parent?.parent?.id ||
-    statement.startIndex < use.declarator.endIndex
-  )
-    return {};
-  const globalPrefix = literalPrefix(call, scope, atModule);
-  if (!globalPrefix) return {};
-  return { globalPrefix, ...(use.handedTo.size ? { handedTo: [...use.handedTo] } : {}) };
+): Pick<NestApplicationFacts, 'globalPrefix' | 'versioning' | 'handedTo'> {
+  const calls = [...use.prefixCalls, ...use.versioningCalls];
+  if (use.opaque || use.prefixCalls.length > 1 || use.versioningCalls.length > 1) return {};
+  if (!calls.length || !calls.every((call) => unconditional(call, use))) return {};
+  const [prefixCall] = use.prefixCalls;
+  const [versioningCall] = use.versioningCalls;
+  const globalPrefix = prefixCall
+    ? literalPrefix(prefixCall, scope, atModule)
+    : { prefix: '', exclude: [] };
+  const versioning = versioningCall ? literalVersioning(versioningCall, scope, atModule) : null;
+  if (!globalPrefix || versioning === undefined) return {};
+  return {
+    globalPrefix,
+    ...(versioning ? { versioning } : {}),
+    ...(use.handedTo.size ? { handedTo: [...use.handedTo] } : {}),
+  };
 }
 
 /** Gather all application uses in source order. Each identifier is visited once per file. */
@@ -489,11 +598,12 @@ function collectUses(
     const binding = bindings.bindingId(reference, name);
     const use = binding === undefined ? undefined : uses.get(binding);
     if (!use || use.opaque || reference.id === use.name.id) continue;
-    if (!use.prefixCalls.length && (lastExit.get(use.functionId) ?? -1) > use.declarator.endIndex) {
+    const exited = (lastExit.get(use.functionId) ?? -1) > use.declarator.endIndex;
+    if (!use.prefixCalls.length && !use.versioningCalls.length && exited) {
       use.opaque = true;
       continue;
     }
-    recordUse(reference, use, scope, atModule);
+    recordUse(reference, use, scope, atModule, exited);
   }
 }
 
@@ -542,6 +652,8 @@ function trackApplication(
     declarator,
     functionId: visibilityRoot(name).id,
     prefixCalls: [],
+    versioningCalls: [],
+    started: false,
     handedTo: new Set(),
     opaque: false,
   };
@@ -583,6 +695,6 @@ export function extractNestApplications(
   collectUses(root, uses, scope, bindings, atModule);
   return applications.map(({ root: ref, use }) => ({
     ...(ref ? { root: ref } : {}),
-    ...(use ? boundPrefix(use, scope, atModule) : {}),
+    ...(use ? boundMount(use, scope, atModule) : {}),
   }));
 }

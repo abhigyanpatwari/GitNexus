@@ -329,3 +329,96 @@ it('keeps ordinary and mounted owners that serve one method/path on different ap
     await fs.rm(repo, { recursive: true, force: true });
   }
 }, 120_000);
+
+describe('NestJS URI versioning in the graph', () => {
+  let repo: string;
+  let result: PipelineResult;
+  const relationships: GraphRelationship[] = [];
+
+  beforeAll(async () => {
+    repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-nest-uri-versioning-'));
+    const files: Record<string, string> = {
+      'api/src/cats.controller.ts': `import { Controller, Get, Version } from '@nestjs/common';
+
+@Controller({ path: 'cats', version: '1' })
+export class CatsController {
+  @Get()
+  list() {
+    return { items: [] };
+  }
+
+  @Version('2')
+  @Get()
+  listV2() {
+    return { items: [], next: null };
+  }
+}
+`,
+      'api/src/main.ts': `import { Module, VersioningType } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { CatsController } from './cats.controller';
+
+@Module({ controllers: [CatsController] })
+export class AppModule {}
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  app.setGlobalPrefix('api');
+  app.enableVersioning({ type: VersioningType.URI });
+  await app.listen(3000);
+}
+bootstrap();
+`,
+      'web/src/full-v1.ts': consumer('listV1', `'/api/v1/cats'`),
+      'web/src/full-v2.ts': consumer('listV2', `'/api/v2/cats'`),
+      'web/src/base.ts': consumer('listThroughBase', '`${API_URL}/cats`'),
+      'web/src/unversioned.ts': consumer('unversioned', `'/api/cats'`),
+    };
+    for (const [file, source] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(repo, file)), { recursive: true });
+      await fs.writeFile(path.join(repo, file), source);
+    }
+    result = await runPipelineFromRepo(repo, () => {}, {});
+    result.graph.forEachRelationship((rel) => void relationships.push(rel));
+  }, 120_000);
+
+  afterAll(async () => {
+    await fs.rm(repo, { recursive: true, force: true });
+  });
+
+  const routes = () => {
+    const out: string[] = [];
+    result.graph.forEachNode((node) => {
+      if (node.label === 'Route') out.push(node.id.replace(/^Route:/, ''));
+    });
+    return out.sort();
+  };
+
+  const sourcesOf = (type: string, identity: string) =>
+    relationships
+      .filter((rel) => rel.type === type && rel.targetId === `Route:${identity}`)
+      .map((rel) => String(result.graph.getNode(rel.sourceId)?.properties.name))
+      .sort();
+
+  it('keys each version of a path by its own URL, with its own handler', () => {
+    expect(routes()).toEqual(['GET /api/v1/cats', 'GET /api/v2/cats']);
+    expect(sourcesOf('HANDLES_ROUTE', 'GET /api/v1/cats')).toEqual(['cats.controller.ts', 'list']);
+    expect(sourcesOf('HANDLES_ROUTE', 'GET /api/v2/cats')).toEqual([
+      'cats.controller.ts',
+      'listV2',
+    ]);
+  });
+
+  it('links a consumer of each version, and one whose base holds the mount to both', () => {
+    // `API_URL` can end in `/api/v1` as well as in `/api/v2`.
+    expect(sourcesOf('FETCHES', 'GET /api/v1/cats')).toEqual(['base.ts', 'full-v1.ts']);
+    expect(sourcesOf('FETCHES', 'GET /api/v2/cats')).toEqual(['base.ts', 'full-v2.ts']);
+  });
+
+  it('leaves a request without the version unmatched', () => {
+    const fetched = relationships.filter(
+      (edge) => edge.type === 'FETCHES' && edge.sourceId === 'File:web/src/unversioned.ts',
+    );
+    expect(fetched).toEqual([]);
+  });
+});

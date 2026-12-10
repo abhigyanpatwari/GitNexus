@@ -32,7 +32,7 @@
 import type { Range } from 'gitnexus-shared';
 import { prototypePropertyKey } from '../utils/ecmascript-literals.js';
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
-import type { NestApplicationFacts, NestModuleFacts } from './nest-global-prefix.js';
+import type { NestApplicationFacts, NestModuleFacts, NestVersions } from './nest-global-prefix.js';
 import { indexNestStarChains } from './nest-star-chains.js';
 import { normalizeExtractedRoutePath } from './route-path.js';
 
@@ -51,6 +51,8 @@ export interface NestInheritableRoute {
   readonly httpMethod: string;
   readonly decoratorName: string;
   readonly routePath: string;
+  /** The handler's `@Version()`; see `ExtractedDecoratorRoute.nestVersions`. */
+  readonly versions?: NestVersions;
 }
 
 /**
@@ -78,6 +80,8 @@ export interface NestClassFacts {
    * the file, it is what ties a route back to the class that mounts it.
    */
   readonly controllerPrefix?: string;
+  /** The `version` option of that `@Controller()`, for URI versioning. */
+  readonly controllerVersions?: NestVersions;
   /** What a `@Module()` class lists; see `nest-global-prefix.ts`. */
   readonly module?: NestModuleFacts;
 }
@@ -883,6 +887,8 @@ class VisibleRoutes {
         handlerFilePath: entry.filePath,
         handlerRange: route.handlerRange,
         url,
+        // The handler's version travels with it; the controller's is the mounting class's.
+        ...(route.versions === undefined ? {} : { nestVersions: route.versions }),
       };
       const key = originKey(row);
       // Forest traversal may visit an identical origin from a later controller first.
