@@ -25,6 +25,8 @@ public static class Choice {
     public static string Signed(uint value) => "uint";
     public static string Lift(this Input self, int? value) => "int?";
     public static string Lift(this Input self, uint value) => "uint";
+    // Pack(1, 2): the expanded form of Pack(params long[]) is applicable and int to long
+    // is better than int to object, so Roslyn runs it, not the object pair.
     public static string Pack(params long[] xs) => "params-long";
     public static string Pack(object x, object y) => "object-pair";
     public static string Tied(int x, int y) => "fixed";
@@ -60,6 +62,8 @@ describeCsharp('ordinary and extension conversion targets', () => {
   });
 });
 
+// Many(1, 2) runs the expanded params overload: int converts to long better than to
+// object, and the normal-form preference only breaks ties between equal parameter types.
 const instanceMethods = `public class InstanceMethods {
     private string Many(params long[] xs) => "expanded";
     private string Many(object x, object y) => "boxed";
