@@ -2689,6 +2689,64 @@ function extractDeclaratorLeafName(node: SyntaxNode, includeFieldName = false): 
   return null;
 }
 
+/** `true`/`1` and `false`/`0`, the written forms of a constant condition. */
+function literalBoolean(condition: SyntaxNode): boolean | undefined {
+  if (condition.type === 'true' || condition.text === '1') return true;
+  if (condition.type === 'false' || condition.text === '0') return false;
+  return undefined;
+}
+
+/** A namespace-scope `constexpr bool` or `const bool` declaration. */
+function isConstantBooleanDeclaration(declaration: SyntaxNode | null): declaration is SyntaxNode {
+  if (declaration?.type !== 'declaration') return false;
+  const scope = declaration.parent;
+  const atNamespaceScope =
+    scope?.type === 'translation_unit' ||
+    (scope?.type === 'declaration_list' && scope.parent?.type === 'namespace_definition');
+  return (
+    atNamespaceScope &&
+    declaration.childForFieldName('type')?.text === 'bool' &&
+    declaration.namedChildren.some(
+      (child) =>
+        child.type === 'type_qualifier' && (child.text === 'constexpr' || child.text === 'const'),
+    )
+  );
+}
+
+/** Whether `use` sits inside the scope that `declaration` was written in, after it. */
+function isDeclaredBefore(declaration: SyntaxNode, use: SyntaxNode): boolean {
+  if (declaration.endIndex > use.startIndex) return false;
+  for (let scope = use.parent; scope !== null; scope = scope.parent) {
+    if (scope.id === declaration.parent?.id) return true;
+  }
+  return false;
+}
+
+/**
+ * The value of a named condition that the file itself proves: a namespace-scope
+ * `constexpr bool` (or `const bool`) initialized with a literal, declared once
+ * in the file before the use. Any other declaration of the name (a shadowing
+ * constant, a template parameter, a member) leaves the value unknown.
+ */
+function declaredConstantBoolean(condition: SyntaxNode): boolean | undefined {
+  if (condition.type !== 'identifier') return undefined;
+  const declarators = condition.tree.rootNode
+    .descendantsOfType(['identifier', 'field_identifier'])
+    .filter(
+      (name) =>
+        name.text === condition.text &&
+        name.parent?.childForFieldName('declarator')?.id === name.id,
+    );
+  const initializer = declarators.length === 1 ? declarators[0].parent : null;
+  if (initializer?.type !== 'init_declarator') return undefined;
+  const declaration = initializer.parent;
+  if (!isConstantBooleanDeclaration(declaration) || !isDeclaredBefore(declaration, condition)) {
+    return undefined;
+  }
+  const value = initializer.childForFieldName('value');
+  return value === null ? undefined : literalBoolean(value);
+}
+
 // A dependent explicit-specifier stays conservative until its value is known.
 function hasExplicitSpecifier(node: SyntaxNode): boolean | undefined {
   const specifier = node.namedChildren.find(
@@ -2697,10 +2755,8 @@ function hasExplicitSpecifier(node: SyntaxNode): boolean | undefined {
   if (!specifier) return false;
   const condition = specifier.namedChildren.find((child) => child.type !== 'comment');
   if (!condition) return true;
-  if (condition.type === 'true' || condition.text === '1') return true;
-  if (condition.type === 'false' || condition.text === '0') return false;
-  // Evaluating a general constant expression requires the declaration's compilation context.
-  return undefined;
+  // A general constant expression needs the declaration's compilation context.
+  return literalBoolean(condition) ?? declaredConstantBoolean(condition);
 }
 
 function hasDeletedMethodClause(node: SyntaxNode, callableName: string | undefined): boolean {

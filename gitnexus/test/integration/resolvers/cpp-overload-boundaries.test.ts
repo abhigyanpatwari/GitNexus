@@ -36,6 +36,23 @@ int explicitZero() { return convertZero(2); }
 constexpr bool condition = false;
 struct Conditional { explicit(condition) operator int() const { return 1; } };
 int conditionalOperator() { return numeric(Conditional{}); }
+constexpr bool noExplicit = false;
+constexpr bool isExplicit = true;
+const bool constNo = false;
+constexpr bool zero = 0;
+struct ConstantNo { explicit(noExplicit) operator int() const { return 1; } };
+struct ConstantYes { explicit(isExplicit) operator int() const { return 1; } };
+struct ConstNo { explicit(constNo) operator int() const { return 1; } };
+struct IntegerNo { explicit(zero) operator int() const { return 1; } };
+int constantNo() { return numeric(ConstantNo{}); }
+int constantYes() { return numeric(ConstantYes{}); }
+int constNoSite() { return numeric(ConstNo{}); }
+int integerNo() { return numeric(IntegerNo{}); }
+template <bool B> struct Dependent { explicit(B) operator int() const { return 1; } };
+int dependentExplicit() { return numeric(Dependent<false>{}); }
+constexpr bool shadowed = false;
+namespace inner { constexpr bool shadowed = true; struct Shadow { explicit(shadowed) operator int() const { return 1; } }; }
+int shadowedExplicit() { return numeric(inner::Shadow{}); }
 
 enum Plain { One };
 enum class Scoped { One };
@@ -214,6 +231,13 @@ const selected = [
   ['literalSite', 'text', 'int text(const char*)'],
   ['constructorSite', 'convert', 'int convert(Box)'],
   ['operatorSite', 'numeric', 'int numeric(int)'],
+  // g++ -std=c++20 and clang++ agree: a literal or a named constant that is false makes
+  // the conversion implicit (numeric(int)), a true one makes it explicit (numeric(...)).
+  ['conditionalOperator', 'numeric', 'int numeric(int)'],
+  ['constantNo', 'numeric', 'int numeric(int)'],
+  ['constantYes', 'numeric', 'int numeric(...)'],
+  ['constNoSite', 'numeric', 'int numeric(int)'],
+  ['integerNo', 'numeric', 'int numeric(int)'],
   ['explicitZero', 'convertZero', 'int convertZero(ZeroExplicit)'],
   ['enumSite', 'numeric', 'int numeric(int)'],
   ['scopedSite', 'numeric', 'int numeric(...)'],
@@ -250,9 +274,13 @@ describe('C++ overload conversion boundaries', () => {
     },
   );
 
+  // g++ selects fallback(U&&) (dependentConversion), numeric(int) (dependentExplicit, its
+  // condition is a template argument) and numeric(...) (shadowedExplicit, the nearer
+  // `shadowed` is true). The index cannot prove those, so it records no edge.
   it.each([
     ['dependentConversion', 'fallback'],
-    ['conditionalOperator', 'numeric'],
+    ['dependentExplicit', 'numeric'],
+    ['shadowedExplicit', 'numeric'],
   ])('declines %s when applicability is unresolved', (caller, name) => {
     expect(
       getRelationships(fixture(), 'CALLS').filter(
