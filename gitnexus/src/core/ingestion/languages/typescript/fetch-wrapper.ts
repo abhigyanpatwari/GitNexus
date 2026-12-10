@@ -325,6 +325,30 @@ function indexFetchImports(parsedFile: ParsedFile) {
   return { imports, moduleImports };
 }
 
+/** The global objects whose `fetch` member is the platform fetch. */
+const FETCH_GLOBAL_OBJECTS: ReadonlySet<string> = new Set(['globalThis', 'window', 'self']);
+
+/** The binding an object pattern gives its `fetch` property: `{ fetch }`, `{ fetch: send }`, `{ fetch = other }`. */
+function fetchPropertyBinding(pattern: Node): Node | undefined {
+  for (const entry of pattern.namedChildren) {
+    if (entry.type === 'shorthand_property_identifier_pattern' && entry.text === 'fetch')
+      return entry;
+    if (entry.type === 'object_assignment_pattern') {
+      const left = entry.childForFieldName('left');
+      if (left?.text === 'fetch') return left;
+    }
+    if (
+      entry.type !== 'pair_pattern' ||
+      objectExportName(entry.childForFieldName('key')) !== 'fetch'
+    )
+      continue;
+    const value = entry.childForFieldName('value');
+    const target = value?.type === 'assignment_pattern' ? value.childForFieldName('left') : value;
+    return target?.type === 'identifier' ? target : undefined;
+  }
+  return undefined;
+}
+
 function objectExportName(key: Node | null): string | undefined {
   if (key?.type === 'property_identifier') return key.text;
   // A key written with an escape (`'A\x50I'`) names another text than its own: no name.
@@ -395,6 +419,10 @@ export function createFetchWrapperContext(
       ? (imports.get(id) ?? { kind: 'binding', bindingId: id })
       : { kind: 'blocked' };
   };
+  const globalObject = (node: Node | null): boolean =>
+    node?.type === 'identifier' &&
+    FETCH_GLOBAL_OBJECTS.has(node.text) &&
+    bindings.isGlobal(node, node.text);
   const platformFetch = (expression: Node | null): boolean => {
     const node = unwrap(expression);
     if (!node) return false;
@@ -409,29 +437,39 @@ export function createFetchWrapperContext(
     }
     if (node.type !== 'member_expression' || node.childForFieldName('property')?.text !== 'fetch')
       return false;
-    const root = node.childForFieldName('object');
-    return (
-      !!root &&
-      root.type === 'identifier' &&
-      ['globalThis', 'window', 'self'].includes(root.text) &&
-      bindings.isGlobal(root, root.text)
-    );
+    return globalObject(node.childForFieldName('object'));
   };
-  const namesFetch = (expression: Node | null): boolean => {
-    // An explicit stack: generated `a ?? b ?? …` chains can be thousands deep.
+  const isBindingOf = (node: Node, known: ReadonlySet<string>): boolean => {
+    const id = node.type === 'identifier' ? stableBinding(node) : undefined;
+    return id !== undefined && known.has(id);
+  };
+  /**
+   * Whether every value `expression` can hold is fetch or a binding of `known`. Both arms of a
+   * conditional are values. `a || b` and `a ?? b` hold `a` whenever `a` is a function, which is
+   * truthy and never nullish, so only the left operand can decide; a left operand that may be
+   * another value leaves the result open. With `fallback`, the right operand decides instead:
+   * `options.fetch ?? fetch` is a function whose default is fetch, and a caller can supply
+   * another. An explicit stack: generated `a ?? b ?? …` chains can be thousands deep.
+   */
+  const holdsOnlyFetch = (
+    expression: Node | null,
+    known: ReadonlySet<string>,
+    fallback = false,
+  ): boolean => {
     const pending = [expression];
     while (pending.length > 0) {
       const node = unwrap(pending.pop() ?? null);
-      if (!node) continue;
-      if (node.type === 'binary_expression') {
-        const operator = node.childForFieldName('operator')?.text;
-        if (operator === '??' || operator === '||')
-          pending.push(node.childForFieldName('right'), node.childForFieldName('left'));
-      } else if (node.type === 'ternary_expression')
+      if (!node) return false;
+      if (node.type === 'ternary_expression') {
         pending.push(node.childForFieldName('alternative'), node.childForFieldName('consequence'));
-      else if (platformFetch(node)) return true;
+        continue;
+      }
+      const operator = node.childForFieldName('operator')?.text;
+      if (node.type === 'binary_expression' && (operator === '??' || operator === '||'))
+        pending.push(node.childForFieldName(fallback ? 'right' : 'left'));
+      else if (!platformFetch(node) && !isBindingOf(node, known)) return false;
     }
-    return false;
+    return true;
   };
   const regions: Region[] = [];
   const callableRegions = new Map<number, Region>();
@@ -439,6 +477,12 @@ export function createFetchWrapperContext(
   // Declared identifiers by start offset: leaves never share one, and the
   // walk can test an offset without materializing the node.
   const declarations = new Set<number>();
+  // A binding is an alias of fetch when every value it can hold is fetch or another alias. Its
+  // initializers are read once the walk has found every reassignment, to a fixed point.
+  const aliasCandidates: { id: string; value: Node | null; exact: boolean; property?: true }[] = [];
+  // The bindings that always hold fetch, and with them the bindings that start as fetch but
+  // can be given another value by a caller (a parameter default).
+  const exactAliases = new Set<string>();
   const aliases = new Set<string>();
   const invalid = new Set<string>();
   const initialized = new Map<string, number>();
@@ -498,6 +542,9 @@ export function createFetchWrapperContext(
       if (id) invalid.add(id);
     }
   };
+  const namesFetchProperty = (pattern: Node | null, name: Node) =>
+    pattern?.type === 'object_pattern' &&
+    fetchPropertyBinding(pattern)?.startIndex === name.startIndex;
   const initializeBinding = (
     name: Node,
     pattern: Node | null,
@@ -511,7 +558,9 @@ export function createFetchWrapperContext(
     initialized.set(id, (initialized.get(id) ?? 0) + 1);
     if (!parameter && (parameters.has(id) || selfNamed.has(id))) invalid.add(id);
     if (!parameter && pattern?.type === 'identifier') bindingValues.set(id, value);
-    if (pattern?.type === 'identifier' && namesFetch(value)) aliases.add(id);
+    if (pattern?.type === 'identifier') aliasCandidates.push({ id, value, exact: !parameter });
+    else if (!parameter && value && namesFetchProperty(pattern, name))
+      aliasCandidates.push({ id, value, exact: true, property: true });
   };
   const initialize = (pattern: Node | null, value: Node | null, parameter = false) => {
     for (const name of markPattern(pattern)) initializeBinding(name, pattern, value, parameter);
@@ -524,7 +573,7 @@ export function createFetchWrapperContext(
     const id = stableBinding(target, false);
     if (!id) return;
     defaulted.add(id);
-    if (namesFetch(value)) aliases.add(id);
+    aliasCandidates.push({ id, value, exact: false });
   };
   // `binding\0name` for each name an `export` statement gives a binding:
   // `declared` for an export of the module, `member` for one written inside a
@@ -1221,9 +1270,30 @@ export function createFetchWrapperContext(
     }
   };
   walkTree();
+  const holdsFetch = (
+    { value, property }: (typeof aliasCandidates)[number],
+    fallback = false,
+  ): boolean =>
+    property ? globalObject(unwrap(value)) : holdsOnlyFetch(value, exactAliases, fallback);
+  const settleAliases = () => {
+    const live = aliasCandidates.filter(({ id }) => !invalid.has(id));
+    const always = live.filter((candidate) => candidate.exact);
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const candidate of always)
+        if (!exactAliases.has(candidate.id) && holdsFetch(candidate)) {
+          exactAliases.add(candidate.id);
+          changed = true;
+        }
+    }
+    // What starts as fetch and may be replaced by a caller seeds a wrapper, but names no request
+    // method or target: parameter and destructuring defaults, and `x ?? fetch`.
+    for (const candidate of live)
+      if (exactAliases.has(candidate.id) || holdsFetch(candidate, true)) aliases.add(candidate.id);
+  };
   const linkReferencedRegions = () => {
     for (const [id, count] of initialized) if (count > 1) invalid.add(id);
-    for (const id of invalid) aliases.delete(id);
+    settleAliases();
     // Only references naming a bound callable or class can add an edge, so other
     // identifiers skip the lexical lookup.
     for (const { text, start, end, region: owner, deferred } of references) {
@@ -1925,10 +1995,10 @@ export function createFetchWrapperContext(
     const id = stableBinding(identifier);
     return id && !invalid.has(id) ? bindingValues.get(id) : undefined;
   };
-  // The initializer must itself be fetch. A parameter default or a conditional
-  // containing fetch can call a different function with the same arguments.
+  // Every value the binding can hold is fetch. A parameter default or a conditional with
+  // another arm can call a different function with the same arguments.
   const directFetchAlias = (callee: Node | null): boolean =>
-    callee?.type === 'identifier' && platformFetch(unwrap(literalInitializer(callee) ?? null));
+    !!callee && isBindingOf(callee, exactAliases);
   const requestEvidence = (call: Node, argument: Node): FetchMountEvidence => {
     if (!requestMethod) return {};
     const callee = unwrap(call.childForFieldName('function'));
