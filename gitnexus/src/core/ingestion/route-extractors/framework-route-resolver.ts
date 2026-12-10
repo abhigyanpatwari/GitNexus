@@ -55,12 +55,23 @@ type Value =
   | { kind: 'array'; elements: (Value | undefined)[] }
   | { kind: 'handler'; fn?: string };
 
-/** A mount may continue with an unknown prefix. Version-sensitive registrations need evidence before a fluent call can continue. */
+/** The paths a call registers or mounts, or `null` or `undefined` when the registration is withheld. */
 function instanceCallPaths(
   receiver: Value | undefined,
   paths: FrameworkPaths | null,
 ): string[] | null | undefined {
   return receiver?.kind === 'instance' ? pathsFor(paths, receiver.allocation) : undefined;
+}
+
+/**
+ * `use` and the verb methods return the application, so a call chained after one whose own path is
+ * withheld still registers: only that registration's path stays withheld. A path that is absent,
+ * unknown or unverified does not end the chain. An optional parameter (`/:id?`) without Express 4
+ * evidence does: Express 5 throws on it, and a call after the throw never ran.
+ */
+function chainContinues(paths: FrameworkPaths | null, allocation: FrameworkAllocation): boolean {
+  if (!paths || Array.isArray(paths) || allocation.kind === 'hono') return true;
+  return paths.express !== 'optional-parameter' || allocation.optionalParameters === true;
 }
 
 type ExportResult = { found: boolean; value?: Value };
@@ -364,17 +375,9 @@ export function resolveFrameworkRouteFacts(
             value = receiver;
           else if (
             receiver?.kind === 'instance' &&
-            VERBS.has(method) &&
-            expression.argumentCount >= 2 &&
-            paths
-          )
-            value = receiver;
-          else if (
-            receiver?.kind === 'instance' &&
-            receiver.allocation.kind !== 'hono' &&
-            method === 'use' &&
-            expression.argumentCount >= 1 &&
-            paths !== null
+            chainContinues(expression.paths, receiver.allocation) &&
+            ((VERBS.has(method) && expression.argumentCount >= 2) ||
+              (method === 'use' && expression.argumentCount >= 1))
           )
             value = receiver;
         }

@@ -117,6 +117,37 @@ describe('extends chains', () => {
     expect(scope?.paths[0]?.targets).toEqual(['node_modules/@acme/tsconfig/src/shared/*']);
   });
 
+  // tsc 7.0.2 on these three trees: TS6053 (file 'pkg/cfg' not found) and nothing inherited for
+  // the first, `cfg.json` read for the second, `cfg.json/tsconfig.json` read for the third.
+  it.each([
+    ['only a file with the name as written', 'pkg/cfg', { cfg: 'written' }, undefined],
+    [
+      'that file beside one ending in .json',
+      'pkg/cfg',
+      { cfg: 'written', 'cfg.json': 'json' },
+      ['node_modules/pkg/json/*'],
+    ],
+    [
+      'a directory whose name ends in .json',
+      'pkg/cfg.json',
+      { 'cfg.json/tsconfig.json': 'inside' },
+      ['node_modules/pkg/cfg.json/inside/*'],
+    ],
+  ])('reads a package-form `extends` as tsc does: %s', async (_label, spec, files, expected) => {
+    const aliasing = (dir: string) =>
+      JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '~/*': [`./${dir}/*`] } } });
+    const root = repo({
+      ...Object.fromEntries(
+        Object.entries(files).map(([file, dir]) => [`node_modules/pkg/${file}`, aliasing(dir)]),
+      ),
+      'tsconfig.json': JSON.stringify({ extends: spec }),
+    });
+
+    const scope = tsconfigFor(await loadTsconfigIndex(root), 'src/main.ts');
+
+    expect(scope?.paths[0]?.targets).toEqual(expected);
+  });
+
   it('keeps the extending config’s own options when the package is not installed', async () => {
     // An un-installed checkout is a shape a static analyser must expect and a
     // compiler may refuse. Degrading to fewer resolutions is correct; inventing

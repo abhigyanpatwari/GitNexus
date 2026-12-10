@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { Router } from 'express';
+import createApp, { Router } from 'express';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
 import JavaScript from 'tree-sitter-javascript';
@@ -527,6 +527,19 @@ function handler() {} function other() {}`);
     ['>4.0.9007199254740990 <4.1', true],
     ['<=4.9007199254740990 >=4', true],
     ['>4.9007199254740991 <5', false],
+    // A part written AT the limit is a version (`4.9007199254740991.0`). A comparator that writes
+    // it is a range unless npm would have to raise that very part to form its bound.
+    ['>=4.9007199254740991 <5', true],
+    ['^4.9007199254740991', true],
+    ['=4.9007199254740991.0', true],
+    ['<=4.9007199254740991.9007199254740991 >=4', true],
+    ['~4.9007199254740991', false],
+    ['<=4.9007199254740991 >=4', false],
+    // No version lies between the last one of major 4 and 5.0.0: semver reads the range and it
+    // admits nothing.
+    ['>4.9007199254740991.9007199254740991 <5', false],
+    // Under a caret or tilde npm drops what follows a wildcard unread, whatever its size.
+    ['^4.x.9007199254740992', true],
     ['^5.3.0', false],
     ['>=3 <5', false],
     ['<5', false],
@@ -696,6 +709,32 @@ function handler() {} function other() {}`);
     },
   );
 
+  // path-to-regexp 8.4.0 (Express 5) matches `/items/42` against `/items/:índice` with the
+  // parameter `índice`; the Express 4 name grammar `\\w+` finds no parameter there, so the same
+  // text is a literal path. A name the two versions read differently is withheld under every
+  // manifest, and one they read alike is published.
+  it.each(
+    ['~4.21.0', '^5.3.0', undefined].flatMap((range) =>
+      (
+        [
+          ['/items/:id', ['/items/:id']],
+          ['/items/:item_2', ['/items/:item_2']],
+          ['/items/:índice', []],
+          ['/items/:idé', []],
+          ['/items/:$id', []],
+        ] as const
+      ).map(([route, expected]) => [range ?? 'not declared', route, expected, range] as const),
+    ),
+  )(
+    'with express %s, reads the parameter name of %j as %j',
+    async (_label, route, expected, range) => {
+      const manifest = JSON.stringify(range ? { dependencies: { express: range } } : {});
+      expect(await foldedRoutes(manifest, 'server.ts', optionalRoute(route))).toEqual([
+        ...expected,
+      ]);
+    },
+  );
+
   it('keeps a non-ASCII parameter name unresolved on Express 4', async () => {
     const manifest = '{"dependencies":{"express":"~4.21.0"}}';
     expect(await foldedRoutes(manifest, 'server.ts', optionalRoute('/items/:índice?'))).toEqual([]);
@@ -749,6 +788,78 @@ function handler() {} function other() {}`);
       result.registrations.find(({ route }) => route.routePath === '/after-mount')?.route
         .handlerName,
     ).toBe('afterMount');
+  });
+
+  // `use` and the verb methods return the application, so a call after a registration whose own
+  // path is withheld still registers. Each first path is one Express 5.3.0 accepts (checked by the
+  // test itself); the registration of the first call is withheld, its chain is not. Hono accepts
+  // every path, so only an unreadable one is withheld there.
+  describe('a chained call after a registration whose own path is withheld', () => {
+    const PATHS = [
+      ['absent', 'process.env.PREFIX', '/runtime'],
+      ['unknown', "'/v{1}'", '/v{1}'],
+      ['unknown', "'/files/*name'", '/files/*name'],
+      ['unverified', "'/:índice'", '/:índice'],
+      ['unverified', "'/:$id'", '/:$id'],
+    ] as const;
+    const SETUP = `import express from 'express'; const app = express();`;
+    const published = (source: string) =>
+      composeFrameworkRoutePaths(resolve({ 'server.ts': source })).map(
+        ({ httpMethod, routePath }) => `${httpMethod} ${routePath}`,
+      );
+
+    it.each(PATHS)(
+      'continues after app.use with a %s mount path %s and never serves the child at the root',
+      (_kind, expression, accepted) => {
+        const app = createApp();
+        expect(app.use(accepted, Router())).toBe(app);
+        expect(
+          published(`${SETUP} const router = express.Router(); router.get('/child', h);
+            const P = ${expression}; app.use(P, router).get('/after', h).post('/more', h);`),
+        ).toEqual(['GET /after', 'POST /more']);
+      },
+    );
+
+    it.each(PATHS)('continues after app.get with a %s path %s', (_kind, expression, accepted) => {
+      const app = createApp();
+      expect(app.get(accepted, () => undefined)).toBe(app);
+      expect(
+        published(
+          `${SETUP} const P = ${expression}; app.get(P, h).post('/after', h).use('/mw', h).get('/last', h);`,
+        ),
+      ).toEqual(['POST /after', 'GET /last']);
+    });
+
+    // Express 5.3.0 throws on all three. The documented Express 4 grammar (path-to-regexp 0.1.x,
+    // not run here) reads `+` and `(` as regular-expression operators and `?` as optional, so a
+    // program on Express 4 runs on. An optional parameter is the one version-gated case: its
+    // chain continues only with Express 4 evidence, and never for a caught Express 5 throw.
+    it.each(
+      ['/ab+cd', '/x(y)', '/:a:b'].flatMap((accepted) =>
+        ['literal', 'constant'].map((form) => [accepted, form] as const),
+      ),
+    )('continues after app.use with the mount path %s written as a %s', (accepted, form) => {
+      expect(() => createApp().use(accepted, Router())).toThrow();
+      const mount = form === 'literal' ? `'${accepted}'` : 'P';
+      expect(
+        published(`${SETUP} const router = express.Router(); router.get('/child', h);
+          const P = '${accepted}'; app.use(${mount}, router).get('/health', h);`),
+      ).toContain('GET /health');
+    });
+
+    it('ends the chain after an optional parameter without Express 4 evidence, as Express 5.3.0 throws on it', () => {
+      expect(() => createApp().get('/items/:id?', () => undefined)).toThrow(/Unexpected \?/);
+      expect(
+        published(`${SETUP} const P = '/items/:id?'; app.get(P, h).get('/unreachable', h);`),
+      ).toEqual([]);
+    });
+
+    it('continues after a Hono registration whose path is unreadable, and after Hono use', () => {
+      const source = `import { Hono } from 'hono'; const app = new Hono();
+        const P = process.env.PATH_X; app.get(P, h).post('/after', h);
+        app.use('*', h).get('/after-use', h); app.use(P, h).get('/after-use-p', h);`;
+      expect(published(source)).toEqual(['POST /after', 'GET /after-use', 'GET /after-use-p']);
+    });
   });
 
   it.each([

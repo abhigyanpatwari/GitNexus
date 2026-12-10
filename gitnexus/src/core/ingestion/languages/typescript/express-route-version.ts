@@ -28,23 +28,20 @@ function compare(a: Version, b: Version): number {
  * So is a number after a wildcard (`4.x.1`), which npm refuses, unless `ignoresAfterWildcard`:
  * under `^` and `~` and in a hyphen range npm drops everything after the wildcard instead.
  * npm skips `v` and `=` before the version and drops build metadata (`+build`).
- * A written numeric part as large as `Number.MAX_SAFE_INTEGER` is refused, as npm refuses a range
- * whose partial needs the next integer for its upper bound (`validRange('4.9007199254740991')` is
- * null). An exclusive lower bound just below it is read (`>4.9007199254740990 <5` is
- * `>=4.9007199254740991.0 <5.0.0-0`), because `4.9007199254740991.0` is a version for npm.
+ * A written numeric part above `Number.MAX_SAFE_INTEGER` is refused: npm has no such version.
+ * A part AT the limit is a version for npm (`4.9007199254740991.0`); whether a comparator that
+ * writes it is a range depends on the bound npm derives from it, see `representable`.
  */
 function parsePartial(text: string, ignoresAfterWildcard: boolean): number[] | null {
   const match = PARTIAL.exec((text.trim() || '*').replace(BUILD, ''));
   if (!match) return null;
   const written = match.slice(1).filter((part) => part !== undefined);
   const isNumber = (part: string) => /^\d/.test(part);
-  // npm refuses a partial at or beyond the largest safe integer (the next one cannot be counted).
-  if (written.some((part) => isNumber(part) && Number(part) >= Number.MAX_SAFE_INTEGER))
-    return null;
   const wildcard = written.findIndex((part) => !isNumber(part));
-  if (wildcard < 0) return written.map(Number);
-  if (!ignoresAfterWildcard && written.slice(wildcard).some((part) => isNumber(part))) return null;
-  return written.slice(0, wildcard).map(Number);
+  if (wildcard >= 0 && !ignoresAfterWildcard && written.slice(wildcard).some(isNumber)) return null;
+  // What follows a wildcard under `^`, `~` or in a hyphen range is dropped unread, whatever its size.
+  const kept = (wildcard < 0 ? written : written.slice(0, wildcard)).map(Number);
+  return kept.some((part) => part > Number.MAX_SAFE_INTEGER) ? null : kept;
 }
 
 const fill = (p: number[]): Version => [p[0] ?? 0, p[1] ?? 0, p[2] ?? 0];
@@ -53,12 +50,28 @@ const fill = (p: number[]): Version => [p[0] ?? 0, p[1] ?? 0, p[2] ?? 0];
  * The first version after everything the partial names: `4` -> 5.0.0, `4.1` -> 4.2.0, `4.1.2` -> 4.1.3.
  * A part just below the safe-integer limit may become the limit itself, which npm accepts as a
  * version: `>4.9007199254740990 <5` admits `4.9007199254740991.0` (semver 7.8.5 `satisfies`).
+ * After a complete version this is only the module's exclusive bound, so it carries at the limit:
+ * nothing lies between `4.9007199254740991.9007199254740991` and `5.0.0`.
  */
 function after(p: number[]): Version {
   const [major, minor, patch] = fill(p);
   if (p.length === 0) return UNBOUNDED;
   if (p.length === 1) return [major + 1, 0, 0];
-  return p.length === 2 ? [major, minor + 1, 0] : [major, minor, patch + 1];
+  if (p.length === 2) return [major, minor + 1, 0];
+  if (patch < Number.MAX_SAFE_INTEGER) return [major, minor, patch + 1];
+  return minor < Number.MAX_SAFE_INTEGER ? [major, minor + 1, 0] : [major + 1, 0, 0];
+}
+
+/**
+ * Whether npm can write the bound. It derives a bound from a partial by raising the major or the
+ * minor (`4.1` is `<4.2.0-0`, `>4.1` is `>=4.2.0`, `~4.1.2` is `<4.2.0-0`), and a version whose
+ * major or minor is above the safe-integer limit does not exist: `validRange('4.9007199254740991')`
+ * and `validRange('>4.9007199254740991 <5')` are null, while `>=4.9007199254740991 <5`,
+ * `^4.9007199254740991` and `=4.9007199254740991.0` raise nothing at the limit and are ranges.
+ */
+function representable(bound: Version): boolean {
+  if (bound === UNBOUNDED) return true;
+  return bound[0] <= Number.MAX_SAFE_INTEGER && bound[1] <= Number.MAX_SAFE_INTEGER;
 }
 
 function comparatorInterval(op: string, p: number[]): Interval {
@@ -105,6 +118,7 @@ function setRangeInterval(set: string): Interval | null {
     const parts = op && !version.trim() ? null : parsePartial(version, hyphen || /^[~^]/.test(op));
     if (!parts) return null;
     const next = comparatorInterval(op, parts);
+    if (!representable(next.lo) || !representable(next.hi)) return null;
     range = {
       lo: compare(next.lo, range.lo) > 0 ? next.lo : range.lo,
       hi: compare(next.hi, range.hi) < 0 ? next.hi : range.hi,

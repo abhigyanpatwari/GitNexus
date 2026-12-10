@@ -955,6 +955,8 @@ export interface FoldedReceiverPosition {
   readonly declaredType: string | undefined;
   /** The scope the declared type was written in — its lookup anchor. */
   readonly declaredAtScope: ScopeId | undefined;
+  /** Where that declared type was written, for lookups that depend on source order. */
+  readonly lookupPosition: TypeRef['lookupPosition'];
 }
 
 /**
@@ -986,6 +988,7 @@ export function foldReceiverChainPosition(
     def: current.def,
     declaredType: current.declaredType,
     declaredAtScope: current.declaredAtScope,
+    lookupPosition: current.lookupPosition,
   };
 }
 
