@@ -112,6 +112,11 @@ describe('cppConversionRank pointer/nullptr/ellipsis ranks (#1637)', () => {
   it('ranks promotions using the arithmetic spelling when shape metadata is absent', () => {
     expect(cppConversionRank('short', 'int')).toBe(1);
     expect(cppConversionRank('float', 'double')).toBe(1);
+    expect(cppConversionRank('char8_t', 'int')).toBe(1);
+    expect(cppConversionRank('char16_t', 'int')).toBe(1);
+    expect(cppConversionRank('char32_t', 'unsigned int')).toBe(1);
+    expect(cppConversionRank('char32_t', 'int')).toBe(2);
+    expect(cppConversionRank('wchar_t', 'unsigned int')).toBe(cppConversionRank('wchar_t', 'int'));
     expect(cppConversionRank('int', 'short')).toBe(2);
   });
 
@@ -136,6 +141,18 @@ describe('cppConversionRank pointer/nullptr/ellipsis ranks (#1637)', () => {
 });
 
 describe('cppConversionRank user-defined conversion ranks (#1631)', () => {
+  it.each([
+    ['template<class... Ts> Box(int, Ts...) {}', true],
+    ['template<class T, class... Ts> Box(int, Ts...) {}', false],
+    ['template<class... Ts> requires (sizeof...(Ts) > 0) Box(int, Ts...) {}', false],
+    ['template<class... Ts> Box(int, Ts...) requires (sizeof...(Ts) > 0) {}', false],
+  ] as const)('checks the empty pack conversion for %s', (ctor, viable) => {
+    const parsed = extractParsedFile(cppProvider, `struct Box { ${ctor} };`, 'pack.cpp');
+    if (!parsed) throw new Error('expected parsed C++ class');
+    populateCppUserDefinedConversions(parsed);
+    expect(hasCppUserDefinedConversion('int', 'Box')).toBe(viable);
+  });
+
   it('ranks registered one-step user-defined conversions after standard conversions', () => {
     clearCppUserDefinedConversions();
     registerCppUserDefinedConversion('int', 'Wrap');

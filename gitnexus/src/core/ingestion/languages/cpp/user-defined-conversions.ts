@@ -1,4 +1,5 @@
 import type { ParameterTypeClass, ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { CppConstraintPayload } from './constraint-extractor.js';
 import { sourceRangeKey } from '../../utils/ast-helpers.js';
 import { classifyCppParameterType, normalizeCppParamType } from './arity-metadata.js';
 import { cppMethodObject, cppObjectCanBind, type CppImplicitObject } from './implicit-object.js';
@@ -219,7 +220,9 @@ export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
         registerPendingCppUserDefinedConversion(def.parameterTypes[0], className, className, {
           targetTypeClass: classifyCppParameterType(className),
           constructorParameter: def.parameterTypeClasses?.[0],
-          requiresSelection,
+          requiresSelection:
+            requiresSelection ||
+            (def.templateConstraints as CppConstraintPayload | undefined)?.emptyPackNeedsSelection,
         });
         continue;
       }

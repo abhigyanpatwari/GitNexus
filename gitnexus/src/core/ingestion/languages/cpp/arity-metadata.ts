@@ -72,12 +72,8 @@ export function computeCppDeclarationArity(node: SyntaxNode): CppArityInfo {
   // detected as `variadic_parameter_declaration`.
   const isVariadic = hasEllipsis || params.some((p) => p.type === 'variadic_parameter_declaration');
   const optionalCount = params.filter((p) => p.type === 'optional_parameter_declaration').length;
-  const requiredCount = params.filter(
-    (p) =>
-      p.type === 'parameter_declaration' ||
-      // variadic_parameter_declaration with a name is a parameter pack — counts as one
-      p.type === 'variadic_parameter_declaration',
-  ).length;
+  // A parameter pack can bind zero arguments.
+  const requiredCount = params.filter((p) => p.type === 'parameter_declaration').length;
   const totalNonVariadic = requiredCount + optionalCount;
 
   const types: string[] = [];

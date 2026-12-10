@@ -47,6 +47,9 @@ export interface CppConstraintPayload {
    *  enable_if defaults, requires clause, etc.) are present they are
    *  implicitly conjoined under a top-level `and` node. */
   readonly expr: ConstraintExpr;
+  /** A constructor call may omit a function parameter pack when the remaining
+   * template arguments and constraints do not require independent evidence. */
+  readonly emptyPackNeedsSelection?: boolean;
 }
 
 /**
@@ -120,6 +123,24 @@ export function extractCppTemplateConstraints(
         ? exprs[0]
         : { kind: 'and', children: exprs };
 
+  const parameters = funcDeclarator?.childForFieldName('parameters');
+  if (parameters?.namedChildren.some((param) => param.type === 'variadic_parameter_declaration')) {
+    const onlyTypePacks = paramList.namedChildren.every(
+      (param) =>
+        param.type === 'comment' ||
+        (param.type === 'variadic_type_parameter_declaration' &&
+          (param.firstChild?.type === 'class' || param.firstChild?.type === 'typename')),
+    );
+    return {
+      templateParams,
+      paramArgIndex,
+      expr,
+      emptyPackNeedsSelection:
+        !onlyTypePacks ||
+        requiresClause !== null ||
+        (funcDeclarator !== null && childOfType(funcDeclarator, 'requires_clause') !== null),
+    };
+  }
   return { templateParams, paramArgIndex, expr };
 }
 

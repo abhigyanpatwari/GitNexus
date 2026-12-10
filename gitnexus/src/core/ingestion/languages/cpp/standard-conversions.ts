@@ -13,6 +13,8 @@ const smallIntegers = new Set([
   'unsigned char',
   'short',
   'unsigned short',
+  'char8_t',
+  'char16_t',
 ]);
 const stringCharacterTypes = new Set(['char', 'wchar_t', 'char8_t', 'char16_t', 'char32_t']);
 const arithmetic = new Set([
@@ -312,6 +314,9 @@ function arithmeticConversionRank(from: string, to: string, arg?: Shape): number
   if (arg?.base.startsWith('enum:unscoped:') && arithmetic.has(to)) return 2;
   if (!arithmetic.has(from) || !arithmetic.has(to)) return Infinity;
   if (to === 'int' && smallIntegers.has(from)) return 1;
+  // The provider models 32-bit int. The signedness and width of wchar_t
+  // depend on the target, so its possible integer destinations stay tied.
+  if (from === 'char32_t' && to === 'unsigned int') return 1;
   return from === 'float' && to === 'double' ? 1 : 2;
 }
 
