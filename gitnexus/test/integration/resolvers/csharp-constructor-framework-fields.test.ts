@@ -28,6 +28,12 @@ public class Fields {
     public static object CaseLocalShadow() { int System=0; return new Pick((object)System.Guid.Empty); }
     public static object CaseWrongCast() => new Pick((string)System.Guid.Empty);
 }
+public class NestedNames {
+    public static class Guid { public static string Empty = "source"; }
+    public static object CaseNestedField() => new Pick(Guid.Empty);
+    public static object CaseKeywordField() => new Pick(string.Empty);
+    public static object CaseUnknownField() => new Pick((object)Guid.Absent);
+}
 public class Hidden {
     private static int System = 0;
     public static object CaseFieldShadow() => new Pick((object)System.Guid.Empty);
@@ -43,6 +49,9 @@ public class Hidden {
       ['Fields.CaseMissing', null],
       ['Fields.CaseLocalShadow', null],
       ['Fields.CaseWrongCast', null],
+      ['NestedNames.CaseNestedField', 'string'],
+      ['NestedNames.CaseKeywordField', 'string'],
+      ['NestedNames.CaseUnknownField', null],
       ['Hidden.CaseFieldShadow', null],
       ['Hidden.CaseFieldRooted', 'Guid'],
     ],

@@ -8,6 +8,7 @@ import {
 } from './identifiers.js';
 import { hasImplicitNumericConversion, isCsharpNumericType } from './conversion-rank.js';
 import { csharpArraySuffix } from './heritage-type-shape.js';
+import { frameworkFieldType } from './constructor-value-names.js';
 
 interface ExpressionType {
   type: string;
@@ -1119,6 +1120,10 @@ export class CsharpConstructorArguments {
   }
 
   private qualifiedMember(receiver: SyntaxNode, name: SyntaxNode): ExpressionType {
+    if (receiver.type === 'predefined_type') {
+      const field = frameworkFieldType(receiver.text, canonicalName(name.text));
+      return field ? { type: field } : unknown;
+    }
     let root: SyntaxNode | null = receiver;
     while (root?.type === 'member_access_expression') {
       if (root.childForFieldName('name')?.type !== 'identifier') return unknown;
@@ -1143,7 +1148,7 @@ export class CsharpConstructorArguments {
     if (receiver.type !== 'identifier') return this.qualifiedMember(receiver, name);
     const qualifier = canonicalName(receiver.text);
     const binding = this.lookup(node, qualifier);
-    if (!binding)
+    if (!binding || typeScopes.has(binding.declaration?.type ?? ''))
       return { type: '', lookup: { name: canonicalName(name.text), kind: 'value', qualifier } };
     const target = binding.declaration;
     const members = target?.childForFieldName('body');
