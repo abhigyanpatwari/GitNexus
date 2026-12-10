@@ -15,7 +15,8 @@ import { parseMacroSource } from '../../../../src/core/ingestion/languages/rust/
 import {
   standardMacro,
   macroDefinitionEvaluation,
-  macroItems,
+  macroWritesItems,
+  statementWritesItems,
   type MacroEvaluation,
 } from '../../../../src/core/ingestion/languages/rust/macro-evaluation.js';
 
@@ -171,6 +172,13 @@ describe('Rust calls in macro arguments', () => {
     ['wrap!({ log_it!(1); helper() });', ['helper()']],
     // A trailing invocation without `;` is an expression, where rustc accepts no item.
     ['wrap!({ helper(); make_fn!(1) });', ['helper()']],
+    // A statement macro that is not known to write items leaves the names of its block alone, as it
+    // does for the plain call written beside it: an unresolved one, a standard one, an unreadable one.
+    ['wrap!({ stop!(); helper() });', ['helper()']],
+    ['wrap!({ log::info!("x"); helper() });', ['helper()']],
+    ['wrap!({ debug_assert!(true); helper() });', ['helper()']],
+    ['wrap!({ println!("x"); helper() });', ['helper()']],
+    ['wrap!({ quiet!(1); helper() });', ['helper()']],
     // Only a diverging value ends the sequence: a let-else diverges in its else block alone.
     ['wrap!({ let Some(v) = opt() else { return; }; helper(v) });', ['helper(v)', 'opt()']],
     ['wrap!({ let _ = if ready() { return; } else { 1 }; helper() });', ['helper()', 'ready()']],
@@ -296,6 +304,7 @@ describe('Rust calls in macro arguments', () => {
     // An item macro defines `helper` for the whole block, the call before it included (rustc).
     ['a call in a block with an item macro', 'wrap!({ make_fn!(helper); helper() });'],
     ['a call before an item macro in its block', 'wrap!({ helper(); make_fn!(helper); });'],
+    ['a call in a block with a statement include!', 'wrap!({ include!("items.rs"); helper() });'],
     ['a call after a brace-delimited item macro', 'wrap!({ make_fn! { helper } helper() });'],
     [
       'a call in a block nested in one with an item macro',
@@ -350,29 +359,45 @@ describe('Rust calls in macro arguments', () => {
   });
 
   it.each([
-    ['an arm that writes an item', 'make_fn', 'writes'],
-    ['an arm that invokes a macro that writes one', 'pair_fn', 'writes'],
-    ['an arm that writes an expression and invokes a standard macro', 'log_it', 'none'],
-    ['an arm that only returns its argument', 'wrap', 'none'],
-    ['an arm that invokes a macro that writes none', 'chain_halt', 'none'],
-    ['an arm that cannot be read', 'leave_to', 'maybe'],
-  ])('says what %s brings into a block', (_label, name, expected) => {
-    expect(macroItems(contracts.get(name), resolveKnown)).toBe(expected);
+    ['an arm that writes an item', 'make_fn', true],
+    ['an arm that invokes a macro that writes one', 'pair_fn', true],
+    ['an arm that writes an expression and invokes a standard macro', 'log_it', false],
+    ['an arm that only returns its argument', 'wrap', false],
+    ['an arm that invokes a macro that writes none', 'chain_halt', false],
+    ['an arm that cannot be read', 'leave_to', false],
+  ])('says whether %s is known to write items', (_label, name, expected) => {
+    expect(macroWritesItems(contracts.get(name), resolveKnown)).toBe(expected);
   });
 
-  it('counts a macro that is not known, or a standard one, by what it can write', () => {
-    expect(macroItems(undefined, resolveKnown)).toBe('maybe');
-    expect(macroItems(standardMacro('println'), resolveKnown)).toBe('none');
-    expect(macroItems({ rules: [] }, resolveKnown)).toBe('maybe');
+  // One rule for every statement macro: items are assumed only where an arm is known to write them.
+  it('does not assume items for a macro that is not known, or a standard one', () => {
+    expect(macroWritesItems(undefined, resolveKnown)).toBe(false);
+    expect(macroWritesItems(standardMacro('println'), resolveKnown)).toBe(false);
+    expect(macroWritesItems({ rules: [] }, resolveKnown)).toBe(false);
     const unknown = (path: string) => (path === 'make_fn' ? undefined : resolveKnown(path));
-    expect(macroItems(contracts.get('pair_fn'), unknown)).toBe('maybe');
+    expect(macroWritesItems(contracts.get('pair_fn'), unknown)).toBe(false);
   });
 
-  it('keeps a cached arm without the item fact as one that may write items', () => {
-    const { items: _items, ...cached } = (contracts.get('wrap') as unknown as { rules: object[] })
-      .rules[0] as Record<string, unknown>;
-    expect(macroItems({ rules: [cached] } as unknown as MacroEvaluation, resolveKnown)).toBe(
-      'maybe',
+  it.each(['include', 'std::include', '::core::include'])(
+    'knows that a statement %s! writes items',
+    (path) => {
+      expect(statementWritesItems(path, () => undefined)).toBe(true);
+    },
+  );
+
+  it.each(['debug_assert', 'log::info', 'wrap', 'quiet'])(
+    'does not know that a statement %s! writes items',
+    (path) => {
+      expect(statementWritesItems(path, resolveKnown)).toBe(false);
+    },
+  );
+
+  it('keeps a cached arm without the item fact as one not known to write items', () => {
+    const { items: _items, ...cached } = (
+      contracts.get('make_fn') as unknown as { rules: object[] }
+    ).rules[0] as Record<string, unknown>;
+    expect(macroWritesItems({ rules: [cached] } as unknown as MacroEvaluation, resolveKnown)).toBe(
+      false,
     );
   });
 

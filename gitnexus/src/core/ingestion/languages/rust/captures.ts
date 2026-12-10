@@ -38,7 +38,7 @@ import {
 import {
   isEvaluatedIn,
   macroDefinitionEvaluation,
-  macroItems,
+  statementWritesItems,
   parseRustMacroArguments,
   MAX_MACRO_NESTING,
   type MacroEvaluation,
@@ -769,17 +769,15 @@ function inCallingScope(
   });
 }
 
-/** A statement invocation that the macros known here resolve to one that writes items: they are in
- * scope in its whole block, so no call of the block can be told from a call to one of them. A
- * macro that is not known, or not read, stays as it was, as everywhere in an argument. */
+/** A statement invocation known to write items (`statementWritesItems`): they are in scope in its
+ * whole block, so no call of the block can be told from a call to one of them. */
 function definesBlockItems(
   invocation: SyntaxNode,
   resolve: (path: string) => MacroEvaluation | undefined,
 ): boolean {
   if (!rustStatementBlock(invocation)) return false;
   const path = rustMacroPath(invocation);
-  const evaluation = path === undefined ? undefined : resolve(path);
-  return macroItems(evaluation, resolve) === 'writes';
+  return path !== undefined && statementWritesItems(path, resolve);
 }
 
 /** Calls evaluated by one macro argument; a nested invocation is resolved with its own token tree. */

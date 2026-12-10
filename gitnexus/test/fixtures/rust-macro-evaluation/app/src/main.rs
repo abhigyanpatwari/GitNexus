@@ -370,9 +370,16 @@ fn block_item_nested() -> i32 { make_fn!(helper); { forward!(helper()) } } // 10
 fn block_item_braces() -> i32 { make_fn! { helper } forward!(helper()) } // 100: braces need no `;`
 fn block_item_inner() -> i32 { { make_fn!(helper); } forward!(helper()) } // 7
 fn block_item_other() -> i32 { forward!(helper()) } // 7
-// A statement macro the index cannot resolve may be an item macro, so the calls of its block are
-// left out although rustc runs this one (main asserts 1): the index refuses where it cannot tell.
-fn block_unknown_statement() -> i32 { debug_assert!(true); forward!(helper()) } // 7
+// A call in a macro argument names what the same call written outside the macro names. A statement
+// macro the index does not know to write items (a standard one, an unresolved one) leaves the names
+// of its block alone, so the plain call beside it and the one in the argument are both linked
+// (main asserts the results).
+fn block_stmt_println() -> i32 { println!("x"); let _ = helper(); forward!(actual()) } // 42
+fn block_stmt_assert() -> i32 { assert!(true); let _ = helper(); forward!(actual()) } // 42
+fn block_stmt_debug_assert() -> i32 { debug_assert!(true); let _ = helper(); forward!(actual()) } // 42
+fn block_stmt_dbg() -> i32 { dbg!(1); let _ = helper(); forward!(actual()) } // 42
+fn block_stmt_vec() -> i32 { vec![1]; let _ = helper(); forward!(actual()) } // 42
+fn block_stmt_unresolved() -> i32 { opaque::erase!(1); let _ = helper(); forward!(actual()) } // 42
 
 fn noop_waker() -> Waker {
     fn clone(_: *const ()) -> RawWaker { RawWaker::new(std::ptr::null(), &TABLE) }
@@ -456,7 +463,8 @@ fn main() {
     assert!(std::panic::catch_unwind(via_real_panic).is_err());
     assert_eq!([shadowed_panic::via_shadowed(), imported_panic::via_imported(), via_block_panic()], [8; 3]);
     assert_eq!([block_item_before(), block_item_after(), block_item_nested(), block_item_braces()], [100; 4]);
-    assert_eq!([block_item_inner(), block_item_other(), block_unknown_statement()], [7; 3]);
+    assert_eq!([block_item_inner(), block_item_other()], [7; 2]);
+    assert_eq!([block_stmt_println(), block_stmt_assert(), block_stmt_debug_assert(), block_stmt_dbg(), block_stmt_vec(), block_stmt_unresolved()], [42; 6]);
     assert_eq!([runs(transcriber_or_break), runs(transcriber_continue), runs(transcriber_loop_break)], [1, 2, 1]);
     assert_eq!([paths::via_self(), paths::via_super_export(), paths::inner::via_super_module(), paths::inner::via_super_super_export()], [7; 4]);
     assert_eq!([paths::via_self_dropped(), paths::via_super_export_dropped()], [0; 2]);

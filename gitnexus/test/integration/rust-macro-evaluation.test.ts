@@ -334,8 +334,6 @@ describe('Rust macro argument evaluation', () => {
     'block_item_after',
     'block_item_nested',
     'block_item_braces',
-    // A statement macro the index cannot resolve may define items too: refused, not guessed.
-    'block_unknown_statement',
     // The path names a module item whose arm drops its argument.
     'via_self_dropped',
     'via_super_export_dropped',
@@ -459,6 +457,21 @@ describe('Rust macro argument evaluation', () => {
   it('does not take ::std for the standard library when the crate rebinds the name', async () => {
     expect(await calleesIn('std-alias', 'via_alias_println')).toEqual([]);
   }, 60000);
+
+  // A call in a macro argument is linked as the same call outside the macro is: next to a statement
+  // macro that is not known to write items, both the plain call and the argument call are linked.
+  it.each([
+    'block_stmt_println',
+    'block_stmt_assert',
+    'block_stmt_debug_assert',
+    'block_stmt_dbg',
+    'block_stmt_vec',
+    'block_stmt_unresolved',
+  ])('%s links the plain call and the call in a macro argument', (caller) => {
+    expect(new Set(edges.get(caller))).toEqual(
+      new Set(['Function:src/main.rs:helper', 'Function:src/main.rs:actual']),
+    );
+  });
 
   it.each(['ambiguous', 'generated'])(
     'withholds calls from the compiler-negative %s fixture',

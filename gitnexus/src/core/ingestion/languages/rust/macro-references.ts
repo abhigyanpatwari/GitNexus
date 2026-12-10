@@ -18,7 +18,7 @@ import {
 } from '../../scope-resolution/scope/walkers.js';
 import { rustProvider } from '../rust.js';
 import { synthesizeRustMacroArgumentCalls, type RustBlockMacro } from './captures.js';
-import { macroItems, standardMacro, type MacroEvaluation } from './macro-evaluation.js';
+import { statementWritesItems, standardMacro, type MacroEvaluation } from './macro-evaluation.js';
 import {
   rustGlobIsOpaque,
   rustLayoutCrateRootOf,
@@ -443,8 +443,8 @@ function resolveFileMacroArguments(
   );
   const { invocations: inputs, blockMacros } = rustMacroFactsOf(file);
   const additions: ReferenceSite[] = [];
-  // Blocks that an item macro may fill: the calls written in them name the module's items or the
-  // block's own, and the index cannot tell which.
+  // Blocks that an item macro known to write items fills: the calls written in them name the
+  // module's items or the block's own, and the index cannot tell which.
   const filled: RustBlockMacro['block'][] = [];
   for (const site of ordinary) {
     const input = site.kind === 'macro' ? inputs?.[key(site.atRange)] : undefined;
@@ -464,8 +464,7 @@ function resolveFileMacroArguments(
       exportable: env.exportable,
     };
     const resolve = (path: string) => resolveEvaluation(path, site, file, context);
-    if (statement && macroItems(resolve(statement.path), resolve) !== 'none')
-      filled.push(statement.block);
+    if (statement && statementWritesItems(statement.path, resolve)) filled.push(statement.block);
     if (!input) continue;
     additions.push(
       ...referenceSitesInScope(

@@ -49,7 +49,7 @@ interface MacroArm {
    * invocation knows. When one of them names something else there, `cautious` replaces `uses`. */
   readonly assumed?: readonly string[];
   /** The transcriber writes an item, which its expansion brings into the block it stands in.
-   * A cached arm without the fact counts as one that may. */
+   * A cached arm without the fact is not known to write one. */
   readonly items?: boolean;
   /** The macros other than a standard one that the transcriber invokes, by path: each may write
    * items where the macro is invoked. */
@@ -58,35 +58,33 @@ interface MacroArm {
   readonly cautious?: FragmentUses;
 }
 
-/** What an invocation written as a statement brings into its block, which rustc scopes to the whole
- * block (calls before the invocation included): `writes` an item, `maybe` (a macro that cannot be
- * resolved or read), or `none` (a standard macro, or a workspace macro whose arms write none). */
-export type MacroItems = 'none' | 'maybe' | 'writes';
-const ITEM_RANK: readonly MacroItems[] = ['none', 'maybe', 'writes'];
-
-export function macroItems(
+/**
+ * One rule for what a call inside a macro argument may name: what the same call written outside the
+ * macro, at that position, names. So a statement macro makes the names of its block uncertain only
+ * where the index KNOWS it writes items: it resolves to a workspace macro with an arm that writes
+ * one (or invokes such a macro), or it is `include!`. rustc scopes block items to the whole block,
+ * calls before the invocation included. A macro the index cannot resolve, a standard macro and an
+ * arm it cannot read are not known to write any, as for a plain call in the same block.
+ */
+export function macroWritesItems(
   evaluation: MacroEvaluation | undefined,
   resolve: ResolveMacro,
   depth = 0,
-): MacroItems {
-  if (!evaluation || depth >= MAX_MACRO_NESTING) return 'maybe';
-  if ('standard' in evaluation) return 'none';
-  let worst: MacroItems = evaluation.rules.length === 0 ? 'maybe' : 'none';
-  for (const arm of evaluation.rules) {
-    const own = arm === null || arm.items === undefined ? 'maybe' : armItems(arm, resolve, depth);
-    if (ITEM_RANK.indexOf(own) > ITEM_RANK.indexOf(worst)) worst = own;
-  }
-  return worst;
+): boolean {
+  if (!evaluation || 'standard' in evaluation || depth >= MAX_MACRO_NESTING) return false;
+  return evaluation.rules.some(
+    (arm) =>
+      arm !== null &&
+      (arm.items === true ||
+        (arm.invokes ?? []).some((path) => macroWritesItems(resolve(path), resolve, depth + 1))),
+  );
 }
 
-function armItems(arm: MacroArm, resolve: ResolveMacro, depth: number): MacroItems {
-  if (arm.items) return 'writes';
-  let worst: MacroItems = 'none';
-  for (const path of arm.invokes ?? []) {
-    const nested = macroItems(resolve(path), resolve, depth + 1);
-    if (ITEM_RANK.indexOf(nested) > ITEM_RANK.indexOf(worst)) worst = nested;
-  }
-  return worst;
+const INCLUDE_PATH = /^(?:::)?(?:(?:std|core)::)?include$/u;
+
+/** Whether a statement invocation of the macro `path` names is known to write items. */
+export function statementWritesItems(path: string, resolve: ResolveMacro): boolean {
+  return INCLUDE_PATH.test(path) || macroWritesItems(resolve(path), resolve);
 }
 
 export function standardMacro(name: string): MacroEvaluation | undefined {
