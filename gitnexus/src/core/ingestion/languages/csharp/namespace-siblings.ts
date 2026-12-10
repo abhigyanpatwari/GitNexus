@@ -257,7 +257,7 @@ function advanceCsScanState(line: string, frames: ScanFrame[]): void {
   let offset = 0;
   while (offset < line.length) {
     const frame = frames.at(-1);
-    if (!frame || frame.kind === 'hole') offset = codeToken(line, offset, frames);
+    if (frame?.kind === 'hole' || frame === undefined) offset = codeToken(line, offset, frames);
     else if (frame.kind === 'text')
       offset = interpolationText(line, offset, frames, frame.verbatim);
     else if (frame.kind === 'raw') {
