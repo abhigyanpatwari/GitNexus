@@ -20,6 +20,7 @@ import Parser from 'tree-sitter';
 import { requireVendoredGrammar } from '../../../src/core/tree-sitter/vendored-grammars.js';
 import { KOTLIN_HTTP_PLUGIN } from '../../../src/core/group/extractors/http-patterns/kotlin.js';
 import { compareCodeUnits } from '../../../src/lib/utils.js';
+import { kotlinProvider } from '../../../src/core/ingestion/languages/kotlin.js';
 import { runProjectScan } from '../../helpers/run-project-scan.js';
 
 let Kotlin: Parser.Language | null = null;
@@ -87,6 +88,8 @@ interface Spelling {
   spell: (kind: Kind) => string;
   /** A wrapper around the annotated declaration, and the prefix of its binary name. */
   wrap?: { open: string; probe: string; close?: string };
+  /** What replaces `MEMBER` in the wrapper: a class of the annotation's name unless given. */
+  member?: (kind: Kind) => string;
   /** A member class declared in the annotated class itself. */
   own?: (kind: Kind) => string;
   /** The annotation the row is about, when the spelling only applies to one of them. */
@@ -424,6 +427,88 @@ const SPELLINGS: Spelling[] = [
     wrap: { open: 'class Outer : `Base`() {', probe: 'Outer$' },
     binds: () => 'other',
   },
+  // A typealias is a declaration of the file: it wins over an import on demand and is bound to
+  // what its target names (kotlinc binds the annotation to the target class).
+  {
+    label: 'a typealias of a class of the file, beside the import on demand',
+    imports: () => `import ${WEB}.*`,
+    before: (kind) =>
+      `annotation class Local${kind.name}${ARGS}\ntypealias ${kind.name} = Local${kind.name}`,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    label: 'a typealias of a class of another package, beside the import on demand',
+    imports: () => `import ${WEB}.*`,
+    before: (kind) => `typealias ${kind.name} = foreign.Other${kind.name}`,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    label: 'a typealias of the framework annotation, beside the import on demand',
+    imports: () => `import ${WEB}.*`,
+    before: (kind) => `typealias ${kind.name} = ${WEB}.${kind.name}`,
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+  },
+  {
+    // The explicit import wins over a declaration of the file, as it does over a class.
+    label: 'a typealias of a class of the file, beside the single import',
+    imports: single,
+    before: (kind) =>
+      `annotation class Local${kind.name}${ARGS}\ntypealias ${kind.name} = Local${kind.name}`,
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a typealias of a typealias of a class of the file',
+    imports: () => `import ${WEB}.*`,
+    before: (kind) =>
+      `annotation class Local${kind.name}${ARGS}\ntypealias Mid = Local${kind.name}\ntypealias ${kind.name} = Mid`,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    label: 'a typealias nested in the enclosing class, beside the import on demand',
+    imports: () => `import ${WEB}.*`,
+    before: (kind) => `annotation class Local${kind.name}${ARGS}`,
+    spell: (kind) => kind.name,
+    wrap: { open: 'class Outer {\nMEMBER', probe: 'Outer$' },
+    member: (kind) => `typealias ${kind.name} = Local${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    label: 'an import alias of a typealias of a class of the file',
+    imports: (kind) => `import row.Alias as ${kind.name}`,
+    before: (kind) =>
+      `annotation class Local${kind.name}${ARGS}\ntypealias Alias = Local${kind.name}`,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+  },
+  {
+    label: 'an import alias of a typealias of the framework annotation',
+    imports: (kind) => `import row.Alias as ${kind.name}`,
+    before: (kind) => `typealias Alias = ${WEB}.${kind.name}`,
+    spell: (kind) => kind.name,
+    binds: () => 'spring',
+  },
+  {
+    label: 'a name qualified by the package of the file, for a typealias the file declares',
+    imports: () => `import ${WEB}.*`,
+    before: (kind) =>
+      `annotation class Local${kind.name}${ARGS}\ntypealias ${kind.name} = Local${kind.name}`,
+    spell: (kind) => `row.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
+    // `Sibling` is declared in another file of the package; this file cannot show the target.
+    label: 'a typealias of a class of another file of the package, beside the import on demand',
+    imports: () => `import ${WEB}.*`,
+    before: (kind) => `typealias ${kind.name} = Sibling.${kind.name}`,
+    spell: (kind) => kind.name,
+    binds: () => 'other',
+    unprovable: true,
+  },
 ];
 
 interface Row {
@@ -441,7 +526,7 @@ function buildRow(kind: Kind, spelling: Spelling): Row {
   const annotation = `@${spelling.spell(kind)}`;
   const declared = kind.declare(annotation, spelling.own?.(kind) ?? '');
   const wrapped = spelling.wrap
-    ? `${spelling.wrap.open.replace('MEMBER', local(kind))}\n${declared}${spelling.wrap.close ?? ' }'}`
+    ? `${spelling.wrap.open.replace('MEMBER', spelling.member?.(kind) ?? local(kind))}\n${declared}${spelling.wrap.close ?? ' }'}`
     : declared;
   const source = ['package row', kind.uses, spelling.imports(kind), spelling.before(kind), wrapped]
     .filter(Boolean)
@@ -471,6 +556,12 @@ function detections(source: string, role: 'consumer' | 'provider'): string[] {
     .sort(compareCodeUnits);
 }
 
+function ingestionRoutes(source: string): string[] {
+  return (kotlinProvider.extractDecoratorRoutes?.(parser.parse(source), 'C.kt', 0) ?? [])
+    .map((route) => `${route.httpMethod} ${route.prefix ?? ''}${route.routePath}`)
+    .sort(compareCodeUnits);
+}
+
 describeKotlin(
   'Kotlin Spring annotations are read only where the name binds to the framework',
   () => {
@@ -482,13 +573,63 @@ describeKotlin(
       expect(detections(row.source, otherRole)).toEqual([]);
     });
 
+    // The ingestion extractor and the group scan read one file, so they read one answer: the
+    // controller marker and every mapping annotation go through the same binder.
+    it.each(
+      ROWS.filter((row) => row.kind.role === 'provider').map((row) => [row.label, row] as const),
+    )('%s: the ingestion reads the name as the group scan does', (_label, row) => {
+      const expected = row.reads === 'spring' ? row.kind.expectSpring : row.kind.expectOther;
+      expect(ingestionRoutes(row.source)).toEqual(expected);
+      expect(ingestionRoutes(row.source)).toEqual(detections(row.source, 'provider'));
+    });
+
+    // [row, the imports, the declarations before the controller, the routes the ingestion reads]
+    it.each([
+      ['the Spring controller marker', `import ${WEB}.RestController`, '', ['GET /x']],
+      ['a controller marker of another package', 'import foreign.RestController', '', []],
+      [
+        'a controller marker class of the file, beside the import on demand',
+        `import ${WEB}.*`,
+        `annotation class RestController`,
+        [],
+      ],
+      [
+        'a controller marker that is a typealias of a class of the file',
+        `import ${WEB}.*`,
+        'annotation class LocalMarker\ntypealias RestController = LocalMarker',
+        [],
+      ],
+      [
+        'a controller marker that is a typealias of the framework annotation',
+        `import ${WEB}.*`,
+        `typealias RestController = ${WEB}.RestController`,
+        ['GET /x'],
+      ],
+      [
+        'a backticked controller marker of another package',
+        'import foreign.RestController',
+        '',
+        [],
+      ],
+    ])('reads %s', (label, imports, before, expected) => {
+      const marker = label.startsWith('a backticked') ? '`RestController`' : 'RestController';
+      const source = `package row
+${imports}
+import ${WEB}.GetMapping
+${before}
+@${marker} class C { @GetMapping("/x") fun f(): String = "" }`;
+      expect(ingestionRoutes(source)).toEqual(expected);
+    });
+
     it('keeps the rows honest: the reading differs from kotlinc only where the file cannot show it', () => {
       const unread = ROWS.filter((row) => row.binds !== row.reads);
       expect(unread.map((row) => row.label)).toEqual([
         'RequestMapping on a Feign client: a name qualified by another package',
         'RequestMapping on a Feign client: a name qualified by a class of another file of the package of the file',
+        'RequestMapping on a Feign client: a typealias of a class of another file of the package, beside the import on demand',
         'GetMapping on a controller method: a name qualified by another package',
         'GetMapping on a controller method: a name qualified by a class of another file of the package of the file',
+        'GetMapping on a controller method: a typealias of a class of another file of the package, beside the import on demand',
       ]);
     });
 

@@ -49,6 +49,7 @@ import {
   kotlinRuntimeSymbolStrategy,
 } from './kotlin/spring-actuator.js';
 import { extractKotlinSpringRoutes } from '../route-extractors/kotlin-spring.js';
+import { kotlinAnnotationBinder } from './kotlin/spring-annotation-scope.js';
 import {
   extractKotlinModuleConstants,
   foldKotlinOperands,
@@ -250,7 +251,8 @@ export const kotlinProvider = defineLanguage({
   synthesizeStructureMembers: synthesizeLombokAccessors,
 
   // ── Spring decorator routes + composed path constants (#3130) ──
-  extractDecoratorRoutes: extractKotlinSpringRoutes,
+  extractDecoratorRoutes: (tree, filePath, lineOffset) =>
+    extractKotlinSpringRoutes(tree, filePath, lineOffset, kotlinAnnotationBinder(tree.rootNode)),
   extractModuleConstants: extractKotlinModuleConstants,
   foldRoutePathOperands: foldKotlinOperands,
 

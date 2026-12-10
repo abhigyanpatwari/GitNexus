@@ -47,6 +47,12 @@ const nameOf = (declaration: Parser.SyntaxNode): string | undefined => {
   return identifier && identifierName(identifier);
 };
 
+/** The segments a typealias names as its target: `typealias A = a.b.C<T>` is `['a', 'b', 'C']`. */
+const aliasTarget = (alias: Parser.SyntaxNode): string[] =>
+  (alias.namedChildren.find((child) => child.type === 'user_type')?.namedChildren ?? [])
+    .filter((child) => child.type === 'type_identifier')
+    .map(identifierName);
+
 const modifiersOf = (declaration: Parser.SyntaxNode): Parser.SyntaxNode[] =>
   declaration.namedChildren.find((child) => child.type === 'modifiers')?.namedChildren ?? [];
 
@@ -54,9 +60,10 @@ const modifiersOf = (declaration: Parser.SyntaxNode): Parser.SyntaxNode[] =>
 type Declares = (member: Parser.SyntaxNode, name: string) => boolean;
 
 const declaresAnnotationClass: Declares = (member, name) =>
-  member.type === 'class_declaration' &&
   nameOf(member) === name &&
-  modifiersOf(member).some((modifier) => modifier.text === 'annotation');
+  (member.type === 'type_alias' ||
+    (member.type === 'class_declaration' &&
+      modifiersOf(member).some((modifier) => modifier.text === 'annotation')));
 
 const declaresType: Declares = (member, name) =>
   TYPE_DECLARATIONS.has(member.type) && nameOf(member) === name;
@@ -145,6 +152,7 @@ class KotlinAnnotationScope {
   private packageRead = false;
   private readonly bound = new Map<number, KotlinAnnotationBinding>();
   private readonly topLevel = new Map<string, Set<string>>();
+  private readonly following = new Set<number>();
 
   constructor(private readonly root: Parser.SyntaxNode) {}
 
@@ -166,19 +174,68 @@ class KotlinAnnotationScope {
   }
 
   private bindSimple(annotation: Parser.SyntaxNode, name: string): KotlinAnnotationBinding {
-    if (this.declaredInBody(annotation, name, ANNOTATION_CLASS)) return 'foreign';
+    const inBody = this.declarationInBody(annotation, name, ANNOTATION_CLASS);
+    if (inBody) return this.bindDeclaration(inBody);
     this.imports ??= readImports(this.root);
     const imports = this.imports;
     const homes = springAnnotationHomes(name);
     const single = imports.single.get(name);
-    if (single !== undefined) {
-      if (!homes) return 'unproven';
-      return homes.some((home) => `${home}.${name}` === single) ? 'spring' : 'foreign';
-    }
-    if (this.topLevelNames(ANNOTATION_CLASS).has(name)) return 'foreign';
+    if (single !== undefined) return this.bindImported(single, homes, name);
+    const topLevel = this.topLevelDeclaration(name, ANNOTATION_CLASS);
+    if (topLevel) return this.bindDeclaration(topLevel);
     // `import p.Holder.*;` of a class of the file imports its member classes.
     if (this.starImportDeclares(name, imports, ANNOTATION_CLASS)) return 'foreign';
     return homes?.some((home) => imports.star.has(home)) ? 'spring' : 'unproven';
+  }
+
+  /** What a name that an explicit import gives binds to: the imported name, or a typealias of the file. */
+  private bindImported(
+    target: string,
+    homes: readonly string[] | undefined,
+    name: string,
+  ): KotlinAnnotationBinding {
+    const alias = this.aliasOfOwnPackage(target.split('.'));
+    if (alias) return this.bindAlias(alias);
+    if (!homes) return 'unproven';
+    return homes.some((home) => `${home}.${name}` === target) ? 'spring' : 'foreign';
+  }
+
+  /** A class binds to itself, so the annotation is another class; a typealias binds to its target. */
+  private bindDeclaration(declaration: Parser.SyntaxNode): KotlinAnnotationBinding {
+    return declaration.type === 'type_alias' ? this.bindAlias(declaration) : 'foreign';
+  }
+
+  /**
+   * What a typealias binds to: what its target names, read from the alias itself. The framework
+   * annotations have fixed names, so a target of another name is another class unless the file
+   * can show that it is an alias in turn.
+   */
+  private bindAlias(alias: Parser.SyntaxNode): KotlinAnnotationBinding {
+    if (this.following.has(alias.id)) return 'unproven';
+    this.following.add(alias.id);
+    try {
+      const path = aliasTarget(alias);
+      const name = path.at(-1);
+      if (name === undefined) return 'unproven';
+      const bound =
+        path.length === 1
+          ? this.bindSimple(alias, name)
+          : this.bindQualified(alias, path.slice(0, -1), name);
+      const known =
+        springAnnotationHomes(name) !== undefined ||
+        resolveSpringAnnotationAlias(name) !== undefined;
+      return bound === 'unproven' && !known ? 'foreign' : bound;
+    } finally {
+      this.following.delete(alias.id);
+    }
+  }
+
+  /** The typealias of the file that a qualified name through the file's own package names. */
+  private aliasOfOwnPackage(path: string[]): Parser.SyntaxNode | undefined {
+    const rest = this.afterOwnPackage(path);
+    const declaration =
+      rest?.length === 1 ? this.topLevelDeclaration(rest[0], ANNOTATION_CLASS) : undefined;
+    return declaration?.type === 'type_alias' ? declaration : undefined;
   }
 
   private bindQualified(
@@ -190,6 +247,8 @@ class KotlinAnnotationScope {
     if (springAnnotationHomes(name)?.includes(written)) return 'spring';
     // The file's own package names the classes the file declares at its top level, and through
     // them their member classes: `@row.Outer.GetMapping` in package `row` names a member of `Outer`.
+    const alias = this.aliasOfOwnPackage([...qualifier, name]);
+    if (alias) return this.bindAlias(alias);
     const afterPackage = this.afterOwnPackage([...qualifier, name]);
     if (afterPackage && this.topLevelNames(ANY_TYPE).has(afterPackage[0])) return 'foreign';
     // Any other qualifier that is a class of the file, or one the file imports (an alias too),
@@ -205,14 +264,27 @@ class KotlinAnnotationScope {
     return namesType ? 'foreign' : 'unproven';
   }
 
-  /** Whether a class body around `annotation` declares, or inherits, a class `lookup` accepts. */
-  private declaredInBody(annotation: Parser.SyntaxNode, name: string, lookup: Lookup): boolean {
+  /** The declaration of a class body around `annotation` that `lookup` accepts, declared or inherited. */
+  private declarationInBody(
+    annotation: Parser.SyntaxNode,
+    name: string,
+    lookup: Lookup,
+  ): Parser.SyntaxNode | undefined {
     for (let node = annotation.parent; node; node = node.parent) {
-      if (TYPE_BODIES.has(node.type) && node.parent && this.hasMember(node.parent, name, lookup)) {
-        return true;
-      }
+      if (!TYPE_BODIES.has(node.type) || !node.parent) continue;
+      const found = this.membersNamed(node.parent, name, lookup, new Set(), false)[0];
+      if (found) return found;
     }
-    return false;
+    return undefined;
+  }
+
+  private declaredInBody(annotation: Parser.SyntaxNode, name: string, lookup: Lookup): boolean {
+    return this.declarationInBody(annotation, name, lookup) !== undefined;
+  }
+
+  /** The declaration of the file at its top level that `lookup` accepts, called `name`. */
+  private topLevelDeclaration(name: string, lookup: Lookup): Parser.SyntaxNode | undefined {
+    return this.root.namedChildren.find((child) => lookup.declares(child, name));
   }
 
   /** The names the file declares at its top level that `lookup` accepts, read once. */

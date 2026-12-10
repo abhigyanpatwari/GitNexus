@@ -7,6 +7,7 @@
  */
 import type Parser from 'tree-sitter';
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
+
 import {
   intersectSpringHttpMethods,
   isClassLevelMappingAnnotation,
@@ -21,6 +22,15 @@ import {
   type KotlinModuleConstants,
   type Operand,
 } from './kotlin-const-resolver.js';
+
+/**
+ * What the name of an annotation binds to in its file: the framework's own annotation, another
+ * class, or neither provably. The Kotlin provider hands in the binder it also gives the group scan,
+ * so both readers of a file ask one resolver.
+ */
+export type KotlinAnnotationBinder = (
+  annotation: Parser.SyntaxNode,
+) => 'spring' | 'foreign' | 'unproven';
 
 /** Direct declaration annotations in source order. */
 function declarationAnnotations(node: Parser.SyntaxNode): Parser.SyntaxNode[] {
@@ -209,9 +219,14 @@ interface ClassMapping {
  * or absent; constants, interpolation, non-empty collections, duplicate
  * mappings, and dynamic expressions fail closed for the whole class.
  */
-function classMapping(annotations: readonly Parser.SyntaxNode[]): ClassMapping | null {
-  const mappings = annotations.filter((annotation) =>
-    isClassLevelMappingAnnotation(annotationName(annotation) ?? ''),
+function classMapping(
+  annotations: readonly Parser.SyntaxNode[],
+  bind: KotlinAnnotationBinder,
+): ClassMapping | null {
+  const mappings = annotations.filter(
+    (annotation) =>
+      isClassLevelMappingAnnotation(annotationName(annotation) ?? '') &&
+      bind(annotation) !== 'foreign',
   );
   if (mappings.length === 0) return { prefix: '', methods: ['*'] };
   if (mappings.length !== 1) return null;
@@ -247,6 +262,7 @@ export function extractKotlinSpringRoutes(
   tree: Parser.Tree,
   filePath: string,
   lineOffset = 0,
+  bind: KotlinAnnotationBinder,
 ): ExtractedDecoratorRoute[] {
   const routes: ExtractedDecoratorRoute[] = [];
   let moduleConstants: KotlinModuleConstants | undefined;
@@ -255,11 +271,12 @@ export function extractKotlinSpringRoutes(
     if (isKotlinInterface(classNode) || isKotlinEnumClass(classNode)) continue;
     if (isAbstractOrSealedClass(classNode)) continue;
     const annotations = declarationAnnotations(classNode);
-    const annotationNames = annotations.map(annotationName);
-    if (!annotationNames.includes('RestController')) continue;
-    if (annotationNames.includes('FeignClient')) continue;
+    // A marker counts only where its name binds to the framework's annotation, as in the group scan.
+    const marked = (name: string): boolean =>
+      annotations.some((ann) => annotationName(ann) === name && bind(ann) !== 'foreign');
+    if (!marked('RestController') || marked('FeignClient')) continue;
 
-    const ownerMapping = classMapping(annotations);
+    const ownerMapping = classMapping(annotations, bind);
     if (ownerMapping === null) continue;
 
     for (const functionNode of directFunctions(classNode)) {
@@ -270,6 +287,7 @@ export function extractKotlinSpringRoutes(
         const decoratorName = annotationName(annotation);
         if (!decoratorName) continue;
 
+        if (bind(annotation) === 'foreign') continue;
         const methodMethods = springAnnotationHttpMethods(decoratorName, annotation.text);
         const methods = intersectSpringHttpMethods(ownerMapping.methods, methodMethods);
         if (methods.length === 0) continue;

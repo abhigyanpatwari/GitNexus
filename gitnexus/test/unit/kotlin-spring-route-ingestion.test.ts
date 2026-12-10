@@ -7,7 +7,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Parser from 'tree-sitter';
 import { requireVendoredGrammar } from '../../src/core/tree-sitter/vendored-grammars.js';
-import { extractKotlinSpringRoutes } from '../../src/core/ingestion/route-extractors/kotlin-spring.js';
 import { kotlinProvider } from '../../src/core/ingestion/languages/kotlin.js';
 import {
   extractKotlinModuleConstants,
@@ -28,6 +27,10 @@ const parser = new Parser();
 if (Kotlin) parser.setLanguage(Kotlin);
 
 const parse = (source: string): Parser.Tree => parser.parse(source);
+
+/** The routes the Kotlin provider reads from one file, as the ingestion pipeline asks for them. */
+const extractKotlinSpringRoutes = (tree: Parser.Tree, filePath: string, lineOffset = 0) =>
+  kotlinProvider.extractDecoratorRoutes?.(tree, filePath, lineOffset) ?? [];
 const describeKotlin = Kotlin ? describe : describe.skip;
 
 describeKotlin('extractKotlinSpringRoutes', () => {
@@ -494,7 +497,7 @@ object Outer {
   });
 
   it('registers only the dedicated route and constant hooks on kotlinProvider', () => {
-    expect(kotlinProvider.extractDecoratorRoutes).toBe(extractKotlinSpringRoutes);
+    expect(kotlinProvider.extractDecoratorRoutes).toBeTypeOf('function');
     expect(kotlinProvider.extractModuleConstants).toBe(extractKotlinModuleConstants);
     expect(kotlinProvider.foldRoutePathOperands).toBeTypeOf('function');
     expect(kotlinProvider.moduleConstantHeuristic).toBeUndefined();
