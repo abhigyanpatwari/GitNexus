@@ -2778,8 +2778,12 @@ function failedDeclarations(root: SyntaxNode): ReturnType<typeof collectDeclarat
 /** Gather the evidence used by indexed receivers separately from the module's
  * name facts. Missing arrayDeclarations tells the resolver that this file
  * could contain a shadow it could not inspect. */
-function collectIndexFacts(root: SyntaxNode): Omit<SwiftCaptureSideChannel, 'kind' | 'nameFacts'> {
+function collectIndexFacts(
+  root: SyntaxNode,
+  incomplete: boolean,
+): Omit<SwiftCaptureSideChannel, 'kind' | 'nameFacts'> {
   try {
+    if (incomplete && root.hasError) return {};
     const arrayDeclarations = swiftArrayDeclarations(root);
     const testableModules = swiftTestableModules(root);
     return {
@@ -2819,7 +2823,8 @@ export function recordSwiftNameFacts(
     filePath,
     facts: {
       kind: 'swift',
-      ...collectIndexFacts(root),
+      // A malformed declaration can hide an Array/Optional shadow from the index scan.
+      ...collectIndexFacts(root, declared.declares === null),
       ...(wrappers && { wrappers }),
       nameFacts: {
         version: SWIFT_NAME_FACTS_VERSION,

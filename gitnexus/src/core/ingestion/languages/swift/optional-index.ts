@@ -13,16 +13,36 @@ function unwrapsElement(subscript: SyntaxNode): boolean {
   );
 }
 
+// The subscript capture can carry a single unwrap token. A further optional layer
+// requires another unwrap before the array can supply an element.
+function indexedArray(type: string) {
+  const direct = swiftArraySpelling(type);
+  if (direct) return direct;
+  let inner = swiftOptionalSpelling(type);
+  while (inner) {
+    if (swiftArraySpelling(inner.wrapped)) return 'nested-optional' as const;
+    inner = swiftOptionalSpelling(inner.wrapped);
+  }
+  return undefined;
+}
+
 function allowsBoundIndex(subscript: SyntaxNode, name: string, declared: string): boolean {
-  if (!swiftArraySpelling(declared)) return true;
+  const declaredArray = indexedArray(declared);
+  if (!declaredArray) return true;
   const binding = swiftWrittenBinding(subscript, name);
   // A shadow whose type cannot be read may be anything, so it is not the parameter's array.
   if (binding && !binding.type) return false;
-  const array = swiftArraySpelling(binding?.type?.text ?? declared);
+  const actual = binding?.type?.text;
+  const array = actual && actual !== declared ? indexedArray(actual) : declaredArray;
   if (!array) return true;
+  if (array === 'nested-optional') return false;
   if (array.optional && !subscript.children.some((c) => c.type === '?' || c.type === '!'))
     return false;
-  return !swiftOptionalSpelling(array.element)?.optional || unwrapsElement(subscript);
+  const element = swiftOptionalSpelling(array.element);
+  return (
+    !element?.optional ||
+    (!swiftOptionalSpelling(element.wrapped)?.optional && unwrapsElement(subscript))
+  );
 }
 
 /** A named Array parameter can supply new element evidence only across a

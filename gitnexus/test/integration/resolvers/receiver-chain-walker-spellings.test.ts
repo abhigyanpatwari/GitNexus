@@ -1671,6 +1671,7 @@ closureShadow([], [Guest()], [[Address()]]); lambdaParam([], [Guest()])
       'readElement',
       'variadicLoop',
       'optionalAfterGuard',
+      'groupedUnwrap',
     ].map((source) => markerRow(source, ['Item'])),
     markerRow('conditionalUnwrap', ['Item', 'Item']),
     markerRow('localPick', ['Guest']),
@@ -1684,6 +1685,9 @@ closureShadow([], [Guest()], [[Address()]]); lambdaParam([], [Guest()])
     markerRow('missingSugarElement', [], ['main.swift:3']),
     markerRow('missingWrapped', [], ['main.swift:4']),
     markerRow('shadowStillOptional', [], ['main.swift:9']),
+    markerRow('nestedContainer', [], ['main.swift:12']),
+    markerRow('oneUnwrap', [], ['main.swift:13']),
+    markerRow('nestedElement', [], ['main.swift:14']),
   ]),
   swiftArrayFixture('immutable-variadic.swift', [
     {

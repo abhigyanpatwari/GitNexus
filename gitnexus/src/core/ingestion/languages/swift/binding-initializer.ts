@@ -178,6 +178,17 @@ function castType(value: SyntaxNode): WrittenType | undefined {
 }
 
 export function swiftInitializerType(value: SyntaxNode | null): WrittenType | undefined {
+  // A single, unlabeled expression in parentheses keeps its type. Tuples do not.
+  while (value?.type === 'tuple_expression') {
+    const values = value.childrenForFieldName('value');
+    if (
+      values.length !== 1 ||
+      value.childForFieldName('name') ||
+      value.children.some((c) => c.type === ',')
+    )
+      return undefined;
+    value = values[0];
+  }
   if (!value) return undefined;
   switch (value.type) {
     case 'simple_identifier':
