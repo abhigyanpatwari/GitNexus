@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { after, before } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import {
   runPipelineFromRepo,
   type PipelineOptions,
@@ -38,6 +38,38 @@ export async function runInlineProject(
   return pipeline;
 }
 
+function createInlineFixtureDir(id: string, files: Record<string, string>): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `gitnexus-python-${path.basename(id)}-`));
+  try {
+    writeFixtureRepo(dir, files);
+    return dir;
+  } catch (error) {
+    cleanupTempDirSync(dir);
+    throw error;
+  }
+}
+
+interface InlineFixtureCase {
+  name: string;
+  id: string;
+  files: Record<string, string>;
+  verify?: (result: PipelineResult) => void;
+}
+
+/** Give each inline case its own temporary project and its own reported assertion. */
+export function describeInlineProjects(suite: string, cases: readonly InlineFixtureCase[]): void {
+  describe(suite, () => {
+    for (const { name, id, files, verify } of cases) {
+      it(name, { timeout: 60_000 }, async (t) => {
+        const dir = createInlineFixtureDir(id, files);
+        t.after(() => cleanupTempDirSync(dir));
+        const result = await runInlineProject(id, dir, () => {});
+        verify?.(result);
+      });
+    }
+  });
+}
+
 /** Run the built pipeline once for the graph assertions in this suite. */
 export function useDirectoryFixture(fixture: string): () => PipelineResult {
   let result: PipelineResult;
@@ -64,8 +96,7 @@ export function useFixture(
   let result: PipelineResult;
   before(
     async () => {
-      dir = fs.mkdtempSync(path.join(os.tmpdir(), `gitnexus-python-${path.basename(id)}-`));
-      writeFixtureRepo(dir, files);
+      dir = createInlineFixtureDir(id, files);
       result = await runInlineProject(id, dir, () => {}, options);
     },
     { timeout },

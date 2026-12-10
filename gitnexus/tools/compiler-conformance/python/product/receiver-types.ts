@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
   assertUserAndRepoDefinitions,
   assertUserExtendsBaseModel,
+  describeInheritanceFixture,
 } from '../support/model-assertions.js';
 import { after, before, describe, it } from 'node:test';
 import path from 'node:path';
@@ -26,6 +27,83 @@ function callEdges(result: PipelineResult): string[] {
   return ordered(
     getRelationships(result, 'CALLS').map((edge) => `${edge.source} -> ${edge.rel.targetId}`),
   );
+}
+
+function hasDefinitions(classes: readonly string[], methods: readonly string[] = []) {
+  return (result: PipelineResult) => {
+    assertIncludes(getNodesByLabel(result, 'Class'), classes);
+    if (methods.length) assertIncludes(getNodesByLabel(result, 'Method'), methods);
+  };
+}
+
+// A fixture keeps its original suite and test name. The six receiver ambiguity
+// cases also require exactly two distinct method nodes named save.
+for (const [suite, fixture, name, verify] of [
+  [
+    'Python walrus operator type inference',
+    'lang-resolution/python-walrus-operator',
+    'detects User class with save and greet methods',
+    hasDefinitions(['User'], ['save', 'greet']),
+  ],
+  [
+    'Python class-level annotation resolution',
+    'lang-resolution/python-class-annotations',
+    'detects User and Repo classes, both with save methods',
+    assertUserAndRepoDefinitions,
+  ],
+  [
+    'Python nullable receiver resolution',
+    'lang-resolution/python-nullable-receiver',
+    'detects User and Repo classes, both with save methods',
+    assertUserAndRepoDefinitions,
+  ],
+  [
+    'Python assignment chain propagation',
+    'lang-resolution/python-assignment-chain',
+    'detects User and Repo classes each with a save method',
+    assertUserAndRepoDefinitions,
+  ],
+  [
+    'Python nullable (User | None) + assignment chain combined',
+    'lang-resolution/python-nullable-chain',
+    'detects User and Repo classes each with a save method',
+    assertUserAndRepoDefinitions,
+  ],
+  [
+    'Python walrus operator (:=) assignment chain',
+    'lang-resolution/python-walrus-chain',
+    'detects User and Repo classes each with a save method',
+    assertUserAndRepoDefinitions,
+  ],
+  [
+    'Python match/case as-pattern type binding',
+    'lang-resolution/python-match-case',
+    'detects User and Repo classes each with a save method',
+    assertUserAndRepoDefinitions,
+  ],
+  [
+    'Python dict.items() for-loop resolution',
+    'lang-resolution/python-dict-items-loop',
+    'detects User class with save method',
+    hasDefinitions(['User']),
+  ],
+  [
+    'Python member access iterable for-loop',
+    'lang-resolution/python-member-access-for-loop',
+    'detects User and Repo classes with save methods',
+    hasDefinitions(['User', 'Repo'], ['save']),
+  ],
+  [
+    'Python for-loop call_expression iterable resolution (Phase 7.3)',
+    'lang-resolution/python-for-call-expr',
+    'detects User and Repo classes with competing save methods',
+    hasDefinitions(['User', 'Repo']),
+  ],
+] as const) {
+  describe(suite, () => {
+    const result = useDirectoryFixture(fixture);
+    it(name, () => verify(result()));
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -62,32 +140,15 @@ describe('Python super resolution', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Walrus operator: if (user := User("alice")): user.save()
-// ---------------------------------------------------------------------------
-describe('Python walrus operator type inference', () => {
-  const result = useDirectoryFixture('lang-resolution/python-walrus-operator');
-
-  it('detects User class with save and greet methods', () => {
-    assert.ok(getNodesByLabel(result(), 'Class').includes('User'));
-    assertIncludes(getNodesByLabel(result(), 'Method'), ['save', 'greet']);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Class-level annotations: file-scope `user: User` disambiguates method calls
-// ---------------------------------------------------------------------------
-describe('Python class-level annotation resolution', () => {
-  const result = useDirectoryFixture('lang-resolution/python-class-annotations');
-
-  it('detects User and Repo classes, both with save methods', () => {
-    assertUserAndRepoDefinitions(result());
-  });
-});
-
-// ---------------------------------------------------------------------------
 // Return type inference: user = get_user('alice'); user.save()
 // Python's scanner captures ALL call assignments, enabling return type inference.
 // ---------------------------------------------------------------------------
+function assertCallableNames(result: PipelineResult, names: readonly string[]) {
+  // Nested Python definitions can appear under either label.
+  const callables = [...getNodesByLabel(result, 'Function'), ...getNodesByLabel(result, 'Method')];
+  assertIncludes(callables, names);
+}
+
 describe('Python return type inference', () => {
   const result = useDirectoryFixture('lang-resolution/python-return-type-inference');
 
@@ -96,13 +157,7 @@ describe('Python return type inference', () => {
   });
 
   it('detects get_user and save symbols', () => {
-    // Python methods inside classes may be labeled Method or Function depending on nesting
-    const allSymbols = new Set([
-      ...getNodesByLabel(result(), 'Function'),
-      ...getNodesByLabel(result(), 'Method'),
-    ]);
-    assert.ok(allSymbols.has('get_user'));
-    assert.ok(allSymbols.has('save'));
+    assertCallableNames(result(), ['get_user', 'save']);
   });
 });
 
@@ -305,19 +360,11 @@ describe('Python static/classmethod class resolution (issue #289)', () => {
   const result = useDirectoryFixture('lang-resolution/python-static-class-methods');
 
   it('detects UserService and AdminService classes', () => {
-    assert.ok(getNodesByLabel(result(), 'Class').includes('UserService'));
-    assert.ok(getNodesByLabel(result(), 'Class').includes('AdminService'));
+    assertIncludes(getNodesByLabel(result(), 'Class'), ['UserService', 'AdminService']);
   });
 
   it('detects all static/class methods as symbols', () => {
-    const allSymbols = new Set([
-      ...getNodesByLabel(result(), 'Function'),
-      ...getNodesByLabel(result(), 'Method'),
-    ]);
-    assert.ok(allSymbols.has('find_user'));
-    assert.ok(allSymbols.has('create_user'));
-    assert.ok(allSymbols.has('from_config'));
-    assert.ok(allSymbols.has('delete_user'));
+    assertCallableNames(result(), ['find_user', 'create_user', 'from_config', 'delete_user']);
   });
 
   it('emits HAS_METHOD edges linking static methods to their enclosing class', () => {
@@ -330,68 +377,6 @@ describe('Python static/classmethod class resolution (issue #289)', () => {
 
     const adminServiceMethods = hasMethod.filter((e) => e.source === 'AdminService');
     assert.equal(adminServiceMethods.length, 2); // find_user, delete_user
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Nullable receiver: user: User | None = find_user(); user.save()
-// Python 3.10+ union syntax — stripNullable unwraps `User | None` → `User`
-// ---------------------------------------------------------------------------
-describe('Python nullable receiver resolution', () => {
-  const result = useDirectoryFixture('lang-resolution/python-nullable-receiver');
-
-  it('detects User and Repo classes, both with save methods', () => {
-    assertUserAndRepoDefinitions(result());
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Assignment chain propagation (Phase 4.3)
-// ---------------------------------------------------------------------------
-describe('Python assignment chain propagation', () => {
-  const result = useDirectoryFixture('lang-resolution/python-assignment-chain');
-
-  it('detects User and Repo classes each with a save method', () => {
-    assertUserAndRepoDefinitions(result());
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Python nullable (User | None) + assignment chain combined.
-// Python 3.10+ union syntax is parsed as binary_operator by tree-sitter,
-// stored as raw text "User | None" in TypeEnv. stripNullable's
-// NULLABLE_KEYWORDS.has() path must resolve it at lookup time.
-// ---------------------------------------------------------------------------
-describe('Python nullable (User | None) + assignment chain combined', () => {
-  const result = useDirectoryFixture('lang-resolution/python-nullable-chain');
-
-  it('detects User and Repo classes each with a save method', () => {
-    assertUserAndRepoDefinitions(result());
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Python walrus operator (:=) assignment chain.
-// Tests that extractPendingAssignment handles named_expression nodes
-// in addition to regular assignment nodes.
-// ---------------------------------------------------------------------------
-describe('Python walrus operator (:=) assignment chain', () => {
-  const result = useDirectoryFixture('lang-resolution/python-walrus-chain');
-
-  it('detects User and Repo classes each with a save method', () => {
-    assertUserAndRepoDefinitions(result());
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Python match/case as-pattern binding: `case User() as u: u.save()`
-// Tests Phase 6 extractPatternBinding for Python's match statement.
-// ---------------------------------------------------------------------------
-describe('Python match/case as-pattern type binding', () => {
-  const result = useDirectoryFixture('lang-resolution/python-match-case');
-
-  it('detects User and Repo classes each with a save method', () => {
-    assertUserAndRepoDefinitions(result());
   });
 });
 
@@ -411,49 +396,7 @@ describe('Python chained method call resolution', () => {
   });
 
   it('detects get_user and save functions', () => {
-    const allSymbols = new Set([
-      ...getNodesByLabel(result(), 'Function'),
-      ...getNodesByLabel(result(), 'Method'),
-    ]);
-    assert.ok(allSymbols.has('get_user'));
-    assert.ok(allSymbols.has('save'));
-  });
-});
-
-// ---------------------------------------------------------------------------
-// for key, user in data.items() — dict.items() call iterable + tuple unpacking
-// ---------------------------------------------------------------------------
-describe('Python dict.items() for-loop resolution', () => {
-  const result = useDirectoryFixture('lang-resolution/python-dict-items-loop');
-
-  it('detects User class with save method', () => {
-    assert.ok(getNodesByLabel(result(), 'Class').includes('User'));
-  });
-});
-
-// ---------------------------------------------------------------------------
-// self.users member access iterable: for user in self.users
-// ---------------------------------------------------------------------------
-describe('Python member access iterable for-loop', () => {
-  const result = useDirectoryFixture('lang-resolution/python-member-access-for-loop');
-
-  it('detects User and Repo classes with save methods', () => {
-    assert.ok(getNodesByLabel(result(), 'Class').includes('User'));
-    assert.ok(getNodesByLabel(result(), 'Class').includes('Repo'));
-    assert.ok(getNodesByLabel(result(), 'Method').includes('save'));
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Python for-loop with call_expression iterable: for user in get_users()
-// Phase 7.3: call_expression iterable resolution via ReturnTypeLookup
-// ---------------------------------------------------------------------------
-describe('Python for-loop call_expression iterable resolution (Phase 7.3)', () => {
-  const result = useDirectoryFixture('lang-resolution/python-for-call-expr');
-
-  it('detects User and Repo classes with competing save methods', () => {
-    assert.ok(getNodesByLabel(result(), 'Class').includes('User'));
-    assert.ok(getNodesByLabel(result(), 'Class').includes('Repo'));
+    assertCallableNames(result(), ['get_user', 'save']);
   });
 });
 
@@ -581,22 +524,11 @@ describe('Python method chain binding via unified fixpoint (Phase 9C)', () => {
 // Phase B: Deep MRO — walkParentChain() at depth 2 (C→B→A)
 // greet() is defined on A, accessed via C. Tests BFS depth-2 parent traversal.
 // ---------------------------------------------------------------------------
-describe('Python grandparent method resolution via MRO (Phase B)', () => {
-  const result = useDirectoryFixture('lang-resolution/python-grandparent-resolution');
-
-  it('detects A, B, C, Greeting classes', () => {
-    const classes = getNodesByLabel(result(), 'Class');
-    assert.ok(classes.includes('A'));
-    assert.ok(classes.includes('B'));
-    assert.ok(classes.includes('C'));
-    assert.ok(classes.includes('Greeting'));
-  });
-
-  it('emits EXTENDS edges: B→A, C→B', () => {
-    const extends_ = getRelationships(result(), 'EXTENDS');
-    assert.ok(edgeSet(extends_).includes('B → A'));
-    assert.ok(edgeSet(extends_).includes('C → B'));
-  });
+describeInheritanceFixture({
+  suite: 'Python grandparent method resolution via MRO (Phase B)',
+  fixture: 'lang-resolution/python-grandparent-resolution',
+  classes: { name: 'detects A, B, C, Greeting classes', members: ['A', 'B', 'C', 'Greeting'] },
+  parents: { name: 'emits EXTENDS edges: B→A, C→B', members: ['B → A', 'C → B'] },
 });
 
 // ── Phase P: Default Parameter Arity Resolution ──────────────────────────

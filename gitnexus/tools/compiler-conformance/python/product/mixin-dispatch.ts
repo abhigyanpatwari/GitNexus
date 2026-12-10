@@ -1,79 +1,77 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import path from 'node:path';
-import fs from 'node:fs';
-import os from 'node:os';
 import {
   assertOneString,
+  describeInlineProjects,
   getRelationships,
   getResolutionOutcomes,
-  runInlineProject,
-  writeFixtureRepo,
+  type PipelineResult,
   useDirectoryFixture,
 } from '../support/fixtures.js';
 import { ordered } from '../support/ordered.mjs';
 
-// ---------------------------------------------------------------------------
-// Mixin self-dispatch: a method supplied only by a concrete subtype
-// ---------------------------------------------------------------------------
+function assertNoCall(result: PipelineResult, caller: string, target: string, reason?: string) {
+  const edges = getRelationships(result, 'CALLS').filter(
+    (edge) =>
+      edge.source === caller &&
+      edge.target === target &&
+      (reason === undefined || reason === edge.rel.reason),
+  );
+  assert.deepEqual(edges, []);
+}
+
+function suppressions(result: PipelineResult, name: string, reason: string, file?: string) {
+  return getResolutionOutcomes(result)
+    .filter((outcome) => outcome.kind === 'suppressed')
+    .filter(
+      (outcome) =>
+        outcome.name === name &&
+        outcome.reason === reason &&
+        (file === undefined || outcome.filePath === file),
+    );
+}
+
+function missingSubtype(className: string) {
+  return (result: PipelineResult) => {
+    const suffix = ':Class:' + className;
+    assert.ok(
+      suppressions(result, 'hook', 'receiver-unresolved').some((outcome) =>
+        outcome.candidateIds.some((id) => id.endsWith(suffix)),
+      ),
+      className,
+    );
+  };
+}
+
+function refusedCalls(calls: Readonly<Record<string, string>>, file?: string) {
+  return (result: PipelineResult) => {
+    for (const [caller, target] of Object.entries(calls)) {
+      assertNoCall(result, caller, target);
+      assert.ok(suppressions(result, target, 'receiver-unresolved', file).length, target);
+    }
+  };
+}
+
 describe('Python mixin self-dispatch', () => {
   const result = useDirectoryFixture('lang-resolution/python-mixin-self-dispatch');
 
   it('does not fan ordinary annotated receivers out through concrete subtypes', () => {
-    const annotatedFanout = getRelationships(result(), 'CALLS').filter(
-      (call) =>
-        call.source === 'call_annotated' &&
-        call.target === 'helper' &&
-        call.rel.reason === 'interface-dispatch',
-    );
-    assert.deepEqual(annotatedFanout, []);
+    assertNoCall(result(), 'call_annotated', 'helper', 'interface-dispatch');
   });
-
   it('does not treat a renamed classmethod receiver as instance dispatch', () => {
-    const classReceiverFanout = getRelationships(result(), 'CALLS').filter(
-      (call) =>
-        call.source === 'invoke' &&
-        call.target === 'class_only' &&
-        call.rel.reason === 'interface-dispatch',
-    );
-    assert.deepEqual(classReceiverFanout, []);
-    assert.equal(
-      getResolutionOutcomes(result()).some(
-        (outcome) =>
-          outcome.kind === 'suppressed' &&
-          outcome.filePath === 'mixins.py' &&
-          outcome.name === 'class_only' &&
-          outcome.reason === 'receiver-unresolved',
-      ),
-      false,
-    );
+    assertNoCall(result(), 'invoke', 'class_only', 'interface-dispatch');
+    assert.deepEqual(suppressions(result(), 'class_only', 'receiver-unresolved', 'mixins.py'), []);
   });
-
   it('does not use pseudo-receivers or captured classmethod receivers for instance fan-out', () => {
-    const falseFanout = getRelationships(result(), 'CALLS').filter(
-      (call) =>
-        call.rel.reason === 'interface-dispatch' &&
-        ((call.source === 'variadic_dispatch' && call.target === 'variadic_target') ||
-          (call.source === 'inner' && call.target === 'instance_only')),
-    );
-    assert.deepEqual(falseFanout, []);
+    assertNoCall(result(), 'variadic_dispatch', 'variadic_target', 'interface-dispatch');
+    assertNoCall(result(), 'inner', 'instance_only', 'interface-dispatch');
   });
-
   it('suppresses a missing self member instead of falling back to a same-named free function', () => {
-    const missingCalls = getRelationships(result(), 'CALLS').filter(
-      (call) => call.source === 'missing' && call.target === 'missing_target',
-    );
-    assert.deepEqual(missingCalls, []);
-    assert.equal(
-      getResolutionOutcomes(result()).some(
-        (outcome) =>
-          outcome.kind === 'suppressed' &&
-          outcome.filePath === 'mixins.py' &&
-          outcome.name === 'missing_target' &&
-          outcome.reason === 'receiver-unresolved' &&
-          outcome.receiverOrigin === 'in-program',
+    assertNoCall(result(), 'missing', 'missing_target');
+    assert.ok(
+      suppressions(result(), 'missing_target', 'receiver-unresolved', 'mixins.py').some(
+        (outcome) => outcome.receiverOrigin === 'in-program',
       ),
-      true,
     );
   });
 
@@ -105,110 +103,71 @@ describe('Python mixin self-dispatch', () => {
   });
 
   it('keeps duplicate same-owner definitions ambiguous without generic Python call arity', () => {
-    const duplicateCalls = getRelationships(result(), 'CALLS').filter(
-      (call) => call.source === 'dispatch_duplicate' && call.target === 'duplicate_hook',
-    );
-    assert.deepEqual(duplicateCalls, []);
-    assert.equal(
-      getResolutionOutcomes(result()).some(
-        (outcome) =>
-          outcome.kind === 'suppressed' &&
-          outcome.filePath === 'mixins.py' &&
-          outcome.name === 'duplicate_hook' &&
-          outcome.reason === 'member-lookup-ambiguous',
-      ),
-      true,
+    assertNoCall(result(), 'dispatch_duplicate', 'duplicate_hook');
+    assert.ok(
+      suppressions(result(), 'duplicate_hook', 'member-lookup-ambiguous', 'mixins.py').length,
     );
   });
 });
 
-describe('Python unproven subtype methods', () => {
-  it(
-    'keeps unproven subtype targets unresolved beside a concrete sibling',
-    { timeout: 60000 },
-    async () => {
-      const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-unproven-subtype-'));
-      try {
-        writeFixtureRepo(repoDir, {
-          'worker.py': [
-            'from abc import ABC, abstractmethod as am',
-            'class Mixin:',
-            '    def dispatch(self):',
-            '        return self.hook()',
-            'class Concrete(Mixin):',
-            '    def hook(self):',
-            '        return 0',
-            'class AbstractWorker(Mixin, ABC):',
-            '    @am',
-            '    def hook(self):',
-            '        return 1',
-            'class Receiverless(Mixin):',
-            '    def hook():',
-            '        pass',
-          ].join('\n'),
-        });
-        const result = await runInlineProject('inline/unproven-subtype', repoDir, () => {});
-
-        const unresolved = getResolutionOutcomes(result)
-          .filter((outcome) => outcome.kind === 'suppressed')
-          .filter((outcome) => outcome.name === 'hook' && outcome.reason === 'receiver-unresolved');
-        assert.deepEqual(ordered(unresolved.flatMap((outcome) => outcome.candidateIds)), [
-          // AbstractWorker.hook (line 10) and Receiverless.hook (line 13).
-          'def:worker.py#10:4:Method:hook',
-          'def:worker.py#13:4:Method:hook',
-        ]);
-      } finally {
-        fs.rmSync(repoDir, { recursive: true, force: true });
-      }
+describeInlineProjects('Python unproven subtype methods', [
+  {
+    name: 'keeps unproven subtype targets unresolved beside a concrete sibling',
+    id: 'inline/unproven-subtype',
+    files: {
+      'worker.py': `from abc import ABC, abstractmethod as am
+class Mixin:
+    def dispatch(self):
+        return self.hook()
+class Concrete(Mixin):
+    def hook(self):
+        return 0
+class AbstractWorker(Mixin, ABC):
+    @am
+    def hook(self):
+        return 1
+class Receiverless(Mixin):
+    def hook():
+        pass`,
     },
-  );
-
-  it(
-    'marks a member-less intermediate subtype partial and keeps the leaf edge',
-    { timeout: 60000 },
-    async () => {
-      const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-intermediate-subtype-'));
-      try {
-        writeFixtureRepo(repoDir, {
-          'worker.py': [
-            'class Mixin:',
-            '    def dispatch(self):',
-            '        return self.hook()',
-            // Base() is instantiable, and its dispatch() raises AttributeError.
-            'class Base(Mixin):',
-            '    pass',
-            'class Impl(Base):',
-            '    def hook(self):',
-            '        return 1',
-          ].join('\n'),
-        });
-        const result = await runInlineProject('inline/intermediate-subtype', repoDir, () => {});
-
-        assertOneString(
-          getResolutionOutcomes(result)
-            .filter((outcome) => outcome.kind === 'suppressed')
-            .filter(
-              (outcome) => outcome.name === 'hook' && outcome.reason === 'receiver-unresolved',
-            )
-            .flatMap((outcome) => outcome.candidateIds),
-          /:Class:Base$/,
-        );
-      } finally {
-        fs.rmSync(repoDir, { recursive: true, force: true });
-      }
+    verify(result) {
+      const ids = suppressions(result, 'hook', 'receiver-unresolved').flatMap(
+        (o) => o.candidateIds,
+      );
+      assert.deepEqual(ordered(ids), [
+        'def:worker.py#10:4:Method:hook',
+        'def:worker.py#13:4:Method:hook',
+      ]);
     },
-  );
-});
+  },
+  {
+    name: 'marks a member-less intermediate subtype partial and keeps the leaf edge',
+    id: 'inline/intermediate-subtype',
+    files: {
+      'worker.py': `class Mixin:
+    def dispatch(self):
+        return self.hook()
+class Base(Mixin):
+    pass
+class Impl(Base):
+    def hook(self):
+        return 1`,
+    },
+    verify(result) {
+      const ids = suppressions(result, 'hook', 'receiver-unresolved').flatMap(
+        (o) => o.candidateIds,
+      );
+      assertOneString(ids, /:Class:Base$/);
+    },
+  },
+]);
 
-// ---------------------------------------------------------------------------
-// Incomplete Python inheritance must not invent an MRO binding
-// ---------------------------------------------------------------------------
-describe('Python incomplete inheritance', () => {
-  it('records a missing subtype alongside a valid sibling target', { timeout: 60000 }, async () => {
-    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-missing-subtype-'));
-    try {
-      writeFixtureRepo(repoDir, {
-        'case.py': `class Mixin:
+describeInlineProjects('Python incomplete inheritance', [
+  {
+    name: 'records a missing subtype alongside a valid sibling target',
+    id: 'inline/missing-subtype',
+    files: {
+      'case.py': `class Mixin:
     def dispatch(self):
         return self.hook()
 
@@ -219,32 +178,14 @@ class HasHook(Mixin):
 class MissingHook(Mixin):
     pass
 `,
-      });
-      const result = await runInlineProject('inline/missing-subtype', repoDir, () => {});
-
-      assert.equal(
-        getResolutionOutcomes(result).some(
-          (outcome) =>
-            outcome.kind === 'suppressed' &&
-            outcome.name === 'hook' &&
-            outcome.reason === 'receiver-unresolved' &&
-            outcome.candidateIds.some((id) => id.endsWith(':Class:MissingHook')),
-        ),
-        true,
-      );
-    } finally {
-      fs.rmSync(repoDir, { recursive: true, force: true });
-    }
-  });
-
-  it(
-    'retains explicit annotated parameters under an outer staticmethod',
-    { timeout: 60000 },
-    async () => {
-      const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-stacked-staticmethod-'));
-      try {
-        writeFixtureRepo(repoDir, {
-          'case.py': `class Service:
+    },
+    verify: missingSubtype('MissingHook'),
+  },
+  {
+    name: 'retains explicit annotated parameters under an outer staticmethod',
+    id: 'inline/stacked-staticmethod',
+    files: {
+      'case.py': `class Service:
     def work(self):
         pass
 
@@ -257,22 +198,13 @@ class Mixin:
     def dispatch(obj: Service):
         return obj.work()
 `,
-        });
-        await runInlineProject('inline/stacked-staticmethod', repoDir, () => {});
-      } finally {
-        fs.rmSync(repoDir, { recursive: true, force: true });
-      }
     },
-  );
-
-  it(
-    'does not trust shadowed decorator spellings or receiver annotations',
-    { timeout: 60000 },
-    async () => {
-      const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-decorator-shadow-'));
-      try {
-        writeFixtureRepo(repoDir, {
-          'case.py': `from builtins import classmethod as override
+  },
+  {
+    name: 'does not trust shadowed decorator spellings or receiver annotations',
+    id: 'inline/decorator-shadow',
+    files: {
+      'case.py': `from builtins import classmethod as override
 from builtins import classmethod as cm
 from builtins import classmethod as abstractmethod
 
@@ -303,43 +235,19 @@ class Mixin:
     def qualified_hook(self): pass
     def annotated_hook(self): pass
 `,
-        });
-        const result = await runInlineProject('inline/decorator-shadow', repoDir, () => {});
-        const calls = getRelationships(result, 'CALLS');
-        for (const [source, target] of [
-          ['bare', 'bare_hook'],
-          ['abstract_alias', 'abstract_alias_hook'],
-          ['qualified', 'qualified_hook'],
-          ['annotated', 'annotated_hook'],
-        ]) {
-          assert.deepEqual(
-            calls.filter((edge) => edge.source === source && edge.target === target),
-            [],
-          );
-          assert.equal(
-            getResolutionOutcomes(result).some(
-              (outcome) =>
-                outcome.kind === 'suppressed' &&
-                outcome.name === target &&
-                outcome.reason === 'receiver-unresolved',
-            ),
-            true,
-          );
-        }
-      } finally {
-        fs.rmSync(repoDir, { recursive: true, force: true });
-      }
     },
-  );
-
-  it(
-    'keeps proven property accessors while declining unverified decorator names',
-    { timeout: 60000 },
-    async () => {
-      const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-known-decorators-'));
-      try {
-        writeFixtureRepo(repoDir, {
-          'case.py': `import abc
+    verify: refusedCalls({
+      bare: 'bare_hook',
+      abstract_alias: 'abstract_alias_hook',
+      qualified: 'qualified_hook',
+      annotated: 'annotated_hook',
+    }),
+  },
+  {
+    name: 'keeps proven property accessors while declining unverified decorator names',
+    id: 'inline/known-decorators',
+    files: {
+      'case.py': `import abc
 import typing
 
 class Standard:
@@ -408,68 +316,19 @@ class ReboundProperty:
 
     def rebound_helper(self): pass
 `,
-        });
-        const result = await runInlineProject('inline/known-decorators', repoDir, () => {});
-        const calls = getRelationships(result, 'CALLS');
-
-        for (const [source, target] of [
-          ['abstract', 'abstract_helper'],
-          ['overridden', 'override_helper'],
-        ]) {
-          assert.deepEqual(
-            calls.filter((edge) => edge.source === source && edge.target === target),
-            [],
-          );
-          assert.equal(
-            getResolutionOutcomes(result).some(
-              (outcome) =>
-                outcome.kind === 'suppressed' &&
-                outcome.name === target &&
-                outcome.reason === 'receiver-unresolved',
-            ),
-            true,
-          );
-        }
-        assert.deepEqual(
-          calls.filter((edge) => edge.source === 'field' && edge.target === 'wrapped_helper'),
-          [],
-        );
-        assert.deepEqual(
-          calls.filter((edge) => edge.source === 'rebound' && edge.target === 'rebound_helper'),
-          [],
-        );
-        assert.equal(
-          getResolutionOutcomes(result).some(
-            (outcome) =>
-              outcome.kind === 'suppressed' &&
-              outcome.name === 'wrapped_helper' &&
-              outcome.reason === 'receiver-unresolved',
-          ),
-          true,
-        );
-        assert.equal(
-          getResolutionOutcomes(result).some(
-            (outcome) =>
-              outcome.kind === 'suppressed' &&
-              outcome.name === 'rebound_helper' &&
-              outcome.reason === 'receiver-unresolved',
-          ),
-          true,
-        );
-      } finally {
-        fs.rmSync(repoDir, { recursive: true, force: true });
-      }
     },
-  );
-
-  it(
-    'does not infer instance dispatch through an aliased classmethod decorator',
-    { timeout: 60000 },
-    async () => {
-      const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-classmethod-alias-'));
-      try {
-        writeFixtureRepo(repoDir, {
-          'case.py': `from builtins import classmethod as cm
+    verify: refusedCalls({
+      abstract: 'abstract_helper',
+      overridden: 'override_helper',
+      field: 'wrapped_helper',
+      rebound: 'rebound_helper',
+    }),
+  },
+  {
+    name: 'does not infer instance dispatch through an aliased classmethod decorator',
+    id: 'inline/classmethod-alias',
+    files: {
+      'case.py': `from builtins import classmethod as cm
 
 class Child:
     def nested_hook(self):
@@ -513,87 +372,22 @@ class Worker(Mixin):
     def hook(self):
         pass
 `,
-        });
-        const result = await runInlineProject('inline/classmethod-alias', repoDir, () => {});
-        assert.deepEqual(
-          getRelationships(result, 'CALLS').filter(
-            (edge) => edge.source === 'dispatch' && edge.target === 'hook',
-          ),
-          [],
-        );
-        assert.deepEqual(
-          getRelationships(result, 'CALLS').filter(
-            (edge) => edge.source === 'compound_false' && edge.target === 'nested_hook',
-          ),
-          [],
-        );
-        assert.deepEqual(
-          getRelationships(result, 'CALLS').filter(
-            (edge) => edge.source === 'direct_false' && edge.target === 'own_hook',
-          ),
-          [],
-        );
-        assert.deepEqual(
-          getRelationships(result, 'CALLS').filter(
-            (edge) => edge.source === 'unicode_false' && edge.target === 'unicode_helper',
-          ),
-          [],
-        );
-
-        assert.equal(
-          getResolutionOutcomes(result).some(
-            (outcome) =>
-              outcome.kind === 'suppressed' &&
-              outcome.filePath === 'case.py' &&
-              outcome.name === 'hook' &&
-              outcome.reason === 'receiver-unresolved',
-          ),
-          true,
-        );
-        assert.equal(
-          getResolutionOutcomes(result).some(
-            (outcome) =>
-              outcome.kind === 'suppressed' &&
-              outcome.filePath === 'case.py' &&
-              outcome.name === 'own_hook' &&
-              outcome.reason === 'receiver-unresolved',
-          ),
-          true,
-        );
-        assert.equal(
-          getResolutionOutcomes(result).some(
-            (outcome) =>
-              outcome.kind === 'suppressed' &&
-              outcome.filePath === 'case.py' &&
-              outcome.name === 'unicode_helper' &&
-              outcome.reason === 'receiver-unresolved',
-          ),
-          true,
-        );
-        assert.equal(
-          getResolutionOutcomes(result).some(
-            (outcome) =>
-              outcome.kind === 'suppressed' &&
-              outcome.filePath === 'case.py' &&
-              outcome.name === 'nested_hook' &&
-              outcome.reason === 'receiver-unresolved',
-          ),
-          true,
-        );
-      } finally {
-        fs.rmSync(repoDir, { recursive: true, force: true });
-      }
     },
-  );
-
-  it(
-    'ignores a self-named external base without losing the class for its children',
-    { timeout: 60000 },
-    async () => {
-      const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-self-parent-'));
-      try {
-        writeFixtureRepo(repoDir, {
-          'case.py': `import unittest
+    verify: refusedCalls(
+      {
+        dispatch: 'hook',
+        compound_false: 'nested_hook',
+        direct_false: 'own_hook',
+        unicode_false: 'unicode_helper',
+      },
+      'case.py',
+    ),
+  },
+  {
+    name: 'ignores a self-named external base without losing the class for its children',
+    id: 'inline/self-parent',
+    files: {
+      'case.py': `import unittest
 
 class TestCase(unittest.TestCase):
     def project_helper(self):
@@ -603,31 +397,24 @@ class Child(TestCase):
     def call(self):
         return self.project_helper()
 `,
-        });
-        const result = await runInlineProject('inline/self-parent', repoDir, () => {});
-        const extendsEdges = getRelationships(result, 'EXTENDS');
-        assert.equal(
-          extendsEdges.some((edge) => edge.rel.sourceId === edge.rel.targetId),
-          false,
-        );
-        assert.deepEqual(
-          extendsEdges.map((edge) => `${edge.source}->${edge.target}`),
-          ['Child->TestCase'],
-        );
-      } finally {
-        fs.rmSync(repoDir, { recursive: true, force: true });
-      }
     },
-  );
-
-  it(
-    'keeps an unindexed earlier base unresolved while retaining direct overrides',
-    { timeout: 60000 },
-    async () => {
-      const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-unknown-base-'));
-      try {
-        writeFixtureRepo(repoDir, {
-          'case.py': `import external
+    verify(result) {
+      const edges = getRelationships(result, 'EXTENDS');
+      assert.equal(
+        edges.some((edge) => edge.rel.sourceId === edge.rel.targetId),
+        false,
+      );
+      assert.deepEqual(
+        edges.map((edge) => `${edge.source}->${edge.target}`),
+        ['Child->TestCase'],
+      );
+    },
+  },
+  {
+    name: 'keeps an unindexed earlier base unresolved while retaining direct overrides',
+    id: 'inline/unknown-base',
+    files: {
+      'case.py': `import external
 
 class HookMixin:
     def dispatch(self):
@@ -648,35 +435,14 @@ class DirectWorker(HookMixin, external.Parent, First, Second):
     def hook(self):
         return 3
 `,
-        });
-        const result = await runInlineProject('inline/unknown-base', repoDir, () => {});
-
-        // The external parent may supply hook at runtime, so First and Second
-        // are not proven targets. DirectWorker's own method still binds first.
-        assert.equal(
-          getResolutionOutcomes(result).some(
-            (outcome) =>
-              outcome.kind === 'suppressed' &&
-              outcome.name === 'hook' &&
-              outcome.reason === 'receiver-unresolved' &&
-              outcome.candidateIds.some((id) => id.endsWith(':Class:Worker')),
-          ),
-          true,
-        );
-      } finally {
-        fs.rmSync(repoDir, { recursive: true, force: true });
-      }
     },
-  );
-
-  it(
-    'records partial coverage when the final known MRO owner has an unindexed base',
-    { timeout: 60000 },
-    async () => {
-      const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-unknown-tail-'));
-      try {
-        writeFixtureRepo(repoDir, {
-          'case.py': `import external
+    verify: missingSubtype('Worker'),
+  },
+  {
+    name: 'records partial coverage when the final known MRO owner has an unindexed base',
+    id: 'inline/unknown-tail',
+    files: {
+      'case.py': `import external
 
 class HookMixin:
     def dispatch(self):
@@ -692,22 +458,7 @@ class DirectWorker(HookMixin):
     def hook(self):
         return 1
 `,
-        });
-        const result = await runInlineProject('inline/unknown-tail', repoDir, () => {});
-
-        assert.equal(
-          getResolutionOutcomes(result).some(
-            (outcome) =>
-              outcome.kind === 'suppressed' &&
-              outcome.name === 'hook' &&
-              outcome.reason === 'receiver-unresolved' &&
-              outcome.candidateIds.some((id) => id.endsWith(':Class:Worker')),
-          ),
-          true,
-        );
-      } finally {
-        fs.rmSync(repoDir, { recursive: true, force: true });
-      }
     },
-  );
-});
+    verify: missingSubtype('Worker'),
+  },
+]);

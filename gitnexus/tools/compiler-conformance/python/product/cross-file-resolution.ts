@@ -2,14 +2,62 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   assertIncludes,
-  edgeSet,
   getNodesByLabel,
   getNodesByLabelFull,
   getRelationships,
   useFixture,
   useDirectoryFixture,
 } from '../support/fixtures.js';
-import { ordered } from '../support/ordered.mjs';
+import { describeInheritanceFixture } from '../support/model-assertions.js';
+import type { PipelineResult } from '../support/fixtures.js';
+
+type FixtureResult = () => PipelineResult;
+
+function functionNode(result: PipelineResult, name: string, file?: string) {
+  return getNodesByLabelFull(result, 'Function').find(
+    (node) => node.name === name && (file === undefined || node.properties.filePath === file),
+  );
+}
+
+function checkAbstractFlags(
+  result: FixtureResult,
+  cases: readonly (readonly [title: string, method: string, expected: boolean, file?: string])[],
+) {
+  for (const [title, name, expected, file] of cases) {
+    it(title, () => {
+      const entry = functionNode(result(), name, file);
+      if (entry?.properties.isAbstract !== undefined)
+        assert.equal(entry.properties.isAbstract, expected);
+    });
+  }
+}
+
+function checkParameterTypes(
+  result: FixtureResult,
+  cases: readonly (readonly [
+    title: string,
+    method: string,
+    expected: readonly string[],
+    file?: string,
+  ])[],
+) {
+  for (const [title, name, expected, file] of cases) {
+    it(title, () => {
+      const entry = functionNode(result(), name, file);
+      const params = entry?.properties.parameterTypes;
+      if (params !== undefined) {
+        for (const param of expected) assert.ok(params.includes(param), param);
+      }
+    });
+  }
+}
+
+function assertMethodTargets(result: PipelineResult, owner: string, required: readonly string[]) {
+  const methods = getRelationships(result, 'HAS_METHOD')
+    .filter((edge) => edge.source === owner)
+    .map((edge) => edge.target);
+  assertIncludes(methods, required);
+}
 
 // ---------------------------------------------------------------------------
 // Phase 14: Cross-file binding propagation
@@ -26,8 +74,7 @@ describe('Python cross-file binding propagation', () => {
   });
 
   it('detects get_user and run functions', () => {
-    assert.ok(getNodesByLabel(result(), 'Function').includes('get_user'));
-    assert.ok(getNodesByLabel(result(), 'Function').includes('run'));
+    assertIncludes(getNodesByLabel(result(), 'Function'), ['get_user', 'run']);
   });
 
   it('emits IMPORTS edge from app.py to models.py', () => {
@@ -39,11 +86,7 @@ describe('Python cross-file binding propagation', () => {
   });
 
   it('emits HAS_METHOD edges linking save and get_name to User', () => {
-    const hasMethod = getRelationships(result(), 'HAS_METHOD');
-    const saveEdge = hasMethod.find((e) => e.source === 'User' && e.target === 'save');
-    const getNameEdge = hasMethod.find((e) => e.source === 'User' && e.target === 'get_name');
-    assert.notEqual(saveEdge, undefined);
-    assert.notEqual(getNameEdge, undefined);
+    assertMethodTargets(result(), 'User', ['save', 'get_name']);
   });
 });
 
@@ -230,25 +273,15 @@ describe('Python method enrichment', () => {
   const result = useDirectoryFixture('lang-resolution/python-method-enrichment');
 
   it('detects Animal and Dog classes', () => {
-    const classes = getNodesByLabel(result(), 'Class');
-    assert.ok(classes.includes('Animal'));
-    assert.ok(classes.includes('Dog'));
+    assertIncludes(getNodesByLabel(result(), 'Class'), ['Animal', 'Dog']);
   });
 
   it('emits HAS_METHOD edges for Animal methods', () => {
-    const hasMethod = getRelationships(result(), 'HAS_METHOD');
-    const animalMethods = ordered(
-      hasMethod.filter((e) => e.source === 'Animal').map((e) => e.target),
-    );
-    assert.ok(animalMethods.includes('speak'));
-    assert.ok(animalMethods.includes('classify'));
-    assert.ok(animalMethods.includes('breathe'));
+    assertMethodTargets(result(), 'Animal', ['speak', 'classify', 'breathe']);
   });
 
   it('emits HAS_METHOD edge for Dog.speak', () => {
-    const hasMethod = getRelationships(result(), 'HAS_METHOD');
-    const dogSpeak = hasMethod.find((e) => e.source === 'Dog' && e.target === 'speak');
-    assert.notEqual(dogSpeak, undefined);
+    assertMethodTargets(result(), 'Dog', ['speak']);
   });
 
   it('emits EXTENDS edge Dog -> Animal', () => {
@@ -257,30 +290,13 @@ describe('Python method enrichment', () => {
     assert.notEqual(dogExtends, undefined);
   });
 
-  it('marks @abstractmethod speak as isAbstract (conditional)', () => {
-    const methods = getNodesByLabelFull(result(), 'Function');
-    const speak = methods.find((n) => n.name === 'speak' && n.properties.filePath === 'models.py');
-    if (speak?.properties.isAbstract !== undefined) {
-      assert.equal(speak.properties.isAbstract, true);
-    }
-  });
-
-  it('marks breathe as NOT isAbstract (conditional)', () => {
-    const methods = getNodesByLabelFull(result(), 'Function');
-    const breathe = methods.find((n) => n.name === 'breathe');
-    if (breathe?.properties.isAbstract !== undefined) {
-      assert.equal(breathe.properties.isAbstract, false);
-    }
-  });
-
-  it('populates parameterTypes for classify (conditional)', () => {
-    const methods = getNodesByLabelFull(result(), 'Function');
-    const classify = methods.find((n) => n.name === 'classify');
-    if (classify?.properties.parameterTypes !== undefined) {
-      const params = classify.properties.parameterTypes;
-      assert.ok(params.includes('str'));
-    }
-  });
+  checkAbstractFlags(result, [
+    ['marks @abstractmethod speak as isAbstract (conditional)', 'speak', true, 'models.py'],
+    ['marks breathe as NOT isAbstract (conditional)', 'breathe', false],
+  ]);
+  checkParameterTypes(result, [
+    ['populates parameterTypes for classify (conditional)', 'classify', ['str']],
+  ]);
 });
 
 // ---------------------------------------------------------------------------
@@ -305,33 +321,20 @@ describe('Python overload dispatch', () => {
   });
 
   it('emits HAS_METHOD for Formatter.format and Formatter.format_with_prefix', () => {
-    const hasMethod = getRelationships(result(), 'HAS_METHOD');
-    const fmtFormat = hasMethod.find((e) => e.source === 'Formatter' && e.target === 'format');
-    const fmtPrefix = hasMethod.find(
-      (e) => e.source === 'Formatter' && e.target === 'format_with_prefix',
-    );
-    assert.notEqual(fmtFormat, undefined);
-    assert.notEqual(fmtPrefix, undefined);
+    assertMethodTargets(result(), 'Formatter', ['format', 'format_with_prefix']);
   });
-
-  it('populates parameterTypes for format_with_prefix (conditional)', () => {
-    const methods = getNodesByLabelFull(result(), 'Function');
-    const fwp = methods.find((n) => n.name === 'format_with_prefix');
-    if (fwp?.properties.parameterTypes !== undefined) {
-      const params = fwp.properties.parameterTypes;
-      assert.ok(params.includes('str'));
-    }
-  });
-
-  it('populates parameterTypes for format_text_with_width (conditional)', () => {
-    const fns = getNodesByLabelFull(result(), 'Function');
-    const ftw = fns.find((n) => n.name === 'format_text_with_width');
-    if (ftw?.properties.parameterTypes !== undefined) {
-      const params = ftw.properties.parameterTypes;
-      assert.ok(params.includes('str'));
-      assert.ok(params.includes('int'));
-    }
-  });
+  checkParameterTypes(result, [
+    [
+      'populates parameterTypes for format_with_prefix (conditional)',
+      'format_with_prefix',
+      ['str'],
+    ],
+    [
+      'populates parameterTypes for format_text_with_width (conditional)',
+      'format_text_with_width',
+      ['str', 'int'],
+    ],
+  ]);
 });
 
 // ---------------------------------------------------------------------------
@@ -344,9 +347,7 @@ describe('Python abstract dispatch', () => {
   const result = useDirectoryFixture('lang-resolution/python-abstract-dispatch');
 
   it('detects Repository and SqlRepository classes', () => {
-    const classes = getNodesByLabel(result(), 'Class');
-    assert.ok(classes.includes('Repository'));
-    assert.ok(classes.includes('SqlRepository'));
+    assertIncludes(getNodesByLabel(result(), 'Class'), ['Repository', 'SqlRepository']);
   });
 
   it('emits EXTENDS edge SqlRepository -> Repository', () => {
@@ -355,54 +356,19 @@ describe('Python abstract dispatch', () => {
     assert.notEqual(edge, undefined);
   });
 
-  it('emits HAS_METHOD edges for Repository.find and Repository.save', () => {
-    const hasMethod = getRelationships(result(), 'HAS_METHOD');
-    const repoFind = hasMethod.find((e) => e.source === 'Repository' && e.target === 'find');
-    const repoSave = hasMethod.find((e) => e.source === 'Repository' && e.target === 'save');
-    assert.notEqual(repoFind, undefined);
-    assert.notEqual(repoSave, undefined);
-  });
-
-  it('emits HAS_METHOD edges for SqlRepository.find and SqlRepository.save', () => {
-    const hasMethod = getRelationships(result(), 'HAS_METHOD');
-    const sqlFind = hasMethod.find((e) => e.source === 'SqlRepository' && e.target === 'find');
-    const sqlSave = hasMethod.find((e) => e.source === 'SqlRepository' && e.target === 'save');
-    assert.notEqual(sqlFind, undefined);
-    assert.notEqual(sqlSave, undefined);
-  });
-
-  it('marks base Repository.find as isAbstract (conditional)', () => {
-    const methods = getNodesByLabelFull(result(), 'Function');
-    const baseFind = methods.find((n) => n.name === 'find' && n.properties.filePath === 'base.py');
-    if (baseFind?.properties.isAbstract !== undefined) {
-      assert.equal(baseFind.properties.isAbstract, true);
-    }
-  });
-
-  it('marks base Repository.save as isAbstract (conditional)', () => {
-    const methods = getNodesByLabelFull(result(), 'Function');
-    const baseSave = methods.find((n) => n.name === 'save' && n.properties.filePath === 'base.py');
-    if (baseSave?.properties.isAbstract !== undefined) {
-      assert.equal(baseSave.properties.isAbstract, true);
-    }
-  });
-
-  it('marks concrete SqlRepository.find as NOT isAbstract (conditional)', () => {
-    const methods = getNodesByLabelFull(result(), 'Function');
-    const sqlFind = methods.find((n) => n.name === 'find' && n.properties.filePath === 'impl.py');
-    if (sqlFind?.properties.isAbstract !== undefined) {
-      assert.equal(sqlFind.properties.isAbstract, false);
-    }
-  });
-
-  it('populates parameterTypes for Repository.find (conditional)', () => {
-    const methods = getNodesByLabelFull(result(), 'Function');
-    const baseFind = methods.find((n) => n.name === 'find' && n.properties.filePath === 'base.py');
-    if (baseFind?.properties.parameterTypes !== undefined) {
-      const params = baseFind.properties.parameterTypes;
-      assert.ok(params.includes('int'));
-    }
-  });
+  for (const owner of ['Repository', 'SqlRepository']) {
+    it(`emits HAS_METHOD edges for ${owner}.find and ${owner}.save`, () => {
+      assertMethodTargets(result(), owner, ['find', 'save']);
+    });
+  }
+  checkAbstractFlags(result, [
+    ['marks base Repository.find as isAbstract (conditional)', 'find', true, 'base.py'],
+    ['marks base Repository.save as isAbstract (conditional)', 'save', true, 'base.py'],
+    ['marks concrete SqlRepository.find as NOT isAbstract (conditional)', 'find', false, 'impl.py'],
+  ]);
+  checkParameterTypes(result, [
+    ['populates parameterTypes for Repository.find (conditional)', 'find', ['int'], 'base.py'],
+  ]);
 
   it('does not emit METHOD_IMPLEMENTS for abstract-class inheritance (only interface/trait parents)', () => {
     // Python ABC is modelled as a Class with EXTENDS (not Interface with IMPLEMENTS),
@@ -418,36 +384,24 @@ describe('Python abstract dispatch', () => {
 // ---------------------------------------------------------------------------
 // SM-9: inherited method resolution — child.parent_method() via C3 parent walk
 // ---------------------------------------------------------------------------
-describe('Python Child extends Parent — inherited method resolution (SM-9)', () => {
-  const result = useDirectoryFixture('lang-resolution/python-child-extends-parent');
-
-  it('detects Parent and Child classes', () => {
-    const classes = getNodesByLabel(result(), 'Class');
-    assert.ok(classes.includes('Parent'));
-    assert.ok(classes.includes('Child'));
-  });
-
-  it('emits EXTENDS edge: Child → Parent', () => {
-    const extends_ = getRelationships(result(), 'EXTENDS');
-    assert.ok(edgeSet(extends_).includes('Child → Parent'));
-  });
+describeInheritanceFixture({
+  suite: 'Python Child extends Parent — inherited method resolution (SM-9)',
+  fixture: 'lang-resolution/python-child-extends-parent',
+  classes: { name: 'detects Parent and Child classes', members: ['Parent', 'Child'] },
+  parents: { name: 'emits EXTENDS edge: Child → Parent', members: ['Child → Parent'] },
 });
 
-describe('Python Grandchild→Child→Parent — 3-level C3 MRO walk (SM-11)', () => {
-  const result = useDirectoryFixture('lang-resolution/python-multi-level-mro');
-
-  it('detects Grandparent, Parent, and Child classes', () => {
-    const classes = getNodesByLabel(result(), 'Class');
-    assert.ok(classes.includes('Grandparent'));
-    assert.ok(classes.includes('Parent'));
-    assert.ok(classes.includes('Child'));
-  });
-
-  it('emits EXTENDS chain: Child → Parent, Parent → Grandparent', () => {
-    const extends_ = getRelationships(result(), 'EXTENDS');
-    assert.ok(edgeSet(extends_).includes('Child → Parent'));
-    assert.ok(edgeSet(extends_).includes('Parent → Grandparent'));
-  });
+describeInheritanceFixture({
+  suite: 'Python Grandchild→Child→Parent — 3-level C3 MRO walk (SM-11)',
+  fixture: 'lang-resolution/python-multi-level-mro',
+  classes: {
+    name: 'detects Grandparent, Parent, and Child classes',
+    members: ['Grandparent', 'Parent', 'Child'],
+  },
+  parents: {
+    name: 'emits EXTENDS chain: Child → Parent, Parent → Grandparent',
+    members: ['Child → Parent', 'Parent → Grandparent'],
+  },
 });
 
 // ---------------------------------------------------------------------------
