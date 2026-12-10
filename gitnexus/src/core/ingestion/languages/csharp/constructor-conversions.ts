@@ -323,12 +323,13 @@ function operatorMatch(
   to: Operand,
   op: SymbolDefinition,
   context: ConversionContext,
+  constant?: string | null,
 ): Match {
   const input = (op.declaredParameterTypes ?? op.parameterTypes)?.[0];
   if (!input || !op.returnType) return 'unknown';
   const parameter = constructorOperand(input, context, op);
   const result = constructorOperand(op.returnType, context, op);
-  const before = standardConversion(from, parameter, context);
+  const before = standardConversion(from, parameter, context, constant);
   const after = standardConversion(result, to, context);
   if (before === 'inapplicable' || after === 'inapplicable') return 'inapplicable';
   return before === 'applicable' && after === 'applicable' ? 'applicable' : 'unknown';
@@ -353,7 +354,13 @@ export function implicitConversion(
   const matches = [...owners]
     .flatMap((id) => operators.get(id) ?? [])
     .map((op) =>
-      operatorMatch(from.underlying && to.underlying ? source : from, target, op, context),
+      operatorMatch(
+        from.underlying && to.underlying ? source : from,
+        target,
+        op,
+        context,
+        constant,
+      ),
     )
     .filter((match) => match !== 'inapplicable');
   if (matches.length === 0) return 'inapplicable';

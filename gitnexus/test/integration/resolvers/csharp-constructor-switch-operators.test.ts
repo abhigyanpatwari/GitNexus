@@ -1,0 +1,65 @@
+import { describe, expect, it } from 'vitest';
+import { usePersistedMethodCalls } from '../../helpers/persisted-method-calls.js';
+
+const source = `using static Matrix.Shelf;
+namespace Matrix;
+public static class Witness { public static string Last; }
+public static class Shelf {
+    public class Widget {}
+    public struct Small {
+        public static implicit operator Small(byte value) => default;
+    }
+    public class Only {
+        public Only(object value) { Witness.Last = "object"; }
+    }
+    public class Choice {
+        public Choice(object value) { Witness.Last = "object"; }
+        public Choice(Small value) { Witness.Last = "small"; }
+    }
+}
+public class Cases {
+    public static object CaseConstant() => new Choice(1);
+    public static object CaseLarge() => new Choice(256);
+    public static object CaseVariable() { int x=1; return new Choice(x); }
+    public static object CaseByte() { byte x=1; return new Choice(x); }
+    public static object CaseBadConditionalArm() { bool flag = false; return new Only(flag ? new Widget(42) : new Widget()); }
+    public static object CaseBadSwitchArm() { bool flag = false; return new Only(flag switch {true => new Widget(42), false => new Widget()}); }
+    public static object CaseSwitchConversion() { bool flag = false; return new Choice(flag switch {true => 1, false => 2}); }
+    public static object CaseConditionalConversion() { bool flag = false; return new Choice(flag ? 1 : 2); }
+}`;
+
+describe('C# conversions of constructor expression arms', () => {
+  const calls = usePersistedMethodCalls({ 'Review.cs': source });
+
+  it.each([
+    ['Constant', 'Small'],
+    ['Large', 'object'],
+    ['Variable', 'object'],
+    ['Byte', 'Small'],
+    ['SwitchConversion', 'Small'],
+    ['ConditionalConversion', 'object'],
+  ])('binds %s to the compiler-selected parameter', (method, parameter) => {
+    expect(calls.targetsOf(`Method:Review.cs:Cases.Case${method}#0`)).toEqual([
+      `Constructor:Review.cs:Choice.Choice#1~${parameter}`,
+    ]);
+  });
+
+  it.each(['BadConditionalArm', 'BadSwitchArm'])(
+    'refuses the invalid construction in %s',
+    (method) => {
+      const callerId = `Method:Review.cs:Cases.Case${method}#0`;
+      // The other arm still constructs a Widget with its implicit parameterless constructor.
+      expect(calls.targetsOf(callerId)).toEqual(['Class:Review.cs:Widget']);
+      expect(calls.outcomes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ callerId, name: 'Only', detail: 'unknown argument type' }),
+          expect.objectContaining({
+            callerId,
+            name: 'Widget',
+            detail: 'constructor argument count',
+          }),
+        ]),
+      );
+    },
+  );
+});
