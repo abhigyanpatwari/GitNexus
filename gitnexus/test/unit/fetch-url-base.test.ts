@@ -30,7 +30,12 @@ import {
   type FetchUrlConstant,
 } from '../../src/core/ingestion/route-extractors/fetch-url-base.js';
 import { normalizeFetchURL } from '../../src/core/ingestion/route-extractors/nextjs.js';
-import { templateSubstitutionEnd } from '../../src/core/ingestion/route-extractors/route-path.js';
+import {
+  replaceTemplateSubstitutions,
+  stripLeadingTemplatePrefix,
+  templateSubstitutionEnd,
+} from '../../src/core/ingestion/route-extractors/route-path.js';
+import { normalizeConsumerPath } from '../../src/core/group/extractors/http-route-extractor.js';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
 import {
   typescriptProvider,
@@ -2932,6 +2937,46 @@ describe('a slash after a word or a line break that the text alone cannot read',
     expect(withUrlBasePath(template, '/base')).toBeUndefined();
     expect(normalizeFetchURL(template)).toBeNull();
   });
+});
+
+// Text the scanner declines is text the tool cannot delimit, so every consumer withholds it as a
+// whole: none keeps the raw expression and reads a path out of its parts. Node evaluates each
+// template to a path (the substitutions are valid expressions).
+describe('a template the scanner declines', () => {
+  const evaluate = (template: string): unknown =>
+    new Function('items', 'index', 'divisor', 'left', 'right', 'n', `return ${template};`)(
+      [4],
+      0,
+      2,
+      'l',
+      'r',
+      4,
+    );
+  const DECLINED = [
+    ['a division before a conditional', '`/api/${items[index] / divisor ? left : right}/next`'],
+    ['a division after a postfix increment', '`/api/${n++ / 2}/next`'],
+    ['a division after a bracket in a leading substitution', '`${items[index] / divisor}/next`'],
+    ['a division after a postfix increment in a leading substitution', '`${n++ / 2}/next`'],
+  ] as const;
+
+  it.each(DECLINED)('is a path in Node and no path to any consumer: %s', (_label, template) => {
+    expect(evaluate(template)).toEqual(expect.stringMatching(/\/next$/));
+    expect(templateSubstitutionEnd(template, template.indexOf('${') + 1)).toBe(-1);
+    expect(normalizeFetchURL(template)).toBeNull();
+    expect(normalizeConsumerPath(template.slice(1, -1))).toBeNull();
+    expect(replaceTemplateSubstitutions(template.slice(1, -1), '#')).toBeNull();
+  });
+
+  it.each(DECLINED.filter(([label]) => label.includes('leading')))(
+    'names no base and keeps no request: %s',
+    (_label, template) => {
+      expect(stripLeadingTemplatePrefix(template.slice(1, -1))).toBeNull();
+      expect(withUrlBasePath(template, '/base')).toBeUndefined();
+      expect(urlBaseLabel(template)).toBeUndefined();
+      const { context } = harness(JavaScript, javascriptProvider, 'client.js');
+      expect(context(`request(${template});`).context.calls()).toEqual([]);
+    },
+  );
 });
 
 describe('resolveFetchUrlBases', () => {

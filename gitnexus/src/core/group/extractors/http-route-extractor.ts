@@ -396,11 +396,11 @@ function restoreConsumerParamSentinel(pathOnly: string): string {
 export function normalizeConsumerPath(url: string): string | null {
   const stripped = stripLeadingTemplatePrefix(url.trim());
   if (stripped === null) return null;
-  // Delimit each substitution by its syntax; text the scanner cannot read (a slash it takes for a
-  // regular expression, another language's template) ends at the first brace, as it always did.
-  const withExpressions = replaceTemplateSubstitutions(stripped, CONSUMER_PARAM_SENTINEL)
-    .replace(/\$\{[^}]+\}/g, CONSUMER_PARAM_SENTINEL)
-    .trim();
+  // Delimit each substitution by its syntax. Text the scanner cannot delimit (a slash it cannot read
+  // as a division or a regular expression, a substitution that never closes) names no path.
+  const replaced = replaceTemplateSubstitutions(stripped, CONSUMER_PARAM_SENTINEL);
+  if (replaced === null) return null;
+  const withExpressions = replaced.trim();
   // Path variables only. A sentinel in the host makes `new URL` throw.
   const authority = /^https?:\/\/[^/]*/i.exec(withExpressions)?.[0] ?? '';
   const templated =

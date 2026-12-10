@@ -371,10 +371,12 @@ export function templateSubstitutionEnd(text: string, open: number, nesting = 0)
 }
 
 /**
- * `text` with each `${…}` replaced, the substitutions delimited by their syntax. A substitution
- * that does not close, and everything after it, is kept as written.
+ * `text` with each `${…}` replaced, the substitutions delimited by their syntax, or null when one
+ * does not close or the scanner declines it. Text the tool cannot delimit is withheld as a whole:
+ * a caller never reads a path out of the raw expression, where a `?` or a `/` of its own would
+ * end it early.
  */
-export function replaceTemplateSubstitutions(text: string, replacement: string): string {
+export function replaceTemplateSubstitutions(text: string, replacement: string): string | null {
   let out = '';
   let at = 0;
   while (at < text.length) {
@@ -384,7 +386,7 @@ export function replaceTemplateSubstitutions(text: string, replacement: string):
       continue;
     }
     const end = templateSubstitutionEnd(text, at + 1);
-    if (end < 0) return out + text.slice(at);
+    if (end < 0) return null;
     out += replacement;
     at = end + 1;
   }

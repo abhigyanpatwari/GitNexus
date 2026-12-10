@@ -1934,30 +1934,31 @@ export const deleteUser = (id: string) => axios.delete(\`/api/users/\${id}\`);
         '/files/d}/x',
         'http::GET::/files/{param}}/x',
       ],
-      // The scanner takes the slash after `++` for a regular expression and cannot close the
-      // substitution; it then ends at the first brace, as before.
-      [
-        'text the scanner cannot read',
-        "n++ / 2 + 'x'",
-        '/files/0.5x/x',
-        'http::GET::/files/{param}/x',
-      ],
-    ])('reads a substitution with %s as one parameter', async (label, expression, url, id) => {
-      const evaluated = new Function('dir', 'sizes', 'n', `return \`/files/\${${expression}}/x\`;`)(
-        'd',
-        { '}': 'd' },
-        1,
-      );
-      expect(evaluated).toBe(url);
-      const dir = path.join(tmpDir, `axios-substitution-${label.replaceAll(' ', '-')}`);
-      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'src/api.ts'),
-        `import axios from 'axios';\nexport const get = (dir: string) => axios.get(\`/files/\${${expression}}/x\`);\n`,
-      );
-      const contracts = await extractor.extract(null, dir, makeRepo(dir));
-      expect(contracts.filter((c) => c.role === 'consumer').map((c) => c.contractId)).toEqual([id]);
-    });
+      // The slash after `++` is a division or the start of a regular expression, and the text does
+      // not say which: the scanner declines it, and the consumer path is withheld as a whole.
+      ['text the scanner cannot read', "n++ / 2 + 'x'", '/files/0.5x/x', undefined],
+    ])(
+      'reads a substitution with %s as one parameter or none',
+      async (label, expression, url, id) => {
+        const evaluated = new Function(
+          'dir',
+          'sizes',
+          'n',
+          `return \`/files/\${${expression}}/x\`;`,
+        )('d', { '}': 'd' }, 1);
+        expect(evaluated).toBe(url);
+        const dir = path.join(tmpDir, `axios-substitution-${label.replaceAll(' ', '-')}`);
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'src/api.ts'),
+          `import axios from 'axios';\nexport const get = (dir: string) => axios.get(\`/files/\${${expression}}/x\`);\n`,
+        );
+        const contracts = await extractor.extract(null, dir, makeRepo(dir));
+        expect(contracts.filter((c) => c.role === 'consumer').map((c) => c.contractId)).toEqual(
+          id ? [id] : [],
+        );
+      },
+    );
 
     it('extracts jQuery $.get and $.post shorthand', async () => {
       const dir = path.join(tmpDir, 'jquery-shorthand');
