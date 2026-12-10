@@ -1052,3 +1052,105 @@ class Plain { use Foreign; }
     expect(targets(caller)).toEqual([]);
   });
 });
+
+// php 8.6: `$this->m()` in a trait method dispatches in the class that uses the
+// trait, so a using class that declares its own `m` runs it instead of the trait's:
+// `(new O3)->go3()` prints `O3::m`, `(new P2)->go2()` prints `T2::m` and
+// `(new O2)->go2()` prints `O2::m` (the trait has no single target), a subclass
+// of the only user that overrides `m` runs `S5::m` for its own objects only, and a
+// private trait method that the user declares again is the user's (`O6::m`).
+// `self::m()` names the same method in the using class, never a subclass's, also
+// from a static method (`O9::go9()` prints `O9::m`).
+describe('PHP `$this` calls in a trait whose using class overrides the method', () => {
+  const result = useFixture('php-trait-this-override', {
+    'src/Over.php': `<?php
+namespace App;
+
+trait T1 {
+    public function m(): string { return __METHOD__; }
+    public function go1(): string { return $this->m(); }
+    public function self1(): string { return self::m(); }
+}
+class P1 { use T1; }
+
+trait T2 {
+    public function m(): string { return __METHOD__; }
+    public function go2(): string { return $this->m(); }
+}
+class P2 { use T2; }
+class O2 { use T2; public function m(): string { return __METHOD__; } }
+
+trait T3 {
+    public function m(): string { return __METHOD__; }
+    public function go3(): string { return $this->m(); }
+    public function self3(): string { return self::m(); }
+}
+class O3 { use T3; public function m(): string { return __METHOD__; } }
+
+trait T4 {
+    public function m(): string { return __METHOD__; }
+    public function go4(): string { return $this->m(); }
+}
+class A4 { use T4; public function m(): string { return __METHOD__; } }
+class B4 { use T4; public function m(): string { return __METHOD__; } }
+
+trait T5 {
+    public function m(): string { return __METHOD__; }
+    public function go5(): string { return $this->m(); }
+    public function self5(): string { return self::m(); }
+}
+class U5 { use T5; }
+class S5 extends U5 { public function m(): string { return __METHOD__; } }
+
+trait T6 {
+    private function m(): string { return __METHOD__; }
+    public function go6(): string { return $this->m(); }
+    public function self6(): string { return self::m(); }
+}
+class O6 { use T6; private function m(): string { return __METHOD__; } }
+
+trait T7 {
+    private function m(): string { return __METHOD__; }
+    public function go7(): string { return $this->m(); }
+}
+class P7 { use T7; }
+
+trait T8 {
+    public static function m(): string { return __METHOD__; }
+    public static function go8(): string { return self::m(); }
+}
+class P8 { use T8; }
+
+trait T9 {
+    public static function m(): string { return __METHOD__; }
+    public static function go9(): string { return self::m(); }
+}
+class O9 { use T9; public static function m(): string { return __METHOD__; } }
+`,
+  });
+
+  const targets = (caller: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.rel.targetId.startsWith('Method:'))
+      .map((c) => c.rel.targetId);
+
+  it.each([
+    ['go1', 'T1.m'],
+    ['self1', 'T1.m'],
+    ['go3', 'O3.m'],
+    ['self3', 'O3.m'],
+    ['go5', 'T5.m'],
+    ['self5', 'T5.m'],
+    ['go6', 'O6.m'],
+    ['self6', 'O6.m'],
+    ['go7', 'T7.m'],
+    ['go8', 'T8.m'],
+    ['go9', 'O9.m'],
+  ])('%s runs %s', (caller, target) => {
+    expect(targets(caller)).toEqual([`Method:src/Over.php:${target}#0`]);
+  });
+
+  it.each(['go2', 'go4'])('%s has no single target: the using classes disagree', (caller) => {
+    expect(targets(caller)).toEqual([]);
+  });
+});

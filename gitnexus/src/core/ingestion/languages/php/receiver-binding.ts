@@ -140,26 +140,28 @@ function isStaticMethod(fnNode: SyntaxNode): boolean {
 }
 
 /**
- * Build zero, one, or two `@type-binding.self` matches for `fnNode`:
+ * Build the `@type-binding.self` matches for `fnNode`:
  *
- *  - Returns `[]` if the function is free (no enclosing type), static,
- *    or the enclosing type has no resolvable name.
- *  - Returns one match (`$this`) for non-static methods inside a
- *    class / trait / interface / enum body.
- *  - Returns two matches (`$this` + `parent`) only when the function
- *    lives in a `class_declaration` that has an explicit `base_clause`.
+ *  - none for a free function, an anonymous class, or a type with no name;
+ *  - `$this` for a non-static method inside a class / trait / interface /
+ *    enum body;
+ *  - `parent` for a non-static class method when the class has an explicit
+ *    `base_clause`;
+ *  - `self` for any method of a trait, static or not: `self::m()` there names
+ *    the using class, which the call resolver reads off the trait's users.
+ *    (Elsewhere `self::` is the enclosing class and the lexical lookup finds it.)
  *
  * The caller is responsible for guaranteeing
  * `FUNCTION_NODE_TYPES.has(fnNode.type)`.
  */
 export function synthesizePhpReceiverBinding(fnNode: SyntaxNode): CaptureMatch[] {
   if (!FUNCTION_NODE_TYPES.has(fnNode.type)) return [];
-  if (isStaticMethod(fnNode)) return [];
+  const isStatic = isStaticMethod(fnNode);
 
   const enclosingType = findEnclosingTypeDeclaration(fnNode);
   if (enclosingType === null) return [];
 
-  // Anonymous class — skip (no stable name).
+  // Anonymous class — skip (no stable enclosing class name).
   if (enclosingType.type === 'anonymous_class') return [];
 
   const enclosingName = typeName(enclosingType);
@@ -173,10 +175,13 @@ export function synthesizePhpReceiverBinding(fnNode: SyntaxNode): CaptureMatch[]
   if (bodyNode === null) return [];
 
   const out: CaptureMatch[] = [];
-  out.push(buildReceiverMatch(bodyNode, '$this', enclosingName));
+  if (!isStatic) out.push(buildReceiverMatch(bodyNode, '$this', enclosingName));
+  if (enclosingType.type === 'trait_declaration') {
+    out.push(buildReceiverMatch(bodyNode, 'self', enclosingName));
+  }
 
   // `parent` applies only to class methods with an explicit base_clause.
-  if (enclosingType.type === 'class_declaration') {
+  if (!isStatic && enclosingType.type === 'class_declaration') {
     const baseText = baseClauseText(enclosingType);
     if (baseText !== null) {
       out.push(buildReceiverMatch(bodyNode, 'parent', baseText));

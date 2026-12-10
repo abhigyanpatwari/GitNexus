@@ -418,6 +418,12 @@ function resolvePhpReceiverMember(
   scopeClassId?: string,
 ): ReceiverMemberResolution | undefined {
   if (!['call', 'read', 'write'].includes(site.kind)) return undefined;
+  // `$this` and `self` in a trait name the class that uses it, where a class
+  // that declares its own method of that name outranks the trait's.
+  if (owner.type === 'Trait') {
+    const onUsers = resolveOnTraitUsers(owner, name, site, indexes, model, excludeMember);
+    if (onUsers) return onUsers;
+  }
   const members = site.kind === 'call' ? model.methods : model.fields;
   const resolveAt: ResolveAt = (ownerId, privateOnly) =>
     resolvePhpMemberAt(
@@ -437,17 +443,18 @@ function resolvePhpReceiverMember(
     const found = resolveAt(ownerId, false);
     if (found) return found;
   }
-  return owner.type === 'Trait'
-    ? resolveOnTraitUsers(owner, name, site, indexes, model, excludeMember)
-    : { kind: 'ambiguous', candidateIds: [] };
+  return { kind: 'ambiguous', candidateIds: [] };
 }
 
 /**
- * A member a trait names on `$this` without declaring it belongs to the classes
- * that use the trait, each running the call in its own scope. The call resolves
+ * A member a trait names on `$this` or `self` belongs to the classes that use the
+ * trait, each running the call in its own scope: the trait's own method of that
+ * name is only what a class that does not declare it gets. The call resolves
  * when every class the index knows to use the trait resolves it to the same
  * definition; a class that lacks the member (php fails there at run time) or a
- * different one leaves it ambiguous, as for any receiver with several classes.
+ * different one (its own override) leaves it ambiguous, as for any receiver with
+ * several classes. A subclass of a user that overrides the method is not asked,
+ * as for `$this` in a class. `undefined` when no class is known to use the trait.
  */
 function resolveOnTraitUsers(
   trait: SymbolDefinition,
@@ -456,10 +463,11 @@ function resolveOnTraitUsers(
   indexes: ScopeResolutionIndexes,
   model: SemanticModel,
   excludeMember?: (member: SymbolDefinition) => boolean,
-): ReceiverMemberResolution {
+): ReceiverMemberResolution | undefined {
   const found = phpUsingClasses(trait.nodeId, indexes).map((user) =>
     resolvePhpReceiverMember(user, name, site, indexes, model, excludeMember, user.nodeId),
   );
+  if (found.length === 0) return undefined;
   const first = found[0];
   if (first?.kind !== 'resolved') return { kind: 'ambiguous', candidateIds: [] };
   const agree = found.every(
