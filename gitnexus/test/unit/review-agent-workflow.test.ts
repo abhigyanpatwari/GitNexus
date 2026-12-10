@@ -690,7 +690,7 @@ describe('gitnexus review-agent workflow security contract', () => {
     const expectedPins = [
       'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
       'actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3',
-      'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1',
+      'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce',
       'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9',
       'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333',
     ];
@@ -700,7 +700,7 @@ describe('gitnexus review-agent workflow security contract', () => {
     }
 
     const expectedClaudeAction =
-      'anthropics/claude-code-action/base-action@4411a9e9b0283becf4b924f7bce360fd7756c78c';
+      'anthropics/claude-code-action/base-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412';
     for (const id of ['claude', 'claude-repair']) {
       const step = workflowDocument.jobs?.analyze?.steps?.find((candidate) => candidate.id === id);
       expect(step?.uses, id).toBe(expectedClaudeAction);
