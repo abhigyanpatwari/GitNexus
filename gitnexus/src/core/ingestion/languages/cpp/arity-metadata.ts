@@ -329,9 +329,16 @@ function scalarIdentity(rawType: string, base: string): string | undefined {
     : undefined;
 }
 
+/** A member layer already spells the `*` of the pointer to member that follows it. */
+function pointerSpelling(cv: CvLevel, afterMember: boolean): string {
+  const star = afterMember ? '' : '*';
+  return cv === 'none' ? star : `${star} ${cv}`;
+}
+
 function spellType(base: string, cv: CvLevel, layers: readonly DeclaratorLayer[]): string {
   let text = cv === 'none' ? base : `${cv} ${base}`;
   let dimensions = '';
+  let previous: DeclaratorLayer['kind'] | undefined;
   for (const layer of layers) {
     if (layer.kind === 'array') {
       // Array suffixes are written outermost first.
@@ -342,7 +349,7 @@ function spellType(base: string, cv: CvLevel, layers: readonly DeclaratorLayer[]
     dimensions = '';
     switch (layer.kind) {
       case 'pointer':
-        text += layer.cv === 'none' ? '*' : `* ${layer.cv}`;
+        text += pointerSpelling(layer.cv, previous === 'member');
         break;
       case 'lvalue-ref':
         text += '&';
@@ -353,6 +360,7 @@ function spellType(base: string, cv: CvLevel, layers: readonly DeclaratorLayer[]
       default:
         text += layer.spelling;
     }
+    previous = layer.kind;
   }
   return text + dimensions;
 }
@@ -393,19 +401,46 @@ const TRANSPARENT_DECLARATORS = new Set([
   'attributed_declarator',
 ]);
 
-/** A pointer-to-member declarator: `Owner::*name` adds a member layer, then a pointer layer. */
-function appendMemberPointerLayers(layers: DeclaratorLayer[], node: SyntaxNode): void {
-  const member = node.childForFieldName('name');
-  const owner = node.childForFieldName('scope');
-  if (member?.type === 'pointer_type_declarator' && owner !== null) {
-    layers.push(
-      { kind: 'member', spelling: ` ${owner.text}::*` },
-      {
-        kind: 'pointer',
-        cv: declaredCv(member),
-      },
-    );
+interface MemberPointerParts {
+  readonly owner: string;
+  readonly pointer: SyntaxNode;
+}
+
+/**
+ * A pointer-to-member declarator `Owner::*name`: the written owner (`N::Owner`
+ * for a nested one) and the pointer declarator that follows its scopes.
+ */
+function memberPointerParts(node: SyntaxNode): MemberPointerParts | undefined {
+  const scopes: string[] = [];
+  let cursor: SyntaxNode | null = node;
+  while (cursor?.type === 'qualified_identifier') {
+    const scope: SyntaxNode | null = cursor.childForFieldName('scope');
+    const name: SyntaxNode | null = cursor.childForFieldName('name');
+    if (scope === null || name === null) return undefined;
+    scopes.push(scope.text);
+    if (name.type === 'pointer_type_declarator') return { owner: scopes.join('::'), pointer: name };
+    cursor = name;
   }
+  return undefined;
+}
+
+/**
+ * Add the member layer and the pointer layer of a pointer to member, and return
+ * the declarator inside it: the name, or a reference to the member pointer.
+ */
+function appendMemberPointerLayers(
+  layers: DeclaratorLayer[],
+  member: MemberPointerParts,
+): SyntaxNode | null {
+  layers.push(
+    { kind: 'member', spelling: ` ${member.owner}::*` },
+    { kind: 'pointer', cv: declaredCv(member.pointer) },
+  );
+  return (
+    member.pointer.namedChildren.find(
+      (child) => child.type.endsWith('declarator') || child.type.endsWith('identifier'),
+    ) ?? null
+  );
 }
 
 /** Append the layers one declarator node contributes; false when the walk ends at it. */
@@ -431,9 +466,6 @@ function appendDeclaratorLayers(
     case 'function_declarator':
       layers.push({ kind: 'function', spelling: functionTypeSpelling(node) });
       return true;
-    case 'qualified_identifier':
-      appendMemberPointerLayers(layers, node);
-      return false;
     default:
       return TRANSPARENT_DECLARATORS.has(kind);
   }
@@ -443,6 +475,11 @@ function appendDeclaratorLayers(
 function declaratorLayers(first: SyntaxNode | null): DeclaratorLayer[] {
   const layers: DeclaratorLayer[] = [];
   for (let node = first; node !== null; ) {
+    const member = memberPointerParts(node);
+    if (member !== undefined) {
+      node = appendMemberPointerLayers(layers, member);
+      continue;
+    }
     const kind = node.type.replace(/^abstract_/, '');
     if (!appendDeclaratorLayers(layers, node, kind)) break;
     node =
