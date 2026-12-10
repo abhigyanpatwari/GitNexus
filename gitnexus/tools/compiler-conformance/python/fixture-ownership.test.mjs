@@ -88,3 +88,38 @@ test('owns new inline resolver projects while independent scope units keep their
     [],
   );
 });
+
+test('recognises inline source whose identifier starts with an XID_Start character outside Unicode letters', () => {
+  const python = process.env.PYTHON_BIN ?? 'python3';
+  const rows = [
+    ['def ⅷ(): pass', true],
+    ['def ℘(): pass', true],
+    ['class ℘: pass', true],
+    ['from ⅷ import x', true],
+    ['import ℘', true],
+    ['def ٣(): pass', false],
+  ];
+  for (const [program, valid] of rows) {
+    let accepted = true;
+    try {
+      execFileSync(
+        python,
+        ['-E', '-S', '-B', '-c', `compile(${JSON.stringify(program)}, 'x', 'exec')`],
+        {
+          stdio: 'pipe',
+        },
+      );
+    } catch {
+      accepted = false;
+    }
+    assert.equal(accepted, valid, `CPython compile of ${program}`);
+    // A bare source map reaches only the source predicate, not the project-writing call rules.
+    const source = `const files = { 'service.py': ${JSON.stringify(program)} }; // python`;
+    const uses = pythonFixtureUses(source, 'integration/resolvers/new-case.test.ts');
+    assert.deepEqual(
+      uses.map((item) => item.path),
+      valid ? ['service.py'] : [],
+      program,
+    );
+  }
+});

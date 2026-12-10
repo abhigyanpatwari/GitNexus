@@ -33,7 +33,7 @@ export const pythonFixtureRule = {
   extension: '.py',
   mentionsFixture: /python|py-cross-file|inline\/|FIXTURES|\.py\b/i,
   ownsProject,
-  source: /\b(?:def|class|from|import)\s+[\p{L}_]/u,
+  source: /\b(?:def|class|from|import)\s+[\p{XID_Start}_]/u,
   inlineSuites: /(?:^|\/)(?:integration\/(?:resolvers\/|python[-.])|conformance\/python\/)/,
   // These shared suites own independent inputs. Registered projects remain reserved everywhere.
   independentSuites: new Set([
