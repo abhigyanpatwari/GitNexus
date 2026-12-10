@@ -268,7 +268,7 @@ function simpleArgumentType(expr: SyntaxNode): string {
     case 'verbatim_string_literal':
     case 'interpolated_string_expression':
     case 'raw_string_literal':
-      return 'string';
+      return /u8$/iu.test(expr.text) ? '' : 'string';
     case 'character_literal':
       return 'char';
     case 'boolean_literal':
@@ -762,10 +762,6 @@ export class CsharpConstructorArguments {
         const inside = lastExpression(node);
         return inside ? this.expression(inside, depth + 1) : unknown;
       }
-      case 'string_literal':
-      case 'raw_string_literal':
-      case 'verbatim_string_literal':
-        return /u8$/iu.test(node.text) ? unknown : { type: 'string' };
       case 'character_literal':
         return characterLiteralEvidence(node.text);
       case 'real_literal':
