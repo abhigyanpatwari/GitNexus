@@ -8,6 +8,17 @@ macro_rules! erase_all { ($($tokens:tt)*) => { 0 } }
 fn helper() -> i32 { 7 }
 
 mod helpers { pub fn unrelated() -> i32 { 1 } }
+mod private_named {
+    use crate::erase_all as format;
+    pub(crate) mod child {
+        use super::*;
+        pub fn private_alias_child() -> i32 { self::format!("{}", crate::helper()) }
+    }
+}
+mod caller {
+    use crate::private_named::*;
+    pub fn private_alias_sibling() -> String { format!("{}", crate::helper()) }
+}
 mod names { pub(crate) use crate::erase_all as matches; }
 
 mod values_only { pub fn format() {} }
@@ -193,6 +204,8 @@ fn main() {
         ["7"; 6]
     );
     assert_eq!(unrelated_glob::via_unrelated_format(), "7");
+    assert_eq!(caller::private_alias_sibling(), "7");
+    assert_eq!(private_named::child::private_alias_child(), 0);
     assert_eq!(unrelated_glob::via_unrelated_std_path(), "7");
     assert_eq!(std_glob::via_std_glob_format(), "7");
     assert_eq!(other_macro_glob::via_other_macro_glob(), "7");

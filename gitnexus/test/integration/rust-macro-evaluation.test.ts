@@ -423,6 +423,7 @@ describe('Rust macro argument evaluation', () => {
   it.each([
     'via_unrelated_format',
     'via_function_named_format',
+    'private_alias_sibling',
     'via_unrelated_std_path',
     'via_std_glob_format',
     'via_other_macro_glob',
@@ -465,6 +466,7 @@ describe('Rust macro argument evaluation', () => {
     'via_super_visible_format',
     'via_crate_scoped_format',
     'via_private_child_format',
+    'private_alias_child',
     // The module's own glob reaches the importer of that module.
     'via_open_module_glob_format',
     'via_nest_inside_format',

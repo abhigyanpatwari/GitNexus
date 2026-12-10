@@ -65,6 +65,6 @@ describe('collectFunctionCfgs with a line offset', () => {
     expect(lines.length).toBeGreaterThan(4);
     expect(shifted.map(([path]) => path)).toEqual(lines.map(([path]) => path));
     for (const [i, [path, line]] of lines.entries())
-      if (!path.endsWith('declLine') || line > 0) expect(shifted[i][1]).toBe(line + OFFSET);
+      expect(shifted[i][1]).toBe(path.endsWith('.declLine') && line === 0 ? 0 : line + OFFSET);
   });
 });

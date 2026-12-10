@@ -857,18 +857,38 @@ function importMayBindMacroName(
 function moduleBindsName(
   at: PublishedGlobs,
   name: string,
+  viewer: string,
+  imported: ParsedImport,
   context: ImportResolutionWorkspace,
 ): boolean {
   const workspace = workspaceFor(context);
   const scope = projections(workspace).modules.get(moduleKey(at.file, at.module));
   if (scope === undefined) return true;
+  const visible = (restriction: string | undefined) =>
+    rustRestrictionAdmits(
+      restriction,
+      at.file,
+      viewer,
+      context,
+      imported.declaredAtScope,
+      imported,
+    );
   return (
-    scope.bindings.get(name)?.some((binding) => NAMESPACE_SHARING_DEFS.has(binding.def.type)) ===
-      true ||
+    scope.bindings
+      .get(name)
+      ?.some(
+        (binding) =>
+          binding.origin === 'local' &&
+          NAMESPACE_SHARING_DEFS.has(binding.def.type) &&
+          visible(binding.def.restrictedVisibility),
+      ) === true ||
     workspace.importsByScope
       .get(scope.id)
       ?.get(name)
-      ?.some((source) => importMayBindMacroName(source, at.file, context)) === true ||
+      ?.some(
+        (source) =>
+          visible(source.restrictedVisibility) && importMayBindMacroName(source, at.file, context),
+      ) === true ||
     (at.module === '' && exportedMacrosOf(at.file, name, context).length > 0)
   );
 }
@@ -902,7 +922,10 @@ export function rustGlobIsOpaque(
     const modules = importModules(path, next.glob, next.from, context);
     const published = publishedGlobs(modules, exports.target, workspace);
     if (!published) return true;
-    if (name !== undefined && published.some((at) => moduleBindsName(at, name, context)))
+    if (
+      name !== undefined &&
+      published.some((at) => moduleBindsName(at, name, from, source, context))
+    )
       return true;
     // The importer sees a published glob by the glob's own boundary; the path that picks the
     // declaring module is the importer's own only for the globs of the module it names.

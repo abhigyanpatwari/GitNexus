@@ -167,6 +167,8 @@ describe('Rust calls in macro arguments', () => {
     ['wrap!(match x { k if helper(k) => other(k), _ => 0 });', ['helper(k)', 'other(k)']],
     ['wrap!(match true { _ if false => decoy(), true => helper(), false => 5 });', ['helper()']],
     ['wrap!(match 3 { _ if false => decoy(), _ => helper() });', ['helper()']],
+    ['wrap!({ match flag { true => return, false => return }; helper() });', []],
+    ['wrap!({ match flag { true => return, false => () }; helper() });', ['helper()']],
     // rustc: a labeled break leaves the loop its label names, an unlabeled one the loop around it.
     ["wrap!({ 'outer: loop { loop { break 'outer; } } after() });", ['after()']],
     ["wrap!({ 'a: loop { 'b: loop { break 'a; } } after() });", ['after()']],

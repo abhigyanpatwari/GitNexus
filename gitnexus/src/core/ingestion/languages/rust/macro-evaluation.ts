@@ -391,6 +391,15 @@ function exitsExpression(node: SyntaxNode | null, resolve: ResolveMacro): boolea
         exitsExpression(node.childForFieldName('alternative'), resolve)
       );
     }
+    case 'match_expression': {
+      if (exitsExpression(node.childForFieldName('value'), resolve)) return true;
+      const body = node.childForFieldName('body');
+      const arms = body?.namedChildren.filter((arm) => arm.type === 'match_arm');
+      return (
+        !!arms?.length &&
+        arms.every((arm) => exitsExpression(arm.childForFieldName('value'), resolve))
+      );
+    }
     case 'macro_invocation':
       return divergesAlways(node, resolve);
     default:
