@@ -7,7 +7,7 @@ import {
   JAVASCRIPT_HTTP_PLUGIN,
 } from '../../../src/core/group/extractors/http-patterns/node.js';
 import { runProjectScan } from '../../helpers/run-project-scan.js';
-import { resolveJsImport } from '../../../src/core/ingestion/route-extractors/js-const-resolver.js';
+import { resolveJsImport } from '../../../src/core/ingestion/languages/typescript/js-const-resolver.js';
 import { normalizeRepoRelPath } from '../../../src/core/group/extractors/http-route-extractor.js';
 import type { HttpDetection } from '../../../src/core/group/extractors/http-patterns/types.js';
 
@@ -81,6 +81,44 @@ const API_ROUTES = `
 `;
 
 describe('JS/TS HTTP consumer resolution', () => {
+  it('decodes escapes in both table values and interpolated consumer paths', async () => {
+    const src = [
+      String.raw`const PATHS = { ITEMS: '/api\x2fwidgets' };`,
+      "const BASE = '/service';",
+      'axios.get(PATHS.ITEMS);',
+      'axios.get(`${BASE}\\u002Fuser\\x73`);',
+    ].join('\n');
+    const detections = await scanRepo({ 'src/client.ts': src }, 'src/client.ts');
+    expect(
+      consumers(detections)
+        .map(({ path }) => path)
+        .sort(),
+    ).toEqual(['/api/widgets', '/service/users']);
+  });
+
+  // In an object literal a non-computed `__proto__` key sets the prototype, whatever its spelling
+  // (`__proto__`, `'__proto__'`, `'\u005f_proto__'`, `"\x5f_proto__"`), and a string value is
+  // ignored: node reports `PATHS.__proto__` as Object.prototype, never the string. Only the other
+  // entries of the table are route paths.
+  it.each([
+    ['an identifier', "{ __proto__: '/fake', ITEMS: '/items' }"],
+    ['a quoted string', "{ '__proto__': '/fake', ITEMS: '/items' }"],
+    ['a unicode-escaped string', String.raw`{ '\u005f_proto__': '/fake', ITEMS: '/items' }`],
+    ['a hex-escaped string', String.raw`{ "\x5f_proto__": '/fake', ITEMS: '/items' }`],
+    ['an escaped identifier', String.raw`{ \u005f_proto__: '/fake', ITEMS: '/items' }`],
+  ])('does not read a __proto__ key spelled as %s as a table entry', async (_spelling, table) => {
+    const runtime = new Function(`const PATHS = ${table}; return PATHS.__proto__;`)();
+    expect(typeof runtime).toBe('object');
+    const src = [
+      `const PATHS = ${table};`,
+      'axios.get(PATHS.__proto__);',
+      String.raw`axios.get(PATHS.\u005f_proto__);`,
+      'axios.get(PATHS.ITEMS);',
+    ].join('\n');
+    const detections = await scanRepo({ 'src/client.ts': src }, 'src/client.ts');
+    expect(consumers(detections).map(({ path }) => path)).toEqual(['/items']);
+  });
+
   it('resolves a configured client and a table path imported from other files', async () => {
     const detections = await scanRepo(
       {
