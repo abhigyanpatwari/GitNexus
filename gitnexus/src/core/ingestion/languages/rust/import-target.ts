@@ -749,15 +749,61 @@ function publishesOpaqueModule(
   return false;
 }
 
-/** What a glob in the walk of `rustGlobIsOpaque` can export. */
-export type RustGlobExports = 'closed' | 'opaque' | 'walk';
+/** What a glob in the walk of `rustGlobIsOpaque` can export: `closed` nothing foreign, `opaque`
+ * anything, or (an object) whatever the module it names publishes. `target` is the file the index
+ * resolved the glob to, for when its module cannot be found by path. */
+export type RustGlobExports = 'closed' | 'opaque' | { readonly target: string | undefined };
+
+/** The globs a file publishes in any of its modules. */
+function fileGlobs(file: string, workspace: ImportWorkspace): readonly ParsedImport[] {
+  return [
+    workspace.globReexportsByFile.get(file),
+    workspace.restrictedGlobsByFile.get(file),
+  ].flatMap((byModule) => [...(byModule?.values() ?? [])].flat());
+}
+
+/** The published globs `source`, written in `viewer`, may see. */
+function visiblePublished(
+  published: readonly { file: string; globs: readonly ParsedImport[] }[],
+  viewer: string,
+  source: ParsedImport,
+  context: ImportResolutionWorkspace,
+): { glob: ParsedImport; from: string }[] {
+  return published.flatMap(({ file, globs }) =>
+    globs
+      .filter((glob) =>
+        rustRestrictionAdmits(
+          glob.restrictedVisibility,
+          file,
+          viewer,
+          context,
+          source.declaredAtScope,
+          source,
+        ),
+      )
+      .map((glob) => ({ glob, from: file })),
+  );
+}
+
+/** The globs published by the modules a glob names, or by the file it resolved to when no module
+ * was found by path; undefined when neither tells. */
+function publishedGlobs(
+  modules: readonly RustImportModule[] | undefined,
+  target: string | undefined,
+  workspace: ImportWorkspace,
+): readonly { file: string; globs: readonly ParsedImport[] }[] | undefined {
+  if (modules?.length)
+    return modules.map((module) => ({ file: module.file, globs: moduleGlobs(module, workspace) }));
+  return target === undefined ? undefined : [{ file: target, globs: fileGlobs(target, workspace) }];
+}
 
 /**
  * Whether the glob `source`, written in `from`, can export names this index does not declare:
  * `classify` calls it opaque, or the module it names republishes (`pub use m::*`, transitively,
- * as far as `source` can see them) a glob that is opaque. A glob `classify` calls closed exports
- * nothing foreign; one it asks to walk is followed into the module it names, and a module the
- * index cannot find is opaque. A glob reached twice (a cycle of re-exports) is read once.
+ * as far as `source` can see them) a glob that is opaque. A glob of an enum exports its variants
+ * only. A module found by path is read as such; one that is not (a crate of the workspace) is
+ * read as the file the index resolved the glob to, in all of its modules, and a glob with no such
+ * file is opaque. A glob reached twice (a cycle of re-exports) is read once.
  */
 export function rustGlobIsOpaque(
   source: ParsedImport,
@@ -769,27 +815,16 @@ export function rustGlobIsOpaque(
   const stack = [{ glob: source, from }];
   const seen = new Set<ParsedImport>();
   for (let next = stack.pop(); next; next = stack.pop()) {
-    if (seen.has(next.glob)) continue;
+    if (seen.has(next.glob) || workspace.inlineGlobs.get(next.glob)?.variants) continue;
     seen.add(next.glob);
     const exports = classify(next.glob);
     if (exports === 'closed') continue;
     if (exports === 'opaque') return true;
     const path = next.glob.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
     const modules = importModules(path, next.glob, next.from, context);
-    if (!modules?.length) return true;
-    for (const module of modules) {
-      for (const published of moduleGlobs(module, workspace)) {
-        const admitted = rustRestrictionAdmits(
-          published.restrictedVisibility,
-          module.file,
-          from,
-          context,
-          source.declaredAtScope,
-          source,
-        );
-        if (admitted) stack.push({ glob: published, from: module.file });
-      }
-    }
+    const published = publishedGlobs(modules, exports.target, workspace);
+    if (!published) return true;
+    stack.push(...visiblePublished(published, from, source, context));
   }
   return false;
 }

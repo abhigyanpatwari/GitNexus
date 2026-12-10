@@ -5,3 +5,5 @@ edition = "2021"
 
 [dependencies]
 globs_ext = { path = "../globs-ext" }
+inner = { path = "inner" }
+inner_open = { path = "inner_open" }

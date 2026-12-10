@@ -333,6 +333,12 @@ describe('Rust macro argument evaluation', () => {
     'via_other_macro_glob',
     'via_hidden_format',
     'via_cycle_format',
+    // A glob that resolves in the index by another spelling: a local enum, a relative path,
+    // `super`, and a crate of the workspace.
+    'via_enum_glob_format',
+    'via_relative_glob_format',
+    'via_super_glob_format',
+    'via_crate_glob_format',
   ])(
     '%s evaluates the source call to helper next to a glob import',
     async (caller) => {
@@ -343,7 +349,12 @@ describe('Rust macro argument evaluation', () => {
 
   // The glob can reach a glob that did not resolve, by what its module republishes: the index cannot
   // tell that rustc, which sees `globs_ext` export no macro, still runs the call, so it is left out.
-  it.each(['via_republished_format', 'via_two_hops_format', 'via_open_cycle_format'])(
+  it.each([
+    'via_republished_format',
+    'via_two_hops_format',
+    'via_open_cycle_format',
+    'via_open_crate_glob_format',
+  ])(
     '%s leaves the call out next to a glob that reaches an unresolved glob',
     async (caller) => {
       expect(await calleesIn('globs', caller)).toEqual([]);

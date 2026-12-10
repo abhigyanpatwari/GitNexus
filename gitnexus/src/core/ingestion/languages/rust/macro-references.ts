@@ -222,21 +222,30 @@ function wildcardsKeepNameUnambiguous(name: string, context: MacroLookup): boole
   return true;
 }
 
-function hasResolvedEdgeAt(
+/** The file an import statement resolved to, or undefined when it did not resolve. */
+function resolvedTargetAt(
   scope: ScopeId | undefined,
   at: ParsedImport['atRange'],
   context: Pick<MacroLookup, 'indexes'>,
-): boolean {
-  if (!scope || !at) return false;
+): string | undefined {
+  if (!scope || !at) return undefined;
   const edges = context.indexes.imports.edgesAt(scope) ?? [];
-  return edges.some(
-    (edge) =>
-      edge.atRange &&
-      key(edge.atRange) === key(at) &&
-      edge.targetFile !== null &&
-      edge.linkStatus !== 'unresolved',
+  return (
+    edges.find(
+      (edge) =>
+        edge.atRange &&
+        key(edge.atRange) === key(at) &&
+        edge.targetFile !== null &&
+        edge.linkStatus !== 'unresolved',
+    )?.targetFile ?? undefined
   );
 }
+
+const hasResolvedEdgeAt = (
+  scope: ScopeId | undefined,
+  at: ParsedImport['atRange'],
+  context: Pick<MacroLookup, 'indexes'>,
+): boolean => resolvedTargetAt(scope, at, context) !== undefined;
 
 function importBindsMacro(
   imp: ParsedImport,
@@ -320,7 +329,8 @@ function exportableNamesOf(
       if (imp.kind === 'wildcard') hosts.set(imp, file.filePath);
   const classify = (glob: ParsedImport): RustGlobExports => {
     if (isStdGlob(glob, names)) return 'closed';
-    return hasResolvedEdgeAt(glob.declaredAtScope, glob.atRange, { indexes }) ? 'walk' : 'opaque';
+    const target = resolvedTargetAt(glob.declaredAtScope, glob.atRange, { indexes });
+    return target === undefined ? 'opaque' : { target };
   };
   const known = new Map<ParsedImport, boolean>();
   const opaque = (glob: ParsedImport): boolean => {

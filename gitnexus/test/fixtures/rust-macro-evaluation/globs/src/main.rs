@@ -64,6 +64,33 @@ mod via_open_cycle {
     pub fn via_open_cycle_format() -> String { format!("{}", crate::helper()) } // "7", not linked
 }
 
+// Other spellings of a glob that resolves in the index: a local enum, a relative path, `super`.
+enum Kind { First, Second }
+mod enum_glob {
+    use crate::Kind::*;
+    pub fn via_enum_glob_format() -> String { let _ = First; format!("{}", crate::helper()) } // "7"
+}
+mod relative_glob {
+    use self::inner::*;
+    mod inner { pub fn inner_item() {} }
+    pub fn via_relative_glob_format() -> String { inner_item(); format!("{}", crate::helper()) } // "7"
+    pub mod child {
+        use super::*;
+        pub fn via_super_glob_format() -> String { format!("{}", crate::helper()) } // "7"
+    }
+}
+
+// A glob of a crate of the workspace is read as the file the index resolved it to: `inner` is
+// closed, `inner_open` republishes a glob of the crate outside the index.
+mod crate_glob {
+    use inner::*;
+    pub fn via_crate_glob_format() -> String { let _ = inner_item(); format!("{}", crate::helper()) } // "7"
+}
+mod open_crate_glob {
+    use inner_open::*;
+    pub fn via_open_crate_glob_format() -> String { format!("{}", crate::helper()) } // "7", not linked
+}
+
 fn main() {
     assert_eq!(unrelated_glob::via_unrelated_format(), "7");
     assert_eq!(unrelated_glob::via_unrelated_std_path(), "7");
@@ -79,4 +106,9 @@ fn main() {
         ],
         ["7"; 5]
     );
+    assert_eq!(
+        [enum_glob::via_enum_glob_format(), relative_glob::via_relative_glob_format(), relative_glob::child::via_super_glob_format()],
+        ["7"; 3]
+    );
+    assert_eq!([crate_glob::via_crate_glob_format(), open_crate_glob::via_open_crate_glob_format()], ["7"; 2]);
 }
