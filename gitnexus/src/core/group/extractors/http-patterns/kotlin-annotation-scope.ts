@@ -159,7 +159,7 @@ class KotlinAnnotationScope {
     }
     if (this.topLevelNames(ANNOTATION_CLASS).has(name)) return 'foreign';
     // `import p.Holder.*;` of a class of the file imports its member classes.
-    if (this.starImportDeclares(name, imports)) return 'foreign';
+    if (this.starImportDeclares(name, imports, ANNOTATION_CLASS)) return 'foreign';
     return homes?.some((home) => imports.star.has(home)) ? 'spring' : 'unproven';
   }
 
@@ -178,9 +178,13 @@ class KotlinAnnotationScope {
     // member of that class. Any other qualifier is a package the file cannot look into.
     this.imports ??= readImports(this.root);
     const first = qualifier[0];
-    const isType =
-      this.declaredInBody(annotation, first, ANY_TYPE) || this.topLevelNames(ANY_TYPE).has(first);
-    return isType || this.imports.single.has(first) ? 'foreign' : 'unproven';
+    const imports = this.imports;
+    const namesType =
+      this.declaredInBody(annotation, first, ANY_TYPE) ||
+      this.topLevelNames(ANY_TYPE).has(first) ||
+      imports.single.has(first) ||
+      this.starImportDeclares(first, imports, ANY_TYPE);
+    return namesType ? 'foreign' : 'unproven';
   }
 
   /** Whether a class body around `annotation` declares, or inherits, a class `lookup` accepts. */
@@ -265,13 +269,13 @@ class KotlinAnnotationScope {
     return this.packageText;
   }
 
-  private starImportDeclares(name: string, imports: Imports): boolean {
+  private starImportDeclares(name: string, imports: Imports, lookup: Lookup): boolean {
     const own = this.packageName();
     if (!own) return false;
     return [...imports.star].some((target) => {
       if (!target.startsWith(`${own}.`)) return false;
       const types = this.typesNamed(target.split('.'));
-      return types.some((type) => this.hasMember(type, name, ANNOTATION_CLASS, new Set(), true));
+      return types.some((type) => this.hasMember(type, name, lookup, new Set(), true));
     });
   }
 }

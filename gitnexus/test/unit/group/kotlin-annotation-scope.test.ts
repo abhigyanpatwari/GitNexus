@@ -200,6 +200,13 @@ const SPELLINGS: Spelling[] = [
     binds: () => 'other',
   },
   {
+    label: 'a name qualified by a class that an import on demand of a class of the file brings in',
+    imports: (kind) => `import row.Holder.*\n${single(kind)}`,
+    before: (kind) => `open class Holder { class Inner { ${local(kind)} } }`,
+    spell: (kind) => `Inner.${kind.name}`,
+    binds: () => 'other',
+  },
+  {
     label: 'a name qualified by the package of the file, for a class the file declares',
     imports: () => `import ${WEB}.*`,
     before: local,

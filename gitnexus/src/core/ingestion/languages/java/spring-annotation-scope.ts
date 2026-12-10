@@ -210,10 +210,10 @@ class AnnotationScope {
       return homes.includes(single.slice(0, single.lastIndexOf('.'))) ? 'spring' : 'foreign';
     }
     if (imports.staticNames.has(name)) return homes ? 'foreign' : 'unproven';
-    // `import static T.*;` imports the member types of T. What a type of another file declares is
-    // not shown here, so such an import leaves the name unproven, as an on-demand import of
-    // another package does (and as a `import static ApiPaths.*;` of constants must).
-    if (this.staticOnDemandDeclares(name, imports)) return 'foreign';
+    // `import T.*;` and `import static T.*;` import the member types of T. What a type of another
+    // file declares is not shown here, so such an import leaves the name unproven, as an on-demand
+    // import of another package does (and as an `import static ApiPaths.*;` of constants must).
+    if (this.onDemandDeclares(name, imports, ANNOTATION_TYPE)) return 'foreign';
     return homes?.some((home) => imports.onDemand.has(home)) ? 'spring' : 'unproven';
   }
 
@@ -232,9 +232,13 @@ class AnnotationScope {
     // there, but the file alone does not show that the package exists, so the name stays unproven.
     const first = qualifier.split('.')[0];
     this.imports ??= readImports(this.root);
-    return this.declaredInScope(annotation, first, ANY_TYPE) || this.imports.single.has(first)
-      ? 'foreign'
-      : 'unproven';
+    const imports = this.imports;
+    const namesType =
+      this.declaredInScope(annotation, first, ANY_TYPE) ||
+      imports.single.has(first) ||
+      imports.staticNames.has(first) ||
+      this.onDemandDeclares(first, imports, ANY_TYPE);
+    return namesType ? 'foreign' : 'unproven';
   }
 
   /** Whether a type of the file that `lookup` accepts, named `name`, is in scope for `annotation`. */
@@ -342,13 +346,13 @@ class AnnotationScope {
   }
 
   /**
-   * Whether an `import static T.*;` of a type `T` of this file brings in an annotation type
-   * `name`: a member type of `T`, declared or inherited, that is not private.
+   * Whether an `import T.*;` or `import static T.*;` of a type `T` of this file brings in a type
+   * that `lookup` accepts, named `name`: a member type of `T`, declared or inherited, that is not private.
    */
-  private staticOnDemandDeclares(name: string, imports: Imports): boolean {
-    return [...imports.staticOnDemand].some((target) =>
+  private onDemandDeclares(name: string, imports: Imports, lookup: Lookup): boolean {
+    return [...imports.onDemand, ...imports.staticOnDemand].some((target) =>
       (this.typesOfOwnPackage(target.split('.'), new Set()) ?? []).some((type) =>
-        this.hasMember(type, name, new Set(), ANNOTATION_TYPE, true),
+        this.hasMember(type, name, new Set(), lookup, true),
       ),
     );
   }
