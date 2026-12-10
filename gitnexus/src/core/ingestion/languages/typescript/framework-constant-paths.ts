@@ -212,7 +212,9 @@ function readEnum(body: Node, prefix: string, leaves: Map<string, string>): bool
       return false;
     keys.add(key);
     const literal = assignment ? plainString(unwrap(member.childForFieldName('value'))) : null;
-    if (literal !== null && !key.includes('.')) leaves.set(`${prefix}.${key}`, literal);
+    // `E.__proto__` reads the prototype of the enum object, whatever string the member holds.
+    if (literal !== null && !key.includes('.') && key !== '__proto__')
+      leaves.set(`${prefix}.${key}`, literal);
     return true;
   });
 }

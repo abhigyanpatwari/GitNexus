@@ -1772,6 +1772,101 @@ function handler() {} function other() {}`);
         ['GET /chain', 'GET /x'],
       ],
       [
+        'const enum in a block, read before',
+        "{ app.get(E.X, h).get('/chain', h); const enum E { X = '/x' } }",
+        ['GET /chain'],
+      ],
+      [
+        'const enum in a block, declared first',
+        "{ const enum E { X = '/x' } app.get(E.X, h).get('/chain', h); }",
+        ['GET /chain'],
+      ],
+      [
+        'const enum in a function',
+        "function f() { const enum E { X = '/x' } app.get(E.X, h).get('/chain', h); } f();",
+        ['GET /chain'],
+      ],
+      [
+        'enum member named constructor',
+        "enum E { constructor = '/c' } app.get(E.constructor, h).get('/chain', h);",
+        ['GET /chain', 'GET /c'],
+      ],
+      [
+        'enum read at the inherited constructor',
+        "enum E { X = '/x' } app.get(E.constructor, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'table member named constructor',
+        "const T = { constructor: '/c' }; app.get(T.constructor, h).get('/chain', h);",
+        ['GET /chain', 'GET /c'],
+      ],
+      [
+        'table read at the inherited constructor',
+        "const T = { a: '/a' }; app.get(T.constructor, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'enum member named toString',
+        "enum E { toString = '/c' } app.get(E.toString, h).get('/chain', h);",
+        ['GET /chain', 'GET /c'],
+      ],
+      [
+        'enum read at the inherited toString',
+        "enum E { X = '/x' } app.get(E.toString, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'table member named toString',
+        "const T = { toString: '/c' }; app.get(T.toString, h).get('/chain', h);",
+        ['GET /chain', 'GET /c'],
+      ],
+      [
+        'table read at the inherited toString',
+        "const T = { a: '/a' }; app.get(T.toString, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'enum member named hasOwnProperty',
+        "enum E { hasOwnProperty = '/c' } app.get(E.hasOwnProperty, h).get('/chain', h);",
+        ['GET /chain', 'GET /c'],
+      ],
+      [
+        'enum read at the inherited hasOwnProperty',
+        "enum E { X = '/x' } app.get(E.hasOwnProperty, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'table member named hasOwnProperty',
+        "const T = { hasOwnProperty: '/c' }; app.get(T.hasOwnProperty, h).get('/chain', h);",
+        ['GET /chain', 'GET /c'],
+      ],
+      [
+        'table read at the inherited hasOwnProperty',
+        "const T = { a: '/a' }; app.get(T.hasOwnProperty, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'enum member named __proto__',
+        "enum E { __proto__ = '/x', Y = '/y' } app.get(E.__proto__, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'enum with a member named __proto__, another member read',
+        "enum E { __proto__ = '/x', Y = '/y' } app.get(E.Y, h).get('/chain', h);",
+        ['GET /chain', 'GET /y'],
+      ],
+      [
+        'const enum member named __proto__',
+        "const enum E { __proto__ = '/x' } app.get(E.__proto__, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
+        'table member named __proto__',
+        "const T = { __proto__: '/x' }; app.get(T.__proto__, h).get('/chain', h);",
+        ['GET /chain'],
+      ],
+      [
         'enum read as a whole',
         `enum E { X = '/x' } app.get(E.X, h).get('/chain', h); use(E);`,
         ['GET /chain'],
