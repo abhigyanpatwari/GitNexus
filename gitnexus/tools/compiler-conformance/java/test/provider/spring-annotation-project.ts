@@ -3,7 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
-import { javaAnnotationFacts } from '../../../../../dist/core/ingestion/languages/java/spring-annotation-scope.js';
+import {
+  declaredName,
+  javaAnnotationFacts,
+} from '../../../../../dist/core/ingestion/languages/java/spring-annotation-scope.js';
 import {
   extractSpringRoutes,
   extractSpringTypes,
@@ -69,6 +72,14 @@ import ${web}.*;
   [java + 'sibling/Explicit.java']: `package sibling;
 import ${web}.GetMapping; import ${web}.RestController;
 @RestController class Explicit { @GetMapping("/explicit") void run() {} }`,
+  [java + 'escaped/Currency.java']: String.raw`package escaped;
+class \u20ACOuter { @interface GetMapping { String value(); } }
+class \u203FOwner { @interface GetMapping { String value(); } }
+@${web}.RestController class Currency {
+  @\u20ACOuter.GetMapping("/wrong-currency") void first() {}
+  @\u203FOwner.GetMapping("/wrong-connector") void second() {}
+  @${web}.GetMapping("/currency-control") void actualSpringRoute() {}
+}`,
   [java + 'escaped/ForeignPrefix.java']: String.raw`package escaped;
 @${web}.RestController @for\u0065ign.RequestMapping("/bad") public class ForeignPrefix {
   @${web}.GetMapping("/independent") public void handle() {}
@@ -196,6 +207,7 @@ it('binds static value imports for direct and inherited group routes, and exclud
     '/base/fixed',
     '/base/literal',
     '/comment',
+    '/currency-control',
     '/explicit',
     '/field',
     '/independent',
@@ -233,6 +245,7 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
       ['/base/literal', java + 'inherit/Controller.java'],
       ['/comment', java + 'comment/ChildC.java'],
       ['/real/requires-prefix', java + 'escaped/SpringPrefix.java'],
+      ['/currency-control', java + 'escaped/Currency.java'],
       ['/wild-explicit', java + 'wild/Explicit.java'],
       ['/wild-field', java + 'wild/Values.java'],
       ['/wild-independent', java + 'wild/Foreign.java'],
@@ -350,4 +363,20 @@ import org.springframework.web.bind.annotation.*;
     () => resolve(facts, { ...context, readRouteSource: () => 'fail' }),
     (err) => err === failed,
   );
+});
+
+it('recovers escaped Java identifiers using the JLS start and part characters', () => {
+  const parser = new Parser();
+  parser.setLanguage(Java);
+  for (const [source, expected] of [
+    [String.raw`\u20ACOuter`, '€Outer'],
+    [String.raw`\u203FOwner`, '‿Owner'],
+    [String.raw`Cafe\u0301`, 'Café'],
+  ]) {
+    const declaration = parser
+      .parse(`class ${source} {}`)
+      .rootNode.descendantsOfType('class_declaration')[0];
+    assert.ok(declaration, source);
+    assert.equal(declaredName(declaration), expected);
+  }
 });

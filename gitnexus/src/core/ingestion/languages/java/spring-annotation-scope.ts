@@ -1,6 +1,7 @@
 import type Parser from 'tree-sitter';
 import { ParseTimeoutError, parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { getJavaParser } from './query.js';
+import { JAVA_IDENTIFIER } from './type-spelling.js';
 import {
   annotationFileFacts,
   trackAnnotationReads,
@@ -88,10 +89,12 @@ function headerText(declaration: Parser.SyntaxNode): string {
   return javaIdentifier(declaration.text.slice(start, body.startIndex - declaration.startIndex));
 }
 
+const headerName = new RegExp(String.raw`^\s*(${JAVA_IDENTIFIER})`, 'u');
+
 /** The name a declaration is written with, unicode escapes translated. */
 export function declaredName(declaration: Parser.SyntaxNode): string | undefined {
   if (!headerHasError(declaration)) return declaration.childForFieldName('name')?.text;
-  return /^\s*([\p{L}\p{N}_$]+)/u.exec(headerText(declaration))?.[1];
+  return headerName.exec(headerText(declaration))?.[1];
 }
 
 /** Reparse an escaped declaration header so Java comments and annotation arguments cannot supply a supertype. */
