@@ -361,7 +361,7 @@ jobs:
       - name: Set up pinned Node.js
         id: setup-node
         if: steps.context.outputs.ready == 'true'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22.18.0'
 
@@ -1294,7 +1294,7 @@ jobs:
           steps.claude-recheck.outcome == 'success'
         # Use the low-level base action: the high-level GitHub action can restore
         # project configuration from a moving base branch before invoking Claude.
-        uses: anthropics/claude-code-action/base-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
+        uses: anthropics/claude-code-action/base-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1.0.292
         env:
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1'
           CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '0'
@@ -1447,7 +1447,7 @@ jobs:
         if: >-
           steps.precheck.outputs.repair_reason != '' &&
           steps.repair-recheck.outcome == 'success'
-        uses: anthropics/claude-code-action/base-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
+        uses: anthropics/claude-code-action/base-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1.0.292
         env:
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1'
           CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '0'

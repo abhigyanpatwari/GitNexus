@@ -342,6 +342,18 @@ export const buildLayoutNodeRow = (
 // 0-based line invariant. Kept as a named alias to read intent at the use site.
 const EXACT_SYMBOL_CONTENT_LABELS = SYMBOL_NODE_LABELS;
 
+function symbolSnippet(
+  node: GraphNode,
+  file: PreparedFileContent,
+  start: number,
+  end: number,
+): string {
+  const span = node.properties.sharedLineSource;
+  if (span) return file.content.slice(...span);
+  const margin = EXACT_SYMBOL_CONTENT_LABELS.has(node.label) ? 0 : 2;
+  return file.lines.slice(Math.max(0, start - margin), end + margin + 1).join('\n');
+}
+
 const extractContent = async (
   node: GraphNode,
   contentCache: FileContentCache,
@@ -384,11 +396,7 @@ const extractContent = async (
     }
   }
 
-  const lines = prepared.lines;
-  const exactSymbolContent = EXACT_SYMBOL_CONTENT_LABELS.has(node.label);
-  const start = Math.max(0, exactSymbolContent ? startLine : startLine - 2);
-  const end = Math.min(lines.length - 1, exactSymbolContent ? endLine : endLine + 2);
-  const snippet = lines.slice(start, end + 1).join('\n');
+  const snippet = symbolSnippet(node, prepared, startLine, endLine);
   return normalizeFtsText(applyCjkSegmentationIfEnabled(capSnippet(snippet)));
 };
 

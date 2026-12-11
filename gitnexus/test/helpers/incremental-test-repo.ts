@@ -1,6 +1,23 @@
 import { fixtureGitExecutable } from './git-executable.js';
 import { execFileSync } from 'node:child_process';
+import { mkdir, realpath } from 'node:fs/promises';
+import path from 'node:path';
 import { getStoragePaths, type RepoMeta } from '../../src/storage/repo-manager.js';
+
+/** Point an incremental analysis at a fresh repo and an isolated registry. */
+export async function createIsolatedAnalysisRepo(
+  tempDirectory: string,
+  stubEnv: (name: string, value: string | undefined) => void,
+): Promise<string> {
+  const root = await realpath(tempDirectory);
+  const repo = path.join(root, 'repo');
+  await mkdir(repo);
+  stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
+  stubEnv('GITNEXUS_STORAGE_PATH', undefined);
+  stubEnv('GITNEXUS_STORAGE_ROOT', undefined);
+  stubEnv('GITNEXUS_SHARED_STORE', 'off');
+  return repo;
+}
 
 export function withoutAnalysisFeature(meta: RepoMeta, featureId: string): RepoMeta {
   return {
@@ -24,6 +41,22 @@ export async function readWildcardServiceAnnotations(repoPath: string): Promise<
     return Array.isArray(value)
       ? value.filter((item): item is string => typeof item === 'string')
       : [];
+  } finally {
+    await adapter.closeLbug();
+  }
+}
+
+/** Sorted `CALLS` targets of one caller, read from the repository's persisted graph. */
+export async function readCallTargets(repoPath: string, caller: string): Promise<string[]> {
+  const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+  await adapter.initLbug(getStoragePaths(repoPath).lbugPath, { skipFts: true });
+  try {
+    const rows = await adapter.executePrepared(
+      "MATCH (a)-[r:CodeRelation]->(b) WHERE r.type = 'CALLS' AND a.id = $caller " +
+        'RETURN b.id AS target ORDER BY target',
+      { caller },
+    );
+    return rows.map((row) => String(row.target));
   } finally {
     await adapter.closeLbug();
   }

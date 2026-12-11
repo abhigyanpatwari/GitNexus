@@ -255,6 +255,16 @@ passes a route's URL to a callee not proven to be a wrapper is counted on the
 Route as `unverifiedConsumers` (proven consumers and the route's own file
 excluded), and `api_impact` then reports its consumer count as a lower bound.
 
+A request URL that opens with a base constant (`${API_BASE}/users`) is matched
+under the path the constant holds (`/api/users`) as well as written, where the
+leading `${…}` is read as an origin. The path is read per file in
+`route-extractors/fetch-url-base.ts`; an imported base is resolved through the
+same export walk as a wrapper. Both readings are kept because a proxy may drop
+the prefix; a base that holds no path leaves only the URL as written. The edge
+drawn under the base adds `|base:<name>=<path>` to its reason: the route's path
+is then not the path the request is written with, and the group extractor finds
+a direct request by that name to give the contract its method and its function.
+
 A `FETCHES` edge is file-level. Its reason also names the callables whose spans
 contain the request sites (`|via:<id>`, under the same containment rule as the
 R3-6 sink set). `api_impact` follows their `CALLS` edges one level up and lists
@@ -560,6 +570,7 @@ Single interface a language implements to plug into the pipeline. Contract fully
 | `propagatesReturnTypesAcrossImports?`                   | Opt out of cross-file return-type propagation (default on)                                                                                                                                                                                                      |
 | `fieldFallbackOnMethodLookup?`                          | Statically-typed languages turn this OFF — the heuristic over-connects (default on)                                                                                                                                                                             |
 | `elementTypeOf?`                                        | `(containerType, via: {kind:'index'} \| {kind:'accessor',name}) → elementType \| undefined` — element type of a container, reached by subscript (`repos[0]`) or by a property-style collection view (`data.Values`). ONE hook for both routes (it replaced the split `unwrapCollectionAccessor` / `unwrapCollectionElement`, where implementing one silently answered nothing for the other). Consulted only where the source actually performed the access — never as a general type-name normalizer |
+| `unionMembersOf?` | `(typeSpelling, context) → { arms, acceptsMember } \| undefined`. The provider resolves class alternatives at the annotation and checks that the call can enter the selected method. The receiver pass binds a call only when the known method order on every arm reaches that declaration. Reads and writes use their usual resolution. Default off. |
 | `stripTypePreservingDecoration?`                        | `(typeName) → strippedName \| undefined` — strip ONE layer of TYPE-PRESERVING decoration (pointer, reference, `const`, nullable, borrow, sigil) so a receiver declared `*Host` still finds the `Host` binding (#2766). Never a container: unwrapping `Repo[]` here would fold `repos.find(x)` to `Repo.find` — that is `elementTypeOf`'s job, and only after a real subscript. Consulted only after every undecorated lookup fails, and only by receiver-chain base/step resolution — default off |
 | `qualifiedTypeLookupSpelling?`                          | `(typeRef, scopes?) → 'pkg.Type' \| null \| undefined` — the namespace-qualified spelling of a declared type whose qualifier capture cut from `rawName` (`*models.User` stored as `User`), recovered from `declaredSpelling`. Receiver typing tries it first, grounded on the qualifier's import (no unique-name guess). A failed written-qualified lookup stops instead of falling back to a bare type name. The optional scope indexes also let a provider expand a visible namespace alias; `null` refuses the written lookup and its fallback. The binding is not rewritten — default off |
 | `collapseMemberCallsByCallerTarget?`                    | One CALLS edge per (caller, target) instead of per-site — default off                                                                                                                                                                                           |

@@ -20,7 +20,8 @@ import type {
 import { getProviderForFile } from '../../../ingestion/languages/index.js';
 import { extractParsedFile } from '../../../ingestion/scope-extractor-bridge.js';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
-import { extractFrameworkRouteFacts } from '../../../ingestion/route-extractors/framework-route-facts.js';
+import { importsExpressFour } from '../../../ingestion/languages/typescript/workspace-packages.js';
+import { extractFrameworkRouteFacts } from '../../../ingestion/languages/typescript/framework-constant-paths.js';
 import { resolveFrameworkRoutePaths } from '../../../ingestion/route-extractors/framework-route-paths.js';
 import type {
   FrameworkRoute,
@@ -52,7 +53,7 @@ import {
   resolveJsPathExpression,
   type JsModuleFacts,
   type JsRepoFacts,
-} from '../../../ingestion/route-extractors/js-const-resolver.js';
+} from '../../../ingestion/languages/typescript/js-const-resolver.js';
 
 /**
  * Node.js / TypeScript HTTP plugin family. Handles:
@@ -620,7 +621,9 @@ function resolveNodeProject(
     );
     return typeof target === 'string' ? [target] : (target ?? []);
   };
-  const routes = resolveFrameworkRoutePaths([...facts.values()], resolveImportTargets);
+  const routes = resolveFrameworkRoutePaths([...facts.values()], resolveImportTargets, (file) =>
+    importsExpressFour(file, context?.resolutionConfig),
+  );
   const detections = new Map<string, HttpDetection[]>();
   const detect = (filePath: string, detection: HttpDetection): void => {
     const found = detections.get(filePath) ?? [];
@@ -804,6 +807,7 @@ function scanBundle(
       path,
       name: null,
       line: pathNode.startPosition.row + 1,
+      requestSite: `${match.captures.fn.startPosition.row + 1}:${match.captures.fn.startPosition.column}`,
       confidence: 0.7,
     });
   }
@@ -823,6 +827,7 @@ function scanBundle(
       path,
       name: null,
       line: pathNode.startPosition.row + 1,
+      requestSite: `${match.captures.fn.startPosition.row + 1}:${match.captures.fn.startPosition.column}`,
       confidence: 0.7,
     });
   }

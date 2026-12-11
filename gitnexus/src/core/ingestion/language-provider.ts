@@ -57,6 +57,7 @@ import type {
   FetchWrapperFacts,
   FetchWrapperReexport,
 } from './route-extractors/fetch-wrapper.js';
+import type { FetchUrlBase, FetchUrlConstant } from './route-extractors/fetch-url-base.js';
 import type {
   ExtractedDecoratorRoute,
   ExtractedToolDef,
@@ -108,6 +109,10 @@ export interface SpringMessagingFacts {
 }
 
 // ── Shared type aliases ────────────────────────────────────────────────────
+/** The syntax endpoint and, when the final line contains following code, its exact source slice. */
+export type DefinitionEndPosition = SyntaxNode['endPosition'] &
+  Pick<GraphNode['properties'], 'sharedLineSource'>;
+
 /** Tree-sitter query captures: capture name → AST node (or undefined if not captured). */
 export type CaptureMap = Record<string, SyntaxNode | undefined>;
 
@@ -334,6 +339,27 @@ interface LanguageProviderConfig {
    * This only widens incremental invalidation, not semantic resolution scope.
    */
   readonly incrementalResolutionGroup?: (filePath: string) => string | undefined;
+
+  /**
+   * Whether a repository-relative path names a build configuration file this
+   * provider's import resolution reads (a module manifest, path-alias or
+   * autoload map). Editing one can re-target imports between files that did
+   * not change, so every file of this provider becomes a rewrite candidate
+   * with the same row-digest check as a resolution group. The path is any
+   * scanned file, including deleted ones; decide from the path alone.
+   */
+  readonly isResolutionConfigFile?: (filePath: string) => boolean;
+
+  /**
+   * Repository-relative files this provider's resolution configuration was
+   * built from that {@link isResolutionConfigFile} cannot name from the path
+   * alone, such as a base configuration reached through `extends` under any
+   * file name. Read from the repository as it is now, so it covers what the
+   * resolver would follow on this run, including paths it tried and did not
+   * find. A changed or deleted file in the list counts as a changed
+   * configuration file.
+   */
+  readonly readResolutionConfigFiles?: (repoPath: string) => Promise<readonly string[]>;
 
   /** Entry-point function name patterns specific to this language.
    *  Merged with universal patterns at runtime for process detection scoring.
@@ -675,6 +701,12 @@ interface LanguageProviderConfig {
    *  cross the worker boundary and must therefore be structured-clone-safe.
    *  Shared ingestion code treats these properties as opaque. */
   readonly definitionPropertiesExtractor?: DefinitionPropertiesExtractor;
+  /** Extend the stored range when a definition capture anchors only the signature.
+   * The original capture still supplies its identity, start, and metadata. */
+  readonly definitionEndPosition?: (
+    definitionNode: SyntaxNode,
+    nodeLabel: NodeLabel,
+  ) => DefinitionEndPosition | undefined;
   /** Class/type extractor for deriving canonical qualified names for class-like symbols.
    *  Uses the same provider-driven strategy pattern as method/field extraction so
    *  namespace/package/module rules stay language-specific. */
@@ -777,6 +809,7 @@ interface LanguageProviderConfig {
     files: readonly { filePath: string; facts: unknown }[],
     context: {
       readonly routeHookConfig?: RouteHookConfig;
+      readonly resolutionConfigFor?: (filePath: string) => unknown;
       resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[];
     },
   ) => ExtractedDecoratorRoute[];
@@ -820,6 +853,25 @@ interface LanguageProviderConfig {
     parsedFile: ParsedFile,
     lineOffset: number,
   ) => FetchWrapperReexport[];
+
+  /** What the leading `${name}` of a request URL template names, when it may
+   * hold a path: a base read in this file, or an import resolved after parsing. */
+  readonly extractFetchUrlBase?: (
+    url: Parser.SyntaxNode,
+    parsedFile: ParsedFile,
+    lineOffset: number,
+  ) => FetchUrlBase | undefined;
+
+  /** Exported URL bases that carry a path, so a call importing one finds it. */
+  readonly extractFetchUrlConstants?: (
+    tree: Parser.Tree,
+    parsedFile: ParsedFile,
+    lineOffset: number,
+  ) => FetchUrlConstant[];
+
+  /** Dependencies that can participate in a partially initialized export. An
+   * incomplete inventory leaves that export unresolved. */
+  readonly snapshotDependencies?: (file: ParsedFile) => readonly string[] | undefined;
 
   /** Scope-aware evidence for every callable declaration, including non-wrappers. */
   readonly extractFetchWrapperFacts?: (
