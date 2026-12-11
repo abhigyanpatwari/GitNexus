@@ -18,6 +18,7 @@ import {
 } from './index-lock.js';
 import { logger } from '../core/logger.js';
 import { acquireFileLock } from './file-lock.js';
+import { acquireBranchAdmissionLock } from './analysis-slot-lock.js';
 import { branchRetirementLock, activeDeferredReaders } from './deferred-vector-readers.js';
 import type { RepoMeta } from './repo-meta.js';
 
@@ -266,32 +267,50 @@ export async function removeIdleBranchDirectory(
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw error;
   }
-  const lock = await acquireIndexLock(directory, { sweep: false, timeoutMs: 1 });
+  // The file-backed workload lock is inside the directory being removed.
+  // Keep writer admission closed independently until rm and both releases
+  // finish, so a new writer cannot recreate the slot mid-retirement.
+  const gate = await acquireBranchAdmissionLock(directory, { timeoutMs: 1 });
   try {
-    requireExclusiveIndexLock(lock, 'Cannot verify ownership before branch cleanup');
-    const finishRetirement = await acquireFileLock(branchRetirementLock(directory));
+    // Another cleanup may have removed/recreated this slot while we waited.
+    // Do not let acquiring its file-backed workload lock resurrect it.
     try {
-      if (
-        (await hasActiveDeferredWorker(directory)) ||
-        (await activeDeferredReaders(directory)).length
-      )
-        throw new Error('Deferred embedding snapshot is in use; retry branch cleanup later');
-      // The locks protect cooperating workers. Recheck the validated path and
-      // directory identity after the last reader scan and before removal.
-      const realSlot = await fs.realpath(directory);
       const current = await fs.lstat(directory);
-      if (
-        path.relative(expected.realSlot, realSlot) !== '' ||
-        !current.isDirectory() ||
-        current.dev !== expected.dev ||
-        current.ino !== expected.ino
-      )
+      if (!current.isDirectory() || current.dev !== expected.dev || current.ino !== expected.ino)
         throw new Error(`Branch index directory changed during cleanup: ${directory}`);
-      await fs.rm(directory, { recursive: true, force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    const lock = await acquireIndexLock(directory, { sweep: false, timeoutMs: 1 });
+    try {
+      requireExclusiveIndexLock(lock, 'Cannot verify ownership before branch cleanup');
+      const finishRetirement = await acquireFileLock(branchRetirementLock(directory));
+      try {
+        if (
+          (await hasActiveDeferredWorker(directory)) ||
+          (await activeDeferredReaders(directory)).length
+        )
+          throw new Error('Deferred embedding snapshot is in use; retry branch cleanup later');
+        // The locks protect cooperating workers. Recheck the validated path and
+        // directory identity after the last reader scan and before removal.
+        const realSlot = await fs.realpath(directory);
+        const current = await fs.lstat(directory);
+        if (
+          path.relative(expected.realSlot, realSlot) !== '' ||
+          !current.isDirectory() ||
+          current.dev !== expected.dev ||
+          current.ino !== expected.ino
+        )
+          throw new Error(`Branch index directory changed during cleanup: ${directory}`);
+        await fs.rm(directory, { recursive: true, force: true });
+      } finally {
+        await finishRetirement();
+      }
     } finally {
-      await finishRetirement();
+      lock.release();
     }
   } finally {
-    lock.release();
+    gate.release();
   }
 }

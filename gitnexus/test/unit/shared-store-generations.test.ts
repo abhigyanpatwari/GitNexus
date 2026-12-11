@@ -404,6 +404,73 @@ describe('shared-store logical generations', () => {
     }
   });
 
+  it('does not recreate a branch that disappears before its cleanup obtains admission', async () => {
+    vi.stubEnv('GITNEXUS_INDEX_LOCK_BACKEND', 'file');
+    const branch = path.join(slot, 'branches', 'disappearing');
+    await fs.mkdir(branch, { recursive: true });
+    const admission = await import('../../src/storage/analysis-slot-lock.js');
+    const acquire = admission.acquireBranchAdmissionLock;
+    vi.spyOn(admission, 'acquireBranchAdmissionLock').mockImplementationOnce(async (...args) => {
+      await fs.rm(branch, { recursive: true });
+      return acquire(...args);
+    });
+    await removeIdleBranchDirectory(branch);
+    await expect(fs.stat(branch)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps the branch while an existing writer owns its workload lock', async () => {
+    vi.stubEnv('GITNEXUS_INDEX_LOCK_BACKEND', 'file');
+    const branch = path.join(slot, 'branches', 'busy');
+    const writer = await acquireAnalysisSlotLock(branch, { sweep: false });
+    try {
+      await expect(removeIdleBranchDirectory(branch)).rejects.toThrow(/timed out/i);
+      expect((await fs.stat(branch)).isDirectory()).toBe(true);
+    } finally {
+      writer.release();
+    }
+    await removeIdleBranchDirectory(branch);
+    await expect(fs.stat(branch)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.each(['local', 'shared'])(
+    'blocks a new %s branch writer after its previous slot has been removed',
+    async (kind) => {
+      vi.stubEnv('GITNEXUS_INDEX_LOCK_BACKEND', 'file');
+      const member = kind === 'shared' ? slot : path.join(root, 'local-slot');
+      const branch = path.join(member, 'branches', 'feature');
+      await fs.mkdir(branch, { recursive: true });
+      const remove = fs.rm.bind(fs);
+      let admission: string | undefined;
+      const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+        await remove(target, options);
+        if (String(target) !== branch) return;
+        // The old file lock has been unlinked by the recursive rm, but cleanup
+        // has not yet returned. A second process must not recreate the slot.
+        const moduleUrl = new URL('../../src/storage/analysis-slot-lock.ts', import.meta.url).href;
+        const { stdout } = await promisify(execFile)(process.execPath, [
+          '--import',
+          'tsx',
+          '--input-type=module',
+          '--eval',
+          `import { acquireAnalysisSlotLock } from ${JSON.stringify(moduleUrl)};
+           const lock = await acquireAnalysisSlotLock(${JSON.stringify(branch)}, { timeoutMs: 1, sweep: false }).catch(() => null);
+           console.log(lock ? 'admitted' : 'blocked');
+           lock?.release();`,
+        ]);
+        admission = stdout.trim();
+      });
+      try {
+        await removeIdleBranchDirectory(branch);
+        expect(admission).toBe('blocked');
+        await expect(fs.stat(branch)).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        spy.mockRestore();
+      }
+      const next = await acquireAnalysisSlotLock(branch, { timeoutMs: 1000, sweep: false });
+      next.release();
+    },
+  );
+
   it('declines a previously selected vector after the live graph records a node-limit skip', async () => {
     const meta = readyVectors();
     await saveMeta(slot, {
