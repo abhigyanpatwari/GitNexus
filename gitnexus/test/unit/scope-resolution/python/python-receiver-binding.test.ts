@@ -28,6 +28,25 @@ describe('Python special methods under NFKC-equivalent spellings', () => {
 });
 
 it.each([
+  ['__getattribute__', 'self, key', false],
+  ['__ｇetattribute__', 'self, key', false],
+  ['__new__', 'cls', false],
+  ['__ｎew__', 'cls', false],
+  ['ordinary', 'self', true],
+] as const)('checks the owner of run when it declares %s', (method, parameters, plain) => {
+  const source = `class C:
+    def ${method}(${parameters}): pass
+    def run(self, marker): pass
+`;
+  emitPythonScopeCaptures(source, 'receivers.py');
+  const declarations = Object.values(invocationFacts('receivers.py')?.declarations ?? {});
+  const run = declarations.find((signature) => signature.parameters.includes('marker'));
+  expect(run?.receiver).toBe('instance');
+  expect(run?.plainInstanceOwner === true).toBe(plain);
+  if (!plain) expect(declarations.some((signature) => signature.plainInstanceOwner)).toBe(false);
+});
+
+it.each([
   ['', 'instance'],
   ['        ｓelf = object()\n', undefined],
 ])('records receiver evidence for super() after %j', (assignment, expected) => {

@@ -112,13 +112,13 @@ function plainPropertyOwner(fn: SyntaxNode): boolean {
     return false;
   // Assignments can replace the getter or __call__, and custom attribute
   // access can bypass the descriptor. Keep only a plain method suite.
-  return body.namedChildren.every(
-    (member) =>
-      member.id === wrapper.id ||
-      member.type === 'comment' ||
-      (member.type === 'function_definition' &&
-        !['__getattribute__', '__new__'].includes(member.childForFieldName('name')?.text ?? '')),
-  );
+  return body.namedChildren.every((member) => {
+    const declaration = member.id === wrapper.id ? fn : member;
+    if (declaration.type === 'comment') return true;
+    if (declaration.type !== 'function_definition') return false;
+    const name = declaration.childForFieldName('name')?.text.normalize('NFKC');
+    return name !== '__getattribute__' && name !== '__new__';
+  });
 }
 
 function directlyReturnsInstance(fn: SyntaxNode, name: string | undefined): boolean {
