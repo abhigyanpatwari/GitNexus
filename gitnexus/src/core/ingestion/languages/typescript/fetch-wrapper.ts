@@ -577,7 +577,7 @@ export function createFetchWrapperContext(
     if (!parameter && (parameters.has(id) || selfNamed.has(id))) invalid.add(id);
     if (!parameter && pattern?.type === 'identifier') bindingValues.set(id, value);
     if (pattern?.type === 'identifier') aliasCandidates.push({ id, value, exact: !parameter });
-    else if (!parameter && value && namesFetchProperty(pattern, name))
+    else if (!parameter && namesFetchProperty(pattern, name))
       aliasCandidates.push({ id, value, exact: true, property: true });
   };
   const initialize = (pattern: Node | null, value: Node | null, parameter = false) => {
