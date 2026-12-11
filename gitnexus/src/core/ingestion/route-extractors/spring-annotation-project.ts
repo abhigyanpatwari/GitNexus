@@ -11,6 +11,8 @@ export interface AnnotationDefinition {
   kind: 'value' | 'type' | 'alias';
   // Alias target candidates, in groups of equal precedence in the declaring file.
   targets?: string[][];
+  /** Package allowed to import this classifier, or null when only the declaring type can see it. */
+  importPackage?: string | null;
   filePrivate?: boolean;
 }
 
@@ -93,6 +95,16 @@ export class AnnotationLookup {
 
   valueOnly(name: string): boolean {
     return this.names.get(name)?.kind === 'value';
+  }
+
+  /** A Java wildcard imports accessible classifiers. Values and Kotlin aliases cannot bind a Java type name. */
+  hasImportableType(name: string, fromPackage: string): boolean {
+    if (!this.has(name)) return false;
+    const def = this.names.get(name);
+    if (!def) return true;
+    return (
+      def.kind === 'type' && (def.importPackage === undefined || def.importPackage === fromPackage)
+    );
   }
 
   /** A qualified Spring class, null for a conflicting or foreign classifier, undefined if unseen. */
@@ -203,20 +215,17 @@ export function projectAnnotationRoutes(
       const tree = source === undefined ? undefined : rescanSource(parser(), source, filePath);
       if (!tree) {
         const affected = reads?.filter((read) => read.names.some((name) => lookup.has(name)));
-        context.replaceFileRoutes(
-          filePath,
-          [],
-          affected &&
-            ((capture) => {
-              if ('lineNumber' in capture)
-                return affected.every(
-                  (read) => capture.lineNumber < read.start || capture.lineNumber > read.end,
-                );
+        if (affected?.length) {
+          context.replaceFileRoutes(filePath, [], (capture) => {
+            if ('lineNumber' in capture)
               return affected.every(
-                (read) => read.owner !== undefined && read.owner !== capture.name,
+                (read) => capture.lineNumber < read.start || capture.lineNumber > read.end,
               );
-            }),
-        );
+            return affected.every(
+              (read) => read.owner !== undefined && read.owner !== capture.name,
+            );
+          });
+        }
         continue;
       }
       const result = scan(tree, filePath, lookup);

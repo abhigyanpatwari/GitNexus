@@ -41,6 +41,23 @@ import ${web}.*;
 import row.GetMapping
 import ${web}.RestController
 @RestController class AliasUser { @GetMapping("/relative-foreign") fun get() {} }`,
+  [java + 'hidden/GetMapping.java']: 'package hidden; @interface GetMapping { String value(); }',
+  [java + 'wild/Foreign.java']: `package wild; import sibling.*; import ${web}.RestController;
+@RestController class Foreign {
+  @GetMapping("/wild-foreign") void wrong() {}
+  @sibling.GetMapping("/qualified-foreign") void qualified() {}
+  @${web}.GetMapping("/wild-independent") void real() {}
+}`,
+  [java + 'wild/Member.java']: `package wild; import static p.Types.*; import ${web}.RestController;
+@RestController class Member { @GetMapping("/wild-member") void ignored() {} }`,
+  [java + 'wild/Ambiguous.java']: `package wild; import sibling.*; import ${web}.*;
+@RestController class Ambiguous { @GetMapping("/ambiguous") void ignored() {} }`,
+  [java + 'wild/Explicit.java']:
+    `package wild; import sibling.*; import ${web}.GetMapping; import ${web}.RestController;
+@RestController class Explicit { @GetMapping("/wild-explicit") void route() {} }`,
+  [java + 'wild/Values.java']:
+    `package wild; import static p.Paths.*; import hidden.*; import ${web}.*;
+@RestController class Values { @GetMapping("/wild-field") void route() {} }`,
   [java + 'sibling/Unqualified.java']: `package sibling;
 import ${web}.*;
 @RestController class Unqualified { @GetMapping("/wrong") void run() {} }`,
@@ -165,6 +182,9 @@ it('binds static value imports for direct and inherited group routes, and exclud
     '/inherited',
     '/isolated',
     '/real/requires-prefix',
+    '/wild-explicit',
+    '/wild-field',
+    '/wild-independent',
   ]);
 });
 
@@ -190,6 +210,9 @@ it('emits the same routes on the worker-backed ingestion path', { timeout: 12000
     const expected = [
       ['/comment', java + 'comment/ChildC.java'],
       ['/real/requires-prefix', java + 'escaped/SpringPrefix.java'],
+      ['/wild-explicit', java + 'wild/Explicit.java'],
+      ['/wild-field', java + 'wild/Values.java'],
+      ['/wild-independent', java + 'wild/Foreign.java'],
       ['/explicit', java + 'sibling/Explicit.java'],
       ['/field', java + 'app/JavaApi.java'],
       ['/isolated', java + 'isolated/Api.java'],
@@ -249,6 +272,8 @@ import org.springframework.web.bind.annotation.*;
     },
     { filePath: slowFile, facts: javaAnnotationFacts(original.rootNode, 0) },
     { filePath: 'app/Good.java', facts: reader },
+    { filePath: 'app/Legacy.java', facts: reader },
+    { filePath: 'app/Empty.java', facts: { ...reader, reads: [] } },
   ];
   const replaced: string[] = [];
   const resolve = projectAnnotationRoutes(
@@ -266,7 +291,11 @@ import org.springframework.web.bind.annotation.*;
     }),
   );
   const context = {
-    readRouteSource: (file: string) => (file.endsWith('Slow.java') ? 'timeout' : 'class Good {}'),
+    readRouteSource(file: string) {
+      if (file === slowFile) return 'timeout';
+      if (file === 'app/Good.java') return 'class Good {}';
+      return undefined;
+    },
     replaceFileRoutes: (
       file: string,
       _replacement?: typeof inherited,

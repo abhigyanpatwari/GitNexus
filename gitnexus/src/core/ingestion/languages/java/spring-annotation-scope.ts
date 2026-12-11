@@ -364,28 +364,52 @@ function staticValueNames(member: Parser.SyntaxNode): string[] {
   });
 }
 
+function classifierImportPackage(
+  declaration: Parser.SyntaxNode,
+  packageName: string,
+  containerAccess?: string | null,
+): string | null | undefined {
+  const modifiers = declaration.namedChildren.find((child) => child.type === 'modifiers')?.children;
+  if (containerAccess === null || modifiers?.some((child) => child.type === 'private')) return null;
+  const implicitPublic = ['interface_body', 'annotation_type_body'].includes(
+    declaration.parent?.type ?? '',
+  );
+  return implicitPublic || modifiers?.some((child) => child.type === 'public')
+    ? containerAccess
+    : packageName;
+}
+
 function collectAnnotationMembers(
   owner: Parser.SyntaxNode,
   prefix: string,
+  packageName: string,
   out: AnnotationFileFacts['definitions'],
+  containerAccess?: string | null,
 ): void {
   const name = declaredName(owner);
-  const body = owner.childForFieldName('body');
-  if (!name || !body) return;
+  if (!name) return;
   const ownerName = prefix ? prefix + '.' + name : name;
+  const importPackage = classifierImportPackage(owner, packageName, containerAccess);
+  if (knownAnnotation(name))
+    out.push({
+      name: ownerName,
+      kind: 'type',
+      ...(importPackage !== undefined && { importPackage }),
+    });
+  const body = owner.childForFieldName('body');
+  if (!body) return;
   const children = bodyMembers(body);
-  const members = new Map<string, 'value' | 'type'>();
+  const types = children.filter((child) => namedTypes.has(child.type));
+  const typeNames = new Set(types.map(declaredName));
   // An uninspected superclass may introduce a member type in addition to a value.
   if (!owner.hasError && supertypePaths(owner).length === 0) {
-    for (const member of children)
-      for (const value of staticValueNames(member)) members.set(value, 'value');
+    const values = new Set(children.flatMap(staticValueNames));
+    for (const value of values) {
+      if (!typeNames.has(value)) out.push({ name: ownerName + '.' + value, kind: 'value' });
+    }
   }
-  for (const member of children.filter((child) => namedTypes.has(child.type))) {
-    const nested = declaredName(member);
-    if (nested && knownAnnotation(nested)) members.set(nested, 'type');
-    collectAnnotationMembers(member, ownerName, out);
-  }
-  for (const [member, kind] of members) out.push({ name: ownerName + '.' + member, kind });
+  for (const member of types)
+    collectAnnotationMembers(member, ownerName, packageName, out, importPackage);
 }
 
 export function javaAnnotationFacts(
@@ -414,9 +438,7 @@ export function javaAnnotationFacts(
   const qualified = (name: string) => (packageName ? packageName + '.' + name : name);
   for (const owner of root.namedChildren) {
     if (!namedTypes.has(owner.type)) continue;
-    const name = declaredName(owner);
-    if (name && knownAnnotation(name)) definitions.push({ name: qualified(name), kind: 'type' });
-    collectAnnotationMembers(owner, packageName, definitions);
+    collectAnnotationMembers(owner, packageName, packageName, definitions);
   }
   const imports = readImports(root);
   const requests = new Set(
@@ -426,7 +448,10 @@ export function javaAnnotationFacts(
   );
   for (const annotation of root.descendantsOfType(['annotation', 'marker_annotation'])) {
     const name = annotationWrittenName(annotation);
-    if (knownAnnotation(name) || namedTypes.has(annotation.parent?.parent?.type ?? ''))
+    if (
+      knownAnnotation(name.slice(name.lastIndexOf('.') + 1)) ||
+      namedTypes.has(annotation.parent?.parent?.type ?? '')
+    )
       tracker?.record(annotation);
     if (!name.includes('.') && !imports.single.has(name) && knownAnnotation(name))
       requests.add(qualified(name));
@@ -556,7 +581,7 @@ function detachedSpringMappings(
  * denotes the framework's type when its qualifier is the framework's package written out and
  * another type when its qualifier is a type of the file or one it imports (Spring declares no
  * nested annotation, so a type as qualifier never reaches it); under any other qualifier it stays
- * `unproven`, because the file cannot show that such a package exists. A simple name binds to the innermost type
+ * foreign when the source root contains that accessible classifier, and otherwise `unproven`. A simple name binds to the innermost type
  * in scope at the annotated declaration, which is a member type of an enclosing type, declared or
  * inherited from a supertype declared in the file, then a top-level type of the file, then a
  * single-type import (a single static import of that name too), then a known sibling declaration
@@ -720,10 +745,17 @@ class AnnotationScope {
     if (importedType) return importedType === 'local' || homes ? 'foreign' : 'unproven';
     const sibling = this.samePackageBinding(name);
     if (sibling !== undefined) return sibling;
-    // `import T.*;` and `import static T.*;` import the member types of T. What a type of another
-    // file declares is not shown here, so such an import leaves the name unproven, as an on-demand
-    // import of another package does (and as an `import static ApiPaths.*;` of constants must).
+    return this.onDemandBinding(name, imports);
+  }
+
+  private onDemandBinding(name: string, imports: Imports): AnnotationBinding {
     if (this.onDemandDeclares(name, imports, ANNOTATION_TYPE)) return 'foreign';
+    const homes = springAnnotationHomes(name);
+    const pkg = this.packageName() ?? '';
+    for (const target of [...imports.onDemand, ...imports.staticOnDemand]) {
+      if (!homes?.includes(target) && this.project?.hasImportableType(target + '.' + name, pkg))
+        return 'foreign';
+    }
     return homes?.some((home) => imports.onDemand.has(home)) ? 'spring' : 'unproven';
   }
 
@@ -755,6 +787,8 @@ class AnnotationScope {
     // writes the framework's package behind such a type does not compile.
     if (this.namesTypeInScope(annotation, qualifier.split('.')[0])) return 'foreign';
     if (springAnnotationHomes(name)?.includes(qualifier)) return 'spring';
+    if (this.project?.hasImportableType(qualifier + '.' + name, this.packageName() ?? ''))
+      return 'foreign';
     // The file's own package names the types the file declares at its top level, and through them
     // their member types: `@row.Outer.GetMapping` in package `row` names a member of `Outer`.
     const afterPackage = this.afterOwnPackage([...qualifier.split('.'), name]);
