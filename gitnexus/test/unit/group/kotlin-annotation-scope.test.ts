@@ -649,6 +649,24 @@ function detections(source: string, role: 'consumer' | 'provider'): string[] {
     .sort(compareCodeUnits);
 }
 
+describeKotlin('HTTP interface base paths', () => {
+  it.each([
+    ['@HttpExchange(url = "/v1")', ['/v1/items']],
+    ['@HttpExchange', ['/items']],
+    ['@HttpExchange(accept = ["application/json"])', ['/items']],
+    ['@HttpExchange(url = "\\${base}")', []],
+    ['@HttpExchange(value = "#{config.base}")', []],
+    ['@HttpExchange(BASE)', []],
+  ] as const)('reads the prefix from %s', (annotation, paths) => {
+    const source = `import org.springframework.web.service.annotation.*
+const val BASE = "/runtime"
+${annotation} interface Routes {
+  @GetExchange("/items") fun items(): String
+}`;
+    expect(detections(source, 'consumer')).toEqual(paths.map((path) => `GET ${path}`));
+  });
+});
+
 const expectedOf = (row: Row): string[] =>
   row.reads === 'spring' ? row.kind.expectSpring : row.kind.expectOther;
 

@@ -22,11 +22,13 @@ import Java from 'tree-sitter-java';
 import type { ExtractedDecoratorRoute } from '../../workers/parse-worker.js';
 import {
   intersectSpringHttpMethods,
-  unquoteSpringLiteral,
   type SharedSpringType,
   type SpringMethodPath,
 } from '../../route-extractors/spring-shared.js';
-import { parseJavaConstOperands } from '../../route-extractors/java-const-resolver.js';
+import {
+  javaRouteStringLiteral,
+  parseJavaConstOperands,
+} from '../../route-extractors/java-const-resolver.js';
 
 import {
   annotationName,
@@ -136,7 +138,7 @@ function springMethodContexts(bind: AnnotationBinder) {
 
 function methodPath(captures: Record<string, Parser.SyntaxNode>, context: MethodContext) {
   if (captures.value) {
-    const path = unquoteSpringLiteral(captures.value.text);
+    const path = javaRouteStringLiteral(captures.value);
     return path === null ? null : { routePath: path };
   }
   const expression = captures.value_expr;
@@ -296,7 +298,7 @@ function getTypeDeclarationQuery(): Parser.Query {
 
 function annotationPathArm(arm: Parser.SyntaxNode): SpringMethodPath | undefined {
   if (arm.type === 'string_literal') {
-    const path = unquoteSpringLiteral(arm.text);
+    const path = javaRouteStringLiteral(arm);
     return path === null ? undefined : { path };
   }
   const pathOperands = parseJavaConstOperands(arm);

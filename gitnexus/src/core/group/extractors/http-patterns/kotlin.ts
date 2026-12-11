@@ -218,12 +218,15 @@ function normalizeRel(rel: string): string {
  * query. Non-route keys (`produces`, `consumes`, `headers`, …) return null,
  * matching the `#match? @key "^(path|value)$"` guard the literal patterns use.
  */
-function kotlinRouteArgumentExpression(arg: Parser.SyntaxNode): Parser.SyntaxNode | null {
+function kotlinRouteArgumentExpression(
+  arg: Parser.SyntaxNode,
+  pathKey: 'path' | 'url' = 'path',
+): Parser.SyntaxNode | null {
   const first = arg.namedChild(0);
   if (!first) return null;
   if (!arg.children.some((c) => c.type === '=')) return first; // positional
   if (first.type !== 'simple_identifier') return null;
-  if (first.text !== 'path' && first.text !== 'value') return null;
+  if (first.text !== pathKey && first.text !== 'value') return null;
   return arg.namedChild(1);
 }
 
@@ -1127,55 +1130,10 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
     patterns: [
       {
         meta: {},
-        query: `
-          (class_declaration
-            (modifiers
-              (annotation
-                (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?HttpExchange\`?$"))
-                  (value_arguments
-                    (value_argument . [(string_literal) @prefix (collection_literal (string_literal) @prefix)])))))) @class
-        `,
-      },
-      {
-        meta: {},
-        query: `
-          (class_declaration
-            (modifiers
-              (annotation
-                (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?HttpExchange\`?$"))
-                  (value_arguments
-                    (value_argument
-                      (simple_identifier) @key (#match? @key "^(url|value)$")
-                      [(string_literal) @prefix (collection_literal (string_literal) @prefix)])))))) @class
-        `,
-      },
-      {
-        meta: {},
-        query: `
-          (class_declaration
-            (modifiers
-              (annotation
-                (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?HttpExchange\`?$"))
-                  (value_arguments
-                    (value_argument . ${arrayOfArg('@prefix')})))))) @class
-        `,
-      },
-      {
-        meta: {},
-        query: `
-          (class_declaration
-            (modifiers
-              (annotation
-                (constructor_invocation
-                  (user_type (type_identifier) @ann (#match? @ann "^\`?HttpExchange\`?$"))
-                  (value_arguments
-                    (value_argument
-                      (simple_identifier) @key (#match? @key "^(url|value)$")
-                      ${arrayOfArg('@prefix')})))))) @class
-        `,
+        query: `(class_declaration
+        (modifiers (annotation (constructor_invocation
+          (user_type (type_identifier) @ann)
+          (value_arguments (value_argument) @arg))))) @class`,
       },
     ],
   } satisfies LanguagePatterns<Record<string, never>>);
@@ -1572,10 +1530,23 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const httpExchangePrefixByClassId = new Map<number, string[]>();
       for (const match of runCompiledPatterns(SPRING_HTTP_EXCHANGE_CLASS_PATTERNS, tree)) {
         const classNode = match.captures.class;
-        const prefixNode = match.captures.prefix;
-        if (!classNode || !prefixNode || !denotesFramework(match.captures.ann)) continue;
-        const prefix = unquoteLiteral(prefixNode.text);
-        if (prefix !== null) pushPrefix(httpExchangePrefixByClassId, classNode.id, prefix);
+        const arg = match.captures.arg;
+        const name = match.captures.ann;
+        if (!classNode || !arg || !name || frameworkName(name) !== 'HttpExchange') continue;
+        const expr = kotlinRouteArgumentExpression(arg, 'url');
+        if (!expr) continue;
+        const elements =
+          expr.type === 'collection_literal'
+            ? expr.namedChildren
+            : (kotlinArrayOfElements(expr) ?? [expr]);
+        if (!elements.length) continue;
+        // An explicitly unreadable base must also suppress the method-only fallback.
+        if (!httpExchangePrefixByClassId.has(classNode.id))
+          httpExchangePrefixByClassId.set(classNode.id, []);
+        for (const element of elements) {
+          const prefix = readablePath(element);
+          if (prefix !== null) pushPrefix(httpExchangePrefixByClassId, classNode.id, prefix);
+        }
       }
 
       // ─── Method routes (Spring providers) + OpenFeign consumers ─────
@@ -1815,7 +1786,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         if (!annNode || !pathNode || !methodNode) continue;
         const httpMethod = EXCHANGE_ANNOTATION_TO_HTTP[frameworkName(annNode) ?? ''];
         if (!httpMethod) continue;
-        const rawPath = unquoteLiteral(pathNode.text);
+        const rawPath = readablePath(pathNode);
         if (rawPath === null) continue;
         const enclosingClass = findEnclosingClass(methodNode);
         const prefixes = enclosingClass

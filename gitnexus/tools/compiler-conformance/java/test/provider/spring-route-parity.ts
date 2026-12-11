@@ -62,6 +62,23 @@ function groupConsumers(src: string): Set<string> {
 }
 
 describe('Spring route extractor parity — ingestion spring.ts vs group java.ts', () => {
+  it('withholds Java text blocks while retaining ordinary mapping paths', () => {
+    const source = `import org.springframework.web.bind.annotation.*;
+@RestController class Case {
+  @GetMapping("""
+      /block
+      /part""") String block() { return ""; }
+  @GetMapping({"""
+      /other""", "/plain"}) String plain() { return ""; }
+}
+@RestController @RequestMapping("""
+      /prefix""") class Prefix {
+  @GetMapping("/child") String child() { return ""; }
+}`;
+    assert.deepEqual(groupProviders(source), new Set(['GET /plain']));
+    assert.deepEqual(ingestionProviders(source), new Set(['GET /plain']));
+  });
+
   it('agree on bare, named-arg, and array-form method routes under a class prefix', () => {
     const src = `package com.example;
 import org.springframework.web.bind.annotation.*;

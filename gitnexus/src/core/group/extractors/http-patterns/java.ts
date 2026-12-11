@@ -539,9 +539,14 @@ function annotationLookup(
 
 type MethodPath = Pick<MethodRouteAnnotation, 'rawPath' | 'pathOperands'>;
 
+function capturedLiteral(node: Parser.SyntaxNode): string | null {
+  const operands = parseJavaConstOperands(node);
+  return operands?.length === 1 && operands[0].kind === 'literal' ? operands[0].value : null;
+}
+
 function capturedMethodPath(captures: CaptureMap): MethodPath | undefined {
   if (!isRouteMemberKey(captures.key)) return undefined;
-  const literal = captures.value && unquoteLiteral(captures.value.text);
+  const literal = captures.value && capturedLiteral(captures.value);
   if (literal != null) return { rawPath: literal };
   // Only a constant expression that the repository can subsequently fold supplies a path.
   const pathOperands = parseJavaConstOperands(captures.value_expr);
@@ -568,12 +573,16 @@ function collectClientAnnotation(
 ): void {
   const key = captures.key?.text;
   if (!captures.value || (key !== undefined && key !== 'value' && key !== 'url')) return;
-  const rawPath = unquoteLiteral(captures.value.text);
-  if (rawPath === null) return;
+  const rawPath = capturedLiteral(captures.value);
   if (node.type !== 'method_declaration') {
-    if (name === 'HttpExchange') pushPrefix(scan.httpExchangePrefixByTypeId, node.id, rawPath);
+    if (name === 'HttpExchange') {
+      if (rawPath !== null) pushPrefix(scan.httpExchangePrefixByTypeId, node.id, rawPath);
+      else if (!scan.httpExchangePrefixByTypeId.has(node.id))
+        scan.httpExchangePrefixByTypeId.set(node.id, []);
+    }
     return;
   }
+  if (rawPath === null) return;
   const methodName = captures.member?.text ?? null;
   if (name === 'RequestLine') {
     // Feign's single literal contains both verb and path. Its only named argument is value.

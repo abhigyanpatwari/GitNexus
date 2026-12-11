@@ -190,6 +190,8 @@ function stringLiteralValue(node: Parser.SyntaxNode): string | null {
   return unquoteSpringLiteral(node.text);
 }
 
+export { stringLiteralValue as javaRouteStringLiteral };
+
 /**
  * Flatten a qualified-name expression (`ApiPaths`, `com.example.ApiPaths`) to
  * its dotted text, or null when any segment is not a plain identifier (calls,

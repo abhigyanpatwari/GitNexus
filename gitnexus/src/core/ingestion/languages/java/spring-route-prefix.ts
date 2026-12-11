@@ -1,9 +1,9 @@
 import type Parser from 'tree-sitter';
+import { javaRouteStringLiteral } from '../../route-extractors/java-const-resolver.js';
 import { normalizeExtractedRoutePath } from '../../route-extractors/route-path.js';
 import {
   isClassLevelMappingAnnotation,
   springAnnotationHttpMethods,
-  unquoteSpringLiteral,
 } from '../../route-extractors/spring-shared.js';
 import {
   annotationWrittenName,
@@ -109,8 +109,7 @@ interface PrefixArms {
 const unread: PrefixArms = { paths: [], complete: false, fromArray: false };
 
 function literalPrefix(node: Parser.SyntaxNode): string | null {
-  if (node.type !== 'string_literal') return null;
-  const path = unquoteSpringLiteral(node.text);
+  const path = javaRouteStringLiteral(node);
   // A property placeholder or SpEL expression needs the application's value resolver.
   if (path === null || path.includes('${') || path.includes('#{') || path.includes('\\'))
     return null;
