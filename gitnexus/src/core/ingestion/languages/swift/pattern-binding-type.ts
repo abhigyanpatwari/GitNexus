@@ -402,8 +402,12 @@ function sourceType(
     }
     case 'property_declaration':
       return declarationType(root, owner, identifier, lookup);
-    case 'lambda_literal':
+    case 'lambda_literal': {
+      const capture = identifier.parent;
+      if (capture?.type === 'capture_list_item')
+        return valueTypeOf(capture.childForFieldName('value'), lookup);
       return closureType(owner, lookup);
+    }
     default:
       return undefined;
   }

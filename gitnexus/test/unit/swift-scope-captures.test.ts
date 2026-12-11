@@ -245,6 +245,23 @@ lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
   ]);
 });
 
+it.each([
+  ['xs.first', 'Item?'],
+  ['ys.last', 'Guest?'],
+  ['unknown()', '?'],
+])('types a capture-list alias from its initializer %s', (expression, expected) => {
+  const source = `func sample(_ xs: [Item], _ ys: [Guest]) {
+    let f = { [xs = ${expression}] in _ = xs }
+    f()
+  }`;
+  const captures = emitSwiftScopeCaptures(source, 'captures.swift');
+  expect(
+    captures
+      .filter((m) => m['@type-binding.pattern'] && m['@type-binding.name']?.text === 'xs')
+      .map((m) => m['@type-binding.type']?.text),
+  ).toEqual([expected]);
+});
+
 it('shadows outer array parameters for direct and effect-wrapped member-call initializers', () => {
   const source = `
 struct Item {}
